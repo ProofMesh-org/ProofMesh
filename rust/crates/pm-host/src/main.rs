@@ -523,23 +523,6 @@ mod tests {
         (status, headers, bytes.to_vec())
     }
 
-    async fn mcp_call(
-        router: &Router,
-        token: &str,
-        payload: &serde_json::Value,
-    ) -> serde_json::Value {
-        let request = Request::builder()
-            .method("POST")
-            .uri("/mcp")
-            .header("authorization", format!("Bearer {token}"))
-            .header("content-type", "application/json")
-            .body(Body::from(payload.to_string()))
-            .expect("mcp request");
-        let (status, _, body) = call(router.clone(), request).await;
-        assert_eq!(status, StatusCode::OK, "MCP HTTP status");
-        serde_json::from_slice(&body).expect("MCP JSON reply")
-    }
-
     async fn spawn_upstream() -> String {
         let app = Router::new().fallback(|request: axum::extract::Request| async move {
             let path = request.uri().path().to_string();
