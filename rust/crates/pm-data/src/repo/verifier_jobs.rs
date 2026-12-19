@@ -652,7 +652,15 @@ WITH candidate AS (
       AND (NOT $12 OR trust_tier = 'DRAFT')
       AND (NOT $14 OR (
           job.trust_tier = 'DRAFT' AND job.backend = 'lean' AND job.kind IN ('L1', 'AXIOMS')
-          AND job.required_profile = 'basic' AND job.required_imports::jsonb = '[]'::jsonb
+          AND job.required_profile = 'basic'
+          AND (job.required_imports::jsonb = '[]'::jsonb OR (
+              job.kind = 'L1' AND pm_json_type(job.required_imports) = 'array'
+              AND NOT EXISTS (
+                  SELECT 1 FROM pm_json_each(job.required_imports) AS needed
+                  WHERE (needed.type = 'text' AND strpos(needed.value, '@') = 0
+                      AND (needed.value = 'Mathlib' OR starts_with(needed.value, 'Mathlib.'))) IS NOT TRUE
+              )
+          ))
           AND job.required_modules::jsonb = '[]'::jsonb
           AND job.blocked_on::jsonb = '[]'::jsonb AND job.overlay_modules::jsonb = '[]'::jsonb
           AND job.overlay_profile IS NULL AND job.sample_of_job_id IS NULL

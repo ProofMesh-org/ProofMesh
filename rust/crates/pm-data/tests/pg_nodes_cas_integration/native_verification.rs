@@ -685,3 +685,103 @@ async fn native_required_imports_route_by_name_and_exact_build() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn participant_shared_drafts_claims_unpinned_mathlib_and_rejects_extensions() {
+    use serde_json::json;
+    let Some(dsn) = test_dsn() else { return };
+    let (pool, repo, schema) = native_queue(&dsn).await;
+    let caps = json!({"participant_shared_drafts": true, "only_own": false, "modules": []});
+    let checks = json!({
+        "L1": {"ok": true, "due_at": 500.0},
+        "L1_MATHLIB": {"ok": true, "due_at": 500.0},
+    });
+    sqlx::query(
+        "INSERT INTO verifier_workers(worker_id,trusted,member_id,backend,max_concurrency,\
+         capabilities,selfcheck_interval,selfcheck_state,last_heartbeat_at)
+         VALUES('part_w',0,'member','lean',4,$1,60.0,$2,100.)",
+    )
+    .bind(caps.to_string())
+    .bind(checks.to_string())
+    .execute(pool.pool())
+    .await
+    .unwrap();
+
+    for (node, author, imports) in [
+        ("draft_ext", "contributor", vec!["Statements"]),
+        ("draft_pin", "contributor", vec!["Mathlib.X"]),
+        ("draft_mathlib", "contributor", vec!["Mathlib.Data.Nat"]),
+    ] {
+        sqlx::query(
+            "INSERT INTO nodes(task_id,node_id,status,statement,imports)
+             VALUES ('native',$1,'OPEN','True','[]')",
+        )
+        .bind(node)
+        .execute(pool.pool())
+        .await
+        .unwrap();
+        let lease = repo
+            .claim_node(&ClaimNodeRequest {
+                node_id: node.into(),
+                agent_id: author.into(),
+                member_key: author.into(),
+                lease_ttl_seconds: 600.,
+                initial_activity_ttl_seconds: 300.,
+                now: 100.,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let req_json = json!({"proof_body": "by trivial", "imports": imports}).to_string();
+        let pub_job = repo
+            .enqueue_verification_job(&EnqueueVerificationJobRequest {
+                operation: "verify_draft".into(),
+                node_id: node.into(),
+                agent_id: author.into(),
+                member_id: author.into(),
+                authenticated_member: Some(author.into()),
+                lease_epoch: Some(lease.lease_epoch),
+                submission_id: Some(format!("sub_{node}")),
+                explicit_submission: true,
+                request_digest: format!("dig_{node}"),
+                request_json: req_json,
+                lease_ttl_seconds: 600.,
+                now: 101.,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(pub_job.status, "RUNNING");
+    }
+
+    let claim = ClaimVerificationJobRequest {
+        caller_trusted: false,
+        drafts_only: true,
+        participant_shared_drafts: true,
+        worker_id: "part_w".into(),
+        worker_member_id: Some("member".into()),
+        backend: "lean".into(),
+        kinds: vec!["L1".into()],
+        lease_ttl_seconds: 60.,
+        now: 102.,
+        ..Default::default()
+    };
+    let claimed = repo
+        .claim_verification_job(&claim)
+        .await
+        .unwrap()
+        .expect("participant shared-drafts worker must claim unpinned Mathlib draft");
+    assert_eq!(claimed.node_id.as_deref(), Some("draft_mathlib"));
+    assert_eq!(claimed.required_imports, vec!["Mathlib.Data.Nat"]);
+
+    // Extension (`Statements`) and pinned Mathlib build (`Mathlib.X@sha`) must stay unclaimed.
+    assert!(
+        repo.claim_verification_job(&claim).await.unwrap().is_none(),
+        "participant shared-drafts worker must not claim extension or pinned draft jobs"
+    );
+
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(pool.pool())
+        .await
+        .unwrap();
+}
