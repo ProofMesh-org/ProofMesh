@@ -268,16 +268,26 @@ pub(super) async fn manage_github(
             .ok_or_else(|| DataError::NotFound("not found".into()))?;
             if removed {
                 sqlx::query(
-                    "UPDATE oauth_tokens SET revoked_at=$2
-                     WHERE member_id=$1 AND revoked_at IS NULL",
+                    "WITH locked AS MATERIALIZED (
+                         SELECT token_id FROM oauth_tokens
+                         WHERE member_id=$1 AND revoked_at IS NULL
+                         ORDER BY token_id ASC FOR UPDATE
+                     )
+                     UPDATE oauth_tokens SET revoked_at=$2
+                     WHERE token_id IN (SELECT token_id FROM locked)",
                 )
                 .bind(&member)
                 .bind(now)
                 .execute(&mut *tx)
                 .await?;
                 sqlx::query(
-                    "UPDATE oauth_authorization_codes SET consumed_at=$2
-                     WHERE member_id=$1 AND consumed_at IS NULL",
+                    "WITH locked AS MATERIALIZED (
+                         SELECT code_hash FROM oauth_authorization_codes
+                         WHERE member_id=$1 AND consumed_at IS NULL
+                         ORDER BY code_hash ASC FOR UPDATE
+                     )
+                     UPDATE oauth_authorization_codes SET consumed_at=$2
+                     WHERE code_hash IN (SELECT code_hash FROM locked)",
                 )
                 .bind(&member)
                 .bind(now)

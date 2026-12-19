@@ -280,8 +280,13 @@ async fn lock_family(db: &mut PgConnection, family: &str) -> Result<(), DataErro
 }
 async fn revoke_family(db: &mut PgConnection, family: &str) -> Result<(), DataError> {
     sqlx::query(
-        "UPDATE oauth_tokens SET revoked_at=EXTRACT(EPOCH FROM clock_timestamp())
-                 WHERE family_id=$1 AND revoked_at IS NULL",
+        "WITH locked AS MATERIALIZED (
+             SELECT token_id FROM oauth_tokens
+             WHERE family_id=$1 AND revoked_at IS NULL
+             ORDER BY token_id ASC FOR UPDATE
+         )
+         UPDATE oauth_tokens SET revoked_at=EXTRACT(EPOCH FROM clock_timestamp())
+         WHERE token_id IN (SELECT token_id FROM locked)",
     )
     .bind(family)
     .execute(db)
