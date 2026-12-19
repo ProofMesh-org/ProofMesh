@@ -313,7 +313,7 @@ impl VerifierWorkerRepository for PgRepositories {
             .bind(&req.worker_id)
             .bind(&req.member_id)
             .bind(&req.backend)
-            .bind(req.max_concurrency)
+            .bind(req.max_concurrency.min(1024))
             .bind(&capabilities_json)
             .bind(req.now)
             .bind(&req.worker_version)
@@ -325,14 +325,12 @@ impl VerifierWorkerRepository for PgRepositories {
             .bind(change.register_instance.is_some())
             .fetch_optional(&mut *tx)
             .await?;
-        let Some(stored) = stored else {
+        if stored.is_none() {
             return Err(DataError::Conflict(
                 "worker_id registered to another member".into(),
             ));
-        };
-        if stored != req.active_jobs {
-            capacity::reconcile_slots(&mut tx, &req.worker_id).await?;
         }
+        capacity::reconcile_slots(&mut tx, &req.worker_id).await?;
 
         if let Some((instance, generation)) = change.register_instance {
             sqlx::query(
@@ -799,7 +797,7 @@ INSERT INTO verifier_workers(
 ON CONFLICT(worker_id) DO UPDATE SET
     trusted = EXCLUDED.trusted,
     backend = EXCLUDED.backend,
-    max_concurrency = EXCLUDED.max_concurrency,
+    max_concurrency = LEAST(EXCLUDED.max_concurrency, 1024),
     capabilities = EXCLUDED.capabilities,
     worker_version = EXCLUDED.worker_version,
     memory_tier = EXCLUDED.memory_tier,

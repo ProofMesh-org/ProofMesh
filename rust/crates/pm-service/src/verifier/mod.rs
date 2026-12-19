@@ -20,7 +20,7 @@ use crate::verifier::{
         effective_worker_kinds, eligible_memory_tiers, validate_capabilities, validate_capacity,
         validate_claim_filters, validate_cooldown_params, validate_heartbeat_capabilities,
         validate_lease_ttl, validate_worker_identity, validate_worker_version,
-        worker_update_available,
+        worker_update_available, MAX_WORKER_CONCURRENCY,
     },
 };
 use pm_data::{
@@ -169,9 +169,19 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
         authorize_verifier(caller)?;
         validate_worker_identity(&input.worker_id, &input.backend)?;
         let version = validate_worker_version(&input.backend, &input.worker_version)?;
+        if input.active_jobs > input.max_concurrency {
+            return Err(DomainError::BadRequest(
+                "invalid worker capacity or capabilities".into(),
+            ));
+        }
+        // Heartbeats from pre-cap workers may still report the old oversized
+        // configuration. Normalize it first so the heartbeat reaches the
+        // repository reconciliation instead of being rejected forever.
+        let max_concurrency = input.max_concurrency.min(MAX_WORKER_CONCURRENCY);
+        let active_jobs = input.active_jobs.min(max_concurrency);
         let memory_tier = validate_capacity(
-            input.max_concurrency,
-            input.active_jobs,
+            max_concurrency,
+            active_jobs,
             &input.memory_tier,
             input.available_memory_bytes,
         )?;
@@ -216,8 +226,8 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
                     trusted,
                     backend: input.backend.clone(),
                     worker_version: version,
-                    max_concurrency: input.max_concurrency,
-                    active_jobs: input.active_jobs,
+                    max_concurrency,
+                    active_jobs,
                     memory_tier: memory_tier.as_str().to_string(),
                     available_memory_bytes: input.available_memory_bytes,
                     capabilities_json: serde_json::to_string(&capabilities)
@@ -385,7 +395,7 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
 
         // A lost claim reply can leave every slot busy. Re-check the specific
         // grant under the worker lock before deciding whether a new one fits.
-        let allow_new = worker.active_jobs < worker.max_concurrency
+        let allow_new = worker.active_jobs < worker.max_concurrency.min(MAX_WORKER_CONCURRENCY)
             && is_worker_dispatch_healthy(&worker, "L1", now, self.policy.worker_stale_seconds)
             && (!participant_shared_drafts
                 || is_worker_dispatch_healthy(

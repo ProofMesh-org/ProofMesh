@@ -1982,3 +1982,131 @@ async fn claim_certificate_job_matches_worker_required_imports() {
         .expect("worker advertising certificate_modules + builds must claim cert job");
     assert_eq!(claimed.task_id, "task-cert-req");
 }
+
+#[tokio::test]
+async fn heartbeat_preserves_server_active_jobs_and_caps_worker_concurrency() {
+    let repo = MockVerifierRepo::new();
+    let svc = VerifierService::new(repo.clone(), "lean", HealthPolicyConfig::default());
+    let now = 8_000.0;
+    let caller = trusted_caller("alice");
+
+    // An oversized heartbeat is normalized to the cap so legacy workers can
+    // reach repository-side reconciliation instead of being rejected forever.
+    let mut oversized = heartbeat_req("w-too-wide", "2.14.0", r#"{"protocol_version":2}"#);
+    oversized.max_concurrency = 4_096;
+    oversized.active_jobs = 4_096;
+    svc.record_heartbeat(&caller, &oversized, now)
+        .await
+        .unwrap();
+    let normalized = repo.get_worker("w-too-wide", now).await.unwrap().unwrap();
+    assert_eq!(normalized.max_concurrency, 1_024);
+    assert_eq!(normalized.active_jobs, 0);
+
+    // A legacy row already stored above the cap is repairable by its next
+    // heartbeat even when the worker still reports the old configuration.
+    let mut legacy = heartbeat_req("w-legacy-wide", "2.14.0", r#"{"protocol_version":2}"#);
+    legacy.max_concurrency = 2;
+    svc.record_heartbeat(&caller, &legacy, now).await.unwrap();
+    repo.seed_workers(|state| {
+        if let Some(worker) = state.workers.get_mut("w-legacy-wide") {
+            worker.max_concurrency = 4_096;
+            worker.active_jobs = 4_096;
+        }
+    });
+    repo.seed_queue(|queue| {
+        if let Some(slot) = queue.workers.get_mut("w-legacy-wide") {
+            slot.max_concurrency = 4_096;
+            slot.active_jobs = 4_096;
+        }
+    });
+    let mut legacy_retry = heartbeat_req("w-legacy-wide", "2.14.0", r#"{"protocol_version":2}"#);
+    legacy_retry.max_concurrency = 4_096;
+    legacy_retry.active_jobs = 4_096;
+    svc.record_heartbeat(&caller, &legacy_retry, now + 0.5)
+        .await
+        .unwrap();
+    let repaired = repo
+        .get_worker("w-legacy-wide", now + 0.5)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(repaired.max_concurrency, 1_024);
+    assert_eq!(repaired.active_jobs, 0);
+
+    let mut invalid = heartbeat_req("w-invalid", "2.14.0", r#"{"protocol_version":2}"#);
+    invalid.max_concurrency = 0;
+    assert!(matches!(
+        svc.record_heartbeat(&caller, &invalid, now).await,
+        Err(DomainError::BadRequest(_))
+    ));
+
+    let mut inverted = heartbeat_req("w-inverted", "2.14.0", r#"{"protocol_version":2}"#);
+    inverted.max_concurrency = 2;
+    inverted.active_jobs = 5;
+    assert!(matches!(
+        svc.record_heartbeat(&caller, &inverted, now).await,
+        Err(DomainError::BadRequest(_))
+    ));
+
+    let mut over_inv = heartbeat_req("w-over-inv", "2.14.0", r#"{"protocol_version":2}"#);
+    over_inv.max_concurrency = 4_096;
+    over_inv.active_jobs = 5_000;
+    assert!(matches!(
+        svc.record_heartbeat(&caller, &over_inv, now).await,
+        Err(DomainError::BadRequest(_))
+    ));
+
+    let mut max_wide = heartbeat_req("w-max-wide", "2.14.0", r#"{"protocol_version":2}"#);
+    max_wide.max_concurrency = 1_024;
+    svc.record_heartbeat(&caller, &max_wide, now).await.unwrap();
+
+    let mut slots = heartbeat_req("w-slots", "2.14.0", r#"{"protocol_version":2}"#);
+    slots.max_concurrency = 2;
+    svc.record_heartbeat(&caller, &slots, now).await.unwrap();
+    repo.seed_queue(|queue| {
+        for index in 0..3 {
+            queue.verification_jobs.push(MockVerificationJob {
+                job_id: format!("cap-{index}"),
+                priority: 10 - index,
+                created_at: now,
+                seq: i64::from(index) + 1,
+                ..Default::default()
+            });
+        }
+    });
+    let claim = ClaimJobInput {
+        worker_id: "w-slots".into(),
+        backend: "lean".into(),
+        ..Default::default()
+    };
+    assert!(svc
+        .claim_verification_job(&caller, &claim, now)
+        .await
+        .unwrap()
+        .is_some());
+    assert!(svc
+        .claim_verification_job(&caller, &claim, now)
+        .await
+        .unwrap()
+        .is_some());
+
+    // A delayed heartbeat reporting zero busy slots cannot reset the server's
+    // authoritative count or open extra capacity.
+    let mut idle = heartbeat_req("w-slots", "2.14.0", r#"{"protocol_version":2}"#);
+    idle.max_concurrency = 2;
+    idle.active_jobs = 0;
+    svc.record_heartbeat(&caller, &idle, now + 1.0)
+        .await
+        .unwrap();
+    let record = repo
+        .get_worker("w-slots", now + 1.0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.active_jobs, 2);
+    assert!(svc
+        .claim_verification_job(&caller, &claim, now + 1.0)
+        .await
+        .unwrap()
+        .is_none());
+}
