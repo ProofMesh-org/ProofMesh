@@ -176,14 +176,8 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         }
 
         // Per-tool granularity routing: cold domains & unmigrated tools transparently fall back.
-        // The host validates and stores structured checkpoints, including notes and helpers.
-        let host_checkpoint = tool_name == "save_checkpoint"
-            && ["partial_code", "helpers", "note", "tokens_used"]
-                .iter()
-                .any(|key| args.get(*key).is_some());
-        if host_checkpoint
-            || (tool_name != "search_toolkit_catalog"
-                && self.config.routing.route(tool_name) == McpToolRoute::FallbackPython)
+        if tool_name != "search_toolkit_catalog"
+            && self.config.routing.route(tool_name) == McpToolRoute::FallbackPython
         {
             return McpOutcome::FallbackPython {
                 tool_name: tool_name.to_string(),
@@ -458,20 +452,12 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                     .member_id
                     .clone()
                     .unwrap_or_else(|| canonical_member_from_agent(&agent_id));
-                let checkpoint_code = args
-                    .get("checkpoint")
-                    .or_else(|| args.get("code"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                bounds::check_checkpoint_code(&checkpoint_code)?;
-                let release = args
-                    .get("release")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
+                let parsed = bounds::parse_checkpoint(args, &agent_id, &self.config.model_tiers)?;
+                let release = optional_bool(args, "release")?.unwrap_or(false);
                 let lease_epoch = optional_i32(args, "lease_epoch")?;
                 let expected_version = optional_i32(args, "version")?;
-                let submission_id = optional_str(args, "submission_id").map(str::to_string);
+                let submission_id =
+                    optional_present_str(args, "submission_id")?.map(str::to_string);
                 validate_paired_submission(lease_epoch, submission_id.as_deref(), false)?;
                 let (input_tokens, output_tokens, total_tokens) = validate_token_usage(
                     optional_i64(args, "tokens_used")?,
@@ -481,8 +467,6 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 let request_digest = submission_id
                     .as_ref()
                     .map(|_| canonical_digest("save_checkpoint", args));
-                // Computed before the request moves `checkpoint_code`.
-                let empty_saved_code = checkpoint_code.trim().is_empty();
                 let outcome = self
                     .repo
                     .save_checkpoint(&SaveCheckpointRequest {
@@ -491,7 +475,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                         member_key,
                         lease_epoch,
                         expected_version,
-                        checkpoint_code,
+                        checkpoint_code: parsed.checkpoint_code,
                         release,
                         input_tokens,
                         output_tokens,
@@ -503,8 +487,14 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                     .await
                     .map_err(DataError::into_domain)?;
                 let mut reply = json!(outcome);
-                if empty_saved_code {
-                    reply["checkpoint_warning"] = json!(EMPTY_CHECKPOINT_WARNING);
+                match parsed.warning {
+                    Some(bounds::CheckpointWarning::Empty) => {
+                        reply["checkpoint_warning"] = json!(EMPTY_CHECKPOINT_WARNING);
+                    }
+                    Some(bounds::CheckpointWarning::NoteOnly) => {
+                        reply["checkpoint_warning"] = json!(NOTE_ONLY_CHECKPOINT_WARNING);
+                    }
+                    None => {}
                 }
                 Ok(reply)
             }

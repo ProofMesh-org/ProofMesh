@@ -336,7 +336,7 @@ fn contract(name: &str, upstream: bool) -> Contract {
             &["node_id"], json!({"node_id":nonempty(),"agent_id":nonempty()}),
         ),
         "save_checkpoint" => (
-            "Save work on a leased node and optionally release it. Structured partial_code, helpers, note or tokens_used use the upstream host.",
+            "Save work on a leased node (plain checkpoint/code or structured partial_code, helpers and note) and optionally release it.",
             &["node_id"], json!({
                 "node_id":nonempty(), "agent_id":nonempty(),
                 "checkpoint":{"type":"string","maxLength":32768},

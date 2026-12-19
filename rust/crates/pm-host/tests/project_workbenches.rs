@@ -7,7 +7,6 @@ use reqwest::{Client, Method};
 use serde_json::{json, Value};
 use std::{
     env,
-    io::ErrorKind,
     net::TcpListener,
     process::{Child, Command},
     time::Duration,
@@ -56,13 +55,7 @@ fn command(dsn: &str, schema: &str) -> Command {
 }
 
 impl Host {
-    async fn start(
-        dsn: &str,
-        schema: &str,
-        routes: &str,
-        upstream: &TcpListener,
-        allow_planner_create: bool,
-    ) -> Self {
+    async fn start(dsn: &str, schema: &str, routes: &str, allow_planner_create: bool) -> Self {
         let addr = TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
@@ -74,7 +67,6 @@ impl Host {
             .env("PROOFMESH_RUST_PLANNER_CAN_CREATE_TASKS", allow_planner_create.to_string())
             .env("PROOFMESH_RUST_BACKGROUND_TASKS", "0")
             .env("PROOFMESH_RUST_BACKEND", "mock")
-            .env("PROOFMESH_FALLBACK_UPSTREAM", format!("http://{}", upstream.local_addr().unwrap()))
             .env("PROOFMESH_RUST_HOST_TOKEN", format!("Host-{secret}"))
             .env("PROOFMESH_RUST_MEMBER_TOKENS", format!(
                 "Plan:Plan-{secret}:planner;Author:Author-{secret}:planner;Ada:Ada-{secret}:prover;Worker:Worker-{secret}:verifier;Admin:Admin-{secret}:admin"
@@ -392,9 +384,7 @@ async fn exercise(dsn: String, schema: String) {
         .status()
         .unwrap()
         .success());
-    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
-    upstream.set_nonblocking(true).unwrap();
-    let host = Host::start(&dsn, &schema, "health,projects", &upstream, true).await;
+    let host = Host::start(&dsn, &schema, "health,projects", true).await;
     let manifest = serde_json::from_str(PROBE).unwrap();
     discovery::exercise(&host, &manifest).await;
     projects(&host, &manifest).await;
@@ -409,7 +399,7 @@ async fn exercise(dsn: String, schema: String) {
     third_manifest::exercise(&host).await;
     drop(host);
 
-    let disabled = Host::start(&dsn, &schema, "none", &upstream, false).await;
+    let disabled = Host::start(&dsn, &schema, "none", false).await;
     assert_eq!(
         disabled.post("Author", REPORTS, &report, 404).await["error"],
         "project_route_not_found"
@@ -422,9 +412,8 @@ async fn exercise(dsn: String, schema: String) {
         );
     }
     drop(disabled);
-    assert_eq!(upstream.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
 
-    let host = Host::start(&dsn, &schema, "health,projects", &upstream, false).await;
+    let host = Host::start(&dsn, &schema, "health,projects", false).await;
     // The planner flag governs creation. Admin authority alone grants no project membership.
     let gamma = json!({"project_id":"gamma","title":"Gamma"});
     assert_eq!(

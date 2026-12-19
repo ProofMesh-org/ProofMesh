@@ -2,7 +2,8 @@
 
 Linux Docker bridge only. Start an isolated database, seed only a signed-in
 GitHub session and an open public example, then exercise the normal device, MCP and
-queue routes. The legacy server provides device activation and job runners.
+queue routes. pm-host serves device activation, MCP, verification job settlement and
+queue routes natively.
 """
 
 import argparse
@@ -17,7 +18,6 @@ import socket
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import uuid
 from urllib.error import HTTPError
@@ -226,17 +226,13 @@ def run(args, stack):
     # Supply ephemeral App settings to enable session validation. No OAuth request is sent.
     os.environ.update(PROOFMESH_GITHUB_CLIENT_ID=secrets.token_hex(10),
                       PROOFMESH_GITHUB_CLIENT_SECRET=secrets.token_hex(24))
-    server.ProofMeshHTTPServer.max_reconcile_interval = 2
-    srv = stack.enter_context(server.ProofMeshHTTPServer(
-        ("127.0.0.1", 0), service, secrets.token_urlsafe(32), {}, False, 2, origin="https://localhost"))
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    stack.callback(srv.shutdown)
     env = dict(os.environ, PROOFMESH_DATABASE_URL=dsn, PROOFMESH_RUST_BIND=bind,
                PROOFMESH_RUST_ALLOW_PUBLIC_BIND="1", PROOFMESH_RUST_PG_SCHEMA=schema,
                PROOFMESH_RUST_HOST_TOKEN=secrets.token_urlsafe(32), PROOFMESH_RUST_GITHUB_LOGIN="1",
-               PROOFMESH_RUST_GITHUB_ENFORCED="1", PROOFMESH_OPEN_REGISTRATION="1", PROOFMESH_RUST_ROUTES="health,runtime,tasks,mcp,verifiers",
+               PROOFMESH_RUST_GITHUB_ENFORCED="1", PROOFMESH_OPEN_REGISTRATION="1",
+               PROOFMESH_RUST_ROUTES="health,runtime,tasks,mcp,verifiers,github-device",
                PROOFMESH_RUST_BACKEND="lean", PROOFMESH_RUST_L1_SANDBOX="remote",
-               PROOFMESH_FALLBACK_UPSTREAM=f"http://127.0.0.1:{srv.server_port}", RUST_LOG="error")
+               RUST_LOG="error")
     subprocess.run([args.host, "--migrate"], check=True, env=env)
     host = stack.enter_context(subprocess.Popen([args.host], env=env))
     stack.callback(host.terminate)

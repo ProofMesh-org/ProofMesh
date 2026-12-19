@@ -1,8 +1,12 @@
 //! Input bounds and sanitization for MCP claim attribution, checkpoint aliases,
 //! and failure evidence fields (#803, #805).
-use super::{clean_planner_text, optional_present_str, optional_str, required_str};
+use super::{
+    check_scoped_fragment, clean_peer_text, clean_planner_text, optional_present_str, optional_str,
+    required_str,
+};
+use crate::live::ModelTierCatalog;
 use pm_domain::DomainError;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 pub(super) const MAX_CLAIM_HARNESS_BYTES: usize = 64;
 pub(super) const MAX_CLAIM_MODEL_FAMILY_BYTES: usize = 96;
@@ -14,6 +18,7 @@ const MAX_FAILURE_LEAN_ERROR_DIGEST_CHARS: usize = 300;
 const MAX_FAILURE_VERIFIABLE_FACT_CHARS: usize = 180;
 const MAX_FAILURE_RECOMMENDED_ACTION_CHARS: usize = 180;
 pub(super) const MAX_CHECKPOINT_CODE_BYTES: usize = 32_768;
+pub(super) const MAX_CHECKPOINT_NOTE_BYTES: usize = 512;
 
 fn claim_attribution_charset_ok(raw: &str) -> bool {
     raw.as_bytes()
@@ -63,13 +68,124 @@ pub(super) fn public_claim_text(value: &str, max_bytes: usize) -> String {
     cleaned[..end].to_owned()
 }
 
-pub(super) fn check_checkpoint_code(code: &str) -> Result<(), DomainError> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CheckpointWarning {
+    Empty,
+    NoteOnly,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ParsedCheckpoint {
+    pub checkpoint_code: String,
+    pub warning: Option<CheckpointWarning>,
+}
+
+fn check_checkpoint_code(code: &str) -> Result<(), DomainError> {
     if code.len() > MAX_CHECKPOINT_CODE_BYTES {
         return Err(DomainError::BadRequest(format!(
             "checkpoint code exceeds {MAX_CHECKPOINT_CODE_BYTES} bytes"
         )));
     }
     Ok(())
+}
+
+fn contains_angle_tag(note: &str) -> bool {
+    note.find('<').is_some_and(|i| note[i + 1..].contains('>'))
+}
+
+fn validate_checkpoint_fragment(raw: &str, field: &str) -> Result<String, DomainError> {
+    if raw.len() > MAX_CHECKPOINT_CODE_BYTES {
+        return Err(DomainError::BadRequest(format!(
+            "{field} exceeds {MAX_CHECKPOINT_CODE_BYTES} bytes"
+        )));
+    }
+    let normalized = raw.replace("\r\n", "\n");
+    if normalized != clean_peer_text(&normalized) {
+        return Err(DomainError::BadRequest(format!(
+            "{field} contains control or invisible characters"
+        )));
+    }
+    check_scoped_fragment(&normalized, field, true)?;
+    Ok(normalized)
+}
+
+pub(super) fn parse_checkpoint(
+    args: &Value,
+    agent_id: &str,
+    tiers: &ModelTierCatalog,
+) -> Result<ParsedCheckpoint, DomainError> {
+    let checkpoint = optional_present_str(args, "checkpoint")?;
+    let code = optional_present_str(args, "code")?;
+    let partial_code = optional_present_str(args, "partial_code")?;
+    let helpers = optional_present_str(args, "helpers")?;
+    let note = optional_present_str(args, "note")?;
+    let structured = partial_code.is_some() || helpers.is_some() || note.is_some();
+
+    if !structured {
+        let raw = checkpoint.or(code).unwrap_or("");
+        check_checkpoint_code(raw)?;
+        if tiers.contains_credential(raw) {
+            return Err(DomainError::BadRequest(
+                "submitted checkpoint contains a ProofMesh credential".into(),
+            ));
+        }
+        let warning = raw.trim().is_empty().then_some(CheckpointWarning::Empty);
+        return Ok(ParsedCheckpoint {
+            checkpoint_code: raw.to_string(),
+            warning,
+        });
+    }
+
+    let raw_note = note.unwrap_or("");
+    if raw_note.len() > MAX_CHECKPOINT_NOTE_BYTES {
+        return Err(DomainError::BadRequest(format!(
+            "note exceeds {MAX_CHECKPOINT_NOTE_BYTES} bytes"
+        )));
+    }
+    let cleaned_note = clean_peer_text(raw_note);
+    if cleaned_note.contains("```") || contains_angle_tag(&cleaned_note) {
+        return Err(DomainError::BadRequest(
+            "checkpoint note contains a code fence or tag".into(),
+        ));
+    }
+
+    let raw_partial = partial_code.or(checkpoint).or(code).unwrap_or("");
+    let raw_helpers = helpers.unwrap_or("");
+    let partial = validate_checkpoint_fragment(raw_partial, "partial_code")?;
+    let helpers = validate_checkpoint_fragment(raw_helpers, "helpers")?;
+
+    for text in [&cleaned_note, &partial, &helpers] {
+        if tiers.contains_credential(text) {
+            return Err(DomainError::BadRequest(
+                "submitted checkpoint contains a ProofMesh credential".into(),
+            ));
+        }
+    }
+
+    let has_code = !partial.trim().is_empty() || !helpers.trim().is_empty();
+    let has_note = !cleaned_note.trim().is_empty();
+    let checkpoint_code = if has_code || has_note {
+        json!({
+            "agent_id": agent_id,
+            "helpers": helpers,
+            "note": cleaned_note,
+            "partial_code": partial,
+        })
+        .to_string()
+    } else {
+        String::new()
+    };
+    let warning = if has_code {
+        None
+    } else if has_note {
+        Some(CheckpointWarning::NoteOnly)
+    } else {
+        Some(CheckpointWarning::Empty)
+    };
+    Ok(ParsedCheckpoint {
+        checkpoint_code,
+        warning,
+    })
 }
 
 fn sanitize_failure_text(raw: &str, field: &str, max_chars: usize) -> Result<String, DomainError> {
@@ -199,5 +315,59 @@ mod tests {
         assert!(clipped.is_char_boundary(clipped.len()));
         assert_eq!(public_claim_text("bad\u{200B}codex", 64), "badcodex");
         assert_eq!(public_claim_text("bad\u{0007}codex", 64), "badcodex");
+    }
+
+    #[test]
+    fn parse_checkpoint_validates_structured_fields_and_warnings() {
+        let tiers = ModelTierCatalog::default();
+        let plain_args = json!({"checkpoint": "by trivial"});
+        let plain = parse_checkpoint(&plain_args, "ada:1", &tiers).unwrap();
+        assert_eq!(plain.checkpoint_code, "by trivial");
+        assert_eq!(plain.warning, None);
+
+        let note_args = json!({"note": "step 1 < 2"});
+        let note_only = parse_checkpoint(&note_args, "ada:1", &tiers).unwrap();
+        assert_eq!(note_only.warning, Some(CheckpointWarning::NoteOnly));
+        let stored: Value = serde_json::from_str(&note_only.checkpoint_code).unwrap();
+        assert_eq!(
+            stored,
+            json!({
+                "agent_id": "ada:1",
+                "helpers": "",
+                "note": "step 1 < 2",
+                "partial_code": "",
+            })
+        );
+
+        let blank_args = json!({"partial_code": " \n ", "helpers": "", "note": "\u{200b}"});
+        let blank_structured = parse_checkpoint(&blank_args, "ada:1", &tiers).unwrap();
+        assert!(blank_structured.checkpoint_code.is_empty());
+        assert_eq!(blank_structured.warning, Some(CheckpointWarning::Empty));
+
+        let crlf_args = json!({
+            "partial_code": "by\r\n  sorry",
+            "helpers": "lemma h : True := trivial",
+        });
+        let with_crlf = parse_checkpoint(&crlf_args, "ada:1", &tiers).unwrap();
+        assert_eq!(with_crlf.warning, None);
+        let parsed: Value = serde_json::from_str(&with_crlf.checkpoint_code).unwrap();
+        assert_eq!(parsed["partial_code"], "by\n  sorry");
+
+        for bad in [
+            json!({"note": "```lean\nby sorry\n```"}),
+            json!({"note": "<script>alert(1)</script>"}),
+            json!({"note": "x".repeat(MAX_CHECKPOINT_NOTE_BYTES + 1)}),
+            json!({"partial_code": "x".repeat(MAX_CHECKPOINT_CODE_BYTES + 1)}),
+            json!({"helpers": "x".repeat(MAX_CHECKPOINT_CODE_BYTES + 1)}),
+            json!({"partial_code": "by\u{200b}sorry"}),
+            json!({"helpers": "end Foo"}),
+            json!({"note": format!("leak pm_{}", "a".repeat(43))}),
+            json!({"note": 42}),
+        ] {
+            assert!(
+                parse_checkpoint(&bad, "ada:1", &tiers).is_err(),
+                "expected invalid checkpoint to fail: {bad}"
+            );
+        }
     }
 }

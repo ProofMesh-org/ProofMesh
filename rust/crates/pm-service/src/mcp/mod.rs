@@ -763,6 +763,9 @@ const EMPTY_CHECKPOINT_NOTE: &str = "no reusable checkpoint code saved for this 
 const EMPTY_CHECKPOINT_WARNING: &str =
     "No new checkpoint code was supplied. Any existing code is retained.";
 
+const NOTE_ONLY_CHECKPOINT_WARNING: &str =
+    "This note-only checkpoint contains no reusable Lean code.";
+
 mod jobs;
 use jobs::*;
 
@@ -947,5 +950,16 @@ mod handoff_tests {
         annotate_empty_checkpoint(&mut lease);
         assert!(lease["checkpoint_note"].as_str().is_some());
         assert!(lease.get("checkpoint_status").is_none());
+
+        let mut helpers_only = json!({
+            "draft_checkpoint": json!({
+                "partial_code": "",
+                "helpers": "private lemma aux : True := trivial",
+                "note": "use aux",
+            })
+            .to_string()
+        });
+        annotate_empty_checkpoint(&mut helpers_only);
+        assert!(helpers_only.get("checkpoint_note").is_none());
     }
 }

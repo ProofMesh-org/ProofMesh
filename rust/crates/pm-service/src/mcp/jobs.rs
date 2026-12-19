@@ -168,20 +168,34 @@ pub(super) fn project_job_refs(
     (refs, truncated)
 }
 
+fn structured_checkpoint_has_code(obj: &Map<String, Value>) -> bool {
+    let nonempty = |key: &str| {
+        obj.get(key)
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+    };
+    nonempty("partial_code") || nonempty("helpers")
+}
+
 pub(super) fn annotate_empty_checkpoint(payload: &mut Value) {
-    // The compatibility Host stores note/partial_code/helpers as JSON.
+    // Structured checkpoints store note/partial_code/helpers as JSON.
     // A nonempty serialized note is not a reusable proof prefix.
     let raw = payload
         .get("draft_checkpoint")
         .and_then(Value::as_str)
         .unwrap_or("");
     let structured = serde_json::from_str::<Value>(raw).ok();
-    let code = structured
-        .as_ref()
-        .and_then(|v| v.get("partial_code"))
-        .and_then(Value::as_str)
-        .unwrap_or(raw);
-    if code.trim().is_empty() {
+    let has_code = match structured.as_ref().and_then(Value::as_object) {
+        Some(obj)
+            if obj.contains_key("partial_code")
+                || obj.contains_key("helpers")
+                || obj.contains_key("note") =>
+        {
+            structured_checkpoint_has_code(obj)
+        }
+        _ => !raw.trim().is_empty(),
+    };
+    if !has_code {
         payload["checkpoint_note"] = json!(EMPTY_CHECKPOINT_NOTE);
     }
 }

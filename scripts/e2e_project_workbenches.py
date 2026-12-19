@@ -20,10 +20,9 @@ to either workbench process:
    as an isolated process after verifying the fetched source report SHA-256,
    claims the Lean work as ``Ada``, and submits the ``decomposition`` planning
    draft with 24-way concurrent replay, verifying ``SUBMITTED / pending / unverified``.
-7. Restarts ``pm-host`` without ``projects`` (verifying local ``404`` and zero
-   legacy fallback hits), restarts with ``projects`` (verifying state and
-   receipt replay), pauses and resumes Lean with 725 active, and runs explicit
-   1-byte tamper negative checks.
+7. Restarts ``pm-host`` without ``projects`` (verifying local ``404``),
+   restarts with ``projects`` (verifying state and receipt replay), pauses and
+   resumes Lean with 725 active, and runs explicit 1-byte tamper negative checks.
 8. Exercises offline queue receipts if a pinned Verifier checkout is supplied.
 """
 
@@ -34,7 +33,6 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from functools import partial
 import hashlib
-from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
@@ -43,7 +41,6 @@ import socket
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 from typing import Any
 from urllib.error import HTTPError
@@ -204,37 +201,6 @@ def free_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def start_fallback_trap(stack: ExitStack) -> tuple[str, list[str]]:
-    hits: list[str] = []
-
-    class Handler(BaseHTTPRequestHandler):
-        def do_GET(self) -> None:  # noqa: N802
-            hits.append(f"GET {self.path}")
-            self.send_response(418)
-            self.end_headers()
-
-        def do_POST(self) -> None:  # noqa: N802
-            hits.append(f"POST {self.path}")
-            self.send_response(418)
-            self.end_headers()
-
-        def do_PUT(self) -> None:  # noqa: N802
-            hits.append(f"PUT {self.path}")
-            self.send_response(418)
-            self.end_headers()
-
-        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-            return
-
-    server = HTTPServer(("127.0.0.1", 0), Handler)
-    port = server.server_address[1]
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    stack.callback(server.server_close)
-    stack.callback(server.shutdown)
-    return f"http://127.0.0.1:{port}", hits
-
-
 def docker_postgres(stack: ExitStack) -> str:
     container = subprocess.check_output(
         [
@@ -276,7 +242,6 @@ def start_pm_host(
     host_bin: Path,
     dsn: str,
     routes: str,
-    fallback_url: str,
     secret: str,
     schema: str | None = None,
 ) -> tuple[subprocess.Popen[str], str]:
@@ -289,7 +254,6 @@ def start_pm_host(
         "PROOFMESH_RUST_BACKGROUND_TASKS": "0",
         "PROOFMESH_RUST_BACKEND": "mock",
         "PROOFMESH_RUST_PLANNER_CAN_CREATE_TASKS": "true",
-        "PROOFMESH_FALLBACK_UPSTREAM": fallback_url,
         "PROOFMESH_RUST_HOST_TOKEN": f"Host-{secret}",
         "PROOFMESH_RUST_MEMBER_TOKENS": (
             f"Plan:Plan-{secret}:planner;"
@@ -977,7 +941,6 @@ def run_e2e(args: argparse.Namespace) -> dict[str, Any]:
 
     with ExitStack() as stack:
         dsn = args.database_url or docker_postgres(stack)
-        fallback_url, fallback_hits = start_fallback_trap(stack)
 
         # Step 3: Migrate empty PG16 and start standalone pm-host.
         migrate_env = {
@@ -992,7 +955,6 @@ def run_e2e(args: argparse.Namespace) -> dict[str, Any]:
             host_bin=host_bin,
             dsn=dsn,
             routes="health,runtime,projects",
-            fallback_url=fallback_url,
             secret=secret,
             schema=args.schema,
         )
@@ -1268,27 +1230,24 @@ def run_e2e(args: argparse.Namespace) -> dict[str, Any]:
         assert fetched_draft["content"] == draft_text
         print("[7/8] Isolated Bench-Lean4 expanded 2 sample gaps & submitted planning draft (SUBMITTED/pending/unverified).", flush=True)
 
-        # Step 8: Disable projects route -> local 404 & 0 fallback hits -> re-enable & verify replay.
+        # Step 8: Disable projects route -> local 404 -> re-enable & verify replay.
         stop_proc(proc)
         proc_off, base_off = start_pm_host(
             host_bin=host_bin,
             dsn=dsn,
             routes="health,runtime",
-            fallback_url=fallback_url,
             secret=secret,
             schema=args.schema,
         )
         stack.callback(stop_proc, proc_off)
         disabled_resp = http_call(base_off, secret, "Plan", "GET", "/alpha", expected_status=404)
         assert disabled_resp["error"] == "project_route_not_found"
-        assert not fallback_hits, f"project requests leaked to fallback: {fallback_hits}"
 
         stop_proc(proc_off)
         proc_on, base_on = start_pm_host(
             host_bin=host_bin,
             dsn=dsn,
             routes="health,runtime,projects",
-            fallback_url=fallback_url,
             secret=secret,
             schema=args.schema,
         )
@@ -1315,7 +1274,6 @@ def run_e2e(args: argparse.Namespace) -> dict[str, Any]:
             theorem=theorem_after, source=fetched_source, draft=fetched_draft,
             submission=submit_draft_body, receipt=draft_receipt,
         )
-        assert not fallback_hits, f"project requests leaked to fallback after restore: {fallback_hits}"
 
     tamper_results = run_tamper_negative_checks(pin, manifest_725_bytes, report_725_bytes)
     verifier_summary: dict[str, Any] | None = None

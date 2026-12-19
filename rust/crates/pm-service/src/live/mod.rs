@@ -114,10 +114,14 @@ impl ModelTierCatalog {
 
     fn checked_model(&self, id: &str) -> Result<String, DomainError> {
         let normalized = tiers::normalize_model_id(id)?;
-        if scrub(id, &self.secrets) != id {
+        if self.contains_credential(id) {
             return Err(DomainError::BadRequest("invalid model_id".into()));
         }
         Ok(normalized)
+    }
+
+    pub(crate) fn contains_credential(&self, text: &str) -> bool {
+        scrub(text, &self.secrets) != text
     }
 
     // Each transport authorizes the caller separately. Prover instances may

@@ -228,6 +228,8 @@ async fn jsonrpc_protocol_errors_rbac_and_fallback_routing() {
         }
     );
 
+    // #952: save_checkpoint with partial_code, helpers, note or tokens_used now runs natively
+    // instead of routing to FallbackPython (returning a native node-not-found tool error here).
     for field in ["partial_code", "helpers", "note", "tokens_used"] {
         let mut args = json!({"node_id": "n1", "agent_id": "ada:1"});
         args[field] = if field == "tokens_used" {
@@ -238,11 +240,10 @@ async fn jsonrpc_protocol_errors_rbac_and_fallback_routing() {
         let checkpoint = json!({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {
             "name": "save_checkpoint", "arguments": args
         }});
+        let reply = unwrap_reply(svc.dispatch(&prover, &checkpoint, now).await);
         assert_eq!(
-            svc.dispatch(&prover, &checkpoint, now).await,
-            McpOutcome::FallbackPython {
-                tool_name: "save_checkpoint".into()
-            }
+            reply["result"]["isError"], true,
+            "native save_checkpoint({field}) should fail with missing node, not fallback: {reply}"
         );
     }
 
@@ -4171,4 +4172,176 @@ async fn post_note_enforces_500_per_task_cap() {
         sibling["result"]["isError"], true,
         "sibling task must stay open"
     );
+}
+
+// #952: save_checkpoint handles partial_code, helpers, note, tokens_used, and
+// release=true natively without falling back to the legacy Python Host.
+#[tokio::test]
+async fn native_save_checkpoint_handles_structured_fields_tokens_and_release() {
+    let repo = MockNodeWriteRepo::new();
+    repo.seed(|s| {
+        s.tasks.insert(
+            "t1".into(),
+            MockProofTask {
+                task_id: "t1".into(),
+                priority: 50,
+                ..Default::default()
+            },
+        );
+        s.nodes.insert(
+            "n1".into(),
+            MockProofNode {
+                node_id: "n1".into(),
+                task_id: "t1".into(),
+                statement: "theorem goal : True := by sorry".into(),
+                seq: 1,
+                ..Default::default()
+            },
+        );
+    });
+    let svc = McpService::new(repo, McpConfig::default());
+    let prover = McpSession::from_auth(auth_for("ada", "prover"));
+    let now = 2_000.0;
+    let call_raw = |id: i64, name: &str, args: Value, ts: f64| {
+        let svc = &svc;
+        let prover = &prover;
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": args},
+        });
+        async move { unwrap_reply(svc.dispatch(prover, &req, ts).await) }
+    };
+
+    // 1. Claim node, save structured checkpoint with partial_code + helpers + note + tokens_used.
+    let claim1_args = json!({"node_id": "n1", "agent_id": "ada:1"});
+    let claim1 = tool_json(&call_raw(1, "claim_node", claim1_args, now).await);
+    assert_eq!(claim1["lease_epoch"], 1);
+
+    let structured_args = json!({
+        "node_id": "n1",
+        "agent_id": "ada:1",
+        "partial_code": "by\r\n  sorry",
+        "helpers": "private lemma aux : True := trivial",
+        "note": "use aux next",
+        "tokens_used": 250,
+        "input_tokens": 150,
+        "output_tokens": 80,
+    });
+    let structured_reply = call_raw(2, "save_checkpoint", structured_args, now + 10.0).await;
+    assert_eq!(structured_reply["result"]["isError"], false);
+    let saved = tool_json(&structured_reply);
+    assert_eq!(saved["released"], false);
+    assert_eq!(saved["status"], "LEASED");
+    assert!(saved.get("checkpoint_warning").is_none());
+
+    // 2. Blank structured checkpoint retains existing structured draft and emits retention warning.
+    let blank_args = json!({
+        "node_id": "n1",
+        "agent_id": "ada:1",
+        "partial_code": "   ",
+        "helpers": "",
+        "note": " \n ",
+        "tokens_used": 10,
+    });
+    let blank_reply = call_raw(3, "save_checkpoint", blank_args, now + 15.0).await;
+    let blank = tool_json(&blank_reply);
+    assert!(blank["checkpoint_warning"]
+        .as_str()
+        .unwrap()
+        .contains("retained"));
+
+    // 3. Invalid bounds / tags / code fences / scoped fragments / token totals are rejected.
+    let bad_cases = [
+        json!({"node_id": "n1", "agent_id": "ada:1", "note": "```lean\nby sorry\n```"}),
+        json!({"node_id": "n1", "agent_id": "ada:1", "note": "<tag>bad</tag>"}),
+        json!({"node_id": "n1", "agent_id": "ada:1", "note": "x".repeat(513)}),
+        json!({"node_id": "n1", "agent_id": "ada:1", "partial_code": "x".repeat(32_769)}),
+        json!({"node_id": "n1", "agent_id": "ada:1", "helpers": "end ProofMesh"}),
+        json!({"node_id": "n1", "agent_id": "ada:1", "partial_code": "by\u{200b}sorry"}),
+        json!({"node_id": "n1", "agent_id": "ada:1", "note": format!("pm_{}", "a".repeat(43))}),
+        json!({
+            "node_id": "n1",
+            "agent_id": "ada:1",
+            "tokens_used": 10,
+            "input_tokens": 8,
+            "output_tokens": 5,
+        }),
+        json!({"node_id": "n1", "agent_id": "ada:1", "release": "yes"}),
+    ];
+    for (idx, bad_args) in bad_cases.into_iter().enumerate() {
+        let err = call_raw(10 + idx as i64, "save_checkpoint", bad_args, now + 18.0).await;
+        assert_eq!(err["result"]["isError"], true, "case {idx} must fail");
+    }
+
+    // 4. Release with blank args preserves structured draft; reclaim sees stored JSON and no note.
+    let release_args = json!({
+        "node_id": "n1",
+        "agent_id": "ada:1",
+        "lease_epoch": 1,
+        "release": true,
+        "submission_id": "cp-struct-1",
+    });
+    let release_reply = call_raw(30, "save_checkpoint", release_args, now + 20.0).await;
+    let release_keep = tool_json(&release_reply);
+    assert_eq!(release_keep["released"], true);
+    assert_eq!(release_keep["status"], "OPEN");
+
+    let claim2_args = json!({"node_id": "n1", "agent_id": "ada:2"});
+    let claim2 = tool_json(&call_raw(31, "claim_node", claim2_args, now + 25.0).await);
+    assert_eq!(claim2["lease_epoch"], 2);
+    assert!(claim2.get("checkpoint_note").is_none());
+    let raw_draft = claim2["draft_checkpoint"].as_str().unwrap();
+    let stored: Value = serde_json::from_str(raw_draft).unwrap();
+    assert_eq!(
+        stored,
+        json!({
+            "agent_id": "ada:1",
+            "helpers": "private lemma aux : True := trivial",
+            "note": "use aux next",
+            "partial_code": "by\n  sorry",
+        })
+    );
+
+    // 5. Note-only release (matching e2e_participant.py) warns and replays idempotently.
+    let note_release_args = json!({
+        "node_id": "n1",
+        "agent_id": "ada:2",
+        "lease_epoch": 2,
+        "release": true,
+        "note": "Integration test",
+        "tokens_used": 42,
+        "submission_id": "cp-note-release",
+    });
+    let first_reply = call_raw(32, "save_checkpoint", note_release_args.clone(), now + 30.0).await;
+    let note_release = tool_json(&first_reply);
+    assert_eq!(note_release["released"], true);
+    assert_eq!(note_release["replayed"], false);
+    assert_eq!(note_release["status"], "OPEN");
+    assert_eq!(
+        note_release["checkpoint_warning"],
+        "This note-only checkpoint contains no reusable Lean code."
+    );
+
+    let replay_reply = call_raw(33, "save_checkpoint", note_release_args, now + 35.0).await;
+    let replayed = tool_json(&replay_reply);
+    assert_eq!(replayed["replayed"], true);
+    assert_eq!(replayed["released"], true);
+    assert_eq!(
+        replayed["checkpoint_warning"],
+        "This note-only checkpoint contains no reusable Lean code."
+    );
+
+    // 6. Reclaim after note-only checkpoint annotates missing reusable code.
+    let claim3_args = json!({"node_id": "n1", "agent_id": "ada:3"});
+    let claim3 = tool_json(&call_raw(34, "claim_node", claim3_args, now + 40.0).await);
+    assert_eq!(claim3["lease_epoch"], 3);
+    assert!(claim3["checkpoint_note"].as_str().is_some());
+    let raw_note = claim3["draft_checkpoint"].as_str().unwrap();
+    let stored_note: Value = serde_json::from_str(raw_note).unwrap();
+    assert_eq!(stored_note["note"], "Integration test");
+    assert_eq!(stored_note["agent_id"], "ada:2");
+    assert_eq!(stored_note["partial_code"], "");
+    assert_eq!(stored_note["helpers"], "");
 }

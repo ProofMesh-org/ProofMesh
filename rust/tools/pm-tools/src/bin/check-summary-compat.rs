@@ -233,8 +233,7 @@ async fn run_current(binary: &Path, dsn: &str, schema: &str, reference: &Host<'_
     cmd.env("PROOFMESH_RUST_BIND", format!("127.0.0.1:{port}"))
         .env("PROOFMESH_RUST_ROUTES", "mcp")
         .env("PROOFMESH_RUST_HOST_TOKEN", reference.token)
-        .env("PROOFMESH_RUST_BACKGROUND_TASKS", "0")
-        .env("PROOFMESH_FALLBACK_UPSTREAM", &reference.url);
+        .env("PROOFMESH_RUST_BACKGROUND_TASKS", "0");
     let mut host = start(cmd, port, current.name).await?;
     let outcome = exercise(reference, &current).await;
     host.kill().await?;
