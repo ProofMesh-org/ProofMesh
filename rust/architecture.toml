@@ -20,10 +20,8 @@
 "crates/pm-data/src/repo/nodes/claim.rs" = 1251
 "crates/pm-data/src/repo/nodes/verification.rs" = 1227
 "crates/pm-data/src/repo/planner.rs" = 1103
-"crates/pm-host/src/background.rs" = 1265
 "crates/pm-host/src/config.rs" = 1409
 "crates/pm-router/src/routes/verifiers.rs" = 1115
-"crates/pm-worker/src/inventory.rs" = 1069
 
 [mock]
 "crates/pm-data/src/mock/account.rs" = 1562
