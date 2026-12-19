@@ -7,10 +7,43 @@
 //!   `release_verifier_slot`, `release_certificate_slot`, and `release_build_slot`
 //!   decrement it automatically whenever `status` leaves `'CLAIMED'`.
 
+mod completion;
+
 use super::{verifier_workers::lock_claim_instance, *};
 use crate::notify::emit_notify;
 use async_trait::async_trait;
 use sqlx::{types::Json, Row};
+
+impl DecodeRow for ClaimedVerificationJob {
+    fn decode(row: &sqlx::postgres::PgRow) -> Result<Self, DataError> {
+        Ok(Self {
+            job_id: row.try_get("job_id")?,
+            kind: row.try_get("kind")?,
+            backend: row.try_get("backend")?,
+            job_class: row.try_get("job_class")?,
+            memory_tier: row.try_get("memory_tier")?,
+            source: row.try_get("source")?,
+            expected_signature: row.try_get("expected_signature")?,
+            allow_sorry: row.try_get::<i32, _>("allow_sorry")? != 0,
+            target_module: row.try_get("target_module")?,
+            allowed_imports: row.try_get::<Json<Vec<String>>, _>("allowed_imports")?.0,
+            required_imports: row.try_get::<Json<Vec<String>>, _>("required_imports")?.0,
+            required_modules: row.try_get::<Json<Vec<String>>, _>("required_modules")?.0,
+            overlay_modules: row.try_get::<Json<Vec<String>>, _>("overlay_modules")?.0,
+            overlay_profile: row.try_get("overlay_profile")?,
+            audit_target: row.try_get("audit_target")?,
+            task_id: row.try_get("task_id")?,
+            node_id: row.try_get("node_id")?,
+            worker_id: row.try_get("worker_id")?,
+            lease_epoch: row.try_get("lease_epoch")?,
+            lease_expires_at: row.try_get("lease_expires_at")?,
+            attempts: row.try_get("attempts")?,
+            max_attempts: row.try_get("max_attempts")?,
+            priority: row.try_get("priority")?,
+            trust_tier: row.try_get("trust_tier")?,
+        })
+    }
+}
 
 fn stale_lease(kind: &str) -> DataError {
     DataError::Conflict(format!("stale or mismatched {kind} lease"))
@@ -37,12 +70,45 @@ async fn lock_claim_slot(
     capacity::has_slot(db, worker_id, now).await
 }
 
+/// A retry must not be counted as another outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompletionDisposition {
+    Applied,
+    Replayed,
+}
+
+/// The worker report and the derived update must commit together.
+pub struct VerificationReport<'a> {
+    pub request: &'a CompleteVerificationJobRequest,
+    pub member_id: Option<&'a str>,
+    pub report: &'a VerifyResultReport,
+    pub outcome: &'a RecordWorkerOutcome,
+}
+
 #[async_trait]
 pub trait VerifierQueueRepository: Send + Sync {
+    /// Only advertise this after both claim and completion receipts are durable.
+    fn supports_verification_replay(&self) -> bool {
+        false
+    }
+
     async fn claim_verification_job(
         &self,
         req: &ClaimVerificationJobRequest,
     ) -> Result<Option<ClaimedVerificationJob>, DataError>;
+
+    /// A full worker may recover an existing lease but may not claim new work.
+    async fn dispatch_verification_job(
+        &self,
+        req: &ClaimVerificationJobRequest,
+        allow_new: bool,
+    ) -> Result<Option<ClaimedVerificationJob>, DataError> {
+        if allow_new {
+            self.claim_verification_job(req).await
+        } else {
+            Ok(None)
+        }
+    }
 
     async fn heartbeat_verification_job(&self, req: &HeartbeatJobRequest)
         -> Result<f64, DataError>;
@@ -85,12 +151,36 @@ pub trait VerifierQueueRepository: Send + Sync {
 
 #[async_trait]
 impl VerifierQueueRepository for PgRepositories {
+    fn supports_verification_replay(&self) -> bool {
+        true
+    }
+
     async fn claim_verification_job(
         &self,
         req: &ClaimVerificationJobRequest,
     ) -> Result<Option<ClaimedVerificationJob>, DataError> {
+        self.dispatch_verification_job(req, true).await
+    }
+
+    async fn dispatch_verification_job(
+        &self,
+        req: &ClaimVerificationJobRequest,
+        allow_new: bool,
+    ) -> Result<Option<ClaimedVerificationJob>, DataError> {
         let mut tx = self.pool.begin_read_write().await?;
-        if !lock_claim_slot(&mut tx, &req.worker_id, req.instance_id.as_deref(), req.now).await? {
+        if !lock_claim_instance(&mut tx, &req.worker_id, req.instance_id.as_deref()).await? {
+            return Ok(None);
+        }
+        // A fresh statement under the worker lock sees the previous claimant's
+        // commit. Never wait for a job lock here: completions lock job -> worker.
+        let key = replay::ClaimKey::new(req)?;
+        if let Some(key) = &key {
+            if let Some(job) = key.recover(&mut tx, req).await? {
+                tx.commit().await?;
+                return Ok(Some(job));
+            }
+        }
+        if !allow_new || !capacity::has_slot(&mut tx, &req.worker_id, req.now).await? {
             return Ok(None);
         }
         let expires_at = req.now + req.lease_ttl_seconds;
@@ -118,33 +208,7 @@ impl VerifierQueueRepository for PgRepositories {
         };
 
         let created_at: f64 = row.try_get("created_at")?;
-        let job = ClaimedVerificationJob {
-            job_id: row.try_get("job_id")?,
-            kind: row.try_get("kind")?,
-            backend: row.try_get("backend")?,
-            job_class: row.try_get("job_class")?,
-            memory_tier: row.try_get("memory_tier")?,
-            source: row.try_get("source")?,
-            expected_signature: row.try_get("expected_signature")?,
-            allow_sorry: row.try_get::<i32, _>("allow_sorry")? != 0,
-            target_module: row.try_get("target_module")?,
-            allowed_imports: row.try_get::<Json<Vec<String>>, _>("allowed_imports")?.0,
-            required_imports: row.try_get::<Json<Vec<String>>, _>("required_imports")?.0,
-            required_modules: row.try_get::<Json<Vec<String>>, _>("required_modules")?.0,
-            overlay_modules: row.try_get::<Json<Vec<String>>, _>("overlay_modules")?.0,
-            overlay_profile: row.try_get("overlay_profile")?,
-            audit_target: row.try_get("audit_target")?,
-            task_id: row.try_get("task_id")?,
-            node_id: row.try_get("node_id")?,
-            worker_id: row.try_get("worker_id")?,
-            lease_epoch: row.try_get("lease_epoch")?,
-            lease_expires_at: row.try_get("lease_expires_at")?,
-            attempts: row.try_get("attempts")?,
-            max_attempts: row.try_get("max_attempts")?,
-            priority: row.try_get("priority")?,
-            trust_tier: row.try_get("trust_tier")?,
-        };
-
+        let job = ClaimedVerificationJob::decode(&row)?;
         let wait_seconds = (req.now - created_at).max(0.0);
         let retry = i32::from(job.attempts > 1);
         sqlx::query(INSERT_VERIFICATION_ATTEMPT)
@@ -157,6 +221,10 @@ impl VerifierQueueRepository for PgRepositories {
             .bind(&req.environment_pin)
             .execute(&mut *tx)
             .await?;
+
+        if let Some(key) = key {
+            key.store(&mut tx, &job).await?;
+        }
 
         sqlx::query(INCREMENT_WORKER_ACTIVE_JOBS)
             .bind(&req.worker_id)
@@ -198,183 +266,7 @@ impl VerifierQueueRepository for PgRepositories {
         &self,
         req: &CompleteVerificationJobRequest,
     ) -> Result<(), DataError> {
-        let mut tx = self.pool.begin_read_write().await?;
-        let locked = sqlx::query(LOCK_VERIFICATION_JOB_FOR_COMPLETION)
-            .bind(&req.job_id)
-            .bind(&req.worker_id)
-            .bind(req.lease_epoch)
-            .bind(req.now)
-            .fetch_optional(&mut *tx)
-            .await?;
-        let Some(locked) = locked else {
-            return Err(stale_lease("verification job"));
-        };
-        let started_at: Option<f64> = locked.try_get("started_at")?;
-        let required_replicas: i32 = locked.try_get("required_replicas")?;
-        let attempts: i32 = locked.try_get("attempts")?;
-        let max_attempts: i32 = locked.try_get("max_attempts")?;
-        let worker_member_id: Option<String> = locked.try_get("worker_member_id")?;
-
-        let updated: Option<Option<f64>> = match req.terminal_status {
-            VerificationTerminalStatus::Requeue => {
-                sqlx::query_scalar(REQUEUE_VERIFICATION_JOB)
-                    .bind(&req.result_json)
-                    .bind(&req.execution_class)
-                    .bind(&req.job_id)
-                    .bind(&req.worker_id)
-                    .bind(req.lease_epoch)
-                    .bind(req.now)
-                    .fetch_optional(&mut *tx)
-                    .await?
-            }
-            VerificationTerminalStatus::Done | VerificationTerminalStatus::Failed
-                if required_replicas > 1 =>
-            {
-                let mut replica_members: Vec<String> =
-                    serde_json::from_str(&locked.try_get::<String, _>("replica_members")?)
-                        .map_err(|err| {
-                            DataError::Decode(format!("invalid replica_members: {err}"))
-                        })?;
-                let mut replicas: Vec<serde_json::Value> =
-                    serde_json::from_str(&locked.try_get::<String, _>("replicas")?)
-                        .map_err(|err| DataError::Decode(format!("invalid replicas: {err}")))?;
-                let voter_id = replica_voter_id(worker_member_id.as_deref(), &req.worker_id);
-                if req.counts_toward_job_outcome == Some(true)
-                    && !replica_members.contains(&voter_id)
-                {
-                    let receipt = crate::quorum::receipt(req.result_json.as_deref())?;
-                    replicas.push(receipt);
-                    replica_members.push(voter_id);
-                }
-                let quorum_reached = replicas.len() >= required_replicas as usize;
-                let matching_quorum = quorum_reached && crate::quorum::agree(&replicas);
-                let quorum_conflict = quorum_reached && !matching_quorum;
-                // Successful replica votes do not consume the retry budget. Keep
-                // this aligned with the lease reclaimer, which subtracts accepted
-                // replica members before deciding whether attempts are exhausted.
-                let retries_used = attempts.saturating_sub(replica_members.len() as i32);
-                let attempts_exhausted = retries_used >= max_attempts;
-                let encoded_replicas = serde_json::to_string(&replicas)
-                    .map_err(|err| DataError::Decode(format!("encode replicas: {err}")))?;
-                let encoded_members = serde_json::to_string(&replica_members)
-                    .map_err(|err| DataError::Decode(format!("encode replica_members: {err}")))?;
-
-                if matching_quorum || quorum_conflict {
-                    let status = if quorum_conflict {
-                        "FAILED"
-                    } else {
-                        match req.terminal_status {
-                            VerificationTerminalStatus::Done => "DONE",
-                            VerificationTerminalStatus::Failed => "FAILED",
-                            VerificationTerminalStatus::Requeue => unreachable!(),
-                        }
-                    };
-                    let result_json = if quorum_conflict {
-                        Some(
-                            serde_json::json!({
-                                "ok": false,
-                                "quorum_conflict": true,
-                                "required_replicas": required_replicas,
-                                "replica_members": replica_members,
-                            })
-                            .to_string(),
-                        )
-                    } else {
-                        req.result_json.clone()
-                    };
-                    let completion_digest = if quorum_conflict {
-                        None
-                    } else {
-                        req.completion_digest.clone()
-                    };
-                    sqlx::query_scalar(FINISH_QUORUM_VERIFICATION_JOB)
-                        .bind(status)
-                        .bind(req.now)
-                        .bind(result_json)
-                        .bind(completion_digest)
-                        .bind(&req.execution_class)
-                        .bind(&encoded_replicas)
-                        .bind(&encoded_members)
-                        .bind(i32::from(quorum_conflict))
-                        .bind(&req.job_id)
-                        .bind(&req.worker_id)
-                        .bind(req.lease_epoch)
-                        .bind(req.now)
-                        .fetch_optional(&mut *tx)
-                        .await?
-                } else if attempts_exhausted {
-                    sqlx::query_scalar(EXPIRE_QUORUM_VERIFICATION_JOB)
-                        .bind(req.now)
-                        .bind(&encoded_replicas)
-                        .bind(&encoded_members)
-                        .bind(&req.job_id)
-                        .bind(&req.worker_id)
-                        .bind(req.lease_epoch)
-                        .bind(req.now)
-                        .fetch_optional(&mut *tx)
-                        .await?
-                } else {
-                    sqlx::query_scalar(REQUEUE_QUORUM_VERIFICATION_JOB)
-                        .bind(&encoded_replicas)
-                        .bind(&encoded_members)
-                        .bind(&req.job_id)
-                        .bind(&req.worker_id)
-                        .bind(req.lease_epoch)
-                        .bind(req.now)
-                        .fetch_optional(&mut *tx)
-                        .await?
-                }
-            }
-            VerificationTerminalStatus::Done | VerificationTerminalStatus::Failed => {
-                let status = match req.terminal_status {
-                    VerificationTerminalStatus::Done => "DONE",
-                    VerificationTerminalStatus::Failed => "FAILED",
-                    VerificationTerminalStatus::Requeue => unreachable!(),
-                };
-                sqlx::query_scalar(FINISH_VERIFICATION_JOB)
-                    .bind(status)
-                    .bind(req.now)
-                    .bind(&req.result_json)
-                    .bind(&req.completion_digest)
-                    .bind(&req.execution_class)
-                    .bind(&req.job_id)
-                    .bind(&req.worker_id)
-                    .bind(req.lease_epoch)
-                    .bind(req.now)
-                    .fetch_optional(&mut *tx)
-                    .await?
-            }
-        };
-
-        let Some(_) = updated else {
-            return Err(stale_lease("verification job"));
-        };
-
-        let duration_seconds = started_at.map(|start| (req.now - start).max(0.0));
-        let retryable = req.retryable.map(i32::from);
-        let counts = req.counts_toward_job_outcome.map(i32::from);
-        sqlx::query(FINISH_VERIFICATION_ATTEMPT)
-            .bind(req.now)
-            .bind(&req.completion_digest)
-            .bind(&req.execution_class)
-            .bind(retryable)
-            .bind(counts)
-            .bind(duration_seconds)
-            .bind(&req.job_id)
-            .bind(req.lease_epoch)
-            .execute(&mut *tx)
-            .await?;
-
-        // Do NOT decrement verifier_workers.active_jobs here: the PostgreSQL trigger
-        // `release_verifier_slot` decrements it automatically when status leaves 'CLAIMED'.
-        emit_notify(
-            &mut tx,
-            &self.notify_channel,
-            &format!("verification_completed:{}", req.job_id),
-        )
-        .await?;
-        tx.commit().await?;
-        Ok(())
+        self.commit_attempt(req, None).await.map(|_| ())
     }
 
     async fn claim_certificate_job(
@@ -652,7 +544,19 @@ UPDATE verifier_workers
 SET active_jobs = LEAST(max_concurrency, active_jobs + 1)
 WHERE worker_id = $1";
 
-const CLAIM_VERIFICATION_JOB: &str = "
+macro_rules! claimed_fields {
+    () => { "j.job_id, j.kind, j.backend, j.job_class, j.memory_tier, j.source,
+          j.expected_signature, j.allow_sorry, j.target_module, j.task_id, j.node_id,
+          j.allowed_imports::jsonb AS allowed_imports, j.required_imports::jsonb AS required_imports,
+          j.required_modules::jsonb AS required_modules, j.overlay_modules::jsonb AS overlay_modules,
+          j.overlay_profile, j.audit_target,
+          j.worker_id, j.lease_epoch, j.lease_expires_at, j.attempts, j.max_attempts,
+          j.priority, j.trust_tier, j.created_at" };
+}
+
+mod replay;
+
+const CLAIM_VERIFICATION_JOB: &str = concat!("
 WITH candidate AS (
     SELECT job_id
     FROM verification_jobs AS job
@@ -755,28 +659,12 @@ SET status = 'CLAIMED',
     first_claimed_at = COALESCE(j.first_claimed_at, $5)
 FROM candidate
 WHERE j.job_id = candidate.job_id
-RETURNING j.job_id, j.kind, j.backend, j.job_class, j.memory_tier, j.source,
-          j.expected_signature, j.allow_sorry, j.target_module, j.task_id, j.node_id,
-          j.allowed_imports::jsonb AS allowed_imports, j.required_imports::jsonb AS required_imports,
-          j.required_modules::jsonb AS required_modules, j.overlay_modules::jsonb AS overlay_modules,
-          j.overlay_profile, j.audit_target,
-          j.worker_id, j.lease_epoch, j.lease_expires_at, j.attempts, j.max_attempts,
-          j.priority, j.trust_tier, j.created_at";
+RETURNING ", claimed_fields!());
 
 const INSERT_VERIFICATION_ATTEMPT: &str = "
 INSERT INTO verification_attempts(
     job_id, epoch, worker_id, member_id, wait_seconds, retry, environment_pin
 ) VALUES ($1, $2, $3, $4, $5, $6, $7)";
-
-const LOCK_VERIFICATION_JOB_FOR_COMPLETION: &str = "
-SELECT started_at, required_replicas, replicas, replica_members, worker_member_id, attempts, max_attempts
-FROM verification_jobs
-WHERE job_id = $1
-  AND status = 'CLAIMED'
-  AND worker_id = $2
-  AND lease_epoch = $3
-  AND lease_expires_at > $4
-FOR UPDATE";
 
 const HEARTBEAT_VERIFICATION_JOB: &str = "
 UPDATE verification_jobs
@@ -787,119 +675,6 @@ WHERE job_id = $2
   AND lease_epoch = $4
   AND lease_expires_at > $5
 RETURNING lease_expires_at";
-
-const FINISH_VERIFICATION_JOB: &str = "
-UPDATE verification_jobs
-SET status = $1,
-    source = '',
-    completed_at = $2,
-    result_json = $3,
-    completion_digest = $4,
-    execution_class = $5
-WHERE job_id = $6
-  AND status = 'CLAIMED'
-  AND worker_id = $7
-  AND lease_epoch = $8
-  AND lease_expires_at > $9
-RETURNING started_at";
-
-const FINISH_QUORUM_VERIFICATION_JOB: &str = "
-UPDATE verification_jobs
-SET status = $1,
-    source = '',
-    completed_at = $2,
-    result_json = $3,
-    completion_digest = $4,
-    execution_class = $5,
-    replicas = $6,
-    replica_members = $7,
-    quorum_conflict = $8
-WHERE job_id = $9
-  AND status = 'CLAIMED'
-  AND worker_id = $10
-  AND lease_epoch = $11
-  AND lease_expires_at > $12
-RETURNING started_at";
-
-const REQUEUE_QUORUM_VERIFICATION_JOB: &str = "
-UPDATE verification_jobs
-SET status = 'QUEUED',
-    worker_id = NULL,
-    worker_member_id = NULL,
-    worker_admission = NULL,
-    claim_id = NULL,
-    started_at = NULL,
-    lease_expires_at = NULL,
-    affinity_until = NULL,
-    replicas = $1,
-    replica_members = $2
-WHERE job_id = $3
-  AND status = 'CLAIMED'
-  AND worker_id = $4
-  AND lease_epoch = $5
-  AND lease_expires_at > $6
-RETURNING started_at";
-
-const EXPIRE_QUORUM_VERIFICATION_JOB: &str = "
-UPDATE verification_jobs
-SET status = 'EXPIRED',
-    source = '',
-    completed_at = $1,
-    worker_id = NULL,
-    worker_member_id = NULL,
-    worker_admission = NULL,
-    claim_id = NULL,
-    started_at = NULL,
-    lease_expires_at = NULL,
-    affinity_until = NULL,
-    replicas = $2,
-    replica_members = $3
-WHERE job_id = $4
-  AND status = 'CLAIMED'
-  AND worker_id = $5
-  AND lease_epoch = $6
-  AND lease_expires_at > $7
-RETURNING started_at";
-
-// Capture the attempt start time while locking the claimed row. PostgreSQL 16
-// RETURNING exposes the updated row, whose start time has already been cleared.
-const REQUEUE_VERIFICATION_JOB: &str = "
-WITH claimed AS (
-    SELECT job_id, started_at
-    FROM verification_jobs
-    WHERE job_id = $3
-      AND status = 'CLAIMED'
-      AND worker_id = $4
-      AND lease_epoch = $5
-      AND lease_expires_at > $6
-    FOR UPDATE
-)
-UPDATE verification_jobs j
-SET status = 'QUEUED',
-    worker_id = NULL,
-    worker_member_id = NULL,
-    worker_admission = NULL,
-    claim_id = NULL,
-    started_at = NULL,
-    lease_expires_at = NULL,
-    affinity_until = NULL,
-    result_json = COALESCE($1, j.result_json),
-    execution_class = COALESCE($2, j.execution_class)
-FROM claimed
-WHERE j.job_id = claimed.job_id
-RETURNING claimed.started_at";
-
-const FINISH_VERIFICATION_ATTEMPT: &str = "
-UPDATE verification_attempts
-SET finished_at = $1,
-    completion_digest = $2,
-    execution_class = $3,
-    retryable = $4,
-    counts_toward_job_outcome = $5,
-    duration_seconds = $6
-WHERE job_id = $7
-  AND epoch = $8
-  AND finished_at IS NULL";
 
 // Keep the admitted lease and the matching task version stable through claim.
 // Hash the exact UTF-8 bytes the Worker will receive.

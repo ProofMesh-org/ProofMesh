@@ -1,5 +1,8 @@
 //! Phase 2 Verifier worker registry, admission grants, outcome counters, and cooldowns.
 
+mod outcome;
+pub(super) use outcome::apply_worker_outcome;
+
 use super::*;
 use crate::notify::emit_notify;
 use async_trait::async_trait;
@@ -122,6 +125,13 @@ pub trait VerifierWorkerRepository: Send + Sync {
             .await?
             .map(|job| (job.attempts, job.max_attempts)))
     }
+
+    /// Commit the report, counters and cooldown together or acknowledge an
+    /// exact replay without reapplying any side effects.
+    async fn commit_verification_report(
+        &self,
+        report: &VerificationReport<'_>,
+    ) -> Result<CompletionDisposition, DataError>;
 
     async fn record_worker_outcome(
         &self,
@@ -299,12 +309,11 @@ impl VerifierWorkerRepository for PgRepositories {
             return Ok((record, change.response));
         }
 
-        let updated = sqlx::query(UPSERT_WORKER)
+        let stored: Option<i32> = sqlx::query_scalar(UPSERT_WORKER)
             .bind(&req.worker_id)
             .bind(&req.member_id)
             .bind(&req.backend)
             .bind(req.max_concurrency)
-            .bind(req.active_jobs)
             .bind(&capabilities_json)
             .bind(req.now)
             .bind(&req.worker_version)
@@ -314,12 +323,15 @@ impl VerifierWorkerRepository for PgRepositories {
             .bind(&req.hardware)
             .bind(req.hardware_at)
             .bind(change.register_instance.is_some())
-            .execute(&mut *tx)
+            .fetch_optional(&mut *tx)
             .await?;
-        if updated.rows_affected() == 0 {
+        let Some(stored) = stored else {
             return Err(DataError::Conflict(
                 "worker_id registered to another member".into(),
             ));
+        };
+        if stored != req.active_jobs {
+            capacity::reconcile_slots(&mut tx, &req.worker_id).await?;
         }
 
         if let Some((instance, generation)) = change.register_instance {
@@ -429,61 +441,19 @@ impl VerifierWorkerRepository for PgRepositories {
         .transpose()
     }
 
+    async fn commit_verification_report(
+        &self,
+        report: &VerificationReport<'_>,
+    ) -> Result<CompletionDisposition, DataError> {
+        self.commit_attempt(report.request, Some(report)).await
+    }
+
     async fn record_worker_outcome(
         &self,
         update: &RecordWorkerOutcome,
     ) -> Result<WorkerControlRecord, DataError> {
         let mut tx = self.pool.begin_read_write().await?;
-        let lean_diag = i32::from(update.execution_class == Some(ExecutionClass::LeanDiag));
-        let env_fault = i32::from(update.execution_class == Some(ExecutionClass::EnvFault));
-        let resource = i32::from(update.execution_class == Some(ExecutionClass::ResourceLimit));
-        let transport = i32::from(update.execution_class == Some(ExecutionClass::Transport));
-        let normal = update.ok || update.execution_class == Some(ExecutionClass::LeanDiag);
-
-        let result = sqlx::query(UPDATE_WORKER_OUTCOME)
-            .bind(i32::from(update.ok))
-            .bind(lean_diag)
-            .bind(env_fault)
-            .bind(resource)
-            .bind(transport)
-            .bind(update.duration_ms.max(0))
-            .bind(update.now)
-            .bind(env_fault)
-            .bind(&update.worker_id)
-            .execute(&mut *tx)
-            .await?;
-        if result.rows_affected() == 0 {
-            return Err(DataError::NotFound(format!("worker {}", update.worker_id)));
-        }
-
-        if normal {
-            // A completion from an earlier claim cannot lift an active cooldown.
-            sqlx::query(RESET_EXPIRED_COOLDOWN_ON_HEALTHY_COMPLETION)
-                .bind(update.now)
-                .bind(&update.worker_id)
-                .execute(&mut *tx)
-                .await?;
-        }
-
-        if let Some(until) = update.auto_cooldown_until {
-            let reason = update
-                .auto_cooldown_reason
-                .as_deref()
-                .unwrap_or("ENV_FAULT_STREAK");
-            let level = update.auto_cooldown_level.unwrap_or(1);
-            sqlx::query(APPLY_AUTO_COOLDOWN)
-                .bind(until)
-                .bind(reason)
-                .bind(level)
-                .bind(&update.worker_id)
-                .execute(&mut *tx)
-                .await?;
-        }
-
-        if let Some(ref event) = update.health_event {
-            insert_health_event(&mut tx, event).await?;
-        }
-
+        apply_worker_outcome(&mut tx, update).await?;
         let record = fetch_worker_control(&mut tx, &update.worker_id)
             .await?
             .ok_or_else(|| DataError::NotFound(format!("worker {}", update.worker_id)))?;
@@ -822,15 +792,14 @@ FOR UPDATE";
 
 const UPSERT_WORKER: &str = "
 INSERT INTO verifier_workers(
-    worker_id, member_id, backend, max_concurrency, active_jobs,
+    worker_id, member_id, backend, max_concurrency,
     capabilities, last_heartbeat_at, worker_version, trusted,
     memory_tier, available_memory_bytes, hardware, hardware_at
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
 ON CONFLICT(worker_id) DO UPDATE SET
     trusted = EXCLUDED.trusted,
     backend = EXCLUDED.backend,
     max_concurrency = EXCLUDED.max_concurrency,
-    active_jobs = EXCLUDED.active_jobs,
     capabilities = EXCLUDED.capabilities,
     worker_version = EXCLUDED.worker_version,
     memory_tier = EXCLUDED.memory_tier,
@@ -838,13 +807,14 @@ ON CONFLICT(worker_id) DO UPDATE SET
     -- A newly accepted instance may have a different clock. Otherwise preserve
     -- the newest complete pair, even when the heartbeat itself is newer.
     hardware = CASE WHEN EXCLUDED.hardware IS NOT NULL AND EXCLUDED.hardware_at IS NOT NULL
-        AND ($14 OR verifier_workers.hardware_at IS NULL OR EXCLUDED.hardware_at > verifier_workers.hardware_at)
+        AND ($13 OR verifier_workers.hardware_at IS NULL OR EXCLUDED.hardware_at > verifier_workers.hardware_at)
         THEN EXCLUDED.hardware ELSE verifier_workers.hardware END,
     hardware_at = CASE WHEN EXCLUDED.hardware IS NOT NULL AND EXCLUDED.hardware_at IS NOT NULL
-        AND ($14 OR verifier_workers.hardware_at IS NULL OR EXCLUDED.hardware_at > verifier_workers.hardware_at)
+        AND ($13 OR verifier_workers.hardware_at IS NULL OR EXCLUDED.hardware_at > verifier_workers.hardware_at)
         THEN EXCLUDED.hardware_at ELSE verifier_workers.hardware_at END,
     last_heartbeat_at = EXCLUDED.last_heartbeat_at
-WHERE verifier_workers.member_id IS NOT DISTINCT FROM EXCLUDED.member_id";
+WHERE verifier_workers.member_id IS NOT DISTINCT FROM EXCLUDED.member_id
+RETURNING active_jobs";
 
 const SELECT_WORKER_BY_ID: &str = "
 SELECT

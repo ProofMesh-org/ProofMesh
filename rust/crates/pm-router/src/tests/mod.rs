@@ -1338,6 +1338,7 @@ impl VerifierControlService for StubVerifier {
             health_status: "LEGACY".to_string(),
             protocol_version: Some(2),
             effective_kinds: vec!["L1".to_string(), "AXIOMS".to_string()],
+            verification_replay: false,
             inventory_batch: None,
             selfcheck: Default::default(),
         })

@@ -523,3 +523,174 @@ def test_runtime_argv_never_emits_legacy_backend(runtime, expect_mock):
     argv = build_worker.runtime_argv(dict(runtime))
     assert "--backend" not in argv
     assert ("--dev-mock" in argv) is expect_mock
+
+
+def test_worker_replays_one_claim_and_one_compilation_after_lost_replies(monkeypatch):
+    worker = VerifierWorker("http://127.0.0.1:9", backend="mock", selfcheck_interval=0)
+    requests = {"heartbeat": [], "jobs/claim": [], "jobs/job-1/complete": []}
+    failures = {"heartbeat": 2, "jobs/claim": 1, "jobs/job-1/complete": 1}
+    executions, waits = [], []
+
+    def post(path, payload, timeout=10):
+        deliveries = requests[path]
+        deliveries.append((json.loads(json.dumps(payload)), timeout))
+        if len(deliveries) == failures[path]:
+            raise ConnectionResetError("lost reply")
+        if path == "heartbeat":
+            return {"ok": True, "verification_replay": True}
+        if path == "jobs/claim":
+            return {"job": _leased_verification_job()}
+        return {"ok": True}
+
+    def run(job, lease_lost):
+        executions.append(job["job_id"])
+        return {"result": {"ok": True, "backend": "mock"}}
+
+    monkeypatch.setattr(worker, "_post", post)
+    monkeypatch.setattr(worker, "_hardware_for_heartbeat", lambda: None)
+    monkeypatch.setattr(worker, "_verification_result", run)
+    monkeypatch.setattr(worker.stop_event, "wait", waits.append)
+    worker._heartbeat()
+    worker._heartbeat()
+    assert worker.run_once(wait_seconds=15)
+    assert executions == ["job-1"]
+    (first, first_timeout), (retry, retry_timeout) = requests["jobs/claim"]
+    assert first["wait_seconds"] == 15 and first["claim_id"]
+    assert retry == dict(first, wait_seconds=0)
+    assert first_timeout == 15 + worker_module.REPLAY_TIMEOUT
+    assert retry_timeout == worker_module.REPLAY_TIMEOUT
+    assert len(requests["heartbeat"]) == 3
+    assert requests["heartbeat"][1][0] == requests["heartbeat"][2][0]
+    first, retry = requests["jobs/job-1/complete"]
+    assert first == retry
+    assert first[0]["lease_epoch"] == 1
+    assert worker._active == worker._in_flight == 0
+    assert len(waits) == 3 and all(0.125 <= delay <= 0.25 for delay in waits)
+
+
+@pytest.mark.parametrize("marker", [None, False, 1, "true"])
+def test_worker_does_not_assume_old_hosts_can_replay(monkeypatch, marker):
+    worker = VerifierWorker("http://127.0.0.1:9", backend="mock", selfcheck_interval=0)
+    worker._verification_replay = True
+    seen = []
+
+    def post(path, payload, timeout=10):
+        if path == "heartbeat":
+            return {"ok": True, "verification_replay": marker}
+        seen.append((path, payload, timeout))
+        raise ConnectionResetError()
+
+    monkeypatch.setattr(worker, "_hardware_for_heartbeat", lambda: None)
+    monkeypatch.setattr(worker, "_post", post)
+    monkeypatch.setattr(worker.stop_event, "wait", lambda _: pytest.fail("unexpected retry"))
+    worker._heartbeat()
+    with pytest.raises(ConnectionResetError):
+        worker.run_once(wait_seconds=15)
+    assert len(seen) == 1
+    assert seen[0][0] == "jobs/claim" and seen[0][2] == 25
+    assert worker._claim_ids.value == seen[0][1]["claim_id"]
+
+
+@pytest.mark.parametrize("code", [400, 401, 403, 409, 429])
+def test_verification_replay_respects_http_rejection(monkeypatch, code):
+    worker = VerifierWorker("http://127.0.0.1:9", backend="mock", selfcheck_interval=0)
+    worker._verification_replay = True
+    seen = []
+
+    def post(path, payload, timeout=10):
+        seen.append(path)
+        if path == "jobs/claim":
+            return {"job": _leased_verification_job()}
+        raise worker_module.HTTPError("", code, "rejected", {}, None)
+
+    monkeypatch.setattr(worker, "_post", post)
+    monkeypatch.setattr(worker, "_verification_result", lambda *_: {"result": {"ok": True}})
+    monkeypatch.setattr(worker.stop_event, "wait", lambda _: pytest.fail("unexpected retry"))
+    with pytest.raises(worker_module.HTTPError) as caught:
+        worker.run_once()
+    assert caught.value.code == code
+    assert seen == ["jobs/claim", "jobs/job-1/complete"]
+
+
+def test_verification_retry_has_one_deadline_and_no_further_legacy_loop(monkeypatch):
+    worker = VerifierWorker("http://127.0.0.1:9", backend="mock", selfcheck_interval=0)
+    worker._verification_replay = True
+    clock, timeouts, delays = [100.0], [], []
+
+    def post(path, payload, timeout=10):
+        if path == "jobs/claim":
+            return {"job": _leased_verification_job()}
+        timeouts.append(timeout)
+        clock[0] += timeout
+        raise worker_module.HTTPError("", 502, "unavailable", {}, None)
+
+    def wait(delay):
+        delays.append(delay)
+        clock[0] += delay
+
+    monkeypatch.setattr(worker_module.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(worker_module.random, "uniform", lambda low, high: high)
+    monkeypatch.setattr(worker, "_post", post)
+    monkeypatch.setattr(worker, "_verification_result", lambda *_: {"result": {"ok": True}})
+    monkeypatch.setattr(worker.stop_event, "wait", wait)
+    with pytest.raises(worker_module.HTTPError):
+        worker.run_once()
+    assert delays == [0.25, 0.5]
+    assert timeouts == [1.5, 1.5, 0.75]
+    assert clock[0] == 100.0 + worker_module.REPLAY_BUDGET
+    assert worker._active == worker._in_flight == 0
+
+
+def test_retry_stops_on_shutdown_or_downgrade(monkeypatch):
+    worker = VerifierWorker("http://127.0.0.1:9", backend="mock", selfcheck_interval=0)
+    calls = []
+
+    def post(path, payload, timeout=10):
+        calls.append(path)
+        raise ConnectionResetError()
+
+    def downgrade(_delay):
+        worker._verification_replay = False
+
+    monkeypatch.setattr(worker, "_post", post)
+    for wait in [lambda _: True, downgrade]:
+        worker._verification_replay = True
+        monkeypatch.setattr(worker.stop_event, "wait", wait)
+        with pytest.raises(ConnectionResetError):
+            worker._post_replayable("jobs/job-1/heartbeat", {})
+    assert calls == ["jobs/job-1/heartbeat"] * 2
+
+
+@pytest.mark.parametrize(("path", "bad", "good"), [
+    ("jobs/claim", {"job": {"lease_epoch": 1}}, {"job": None}),
+    ("jobs/job-1/complete", {}, {"ok": True}),
+    ("heartbeat", None, {"ok": True}),
+])
+def test_negotiated_replay_requires_a_valid_reply(monkeypatch, path, bad, good):
+    worker = VerifierWorker("http://127.0.0.1:9", backend="mock", selfcheck_interval=0)
+    worker._verification_replay = True
+    replies = iter([bad, good])
+    waits = []
+    monkeypatch.setattr(worker, "_post", lambda *a, **k: next(replies))
+    monkeypatch.setattr(worker.stop_event, "wait", waits.append)
+    assert worker._post_replayable(path, {}) == good
+    assert len(waits) == 1
+
+
+@pytest.mark.parametrize("certificate", [True, False])
+def test_verified_retry_does_not_replay_other_queue_claims(monkeypatch, certificate):
+    worker = VerifierWorker("http://127.0.0.1:9", backend="mock", selfcheck_interval=0)
+    worker._verification_replay = True
+    worker.build_enabled = True
+    paths = []
+
+    def post(path, payload, timeout=10):
+        paths.append(path)
+        raise ConnectionResetError()
+
+    monkeypatch.setattr(worker, "_claim_session", lambda: ({}, "heavy" if certificate else "basic"))
+    monkeypatch.setattr(worker, "_post", post)
+    monkeypatch.setattr(worker.stop_event, "wait", lambda _: pytest.fail("unexpected retry"))
+    with pytest.raises(ConnectionResetError):
+        worker.run_once()
+    assert paths == ["certificates/claim" if certificate else "builds/claim"]

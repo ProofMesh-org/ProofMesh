@@ -148,6 +148,12 @@
       "name": "project-workbenches",
       "sql": "migrations/0016-project-workbenches.sql",
       "checksum": "c5e7f361037d7b339d2914795dbdfa3a9fe4fcc8c29e01d520e5b026464f653c"
+    },
+    {
+      "version": 17,
+      "name": "verifier-replay",
+      "sql": "migrations/0017-verifier-replay.sql",
+      "checksum": "5d108cf80a012175e346b7bbc43eb3e785fadb3b8b246ff01c14279d7ae8d44e"
     }
   ]
 }

@@ -52,6 +52,10 @@ LOG = logging.getLogger(__name__)
 TRANSPORT_ERRORS = (OSError, HTTPException, ValueError)
 CERTIFICATE_IO_BUDGET = 60
 MAX_RETRY_DELAY = 15
+# Leave headroom for the proxy switch within the five-second recovery target.
+REPLAY_BUDGET = 4.5
+REPLAY_TIMEOUT = 1.5
+REPLAY_ATTEMPTS = 9
 SELFCHECK_RETRY_MIN = 15
 SELFCHECK_RETRY_MAX = 300
 ONCE_ADMISSION_RETRIES = 6
@@ -62,6 +66,14 @@ INVENTORY_HEARTBEAT_TIMEOUT = 30
 CERTIFICATE_PROBE_MODULE = "Conjectures.Demo.ProofMeshCertificateProbe"
 PROBE_ERROR_BODY_BYTES = 2048
 PROBE_HOST_TIMEOUT = 30
+
+
+def _transient_verifier_error(exc):
+    if isinstance(exc, HTTPError):
+        return exc.code in (500, 502, 503, 504)
+    if isinstance(getattr(exc, "reason", exc), ssl.SSLError):
+        return False
+    return isinstance(exc, (OSError, HTTPException, json.JSONDecodeError))
 
 
 def _read_error_body(exc):
@@ -212,6 +224,7 @@ class VerifierWorker:
         self._selfcheck_generation = None
         self._selfcheck_retired = False
         self._shared_drafts_confirmed = False
+        self._verification_replay = False
         self._selfcheck_due = 0
         self._selfcheck_retry = SELFCHECK_RETRY_MIN
         self._seen_env_cooldown = None
@@ -283,6 +296,41 @@ class VerifierWorker:
 
     def _post(self, path, payload, timeout=10):
         return self._request(path, payload, timeout)
+
+    def _post_replayable(self, path, payload, *, wait_seconds=0):
+        """Retry a negotiated verifier operation with its original identity."""
+        deadline = time.monotonic() + wait_seconds + REPLAY_BUDGET
+        for attempt in range(1, REPLAY_ATTEMPTS + 1):
+            timeout = min(wait_seconds + REPLAY_TIMEOUT, deadline - time.monotonic())
+            if timeout <= 0:
+                raise TimeoutError("verification retry budget exhausted")
+            try:
+                reply = self._post(path, payload, timeout=timeout)
+                if not isinstance(reply, dict):
+                    raise HTTPException("missing verification response")
+                if path == "jobs/claim":
+                    if "job" not in reply or (reply["job"] is not None and self._claim_wire_errors(reply["job"])):
+                        raise HTTPException("missing verification lease")
+                elif reply.get("ok") is not True:
+                    raise HTTPException("missing verification acknowledgement")
+                return reply
+            except TRANSPORT_ERRORS as exc:
+                if (not _transient_verifier_error(exc) or attempt == REPLAY_ATTEMPTS
+                        or not self._verification_replay):
+                    raise
+                # The initial, deliberate long poll is not extra retry time.
+                # A retry looks up the first grant without waiting for new work.
+                now = time.monotonic()
+                deadline = min(deadline, now + REPLAY_BUDGET)
+                ceiling = min(1.0, 0.25 * 2 ** (attempt - 1))
+                delay = random.uniform(ceiling / 2, ceiling)
+                if now + delay >= deadline or self.stop_event.wait(delay) or not self._verification_replay:
+                    raise
+                if wait_seconds:
+                    payload = dict(payload, wait_seconds=0)
+                    wait_seconds = 0
+                LOG.warning("Retrying verifier %s after %s (attempt %d)",
+                            path.rsplit("/", 1)[-1], type(exc).__name__, attempt + 1)
 
     def _claim_session(self):
         if not self.admission:
@@ -523,6 +571,8 @@ class VerifierWorker:
                 payload["active_jobs"] = self._active
             if len(pages) > 1:
                 response = self._post("heartbeat", payload, timeout=INVENTORY_HEARTBEAT_TIMEOUT)
+            elif self._verification_replay and not start_selfcheck:
+                response = self._post_replayable("heartbeat", payload)
             else:
                 response = self._post("heartbeat", payload)
             response = response or {}
@@ -578,6 +628,7 @@ class VerifierWorker:
                                            or response.get("selfcheck_accepted") == result["id"]):
                     self._selfcheck_reported = result["id"]
             self._shared_drafts_confirmed = not paged_stalled and response.get("participant_shared_drafts") is True
+            self._verification_replay = not paged_stalled and response.get("verification_replay") is True
             feed = response.get("broadcasts", {})
             self._dispatch_paused = feed.get("schedule", {}).get("mode") == "pause"
             self._lock.notify_all()
@@ -651,7 +702,10 @@ class VerifierWorker:
     def _keep_lease(self, done, lease_lost, path, ownership, ttl):
         while not done.wait(ttl / 3):
             try:
-                self._post(path + "/heartbeat", ownership)
+                if path.startswith("jobs/") and self._verification_replay:
+                    self._post_replayable(path + "/heartbeat", ownership)
+                else:
+                    self._post(path + "/heartbeat", ownership)
             except TRANSPORT_ERRORS as exc:
                 if isinstance(exc, HTTPError) and exc.code in (403, 404, 409):
                     lease_lost.set()
@@ -1015,10 +1069,13 @@ class VerifierWorker:
                 if claim_id is None:
                     claim_id = uuid.uuid4().hex
                     self._claim_ids.value = claim_id
-                response = self._post("jobs/claim", dict(worker_id=self.worker_id, backend=self.verifier.backend,
-                                      kinds=kinds, classes=list(self.classes), wait_seconds=wait_seconds,
-                                      only_own=self.only_own, claim_id=claim_id, **grant, **generation),
-                                      timeout=wait_seconds + 10)
+                body = dict(worker_id=self.worker_id, backend=self.verifier.backend, kinds=kinds,
+                            classes=list(self.classes), wait_seconds=wait_seconds, only_own=self.only_own,
+                            claim_id=claim_id, **grant, **generation)
+                if self._verification_replay:
+                    response = self._post_replayable("jobs/claim", body, wait_seconds=wait_seconds)
+                else:
+                    response = self._post("jobs/claim", body, timeout=wait_seconds + 10)
                 if not isinstance(response, dict) or "job" not in response:
                     self._claim_ids.value = None
                     LOG.warning("Ignoring malformed verification claim response")
@@ -1128,9 +1185,11 @@ class VerifierWorker:
                         detail={"queue": queue_kind},
                     )
                 return False
-            for delay in (1, 2, 4):
+            replay = queue_kind == "verification" and self._verification_replay
+            submit = self._post_replayable if replay else self._post
+            for delay in ((None,) if replay else (1, 2, None)):
                 try:
-                    self._post(path + "/complete", dict(**ownership, **completion))
+                    submit(path + "/complete", dict(**ownership, **completion))
                     if is_checkpoint_enabled():
                         res_obj = completion.get("result") if isinstance(completion.get("result"), dict) else {}
                         ok_val = completion.get("ok") if "ok" in completion else (
@@ -1177,7 +1236,7 @@ class VerifierWorker:
                                 detail={"queue": queue_kind, "http_status": exc.code},
                             )
                         raise
-                    if delay == 4 or self.stop_event.wait(delay):
+                    if delay is None or self.stop_event.wait(delay):
                         raise
         finally:
             done.set()
@@ -1294,9 +1353,12 @@ class VerifierWorker:
                 delay = 1
             except (*TRANSPORT_ERRORS, subprocess.SubprocessError) as exc:
                 detail = str(exc) if isinstance(exc, (AdmissionProbeError, CertificateSessionTooShort)) else type(exc).__name__
-                LOG.warning("%s failed (%s), retrying in %ss", "Heartbeat" if heartbeat else "Claim or completion",
-                            detail, delay)
-                self.stop_event.wait(delay)
+                pending_claim = self._verification_replay and getattr(self._claim_ids, "value", None)
+                busy = (heartbeat or pending_claim) and _transient_verifier_error(exc)
+                wait = random.uniform(0.5, 1.0) if busy else delay
+                LOG.warning("%s failed (%s), retrying in %.2fs", "Heartbeat" if heartbeat else "Claim or completion",
+                            detail, wait)
+                self.stop_event.wait(wait)
                 delay = min(delay * 2, MAX_RETRY_DELAY)
             except Exception as exc:
                 if is_checkpoint_enabled():
@@ -1326,6 +1388,7 @@ class VerifierWorker:
         self._selfcheck_generation = None
         self._selfcheck_retired = False
         self._shared_drafts_confirmed = False
+        self._verification_replay = False
         self._selfcheck_result = None
         self._selfcheck_reported = None
         self._threads = [threading.Thread(target=self._loop, name=f"proofmesh-slot-{i}")

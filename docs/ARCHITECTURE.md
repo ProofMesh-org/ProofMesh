@@ -320,7 +320,7 @@ inheritance remain with #136/#166 and are not claimed as implemented here.
 
 Worker 注册与认领分别使用 `POST /api/verifiers/heartbeat` 和 `POST /api/verifiers/jobs/claim`。续租与完成使用 `POST /api/verifiers/jobs/<job_id>/heartbeat` 和 `.../complete`。这些写操作向 verifier、admin 和兼容单令牌身份开放。纯 verifier 令牌仅可读取健康状态和池状态，并执行 Worker 操作。Host 信任持有这些凭据的节点提供的编译结果。所有已认证成员可读 `GET /api/verifiers`，或运行 `proofmesh-client verifiers --url "$BASE"`。默认超过 90 秒未更新心跳显示 STALE。
 
-Host 在认领的同一写事务中，用该 `worker_id` 持有的 CLAIMED 作业数检查注册的 `max_concurrency`，容量计入该身份的全部后端和检查种类。心跳上报的 `active_jobs` 用于负载展示，延迟心跳不能释放仍有效的作业租约。未注册容量时默认一个槽位。满载时立即认领返回空作业，长轮询则等待完成通知、租约到期或轮询截止。
+Host 在认领的同一写事务中，用该 `worker_id` 持有的 CLAIMED 作业数检查注册的 `max_concurrency`，容量计入该身份的全部后端和检查种类。心跳的 `active_jobs` 是本地采样值，记录在 `reported_active`。Host 按领单与释放维护槽位。上报与存量不符时，在 Worker 行锁内核对三类队列中仍为 CLAIMED 的记录，包含等待回收的过期作业。延迟的心跳既不能释放在途槽位，也不能把已释放的槽位重新占上。未注册容量时默认一个槽位。满载时立即认领返回空作业，长轮询则等待完成通知、租约到期或轮询截止。
 
 认领请求的 `kinds` 会被收敛到该 Worker 心跳注册的 `capabilities.kinds` 之内：从未上报心跳的 Worker 只能领取 L1 与 AXIOMS，L2 必须由心跳显式声明。`capabilities` 同样是 Worker 自报数据，因此这层校验用于防止未声明能力的节点（例如没有固定镜像却请求 L2）领到作业，而不是身份或能力证明。
 

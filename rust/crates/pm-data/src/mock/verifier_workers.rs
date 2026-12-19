@@ -3,8 +3,9 @@
 
 use crate::{
     mock::{MockQueueRepo, MockQueueState, MockWorkerProfile, MockWorkerSlot},
-    DataError, HeartbeatResult, HeartbeatTransition, LeaseReclaimer, MetricsRepository,
-    SelfcheckSnapshot, VerificationJobContext, VerifierQueueRepository, VerifierWorkerRepository,
+    CompletionDisposition, DataError, HeartbeatResult, HeartbeatTransition, LeaseReclaimer,
+    MetricsRepository, SelfcheckSnapshot, VerificationJobContext, VerificationReport,
+    VerifierQueueRepository, VerifierWorkerRepository,
 };
 use async_trait::async_trait;
 use pm_domain::*;
@@ -163,11 +164,7 @@ impl MockVerifierRepo {
     }
 
     fn sync_worker_active_jobs(&self, record: &mut WorkerControlRecord) {
-        let mut slot_active = None;
-        self.queue.seed(|q| {
-            slot_active = q.workers.get(&record.worker_id).map(|w| w.active_jobs);
-        });
-        if let Some(active) = slot_active {
+        if let Some(active) = self.queue.active_jobs(&record.worker_id) {
             record.active_jobs = active;
         }
     }
@@ -333,7 +330,6 @@ impl VerifierWorkerRepository for MockVerifierRepo {
             entry.backend = req.backend.clone();
             entry.worker_version = req.worker_version.clone();
             entry.max_concurrency = req.max_concurrency;
-            entry.active_jobs = req.active_jobs;
             entry.memory_tier = req.memory_tier.clone();
             entry.available_memory_bytes = req.available_memory_bytes;
             entry.capabilities_json = capabilities_json;
@@ -355,11 +351,12 @@ impl VerifierWorkerRepository for MockVerifierRepo {
         }
 
         self.queue.seed(|q| {
+            let slot = q.workers.get(&req.worker_id);
             q.workers.insert(
                 req.worker_id.clone(),
                 MockWorkerSlot {
                     max_concurrency: req.max_concurrency,
-                    active_jobs: req.active_jobs,
+                    active_jobs: slot.map_or(0, |s| s.active_jobs),
                     last_heartbeat_at: req.now,
                 },
             );
@@ -452,6 +449,15 @@ impl VerifierWorkerRepository for MockVerifierRepo {
         Ok(found)
     }
 
+    async fn commit_verification_report(
+        &self,
+        report: &VerificationReport<'_>,
+    ) -> Result<CompletionDisposition, DataError> {
+        self.queue.complete_verification_job(report.request).await?;
+        self.record_worker_outcome(report.outcome).await?;
+        Ok(CompletionDisposition::Applied)
+    }
+
     async fn record_worker_outcome(
         &self,
         update: &RecordWorkerOutcome,
@@ -460,9 +466,7 @@ impl VerifierWorkerRepository for MockVerifierRepo {
             let Some(worker) = state.workers.get_mut(&update.worker_id) else {
                 return Err(DataError::NotFound(format!("worker {}", update.worker_id)));
             };
-            if update.ok {
-                worker.jobs_completed += 1;
-            }
+            worker.jobs_completed += i32::from(update.ok);
             match update.execution_class {
                 Some(ExecutionClass::LeanDiag) => worker.jobs_failed += 1,
                 Some(ExecutionClass::EnvFault) => worker.jobs_failed_env += 1,
@@ -603,10 +607,8 @@ impl VerifierQueueRepository for MockVerifierRepo {
         &self,
         req: &ClaimVerificationJobRequest,
     ) -> Result<Option<ClaimedVerificationJob>, DataError> {
-        if !self
-            .check_claim_instance(&req.worker_id, req.instance_id.as_deref())
-            .await?
-        {
+        let instance = req.instance_id.as_deref();
+        if !self.check_claim_instance(&req.worker_id, instance).await? {
             return Ok(None);
         }
         self.sync_worker_profile(&req.worker_id);
@@ -631,10 +633,8 @@ impl VerifierQueueRepository for MockVerifierRepo {
         &self,
         req: &ClaimCertificateJobRequest,
     ) -> Result<Option<ClaimedCertificateJob>, DataError> {
-        if !self
-            .check_claim_instance(&req.worker_id, req.instance_id.as_deref())
-            .await?
-        {
+        let instance = req.instance_id.as_deref();
+        if !self.check_claim_instance(&req.worker_id, instance).await? {
             return Ok(None);
         }
         self.sync_worker_profile(&req.worker_id);
@@ -659,10 +659,8 @@ impl VerifierQueueRepository for MockVerifierRepo {
         &self,
         req: &ClaimModuleBuildJobRequest,
     ) -> Result<Option<ClaimedModuleBuildJob>, DataError> {
-        if !self
-            .check_claim_instance(&req.worker_id, req.instance_id.as_deref())
-            .await?
-        {
+        let instance = req.instance_id.as_deref();
+        if !self.check_claim_instance(&req.worker_id, instance).await? {
             return Ok(None);
         }
         self.queue.claim_module_build_job(req).await

@@ -33,7 +33,7 @@ pub use projects::ProjectRepository;
 use rows::DecodeRow;
 use sqlx::{postgres::PgArguments, query::Query, PgConnection, Postgres};
 pub use tasks::TaskRepository;
-pub use verifier_jobs::VerifierQueueRepository;
+pub use verifier_jobs::{CompletionDisposition, VerificationReport, VerifierQueueRepository};
 pub use verifier_workers::{
     HeartbeatResult, HeartbeatTransition, SelfcheckSnapshot, SelfcheckUpdate,
     VerificationJobContext, VerifierWorkerRepository,

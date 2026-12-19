@@ -20,7 +20,6 @@
 "crates/pm-data/src/repo/nodes/claim.rs" = 1251
 "crates/pm-data/src/repo/nodes/verification.rs" = 1227
 "crates/pm-data/src/repo/planner.rs" = 1103
-"crates/pm-data/src/repo/verifier_jobs.rs" = 1099
 "crates/pm-host/src/background.rs" = 1265
 "crates/pm-host/src/config.rs" = 1409
 "crates/pm-router/src/routes/verifiers.rs" = 1115
@@ -29,7 +28,6 @@
 "crates/pm-service/src/dispatch.rs" = 1084
 "crates/pm-service/src/mcp/toolkit.rs" = 1986
 "crates/pm-service/src/phase_one_tests.rs" = 1178
-"crates/pm-service/src/verifier/mod.rs" = 1188
 "crates/pm-worker/src/inventory.rs" = 1069
 
 [mock]

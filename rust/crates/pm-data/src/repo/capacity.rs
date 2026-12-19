@@ -28,8 +28,29 @@ const WORKERS: &str = concat!("SELECT w.worker_id, w.selfcheck_interval, w.selfc
 ", live_leases!(), " AS leased
     FROM verifier_workers w");
 
-/// Call after locking the worker row. A heartbeat can lag a committed claim,
-/// while the worker may also be busy with work outside these three queues.
+/// A report may arrive before a claim reply or after a completion. It can
+/// trigger repair of drift left by older Hosts, but never sets the count.
+/// Run after the heartbeat UPSERT locks the worker, with a fresh statement
+/// snapshot. Include expired claims pending the release trigger, which still
+/// owns their decrement. Do not lock job rows in worker -> job order.
+pub(super) async fn reconcile_slots(
+    db: &mut PgConnection,
+    worker_id: &str,
+) -> Result<(), DataError> {
+    sqlx::query(
+        "WITH slots AS MATERIALIZED (
+             SELECT ((SELECT count(*) FROM verification_jobs WHERE worker_id=$1 AND status='CLAIMED')
+                   + (SELECT count(*) FROM module_build_jobs WHERE worker_id=$1 AND status='CLAIMED')
+                   + (SELECT count(*) FROM certificate_jobs WHERE worker_id=$1 AND status='CLAIMED'))::integer AS n
+         )
+         UPDATE verifier_workers w SET active_jobs=slots.n FROM slots
+         WHERE w.worker_id=$1 AND w.active_jobs <> slots.n",
+    ).bind(worker_id).execute(db).await?;
+    Ok(())
+}
+
+/// Call under the worker lock. Count live leases as a second fence, including
+/// during upgrades when earlier Hosts could overwrite the counter.
 pub(super) async fn has_slot(
     db: &mut PgConnection,
     worker_id: &str,
