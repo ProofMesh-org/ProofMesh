@@ -215,18 +215,33 @@ jobs:
           jq -e --arg sha "$GITHUB_SHA" '.channel=="dev" and .engine_commit==$sha' dist/client-bundle.json
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          # Keep the distribution history linear even across the #725 dev reset.
+          # Only the exact last published bundle may cross that boundary.
           parent=()
-          previous=origin/v3-dev-dist
-          if git rev-parse --verify --quiet "$previous"; then
-            prior=$(git show "$previous:client-bundle.json" | jq -er .engine_commit)
+          prior=none
+          if previous=$(git rev-parse --verify --quiet refs/remotes/origin/v3-dev-dist); then
+            prior=$(git show "$previous:client-bundle.json" | jq -er 'select(.channel=="dev") | .engine_commit')
             [[ "$prior" =~ ^[0-9a-f]{40}$ ]]
-            git merge-base --is-ancestor "$prior" "$GITHUB_SHA"
-            parent=(-p "$(git rev-parse "$previous")")
+            if [[ "$previous" == 56fa7fc30e3d85dcf459dc71abc279d185687e46 &&
+                  "$prior" == 6472db866303480bc4a30059ada8511e31413338 ]]; then
+              git merge-base --is-ancestor ed8f2fda0f5f2401f415e423f6d9797d662c10dd "$GITHUB_SHA"
+              live_dev=$(git ls-remote --exit-code origin refs/heads/dev | cut -f1)
+              [[ "$live_dev" == "$GITHUB_SHA" ]] || { echo "DEV tip moved during channel migration"; exit 1; }
+            elif ! git merge-base --is-ancestor "$prior" "$GITHUB_SHA"; then
+              echo "Refusing a stale or unrelated DEV installer ($prior -> $GITHUB_SHA)"
+              exit 1
+            fi
+            parent=(-p "$previous")
           fi
           export GIT_INDEX_FILE="$RUNNER_TEMP/dev.index"
           git add -f dist
           tree=$(git write-tree --prefix=dist/)
-          commit=$(git commit-tree "$tree" "${parent[@]}" -m "DEV installer for $GITHUB_SHA")
+          if [[ "$prior" == "$GITHUB_SHA" ]]; then
+            [[ "$(git rev-parse "$previous^{tree}")" == "$tree" ]] || { echo "DEV bundle changed for the same revision"; exit 1; }
+            echo "Identical DEV bundle already published"
+            exit 0
+          fi
+          commit=$(git commit-tree "$tree" "${parent[@]}" -m "DEV installer for $GITHUB_SHA" -m "Previous engine: $prior")
           git push origin "$commit:refs/heads/v3-dev-dist"
       - name: Verify anonymous DEV downloads
         run: |
