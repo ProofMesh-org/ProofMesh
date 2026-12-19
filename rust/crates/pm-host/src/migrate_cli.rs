@@ -361,7 +361,10 @@ mod tests {
         });
         assert_eq!(
             applied.applied_versions,
-            (6..=latest_version).collect::<Vec<_>>()
+            bundle.migrations[5..]
+                .iter()
+                .map(|m| m.version)
+                .collect::<Vec<_>>()
         );
         assert_eq!(applied.highest_version, latest_version);
 

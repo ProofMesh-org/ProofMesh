@@ -14,6 +14,7 @@ pub mod metrics;
 pub mod oauth;
 pub mod patrol;
 pub mod planner;
+pub mod projects;
 pub mod reflux;
 pub mod runtime;
 pub mod sync;

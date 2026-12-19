@@ -1,0 +1,183 @@
+//! Opt-in project pilot. Never forward project bodies or member credentials
+//! to the v3 fallback, including for unknown paths and disabled deployments.
+use crate::{
+    credentials, now_seconds,
+    traffic::{Query, Traffic},
+    ApiError, AppState,
+};
+use axum::{
+    extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Path, Request},
+    http::{header, request::Parts, Method, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{get, post, put},
+    Json, Router,
+};
+use pm_domain::{
+    projects::{Binding, Claim, NewWork, ProjectAction, Review, Submission},
+    DomainError,
+};
+use pm_service::{
+    auth::{AuthContext, ReadRoute},
+    projects::ProjectApi,
+};
+use serde::{de::DeserializeOwned, Deserialize};
+use std::sync::Arc;
+
+pub(crate) fn router(enabled: bool) -> Router<AppState> {
+    let app = Router::new().fallback(|| async { ApiError::not_found("project_route_not_found") });
+    if !enabled {
+        return app;
+    }
+    app.route("/", post(create_project))
+        .route("/{project}", get(project))
+        .route("/{project}/benches/{bench}", put(bind))
+        .route("/{project}/work", post(create_work))
+        .route("/{project}/work/{work}", get(work))
+        .route("/{project}/work/{work}/claim", post(claim))
+        .route("/{project}/work/{work}/deliveries", post(submit))
+        .route("/{project}/deliveries/{delivery}", get(delivery))
+        .route("/{project}/deliveries/{delivery}/review", post(review))
+        .layer(DefaultBodyLimit::max(128 * 1024))
+}
+
+struct Caller {
+    auth: AuthContext,
+    api: Arc<dyn ProjectApi>,
+    method: Method,
+    traffic: Arc<Traffic>,
+}
+
+fn public_error(error: DomainError) -> ApiError {
+    match error {
+        DomainError::Internal(_) => ApiError::internal("internal_error"),
+        DomainError::ServiceUnavailable(code) if code == "host_maintenance" => {
+            ApiError::service_unavailable("host_maintenance")
+        }
+        DomainError::ServiceUnavailable(_) => {
+            ApiError::service_unavailable("project_service_unavailable")
+        }
+        other => other.into(),
+    }
+}
+
+impl FromRequestParts<AppState> for Caller {
+    type Rejection = ApiError;
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+        let auth = state
+            .service()
+            .authorize(credentials(&parts.headers), ReadRoute::Tasks, now_seconds())
+            .await
+            .map_err(public_error)?;
+        if parts.uri.query().is_some() {
+            return Err(ApiError::bad_request("unexpected_query"));
+        }
+        let api = state
+            .projects
+            .clone()
+            .ok_or_else(|| ApiError::service_unavailable("project_service_unavailable"))?;
+        Ok(Self {
+            auth,
+            api,
+            method: parts.method.clone(),
+            traffic: state.traffic.clone(),
+        })
+    }
+}
+
+struct Input<T>(T);
+
+impl<T: DeserializeOwned> FromRequest<AppState> for Input<T> {
+    type Rejection = ApiError;
+    async fn from_request(req: Request, state: &AppState) -> Result<Self, ApiError> {
+        Json::<T>::from_request(req, state)
+            .await
+            .map(|Json(body)| Self(body))
+            .map_err(|err| match err.status() {
+                StatusCode::PAYLOAD_TOO_LARGE => {
+                    ApiError::payload_too_large("project_body_too_large")
+                }
+                StatusCode::UNSUPPORTED_MEDIA_TYPE => ApiError::new(err.status(), "expected_json"),
+                _ => ApiError::bad_request("invalid_project_json"),
+            })
+    }
+}
+
+type Reply = Result<Response, ApiError>;
+
+impl Caller {
+    async fn run(self, project: &str, action: ProjectAction) -> Reply {
+        let data = self
+            .api
+            .execute(&self.auth, project, action)
+            .await
+            .map_err(public_error)?;
+        let response = ([(header::CACHE_CONTROL, "no-store")], Json(data)).into_response();
+        if matches!(self.method, Method::GET | Method::HEAD) {
+            Ok(self
+                .traffic
+                .apply(&self.method, &self.auth, Query::PROJECTS, response))
+        } else {
+            Ok(response)
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateProject {
+    project_id: String,
+    title: String,
+    #[serde(default)]
+    members: Vec<String>,
+}
+
+async fn create_project(c: Caller, Input(input): Input<CreateProject>) -> Reply {
+    c.run(
+        &input.project_id,
+        ProjectAction::Create {
+            title: input.title,
+            members: input.members,
+        },
+    )
+    .await
+}
+async fn project(c: Caller, Path(p): Path<String>) -> Reply {
+    c.run(&p, ProjectAction::Inspect).await
+}
+async fn bind(
+    c: Caller,
+    Path((p, b)): Path<(String, String)>,
+    Input(input): Input<Binding>,
+) -> Reply {
+    c.run(&p, ProjectAction::Bind(b, input)).await
+}
+async fn create_work(c: Caller, Path(p): Path<String>, Input(input): Input<NewWork>) -> Reply {
+    c.run(&p, ProjectAction::CreateWork(input)).await
+}
+async fn work(c: Caller, Path((p, w)): Path<(String, String)>) -> Reply {
+    c.run(&p, ProjectAction::Work(w)).await
+}
+async fn claim(
+    c: Caller,
+    Path((p, w)): Path<(String, String)>,
+    Input(input): Input<Claim>,
+) -> Reply {
+    c.run(&p, ProjectAction::Claim(w, input)).await
+}
+async fn submit(
+    c: Caller,
+    Path((p, w)): Path<(String, String)>,
+    Input(input): Input<Submission>,
+) -> Reply {
+    c.run(&p, ProjectAction::Submit(w, input)).await
+}
+async fn delivery(c: Caller, Path((p, d)): Path<(String, String)>) -> Reply {
+    c.run(&p, ProjectAction::Delivery(d)).await
+}
+async fn review(
+    c: Caller,
+    Path((p, d)): Path<(String, String)>,
+    Input(input): Input<Review>,
+) -> Reply {
+    c.run(&p, ProjectAction::Review(d, input)).await
+}

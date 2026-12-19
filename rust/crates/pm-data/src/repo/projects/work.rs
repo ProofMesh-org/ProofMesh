@@ -1,0 +1,205 @@
+use super::{cluster, conflict, event, DbResult};
+use pm_domain::projects::{Claim, NewWork};
+use serde_json::{json, Value};
+use sqlx::PgConnection;
+use std::time::Duration;
+
+pub(super) async fn create(
+    db: &mut PgConnection,
+    p: &str,
+    actor: &str,
+    w: &NewWork,
+) -> DbResult<Value> {
+    // Pause/rebind and admission have a single ordering. Readers of the same
+    // binding share this lock; there is no project-wide work queue mutex.
+    // Read the immutable manifest in a separate statement. A lock wait can
+    // expose a new binding whose manifest isn't in this statement's snapshot.
+    let (enabled, version): (bool, String) = sqlx::query_as(
+        "SELECT enabled, manifest_version FROM pm_project_benches
+         WHERE project_id=$1 AND bench_id=$2 FOR SHARE",
+    )
+    .bind(p)
+    .bind(&w.bench_id)
+    .fetch_one(&mut *db)
+    .await?;
+    let src = w.source.as_ref().map(|s| s.delivery_id.as_str());
+    let source_version = w.source.as_ref().map(|s| s.version);
+    let receipt = json!({"project_id":p,"bench_id":w.bench_id,"work_id":w.work_id,
+        "manifest_version":w.manifest_version,"source":w.source});
+    // Replay a committed create after the binding has changed or paused.
+    if existing(db, p, actor, w).await? {
+        return Ok(receipt);
+    }
+    if !enabled {
+        return Err(conflict("bench_paused"));
+    }
+    if version != w.manifest_version {
+        return Err(conflict("manifest_changed"));
+    }
+    let supported: bool = sqlx::query_scalar(
+        "SELECT (manifest->'work_kinds') ? $4 FROM pm_bench_manifests
+         WHERE project_id=$1 AND bench_id=$2 AND version=$3",
+    )
+    .bind(p)
+    .bind(&w.bench_id)
+    .bind(&version)
+    .bind(&w.kind)
+    .fetch_one(&mut *db)
+    .await?;
+    if !supported {
+        return Err(conflict("unsupported_work_kind"));
+    }
+    if let Some(source) = &w.source {
+        // A reviewed version is terminal. Never trust a source status or
+        // evidence supplied by the caller, even for cross-bench references.
+        let accepted: bool = sqlx::query_scalar(
+            "SELECT review_status='accepted' AND version=$3
+            FROM pm_deliveries WHERE project_id=$1 AND delivery_id=$2",
+        )
+        .bind(p)
+        .bind(&source.delivery_id)
+        .bind(source.version)
+        .fetch_one(&mut *db)
+        .await?;
+        if !accepted {
+            return Err(conflict("accepted_source_version_required"));
+        }
+    }
+    let inserted = sqlx::query(
+        "INSERT INTO pm_work_items
+        (project_id,work_id,bench_id,manifest_version,kind,title,spec,created_by,
+         source_delivery_id,source_version)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT DO NOTHING",
+    )
+    .bind(p)
+    .bind(&w.work_id)
+    .bind(&w.bench_id)
+    .bind(&w.manifest_version)
+    .bind(&w.kind)
+    .bind(&w.title)
+    .bind(&w.spec)
+    .bind(actor)
+    .bind(src)
+    .bind(source_version)
+    .execute(&mut *db)
+    .await?;
+    if inserted.rows_affected() == 1 {
+        event(db, p, &w.work_id, actor, "work.created", src).await?;
+    } else if !existing(db, p, actor, w).await? {
+        return Err(conflict("source_already_linked"));
+    }
+    Ok(receipt)
+}
+
+async fn existing(db: &mut PgConnection, p: &str, actor: &str, w: &NewWork) -> DbResult<bool> {
+    let same: Option<bool> = sqlx::query_scalar(
+        "SELECT created_by=$3 AND bench_id=$4 AND manifest_version=$5
+        AND kind=$6 AND title=$7 AND spec=$8 AND source_delivery_id IS NOT DISTINCT FROM $9
+        AND source_version IS NOT DISTINCT FROM $10
+        FROM pm_work_items WHERE project_id=$1 AND work_id=$2",
+    )
+    .bind(p)
+    .bind(&w.work_id)
+    .bind(actor)
+    .bind(&w.bench_id)
+    .bind(&w.manifest_version)
+    .bind(&w.kind)
+    .bind(&w.title)
+    .bind(&w.spec)
+    .bind(w.source.as_ref().map(|s| s.delivery_id.as_str()))
+    .bind(w.source.as_ref().map(|s| s.version))
+    .fetch_optional(db)
+    .await?;
+    match same {
+        Some(false) => Err(conflict("work_id_conflict")),
+        other => Ok(other.is_some()),
+    }
+}
+
+pub(super) async fn claim(
+    db: &mut PgConnection,
+    p: &str,
+    w: &str,
+    actor: &str,
+    c: &Claim,
+    ttl: Duration,
+) -> DbResult<Value> {
+    let enabled: bool = sqlx::query_scalar(
+        "SELECT b.enabled FROM pm_project_benches b
+        JOIN pm_work_items w USING(project_id,bench_id)
+        WHERE w.project_id=$1 AND w.work_id=$2 FOR SHARE OF b",
+    )
+    .bind(p)
+    .bind(w)
+    .fetch_one(&mut *db)
+    .await?;
+    if !enabled {
+        return Err(conflict("bench_paused"));
+    }
+    // Check the wall clock after waiting for the previous writer. Reclaiming
+    // an expired lease advances its epoch without mutating the pinned work.
+    sqlx::query("SELECT FROM pm_work_items WHERE project_id=$1 AND work_id=$2 FOR UPDATE")
+        .bind(p)
+        .bind(w)
+        .fetch_one(&mut *db)
+        .await?;
+    // Project work has no v3 task identity. A project or work with the same
+    // name as a focused v3 task must not become eligible by coincidence.
+    let now: f64 = sqlx::query_scalar("SELECT extract(epoch FROM clock_timestamp())::float8")
+        .fetch_one(&mut *db)
+        .await?;
+    if cluster::policy(db, now).await?.mode != "normal" {
+        return Err(conflict("dispatch_restricted"));
+    }
+    let result: Value = sqlx::query_scalar(
+        "UPDATE pm_work_items SET status='LEASED', holder_id=$3,
+        expires_at=clock_timestamp()+make_interval(secs=>$4), lease_epoch=lease_epoch+1
+        WHERE project_id=$1 AND work_id=$2 AND version=$5 AND lease_epoch=$6
+          AND (status='OPEN' OR (status='LEASED' AND expires_at<=clock_timestamp()))
+        RETURNING jsonb_build_object('project_id',project_id,'work_id',work_id,'work_version',version,
+            'manifest_version',manifest_version,'bench_id',bench_id,'holder_id',holder_id,
+            'lease_epoch',lease_epoch,'expires_at',expires_at)",
+    )
+    .bind(p)
+    .bind(w)
+    .bind(actor)
+    .bind(ttl.as_secs_f64())
+    .bind(c.work_version)
+    .bind(c.expected_epoch)
+    .fetch_optional(&mut *db)
+    .await?
+    .ok_or_else(|| conflict("work_not_claimable"))?;
+    event(db, p, w, actor, "work.claimed", None).await?;
+    Ok(result)
+}
+
+pub(super) async fn get(db: &mut PgConnection, p: &str, w: &str) -> DbResult<Value> {
+    let result: Value = sqlx::query_scalar(
+        "SELECT jsonb_build_object('project_id',w.project_id,'work_id',w.work_id,
+            'work_version',w.version,'bench_id',w.bench_id,'manifest_version',w.manifest_version,
+            'manifest',m.manifest,'enabled',b.enabled,'kind',w.kind,'title',w.title,'spec',w.spec,
+            'verification_status','unverified','lease_epoch',w.lease_epoch,
+            'status',CASE WHEN w.expires_at<=statement_timestamp() THEN 'OPEN' ELSE w.status END,
+            'holder_id',CASE WHEN w.expires_at>statement_timestamp() THEN w.holder_id END,
+            'expires_at',CASE WHEN w.expires_at>statement_timestamp() THEN w.expires_at END,
+            'delivery_id',own.delivery_id,
+            'source',CASE WHEN d.delivery_id IS NOT NULL THEN jsonb_build_object(
+                'project_id',d.project_id,'work_id',d.work_id,'delivery_id',d.delivery_id,
+                'version',d.version,'evidence_level',d.evidence_level,'content_sha256',d.content_sha256,
+                'verification_status','unverified','review_status',d.review_status,'reviewer_id',d.reviewer_id) END,
+            'events',(SELECT coalesce(jsonb_agg(e ORDER BY e.event_id),'[]'::jsonb) FROM
+                (SELECT event_id,event_kind,actor_id,work_version,lease_epoch,delivery_id,created_at
+                 FROM pm_work_events WHERE project_id=$1 AND work_id=$2 ORDER BY event_id DESC LIMIT 64) e))
+         FROM pm_work_items w
+         JOIN pm_bench_manifests m ON (m.project_id,m.bench_id,m.version)=(w.project_id,w.bench_id,w.manifest_version)
+         JOIN pm_project_benches b ON (b.project_id,b.bench_id)=(w.project_id,w.bench_id)
+         LEFT JOIN pm_deliveries d ON (d.project_id,d.delivery_id,d.version)=(w.project_id,w.source_delivery_id,w.source_version)
+         LEFT JOIN pm_deliveries own ON (own.project_id,own.work_id,own.version)=(w.project_id,w.work_id,w.version)
+         WHERE w.project_id=$1 AND w.work_id=$2",
+    )
+    .bind(p)
+    .bind(w)
+    .fetch_one(db)
+    .await?;
+    Ok(result)
+}

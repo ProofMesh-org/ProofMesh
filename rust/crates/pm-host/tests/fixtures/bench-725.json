@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "bench_id": "parity-725",
+  "display_name": "725 实验研究台",
+  "version": "0.1.0",
+  "work_kinds": {
+    "hypothesis_probe": {
+      "label": "hypothesis_probe"
+    }
+  },
+  "delivery_kinds": {
+    "probe_report": {
+      "auto_verify_capability": "lab725:holdout-check",
+      "auto_accept_on_verify_pass": false
+    }
+  }
+}

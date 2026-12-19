@@ -1,0 +1,467 @@
+//! Exercise the opt-in project API through a migrated, standalone Host.
+//! PostgreSQL is used directly only to allocate and clean up the test schema.
+
+use pm_data::{PgPoolConfig, PgPoolHandle};
+use pm_service::planner::generate_entity_id;
+use reqwest::{Client, Method};
+use serde_json::{json, Value};
+use std::{
+    env,
+    io::ErrorKind,
+    net::TcpListener,
+    process::{Child, Command},
+    time::Duration,
+};
+use tokio::time::{sleep, timeout};
+
+// Pinned bench.json snapshots, so CI needs neither sibling checkout.
+// ProofMesh-Bench-725 @ 86e38ff78014d2fa58d3cff36f1db1d92acf30df
+const PROBE: &str = include_str!("fixtures/bench-725.json");
+// ProofMesh-Bench-Lean4 @ 03231ed828957f711d64b8578b6a936b7ca99ab5
+const LEAN: &str = include_str!("fixtures/bench-lean4.json");
+const BINDING: &str = "/alpha/benches/parity-725";
+const REPORTS: &str = "/alpha/work/probe/deliveries";
+// Deterministic excerpt from the pinned 725 probe. Reproduce with
+// docs/PROJECT_WORKBENCHES.md. This hash includes the final LF.
+const REPORT: &str = include_str!("fixtures/bench-725-report.json");
+const CONTENT_SHA256: &str = "9c846cfe9838ba1c04a3791244a5c127b7b07f12963d24c2bb188cb9bca7ad31";
+const CONFIG_SHA256: &str = "820f66619a2f0fdf94a934d4c3fd8c2aa7caa6f56d21c855d893798a18db3ad3";
+
+struct Host {
+    child: Child,
+    base: String,
+    client: Client,
+    secret: String,
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn command(dsn: &str, schema: &str) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_pm-host"));
+    cmd.env_clear()
+        .env("PROOFMESH_DATABASE_URL", dsn)
+        .env("PROOFMESH_RUST_PG_SCHEMA", schema);
+    cmd
+}
+
+impl Host {
+    async fn start(
+        dsn: &str,
+        schema: &str,
+        routes: &str,
+        upstream: &TcpListener,
+        allow_planner_create: bool,
+    ) -> Self {
+        let addr = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let secret = generate_entity_id("http").unwrap();
+        let child = command(dsn, schema)
+            .env("PROOFMESH_RUST_BIND", addr.to_string())
+            .env("PROOFMESH_RUST_ROUTES", routes)
+            .env("PROOFMESH_RUST_PLANNER_CAN_CREATE_TASKS", allow_planner_create.to_string())
+            .env("PROOFMESH_RUST_BACKGROUND_TASKS", "0")
+            .env("PROOFMESH_RUST_BACKEND", "mock")
+            .env("PROOFMESH_FALLBACK_UPSTREAM", format!("http://{}", upstream.local_addr().unwrap()))
+            .env("PROOFMESH_RUST_HOST_TOKEN", format!("Host-{secret}"))
+            .env("PROOFMESH_RUST_MEMBER_TOKENS", format!(
+                "Plan:Plan-{secret}:planner;Author:Author-{secret}:planner;Ada:Ada-{secret}:prover;Worker:Worker-{secret}:verifier;Admin:Admin-{secret}:admin"
+            ))
+            .env("RUST_LOG", "warn")
+            .spawn().expect("start pm-host");
+        let mut host = Self {
+            child,
+            base: format!("http://{addr}/api/v4/projects"),
+            client: Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(5))
+                .build()
+                .unwrap(),
+            secret,
+        };
+        timeout(Duration::from_secs(15), async {
+            loop {
+                assert_eq!(
+                    host.child.try_wait().unwrap(),
+                    None,
+                    "Host exited during startup"
+                );
+                if tokio::net::TcpStream::connect(addr).await.is_ok() {
+                    break;
+                }
+                sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("Host did not bind");
+        host
+    }
+
+    async fn call(
+        &self,
+        actor: &str,
+        method: Method,
+        path: &str,
+        body: &Value,
+        status: u16,
+    ) -> Value {
+        let mut req = self
+            .client
+            .request(method.clone(), format!("{}{path}", self.base));
+        if !actor.is_empty() {
+            req = req.bearer_auth(format!("{actor}-{}", self.secret));
+        }
+        if method != Method::GET {
+            req = req
+                .header("Content-Type", "application/json")
+                .body(body.to_string());
+        }
+        let response = req.send().await.unwrap();
+        let actual = response.status();
+        if actual.is_success() {
+            assert_eq!(response.headers()["cache-control"], "no-store");
+        }
+        let text = response.text().await.unwrap();
+        assert_eq!(actual.as_u16(), status, "{actor} {method} {path}: {text}");
+        serde_json::from_str(&text).unwrap()
+    }
+
+    async fn get(&self, actor: &str, path: &str, status: u16) -> Value {
+        self.call(actor, Method::GET, path, &Value::Null, status)
+            .await
+    }
+
+    async fn post(&self, actor: &str, path: &str, body: &Value, status: u16) -> Value {
+        self.call(actor, Method::POST, path, body, status).await
+    }
+}
+
+fn probe(id: &str) -> Value {
+    json!({"work_id":id, "bench_id":"parity-725", "manifest_version":"0.1.0",
+        "kind":"hypothesis_probe", "title":"Check a sample",
+        "spec":{"max_n":1006,"split":"explore","config_sha256":CONFIG_SHA256}})
+}
+
+async fn projects(host: &Host, probe_manifest: &Value) {
+    let alpha = json!({"project_id":"alpha","title":"Alpha","members":["Author","Ada","Worker"]});
+    host.post("", "", &alpha, 401).await;
+    assert_eq!(
+        host.post("Host", "", &alpha, 403).await["error"],
+        "named_member_required"
+    );
+    host.post("Ada", "", &alpha, 403).await;
+    assert_eq!(host.post("Plan", "", &alpha, 200).await["owner_id"], "Plan");
+    host.post(
+        "Plan",
+        "",
+        &json!({"project_id":"beta","title":"Beta"}),
+        200,
+    )
+    .await;
+    host.get("Worker", "/alpha", 403).await;
+    host.get("Ada", "/beta", 404).await;
+    host.get("Ada", "/alpha?actor=Plan", 400).await;
+    host.get("Plan", "/alpha/unknown", 404).await;
+
+    let lean: Value = serde_json::from_str(LEAN).unwrap();
+    let binding = json!({"expected_revision":0,"enabled":true,"manifest":probe_manifest});
+    host.call("Author", Method::PUT, BINDING, &binding, 403)
+        .await;
+    let mut invalid = binding.clone();
+    invalid["manifest"]["delivery_kinds"]["probe_report"]["auto_accept_on_verify_pass"] =
+        json!(true);
+    host.call("Plan", Method::PUT, BINDING, &invalid, 400).await;
+    for p in ["alpha", "beta"] {
+        for manifest in [probe_manifest, &lean] {
+            let path = format!("/{p}/benches/{}", manifest["bench_id"].as_str().unwrap());
+            let body = json!({"expected_revision":0,"enabled":true,"manifest":manifest});
+            assert_eq!(
+                host.call("Plan", Method::PUT, &path, &body, 200).await["revision"],
+                1
+            );
+        }
+        host.post("Plan", &format!("/{p}/work"), &probe("probe"), 200)
+            .await;
+    }
+    host.call("Plan", Method::PUT, BINDING, &binding, 409).await;
+    host.post("Ada", "/alpha/work", &probe("waiting"), 403)
+        .await;
+    host.post("Plan", "/alpha/work", &probe("waiting"), 200)
+        .await;
+    let mut wrong_kind = probe("wrong-kind");
+    wrong_kind["kind"] = json!("theorem_node");
+    assert_eq!(
+        host.post("Plan", "/alpha/work", &wrong_kind, 409).await["error"],
+        "unsupported_work_kind"
+    );
+    let mut invalid = probe("extra");
+    invalid["author_id"] = json!("Plan");
+    host.post("Plan", "/alpha/work", &invalid, 400).await;
+    let oversized = json!({"padding":"x".repeat(129 * 1024)});
+    host.post("Plan", "/alpha/work", &oversized, 413).await;
+}
+
+async fn pause_and_upgrade(host: &Host, original: &Value) {
+    let claim = json!({"work_version":1,"expected_epoch":0});
+    let lease = host
+        .post("Author", "/alpha/work/probe/claim", &claim, 200)
+        .await;
+    assert_eq!(lease["holder_id"], "Author");
+    assert_eq!(lease["lease_epoch"], 1);
+    host.post("Ada", "/alpha/work/probe/claim", &claim, 409)
+        .await;
+
+    // Remove the old delivery kind. An existing lease must still use its pinned manifest.
+    let mut upgrade = json!({"expected_revision":1,"enabled":false,"manifest":original});
+    upgrade["manifest"]["delivery_kinds"] = json!({"replacement":{}});
+    assert_eq!(
+        host.call("Plan", Method::PUT, BINDING, &upgrade, 409).await["error"],
+        "manifest_version_immutable"
+    );
+    upgrade["manifest"]["version"] = json!("0.2.0");
+    assert_eq!(
+        host.call("Plan", Method::PUT, BINDING, &upgrade, 200).await["revision"],
+        2
+    );
+    let project = host.get("Ada", "/alpha", 200).await;
+    let benches = project["benches"].as_array().unwrap();
+    assert_eq!(benches.len(), 2);
+    let paused = benches
+        .iter()
+        .find(|b| b["bench_id"] == "parity-725")
+        .unwrap();
+    assert_eq!(paused["enabled"], false);
+    assert_eq!(paused["manifest"], upgrade["manifest"]);
+    let lean = benches
+        .iter()
+        .find(|b| b["bench_id"] == "lean4-proof")
+        .unwrap();
+    assert_eq!(lean["enabled"], true);
+    assert_eq!(lean["manifest_version"], "0.1.0");
+    assert_eq!(
+        host.post("Ada", "/alpha/work/waiting/claim", &claim, 409)
+            .await["error"],
+        "bench_paused"
+    );
+    assert_eq!(
+        host.post("Plan", "/alpha/work", &probe("new"), 409).await["error"],
+        "bench_paused"
+    );
+    let other = host
+        .post("Plan", "/beta/work/probe/claim", &claim, 200)
+        .await;
+    assert_eq!(other["manifest_version"], "0.1.0");
+    assert_eq!(
+        host.get("Ada", "/alpha/work/probe", 200).await["manifest"],
+        *original
+    );
+}
+
+async fn deliver(host: &Host, report: &Value) -> Value {
+    host.post("Ada", REPORTS, report, 409).await;
+    for (key, value, status) in [
+        ("work_version", json!(2), 409),
+        ("lease_epoch", json!(2), 409),
+        ("kind", json!("replacement"), 409),
+        ("config_sha256", json!("invalid"), 400),
+        ("verification_status", json!("verified"), 400),
+    ] {
+        let mut invalid = report.clone();
+        invalid[key] = value;
+        host.post("Author", REPORTS, &invalid, status).await;
+    }
+    let (receipt, replay) = tokio::join!(
+        host.post("Author", REPORTS, report, 200),
+        host.post("Author", REPORTS, report, 200)
+    );
+    assert_eq!(receipt, replay);
+    assert_eq!(receipt["content_sha256"], CONTENT_SHA256);
+    assert_eq!(receipt["author_id"], "Author");
+    assert_eq!(receipt["manifest_version"], "0.1.0");
+    assert_eq!(receipt["version"], 1);
+    let mut changed = report.clone();
+    changed["content"] = json!("different");
+    assert_eq!(
+        host.post("Author", REPORTS, &changed, 409).await["error"],
+        "request_id_conflict"
+    );
+    receipt
+}
+
+async fn review_and_link(host: &Host, id: &str) {
+    let path = format!("/alpha/deliveries/{id}");
+    let review = format!("{path}/review");
+    let accept = json!({"version":1,"decision":"accepted","note":"Sample inspected"});
+    let mut theorem = json!({"work_id":"theorem","bench_id":"lean4-proof","manifest_version":"0.1.0",
+        "kind":"theorem_node","title":"Formalize the hypothesis","spec":{},
+        "source":{"delivery_id":id,"version":1}});
+    assert_eq!(
+        host.get("Ada", &path, 200).await["review_status"],
+        "pending"
+    );
+    host.post("Plan", "/alpha/work", &theorem, 409).await;
+    host.post("Ada", &review, &accept, 403).await;
+    let mut stale = accept.clone();
+    stale["version"] = json!(2);
+    assert_eq!(
+        host.post("Plan", &review, &stale, 409).await["error"],
+        "delivery_version_changed"
+    );
+    assert_eq!(
+        host.post("Author", &review, &accept, 403).await["error"],
+        "self_review_forbidden"
+    );
+    let accepted = host.post("Plan", &review, &accept, 200).await;
+    assert_eq!(host.post("Plan", &review, &accept, 200).await, accepted);
+    let delivery = host.get("Ada", &path, 200).await;
+    assert_eq!(delivery["content"], REPORT);
+    assert_eq!(delivery["evidence_level"], "numerical");
+    assert_eq!(delivery["config_sha256"], CONFIG_SHA256);
+    assert_eq!(
+        delivery["input_fingerprint"],
+        format!("sha256:{CONFIG_SHA256}")
+    );
+    assert_eq!(delivery["review_status"], "accepted");
+    assert_eq!(delivery["review_note"], accept["note"]);
+    assert_eq!(delivery["verification_status"], "unverified");
+
+    // Even the owner of both projects cannot link alpha's accepted result in beta.
+    host.get("Plan", &format!("/beta/deliveries/{id}"), 404)
+        .await;
+    host.post("Plan", "/beta/work", &theorem, 404).await;
+    theorem["source"]["version"] = json!(2);
+    host.post("Plan", "/alpha/work", &theorem, 409).await;
+    theorem["source"]["version"] = json!(1);
+    let (link, replay) = tokio::join!(
+        host.post("Plan", "/alpha/work", &theorem, 200),
+        host.post("Plan", "/alpha/work", &theorem, 200)
+    );
+    assert_eq!(link, replay);
+    theorem["work_id"] = json!("duplicate");
+    assert_eq!(
+        host.post("Plan", "/alpha/work", &theorem, 409).await["error"],
+        "source_already_linked"
+    );
+    let work = host.get("Ada", "/alpha/work/theorem", 200).await;
+    assert_eq!(work["status"], "OPEN");
+    assert_eq!(work["verification_status"], "unverified");
+    assert_eq!(work["events"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        work["source"],
+        json!({"project_id":"alpha","work_id":"probe","delivery_id":id,
+        "version":1,"content_sha256":CONTENT_SHA256,"evidence_level":"numerical",
+        "verification_status":"unverified","review_status":"accepted","reviewer_id":"Plan"})
+    );
+
+    // The other bench must remain operational throughout the pause.
+    let claim = json!({"work_version":1,"expected_epoch":0});
+    let lease = host
+        .post("Ada", "/alpha/work/theorem/claim", &claim, 200)
+        .await;
+    assert_eq!(lease["bench_id"], "lean4-proof");
+    assert_eq!(lease["holder_id"], "Ada");
+}
+
+async fn exercise(dsn: String, schema: String) {
+    assert!(command(&dsn, &schema)
+        .arg("--migrate")
+        .status()
+        .unwrap()
+        .success());
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    upstream.set_nonblocking(true).unwrap();
+    let host = Host::start(&dsn, &schema, "health,projects", &upstream, true).await;
+    let manifest = serde_json::from_str(PROBE).unwrap();
+    projects(&host, &manifest).await;
+    pause_and_upgrade(&host, &manifest).await;
+    let sample: Value = serde_json::from_str(REPORT).unwrap();
+    assert_eq!(sample["config_sha256"], CONFIG_SHA256);
+    let report = json!({"work_version":1,"lease_epoch":1,"request_id":"r1","kind":"probe_report",
+        "input_fingerprint":format!("sha256:{CONFIG_SHA256}"),"config_sha256":sample["config_sha256"],
+        "evidence_level":sample["proof_status"],"content":REPORT});
+    let receipt = deliver(&host, &report).await;
+    review_and_link(&host, receipt["delivery_id"].as_str().unwrap()).await;
+    drop(host);
+
+    let disabled = Host::start(&dsn, &schema, "none", &upstream, false).await;
+    assert_eq!(
+        disabled.post("Author", REPORTS, &report, 404).await["error"],
+        "project_route_not_found"
+    );
+    disabled.post("Plan", "", &json!({}), 404).await;
+    drop(disabled);
+    assert_eq!(upstream.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+
+    let host = Host::start(&dsn, &schema, "health,projects", &upstream, false).await;
+    // The planner flag governs creation. Admin authority alone grants no project membership.
+    let gamma = json!({"project_id":"gamma","title":"Gamma"});
+    assert_eq!(
+        host.post("Plan", "", &gamma, 403).await["error"],
+        "planner_creation_disabled"
+    );
+    host.post("Plan", "/alpha/work", &probe("blocked"), 403)
+        .await;
+    host.post("Admin", "", &gamma, 200).await;
+    host.get("Admin", "/alpha", 404).await;
+    host.get("Plan", "/gamma", 404).await;
+    assert_eq!(host.post("Author", REPORTS, &report, 200).await, receipt);
+    let work = host.get("Ada", "/alpha/work/probe", 200).await;
+    assert_eq!(work["status"], "ACCEPTED");
+    assert_eq!(work["manifest"], manifest);
+    let events: Vec<_> = work["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["event_kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        events,
+        [
+            "work.created",
+            "work.claimed",
+            "delivery.submitted",
+            "delivery.accepted"
+        ]
+    );
+    let resume = json!({"expected_revision":2,"enabled":true});
+    host.call("Plan", Method::PUT, BINDING, &resume, 200).await;
+    let claim = json!({"work_version":1,"expected_epoch":0});
+    let lease = host
+        .post("Ada", "/alpha/work/waiting/claim", &claim, 200)
+        .await;
+    assert_eq!(lease["manifest_version"], "0.1.0");
+}
+
+#[tokio::test]
+async fn project_workbenches_over_http() {
+    let Ok(dsn) = env::var("PROOFMESH_DATABASE_URL") else {
+        assert_ne!(
+            env::var("PROOFMESH_REQUIRE_PG_TEST").as_deref(),
+            Ok("1"),
+            "PROOFMESH_DATABASE_URL is required for the Host project test"
+        );
+        return;
+    };
+    let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
+        .await
+        .unwrap();
+    let schema = generate_entity_id("pm_projects").unwrap();
+    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+    let result = tokio::spawn(exercise(dsn, schema.clone())).await;
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+    admin.close().await;
+    result.unwrap();
+}

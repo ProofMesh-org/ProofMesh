@@ -190,7 +190,7 @@ impl ClusterRepository for PgRepositories {
     }
 }
 
-async fn maintenance(db: &mut PgConnection) -> Result<MaintenanceState, DataError> {
+pub(super) async fn maintenance(db: &mut PgConnection) -> Result<MaintenanceState, DataError> {
     Ok(optional(
         db,
         sqlx::query("SELECT enabled,updated_at FROM host_maintenance WHERE singleton=1"),
@@ -198,7 +198,10 @@ async fn maintenance(db: &mut PgConnection) -> Result<MaintenanceState, DataErro
     .await?
     .unwrap_or_default())
 }
-async fn policy(db: &mut PgConnection, now: f64) -> Result<SchedulePolicyRecord, DataError> {
+pub(super) async fn policy(
+    db: &mut PgConnection,
+    now: f64,
+) -> Result<SchedulePolicyRecord, DataError> {
     // Select the latest started generation first. Expiry resumes normal scheduling
     // without reviving an older pause or focus generation.
     let latest = optional(db, sqlx::query(LATEST_GENERATION).bind(now)).await?;

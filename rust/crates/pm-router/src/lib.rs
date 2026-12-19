@@ -98,6 +98,8 @@ pub enum RouteGroup {
     Verifiers,
     Mcp,
     Planner,
+    /// Project-scoped collaboration pilot, opt-in only.
+    Projects,
 }
 
 impl RouteGroup {
@@ -114,8 +116,8 @@ impl RouteGroup {
 
     /// Every route group wired in this build (Phase 1 reads, Phase 2 `/metrics` &
     /// verifiers, Phase 3 `/mcp` & verification jobs, Phase 4 Planner writes,
-    /// the #642 patrol slice, and the #726 sync-health slice).
-    pub const ALL: [Self; 18] = [
+    /// the #642 patrol slice, the #726 sync-health slice and the project pilot).
+    pub const ALL: [Self; 19] = [
         Self::Health,
         Self::Runtime,
         Self::ClusterLive,
@@ -134,6 +136,7 @@ impl RouteGroup {
         Self::SyncHealth,
         Self::RefluxCongestion,
         Self::TaskBreaker,
+        Self::Projects,
     ];
 
     pub const PHASE_FOUR: [Self; 3] = [Self::Invites, Self::ProverAgents, Self::AdminControl];
@@ -159,6 +162,7 @@ impl RouteGroup {
             Self::Verifiers => "/api/verifiers/heartbeat",
             Self::Mcp => "/mcp",
             Self::Planner => "/api/tasks",
+            Self::Projects => "/api/v4/projects",
         }
     }
 
@@ -184,6 +188,7 @@ impl RouteGroup {
             Self::Verifiers => "verifiers",
             Self::Mcp => "mcp",
             Self::Planner => "planner",
+            Self::Projects => "projects",
         }
     }
 
@@ -208,6 +213,7 @@ impl RouteGroup {
             "verifiers" => Ok(Self::Verifiers),
             "mcp" => Ok(Self::Mcp),
             "planner" => Ok(Self::Planner),
+            "projects" => Ok(Self::Projects),
             other => Err(format!("unknown route group {other:?}")),
         }
     }
@@ -231,12 +237,13 @@ impl std::fmt::Display for RouteGroup {
 ///
 /// Single source of truth shared by `build_router` and the `pm-host`
 /// configuration check, so a group cannot be "declared but unwired".
-pub const WIRED_GROUPS: [RouteGroup; 18] = RouteGroup::ALL;
+pub const WIRED_GROUPS: [RouteGroup; 19] = RouteGroup::ALL;
 
 /// Shared router state holding the service boundaries and proxy configuration.
 #[derive(Clone)]
 pub struct AppState {
     service: Arc<dyn ReadService>,
+    projects: Option<Arc<dyn pm_service::projects::ProjectApi>>,
     account_service: Arc<dyn AccountControlService>,
     device_flow: Arc<dyn DeviceFlowControlService>,
     trust_proxy_hops: usize,
@@ -279,6 +286,7 @@ impl AppState {
     pub fn new(service: Arc<dyn ReadService>) -> Self {
         Self {
             service,
+            projects: None,
             account_service: Arc::new(UnwiredAccountControlService),
             device_flow: Arc::new(UnwiredDeviceFlowService),
             invite_attempts: Default::default(),
@@ -301,6 +309,14 @@ impl AppState {
             oauth: Arc::new(OAuthManager::new()),
             patrol_run_in_flight: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub fn with_projects(
+        mut self,
+        projects: Option<Arc<dyn pm_service::projects::ProjectApi>>,
+    ) -> Self {
+        self.projects = projects;
+        self
     }
 
     /// Attaches the Phase 4 account/admin service boundary.
@@ -474,9 +490,12 @@ impl AppState {
     /// True when this request is answered by a Rust handler instead of the
     /// Python upstream proxy.
     ///
-    /// Mirrors the routing in [`build_router`]: only registered methods/paths
-    /// reach a native Rust handler; every other method or route falls back.
+    /// Mirrors [`build_router`]. Reserved project paths use a local handler
+    /// even when disabled so project requests never reach the legacy proxy.
     pub fn serves_natively(&self, method: &axum::http::Method, path: &str) -> bool {
+        if path == RouteGroup::Projects.path() || path.starts_with("/api/v4/projects/") {
+            return true;
+        }
         let is_read = method == axum::http::Method::GET || method == axum::http::Method::HEAD;
         if (is_read
             && matches!(
@@ -879,6 +898,10 @@ macro_rules! post_route_with_pair {
 pub fn build_router(state: AppState) -> Router {
     let routes = state.routes().clone();
     let mut app = Router::new()
+        .nest(
+            RouteGroup::Projects.path(),
+            routes::projects::router(routes.contains(&RouteGroup::Projects)),
+        )
         .route(
             "/auth/github/start",
             axum::routing::get(routes::github::start),
@@ -2301,6 +2324,7 @@ mod tests {
                 RouteGroup::Verifiers
                     | RouteGroup::Mcp
                     | RouteGroup::Planner
+                    | RouteGroup::Projects
                     | RouteGroup::Invites
                     | RouteGroup::ProverAgents
                     | RouteGroup::AdminControl
