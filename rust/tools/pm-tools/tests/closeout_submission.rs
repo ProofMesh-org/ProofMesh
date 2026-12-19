@@ -5,6 +5,11 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
 async fn host(listener: TcpListener, case: &'static str) {
+    let scope = match case {
+        "scoped" | "disconnect" => json!(["N"]),
+        "outside_scope" => json!(["other"]),
+        _ => json!([]),
+    };
     let mut events = vec![];
     let mut delivery = Value::Null;
     let mut leased = case != "claim_429";
@@ -57,7 +62,7 @@ async fn host(listener: TcpListener, case: &'static str) {
         } else if request.starts_with("GET /api/research/projects") {
             json!({"projects":[{"project_id":"parity-725","status":"active","version":"v1",
                 "binding_status":"configured","task_bindings":[{"task_id":"T","enabled":true,
-                "allowed_work_types":["exploration"],"max_concurrent":1,"node_scope":[]}]}]})
+                "allowed_work_types":["exploration"],"max_concurrent":1,"node_scope":scope}]}]})
         } else if request.starts_with("GET /api/research/closeout/deliveries") {
             if request.contains("after_delivery_id=9") {
                 json!({"deliveries":[delivery],"has_more":false})
@@ -67,12 +72,15 @@ async fn host(listener: TcpListener, case: &'static str) {
         } else if request.starts_with("POST /api/research/closeout/delivery-blocker") {
             json!({"blocked":false})
         } else if request.starts_with("POST /api/research/closeout/deliveries") {
+            assert_ne!(case, "outside_scope");
             delivery = body;
             delivery["member_id"] = json!("m");
             delivery["delivery_id"] = json!(10);
             delivery["status"] = json!(if case=="withdrawn" {"retracted"} else {"delivered_pending_review"});
             if case == "mismatch" { delivery["event_ids"] = json!([1,2,3]); }
             if case == "empty" { json!({}) } else { json!({"delivery":delivery}) }
+        } else if body["method"] == "tools/list" {
+            json!({"jsonrpc":"2.0","id":body["id"],"result":{"tools":[{"name":"claim_exploration"}]}})
         } else {
             let args = &body["params"]["arguments"];
             let result = match body["params"]["name"].as_str().unwrap() {
@@ -113,6 +121,7 @@ async fn host(listener: TcpListener, case: &'static str) {
                     json!({"work_id":1,"epoch":1,"status":"LEASED"})
                 }
                 "publish_exploration" => {
+                    assert_ne!(case, "outside_scope");
                     if args["category"] == "handoff"
                         && fail_once
                         && matches!(case, "handoff_400" | "handoff_429" | "handoff_503")
@@ -192,6 +201,30 @@ async fn fixture(case: &'static str) -> (tempfile::TempDir, String) {
     let server = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(host(listener, case));
     (dir, server)
+}
+
+#[tokio::test]
+async fn scoped_pilot_allows_preflight_and_exact_work_order_submission() {
+    let (tmp, url) = fixture("scoped").await;
+    let preflight = worker(tmp.path(), &url, "preflight", &[]).await.unwrap();
+    assert_eq!(preflight["node_scope"], json!(["N"]));
+    assert_eq!(preflight["has_claim_exploration"], true);
+    let err = worker(tmp.path(), &url, "once", &["--allow-write"])
+        .await
+        .unwrap_err();
+    assert!(err.contains("non-empty node_scope"), "{err}");
+    let result = worker(tmp.path(), &url, "submit", &[]).await.unwrap();
+    assert_eq!(result["item"]["handed_off"], true);
+}
+
+#[tokio::test]
+async fn scoped_pilot_rejects_submission_to_unlisted_nodes_before_publish() {
+    let (tmp, url) = fixture("outside_scope").await;
+    let err = worker(tmp.path(), &url, "submit", &[]).await.unwrap_err();
+    assert!(
+        err.contains("outside the binding's explicit node_scope"),
+        "{err}"
+    );
 }
 
 #[tokio::test]

@@ -64,6 +64,27 @@ $BIN retrieve --query "Vaughan reflected fixed_h"
 同一 `work_id` 的交接恢复可以越过同指纹的待审去重；普通新尝试会被
 `duplicate_delivery_pending_review` 阻止，且所有尝试都记入共享 ledger。
 
+### 限定节点的一小时试点
+
+1. Host 维护者将试点工单的节点 ID 明确列入项目绑定的 `node_scope`。成员用各自的
+   token 在试点 Host（远程使用 HTTPS）运行 `preflight`，核对身份、任务和范围。
+2. Planner 委派工单时为实验和收尾留出足够时间。成员通过 MCP 的
+   `list_exploration`、`claim_exploration` 领取指定工单，记录 `work_id`、
+   `epoch` 和实际 `expires_at`。原始认领应覆盖收尾窗口。若 Host 的单次租约
+   TTL 较短，成员须在每次到期前用相同 `agent_id` 和 `epoch` 调用
+   `renew_exploration`，以返回的 `expires_at` 安排下一次续约。续约上限是
+   原始认领截止时间。
+   `once` / `run` 的自动整任务领取入口只支持全任务绑定。
+3. 成员用同一个 `agent_id` 读取工单上下文，交流并保存证据。交付时使用下面的
+   命令，核对服务器回执和交接状态。限定绑定时，工单节点本身必须在列表里。
+   若响应中断，用同样的参数和状态目录重试。主持人确认独立复核可回读、收尾后无活跃租约。
+
+```sh
+$BIN submit --server "$SERVER" --token-file "$TOKEN" --instance-id ci_prover_a:worker_a \
+  --state-dir "$STATE" --task-id TASK_ID --work-id WORK_ID --epoch EPOCH \
+  --evidence-file evidence.md --allow-write
+```
+
 ### 调用/时限语义（硬上限）
 
 - `--max-calls N`：本次 Worker 进程从启动开始发出的**全部 HTTP 请求**上限（含

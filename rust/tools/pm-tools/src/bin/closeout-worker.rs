@@ -847,10 +847,19 @@ struct Binding {
     max_concurrent: u32,
 }
 
+impl Binding {
+    fn includes_node(&self, node: &Value) -> bool {
+        self.node_scope
+            .as_array()
+            .is_none_or(|nodes| nodes.is_empty() || nodes.contains(node))
+    }
+}
+
 fn select_binding_from_payload(
     payload: &Value,
     project_id: &str,
     task_id_filter: Option<&str>,
+    allow_scoped: bool,
 ) -> Result<Binding, String> {
     let project = payload
         .get("projects")
@@ -892,8 +901,16 @@ fn select_binding_from_payload(
     match binding.get("node_scope") {
         None | Some(Value::Null) => {}
         Some(Value::Array(items)) if items.is_empty() => {}
-        Some(Value::Array(_)) => {
-            return Err("binding has a non-empty node_scope; automatic whole-task claim is disabled for subtree-scoped work".into());
+        Some(Value::Array(items)) => {
+            if !items
+                .iter()
+                .all(|item| item.as_str().is_some_and(|node| !node.trim().is_empty()))
+            {
+                return Err("binding node_scope contains invalid node IDs".into());
+            }
+            if !allow_scoped {
+                return Err("binding has a non-empty node_scope; use preflight and explicit submit after claiming the scoped work through MCP".into());
+            }
         }
         Some(_) => return Err("binding node_scope must be an array or null".into()),
     }
@@ -925,7 +942,12 @@ async fn resolve_binding(mcp: &Mcp, args: &Args) -> Result<Binding, String> {
     if status != 200 {
         return Err(format!("project endpoint HTTP {status}"));
     }
-    select_binding_from_payload(&payload, &args.project_id, args.task_id.as_deref())
+    select_binding_from_payload(
+        &payload,
+        &args.project_id,
+        args.task_id.as_deref(),
+        matches!(args.command.as_str(), "preflight" | "submit"),
+    )
 }
 
 fn report(
@@ -2375,7 +2397,7 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
             "node_scope": binding.node_scope,
             "max_concurrent": binding.max_concurrent, "paused": paused_marker.exists(),
             "tools_visible": tools.len(), "has_claim_exploration": tools.iter().any(|t| t=="claim_exploration"),
-            "orders_open": orders.iter().filter(|o| o["status"]=="OPEN").count(),
+            "orders_open": orders.iter().filter(|o| o["status"]=="OPEN" && binding.includes_node(&o["node_id"])).count(),
             "host_active_lease": host_active_lease, "budget": budget(args)?,
             "max_calls": args.max_calls, "max_minutes": args.max_minutes,
             "write_opt_in": args.allow_write,
@@ -2454,6 +2476,29 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
             .epoch
             .filter(|e| *e > 0)
             .ok_or("--epoch (positive integer) is required for submit")?;
+        let order = if let Some(found) = orders
+            .iter()
+            .find(|o| o["work_id"].as_u64() == Some(work_id))
+        {
+            found.clone()
+        } else {
+            fetch_single_order(&mcp, &binding.task_id, work_id)
+                .await?
+                .ok_or_else(|| format!("work order {work_id} not found"))?
+        };
+        if let Some(order_task) = order.get("task_id").and_then(Value::as_str) {
+            if order_task != binding.task_id {
+                return Err(format!(
+                    "work order {work_id} belongs to task {order_task}, not {}",
+                    binding.task_id
+                ));
+            }
+        }
+        if !binding.includes_node(&order["node_id"]) {
+            return Err(format!(
+                "work order {work_id} is outside the binding's explicit node_scope"
+            ));
+        }
         // A successful handoff releases the lease before its response can
         // be lost. Reconcile that exact write before requiring LEASED.
         let _state_lock = if args.allow_write {
@@ -2497,24 +2542,6 @@ async fn run_remote(args: &Args) -> Result<Value, String> {
                         "calls_used_this_invocation": mcp.attempts(),
                     }));
                 }
-            }
-        }
-        let order = if let Some(found) = orders
-            .iter()
-            .find(|o| o["work_id"].as_u64() == Some(work_id))
-        {
-            found.clone()
-        } else {
-            fetch_single_order(&mcp, &binding.task_id, work_id)
-                .await?
-                .ok_or_else(|| format!("work order {work_id} not found"))?
-        };
-        if let Some(order_task) = order.get("task_id").and_then(Value::as_str) {
-            if order_task != binding.task_id {
-                return Err(format!(
-                    "work order {work_id} belongs to task {order_task}, not {}",
-                    binding.task_id
-                ));
             }
         }
         if order["status"] != "LEASED" {
@@ -3432,24 +3459,28 @@ mod tests {
             ),
             "p1",
             Some("t1"),
+            false,
         )
         .is_err());
         assert!(select_binding_from_payload(
             &base(json!({"task_id": "t1", "enabled": false, "allowed_work_types": ["exploration"], "max_concurrent": 1})),
             "p1",
             Some("t1"),
+            false,
         )
         .is_err());
         assert!(select_binding_from_payload(
             &base(json!({"task_id": "t1", "enabled": true, "allowed_work_types": ["exploration"], "node_scope": ["n1"], "max_concurrent": 1})),
             "p1",
             Some("t1"),
+            false,
         )
         .is_err());
         assert!(select_binding_from_payload(
             &base(json!({"task_id": "t1", "enabled": true, "allowed_work_types": ["exploration"], "node_scope": "root", "max_concurrent": 1})),
             "p1",
             Some("t1"),
+            true,
         )
         .is_err());
         let selected = select_binding_from_payload(
@@ -3467,6 +3498,7 @@ mod tests {
             }),
             "p1",
             Some("t2"),
+            false,
         )
         .unwrap();
         assert_eq!(selected.task_id, "t2");
