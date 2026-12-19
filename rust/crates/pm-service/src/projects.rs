@@ -6,12 +6,21 @@ use crate::{
 };
 use async_trait::async_trait;
 use pm_data::{ProjectRepository, RuntimeSettingsRepository};
-use pm_domain::{projects::ProjectAction, DomainError};
+use pm_domain::{
+    projects::{ProjectAction, ProjectPage},
+    DomainError,
+};
 use serde_json::Value;
 use std::{sync::Arc, time::Duration};
 
 #[async_trait]
 pub trait ProjectApi: Send + Sync {
+    async fn list_projects(
+        &self,
+        auth: &AuthContext,
+        page: ProjectPage,
+    ) -> Result<Value, DomainError>;
+
     async fn execute(
         &self,
         auth: &AuthContext,
@@ -36,8 +45,24 @@ impl<R> ProjectService<R> {
     }
 }
 
+fn member(auth: &AuthContext) -> Result<&str, DomainError> {
+    auth.authorize(ReadRoute::Tasks)?;
+    auth.member_id
+        .as_deref()
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| DomainError::Forbidden("named_member_required".into()))
+}
+
 #[async_trait]
 impl<R: ProjectRepository + RuntimeSettingsRepository> ProjectApi for ProjectService<R> {
+    async fn list_projects(
+        &self,
+        auth: &AuthContext,
+        page: ProjectPage,
+    ) -> Result<Value, DomainError> {
+        self.repo.list_projects(member(auth)?, &page).await
+    }
+
     async fn execute(
         &self,
         auth: &AuthContext,
@@ -45,12 +70,7 @@ impl<R: ProjectRepository + RuntimeSettingsRepository> ProjectApi for ProjectSer
         action: ProjectAction,
     ) -> Result<Value, DomainError> {
         use ProjectAction::*;
-        auth.authorize(ReadRoute::Tasks)?;
-        let actor = auth
-            .member_id
-            .as_deref()
-            .filter(|id| !id.is_empty())
-            .ok_or_else(|| DomainError::Forbidden("named_member_required".into()))?;
+        let actor = member(auth)?;
         if matches!(
             action,
             Create { .. } | Bind(..) | CreateWork(_) | Review(..)

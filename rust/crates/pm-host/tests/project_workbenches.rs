@@ -14,6 +14,9 @@ use std::{
 };
 use tokio::time::{sleep, timeout};
 
+#[path = "project_workbenches/discovery.rs"]
+mod discovery;
+
 // Pinned bench.json snapshots, so CI needs neither sibling checkout.
 // ProofMesh-Bench-725 @ 86e38ff78014d2fa58d3cff36f1db1d92acf30df
 const PROBE: &str = include_str!("fixtures/bench-725.json");
@@ -349,7 +352,18 @@ async fn review_and_link(host: &Host, id: &str) {
         host.post("Plan", "/alpha/work", &theorem, 409).await["error"],
         "source_already_linked"
     );
-    let work = host.get("Ada", "/alpha/work/theorem", 200).await;
+    let available = host.get("Ada", "/alpha/work?claimable=true", 200).await;
+    let target = &available["items"][0];
+    assert_eq!(target["work_id"], "theorem");
+    assert_eq!(target["source_delivery_id"], id);
+    assert_eq!(target["source_version"], 1);
+    let detail = format!("/alpha/work/{}", target["work_id"].as_str().unwrap());
+    let work = host.get("Ada", &detail, 200).await;
+    let source = format!(
+        "/alpha/deliveries/{}",
+        target["source_delivery_id"].as_str().unwrap()
+    );
+    assert_eq!(host.get("Ada", &source, 200).await["content"], REPORT);
     assert_eq!(work["status"], "OPEN");
     assert_eq!(work["verification_status"], "unverified");
     assert_eq!(work["events"].as_array().unwrap().len(), 1);
@@ -379,6 +393,7 @@ async fn exercise(dsn: String, schema: String) {
     upstream.set_nonblocking(true).unwrap();
     let host = Host::start(&dsn, &schema, "health,projects", &upstream, true).await;
     let manifest = serde_json::from_str(PROBE).unwrap();
+    discovery::exercise(&host, &manifest).await;
     projects(&host, &manifest).await;
     pause_and_upgrade(&host, &manifest).await;
     let sample: Value = serde_json::from_str(REPORT).unwrap();
@@ -396,6 +411,12 @@ async fn exercise(dsn: String, schema: String) {
         "project_route_not_found"
     );
     disabled.post("Plan", "", &json!({}), 404).await;
+    for path in ["?limit=1", "/alpha/work", "/alpha/deliveries?pending=true"] {
+        assert_eq!(
+            disabled.get("Ada", path, 404).await["error"],
+            "project_route_not_found"
+        );
+    }
     drop(disabled);
     assert_eq!(upstream.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
 

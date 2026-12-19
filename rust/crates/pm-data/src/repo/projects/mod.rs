@@ -2,13 +2,14 @@
 //! The member list is fixed at project creation. Only the owner can replace
 //! bindings. Project membership never follows a bench into a different project.
 mod delivery;
+mod list;
 mod work;
 
 use super::{cluster, PgRepositories};
 use crate::DataError;
 use async_trait::async_trait;
 use pm_domain::{
-    projects::{Binding, ProjectAction},
+    projects::{Binding, ProjectAction, ProjectPage},
     DomainError,
 };
 use serde_json::{json, Value};
@@ -17,6 +18,8 @@ use std::time::Duration;
 
 #[async_trait]
 pub trait ProjectRepository: Send + Sync {
+    async fn list_projects(&self, actor: &str, page: &ProjectPage) -> Result<Value, DomainError>;
+
     async fn project_action(
         &self,
         project: &str,
@@ -88,6 +91,10 @@ impl From<sqlx::Error> for Failure {
 
 #[async_trait]
 impl ProjectRepository for PgRepositories {
+    async fn list_projects(&self, actor: &str, page: &ProjectPage) -> Result<Value, DomainError> {
+        list::projects(self, actor, page).await.map_err(|e| e.0)
+    }
+
     async fn project_action(
         &self,
         project: &str,
@@ -101,6 +108,15 @@ impl ProjectRepository for PgRepositories {
     }
 }
 
+async fn check_maintenance(db: &mut PgConnection) -> DbResult<()> {
+    if cluster::maintenance(db).await?.enabled {
+        return Err(Failure(DomainError::ServiceUnavailable(
+            "host_maintenance".into(),
+        )));
+    }
+    Ok(())
+}
+
 async fn execute(
     repo: &PgRepositories,
     project: &str,
@@ -110,14 +126,12 @@ async fn execute(
 ) -> DbResult<Value> {
     use ProjectAction::*;
     let mut tx = match action {
-        Inspect | Work(_) | Delivery(_) => repo.pool.begin_read_only().await?,
+        Inspect | ListWork { .. } | Work(_) | ListDeliveries { .. } | Delivery(_) => {
+            repo.pool.begin_read_only().await?
+        }
         _ => repo.pool.begin_read_write().await?,
     };
-    if cluster::maintenance(&mut tx).await?.enabled {
-        return Err(Failure(DomainError::ServiceUnavailable(
-            "host_maintenance".into(),
-        )));
-    }
+    check_maintenance(&mut tx).await?;
     if !matches!(action, Create { .. }) {
         // Keep non-members and unknown projects indistinguishable.
         let owner: String = sqlx::query_scalar(
@@ -152,9 +166,16 @@ async fn execute(
         Inspect => inspect(&mut tx, project).await?,
         Bind(bench, args) => bind(&mut tx, project, bench, args).await?,
         CreateWork(input) => work::create(&mut tx, project, actor, input).await?,
+        ListWork {
+            page,
+            claimable_only,
+        } => list::work(&mut tx, project, page, *claimable_only).await?,
         Work(id) => work::get(&mut tx, project, id).await?,
         Claim(id, c) => work::claim(&mut tx, project, id, actor, c, ttl).await?,
         Submit(id, s) => delivery::submit(&mut tx, project, id, actor, s).await?,
+        ListDeliveries { page, pending_only } => {
+            list::deliveries(&mut tx, project, page, *pending_only).await?
+        }
         Delivery(id) => delivery::get(&mut tx, project, id).await?,
         Review(id, r) => delivery::review(&mut tx, project, id, actor, r).await?,
     };

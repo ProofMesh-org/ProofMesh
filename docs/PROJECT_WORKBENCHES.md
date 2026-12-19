@@ -6,7 +6,7 @@
 
 ## HTTP 契约
 
-试点默认关闭。新版 Host 启动前会检查完整迁移清单，即使关闭试点也要先在测试库运行 `pm-host --migrate`。版本 13–15 保留给旧研究分支，主线由 12 升至 16。启用时在原有 `PROOFMESH_RUST_ROUTES` 列表中追加 `projects` 再启动 Host。以下路径相对 `/api/v4/projects`，不带查询参数。可通过 `Authorization: Bearer <成员令牌>` 或已有成员会话访问，写入用 `Content-Type: application/json`，请求体上限 128 KiB。成功返回 HTTP 200、JSON 和 `Cache-Control: no-store`。
+试点默认关闭。新版 Host 启动前会检查完整迁移清单，即使关闭试点也要先在测试库运行 `pm-host --migrate`。版本 13–15 保留给旧研究分支，主线由 12 升至 16。启用时在原有 `PROOFMESH_RUST_ROUTES` 列表中追加 `projects` 再启动 Host。以下路径相对 `/api/v4/projects`。只有三个集合读取接口接受下文列出的查询参数。可通过 `Authorization: Bearer <成员令牌>` 或已有成员会话访问，写入用 `Content-Type: application/json`，请求体上限 128 KiB。成功返回 HTTP 200、JSON 和 `Cache-Control: no-store`。
 
 - 每次调用都要求具名成员。匿名、无成员 ID 的 Host 凭据、实例凭据及仅有验证角色的身份不可用。项目创建者自动成为所有者，另可指定最多 128 个成员，名单创建后固定。读取、认领、提交及回执重放均受项目范围限制，管理员也须属于该项目。
 - 维护期间已认证的项目读写返回 503 `host_maintenance`。全局调度处于 `pause` 或 `focus` 时，新认领返回 409 `dispatch_restricted`。项目工作没有 v3 任务身份，与聚焦任务同名也不会取得资格。项目 GET 和 HEAD 计入 Host 读取流量预算。
@@ -14,15 +14,36 @@
 
 | 方法和路径 | 权限和请求体字段 | 成功结果 |
 |---|---|---|
+| `GET` 根路径 | 具名成员 | 所有者或成员身份可见的项目摘要，不含成员名单 |
 | `POST` 根路径 | 规划。传 `project_id, title`，可选 `members` 数组 | `project_id, owner_id` |
 | `GET /{p}` | 项目成员 | `project_id, title, owner_id, benches[]`，每项含绑定状态及当前 `manifest` |
 | `PUT /{p}/benches/{b}` | 具备规划权限的所有者。传 `expected_revision, enabled`，首次必传 `manifest` | `project_id, bench_id, revision, enabled, manifest_version` |
+| `GET /{p}/work` | 项目成员，可选 `claimable=true` | 工作摘要，含锁定的清单版本、当前状态、认领所需的版本与轮次 |
 | `POST /{p}/work` | 项目内规划。传 `work_id, bench_id, manifest_version, kind, title, spec`，可选 `source` | `project_id, work_id, bench_id, manifest_version, source` |
 | `GET /{p}/work/{w}` | 项目成员 | 工作详情、锁定的清单、当前 `enabled`、状态、租约、当前版本的 `delivery_id`、来源和最近 64 条 `events`（按事件 ID 升序） |
 | `POST /{p}/work/{w}/claim` | 项目成员。传 `work_version, expected_epoch` | 项目、工作、研究台及清单版本，另含 `work_version, holder_id, lease_epoch, expires_at` |
 | `POST /{p}/work/{w}/deliveries` | 有效租约持有者。传 `work_version, lease_epoch, request_id, kind, input_fingerprint, config_sha256, evidence_level, content` | 固定回执含项目、工作、研究台及清单版本和 `work_version, lease_epoch, request_id, author_id, delivery_id, version, content_sha256` |
+| `GET /{p}/deliveries` | 项目成员，可选 `pending=true` | 交付摘要，含版本、作者、证据等级、正文摘要与复核状态 |
 | `GET /{p}/deliveries/{d}` | 项目成员 | 报告原文与摘要、输入指纹、配置摘要、证据等级、版本、作者及 `review_status, reviewer_id, review_note` |
 | `POST /{p}/deliveries/{d}/review` | 项目内规划，须与作者不同。传 `version, decision, note` | `delivery_id, version, review_status, reviewer_id` |
+
+### 从项目列表开始
+
+具名成员可从以下请求开始，不需要预先交换项目、工作或交付的 ID。示例假设返回项目 `alpha`。复核使用项目内另一名有规划权限的成员身份。
+
+```http
+GET /api/v4/projects?limit=10
+GET /api/v4/projects/alpha/work?claimable=true&limit=1
+GET /api/v4/projects/alpha/work?claimable=true&limit=1&after=probe
+GET /api/v4/projects/alpha/deliveries?pending=true
+```
+
+三个集合都返回 `{"items":[…],"next_after":"…"}`。各自按项目、工作或交付 ID 在数据库中的升序排列，交付 ID 与提交先后无关。`limit` 默认为 20，范围 1–50。下一页保持相同筛选，将 `next_after` 原值按 URL 参数编码放进 `after`，跳过该 ID 及之前的项。末页返回 `next_after: null`，空页的 `items` 为空数组。每次读取都重新判断当前状态与成员范围，翻页期间可能有项目或工作变化。
+
+- 从项目项读取 `project_id`。只有项目所有者和成员能看到本项目。项目列表不返回成员名单，也不提供其他项目的数量。
+- 工作列表只列摘要。可认领项同时满足 `status=OPEN`、绑定启用和全局调度正常。过期租约显示为开放，原轮次仍保留。`claimable=true` 只返回这些项，省略或传 `false` 读取全部。按 `work_id` 读详情核对 `spec` 与锁定的清单，再将 `work_version` 和 `lease_epoch` 分别填入认领请求的 `work_version`、`expected_epoch`。列表不保留名额，遇到 409 应重读。
+- 交付列表默认保留历史版本，`is_current` 标识是否对应当前工作修订。`pending=true` 仅返回当前 `SUBMITTED` 工作中复核状态为 `pending` 的交付。列表不返回正文、请求 ID 或复核说明。复核者按 `delivery_id` 读取正文后带上 `version` 复核，禁止自审。来源可从工作摘要的 `source_delivery_id` 和 `source_version` 回查。所有列表保留原证据等级及未验证状态。
+- 非法游标、超限页长、重复参数、未知参数或在其他集合使用专属筛选返回 400 `invalid_project_query`。详情与写请求仍拒绝查询参数。列表沿用现有项目路由开关、流量预算与 `no-store`，关闭时不会转发到 v3。回退接口版本前先停用列表调用，保留迁移 0016 和全部已存交付。
 
 ### 版本与重放
 
