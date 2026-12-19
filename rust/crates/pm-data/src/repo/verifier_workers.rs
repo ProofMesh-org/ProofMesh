@@ -64,6 +64,13 @@ pub struct VerificationJobContext {
     pub attempts: i32,
     pub max_attempts: i32,
     pub replica_count: i32,
+    pub status: String,
+    pub worker_id: Option<String>,
+    pub worker_member_id: Option<String>,
+    pub worker_admission: Option<String>,
+    pub baseline_id: Option<String>,
+    pub required_profile: String,
+    pub trust_tier: String,
 }
 
 #[async_trait]
@@ -419,7 +426,9 @@ impl VerifierWorkerRepository for PgRepositories {
         let mut tx = self.pool.begin_read_only().await?;
         let row = sqlx::query(
             "SELECT kind, backend, memory_tier, attempts, max_attempts,
-                    pm_json_array_length(replica_members) AS replica_count
+                    pm_json_array_length(replica_members) AS replica_count,
+                    status, worker_id, worker_member_id, worker_admission, baseline_id,
+                    required_profile, trust_tier
              FROM verification_jobs WHERE job_id = $1",
         )
         .bind(job_id)
@@ -434,6 +443,13 @@ impl VerifierWorkerRepository for PgRepositories {
                 attempts: r.try_get("attempts")?,
                 max_attempts: r.try_get("max_attempts")?,
                 replica_count: r.try_get("replica_count")?,
+                status: r.try_get("status")?,
+                worker_id: r.try_get("worker_id")?,
+                worker_member_id: r.try_get("worker_member_id")?,
+                worker_admission: r.try_get("worker_admission")?,
+                baseline_id: r.try_get("baseline_id")?,
+                required_profile: r.try_get("required_profile")?,
+                trust_tier: r.try_get("trust_tier")?,
             })
         })
         .transpose()

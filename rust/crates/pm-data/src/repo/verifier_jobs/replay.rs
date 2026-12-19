@@ -54,6 +54,7 @@ impl ClaimKey {
             .bind(req.now)
             .bind(&req.worker_member_id)
             .bind(&req.worker_admission)
+            .bind(req.caller_trusted)
             .fetch_optional(db)
             .await?
         else {
@@ -95,8 +96,24 @@ const LOOKUP_CLAIM: &str = concat!(
           AND j.worker_id = $3 AND j.claim_id = $4 AND j.lease_expires_at > $5
           AND j.worker_member_id IS NOT DISTINCT FROM $6
           AND w.member_id IS NOT DISTINCT FROM $6
-          AND j.worker_admission IS NOT DISTINCT FROM $7
-          AND (j.trust_tier = 'DRAFT' OR w.trusted = 1), false) AS same_lease
+          AND NULLIF(j.worker_admission, '') IS NOT DISTINCT FROM NULLIF($7::text, '')
+          AND (
+              NULLIF(j.worker_admission, '') IS NULL
+              OR EXISTS (
+                  SELECT 1 FROM verifier_admissions a
+                  WHERE a.token_hash = j.worker_admission
+                    AND a.worker_id = j.worker_id
+                    AND a.member_id = j.worker_member_id
+                    AND w.member_id = a.member_id
+                    AND a.expires_at > $5
+                    AND (j.baseline_id IS NULL OR a.baseline_id = j.baseline_id)
+                    AND (a.tier = 'heavy'
+                         OR (a.tier = 'basic'
+                             AND j.required_profile <> 'heavy'
+                             AND j.kind <> 'L2'))
+              )
+          )
+          AND (j.trust_tier = 'DRAFT' OR ($8 AND w.trusted = 1)), false) AS same_lease
      FROM verifier_workers w
      LEFT JOIN verification_attempt_receipts r ON r.claim_key = $1
      LEFT JOIN verification_jobs j ON j.job_id = r.job_id

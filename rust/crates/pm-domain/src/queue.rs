@@ -19,6 +19,12 @@ pub struct ClaimVerificationJobRequest {
     pub job_classes: Vec<String>,
     pub memory_tiers: Vec<String>,
     pub worker_admission: Option<String>,
+    /// Baseline bound to the active admission grant, when the claim carries one.
+    #[serde(default)]
+    pub worker_baseline_id: Option<String>,
+    /// Tier of the active admission grant (`basic` / `heavy`), when present.
+    #[serde(default)]
+    pub worker_admission_tier: Option<String>,
     pub claim_id: Option<String>,
     pub environment_pin: Option<String>,
     pub lease_ttl_seconds: f64,

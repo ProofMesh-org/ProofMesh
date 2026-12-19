@@ -29,6 +29,10 @@ pub struct MockVerificationJob {
     pub status: String,
     pub worker_id: Option<String>,
     pub worker_member_id: Option<String>,
+    pub worker_admission: Option<String>,
+    pub baseline_id: Option<String>,
+    pub required_profile: String,
+    pub claim_id: Option<String>,
     pub lease_epoch: i32,
     pub lease_expires_at: Option<f64>,
     pub attempts: i32,
@@ -71,6 +75,10 @@ impl Default for MockVerificationJob {
             status: "QUEUED".into(),
             worker_id: None,
             worker_member_id: None,
+            worker_admission: None,
+            baseline_id: None,
+            required_profile: "basic".into(),
+            claim_id: None,
             lease_epoch: 0,
             lease_expires_at: None,
             attempts: 0,
@@ -88,6 +96,53 @@ impl Default for MockVerificationJob {
             affinity_until: None,
             seq: 0,
             result_json: None,
+        }
+    }
+}
+
+impl MockVerificationJob {
+    fn clear_claim(&mut self) {
+        self.worker_id = None;
+        self.worker_member_id = None;
+        self.worker_admission = None;
+        self.claim_id = None;
+        self.lease_expires_at = None;
+    }
+
+    fn has_live_lease(&self, job_id: &str, worker_id: &str, epoch: i32, now: f64) -> bool {
+        self.job_id == job_id
+            && self.status == "CLAIMED"
+            && self.worker_id.as_deref() == Some(worker_id)
+            && self.lease_epoch == epoch
+            && self.lease_expires_at.is_some_and(|exp| exp > now)
+    }
+
+    fn to_claimed(&self) -> ClaimedVerificationJob {
+        ClaimedVerificationJob {
+            job_id: self.job_id.clone(),
+            kind: self.kind.clone(),
+            backend: self.backend.clone(),
+            job_class: self.job_class.clone(),
+            memory_tier: self.memory_tier.clone(),
+            source: self.source.clone(),
+            expected_signature: self.expected_signature.clone(),
+            allow_sorry: self.allow_sorry,
+            target_module: self.target_module.clone(),
+            allowed_imports: self.allowed_imports.clone(),
+            required_imports: self.required_imports.clone(),
+            required_modules: self.required_modules.clone(),
+            overlay_modules: self.overlay_modules.clone(),
+            overlay_profile: self.overlay_profile.clone(),
+            audit_target: self.audit_target.clone(),
+            task_id: self.task_id.clone(),
+            node_id: self.node_id.clone(),
+            worker_id: self.worker_id.clone().unwrap_or_default(),
+            lease_epoch: self.lease_epoch,
+            lease_expires_at: self.lease_expires_at.unwrap_or(0.0),
+            attempts: self.attempts,
+            max_attempts: self.max_attempts,
+            priority: self.priority,
+            trust_tier: self.trust_tier.clone(),
         }
     }
 }
@@ -234,89 +289,69 @@ impl MockQueueState {
         let live = |owner: Option<&str>, status: &str, expires: Option<f64>| {
             owner == Some(worker_id) && status == "CLAIMED" && expires.is_some_and(|t| t > now)
         };
-        let leased = self
-            .verification_jobs
-            .iter()
-            .filter(|j| live(j.worker_id.as_deref(), &j.status, j.lease_expires_at))
-            .count()
-            + self
-                .certificate_jobs
-                .iter()
-                .filter(|j| live(j.worker_id.as_deref(), &j.status, j.lease_expires_at))
-                .count()
-            + self
-                .module_build_jobs
-                .iter()
-                .filter(|j| live(j.worker_id.as_deref(), &j.status, j.lease_expires_at))
-                .count();
+        let mut leased = 0;
+        for j in &self.verification_jobs {
+            leased += usize::from(live(j.worker_id.as_deref(), &j.status, j.lease_expires_at));
+        }
+        for c in &self.certificate_jobs {
+            leased += usize::from(live(c.worker_id.as_deref(), &c.status, c.lease_expires_at));
+        }
+        for b in &self.module_build_jobs {
+            leased += usize::from(live(b.worker_id.as_deref(), &b.status, b.lease_expires_at));
+        }
         worker.active_jobs < worker.max_concurrency && leased < worker.max_concurrency as usize
     }
+}
 
-    fn inc_worker_slot(&mut self, worker_id: &str) {
-        if let Some(worker) = self.workers.get_mut(worker_id) {
-            worker.active_jobs = (worker.active_jobs + 1).min(worker.max_concurrency);
-        }
+fn worker_supports_imports(
+    profiles: &BTreeMap<String, MockWorkerProfile>,
+    worker_id: &str,
+    backend: &str,
+    kind: &str,
+    required_imports: &[String],
+    certificate: bool,
+) -> bool {
+    if required_imports.is_empty() {
+        return true;
     }
-
-    fn dec_worker_slot(&mut self, worker_id: Option<&str>) {
-        if let Some(id) = worker_id {
-            if let Some(worker) = self.workers.get_mut(id) {
-                worker.active_jobs = (worker.active_jobs - 1).max(0);
-            }
-        }
+    let Some(profile) = profiles.get(worker_id) else {
+        return false;
+    };
+    let Ok(caps) = serde_json::from_str::<serde_json::Value>(&profile.capabilities_json) else {
+        return false;
+    };
+    if profile.backend == "mock"
+        && caps["mock_static_imports"] == true
+        && (certificate || (kind != "L2" && backend == "mock"))
+    {
+        return true;
     }
-
-    fn worker_supports_imports(
-        &self,
-        worker_id: &str,
-        backend: &str,
-        kind: &str,
-        required_imports: &[String],
-        certificate: bool,
-    ) -> bool {
-        if required_imports.is_empty() {
-            return true;
-        }
-        let Some(profile) = self.worker_profiles.get(worker_id) else {
-            return false;
-        };
-        let Ok(caps) = serde_json::from_str::<serde_json::Value>(&profile.capabilities_json) else {
-            return false;
-        };
-        if profile.backend == "mock"
-            && caps["mock_static_imports"] == true
-            && (certificate || (kind != "L2" && backend == "mock"))
-        {
-            return true;
-        }
-        let separate_cert = certificate && caps["certificate_modules"].is_array();
-        let (names_key, builds_key) = if separate_cert {
-            ("certificate_modules", "certificate_module_builds")
-        } else if !certificate && kind == "L2" {
-            ("l2_modules", "l2_module_builds")
+    let (names_key, builds_key) = if certificate && caps["certificate_modules"].is_array() {
+        ("certificate_modules", "certificate_module_builds")
+    } else if !certificate && kind == "L2" {
+        ("l2_modules", "l2_module_builds")
+    } else {
+        ("modules", "module_builds")
+    };
+    required_imports.iter().all(|needed| {
+        let key = if needed.contains('@') {
+            builds_key
         } else {
-            ("modules", "module_builds")
+            names_key
         };
-        required_imports.iter().all(|needed| {
-            let key = if needed.contains('@') {
-                builds_key
-            } else {
-                names_key
-            };
-            caps[key]
-                .as_array()
-                .is_some_and(|items| items.iter().any(|v| v == needed.as_str()))
-                || (!certificate
-                    && kind == "L1"
-                    && backend == "lean"
-                    && !needed.contains('@')
-                    && (needed == "Mathlib" || needed.starts_with("Mathlib."))
-                    && (caps["mathlib_available"] == true
-                        || caps["mathlib_rev"]
-                            .as_str()
-                            .is_some_and(|rev| !rev.is_empty())))
-        })
-    }
+        caps[key]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|v| v == needed.as_str()))
+            || (!certificate
+                && kind == "L1"
+                && backend == "lean"
+                && !needed.contains('@')
+                && (needed == "Mathlib" || needed.starts_with("Mathlib."))
+                && (caps["mathlib_available"] == true
+                    || caps["mathlib_rev"]
+                        .as_str()
+                        .is_some_and(|rev| !rev.is_empty())))
+    })
 }
 
 #[derive(Clone, Default)]
@@ -362,6 +397,24 @@ impl MockQueueRepo {
     }
 }
 
+fn inc_slot(workers: &mut BTreeMap<String, MockWorkerSlot>, worker_id: &str) {
+    if let Some(worker) = workers.get_mut(worker_id) {
+        worker.active_jobs = (worker.active_jobs + 1).min(worker.max_concurrency);
+    }
+}
+
+fn dec_slot(workers: &mut BTreeMap<String, MockWorkerSlot>, worker_id: Option<&str>) {
+    if let Some(worker) = worker_id.and_then(|id| workers.get_mut(id)) {
+        worker.active_jobs = (worker.active_jobs - 1).max(0);
+    }
+}
+
+fn voter_id(member: Option<&str>, worker_id: &str) -> String {
+    member
+        .filter(|m| !m.is_empty())
+        .map_or_else(|| format!("worker:{worker_id}"), str::to_owned)
+}
+
 fn stale_lease(kind: &str) -> DataError {
     DataError::Conflict(format!("stale or mismatched {kind} lease"))
 }
@@ -372,21 +425,34 @@ impl VerifierQueueRepository for MockQueueRepo {
         &self,
         req: &ClaimVerificationJobRequest,
     ) -> Result<Option<ClaimedVerificationJob>, DataError> {
+        self.dispatch_verification_job(req, true).await
+    }
+
+    async fn dispatch_verification_job(
+        &self,
+        req: &ClaimVerificationJobRequest,
+        allow_new: bool,
+    ) -> Result<Option<ClaimedVerificationJob>, DataError> {
         self.with_state(|s| {
-            if !s.has_worker_capacity(&req.worker_id, req.now) {
+            if let Some(claim_id) = req.claim_id.as_deref().filter(|id| !id.is_empty()) {
+                if let Some(job) = s.verification_jobs.iter().find(|j| {
+                    j.status == "CLAIMED"
+                        && j.worker_id.as_deref() == Some(req.worker_id.as_str())
+                        && j.claim_id.as_deref() == Some(claim_id)
+                        && j.lease_expires_at.is_some_and(|exp| exp > req.now)
+                }) {
+                    return Ok(Some(job.to_claimed()));
+                }
+            }
+            if !allow_new || !s.has_worker_capacity(&req.worker_id, req.now) {
                 return Ok(None);
             }
-            let voter_id = req
-                .worker_member_id
-                .as_deref()
-                .filter(|member| !member.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("worker:{}", req.worker_id));
-            let candidate_idx = s
+            let voter_id = voter_id(req.worker_member_id.as_deref(), &req.worker_id);
+            let profiles = &s.worker_profiles;
+            let Some(job) = s
                 .verification_jobs
-                .iter()
-                .enumerate()
-                .filter(|(_, j)| {
+                .iter_mut()
+                .filter(|j| {
                     j.status == "QUEUED"
                         && j.backend == req.backend
                         && (!req.drafts_only || j.trust_tier == "DRAFT")
@@ -399,11 +465,19 @@ impl VerifierQueueRepository for MockQueueRepo {
                         && (req.job_classes.is_empty() || req.job_classes.contains(&j.job_class))
                         && (req.memory_tiers.is_empty()
                             || req.memory_tiers.contains(&j.memory_tier))
+                        && req.worker_baseline_id.as_deref().is_none_or(|baseline| {
+                            j.baseline_id
+                                .as_deref()
+                                .is_none_or(|job_baseline| job_baseline == baseline)
+                        })
+                        && (req.worker_admission_tier.as_deref() != Some("basic")
+                            || (j.required_profile != "heavy" && j.kind != "L2"))
                         && !j.expires_at.is_some_and(|exp| exp <= req.now)
                         && (!j.affinity_until.is_some_and(|until| until > req.now)
                             || j.preferred_member_id == req.worker_member_id)
                         && (j.required_replicas <= 1 || !j.replica_members.contains(&voter_id))
-                        && s.worker_supports_imports(
+                        && worker_supports_imports(
+                            profiles,
                             &req.worker_id,
                             &j.backend,
                             &j.kind,
@@ -411,53 +485,27 @@ impl VerifierQueueRepository for MockQueueRepo {
                             false,
                         )
                 })
-                .min_by(|(_, a), (_, b)| {
+                .min_by(|a, b| {
                     b.priority
                         .cmp(&a.priority)
                         .then_with(|| a.created_at.total_cmp(&b.created_at))
                         .then_with(|| a.seq.cmp(&b.seq))
                 })
-                .map(|(idx, _)| idx);
-
-            let Some(idx) = candidate_idx else {
+            else {
                 return Ok(None);
             };
-            let job = &mut s.verification_jobs[idx];
             job.status = "CLAIMED".into();
             job.worker_id = Some(req.worker_id.clone());
             job.worker_member_id = req.worker_member_id.clone();
+            job.worker_admission = req.worker_admission.clone();
+            job.claim_id = req.claim_id.clone();
             job.attempts += 1;
             job.lease_epoch += 1;
             job.lease_expires_at = Some(req.now + req.lease_ttl_seconds);
-            let claimed = ClaimedVerificationJob {
-                job_id: job.job_id.clone(),
-                kind: job.kind.clone(),
-                backend: job.backend.clone(),
-                job_class: job.job_class.clone(),
-                memory_tier: job.memory_tier.clone(),
-                source: job.source.clone(),
-                expected_signature: job.expected_signature.clone(),
-                allow_sorry: job.allow_sorry,
-                target_module: job.target_module.clone(),
-                allowed_imports: job.allowed_imports.clone(),
-                required_imports: job.required_imports.clone(),
-                required_modules: job.required_modules.clone(),
-                overlay_modules: job.overlay_modules.clone(),
-                overlay_profile: job.overlay_profile.clone(),
-                audit_target: job.audit_target.clone(),
-                task_id: job.task_id.clone(),
-                node_id: job.node_id.clone(),
-                worker_id: req.worker_id.clone(),
-                lease_epoch: job.lease_epoch,
-                lease_expires_at: req.now + req.lease_ttl_seconds,
-                attempts: job.attempts,
-                max_attempts: job.max_attempts,
-                priority: job.priority,
-                trust_tier: job.trust_tier.clone(),
-            };
-            let event = format!("verification_claimed:{}", claimed.job_id);
-            s.inc_worker_slot(&req.worker_id);
-            s.emitted_events.push(event);
+            let claimed = job.to_claimed();
+            inc_slot(&mut s.workers, &req.worker_id);
+            s.emitted_events
+                .push(format!("verification_claimed:{}", claimed.job_id));
             Ok(Some(claimed))
         })
     }
@@ -470,13 +518,7 @@ impl VerifierQueueRepository for MockQueueRepo {
             let job = s
                 .verification_jobs
                 .iter_mut()
-                .find(|j| {
-                    j.job_id == req.job_id
-                        && j.status == "CLAIMED"
-                        && j.worker_id.as_deref() == Some(req.worker_id.as_str())
-                        && j.lease_epoch == req.lease_epoch
-                        && j.lease_expires_at.is_some_and(|exp| exp > req.now)
-                })
+                .find(|j| j.has_live_lease(&req.job_id, &req.worker_id, req.lease_epoch, req.now))
                 .ok_or_else(|| stale_lease("verification job"))?;
             let next_expiry = req.now + req.lease_ttl_seconds;
             job.lease_expires_at = Some(next_expiry);
@@ -489,30 +531,19 @@ impl VerifierQueueRepository for MockQueueRepo {
         req: &CompleteVerificationJobRequest,
     ) -> Result<(), DataError> {
         self.with_state(|s| {
-            let idx = s
+            let job = s
                 .verification_jobs
-                .iter()
-                .position(|j| {
-                    j.job_id == req.job_id
-                        && j.status == "CLAIMED"
-                        && j.worker_id.as_deref() == Some(req.worker_id.as_str())
-                        && j.lease_epoch == req.lease_epoch
-                        && j.lease_expires_at.is_some_and(|exp| exp > req.now)
-                })
+                .iter_mut()
+                .find(|j| j.has_live_lease(&req.job_id, &req.worker_id, req.lease_epoch, req.now))
                 .ok_or_else(|| stale_lease("verification job"))?;
-            let old_worker = s.verification_jobs[idx].worker_id.clone();
-            let job = &mut s.verification_jobs[idx];
+            let old_worker = job.worker_id.clone();
             if job.required_replicas > 1
                 && matches!(
                     req.terminal_status,
                     VerificationTerminalStatus::Done | VerificationTerminalStatus::Failed
                 )
             {
-                let voter = job
-                    .worker_member_id
-                    .clone()
-                    .filter(|member| !member.is_empty())
-                    .unwrap_or_else(|| format!("worker:{}", req.worker_id));
+                let voter = voter_id(job.worker_member_id.as_deref(), &req.worker_id);
                 let mut receipts = job
                     .replicas
                     .iter()
@@ -531,25 +562,21 @@ impl VerifierQueueRepository for MockQueueRepo {
                 }
                 let quorum_reached = receipts.len() >= job.required_replicas as usize;
                 let matching = quorum_reached && crate::quorum::agree(&receipts);
-                let conflict = quorum_reached && !matching;
-                if conflict {
+                if quorum_reached && !matching {
                     job.status = "FAILED".into();
                     job.quorum_conflict = true;
                     job.source.clear();
                     job.result_json = Some("{\"quorum_conflict\":true}".into());
                 } else if matching {
-                    job.status = match req.terminal_status {
-                        VerificationTerminalStatus::Done => "DONE".into(),
-                        VerificationTerminalStatus::Failed => "FAILED".into(),
-                        VerificationTerminalStatus::Requeue => unreachable!(),
-                    };
+                    let done = req.terminal_status == VerificationTerminalStatus::Done;
+                    job.status = if done { "DONE" } else { "FAILED" }.into();
                     job.source.clear();
                     job.result_json = req.result_json.clone();
                 } else {
-                    let retries_used = job
+                    let retries = job
                         .attempts
                         .saturating_sub(job.replica_members.len() as i32);
-                    job.status = if retries_used >= job.max_attempts {
+                    job.status = if retries >= job.max_attempts {
                         job.source.clear();
                         "EXPIRED".into()
                     } else {
@@ -557,35 +584,24 @@ impl VerifierQueueRepository for MockQueueRepo {
                     };
                 }
                 if job.status == "QUEUED" || job.status == "EXPIRED" {
-                    job.worker_id = None;
-                    job.worker_member_id = None;
-                    job.lease_expires_at = None;
+                    job.clear_claim();
                 }
-                s.dec_worker_slot(old_worker.as_deref());
-                s.emitted_events
-                    .push(format!("verification_completed:{}", req.job_id));
-                return Ok(());
-            }
-            match req.terminal_status {
-                VerificationTerminalStatus::Requeue => {
-                    job.status = "QUEUED".into();
-                    job.worker_id = None;
-                    job.worker_member_id = None;
-                    job.lease_expires_at = None;
-                }
-                VerificationTerminalStatus::Done => {
-                    job.status = "DONE".into();
-                    job.source.clear();
-                    job.result_json = req.result_json.clone();
-                }
-                VerificationTerminalStatus::Failed => {
-                    job.status = "FAILED".into();
-                    job.source.clear();
-                    job.result_json = req.result_json.clone();
+            } else {
+                match req.terminal_status {
+                    VerificationTerminalStatus::Requeue => {
+                        job.status = "QUEUED".into();
+                        job.clear_claim();
+                    }
+                    VerificationTerminalStatus::Done | VerificationTerminalStatus::Failed => {
+                        let done = req.terminal_status == VerificationTerminalStatus::Done;
+                        job.status = if done { "DONE" } else { "FAILED" }.into();
+                        job.source.clear();
+                        job.result_json = req.result_json.clone();
+                    }
                 }
             }
             // Mirrors PG `release_verifier_slot` trigger semantics.
-            s.dec_worker_slot(old_worker.as_deref());
+            dec_slot(&mut s.workers, old_worker.as_deref());
             s.emitted_events
                 .push(format!("verification_completed:{}", req.job_id));
             Ok(())
@@ -600,14 +616,15 @@ impl VerifierQueueRepository for MockQueueRepo {
             if !s.has_worker_capacity(&req.worker_id, req.now) {
                 return Ok(None);
             }
-            let idx = s
+            let profiles = &s.worker_profiles;
+            let Some(cert) = s
                 .certificate_jobs
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| {
+                .iter_mut()
+                .filter(|c| {
                     c.status == "QUEUED"
                         && c.baseline_id == req.baseline_id
-                        && s.worker_supports_imports(
+                        && worker_supports_imports(
+                            profiles,
                             &req.worker_id,
                             "lean",
                             "L1",
@@ -615,16 +632,14 @@ impl VerifierQueueRepository for MockQueueRepo {
                             true,
                         )
                 })
-                .min_by(|(_, a), (_, b)| {
+                .min_by(|a, b| {
                     a.created_at
                         .total_cmp(&b.created_at)
                         .then_with(|| a.task_id.cmp(&b.task_id))
                 })
-                .map(|(idx, _)| idx);
-            let Some(idx) = idx else {
+            else {
                 return Ok(None);
             };
-            let cert = &mut s.certificate_jobs[idx];
             cert.status = "CLAIMED".into();
             cert.worker_id = Some(req.worker_id.clone());
             cert.worker_admission = Some(req.worker_admission.clone());
@@ -651,9 +666,9 @@ impl VerifierQueueRepository for MockQueueRepo {
                 lease_expires_at: req.now + req.lease_ttl_seconds,
                 attempts: cert.attempts,
             };
-            let event = format!("certificate_claimed:{}", claimed.task_id);
-            s.inc_worker_slot(&req.worker_id);
-            s.emitted_events.push(event);
+            inc_slot(&mut s.workers, &req.worker_id);
+            s.emitted_events
+                .push(format!("certificate_claimed:{}", claimed.task_id));
             Ok(Some(claimed))
         })
     }
@@ -687,10 +702,10 @@ impl VerifierQueueRepository for MockQueueRepo {
         req: &CompleteCertificateJobRequest,
     ) -> Result<(), DataError> {
         self.with_state(|s| {
-            let idx = s
+            let cert = s
                 .certificate_jobs
-                .iter()
-                .position(|c| {
+                .iter_mut()
+                .find(|c| {
                     c.task_id == req.task_id
                         && c.status == "CLAIMED"
                         && c.worker_id.as_deref() == Some(req.worker_id.as_str())
@@ -700,8 +715,7 @@ impl VerifierQueueRepository for MockQueueRepo {
                         && c.worker_admission.as_deref() == Some(req.admission_token_hash.as_str())
                 })
                 .ok_or_else(|| stale_lease("certificate job"))?;
-            let old_worker = s.certificate_jobs[idx].worker_id.clone();
-            let cert = &mut s.certificate_jobs[idx];
+            let old_worker = cert.worker_id.clone();
             match &req.outcome {
                 pm_domain::CertificateJobOutcome::Ready(artifact) => {
                     if artifact.source_sha256 != cert.source_sha256 {
@@ -717,7 +731,7 @@ impl VerifierQueueRepository for MockQueueRepo {
                     cert.artifact = None;
                 }
             }
-            s.dec_worker_slot(old_worker.as_deref());
+            dec_slot(&mut s.workers, old_worker.as_deref());
             s.emitted_events
                 .push(format!("certificate_completed:{}", req.task_id));
             Ok(())
@@ -732,11 +746,10 @@ impl VerifierQueueRepository for MockQueueRepo {
             if !s.has_worker_capacity(&req.worker_id, req.now) {
                 return Ok(None);
             }
-            let idx = s
+            let Some(build) = s
                 .module_build_jobs
-                .iter()
-                .enumerate()
-                .filter(|(_, b)| {
+                .iter_mut()
+                .filter(|b| {
                     b.status == "QUEUED"
                         && b.backend == req.backend
                         && !req
@@ -748,16 +761,14 @@ impl VerifierQueueRepository for MockQueueRepo {
                             .as_deref()
                             .is_some_and(|w| w != req.worker_id)
                 })
-                .min_by(|(_, a), (_, b)| {
+                .min_by(|a, b| {
                     a.created_at
                         .total_cmp(&b.created_at)
                         .then_with(|| a.seq.cmp(&b.seq))
                 })
-                .map(|(idx, _)| idx);
-            let Some(idx) = idx else {
+            else {
                 return Ok(None);
             };
-            let build = &mut s.module_build_jobs[idx];
             build.status = "CLAIMED".into();
             build.worker_id = Some(req.worker_id.clone());
             build.lease_epoch += 1;
@@ -776,9 +787,9 @@ impl VerifierQueueRepository for MockQueueRepo {
                 lease_expires_at: req.now + req.lease_ttl_seconds,
                 attempts: build.attempts,
             };
-            let event = format!("build_claimed:{}", claimed.build_key);
-            s.inc_worker_slot(&req.worker_id);
-            s.emitted_events.push(event);
+            inc_slot(&mut s.workers, &req.worker_id);
+            s.emitted_events
+                .push(format!("build_claimed:{}", claimed.build_key));
             Ok(Some(claimed))
         })
     }
@@ -810,10 +821,10 @@ impl VerifierQueueRepository for MockQueueRepo {
         req: &CompleteModuleBuildJobRequest,
     ) -> Result<(), DataError> {
         self.with_state(|s| {
-            let idx = s
+            let build = s
                 .module_build_jobs
-                .iter()
-                .position(|b| {
+                .iter_mut()
+                .find(|b| {
                     b.build_key == req.build_key
                         && b.status == "CLAIMED"
                         && b.worker_id.as_deref() == Some(req.worker_id.as_str())
@@ -821,8 +832,7 @@ impl VerifierQueueRepository for MockQueueRepo {
                         && b.lease_expires_at.is_some_and(|exp| exp > req.now)
                 })
                 .ok_or_else(|| stale_lease("module build"))?;
-            let old_worker = s.module_build_jobs[idx].worker_id.clone();
-            let build = &mut s.module_build_jobs[idx];
+            let old_worker = build.worker_id.clone();
             build.status = if req.ok {
                 "DONE".into()
             } else if build.attempts < 3 {
@@ -834,7 +844,7 @@ impl VerifierQueueRepository for MockQueueRepo {
             build.lease_expires_at = None;
             build.diagnostic = req.diagnostic.clone();
             build.updated_at = req.now;
-            s.dec_worker_slot(old_worker.as_deref());
+            dec_slot(&mut s.workers, old_worker.as_deref());
             s.emitted_events
                 .push(format!("build_completed:{}", req.build_key));
             Ok(())
@@ -858,10 +868,7 @@ impl LeaseReclaimer for MockQueueRepo {
     async fn reclaim_if_leader(&self, now: f64) -> Result<ReclaimReport, DataError> {
         self.with_state(|s| {
             if s.leader_lock_held_by_other {
-                return Ok(ReclaimReport {
-                    acquired_lock: false,
-                    ..Default::default()
-                });
+                return Ok(ReclaimReport::default());
             }
             let mut report = ReclaimReport {
                 acquired_lock: true,
@@ -874,14 +881,10 @@ impl LeaseReclaimer for MockQueueRepo {
                     report.expired_nodes += 1;
                 }
             }
-            let mut released_workers = Vec::new();
             for job in &mut s.verification_jobs {
                 if job.status == "CLAIMED" && job.lease_expires_at.is_some_and(|exp| exp <= now) {
-                    if let Some(worker) = job.worker_id.take() {
-                        released_workers.push(worker);
-                    }
-                    job.worker_member_id = None;
-                    job.lease_expires_at = None;
+                    dec_slot(&mut s.workers, job.worker_id.take().as_deref());
+                    job.clear_claim();
                     if job.attempts < job.max_attempts {
                         job.status = "QUEUED".into();
                         report.retried_verification_jobs += 1;
@@ -898,25 +901,18 @@ impl LeaseReclaimer for MockQueueRepo {
             }
             for cert in &mut s.certificate_jobs {
                 if cert.status == "CLAIMED" && cert.lease_expires_at.is_some_and(|exp| exp <= now) {
-                    if let Some(worker) = cert.worker_id.take() {
-                        released_workers.push(worker);
-                    }
+                    dec_slot(&mut s.workers, cert.worker_id.take().as_deref());
                     cert.worker_admission = None;
                     cert.lease_expires_at = None;
-                    cert.status = if cert.attempts >= 3 {
-                        "FAILED".into()
-                    } else {
-                        "QUEUED".into()
-                    };
+                    let failed = cert.attempts >= 3;
+                    cert.status = if failed { "FAILED" } else { "QUEUED" }.into();
                     report.expired_certificate_jobs += 1;
                 }
             }
             for build in &mut s.module_build_jobs {
                 if build.status == "CLAIMED" && build.lease_expires_at.is_some_and(|exp| exp <= now)
                 {
-                    if let Some(worker) = build.worker_id.take() {
-                        released_workers.push(worker);
-                    }
+                    dec_slot(&mut s.workers, build.worker_id.take().as_deref());
                     build.lease_expires_at = None;
                     build.updated_at = now;
                     if build.attempts < 3 {
@@ -927,9 +923,6 @@ impl LeaseReclaimer for MockQueueRepo {
                         report.failed_build_jobs += 1;
                     }
                 }
-            }
-            for worker in released_workers {
-                s.dec_worker_slot(Some(&worker));
             }
             if report.total_reclaimed() > 0 {
                 s.emitted_events.push("reclaimed".into());

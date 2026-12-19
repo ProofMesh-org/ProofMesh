@@ -164,11 +164,8 @@ impl MockVerifierRepo {
             );
             let normal = update.ok || update.execution_class == Some(ExecutionClass::LeanDiag);
             if normal {
-                let effective_cd = worker
-                    .cooldown_until
-                    .unwrap_or(0.0)
-                    .max(worker.manual_cooldown_until.unwrap_or(0.0));
-                if effective_cd <= update.now {
+                let manual = worker.manual_cooldown_until.unwrap_or(0.0);
+                if worker.cooldown_until.unwrap_or(0.0).max(manual) <= update.now {
                     worker.expired_leases = 0;
                     worker.cooldown_until = None;
                     worker.cooldown_reason = None;
@@ -179,12 +176,8 @@ impl MockVerifierRepo {
 
             if let Some(until) = update.auto_cooldown_until {
                 worker.cooldown_until = Some(worker.cooldown_until.unwrap_or(0.0).max(until));
-                worker.cooldown_reason = Some(
-                    update
-                        .auto_cooldown_reason
-                        .clone()
-                        .unwrap_or_else(|| "ENV_FAULT_STREAK".into()),
-                );
+                let reason = update.auto_cooldown_reason.as_deref();
+                worker.cooldown_reason = Some(reason.unwrap_or("ENV_FAULT_STREAK").into());
                 worker.cooldown_level = update.auto_cooldown_level.unwrap_or(1);
                 worker.env_streak = 0;
             }
@@ -236,17 +229,13 @@ impl MockVerifierRepo {
     }
 
     fn sync_worker_profile(&self, worker_id: &str) {
-        let profile = self
-            .worker_state
-            .lock()
-            .expect("mock worker lock poisoned")
-            .workers
-            .get(worker_id)
-            .map(|w| MockWorkerProfile {
+        let guard = self.worker_state.lock().expect("mock worker lock poisoned");
+        if let Some(w) = guard.workers.get(worker_id) {
+            let profile = MockWorkerProfile {
                 backend: w.backend.clone(),
                 capabilities_json: w.capabilities_json.clone(),
-            });
-        if let Some(profile) = profile {
+            };
+            drop(guard);
             self.queue.seed(|q| {
                 q.worker_profiles.insert(worker_id.to_owned(), profile);
             });
@@ -370,8 +359,7 @@ impl VerifierWorkerRepository for MockVerifierRepo {
                         .entry(req.worker_id.clone())
                         .or_insert_with(|| record.clone());
                     Self::hydrate_member_cooldown(state, &mut record);
-                    let mut ack = serde_json::Map::new();
-                    ack.insert("inventory_batch".into(), serde_json::Value::String(id));
+                    let ack = serde_json::Map::from_iter([("inventory_batch".into(), id.into())]);
                     return Ok((record, ack, false));
                 }
             }
@@ -504,11 +492,11 @@ impl VerifierWorkerRepository for MockVerifierRepo {
         now: f64,
     ) -> Result<Option<WorkerAdmissionGrant>, DataError> {
         self.with_workers(|state| {
-            Ok(state
+            let grant = state
                 .admissions
                 .get(token_hash)
-                .filter(|grant| grant.expires_at > now)
-                .cloned())
+                .filter(|g| g.expires_at > now);
+            Ok(grant.cloned())
         })
     }
 
@@ -526,6 +514,13 @@ impl VerifierWorkerRepository for MockVerifierRepo {
                     attempts: job.attempts,
                     max_attempts: job.max_attempts,
                     replica_count: job.replica_members.len() as i32,
+                    status: job.status.clone(),
+                    worker_id: job.worker_id.clone(),
+                    worker_member_id: job.worker_member_id.clone(),
+                    worker_admission: job.worker_admission.clone(),
+                    baseline_id: job.baseline_id.clone(),
+                    required_profile: job.required_profile.clone(),
+                    trust_tier: job.trust_tier.clone(),
                 });
             }
         });
@@ -567,11 +562,9 @@ impl VerifierWorkerRepository for MockVerifierRepo {
                     worker.expired_leases = 0;
                 }
                 CooldownScope::Member => {
-                    let Some(member_id) = cmd.member_id.clone() else {
-                        return Err(DataError::Query(
-                            "member cooldown requires a member-scoped worker".into(),
-                        ));
-                    };
+                    let member_id = cmd.member_id.clone().ok_or_else(|| {
+                        DataError::Query("member cooldown requires a member-scoped worker".into())
+                    })?;
                     state
                         .member_cooldowns
                         .insert(member_id, (cmd.until, cmd.until.map(|_| "MANUAL".into())));
@@ -607,12 +600,20 @@ impl VerifierQueueRepository for MockVerifierRepo {
         &self,
         req: &ClaimVerificationJobRequest,
     ) -> Result<Option<ClaimedVerificationJob>, DataError> {
+        self.dispatch_verification_job(req, true).await
+    }
+
+    async fn dispatch_verification_job(
+        &self,
+        req: &ClaimVerificationJobRequest,
+        allow_new: bool,
+    ) -> Result<Option<ClaimedVerificationJob>, DataError> {
         let instance = req.instance_id.as_deref();
         if !self.check_claim_instance(&req.worker_id, instance).await? {
             return Ok(None);
         }
         self.sync_worker_profile(&req.worker_id);
-        self.queue.claim_verification_job(req).await
+        self.queue.dispatch_verification_job(req, allow_new).await
     }
 
     async fn heartbeat_verification_job(

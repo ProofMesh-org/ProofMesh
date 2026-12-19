@@ -28,6 +28,14 @@ impl PgRepositories {
             }
             return Err(stale_lease("verification job"));
         };
+        let lease_scope = scope::VerificationLeaseScope::from_row(&locked)?;
+        scope::lock_and_revalidate_verification_scope(
+            &mut tx,
+            &req.worker_id,
+            &lease_scope,
+            req.now,
+        )
+        .await?;
         let started_at: Option<f64> = locked.try_get("started_at")?;
         let required_replicas: i32 = locked.try_get("required_replicas")?;
         let attempts: i32 = locked.try_get("attempts")?;
@@ -211,17 +219,23 @@ impl PgRepositories {
     }
 }
 
-const LOCK_VERIFICATION_JOB_FOR_COMPLETION: &str = "
-SELECT started_at, required_replicas, replicas, replica_members, worker_member_id, attempts, max_attempts
+const LOCK_VERIFICATION_JOB_FOR_COMPLETION: &str = concat!(
+    "
+SELECT started_at, required_replicas, replicas, replica_members, worker_member_id, attempts, max_attempts,
+       worker_admission, baseline_id, required_profile, kind, trust_tier
 FROM verification_jobs
 WHERE job_id = $1
   AND status = 'CLAIMED'
   AND worker_id = $2
   AND lease_epoch = $3
-  AND lease_expires_at > $4
-FOR UPDATE";
+  AND lease_expires_at > $4",
+    lease_scope_guard!("$4"),
+    "
+FOR UPDATE"
+);
 
-const FINISH_VERIFICATION_JOB: &str = "
+const FINISH_VERIFICATION_JOB: &str = concat!(
+    "
 UPDATE verification_jobs
 SET status = $1,
     source = '',
@@ -233,10 +247,14 @@ WHERE job_id = $6
   AND status = 'CLAIMED'
   AND worker_id = $7
   AND lease_epoch = $8
-  AND lease_expires_at > $9
-RETURNING started_at";
+  AND lease_expires_at > $9",
+    lease_scope_guard!("$9"),
+    "
+RETURNING started_at"
+);
 
-const FINISH_QUORUM_VERIFICATION_JOB: &str = "
+const FINISH_QUORUM_VERIFICATION_JOB: &str = concat!(
+    "
 UPDATE verification_jobs
 SET status = $1,
     source = '',
@@ -251,10 +269,14 @@ WHERE job_id = $9
   AND status = 'CLAIMED'
   AND worker_id = $10
   AND lease_epoch = $11
-  AND lease_expires_at > $12
-RETURNING started_at";
+  AND lease_expires_at > $12",
+    lease_scope_guard!("$12"),
+    "
+RETURNING started_at"
+);
 
-const REQUEUE_QUORUM_VERIFICATION_JOB: &str = "
+const REQUEUE_QUORUM_VERIFICATION_JOB: &str = concat!(
+    "
 UPDATE verification_jobs
 SET status = 'QUEUED',
     worker_id = NULL,
@@ -270,10 +292,14 @@ WHERE job_id = $3
   AND status = 'CLAIMED'
   AND worker_id = $4
   AND lease_epoch = $5
-  AND lease_expires_at > $6
-RETURNING started_at";
+  AND lease_expires_at > $6",
+    lease_scope_guard!("$6"),
+    "
+RETURNING started_at"
+);
 
-const EXPIRE_QUORUM_VERIFICATION_JOB: &str = "
+const EXPIRE_QUORUM_VERIFICATION_JOB: &str = concat!(
+    "
 UPDATE verification_jobs
 SET status = 'EXPIRED',
     source = '',
@@ -291,12 +317,16 @@ WHERE job_id = $4
   AND status = 'CLAIMED'
   AND worker_id = $5
   AND lease_epoch = $6
-  AND lease_expires_at > $7
-RETURNING started_at";
+  AND lease_expires_at > $7",
+    lease_scope_guard!("$7"),
+    "
+RETURNING started_at"
+);
 
 // Capture the attempt start time while locking the claimed row. PostgreSQL 16
 // RETURNING exposes the updated row, whose start time has already been cleared.
-const REQUEUE_VERIFICATION_JOB: &str = "
+const REQUEUE_VERIFICATION_JOB: &str = concat!(
+    "
 WITH claimed AS (
     SELECT job_id, started_at
     FROM verification_jobs
@@ -304,7 +334,9 @@ WITH claimed AS (
       AND status = 'CLAIMED'
       AND worker_id = $4
       AND lease_epoch = $5
-      AND lease_expires_at > $6
+      AND lease_expires_at > $6",
+    lease_scope_guard!("$6"),
+    "
     FOR UPDATE
 )
 UPDATE verification_jobs j
@@ -320,7 +352,8 @@ SET status = 'QUEUED',
     execution_class = COALESCE($2, j.execution_class)
 FROM claimed
 WHERE j.job_id = claimed.job_id
-RETURNING claimed.started_at";
+RETURNING claimed.started_at"
+);
 
 const FINISH_VERIFICATION_ATTEMPT: &str = "
 UPDATE verification_attempts

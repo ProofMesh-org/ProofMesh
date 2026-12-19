@@ -7,7 +7,43 @@
 //!   `release_verifier_slot`, `release_certificate_slot`, and `release_build_slot`
 //!   decrement it automatically whenever `status` leaves `'CLAIMED'`.
 
+macro_rules! lease_scope_guard {
+    ($now:literal) => {
+        concat!(
+            "
+  AND (
+      NULLIF(verification_jobs.worker_admission, '') IS NULL
+      OR EXISTS (
+          SELECT 1 FROM verifier_admissions a
+          JOIN verifier_workers w ON w.worker_id = verification_jobs.worker_id
+          WHERE a.token_hash = verification_jobs.worker_admission
+            AND a.worker_id = verification_jobs.worker_id
+            AND a.member_id = verification_jobs.worker_member_id
+            AND w.member_id = a.member_id
+            AND a.expires_at > ",
+            $now,
+            "
+            AND (verification_jobs.baseline_id IS NULL
+                 OR a.baseline_id = verification_jobs.baseline_id)
+            AND (a.tier = 'heavy'
+                 OR (a.tier = 'basic'
+                     AND verification_jobs.required_profile <> 'heavy'
+                     AND verification_jobs.kind <> 'L2'))
+      )
+  )
+  AND (
+      verification_jobs.trust_tier <> 'AUTHORITATIVE'
+      OR EXISTS (
+          SELECT 1 FROM verifier_workers w2
+          WHERE w2.worker_id = verification_jobs.worker_id AND w2.trusted = 1
+      )
+  )"
+        )
+    };
+}
+
 mod completion;
+mod scope;
 
 use super::{verifier_workers::lock_claim_instance, *};
 use crate::notify::emit_notify;
@@ -173,6 +209,18 @@ impl VerifierQueueRepository for PgRepositories {
         if !lock_claim_instance(&mut tx, &req.worker_id, req.instance_id.as_deref()).await? {
             return Ok(None);
         }
+        // Re-read and lock the effective admission grant inside this claim
+        // transaction. A grant revoked or downgraded after the service-level
+        // read must not authorize a new lease or replay an out-of-scope one.
+        let needs_grant = req
+            .worker_admission
+            .as_deref()
+            .is_some_and(|token| !token.is_empty());
+        let grant = if needs_grant {
+            scope::lock_active_claim_grant(&mut tx, req).await?
+        } else {
+            None
+        };
         // A fresh statement under the worker lock sees the previous claimant's
         // commit. Never wait for a job lock here: completions lock job -> worker.
         let key = replay::ClaimKey::new(req)?;
@@ -182,9 +230,20 @@ impl VerifierQueueRepository for PgRepositories {
                 return Ok(Some(job));
             }
         }
+        if needs_grant && grant.is_none() {
+            tx.commit().await?;
+            return Ok(None);
+        }
         if !allow_new || !capacity::has_slot(&mut tx, &req.worker_id, req.now).await? {
             return Ok(None);
         }
+        let (effective_baseline, effective_tier) = match &grant {
+            Some(grant) => (Some(grant.baseline_id.as_str()), Some(grant.tier.as_str())),
+            None => (
+                req.worker_baseline_id.as_deref(),
+                req.worker_admission_tier.as_deref(),
+            ),
+        };
         let expires_at = req.now + req.lease_ttl_seconds;
         let row = sqlx::query(CLAIM_VERIFICATION_JOB)
             .bind(&req.backend)
@@ -201,6 +260,8 @@ impl VerifierQueueRepository for PgRepositories {
             .bind(req.drafts_only)
             .bind(req.caller_trusted)
             .bind(req.participant_shared_drafts)
+            .bind(effective_baseline)
+            .bind(effective_tier)
             .fetch_optional(&mut *tx)
             .await?;
 
@@ -248,6 +309,24 @@ impl VerifierQueueRepository for PgRepositories {
         req: &HeartbeatJobRequest,
     ) -> Result<f64, DataError> {
         let mut tx = self.pool.begin_read_write().await?;
+        let locked = sqlx::query(LOCK_VERIFICATION_JOB_FOR_HEARTBEAT)
+            .bind(&req.job_id)
+            .bind(&req.worker_id)
+            .bind(req.lease_epoch)
+            .bind(req.now)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(locked) = locked else {
+            return Err(stale_lease("verification job"));
+        };
+        let lease_scope = scope::VerificationLeaseScope::from_row(&locked)?;
+        scope::lock_and_revalidate_verification_scope(
+            &mut tx,
+            &req.worker_id,
+            &lease_scope,
+            req.now,
+        )
+        .await?;
         let next_expiry = req.now + req.lease_ttl_seconds;
         let updated: Option<f64> = sqlx::query_scalar(HEARTBEAT_VERIFICATION_JOB)
             .bind(next_expiry)
@@ -588,6 +667,9 @@ WITH candidate AS (
           ))
       ))
       AND (required_replicas <= 1 OR NOT (replica_members::jsonb ? COALESCE(NULLIF($6, ''), 'worker:' || $7)))
+      AND ($15::text IS NULL OR job.baseline_id IS NULL OR job.baseline_id = $15)
+      AND ($16::text IS NULL OR $16 = 'heavy'
+           OR ($16 = 'basic' AND job.required_profile <> 'heavy' AND job.kind <> 'L2'))
       AND EXISTS (
           SELECT 1 FROM verifier_workers AS worker
           CROSS JOIN LATERAL (SELECT CASE
@@ -661,15 +743,29 @@ INSERT INTO verification_attempts(
     job_id, epoch, worker_id, member_id, wait_seconds, retry, environment_pin
 ) VALUES ($1, $2, $3, $4, $5, $6, $7)";
 
-const HEARTBEAT_VERIFICATION_JOB: &str = "
+const LOCK_VERIFICATION_JOB_FOR_HEARTBEAT: &str = "
+SELECT worker_member_id, worker_admission, baseline_id, required_profile, kind, trust_tier
+FROM verification_jobs
+WHERE job_id = $1
+  AND status = 'CLAIMED'
+  AND worker_id = $2
+  AND lease_epoch = $3
+  AND lease_expires_at > $4
+FOR UPDATE";
+
+const HEARTBEAT_VERIFICATION_JOB: &str = concat!(
+    "
 UPDATE verification_jobs
 SET lease_expires_at = $1
 WHERE job_id = $2
   AND status = 'CLAIMED'
   AND worker_id = $3
   AND lease_epoch = $4
-  AND lease_expires_at > $5
-RETURNING lease_expires_at";
+  AND lease_expires_at > $5",
+    lease_scope_guard!("$5"),
+    "
+RETURNING lease_expires_at"
+);
 
 // Keep the admitted lease and the matching task version stable through claim.
 // Hash the exact UTF-8 bytes the Worker will receive.

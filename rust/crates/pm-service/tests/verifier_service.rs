@@ -2110,3 +2110,461 @@ async fn heartbeat_preserves_server_active_jobs_and_caps_worker_concurrency() {
         .unwrap()
         .is_none());
 }
+
+#[tokio::test]
+async fn admission_scope_filters_claims_and_revalidates_leases() {
+    let repo = MockVerifierRepo::new();
+    let svc = VerifierService::new(repo.clone(), "lean", HealthPolicyConfig::default());
+    let now = 7_000.0;
+    let caller = draft_caller(Some("alice"));
+    svc.record_heartbeat(
+        &caller,
+        &heartbeat_req("w-scope", "2.14.0", r#"{"protocol_version":2}"#),
+        now,
+    )
+    .await
+    .unwrap();
+    repo.seed_workers(|state| {
+        for (token, tier, baseline) in [
+            ("tok_basic_a", "basic", "base-a"),
+            ("tok_basic_b", "basic", "base-b"),
+            ("tok_heavy_a", "heavy", "base-a"),
+        ] {
+            state.admissions.insert(
+                token.into(),
+                WorkerAdmissionGrant {
+                    token_hash: token.into(),
+                    member_id: "alice".into(),
+                    worker_id: "w-scope".into(),
+                    tier: tier.into(),
+                    baseline_id: baseline.into(),
+                    expires_at: now + 600.0,
+                },
+            );
+        }
+    });
+    repo.seed_queue(|queue| {
+        queue.verification_jobs.push(MockVerificationJob {
+            job_id: "job-other-base".into(),
+            trust_tier: "DRAFT".into(),
+            baseline_id: Some("base-b".into()),
+            priority: 30,
+            created_at: now - 10.0,
+            seq: 1,
+            ..Default::default()
+        });
+        queue.verification_jobs.push(MockVerificationJob {
+            job_id: "job-heavy".into(),
+            trust_tier: "DRAFT".into(),
+            baseline_id: Some("base-a".into()),
+            required_profile: "heavy".into(),
+            priority: 25,
+            created_at: now - 9.0,
+            seq: 2,
+            ..Default::default()
+        });
+        queue.verification_jobs.push(MockVerificationJob {
+            job_id: "job-a".into(),
+            trust_tier: "DRAFT".into(),
+            baseline_id: Some("base-a".into()),
+            priority: 10,
+            created_at: now - 5.0,
+            seq: 3,
+            ..Default::default()
+        });
+    });
+    let claim = |token: &str| ClaimJobInput {
+        worker_id: "w-scope".into(),
+        backend: "lean".into(),
+        admission_token_hash: Some(token.into()),
+        ..Default::default()
+    };
+
+    // A basic admission only claims jobs on its own baseline and basic tier.
+    let basic = svc
+        .claim_verification_job(&caller, &claim("tok_basic_a"), now)
+        .await
+        .unwrap()
+        .expect("basic admission claims the matching basic baseline job");
+    assert_eq!(basic.job_id, "job-a");
+    assert!(svc
+        .claim_verification_job(&caller, &claim("tok_basic_a"), now)
+        .await
+        .unwrap()
+        .is_none());
+
+    // A heavy admission may claim the heavy-tier job on the same baseline.
+    let heavy = svc
+        .claim_verification_job(&caller, &claim("tok_heavy_a"), now)
+        .await
+        .unwrap()
+        .expect("heavy admission claims the matching heavy job");
+    assert_eq!(heavy.job_id, "job-heavy");
+
+    let report = VerifyResultReport {
+        ok: true,
+        guard_ok: true,
+        backend: "lean".into(),
+        compiler_checked: true,
+        ..Default::default()
+    };
+    let complete = |job_id: &str, lease_epoch: i32| CompleteJobInput {
+        job_id: job_id.into(),
+        worker_id: "w-scope".into(),
+        lease_epoch,
+        report: report.clone(),
+    };
+
+    assert!(svc
+        .heartbeat_verification_job(
+            &caller,
+            &basic.job_id,
+            "w-scope",
+            basic.lease_epoch,
+            None,
+            now + 1.0
+        )
+        .await
+        .is_ok());
+
+    // Expired admission blocks both renewing and completing the lease.
+    repo.seed_workers(|state| {
+        state.admissions.get_mut("tok_basic_a").unwrap().expires_at = now;
+    });
+    assert!(matches!(
+        svc.heartbeat_verification_job(
+            &caller,
+            &basic.job_id,
+            "w-scope",
+            basic.lease_epoch,
+            None,
+            now + 2.0
+        )
+        .await,
+        Err(DomainError::Forbidden(_))
+    ));
+    assert!(matches!(
+        svc.complete_verification_job(
+            &caller,
+            &complete(&basic.job_id, basic.lease_epoch),
+            now + 2.0
+        )
+        .await,
+        Err(DomainError::Forbidden(_))
+    ));
+
+    // A changed admission baseline no longer matches the claimed job.
+    repo.seed_workers(|state| {
+        let grant = state.admissions.get_mut("tok_basic_a").unwrap();
+        grant.expires_at = now + 600.0;
+        grant.baseline_id = "base-b".into();
+    });
+    assert!(matches!(
+        svc.heartbeat_verification_job(
+            &caller,
+            &basic.job_id,
+            "w-scope",
+            basic.lease_epoch,
+            None,
+            now + 3.0
+        )
+        .await,
+        Err(DomainError::Forbidden(_))
+    ));
+    assert!(matches!(
+        svc.complete_verification_job(
+            &caller,
+            &complete(&basic.job_id, basic.lease_epoch),
+            now + 3.0
+        )
+        .await,
+        Err(DomainError::Forbidden(_))
+    ));
+    repo.seed_workers(|state| {
+        state.admissions.get_mut("tok_basic_a").unwrap().baseline_id = "base-a".into();
+    });
+
+    // Downgrading a heavy job's admission to basic blocks heartbeat/complete.
+    repo.seed_workers(|state| {
+        state.admissions.get_mut("tok_heavy_a").unwrap().tier = "basic".into();
+    });
+    assert!(matches!(
+        svc.heartbeat_verification_job(
+            &caller,
+            &heavy.job_id,
+            "w-scope",
+            heavy.lease_epoch,
+            None,
+            now + 4.0
+        )
+        .await,
+        Err(DomainError::Forbidden(_))
+    ));
+    assert!(matches!(
+        svc.complete_verification_job(
+            &caller,
+            &complete(&heavy.job_id, heavy.lease_epoch),
+            now + 4.0
+        )
+        .await,
+        Err(DomainError::Forbidden(_))
+    ));
+    repo.seed_workers(|state| {
+        state.admissions.get_mut("tok_heavy_a").unwrap().tier = "heavy".into();
+    });
+
+    svc.complete_verification_job(
+        &caller,
+        &complete(&basic.job_id, basic.lease_epoch),
+        now + 5.0,
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn authoritative_lease_rechecks_worker_and_caller_trust() {
+    let repo = MockVerifierRepo::new();
+    let svc = VerifierService::new(repo.clone(), "lean", HealthPolicyConfig::default());
+    let now = 7_500.0;
+    let alice = trusted_caller("alice");
+    svc.record_heartbeat(
+        &alice,
+        &heartbeat_req("w-auth", "2.14.0", r#"{"protocol_version":2}"#),
+        now,
+    )
+    .await
+    .unwrap();
+    repo.seed_workers(|state| {
+        state.admissions.insert(
+            "tok_auth".into(),
+            WorkerAdmissionGrant {
+                token_hash: "tok_auth".into(),
+                member_id: "alice".into(),
+                worker_id: "w-auth".into(),
+                tier: "heavy".into(),
+                baseline_id: "base-auth".into(),
+                expires_at: now + 600.0,
+            },
+        );
+    });
+    repo.seed_queue(|queue| {
+        queue.verification_jobs.push(MockVerificationJob {
+            job_id: "auth-job".into(),
+            trust_tier: "AUTHORITATIVE".into(),
+            baseline_id: Some("base-auth".into()),
+            priority: 10,
+            created_at: now - 5.0,
+            seq: 1,
+            ..Default::default()
+        });
+    });
+    let claimed = svc
+        .claim_verification_job(
+            &alice,
+            &ClaimJobInput {
+                worker_id: "w-auth".into(),
+                backend: "lean".into(),
+                admission_token_hash: Some("tok_auth".into()),
+                ..Default::default()
+            },
+            now,
+        )
+        .await
+        .unwrap()
+        .expect("trusted admission claims authoritative job");
+    assert_eq!(claimed.job_id, "auth-job");
+    assert!(svc
+        .heartbeat_verification_job(
+            &alice,
+            &claimed.job_id,
+            "w-auth",
+            claimed.lease_epoch,
+            None,
+            now + 1.0
+        )
+        .await
+        .is_ok());
+
+    let report = VerifyResultReport {
+        ok: true,
+        guard_ok: true,
+        backend: "lean".into(),
+        compiler_checked: true,
+        ..Default::default()
+    };
+    let complete = CompleteJobInput {
+        job_id: claimed.job_id.clone(),
+        worker_id: "w-auth".into(),
+        lease_epoch: claimed.lease_epoch,
+        report,
+    };
+
+    // Demoting the caller's verifier trust rejects in-flight authoritative leases.
+    let demoted = draft_caller(Some("alice"));
+    assert!(matches!(
+        svc.heartbeat_verification_job(
+            &demoted,
+            &claimed.job_id,
+            "w-auth",
+            claimed.lease_epoch,
+            None,
+            now + 2.0
+        )
+        .await,
+        Err(DomainError::Forbidden(_))
+    ));
+    assert!(matches!(
+        svc.complete_verification_job(&demoted, &complete, now + 2.0)
+            .await,
+        Err(DomainError::Forbidden(_))
+    ));
+
+    // Revoking the worker trust column also blocks the still-trusted caller.
+    repo.seed_workers(|state| {
+        if let Some(worker) = state.workers.get_mut("w-auth") {
+            worker.trusted = false;
+        }
+    });
+    assert!(matches!(
+        svc.heartbeat_verification_job(
+            &alice,
+            &claimed.job_id,
+            "w-auth",
+            claimed.lease_epoch,
+            None,
+            now + 3.0
+        )
+        .await,
+        Err(DomainError::Forbidden(_))
+    ));
+    assert!(matches!(
+        svc.complete_verification_job(&alice, &complete, now + 3.0)
+            .await,
+        Err(DomainError::Forbidden(_))
+    ));
+    repo.seed_workers(|state| {
+        if let Some(worker) = state.workers.get_mut("w-auth") {
+            worker.trusted = true;
+        }
+    });
+    svc.complete_verification_job(&alice, &complete, now + 4.0)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn claim_replay_revalidates_current_admission_and_trust_scope() {
+    let repo = MockVerifierRepo::new();
+    let svc = VerifierService::new(repo.clone(), "lean", HealthPolicyConfig::default());
+    let now = 8_500.0;
+    let alice = trusted_caller("alice");
+    svc.record_heartbeat(
+        &alice,
+        &heartbeat_req("w-replay-scope", "2.14.0", r#"{"protocol_version":2}"#),
+        now,
+    )
+    .await
+    .unwrap();
+    repo.seed_workers(|state| {
+        for (token, tier, baseline) in [
+            ("tok_scope", "heavy", "base-a"),
+            ("tok_other", "basic", "base-b"),
+        ] {
+            state.admissions.insert(
+                token.into(),
+                WorkerAdmissionGrant {
+                    token_hash: token.into(),
+                    member_id: "alice".into(),
+                    worker_id: "w-replay-scope".into(),
+                    tier: tier.into(),
+                    baseline_id: baseline.into(),
+                    expires_at: now + 600.0,
+                },
+            );
+        }
+    });
+    repo.seed_queue(|queue| {
+        queue.verification_jobs.push(MockVerificationJob {
+            job_id: "job-replay-heavy".into(),
+            trust_tier: "DRAFT".into(),
+            baseline_id: Some("base-a".into()),
+            required_profile: "heavy".into(),
+            priority: 20,
+            created_at: now - 10.0,
+            seq: 1,
+            ..Default::default()
+        });
+        queue.verification_jobs.push(MockVerificationJob {
+            job_id: "job-replay-auth".into(),
+            trust_tier: "AUTHORITATIVE".into(),
+            baseline_id: Some("base-a".into()),
+            priority: 10,
+            created_at: now - 9.0,
+            seq: 2,
+            ..Default::default()
+        });
+    });
+    let claim = |claim_id: &str, token: &str| ClaimJobInput {
+        worker_id: "w-replay-scope".into(),
+        backend: "lean".into(),
+        admission_token_hash: Some(token.into()),
+        claim_id: Some(claim_id.into()),
+        ..Default::default()
+    };
+    let first = svc
+        .claim_verification_job(&alice, &claim("claim-scope", "tok_scope"), now)
+        .await
+        .unwrap()
+        .expect("heavy admission claims the heavy lease");
+    assert_eq!(first.job_id, "job-replay-heavy");
+
+    // The same token downgraded to basic/base-b must not replay the old
+    // heavy/base-a lease.
+    repo.seed_workers(|state| {
+        let grant = state.admissions.get_mut("tok_scope").unwrap();
+        grant.tier = "basic".into();
+        grant.baseline_id = "base-b".into();
+    });
+    assert!(matches!(
+        svc.claim_verification_job(&alice, &claim("claim-scope", "tok_scope"), now + 1.0)
+            .await,
+        Err(DomainError::Forbidden(_))
+    ));
+    repo.seed_workers(|state| {
+        let grant = state.admissions.get_mut("tok_scope").unwrap();
+        grant.tier = "heavy".into();
+        grant.baseline_id = "base-a".into();
+    });
+    let replayed = svc
+        .claim_verification_job(&alice, &claim("claim-scope", "tok_scope"), now + 2.0)
+        .await
+        .unwrap()
+        .expect("restored grant replays the original lease");
+    assert_eq!(replayed.job_id, first.job_id);
+
+    // A different admission token cannot replay an old lease recorded under
+    // another grant.
+    assert!(matches!(
+        svc.claim_verification_job(&alice, &claim("claim-scope", "tok_other"), now + 3.0)
+            .await,
+        Err(DomainError::Forbidden(_))
+    ));
+
+    let auth = svc
+        .claim_verification_job(&alice, &claim("claim-auth", "tok_scope"), now + 4.0)
+        .await
+        .unwrap()
+        .expect("trusted heavy admission claims the authoritative lease");
+    assert_eq!(auth.job_id, "job-replay-auth");
+    repo.seed_workers(|state| {
+        if let Some(worker) = state.workers.get_mut("w-replay-scope") {
+            worker.trusted = false;
+        }
+    });
+    assert!(matches!(
+        svc.claim_verification_job(&alice, &claim("claim-auth", "tok_scope"), now + 5.0)
+            .await,
+        Err(DomainError::Forbidden(_))
+    ));
+}
