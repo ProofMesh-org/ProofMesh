@@ -690,7 +690,9 @@ impl HostConfig {
             github_login,
             open_registration,
             github_enforced,
-            github_origin: lookup("PROOFMESH_ORIGIN"),
+            github_origin: lookup("PROOFMESH_ORIGIN")
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty()),
             github_client_id,
             github_client_secret,
             public_dashboard: match lookup("PROOFMESH_RUST_PUBLIC_DASHBOARD")
@@ -734,8 +736,14 @@ impl HostConfig {
             worker_stale_window: Duration::from_secs(worker_stale_secs),
             job_lease_ttl: Duration::from_secs(job_lease_ttl_secs),
             mcp_fallback_all,
-            signature_index: lookup("PROOFMESH_IMPORT_SIGNATURE_INDEX").map(Into::into),
-            toolkit_catalog: lookup("PROOFMESH_TOOLKIT_CATALOG").map(Into::into),
+            signature_index: lookup("PROOFMESH_IMPORT_SIGNATURE_INDEX")
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .map(Into::into),
+            toolkit_catalog: lookup("PROOFMESH_TOOLKIT_CATALOG")
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .map(Into::into),
             mcp_lease_ttl: Duration::from_secs(mcp_lease_ttl_secs),
             max_active_leases_per_member,
             planner_can_create_tasks,

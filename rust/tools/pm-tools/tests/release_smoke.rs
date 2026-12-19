@@ -27,13 +27,17 @@ fn setup(dir: &Path) {
         &docker,
         r#"#!/bin/sh
 set -eu
+if [ "$1" = rm ] && [ "$2" = -f ]; then
+  printf '%s\n' "$3" >> "$FIXTURE/removed"
+  exit 0
+fi
 printf '%s\n' "$@" > "$FIXTURE/args"
-printf '%s\n' "$4" > "$FIXTURE/env-path"
-[ "$1" = run ] && [ "$2" = --rm ] && [ "$3" = --env-file ]
-IFS= read -r entry < "$4"
+printf '%s\n' "$6" > "$FIXTURE/env-path"
+[ "$1" = run ] && [ "$2" = --rm ] && [ "$3" = --name ] && [ "$5" = --env-file ]
+IFS= read -r entry < "$6"
 [ "$entry" = 'PROOFMESH_TOKEN=synthetic-probe-token' ]
 [ -z "${SYNTHETIC_TOKEN+x}" ]
-ls -ld "$4" | cut -c 1-10 > "$FIXTURE/mode"
+ls -ld "$6" | cut -c 1-10 > "$FIXTURE/mode"
 printf 'private-probe-stderr\n' >&2
 if [ -f "$FIXTURE/delay" ]; then exec sleep 8; fi
 cat "$FIXTURE/report"
@@ -127,21 +131,23 @@ fn runs_the_pinned_digest_once_with_private_env_file() {
     assert!(String::from_utf8_lossy(&out.stdout).contains("reclaim the probe lease"));
     let args = fs::read_to_string(dir.join("args")).unwrap();
     let argv: Vec<_> = args.lines().collect();
-    assert_eq!(argv[4], format!("{IMAGE}@{DIGEST}"));
+    assert_eq!(argv[2], "--name");
+    assert_eq!(argv[3], argv[13]);
+    assert_eq!(argv[6], format!("{IMAGE}@{DIGEST}"));
     assert_eq!(
-        &argv[7..11],
+        &argv[9..13],
         &["--tier", "basic", "--sandbox-external", "--worker-id"]
     );
-    let suffix = argv[11].strip_prefix("release-smoke-").unwrap();
+    let suffix = argv[13].strip_prefix("release-smoke-").unwrap();
     assert_eq!(suffix.len(), 24);
     assert!(suffix.bytes().all(|b| b.is_ascii_hexdigit()));
-    assert_eq!(&argv[12..], &["--probe-host"]);
+    assert_eq!(&argv[14..], &["--probe-host"]);
     assert!(!args.contains(TOKEN));
     assert_eq!(
         fs::read_to_string(dir.join("mode")).unwrap().trim(),
         "-rw-------"
     );
-    assert!(!Path::new(argv[3]).exists());
+    assert!(!Path::new(argv[5]).exists());
 }
 
 #[test]
@@ -205,6 +211,13 @@ fn rejects_failed_step_invalid_json_nonzero_exit_and_timeout() {
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("timed out"));
     assert!(!Path::new(fs::read_to_string(dir.join("env-path")).unwrap().trim()).exists());
+    let removed = fs::read_to_string(dir.join("removed")).unwrap();
+    assert!(
+        removed
+            .lines()
+            .any(|line| line.starts_with("release-smoke-")),
+        "expected docker rm -f cleanup on timeout, got: {removed:?}"
+    );
 }
 
 #[test]

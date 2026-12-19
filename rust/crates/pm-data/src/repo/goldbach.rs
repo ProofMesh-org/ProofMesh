@@ -80,7 +80,7 @@ const SNAPSHOT: &str = "WITH snapshot AS MATERIALIZED (
                     t.merge_version,t.status,t.dispatch_enabled,t.tags,t.merged_source,n.node_id AS root,
                     EXISTS(SELECT 1 FROM nodes p WHERE p.task_id=t.task_id
                            AND p.status IN ('DECOMPOSED','VERIFIED') AND
-                           (SELECT v.backend='lean' AND v.compiler_checked!=0 AND v.ok!=0 FROM verifications v
+                           (SELECT v.backend='lean' AND v.compiler_checked!=0 AND v.guard_ok!=0 AND v.ok!=0 FROM verifications v
                             WHERE v.node_id=p.node_id AND v.tier='L1' ORDER BY v.run_id DESC LIMIT 1)) AS progress,
                     EXISTS(SELECT 1 FROM certificate_jobs c WHERE c.task_id=t.task_id AND c.status='READY'
                            AND c.merge_version=t.merge_version
@@ -92,7 +92,7 @@ const SNAPSHOT: &str = "WITH snapshot AS MATERIALIZED (
                                THEN c.artifact_sha256=encode(sha256(c.artifact),'hex')
                                ELSE FALSE END) AS certificate_ready,
                     (t.status='PREFLIGHT_PASSED' AND
-                       (SELECT v.backend='docker' AND v.compiler_checked!=0 AND v.ok!=0 FROM verifications v
+                       (SELECT v.backend='docker' AND v.compiler_checked!=0 AND v.guard_ok!=0 AND v.ok!=0 FROM verifications v
                         WHERE v.node_id=n.node_id AND v.tier='L2' ORDER BY v.run_id DESC LIMIT 1)) AS preflight_ready
                 FROM tasks t JOIN nodes n ON n.task_id=t.task_id AND n.parent_node_id IS NULL
                 WHERE t.task_id=$5

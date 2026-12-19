@@ -163,6 +163,11 @@ impl Lease {
         self.state = State::Confirmed;
         Ok(())
     }
+    pub(crate) fn abort_completion(&mut self) {
+        if self.state == State::Unconfirmed {
+            self.state = State::Lost;
+        }
+    }
 }
 
 #[cfg(test)]

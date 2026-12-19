@@ -6,7 +6,6 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::LazyLock;
 use toml::Table;
 
 const REQUIRED: &[&str] = &["pm-domain", "pm-data", "pm-service", "pm-router", "pm-host"];
@@ -129,18 +128,264 @@ fn import_patterns(forbidden: &[&str]) -> Vec<(String, Regex)> {
         .collect()
 }
 
+fn strip_comments_and_literals(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0;
+    while i < len {
+        // Line comment
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Nested block comment
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            let mut depth = 1usize;
+            while i < len && depth > 0 {
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    if bytes[i] == b'\n' {
+                        out.push('\n');
+                    }
+                    i += 1;
+                }
+            }
+            out.push(' ');
+            continue;
+        }
+        // Raw string literal: r#"..."# or br#"..."# or cr#"..."#
+        let raw_start = if bytes[i] == b'r' {
+            Some(i + 1)
+        } else if matches!(bytes[i], b'b' | b'c') && bytes.get(i + 1) == Some(&b'r') {
+            Some(i + 2)
+        } else {
+            None
+        };
+        if let Some(mut j) = raw_start {
+            let prev_ident =
+                i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            if !prev_ident {
+                let mut hashes = 0usize;
+                while j < len && bytes[j] == b'#' {
+                    hashes += 1;
+                    j += 1;
+                }
+                if j < len && bytes[j] == b'"' {
+                    j += 1;
+                    out.push_str("\"\"");
+                    while j < len {
+                        if bytes[j] == b'"' {
+                            let mut close = 0usize;
+                            while close < hashes && bytes.get(j + 1 + close) == Some(&b'#') {
+                                close += 1;
+                            }
+                            if close == hashes {
+                                j += 1 + hashes;
+                                break;
+                            }
+                        }
+                        if bytes[j] == b'\n' {
+                            out.push('\n');
+                        }
+                        j += 1;
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        // Normal / byte / c string literal
+        let str_start = if bytes[i] == b'"' {
+            Some(i + 1)
+        } else if matches!(bytes[i], b'b' | b'c')
+            && bytes.get(i + 1) == Some(&b'"')
+            && !(i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+        {
+            Some(i + 2)
+        } else {
+            None
+        };
+        if let Some(mut j) = str_start {
+            out.push_str("\"\"");
+            while j < len {
+                if bytes[j] == b'\\' {
+                    j = (j + 2).min(len);
+                    continue;
+                }
+                if bytes[j] == b'"' {
+                    j += 1;
+                    break;
+                }
+                if bytes[j] == b'\n' {
+                    out.push('\n');
+                }
+                j += 1;
+            }
+            i = j;
+            continue;
+        }
+        // Char / byte literal (avoid consuming Rust lifetimes like 'a)
+        let char_quote = if bytes[i] == b'\'' {
+            Some(i)
+        } else if bytes[i] == b'b'
+            && bytes.get(i + 1) == Some(&b'\'')
+            && !(i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+        {
+            Some(i + 1)
+        } else {
+            None
+        };
+        if let Some(q) = char_quote {
+            if bytes.get(q + 1) == Some(&b'\\') {
+                let mut j = q + 2;
+                while j < len && bytes[j] != b'\'' && bytes[j] != b'\n' {
+                    j += 1;
+                }
+                if j < len && bytes[j] == b'\'' {
+                    out.push_str("''");
+                    i = j + 1;
+                    continue;
+                }
+            } else if let Some(ch) = source[q + 1..].chars().next() {
+                let end = q + 1 + ch.len_utf8();
+                if ch != '\'' && ch != '\n' && bytes.get(end) == Some(&b'\'') {
+                    out.push_str("''");
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
+        let ch = source[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn strip_cfg_test_items(code: &str) -> String {
+    let bytes = code.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0;
+    while i < len {
+        if bytes[i] == b'#' && bytes.get(i + 1) == Some(&b'[') {
+            if let Some(attr_end) = skip_balanced(bytes, i + 1, b'[', b']') {
+                let inner: String = code[i + 2..attr_end - 1]
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .collect();
+                if inner == "cfg(test)" {
+                    let mut j = attr_end;
+                    // Skip any additional attributes attached to the same item.
+                    loop {
+                        while j < len && bytes[j].is_ascii_whitespace() {
+                            j += 1;
+                        }
+                        if bytes.get(j) == Some(&b'#') && bytes.get(j + 1) == Some(&b'[') {
+                            if let Some(next_end) = skip_balanced(bytes, j + 1, b'[', b']') {
+                                j = next_end;
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                    // Skip the single item governed by #[cfg(test)] (up to matching '}' or ';').
+                    let mut depth = 0usize;
+                    let mut bracket_depth = 0usize;
+                    let mut paren_depth = 0usize;
+                    let mut saw_brace = false;
+                    while j < len {
+                        match bytes[j] {
+                            b'{' => {
+                                depth += 1;
+                                saw_brace = true;
+                                j += 1;
+                            }
+                            b'}' => {
+                                j += 1;
+                                if depth > 0 {
+                                    depth -= 1;
+                                    if depth == 0 && saw_brace {
+                                        break;
+                                    }
+                                }
+                            }
+                            b'[' => {
+                                bracket_depth += 1;
+                                j += 1;
+                            }
+                            b']' => {
+                                bracket_depth = bracket_depth.saturating_sub(1);
+                                j += 1;
+                            }
+                            b'(' => {
+                                paren_depth += 1;
+                                j += 1;
+                            }
+                            b')' => {
+                                paren_depth = paren_depth.saturating_sub(1);
+                                j += 1;
+                            }
+                            b';' if depth == 0
+                                && bracket_depth == 0
+                                && paren_depth == 0
+                                && !saw_brace =>
+                            {
+                                j += 1;
+                                break;
+                            }
+                            _ => j += 1,
+                        }
+                    }
+                    out.push('\n');
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        let ch = code[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn skip_balanced(bytes: &[u8], start: usize, open: u8, close: u8) -> Option<usize> {
+    if bytes.get(start) != Some(&open) {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut i = start;
+    while i < bytes.len() {
+        if bytes[i] == open {
+            depth += 1;
+        } else if bytes[i] == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i + 1);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 fn scan_source(source: &str, patterns: &[(String, Regex)]) -> Vec<String> {
-    static BLOCK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)/\*.*?\*/").unwrap());
-    let production = source.split("#[cfg(test)]").next().unwrap_or_default();
-    let text = BLOCK.replace_all(production, "");
-    let text = text
-        .lines()
-        .map(|line| line.split("//").next().unwrap_or_default())
-        .collect::<Vec<_>>()
-        .join("\n");
+    let stripped = strip_comments_and_literals(source);
+    let production = strip_cfg_test_items(&stripped);
     patterns
         .iter()
-        .filter(|(_, pattern)| pattern.is_match(&text))
+        .filter(|(_, pattern)| pattern.is_match(&production))
         .map(|(name, _)| name.clone())
         .collect()
 }
@@ -233,12 +478,22 @@ fn self_test() -> Result<(), Box<dyn std::error::Error>> {
         fs::write(path, "[dependencies]\n")?;
     }
     let source = Path::new("crates/pm-router/src/lib.rs");
-    fs::write(root.join(source), "use pm_data::UnwiredRepository;\n")?;
+    fs::write(
+        root.join(source),
+        "#[cfg(test)]\nmod tests { use pm_data::UnwiredRepository; }\n/* nested /* #[cfg(test)] */ */\nconst URL: &str = \"https://example.com\";\nuse pm_data::UnwiredRepository;\n",
+    )?;
     if !check(root)?
         .iter()
         .any(|e| e.ends_with("references forbidden crate 'pm_data'"))
     {
-        return Err("missed pm-router source violation".into());
+        return Err("missed pm-router source violation after #[cfg(test)] block".into());
+    }
+    fs::write(
+        root.join(source),
+        "#[cfg(test)]\nmod tests { use pm_data::UnwiredRepository; }\nconst HINT: &str = \"use pm_data::Foo\";\n",
+    )?;
+    if !check(root)?.is_empty() {
+        return Err("false positive in #[cfg(test)] block or string literal".into());
     }
     println!(
         "check_rust_layers.py --self-test: OK (1 positive + 7 negative boundary checks passed)"

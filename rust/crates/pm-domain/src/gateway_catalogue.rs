@@ -106,19 +106,26 @@ impl DeskSnapshot<'_> {
 /// from the combined publication when both statement and file are present.
 fn registered_gap(known: Option<&Value>, metadata: &Value) -> Option<Value> {
     let has_statement = |gap: &Value| gap["statement"].as_str().is_some_and(|s| !s.is_empty());
-    if known.is_some_and(has_statement) || !has_statement(metadata) {
-        return known.cloned();
-    }
-    let Some(file) = metadata["file"].as_str().filter(|s| !s.is_empty()) else {
-        return known.cloned();
+    let normalize_module = |mut gap: Value| -> Value {
+        if !gap["module"].as_str().is_some_and(|s| !s.is_empty()) {
+            if let Some(file) = gap["file"].as_str().filter(|s| !s.is_empty()) {
+                let file = file.strip_prefix("lean/").unwrap_or(file);
+                let module = file.strip_suffix(".lean").unwrap_or(file).replace('/', ".");
+                gap["module"] = module.into();
+            }
+        }
+        gap
     };
-    let mut gap = metadata.clone();
-    if gap.get("module").is_none() {
-        let file = file.strip_prefix("lean/").unwrap_or(file);
-        let module = file.strip_suffix(".lean").unwrap_or(file).replace('/', ".");
-        gap["module"] = module.into();
+    if known.is_some_and(has_statement) {
+        return known.cloned().map(normalize_module);
     }
-    Some(gap)
+    if !has_statement(metadata) {
+        return known.cloned();
+    }
+    if metadata["file"].as_str().is_none_or(str::is_empty) {
+        return known.cloned();
+    }
+    Some(normalize_module(metadata.clone()))
 }
 
 fn merge_publication(

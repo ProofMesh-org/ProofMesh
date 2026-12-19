@@ -10,7 +10,7 @@ use pm_service::live::LiveSnapshot;
 
 use crate::error::ApiError;
 use crate::extract::{credentials, now_seconds, parse_pairs, query_value, query_value_first};
-use crate::routes::{conditional_response, json_response};
+use crate::routes::{conditional_response, json_response, public_conditional_response};
 use crate::traffic::Query;
 use crate::AppState;
 
@@ -75,7 +75,11 @@ pub async fn cluster_live(State(state): State<AppState>, request: Request) -> Re
             request.method(),
             &auth,
             Query::LIVE,
-            snapshot_response(&snapshot, request.headers()),
+            snapshot_response(
+                &snapshot,
+                request.headers(),
+                !auth.authenticated() && public,
+            ),
         ),
         Err(error) => ApiError::from(error).into_response(),
     }
@@ -190,6 +194,14 @@ pub async fn leaderboard(State(state): State<AppState>, request: Request) -> Res
     }
 }
 
-fn snapshot_response(snapshot: &LiveSnapshot, headers: &axum::http::HeaderMap) -> Response {
-    conditional_response(&snapshot.payload, &snapshot.etag, headers)
+fn snapshot_response(
+    snapshot: &LiveSnapshot,
+    headers: &axum::http::HeaderMap,
+    shareable: bool,
+) -> Response {
+    if shareable {
+        public_conditional_response(&snapshot.payload, &snapshot.etag, headers)
+    } else {
+        conditional_response(&snapshot.payload, &snapshot.etag, headers)
+    }
 }

@@ -14,10 +14,7 @@ pub use certificate::decode_certificate_artifact;
 
 use crate::verifier::{
     classification::classify_verify_result,
-    health::{
-        aggregate_pool_metrics, compute_worker_health_status, evaluate_env_fault_cooldown,
-        is_worker_dispatch_healthy,
-    },
+    health::{aggregate_pool_metrics, compute_worker_health_status, is_worker_dispatch_healthy},
     validation::{
         effective_worker_kinds, eligible_memory_tiers, validate_capabilities, validate_capacity,
         validate_claim_filters, validate_cooldown_params, validate_lease_ttl,
@@ -143,6 +140,16 @@ fn check_worker_ownership(
     Ok(())
 }
 
+/// A `basic` admission may only serve basic-tier work (L1/AXIOMS); `heavy`
+/// covers every verification job kind, including L2.
+fn admission_tier_allows_job(tier: &str, required_profile: &str, kind: &str) -> bool {
+    match tier {
+        "heavy" => true,
+        "basic" => required_profile != "heavy" && kind != "L2",
+        _ => false,
+    }
+}
+
 fn validate_completion_report(
     report: &pm_domain::VerifyResultReport,
     expected_backend: &str,
@@ -208,6 +215,8 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
         let mut capabilities: serde_json::Map<String, serde_json::Value> =
             serde_json::from_str(&caps.sanitized_json)
                 .map_err(|err| DomainError::Internal(err.to_string()))?;
+        capabilities.remove(pm_domain::LIVE_MODULE_COUNT_KEY);
+        capabilities.remove(pm_domain::LIVE_L2_MODULE_COUNT_KEY);
         validation::normalize_inventory_page(&mut capabilities)?;
         let probe = selfcheck::Selfcheck::parse(&mut capabilities)?;
         let (record, mut selfcheck) = self
@@ -351,6 +360,8 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
                 "shared drafts require participant self-checks".into(),
             ));
         }
+        let mut worker_baseline_id = None;
+        let mut worker_admission_tier = None;
         if let Some(ref token_hash) = input.admission_token_hash {
             let grant = self
                 .repo
@@ -362,11 +373,14 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
                 })?;
             if grant.worker_id != worker.worker_id
                 || worker.member_id.as_deref() != Some(grant.member_id.as_str())
+                || !matches!(grant.tier.as_str(), "basic" | "heavy")
             {
                 return Err(DomainError::Forbidden(
                     "verifier admission does not match worker identity".into(),
                 ));
             }
+            worker_baseline_id = Some(grant.baseline_id.clone());
+            worker_admission_tier = Some(grant.tier.clone());
         } else if worker.backend == "lean"
             && !participant_shared_drafts
             && !(only_own && worker.selfcheck_interval.is_some() && input.instance_id.is_some())
@@ -376,20 +390,6 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
             return Err(DomainError::Forbidden(
                 "Lean verification claims require verifier admission".into(),
             ));
-        }
-
-        // Respect dispatch health (cooldowns, memory pressure, self-check, staleness) and slot cap.
-        if !is_worker_dispatch_healthy(&worker, "L1", now, self.policy.worker_stale_seconds)
-            || (participant_shared_drafts
-                && !is_worker_dispatch_healthy(
-                    &worker,
-                    "L1_MATHLIB",
-                    now,
-                    self.policy.worker_stale_seconds,
-                ))
-            || worker.active_jobs >= worker.max_concurrency
-        {
-            return Ok(None);
         }
 
         let allowed_kinds = effective_worker_kinds(
@@ -408,9 +408,6 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
                 .cloned()
                 .collect()
         };
-        if kinds.is_empty() {
-            return Ok(None);
-        }
 
         let worker_tier = MemoryTier::parse(&worker.memory_tier).unwrap_or(MemoryTier::Tier8g);
         let memory_tiers = eligible_memory_tiers(worker_tier);
@@ -424,9 +421,11 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
                 || !(worker.trusted && (caller.trusted_verifier || caller.is_admin())),
             caller_trusted: caller.trusted_verifier || caller.is_admin(),
             instance_id: input.instance_id.clone(),
-            worker_id: worker.worker_id,
-            worker_member_id: worker.member_id,
+            worker_id: worker.worker_id.clone(),
+            worker_member_id: worker.member_id.clone(),
             worker_admission: input.admission_token_hash.clone(),
+            worker_baseline_id,
+            worker_admission_tier,
             claim_id: input.claim_id.clone(),
             backend: input.backend.clone(),
             kinds,
@@ -436,6 +435,63 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
             lease_ttl_seconds: ttl,
             now,
         };
+
+        // `claim_id` is the worker's idempotency key: a claim whose response was lost is
+        // retried with the same key and must return the job it already leased, even when
+        // dispatch health or the slot cap would reject a new claim. It must still be
+        // within the caller's current trust and admission scope.
+        if input.claim_id.as_deref().is_some_and(|id| !id.is_empty()) {
+            if let Some(job) = self
+                .repo
+                .find_claimed_verification_job(&req)
+                .await
+                .map_err(DataError::into_domain)?
+            {
+                let context = self
+                    .repo
+                    .get_verification_job_context(&job.job_id)
+                    .await
+                    .map_err(DataError::into_domain)?
+                    .ok_or_else(|| {
+                        DomainError::Conflict("stale or mismatched verification job lease".into())
+                    })?;
+                let input_token = input
+                    .admission_token_hash
+                    .as_deref()
+                    .filter(|token| !token.is_empty());
+                let stored_token = context
+                    .worker_admission
+                    .as_deref()
+                    .filter(|token| !token.is_empty());
+                if input_token != stored_token {
+                    return Err(DomainError::Forbidden(
+                        "verification admission does not match the claimed job".into(),
+                    ));
+                }
+                self.validate_verification_lease_scope(caller, &worker, &context, now)
+                    .await?;
+                return Ok(Some(job));
+            }
+        }
+
+        if req.kinds.is_empty() {
+            return Ok(None);
+        }
+
+        // Respect dispatch health (cooldowns, memory pressure, self-check, staleness) and slot cap.
+        if !is_worker_dispatch_healthy(&worker, "L1", now, self.policy.worker_stale_seconds)
+            || (participant_shared_drafts
+                && !is_worker_dispatch_healthy(
+                    &worker,
+                    "L1_MATHLIB",
+                    now,
+                    self.policy.worker_stale_seconds,
+                ))
+            || worker.active_jobs >= worker.max_concurrency
+        {
+            return Ok(None);
+        }
+
         let claimed = self
             .repo
             .claim_verification_job(&req)
@@ -474,6 +530,54 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
         Ok(claimed)
     }
 
+    /// Revalidate the admission/trust scope captured when a verification job
+    /// was claimed before allowing a lease renewal or writeback.
+    async fn validate_verification_lease_scope(
+        &self,
+        caller: &WorkerCaller,
+        worker: &WorkerControlRecord,
+        job: &pm_data::VerificationJobContext,
+        now: f64,
+    ) -> Result<(), DomainError> {
+        if job.trust_tier == "AUTHORITATIVE"
+            && !(worker.trusted && (caller.trusted_verifier || caller.is_admin()))
+        {
+            return Err(DomainError::Forbidden(
+                "authoritative verification lease requires a trusted worker and caller".into(),
+            ));
+        }
+        let Some(token_hash) = job
+            .worker_admission
+            .as_deref()
+            .filter(|hash| !hash.is_empty())
+        else {
+            return Ok(());
+        };
+        let grant = self
+            .repo
+            .get_active_admission(token_hash, now)
+            .await
+            .map_err(DataError::into_domain)?
+            .ok_or_else(|| {
+                DomainError::Forbidden("verification admission expired or unknown".into())
+            })?;
+        if grant.worker_id != worker.worker_id
+            || job.worker_id.as_deref() != Some(worker.worker_id.as_str())
+            || job.worker_member_id.as_deref() != Some(grant.member_id.as_str())
+            || worker.member_id.as_deref() != Some(grant.member_id.as_str())
+            || job
+                .baseline_id
+                .as_deref()
+                .is_some_and(|baseline| baseline != grant.baseline_id)
+            || !admission_tier_allows_job(&grant.tier, &job.required_profile, &job.kind)
+        {
+            return Err(DomainError::Forbidden(
+                "verification admission does not match the claimed job".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Renew a claimed verification job lease (fenced by worker_id + lease_epoch + expiry).
     pub async fn heartbeat_verification_job(
         &self,
@@ -496,6 +600,21 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
                 DomainError::NotFound(format!("worker {worker_id} is not registered"))
             })?;
         check_worker_ownership(caller, &worker)?;
+        let job = self
+            .repo
+            .get_verification_job_context(job_id)
+            .await
+            .map_err(DataError::into_domain)?
+            .ok_or_else(|| {
+                DomainError::Conflict("stale or mismatched verification job lease".into())
+            })?;
+        if job.status != "CLAIMED" || job.worker_id.as_deref() != Some(worker.worker_id.as_str()) {
+            return Err(DomainError::Conflict(
+                "stale or mismatched verification job lease".into(),
+            ));
+        }
+        self.validate_verification_lease_scope(caller, &worker, &job, now)
+            .await?;
         self.repo
             .heartbeat_verification_job(&HeartbeatJobRequest {
                 job_id: job_id.to_string(),
@@ -536,6 +655,13 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
             .ok_or_else(|| {
                 DomainError::Conflict("stale or mismatched verification job lease".into())
             })?;
+        if job.status != "CLAIMED" || job.worker_id.as_deref() != Some(worker.worker_id.as_str()) {
+            return Err(DomainError::Conflict(
+                "stale or mismatched verification job lease".into(),
+            ));
+        }
+        self.validate_verification_lease_scope(caller, &worker, &job, now)
+            .await?;
         // The Python verifier always reports Docker for L2, including Lean workers.
         let expected_backend = if job.kind == "L2" {
             "docker"
@@ -604,41 +730,49 @@ impl<R: VerifierQueueRepository + VerifierWorkerRepository + LeaseReclaimer> Ver
             .await
             .map_err(DataError::into_domain)?;
 
-        let auto_cd = if classified.execution_class == Some(ExecutionClass::EnvFault) {
-            evaluate_env_fault_cooldown(&worker, &self.policy, now)
-        } else {
-            None
-        };
+        let worker_id_for_log = worker.worker_id.clone();
+        let prev_cooldown_level = worker.cooldown_level;
 
-        if let Some(ref decision) = auto_cd {
+        let updated_worker = self
+            .repo
+            .record_worker_outcome_atomic(
+                &RecordWorkerOutcome {
+                    worker_id: worker.worker_id.clone(),
+                    now,
+                    ok: classified.effective_ok,
+                    execution_class: classified.execution_class,
+                    duration_ms: input.report.duration_ms,
+                    auto_cooldown_until: None,
+                    auto_cooldown_reason: None,
+                    auto_cooldown_level: None,
+                    health_event: None,
+                },
+                &self.policy,
+            )
+            .await
+            .unwrap_or_else(|error| {
+                // Job and attempt are already committed. Never reject a durable completion.
+                tracing::warn!(worker_id=%worker_id_for_log, %error, "worker health update failed after completion");
+                worker
+            });
+
+        let auto_cd_triggered = classified.execution_class == Some(ExecutionClass::EnvFault)
+            && updated_worker.cooldown_level > prev_cooldown_level
+            && updated_worker.cooldown_until.is_some_and(|u| u > now);
+        let auto_cd_level = auto_cd_triggered.then_some(updated_worker.cooldown_level);
+        let auto_cd_reason = auto_cd_triggered
+            .then(|| updated_worker.cooldown_reason.clone())
+            .flatten();
+
+        if auto_cd_triggered {
             tracing::warn!(
-                worker_id = %worker.worker_id,
-                cooldown_until = decision.until,
-                cooldown_level = decision.level,
-                reason = %decision.reason,
+                worker_id = %worker_id_for_log,
+                cooldown_until = updated_worker.cooldown_until.unwrap_or(now),
+                cooldown_level = updated_worker.cooldown_level,
+                reason = %auto_cd_reason.as_deref().unwrap_or("ENV_FAULT_STREAK"),
                 "verifier auto-cooldown triggered"
             );
         }
-
-        let auto_cd_triggered = auto_cd.is_some();
-        let auto_cd_level = auto_cd.as_ref().map(|d| d.level);
-        let auto_cd_reason = auto_cd.as_ref().map(|d| d.reason.clone());
-        let worker_id_for_log = worker.worker_id.clone();
-
-        self.repo
-            .record_worker_outcome(&RecordWorkerOutcome {
-                worker_id: worker.worker_id,
-                now,
-                ok: classified.effective_ok,
-                execution_class: classified.execution_class,
-                duration_ms: input.report.duration_ms,
-                auto_cooldown_until: auto_cd.as_ref().map(|d| d.until),
-                auto_cooldown_reason: auto_cd.as_ref().map(|d| d.reason.clone()),
-                auto_cooldown_level: auto_cd.as_ref().map(|d| d.level),
-                health_event: auto_cd.map(|d| d.event),
-            })
-            .await
-            .map_err(DataError::into_domain)?;
 
         if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
             let after_state = match terminal_status {

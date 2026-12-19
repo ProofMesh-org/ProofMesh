@@ -630,6 +630,32 @@ async fn hot_reads_survive_read_only_session(config: PgPoolConfig) {
     );
     still_read_only.rollback().await.unwrap();
 
+    // First agent delivery records receipts; a repeat fetch must not write and
+    // therefore succeeds against the read-only session in a single transaction.
+    let agent_query = NoticeFeedQuery {
+        audience: "agent".into(),
+        public_only: false,
+        latest: true,
+        after_id: 0,
+        unread_only: true,
+        member: Some("Ada".into()),
+    };
+    let (first, first_schedule) = PgRepositories::new(writable.clone())
+        .notice_feed_with_schedule(100., &agent_query)
+        .await
+        .unwrap();
+    assert_eq!(first.iter().map(|n| n.id).collect::<Vec<_>>(), vec![8, 7]);
+    assert_eq!(first_schedule.mode, "focus");
+    assert_eq!(first_schedule.generation, 7);
+
+    let (repeat, repeat_schedule) = PgRepositories::new(read_only.clone())
+        .notice_feed_with_schedule(100., &agent_query)
+        .await
+        .unwrap();
+    assert_eq!(repeat.iter().map(|n| n.id).collect::<Vec<_>>(), vec![8, 7]);
+    assert_eq!(repeat_schedule.mode, "focus");
+    assert_eq!(repeat_schedule.generation, 7);
+
     // The fixture itself is writable, so the refusals above are the session mode and
     // not a role without table privileges.
     sqlx::query("INSERT INTO pm_read_only_probe(value) VALUES(1)")

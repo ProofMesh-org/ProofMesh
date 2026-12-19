@@ -10,7 +10,7 @@
 use super::{verifier_workers::lock_claim_instance, *};
 use crate::notify::emit_notify;
 use async_trait::async_trait;
-use sqlx::{types::Json, Row};
+use sqlx::{postgres::PgRow, types::Json, PgConnection, Row};
 
 fn stale_lease(kind: &str) -> DataError {
     DataError::Conflict(format!("stale or mismatched {kind} lease"))
@@ -21,6 +21,163 @@ fn replica_voter_id(member_id: Option<&str>, worker_id: &str) -> String {
         .filter(|member| !member.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| format!("worker:{worker_id}"))
+}
+
+fn decode_claimed_verification_job(row: &PgRow) -> Result<ClaimedVerificationJob, DataError> {
+    Ok(ClaimedVerificationJob {
+        job_id: row.try_get("job_id")?,
+        kind: row.try_get("kind")?,
+        backend: row.try_get("backend")?,
+        job_class: row.try_get("job_class")?,
+        memory_tier: row.try_get("memory_tier")?,
+        source: row.try_get("source")?,
+        expected_signature: row.try_get("expected_signature")?,
+        allow_sorry: row.try_get::<i32, _>("allow_sorry")? != 0,
+        target_module: row.try_get("target_module")?,
+        allowed_imports: row.try_get::<Json<Vec<String>>, _>("allowed_imports")?.0,
+        required_imports: row.try_get::<Json<Vec<String>>, _>("required_imports")?.0,
+        required_modules: row.try_get::<Json<Vec<String>>, _>("required_modules")?.0,
+        overlay_modules: row.try_get::<Json<Vec<String>>, _>("overlay_modules")?.0,
+        overlay_profile: row.try_get("overlay_profile")?,
+        audit_target: row.try_get("audit_target")?,
+        task_id: row.try_get("task_id")?,
+        node_id: row.try_get("node_id")?,
+        worker_id: row.try_get("worker_id")?,
+        lease_epoch: row.try_get("lease_epoch")?,
+        lease_expires_at: row.try_get("lease_expires_at")?,
+        attempts: row.try_get("attempts")?,
+        max_attempts: row.try_get("max_attempts")?,
+        priority: row.try_get("priority")?,
+        trust_tier: row.try_get("trust_tier")?,
+    })
+}
+
+/// `claim_id` is the worker's idempotency key: a claim whose response was lost is retried
+/// with the same key and must not take a second job. The replay needs no free slot, so it
+/// runs before the capacity check.
+async fn replay_claimed_job(
+    db: &mut PgConnection,
+    req: &ClaimVerificationJobRequest,
+) -> Result<Option<ClaimedVerificationJob>, DataError> {
+    let Some(claim_id) = req.claim_id.as_deref().filter(|id| !id.is_empty()) else {
+        return Ok(None);
+    };
+    let row = sqlx::query(SELECT_CLAIMED_JOB_BY_CLAIM_ID)
+        .bind(&req.worker_id)
+        .bind(claim_id)
+        .bind(req.now)
+        .bind(req.worker_admission.as_deref())
+        .bind(req.caller_trusted)
+        .fetch_optional(db)
+        .await?;
+    row.as_ref()
+        .map(decode_claimed_verification_job)
+        .transpose()
+}
+
+#[derive(Debug, Clone)]
+struct ClaimGrant {
+    tier: String,
+    baseline_id: String,
+}
+
+/// Read and row-lock the effective admission grant inside the claim
+/// transaction. The lock serializes concurrent admission updates/deletes so a
+/// grant revoked or downgraded after the service-level read cannot authorize a
+/// new lease.
+async fn lock_active_claim_grant(
+    db: &mut PgConnection,
+    req: &ClaimVerificationJobRequest,
+) -> Result<Option<ClaimGrant>, DataError> {
+    let Some(token) = req
+        .worker_admission
+        .as_deref()
+        .filter(|token| !token.is_empty())
+    else {
+        return Ok(None);
+    };
+    let row: Option<(String, String)> = sqlx::query_as(
+        "SELECT tier, baseline_id
+         FROM verifier_admissions
+         WHERE token_hash = $1
+           AND worker_id = $2
+           AND member_id = $3
+           AND expires_at > $4
+         FOR NO KEY UPDATE",
+    )
+    .bind(token)
+    .bind(&req.worker_id)
+    .bind(&req.worker_member_id)
+    .bind(req.now)
+    .fetch_optional(&mut *db)
+    .await?;
+    Ok(row.map(|(tier, baseline_id)| ClaimGrant { tier, baseline_id }))
+}
+
+#[derive(Debug)]
+struct VerificationLeaseScope {
+    worker_member_id: Option<String>,
+    worker_admission: Option<String>,
+    baseline_id: Option<String>,
+    required_profile: String,
+    kind: String,
+    trust_tier: String,
+}
+
+/// Lock the worker and admission authorization rows in the same order as
+/// revocation writers, then re-check the lease's trust/admission scope against
+/// the committed state. The job row must already be locked by this transaction.
+async fn lock_and_revalidate_verification_scope(
+    db: &mut PgConnection,
+    worker_id: &str,
+    scope: &VerificationLeaseScope,
+    now: f64,
+) -> Result<(), DataError> {
+    let trusted: Option<i32> = sqlx::query_scalar(
+        "SELECT trusted FROM verifier_workers WHERE worker_id = $1 FOR NO KEY UPDATE",
+    )
+    .bind(worker_id)
+    .fetch_optional(&mut *db)
+    .await?;
+    let Some(trusted) = trusted else {
+        return Err(stale_lease("verification job"));
+    };
+    if scope.trust_tier == "AUTHORITATIVE" && trusted == 0 {
+        return Err(stale_lease("verification job"));
+    }
+    let Some(token) = scope
+        .worker_admission
+        .as_deref()
+        .filter(|token| !token.is_empty())
+    else {
+        return Ok(());
+    };
+    let valid: Option<i32> = sqlx::query_scalar(
+        "SELECT 1
+         FROM verifier_admissions a
+         JOIN verifier_workers w ON w.worker_id = a.worker_id
+         WHERE a.token_hash = $1
+           AND a.worker_id = $2
+           AND a.member_id = $3::text
+           AND w.member_id = a.member_id
+           AND a.expires_at > $4
+           AND ($5::text IS NULL OR a.baseline_id = $5)
+           AND (a.tier = 'heavy' OR ($6 <> 'heavy' AND $7 <> 'L2'))
+         FOR NO KEY UPDATE OF a",
+    )
+    .bind(token)
+    .bind(worker_id)
+    .bind(scope.worker_member_id.as_deref())
+    .bind(now)
+    .bind(scope.baseline_id.as_deref())
+    .bind(&scope.required_profile)
+    .bind(&scope.kind)
+    .fetch_optional(&mut *db)
+    .await?;
+    if valid.is_none() {
+        return Err(stale_lease("verification job"));
+    }
+    Ok(())
 }
 
 async fn lock_claim_slot(
@@ -43,6 +200,16 @@ pub trait VerifierQueueRepository: Send + Sync {
         &self,
         req: &ClaimVerificationJobRequest,
     ) -> Result<Option<ClaimedVerificationJob>, DataError>;
+
+    /// Replay of an idempotent claim: the job this `claim_id` already leased,
+    /// if it is still within the caller's current trust and admission scope.
+    async fn find_claimed_verification_job(
+        &self,
+        req: &ClaimVerificationJobRequest,
+    ) -> Result<Option<ClaimedVerificationJob>, DataError> {
+        let _ = req;
+        Ok(None)
+    }
 
     async fn heartbeat_verification_job(&self, req: &HeartbeatJobRequest)
         -> Result<f64, DataError>;
@@ -90,9 +257,43 @@ impl VerifierQueueRepository for PgRepositories {
         req: &ClaimVerificationJobRequest,
     ) -> Result<Option<ClaimedVerificationJob>, DataError> {
         let mut tx = self.pool.begin_read_write().await?;
-        if !lock_claim_slot(&mut tx, &req.worker_id, req.instance_id.as_deref(), req.now).await? {
+        if !lock_claim_instance(&mut tx, &req.worker_id, req.instance_id.as_deref()).await? {
             return Ok(None);
         }
+        // Re-read and lock the effective admission grant inside this claim
+        // transaction. A grant revoked or downgraded after the service-level
+        // read must not authorize a new lease or consume attempts.
+        let grant = if req
+            .worker_admission
+            .as_deref()
+            .is_some_and(|token| !token.is_empty())
+        {
+            let Some(grant) = lock_active_claim_grant(&mut tx, req).await? else {
+                tx.commit().await?;
+                return Ok(None);
+            };
+            Some(grant)
+        } else {
+            None
+        };
+        // Checked under the worker row lock and before the slot cap: a replay of an
+        // idempotent claim needs no free slot.
+        if let Some(job) = replay_claimed_job(&mut tx, req).await? {
+            tx.commit().await?;
+            return Ok(Some(job));
+        }
+        // A separate statement sees the leases committed by a concurrent claimant
+        // while we waited for the worker row lock.
+        if !capacity::has_slot(&mut tx, &req.worker_id, req.now).await? {
+            return Ok(None);
+        }
+        let (effective_baseline, effective_tier) = match &grant {
+            Some(grant) => (Some(grant.baseline_id.clone()), Some(grant.tier.clone())),
+            None => (
+                req.worker_baseline_id.clone(),
+                req.worker_admission_tier.clone(),
+            ),
+        };
         let expires_at = req.now + req.lease_ttl_seconds;
         let row = sqlx::query(CLAIM_VERIFICATION_JOB)
             .bind(&req.backend)
@@ -109,6 +310,8 @@ impl VerifierQueueRepository for PgRepositories {
             .bind(req.drafts_only)
             .bind(req.caller_trusted)
             .bind(req.participant_shared_drafts)
+            .bind(effective_baseline.as_deref())
+            .bind(effective_tier.as_deref())
             .fetch_optional(&mut *tx)
             .await?;
 
@@ -118,32 +321,7 @@ impl VerifierQueueRepository for PgRepositories {
         };
 
         let created_at: f64 = row.try_get("created_at")?;
-        let job = ClaimedVerificationJob {
-            job_id: row.try_get("job_id")?,
-            kind: row.try_get("kind")?,
-            backend: row.try_get("backend")?,
-            job_class: row.try_get("job_class")?,
-            memory_tier: row.try_get("memory_tier")?,
-            source: row.try_get("source")?,
-            expected_signature: row.try_get("expected_signature")?,
-            allow_sorry: row.try_get::<i32, _>("allow_sorry")? != 0,
-            target_module: row.try_get("target_module")?,
-            allowed_imports: row.try_get::<Json<Vec<String>>, _>("allowed_imports")?.0,
-            required_imports: row.try_get::<Json<Vec<String>>, _>("required_imports")?.0,
-            required_modules: row.try_get::<Json<Vec<String>>, _>("required_modules")?.0,
-            overlay_modules: row.try_get::<Json<Vec<String>>, _>("overlay_modules")?.0,
-            overlay_profile: row.try_get("overlay_profile")?,
-            audit_target: row.try_get("audit_target")?,
-            task_id: row.try_get("task_id")?,
-            node_id: row.try_get("node_id")?,
-            worker_id: row.try_get("worker_id")?,
-            lease_epoch: row.try_get("lease_epoch")?,
-            lease_expires_at: row.try_get("lease_expires_at")?,
-            attempts: row.try_get("attempts")?,
-            max_attempts: row.try_get("max_attempts")?,
-            priority: row.try_get("priority")?,
-            trust_tier: row.try_get("trust_tier")?,
-        };
+        let job = decode_claimed_verification_job(&row)?;
 
         let wait_seconds = (req.now - created_at).max(0.0);
         let retry = i32::from(job.attempts > 1);
@@ -173,11 +351,50 @@ impl VerifierQueueRepository for PgRepositories {
         Ok(Some(job))
     }
 
+    async fn find_claimed_verification_job(
+        &self,
+        req: &ClaimVerificationJobRequest,
+    ) -> Result<Option<ClaimedVerificationJob>, DataError> {
+        let Some(claim_id) = req.claim_id.as_deref().filter(|id| !id.is_empty()) else {
+            return Ok(None);
+        };
+        let row = sqlx::query(SELECT_CLAIMED_JOB_BY_CLAIM_ID)
+            .bind(&req.worker_id)
+            .bind(claim_id)
+            .bind(req.now)
+            .bind(req.worker_admission.as_deref())
+            .bind(req.caller_trusted)
+            .fetch_optional(self.pool.pool())
+            .await?;
+        row.as_ref()
+            .map(decode_claimed_verification_job)
+            .transpose()
+    }
+
     async fn heartbeat_verification_job(
         &self,
         req: &HeartbeatJobRequest,
     ) -> Result<f64, DataError> {
         let mut tx = self.pool.begin_read_write().await?;
+        let locked = sqlx::query(LOCK_VERIFICATION_JOB_FOR_HEARTBEAT)
+            .bind(&req.job_id)
+            .bind(&req.worker_id)
+            .bind(req.lease_epoch)
+            .bind(req.now)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(locked) = locked else {
+            return Err(stale_lease("verification job"));
+        };
+        let scope = VerificationLeaseScope {
+            worker_member_id: locked.try_get("worker_member_id")?,
+            worker_admission: locked.try_get("worker_admission")?,
+            baseline_id: locked.try_get("baseline_id")?,
+            required_profile: locked.try_get("required_profile")?,
+            kind: locked.try_get("kind")?,
+            trust_tier: locked.try_get("trust_tier")?,
+        };
+        lock_and_revalidate_verification_scope(&mut tx, &req.worker_id, &scope, req.now).await?;
         let next_expiry = req.now + req.lease_ttl_seconds;
         let updated: Option<f64> = sqlx::query_scalar(HEARTBEAT_VERIFICATION_JOB)
             .bind(next_expiry)
@@ -209,6 +426,15 @@ impl VerifierQueueRepository for PgRepositories {
         let Some(locked) = locked else {
             return Err(stale_lease("verification job"));
         };
+        let scope = VerificationLeaseScope {
+            worker_member_id: locked.try_get("worker_member_id")?,
+            worker_admission: locked.try_get("worker_admission")?,
+            baseline_id: locked.try_get("baseline_id")?,
+            required_profile: locked.try_get("required_profile")?,
+            kind: locked.try_get("kind")?,
+            trust_tier: locked.try_get("trust_tier")?,
+        };
+        lock_and_revalidate_verification_scope(&mut tx, &req.worker_id, &scope, req.now).await?;
         let started_at: Option<f64> = locked.try_get("started_at")?;
         let required_replicas: i32 = locked.try_get("required_replicas")?;
         let attempts: i32 = locked.try_get("attempts")?;
@@ -652,6 +878,48 @@ UPDATE verifier_workers
 SET active_jobs = LEAST(max_concurrency, active_jobs + 1)
 WHERE worker_id = $1";
 
+const SELECT_CLAIMED_JOB_BY_CLAIM_ID: &str = "
+SELECT job.job_id, job.kind, job.backend, job.job_class, job.memory_tier, job.source,
+       job.expected_signature, job.allow_sorry, job.target_module, job.task_id, job.node_id,
+       job.allowed_imports::jsonb AS allowed_imports, job.required_imports::jsonb AS required_imports,
+       job.required_modules::jsonb AS required_modules, job.overlay_modules::jsonb AS overlay_modules,
+       job.overlay_profile, job.audit_target,
+       job.worker_id, job.lease_epoch, job.lease_expires_at, job.attempts, job.max_attempts,
+       job.priority, job.trust_tier, job.created_at
+FROM verification_jobs job
+WHERE job.worker_id = $1
+  AND job.claim_id = $2
+  AND job.status = 'CLAIMED'
+  AND job.lease_expires_at > $3
+  AND NULLIF(job.worker_admission, '') IS NOT DISTINCT FROM NULLIF($4::text, '')
+  AND (
+      NULLIF(job.worker_admission, '') IS NULL
+      OR EXISTS (
+          SELECT 1
+          FROM verifier_admissions a
+          JOIN verifier_workers w ON w.worker_id = job.worker_id
+          WHERE a.token_hash = job.worker_admission
+            AND a.worker_id = job.worker_id
+            AND a.member_id = job.worker_member_id
+            AND w.member_id = a.member_id
+            AND a.expires_at > $3
+            AND (job.baseline_id IS NULL OR a.baseline_id = job.baseline_id)
+            AND (a.tier = 'heavy'
+                 OR (job.required_profile <> 'heavy' AND job.kind <> 'L2'))
+      )
+  )
+  AND (
+      job.trust_tier <> 'AUTHORITATIVE'
+      OR ($5 AND EXISTS (
+          SELECT 1 FROM verifier_workers w
+          WHERE w.worker_id = job.worker_id
+            AND w.trusted = 1
+            AND w.member_id IS NOT DISTINCT FROM job.worker_member_id
+      ))
+  )
+ORDER BY job.seq DESC
+LIMIT 1";
+
 const CLAIM_VERIFICATION_JOB: &str = "
 WITH candidate AS (
     SELECT job_id
@@ -682,6 +950,9 @@ WITH candidate AS (
           ))
       ))
       AND (required_replicas <= 1 OR NOT (replica_members::jsonb ? COALESCE(NULLIF($6, ''), 'worker:' || $7)))
+      AND ($15::text IS NULL OR job.baseline_id IS NULL OR job.baseline_id = $15)
+      AND ($16::text IS NULL OR $16 = 'heavy'
+           OR (job.required_profile <> 'heavy' AND job.kind <> 'L2'))
       AND EXISTS (
           SELECT 1 FROM verifier_workers AS worker
           CROSS JOIN LATERAL (SELECT CASE
@@ -769,7 +1040,41 @@ INSERT INTO verification_attempts(
 ) VALUES ($1, $2, $3, $4, $5, $6, $7)";
 
 const LOCK_VERIFICATION_JOB_FOR_COMPLETION: &str = "
-SELECT started_at, required_replicas, replicas, replica_members, worker_member_id, attempts, max_attempts
+SELECT started_at, required_replicas, replicas, replica_members, worker_member_id, attempts, max_attempts,
+       worker_admission, baseline_id, required_profile, kind, trust_tier
+FROM verification_jobs
+WHERE job_id = $1
+  AND status = 'CLAIMED'
+  AND worker_id = $2
+  AND lease_epoch = $3
+  AND lease_expires_at > $4
+  AND (
+      NULLIF(worker_admission, '') IS NULL
+      OR EXISTS (
+          SELECT 1 FROM verifier_admissions a
+          JOIN verifier_workers w ON w.worker_id = verification_jobs.worker_id
+          WHERE a.token_hash = verification_jobs.worker_admission
+            AND a.worker_id = verification_jobs.worker_id
+            AND a.member_id = verification_jobs.worker_member_id
+            AND w.member_id = a.member_id
+            AND a.expires_at > $4
+            AND (verification_jobs.baseline_id IS NULL
+                 OR a.baseline_id = verification_jobs.baseline_id)
+            AND (a.tier = 'heavy'
+                 OR (verification_jobs.required_profile <> 'heavy' AND verification_jobs.kind <> 'L2'))
+      )
+  )
+  AND (
+      trust_tier <> 'AUTHORITATIVE'
+      OR EXISTS (
+          SELECT 1 FROM verifier_workers w2
+          WHERE w2.worker_id = verification_jobs.worker_id AND w2.trusted = 1
+      )
+  )
+FOR UPDATE";
+
+const LOCK_VERIFICATION_JOB_FOR_HEARTBEAT: &str = "
+SELECT worker_member_id, worker_admission, baseline_id, required_profile, kind, trust_tier
 FROM verification_jobs
 WHERE job_id = $1
   AND status = 'CLAIMED'
@@ -786,6 +1091,29 @@ WHERE job_id = $2
   AND worker_id = $3
   AND lease_epoch = $4
   AND lease_expires_at > $5
+  AND (
+      NULLIF(worker_admission, '') IS NULL
+      OR EXISTS (
+          SELECT 1 FROM verifier_admissions a
+          JOIN verifier_workers w ON w.worker_id = verification_jobs.worker_id
+          WHERE a.token_hash = verification_jobs.worker_admission
+            AND a.worker_id = verification_jobs.worker_id
+            AND a.member_id = verification_jobs.worker_member_id
+            AND w.member_id = a.member_id
+            AND a.expires_at > $5
+            AND (verification_jobs.baseline_id IS NULL
+                 OR a.baseline_id = verification_jobs.baseline_id)
+            AND (a.tier = 'heavy'
+                 OR (verification_jobs.required_profile <> 'heavy' AND verification_jobs.kind <> 'L2'))
+      )
+  )
+  AND (
+      trust_tier <> 'AUTHORITATIVE'
+      OR EXISTS (
+          SELECT 1 FROM verifier_workers w2
+          WHERE w2.worker_id = verification_jobs.worker_id AND w2.trusted = 1
+      )
+  )
 RETURNING lease_expires_at";
 
 const FINISH_VERIFICATION_JOB: &str = "
@@ -801,6 +1129,29 @@ WHERE job_id = $6
   AND worker_id = $7
   AND lease_epoch = $8
   AND lease_expires_at > $9
+  AND (
+      NULLIF(worker_admission, '') IS NULL
+      OR EXISTS (
+          SELECT 1 FROM verifier_admissions a
+          JOIN verifier_workers w ON w.worker_id = verification_jobs.worker_id
+          WHERE a.token_hash = verification_jobs.worker_admission
+            AND a.worker_id = verification_jobs.worker_id
+            AND a.member_id = verification_jobs.worker_member_id
+            AND w.member_id = a.member_id
+            AND a.expires_at > $9
+            AND (verification_jobs.baseline_id IS NULL
+                 OR a.baseline_id = verification_jobs.baseline_id)
+            AND (a.tier = 'heavy'
+                 OR (verification_jobs.required_profile <> 'heavy' AND verification_jobs.kind <> 'L2'))
+      )
+  )
+  AND (
+      trust_tier <> 'AUTHORITATIVE'
+      OR EXISTS (
+          SELECT 1 FROM verifier_workers w2
+          WHERE w2.worker_id = verification_jobs.worker_id AND w2.trusted = 1
+      )
+  )
 RETURNING started_at";
 
 const FINISH_QUORUM_VERIFICATION_JOB: &str = "
@@ -819,6 +1170,29 @@ WHERE job_id = $9
   AND worker_id = $10
   AND lease_epoch = $11
   AND lease_expires_at > $12
+  AND (
+      NULLIF(worker_admission, '') IS NULL
+      OR EXISTS (
+          SELECT 1 FROM verifier_admissions a
+          JOIN verifier_workers w ON w.worker_id = verification_jobs.worker_id
+          WHERE a.token_hash = verification_jobs.worker_admission
+            AND a.worker_id = verification_jobs.worker_id
+            AND a.member_id = verification_jobs.worker_member_id
+            AND w.member_id = a.member_id
+            AND a.expires_at > $12
+            AND (verification_jobs.baseline_id IS NULL
+                 OR a.baseline_id = verification_jobs.baseline_id)
+            AND (a.tier = 'heavy'
+                 OR (verification_jobs.required_profile <> 'heavy' AND verification_jobs.kind <> 'L2'))
+      )
+  )
+  AND (
+      trust_tier <> 'AUTHORITATIVE'
+      OR EXISTS (
+          SELECT 1 FROM verifier_workers w2
+          WHERE w2.worker_id = verification_jobs.worker_id AND w2.trusted = 1
+      )
+  )
 RETURNING started_at";
 
 const REQUEUE_QUORUM_VERIFICATION_JOB: &str = "
@@ -838,6 +1212,29 @@ WHERE job_id = $3
   AND worker_id = $4
   AND lease_epoch = $5
   AND lease_expires_at > $6
+  AND (
+      NULLIF(worker_admission, '') IS NULL
+      OR EXISTS (
+          SELECT 1 FROM verifier_admissions a
+          JOIN verifier_workers w ON w.worker_id = verification_jobs.worker_id
+          WHERE a.token_hash = verification_jobs.worker_admission
+            AND a.worker_id = verification_jobs.worker_id
+            AND a.member_id = verification_jobs.worker_member_id
+            AND w.member_id = a.member_id
+            AND a.expires_at > $6
+            AND (verification_jobs.baseline_id IS NULL
+                 OR a.baseline_id = verification_jobs.baseline_id)
+            AND (a.tier = 'heavy'
+                 OR (verification_jobs.required_profile <> 'heavy' AND verification_jobs.kind <> 'L2'))
+      )
+  )
+  AND (
+      trust_tier <> 'AUTHORITATIVE'
+      OR EXISTS (
+          SELECT 1 FROM verifier_workers w2
+          WHERE w2.worker_id = verification_jobs.worker_id AND w2.trusted = 1
+      )
+  )
 RETURNING started_at";
 
 const EXPIRE_QUORUM_VERIFICATION_JOB: &str = "
@@ -859,6 +1256,29 @@ WHERE job_id = $4
   AND worker_id = $5
   AND lease_epoch = $6
   AND lease_expires_at > $7
+  AND (
+      NULLIF(worker_admission, '') IS NULL
+      OR EXISTS (
+          SELECT 1 FROM verifier_admissions a
+          JOIN verifier_workers w ON w.worker_id = verification_jobs.worker_id
+          WHERE a.token_hash = verification_jobs.worker_admission
+            AND a.worker_id = verification_jobs.worker_id
+            AND a.member_id = verification_jobs.worker_member_id
+            AND w.member_id = a.member_id
+            AND a.expires_at > $7
+            AND (verification_jobs.baseline_id IS NULL
+                 OR a.baseline_id = verification_jobs.baseline_id)
+            AND (a.tier = 'heavy'
+                 OR (verification_jobs.required_profile <> 'heavy' AND verification_jobs.kind <> 'L2'))
+      )
+  )
+  AND (
+      trust_tier <> 'AUTHORITATIVE'
+      OR EXISTS (
+          SELECT 1 FROM verifier_workers w2
+          WHERE w2.worker_id = verification_jobs.worker_id AND w2.trusted = 1
+      )
+  )
 RETURNING started_at";
 
 // Capture the attempt start time while locking the claimed row. PostgreSQL 16
@@ -872,6 +1292,29 @@ WITH claimed AS (
       AND worker_id = $4
       AND lease_epoch = $5
       AND lease_expires_at > $6
+      AND (
+          NULLIF(verification_jobs.worker_admission, '') IS NULL
+          OR EXISTS (
+              SELECT 1 FROM verifier_admissions a
+              JOIN verifier_workers w ON w.worker_id = verification_jobs.worker_id
+              WHERE a.token_hash = verification_jobs.worker_admission
+                AND a.worker_id = verification_jobs.worker_id
+                AND a.member_id = verification_jobs.worker_member_id
+                AND w.member_id = a.member_id
+                AND a.expires_at > $6
+                AND (verification_jobs.baseline_id IS NULL
+                     OR a.baseline_id = verification_jobs.baseline_id)
+                AND (a.tier = 'heavy'
+                     OR (verification_jobs.required_profile <> 'heavy' AND verification_jobs.kind <> 'L2'))
+          )
+      )
+      AND (
+          verification_jobs.trust_tier <> 'AUTHORITATIVE'
+          OR EXISTS (
+              SELECT 1 FROM verifier_workers w2
+              WHERE w2.worker_id = verification_jobs.worker_id AND w2.trusted = 1
+          )
+      )
     FOR UPDATE
 )
 UPDATE verification_jobs j

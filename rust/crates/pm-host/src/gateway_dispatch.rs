@@ -4,7 +4,10 @@ use pm_data::{
     goldbach_intent::{PreparedSource, Sender},
     PgPoolHandle,
 };
-use pm_domain::goldbach_sources::submission_sources;
+use pm_domain::{
+    goldbach_gap::{public_gap, PublicGap},
+    goldbach_sources::submission_sources,
+};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
@@ -54,6 +57,37 @@ fn git(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
     .map(|(bytes, _stderr)| bytes)
 }
 
+fn canonical_gap(raw: &Value) -> Option<(PublicGap, String)> {
+    let mut gap = raw.clone();
+    let file = gap["file"].as_str().filter(|s| !s.is_empty())?.to_owned();
+    if !gap["module"].as_str().is_some_and(|s| !s.is_empty()) {
+        let stripped = file.strip_prefix("lean/").unwrap_or(&file);
+        let module = stripped
+            .strip_suffix(".lean")
+            .unwrap_or(stripped)
+            .replace('/', ".");
+        gap["module"] = Value::String(module);
+    }
+    if gap
+        .get("shared_prelude")
+        .is_some_and(|p| !p.is_null() && p != "")
+    {
+        return None;
+    }
+    let mut contract = public_gap(&gap).ok()?;
+    let expected_file = format!("lean/{}.lean", contract.module_name.replace('.', "/"));
+    if file != expected_file {
+        return None;
+    }
+    if let Err(index) = contract
+        .imports
+        .binary_search_by(|s| s.as_str().cmp("Mathlib"))
+    {
+        contract.imports.insert(index, "Mathlib".into());
+    }
+    Some((contract, file))
+}
+
 fn verify(dir: &Path, p: &PreparedSource) -> Option<Value> {
     let l = lease(dir)?;
     let base = l["base"].as_str()?;
@@ -79,16 +113,7 @@ fn verify(dir: &Path, p: &PreparedSource) -> Option<Value> {
             .iter()
             .any(|k| l.get(*k).is_some_and(|v| v != false))
         || l.get("compile_profile").is_some_and(|v| v != "auto")
-        || [
-            "id",
-            "module",
-            "statement",
-            "file",
-            "imports",
-            "shared_prelude",
-        ]
-        .iter()
-        .any(|k| l["gap"][*k] != p.gap[*k])
+        || canonical_gap(&l["gap"])? != canonical_gap(&p.gap)?
         || git(dir, &["branch", "--show-current"])? != format!("{branch}\n").as_bytes()
         || git(dir, &["rev-parse", "HEAD"])? != format!("{}\n", p.head).as_bytes()
         || !git(
@@ -274,4 +299,18 @@ pub async fn dispatch(
         key,
         checkout: dir,
     })
+}
+
+#[test]
+fn checkout_only_accepts_equivalent_frozen_contracts() {
+    let mut gap = serde_json::json!({"id":"L-example","file":"lean/Conjectures/Test/Demo.lean","statement":"True","module":null});
+    let expected = canonical_gap(&gap).unwrap();
+    gap["module"] = "".into();
+    gap["shared_prelude"] = "".into();
+    gap["imports"] = serde_json::json!(["Mathlib", "Mathlib"]);
+    assert_eq!(canonical_gap(&gap).unwrap(), expected);
+    gap["statement"] = "False".into();
+    assert_ne!(canonical_gap(&gap).unwrap(), expected);
+    gap["module"] = "Conjectures.Test.Other".into();
+    assert!(canonical_gap(&gap).is_none());
 }

@@ -1267,6 +1267,10 @@ mod tests {
     enum WorkerFeed {
         Empty,
         Notice(Value),
+        Delayed {
+            delay: std::time::Duration,
+            feed: Value,
+        },
         Error,
         Stalled,
     }
@@ -1441,6 +1445,10 @@ mod tests {
                 WorkerFeed::Empty => Ok(None),
                 WorkerFeed::Notice(feed) => {
                     assert_eq!(recipient, Some("agent-Vera-1"));
+                    Ok(Some(feed.clone()))
+                }
+                WorkerFeed::Delayed { delay, feed } => {
+                    tokio::time::sleep(*delay).await;
                     Ok(Some(feed.clone()))
                 }
                 WorkerFeed::Error => {
@@ -1973,6 +1981,9 @@ mod tests {
         assert_eq!(tasks[0]["open_nodes"], 1);
         let etag = header_text(&headers, "etag");
         assert_weak_etag(&etag);
+        let expected_cc = "public, max-age=3, stale-while-revalidate=10";
+        assert_eq!(headers[header::CACHE_CONTROL], expected_cc);
+        assert_eq!(headers[header::VARY], "Authorization, Cookie");
 
         let conditional = Request::builder()
             .uri("/api/cluster/live?public=1")
@@ -1983,6 +1994,7 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_MODIFIED);
         assert!(body.is_empty());
         assert_eq!(header_text(&headers, "etag"), etag);
+        assert_eq!(headers[header::CACHE_CONTROL], expected_cc);
 
         let (status, _, _) = call(app, request("/api/cluster/live?public=0")).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
@@ -2018,22 +2030,24 @@ mod tests {
         let app = build_router(state_with(&[RouteGroup::ClusterLive]));
 
         // A prover without `?public=0` must still receive the private view.
-        let (status, _, body) = call(
+        let (status, headers, body) = call(
             app.clone(),
             request_with_token("/api/cluster/live", "member"),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(json(&body)["public"], false);
+        assert_eq!(headers[header::CACHE_CONTROL], "private, no-cache");
 
         // Verifier-only members get the redacted snapshot, like Python.
-        let (status, _, body) = call(
+        let (status, headers, body) = call(
             app.clone(),
             request_with_token("/api/cluster/live", "verifier"),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(json(&body)["public"], true);
+        assert_eq!(headers[header::CACHE_CONTROL], "private, no-cache");
 
         // Anonymous callers keep the public view unless they ask to be private.
         let (status, _, body) = call(app.clone(), request("/api/cluster/live")).await;
@@ -2974,6 +2988,54 @@ mod tests {
             assert_eq!(status, StatusCode::OK);
             assert_eq!(json(&body)["job"]["job_id"], "vj_001");
             assert!(json(&body).get("broadcasts").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_reply_attaches_broadcast_past_100ms_and_omits_when_stalled() {
+        let feed = json!({
+            "notices": [{"id": 1, "body": "Maintenance"}],
+            "next_cursor": 1,
+            "schedule": {"generation": 0, "mode": "normal", "task_id": null, "deadline": null},
+        });
+        let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}});
+
+        for (worker_feed, expect_meta) in [
+            (
+                WorkerFeed::Delayed {
+                    delay: std::time::Duration::from_millis(150),
+                    feed: feed.clone(),
+                },
+                true,
+            ),
+            (WorkerFeed::Stalled, false),
+        ] {
+            let service: Arc<dyn ReadService> = Arc::new(StubService {
+                runtime_result: Ok(runtime_info()),
+                live_error: None,
+                worker_feed,
+            });
+            let app = build_router(
+                AppState::new(service)
+                    .with_routes([RouteGroup::Mcp].into_iter().collect())
+                    .with_mcp_service(Some(Arc::new(StubMcp {
+                        scoped_forward: false,
+                    }))),
+            );
+
+            let (status, _, body) = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                call(app, post_json("/mcp", Some("member"), init.clone())),
+            )
+            .await
+            .expect("optional MCP broadcast lookup blocked the reply");
+            assert_eq!(status, StatusCode::OK);
+            let parsed = json(&body);
+            if expect_meta {
+                assert_eq!(parsed["result"]["_meta"]["proofmesh/broadcasts"], feed);
+            } else {
+                assert!(parsed["result"].get("_meta").is_none());
+            }
         }
     }
 

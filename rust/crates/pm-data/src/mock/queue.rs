@@ -29,6 +29,10 @@ pub struct MockVerificationJob {
     pub status: String,
     pub worker_id: Option<String>,
     pub worker_member_id: Option<String>,
+    pub worker_admission: Option<String>,
+    pub baseline_id: Option<String>,
+    pub required_profile: String,
+    pub claim_id: Option<String>,
     pub lease_epoch: i32,
     pub lease_expires_at: Option<f64>,
     pub attempts: i32,
@@ -71,6 +75,10 @@ impl Default for MockVerificationJob {
             status: "QUEUED".into(),
             worker_id: None,
             worker_member_id: None,
+            worker_admission: None,
+            baseline_id: None,
+            required_profile: "basic".into(),
+            claim_id: None,
             lease_epoch: 0,
             lease_expires_at: None,
             attempts: 0,
@@ -89,6 +97,35 @@ impl Default for MockVerificationJob {
             seq: 0,
             result_json: None,
         }
+    }
+}
+
+fn claimed_from_mock(job: &MockVerificationJob) -> ClaimedVerificationJob {
+    ClaimedVerificationJob {
+        job_id: job.job_id.clone(),
+        kind: job.kind.clone(),
+        backend: job.backend.clone(),
+        job_class: job.job_class.clone(),
+        memory_tier: job.memory_tier.clone(),
+        source: job.source.clone(),
+        expected_signature: job.expected_signature.clone(),
+        allow_sorry: job.allow_sorry,
+        target_module: job.target_module.clone(),
+        allowed_imports: job.allowed_imports.clone(),
+        required_imports: job.required_imports.clone(),
+        required_modules: job.required_modules.clone(),
+        overlay_modules: job.overlay_modules.clone(),
+        overlay_profile: job.overlay_profile.clone(),
+        audit_target: job.audit_target.clone(),
+        task_id: job.task_id.clone(),
+        node_id: job.node_id.clone(),
+        worker_id: job.worker_id.clone().unwrap_or_default(),
+        lease_epoch: job.lease_epoch,
+        lease_expires_at: job.lease_expires_at.unwrap_or_default(),
+        attempts: job.attempts,
+        max_attempts: job.max_attempts,
+        priority: job.priority,
+        trust_tier: job.trust_tier.clone(),
     }
 }
 
@@ -402,6 +439,13 @@ impl VerifierQueueRepository for MockQueueRepo {
                         && (req.job_classes.is_empty() || req.job_classes.contains(&j.job_class))
                         && (req.memory_tiers.is_empty()
                             || req.memory_tiers.contains(&j.memory_tier))
+                        && (req.worker_baseline_id.as_deref().is_none_or(|baseline| {
+                            j.baseline_id
+                                .as_deref()
+                                .is_none_or(|job_baseline| job_baseline == baseline)
+                        }))
+                        && (req.worker_admission_tier.as_deref() != Some("basic")
+                            || (j.required_profile != "heavy" && j.kind != "L2"))
                         && !j.expires_at.is_some_and(|exp| exp <= req.now)
                         && (!j.affinity_until.is_some_and(|until| until > req.now)
                             || j.preferred_member_id == req.worker_member_id)
@@ -429,6 +473,8 @@ impl VerifierQueueRepository for MockQueueRepo {
             job.status = "CLAIMED".into();
             job.worker_id = Some(req.worker_id.clone());
             job.worker_member_id = req.worker_member_id.clone();
+            job.worker_admission = req.worker_admission.clone();
+            job.claim_id = req.claim_id.clone();
             job.attempts += 1;
             job.lease_epoch += 1;
             job.lease_expires_at = Some(req.now + req.lease_ttl_seconds);
@@ -462,6 +508,26 @@ impl VerifierQueueRepository for MockQueueRepo {
             s.inc_worker_slot(&req.worker_id);
             s.emitted_events.push(event);
             Ok(Some(claimed))
+        })
+    }
+
+    async fn find_claimed_verification_job(
+        &self,
+        req: &ClaimVerificationJobRequest,
+    ) -> Result<Option<ClaimedVerificationJob>, DataError> {
+        let Some(claim_id) = req.claim_id.as_deref().filter(|id| !id.is_empty()) else {
+            return Ok(None);
+        };
+        self.with_state(|s| {
+            Ok(s.verification_jobs
+                .iter()
+                .find(|job| {
+                    job.status == "CLAIMED"
+                        && job.worker_id.as_deref() == Some(req.worker_id.as_str())
+                        && job.claim_id.as_deref() == Some(claim_id)
+                        && job.lease_expires_at.is_some_and(|exp| exp > req.now)
+                })
+                .map(claimed_from_mock))
         })
     }
 

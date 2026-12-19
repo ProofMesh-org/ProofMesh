@@ -44,6 +44,11 @@ pub(super) async fn commit_decomposition(
     let started = Instant::now();
     let mut tx = repo.pool.begin_read_write().await?;
 
+    // A retained child is a new lease. Fence against removal before locking
+    // nodes so its cleanup cannot miss a concurrent parent-to-child transfer.
+    let removed = req.keep_child_id.is_some()
+        && crate::oauth::member_removed(&mut tx, &req.member_key).await?;
+
     // 1. Acquire ALL involved node row locks in strictly ascending `node_id` order.
     let mut lock_set = BTreeSet::new();
     lock_set.insert(req.parent_node_id.clone());
@@ -105,6 +110,10 @@ pub(super) async fn commit_decomposition(
             tx.commit().await?;
             return Ok(replayed);
         }
+    }
+
+    if removed {
+        return Err(DataError::Conflict("member removed".into()));
     }
 
     // 3. Enforce strict parent lease CAS & pending counterexample guard.
@@ -388,6 +397,8 @@ pub(super) async fn commit_decomposition(
                 .bind(keep_id)
                 .bind(1_i32)
                 .bind(0_i32)
+                // Freshly created kept node (`OPEN -> LEASED`): never a takeover.
+                .bind(false)
                 .fetch_optional(&mut *tx)
                 .await?;
             let Some(claimed_row) = claimed_row else {
