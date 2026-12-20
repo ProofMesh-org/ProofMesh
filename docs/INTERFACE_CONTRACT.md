@@ -69,7 +69,7 @@ Rust `pm-host` 原生处理下列网页和账号路由，无需 Python fallback 
 缺少 origin 时仅禁用网页登录。两种 Cookie 均使用 `Path=/; Secure; HttpOnly; SameSite=Lax`。
 
 - `GET /auth/github/start` 设置 600 秒的 `__Host-proofmesh_state`，302 到 GitHub（PKCE S256）。可传 URL 编码的站内绝对路径 `next`，默认 `/`，非法路径返回 400。
-- `GET /auth/github/callback` 一次性消费与 Cookie 匹配的 state，签发 8 小时的 `__Host-proofmesh_session`，302 回到原路径。MCP 客户端的 `/oauth/authorize?...` 查询串原样保留，仍需成员确认授权。状态不符、过期或重放返回 403，上游失败返回 503。
+- `GET /auth/github/callback` 一次性消费与 Cookie 匹配的 state，签发 8 小时的 `__Host-proofmesh_session`，302 回到原路径。状态不符、过期或重放返回 403，上游失败返回 503。
 - `GET /auth/github/session` 接受网页 Cookie 或显式 Bearer（优先），返回 `{"login":"octo","bound":true}`。未绑定时保留用户名，未登录、过期或成员资格已移除时返回 `{"login":null,"bound":false}`。
 - `POST /auth/github/logout` 接受 `{}`，Cookie 请求要求 Origin 匹配，失败返回 403。成功吊销当前网页会话，清除 Cookie 并返回 `{"ok":true}`。
 
@@ -358,28 +358,6 @@ cargo run --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-summa
 - `/api/internal/proofmesh/heartbeat` 首次登记上传 start 数组，每项含 uid、handle、desk、gap，切换时携带旧 lease_id。稳定期仅上传 renew 租约编号数组。单批至多 100 人，响应仅含确认、变动及失效编号。
 - `/api/internal/proofmesh/distributions` 上传 desk、gap、submission_id、run_id、version、total 和 members。members 为 UID、登录名、权重三元组列表。服务端返回 pending、no_credit 或 posted 和按 UID 归集的 awards。主站从权威记录获得分值，拒绝客户端指定金额。
 
-## MCP OAuth 2.1
+## MCP 鉴权与历史 OAuth 2.1 移除
 
-当 `mcp` Rust 路由组启用时，Engine 提供 RFC 9728 资源元数据（两个
-`/.well-known/oauth-protected-resource` 路径）、RFC 8414 授权服务器元数据、
-RFC 7591 动态客户端注册、强制 S256 PKCE 的 `/oauth/authorize` 与
-`/oauth/token`，以及 RFC 7009 `/oauth/revoke`。`POST /mcp` 的未授权响应包含
-`WWW-Authenticate` 资源元数据发现头，适配 ChatGPT Dot 与 Claude Web。
-
-OAuth 授权关联现有 `__Host-proofmesh_session` 对应的成员身份。确认页允许成员
-选择当前角色的降权子集，授权记录独立于 Agent 实例，因此一个客户端可并发多个
-Agent。访问令牌校验时与成员当前角色求交集，成员角色变化会即时收紧权限。旧的
-`PROOFMESH_TOKEN`、成员令牌和设备流路径保持原有鉴权入口。
-
-OAuth 相关表由追加迁移 0011 `mcp-oauth` 引入，迁移只允许追加，不能修改历史版本。
-
-部署时设置对外 HTTPS 地址 `PROOFMESH_ORIGIN`，启用 `PROOFMESH_RUST_GITHUB_LOGIN`
-和 `mcp` 路由组，并确保已有 GitHub Web 登录入口可用。未登录时跳转到
-`/auth/github/start`，通过 `next` 保留授权请求。确认表单的 CSRF 签名绑定
-当前会话、成员和授权参数，10 分钟有效。公开客户端使用 `none`，回调地址须为
-HTTPS 或回环 HTTP，换码时须匹配注册的回调和授权时提供的 `resource`。
-
-授权码有效期为 5 分钟，访问令牌为 1 小时，刷新令牌为 30 天。数据库只保存
-授权码和令牌的 SHA-256 摘要。刷新后重用旧刷新令牌或向 `POST /oauth/revoke`
-提交任一令牌会撤销该授权族。成员可使用 Web 会话通过 `GET /api/me/oauth-tokens`
-查看记录，使用 `DELETE /api/me/oauth-tokens/{id}` 撤销对应授权族。
+原自建 MCP OAuth 2.1 授权服务器（`/.well-known/oauth-*`、`/oauth/*`、`/api/me/oauth-tokens*`）及对应数据库表（`oauth_tokens`、`oauth_authorization_codes`、`oauth_clients`）已在维护窗口切换中移除，由追加迁移 0022 `drop-oauth-tables` 清理（历史迁移 0011 `mcp-oauth` 保持只追加不篡改）。`POST /mcp` 的未授权响应返回 `401` 与 `WWW-Authenticate: Bearer`，继续使用 `PROOFMESH_TOKEN`、成员令牌、GitHub 设备流与网页会话等原有鉴权入口。

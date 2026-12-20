@@ -20,7 +20,6 @@ pub use extract::{
 };
 pub use live_response::LiveResponse;
 pub use middleware::RouterTelemetry;
-pub use pm_service::oauth::OAuthManager;
 pub use routes::endpoint_directory;
 pub use service::{
     AccountControlService, DeviceFlowControlService, McpControlService, MetricsService,

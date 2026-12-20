@@ -122,9 +122,9 @@ async fn fresh_and_upgraded_schemas_match_pg_trigger_inventory_and_preserve_audi
         return;
     };
     let full_bundle = load_schema_bundle().unwrap();
-    assert_eq!(full_bundle.migrations.last().unwrap().version, 21);
+    assert!(full_bundle.migrations.last().unwrap().version >= 21);
 
-    // 1. Fresh schema migrated directly to version 21.
+    // 1. Fresh schema migrated directly to the latest version.
     let fresh_schema = test_schema::create_and_migrate(&dsn, "pm_trg_fresh").await;
     let fresh_pool = PgPoolHandle::connect(&PgPoolConfig::new(&dsn).with_schema(&fresh_schema))
         .await

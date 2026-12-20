@@ -11,7 +11,6 @@ pub mod health;
 pub mod live;
 pub mod mcp;
 pub mod metrics;
-pub mod oauth;
 pub mod patrol;
 pub mod planner;
 pub mod projects;

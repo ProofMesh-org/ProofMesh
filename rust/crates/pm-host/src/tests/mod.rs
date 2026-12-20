@@ -4,7 +4,6 @@ mod github_account_pg;
 mod goldbach_sync_backoff;
 mod http_mcp_contract_pg;
 mod mcp_planner_pg;
-mod oauth_pg;
 mod settings_pg;
 mod toolkit_pg;
 mod verifier_pg;

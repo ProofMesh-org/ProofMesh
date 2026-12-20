@@ -127,9 +127,6 @@ async fn run_contract(
         "runtime_settings",
         "global_notices",
         "vjobs_queued_claim",
-        "oauth_clients",
-        "oauth_authorization_codes",
-        "oauth_tokens",
     ] {
         let found: Option<String> = sqlx::query_scalar("SELECT to_regclass($1)::text")
             .bind(relation)
@@ -137,6 +134,14 @@ async fn run_contract(
             .await
             .unwrap();
         assert!(found.is_some(), "missing relation {relation}");
+    }
+    for retired in ["oauth_clients", "oauth_authorization_codes", "oauth_tokens"] {
+        let found: Option<String> = sqlx::query_scalar("SELECT to_regclass($1)::text")
+            .bind(retired)
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+        assert!(found.is_none(), "retired table {retired} must be dropped");
     }
     let hardware_columns: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM information_schema.columns \

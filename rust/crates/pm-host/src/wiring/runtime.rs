@@ -329,11 +329,7 @@ pub(crate) async fn build_with_github(
                 verifier_svc = verifier_svc.with_selfcheck_baseline(&baseline_policy)?;
             }
             let verifier_svc = Arc::new(verifier_svc);
-            let oauth = Arc::new(OAuthManager::with_repository(Arc::new(
-                PgOAuthRepository::new(pool.clone()),
-            )));
-            let auth_svc =
-                Arc::new(AuthService::new(repositories.clone(), tokens).with_oauth(oauth.clone()));
+            let auth_svc = Arc::new(AuthService::new(repositories.clone(), tokens));
             let control = Arc::new(HostVerifierService::new(
                 auth_svc.clone(),
                 verifier_svc,
@@ -435,7 +431,6 @@ pub(crate) async fn build_with_github(
                 planner: Some(planner),
                 settings: Some(host_settings),
                 background,
-                oauth,
             }
         }
         None if config.allow_unwired => WiredServices {
@@ -450,7 +445,6 @@ pub(crate) async fn build_with_github(
             planner: None,
             settings: None,
             background: BackgroundTasks::empty(),
-            oauth: Arc::new(OAuthManager::new()),
         },
         None => {
             return Err(
@@ -471,7 +465,6 @@ pub(crate) async fn build_with_github(
         .with_mcp_service(wired.mcp)
         .with_planner_service(wired.planner)
         .with_settings_service(wired.settings)
-        .with_oauth(wired.oauth)
         .with_telemetry(router_telemetry)
         .with_routes(config.routes.clone())
         .with_timeout(config.timeout)

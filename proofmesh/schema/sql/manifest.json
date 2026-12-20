@@ -178,6 +178,12 @@
       "name": "drop-worker-slot-triggers",
       "sql": "migrations/0021-drop-worker-slot-triggers.sql",
       "checksum": "6b4acf6ecaa156598546ce36060500ff2c63905eac7183362fca3741330543df"
+    },
+    {
+      "version": 22,
+      "name": "drop-oauth-tables",
+      "sql": "migrations/0022-drop-oauth-tables.sql",
+      "checksum": "c1d52223a612eaa84b51526982145d966ba95c2a2518186ccf5c69c7e288b1d7"
     }
   ]
 }

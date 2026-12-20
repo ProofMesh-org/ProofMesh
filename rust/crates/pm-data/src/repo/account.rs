@@ -980,6 +980,8 @@ async fn release_issuer(
     Ok(())
 }
 
+pub(crate) use auth::member_removed;
+
 mod auth;
 mod members;
 mod notices;

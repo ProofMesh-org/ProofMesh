@@ -561,3 +561,22 @@ async fn maintenance_mode_matrix_blocks_every_group_except_admin_toggle() {
     let (status, _, _) = call(app, request_with_token("/api/health", "member")).await;
     assert_eq!(status, StatusCode::OK);
 }
+
+#[tokio::test]
+async fn retired_oauth21_routes_are_not_mounted() {
+    let app = build_router(full_wired_state(&RouteGroup::ALL));
+    for req in [
+        request("/.well-known/oauth-protected-resource"),
+        request("/.well-known/oauth-protected-resource/mcp"),
+        request("/.well-known/oauth-authorization-server"),
+        post_json("/oauth/register", None, json!({})),
+        request("/oauth/authorize"),
+        post_json("/oauth/token", None, json!({})),
+        post_json("/oauth/revoke", None, json!({})),
+        request_with_token("/api/me/oauth-tokens", "member"),
+    ] {
+        let (status, _, body) = call(app.clone(), req).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(json(&body)["error"], "route_not_taken_over");
+    }
+}

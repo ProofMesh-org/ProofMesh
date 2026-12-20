@@ -12,8 +12,8 @@ use async_trait::async_trait;
 use axum::Router;
 use pm_data::{
     queue_channel_for_schema, AccountAdminRepository, AuthRepository, ClusterRepository,
-    LeaseReclaimer, McpProverRepository, MetricsRepository, NodeWriteRepository, PgOAuthRepository,
-    PgPoolConfig, PgPoolHandle, PgRepositories, PgSystemRepository, PlannerWriteRepository,
+    LeaseReclaimer, McpProverRepository, MetricsRepository, NodeWriteRepository, PgPoolConfig,
+    PgPoolHandle, PgRepositories, PgSystemRepository, PlannerWriteRepository,
     RuntimeSettingsRepository, SchemaMigrationRepository, VerifierQueueRepository,
     VerifierWorkerRepository,
 };
@@ -45,7 +45,6 @@ use pm_service::live::tiers::TierConfig;
 use pm_service::live::LiveSnapshot;
 use pm_service::mcp::{signatures::SignatureIndex, toolkit::ToolkitCatalog};
 use pm_service::mcp::{McpConfig, McpOutcome, McpSession, RepositoryPlannerTools};
-use pm_service::oauth::OAuthManager;
 use pm_service::{
     AdminControlService, AdminSettingsService, GitHubDeviceFlowService, GitHubDeviceHttpClient,
     InviteTokenService, McpService, PlannerWriteService, ProverInstanceService,
@@ -831,7 +830,6 @@ struct WiredServices {
     planner: Option<Arc<dyn PlannerControlService>>,
     settings: Option<Arc<dyn SettingsControlService>>,
     background: BackgroundTasks,
-    oauth: Arc<OAuthManager>,
 }
 
 pub(crate) fn load_mcp_config(config: &HostConfig) -> Result<McpConfig, String> {

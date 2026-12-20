@@ -196,36 +196,6 @@ pub fn build_router(state: AppState) -> Router {
         app = app
             .route("/mcp", any(routes::mcp::mcp_handler))
             .route(
-                "/.well-known/oauth-protected-resource",
-                axum::routing::get(routes::oauth::protected_resource),
-            )
-            .route(
-                "/.well-known/oauth-protected-resource/mcp",
-                axum::routing::get(routes::oauth::protected_resource),
-            )
-            .route(
-                "/.well-known/oauth-authorization-server",
-                axum::routing::get(routes::oauth::authorization_server),
-            )
-            .route(
-                "/oauth/register",
-                axum::routing::post(routes::oauth::register),
-            )
-            .route(
-                "/oauth/authorize",
-                axum::routing::get(routes::oauth::authorize).post(routes::oauth::authorize_post),
-            )
-            .route("/oauth/token", axum::routing::post(routes::oauth::token))
-            .route("/oauth/revoke", axum::routing::post(routes::oauth::revoke))
-            .route(
-                "/api/me/oauth-tokens",
-                axum::routing::get(routes::oauth::list_tokens),
-            )
-            .route(
-                "/api/me/oauth-tokens/{id}",
-                axum::routing::delete(routes::oauth::delete_token),
-            )
-            .route(
                 "/api/verification-jobs",
                 post_route!(routes::mcp::enqueue_verification_job),
             )

@@ -24,7 +24,7 @@ pub(super) async fn claim_node(
 ) -> Result<ClaimedNodeLease, DataError> {
     let started = Instant::now();
     let mut tx = repo.pool.begin_read_write().await?;
-    if crate::oauth::member_removed(&mut tx, &req.member_key).await? {
+    if crate::repo::account::member_removed(&mut tx, &req.member_key).await? {
         return Err(DataError::Conflict("member removed".into()));
     }
     let policy = current_schedule_policy(&mut tx, req.now).await?;
@@ -219,7 +219,7 @@ pub(super) async fn claim_next_node(
 ) -> Result<Option<ClaimedNodeLease>, DataError> {
     let started = Instant::now();
     let mut tx = repo.pool.begin_read_write().await?;
-    if crate::oauth::member_removed(&mut tx, &req.member_key).await? {
+    if crate::repo::account::member_removed(&mut tx, &req.member_key).await? {
         return Err(DataError::Conflict("member removed".into()));
     }
     let policy = current_schedule_policy(&mut tx, req.now).await?;

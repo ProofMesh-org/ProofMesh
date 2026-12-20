@@ -106,7 +106,7 @@ async fn attempt(
     // A retained child is a new lease. Fence against removal before locking
     // nodes so its cleanup cannot miss a concurrent parent-to-child transfer.
     let removed = req.keep_child_id.is_some()
-        && crate::oauth::member_removed(&mut tx, &req.member_key).await?;
+        && crate::repo::account::member_removed(&mut tx, &req.member_key).await?;
 
     if req.keep_child_id.is_some() && req.max_active_leases_per_member.is_some() {
         super::member_quota::lock_member(&mut tx, &req.member_key).await?;

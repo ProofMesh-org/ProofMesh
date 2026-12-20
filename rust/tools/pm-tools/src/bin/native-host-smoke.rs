@@ -56,8 +56,8 @@ async fn smoke(binary: &Path, dsn: &str, schema: &str) -> Result<()> {
         ("/api/health", 401, json!({"error":"bearer token required"})),
         (
             "/.well-known/oauth-protected-resource",
-            200,
-            json!({"resource":format!("{base}/mcp"),"authorization_servers":[base]}),
+            404,
+            json!({"error":"route_not_taken_over"}),
         ),
         (
             "/auth/github/session",

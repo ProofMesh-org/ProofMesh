@@ -117,6 +117,12 @@
       "name": "drop-worker-slot-triggers",
       "sql": "-- Migration 0021 (#876): move verifier_workers.active_jobs slot release from triggers\n-- into explicit Rust transaction SQL across all job completion, reclaim, and retire paths.\nDROP TRIGGER IF EXISTS release_certificate_slot ON certificate_jobs;\nDROP TRIGGER IF EXISTS remove_certificate_slot ON certificate_jobs;\nDROP TRIGGER IF EXISTS release_verifier_slot ON verification_jobs;\nDROP TRIGGER IF EXISTS release_build_slot ON module_build_jobs;\nDROP FUNCTION IF EXISTS pm_trg_release_worker_slot();\n",
       "checksum": "6b4acf6ecaa156598546ce36060500ff2c63905eac7183362fca3741330543df"
+    },
+    {
+      "version": 22,
+      "name": "drop-oauth-tables",
+      "sql": "-- Migration 0022 (#1010): drop self-built MCP OAuth 2.1 authorization server tables.\nDROP TABLE IF EXISTS oauth_tokens;\nDROP TABLE IF EXISTS oauth_authorization_codes;\nDROP TABLE IF EXISTS oauth_clients;\n",
+      "checksum": "c1d52223a612eaa84b51526982145d966ba95c2a2518186ccf5c69c7e288b1d7"
     }
   ]
 }

@@ -107,20 +107,7 @@ pub async fn mcp_handler(State(state): State<AppState>, request: Request) -> Res
         .await
     {
         Ok(session) => session,
-        Err(err) => {
-            let mut response = ApiError::from(err).into_response();
-            if response.status() == StatusCode::UNAUTHORIZED {
-                let origin = super::oauth::origin(&state, &request);
-                if let Ok(value) = HeaderValue::from_str(&format!(
-                    "Bearer resource_metadata=\"{origin}/.well-known/oauth-protected-resource\""
-                )) {
-                    response
-                        .headers_mut()
-                        .insert(header::WWW_AUTHENTICATE, value);
-                }
-            }
-            return response;
-        }
+        Err(err) => return ApiError::from(err).into_response(),
     };
 
     if let Err(err) = check_json_content_type(request.headers()) {

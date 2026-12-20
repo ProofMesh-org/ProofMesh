@@ -22,7 +22,6 @@ pub struct AppState {
     pub(super) host_started_at: Option<f64>,
     pub(super) online_window_seconds: f64,
     pub(super) web: Option<Arc<dyn pm_service::account::web::WebFlow>>,
-    pub(super) oauth: Arc<OAuthManager>,
     /// Single-flight flag for `POST /api/patrol/run`, scoped to this state
     /// (#687 review: never a process-global static).
     pub(super) patrol_run_in_flight: Arc<AtomicBool>,
@@ -69,7 +68,6 @@ impl AppState {
             host_started_at: None,
             online_window_seconds: DEFAULT_ONLINE_WINDOW_SECONDS,
             web: None,
-            oauth: Arc::new(OAuthManager::new()),
             patrol_run_in_flight: Arc::new(AtomicBool::new(false)),
             maintenance_gate: Arc::new(middleware::MaintenanceGate::new()),
             maintenance_admin_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -123,10 +121,6 @@ impl AppState {
     /// Wires the Phase 3 MCP JSON-RPC 2.0 and verification-job service.
     pub fn with_mcp_service(mut self, mcp: Option<Arc<dyn McpControlService>>) -> Self {
         self.mcp = mcp;
-        self
-    }
-    pub fn with_oauth(mut self, oauth: Arc<OAuthManager>) -> Self {
-        self.oauth = oauth;
         self
     }
 
@@ -267,9 +261,6 @@ impl AppState {
 
     pub fn mcp(&self) -> Option<&dyn McpControlService> {
         self.mcp.as_deref()
-    }
-    pub fn oauth(&self) -> &OAuthManager {
-        self.oauth.as_ref()
     }
 
     pub fn planner(&self) -> Option<&dyn PlannerControlService> {

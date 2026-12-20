@@ -13,7 +13,6 @@ pub mod goldbach_sync;
 pub(crate) mod inventory;
 pub mod migrate;
 pub mod notify;
-pub mod oauth;
 pub mod pool;
 mod quorum;
 pub mod reclaim;
@@ -27,7 +26,6 @@ pub use migrate::{
     migration_checksum, MigrationError, SCHEMA_BUNDLE_FORMAT,
 };
 pub use notify::{queue_channel_for_schema, PgQueueNotifier, QUEUE_NOTIFY_CHANNEL};
-pub use oauth::*;
 pub use pool::{PgPoolConfig, PgPoolHandle};
 pub use reclaim::LeaseReclaimer;
 pub use repo::*;

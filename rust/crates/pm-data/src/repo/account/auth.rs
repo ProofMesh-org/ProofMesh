@@ -1,5 +1,22 @@
 use super::*;
 
+pub(crate) async fn member_removed(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    member_id: &str,
+) -> Result<bool, DataError> {
+    let roles_json: Option<String> =
+        sqlx::query_scalar("SELECT roles FROM github_members WHERE member_id=$1 FOR SHARE")
+            .bind(member_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+    let Some(raw) = roles_json else {
+        return Ok(false);
+    };
+    let parsed: Vec<String> =
+        serde_json::from_str(&raw).map_err(|e| DataError::Decode(e.to_string()))?;
+    Ok(parsed.is_empty())
+}
+
 pub(super) async fn promote_github_verifier(
     repo: &PgRepositories,
     actor: &str,
@@ -266,34 +283,6 @@ pub(super) async fn manage_github(
             .fetch_optional(&mut *tx)
             .await?
             .ok_or_else(|| DataError::NotFound("not found".into()))?;
-            if removed {
-                sqlx::query(
-                    "WITH locked AS MATERIALIZED (
-                         SELECT token_id FROM oauth_tokens
-                         WHERE member_id=$1 AND revoked_at IS NULL
-                         ORDER BY token_id ASC FOR UPDATE
-                     )
-                     UPDATE oauth_tokens SET revoked_at=$2
-                     WHERE token_id IN (SELECT token_id FROM locked)",
-                )
-                .bind(&member)
-                .bind(now)
-                .execute(&mut *tx)
-                .await?;
-                sqlx::query(
-                    "WITH locked AS MATERIALIZED (
-                         SELECT code_hash FROM oauth_authorization_codes
-                         WHERE member_id=$1 AND consumed_at IS NULL
-                         ORDER BY code_hash ASC FOR UPDATE
-                     )
-                     UPDATE oauth_authorization_codes SET consumed_at=$2
-                     WHERE code_hash IN (SELECT code_hash FROM locked)",
-                )
-                .bind(&member)
-                .bind(now)
-                .execute(&mut *tx)
-                .await?;
-            }
             // Canonical lock order: github_devices (id ASC) ->
             // prover_instances (member_id ASC, slot ASC) ->
             // nodes (node_id ASC) -> contribution_sessions (session_id ASC).
