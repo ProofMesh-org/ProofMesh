@@ -297,19 +297,26 @@ fn execute(
     let Some(sig) = job.expected_signature.as_deref() else {
         return unsupported();
     };
+    let import_supported = |name: &str| {
+        has_mathlib
+            && (matches!(name, "Lean" | "Mathlib")
+                || name.starts_with("Lean.")
+                || name.starts_with("Mathlib."))
+    };
     if job.memory_tier != "8g"
         || job.source.len() > MAX_PROOF_BYTES
         || !job.overlay_modules.is_empty()
         || job.overlay_profile.is_some()
         || !job.required_modules.is_empty()
-        || !job.required_imports.is_empty()
+        || job
+            .required_imports
+            .iter()
+            .any(|name| !import_supported(name))
         || job.audit_target.is_some()
-        || job.allowed_imports.iter().any(|name| {
-            !has_mathlib
-                || !(matches!(name.as_str(), "Lean" | "Mathlib")
-                    || name.starts_with("Lean.")
-                    || name.starts_with("Mathlib."))
-        })
+        || job
+            .allowed_imports
+            .iter()
+            .any(|name| !import_supported(name))
     {
         return unsupported();
     }

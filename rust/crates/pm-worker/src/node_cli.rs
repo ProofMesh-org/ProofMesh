@@ -324,9 +324,7 @@ fn container_token(token_file: Option<String>) -> Result<String, Error> {
     }
     let raw = required("PROOFMESH_TOKEN")?;
     let trimmed = raw.trim_end_matches(['\n', '\r']);
-    if trimmed.is_empty()
-        || trimmed.len() > 4096
-        || !trimmed.bytes().all(|b| b.is_ascii_graphic())
+    if trimmed.is_empty() || trimmed.len() > 4096 || !trimmed.bytes().all(|b| b.is_ascii_graphic())
     {
         return Err(Error::Configuration);
     }
