@@ -335,11 +335,7 @@ fn build_fixture(native_decomposition: bool) -> (RecordingRepo, McpService<Recor
                     version: 1,
                     status: status.into(),
                     statement: format!("theorem {id}_goal : True"),
-                    verified_body: if status == "VERIFIED" {
-                        "by trivial".into()
-                    } else {
-                        String::new()
-                    },
+                    verified_body: (status == "VERIFIED").then(|| "by trivial".into()),
                     ..Default::default()
                 },
             );
