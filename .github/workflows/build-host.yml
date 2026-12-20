@@ -12,6 +12,7 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Resolve pinned independent ProofMesh-Verifier revision
@@ -40,7 +41,9 @@ jobs:
       - name: Cache cargo dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: rust -> target
+          workspaces: |
+            rust -> target
+            independent-verifier -> target
           key: pm-host-musl-release
       - name: Build static pm-host and pm-worker release binaries
         env:
@@ -67,8 +70,23 @@ jobs:
           rm -rf "$stage"
           mkdir -p "$stage/bin" "$stage/worker" "$stage/proofmesh"
           install -m 0755 rust/target/x86_64-unknown-linux-musl/release/pm-host "$stage/bin/pm-host"
-          (cd "$stage" && sha256sum bin/pm-host > bin/pm-host.sha256)
           install -m 0755 independent-verifier/target/x86_64-unknown-linux-musl/release/pm-worker "$stage/worker/pm-worker"
+          for target in "$stage/bin/pm-host" "$stage/worker/pm-worker"; do
+            before_bytes="$(stat -c '%s' "$target")"
+            strip --strip-all "$target"
+            after_bytes="$(stat -c '%s' "$target")"
+            printf 'Stripped %s: %s -> %s bytes (%s -> %s)\n' \
+              "$(basename "$target")" \
+              "$before_bytes" "$after_bytes" \
+              "$(numfmt --to=iec-i --suffix=B "$before_bytes")" \
+              "$(numfmt --to=iec-i --suffix=B "$after_bytes")"
+            file "$target"
+            if ldd "$target" 2>&1 | grep -q 'libc\.so'; then
+              echo "ERROR: $target unexpectedly linked dynamically against glibc after strip" >&2
+              exit 1
+            fi
+          done
+          (cd "$stage" && sha256sum bin/pm-host > bin/pm-host.sha256)
           (cd "$stage/worker" && sha256sum pm-worker > pm-worker.sha256)
           engine_version="$(python3 -c 'from pathlib import Path; import sys; sys.path.insert(0, "deploy/production"); import plan; print(plan.release_version(Path(".")))')"
           "$stage/worker/pm-worker" --bundle-info | jq \
@@ -77,7 +95,11 @@ jobs:
             '. + {engine_commit: $commit, engine_version: $version}' \
             > "$stage/worker/worker-bundle.json"
           cp -a proofmesh/schema "$stage/proofmesh/schema"
-          tar -czf "$RUNNER_TEMP/pm-host-release.tar.gz" -C "$stage" .
+          GZIP=-9 tar -czf "$RUNNER_TEMP/pm-host-release.tar.gz" -C "$stage" .
+          archive_bytes="$(stat -c '%s' "$RUNNER_TEMP/pm-host-release.tar.gz")"
+          printf 'Release archive: %s bytes (%s)\n' \
+            "$archive_bytes" \
+            "$(numfmt --to=iec-i --suffix=B "$archive_bytes")"
           ls -lh "$RUNNER_TEMP/pm-host-release.tar.gz"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

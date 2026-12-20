@@ -9,14 +9,20 @@ on:
       - '.github/workflows/deploy-staging.yml'
       - '.github/workflows/build-host.yml'
       - 'deploy/proofmesh-host-deploy.sh'
+      - 'scripts/staging_smoke.sh'
   workflow_dispatch:
+    inputs:
+      skip_rust_ci:
+        description: 'Skip full Rust CI when dev commit already passed PR CI (fast staging deploy)'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: deploy-staging-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: deploy-staging-build-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
   verify:
@@ -65,15 +71,32 @@ jobs:
 
   rust:
     # Pull requests use the standalone Rust CI trigger.
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/dev'
+    if: >-
+      github.event_name != 'pull_request' &&
+      github.ref == 'refs/heads/dev' &&
+      !(github.event_name == 'workflow_dispatch' && inputs.skip_rust_ci)
     uses: ./.github/workflows/ci-rust.yml
 
   deploy:
     needs: [verify, build, rust]
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/dev'
+    if: >-
+      always() && !cancelled() &&
+      needs.verify.result == 'success' &&
+      needs.build.result == 'success' &&
+      (needs.rust.result == 'success' || needs.rust.result == 'skipped') &&
+      github.event_name != 'pull_request' &&
+      github.ref == 'refs/heads/dev'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     environment: staging
+    concurrency:
+      group: deploy-staging-host-ssh
+      cancel-in-progress: false
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          sparse-checkout: scripts
+          persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: pm-host-staging-release
@@ -90,6 +113,12 @@ jobs:
           host="$(printf '%s' "$STAGING_HOST" | tr -d '\r\n')"
           port="$(printf '%s' "${STAGING_PORT:-22}" | tr -d '\r\n')"
           user="$(printf '%s' "$STAGING_USER" | tr -d '\r\n')"
+          archive="$RUNNER_TEMP/pm-host-release.tar.gz"
+
+          archive_bytes="$(stat -c '%s' "$archive")"
+          printf 'Uploading %s (%s bytes / %s) for commit %s\n' \
+            "$(basename "$archive")" "$archive_bytes" \
+            "$(numfmt --to=iec-i --suffix=B "$archive_bytes")" "$GITHUB_SHA"
 
           install -d -m 700 "$HOME/.ssh"
           printf '%s\n' "$STAGING_SSH_KEY" | tr -d '\r' > "$HOME/.ssh/deploy_key"
@@ -98,24 +127,42 @@ jobs:
           chmod 644 "$HOME/.ssh/known_hosts"
           trap 'rm -f "$HOME/.ssh/deploy_key"' EXIT
 
-          ssh \
-            -i "$HOME/.ssh/deploy_key" \
-            -o BatchMode=yes \
-            -o StrictHostKeyChecking=yes \
-            -o UserKnownHostsFile="$HOME/.ssh/known_hosts" \
-            -o ConnectTimeout=15 \
-            -o ServerAliveInterval=15 \
-            -o ServerAliveCountMax=4 \
-            -p "$port" \
-            "${user}@${host}" \
-            "${GITHUB_SHA}" < "$RUNNER_TEMP/pm-host-release.tar.gz"
+          max_attempts=2
+          for attempt in $(seq 1 "$max_attempts"); do
+            start_ts="$(date +%s)"
+            if ssh \
+              -i "$HOME/.ssh/deploy_key" \
+              -o BatchMode=yes \
+              -o StrictHostKeyChecking=yes \
+              -o UserKnownHostsFile="$HOME/.ssh/known_hosts" \
+              -o ConnectTimeout=15 \
+              -o ServerAliveInterval=15 \
+              -o ServerAliveCountMax=4 \
+              -o TCPKeepAlive=yes \
+              -o Compression=no \
+              -p "$port" \
+              "${user}@${host}" \
+              "${GITHUB_SHA}" < "$archive"; then
+              elapsed="$(( $(date +%s) - start_ts ))"
+              printf 'SSH deploy succeeded on attempt %d/%d in %ds (%s bytes)\n' \
+                "$attempt" "$max_attempts" "$elapsed" "$archive_bytes"
+              break
+            else
+              rc=$?
+              elapsed="$(( $(date +%s) - start_ts ))"
+              echo "SSH deploy attempt ${attempt}/${max_attempts} failed (exit=${rc}) after ${elapsed}s" >&2
+              if [ "$attempt" -lt "$max_attempts" ]; then
+                echo "Retrying SSH deploy in 10s..." >&2
+                sleep 10
+              else
+                exit "$rc"
+              fi
+            fi
+          done
 
       - name: External health check
         env:
           STAGING_HEALTH_BASE: ${{ vars.STAGING_HEALTH_BASE || 'https://proofmesh.dwknowledge.cloud' }}
-        run: |
-          set -euo pipefail
-          base="${STAGING_HEALTH_BASE%/}"
-          curl -fsS --max-time 15 "${base}/api/runtime" > /dev/null
-          curl -fsS --max-time 15 "${base}/api/cluster/live?public=1" > /dev/null
-          echo "External staging health check OK (${base})"
+          EXPECTED_SHA: ${{ github.sha }}
+          STAGING_SMOKE_RETRIES: '4'
+        run: bash scripts/staging_smoke.sh

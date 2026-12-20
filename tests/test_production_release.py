@@ -748,3 +748,258 @@ def test_receive_check_release_verifies_pm_worker_digest_and_rejects_legacy(tmp_
     (stage / "worker" / "pm-worker.sha256").unlink()
     with pytest.raises(ValueError, match="missing digest"):
         receive.check_release(stage, sha)
+
+
+def test_staging_deploy_workflows_contract():
+    build_wf = yaml.load(
+        (ROOT / ".github/workflows/build-host.yml").read_text(encoding="utf-8"),
+        Loader=yaml.BaseLoader,
+    )
+    build_job = build_wf["jobs"]["build"]
+    assert build_job["timeout-minutes"] == "25"
+    cache_step = next(
+        step for step in build_job["steps"]
+        if str(step.get("uses", "")).startswith("Swatinem/rust-cache@")
+    )
+    workspaces = cache_step["with"]["workspaces"]
+    assert "rust -> target" in workspaces
+    assert "independent-verifier -> target" in workspaces
+    assemble_step = next(
+        step for step in build_job["steps"]
+        if "Assemble release archive" in str(step.get("name", ""))
+    )
+    assemble_run = assemble_step["run"]
+    assert assemble_run.index("strip --strip-all") < assemble_run.index("sha256sum bin/pm-host")
+    assert "GZIP=-9 tar -czf" in assemble_run
+    assert "ldd" in assemble_run
+
+    deploy_wf = yaml.load(
+        (ROOT / ".github/workflows/deploy-staging.yml").read_text(encoding="utf-8"),
+        Loader=yaml.BaseLoader,
+    )
+    assert deploy_wf["concurrency"]["group"].startswith("deploy-staging-build-")
+    assert deploy_wf["concurrency"]["cancel-in-progress"] == "true"
+    assert "scripts/staging_smoke.sh" in deploy_wf["on"]["pull_request"]["paths"]
+    skip_input = deploy_wf["on"]["workflow_dispatch"]["inputs"]["skip_rust_ci"]
+    assert skip_input["type"] == "boolean"
+    assert skip_input["default"] == "false"
+
+    rust_job = deploy_wf["jobs"]["rust"]
+    assert "inputs.skip_rust_ci" in rust_job["if"]
+
+    deploy_job = deploy_wf["jobs"]["deploy"]
+    assert deploy_job["timeout-minutes"] == "15"
+    assert deploy_job["concurrency"] == {
+        "group": "deploy-staging-host-ssh",
+        "cancel-in-progress": "false",
+    }
+    assert "always()" in deploy_job["if"]
+    assert "needs.rust.result == 'skipped'" in deploy_job["if"]
+    assert any(
+        str(step.get("uses", "")).startswith("actions/checkout@")
+        for step in deploy_job["steps"]
+    )
+    ssh_step = next(
+        step for step in deploy_job["steps"]
+        if step.get("name") == "Deploy release archive over SSH"
+    )
+    assert "-o Compression=no" in ssh_step["run"]
+    assert "-o TCPKeepAlive=yes" in ssh_step["run"]
+    smoke_step = next(
+        step for step in deploy_job["steps"]
+        if step.get("name") == "External health check"
+    )
+    assert "scripts/staging_smoke.sh" in smoke_step["run"]
+    assert "EXPECTED_SHA" in smoke_step["env"]
+    assert smoke_step["env"]["STAGING_SMOKE_RETRIES"] == "4"
+
+
+@linux
+def test_staging_scripts_bash_syntax_and_dry_run(tmp_path):
+    for rel in ("scripts/staging_smoke.sh", "scripts/manual_deploy_staging.sh"):
+        script = ROOT / rel
+        assert script.is_file()
+        assert os.access(script, os.X_OK), f"{rel} should be executable"
+        subprocess.run(["bash", "-n", str(script)], check=True)
+
+    archive = tmp_path / "pm-host-release.tar.gz"
+    archive.write_bytes(b"placeholder")
+    sha = "a" * 40
+    res = subprocess.run(
+        [
+            "bash",
+            str(ROOT / "scripts/manual_deploy_staging.sh"),
+            "--archive",
+            str(archive),
+            "--sha",
+            sha,
+            "--dry-run",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert f'/usr/local/libexec/proofmesh-host-deploy {sha}' in res.stdout
+    assert "-o Compression=no" in res.stdout
+    assert f"EXPECTED_SHA={sha}" in res.stdout
+
+
+@linux
+def test_staging_smoke_script_matrix():
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from threading import Thread
+
+    expected_sha = "0123456789abcdef0123456789abcdef01234567"
+    state = {
+        "projects": [{"project_id": "demo"}],
+        "admin_overview": (401, "application/json", '{"error":"bearer token required"}'),
+        "bootstrap_commit": expected_sha,
+        "openapi": (404, "text/plain", "not found"),
+        "mcp_www_auth": "Bearer",
+    }
+
+    spa_html = (
+        '<!doctype html><html lang="zh-CN"><head>'
+        '<script type="module" crossorigin src="/assets/index-smoke123.js"></script>'
+        '</head><body><div id="root"></div></body></html>'
+    )
+
+    class StagingMock(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def _send(self, code, content_type, body, extra_headers=None):
+            payload = body.encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(payload)))
+            for k, v in (extra_headers or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def do_GET(self):
+            if self.path == "/api/runtime":
+                self._send(
+                    200,
+                    "application/json",
+                    json.dumps({
+                        "api_mode": "headless",
+                        "capabilities": ["runtime", "admin-control"],
+                        "commit": expected_sha,
+                    }),
+                )
+            elif self.path == "/api/web/bootstrap":
+                self._send(
+                    200,
+                    "application/json",
+                    json.dumps({
+                        "capabilities": ["runtime", "admin-control"],
+                        "commit": state["bootstrap_commit"],
+                    }),
+                )
+            elif self.path == "/api/cluster/live?public=1":
+                self._send(
+                    200,
+                    "application/json",
+                    json.dumps({"online": {"verifiers": {"online_workers": 1}}, "leaderboards": {}}),
+                )
+            elif self.path in ("/api/site-notices", "/api/models/tiers"):
+                self._send(200, "application/json", "{}")
+            elif self.path == "/api/v4/projects":
+                self._send(
+                    200,
+                    "application/json",
+                    json.dumps({"items": state["projects"], "next_after": None}),
+                )
+            elif self.path in ("/api/health", "/api/tasks", "/api/leaderboard"):
+                self._send(401, "application/json", '{"error":"bearer token required"}')
+            elif self.path == "/api/admin/overview":
+                code, ct, body = state["admin_overview"]
+                self._send(code, ct, body)
+            elif self.path == "/api/unknown-smoke-check":
+                self._send(404, "application/json", '{"error":"route_not_taken_over"}')
+            elif self.path == "/openapi.json":
+                code, ct, body = state["openapi"]
+                self._send(code, ct, body)
+            elif self.path == "/docs":
+                self._send(404, "text/html", "404 Not Found")
+            elif self.path in ("/", "/projects"):
+                self._send(200, "text/html; charset=utf-8", spa_html)
+            elif self.path == "/assets/index-smoke123.js":
+                self._send(200, "application/javascript", "console.log('ok');\n")
+            elif self.path == "/release.txt":
+                self._send(200, "text/plain", "b2f1ddeb917e87a16f56afa85a6fd1964ab6154f\n")
+            else:
+                self._send(404, "text/plain", "unknown")
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            if length:
+                self.rfile.read(length)
+            if self.path == "/mcp":
+                headers = {"WWW-Authenticate": state["mcp_www_auth"]} if state["mcp_www_auth"] else {}
+                self._send(401, "application/json", '{"error":"bearer token required"}', headers)
+            else:
+                self._send(404, "text/plain", "unknown")
+
+    with HTTPServer(("127.0.0.1", 0), StagingMock) as server:
+        origin = f"http://127.0.0.1:{server.server_port}"
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            def run_smoke(**extra_env):
+                env = {
+                    **os.environ,
+                    "NO_PROXY": "127.0.0.1,localhost",
+                    "no_proxy": "127.0.0.1,localhost",
+                    "STAGING_HEALTH_BASE": origin,
+                    "EXPECTED_SHA": expected_sha,
+                    "STAGING_SMOKE_RETRIES": "1",
+                    "STAGING_SMOKE_RETRY_DELAY": "0",
+                    **extra_env,
+                }
+                return subprocess.run(
+                    ["bash", str(ROOT / "scripts/staging_smoke.sh")],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    check=False,
+                )
+
+            ok = run_smoke()
+            assert ok.returncode == 0, ok.stdout + ok.stderr
+            assert "::warning::" not in ok.stdout
+
+            # Empty public projects emits warning by default, fails when required.
+            state["projects"] = []
+            warn_ok = run_smoke()
+            assert warn_ok.returncode == 0, warn_ok.stdout + warn_ok.stderr
+            assert "::warning::" in warn_ok.stdout
+            strict_fail = run_smoke(STAGING_REQUIRE_PUBLIC_PROJECTS="1")
+            assert strict_fail.returncode != 0
+            state["projects"] = [{"project_id": "demo"}]
+
+            # #1003 guard: /api/admin/overview returning 404 route_not_taken_over must fail.
+            state["admin_overview"] = (404, "application/json", '{"error":"route_not_taken_over"}')
+            reg_1003 = run_smoke()
+            assert reg_1003.returncode != 0
+            assert "route_not_taken_over" in reg_1003.stderr
+            state["admin_overview"] = (401, "application/json", '{"error":"bearer token required"}')
+
+            # Commit SHA mismatch on /api/web/bootstrap must fail.
+            state["bootstrap_commit"] = "f" * 40
+            assert run_smoke().returncode != 0
+            state["bootstrap_commit"] = expected_sha
+
+            # SPA HTML fallback leak on /openapi.json must fail.
+            state["openapi"] = (200, "text/html", spa_html)
+            assert run_smoke().returncode != 0
+            state["openapi"] = (404, "text/plain", "not found")
+
+            # POST /mcp 401 without WWW-Authenticate header must fail.
+            state["mcp_www_auth"] = ""
+            assert run_smoke().returncode != 0
+        finally:
+            server.shutdown()
+            thread.join()

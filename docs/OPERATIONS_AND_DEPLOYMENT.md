@@ -584,6 +584,53 @@ caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile
 
 回滚时将 `PROOFMESH_ENGINE_UPSTREAM` 恢复为切换前记录的健康地址，重复校验与重载，再验证同一组请求。流量切换本身不会回退数据库或已提交作业；若更换写入端，先按[切流验收 runbook](317-parity-runbook.md)完成排空与交接。
 
+## 预发部署流水线与外部健康检查（#1006）
+
+预发（`dev`）自动部署由 `.github/workflows/build-host.yml` 与 `.github/workflows/deploy-staging.yml` 组成：
+
+- **构建与缓存**：`build-host.yml` 使用 `Swatinem/rust-cache` 同时缓存 `rust -> target` 与 `independent-verifier -> target`，对静态 musl 二进制 `pm-host` / `pm-worker` 执行 `strip --strip-all`（再复核 `file` / `ldd` 与生成 `.sha256`）并用 `GZIP=-9` 打包 `.tar.gz`，显著压缩传输体积并保持与 `deploy/proofmesh-host-deploy.sh` 及生产接收器完全兼容。
+- **并发与快速通道**：`deploy-staging.yml` 在工作流级别按分支/PR 取消过期构建（`deploy-staging-build-*`，`cancel-in-progress: true`），同时在 `deploy` 作业单独串行化 SSH 发布（`deploy-staging-host-ssh`，`cancel-in-progress: false`），确保不会并发向预发机推包。已在 PR 通过完整 Rust CI 的 `dev` 提交，可手动触发 `workflow_dispatch` 并勾选 `skip_rust_ci=true` 走快速发布路径。
+- **SSH 传输加固**：推包禁用 SSH 二次压缩（`-o Compression=no`）并开启 `-o TCPKeepAlive=yes`，输出归档字节数与耗时，失败时自动重试 1 次（间隔 10 秒）。
+
+### 外部匿名健康检查矩阵（`scripts/staging_smoke.sh`）
+
+部署完成后，`deploy-staging.yml` 调用纯 `bash` + `curl` + `jq` 的只读脚本 [scripts/staging_smoke.sh](../scripts/staging_smoke.sh) 验证预发匿名契约（不携带任何凭据）。可通过环境变量配置 `STAGING_HEALTH_BASE`（默认 `https://proofmesh.dwknowledge.cloud`）、`EXPECTED_SHA`（校验 `/api/runtime` 与 `/api/web/bootstrap` 的 `.commit`）、`STAGING_SMOKE_RETRIES`（默认 `3`，CI 设为 `4`）与 `STAGING_REQUIRE_PUBLIC_PROJECTS`（默认 `0`，设为 `1` 时公开项目为空直接失败）。
+
+| 检查项 | 方法与路径 | 预期状态码 | 契约断言与设置理由 |
+| --- | --- | --- | --- |
+| 运行时元数据 | `GET /api/runtime` | `200` | 合法 JSON，`api_mode == "headless"`，`.capabilities` 非空数组；设置 `EXPECTED_SHA` 时 `.commit` 精确匹配，确认新版本已上线。 |
+| 浏览器引导 | `GET /api/web/bootstrap` | `200` | 合法 JSON，`.capabilities` 为数组；设置 `EXPECTED_SHA` 时 `.commit` 精确匹配，防止前端引导路由回退为 404（#1003）。 |
+| 公开实时大屏 | `GET /api/cluster/live?public=1` | `200` | 合法 JSON，包含 `.online` 与 `.leaderboards` 对象，验证公开看板读取链路可用。 |
+| 站点公告 | `GET /api/site-notices` | `200` | 合法 JSON，验证匿名公告接口可读。 |
+| 模型分级 | `GET /api/models/tiers` | `200` | 合法 JSON，验证静态模型分级契约可达。 |
+| 公开项目列表 | `GET /api/v4/projects` | `200` | 合法 JSON，包含数组 `.items` 与 `next_after` 字段；列表为空时默认输出 `::warning::`，`STAGING_REQUIRE_PUBLIC_PROJECTS=1` 时阻断。 |
+| 健康检查鉴权墙 | `GET /api/health` | `401` | 匿名必须拒绝，防止误关闭 Host 鉴权。 |
+| 任务列表鉴权墙 | `GET /api/tasks` | `401` | 匿名必须拒绝，防止任务数据裸奔。 |
+| 排行榜鉴权墙 | `GET /api/leaderboard` | `401` | 匿名必须拒绝，守住成员明细鉴权边界。 |
+| 管理总览回归守卫 | `GET /api/admin/overview` | `401` | 匿名返回 `401` 而非 `404 route_not_taken_over`，防止 `admin-control` 路由组掉线回归（#1003）。 |
+| MCP 鉴权头 | `POST /mcp`（请求体 `{}`） | `401` | 返回 `401` 且携带非空 `WWW-Authenticate` 响应头，满足 MCP 客户端鉴权发现契约。 |
+| 未知 API 路径 | `GET /api/unknown-smoke-check` | `404` | 必须返回 JSON `{"error":"route_not_taken_over"}`，不得回退为 SPA HTML。 |
+| 禁用文档路径 | `GET /openapi.json`、`GET /docs` | `404` | 必须严格返回 `404`，防止反向代理把旧接口路径漏回退为 `200 text/html`。 |
+| 前端 SPA 入口 | `GET /`、`GET /projects` | `200` | `Content-Type: text/html`，含 `<!doctype html` 与 `<script type="module" ... src="/assets/...js">`，确认首屏与项目路由正常。 |
+| 前端入口 Bundle | `GET /assets/<entry>.js` | `200` | 下载从 SPA HTML 提取的入口 JS，断言非空且为 JavaScript MIME 类型，防止静态资源 404 或被 HTML 覆盖。 |
+| 前端发布标记 | `GET /release.txt` | `200` | 内容匹配 `^[0-9a-f]{7,40}$`，确认静态站点发布指纹有效。 |
+
+### 手动快速发布助手（`scripts/manual_deploy_staging.sh`）
+
+当 CI 已产出 `pm-host-staging-release` 归档但 SSH 部署因网络抖动失败，或需要直接重放指定构建时，可在本地使用 [scripts/manual_deploy_staging.sh](../scripts/manual_deploy_staging.sh) 跳过重新编译，以 `-o Compression=no` 流式推包并立即执行 `staging_smoke.sh`（自动附带 `EXPECTED_SHA`）：
+
+```sh
+# 1. 自动选取 dev 分支最新包含未过期 pm-host-staging-release 制品的 Deploy Staging 运行
+bash scripts/manual_deploy_staging.sh
+
+# 2. 指定 GitHub Actions Run ID
+bash scripts/manual_deploy_staging.sh --run-id 50636096846
+
+# 3. 直接推本地归档（无需 gh CLI）
+SSH_TARGET=proofmesh-staging bash scripts/manual_deploy_staging.sh \
+  --archive /tmp/pm-host-release.tar.gz --sha <40-hex-commit-sha>
+```
+
 ## 团队部署与 Goldbach 协作边界
 
 - **构建 verifier 镜像**：`deploy/Dockerfile.verifier` 用 `sha256sum -c` 校验 Lean 发行包。默认哈希对应 `LEAN_VERSION=4.36.0` 的 GitHub 发布资产 digest；换版本时必须同时传 `--build-arg LEAN_SHA256=<digest>`，否则校验失败即构建失败。digest 可从 `https://api.github.com/repos/leanprover/lean4/releases/tags/v<版本>` 的资产 `digest` 字段或你信任的发布渠道取得。
