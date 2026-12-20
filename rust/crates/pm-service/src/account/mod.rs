@@ -860,6 +860,3 @@ impl<R: AccountAdminRepository> GitHubAccountService<R> {
             .map_err(DataError::into_domain)
     }
 }
-
-#[cfg(test)]
-mod tests;

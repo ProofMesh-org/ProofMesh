@@ -792,44 +792,96 @@ async fn route_set_decides_which_handler_serves() {
 
 #[tokio::test]
 async fn startup_schema_migrations_check_passes_healthy_and_fails_fast_on_missing_or_drift() {
-    let repo = pm_data::MockAccountRepo::new();
-    let check = |repo| verify_startup_schema_migrations(repo);
-    assert!(check(repo.clone()).await.unwrap_err().contains("baseline"));
+    use pm_data::{PgPoolConfig, PgPoolHandle, PgRepositories};
 
-    let definitions = pm_data::load_schema_bundle().unwrap().migrations;
-    repo.seed(|s| {
-        s.migrations.insert(
-            0,
-            pm_domain::RecordedMigrationRecord {
-                version: 0,
-                name: pm_domain::SCHEMA_MIGRATION_BASELINE_NAME.into(),
-                applied_at: 10.0,
-                checksum: String::new(),
-            },
-        );
-    });
-    assert!(check(repo.clone())
-        .await
-        .unwrap_err()
-        .contains("missing required versions"));
-
-    repo.seed(|s| {
-        for def in &definitions {
-            s.migrations.insert(
-                def.version,
-                pm_domain::RecordedMigrationRecord {
-                    version: def.version,
-                    name: def.name.clone(),
-                    applied_at: 11.0,
-                    checksum: pm_service::account::migration_checksum(&def.name, &def.sql),
-                },
-            );
+    let required = std::env::var("PROOFMESH_REQUIRE_PG_TEST").ok().as_deref() == Some("1");
+    let dsn = match std::env::var("PROOFMESH_DATABASE_URL") {
+        Ok(dsn) if !dsn.trim().is_empty() => dsn,
+        _ if required => {
+            panic!("PROOFMESH_REQUIRE_PG_TEST=1 requires PROOFMESH_DATABASE_URL to be set")
         }
-    });
-    let report = check(repo.clone()).await.expect("healthy migrations");
-    assert_eq!(report.recorded.len(), definitions.len() + 1);
-    repo.seed(|s| s.migrations.get_mut(&1).unwrap().checksum = "drifted".into());
-    assert!(check(repo).await.unwrap_err().contains("version 1"));
+        _ => return,
+    };
+    let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
+        .await
+        .unwrap();
+    let suffix: String = sqlx::query_scalar("SELECT replace(gen_random_uuid()::text, '-', '')")
+        .fetch_one(admin.pool())
+        .await
+        .unwrap();
+    let schema = format!("pm_host_mig_{suffix}");
+    pm_data::ensure_migration_schema(&admin, &schema)
+        .await
+        .unwrap();
+    let fixture_config = PgPoolConfig::new(dsn).with_schema(&schema);
+    let local = tokio::task::LocalSet::new();
+    let result = local
+        .run_until(local.spawn_local(async move {
+            let pool = PgPoolHandle::connect(&fixture_config).await.unwrap();
+            pm_data::apply_schema_migrations(
+                &pool,
+                &pm_data::load_schema_bundle().unwrap(),
+                pm_router::now_seconds(),
+            )
+            .await
+            .unwrap();
+            let repo = PgRepositories::new(pool.clone());
+
+            sqlx::query("DELETE FROM schema_migrations")
+                .execute(pool.pool())
+                .await
+                .unwrap();
+            let err = verify_startup_schema_migrations(repo.clone())
+                .await
+                .unwrap_err();
+            assert!(err.contains("baseline"));
+
+            let definitions = pm_data::load_schema_bundle().unwrap().migrations;
+            sqlx::query(
+                "INSERT INTO schema_migrations (version, name, applied_at, checksum) \
+                 VALUES (0, $1, 10.0, '')",
+            )
+            .bind(pm_domain::SCHEMA_MIGRATION_BASELINE_NAME)
+            .execute(pool.pool())
+            .await
+            .unwrap();
+            let err = verify_startup_schema_migrations(repo.clone())
+                .await
+                .unwrap_err();
+            assert!(err.contains("missing required versions"));
+
+            for def in &definitions {
+                sqlx::query(
+                    "INSERT INTO schema_migrations (version, name, applied_at, checksum) \
+                     VALUES ($1, $2, 11.0, $3)",
+                )
+                .bind(def.version)
+                .bind(&def.name)
+                .bind(pm_service::account::migration_checksum(&def.name, &def.sql))
+                .execute(pool.pool())
+                .await
+                .unwrap();
+            }
+            let report = verify_startup_schema_migrations(repo.clone())
+                .await
+                .expect("healthy migrations");
+            assert_eq!(report.recorded.len(), definitions.len() + 1);
+
+            sqlx::query("UPDATE schema_migrations SET checksum = 'drifted' WHERE version = 1")
+                .execute(pool.pool())
+                .await
+                .unwrap();
+            let err = verify_startup_schema_migrations(repo).await.unwrap_err();
+            assert!(err.contains("version 1"));
+            pool.close().await;
+        }))
+        .await;
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+    admin.close().await;
+    result.unwrap();
 }
 
 #[tokio::test]

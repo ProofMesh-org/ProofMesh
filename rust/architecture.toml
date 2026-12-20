@@ -15,11 +15,9 @@
 "tools/pm-sqlite-import" = 1
 
 [lines]
-"crates/pm-data/src/mock/account.rs" = 1562
 "crates/pm-data/src/mock/nodes.rs" = 1914
 
 [mock]
-"crates/pm-data/src/mock/account.rs" = 1562
 "crates/pm-data/src/mock/mod.rs" = 632
 "crates/pm-data/src/mock/nodes.rs" = 1914
 

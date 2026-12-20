@@ -1,6 +1,5 @@
 //! Seed fixtures atomically with `MockRepo::seed`. Credential map keys are hashes,
 //! and contribution sessions are stored in insertion order.
-pub mod account;
 pub mod nodes;
 use crate::{
     repo::schedule, AuthRepository, ClusterRepository, DataError, GoldbachCandidate,
@@ -8,7 +7,6 @@ use crate::{
     GoldbachReadRepository, GoldbachTaskSnapshot, MetricsRepository, SystemRepository,
     TaskRepository,
 };
-pub use account::{MockAccountRepo, MockAccountState};
 use async_trait::async_trait;
 pub use nodes::{
     MockNodeWriteRepo, MockNodeWriteState, MockProofNode, MockProofTask, MockWorkerJob,
