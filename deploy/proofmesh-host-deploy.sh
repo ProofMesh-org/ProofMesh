@@ -36,8 +36,23 @@ exec 9>"$LOCK_FILE"
 flock -w 120 9
 
 stage="$(mktemp -d "${BASE_DIR}/.host-stage-${short_sha}-XXXXXX")"
+resume_before_ddl=0
+migration_pending=0
+partial=""
 cleanup() {
+  local status=$?
+  set +e
+  if (( migration_pending )); then
+    systemctl stop "$SERVICE_NAME" || echo "CRITICAL: confirm Host is stopped" >&2
+    echo "Migration recovery required. Keep writers paused and review $snapshot and $pending." >&2
+  elif (( resume_before_ddl )); then
+    systemctl start "$SERVICE_NAME" || echo "Could not restart pre-migration Host" >&2
+  fi
+  if [[ -n "$partial" ]]; then
+    rm -f -- "$partial"
+  fi
   rm -rf "$stage"
+  exit "$status"
 }
 trap cleanup EXIT
 
@@ -87,16 +102,7 @@ echo "==> Pre-switch check: pm-worker self-check..."
 worker_ver="$(runuser -u "$SERVICE_USER" -- "${stage}/worker/pm-worker" --version 9>&-)"
 echo "    pm-worker version=${worker_ver}"
 
-# 2. Run idempotent PostgreSQL 16 schema/migrations with the staged pm-host binary
-# before switching the live symlink. This replaces the former Python `db-init`.
-echo "==> Pre-switch check: PostgreSQL 16 schema/migrations (pm-host --migrate)..."
-if [ ! -f "$SERVER_ENV" ]; then
-  echo "Missing ${SERVER_ENV}; cannot run schema migrations" >&2
-  exit 1
-fi
-su -s /bin/bash "$SERVICE_USER" -c "set -ea; source '${SERVER_ENV}'; source '${HOST_ENV}'; exec '${stage}/bin/pm-host' --migrate"
-
-# 3. Install binary and worker artifacts atomically (never touch /opt/proofmesh/current fallback).
+# 2. Run the ledger check after validating the managed link and before switching.
 ts="$(date -u +%Y%m%dT%H%M%SZ)"
 deployed_at="${ts:0:4}-${ts:4:2}-${ts:6:2}T${ts:9:2}:${ts:11:2}:${ts:13:2}Z"
 # readlink -f also succeeds for a missing last component on first install.
@@ -113,6 +119,68 @@ elif [[ -e "$live_bin" ]]; then
   echo "Refusing to replace non-symlink $live_bin" >&2
   exit 1
 fi
+
+# Only local, one-shot approval for this exact upload permits downtime and DDL. SSH accepts SHA only.
+window="$BASE_DIR/.host-migration-window"
+pending="$BASE_DIR/.host-migration-pending"
+if [[ -e "$pending" || -L "$pending" ]]; then
+  echo "Migration recovery pending. Follow docs/host-rollback.md before another deploy." >&2
+  exit 1
+fi
+if [[ ! -f "$SERVER_ENV" || ! -f "$HOST_ENV" ]]; then
+  echo "Missing Host environment files for migration checks" >&2
+  exit 1
+fi
+host_command() {
+  su -s /bin/bash "$SERVICE_USER" -c "set -ea; source '$SERVER_ENV'; source '$HOST_ENV'; exec '$stage/bin/pm-host' $1" 9>&-
+}
+
+if [[ -e "$window" || -L "$window" ]]; then
+  if [[ ! -f "$window" || -L "$window" || ! -O "$window" || "$(<"$window")" != "$sha" ]] \
+      || (( (8#$(stat -c '%a' "$window") & 022) != 0 )); then
+    echo "Invalid local migration window or release SHA mismatch" >&2
+    exit 1
+  fi
+
+  # Keep dumps outside the disposable upload and inaccessible to the uploader.
+  backups="$BASE_DIR/backups"
+  if [[ ! -e "$backups" ]]; then
+    mkdir -m 0700 "$backups"
+  fi
+  if [[ -L "$backups" || ! -O "$backups" || "$(stat -c '%a' "$backups")" != 700 ]]; then
+    echo "Expected a private receiver-owned backup directory" >&2
+    exit 1
+  fi
+  partial="$(mktemp "$backups/$sha-XXXXXXXX.partial")"
+  snapshot="${partial%.partial}.dump"
+  was_active=0
+  if systemctl is-active --quiet "$SERVICE_NAME"; then
+    was_active=1
+  fi
+  systemctl stop "$SERVICE_NAME"
+  resume_before_ddl=$was_active
+  # A local libpq service avoids passing the Host DSN through argv or SSH.
+  runuser -u "$SERVICE_USER" -- pg_dump --dbname=service=proofmesh-staging \
+    --format=custom --no-password --lock-wait-timeout=5s 9>&- >"$partial"
+  test -s "$partial"
+  runuser -u "$SERVICE_USER" -- pg_restore --list 9>&- <"$partial" >/dev/null
+  mv -T "$partial" "$snapshot"
+  partial=""
+  printf '%s\n' "$prev_bin" >"$snapshot.previous"
+  if [[ -f "$prev_release_backup" ]]; then
+    cp -p "$prev_release_backup" "$snapshot.release"
+  fi
+  echo "==> Verified pre-migration archive catalog: $snapshot"
+
+  # From here until all smoke checks pass, never boot an old Host against
+  # potentially committed DDL, even on an interrupted or ambiguous result.
+  mv -T "$window" "$pending"
+  migration_pending=1
+  host_command --migrate
+fi
+host_command --check-migrations
+
+# 3. Install binary and worker artifacts after validating the database.
 target_bin="${BIN_DIR}/pm-host-${short_sha}-${ts}"
 install -o root -g "$SERVICE_GROUP" -m 0755 "${stage}/bin/pm-host" "$target_bin"
 
@@ -131,9 +199,13 @@ mv -Tf "${BIN_DIR}/.pm-host.release.next" "$release_file"
 ln -sfn "$target_bin" "${BIN_DIR}/.pm-host.next"
 mv -Tf "${BIN_DIR}/.pm-host.next" "${BIN_DIR}/pm-host"
 
-# 4. Restart pm-host.service and verify loopback health, rolling back automatically on failure.
+# 4. Restart and verify loopback health. Binary rollback is safe only without DDL.
 echo "==> Restarting ${SERVICE_NAME}..."
 rollback() {
+  if (( migration_pending )); then
+    echo "Host failed after migration. Binary-only rollback is unsafe." >&2
+    exit 1
+  fi
   echo "ERROR: ${SERVICE_NAME} failed health check; rolling back to ${prev_bin:-none}" >&2
   journalctl -u "$SERVICE_NAME" -n 30 --no-pager >&2 || true
   if [ -f "$prev_release_backup" ]; then
@@ -182,6 +254,12 @@ mv -Tf "${BASE_DIR}/worker/.current.next" "${BASE_DIR}/worker/current"
 if [ -n "$prev_bin" ] && [ "$prev_bin" != "$target_bin" ] && [ -x "$prev_bin" ]; then
   ln -sfn "$prev_bin" "${BIN_DIR}/.pm-host.prev.next"
   mv -Tf "${BIN_DIR}/.pm-host.prev.next" "${BIN_DIR}/pm-host.previous"
+fi
+
+if (( migration_pending )); then
+  mv -T "$pending" "$snapshot.completed"
+  resume_before_ddl=0
+  migration_pending=0
 fi
 
 # 5. Prune old binaries and worker releases while protecting current & previous.

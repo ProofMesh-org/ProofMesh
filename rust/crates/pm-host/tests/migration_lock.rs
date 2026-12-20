@@ -1,0 +1,171 @@
+//! PostgreSQL regression coverage for bounded `pm-host --migrate` lock waits.
+
+use pm_data::{PgPoolConfig, PgPoolHandle};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+fn migration_process(
+    dsn: &str,
+    schema: &str,
+    mode: &str,
+    lock_timeout_ms: &str,
+) -> std::process::Child {
+    Command::new(env!("CARGO_BIN_EXE_pm-host"))
+        .env_clear()
+        .env("PROOFMESH_DATABASE_URL", dsn)
+        .env("PROOFMESH_RUST_PG_SCHEMA", schema)
+        .env("PROOFMESH_MIGRATION_LOCK_TIMEOUT_MS", lock_timeout_ms)
+        .arg(mode)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start migration CLI")
+}
+
+async fn wait_bounded(mut child: std::process::Child) -> std::process::Output {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        if child.try_wait().expect("poll migration CLI").is_some() {
+            return child
+                .wait_with_output()
+                .expect("collect migration CLI output");
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("migration CLI hung beyond the test's 8s safety bound");
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn migration_lock_timeout_fails_without_partial_ledger_then_retry_succeeds() {
+    let Ok(dsn) = std::env::var("PROOFMESH_DATABASE_URL") else {
+        assert_ne!(
+            std::env::var("PROOFMESH_REQUIRE_PG_TEST").as_deref(),
+            Ok("1")
+        );
+        eprintln!("Skipping migration lock test (PROOFMESH_DATABASE_URL unset)");
+        return;
+    };
+    let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
+        .await
+        .expect("connect PG16 test database");
+    let suffix: String = sqlx::query_scalar("SELECT replace(gen_random_uuid()::text, '-', '')")
+        .fetch_one(admin.pool())
+        .await
+        .expect("generate isolated schema name");
+    let schema = format!("pm_migration_lock_{suffix}");
+    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        .execute(admin.pool())
+        .await
+        .expect("create isolated migration schema");
+
+    let scoped = PgPoolHandle::connect(&PgPoolConfig::new(&dsn).with_schema(&schema))
+        .await
+        .expect("connect scoped migration-lock holder");
+    let mut lock_tx = scoped
+        .begin_read_write()
+        .await
+        .expect("begin lock transaction");
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext(current_schema()))")
+        .execute(&mut *lock_tx)
+        .await
+        .expect("hold the same schema-scoped advisory lock as the migrator");
+
+    let blocked = migration_process(&dsn, &schema, "--migrate", "100");
+    let failed = wait_bounded(blocked).await;
+    assert_eq!(failed.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        stderr.contains("lock timeout") || stderr.contains("LockNotAvailable"),
+        "{stderr}"
+    );
+
+    // The migrator takes the advisory lock before creating the migration ledger.
+    let ledger_exists: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+        .bind(format!("{schema}.schema_migrations"))
+        .fetch_one(admin.pool())
+        .await
+        .expect("check migration ledger after timed-out attempt");
+    assert!(!ledger_exists, "timed-out migration left a partial ledger");
+
+    lock_tx.rollback().await.expect("release advisory lock");
+    let empty = wait_bounded(migration_process(
+        &dsn,
+        &schema,
+        "--check-migrations",
+        "1000",
+    ))
+    .await;
+    assert!(!empty.status.success());
+    let retry = migration_process(&dsn, &schema, "--migrate", "1000");
+    let succeeded = wait_bounded(retry).await;
+    assert!(
+        succeeded.status.success(),
+        "{}",
+        String::from_utf8_lossy(&succeeded.stderr)
+    );
+    let latest: i32 = sqlx::query_scalar(&format!(
+        "SELECT max(version) FROM {schema}.schema_migrations"
+    ))
+    .fetch_one(admin.pool())
+    .await
+    .expect("read completed migration version");
+    let bundle = pm_data::load_schema_bundle().unwrap();
+    assert_eq!(latest, bundle.migrations.last().unwrap().version);
+
+    // A plain DDL conflict must also time out after the advisory lock succeeds.
+    let mut ddl = scoped.begin_read_write().await.unwrap();
+    sqlx::query("LOCK TABLE schema_migrations IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *ddl)
+        .await
+        .unwrap();
+    let blocked = wait_bounded(migration_process(&dsn, &schema, "--migrate", "100")).await;
+    assert_eq!(blocked.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("lock timeout"));
+    ddl.rollback().await.unwrap();
+
+    let check = || {
+        wait_bounded(migration_process(
+            &dsn,
+            &schema,
+            "--check-migrations",
+            "1000",
+        ))
+    };
+    assert!(check().await.status.success());
+    // A live check must never adopt a missing checksum, even though --migrate can.
+    sqlx::query("UPDATE schema_migrations SET checksum='' WHERE version=$1")
+        .bind(latest)
+        .execute(scoped.pool())
+        .await
+        .unwrap();
+    assert_eq!(check().await.status.code(), Some(2));
+    let checksum: String =
+        sqlx::query_scalar("SELECT checksum FROM schema_migrations WHERE version=$1")
+            .bind(latest)
+            .fetch_one(scoped.pool())
+            .await
+            .unwrap();
+    assert_eq!(checksum, "");
+    let repair = wait_bounded(migration_process(&dsn, &schema, "--migrate", "1000")).await;
+    assert!(repair.status.success());
+    assert!(check().await.status.success());
+    sqlx::query(
+        "INSERT INTO schema_migrations(version,name,applied_at,checksum) VALUES ($1,'future',1,'')",
+    )
+    .bind(latest + 1)
+    .execute(scoped.pool())
+    .await
+    .unwrap();
+    assert_eq!(check().await.status.code(), Some(2));
+    scoped.close().await;
+
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(admin.pool())
+        .await
+        .expect("drop isolated migration schema");
+    admin.close().await;
+}

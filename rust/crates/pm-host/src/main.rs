@@ -69,8 +69,9 @@ async fn run_async() -> Result<(), Box<dyn Error>> {
     }
     match migrate_cli::parse_args(args) {
         Ok(migrate_cli::CliCommand::Serve) => run_server().await,
-        Ok(migrate_cli::CliCommand::Migrate) => {
-            std::process::exit(migrate_cli::run_migration_from_env().await);
+        Ok(command) => {
+            let check_only = command == migrate_cli::CliCommand::CheckMigrations;
+            std::process::exit(migrate_cli::run_migration_from_env(check_only).await);
         }
         Err(error) => {
             eprintln!("{error}\n{}", migrate_cli::USAGE);
@@ -92,9 +93,9 @@ async fn replay_events(args: Vec<String>) -> Result<(), Box<dyn Error>> {
         "source-ms" => ReplayRange::SourceMs(start, end),
         _ => return Err(USAGE.into()),
     };
-    let config = migrate_cli::MigrationConfig::from_env()
+    let config = migrate_cli::MigrationConfig::pool_config(|key| std::env::var(key).ok())
         .map_err(|_| "invalid PostgreSQL replay configuration")?;
-    let pool = pm_data::PgPoolHandle::connect(&config.pool)
+    let pool = pm_data::PgPoolHandle::connect(&config)
         .await
         .map_err(|_| "replay database unavailable")?;
     let count = pm_host::archive::replay::export(&pool, range, std::path::Path::new(dir)).await?;

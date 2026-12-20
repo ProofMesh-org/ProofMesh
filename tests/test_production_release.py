@@ -546,12 +546,21 @@ def _run_staging_deploy_archive(
     *,
     worker_files: dict[str, bytes],
     systemctl_ok: bool = True,
+    migration_marker: str | None = None,
+    command_failure: str | None = None,
 ) -> tuple[Path, subprocess.CompletedProcess[bytes]]:
     base_dir = tmp_path / "proofmesh"
     bin_dir = base_dir / "bin"
     worker_dir = base_dir / "worker"
     bin_dir.mkdir(parents=True, exist_ok=True)
     (worker_dir / "releases").mkdir(parents=True, exist_ok=True)
+    if migration_marker is not None:
+        (base_dir / ".host-migration-window").write_text(migration_marker)
+        (base_dir / ".host-migration-window").chmod(0o600)
+    if command_failure == "pending":
+        (base_dir / ".host-migration-pending").write_text("incomplete")
+    event_log = base_dir / "deploy-events.log"
+    event_log.write_text("")
 
     fake_commands = tmp_path / "fake-commands"
     fake_commands.mkdir()
@@ -574,14 +583,39 @@ fi
 """,
     )
     _write_deploy_stub(fake_commands / "chown", "#!/bin/sh\nexit 0\n")
-    _write_deploy_stub(fake_commands / "su", "#!/bin/sh\nexit 0\n")
+    _write_deploy_stub(
+        fake_commands / "su",
+        "#!/bin/sh\n"
+        f"echo su:$* >> {str(event_log)!r}\n"
+        f"case \"$*\" in *--check-migrations*) [ \"{command_failure or ''}\" != check ] ;; "
+        f"*--migrate*) [ \"{command_failure or ''}\" != migrate ] ;; *) exit 0 ;; esac\n",
+    )
     _write_deploy_stub(fake_commands / "runuser", '#!/bin/sh\nshift 3\nexec "$@"\n')
     _write_deploy_stub(
         fake_commands / "systemctl",
-        f"#!/bin/sh\nexit {0 if systemctl_ok else 1}\n",
+        "#!/bin/sh\n"
+        f"echo systemctl:$* >> {str(event_log)!r}\n"
+        f"if [ \"{command_failure or ''}\" = stop ] && [ \"$1\" = stop ]; then exit 1; fi\n"
+        f"if [ \"{command_failure or ''}\" = restart ] && [ \"$1\" = restart ]; then exit 1; fi\n"
+        f"if [ \"{systemctl_ok}\" = False ] && [ \"$1\" = restart ]; then exit 1; fi\nexit 0\n",
+    )
+    _write_deploy_stub(
+        fake_commands / "pg_dump",
+        "#!/bin/sh\n"
+        f"echo pg_dump:$* >> {str(event_log)!r}\n"
+        f"[ \"{command_failure or ''}\" != dump ] || exit 1\n"
+        "printf 'isolated staging dump'\n",
+    )
+    _write_deploy_stub(
+        fake_commands / "pg_restore",
+        "#!/bin/sh\n"
+        f"echo pg_restore:$* >> {str(event_log)!r}\n"
+        f"[ \"{command_failure or ''}\" != restore-list ] || exit 1\n"
+        "cat >/dev/null\n",
     )
     _write_deploy_stub(fake_commands / "journalctl", "#!/bin/sh\nexit 0\n")
-    _write_deploy_stub(fake_commands / "curl", "#!/bin/sh\nexit 0\n")
+    _write_deploy_stub(fake_commands / "curl", f"#!/bin/sh\nexit {int(command_failure == 'health')}\n")
+    _write_deploy_stub(fake_commands / "sleep", "#!/bin/sh\nexit 0\n")
 
     server_env = tmp_path / "server.env"
     host_env = tmp_path / "host.env"
@@ -643,6 +677,81 @@ def test_staging_deploy_accepts_pm_worker_binary(tmp_path):
     release_marker = (base_dir / "bin" / "pm-host.release").read_text()
     assert "sha=abcdef123456\n" in release_marker
     assert "deployed_at=" in release_marker
+
+
+@linux
+def test_staging_migration_window_backs_up_before_ddl_and_verifies_before_restart(tmp_path):
+    payload = b"#!/bin/sh\nprintf 'pm-worker 3.0.0\\n'\n"
+    base, result = _run_staging_deploy_archive(
+        tmp_path,
+        worker_files={"pm-worker": payload, "pm-worker.sha256": f"{hashlib.sha256(payload).hexdigest()}  pm-worker\n".encode()},
+        migration_marker="abcdef123456",
+    )
+    assert result.returncode == 0, result.stderr.decode()
+    events = (base / "deploy-events.log").read_text().splitlines()
+    assert events[0] == "systemctl:is-active --quiet pm-host.service"
+    dump = next(i for i, event in enumerate(events) if event.startswith("pg_dump:"))
+    restore = next(i for i, event in enumerate(events) if event.startswith("pg_restore:--list"))
+    migrate = next(i for i, event in enumerate(events) if "--migrate" in event)
+    checks = [i for i, event in enumerate(events) if "--check-migrations" in event]
+    restart = next(i for i, event in enumerate(events) if event.startswith("systemctl:restart pm-host.service"))
+    assert len(checks) == 1
+    assert events.index("systemctl:stop pm-host.service") < dump < restore < migrate < checks[0] < restart
+    assert not (base / ".host-migration-window").exists()
+    assert not (base / ".host-migration-pending").exists()
+    backups = list((base / "backups").glob("*.dump"))
+    assert len(backups) == 1 and backups[0].read_bytes() == b"isolated staging dump"
+    assert not list((base / "backups").glob("*.partial"))
+
+
+@linux
+def test_staging_migration_window_rejects_wrong_sha_before_commands(tmp_path):
+    payload = b"#!/bin/sh\nprintf 'pm-worker 3.0.0\\n'\n"
+    base, result = _run_staging_deploy_archive(
+        tmp_path,
+        worker_files={"pm-worker": payload, "pm-worker.sha256": f"{hashlib.sha256(payload).hexdigest()}  pm-worker\n".encode()},
+        migration_marker="abcdef123456-other",
+    )
+    assert result.returncode != 0
+    events = (base / "deploy-events.log").read_text()
+    assert not events.strip()
+    assert (base / ".host-migration-window").read_text() == "abcdef123456-other"
+
+
+@linux
+def test_staging_migration_window_failures_preserve_rollback_boundary(tmp_path):
+    payload = b"#!/bin/sh\nprintf 'pm-worker 3.0.0\\n'\n"
+    worker_files = {"pm-worker": payload, "pm-worker.sha256": f"{hashlib.sha256(payload).hexdigest()}  pm-worker\n".encode()}
+    base, result = _run_staging_deploy_archive(tmp_path / "online-check", worker_files=worker_files, command_failure="check")
+    assert result.returncode != 0
+    events = (base / "deploy-events.log").read_text()
+    assert "--check-migrations" in events and "systemctl:stop" not in events and "--migrate" not in events
+    base, result = _run_staging_deploy_archive(
+        tmp_path / "pending", worker_files=worker_files, command_failure="pending"
+    )
+    assert result.returncode != 0 and "recovery pending" in result.stderr.decode()
+    assert not (base / "deploy-events.log").read_text()
+    for stage in ("stop", "dump", "restore-list"):
+        base, result = _run_staging_deploy_archive(tmp_path / stage, worker_files=worker_files,
+                                                   migration_marker="abcdef123456", command_failure=stage)
+        assert result.returncode != 0
+        events = (base / "deploy-events.log").read_text()
+        assert "--migrate" not in events and "systemctl:restart" not in events
+        assert not list((base / "backups").glob("*.partial"))
+        assert not list((base / "backups").glob("*.dump"))
+        assert (base / ".host-migration-window").exists()
+        assert ("systemctl:start pm-host.service" in events) == (stage != "stop")
+    for stage in ("migrate", "check", "restart", "health"):
+        base, result = _run_staging_deploy_archive(tmp_path / stage, worker_files=worker_files,
+                                                   migration_marker="abcdef123456", command_failure=stage)
+        assert result.returncode != 0
+        events = (base / "deploy-events.log").read_text()
+        assert "systemctl:stop" in events
+        assert events.splitlines().count("systemctl:restart pm-host.service") == int(stage in ("restart", "health"))
+        assert "systemctl:start pm-host.service" not in events
+        assert events.strip().endswith("systemctl:stop pm-host.service")
+        assert (base / ".host-migration-pending").exists()
+        assert len(list((base / "backups").glob("*.dump"))) == 1
 
 
 @linux

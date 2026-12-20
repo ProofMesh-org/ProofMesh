@@ -71,12 +71,24 @@ pub async fn ensure_migration_schema(
     admin: &PgPoolHandle,
     schema: &str,
 ) -> Result<(), MigrationError> {
+    ensure_migration_schema_with_lock_timeout(admin, schema, None).await
+}
+
+/// Bootstrap a target schema while bounding the migration advisory-lock wait.
+pub async fn ensure_migration_schema_with_lock_timeout(
+    admin: &PgPoolHandle,
+    schema: &str,
+    lock_timeout_ms: Option<u32>,
+) -> Result<(), MigrationError> {
     PgPoolConfig::default()
         .with_schema(schema)
         .validate()
         .map_err(|error| MigrationError::InvalidBundle(error.to_string()))?;
 
     let mut tx = admin.pool().begin().await.map_err(execute_error)?;
+    if let Some(timeout_ms) = lock_timeout_ms {
+        set_local_lock_timeout(&mut tx, timeout_ms).await?;
+    }
     sqlx::query("SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext($1))")
         .bind(schema)
         .execute(&mut *tx)
@@ -98,6 +110,18 @@ pub async fn ensure_migration_schema(
             .map_err(execute_error)?;
     }
     tx.commit().await.map_err(execute_error)
+}
+
+async fn set_local_lock_timeout(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    timeout_ms: u32,
+) -> Result<(), MigrationError> {
+    sqlx::query("SELECT pg_catalog.set_config('lock_timeout', $1, true)")
+        .bind(format!("{timeout_ms}ms"))
+        .execute(&mut **tx)
+        .await
+        .map_err(execute_error)?;
+    Ok(())
 }
 
 /// Python-compatible migration fingerprint: `sha256(name + "\0" + sql)`.
@@ -203,6 +227,48 @@ fn execute_error(error: sqlx::Error) -> MigrationError {
     MigrationError::Execute(error.to_string())
 }
 
+/// Check the release ledger without creating a schema, adopting checksums or running DDL.
+/// Like the production receiver, require an exact match including baseline and future rows.
+pub async fn check_schema_migrations(
+    pool: &PgPoolHandle,
+    bundle: &SchemaMigrationBundle,
+    lock_timeout_ms: u32,
+) -> Result<(), MigrationError> {
+    validate_schema_bundle(bundle)?;
+    let mut tx = pool
+        .begin_read_only()
+        .await
+        .map_err(|error| MigrationError::Connect(error.to_string()))?;
+    set_local_lock_timeout(&mut tx, lock_timeout_ms).await?;
+    sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtext(current_schema()))")
+        .execute(&mut *tx)
+        .await
+        .map_err(execute_error)?;
+    let actual: Vec<(i32, String, Option<String>)> =
+        sqlx::query_as("SELECT version, name, checksum FROM schema_migrations ORDER BY version")
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(execute_error)?;
+    let base = &bundle.baseline;
+    let expected = std::iter::once((base.version, &base.name, Some(&base.checksum))).chain(
+        bundle
+            .migrations
+            .iter()
+            .map(|m| (m.version, &m.name, Some(&m.checksum))),
+    );
+    if !actual
+        .iter()
+        .map(|(v, name, sum)| (*v, name, sum.as_ref()))
+        .eq(expected)
+    {
+        return Err(MigrationError::Drift(
+            "schema ledger does not match this release; review pending migrations before cutover"
+                .into(),
+        ));
+    }
+    tx.commit().await.map_err(execute_error)
+}
+
 /// Apply every migration this schema has not recorded yet.
 ///
 /// The caller supplies the connection pool and the bundle (normally
@@ -217,12 +283,26 @@ pub async fn apply_schema_migrations(
     bundle: &SchemaMigrationBundle,
     now: f64,
 ) -> Result<MigrationApplyReport, MigrationError> {
+    apply_schema_migrations_with_lock_timeout(pool, bundle, now, None).await
+}
+
+/// Apply migrations while bounding time spent waiting for the schema advisory lock.
+pub async fn apply_schema_migrations_with_lock_timeout(
+    pool: &PgPoolHandle,
+    bundle: &SchemaMigrationBundle,
+    now: f64,
+    lock_timeout_ms: Option<u32>,
+) -> Result<MigrationApplyReport, MigrationError> {
     validate_schema_bundle(bundle)?;
 
     let mut tx = pool
         .begin_read_write()
         .await
         .map_err(|error| MigrationError::Connect(error.to_string()))?;
+
+    if let Some(timeout_ms) = lock_timeout_ms {
+        set_local_lock_timeout(&mut tx, timeout_ms).await?;
+    }
 
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext(current_schema()))")
         .execute(&mut *tx)

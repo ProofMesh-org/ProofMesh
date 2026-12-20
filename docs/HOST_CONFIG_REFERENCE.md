@@ -45,12 +45,12 @@ PROOFMESH_CAPABILITIES  >  PROOFMESH_RUST_ROUTES  >  PROOFMESH_RUST_TAKEOVER  > 
 
 ---
 
-## 三、完整环境变量清单（共 63 项真实消费点）
+## 三、完整环境变量清单（共 64 项真实消费点）
 
 按 `rust/crates/pm-host/src`（排除测试代码）实际读取点逐键盘点：
 
 - **通用启动项（Core Startup）**：**19 项**（满足 ≤ 20 目标）
-- **运维、流量、归档、诊断与调优项**：**36 项**
+- **运维、流量、归档、诊断与调优项**：**37 项**
 - **历史兼容与迁移过渡项**：**8 项**
 
 ### 3.1 通用启动项（19 项，目标 ≤ 20）
@@ -77,12 +77,13 @@ PROOFMESH_CAPABILITIES  >  PROOFMESH_RUST_ROUTES  >  PROOFMESH_RUST_TAKEOVER  > 
 | `PROOFMESH_TOOLKIT_CATALOG` | 无 | 否 | `config.rs` | 已退役（#1019 Cutover-4C Slice 1）；保留启动告警忽略以保证滚动升级兼容，改用 `/api/v4/projects/{project}/knowledge` |
 | `PROOFMESH_IMPORT_SIGNATURE_INDEX` | 无 | 否 | `config.rs` | 已退役（#1019 Cutover-4C Slice 1）；保留启动告警忽略以保证滚动升级兼容，改用 `/api/v4/projects/{project}/knowledge` |
 
-### 3.2 运维、流量、归档、诊断与调优项（36 项）
+### 3.2 运维、流量、归档、诊断与调优项（37 项）
 
 | 环境变量 | 默认值 | 真实消费点 (`pm-host/src`) | 用途与去向 |
 | --- | --- | --- | --- |
 | `PROOFMESH_RUST_PG_MAX_CONNECTIONS` | `8`（模板 `16`） | `config.rs`, `migrate_cli.rs` | PG 连接池上限；保留（运维） |
 | `PROOFMESH_RUST_PG_STATEMENT_TIMEOUT_MS` | 无（库默认） | `config.rs`, `migrate_cli.rs` | PG 语句超时毫秒数（`0` 禁用）；保留（运维） |
+| `PROOFMESH_MIGRATION_LOCK_TIMEOUT_MS` | `5000` | `migrate_cli.rs` | 仅迁移和只读清单检查，每次等待锁的上限为 1–2147483647 毫秒，见[停服窗口](host-rollback.md) |
 | `PROOFMESH_RUST_TIMEOUT_SECS` | `30` | `config.rs` | HTTP 请求硬超时秒数；保留（运维） |
 | `PROOFMESH_RUST_PUBLIC_LIVE_CACHE_SECS` | `2` | `config.rs` | 匿名大屏快照缓存秒数（`0..=3600`）；保留（运维） |
 | `PROOFMESH_RUST_ALLOW_UNWIRED` | `false` | `config.rs` | 无数据库演示/只读启动开关（须配合静态凭据或 GitHub 登录）；保留（运维） |

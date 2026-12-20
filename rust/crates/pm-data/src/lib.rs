@@ -17,7 +17,8 @@ pub mod summary_changes;
 pub use bench::{validate_bench_schema_name, DbLoadConfig, DbLoadWorkload};
 pub use error::DataError;
 pub use migrate::{
-    apply_schema_migrations, embedded_schema_bundle, ensure_migration_schema, load_schema_bundle,
+    apply_schema_migrations, apply_schema_migrations_with_lock_timeout, embedded_schema_bundle,
+    ensure_migration_schema, ensure_migration_schema_with_lock_timeout, load_schema_bundle,
     migration_checksum, MigrationError, SCHEMA_BUNDLE_FORMAT,
 };
 pub use notify::{queue_channel_for_schema, QUEUE_NOTIFY_CHANNEL};
