@@ -61,6 +61,17 @@ pub trait ReadService: Send + Sync {
     async fn leaderboard(&self, now: f64, online_window_seconds: f64)
         -> Result<Value, DomainError>;
 
+    /// Verifier pool health summary for `GET /api/verifiers` (#1003).
+    async fn cluster_verifiers(
+        &self,
+        _auth: &AuthContext,
+        _now: f64,
+    ) -> Result<LiveResponse, DomainError> {
+        Err(DomainError::ServiceUnavailable(
+            "verifiers pool service is not wired".into(),
+        ))
+    }
+
     /// Broadcast feed for `GET /api/site-notices`.
     async fn site_notices(
         &self,
@@ -581,6 +592,17 @@ pub trait AccountControlService: Send + Sync {
     /// maintenance, so the default answers `false` (#806).
     async fn maintenance_enabled(&self) -> Result<bool, DomainError> {
         Ok(false)
+    }
+
+    /// Aggregated admin console overview for `GET /api/admin/overview` (#1003).
+    async fn admin_overview(
+        &self,
+        _auth: &AuthContext,
+        _now: f64,
+        _host_started_at: Option<f64>,
+        _online_window_seconds: f64,
+    ) -> Result<Value, DomainError> {
+        Err(account_unwired())
     }
 }
 

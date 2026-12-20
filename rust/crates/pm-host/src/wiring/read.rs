@@ -63,6 +63,18 @@ where
             .await
     }
 
+    async fn cluster_verifiers(
+        &self,
+        auth: &AuthContext,
+        now: f64,
+    ) -> Result<LiveResponse, DomainError> {
+        self.registry
+            .live
+            .cluster_verifiers(auth, now)
+            .await
+            .map(LiveResponse::from)
+    }
+
     async fn cluster_live(
         &self,
         auth: &AuthContext,

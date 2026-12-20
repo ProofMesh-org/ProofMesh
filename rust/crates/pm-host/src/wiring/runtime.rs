@@ -355,13 +355,6 @@ async fn build_with_github(
                 operator_settings.clone(),
             ));
 
-            let account = Arc::new(RegistryAccountService::new(
-                repositories.clone(),
-                config.max_active_leases_per_member.unwrap_or(4),
-                reserved_members.clone(),
-                static_identities,
-                registry,
-            ));
             // Device flow (#416 E): real GitHub client when the App
             // credentials are configured, otherwise the fail-closed 404 stub
             // (Python: `github` unset → "GitHub login is disabled").
@@ -382,7 +375,7 @@ async fn build_with_github(
                             secret,
                             origin,
                         )?
-                        .with_open_registration(config.open_registration, reserved_members);
+                        .with_open_registration(config.open_registration, reserved_members.clone());
                         web = Some(Arc::new(service));
                     }
                     Arc::new(HostDeviceFlowService::new(
@@ -392,6 +385,29 @@ async fn build_with_github(
                 }
                 _ => Arc::new(DisabledDeviceFlowService),
             };
+            // The Rust Host always wires the certificate queue next to the
+            // verifier module, so kproof submissions keep their source once a
+            // ready certificate exists (the Python knob for the same fact was
+            // `verifier.certificates` being present).
+            let gateway: Arc<dyn GoldbachGatewaySurface> = Arc::new(GoldbachGatewayService::new(
+                repositories.clone(),
+                repositories.clone(),
+                true,
+            ));
+            let account = Arc::new(RegistryAccountService::new(
+                repositories.clone(),
+                config.max_active_leases_per_member.unwrap_or(4),
+                reserved_members,
+                static_identities,
+                registry,
+                AdminOverviewDeps {
+                    summary: AdminOverviewSummary::from_config(config),
+                    runtime_settings: pm_service::RuntimeSettingsService::new(repositories.clone()),
+                    operator_settings: operator_settings.clone(),
+                    device_flow: device_flow.clone(),
+                    gateway: gateway.clone(),
+                },
+            ));
             let projects = Arc::new(pm_service::projects::ProjectService::new(
                 repositories.clone(),
                 operator_settings.clone(),
@@ -399,15 +415,6 @@ async fn build_with_github(
             ));
             let host_settings: Arc<dyn SettingsControlService> =
                 Arc::new(HostSettingsService::new(operator_settings));
-            // The Rust Host always wires the certificate queue next to the
-            // verifier module, so kproof submissions keep their source once a
-            // ready certificate exists (the Python knob for the same fact was
-            // `verifier.certificates` being present).
-            let gateway = Arc::new(GoldbachGatewayService::new(
-                repositories.clone(),
-                repositories.clone(),
-                true,
-            ));
             let planner_svc = Arc::new(
                 PlannerWriteService::new(repositories)
                     .with_planner_can_create_tasks(config.planner_can_create_tasks),

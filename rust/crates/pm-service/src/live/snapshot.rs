@@ -400,7 +400,7 @@ pub(super) fn project<R, S: SystemRepository>(
     Ok(payload)
 }
 
-fn older_version(worker: &str, host: &str) -> bool {
+pub(super) fn older_version(worker: &str, host: &str) -> bool {
     fn parts(version: &str) -> Option<[u64; 3]> {
         let mut parts = version.strip_prefix('v').unwrap_or(version).split('.');
         let mut result = [0; 3];
@@ -450,7 +450,7 @@ pub fn snapshot_etag(snapshot: &Value, public: bool) -> String {
     python_json(&json!([public, state]), &mut encoded);
     format!("W/\"{}\"", hex::encode(Sha256::digest(encoded.as_bytes())))
 }
-fn python_json(v: &Value, out: &mut String) {
+pub(super) fn python_json(v: &Value, out: &mut String) {
     match v {
         Value::Object(o) => {
             out.push('{');

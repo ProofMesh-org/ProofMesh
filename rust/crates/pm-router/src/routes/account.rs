@@ -766,3 +766,25 @@ pub async fn admin_settings(State(state): State<AppState>, request: Request) -> 
         _ => crate::route_not_taken_over(),
     }
 }
+
+/// `GET /api/admin/overview` — aggregated read-only admin console snapshot (#1003).
+pub async fn admin_overview(State(state): State<AppState>, request: Request) -> Response {
+    let now = now_seconds();
+    let auth = match authorize_admin(&state, request.headers(), now).await {
+        Ok(auth) => auth,
+        Err(err) => return err.into_response(),
+    };
+    match state
+        .account_service()
+        .admin_overview(
+            &auth,
+            now,
+            state.host_started_at(),
+            state.online_window_seconds(),
+        )
+        .await
+    {
+        Ok(payload) => json_response(&payload),
+        Err(err) => ApiError::from(err).into_response(),
+    }
+}

@@ -18,9 +18,11 @@ use serde_json::{json, Map, Value};
 
 use crate::error::ApiError;
 use crate::extract::{credentials, now_seconds, parse_pairs};
-use crate::routes::json_response;
+use crate::routes::{conditional_body, json_bytes, json_response};
 use crate::service::VerifierControlService;
+use crate::traffic::Query;
 use crate::AppState;
+use pm_service::auth::ReadRoute;
 
 #[cfg(test)]
 mod tests;
@@ -125,6 +127,33 @@ async fn read_json_object(
         return Err(ApiError::bad_request("expected worker arguments"));
     }
     Ok(map)
+}
+
+/// `GET /api/verifiers` — authenticated verifier pool health summary (#1003).
+pub async fn pool(State(state): State<AppState>, request: Request) -> Response {
+    let now = now_seconds();
+    let auth = match state
+        .service()
+        .authorize(credentials(request.headers()), ReadRoute::Verifiers, now)
+        .await
+    {
+        Ok(auth) => auth,
+        Err(error) => return ApiError::from(error).into_response(),
+    };
+    match state.service().cluster_verifiers(&auth, now).await {
+        Ok(snapshot) => state.traffic.apply(
+            request.method(),
+            &auth,
+            Query::VERIFIERS,
+            conditional_body(&snapshot.etag, request.headers(), || {
+                match snapshot.json_bytes() {
+                    Ok(bytes) => json_bytes(bytes),
+                    Err(error) => ApiError::from(error).into_response(),
+                }
+            }),
+        ),
+        Err(error) => ApiError::from(error).into_response(),
+    }
 }
 
 /// `POST /api/verifiers/heartbeat`

@@ -497,6 +497,10 @@ async fn maintenance_mode_matrix_blocks_every_group_except_admin_toggle() {
             "POST /api/verifiers/heartbeat",
             post_json("/api/verifiers/heartbeat", Some("verifier"), json!({})),
         ),
+        (
+            "GET /api/verifiers",
+            request_with_token("/api/verifiers", "member"),
+        ),
         ("POST /mcp", post_json("/mcp", Some("member"), json!({}))),
         (
             "POST /api/tasks",
@@ -517,6 +521,10 @@ async fn maintenance_mode_matrix_blocks_every_group_except_admin_toggle() {
         (
             "GET /api/admin/tokens",
             request_with_token("/api/admin/tokens", "admin"),
+        ),
+        (
+            "GET /api/admin/overview",
+            request_with_token("/api/admin/overview", "admin"),
         ),
         (
             "GET /api/admin/maintenance",
@@ -578,5 +586,118 @@ async fn retired_oauth21_routes_are_not_mounted() {
         let (status, _, body) = call(app.clone(), req).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(json(&body)["error"], "route_not_taken_over");
+    }
+}
+
+#[tokio::test]
+async fn verifiers_and_admin_overview_route_matrix_covers_switches_roles_and_etag() {
+    // 1. Toggle isolation: neither endpoint is exposed outside its RouteGroup.
+    let core_read_app = build_router(full_wired_state(&RouteGroup::CORE_READ));
+    for (uri, token) in [
+        ("/api/verifiers", "member"),
+        ("/api/admin/overview", "admin"),
+    ] {
+        let (status, _, body) = call(core_read_app.clone(), request_with_token(uri, token)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "CORE_READ must hide {uri}");
+        assert_eq!(json(&body)["error"], "route_not_taken_over");
+    }
+
+    // Enabling only Verifiers exposes GET /api/verifiers but keeps /api/admin/overview 404.
+    let verifiers_only = build_router(full_wired_state(&[RouteGroup::Verifiers]));
+    let (status, _, _) = call(
+        verifiers_only.clone(),
+        request_with_token("/api/verifiers", "member"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = call(
+        verifiers_only,
+        request_with_token("/api/admin/overview", "admin"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Enabling only AdminControl exposes GET /api/admin/overview but keeps /api/verifiers 404.
+    let admin_only = build_router(full_wired_state(&[RouteGroup::AdminControl]));
+    let (status, _, _) = call(
+        admin_only.clone(),
+        request_with_token("/api/verifiers", "member"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = call(
+        admin_only,
+        request_with_token("/api/admin/overview", "admin"),
+    )
+    .await;
+    assert_ne!(status, StatusCode::NOT_FOUND);
+
+    // 2. Role matrix on full router.
+    let app = build_router(full_wired_state(&RouteGroup::ALL));
+
+    // GET /api/verifiers: anonymous -> 401, prover-instance -> 403,
+    // authenticated member / verifier / named-planner / host-planner / admin -> 200.
+    assert_eq!(
+        call(app.clone(), request("/api/verifiers")).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (status, _, _) = call(
+        app.clone(),
+        request_with_token("/api/verifiers", "prover-instance"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    for token in ["member", "verifier", "named-planner", "planner", "admin"] {
+        let (status, headers, body) =
+            call(app.clone(), request_with_token("/api/verifiers", token)).await;
+        assert_eq!(status, StatusCode::OK, "GET /api/verifiers for {token}");
+        assert_eq!(json(&body)["verifier_mode"], "remote");
+        let etag = headers
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .expect("ETag header on GET /api/verifiers")
+            .to_owned();
+        assert_eq!(
+            headers.get(header::VARY).and_then(|v| v.to_str().ok()),
+            Some("Authorization, Cookie")
+        );
+
+        // Conditional request hits 304 Not Modified.
+        let conditional = Request::builder()
+            .method("GET")
+            .uri("/api/verifiers")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::IF_NONE_MATCH, etag)
+            .body(Body::empty())
+            .unwrap();
+        let (status_304, _, body_304) = call(app.clone(), conditional).await;
+        assert_eq!(status_304, StatusCode::NOT_MODIFIED);
+        assert!(body_304.is_empty());
+    }
+
+    // GET /api/admin/overview: anonymous -> 401; prover-instance, member, verifier,
+    // named-planner -> 403; host token ("planner") and named "admin" pass auth and
+    // reach the account service (503 when unwired).
+    assert_eq!(
+        call(app.clone(), request("/api/admin/overview")).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    for token in ["prover-instance", "member", "verifier", "named-planner"] {
+        let (status, _, _) =
+            call(app.clone(), request_with_token("/api/admin/overview", token)).await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "GET /api/admin/overview must forbid {token}"
+        );
+    }
+    for token in ["planner", "admin"] {
+        let (status, _, _) =
+            call(app.clone(), request_with_token("/api/admin/overview", token)).await;
+        assert_eq!(
+            status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "GET /api/admin/overview must authorize {token}"
+        );
     }
 }

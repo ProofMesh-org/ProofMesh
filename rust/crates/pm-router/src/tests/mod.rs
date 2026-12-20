@@ -154,6 +154,31 @@ impl ReadService for StubService {
         }))
     }
 
+    async fn cluster_verifiers(
+        &self,
+        _auth: &AuthContext,
+        _now: f64,
+    ) -> Result<LiveResponse, DomainError> {
+        Ok(LiveSnapshot {
+            etag: weak_etag(b"verifiers-fixture"),
+            payload: json!({
+                "verifier_mode": "remote",
+                "backend": "lean",
+                "jobs": {"QUEUED": 0, "CLAIMED": 0, "DONE": 1},
+                "workers": [{
+                    "worker_id": "w-fixture",
+                    "status": "ONLINE",
+                    "backend": "lean",
+                    "active_jobs": 0,
+                    "max_concurrency": 4,
+                    "jobs_completed": 1,
+                    "jobs_failed": 0,
+                }],
+            }),
+        }
+        .into())
+    }
+
     async fn site_notices(
         &self,
         _auth: &AuthContext,

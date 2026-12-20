@@ -143,6 +143,7 @@ pub fn build_router(state: AppState) -> Router {
     }
     if routes.contains(&RouteGroup::Verifiers) {
         app = app
+            .route("/api/verifiers", read_route!(routes::verifiers::pool))
             .route(
                 "/api/verifiers/heartbeat",
                 post_route!(routes::verifiers::heartbeat),
@@ -316,6 +317,10 @@ pub fn build_router(state: AppState) -> Router {
             .route(
                 "/api/admin/maintenance",
                 any(routes::account::admin_maintenance),
+            )
+            .route(
+                "/api/admin/overview",
+                read_route!(routes::account::admin_overview),
             )
             .route("/api/admin/settings", any(routes::account::admin_settings));
     }

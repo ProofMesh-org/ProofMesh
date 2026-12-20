@@ -76,6 +76,12 @@ pub trait ClusterRepository: Send + Sync {
     /// the earliest decomposing session per node, carrying the hole list and
     /// the author tier snapshot (NULL on legacy receipts).
     async fn skeleton_holes(&self, task_id: &str) -> Result<Vec<SkeletonHoleReceipt>, DataError>;
+
+    /// Bounded verifier pool projection backing `GET /api/verifiers` (#1003).
+    async fn verifier_pool_projection(&self, now: f64) -> Result<VerifierPoolRaw, DataError>;
+
+    /// Bounded broadcast/schedule/lease overview backing `GET /api/admin/overview` (#1003).
+    async fn broadcasts_overview(&self, now: f64) -> Result<BroadcastOverviewRaw, DataError>;
 }
 
 #[async_trait]
@@ -210,6 +216,70 @@ impl ClusterRepository for PgRepositories {
             list::<SkeletonHoleReceipt>(&mut tx, sqlx::query(SKELETON_HOLES).bind(task_id)).await?;
         tx.commit().await?;
         Ok(rows)
+    }
+
+    async fn verifier_pool_projection(&self, now: f64) -> Result<VerifierPoolRaw, DataError> {
+        let mut tx = self.pool.begin_read_only().await?;
+        let workers = self.live_cache.workers(&mut tx).await?;
+        let (job_counts, oldest_queued_at) = job_queue_counts(&mut tx, now).await?;
+        let capacity = super::capacity::fetch(&mut tx, now, true).await?;
+        let telemetry = super::telemetry::load(&mut tx).await?;
+        tx.commit().await?;
+        Ok(VerifierPoolRaw {
+            workers,
+            job_counts,
+            oldest_queued_at,
+            capacity,
+            telemetry,
+        })
+    }
+
+    async fn broadcasts_overview(&self, now: f64) -> Result<BroadcastOverviewRaw, DataError> {
+        let mut tx = self.pool.begin_read_only().await?;
+        let schedule = policy(&mut tx, now).await?;
+        let notice_rows = sqlx::query(BROADCAST_OVERVIEW_NOTICES)
+            .fetch_all(&mut *tx)
+            .await?;
+        let mut notices = Vec::with_capacity(notice_rows.len());
+        for row in notice_rows {
+            notices.push(BroadcastNoticeOverview {
+                id: row.try_get("id")?,
+                publisher: row.try_get("publisher")?,
+                request_key: row.try_get("request_key")?,
+                audience: row.try_get("audience")?,
+                body: row.try_get("body")?,
+                level: row.try_get("level")?,
+                public: row.try_get::<i32, _>("public")? != 0,
+                action: row.try_get("action")?,
+                task_id: row.try_get("task_id")?,
+                created_at: row.try_get("created_at")?,
+                starts_at: row.try_get("starts_at")?,
+                expires_at: row.try_get("expires_at")?,
+                deadline: row.try_get("deadline")?,
+                revoked_at: row.try_get("revoked_at")?,
+                revoked_by: row.try_get("revoked_by")?,
+                delivered: row.try_get("delivered")?,
+                acknowledged: row.try_get("acknowledged")?,
+            });
+        }
+        let lease_rows = sqlx::query(BROADCAST_OVERVIEW_LEASES)
+            .bind(now)
+            .fetch_all(&mut *tx)
+            .await?;
+        let mut leases = Vec::with_capacity(lease_rows.len());
+        for row in lease_rows {
+            leases.push(BroadcastLeaseRecord {
+                queue: row.try_get("queue")?,
+                holder: row.try_get("holder")?,
+                expires_at: row.try_get("expires_at")?,
+            });
+        }
+        tx.commit().await?;
+        Ok(BroadcastOverviewRaw {
+            schedule,
+            notices,
+            leases,
+        })
     }
 }
 
@@ -348,20 +418,70 @@ async fn usage(db: &mut PgConnection, now: f64) -> Result<LiveUsage, DataError> 
         notes_count: tokens.try_get("notes")?,
         ..Default::default()
     };
-    let queues = sqlx::query("SELECT CASE WHEN status='FAILED' THEN CASE execution_class
-          WHEN 'ENV_FAULT' THEN 'FAILED_ENV' WHEN 'RESOURCE_LIMIT' THEN 'FAILED_RESOURCE'
-          WHEN 'TRANSPORT' THEN 'FAILED_TRANSPORT' ELSE status END ELSE status END AS bucket,
-          count(*) AS count, min(created_at) FILTER (WHERE status='QUEUED' AND created_at <= $1) AS oldest
-          FROM verification_jobs GROUP BY bucket").bind(now).fetch_all(db).await?;
+    let (job_counts, oldest_queued_at) = job_queue_counts(db, now).await?;
+    result.job_counts = job_counts;
+    result.oldest_queued_at = oldest_queued_at;
+    Ok(result)
+}
+
+async fn job_queue_counts(
+    db: &mut PgConnection,
+    now: f64,
+) -> Result<(std::collections::BTreeMap<String, i64>, Option<f64>), DataError> {
+    let mut job_counts = std::collections::BTreeMap::new();
+    let mut oldest_queued_at = None;
+    let queues = sqlx::query(JOB_QUEUE_COUNTS)
+        .bind(now)
+        .fetch_all(db)
+        .await?;
     for row in queues {
         let bucket: String = row.try_get("bucket")?;
         if bucket == "QUEUED" {
-            result.oldest_queued_at = row.try_get("oldest")?;
+            oldest_queued_at = row.try_get("oldest")?;
         }
-        result.job_counts.insert(bucket, row.try_get("count")?);
+        job_counts.insert(bucket, row.try_get("count")?);
     }
-    Ok(result)
+    Ok((job_counts, oldest_queued_at))
 }
+
+const JOB_QUEUE_COUNTS: &str = "
+SELECT CASE WHEN status='FAILED' THEN CASE execution_class
+      WHEN 'ENV_FAULT' THEN 'FAILED_ENV' WHEN 'RESOURCE_LIMIT' THEN 'FAILED_RESOURCE'
+      WHEN 'TRANSPORT' THEN 'FAILED_TRANSPORT' ELSE status END ELSE status END AS bucket,
+      count(*) AS count, min(created_at) FILTER (WHERE status='QUEUED' AND created_at <= $1) AS oldest
+FROM verification_jobs GROUP BY bucket";
+
+const BROADCAST_OVERVIEW_NOTICES: &str = "
+SELECT n.id, n.publisher, n.request_key, n.audience, n.body, n.level, n.public,
+       n.action, n.task_id, n.created_at, n.starts_at, n.expires_at, n.deadline,
+       n.revoked_at, n.revoked_by,
+       count(r.member) AS delivered,
+       count(r.acknowledged_at) AS acknowledged
+FROM global_notices n
+LEFT JOIN global_receipts r ON n.id = r.notice_id
+GROUP BY n.id
+ORDER BY n.id DESC
+LIMIT 100";
+
+const BROADCAST_OVERVIEW_LEASES: &str = "
+SELECT queue, holder, expires_at FROM (
+    SELECT 'nodes'::text AS queue, coalesce(claimed_by, '') AS holder, lease_expires_at AS expires_at
+    FROM nodes WHERE status IN ('LEASED', 'CLAIMED') AND lease_expires_at > $1
+    UNION ALL
+    SELECT 'explorations'::text AS queue, coalesce(agent, '') AS holder, expires_at
+    FROM explorations WHERE status IN ('LEASED', 'CLAIMED') AND expires_at > $1
+    UNION ALL
+    SELECT 'verification_jobs'::text AS queue, coalesce(worker_id, '') AS holder, lease_expires_at AS expires_at
+    FROM verification_jobs WHERE status IN ('LEASED', 'CLAIMED') AND lease_expires_at > $1
+    UNION ALL
+    SELECT 'module_build_jobs'::text AS queue, coalesce(worker_id, '') AS holder, lease_expires_at AS expires_at
+    FROM module_build_jobs WHERE status IN ('LEASED', 'CLAIMED') AND lease_expires_at > $1
+    UNION ALL
+    SELECT 'certificate_jobs'::text AS queue, coalesce(worker_id, '') AS holder, lease_expires_at AS expires_at
+    FROM certificate_jobs WHERE status IN ('LEASED', 'CLAIMED') AND lease_expires_at > $1
+) leases
+ORDER BY expires_at ASC
+LIMIT 500";
 
 const NOTICE_FEED_DESC: &str = "
 SELECT n.id, n.publisher, n.request_key, n.audience, n.body, n.level, n.public, n.action,

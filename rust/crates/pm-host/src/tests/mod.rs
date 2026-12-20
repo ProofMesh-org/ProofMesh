@@ -7,6 +7,7 @@ mod mcp_planner_pg;
 mod settings_pg;
 mod toolkit_pg;
 mod verifier_pg;
+mod verifiers_admin_pg;
 mod worker_http;
 
 use std::collections::{BTreeMap, BTreeSet};

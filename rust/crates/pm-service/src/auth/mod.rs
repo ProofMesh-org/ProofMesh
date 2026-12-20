@@ -77,6 +77,11 @@ pub enum ReadRoute {
     /// reads it, mirroring the sync-health convention; the route never
     /// mutates state.
     TaskBreaker,
+    /// Verifier pool health summary (`GET /api/verifiers`, #1003).
+    /// Requires authentication (anonymous denied 401; prover instances denied 403);
+    /// authenticated members and verifiers are allowed (hardware fields remain
+    /// restricted to admins and the worker's owning member).
+    Verifiers,
     Metrics,
 }
 

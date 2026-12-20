@@ -61,6 +61,7 @@ impl Query {
     pub const TASK_BREAKER: Self = Self::new("task_breaker", 1);
     pub const LIVE: Self = Self::new("cluster_live", 4);
     pub const BOARD: Self = Self::new("leaderboard", 4);
+    pub const VERIFIERS: Self = Self::new("cluster_verifiers", 4);
 
     const fn new(name: &'static str, cost: u32) -> Self {
         Self { name, cost }

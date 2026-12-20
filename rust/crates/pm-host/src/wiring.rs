@@ -194,8 +194,10 @@ impl<R, S> RegistryService<R, S> {
 }
 
 mod adapters;
+mod admin;
 mod read;
 pub use adapters::*;
+pub(crate) use admin::{AdminOverviewDeps, AdminOverviewSummary};
 
 /// Fail-closed service used when the host is started without PostgreSQL.
 pub struct UnwiredReadService;
@@ -362,15 +364,17 @@ pub struct RegistryAccountService<R, S> {
     reserved_members: Vec<String>,
     static_identities: Vec<(String, Vec<String>, String)>,
     registry: Arc<ServiceRegistry<R, S>>,
+    overview: AdminOverviewDeps<R>,
 }
 
 impl<R: Clone + AccountAdminRepository, S> RegistryAccountService<R, S> {
-    pub fn new(
+    pub(crate) fn new(
         repo: R,
         lease_limit: i64,
         reserved_members: Vec<String>,
         static_identities: Vec<(String, Vec<String>, String)>,
         registry: Arc<ServiceRegistry<R, S>>,
+        overview: AdminOverviewDeps<R>,
     ) -> Self {
         Self {
             provers: ProverInstanceService::new(repo.clone(), lease_limit),
@@ -379,6 +383,7 @@ impl<R: Clone + AccountAdminRepository, S> RegistryAccountService<R, S> {
             reserved_members,
             static_identities,
             registry,
+            overview,
         }
     }
 }
@@ -440,8 +445,15 @@ mod tests;
 #[async_trait]
 impl<R, S> AccountControlService for RegistryAccountService<R, S>
 where
-    R: Clone + AccountAdminRepository + AuthRepository + ClusterRepository + Send + Sync + 'static,
-    S: Send + Sync + 'static,
+    R: Clone
+        + AccountAdminRepository
+        + AuthRepository
+        + ClusterRepository
+        + RuntimeSettingsRepository
+        + Send
+        + Sync
+        + 'static,
+    S: pm_data::SystemRepository + Send + Sync + 'static,
 {
     async fn join_github(
         &self,
@@ -667,6 +679,25 @@ where
 
     async fn maintenance_enabled(&self) -> Result<bool, DomainError> {
         self.admin.maintenance_enabled().await
+    }
+
+    async fn admin_overview(
+        &self,
+        auth: &AuthContext,
+        now: f64,
+        host_started_at: Option<f64>,
+        online_window_seconds: f64,
+    ) -> Result<Value, DomainError> {
+        require_admin_role(auth)?;
+        admin::assemble_admin_overview(
+            &self.overview,
+            &self.registry,
+            auth,
+            now,
+            host_started_at,
+            online_window_seconds,
+        )
+        .await
     }
 }
 

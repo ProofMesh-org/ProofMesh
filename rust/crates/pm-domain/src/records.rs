@@ -399,3 +399,51 @@ pub struct ClusterLiveRaw {
     pub recent_verifications: Vec<RecentVerificationRecord>,
     pub recent_completions: Vec<RecentCompletionRecord>,
 }
+
+/// Bounded projection backing `GET /api/verifiers` (#1003).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct VerifierPoolRaw {
+    pub workers: Vec<VerifierWorkerRecord>,
+    pub job_counts: std::collections::BTreeMap<String, i64>,
+    pub oldest_queued_at: Option<f64>,
+    pub capacity: crate::LiveCapacityRaw,
+    pub telemetry: crate::QueueTelemetry,
+}
+
+/// Notice row with delivery/acknowledgement counters for `GET /api/admin/overview` (#1003).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct BroadcastNoticeOverview {
+    pub id: i64,
+    pub publisher: String,
+    pub request_key: String,
+    pub audience: String,
+    pub body: String,
+    pub level: String,
+    pub public: bool,
+    pub action: String,
+    pub task_id: Option<String>,
+    pub created_at: f64,
+    pub starts_at: f64,
+    pub expires_at: Option<f64>,
+    pub deadline: Option<f64>,
+    pub revoked_at: Option<f64>,
+    pub revoked_by: Option<String>,
+    pub delivered: i64,
+    pub acknowledged: i64,
+}
+
+/// Active lease entry across proof/exploration/verifier queues for `GET /api/admin/overview`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct BroadcastLeaseRecord {
+    pub queue: String,
+    pub holder: String,
+    pub expires_at: f64,
+}
+
+/// Bounded broadcast/schedule/lease overview matching `proofmesh/broadcasts.py::overview`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct BroadcastOverviewRaw {
+    pub schedule: SchedulePolicyRecord,
+    pub notices: Vec<BroadcastNoticeOverview>,
+    pub leases: Vec<BroadcastLeaseRecord>,
+}
