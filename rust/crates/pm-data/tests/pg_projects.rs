@@ -605,7 +605,14 @@ async fn migration_0018_defaults_existing_projects_to_private_and_enforces_visib
 
     let current = load_schema_bundle().unwrap();
     let report = apply_schema_migrations(&pool, &current, 2.).await.unwrap();
-    assert_eq!(report.applied_versions, [18]);
+    let expected: Vec<i32> = current
+        .migrations
+        .iter()
+        .map(|m| m.version)
+        .filter(|&v| v > 17)
+        .collect();
+    assert!(expected.contains(&18));
+    assert_eq!(report.applied_versions, expected);
     let vis: String =
         sqlx::query_scalar("SELECT visibility FROM pm_projects WHERE project_id='legacy'")
             .fetch_one(pool.pool())
