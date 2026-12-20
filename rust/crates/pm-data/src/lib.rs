@@ -26,9 +26,7 @@ pub use migrate::{
     apply_schema_migrations, embedded_schema_bundle, ensure_migration_schema, load_schema_bundle,
     migration_checksum, MigrationError, SCHEMA_BUNDLE_FORMAT,
 };
-pub use mock::{
-    MockAccountRepo, MockNodeWriteRepo, MockPlannerRepo, MockQueueRepo, MockRepo, MockVerifierRepo,
-};
+pub use mock::{MockAccountRepo, MockNodeWriteRepo, MockQueueRepo, MockRepo, MockVerifierRepo};
 pub use notify::{queue_channel_for_schema, PgQueueNotifier, QUEUE_NOTIFY_CHANNEL};
 pub use oauth::*;
 pub use pool::{PgPoolConfig, PgPoolHandle};

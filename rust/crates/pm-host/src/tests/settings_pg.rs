@@ -2,10 +2,21 @@ use super::{build_host_router, lookup, spawn, HostConfig};
 use pm_data::{PgPoolConfig, PgPoolHandle};
 use reqwest::{Client, StatusCode};
 use serde_json::{json, Value};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 const CONTROL: &str = "planner_can_create_tasks";
 const FIXTURE_TOKEN: &str = "settings-test-admin";
+const PROVER_TOKEN: &str = "settings-test-prover";
+
+fn test_dsn() -> Option<String> {
+    let required = std::env::var("PROOFMESH_REQUIRE_PG_TEST").ok().as_deref() == Some("1");
+    match std::env::var("PROOFMESH_DATABASE_URL") {
+        Ok(dsn) if !dsn.trim().is_empty() => Some(dsn),
+        _ if required => {
+            panic!("PROOFMESH_REQUIRE_PG_TEST=1 requires PROOFMESH_DATABASE_URL to be set")
+        }
+        _ => None,
+    }
+}
 
 async fn settings(client: &Client, url: &str) -> Value {
     let response = client
@@ -23,7 +34,7 @@ async fn change(client: &Client, url: &str, key: &str, expected: i64, value: Val
         .post(url)
         .bearer_auth(FIXTURE_TOKEN)
         .header("content-type", "application/json")
-        .body(json!({"key":key, "expected":expected, "value":value}).to_string())
+        .body(json!({"key": key, "expected": expected, "value": value}).to_string())
         .send()
         .await
         .unwrap()
@@ -32,24 +43,17 @@ async fn change(client: &Client, url: &str, key: &str, expected: i64, value: Val
 
 #[tokio::test]
 async fn settings_preserve_generations_and_gateway_state_in_postgres() {
-    let Ok(dsn) = std::env::var("PROOFMESH_DATABASE_URL") else {
-        assert_ne!(
-            std::env::var("PROOFMESH_REQUIRE_PG_TEST").as_deref(),
-            Ok("1")
-        );
+    let Some(dsn) = test_dsn() else {
         return;
     };
-    let schema = format!(
-        "pm_settings_{}_{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
     let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
         .await
         .unwrap();
+    let suffix: String = sqlx::query_scalar("SELECT replace(gen_random_uuid()::text, '-', '')")
+        .fetch_one(admin.pool())
+        .await
+        .unwrap();
+    let schema = format!("pm_settings_{suffix}");
     pm_data::ensure_migration_schema(&admin, &schema)
         .await
         .unwrap();
@@ -59,7 +63,7 @@ async fn settings_preserve_generations_and_gateway_state_in_postgres() {
         ("PROOFMESH_RUST_ROUTES", "admin-control"),
         (
             "PROOFMESH_RUST_MEMBER_TOKENS",
-            "Settings:settings-test-admin:admin",
+            "Settings:settings-test-admin:admin;Ada:settings-test-prover:prover",
         ),
     ]))
     .unwrap();
@@ -96,12 +100,34 @@ async fn check_settings(config: HostConfig, fixture_config: PgPoolConfig) {
         spawn(build_host_router(&config).await.unwrap()).await
     );
     let client = Client::new();
+
+    // Anonymous and non-admin callers are rejected before any storage access.
+    assert_eq!(
+        client.get(&url).send().await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        client
+            .get(&url)
+            .bearer_auth(PROVER_TOKEN)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
     let initial = settings(&client, &url).await;
     assert!(initial.get("goldbach_outbox").is_none());
+    assert_eq!(
+        initial[CONTROL],
+        json!({"value": true, "startup": true, "overridden": false, "version": 0})
+    );
     for value in [json!(true), Value::Null] {
-        assert!(change(&client, &url, "goldbach_outbox", 7, value)
-            .await
-            .is_client_error());
+        assert_eq!(
+            change(&client, &url, "goldbach_outbox", 7, value).await,
+            StatusCode::BAD_REQUEST
+        );
     }
     let internal: (String, i64) =
         sqlx::query_as("SELECT value,version FROM runtime_settings WHERE name='goldbach_outbox'")
@@ -109,17 +135,27 @@ async fn check_settings(config: HostConfig, fixture_config: PgPoolConfig) {
             .await
             .unwrap();
     assert_eq!(internal, ("{}".into(), 7));
+
     let version = |doc: &Value| doc[CONTROL]["version"].as_i64().unwrap();
     assert_eq!(
         change(&client, &url, CONTROL, version(&initial), json!(false)).await,
         StatusCode::OK
+    );
+    assert_eq!(
+        change(&client, &url, CONTROL, version(&initial), json!(true)).await,
+        StatusCode::CONFLICT
     );
     let first = version(&settings(&client, &url).await);
     assert_eq!(
         change(&client, &url, CONTROL, first, Value::Null).await,
         StatusCode::OK
     );
-    let restored = version(&settings(&client, &url).await);
+    let restored_doc = settings(&client, &url).await;
+    assert_eq!(
+        restored_doc[CONTROL],
+        json!({"value": true, "startup": true, "overridden": false, "version": 2})
+    );
+    let restored = version(&restored_doc);
     assert!(restored > first);
     assert_eq!(
         change(&client, &url, CONTROL, restored, json!(true)).await,
@@ -133,6 +169,20 @@ async fn check_settings(config: HostConfig, fixture_config: PgPoolConfig) {
             StatusCode::CONFLICT
         );
     }
+    assert_eq!(
+        change(&client, &url, CONTROL, version(&current), json!("false")).await,
+        StatusCode::BAD_REQUEST
+    );
+    let missing_value = client
+        .post(&url)
+        .bearer_auth(FIXTURE_TOKEN)
+        .header("content-type", "application/json")
+        .body(json!({"key": CONTROL, "expected": version(&current)}).to_string())
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(missing_value, StatusCode::BAD_REQUEST);
     assert_eq!(settings(&client, &url).await, current);
     pool.close().await;
 }

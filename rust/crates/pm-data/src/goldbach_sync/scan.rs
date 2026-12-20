@@ -257,18 +257,6 @@ impl DiscoveryRepository for PgRepositories {
     }
 }
 
-#[async_trait]
-impl DiscoveryRepository for crate::MockPlannerRepo {
-    async fn imported_task_ids(&self, ids: &[&str]) -> Result<BTreeSet<String>, DataError> {
-        Ok(self.inspect(|state| {
-            ids.iter()
-                .filter(|id| state.tasks.contains_key(**id))
-                .map(|id| (*id).to_owned())
-                .collect()
-        }))
-    }
-}
-
 /// A settings version is the fencing token for exactly one catalogue read.
 /// Keep the snapshot used for first-seen timestamps at the same version.
 #[derive(Debug)]
@@ -676,7 +664,68 @@ mod tests {
         assert_eq!(items.len(), MAX_MISSING_ITEMS);
     }
 
-    async fn claim(repo: &crate::MockPlannerRepo, now: f64) -> ScanAttempt {
+    struct PgCleanup {
+        admin: PgPoolHandle,
+        pool: PgPoolHandle,
+        schema: String,
+    }
+
+    impl PgCleanup {
+        async fn finish(self) {
+            self.pool.close().await;
+            sqlx::query(&format!("DROP SCHEMA {} CASCADE", self.schema))
+                .execute(self.admin.pool())
+                .await
+                .unwrap();
+            self.admin.close().await;
+        }
+    }
+
+    fn test_dsn() -> Option<String> {
+        let required = std::env::var("PROOFMESH_REQUIRE_PG_TEST").ok().as_deref() == Some("1");
+        match std::env::var("PROOFMESH_DATABASE_URL") {
+            Ok(dsn) if !dsn.trim().is_empty() => Some(dsn),
+            _ if required => {
+                panic!("PROOFMESH_REQUIRE_PG_TEST=1 requires PROOFMESH_DATABASE_URL to be set")
+            }
+            _ => None,
+        }
+    }
+
+    async fn pg_fixture() -> Option<(PgRepositories, PgCleanup)> {
+        let dsn = test_dsn()?;
+        let admin = PgPoolHandle::connect(&crate::PgPoolConfig::new(&dsn))
+            .await
+            .unwrap();
+        let id: String = sqlx::query_scalar("SELECT replace(gen_random_uuid()::text, '-', '')")
+            .fetch_one(admin.pool())
+            .await
+            .unwrap();
+        let schema = format!("pm_sync_scan_{id}");
+        sqlx::query(&format!("CREATE SCHEMA {schema}"))
+            .execute(admin.pool())
+            .await
+            .unwrap();
+        let pool = PgPoolHandle::connect(&crate::PgPoolConfig::new(&dsn).with_schema(&schema))
+            .await
+            .unwrap();
+        crate::apply_schema_migrations(
+            &pool,
+            &crate::load_schema_bundle().unwrap(),
+            1_700_000_000.,
+        )
+        .await
+        .unwrap();
+        let repo = PgRepositories::new(pool.clone());
+        let cleanup = PgCleanup {
+            admin,
+            pool,
+            schema,
+        };
+        Some((repo, cleanup))
+    }
+
+    async fn claim(repo: &PgRepositories, now: f64) -> ScanAttempt {
         let admission = claim_goldbach_sync_scan(
             repo,
             now,
@@ -694,7 +743,9 @@ mod tests {
 
     #[tokio::test]
     async fn stale_success_cannot_erase_a_newer_429_or_replace_the_last_good_catalogue() {
-        let repo = crate::MockPlannerRepo::new();
+        let Some((repo, cleanup)) = pg_fixture().await else {
+            return;
+        };
         let good = json!({"catalogue_revision": "good", "gaps": [{"id":"L-good","proved":false}]});
         claim(&repo, 100.)
             .await
@@ -725,11 +776,14 @@ mod tests {
         assert_eq!(after.retry_after, 0.);
         assert!(after.last_error.is_none());
         assert_eq!(after.missing_items[0].first_seen_at, 100.);
+        cleanup.finish().await;
     }
 
     #[tokio::test]
     async fn a_late_429_can_only_extend_backoff_and_never_rewind_newer_success() {
-        let repo = crate::MockPlannerRepo::new();
+        let Some((repo, cleanup)) = pg_fixture().await else {
+            return;
+        };
         let old = claim(&repo, 100.).await;
         claim(&repo, 220.)
             .await
@@ -751,11 +805,14 @@ mod tests {
         assert_eq!(snapshot.next_scan_at, 280.);
         assert_eq!(snapshot.last_error.as_deref(), Some("rate_limited"));
         assert_eq!(snapshot.retry_after, 400.);
+        cleanup.finish().await;
     }
 
     #[tokio::test]
     async fn abandoned_scan_blocks_duplicates_until_its_bounded_timeout() {
-        let repo = crate::MockPlannerRepo::new();
+        let Some((repo, cleanup)) = pg_fixture().await else {
+            return;
+        };
         let replica = repo.clone();
         let _lost = claim(&repo, 100.).await;
         for now in [100., 160., 219.] {
@@ -781,6 +838,7 @@ mod tests {
             0.
         );
         let _later = claim(&repo, 280.).await;
+        cleanup.finish().await;
     }
 
     #[test]

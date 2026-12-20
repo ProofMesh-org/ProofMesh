@@ -2,28 +2,31 @@ use super::{build_host_router, lookup, spawn, HostConfig};
 use pm_data::{PgPoolConfig, PgPoolHandle};
 use reqwest::{Client, StatusCode};
 use serde_json::Value;
-use std::time::{SystemTime, UNIX_EPOCH};
+
+fn test_dsn() -> Option<String> {
+    let required = std::env::var("PROOFMESH_REQUIRE_PG_TEST").ok().as_deref() == Some("1");
+    match std::env::var("PROOFMESH_DATABASE_URL") {
+        Ok(dsn) if !dsn.trim().is_empty() => Some(dsn),
+        _ if required => {
+            panic!("PROOFMESH_REQUIRE_PG_TEST=1 requires PROOFMESH_DATABASE_URL to be set")
+        }
+        _ => None,
+    }
+}
 
 #[tokio::test]
 async fn standalone_toolkit_search_observes_frozen_postgres_scope() {
-    let Ok(dsn) = std::env::var("PROOFMESH_DATABASE_URL") else {
-        assert_ne!(
-            std::env::var("PROOFMESH_REQUIRE_PG_TEST").as_deref(),
-            Ok("1")
-        );
+    let Some(dsn) = test_dsn() else {
         return;
     };
-    let schema = format!(
-        "pm_toolkit_{}_{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
     let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
         .await
         .unwrap();
+    let suffix: String = sqlx::query_scalar("SELECT replace(gen_random_uuid()::text, '-', '')")
+        .fetch_one(admin.pool())
+        .await
+        .unwrap();
+    let schema = format!("pm_toolkit_{suffix}");
     pm_data::ensure_migration_schema(&admin, &schema)
         .await
         .unwrap();
@@ -60,7 +63,7 @@ async fn standalone_toolkit_search_observes_frozen_postgres_scope() {
     result.unwrap();
 }
 
-async fn check_scope(host: HostConfig, fixture: PgPoolConfig) {
+async fn check_scope(mut host: HostConfig, fixture: PgPoolConfig) {
     let pool = PgPoolHandle::connect(&fixture).await.unwrap();
     pm_data::apply_schema_migrations(
         &pool,
@@ -78,6 +81,22 @@ async fn check_scope(host: HostConfig, fixture: PgPoolConfig) {
         spawn(build_host_router(&host).await.unwrap()).await
     );
     let client = Client::new();
+
+    let unscoped = client
+        .get(&url)
+        .query(&[("query", "sieve")])
+        .bearer_auth("toolkit-test")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unscoped.status(), StatusCode::OK);
+    let unscoped_body: Value = serde_json::from_str(&unscoped.text().await.unwrap()).unwrap();
+    let kit = &unscoped_body["entries"][0];
+    assert_eq!(kit["id"], "sieve-kit");
+    assert_eq!(kit["importable_in_task"], false);
+    assert_eq!(kit["verifier_ready_observed"], false);
+    assert_eq!(kit["reuse_mode"], "reference_or_request_import");
+
     for (task, expected_count, sig_ready) in [
         ("allowed", 1, true),
         ("denied", 0, false),
@@ -100,6 +119,7 @@ async fn check_scope(host: HostConfig, fixture: PgPoolConfig) {
         let entries = body["entries"].as_array().unwrap();
         assert_eq!(entries.len(), expected_count);
         if let Some(kit) = entries.first() {
+            assert_eq!(kit["id"], "sieve-kit");
             assert_eq!(kit["importable_in_task"], true);
             assert_eq!(kit["signature_index_ready"], sig_ready);
             assert_eq!(kit["verifier_ready_observed"], false);
@@ -107,5 +127,64 @@ async fn check_scope(host: HostConfig, fixture: PgPoolConfig) {
             assert_eq!(kit["reuse_mode"], "reference_or_request_import");
         }
     }
+
+    let absent = client
+        .get(format!("{url}?query=sieve&task_id=absent"))
+        .bearer_auth("toolkit-test")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(absent.status(), StatusCode::NOT_FOUND);
+
+    for bad in [
+        "task_id=bad%0Aname",
+        "task_id=%20",
+        "limit=0&task_id=allowed",
+        "offset=-1&task_id=allowed",
+        "kind=unknown&task_id=allowed",
+        "only_importable=maybe",
+        "task_id=T&task_id=U",
+    ] {
+        let status = client
+            .get(format!("{url}?query=sieve&{bad}"))
+            .bearer_auth("toolkit-test")
+            .send()
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+    }
+
+    let credential_query = format!("{url}?query=pm_{}&task_id=allowed", "x".repeat(43));
+    let credential_status = client
+        .get(&credential_query)
+        .bearer_auth("toolkit-test")
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(credential_status, StatusCode::BAD_REQUEST);
+
+    host.toolkit_catalog = None;
+    let unavailable = format!(
+        "{}/api/toolkit/search",
+        spawn(build_host_router(&host).await.unwrap()).await
+    );
+    let response = client
+        .get(&unavailable)
+        .query(&[
+            ("query", "sieve"),
+            ("task_id", "allowed"),
+            ("only_importable", "true"),
+        ])
+        .bearer_auth("toolkit-test")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = serde_json::from_str(&response.text().await.unwrap()).unwrap();
+    assert_eq!(body["available"], false);
+    assert_eq!(body["task_id"], "allowed");
+
     pool.close().await;
 }
