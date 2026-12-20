@@ -139,10 +139,8 @@ pub fn sanitize_origin(raw: &str) -> Option<String> {
     }
     let (scheme, authority) = if let Some(rest) = trimmed.strip_prefix("https://") {
         ("https://", rest)
-    } else if let Some(rest) = trimmed.strip_prefix("http://") {
-        ("http://", rest)
     } else {
-        return None;
+        ("http://", trimmed.strip_prefix("http://")?)
     };
     if authority.is_empty() || !authority.bytes().all(is_authority_byte) {
         return None;
