@@ -295,10 +295,7 @@ async fn prover_tool_catalog_has_native_metadata_and_role_boundaries() {
         let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
         assert_eq!(tool["inputSchema"]["type"], "object");
     }
-    let schema = &tools
-        .iter()
-        .find(|t| t["name"] == "inspect_task")
-        .unwrap()["inputSchema"];
+    let schema = &tools.iter().find(|t| t["name"] == "inspect_task").unwrap()["inputSchema"];
     assert_eq!(schema["required"], json!(["view", "task_id"]));
     assert_eq!(schema["properties"]["view"]["enum"], json!(["failures"]));
     assert_eq!(

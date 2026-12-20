@@ -499,7 +499,10 @@ async fn mcp_planner_bounds_notice_cursors_and_dispatch_tag_filters_match_handle
     );
 
     let task_ctl = &schema("manage_task")["properties"];
-    assert_eq!(task_ctl["action"]["enum"], json!(["create", "update_policy"]));
+    assert_eq!(
+        task_ctl["action"]["enum"],
+        json!(["create", "update_policy"])
+    );
     assert_eq!(task_ctl["priority"]["minimum"], 1);
     assert_eq!(task_ctl["priority"]["maximum"], 100);
     assert_eq!(task_ctl["co_planners"]["maxItems"], 32);

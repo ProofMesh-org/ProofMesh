@@ -105,9 +105,17 @@ async fn planner_tools_are_listed_and_non_planners_are_rejected() {
         (3, "manage_task", json!({"action": "create"})),
         (4, "update_node", json!({"action": "guidance"})),
         (5, "replan_node", json!({"node_id": "n1"})),
-        (6, "replan_node", json!({"action": "execute", "node_id": "n1"})),
+        (
+            6,
+            "replan_node",
+            json!({"action": "execute", "node_id": "n1"}),
+        ),
         (7, "list_work", json!({"view": "tasks"})),
-        (8, "inspect_task", json!({"view": "summary", "task_id": "t"})),
+        (
+            8,
+            "inspect_task",
+            json!({"view": "summary", "task_id": "t"}),
+        ),
     ] {
         let denied = reply(
             service

@@ -132,7 +132,10 @@ pub(super) fn definition(name: &str, session: &McpSession) -> Value {
     {
         required.push("agent_id");
     }
-    if matches!(name, "save_checkpoint" | "report_failure" | "submit_proof" | "decompose_node") {
+    if matches!(
+        name,
+        "save_checkpoint" | "report_failure" | "submit_proof" | "decompose_node"
+    ) {
         for key in ["tokens_used", "input_tokens", "output_tokens"] {
             properties[key] = json!({"type":"integer","minimum":0,"maximum":MAX_TOKEN_COUNT});
         }

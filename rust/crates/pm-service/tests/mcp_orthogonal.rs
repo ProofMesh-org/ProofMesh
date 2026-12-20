@@ -278,7 +278,10 @@ async fn call_ok(
     args: Value,
 ) -> Value {
     let reply = call_raw(svc, caller, name, args).await;
-    assert!(reply.get("error").is_none(), "unexpected rpc error: {reply}");
+    assert!(
+        reply.get("error").is_none(),
+        "unexpected rpc error: {reply}"
+    );
     assert_eq!(reply["result"]["isError"], false, "tool error: {reply}");
     let text = reply["result"]["content"][0]["text"].as_str().unwrap();
     serde_json::from_str(text).unwrap()
@@ -644,10 +647,26 @@ async fn all_15_orthogonal_tools_route_every_mode_view_scope_and_action() {
 
     // 14. update_node: guidance, routing, dispatch, force_release + bad action.
     let cases = [
-        ("guidance", "set_node_guidance", json!({"node_id": "n_direct", "guidance": "hint"})),
-        ("routing", "set_node_routing", json!({"node_id": "n_direct", "difficulty": "hard"})),
-        ("dispatch", "set_node_dispatch", json!({"node_ids": ["n_direct"], "paused": true})),
-        ("force_release", "force_release_node", json!({"node_id": "n_direct"})),
+        (
+            "guidance",
+            "set_node_guidance",
+            json!({"node_id": "n_direct", "guidance": "hint"}),
+        ),
+        (
+            "routing",
+            "set_node_routing",
+            json!({"node_id": "n_direct", "difficulty": "hard"}),
+        ),
+        (
+            "dispatch",
+            "set_node_dispatch",
+            json!({"node_ids": ["n_direct"], "paused": true}),
+        ),
+        (
+            "force_release",
+            "force_release_node",
+            json!({"node_id": "n_direct"}),
+        ),
     ];
     for (action, expected_tool, mut args) in cases {
         args["action"] = json!(action);
@@ -715,18 +734,30 @@ async fn strict_rbac_parity_blocks_every_privilege_escalation_across_roles() {
             ("manage_task", json!({})),
             ("manage_task", json!({"action": "bogus"})),
             ("manage_task", json!({"action": "create"})),
-            ("manage_task", json!({"action": "update_policy", "task_id": "t1"})),
+            (
+                "manage_task",
+                json!({"action": "update_policy", "task_id": "t1"}),
+            ),
             ("update_node", json!({})),
             ("update_node", json!({"action": "bogus"})),
-            ("update_node", json!({"action": "guidance", "node_id": "n_direct"})),
+            (
+                "update_node",
+                json!({"action": "guidance", "node_id": "n_direct"}),
+            ),
             (
                 "update_node",
                 json!({"action": "dispatch", "node_ids": ["n_direct"], "paused": true}),
             ),
             // replan_node without action or with action="execute" must return -32003.
             ("replan_node", json!({"node_id": "n_direct"})),
-            ("replan_node", json!({"action": null, "node_id": "n_direct"})),
-            ("replan_node", json!({"action": "execute", "node_id": "n_direct"})),
+            (
+                "replan_node",
+                json!({"action": null, "node_id": "n_direct"}),
+            ),
+            (
+                "replan_node",
+                json!({"action": "execute", "node_id": "n_direct"}),
+            ),
             // Planner-only views on shared read tools must return -32003.
             ("list_work", json!({"view": "tasks"})),
             ("list_work", json!({"view": "dispatch_queue"})),
@@ -736,7 +767,10 @@ async fn strict_rbac_parity_blocks_every_privilege_escalation_across_roles() {
             // Legacy planner & admin aliases must return -32003.
             ("create_task", json!({})),
             ("get_task_summary", json!({"task_id": "t1"})),
-            ("publish_global_notice", json!({"request_key": "k", "body": "b"})),
+            (
+                "publish_global_notice",
+                json!({"request_key": "k", "body": "b"}),
+            ),
             ("revoke_global_notice", json!({"notice_id": 1})),
         ];
         for (name, args) in forbidden_calls {
@@ -778,7 +812,10 @@ async fn strict_rbac_parity_blocks_every_privilege_escalation_across_roles() {
     let planner = session("lead", "planner");
     let admin = session("root", "admin");
     let admin_calls = [
-        ("publish_global_notice", json!({"request_key": "k1", "body": "notice"})),
+        (
+            "publish_global_notice",
+            json!({"request_key": "k1", "body": "notice"}),
+        ),
         ("revoke_global_notice", json!({"notice_id": 1})),
     ];
     for (name, args) in admin_calls {
@@ -819,10 +856,16 @@ async fn legacy_aliases_remain_callable_while_absent_from_tools_list() {
     let legacy_calls = [
         ("get_decomposition_guide", json!({})),
         ("get_model_tiers", json!({})),
-        ("report_presence", json!({"model_id": "gpt-6.2-astra", "harness": "codex"})),
+        (
+            "report_presence",
+            json!({"model_id": "gpt-6.2-astra", "harness": "codex"}),
+        ),
         ("list_global_notices", json!({})),
         ("acknowledge_global_notice", json!({"notice_id": 1})),
-        ("publish_global_notice", json!({"request_key": "k2", "body": "hello"})),
+        (
+            "publish_global_notice",
+            json!({"request_key": "k2", "body": "hello"}),
+        ),
         ("revoke_global_notice", json!({"notice_id": 1})),
         (
             "propose_replan",
@@ -832,13 +875,19 @@ async fn legacy_aliases_remain_callable_while_absent_from_tools_list() {
         ("post_note", json!({"task_id": "t1", "content": "hi"})),
         ("list_notes", json!({"task_id": "t1"})),
         ("get_allowed_import_signatures", json!({"task_id": "t1"})),
-        ("search_task_imports", json!({"task_id": "t1", "query": "demo"})),
+        (
+            "search_task_imports",
+            json!({"task_id": "t1", "query": "demo"}),
+        ),
         ("search_toolkit_catalog", json!({"query": "demo"})),
         ("search_verified_lemmas", json!({"query": "n_verified"})),
         ("list_failure_history", json!({"task_id": "t1"})),
         ("list_open_nodes", json!({"task_id": "t1"})),
         ("list_active_leases", json!({})),
-        ("renew_lease", json!({"node_id": node_id, "agent_id": "root:1"})),
+        (
+            "renew_lease",
+            json!({"node_id": node_id, "agent_id": "root:1"}),
+        ),
         ("get_lease_status", json!({"node_id": node_id})),
         (
             "verify_draft",
@@ -849,17 +898,26 @@ async fn legacy_aliases_remain_callable_while_absent_from_tools_list() {
         ("get_task_overview", json!({"task_id": "t1"})),
         ("get_merged_proof", json!({"task_id": "t1"})),
         ("get_dispatch_queue", json!({})),
-        ("create_task", json!({"module_name": "A.B", "frozen_statement": "True"})),
+        (
+            "create_task",
+            json!({"module_name": "A.B", "frozen_statement": "True"}),
+        ),
         ("update_task_policy", json!({"task_id": "t1"})),
         ("set_node_guidance", json!({"node_id": node_id})),
         ("set_node_routing", json!({"node_id": node_id})),
-        ("set_node_dispatch", json!({"node_ids": [node_id], "paused": false})),
+        (
+            "set_node_dispatch",
+            json!({"node_ids": [node_id], "paused": false}),
+        ),
         ("force_release_node", json!({"node_id": node_id})),
         ("get_leaderboard", json!({})),
         ("get_task_credits", json!({"task_id": "t1"})),
         ("get_cluster_verifiers", json!({})),
         ("resolve_failure_aggregate", json!({"aggregate_id": 1})),
-        ("review_replan_proposal", json!({"proposal_id": "p1", "decision": "reject"})),
+        (
+            "review_replan_proposal",
+            json!({"proposal_id": "p1", "decision": "reject"}),
+        ),
         (
             "review_count_counterexample",
             json!({
