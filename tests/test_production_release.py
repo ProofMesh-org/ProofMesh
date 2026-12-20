@@ -430,8 +430,8 @@ def _run_failed_staging_deploy(
     base_dir = tmp_path / "proofmesh"
     bin_dir = base_dir / "bin"
     worker_dir = base_dir / "worker"
-    bin_dir.mkdir(parents=True)
-    (worker_dir / "releases").mkdir(parents=True)
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    (worker_dir / "releases").mkdir(parents=True, exist_ok=True)
 
     if regular_file:
         (bin_dir / "pm-host").write_text("unmanaged")
@@ -550,8 +550,8 @@ def _run_staging_deploy_archive(
     base_dir = tmp_path / "proofmesh"
     bin_dir = base_dir / "bin"
     worker_dir = base_dir / "worker"
-    bin_dir.mkdir(parents=True)
-    (worker_dir / "releases").mkdir(parents=True)
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    (worker_dir / "releases").mkdir(parents=True, exist_ok=True)
 
     fake_commands = tmp_path / "fake-commands"
     fake_commands.mkdir()

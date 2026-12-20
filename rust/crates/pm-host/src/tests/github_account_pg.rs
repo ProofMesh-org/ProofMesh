@@ -101,7 +101,10 @@ async fn check(mut config: HostConfig, fixture: PgPoolConfig) {
     let runtime_json = expect(c.get(endpoint("/api/runtime")), 200).await;
     assert_eq!(runtime_json["commit"], build_commit);
     assert_eq!(runtime_json["deployed_at"], deployed_at);
-    assert_eq!(runtime_json["endpoints"]["web_bootstrap"], "/api/web/bootstrap");
+    assert_eq!(
+        runtime_json["endpoints"]["web_bootstrap"],
+        "/api/web/bootstrap"
+    );
     let runtime_caps = runtime_json["capabilities"].as_array().unwrap();
     assert!(runtime_caps.contains(&json!("runtime")));
     assert!(runtime_caps.contains(&json!("admin-control")));
@@ -168,7 +171,8 @@ async fn check(mut config: HostConfig, fixture: PgPoolConfig) {
         json!({"login":"octo","bound":true})
     );
     let bound_boot = expect(
-        c.get(endpoint("/api/web/bootstrap")).header("cookie", &cookie),
+        c.get(endpoint("/api/web/bootstrap"))
+            .header("cookie", &cookie),
         200,
     )
     .await;
@@ -264,7 +268,8 @@ async fn check(mut config: HostConfig, fixture: PgPoolConfig) {
         json!({"login":null,"bound":false})
     );
     let removed_boot = expect(
-        c.get(endpoint("/api/web/bootstrap")).header("cookie", &cookie),
+        c.get(endpoint("/api/web/bootstrap"))
+            .header("cookie", &cookie),
         200,
     )
     .await;

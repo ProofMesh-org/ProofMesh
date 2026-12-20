@@ -449,12 +449,8 @@ fn process_release_discovery_prefers_compiled_commit_and_ignores_stale_marker() 
         format!("sha={old_sha}\ndeployed_at=20261220T063512Z\n"),
     )
     .unwrap();
-    let (commit, deployed_at) = release::resolve_process_release_metadata(
-        Some(new_sha),
-        Some(&staged_exe),
-        None,
-        None,
-    );
+    let (commit, deployed_at) =
+        release::resolve_process_release_metadata(Some(new_sha), Some(&staged_exe), None, None);
     assert_eq!(commit.as_deref(), Some(new_sha));
     assert_eq!(deployed_at.as_deref(), Some("2026-12-20T08:27:35Z"));
 

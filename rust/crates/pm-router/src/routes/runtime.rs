@@ -46,7 +46,10 @@ pub fn runtime_payload(
     flags: &RuntimeFlags,
     routes: &BTreeSet<RouteGroup>,
 ) -> Value {
-    let commit = flags.build_commit.as_deref().and_then(sanitize_build_commit);
+    let commit = flags
+        .build_commit
+        .as_deref()
+        .and_then(sanitize_build_commit);
     let deployed_at = flags.deployed_at.as_deref().and_then(sanitize_deployed_at);
     json!({
         "service": runtime.service,
@@ -76,7 +79,10 @@ pub fn bootstrap_payload(
     github_username: Option<&str>,
     github_bound: bool,
 ) -> Value {
-    let commit = flags.build_commit.as_deref().and_then(sanitize_build_commit);
+    let commit = flags
+        .build_commit
+        .as_deref()
+        .and_then(sanitize_build_commit);
     let deployed_at = flags.deployed_at.as_deref().and_then(sanitize_deployed_at);
     let installer_origin = flags.installer_origin.as_deref().and_then(sanitize_origin);
     let project_api = if routes.contains(&RouteGroup::Projects) {

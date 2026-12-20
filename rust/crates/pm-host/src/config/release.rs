@@ -24,8 +24,8 @@ pub(crate) fn compiled_commit() -> Option<String> {
 }
 
 fn read_bounded_utf8(path: &Path) -> Result<String, String> {
-    let file = File::open(path)
-        .map_err(|error| format!("cannot open release file {path:?}: {error}"))?;
+    let file =
+        File::open(path).map_err(|error| format!("cannot open release file {path:?}: {error}"))?;
     let mut limited = file.take(MAX_RELEASE_FILE_BYTES + 1);
     let mut bytes = Vec::new();
     limited
@@ -154,7 +154,11 @@ pub(crate) fn resolve_process_release_metadata(
 
     if let Some(exe_dir) = exe.parent() {
         // 1. Staging release marker next to the installed binary: `<BIN_DIR>/pm-host.release`.
-        merge_release_file(&exe_dir.join("pm-host.release"), &mut commit, &mut deployed_at);
+        merge_release_file(
+            &exe_dir.join("pm-host.release"),
+            &mut commit,
+            &mut deployed_at,
+        );
 
         // 2. Staging versioned binary name: `pm-host-<short_sha>-<YYYYMMDDTHHMMSSZ>`.
         if commit.is_none() || deployed_at.is_none() {

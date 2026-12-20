@@ -71,7 +71,10 @@ async fn runtime_exposes_verifiable_commit_deployed_at_and_sorted_capabilities()
     let payload = json(&body);
     assert_eq!(payload["commit"], commit.to_ascii_lowercase());
     assert_eq!(payload["deployed_at"], "2026-12-20T08:27:35Z");
-    assert_eq!(payload["capabilities"], json!(["health", "runtime", "tasks"]));
+    assert_eq!(
+        payload["capabilities"],
+        json!(["health", "runtime", "tasks"])
+    );
     assert_eq!(payload["endpoints"]["web_bootstrap"], "/api/web/bootstrap");
 }
 
