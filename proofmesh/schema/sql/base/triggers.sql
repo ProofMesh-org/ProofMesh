@@ -41,26 +41,6 @@ CREATE OR REPLACE TRIGGER summary_on_failure_update
     AFTER UPDATE ON negative_cache
     FOR EACH ROW EXECUTE FUNCTION pm_trg_summary_on_failure();
 
-CREATE OR REPLACE FUNCTION pm_trg_clear_participant_budget() RETURNS TRIGGER
-LANGUAGE plpgsql AS $$
-BEGIN
-    NEW.initial_activity_deadline_at := NULL;
-    NEW.session_deadline_at := NULL;
-    NEW.max_verify_attempts := NULL;
-    NEW.token_budget := NULL;
-    NEW.verify_attempts_used := 0;
-    RETURN NEW;
-END;
-$$;
-CREATE OR REPLACE TRIGGER clear_participant_budget
-    BEFORE UPDATE OF status ON nodes
-    FOR EACH ROW
-    WHEN (NEW.status != 'LEASED'
-          AND (NEW.initial_activity_deadline_at IS NOT NULL OR NEW.session_deadline_at IS NOT NULL
-               OR NEW.max_verify_attempts IS NOT NULL
-               OR NEW.token_budget IS NOT NULL OR NEW.verify_attempts_used != 0))
-    EXECUTE FUNCTION pm_trg_clear_participant_budget();
-
 CREATE OR REPLACE FUNCTION pm_trg_release_worker_slot() RETURNS TRIGGER
 LANGUAGE plpgsql AS $$
 BEGIN

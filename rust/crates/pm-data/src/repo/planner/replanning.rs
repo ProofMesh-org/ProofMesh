@@ -166,7 +166,9 @@ pub(super) async fn replan_node(
 
     if !descendant_ids.is_empty() {
         sqlx::query(
-            "UPDATE nodes SET status='PRUNED',claimed_by=NULL,lease_expires_at=NULL
+            "UPDATE nodes SET status='PRUNED',claimed_by=NULL,lease_expires_at=NULL,
+                              initial_activity_deadline_at=NULL,session_deadline_at=NULL,
+                              max_verify_attempts=NULL,token_budget=NULL,verify_attempts_used=0
              WHERE node_id = ANY($1) AND status <> 'PRUNED'",
         )
         .bind(&descendant_ids)
@@ -176,7 +178,9 @@ pub(super) async fn replan_node(
     }
     let updated = sqlx::query(
         "UPDATE nodes SET version=version+1,replan_count=replan_count+1,status='OPEN',
-                claimed_by=NULL,lease_expires_at=NULL,glue_proof=NULL,glue_helpers='',
+                claimed_by=NULL,lease_expires_at=NULL,initial_activity_deadline_at=NULL,
+                session_deadline_at=NULL,max_verify_attempts=NULL,token_budget=NULL,
+                verify_attempts_used=0,glue_proof=NULL,glue_helpers='',
                 verified_body=NULL,verified_helpers='',draft_checkpoint=NULL,
                 first_false_family=NULL,first_false_version=NULL
          WHERE node_id=$1 AND version=$2
@@ -287,7 +291,16 @@ pub(super) async fn review_count_counterexample(
             .await
             .map_err(map_sqlx)?;
         }
-        sqlx::query("UPDATE nodes SET status='NEEDS_REPLAN',claimed_by=NULL,lease_expires_at=NULL WHERE node_id=$1").bind(node_id).execute(&mut *tx).await.map_err(map_sqlx)?;
+        sqlx::query(
+            "UPDATE nodes SET status='NEEDS_REPLAN',claimed_by=NULL,lease_expires_at=NULL,\
+             initial_activity_deadline_at=NULL,session_deadline_at=NULL,\
+             max_verify_attempts=NULL,token_budget=NULL,verify_attempts_used=0 \
+             WHERE node_id=$1",
+        )
+        .bind(node_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
     }
     if was_pending {
         evidence["disposition"] = serde_json::json!(disposition);

@@ -98,7 +98,15 @@ async fn retire(db: &mut PgConnection, id: &str, prior: &str, at: f64) -> Result
         .await?;
     sqlx::query("UPDATE contribution_sessions SET outcome='GOLDBACH_PROVED',ended_at=$2,
         active_seconds=GREATEST(0.0,last_activity_at-started_at) WHERE task_id=$1 AND outcome='ACTIVE'").bind(id).bind(at).execute(&mut *db).await?;
-    sqlx::query("UPDATE nodes SET status='OPEN',claimed_by=NULL,lease_expires_at=NULL WHERE task_id=$1 AND status='LEASED'").bind(id).execute(&mut *db).await?;
+    sqlx::query(
+        "UPDATE nodes SET status='OPEN',claimed_by=NULL,lease_expires_at=NULL,\
+         initial_activity_deadline_at=NULL,session_deadline_at=NULL,\
+         max_verify_attempts=NULL,token_budget=NULL,verify_attempts_used=0 \
+         WHERE task_id=$1 AND status='LEASED'",
+    )
+    .bind(id)
+    .execute(&mut *db)
+    .await?;
     sqlx::query("UPDATE nodes SET claimed_by=NULL,lease_expires_at=NULL WHERE task_id=$1 AND claimed_by ~ '^replan/' AND status<>'LEASED'").bind(id).execute(&mut *db).await?;
     sqlx::query(
         "UPDATE exploration_grants SET handoff_until=LEAST(handoff_until,$2) WHERE work_id IN

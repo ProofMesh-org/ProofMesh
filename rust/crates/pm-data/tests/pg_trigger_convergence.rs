@@ -1,0 +1,521 @@
+//! PostgreSQL 16 verification suite for Work Package G Slice 1 (#876):
+//! - Fresh vs upgraded `pg_trigger` inventory equivalence after migration 0019;
+//! - Preservation of append-only tamper-proof `internal_score_events` triggers
+//!   and reversal-based score rollback;
+//! - Explicit transaction participant-budget clearing across reclaim,
+//!   checkpoint release, failure release, duplicate submission replay, planner
+//!   force-release, pause/resume, overdue takeover, replan, and DB rollback.
+
+#[path = "common/test_schema.rs"]
+mod test_schema;
+
+use pm_data::{
+    apply_schema_migrations, load_schema_bundle, LeaseReclaimer, NodeWriteRepository, PgPoolConfig,
+    PgPoolHandle, PgRepositories, PlannerWriteRepository,
+};
+use pm_domain::{
+    ClaimNodeRequest, PlannerActor, ReportFailureRequest, SaveCheckpointRequest,
+    SetNodeDispatchInput,
+};
+use sqlx::Row;
+
+fn test_dsn() -> Option<String> {
+    let required = std::env::var("PROOFMESH_REQUIRE_PG_TEST").ok().as_deref() == Some("1");
+    match std::env::var("PROOFMESH_DATABASE_URL") {
+        Ok(dsn) if !dsn.trim().is_empty() => Some(dsn),
+        _ if required => {
+            panic!("PROOFMESH_REQUIRE_PG_TEST=1 requires PROOFMESH_DATABASE_URL to be set")
+        }
+        _ => None,
+    }
+}
+
+async fn query_user_triggers(pool: &PgPoolHandle) -> Vec<(String, String, String)> {
+    sqlx::query(
+        "SELECT c.relname::text AS table_name, t.tgname::text AS trigger_name, t.tgenabled::text AS enabled
+         FROM pg_trigger t
+         JOIN pg_class c ON c.oid = t.tgrelid
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = current_schema()
+           AND NOT t.tgisinternal
+         ORDER BY 1, 2",
+    )
+    .fetch_all(pool.pool())
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|row| {
+        (
+            row.get::<String, _>("table_name"),
+            row.get::<String, _>("trigger_name"),
+            row.get::<String, _>("enabled"),
+        )
+    })
+    .collect()
+}
+
+async fn budget_snapshot(
+    pool: &PgPoolHandle,
+    node_id: &str,
+) -> (
+    String,
+    Option<String>,
+    Option<f64>,
+    Option<f64>,
+    Option<f64>,
+    Option<i32>,
+    Option<i64>,
+    i32,
+) {
+    let row = sqlx::query(
+        "SELECT status, claimed_by, lease_expires_at, initial_activity_deadline_at,
+                session_deadline_at, max_verify_attempts, token_budget, verify_attempts_used
+         FROM nodes WHERE node_id = $1",
+    )
+    .bind(node_id)
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    (
+        row.get("status"),
+        row.get("claimed_by"),
+        row.get("lease_expires_at"),
+        row.get("initial_activity_deadline_at"),
+        row.get("session_deadline_at"),
+        row.get("max_verify_attempts"),
+        row.get("token_budget"),
+        row.get("verify_attempts_used"),
+    )
+}
+
+async fn seed_budgeted_lease(pool: &PgPoolHandle, node_id: &str, epoch: i32, expires_at: f64) {
+    sqlx::query(
+        "UPDATE nodes
+         SET status = 'LEASED',
+             claimed_by = 'Ada',
+             lease_epoch = $2,
+             lease_expires_at = $3,
+             initial_activity_deadline_at = 1700000500.0,
+             session_deadline_at = 1700001000.0,
+             max_verify_attempts = 5,
+             token_budget = 100000,
+             verify_attempts_used = 3
+         WHERE node_id = $1",
+    )
+    .bind(node_id)
+    .bind(epoch)
+    .bind(expires_at)
+    .execute(pool.pool())
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn fresh_and_upgraded_schemas_match_pg_trigger_inventory_and_preserve_audit_guards() {
+    let Some(dsn) = test_dsn() else {
+        return;
+    };
+    let full_bundle = load_schema_bundle().unwrap();
+    assert_eq!(full_bundle.migrations.last().unwrap().version, 19);
+
+    // 1. Fresh schema migrated directly to version 19.
+    let fresh_schema = test_schema::create_and_migrate(&dsn, "pm_trg_fresh").await;
+    let fresh_pool = PgPoolHandle::connect(&PgPoolConfig::new(&dsn).with_schema(&fresh_schema))
+        .await
+        .unwrap();
+    let fresh_triggers = query_user_triggers(&fresh_pool).await;
+
+    // 2. Pre-0019 schema (migrations 1..=18 + legacy clear_participant_budget
+    //    trigger) upgraded in-place via migration 0019.
+    let admin = PgPoolHandle::connect(&PgPoolConfig {
+        max_connections: 1,
+        ..PgPoolConfig::new(&dsn)
+    })
+    .await
+    .unwrap();
+    let upg_schema = test_schema::create(&admin, "pm_trg_upgrade").await;
+    admin.close().await;
+    let upg_pool = PgPoolHandle::connect(&PgPoolConfig::new(&dsn).with_schema(&upg_schema))
+        .await
+        .unwrap();
+
+    let mut pre19_bundle = full_bundle.clone();
+    pre19_bundle.migrations.retain(|m| m.version <= 18);
+    apply_schema_migrations(&upg_pool, &pre19_bundle, 1_700_000_000.0)
+        .await
+        .unwrap();
+    // Simulate legacy pre-0019 database that still had `clear_participant_budget`.
+    sqlx::raw_sql(
+        "CREATE OR REPLACE FUNCTION pm_trg_clear_participant_budget() RETURNS TRIGGER
+         LANGUAGE plpgsql AS $$
+         BEGIN
+             NEW.initial_activity_deadline_at := NULL;
+             NEW.session_deadline_at := NULL;
+             NEW.max_verify_attempts := NULL;
+             NEW.token_budget := NULL;
+             NEW.verify_attempts_used := 0;
+             RETURN NEW;
+         END;
+         $$;
+         CREATE OR REPLACE TRIGGER clear_participant_budget
+             BEFORE UPDATE OF status ON nodes
+             FOR EACH ROW
+             WHEN (NEW.status != 'LEASED'
+                   AND (NEW.initial_activity_deadline_at IS NOT NULL OR NEW.session_deadline_at IS NOT NULL
+                        OR NEW.max_verify_attempts IS NOT NULL
+                        OR NEW.token_budget IS NOT NULL OR NEW.verify_attempts_used != 0))
+             EXECUTE FUNCTION pm_trg_clear_participant_budget();",
+    )
+    .execute(upg_pool.pool())
+    .await
+    .unwrap();
+    let pre19_triggers = query_user_triggers(&upg_pool).await;
+    assert!(
+        pre19_triggers.iter().any(|(t, name, mode)| t == "nodes"
+            && name == "clear_participant_budget"
+            && mode == "O"),
+        "pre-0019 schema must contain clear_participant_budget"
+    );
+
+    // Upgrade to version 19.
+    apply_schema_migrations(&upg_pool, &full_bundle, 1_700_000_010.0)
+        .await
+        .unwrap();
+    let upgraded_triggers = query_user_triggers(&upg_pool).await;
+
+    // Fresh and upgraded schemas must expose the exact same 14 user triggers.
+    assert_eq!(fresh_triggers, upgraded_triggers);
+    let expected: Vec<(String, String, String)> = vec![
+        ("certificate_jobs", "release_certificate_slot", "O"),
+        ("certificate_jobs", "remove_certificate_slot", "O"),
+        (
+            "internal_score_events",
+            "internal_score_events_append_only_trigger",
+            "O",
+        ),
+        (
+            "internal_score_events",
+            "internal_score_events_no_truncate_trigger",
+            "O",
+        ),
+        ("module_build_jobs", "release_build_slot", "O"),
+        ("negative_cache", "summary_on_failure", "O"),
+        ("negative_cache", "summary_on_failure_update", "O"),
+        ("nodes", "summary_on_insert", "O"),
+        ("nodes", "summary_on_update", "O"),
+        ("runtime_settings", "capture_gateway_receipt", "D"),
+        ("verification_jobs", "capture_terminal_job", "D"),
+        ("verification_jobs", "capture_verification_event", "D"),
+        ("verification_jobs", "release_verifier_slot", "O"),
+        ("verifications", "capture_verification_result", "D"),
+    ]
+    .into_iter()
+    .map(|(a, b, c)| (a.into(), b.into(), c.into()))
+    .collect();
+    assert_eq!(fresh_triggers, expected);
+
+    // Confirm legacy function is also dropped cleanly.
+    let fn_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_proc p
+         JOIN pg_namespace n ON n.oid = p.pronamespace
+         WHERE n.nspname = current_schema()
+           AND p.proname = 'pm_trg_clear_participant_budget'",
+    )
+    .fetch_one(upg_pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(fn_count, 0);
+
+    // 3. Verify 0012 tamper-proof audit triggers remain enforced AND reversal
+    //    rollback works cleanly.
+    sqlx::query(
+        "INSERT INTO internal_score_events(
+             event_id, source, member_id, subject, points, idempotency_key, created_at
+         ) VALUES ('ev-1', 'problem_pass', 'Ada', 'task-1', 10.0, 'idem-ev-1', 1700000100.0)",
+    )
+    .execute(upg_pool.pool())
+    .await
+    .unwrap();
+
+    // UPDATE, DELETE, and TRUNCATE must all be rejected by the database.
+    assert!(
+        sqlx::query("UPDATE internal_score_events SET points = 99.0 WHERE event_id = 'ev-1'")
+            .execute(upg_pool.pool())
+            .await
+            .is_err()
+    );
+    assert!(
+        sqlx::query("DELETE FROM internal_score_events WHERE event_id = 'ev-1'")
+            .execute(upg_pool.pool())
+            .await
+            .is_err()
+    );
+    assert!(sqlx::query("TRUNCATE internal_score_events")
+        .execute(upg_pool.pool())
+        .await
+        .is_err());
+
+    // Mismatched reversal amount is rejected; exact reversal nets to 0.0;
+    // duplicate reversal is rejected by unique index.
+    assert!(sqlx::query(
+        "INSERT INTO internal_score_events(
+             event_id, source, member_id, subject, points, reversal_of, idempotency_key, created_at
+         ) VALUES ('rev-bad', 'reversal', 'Ada', 'task-1', -5.0, 'ev-1', 'idem-rev-bad', 1700000101.0)",
+    )
+    .execute(upg_pool.pool())
+    .await
+    .is_err());
+
+    sqlx::query(
+        "INSERT INTO internal_score_events(
+             event_id, source, member_id, subject, points, reversal_of, idempotency_key, created_at
+         ) VALUES ('rev-1', 'reversal', 'Ada', 'task-1', -10.0, 'ev-1', 'idem-rev-1', 1700000102.0)",
+    )
+    .execute(upg_pool.pool())
+    .await
+    .unwrap();
+
+    let net_points: f64 =
+        sqlx::query_scalar("SELECT SUM(points) FROM internal_score_events WHERE member_id = 'Ada'")
+            .fetch_one(upg_pool.pool())
+            .await
+            .unwrap();
+    assert!((net_points - 0.0).abs() < 1e-9);
+
+    assert!(sqlx::query(
+        "INSERT INTO internal_score_events(
+             event_id, source, member_id, subject, points, reversal_of, idempotency_key, created_at
+         ) VALUES ('rev-dup', 'reversal', 'Ada', 'task-1', -10.0, 'ev-1', 'idem-rev-dup', 1700000103.0)",
+    )
+    .execute(upg_pool.pool())
+    .await
+    .is_err());
+
+    fresh_pool.close().await;
+    upg_pool.close().await;
+    test_schema::drop(&dsn, &fresh_schema).await;
+    test_schema::drop(&dsn, &upg_schema).await;
+}
+
+#[tokio::test]
+async fn explicit_transactions_clear_participant_budget_without_trigger_across_all_paths() {
+    let Some(dsn) = test_dsn() else {
+        return;
+    };
+    let schema = test_schema::create_and_migrate(&dsn, "pm_trg_budget").await;
+    let pool = PgPoolHandle::connect(&PgPoolConfig::new(&dsn).with_schema(&schema))
+        .await
+        .unwrap();
+    let repo = PgRepositories::new(pool.clone());
+
+    sqlx::query(
+        "INSERT INTO tasks(task_id, module_name, frozen_statement, imports, backend, allowed_imports)
+         VALUES ('t-g1', 'Conjectures.Test.G1', 'theorem t : True', '[]', 'lean', '[\"Mathlib\"]')",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO nodes(node_id, task_id, statement, imports, status, version)
+         VALUES ('n-g1', 't-g1', 'theorem t : True', '[]', 'OPEN', 1)",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+
+    let now = 1_700_000_200.0;
+    let assert_cleared = |snap: &(
+        String,
+        Option<String>,
+        Option<f64>,
+        Option<f64>,
+        Option<f64>,
+        Option<i32>,
+        Option<i64>,
+        i32,
+    ),
+                          expected_status: &str| {
+        assert_eq!(snap.0, expected_status);
+        assert_eq!(snap.1, None);
+        assert_eq!(snap.2, None);
+        assert_eq!(snap.3, None, "initial_activity_deadline_at must be NULL");
+        assert_eq!(snap.4, None, "session_deadline_at must be NULL");
+        assert_eq!(snap.5, None, "max_verify_attempts must be NULL");
+        assert_eq!(snap.6, None, "token_budget must be NULL");
+        assert_eq!(snap.7, 0, "verify_attempts_used must be 0");
+    };
+
+    // 1. Expired lease reclaim clears all 5 budget columns explicitly.
+    seed_budgeted_lease(&pool, "n-g1", 1, now - 10.0).await;
+    let report = repo.reclaim_if_leader(now).await.unwrap();
+    assert_eq!(report.expired_nodes, 1);
+    assert_cleared(&budget_snapshot(&pool, "n-g1").await, "OPEN");
+
+    // 2. Save checkpoint with release=true clears budget AND duplicate
+    //    submission_id replays idempotently.
+    seed_budgeted_lease(&pool, "n-g1", 2, now + 600.0).await;
+    let ckpt_req = SaveCheckpointRequest {
+        node_id: "n-g1".into(),
+        agent_id: "Ada".into(),
+        member_key: "Ada".into(),
+        lease_epoch: Some(2),
+        expected_version: Some(1),
+        checkpoint_code: "-- partial proof".into(),
+        release: true,
+        input_tokens: 10,
+        output_tokens: 20,
+        total_tokens: 30,
+        submission_id: Some("sub-ckpt-g1".into()),
+        request_digest: Some("dig-ckpt-g1".into()),
+        now,
+    };
+    let ckpt_out = repo.save_checkpoint(&ckpt_req).await.unwrap();
+    assert!(ckpt_out.released && !ckpt_out.replayed);
+    assert_cleared(&budget_snapshot(&pool, "n-g1").await, "OPEN");
+    let ckpt_replay = repo.save_checkpoint(&ckpt_req).await.unwrap();
+    assert!(ckpt_replay.replayed);
+
+    // 3. Report failure with release=true clears budget AND duplicate replay works.
+    seed_budgeted_lease(&pool, "n-g1", 3, now + 600.0).await;
+    let fail_req = ReportFailureRequest {
+        node_id: "n-g1".into(),
+        agent_id: "Ada".into(),
+        member_key: "Ada".into(),
+        model_family: "test".into(),
+        lease_epoch: Some(3),
+        expected_version: Some(1),
+        failure_class: "LOCAL_STUCK".into(),
+        strategy_fingerprint: "fp-1".into(),
+        tried_approach: "simp".into(),
+        lean_error_digest: "none".into(),
+        verifiable_fact: "none".into(),
+        recommended_action: "retry".into(),
+        compiler_fact: String::new(),
+        compiler_digest: String::new(),
+        input_tokens: 0,
+        output_tokens: 0,
+        total_tokens: 0,
+        release: true,
+        submission_id: Some("sub-fail-g1".into()),
+        request_digest: Some("dig-fail-g1".into()),
+        now,
+    };
+    let fail_out = repo.report_failure(&fail_req).await.unwrap();
+    assert!(fail_out.released && !fail_out.replayed);
+    assert_cleared(&budget_snapshot(&pool, "n-g1").await, "OPEN");
+    let fail_replay = repo.report_failure(&fail_req).await.unwrap();
+    assert!(fail_replay.replayed);
+
+    // 4. Pause with force_release=true clears budget, then resume restores OPEN.
+    let admin_actor = PlannerActor {
+        role: "admin".into(),
+        member_id: Some("Ops".into()),
+    };
+    seed_budgeted_lease(&pool, "n-g1", 4, now + 600.0).await;
+    repo.set_node_dispatch(
+        &admin_actor,
+        SetNodeDispatchInput {
+            node_ids: vec!["n-g1".into()],
+            paused: true,
+            reason: "maintenance pause".into(),
+            category: "MANUAL".into(),
+            force_release: true,
+        },
+        now,
+    )
+    .await
+    .unwrap();
+    assert_cleared(&budget_snapshot(&pool, "n-g1").await, "OPEN");
+    repo.set_node_dispatch(
+        &admin_actor,
+        SetNodeDispatchInput {
+            node_ids: vec!["n-g1".into()],
+            paused: false,
+            reason: "resume".into(),
+            category: "MANUAL".into(),
+            force_release: false,
+        },
+        now + 1.0,
+    )
+    .await
+    .unwrap();
+
+    // 5. Planner force_release_node clears budget explicitly.
+    seed_budgeted_lease(&pool, "n-g1", 5, now + 600.0).await;
+    repo.force_release_node(&admin_actor, "n-g1", "manual release", now + 2.0)
+        .await
+        .unwrap();
+    assert_cleared(&budget_snapshot(&pool, "n-g1").await, "OPEN");
+
+    // 6. Overdue/force takeover (`LEASED -> LEASED`) resets stale participant
+    //    budget columns atomically while assigning the new lease epoch.
+    seed_budgeted_lease(&pool, "n-g1", 6, now + 600.0).await;
+    let taken = repo
+        .claim_node(&ClaimNodeRequest {
+            node_id: "n-g1".into(),
+            agent_id: "Ops".into(),
+            member_key: "Ops".into(),
+            model_id: "test".into(),
+            model_family: "test".into(),
+            harness: "test".into(),
+            harness_version: "1".into(),
+            lease_ttl_seconds: 1800.0,
+            initial_activity_ttl_seconds: 600.0,
+            now: now + 3.0,
+            force_takeover: true,
+            planner_override: true,
+            allowed_tiers: Vec::new(),
+            max_active_leases_per_member: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(taken.lease_epoch, 7);
+    let takeover_snap = budget_snapshot(&pool, "n-g1").await;
+    assert_eq!(takeover_snap.0, "LEASED");
+    assert_eq!(
+        takeover_snap.4, None,
+        "session_deadline_at must reset on takeover"
+    );
+    assert_eq!(
+        takeover_snap.5, None,
+        "max_verify_attempts must reset on takeover"
+    );
+    assert_eq!(takeover_snap.6, None, "token_budget must reset on takeover");
+    assert_eq!(
+        takeover_snap.7, 0,
+        "verify_attempts_used must reset on takeover"
+    );
+
+    // 7. Database transaction rollback leaves leased status & budget intact.
+    seed_budgeted_lease(&pool, "n-g1", 8, now + 600.0).await;
+    let mut tx = pool.begin_read_write().await.unwrap();
+    sqlx::query(
+        "UPDATE nodes
+         SET status = 'OPEN', claimed_by = NULL, lease_expires_at = NULL,
+             initial_activity_deadline_at = NULL, session_deadline_at = NULL,
+             max_verify_attempts = NULL, token_budget = NULL, verify_attempts_used = 0
+         WHERE node_id = 'n-g1'",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.rollback().await.unwrap();
+    let rolled_back = budget_snapshot(&pool, "n-g1").await;
+    assert_eq!(rolled_back.0, "LEASED");
+    assert_eq!(rolled_back.5, Some(5));
+    assert_eq!(rolled_back.6, Some(100_000));
+    assert_eq!(rolled_back.7, 3);
+
+    // 8. Replan clears budget explicitly.
+    repo.replan_node(
+        &admin_actor,
+        &serde_json::json!({"node_id": "n-g1"}),
+        now + 5.0,
+    )
+    .await
+    .unwrap();
+    assert_cleared(&budget_snapshot(&pool, "n-g1").await, "OPEN");
+
+    pool.close().await;
+    test_schema::drop(&dsn, &schema).await;
+}

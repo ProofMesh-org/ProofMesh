@@ -360,7 +360,9 @@ async fn release_agents_nodes_then_sessions(
              WHERE status = 'LEASED' AND claimed_by = ANY($1)
              ORDER BY node_id ASC FOR UPDATE
          )
-         UPDATE nodes SET status = 'OPEN', claimed_by = NULL, lease_expires_at = NULL
+         UPDATE nodes SET status = 'OPEN', claimed_by = NULL, lease_expires_at = NULL,
+                          initial_activity_deadline_at = NULL, session_deadline_at = NULL,
+                          max_verify_attempts = NULL, token_budget = NULL, verify_attempts_used = 0
          WHERE node_id IN (SELECT node_id FROM locked)",
     )
     .bind(agent_ids)

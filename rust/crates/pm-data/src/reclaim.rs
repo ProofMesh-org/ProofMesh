@@ -4,10 +4,10 @@
 //! `pg_try_advisory_xact_lock(hashtext(current_schema()))` — sharing the exact
 //! lock key used by Python `proofmesh/db.py` so only one leader reclaims at a time.
 //!
-//! Strictly respects canonical PostgreSQL triggers (`clear_participant_budget`,
-//! `release_verifier_slot`, `release_certificate_slot`, `release_build_slot`)
-//! and never double-decrements `verifier_workers.active_jobs` or clears budget
-//! columns manually.
+//! Respects remaining PostgreSQL triggers (`release_verifier_slot`,
+//! `release_certificate_slot`, `release_build_slot`) so `verifier_workers.active_jobs`
+//! is never double-decremented; participant budget columns are cleared explicitly
+//! inside the reopen transaction (`0019-drop-clear-participant-budget-trigger`).
 
 use crate::{notify::emit_notify, DataError, PgRepositories};
 use async_trait::async_trait;
@@ -37,8 +37,8 @@ impl LeaseReclaimer for PgRepositories {
             });
         }
 
-        // Capture expired nodes BEFORE updating because the `BEFORE UPDATE` trigger
-        // `clear_participant_budget` nulls `initial_activity_deadline_at` during UPDATE.
+        // Capture expired nodes BEFORE updating because REOPEN_EXPIRED_NODES
+        // explicitly clears `initial_activity_deadline_at` and other budget columns.
         let expired_node_rows = sqlx::query(SELECT_EXPIRED_NODES)
             .bind(now)
             .fetch_all(&mut *tx)
@@ -74,8 +74,8 @@ impl LeaseReclaimer for PgRepositories {
         let expired_nodes = if expired_node_ids.is_empty() {
             0
         } else {
-            // Do NOT clear participant budget columns manually: `clear_participant_budget`
-            // trigger clears them automatically when status transitions away from 'LEASED'.
+            // Explicitly clear participant budget columns in the same transaction
+            // (replaces the retired `clear_participant_budget` trigger, migration 0019).
             sqlx::query(REOPEN_EXPIRED_NODES)
                 .bind(expired_node_ids.as_slice())
                 .execute(&mut *tx)
@@ -188,7 +188,12 @@ const REOPEN_EXPIRED_NODES: &str = "
 UPDATE nodes
 SET status = 'OPEN',
     claimed_by = NULL,
-    lease_expires_at = NULL
+    lease_expires_at = NULL,
+    initial_activity_deadline_at = NULL,
+    session_deadline_at = NULL,
+    max_verify_attempts = NULL,
+    token_budget = NULL,
+    verify_attempts_used = 0
 WHERE node_id = ANY($1)";
 
 const EXPIRE_CONTRIBUTION_SESSION: &str = "

@@ -158,7 +158,12 @@ UPDATE nodes
 SET draft_checkpoint = COALESCE($1, draft_checkpoint),
     status = 'OPEN',
     claimed_by = NULL,
-    lease_expires_at = NULL
+    lease_expires_at = NULL,
+    initial_activity_deadline_at = NULL,
+    session_deadline_at = NULL,
+    max_verify_attempts = NULL,
+    token_budget = NULL,
+    verify_attempts_used = 0
 WHERE node_id = $2 AND lease_epoch = $3 AND version = $4";
 
 pub(super) const UPDATE_SESSION_ON_CHECKPOINT: &str = "
@@ -209,7 +214,12 @@ pub(super) const RELEASE_NODE_TO_OPEN: &str = "
 UPDATE nodes
 SET status = 'OPEN',
     claimed_by = NULL,
-    lease_expires_at = NULL
+    lease_expires_at = NULL,
+    initial_activity_deadline_at = NULL,
+    session_deadline_at = NULL,
+    max_verify_attempts = NULL,
+    token_budget = NULL,
+    verify_attempts_used = 0
 WHERE node_id = $1 AND lease_epoch = $2 AND version = $3";
 
 pub(super) const UPDATE_SESSION_ON_FAILURE: &str = "

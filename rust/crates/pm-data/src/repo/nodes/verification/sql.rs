@@ -161,6 +161,11 @@ SET status = 'VERIFIED',
     glue_helpers = '',
     claimed_by = NULL,
     lease_expires_at = NULL,
+    initial_activity_deadline_at = NULL,
+    session_deadline_at = NULL,
+    max_verify_attempts = NULL,
+    token_budget = NULL,
+    verify_attempts_used = 0,
     contributor = $4
 WHERE node_id = $5 AND lease_epoch = $6 AND version = $7";
 

@@ -160,6 +160,12 @@
       "name": "project-visibility",
       "sql": "migrations/0018-project-visibility.sql",
       "checksum": "02e6454ee905eefd29aef59ffa9849628acc8952dd89e02cfee94d078050f83a"
+    },
+    {
+      "version": 19,
+      "name": "drop-clear-participant-budget-trigger",
+      "sql": "migrations/0019-drop-clear-participant-budget-trigger.sql",
+      "checksum": "405be2cc6f94c884266a8597e224889bf1fa57e8abd689792d2e909e445da33b"
     }
   ]
 }
