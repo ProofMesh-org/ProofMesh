@@ -2,9 +2,12 @@
 //! including role pruning, role-scoped enums, and strict JSON Schema compliance.
 //! A single bad nested declaration can reject the entire client request.
 
+mod mcp_common;
+
 use std::collections::{BTreeMap, BTreeSet};
 
-use pm_data::mock::{MockNodeWriteRepo, MockProofTask};
+use mcp_common::{lazy_pg_repo, PgMcpFixture, TaskSeed};
+use pm_data::PgRepositories;
 use pm_service::{
     auth::{AuthContext, VERIFIER_ROLES},
     mcp::{
@@ -17,11 +20,11 @@ use pm_service::{
 };
 use serde_json::{json, Value};
 
-type Service = McpService<MockNodeWriteRepo>;
+type Service = McpService<PgRepositories>;
 type Catalog = BTreeMap<String, Value>;
 
 fn service() -> Service {
-    McpService::new(MockNodeWriteRepo::new(), McpConfig::default())
+    McpService::new(lazy_pg_repo(), McpConfig::default())
 }
 
 fn session(role: &str) -> McpSession {
@@ -341,17 +344,15 @@ async fn mcp_issue_748_replan_and_decompose_arrays_match_child_specs() {
 
 #[tokio::test]
 async fn mcp_client_39_required_strings_match_native_call_errors() {
-    let repo = MockNodeWriteRepo::new();
-    repo.seed(|state| {
-        state.tasks.insert(
-            "test".into(),
-            MockProofTask {
-                task_id: "test".into(),
-                ..Default::default()
-            },
-        );
-    });
-    let svc = McpService::new(repo, McpConfig::default());
+    let Some(fx) = PgMcpFixture::new().await else {
+        return;
+    };
+    fx.seed_task(TaskSeed {
+        task_id: "test".into(),
+        ..Default::default()
+    })
+    .await;
+    let svc = McpService::new(fx.repo.clone(), McpConfig::default());
     let caller = session("prover");
     let tools = listed(&svc, &caller).await;
     assert_eq!(
@@ -382,6 +383,7 @@ async fn mcp_client_39_required_strings_match_native_call_errors() {
         let ok = reply(&svc, &caller, "tools/call", params).await;
         assert_eq!(ok["result"]["isError"], false, "{action}: {ok}");
     }
+    fx.finish().await;
 }
 
 #[tokio::test]

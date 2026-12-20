@@ -8,7 +8,7 @@ use sqlx::{postgres::PgRow, Row};
 
 /// Snapshot of node lease & draft budget columns used for `session_budget` recomputation.
 #[derive(Debug, Clone)]
-pub(crate) struct NodeBudgetSnapshot {
+pub(super) struct NodeBudgetSnapshot {
     pub status: String,
     pub claimed_by: Option<String>,
     pub lease_epoch: i32,
@@ -20,7 +20,7 @@ pub(crate) struct NodeBudgetSnapshot {
 
 /// Settled terminal worker job row from `verification_jobs`.
 #[derive(Debug, Clone)]
-pub(crate) struct WorkerJobVerdict {
+pub(super) struct WorkerJobVerdict {
     pub status: String,
     pub execution_class: Option<String>,
     pub result_json: String,
@@ -49,7 +49,7 @@ fn json_truthy(value: Option<&Value>) -> bool {
 
 /// Whether a failed public job is parked awaiting a remote worker retry
 /// (`proofmesh/service.py::_awaiting_worker`).
-pub(crate) fn is_awaiting_worker(status: &str, result_json: Option<&str>) -> bool {
+pub(super) fn is_awaiting_worker(status: &str, result_json: Option<&str>) -> bool {
     if status != "FAILED" {
         return false;
     }
@@ -63,7 +63,7 @@ pub(crate) fn is_awaiting_worker(status: &str, result_json: Option<&str>) -> boo
 
 /// Whether a failed public job still invites another attempt for this submission
 /// (`proofmesh/service.py:3913` + `_resumable`).
-pub(crate) fn is_resumable_failed_job(
+pub(super) fn is_resumable_failed_job(
     status: &str,
     exception_type: Option<&str>,
     result_json: Option<&str>,
@@ -84,7 +84,7 @@ pub(crate) fn is_resumable_failed_job(
 
 /// Whether a legacy implicit submission row is eligible for recovery by resending
 /// the same proof on the same lease (`proofmesh/service.py:3900-3903`).
-pub(crate) fn is_implicit_recoverable(result_json: Option<&str>) -> bool {
+pub(super) fn is_implicit_recoverable(result_json: Option<&str>) -> bool {
     let Some(raw) = result_json.filter(|s| !s.is_empty()) else {
         return false;
     };
@@ -98,7 +98,7 @@ pub(crate) fn is_implicit_recoverable(result_json: Option<&str>) -> bool {
 
 /// Check caller authorization before mutating or surfacing digest conflicts on an
 /// existing `public_verification_jobs` row (`proofmesh/service.py::_authorize_verification_job`).
-pub(crate) fn is_caller_authorized_for_job(
+pub(super) fn is_caller_authorized_for_job(
     req: &EnqueueVerificationJobRequest,
     job: &PublicVerificationJobRecord,
 ) -> bool {
@@ -155,7 +155,7 @@ fn compute_session_budget(node: &NodeBudgetSnapshot, now: f64) -> Option<Value> 
 ///
 /// Returns `Some((updated_result_json, suggested_action))` when both payloads are
 /// JSON objects.
-pub(crate) fn merge_settled_worker_verdict(
+pub(super) fn merge_settled_worker_verdict(
     parked_result_json: &str,
     worker: &WorkerJobVerdict,
     agent_id: &str,

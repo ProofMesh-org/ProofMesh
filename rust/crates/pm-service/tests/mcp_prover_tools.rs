@@ -1,4 +1,7 @@
-use pm_data::MockNodeWriteRepo;
+mod mcp_common;
+
+use mcp_common::{lazy_pg_repo, NodeSeed, PgMcpFixture, TaskSeed};
+use pm_data::PgRepositories;
 use pm_service::{
     auth::{AuthContext, StaticTokenConfig},
     live::tiers::TierConfig,
@@ -24,7 +27,7 @@ fn reply(outcome: McpOutcome) -> serde_json::Value {
 }
 
 async fn model_tiers(
-    service: &McpService<MockNodeWriteRepo>,
+    service: &McpService<PgRepositories>,
     prover: &McpSession,
     args: Value,
 ) -> Result<Value, String> {
@@ -67,7 +70,7 @@ async fn model_tiers_match_http_for_global_and_member_overrides() {
         model_tiers: live.model_tier_catalog(),
         ..Default::default()
     };
-    let service = McpService::new(MockNodeWriteRepo::new(), config);
+    let service = McpService::new(lazy_pg_repo(), config);
     for (member, tier, rank) in [("grace", "S", 4), ("ada", "A", 3)] {
         let prover = session(member, "prover");
         let id = "openai/lab-model-high";
@@ -111,7 +114,9 @@ async fn model_tiers_match_http_for_global_and_member_overrides() {
 
 #[tokio::test]
 async fn model_tiers_drive_both_native_claim_paths_for_the_authenticated_member() {
-    use pm_data::mock::{MockProofNode, MockProofTask};
+    let Some(fx) = PgMcpFixture::new().await else {
+        return;
+    };
 
     let model = "gpt-6.3-astra";
     let tiers = TierConfig {
@@ -119,29 +124,22 @@ async fn model_tiers_drive_both_native_claim_paths_for_the_authenticated_member(
         member_tier_overrides: [("ada".into(), vec![(model.into(), "S".into())])].into(),
     };
     let live = LiveService::new((), (), &StaticTokenConfig::default(), tiers);
-    let repo = MockNodeWriteRepo::new();
-    repo.seed(|state| {
-        state.tasks.insert(
-            "toy".into(),
-            MockProofTask {
-                task_id: "toy".into(),
-                ..Default::default()
-            },
-        );
-        for id in ["first", "second"] {
-            state.nodes.insert(
-                id.into(),
-                MockProofNode {
-                    node_id: id.into(),
-                    task_id: "toy".into(),
-                    min_tier: Some("S".into()),
-                    ..Default::default()
-                },
-            );
-        }
-    });
+    fx.seed_task(TaskSeed {
+        task_id: "toy".into(),
+        ..Default::default()
+    })
+    .await;
+    for id in ["first", "second"] {
+        fx.seed_node(NodeSeed {
+            node_id: id.into(),
+            task_id: "toy".into(),
+            min_tier: Some("S".into()),
+            ..Default::default()
+        })
+        .await;
+    }
     let service = McpService::new(
-        repo,
+        fx.repo.clone(),
         McpConfig {
             model_tiers: live.model_tier_catalog(),
             ..Default::default()
@@ -179,41 +177,36 @@ async fn model_tiers_drive_both_native_claim_paths_for_the_authenticated_member(
     assert_eq!(payload(&first)["node_id"], "first");
     let next = call("ada", "claim_next_node", json!({"model_id":model})).await;
     assert_eq!(payload(&next)["node_id"], "second");
+    fx.finish().await;
 }
 
 #[tokio::test]
 async fn max_active_leases_per_member_enforced_for_claim_node_and_claim_next_node() {
-    use pm_data::mock::{MockProofNode, MockProofTask};
-    let repo = MockNodeWriteRepo::new();
-    repo.seed(|s| {
-        s.tasks.insert(
-            "t1".into(),
-            MockProofTask {
-                task_id: "t1".into(),
-                status: "ACTIVE".into(),
-                dispatch_enabled: true,
-                ..Default::default()
-            },
-        );
-        for (idx, id) in ["n1", "n2"].iter().enumerate() {
-            s.nodes.insert(
-                (*id).into(),
-                MockProofNode {
-                    task_id: "t1".into(),
-                    node_id: (*id).into(),
-                    seq: idx as i64 + 1,
-                    version: 1,
-                    status: "OPEN".into(),
-                    ..Default::default()
-                },
-            );
-        }
-    });
+    let Some(fx) = PgMcpFixture::new().await else {
+        return;
+    };
+    fx.seed_task(TaskSeed {
+        task_id: "t1".into(),
+        status: "ACTIVE".into(),
+        dispatch_enabled: true,
+        ..Default::default()
+    })
+    .await;
+    for id in ["n1", "n2"] {
+        fx.seed_node(NodeSeed {
+            task_id: "t1".into(),
+            node_id: id.into(),
+            version: 1,
+            status: "OPEN".into(),
+            ..Default::default()
+        })
+        .await;
+    }
     let config = McpConfig {
         max_active_leases_per_member: Some(1),
         ..McpConfig::default()
     };
-    let service = McpService::new(repo, config);
+    let service = McpService::new(fx.repo.clone(), config);
     let call = |slot: &str, name: &str, arguments: Value| {
         let mut prover = session("ada", "prover");
         prover.auth.agent_id = Some(format!("ada:{slot}"));
@@ -237,11 +230,12 @@ async fn max_active_leases_per_member_enforced_for_claim_node_and_claim_next_nod
         .as_str()
         .unwrap()
         .contains("LEASE_LIMIT_REACHED"));
+    fx.finish().await;
 }
 
 #[tokio::test]
 async fn model_tiers_keep_defaults_and_validate_explicit_model_ids() {
-    let service = McpService::new(MockNodeWriteRepo::new(), McpConfig::default());
+    let service = McpService::new(lazy_pg_repo(), McpConfig::default());
     let prover = session("ada", "prover");
     let catalog = model_tiers(&service, &prover, json!({})).await.unwrap();
     assert!(catalog.get("classification").is_none());
@@ -264,7 +258,7 @@ async fn model_tiers_keep_defaults_and_validate_explicit_model_ids() {
 
 #[tokio::test]
 async fn prover_tool_catalog_has_native_metadata_and_role_boundaries() {
-    let service = McpService::new(MockNodeWriteRepo::new(), McpConfig::default());
+    let service = McpService::new(lazy_pg_repo(), McpConfig::default());
     let prover = session("ada", "prover");
     let list = reply(
         service
@@ -328,7 +322,7 @@ async fn prover_tool_catalog_has_native_metadata_and_role_boundaries() {
 
 #[tokio::test]
 async fn native_static_tools_validate_arguments_without_python_fallback() {
-    let service = McpService::new(MockNodeWriteRepo::new(), McpConfig::default());
+    let service = McpService::new(lazy_pg_repo(), McpConfig::default());
     let prover = session("ada", "prover");
     let guide = reply(
         service
@@ -360,14 +354,16 @@ async fn native_static_tools_validate_arguments_without_python_fallback() {
 
 #[cfg(test)]
 mod failure_history {
-    use super::{reply, session, McpConfig, McpService, MockNodeWriteRepo};
-    use pm_data::mock::{MockProofNode, MockProofTask};
-    use pm_domain::{
-        OverviewNegativeCacheRecord, PublicVerificationJobRecord, ReportFailureRequest,
-    };
+    use super::mcp_common::{NegativeCacheSeed, NodeSeed, OwnerSpyRepo, PgMcpFixture, TaskSeed};
+    use super::{reply, session, McpConfig, McpService};
+    use pm_data::{McpProverRepository, NodeWriteRepository};
     use serde_json::{json, Value};
 
-    async fn history(service: &McpService<MockNodeWriteRepo>, role: &str, args: Value) -> Value {
+    async fn history<R: NodeWriteRepository + McpProverRepository>(
+        service: &McpService<R>,
+        role: &str,
+        args: Value,
+    ) -> Value {
         reply(
             service
                 .dispatch(
@@ -387,75 +383,64 @@ mod failure_history {
         serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
     }
 
-    fn history_repo() -> MockNodeWriteRepo {
-        let repo = MockNodeWriteRepo::new();
-        repo.seed(|s| {
-            for task in ["t", "other"] {
-                s.tasks.insert(
-                    task.into(),
-                    MockProofTask {
-                        task_id: task.into(),
-                        ..Default::default()
-                    },
-                );
-            }
-            for (node, task, status) in [
-                ("A", "t", "OPEN"),
-                ("B", "t", "PRUNED"),
-                ("C", "other", "OPEN"),
-            ] {
-                s.nodes.insert(
-                    node.into(),
-                    MockProofNode {
-                        node_id: node.into(),
-                        task_id: task.into(),
-                        status: status.into(),
-                        version: 2,
-                        ..Default::default()
-                    },
-                );
-            }
-            for (id, node, version) in [
-                (1, "A", 1),
-                (2, "A", 2),
-                (3, "B", 1),
-                (4, "C", 2),
-                (5, "A", 2),
-            ] {
-                s.failures.push((
-                    id,
-                    ReportFailureRequest {
-                        node_id: node.into(),
-                        expected_version: Some(version),
-                        failure_class: "LOCAL_STUCK".into(),
-                        ..Default::default()
-                    },
-                ));
-                s.negative_cache_entries.push(OverviewNegativeCacheRecord {
-                    id,
-                    node_id: node.into(),
-                    version,
-                    failure_class: "LOCAL_STUCK".into(),
-                    strategy_fingerprint: "a%_b".into(),
-                    compiler_fact: "observation\u{202e}".into(),
-                    tried_approach: format!(
-                        "{} vj_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                        "😀".repeat(241)
-                    ),
-                    lean_error_digest: "vj_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
-                    count_counterexample: Some(
-                        json!({"instance":"toy", "disposition":"CONFIRMED"}).to_string(),
-                    ),
-                    ..Default::default()
-                });
-            }
-        });
-        repo
+    async fn history_fixture() -> Option<PgMcpFixture> {
+        let fx = PgMcpFixture::new().await?;
+        for task in ["t", "other"] {
+            fx.seed_task(TaskSeed {
+                task_id: task.into(),
+                ..Default::default()
+            })
+            .await;
+        }
+        for (node, task, status) in [
+            ("A", "t", "OPEN"),
+            ("B", "t", "PRUNED"),
+            ("C", "other", "OPEN"),
+        ] {
+            fx.seed_node(NodeSeed {
+                node_id: node.into(),
+                task_id: task.into(),
+                status: status.into(),
+                version: 2,
+                ..Default::default()
+            })
+            .await;
+        }
+        for (id, node, version) in [
+            (1, "A", 1),
+            (2, "A", 2),
+            (3, "B", 1),
+            (4, "C", 2),
+            (5, "A", 2),
+        ] {
+            fx.seed_negative_cache(NegativeCacheSeed {
+                id: Some(id),
+                node_id: node.into(),
+                version,
+                failure_class: "LOCAL_STUCK".into(),
+                strategy_fingerprint: "a%_b".into(),
+                compiler_fact: "observation\u{202e}".into(),
+                tried_approach: format!(
+                    "{} vj_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "😀".repeat(241)
+                ),
+                lean_error_digest: "vj_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+                count_counterexample: Some(
+                    json!({"instance":"toy", "disposition":"CONFIRMED"}).to_string(),
+                ),
+                ..Default::default()
+            })
+            .await;
+        }
+        Some(fx)
     }
 
     #[tokio::test]
     async fn failure_history_keeps_repeated_strategies_and_old_and_pruned_rows() {
-        let service = McpService::new(history_repo(), McpConfig::default());
+        let Some(fx) = history_fixture().await else {
+            return;
+        };
+        let service = McpService::new(fx.repo.clone(), McpConfig::default());
         let first = payload(history(&service, "prover", json!({"task_id":"t", "limit":2})).await);
         assert_eq!(
             first["failures"],
@@ -510,26 +495,18 @@ mod failure_history {
             assert_eq!(page["entries"], json!([]));
             assert_eq!(page["next_before_id"], Value::Null);
         }
+        fx.finish().await;
     }
 
     #[tokio::test]
     async fn failure_history_bounds_peer_data_before_annotating_visible_jobs() {
-        let repo = history_repo();
+        let Some(fx) = history_fixture().await else {
+            return;
+        };
         let visible = "vj_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-        repo.seed(|s| {
-            s.public_jobs.insert(
-                visible.into(),
-                (
-                    String::new(),
-                    PublicVerificationJobRecord {
-                        job_id: visible.into(),
-                        authenticated_member: Some("ada".into()),
-                        ..Default::default()
-                    },
-                ),
-            );
-        });
-        let service = McpService::new(repo.clone(), McpConfig::default());
+        fx.seed_public_job(visible, "A", Some("ada"), "DONE").await;
+        let spy = OwnerSpyRepo::new(fx.repo.clone());
+        let service = McpService::new(spy.clone(), McpConfig::default());
         let page = payload(history(&service, "prover", json!({"task_id":"t","limit":1})).await);
         let row = &page["entries"][0];
         let delimiter = page["untrusted_data_delimiter"].as_str().unwrap();
@@ -552,12 +529,16 @@ mod failure_history {
             row["verification_job_refs"],
             json!([{"job_id":visible, "caller_readable":true}])
         );
-        repo.seed(|s| assert_eq!(s.owner_batches, [1]));
+        assert_eq!(spy.owner_batches(), [1]);
+        fx.finish().await;
     }
 
     #[tokio::test]
     async fn failure_history_rejects_foreign_nodes_and_invalid_filters_before_reading() {
-        let service = McpService::new(history_repo(), McpConfig::default());
+        let Some(fx) = history_fixture().await else {
+            return;
+        };
+        let service = McpService::new(fx.repo.clone(), McpConfig::default());
         for role in ["verifier", "trusted_verifier", "draft_verifier", "unknown"] {
             let denied = history(&service, role, json!({"task_id":"t"})).await;
             assert_eq!(denied["error"]["code"], -32003);
@@ -611,54 +592,57 @@ mod failure_history {
             .await,
         );
         assert_eq!(empty["entries"], json!([]));
+        fx.finish().await;
     }
 
     #[tokio::test]
     async fn failure_history_default_page_hides_the_lookahead() {
-        let repo = history_repo();
-        repo.seed(|s| {
-            s.negative_cache_entries = (1..=21)
-                .map(|id| OverviewNegativeCacheRecord {
-                    id,
-                    node_id: "A".into(),
-                    version: 1,
-                    failure_class: "LOCAL_STUCK".into(),
-                    ..Default::default()
-                })
-                .collect();
-        });
-        let service = McpService::new(repo, McpConfig::default());
+        let Some(fx) = history_fixture().await else {
+            return;
+        };
+        sqlx::query("DELETE FROM negative_cache")
+            .execute(fx.pool.pool())
+            .await
+            .unwrap();
+        for id in 1..=21 {
+            fx.seed_negative_cache(NegativeCacheSeed {
+                id: Some(id),
+                node_id: "A".into(),
+                version: 1,
+                failure_class: "LOCAL_STUCK".into(),
+                ..Default::default()
+            })
+            .await;
+        }
+        let service = McpService::new(fx.repo.clone(), McpConfig::default());
         let page = payload(history(&service, "prover", json!({"task_id":"t"})).await);
         assert_eq!(page["entries"].as_array().unwrap().len(), 20);
         assert_eq!(page["next_before_id"], 2);
+        fx.finish().await;
     }
 
     #[tokio::test]
     async fn report_then_list_pins_the_source_version_and_evicts_per_node() {
-        let repo = MockNodeWriteRepo::new();
+        let Some(fx) = PgMcpFixture::new().await else {
+            return;
+        };
         let node_id = format!("N-{}", "x".repeat(126));
-        repo.seed(|s| {
-            s.tasks.insert(
-                "t".into(),
-                MockProofTask {
-                    task_id: "t".into(),
-                    ..Default::default()
-                },
-            );
-            s.nodes.insert(
-                node_id.clone(),
-                MockProofNode {
-                    task_id: "t".into(),
-                    node_id: node_id.clone(),
-                    version: 1,
-                    status: "LEASED".into(),
-                    claimed_by: Some("ada".into()),
-                    lease_expires_at: Some(100.),
-                    ..Default::default()
-                },
-            );
-        });
-        let service = McpService::new(repo.clone(), McpConfig::default());
+        fx.seed_task(TaskSeed {
+            task_id: "t".into(),
+            ..Default::default()
+        })
+        .await;
+        fx.seed_node(NodeSeed {
+            task_id: "t".into(),
+            node_id: node_id.clone(),
+            version: 1,
+            status: "LEASED".into(),
+            claimed_by: Some("ada".into()),
+            lease_expires_at: Some(100.),
+            ..Default::default()
+        })
+        .await;
+        let service = McpService::new(fx.repo.clone(), McpConfig::default());
         let reader = session("ada", "prover");
         let query = json!({"task_id":"t", "node_id":node_id, "limit":50});
         for i in 1..=33 {
@@ -683,7 +667,11 @@ mod failure_history {
                 assert_eq!(one["entries"][0]["version"], 1);
             }
             if i == 2 {
-                repo.seed(|s| s.nodes.get_mut(&node_id).unwrap().version = 2);
+                sqlx::query("UPDATE nodes SET version = 2 WHERE node_id = $1")
+                    .bind(&node_id)
+                    .execute(fx.pool.pool())
+                    .await
+                    .unwrap();
             }
         }
         let page = payload(history(&service, "prover", query).await);
@@ -693,5 +681,6 @@ mod failure_history {
         assert_eq!(page["entries"][31]["is_current_version"], false);
         assert_eq!(page["failures"][0]["count"], 31);
         assert_eq!(page["next_before_id"], Value::Null);
+        fx.finish().await;
     }
 }

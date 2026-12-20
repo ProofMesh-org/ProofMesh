@@ -1,7 +1,6 @@
 //! Data-access layer (`pm-data`) for ProofMesh Rust Host.
 //!
-//! Exposes storage-agnostic repository traits backed by PostgreSQL 16 (wired in `#314`)
-//! and in-memory mocks for zero-DB unit testing in `pm-service`.
+//! Exposes storage-agnostic repository traits backed by PostgreSQL 16 (wired in `#314`).
 
 use pm_domain::RuntimeInfo;
 
@@ -13,7 +12,6 @@ pub mod goldbach_receipt;
 pub mod goldbach_sync;
 pub(crate) mod inventory;
 pub mod migrate;
-pub mod mock;
 pub mod notify;
 pub mod oauth;
 pub mod pool;
@@ -26,7 +24,6 @@ pub use migrate::{
     apply_schema_migrations, embedded_schema_bundle, ensure_migration_schema, load_schema_bundle,
     migration_checksum, MigrationError, SCHEMA_BUNDLE_FORMAT,
 };
-pub use mock::MockNodeWriteRepo;
 pub use notify::{queue_channel_for_schema, PgQueueNotifier, QUEUE_NOTIFY_CHANNEL};
 pub use oauth::*;
 pub use pool::{PgPoolConfig, PgPoolHandle};

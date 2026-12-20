@@ -1,5 +1,7 @@
+mod mcp_common;
+
 use async_trait::async_trait;
-use pm_data::MockNodeWriteRepo;
+use mcp_common::lazy_pg_repo;
 use pm_domain::DomainError;
 use pm_service::auth::AuthContext;
 use pm_service::mcp::catalog::{is_known_tool, is_planner_tool};
@@ -70,7 +72,7 @@ fn all_planner_tools_are_known_planner_tools() {
 #[tokio::test]
 async fn planner_tools_are_listed_and_non_planners_are_rejected() {
     let config = McpConfig::default().with_planner_tools(Arc::new(RecordingBackend));
-    let service = McpService::new(MockNodeWriteRepo::new(), config);
+    let service = McpService::new(lazy_pg_repo(), config);
     let planner = McpSession::from_auth(auth("planner"));
     let listed = reply(
         service
@@ -133,7 +135,7 @@ async fn planner_tools_are_listed_and_non_planners_are_rejected() {
 #[tokio::test]
 async fn planner_tool_calls_stay_native_and_preserve_arguments() {
     let config = McpConfig::default().with_planner_tools(Arc::new(RecordingBackend));
-    let service = McpService::new(MockNodeWriteRepo::new(), config);
+    let service = McpService::new(lazy_pg_repo(), config);
     let planner = McpSession::from_auth(auth("planner"));
     for (id, tool) in PLANNER_TOOLS.into_iter().enumerate() {
         let response = reply(
@@ -177,7 +179,7 @@ impl PlannerToolsBackend for InternalFailureBackend {
 #[tokio::test]
 async fn planner_tool_internal_errors_are_sanitized_at_the_mcp_boundary() {
     let config = McpConfig::default().with_planner_tools(Arc::new(InternalFailureBackend));
-    let service = McpService::new(MockNodeWriteRepo::new(), config);
+    let service = McpService::new(lazy_pg_repo(), config);
     let planner = McpSession::from_auth(auth("planner"));
     let internal = reply(
         service

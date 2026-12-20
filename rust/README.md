@@ -14,7 +14,7 @@ pm-host  (composition root: config, pool wiring, DI, graceful shutdown)
   ├── pm-service  (domain orchestration, auth guards, state machines)
   │      │        FORBIDDEN: pm-router, axum, tower, http, sqlx
   │      ▼
-  ├── pm-data     (PostgreSQL 16 repositories, SKIP LOCKED queues, MockRepo)
+  ├── pm-data     (PostgreSQL 16 repositories, SKIP LOCKED queues)
   │      │        FORBIDDEN: pm-service, pm-router, axum, tower, http
   │      ▼
   └── pm-domain   (shared DTOs, domain models, DomainError — zero I/O)

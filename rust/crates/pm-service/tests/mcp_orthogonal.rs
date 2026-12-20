@@ -1,22 +1,25 @@
-//! End-to-end zero-database tests for the 15 canonical orthogonal MCP tools,
+//! End-to-end PostgreSQL 16 integration tests for the 15 canonical orthogonal MCP tools,
 //! strict RBAC parity across roles, and 1-release legacy alias compatibility (#876 / #975).
+
+mod mcp_common;
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use pm_data::mock::{MockNodeWriteRepo, MockProofNode, MockProofTask};
-use pm_data::{DataError, McpProverRepository, McpReadRepository, NodeWriteRepository};
+use mcp_common::{NegativeCacheSeed, NodeSeed, PgMcpFixture, TaskSeed};
+use pm_data::{
+    DataError, McpProverRepository, McpReadRepository, NodeWriteRepository, PgRepositories,
+};
 use pm_domain::{
     ClaimNextNodeRequest, ClaimNodeRequest, ClaimedNodeLease, CommitDecompositionOutcome,
     CommitDecompositionRequest, CommitVerifiedProofOutcome, CommitVerifiedProofRequest,
     DomainError, EnqueueVerificationJobRequest, FailureHistoryPage, LeaseStatusRecord,
     ListFailureHistoryQuery, ListNotesQuery, LockedNodeSnapshot, MemberLeaseItem, OpenNodeItem,
-    OverviewNegativeCacheRecord, PostNoteRequest, PublicVerificationJobRecord, RenewLeaseRequest,
-    ReportFailureOutcome, ReportFailureRequest, ReportPresenceRequest, SaveCheckpointOutcome,
-    SaveCheckpointRequest, SearchVerifiedLemmasQuery, SubmissionReceiptKey,
-    SubmissionReceiptOutcome, TaskNoteRecord, TaskOverviewBundle, TaskScopeRecord,
-    VerificationJobOwner, VerifiedLemmaRecord,
+    PostNoteRequest, PublicVerificationJobRecord, RenewLeaseRequest, ReportFailureOutcome,
+    ReportFailureRequest, ReportPresenceRequest, SaveCheckpointOutcome, SaveCheckpointRequest,
+    SearchVerifiedLemmasQuery, SubmissionReceiptKey, SubmissionReceiptOutcome, TaskNoteRecord,
+    TaskOverviewBundle, TaskScopeRecord, VerificationJobOwner, VerifiedLemmaRecord,
 };
 use pm_service::{
     auth::{AuthContext, VERIFIER_ROLES},
@@ -27,10 +30,19 @@ use pm_service::{
 };
 use serde_json::{json, Value};
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct RecordingRepo {
-    inner: MockNodeWriteRepo,
+    inner: PgRepositories,
     prover_calls: Arc<Mutex<Vec<(String, String, Value)>>>,
+}
+
+impl RecordingRepo {
+    fn new(inner: PgRepositories) -> Self {
+        Self {
+            inner,
+            prover_calls: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
 }
 
 #[async_trait]
@@ -302,55 +314,7 @@ async fn call_bad(
     assert_eq!(reply["result"]["isError"], true, "{ctx}: {reply}");
 }
 
-fn build_fixture(native_decomposition: bool) -> (RecordingRepo, McpService<RecordingRepo>) {
-    let repo = RecordingRepo::default();
-    repo.inner.seed(|s| {
-        s.tasks.insert(
-            "t1".into(),
-            MockProofTask {
-                task_id: "t1".into(),
-                module_name: "Task.Demo".into(),
-                status: "ACTIVE".into(),
-                allowed_imports: vec!["Custom.Allowed".into()],
-                dispatch_enabled: true,
-                priority: 50,
-                tags: vec!["tool-kit".into()],
-                ..Default::default()
-            },
-        );
-        for (id, seq, status) in [
-            ("n_direct", 1, "OPEN"),
-            ("n_auto", 2, "OPEN"),
-            ("n_skel", 3, "OPEN"),
-            ("n_refine", 4, "OPEN"),
-            ("n_shared", 5, "OPEN"),
-            ("n_verified", 6, "VERIFIED"),
-        ] {
-            s.nodes.insert(
-                id.into(),
-                MockProofNode {
-                    node_id: id.into(),
-                    task_id: "t1".into(),
-                    seq,
-                    version: 1,
-                    status: status.into(),
-                    statement: format!("theorem {id}_goal : True"),
-                    verified_body: (status == "VERIFIED").then(|| "by trivial".into()),
-                    ..Default::default()
-                },
-            );
-        }
-        s.negative_cache_entries.push(OverviewNegativeCacheRecord {
-            id: 1,
-            node_id: "n_direct".into(),
-            version: 1,
-            failure_class: "LOCAL_STUCK".into(),
-            strategy_fingerprint: "fp1".into(),
-            tried_approach: "simp".into(),
-            ..Default::default()
-        });
-    });
-
+fn make_service(repo: RecordingRepo, native_decomposition: bool) -> McpService<RecordingRepo> {
     let sig_index = Arc::new(
         SignatureIndex::from_json_str(
             &json!({
@@ -394,13 +358,62 @@ fn build_fixture(native_decomposition: bool) -> (RecordingRepo, McpService<Recor
     .with_signature_index(sig_index)
     .with_toolkit_catalog(toolkit)
     .with_planner_tools(Arc::new(RecordingPlannerBackend));
-    let svc = McpService::new(repo.clone(), config);
-    (repo, svc)
+    McpService::new(repo, config)
+}
+
+async fn build_fixture(
+    native_decomposition: bool,
+) -> Option<(PgMcpFixture, RecordingRepo, McpService<RecordingRepo>)> {
+    let fx = PgMcpFixture::new().await?;
+    fx.seed_task(TaskSeed {
+        task_id: "t1".into(),
+        module_name: "Task.Demo".into(),
+        status: "ACTIVE".into(),
+        allowed_imports: vec!["Custom.Allowed".into()],
+        dispatch_enabled: true,
+        priority: 50,
+        tags: vec!["tool-kit".into()],
+        ..Default::default()
+    })
+    .await;
+    for (id, status) in [
+        ("n_direct", "OPEN"),
+        ("n_auto", "OPEN"),
+        ("n_skel", "OPEN"),
+        ("n_refine", "OPEN"),
+        ("n_shared", "OPEN"),
+        ("n_verified", "VERIFIED"),
+    ] {
+        fx.seed_node(NodeSeed {
+            node_id: id.into(),
+            task_id: "t1".into(),
+            version: 1,
+            status: status.into(),
+            statement: format!("theorem {id}_goal : True"),
+            verified_body: (status == "VERIFIED").then(|| "by trivial".into()),
+            ..Default::default()
+        })
+        .await;
+    }
+    fx.seed_negative_cache(NegativeCacheSeed {
+        node_id: "n_direct".into(),
+        version: 1,
+        failure_class: "LOCAL_STUCK".into(),
+        strategy_fingerprint: "fp1".into(),
+        tried_approach: "simp".into(),
+        ..Default::default()
+    })
+    .await;
+    let repo = RecordingRepo::new(fx.repo.clone());
+    let svc = make_service(repo.clone(), native_decomposition);
+    Some((fx, repo, svc))
 }
 
 #[tokio::test]
 async fn all_15_orthogonal_tools_route_every_mode_view_scope_and_action() {
-    let (_repo, svc) = build_fixture(true);
+    let Some((fx, repo, svc)) = build_fixture(true).await else {
+        return;
+    };
     let prover = session("ada", "prover");
     let planner = session("lead", "planner");
 
@@ -514,7 +527,7 @@ async fn all_15_orthogonal_tools_route_every_mode_view_scope_and_action() {
     }
 
     // native_decomposition=false gate is preserved on decompose_node.
-    let (_r2, svc_no_decomp) = build_fixture(false);
+    let svc_no_decomp = make_service(repo.clone(), false);
     let gated_args = json!({
         "mode": "skeleton",
         "node_id": "n_skel",
@@ -712,11 +725,14 @@ async fn all_15_orthogonal_tools_route_every_mode_view_scope_and_action() {
 
     let bad = json!({"action": "bogus"});
     call_bad(&svc, &planner, "replan_node", bad, "replan_node").await;
+    fx.finish().await;
 }
 
 #[tokio::test]
 async fn strict_rbac_parity_blocks_every_privilege_escalation_across_roles() {
-    let (_repo, svc) = build_fixture(true);
+    let Some((fx, _repo, svc)) = build_fixture(true).await else {
+        return;
+    };
     let non_planners = [
         ("prover", session("ada", "prover")),
         ("researcher", session("res", "researcher")),
@@ -826,11 +842,14 @@ async fn strict_rbac_parity_blocks_every_privilege_escalation_across_roles() {
         let denied = call_raw(&svc, &caller, "claim_node", json!({})).await;
         assert_eq!(denied["error"]["code"], -32003, "{role}");
     }
+    fx.finish().await;
 }
 
 #[tokio::test]
 async fn legacy_aliases_remain_callable_while_absent_from_tools_list() {
-    let (_repo, svc) = build_fixture(true);
+    let Some((fx, _repo, svc)) = build_fixture(true).await else {
+        return;
+    };
     let admin = session("root", "admin");
     let list_req = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
     let McpOutcome::Reply(listed) = svc.dispatch(&admin, &list_req, 1_000.0).await else {
@@ -943,4 +962,5 @@ async fn legacy_aliases_remain_callable_while_absent_from_tools_list() {
         let reply = call_raw(&svc, &admin, retired, json!({})).await;
         assert_eq!(reply["error"]["code"], -32602, "{retired}");
     }
+    fx.finish().await;
 }
