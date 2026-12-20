@@ -208,6 +208,12 @@
       "name": "drop-verifier-tables",
       "sql": "migrations/0026-drop-verifier-tables.sql",
       "checksum": "84f7661389d39757f8dfdb347515c1a4f09d9a772d13f1c4572acde5a8ff7c93"
+    },
+    {
+      "version": 27,
+      "name": "drop-patrol-tables",
+      "sql": "migrations/0027-drop-patrol-tables.sql",
+      "checksum": "bcae274517886207f5cc4198dc6e9f0351f3db0749740ede20b25bf41e880076"
     }
   ]
 }

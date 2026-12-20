@@ -166,48 +166,12 @@ pub(super) fn build_grh_support(allowed_imports: &[String]) -> Option<Value> {
     }))
 }
 
-pub(super) struct McpImportEvidence<'a> {
-    inner: &'a dyn ImportEvidence,
-    sig_index: &'a SignatureIndex,
-}
-
-impl ImportEvidence for McpImportEvidence<'_> {
-    fn check(&self, task: &TaskSummaryRecord, imports: &BTreeSet<&str>) -> ImportReadiness {
-        let base = self.inner.check(task, imports);
-        let sig_ready = imports
-            .iter()
-            .filter(|m| extension_module(m))
-            .all(|m| signature_index_ready(self.sig_index, m));
-        ImportReadiness {
-            environment_ready: base.environment_ready,
-            signature_index_ready: sig_ready,
-        }
-    }
-
-    fn environment_blocker(&self, task: &TaskSummaryRecord, imports: &BTreeSet<&str>) -> String {
-        self.inner.environment_blocker(task, imports)
-    }
-
-    fn signature_index_revision(&self, task: &TaskSummaryRecord) -> Option<&str> {
-        self.sig_index
-            .revision
-            .as_deref()
-            .or_else(|| self.inner.signature_index_revision(task))
-    }
-}
-
 pub(super) fn build_task_overview_payload(
     bundle: &TaskOverviewBundle,
     evidence: &dyn ImportEvidence,
-    sig_index: &SignatureIndex,
     verification_job_access: &BTreeMap<String, bool>,
     now: f64,
 ) -> Value {
-    let combined_evidence = McpImportEvidence {
-        inner: evidence,
-        sig_index,
-    };
-    let evidence: &dyn ImportEvidence = &combined_evidence;
     let nonce = generate_untrusted_nonce();
     let delimiter = format!("PM_UNTRUSTED_{nonce}");
     let t = &bundle.task;

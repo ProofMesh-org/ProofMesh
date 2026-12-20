@@ -1,5 +1,5 @@
 //! Comprehensive route classification, disabled-module, role-access, and
-//! maintenance-mode matrix tests covering all 16 [`RouteGroup`] entries (#880, #1016, #1018).
+//! maintenance-mode matrix tests covering all 15 [`RouteGroup`] entries (#880, #1016, #1018, #1019).
 
 use super::*;
 use std::sync::atomic::Ordering;
@@ -24,7 +24,6 @@ fn probe_request(group: RouteGroup) -> Request<Body> {
         RouteGroup::Planner => post_json("/api/tasks", Some("named-planner"), json!({})),
         RouteGroup::ProverAgents => request_with_token("/api/me/agents", "member"),
         RouteGroup::AdminControl => request_with_token("/api/admin/tokens", "admin"),
-        RouteGroup::Patrol => request_with_token("/api/patrol/candidates", "member"),
         RouteGroup::Projects => request_with_token("/api/v4/projects", "member"),
         RouteGroup::SyncHealth => request_with_token("/api/goldbach/sync-health", "member"),
         RouteGroup::RefluxCongestion => {
@@ -35,9 +34,9 @@ fn probe_request(group: RouteGroup) -> Request<Body> {
 }
 
 #[test]
-fn route_group_categories_and_bundles_partition_all_16_groups() {
+fn route_group_categories_and_bundles_partition_all_15_groups() {
     let all: BTreeSet<RouteGroup> = RouteGroup::ALL.into_iter().collect();
-    assert_eq!(all.len(), 16, "RouteGroup::ALL must list 16 unique groups");
+    assert_eq!(all.len(), 15, "RouteGroup::ALL must list 15 unique groups");
     assert_eq!(WIRED_GROUPS.len(), all.len());
 
     let core_read: BTreeSet<RouteGroup> = RouteGroup::CORE_READ.into_iter().collect();
@@ -52,7 +51,7 @@ fn route_group_categories_and_bundles_partition_all_16_groups() {
     assert_eq!(core_read.len(), 6);
     assert_eq!(standard_core.len(), 9);
     assert_eq!(account_admin.len(), 2);
-    assert_eq!(optional_biz.len(), 2);
+    assert_eq!(optional_biz.len(), 1);
     assert_eq!(goldbach_ops.len(), 3);
 
     // Bundles outside STANDARD_CORE must be pairwise disjoint and never
@@ -216,7 +215,6 @@ async fn role_access_matrix_across_anonymous_member_planner_and_admin() {
     for auth_read_path in [
         "/api/health",
         "/api/tasks",
-        "/api/patrol/candidates",
         "/api/goldbach/sync-health",
         "/api/goldbach/reflux-congestion",
         "/api/goldbach/task-breaker",
@@ -317,32 +315,6 @@ async fn role_access_matrix_across_anonymous_member_planner_and_admin() {
         call(
             app.clone(),
             request_with_token("/api/admin/goldbach", "admin")
-        )
-        .await
-        .0,
-        StatusCode::OK
-    );
-
-    // OptionalBusiness: Patrol writes (planner/admin only).
-    assert_eq!(
-        call(app.clone(), post_json("/api/patrol/run", None, json!({})))
-            .await
-            .0,
-        StatusCode::UNAUTHORIZED
-    );
-    assert_eq!(
-        call(
-            app.clone(),
-            post_json("/api/patrol/run", Some("member"), json!({}))
-        )
-        .await
-        .0,
-        StatusCode::FORBIDDEN
-    );
-    assert_eq!(
-        call(
-            app.clone(),
-            post_json("/api/patrol/run", Some("named-planner"), json!({}))
         )
         .await
         .0,
@@ -459,7 +431,7 @@ async fn maintenance_mode_matrix_blocks_every_group_except_admin_toggle() {
     assert!(account.enabled.load(Ordering::SeqCst));
 
     // Every route group (including public reads, admin reads, MCP, verifiers,
-    // projects, patrol, topic adapters, and non-POST /api/admin/maintenance)
+    // projects, topic adapters, and non-POST /api/admin/maintenance)
     // must return 503 host_maintenance.
     let blocked_requests = [
         (
@@ -486,10 +458,6 @@ async fn maintenance_mode_matrix_blocks_every_group_except_admin_toggle() {
         (
             "GET /api/v4/projects",
             request_with_token("/api/v4/projects", "member"),
-        ),
-        (
-            "GET /api/patrol/candidates",
-            request_with_token("/api/patrol/candidates", "member"),
         ),
         (
             "GET /api/goldbach/sync-health",
@@ -602,6 +570,11 @@ async fn retired_verifier_routes_are_not_mounted() {
         ),
         post_json("/api/admin/verifiers/cooldown", Some("admin"), json!({})),
         request_with_token("/api/admin/verifiers/health-events", "admin"),
+        request_with_token("/api/patrol/candidates", "member"),
+        request_with_token("/api/patrol/digest", "member"),
+        post_json("/api/patrol/candidates/review", Some("admin"), json!({})),
+        post_json("/api/patrol/run", Some("admin"), json!({})),
+        request_with_token("/api/toolkit/search?query=kit", "member"),
     ] {
         let (status, _, body) = call(app.clone(), req).await;
         assert_eq!(status, StatusCode::NOT_FOUND);

@@ -7,7 +7,6 @@ mod goldbach;
 mod live_cache;
 mod metrics;
 mod nodes;
-mod patrol;
 mod planner;
 mod projects;
 mod rows;
@@ -23,7 +22,6 @@ pub use goldbach::{
 };
 pub use metrics::MetricsRepository;
 pub use nodes::{McpProverRepository, McpReadRepository, NodeWriteRepository};
-pub use patrol::PatrolRepository;
 pub use planner::{PlannerWriteRepository, RuntimeSettingsRepository};
 use pm_domain::*;
 pub use projects::ProjectRepository;

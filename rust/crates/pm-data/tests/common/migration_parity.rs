@@ -186,15 +186,17 @@ async fn check_upgrade_shape(conn: &mut sqlx::PgConnection) {
     .unwrap();
     assert!(index.contains("USING btree (work_id, epoch)"));
     assert!(index.contains("WHERE (kind = 'claimed'::text)"));
-    let dropped: Option<String> =
-        sqlx::query_scalar("SELECT to_regclass('verifier_workers')::text")
+    for dropped_table in ["verifier_workers", "patrol_candidates"] {
+        let dropped: Option<String> = sqlx::query_scalar("SELECT to_regclass($1)::text")
+            .bind(dropped_table)
             .fetch_one(&mut *conn)
             .await
             .unwrap();
-    assert!(
-        dropped.is_none(),
-        "migration 0026 must drop verifier_workers"
-    );
+        assert!(
+            dropped.is_none(),
+            "post-cutover migrations must drop {dropped_table}"
+        );
+    }
 }
 
 pub async fn upgrade_from_three(pool: &PgPoolHandle, bundle: &SchemaMigrationBundle) {

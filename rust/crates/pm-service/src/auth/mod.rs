@@ -50,15 +50,10 @@ pub enum ReadRoute {
     Tasks,
     /// Public and member read-only browsing on `/api/v4/projects` (#969).
     ProjectsRead,
-    /// Member-level toolkit catalog search (`GET /api/toolkit/search`, #416 E).
-    ToolkitSearch,
     /// Cross-task leaderboard (`GET /api/leaderboard`, #416 E).
     Leaderboard,
     /// Cross-task dispatch queue (`GET /api/dispatch/queue`, #416 E).
     DispatchQueue,
-    /// Result patrol queue and digest (`GET /api/patrol/candidates`,
-    /// `GET /api/patrol/digest`, #642).
-    PatrolQueue,
     /// Goldbach sync health (`GET /api/goldbach/sync-health`, #726).
     SyncHealth,
     /// Goldbach reflux congestion takeover list (`GET /api/goldbach/reflux-congestion`, #726).
@@ -162,8 +157,6 @@ impl AuthContext {
                 ReadRoute::Tasks
                     | ReadRoute::ProjectsRead
                     | ReadRoute::Runtime
-                    | ReadRoute::ToolkitSearch
-                    | ReadRoute::PatrolQueue
                     | ReadRoute::SyncHealth
                     | ReadRoute::RefluxCongestion
                     | ReadRoute::TaskBreaker

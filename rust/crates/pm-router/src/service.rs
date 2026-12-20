@@ -143,44 +143,6 @@ pub trait ReadService: Send + Sync {
         ))
     }
 
-    /// Result patrol queue for `GET /api/patrol/candidates` (#642).
-    async fn patrol_queue(
-        &self,
-        _auth: &AuthContext,
-        _query: &pm_service::patrol::PatrolQueueQuery,
-    ) -> Result<Value, DomainError> {
-        Err(DomainError::ServiceUnavailable(
-            "patrol queue service is not wired".into(),
-        ))
-    }
-
-    /// Result patrol digest for `GET /api/patrol/digest` (#642).
-    async fn patrol_digest(&self, _auth: &AuthContext) -> Result<Value, DomainError> {
-        Err(DomainError::ServiceUnavailable(
-            "patrol digest service is not wired".into(),
-        ))
-    }
-
-    /// Human review conclusion for `POST /api/patrol/candidates/review`
-    /// (#642). The planner/admin gate is enforced by the route handler.
-    async fn patrol_review(
-        &self,
-        _input: &pm_service::patrol::PatrolReviewInput,
-        _now: f64,
-    ) -> Result<Value, DomainError> {
-        Err(DomainError::ServiceUnavailable(
-            "patrol review service is not wired".into(),
-        ))
-    }
-
-    /// Manual patrol pass for `POST /api/patrol/run` (#642). The
-    /// planner/admin gate is enforced by the route handler.
-    async fn patrol_run(&self, _now: f64) -> Result<Value, DomainError> {
-        Err(DomainError::ServiceUnavailable(
-            "patrol run service is not wired".into(),
-        ))
-    }
-
     /// Goldbach sync health snapshot for `GET /api/goldbach/sync-health`
     /// (#726). Read-only: the discovery loop writes the snapshot, this only
     /// reads it back with rolling-window local counters.
@@ -247,12 +209,6 @@ pub trait McpControlService: Send + Sync {
         job_id: &str,
         now: f64,
     ) -> Result<Value, DomainError>;
-
-    /// Toolkit catalog search for `GET /api/toolkit/search` (#416 E): the HTTP
-    /// surface of the `search_toolkit_catalog` MCP tool. `params` carries the
-    /// same keys as the MCP tool arguments (query, task_id, kind, stage,
-    /// only_importable, limit, offset) with JSON-typed values.
-    async fn toolkit_search(&self, params: &Value) -> Result<Value, DomainError>;
 }
 
 /// Planner control-plane boundary consumed by `/api/tasks`,

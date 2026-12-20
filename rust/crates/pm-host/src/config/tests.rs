@@ -76,30 +76,20 @@ fn traffic_defaults_to_observe_and_rejects_invalid_settings() {
 }
 
 #[test]
-fn patrol_interval_is_opt_in_and_bounded() {
-    let config = |value: Option<&str>| {
-        HostConfig::from_lookup(|key| match key {
-            "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".to_owned()),
-            "PROOFMESH_RUST_PATROL_INTERVAL_SECS" => value.map(str::to_owned),
-            _ => None,
-        })
-    };
-    assert_eq!(config(None).unwrap().patrol_interval, None);
+fn retired_patrol_and_catalog_env_vars_are_ignored_for_rolling_upgrade() {
+    let cfg = HostConfig::from_lookup(|key| match key {
+        "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".to_owned()),
+        "PROOFMESH_CAPABILITIES" => Some("core-read,patrol".to_owned()),
+        "PROOFMESH_RUST_PATROL_INTERVAL_SECS" => Some("60".to_owned()),
+        "PROOFMESH_IMPORT_SIGNATURE_INDEX" => Some("/nonexistent/signatures.json".to_owned()),
+        "PROOFMESH_TOOLKIT_CATALOG" => Some("/nonexistent/toolkit.json".to_owned()),
+        _ => None,
+    })
+    .expect("retired patrol and catalog env vars must be ignored with a warning");
     assert_eq!(
-        config(Some("60")).unwrap().patrol_interval,
-        Some(Duration::from_secs(60))
+        cfg.routes,
+        RouteGroup::CORE_READ.into_iter().collect::<BTreeSet<_>>()
     );
-    assert_eq!(
-        config(Some("86400")).unwrap().patrol_interval,
-        Some(Duration::from_secs(86_400))
-    );
-    for raw in ["0", "abc", "86401"] {
-        let error = config(Some(raw)).expect_err("invalid patrol interval must be rejected");
-        assert!(
-            error.contains("PROOFMESH_RUST_PATROL_INTERVAL_SECS"),
-            "invalid patrol interval must reference PROOFMESH_RUST_PATROL_INTERVAL_SECS"
-        );
-    }
 }
 
 #[test]
@@ -112,26 +102,20 @@ fn host_no_longer_reads_adapter_settings() {
 }
 
 #[test]
-fn optional_origin_and_tool_paths_omit_blank_values_and_trim_nonblank_input() {
+fn optional_origin_omits_blank_values_and_trims_nonblank_input() {
     let load = |val: &str| {
         HostConfig::from_lookup(|name| match name {
             "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
             "PROOFMESH_RUST_ROUTES" => Some("health".into()),
-            "PROOFMESH_ORIGIN"
-            | "PROOFMESH_IMPORT_SIGNATURE_INDEX"
-            | "PROOFMESH_TOOLKIT_CATALOG" => Some(val.into()),
+            "PROOFMESH_ORIGIN" => Some(val.into()),
             _ => None,
         })
         .unwrap()
     };
     let missing = load("  \t ");
     assert_eq!(missing.github_origin, None);
-    assert_eq!(missing.signature_index, None);
-    assert_eq!(missing.toolkit_catalog, None);
     let supplied = load("  example  ");
     assert_eq!(supplied.github_origin.as_deref(), Some("example"));
-    assert_eq!(supplied.signature_index, Some("example".into()));
-    assert_eq!(supplied.toolkit_catalog, Some("example".into()));
 }
 
 #[test]
@@ -152,7 +136,6 @@ fn minimal_startup_defaults_to_core_read_without_exposing_write_routes() {
         RouteGroup::ProverAgents,
         RouteGroup::AdminControl,
         RouteGroup::Projects,
-        RouteGroup::Patrol,
         RouteGroup::SyncHealth,
         RouteGroup::RefluxCongestion,
         RouteGroup::TaskBreaker,

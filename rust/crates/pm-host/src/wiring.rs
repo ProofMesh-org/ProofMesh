@@ -35,7 +35,6 @@ use pm_service::auth::{sha256_bearer, AuthContext, AuthService, Credentials, Rea
 use pm_service::goldbach::{GoldbachGatewayService, GoldbachGatewaySurface};
 use pm_service::live::tiers::TierConfig;
 use pm_service::live::LiveSnapshot;
-use pm_service::mcp::{signatures::SignatureIndex, toolkit::ToolkitCatalog};
 use pm_service::mcp::{McpConfig, McpOutcome, McpSession, RepositoryPlannerTools};
 use pm_service::{
     AdminControlService, AdminSettingsService, GitHubAccountService, McpService,
@@ -46,8 +45,8 @@ use serde_json::Value;
 use tokio::sync::watch;
 
 use crate::background::{
-    spawn_patrol_loop, spawn_reclaimer_loop, spawn_reflux_congestion_loop, spawn_task_breaker_loop,
-    BackgroundTasks, HostTelemetry,
+    spawn_reclaimer_loop, spawn_reflux_congestion_loop, spawn_task_breaker_loop, BackgroundTasks,
+    HostTelemetry,
 };
 use crate::config::{runtime_info, token_config, HealthExtras, HostConfig};
 
@@ -125,15 +124,6 @@ impl<R, S> RegistryService<R, S> {
             public_live_cache: std::array::from_fn(|_| SnapshotCache::new(public_live_cache_ttl)),
             health_extras,
         }
-    }
-
-    /// #642 patrol slice; fail-closed when the host did not wire a patrol
-    /// repository (mock registries without patrol candidates).
-    fn patrol_service(&self) -> Result<&pm_service::patrol::PatrolService, DomainError> {
-        self.registry
-            .patrol
-            .as_ref()
-            .ok_or_else(|| DomainError::ServiceUnavailable("patrol service is not wired".into()))
     }
 
     /// #726 sync-health slice; fail-closed when the host did not wire a
@@ -293,30 +283,6 @@ impl ReadService for UnwiredReadService {
         _now: f64,
         _query: &pm_service::dispatch::DispatchQuery,
     ) -> Result<Value, DomainError> {
-        Err(unwired())
-    }
-
-    async fn patrol_queue(
-        &self,
-        _auth: &AuthContext,
-        _query: &pm_service::patrol::PatrolQueueQuery,
-    ) -> Result<Value, DomainError> {
-        Err(unwired())
-    }
-
-    async fn patrol_digest(&self, _auth: &AuthContext) -> Result<Value, DomainError> {
-        Err(unwired())
-    }
-
-    async fn patrol_review(
-        &self,
-        _input: &pm_service::patrol::PatrolReviewInput,
-        _now: f64,
-    ) -> Result<Value, DomainError> {
-        Err(unwired())
-    }
-
-    async fn patrol_run(&self, _now: f64) -> Result<Value, DomainError> {
         Err(unwired())
     }
 
@@ -728,19 +694,12 @@ struct WiredServices {
 }
 
 pub(crate) fn load_mcp_config(config: &HostConfig) -> Result<McpConfig, String> {
-    let mut mcp = McpConfig {
+    Ok(McpConfig {
         default_lease_ttl_seconds: config.mcp_lease_ttl.as_secs_f64(),
         max_active_leases_per_member: Some(config.max_active_leases_per_member.unwrap_or(4)),
         native_decomposition: false,
         ..McpConfig::default()
-    };
-    if let Some(path) = &config.signature_index {
-        mcp.signature_index = Arc::new(SignatureIndex::from_path(path)?);
-    }
-    if let Some(path) = &config.toolkit_catalog {
-        mcp.toolkit_catalog = Arc::new(ToolkitCatalog::from_path(path)?);
-    }
-    Ok(mcp)
+    })
 }
 
 mod runtime;

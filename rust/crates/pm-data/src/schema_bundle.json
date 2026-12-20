@@ -147,6 +147,12 @@
       "name": "drop-verifier-tables",
       "sql": "-- Migration 0026 (#985 / #1018): drop built-in Verifier queue, worker, admission,\n-- metrics, certificate, and module-build tables after cutover to external\n-- ProofMesh-Verifier. Historical migrations 0001-0025 remain immutable.\nDROP TABLE IF EXISTS verification_attempt_receipts CASCADE;\nDROP TABLE IF EXISTS verification_attempts CASCADE;\nDROP TABLE IF EXISTS verification_jobs CASCADE;\nDROP TABLE IF EXISTS public_verification_jobs CASCADE;\nDROP TABLE IF EXISTS certificate_jobs CASCADE;\nDROP TABLE IF EXISTS module_build_jobs CASCADE;\nDROP TABLE IF EXISTS verifier_modules CASCADE;\nDROP TABLE IF EXISTS proofmesh_metrics CASCADE;\nDROP TABLE IF EXISTS verifier_member_circuits CASCADE;\nDROP TABLE IF EXISTS verifier_consistency CASCADE;\nDROP TABLE IF EXISTS verification_result_cache CASCADE;\nDROP TABLE IF EXISTS verifier_admission_challenges CASCADE;\nDROP TABLE IF EXISTS verifier_admissions CASCADE;\nDROP TABLE IF EXISTS verifier_inventory_parts CASCADE;\nDROP TABLE IF EXISTS verifier_health_events CASCADE;\nDROP TABLE IF EXISTS verifier_member_cooldowns CASCADE;\nDROP TABLE IF EXISTS verifier_legacy_handoffs CASCADE;\nDROP TABLE IF EXISTS verifier_workers CASCADE;\nDROP TABLE IF EXISTS verifier_worker_instances CASCADE;\nDROP TABLE IF EXISTS verifier_worker_owners CASCADE;\nDROP TABLE IF EXISTS verifier_host CASCADE;\nDROP FUNCTION IF EXISTS capture_verification_event() CASCADE;\nDROP FUNCTION IF EXISTS capture_terminal_job() CASCADE;\n",
       "checksum": "84f7661389d39757f8dfdb347515c1a4f09d9a772d13f1c4572acde5a8ff7c93"
+    },
+    {
+      "version": 27,
+      "name": "drop-patrol-tables",
+      "sql": "-- Migration 0027 (#876 / #1019 Cutover-4C Slice 1): drop the retired result-patrol\n-- candidate queue table after converging Lean/topic patrol workflows outside the\n-- generic Host kernel. Historical migrations 0001-0026 remain immutable.\nDROP TABLE IF EXISTS patrol_candidates CASCADE;\n",
+      "checksum": "bcae274517886207f5cc4198dc6e9f0351f3db0749740ede20b25bf41e880076"
     }
   ]
 }

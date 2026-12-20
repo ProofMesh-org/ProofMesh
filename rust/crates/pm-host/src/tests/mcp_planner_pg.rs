@@ -40,20 +40,6 @@ async fn host_mcp_and_planner_routes_execute_end_to_end_in_postgres() {
             "PROOFMESH_RUST_MEMBER_TOKENS",
             "Ada:tok-ada:prover;PlanA:tok-plan:planner;Ops:tok-admin:admin",
         ),
-        (
-            "PROOFMESH_IMPORT_SIGNATURE_INDEX",
-            concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/tests/fixtures/signature-index.json"
-            ),
-        ),
-        (
-            "PROOFMESH_TOOLKIT_CATALOG",
-            concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/tests/fixtures/toolkit-catalog.json"
-            ),
-        ),
     ]))
     .unwrap();
     let rolled_back = HostConfig::from_lookup(lookup(&[
@@ -103,21 +89,17 @@ async fn check_mcp_planner(config: HostConfig, rolled_back: HostConfig, fixture:
 
     let app = build_host_router(&config).await.unwrap();
 
-    for (name, args, expected) in [
-        (
-            "search_toolkit_catalog",
-            json!({"query": "sieve"}),
-            "sieve-kit",
-        ),
-        (
-            "search_toolkit_catalog",
-            json!({"task_id": "task-1", "query": "sieve"}),
-            "sieve-kit",
-        ),
+    // Retired toolkit & signature catalog MCP tools are rejected with -32602;
+    // retired /api/toolkit/search and /api/patrol/* routes return 404.
+    for (name, args) in [
+        ("search_toolkit_catalog", json!({"query": "sieve"})),
         (
             "search_task_imports",
             json!({"task_id": "task-1", "query": "hostSignature"}),
-            "hostSignature",
+        ),
+        (
+            "get_allowed_import_signatures",
+            json!({"task_id": "pinned"}),
         ),
     ] {
         let req = Request::post("/mcp")
@@ -136,17 +118,22 @@ async fn check_mcp_planner(config: HostConfig, rolled_back: HostConfig, fixture:
         let (status, _, body) = call(app.clone(), req).await;
         assert_eq!(status, StatusCode::OK);
         let rpc: Value = serde_json::from_slice(&body).unwrap();
-        let payload: Value =
-            serde_json::from_str(rpc["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-        assert_eq!(
-            payload["entries"][0]["id"]
-                .as_str()
-                .or_else(|| payload["signatures"][0]["name"].as_str()),
-            Some(expected)
-        );
+        assert_eq!(rpc["error"]["code"], -32602, "retired {name}: {rpc}");
+    }
+    for retired_path in [
+        "/api/toolkit/search?query=sieve",
+        "/api/patrol/candidates",
+        "/api/patrol/digest",
+    ] {
+        let req = Request::get(retired_path)
+            .header(header::AUTHORIZATION, "Bearer tok-ada")
+            .body(Body::empty())
+            .unwrap();
+        let (status, _, _) = call(app.clone(), req).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "retired {retired_path}");
     }
 
-    // Native get_task_overview succeeds for unpinned tasks and uses the deployment index.
+    // Native get_task_overview succeeds for unpinned and pinned tasks.
     let overview_req = Request::post("/mcp")
         .header(header::AUTHORIZATION, "Bearer tok-plan")
         .header(header::CONTENT_TYPE, "application/json")
@@ -167,12 +154,7 @@ async fn check_mcp_planner(config: HostConfig, rolled_back: HostConfig, fixture:
     let overview: Value =
         serde_json::from_str(rpc["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(overview["task_id"], "task-1");
-    assert_eq!(
-        overview["solvability"]["signature_index_revision"],
-        "host-test"
-    );
 
-    // Pinned tasks must not inherit the deployment signature index in get_task_overview.
     let pinned_overview_req = Request::post("/mcp")
         .header(header::AUTHORIZATION, "Bearer tok-plan")
         .header(header::CONTENT_TYPE, "application/json")
@@ -198,28 +180,6 @@ async fn check_mcp_planner(config: HostConfig, rolled_back: HostConfig, fixture:
     assert_eq!(solv["signature_index_ready"], false);
     assert_eq!(solv["modules"][0]["name"], "Custom.Frozen");
     assert_eq!(solv["modules"][0]["signature_index_ready"], false);
-
-    // Pinned tasks without a matching signature index report a tool error natively.
-    let pinned_req = Request::post("/mcp")
-        .header(header::AUTHORIZATION, "Bearer tok-ada")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(
-            json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "tools/call",
-                "params": {
-                    "name": "get_allowed_import_signatures",
-                    "arguments": {"task_id": "pinned"}
-                }
-            })
-            .to_string(),
-        ))
-        .unwrap();
-    let (status, _, body) = call(app.clone(), pinned_req).await;
-    assert_eq!(status, StatusCode::OK);
-    let rpc: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(rpc["result"]["isError"], true);
 
     // 1. Native MCP claim_node -> REST enqueue -> REST poll.
     let claim_req = Request::builder()

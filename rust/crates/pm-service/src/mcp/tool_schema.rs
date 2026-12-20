@@ -3,10 +3,8 @@
 //! an unknown tool as a zero-argument function.
 
 use super::catalog::{FAILURE_CLASSES, NOTE_KINDS};
-use super::signatures::{DEFAULT_RESULTS, MAX_QUERY_BYTES, MAX_RESULTS};
 use super::skeleton::{MAX_PROOF_BYTES, MAX_SKELETON_BYTES};
-use super::toolkit::{MAX_METADATA_FILTER_KEYS, REPRESENTATION_KINDS, SHIFT_REGIMES};
-use super::{McpSession, MAX_COMPILER_OBSERVATION_BYTES, MAX_TOKEN_COUNT};
+use super::{McpSession, MAX_COMPILER_OBSERVATION_BYTES, MAX_QUERY_BYTES, MAX_TOKEN_COUNT};
 use pm_domain::{DISPATCH_PAUSE_CATEGORIES, MODEL_TIERS, NODE_DIFFICULTIES};
 use serde_json::{json, Value};
 
@@ -56,11 +54,6 @@ fn clearable_tier() -> Value {
     let mut tiers = MODEL_TIERS.to_vec();
     tiers.push("");
     json!({"type":"string","enum":tiers})
-}
-
-fn family_id() -> Value {
-    json!({"type":"string","minLength":1,"maxLength":128,
-           "pattern":"^[A-Za-z0-9][A-Za-z0-9._-]*$"})
 }
 
 fn proof() -> Value {
@@ -239,23 +232,14 @@ fn contract(name: &str, is_planner: bool) -> Contract {
             }),
         ),
         "search_knowledge" => (
-            "Search ProofMesh knowledge bases: page task allowed import signatures (scope='signatures', requires task_id), search declarations in task imports (scope='imports', requires task_id and query), search toolkit/literature catalog (scope='toolkit', requires query), or search cluster-verified lemmas (scope='lemmas', requires query; limit 1–20).",
+            "Search cluster-verified lemmas (scope='lemmas', requires query; limit 1–20). Legacy toolkit and signature catalogs have moved to GET /api/v4/projects/{project}/knowledge.",
             &["scope"],
             json!({
-                "scope":{"type":"string","enum":["signatures","imports","toolkit","lemmas"]},
+                "scope":{"type":"string","enum":["lemmas"]},
                 "task_id":bounded(512), "query":bounded(MAX_QUERY_BYTES),
-                "module_name":module_name(), "module_prefix":module_name(),
-                "kind":{"type":"string","enum":["kit","barrier","literature","research"]},
-                "stage":bounded(128), "only_importable":{"type":"boolean","default":false},
-                "family_id":family_id(),
-                "metadata_filters":metadata_filters_schema(),
-                "shift_regime":{"type":"string","enum":SHIFT_REGIMES},
-                "representation_kind":{"type":"string","enum":REPRESENTATION_KINDS},
-                "target_shift_regime":{"type":"string","enum":SHIFT_REGIMES},
                 "tag":nonempty(), "only_merged":{"type":"boolean","default":false},
                 "include_proof":{"type":"boolean","default":false},
-                "limit":{"type":"integer","minimum":1,"maximum":MAX_RESULTS,"default":DEFAULT_RESULTS},
-                "offset":{"type":"integer","minimum":0,"default":0},
+                "limit":{"type":"integer","minimum":1,"maximum":20,"default":10},
             }),
         ),
         "list_work" if is_planner => (
@@ -420,18 +404,4 @@ fn hole_map(description: &str, values: Value) -> Value {
     // that only inspect properties, with the same contract for every other key.
     json!({"type":"object","description":description,"maxProperties":8,
            "properties":{"h1":values},"additionalProperties":values})
-}
-
-fn metadata_filters_schema() -> Value {
-    // Research benches define their own metadata keys; show one representative
-    // key for clients that require non-empty object properties alongside
-    // additionalProperties.
-    let value = family_id();
-    json!({
-        "type": "object",
-        "description": "Constrained exact-match research-bench metadata tags (up to 8 lowercase_snake keys).",
-        "maxProperties": MAX_METADATA_FILTER_KEYS,
-        "properties": {"classification": value},
-        "additionalProperties": value,
-    })
 }

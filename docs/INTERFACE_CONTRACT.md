@@ -43,9 +43,7 @@ Rust 接管 `GET /api/health` 时，身份、角色和版本由 Rust Host 返回
 ### 2.2 成员（登录后）
 | 方法 | 路径 |
 |---|---|
-| GET | `/api/tasks`、`/api/dispatch/queue`、`/api/notices`、`/api/toolkit/search` |
-| GET | `/api/patrol/candidates`、`/api/patrol/digest`（#642 第三刀：成果巡检队列与摘要；opt-in `patrol` 路由组；响应只带 `has_merged_source` 摘要，不带证明源码） |
-| POST | `/api/patrol/candidates/review`、`/api/patrol/run`（#642 第三刀：planner/admin；cookie 认证写要求同源 Origin；run 单飞且要求 `Content-Type: application/json`） |
+| GET | `/api/tasks`、`/api/dispatch/queue`、`/api/notices`（原 `/api/toolkit/search` 与 `/api/patrol/*` 已于 Cutover-4C Slice 1 / 迁移 0027 退役，返回 `404 route_not_taken_over`） |
 | GET/POST | `/api/me/agents` |
 | POST | `/api/me/agents/attach`、`/api/me/agents/revoke`；实例心跳与断开使用 `/api/me/agents/heartbeat`、`/api/me/agents/disconnect` |
 | GET/POST | `/api/me/tokens`（Cutover-1E / `#1016`：成员 Personal Access Token `pmt_` 查询与签发；Cookie 写校验同源 Origin；拒绝 Prover 实例凭据与纯 Verifier；单成员上限 20 个有效 PAT，禁止越权签发高于自身角色权限的令牌） |
@@ -120,7 +118,7 @@ JSON-RPC `-32003`，绝不放宽权限）。
   - `decompose_node`：`mode` 为 `skeleton` / `refinement`（对应 `submit_skeleton` / `submit_refinement`，仍受 `native_decomposition` 门控）。
   - `save_checkpoint`：保存纯文本或结构化断点并可选释放租约。
   - `report_failure`：上报结构化负缓存失败证据并默认释放租约。
-  - `search_knowledge`：`scope` 为 `signatures` / `imports` / `toolkit` / `lemmas`（对应 `get_allowed_import_signatures` / `search_task_imports` / `search_toolkit_catalog` / `search_verified_lemmas`）。
+  - `search_knowledge`：`scope` 仅保留 `lemmas`（对应 `search_verified_lemmas`）；原 `signatures` / `imports` / `toolkit` 已退役，请改用 `GET /api/v4/projects/{project}/knowledge`。
 - **共享读写与协作（5，Prover+，按视图/动作强制 RBAC）**：
   - `list_work`：`view` 为 `open_nodes`（Prover+，原 `list_open_nodes`）、`tasks`（仅 Planner+，原 `list_tasks`）、`dispatch_queue`（仅 Planner+，原 `get_dispatch_queue`，支持 `required_tags` 全匹配筛选）。
   - `inspect_task`：`view` 为 `failures`（Prover+，原 `list_failure_history`）、`summary` / `overview` / `merged`（仅 Planner+，对应 `get_task_summary` / `get_task_overview` / `get_merged_proof`）。
@@ -139,9 +137,8 @@ RBAC（调用纯旧别名时记录 `tracing::debug!` 提示，但不改变 JSON-
 `tools/list` 中。已退役工具（如 `list_exploration`、`reflect_route`、`run_red_team_audit`）继续
 返回 JSON-RPC `-32602`。
 
-- **旧 PROVER_TOOLS 别名（27，含 5 个与规范同名的直通入口 + 22 个纯旧别名）**：get_decomposition_guide, list_global_notices, acknowledge_global_notice,
+- **旧 PROVER_TOOLS 别名（24，含 5 个与规范同名的直通入口 + 19 个纯旧别名）**：get_decomposition_guide, list_global_notices, acknowledge_global_notice,
   report_presence, propose_replan, list_replan_proposals, get_model_tiers, post_note, list_notes,
-  get_allowed_import_signatures, search_task_imports, search_toolkit_catalog,
   search_verified_lemmas, list_failure_history, list_open_nodes,
   list_active_leases, claim_next_node, claim_node, verify_draft, submit_proof, get_verification_job,
   submit_skeleton, submit_refinement, save_checkpoint, report_failure, renew_lease, get_lease_status
@@ -151,17 +148,17 @@ RBAC（调用纯旧别名时记录 `tracing::debug!` 提示，但不改变 JSON-
   force_release_node, set_node_guidance, get_merged_proof, get_leaderboard, get_task_credits
 - **旧 ADMIN_TOOLS 别名（2 个纯旧别名）**：publish_global_notice, revoke_global_notice
 
-#### 3.2.1 纯旧别名退役登记表（共 41 项，代码真源见 `catalog::LEGACY_TOOL_ALIASES`）
+#### 3.2.1 纯旧别名退役登记表（共 38 项，代码真源见 `catalog::LEGACY_TOOL_ALIASES`）
 
-所有 41 项纯旧别名均计划在调用方完成迁移后于 **`v4.1`** 统一移除，移除前须确认所有已登记调用方不再依赖旧名；回归测试 `mcp_alias_and_error_boundary` 持续校验别名与规范动作同权、同拒绝、同幂等、不扩权：
+所有 38 项纯旧别名均计划在调用方完成迁移后于 **`v4.1`** 统一移除，移除前须确认所有已登记调用方不再依赖旧名；回归测试 `mcp_alias_and_error_boundary` 持续校验别名与规范动作同权、同拒绝、同幂等、不扩权（`get_allowed_import_signatures` / `search_task_imports` / `search_toolkit_catalog` 已于 Cutover-4C Slice 1 移除，返回 `-32602`）：
 
 | 类别与数量 | 旧别名 | 规范动作 / 替代入口 | 最低角色 | 已知调用方 | 计划退役版本 |
 | --- | --- | --- | --- | --- | --- |
-| Prover 映射（19） | `claim_next_node` | `claim_node`（省略 `node_id`） | `prover` | `proofmesh-client`, `e2e_participant.py`, 旧 Prover Agent | `v4.1` |
+| Prover 映射（16） | `claim_next_node` | `claim_node`（省略 `node_id`） | `prover` | `proofmesh-client`, `e2e_participant.py`, 旧 Prover Agent | `v4.1` |
 | Prover 映射 | `renew_lease` / `get_lease_status` / `list_active_leases` | `manage_lease(action="renew" \| "status" \| "list")` | `prover` | `proofmesh-client`, 旧 Prover/Planner 脚本 | `v4.1` |
 | Prover 映射 | `verify_draft` | `submit_proof(mode="draft")` | `prover` | `proofmesh-client`, 旧 Prover Agent | `v4.1` |
 | Prover 映射 | `submit_skeleton` / `submit_refinement` | `decompose_node(mode="skeleton" \| "refinement")` | `prover` | 旧 Prover/Planner Agent | `v4.1` |
-| Prover 映射 | `get_allowed_import_signatures` / `search_task_imports` / `search_toolkit_catalog` / `search_verified_lemmas` | `search_knowledge(scope="signatures" \| "imports" \| "toolkit" \| "lemmas")` | `prover` | 旧 Prover/Planner Agent, `mcp_planner_pg` | `v4.1` |
+| Prover 映射 | `search_verified_lemmas` | `search_knowledge(scope="lemmas")` | `prover` | 旧 Prover Agent | `v4.1` |
 | Prover 映射 | `list_open_nodes` | `list_work(view="open_nodes")` | `prover` | `proofmesh-client`, 旧 Prover Agent | `v4.1` |
 | Prover 映射 | `list_failure_history` | `inspect_task(view="failures")` | `prover` | 旧 Prover/Planner Agent | `v4.1` |
 | Prover 映射 | `list_notes` / `post_note` | `task_notes(action="list" \| "post")` | `prover` | 旧 Prover/Planner Agent | `v4.1` |

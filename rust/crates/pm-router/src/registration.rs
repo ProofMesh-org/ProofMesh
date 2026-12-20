@@ -55,19 +55,6 @@ pub fn build_router(state: AppState) -> Router {
             .route("/api/verifiers", read_route!(routes::live::verifiers_pool))
             .route("/api/dispatch/queue", read_route!(routes::dispatch::queue));
     }
-    if routes.contains(&RouteGroup::Patrol) {
-        app = app
-            .route(
-                "/api/patrol/candidates",
-                read_route!(routes::patrol::candidates),
-            )
-            .route("/api/patrol/digest", read_route!(routes::patrol::digest))
-            .route(
-                "/api/patrol/candidates/review",
-                post_route!(routes::patrol::review),
-            )
-            .route("/api/patrol/run", post_route!(routes::patrol::run));
-    }
     if routes.contains(&RouteGroup::SyncHealth) {
         app = app.route(
             "/api/goldbach/sync-health",
@@ -151,10 +138,6 @@ pub fn build_router(state: AppState) -> Router {
             .route(
                 "/api/verification-jobs/{job_id}",
                 read_route_with_path!(routes::mcp::get_verification_job),
-            )
-            .route(
-                "/api/toolkit/search",
-                read_route!(routes::mcp::toolkit_search),
             );
     }
     if has_planner {

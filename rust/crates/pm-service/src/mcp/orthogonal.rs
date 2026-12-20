@@ -124,12 +124,14 @@ pub(super) fn resolve<'a>(
             })
         }
         "search_knowledge" => {
-            let allowed = "signatures, imports, toolkit, lemmas";
+            let allowed = "lemmas";
             let target = match require_discriminator(args, "scope", allowed)? {
-                "signatures" => "get_allowed_import_signatures",
-                "imports" => "search_task_imports",
-                "toolkit" => "search_toolkit_catalog",
                 "lemmas" => "search_verified_lemmas",
+                retired @ ("signatures" | "imports" | "toolkit") => {
+                    return Err(DomainError::BadRequest(format!(
+                        "scope {retired:?} has been retired; use GET /api/v4/projects/{{project}}/knowledge"
+                    )));
+                }
                 _ => {
                     return Err(DomainError::BadRequest(format!(
                         "scope must be one of: {allowed}"

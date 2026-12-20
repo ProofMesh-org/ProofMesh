@@ -142,7 +142,7 @@ When disabled, they return `404 project_route_not_found` locally.
 |---|---|---|
 | `PROOFMESH_RUST_BIND` | `127.0.0.1:8787` | Listen address (loopback unless `PROOFMESH_RUST_ALLOW_PUBLIC_BIND=1`); `deploy/pm-host.env.example` pins `127.0.0.1:8788` to match the Caddy template |
 | `PROOFMESH_DATABASE_URL` | — | PostgreSQL 16 DSN; startup fails without it unless `PROOFMESH_RUST_ALLOW_UNWIRED=1` |
-| `PROOFMESH_CAPABILITIES` | `core-read` (6 read routes) | Comma-separated capability bundles (`core`, `core-read`, `goldbach-ops`, `none`) and individual route groups (`projects`, `patrol`, `admin-control`, `invites`, `agents`, `github-device`, etc.). Legacy aliases `PROOFMESH_RUST_ROUTES` and `PROOFMESH_RUST_TAKEOVER` emit a deprecation warning |
+| `PROOFMESH_CAPABILITIES` | `core-read` (6 read routes) | Comma-separated capability bundles (`core`, `core-read`, `goldbach-ops`, `none`) and individual route groups (`projects`, `admin-control`, `agents`, etc.; retired tokens such as `patrol`, `verifiers`, `invites`, `github-device` are ignored with a warning). Legacy aliases `PROOFMESH_RUST_ROUTES` and `PROOFMESH_RUST_TAKEOVER` emit a deprecation warning |
 | `PROOFMESH_RUST_TIMEOUT_SECS` | `30` | Deadline for HTTP requests |
 | `PROOFMESH_RUST_HOST_TOKEN` / `PROOFMESH_TOKEN` | — | Host token (planner); `PROOFMESH_TOKEN` is the Python Host's `--token` default |
 | `PROOFMESH_RUST_MEMBER_TOKENS` | — | Member credentials: `member_id:token:role[,role];...` (a token may contain `:`) |

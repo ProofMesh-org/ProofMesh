@@ -3,7 +3,6 @@ mod github_account_pg;
 mod http_mcp_contract_pg;
 mod mcp_planner_pg;
 mod settings_pg;
-mod toolkit_pg;
 mod verifiers_admin_pg;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -104,13 +103,10 @@ fn unwired_config() -> HostConfig {
         backend: "lean".to_string(),
         verifier_baseline_policy: None,
         reclaim_interval: Duration::from_secs(5),
-        patrol_interval: None,
         queue_poll_interval: Duration::from_secs(1),
         background_tasks: false,
         worker_stale_window: Duration::from_secs(90),
         job_lease_ttl: Duration::from_secs(60),
-        signature_index: None,
-        toolkit_catalog: None,
         mcp_lease_ttl: Duration::from_secs(1800),
         max_active_leases_per_member: None,
         planner_can_create_tasks: true,
@@ -492,14 +488,6 @@ fn native_decomposition_requires_the_worker_runner() {
             "unexpected error for {raw:?}: {err}"
         );
     }
-}
-
-#[test]
-fn catalog_loading_rejects_missing_signature_index() {
-    let mut host = unwired_config();
-    assert!(load_mcp_config(&host).is_ok());
-    host.signature_index = Some("missing-signatures.json".into());
-    assert!(load_mcp_config(&host).is_err());
 }
 
 #[test]

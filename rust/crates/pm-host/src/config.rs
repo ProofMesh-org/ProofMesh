@@ -103,16 +103,10 @@ pub struct HostConfig {
     pub backend: String,
     pub verifier_baseline_policy: Option<String>,
     pub reclaim_interval: Duration,
-    /// Opt-in interval of the background result-patrol loop (#642). `None`
-    /// (the default) leaves the loop unspawned; when set, the Host re-runs
-    /// the patrol scan on this interval and upserts deduplicated candidates.
-    pub patrol_interval: Option<Duration>,
     pub queue_poll_interval: Duration,
     pub background_tasks: bool,
     pub worker_stale_window: Duration,
     pub job_lease_ttl: Duration,
-    pub signature_index: Option<std::path::PathBuf>,
-    pub toolkit_catalog: Option<std::path::PathBuf>,
     pub mcp_lease_ttl: Duration,
     pub max_active_leases_per_member: Option<i64>,
     pub planner_can_create_tasks: bool,
@@ -406,20 +400,18 @@ impl HostConfig {
             }
             None => DEFAULT_RECLAIM_INTERVAL_SECS,
         };
-        let patrol_interval_secs = match lookup("PROOFMESH_RUST_PATROL_INTERVAL_SECS") {
-            Some(raw) => {
-                let value = raw.trim().parse::<u64>().map_err(|error| {
-                    format!("invalid PROOFMESH_RUST_PATROL_INTERVAL_SECS {raw:?}: {error}")
-                })?;
-                if !(1..=86_400).contains(&value) {
-                    return Err(format!(
-                        "PROOFMESH_RUST_PATROL_INTERVAL_SECS {raw:?} must be between 1 and 86400"
-                    ));
-                }
-                Some(value)
+        for retired_var in [
+            "PROOFMESH_RUST_PATROL_INTERVAL_SECS",
+            "PROOFMESH_IMPORT_SIGNATURE_INDEX",
+            "PROOFMESH_TOOLKIT_CATALOG",
+        ] {
+            if lookup(retired_var).is_some_and(|raw| !raw.trim().is_empty()) {
+                tracing::warn!(
+                    env_var = retired_var,
+                    "ignoring retired Host environment variable; remove it from the Host environment"
+                );
             }
-            None => None,
-        };
+        }
         let queue_poll_ms = match lookup("PROOFMESH_RUST_QUEUE_POLL_MS") {
             Some(raw) => {
                 let value = raw.trim().parse::<u64>().map_err(|error| {
@@ -627,19 +619,10 @@ impl HostConfig {
             verifier_baseline_policy: lookup("PROOFMESH_VERIFIER_BASELINE_POLICY")
                 .filter(|path| !path.trim().is_empty()),
             reclaim_interval: Duration::from_secs(reclaim_interval_secs),
-            patrol_interval: patrol_interval_secs.map(Duration::from_secs),
             queue_poll_interval: Duration::from_millis(queue_poll_ms),
             background_tasks,
             worker_stale_window: Duration::from_secs(worker_stale_secs),
             job_lease_ttl: Duration::from_secs(job_lease_ttl_secs),
-            signature_index: lookup("PROOFMESH_IMPORT_SIGNATURE_INDEX")
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty())
-                .map(Into::into),
-            toolkit_catalog: lookup("PROOFMESH_TOOLKIT_CATALOG")
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty())
-                .map(Into::into),
             mcp_lease_ttl: Duration::from_secs(mcp_lease_ttl_secs),
             max_active_leases_per_member,
             planner_can_create_tasks,

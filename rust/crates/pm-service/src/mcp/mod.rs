@@ -7,14 +7,8 @@ mod orthogonal;
 pub mod planner_tools;
 pub use planner_tools::{PlannerToolsBackend, RepositoryPlannerTools};
 mod prover_tools;
-pub mod signatures;
 pub mod skeleton;
 mod tool_schema;
-pub mod toolkit;
-mod toolkit_annotate;
-pub mod toolkit_ops;
-mod toolkit_preconditions;
-mod toolkit_validate;
 
 use crate::auth::{AuthContext, VERIFIER_ROLES};
 use crate::live::tiers::{normalize_harness, normalize_model_id};
@@ -24,15 +18,10 @@ use crate::mcp::catalog::{
     is_planner_tool, is_prover_tool, tools_for_role, DECOMPOSITION_GUIDANCE, FAILURE_CLASSES,
     MCP_PROTOCOL_VERSIONS, NOTE_KINDS,
 };
-use crate::mcp::signatures::{
-    extension_module, signature_index_ready, tokenize_needle, SignatureError, SignatureIndex,
-    DEFAULT_RESULTS, MAX_QUERY_BYTES,
-};
 use crate::mcp::skeleton::{check_scoped_fragment, expand_skeleton, validate_module_names};
-use crate::mcp::toolkit::{ToolkitCatalog, ToolkitSearchFilters};
 use crate::workbench::{
-    failure_summary, solvability, tags as split_paused_tags, BaseImportsOnly, ImportEvidence,
-    ImportReadiness,
+    extension_module, failure_summary, solvability, tags as split_paused_tags, BaseImportsOnly,
+    ImportEvidence,
 };
 use pm_data::{DataError, McpProverRepository, NodeWriteRepository};
 use pm_domain::{
@@ -108,24 +97,8 @@ pub enum McpOutcome {
     NotificationAccepted,
 }
 
-/// Operator-selected catalogs are read once during startup, bounded even if a file grows.
-fn read_catalog_file(path: &std::path::Path) -> Result<String, String> {
-    use std::io::Read;
-    const MAX_BYTES: u64 = 64 * 1024 * 1024;
-    let metadata = std::fs::metadata(path).map_err(|e| format!("catalog metadata: {e}"))?;
-    if !metadata.is_file() || metadata.len() > MAX_BYTES {
-        return Err("expected a catalog file of at most 64 MiB".into());
-    }
-    let file = std::fs::File::open(path).map_err(|e| format!("open catalog: {e}"))?;
-    let mut raw = String::new();
-    file.take(MAX_BYTES + 1)
-        .read_to_string(&mut raw)
-        .map_err(|e| format!("read catalog: {e}"))?;
-    if raw.len() as u64 > MAX_BYTES {
-        return Err("catalog exceeds 64 MiB".into());
-    }
-    Ok(raw)
-}
+/// Maximum byte length of a verified-lemma search query.
+const MAX_QUERY_BYTES: usize = 256;
 
 /// Default countdown-free lease TTL for Planner/Admin sessions (30 days).
 pub const PLANNER_DEFAULT_LEASE_TTL_SECONDS: f64 = 30.0 * 24.0 * 3600.0;
@@ -138,8 +111,6 @@ pub struct McpConfig {
     pub max_active_leases_per_member: Option<i64>,
     pub native_decomposition: bool,
     pub model_tiers: ModelTierCatalog,
-    pub signature_index: Arc<SignatureIndex>,
-    pub toolkit_catalog: Arc<ToolkitCatalog>,
     pub import_evidence: Arc<dyn ImportEvidence>,
     pub observed_verifier_ready: bool,
     pub planner_tools: Option<Arc<dyn PlannerToolsBackend>>,
@@ -170,8 +141,6 @@ impl Default for McpConfig {
             max_active_leases_per_member: None,
             native_decomposition: false,
             model_tiers: ModelTierCatalog::default(),
-            signature_index: Arc::new(SignatureIndex::empty()),
-            toolkit_catalog: Arc::new(ToolkitCatalog::empty_unavailable()),
             import_evidence: Arc::new(BaseImportsOnly),
             observed_verifier_ready: false,
             planner_tools: None,
@@ -180,16 +149,6 @@ impl Default for McpConfig {
 }
 
 impl McpConfig {
-    pub fn with_signature_index(mut self, index: Arc<SignatureIndex>) -> Self {
-        self.signature_index = index;
-        self
-    }
-
-    pub fn with_toolkit_catalog(mut self, catalog: Arc<ToolkitCatalog>) -> Self {
-        self.toolkit_catalog = catalog;
-        self
-    }
-
     pub fn with_import_evidence(mut self, evidence: Arc<dyn ImportEvidence>) -> Self {
         self.import_evidence = evidence;
         self.observed_verifier_ready = true;
@@ -403,13 +362,6 @@ fn sanitize_compiler_observation(args: &Value, field: &str) -> Result<String, Do
         )));
     }
     Ok(cleaned)
-}
-
-fn signature_error_to_native(err: SignatureError) -> NativeToolError {
-    match err {
-        SignatureError::Permission(msg) => NativeToolError::Rpc(-32003, msg),
-        SignatureError::BadRequest(msg) => NativeToolError::Domain(DomainError::BadRequest(msg)),
-    }
 }
 
 const PEER_POLICY: &str =

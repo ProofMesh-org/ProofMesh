@@ -23,10 +23,7 @@ use pm_domain::{
 };
 use pm_service::{
     auth::{AuthContext, VERIFIER_ROLES},
-    mcp::{
-        planner_tools::PlannerToolsBackend, signatures::SignatureIndex, toolkit::ToolkitCatalog,
-        McpConfig, McpOutcome, McpService, McpSession,
-    },
+    mcp::{planner_tools::PlannerToolsBackend, McpConfig, McpOutcome, McpService, McpSession},
 };
 use serde_json::{json, Value};
 
@@ -315,48 +312,10 @@ async fn call_bad(
 }
 
 fn make_service(repo: RecordingRepo, native_decomposition: bool) -> McpService<RecordingRepo> {
-    let sig_index = Arc::new(
-        SignatureIndex::from_json_str(
-            &json!({
-                "revision": "rev-orth",
-                "modules": {
-                    "Custom.Allowed": [
-                        {"name": "demo_lemma", "type": "True"}
-                    ]
-                }
-            })
-            .to_string(),
-        )
-        .unwrap(),
-    );
-    let toolkit = Arc::new(
-        ToolkitCatalog::from_json_str(
-            &json!({
-                "schema_version": 1,
-                "revision": "0123456789abcdef0123456789abcdef01234567",
-                "source_repo": "https://github.com/ProofMesh-org/ProofMesh",
-                "lean_toolchain": "leanprover/lean4:v4.14.0",
-                "mathlib_rev": null,
-                "entries": [
-                    {
-                        "id": "demo-kit",
-                        "kind": "kit",
-                        "stage": "sieve",
-                        "summary": "Demo orthogonal kit",
-                        "import": "Custom.Allowed"
-                    }
-                ]
-            })
-            .to_string(),
-        )
-        .unwrap(),
-    );
     let config = McpConfig {
         native_decomposition,
         ..McpConfig::default()
     }
-    .with_signature_index(sig_index)
-    .with_toolkit_catalog(toolkit)
     .with_planner_tools(Arc::new(RecordingPlannerBackend));
     McpService::new(repo, config)
 }
@@ -559,20 +518,17 @@ async fn all_15_orthogonal_tools_route_every_mode_view_scope_and_action() {
     let fail = call_ok(&svc, &prover, "report_failure", args).await;
     assert_eq!(fail["status"], "OPEN");
 
-    // 8. search_knowledge: signatures, imports, toolkit, lemmas + bad scope.
-    let args = json!({"scope": "signatures", "task_id": "t1"});
-    let sigs = call_ok(&svc, &prover, "search_knowledge", args).await;
-    assert_eq!(sigs["signatures"][0]["name"], "demo_lemma");
-    let args = json!({"scope": "imports", "task_id": "t1", "query": "demo_lemma"});
-    let imp = call_ok(&svc, &prover, "search_knowledge", args).await;
-    assert_eq!(imp["signatures"][0]["name"], "demo_lemma");
-    let args = json!({"scope": "toolkit", "query": "demo"});
-    let tk = call_ok(&svc, &prover, "search_knowledge", args).await;
-    assert_eq!(tk["entries"][0]["id"], "demo-kit");
+    // 8. search_knowledge: lemmas works; retired signatures/imports/toolkit and bad scopes fail.
     let args = json!({"scope": "lemmas", "query": "n_verified"});
     let lemmas = call_ok(&svc, &prover, "search_knowledge", args).await;
     assert_eq!(lemmas["results"][0]["node_id"], "n_verified");
-    for bad in [json!({}), json!({"scope": "bogus", "query": "x"})] {
+    for bad in [
+        json!({}),
+        json!({"scope": "bogus", "query": "x"}),
+        json!({"scope": "signatures", "task_id": "t1"}),
+        json!({"scope": "imports", "task_id": "t1", "query": "demo_lemma"}),
+        json!({"scope": "toolkit", "query": "demo"}),
+    ] {
         call_bad(&svc, &prover, "search_knowledge", bad, "search_knowledge").await;
     }
 
@@ -895,12 +851,6 @@ async fn legacy_aliases_remain_callable_while_absent_from_tools_list() {
         ("list_replan_proposals", json!({"task_id": "t1"})),
         ("post_note", json!({"task_id": "t1", "content": "hi"})),
         ("list_notes", json!({"task_id": "t1"})),
-        ("get_allowed_import_signatures", json!({"task_id": "t1"})),
-        (
-            "search_task_imports",
-            json!({"task_id": "t1", "query": "demo"}),
-        ),
-        ("search_toolkit_catalog", json!({"query": "demo"})),
         ("search_verified_lemmas", json!({"query": "n_verified"})),
         ("list_failure_history", json!({"task_id": "t1"})),
         ("list_open_nodes", json!({"task_id": "t1"})),

@@ -60,7 +60,6 @@ async fn build_with_github(
                         member_tier_overrides: config.member_tier_overrides.clone(),
                     },
                 )
-                .with_patrol(Arc::new(repositories.clone()))
                 .with_sync_health(Arc::new(repositories.clone()))
                 .with_reflux_congestion(Arc::new(repositories.clone()))
                 .with_task_breaker(Arc::new(repositories.clone())),
@@ -108,17 +107,6 @@ async fn build_with_github(
                     shutdown_rx.clone(),
                 );
                 handles.push(reclaimer_handle);
-                if let Some(interval) = config.patrol_interval {
-                    tracing::info!(
-                        interval_secs = interval.as_secs(),
-                        "background result patrol loop enabled (#642)"
-                    );
-                    handles.push(spawn_patrol_loop(
-                        repositories.clone(),
-                        interval,
-                        shutdown_rx.clone(),
-                    ));
-                }
                 // #726 slice 2: reflux congestion pass; the loop itself is
                 // opt-in via the `reflux_congestion_enabled` switch.
                 handles.push(spawn_reflux_congestion_loop(
@@ -137,13 +125,6 @@ async fn build_with_github(
                 let handles = handles.into_iter().chain(consumer).collect();
                 BackgroundTasks::new(shutdown_tx, handles)
             } else {
-                if let Some(interval) = config.patrol_interval {
-                    tracing::warn!(
-                        interval_secs = interval.as_secs(),
-                        "PROOFMESH_RUST_PATROL_INTERVAL_SECS is set but background tasks are \
-                         disabled (PROOFMESH_RUST_BACKGROUND_TASKS); result patrol loop not started"
-                    );
-                }
                 BackgroundTasks::empty()
             };
 

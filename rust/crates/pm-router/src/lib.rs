@@ -27,7 +27,6 @@ pub use service::{
 };
 
 use std::collections::BTreeSet;
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -76,8 +75,7 @@ pub enum RouteCategory {
     /// Security-restricted account, invitation, agent-slot, and admin
     /// surfaces; always explicit opt-in and never implied by `core`.
     AccountAdminOptIn,
-    /// Optional platform business modules (`projects`, `patrol`); explicit
-    /// opt-in.
+    /// Optional platform business modules (`projects`); explicit opt-in.
     OptionalBusiness,
     /// Topic-specific read-only status adapters (`sync-health`,
     /// `reflux-congestion`, `task-breaker`); explicit opt-in via
@@ -98,9 +96,6 @@ pub enum RouteGroup {
     ProverAgents,
     /// Opt-in admin control plane: `/api/admin/{tokens,github,notices,maintenance,settings,overview}`.
     AdminControl,
-    /// Opt-in result patrol slice (#642): `/api/patrol/*` queue, digest and the
-    /// planner-gated review/run writes.
-    Patrol,
     /// Goldbach sync-health slice (#726): `GET /api/goldbach/sync-health`,
     /// the read-only discovery snapshot written by the background loop.
     SyncHealth,
@@ -140,7 +135,7 @@ impl RouteGroup {
     /// Standard host capability bundle (`PROOFMESH_CAPABILITIES=core`):
     /// core read routes plus the three core control-plane groups
     /// (`metrics`, `mcp`, `planner`). Excludes security-restricted
-    /// account/admin groups, optional modules (`projects`, `patrol`), and
+    /// account/admin groups, optional modules (`projects`), and
     /// topic adapters.
     pub const STANDARD_CORE: [Self; 9] = [
         Self::Health,
@@ -159,7 +154,7 @@ impl RouteGroup {
     pub const ACCOUNT_ADMIN_OPT_IN: [Self; 2] = [Self::ProverAgents, Self::AdminControl];
 
     /// Optional platform business modules; always explicit opt-in.
-    pub const OPTIONAL_BUSINESS: [Self; 2] = [Self::Projects, Self::Patrol];
+    pub const OPTIONAL_BUSINESS: [Self; 1] = [Self::Projects];
 
     /// Topic-specific Goldbach operational read routes (`goldbach-ops` bundle);
     /// explicit opt-in until externalized by the adapter boundary (#877).
@@ -167,7 +162,7 @@ impl RouteGroup {
         [Self::SyncHealth, Self::RefluxCongestion, Self::TaskBreaker];
 
     /// Every route group wired in this build.
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 15] = [
         Self::Health,
         Self::Runtime,
         Self::ClusterLive,
@@ -179,7 +174,6 @@ impl RouteGroup {
         Self::Planner,
         Self::ProverAgents,
         Self::AdminControl,
-        Self::Patrol,
         Self::SyncHealth,
         Self::RefluxCongestion,
         Self::TaskBreaker,
@@ -199,7 +193,7 @@ impl RouteGroup {
             | Self::Tasks => RouteCategory::CoreRead,
             Self::Metrics | Self::Mcp | Self::Planner => RouteCategory::CoreControl,
             Self::ProverAgents | Self::AdminControl => RouteCategory::AccountAdminOptIn,
-            Self::Projects | Self::Patrol => RouteCategory::OptionalBusiness,
+            Self::Projects => RouteCategory::OptionalBusiness,
             Self::SyncHealth | Self::RefluxCongestion | Self::TaskBreaker => {
                 RouteCategory::TopicAdapter
             }
@@ -217,7 +211,6 @@ impl RouteGroup {
             Self::Tasks => "/api/tasks",
             Self::ProverAgents => "/api/me/agents",
             Self::AdminControl => "/api/admin/tokens",
-            Self::Patrol => "/api/patrol/candidates",
             Self::SyncHealth => "/api/goldbach/sync-health",
             Self::RefluxCongestion => "/api/goldbach/reflux-congestion",
             Self::TaskBreaker => "/api/goldbach/task-breaker",
@@ -239,7 +232,6 @@ impl RouteGroup {
             Self::Tasks => "tasks",
             Self::ProverAgents => "agents",
             Self::AdminControl => "admin-control",
-            Self::Patrol => "patrol",
             Self::SyncHealth => "sync-health",
             Self::RefluxCongestion => "reflux-congestion",
             Self::TaskBreaker => "task-breaker",
@@ -261,7 +253,6 @@ impl RouteGroup {
             "tasks" => Ok(Self::Tasks),
             "agents" | "me-agents" => Ok(Self::ProverAgents),
             "admin-control" | "admin" => Ok(Self::AdminControl),
-            "patrol" => Ok(Self::Patrol),
             "sync-health" | "goldbach-sync" => Ok(Self::SyncHealth),
             "reflux-congestion" | "goldbach-reflux" => Ok(Self::RefluxCongestion),
             "task-breaker" | "goldbach-breaker" => Ok(Self::TaskBreaker),
@@ -306,7 +297,7 @@ impl std::fmt::Display for RouteGroup {
 ///
 /// Single source of truth shared by `build_router` and the `pm-host`
 /// configuration check, so a group cannot be "declared but unwired".
-pub const WIRED_GROUPS: [RouteGroup; 16] = RouteGroup::ALL;
+pub const WIRED_GROUPS: [RouteGroup; 15] = RouteGroup::ALL;
 
 mod state;
 pub use state::AppState;

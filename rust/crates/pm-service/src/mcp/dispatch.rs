@@ -877,90 +877,16 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                     .await
                     .map_err(DataError::into_domain)?
                     .ok_or_else(|| DomainError::NotFound(format!("task {task_id}")))?;
-                // A task with pinned builds must never inherit the deployment's unrelated index.
-                let empty_index = SignatureIndex::empty();
-                let index = self
-                    .config
-                    .signature_index
-                    .for_task(&bundle.task.trusted_module_versions)
-                    .unwrap_or(&empty_index);
                 let verification_job_access = self
                     .verification_job_access_for_overview(session, &bundle)
                     .await;
                 Ok(build_task_overview_payload(
                     &bundle,
                     self.config.import_evidence.as_ref(),
-                    index,
                     &verification_job_access,
                     now,
                 ))
             }
-            "get_allowed_import_signatures" => {
-                reject_embedded_credentials(args)?;
-                let task_id = validate_task_id(required_str(args, "task_id")?)?;
-                let module_name = optional_present_str(args, "module_name")?;
-                let offset = optional_i64(args, "offset")?.unwrap_or(0);
-                let scope = self
-                    .repo
-                    .get_task_scope(task_id)
-                    .await
-                    .map_err(DataError::into_domain)?
-                    .ok_or_else(|| DomainError::NotFound(format!("task {task_id}")))?;
-                let index = self
-                    .config
-                    .signature_index
-                    .for_task(&scope.trusted_module_versions)
-                    .ok_or_else(|| {
-                        DomainError::ServiceUnavailable(
-                            "signature index is unavailable for this pinned task".into(),
-                        )
-                    })?;
-                index
-                    .page(
-                        &scope.allowed_imports,
-                        &scope.module_name,
-                        module_name,
-                        offset,
-                    )
-                    .map_err(signature_error_to_native)
-            }
-            "search_task_imports" => {
-                reject_embedded_credentials(args)?;
-                let task_id = validate_task_id(required_str(args, "task_id")?)?;
-                let query = required_str(args, "query")?;
-                let limit = optional_i64(args, "limit")?.unwrap_or(DEFAULT_RESULTS);
-                let module_prefix = optional_present_str(args, "module_prefix")?;
-                let offset = optional_i64(args, "offset")?.unwrap_or(0);
-                let scope = self
-                    .repo
-                    .get_task_scope(task_id)
-                    .await
-                    .map_err(DataError::into_domain)?
-                    .ok_or_else(|| DomainError::NotFound(format!("task {task_id}")))?;
-                let index = self
-                    .config
-                    .signature_index
-                    .for_task(&scope.trusted_module_versions)
-                    .ok_or_else(|| {
-                        DomainError::ServiceUnavailable(
-                            "signature index is unavailable for this pinned task".into(),
-                        )
-                    })?;
-                index
-                    .search(
-                        &scope.allowed_imports,
-                        &scope.module_name,
-                        query,
-                        limit,
-                        module_prefix,
-                        offset,
-                    )
-                    .map_err(signature_error_to_native)
-            }
-            "search_toolkit_catalog" => self
-                .toolkit_catalog_search(args)
-                .await
-                .map_err(NativeToolError::Domain),
             "search_verified_lemmas" => self
                 .search_verified_lemmas(args)
                 .await

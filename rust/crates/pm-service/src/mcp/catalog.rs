@@ -5,7 +5,8 @@
 pub const MCP_PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26"];
 
 pub const DECOMPOSITION_GUIDANCE: &str = "Before decomposing, inspect task failure history \
-    (inspect_task view='failures') and search references (search_knowledge scope='toolkit'). \
+    (inspect_task view='failures') and search references via /api/v4/projects/{project}/knowledge \
+    or search_knowledge(scope='lemmas'). \
     Treat papers as leads, never Lean axioms. Establish the mathematical route, test boundaries \
     and counterexamples, require strict Lean checks, and record difficulty and routing.";
 
@@ -33,7 +34,7 @@ pub const CANONICAL_PROVER_TOOLS: &[&str] = &[
 /// Combined with `CANONICAL_PROVER_TOOLS`, Planner/Admin see 15 orthogonal tools.
 pub const CANONICAL_PLANNER_TOOLS: &[&str] = &["manage_task", "update_node"];
 
-/// 27 legacy Prover MCP tools kept callable as 1-release aliases in `tools/call`
+/// 24 legacy Prover MCP tools kept callable as 1-release aliases in `tools/call`
 /// (`docs/INTERFACE_CONTRACT.md` §3).
 pub const PROVER_TOOLS: &[&str] = &[
     "get_decomposition_guide",
@@ -45,9 +46,6 @@ pub const PROVER_TOOLS: &[&str] = &[
     "report_presence",
     "post_note",
     "list_notes",
-    "get_allowed_import_signatures",
-    "search_task_imports",
-    "search_toolkit_catalog",
     "search_verified_lemmas",
     "list_failure_history",
     "list_open_nodes",
@@ -107,10 +105,10 @@ pub struct LegacyToolAlias {
     pub retirement_target: &'static str,
 }
 
-/// Complete registry of all 41 pure legacy MCP tool aliases kept callable for
+/// Complete registry of all 38 pure legacy MCP tool aliases kept callable for
 /// one compatibility release (`docs/INTERFACE_CONTRACT.md` §3.2).
 pub const LEGACY_TOOL_ALIASES: &[LegacyToolAlias] = &[
-    // --- Prover aliases mapped to canonical orthogonal tools (19) ---
+    // --- Prover aliases mapped to canonical orthogonal tools (16) ---
     LegacyToolAlias {
         legacy_name: "claim_next_node",
         canonical_replacement: "claim_node (omit node_id)",
@@ -158,27 +156,6 @@ pub const LEGACY_TOOL_ALIASES: &[LegacyToolAlias] = &[
         canonical_replacement: "decompose_node(mode=\"refinement\")",
         min_role: "prover",
         known_callers: "legacy Prover/Planner agents",
-        retirement_target: "v4.1",
-    },
-    LegacyToolAlias {
-        legacy_name: "get_allowed_import_signatures",
-        canonical_replacement: "search_knowledge(scope=\"signatures\")",
-        min_role: "prover",
-        known_callers: "legacy Prover agents",
-        retirement_target: "v4.1",
-    },
-    LegacyToolAlias {
-        legacy_name: "search_task_imports",
-        canonical_replacement: "search_knowledge(scope=\"imports\")",
-        min_role: "prover",
-        known_callers: "legacy Prover agents",
-        retirement_target: "v4.1",
-    },
-    LegacyToolAlias {
-        legacy_name: "search_toolkit_catalog",
-        canonical_replacement: "search_knowledge(scope=\"toolkit\")",
-        min_role: "prover",
-        known_callers: "legacy Prover/Planner agents, mcp_planner_pg",
         retirement_target: "v4.1",
     },
     LegacyToolAlias {

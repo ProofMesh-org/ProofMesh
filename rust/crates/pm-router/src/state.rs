@@ -20,9 +20,6 @@ pub struct AppState {
     pub(super) host_started_at: Option<f64>,
     pub(super) online_window_seconds: f64,
     pub(super) web: Option<Arc<dyn pm_service::account::web::WebFlow>>,
-    /// Single-flight flag for `POST /api/patrol/run`, scoped to this state
-    /// (#687 review: never a process-global static).
-    pub(super) patrol_run_in_flight: Arc<AtomicBool>,
     /// Short-TTL cache for the emergency `host_maintenance` switch (#806).
     pub(super) maintenance_gate: Arc<middleware::MaintenanceGate>,
     /// Serializes admin maintenance writes with their cache update so two
@@ -64,7 +61,6 @@ impl AppState {
             host_started_at: None,
             online_window_seconds: DEFAULT_ONLINE_WINDOW_SECONDS,
             web: None,
-            patrol_run_in_flight: Arc::new(AtomicBool::new(false)),
             maintenance_gate: Arc::new(middleware::MaintenanceGate::new()),
             maintenance_admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         }

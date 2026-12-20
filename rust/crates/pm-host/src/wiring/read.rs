@@ -210,30 +210,6 @@ where
             .await
     }
 
-    async fn patrol_queue(
-        &self,
-        auth: &AuthContext,
-        query: &pm_service::patrol::PatrolQueueQuery,
-    ) -> Result<Value, DomainError> {
-        self.patrol_service()?.patrol_queue(auth, query).await
-    }
-
-    async fn patrol_digest(&self, auth: &AuthContext) -> Result<Value, DomainError> {
-        self.patrol_service()?.patrol_digest(auth).await
-    }
-
-    async fn patrol_review(
-        &self,
-        input: &pm_service::patrol::PatrolReviewInput,
-        now: f64,
-    ) -> Result<Value, DomainError> {
-        self.patrol_service()?.patrol_review(input, now).await
-    }
-
-    async fn patrol_run(&self, now: f64) -> Result<Value, DomainError> {
-        self.patrol_service()?.patrol_run(now).await
-    }
-
     async fn sync_health(&self, _auth: &AuthContext) -> Result<Value, DomainError> {
         // The route handler already authorized ReadRoute::SyncHealth.
         self.sync_health_service()?

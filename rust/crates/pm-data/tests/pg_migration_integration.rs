@@ -164,6 +164,7 @@ async fn run_contract(
         "verification_attempt_receipts",
         "module_build_jobs",
         "verifier_host",
+        "patrol_candidates",
     ] {
         let found: Option<String> = sqlx::query_scalar("SELECT to_regclass($1)::text")
             .bind(retired)
@@ -237,15 +238,17 @@ async fn run_contract(
     assert!(second.adopted_versions.is_empty());
     assert_eq!(second.highest_version, latest);
     assert!(second.baseline_recorded);
-    let resurrected: Option<String> =
-        sqlx::query_scalar("SELECT to_regclass('verification_jobs')::text")
+    for retired in ["verification_jobs", "patrol_candidates"] {
+        let resurrected: Option<String> = sqlx::query_scalar("SELECT to_regclass($1)::text")
+            .bind(retired)
             .fetch_one(pool.pool())
             .await
             .unwrap();
-    assert!(
-        resurrected.is_none(),
-        "second apply must not resurrect tables dropped by migration 0026"
-    );
+        assert!(
+            resurrected.is_none(),
+            "second apply must not resurrect dropped table {retired}"
+        );
+    }
 
     // Empty-board housekeeping must really acquire leadership. A standby
     // returning zero would not demonstrate that the migrated schema works.
