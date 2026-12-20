@@ -378,7 +378,9 @@ async fn check_mcp_planner(config: HostConfig, rolled_back: HostConfig, fixture:
         .uri("/api/tasks/T-e2e/policy")
         .header(header::AUTHORIZATION, "Bearer tok-plan")
         .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(json!({"priority": 50, "tags": ["smoke"]}).to_string()))
+        .body(Body::from(
+            json!({"priority": 50, "tags": ["smoke"]}).to_string(),
+        ))
         .expect("policy req");
     let (status, _, body) = call(app.clone(), policy_req).await;
     assert_eq!(status, StatusCode::OK);
