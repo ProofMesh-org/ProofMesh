@@ -80,22 +80,6 @@ jobs:
         env:
           PG_CONTAINER_ID: ${{ job.services.postgres.id }}
         run: bash scripts/run_native_pg_tests.sh
-      - name: Check out the staging Python fallback for the MCP contract
-        uses: actions/checkout@v4
-        with:
-          ref: 5f9530f3eb5fd0ba2c94d26f1b7f4baf23afc8b8
-          path: .compat-host
-          sparse-checkout: proofmesh
-          persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-      - name: Install psycopg for historical Python fallback comparison
-        run: python3 -m pip install "psycopg[binary]"
-      - name: Check get_task_summary over the Rust and Python compatibility route
-        run: |
-          cargo build --manifest-path rust/Cargo.toml --locked -p pm-host
-          cargo run --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-summary-compat -- rust/target/debug/pm-host "$GITHUB_WORKSPACE/.compat-host"
       - name: Check the minimum supported Rust version
         run: |
           set -euo pipefail

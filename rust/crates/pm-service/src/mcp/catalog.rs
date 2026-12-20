@@ -285,7 +285,7 @@ pub const LEGACY_TOOL_ALIASES: &[LegacyToolAlias] = &[
         legacy_name: "get_task_summary",
         canonical_replacement: "inspect_task(view=\"summary\")",
         min_role: "planner",
-        known_callers: "check-summary-compat, legacy Planner agents",
+        known_callers: "legacy Planner agents",
         retirement_target: "v4.1",
     },
     LegacyToolAlias {

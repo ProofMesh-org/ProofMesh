@@ -3,9 +3,9 @@
 //! Run from the Engine root (or pass `--root`). ZIP_STORED uses the workspace's
 //! existing ZIP writer without a compressor or external Python executable.
 //! Hashes and sizes in the descriptor describe this build's actual archive.
-//! The Engine deployment script and compatibility matrix verify its accompanying
-//! SHA; the image runs it with `python3 -I`. The Client Worker installer checks
-//! the declared size and hash; these consumers do not pin a compression method.
+//! The Engine deployment script verifies its accompanying SHA; the image runs
+//! it with `python3 -I`. The Client Worker installer checks the declared size
+//! and hash; these consumers do not pin a compression method.
 //! A Client switching from a deflated artifact will detect the new SHA as an update.
 #[path = "build_worker/imports.rs"]
 mod imports;

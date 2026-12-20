@@ -122,7 +122,7 @@ fn runtime_file(path: &str) -> bool {
         })
 }
 
-// Keep exceptions local to existing compatibility probes, never a whole Rust binary.
+// Keep exceptions local to existing test and recipe checks, never a whole Rust binary.
 fn forbidden(path: &str, line: &str) -> bool {
     static PY: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)\b(?:libpython|python|pypy|pip|pyo3|cpython|rustpython|virtualenv)[\d.]*\b|\.py[zc]?\b").unwrap()
@@ -141,13 +141,8 @@ fn forbidden(path: &str, line: &str) -> bool {
         return !matches!(
             (path, line),
             (
-                "rust/tools/pm-tools/src/bin/check-compat-matrix.rs",
-                r#".unwrap_or_else(|| if cfg!(windows) { "python" } else { "python3" }.into()),"#
-            ) | (
-                "rust/tools/pm-tools/src/bin/check-summary-compat.rs"
-                    | "rust/tools/pm-tools/src/build_worker/imports.rs",
+                "rust/tools/pm-tools/src/build_worker/imports.rs",
                 r#"let python = std::env::var_os("PROOFMESH_TEST_PYTHON").unwrap_or_else(|| "python3".into());"#
-                    | r#"let python = env::var_os("PROOFMESH_TEST_PYTHON").unwrap_or_else(|| "python3".into());"#
             ) | (
                 "rust/tools/pm-tools/src/bin/check-verifier-image.rs",
                 r##"r#"ENTRYPOINT ["python3", "-I", "/opt/proofmesh/worker.pyz"]"#,"##
@@ -199,7 +194,7 @@ fn catches_runtime_regressions() {
             r#"Command::new("python")"#,
         ),
         (
-            "rust/tools/pm-tools/src/bin/check-summary-compat.rs",
+            "rust/tools/pm-tools/src/build_worker/imports.rs",
             r#"cmd.arg("python3");"#,
         ),
         (

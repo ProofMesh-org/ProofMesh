@@ -163,8 +163,8 @@ JSON-RPC `-32003`，绝不放宽权限）。
 
 ### 3.2 一周期旧工具名兼容别名（仅 `tools/call`）
 
-为保证现有 Prover/Planner 客户端、`ProofMesh-client`、`scripts/e2e_participant.py` 与
-`check-summary-compat` 零破坏过渡，`tools/call` 仍保留原 47 个原生工具名的兼容路由并执行同等
+为保证现有 Prover/Planner 客户端、`ProofMesh-client` 与 `scripts/e2e_participant.py`
+零破坏过渡，`tools/call` 仍保留原 47 个原生工具名的兼容路由并执行同等
 RBAC（调用纯旧别名时记录 `tracing::debug!` 提示，但不改变 JSON-RPC 响应格式）；它们不再出现在
 `tools/list` 中。已退役工具（如 `list_exploration`、`reflect_route`、`run_red_team_audit`）继续
 返回 JSON-RPC `-32602`。
@@ -199,7 +199,7 @@ RBAC（调用纯旧别名时记录 `tracing::debug!` 提示，但不改变 JSON-
 | Prover 映射 | `propose_replan` / `list_replan_proposals` | `replan_node(action="propose" \| "list")` | `prover` | 旧 Prover/Planner Agent | `v4.1` |
 | Prover 独立（3） | `get_decomposition_guide` / `report_presence` / `get_model_tiers` | `initialize.instructions` / `claim_node(model_id, harness)` / `GET /api/models/tiers` | `prover` | `proofmesh-client`, 旧 Prover 提示词与脚本 | `v4.1` |
 | Planner 映射（11） | `list_tasks` / `get_dispatch_queue` | `list_work(view="tasks" \| "dispatch_queue")` | `planner` | 旧 Planner Agent | `v4.1` |
-| Planner 映射 | `get_task_summary` / `get_task_overview` / `get_merged_proof` | `inspect_task(view="summary" \| "overview" \| "merged")` | `planner` | `check-summary-compat`, 旧 Planner Agent | `v4.1` |
+| Planner 映射 | `get_task_summary` / `get_task_overview` / `get_merged_proof` | `inspect_task(view="summary" \| "overview" \| "merged")` | `planner` | 旧 Planner Agent | `v4.1` |
 | Planner 映射 | `create_task` / `update_task_policy` | `manage_task(action="create" \| "update_policy")` | `planner` | 旧 Planner Agent | `v4.1` |
 | Planner 映射 | `set_node_guidance` / `set_node_routing` / `set_node_dispatch` / `force_release_node` | `update_node(action="guidance" \| "routing" \| "dispatch" \| "force_release")` | `planner` | 旧 Planner Agent | `v4.1` |
 | Planner 独立（6） | `review_replan_proposal`, `resolve_failure_aggregate`, `get_cluster_verifiers`, `review_count_counterexample`, `get_leaderboard`, `get_task_credits` | 对应 Web 控制台 / HTTP 端点 | `planner` | 旧 Planner 运维脚本 | `v4.1` |
@@ -329,21 +329,7 @@ cargo run --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-host-
 
 也可通过 `PROOFMESH_BASE_URL` 指定地址。传入 `--task-id <任务 ID>` 可额外核对同一条已知任务出现在成员任务列表和公开快照中。
 
-Rust CI 还通过 `pm-tools` 的 `check-summary-compat` 启动本分支的 `pm-host`、固定版本的 Python 兼容 Host 和临时 PostgreSQL schema。该工具仅将 Python 兼容 Host 作为被测 HTTP fallback，不依赖 Python 驱动测试流程。它通过 `POST /mcp` 暂停一个开放节点，检查 `get_task_summary` 的开放数从 1 变为 0、暂停数从 0 变为 1，按节点 ID 查询仍返回 `OPEN`。
-
-在仓库根目录运行以下命令复现。`PROOFMESH_DATABASE_URL` 指向可创建临时 schema 的 PG16 测试库。历史 Host 需要安装 `psycopg` 的 Python 3.11+ 环境，可通过 `PROOFMESH_TEST_PYTHON` 选择解释器。工具只向回环地址发送合成任务，并在正常结束和检查失败时清理子进程和临时 schema。
-
-```sh
-compat_checkout=$(mktemp -d)
-git archive 5f9530f3eb5fd0ba2c94d26f1b7f4baf23afc8b8 proofmesh | tar -x -C "$compat_checkout"
-cargo build --locked --manifest-path rust/Cargo.toml -p pm-host
-cargo run --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-summary-compat -- \
-  rust/target/debug/pm-host "$compat_checkout"
-```
-
-退出码 0 时输出 `PASS get_task_summary via pm-host and Python fallback`。工具对两个端点分别检查同一任务的计数和节点详情；缺字段、错误的开放或暂停数、HTTP 或 MCP 错误均使检查返回非零。
-
-在 PG16 上以 `be73108` 的原驱动和此 Rust 驱动分别运行同一个 `5f9530f3` 测试 Host，两者均返回 0，且最后一行相同。对该历史源码的临时副本，将 `service.py` 中摘要返回值的 `paused_count=paused_node_count(totals)` 改名为 `changed_paused_count=paused_node_count(totals)`，两个驱动均返回 1。原驱动报告 `KeyError: 'paused_count'`，Rust 驱动报告 `Python fallback before dispatch pause: /paused_count: expected 0, got missing`。
+`get_task_summary` / `inspect_task(view="summary")` 的计数与暂停语义由 Rust 工作区原生 PostgreSQL 16 契约测试保障（历史 Python 兼容 Host 对比工具已随 #1011 退役）。
 
 ## Goldbach 贡献分与到账记录（#507）
 

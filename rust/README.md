@@ -33,11 +33,11 @@ cargo test --manifest-path rust/Cargo.toml --workspace
 
 ### Retired reference tools (#498)
 
-The following five Python scripts were retired after comparing their contracts at `c60fb7cd648aa45699d112d8d853399f3cb89a3f`. Use a separate checkout at that revision for historical comparisons. The current workspace contains native gates and fixtures. The matrix builds the Worker zipapp using the Rust builder in a bounded subprocess. Executing a registered Python client still needs Python. Run `cargo test --locked --manifest-path rust/Cargo.toml -p pm-tools --test compat_matrix` to check the native build, a forbidden Worker dependency and a missing `worker_ref`.
+The following five Python scripts were retired after comparing their contracts at `c60fb7cd648aa45699d112d8d853399f3cb89a3f`. Use a separate checkout at that revision for historical comparisons. The current workspace contains native gates and fixtures.
 
 | Historical script under `scripts/` | `pm-tools` binary | Comparison on the pinned revision |
 | --- | --- | --- |
-| `check_compat_matrix.py` | `check-compat-matrix` | Default report matched, exit 0. A web artifact with a bad SHA-256 sidecar produced identical failure reports, exit 1. Missing inputs stayed skipped. |
+| `check_compat_matrix.py` | *(retired in #1011)* | Previously ported to Rust and compared at `c60fb7cd`; retired in #1011 after Python Host (#387) and Fallback proxy (#967) removal. |
 | `check_host_contract.py` | `check-host-contract` | Loopback success and seven deliberately broken fixture responses matched, including missing fields, redaction and status errors. |
 | `check_rust_layers.py` | `check-rust-layers` | Exact stdout, stderr and exit status for clean, missing and forbidden dependency fixtures plus self-test. |
 | `check_verifier_image.py` | `check-verifier-image` | Parsed JSON matched on the current recipe (0), missing checksum command (1) and wrong UID (1). `tests/test_worker_bundle.py::test_repo_gates_verifier_image` moved to the native CLI test `verifier_recipe_cli`. |
