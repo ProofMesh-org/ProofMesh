@@ -72,15 +72,11 @@ pub(crate) fn parse_release_metadata_str(content: &str) -> (Option<String>, Opti
             continue;
         };
         match key.trim() {
-            "sha" | "commit" | "engine" => {
-                if commit.is_none() {
-                    commit = sanitize_build_commit(value);
-                }
+            "sha" | "commit" | "engine" if commit.is_none() => {
+                commit = sanitize_build_commit(value);
             }
-            "deployed_at" => {
-                if deployed_at.is_none() {
-                    deployed_at = sanitize_deployed_at(value);
-                }
+            "deployed_at" if deployed_at.is_none() => {
+                deployed_at = sanitize_deployed_at(value);
             }
             _ => {}
         }
