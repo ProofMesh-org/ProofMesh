@@ -161,6 +161,7 @@ fn new_work(id: &str, source: Option<&str>) -> Action {
             delivery_id: s.into(),
             version: 1,
         }),
+        sources: Vec::new(),
     })
 }
 
@@ -337,11 +338,13 @@ async fn concurrent_claim_expiry_and_receipt_replay() {
     let link = || f.run("owner", new_work("followup", Some(id)));
     let (a, b) = tokio::join!(link(), link());
     assert_eq!(a.unwrap(), b.unwrap());
-    assert!(matches!(
-        f.run("owner", new_work("duplicate", Some(id))).await,
-        Err(DomainError::Conflict(_))
-    ));
-    assert_eq!(f.count("work.created").await, 2);
+    // One accepted decomposition delivery may fan out to another child work.
+    let duplicate = f
+        .run("owner", new_work("duplicate", Some(id)))
+        .await
+        .unwrap();
+    assert_eq!(duplicate["work_id"], "duplicate");
+    assert_eq!(f.count("work.created").await, 3);
     f.finish().await;
 }
 

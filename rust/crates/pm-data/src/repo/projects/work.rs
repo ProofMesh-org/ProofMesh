@@ -1,5 +1,5 @@
 use super::{cluster, conflict, event, DbResult};
-use pm_domain::projects::{Claim, NewWork};
+use pm_domain::projects::{Claim, NewWork, Source};
 use serde_json::{json, Value};
 use sqlx::PgConnection;
 use std::time::Duration;
@@ -22,12 +22,18 @@ pub(super) async fn create(
     .bind(&w.bench_id)
     .fetch_one(&mut *db)
     .await?;
-    let src = w.source.as_ref().map(|s| s.delivery_id.as_str());
-    let source_version = w.source.as_ref().map(|s| s.version);
+    let mut sources = w.effective_sources();
+    sources.sort_by(|a, b| {
+        a.delivery_id
+            .cmp(&b.delivery_id)
+            .then(a.version.cmp(&b.version))
+    });
+    let src = sources.first().map(|s| s.delivery_id.as_str());
+    let source_version = sources.first().map(|s| s.version);
     let receipt = json!({"project_id":p,"bench_id":w.bench_id,"work_id":w.work_id,
-        "manifest_version":w.manifest_version,"source":w.source});
+        "manifest_version":w.manifest_version,"source":sources.first(),"sources":sources});
     // Replay a committed create after the binding has changed or paused.
-    if existing(db, p, actor, w).await? {
+    if existing(db, p, actor, w, &sources).await? {
         return Ok(receipt);
     }
     if !enabled {
@@ -49,7 +55,7 @@ pub(super) async fn create(
     if !supported {
         return Err(conflict("unsupported_work_kind"));
     }
-    if let Some(source) = &w.source {
+    for source in &sources {
         // A reviewed version is terminal. Never trust a source status or
         // evidence supplied by the caller, even for cross-bench references.
         let accepted: bool = sqlx::query_scalar(
@@ -84,18 +90,46 @@ pub(super) async fn create(
     .execute(&mut *db)
     .await?;
     if inserted.rows_affected() == 1 {
+        for source in &sources {
+            sqlx::query(
+                "INSERT INTO pm_work_sources
+                    (project_id,work_id,source_delivery_id,source_version)
+                 VALUES ($1,$2,$3,$4)",
+            )
+            .bind(p)
+            .bind(&w.work_id)
+            .bind(&source.delivery_id)
+            .bind(source.version)
+            .execute(&mut *db)
+            .await?;
+        }
         event(db, p, &w.work_id, actor, "work.created", src).await?;
-    } else if !existing(db, p, actor, w).await? {
-        return Err(conflict("source_already_linked"));
+    } else if !existing(db, p, actor, w, &sources).await? {
+        return Err(conflict("work_id_conflict"));
     }
     Ok(receipt)
 }
 
-async fn existing(db: &mut PgConnection, p: &str, actor: &str, w: &NewWork) -> DbResult<bool> {
+async fn existing(
+    db: &mut PgConnection,
+    p: &str,
+    actor: &str,
+    w: &NewWork,
+    sources: &[Source],
+) -> DbResult<bool> {
+    let sources_json = Value::Array(
+        sources
+            .iter()
+            .map(|source| json!([source.delivery_id, source.version]))
+            .collect(),
+    );
     let same: Option<bool> = sqlx::query_scalar(
         "SELECT created_by=$3 AND bench_id=$4 AND manifest_version=$5
         AND kind=$6 AND title=$7 AND spec=$8 AND source_delivery_id IS NOT DISTINCT FROM $9
         AND source_version IS NOT DISTINCT FROM $10
+        AND (SELECT coalesce(jsonb_agg(jsonb_build_array(source_delivery_id, source_version)
+             ORDER BY source_delivery_id, source_version), '[]'::jsonb)
+             FROM pm_work_sources WHERE project_id=$1 AND work_id=$2) = $11::jsonb
         FROM pm_work_items WHERE project_id=$1 AND work_id=$2",
     )
     .bind(p)
@@ -106,8 +140,9 @@ async fn existing(db: &mut PgConnection, p: &str, actor: &str, w: &NewWork) -> D
     .bind(&w.kind)
     .bind(&w.title)
     .bind(&w.spec)
-    .bind(w.source.as_ref().map(|s| s.delivery_id.as_str()))
-    .bind(w.source.as_ref().map(|s| s.version))
+    .bind(sources.first().map(|s| s.delivery_id.as_str()))
+    .bind(sources.first().map(|s| s.version))
+    .bind(&sources_json)
     .fetch_optional(db)
     .await?;
     match same {
@@ -191,6 +226,14 @@ pub(super) async fn get(db: &mut PgConnection, p: &str, w: &str) -> DbResult<Val
                 'project_id',d.project_id,'work_id',d.work_id,'delivery_id',d.delivery_id,
                 'version',d.version,'evidence_level',d.evidence_level,'content_sha256',d.content_sha256,
                 'verification_status','unverified','review_status',d.review_status,'reviewer_id',d.reviewer_id) END,
+            'sources',(SELECT coalesce(jsonb_agg(jsonb_build_object(
+                'project_id',sd.project_id,'work_id',sd.work_id,'delivery_id',sd.delivery_id,
+                'version',sd.version,'evidence_level',sd.evidence_level,'content_sha256',sd.content_sha256,
+                'verification_status','unverified','review_status',sd.review_status,'reviewer_id',sd.reviewer_id
+                ) ORDER BY sd.delivery_id,sd.version),'[]'::jsonb)
+                FROM pm_work_sources s JOIN pm_deliveries sd
+                  ON (sd.project_id,sd.delivery_id,sd.version)=(s.project_id,s.source_delivery_id,s.source_version)
+                WHERE s.project_id=w.project_id AND s.work_id=w.work_id),
             'events',(SELECT coalesce(jsonb_agg(e ORDER BY e.event_id),'[]'::jsonb) FROM
                 (SELECT event_id,event_kind,actor_id,work_version,lease_epoch,delivery_id,created_at
                  FROM pm_work_events WHERE project_id=$1 AND work_id=$2 ORDER BY event_id DESC LIMIT 64) e))

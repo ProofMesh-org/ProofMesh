@@ -16,7 +16,7 @@
 | capability | `delivery_kinds.<kind>.auto_verify_capability`（主能力）与可选 `capabilities`（附加能力） | 清单元数据；离线配置组件用它匹配请求 | Host 只校验并保存这些字段的形状，**不据此调度验证**；不是权限；不产生验证结论 |
 | 交付 `delivery` | 作者针对一个工作版本提交的实验记录 | 有效租约持有者提交；项目成员可读（公开项目允许匿名只读） | 正文最多 64 KiB；同一作者、工作、`request_id` 重放规则见 §3.2 |
 | 复核 `review` | 另一名项目内规划者给出 `accepted` 或 `needs_revision` | 规划权限，且不能是交付作者 | `accepted` 只表示认可这条记录；`needs_revision` 让工作版本加一并重新开放 |
-| 引用 `source` | 新建工作时引用同项目内**已接受**的某个交付版本 | 项目内规划者 | 必须精确匹配 `{delivery_id, version}`；同一交付版本对同一目标研究台 + 工作种类最多建一项 |
+| 引用 `source` / `sources` | 新建工作时引用同项目内**已接受**的一个或多个交付版本 | 项目内规划者 | 每个来源必须精确匹配 `{delivery_id, version}`；一个交付可扇出多个不同 `work_id`，一个工作可用 `sources` 引用多个已接受交付做合并 |
 
 ### 哪些只是元数据，不会触发验证
 
@@ -280,9 +280,9 @@ curl -sS -X POST "$BASE/$PROJECT/work" \
   -d '{"work_id":"audit-1","bench_id":"config-demo","manifest_version":"0.1.0","kind":"config_audit","title":"复核这份探针记录","spec":{},"source":{"delivery_id":"'$DELIVERY_ID'","version":1}}'
 ```
 
-- `source` 只能引用**同项目**、`review_status=accepted` 且 `version` 精确匹配的交付；否则 409 `accepted_source_version_required`，跨项目则 404。
-- 同一创建者以同一 `work_id` 和完全相同的字段重放只建一次；同一交付版本对同一目标研究台 + 工作种类最多建一项，再来一项返回 409 `source_already_linked`。
-- 读新工作（`GET /$PROJECT/work/audit-1`）可从 `source` 取得 `project_id, work_id, delivery_id, version, evidence_level, content_sha256, verification_status("unverified"), review_status("accepted"), reviewer_id`；新工作仍是 `OPEN`、`unverified`，不会自动通过验证。需要原文时用 `source.delivery_id` 回查交付详情。
+- `source` 或 `sources` 只能引用**同项目**、`review_status=accepted` 且 `version` 精确匹配的交付；否则 409 `accepted_source_version_required`，跨项目则 404。`sources` 数组最多 64 项，不能与 `source` 同时给出，也不得重复同一交付版本。
+- 同一创建者以同一 `work_id` 和完全相同的字段重放只建一次。一个已接受交付可扇出创建多个不同 `work_id` 的子工作（例如骨架拆解），一个工作也可引用多个已接受交付（例如子证明合并）；不同 `work_id` 的创建不会因共享来源而被拒绝。
+- 读新工作（`GET /$PROJECT/work/audit-1`）可从 `sources` 取得全部来源的 `project_id, work_id, delivery_id, version, evidence_level, content_sha256, verification_status("unverified"), review_status("accepted"), reviewer_id`，`source` 保留首个来源以兼容旧调用方；新工作仍是 `OPEN`、`unverified`，不会自动通过验证。需要原文时用来源的 `delivery_id` 回查交付详情。
 
 ### 2.6 暂停、恢复、升级与回滚
 
@@ -398,7 +398,7 @@ curl -sS -X PUT "$BASE/$PROJECT/benches/config-demo" \
 | 409 `request_id_conflict` | 同一 `request_id` 改了字段。同一次提交重试必须原样重发；新的提交换新的 `request_id`。 |
 | 403 `self_review_forbidden` | 作者自审被拒（所有者也不例外）。换另一名项目内有规划权限的成员。 |
 | 409 `delivery_version_changed` / `delivery_already_reviewed` | 复核的 `version` 不是交付当前版本，或该交付已经以不同决定/说明复核过。先 GET 交付读回 `version` 与 `review_status`。 |
-| 409 `accepted_source_version_required` / `source_already_linked` | `source` 指向未接受或版本不精确的交付；或同一交付版本已对同一目标研究台+工作种类建过工作。 |
+| 409 `accepted_source_version_required` | `source` 或 `sources` 指向未接受、未复核或版本不精确的交付；确认交付已 `accepted` 且使用精确版本。 |
 | `pending=true` 列表是空的 / 看不到正文 | `pending=true` 只列当前版本 `SUBMITTED` 且复核 `pending` 的交付；列表投影不含正文、请求 ID、复核说明，需要按 ID 读详情。 |
 | 403 / 404 身份问题 | 写接口与回执重放要求项目内具名成员；管理员不是项目成员也返回 404；无成员身份的 Host 凭据、实例凭据、`pmx_*` 委派令牌与仅验证角色身份即使对公开只读接口也被拒；创建项目和工作还需要 `planner_can_create_tasks`。读私有项目的非成员/匿名得到 404 `project_resource_not_found`，公开项目只读 GET/HEAD 可匿名、未绑定 `pm_web_*` 会话或非项目成员具名用户访问。 |
 | 409 `dispatch_restricted` / 503 `host_maintenance` | 全局调度处于 `pause`/`focus` 时新认领被拒；维护期间项目读写返回 503。 |
@@ -406,7 +406,7 @@ curl -sS -X PUT "$BASE/$PROJECT/benches/config-demo" \
 | 原生 CLI 通过但 `PUT` 被拒 | CLI 只校验清单本身；外层绑定字段（`expected_revision`、`enabled`、未知字段）、权限、`revision` 冲突、同版不可变、整个请求体 128 KiB 上限由 Host 检查。 |
 | 404 `project_route_not_found` | `PROOFMESH_CAPABILITIES` 没启用 `projects`（未设置时默认只有 `core-read`；标准写法 `PROOFMESH_CAPABILITIES=core,projects`）或路由被关闭；由 `pm-router` 本地返回，不做转发。 |
 
-字段名速查：清单是 `schema_version, bench_id, version, display_name, work_kinds, delivery_kinds`；交付种类里是 `auto_verify_capability, capabilities, auto_accept_on_verify_pass`；创建项目用 `project_id, title, members, visibility`（`visibility` 可省，默认 `private`）；绑定用 `expected_revision, enabled, manifest`；建工作用 `work_id, bench_id, manifest_version, kind, title, spec, source`；认领用 `work_version, expected_epoch`；提交用 `work_version, lease_epoch, request_id, kind, input_fingerprint, config_sha256, evidence_level, content`；复核用 `version, decision, note`。
+字段名速查：清单是 `schema_version, bench_id, version, display_name, work_kinds, delivery_kinds`；交付种类里是 `auto_verify_capability, capabilities, auto_accept_on_verify_pass`；创建项目用 `project_id, title, members, visibility`（`visibility` 可省，默认 `private`）；绑定用 `expected_revision, enabled, manifest`；建工作用 `work_id, bench_id, manifest_version, kind, title, spec, source` 或 `sources`（互斥）；认领用 `work_version, expected_epoch`；提交用 `work_version, lease_epoch, request_id, kind, input_fingerprint, config_sha256, evidence_level, content`；复核用 `version, decision, note`。
 
 ## 5. 参考文件与自测
 

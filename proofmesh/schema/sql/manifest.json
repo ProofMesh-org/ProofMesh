@@ -190,6 +190,12 @@
       "name": "project-knowledge-entries",
       "sql": "migrations/0023-project-knowledge-entries.sql",
       "checksum": "fe69ef632308b912b4969b0719f1421c09b7043927b465ee9a0fb82d57b7fa0c"
+    },
+    {
+      "version": 24,
+      "name": "project-work-sources",
+      "sql": "migrations/0024-project-work-sources.sql",
+      "checksum": "3aa7685fc65b0ba8d9ef423be702240997927903dc0275fa59f404b4ce9192d1"
     }
   ]
 }

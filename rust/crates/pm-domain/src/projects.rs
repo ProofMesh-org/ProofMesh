@@ -41,7 +41,7 @@ pub struct Binding {
     pub manifest: Option<BenchManifest>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Source {
     pub delivery_id: String,
@@ -58,6 +58,20 @@ pub struct NewWork {
     pub title: String,
     pub spec: Value,
     pub source: Option<Source>,
+    #[serde(default)]
+    pub sources: Vec<Source>,
+}
+
+impl NewWork {
+    /// Legacy `source` is the single-source shorthand; `sources` is used for
+    /// decomposition fan-out or a merge over multiple accepted deliveries.
+    pub fn effective_sources(&self) -> Vec<Source> {
+        if let Some(source) = &self.source {
+            vec![source.clone()]
+        } else {
+            self.sources.clone()
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -407,6 +421,15 @@ impl ProjectAction {
                             .map_or(b.expected_revision > 0, |m| m.valid_for(bench))
                 }
                 Self::CreateWork(w) => {
+                    let mut seen_sources = BTreeSet::new();
+                    let source_ok = w.source.is_none() || w.sources.is_empty();
+                    let sources_ok = w.sources.len() <= 64
+                        && w.source.iter().chain(w.sources.iter()).all(|source| {
+                            id(&source.delivery_id)
+                                && source.version > 0
+                                && seen_sources
+                                    .insert((source.delivery_id.as_str(), source.version))
+                        });
                     id(&w.work_id)
                         && id(&w.bench_id)
                         && id(&w.manifest_version)
@@ -417,6 +440,8 @@ impl ProjectAction {
                         && w.source
                             .as_ref()
                             .is_none_or(|s| id(&s.delivery_id) && s.version > 0)
+                        && source_ok
+                        && sources_ok
                 }
                 Self::Work(key) | Self::Delivery(key) | Self::Knowledge(key) => id(key),
                 Self::Claim(work, c) => id(work) && c.work_version > 0 && c.expected_epoch >= 0,

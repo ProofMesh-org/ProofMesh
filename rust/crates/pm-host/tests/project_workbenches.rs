@@ -460,11 +460,9 @@ async fn review_and_link(host: &Host, id: &str) {
         host.post("Plan", "/alpha/work", &theorem, 200)
     );
     assert_eq!(link, replay);
-    theorem["work_id"] = json!("duplicate");
-    assert_eq!(
-        host.post("Plan", "/alpha/work", &theorem, 409).await["error"],
-        "source_already_linked"
-    );
+    // One decomposition delivery may fan out to multiple child work items.
+    theorem["work_id"] = json!("theorem-two");
+    host.post("Plan", "/alpha/work", &theorem, 200).await;
     let available = host.get("Ada", "/alpha/work?claimable=true", 200).await;
     let target = &available["items"][0];
     assert_eq!(target["work_id"], "theorem");
@@ -494,6 +492,98 @@ async fn review_and_link(host: &Host, id: &str) {
         .await;
     assert_eq!(lease["bench_id"], "lean4-proof");
     assert_eq!(lease["holder_id"], "Ada");
+
+    // A merge work item can reference multiple accepted child deliveries.
+    let second_work = json!({
+        "work_id": "z-second-proof",
+        "bench_id": "lean4-proof",
+        "manifest_version": "0.1.0",
+        "kind": "theorem_node",
+        "title": "Second child proof",
+        "spec": {}
+    });
+    host.post("Plan", "/alpha/work", &second_work, 200).await;
+    host.post(
+        "Ada",
+        "/alpha/work/z-second-proof/claim",
+        &json!({"work_version":1,"expected_epoch":0}),
+        200,
+    )
+    .await;
+    let second_report = json!({
+        "work_version": 1,
+        "lease_epoch": 1,
+        "request_id": "r-second",
+        "kind": "leaf_proof",
+        "input_fingerprint": format!("sha256:{CONFIG_SHA256}"),
+        "config_sha256": CONFIG_SHA256,
+        "evidence_level": "numerical",
+        "content": "second accepted child proof"
+    });
+    let second_receipt = host
+        .post(
+            "Ada",
+            "/alpha/work/z-second-proof/deliveries",
+            &second_report,
+            200,
+        )
+        .await;
+    let second_id = second_receipt["delivery_id"].as_str().unwrap();
+    host.post(
+        "Plan",
+        &format!("/alpha/deliveries/{second_id}/review"),
+        &json!({"version":1,"decision":"accepted","note":"Second child inspected"}),
+        200,
+    )
+    .await;
+
+    let merge = json!({
+        "work_id": "z-merge-proof",
+        "bench_id": "lean4-proof",
+        "manifest_version": "0.1.0",
+        "kind": "theorem_node",
+        "title": "Merge child proofs",
+        "spec": {},
+        "sources": [
+            {"delivery_id": second_id, "version": 1},
+            {"delivery_id": id, "version": 1}
+        ]
+    });
+    let merge_receipt = host.post("Plan", "/alpha/work", &merge, 200).await;
+    assert_eq!(merge_receipt["sources"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        host.post("Plan", "/alpha/work", &merge, 200).await,
+        merge_receipt
+    );
+    let merge_detail = host.get("Ada", "/alpha/work/z-merge-proof", 200).await;
+    let merge_sources = merge_detail["sources"].as_array().unwrap();
+    assert_eq!(merge_sources.len(), 2);
+    assert!(merge_sources
+        .iter()
+        .all(|source| source["review_status"] == "accepted"));
+    assert_eq!(
+        merge_detail["source"]["delivery_id"],
+        merge_receipt["sources"][0]["delivery_id"]
+    );
+
+    let mut both = merge.clone();
+    both["work_id"] = json!("bad-both");
+    both["source"] = json!({"delivery_id": id, "version": 1});
+    assert_eq!(
+        host.post("Plan", "/alpha/work", &both, 400).await["error"],
+        "invalid_project_request"
+    );
+    let mut duplicate_sources = merge.clone();
+    duplicate_sources["work_id"] = json!("bad-duplicate");
+    duplicate_sources["sources"] = json!([
+        {"delivery_id": id, "version": 1},
+        {"delivery_id": id, "version": 1}
+    ]);
+    assert_eq!(
+        host.post("Plan", "/alpha/work", &duplicate_sources, 400)
+            .await["error"],
+        "invalid_project_request"
+    );
 }
 
 async fn exercise(dsn: String, schema: String) {
