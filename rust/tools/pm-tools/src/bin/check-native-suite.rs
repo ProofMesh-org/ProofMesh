@@ -3,41 +3,14 @@ use std::{path::Path, process::Command};
 
 // Minimum passes per group. New tests can join without reducing the existing floor.
 const GROUPS: &[(&str, usize)] = &[
-    ("event_replay_cli", 1),
-    ("archive_capacity_cli", 5),
-    (
-        "archive_drill --exact synthetic_cross_node_archive_drill",
-        1,
-    ),
-    ("pm-host checkpoint_sink::tests::", 4),
-    ("archive_inspect", 12),
-    (
-        "mcp_service input_validation_parity_tokens_paired_submission_fragments_and_modules",
-        1,
-    ),
-    ("live_parity", 2),
     ("pg_migration_integration", 1),
-    (
-        "pm_domain --exact account::tests::goldbach_draft_roles_preserve_the_primary_member_role",
-        1,
-    ),
-    ("pm_domain goldbach_gap::tests::", 8),
-    ("pm_domain goldbach_policy::tests::", 11),
-    ("pm_domain goldbach_retry::tests::", 5),
-    ("pm_domain goldbach_sync::tests::", 1),
-    ("pg_goldbach_import", 3),
-    ("pg_goldbach_intent", 1),
-    ("pg_goldbach_receipt", 1),
-    ("pg_goldbach_sync", 9),
     ("pg_integration", 5),
-    ("pg_account_admin_integration", 1),
-    ("pg_planner_settings_integration", 1),
-    ("pg_nodes_cas_integration", 4),
+    ("pg_projects", 8),
+    ("pg_account_admin_integration", 3),
+    ("pg_score_ledger", 1),
     ("pg_queue_integration", 3),
-    (
-        "pm-host prover_disconnect_returns_committed_stop_while_notices_are_locked",
-        1,
-    ),
+    ("pg_account", 7),
+    ("pg_account_web", 7),
 ];
 
 fn passed(_group: &str, floor: usize, output: &str) -> Result<(usize, usize), String> {

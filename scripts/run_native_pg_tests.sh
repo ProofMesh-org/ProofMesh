@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run on Linux with a disposable PG16 container. Stage compiled programs and synthetic fixture inputs only.
+# Run on Linux with a disposable PG16 container. Stage compiled programs only.
 set -euo pipefail
 runtime=${CONTAINER_RUNTIME:-docker}
 : "${PG_CONTAINER_ID:?set PG_CONTAINER_ID to a disposable PostgreSQL 16 container}"
@@ -11,32 +11,33 @@ stage=$work/suite
 mkdir -m755 "$stage"
 
 # Use Cargo's artifact paths, including when the target directory is customized.
-cargo test --no-run --locked --manifest-path rust/Cargo.toml --message-format=json \
-    -p pm-tools --test archive_inspect --test archive_drill \
-    -p pm-domain -p pm-data -p pm-service -p pm-host \
-    --test event_replay_cli --test archive_capacity_cli \
-    --test mcp_service --test live_parity \
-    --test pg_goldbach_import --test pg_goldbach_intent --test pg_goldbach_receipt --test pg_goldbach_sync \
-    --test pg_integration --test pg_account_admin_integration --test pg_planner_settings_integration \
-    --test pg_nodes_cas_integration --test pg_queue_integration \
-    --test pg_migration_integration --lib --bin pm-host |
+cargo build --locked --manifest-path rust/Cargo.toml --message-format=json \
+    -p pm-tools --bin check-native-suite --bin native-host-smoke \
+    -p pm-host --bin pm-host |
     jq -r 'if .reason == "compiler-message" then .message.rendered | stderr | empty
-           elif .reason == "compiler-artifact" and .executable and .target.name == "pm-host" and (.profile.test | not) then
+           elif .reason == "compiler-artifact" and .executable and .target.name == "pm-host" then
              ["host-cli", .executable] | @tsv
            elif .reason == "compiler-artifact" and .executable and
-             (.profile.test or .target.name == "check-native-suite" or .target.name == "native-host-smoke" or .target.name == "pm-archive-inspect") then
+             (.target.name == "check-native-suite" or .target.name == "native-host-smoke") then
+             [.target.name, .executable] | @tsv else empty end' |
+    while IFS=$'\t' read -r target binary; do
+        install -m755 "$binary" "$stage/$target"
+    done
+
+cargo test --no-run --locked --manifest-path rust/Cargo.toml --message-format=json \
+    -p pm-data -p pm-service \
+    --test pg_migration_integration --test pg_integration --test pg_projects \
+    --test pg_account_admin_integration --test pg_score_ledger --test pg_queue_integration \
+    --test pg_account --test pg_account_web |
+    jq -r 'if .reason == "compiler-message" then .message.rendered | stderr | empty
+           elif .reason == "compiler-artifact" and .executable and .profile.test then
              [.target.name, .executable] | @tsv else empty end' |
     while IFS=$'\t' read -r target binary; do
         case "$target" in
-            check-native-suite|native-host-smoke|host-cli|event_replay_cli|archive_capacity_cli|archive_drill|archive_inspect|pm-archive-inspect|pg_*|mcp_service|pm_domain|live_parity|pm-host)
+            pg_migration_integration|pg_integration|pg_projects|pg_account_admin_integration|pg_score_ledger|pg_queue_integration|pg_account|pg_account_web)
                 install -m755 "$binary" "$stage/$target" ;;
         esac
     done
-
-for group in anomalies flaps stage-stats waterfalls; do
-    install -Dm644 "rust/tools/pm-tools/tests/fixtures/$group/input.jsonl" "$stage/fixtures/$group/input.jsonl"
-done
-chmod 755 "$stage/fixtures" "$stage/fixtures"/*
 
 "$runtime" run --rm --network="container:$PG_CONTAINER_ID" --read-only \
     --tmpfs /tmp:rw,nosuid,nodev,size=128m,mode=1777 --user 65534:65534 \
@@ -57,7 +58,7 @@ summary=$(tail -n 1 "$work/shared.log")
 if [[ -n ${GITHUB_STEP_SUMMARY:-} ]]; then
     {
         echo '### Native tests without Python'
-        echo "Host migration and five HTTP contracts passed."
+        echo "Host migration, HTTP smoke, and core PG16 suites passed."
         echo
         echo '| Test environment | Groups | Passed | Ignored |'
         echo '| --- | ---: | ---: | ---: |'

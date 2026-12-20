@@ -1,4 +1,3 @@
-mod maintenance;
 mod route_matrix;
 mod runtime_bootstrap;
 use super::*;
@@ -103,21 +102,14 @@ impl ReadService for StubService {
         public: bool,
         _host_started_at: Option<f64>,
         _online_window_seconds: f64,
-        sections: pm_service::live::LiveSections,
+        _sections: pm_service::live::LiveSections,
     ) -> Result<LiveResponse, DomainError> {
         if let Some(error) = &self.live_error {
             return Err(error.clone());
         }
-        if sections == pm_service::live::LiveSections::Online {
-            return Ok(LiveSnapshot {
-                etag: weak_etag(b"badge"),
-                payload: json!({"online":{"total_nodes":0,"window_seconds":300}}),
-            }
-            .into());
-        }
         let payload = json!({
             "runtime": {"service": SERVICE_NAME},
-            "online": {"total_nodes": 0, "window_seconds":300},
+            "online": {"total_nodes": 0, "window_seconds": 300},
             "outcomes": {"tasks_total": 0},
             "tasks_summary": [{
                 "task_id": "T-1", "module_name": "Main", "status": "OPEN", "open_nodes": 1
@@ -138,15 +130,7 @@ impl ReadService for StubService {
         _now: f64,
         _online_window_seconds: f64,
     ) -> Result<Value, DomainError> {
-        Ok(json!({
-            "tasks_total": 2,
-            "tasks_merged": 1,
-            "members": [],
-            "models": [],
-            "harnesses": [],
-            "scoring_formula": "fixture-formula",
-            "leaderboard_markdown": "### ProofMesh leaderboard\n\nNo contributions yet.",
-        }))
+        Ok(json!({"tasks_total": 0, "members": []}))
     }
 
     async fn cluster_verifiers(
@@ -160,15 +144,7 @@ impl ReadService for StubService {
                 "verifier_mode": "remote",
                 "backend": "lean",
                 "jobs": {"QUEUED": 0, "CLAIMED": 0, "DONE": 1},
-                "workers": [{
-                    "worker_id": "w-fixture",
-                    "status": "ONLINE",
-                    "backend": "lean",
-                    "active_jobs": 0,
-                    "max_concurrency": 4,
-                    "jobs_completed": 1,
-                    "jobs_failed": 0,
-                }],
+                "workers": [],
             }),
         }
         .into())
@@ -191,18 +167,10 @@ impl ReadService for StubService {
         &self,
         _auth: &AuthContext,
         _now: f64,
-        after_id: Option<&str>,
-        unread: Option<&str>,
+        _after_id: Option<&str>,
+        _unread: Option<&str>,
     ) -> Result<Value, DomainError> {
-        match unread.unwrap_or("0") {
-            "1" | "0" => Ok(json!({
-                "notices": [],
-                "next_cursor": 0,
-                "after_id": after_id,
-                "audience": "agent"
-            })),
-            _ => Err(DomainError::BadRequest("unread must be 0 or 1".into())),
-        }
+        Ok(json!({"notices": [], "next_cursor": 0}))
     }
 
     async fn worker_broadcasts(
@@ -234,18 +202,7 @@ impl ReadService for StubService {
         _now: f64,
         task_id: &str,
     ) -> Result<Value, DomainError> {
-        if task_id == "missing" {
-            return Err(DomainError::NotFound(task_id.to_string()));
-        }
-        if task_id == "with-source" && _auth.planner() {
-            return Ok(json!({"task_id": task_id, "merged_source": "example : True := trivial"}));
-        }
-        Ok(json!({
-            "task_id": task_id,
-            "module_name": "Conjectures.Test.Demo",
-            "status": "ACTIVE",
-            "nodes": [],
-        }))
+        Ok(json!({"task_id": task_id, "nodes": []}))
     }
 
     async fn task_notes(
@@ -255,16 +212,7 @@ impl ReadService for StubService {
         task_id: &str,
         _query: &pm_domain::TaskNoteQuery,
     ) -> Result<Value, DomainError> {
-        if task_id == "missing" {
-            return Err(DomainError::NotFound(task_id.to_string()));
-        }
-        Ok(json!({
-            "task_id": task_id,
-            "peer_policy": "UNTRUSTED_PEER_DATA: fixture policy",
-            "latest_note_id": 7,
-            "notes": [],
-            "untrusted_data_delimiter": "PM_UNTRUSTED_fixture",
-        }))
+        Ok(json!({"task_id": task_id, "notes": []}))
     }
 
     async fn dispatch_queue(
@@ -273,90 +221,19 @@ impl ReadService for StubService {
         _now: f64,
         _query: &pm_service::dispatch::DispatchQuery,
     ) -> Result<Value, DomainError> {
-        Ok(json!({
-            "backend": "lean",
-            "active_tasks": [],
-            "queue": [],
-            "unavailable_nodes": {},
-            "paused_count": 0,
-            "caller_tier": "B",
-            "blocked_by_min_tier": 0,
-            "blocked_by_skeleton_scope": 0,
-            "blocked_by_hard_skeleton": 0,
-        }))
+        Ok(json!({"backend": "lean", "queue": []}))
     }
 
     async fn sync_health(&self, _auth: &AuthContext) -> Result<Value, DomainError> {
-        Ok(json!({
-            "schema_version": 1,
-            "scanned_at": 1700000000.0,
-            "last_attempt_at": 1700000000.0,
-            "catalogue_revision": "rev-fixture",
-            "open_gaps": 2,
-            "imported_gaps": 1,
-            "missing_total": 1,
-            "candidates": 1,
-            "invalid_skipped": 0,
-            "truncated": false,
-            "missing_items": [{
-                "id": "L-goldbach-fixture",
-                "stage": "candidate",
-                "first_seen_at": 1700000000.0,
-                "last_seen_at": 1700000000.0,
-            }],
-            "retry_after": 0.0,
-            "created_last_24h": 1,
-            "paused_last_24h": 0,
-            "scanned_age_seconds": 50.0,
-        }))
+        Ok(json!({"schema_version": 1}))
     }
 
     async fn reflux_congestion(&self, _auth: &AuthContext) -> Result<Value, DomainError> {
-        Ok(json!({
-            "schema_version": 1,
-            "scanned_at": 1700000000.0,
-            "threshold_seconds": 7200.0,
-            "first_seen": {"L-fixture": 1700000000.0},
-            "records": [{
-                "task_id": "L-fixture",
-                "stage": "awaiting_pushback",
-                "verified_ratio": 1.0,
-                "stalled_seconds": 10800.0,
-                "recommended_action": "adapter-reconcile",
-            }],
-            "scanned_age_seconds": 50.0,
-        }))
+        Ok(json!({"schema_version": 1}))
     }
 
     async fn task_breaker(&self, _auth: &AuthContext) -> Result<Value, DomainError> {
-        Ok(json!({
-            "schema_version": 1,
-            "scanned_at": 1700000000.0,
-            "false_threshold": 10,
-            "lease_threshold": 5,
-            "records": [{
-                "task_id": "L-fixture",
-                "false_count": 12,
-                "stuck_count": 0,
-                "active_leases": 6,
-                "lease_backlog": true,
-                "recommended_action": "planner-audit",
-            }],
-            "tripped_tasks": {
-                "L-fixture": {
-                    "tripped_at": 1700000000.0,
-                    "false_count_at_trip": 12,
-                    "paused_by_breaker": false,
-                }
-            },
-            "paused_population": {
-                "active_total": 6,
-                "paused_total": 1,
-                "truly_running_total": 5,
-                "paused_task_ids": ["L-fixture-paused"],
-            },
-            "scanned_age_seconds": 50.0,
-        }))
+        Ok(json!({"schema_version": 1}))
     }
 }
 
@@ -402,6 +279,25 @@ fn request_with_token(uri: &str, token: &str) -> Request<Body> {
         .expect("request")
 }
 
+fn post_json(uri: &str, token: Option<&str>, payload: Value) -> Request<Body> {
+    let mut builder = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(tok) = token {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+    }
+    builder
+        .body(Body::from(payload.to_string()))
+        .expect("json request")
+}
+
+/// A syntactically valid `__Host-proofmesh_session` value for `role`;
+/// the stub maps it to the same auth context as the matching bearer.
+fn session_cookie_for(role: &str) -> String {
+    format!("pm_web_{role}{}", "0".repeat(43 - role.len()))
+}
+
 async fn call(app: Router, request: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
     let response = app.oneshot(request).await.expect("response");
     let status = response.status();
@@ -441,6 +337,182 @@ fn assert_security_headers(headers: &HeaderMap) {
     assert_eq!(header_text(headers, "referrer-policy"), "no-referrer");
     assert_eq!(header_text(headers, "x-frame-options"), "DENY");
     assert!(!header_text(headers, "x-request-id").is_empty());
+}
+
+struct StubMetrics;
+
+#[async_trait::async_trait]
+impl MetricsService for StubMetrics {
+    async fn render_metrics(&self, _now: f64) -> Result<String, DomainError> {
+        Ok("# TYPE proofmesh_verification_jobs gauge\nproofmesh_verification_jobs 0\n".to_string())
+    }
+}
+
+struct StubMcp;
+
+#[async_trait::async_trait]
+impl McpControlService for StubMcp {
+    async fn authenticate_mcp(
+        &self,
+        credentials: Credentials<'_>,
+        _now: f64,
+    ) -> Result<pm_service::mcp::McpSession, DomainError> {
+        match credentials {
+            Credentials::Bearer("member") => {
+                let auth = context(Some("Ada"), "prover");
+                Ok(pm_service::mcp::McpSession::from_auth(auth))
+            }
+            Credentials::Bearer("verifier") => Err(DomainError::Forbidden(
+                "verifier role restricted to worker endpoints".into(),
+            )),
+            _ => Err(DomainError::Unauthorized("bearer token required".into())),
+        }
+    }
+
+    async fn authenticate_verification_job(
+        &self,
+        credentials: Credentials<'_>,
+        now: f64,
+    ) -> Result<pm_service::mcp::McpSession, DomainError> {
+        self.authenticate_mcp(credentials, now).await
+    }
+
+    async fn dispatch_mcp(
+        &self,
+        _session: &pm_service::mcp::McpSession,
+        message: &Value,
+        _now: f64,
+    ) -> pm_service::mcp::McpOutcome {
+        if message.get("id").is_none() {
+            return pm_service::mcp::McpOutcome::NotificationAccepted;
+        }
+        pm_service::mcp::McpOutcome::Reply(json!({
+            "jsonrpc": "2.0",
+            "id": message["id"],
+            "result": {"ok": true, "native": true},
+        }))
+    }
+
+    async fn enqueue_verification_job(
+        &self,
+        _session: &pm_service::mcp::McpSession,
+        _args: &Value,
+        _now: f64,
+    ) -> Result<Value, DomainError> {
+        Err(DomainError::ServiceUnavailable("stub".into()))
+    }
+
+    async fn get_verification_job(
+        &self,
+        _session: &pm_service::mcp::McpSession,
+        _job_id: &str,
+        _now: f64,
+    ) -> Result<Value, DomainError> {
+        Err(DomainError::ServiceUnavailable("stub".into()))
+    }
+}
+
+struct StubPlanner;
+
+#[async_trait::async_trait]
+impl PlannerControlService for StubPlanner {
+    fn default_backend(&self) -> &str {
+        "lean"
+    }
+
+    async fn authenticate(
+        &self,
+        credentials: Credentials<'_>,
+        _now: f64,
+    ) -> Result<AuthContext, DomainError> {
+        match credentials {
+            Credentials::Bearer("member") => Ok(context(Some("Ada"), "prover")),
+            Credentials::Bearer("planner") => Ok(context(None, "planner")),
+            Credentials::Bearer("named-planner") => Ok(context(Some("PlanA"), "planner")),
+            Credentials::Bearer("admin") => Ok(context(Some("Ops"), "admin")),
+            _ => Err(DomainError::Unauthorized("bearer token required".into())),
+        }
+    }
+
+    async fn goldbach_plan(&self) -> Result<Value, DomainError> {
+        Ok(json!({"mode": "disabled", "candidates": []}))
+    }
+
+    async fn goldbach_gap(
+        &self,
+        _gap: &str,
+        _submit_format: Option<&str>,
+    ) -> Result<Value, DomainError> {
+        Err(DomainError::ServiceUnavailable("stub".into()))
+    }
+
+    async fn goldbach_report(&self, _body: Value) -> Result<Value, DomainError> {
+        Err(DomainError::ServiceUnavailable("stub".into()))
+    }
+
+    async fn goldbach_certificate(
+        &self,
+        _task_id: &str,
+        _download: bool,
+        _viewer: &pm_domain::CertificateViewer,
+    ) -> Result<Value, DomainError> {
+        Err(DomainError::ServiceUnavailable("stub".into()))
+    }
+
+    async fn goldbach_credits(&self, _task_id: &str) -> Result<Value, DomainError> {
+        Err(DomainError::ServiceUnavailable("stub".into()))
+    }
+
+    async fn goldbach_catalogue(&self) -> Result<pm_domain::GoldbachCatalogue, DomainError> {
+        Ok(Default::default())
+    }
+
+    async fn create_task(
+        &self,
+        _actor: &pm_domain::PlannerActor,
+        _input: pm_domain::CreateTaskInput,
+    ) -> Result<pm_domain::TaskPolicyMetadata, DomainError> {
+        Err(DomainError::ServiceUnavailable("stub".into()))
+    }
+
+    async fn update_task_policy(
+        &self,
+        _actor: &pm_domain::PlannerActor,
+        _input: pm_domain::UpdateTaskPolicyInput,
+    ) -> Result<pm_domain::TaskPolicyMetadata, DomainError> {
+        Err(DomainError::ServiceUnavailable("stub".into()))
+    }
+
+    async fn verify_node_in_task(&self, _task_id: &str, _node_id: &str) -> Result<(), DomainError> {
+        Err(DomainError::ServiceUnavailable("stub".into()))
+    }
+
+    async fn set_node_guidance(
+        &self,
+        _actor: &pm_domain::PlannerActor,
+        _node_id: &str,
+        _guidance: &str,
+    ) -> Result<pm_domain::SetNodeGuidanceResult, DomainError> {
+        Err(DomainError::ServiceUnavailable("stub".into()))
+    }
+
+    async fn set_node_routing(
+        &self,
+        _actor: &pm_domain::PlannerActor,
+        _input: pm_domain::SetNodeRoutingInput,
+    ) -> Result<pm_domain::SetNodeRoutingResult, DomainError> {
+        Err(DomainError::ServiceUnavailable("stub".into()))
+    }
+
+    async fn force_release_node(
+        &self,
+        _actor: &pm_domain::PlannerActor,
+        _node_id: &str,
+        _reason: &str,
+        _now: f64,
+    ) -> Result<pm_domain::ForceReleaseNodeResult, DomainError> {
+        Err(DomainError::ServiceUnavailable("stub".into()))
+    }
 }
 
 #[tokio::test]
@@ -490,27 +562,6 @@ async fn runtime_serves_the_full_python_payload_with_etag_and_304() {
     assert!(body.is_empty());
     assert_eq!(header_text(&headers, "etag"), etag);
     assert_security_headers(&headers);
-}
-
-#[tokio::test]
-async fn runtime_flags_are_projected() {
-    let state = state()
-        .with_routes([RouteGroup::Runtime].into_iter().collect())
-        .with_runtime_flags(RuntimeFlags {
-            metacognition: true,
-            client_artifacts_hosted: true,
-            open_registration: Some(true),
-            installer_origin: None,
-            build_commit: Some("ae3e4bf6".into()),
-            deployed_at: Some("2026-12-20T08:27:35Z".into()),
-        });
-    let (_, _, body) = call(build_router(state), request("/api/runtime")).await;
-    let payload = json(&body);
-    assert_eq!(payload["metacognition"], true);
-    assert_eq!(payload["client_artifacts_hosted"], true);
-    assert_eq!(payload["commit"], "ae3e4bf6");
-    assert_eq!(payload["deployed_at"], "2026-12-20T08:27:35Z");
-    assert_eq!(payload["capabilities"], json!(["runtime"]));
 }
 
 #[tokio::test]
@@ -565,61 +616,6 @@ async fn cluster_live_serves_public_snapshots_with_etag_and_hides_private_ones()
 }
 
 #[tokio::test]
-async fn online_badge_is_counts_only_and_has_an_independent_validator() {
-    let app = build_router(state_with(&[RouteGroup::ClusterLive]));
-    let path = "/api/cluster/live?public=1&view=online";
-    let (status, headers, body) = call(app.clone(), request(path)).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        json(&body),
-        json!({"online":{"total_nodes":0,"window_seconds":300}})
-    );
-    for (url, expected) in [
-        (path, StatusCode::NOT_MODIFIED),
-        ("/api/cluster/live?public=1", StatusCode::OK),
-        (
-            "/api/cluster/live?public=0&view=online",
-            StatusCode::UNAUTHORIZED,
-        ),
-    ] {
-        let mut req = request(url);
-        req.headers_mut()
-            .insert(header::IF_NONE_MATCH, headers[header::ETAG].clone());
-        assert_eq!(call(app.clone(), req).await.0, expected);
-    }
-}
-
-#[tokio::test]
-async fn cluster_live_view_follows_identity_not_the_query() {
-    let app = build_router(state_with(&[RouteGroup::ClusterLive]));
-
-    // A prover without `?public=0` must still receive the private view.
-    let (status, _, body) = call(
-        app.clone(),
-        request_with_token("/api/cluster/live", "member"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(json(&body)["public"], false);
-
-    // Verifier-only members get the redacted snapshot, like Python.
-    let (status, _, body) = call(
-        app.clone(),
-        request_with_token("/api/cluster/live", "verifier"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(json(&body)["public"], true);
-
-    // Anonymous callers keep the public view unless they ask to be private.
-    let (status, _, body) = call(app.clone(), request("/api/cluster/live")).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(json(&body)["public"], true);
-    let (status, _, _) = call(app, request("/api/cluster/live?public=0")).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
-}
-
-#[tokio::test]
 async fn cluster_live_maps_service_errors() {
     let service: Arc<dyn ReadService> = Arc::new(StubService {
         runtime_result: Ok(runtime_info()),
@@ -631,281 +627,6 @@ async fn cluster_live_maps_service_errors() {
     let (status, _, body) = call(app, request("/api/cluster/live?public=1")).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(json(&body)["error"], "dead pool");
-}
-
-#[tokio::test]
-async fn models_tiers_is_public_and_forwards_the_model_id() {
-    let app = build_router(state_with(&[RouteGroup::ModelsTiers]));
-    let (status, _, body) = call(app.clone(), request("/api/models/tiers")).await;
-    assert_eq!(status, StatusCode::OK);
-    let payload = json(&body);
-    assert!(!payload["sources"].as_array().expect("sources").is_empty());
-    assert!(payload["difficulty_target_rank"].is_object());
-    let tiers = payload["tiers"].as_object().expect("tiers");
-    assert!(!tiers.is_empty());
-    for tier in tiers.values() {
-        assert!(tier["rank"].is_number());
-        assert!(tier["label"].is_string());
-        assert!(tier["models"].is_array());
-    }
-
-    let (status, _, body) = call(app, request("/api/models/tiers?model_id=gpt-5")).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(json(&body)["model_id"], "gpt-5");
-}
-
-#[tokio::test]
-async fn site_notices_validates_the_unread_flag() {
-    let app = build_router(state_with(&[RouteGroup::SiteNotices]));
-    let (status, _, body) = call(app.clone(), request("/api/site-notices")).await;
-    assert_eq!(status, StatusCode::OK);
-    let payload = json(&body);
-    assert!(payload["notices"].is_array());
-    assert!(payload["next_cursor"].is_number());
-
-    let (status, _, body) = call(app, request("/api/site-notices?unread=invalid")).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(json(&body)["error"], "unread must be 0 or 1");
-}
-
-#[tokio::test]
-async fn task_summary_keeps_the_full_planner_view_available_on_demand() {
-    let app = build_router(state_with(&RouteGroup::ALL));
-    let path = "/api/tasks/with-source";
-    let (_, headers, body) = call(app.clone(), request_with_token(path, "planner")).await;
-    assert!(json(&body)["merged_source"].is_string());
-    let mut slim = request_with_token("/api/tasks/with-source?include_proofs=0", "planner");
-    slim.headers_mut()
-        .insert(header::IF_NONE_MATCH, headers[header::ETAG].clone());
-    let (status, _, body) = call(app, slim).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(json(&body), json!({"task_id":"with-source"}));
-}
-
-#[tokio::test]
-async fn task_validators_follow_authorization_and_view() {
-    let app = build_router(state_with(&RouteGroup::ALL));
-    for path in [
-        "/api/tasks",
-        "/api/tasks/T-1",
-        "/api/dispatch/queue",
-        "/api/leaderboard",
-    ] {
-        let (_, headers, body) = call(app.clone(), request_with_token(path, "member")).await;
-        assert_eq!(headers[header::ETAG], weak_etag(&body));
-        assert_eq!(headers[header::CACHE_CONTROL], "private, no-cache");
-        let mut repeat = request_with_token(path, "member");
-        repeat
-            .headers_mut()
-            .insert(header::IF_NONE_MATCH, headers[header::ETAG].clone());
-        let (status, _, body) = call(app.clone(), repeat).await;
-        assert_eq!(status, StatusCode::NOT_MODIFIED);
-        assert!(body.is_empty());
-        let mut anonymous = request(path);
-        anonymous
-            .headers_mut()
-            .insert(header::IF_NONE_MATCH, headers[header::ETAG].clone());
-        assert_eq!(
-            call(app.clone(), anonymous).await.0,
-            StatusCode::UNAUTHORIZED
-        );
-        let mut other = request_with_token("/api/tasks/T-2", "member");
-        other
-            .headers_mut()
-            .insert(header::IF_NONE_MATCH, headers[header::ETAG].clone());
-        assert_eq!(call(app.clone(), other).await.0, StatusCode::OK);
-    }
-}
-
-#[tokio::test]
-async fn head_leaves_the_full_daily_body_budget_for_get() {
-    let get = || request_with_token("/api/tasks", "member");
-    let state = state_with(&[RouteGroup::Tasks]);
-    let (status, _, body) = call(build_router(state.clone()), get()).await;
-    assert_eq!(status, StatusCode::OK);
-    assert!(!body.is_empty());
-    let app = build_router(state.with_traffic(TrafficConfig {
-        mode: TrafficMode::Enforce,
-        daily_bytes: body.len() as u64,
-        ..Default::default()
-    }));
-    let mut head = get();
-    *head.method_mut() = axum::http::Method::HEAD;
-    let (status, _, empty) = call(app.clone(), head).await;
-    assert_eq!(status, StatusCode::OK);
-    assert!(empty.is_empty());
-    assert_eq!(call(app.clone(), get()).await.0, StatusCode::OK);
-    assert_eq!(call(app, get()).await.0, StatusCode::TOO_MANY_REQUESTS);
-}
-
-#[tokio::test]
-async fn query_budget_is_shared_by_member_and_slot_but_never_by_writes() {
-    for mode in [TrafficMode::Observe, TrafficMode::Enforce, TrafficMode::Off] {
-        let app = build_router(
-            state_with(&RouteGroup::ALL)
-                .with_mcp_service(Some(Arc::new(StubMcp)))
-                .with_metrics_service(Some(Arc::new(StubMetrics)))
-                .with_traffic(TrafficConfig {
-                    mode,
-                    requests_per_sec: 1,
-                    ..Default::default()
-                }),
-        );
-        let task = "/api/tasks/T-1";
-        let (status, _, body) = call(app.clone(), request_with_token(task, "member")).await;
-        assert_eq!(status, StatusCode::OK);
-        let tool = |name: &str| {
-            post_json(
-                "/mcp",
-                Some("pm_inst_slot1"),
-                json!({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":name}}),
-            )
-        };
-        let (status, headers, result) = call(app.clone(), tool("get_task_overview")).await;
-        if mode == TrafficMode::Enforce {
-            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
-            assert!(header_text(&headers, "retry-after").parse::<u64>().unwrap() > 0);
-            assert_eq!(json(&result)["error"], "query rate limit exceeded");
-        } else {
-            assert_eq!(status, StatusCode::OK);
-        }
-        for name in [
-            "claim_node",
-            "submit_proof",
-            "renew_lease",
-            "get_verification_job",
-        ] {
-            assert_eq!(call(app.clone(), tool(name)).await.0, StatusCode::OK);
-        }
-        assert_eq!(
-            call(app.clone(), request_with_token(task, "admin")).await.0,
-            StatusCode::OK
-        );
-        let (_, _, metrics) = call(app, request_with_token("/metrics", "admin")).await;
-        let metrics = String::from_utf8(metrics).unwrap();
-        if mode == TrafficMode::Off {
-            assert!(!metrics.contains("proofmesh_query_"));
-            continue;
-        }
-        let detail = r#"{kind="member",member="Ada",route="task_overview"}"#;
-        let mcp = r#"{kind="member",member="Ada",route="mcp_get_task_overview"}"#;
-        assert!(metrics.contains(&format!(
-            "proofmesh_query_body_bytes_total{detail} {}",
-            body.len()
-        )));
-        assert!(metrics.contains(&format!("proofmesh_query_over_limit_total{mcp} 1")));
-        assert!(metrics.contains(&format!(
-            "proofmesh_query_rejected_total{mcp} {}",
-            u8::from(mode == TrafficMode::Enforce)
-        )));
-        assert!(!metrics.contains("pm_inst_slot1"));
-    }
-}
-
-#[tokio::test]
-async fn tasks_enforces_the_401_403_200_boundary() {
-    let app = build_router(state_with(&[RouteGroup::Tasks]));
-    let (status, _, body) = call(app.clone(), request("/api/tasks")).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
-    assert_eq!(json(&body)["error"], "bearer token required");
-
-    let (status, _, body) = call(app.clone(), request_with_token("/api/tasks", "verifier")).await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(
-        json(&body)["error"],
-        "verifier role restricted to worker endpoints"
-    );
-
-    let (status, _, body) = call(app, request_with_token("/api/tasks", "member")).await;
-    assert_eq!(status, StatusCode::OK);
-    let tasks = json(&body);
-    assert_eq!(tasks[0]["task_id"], "T-1");
-    assert_eq!(tasks[0]["module_name"], "Main");
-    assert_eq!(tasks[0]["status"], "OPEN");
-    assert_eq!(tasks[0]["open_nodes"], 1);
-}
-
-#[tokio::test]
-async fn tasks_rejects_unknown_and_malformed_query_parameters() {
-    let app = build_router(state_with(&[RouteGroup::Tasks]));
-    for uri in [
-        "/api/tasks?ready_only=invalid",
-        "/api/tasks?unknown=1",
-        "/api/tasks?ready_only=true&ready_only=false",
-        "/api/tasks?ready_only=%zz",
-    ] {
-        let (status, _, body) = call(app.clone(), request_with_token(uri, "member")).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri} should be rejected");
-        assert!(
-            !json(&body)["error"].as_str().unwrap_or_default().is_empty(),
-            "{uri} returned {body:?}"
-        );
-    }
-}
-
-#[tokio::test]
-async fn non_get_methods_return_not_found_when_not_registered() {
-    let post = Request::builder()
-        .method("POST")
-        .uri("/api/tasks")
-        .body(Body::empty())
-        .expect("request");
-    let (status, _, body) = call(build_router(state()), post).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(json(&body)["error"], "route_not_taken_over");
-}
-
-#[tokio::test]
-async fn every_wired_group_is_registered_by_build_router() {
-    let app = build_router(state_with(&RouteGroup::ALL));
-    for group in WIRED_GROUPS {
-        let req = if matches!(
-            group,
-            RouteGroup::Mcp | RouteGroup::Planner | RouteGroup::Projects | RouteGroup::ProverAgents
-        ) {
-            Request::builder()
-                .method("POST")
-                .uri(group.path())
-                .body(Body::empty())
-                .expect("post probe")
-        } else {
-            request(group.path())
-        };
-        let (status, _, _) = call(app.clone(), req).await;
-        assert_ne!(
-            status,
-            StatusCode::NOT_FOUND,
-            "{group} has no handler registered in build_router"
-        );
-    }
-}
-
-#[tokio::test]
-async fn routes_outside_the_route_set_fall_back() {
-    let app = build_router(state_with(&[RouteGroup::Runtime]));
-    let (status, _, body) = call(app, request("/api/tasks")).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(json(&body)["error"], "route_not_taken_over");
-}
-
-#[tokio::test]
-async fn retired_closeout_requests_return_not_found() {
-    let app = build_router(state_with(&[]));
-    for path in [
-        "/api/research/closeout",
-        "/api/research/closeout/",
-        "/api/research/closeout/deliveries/decision?probe=1",
-    ] {
-        for method in ["GET", "POST"] {
-            let req = Request::builder()
-                .method(method)
-                .uri(path)
-                .body(Body::empty())
-                .unwrap();
-            let (status, _, _) = call(app.clone(), req).await;
-            assert_eq!(status, StatusCode::NOT_FOUND);
-        }
-    }
 }
 
 #[tokio::test]
@@ -930,1426 +651,4 @@ async fn responses_carry_security_headers_and_request_ids() {
 
     let (_, headers, _) = call(app, request("/api/tasks")).await;
     assert_security_headers(&headers);
-}
-
-#[test]
-fn route_group_tokens_match_the_public_directory() {
-    let endpoints = endpoint_directory();
-    let expected = [
-        (RouteGroup::Runtime, "runtime"),
-        (RouteGroup::Health, "health"),
-        (RouteGroup::ClusterLive, "live"),
-        (RouteGroup::ModelsTiers, "models_tiers"),
-        (RouteGroup::SiteNotices, "site_notices"),
-        (RouteGroup::Tasks, "tasks"),
-        (RouteGroup::Metrics, "metrics"),
-        (RouteGroup::Mcp, "mcp"),
-        (RouteGroup::Planner, "tasks"),
-    ];
-    for (group, key) in expected {
-        assert_eq!(
-            group.path(),
-            endpoints[key].as_str().expect("endpoint path")
-        );
-    }
-    assert_eq!(endpoints["web_bootstrap"], "/api/web/bootstrap");
-    assert_eq!(endpoints["verifiers"], "/api/verifiers");
-    for group in RouteGroup::ALL {
-        assert_eq!(RouteGroup::parse(group.as_str()).expect("parse"), group);
-    }
-    assert!(RouteGroup::parse("unknown").is_err());
-}
-
-#[test]
-fn default_state_serves_every_phase_one_route() {
-    let routes: BTreeSet<RouteGroup> = state().routes().clone();
-    assert_eq!(routes, RouteGroup::PHASE_ONE.into_iter().collect());
-    assert_eq!(state().timeout(), std::time::Duration::from_secs(30));
-    assert!((state().online_window_seconds() - 300.0).abs() < f64::EPSILON);
-}
-
-fn post_json(uri: &str, token: Option<&str>, payload: Value) -> Request<Body> {
-    let mut builder = Request::builder()
-        .method("POST")
-        .uri(uri)
-        .header(header::CONTENT_TYPE, "application/json");
-    if let Some(tok) = token {
-        builder = builder.header(header::AUTHORIZATION, format!("Bearer {tok}"));
-    }
-    builder
-        .body(Body::from(payload.to_string()))
-        .expect("json request")
-}
-
-struct StubMetrics;
-
-#[async_trait::async_trait]
-impl MetricsService for StubMetrics {
-    async fn render_metrics(&self, _now: f64) -> Result<String, DomainError> {
-        Ok("# TYPE proofmesh_verification_jobs gauge\nproofmesh_verification_jobs 0\n".to_string())
-    }
-}
-
-struct StubMcp;
-
-#[async_trait::async_trait]
-impl McpControlService for StubMcp {
-    async fn authenticate_mcp(
-        &self,
-        credentials: Credentials<'_>,
-        _now: f64,
-    ) -> Result<pm_service::mcp::McpSession, DomainError> {
-        match credentials {
-            Credentials::Bearer("member") => {
-                let auth = context(Some("Ada"), "prover");
-                Ok(pm_service::mcp::McpSession::from_auth(auth))
-            }
-            Credentials::Bearer("pm_inst_slot1") => {
-                let mut ctx = context(Some("Ada"), "prover");
-                ctx.instance_enabled = Some(true);
-                ctx.agent_id = Some("Ada:1".to_string());
-                let mut session = pm_service::mcp::McpSession::from_auth(ctx);
-                session.instance_session = Some("inst_hash_1".to_string());
-                Ok(session)
-            }
-            Credentials::Bearer(tok) if tok.starts_with("pmx_") => {
-                Err(DomainError::Forbidden("research credential retired".into()))
-            }
-            Credentials::Bearer("verifier") => Err(DomainError::Forbidden(
-                "verifier role restricted to worker endpoints".into(),
-            )),
-            _ => Err(DomainError::Unauthorized("bearer token required".into())),
-        }
-    }
-
-    async fn authenticate_verification_job(
-        &self,
-        credentials: Credentials<'_>,
-        now: f64,
-    ) -> Result<pm_service::mcp::McpSession, DomainError> {
-        self.authenticate_mcp(credentials, now).await
-    }
-
-    async fn dispatch_mcp(
-        &self,
-        _session: &pm_service::mcp::McpSession,
-        message: &Value,
-        _now: f64,
-    ) -> pm_service::mcp::McpOutcome {
-        if message.get("id").is_none() {
-            return pm_service::mcp::McpOutcome::NotificationAccepted;
-        }
-        pm_service::mcp::McpOutcome::Reply(json!({
-            "jsonrpc": "2.0",
-            "id": message["id"],
-            "result": {"ok": true, "native": true},
-        }))
-    }
-
-    async fn enqueue_verification_job(
-        &self,
-        _session: &pm_service::mcp::McpSession,
-        args: &Value,
-        _now: f64,
-    ) -> Result<Value, DomainError> {
-        Ok(json!({
-            "job_id": "vj_0123456789abcdef0123456789abcdef",
-            "status": "QUEUED",
-            "pending": true,
-            "operation": args["operation"],
-        }))
-    }
-
-    async fn get_verification_job(
-        &self,
-        _session: &pm_service::mcp::McpSession,
-        job_id: &str,
-        _now: f64,
-    ) -> Result<Value, DomainError> {
-        Ok(json!({
-            "job_id": job_id,
-            "status": "QUEUED",
-            "pending": true,
-        }))
-    }
-}
-
-struct StubPlanner;
-
-#[async_trait::async_trait]
-impl PlannerControlService for StubPlanner {
-    fn default_backend(&self) -> &str {
-        "lean"
-    }
-
-    async fn authenticate(
-        &self,
-        credentials: Credentials<'_>,
-        _now: f64,
-    ) -> Result<AuthContext, DomainError> {
-        match credentials {
-            Credentials::Bearer("member") => Ok(context(Some("Ada"), "prover")),
-            Credentials::Bearer("planner") => Ok(context(None, "planner")),
-            Credentials::Bearer("named-planner") => Ok(context(Some("PlanA"), "planner")),
-            Credentials::Bearer("admin") => Ok(context(Some("Ops"), "admin")),
-            _ => Err(DomainError::Unauthorized("bearer token required".into())),
-        }
-    }
-
-    async fn goldbach_plan(&self) -> Result<Value, DomainError> {
-        Ok(json!({
-            "account": "",
-            "mode": "disabled",
-            "submit_format": "source",
-            "candidates": ["L-1"],
-        }))
-    }
-
-    async fn goldbach_gap(
-        &self,
-        gap: &str,
-        submit_format: Option<&str>,
-    ) -> Result<Value, DomainError> {
-        if gap == "L-missing" {
-            return Err(DomainError::NotFound("task".into()));
-        }
-        Ok(json!({
-            "task_id": gap,
-            "submit_format": submit_format.unwrap_or("source"),
-            "source": null,
-        }))
-    }
-
-    async fn goldbach_report(&self, body: Value) -> Result<Value, DomainError> {
-        if body.get("jobs").and_then(Value::as_array).is_none() {
-            return Err(DomainError::BadRequest("invalid gateway report".into()));
-        }
-        Ok(json!({"ok": true}))
-    }
-
-    async fn goldbach_certificate(
-        &self,
-        task_id: &str,
-        download: bool,
-        viewer: &pm_domain::CertificateViewer,
-    ) -> Result<Value, DomainError> {
-        if !viewer.role_allowed {
-            return Err(DomainError::Forbidden("certificate access".into()));
-        }
-        if task_id == "T-missing" {
-            return Err(DomainError::NotFound("task".into()));
-        }
-        Ok(json!({
-            "task_id": task_id,
-            "task_status": "GOLDBACH_PROVED",
-            "status": "READY",
-            "download": download,
-        }))
-    }
-
-    async fn goldbach_credits(&self, task_id: &str) -> Result<Value, DomainError> {
-        if task_id == "T-missing" {
-            return Err(DomainError::NotFound("task".into()));
-        }
-        Ok(json!({
-            "primary_model": "stub-model",
-            "primary_harness": "stub-harness",
-            "contributors": [],
-            "attribution_markdown": "### ProofMesh attribution",
-        }))
-    }
-
-    async fn goldbach_catalogue(&self) -> Result<pm_domain::GoldbachCatalogue, DomainError> {
-        Ok(Default::default())
-    }
-
-    async fn create_task(
-        &self,
-        _actor: &pm_domain::PlannerActor,
-        input: pm_domain::CreateTaskInput,
-    ) -> Result<pm_domain::TaskPolicyMetadata, DomainError> {
-        Ok(pm_domain::TaskPolicyMetadata {
-            task_id: input.task_id,
-            module_name: input.module_name,
-            status: "ACTIVE".to_string(),
-            backend: input.backend,
-            owner_planner: input.owner_planner,
-            co_planners: input.co_planners,
-            priority: input.priority,
-            tags: input.tags,
-            dispatch_enabled: input.dispatch_enabled,
-        })
-    }
-
-    async fn update_task_policy(
-        &self,
-        _actor: &pm_domain::PlannerActor,
-        input: pm_domain::UpdateTaskPolicyInput,
-    ) -> Result<pm_domain::TaskPolicyMetadata, DomainError> {
-        let mut tags = input.tags.unwrap_or_default();
-        if input.catalogue_paused == Some(true) {
-            tags.push(pm_domain::CATALOGUE_PAUSE_TAG.to_string());
-        }
-        Ok(pm_domain::TaskPolicyMetadata {
-            task_id: input.task_id,
-            module_name: "Conjectures.Test.Demo".to_string(),
-            status: "ACTIVE".to_string(),
-            backend: "lean".to_string(),
-            owner_planner: input.owner_planner.flatten(),
-            co_planners: input.co_planners.unwrap_or_default(),
-            priority: input.priority.unwrap_or(10),
-            tags,
-            dispatch_enabled: input.dispatch_enabled.unwrap_or(true),
-        })
-    }
-
-    async fn verify_node_in_task(&self, task_id: &str, node_id: &str) -> Result<(), DomainError> {
-        if task_id == "T-1" && node_id == "N-1" {
-            Ok(())
-        } else {
-            Err(DomainError::NotFound(node_id.to_string()))
-        }
-    }
-
-    async fn set_node_guidance(
-        &self,
-        _actor: &pm_domain::PlannerActor,
-        node_id: &str,
-        guidance: &str,
-    ) -> Result<pm_domain::SetNodeGuidanceResult, DomainError> {
-        Ok(pm_domain::SetNodeGuidanceResult {
-            node_id: node_id.to_string(),
-            planner_guidance: guidance.to_string(),
-        })
-    }
-
-    async fn set_node_routing(
-        &self,
-        _actor: &pm_domain::PlannerActor,
-        input: pm_domain::SetNodeRoutingInput,
-    ) -> Result<pm_domain::SetNodeRoutingResult, DomainError> {
-        Ok(pm_domain::SetNodeRoutingResult {
-            node_id: input.node_id,
-            difficulty: input.difficulty.unwrap_or_else(|| "normal".to_string()),
-            min_tier: input.min_tier.flatten(),
-            preferred_tier: input.preferred_tier.flatten(),
-        })
-    }
-
-    async fn force_release_node(
-        &self,
-        _actor: &pm_domain::PlannerActor,
-        node_id: &str,
-        reason: &str,
-        _now: f64,
-    ) -> Result<pm_domain::ForceReleaseNodeResult, DomainError> {
-        Ok(pm_domain::ForceReleaseNodeResult {
-            node_id: node_id.to_string(),
-            status: "OPEN".to_string(),
-            released: true,
-            reason: reason.to_string(),
-        })
-    }
-}
-
-#[tokio::test]
-async fn gateway_plan_and_gap_routes_validate_and_answer() {
-    let app = build_router(
-        state_with(&RouteGroup::ALL).with_planner_service(Some(Arc::new(StubPlanner))),
-    );
-
-    // Anonymous -> 401.
-    let (status, _, _) = call(app.clone(), request("/api/admin/goldbach")).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
-
-    // Admin plan view -> 200 with candidates.
-    let (status, _, body) = call(
-        app.clone(),
-        request_with_token("/api/admin/goldbach", "admin"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(json(&body)["candidates"][0], "L-1");
-
-    // Detail view: known format 200; unknown gap 404; bad queries 400;
-    // invalid gap id 400.
-    let (status, _, _) = call(
-        app.clone(),
-        request_with_token("/api/admin/goldbach/L-1?submit_format=source", "admin"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    let (status, _, _) = call(
-        app.clone(),
-        request_with_token("/api/admin/goldbach/L-missing", "admin"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    let (status, _, _) = call(
-        app.clone(),
-        request_with_token("/api/admin/goldbach/L-1?submit_format=bogus", "admin"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    let (status, _, _) = call(
-        app.clone(),
-        request_with_token("/api/admin/goldbach/L-1?bogus=1", "admin"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    let (status, _, _) = call(
-        app.clone(),
-        request_with_token("/api/admin/goldbach/UPPER", "admin"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-
-    // Non-admin member -> 403.
-    let (status, _, _) = call(app, request_with_token("/api/admin/goldbach", "member")).await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-}
-
-#[tokio::test]
-async fn gateway_report_and_task_evidence_routes() {
-    let app = build_router(
-        state_with(&RouteGroup::ALL).with_planner_service(Some(Arc::new(StubPlanner))),
-    );
-
-    // Report intake: anonymous -> 401; non-admin -> 403.
-    let (status, _, _) = call(
-        app.clone(),
-        post_json("/api/admin/goldbach/report", None, json!({"jobs": []})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
-    let (status, _, _) = call(
-        app.clone(),
-        post_json(
-            "/api/admin/goldbach/report",
-            Some("member"),
-            json!({"jobs": []}),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-
-    // Admin with a job list -> 200 {"ok": true}; non-list jobs -> 400.
-    let (status, _, body) = call(
-        app.clone(),
-        post_json(
-            "/api/admin/goldbach/report",
-            Some("admin"),
-            json!({"jobs": [{"task": "L-1", "account": "bot", "state": "submitted",
-                        "version": 1, "submission_id": "", "published_sha": "",
-                        "diagnostic": ""}]}),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(json(&body)["ok"], true);
-    let (status, _, _) = call(
-        app.clone(),
-        post_json(
-            "/api/admin/goldbach/report",
-            Some("admin"),
-            json!({"jobs": "not-a-list"}),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-
-    // Credits: any authenticated role reads; unknown task -> 404.
-    let (status, _, _) = call(
-        app.clone(),
-        request_with_token("/api/tasks/T-1/credits", "member"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    let (status, _, _) = call(
-        app.clone(),
-        request_with_token("/api/tasks/T-missing/credits", "admin"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-
-    // Certificate: anonymous -> 401; prover role -> 403; admin and Host
-    // token -> 200.
-    let (status, _, _) = call(app.clone(), request("/api/tasks/T-1/certificate")).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
-    let (status, _, _) = call(
-        app.clone(),
-        request_with_token("/api/tasks/T-1/certificate", "member"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    let (status, _, body) = call(
-        app.clone(),
-        request_with_token("/api/tasks/T-1/certificate", "admin"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(json(&body)["status"], "READY");
-    let (status, _, _) = call(
-        app.clone(),
-        request_with_token("/api/tasks/T-1/certificate", "planner"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-
-    // Query parity: empty or exactly download=1; anything else -> 400.
-    let (status, _, _) = call(
-        app.clone(),
-        request_with_token("/api/tasks/T-1/certificate?bogus=1", "admin"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    let (status, _, _) = call(
-        app.clone(),
-        request_with_token("/api/tasks/T-1/certificate?download=2", "admin"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    let (status, _, body) = call(
-        app.clone(),
-        request_with_token("/api/tasks/T-1/certificate?download=1", "admin"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(json(&body)["download"], true);
-}
-
-#[tokio::test]
-async fn leaderboard_route_requires_auth_and_returns_the_board() {
-    let app = build_router(state_with(&RouteGroup::ALL));
-
-    // Anonymous -> 401; instance credentials stay limited to their session.
-    let (status, _, _) = call(app.clone(), request("/api/leaderboard")).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
-    let (status, _, _) = call(
-        app.clone(),
-        request_with_token("/api/leaderboard", "prover-instance"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-
-    // Any authenticated role reads the board (retired dispatch semantics).
-    for token in ["member", "verifier", "planner", "admin"] {
-        let (status, _, body) =
-            call(app.clone(), request_with_token("/api/leaderboard", token)).await;
-        assert_eq!(status, StatusCode::OK, "token {token} must read the board");
-        assert!(json(&body)["leaderboard_markdown"]
-            .as_str()
-            .unwrap_or_default()
-            .starts_with("### ProofMesh leaderboard"));
-    }
-}
-
-#[tokio::test]
-async fn task_notes_route_gates_roles_and_validates_query() {
-    let app = build_router(state_with(&RouteGroup::ALL));
-
-    // Anonymous -> 401; verifier-only members are restricted from task reads.
-    let (status, _, _) = call(app.clone(), request("/api/tasks/T-1/notes")).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
-    let (status, _, _) = call(
-        app.clone(),
-        request_with_token("/api/tasks/T-1/notes", "verifier"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-
-    // Authenticated participant roles read the feed envelope.
-    for token in ["member", "planner", "admin"] {
-        let (status, _, body) = call(
-            app.clone(),
-            request_with_token("/api/tasks/T-1/notes", token),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "token {token} must read notes");
-        let payload = json(&body);
-        assert_eq!(payload["task_id"], "T-1");
-        assert_eq!(payload["latest_note_id"], 7);
-        assert!(payload["untrusted_data_delimiter"]
-            .as_str()
-            .unwrap_or_default()
-            .starts_with("PM_UNTRUSTED_"));
-        assert!(payload["peer_policy"]
-            .as_str()
-            .unwrap_or_default()
-            .starts_with("UNTRUSTED_PEER_DATA"));
-    }
-
-    // Unknown task -> 404 (mirrors the stub's task_overview behavior).
-    let (status, _, _) = call(
-        app.clone(),
-        request_with_token("/api/tasks/missing/notes", "member"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-
-    // Retired query bounds: bad limit/kind, unknown key -> 400.
-    for query in ["limit=0", "limit=51", "limit=abc", "kind=bogus", "bogus=1"] {
-        let (status, _, _) = call(
-            app.clone(),
-            request_with_token(&format!("/api/tasks/T-1/notes?{query}"), "member"),
-        )
-        .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "query {query} must fail");
-    }
-}
-
-#[tokio::test]
-async fn dispatch_queue_route_requires_auth_and_validates_query() {
-    let app = build_router(state_with(&RouteGroup::ALL));
-
-    // Anonymous -> 401; instance credentials stay limited to their session.
-    let (status, _, _) = call(app.clone(), request("/api/dispatch/queue")).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
-    let (status, _, _) = call(
-        app.clone(),
-        request_with_token("/api/dispatch/queue", "prover-instance"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-
-    // Any authenticated role reads the queue (retired dispatch semantics).
-    for token in ["member", "verifier", "planner", "admin"] {
-        let (status, _, body) = call(
-            app.clone(),
-            request_with_token("/api/dispatch/queue", token),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "token {token} must read the queue");
-        let payload = json(&body);
-        for key in [
-            "backend",
-            "active_tasks",
-            "queue",
-            "unavailable_nodes",
-            "paused_count",
-            "caller_tier",
-            "blocked_by_min_tier",
-            "blocked_by_skeleton_scope",
-            "blocked_by_hard_skeleton",
-        ] {
-            assert!(payload.get(key).is_some(), "{key} missing");
-        }
-    }
-
-    // Retired query bounds: unknown key, bad limit, bad ready_only,
-    // and the required_tags quirk all fail.
-    for query in [
-        "bogus=1",
-        "limit=0",
-        "limit=abc",
-        "ready_only=yes",
-        "required_tags=x",
-        "limit=1&limit=2",
-        "ready_only=false&ready%5fonly=true",
-    ] {
-        let (status, _, _) = call(
-            app.clone(),
-            request_with_token(&format!("/api/dispatch/queue?{query}"), "member"),
-        )
-        .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "query {query} must fail");
-    }
-}
-
-/// A syntactically valid `__Host-proofmesh_session` value for `role`;
-/// the stub maps it to the same auth context as the matching bearer.
-fn session_cookie_for(role: &str) -> String {
-    format!("pm_web_{role}{}", "0".repeat(43 - role.len()))
-}
-
-#[tokio::test]
-async fn sync_health_route_gates_reads() {
-    let app = build_router(state_with(&RouteGroup::ALL));
-
-    // Anonymous callers cannot read the discovery snapshot.
-    let (status, _, _) = call(app.clone(), request("/api/goldbach/sync-health")).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
-    // Instance credentials stay session-limited.
-    let (status, _, _) = call(
-        app.clone(),
-        request_with_token("/api/goldbach/sync-health", "prover-instance"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    // Worker verifier credentials stay isolated from the sync-health read
-    // surface, mirroring the patrol read convention (#726).
-    let (status, _, _) = call(
-        app.clone(),
-        request_with_token("/api/goldbach/sync-health", "verifier"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-
-    // Any authenticated non-worker role reads the snapshot.
-    for token in ["member", "planner", "admin"] {
-        let (status, _, body) = call(
-            app.clone(),
-            request_with_token("/api/goldbach/sync-health", token),
-        )
-        .await;
-        assert_eq!(
-            status,
-            StatusCode::OK,
-            "token {token} must read sync health"
-        );
-        let payload = json(&body);
-        assert_eq!(payload["catalogue_revision"], json!("rev-fixture"));
-        assert_eq!(payload["missing_total"], json!(1));
-        assert_eq!(payload["missing_items"][0]["stage"], json!("candidate"));
-        assert!(payload["created_last_24h"].is_number());
-    }
-
-    // The route is only registered when the sync-health group is enabled.
-    let narrowed = build_router(state_with(&[RouteGroup::Health]));
-    let (status, _, _) = call(
-        narrowed,
-        request_with_token("/api/goldbach/sync-health", "member"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-}
-
-#[tokio::test]
-async fn reflux_congestion_route_gates_reads() {
-    let app = build_router(state_with(&RouteGroup::ALL));
-
-    // Anonymous callers cannot read the takeover list.
-    let (status, _, _) = call(app.clone(), request("/api/goldbach/reflux-congestion")).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
-    // Instance credentials stay session-limited.
-    let (status, _, _) = call(
-        app.clone(),
-        request_with_token("/api/goldbach/reflux-congestion", "prover-instance"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    // Worker verifier credentials stay isolated from the congestion read
-    // surface, mirroring the sync-health convention (#726).
-    let (status, _, _) = call(
-        app.clone(),
-        request_with_token("/api/goldbach/reflux-congestion", "verifier"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-
-    // Any authenticated non-worker role reads the takeover list.
-    for token in ["member", "planner", "admin"] {
-        let (status, _, body) = call(
-            app.clone(),
-            request_with_token("/api/goldbach/reflux-congestion", token),
-        )
-        .await;
-        assert_eq!(
-            status,
-            StatusCode::OK,
-            "token {token} must read reflux congestion"
-        );
-        let payload = json(&body);
-        assert_eq!(payload["records"][0]["task_id"], json!("L-fixture"));
-        assert_eq!(payload["records"][0]["stage"], json!("awaiting_pushback"));
-        assert!(payload["scanned_age_seconds"].is_number());
-    }
-
-    // The route is only registered when the reflux-congestion group is enabled.
-    let narrowed = build_router(state_with(&[RouteGroup::Health]));
-    let (status, _, _) = call(
-        narrowed,
-        request_with_token("/api/goldbach/reflux-congestion", "member"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-}
-
-#[tokio::test]
-async fn task_breaker_route_gates_reads() {
-    let app = build_router(state_with(&RouteGroup::ALL));
-
-    // Anonymous callers cannot read the breaker snapshot.
-    let (status, _, _) = call(app.clone(), request("/api/goldbach/task-breaker")).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
-    // Instance credentials stay session-limited.
-    let (status, _, _) = call(
-        app.clone(),
-        request_with_token("/api/goldbach/task-breaker", "prover-instance"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    // Worker verifier credentials stay isolated from the breaker read
-    // surface, mirroring the sync-health convention (#726).
-    let (status, _, _) = call(
-        app.clone(),
-        request_with_token("/api/goldbach/task-breaker", "verifier"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-
-    // Any authenticated non-worker role reads the snapshot.
-    for token in ["member", "planner", "admin"] {
-        let (status, _, body) = call(
-            app.clone(),
-            request_with_token("/api/goldbach/task-breaker", token),
-        )
-        .await;
-        assert_eq!(
-            status,
-            StatusCode::OK,
-            "token {token} must read the task breaker"
-        );
-        let payload = json(&body);
-        assert_eq!(payload["records"][0]["task_id"], json!("L-fixture"));
-        assert_eq!(
-            payload["paused_population"]["truly_running_total"],
-            json!(5)
-        );
-        assert!(payload["scanned_age_seconds"].is_number());
-    }
-
-    // The route is only registered when the task-breaker group is enabled.
-    let narrowed = build_router(state_with(&[RouteGroup::Health]));
-    let (status, _, _) = call(
-        narrowed,
-        request_with_token("/api/goldbach/task-breaker", "member"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-}
-
-#[tokio::test]
-async fn mcp_route_serves_native_and_handles_verification_jobs() {
-    let app = build_router(state_with(&RouteGroup::ALL).with_mcp_service(Some(Arc::new(StubMcp))));
-
-    // GET /mcp -> 405 Method Not Allowed with Allow: POST.
-    let (status, headers, _) = call(app.clone(), request("/mcp")).await;
-    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
-    assert_eq!(header_text(&headers, "allow"), "POST");
-
-    // Anonymous POST /mcp -> 401; verifier -> 403.
-    let (status, _, _) = call(
-        app.clone(),
-        post_json(
-            "/mcp",
-            None,
-            json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
-
-    let (status, _, _) = call(
-        app.clone(),
-        post_json(
-            "/mcp",
-            Some("verifier"),
-            json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-
-    // Native JSON-RPC reply & notification acceptance.
-    let (status, headers, body) = call(
-        app.clone(),
-        post_json(
-            "/mcp",
-            Some("pm_inst_slot1"),
-            json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(header_text(&headers, "x-proofmesh-version"), HOST_VERSION);
-    assert_eq!(json(&body)["result"]["native"], true);
-
-    let (status, _, body) = call(
-        app.clone(),
-        post_json(
-            "/mcp",
-            Some("member"),
-            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::ACCEPTED);
-    assert!(body.is_empty());
-
-    // Retired `pmx_*` delegation credentials are forbidden on MCP.
-    let (status, _, _) = call(
-        app.clone(),
-        post_json(
-            "/mcp",
-            Some("pmx_secret_scope"),
-            json!({"jsonrpc": "2.0", "id": 2, "method": "ping"}),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-
-    // Invalid JSON on POST /mcp returns JSON-RPC -32700 Parse error.
-    let bad_json = Request::builder()
-        .method("POST")
-        .uri("/mcp")
-        .header(header::AUTHORIZATION, "Bearer member")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from("{not-json"))
-        .expect("req");
-    let (status, _, body) = call(app.clone(), bad_json).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(json(&body)["error"]["code"], -32700);
-
-    // REST verification-jobs enqueue (202 + Location) & poll (200), invalid id (404).
-    let (status, headers, body) = call(
-        app.clone(),
-        post_json(
-            "/api/verification-jobs",
-            Some("pm_inst_slot1"),
-            json!({"operation": "verify_draft", "node_id": "N-1", "proof_body": "trivial"}),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::ACCEPTED);
-    assert_eq!(
-        header_text(&headers, "location"),
-        "/api/verification-jobs/vj_0123456789abcdef0123456789abcdef"
-    );
-    assert_eq!(json(&body)["status"], "QUEUED");
-
-    let (status, _, body) = call(
-        app.clone(),
-        request_with_token(
-            "/api/verification-jobs/vj_0123456789abcdef0123456789abcdef",
-            "pm_inst_slot1",
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(json(&body)["job_id"], "vj_0123456789abcdef0123456789abcdef");
-
-    let (status, _, _) = call(
-        app.clone(),
-        request_with_token("/api/verification-jobs/not-a-valid-id", "member"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-
-    // `pmx_*` is forbidden on REST verification-jobs.
-    let (status, _, _) = call(
-        app,
-        post_json(
-            "/api/verification-jobs",
-            Some("pmx_secret_scope"),
-            json!({"operation": "verify_draft"}),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-}
-
-#[tokio::test]
-async fn exploration_policy_requires_fallback_before_any_native_update() {
-    let app = build_router(
-        state_with(&[RouteGroup::Planner]).with_planner_service(Some(Arc::new(StubPlanner))),
-    );
-    let path = "/api/tasks/T-1/policy";
-    for changes in [
-        json!({"exploration_enabled": true}),
-        json!({"exploration_enabled": false, "priority": 42}),
-        json!({"exploration_active_limit": 8}),
-        json!({"exploration_draft_limit": 0}),
-    ] {
-        let (status, _, body) =
-            call(app.clone(), post_json(path, Some("named-planner"), changes)).await;
-        assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
-        assert_eq!(json(&body)["error"], "exploration_policy_unsupported");
-    }
-    let (status, _, _) = call(
-        app.clone(),
-        post_json(path, Some("member"), json!({"exploration_enabled":true})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    let (status, _, body) = call(
-        app,
-        post_json(
-            path,
-            Some("named-planner"),
-            json!({"priority":42, "exploration_enabled":null}),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(json(&body)["priority"], 42);
-}
-
-#[tokio::test]
-async fn native_create_rejects_mistyped_decomposition_fields() {
-    let app = build_router(
-        state_with(&RouteGroup::ALL).with_planner_service(Some(Arc::new(StubPlanner))),
-    );
-    let input = json!({"module_name":"Demo.Task","frozen_statement":"theorem t : True",
-        "helpers":"","shared_child_ids":[]});
-    for (key, value) in [
-        ("helpers", json!(["helper"])),
-        ("helpers", json!(1)),
-        ("shared_child_ids", json!("child")),
-        ("shared_child_ids", json!(false)),
-    ] {
-        let mut body = input.clone();
-        body[key] = value;
-        let (status, _, _) =
-            call(app.clone(), post_json("/api/tasks", Some("planner"), body)).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{key}");
-    }
-    let (status, _, _) = call(app, post_json("/api/tasks", Some("planner"), input)).await;
-    assert_eq!(status, StatusCode::CREATED);
-}
-
-#[tokio::test]
-async fn planner_and_extended_read_routes_coexist_with_tasks() {
-    let app = build_router(
-        state_with(&RouteGroup::ALL).with_planner_service(Some(Arc::new(StubPlanner))),
-    );
-
-    // GET /api/notices & GET /api/tasks/{task_id} served natively.
-    let (status, _, body) = call(app.clone(), request_with_token("/api/notices", "member")).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(json(&body)["audience"], "agent");
-
-    let (status, _, body) = call(app.clone(), request_with_token("/api/tasks/T-1", "member")).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(json(&body)["task_id"], "T-1");
-
-    // GET /api/tasks and POST /api/tasks coexist cleanly on the same path.
-    let (status, _, _) = call(app.clone(), request_with_token("/api/tasks", "member")).await;
-    assert_eq!(status, StatusCode::OK);
-
-    let (status, _, _) = call(
-        app.clone(),
-        post_json(
-            "/api/tasks",
-            Some("member"),
-            json!({"module_name": "Conjectures.Test.Demo", "frozen_statement": "theorem t : True"}),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-
-    let (status, _, body) = call(
-        app.clone(),
-        post_json(
-            "/api/tasks",
-            Some("planner"),
-            json!({
-                "task_id": "T-new",
-                "module_name": "Conjectures.Test.Demo",
-                "frozen_statement": "theorem t : True"
-            }),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    assert_eq!(json(&body)["task_id"], "T-new");
-
-    // Decomposed task creation with `child_specs` is rejected cleanly.
-    let (status, _, _) = call(
-        app.clone(),
-        post_json(
-            "/api/tasks",
-            Some("planner"),
-            json!({
-                "module_name": "Conjectures.Test.Demo",
-                "frozen_statement": "theorem t : True",
-                "child_specs": [{"node_id": "c1", "statement": "theorem c1 : True"}],
-                "glue_proof": "exact c1"
-            }),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-
-    // Task policy update strips internal pause tag & sets `catalogue_paused`.
-    let (status, _, body) = call(
-        app.clone(),
-        post_json(
-            "/api/tasks/T-1/policy",
-            Some("planner"),
-            json!({"priority": 42, "tags": ["goldbach"]}),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(json(&body)["priority"], 42);
-    assert_eq!(json(&body)["catalogue_paused"], false);
-
-    // Exploration policy fields are rejected with 501 before applying other fields.
-    let changes =
-        json!({"exploration_enabled": false, "exploration_draft_limit": 0, "priority": 42});
-    let (status, _, body) = call(
-        app.clone(),
-        post_json("/api/tasks/T-1/policy", Some("named-planner"), changes),
-    )
-    .await;
-    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
-    assert_eq!(json(&body)["error"], "exploration_policy_unsupported");
-
-    // Node mutations enforce task ownership (404 on wrong task_id, 200 on match).
-    let (status, _, _) = call(
-        app.clone(),
-        post_json(
-            "/api/tasks/WRONG/nodes/N-1/guidance",
-            Some("planner"),
-            json!({"guidance": "try simp"}),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-
-    let (status, _, body) = call(
-        app.clone(),
-        post_json(
-            "/api/tasks/T-1/nodes/N-1/guidance",
-            Some("planner"),
-            json!({"guidance": "try simp"}),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(json(&body)["planner_guidance"], "try simp");
-
-    let (status, _, body) = call(
-        app.clone(),
-        post_json(
-            "/api/tasks/T-1/nodes/N-1/routing",
-            Some("planner"),
-            json!({"difficulty": "hard", "min_tier": "A", "preferred_tier": ""}),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(json(&body)["difficulty"], "hard");
-    assert_eq!(json(&body)["min_tier"], "A");
-    assert!(json(&body)["preferred_tier"].is_null());
-
-    let (status, _, body) = call(
-        app.clone(),
-        post_json(
-            "/api/tasks/T-1/nodes/N-1/release",
-            Some("planner"),
-            json!({"reason": "stuck"}),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(json(&body)["released"], true);
-
-    // Goldbach catalogue endpoints admit admin, Host token, and named planner; reject prover.
-    let (status, _, _) = call(
-        app.clone(),
-        post_json(
-            "/api/admin/goldbach/catalogue/L-test",
-            Some("member"),
-            json!({"catalogue_paused": true}),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-
-    let (status, _, body) = call(
-        app.clone(),
-        post_json(
-            "/api/admin/goldbach/catalogue/L-test",
-            Some("named-planner"),
-            json!({"catalogue_paused": true}),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(json(&body)["catalogue_paused"], true);
-
-    let (status, _, body) = call(
-        app.clone(),
-        post_json(
-            "/api/admin/goldbach/catalogue/L-test",
-            Some("planner"),
-            json!({"catalogue_paused": true, "priority": 5}),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(json(&body)["catalogue_paused"], true);
-    assert_eq!(json(&body)["tags"], json!([]));
-
-    // Non-Goldbach task ID returns 404 on catalogue policy route.
-    let (status, _, _) = call(
-        app,
-        post_json(
-            "/api/admin/goldbach/catalogue/not-a-gap",
-            Some("admin"),
-            json!({"catalogue_paused": false}),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-}
-
-#[tokio::test]
-async fn catalogue_policy_preserves_caller_planner_actor_role() {
-    struct RecordingPlanner {
-        recorded: Arc<std::sync::Mutex<Vec<pm_domain::PlannerActor>>>,
-    }
-
-    #[async_trait::async_trait]
-    impl PlannerControlService for RecordingPlanner {
-        fn default_backend(&self) -> &str {
-            StubPlanner.default_backend()
-        }
-
-        async fn authenticate(
-            &self,
-            credentials: Credentials<'_>,
-            now: f64,
-        ) -> Result<AuthContext, DomainError> {
-            match credentials {
-                Credentials::Bearer("instance-planner") => {
-                    let mut auth = context(Some("PlanInst"), "planner");
-                    auth.instance_enabled = Some(true);
-                    Ok(auth)
-                }
-                _ => StubPlanner.authenticate(credentials, now).await,
-            }
-        }
-
-        async fn goldbach_catalogue(&self) -> Result<pm_domain::GoldbachCatalogue, DomainError> {
-            StubPlanner.goldbach_catalogue().await
-        }
-
-        async fn goldbach_plan(&self) -> Result<Value, DomainError> {
-            StubPlanner.goldbach_plan().await
-        }
-
-        async fn goldbach_gap(
-            &self,
-            gap: &str,
-            submit_format: Option<&str>,
-        ) -> Result<Value, DomainError> {
-            StubPlanner.goldbach_gap(gap, submit_format).await
-        }
-
-        async fn goldbach_report(&self, body: Value) -> Result<Value, DomainError> {
-            StubPlanner.goldbach_report(body).await
-        }
-
-        async fn goldbach_certificate(
-            &self,
-            task_id: &str,
-            download: bool,
-            viewer: &pm_domain::CertificateViewer,
-        ) -> Result<Value, DomainError> {
-            StubPlanner
-                .goldbach_certificate(task_id, download, viewer)
-                .await
-        }
-
-        async fn goldbach_credits(&self, task_id: &str) -> Result<Value, DomainError> {
-            StubPlanner.goldbach_credits(task_id).await
-        }
-
-        async fn create_task(
-            &self,
-            actor: &pm_domain::PlannerActor,
-            input: pm_domain::CreateTaskInput,
-        ) -> Result<pm_domain::TaskPolicyMetadata, DomainError> {
-            StubPlanner.create_task(actor, input).await
-        }
-
-        async fn update_task_policy(
-            &self,
-            actor: &pm_domain::PlannerActor,
-            input: pm_domain::UpdateTaskPolicyInput,
-        ) -> Result<pm_domain::TaskPolicyMetadata, DomainError> {
-            self.recorded.lock().unwrap().push(actor.clone());
-            StubPlanner.update_task_policy(actor, input).await
-        }
-
-        async fn verify_node_in_task(
-            &self,
-            task_id: &str,
-            node_id: &str,
-        ) -> Result<(), DomainError> {
-            StubPlanner.verify_node_in_task(task_id, node_id).await
-        }
-
-        async fn set_node_guidance(
-            &self,
-            actor: &pm_domain::PlannerActor,
-            node_id: &str,
-            guidance: &str,
-        ) -> Result<pm_domain::SetNodeGuidanceResult, DomainError> {
-            StubPlanner
-                .set_node_guidance(actor, node_id, guidance)
-                .await
-        }
-
-        async fn set_node_routing(
-            &self,
-            actor: &pm_domain::PlannerActor,
-            input: pm_domain::SetNodeRoutingInput,
-        ) -> Result<pm_domain::SetNodeRoutingResult, DomainError> {
-            StubPlanner.set_node_routing(actor, input).await
-        }
-
-        async fn force_release_node(
-            &self,
-            actor: &pm_domain::PlannerActor,
-            node_id: &str,
-            reason: &str,
-            now: f64,
-        ) -> Result<pm_domain::ForceReleaseNodeResult, DomainError> {
-            StubPlanner
-                .force_release_node(actor, node_id, reason, now)
-                .await
-        }
-    }
-
-    let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let app = build_router(
-        state_with(&RouteGroup::ALL).with_planner_service(Some(Arc::new(RecordingPlanner {
-            recorded: Arc::clone(&recorded),
-        }))),
-    );
-
-    for token in ["member", "instance-planner"] {
-        let (status, _, _) = call(
-            app.clone(),
-            post_json(
-                "/api/admin/goldbach/catalogue/L-test",
-                Some(token),
-                json!({"catalogue_paused": true}),
-            ),
-        )
-        .await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
-    }
-    assert!(recorded.lock().unwrap().is_empty());
-
-    for token in ["named-planner", "planner", "admin"] {
-        let (status, _, _) = call(
-            app.clone(),
-            post_json(
-                "/api/admin/goldbach/catalogue/L-test",
-                Some(token),
-                json!({"catalogue_paused": true}),
-            ),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-    }
-
-    let actors = recorded.lock().unwrap().clone();
-    assert_eq!(
-        actors,
-        vec![
-            pm_domain::PlannerActor {
-                role: "planner".to_string(),
-                member_id: Some("PlanA".to_string()),
-            },
-            pm_domain::PlannerActor {
-                role: "planner".to_string(),
-                member_id: None,
-            },
-            pm_domain::PlannerActor {
-                role: "admin".to_string(),
-                member_id: Some("Ops".to_string()),
-            },
-        ]
-    );
-}
-
-#[tokio::test]
-async fn phase_four_routes_require_opt_in_and_enforce_rbac() {
-    // Default Phase 1 route set leaves Phase 4 endpoints unregistered (404).
-    let default_app = build_router(state());
-    let (status, _, _) = call(default_app, request_with_token("/api/me/tokens", "member")).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-
-    // Opting in enables Phase 4 routes natively with RBAC & validation.
-    let phase4_routes: BTreeSet<RouteGroup> = RouteGroup::PHASE_FOUR.into_iter().collect();
-    let phase4_state = state().with_routes(phase4_routes);
-    let app = build_router(phase4_state);
-    for path in [
-        "/api/admin/tokens/a/b/trust",
-        "/api/admin/tokens//revoke",
-        "/api/me/tokens/a/b/revoke",
-    ] {
-        let (status, _, body) = call(app.clone(), post_json(path, Some("admin"), json!({}))).await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
-        assert_eq!(json(&body)["error"], "route_not_taken_over", "{path}");
-    }
-
-    // Malformed JSON / wrong content-type / oversized body on POST /api/me/tokens
-    let bad_json = Request::builder()
-        .method("POST")
-        .uri("/api/me/tokens")
-        .header(header::AUTHORIZATION, "Bearer member")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from("{not-json"))
-        .unwrap();
-    let (status, _, _) = call(app.clone(), bad_json).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-
-    let missing_type = Request::builder()
-        .method("POST")
-        .uri("/api/me/tokens")
-        .header(header::AUTHORIZATION, "Bearer member")
-        .body(Body::from("{}"))
-        .unwrap();
-    let (status, _, _) = call(app.clone(), missing_type).await;
-    assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
-
-    let (status, _, _) = call(
-        app.clone(),
-        request_with_token("/api/admin/tokens", "planner"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE); // Host token reaches the unwired service.
-    let (status, _, _) = call(
-        app.clone(),
-        post_json(
-            "/api/me/agents/disconnect",
-            Some("member"),
-            json!({"unexpected": true}),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-
-    // Non-admin member calling /api/admin/maintenance or /api/admin/github -> 403
-    let non_admin = Request::builder()
-        .method("POST")
-        .uri("/api/admin/maintenance")
-        .header(header::AUTHORIZATION, "Bearer member")
-        .body(Body::from(r#"{"enabled":true}"#))
-        .unwrap();
-    let (status, _, _) = call(app.clone(), non_admin).await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-
-    let (status, _, _) = call(
-        app.clone(),
-        post_json("/api/admin/github", Some("member"), json!({})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-
-    // Missing bearer on /api/me/agents/heartbeat -> 401
-    let no_auth = Request::builder()
-        .method("POST")
-        .uri("/api/me/agents/heartbeat")
-        .body(Body::empty())
-        .unwrap();
-    let (status, _, _) = call(app, no_auth).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
 }

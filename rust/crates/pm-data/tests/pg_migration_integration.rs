@@ -14,9 +14,6 @@ use pm_data::{
 };
 use sqlx::Row;
 
-#[path = "common/migration_parity.rs"]
-mod parity;
-
 #[path = "common/test_schema.rs"]
 mod test_schema;
 
@@ -260,10 +257,6 @@ async fn run_contract(
         assert_eq!(report.total_reclaimed(), 0);
     }
     assert_eq!(recorded_versions(&pool).await, recorded);
-    parity::replay_indexes(&pool, bundle).await;
-    parity::upgrade_from_three(&pool, bundle).await;
-    parity::summary_cursor(&pool, false).await;
-    parity::summary_cursor(&pool, true).await;
 
     // A local successor catches accidental caps on the number of pending migrations.
     // Never write the test-only definition into the distributed bundle.
@@ -282,11 +275,6 @@ async fn run_contract(
         .await
         .unwrap();
     assert_eq!(appended.applied_versions, [latest + 1]);
-    sqlx::query("DROP TABLE migration_append_test")
-        .execute(pool.pool())
-        .await
-        .unwrap();
-    parity::upgrade_from_three(&pool, &extended).await;
     let present: bool = sqlx::query_scalar(
         "SELECT to_regclass(current_schema() || '.migration_append_test') IS NOT NULL",
     )

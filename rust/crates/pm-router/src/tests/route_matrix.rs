@@ -11,6 +11,123 @@ fn full_wired_state(routes: &[RouteGroup]) -> AppState {
         .with_planner_service(Some(Arc::new(StubPlanner)))
 }
 
+#[derive(Default)]
+struct MaintenanceAccount {
+    enabled: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl AccountControlService for MaintenanceAccount {
+    async fn prover_snapshot(
+        &self,
+        _auth: &AuthContext,
+        _activity: bool,
+        _now: f64,
+    ) -> Result<pm_domain::ProverInstancesSnapshot, DomainError> {
+        Err(DomainError::ServiceUnavailable("unwired".into()))
+    }
+
+    async fn prover_configure(
+        &self,
+        _auth: &AuthContext,
+        _cmd: pm_domain::ProverConfigureCommand,
+        _now: f64,
+    ) -> Result<pm_domain::ProverInstancesSnapshot, DomainError> {
+        Err(DomainError::ServiceUnavailable("unwired".into()))
+    }
+
+    async fn prover_attach(
+        &self,
+        _auth: &AuthContext,
+        _issuer_token: &str,
+        _slot: i32,
+        _now: f64,
+    ) -> Result<pm_domain::ProverAttachResult, DomainError> {
+        Err(DomainError::ServiceUnavailable("unwired".into()))
+    }
+
+    async fn prover_revoke(
+        &self,
+        _auth: &AuthContext,
+        _agent_id: &str,
+        _access_id: &str,
+        _now: f64,
+    ) -> Result<pm_domain::ProverInstancesSnapshot, DomainError> {
+        Err(DomainError::ServiceUnavailable("unwired".into()))
+    }
+
+    async fn prover_pulse(
+        &self,
+        _session_token: &str,
+        _disconnect: bool,
+        _now: f64,
+    ) -> Result<pm_domain::ProverPulseResult, DomainError> {
+        Err(DomainError::ServiceUnavailable("unwired".into()))
+    }
+
+    async fn list_member_tokens(
+        &self,
+        _auth: &AuthContext,
+        _now: f64,
+    ) -> Result<Vec<pm_domain::AdminMemberTokenRecord>, DomainError> {
+        Err(DomainError::ServiceUnavailable("unwired".into()))
+    }
+
+    async fn revoke_member_token(
+        &self,
+        _auth: &AuthContext,
+        _token_id: &str,
+        _now: f64,
+    ) -> Result<pm_domain::AdminMemberTokenRecord, DomainError> {
+        Err(DomainError::ServiceUnavailable("unwired".into()))
+    }
+
+    async fn set_member_token_trusted(
+        &self,
+        _auth: &AuthContext,
+        _token_id: &str,
+        _trusted: bool,
+        _now: f64,
+    ) -> Result<pm_domain::AdminMemberTokenRecord, DomainError> {
+        Err(DomainError::ServiceUnavailable("unwired".into()))
+    }
+
+    async fn publish_notice(
+        &self,
+        _auth: &AuthContext,
+        _input: pm_domain::PublishNoticeInput,
+        _now: f64,
+    ) -> Result<pm_domain::SiteNoticeRecord, DomainError> {
+        Err(DomainError::ServiceUnavailable("unwired".into()))
+    }
+
+    async fn revoke_notice(
+        &self,
+        _auth: &AuthContext,
+        _notice_id: i64,
+        _now: f64,
+    ) -> Result<i64, DomainError> {
+        Err(DomainError::ServiceUnavailable("unwired".into()))
+    }
+
+    async fn set_maintenance(
+        &self,
+        _auth: &AuthContext,
+        enabled: bool,
+        now: f64,
+    ) -> Result<pm_domain::MaintenanceState, DomainError> {
+        self.enabled.store(enabled, Ordering::SeqCst);
+        Ok(pm_domain::MaintenanceState {
+            enabled,
+            updated_at: now,
+        })
+    }
+
+    async fn maintenance_enabled(&self) -> Result<bool, DomainError> {
+        Ok(self.enabled.load(Ordering::SeqCst))
+    }
+}
+
 fn probe_request(group: RouteGroup) -> Request<Body> {
     match group {
         RouteGroup::Health => request_with_token("/api/health", "member"),
@@ -410,7 +527,7 @@ async fn role_access_matrix_across_anonymous_member_planner_and_admin() {
 
 #[tokio::test]
 async fn maintenance_mode_matrix_blocks_every_group_except_admin_toggle() {
-    let account = Arc::new(maintenance::MaintenanceAccount::default());
+    let account = Arc::new(MaintenanceAccount::default());
     let mut app_state = full_wired_state(&RouteGroup::ALL).with_account_service(account.clone());
     app_state.maintenance_gate = Arc::new(middleware::MaintenanceGate::with_ttl(
         std::time::Duration::from_secs(30),

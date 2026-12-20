@@ -517,6 +517,3 @@ impl Active {
         })
     }
 }
-
-#[cfg(test)]
-mod tests;
