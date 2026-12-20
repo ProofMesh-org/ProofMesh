@@ -15,7 +15,7 @@ use pm_data::{
 };
 use pm_domain::{
     ClaimNodeRequest, PlannerActor, ReportFailureRequest, SaveCheckpointRequest,
-    SetNodeDispatchInput,
+    SetNodeDispatchDbParams,
 };
 use sqlx::Row;
 
@@ -412,31 +412,29 @@ async fn explicit_transactions_clear_participant_budget_without_trigger_across_a
         member_id: Some("Ops".into()),
     };
     seed_budgeted_lease(&pool, "n-g1", 4, now + 600.0).await;
-    repo.set_node_dispatch(
-        &admin_actor,
-        SetNodeDispatchInput {
-            node_ids: vec!["n-g1".into()],
-            paused: true,
-            reason: "maintenance pause".into(),
-            category: "MANUAL".into(),
-            force_release: true,
-        },
+    repo.set_node_dispatch(&SetNodeDispatchDbParams {
+        actor: admin_actor.clone(),
+        node_ids: vec!["n-g1".into()],
+        paused: true,
+        reason: "maintenance pause".into(),
+        category: "MANUAL".into(),
+        force_release: true,
+        actor_label: "Ops".into(),
         now,
-    )
+    })
     .await
     .unwrap();
     assert_cleared(&budget_snapshot(&pool, "n-g1").await, "OPEN");
-    repo.set_node_dispatch(
-        &admin_actor,
-        SetNodeDispatchInput {
-            node_ids: vec!["n-g1".into()],
-            paused: false,
-            reason: "resume".into(),
-            category: "MANUAL".into(),
-            force_release: false,
-        },
-        now + 1.0,
-    )
+    repo.set_node_dispatch(&SetNodeDispatchDbParams {
+        actor: admin_actor.clone(),
+        node_ids: vec!["n-g1".into()],
+        paused: false,
+        reason: "resume".into(),
+        category: "MANUAL".into(),
+        force_release: false,
+        actor_label: "Ops".into(),
+        now: now + 1.0,
+    })
     .await
     .unwrap();
 
