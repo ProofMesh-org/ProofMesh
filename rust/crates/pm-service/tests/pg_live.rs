@@ -1193,10 +1193,7 @@ async fn compact_inventory_preserves_the_dashboard_and_ignores_client_counts() {
                 .unwrap();
             let raw_inline = repo.live_projection(100., 10., false).await.unwrap();
             assert!(raw_inline.verifiers[0].live_inventory.is_none());
-            let raw_public = svc
-                .cluster_live(&who, 100., true, None, 10.)
-                .await
-                .unwrap();
+            let raw_public = svc.cluster_live(&who, 100., true, None, 10.).await.unwrap();
             let raw_private = svc
                 .cluster_live(&who, 100., false, None, 10.)
                 .await
@@ -1212,10 +1209,7 @@ async fn compact_inventory_preserves_the_dashboard_and_ignores_client_counts() {
                 compacted.verifiers[0].live_inventory,
                 Some(LiveInventoryCounts::from_capabilities(&baseline_caps))
             );
-            let reduced_public = svc
-                .cluster_live(&who, 100., true, None, 10.)
-                .await
-                .unwrap();
+            let reduced_public = svc.cluster_live(&who, 100., true, None, 10.).await.unwrap();
             let reduced_private = svc
                 .cluster_live(&who, 100., false, None, 10.)
                 .await

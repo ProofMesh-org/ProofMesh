@@ -328,10 +328,38 @@ async fn catalogue_guards_filters_and_overview_visibility() {
     run_pg(|pool, repo| async move {
         for (id, status, owner, co_planners, tags, merged) in [
             ("active", "ACTIVE", Some("Ada"), r#"["Bo"]"#, "[]", None),
-            ("paused", "ACTIVE", None, "[]", r#"["goldbach:catalogue-paused"]"#, None),
-            ("MERGED", "MERGED", None, "[]", "[]", Some("private artifact")),
-            ("PREFLIGHT_PASSED", "PREFLIGHT_PASSED", None, "[]", "[]", Some("private artifact")),
-            ("GOLDBACH_PROVED", "GOLDBACH_PROVED", None, "[]", "[]", Some("private artifact")),
+            (
+                "paused",
+                "ACTIVE",
+                None,
+                "[]",
+                r#"["goldbach:catalogue-paused"]"#,
+                None,
+            ),
+            (
+                "MERGED",
+                "MERGED",
+                None,
+                "[]",
+                "[]",
+                Some("private artifact"),
+            ),
+            (
+                "PREFLIGHT_PASSED",
+                "PREFLIGHT_PASSED",
+                None,
+                "[]",
+                "[]",
+                Some("private artifact"),
+            ),
+            (
+                "GOLDBACH_PROVED",
+                "GOLDBACH_PROVED",
+                None,
+                "[]",
+                "[]",
+                Some("private artifact"),
+            ),
         ] {
             sqlx::query(
                 "INSERT INTO tasks \
