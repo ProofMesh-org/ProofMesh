@@ -140,8 +140,8 @@ fn offenders(path: &Path, source: &str) -> Vec<String> {
         .map(|s| s.to_str().unwrap())
         .collect();
     let mut found = Vec::new();
-    let parsed = scan(&source.replace("\r\n", "\n"))
-        .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let parsed =
+        scan(&source.replace("\r\n", "\n")).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     for (from, name) in parsed.references {
         let mut parts = Vec::new();
         if let Some(from) = from.as_deref() {
