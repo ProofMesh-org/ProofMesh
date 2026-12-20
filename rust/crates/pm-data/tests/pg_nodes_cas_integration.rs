@@ -35,7 +35,11 @@ fn unique_schema(prefix: &str) -> String {
         .unwrap_or_default()
         .as_nanos();
     let seq = NEXT_SCHEMA_ID.fetch_add(1, Ordering::Relaxed);
-    format!("{prefix}_{}_{}_{seq}", std::process::id(), nanos % 1_000_000_000)
+    format!(
+        "{prefix}_{}_{}_{seq}",
+        std::process::id(),
+        nanos % 1_000_000_000
+    )
 }
 
 #[path = "pg_nodes_cas_integration/takeover.rs"]
