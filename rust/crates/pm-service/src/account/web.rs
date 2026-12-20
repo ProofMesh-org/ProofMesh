@@ -601,7 +601,10 @@ mod tests {
         );
         repo.inspect(|s| {
             assert!(!s.github_members.contains_key(&40));
-            assert_eq!(s.github_requests.get(&40).map(String::as_str), Some("LegacyMember"));
+            assert_eq!(
+                s.github_requests.get(&40).map(String::as_str),
+                Some("LegacyMember")
+            );
         });
     }
 
