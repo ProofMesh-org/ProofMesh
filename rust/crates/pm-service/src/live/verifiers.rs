@@ -119,7 +119,10 @@ pub(super) fn project_verifier_pool<R, S: SystemRepository>(
             })
             .unwrap_or_default();
         wire_caps.insert("only_own".into(), json!(only_own));
-        wire_caps.insert("participant_shared_drafts".into(), json!(participant_shared));
+        wire_caps.insert(
+            "participant_shared_drafts".into(),
+            json!(participant_shared),
+        );
         wire_caps.insert("module_count".into(), json!(counts.modules));
         wire_caps.insert("l2_module_count".into(), json!(counts.l2_modules));
         wire_caps.insert("cached_overlay_count".into(), json!(counts.overlays));
@@ -269,10 +272,7 @@ pub(super) fn project_admin_live(live: &Value, verifier_mode: &str) -> Value {
 
 /// Project `BroadcastOverviewRaw` into `AdminOverview.broadcasts` and scrub any
 /// configured credentials from notice bodies or lease holders.
-pub(super) fn project_broadcasts_overview(
-    raw: BroadcastOverviewRaw,
-    secrets: &[String],
-) -> Value {
+pub(super) fn project_broadcasts_overview(raw: BroadcastOverviewRaw, secrets: &[String]) -> Value {
     let notices: Vec<Value> = raw
         .notices
         .into_iter()

@@ -13,10 +13,10 @@ use pm_data::{ClusterRepository, DataError, SystemRepository};
 use pm_domain::{ClusterLiveRaw, DomainError, HealthStatus, RuntimeInfo, SchedulePolicyRecord};
 use serde_json::{json, Value};
 pub use snapshot::{snapshot_etag, LiveSnapshot};
-pub use verifiers::verifiers_etag;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use tiers::{tier_catalog_payload, TierConfig};
+pub use verifiers::verifiers_etag;
 
 /// Optional sections of the live dashboard. The default wire view includes both.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -163,7 +163,10 @@ impl<R: ClusterRepository, S> LiveService<R, S> {
     }
 
     pub async fn maintenance_state(&self) -> Result<pm_domain::MaintenanceState, DomainError> {
-        self.repo.maintenance().await.map_err(DataError::into_domain)
+        self.repo
+            .maintenance()
+            .await
+            .map_err(DataError::into_domain)
     }
 
     pub async fn broadcasts_overview(&self, now: f64) -> Result<Value, DomainError> {

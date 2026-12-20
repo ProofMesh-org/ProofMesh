@@ -683,8 +683,11 @@ async fn verifiers_and_admin_overview_route_matrix_covers_switches_roles_and_eta
         StatusCode::UNAUTHORIZED
     );
     for token in ["prover-instance", "member", "verifier", "named-planner"] {
-        let (status, _, _) =
-            call(app.clone(), request_with_token("/api/admin/overview", token)).await;
+        let (status, _, _) = call(
+            app.clone(),
+            request_with_token("/api/admin/overview", token),
+        )
+        .await;
         assert_eq!(
             status,
             StatusCode::FORBIDDEN,
@@ -692,8 +695,11 @@ async fn verifiers_and_admin_overview_route_matrix_covers_switches_roles_and_eta
         );
     }
     for token in ["planner", "admin"] {
-        let (status, _, _) =
-            call(app.clone(), request_with_token("/api/admin/overview", token)).await;
+        let (status, _, _) = call(
+            app.clone(),
+            request_with_token("/api/admin/overview", token),
+        )
+        .await;
         assert_eq!(
             status,
             StatusCode::SERVICE_UNAVAILABLE,
