@@ -3,13 +3,7 @@ use super::*;
 #[tokio::test]
 async fn native_verification_replays_receipts_without_dispatch() {
     let Some(dsn) = test_dsn() else { return };
-    let schema = format!(
-        "pm_receipts_{}",
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
+    let schema = unique_schema("pm_receipts");
     let config = PgPoolConfig::new(&dsn).with_schema(&schema);
     bootstrap::migrate(&config).await;
     let pool = PgPoolHandle::connect(&config).await.unwrap();
@@ -117,13 +111,7 @@ async fn native_verification_replays_receipts_without_dispatch() {
 #[tokio::test]
 async fn native_verification_survives_restart_and_fences_stale_proofs() {
     let Some(dsn) = test_dsn() else { return };
-    let schema = format!(
-        "pm_native_{}",
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_micros()
-    );
+    let schema = unique_schema("pm_native");
     let config = PgPoolConfig::new(&dsn).with_schema(&schema);
     bootstrap::migrate(&config).await;
     let pool = PgPoolHandle::connect(&config).await.unwrap();
@@ -431,13 +419,7 @@ async fn decomposition_graph_serializes_disjoint_parent_dependency_writes() {
 }
 
 async fn native_queue(dsn: &str) -> (PgPoolHandle, PgRepositories, String) {
-    let schema = format!(
-        "pm_native_queue_{}",
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
+    let schema = unique_schema("pm_native_queue");
     let config = PgPoolConfig::new(dsn).with_schema(&schema);
     bootstrap::migrate(&config).await;
     let pool = PgPoolHandle::connect(&config).await.unwrap();

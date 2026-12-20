@@ -3,13 +3,7 @@ use super::*;
 #[tokio::test]
 async fn native_glue_waits_for_authoritative_worker_and_rechecks_lease() {
     let Some(dsn) = test_dsn() else { return };
-    let schema = format!(
-        "pm_native_glue_{}",
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_micros()
-    );
+    let schema = unique_schema("pm_native_glue");
     let config = PgPoolConfig::new(&dsn).with_schema(&schema);
     bootstrap::migrate(&config).await;
     let pool = PgPoolHandle::connect(&config).await.unwrap();
@@ -267,13 +261,7 @@ async fn native_glue_replays_real_queue_completion() {
 }
 
 async fn check_glue_completion(dsn: &str, case: &str) {
-    let schema = format!(
-        "pm_native_glue_{}",
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_micros()
-    );
+    let schema = unique_schema("pm_native_glue");
     let config = PgPoolConfig::new(dsn).with_schema(&schema);
     bootstrap::migrate(&config).await;
     let pool = PgPoolHandle::connect(&config).await.unwrap();

@@ -23,8 +23,20 @@ use pm_data::{
 };
 use pm_domain::*;
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::task::JoinSet;
+
+static NEXT_SCHEMA_ID: AtomicU64 = AtomicU64::new(1);
+
+fn unique_schema(prefix: &str) -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let seq = NEXT_SCHEMA_ID.fetch_add(1, Ordering::Relaxed);
+    format!("{prefix}_{}_{}_{seq}", std::process::id(), nanos % 1_000_000_000)
+}
 
 #[path = "pg_nodes_cas_integration/takeover.rs"]
 mod takeover;
@@ -45,11 +57,7 @@ async fn postgres_phase3_nodes_cas_and_chaos_contract() {
     let Some(dsn) = test_dsn() else {
         return;
     };
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let schema = format!("pm_n3_{}_{}", std::process::id(), nanos % 1_000_000_000);
+    let schema = unique_schema("pm_n3");
     bootstrap::migrate(&PgPoolConfig::new(&dsn).with_schema(&schema)).await;
 
     let pool = PgPoolHandle::connect(&PgPoolConfig {
@@ -1802,11 +1810,7 @@ async fn postgres_mcp_writes_preserve_reported_token_totals() {
     let Some(dsn) = test_dsn() else {
         return;
     };
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let schema = format!("pm_n5_{}_{}", std::process::id(), nanos % 1_000_000_000);
+    let schema = unique_schema("pm_n5");
     bootstrap::migrate(&PgPoolConfig::new(&dsn).with_schema(&schema)).await;
 
     let pool = PgPoolHandle::connect(&PgPoolConfig {
@@ -2023,11 +2027,7 @@ async fn postgres_report_failure_negative_cache_cap() {
     let Some(dsn) = test_dsn() else {
         return;
     };
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let schema = format!("pm_n4_{}_{}", std::process::id(), nanos % 1_000_000_000);
+    let schema = unique_schema("pm_n4");
     bootstrap::migrate(&PgPoolConfig::new(&dsn).with_schema(&schema)).await;
 
     let pool = PgPoolHandle::connect(&PgPoolConfig {
@@ -2251,11 +2251,7 @@ async fn postgres_claims_follow_shared_edges() {
     let Some(dsn) = test_dsn() else {
         return;
     };
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let schema = format!("pm_shared_{}_{nanos}", std::process::id());
+    let schema = unique_schema("pm_shared");
     bootstrap::migrate(&PgPoolConfig::new(&dsn).with_schema(&schema)).await;
     let pool = PgPoolHandle::connect(&PgPoolConfig::new(&dsn).with_schema(&schema))
         .await
@@ -2301,15 +2297,7 @@ async fn postgres_post_note_quota_and_node_ownership() {
     let Some(dsn) = test_dsn() else {
         return;
     };
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let schema = format!(
-        "pm_note804_{}_{}",
-        std::process::id(),
-        nanos % 1_000_000_000
-    );
+    let schema = unique_schema("pm_note804");
     bootstrap::migrate(&PgPoolConfig::new(&dsn).with_schema(&schema)).await;
 
     let pool = PgPoolHandle::connect(&PgPoolConfig::new(&dsn).with_schema(&schema))

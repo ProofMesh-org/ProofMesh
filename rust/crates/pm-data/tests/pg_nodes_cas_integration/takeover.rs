@@ -11,15 +11,7 @@ async fn postgres_expired_lease_takeover_resets_participant_budget() {
     let Some(dsn) = test_dsn() else {
         return;
     };
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let schema = format!(
-        "pm_takeover_{}_{}",
-        std::process::id(),
-        nanos % 1_000_000_000
-    );
+    let schema = unique_schema("pm_takeover");
     bootstrap::migrate(&PgPoolConfig::new(&dsn).with_schema(&schema)).await;
 
     let pool = PgPoolHandle::connect(&PgPoolConfig {
