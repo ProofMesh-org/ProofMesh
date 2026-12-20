@@ -13,10 +13,14 @@ import yaml
 def test_participant_compose_matches_worker():
     root = Path(__file__).resolve().parents[1]
     service = yaml.safe_load((root / "deploy/verifier/compose.yml").read_text())["services"]["verifier"]
-    assert service["command"] == ["--sandbox-external", "--no-only-own"]
+    assert service["command"] == ["--service"]
     assert service["cap_drop"] == ["ALL"]
-    assert service["environment"]["PROOFMESH_TOKEN"].startswith("${PROOFMESH_TOKEN:?")
-    assert service["environment"]["PROOFMESH_CONTAINER_READINESS"] == "1"
+    assert service["security_opt"] == ["no-new-privileges:true"]
+    assert service["environment"]["PM_VERIFY_URL"].startswith("${PM_VERIFY_URL:?")
+    assert service["environment"]["PM_VERIFY_WORKER_TOKEN"].startswith("${PM_VERIFY_WORKER_TOKEN:?")
+    assert service["environment"]["PM_VERIFY_WORKER_ID"].startswith("${PM_VERIFY_WORKER_ID:?")
+    assert "PROOFMESH_TOKEN" not in service["environment"]
+    assert "PROOFMESH_URL" not in service["environment"]
     probe = service["healthcheck"]["test"]
     assert probe == ["CMD", "/opt/proofmesh/pm-worker", "--healthcheck"]
     assert "python" not in " ".join(probe).lower() and "TOKEN" not in " ".join(probe)

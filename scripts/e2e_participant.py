@@ -22,7 +22,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import uuid
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -125,6 +124,22 @@ def exercise_independent_verifier(verifier_server, image, stack):
         "--security-opt=no-new-privileges:true", image, "--version",
     )
     assert version, "participant image pm-worker --version returned empty output"
+    missing_hb = subprocess.run(
+        [
+            "docker", "run", "--rm", "--network=none",
+            "--cap-drop=ALL", "--security-opt=no-new-privileges:true",
+            image, "--healthcheck",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert missing_hb.returncode == 1, (
+        "expected pm-worker --healthcheck to exit 1 without heartbeat",
+        missing_hb.returncode,
+        missing_hb.stdout,
+        missing_hb.stderr,
+    )
     subprocess.run(
         [
             "docker", "run", "--rm", "--network=none",
@@ -200,6 +215,8 @@ def exercise_independent_verifier(verifier_server, image, stack):
                 raise RuntimeError(f"pm-verifier-server exited ({proc.returncode})")
             try:
                 vpost("claim", {}, submit, 401)
+                with urlopen(f"http://{addr}/healthz", timeout=5) as resp:
+                    assert resp.status == 200 and json.load(resp) == {"ok": True}
                 return proc
             except OSError:
                 time.sleep(0.05)
@@ -219,6 +236,60 @@ def exercise_independent_verifier(verifier_server, image, stack):
     proc = start_verifier()
     proc_box = [proc]
     stack.callback(lambda: stop_verifier(proc_box[0]))
+
+    compose_override = root / "compose.override.yml"
+    compose_override.write_text(
+        "\n".join([
+            "services:",
+            "  verifier:",
+            f"    image: {json.dumps(image)}",
+            "    network_mode: host",
+            "    volumes:",
+            f"      - {json.dumps(f'{root}:/verify:rw')}",
+            "    healthcheck:",
+            "      interval: 2s",
+            "      start_period: 1s",
+            "",
+        ]),
+        encoding="utf-8",
+    )
+    project = "pm-verifier-" + secrets.token_hex(6)
+    dc = [
+        "docker", "compose", "-p", project,
+        "-f", str(ROOT / "deploy/verifier/compose.yml"),
+        "-f", str(compose_override),
+    ]
+    compose_env = dict(
+        os.environ,
+        PM_VERIFY_URL=f"http://{addr}",
+        PM_VERIFY_WORKER_TOKEN=worker_tok,
+        PM_VERIFY_WORKER_ID="participant-worker",
+        PM_VERIFY_PLANS="/verify/plans",
+    )
+    compose_active = [True]
+
+    def stop_compose():
+        if compose_active[0]:
+            compose_active[0] = False
+            subprocess.run(dc + ["down", "--remove-orphans", "-t", "5"], env=compose_env)
+
+    stack.callback(stop_compose)
+    try:
+        subprocess.run(
+            dc + ["up", "-d", "--wait", "--wait-timeout", "90"],
+            env=compose_env,
+            check=True,
+            timeout=120,
+        )
+    except Exception:
+        subprocess.run(dc + ["logs", "--no-color", "verifier"], env=compose_env)
+        raise
+    cid = subprocess.check_output(dc + ["ps", "-q", "verifier"], env=compose_env, text=True).strip()
+    assert cid, "docker compose did not start verifier container"
+    health = docker("inspect", "--format", "{{.State.Health.Status}}", cid)
+    assert health == "healthy", f"expected healthy verifier container, got {health!r}"
+    print(f"Docker Compose verifier service healthy via --healthcheck ({project})", flush=True)
+
     manifest_sha = hashlib.sha256(b"{}").hexdigest()
     last_rid = None
     last_result = None
@@ -258,24 +329,16 @@ def exercise_independent_verifier(verifier_server, image, stack):
         assert vpost("enqueue", job, submit)["status"] == "enqueued"
         assert vpost("enqueue", job, submit)["status"] == "replayed"
         vpost("complete", dict(job, outcome="passed", trusted=True), submit, 401)
-        subprocess.run(
-            [
-                "docker", "run", "--rm", "--network=host",
-                "--cap-drop=ALL", "--security-opt=no-new-privileges:true",
-                "--tmpfs", "/tmp:mode=1777",
-                "-v", f"{root}:/verify:rw",
-                "-e", "HOME=/tmp",
-                "-e", f"PM_VERIFY_URL=http://{addr}",
-                "-e", "PM_VERIFY_PLANS=/verify/plans",
-                "-e", f"PM_VERIFY_WORKER_TOKEN={worker_tok}",
-                "-e", "PM_VERIFY_WORKER_ID=participant-worker",
-                image, "--service-once",
-            ],
-            check=True,
-            timeout=180,
-        )
-        result = vpost("status", {"request_id": rid}, submit)
-        assert result["state"] == "completed", result
+        deadline = time.monotonic() + 180.0
+        result = None
+        while time.monotonic() < deadline:
+            result = vpost("status", {"request_id": rid}, submit)
+            if result["state"] == "completed":
+                break
+            time.sleep(0.5)
+        if not result or result["state"] != "completed":
+            subprocess.run(dc + ["logs", "--no-color", "verifier"], env=compose_env)
+            raise AssertionError(f"verifier service did not complete job {rid}: {result}")
         signed = result["signed"]
         mac = hmac.digest(receipt_key.encode(), b"pm-verifier-v1\n" + signed["payload"].encode(), "sha256")
         assert hmac.compare_digest(mac.hex(), signed["mac"])
@@ -287,6 +350,9 @@ def exercise_independent_verifier(verifier_server, image, stack):
         print(f"Independent Verifier receipt {rid}: {receipt['outcome']}", flush=True)
         last_rid = rid
         last_result = result
+    health_after = docker("inspect", "--format", "{{.State.Health.Status}}", cid)
+    assert health_after == "healthy", f"verifier health degraded after jobs: {health_after!r}"
+    stop_compose()
     stop_verifier(proc_box[0])
     proc_box[0] = start_verifier()
     assert vpost("status", {"request_id": last_rid}, submit) == last_result
@@ -425,8 +491,6 @@ def run(args, stack):
     assert request(origin, "/api/github/join")["open_registration"] is True
     account = request(origin, "/auth/github/account", setup, {})
     assert not account["member_id"] and not account["roles"]
-    compose = ROOT / "deploy/verifier/compose.yml"
-    project = "pm-" + secrets.token_hex(8)
     proxy = None
     if args.client:
         home = Path(stack.enter_context(tempfile.TemporaryDirectory()))
@@ -482,10 +546,6 @@ def run(args, stack):
             [sys.executable, "-I", installed, "mcp", "--url", origin + "/mcp", "--token-file", prover],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8"))
         stack.callback(proxy.terminate)
-        project = f"pm-{root.parent.name}-{root.name}"
-        if len(project) > 63:
-            project = "pm-" + uuid.uuid5(uuid.NAMESPACE_URL, project).hex
-        compose = root / "compose.yml"
     exercise(origin, issued["prover"]["token"], db, proxy, author)
     if args.verifier_server:
         image = args.image

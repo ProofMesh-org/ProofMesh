@@ -1038,6 +1038,7 @@ fn route_group_tokens_match_the_public_directory() {
         );
     }
     assert_eq!(endpoints["web_bootstrap"], "/api/web/bootstrap");
+    assert_eq!(endpoints["verifiers"], "/api/verifiers");
     for group in RouteGroup::ALL {
         assert_eq!(RouteGroup::parse(group.as_str()).expect("parse"), group);
     }

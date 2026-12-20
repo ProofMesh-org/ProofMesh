@@ -7,8 +7,8 @@
 //!
 //! * one transaction;
 //! * a schema-scoped advisory lock (`pg_advisory_xact_lock(hashtext(current_schema()))`);
-//! * the idempotent current-shape base DDL first, so a fresh database is created
-//!   directly in the current shape;
+//! * the idempotent historical base DDL first, followed by ordered migrations so a
+//!   fresh database converges to the exact same current shape as an upgraded one;
 //! * an ordered pass over the migration list: missing versions run, recorded
 //!   versions are verified, and an empty recorded checksum is adopted in place;
 //! * all-or-nothing: any failure rolls the whole attempt back.

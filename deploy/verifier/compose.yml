@@ -6,15 +6,17 @@ services:
     restart: unless-stopped
     tmpfs: [/tmp:mode=1777]
     environment:
-      PROOFMESH_URL: ${PROOFMESH_URL:?missing Host URL}
-      PROOFMESH_TOKEN: ${PROOFMESH_TOKEN:?missing verifier credential}
-      PROOFMESH_CONTAINER_READINESS: '1'
+      PM_VERIFY_URL: ${PM_VERIFY_URL:?missing independent verifier URL}
+      PM_VERIFY_WORKER_TOKEN: ${PM_VERIFY_WORKER_TOKEN:?missing verifier worker credential}
+      PM_VERIFY_WORKER_ID: ${PM_VERIFY_WORKER_ID:?missing verifier worker id}
+      PM_VERIFY_PLANS: ${PM_VERIFY_PLANS:-/verify/plans}
+      PM_VERIFY_HEARTBEAT_FILE: ${PM_VERIFY_HEARTBEAT_FILE:-/tmp/proofmesh-heartbeat}
       HOME: /tmp
-    command: [--sandbox-external, --no-only-own]
+    command: [--service]
     cap_drop: [ALL]
     security_opt: ['no-new-privileges:true']
     healthcheck:
-      # No extra endpoint or token reader. The Worker touches /tmp/proofmesh-heartbeat after Host accepts both Lean and Mathlib checks.
+      # No extra endpoint or token reader. The Worker touches PM_VERIFY_HEARTBEAT_FILE (default /tmp/proofmesh-heartbeat) on each service loop and lease renewal.
       test: ['CMD', '/opt/proofmesh/pm-worker', '--healthcheck']
       interval: 10s
       timeout: 5s

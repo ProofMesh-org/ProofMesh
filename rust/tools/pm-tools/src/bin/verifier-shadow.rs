@@ -264,6 +264,7 @@ fn run() -> Result<Value> {
         .filter(|s| !s.trim().is_empty())
         .ok_or("missing PM_SHADOW_TOKEN")?;
     let client = Client::builder()
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(10))
         .build()

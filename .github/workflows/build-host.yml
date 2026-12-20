@@ -69,10 +69,10 @@ jobs:
           (cd "$stage" && sha256sum bin/pm-host > bin/pm-host.sha256)
           install -m 0755 independent-verifier/target/x86_64-unknown-linux-musl/release/pm-worker "$stage/worker/pm-worker"
           (cd "$stage/worker" && sha256sum pm-worker > pm-worker.sha256)
-          version="$("$stage/worker/pm-worker" --version)"
+          engine_version="$(python3 -c 'from pathlib import Path; import sys; sys.path.insert(0, "deploy/production"); import plan; print(plan.release_version(Path(".")))')"
           "$stage/worker/pm-worker" --bundle-info | jq \
             --arg commit "$GITHUB_SHA" \
-            --arg version "$version" \
+            --arg version "$engine_version" \
             '. + {engine_commit: $commit, engine_version: $version}' \
             > "$stage/worker/worker-bundle.json"
           cp -a proofmesh/schema "$stage/proofmesh/schema"

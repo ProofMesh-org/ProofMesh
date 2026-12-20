@@ -4,7 +4,8 @@ name: Publish participant verifier
 # architectures and publishes only that immutable version tag. It deliberately
 # does NOT move the stable `participant-v1` alias: an image reaches the alias only
 # through an explicit workflow_dispatch promotion, which first runs the `smoke`
-# job — one heartbeat, one admission read and one claim against the target Host
+# job — authenticated Host `/api/health`, pinned candidate image `--version` /
+# `--bundle-info` / `--healthcheck`, and optional independent Verifier `/healthz`
 # via the Rust release-smoke driver. See docs/IMAGE_RELEASE.md.
 on:
   push:
@@ -75,8 +76,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {arch: amd64, runner: ubuntu-24.04}
-          - {arch: arm64, runner: ubuntu-24.04-arm}
+          - {arch: amd64, runner: ubuntu-24.04, target: x86_64-unknown-linux-musl}
+          - {arch: arm64, runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 300
     permissions:
@@ -92,7 +93,13 @@ jobs:
           ref: ${{ needs.baseline.outputs.revision }}
           path: baseline
           persist-credentials: false
+      - name: Install musl toolchain for static Linux pm-worker
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends musl-tools
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
       - name: Resolve the same independent Verifier revision used by cross-repo CI
         id: verifier
         run: |
@@ -105,12 +112,22 @@ jobs:
           path: independent-verifier
           persist-credentials: false
       - name: Prepare the standalone Worker
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
         run: |
-          # Build for the runner's native CPU against the image's glibc baseline.
-          mkdir -p "$RUNNER_TEMP/worker-build"
-          docker run --rm -v "$PWD/independent-verifier:/src:ro" -v "$RUNNER_TEMP/worker-build:/out/worker-build" \
-            -w /src rust:1-bookworm cargo build --locked --release --target-dir /out/worker-build -p pm-worker --bin pm-worker
-          install -Dm755 "$RUNNER_TEMP/worker-build/release/pm-worker" "$RUNNER_TEMP/worker/pm-worker"
+          set -euo pipefail
+          cargo build --release --locked --manifest-path independent-verifier/Cargo.toml \
+            --target "${{ matrix.target }}" -p pm-worker --bin pm-worker
+          bin="independent-verifier/target/${{ matrix.target }}/release/pm-worker"
+          file "$bin"
+          if ldd "$bin" 2>&1 | grep -q 'libc\.so'; then
+            echo "ERROR: pm-worker unexpectedly linked dynamically against glibc" >&2
+            exit 1
+          fi
+          install -Dm755 "$bin" "$RUNNER_TEMP/worker/pm-worker"
           cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-verifier-image -- deploy/Dockerfile.verifier
       - uses: docker/setup-buildx-action@v4
       - uses: docker/login-action@v4
@@ -181,8 +198,9 @@ jobs:
             echo "$platform_rows"
             echo ""
             echo "The stable alias \`participant-v1\` was **not** moved. The promotion dispatch"
-            echo "runs the \`smoke\` job first (host-compatibility probe against the target Host;"
-            echo "repository secrets SMOKE_HOST_URL / SMOKE_VERIFIER_TOKEN must be set), then promotes:"
+            echo "runs the \`smoke\` job first (Host /api/health, pinned image contract checks,"
+            echo "and optional independent Verifier /healthz; repository secrets SMOKE_HOST_URL"
+            echo "and SMOKE_VERIFIER_TOKEN must be set), then promotes:"
             echo ""
             echo '```'
             echo "gh workflow run participant-image.yml --ref <默认分支> \\"
@@ -237,19 +255,21 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Build the smoke driver before loading verifier credentials
         run: cargo build --locked --manifest-path rust/Cargo.toml -p pm-tools --bin release-smoke
-      - name: Run the host-compatibility smoke against the target Host
+      - name: Run the host and verifier image smoke against the pinned digest
         env:
           SMOKE_HOST_URL: ${{ secrets.SMOKE_HOST_URL }}
           SMOKE_TOKEN: ${{ secrets.SMOKE_VERIFIER_TOKEN }}
+          SMOKE_VERIFIER_URL: ${{ secrets.SMOKE_VERIFIER_URL }}
           DIGEST: ${{ steps.resolve.outputs.digest }}
         run: |
           set -euo pipefail
           : "${SMOKE_HOST_URL:?missing repository secret SMOKE_HOST_URL (target Host base URL)}"
           : "${SMOKE_TOKEN:?missing repository secret SMOKE_VERIFIER_TOKEN (dedicated verifier member token)}"
-          rust/target/debug/release-smoke --token-env SMOKE_TOKEN \
-            --image "$IMAGE" \
-            --digest "$DIGEST" \
-            --url "$SMOKE_HOST_URL"
+          args=(--token-env SMOKE_TOKEN --image "$IMAGE" --digest "$DIGEST" --url "$SMOKE_HOST_URL")
+          if [[ -n "${SMOKE_VERIFIER_URL:-}" ]]; then
+            args+=(--verifier-url "$SMOKE_VERIFIER_URL")
+          fi
+          rust/target/debug/release-smoke "${args[@]}"
 
   promote:
     needs: smoke

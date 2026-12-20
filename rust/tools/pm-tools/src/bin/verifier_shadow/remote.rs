@@ -52,15 +52,24 @@ fn check(view: &Value, request: &Value, key: &[u8], worker: &str) -> Result<Valu
     Ok(result)
 }
 
+fn valid_secret(value: &str) -> bool {
+    value.len() >= 32 && value.bytes().all(|b| b.is_ascii_graphic())
+}
+
+fn validate_credentials(token: &str, key: &str, worker: &str) -> Result<()> {
+    if !valid_secret(token) || !valid_secret(key) || token == key || !id(worker) {
+        return Err("invalid credential configuration");
+    }
+    Ok(())
+}
+
 pub(super) fn call(client: &Client, op: &str, request: &Value) -> Result<Value> {
     let env = |k| std::env::var(k).map_err(|_| "missing independent verifier configuration");
     let base = origin(&env("PM_VERIFY_URL")?)?;
     let token = env("PM_VERIFY_SUBMIT_TOKEN")?;
     let worker = env("PM_VERIFY_WORKER_ID")?;
     let key = env("PM_VERIFY_RECEIPT_KEY")?;
-    if token.len() < 32 || key.len() < 32 || token == key || !id(&worker) {
-        return Err("invalid credential configuration");
-    }
+    validate_credentials(&token, &key, &worker)?;
     let body = if op == "enqueue" {
         request.clone()
     } else {
@@ -106,4 +115,23 @@ fn rejects_invalid_mac_and_every_rebound_field() {
     }
     r["trusted"] = json!(false);
     assert!(check(&sign(&r), &req, &key, "trusted").is_err());
+}
+
+#[test]
+fn rejects_whitespace_and_control_chars_in_credentials() {
+    let good_token = "a".repeat(32);
+    let good_key = "b".repeat(32);
+    assert!(validate_credentials(&good_token, &good_key, "worker-1").is_ok());
+    assert!(validate_credentials(&good_token, &good_token, "worker-1").is_err());
+    for bad in [
+        format!("{} ", "a".repeat(32)),
+        format!("{}\n", "a".repeat(32)),
+        format!("{}\r", "a".repeat(32)),
+        format!("{}\t", "a".repeat(32)),
+        format!("{}\0", "a".repeat(32)),
+        "short".into(),
+    ] {
+        assert!(validate_credentials(&bad, &good_key, "worker-1").is_err());
+        assert!(validate_credentials(&good_token, &bad, "worker-1").is_err());
+    }
 }

@@ -2286,6 +2286,7 @@ async fn prover_handoff_uses_one_bounded_owner_query_and_preserves_unavailable_r
     assert_eq!(spy.owner_batches(), vec![1, 128]);
     assert_eq!(rows[127]["verification_job_refs_truncated"], false);
     assert_eq!(rows[128]["verification_job_refs_truncated"], true);
+    spy.set_fail_owner_lookup(true);
     fx.pool.close().await;
     svc.annotate_handoffs(&prover, &mut rows[..1]).await;
     assert_eq!(rows[0]["verification_job_refs_truncated"], true);

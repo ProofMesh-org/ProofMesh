@@ -2,6 +2,7 @@
 
 //! Shared PostgreSQL 16 test fixture and seeding helpers for `pm-service` MCP integration tests.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -633,6 +634,7 @@ impl Default for ReplanProposalSeed {
 pub struct OwnerSpyRepo {
     inner: PgRepositories,
     owner_batches: Arc<Mutex<Vec<usize>>>,
+    fail_owner_lookup: Arc<AtomicBool>,
 }
 
 impl OwnerSpyRepo {
@@ -640,11 +642,16 @@ impl OwnerSpyRepo {
         Self {
             inner,
             owner_batches: Arc::new(Mutex::new(Vec::new())),
+            fail_owner_lookup: Arc::new(AtomicBool::new(false)),
         }
     }
 
     pub fn owner_batches(&self) -> Vec<usize> {
         self.owner_batches.lock().unwrap().clone()
+    }
+
+    pub fn set_fail_owner_lookup(&self, fail: bool) {
+        self.fail_owner_lookup.store(fail, Ordering::Relaxed);
     }
 }
 
@@ -776,6 +783,11 @@ impl NodeWriteRepository for OwnerSpyRepo {
         ids: &[String],
     ) -> Result<Vec<VerificationJobOwner>, DataError> {
         self.owner_batches.lock().unwrap().push(ids.len());
+        if self.fail_owner_lookup.load(Ordering::Relaxed) {
+            return Err(DataError::Unavailable(
+                "verification job owner lookup unavailable".into(),
+            ));
+        }
         self.inner.verification_job_owners(ids).await
     }
 

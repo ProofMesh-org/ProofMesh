@@ -163,11 +163,13 @@ fn percentiles_and_channel_helpers() {
     assert_eq!(max, 10.0);
 
     assert_eq!(queue_channel_for_schema(None), QUEUE_NOTIFY_CHANNEL);
+    assert_eq!(queue_channel_for_schema(Some("")), QUEUE_NOTIFY_CHANNEL);
     assert_eq!(
-        queue_channel_for_schema(Some("public")),
+        queue_channel_for_schema(Some(&"a".repeat(60))),
         QUEUE_NOTIFY_CHANNEL
     );
+    assert_eq!(queue_channel_for_schema(Some("public")), "pmq_public");
     let scoped = queue_channel_for_schema(Some("pm_test_1"));
-    assert!(scoped.starts_with(QUEUE_NOTIFY_CHANNEL));
+    assert_eq!(scoped, "pmq_pm_test_1");
     assert!(scoped.len() <= 63);
 }

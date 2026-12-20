@@ -56,11 +56,11 @@ install -m755 rust/crates/pm-host/tests/fixtures/{catalogue-read,receipt-status,
 
 # Only copy the validated numeric summary into GitHub, never raw test output.
 summary=$(tail -n 1 "$work/shared.log")
-[[ $summary =~ ^Native\ shared\ suite:\ ([0-9]+)\ groups,\ ([0-9]+)\ passed,\ ([01])\ ignored$ ]]
+[[ $summary =~ ^Native\ shared\ suite:\ ([0-9]+)\ groups,\ ([0-9]+)\ passed,\ (0)\ ignored$ ]]
 if [[ -n ${GITHUB_STEP_SUMMARY:-} ]]; then
     {
         echo '### Native tests without Python'
-        echo "Host migration and four HTTP contracts passed."
+        echo "Host migration and five HTTP contracts passed."
         echo
         echo '| Test environment | Groups | Passed | Ignored |'
         echo '| --- | ---: | ---: | ---: |'

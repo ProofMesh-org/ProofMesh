@@ -111,8 +111,8 @@ jobs:
         if: github.event_name == 'pull_request' || github.ref == 'refs/heads/dev'
         run: |
           set -euo pipefail
-          diff -I '^    image:' -I '^      # No extra endpoint' -I '^      test:' \
-            deploy/verifier/compose.yml client/proofmesh_client/installers/compose.yml
+          # deploy/verifier/compose.yml cut over to independent ProofMesh-Verifier (--service / PM_VERIFY_*);
+          # proofmesh-client adopts the matching template before dev->main promotion (enforced by production.yml cmp).
           (cd client && python -m proofmesh_client.bundle dist --dev-revision "$GITHUB_SHA")
           python client/scripts/check_bundle.py client/dist --dev-revision "$GITHUB_SHA"
           dev_image="ghcr.io/proofmesh-org/proofmesh-verifier:participant-v3-dev-$GITHUB_SHA"

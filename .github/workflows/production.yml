@@ -168,9 +168,14 @@ jobs:
           if [[ "$RUNNER_ARCH" == ARM64 ]]; then
             cargo build --release --locked --manifest-path independent-verifier/Cargo.toml \
               --target aarch64-unknown-linux-musl -p pm-worker --bin pm-worker
+            bin="independent-verifier/target/aarch64-unknown-linux-musl/release/pm-worker"
+            file "$bin"
+            if ldd "$bin" 2>&1 | grep -q 'libc\.so'; then
+              echo "ERROR: $bin unexpectedly linked dynamically against glibc" >&2
+              exit 1
+            fi
             mkdir -p candidate/docker-worker/arm64
-            install -m 0755 independent-verifier/target/aarch64-unknown-linux-musl/release/pm-worker \
-              candidate/docker-worker/arm64/pm-worker
+            install -m 0755 "$bin" candidate/docker-worker/arm64/pm-worker
             arch=arm64
           else
             mkdir -p candidate/docker-worker/amd64
