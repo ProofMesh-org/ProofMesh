@@ -104,12 +104,6 @@ fn runtime_file(path: &str) -> bool {
     if path.contains("/tests/") || path.ends_with("/tests.rs") {
         return false;
     }
-    if matches!(
-        path,
-        "deploy/Dockerfile.verifier" | "deploy/verifier/Dockerfile"
-    ) {
-        return false;
-    }
     path.starts_with("deploy/pm-host")
         || path.rsplit('/').next().unwrap().starts_with("Dockerfile")
         || matches!(path, "rust/Cargo.toml" | "rust/Cargo.lock")
@@ -121,7 +115,7 @@ fn runtime_file(path: &str) -> bool {
         })
 }
 
-// Keep exceptions local to existing test and recipe checks, never a whole Rust binary.
+// Rust runtime sources have zero Python exceptions; only Dockerfile.worker-rust cleanup lines remain.
 fn forbidden(path: &str, line: &str) -> bool {
     static PY: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)\b(?:libpython|python|pypy|pip|pyo3|cpython|rustpython|virtualenv)[\d.]*\b|\.py[zc]?\b").unwrap()
@@ -134,20 +128,7 @@ fn forbidden(path: &str, line: &str) -> bool {
         static EXEC: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(r#"(?:["' /]|^)(?:python|pypy|pip)[\d.]*(?:\.exe)?(?:["' ]|$)|\b(?:pyo3|cpython|libpython|rustpython)\b"#).unwrap()
         });
-        if !EXEC.is_match(line) {
-            return false;
-        }
-        return !matches!(
-            (path, line),
-            (
-                "rust/tools/pm-tools/src/build_worker/imports.rs",
-                r#"let python = std::env::var_os("PROOFMESH_TEST_PYTHON").unwrap_or_else(|| "python3".into());"#
-            ) | (
-                "rust/tools/pm-tools/src/bin/check-verifier-image.rs",
-                r##"r#"ENTRYPOINT ["python3", "-I", "/opt/proofmesh/worker.pyz"]"#,"##
-                    | r#""python3 -I /opt/proofmesh/worker.pyz --version","#
-            )
-        );
+        return EXEC.is_match(line);
     }
     if line.starts_with('#') && !line.starts_with("#!") {
         return false;
@@ -193,7 +174,7 @@ fn catches_runtime_regressions() {
             r#"Command::new("python")"#,
         ),
         (
-            "rust/tools/pm-tools/src/build_worker/imports.rs",
+            "rust/tools/pm-tools/src/bin/check-verifier-image.rs",
             r#"cmd.arg("python3");"#,
         ),
         (

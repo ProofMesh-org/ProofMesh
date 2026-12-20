@@ -1,22 +1,20 @@
 #!/usr/bin/env bash
-# Forced-command receiver for ProofMesh Rust pm-host + Worker staging deploys.
+# Forced-command receiver for ProofMesh Rust pm-host + pm-worker staging deploys.
 # Installed at /usr/local/libexec/proofmesh-host-deploy (root:root, 0755) and invoked
 # via a locked-down sudoers wrapper from ~proofmesh-deploy/.ssh/authorized_keys.
 #
 # Expected stdin: tar.gz archive containing:
 #   bin/pm-host                 (x86_64 static ELF binary)
 #   bin/pm-host.sha256          ("<hex>  bin/pm-host" or "<hex>  pm-host")
+#   worker/pm-worker            (x86_64 static ELF binary)
+#   worker/pm-worker.sha256
 #   worker/worker-bundle.json
-#   plus exactly one worker payload pair:
-#     - native Rust: worker/pm-worker + worker/pm-worker.sha256
-#     - legacy Py:   worker/worker.pyz + worker/worker.pyz.sha256
 set -euo pipefail
 
 BASE_DIR="/opt/proofmesh"
 BIN_DIR="${BASE_DIR}/bin"
 WORKER_RELEASES_DIR="${BASE_DIR}/worker/releases"
 LOCK_FILE="${BASE_DIR}/.deploy-host.lock"
-VENV_PYTHON="${BASE_DIR}/venv/bin/python"
 SERVER_ENV="/etc/proofmesh/server.env"
 HOST_ENV="/etc/proofmesh/pm-host.env"
 SERVICE_NAME="pm-host.service"
@@ -46,37 +44,18 @@ trap cleanup EXIT
 tar -xzf - -C "$stage" --no-same-owner --no-same-permissions
 
 # 1. Verify release archive contents and SHA-256 digests.
-for req in "bin/pm-host" "bin/pm-host.sha256" "worker/worker-bundle.json"; do
+if [ -e "${stage}/worker/worker.pyz" ] || [ -L "${stage}/worker/worker.pyz" ]; then
+  echo "Rejected archive: retired legacy worker/worker.pyz not allowed" >&2
+  exit 1
+fi
+
+for req in "bin/pm-host" "bin/pm-host.sha256" "worker/pm-worker" "worker/pm-worker.sha256" "worker/worker-bundle.json"; do
   if [ ! -f "${stage}/${req}" ]; then
     echo "Rejected archive: missing ${req}" >&2
     exit 1
   fi
-done
-
-has_native_worker=0
-has_legacy_worker=0
-[ -f "${stage}/worker/pm-worker" ] && has_native_worker=1
-[ -f "${stage}/worker/worker.pyz" ] && has_legacy_worker=1
-if [ "$has_native_worker" -eq 1 ] && [ "$has_legacy_worker" -eq 1 ]; then
-  echo "Rejected archive: ambiguous worker artifacts (both pm-worker and worker.pyz present)" >&2
-  exit 1
-elif [ "$has_native_worker" -eq 1 ]; then
-  worker_kind="pm-worker"
-elif [ "$has_legacy_worker" -eq 1 ]; then
-  worker_kind="worker.pyz"
-else
-  echo "Rejected archive: missing worker/pm-worker or worker/worker.pyz" >&2
-  exit 1
-fi
-
-if [ ! -f "${stage}/worker/${worker_kind}.sha256" ]; then
-  echo "Rejected archive: missing worker/${worker_kind}.sha256" >&2
-  exit 1
-fi
-
-for regular in "bin/pm-host" "bin/pm-host.sha256" "worker/${worker_kind}" "worker/${worker_kind}.sha256" "worker/worker-bundle.json"; do
-  if [ -L "${stage}/${regular}" ]; then
-    echo "Rejected archive: symlink not allowed at ${regular}" >&2
+  if [ -L "${stage}/${req}" ]; then
+    echo "Rejected archive: symlink not allowed at ${req}" >&2
     exit 1
   fi
 done
@@ -88,31 +67,25 @@ if [[ ! "$expected_bin_sha" =~ ^[0-9a-f]{64}$ ]] || [ "$expected_bin_sha" != "$a
   exit 1
 fi
 
-expected_worker_sha="$(awk 'NR==1 {print tolower($1)}' "${stage}/worker/${worker_kind}.sha256")"
-actual_worker_sha="$(sha256sum "${stage}/worker/${worker_kind}" | awk '{print $1}')"
+expected_worker_sha="$(awk 'NR==1 {print tolower($1)}' "${stage}/worker/pm-worker.sha256")"
+actual_worker_sha="$(sha256sum "${stage}/worker/pm-worker" | awk '{print $1}')"
 if [[ ! "$expected_worker_sha" =~ ^[0-9a-f]{64}$ ]] || [ "$expected_worker_sha" != "$actual_worker_sha" ]; then
-  echo "Rejected archive: ${worker_kind} sha256 mismatch" >&2
+  echo "Rejected archive: pm-worker sha256 mismatch" >&2
   exit 1
 fi
 
 chmod 0755 "${stage}/bin/pm-host"
 chmod -R a+rX "${stage}/worker"
-if [ "$worker_kind" = "pm-worker" ]; then
-  chmod 0755 "${stage}/worker/pm-worker"
-fi
+chmod 0755 "${stage}/worker/pm-worker"
 if [ -d "${stage}/proofmesh" ]; then
   chmod -R a+rX "${stage}/proofmesh"
 fi
 chmod 0755 "$stage"
 
-echo "==> Pre-switch check: ${worker_kind} self-check..."
-# Even --version executes the staged artifact. Drop privileges and close the deploy lock.
-if [ "$worker_kind" = "pm-worker" ]; then
-  worker_ver="$(runuser -u "$SERVICE_USER" -- "${stage}/worker/pm-worker" --version 9>&-)"
-else
-  worker_ver="$(runuser -u "$SERVICE_USER" -- "$VENV_PYTHON" -I "${stage}/worker/worker.pyz" --version 9>&-)"
-fi
-echo "    ${worker_kind} version=${worker_ver}"
+echo "==> Pre-switch check: pm-worker self-check..."
+# Even --version executes the staged binary. Drop privileges and close the deploy lock.
+worker_ver="$(runuser -u "$SERVICE_USER" -- "${stage}/worker/pm-worker" --version 9>&-)"
+echo "    pm-worker version=${worker_ver}"
 
 # 2. Run idempotent PostgreSQL 16 schema/migrations with the staged pm-host binary
 # before switching the live symlink. This replaces the former Python `db-init`.
@@ -139,12 +112,8 @@ install -o root -g "$SERVICE_GROUP" -m 0755 "${stage}/bin/pm-host" "$target_bin"
 
 worker_target="${WORKER_RELEASES_DIR}/${short_sha}-${ts}"
 mkdir -p "$worker_target"
-worker_mode="0644"
-if [ "$worker_kind" = "pm-worker" ]; then
-  worker_mode="0755"
-fi
-install -o root -g "$SERVICE_GROUP" -m "$worker_mode" "${stage}/worker/${worker_kind}" "${worker_target}/${worker_kind}"
-install -o root -g "$SERVICE_GROUP" -m 0644 "${stage}/worker/${worker_kind}.sha256" "${worker_target}/${worker_kind}.sha256"
+install -o root -g "$SERVICE_GROUP" -m 0755 "${stage}/worker/pm-worker" "${worker_target}/pm-worker"
+install -o root -g "$SERVICE_GROUP" -m 0644 "${stage}/worker/pm-worker.sha256" "${worker_target}/pm-worker.sha256"
 install -o root -g "$SERVICE_GROUP" -m 0644 "${stage}/worker/worker-bundle.json" "${worker_target}/worker-bundle.json"
 chown -R root:"$SERVICE_GROUP" "$worker_target"
 chmod 0755 "$worker_target"

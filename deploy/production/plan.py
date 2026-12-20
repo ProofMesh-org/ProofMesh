@@ -29,8 +29,7 @@ def release_version(root):
     workspace = tomllib.loads((root / "rust/Cargo.toml").read_text())["workspace"]
     if not re.fullmatch(r"\d+\.\d+\.\d+", version) or workspace["package"]["version"] != version:
         raise ValueError("align Python and Rust release versions before merging main")
-    for name, key in [("proofmesh/__init__.py", "__version__"),
-                      ("rust/crates/pm-domain/src/lib.rs", "pub const HOST_VERSION: &str")]:
+    for name, key in [("rust/crates/pm-domain/src/lib.rs", "pub const HOST_VERSION: &str")]:
         if not re.search(rf'^{key}\s*=\s*"{re.escape(version)}";?$', (root / name).read_text(), re.M):
             raise ValueError(f"{name} does not advertise {version}")
     return version

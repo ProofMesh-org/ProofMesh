@@ -126,7 +126,7 @@ if [[ $(gh release view "$tag" --json isDraft --jq .isDraft) == true ]]; then
   test "$(gh release view "$tag" --json targetCommitish --jq .targetCommitish)" = "$GITHUB_SHA"
   cp "$archive" "$work/proofmesh-engine-$VERSION-linux-amd64.tar.gz"
   gh release upload "$tag" "$work/proofmesh-engine-$VERSION-linux-amd64.tar.gz" \
-    "$stage"/worker/{worker.pyz,worker.pyz.sha256,worker-bundle.json} "$stage/release.json" --clobber
+    "$stage"/worker/{pm-worker,pm-worker.sha256,worker-bundle.json} "$stage/release.json" --clobber
   gh release edit "$tag" --draft=false --latest
 fi
 test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)" = "$GITHUB_SHA"

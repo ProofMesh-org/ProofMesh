@@ -12,10 +12,6 @@ on:
       - 'deploy/production/release.json'
       - '.github/workflows/participant-v3.yml'
       - 'scripts/e2e_participant.py'
-      - 'rust/tools/pm-tools/src/bin/build-worker.rs'
-      - 'rust/tools/pm-tools/src/worker_bundle.rs'
-      - 'rust/tools/pm-tools/src/build_worker/**'
-      - 'proofmesh/**/*.py'
       - 'rust/crates/pm-service/src/verifier/**'
       - 'rust/crates/pm-service/src/account/**'
       - 'rust/crates/pm-data/src/repo/account.rs'
@@ -28,10 +24,6 @@ on:
       - 'deploy/production/release.json'
       - '.github/workflows/participant-v3.yml'
       - 'scripts/e2e_participant.py'
-      - 'rust/tools/pm-tools/src/bin/build-worker.rs'
-      - 'rust/tools/pm-tools/src/worker_bundle.rs'
-      - 'rust/tools/pm-tools/src/build_worker/**'
-      - 'proofmesh/**/*.py'
       - 'rust/crates/pm-service/src/verifier/**'
 permissions:
   contents: read
@@ -75,9 +67,7 @@ jobs:
         run: |
           set -euo pipefail
           image=$(awk '$1=="image:" {print $2}' deploy/verifier/compose.yml)
-          cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin build-worker -- --out "$RUNNER_TEMP/worker"
-          chmod 644 "$RUNNER_TEMP/worker/worker.pyz"
-          docker build --network=none -f deploy/verifier/Dockerfile -t "$image" "$RUNNER_TEMP/worker"
+          docker pull "$image"
           python scripts/e2e_participant.py --host rust/target/debug/pm-host --fallback fallback
       - name: Exercise the DEV installer against the same candidate
         if: github.event_name == 'pull_request' || github.ref == 'refs/heads/dev'
@@ -94,12 +84,6 @@ jobs:
         with:
           name: tested-dev-client
           path: client/dist/
-          if-no-files-found: error
-      - uses: actions/upload-artifact@v4
-        if: github.event_name != 'pull_request' && runner.arch == 'X64'
-        with:
-          name: tested-worker
-          path: ${{ runner.temp }}/worker/worker.pyz
           if-no-files-found: error
 
   release-request:
@@ -151,10 +135,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
-        with:
-          name: tested-worker
-          path: worker
       - name: Check the channel and image before registry login
         env:
           REQUESTED_TAG: ${{ needs.release-request.outputs.tag }}
@@ -170,7 +150,6 @@ jobs:
             [[ "$image" == "ghcr.io/proofmesh-org/proofmesh-verifier:$REQUESTED_TAG" ]]
           fi
           echo "IMAGE=$image" >> "$GITHUB_ENV"
-          chmod 644 worker/worker.pyz
       - uses: docker/setup-buildx-action@v4
       - uses: docker/login-action@v4
         with:
@@ -187,7 +166,7 @@ jobs:
             docker buildx build --platform linux/amd64,linux/arm64 --network=none \
               --label "org.opencontainers.image.revision=$GITHUB_SHA" \
               --label "org.opencontainers.image.version=${IMAGE##*:}" \
-              -f deploy/verifier/Dockerfile -t "$IMAGE" --push worker
+              -f deploy/verifier/Dockerfile -t "$IMAGE" --push deploy/verifier
           else
             echo "Unable to confirm tag availability. Refusing to publish."
             exit 1

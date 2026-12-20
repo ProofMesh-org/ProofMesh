@@ -19,7 +19,6 @@ def test_participant_compose_matches_worker():
     assert service["environment"]["PROOFMESH_CONTAINER_READINESS"] == "1"
     probe = service["healthcheck"]["test"][-1]
     assert "/tmp/proofmesh-heartbeat" in probe and "TOKEN" not in probe
-    assert "/tmp/proofmesh-heartbeat" in (root / "proofmesh/worker.py").read_text()
     compile(probe, "healthcheck", "exec")
 
 
@@ -66,8 +65,6 @@ def test_dev_and_main_cannot_publish_each_others_image(tmp_path):
     revision = "a1" * 20
     stable = (root / "deploy/verifier/release-tag").read_text().strip()
     dev = f"participant-v3-dev-{revision}"
-    (tmp_path / "worker").mkdir()
-    (tmp_path / "worker/worker.pyz").touch()
     compose = tmp_path / "deploy/verifier/compose.yml"
     compose.parent.mkdir(parents=True)
     compose.write_bytes((root / "deploy/verifier/compose.yml").read_bytes())

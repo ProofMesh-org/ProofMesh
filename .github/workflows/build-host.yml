@@ -30,29 +30,38 @@ jobs:
         with:
           workspaces: rust -> target
           key: pm-host-musl-release
-      - name: Build static pm-host release binary
+      - name: Build static pm-host and pm-worker release binaries
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
         run: |
           cargo build --manifest-path rust/Cargo.toml --release --locked \
-            --target x86_64-unknown-linux-musl -p pm-host
-          file rust/target/x86_64-unknown-linux-musl/release/pm-host
-          if ldd rust/target/x86_64-unknown-linux-musl/release/pm-host 2>&1 | grep -q 'libc\.so'; then
-            echo "ERROR: pm-host unexpectedly linked dynamically against glibc" >&2
-            exit 1
-          fi
-      - name: Assemble release archive (pm-host + worker.pyz + PG schema)
+            --target x86_64-unknown-linux-musl -p pm-host -p pm-worker
+          for bin in pm-host pm-worker; do
+            target="rust/target/x86_64-unknown-linux-musl/release/$bin"
+            file "$target"
+            if ldd "$target" 2>&1 | grep -q 'libc\.so'; then
+              echo "ERROR: $bin unexpectedly linked dynamically against glibc" >&2
+              exit 1
+            fi
+          done
+      - name: Assemble release archive (pm-host + pm-worker + PG schema)
         run: |
           set -euo pipefail
           stage="$RUNNER_TEMP/release-stage"
           rm -rf "$stage"
-          mkdir -p "$stage/bin" "$stage/worker"
+          mkdir -p "$stage/bin" "$stage/worker" "$stage/proofmesh"
           install -m 0755 rust/target/x86_64-unknown-linux-musl/release/pm-host "$stage/bin/pm-host"
           (cd "$stage" && sha256sum bin/pm-host > bin/pm-host.sha256)
-          cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin build-worker -- --out "$stage/worker"
-          cp -a proofmesh "$stage/proofmesh"
-          find "$stage/proofmesh" -name '__pycache__' -type d -exec rm -rf {} +
+          install -m 0755 rust/target/x86_64-unknown-linux-musl/release/pm-worker "$stage/worker/pm-worker"
+          (cd "$stage/worker" && sha256sum pm-worker > pm-worker.sha256)
+          version="$("$stage/worker/pm-worker" --version)"
+          "$stage/worker/pm-worker" --bundle-info | jq \
+            --arg commit "$GITHUB_SHA" \
+            --arg version "$version" \
+            '. + {engine_commit: $commit, engine_version: $version}' \
+            > "$stage/worker/worker-bundle.json"
+          cp -a proofmesh/schema "$stage/proofmesh/schema"
           tar -czf "$RUNNER_TEMP/pm-host-release.tar.gz" -C "$stage" .
           ls -lh "$RUNNER_TEMP/pm-host-release.tar.gz"
       - uses: actions/upload-artifact@v4

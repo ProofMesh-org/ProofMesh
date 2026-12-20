@@ -2,52 +2,12 @@ path	category	owner	retirement_precondition
 contracts/runner-v1/reference_runner.py	cli_retained	#954/#877	Keep minimal stdlib Lab Runner Contract v1 reference CLI until native Rust reference runner reaches parity
 deploy/production/plan.py	maintenance_script	#691/#505	Move release pin and version checks to native pm-tools with equivalent failure gates
 deploy/production/receive.py	maintenance_script	#691/#505	Retire after a native forced-command receiver passes production cutover and rollback drills
-proofmesh/__init__.py	worker_zipapp	#500/#502	Retire worker.pyz after native Worker admission and verifier parity, then remove remaining importers
-proofmesh/admission.py	worker_zipapp	#500/#502	Retire worker.pyz after native Worker admission and verifier parity, then remove remaining importers
-proofmesh/capacity.py	worker_zipapp	#500/#502	Retire worker.pyz after native Worker admission and verifier parity, then remove remaining importers
-proofmesh/checkpoint_log.py	worker_zipapp	#500/#502	Retire worker.pyz after native Worker admission and verifier parity, then remove remaining importers
-proofmesh/goldbach.py	worker_zipapp	#500/#502	Retire worker.pyz after native Worker admission and verifier parity, then remove remaining importers
-proofmesh/goldbach_contract.py	worker_zipapp	#500/#502	Retire worker.pyz after native Worker admission and verifier parity, then remove remaining importers
-proofmesh/goldbach_sources.py	worker_zipapp	#500/#502	Retire worker.pyz after native Worker admission and verifier parity, then remove remaining importers
-proofmesh/guard.py	worker_zipapp	#500/#502	Retire worker.pyz after native Worker admission and verifier parity, then remove remaining importers
-proofmesh/hardware.py	worker_zipapp	#500/#502	Retire worker.pyz after native Worker admission and verifier parity, then remove remaining importers
-proofmesh/http_transport.py	worker_zipapp	#500/#502	Retire worker.pyz after native Worker admission and verifier parity, then remove remaining importers
-proofmesh/local_config.py	worker_zipapp	#500/#502	Retire worker.pyz after native Worker admission and verifier parity, then remove remaining importers
-proofmesh/overlays.py	worker_zipapp	#500/#502	Retire worker.pyz after native Worker admission and verifier parity, then remove remaining importers
-proofmesh/presets.py	worker_zipapp	#500/#502	Retire worker.pyz after native Worker admission and verifier parity, then remove remaining importers
-proofmesh/redirect.py	worker_zipapp	#500/#502	Retire worker.pyz after native Worker admission and verifier parity, then remove remaining importers
-proofmesh/timeouts.py	worker_zipapp	#500/#502	Retire worker.pyz after native Worker admission and verifier parity, then remove remaining importers
-proofmesh/toolchain.py	worker_zipapp	#500/#502	Retire worker.pyz after native Worker admission and verifier parity, then remove remaining importers
-proofmesh/updater.py	worker_zipapp	#500/#502	Retire worker.pyz after native Worker admission and verifier parity, then remove remaining importers
-proofmesh/verifier.py	worker_zipapp	#500/#502	Retire worker.pyz after native Worker admission and verifier parity, then remove remaining importers
-proofmesh/verifier_contract.py	worker_zipapp	#500/#502	Retire worker.pyz after native Worker admission and verifier parity, then remove remaining importers
-proofmesh/verifier_health.py	worker_zipapp	#500/#502	Retire worker.pyz after native Worker admission and verifier parity, then remove remaining importers
-proofmesh/verifier_inventory.py	worker_zipapp	#500/#502	Retire worker.pyz after native Worker admission and verifier parity, then remove remaining importers
-proofmesh/verifier_modules.py	worker_zipapp	#500/#502	Retire worker.pyz after native Worker admission and verifier parity, then remove remaining importers
-proofmesh/worker.py	worker_zipapp	#500/#502	Retire worker.pyz after native Worker admission and verifier parity, then remove remaining importers
-proofmesh/worker_protocol.py	worker_zipapp	#500/#502	Retire worker.pyz after native Worker admission and verifier parity, then remove remaining importers
-proofmesh/worker_version.py	worker_zipapp	#500/#502	Retire worker.pyz after native Worker admission and verifier parity, then remove remaining importers
-scripts/build_worker.py	maintenance_script	#498/#505	Rust maintenance/checking command replacement and CI parity acceptance
 scripts/check_image_pull.py	maintenance_script	#498/#505	Rust maintenance/checking command replacement and CI parity acceptance
 scripts/e2e_participant.py	participant_e2e	#499/#505	Pure Rust participant end-to-end replacement and rollback evidence
 scripts/e2e_project_workbenches.py	participant_e2e	#886	Replace with native Rust cross-repo harness after #886 P0-A/D stabilization
 scripts/e2e_verifier_recovery.py	participant_e2e	#890/#505	Retire after a native verifier rehearsal covers lost acknowledgements, Caddy cutover and worker retries
-tests/test_checkpoint_log.py	legacy_test	#499	Equivalent Rust contract coverage and pytest retirement review
-tests/test_compiler_cleanup.py	legacy_test	#499	Equivalent Rust contract coverage and pytest retirement review
 tests/test_cross_repo_pin.py	legacy_test	#886	Retire once P0-A cross-repo harness moves to native pm-tools
-tests/test_goldbach_sources.py	legacy_test	#499	Equivalent Rust contract coverage and pytest retirement review
-tests/test_http_transport_replay.py	legacy_test	#499	Equivalent Rust contract coverage and pytest retirement review
 tests/test_image_pull_preflight.py	legacy_test	#499	Equivalent Rust contract coverage and pytest retirement review
-tests/test_import_boundaries.py	legacy_test	#499	Equivalent Rust contract coverage and pytest retirement review
 tests/test_participant_compose.py	legacy_test	#499	Equivalent Rust contract coverage and pytest retirement review
-tests/test_presets.py	legacy_test	#499	Equivalent Rust contract coverage and pytest retirement review
 tests/test_production_release.py	legacy_test	#691/#505	Replace with native deployment tests covering failed promotion, archive isolation and MCP verification
 tests/test_runner_contract.py	legacy_test	#954/#877	Port Lab Runner Contract v1 schema and CLI regression tests to native pm-tools once Rust reference runner ships
-tests/test_verifier_core.py	legacy_test	#499	Equivalent Rust contract coverage and pytest retirement review
-tests/test_verifier_inventory.py	legacy_test	#499	Equivalent Rust contract coverage and pytest retirement review
-tests/test_worker_admission.py	legacy_test	#499	Equivalent Rust contract coverage and pytest retirement review
-tests/test_worker_admission_retry.py	legacy_test	#499	Equivalent Rust contract coverage and pytest retirement review
-tests/test_worker_admission_startup.py	legacy_test	#499	Equivalent Rust contract coverage and pytest retirement review
-tests/test_worker_bundle.py	legacy_test	#499	Equivalent Rust contract coverage and pytest retirement review
-tests/test_worker_compile_lock.py	legacy_test	#499	Equivalent Rust contract coverage and pytest retirement review
-tests/test_worker_probe_host.py	legacy_test	#499	Equivalent Rust contract coverage and pytest retirement review

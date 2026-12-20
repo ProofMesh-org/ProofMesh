@@ -10,4 +10,5 @@ pub mod inspector {
     mod stage_stats;
     mod waterfalls;
 }
-pub mod worker_bundle;
+#[cfg(test)]
+mod deleted_helpers;

@@ -9,6 +9,7 @@ import json
 import logging
 import math
 import os
+import random
 import re
 import secrets
 import shutil
@@ -18,15 +19,118 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from pathlib import Path
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import quote
+from urllib.request import Request, urlopen
 
 import psycopg
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
-from proofmesh.worker import VerifierWorker
+
+class VerifierWorker:
+    """Minimal stdlib verifier HTTP client for the #890 recovery rehearsal."""
+
+    def __init__(
+        self,
+        url,
+        *,
+        worker_id,
+        token=None,
+        backend="mock",
+        selfcheck_interval=0,
+        poll_wait=0,
+        auto_update=False,
+    ):
+        self.url = url.rstrip("/")
+        self.worker_id = worker_id
+        self.token = token
+        self.backend = backend
+        self.selfcheck_interval = selfcheck_interval
+        self.poll_wait = poll_wait
+        self.auto_update = auto_update
+        self._verification_replay = False
+        self._active = 0
+
+    def _post(self, path, payload, timeout=10):
+        headers = {"Content-Type": "application/json"}
+        if self.token:
+            headers["Authorization"] = "Bearer " + self.token
+        data = json.dumps(payload).encode("utf-8")
+        req = Request(self.url + "/api/verifiers/" + path, data=data, headers=headers)
+        try:
+            with urlopen(req, timeout=timeout) as response:
+                return json.load(response)
+        except HTTPError as exc:
+            exc.close()
+            raise
+
+    def _post_replayable(self, path, payload):
+        deadline = time.monotonic() + 15.0
+        for attempt in range(1, 9):
+            timeout = min(10.0, deadline - time.monotonic())
+            if timeout <= 0:
+                raise TimeoutError("verification retry budget exhausted")
+            try:
+                reply = self._post(path, payload, timeout=timeout)
+                if not isinstance(reply, dict):
+                    raise http.client.HTTPException("missing verification response")
+                if path == "jobs/claim":
+                    if "job" not in reply:
+                        raise http.client.HTTPException("missing verification lease")
+                elif reply.get("ok") is not True:
+                    raise http.client.HTTPException("missing verification acknowledgement")
+                return reply
+            except (HTTPError, URLError, OSError, http.client.HTTPException) as exc:
+                transient = not isinstance(exc, HTTPError) or exc.code in (408, 429, 500, 502, 503, 504)
+                if not transient or attempt == 8 or not self._verification_replay:
+                    raise
+                ceiling = min(1.0, 0.25 * 2 ** (attempt - 1))
+                time.sleep(random.uniform(ceiling / 2, ceiling))
+
+    def _heartbeat(self):
+        payload = {
+            "worker_id": self.worker_id,
+            "backend": self.backend,
+            "active_jobs": self._active,
+            "max_concurrency": 1,
+            "capabilities": {"kinds": ["L1"], "classes": ["SHORT"]},
+        }
+        if self._verification_replay:
+            response = self._post_replayable("heartbeat", payload)
+        else:
+            response = self._post("heartbeat", payload)
+        self._verification_replay = bool((response or {}).get("verification_replay") is True)
+        return response
+
+    def run_once(self):
+        claim_body = {
+            "worker_id": self.worker_id,
+            "backend": self.backend,
+            "kinds": ["L1"],
+            "classes": ["SHORT"],
+            "wait_seconds": self.poll_wait,
+            "only_own": False,
+            "claim_id": uuid.uuid4().hex,
+        }
+        submit = self._post_replayable if self._verification_replay else self._post
+        response = submit("jobs/claim", claim_body)
+        job = response.get("job")
+        if job is None:
+            return False
+        self._active = 1
+        try:
+            completion = self._verification_result(job, threading.Event())
+            complete_body = {
+                "worker_id": self.worker_id,
+                "job_id": job["job_id"],
+                "lease_epoch": job["lease_epoch"],
+                **completion,
+            }
+            submit("jobs/complete", complete_body)
+            return True
+        finally:
+            self._active = 0
 
 now = time.monotonic
 graph = "/api/cluster/live?public=1"

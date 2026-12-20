@@ -130,14 +130,15 @@ fn check(text: &str) -> Vec<Check> {
         Check(
             "unprivileged Worker entrypoint",
             [
-                r#"ENTRYPOINT ["python3", "-I", "/opt/proofmesh/worker.pyz"]"#,
-                "COPY --from=worker_bundle worker.pyz /opt/proofmesh/worker.pyz",
-                "chmod 0755 /opt/proofmesh && chmod 0444 /opt/proofmesh/worker.pyz",
-                "python3 -I /opt/proofmesh/worker.pyz --version",
+                r#"ENTRYPOINT ["/opt/proofmesh/pm-worker"]"#,
+                "COPY --from=worker_bundle pm-worker /opt/proofmesh/pm-worker",
+                "chmod 0755 /opt/proofmesh && chmod 0555 /opt/proofmesh/pm-worker",
+                "/opt/proofmesh/pm-worker --version",
             ]
             .iter()
             .all(|s| text.contains(s)),
-            "both image tiers inherit the readable Worker bundle and check it during build".into(),
+            "both image tiers inherit the executable Rust pm-worker binary and check it during build"
+                .into(),
         ),
     ]);
     results

@@ -99,12 +99,9 @@ def check_release(path, sha):
                  "client/client.pyz.sha256", "bin/pm-host"):
         if not (path / file).stat().st_size:
             raise ValueError(f"empty asset: {file}")
-    has_native = (path / "worker/pm-worker").is_file()
-    has_legacy = (path / "worker/worker.pyz").is_file()
-    if has_native == has_legacy:
-        raise ValueError("expected exactly one of worker/pm-worker or worker/worker.pyz")
-    worker_rel = "worker/pm-worker" if has_native else "worker/worker.pyz"
-    _verify_sha256(path / worker_rel, path / f"{worker_rel}.sha256")
+    if (path / "worker/worker.pyz").exists() or (path / "worker/worker.pyz").is_symlink():
+        raise ValueError("retired legacy worker artifact not allowed: worker/worker.pyz")
+    _verify_sha256(path / "worker/pm-worker", path / "worker/pm-worker.sha256")
 
 
 def preflight(path):
