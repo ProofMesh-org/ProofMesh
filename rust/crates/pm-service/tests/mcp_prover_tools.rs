@@ -420,10 +420,7 @@ mod failure_history {
                 failure_class: "LOCAL_STUCK".into(),
                 strategy_fingerprint: "a%_b".into(),
                 compiler_fact: "observation\u{202e}".into(),
-                tried_approach: format!(
-                    "{} vj_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                    "😀".repeat(241)
-                ),
+                tried_approach: format!("{} vj_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "😀".repeat(241)),
                 lean_error_digest: "vj_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
                 count_counterexample: Some(
                     json!({"instance":"toy", "disposition":"CONFIRMED"}).to_string(),

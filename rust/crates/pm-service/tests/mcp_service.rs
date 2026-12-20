@@ -586,11 +586,10 @@ async fn report_failure_compiler_observations_are_cleaned_and_bounded() {
         .await,
     );
     assert_eq!(rejected["result"]["isError"], true);
-    let count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM negative_cache WHERE node_id = 'n1'")
-            .fetch_one(fx.pool.pool())
-            .await
-            .unwrap();
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM negative_cache WHERE node_id = 'n1'")
+        .fetch_one(fx.pool.pool())
+        .await
+        .unwrap();
     assert_eq!(count, 1);
 
     // The fields stay optional: omitting them still reports the failure.
@@ -1818,7 +1817,10 @@ async fn native_import_signatures_and_search_respect_scope_ranking_and_page_budg
     })
     .await;
 
-    let svc = McpService::new(fx.repo.clone(), McpConfig::default().with_signature_index(index));
+    let svc = McpService::new(
+        fx.repo.clone(),
+        McpConfig::default().with_signature_index(index),
+    );
     let prover = McpSession::from_auth(auth_for("ada", "prover"));
 
     // Empty string `module_name=""` triggers -32003 (outside scope) instead of being treated as None.
@@ -3087,7 +3089,10 @@ async fn native_search_toolkit_catalog_supports_literature_and_provenance_caveat
         ..Default::default()
     })
     .await;
-    let svc = McpService::new(fx.repo.clone(), McpConfig::default().with_toolkit_catalog(catalog));
+    let svc = McpService::new(
+        fx.repo.clone(),
+        McpConfig::default().with_toolkit_catalog(catalog),
+    );
     let prover = McpSession::from_auth(auth_for("ada", "prover"));
 
     // Filtering by kind=literature returns caveated mode for unrefereed AI preprints.
@@ -3651,11 +3656,10 @@ async fn report_failure_evidence_fields_are_cleaned_and_bounded() {
         .await,
     );
     assert_eq!(accepted["result"]["isError"], false, "{accepted}");
-    let count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM negative_cache WHERE node_id = 'n1'")
-            .fetch_one(fx.pool.pool())
-            .await
-            .unwrap();
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM negative_cache WHERE node_id = 'n1'")
+        .fetch_one(fx.pool.pool())
+        .await
+        .unwrap();
     assert_eq!(count, 2);
     fx.finish().await;
 }
