@@ -97,23 +97,28 @@ impl ApiError {
 
 impl From<DomainError> for ApiError {
     fn from(value: DomainError) -> Self {
-        let status = match &value {
-            DomainError::BadRequest(_) => StatusCode::BAD_REQUEST,
-            DomainError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
-            DomainError::Forbidden(_) => StatusCode::FORBIDDEN,
-            DomainError::NotFound(_) => StatusCode::NOT_FOUND,
-            DomainError::Conflict(_) => StatusCode::CONFLICT,
-            DomainError::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
-            DomainError::SelfcheckRetired => StatusCode::CONFLICT,
-            DomainError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        let projection = pm_domain::project_client_error(&value);
+        let status = match projection.kind {
+            pm_domain::ClientErrorKind::BadRequest => StatusCode::BAD_REQUEST,
+            pm_domain::ClientErrorKind::Unauthorized => StatusCode::UNAUTHORIZED,
+            pm_domain::ClientErrorKind::Forbidden => StatusCode::FORBIDDEN,
+            pm_domain::ClientErrorKind::NotFound => StatusCode::NOT_FOUND,
+            pm_domain::ClientErrorKind::Conflict => StatusCode::CONFLICT,
+            pm_domain::ClientErrorKind::ServiceUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+            pm_domain::ClientErrorKind::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         };
-        if let DomainError::Internal(detail) = &value {
-            // Internal/database details stay in the log; the client only gets
-            // a stable machine-readable code (#807).
-            tracing::error!(target: "proofmesh.api", error = %detail, "internal API error");
-            return Self::new(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+        if projection.redacted_for_client {
+            // Internal/SQL/credential/path details stay in the structured server
+            // log (carrying request_id via the active `pm_req` span) while the
+            // client only receives a stable machine-readable code (#807 / #876).
+            tracing::error!(
+                target: "proofmesh.api",
+                kind = ?projection.kind,
+                error = %pm_domain::redact_checkpoint_text(&value.to_string()),
+                "sanitized API error"
+            );
         }
-        Self::new(status, value.to_string())
+        Self::new(status, projection.client_message)
     }
 }
 
@@ -255,5 +260,32 @@ mod error_sanitization_tests {
         let missing = ApiError::from(DomainError::NotFound("task t1".into()));
         assert_eq!(missing.status(), StatusCode::NOT_FOUND);
         assert_eq!(missing.code(), "task t1");
+    }
+
+    #[test]
+    fn non_internal_errors_redact_sql_credentials_and_host_paths() {
+        let sql_conflict = ApiError::from(DomainError::Conflict(
+            "SQLSTATE 23505 duplicate key value violates unique constraint \"tasks_pkey\"".into(),
+        ));
+        assert_eq!(sql_conflict.status(), StatusCode::CONFLICT);
+        assert_eq!(sql_conflict.code(), "conflict");
+
+        let dsn_err = ApiError::from(DomainError::ServiceUnavailable(
+            "connect failed for postgresql://pm:secret@10.0.0.5/proofmesh".into(),
+        ));
+        assert_eq!(dsn_err.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(dsn_err.code(), "service_unavailable");
+
+        let path_err = ApiError::from(DomainError::BadRequest(
+            "failed reading /etc/proofmesh/server.env".into(),
+        ));
+        assert_eq!(path_err.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(path_err.code(), "bad_request");
+
+        let token_err = ApiError::from(DomainError::Forbidden(
+            "rejected pm_web_0123456789abcdef".into(),
+        ));
+        assert_eq!(token_err.status(), StatusCode::FORBIDDEN);
+        assert_eq!(token_err.code(), "forbidden");
     }
 }

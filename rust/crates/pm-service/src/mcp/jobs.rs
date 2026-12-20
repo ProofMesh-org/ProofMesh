@@ -260,10 +260,130 @@ pub(super) fn verification_job_payload(job: &PublicVerificationJobRecord) -> Val
     })
 }
 
+/// Delivery operation shared by HTTP (`POST /api/verification-jobs`) and MCP
+/// (`submit_proof` / `verify_draft`) (#876).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProofDeliveryOperation {
+    SubmitProof,
+    VerifyDraft,
+}
+
+impl ProofDeliveryOperation {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SubmitProof => "submit_proof",
+            Self::VerifyDraft => "verify_draft",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, DomainError> {
+        match raw {
+            "submit_proof" => Ok(Self::SubmitProof),
+            "verify_draft" => Ok(Self::VerifyDraft),
+            _ => Err(DomainError::BadRequest(
+                "operation must be verify_draft or submit_proof".into(),
+            )),
+        }
+    }
+}
+
+/// Protocol-independent strongly-typed proof delivery command shared by the
+/// HTTP REST endpoint (`POST /api/verification-jobs`) and MCP `tools/call`
+/// (`submit_proof` / `verify_draft`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProofDeliveryCommand {
+    pub operation: ProofDeliveryOperation,
+    pub node_id: String,
+    pub proof_body: String,
+    pub helpers: String,
+    pub imports: Option<Vec<String>>,
+    pub agent_id: Option<String>,
+    pub lease_epoch: Option<i32>,
+    pub submission_id: Option<String>,
+    pub tokens_used: Option<i64>,
+    pub input_tokens: Option<i64>,
+    pub output_tokens: Option<i64>,
+}
+
+/// Decodes raw JSON arguments from either HTTP (`POST /api/verification-jobs`)
+/// or MCP (`submit_proof` / `verify_draft`) into a strongly-typed
+/// [`ProofDeliveryCommand`].
+pub(super) fn decode_proof_delivery_command(
+    operation: ProofDeliveryOperation,
+    args: &Value,
+) -> Result<ProofDeliveryCommand, NativeToolError> {
+    let node_id = required_str(args, "node_id")?.to_string();
+    let proof_body = required_str(args, "proof_body")?.to_string();
+    let helpers = optional_str(args, "helpers").unwrap_or("").to_string();
+    let imports = if args.get("imports").is_some_and(|v| !v.is_null()) {
+        Some(optional_str_list(args, "imports")?)
+    } else {
+        None
+    };
+    let agent_id = match args.get("agent_id") {
+        None => None,
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
+        Some(_) => return Err((-32602, "agent_id must be a string".into()).into()),
+    };
+    let lease_epoch = optional_i32(args, "lease_epoch")?;
+    let submission_id = optional_str(args, "submission_id").map(str::to_string);
+    let tokens_used = optional_i64(args, "tokens_used")?;
+    let input_tokens = optional_i64(args, "input_tokens")?;
+    let output_tokens = optional_i64(args, "output_tokens")?;
+
+    Ok(ProofDeliveryCommand {
+        operation,
+        node_id,
+        proof_body,
+        helpers,
+        imports,
+        agent_id,
+        lease_epoch,
+        submission_id,
+        tokens_used,
+        input_tokens,
+        output_tokens,
+    })
+}
+
+fn resolve_delivery_agent_id(
+    session: &McpSession,
+    supplied: Option<&str>,
+) -> Result<String, (i64, String)> {
+    if let Some(ref inst_agent) = session.auth.agent_id {
+        if let Some(supplied_str) = supplied {
+            if supplied_str != inst_agent {
+                return Err((
+                    -32003,
+                    "agent_id does not match this Prover instance".into(),
+                ));
+            }
+        }
+        return Ok(inst_agent.clone());
+    }
+    let agent = match supplied {
+        Some(s) => s,
+        None => match session.auth.member_id.as_deref() {
+            Some(m) => m,
+            None => return Err((-32602, "agent_id is required".into())),
+        },
+    };
+    if let Some(ref member_id) = session.auth.member_id {
+        let prefix = format!("{member_id}:");
+        if agent != member_id && !agent.starts_with(&prefix) {
+            return Err((
+                -32003,
+                "agent_id does not belong to authenticated member".into(),
+            ));
+        }
+    }
+    Ok(agent.to_string())
+}
+
 impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
     /// Enqueue a verification job through the HTTP REST endpoint
-    /// (`POST /api/verification-jobs`), sharing exact validation and authorization
-    /// with the MCP `verify_draft` / `submit_proof` tools.
+    /// (`POST /api/verification-jobs`): decodes HTTP wire JSON into a typed
+    /// [`ProofDeliveryCommand`] and delegates to [`Self::deliver_proof`].
     pub async fn enqueue_verification_job_http(
         &self,
         session: &McpSession,
@@ -298,20 +418,19 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 "invalid verification job arguments".into(),
             ));
         }
-        let operation = obj
-            .get("operation")
-            .and_then(Value::as_str)
-            .filter(|op| matches!(*op, "verify_draft" | "submit_proof"))
-            .ok_or_else(|| {
-                DomainError::BadRequest("operation must be verify_draft or submit_proof".into())
-            })?;
-        self.execute_verification_enqueue(session, operation, args, now)
+        let operation = ProofDeliveryOperation::parse(
+            obj.get("operation").and_then(Value::as_str).unwrap_or(""),
+        )?;
+        let command =
+            decode_proof_delivery_command(operation, args).map_err(native_error_to_domain)?;
+        self.deliver_proof(session, command, now)
             .await
             .map_err(native_error_to_domain)
     }
 
     /// Fetch a verification job through the HTTP REST endpoint
-    /// (`GET /api/verification-jobs/{job_id}`).
+    /// (`GET /api/verification-jobs/{job_id}`), delegating to the shared
+    /// [`Self::read_verification_job`] service path.
     pub async fn get_verification_job_http(
         &self,
         session: &McpSession,
@@ -323,14 +442,26 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 "verifier role restricted to worker endpoints".into(),
             ));
         }
+        self.read_verification_job(session, job_id, now)
+            .await
+            .map_err(native_error_to_domain)
+    }
+
+    /// Shared strongly-typed verification-job readback executed by both HTTP
+    /// (`GET /api/verification-jobs/{job_id}`) and MCP (`get_verification_job`).
+    pub(super) async fn read_verification_job(
+        &self,
+        session: &McpSession,
+        job_id: &str,
+        now: f64,
+    ) -> Result<Value, NativeToolError> {
         let job = self
             .repo
             .get_verification_job(job_id, now)
             .await
             .map_err(DataError::into_domain)?
             .ok_or_else(|| DomainError::NotFound("verification job not found".into()))?;
-        authorize_verification_job(session, &job)
-            .map_err(|(_, msg)| DomainError::Forbidden(msg))?;
+        authorize_verification_job(session, &job)?;
         Ok(verification_job_payload(&job))
     }
 
@@ -392,49 +523,47 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         }
     }
 
-    pub(super) async fn execute_verification_enqueue(
+    /// Shared strongly-typed proof delivery execution used by both HTTP
+    /// (`POST /api/verification-jobs`) and MCP (`submit_proof` / `verify_draft`).
+    pub(super) async fn deliver_proof(
         &self,
         session: &McpSession,
-        operation: &str,
-        args: &Value,
+        cmd: ProofDeliveryCommand,
         now: f64,
     ) -> Result<Value, NativeToolError> {
-        let node_id = required_str(args, "node_id")?;
-        let proof_body = required_str(args, "proof_body")?;
-        let helpers = optional_str(args, "helpers").unwrap_or("");
-        check_scoped_fragment(proof_body, "proof_body", false)?;
-        check_scoped_fragment(helpers, "helpers", true)?;
-        let imports_supplied = args.get("imports").is_some_and(|v| !v.is_null());
-        let imports = validate_module_names(&optional_str_list(args, "imports")?)?;
-        let agent_id = resolve_agent_id(session, args)?;
+        check_scoped_fragment(&cmd.proof_body, "proof_body", false)?;
+        check_scoped_fragment(&cmd.helpers, "helpers", true)?;
+        let validated_imports = match cmd.imports {
+            Some(ref list) => Some(validate_module_names(list)?),
+            None => None,
+        };
+        let agent_id = resolve_delivery_agent_id(session, cmd.agent_id.as_deref())?;
         let member_id = session
             .auth
             .member_id
             .clone()
             .unwrap_or_else(|| canonical_member_from_agent(&agent_id));
-        let lease_epoch = optional_i32(args, "lease_epoch")?;
-        let submission_id = optional_str(args, "submission_id").map(str::to_string);
-        validate_paired_submission(lease_epoch, submission_id.as_deref(), false)?;
-        let explicit_submission = lease_epoch.is_some();
+        validate_paired_submission(cmd.lease_epoch, cmd.submission_id.as_deref(), false)?;
+        let explicit_submission = cmd.lease_epoch.is_some();
 
-        let input_tokens = optional_i64(args, "input_tokens")?;
-        let output_tokens = optional_i64(args, "output_tokens")?;
-        let tokens_used = optional_i64(args, "tokens_used")?;
-        if operation == "verify_draft"
-            && (input_tokens.is_some() || output_tokens.is_some() || tokens_used.is_some())
+        if cmd.operation == ProofDeliveryOperation::VerifyDraft
+            && (cmd.input_tokens.is_some()
+                || cmd.output_tokens.is_some()
+                || cmd.tokens_used.is_some())
         {
             return Err(DomainError::BadRequest("token counts require submit_proof".into()).into());
         }
 
         let mut payload = json!({
-            "proof_body": proof_body,
-            "helpers": helpers,
+            "proof_body": cmd.proof_body,
+            "helpers": cmd.helpers,
         });
-        if imports_supplied {
+        if let Some(imports) = validated_imports {
             payload["imports"] = json!(imports);
         }
-        if operation == "submit_proof" {
-            let (inp, outp, tot) = validate_token_usage(tokens_used, input_tokens, output_tokens)?;
+        if cmd.operation == ProofDeliveryOperation::SubmitProof {
+            let (inp, outp, tot) =
+                validate_token_usage(cmd.tokens_used, cmd.input_tokens, cmd.output_tokens)?;
             payload["tokens"] = json!([inp, outp, tot]);
         }
 
@@ -442,15 +571,15 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         let job = self
             .repo
             .enqueue_verification_job(&EnqueueVerificationJobRequest {
-                operation: operation.to_string(),
-                node_id: node_id.to_string(),
+                operation: cmd.operation.as_str().to_string(),
+                node_id: cmd.node_id,
                 agent_id,
                 member_id,
                 authenticated_member: session.auth.member_id.clone(),
                 instance_session: session.instance_session.clone(),
                 caller_role: session.auth.primary_role.clone(),
-                lease_epoch,
-                submission_id,
+                lease_epoch: cmd.lease_epoch,
+                submission_id: cmd.submission_id,
                 explicit_submission,
                 request_digest,
                 request_json: payload.to_string(),

@@ -169,17 +169,48 @@ RBAC（调用纯旧别名时记录 `tracing::debug!` 提示，但不改变 JSON-
 `tools/list` 中。已退役工具（如 `list_exploration`、`reflect_route`、`run_red_team_audit`）继续
 返回 JSON-RPC `-32602`。
 
-- **旧 PROVER_TOOLS 别名（27）**：get_decomposition_guide, list_global_notices, acknowledge_global_notice,
+- **旧 PROVER_TOOLS 别名（27，含 5 个与规范同名的直通入口 + 22 个纯旧别名）**：get_decomposition_guide, list_global_notices, acknowledge_global_notice,
   report_presence, propose_replan, list_replan_proposals, get_model_tiers, post_note, list_notes,
   get_allowed_import_signatures, search_task_imports, search_toolkit_catalog,
   search_verified_lemmas, list_failure_history, list_open_nodes,
   list_active_leases, claim_next_node, claim_node, verify_draft, submit_proof, get_verification_job,
   submit_skeleton, submit_refinement, save_checkpoint, report_failure, renew_lease, get_lease_status
-- **旧 PLANNER_TOOLS 别名（18）**：review_replan_proposal, set_node_dispatch, resolve_failure_aggregate,
+- **旧 PLANNER_TOOLS 别名（18，含 `replan_node` 同名入口 + 17 个纯旧别名）**：review_replan_proposal, set_node_dispatch, resolve_failure_aggregate,
   set_node_routing, get_cluster_verifiers, get_dispatch_queue, update_task_policy, get_task_summary,
   list_tasks, get_task_overview, create_task, review_count_counterexample, replan_node,
   force_release_node, set_node_guidance, get_merged_proof, get_leaderboard, get_task_credits
-- **旧 ADMIN_TOOLS 别名（2）**：publish_global_notice, revoke_global_notice
+- **旧 ADMIN_TOOLS 别名（2 个纯旧别名）**：publish_global_notice, revoke_global_notice
+
+#### 3.2.1 纯旧别名退役登记表（共 41 项，代码真源见 `catalog::LEGACY_TOOL_ALIASES`）
+
+所有 41 项纯旧别名均计划在调用方完成迁移后于 **`v4.1`** 统一移除，移除前须确认所有已登记调用方不再依赖旧名；回归测试 `mcp_alias_and_error_boundary` 持续校验别名与规范动作同权、同拒绝、同幂等、不扩权：
+
+| 类别与数量 | 旧别名 | 规范动作 / 替代入口 | 最低角色 | 已知调用方 | 计划退役版本 |
+| --- | --- | --- | --- | --- | --- |
+| Prover 映射（19） | `claim_next_node` | `claim_node`（省略 `node_id`） | `prover` | `proofmesh-client`, `e2e_participant.py`, 旧 Prover Agent | `v4.1` |
+| Prover 映射 | `renew_lease` / `get_lease_status` / `list_active_leases` | `manage_lease(action="renew" \| "status" \| "list")` | `prover` | `proofmesh-client`, 旧 Prover/Planner 脚本 | `v4.1` |
+| Prover 映射 | `verify_draft` | `submit_proof(mode="draft")` | `prover` | `proofmesh-client`, 旧 Prover Agent | `v4.1` |
+| Prover 映射 | `submit_skeleton` / `submit_refinement` | `decompose_node(mode="skeleton" \| "refinement")` | `prover` | 旧 Prover/Planner Agent | `v4.1` |
+| Prover 映射 | `get_allowed_import_signatures` / `search_task_imports` / `search_toolkit_catalog` / `search_verified_lemmas` | `search_knowledge(scope="signatures" \| "imports" \| "toolkit" \| "lemmas")` | `prover` | 旧 Prover/Planner Agent, `mcp_planner_pg` | `v4.1` |
+| Prover 映射 | `list_open_nodes` | `list_work(view="open_nodes")` | `prover` | `proofmesh-client`, 旧 Prover Agent | `v4.1` |
+| Prover 映射 | `list_failure_history` | `inspect_task(view="failures")` | `prover` | 旧 Prover/Planner Agent | `v4.1` |
+| Prover 映射 | `list_notes` / `post_note` | `task_notes(action="list" \| "post")` | `prover` | 旧 Prover/Planner Agent | `v4.1` |
+| Prover 映射 | `list_global_notices` / `acknowledge_global_notice` | `notices(action="list" \| "ack")` | `prover` | `proofmesh-client`, 旧 Prover Agent | `v4.1` |
+| Prover 映射 | `propose_replan` / `list_replan_proposals` | `replan_node(action="propose" \| "list")` | `prover` | 旧 Prover/Planner Agent | `v4.1` |
+| Prover 独立（3） | `get_decomposition_guide` / `report_presence` / `get_model_tiers` | `initialize.instructions` / `claim_node(model_id, harness)` / `GET /api/models/tiers` | `prover` | `proofmesh-client`, 旧 Prover 提示词与脚本 | `v4.1` |
+| Planner 映射（11） | `list_tasks` / `get_dispatch_queue` | `list_work(view="tasks" \| "dispatch_queue")` | `planner` | 旧 Planner Agent | `v4.1` |
+| Planner 映射 | `get_task_summary` / `get_task_overview` / `get_merged_proof` | `inspect_task(view="summary" \| "overview" \| "merged")` | `planner` | `check-summary-compat`, 旧 Planner Agent | `v4.1` |
+| Planner 映射 | `create_task` / `update_task_policy` | `manage_task(action="create" \| "update_policy")` | `planner` | 旧 Planner Agent | `v4.1` |
+| Planner 映射 | `set_node_guidance` / `set_node_routing` / `set_node_dispatch` / `force_release_node` | `update_node(action="guidance" \| "routing" \| "dispatch" \| "force_release")` | `planner` | 旧 Planner Agent | `v4.1` |
+| Planner 独立（6） | `review_replan_proposal`, `resolve_failure_aggregate`, `get_cluster_verifiers`, `review_count_counterexample`, `get_leaderboard`, `get_task_credits` | 对应 Web 控制台 / HTTP 端点 | `planner` | 旧 Planner 运维脚本 | `v4.1` |
+| Admin 独立（2） | `publish_global_notice` / `revoke_global_notice` | `POST /api/admin/notices` / `POST /api/admin/notices/revoke` | `admin` | 旧 Admin 运维脚本 | `v4.1` |
+
+#### 3.2.2 HTTP 与 MCP 共享强类型执行链（交付与验证作业）
+
+对同时存在 HTTP 与 MCP 入口的**证明交付/验证作业**用例，两协议仅负责身份提取与线格式编解码，统一调用 `pm-service::mcp` 的强类型服务（不因对称性为单入口用例新增接口）：
+
+- **交付入队**：HTTP `POST /api/verification-jobs` 与 MCP `tools/call submit_proof`（含 `mode="draft"` 与旧别名 `verify_draft`）均解码为强类型 `ProofDeliveryCommand`，共同执行 `McpService::deliver_proof`，共享输入校验、摘要计算、同 `(lease_epoch, submission_id)` 重放幂等与异体冲突判定（HTTP 409 / MCP `isError=true`）。
+- **作业回读**：HTTP `GET /api/verification-jobs/{job_id}` 与 MCP `tools/call get_verification_job` 共同执行 `McpService::read_verification_job`，共享所有权与角色隐私隔离（跨成员拒绝：HTTP 403 / MCP `-32003`；不存在统一返回 `"verification job not found"`）。
 
 启用原生验证执行器时，`decompose_node`（及旧别名 `submit_skeleton` / `submit_refinement`）会向受信 Worker 提交 L1 胶水证明。入队事务提交后，监听队列的进程会收到 `verification_queued:<job_id>` 通知。Host 在等待期间释放数据库锁，只有静态检查、Lean 编译与公理检查通过，且父节点版本和租约仍有效时才写入拆解。
 
@@ -239,7 +270,12 @@ RBAC（调用纯旧别名时记录 `tracing::debug!` 提示，但不改变 JSON-
 | 429 | 登录尝试过多，或 Host 开启查询限流后超额。查询限流返回整数秒 `Retry-After` 和 JSON 字段 `error`、`retry_after_seconds` |
 | 503 | 数据库不可用、维护、配置重载 pending、连接上限或 Host 升级；响应细节依路由而定 |
 
-MCP 侧：-32600 Invalid Request；-32602 参数错误；-32003 verifier 角色不可用 MCP。
+MCP 侧：-32600 Invalid Request；-32602 参数错误；-32003 角色越权或跨调用者私有资源拒绝。
+
+**跨协议统一错误脱敏边界（#876 / #881）**：HTTP（`pm-router::error::ApiError`）与 MCP（`pm-service::mcp::dispatch`）共用 `pm_domain::project_client_error`：
+- 所有 `DomainError::Internal` 一律折叠为稳定机器码 `"internal_error"`；
+- 任何业务错误若意外夹带 SQL/驱动特征（`SQLSTATE`、`sqlx`、约束名、`INSERT INTO` 等）、凭据或数据库 DSN（`pm_*`、`postgres://`、`Bearer `、`ghp_*` 等）或宿主文件路径（`/etc/`、`/var/`、`C:\` 等），一律折叠为对应类型的通用错误码，绝不回传客户端；
+- 被折叠的错误明细经 `redact_checkpoint_text` 脱敏后写入服务端 `tracing::error!` 日志，并通过外层 `pm_req` span 与响应头 `x-request-id` 关联排障。
 
 ## 7. 兼容规则
 

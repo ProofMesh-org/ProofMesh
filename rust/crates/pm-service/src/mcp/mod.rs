@@ -743,6 +743,7 @@ const NOTE_ONLY_CHECKPOINT_WARNING: &str =
 
 mod jobs;
 use jobs::*;
+pub use jobs::{ProofDeliveryCommand, ProofDeliveryOperation};
 
 fn parse_child_specs(args: &Value) -> Result<Vec<ChildNodeSpec>, DomainError> {
     let Some(items) = args.get("child_specs").and_then(Value::as_array) else {

@@ -2,6 +2,7 @@ mod gateway_pg;
 mod github_account_pg;
 #[cfg(unix)]
 mod goldbach_sync_backoff;
+mod http_mcp_contract_pg;
 mod mcp_planner_pg;
 mod oauth_pg;
 mod settings_pg;

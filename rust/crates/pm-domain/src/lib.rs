@@ -155,6 +155,7 @@ mod tests {
 mod account;
 pub mod assembly;
 pub mod checkpoint;
+pub mod error_boundary;
 pub mod event_stream;
 pub mod focus_selection;
 pub mod gateway_catalogue;
@@ -177,6 +178,7 @@ pub mod submission_identity;
 mod verifier;
 pub use account::*;
 pub use checkpoint::*;
+pub use error_boundary::*;
 pub use hardware::*;
 pub use metrics::*;
 pub use planner::*;

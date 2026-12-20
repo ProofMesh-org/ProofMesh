@@ -176,15 +176,20 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             Ok(payload) => tool_ok(rpc_id, &payload),
             Err(NativeToolError::Rpc(code, msg)) => rpc_error(rpc_id, code, msg),
             Err(NativeToolError::Domain(err)) => {
-                // Internal errors may carry storage/provider detail; log it
-                // and keep the MCP tool error a stable machine-readable code
-                // (#807 review). Business errors keep their validated text.
-                if let DomainError::Internal(detail) = &err {
-                    tracing::error!(target: "proofmesh.mcp", error = %detail, "internal MCP tool error");
-                    tool_error(rpc_id, "internal_error")
-                } else {
-                    tool_error(rpc_id, err.to_string())
+                // Share the exact same error-sanitization boundary as HTTP
+                // (`pm-router::error`) so internal/SQL/credential/path details
+                // are logged server-side (inside the active `pm_req` span with
+                // request_id) and never returned to MCP callers (#807 / #876).
+                let projection = pm_domain::project_client_error(&err);
+                if projection.redacted_for_client {
+                    tracing::error!(
+                        target: "proofmesh.mcp",
+                        kind = ?projection.kind,
+                        error = %pm_domain::redact_checkpoint_text(&err.to_string()),
+                        "sanitized MCP tool error"
+                    );
                 }
+                tool_error(rpc_id, projection.client_message)
             }
         }
     }
@@ -546,19 +551,13 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 Ok(json!(outcome))
             }
             "verify_draft" | "submit_proof" => {
-                self.execute_verification_enqueue(session, tool_name, args, now)
-                    .await
+                let operation = jobs::ProofDeliveryOperation::parse(tool_name)?;
+                let command = jobs::decode_proof_delivery_command(operation, args)?;
+                self.deliver_proof(session, command, now).await
             }
             "get_verification_job" => {
                 let job_id = required_str(args, "job_id")?;
-                let job = self
-                    .repo
-                    .get_verification_job(job_id, now)
-                    .await
-                    .map_err(DataError::into_domain)?
-                    .ok_or_else(|| DomainError::NotFound(format!("verification job {job_id}")))?;
-                authorize_verification_job(session, &job)?;
-                Ok(verification_job_payload(&job))
+                self.read_verification_job(session, job_id, now).await
             }
             "submit_skeleton" => {
                 if !self.config.native_decomposition {
