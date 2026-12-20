@@ -239,7 +239,19 @@ pub async fn check_schema_migrations(
         .begin_read_only()
         .await
         .map_err(|error| MigrationError::Connect(error.to_string()))?;
+    // Normal read transactions use REPEATABLE READ. A preflight needs a new
+    // snapshot for the ledger SELECT after waiting for any active migrator.
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+        .execute(&mut *tx)
+        .await
+        .map_err(execute_error)?;
     set_local_lock_timeout(&mut tx, lock_timeout_ms).await?;
+    // Scope lookup to the schema being locked. An empty tenant must not
+    // borrow public.schema_migrations via a connection's fallback path.
+    sqlx::query("SELECT pg_catalog.set_config('search_path', pg_catalog.quote_ident(current_schema()), true)")
+        .execute(&mut *tx)
+        .await
+        .map_err(execute_error)?;
     sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtext(current_schema()))")
         .execute(&mut *tx)
         .await

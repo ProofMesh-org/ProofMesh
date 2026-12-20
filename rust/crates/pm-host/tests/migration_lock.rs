@@ -136,13 +136,69 @@ async fn migration_lock_timeout_fails_without_partial_ledger_then_retry_succeeds
         ))
     };
     assert!(check().await.status.success());
-    // A live check must never adopt a missing checksum, even though --migrate can.
-    sqlx::query("UPDATE schema_migrations SET checksum='' WHERE version=$1")
-        .bind(latest)
-        .execute(scoped.pool())
+    // Put a populated schema second on the path, just as public would be in a
+    // tenant connection. Do not create or modify anything in the real public schema.
+    let empty_schema = format!("pm_empty_{suffix}");
+    sqlx::query(&format!("CREATE SCHEMA {empty_schema}"))
+        .execute(admin.pool())
         .await
         .unwrap();
-    assert_eq!(check().await.status.code(), Some(2));
+    let mut config = PgPoolConfig::new(&dsn).with_schema(&empty_schema);
+    config.max_connections = 1;
+    let fallback = PgPoolHandle::connect(&config).await.unwrap();
+    sqlx::query("SELECT set_config('search_path', $1, false)")
+        .bind(format!("{empty_schema}, {schema}"))
+        .execute(fallback.pool())
+        .await
+        .unwrap();
+    let visible: i32 = sqlx::query_scalar("SELECT max(version) FROM schema_migrations")
+        .fetch_one(fallback.pool())
+        .await
+        .unwrap();
+    assert_eq!(visible, latest);
+    let result = pm_data::migrate::check_schema_migrations(&fallback, &bundle, 1000).await;
+    assert!(result.is_err(), "preflight accepted a fallback ledger");
+    fallback.close().await;
+    sqlx::query(&format!("DROP SCHEMA {empty_schema}"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+
+    // A reader waiting for the migration must see its commit. Synchronize on
+    // the actual lock wait instead of guessing how long the CLI needs to start.
+    let mut writer = scoped.begin_read_write().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext(current_schema()))")
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE schema_migrations SET checksum='' WHERE version=$1")
+        .bind(latest)
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+    let waiting = migration_process(&dsn, &schema, "--check-migrations", "5000");
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let blocked = loop {
+        if sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted
+             AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+        )
+        .fetch_one(&mut *writer)
+        .await
+        .unwrap()
+        {
+            break true;
+        }
+        if Instant::now() >= deadline {
+            break false;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    writer.commit().await.unwrap();
+    let result = wait_bounded(waiting).await;
+    assert!(blocked, "preflight did not wait for the writer");
+    assert_eq!(result.status.code(), Some(2));
+    // A live check must never adopt a missing checksum, even though --migrate can.
     let checksum: String =
         sqlx::query_scalar("SELECT checksum FROM schema_migrations WHERE version=$1")
             .bind(latest)
