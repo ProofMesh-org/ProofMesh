@@ -1,4 +1,5 @@
 """Production invariants, with a disposable filesystem and no deployment access."""
+import hashlib
 import io
 import json
 import os
@@ -22,29 +23,42 @@ linux = pytest.mark.skipif(sys.platform == "win32", reason="Linux forced SSH com
 
 
 @linux
-def test_staging_worker_self_check_runs_as_service_user():
+@pytest.mark.parametrize("worker_kind", ["worker.pyz", "pm-worker"])
+def test_staging_worker_self_check_runs_as_service_user(worker_kind):
     script = (ROOT / "deploy/proofmesh-host-deploy.sh").read_text()
-    check = script[script.index("worker_ver="):script.index("# 2. Run")]
+    start = script.index('if [ "$worker_kind" = "pm-worker" ]; then\n  worker_ver=')
+    check = script[start:script.index("# 2. Run")]
     # Exercise the actual shell assignment without requiring root or an installed Worker.
-    harness = """
+    harness = f"""
         set -euo pipefail
         exec 9>/dev/null
         SERVICE_USER=proofmesh
         VENV_PYTHON=probe
+        worker_kind={worker_kind!r}
         stage='/fixture stage'
-        probe() { printf '%s\\n' "${role:-receiver}" "$@"; return "$status"; }
-        runuser() {
+        probe() {{ printf '%s\\n' "${{role:-receiver}}" "$@"; return "$status"; }}
+        runuser() {{
             [[ $1 == -u && $3 == -- && ! -e /dev/fd/9 ]] || return 2
             local role=$2
             shift 3
-            "$@"
-        }
+            if [[ $1 == "/fixture stage/worker/pm-worker" ]]; then
+                probe "$@"
+            else
+                "$@"
+            fi
+        }}
         status=$1
     """ + check
     result = subprocess.run(["bash", "-c", harness, "check", "0"], capture_output=True, text=True, check=True)
-    assert result.stdout.splitlines() == [
-        "    worker.pyz version=proofmesh", "-I", "/fixture stage/worker/worker.pyz", "--version",
-    ]
+    if worker_kind == "worker.pyz":
+        expected = [
+            "    worker.pyz version=proofmesh", "-I", "/fixture stage/worker/worker.pyz", "--version",
+        ]
+    else:
+        expected = [
+            "    pm-worker version=proofmesh", "/fixture stage/worker/pm-worker", "--version",
+        ]
+    assert result.stdout.splitlines() == expected
     assert subprocess.run(["bash", "-c", harness, "check", "17"]).returncode == 17
 
 
@@ -512,3 +526,209 @@ def test_staging_deploy_preserves_unmanaged_binary(tmp_path):
     assert b"Refusing to replace non-symlink" in result.stderr
     assert not live.is_symlink()
     assert live.read_text() == "unmanaged"
+
+
+def _run_staging_deploy_archive(
+    tmp_path: Path,
+    *,
+    worker_files: dict[str, bytes],
+    systemctl_ok: bool = True,
+) -> tuple[Path, subprocess.CompletedProcess[bytes]]:
+    base_dir = tmp_path / "proofmesh"
+    bin_dir = base_dir / "bin"
+    worker_dir = base_dir / "worker"
+    bin_dir.mkdir(parents=True)
+    (worker_dir / "releases").mkdir(parents=True)
+
+    fake_commands = tmp_path / "fake-commands"
+    fake_commands.mkdir()
+    _write_deploy_stub(
+        fake_commands / "install",
+        """#!/usr/bin/env bash
+set -eu
+mode=""
+while [ "$#" -gt 2 ]; do
+  case "$1" in
+    -m) mode="$2"; shift 2 ;;
+    -o|-g) shift 2 ;;
+    *) shift ;;
+  esac
+done
+cp "$1" "$2"
+if [ -n "$mode" ]; then
+  chmod "$mode" "$2"
+fi
+""",
+    )
+    _write_deploy_stub(fake_commands / "chown", "#!/bin/sh\nexit 0\n")
+    _write_deploy_stub(fake_commands / "su", "#!/bin/sh\nexit 0\n")
+    _write_deploy_stub(fake_commands / "runuser", '#!/bin/sh\nshift 3\nexec "$@"\n')
+    _write_deploy_stub(
+        fake_commands / "systemctl",
+        f"#!/bin/sh\nexit {0 if systemctl_ok else 1}\n",
+    )
+    _write_deploy_stub(fake_commands / "journalctl", "#!/bin/sh\nexit 0\n")
+    _write_deploy_stub(fake_commands / "curl", "#!/bin/sh\nexit 0\n")
+    _write_deploy_stub(
+        fake_commands / "python",
+        "#!/bin/sh\nprintf '%s\\n' 'worker-pyz-test-version'\n",
+    )
+
+    server_env = tmp_path / "server.env"
+    host_env = tmp_path / "host.env"
+    server_env.write_text("DATABASE_URL=unused\n")
+    host_env.write_text("")
+    fake_python = base_dir / "venv" / "bin" / "python"
+    fake_python.parent.mkdir(parents=True)
+    shutil.copy2(fake_commands / "python", fake_python)
+    fake_python.chmod(0o755)
+
+    archive_root = tmp_path / "archive"
+    (archive_root / "bin").mkdir(parents=True)
+    (archive_root / "worker").mkdir()
+    staged_binary = archive_root / "bin" / "pm-host"
+    staged_binary.write_text("candidate pm-host")
+    (archive_root / "bin" / "pm-host.sha256").write_text(
+        f"{hashlib.sha256(staged_binary.read_bytes()).hexdigest()}  bin/pm-host\n"
+    )
+    (archive_root / "worker" / "worker-bundle.json").write_text("{}\n")
+    for rel, content in worker_files.items():
+        (archive_root / "worker" / rel).write_bytes(content)
+
+    archive = tmp_path / "release.tar.gz"
+    subprocess.run(["tar", "-czf", str(archive), "-C", str(archive_root), "bin", "worker"], check=True)
+
+    deployed_script = tmp_path / "proofmesh-host-deploy.sh"
+    script_text = (ROOT / "deploy" / "proofmesh-host-deploy.sh").read_text()
+    for old, new in {
+        'BASE_DIR="/opt/proofmesh"': f'BASE_DIR={base_dir.as_posix()!r}',
+        'SERVER_ENV="/etc/proofmesh/server.env"': f'SERVER_ENV={server_env.as_posix()!r}',
+        'HOST_ENV="/etc/proofmesh/pm-host.env"': f'HOST_ENV={host_env.as_posix()!r}',
+    }.items():
+        assert old in script_text
+        script_text = script_text.replace(old, new)
+    _write_deploy_stub(deployed_script, script_text)
+
+    result = subprocess.run(
+        [str(deployed_script), "abcdef123456"],
+        input=archive.read_bytes(),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env={**os.environ, "PATH": f"{fake_commands}{os.pathsep}{os.environ['PATH']}"},
+        check=False,
+    )
+    return base_dir, result
+
+
+@linux
+@pytest.mark.parametrize("worker_kind", ["worker.pyz", "pm-worker"])
+def test_staging_deploy_accepts_dual_worker_formats(tmp_path, worker_kind):
+    payload = (
+        b"#!/bin/sh\nprintf 'pm-worker 3.0.0\\n'\n"
+        if worker_kind == "pm-worker"
+        else b"candidate worker zipapp"
+    )
+    digest = f"{hashlib.sha256(payload).hexdigest()}  {worker_kind}\n".encode()
+    base_dir, result = _run_staging_deploy_archive(
+        tmp_path,
+        worker_files={worker_kind: payload, f"{worker_kind}.sha256": digest},
+    )
+    assert result.returncode == 0, result.stderr.decode()
+    assert b"DEPLOY_OK sha=abcdef123456" in result.stdout
+    installed = (base_dir / "worker" / "current" / worker_kind).resolve(strict=True)
+    assert installed.read_bytes() == payload
+    expected_mode = 0o755 if worker_kind == "pm-worker" else 0o644
+    assert installed.stat().st_mode & 0o777 == expected_mode
+
+
+@linux
+def test_staging_deploy_rejects_ambiguous_or_corrupt_worker_archive(tmp_path):
+    native = b"#!/bin/sh\nprintf 'pm-worker 3.0.0\\n'\n"
+    legacy = b"legacy zipapp"
+    _, both = _run_staging_deploy_archive(
+        tmp_path / "both",
+        worker_files={
+            "pm-worker": native,
+            "pm-worker.sha256": f"{hashlib.sha256(native).hexdigest()}  pm-worker\n".encode(),
+            "worker.pyz": legacy,
+            "worker.pyz.sha256": f"{hashlib.sha256(legacy).hexdigest()}  worker.pyz\n".encode(),
+        },
+    )
+    assert both.returncode != 0
+    assert b"ambiguous worker artifacts" in both.stderr
+
+    _, bad_sha = _run_staging_deploy_archive(
+        tmp_path / "bad_sha",
+        worker_files={
+            "pm-worker": native,
+            "pm-worker.sha256": f"{'0' * 64}  pm-worker\n".encode(),
+        },
+    )
+    assert bad_sha.returncode != 0
+    assert b"pm-worker sha256 mismatch" in bad_sha.stderr
+
+
+@linux
+def test_receive_unpack_chmods_native_pm_worker_only(tmp_path, monkeypatch):
+    monkeypatch.setattr(receive, "require_space", lambda *_: None)
+    stream = io.BytesIO()
+    with tarfile.open(fileobj=stream, mode="w:gz") as archive:
+        for rel, body in (
+            ("bin/pm-host", b"host"),
+            ("worker/pm-worker", b"worker"),
+            ("worker/pm-worker.sha256", b"digest"),
+        ):
+            item = tarfile.TarInfo("./" + rel)
+            item.size = len(body)
+            archive.addfile(item, io.BytesIO(body))
+    stream.seek(0)
+    receive.unpack(stream, tmp_path)
+    assert os.access(tmp_path / "bin/pm-host", os.X_OK)
+    assert os.access(tmp_path / "worker/pm-worker", os.X_OK)
+    assert not os.access(tmp_path / "worker/pm-worker.sha256", os.X_OK)
+
+
+@linux
+@pytest.mark.parametrize("worker_kind", ["worker.pyz", "pm-worker"])
+def test_receive_check_release_accepts_dual_worker_formats_and_verifies_digest(tmp_path, worker_kind):
+    sha = "a" * 40
+    stage = tmp_path / worker_kind
+    for rel, body in (
+        ("release.json", json.dumps({"engine": sha, "version": "3.0.0", "client_version": "3.0.0"}).encode()),
+        ("worker/worker-bundle.json", json.dumps({"engine_commit": sha, "engine_version": "3.0.0"}).encode()),
+        ("client/client-bundle.json", json.dumps({"client_version": "3.0.0"}).encode()),
+        ("web/index.html", b"ok"),
+        ("client/install.sh", b"ok"),
+        ("client/install.ps1", b"ok"),
+        ("client/client.pyz", b"ok"),
+        ("client/client.pyz.sha256", b"ok"),
+        ("bin/pm-host", b"host"),
+    ):
+        target = stage / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(body)
+
+    payload = f"payload-{worker_kind}".encode()
+    digest = f"{hashlib.sha256(payload).hexdigest()}  {worker_kind}\n".encode()
+    (stage / "worker" / worker_kind).write_bytes(payload)
+    (stage / "worker" / f"{worker_kind}.sha256").write_bytes(digest)
+
+    receive.check_release(stage, sha)
+
+    # Reject digest mismatch.
+    (stage / "worker" / f"{worker_kind}.sha256").write_text(f"{'0' * 64}  {worker_kind}\n")
+    with pytest.raises(ValueError, match="digest mismatch"):
+        receive.check_release(stage, sha)
+
+    # Restore valid digest, then reject ambiguous dual presence.
+    (stage / "worker" / f"{worker_kind}.sha256").write_bytes(digest)
+    other = "pm-worker" if worker_kind == "worker.pyz" else "worker.pyz"
+    (stage / "worker" / other).write_bytes(b"other")
+    with pytest.raises(ValueError, match="expected exactly one"):
+        receive.check_release(stage, sha)
+    (stage / "worker" / other).unlink()
+
+    # Reject missing digest sidecar.
+    (stage / "worker" / f"{worker_kind}.sha256").unlink()
+    with pytest.raises(ValueError, match="missing digest"):
+        receive.check_release(stage, sha)

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Forced SSH command. Install outside the checkout, owned by root (see README)."""
 import fcntl
+import hashlib
 import http.client
 import json
 import os
@@ -19,6 +20,7 @@ BASE = Path("/opt/proofmesh/production")
 PUBLIC = "https://proofmesh.goldbach.tech"
 SMOKE_TOKEN = Path("/etc/proofmesh-smoke/prover.token")
 SHA = re.compile("[a-f0-9]{40}")
+DIGEST = re.compile("[a-f0-9]{64}")
 MAX_RELEASE_BYTES = 512 * 1024**2
 RESERVE_BYTES = 4 * 1024**3
 CLIENT_FILES = ("client-bundle.json", "client.pyz", "client.pyz.sha256", "install.sh", "install.ps1")
@@ -63,6 +65,26 @@ def unpack(stream, dest):
             with path.open("xb") as out:
                 shutil.copyfileobj(archive.extractfile(item), out)
     (dest / "bin/pm-host").chmod(0o755)
+    native_worker = dest / "worker/pm-worker"
+    if native_worker.is_file():
+        native_worker.chmod(0o755)
+
+
+def _verify_sha256(asset, digest_file):
+    if not asset.is_file() or not asset.stat().st_size:
+        raise ValueError(f"empty asset: {asset.name}")
+    if not digest_file.is_file() or not digest_file.stat().st_size:
+        raise ValueError(f"missing digest: {digest_file.name}")
+    tokens = digest_file.read_text(encoding="utf-8").strip().split()
+    expected = tokens[0].lower() if tokens else ""
+    if not DIGEST.fullmatch(expected):
+        raise ValueError(f"invalid digest: {digest_file.name}")
+    h = hashlib.sha256()
+    with asset.open("rb") as handle:
+        while chunk := handle.read(1024 * 1024):
+            h.update(chunk)
+    if h.hexdigest() != expected:
+        raise ValueError(f"digest mismatch: {asset.name}")
 
 
 def check_release(path, sha):
@@ -74,9 +96,15 @@ def check_release(path, sha):
     if client["client_version"] != info["client_version"] or "channel" in client:
         raise ValueError("unexpected client bundle")
     for file in ("web/index.html", "client/install.sh", "client/install.ps1", "client/client.pyz",
-                 "client/client.pyz.sha256", "worker/worker.pyz", "bin/pm-host"):
+                 "client/client.pyz.sha256", "bin/pm-host"):
         if not (path / file).stat().st_size:
             raise ValueError(f"empty asset: {file}")
+    has_native = (path / "worker/pm-worker").is_file()
+    has_legacy = (path / "worker/worker.pyz").is_file()
+    if has_native == has_legacy:
+        raise ValueError("expected exactly one of worker/pm-worker or worker/worker.pyz")
+    worker_rel = "worker/pm-worker" if has_native else "worker/worker.pyz"
+    _verify_sha256(path / worker_rel, path / f"{worker_rel}.sha256")
 
 
 def preflight(path):
