@@ -189,7 +189,6 @@ async fn run_single_workload(
                         DataError::Decode(_) => "decode",
                         DataError::Query(_) => "query",
                         DataError::InvalidGitHubSession => "invalid_github_session",
-                        DataError::SelfcheckRetired => "selfcheck_retired",
                     };
                     *errors.entry(key.to_string()).or_default() += 1;
                 }

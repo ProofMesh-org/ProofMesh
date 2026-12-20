@@ -88,11 +88,7 @@ async fn reclaimer_reopens_expired_node_leases_and_enforces_single_leader() {
     let report = repo.reclaim_if_leader(now).await.unwrap();
     assert!(report.acquired_lock);
     assert_eq!(report.expired_nodes, 1);
-    assert_eq!(report.retried_verification_jobs, 0);
-    assert_eq!(report.expired_verification_jobs, 0);
-    assert_eq!(report.expired_certificate_jobs, 0);
-    assert_eq!(report.retried_build_jobs, 0);
-    assert_eq!(report.failed_build_jobs, 0);
+    assert_eq!(report.total_reclaimed(), 1);
 
     let (expired_status, live_status): (String, String) = sqlx::query_as(
         "SELECT (SELECT status FROM nodes WHERE node_id = 'n-exp'),

@@ -5,7 +5,7 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// ProofMesh Host compatibility version aligned with `proofmesh/__init__.py`.
+/// ProofMesh Host compatibility version.
 pub const HOST_VERSION: &str = "3.3.0";
 
 /// Service identifier exposed by `/api/health` and `/api/runtime`.
@@ -24,8 +24,6 @@ pub enum DomainError {
     NotFound(String),
     #[error("{0}")]
     Conflict(String),
-    #[error("self-check instance retired")]
-    SelfcheckRetired,
     #[error("{0}")]
     ServiceUnavailable(String),
     #[error("{0}")]
@@ -78,7 +76,7 @@ impl Default for RuntimeEndpoints {
     }
 }
 
-/// Host runtime metadata matching `proofmesh/server.py::_runtime_payload`.
+/// Host runtime metadata returned by `GET /api/runtime`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeInfo {
     pub service: String,
@@ -157,16 +155,8 @@ pub mod assembly;
 pub mod checkpoint;
 pub mod error_boundary;
 pub mod event_stream;
-pub mod focus_selection;
-pub mod gateway_catalogue;
 pub mod goldbach_gap;
-pub mod goldbach_outbox;
 pub mod goldbach_policy;
-pub mod goldbach_receipt;
-pub mod goldbach_retry;
-pub mod goldbach_sources;
-pub mod goldbach_sync;
-mod hardware;
 mod metrics;
 mod planner;
 pub mod projects;
@@ -174,19 +164,15 @@ mod proof;
 mod queue;
 mod records;
 pub mod runtime_meta;
-pub mod submission_identity;
-mod verifier;
 pub use account::*;
 pub use checkpoint::*;
 pub use error_boundary::*;
-pub use hardware::*;
 pub use metrics::*;
 pub use planner::*;
 pub use proof::*;
 pub use queue::*;
 pub use records::*;
 pub use runtime_meta::*;
-pub use verifier::*;
 
 #[cfg(test)]
 mod record_tests {
@@ -219,5 +205,3 @@ pub use telemetry::*;
 
 mod contribution;
 pub use contribution::*;
-mod capacity;
-pub use capacity::*;

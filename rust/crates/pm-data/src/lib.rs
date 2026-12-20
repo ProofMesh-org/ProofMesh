@@ -1,14 +1,12 @@
 //! Data-access layer (`pm-data`) for ProofMesh Rust Host.
 //!
-//! Exposes storage-agnostic repository traits backed by PostgreSQL 16 (wired in `#314`).
+//! Exposes storage-agnostic repository traits backed by PostgreSQL 16.
 
 use pm_domain::RuntimeInfo;
 
 pub mod bench;
 pub mod error;
 pub mod event_outbox;
-pub mod goldbach_intent;
-pub mod goldbach_receipt;
 pub mod goldbach_sync;
 pub mod migrate;
 pub mod notify;
@@ -22,20 +20,15 @@ pub use migrate::{
     apply_schema_migrations, embedded_schema_bundle, ensure_migration_schema, load_schema_bundle,
     migration_checksum, MigrationError, SCHEMA_BUNDLE_FORMAT,
 };
-pub use notify::{queue_channel_for_schema, PgQueueNotifier, QUEUE_NOTIFY_CHANNEL};
+pub use notify::{queue_channel_for_schema, QUEUE_NOTIFY_CHANNEL};
 pub use pool::{PgPoolConfig, PgPoolHandle};
 pub use reclaim::LeaseReclaimer;
 pub use repo::*;
 
-pub mod goldbach_report;
-pub mod problem_pass;
 pub mod reflux_congestion;
-pub mod score_ledger;
 pub mod task_breaker;
-pub use goldbach_report::{BatchIdentity, DistributionMember, DistributionPayload, ReportOutcome};
-pub use goldbach_sync::scan::GoldbachSyncHealthRepository;
+pub use goldbach_sync::GoldbachSyncHealthRepository;
 pub use reflux_congestion::RefluxCongestionRepository;
-pub use score_ledger::{ScoreEventInput, ScoreEventSource, ScoreLedgerRepository};
 pub use task_breaker::TaskBreakerRepository;
 
 /// Synchronous host wiring and runtime metadata used by the service layer.

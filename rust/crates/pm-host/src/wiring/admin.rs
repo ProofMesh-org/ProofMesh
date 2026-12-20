@@ -25,8 +25,6 @@ pub(crate) struct AdminOverviewSummary {
     pub tier_overrides_count: usize,
     pub mcp_lease_ttl_secs: u64,
     pub backend: String,
-    pub job_lease_ttl_secs: u64,
-    pub worker_stale_secs: u64,
     pub background_tasks: bool,
     pub pg_max_connections: u32,
 }
@@ -49,8 +47,6 @@ impl AdminOverviewSummary {
             tier_overrides_count: config.tier_overrides.len(),
             mcp_lease_ttl_secs: config.mcp_lease_ttl.as_secs(),
             backend: config.backend.clone(),
-            job_lease_ttl_secs: config.job_lease_ttl.as_secs(),
-            worker_stale_secs: config.worker_stale_window.as_secs(),
             background_tasks: config.background_tasks,
             pg_max_connections: config.pg_max_connections,
         }
@@ -107,16 +103,6 @@ impl AdminOverviewSummary {
             ]),
             json!(["验证模式", "remote", "pm-host"]),
             json!(["验证后端", self.backend, "PROOFMESH_RUST_BACKEND"]),
-            json!([
-                "验证作业租约（秒）",
-                self.job_lease_ttl_secs,
-                "PROOFMESH_RUST_JOB_LEASE_TTL_SECS"
-            ]),
-            json!([
-                "Worker 心跳过期（秒）",
-                self.worker_stale_secs,
-                "PROOFMESH_RUST_WORKER_STALE_SECS"
-            ]),
             json!([
                 "PostgreSQL 连接池上限",
                 self.pg_max_connections,

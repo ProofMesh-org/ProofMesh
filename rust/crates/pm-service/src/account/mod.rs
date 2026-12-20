@@ -768,7 +768,6 @@ impl<R: AccountAdminRepository + AuthRepository> GitHubAccountService<R> {
         &self,
         bearer: &str,
         body: Value,
-        stale: f64,
         now: f64,
     ) -> Result<GitHubAccountRead, DomainError> {
         let data = body
@@ -803,7 +802,7 @@ impl<R: AccountAdminRepository + AuthRepository> GitHubAccountService<R> {
         let (work, verifier_history) = match &member_id {
             Some(member) => self
                 .repo
-                .github_activity(member, now, stale)
+                .github_activity(member, now)
                 .await
                 .map_err(DataError::into_domain)?,
             None => (empty_github_work(), vec![]),

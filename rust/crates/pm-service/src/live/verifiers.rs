@@ -1,8 +1,13 @@
 //! Projections for `GET /api/verifiers` and `GET /api/admin/overview` (#1003).
+//!
+//! Built-in verifier tables (`verifier_workers`, `verification_jobs`, ...) were
+//! retired in migration 0026 (#1018) when verification moved to the independent
+//! `ProofMesh-Verifier` repository. These projections preserve the stable JSON
+//! wire contracts with empty worker/job pools.
 
-use super::{decimal_round, redact, schedule, scrub, LiveService, LiveSnapshot};
+use super::{redact, schedule, LiveService, LiveSnapshot};
 use pm_data::SystemRepository;
-use pm_domain::{BroadcastOverviewRaw, DomainError, VerifierPoolRaw};
+use pm_domain::{BroadcastOverviewRaw, DomainError};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -18,30 +23,19 @@ const JOB_STATUSES: [&str; 8] = [
     "EXPIRED",
 ];
 
-const INTERNAL_CAPABILITY_KEYS: [&str; 7] = [
-    "selfcheck_certificate_image_id",
-    "selfcheck_sandbox",
-    "selfcheck_l2_toolchain",
-    "selfcheck_l2_mathlib_rev",
-    "selfcheck_l2_mathlib_available",
-    "selfcheck_certificate",
-    "selfcheck_instance",
+const CAPACITY_LANES: [&str; 7] = [
+    "L1",
+    "L2",
+    "AXIOMS",
+    "L1_MATHLIB",
+    "BUILD_L1",
+    "BUILD_L2",
+    "CERTIFICATE",
 ];
-
-const INVENTORY_ARRAY_KEYS: [&str; 6] = [
-    "modules",
-    "l2_modules",
-    "certificate_modules",
-    "module_builds",
-    "l2_module_builds",
-    "certificate_module_builds",
-];
-
-const CACHED_OVERLAY_PREVIEW_LIMIT: usize = 8;
 
 /// Fields exposed per worker inside `GET /api/admin/overview` (`live.workers`).
 /// Hardware fields (`hardware`, `hardware_at`) are intentionally excluded to
-/// match `proofmesh-web`'s `AdminWorker` contract and `proofmesh/admin.py`.
+/// match `proofmesh-web`'s `AdminWorker` contract.
 const ADMIN_WORKER_FIELDS: [&str; 16] = [
     "worker_id",
     "member_id",
@@ -61,153 +55,72 @@ const ADMIN_WORKER_FIELDS: [&str; 16] = [
     "probe_pending",
 ];
 
-/// Build the `GET /api/verifiers` snapshot matching `proofmesh-web` `VerifierPool`
-/// and `proofmesh/verifier_pool.py::pool_snapshot`, with hardware visibility gated
-/// to administrators and each worker's owning member.
-pub(super) fn project_verifier_pool<R, S: SystemRepository>(
-    svc: &LiveService<R, S>,
-    raw: VerifierPoolRaw,
-    now: f64,
-    viewer_member: Option<&str>,
-    admin: bool,
-) -> Result<LiveSnapshot, DomainError> {
-    let runtime = svc.runtime()?;
-    let (mode, backend, stale) = raw.capacity.settings(
-        &runtime.verifier_mode,
-        &runtime.backend,
-        svc.worker_stale_seconds,
-    );
-    let mut lanes = super::capacity::Capacity::new(&raw.capacity);
-    let mut workers = Vec::with_capacity(raw.workers.len());
+fn zero_jobs() -> BTreeMap<&'static str, i64> {
+    JOB_STATUSES.into_iter().map(|status| (status, 0)).collect()
+}
 
-    for w in &raw.workers {
-        let active = now - w.last_heartbeat_at <= stale;
-        let raw_caps: Value = if w.capabilities_json.is_empty() {
-            json!({})
-        } else {
-            serde_json::from_str(&w.capabilities_json)
-                .map_err(|_| DomainError::Internal("invalid worker capabilities".into()))?
-        };
-        let health = lanes.worker(w, &raw_caps, backend, now, active, true)?;
-        let counts = w.inventory_counts(&raw_caps);
-        let participant_shared = raw_caps["participant_shared_drafts"] == true;
-        let only_own = (!w.trusted && !participant_shared) || raw_caps["only_own"] == true;
-        let update_available = raw_caps["protocol_version"].is_null()
-            && super::snapshot::older_version(&w.worker_version, &runtime.version);
-
-        // Strip unbounded inventory arrays and internal selfcheck fields from the
-        // wire payload while retaining summary counts and routing flags.
-        let mut wire_caps = match raw_caps {
-            Value::Object(map) => map,
-            _ => Map::new(),
-        };
-        for key in INVENTORY_ARRAY_KEYS {
-            wire_caps.remove(key);
-        }
-        for key in INTERNAL_CAPABILITY_KEYS {
-            wire_caps.remove(key);
-        }
-        let overlays: Vec<Value> = wire_caps
-            .get("cached_overlays")
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .take(CACHED_OVERLAY_PREVIEW_LIMIT)
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default();
-        wire_caps.insert("only_own".into(), json!(only_own));
-        wire_caps.insert(
-            "participant_shared_drafts".into(),
-            json!(participant_shared),
+fn zero_capacity() -> Value {
+    let mut capacity = Map::new();
+    for lane in CAPACITY_LANES {
+        capacity.insert(
+            lane.into(),
+            json!({"workers": 0, "free_slots": 0, "queued": 0}),
         );
-        wire_caps.insert("module_count".into(), json!(counts.modules));
-        wire_caps.insert("l2_module_count".into(), json!(counts.l2_modules));
-        wire_caps.insert("cached_overlay_count".into(), json!(counts.overlays));
-        wire_caps.insert("cached_overlays".into(), Value::Array(overlays));
-
-        let mut row = json!({
-            "worker_id": w.worker_id,
-            "member_id": w.member_id,
-            "trusted": w.trusted,
-            "backend": w.backend,
-            "status": if active { "ONLINE" } else { "STALE" },
-            "worker_version": w.worker_version,
-            "active_jobs": w.active_jobs,
-            "max_concurrency": w.max_concurrency,
-            "jobs_completed": w.jobs_completed,
-            "jobs_failed": w.jobs_failed,
-            "jobs_failed_env": w.jobs_failed_env,
-            "jobs_failed_resource": w.jobs_failed_resource,
-            "jobs_failed_transport": w.jobs_failed_transport,
-            "total_compile_ms": w.total_compile_ms,
-            "last_heartbeat_at": w.last_heartbeat_at,
-            "memory_tier": w.memory_tier,
-            "available_memory_bytes": w.available_memory_bytes,
-            "update_available": update_available,
-            "capabilities": Value::Object(wire_caps),
-        });
-        if let Some(obj) = row.as_object_mut() {
-            obj.extend(health);
-        }
-        // HW-1..HW-5: hardware details are visible only to admins or the worker's owner.
-        let owner = w
-            .member_id
-            .as_deref()
-            .is_some_and(|member| viewer_member == Some(member));
-        if admin || owner {
-            row["hardware"] = w.hardware.clone().unwrap_or(Value::Null);
-            row["hardware_at"] = json!(w.hardware_at);
-        }
-        workers.push(row);
     }
+    Value::Object(capacity)
+}
 
-    let jobs: BTreeMap<_, _> = JOB_STATUSES
-        .into_iter()
-        .map(|status| (status, raw.job_counts.get(status).copied().unwrap_or(0)))
-        .collect();
-    let wait_ms = raw
-        .oldest_queued_at
-        .map(|t| decimal_round((now - t) * 1000.0, 1));
-    let (capacity, capacity_alerts) = lanes.finish();
-
-    let mut telemetry = raw.telemetry;
-    let groups = &mut telemetry.groups;
-    for dimension in [
-        &mut groups.by_class,
-        &mut groups.by_worker,
-        &mut groups.by_member,
-    ] {
-        dimension.retain(|key, _| scrub(key, &svc.secrets) == *key);
-    }
-    telemetry
-        .attempt_classes
-        .retain(|key, _| scrub(key, &svc.secrets) == *key);
-
-    let mut payload = json!({
+/// Build the post-0026 empty `online.verifiers` summary block for
+/// `GET /api/cluster/live`.
+pub(super) fn empty_live_verifiers_summary(
+    mode: &str,
+    backend: &str,
+    include_build_details: bool,
+) -> Value {
+    let mut summary = json!({
+        "online_workers": 0,
+        "total_workers": 0,
+        "busy_slots": 0,
+        "total_slots": 0,
         "verifier_mode": mode,
         "backend": backend,
-        "jobs": jobs,
-        "workers": workers,
-        "capacity": capacity,
-        "capacity_alerts": capacity_alerts,
-        "attempt_classes": telemetry.attempt_classes,
-        "module_builds": raw.capacity.module_builds,
-        "quorum_conflicts": raw.capacity.quorum_conflicts,
-        "queue_metrics": telemetry.groups,
-        "queued": {"count": jobs["QUEUED"], "max_wait_ms": wait_ms},
-        "queue_wait_ms": {
-            "p50": telemetry.wait.p50,
-            "p95": telemetry.wait.p95,
-            "max": telemetry.wait.max,
-        },
-        "worker_attempt_ms": {
-            "samples": telemetry.duration.samples,
-            "p50": telemetry.duration.p50,
-            "p95": telemetry.duration.p95,
-        },
+        "jobs": zero_jobs(),
+        "capacity": zero_capacity(),
+        "capacity_alerts": [],
+        "attempt_classes": {},
+        "module_builds": {},
+        "quorum_conflicts": 0,
+        "queue_metrics": {"by_class": {}, "by_worker": {}, "by_member": {}},
+        "queued": {"count": 0, "max_wait_ms": null},
+        "queue_wait_ms": {"p50": null, "p95": null, "max": null},
+        "worker_attempt_ms": {"samples": 0, "p50": null, "p95": null},
+    });
+    if include_build_details {
+        summary["build_details"] = json!([]);
+    }
+    summary
+}
+
+/// Build the `GET /api/verifiers` snapshot matching `proofmesh-web`'s
+/// `VerifierPool` contract after built-in verifier table retirement.
+pub(super) fn project_verifier_pool<R, S: SystemRepository>(
+    svc: &LiveService<R, S>,
+) -> Result<LiveSnapshot, DomainError> {
+    let runtime = svc.runtime()?;
+    let mut payload = json!({
+        "verifier_mode": runtime.verifier_mode,
+        "backend": runtime.backend,
+        "jobs": zero_jobs(),
+        "workers": [],
+        "capacity": zero_capacity(),
+        "capacity_alerts": [],
+        "attempt_classes": {},
+        "module_builds": {},
+        "quorum_conflicts": 0,
+        "queue_metrics": {"by_class": {}, "by_worker": {}, "by_member": {}},
+        "queued": {"count": 0, "max_wait_ms": null},
+        "queue_wait_ms": {"p50": null, "p95": null, "max": null},
+        "worker_attempt_ms": {"samples": 0, "p50": null, "p95": null},
     });
     redact(&mut payload, &svc.secrets);
     let etag = verifiers_etag(&payload);

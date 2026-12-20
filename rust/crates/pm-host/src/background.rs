@@ -69,8 +69,6 @@ impl HostTelemetry {
             reclaim_leader_runs_total: self.reclaim_leader_runs_total.load(Ordering::Relaxed),
             reclaim_skipped_runs_total: self.reclaim_skipped_runs_total.load(Ordering::Relaxed),
             reclaimed_items_total: self.reclaimed_items_total.load(Ordering::Relaxed),
-            queue_notify_events_total: 0,
-            queue_notify_reconnects_total: 0,
             http_requests_total,
             http_request_duration_seconds_sum,
             http_request_duration_seconds_count,
@@ -153,11 +151,6 @@ where
                     if report.total_reclaimed() > 0 {
                         tracing::info!(
                             expired_nodes = report.expired_nodes,
-                            retried_verification_jobs = report.retried_verification_jobs,
-                            expired_verification_jobs = report.expired_verification_jobs,
-                            expired_certificate_jobs = report.expired_certificate_jobs,
-                            retried_build_jobs = report.retried_build_jobs,
-                            failed_build_jobs = report.failed_build_jobs,
                             "reclaimed expired leases"
                         );
                     }
@@ -165,33 +158,9 @@ where
                         let ev = CheckpointEvent::new("background", "pg_sre", "reclaim.sweep.done")
                             .outcome(CheckpointOutcome::Ok)
                             .elapsed_ms(elapsed_ms)
-                            .anomaly_if(
-                                report.expired_verification_jobs > 0,
-                                "vjob_expired_null_result",
-                            )
                             .detail_kv("trigger", serde_json::json!("timer"))
                             .detail_kv("acquired_lock", serde_json::json!(report.acquired_lock))
-                            .detail_kv("expired_nodes", serde_json::json!(report.expired_nodes))
-                            .detail_kv(
-                                "retried_verification_jobs",
-                                serde_json::json!(report.retried_verification_jobs),
-                            )
-                            .detail_kv(
-                                "expired_verification_jobs",
-                                serde_json::json!(report.expired_verification_jobs),
-                            )
-                            .detail_kv(
-                                "expired_certificate_jobs",
-                                serde_json::json!(report.expired_certificate_jobs),
-                            )
-                            .detail_kv(
-                                "retried_build_jobs",
-                                serde_json::json!(report.retried_build_jobs),
-                            )
-                            .detail_kv(
-                                "failed_build_jobs",
-                                serde_json::json!(report.failed_build_jobs),
-                            );
+                            .detail_kv("expired_nodes", serde_json::json!(report.expired_nodes));
                         tracing::info!(target: CHECKPOINT_TARGET, checkpoint_json = %ev.to_json_line());
                     }
                 }

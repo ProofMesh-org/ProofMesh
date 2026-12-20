@@ -7,7 +7,6 @@ const GROUPS: &[(&str, usize)] = &[
     ("pg_integration", 5),
     ("pg_projects", 8),
     ("pg_account_admin_integration", 3),
-    ("pg_score_ledger", 1),
     ("pg_queue_integration", 3),
     ("pg_account", 7),
     ("pg_account_web", 7),

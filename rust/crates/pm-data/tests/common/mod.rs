@@ -99,8 +99,6 @@ pub async fn check(repo: &(impl AuthRepository + ClusterRepository + TaskReposit
     assert_eq!(online.presence, public.presence);
     assert_eq!(online.active_leases, public.active_leases);
     assert_eq!(online.researchers, public.researchers);
-    assert_eq!(online.verifiers, public.verifiers);
-    assert_eq!(online.capacity.host, public.capacity.host);
     let slim = repo
         .live_projection_with_details(100., 10., true, false)
         .await
@@ -117,9 +115,6 @@ pub async fn check(repo: &(impl AuthRepository + ClusterRepository + TaskReposit
         private.task_nodes["t"],
         repo.list_task_nodes("t", 100.).await.unwrap()
     );
-    assert!(private.capacity.workers.is_empty());
-    assert!(public.capacity.workers.is_empty());
-    assert!(snapshot.capacity.workers.is_empty());
     assert!(snapshot.task_nodes.is_empty() && snapshot.task_failures.is_empty());
     assert_eq!(snapshot.tasks, vec![summary]);
     assert_eq!(
@@ -185,7 +180,6 @@ pub async fn check(repo: &(impl AuthRepository + ClusterRepository + TaskReposit
             model_family: None
         }]
     );
-    assert!(snapshot.verifiers.is_empty());
     assert_eq!(
         snapshot.recent_verifications,
         vec![RecentVerificationRecord {

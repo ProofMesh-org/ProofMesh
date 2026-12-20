@@ -126,7 +126,6 @@ pub trait AccountAdminRepository: Send + Sync {
         &self,
         member: &str,
         now: f64,
-        stale: f64,
     ) -> Result<(serde_json::Value, Vec<serde_json::Value>), DataError>;
     async fn create_github_flow(
         &self,
@@ -608,9 +607,8 @@ impl AccountAdminRepository for PgRepositories {
         &self,
         member: &str,
         now: f64,
-        stale: f64,
     ) -> Result<(serde_json::Value, Vec<serde_json::Value>), DataError> {
-        auth::github_activity(self, member, now, stale).await
+        auth::github_activity(self, member, now).await
     }
 
     async fn manage_github(

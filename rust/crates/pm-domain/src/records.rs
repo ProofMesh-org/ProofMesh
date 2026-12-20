@@ -84,59 +84,6 @@ pub struct ActiveLeaseRecord {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct VerifierWorkerRecord {
-    pub worker_id: String,
-    pub trusted: bool,
-    pub member_id: Option<String>,
-    pub backend: String,
-    pub worker_version: String,
-    pub max_concurrency: i32,
-    pub active_jobs: i32,
-    pub capabilities_json: String,
-    /// Derived from stored arrays, never supplied by a heartbeat JSON property.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub live_inventory: Option<LiveInventoryCounts>,
-    pub last_heartbeat_at: f64,
-    pub memory_tier: String,
-    pub available_memory_bytes: Option<i64>,
-    pub hardware: Option<serde_json::Value>,
-    pub hardware_at: Option<f64>,
-    pub jobs_completed: i32,
-    pub jobs_failed: i32,
-    pub jobs_failed_env: i32,
-    pub jobs_failed_resource: i32,
-    pub jobs_failed_transport: i32,
-    pub total_compile_ms: i64,
-    pub cooldown_until: Option<f64>,
-    pub manual_cooldown_until: Option<f64>,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LiveInventoryCounts {
-    pub modules: usize,
-    pub l2_modules: usize,
-    pub overlays: usize,
-}
-
-impl LiveInventoryCounts {
-    pub fn from_capabilities(caps: &serde_json::Value) -> Self {
-        let len = |field: &str| caps[field].as_array().map_or(0, Vec::len);
-        Self {
-            modules: len("modules"),
-            l2_modules: len("l2_modules"),
-            overlays: len("cached_overlays"),
-        }
-    }
-}
-
-impl VerifierWorkerRecord {
-    pub fn inventory_counts(&self, caps: &serde_json::Value) -> LiveInventoryCounts {
-        self.live_inventory
-            .unwrap_or_else(|| LiveInventoryCounts::from_capabilities(caps))
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RecentVerificationRecord {
     pub run_id: i64,
     pub node_id: String,
@@ -353,8 +300,6 @@ pub struct LiveUsage {
     pub input_tokens: u128,
     pub output_tokens: u128,
     pub notes_count: i64,
-    pub job_counts: std::collections::BTreeMap<String, i64>,
-    pub oldest_queued_at: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -368,10 +313,6 @@ pub struct ClusterLiveRaw {
     #[serde(default)]
     pub contributions: crate::ContributionInputs,
     #[serde(default)]
-    pub capacity: crate::LiveCapacityRaw,
-    #[serde(default)]
-    pub telemetry: crate::QueueTelemetry,
-    #[serde(default)]
     pub recent_notes: Vec<crate::TaskNote>,
     pub researchers: Vec<String>,
     pub usage: LiveUsage,
@@ -381,19 +322,8 @@ pub struct ClusterLiveRaw {
     pub totals: ClusterTotalsRecord,
     pub presence: Vec<MemberPresenceRecord>,
     pub active_leases: Vec<ActiveLeaseRecord>,
-    pub verifiers: Vec<VerifierWorkerRecord>,
     pub recent_verifications: Vec<RecentVerificationRecord>,
     pub recent_completions: Vec<RecentCompletionRecord>,
-}
-
-/// Bounded projection backing `GET /api/verifiers` (#1003).
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct VerifierPoolRaw {
-    pub workers: Vec<VerifierWorkerRecord>,
-    pub job_counts: std::collections::BTreeMap<String, i64>,
-    pub oldest_queued_at: Option<f64>,
-    pub capacity: crate::LiveCapacityRaw,
-    pub telemetry: crate::QueueTelemetry,
 }
 
 /// Notice row with delivery/acknowledgement counters for `GET /api/admin/overview` (#1003).

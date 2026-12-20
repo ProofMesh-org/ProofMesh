@@ -122,8 +122,6 @@ async fn exercise(config: PgPoolConfig) {
     assert_eq!(legacy.tasks.len(), 1);
     assert_eq!(legacy.usage.proof_tokens, 1500);
     assert_eq!(legacy.contributions, Default::default());
-    assert_eq!(legacy.capacity, Default::default());
-    assert_eq!(legacy.telemetry, Default::default());
     assert!(legacy.recent_notes.is_empty());
     assert!(legacy.task_nodes.is_empty());
     assert!(legacy.task_failures.is_empty());

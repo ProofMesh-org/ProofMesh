@@ -128,7 +128,7 @@ async fn build_with_github(
                 BackgroundTasks::empty()
             };
 
-            let metrics_svc = Arc::new(MetricsExportService::new(repositories.clone()));
+            let metrics_svc = MetricsExportService::new();
             let auth_svc = Arc::new(AuthService::new(repositories.clone(), tokens));
             let metrics: Arc<dyn MetricsService> =
                 Arc::new(HostMetricsService::new(metrics_svc, host_telemetry));
@@ -183,7 +183,6 @@ async fn build_with_github(
             let account = Arc::new(RegistryAccountService::new(
                 repositories.clone(),
                 config.max_active_leases_per_member.unwrap_or(4),
-                config.worker_stale_window.as_secs_f64(),
                 static_identities,
                 registry,
                 AdminOverviewDeps {

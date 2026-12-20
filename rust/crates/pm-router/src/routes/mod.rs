@@ -1,7 +1,7 @@
-//! Phase 1 route handlers the Rust Host takes over from the Python `server.py`.
+//! HTTP route handlers for the ProofMesh Rust Host.
 //!
 //! Each handler answers from the service layer only; it never touches storage
-//! or the upstream Host directly.
+//! directly.
 
 pub mod account;
 pub mod dispatch;
@@ -60,10 +60,7 @@ async fn pending_broadcasts(
     (has_notices || has_schedule).then_some(feed)
 }
 
-/// Complete public endpoint directory, mirrored from `proofmesh/server.py`.
-///
-/// Kept in the router layer so the wire shape can track the Python Host while
-/// the domain model stays minimal.
+/// Complete public endpoint directory exposed by `GET /api/runtime`.
 pub fn endpoint_directory() -> &'static Value {
     static ENDPOINTS: OnceLock<Value> = OnceLock::new();
     ENDPOINTS.get_or_init(|| {

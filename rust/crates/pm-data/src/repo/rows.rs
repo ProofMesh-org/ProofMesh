@@ -101,34 +101,6 @@ impl DecodeRow for ActiveLeaseRecord {
         })
     }
 }
-impl DecodeRow for VerifierWorkerRecord {
-    fn decode(row: &PgRow) -> Result<Self, DataError> {
-        Ok(Self {
-            worker_id: row.try_get("worker_id")?,
-            trusted: row.try_get::<i32, _>("trusted")? != 0,
-            member_id: row.try_get("member_id")?,
-            backend: row.try_get("backend")?,
-            worker_version: row.try_get("worker_version")?,
-            max_concurrency: row.try_get("max_concurrency")?,
-            active_jobs: row.try_get("active_jobs")?,
-            capabilities_json: row.try_get("capabilities_json")?,
-            live_inventory: None,
-            last_heartbeat_at: row.try_get("last_heartbeat_at")?,
-            memory_tier: row.try_get("memory_tier")?,
-            available_memory_bytes: row.try_get("available_memory_bytes")?,
-            hardware: row.try_get("hardware")?,
-            hardware_at: row.try_get("hardware_at")?,
-            jobs_completed: row.try_get("jobs_completed")?,
-            jobs_failed: row.try_get("jobs_failed")?,
-            jobs_failed_env: row.try_get("jobs_failed_env")?,
-            jobs_failed_resource: row.try_get("jobs_failed_resource")?,
-            jobs_failed_transport: row.try_get("jobs_failed_transport")?,
-            total_compile_ms: row.try_get("total_compile_ms")?,
-            cooldown_until: row.try_get("cooldown_until")?,
-            manual_cooldown_until: row.try_get("manual_cooldown_until")?,
-        })
-    }
-}
 impl DecodeRow for RecentVerificationRecord {
     fn decode(row: &PgRow) -> Result<Self, DataError> {
         Ok(Self {

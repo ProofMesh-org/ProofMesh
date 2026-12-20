@@ -1,37 +1,4 @@
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct LatencySummary {
-    pub samples: i64,
-    pub p50: Option<f64>,
-    pub p95: Option<f64>,
-    pub max: Option<f64>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct AttemptGroup {
-    pub samples: i64,
-    pub p50_wait_seconds: Option<f64>,
-    pub p95_wait_seconds: Option<f64>,
-    pub expired_rate: f64,
-    pub retry_rate: f64,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct QueueGroups {
-    pub by_class: BTreeMap<String, AttemptGroup>,
-    pub by_worker: BTreeMap<String, AttemptGroup>,
-    pub by_member: BTreeMap<String, AttemptGroup>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct QueueTelemetry {
-    pub wait: LatencySummary,
-    pub duration: LatencySummary,
-    pub groups: QueueGroups,
-    pub attempt_classes: BTreeMap<String, i64>,
-}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TaskNote {

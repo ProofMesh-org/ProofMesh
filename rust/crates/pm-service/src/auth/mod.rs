@@ -89,13 +89,6 @@ impl AuthContext {
                 .iter()
                 .all(|r| VERIFIER_ROLES.contains(&r.as_str()))
     }
-    pub fn to_worker_caller(&self) -> pm_domain::WorkerCaller {
-        pm_domain::WorkerCaller {
-            member_id: self.member_id.clone(),
-            trusted_verifier: self.trusted_verifier,
-            roles: self.roles.iter().cloned().collect(),
-        }
-    }
     /// True when the caller is a named admin or the authenticated Host token
     /// `("planner", None)`.
     pub fn is_host_admin(&self) -> bool {

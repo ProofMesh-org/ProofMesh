@@ -1,10 +1,9 @@
 //! #726: Goldbach sync-health read route —
 //! - `GET /api/goldbach/sync-health` (discovery snapshot, any authenticated role)
 //!
-//! Read-only mirror of the patrol digest convention: the snapshot is written
-//! by the background discovery loop and stored under the `goldbach_sync_health`
-//! runtime setting; this route only reads it back and never contacts the
-//! upstream or mutates state.
+//! Read-only snapshot written by the standalone Goldbach adapter under the
+//! `goldbach_sync_health` runtime setting; this route only reads it back and
+//! never contacts upstream or mutates state.
 use axum::extract::{Request, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};

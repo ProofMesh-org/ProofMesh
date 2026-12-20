@@ -77,9 +77,6 @@ pub trait ClusterRepository: Send + Sync {
     /// the author tier snapshot (NULL on legacy receipts).
     async fn skeleton_holes(&self, task_id: &str) -> Result<Vec<SkeletonHoleReceipt>, DataError>;
 
-    /// Bounded verifier pool projection backing `GET /api/verifiers` (#1003).
-    async fn verifier_pool_projection(&self, now: f64) -> Result<VerifierPoolRaw, DataError>;
-
     /// Bounded broadcast/schedule/lease overview backing `GET /api/admin/overview` (#1003).
     async fn broadcasts_overview(&self, now: f64) -> Result<BroadcastOverviewRaw, DataError>;
 }
@@ -159,11 +156,9 @@ impl ClusterRepository for PgRepositories {
     ) -> Result<ClusterLiveRaw, DataError> {
         let mut tx = self.pool.begin_read_only().await?;
         let mut value = snapshot(&mut tx, now, online_window_seconds, &self.live_cache).await?;
-        value.telemetry = QueueTelemetry::default();
         if private {
             value.recent_notes = super::telemetry::notes(&mut tx).await?;
         }
-        value.capacity = LiveCapacityRaw::default();
         value.contributions = super::contribution::load(&mut tx, &self.live_cache).await?;
         if task_details {
             (value.task_nodes, value.task_failures) =
@@ -215,12 +210,6 @@ impl ClusterRepository for PgRepositories {
             list::<SkeletonHoleReceipt>(&mut tx, sqlx::query(SKELETON_HOLES).bind(task_id)).await?;
         tx.commit().await?;
         Ok(rows)
-    }
-
-    async fn verifier_pool_projection(&self, _now: f64) -> Result<VerifierPoolRaw, DataError> {
-        // Built-in verifier tables were dropped in migration 0026 when verification
-        // moved to the independent ProofMesh-Verifier repository (#1018).
-        Ok(VerifierPoolRaw::default())
     }
 
     async fn broadcasts_overview(&self, now: f64) -> Result<BroadcastOverviewRaw, DataError> {
@@ -364,9 +353,7 @@ async fn presence(
     window: f64,
     _cache: &live_cache::LiveCache,
 ) -> Result<ClusterLiveRaw, DataError> {
-    let mut raw = member_presence(db, now, window).await?;
-    raw.verifiers = Vec::new();
-    Ok(raw)
+    member_presence(db, now, window).await
 }
 
 async fn member_presence(
@@ -404,7 +391,6 @@ async fn usage(db: &mut PgConnection, _now: f64) -> Result<LiveUsage, DataError>
         input_tokens: rows::token_count(&tokens, "input")?,
         output_tokens: rows::token_count(&tokens, "output")?,
         notes_count: tokens.try_get("notes")?,
-        ..Default::default()
     })
 }
 

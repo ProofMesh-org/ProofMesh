@@ -96,11 +96,11 @@ PROOFMESH_CAPABILITIES  >  PROOFMESH_RUST_ROUTES  >  PROOFMESH_RUST_TAKEOVER  > 
 | `PROOFMESH_RELEASE_FILE` | 无（自动探测同目录 `pm-host.release` / 上级 `release.json`） | `config.rs`, `config/release.rs` | 显式发布元数据文件绝对路径（上限 16 KiB，仅在显式环境变量未设时补齐 `commit`/`deployed_at`）；保留（诊断） |
 | `PROOFMESH_RUST_TIER_OVERRIDES` | 无 | `config.rs` | 全局模型分级覆盖规则；保留（运维） |
 | `PROOFMESH_RUST_MEMBER_TIER_OVERRIDES` | 无 | `config.rs`, `config/parsing.rs` | 按成员模型分级覆盖规则；保留（运维） |
-| `PROOFMESH_VERIFIER_BASELINE_POLICY` | 无 | `config.rs` | 验证基线准入策略 JSON 路径；保留（运维） |
+| `PROOFMESH_VERIFIER_BASELINE_POLICY` | 无（已退役） | `config.rs` | 已退役（#1018 / #1051，内置 Verifier 迁出）；启动告警忽略 |
 | `PROOFMESH_RUST_RECLAIM_INTERVAL_SECS` | `5` | `config.rs` | 过期租约回收周期（`1..=300` 秒）；保留（运维） |
-| `PROOFMESH_RUST_QUEUE_POLL_MS` | `1000` | `config.rs` | 队列唤醒兜底轮询周期（`50..=30000` 毫秒）；保留（运维） |
-| `PROOFMESH_RUST_WORKER_STALE_SECS` | `90` | `config.rs` | Worker 离线判定窗口（`1..=3600` 秒）；保留（运维） |
-| `PROOFMESH_RUST_JOB_LEASE_TTL_SECS` | `60` | `config.rs` | 验证作业租约 TTL（`1..=3600` 秒）；保留（运维） |
+| `PROOFMESH_RUST_QUEUE_POLL_MS` | 无（已退役） | `config.rs` | 已退役（#1018 / #1051，内置队列 LISTEN 摘除）；启动告警忽略 |
+| `PROOFMESH_RUST_WORKER_STALE_SECS` | 无（已退役） | `config.rs` | 已退役（#1018 / #1051，内置 Worker 池摘除）；启动告警忽略 |
+| `PROOFMESH_RUST_JOB_LEASE_TTL_SECS` | 无（已退役） | `config.rs` | 已退役（#1018 / #1051，内置验证作业队列摘除）；启动告警忽略 |
 | `PROOFMESH_RUST_MCP_LEASE_TTL_SECS` | `1800` | `config.rs` | MCP 节点认领租约 TTL（`60..=86400` 秒）；保留（运维） |
 | `PROOFMESH_RUST_MAX_ACTIVE_LEASES_PER_MEMBER` | 无上限 | `config.rs` | 单成员活跃租约硬上限；保留（运维） |
 | `PROOFMESH_RUST_PATROL_INTERVAL_SECS` | 无（已退役） | `config.rs` | 已退役（#1019 Cutover-4C Slice 1）；启动告警忽略 |
@@ -123,7 +123,7 @@ PROOFMESH_CAPABILITIES  >  PROOFMESH_RUST_ROUTES  >  PROOFMESH_RUST_TAKEOVER  > 
 | --- | --- | --- | --- |
 | `PROOFMESH_RUST_ROUTES` | `PROOFMESH_CAPABILITIES` | 继续支持，启动输出 `WARN` 提示迁移；被 `PROOFMESH_CAPABILITIES` 覆盖 | 完成线上环境文件迁移后的下一小版本 |
 | `PROOFMESH_RUST_TAKEOVER` | `PROOFMESH_CAPABILITIES` | 继续支持（允许空串），启动输出 `WARN` 提示迁移 | 同上 |
-| `PROOFMESH_RUST_NATIVE_VERIFICATION` | 已默认内置（用 `PROOFMESH_RUST_BACKGROUND_TASKS=0` 关后台） | 设为 `1/true` 时输出 `WARN`；设为 `0/false` 直接拒绝启动 | 完成部署清理后移除 |
+| `PROOFMESH_RUST_NATIVE_VERIFICATION` | 已退役（#1018 / #1051） | 设为非空值时启动输出 `WARN` 并忽略（避免与已退役 `verifiers` 路由冲突） | 完成部署清理后移除 |
 | `PROOFMESH_DB_SCHEMA` | `PROOFMESH_RUST_PG_SCHEMA` | 未设新键时兜底并输出 `WARN`；两键冲突直接拒绝启动 | 兼容旧迁移工具过渡期结束 |
 | `PROOFMESH_TOKEN` | `PROOFMESH_RUST_HOST_TOKEN` | 未设新键时作为 Host 令牌兜底（注意勿与 Worker 环境混用） | Python 旧脚本退役后移除 |
 | `PROOFMESH_TOKENS` | `PROOFMESH_RUST_MEMBER_TOKENS` | JSON 名册兜底（当 `PROOFMESH_RUST_MEMBER_TOKENS` 未设） | 同上 |

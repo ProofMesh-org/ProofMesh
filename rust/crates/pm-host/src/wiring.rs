@@ -12,8 +12,8 @@ use async_trait::async_trait;
 use axum::Router;
 use pm_data::{
     queue_channel_for_schema, AccountAdminRepository, AuthRepository, ClusterRepository,
-    McpProverRepository, MetricsRepository, NodeWriteRepository, PgPoolConfig, PgPoolHandle,
-    PgRepositories, PgSystemRepository, PlannerWriteRepository, RuntimeSettingsRepository,
+    McpProverRepository, NodeWriteRepository, PgPoolConfig, PgPoolHandle, PgRepositories,
+    PgSystemRepository, PlannerWriteRepository, RuntimeSettingsRepository,
     SchemaMigrationRepository,
 };
 use pm_domain::{
@@ -314,7 +314,6 @@ pub struct RegistryAccountService<R, S> {
     pats: PatTokenService<R>,
     github: GitHubAccountService<R>,
     admin: AdminControlService<R>,
-    worker_stale_secs: f64,
     static_identities: Vec<(String, Vec<String>, String)>,
     registry: Arc<ServiceRegistry<R, S>>,
     overview: AdminOverviewDeps<R>,
@@ -324,7 +323,6 @@ impl<R: Clone + AccountAdminRepository, S> RegistryAccountService<R, S> {
     pub(crate) fn new(
         repo: R,
         lease_limit: i64,
-        worker_stale_secs: f64,
         static_identities: Vec<(String, Vec<String>, String)>,
         registry: Arc<ServiceRegistry<R, S>>,
         overview: AdminOverviewDeps<R>,
@@ -334,7 +332,6 @@ impl<R: Clone + AccountAdminRepository, S> RegistryAccountService<R, S> {
             pats: PatTokenService::new(repo.clone()),
             github: GitHubAccountService::new(repo.clone()),
             admin: AdminControlService::new(repo),
-            worker_stale_secs,
             static_identities,
             registry,
             overview,
@@ -524,9 +521,7 @@ where
         body: Value,
         now: f64,
     ) -> Result<GitHubAccountRead, DomainError> {
-        self.github
-            .account_read(bearer, body, self.worker_stale_secs, now)
-            .await
+        self.github.account_read(bearer, body, now).await
     }
 
     async fn manage_github(

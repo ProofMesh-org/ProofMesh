@@ -1,5 +1,4 @@
 //! Dashboard snapshots, model catalogue and broadcast feeds.
-mod capacity;
 mod contribution;
 pub use contribution::settlement_weights;
 mod snapshot;
@@ -42,7 +41,6 @@ pub struct LiveService<R, S> {
     tiers: Arc<TierConfig>,
     secrets: Arc<[String]>,
     public_dashboard: bool,
-    pub worker_stale_seconds: f64,
     tier_summary: Value,
 }
 impl<R, S> LiveService<R, S> {
@@ -63,7 +61,6 @@ impl<R, S> LiveService<R, S> {
             tiers: Arc::new(tiers),
             secrets: secrets.into(),
             public_dashboard: config.public_dashboard,
-            worker_stale_seconds: 90.0,
         }
     }
     fn authorize(&self, auth: &AuthContext, route: ReadRoute) -> Result<(), DomainError> {
@@ -385,18 +382,8 @@ impl<R: ClusterRepository, S: SystemRepository> LiveService<R, S> {
                 .online_projection(now, online_window_seconds)
                 .await
                 .map_err(DataError::into_domain)?;
-            let stale = raw
-                .capacity
-                .host
-                .as_ref()
-                .map_or(self.worker_stale_seconds, |h| h.worker_stale_seconds);
-            let workers = raw
-                .verifiers
-                .iter()
-                .filter(|w| now - w.last_heartbeat_at <= stale)
-                .count();
             let payload = json!({"online":{
-                "total_nodes": online_members(&raw).len()+workers,
+                "total_nodes": online_members(&raw).len(),
                 "window_seconds":online_window_seconds,
             }});
             return Ok(LiveSnapshot {
@@ -509,21 +496,10 @@ impl<R: ClusterRepository, S: SystemRepository> LiveService<R, S> {
     pub async fn cluster_verifiers(
         &self,
         auth: &AuthContext,
-        now: f64,
+        _now: f64,
     ) -> Result<LiveSnapshot, DomainError> {
         self.authorize(auth, ReadRoute::Verifiers)?;
-        let raw = self
-            .repo
-            .verifier_pool_projection(now)
-            .await
-            .map_err(DataError::into_domain)?;
-        verifiers::project_verifier_pool(
-            self,
-            raw,
-            now,
-            auth.member_id.as_deref(),
-            auth.is_host_admin(),
-        )
+        verifiers::project_verifier_pool(self)
     }
 
     /// Admin overview live summary (`AdminOverview.live`, #1003).

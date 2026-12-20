@@ -5,7 +5,6 @@ mod cluster;
 mod contribution;
 mod goldbach;
 mod live_cache;
-mod metrics;
 mod nodes;
 mod planner;
 mod projects;
@@ -20,7 +19,6 @@ pub use goldbach::{
     GoldbachCandidate, GoldbachCertificateRow, GoldbachCreditRow, GoldbachEvidenceRepository,
     GoldbachModuleManifest, GoldbachReadRepository, GoldbachTaskSnapshot,
 };
-pub use metrics::MetricsRepository;
 pub use nodes::{McpProverRepository, McpReadRepository, NodeWriteRepository};
 pub use planner::{PlannerWriteRepository, RuntimeSettingsRepository};
 use pm_domain::*;

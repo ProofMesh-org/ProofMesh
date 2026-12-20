@@ -1,33 +1,18 @@
 //! Lightweight Prometheus metrics exporter after built-in Verifier retirement
 //! (migration 0026 / #985 / #1018).
 
-use pm_data::{DataError, MetricsRepository};
-use pm_domain::{render_prometheus_metrics, DomainError, HostRuntimeMetrics};
+use pm_domain::{render_prometheus_metrics, HostRuntimeMetrics};
 
-/// Service exposing `GET /metrics` from host runtime telemetry and any
-/// remaining repository-level metrics snapshots.
-#[derive(Debug, Clone)]
-pub struct MetricsExportService<R> {
-    repo: R,
-}
+/// Service exposing `GET /metrics` from in-process host runtime telemetry.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct MetricsExportService;
 
-impl<R> MetricsExportService<R> {
-    pub fn new(repo: R) -> Self {
-        Self { repo }
+impl MetricsExportService {
+    pub fn new() -> Self {
+        Self
     }
-}
 
-impl<R: MetricsRepository> MetricsExportService<R> {
-    pub async fn render_prometheus_metrics(
-        &self,
-        runtime: Option<&HostRuntimeMetrics>,
-        _now: f64,
-    ) -> Result<String, DomainError> {
-        let db = self
-            .repo
-            .metrics_snapshot()
-            .await
-            .map_err(DataError::into_domain)?;
-        Ok(render_prometheus_metrics(&db, None, runtime))
+    pub fn render_prometheus_metrics(&self, runtime: Option<&HostRuntimeMetrics>) -> String {
+        render_prometheus_metrics(runtime)
     }
 }

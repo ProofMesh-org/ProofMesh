@@ -86,7 +86,6 @@ impl LeaseReclaimer for PgRepositories {
         let report = ReclaimReport {
             acquired_lock: true,
             expired_nodes,
-            ..Default::default()
         };
 
         if report.total_reclaimed() > 0 {

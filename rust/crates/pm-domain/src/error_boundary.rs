@@ -138,11 +138,6 @@ pub fn project_client_error(err: &DomainError) -> ClientErrorProjection {
             client_message: ClientErrorKind::Internal.fallback_code().to_string(),
             redacted_for_client: true,
         },
-        DomainError::SelfcheckRetired => ClientErrorProjection {
-            kind: ClientErrorKind::Conflict,
-            client_message: err.to_string(),
-            redacted_for_client: false,
-        },
         DomainError::BadRequest(msg) => project_message(ClientErrorKind::BadRequest, msg),
         DomainError::Unauthorized(msg) => project_message(ClientErrorKind::Unauthorized, msg),
         DomainError::Forbidden(msg) => project_message(ClientErrorKind::Forbidden, msg),

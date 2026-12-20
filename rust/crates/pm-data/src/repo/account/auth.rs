@@ -21,7 +21,6 @@ pub(super) async fn github_activity(
     repo: &PgRepositories,
     member: &str,
     now: f64,
-    stale: f64,
 ) -> Result<(serde_json::Value, Vec<serde_json::Value>), DataError> {
     let mut tx = repo.pool.begin_read_only().await?;
     let mut work = json!({});
@@ -51,7 +50,6 @@ pub(super) async fn github_activity(
             .collect::<Vec<_>>();
         work[key] = json!({"total":rows.first().map_or(0,|r|r.2),"nodes":nodes});
     }
-    let _ = stale;
     // Built-in verifier worker tables were retired in migration 0026 (#985 / #1018).
     let workers = vec![];
     tx.commit().await?;

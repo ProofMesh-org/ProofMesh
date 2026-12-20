@@ -3,10 +3,6 @@
 //! Strictly free of HTTP framework (`axum`/`tower`/`http`) and SQL driver dependencies.
 //! Orchestrates domain logic solely through repository traits exposed by `pm-data`.
 
-//! Reflector, exploration, the Goldbach gateway, administrative mutations, claim,
-//! submission and replan state machines, and MCP writes remain in the Python Host
-//! via pm-host fallback until Phase 2.
-
 pub mod account;
 pub mod auth;
 pub mod dispatch;

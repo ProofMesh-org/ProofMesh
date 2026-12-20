@@ -76,20 +76,28 @@ fn traffic_defaults_to_observe_and_rejects_invalid_settings() {
 }
 
 #[test]
-fn retired_patrol_and_catalog_env_vars_are_ignored_for_rolling_upgrade() {
+fn retired_env_vars_are_ignored_for_rolling_upgrade() {
     let cfg = HostConfig::from_lookup(|key| match key {
         "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".to_owned()),
-        "PROOFMESH_CAPABILITIES" => Some("core-read,patrol".to_owned()),
+        "PROOFMESH_CAPABILITIES" => Some("core-read,patrol,verifiers".to_owned()),
         "PROOFMESH_RUST_PATROL_INTERVAL_SECS" => Some("60".to_owned()),
         "PROOFMESH_IMPORT_SIGNATURE_INDEX" => Some("/nonexistent/signatures.json".to_owned()),
         "PROOFMESH_TOOLKIT_CATALOG" => Some("/nonexistent/toolkit.json".to_owned()),
+        "PROOFMESH_VERIFIER_BASELINE_POLICY" => Some("/nonexistent/baseline.json".to_owned()),
+        "PROOFMESH_RUST_QUEUE_POLL_MS" => Some("1000".to_owned()),
+        "PROOFMESH_RUST_WORKER_STALE_SECS" => Some("90".to_owned()),
+        "PROOFMESH_RUST_JOB_LEASE_TTL_SECS" => Some("60".to_owned()),
+        "PROOFMESH_RUST_NATIVE_VERIFICATION" => Some("1".to_owned()),
         _ => None,
     })
-    .expect("retired patrol and catalog env vars must be ignored with a warning");
+    .expect(
+        "retired patrol, catalog, and built-in verifier env vars must be ignored with a warning",
+    );
     assert_eq!(
         cfg.routes,
         RouteGroup::CORE_READ.into_iter().collect::<BTreeSet<_>>()
     );
+    assert!(!cfg.background_tasks);
 }
 
 #[test]

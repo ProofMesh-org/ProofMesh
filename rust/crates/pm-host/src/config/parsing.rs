@@ -682,12 +682,8 @@ impl fmt::Debug for HostConfig {
             .field("pg_max_connections", &self.pg_max_connections)
             .field("pg_statement_timeout", &self.pg_statement_timeout)
             .field("backend", &self.backend)
-            .field("verifier_baseline_policy", &self.verifier_baseline_policy)
             .field("reclaim_interval", &self.reclaim_interval)
-            .field("queue_poll_interval", &self.queue_poll_interval)
             .field("background_tasks", &self.background_tasks)
-            .field("worker_stale_window", &self.worker_stale_window)
-            .field("job_lease_ttl", &self.job_lease_ttl)
             .field("mcp_lease_ttl", &self.mcp_lease_ttl)
             .field(
                 "max_active_leases_per_member",

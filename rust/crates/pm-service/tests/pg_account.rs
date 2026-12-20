@@ -366,10 +366,7 @@ async fn github_oauth_flow_atomic_session_and_manage() {
         Some(vec!["draft_verifier".to_string(), "prover".to_string()])
     );
 
-    let read = svc
-        .account_read(&bearer, json!({}), 60.0, 525.0)
-        .await
-        .unwrap();
+    let read = svc.account_read(&bearer, json!({}), 525.0).await.unwrap();
     assert_eq!(read.member_id.as_deref(), Some("ada-gh"));
     assert_eq!(read.tier, Some(CanonicalRole::Member));
     assert!(read.pending.is_none());
@@ -449,7 +446,7 @@ async fn first_login_auto_provisions_idempotently_and_preserves_custom_and_remov
     assert_eq!(fetch_member_roles(&pool, 47).await, Some(Vec::new()));
     assert!(matches!(
         github
-            .account_read(&removed_sess, json!({}), 60.0, 521.0)
+            .account_read(&removed_sess, json!({}), 521.0)
             .await
             .unwrap_err(),
         DomainError::Forbidden(_)

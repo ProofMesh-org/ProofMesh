@@ -30,7 +30,6 @@ impl LeaseReclaimer for StubReclaimer {
         Ok(ReclaimReport {
             acquired_lock: true,
             expired_nodes,
-            ..Default::default()
         })
     }
 }

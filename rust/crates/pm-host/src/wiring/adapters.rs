@@ -2,27 +2,22 @@ use super::*;
 
 /// Composition adapter exposing `MetricsExportService` + `HostTelemetry` across
 /// the [`MetricsService`] router boundary.
-pub struct HostMetricsService<M> {
-    metrics: Arc<MetricsExportService<M>>,
+pub struct HostMetricsService {
+    metrics: MetricsExportService,
     telemetry: Arc<HostTelemetry>,
 }
 
-impl<M> HostMetricsService<M> {
-    pub fn new(metrics: Arc<MetricsExportService<M>>, telemetry: Arc<HostTelemetry>) -> Self {
+impl HostMetricsService {
+    pub fn new(metrics: MetricsExportService, telemetry: Arc<HostTelemetry>) -> Self {
         Self { metrics, telemetry }
     }
 }
 
 #[async_trait]
-impl<M> MetricsService for HostMetricsService<M>
-where
-    M: MetricsRepository + Send + Sync + 'static,
-{
-    async fn render_metrics(&self, now: f64) -> Result<String, DomainError> {
+impl MetricsService for HostMetricsService {
+    async fn render_metrics(&self, _now: f64) -> Result<String, DomainError> {
         let runtime = self.telemetry.snapshot();
-        self.metrics
-            .render_prometheus_metrics(Some(&runtime), now)
-            .await
+        Ok(self.metrics.render_prometheus_metrics(Some(&runtime)))
     }
 }
 

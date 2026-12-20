@@ -1,144 +1,188 @@
-//! Persist the scheduler checkpoint on the caller's business transaction.
-pub mod autofill;
-pub mod catalogue;
-pub mod catalogue_cache;
-pub mod import;
-pub mod priority;
-pub mod scan;
-use crate::DataError;
-use pm_domain::goldbach_sync::{Progress, Source, Update};
-use sqlx::{Postgres, Transaction};
+//! Read-only Goldbach sync-health repository backing `GET /api/goldbach/sync-health`.
+//!
+//! Writes belong to the standalone `ProofMesh-Adapter-Goldbach` service (#1017).
+//! This module reads the persisted `goldbach_sync_health` and
+//! `goldbach_auto_import_state` snapshots from `runtime_settings` and enriches
+//! them with rolling 24-hour local `task_notes` counters without contacting any
+//! upstream service.
 
-#[derive(Debug)]
-pub struct Checkpoint {
-    source: Source,
-    progress: Progress,
-    version: i64,
+use crate::{DataError, RuntimeSettingsRepository};
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+/// `runtime_settings` key holding the health snapshot document.
+pub const HEALTH_KEY: &str = "goldbach_sync_health";
+/// `runtime_settings` key holding the optional auto-import status document.
+pub const AUTO_IMPORT_STATE_KEY: &str = "goldbach_auto_import_state";
+/// Snapshot document version; a future writer's version is rejected, not merged.
+pub const SNAPSHOT_VERSION: u8 = 1;
+/// "Today" counters use a rolling 24h window (no timezone assumption).
+pub const DAY_SECONDS: f64 = 86_400.;
+
+/// One discovered gap that is open upstream but absent locally.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DiscoveredGap {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub statement_sha256: Option<String>,
+    pub stage: String,
+    pub first_seen_at: f64,
+    pub last_seen_at: f64,
 }
-impl Checkpoint {
-    pub fn progress(&self) -> &Progress {
-        &self.progress
-    }
-    pub fn version(&self) -> i64 {
-        self.version
-    }
 
-    pub async fn load(
-        tx: &mut Transaction<'_, Postgres>,
-        source: Source,
-    ) -> Result<Self, DataError> {
-        let row: Option<(String, i64)> =
-            sqlx::query_as("SELECT value,version FROM runtime_settings WHERE name=$1")
-                .bind(source.key())
-                .fetch_optional(&mut **tx)
-                .await?;
-        let (raw, version) = row.unwrap_or_else(|| ("{}".into(), 0));
-        let value = serde_json::from_str(&raw)
-            .map_err(|_| DataError::Decode("invalid sync checkpoint".into()))?;
-        let progress = Progress::read(&value)
-            .ok_or_else(|| DataError::Decode("unknown sync checkpoint version".into()))?;
-        Ok(Self {
-            source,
-            progress,
-            version,
-        })
-    }
-    /// Consume the transaction so a conflict cannot leave business changes
-    /// committed without the matching cursor. No network I/O while locked.
-    pub async fn commit(
-        self,
-        tx: Transaction<'_, Postgres>,
-        update: Update,
-    ) -> Result<Self, DataError> {
-        let progress = self
-            .progress
-            .advance(update)
-            .ok_or_else(|| DataError::Conflict("invalid or stale sync transition".into()))?;
-        self.commit_progress(tx, progress).await
-    }
+/// Persisted health snapshot document (also the wire shape of the read route).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SyncHealthSnapshot {
+    pub schema_version: u8,
+    /// Unix seconds of the last successful scan; 0 before the first success.
+    pub scanned_at: f64,
+    /// Unix seconds of the last scan attempt (success or failure).
+    pub last_attempt_at: f64,
+    /// Upstream catalogue revision reported by the CLI, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalogue_revision: Option<String>,
+    /// Open (not proved) gaps in the last successful catalogue.
+    pub open_gaps: u64,
+    /// Catalogue gaps (any state) that exist locally.
+    pub imported_gaps: u64,
+    /// Open upstream gaps with no local task.
+    pub missing_total: u64,
+    /// Discovered gaps matching the staging allow-list.
+    pub candidates: u64,
+    /// Gap ids skipped as malformed during the last parse.
+    pub invalid_skipped: u64,
+    /// True when `missing_total` exceeds the persisted item cap.
+    pub truncated: bool,
+    pub missing_items: Vec<DiscoveredGap>,
+    /// Last failure detail; null after a successful scan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    /// Longest outstanding rate-limit deadline, 0 when clear.
+    pub retry_after: f64,
+    /// Shared cadence timestamp written by the external sync loop.
+    #[serde(default)]
+    pub next_scan_at: f64,
+}
 
-    async fn commit_progress(
-        self,
-        mut tx: Transaction<'_, Postgres>,
-        progress: Progress,
-    ) -> Result<Self, DataError> {
-        let payload = serde_json::to_string(&progress)
-            .map_err(|_| DataError::Decode("invalid sync progress".into()))?;
-        let changed = if self.version == 0 {
-            sqlx::query("INSERT INTO runtime_settings(name,value,version) VALUES($1,$2,1) ON CONFLICT(name) DO NOTHING")
-                .bind(self.source.key()).bind(payload).execute(&mut *tx).await?
-        } else {
-            sqlx::query("UPDATE runtime_settings SET value=$2, version=version+1 WHERE name=$1 AND version=$3")
-                .bind(self.source.key()).bind(payload).bind(self.version).execute(&mut *tx).await?
-        };
-        if changed.rows_affected() != 1 {
-            return Err(DataError::Conflict("sync checkpoint changed".into()));
+impl SyncHealthSnapshot {
+    /// Parse a stored document. Unknown versions and malformed shapes are
+    /// rejected so a future writer cannot be silently downgraded.
+    pub fn read(raw: &Value) -> Option<Self> {
+        if raw.get("schema_version").and_then(Value::as_u64)? != SNAPSHOT_VERSION as u64 {
+            return None;
         }
-        tx.commit().await?;
-        Ok(Self {
-            source: self.source,
-            progress,
-            version: self.version + 1,
-        })
+        serde_json::from_value(raw.clone()).ok()
+    }
+
+    pub fn to_value(&self) -> Value {
+        serde_json::to_value(self).unwrap_or_else(|_| json!({}))
+    }
+
+    /// Empty document for a Host that has never received a sync snapshot.
+    pub fn empty() -> Self {
+        Self {
+            schema_version: SNAPSHOT_VERSION,
+            scanned_at: 0.,
+            last_attempt_at: 0.,
+            catalogue_revision: None,
+            open_gaps: 0,
+            imported_gaps: 0,
+            missing_total: 0,
+            candidates: 0,
+            invalid_skipped: 0,
+            truncated: false,
+            missing_items: Vec::new(),
+            last_error: None,
+            retry_after: 0.,
+            next_scan_at: 0.,
+        }
     }
 }
 
-/// IDs and selection reasons only. Keep source data outside scheduling logs.
-#[derive(Debug, PartialEq)]
-pub struct PriorityTask {
-    pub task_id: String,
-    pub leased_nodes: i64,
-    pub leased_explorations: i64,
-    pub focused: bool,
-    pub grace_paused: bool,
-    pub research_enabled: bool,
-    pub priority: i32,
+async fn load_snapshot_doc(
+    repo: &impl RuntimeSettingsRepository,
+) -> Result<SyncHealthSnapshot, DataError> {
+    let Some(row) = repo.read_runtime_setting(HEALTH_KEY).await? else {
+        return Ok(SyncHealthSnapshot::empty());
+    };
+    let value: Value = serde_json::from_str(&row.value_json)
+        .map_err(|_| DataError::Decode("invalid sync health document".into()))?;
+    SyncHealthSnapshot::read(&value)
+        .ok_or_else(|| DataError::Decode("unknown sync health version".into()))
 }
 
-pub async fn priority_tasks(
-    tx: &mut Transaction<'_, Postgres>,
-    now: f64,
-    limit: u16,
-) -> Result<Vec<PriorityTask>, DataError> {
-    use sqlx::Row;
-    if !now.is_finite() || now < 0. {
-        return Err(DataError::Query("invalid sync time".into()));
-    }
-    let sql = format!(
-        "{ELIGIBLE}
-    ORDER BY (leased_nodes+leased_explorations) DESC,focused DESC,priority DESC,task_id LIMIT $2"
-    );
-    let rows = sqlx::query(&sql)
-        .bind(now)
-        .bind(i64::from(limit.clamp(1, 256)))
-        .fetch_all(&mut **tx)
+/// Read-side repository boundary for `GET /api/goldbach/sync-health`. The
+/// snapshot is written by the standalone Goldbach adapter; this method only
+/// reads it and adds rolling-window local counters. It never contacts upstream.
+#[async_trait]
+pub trait GoldbachSyncHealthRepository: Send + Sync {
+    async fn goldbach_sync_health(&self, now: f64) -> Result<Value, DataError>;
+}
+
+#[async_trait]
+impl GoldbachSyncHealthRepository for crate::repo::PgRepositories {
+    async fn goldbach_sync_health(&self, now: f64) -> Result<Value, DataError> {
+        if !now.is_finite() || now < 0. {
+            return Err(DataError::Query("invalid health time".into()));
+        }
+        let snapshot = load_snapshot_doc(self).await?;
+        let mut tx = self.pool.begin_read_only().await?;
+        let (created, paused): (i64, i64) = sqlx::query_as(
+            "SELECT
+               (SELECT count(*) FROM task_notes WHERE kind='goldbach_created' AND created_at>$1),
+               (SELECT count(*) FROM task_notes WHERE kind='goldbach_grace_period' AND created_at>$1)",
+        )
+        .bind(now - DAY_SECONDS)
+        .fetch_one(&mut *tx)
         .await?;
-    rows.into_iter()
-        .map(|row| {
-            Ok(PriorityTask {
-                task_id: row.try_get("task_id")?,
-                leased_nodes: row.try_get("leased_nodes")?,
-                leased_explorations: row.try_get("leased_explorations")?,
-                focused: row.try_get("focused")?,
-                grace_paused: row.try_get("grace_paused")?,
-                research_enabled: row.try_get("research_enabled")?,
-                priority: row.try_get("priority")?,
-            })
+        let auto_state: Option<String> =
+            sqlx::query_scalar("SELECT value FROM runtime_settings WHERE name=$1")
+                .bind(AUTO_IMPORT_STATE_KEY)
+                .fetch_optional(&mut *tx)
+                .await?;
+        tx.commit().await?;
+        let mut payload = snapshot.to_value();
+        payload["created_last_24h"] = json!(created);
+        payload["paused_last_24h"] = json!(paused);
+        payload["scanned_age_seconds"] = json!((if snapshot.scanned_at > 0. {
+            now - snapshot.scanned_at
+        } else {
+            -1.
         })
-        .collect()
+        .max(-1.));
+        // Explicit sync-lag minutes and catalogue coverage. Unknown values stay
+        // null rather than zero so a stopped adapter is never reported as 0 lag.
+        payload["sync_lag_minutes"] = if snapshot.scanned_at > 0. {
+            json!(((now - snapshot.scanned_at).max(0.)) / 60.)
+        } else {
+            Value::Null
+        };
+        payload["coverage_ratio"] = if snapshot.open_gaps > 0 {
+            json!(snapshot.imported_gaps as f64 / snapshot.open_gaps as f64)
+        } else {
+            Value::Null
+        };
+        payload["auto_import"] = auto_state
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .unwrap_or(Value::Null);
+        Ok(payload)
+    }
 }
 
-const ELIGIBLE: &str = "SELECT * FROM (
-        SELECT t.task_id,t.status,t.priority,COALESCE(s.enabled,0)<>0 AS research_enabled,
-          (SELECT count(*) FROM nodes n WHERE n.task_id=t.task_id AND n.status='LEASED'
-            AND (n.lease_expires_at IS NULL OR n.lease_expires_at>$1)) AS leased_nodes,
-          (SELECT count(*) FROM explorations w WHERE w.task_id=t.task_id AND w.status='LEASED'
-            AND (w.expires_at IS NULL OR w.expires_at>$1)) AS leased_explorations,
-          EXISTS(SELECT FROM task_notes f WHERE f.task_id=t.task_id AND f.author_role='host'
-            AND f.kind='goldbach_focus_selected') AS focused,
-          EXISTS(SELECT FROM task_notes g WHERE g.task_id=t.task_id AND g.author_role='host'
-            AND g.kind='goldbach_grace_period') AS grace_paused
-        FROM tasks t LEFT JOIN exploration_settings s ON s.task_id=t.task_id
-        WHERE t.task_id LIKE 'L-%' AND t.status IN ('ACTIVE','GOLDBACH_STANDBY','MERGED','PREFLIGHT_PASSED')
-    ) q WHERE leased_nodes>0 OR leased_explorations>0 OR focused OR grace_paused
-        OR (priority>=50 AND status IN ('ACTIVE','GOLDBACH_STANDBY'))";
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_roundtrip_rejects_unknown_version() {
+        let snapshot = SyncHealthSnapshot::empty();
+        let value = snapshot.to_value();
+        let mut legacy = value.clone();
+        legacy.as_object_mut().unwrap().remove("next_scan_at");
+        assert_eq!(SyncHealthSnapshot::read(&legacy), Some(snapshot.clone()));
+        assert_eq!(SyncHealthSnapshot::read(&value), Some(snapshot));
+        assert!(SyncHealthSnapshot::read(&json!({"schema_version": 2})).is_none());
+        assert!(SyncHealthSnapshot::read(&json!({})).is_none());
+    }
+}

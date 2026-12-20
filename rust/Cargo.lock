@@ -228,15 +228,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "217698eaf96b4a3f0bc4f3662aaa55bdf913cd54d7204591faa790070c6d0853"
 
 [[package]]
-name = "crc32fast"
-version = "1.5.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fd9ae8fcb3ea71b0b26338b4ffb13006bb175de8fd07921089a906ce7e5e6945"
-dependencies = [
- "cfg-if",
-]
-
-[[package]]
 name = "crossbeam-queue"
 version = "0.3.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -938,18 +929,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "nix"
-version = "0.31.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2bc81ce8148d3b4f3274da811f11cdd824ae661ee4ef732cdb229825cf5be7f7"
-dependencies = [
- "bitflags",
- "cfg-if",
- "cfg_aliases",
- "libc",
-]
-
-[[package]]
 name = "nu-ansi-term"
 version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1123,7 +1102,6 @@ version = "3.3.0"
 dependencies = [
  "serde",
  "serde_json",
- "sha1",
  "sha2",
  "thiserror",
 ]
@@ -1155,8 +1133,6 @@ version = "3.3.0"
 dependencies = [
  "async-trait",
  "axum",
- "form_urlencoded",
- "futures-util",
  "http-body-util",
  "pm-domain",
  "pm-service",
@@ -1185,12 +1161,10 @@ dependencies = [
  "base64 0.22.1",
  "getrandom 0.2.17",
  "hex",
- "hmac",
  "pm-data",
  "pm-domain",
  "regex-automata",
  "reqwest",
- "serde",
  "serde_json",
  "sha2",
  "sqlx",
@@ -1217,7 +1191,6 @@ dependencies = [
  "tokio",
  "toml",
  "wait-timeout",
- "zip",
 ]
 
 [[package]]
@@ -2267,12 +2240,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
-name = "typed-path"
-version = "0.12.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "54ec2755506471f54baf5e4bb5499d8e510cc1caf271270e778a736bd2d7336c"
-
-[[package]]
 name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2772,19 +2739,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
-]
-
-[[package]]
-name = "zip"
-version = "9.0.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e04976da629d3b04204ba8105b396a193af8ad2583b2c79bfb3ab8af580a11e"
-dependencies = [
- "crc32fast",
- "indexmap",
- "memchr",
- "nix",
- "typed-path",
 ]
 
 [[package]]

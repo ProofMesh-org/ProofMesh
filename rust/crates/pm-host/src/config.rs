@@ -32,9 +32,6 @@ pub(crate) const DEFAULT_PUBLIC_LIVE_CACHE_SECS: u64 = 2;
 pub(crate) const DEFAULT_L1_SANDBOX: &str = "remote";
 pub(crate) const DEFAULT_BACKEND: &str = "lean";
 pub(crate) const DEFAULT_RECLAIM_INTERVAL_SECS: u64 = 5;
-pub(crate) const DEFAULT_QUEUE_POLL_MS: u64 = 1000;
-pub(crate) const DEFAULT_WORKER_STALE_SECS: u64 = 90;
-pub(crate) const DEFAULT_JOB_LEASE_TTL_SECS: u64 = 60;
 pub(crate) const DEFAULT_MCP_LEASE_TTL_SECS: u64 = 1800;
 
 /// A static member credential declared on the command line/environment.
@@ -101,12 +98,8 @@ pub struct HostConfig {
     pub pg_max_connections: u32,
     pub pg_statement_timeout: Option<Duration>,
     pub backend: String,
-    pub verifier_baseline_policy: Option<String>,
     pub reclaim_interval: Duration,
-    pub queue_poll_interval: Duration,
     pub background_tasks: bool,
-    pub worker_stale_window: Duration,
-    pub job_lease_ttl: Duration,
     pub mcp_lease_ttl: Duration,
     pub max_active_leases_per_member: Option<i64>,
     pub planner_can_create_tasks: bool,
@@ -404,6 +397,11 @@ impl HostConfig {
             "PROOFMESH_RUST_PATROL_INTERVAL_SECS",
             "PROOFMESH_IMPORT_SIGNATURE_INDEX",
             "PROOFMESH_TOOLKIT_CATALOG",
+            "PROOFMESH_VERIFIER_BASELINE_POLICY",
+            "PROOFMESH_RUST_QUEUE_POLL_MS",
+            "PROOFMESH_RUST_WORKER_STALE_SECS",
+            "PROOFMESH_RUST_JOB_LEASE_TTL_SECS",
+            "PROOFMESH_RUST_NATIVE_VERIFICATION",
         ] {
             if lookup(retired_var).is_some_and(|raw| !raw.trim().is_empty()) {
                 tracing::warn!(
@@ -412,48 +410,6 @@ impl HostConfig {
                 );
             }
         }
-        let queue_poll_ms = match lookup("PROOFMESH_RUST_QUEUE_POLL_MS") {
-            Some(raw) => {
-                let value = raw.trim().parse::<u64>().map_err(|error| {
-                    format!("invalid PROOFMESH_RUST_QUEUE_POLL_MS {raw:?}: {error}")
-                })?;
-                if !(50..=30_000).contains(&value) {
-                    return Err(format!(
-                        "PROOFMESH_RUST_QUEUE_POLL_MS {raw:?} must be between 50 and 30000"
-                    ));
-                }
-                value
-            }
-            None => DEFAULT_QUEUE_POLL_MS,
-        };
-        let worker_stale_secs = match lookup("PROOFMESH_RUST_WORKER_STALE_SECS") {
-            Some(raw) => {
-                let value = raw.trim().parse::<u64>().map_err(|error| {
-                    format!("invalid PROOFMESH_RUST_WORKER_STALE_SECS {raw:?}: {error}")
-                })?;
-                if !(1..=3600).contains(&value) {
-                    return Err(format!(
-                        "PROOFMESH_RUST_WORKER_STALE_SECS {raw:?} must be between 1 and 3600"
-                    ));
-                }
-                value
-            }
-            None => DEFAULT_WORKER_STALE_SECS,
-        };
-        let job_lease_ttl_secs = match lookup("PROOFMESH_RUST_JOB_LEASE_TTL_SECS") {
-            Some(raw) => {
-                let value = raw.trim().parse::<u64>().map_err(|error| {
-                    format!("invalid PROOFMESH_RUST_JOB_LEASE_TTL_SECS {raw:?}: {error}")
-                })?;
-                if !(1..=3600).contains(&value) {
-                    return Err(format!(
-                        "PROOFMESH_RUST_JOB_LEASE_TTL_SECS {raw:?} must be between 1 and 3600"
-                    ));
-                }
-                value
-            }
-            None => DEFAULT_JOB_LEASE_TTL_SECS,
-        };
         let mcp_lease_ttl_secs = match lookup("PROOFMESH_RUST_MCP_LEASE_TTL_SECS") {
             Some(raw) => {
                 let value = raw.trim().parse::<u64>().map_err(|error| {
@@ -519,42 +475,6 @@ impl HostConfig {
                 }
             },
         };
-        if let Some(value) = lookup("PROOFMESH_RUST_NATIVE_VERIFICATION")
-            .map(|value| value.trim().to_lowercase())
-            .filter(|value| !value.is_empty())
-        {
-            match value.as_str() {
-                "1" | "true" | "yes" | "on" => {
-                    tracing::warn!(
-                        "PROOFMESH_RUST_NATIVE_VERIFICATION is deprecated and always enabled \
-                         when PostgreSQL and background tasks are active; remove it from the \
-                         Host environment (see docs/HOST_CONFIG_REFERENCE.md)"
-                    );
-                    if !background_tasks || database_url.is_none() {
-                        return Err(
-                            "PROOFMESH_RUST_NATIVE_VERIFICATION requires PostgreSQL and \
-                             background tasks"
-                                .into(),
-                        );
-                    }
-                }
-                "0" | "false" | "no" | "off" => {
-                    return Err(
-                        "PROOFMESH_RUST_NATIVE_VERIFICATION cannot be disabled: native \
-                         verification is always enabled when PostgreSQL and background tasks are \
-                         enabled (Python fallback has been removed; set \
-                         PROOFMESH_RUST_BACKGROUND_TASKS=0 to disable background tasks instead)"
-                            .into(),
-                    );
-                }
-                _ => {
-                    return Err(format!(
-                        "invalid PROOFMESH_RUST_NATIVE_VERIFICATION {value:?}; \
-                         expected 1/0, true/false, yes/no or on/off"
-                    ));
-                }
-            }
-        }
         // A database deployment can authenticate member tokens and GitHub
         // sessions enrolled in PostgreSQL, so static credentials are optional
         // there. `PROOFMESH_RUST_ALLOW_UNWIRED=1` without a database has no
@@ -616,13 +536,8 @@ impl HostConfig {
             pg_max_connections,
             pg_statement_timeout,
             backend,
-            verifier_baseline_policy: lookup("PROOFMESH_VERIFIER_BASELINE_POLICY")
-                .filter(|path| !path.trim().is_empty()),
             reclaim_interval: Duration::from_secs(reclaim_interval_secs),
-            queue_poll_interval: Duration::from_millis(queue_poll_ms),
             background_tasks,
-            worker_stale_window: Duration::from_secs(worker_stale_secs),
-            job_lease_ttl: Duration::from_secs(job_lease_ttl_secs),
             mcp_lease_ttl: Duration::from_secs(mcp_lease_ttl_secs),
             max_active_leases_per_member,
             planner_can_create_tasks,
