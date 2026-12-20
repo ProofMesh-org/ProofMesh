@@ -7,7 +7,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_PG_IDENT_LEN: usize = 63;
-const MAX_PREFIX_LEN: usize = 30;
+/// `queue_channel_for_schema` prepends `"pmq_"` (4 bytes) and silently falls back to the
+/// global channel when `schema.len() + 4 > MAX_PG_IDENT_LEN`.
+const MAX_SCHEMA_LEN: usize = MAX_PG_IDENT_LEN - 4;
+/// `prefix` + `'_'` + 32-char UUID hex must fit inside `MAX_SCHEMA_LEN` (59 bytes).
+const MAX_PREFIX_LEN: usize = 26;
 static NEXT_SCHEMA_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn validate_prefix(prefix: &str) {
@@ -37,8 +41,8 @@ pub fn unique_name(prefix: &str) -> String {
         .as_nanos() as u64;
     let schema = format!("{prefix}_{pid:x}_{seq:x}_{nanos:016x}");
     assert!(
-        schema.len() <= MAX_PG_IDENT_LEN,
-        "generated PostgreSQL schema name exceeds {MAX_PG_IDENT_LEN}-byte limit: {schema} ({} bytes)",
+        schema.len() <= MAX_SCHEMA_LEN,
+        "generated PostgreSQL schema name exceeds {MAX_SCHEMA_LEN}-byte limit: {schema} ({} bytes)",
         schema.len()
     );
     schema
@@ -55,8 +59,8 @@ pub async fn create(admin: &PgPoolHandle, prefix: &str) -> String {
         .unwrap();
     let schema = format!("{prefix}_{suffix}");
     assert!(
-        schema.len() <= MAX_PG_IDENT_LEN,
-        "generated PostgreSQL schema name exceeds {MAX_PG_IDENT_LEN}-byte limit: {schema} ({} bytes)",
+        schema.len() <= MAX_SCHEMA_LEN,
+        "generated PostgreSQL schema name exceeds {MAX_SCHEMA_LEN}-byte limit: {schema} ({} bytes)",
         schema.len()
     );
     // Each caller will DROP its schema, so an existing name must fail here.

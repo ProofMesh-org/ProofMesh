@@ -126,6 +126,7 @@ async fn postgres_report_contract() {
         .await
         .unwrap();
     let schema = test_schema::create(&admin, "pm_report").await;
+    admin.close().await;
     let pool = PgPoolHandle::connect(&PgPoolConfig {
         max_connections: 8,
         acquire_timeout: Duration::from_secs(5),
@@ -402,6 +403,7 @@ async fn postgres_report_reversed_reverses_ledger_and_allows_correction() {
         .await
         .unwrap();
     let schema = test_schema::create(&admin, "pm_report_rev").await;
+    admin.close().await;
     let pool = PgPoolHandle::connect(&PgPoolConfig {
         max_connections: 8,
         acquire_timeout: Duration::from_secs(5),
@@ -645,6 +647,7 @@ async fn postgres_report_reversal_does_not_touch_manual_batch_with_same_subject(
         .await
         .unwrap();
     let schema = test_schema::create(&admin, "pm_report_subject").await;
+    admin.close().await;
     let pool = PgPoolHandle::connect(&PgPoolConfig {
         max_connections: 8,
         acquire_timeout: Duration::from_secs(5),
@@ -758,6 +761,7 @@ async fn postgres_report_applies_frozen_uid_mapping_after_roster_drift() {
         .await
         .unwrap();
     let schema = test_schema::create(&admin, "pm_report_frozen_uid").await;
+    admin.close().await;
     let pool = PgPoolHandle::connect(&PgPoolConfig {
         max_connections: 8,
         acquire_timeout: Duration::from_secs(5),
@@ -897,6 +901,7 @@ async fn postgres_report_reverses_legacy_posted_batch_after_member_unbind() {
         .await
         .unwrap();
     let schema = test_schema::create(&admin, "pm_report_legacy").await;
+    admin.close().await;
     let pool = PgPoolHandle::connect(&PgPoolConfig {
         max_connections: 8,
         acquire_timeout: Duration::from_secs(5),
@@ -992,6 +997,7 @@ async fn postgres_report_rejects_colon_in_batch_desk() {
         .await
         .unwrap();
     let schema = test_schema::create(&admin, "pm_report_colon").await;
+    admin.close().await;
     let pool = PgPoolHandle::connect(&PgPoolConfig {
         max_connections: 8,
         acquire_timeout: Duration::from_secs(5),

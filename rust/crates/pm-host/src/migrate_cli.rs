@@ -271,29 +271,16 @@ mod tests {
 
     #[tokio::test]
     async fn migration_entrypoint_repairs_legacy_schema_before_startup() {
-        use std::time::{SystemTime, UNIX_EPOCH};
-
         let Ok(dsn) = std::env::var("PROOFMESH_DATABASE_URL") else {
             eprintln!(
                 "Skipping pm-host migration-entrypoint contract (PROOFMESH_DATABASE_URL unset)"
             );
             return;
         };
-        let schema = format!(
-            "pm_host_migrate_{}_{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        );
         let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
             .await
             .unwrap();
-        sqlx::query(&format!("CREATE SCHEMA \"{schema}\""))
-            .execute(admin.pool())
-            .await
-            .unwrap();
+        let schema = crate::tests::create_test_schema(&admin, "pm_host_migrate").await;
         admin.close().await;
 
         let config = MigrationConfig::from_lookup(|key| match key {

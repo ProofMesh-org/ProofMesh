@@ -10,3 +10,7 @@ pub mod proofmesh_report;
 
 #[cfg(unix)]
 pub mod gateway_dispatch;
+
+#[cfg(test)]
+#[path = "../tests/common/test_schema.rs"]
+pub(crate) mod test_schema;

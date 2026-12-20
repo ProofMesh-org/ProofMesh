@@ -5,7 +5,11 @@
 use pm_data::PgPoolHandle;
 
 const MAX_PG_IDENT_LEN: usize = 63;
-const MAX_PREFIX_LEN: usize = 30;
+/// `queue_channel_for_schema` prepends `"pmq_"` (4 bytes) and silently falls back to the
+/// global channel when `schema.len() + 4 > MAX_PG_IDENT_LEN`.
+const MAX_SCHEMA_LEN: usize = MAX_PG_IDENT_LEN - 4;
+/// `prefix` + `'_'` + 32-char UUID hex must fit inside `MAX_SCHEMA_LEN` (59 bytes).
+const MAX_PREFIX_LEN: usize = 26;
 
 /// Create a freshly isolated PostgreSQL schema using 128-bit `gen_random_uuid()`.
 ///
@@ -27,8 +31,8 @@ pub async fn create(admin: &PgPoolHandle, prefix: &str) -> String {
         .unwrap();
     let schema = format!("{prefix}_{suffix}");
     assert!(
-        schema.len() <= MAX_PG_IDENT_LEN,
-        "generated PostgreSQL schema name exceeds {MAX_PG_IDENT_LEN}-byte limit: {schema} ({} bytes)",
+        schema.len() <= MAX_SCHEMA_LEN,
+        "generated PostgreSQL schema name exceeds {MAX_SCHEMA_LEN}-byte limit: {schema} ({} bytes)",
         schema.len()
     );
     sqlx::query(&format!("CREATE SCHEMA {schema}"))

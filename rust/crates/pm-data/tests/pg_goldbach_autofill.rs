@@ -66,6 +66,7 @@ async fn auto_import_is_filtered_capped_and_idempotent() {
         .execute(admin.pool())
         .await
         .unwrap();
+    admin.close().await;
     result.unwrap();
 }
 
@@ -165,13 +166,10 @@ async fn auto_import_skips_proved_gaps() {
         );
         return;
     };
-    let schema = format!("pm_autofill_proved_{}", std::process::id());
     let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
         .await
         .unwrap();
-    pm_data::ensure_migration_schema(&admin, &schema)
-        .await
-        .unwrap();
+    let schema = test_schema::create(&admin, "pm_autofill_proved").await;
     let pool = PgPoolHandle::connect(&PgPoolConfig::new(&dsn).with_schema(&schema))
         .await
         .unwrap();
@@ -200,10 +198,12 @@ async fn auto_import_skips_proved_gaps() {
             .await
             .unwrap();
     assert_eq!(tasks, 1);
+    pool.close().await;
     sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
         .execute(admin.pool())
         .await
         .unwrap();
+    admin.close().await;
 }
 
 /// coverage_ratio with a locally imported open gap and a proved open gap must
@@ -217,13 +217,10 @@ async fn coverage_ratio_stays_bounded_with_proved_local_gaps() {
         );
         return;
     };
-    let schema = format!("pm_autofill_cov_{}", std::process::id());
     let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
         .await
         .unwrap();
-    pm_data::ensure_migration_schema(&admin, &schema)
-        .await
-        .unwrap();
+    let schema = test_schema::create(&admin, "pm_autofill_cov").await;
     let pool = PgPoolHandle::connect(&PgPoolConfig::new(&dsn).with_schema(&schema))
         .await
         .unwrap();
@@ -260,8 +257,10 @@ async fn coverage_ratio_stays_bounded_with_proved_local_gaps() {
         "coverage_ratio {ratio} out of [0, 1]"
     );
     assert!((ratio - 0.5).abs() < 1e-9);
+    pool.close().await;
     sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
         .execute(admin.pool())
         .await
         .unwrap();
+    admin.close().await;
 }

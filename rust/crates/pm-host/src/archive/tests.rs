@@ -361,14 +361,10 @@ async fn pg_event_outbox_recovery() {
         );
         return;
     };
-    let schema = format!("pm_events_{}_{}", std::process::id(), now_ms().unwrap());
     let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
         .await
         .unwrap();
-    sqlx::query(&format!("CREATE SCHEMA {schema}"))
-        .execute(admin.pool())
-        .await
-        .unwrap();
+    let schema = crate::test_schema::create(&admin, "pm_events").await;
     let pool = PgPoolHandle::connect(&PgPoolConfig::new(&dsn).with_schema(&schema))
         .await
         .unwrap();
@@ -390,6 +386,7 @@ async fn pg_event_outbox_recovery() {
         .execute(admin.pool())
         .await
         .unwrap();
+    admin.close().await;
     result.unwrap();
 }
 
