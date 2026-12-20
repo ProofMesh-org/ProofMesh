@@ -131,40 +131,65 @@ Rust 接管 `POST /api/tasks/<task>/policy` 时，任一探索字段（`explorat
 
 ## 3. MCP 工具登记
 
-角色裁剪见 `rust/crates/pm-service/src/mcp/catalog.rs`（`PROVER_TOOLS` / `PLANNER_TOOLS` /
-`RESEARCH_TOOLS` 等常量）。协议方法（非角色工具）：`initialize` `ping` `tools/list` `tools/call`。
+角色裁剪与正交目录见 `rust/crates/pm-service/src/mcp/catalog.rs`（`CANONICAL_PROVER_TOOLS` /
+`CANONICAL_PLANNER_TOOLS` 及一周期兼容别名表 `PROVER_TOOLS` / `PLANNER_TOOLS` / `ADMIN_TOOLS`）。
+协议方法（非角色工具）：`initialize` `ping` `tools/list` `tools/call`。
 `verifier` / `trusted_verifier` / `draft_verifier` 角色不可访问 MCP（JSON-RPC -32003）。
 
-- **PROVER_TOOLS（27）**：get_decomposition_guide, list_global_notices, acknowledge_global_notice,
+### 3.1 规范正交工具（`tools/list` 共 15 个，#876 / #975）
+
+Prover / Researcher / Instance 可见 **13** 个，Planner / Admin 可见全部 **15** 个。共享工具在
+`tools/list` 中按角色裁剪枚举并在 `tools/call` 中强制与原分拆工具等价的严格 RBAC（越权一律返回
+JSON-RPC `-32003`，绝不放宽权限）。
+
+- **Prover 核心（8，Prover+）**：
+  - `claim_node`：传 `node_id` 认领指定节点；省略 `node_id` 自动认领下一可派发节点（原 `claim_next_node`）。
+  - `manage_lease`：`action` 为 `renew` / `status` / `list`（对应 `renew_lease` / `get_lease_status` / `list_active_leases`）。
+  - `submit_proof`：`mode` 为 `final`（默认，兼容旧调用）或 `draft`（原 `verify_draft`；`draft` 禁止传 token 计数）。
+  - `get_verification_job`：轮询异步验证作业状态与结果。
+  - `decompose_node`：`mode` 为 `skeleton` / `refinement`（对应 `submit_skeleton` / `submit_refinement`，仍受 `native_decomposition` 门控）。
+  - `save_checkpoint`：保存纯文本或结构化断点并可选释放租约。
+  - `report_failure`：上报结构化负缓存失败证据并默认释放租约。
+  - `search_knowledge`：`scope` 为 `signatures` / `imports` / `toolkit` / `lemmas`（对应 `get_allowed_import_signatures` / `search_task_imports` / `search_toolkit_catalog` / `search_verified_lemmas`）。
+- **共享读写与协作（5，Prover+，按视图/动作强制 RBAC）**：
+  - `list_work`：`view` 为 `open_nodes`（Prover+，原 `list_open_nodes`）、`tasks`（仅 Planner+，原 `list_tasks`）、`dispatch_queue`（仅 Planner+，原 `get_dispatch_queue`，支持 `required_tags` 全匹配筛选）。
+  - `inspect_task`：`view` 为 `failures`（Prover+，原 `list_failure_history`）、`summary` / `overview` / `merged`（仅 Planner+，对应 `get_task_summary` / `get_task_overview` / `get_merged_proof`）。
+  - `task_notes`：`action` 为 `list` / `post`（对应 `list_notes` / `post_note`；`kind="planner_broadcast"` 仍需 Planner+）。
+  - `notices`：`action` 为 `list` / `ack`（对应 `list_global_notices` / `acknowledge_global_notice`）。
+  - `replan_node`：`action` 为 `propose` / `list`（Prover+，对应 `propose_replan` / `list_replan_proposals`）或 `execute`（仅 Planner+；省略 `action` 默认按 `execute` 分发以兼容旧 Planner 调用，Prover/Instance 省略 `action` 或传 `execute` 一律返回 `-32003`）。
+- **Planner 控制（2，仅 Planner / Admin）**：
+  - `manage_task`：`action` 为 `create` / `update_policy`（对应 `create_task` / `update_task_policy`）。
+  - `update_node`：`action` 为 `guidance` / `routing` / `dispatch` / `force_release`（对应 `set_node_guidance` / `set_node_routing` / `set_node_dispatch` / `force_release_node`）。
+
+### 3.2 一周期旧工具名兼容别名（仅 `tools/call`）
+
+为保证现有 Prover/Planner 客户端、`ProofMesh-client`、`scripts/e2e_participant.py` 与
+`check-summary-compat` 零破坏过渡，`tools/call` 仍保留原 47 个原生工具名的兼容路由并执行同等
+RBAC（调用纯旧别名时记录 `tracing::debug!` 提示，但不改变 JSON-RPC 响应格式）；它们不再出现在
+`tools/list` 中。已退役工具（如 `list_exploration`、`reflect_route`、`run_red_team_audit`）继续
+返回 JSON-RPC `-32602`。
+
+- **旧 PROVER_TOOLS 别名（27）**：get_decomposition_guide, list_global_notices, acknowledge_global_notice,
   report_presence, propose_replan, list_replan_proposals, get_model_tiers, post_note, list_notes,
   get_allowed_import_signatures, search_task_imports, search_toolkit_catalog,
   search_verified_lemmas, list_failure_history, list_open_nodes,
   list_active_leases, claim_next_node, claim_node, verify_draft, submit_proof, get_verification_job,
   submit_skeleton, submit_refinement, save_checkpoint, report_failure, renew_lease, get_lease_status
-- **PLANNER_TOOLS（21）**：run_red_team_audit, get_metacognition_report, reflect_route,
-  review_replan_proposal, set_node_dispatch, resolve_failure_aggregate, set_node_routing,
-  get_cluster_verifiers, get_dispatch_queue, update_task_policy, get_task_summary, list_tasks,
-  get_task_overview, create_task, review_count_counterexample, replan_node, force_release_node,
-  set_node_guidance, get_merged_proof, get_leaderboard, get_task_credits
-- **RESEARCH_TOOLS（10）**：list_exploration, claim_next_exploration, claim_exploration,
-  read_exploration_context, guide_exploration_node, renew_exploration, publish_exploration,
-  check_exploration, submit_exploration_candidate, apply_exploration_candidate
-- **RESEARCH_PLANNER（5）**：resume_exploration, close_exploration, delegate_exploration,
-  review_exploration_candidate, resolve_exploration
-- **SCOPED_TOOLS（8）** = RESEARCH_TOOLS − {claim_exploration, claim_next_exploration}
-- **ADMIN_TOOLS（2）**：publish_global_notice, revoke_global_notice
+- **旧 PLANNER_TOOLS 别名（18）**：review_replan_proposal, set_node_dispatch, resolve_failure_aggregate,
+  set_node_routing, get_cluster_verifiers, get_dispatch_queue, update_task_policy, get_task_summary,
+  list_tasks, get_task_overview, create_task, review_count_counterexample, replan_node,
+  force_release_node, set_node_guidance, get_merged_proof, get_leaderboard, get_task_credits
+- **旧 ADMIN_TOOLS 别名（2）**：publish_global_notice, revoke_global_notice
 
-启用原生验证执行器时，`submit_skeleton` 和 `submit_refinement` 会向受信 Worker 提交 L1 胶水证明。入队事务提交后，监听队列的进程会收到 `verification_queued:<job_id>` 通知。Host 在等待期间释放数据库锁，只有静态检查、Lean 编译与公理检查通过，且父节点版本和租约仍有效时才写入拆解。
+启用原生验证执行器时，`decompose_node`（及旧别名 `submit_skeleton` / `submit_refinement`）会向受信 Worker 提交 L1 胶水证明。入队事务提交后，监听队列的进程会收到 `verification_queued:<job_id>` 通知。Host 在等待期间释放数据库锁，只有静态检查、Lean 编译与公理检查通过，且父节点版本和租约仍有效时才写入拆解。
 
-为便于断线恢复，首次提交就应同时传入 `lease_epoch` 与 `submission_id`，并保存完整请求。`submit_skeleton` 必须提供这两个字段。若 20 秒后作业仍在排队或执行，Host 返回 `glue verification pending` 和内部作业编号。客户端应等待片刻，用原身份、原租约轮次、原提交 ID 和相同参数再次调用原工具。这个调用可能完成拆解。内部编号仅供诊断，不能传给公开证明作业查询接口。
+为便于断线恢复，首次提交就应同时传入 `lease_epoch` 与 `submission_id`，并保存完整请求。`decompose_node(mode="skeleton")`（`submit_skeleton`）必须提供这两个字段。若 20 秒后作业仍在排队或执行，Host 返回 `glue verification pending` 和内部作业编号。客户端应等待片刻，用原身份、原租约轮次、原提交 ID 和相同参数再次调用原工具。这个调用可能完成拆解。内部编号仅供诊断，不能传给公开证明作业查询接口。
 
-同一提交复用已有执行及尝试次数，只有从未被领取就已过期的作业可以重新入队。成功回执可在租约释放后重放，并返回原子节点标识。同一提交 ID 搭配不同内容会返回冲突。若租约已失效且没有成功回执，请先查阅 `get_lease_status`。
+同一提交复用已有执行及尝试次数，只有从未被领取就已过期的作业可以重新入队。成功回执可在租约释放后重放，并返回原子节点标识。同一提交 ID 搭配不同内容会返回冲突。若租约已失效且没有成功回执，请先查阅 `manage_lease(action="status")`（或旧别名 `get_lease_status`）。
 
-实际可见工具由 `tools/list` 返回，受角色、任务创建策略和探索范围约束。受限研究会话还可读取 `get_decomposition_guide`，仅移交会话只列出 `list_exploration` 和 `publish_exploration`。
+实际可见工具由 `tools/list` 返回，受角色约束（Prover/Researcher/Instance 为 13 个，Planner/Admin 为 15 个）。`tools/list` 为每个工具返回非空的 `description` 和对象类型的 `inputSchema`，且 15 个正交工具均有明确参数声明。必填键必须在同层 `properties` 中声明，所有数组（包括嵌套数组）都要用 `items` 指明元素类型。
 
-`tools/list` 为每个工具返回非空的 `description` 和对象类型的 `inputSchema`。仅 `get_decomposition_guide`、`get_leaderboard`、`get_cluster_verifiers` 没有参数。必填键必须在同层 `properties` 中声明，所有数组（包括嵌套数组）都要用 `items` 指明元素类型。`propose_replan.child_specs` 与 `submit_exploration_candidate.child_specs` 共用子节点结构，`keep_children` 和 `shared_child_ids` 均填写字符串节点 ID。
-
-工具契约由 `rust/crates/pm-service/src/mcp/tool_schema.rs` 及其 `research` 子模块维护。兼容服务决定可见的探索工具，Rust 保留其有效声明并补齐缺失或无效的元数据。每个属性使用单一类型。跨字段约束见工具说明。服务端仍校验参数组合和 UTF-8 字节上限。修改工具时同步运行 `cargo test --manifest-path rust/Cargo.toml -p pm-service --test mcp_schema_contract`。
+工具契约由 `rust/crates/pm-service/src/mcp/tool_schema.rs` 维护，正交分发路由由 `rust/crates/pm-service/src/mcp/orthogonal.rs` 维护。每个属性使用单一类型。跨字段约束见工具说明。服务端仍校验参数组合和 UTF-8 字节上限。修改工具时同步运行 `cargo test --manifest-path rust/Cargo.toml -p pm-service --test mcp_schema_contract`。
 
 ## 4. 计数语义
 

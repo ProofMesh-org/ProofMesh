@@ -147,7 +147,13 @@ pub async fn mcp_handler(State(state): State<AppState>, request: Request) -> Res
         .and_then(Value::as_str)
         .map(str::to_string);
 
-    let query = Query::mcp(&rpc_method, tool_name.as_deref());
+    let tool_view = message
+        .get("params")
+        .and_then(|p| p.get("arguments"))
+        .and_then(|a| a.get("view"))
+        .and_then(Value::as_str);
+
+    let query = Query::mcp(&rpc_method, tool_name.as_deref(), tool_view);
     let response = match mcp.dispatch_mcp(&session, &message, now).await {
         McpOutcome::NotificationAccepted => {
             if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {

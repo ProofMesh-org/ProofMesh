@@ -1,15 +1,40 @@
-//! MCP tool catalog and role-based visibility pruning
-//! aligned with `docs/INTERFACE_CONTRACT.md` §3.
+//! MCP tool catalog, canonical orthogonal discovery set (#876 / #975),
+//! and role-based RBAC helpers aligned with `docs/INTERFACE_CONTRACT.md` §3.
 
 /// Supported MCP protocol versions (newest first).
 pub const MCP_PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26"];
 
-pub const DECOMPOSITION_GUIDANCE: &str = "Before decomposing, call get_decomposition_guide. \
-    Check task failure history and search_toolkit_catalog for relevant references. \
+pub const DECOMPOSITION_GUIDANCE: &str = "Before decomposing, inspect task failure history \
+    (inspect_task view='failures') and search references (search_knowledge scope='toolkit'). \
     Treat papers as leads, never Lean axioms. Establish the mathematical route, test boundaries \
     and counterexamples, require strict Lean checks, and record difficulty and routing.";
 
-/// 27 Prover MCP tools (`docs/INTERFACE_CONTRACT.md` §3).
+/// 13 canonical orthogonal MCP tools visible to Prover / Researcher / Instance
+/// (and inherited by Planner / Admin). Shared tools (`list_work`, `inspect_task`,
+/// `replan_node`) narrow their advertised schema and strictly enforce per-view /
+/// per-action RBAC in `dispatch`.
+pub const CANONICAL_PROVER_TOOLS: &[&str] = &[
+    "claim_node",
+    "manage_lease",
+    "submit_proof",
+    "get_verification_job",
+    "decompose_node",
+    "save_checkpoint",
+    "report_failure",
+    "search_knowledge",
+    "list_work",
+    "inspect_task",
+    "task_notes",
+    "notices",
+    "replan_node",
+];
+
+/// 2 canonical orthogonal MCP tools visible exclusively to Planner and Admin.
+/// Combined with `CANONICAL_PROVER_TOOLS`, Planner/Admin see 15 orthogonal tools.
+pub const CANONICAL_PLANNER_TOOLS: &[&str] = &["manage_task", "update_node"];
+
+/// 27 legacy Prover MCP tools kept callable as 1-release aliases in `tools/call`
+/// (`docs/INTERFACE_CONTRACT.md` §3).
 pub const PROVER_TOOLS: &[&str] = &[
     "get_decomposition_guide",
     "list_global_notices",
@@ -40,7 +65,8 @@ pub const PROVER_TOOLS: &[&str] = &[
     "get_lease_status",
 ];
 
-/// 18 Planner MCP tools (`docs/INTERFACE_CONTRACT.md` §3).
+/// 18 legacy Planner MCP tools kept callable as 1-release aliases in `tools/call`
+/// (`docs/INTERFACE_CONTRACT.md` §3).
 pub const PLANNER_TOOLS: &[&str] = &[
     "review_replan_proposal",
     "set_node_dispatch",
@@ -62,7 +88,8 @@ pub const PLANNER_TOOLS: &[&str] = &[
     "get_task_credits",
 ];
 
-/// 2 Admin MCP tools (`docs/INTERFACE_CONTRACT.md` §3).
+/// 2 legacy Admin MCP tools kept callable as 1-release aliases in `tools/call`
+/// (`docs/INTERFACE_CONTRACT.md` §3).
 pub const ADMIN_TOOLS: &[&str] = &["publish_global_notice", "revoke_global_notice"];
 
 pub const FAILURE_CLASSES: &[&str] = &[
@@ -83,8 +110,26 @@ pub const NOTE_KINDS: &[&str] = &[
     "planner_broadcast",
 ];
 
+pub fn is_canonical_tool(name: &str) -> bool {
+    CANONICAL_PROVER_TOOLS.contains(&name) || CANONICAL_PLANNER_TOOLS.contains(&name)
+}
+
+pub fn is_canonical_planner_tool(name: &str) -> bool {
+    CANONICAL_PLANNER_TOOLS.contains(&name)
+}
+
+pub fn is_legacy_alias(name: &str) -> bool {
+    !is_canonical_tool(name)
+        && (PROVER_TOOLS.contains(&name)
+            || PLANNER_TOOLS.contains(&name)
+            || ADMIN_TOOLS.contains(&name))
+}
+
 pub fn is_known_tool(name: &str) -> bool {
-    PROVER_TOOLS.contains(&name) || PLANNER_TOOLS.contains(&name) || ADMIN_TOOLS.contains(&name)
+    is_canonical_tool(name)
+        || PROVER_TOOLS.contains(&name)
+        || PLANNER_TOOLS.contains(&name)
+        || ADMIN_TOOLS.contains(&name)
 }
 
 pub fn is_prover_tool(name: &str) -> bool {
@@ -92,31 +137,37 @@ pub fn is_prover_tool(name: &str) -> bool {
 }
 
 pub fn is_planner_tool(name: &str) -> bool {
-    PLANNER_TOOLS.contains(&name)
+    PLANNER_TOOLS.contains(&name) || CANONICAL_PLANNER_TOOLS.contains(&name)
 }
 
 pub fn is_admin_tool(name: &str) -> bool {
     ADMIN_TOOLS.contains(&name)
 }
 
-/// Compute visible MCP tool names for a caller role.
+/// Check whether `role` is allowed to invoke a resolved underlying native tool
+/// (or a non-shared canonical tool name).
+pub fn can_call_tool(role: &str, name: &str) -> bool {
+    if matches!(role, "verifier" | "trusted_verifier" | "draft_verifier") {
+        return false;
+    }
+    if ADMIN_TOOLS.contains(&name) {
+        return role == "admin";
+    }
+    if PLANNER_TOOLS.contains(&name) || CANONICAL_PLANNER_TOOLS.contains(&name) {
+        return matches!(role, "planner" | "admin");
+    }
+    PROVER_TOOLS.contains(&name) || CANONICAL_PROVER_TOOLS.contains(&name)
+}
+
+/// Compute visible canonical orthogonal MCP tool names for `tools/list`.
 pub fn tools_for_role(
     role: &str,
-    allow_agent_approve_replan: bool,
-    can_create_tasks: bool,
+    _allow_agent_approve_replan: bool,
+    _can_create_tasks: bool,
 ) -> Vec<&'static str> {
-    let mut names: Vec<&'static str> = PROVER_TOOLS.to_vec();
-    if role == "admin" {
-        names.extend_from_slice(ADMIN_TOOLS);
-    }
+    let mut names: Vec<&'static str> = CANONICAL_PROVER_TOOLS.to_vec();
     if matches!(role, "planner" | "admin") {
-        names.extend_from_slice(PLANNER_TOOLS);
-    }
-    if !can_create_tasks && !matches!(role, "planner" | "admin") {
-        names.retain(|n| *n != "create_task");
-    }
-    if !allow_agent_approve_replan && !matches!(role, "planner" | "admin") {
-        names.retain(|n| *n != "review_replan_proposal");
+        names.extend_from_slice(CANONICAL_PLANNER_TOOLS);
     }
     names
 }

@@ -4,7 +4,10 @@ use pm_data::mock::{MockNodeWriteRepo, MockProofNode, MockProofTask, MockWorkerJ
 use pm_service::{
     auth::AuthContext,
     mcp::{
-        catalog::{is_known_tool, tools_for_role, ADMIN_TOOLS, PLANNER_TOOLS, PROVER_TOOLS},
+        catalog::{
+            can_call_tool, is_known_tool, tools_for_role, ADMIN_TOOLS, CANONICAL_PLANNER_TOOLS,
+            CANONICAL_PROVER_TOOLS, PLANNER_TOOLS, PROVER_TOOLS,
+        },
         skeleton::{check_scoped_fragment, validate_module_names, visible_lean_source},
         submission_payload_digest, validate_token_usage, McpConfig, McpOutcome, McpService,
         McpSession,
@@ -41,31 +44,50 @@ fn tool_json(reply: &Value) -> Value {
 
 #[test]
 fn tool_catalog_counts_and_role_pruning_match_interface_contract() {
+    assert_eq!(CANONICAL_PROVER_TOOLS.len(), 13);
+    assert_eq!(CANONICAL_PLANNER_TOOLS.len(), 2);
     assert_eq!(PROVER_TOOLS.len(), 27);
     assert_eq!(PLANNER_TOOLS.len(), 18);
     assert_eq!(ADMIN_TOOLS.len(), 2);
 
     let prover = tools_for_role("prover", false, true);
-    assert_eq!(prover.len(), 27);
-    assert!(prover.contains(&"search_verified_lemmas"));
+    assert_eq!(prover.len(), 13);
+    assert!(prover.contains(&"search_knowledge"));
+    assert!(prover.contains(&"replan_node"));
+    assert!(!prover.contains(&"manage_task"));
+    assert!(!prover.contains(&"update_node"));
     assert!(!prover.contains(&"create_task"));
     assert!(!prover.contains(&"publish_global_notice"));
 
-    // Planner always has full mathematical & proposal adjudication tools regardless of flags.
+    // Planner always sees all 15 canonical orthogonal tools regardless of legacy flags.
     let planner = tools_for_role("planner", false, true);
-    assert_eq!(planner.len(), 27 + 18);
-    assert!(planner.contains(&"review_replan_proposal"));
-    assert!(planner.contains(&"create_task"));
+    assert_eq!(planner.len(), 15);
+    assert!(planner.contains(&"manage_task"));
+    assert!(planner.contains(&"update_node"));
 
-    // Planner keeps create_task and review_replan_proposal even when legacy flags are false.
     let planner_all = tools_for_role("planner", true, false);
-    assert!(planner_all.contains(&"create_task"));
-    assert!(planner_all.contains(&"review_replan_proposal"));
+    assert_eq!(planner_all.len(), 15);
+    assert!(planner_all.contains(&"manage_task"));
+    assert!(planner_all.contains(&"update_node"));
 
-    // Admin sees prover + planner + admin tools.
+    // Admin sees the same 15 canonical orthogonal tools (legacy admin tools remain callable).
     let admin = tools_for_role("admin", true, true);
-    assert_eq!(admin.len(), 27 + 18 + 2);
-    assert!(admin.contains(&"publish_global_notice"));
+    assert_eq!(admin.len(), 15);
+    assert!(!admin.contains(&"publish_global_notice"));
+
+    // Strict RBAC helper parity across canonical and legacy targets.
+    assert!(can_call_tool("prover", "claim_next_node"));
+    assert!(can_call_tool("prover", "propose_replan"));
+    assert!(!can_call_tool("prover", "replan_node"));
+    assert!(!can_call_tool("prover", "manage_task"));
+    assert!(!can_call_tool("prover", "create_task"));
+    assert!(!can_call_tool("prover", "publish_global_notice"));
+    assert!(can_call_tool("planner", "replan_node"));
+    assert!(can_call_tool("planner", "create_task"));
+    assert!(!can_call_tool("planner", "publish_global_notice"));
+    assert!(can_call_tool("admin", "publish_global_notice"));
+    assert!(!can_call_tool("trusted_verifier", "claim_node"));
+
     for retired in [
         "check_route_barriers",
         "search_success_cases",

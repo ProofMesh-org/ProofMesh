@@ -257,7 +257,8 @@ async fn check(mut config: HostConfig, fixture: PgPoolConfig) {
     assert!(pair["refresh_token"].as_str().unwrap().starts_with("pmr_"));
     let catalog = tools(&c, &second, &pair, 200).await;
     let entries = catalog["result"]["tools"].as_array().unwrap();
-    assert!(entries.iter().any(|t| t["name"] == "claim_next_node"));
+    assert!(entries.iter().any(|t| t["name"] == "claim_node"));
+    assert!(!entries.iter().any(|t| t["name"] == "manage_task"));
     assert!(!entries.iter().any(|t| t["name"] == "create_task"));
     sqlx::query(r#"UPDATE github_members SET roles='["trusted_verifier"]'"#)
         .execute(pool.pool())

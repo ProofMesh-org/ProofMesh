@@ -53,8 +53,8 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         instructions.push(DECOMPOSITION_GUIDANCE.to_string());
         if session.is_instance() || session.auth.member_id.is_some() {
             instructions.push(
-                "At MCP session start and whenever the actual model changes, call \
-                 report_presence with the actual model_id and harness."
+                "Pass actual model_id and harness on claim_node (or call legacy \
+                 report_presence at session start and whenever the model changes)."
                     .to_string(),
             );
         }
@@ -70,7 +70,11 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
     }
 
     fn handle_tools_list(&self, session: &McpSession, rpc_id: Value) -> McpOutcome {
-        let role = session.discovery_role();
+        let role = if session.is_instance() {
+            "prover"
+        } else {
+            session.discovery_role()
+        };
         let names = tools_for_role(
             role,
             session.allow_agent_approve_replan,
@@ -102,25 +106,59 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             return rpc_error(rpc_id, -32602, "Unknown tool or invalid arguments");
         }
 
-        // Strict RBAC boundaries.
-        if session.is_instance() && !is_prover_tool(tool_name) {
+        let primary_role = session.auth.primary_role.as_deref().unwrap_or("");
+
+        // Stage 1: enforce RBAC on strictly Planner-only canonical tools before
+        // inspecting action arguments so non-planners cannot probe them.
+        if is_canonical_planner_tool(tool_name) {
+            if session.is_instance() {
+                return rpc_error(
+                    rpc_id,
+                    -32003,
+                    "instance credential restricted to Prover tools",
+                );
+            }
+            if !matches!(primary_role, "planner" | "admin") {
+                return rpc_error(rpc_id, -32003, "planner role required");
+            }
+        }
+
+        if is_legacy_alias(tool_name) {
+            tracing::debug!(
+                target: "proofmesh.mcp",
+                legacy_tool = tool_name,
+                "deprecated legacy MCP tool alias invoked"
+            );
+        }
+
+        // Stage 2: resolve canonical orthogonal tools to underlying native handlers.
+        let resolved = match orthogonal::resolve(tool_name, &args) {
+            Ok(resolved) => resolved,
+            Err(err) => return tool_error(rpc_id, err.to_string()),
+        };
+        let target = resolved.target;
+
+        // Stage 3: strict RBAC boundaries on the resolved underlying native tool.
+        if session.is_instance() && !is_prover_tool(target) {
             return rpc_error(
                 rpc_id,
                 -32003,
                 "instance credential restricted to Prover tools",
             );
         }
-        let primary_role = session.auth.primary_role.as_deref().unwrap_or("");
-        if is_admin_tool(tool_name) && primary_role != "admin" {
+        if is_admin_tool(target) && primary_role != "admin" {
             return rpc_error(rpc_id, -32003, "admin role required");
         }
-        if is_planner_tool(tool_name) && !matches!(primary_role, "planner" | "admin") {
+        if is_planner_tool(target) && !matches!(primary_role, "planner" | "admin") {
             return rpc_error(rpc_id, -32003, "planner role required");
         }
-        if tool_name == "create_task" && !session.can_create_tasks() {
+        if !can_call_tool(primary_role, target) {
+            return rpc_error(rpc_id, -32003, "role not permitted to call tool");
+        }
+        if target == "create_task" && !session.can_create_tasks() {
             return rpc_error(rpc_id, -32003, "planner task creation disabled by host");
         }
-        if tool_name == "review_replan_proposal"
+        if target == "review_replan_proposal"
             && !session.allow_agent_approve_replan
             && !matches!(primary_role, "planner" | "admin")
         {
@@ -132,7 +170,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         }
 
         match self
-            .execute_native_tool(session, tool_name, &args, now)
+            .execute_native_tool(session, target, &resolved.args, now)
             .await
         {
             Ok(payload) => tool_ok(rpc_id, &payload),

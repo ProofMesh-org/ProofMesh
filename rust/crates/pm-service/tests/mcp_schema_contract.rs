@@ -1,5 +1,6 @@
-//! Test the public tools/list result, including role pruning and deployment
-//! policy. A single bad nested declaration can reject the entire client request.
+//! Test the public tools/list result for the 15 canonical orthogonal MCP tools,
+//! including role pruning, role-scoped enums, and strict JSON Schema compliance.
+//! A single bad nested declaration can reject the entire client request.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -8,7 +9,8 @@ use pm_service::{
     auth::{AuthContext, VERIFIER_ROLES},
     mcp::{
         catalog::{
-            tools_for_role, ADMIN_TOOLS, FAILURE_CLASSES, NOTE_KINDS, PLANNER_TOOLS, PROVER_TOOLS,
+            tools_for_role, CANONICAL_PLANNER_TOOLS, CANONICAL_PROVER_TOOLS, FAILURE_CLASSES,
+            NOTE_KINDS,
         },
         McpConfig, McpOutcome, McpService, McpSession,
     },
@@ -86,14 +88,9 @@ impl Audit {
         let schema = &tool["inputSchema"];
         assert_eq!(schema["type"], "object", "{name}");
         assert!(schema["required"].is_array(), "{name}: required");
-        let zero_args = matches!(
-            name,
-            "get_decomposition_guide" | "get_leaderboard" | "get_cluster_verifiers"
-        );
-        assert_eq!(
-            schema["properties"].as_object().unwrap().is_empty(),
-            zero_args,
-            "{name}: unexpected argument contract"
+        assert!(
+            !schema["properties"].as_object().unwrap().is_empty(),
+            "{name}: orthogonal tool must declare arguments"
         );
         self.node(name, schema);
     }
@@ -195,14 +192,14 @@ impl Audit {
 }
 
 #[tokio::test]
-async fn mcp_schema_audits_every_role_and_the_complete_catalog() {
+async fn mcp_schema_audits_every_role_and_the_complete_orthogonal_catalog() {
     let svc = service();
-    let catalog: BTreeSet<_> = [PROVER_TOOLS, PLANNER_TOOLS, ADMIN_TOOLS]
+    let catalog: BTreeSet<_> = [CANONICAL_PROVER_TOOLS, CANONICAL_PLANNER_TOOLS]
         .into_iter()
         .flatten()
         .copied()
         .collect();
-    assert_eq!(catalog.len(), 47);
+    assert_eq!(catalog.len(), 15);
     let mut seen = BTreeSet::new();
     for role in [
         "prover",
@@ -236,9 +233,54 @@ async fn mcp_schema_audits_every_role_and_the_complete_catalog() {
             audit.tool(name, tool);
             seen.insert(name.clone());
         }
-        if role == "admin" {
-            assert_eq!(names, catalog);
-            println!("Full MCP catalog: {audit:?}");
+        if matches!(role, "prover" | "researcher" | "instance") {
+            assert_eq!(names.len(), 13, "{role}");
+            assert_eq!(
+                tools["list_work"]["inputSchema"]["properties"]["view"]["enum"],
+                json!(["open_nodes"])
+            );
+            assert_eq!(
+                tools["inspect_task"]["inputSchema"]["properties"]["view"]["enum"],
+                json!(["failures"])
+            );
+            assert_eq!(
+                tools["replan_node"]["inputSchema"]["properties"]["action"]["enum"],
+                json!(["propose", "list"])
+            );
+            assert_eq!(
+                tools["replan_node"]["inputSchema"]["required"],
+                json!(["action"])
+            );
+        } else {
+            assert_eq!(names, catalog, "{role}");
+            assert_eq!(
+                tools["list_work"]["inputSchema"]["properties"]["view"]["enum"],
+                json!(["open_nodes", "tasks", "dispatch_queue"])
+            );
+            assert_eq!(
+                tools["inspect_task"]["inputSchema"]["properties"]["view"]["enum"],
+                json!(["summary", "overview", "merged", "failures"])
+            );
+            assert_eq!(
+                tools["replan_node"]["inputSchema"]["properties"]["action"]["enum"],
+                json!(["propose", "list", "execute"])
+            );
+            assert_eq!(tools["replan_node"]["inputSchema"]["required"], json!([]));
+            if role == "admin" {
+                println!("Full orthogonal MCP catalog: {audit:?}");
+            }
+        }
+        for absent in [
+            "claim_next_node",
+            "verify_draft",
+            "get_task_summary",
+            "set_node_dispatch",
+            "publish_global_notice",
+            "list_exploration",
+            "reflect_route",
+            "run_red_team_audit",
+        ] {
+            assert!(!names.contains(absent), "{role} should not list {absent}");
         }
     }
     assert_eq!(
@@ -256,45 +298,44 @@ async fn mcp_schema_audits_every_role_and_the_complete_catalog() {
 }
 
 #[tokio::test]
-async fn mcp_issue_748_replan_arrays_match_child_specs_and_overview_ids() {
-    let tools = listed(&service(), &session("admin")).await;
-    let props = &tools["propose_replan"]["inputSchema"]["properties"];
-    for field in ["child_specs", "keep_children", "shared_child_ids"] {
-        assert_eq!(props[field]["type"], "array", "{field}");
-        assert!(props[field]["items"].is_object(), "{field}");
-    }
-    for field in ["keep_children", "shared_child_ids"] {
-        assert_eq!(props[field]["items"]["type"], "string");
-    }
-    let child = &props["child_specs"]["items"];
-    assert_eq!(child["type"], "object");
-    assert_eq!(child["required"], json!(["node_id", "statement"]));
-    for name in ["propose_replan", "replan_node"] {
-        let child = &tools[name]["inputSchema"]["properties"]["child_specs"]["items"];
-        assert_eq!(child["required"], json!(["node_id", "statement"]), "{name}");
+async fn mcp_issue_748_replan_and_decompose_arrays_match_child_specs() {
+    for role in ["prover", "admin"] {
+        let tools = listed(&service(), &session(role)).await;
+        let props = &tools["replan_node"]["inputSchema"]["properties"];
+        for field in ["child_specs", "keep_children", "shared_child_ids"] {
+            assert_eq!(props[field]["type"], "array", "{role}.{field}");
+            assert!(props[field]["items"].is_object(), "{role}.{field}");
+        }
+        for field in ["keep_children", "shared_child_ids"] {
+            assert_eq!(props[field]["items"]["type"], "string", "{role}.{field}");
+        }
+        let child = &props["child_specs"]["items"];
+        assert_eq!(child["type"], "object", "{role}");
+        assert_eq!(child["required"], json!(["node_id", "statement"]), "{role}");
         for array in ["imports", "depends_on"] {
             assert_eq!(
                 child["properties"][array]["items"]["type"], "string",
-                "{name}.{array}"
+                "{role}.{array}"
             );
         }
         assert_eq!(
             child["properties"]["hypothesis_changes"]["items"]["properties"]["kind"]["type"],
             "string",
-            "{name}"
+            "{role}"
         );
-    }
-    let refinement_child =
-        &tools["submit_refinement"]["inputSchema"]["properties"]["child_specs"]["items"];
-    assert_eq!(
-        refinement_child["required"],
-        json!(["node_id", "statement"])
-    );
-    for array in ["imports", "depends_on", "hypothesis_changes"] {
+        let decompose_child =
+            &tools["decompose_node"]["inputSchema"]["properties"]["child_specs"]["items"];
         assert_eq!(
-            refinement_child["properties"][array]["items"]["type"], "string",
-            "submit_refinement.{array}"
+            decompose_child["required"],
+            json!(["node_id", "statement"]),
+            "{role}"
         );
+        for array in ["imports", "depends_on", "hypothesis_changes"] {
+            assert_eq!(
+                decompose_child["properties"][array]["items"]["type"], "string",
+                "{role}.decompose_node.{array}"
+            );
+        }
     }
 }
 
@@ -313,20 +354,23 @@ async fn mcp_client_39_required_strings_match_native_call_errors() {
     let svc = McpService::new(repo, McpConfig::default());
     let caller = session("prover");
     let tools = listed(&svc, &caller).await;
-    for (name, keys) in [
-        ("report_presence", &["model_id", "harness"][..]),
-        ("post_note", &["task_id", "content"][..]),
-        ("list_notes", &["task_id"][..]),
+    assert_eq!(
+        tools["task_notes"]["inputSchema"]["properties"]["kind"]["enum"],
+        json!(NOTE_KINDS)
+    );
+    assert_eq!(
+        tools["task_notes"]["inputSchema"]["properties"]["limit"]["maximum"],
+        200
+    );
+    for (action, keys) in [
+        ("list", &["task_id"][..]),
+        ("post", &["task_id", "content"][..]),
     ] {
-        let schema = &tools[name]["inputSchema"];
-        assert_eq!(schema["required"], json!(keys), "{name}");
-        let mut args = json!({});
+        let mut args = json!({"action": action});
         for key in keys {
-            assert_eq!(schema["properties"][key]["type"], "string");
-            assert_eq!(schema["properties"][key]["minLength"], 1);
-            let params = json!({"name":name,"arguments":args});
+            let params = json!({"name":"task_notes","arguments":args});
             let result = reply(&svc, &caller, "tools/call", params).await;
-            assert_eq!(result["result"]["isError"], true, "{name}.{key}");
+            assert_eq!(result["result"]["isError"], true, "{action}.{key}");
             let text = result["result"]["content"][0]["text"].as_str().unwrap();
             assert!(
                 text.contains(&format!("{key} must be a non-empty string")),
@@ -334,18 +378,10 @@ async fn mcp_client_39_required_strings_match_native_call_errors() {
             );
             args[key] = json!("test");
         }
-        let params = json!({"name":name,"arguments":args});
+        let params = json!({"name":"task_notes","arguments":args});
         let ok = reply(&svc, &caller, "tools/call", params).await;
-        assert_eq!(ok["result"]["isError"], false, "{name}: {ok}");
+        assert_eq!(ok["result"]["isError"], false, "{action}: {ok}");
     }
-    assert_eq!(
-        tools["post_note"]["inputSchema"]["properties"]["kind"]["enum"],
-        json!(NOTE_KINDS)
-    );
-    assert_eq!(
-        tools["list_notes"]["inputSchema"]["properties"]["limit"]["maximum"],
-        200
-    );
 }
 
 #[tokio::test]
@@ -357,37 +393,40 @@ async fn mcp_submission_contracts_follow_routing_and_lease_identity() {
         tools["report_failure"]["inputSchema"]["properties"]["failure_class"]["enum"],
         json!(FAILURE_CLASSES)
     );
+    assert_eq!(tools["claim_node"]["inputSchema"]["required"], json!([]));
     assert_eq!(
-        tools["claim_node"]["inputSchema"]["required"],
-        json!(["node_id"])
-    );
-    assert_eq!(
-        tools["verify_draft"]["inputSchema"]["required"],
+        tools["submit_proof"]["inputSchema"]["required"],
         json!(["node_id", "proof_body"])
     );
-    for key in ["tokens_used", "input_tokens", "output_tokens"] {
-        assert!(tools["verify_draft"]["inputSchema"]["properties"]
-            .get(key)
-            .is_none());
-        assert_eq!(
-            tools["submit_proof"]["inputSchema"]["properties"][key]["maximum"],
-            1_i64 << 62
-        );
-    }
-    let skeleton = &tools["submit_skeleton"]["inputSchema"];
     assert_eq!(
-        skeleton["required"],
-        json!(["node_id", "skeleton_proof", "lease_epoch", "submission_id"])
+        tools["submit_proof"]["inputSchema"]["properties"]["mode"]["enum"],
+        json!(["final", "draft"])
     );
     assert_eq!(
-        skeleton["properties"]["hole_dependencies"]["additionalProperties"]["items"]["type"],
+        tools["submit_proof"]["inputSchema"]["properties"]["mode"]["default"],
+        "final"
+    );
+    for name in [
+        "save_checkpoint",
+        "report_failure",
+        "submit_proof",
+        "decompose_node",
+    ] {
+        for key in ["tokens_used", "input_tokens", "output_tokens"] {
+            assert_eq!(
+                tools[name]["inputSchema"]["properties"][key]["maximum"],
+                1_i64 << 62,
+                "{name}.{key}"
+            );
+        }
+    }
+    let decompose = &tools["decompose_node"]["inputSchema"];
+    assert_eq!(decompose["required"], json!(["mode", "node_id"]));
+    assert_eq!(
+        decompose["properties"]["hole_dependencies"]["additionalProperties"]["items"]["type"],
         "string"
     );
-    let mut audit = Audit::default();
-    for (name, tool) in &tools {
-        audit.tool(name, tool);
-    }
-    let child = &tools["submit_refinement"]["inputSchema"]["properties"]["child_specs"]["items"];
+    let child = &decompose["properties"]["child_specs"]["items"];
     assert_eq!(
         child["properties"]["min_tier"]["enum"],
         json!(pm_domain::MODEL_TIERS)
@@ -396,117 +435,95 @@ async fn mcp_submission_contracts_follow_routing_and_lease_identity() {
         child["properties"]["hypothesis_changes"]["items"]["type"],
         "string"
     );
+
     let host = listed(&svc, &McpSession::default()).await;
     assert_eq!(
         host["claim_node"]["inputSchema"]["required"],
-        json!(["node_id", "agent_id"])
+        json!(["agent_id"])
     );
     assert_eq!(
-        host["submit_skeleton"]["inputSchema"]["required"],
-        json!([
-            "node_id",
-            "skeleton_proof",
-            "lease_epoch",
-            "submission_id",
-            "agent_id"
-        ])
+        host["submit_proof"]["inputSchema"]["required"],
+        json!(["node_id", "proof_body", "agent_id"])
     );
     assert_eq!(
-        host["list_active_leases"]["inputSchema"]["required"],
-        json!(["member_id"])
+        host["decompose_node"]["inputSchema"]["required"],
+        json!(["mode", "node_id", "agent_id"])
+    );
+    assert_eq!(
+        host["manage_lease"]["inputSchema"]["required"],
+        json!(["action"])
     );
 }
 
 #[tokio::test]
-async fn mcp_planner_bounds_notice_cursors_and_dispatch_wire_types_match_handlers() {
+async fn mcp_planner_bounds_notice_cursors_and_dispatch_tag_filters_match_handlers() {
     let tools = listed(&service(), &session("admin")).await;
     let schema = |name: &str| &tools[name]["inputSchema"];
-    let notices = &schema("list_global_notices")["properties"];
+
+    let notices = &schema("notices")["properties"];
+    assert_eq!(notices["action"]["enum"], json!(["list", "ack"]));
     assert_eq!(notices["after_id"]["minimum"], 0);
     assert_eq!(notices["unread"]["type"], "boolean");
-    for name in ["acknowledge_global_notice", "revoke_global_notice"] {
-        assert_eq!(schema(name)["required"], json!(["notice_id"]));
-    }
-    let queue = &schema("get_dispatch_queue")["properties"];
-    assert_eq!(queue["required_tags"]["type"], "array");
-    assert_eq!(queue["required_tags"]["items"]["type"], "string");
-    assert_eq!(queue["required_tags"]["items"]["minLength"], 1);
-    assert_eq!(queue["limit"]["type"], "string");
-    assert_eq!(queue["ready_only"]["type"], "string");
-    assert_eq!(queue["ready_only"]["enum"], json!(["true", "false"]));
-    let dispatch = schema("set_node_dispatch");
-    assert_eq!(dispatch["required"], json!(["node_ids", "paused"]));
+    assert_eq!(notices["notice_id"]["minimum"], 1);
+
+    // #932: list_work preserves dispatch_queue tag filtering fields.
+    let work = &schema("list_work")["properties"];
     assert_eq!(
-        dispatch["properties"]["category"]["enum"],
+        work["view"]["enum"],
+        json!(["open_nodes", "tasks", "dispatch_queue"])
+    );
+    assert_eq!(work["required_tags"]["type"], "array");
+    assert_eq!(work["required_tags"]["items"]["type"], "string");
+    assert_eq!(work["required_tags"]["items"]["minLength"], 1);
+    assert_eq!(work["limit"]["type"], "integer");
+    assert_eq!(work["limit"]["minimum"], 1);
+    assert_eq!(work["ready_only"]["type"], "boolean");
+
+    let node_ctl = &schema("update_node")["properties"];
+    assert_eq!(
+        node_ctl["action"]["enum"],
+        json!(["guidance", "routing", "dispatch", "force_release"])
+    );
+    assert_eq!(
+        node_ctl["category"]["enum"],
         json!(pm_domain::DISPATCH_PAUSE_CATEGORIES)
     );
-    let ids = &dispatch["properties"]["node_ids"];
-    assert_eq!(ids["minItems"], 1);
-    assert_eq!(ids["maxItems"], 50);
-    let routing = &schema("set_node_routing")["properties"];
+    assert_eq!(node_ctl["node_ids"]["minItems"], 1);
+    assert_eq!(node_ctl["node_ids"]["maxItems"], 50);
     for tier in ["min_tier", "preferred_tier"] {
-        assert_eq!(routing[tier]["enum"], json!(["S", "A", "B", "C", ""]));
+        assert_eq!(node_ctl[tier]["enum"], json!(["S", "A", "B", "C", ""]));
     }
     assert_eq!(
-        routing["difficulty"]["enum"],
+        node_ctl["difficulty"]["enum"],
         json!(pm_domain::NODE_DIFFICULTIES)
     );
-    for name in ["create_task", "update_task_policy"] {
-        let props = &schema(name)["properties"];
-        assert_eq!(props["priority"]["minimum"], 1);
-        assert_eq!(props["priority"]["maximum"], 100);
-        assert_eq!(props["co_planners"]["maxItems"], 32);
-    }
+
+    let task_ctl = &schema("manage_task")["properties"];
+    assert_eq!(task_ctl["action"]["enum"], json!(["create", "update_policy"]));
+    assert_eq!(task_ctl["priority"]["minimum"], 1);
+    assert_eq!(task_ctl["priority"]["maximum"], 100);
+    assert_eq!(task_ctl["co_planners"]["maxItems"], 32);
 }
 
-// A structurally valid schema can still omit a mandatory parameter (#39).
-// Pin the expected signature of each tool for a named member.
+// Pin the exact required arguments of every canonical orthogonal tool.
 // No catch-all default: additions must be checked against their actual handler.
 #[tokio::test]
-async fn mcp_required_arguments_cover_the_full_default_catalog() {
+async fn mcp_required_arguments_cover_all_15_canonical_tools() {
     let tools = listed(&service(), &session("admin")).await;
+    assert_eq!(tools.len(), 15);
     for (name, tool) in tools {
         let required: &[&str] = match name.as_str() {
-            "get_decomposition_guide"
-            | "get_leaderboard"
-            | "get_cluster_verifiers"
-            | "claim_next_node"
-            | "list_active_leases"
-            | "list_tasks"
-            | "list_global_notices"
-            | "get_model_tiers"
-            | "get_dispatch_queue" => &[],
-            "report_presence" => &["model_id", "harness"],
-            "post_note" => &["task_id", "content"],
-            "list_notes"
-            | "list_failure_history"
-            | "list_open_nodes"
-            | "list_replan_proposals"
-            | "get_allowed_import_signatures"
-            | "update_task_policy"
-            | "get_task_summary"
-            | "get_task_overview"
-            | "get_merged_proof"
-            | "get_task_credits" => &["task_id"],
-            "search_task_imports" => &["task_id", "query"],
-            "search_toolkit_catalog" | "search_verified_lemmas" => &["query"],
-            "claim_node" | "renew_lease" | "get_lease_status" | "save_checkpoint"
-            | "replan_node" | "force_release_node" | "set_node_guidance" | "set_node_routing" => {
-                &["node_id"]
-            }
-            "propose_replan" => &["target_node_id", "glue_proof", "rationale"],
-            "review_replan_proposal" => &["proposal_id", "decision"],
-            "verify_draft" | "submit_proof" => &["node_id", "proof_body"],
+            "claim_node" | "replan_node" => &[],
+            "manage_lease" | "notices" | "manage_task" | "update_node" => &["action"],
+            "submit_proof" => &["node_id", "proof_body"],
             "get_verification_job" => &["job_id"],
-            "submit_skeleton" => &["node_id", "skeleton_proof", "lease_epoch", "submission_id"],
-            "submit_refinement" => &["node_id", "glue_proof", "child_specs"],
+            "decompose_node" => &["mode", "node_id"],
+            "save_checkpoint" => &["node_id"],
             "report_failure" => &["node_id", "failure_class"],
-            "acknowledge_global_notice" | "revoke_global_notice" => &["notice_id"],
-            "publish_global_notice" => &["request_key", "body"],
-            "set_node_dispatch" => &["node_ids", "paused"],
-            "resolve_failure_aggregate" => &["aggregate_id"],
-            "create_task" => &["module_name", "frozen_statement"],
-            "review_count_counterexample" => &["node_id", "failure_id", "decision", "review_note"],
+            "search_knowledge" => &["scope"],
+            "list_work" => &["view"],
+            "inspect_task" => &["view", "task_id"],
+            "task_notes" => &["action", "task_id"],
             _ => panic!("review required arguments for {name}"),
         };
         let actual: BTreeSet<_> = tool["inputSchema"]["required"]

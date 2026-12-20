@@ -276,23 +276,31 @@ async fn prover_tool_catalog_has_native_metadata_and_role_boundaries() {
             .await,
     );
     let tools = list["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 13);
     for name in [
-        "get_decomposition_guide",
-        "get_model_tiers",
-        "list_failure_history",
-        "list_global_notices",
-        "acknowledge_global_notice",
-        "propose_replan",
-        "list_replan_proposals",
+        "claim_node",
+        "manage_lease",
+        "submit_proof",
+        "get_verification_job",
+        "decompose_node",
+        "save_checkpoint",
+        "report_failure",
+        "search_knowledge",
+        "list_work",
+        "inspect_task",
+        "task_notes",
+        "notices",
+        "replan_node",
     ] {
         let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
         assert_eq!(tool["inputSchema"]["type"], "object");
     }
     let schema = &tools
         .iter()
-        .find(|t| t["name"] == "list_failure_history")
+        .find(|t| t["name"] == "inspect_task")
         .unwrap()["inputSchema"];
-    assert_eq!(schema["required"], json!(["task_id"]));
+    assert_eq!(schema["required"], json!(["view", "task_id"]));
+    assert_eq!(schema["properties"]["view"]["enum"], json!(["failures"]));
     assert_eq!(
         schema["properties"]["limit"],
         json!({"type":"integer","minimum":1,"maximum":50,"default":20})
@@ -308,9 +316,9 @@ async fn prover_tool_catalog_has_native_metadata_and_role_boundaries() {
         96
     );
     assert_eq!(schema["properties"]["node_id"]["maxLength"], 128);
-    assert!(tools
-        .iter()
-        .all(|tool| tool["name"] != "publish_global_notice"));
+    for absent in ["publish_global_notice", "manage_task", "update_node"] {
+        assert!(tools.iter().all(|tool| tool["name"] != absent), "{absent}");
+    }
 
     let admin = session("root", "admin");
     let denied = reply(service.dispatch(&prover, &json!({

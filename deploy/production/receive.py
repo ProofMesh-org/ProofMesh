@@ -214,7 +214,9 @@ def check_mcp(target):
     responses = [json.loads(line) for line in proxy.stdout.splitlines()]
     results = {r["id"]: r["result"] for r in responses if "result" in r}
     tools = {tool["name"] for tool in results.get(2, {}).get("tools", [])}
-    if 1 not in results or not {"claim_next_node", "verify_draft", "get_verification_job"} <= tools:
+    canonical = {"claim_node", "submit_proof", "get_verification_job"}
+    legacy = {"claim_next_node", "verify_draft", "get_verification_job"}
+    if 1 not in results or not (canonical <= tools or legacy <= tools):
         raise RuntimeError("public MCP did not expose the participant contract")
 
 

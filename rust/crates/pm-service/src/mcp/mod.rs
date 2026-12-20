@@ -3,6 +3,7 @@
 
 mod bounds;
 pub mod catalog;
+mod orthogonal;
 pub mod planner_tools;
 pub use planner_tools::{PlannerToolsBackend, RepositoryPlannerTools};
 mod prover_tools;
@@ -19,8 +20,9 @@ use crate::auth::{AuthContext, VERIFIER_ROLES};
 use crate::live::tiers::{normalize_harness, normalize_model_id};
 use crate::live::ModelTierCatalog;
 use crate::mcp::catalog::{
-    is_admin_tool, is_known_tool, is_planner_tool, is_prover_tool, tools_for_role,
-    DECOMPOSITION_GUIDANCE, FAILURE_CLASSES, MCP_PROTOCOL_VERSIONS, NOTE_KINDS,
+    can_call_tool, is_admin_tool, is_canonical_planner_tool, is_known_tool, is_legacy_alias,
+    is_planner_tool, is_prover_tool, tools_for_role, DECOMPOSITION_GUIDANCE, FAILURE_CLASSES,
+    MCP_PROTOCOL_VERSIONS, NOTE_KINDS,
 };
 use crate::mcp::signatures::{
     extension_module, signature_index_ready, tokenize_needle, SignatureError, SignatureIndex,

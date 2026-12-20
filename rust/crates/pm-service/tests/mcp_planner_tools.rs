@@ -87,21 +87,39 @@ async fn planner_tools_are_listed_and_non_planners_are_rejected() {
         .iter()
         .filter_map(|tool| tool["name"].as_str())
         .collect();
-    for tool in PLANNER_TOOLS {
+    assert_eq!(names.len(), 15);
+    for tool in [
+        "manage_task",
+        "update_node",
+        "replan_node",
+        "list_work",
+        "inspect_task",
+    ] {
         assert!(names.contains(&tool), "{tool}");
     }
+    assert!(!names.contains(&"create_task"));
 
     let prover = McpSession::from_auth(auth("prover"));
-    let denied = reply(
-        service
-            .dispatch(
-                &prover,
-                &json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"create_task","arguments":{}}}),
-                1.0,
-            )
-            .await,
-    );
-    assert_eq!(denied["error"]["code"], -32003);
+    for (id, name, args) in [
+        (2, "create_task", json!({})),
+        (3, "manage_task", json!({"action": "create"})),
+        (4, "update_node", json!({"action": "guidance"})),
+        (5, "replan_node", json!({"node_id": "n1"})),
+        (6, "replan_node", json!({"action": "execute", "node_id": "n1"})),
+        (7, "list_work", json!({"view": "tasks"})),
+        (8, "inspect_task", json!({"view": "summary", "task_id": "t"})),
+    ] {
+        let denied = reply(
+            service
+                .dispatch(
+                    &prover,
+                    &json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":args}}),
+                    1.0,
+                )
+                .await,
+        );
+        assert_eq!(denied["error"]["code"], -32003, "{name} {args}");
+    }
 }
 
 #[tokio::test]

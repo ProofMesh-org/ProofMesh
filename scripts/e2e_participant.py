@@ -98,7 +98,7 @@ def exercise(url, token, db, proxy, author):
     catalog = rpc("tools/list")
     assert "proofmesh/broadcasts" not in catalog.get("_meta", {})
     tools = {tool["name"] for tool in catalog["tools"]}
-    assert {"claim_next_node", "verify_draft", "get_verification_job", "save_checkpoint"} <= tools
+    assert {"claim_node", "submit_proof", "get_verification_job", "save_checkpoint"} <= tools
     print("MCP initialized via", "client.pyz stdio" if proxy else "HTTP", flush=True)
     claim = call("claim_next_node", agent_id=author, model_id="gpt-6.2-sol",
                  harness="codex", task_ids=["even_sum_bound"])

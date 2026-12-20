@@ -1,5 +1,6 @@
-//! MCP discovery contracts. Keep the description, required keys and properties
-//! together. Never advertise an unknown tool as a zero-argument function.
+//! MCP discovery contracts for the 15 canonical orthogonal tools (#876 / #975).
+//! Keep descriptions, required keys, and properties together. Never advertise
+//! an unknown tool as a zero-argument function.
 
 use super::catalog::{FAILURE_CLASSES, NOTE_KINDS};
 use super::signatures::{DEFAULT_RESULTS, MAX_QUERY_BYTES, MAX_RESULTS};
@@ -38,11 +39,6 @@ fn modules() -> Value {
 
 fn model_id() -> Value {
     json!({"type":"string","minLength":1,"maxLength":96,
-           "pattern":"^[A-Za-z0-9][A-Za-z0-9 ._:/+-]*$"})
-}
-
-fn harness() -> Value {
-    json!({"type":"string","minLength":1,"maxLength":64,
            "pattern":"^[A-Za-z0-9][A-Za-z0-9 ._:/+-]*$"})
 }
 
@@ -95,8 +91,6 @@ fn hypothesis_changes() -> Value {
     }})
 }
 
-// Proposal and exploration children use the same wire format. The opt-in
-// native refinement parser reads hypothesis_changes as a list of strings.
 fn child_spec() -> Value {
     json!({"type":"object","required":["node_id","statement"],"properties":{
         "node_id":nonempty(), "statement":nonempty(),
@@ -123,30 +117,22 @@ fn retained_ids() -> Value {
 }
 
 pub(super) fn definition(name: &str, session: &McpSession) -> Value {
-    let (description, required, mut properties) = contract(name);
+    let is_planner =
+        matches!(session.discovery_role(), "planner" | "admin") && !session.is_instance();
+    let (description, required, mut properties) = contract(name, is_planner);
     let mut required = required.to_vec();
 
-    // resolve_agent_id supplies the authenticated identity. A host session
-    // without either identity has to supply its own agent or member ID.
+    // resolve_agent_id supplies the authenticated identity. An unbound host
+    // session without either identity has to supply its own agent_id.
     if session.auth.agent_id.is_none()
+        && session.auth.member_id.is_none()
         && properties.get("agent_id").is_some()
         && !required.contains(&"agent_id")
-        && name != "get_lease_status"
-        && session.auth.member_id.is_none()
+        && name != "manage_lease"
     {
         required.push("agent_id");
     }
-    if name == "list_active_leases" && session.auth.member_id.is_none() {
-        required.push("member_id");
-    }
-    if matches!(
-        name,
-        "save_checkpoint"
-            | "report_failure"
-            | "submit_proof"
-            | "submit_skeleton"
-            | "submit_refinement"
-    ) {
+    if matches!(name, "save_checkpoint" | "report_failure" | "submit_proof" | "decompose_node") {
         for key in ["tokens_used", "input_tokens", "output_tokens"] {
             properties[key] = json!({"type":"integer","minimum":0,"maximum":MAX_TOKEN_COUNT});
         }
@@ -158,157 +144,14 @@ pub(super) fn definition(name: &str, session: &McpSession) -> Value {
     json!({"name":name,"description":description,"inputSchema":schema})
 }
 
-fn contract(name: &str) -> Contract {
+fn contract(name: &str, is_planner: bool) -> Contract {
     match name {
-        "get_decomposition_guide" => (
-            "Read the guidance for choosing and checking a proof decomposition.",
-            &[], json!({}),
-        ),
-        "get_model_tiers" => (
-            "List effective model tiers and optionally classify a model for this member.",
-            &[], json!({"model_id":model_id()}),
-        ),
-        "list_global_notices" => (
-            "Page through agent notices after a notice ID.",
-            &[], json!({"after_id":{"type":"integer","minimum":0,"default":0},"unread":{"type":"boolean"}}),
-        ),
-        "acknowledge_global_notice" => (
-            "Acknowledge a notice delivered to the current recipient.",
-            &["notice_id"], json!({"notice_id":positive_id()}),
-        ),
-        "publish_global_notice" => (
-            "Publish a global notice or a scheduling action for the specified audience.",
-            &["request_key","body"], json!({
-                "request_key":bounded(128), "body":bounded(4096),
-                "audience":{"type":"string","enum":["human","agent"],"default":"agent"},
-                "level":{"type":"string","enum":["info","warning","critical"],"default":"info"},
-                "public":{"type":"boolean","default":false},
-                "action":{"type":"string","enum":["inform","normal","pause","focus"],"default":"inform"},
-                "task_id":nonempty(), "starts_at":{"type":"number"},
-                "expires_at":{"type":"number"}, "deadline":{"type":"number"},
-            }),
-        ),
-        "revoke_global_notice" => (
-            "Revoke a global notice by ID.",
-            &["notice_id"], json!({"notice_id":positive_id()}),
-        ),
-        "propose_replan" => (
-            "Submit replacement glue and a rationale for planner review. Supply 1–8 new, retained or shared children in total.",
-            &["target_node_id","glue_proof","rationale"], json!({
-                "target_node_id":nonempty(), "glue_proof":proof(), "rationale":bounded(1024),
-                "child_specs":{"type":"array","maxItems":8,"items":child_spec()},
-                "keep_children":retained_ids(), "shared_child_ids":retained_ids(),
-                "glue_helpers":helpers(), "model_id":{"type":"string"},
-                "model_family":{"type":"string"}, "harness":{"type":"string"},
-                "proposer_tier":{"type":"string","enum":["S","A","B","C","U"]},
-            }),
-        ),
-        "list_replan_proposals" => (
-            "List a task's replan proposals, optionally filtered by review status.",
-            &["task_id"], json!({
-                "task_id":nonempty(),
-                "status":{"type":"string","enum":["PENDING","APPROVED","REJECTED","SUPERSEDED"]}
-            }),
-        ),
-        "review_replan_proposal" => (
-            "Approve or reject a pending replan proposal and record the review.",
-            &["proposal_id","decision"], json!({
-                "proposal_id":nonempty(), "decision":{"type":"string","enum":["approve","reject"]},
-                "review_note":{"type":"string","maxLength":1024},
-                "small_case":{"type":"string","maxLength":2048},
-                "counterexample":{"type":"string","maxLength":2048},
-            }),
-        ),
-        "report_presence" => (
-            "Record the actual model and harness for this member at session start or when the model changes.",
-            &["model_id","harness"], json!({"model_id":model_id(),"harness":harness()}),
-        ),
-        "post_note" => (
-            "Post a note to a task or node. Planner broadcasts require planner privileges.",
-            &["task_id","content"], json!({
-                "task_id":bounded(512), "content":bounded(2048),
-                "node_id":{"type":"string","maxLength":512},
-                "kind":{"type":"string","enum":NOTE_KINDS,"default":"proof_idea"},
-            }),
-        ),
-        "list_notes" => (
-            "Read task notes after a note ID, optionally filtered by node and kind.",
-            &["task_id"], json!({
-                "task_id":nonempty(), "node_id":{"type":"string"}, "kind":{"type":"string","enum":NOTE_KINDS},
-                "after_note_id":{"type":"integer","minimum":0,"default":0},
-                "limit":{"type":"integer","minimum":1,"maximum":200,"default":50},
-            }),
-        ),
-        "get_allowed_import_signatures" => (
-            "Page through indexed Lean signatures from the task's allowed imports.",
-            &["task_id"], json!({
-                "task_id":bounded(512), "module_name":module_name(),
-                "offset":{"type":"integer","minimum":0,"default":0},
-            }),
-        ),
-        "search_task_imports" => (
-            "Search declarations in the task's allowed Lean imports by name or type.",
-            &["task_id","query"], json!({
-                "task_id":bounded(512), "query":bounded(MAX_QUERY_BYTES), "module_prefix":module_name(),
-                "limit":{"type":"integer","minimum":1,"maximum":MAX_RESULTS,"default":DEFAULT_RESULTS},
-                "offset":{"type":"integer","minimum":0,"default":0},
-            }),
-        ),
-        "search_toolkit_catalog" => (
-            "Search kits, barriers, literature and research records. Use only_importable for Lean modules.",
-            &["query"], json!({
-                "query":bounded(MAX_QUERY_BYTES), "task_id":bounded(512),
-                "kind":{"type":"string","enum":["kit","barrier","literature","research"]},
-                "stage":bounded(128), "only_importable":{"type":"boolean","default":false},
-                "limit":{"type":"integer","minimum":1,"maximum":MAX_RESULTS,"default":DEFAULT_RESULTS},
-                "offset":{"type":"integer","minimum":0,"default":0},
-                "family_id":family_id(), "parity_class":{"type":"string","enum":PARITY_CLASSES},
-                "shift_regime":{"type":"string","enum":SHIFT_REGIMES},
-                "representation_kind":{"type":"string","enum":REPRESENTATION_KINDS},
-                "target_shift_regime":{"type":"string","enum":SHIFT_REGIMES},
-            }),
-        ),
-        "search_verified_lemmas" => (
-            "Search verified Lean lemmas across tasks, optionally including proof excerpts.",
-            &["query"], json!({
-                "query":bounded(MAX_QUERY_BYTES), "task_id":bounded(512), "tag":nonempty(),
-                "only_merged":{"type":"boolean","default":false},
-                "include_proof":{"type":"boolean","default":false},
-                "limit":{"type":"integer","minimum":1,"maximum":20,"default":10},
-            }),
-        ),
-        "list_failure_history" => (
-            "Read a page of retained failure evidence for a task. Use before_id for older entries.",
-            &["task_id"], json!({
-                "task_id":bounded(512), "node_id":entity_id(), "version":positive_id(),
-                "failure_class":{"type":"string","enum":FAILURE_CLASSES},
-                "strategy_fingerprint":{"type":"string","maxLength":96},
-                "limit":{"type":"integer","minimum":1,"maximum":50,"default":20},
-                "before_id":positive_id(),
-            }),
-        ),
-        "list_open_nodes" => (
-            "List open proof nodes and their handoff information for a task.",
-            &["task_id"], json!({"task_id":nonempty()}),
-        ),
-        "list_active_leases" => (
-            "List the authenticated member's active leases. Supply member_id only for an unbound host session.",
-            &[], json!({"member_id":nonempty()}),
-        ),
-        "claim_next_node" => (
-            "Lease the next eligible open node. If both task filters are given, their intersection is used.",
-            &[], json!({
-                "task_ids":strings(), "task_id":nonempty(), "agent_id":nonempty(),
-                "model_id":model_id(),
-                "model_family":{"type":"string","maxLength":96},
-                "harness":{"type":"string","maxLength":64},
-                "harness_version":{"type":"string","maxLength":64},
-            }),
-        ),
         "claim_node" => (
-            "Lease a specific node. Only planners can force a takeover or override the lease duration.",
-            &["node_id"], json!({
-                "node_id":nonempty(), "agent_id":nonempty(), "model_id":model_id(),
+            "Lease a specific node (when node_id is provided) or auto-claim the next eligible open node (when node_id is omitted; task_id/task_ids intersect if both are given). Only planners can force a takeover or override lease duration.",
+            &[],
+            json!({
+                "node_id":nonempty(), "task_ids":strings(), "task_id":nonempty(),
+                "agent_id":nonempty(), "model_id":model_id(),
                 "model_family":{"type":"string","maxLength":96},
                 "harness":{"type":"string","maxLength":64},
                 "harness_version":{"type":"string","maxLength":64},
@@ -316,20 +159,56 @@ fn contract(name: &str) -> Contract {
                 "lease_ttl_seconds":lease_duration(),
             }),
         ),
-        "renew_lease" => (
-            "Extend the current lease on a node. Only planners can override the duration.",
-            &["node_id"], json!({
+        "manage_lease" => (
+            "Manage proof node leases: renew a lease (action='renew', requires node_id), inspect a node's lease status (action='status', requires node_id), or list the authenticated member's active leases (action='list'; supply member_id only for an unbound host session).",
+            &["action"],
+            json!({
+                "action":{"type":"string","enum":["renew","status","list"]},
                 "node_id":nonempty(), "agent_id":nonempty(), "lease_epoch":epoch(),
-                "lease_ttl_seconds":lease_duration(),
+                "lease_ttl_seconds":lease_duration(), "member_id":nonempty(),
             }),
         ),
-        "get_lease_status" => (
-            "Check a node's lease status, optionally for a specific agent.",
-            &["node_id"], json!({"node_id":nonempty(),"agent_id":nonempty()}),
+        "submit_proof" => (
+            "Submit a final proof (mode='final', default) or queue a draft check without finalizing (mode='draft'). Token counts require mode='final'. Poll get_verification_job for the result.",
+            &["node_id","proof_body"],
+            json!({
+                "mode":{"type":"string","enum":["final","draft"],"default":"final"},
+                "node_id":nonempty(), "proof_body":proof(), "helpers":helpers(),
+                "imports":modules(), "agent_id":nonempty(), "lease_epoch":epoch(),
+                "submission_id":submission_id(),
+            }),
         ),
+        "get_verification_job" => (
+            "Read the status and result of a verification job visible to this caller.",
+            &["job_id"],
+            json!({"job_id":nonempty()}),
+        ),
+        "decompose_node" => {
+            let mut child = child_spec();
+            child["properties"]["hypothesis_changes"] = strings();
+            child["properties"]["planner_guidance"] = json!({"type":"string"});
+            (
+                "Decompose a leased node using a skeleton with 1–8 named holes (mode='skeleton'; requires skeleton_proof, lease_epoch, submission_id) or explicit glue with 2–4 total children (mode='refinement'; requires glue_proof, child_specs). If glue is pending, retry with the original arguments.",
+                &["mode","node_id"],
+                json!({
+                    "mode":{"type":"string","enum":["skeleton","refinement"]},
+                    "node_id":nonempty(), "agent_id":nonempty(),
+                    "skeleton_proof":bounded(MAX_SKELETON_BYTES), "glue_proof":proof(),
+                    "child_specs":{"type":"array","maxItems":4,"items":child},
+                    "shared_child_ids":{"type":"array","maxItems":4,"items":nonempty()},
+                    "helpers":helpers(), "imports":modules(),
+                    "default_difficulty":{"type":"string","enum":["chore","normal"],"default":"chore"},
+                    "keep_fallback":{"type":"string","enum":["rollback","open"],"default":"rollback"},
+                    "keep_hole":nonempty(),
+                    "hole_dependencies":hole_map("Map hole names to parent dependency IDs.",strings()),
+                    "lease_epoch":epoch(), "submission_id":submission_id(), "version":epoch(),
+                }),
+            )
+        }
         "save_checkpoint" => (
             "Save work on a leased node (plain checkpoint/code or structured partial_code, helpers and note) and optionally release it.",
-            &["node_id"], json!({
+            &["node_id"],
+            json!({
                 "node_id":nonempty(), "agent_id":nonempty(),
                 "checkpoint":{"type":"string","maxLength":32768},
                 "code":{"type":"string","maxLength":32768,"description":"Alias for checkpoint."},
@@ -341,7 +220,8 @@ fn contract(name: &str) -> Contract {
         ),
         "report_failure" => (
             "Record a failed proof attempt and its evidence. The lease is released by default.",
-            &["node_id","failure_class"], json!({
+            &["node_id","failure_class"],
+            json!({
                 "node_id":nonempty(), "failure_class":{"type":"string","enum":FAILURE_CLASSES},
                 "agent_id":nonempty(), "model_family":{"type":"string","maxLength":160},
                 "lease_epoch":epoch(), "version":epoch(), "submission_id":submission_id(),
@@ -355,164 +235,161 @@ fn contract(name: &str) -> Contract {
                 "compiler_digest":{"type":"string","maxLength":MAX_COMPILER_OBSERVATION_BYTES},
             }),
         ),
-        "verify_draft" | "submit_proof" => (
-            if name == "verify_draft" {
-                "Queue a draft check without submitting a final proof. Poll get_verification_job for the result."
-            } else {
-                "Submit a proof for verification. Poll get_verification_job for the result."
-            },
-            &["node_id","proof_body"], json!({
-                "node_id":nonempty(), "proof_body":proof(), "helpers":helpers(), "imports":modules(),
-                "agent_id":nonempty(), "lease_epoch":epoch(), "submission_id":submission_id(),
-            }),
-        ),
-        "get_verification_job" => (
-            "Read the status and result of a verification job visible to this caller.",
-            &["job_id"], json!({"job_id":nonempty()}),
-        ),
-        "submit_skeleton" => (
-            "Split a proof skeleton with 1–8 named holes into children. Set keep_hole to retain one lease. If glue is pending, retry with the original arguments, including lease_epoch and submission_id.",
-            &["node_id", "skeleton_proof", "lease_epoch", "submission_id"],
+        "search_knowledge" => (
+            "Search ProofMesh knowledge bases: page task allowed import signatures (scope='signatures', requires task_id), search declarations in task imports (scope='imports', requires task_id and query), search toolkit/literature catalog (scope='toolkit', requires query), or search cluster-verified lemmas (scope='lemmas', requires query; limit 1–20).",
+            &["scope"],
             json!({
-                "node_id":nonempty(), "agent_id":nonempty(), "skeleton_proof":bounded(MAX_SKELETON_BYTES),
-                "lease_epoch":epoch(), "submission_id":submission_id(),
-                "helpers":helpers(), "imports":modules(),
-                "default_difficulty":{"type":"string","enum":["chore","normal"],"default":"chore"},
-                "keep_fallback":{"type":"string","enum":["rollback","open"],"default":"rollback"},
-                "keep_hole":nonempty(),
-                "hole_dependencies":hole_map("Map hole names to parent dependency IDs.",strings()),
-                "version":epoch(),
+                "scope":{"type":"string","enum":["signatures","imports","toolkit","lemmas"]},
+                "task_id":bounded(512), "query":bounded(MAX_QUERY_BYTES),
+                "module_name":module_name(), "module_prefix":module_name(),
+                "kind":{"type":"string","enum":["kit","barrier","literature","research"]},
+                "stage":bounded(128), "only_importable":{"type":"boolean","default":false},
+                "family_id":family_id(), "parity_class":{"type":"string","enum":PARITY_CLASSES},
+                "shift_regime":{"type":"string","enum":SHIFT_REGIMES},
+                "representation_kind":{"type":"string","enum":REPRESENTATION_KINDS},
+                "target_shift_regime":{"type":"string","enum":SHIFT_REGIMES},
+                "tag":nonempty(), "only_merged":{"type":"boolean","default":false},
+                "include_proof":{"type":"boolean","default":false},
+                "limit":{"type":"integer","minimum":1,"maximum":MAX_RESULTS,"default":DEFAULT_RESULTS},
+                "offset":{"type":"integer","minimum":0,"default":0},
             }),
         ),
-        "submit_refinement" => {
-            let mut child = child_spec();
-            child["properties"]["hypothesis_changes"] = strings();
-            child["properties"]["planner_guidance"] = json!({"type":"string"});
-            (
-                "Refine a leased node with glue and 2–4 total children. Supply child_specs even if all children are shared. Provide lease_epoch and submission_id together for recovery. If glue is pending, retry with the original arguments.",
-                &["node_id", "glue_proof", "child_specs"],
-                json!({
-                    "node_id":nonempty(), "agent_id":nonempty(), "glue_proof":proof(),
-                    "child_specs":{"type":"array","maxItems":4,"items":child},
-                    "shared_child_ids":{"type":"array","maxItems":4,"items":nonempty()},
-                    "helpers":helpers(), "imports":modules(),
-                    "lease_epoch":epoch(), "submission_id":submission_id(),
-                    "version":epoch(),
-                }),
-            )
-        }
-        "get_task_overview" => (
-            "Inspect the task graph, proof progress, failures and pending replans.",
-            &["task_id"], json!({"task_id":bounded(512)}),
-        ),
-        "list_tasks" => (
-            "List tasks, optionally limited to ready tasks or those you manage.",
-            &[], json!({
+        "list_work" if is_planner => (
+            "List work: open proof nodes for a task (view='open_nodes', requires task_id), tasks (view='tasks'), or dispatch queue candidates (view='dispatch_queue'; tasks must match every required_tag).",
+            &["view"],
+            json!({
+                "view":{"type":"string","enum":["open_nodes","tasks","dispatch_queue"]},
+                "task_id":nonempty(),
                 "ready_only":{"type":"boolean","default":false},
                 "managed_only":{"type":"boolean","default":false},
-            }),
-        ),
-        "get_task_summary" => (
-            "Read task counts and a page of nodes, or request one node without a paging cursor.",
-            &["task_id"], json!({
-                "task_id":nonempty(), "limit":{"type":"integer","minimum":1,"maximum":200,"default":50},
-                "offset":{"type":"integer","minimum":0,"default":0},
-                "since_change":{"type":"integer","minimum":0}, "node_id":nonempty(),
-            }),
-        ),
-        "get_merged_proof" => (
-            "Read merge status, diagnostics and available merged source for a task.",
-            &["task_id"], json!({"task_id":nonempty()}),
-        ),
-        "get_leaderboard" => (
-            "Read the cluster contribution leaderboard.", &[], json!({}),
-        ),
-        "get_task_credits" => (
-            "Read contributor credits for a Goldbach task.",
-            &["task_id"], json!({"task_id":nonempty()}),
-        ),
-        "get_cluster_verifiers" => (
-            "List verifier workers and their current status.", &[], json!({}),
-        ),
-        // Keep scalar text for existing tool clients. Only native MCP accepts
-        // a JSON array for the all-of task tag filter.
-        "get_dispatch_queue" => (
-            "Inspect dispatch candidates. Pass limit and ready_only as strings. Tasks must match every required tag.",
-            &[], json!({
                 "model_family":model_id(), "model_id":model_id(),
-                "limit":{"type":"string","pattern":"^[1-9][0-9]*$","default":"50"},
-                "ready_only":{"type":"string","enum":["true","false"],"default":"false"},
+                "limit":{"type":"integer","minimum":1,"default":50},
                 "required_tags":{"type":"array","items":nonempty()},
             }),
         ),
-        "create_task" => (
-            "Create a proof task with a frozen root statement, Lean module and dispatch policy.",
-            &["module_name","frozen_statement"], json!({
+        "list_work" => (
+            "List open proof nodes and handoff information for a task (view='open_nodes', requires task_id).",
+            &["view"],
+            json!({
+                "view":{"type":"string","enum":["open_nodes"]},
+                "task_id":nonempty(),
+            }),
+        ),
+        "inspect_task" if is_planner => (
+            "Inspect a task: counts and node page or single node (view='summary'), graph/progress/failures/replans overview (view='overview'), merge status and merged source (view='merged'), or retained failure evidence (view='failures'; limit 1–50).",
+            &["view","task_id"],
+            json!({
+                "view":{"type":"string","enum":["summary","overview","merged","failures"]},
+                "task_id":bounded(512), "node_id":entity_id(),
+                "limit":{"type":"integer","minimum":1,"maximum":200,"default":50},
+                "offset":{"type":"integer","minimum":0,"default":0},
+                "since_change":{"type":"integer","minimum":0},
+                "version":positive_id(),
+                "failure_class":{"type":"string","enum":FAILURE_CLASSES},
+                "strategy_fingerprint":{"type":"string","maxLength":96},
+                "before_id":positive_id(),
+            }),
+        ),
+        "inspect_task" => (
+            "Read a page of retained failure evidence for a task (view='failures'). Use before_id for older entries.",
+            &["view","task_id"],
+            json!({
+                "view":{"type":"string","enum":["failures"]},
+                "task_id":bounded(512), "node_id":entity_id(), "version":positive_id(),
+                "failure_class":{"type":"string","enum":FAILURE_CLASSES},
+                "strategy_fingerprint":{"type":"string","maxLength":96},
+                "limit":{"type":"integer","minimum":1,"maximum":50,"default":20},
+                "before_id":positive_id(),
+            }),
+        ),
+        "task_notes" => (
+            "Read task notes after a note ID (action='list') or post a note to a task or node (action='post'; requires content; kind='planner_broadcast' requires planner privileges).",
+            &["action","task_id"],
+            json!({
+                "action":{"type":"string","enum":["list","post"]},
+                "task_id":bounded(512), "node_id":{"type":"string","maxLength":512},
+                "kind":{"type":"string","enum":NOTE_KINDS},
+                "content":bounded(2048),
+                "after_note_id":{"type":"integer","minimum":0,"default":0},
+                "limit":{"type":"integer","minimum":1,"maximum":200,"default":50},
+            }),
+        ),
+        "notices" => (
+            "Page through agent notices after a notice ID (action='list') or acknowledge a delivered notice (action='ack', requires notice_id).",
+            &["action"],
+            json!({
+                "action":{"type":"string","enum":["list","ack"]},
+                "after_id":{"type":"integer","minimum":0,"default":0},
+                "unread":{"type":"boolean"},
+                "notice_id":positive_id(),
+            }),
+        ),
+        "manage_task" => (
+            "Create a proof task with a frozen root statement and dispatch policy (action='create'; requires module_name, frozen_statement) or update task priority, tags, planners or dispatch policy (action='update_policy'; requires task_id; use expected_tags only with tags).",
+            &["action"],
+            json!({
+                "action":{"type":"string","enum":["create","update_policy"]},
+                "task_id":nonempty(),
                 "module_name":{"type":"string","minLength":1,
                     "pattern":r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$"},
-                "frozen_statement":nonempty(), "task_id":entity_id(), "root_node_id":entity_id(),
+                "frozen_statement":nonempty(), "root_node_id":entity_id(),
                 "imports":modules(), "backend":{"type":"string","enum":["lean","mock"]},
-                "allowed_imports":modules(), "shared_prelude":{"type":"string",
+                "allowed_imports":modules(),
+                "shared_prelude":{"type":"string",
                     "description":"Leave blank for native task creation. Non-empty shared declarations require an upstream with the task's verification backend."},
                 "owner_planner":member_id(), "co_planners":co_planners(),
-                "priority":{"type":"integer","minimum":1,"maximum":100,"default":10},
-                "tags":tags(), "dispatch_enabled":{"type":"boolean","default":true},
-                "catalogue_paused":{"type":"boolean"},
+                "priority":{"type":"integer","minimum":1,"maximum":100},
+                "tags":tags(), "expected_tags":strings(),
+                "dispatch_enabled":{"type":"boolean"}, "catalogue_paused":{"type":"boolean"},
             }),
         ),
-        "update_task_policy" => (
-            "Change task priority, tags, planners or dispatch policy. Use expected_tags only with a tag update.",
-            &["task_id"], json!({
-                "task_id":nonempty(), "priority":{"type":"integer","minimum":1,"maximum":100},
-                "tags":tags(), "expected_tags":strings(), "catalogue_paused":{"type":"boolean"},
-                "co_planners":co_planners(), "dispatch_enabled":{"type":"boolean"},
-                "owner_planner":member_id(),
-            }),
-        ),
-        "set_node_guidance" => (
-            "Replace a node's planner guidance. Omit guidance or send an empty string to clear it.",
-            &["node_id"], json!({
-                "node_id":nonempty(), "guidance":{"type":"string","maxLength":4096,"default":""},
-            }),
-        ),
-        "set_node_routing" => (
-            "Change difficulty or model tiers for a node. An empty tier clears the override.",
-            &["node_id"], json!({
-                "node_id":nonempty(), "difficulty":{"type":"string","enum":NODE_DIFFICULTIES},
+        "update_node" => (
+            "Planner node control: replace/clear guidance (action='guidance', requires node_id), set difficulty/model tiers (action='routing', requires node_id; empty tier clears override), pause/resume dispatch for 1–50 nodes (action='dispatch', requires node_ids and paused), or force-release a lease preserving checkpoint (action='force_release', requires node_id).",
+            &["action"],
+            json!({
+                "action":{"type":"string","enum":["guidance","routing","dispatch","force_release"]},
+                "node_id":nonempty(),
+                "guidance":{"type":"string","maxLength":4096,"default":""},
+                "difficulty":{"type":"string","enum":NODE_DIFFICULTIES},
                 "min_tier":clearable_tier(), "preferred_tier":clearable_tier(),
-            }),
-        ),
-        "set_node_dispatch" => (
-            "Pause or resume dispatch for 1–50 nodes and optionally release active leases.",
-            &["node_ids","paused"], json!({
                 "node_ids":{"type":"array","items":entity_id(),"minItems":1,"maxItems":50},
-                "paused":{"type":"boolean"}, "reason":{"type":"string","maxLength":512},
+                "paused":{"type":"boolean"},
+                "reason":{"type":"string","maxLength":4096},
                 "category":{"type":"string","enum":DISPATCH_PAUSE_CATEGORIES,"default":"MANUAL"},
                 "force_release":{"type":"boolean","default":false},
             }),
         ),
-        "force_release_node" => (
-            "Release a node's lease while preserving the saved checkpoint.",
-            &["node_id"], json!({"node_id":nonempty(),"reason":{"type":"string","maxLength":4096}}),
-        ),
-        "resolve_failure_aggregate" => (
-            "Mark an aggregate of repeated failures as resolved and record the reason.",
-            &["aggregate_id"], json!({"aggregate_id":positive_id(),"reason":{"type":"string","maxLength":512}}),
-        ),
-        "review_count_counterexample" => (
-            "Confirm or dismiss a counting counterexample for the current node version.",
-            &["node_id","failure_id","decision","review_note"], json!({
-                "node_id":nonempty(), "failure_id":positive_id(),
-                "decision":{"type":"string","enum":["confirm","dismiss"]},
-                "review_note":bounded(2048),
+        "replan_node" if is_planner => (
+            "Replan workflow: propose replacement glue and rationale (action='propose'), list a task's replan proposals (action='list'), or execute a planner replan to reopen a node and prune descendants (action='execute', default when action is omitted; requires node_id).",
+            &[],
+            json!({
+                "action":{"type":"string","enum":["propose","list","execute"],"default":"execute"},
+                "node_id":nonempty(), "target_node_id":nonempty(),
+                "task_id":nonempty(),
+                "status":{"type":"string","enum":["PENDING","APPROVED","REJECTED","SUPERSEDED"]},
+                "new_statement":nonempty(),
+                "child_specs":{"type":"array","maxItems":8,"items":planner_child_spec()},
+                "glue_proof":proof(), "proof_body":proof(), "rationale":bounded(1024),
+                "keep_children":retained_ids(), "shared_child_ids":retained_ids(),
+                "glue_helpers":helpers(), "model_id":{"type":"string"},
+                "model_family":{"type":"string"}, "harness":{"type":"string"},
+                "proposer_tier":{"type":"string","enum":["S","A","B","C","U"]},
             }),
         ),
         "replan_node" => (
-            "Reopen a node and prune all descendants. Retaining children, replacing statements or supplying proofs or decompositions requires upstream support.",
-            &["node_id"], json!({
-                "node_id":nonempty(), "new_statement":nonempty(),
-                "child_specs":{"type":"array","maxItems":8,"items":planner_child_spec()},
-                "glue_proof":proof(), "proof_body":proof(), "keep_children":retained_ids(),
+            "Propose replacement glue and rationale for planner review (action='propose'; requires target_node_id or node_id, glue_proof, rationale) or list a task's replan proposals (action='list'; requires task_id).",
+            &["action"],
+            json!({
+                "action":{"type":"string","enum":["propose","list"]},
+                "target_node_id":nonempty(), "node_id":nonempty(),
+                "task_id":nonempty(),
+                "status":{"type":"string","enum":["PENDING","APPROVED","REJECTED","SUPERSEDED"]},
+                "glue_proof":proof(), "rationale":bounded(1024),
+                "child_specs":{"type":"array","maxItems":8,"items":child_spec()},
+                "keep_children":retained_ids(), "shared_child_ids":retained_ids(),
+                "glue_helpers":helpers(), "model_id":{"type":"string"},
+                "model_family":{"type":"string"}, "harness":{"type":"string"},
+                "proposer_tier":{"type":"string","enum":["S","A","B","C","U"]},
             }),
         ),
         _ => unreachable!("missing MCP tool contract for {name}"),
