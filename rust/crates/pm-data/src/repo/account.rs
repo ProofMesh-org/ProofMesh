@@ -886,7 +886,7 @@ impl AccountAdminRepository for PgRepositories {
     }
 }
 
-pub(crate) fn binding_roles(
+fn binding_roles(
     role: &str,
     stored: &[String],
     requested: &[String],
