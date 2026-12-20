@@ -43,7 +43,7 @@ use pm_service::auth::{sha256_bearer, AuthContext, AuthService, Credentials, Rea
 use pm_service::goldbach::{GoldbachGatewayService, GoldbachGatewaySurface};
 use pm_service::live::tiers::TierConfig;
 use pm_service::live::LiveSnapshot;
-use pm_service::mcp::{signatures::SignatureIndex, toolkit::ToolkitCatalog};
+use pm_service::mcp::signatures::SignatureIndex;
 use pm_service::mcp::{McpConfig, McpOutcome, McpSession, RepositoryPlannerTools};
 use pm_service::{
     AdminControlService, AdminSettingsService, GitHubDeviceFlowService, GitHubDeviceHttpClient,
@@ -872,9 +872,6 @@ pub(crate) fn load_mcp_config(config: &HostConfig) -> Result<McpConfig, String> 
     };
     if let Some(path) = &config.signature_index {
         mcp.signature_index = Arc::new(SignatureIndex::from_path(path)?);
-    }
-    if let Some(path) = &config.toolkit_catalog {
-        mcp.toolkit_catalog = Arc::new(ToolkitCatalog::from_path(path)?);
     }
     Ok(mcp)
 }

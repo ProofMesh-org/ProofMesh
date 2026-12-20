@@ -1,4 +1,4 @@
-//! Test the public tools/list result for the 15 canonical orthogonal MCP tools,
+//! Test the public tools/list result for the 14 canonical orthogonal MCP tools,
 //! including role pruning, role-scoped enums, and strict JSON Schema compliance.
 //! A single bad nested declaration can reject the entire client request.
 
@@ -202,7 +202,7 @@ async fn mcp_schema_audits_every_role_and_the_complete_orthogonal_catalog() {
         .flatten()
         .copied()
         .collect();
-    assert_eq!(catalog.len(), 15);
+    assert_eq!(catalog.len(), 14);
     let mut seen = BTreeSet::new();
     for role in [
         "prover",
@@ -237,7 +237,7 @@ async fn mcp_schema_audits_every_role_and_the_complete_orthogonal_catalog() {
             seen.insert(name.clone());
         }
         if matches!(role, "prover" | "researcher" | "instance") {
-            assert_eq!(names.len(), 13, "{role}");
+            assert_eq!(names.len(), 12, "{role}");
             assert_eq!(
                 tools["list_work"]["inputSchema"]["properties"]["view"]["enum"],
                 json!(["open_nodes"])
@@ -326,19 +326,6 @@ async fn mcp_issue_748_replan_and_decompose_arrays_match_child_specs() {
             "string",
             "{role}"
         );
-        let decompose_child =
-            &tools["decompose_node"]["inputSchema"]["properties"]["child_specs"]["items"];
-        assert_eq!(
-            decompose_child["required"],
-            json!(["node_id", "statement"]),
-            "{role}"
-        );
-        for array in ["imports", "depends_on", "hypothesis_changes"] {
-            assert_eq!(
-                decompose_child["properties"][array]["items"]["type"], "string",
-                "{role}.decompose_node.{array}"
-            );
-        }
     }
 }
 
@@ -408,12 +395,7 @@ async fn mcp_submission_contracts_follow_routing_and_lease_identity() {
         tools["submit_proof"]["inputSchema"]["properties"]["mode"]["default"],
         "final"
     );
-    for name in [
-        "save_checkpoint",
-        "report_failure",
-        "submit_proof",
-        "decompose_node",
-    ] {
+    for name in ["save_checkpoint", "report_failure", "submit_proof"] {
         for key in ["tokens_used", "input_tokens", "output_tokens"] {
             assert_eq!(
                 tools[name]["inputSchema"]["properties"][key]["maximum"],
@@ -422,22 +404,6 @@ async fn mcp_submission_contracts_follow_routing_and_lease_identity() {
             );
         }
     }
-    let decompose = &tools["decompose_node"]["inputSchema"];
-    assert_eq!(decompose["required"], json!(["mode", "node_id"]));
-    assert_eq!(
-        decompose["properties"]["hole_dependencies"]["additionalProperties"]["items"]["type"],
-        "string"
-    );
-    let child = &decompose["properties"]["child_specs"]["items"];
-    assert_eq!(
-        child["properties"]["min_tier"]["enum"],
-        json!(pm_domain::MODEL_TIERS)
-    );
-    assert_eq!(
-        child["properties"]["hypothesis_changes"]["items"]["type"],
-        "string"
-    );
-
     let host = listed(&svc, &McpSession::default()).await;
     assert_eq!(
         host["claim_node"]["inputSchema"]["required"],
@@ -446,10 +412,6 @@ async fn mcp_submission_contracts_follow_routing_and_lease_identity() {
     assert_eq!(
         host["submit_proof"]["inputSchema"]["required"],
         json!(["node_id", "proof_body", "agent_id"])
-    );
-    assert_eq!(
-        host["decompose_node"]["inputSchema"]["required"],
-        json!(["mode", "node_id", "agent_id"])
     );
     assert_eq!(
         host["manage_lease"]["inputSchema"]["required"],
@@ -513,16 +475,15 @@ async fn mcp_planner_bounds_notice_cursors_and_dispatch_tag_filters_match_handle
 // Pin the exact required arguments of every canonical orthogonal tool.
 // No catch-all default: additions must be checked against their actual handler.
 #[tokio::test]
-async fn mcp_required_arguments_cover_all_15_canonical_tools() {
+async fn mcp_required_arguments_cover_all_14_canonical_tools() {
     let tools = listed(&service(), &session("admin")).await;
-    assert_eq!(tools.len(), 15);
+    assert_eq!(tools.len(), 14);
     for (name, tool) in tools {
         let required: &[&str] = match name.as_str() {
             "claim_node" | "replan_node" => &[],
             "manage_lease" | "notices" | "manage_task" | "update_node" => &["action"],
             "submit_proof" => &["node_id", "proof_body"],
             "get_verification_job" => &["job_id"],
-            "decompose_node" => &["mode", "node_id"],
             "save_checkpoint" => &["node_id"],
             "report_failure" => &["node_id", "failure_class"],
             "search_knowledge" => &["scope"],

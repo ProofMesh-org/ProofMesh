@@ -80,7 +80,7 @@ fn tool_json(reply: &Value) -> Value {
 
 #[test]
 fn legacy_alias_registry_covers_all_41_pure_legacy_tools_without_overlap() {
-    assert_eq!(CANONICAL_PROVER_TOOLS.len(), 13);
+    assert_eq!(CANONICAL_PROVER_TOOLS.len(), 12);
     assert_eq!(CANONICAL_PLANNER_TOOLS.len(), 2);
 
     let canonical: BTreeSet<&str> = CANONICAL_PROVER_TOOLS
@@ -88,7 +88,7 @@ fn legacy_alias_registry_covers_all_41_pure_legacy_tools_without_overlap() {
         .chain(CANONICAL_PLANNER_TOOLS.iter())
         .copied()
         .collect();
-    assert_eq!(canonical.len(), 15);
+    assert_eq!(canonical.len(), 14);
 
     let expected_pure_legacy: BTreeSet<&str> = PROVER_TOOLS
         .iter()
@@ -97,7 +97,7 @@ fn legacy_alias_registry_covers_all_41_pure_legacy_tools_without_overlap() {
         .copied()
         .filter(|name| !canonical.contains(name))
         .collect();
-    assert_eq!(expected_pure_legacy.len(), 41);
+    assert_eq!(expected_pure_legacy.len(), 38);
 
     let mut registered = BTreeSet::new();
     for entry in LEGACY_TOOL_ALIASES {

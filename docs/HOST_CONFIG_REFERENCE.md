@@ -75,7 +75,6 @@ PROOFMESH_CAPABILITIES  >  PROOFMESH_RUST_ROUTES  >  PROOFMESH_RUST_TAKEOVER  > 
 | `PROOFMESH_RUST_BACKGROUND_TASKS` | 有库且含 `verifiers` 时为 `true` | 否 | `config.rs` | 启停 Host 后台租约回收与原生验证队列循环；保留 |
 | `PROOFMESH_RUST_PUBLIC_DASHBOARD` | `true` | 否 | `config.rs` | 是否允许匿名访问公开大屏只读接口；保留 |
 | `PROOFMESH_RUST_PLANNER_CAN_CREATE_TASKS` | `true` | 否 | `config.rs` | 具名 Planner 建题启动默认值（支持在线覆盖）；保留 |
-| `PROOFMESH_TOOLKIT_CATALOG` | 无 | 否 | `config.rs` | 受控工具库目录快照路径（供 MCP/HTTP 检索）；保留 |
 | `PROOFMESH_IMPORT_SIGNATURE_INDEX` | 无 | 否 | `config.rs` | 导入签名索引文件路径；保留 |
 
 ### 3.2 运维、流量、归档、诊断与调优项（36 项）

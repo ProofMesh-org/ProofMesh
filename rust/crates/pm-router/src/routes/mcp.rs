@@ -5,14 +5,13 @@ use axum::body::Body;
 use axum::extract::{Path, Request, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use pm_domain::{CheckpointEvent, CheckpointOutcome, DomainError, CHECKPOINT_TARGET, HOST_VERSION};
-use pm_service::auth::ReadRoute;
+use pm_domain::{CheckpointEvent, CheckpointOutcome, CHECKPOINT_TARGET, HOST_VERSION};
 use pm_service::mcp::McpOutcome;
 use serde_json::{json, Value};
 use std::time::Instant;
 
 use crate::error::ApiError;
-use crate::extract::{credentials, now_seconds, parse_pairs};
+use crate::extract::{credentials, now_seconds};
 use crate::routes::json_response;
 use crate::service::McpControlService;
 use crate::traffic::Query;
@@ -282,117 +281,4 @@ pub async fn get_verification_job(
         Ok(job) => json_response(&job),
         Err(err) => ApiError::from(err).into_response(),
     }
-}
-
-/// `GET /api/toolkit/search` — member-level toolkit catalog search, the HTTP
-/// surface of the `search_toolkit_catalog` MCP tool (#416 E). Authorization
-/// follows the `/api/tasks` member tier; the search scope comes from
-/// `task_id`, not from the caller identity.
-pub async fn toolkit_search(State(state): State<AppState>, request: Request) -> Response {
-    let now = now_seconds();
-    if let Err(err) = state
-        .service()
-        .authorize(
-            credentials(request.headers()),
-            ReadRoute::ToolkitSearch,
-            now,
-        )
-        .await
-    {
-        return ApiError::from(err).into_response();
-    }
-    let pairs = match parse_pairs(request.uri()) {
-        Ok(pairs) => pairs,
-        Err(err) => return err.into_response(),
-    };
-    let params = match toolkit_search_params(&pairs) {
-        Ok(params) => params,
-        Err(err) => return ApiError::from(err).into_response(),
-    };
-    let mcp = match require_mcp_service(&state) {
-        Ok(svc) => svc,
-        Err(err) => return err.into_response(),
-    };
-    match mcp.toolkit_search(&params).await {
-        Ok(payload) => json_response(&payload),
-        Err(err) => ApiError::from(err).into_response(),
-    }
-}
-
-/// Translates query-string pairs into the typed argument object consumed by
-/// `search_toolkit_catalog`. Unknown keys are rejected so typos do not
-/// silently degrade into an unscoped search.
-fn toolkit_search_params(pairs: &[(String, String)]) -> Result<Value, DomainError> {
-    let mut params = serde_json::Map::new();
-    let mut metadata_filters = serde_json::Map::new();
-    let mut query: Option<String> = None;
-    let mut seen = std::collections::BTreeSet::new();
-    for (key, value) in pairs {
-        if !seen.insert(key) {
-            return Err(DomainError::BadRequest(format!(
-                "duplicate parameter {key}"
-            )));
-        }
-        match key.as_str() {
-            "query" => {
-                if value.trim().is_empty() {
-                    return Err(DomainError::BadRequest("query must not be empty".into()));
-                }
-                query = Some(value.clone());
-            }
-            "task_id"
-            | "kind"
-            | "stage"
-            | "family_id"
-            | "shift_regime"
-            | "representation_kind"
-            | "target_shift_regime" => {
-                if value.trim().is_empty() {
-                    return Err(DomainError::BadRequest(format!("{key} must not be empty")));
-                }
-                params.insert(key.clone(), Value::String(value.clone()));
-            }
-            meta_key if meta_key.starts_with("meta.") => {
-                let field = &meta_key["meta.".len()..];
-                if field.is_empty() || value.trim().is_empty() {
-                    return Err(DomainError::BadRequest(format!(
-                        "{meta_key} must specify a non-empty metadata key and value"
-                    )));
-                }
-                metadata_filters.insert(field.to_string(), Value::String(value.clone()));
-            }
-            "only_importable" => {
-                // Strict booleans: an unrecognized value is a 400 rather than
-                // a silent drop of the filter (#520 review).
-                let flag = match value.trim().to_ascii_lowercase().as_str() {
-                    "1" | "true" | "yes" | "on" => true,
-                    "0" | "false" | "no" | "off" => false,
-                    _ => {
-                        return Err(DomainError::BadRequest(
-                            "only_importable must be a boolean".into(),
-                        ))
-                    }
-                };
-                params.insert(key.clone(), Value::Bool(flag));
-            }
-            "limit" | "offset" => {
-                let parsed = value
-                    .parse::<i64>()
-                    .map_err(|_| DomainError::BadRequest(format!("{key} must be an integer")))?;
-                params.insert(key.clone(), Value::from(parsed));
-            }
-            other => {
-                return Err(DomainError::BadRequest(format!(
-                    "unknown or retired parameter {other}; migrate topic-specific filters to \
-                     constrained meta.<key>=<value>"
-                )));
-            }
-        }
-    }
-    if !metadata_filters.is_empty() {
-        params.insert("metadata_filters".into(), Value::Object(metadata_filters));
-    }
-    let query = query.ok_or_else(|| DomainError::BadRequest("query is required".into()))?;
-    params.insert("query".to_string(), Value::String(query));
-    Ok(Value::Object(params))
 }

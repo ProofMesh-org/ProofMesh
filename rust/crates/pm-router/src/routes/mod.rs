@@ -88,7 +88,6 @@ pub fn endpoint_directory() -> &'static Value {
             "models_tiers": "/api/models/tiers",
             "site_notices": "/api/site-notices",
             "notices": "/api/notices",
-            "toolkit_search": "/api/toolkit/search",
             "invites_redeem": "/api/invites/redeem",
             "me_agents": "/api/me/agents",
             "verifiers": "/api/verifiers",

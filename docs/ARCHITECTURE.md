@@ -449,56 +449,8 @@ automatic prompt injection are enabled. This supplies the scoped local data path
 for #69/#118; semantic embeddings and the private-worker snippet protocol remain
 separate experiments requiring end-to-end evaluation.
 
-### Optional toolkit catalogue
+### Toolkit catalogue (retired)
 
-> **状态（#387 / #674）**：旧版 Python 控制面构建脚本 `scripts/build_toolkit_catalog.py` 与加载参数 `proofmesh serve --toolkit-catalog` 已退役；新的纯 Rust 离线快照构建与复核工具见 [TOOLKIT_SNAPSHOT.md](TOOLKIT_SNAPSHOT.md)。
-> `pm-host` 启动时从 `PROOFMESH_TOOLKIT_CATALOG` 加载部署提供的 JSON 文件（最高 64 MiB），用于全局与任务级目录查询。配置文件不可读或无效时启动失败。
+Lean 工具库目录与签名索引不再由主仓 `pm-service` 维护。`mcp/toolkit*`、`toolkit_snapshot` / `toolkit_review` 示例、`/api/toolkit/search` 路由以及 `PROOFMESH_TOOLKIT_CATALOG` 启动项已移除；外部工具库快照改为由研究台/外部工具写入通用项目知识接口 `POST/GET /api/v4/projects/{p}/knowledge`，主仓只保存通用的 `project_id + kind + metadata_json` 知识条目，不包含 Lean 语法或课题枚举。
 
-RFC #194 phase A 的只读目录覆盖可复用 Lean 套件、研究工具、文档与已知路线壁垒。原 Python 构建器会记录工具库 Git commit、来源仓库、Lean toolchain 与可选 Mathlib revision，拒绝未提交的检出改动（除非 `--allow-dirty` 搭配显式 `--revision`），并在原子替换输出文件前用与 Host 相同的严格校验器校验整份载荷（schema、字节上限、重复 ID 与本地路径检查）。 Embedded absolute paths use the
-shared `signatures` path predicate;
-repository-relative document paths remain allowed. The
-Host never fetches the source repository or reads toolkit files after startup.
-Local CLI database search uses a read-only PostgreSQL connection and never creates or migrates
-tables. The local CLI cannot observe online Worker coverage, so
-its catalogue results report `verifier_ready=false` with
-`verifier_ready_observed=false` and never claim `direct_import`; use the HTTP/MCP
-Host query for current coverage.
-
-Provers, Planners, and Admins can use `search_toolkit_catalog(query, task_id=None,
-kind=None, stage=None, only_importable=False, limit=5, offset=0)` plus the
-Schema v2 exact-match filters `family_id`, constrained `metadata_filters` (a bounded
-string map `<= 8` keys for research-bench-defined metadata tags), `shift_regime`,
-`representation_kind`, and `target_shift_regime`. Legacy topic-specific filter keys
-such as `parity_class` fail closed with `400 BadRequest` and a migration hint rather
-than being silently dropped. The REST equivalent is `GET /api/toolkit/search`
-(accepting `meta.<key>=<value>` for `metadata_filters` alongside the other Schema v2
-filter query parameters) and the client equivalent is
-`proofmesh-client search-toolkit QUERY --url URL`（本地 `proofmesh search-toolkit --db` 离线模式已随 #387 退役）。
-Search is deterministic and local, combines exact IDs and symbols with module,
-stage, tag, title, and bilingual summary matches, and keeps every page within 8192
-JSON bytes. `next_offset` continues pagination. The response exposes
-`uniformity_warning` (set when `target_shift_regime=reflected_all_even_N` but all
-hits lack that regime).
-
-When `task_id` is supplied, results use the same task import scope and environment
-coverage check as #196. `importable_in_task` reports the frozen `allowed_imports`
-scope, `verifier_ready` reports current authoritative Worker/build coverage, and
-`signature_index_ready` uses the loaded signature catalogue. `reuse_mode` is
-`direct_import` only when the module is both allowed and verifier-ready;
-otherwise kits are `reference_or_request_import`. Barriers are always
-`barrier_warning`. Literature entries (`kind="literature"`, carrying audited
-classic/frontier method digests) are annotated as `literature_reference` or,
-when `unrefereed=true` / `audit_status="VERIFIED_WITH_CAVEATS"` /
-`provenance_tier="HIGH_RISK_PREPRINT_OR_AI"`, as `literature_caveated`, so
-agents can study frontier techniques without treating unverified preprints as
-Lean axioms. `only_importable=true` filters to modules allowed by the task
-when a task is supplied. If a large result entry is compacted to fit the page
-budget, its task-scope, provenance, and verifier annotations and `reuse_mode`
-are preserved.
-The standalone Rust Host reads the frozen task scope from PostgreSQL. Without an authoritative
-coverage observer it returns `verifier_ready_observed=false`, `verifier_ready=false` and
-`reference_or_request_import` for kits. A task pin whose signature index is unavailable does
-not inherit signatures from the deployment index. When a compatibility upstream is configured,
-validated scoped queries for an available catalogue are forwarded for its coverage information.
-The response policy states that Lean remains the proof authority and reference
-text cannot authorize imports.
+Lean 骨架展开（`have` 洞解析与依赖规划）已迁至独立的 `ProofMesh-Bench-Lean4`；主仓只保留旧 v3 提交流程所需的片段安全校验，不再提供 `decompose_node` / `submit_skeleton` / `submit_refinement` 工具。

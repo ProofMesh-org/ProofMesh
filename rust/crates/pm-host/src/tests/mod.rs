@@ -5,7 +5,6 @@ mod goldbach_sync_backoff;
 mod http_mcp_contract_pg;
 mod mcp_planner_pg;
 mod settings_pg;
-mod toolkit_pg;
 mod verifier_pg;
 mod verifiers_admin_pg;
 mod worker_http;
@@ -130,7 +129,6 @@ fn unwired_config() -> HostConfig {
         worker_stale_window: Duration::from_secs(90),
         job_lease_ttl: Duration::from_secs(60),
         signature_index: None,
-        toolkit_catalog: None,
         mcp_lease_ttl: Duration::from_secs(1800),
         max_active_leases_per_member: None,
         planner_can_create_tasks: true,

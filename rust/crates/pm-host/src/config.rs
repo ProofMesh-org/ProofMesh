@@ -143,7 +143,6 @@ pub struct HostConfig {
     pub worker_stale_window: Duration,
     pub job_lease_ttl: Duration,
     pub signature_index: Option<std::path::PathBuf>,
-    pub toolkit_catalog: Option<std::path::PathBuf>,
     pub mcp_lease_ttl: Duration,
     pub max_active_leases_per_member: Option<i64>,
     pub planner_can_create_tasks: bool,
@@ -842,10 +841,6 @@ impl HostConfig {
             worker_stale_window: Duration::from_secs(worker_stale_secs),
             job_lease_ttl: Duration::from_secs(job_lease_ttl_secs),
             signature_index: lookup("PROOFMESH_IMPORT_SIGNATURE_INDEX")
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty())
-                .map(Into::into),
-            toolkit_catalog: lookup("PROOFMESH_TOOLKIT_CATALOG")
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
                 .map(Into::into),

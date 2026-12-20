@@ -208,10 +208,6 @@ pub fn build_router(state: AppState) -> Router {
             .route(
                 "/api/verification-jobs/{job_id}",
                 read_route_with_path!(routes::mcp::get_verification_job),
-            )
-            .route(
-                "/api/toolkit/search",
-                read_route!(routes::mcp::toolkit_search),
             );
     }
     if has_planner {

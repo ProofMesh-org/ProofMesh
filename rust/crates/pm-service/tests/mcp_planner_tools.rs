@@ -89,7 +89,7 @@ async fn planner_tools_are_listed_and_non_planners_are_rejected() {
         .iter()
         .filter_map(|tool| tool["name"].as_str())
         .collect();
-    assert_eq!(names.len(), 15);
+    assert_eq!(names.len(), 14);
     for tool in [
         "manage_task",
         "update_node",

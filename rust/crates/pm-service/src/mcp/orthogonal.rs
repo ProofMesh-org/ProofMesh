@@ -107,28 +107,11 @@ pub(super) fn resolve<'a>(
                 args: strip_key(args, "mode"),
             })
         }
-        "decompose_node" => {
-            let allowed = "skeleton, refinement";
-            let target = match require_discriminator(args, "mode", allowed)? {
-                "skeleton" => "submit_skeleton",
-                "refinement" => "submit_refinement",
-                _ => {
-                    return Err(DomainError::BadRequest(format!(
-                        "mode must be one of: {allowed}"
-                    )));
-                }
-            };
-            Ok(ResolvedTool {
-                target,
-                args: strip_key(args, "mode"),
-            })
-        }
         "search_knowledge" => {
-            let allowed = "signatures, imports, toolkit, lemmas";
+            let allowed = "signatures, imports, lemmas";
             let target = match require_discriminator(args, "scope", allowed)? {
                 "signatures" => "get_allowed_import_signatures",
                 "imports" => "search_task_imports",
-                "toolkit" => "search_toolkit_catalog",
                 "lemmas" => "search_verified_lemmas",
                 _ => {
                     return Err(DomainError::BadRequest(format!(

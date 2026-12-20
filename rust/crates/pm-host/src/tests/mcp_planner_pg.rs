@@ -47,13 +47,6 @@ async fn host_mcp_and_planner_routes_execute_end_to_end_in_postgres() {
                 "/tests/fixtures/signature-index.json"
             ),
         ),
-        (
-            "PROOFMESH_TOOLKIT_CATALOG",
-            concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/tests/fixtures/toolkit-catalog.json"
-            ),
-        ),
     ]))
     .unwrap();
     let rolled_back = HostConfig::from_lookup(lookup(&[
@@ -103,23 +96,11 @@ async fn check_mcp_planner(config: HostConfig, rolled_back: HostConfig, fixture:
 
     let app = build_host_router(&config).await.unwrap();
 
-    for (name, args, expected) in [
-        (
-            "search_toolkit_catalog",
-            json!({"query": "sieve"}),
-            "sieve-kit",
-        ),
-        (
-            "search_toolkit_catalog",
-            json!({"task_id": "task-1", "query": "sieve"}),
-            "sieve-kit",
-        ),
-        (
-            "search_task_imports",
-            json!({"task_id": "task-1", "query": "hostSignature"}),
-            "hostSignature",
-        ),
-    ] {
+    for (name, args, expected) in [(
+        "search_task_imports",
+        json!({"task_id": "task-1", "query": "hostSignature"}),
+        "hostSignature",
+    )] {
         let req = Request::post("/mcp")
             .header(header::AUTHORIZATION, "Bearer tok-ada")
             .header(header::CONTENT_TYPE, "application/json")

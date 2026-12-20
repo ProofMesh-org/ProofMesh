@@ -9,7 +9,7 @@ pub const DECOMPOSITION_GUIDANCE: &str = "Before decomposing, inspect task failu
     Treat papers as leads, never Lean axioms. Establish the mathematical route, test boundaries \
     and counterexamples, require strict Lean checks, and record difficulty and routing.";
 
-/// 13 canonical orthogonal MCP tools visible to Prover / Researcher / Instance
+/// 12 canonical orthogonal MCP tools visible to Prover / Researcher / Instance
 /// (and inherited by Planner / Admin). Shared tools (`list_work`, `inspect_task`,
 /// `replan_node`) narrow their advertised schema and strictly enforce per-view /
 /// per-action RBAC in `dispatch`.
@@ -18,7 +18,6 @@ pub const CANONICAL_PROVER_TOOLS: &[&str] = &[
     "manage_lease",
     "submit_proof",
     "get_verification_job",
-    "decompose_node",
     "save_checkpoint",
     "report_failure",
     "search_knowledge",
@@ -30,7 +29,7 @@ pub const CANONICAL_PROVER_TOOLS: &[&str] = &[
 ];
 
 /// 2 canonical orthogonal MCP tools visible exclusively to Planner and Admin.
-/// Combined with `CANONICAL_PROVER_TOOLS`, Planner/Admin see 15 orthogonal tools.
+/// Combined with `CANONICAL_PROVER_TOOLS`, Planner/Admin see 14 orthogonal tools.
 pub const CANONICAL_PLANNER_TOOLS: &[&str] = &["manage_task", "update_node"];
 
 /// 27 legacy Prover MCP tools kept callable as 1-release aliases in `tools/call`
@@ -47,7 +46,6 @@ pub const PROVER_TOOLS: &[&str] = &[
     "list_notes",
     "get_allowed_import_signatures",
     "search_task_imports",
-    "search_toolkit_catalog",
     "search_verified_lemmas",
     "list_failure_history",
     "list_open_nodes",
@@ -57,8 +55,6 @@ pub const PROVER_TOOLS: &[&str] = &[
     "verify_draft",
     "submit_proof",
     "get_verification_job",
-    "submit_skeleton",
-    "submit_refinement",
     "save_checkpoint",
     "report_failure",
     "renew_lease",
@@ -147,20 +143,6 @@ pub const LEGACY_TOOL_ALIASES: &[LegacyToolAlias] = &[
         retirement_target: "v4.1",
     },
     LegacyToolAlias {
-        legacy_name: "submit_skeleton",
-        canonical_replacement: "decompose_node(mode=\"skeleton\")",
-        min_role: "prover",
-        known_callers: "legacy Prover/Planner agents",
-        retirement_target: "v4.1",
-    },
-    LegacyToolAlias {
-        legacy_name: "submit_refinement",
-        canonical_replacement: "decompose_node(mode=\"refinement\")",
-        min_role: "prover",
-        known_callers: "legacy Prover/Planner agents",
-        retirement_target: "v4.1",
-    },
-    LegacyToolAlias {
         legacy_name: "get_allowed_import_signatures",
         canonical_replacement: "search_knowledge(scope=\"signatures\")",
         min_role: "prover",
@@ -172,13 +154,6 @@ pub const LEGACY_TOOL_ALIASES: &[LegacyToolAlias] = &[
         canonical_replacement: "search_knowledge(scope=\"imports\")",
         min_role: "prover",
         known_callers: "legacy Prover agents",
-        retirement_target: "v4.1",
-    },
-    LegacyToolAlias {
-        legacy_name: "search_toolkit_catalog",
-        canonical_replacement: "search_knowledge(scope=\"toolkit\")",
-        min_role: "prover",
-        known_callers: "legacy Prover/Planner agents, mcp_planner_pg",
         retirement_target: "v4.1",
     },
     LegacyToolAlias {

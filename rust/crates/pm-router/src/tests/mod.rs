@@ -1756,18 +1756,6 @@ impl McpControlService for StubMcp {
         self.authenticate_mcp(credentials, now).await
     }
 
-    async fn toolkit_search(&self, params: &Value) -> Result<Value, DomainError> {
-        if params.get("query").and_then(Value::as_str) == Some("boom") {
-            return Err(DomainError::BadRequest("boom".into()));
-        }
-        Ok(json!({
-            "available": true,
-            "query": params.get("query").and_then(Value::as_str).unwrap_or_default(),
-            "entries": [],
-            "next_offset": Value::Null,
-        }))
-    }
-
     async fn dispatch_mcp(
         &self,
         _session: &pm_service::mcp::McpSession,
@@ -2903,82 +2891,6 @@ async fn patrol_paths_register_only_with_the_patrol_group() {
         .0,
         StatusCode::NOT_FOUND
     );
-}
-
-#[tokio::test]
-async fn toolkit_search_route_requires_member_and_returns_catalog() {
-    let app = build_router(state_with(&RouteGroup::ALL).with_mcp_service(Some(Arc::new(StubMcp))));
-
-    // Anonymous -> 401 (member tier, same as /api/tasks).
-    let (status, _, _) = call(app.clone(), request("/api/toolkit/search?query=kit")).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
-
-    for token in ["verifier", "prover-instance"] {
-        let (status, _, _) = call(
-            app.clone(),
-            request_with_token("/api/toolkit/search?query=kit&task_id=T", token),
-        )
-        .await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
-    }
-
-    // Member -> 200 with the stub catalog payload.
-    let (status, _, body) = call(
-        app.clone(),
-        request_with_token("/api/toolkit/search?query=lean&limit=5", "member"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(json(&body)["query"], "lean");
-    assert_eq!(json(&body)["available"], true);
-
-    // Missing query -> 400; unknown parameter -> 400.
-    let (status, _, _) = call(
-        app.clone(),
-        request_with_token("/api/toolkit/search", "member"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    let (status, _, _) = call(
-        app.clone(),
-        request_with_token("/api/toolkit/search?query=kit&bogus=1", "member"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-
-    // POST is not taken over natively; without a fallback the router 404s.
-    let (status, _, _) = call(
-        app.clone(),
-        post_json("/api/toolkit/search", Some("member"), json!({})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-
-    // Strict only_importable: unknown value 400s, explicit false stays native (#520 review).
-    let (status, _, _) = call(
-        app.clone(),
-        request_with_token(
-            "/api/toolkit/search?query=kit&only_importable=maybe",
-            "member",
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    let (status, _, _) = call(
-        app.clone(),
-        request_with_token("/api/toolkit/search?query=kit&only_importable=0", "member"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-
-    // Scoped search executes natively.
-    let (status, _, body) = call(
-        app,
-        request_with_token("/api/toolkit/search?query=kit&task_id=T-1", "member"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(json(&body)["query"], "kit");
 }
 
 #[tokio::test]

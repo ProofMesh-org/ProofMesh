@@ -52,8 +52,6 @@ pub enum ReadRoute {
     Tasks,
     /// Public and member read-only browsing on `/api/v4/projects` (#969).
     ProjectsRead,
-    /// Member-level toolkit catalog search (`GET /api/toolkit/search`, #416 E).
-    ToolkitSearch,
     /// Cross-task leaderboard (`GET /api/leaderboard`, #416 E).
     Leaderboard,
     /// Cross-task dispatch queue (`GET /api/dispatch/queue`, #416 E).
@@ -177,7 +175,6 @@ impl AuthContext {
                 ReadRoute::Tasks
                     | ReadRoute::ProjectsRead
                     | ReadRoute::Runtime
-                    | ReadRoute::ToolkitSearch
                     | ReadRoute::PatrolQueue
                     | ReadRoute::SyncHealth
                     | ReadRoute::RefluxCongestion

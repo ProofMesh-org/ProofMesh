@@ -1,16 +1,15 @@
-//! MCP discovery contracts for the 15 canonical orthogonal tools (#876 / #975).
+//! MCP discovery contracts for the 14 canonical orthogonal tools (#876 / #975).
 //! Keep descriptions, required keys, and properties together. Never advertise
 //! an unknown tool as a zero-argument function.
 
 use super::catalog::{FAILURE_CLASSES, NOTE_KINDS};
 use super::signatures::{DEFAULT_RESULTS, MAX_QUERY_BYTES, MAX_RESULTS};
-use super::skeleton::{MAX_PROOF_BYTES, MAX_SKELETON_BYTES};
-use super::toolkit::{MAX_METADATA_FILTER_KEYS, REPRESENTATION_KINDS, SHIFT_REGIMES};
 use super::{McpSession, MAX_COMPILER_OBSERVATION_BYTES, MAX_TOKEN_COUNT};
 use pm_domain::{DISPATCH_PAUSE_CATEGORIES, MODEL_TIERS, NODE_DIFFICULTIES};
 use serde_json::{json, Value};
 
 type Contract = (&'static str, &'static [&'static str], Value);
+const MAX_PROOF_BYTES: usize = 2 * 1024 * 1024;
 
 fn nonempty() -> Value {
     json!({"type":"string","minLength":1,"pattern":r"\S"})
@@ -56,11 +55,6 @@ fn clearable_tier() -> Value {
     let mut tiers = MODEL_TIERS.to_vec();
     tiers.push("");
     json!({"type":"string","enum":tiers})
-}
-
-fn family_id() -> Value {
-    json!({"type":"string","minLength":1,"maxLength":128,
-           "pattern":"^[A-Za-z0-9][A-Za-z0-9._-]*$"})
 }
 
 fn proof() -> Value {
@@ -132,10 +126,7 @@ pub(super) fn definition(name: &str, session: &McpSession) -> Value {
     {
         required.push("agent_id");
     }
-    if matches!(
-        name,
-        "save_checkpoint" | "report_failure" | "submit_proof" | "decompose_node"
-    ) {
+    if matches!(name, "save_checkpoint" | "report_failure" | "submit_proof") {
         for key in ["tokens_used", "input_tokens", "output_tokens"] {
             properties[key] = json!({"type":"integer","minimum":0,"maximum":MAX_TOKEN_COUNT});
         }
@@ -186,28 +177,6 @@ fn contract(name: &str, is_planner: bool) -> Contract {
             &["job_id"],
             json!({"job_id":nonempty()}),
         ),
-        "decompose_node" => {
-            let mut child = child_spec();
-            child["properties"]["hypothesis_changes"] = strings();
-            child["properties"]["planner_guidance"] = json!({"type":"string"});
-            (
-                "Decompose a leased node using a skeleton with 1–8 named holes (mode='skeleton'; requires skeleton_proof, lease_epoch, submission_id) or explicit glue with 2–4 total children (mode='refinement'; requires glue_proof, child_specs). If glue is pending, retry with the original arguments.",
-                &["mode","node_id"],
-                json!({
-                    "mode":{"type":"string","enum":["skeleton","refinement"]},
-                    "node_id":nonempty(), "agent_id":nonempty(),
-                    "skeleton_proof":bounded(MAX_SKELETON_BYTES), "glue_proof":proof(),
-                    "child_specs":{"type":"array","maxItems":4,"items":child},
-                    "shared_child_ids":{"type":"array","maxItems":4,"items":nonempty()},
-                    "helpers":helpers(), "imports":modules(),
-                    "default_difficulty":{"type":"string","enum":["chore","normal"],"default":"chore"},
-                    "keep_fallback":{"type":"string","enum":["rollback","open"],"default":"rollback"},
-                    "keep_hole":nonempty(),
-                    "hole_dependencies":hole_map("Map hole names to parent dependency IDs.",strings()),
-                    "lease_epoch":epoch(), "submission_id":submission_id(), "version":epoch(),
-                }),
-            )
-        }
         "save_checkpoint" => (
             "Save work on a leased node (plain checkpoint/code or structured partial_code, helpers and note) and optionally release it.",
             &["node_id"],
@@ -239,19 +208,12 @@ fn contract(name: &str, is_planner: bool) -> Contract {
             }),
         ),
         "search_knowledge" => (
-            "Search ProofMesh knowledge bases: page task allowed import signatures (scope='signatures', requires task_id), search declarations in task imports (scope='imports', requires task_id and query), search toolkit/literature catalog (scope='toolkit', requires query), or search cluster-verified lemmas (scope='lemmas', requires query; limit 1–20).",
+            "Search ProofMesh knowledge bases: page task allowed import signatures (scope='signatures', requires task_id), search declarations in task imports (scope='imports', requires task_id and query), or search cluster-verified lemmas (scope='lemmas', requires query; limit 1–20).",
             &["scope"],
             json!({
-                "scope":{"type":"string","enum":["signatures","imports","toolkit","lemmas"]},
+                "scope":{"type":"string","enum":["signatures","imports","lemmas"]},
                 "task_id":bounded(512), "query":bounded(MAX_QUERY_BYTES),
                 "module_name":module_name(), "module_prefix":module_name(),
-                "kind":{"type":"string","enum":["kit","barrier","literature","research"]},
-                "stage":bounded(128), "only_importable":{"type":"boolean","default":false},
-                "family_id":family_id(),
-                "metadata_filters":metadata_filters_schema(),
-                "shift_regime":{"type":"string","enum":SHIFT_REGIMES},
-                "representation_kind":{"type":"string","enum":REPRESENTATION_KINDS},
-                "target_shift_regime":{"type":"string","enum":SHIFT_REGIMES},
                 "tag":nonempty(), "only_merged":{"type":"boolean","default":false},
                 "include_proof":{"type":"boolean","default":false},
                 "limit":{"type":"integer","minimum":1,"maximum":MAX_RESULTS,"default":DEFAULT_RESULTS},
@@ -413,25 +375,4 @@ fn co_planners() -> Value {
 
 fn tags() -> Value {
     json!({"type":"array","maxItems":16,"items":{"type":"string","maxLength":64}})
-}
-
-fn hole_map(description: &str, values: Value) -> Value {
-    // Hole names are supplied in skeleton_proof. Show one valid key to clients
-    // that only inspect properties, with the same contract for every other key.
-    json!({"type":"object","description":description,"maxProperties":8,
-           "properties":{"h1":values},"additionalProperties":values})
-}
-
-fn metadata_filters_schema() -> Value {
-    // Research benches define their own metadata keys; show one representative
-    // key for clients that require non-empty object properties alongside
-    // additionalProperties.
-    let value = family_id();
-    json!({
-        "type": "object",
-        "description": "Constrained exact-match research-bench metadata tags (up to 8 lowercase_snake keys).",
-        "maxProperties": MAX_METADATA_FILTER_KEYS,
-        "properties": {"classification": value},
-        "additionalProperties": value,
-    })
 }

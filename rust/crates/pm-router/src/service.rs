@@ -357,12 +357,6 @@ pub trait McpControlService: Send + Sync {
         job_id: &str,
         now: f64,
     ) -> Result<Value, DomainError>;
-
-    /// Toolkit catalog search for `GET /api/toolkit/search` (#416 E): the HTTP
-    /// surface of the `search_toolkit_catalog` MCP tool. `params` carries the
-    /// same keys as the MCP tool arguments (query, task_id, kind, stage,
-    /// only_importable, limit, offset) with JSON-typed values.
-    async fn toolkit_search(&self, params: &Value) -> Result<Value, DomainError>;
 }
 
 /// Planner control-plane boundary consumed by `/api/tasks`,

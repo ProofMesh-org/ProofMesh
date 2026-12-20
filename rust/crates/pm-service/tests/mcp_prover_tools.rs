@@ -270,13 +270,12 @@ async fn prover_tool_catalog_has_native_metadata_and_role_boundaries() {
             .await,
     );
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 13);
+    assert_eq!(tools.len(), 12);
     for name in [
         "claim_node",
         "manage_lease",
         "submit_proof",
         "get_verification_job",
-        "decompose_node",
         "save_checkpoint",
         "report_failure",
         "search_knowledge",

@@ -1,4 +1,4 @@
-//! End-to-end PostgreSQL 16 integration tests for the 15 canonical orthogonal MCP tools,
+//! End-to-end PostgreSQL 16 integration tests for the 14 canonical orthogonal MCP tools,
 //! strict RBAC parity across roles, and 1-release legacy alias compatibility (#876 / #975).
 
 mod mcp_common;
@@ -24,8 +24,8 @@ use pm_domain::{
 use pm_service::{
     auth::{AuthContext, VERIFIER_ROLES},
     mcp::{
-        planner_tools::PlannerToolsBackend, signatures::SignatureIndex, toolkit::ToolkitCatalog,
-        McpConfig, McpOutcome, McpService, McpSession,
+        planner_tools::PlannerToolsBackend, signatures::SignatureIndex, McpConfig, McpOutcome,
+        McpService, McpSession,
     },
 };
 use serde_json::{json, Value};
@@ -329,34 +329,11 @@ fn make_service(repo: RecordingRepo, native_decomposition: bool) -> McpService<R
         )
         .unwrap(),
     );
-    let toolkit = Arc::new(
-        ToolkitCatalog::from_json_str(
-            &json!({
-                "schema_version": 1,
-                "revision": "0123456789abcdef0123456789abcdef01234567",
-                "source_repo": "https://github.com/ProofMesh-org/ProofMesh",
-                "lean_toolchain": "leanprover/lean4:v4.14.0",
-                "mathlib_rev": null,
-                "entries": [
-                    {
-                        "id": "demo-kit",
-                        "kind": "kit",
-                        "stage": "sieve",
-                        "summary": "Demo orthogonal kit",
-                        "import": "Custom.Allowed"
-                    }
-                ]
-            })
-            .to_string(),
-        )
-        .unwrap(),
-    );
     let config = McpConfig {
         native_decomposition,
         ..McpConfig::default()
     }
     .with_signature_index(sig_index)
-    .with_toolkit_catalog(toolkit)
     .with_planner_tools(Arc::new(RecordingPlannerBackend));
     McpService::new(repo, config)
 }
@@ -410,8 +387,8 @@ async fn build_fixture(
 }
 
 #[tokio::test]
-async fn all_15_orthogonal_tools_route_every_mode_view_scope_and_action() {
-    let Some((fx, repo, svc)) = build_fixture(true).await else {
+async fn all_14_orthogonal_tools_route_every_mode_view_scope_and_action() {
+    let Some((fx, _repo, svc)) = build_fixture(true).await else {
         return;
     };
     let prover = session("ada", "prover");
@@ -481,65 +458,6 @@ async fn all_15_orthogonal_tools_route_every_mode_view_scope_and_action() {
     let bad_mode = json!({"mode": "bogus", "node_id": "n_direct", "proof_body": "by trivial"});
     call_bad(&svc, &prover, "submit_proof", bad_mode, "submit_proof").await;
 
-    // 5. decompose_node: skeleton (with legacy replay parity) + refinement.
-    let args = json!({"node_id": "n_skel", "agent_id": "ada:1"});
-    let skel_lease = call_ok(&svc, &prover, "claim_node", args).await;
-    let skel_args = json!({
-        "mode": "skeleton",
-        "node_id": "n_skel",
-        "agent_id": "ada:1",
-        "lease_epoch": skel_lease["lease_epoch"],
-        "submission_id": "orth-skel-1",
-        "skeleton_proof": "by\n  have h1 : True := by sorry\n  exact h1"
-    });
-    let skel_out = call_ok(&svc, &prover, "decompose_node", skel_args).await;
-    assert_eq!(skel_out["status"], "DECOMPOSED");
-    assert_eq!(skel_out["replayed"], false);
-    let replay_args = json!({
-        "node_id": "n_skel",
-        "agent_id": "ada:1",
-        "lease_epoch": skel_lease["lease_epoch"],
-        "submission_id": "orth-skel-1",
-        "skeleton_proof": "by\n  have h1 : True := by sorry\n  exact h1"
-    });
-    let legacy_replay = call_ok(&svc, &prover, "submit_skeleton", replay_args).await;
-    assert_eq!(legacy_replay["replayed"], true);
-
-    let args = json!({"node_id": "n_refine", "agent_id": "ada:1"});
-    let ref_lease = call_ok(&svc, &prover, "claim_node", args).await;
-    let ref_args = json!({
-        "mode": "refinement",
-        "node_id": "n_refine",
-        "agent_id": "ada:1",
-        "lease_epoch": ref_lease["lease_epoch"],
-        "submission_id": "orth-ref-1",
-        "glue_proof": "by exact c_orth",
-        "child_specs": [{"node_id": "c_orth", "statement": "True"}],
-        "shared_child_ids": ["n_shared"]
-    });
-    let ref_out = call_ok(&svc, &prover, "decompose_node", ref_args).await;
-    assert_eq!(ref_out["status"], "DECOMPOSED");
-    for bad in [
-        json!({"node_id": "n_direct"}),
-        json!({"mode": "bogus", "node_id": "n_direct"}),
-    ] {
-        call_bad(&svc, &prover, "decompose_node", bad, "decompose_node").await;
-    }
-
-    // native_decomposition=false gate is preserved on decompose_node.
-    let svc_no_decomp = make_service(repo.clone(), false);
-    let gated_args = json!({
-        "mode": "skeleton",
-        "node_id": "n_skel",
-        "skeleton_proof": "by sorry",
-        "lease_epoch": 1,
-        "submission_id": "s1"
-    });
-    let unavail = call_raw(&svc_no_decomp, &prover, "decompose_node", gated_args).await;
-    assert_eq!(unavail["result"]["isError"], true);
-    let unavail_text = unavail["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(unavail_text.contains("native decomposition"));
-
     // 6 & 7. save_checkpoint + report_failure.
     let args = json!({"node_id": "n_direct", "agent_id": "ada:1", "partial_code": "by trivial"});
     let ckpt = call_ok(&svc, &prover, "save_checkpoint", args).await;
@@ -553,16 +471,13 @@ async fn all_15_orthogonal_tools_route_every_mode_view_scope_and_action() {
     let fail = call_ok(&svc, &prover, "report_failure", args).await;
     assert_eq!(fail["status"], "OPEN");
 
-    // 8. search_knowledge: signatures, imports, toolkit, lemmas + bad scope.
+    // 8. search_knowledge: signatures, imports, lemmas + bad scope.
     let args = json!({"scope": "signatures", "task_id": "t1"});
     let sigs = call_ok(&svc, &prover, "search_knowledge", args).await;
     assert_eq!(sigs["signatures"][0]["name"], "demo_lemma");
     let args = json!({"scope": "imports", "task_id": "t1", "query": "demo_lemma"});
     let imp = call_ok(&svc, &prover, "search_knowledge", args).await;
     assert_eq!(imp["signatures"][0]["name"], "demo_lemma");
-    let args = json!({"scope": "toolkit", "query": "demo"});
-    let tk = call_ok(&svc, &prover, "search_knowledge", args).await;
-    assert_eq!(tk["entries"][0]["id"], "demo-kit");
     let args = json!({"scope": "lemmas", "query": "n_verified"});
     let lemmas = call_ok(&svc, &prover, "search_knowledge", args).await;
     assert_eq!(lemmas["results"][0]["node_id"], "n_verified");
@@ -794,13 +709,13 @@ async fn strict_rbac_parity_blocks_every_privilege_escalation_across_roles() {
         }
     }
 
-    // Instance sessions only see 13 prover tools even if primary_role is planner.
+    // Instance sessions only see 12 prover tools even if primary_role is planner.
     let inst = instance_session("ada", "planner");
     let list_req = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
     let McpOutcome::Reply(listed) = svc.dispatch(&inst, &list_req, 1_000.0).await else {
         panic!("expected reply");
     };
-    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 13);
+    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 12);
 
     let inst_prover = instance_session("ada", "prover");
     let args = json!({"view": "open_nodes", "task_id": "t1"});
@@ -861,7 +776,7 @@ async fn legacy_aliases_remain_callable_while_absent_from_tools_list() {
         .iter()
         .map(|t| t["name"].as_str().unwrap().to_owned())
         .collect();
-    assert_eq!(advertised.len(), 15);
+    assert_eq!(advertised.len(), 14);
 
     assert!(!advertised.contains("claim_next_node"));
     let args = json!({"agent_id": "root:1", "task_id": "t1"});
@@ -894,7 +809,6 @@ async fn legacy_aliases_remain_callable_while_absent_from_tools_list() {
             "search_task_imports",
             json!({"task_id": "t1", "query": "demo"}),
         ),
-        ("search_toolkit_catalog", json!({"query": "demo"})),
         ("search_verified_lemmas", json!({"query": "n_verified"})),
         ("list_failure_history", json!({"task_id": "t1"})),
         ("list_open_nodes", json!({"task_id": "t1"})),

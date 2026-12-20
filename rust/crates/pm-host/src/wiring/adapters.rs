@@ -271,10 +271,6 @@ where
         self.mcp.dispatch(session, message, now).await
     }
 
-    async fn toolkit_search(&self, params: &Value) -> Result<Value, DomainError> {
-        self.mcp.toolkit_catalog_search(params).await
-    }
-
     async fn enqueue_verification_job(
         &self,
         session: &McpSession,

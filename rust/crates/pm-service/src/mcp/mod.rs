@@ -10,11 +10,6 @@ mod prover_tools;
 pub mod signatures;
 pub mod skeleton;
 mod tool_schema;
-pub mod toolkit;
-mod toolkit_annotate;
-pub mod toolkit_ops;
-mod toolkit_preconditions;
-mod toolkit_validate;
 
 use crate::auth::{AuthContext, VERIFIER_ROLES};
 use crate::live::tiers::{normalize_harness, normalize_model_id};
@@ -28,20 +23,19 @@ use crate::mcp::signatures::{
     extension_module, signature_index_ready, tokenize_needle, SignatureError, SignatureIndex,
     DEFAULT_RESULTS, MAX_QUERY_BYTES,
 };
-use crate::mcp::skeleton::{check_scoped_fragment, expand_skeleton, validate_module_names};
-use crate::mcp::toolkit::{ToolkitCatalog, ToolkitSearchFilters};
+use crate::mcp::skeleton::{check_scoped_fragment, validate_module_names};
 use crate::workbench::{
     failure_summary, solvability, tags as split_paused_tags, BaseImportsOnly, ImportEvidence,
     ImportReadiness,
 };
 use pm_data::{DataError, McpProverRepository, NodeWriteRepository};
 use pm_domain::{
-    clean_planner_text, ChildNodeSpec, ClaimNextNodeRequest, ClaimNodeRequest,
-    CommitDecompositionRequest, DomainError, EnqueueVerificationJobRequest, ListNotesQuery,
-    ModuleSolvability, NodeSummaryRecord, OverviewNegativeCacheRecord, OverviewNodeRecord,
-    PostNoteRequest, PublicVerificationJobRecord, RenewLeaseRequest, ReportFailureRequest,
-    ReportPresenceRequest, SaveCheckpointRequest, SearchVerifiedLemmasQuery,
-    TaskFailureClassRecord, TaskOverviewBundle, TaskSolvability, TaskSummaryRecord, HOST_VERSION,
+    clean_planner_text, ClaimNextNodeRequest, ClaimNodeRequest, DomainError,
+    EnqueueVerificationJobRequest, ListNotesQuery, ModuleSolvability, NodeSummaryRecord,
+    OverviewNegativeCacheRecord, OverviewNodeRecord, PostNoteRequest, PublicVerificationJobRecord,
+    RenewLeaseRequest, ReportFailureRequest, ReportPresenceRequest, SaveCheckpointRequest,
+    SearchVerifiedLemmasQuery, TaskFailureClassRecord, TaskOverviewBundle, TaskSolvability,
+    TaskSummaryRecord, HOST_VERSION,
 };
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -139,7 +133,6 @@ pub struct McpConfig {
     pub native_decomposition: bool,
     pub model_tiers: ModelTierCatalog,
     pub signature_index: Arc<SignatureIndex>,
-    pub toolkit_catalog: Arc<ToolkitCatalog>,
     pub import_evidence: Arc<dyn ImportEvidence>,
     pub observed_verifier_ready: bool,
     pub planner_tools: Option<Arc<dyn PlannerToolsBackend>>,
@@ -171,7 +164,6 @@ impl Default for McpConfig {
             native_decomposition: false,
             model_tiers: ModelTierCatalog::default(),
             signature_index: Arc::new(SignatureIndex::empty()),
-            toolkit_catalog: Arc::new(ToolkitCatalog::empty_unavailable()),
             import_evidence: Arc::new(BaseImportsOnly),
             observed_verifier_ready: false,
             planner_tools: None,
@@ -182,11 +174,6 @@ impl Default for McpConfig {
 impl McpConfig {
     pub fn with_signature_index(mut self, index: Arc<SignatureIndex>) -> Self {
         self.signature_index = index;
-        self
-    }
-
-    pub fn with_toolkit_catalog(mut self, catalog: Arc<ToolkitCatalog>) -> Self {
-        self.toolkit_catalog = catalog;
         self
     }
 
@@ -744,83 +731,6 @@ const NOTE_ONLY_CHECKPOINT_WARNING: &str =
 mod jobs;
 use jobs::*;
 pub use jobs::{ProofDeliveryCommand, ProofDeliveryOperation};
-
-fn parse_child_specs(args: &Value) -> Result<Vec<ChildNodeSpec>, DomainError> {
-    let Some(items) = args.get("child_specs").and_then(Value::as_array) else {
-        return Err(DomainError::BadRequest(
-            "child_specs must be an array".into(),
-        ));
-    };
-    let mut out = Vec::with_capacity(items.len());
-    for item in items {
-        let Some(obj) = item.as_object() else {
-            return Err(DomainError::BadRequest(
-                "each child_spec must be an object".into(),
-            ));
-        };
-        let node_id = obj
-            .get("node_id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| DomainError::BadRequest("child_spec.node_id is required".into()))?;
-        let statement = obj
-            .get("statement")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| DomainError::BadRequest("child_spec.statement is required".into()))?;
-        check_scoped_fragment(statement, "child_spec.statement", false)?;
-        let difficulty = obj
-            .get("difficulty")
-            .and_then(Value::as_str)
-            .unwrap_or("normal");
-        if !matches!(difficulty, "hard" | "normal" | "chore") {
-            return Err(DomainError::BadRequest(
-                "child_spec.difficulty must be hard, normal, or chore".into(),
-            ));
-        }
-        let min_tier = match obj.get("min_tier") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(s)) if matches!(s.as_str(), "S" | "A" | "B" | "C") => {
-                Some(s.clone())
-            }
-            Some(_) => {
-                return Err(DomainError::BadRequest(
-                    "child_spec.min_tier must be S, A, B, or C".into(),
-                ))
-            }
-        };
-        let preferred_tier = match obj.get("preferred_tier") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(s)) if matches!(s.as_str(), "S" | "A" | "B" | "C") => {
-                Some(s.clone())
-            }
-            Some(_) => {
-                return Err(DomainError::BadRequest(
-                    "child_spec.preferred_tier must be S, A, B, or C".into(),
-                ))
-            }
-        };
-        let item_val = Value::Object(obj.clone());
-        let imports = validate_module_names(&optional_str_list(&item_val, "imports")?)?;
-        out.push(ChildNodeSpec {
-            node_id: node_id.to_string(),
-            hole_name: None,
-            statement: statement.to_string(),
-            imports,
-            depends_on: optional_str_list(&item_val, "depends_on")?,
-            difficulty: difficulty.to_string(),
-            min_tier,
-            preferred_tier,
-            hypothesis_changes: optional_str_list(&item_val, "hypothesis_changes")?,
-            planner_guidance: obj
-                .get("planner_guidance")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string(),
-        });
-    }
-    Ok(out)
-}
 
 mod dispatch;
 mod knowledge;
