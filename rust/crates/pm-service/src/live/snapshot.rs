@@ -485,3 +485,16 @@ fn python_json(v: &Value, out: &mut String) {
         _ => out.push_str(&v.to_string()),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clip_snapshot_text_strips_nul_control_chars_on_char_boundaries() {
+        let raw = format!("\u{0}{}\n", "é".repeat(80));
+        let clipped = clip_snapshot_text(&raw, 64, &[]);
+        assert_eq!(clipped, "é".repeat(32));
+        assert_eq!(clipped.len(), 64);
+    }
+}

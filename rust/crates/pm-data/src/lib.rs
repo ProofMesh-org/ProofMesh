@@ -26,7 +26,7 @@ pub use migrate::{
     apply_schema_migrations, embedded_schema_bundle, ensure_migration_schema, load_schema_bundle,
     migration_checksum, MigrationError, SCHEMA_BUNDLE_FORMAT,
 };
-pub use mock::{MockNodeWriteRepo, MockRepo};
+pub use mock::MockNodeWriteRepo;
 pub use notify::{queue_channel_for_schema, PgQueueNotifier, QUEUE_NOTIFY_CHANNEL};
 pub use oauth::*;
 pub use pool::{PgPoolConfig, PgPoolHandle};
@@ -125,5 +125,25 @@ mod tests {
         let repo = MockSystemRepository::new(info.clone());
         assert!(repo.is_wired());
         assert_eq!(repo.runtime_info().expect("mock runtime"), info);
+    }
+
+    #[tokio::test]
+    async fn pg_system_metadata_is_available_before_the_first_connection() {
+        let info = RuntimeInfo {
+            service: SERVICE_NAME.to_string(),
+            version: HOST_VERSION.to_string(),
+            api_mode: "headless".to_string(),
+            database_backend: "postgresql".to_string(),
+            backend: "lean".to_string(),
+            verifier_mode: "remote".to_string(),
+            public_dashboard: true,
+            auth_required: true,
+            github_login: true,
+            endpoints: RuntimeEndpoints::default(),
+        };
+        let pool = PgPoolHandle::connect_lazy(&PgPoolConfig::default()).unwrap();
+        let repo = PgSystemRepository::new(pool, info.clone());
+        assert!(repo.is_wired());
+        assert_eq!(repo.runtime_info().unwrap(), info);
     }
 }

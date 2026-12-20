@@ -212,4 +212,20 @@ mod tests {
         let missing = DataError::from(sqlx::Error::RowNotFound);
         assert_eq!(missing, DataError::NotFound("not found".into()));
     }
+
+    #[test]
+    fn error_mapping() {
+        use DataError::*;
+        let msg = || "detail".to_string();
+        for (err, expected) in [
+            (NotFound(msg()), DomainError::NotFound(msg())),
+            (Conflict(msg()), DomainError::Conflict(msg())),
+            (PoolTimeout(msg()), DomainError::ServiceUnavailable(msg())),
+            (Unavailable(msg()), DomainError::ServiceUnavailable(msg())),
+            (Query(msg()), DomainError::Internal(msg())),
+            (Decode(msg()), DomainError::Internal(msg())),
+        ] {
+            assert_eq!(err.into_domain(), expected);
+        }
+    }
 }

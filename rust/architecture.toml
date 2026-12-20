@@ -18,7 +18,7 @@
 "crates/pm-data/src/mock/nodes.rs" = 1914
 
 [mock]
-"crates/pm-data/src/mock/mod.rs" = 632
+"crates/pm-data/src/mock/mod.rs" = 4
 "crates/pm-data/src/mock/nodes.rs" = 1914
 
 [topic]

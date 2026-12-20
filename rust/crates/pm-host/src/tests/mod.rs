@@ -110,14 +110,65 @@ fn prover_auth() -> AuthContext {
     }
 }
 
-fn mock_registry_service(
+async fn run_with_pg_pool<F, Fut>(prefix: &str, f: F)
+where
+    F: FnOnce(pm_data::PgPoolHandle) -> Fut + 'static,
+    Fut: std::future::Future<Output = ()> + 'static,
+{
+    use pm_data::{PgPoolConfig, PgPoolHandle};
+
+    let required = std::env::var("PROOFMESH_REQUIRE_PG_TEST").ok().as_deref() == Some("1");
+    let dsn = match std::env::var("PROOFMESH_DATABASE_URL") {
+        Ok(dsn) if !dsn.trim().is_empty() => dsn,
+        _ if required => {
+            panic!("PROOFMESH_REQUIRE_PG_TEST=1 requires PROOFMESH_DATABASE_URL to be set")
+        }
+        _ => return,
+    };
+    let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
+        .await
+        .unwrap();
+    let suffix: String = sqlx::query_scalar("SELECT replace(gen_random_uuid()::text, '-', '')")
+        .fetch_one(admin.pool())
+        .await
+        .unwrap();
+    let schema = format!("{prefix}_{suffix}");
+    pm_data::ensure_migration_schema(&admin, &schema)
+        .await
+        .unwrap();
+    let fixture_config = PgPoolConfig::new(dsn).with_schema(&schema);
+    let local = tokio::task::LocalSet::new();
+    let result = local
+        .run_until(local.spawn_local(async move {
+            let pool = PgPoolHandle::connect(&fixture_config).await.unwrap();
+            pm_data::apply_schema_migrations(
+                &pool,
+                &pm_data::load_schema_bundle().unwrap(),
+                pm_router::now_seconds(),
+            )
+            .await
+            .unwrap();
+            f(pool.clone()).await;
+            pool.close().await;
+        }))
+        .await;
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+    admin.close().await;
+    result.unwrap();
+}
+
+fn pg_registry_service(
+    pool: pm_data::PgPoolHandle,
     ttl: Duration,
     health_extras: HealthExtras,
-) -> Arc<RegistryService<pm_data::MockRepo, pm_data::MockSystemRepository>> {
+) -> Arc<RegistryService<pm_data::PgRepositories, pm_data::PgSystemRepository>> {
     let info = runtime_info(&unwired_config());
     let registry = ServiceRegistry::new(
-        pm_data::MockRepo::new(info.clone()),
-        pm_data::MockSystemRepository::new(info),
+        pm_data::PgRepositories::new(pool.clone()),
+        pm_data::PgSystemRepository::new(pool, info),
         token_config(&unwired_config()),
         TierConfig::default(),
     );
@@ -126,23 +177,27 @@ fn mock_registry_service(
 
 #[tokio::test]
 async fn health_reports_verifier_extras() {
-    let service = mock_registry_service(
-        Duration::from_secs(2),
-        HealthExtras {
-            l1_sandbox: "docker".to_string(),
-            unsafe_host_l1: true,
-            metacognition: true,
-        },
-    );
-    let payload = service
-        .health(&prover_auth())
-        .await
-        .expect("health payload");
-    assert_eq!(payload["ok"], true);
-    assert_eq!(payload["member_id"], "Ada");
-    assert_eq!(payload["l1_sandbox"], "docker");
-    assert_eq!(payload["unsafe_host_l1"], true);
-    assert_eq!(payload["metacognition"], true);
+    run_with_pg_pool("pm_host_health", |pool| async move {
+        let service = pg_registry_service(
+            pool,
+            Duration::from_secs(2),
+            HealthExtras {
+                l1_sandbox: "docker".to_string(),
+                unsafe_host_l1: true,
+                metacognition: true,
+            },
+        );
+        let payload = service
+            .health(&prover_auth())
+            .await
+            .expect("health payload");
+        assert_eq!(payload["ok"], true);
+        assert_eq!(payload["member_id"], "Ada");
+        assert_eq!(payload["l1_sandbox"], "docker");
+        assert_eq!(payload["unsafe_host_l1"], true);
+        assert_eq!(payload["metacognition"], true);
+    })
+    .await;
 }
 
 fn snapshot(n: usize) -> LiveSnapshot {
@@ -246,52 +301,57 @@ async fn anonymous_live_expiry_changes_bytes_even_when_weak_etag_matches() {
 
 #[tokio::test]
 async fn anonymous_live_snapshot_cache_never_shares_member_responses() {
-    let service = mock_registry_service(
-        Duration::from_secs(60),
-        HealthExtras {
-            l1_sandbox: "none".into(),
-            unsafe_host_l1: false,
-            metacognition: false,
-        },
-    );
-    let anon = AuthContext::default();
-    let member = prover_auth();
-    let full = pm_service::live::LiveSections::Dashboard {
-        tasks_summary: true,
-        leaderboards: true,
-    };
-    for (auth, now, public, expected) in [
-        (&anon, 100., true, 100.),
-        (&member, 101., false, 101.),
-        (&member, 102., true, 102.),
-        (&anon, 103., true, 100.),
-    ] {
-        let live = service
-            .cluster_live(auth, now, public, None, 90., full)
+    run_with_pg_pool("pm_host_cache", |pool| async move {
+        let service = pg_registry_service(
+            pool,
+            Duration::from_secs(60),
+            HealthExtras {
+                l1_sandbox: "none".into(),
+                unsafe_host_l1: false,
+                metacognition: false,
+            },
+        );
+        let anon = AuthContext::default();
+        let member = prover_auth();
+        let full = pm_service::live::LiveSections::Dashboard {
+            tasks_summary: true,
+            leaderboards: true,
+        };
+        for (auth, now, public, expected) in [
+            (&anon, 100., true, 100.),
+            (&member, 101., false, 101.),
+            (&member, 102., true, 102.),
+            (&anon, 103., true, 100.),
+        ] {
+            let live = service
+                .cluster_live(auth, now, public, None, 90., full)
+                .await
+                .unwrap();
+            let payload: serde_json::Value =
+                serde_json::from_slice(&live.json_bytes().unwrap()).unwrap();
+            assert_eq!(payload["runtime"]["server_time"], expected);
+        }
+        let online = service
+            .cluster_live(
+                &anon,
+                104.,
+                true,
+                None,
+                90.,
+                pm_service::live::LiveSections::Online,
+            )
             .await
             .unwrap();
         let payload: serde_json::Value =
-            serde_json::from_slice(&live.json_bytes().unwrap()).unwrap();
-        assert_eq!(payload["runtime"]["server_time"], expected);
-    }
-    let online = service
-        .cluster_live(
-            &anon,
-            104.,
-            true,
-            None,
-            90.,
-            pm_service::live::LiveSections::Online,
-        )
-        .await
-        .unwrap();
-    let payload: serde_json::Value = serde_json::from_slice(&online.json_bytes().unwrap()).unwrap();
-    assert!(payload.get("runtime").is_none());
-    assert!(payload.get("online").is_some());
-    assert!(service
-        .cluster_live(&anon, 104., false, None, 90., full)
-        .await
-        .is_err());
+            serde_json::from_slice(&online.json_bytes().unwrap()).unwrap();
+        assert!(payload.get("runtime").is_none());
+        assert!(payload.get("online").is_some());
+        assert!(service
+            .cluster_live(&anon, 104., false, None, 90., full)
+            .await
+            .is_err());
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -1151,66 +1211,71 @@ fn phase_two_config_enables_verifiers_metrics_and_background_tasks() {
 
 #[tokio::test]
 async fn admin_settings_route_fails_closed_when_unwired_or_disabled() {
-    use axum::http::header;
-    use pm_router::{build_router, AppState};
-    use pm_service::auth::{StaticMember, StaticTokenConfig};
+    run_with_pg_pool("pm_host_set", |pool| async move {
+        use axum::http::header;
+        use pm_router::{build_router, AppState};
+        use pm_service::auth::{StaticMember, StaticTokenConfig};
 
-    let mut cfg = StaticTokenConfig {
-        host_token: Some("tok-host".to_string()),
-        public_dashboard: true,
-        ..Default::default()
-    };
-    cfg.members.insert(
-        "tok-admin".to_string(),
-        StaticMember {
-            member_id: "Ops".to_string(),
-            roles: vec!["admin".to_string()],
-        },
-    );
+        let mut cfg = StaticTokenConfig {
+            host_token: Some("tok-host".to_string()),
+            public_dashboard: true,
+            ..Default::default()
+        };
+        cfg.members.insert(
+            "tok-admin".to_string(),
+            StaticMember {
+                member_id: "Ops".to_string(),
+                roles: vec!["admin".to_string()],
+            },
+        );
 
-    let info = runtime_info(&unwired_config());
-    let registry = Arc::new(ServiceRegistry::new(
-        pm_data::MockRepo::new(info.clone()),
-        pm_data::MockSystemRepository::new(info),
-        cfg,
-        TierConfig::default(),
-    ));
-    let read_service: Arc<dyn ReadService> = Arc::new(RegistryService::new(
-        registry,
-        Duration::from_secs(2),
-        HealthExtras {
-            l1_sandbox: "remote".to_string(),
-            unsafe_host_l1: false,
-            metacognition: false,
-        },
-    ));
-    let get = |token: &str| {
-        Request::builder()
-            .uri("/api/admin/settings")
-            .header(header::AUTHORIZATION, format!("Bearer {token}"))
-            .body(Body::empty())
-            .expect("get request")
-    };
-
-    // Without a wired settings service the route fails closed with 503.
-    let unwired_app = build_router(
-        AppState::new(read_service).with_routes([RouteGroup::AdminControl].into_iter().collect()),
-    );
-    let (status, _, _) = call(unwired_app, get("tok-admin")).await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-
-    // Dropping the AdminControl group leaves the route unregistered (404).
-    let rolled_back_app = build_router(
-        AppState::new(mock_registry_service(
+        let info = runtime_info(&unwired_config());
+        let registry = Arc::new(ServiceRegistry::new(
+            pm_data::PgRepositories::new(pool.clone()),
+            pm_data::PgSystemRepository::new(pool.clone(), info),
+            cfg,
+            TierConfig::default(),
+        ));
+        let read_service: Arc<dyn ReadService> = Arc::new(RegistryService::new(
+            registry,
             Duration::from_secs(2),
             HealthExtras {
                 l1_sandbox: "remote".to_string(),
                 unsafe_host_l1: false,
                 metacognition: false,
             },
-        ))
-        .with_routes(RouteGroup::PHASE_ONE.into_iter().collect()),
-    );
-    let (status, _, _) = call(rolled_back_app, get("tok-admin")).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+        ));
+        let get = |token: &str| {
+            Request::builder()
+                .uri("/api/admin/settings")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .expect("get request")
+        };
+
+        // Without a wired settings service the route fails closed with 503.
+        let unwired_app = build_router(
+            AppState::new(read_service)
+                .with_routes([RouteGroup::AdminControl].into_iter().collect()),
+        );
+        let (status, _, _) = call(unwired_app, get("tok-admin")).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+
+        // Dropping the AdminControl group leaves the route unregistered (404).
+        let rolled_back_app = build_router(
+            AppState::new(pg_registry_service(
+                pool,
+                Duration::from_secs(2),
+                HealthExtras {
+                    l1_sandbox: "remote".to_string(),
+                    unsafe_host_l1: false,
+                    metacognition: false,
+                },
+            ))
+            .with_routes(RouteGroup::PHASE_ONE.into_iter().collect()),
+        );
+        let (status, _, _) = call(rolled_back_app, get("tok-admin")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    })
+    .await;
 }

@@ -195,6 +195,3 @@ mod tests {
         assert_eq!(service.runtime().expect("runtime"), expected);
     }
 }
-
-#[cfg(test)]
-mod phase_one_tests;

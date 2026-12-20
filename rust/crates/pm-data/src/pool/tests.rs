@@ -88,3 +88,24 @@ async fn cancelled_begin_does_not_leave_the_next_borrower_read_only() {
     reader.rollback().await.unwrap();
     pool.close().await;
 }
+
+#[test]
+fn schema_names() {
+    for name in ["pm_test_1", "_private", "CaseSensitive"] {
+        assert!(PgPoolConfig::default().with_schema(name).validate().is_ok());
+    }
+    for name in [
+        "",
+        "a b",
+        "a\"b",
+        "x; DROP TABLE tasks",
+        "0schema",
+        "a.b",
+        &"s".repeat(64),
+    ] {
+        assert!(PgPoolConfig::default()
+            .with_schema(name)
+            .validate()
+            .is_err());
+    }
+}
