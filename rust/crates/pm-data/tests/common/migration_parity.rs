@@ -136,8 +136,8 @@ pub async fn replay_indexes(pool: &PgPoolHandle, bundle: &SchemaMigrationBundle)
         for name in [
             "summary_on_insert",
             "summary_on_update",
-            "clear_participant_budget",
             "release_verifier_slot",
+            "internal_score_events_append_only_trigger",
         ] {
             let found: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid
@@ -150,6 +150,19 @@ pub async fn replay_indexes(pool: &PgPoolHandle, bundle: &SchemaMigrationBundle)
             .unwrap();
             assert!(found, "missing {name}");
         }
+        let retired_budget_trigger: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid
+             JOIN pg_namespace n ON n.oid=c.relnamespace
+             WHERE n.nspname=current_schema() AND NOT t.tgisinternal
+               AND t.tgname='clear_participant_budget')",
+        )
+        .fetch_one(db)
+        .await
+        .unwrap();
+        assert!(
+            !retired_budget_trigger,
+            "migration 0019 must drop clear_participant_budget"
+        );
         if pass == 0 {
             for (name, _, _) in indexes {
                 sqlx::query(&format!("DROP INDEX {name}"))
