@@ -223,18 +223,6 @@ impl ReadService for StubService {
     ) -> Result<Value, DomainError> {
         Ok(json!({"backend": "lean", "queue": []}))
     }
-
-    async fn sync_health(&self, _auth: &AuthContext) -> Result<Value, DomainError> {
-        Ok(json!({"schema_version": 1}))
-    }
-
-    async fn reflux_congestion(&self, _auth: &AuthContext) -> Result<Value, DomainError> {
-        Ok(json!({"schema_version": 1}))
-    }
-
-    async fn task_breaker(&self, _auth: &AuthContext) -> Result<Value, DomainError> {
-        Ok(json!({"schema_version": 1}))
-    }
 }
 
 fn runtime_info() -> RuntimeInfo {
@@ -434,37 +422,13 @@ impl PlannerControlService for StubPlanner {
         }
     }
 
-    async fn goldbach_plan(&self) -> Result<Value, DomainError> {
-        Ok(json!({"mode": "disabled", "candidates": []}))
-    }
-
-    async fn goldbach_gap(
-        &self,
-        _gap: &str,
-        _submit_format: Option<&str>,
-    ) -> Result<Value, DomainError> {
-        Err(DomainError::ServiceUnavailable("stub".into()))
-    }
-
-    async fn goldbach_report(&self, _body: Value) -> Result<Value, DomainError> {
-        Err(DomainError::ServiceUnavailable("stub".into()))
-    }
-
-    async fn goldbach_certificate(
-        &self,
-        _task_id: &str,
-        _download: bool,
-        _viewer: &pm_domain::CertificateViewer,
-    ) -> Result<Value, DomainError> {
-        Err(DomainError::ServiceUnavailable("stub".into()))
-    }
-
-    async fn goldbach_credits(&self, _task_id: &str) -> Result<Value, DomainError> {
-        Err(DomainError::ServiceUnavailable("stub".into()))
-    }
-
-    async fn goldbach_catalogue(&self) -> Result<pm_domain::GoldbachCatalogue, DomainError> {
-        Ok(Default::default())
+    async fn task_credits(&self, _task_id: &str) -> Result<Value, DomainError> {
+        Ok(json!({
+            "primary_model": "unknown",
+            "primary_harness": "unknown",
+            "contributors": [],
+            "attribution_markdown": "",
+        }))
     }
 
     async fn create_task(

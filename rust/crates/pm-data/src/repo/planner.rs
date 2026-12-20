@@ -21,7 +21,7 @@ use async_trait::async_trait;
 use pm_domain::*;
 use sqlx::Row;
 
-/// Planner write control-plane repository and its gateway catalogue projection.
+/// Planner write control-plane repository.
 ///
 /// Every mutating method verifies task ownership (`check_can_manage_task`) and merges partial
 /// updates atomically inside the same `FOR UPDATE` write transaction, returning `DomainError`
@@ -43,8 +43,6 @@ pub trait PlannerWriteRepository: Send + Sync {
         args: &serde_json::Value,
         now: f64,
     ) -> Result<serde_json::Value, DomainError>;
-
-    async fn goldbach_catalogue(&self) -> Result<GoldbachCatalogue, DomainError>;
 
     async fn create_root_task(
         &self,
@@ -123,36 +121,6 @@ impl PlannerWriteRepository for PgRepositories {
         now: f64,
     ) -> Result<serde_json::Value, DomainError> {
         replanning::review_count_counterexample(self, actor, args, now).await
-    }
-
-    async fn goldbach_catalogue(&self) -> Result<GoldbachCatalogue, DomainError> {
-        let mut tx = self
-            .pool
-            .begin_read_only()
-            .await
-            .map_err(DataError::into_domain)?;
-        let rows = sqlx::query(
-            "SELECT t.task_id, n.node_id, t.dispatch_enabled, t.priority, t.tags
-             FROM tasks t JOIN nodes n USING (task_id)
-             WHERE t.task_id LIKE 'L-%' AND n.parent_node_id IS NULL",
-        )
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(map_sqlx)?;
-        tx.commit().await.map_err(map_sqlx)?;
-        rows.iter()
-            .map(|row| {
-                let entry = GoldbachCatalogueEntry::from_task(
-                    row.try_get("node_id").map_err(map_sqlx)?,
-                    row.try_get::<i32, _>("dispatch_enabled")
-                        .map_err(map_sqlx)?
-                        != 0,
-                    row.try_get("priority").map_err(map_sqlx)?,
-                    decode_str_list(row.try_get("tags").map_err(map_sqlx)?)?,
-                );
-                Ok((row.try_get("task_id").map_err(map_sqlx)?, entry))
-            })
-            .collect()
     }
 
     async fn create_root_task(
@@ -258,15 +226,9 @@ impl PlannerWriteRepository for PgRepositories {
         )?;
 
         if let Some(expected_tags) = &params.expected_tags {
-            let current_non_pause: Vec<String> = current
-                .tags
-                .iter()
-                .filter(|t| t.as_str() != CATALOGUE_PAUSE_TAG)
-                .cloned()
-                .collect();
-            if &current_non_pause != expected_tags {
+            if &current.tags != expected_tags {
                 return Err(DomainError::Conflict(
-                    "task tags changed during catalogue sync".into(),
+                    "task tags changed during policy update".into(),
                 ));
             }
         }
@@ -274,21 +236,8 @@ impl PlannerWriteRepository for PgRepositories {
         if let Some(priority) = params.priority {
             current.priority = priority;
         }
-        if params.tags.is_some() || params.catalogue_paused.is_some() {
-            let resuming = params.catalogue_paused == Some(false)
-                && current.tags.iter().any(|tag| tag == CATALOGUE_PAUSE_TAG);
-            current.tags = compute_updated_task_tags(
-                &params.actor.role,
-                &params.task_id,
-                &current.tags,
-                params.tags.as_deref(),
-                params.catalogue_paused,
-            )?;
-            if resuming {
-                crate::task_breaker::acknowledge_task_failures(&mut tx, &params.task_id)
-                    .await
-                    .map_err(DataError::into_domain)?;
-            }
+        if params.tags.is_some() {
+            current.tags = compute_updated_task_tags(&current.tags, params.tags.as_deref())?;
         }
         if let Some(co) = &params.co_planners {
             current.co_planners = co.clone();

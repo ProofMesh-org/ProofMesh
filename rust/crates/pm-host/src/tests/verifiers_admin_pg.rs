@@ -136,13 +136,12 @@ async fn run_contract_checks(config: HostConfig, fixture_config: PgPoolConfig, d
     .await
     .unwrap();
 
-    // Seed runtime_settings (Goldbach pool + planner_can_create_tasks).
+    // Seed runtime_settings (planner_can_create_tasks).
     sqlx::query(
         "INSERT INTO runtime_settings (name, value, version)
-         VALUES ('pool', $1, 3), ('planner_can_create_tasks', 'false', 2)
+         VALUES ('planner_can_create_tasks', 'false', 2)
          ON CONFLICT (name) DO UPDATE SET value = excluded.value, version = excluded.version",
     )
-    .bind(json!({"focus_limit": 5, "ids": ["L-demo"]}).to_string())
     .execute(pool.pool())
     .await
     .unwrap();
@@ -276,11 +275,8 @@ async fn run_contract_checks(config: HostConfig, fixture_config: PgPoolConfig, d
     assert_eq!(overview["config"]["reload_status"], "unsupported");
     assert_eq!(overview["config"]["persistent"], true);
     assert_eq!(overview["config"]["metacognition"], true);
-    assert_eq!(overview["config"]["goldbach_focus"]["registered"], true);
-    assert_eq!(
-        overview["config"]["goldbach_focus"]["candidates"],
-        json!(["L-demo"])
-    );
+    assert!(overview["config"].get("goldbach_focus").is_none());
+    assert!(overview["gateway"].is_null());
     let controls = overview["config"]["controls"].as_array().unwrap();
     let planner_ctrl = controls
         .iter()

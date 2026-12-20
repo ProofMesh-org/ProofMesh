@@ -120,7 +120,6 @@ where
 pub struct HostPlannerService<A, P> {
     auth: Arc<AuthService<A>>,
     planner: Arc<PlannerWriteService<P>>,
-    gateway: Arc<dyn GoldbachGatewaySurface>,
     backend: String,
 }
 
@@ -128,13 +127,11 @@ impl<A, P> HostPlannerService<A, P> {
     pub fn new(
         auth: Arc<AuthService<A>>,
         planner: Arc<PlannerWriteService<P>>,
-        gateway: Arc<dyn GoldbachGatewaySurface>,
         backend: impl Into<String>,
     ) -> Self {
         Self {
             auth,
             planner,
-            gateway,
             backend: backend.into(),
         }
     }
@@ -144,7 +141,7 @@ impl<A, P> HostPlannerService<A, P> {
 impl<A, P> PlannerControlService for HostPlannerService<A, P>
 where
     A: AuthRepository + Send + Sync + 'static,
-    P: PlannerWriteRepository + RuntimeSettingsRepository + Send + Sync + 'static,
+    P: PlannerWriteRepository + RuntimeSettingsRepository + TaskRepository + Send + Sync + 'static,
 {
     fn default_backend(&self) -> &str {
         &self.backend
@@ -158,39 +155,8 @@ where
         self.auth.authenticate_strict(credentials, now).await
     }
 
-    async fn goldbach_catalogue(&self) -> Result<GoldbachCatalogue, DomainError> {
-        self.planner.goldbach_catalogue().await
-    }
-
-    async fn goldbach_plan(&self) -> Result<Value, DomainError> {
-        self.gateway.goldbach_plan().await
-    }
-
-    async fn goldbach_gap(
-        &self,
-        gap: &str,
-        submit_format: Option<&str>,
-    ) -> Result<Value, DomainError> {
-        self.gateway.goldbach_gap(gap, submit_format).await
-    }
-
-    async fn goldbach_report(&self, body: Value) -> Result<Value, DomainError> {
-        self.gateway.goldbach_report(body).await
-    }
-
-    async fn goldbach_certificate(
-        &self,
-        task_id: &str,
-        download: bool,
-        viewer: &pm_domain::CertificateViewer,
-    ) -> Result<Value, DomainError> {
-        self.gateway
-            .goldbach_certificate(task_id, download, viewer)
-            .await
-    }
-
-    async fn goldbach_credits(&self, task_id: &str) -> Result<Value, DomainError> {
-        self.gateway.goldbach_credits(task_id).await
+    async fn task_credits(&self, task_id: &str) -> Result<Value, DomainError> {
+        self.planner.task_credits(task_id).await
     }
 
     async fn create_task(

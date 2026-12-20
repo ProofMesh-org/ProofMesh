@@ -209,28 +209,4 @@ where
             .dispatch_queue(auth, now, query, &backend)
             .await
     }
-
-    async fn sync_health(&self, _auth: &AuthContext) -> Result<Value, DomainError> {
-        // The route handler already authorized ReadRoute::SyncHealth.
-        self.sync_health_service()?
-            .goldbach_sync_health(pm_router::now_seconds())
-            .await
-            .map_err(pm_data::DataError::into_domain)
-    }
-
-    async fn reflux_congestion(&self, _auth: &AuthContext) -> Result<Value, DomainError> {
-        // The route handler already authorized ReadRoute::RefluxCongestion.
-        self.reflux_congestion_service()?
-            .reflux_congestion(pm_router::now_seconds())
-            .await
-            .map_err(pm_data::DataError::into_domain)
-    }
-
-    async fn task_breaker(&self, _auth: &AuthContext) -> Result<Value, DomainError> {
-        // The route handler already authorized ReadRoute::TaskBreaker.
-        self.task_breaker_service()?
-            .task_breaker(pm_router::now_seconds())
-            .await
-            .map_err(pm_data::DataError::into_domain)
-    }
 }

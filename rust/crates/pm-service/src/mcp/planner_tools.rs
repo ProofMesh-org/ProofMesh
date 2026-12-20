@@ -6,8 +6,7 @@
 use super::McpSession;
 use async_trait::async_trait;
 use pm_data::{
-    ClusterRepository, GoldbachEvidenceRepository, GoldbachReadRepository, PlannerWriteRepository,
-    RuntimeSettingsRepository, TaskRepository,
+    ClusterRepository, PlannerWriteRepository, RuntimeSettingsRepository, TaskRepository,
 };
 use pm_domain::{
     CreateTaskInput, DomainError, PlannerActor, RejectReplanProposalInput, SetNodeDispatchInput,
@@ -179,8 +178,6 @@ where
         + Clone
         + TaskRepository
         + ClusterRepository
-        + GoldbachEvidenceRepository
-        + GoldbachReadRepository
         + PlannerWriteRepository
         + RuntimeSettingsRepository,
 {
@@ -265,21 +262,19 @@ where
                         }
                     }
                 }
-                let catalogue_paused = task.tags.iter().any(|t| t == "goldbach:catalogue-paused");
-                let open_dispatchable =
-                    if task.status == "ACTIVE" && task.dispatch_enabled && !catalogue_paused {
-                        all_nodes
-                            .iter()
-                            .filter(|node| {
-                                node.status == "OPEN"
-                                    && !node.dispatch_paused
-                                    && !node.has_active_shared_children
-                                    && !active_parents.contains(&node.node_id)
-                            })
-                            .count()
-                    } else {
-                        0
-                    };
+                let open_dispatchable = if task.status == "ACTIVE" && task.dispatch_enabled {
+                    all_nodes
+                        .iter()
+                        .filter(|node| {
+                            node.status == "OPEN"
+                                && !node.dispatch_paused
+                                && !node.has_active_shared_children
+                                && !active_parents.contains(&node.node_id)
+                        })
+                        .count()
+                } else {
+                    0
+                };
                 counts.insert("OPEN".into(), open_dispatchable);
                 let paused_count = all_nodes
                     .iter()
@@ -330,14 +325,7 @@ where
             }
             "get_task_credits" => {
                 let task_id = required(args, "task_id")?;
-                use crate::goldbach::GoldbachGatewaySurface;
-                Ok(crate::goldbach::GoldbachGatewayService::new(
-                    self.repo.clone(),
-                    self.repo.clone(),
-                    false,
-                )
-                .goldbach_credits(task_id)
-                .await?)
+                crate::planner::task_credits(&self.repo, task_id).await
             }
             "get_leaderboard" => crate::live::leaderboard_for_repo(&self.repo, now).await,
             "get_dispatch_queue" => {
@@ -377,7 +365,6 @@ where
                     priority: optional_i32(args, "priority")?.unwrap_or(10),
                     tags: optional_string_list(args, "tags")?,
                     dispatch_enabled: optional_bool(args, "dispatch_enabled")?.unwrap_or(true),
-                    catalogue_paused: optional_bool(args, "catalogue_paused")?,
                 };
                 Ok(json!(
                     crate::planner::PlannerWriteService::new(self.repo.clone())
@@ -398,7 +385,6 @@ where
                         .get("expected_tags")
                         .map(|_| optional_string_list(args, "expected_tags"))
                         .transpose()?,
-                    catalogue_paused: optional_bool(args, "catalogue_paused")?,
                     co_planners: args
                         .get("co_planners")
                         .map(|_| optional_string_list(args, "co_planners"))

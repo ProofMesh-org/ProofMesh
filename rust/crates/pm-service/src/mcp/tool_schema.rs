@@ -328,7 +328,7 @@ fn contract(name: &str, is_planner: bool) -> Contract {
                 "owner_planner":member_id(), "co_planners":co_planners(),
                 "priority":{"type":"integer","minimum":1,"maximum":100},
                 "tags":tags(), "expected_tags":strings(),
-                "dispatch_enabled":{"type":"boolean"}, "catalogue_paused":{"type":"boolean"},
+                "dispatch_enabled":{"type":"boolean"},
             }),
         ),
         "update_node" => (

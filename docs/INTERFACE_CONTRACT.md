@@ -51,8 +51,7 @@ Rust 接管 `GET /api/health` 时，身份、角色和版本由 Rust Host 返回
 
 ### 2.3 管理（admin）
 `/api/admin/` 族（需 admin）：`overview` `settings` `tokens` `github`
-`goldbach` `goldbach/catalogue` `goldbach/report` `notices` `notices/revoke` `maintenance`
-`verifiers/cooldown` `verifiers/health-events`。
+`notices` `notices/revoke` `maintenance`（原 `/api/admin/goldbach*`、`/api/goldbach/*` 与 `/api/tasks/<id>/certificate` 已于 Cutover-2B / `#1017` 退役，统一返回 `404 route_not_taken_over`；`GET /api/admin/overview` 保留 `gateway: null` 兼容前端）。
 
 ### 2.4 GitHub 网页登录、3 级角色与 `pmt_` PAT（Cutover-1E / `#1016`）
 
@@ -88,12 +87,11 @@ Rust `pm-host` 原生处理 GitHub 网页登录与账号路由。启用需 Postg
 
 ### 2.6 动态子路由（regex 全匹配）
 - `GET /api/verification-jobs/(vj_[0-9a-f]{32})`
-- `/api/admin/goldbach/<GAP>`、`/api/admin/goldbach/catalogue/<GAP>`
 - `/api/me/tokens/<token_id>/revoke`
 - `/api/admin/tokens/<id>/revoke`、`/api/admin/tokens/<id>/trust`
 - `/api/(admin/)?explorations/<n>/candidates/<n>/adopt`
 - `/api/tasks/<task>/nodes/<node>/(replan|guidance|release|routing|review-count-counterexample)`
-- `/api/tasks/<task>/policy`、`/proposals`、`/(replan-)?proposals/<id>/review`、`/notes`、`/certificate/retry`
+- `/api/tasks/<task>/policy`、`/credits`、`/notes`
 
 Rust 接管 `POST /api/tasks/<task>/policy` 时，任一探索字段（`exploration_enabled`、`exploration_active_limit`、`exploration_draft_limit`）有非 null 值就将整个请求转交兼容服务。未配置兼容服务时返回 HTTP 501 和 `exploration_policy_unsupported`，同一请求中的优先级、派题等字段也不会写入。
 

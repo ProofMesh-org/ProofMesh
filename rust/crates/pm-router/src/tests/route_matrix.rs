@@ -1,5 +1,5 @@
 //! Comprehensive route classification, disabled-module, role-access, and
-//! maintenance-mode matrix tests covering all 15 [`RouteGroup`] entries (#880, #1016, #1018, #1019).
+//! maintenance-mode matrix tests covering all 12 [`RouteGroup`] entries (#880, #1016, #1017, #1018, #1019).
 
 use super::*;
 use std::sync::atomic::Ordering;
@@ -142,18 +142,13 @@ fn probe_request(group: RouteGroup) -> Request<Body> {
         RouteGroup::ProverAgents => request_with_token("/api/me/agents", "member"),
         RouteGroup::AdminControl => request_with_token("/api/admin/tokens", "admin"),
         RouteGroup::Projects => request_with_token("/api/v4/projects", "member"),
-        RouteGroup::SyncHealth => request_with_token("/api/goldbach/sync-health", "member"),
-        RouteGroup::RefluxCongestion => {
-            request_with_token("/api/goldbach/reflux-congestion", "member")
-        }
-        RouteGroup::TaskBreaker => request_with_token("/api/goldbach/task-breaker", "member"),
     }
 }
 
 #[test]
-fn route_group_categories_and_bundles_partition_all_15_groups() {
+fn route_group_categories_and_bundles_partition_all_12_groups() {
     let all: BTreeSet<RouteGroup> = RouteGroup::ALL.into_iter().collect();
-    assert_eq!(all.len(), 15, "RouteGroup::ALL must list 15 unique groups");
+    assert_eq!(all.len(), 12, "RouteGroup::ALL must list 12 unique groups");
     assert_eq!(WIRED_GROUPS.len(), all.len());
 
     let core_read: BTreeSet<RouteGroup> = RouteGroup::CORE_READ.into_iter().collect();
@@ -161,7 +156,6 @@ fn route_group_categories_and_bundles_partition_all_15_groups() {
     let account_admin: BTreeSet<RouteGroup> =
         RouteGroup::ACCOUNT_ADMIN_OPT_IN.into_iter().collect();
     let optional_biz: BTreeSet<RouteGroup> = RouteGroup::OPTIONAL_BUSINESS.into_iter().collect();
-    let goldbach_ops: BTreeSet<RouteGroup> = RouteGroup::GOLDBACH_OPS.into_iter().collect();
 
     assert_eq!(core_read, RouteGroup::PHASE_ONE.into_iter().collect());
     assert!(core_read.is_subset(&standard_core));
@@ -169,22 +163,17 @@ fn route_group_categories_and_bundles_partition_all_15_groups() {
     assert_eq!(standard_core.len(), 9);
     assert_eq!(account_admin.len(), 2);
     assert_eq!(optional_biz.len(), 1);
-    assert_eq!(goldbach_ops.len(), 3);
 
     // Bundles outside STANDARD_CORE must be pairwise disjoint and never
     // accidentally included in the `core` capability preset.
     assert!(standard_core.is_disjoint(&account_admin));
     assert!(standard_core.is_disjoint(&optional_biz));
-    assert!(standard_core.is_disjoint(&goldbach_ops));
     assert!(account_admin.is_disjoint(&optional_biz));
-    assert!(account_admin.is_disjoint(&goldbach_ops));
-    assert!(optional_biz.is_disjoint(&goldbach_ops));
 
     let union: BTreeSet<RouteGroup> = standard_core
         .iter()
         .chain(account_admin.iter())
         .chain(optional_biz.iter())
-        .chain(goldbach_ops.iter())
         .copied()
         .collect();
     assert_eq!(union, all);
@@ -201,7 +190,6 @@ fn route_group_categories_and_bundles_partition_all_15_groups() {
             }
             RouteCategory::AccountAdminOptIn => assert!(account_admin.contains(&group), "{group}"),
             RouteCategory::OptionalBusiness => assert!(optional_biz.contains(&group), "{group}"),
-            RouteCategory::TopicAdapter => assert!(goldbach_ops.contains(&group), "{group}"),
         }
         assert_eq!(
             RouteGroup::expand_capability_token(group.as_str()).unwrap(),
@@ -223,13 +211,7 @@ fn route_group_categories_and_bundles_partition_all_15_groups() {
             .collect::<BTreeSet<_>>(),
         core_read
     );
-    assert_eq!(
-        RouteGroup::expand_capability_token("goldbach-ops")
-            .unwrap()
-            .into_iter()
-            .collect::<BTreeSet<_>>(),
-        goldbach_ops
-    );
+    assert!(RouteGroup::expand_capability_token("goldbach-ops").is_err());
     assert!(RouteGroup::expand_capability_token("unknown-capability").is_err());
 }
 
@@ -290,9 +272,7 @@ async fn disabled_module_matrix_keeps_opt_in_and_write_routes_closed() {
             RouteCategory::CoreRead | RouteCategory::CoreControl => {
                 assert_ne!(status, StatusCode::NOT_FOUND, "core must wire {group}");
             }
-            RouteCategory::AccountAdminOptIn
-            | RouteCategory::OptionalBusiness
-            | RouteCategory::TopicAdapter => {
+            RouteCategory::AccountAdminOptIn | RouteCategory::OptionalBusiness => {
                 assert_eq!(
                     status,
                     StatusCode::NOT_FOUND,
@@ -329,13 +309,7 @@ async fn role_access_matrix_across_anonymous_member_planner_and_admin() {
         );
     }
 
-    for auth_read_path in [
-        "/api/health",
-        "/api/tasks",
-        "/api/goldbach/sync-health",
-        "/api/goldbach/reflux-congestion",
-        "/api/goldbach/task-breaker",
-    ] {
+    for auth_read_path in ["/api/health", "/api/tasks", "/api/tasks/demo/credits"] {
         assert_eq!(
             call(app.clone(), request(auth_read_path)).await.0,
             StatusCode::UNAUTHORIZED,
@@ -405,15 +379,17 @@ async fn role_access_matrix_across_anonymous_member_planner_and_admin() {
         StatusCode::FORBIDDEN
     );
 
-    // CoreControl: Planner writes & gateway reads (planner/admin only).
+    // CoreControl: Planner writes (planner/admin only).
     assert_eq!(
-        call(app.clone(), request("/api/admin/goldbach")).await.0,
+        call(app.clone(), post_json("/api/tasks", None, json!({})))
+            .await
+            .0,
         StatusCode::UNAUTHORIZED
     );
     assert_eq!(
         call(
             app.clone(),
-            request_with_token("/api/admin/goldbach", "member")
+            post_json("/api/tasks", Some("member"), json!({}))
         )
         .await
         .0,
@@ -422,20 +398,20 @@ async fn role_access_matrix_across_anonymous_member_planner_and_admin() {
     assert_eq!(
         call(
             app.clone(),
-            request_with_token("/api/admin/goldbach", "named-planner")
+            post_json("/api/tasks", Some("named-planner"), json!({}))
         )
         .await
         .0,
-        StatusCode::OK
+        StatusCode::BAD_REQUEST
     );
     assert_eq!(
         call(
             app.clone(),
-            request_with_token("/api/admin/goldbach", "admin")
+            post_json("/api/tasks", Some("admin"), json!({}))
         )
         .await
         .0,
-        StatusCode::OK
+        StatusCode::BAD_REQUEST
     );
 
     // OptionalBusiness: Projects write requires auth (anonymous 401; unwired
@@ -577,10 +553,6 @@ async fn maintenance_mode_matrix_blocks_every_group_except_admin_toggle() {
             request_with_token("/api/v4/projects", "member"),
         ),
         (
-            "GET /api/goldbach/sync-health",
-            request_with_token("/api/goldbach/sync-health", "member"),
-        ),
-        (
             "GET /api/admin/tokens",
             request_with_token("/api/admin/tokens", "admin"),
         ),
@@ -692,6 +664,20 @@ async fn retired_verifier_routes_are_not_mounted() {
         post_json("/api/patrol/candidates/review", Some("admin"), json!({})),
         post_json("/api/patrol/run", Some("admin"), json!({})),
         request_with_token("/api/toolkit/search?query=kit", "member"),
+        request_with_token("/api/goldbach/sync-health", "member"),
+        request_with_token("/api/goldbach/reflux-congestion", "member"),
+        request_with_token("/api/goldbach/task-breaker", "member"),
+        request_with_token("/api/admin/goldbach", "admin"),
+        request_with_token("/api/admin/goldbach/L-demo-1", "admin"),
+        post_json("/api/admin/goldbach/report", Some("admin"), json!({})),
+        request_with_token("/api/admin/goldbach/catalogue", "admin"),
+        post_json("/api/admin/goldbach/catalogue", Some("admin"), json!({})),
+        post_json(
+            "/api/admin/goldbach/catalogue/L-demo-1",
+            Some("admin"),
+            json!({}),
+        ),
+        request_with_token("/api/tasks/L-demo-1/certificate", "admin"),
     ] {
         let (status, _, body) = call(app.clone(), req).await;
         assert_eq!(status, StatusCode::NOT_FOUND);

@@ -3,7 +3,6 @@ mod account;
 mod auth;
 mod cluster;
 mod contribution;
-mod goldbach;
 mod live_cache;
 mod nodes;
 mod planner;
@@ -15,17 +14,13 @@ use crate::{notify::QUEUE_NOTIFY_CHANNEL, DataError, PgPoolHandle, SystemReposit
 pub use account::{AccountAdminRepository, SchemaMigrationRepository};
 pub use auth::AuthRepository;
 pub use cluster::ClusterRepository;
-pub use goldbach::{
-    GoldbachCandidate, GoldbachCertificateRow, GoldbachCreditRow, GoldbachEvidenceRepository,
-    GoldbachModuleManifest, GoldbachReadRepository, GoldbachTaskSnapshot,
-};
 pub use nodes::{McpProverRepository, McpReadRepository, NodeWriteRepository};
 pub use planner::{PlannerWriteRepository, RuntimeSettingsRepository};
 use pm_domain::*;
 pub use projects::ProjectRepository;
 use rows::DecodeRow;
 use sqlx::{postgres::PgArguments, query::Query, PgConnection, Postgres};
-pub use tasks::TaskRepository;
+pub use tasks::{TaskCreditRow, TaskRepository};
 
 #[derive(Debug, Clone)]
 pub struct PgRepositories {

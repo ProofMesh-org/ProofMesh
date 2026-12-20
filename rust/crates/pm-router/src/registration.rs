@@ -55,24 +55,6 @@ pub fn build_router(state: AppState) -> Router {
             .route("/api/verifiers", read_route!(routes::live::verifiers_pool))
             .route("/api/dispatch/queue", read_route!(routes::dispatch::queue));
     }
-    if routes.contains(&RouteGroup::SyncHealth) {
-        app = app.route(
-            "/api/goldbach/sync-health",
-            read_route!(routes::sync::health),
-        );
-    }
-    if routes.contains(&RouteGroup::RefluxCongestion) {
-        app = app.route(
-            "/api/goldbach/reflux-congestion",
-            read_route!(routes::reflux::congestion),
-        );
-    }
-    if routes.contains(&RouteGroup::TaskBreaker) {
-        app = app.route(
-            "/api/goldbach/task-breaker",
-            read_route!(routes::task_breaker::snapshot),
-        );
-    }
     if routes.contains(&RouteGroup::ModelsTiers) {
         app = app.route(
             RouteGroup::ModelsTiers.path(),
@@ -159,38 +141,8 @@ pub fn build_router(state: AppState) -> Router {
                 post_route_with_pair!(routes::planner::force_release_node),
             )
             .route(
-                "/api/admin/goldbach/catalogue",
-                any(|state: axum::extract::State<AppState>, request: axum::extract::Request| async move {
-                    match *request.method() {
-                        axum::http::Method::GET => routes::planner::catalogue_get(state, request).await,
-                        axum::http::Method::POST => routes::planner::catalogue_create(state, request).await,
-                        _ => crate::route_not_taken_over(),
-                    }
-                }),
-            )
-            .route(
-                "/api/admin/goldbach/catalogue/{task_id}",
-                post_route_with_path!(routes::planner::catalogue_policy),
-            )
-            .route(
-                "/api/admin/goldbach",
-                read_route!(routes::planner::gateway_plan),
-            )
-            .route(
-                "/api/admin/goldbach/{gap}",
-                read_route_with_path!(routes::planner::gateway_gap),
-            )
-            .route(
-                "/api/admin/goldbach/report",
-                post_route!(routes::planner::gateway_report),
-            )
-            .route(
                 "/api/tasks/{task_id}/credits",
                 read_route_with_path!(routes::planner::task_credits),
-            )
-            .route(
-                "/api/tasks/{task_id}/certificate",
-                read_route_with_path!(routes::planner::task_certificate),
             );
     }
     if routes.contains(&RouteGroup::ProverAgents) || state.web.is_some() {

@@ -155,8 +155,6 @@ pub mod assembly;
 pub mod checkpoint;
 pub mod error_boundary;
 pub mod event_stream;
-pub mod goldbach_gap;
-pub mod goldbach_policy;
 mod metrics;
 mod planner;
 pub mod projects;

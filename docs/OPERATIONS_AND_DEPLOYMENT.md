@@ -456,17 +456,9 @@ proofmesh goldbach-gateway run --url "$PROOFMESH_URL" --repo "$GOLDBACH_CHECKOUT
 
 暂停新增题目期间，给 `sync` 和常驻的 `run` 都加上 `--existing-only`，继续对账 Host 已有任务。常驻网关首次启动时同步目录，之后默认每天刷新。使用 `--sync-interval 0` 可在初次同步后改为手动刷新。高频轻量同步由 `--priority-sync-interval` 单独开启，默认 `0`（关闭）；上例设置为 15 秒，并将处理循环的 `--interval` 从默认 60 秒改为 15 秒，才能按该频率检查。手动执行一轮轻量同步可用 `sync-priority`，携带与 `run` 相同的连接和目录参数。`delist-all`、显式 `sync` 与网关处理周期共享同一把文件锁。下次同步会重新启用入选题，部署时应同步更新常驻服务的筛选参数。
 
-常驻部署可使用 [systemd 服务示例](../deploy/proofmesh-goldbach-gateway.service.example)，保持同一网关用户、GitHub CLI 配置目录和状态目录。示例单元通过 `/etc/proofmesh/server.env` 读取 `PROOFMESH_DATABASE_URL`。在 Host 管理员面板填写 **Goldbach 提交账号**，再选择 **Goldbach 自动认领与提交**。
+常驻部署请使用独立 `ProofMesh-Adapter-Goldbach` 仓库提供的 systemd 单元，保持同一网关用户、GitHub CLI 配置目录和状态目录。
 
-- **关闭**（默认）暂停新的认领和上传，继续查询已发起提交的回执。导入题库与认领独立。
-- **提交前再认领租约** 在当前合并版本通过 L2 整题预检或已取得该版本的 KProof 后，由网关按指定题号申请官方租约。L2 预检失败时，同一合并版本的就绪证书仍可放行该版本的源码。
-- **拆题通过或叶子被证明时认领** 在真实 Lean 任务出现已验证的分解或证明时申请租约。领取内部节点、写草稿和待审提案不会触发。完成整题后使用同一提交条件。并发额度由主站裁定。账号、舰队或网络名额用完时，网关延后新的认领，继续查询已提交题目的结果。
-
-在管理员面板的 **Goldbach 提交格式** 中选择 **仅 Lean 源码**（默认）或 **Lean 源码 + KProof（等待证书）**。启用证书队列后才可选择带证书模式，该模式需要当前合并版本的证书为 `READY`。停用队列会暂停已有的带证书提交，管理员仍可进入面板切回源码模式。网关私下取件，把配对的源码和 Worker 已回读的 KProof 交给官方 CLI 打包上传。证书缺失、版本不匹配或官方 CLI 无法接收时不会自动降级。旧任务若显示 `NOT_QUEUED`，任务 Planner 可执行 `proofmesh-client certificate "$TASK_ID" --url "$BASE" --retry`。
-
-使用独立版 [Goldbach CLI](https://github.com/Goldbach-Proofs/goldbach-proofs-cli) 时，在网关的受控环境文件中设置 `PROOFMESH_GOLDBACH_CLI`，指向可信安装目录中 `goldbach_cli.py` 的绝对路径。保留 `--repo` 指向官方证明仓库。目录查询和 CLI 默认使用 `https://www.goldbach.tech`，如需切换环境，两者共用 `GOLDBACH_SITE`。独立 CLI 2.8.0 的 `submit` 只接收源码，不支持 `--no-kproof`。未指定独立 CLI 时仍调用证明仓库内的 `tools/goldbach.py`，该旧入口保留证书适配和源码模式的 `--no-kproof`。
-
-> **Cutover-2B 说明（#1017）**：Rust Host 已不再内置周期增量缺口发现 loop，也不再读取 `PROOFMESH_RUST_GOLDBACH_SYNC_*`、`PROOFMESH_RUST_GOLDBACH_CLI`、`PROOFMESH_RUST_GOLDBACH_GAPS_*`、`PROOFMESH_RUST_GOLDBACH_IMPORT_*`、`PROOFMESH_RUST_GOLDBACH_ACCEPT_INTERVAL_SECS`、`PROOFMESH_RUST_GOLDBACH_STATE_DIR`、`GOLDBACH_SITE`、`PROOFMESH_GOLDBACH_SENDER`、`PROOFMESH_REPORT_SECRET` 等 15 项适配器环境变量。切换至独立 Goldbach 适配器时，须从 `/etc/proofmesh/pm-host.env` 清理上述已退役环境变量；`pm-host` 仅保留只读快照路由 `GET /api/goldbach/sync-health`（路由组 `goldbach-ops` / `sync-health`，以及暂留至 Slice 2 的 planner 侧 `POST /api/admin/goldbach/*` 写路由），不访问上游。详见 `GOLDBACH_SYNC_RECOVERY.md`。
+> **Cutover-2B 说明（#1017 / #986）**：Rust Host 已完成全部 Goldbach 耦合摘除，不再内置增量缺口发现、回流拥塞、任务熔断循环，不再挂载 `/api/goldbach/*`、`/api/admin/goldbach*` 或 `/api/tasks/<id>/certificate`，也不再读取 15 项 `*GOLDBACH*` 与 `PROOFMESH_REPORT_SECRET` 环境变量。原主仓 `deploy/proofmesh-goldbach-*.service.example` 与 `docs/GOLDBACH_*_RECOVERY.md` 已随 `#1017` 退役，请前往独立 `ProofMesh-Adapter-Goldbach` 维护。
 
 网关在专用分支只提交分配的 Lean 入口和所属辅助模块，沿用 ProofMesh 的主要模型和 Harness 归因。切换提交格式后，已登记的上传沿用原格式。主站状态和本地回执均显示中断的上传尚未登记时，网关在原租约内按当前格式恢复。切换到 KProof 时，网关等待当前合并版本的证书就绪。Lean 编译留在验证节点。提交账号可以从网关已登录的 GitHub 账号中选择，网关核对身份并为本次官方 CLI 调用固定该账号的凭据。主站因额度拒绝认领后，若官方工具未留下租约或待确认认领，网关可直接使用管理员新选的账号。已有租约或待确认认领仍绑定原账号。如果官方工具刚写入租约时网关中断，重启后会先用原账号查询租约状态。主站确认租约过期后，仍在目录且符合当前策略的题目会在新的检出目录中重新认领。
 
@@ -689,6 +681,6 @@ Host 在建题时写入来源公告，在派发探索工单时写入来源事件
 先在 goldbach-web 配置受信的集体 GitHub UID 与独立服务密钥，确认两端时钟同步。引擎复用 PostgreSQL runtime_settings，网关与积分进程必须连接同一个 Host 库和 schema。
 
 1. 使用 `cargo build --locked --release --manifest-path rust/Cargo.toml -p pm-service --bin pm-contribution` 构建计分工具。将生成的二进制安装到积分服务示例指定的路径。使用与网关相同的 Python 包版本。
-2. 仅在积分服务的私有环境文件中配置 `GOLDBACH_PROOFMESH_SECRET` 与 `PROOFMESH_POINTS_URL`（HTTPS 站点根地址，默认 www.goldbach.tech）。不要给提交 checkout、成员或 Worker 传递密钥。按 deploy/proofmesh-goldbach-points.service.example 运行单个同步进程。
+2. 仅在独立 `ProofMesh-Adapter-Goldbach` 积分服务的私有环境文件中配置 `GOLDBACH_PROOFMESH_SECRET` 与 `PROOFMESH_POINTS_URL`（HTTPS 站点根地址，默认 www.goldbach.tech）。不要给提交 checkout、成员或 Worker 传递密钥。
 3. 在提交网关专用环境中启用 `PROOFMESH_POINTS_ENABLED=1`。仅对启用后首次确认的官方通过记录建账。核对主站总榜、小时榜与个人回执。原题切换重计，同题子节点切换继续，个人报备优先。没有新鲜实例心跳或无有效原题节点的连接不代报。
 4. 查询 runtime_settings 中 goldbach_points:batch: 前缀的记录时只读取 state、next 和 failures。排查 no_weight、连续失败或长期 pending。原始快照仅供计分进程处理，禁止将库内容复制到日志或 PR。提交成功后的补绑每小时复核一次，已完成批次每日对账。单独暂停积分服务可停止全部跨站写入，网关继续排队。关闭网关开关会停止为新通过任务建账。

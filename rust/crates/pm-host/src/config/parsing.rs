@@ -152,6 +152,13 @@ pub(crate) fn parse_capabilities(raw: &str, source: &str) -> Result<BTreeSet<Rou
                 | "github-device"
                 | "auth-device"
                 | "device"
+                | "goldbach-ops"
+                | "sync-health"
+                | "goldbach-sync"
+                | "reflux-congestion"
+                | "goldbach-reflux"
+                | "task-breaker"
+                | "goldbach-breaker"
         ) {
             tracing::warn!(
                 source,
@@ -208,6 +215,13 @@ pub(crate) fn parse_routes(
                 | "github-device"
                 | "auth-device"
                 | "device"
+                | "goldbach-ops"
+                | "sync-health"
+                | "goldbach-sync"
+                | "reflux-congestion"
+                | "goldbach-reflux"
+                | "task-breaker"
+                | "goldbach-breaker"
         ) {
             tracing::warn!(
                 source,

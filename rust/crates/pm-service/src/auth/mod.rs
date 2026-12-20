@@ -55,12 +55,6 @@ pub enum ReadRoute {
     Leaderboard,
     /// Cross-task dispatch queue (`GET /api/dispatch/queue`, #416 E).
     DispatchQueue,
-    /// Goldbach sync health (`GET /api/goldbach/sync-health`, #726).
-    SyncHealth,
-    /// Goldbach reflux congestion takeover list (`GET /api/goldbach/reflux-congestion`, #726).
-    RefluxCongestion,
-    /// Goldbach task breaker snapshot and paused population (`GET /api/goldbach/task-breaker`, #726).
-    TaskBreaker,
     /// Verifier pool health summary (`GET /api/verifiers`, #1003).
     Verifiers,
     Metrics,
@@ -148,12 +142,7 @@ impl AuthContext {
         if self.verifier_only()
             && matches!(
                 route,
-                ReadRoute::Tasks
-                    | ReadRoute::ProjectsRead
-                    | ReadRoute::Runtime
-                    | ReadRoute::SyncHealth
-                    | ReadRoute::RefluxCongestion
-                    | ReadRoute::TaskBreaker
+                ReadRoute::Tasks | ReadRoute::ProjectsRead | ReadRoute::Runtime
             )
         {
             return Err(DomainError::Forbidden(
