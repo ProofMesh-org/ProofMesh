@@ -105,6 +105,23 @@ pub struct Review {
     pub note: String,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewKnowledgeEntry {
+    pub entry_id: String,
+    pub kind: String,
+    pub title: String,
+    pub content: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default = "empty_object")]
+    pub metadata: Value,
+}
+
+fn empty_object() -> Value {
+    Value::Object(Default::default())
+}
+
 /// Collection cursors are exclusive resource IDs in the requested scope.
 /// They never grant membership or point to a stored server-side snapshot.
 #[derive(Debug)]
@@ -154,6 +171,14 @@ pub enum ProjectAction {
     },
     Delivery(String),
     Review(String, Review),
+    ListKnowledge {
+        page: ProjectPage,
+        kind: Option<String>,
+        tag: Option<String>,
+        query: Option<String>,
+    },
+    Knowledge(String),
+    RecordKnowledge(NewKnowledgeEntry),
 }
 
 fn id(s: &str) -> bool {
@@ -350,6 +375,8 @@ impl ProjectAction {
                 | Self::Work(_)
                 | Self::ListDeliveries { .. }
                 | Self::Delivery(_)
+                | Self::ListKnowledge { .. }
+                | Self::Knowledge(_)
         )
     }
 
@@ -364,6 +391,14 @@ impl ProjectAction {
                             .all(|m| validate_member_id(m).is_ok_and(|valid| valid == *m))
                 }
                 Self::Inspect | Self::ListWork { .. } | Self::ListDeliveries { .. } => true,
+                Self::ListKnowledge {
+                    kind, tag, query, ..
+                } => {
+                    kind.as_deref()
+                        .is_none_or(|value| id(value) && value.len() <= 64)
+                        && tag.as_deref().is_none_or(|value| text(value, 128))
+                        && query.as_deref().is_none_or(|value| text(value, 512))
+                }
                 Self::Bind(bench, b) => {
                     id(bench)
                         && b.expected_revision >= 0
@@ -383,7 +418,7 @@ impl ProjectAction {
                             .as_ref()
                             .is_none_or(|s| id(&s.delivery_id) && s.version > 0)
                 }
-                Self::Work(key) | Self::Delivery(key) => id(key),
+                Self::Work(key) | Self::Delivery(key) | Self::Knowledge(key) => id(key),
                 Self::Claim(work, c) => id(work) && c.work_version > 0 && c.expected_epoch >= 0,
                 Self::Submit(work, s) => {
                     id(work)
@@ -400,6 +435,17 @@ impl ProjectAction {
                             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
                 }
                 Self::Review(key, r) => id(key) && r.version > 0 && text(&r.note, 4096),
+                Self::RecordKnowledge(entry) => {
+                    id(&entry.entry_id)
+                        && id(&entry.kind)
+                        && entry.kind.len() <= 64
+                        && text(&entry.title, 512)
+                        && text(&entry.content, 64 * 1024)
+                        && entry.tags.len() <= 32
+                        && entry.tags.iter().all(|tag| text(tag, 128))
+                        && entry.metadata.is_object()
+                        && json_ok(&entry.metadata)
+                }
             };
         valid
             .then_some(())

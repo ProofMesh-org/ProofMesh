@@ -37,6 +37,9 @@ fn command(dsn: &str, schema: &str) -> Command {
     cmd.env_clear()
         .env("PROOFMESH_DATABASE_URL", dsn)
         .env("PROOFMESH_RUST_PG_SCHEMA", schema);
+    if let Some(system_root) = env::var_os("SYSTEMROOT") {
+        cmd.env("SYSTEMROOT", system_root);
+    }
     cmd
 }
 

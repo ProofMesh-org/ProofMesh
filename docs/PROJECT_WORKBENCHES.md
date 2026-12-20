@@ -2,11 +2,11 @@
 
 在同一合成项目内，成员提交 725 报告，另一名成员人工接受，规划者引用该版本创建 Lean 工作。**人工接受只允许引用。** 工作和交付的 `verification_status` 均为 `unverified`，`evidence_level` 保留作者声明。清单中的验证能力只作元数据，Host 不调度验证、不生成通过结论，也不触发官方提交。
 
-本试点使用[固定版离线契约](https://github.com/ProofMesh-org/ProofMesh/tree/0cfb48a51b2530fabc98b724879ae20004875bc5/contracts/workbench-v1)的清单。研究台经 Host 操作，不能直连 PM 库。迁移 [0016](../proofmesh/schema/sql/migrations/0016-project-workbenches.sql) 只增设项目相关表，迁移 [0018](../proofmesh/schema/sql/migrations/0018-project-visibility.sql) 为项目增加可见性字段（默认 `private`）与公开项目部分索引，沿用 v3 写入路径，无须导入 725-dev 数据。
+本试点使用[固定版离线契约](https://github.com/ProofMesh-org/ProofMesh/tree/0cfb48a51b2530fabc98b724879ae20004875bc5/contracts/workbench-v1)的清单。研究台经 Host 操作，不能直连 PM 库。迁移 [0016](../proofmesh/schema/sql/migrations/0016-project-workbenches.sql) 只增设项目相关表，迁移 [0018](../proofmesh/schema/sql/migrations/0018-project-visibility.sql) 为项目增加可见性字段（默认 `private`）与公开项目部分索引，迁移 [0023](../proofmesh/schema/sql/migrations/0023-project-knowledge-entries.sql) 增设跨研究台共用的 `pm_knowledge_entries` 通用知识条目表，沿用 v3 写入路径，无须导入 725-dev 数据。
 
 ## HTTP 契约
 
-试点默认关闭。新版 Host 启动前会检查完整迁移清单，即使关闭试点也要先在测试库运行 `pm-host --migrate`。版本 13–15 保留给旧研究分支，主线由 12 升至 16、17、18。启用时在原有 `PROOFMESH_RUST_ROUTES` 列表中追加 `projects` 再启动 Host。以下路径相对 `/api/v4/projects`。只有三个集合读取接口接受下文列出的查询参数。可通过 `Authorization: Bearer <成员令牌>` 或已有成员会话访问；公开项目的只读 GET/HEAD 也允许匿名或未绑定 `pm_web_*` 浏览器会话访问。写入用 `Content-Type: application/json`，请求体上限 128 KiB。成功返回 HTTP 200、JSON 和 `Cache-Control: no-store`（GET/HEAD 另附 `Vary: Authorization, Cookie`）。
+试点默认关闭。新版 Host 启动前会检查完整迁移清单，即使关闭试点也要先在测试库运行 `pm-host --migrate`。版本 13–15 保留给旧研究分支，主线由 12 升至 16、17、18、19、20、21、22、23。启用时在原有 `PROOFMESH_RUST_ROUTES` 列表中追加 `projects` 再启动 Host。以下路径相对 `/api/v4/projects`。只有四个集合读取接口接受下文列出的查询参数。可通过 `Authorization: Bearer <成员令牌>` 或已有成员会话访问；公开项目的只读 GET/HEAD 也允许匿名或未绑定 `pm_web_*` 浏览器会话访问。写入用 `Content-Type: application/json`，请求体上限 128 KiB。成功返回 HTTP 200、JSON 和 `Cache-Control: no-store`（GET/HEAD 另附 `Vary: Authorization, Cookie`）。
 
 - **公开只读与写权限隔离**：项目创建时可传 `visibility`（`private` 或 `public`，缺省为 `private`；存量项目升级迁移 0018 后默认为 `private`）。`public` 项目允许匿名、未绑定 `pm_web_*` 会话或非成员具名用户只读浏览项目摘要、详情、工单、交付与复核历史，摘要与详情继续不返回 `members` 名单；`private` 项目对匿名及非成员从列表隐藏，详情与嵌套路径仍统一返回 404 `project_resource_not_found`。
 - **凭据与写操作红线**：全部 6 个写接口（创建、绑定、建工单、认领、提交交付、复核）及回执重放均严格要求项目内具名成员与对应角色，公开可见性绝不授予任何写权限，管理员也须属于该项目。无成员 ID 的 Host 凭据、实例凭据、`pmx_*` 委派令牌、仅有验证角色的身份及无效/伪造 Bearer 令牌在公开只读接口上仍一律拒绝。
@@ -27,6 +27,9 @@
 | `GET /{p}/deliveries` | 公开项目可读，私有项目限成员，可选 `pending=true` | 交付摘要，含版本、作者、证据等级、正文摘要与复核状态 |
 | `GET /{p}/deliveries/{d}` | 公开项目可读，私有项目限成员 | 报告原文与摘要、输入指纹、配置摘要、证据等级、版本、作者及 `review_status, reviewer_id, review_note` |
 | `POST /{p}/deliveries/{d}/review` | 项目内规划，须与作者不同。传 `version, decision, note` | `delivery_id, version, review_status, reviewer_id` |
+| `GET /{p}/knowledge` | 公开项目可读，私有项目限成员，可选 `kind, tag, q, limit, after` | 通用知识条目摘要列表，含标题、类型、标签、元数据与正文预览 |
+| `POST /{p}/knowledge` | 项目内规划。传 `entry_id, kind, title, content`，可选 `tags`、`metadata`（对象） | `project_id, entry_id, kind, title, tags, metadata, created_by`；同 ID 同内容重放一致，异内容返回 409 |
+| `GET /{p}/knowledge/{e}` | 公开项目可读，私有项目限成员 | 通用知识条目全文与元数据 |
 
 ### 从项目列表开始
 
@@ -39,11 +42,12 @@ GET /api/v4/projects/alpha/work?claimable=true&limit=1&after=probe
 GET /api/v4/projects/alpha/deliveries?pending=true
 ```
 
-三个集合都返回 `{"items":[…],"next_after":"…"}`。各自按项目、工作或交付 ID 在数据库中的升序排列，交付 ID 与提交先后无关。`limit` 默认为 20，范围 1–50。下一页保持相同筛选，将 `next_after` 原值按 URL 参数编码放进 `after`，跳过该 ID 及之前的项。末页返回 `next_after: null`，空页的 `items` 为空数组。每次读取都重新判断当前状态与成员范围，翻页期间可能有项目或工作变化。
+四个集合都返回 `{"items":[…],"next_after":"…"}`。各自按项目、工作、交付或知识条目 ID 在数据库中的升序排列，交付 ID 与提交先后无关。`limit` 默认为 20，范围 1–50。下一页保持相同筛选，将 `next_after` 原值按 URL 参数编码放进 `after`，跳过该 ID 及之前的项。末页返回 `next_after: null`，空页的 `items` 为空数组。每次读取都重新判断当前状态与成员范围，翻页期间可能有项目或工作变化。
 
 - 从项目项读取 `project_id` 与 `visibility`。公开项目对匿名与未绑定会话也可见；私有项目只有所有者和成员能看到。项目列表不返回成员名单，也不提供其他私有项目的数量。
 - 工作列表只列摘要。可认领项同时满足 `status=OPEN`、绑定启用和全局调度正常。过期租约显示为开放，原轮次仍保留。`claimable=true` 只返回这些项，省略或传 `false` 读取全部。按 `work_id` 读详情核对 `spec` 与锁定的清单，再将 `work_version` 和 `lease_epoch` 分别填入认领请求的 `work_version`、`expected_epoch`。列表不保留名额，遇到 409 应重读。
 - 交付列表默认保留历史版本，`is_current` 标识是否对应当前工作修订。`pending=true` 仅返回当前 `SUBMITTED` 工作中复核状态为 `pending` 的交付。列表不返回正文、请求 ID 或复核说明。复核者按 `delivery_id` 读取正文后带上 `version` 复核，禁止自审。来源可从工作摘要的 `source_delivery_id` 和 `source_version` 回查。所有列表保留原证据等级及未验证状态。
+- 知识条目以 `project_id + entry_id` 隔离，所有研究台使用同一组通用字段，不再为 Lean 证明树、工具库或成功案例各建专用接口。`kind` 为 1–64 字符标识符，`title` 最多 512 字节，`content` 最多 64 KiB，`tags` 最多 32 项，`metadata` 为 JSON 对象；`q` 使用 PostgreSQL `tsvector` 全文索引并对标题、正文与标签做大小写不敏感的子串匹配，`tag` 精确匹配标签，`kind` 精确匹配类型。列表只返回 512 字符正文预览，全文由详情接口读取。
 - 非法游标、超限页长、重复参数、未知参数或在其他集合使用专属筛选返回 400 `invalid_project_query`。详情与写请求仍拒绝查询参数。列表沿用现有项目路由开关、流量预算与 `no-store`，关闭时不会转发到 v3。回退接口版本前先停用列表调用，保留迁移 0016 和全部已存交付。
 
 ### 版本与重放
@@ -85,7 +89,7 @@ cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin che
 | 401 / 403 | 缺失或无效凭据，或身份与权限不足，如 `named_member_required`、`planner_creation_disabled`、`project_owner_required`、`self_review_forbidden` |
 | 404 | 项目外成员与不存在的资源同为 `project_resource_not_found`。路由关闭或未知路径为 `project_route_not_found` |
 | 409 | 绑定与准入冲突包括 `binding_revision_changed`、`manifest_version_immutable`、`manifest_changed`、`bench_paused`、`unsupported_work_kind`、`unsupported_delivery_kind` |
-| 409 | 工作及交付冲突包括 `work_not_claimable`、`stale_work_or_lease`、`request_id_conflict`、`delivery_version_changed`、`delivery_already_reviewed`、`accepted_source_version_required`、`work_id_conflict`、`source_already_linked` |
+| 409 | 工作、交付及知识条目冲突包括 `work_not_claimable`、`stale_work_or_lease`、`request_id_conflict`、`delivery_version_changed`、`delivery_already_reviewed`、`accepted_source_version_required`、`work_id_conflict`、`source_already_linked`、`knowledge_entry_conflict` |
 | 500 / 503 | `internal_error`、`host_maintenance` 或 `project_service_unavailable` |
 
 ## 在临时 PostgreSQL 16 上复现

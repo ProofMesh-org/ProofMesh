@@ -75,6 +75,19 @@ pub(super) async fn exercise(host: &Host, dsn: &str, schema: &str, manifest: &Va
     .await;
     host.post("Plan", "/public-lab/work", &probe("probe"), 200)
         .await;
+    host.post(
+        "Plan",
+        "/public-lab/knowledge",
+        &json!({
+            "entry_id": "pub-1",
+            "kind": "note",
+            "title": "Public note",
+            "content": "visible to all",
+            "tags": ["public"]
+        }),
+        200,
+    )
+    .await;
     let claim = json!({"work_version":1,"expected_epoch":0});
     host.post("Author", "/public-lab/work/probe/claim", &claim, 200)
         .await;
@@ -125,7 +138,7 @@ pub(super) async fn exercise(host: &Host, dsn: &str, schema: &str, manifest: &Va
         assert!(items[0].get("members").is_none());
     }
 
-    // Anonymous, non-member Ada, and non-member Admin can read all 6 public routes.
+    // Anonymous, non-member Ada, and non-member Admin can read all public routes.
     for actor in ["", "Ada", "Admin"] {
         let detail = host.get(actor, "/public-lab", 200).await;
         assert_eq!(detail["visibility"], "public");
@@ -141,6 +154,10 @@ pub(super) async fn exercise(host: &Host, dsn: &str, schema: &str, manifest: &Va
         assert_eq!(delivery["content_sha256"], CONTENT_SHA256);
         assert_eq!(delivery["review_status"], "accepted");
         assert_eq!(delivery["verification_status"], "unverified");
+        let knowledge = host.get(actor, "/public-lab/knowledge", 200).await;
+        assert_eq!(knowledge["items"][0]["entry_id"], "pub-1");
+        let entry = host.get(actor, "/public-lab/knowledge/pub-1", 200).await;
+        assert_eq!(entry["content"], "visible to all");
 
         // Private projects stay 404 for anonymous and non-member readers.
         for private_path in ["/beta", "/beta/work", "/beta/deliveries"] {

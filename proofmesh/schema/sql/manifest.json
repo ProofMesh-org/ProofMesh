@@ -184,6 +184,12 @@
       "name": "drop-oauth-tables",
       "sql": "migrations/0022-drop-oauth-tables.sql",
       "checksum": "c1d52223a612eaa84b51526982145d966ba95c2a2518186ccf5c69c7e288b1d7"
+    },
+    {
+      "version": 23,
+      "name": "project-knowledge-entries",
+      "sql": "migrations/0023-project-knowledge-entries.sql",
+      "checksum": "fe69ef632308b912b4969b0719f1421c09b7043927b465ee9a0fb82d57b7fa0c"
     }
   ]
 }

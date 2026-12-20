@@ -2,6 +2,7 @@ use super::{build_host_router, lookup, spawn, HostConfig};
 use pm_data::{PgPoolConfig, PgPoolHandle};
 use pm_worker::inventory::{Heartbeat, LocalInventory, SelfCheck};
 use serde_json::{json, Value};
+#[cfg(target_os = "linux")]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[tokio::test]

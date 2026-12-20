@@ -6,7 +6,7 @@ use pm_domain::projects::ProjectPage;
 use serde_json::{json, Value};
 use sqlx::PgConnection;
 
-fn page(mut items: Vec<Value>, limit: u16, key: &str) -> Value {
+pub(super) fn page(mut items: Vec<Value>, limit: u16, key: &str) -> Value {
     let next = if items.len() > usize::from(limit) {
         items.pop();
         items.last().map(|item| &item[key])

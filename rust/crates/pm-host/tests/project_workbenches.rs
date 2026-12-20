@@ -223,6 +223,107 @@ async fn projects(host: &Host, probe_manifest: &Value) {
     host.post("Plan", "/alpha/work", &oversized, 413).await;
 }
 
+async fn knowledge_entries(host: &Host) {
+    let path = "/alpha/knowledge";
+    let first = json!({
+        "entry_id": "barrier-1",
+        "kind": "barrier",
+        "title": "Parity barrier notes",
+        "content": "Vaughan toolkit barrier with omega estimates",
+        "tags": ["vaughan", "barrier"],
+        "metadata": {"toolkit": "vaughan", "revision": 2}
+    });
+    host.post("Ada", path, &first, 403).await;
+    let first_receipt = host.post("Plan", path, &first, 200).await;
+    assert_eq!(first_receipt["entry_id"], "barrier-1");
+    assert_eq!(host.post("Plan", path, &first, 200).await, first_receipt);
+
+    let mut conflict = first.clone();
+    conflict["content"] = json!("changed after the original receipt");
+    assert_eq!(
+        host.post("Plan", path, &conflict, 409).await["error"],
+        "knowledge_entry_conflict"
+    );
+
+    let second = json!({
+        "entry_id": "case-1",
+        "kind": "case",
+        "title": "Reflection case",
+        "content": "uses Vaughan reflected shift",
+        "tags": ["vaughan", "case"]
+    });
+    let receipt = host.post("Plan", path, &second, 200).await;
+    assert_eq!(receipt["metadata"], json!({}));
+    let third = json!({
+        "entry_id": "lemma-1",
+        "kind": "lemma",
+        "title": "Helper lemma",
+        "content": "omega bound lemma",
+        "tags": ["omega"],
+        "metadata": {"source": "synthetic"}
+    });
+    host.post("Plan", path, &third, 200).await;
+
+    let list = host.get("Ada", path, 200).await;
+    let ids: Vec<&str> = list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["entry_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["barrier-1", "case-1", "lemma-1"]);
+    assert_eq!(list["next_after"], Value::Null);
+    assert!(list["items"][0].get("content").is_none());
+    assert!(list["items"][0]["content_preview"]
+        .as_str()
+        .unwrap()
+        .contains("Vaughan"));
+
+    let by_kind = host.get("Ada", "/alpha/knowledge?kind=case", 200).await;
+    assert_eq!(by_kind["items"].as_array().unwrap().len(), 1);
+    assert_eq!(by_kind["items"][0]["entry_id"], "case-1");
+    let by_tag = host.get("Ada", "/alpha/knowledge?tag=vaughan", 200).await;
+    assert_eq!(by_tag["items"].as_array().unwrap().len(), 2);
+    let by_query = host.get("Ada", "/alpha/knowledge?q=Vaughan", 200).await;
+    assert_eq!(by_query["items"].as_array().unwrap().len(), 2);
+
+    let first_page = host.get("Ada", "/alpha/knowledge?limit=1", 200).await;
+    assert_eq!(first_page["items"][0]["entry_id"], "barrier-1");
+    assert_eq!(first_page["next_after"], "barrier-1");
+    let second_page = host
+        .get("Ada", "/alpha/knowledge?limit=1&after=barrier-1", 200)
+        .await;
+    assert_eq!(second_page["items"][0]["entry_id"], "case-1");
+    assert_eq!(second_page["next_after"], "case-1");
+
+    let detail = host.get("Ada", "/alpha/knowledge/case-1", 200).await;
+    assert_eq!(detail["content"], second["content"]);
+    assert_eq!(detail["metadata"], json!({}));
+    assert_eq!(
+        host.get("Ada", "/beta/knowledge", 404).await["error"],
+        "project_resource_not_found"
+    );
+    assert_eq!(
+        host.get("Ada", "/alpha/knowledge/missing", 404).await["error"],
+        "project_resource_not_found"
+    );
+    host.get("Ada", "/alpha/knowledge?claimable=true", 400)
+        .await;
+    host.get("Ada", "/alpha/knowledge?pending=true", 400).await;
+    host.get("Ada", "/alpha/work?kind=barrier", 400).await;
+
+    let mut unknown_field = second.clone();
+    unknown_field["extra"] = json!(true);
+    host.post("Plan", path, &unknown_field, 400).await;
+    let mut bad_metadata = third.clone();
+    bad_metadata["entry_id"] = json!("bad-meta");
+    bad_metadata["metadata"] = json!(["not", "an", "object"]);
+    assert_eq!(
+        host.post("Plan", path, &bad_metadata, 400).await["error"],
+        "invalid_project_request"
+    );
+}
+
 async fn pause_and_upgrade(host: &Host, original: &Value) {
     let claim = json!({"work_version":1,"expected_epoch":0});
     let lease = host
@@ -405,6 +506,7 @@ async fn exercise(dsn: String, schema: String) {
     let manifest = serde_json::from_str(PROBE).unwrap();
     discovery::exercise(&host, &manifest).await;
     projects(&host, &manifest).await;
+    knowledge_entries(&host).await;
     pause_and_upgrade(&host, &manifest).await;
     let sample: Value = serde_json::from_str(REPORT).unwrap();
     assert_eq!(sample["config_sha256"], CONFIG_SHA256);

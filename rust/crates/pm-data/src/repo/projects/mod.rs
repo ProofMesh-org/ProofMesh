@@ -2,6 +2,7 @@
 //! The member list is fixed at project creation. Only the owner can replace
 //! bindings. Project membership never follows a bench into a different project.
 mod delivery;
+mod knowledge;
 mod list;
 mod work;
 
@@ -164,6 +165,23 @@ async fn execute(
                 list::deliveries(&mut tx, project, page, *pending_only).await?
             }
             Delivery(id) => delivery::get(&mut tx, project, id).await?,
+            ListKnowledge {
+                page,
+                kind,
+                tag,
+                query,
+            } => {
+                knowledge::list(
+                    &mut tx,
+                    project,
+                    page,
+                    kind.as_deref(),
+                    tag.as_deref(),
+                    query.as_deref(),
+                )
+                .await?
+            }
+            Knowledge(id) => knowledge::get(&mut tx, project, id).await?,
             _ => unreachable!("handled in write branch"),
         }
     } else {
@@ -211,6 +229,7 @@ async fn execute(
             Claim(id, c) => work::claim(&mut tx, project, id, actor, c, ttl).await?,
             Submit(id, s) => delivery::submit(&mut tx, project, id, actor, s).await?,
             Review(id, r) => delivery::review(&mut tx, project, id, actor, r).await?,
+            RecordKnowledge(entry) => knowledge::record(&mut tx, project, actor, entry).await?,
             _ => unreachable!("handled in read branch"),
         }
     };

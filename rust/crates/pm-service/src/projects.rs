@@ -88,7 +88,7 @@ impl<R: ProjectRepository + RuntimeSettingsRepository> ProjectApi for ProjectSer
             let actor = member(auth)?;
             if matches!(
                 action,
-                Create { .. } | Bind(..) | CreateWork(_) | Review(..)
+                Create { .. } | Bind(..) | CreateWork(_) | Review(..) | RecordKnowledge(_)
             ) {
                 auth.to_planner_actor()?;
             }

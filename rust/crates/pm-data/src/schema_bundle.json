@@ -123,6 +123,12 @@
       "name": "drop-oauth-tables",
       "sql": "-- Migration 0022 (#1010): drop self-built MCP OAuth 2.1 authorization server tables.\nDROP TABLE IF EXISTS oauth_tokens;\nDROP TABLE IF EXISTS oauth_authorization_codes;\nDROP TABLE IF EXISTS oauth_clients;\n",
       "checksum": "c1d52223a612eaa84b51526982145d966ba95c2a2518186ccf5c69c7e288b1d7"
+    },
+    {
+      "version": 23,
+      "name": "project-knowledge-entries",
+      "sql": "-- Generic project-scoped knowledge entries. Research benches share one\n-- resource and query contract; no bench-specific columns are required.\nCREATE TABLE IF NOT EXISTS pm_knowledge_entries (\n    project_id TEXT NOT NULL REFERENCES pm_projects,\n    entry_id TEXT NOT NULL,\n    kind TEXT NOT NULL,\n    title TEXT NOT NULL,\n    content TEXT NOT NULL,\n    tags TEXT[] NOT NULL DEFAULT '{}'::text[],\n    metadata JSONB NOT NULL DEFAULT '{}'::jsonb\n        CHECK (jsonb_typeof(metadata) = 'object'),\n    created_by TEXT NOT NULL,\n    created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),\n    updated_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),\n    search_vector tsvector GENERATED ALWAYS AS (\n        setweight(to_tsvector('simple', coalesce(title, '')), 'A') ||\n        setweight(to_tsvector('simple', coalesce(content, '')), 'B')\n    ) STORED,\n    PRIMARY KEY (project_id, entry_id),\n    CHECK (char_length(entry_id) BETWEEN 1 AND 128),\n    CHECK (char_length(kind) BETWEEN 1 AND 64),\n    CHECK (char_length(title) BETWEEN 1 AND 512),\n    CHECK (octet_length(content) BETWEEN 1 AND 65536),\n    CHECK (cardinality(tags) <= 32)\n);\n\nCREATE INDEX IF NOT EXISTS pm_knowledge_entries_search\n    ON pm_knowledge_entries USING GIN (search_vector);\nCREATE INDEX IF NOT EXISTS pm_knowledge_entries_project_kind\n    ON pm_knowledge_entries (project_id, kind, entry_id);\n",
+      "checksum": "fe69ef632308b912b4969b0719f1421c09b7043927b465ee9a0fb82d57b7fa0c"
     }
   ]
 }

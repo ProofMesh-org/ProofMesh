@@ -14,7 +14,8 @@ use axum::{
 };
 use pm_domain::{
     projects::{
-        Binding, Claim, NewWork, ProjectAction, ProjectPage, ProjectVisibility, Review, Submission,
+        Binding, Claim, NewKnowledgeEntry, NewWork, ProjectAction, ProjectPage, ProjectVisibility,
+        Review, Submission,
     },
     DomainError,
 };
@@ -40,6 +41,11 @@ pub(crate) fn router(enabled: bool) -> Router<AppState> {
         .route("/{project}/deliveries", get(list_deliveries))
         .route("/{project}/deliveries/{delivery}", get(delivery))
         .route("/{project}/deliveries/{delivery}/review", post(review))
+        .route(
+            "/{project}/knowledge",
+            get(list_knowledge).post(record_knowledge),
+        )
+        .route("/{project}/knowledge/{entry}", get(knowledge_entry))
         .layer(DefaultBodyLimit::max(128 * 1024))
 }
 
@@ -157,7 +163,7 @@ impl Caller {
     }
 }
 
-// Only the three collection reads accept a query. Detail reads use Reader and
+// Only the four collection reads accept a query. Detail reads use Reader and
 // writes continue to use the strict Caller extractor, even on a shared route.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -166,6 +172,9 @@ struct ListQuery {
     after: Option<String>,
     claimable: Option<bool>,
     pending: Option<bool>,
+    kind: Option<String>,
+    tag: Option<String>,
+    q: Option<String>,
 }
 
 struct Listing {
@@ -173,6 +182,9 @@ struct Listing {
     page: ProjectPage,
     claimable: Option<bool>,
     pending: Option<bool>,
+    kind: Option<String>,
+    tag: Option<String>,
+    q: Option<String>,
 }
 
 impl FromRequestParts<AppState> for Listing {
@@ -188,12 +200,20 @@ impl FromRequestParts<AppState> for Listing {
             page,
             claimable: q.claimable,
             pending: q.pending,
+            kind: q.kind,
+            tag: q.tag,
+            q: q.q,
         })
     }
 }
 
 async fn list_projects(list: Listing) -> Reply {
-    if list.claimable.is_some() || list.pending.is_some() {
+    if list.claimable.is_some()
+        || list.pending.is_some()
+        || list.kind.is_some()
+        || list.tag.is_some()
+        || list.q.is_some()
+    {
         return Err(ApiError::bad_request("invalid_project_query"));
     }
     let c = list.caller;
@@ -206,7 +226,7 @@ async fn list_projects(list: Listing) -> Reply {
 }
 
 async fn list_work(list: Listing, Path(p): Path<String>) -> Reply {
-    if list.pending.is_some() {
+    if list.pending.is_some() || list.kind.is_some() || list.tag.is_some() || list.q.is_some() {
         return Err(ApiError::bad_request("invalid_project_query"));
     }
     list.caller
@@ -221,7 +241,7 @@ async fn list_work(list: Listing, Path(p): Path<String>) -> Reply {
 }
 
 async fn list_deliveries(list: Listing, Path(p): Path<String>) -> Reply {
-    if list.claimable.is_some() {
+    if list.claimable.is_some() || list.kind.is_some() || list.tag.is_some() || list.q.is_some() {
         return Err(ApiError::bad_request("invalid_project_query"));
     }
     list.caller
@@ -230,6 +250,23 @@ async fn list_deliveries(list: Listing, Path(p): Path<String>) -> Reply {
             ProjectAction::ListDeliveries {
                 page: list.page,
                 pending_only: list.pending.unwrap_or(false),
+            },
+        )
+        .await
+}
+
+async fn list_knowledge(list: Listing, Path(p): Path<String>) -> Reply {
+    if list.claimable.is_some() || list.pending.is_some() {
+        return Err(ApiError::bad_request("invalid_project_query"));
+    }
+    list.caller
+        .run(
+            &p,
+            ProjectAction::ListKnowledge {
+                page: list.page,
+                kind: list.kind,
+                tag: list.tag,
+                query: list.q,
             },
         )
         .await
@@ -296,4 +333,16 @@ async fn review(
     Input(input): Input<Review>,
 ) -> Reply {
     c.run(&p, ProjectAction::Review(d, input)).await
+}
+
+async fn knowledge_entry(Reader(c): Reader, Path((p, entry)): Path<(String, String)>) -> Reply {
+    c.run(&p, ProjectAction::Knowledge(entry)).await
+}
+
+async fn record_knowledge(
+    c: Caller,
+    Path(p): Path<String>,
+    Input(input): Input<NewKnowledgeEntry>,
+) -> Reply {
+    c.run(&p, ProjectAction::RecordKnowledge(input)).await
 }
