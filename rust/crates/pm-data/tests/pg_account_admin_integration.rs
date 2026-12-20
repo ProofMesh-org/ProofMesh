@@ -702,6 +702,73 @@ async fn check_join_accounting(pool: &PgPoolHandle, repo: &PgRepositories) {
             .await
             .unwrap();
     assert_eq!(removed_roles, "[]");
+
+    // #968 TOCTOU guard: empty requested roles seed DEFAULT_NEW_MEMBER_GRANTS for a
+    // brand-new account, while remaining a strict no-op for an existing ["prover"] member.
+    sqlx::query(
+        "INSERT INTO github_sessions(session_hash,github_id,login,expires_at) VALUES \
+         ('join-empty-new',9006,'empty-req-gh',5000),\
+         ('join-empty-demoted',9007,'demoted-gh',5000)",
+    )
+    .execute(db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO github_members(github_id,login,member_id,roles,joined_at) \
+         VALUES (9007,'demoted-gh','demoted-gh','[\"prover\"]',2999)",
+    )
+    .execute(db)
+    .await
+    .unwrap();
+    let mut auto_new = repo
+        .join_github(
+            &GitHubJoinParams {
+                bind_only: false,
+                session_hash: "join-empty-new".into(),
+                code_hash: None,
+                open_registration: true,
+                member_id: "empty-req-gh".into(),
+                roles: Vec::new(),
+                now: 3003.,
+            },
+            &[],
+        )
+        .await
+        .unwrap()
+        .roles;
+    auto_new.sort();
+    assert_eq!(
+        auto_new,
+        vec!["draft_verifier".to_string(), "prover".to_string()]
+    );
+    let existing_prover = repo
+        .join_github(
+            &GitHubJoinParams {
+                bind_only: false,
+                session_hash: "join-empty-demoted".into(),
+                code_hash: None,
+                open_registration: true,
+                member_id: "demoted-gh".into(),
+                roles: Vec::new(),
+                now: 3003.,
+            },
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(existing_prover.roles, vec!["prover".to_string()]);
+    let demoted_roles: String =
+        sqlx::query_scalar("SELECT roles FROM github_members WHERE github_id=9007")
+            .fetch_one(db)
+            .await
+            .unwrap();
+    assert_eq!(demoted_roles, r#"["prover"]"#);
+    let demoted_audits: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM github_audit WHERE github_id=9007")
+            .fetch_one(db)
+            .await
+            .unwrap();
+    assert_eq!(demoted_audits, 0);
 }
 
 /// #411 §3: `request_key` is the idempotency key for `publish_global_notice`. Concurrent retries

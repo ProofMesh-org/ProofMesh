@@ -5,10 +5,7 @@ use super::{
 };
 use async_trait::async_trait;
 use pm_data::{AccountAdminRepository, AuthRepository, DataError};
-use pm_domain::{
-    contains_proofmesh_secret, validate_member_id, DomainError, GitHubJoinParams,
-    DEFAULT_NEW_MEMBER_GRANTS,
-};
+use pm_domain::{contains_proofmesh_secret, validate_member_id, DomainError, GitHubJoinParams};
 use reqwest::Url;
 use std::sync::Arc;
 
@@ -176,16 +173,15 @@ impl<R: AccountAdminRepository + AuthRepository> GitHubWebService<R> {
             );
             return;
         }
+        // Pass empty requested roles so first-time rows receive DEFAULT_NEW_MEMBER_GRANTS
+        // under lock while any concurrently created/demoted existing row is a strict no-op.
         let params = GitHubJoinParams {
             bind_only: false,
             session_hash,
             code_hash: None,
-            open_registration: true,
+            open_registration: self.open_registration,
             member_id,
-            roles: DEFAULT_NEW_MEMBER_GRANTS
-                .iter()
-                .map(|&role| role.to_string())
-                .collect(),
+            roles: Vec::new(),
             now,
         };
         if let Err(error) = self
@@ -194,11 +190,19 @@ impl<R: AccountAdminRepository + AuthRepository> GitHubWebService<R> {
             .join_github(&params, &self.reserved_members)
             .await
         {
-            tracing::debug!(
-                github_id = profile.id,
-                %error,
-                "GitHub web auto-bind skipped (fail-soft)"
-            );
+            if matches!(error, DataError::Conflict(_) | DataError::NotFound(_)) {
+                tracing::debug!(
+                    github_id = profile.id,
+                    %error,
+                    "GitHub web auto-bind skipped (fail-soft)"
+                );
+            } else {
+                tracing::warn!(
+                    github_id = profile.id,
+                    %error,
+                    "GitHub web auto-bind failed (fail-soft)"
+                );
+            }
         }
     }
 }
