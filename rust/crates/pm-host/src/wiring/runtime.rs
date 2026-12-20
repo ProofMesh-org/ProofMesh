@@ -362,7 +362,7 @@ pub(crate) async fn build_with_github(
             let account = Arc::new(RegistryAccountService::new(
                 repositories.clone(),
                 config.max_active_leases_per_member.unwrap_or(4),
-                reserved_members,
+                reserved_members.clone(),
                 static_identities,
                 registry,
             ));
@@ -379,13 +379,15 @@ pub(crate) async fn build_with_github(
                         .map_err(|_| "cannot initialize the GitHub device-flow client")?;
                     let client = Arc::new(client);
                     if let Some(origin) = config.github_origin.as_deref() {
-                        web = Some(Arc::new(GitHubWebService::new(
+                        let service = GitHubWebService::new(
                             repositories.clone(),
                             github.unwrap_or_else(|| client.clone()),
                             client_id,
                             secret,
                             origin,
-                        )?));
+                        )?
+                        .with_open_registration(config.open_registration, reserved_members);
+                        web = Some(Arc::new(service));
                     }
                     Arc::new(HostDeviceFlowService::new(
                         GitHubDeviceFlowService::new(repositories.clone(), client)

@@ -586,3 +586,345 @@ async fn check_draft_verifier(mut config: HostConfig, fixture: PgPoolConfig) {
         .unwrap();
     assert_eq!(body(missing_client, 400).await["error"], "invalid_request");
 }
+
+struct AutoBindGithub;
+#[async_trait::async_trait]
+impl pm_service::account::web::GitHubWebApi for AutoBindGithub {
+    async fn identify(
+        &self,
+        secret: &str,
+        callback: &str,
+        code: &str,
+        verifier: &str,
+    ) -> Result<pm_service::GitHubProfile, pm_service::GitHubApiError> {
+        assert_eq!(secret, "fixture");
+        assert_eq!(callback, "https://host.test/auth/github/callback");
+        assert_eq!(verifier.len(), 64);
+        let (id, login) = match code {
+            "fresh" => (201, "fresh-dev".to_string()),
+            "overlong" => (202, "a".repeat(33)),
+            "reserved" => (203, "alice".to_string()),
+            "collide" => (204, "FRESH-DEV".to_string()),
+            "pending" => (205, "legacy-one".to_string()),
+            "removed" => (206, "ex-member".to_string()),
+            "bound" => (207, "custom-gh".to_string()),
+            "closed" => (208, "closed-dev".to_string()),
+            _ => return Err(pm_service::GitHubApiError::Unavailable),
+        };
+        Ok(pm_service::GitHubProfile { id, login })
+    }
+}
+
+async fn login_with_code(c: &Client, url: &str, code: &str) -> String {
+    let r = c
+        .get(format!("{url}/auth/github/start?next=/projects"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 302);
+    let github = Url::parse(r.headers()["location"].to_str().unwrap()).unwrap();
+    let state = github
+        .query_pairs()
+        .find_map(|(k, v)| (k == "state").then(|| v.into_owned()))
+        .unwrap();
+    let state_cookie = format!("__Host-proofmesh_state={state}");
+    let callback = format!("{url}/auth/github/callback?code={code}&state={state}");
+    let r = c
+        .get(callback)
+        .header("cookie", &state_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 302);
+    assert_eq!(r.headers()["location"], "/projects");
+    r.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string()
+}
+
+#[tokio::test]
+async fn github_web_callback_auto_binds_open_registration_and_fails_soft() {
+    with_schema(check_web_auto_bind).await
+}
+
+async fn check_web_auto_bind(mut config: HostConfig, fixture: PgPoolConfig) {
+    let pool = migrated_pool(fixture).await;
+    config.github_login = true;
+    config.open_registration = true;
+    config.routes.insert(pm_router::RouteGroup::Projects);
+    config.github_origin = Some("https://host.test".into());
+    config.github_client_id = Some("app".into());
+    config.github_client_secret = Some("fixture".into());
+
+    sqlx::query(
+        r#"INSERT INTO github_requests(
+            github_id,login,member_id,credential_hash,requested_at,request_id,roles
+        ) VALUES(205,'legacy-one','LegacyOne','legacy-hash',1,'req-205','["prover"]')"#,
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        r#"INSERT INTO github_members(github_id,login,member_id,roles,joined_at,legacy_blocked)
+        VALUES(206,'ex-member','ex-member','[]',1,1),(207,'custom-gh','CustomName','["prover"]',1,0)"#,
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+
+    let c = Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let open_url = spawn(
+        crate::wiring::build_with_github(
+            &config,
+            #[cfg(unix)]
+            None,
+            Some(std::sync::Arc::new(AutoBindGithub)),
+        )
+        .await
+        .unwrap()
+        .router,
+    )
+    .await;
+
+    // 1. Brand-new user on open-registration Host auto-binds and accesses /api/v4/projects.
+    let fresh = login_with_code(&c, &open_url, "fresh").await;
+    assert_eq!(
+        body(
+            c.get(format!("{open_url}/auth/github/session"))
+                .header("cookie", &fresh)
+                .send()
+                .await
+                .unwrap(),
+            200,
+        )
+        .await,
+        json!({"login": "fresh-dev", "bound": true})
+    );
+    assert_eq!(
+        c.get(format!("{open_url}/api/v4/projects"))
+            .header("cookie", &fresh)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let (member_id, roles): (String, String) =
+        sqlx::query_as("SELECT member_id, roles FROM github_members WHERE github_id = 201")
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+    assert_eq!(member_id, "fresh-dev");
+    assert_eq!(
+        serde_json::from_str::<Value>(&roles).unwrap(),
+        json!(["draft_verifier", "prover"])
+    );
+    let bind_audits: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM github_audit WHERE github_id = 201 AND action = 'bind'",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(bind_audits, 1);
+
+    // 2. Overlong (> 32 chars) login fails soft with a valid unbound session.
+    let overlong = login_with_code(&c, &open_url, "overlong").await;
+    assert_eq!(
+        body(
+            c.get(format!("{open_url}/auth/github/session"))
+                .header("cookie", &overlong)
+                .send()
+                .await
+                .unwrap(),
+            200,
+        )
+        .await,
+        json!({"login": "a".repeat(33), "bound": false})
+    );
+    assert_eq!(
+        c.get(format!("{open_url}/api/v4/projects"))
+            .header("cookie", &overlong)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+
+    // 3. Static reserved member ("Alice" from with_schema) fails soft case-insensitively.
+    let reserved = login_with_code(&c, &open_url, "reserved").await;
+    assert_eq!(
+        body(
+            c.get(format!("{open_url}/auth/github/session"))
+                .header("cookie", &reserved)
+                .send()
+                .await
+                .unwrap(),
+            200,
+        )
+        .await,
+        json!({"login": "alice", "bound": false})
+    );
+
+    // 4. Case-insensitive collision with existing member fails soft without modifying original.
+    let collide = login_with_code(&c, &open_url, "collide").await;
+    assert_eq!(
+        body(
+            c.get(format!("{open_url}/auth/github/session"))
+                .header("cookie", &collide)
+                .send()
+                .await
+                .unwrap(),
+            200,
+        )
+        .await,
+        json!({"login": "FRESH-DEV", "bound": false})
+    );
+
+    // 5. Pending legacy github_requests binding fails soft and leaves request intact.
+    let pending = login_with_code(&c, &open_url, "pending").await;
+    assert_eq!(
+        body(
+            c.get(format!("{open_url}/auth/github/session"))
+                .header("cookie", &pending)
+                .send()
+                .await
+                .unwrap(),
+            200,
+        )
+        .await,
+        json!({"login": "legacy-one", "bound": false})
+    );
+    let req_member: String =
+        sqlx::query_scalar("SELECT member_id FROM github_requests WHERE github_id = 205")
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+    assert_eq!(req_member, "LegacyOne");
+
+    // 6. Previously removed member (roles = []) stays removed and is never re-enabled.
+    let removed = login_with_code(&c, &open_url, "removed").await;
+    assert_eq!(
+        body(
+            c.get(format!("{open_url}/auth/github/session"))
+                .header("cookie", &removed)
+                .send()
+                .await
+                .unwrap(),
+            200,
+        )
+        .await,
+        json!({"login": null, "bound": false})
+    );
+    assert_eq!(
+        c.get(format!("{open_url}/api/v4/projects"))
+            .header("cookie", &removed)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    let removed_roles: String =
+        sqlx::query_scalar("SELECT roles FROM github_members WHERE github_id = 206")
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+    assert_eq!(removed_roles, "[]");
+
+    // 7. Already-bound member keeps custom member_id and roles untouched.
+    let bound = login_with_code(&c, &open_url, "bound").await;
+    assert_eq!(
+        body(
+            c.get(format!("{open_url}/auth/github/session"))
+                .header("cookie", &bound)
+                .send()
+                .await
+                .unwrap(),
+            200,
+        )
+        .await,
+        json!({"login": "custom-gh", "bound": true})
+    );
+    assert_eq!(
+        c.get(format!("{open_url}/api/v4/projects"))
+            .header("cookie", &bound)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let (bound_member, bound_roles): (String, String) =
+        sqlx::query_as("SELECT member_id, roles FROM github_members WHERE github_id = 207")
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+    assert_eq!(bound_member, "CustomName");
+    assert_eq!(bound_roles, r#"["prover"]"#);
+    let bound_audits: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM github_audit WHERE github_id = 207")
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+    assert_eq!(bound_audits, 0);
+
+    let extra_members: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM github_members WHERE github_id IN (202, 203, 204, 205)",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(extra_members, 0);
+
+    // 8. Closed-registration Host does not auto-bind new browser logins.
+    config.open_registration = false;
+    let closed_url = spawn(
+        crate::wiring::build_with_github(
+            &config,
+            #[cfg(unix)]
+            None,
+            Some(std::sync::Arc::new(AutoBindGithub)),
+        )
+        .await
+        .unwrap()
+        .router,
+    )
+    .await;
+    let closed = login_with_code(&c, &closed_url, "closed").await;
+    assert_eq!(
+        body(
+            c.get(format!("{closed_url}/auth/github/session"))
+                .header("cookie", &closed)
+                .send()
+                .await
+                .unwrap(),
+            200,
+        )
+        .await,
+        json!({"login": "closed-dev", "bound": false})
+    );
+    assert_eq!(
+        c.get(format!("{closed_url}/api/v4/projects"))
+            .header("cookie", &closed)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    let closed_members: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM github_members WHERE github_id = 208")
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+    assert_eq!(closed_members, 0);
+}
