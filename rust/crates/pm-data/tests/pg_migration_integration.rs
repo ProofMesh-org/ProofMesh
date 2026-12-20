@@ -147,7 +147,24 @@ async fn run_contract(
     .await
     .unwrap();
     assert_eq!(hardware_columns, 2, "migration 7 hardware columns missing");
-    let trigger_count: i64 = sqlx::query_scalar(
+    let audit_trigger_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) \
+           FROM pg_trigger t \
+           JOIN pg_class c ON c.oid = t.tgrelid \
+           JOIN pg_namespace n ON n.oid = c.relnamespace \
+          WHERE t.tgname = 'internal_score_events_append_only_trigger' \
+            AND NOT t.tgisinternal \
+            AND n.nspname = current_schema() \
+            AND c.relname = 'internal_score_events'",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        audit_trigger_count, 1,
+        "append-only audit trigger was not installed"
+    );
+    let retired_summary_trigger_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) \
            FROM pg_trigger t \
            JOIN pg_class c ON c.oid = t.tgrelid \
@@ -160,7 +177,10 @@ async fn run_contract(
     .fetch_one(pool.pool())
     .await
     .unwrap();
-    assert_eq!(trigger_count, 1, "base trigger was not installed");
+    assert_eq!(
+        retired_summary_trigger_count, 0,
+        "summary_on_insert trigger must be dropped by migration 0020"
+    );
 
     // A second run observes every recorded version and is a no-op.
     let second = apply_schema_migrations(&pool, bundle, 2000.0)
