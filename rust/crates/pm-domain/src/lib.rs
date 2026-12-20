@@ -174,6 +174,7 @@ pub mod projects;
 mod proof;
 mod queue;
 mod records;
+pub mod runtime_meta;
 pub mod submission_identity;
 mod verifier;
 pub use account::*;
@@ -185,6 +186,7 @@ pub use planner::*;
 pub use proof::*;
 pub use queue::*;
 pub use records::*;
+pub use runtime_meta::*;
 pub use verifier::*;
 
 #[cfg(test)]

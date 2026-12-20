@@ -90,6 +90,9 @@ fn unwired_config() -> HostConfig {
         allow_unwired: true,
         metacognition: false,
         client_artifacts_hosted: false,
+        installer_origin: None,
+        build_commit: None,
+        deployed_at: None,
         github_login: false,
         open_registration: false,
         github_enforced: false,
@@ -831,6 +834,7 @@ async fn unwired_host_fails_closed_on_every_route() {
     for uri in [
         "/api/health",
         "/api/runtime",
+        "/api/web/bootstrap",
         "/api/cluster/live?public=1",
         "/api/models/tiers",
         "/api/site-notices",

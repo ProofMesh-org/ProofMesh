@@ -141,6 +141,9 @@ async fn disabled_module_matrix_keeps_opt_in_and_write_routes_closed() {
         };
         assert_eq!(json(&body)["error"], expected_err, "{group}");
     }
+    let (status, _, body) = call(none_app, request("/api/web/bootstrap")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(json(&body)["error"], "route_not_taken_over");
 
     // 2. Default `AppState::new` enables only `CORE_READ` (6 read-only groups);
     //    all 13 write, control-plane, admin, optional, and topic routes stay 404.
@@ -198,6 +201,7 @@ async fn role_access_matrix_across_anonymous_member_planner_and_admin() {
     // CoreRead: public dashboard endpoints vs authenticated read endpoints.
     for public_path in [
         "/api/runtime",
+        "/api/web/bootstrap",
         "/api/cluster/live?public=1",
         "/api/models/tiers",
         "/api/site-notices",
@@ -487,6 +491,7 @@ async fn maintenance_mode_matrix_blocks_every_group_except_admin_toggle() {
             request_with_token("/api/health", "admin"),
         ),
         ("GET /api/runtime", request("/api/runtime")),
+        ("GET /api/web/bootstrap", request("/api/web/bootstrap")),
         (
             "GET /api/cluster/live",
             request("/api/cluster/live?public=1"),

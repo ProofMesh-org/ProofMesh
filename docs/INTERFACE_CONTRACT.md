@@ -25,7 +25,8 @@
 ### 2.1 浏览器与客户端入口
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/`、`/api/runtime` | 无头引擎能力发现与通用端点清单；公开大屏开启时可匿名读取 |
+| GET | `/`、`/api/runtime` | 无头引擎能力发现与通用端点清单；公开大屏开启时可匿名读取；含可核验版本元数据 `commit`（7–40 位小写十六进制或 `null`）、`deployed_at`（规范化 UTC 时间戳或 `null`）与已启用能力组 `capabilities`（按字母排序的 `RouteGroup` 列表），以及 `endpoints.web_bootstrap` |
+| GET | `/api/web/bootstrap` | 浏览器前端启动发现端点（随 `runtime` 能力组挂载，始终支持匿名只读，`Cache-Control: no-store`、`Vary: Authorization, Cookie`）；一次返回 `github_enabled`、`github_username`、`github_bound`、`installer_origin`、`version`、`commit`、`deployed_at`、`remote_verifier`、`tokenless_workbench`、`metacognition`、`project_api`（`projects` 启用时为 `"v4"`，否则 `"legacy"`）、`public_dashboard`、`open_registration` 与 `capabilities` |
 | GET | `/api/health` | 健康与版本、`api_mode: "headless"`、`metacognition`、工具指纹、verifier 模式。受保护的 Host 需要凭据 |
 | GET | `/api/cluster/live` | 公开大屏开启时可匿名读取脱敏快照；完整数据依赖调用身份 |
 | GET | `/api/leaderboard` | 跨任务贡献榜；受保护的 Host 需要凭据 |

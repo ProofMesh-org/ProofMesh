@@ -7,10 +7,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use pm_domain::{sanitize_build_commit, sanitize_deployed_at, sanitize_origin};
 use pm_router::{RouteGroup, TrafficConfig};
 use pm_service::live::tiers::TierRules;
 
 mod parsing;
+mod release;
 #[cfg(test)]
 mod tests;
 
@@ -75,6 +77,15 @@ pub struct HostConfig {
     pub allow_unwired: bool,
     pub metacognition: bool,
     pub client_artifacts_hosted: bool,
+    /// Optional explicit origin serving `/install.sh`, `/install.ps1` and
+    /// `/client.pyz` (`PROOFMESH_INSTALLER_ORIGIN`).
+    pub installer_origin: Option<String>,
+    /// Non-sensitive build/release git commit SHA (`PROOFMESH_BUILD_COMMIT`,
+    /// release file, or compile-time commit).
+    pub build_commit: Option<String>,
+    /// Non-sensitive UTC deployment timestamp (`PROOFMESH_DEPLOYED_AT`,
+    /// release file, or staged binary name).
+    pub deployed_at: Option<String>,
     pub github_login: bool,
     pub open_registration: bool,
     pub github_enforced: bool,
@@ -143,9 +154,22 @@ impl HostConfig {
         self.database_url.is_some() && self.background_tasks
     }
 
-    /// Reads the configuration from the process environment.
+    /// Reads the configuration from the process environment, enriching unset
+    /// `build_commit` / `deployed_at` from compile-time and adjacent release
+    /// metadata next to the running binary.
     pub fn from_env() -> Result<Self, String> {
-        Self::from_lookup(|key| std::env::var(key).ok())
+        let mut config = Self::from_lookup(|key| std::env::var(key).ok())?;
+        let compiled = release::compiled_commit();
+        let exe_path = std::env::current_exe().ok();
+        let (commit, deployed_at) = release::resolve_process_release_metadata(
+            compiled.as_deref(),
+            exe_path.as_deref(),
+            config.build_commit.take(),
+            config.deployed_at.take(),
+        );
+        config.build_commit = commit;
+        config.deployed_at = deployed_at;
+        Ok(config)
     }
 
     /// Reads the configuration through an injectable lookup (used by tests).
@@ -253,6 +277,75 @@ impl HostConfig {
             Some(raw) => parse_member_tokens(&raw)?,
             None => load_python_member_tokens(&lookup)?,
         };
+        let installer_origin = match lookup("PROOFMESH_INSTALLER_ORIGIN")
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+        {
+            Some(raw) => match sanitize_origin(&raw) {
+                Some(origin) => Some(origin),
+                None => {
+                    tracing::warn!(
+                        "ignoring invalid PROOFMESH_INSTALLER_ORIGIN; expected http(s)://host[:port]"
+                    );
+                    None
+                }
+            },
+            None => None,
+        };
+        let mut build_commit = match lookup("PROOFMESH_BUILD_COMMIT")
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+        {
+            Some(raw) => match sanitize_build_commit(&raw) {
+                Some(sha) => Some(sha),
+                None => {
+                    tracing::warn!(
+                        "ignoring invalid PROOFMESH_BUILD_COMMIT; expected 7-40 hex characters"
+                    );
+                    None
+                }
+            },
+            None => None,
+        };
+        let mut deployed_at = match lookup("PROOFMESH_DEPLOYED_AT")
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+        {
+            Some(raw) => match sanitize_deployed_at(&raw) {
+                Some(ts) => Some(ts),
+                None => {
+                    tracing::warn!(
+                        "ignoring invalid PROOFMESH_DEPLOYED_AT; expected RFC 3339 or YYYYMMDDTHHMMSSZ"
+                    );
+                    None
+                }
+            },
+            None => None,
+        };
+        if let Some(raw_path) = lookup("PROOFMESH_RELEASE_FILE")
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+        {
+            let path = std::path::PathBuf::from(&raw_path);
+            if !path.is_absolute() {
+                return Err(format!(
+                    "PROOFMESH_RELEASE_FILE {raw_path:?} must be an absolute path"
+                ));
+            }
+            match release::read_release_file(&path) {
+                Ok((file_commit, file_deployed_at)) => {
+                    if build_commit.is_none() {
+                        build_commit = file_commit;
+                    }
+                    if deployed_at.is_none() {
+                        deployed_at = file_deployed_at;
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "ignoring unreadable PROOFMESH_RELEASE_FILE");
+                }
+            }
+        }
         let github_login = flag(&lookup, "PROOFMESH_RUST_GITHUB_LOGIN");
         let github_origin = lookup("PROOFMESH_ORIGIN")
             .map(|v| v.trim().to_string())
@@ -699,6 +792,9 @@ impl HostConfig {
             allow_unwired,
             metacognition: flag(&lookup, "PROOFMESH_RUST_METACOGNITION"),
             client_artifacts_hosted: flag(&lookup, "PROOFMESH_RUST_CLIENT_ARTIFACTS"),
+            installer_origin,
+            build_commit,
+            deployed_at,
             github_login,
             open_registration,
             github_enforced,

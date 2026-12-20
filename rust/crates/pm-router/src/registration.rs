@@ -41,10 +41,15 @@ pub fn build_router(state: AppState) -> Router {
         );
     }
     if routes.contains(&RouteGroup::Runtime) {
-        app = app.route(
-            RouteGroup::Runtime.path(),
-            read_route!(routes::runtime::handler),
-        );
+        app = app
+            .route(
+                RouteGroup::Runtime.path(),
+                read_route!(routes::runtime::handler),
+            )
+            .route(
+                "/api/web/bootstrap",
+                read_route!(routes::runtime::web_bootstrap),
+            );
     }
     if routes.contains(&RouteGroup::ClusterLive) {
         app = app

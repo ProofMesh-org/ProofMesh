@@ -513,11 +513,15 @@ def test_failed_first_install_removes_candidate_symlink(tmp_path):
     assert not list((tmp_path / "proofmesh/worker/releases").iterdir())
     assert not live_link.exists()
     assert not live_link.is_symlink()
+    assert not (live_link.parent / "pm-host.release").exists()
 
 
 @linux
 def test_failed_upgrade_restores_previous_binary_symlink(tmp_path):
     old_binary = tmp_path / "proofmesh" / "bin" / "pm-host-old"
+    old_release = tmp_path / "proofmesh" / "bin" / "pm-host.release"
+    old_release.parent.mkdir(parents=True, exist_ok=True)
+    old_release.write_text("sha=111111111111\ndeployed_at=2026-12-20T06:00:00Z\n")
     live_link, result = _run_failed_staging_deploy(tmp_path, prior_target=old_binary)
 
     assert result.returncode != 0
@@ -525,6 +529,7 @@ def test_failed_upgrade_restores_previous_binary_symlink(tmp_path):
     assert b"rolling back to" in result.stderr
     assert live_link.resolve(strict=True) == old_binary
     assert old_binary.read_text() == "old pm-host"
+    assert old_release.read_text() == "sha=111111111111\ndeployed_at=2026-12-20T06:00:00Z\n"
 
 
 @linux
@@ -635,6 +640,9 @@ def test_staging_deploy_accepts_pm_worker_binary(tmp_path):
     assert installed.stat().st_mode & 0o777 == 0o755
     digest_installed = (base_dir / "worker" / "current" / "pm-worker.sha256").resolve(strict=True)
     assert digest_installed.stat().st_mode & 0o777 == 0o644
+    release_marker = (base_dir / "bin" / "pm-host.release").read_text()
+    assert "sha=abcdef123456\n" in release_marker
+    assert "deployed_at=" in release_marker
 
 
 @linux

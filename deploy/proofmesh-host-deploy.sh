@@ -98,8 +98,14 @@ su -s /bin/bash "$SERVICE_USER" -c "set -ea; source '${SERVER_ENV}'; source '${H
 
 # 3. Install binary and worker artifacts atomically (never touch /opt/proofmesh/current fallback).
 ts="$(date -u +%Y%m%dT%H%M%SZ)"
+deployed_at="${ts:0:4}-${ts:4:2}-${ts:6:2}T${ts:9:2}:${ts:11:2}:${ts:13:2}Z"
 # readlink -f also succeeds for a missing last component on first install.
 live_bin="${BIN_DIR}/pm-host"
+release_file="${BIN_DIR}/pm-host.release"
+prev_release_backup="${stage}/prev-pm-host.release"
+if [ -f "$release_file" ]; then
+  cp -p "$release_file" "$prev_release_backup"
+fi
 prev_bin=""
 if [[ -L "$live_bin" ]]; then
   prev_bin="$(readlink -e -- "$live_bin" || true)"
@@ -119,6 +125,9 @@ chown -R root:"$SERVICE_GROUP" "$worker_target"
 chmod 0755 "$worker_target"
 
 echo "==> Switching ${BIN_DIR}/pm-host -> ${target_bin} (prev: ${prev_bin:-none})"
+printf 'sha=%s\ndeployed_at=%s\nbinary=%s\nworker=%s\n' "$sha" "$deployed_at" "$target_bin" "$worker_target" > "${BIN_DIR}/.pm-host.release.next"
+chmod 0644 "${BIN_DIR}/.pm-host.release.next"
+mv -Tf "${BIN_DIR}/.pm-host.release.next" "$release_file"
 ln -sfn "$target_bin" "${BIN_DIR}/.pm-host.next"
 mv -Tf "${BIN_DIR}/.pm-host.next" "${BIN_DIR}/pm-host"
 
@@ -127,6 +136,13 @@ echo "==> Restarting ${SERVICE_NAME}..."
 rollback() {
   echo "ERROR: ${SERVICE_NAME} failed health check; rolling back to ${prev_bin:-none}" >&2
   journalctl -u "$SERVICE_NAME" -n 30 --no-pager >&2 || true
+  if [ -f "$prev_release_backup" ]; then
+    cp -p "$prev_release_backup" "${BIN_DIR}/.pm-host.release.rollback"
+    chmod 0644 "${BIN_DIR}/.pm-host.release.rollback"
+    mv -Tf "${BIN_DIR}/.pm-host.release.rollback" "$release_file"
+  else
+    rm -f -- "$release_file"
+  fi
   if [ -n "$prev_bin" ] && [ -x "$prev_bin" ]; then
     ln -sfn "$prev_bin" "${BIN_DIR}/.pm-host.rollback"
     mv -Tf "${BIN_DIR}/.pm-host.rollback" "${BIN_DIR}/pm-host"
@@ -147,6 +163,7 @@ fi
 healthy=0
 for _ in $(seq 1 20); do
   if curl -fsS --max-time 3 "${HEALTH_BIND}/api/runtime" >/dev/null 2>&1 \
+     && curl -fsS --max-time 3 "${HEALTH_BIND}/api/web/bootstrap" >/dev/null 2>&1 \
      && curl -fsS --max-time 3 "${HEALTH_BIND}/api/cluster/live?public=1" >/dev/null 2>&1; then
     healthy=1
     break
@@ -158,7 +175,7 @@ if [ "$healthy" -ne 1 ]; then
   rollback
 fi
 
-# Commit worker symlink and release markers only after pm-host passes health check.
+# Commit worker symlink and previous-binary marker only after pm-host passes health check.
 ln -sfn "$worker_target" "${BASE_DIR}/worker/.current.next"
 mv -Tf "${BASE_DIR}/worker/.current.next" "${BASE_DIR}/worker/current"
 
@@ -166,8 +183,6 @@ if [ -n "$prev_bin" ] && [ "$prev_bin" != "$target_bin" ] && [ -x "$prev_bin" ];
   ln -sfn "$prev_bin" "${BIN_DIR}/.pm-host.prev.next"
   mv -Tf "${BIN_DIR}/.pm-host.prev.next" "${BIN_DIR}/pm-host.previous"
 fi
-printf 'sha=%s\ndeployed_at=%s\nbinary=%s\nworker=%s\n' "$sha" "$ts" "$target_bin" "$worker_target" > "${BIN_DIR}/pm-host.release"
-chmod 0644 "${BIN_DIR}/pm-host.release"
 
 # 5. Prune old binaries and worker releases while protecting current & previous.
 curr_bin="$(readlink -f "${BIN_DIR}/pm-host" 2>/dev/null || true)"

@@ -45,16 +45,22 @@ pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// `90s` figure is the worker-stale threshold and must not drive presence.
 pub const DEFAULT_ONLINE_WINDOW_SECONDS: f64 = 300.0;
 
-/// Runtime flags the Python Host derives from its own configuration.
+/// Runtime flags and non-sensitive release metadata configured on the Host.
 ///
 /// The Rust Host cannot infer these before the service layer exposes them, so
 /// they are configured explicitly instead of being hard-coded.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RuntimeFlags {
     pub metacognition: bool,
     pub client_artifacts_hosted: bool,
     /// None means that GitHub sessions are not supported by this Host.
     pub open_registration: Option<bool>,
+    /// Origin serving `/install.sh`, `/install.ps1` and `/client.pyz`, if any.
+    pub installer_origin: Option<String>,
+    /// Non-sensitive build/release git commit SHA exposed by `/api/runtime`.
+    pub build_commit: Option<String>,
+    /// Non-sensitive UTC deployment timestamp exposed by `/api/runtime`.
+    pub deployed_at: Option<String>,
 }
 
 /// Architectural classification of a [`RouteGroup`], separating core host

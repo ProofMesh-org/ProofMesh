@@ -29,9 +29,14 @@ async fn check(mut config: HostConfig, fixture: PgPoolConfig) {
         .routes
         .extend([GitHubDevice, ProverAgents, AdminControl]);
     let origin = "https://host.test";
+    let build_commit = "ae3e4bf61234567890abcdef1234567890abcdef";
+    let deployed_at = "2026-12-20T08:27:35Z";
     config.github_origin = Some(origin.into());
     config.github_client_id = Some("fixture".into());
     config.github_client_secret = Some("fixture".into());
+    config.client_artifacts_hosted = true;
+    config.build_commit = Some(build_commit.into());
+    config.deployed_at = Some(deployed_at.into());
     let url = spawn(build_host_router(&config).await.unwrap()).await;
     let web = format!("pm_web_{}", "w".repeat(43));
     let admin = format!("pm_web_{}", "a".repeat(43));
@@ -91,6 +96,45 @@ async fn check(mut config: HostConfig, fixture: PgPoolConfig) {
         expect(get(), 200).await,
         json!({"login":"octo","bound":false})
     );
+
+    // `/api/runtime` exposes verifiable commit, deployed_at, and enabled capabilities.
+    let runtime_json = expect(c.get(endpoint("/api/runtime")), 200).await;
+    assert_eq!(runtime_json["commit"], build_commit);
+    assert_eq!(runtime_json["deployed_at"], deployed_at);
+    assert_eq!(runtime_json["endpoints"]["web_bootstrap"], "/api/web/bootstrap");
+    let runtime_caps = runtime_json["capabilities"].as_array().unwrap();
+    assert!(runtime_caps.contains(&json!("runtime")));
+    assert!(runtime_caps.contains(&json!("admin-control")));
+
+    // `/api/web/bootstrap`: anonymous, unbound cookie (even with stale Bearer), no-store.
+    let anon_boot_res = c.get(endpoint("/api/web/bootstrap")).send().await.unwrap();
+    assert_eq!(anon_boot_res.status(), 200);
+    assert_eq!(
+        anon_boot_res
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let anon_boot: Value = serde_json::from_str(&anon_boot_res.text().await.unwrap()).unwrap();
+    assert_eq!(anon_boot["github_enabled"], true);
+    assert_eq!(anon_boot["github_username"], Value::Null);
+    assert_eq!(anon_boot["github_bound"], false);
+    assert_eq!(anon_boot["installer_origin"], origin);
+    assert_eq!(anon_boot["project_api"], "legacy");
+    assert_eq!(anon_boot["commit"], build_commit);
+    assert_eq!(anon_boot["deployed_at"], deployed_at);
+    assert_eq!(anon_boot["capabilities"], runtime_json["capabilities"]);
+
+    let unbound_boot = expect(
+        c.get(endpoint("/api/web/bootstrap"))
+            .header("authorization", "Bearer stale-member-token")
+            .header("cookie", &cookie),
+        200,
+    )
+    .await;
+    assert_eq!(unbound_boot["github_username"], "octo");
+    assert_eq!(unbound_boot["github_bound"], false);
     let join = || {
         post(
             PROFILE_PATH,
@@ -123,6 +167,13 @@ async fn check(mut config: HostConfig, fixture: PgPoolConfig) {
         expect(get(), 200).await,
         json!({"login":"octo","bound":true})
     );
+    let bound_boot = expect(
+        c.get(endpoint("/api/web/bootstrap")).header("cookie", &cookie),
+        200,
+    )
+    .await;
+    assert_eq!(bound_boot["github_username"], "octo");
+    assert_eq!(bound_boot["github_bound"], true);
     let snapshot = || post(PROFILE_PATH, json!({})).bearer_auth(&web);
     assert_eq!(expect(snapshot(), 200).await, bound);
     for invalid in [
@@ -212,5 +263,12 @@ async fn check(mut config: HostConfig, fixture: PgPoolConfig) {
         expect(get(), 200).await,
         json!({"login":null,"bound":false})
     );
+    let removed_boot = expect(
+        c.get(endpoint("/api/web/bootstrap")).header("cookie", &cookie),
+        200,
+    )
+    .await;
+    assert_eq!(removed_boot["github_username"], Value::Null);
+    assert_eq!(removed_boot["github_bound"], false);
     expect(manage(json!({"action":"start_migration"})), 200).await;
 }

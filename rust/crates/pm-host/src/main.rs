@@ -171,6 +171,8 @@ async fn run_server() -> Result<(), Box<dyn Error>> {
         github_login = config.github_login,
         metacognition = config.metacognition,
         client_artifacts_hosted = config.client_artifacts_hosted,
+        build_commit = config.build_commit.as_deref(),
+        deployed_at = config.deployed_at.as_deref(),
         public_live_cache_secs = config.public_live_cache.as_secs(),
         checkpoint_log_enabled = checkpoint_cfg.enabled,
         checkpoint_log_file = checkpoint_cfg.path.is_some(),

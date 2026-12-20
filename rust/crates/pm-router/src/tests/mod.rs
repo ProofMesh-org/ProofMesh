@@ -1,5 +1,6 @@
 mod maintenance;
 mod route_matrix;
+mod runtime_bootstrap;
 use super::*;
 use axum::body::Body;
 use axum::http::{header, HeaderMap, Request, StatusCode};
@@ -529,6 +530,9 @@ async fn runtime_serves_the_full_python_payload_with_etag_and_304() {
     let payload = json(&body);
     assert_eq!(payload["service"], SERVICE_NAME);
     assert_eq!(payload["version"], HOST_VERSION);
+    assert_eq!(payload["commit"], Value::Null);
+    assert_eq!(payload["deployed_at"], Value::Null);
+    assert_eq!(payload["capabilities"], json!(["runtime"]));
     assert_eq!(payload["api_mode"], "headless");
     assert_eq!(payload["database_backend"], "postgresql");
     assert_eq!(payload["backend"], "lean");
@@ -539,6 +543,7 @@ async fn runtime_serves_the_full_python_payload_with_etag_and_304() {
     assert_eq!(payload["metacognition"], false);
     assert_eq!(payload["client_artifacts_hosted"], false);
     assert_eq!(payload["endpoints"]["runtime"], "/api/runtime");
+    assert_eq!(payload["endpoints"]["web_bootstrap"], "/api/web/bootstrap");
     assert_eq!(
         payload["endpoints"]["auth_github_device_activate"],
         "/auth/github/device/activate"
@@ -566,11 +571,17 @@ async fn runtime_flags_are_projected() {
             metacognition: true,
             client_artifacts_hosted: true,
             open_registration: Some(true),
+            installer_origin: None,
+            build_commit: Some("ae3e4bf6".into()),
+            deployed_at: Some("2026-12-20T08:27:35Z".into()),
         });
     let (_, _, body) = call(build_router(state), request("/api/runtime")).await;
     let payload = json(&body);
     assert_eq!(payload["metacognition"], true);
     assert_eq!(payload["client_artifacts_hosted"], true);
+    assert_eq!(payload["commit"], "ae3e4bf6");
+    assert_eq!(payload["deployed_at"], "2026-12-20T08:27:35Z");
+    assert_eq!(payload["capabilities"], json!(["runtime"]));
 }
 
 #[tokio::test]
@@ -1021,6 +1032,7 @@ fn route_group_tokens_match_the_public_directory() {
             endpoints[key].as_str().expect("endpoint path")
         );
     }
+    assert_eq!(endpoints["web_bootstrap"], "/api/web/bootstrap");
     assert!(RouteGroup::Verifiers
         .path()
         .starts_with(endpoints["verifiers"].as_str().expect("verifiers path")));

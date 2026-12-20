@@ -453,6 +453,17 @@ async fn build_with_github(
         }
     };
 
+    let installer_origin = config.installer_origin.clone().or_else(|| {
+        config
+            .client_artifacts_hosted
+            .then(|| {
+                config
+                    .github_origin
+                    .as_deref()
+                    .and_then(pm_domain::sanitize_origin)
+            })
+            .flatten()
+    });
     let state = AppState::new(wired.read)
         .with_projects(wired.projects)
         .with_github_web(wired.web)
@@ -472,6 +483,9 @@ async fn build_with_github(
             metacognition: config.metacognition,
             client_artifacts_hosted: config.client_artifacts_hosted,
             open_registration: config.github_login.then_some(config.open_registration),
+            installer_origin,
+            build_commit: config.build_commit.clone(),
+            deployed_at: config.deployed_at.clone(),
         })
         .with_host_started_at(Some(now_seconds()));
     Ok(HostRuntime {

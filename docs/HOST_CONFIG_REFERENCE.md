@@ -14,7 +14,7 @@
 
 | 能力类别 (`RouteCategory`) | 包含的 `RouteGroup`（共 19 组） | 预设包 / 开启方式 | 默认与访问控制说明 |
 | --- | --- | --- | --- |
-| **CoreRead（核心只读，6 组）** | `health`, `runtime`, `live`, `tiers`, `notices`, `tasks` | `core-read`（未配置时默认） | 公开大屏开启时 `runtime`/`live?public=1`/`tiers`/`notices` 支持匿名只读；`health` 与 `tasks` 始终要求已认证身份；Verifier 角色受限。 |
+| **CoreRead（核心只读，6 组）** | `health`, `runtime`, `live`, `tiers`, `notices`, `tasks` | `core-read`（未配置时默认） | 公开大屏开启时 `runtime`/`live?public=1`/`tiers`/`notices` 支持匿名只读；`runtime` 同时挂载匿名只读的 `GET /api/web/bootstrap`（`no-store`）；`health` 与 `tasks` 始终要求已认证身份；Verifier 角色受限。 |
 | **CoreControl（核心控制面，4 组）** | `metrics`, `verifiers`, `mcp`, `planner` | 随 `core` 预设包一起启用（`core` = 6 CoreRead + 4 CoreControl = 10 组） | `metrics` 仅限 Admin；`verifiers` 区分 Worker 与 Admin；`mcp` 拒绝匿名和纯 Verifier；`planner` 写接口要求 Planner/Admin。 |
 | **AccountAdminOptIn（账号与管理，4 组）** | `invites`, `agents`, `admin-control`, `github-device` | **必须显式逐项 opt-in**，永不随 `core` 开启 | `admin-control` 仅限 Admin 或 Host 令牌（具名普通 Planner 403）；`agents` 要求登录成员；`github-device` 搭配 GitHub App 时要求同时开启 `PROOFMESH_RUST_GITHUB_LOGIN=1`。 |
 | **OptionalBusiness（可选业务模块，2 组）** | `projects`, `patrol` | **必须显式 opt-in** | `projects` 关闭时本地返回 `404 project_route_not_found`，开启后写接口需认证；`patrol` 读需登录，写（`review`/`run`）限 Planner/Admin 且 Cookie 写校验同源。 |
@@ -45,12 +45,12 @@ PROOFMESH_CAPABILITIES  >  PROOFMESH_RUST_ROUTES  >  PROOFMESH_RUST_TAKEOVER  > 
 
 ---
 
-## 三、完整环境变量清单（共 74 项真实消费点）
+## 三、完整环境变量清单（共 78 项真实消费点）
 
 按 `rust/crates/pm-host/src`（排除测试代码）实际读取点逐键盘点：
 
 - **通用启动项（Core Startup）**：**19 项**（满足 ≤ 20 目标）
-- **运维、流量、归档、诊断与调优项**：**32 项**
+- **运维、流量、归档、诊断与调优项**：**36 项**
 - **课题适配器项（Goldbach，归属 D 包 / `#877`）**：**15 项**
 - **历史兼容与迁移过渡项**：**8 项**
 
@@ -78,7 +78,7 @@ PROOFMESH_CAPABILITIES  >  PROOFMESH_RUST_ROUTES  >  PROOFMESH_RUST_TAKEOVER  > 
 | `PROOFMESH_TOOLKIT_CATALOG` | 无 | 否 | `config.rs` | 受控工具库目录快照路径（供 MCP/HTTP 检索）；保留 |
 | `PROOFMESH_IMPORT_SIGNATURE_INDEX` | 无 | 否 | `config.rs` | 导入签名索引文件路径；保留 |
 
-### 3.2 运维、流量、归档、诊断与调优项（32 项）
+### 3.2 运维、流量、归档、诊断与调优项（36 项）
 
 | 环境变量 | 默认值 | 真实消费点 (`pm-host/src`) | 用途与去向 |
 | --- | --- | --- | --- |
@@ -90,8 +90,12 @@ PROOFMESH_CAPABILITIES  >  PROOFMESH_RUST_ROUTES  >  PROOFMESH_RUST_TAKEOVER  > 
 | `PROOFMESH_RUST_GITHUB_ENFORCED` | `false` | `config.rs` | 强制旧令牌白名单策略；保留（运维） |
 | `PROOFMESH_RUST_L1_SANDBOX` | `remote` | `config.rs` | `/api/health` 上报的 L1 沙箱模式；保留（运维） |
 | `PROOFMESH_RUST_UNSAFE_HOST_L1` | `false` | `config.rs` | `/api/health` 上报的非安全本机 L1 标志；保留（运维） |
-| `PROOFMESH_RUST_METACOGNITION` | `false` | `config.rs` | `/api/runtime` 暴露的元认知标志；保留（运维） |
+| `PROOFMESH_RUST_METACOGNITION` | `false` | `config.rs` | `/api/runtime` 与 `/api/web/bootstrap` 暴露的元认知标志；保留（运维） |
 | `PROOFMESH_RUST_CLIENT_ARTIFACTS` | `false` | `config.rs` | `/api/runtime` 暴露的客户端制品托管标志；保留（运维） |
+| `PROOFMESH_INSTALLER_ORIGIN` | 无（托管制品时回退 `PROOFMESH_ORIGIN`） | `config.rs` | `/api/web/bootstrap` 暴露的客户端安装源 `http(s)://host[:port]`（严格白名单校验，丢弃含凭据/路径/超长值）；保留（运维） |
+| `PROOFMESH_BUILD_COMMIT` | 无（回退编译期内嵌 commit / 发布标记） | `config.rs`, `build.rs` | `/api/runtime` 与 `/api/web/bootstrap` 暴露的 7–40 位十六进制提交 SHA（严格白名单校验，绝不回显非法值或秘钥）；保留（诊断） |
+| `PROOFMESH_DEPLOYED_AT` | 无（回退发布标记或版本化文件名） | `config.rs` | `/api/runtime` 与 `/api/web/bootstrap` 暴露的 UTC 部署时间（接受 RFC 3339 或 `YYYYMMDDTHHMMSSZ` 并规范化）；保留（诊断） |
+| `PROOFMESH_RELEASE_FILE` | 无（自动探测同目录 `pm-host.release` / 上级 `release.json`） | `config.rs`, `config/release.rs` | 显式发布元数据文件绝对路径（上限 16 KiB，仅在显式环境变量未设时补齐 `commit`/`deployed_at`）；保留（诊断） |
 | `PROOFMESH_RUST_TIER_OVERRIDES` | 无 | `config.rs` | 全局模型分级覆盖规则；保留（运维） |
 | `PROOFMESH_RUST_MEMBER_TIER_OVERRIDES` | 无 | `config.rs`, `config/parsing.rs` | 按成员模型分级覆盖规则；保留（运维） |
 | `PROOFMESH_VERIFIER_BASELINE_POLICY` | 无 | `config.rs` | 验证基线准入策略 JSON 路径；保留（运维） |
