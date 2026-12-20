@@ -54,19 +54,18 @@ async fn query_user_triggers(pool: &PgPoolHandle) -> Vec<(String, String, String
     .collect()
 }
 
-async fn budget_snapshot(
-    pool: &PgPoolHandle,
-    node_id: &str,
-) -> (
-    String,
-    Option<String>,
-    Option<f64>,
-    Option<f64>,
-    Option<f64>,
-    Option<i32>,
-    Option<i64>,
-    i32,
-) {
+struct BudgetSnapshot {
+    status: String,
+    claimed_by: Option<String>,
+    lease_expires_at: Option<f64>,
+    initial_activity_deadline_at: Option<f64>,
+    session_deadline_at: Option<f64>,
+    max_verify_attempts: Option<i32>,
+    token_budget: Option<i64>,
+    verify_attempts_used: i32,
+}
+
+async fn budget_snapshot(pool: &PgPoolHandle, node_id: &str) -> BudgetSnapshot {
     let row = sqlx::query(
         "SELECT status, claimed_by, lease_expires_at, initial_activity_deadline_at,
                 session_deadline_at, max_verify_attempts, token_budget, verify_attempts_used
@@ -76,16 +75,16 @@ async fn budget_snapshot(
     .fetch_one(pool.pool())
     .await
     .unwrap();
-    (
-        row.get("status"),
-        row.get("claimed_by"),
-        row.get("lease_expires_at"),
-        row.get("initial_activity_deadline_at"),
-        row.get("session_deadline_at"),
-        row.get("max_verify_attempts"),
-        row.get("token_budget"),
-        row.get("verify_attempts_used"),
-    )
+    BudgetSnapshot {
+        status: row.get("status"),
+        claimed_by: row.get("claimed_by"),
+        lease_expires_at: row.get("lease_expires_at"),
+        initial_activity_deadline_at: row.get("initial_activity_deadline_at"),
+        session_deadline_at: row.get("session_deadline_at"),
+        max_verify_attempts: row.get("max_verify_attempts"),
+        token_budget: row.get("token_budget"),
+        verify_attempts_used: row.get("verify_attempts_used"),
+    }
 }
 
 async fn seed_budgeted_lease(pool: &PgPoolHandle, node_id: &str, epoch: i32, expires_at: f64) {
@@ -324,25 +323,27 @@ async fn explicit_transactions_clear_participant_budget_without_trigger_across_a
     .unwrap();
 
     let now = 1_700_000_200.0;
-    let assert_cleared = |snap: &(
-        String,
-        Option<String>,
-        Option<f64>,
-        Option<f64>,
-        Option<f64>,
-        Option<i32>,
-        Option<i64>,
-        i32,
-    ),
-                          expected_status: &str| {
-        assert_eq!(snap.0, expected_status);
-        assert_eq!(snap.1, None);
-        assert_eq!(snap.2, None);
-        assert_eq!(snap.3, None, "initial_activity_deadline_at must be NULL");
-        assert_eq!(snap.4, None, "session_deadline_at must be NULL");
-        assert_eq!(snap.5, None, "max_verify_attempts must be NULL");
-        assert_eq!(snap.6, None, "token_budget must be NULL");
-        assert_eq!(snap.7, 0, "verify_attempts_used must be 0");
+    let assert_cleared = |snap: &BudgetSnapshot, expected_status: &str| {
+        assert_eq!(snap.status, expected_status);
+        assert_eq!(snap.claimed_by, None);
+        assert_eq!(snap.lease_expires_at, None);
+        assert_eq!(
+            snap.initial_activity_deadline_at, None,
+            "initial_activity_deadline_at must be NULL"
+        );
+        assert_eq!(
+            snap.session_deadline_at, None,
+            "session_deadline_at must be NULL"
+        );
+        assert_eq!(
+            snap.max_verify_attempts, None,
+            "max_verify_attempts must be NULL"
+        );
+        assert_eq!(snap.token_budget, None, "token_budget must be NULL");
+        assert_eq!(
+            snap.verify_attempts_used, 0,
+            "verify_attempts_used must be 0"
+        );
     };
 
     // 1. Expired lease reclaim clears all 5 budget columns explicitly.
@@ -469,18 +470,21 @@ async fn explicit_transactions_clear_participant_budget_without_trigger_across_a
         .unwrap();
     assert_eq!(taken.lease_epoch, 7);
     let takeover_snap = budget_snapshot(&pool, "n-g1").await;
-    assert_eq!(takeover_snap.0, "LEASED");
+    assert_eq!(takeover_snap.status, "LEASED");
     assert_eq!(
-        takeover_snap.4, None,
+        takeover_snap.session_deadline_at, None,
         "session_deadline_at must reset on takeover"
     );
     assert_eq!(
-        takeover_snap.5, None,
+        takeover_snap.max_verify_attempts, None,
         "max_verify_attempts must reset on takeover"
     );
-    assert_eq!(takeover_snap.6, None, "token_budget must reset on takeover");
     assert_eq!(
-        takeover_snap.7, 0,
+        takeover_snap.token_budget, None,
+        "token_budget must reset on takeover"
+    );
+    assert_eq!(
+        takeover_snap.verify_attempts_used, 0,
         "verify_attempts_used must reset on takeover"
     );
 
@@ -499,10 +503,10 @@ async fn explicit_transactions_clear_participant_budget_without_trigger_across_a
     .unwrap();
     tx.rollback().await.unwrap();
     let rolled_back = budget_snapshot(&pool, "n-g1").await;
-    assert_eq!(rolled_back.0, "LEASED");
-    assert_eq!(rolled_back.5, Some(5));
-    assert_eq!(rolled_back.6, Some(100_000));
-    assert_eq!(rolled_back.7, 3);
+    assert_eq!(rolled_back.status, "LEASED");
+    assert_eq!(rolled_back.max_verify_attempts, Some(5));
+    assert_eq!(rolled_back.token_budget, Some(100_000));
+    assert_eq!(rolled_back.verify_attempts_used, 3);
 
     // 8. Replan clears budget explicitly.
     repo.replan_node(
