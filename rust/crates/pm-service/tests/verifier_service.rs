@@ -1512,8 +1512,10 @@ async fn certificate_admission_and_trusted_build_guards_work() {
         ("tok_worker", "heavy", "bob", "w-other", now + 600.0),
         ("tok_member", "heavy", "alice", "w-bob", now + 600.0),
     ] {
-        fx.insert_admission(token_hash, member_id, worker_id, tier, "base-v1", expires_at)
-            .await;
+        fx.insert_admission(
+            token_hash, member_id, worker_id, tier, "base-v1", expires_at,
+        )
+        .await;
     }
     for (caller, token_hash, baseline_id) in [
         (&draft, "tok_shared", "base-v1"),
