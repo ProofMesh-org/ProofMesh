@@ -22,8 +22,6 @@
 "crates/pm-data/src/mock/account.rs" = 1562
 "crates/pm-data/src/mock/mod.rs" = 632
 "crates/pm-data/src/mock/nodes.rs" = 1914
-"crates/pm-data/src/mock/queue.rs" = 943
-"crates/pm-data/src/mock/verifier_workers.rs" = 702
 
 [topic]
 "crates/pm-router/src/routes/mcp.rs" = 1

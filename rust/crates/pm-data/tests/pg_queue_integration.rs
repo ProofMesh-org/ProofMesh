@@ -5,12 +5,13 @@
 //! - Multi-instance single-active `LeaseReclaimer` (`pg_try_advisory_xact_lock`) & PG triggers
 //! - Rust `db-load` namespace protection (existing `pm_bench_*` untouched) + real benchmark run
 
-use pm_data::bench::run_db_load;
+use pm_data::bench::{compute_percentiles, run_db_load};
 #[path = "common/bootstrap.rs"]
 mod bootstrap;
 use pm_data::{
-    queue_channel_for_schema, DataError, DbLoadConfig, DbLoadWorkload, LeaseReclaimer,
-    PgPoolConfig, PgPoolHandle, PgQueueNotifier, PgRepositories, VerifierQueueRepository,
+    queue_channel_for_schema, validate_bench_schema_name, DataError, DbLoadConfig, DbLoadWorkload,
+    LeaseReclaimer, PgPoolConfig, PgPoolHandle, PgQueueNotifier, PgRepositories,
+    VerifierQueueRepository, QUEUE_NOTIFY_CHANNEL,
 };
 use pm_domain::*;
 use sqlx::Row;
@@ -2507,4 +2508,333 @@ async fn postgres_claim_and_replay_revalidate_transactional_admission_and_trust(
         .unwrap();
     admin.close().await;
     result.unwrap();
+}
+
+#[test]
+fn bench_schema_validation_enforces_namespace_and_identifier_rules() {
+    for valid in ["pm_bench_1", "pm_bench_ci_run", "pm_bench_A0_z"] {
+        assert!(validate_bench_schema_name(valid).is_ok(), "valid: {valid}");
+    }
+    let too_long = format!("pm_bench_{}", "a".repeat(55));
+    for invalid in [
+        "",
+        "public",
+        "proofmesh",
+        "mybench_1",
+        "pm_bench_",
+        "pm_bench_a b",
+        "pm_bench_a;DROP",
+        "pm_bench_a.b",
+        "pm_bench_a\"b",
+        &too_long,
+    ] {
+        assert!(
+            validate_bench_schema_name(invalid).is_err(),
+            "must reject: {invalid}"
+        );
+    }
+}
+
+#[test]
+fn percentiles_and_channel_helpers() {
+    assert_eq!(compute_percentiles(&mut []), (0.0, 0.0, 0.0, 0.0));
+    let mut samples = vec![50.0, 10.0, 30.0, 20.0, 40.0];
+    let (p50, p95, p99, max) = compute_percentiles(&mut samples);
+    assert_eq!((p50, p95, p99, max), (30.0, 50.0, 50.0, 50.0));
+    assert_eq!(queue_channel_for_schema(None), QUEUE_NOTIFY_CHANNEL);
+    assert_eq!(queue_channel_for_schema(Some("pm_test_1")), "pmq_pm_test_1");
+    let long = "s".repeat(61);
+    assert_eq!(queue_channel_for_schema(Some(&long)), QUEUE_NOTIFY_CHANNEL);
+    assert_eq!(
+        DbLoadWorkload::parse("cluster").unwrap(),
+        DbLoadWorkload::ClusterLive
+    );
+    assert!(DbLoadWorkload::parse("unknown").is_err());
+}
+
+fn require_pg_dsn() -> Option<String> {
+    let required = env::var("PROOFMESH_REQUIRE_PG_TEST").ok().as_deref() == Some("1");
+    match env::var("PROOFMESH_DATABASE_URL") {
+        Ok(dsn) if !dsn.trim().is_empty() => Some(dsn),
+        _ if required => {
+            panic!("PROOFMESH_REQUIRE_PG_TEST=1 requires PROOFMESH_DATABASE_URL to be set")
+        }
+        _ => None,
+    }
+}
+
+#[tokio::test]
+async fn postgres_shares_one_worker_slot_across_all_job_kinds() {
+    let Some(dsn) = require_pg_dsn() else {
+        return;
+    };
+    let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
+        .await
+        .unwrap();
+    let suffix: String = sqlx::query_scalar("SELECT replace(gen_random_uuid()::text, '-', '')")
+        .fetch_one(admin.pool())
+        .await
+        .unwrap();
+    let schema = format!("pm_slot_{suffix}");
+    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+
+    let pool = PgPoolHandle::connect(&PgPoolConfig {
+        max_connections: 4,
+        acquire_timeout: Duration::from_secs(10),
+        statement_timeout: Some(Duration::from_secs(15)),
+        ..PgPoolConfig::new(&dsn).with_schema(&schema)
+    })
+    .await
+    .unwrap();
+    pm_data::apply_schema_migrations(
+        &pool,
+        &pm_data::load_schema_bundle().unwrap(),
+        1_700_000_000.0,
+    )
+    .await
+    .unwrap();
+    let repo = PgRepositories::new(pool.clone())
+        .with_notify_channel(queue_channel_for_schema(Some(&schema)));
+
+    sqlx::query(
+        "INSERT INTO verifier_workers(worker_id, trusted, member_id, backend, max_concurrency, last_heartbeat_at)
+         VALUES ('shared-worker', 1, 'ada', 'lean', 1, 100.0)",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO verifier_admissions(token_hash, member_id, worker_id, tier, baseline_id, expires_at)
+         VALUES ('adm', 'ada', 'shared-worker', 'heavy', 'base-cap', 900.0)",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO tasks(task_id, module_name, frozen_statement, imports, backend, merge_version, merged_source)
+         VALUES ('capacity-certificate', 'Demo.Cap', 'True', '[]', 'lean', 1, 'theorem cap : True := trivial')",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO verification_jobs(job_id, kind, backend, status, source, created_at)
+         VALUES ('capacity-verification', 'L1', 'lean', 'QUEUED', 'src', 100.0)",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO certificate_jobs(task_id, merge_version, source_sha256, baseline_id, baseline_json, created_at)
+         VALUES ('capacity-certificate', 1,
+                 encode(sha256(convert_to('theorem cap : True := trivial', 'UTF8')), 'hex'),
+                 'base-cap', '{}', 100.0)",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO module_build_jobs(build_key, module, backend, status, baseline_id, created_at, updated_at)
+         VALUES ('capacity-build', 'Lib.Capacity', 'lean', 'QUEUED', 'base-cap', 100.0, 100.0)",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+
+    let verification = repo
+        .claim_verification_job(&ClaimVerificationJobRequest {
+            caller_trusted: true,
+            worker_id: "shared-worker".into(),
+            worker_member_id: Some("ada".into()),
+            backend: "lean".into(),
+            lease_ttl_seconds: 60.0,
+            now: 200.0,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .expect("empty worker slot should admit a verification job");
+    let certificate_request = ClaimCertificateJobRequest {
+        worker_id: "shared-worker".into(),
+        worker_member_id: "ada".into(),
+        worker_admission: "adm".into(),
+        baseline_id: "base-cap".into(),
+        lease_ttl_seconds: 60.0,
+        now: 202.0,
+        ..Default::default()
+    };
+    let build_request = ClaimModuleBuildJobRequest {
+        worker_id: "shared-worker".into(),
+        backend: "lean".into(),
+        baseline_id: Some("base-cap".into()),
+        lease_ttl_seconds: 60.0,
+        now: 204.0,
+        ..Default::default()
+    };
+    assert!(repo
+        .claim_certificate_job(&certificate_request)
+        .await
+        .unwrap()
+        .is_none());
+    sqlx::query("UPDATE verifier_workers SET active_jobs = 0 WHERE worker_id = 'shared-worker'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    assert!(repo
+        .claim_module_build_job(&build_request)
+        .await
+        .unwrap()
+        .is_none());
+
+    repo.complete_verification_job(&CompleteVerificationJobRequest {
+        job_id: verification.job_id,
+        worker_id: verification.worker_id,
+        lease_epoch: verification.lease_epoch,
+        terminal_status: VerificationTerminalStatus::Done,
+        result_json: Some("{\"ok\":true}".into()),
+        completion_digest: None,
+        execution_class: None,
+        retryable: None,
+        counts_toward_job_outcome: None,
+        now: 201.0,
+    })
+    .await
+    .unwrap();
+    let certificate = repo
+        .claim_certificate_job(&certificate_request)
+        .await
+        .unwrap()
+        .expect("released slot should admit the certificate job");
+    sqlx::query("UPDATE verifier_workers SET active_jobs = 0 WHERE worker_id = 'shared-worker'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    assert!(repo
+        .claim_module_build_job(&build_request)
+        .await
+        .unwrap()
+        .is_none());
+    repo.complete_certificate_job(&CompleteCertificateJobRequest {
+        task_id: certificate.task_id,
+        worker_id: certificate.worker_id,
+        lease_epoch: certificate.lease_epoch,
+        merge_version: certificate.merge_version,
+        admission_token_hash: "adm".into(),
+        outcome: CertificateJobOutcome::Failed(Some("synthetic".into())),
+        now: 203.0,
+    })
+    .await
+    .unwrap();
+    assert!(repo
+        .claim_module_build_job(&build_request)
+        .await
+        .unwrap()
+        .is_some());
+    let active_jobs: i32 = sqlx::query_scalar(
+        "SELECT active_jobs FROM verifier_workers WHERE worker_id = 'shared-worker'",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(active_jobs, 1);
+
+    pool.close().await;
+    sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+    admin.close().await;
+}
+
+#[tokio::test]
+async fn postgres_mathlib_inventory_does_not_satisfy_build_pins_or_other_modules() {
+    let Some(dsn) = require_pg_dsn() else {
+        return;
+    };
+    let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
+        .await
+        .unwrap();
+    let suffix: String = sqlx::query_scalar("SELECT replace(gen_random_uuid()::text, '-', '')")
+        .fetch_one(admin.pool())
+        .await
+        .unwrap();
+    let schema = format!("pm_mathlib_{suffix}");
+    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+
+    let pool = PgPoolHandle::connect(&PgPoolConfig {
+        max_connections: 4,
+        acquire_timeout: Duration::from_secs(10),
+        statement_timeout: Some(Duration::from_secs(15)),
+        ..PgPoolConfig::new(&dsn).with_schema(&schema)
+    })
+    .await
+    .unwrap();
+    pm_data::apply_schema_migrations(
+        &pool,
+        &pm_data::load_schema_bundle().unwrap(),
+        1_700_000_000.0,
+    )
+    .await
+    .unwrap();
+    let repo = PgRepositories::new(pool.clone())
+        .with_notify_channel(queue_channel_for_schema(Some(&schema)));
+
+    sqlx::query(
+        r#"INSERT INTO verifier_workers(worker_id, trusted, member_id, backend, max_concurrency, capabilities, last_heartbeat_at)
+           VALUES ('math', 1, 'ada', 'lean', 4, '{"mathlib_available":true,"modules":[]}', 100.0)"#,
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    for (id, needed) in [
+        ("pin", format!("Mathlib.X@{}", "aa".repeat(32))),
+        ("extension", "MathlibExtra".into()),
+        ("standard", "Mathlib.X".into()),
+    ] {
+        sqlx::query(
+            "INSERT INTO verification_jobs(job_id, kind, backend, status, source, created_at, required_imports)
+             VALUES ($1, 'L1', 'lean', 'QUEUED', 'example : True := trivial', 100.0, $2)",
+        )
+        .bind(id)
+        .bind(serde_json::json!([needed]).to_string())
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    }
+
+    let request = ClaimVerificationJobRequest {
+        worker_id: "math".into(),
+        worker_member_id: Some("ada".into()),
+        backend: "lean".into(),
+        caller_trusted: true,
+        lease_ttl_seconds: 60.0,
+        now: 101.0,
+        ..Default::default()
+    };
+    assert_eq!(
+        repo.claim_verification_job(&request)
+            .await
+            .unwrap()
+            .unwrap()
+            .job_id,
+        "standard"
+    );
+    assert!(repo
+        .claim_verification_job(&request)
+        .await
+        .unwrap()
+        .is_none());
+
+    pool.close().await;
+    sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+    admin.close().await;
 }

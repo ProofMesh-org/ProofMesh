@@ -1,11 +1,159 @@
-//! Zero-database unit tests for `pm-service::verifier` (`#347` Slice 2).
+//! Phase 2 Verifier control-plane service tests (`pm-service::verifier`) against
+//! real PostgreSQL 16 (`PgRepositories`).
 
 use pm_data::{
-    mock::{MockCertificateJob, MockModuleBuildJob, MockVerificationJob},
-    DataError, MockVerifierRepo, VerifierWorkerRepository,
+    queue_channel_for_schema, PgPoolConfig, PgPoolHandle, PgRepositories, VerifierWorkerRepository,
 };
 use pm_domain::*;
 use pm_service::{verifier::validation::MAX_CAPABILITIES_BYTES, VerifierService};
+
+struct PgFixture {
+    dsn: String,
+    pool: PgPoolHandle,
+    repo: PgRepositories,
+    schema: String,
+}
+
+impl PgFixture {
+    async fn new() -> Option<Self> {
+        let required = std::env::var("PROOFMESH_REQUIRE_PG_TEST").ok().as_deref() == Some("1");
+        let dsn = match std::env::var("PROOFMESH_DATABASE_URL") {
+            Ok(dsn) if !dsn.trim().is_empty() => dsn,
+            _ if required => {
+                panic!("PROOFMESH_REQUIRE_PG_TEST=1 requires PROOFMESH_DATABASE_URL to be set")
+            }
+            _ => return None,
+        };
+        let admin = PgPoolHandle::connect(&PgPoolConfig {
+            max_connections: 1,
+            ..PgPoolConfig::new(&dsn)
+        })
+        .await
+        .unwrap();
+        let suffix: String = sqlx::query_scalar("SELECT replace(gen_random_uuid()::text, '-', '')")
+            .fetch_one(admin.pool())
+            .await
+            .unwrap();
+        let schema = format!("pm_vsvc_{suffix}");
+        sqlx::query(&format!("CREATE SCHEMA {schema}"))
+            .execute(admin.pool())
+            .await
+            .unwrap();
+        admin.close().await;
+
+        let pool = PgPoolHandle::connect(&PgPoolConfig {
+            max_connections: 2,
+            ..PgPoolConfig::new(&dsn).with_schema(&schema)
+        })
+        .await
+        .unwrap();
+        pm_data::apply_schema_migrations(
+            &pool,
+            &pm_data::load_schema_bundle().unwrap(),
+            1_700_000_000.0,
+        )
+        .await
+        .unwrap();
+        let repo = PgRepositories::new(pool.clone())
+            .with_notify_channel(queue_channel_for_schema(Some(&schema)));
+        Some(Self {
+            dsn,
+            pool,
+            repo,
+            schema,
+        })
+    }
+
+    async fn finish(self) {
+        self.pool.close().await;
+        let admin = PgPoolHandle::connect(&PgPoolConfig {
+            max_connections: 1,
+            ..PgPoolConfig::new(&self.dsn)
+        })
+        .await
+        .unwrap();
+        sqlx::query(&format!("DROP SCHEMA {} CASCADE", self.schema))
+            .execute(admin.pool())
+            .await
+            .unwrap();
+        admin.close().await;
+    }
+
+    async fn insert_admission(
+        &self,
+        token_hash: &str,
+        member_id: &str,
+        worker_id: &str,
+        tier: &str,
+        baseline_id: &str,
+        expires_at: f64,
+    ) {
+        sqlx::query(
+            "INSERT INTO verifier_admissions(
+                 token_hash, member_id, worker_id, tier, baseline_id, expires_at
+             ) VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(token_hash)
+        .bind(member_id)
+        .bind(worker_id)
+        .bind(tier)
+        .bind(baseline_id)
+        .bind(expires_at)
+        .execute(self.pool.pool())
+        .await
+        .unwrap();
+    }
+
+    async fn insert_certificate_task(
+        &self,
+        task_id: &str,
+        merge_version: i32,
+        baseline_id: &str,
+        required_imports: &str,
+        created_at: f64,
+    ) {
+        let source = format!("theorem cert_{task_id} : True := trivial");
+        sqlx::query(
+            "INSERT INTO tasks(
+                 task_id, module_name, frozen_statement, imports, backend,
+                 merge_version, merged_source
+             ) VALUES ($1, $2, 'True', '[]', 'lean', $3, $4)",
+        )
+        .bind(task_id)
+        .bind(format!("Conjectures.Test.{task_id}"))
+        .bind(merge_version)
+        .bind(&source)
+        .execute(self.pool.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO certificate_jobs(
+                 task_id, merge_version, source_sha256, baseline_id, baseline_json,
+                 required_imports, status, created_at
+             ) VALUES (
+                 $1, $2, encode(sha256(convert_to($3, 'UTF8')), 'hex'),
+                 $4, '{}', $5, 'QUEUED', $6
+             )",
+        )
+        .bind(task_id)
+        .bind(merge_version)
+        .bind(&source)
+        .bind(baseline_id)
+        .bind(required_imports)
+        .bind(created_at)
+        .execute(self.pool.pool())
+        .await
+        .unwrap();
+    }
+
+    async fn verification_job_status(&self, job_id: &str) -> String {
+        sqlx::query_scalar("SELECT status FROM verification_jobs WHERE job_id = $1")
+            .bind(job_id)
+            .fetch_one(self.pool.pool())
+            .await
+            .unwrap()
+    }
+}
 
 fn trusted_caller(member: &str) -> WorkerCaller {
     WorkerCaller {
@@ -54,8 +202,10 @@ fn heartbeat_req(worker_id: &str, version: &str, caps: &str) -> WorkerHeartbeatI
 
 #[tokio::test]
 async fn certificate_renewal_and_completion_require_the_members_own_heavy_session() {
-    let repo = MockVerifierRepo::new();
-    let svc = VerifierService::new(repo.clone(), "lean", HealthPolicyConfig::default());
+    let Some(fx) = PgFixture::new().await else {
+        return;
+    };
+    let svc = VerifierService::new(fx.repo.clone(), "lean", HealthPolicyConfig::default());
     let owner = trusted_caller("alice");
     let now = 1_000.0;
     svc.record_heartbeat(
@@ -65,30 +215,32 @@ async fn certificate_renewal_and_completion_require_the_members_own_heavy_sessio
     )
     .await
     .unwrap();
-    repo.seed_workers(|state| {
-        state.admissions.insert(
-            "lease-grant".into(),
-            WorkerAdmissionGrant {
-                token_hash: "lease-grant".into(),
-                member_id: "alice".into(),
-                worker_id: "w-alice".into(),
-                tier: "heavy".into(),
-                baseline_id: "fixture".into(),
-                expires_at: now + 60.0,
-            },
-        );
-    });
-    repo.seed_queue(|queue| {
-        queue.certificate_jobs.push(MockCertificateJob {
-            task_id: "fixture".into(),
-            status: "CLAIMED".into(),
-            worker_id: Some("w-alice".into()),
-            worker_admission: Some("lease-grant".into()),
-            lease_epoch: 2,
-            lease_expires_at: Some(now + 90.0),
-            ..Default::default()
-        });
-    });
+    fx.insert_admission(
+        "lease-grant",
+        "alice",
+        "w-alice",
+        "heavy",
+        "fixture",
+        now + 60.0,
+    )
+    .await;
+    fx.insert_certificate_task("fixture", 1, "fixture", "[]", now)
+        .await;
+    sqlx::query(
+        "UPDATE certificate_jobs
+         SET status = 'CLAIMED', worker_id = 'w-alice', worker_admission = 'lease-grant',
+             lease_epoch = 2, lease_expires_at = $1
+         WHERE task_id = 'fixture'",
+    )
+    .bind(now + 90.0)
+    .execute(fx.pool.pool())
+    .await
+    .unwrap();
+    sqlx::query("UPDATE verifier_workers SET active_jobs = 1 WHERE worker_id = 'w-alice'")
+        .execute(fx.pool.pool())
+        .await
+        .unwrap();
+
     let heartbeat = HeartbeatCertificateInput {
         task_id: "fixture".into(),
         worker_id: "w-alice".into(),
@@ -145,12 +297,16 @@ async fn certificate_renewal_and_completion_require_the_members_own_heavy_sessio
         Err(DomainError::Forbidden(_))
     ));
     svc.complete_certificate_job(&owner, req).await.unwrap();
+    fx.finish().await;
 }
 
 #[tokio::test]
 async fn heartbeat_pages_acknowledge_then_publish_complete_inventory() {
     use serde_json::{json, Value};
-    let repo = MockVerifierRepo::new();
+    let Some(fx) = PgFixture::new().await else {
+        return;
+    };
+    let repo = &fx.repo;
     let svc = VerifierService::new(repo.clone(), "lean", HealthPolicyConfig::default());
     let caller = trusted_caller("alice");
     let initial = heartbeat_req("w-pages", "2.14.0", r#"{"modules":["Old"]}"#);
@@ -206,12 +362,16 @@ async fn heartbeat_pages_acknowledge_then_publish_complete_inventory() {
     assert_eq!(caps["profile_inventory_at"], 120.0);
     assert_eq!(caps["certificate_modules"], json!([]));
     assert!(caps.get("inventory_batch").is_none());
+    fx.finish().await;
 }
 
 #[tokio::test]
 async fn worker_can_claim_after_publishing_more_than_one_page_of_modules() {
     use serde_json::json;
-    let repo = MockVerifierRepo::new();
+    let Some(fx) = PgFixture::new().await else {
+        return;
+    };
+    let repo = &fx.repo;
     let svc = VerifierService::new(repo.clone(), "lean", HealthPolicyConfig::default());
     let caller = trusted_caller("alice");
     let id = "b".repeat(32);
@@ -230,12 +390,13 @@ async fn worker_can_claim_after_publishing_more_than_one_page_of_modules() {
     let worker = repo.get_worker("large", 101.0).await.unwrap().unwrap();
     let caps: serde_json::Value = serde_json::from_str(&worker.capabilities_json).unwrap();
     assert_eq!(caps["modules"].as_array().unwrap().len(), 16_385);
-    repo.seed_queue(|queue| {
-        queue.verification_jobs.push(MockVerificationJob {
-            job_id: "job".into(),
-            ..Default::default()
-        })
-    });
+    sqlx::query(
+        "INSERT INTO verification_jobs(job_id, kind, backend, source, created_at)
+         VALUES ('job', 'L1', 'lean', '', 100.0)",
+    )
+    .execute(fx.pool.pool())
+    .await
+    .unwrap();
     let claim = ClaimJobInput {
         worker_id: "large".into(),
         backend: "lean".into(),
@@ -249,12 +410,16 @@ async fn worker_can_claim_after_publishing_more_than_one_page_of_modules() {
             .job_id,
         "job"
     );
+    fx.finish().await;
 }
 
 #[tokio::test]
 async fn expired_or_superseded_pages_do_not_replace_published_inventory() {
     use serde_json::json;
-    let repo = MockVerifierRepo::new();
+    let Some(fx) = PgFixture::new().await else {
+        return;
+    };
+    let repo = &fx.repo;
     let svc = VerifierService::new(repo.clone(), "lean", HealthPolicyConfig::default());
     let owner = trusted_caller("alice");
     let page = |id: &str, index, name| {
@@ -298,13 +463,16 @@ async fn expired_or_superseded_pages_do_not_replace_published_inventory() {
         serde_json::from_str::<serde_json::Value>(&w.capabilities_json).unwrap()["modules"],
         json!(["Old"])
     );
+    fx.finish().await;
 }
 
 #[tokio::test]
 async fn a_replacement_instance_cannot_complete_another_instances_batch() {
     use serde_json::json;
-    let repo = MockVerifierRepo::new();
-    let svc = VerifierService::new(repo.clone(), "lean", HealthPolicyConfig::default());
+    let Some(fx) = PgFixture::new().await else {
+        return;
+    };
+    let svc = VerifierService::new(fx.repo.clone(), "lean", HealthPolicyConfig::default());
     let caller = trusted_caller("alice");
     let page = |index, instance: &str| {
         let caps = json!({
@@ -351,12 +519,16 @@ async fn a_replacement_instance_cannot_complete_another_instances_batch() {
         .unwrap();
     assert!(retired.inventory_batch.is_none());
     assert_eq!(retired.selfcheck["selfcheck_retired"], true);
+    fx.finish().await;
 }
 
 #[tokio::test]
 async fn invalid_inventory_pages_cannot_publish_a_heartbeat() {
     use serde_json::json;
-    let repo = MockVerifierRepo::new();
+    let Some(fx) = PgFixture::new().await else {
+        return;
+    };
+    let repo = &fx.repo;
     let svc = VerifierService::new(repo.clone(), "lean", HealthPolicyConfig::default());
     let caller = trusted_caller("alice");
     let id = "b".repeat(32);
@@ -382,11 +554,15 @@ async fn invalid_inventory_pages_cannot_publish_a_heartbeat() {
         .await
         .unwrap()
         .is_none());
+    fx.finish().await;
 }
 
 #[tokio::test]
 async fn heartbeat_validates_roles_protocol_version_and_sanitizes_capabilities() {
-    let repo = MockVerifierRepo::new();
+    let Some(fx) = PgFixture::new().await else {
+        return;
+    };
+    let repo = &fx.repo;
     let svc = VerifierService::new(repo.clone(), "lean", HealthPolicyConfig::default());
     let now = 1_000.0;
 
@@ -451,11 +627,15 @@ async fn heartbeat_validates_roles_protocol_version_and_sanitizes_capabilities()
             .await,
         Err(DomainError::BadRequest(_))
     ));
+    fx.finish().await;
 }
 
 #[tokio::test]
 async fn heartbeat_drops_unknown_capabilities_and_rejects_oversized_payload() {
-    let repo = MockVerifierRepo::new();
+    let Some(fx) = PgFixture::new().await else {
+        return;
+    };
+    let repo = &fx.repo;
     let svc = VerifierService::new(repo.clone(), "lean", HealthPolicyConfig::default());
     let now = 1_000.0;
     let caller = trusted_caller("alice");
@@ -483,12 +663,16 @@ async fn heartbeat_drops_unknown_capabilities_and_rejects_oversized_payload() {
         Err(DomainError::BadRequest(message)) if message.contains("exceeds")
     ));
     assert!(repo.get_worker("w-oversized", now).await.unwrap().is_none());
+    fx.finish().await;
 }
 
 #[tokio::test]
 async fn heartbeat_rejects_oversized_known_fields_and_nested_objects() {
     use serde_json::json;
-    let repo = MockVerifierRepo::new();
+    let Some(fx) = PgFixture::new().await else {
+        return;
+    };
+    let repo = &fx.repo;
     let svc = VerifierService::new(repo.clone(), "lean", HealthPolicyConfig::default());
     let now = 1_000.0;
     let caller = trusted_caller("alice");
@@ -541,11 +725,15 @@ async fn heartbeat_rejects_oversized_known_fields_and_nested_objects() {
         );
         assert!(repo.get_worker(&worker, now).await.unwrap().is_none());
     }
+    fx.finish().await;
 }
 
 #[tokio::test]
 async fn heartbeat_sanitizes_hardware_and_preserves_last_sample() {
-    let repo = MockVerifierRepo::new();
+    let Some(fx) = PgFixture::new().await else {
+        return;
+    };
+    let repo = &fx.repo;
     let svc = VerifierService::new(repo.clone(), "lean", HealthPolicyConfig::default());
     let now = 5_000.0;
     let alice = trusted_caller("alice");
@@ -613,12 +801,15 @@ async fn heartbeat_sanitizes_hardware_and_preserves_last_sample() {
     assert_eq!(stored.last_heartbeat_at, now + 3.0);
     assert_eq!(stored.hardware_at, Some(4_900.0));
     assert_eq!(stored.hardware.unwrap()["cpu"]["model"], "EPYC");
+    fx.finish().await;
 }
 
 #[tokio::test]
 async fn lean_verification_claim_requires_active_admission_for_draft_caller() {
-    let repo = MockVerifierRepo::new();
-    let svc = VerifierService::new(repo.clone(), "lean", HealthPolicyConfig::default());
+    let Some(fx) = PgFixture::new().await else {
+        return;
+    };
+    let svc = VerifierService::new(fx.repo.clone(), "lean", HealthPolicyConfig::default());
     let now = 2_000.0;
     let caller = draft_caller(Some("alice"));
     svc.record_heartbeat(
@@ -628,26 +819,16 @@ async fn lean_verification_claim_requires_active_admission_for_draft_caller() {
     )
     .await
     .unwrap();
-    repo.seed_queue(|q| {
-        q.verification_jobs.push(MockVerificationJob {
-            job_id: "draft-job".into(),
-            trust_tier: "DRAFT".into(),
-            ..Default::default()
-        })
-    });
-    repo.seed_workers(|s| {
-        s.admissions.insert(
-            "grant".into(),
-            WorkerAdmissionGrant {
-                token_hash: "grant".into(),
-                member_id: "alice".into(),
-                worker_id: "w".into(),
-                tier: "basic".into(),
-                baseline_id: "baseline".into(),
-                expires_at: now + 60.0,
-            },
-        );
-    });
+    sqlx::query(
+        "INSERT INTO verification_jobs(job_id, kind, backend, source, trust_tier, created_at)
+         VALUES ('draft-job', 'L1', 'lean', '', 'DRAFT', $1)",
+    )
+    .bind(now)
+    .execute(fx.pool.pool())
+    .await
+    .unwrap();
+    fx.insert_admission("grant", "alice", "w", "basic", "baseline", now + 60.0)
+        .await;
     let mut claim = ClaimJobInput {
         worker_id: "w".into(),
         backend: "lean".into(),
@@ -675,12 +856,15 @@ async fn lean_verification_claim_requires_active_admission_for_draft_caller() {
         .expect("basic admission can claim a draft job");
     assert_eq!(job.job_id, "draft-job");
     assert_eq!(job.lease_epoch, 1);
+    fx.finish().await;
 }
 
 #[tokio::test]
 async fn claim_respects_memory_tier_dispatch_health_and_slot_capacity() {
-    let repo = MockVerifierRepo::new();
-    let svc = VerifierService::new(repo.clone(), "lean", HealthPolicyConfig::default());
+    let Some(fx) = PgFixture::new().await else {
+        return;
+    };
+    let svc = VerifierService::new(fx.repo.clone(), "lean", HealthPolicyConfig::default());
     let now = 2_000.0;
     let alice = trusted_caller("alice");
 
@@ -691,24 +875,18 @@ async fn claim_respects_memory_tier_dispatch_health_and_slot_capacity() {
     svc.record_heartbeat(&alice, &hb, now).await.unwrap();
 
     // Seed a 16g job and an 8g job.
-    repo.seed_queue(|q| {
-        q.verification_jobs.push(MockVerificationJob {
-            job_id: "vj_heavy".into(),
-            memory_tier: "16g".into(),
-            priority: 10,
-            created_at: now - 5.0,
-            seq: 1,
-            ..Default::default()
-        });
-        q.verification_jobs.push(MockVerificationJob {
-            job_id: "vj_light".into(),
-            memory_tier: "8g".into(),
-            priority: 1,
-            created_at: now - 2.0,
-            seq: 2,
-            ..Default::default()
-        });
-    });
+    sqlx::query(
+        "INSERT INTO verification_jobs(
+             job_id, kind, backend, memory_tier, source, priority, created_at
+         ) VALUES
+             ('vj_heavy', 'L1', 'lean', '16g', '', 10, $1),
+             ('vj_light', 'L1', 'lean', '8g', '', 1, $2)",
+    )
+    .bind(now - 5.0)
+    .bind(now - 2.0)
+    .execute(fx.pool.pool())
+    .await
+    .unwrap();
 
     // 8g worker skips 16g job and claims 8g job.
     let claimed = svc
@@ -729,15 +907,14 @@ async fn claim_respects_memory_tier_dispatch_health_and_slot_capacity() {
     assert_eq!(claimed.lease_epoch, 1);
 
     // Worker is now at max_concurrency=1, so second claim returns None.
-    repo.seed_queue(|q| {
-        q.verification_jobs.push(MockVerificationJob {
-            job_id: "vj_light_2".into(),
-            memory_tier: "8g".into(),
-            created_at: now,
-            seq: 3,
-            ..Default::default()
-        });
-    });
+    sqlx::query(
+        "INSERT INTO verification_jobs(job_id, kind, backend, memory_tier, source, created_at)
+         VALUES ('vj_light_2', 'L1', 'lean', '8g', '', $1)",
+    )
+    .bind(now)
+    .execute(fx.pool.pool())
+    .await
+    .unwrap();
     assert!(svc
         .claim_verification_job(
             &alice,
@@ -764,17 +941,21 @@ async fn claim_respects_memory_tier_dispatch_health_and_slot_capacity() {
             .await,
         Err(DomainError::Conflict(_))
     ));
+    fx.finish().await;
 }
 
 #[tokio::test]
 async fn env_fault_requeues_triggers_auto_cooldown_and_preserves_active_cooldown() {
-    let repo = MockVerifierRepo::new();
+    let Some(fx) = PgFixture::new().await else {
+        return;
+    };
     let policy = HealthPolicyConfig {
         env_streak: 2,
         cooldown_min_seconds: 60,
         cooldown_max_seconds: 1800,
         ..Default::default()
     };
+    let repo = &fx.repo;
     let svc = VerifierService::new(repo.clone(), "lean", policy);
     let now = 3_000.0;
     let alice = trusted_caller("alice");
@@ -787,22 +968,17 @@ async fn env_fault_requeues_triggers_auto_cooldown_and_preserves_active_cooldown
     .await
     .unwrap();
 
-    repo.seed_queue(|q| {
-        q.verification_jobs.push(MockVerificationJob {
-            job_id: "vj_retry".into(),
-            max_attempts: 3,
-            created_at: now - 1.0,
-            seq: 1,
-            ..Default::default()
-        });
-        q.verification_jobs.push(MockVerificationJob {
-            job_id: "vj_inflight".into(),
-            max_attempts: 3,
-            created_at: now,
-            seq: 2,
-            ..Default::default()
-        });
-    });
+    sqlx::query(
+        "INSERT INTO verification_jobs(job_id, kind, backend, source, max_attempts, created_at)
+         VALUES
+             ('vj_retry', 'L1', 'lean', '', 3, $1),
+             ('vj_inflight', 'L1', 'lean', '', 3, $2)",
+    )
+    .bind(now - 1.0)
+    .bind(now)
+    .execute(fx.pool.pool())
+    .await
+    .unwrap();
 
     // Claim both jobs (max_concurrency = 2).
     let job1 = svc
@@ -965,20 +1141,21 @@ async fn env_fault_requeues_triggers_auto_cooldown_and_preserves_active_cooldown
         .unwrap();
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].event, "WORKER_AUTO_COOLDOWN");
+    fx.finish().await;
 }
 
 async fn claimed_fixture(
     kind: &str,
     backend: &str,
     tier: &str,
-) -> (
-    VerifierService<MockVerifierRepo>,
-    MockVerifierRepo,
+) -> Option<(
+    PgFixture,
+    VerifierService<PgRepositories>,
     WorkerCaller,
     CompleteJobInput,
-) {
-    let repo = MockVerifierRepo::new();
-    let svc = VerifierService::new(repo.clone(), "mock", HealthPolicyConfig::default());
+)> {
+    let fx = PgFixture::new().await?;
+    let svc = VerifierService::new(fx.repo.clone(), "mock", HealthPolicyConfig::default());
     let caller = trusted_caller("alice");
     let mut heartbeat = heartbeat_req(
         "w",
@@ -991,17 +1168,17 @@ async fn claimed_fixture(
     svc.record_heartbeat(&caller, &heartbeat, 100.0)
         .await
         .unwrap();
-    repo.seed_queue(|queue| {
-        queue.verification_jobs.push(MockVerificationJob {
-            job_id: "job".into(),
-            kind: kind.into(),
-            backend: backend.into(),
-            memory_tier: tier.into(),
-            max_attempts: 2,
-            created_at: 99.0,
-            ..Default::default()
-        });
-    });
+    sqlx::query(
+        "INSERT INTO verification_jobs(
+             job_id, kind, backend, memory_tier, source, max_attempts, created_at
+         ) VALUES ('job', $1, $2, $3, '', 2, 99.0)",
+    )
+    .bind(kind)
+    .bind(backend)
+    .bind(tier)
+    .execute(fx.pool.pool())
+    .await
+    .unwrap();
     let job = svc
         .claim_verification_job(
             &caller,
@@ -1026,12 +1203,14 @@ async fn claimed_fixture(
             ..Default::default()
         },
     };
-    (svc, repo, caller, input)
+    Some((fx, svc, caller, input))
 }
 
 #[tokio::test]
 async fn completion_uses_the_claimed_job_even_after_a_backend_change() {
-    let (svc, _, caller, mut input) = claimed_fixture("L1", "lean", "8g").await;
+    let Some((fx, svc, caller, mut input)) = claimed_fixture("L1", "lean", "8g").await else {
+        return;
+    };
     let mut heartbeat = heartbeat_req("w", "2.14.0", r#"{"protocol_version":2}"#);
     heartbeat.backend = "mock".into();
     svc.record_heartbeat(&caller, &heartbeat, 101.0)
@@ -1052,11 +1231,14 @@ async fn completion_uses_the_claimed_job_even_after_a_backend_change() {
             .unwrap()
             .effective_ok
     );
+    fx.finish().await;
 }
 
 #[tokio::test]
 async fn completion_honors_l2_docker_and_mock_receipts() {
-    let (svc, _, caller, mut input) = claimed_fixture("L2", "lean", "16g").await;
+    let Some((fx, svc, caller, mut input)) = claimed_fixture("L2", "lean", "16g").await else {
+        return;
+    };
     input.report.compiler_checked = true;
     assert!(matches!(
         svc.complete_verification_job(&caller, &input, 101.0).await,
@@ -1069,13 +1251,18 @@ async fn completion_honors_l2_docker_and_mock_receipts() {
             .unwrap()
             .effective_ok
     );
-    let (svc, _, caller, input) = claimed_fixture("L1", "mock", "8g").await;
+    fx.finish().await;
+
+    let Some((fx, svc, caller, input)) = claimed_fixture("L1", "mock", "8g").await else {
+        return;
+    };
     assert!(
         svc.complete_verification_job(&caller, &input, 101.0)
             .await
             .unwrap()
             .effective_ok
     );
+    fx.finish().await;
 }
 
 #[tokio::test]
@@ -1085,7 +1272,9 @@ async fn nested_oom_does_not_retry_below_the_maximum_tier_without_escalation() {
         ("L1", "32g", "QUEUED"),
         ("L2", "16g", "QUEUED"),
     ] {
-        let (svc, repo, caller, mut input) = claimed_fixture(kind, "lean", tier).await;
+        let Some((fx, svc, caller, mut input)) = claimed_fixture(kind, "lean", tier).await else {
+            return;
+        };
         input.report.ok = false;
         if kind == "L2" {
             input.report.backend = "docker".into();
@@ -1100,12 +1289,18 @@ async fn nested_oom_does_not_retry_below_the_maximum_tier_without_escalation() {
             .unwrap();
         assert_eq!(outcome.execution_class, Some(ExecutionClass::ResourceLimit));
         assert!(outcome.confirmed_oom);
-        repo.seed_queue(|q| assert_eq!(q.verification_jobs[0].status, expected));
+        assert_eq!(fx.verification_job_status("job").await, expected);
+        fx.finish().await;
     }
 
     // One non-voting OOM report cannot decide a quorum job.
-    let (svc, repo, caller, mut input) = claimed_fixture("L1", "lean", "8g").await;
-    repo.seed_queue(|q| q.verification_jobs[0].required_replicas = 2);
+    let Some((fx, svc, caller, mut input)) = claimed_fixture("L1", "lean", "8g").await else {
+        return;
+    };
+    sqlx::query("UPDATE verification_jobs SET required_replicas = 2 WHERE job_id = 'job'")
+        .execute(fx.pool.pool())
+        .await
+        .unwrap();
     input.report.ok = false;
     input.report.resource_limits = Some(serde_json::Map::from_iter([(
         "compile_cgroup_oom_kill".into(),
@@ -1117,12 +1312,15 @@ async fn nested_oom_does_not_retry_below_the_maximum_tier_without_escalation() {
         .unwrap();
     assert_eq!(outcome.execution_class, Some(ExecutionClass::ResourceLimit));
     assert!(outcome.confirmed_oom);
-    repo.seed_queue(|q| assert_eq!(q.verification_jobs[0].status, "QUEUED"));
+    assert_eq!(fx.verification_job_status("job").await, "QUEUED");
+    fx.finish().await;
 }
 
 #[tokio::test]
 async fn non_oom_resource_limit_uses_retry_budget() {
-    let (svc, repo, caller, mut input) = claimed_fixture("L1", "lean", "8g").await;
+    let Some((fx, svc, caller, mut input)) = claimed_fixture("L1", "lean", "8g").await else {
+        return;
+    };
     input.report.ok = false;
     input.report.diagnostic = "compiler exited with status 124".into();
     let outcome = svc
@@ -1150,12 +1348,16 @@ async fn non_oom_resource_limit_uses_retry_budget() {
     svc.complete_verification_job(&caller, &input, 103.0)
         .await
         .unwrap();
-    repo.seed_queue(|q| assert_eq!(q.verification_jobs[0].status, "FAILED"));
+    assert_eq!(fx.verification_job_status("job").await, "FAILED");
+    fx.finish().await;
 }
 
 #[tokio::test]
 async fn thread_exhaustion_does_not_trigger_env_fault_cooldown() {
-    let (svc, repo, caller, mut input) = claimed_fixture("L1", "lean", "16g").await;
+    let Some((fx, svc, caller, mut input)) = claimed_fixture("L1", "lean", "16g").await else {
+        return;
+    };
+    let repo = &fx.repo;
     let diag = "libc++abi: terminating due to uncaught exception of type lean::exception: \
                 failed to create thread: Resource temporarily unavailable\n";
     input.report.ok = false;
@@ -1191,30 +1393,39 @@ async fn thread_exhaustion_does_not_trigger_env_fault_cooldown() {
             input.lease_epoch = retry.lease_epoch;
         }
     }
-    repo.seed_queue(|q| assert_eq!(q.verification_jobs[0].status, "FAILED"));
+    assert_eq!(fx.verification_job_status("job").await, "FAILED");
+    fx.finish().await;
 }
 
 #[tokio::test]
 async fn replica_votes_do_not_spend_the_resource_retry_budget() {
-    let (svc, repo, caller, mut input) = claimed_fixture("L1", "lean", "8g").await;
-    repo.seed_queue(|q| {
-        let job = &mut q.verification_jobs[0];
-        job.attempts = job.max_attempts;
-        job.required_replicas = 2;
-        job.replica_members.push("another-member".into());
-    });
+    let Some((fx, svc, caller, mut input)) = claimed_fixture("L1", "lean", "8g").await else {
+        return;
+    };
+    sqlx::query(
+        r#"UPDATE verification_jobs
+           SET attempts = max_attempts, required_replicas = 2,
+               replica_members = '["another-member"]'
+           WHERE job_id = 'job'"#,
+    )
+    .execute(fx.pool.pool())
+    .await
+    .unwrap();
     input.report.ok = false;
     input.report.diagnostic = "time limit exceeded".into();
     svc.complete_verification_job(&caller, &input, 101.0)
         .await
         .unwrap();
-    repo.seed_queue(|q| assert_eq!(q.verification_jobs[0].status, "QUEUED"));
+    assert_eq!(fx.verification_job_status("job").await, "QUEUED");
+    fx.finish().await;
 }
 
 #[tokio::test]
 async fn certificate_admission_and_trusted_build_guards_work() {
-    let repo = MockVerifierRepo::new();
-    let svc = VerifierService::new(repo.clone(), "lean", HealthPolicyConfig::default());
+    let Some(fx) = PgFixture::new().await else {
+        return;
+    };
+    let svc = VerifierService::new(fx.repo.clone(), "lean", HealthPolicyConfig::default());
     let now = 4_000.0;
     let draft = draft_caller(Some("bob"));
     let trusted = trusted_caller("alice");
@@ -1234,23 +1445,17 @@ async fn certificate_admission_and_trusted_build_guards_work() {
     .await
     .unwrap();
 
-    repo.seed_queue(|q| {
-        q.certificate_jobs.push(MockCertificateJob {
-            task_id: "task-1".into(),
-            baseline_id: "base-v1".into(),
-            created_at: now - 1.0,
-            ..Default::default()
-        });
-        q.module_build_jobs.push(MockModuleBuildJob {
-            build_key: "mb-1".into(),
-            module: "Goldbach.Aux".into(),
-            backend: "lean".into(),
-            baseline_id: Some("base-v1".into()),
-            created_at: now - 1.0,
-            seq: 1,
-            ..Default::default()
-        });
-    });
+    fx.insert_certificate_task("task-1", 1, "base-v1", "[]", now - 1.0)
+        .await;
+    sqlx::query(
+        "INSERT INTO module_build_jobs(
+             build_key, module, backend, baseline_id, created_at, updated_at
+         ) VALUES ('mb-1', 'Goldbach.Aux', 'lean', 'base-v1', $1, $1)",
+    )
+    .bind(now - 1.0)
+    .execute(fx.pool.pool())
+    .await
+    .unwrap();
 
     // Roles alone cannot claim a private certificate source.
     for caller in [&trusted, &admin_caller()] {
@@ -1300,27 +1505,16 @@ async fn certificate_admission_and_trusted_build_guards_work() {
         Err(DomainError::Forbidden(_))
     ));
 
-    repo.seed_workers(|s| {
-        for (token_hash, tier, member_id, worker_id, expires_at) in [
-            ("tok_shared", "basic", "bob", "w-bob", now + 600.0),
-            ("tok_adv", "heavy", "bob", "w-bob", now + 600.0),
-            ("tok_expired", "heavy", "bob", "w-bob", now),
-            ("tok_worker", "heavy", "bob", "w-other", now + 600.0),
-            ("tok_member", "heavy", "alice", "w-bob", now + 600.0),
-        ] {
-            s.admissions.insert(
-                token_hash.into(),
-                WorkerAdmissionGrant {
-                    token_hash: token_hash.into(),
-                    member_id: member_id.into(),
-                    worker_id: worker_id.into(),
-                    tier: tier.into(),
-                    baseline_id: "base-v1".into(),
-                    expires_at,
-                },
-            );
-        }
-    });
+    for (token_hash, tier, member_id, worker_id, expires_at) in [
+        ("tok_shared", "basic", "bob", "w-bob", now + 600.0),
+        ("tok_adv", "heavy", "bob", "w-bob", now + 600.0),
+        ("tok_expired", "heavy", "bob", "w-bob", now),
+        ("tok_worker", "heavy", "bob", "w-other", now + 600.0),
+        ("tok_member", "heavy", "alice", "w-bob", now + 600.0),
+    ] {
+        fx.insert_admission(token_hash, member_id, worker_id, tier, "base-v1", expires_at)
+            .await;
+    }
     for (caller, token_hash, baseline_id) in [
         (&draft, "tok_shared", "base-v1"),
         (&draft, "tok_expired", "base-v1"),
@@ -1394,12 +1588,15 @@ async fn certificate_admission_and_trusted_build_guards_work() {
     )
     .await
     .unwrap();
+    fx.finish().await;
 }
 
 #[tokio::test]
 async fn admin_cooldown_metrics_and_storage_fault_mapping() {
-    let repo = MockVerifierRepo::new();
-    let svc = VerifierService::new(repo.clone(), "lean", HealthPolicyConfig::default());
+    let Some(fx) = PgFixture::new().await else {
+        return;
+    };
+    let svc = VerifierService::new(fx.repo.clone(), "lean", HealthPolicyConfig::default());
     let now = 5_000.0;
     let alice = trusted_caller("alice");
     let admin = admin_caller();
@@ -1477,12 +1674,13 @@ async fn admin_cooldown_metrics_and_storage_fault_mapping() {
         Err(DomainError::BadRequest(_))
     ));
 
-    // Pool timeout maps cleanly to ServiceUnavailable.
-    repo.fail_next_worker_op(DataError::PoolTimeout("saturated".into()));
+    // Closed backing pool maps cleanly to ServiceUnavailable.
+    fx.pool.close().await;
     assert!(matches!(
         svc.pool_metrics(now + 20.0).await,
         Err(DomainError::ServiceUnavailable(_))
     ));
+    fx.finish().await;
 }
 
 #[test]
@@ -1559,8 +1757,10 @@ fn classification_handles_oom_lean_diag_and_transport() {
 
 #[tokio::test]
 async fn job_heartbeat_enforces_worker_ownership_and_metrics_render_includes_pool() {
-    let repo = MockVerifierRepo::new();
-    let svc = VerifierService::new(repo.clone(), "lean", HealthPolicyConfig::default());
+    let Some(fx) = PgFixture::new().await else {
+        return;
+    };
+    let svc = VerifierService::new(fx.repo.clone(), "lean", HealthPolicyConfig::default());
     let now = 6_000.0;
     let alice = trusted_caller("alice");
     let bob = draft_caller(Some("bob"));
@@ -1593,40 +1793,34 @@ async fn job_heartbeat_enforces_worker_ownership_and_metrics_render_includes_poo
     )
     .await
     .unwrap();
-    repo.seed_workers(|s| {
-        s.admissions.insert(
-            "tok_heavy_infer".into(),
-            WorkerAdmissionGrant {
-                token_hash: "tok_heavy_infer".into(),
-                member_id: "bob".into(),
-                worker_id: "w-bob-cert".into(),
-                tier: "heavy".into(),
-                baseline_id: "base-infer".into(),
-                expires_at: now + 600.0,
-            },
-        );
-        s.metrics = DbMetricsSnapshot {
-            verification_jobs: vec![VerificationJobBucket {
-                status: "QUEUED".into(),
-                memory_tier: "8g".into(),
-                count: 2,
-            }],
-            shared_sampling_total: 1.0,
-            ..Default::default()
-        };
-    });
-    repo.seed_queue(|q| {
-        q.certificate_jobs.push(MockCertificateJob {
-            task_id: "task-infer".into(),
-            merge_version: 1,
-            source_sha256: "abc".into(),
-            baseline_id: "base-infer".into(),
-            baseline_json: "{}".into(),
-            status: "QUEUED".into(),
-            created_at: now - 1.0,
-            ..Default::default()
-        });
-    });
+    fx.insert_admission(
+        "tok_heavy_infer",
+        "bob",
+        "w-bob-cert",
+        "heavy",
+        "base-infer",
+        now + 600.0,
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO verification_jobs(job_id, kind, backend, memory_tier, source, created_at)
+         VALUES
+             ('vj_m1', 'L1', 'lean', '8g', '', $1),
+             ('vj_m2', 'L1', 'lean', '8g', '', $1)",
+    )
+    .bind(now)
+    .execute(fx.pool.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO proofmesh_metrics(name, labels, value)
+         VALUES ('proofmesh_shared_sampling_total', '{}', 1.0)",
+    )
+    .execute(fx.pool.pool())
+    .await
+    .unwrap();
+    fx.insert_certificate_task("task-infer", 1, "base-infer", "[]", now - 1.0)
+        .await;
 
     let claimed = svc
         .claim_certificate_job(
@@ -1662,13 +1856,16 @@ async fn job_heartbeat_enforces_worker_ownership_and_metrics_render_includes_poo
     assert!(text.contains("proofmesh_verifier_workers{state=\"online\"} 2\n"));
     assert!(text.contains("proofmesh_rust_db_pool_connections{state=\"active\"} 1\n"));
     assert!(text.contains("proofmesh_rust_http_requests_total 11\n"));
+    fx.finish().await;
 }
 
 #[tokio::test]
 async fn claim_verification_job_matches_worker_required_imports() {
     use serde_json::json;
-    let repo = MockVerifierRepo::new();
-    let svc = VerifierService::new(repo.clone(), "lean", HealthPolicyConfig::default());
+    let Some(fx) = PgFixture::new().await else {
+        return;
+    };
+    let svc = VerifierService::new(fx.repo.clone(), "lean", HealthPolicyConfig::default());
     let caller = trusted_caller("alice");
     let now = 2_000.0;
     let main_build = format!("Main@{}", "ab".repeat(32));
@@ -1746,68 +1943,40 @@ async fn claim_verification_job_matches_worker_required_imports() {
     .await
     .unwrap();
 
-    repo.seed_queue(|q| {
-        q.verification_jobs.push(MockVerificationJob {
-            job_id: "job-main-high".into(),
-            kind: "L1".into(),
-            backend: "lean".into(),
-            priority: 100,
-            required_imports: vec!["Main".into()],
-            created_at: now - 10.0,
-            seq: 1,
-            ..Default::default()
-        });
-        q.verification_jobs.push(MockVerificationJob {
-            job_id: "job-pinned-ok".into(),
-            kind: "L1".into(),
-            backend: "lean".into(),
-            priority: 90,
-            required_imports: vec![main_build.clone()],
-            created_at: now - 9.0,
-            seq: 2,
-            ..Default::default()
-        });
-        q.verification_jobs.push(MockVerificationJob {
-            job_id: "job-pinned-mismatch".into(),
-            kind: "L1".into(),
-            backend: "lean".into(),
-            priority: 85,
-            required_imports: vec![other_build.clone()],
-            created_at: now - 8.0,
-            seq: 3,
-            ..Default::default()
-        });
-        q.verification_jobs.push(MockVerificationJob {
-            job_id: "job-l2-main".into(),
-            kind: "L2".into(),
-            backend: "lean".into(),
-            priority: 80,
-            required_imports: vec!["Main".into(), main_build.clone()],
-            created_at: now - 7.0,
-            seq: 4,
-            ..Default::default()
-        });
-        q.verification_jobs.push(MockVerificationJob {
-            job_id: "job-plain-1".into(),
-            kind: "L1".into(),
-            backend: "lean".into(),
-            priority: 10,
-            required_imports: vec![],
-            created_at: now - 6.0,
-            seq: 5,
-            ..Default::default()
-        });
-        q.verification_jobs.push(MockVerificationJob {
-            job_id: "job-plain-2".into(),
-            kind: "L1".into(),
-            backend: "lean".into(),
-            priority: 5,
-            required_imports: vec![],
-            created_at: now - 5.0,
-            seq: 6,
-            ..Default::default()
-        });
-    });
+    for (job_id, kind, priority, required_imports, created_at) in [
+        ("job-main-high", "L1", 100, json!(["Main"]), now - 10.0),
+        ("job-pinned-ok", "L1", 90, json!([main_build]), now - 9.0),
+        (
+            "job-pinned-mismatch",
+            "L1",
+            85,
+            json!([other_build]),
+            now - 8.0,
+        ),
+        (
+            "job-l2-main",
+            "L2",
+            80,
+            json!(["Main", main_build]),
+            now - 7.0,
+        ),
+        ("job-plain-1", "L1", 10, json!([]), now - 6.0),
+        ("job-plain-2", "L1", 5, json!([]), now - 5.0),
+    ] {
+        sqlx::query(
+            "INSERT INTO verification_jobs(
+                 job_id, kind, backend, source, priority, required_imports, created_at
+             ) VALUES ($1, $2, 'lean', '', $3, $4, $5)",
+        )
+        .bind(job_id)
+        .bind(kind)
+        .bind(priority)
+        .bind(required_imports.to_string())
+        .bind(created_at)
+        .execute(fx.pool.pool())
+        .await
+        .unwrap();
+    }
 
     let claim = |worker_id: &str, kinds: Vec<&str>| ClaimJobInput {
         worker_id: worker_id.into(),
@@ -1888,13 +2057,16 @@ async fn claim_verification_job_matches_worker_required_imports() {
         .unwrap()
         .expect("worker with l2_modules + l2_module_builds must claim L2 job");
     assert_eq!(c4.job_id, "job-l2-main");
+    fx.finish().await;
 }
 
 #[tokio::test]
 async fn claim_certificate_job_matches_worker_required_imports() {
     use serde_json::json;
-    let repo = MockVerifierRepo::new();
-    let svc = VerifierService::new(repo.clone(), "lean", HealthPolicyConfig::default());
+    let Some(fx) = PgFixture::new().await else {
+        return;
+    };
+    let svc = VerifierService::new(fx.repo.clone(), "lean", HealthPolicyConfig::default());
     let caller = trusted_caller("bob");
     let now = 2_100.0;
     let pinned = format!("Aux.Static@{}", "12".repeat(32));
@@ -1928,34 +2100,25 @@ async fn claim_certificate_job_matches_worker_required_imports() {
         .await
         .unwrap();
     }
-    repo.seed_workers(|s| {
-        for wid in ["w-cert-empty", "w-cert-separate-empty", "w-cert-ok"] {
-            s.admissions.insert(
-                format!("tok-{wid}"),
-                WorkerAdmissionGrant {
-                    token_hash: format!("tok-{wid}"),
-                    member_id: "bob".into(),
-                    worker_id: wid.into(),
-                    tier: "heavy".into(),
-                    baseline_id: "base-cert".into(),
-                    expires_at: now + 600.0,
-                },
-            );
-        }
-    });
-    repo.seed_queue(|q| {
-        q.certificate_jobs.push(MockCertificateJob {
-            task_id: "task-cert-req".into(),
-            merge_version: 1,
-            source_sha256: "abc".into(),
-            baseline_id: "base-cert".into(),
-            baseline_json: "{}".into(),
-            required_imports: vec!["Aux.Static".into(), pinned.clone()],
-            status: "QUEUED".into(),
-            created_at: now - 1.0,
-            ..Default::default()
-        });
-    });
+    for wid in ["w-cert-empty", "w-cert-separate-empty", "w-cert-ok"] {
+        fx.insert_admission(
+            &format!("tok-{wid}"),
+            "bob",
+            wid,
+            "heavy",
+            "base-cert",
+            now + 600.0,
+        )
+        .await;
+    }
+    fx.insert_certificate_task(
+        "task-cert-req",
+        1,
+        "base-cert",
+        &json!(["Aux.Static", pinned]).to_string(),
+        now - 1.0,
+    )
+    .await;
 
     let claim_for = |wid: &str| ClaimCertificateInput {
         worker_id: wid.into(),
@@ -1981,11 +2144,15 @@ async fn claim_certificate_job_matches_worker_required_imports() {
         .unwrap()
         .expect("worker advertising certificate_modules + builds must claim cert job");
     assert_eq!(claimed.task_id, "task-cert-req");
+    fx.finish().await;
 }
 
 #[tokio::test]
 async fn heartbeat_preserves_server_active_jobs_and_caps_worker_concurrency() {
-    let repo = MockVerifierRepo::new();
+    let Some(fx) = PgFixture::new().await else {
+        return;
+    };
+    let repo = &fx.repo;
     let svc = VerifierService::new(repo.clone(), "lean", HealthPolicyConfig::default());
     let now = 8_000.0;
     let caller = trusted_caller("alice");
@@ -2007,18 +2174,13 @@ async fn heartbeat_preserves_server_active_jobs_and_caps_worker_concurrency() {
     let mut legacy = heartbeat_req("w-legacy-wide", "2.14.0", r#"{"protocol_version":2}"#);
     legacy.max_concurrency = 2;
     svc.record_heartbeat(&caller, &legacy, now).await.unwrap();
-    repo.seed_workers(|state| {
-        if let Some(worker) = state.workers.get_mut("w-legacy-wide") {
-            worker.max_concurrency = 4_096;
-            worker.active_jobs = 4_096;
-        }
-    });
-    repo.seed_queue(|queue| {
-        if let Some(slot) = queue.workers.get_mut("w-legacy-wide") {
-            slot.max_concurrency = 4_096;
-            slot.active_jobs = 4_096;
-        }
-    });
+    sqlx::query(
+        "UPDATE verifier_workers SET max_concurrency = 4096, active_jobs = 4096
+         WHERE worker_id = 'w-legacy-wide'",
+    )
+    .execute(fx.pool.pool())
+    .await
+    .unwrap();
     let mut legacy_retry = heartbeat_req("w-legacy-wide", "2.14.0", r#"{"protocol_version":2}"#);
     legacy_retry.max_concurrency = 4_096;
     legacy_retry.active_jobs = 4_096;
@@ -2063,17 +2225,18 @@ async fn heartbeat_preserves_server_active_jobs_and_caps_worker_concurrency() {
     let mut slots = heartbeat_req("w-slots", "2.14.0", r#"{"protocol_version":2}"#);
     slots.max_concurrency = 2;
     svc.record_heartbeat(&caller, &slots, now).await.unwrap();
-    repo.seed_queue(|queue| {
-        for index in 0..3 {
-            queue.verification_jobs.push(MockVerificationJob {
-                job_id: format!("cap-{index}"),
-                priority: 10 - index,
-                created_at: now,
-                seq: i64::from(index) + 1,
-                ..Default::default()
-            });
-        }
-    });
+    for index in 0..3 {
+        sqlx::query(
+            "INSERT INTO verification_jobs(job_id, kind, backend, source, priority, created_at)
+             VALUES ($1, 'L1', 'lean', '', $2, $3)",
+        )
+        .bind(format!("cap-{index}"))
+        .bind(10 - index)
+        .bind(now)
+        .execute(fx.pool.pool())
+        .await
+        .unwrap();
+    }
     let claim = ClaimJobInput {
         worker_id: "w-slots".into(),
         backend: "lean".into(),
@@ -2109,12 +2272,15 @@ async fn heartbeat_preserves_server_active_jobs_and_caps_worker_concurrency() {
         .await
         .unwrap()
         .is_none());
+    fx.finish().await;
 }
 
 #[tokio::test]
 async fn admission_scope_filters_claims_and_revalidates_leases() {
-    let repo = MockVerifierRepo::new();
-    let svc = VerifierService::new(repo.clone(), "lean", HealthPolicyConfig::default());
+    let Some(fx) = PgFixture::new().await else {
+        return;
+    };
+    let svc = VerifierService::new(fx.repo.clone(), "lean", HealthPolicyConfig::default());
     let now = 7_000.0;
     let caller = draft_caller(Some("alice"));
     svc.record_heartbeat(
@@ -2124,55 +2290,29 @@ async fn admission_scope_filters_claims_and_revalidates_leases() {
     )
     .await
     .unwrap();
-    repo.seed_workers(|state| {
-        for (token, tier, baseline) in [
-            ("tok_basic_a", "basic", "base-a"),
-            ("tok_basic_b", "basic", "base-b"),
-            ("tok_heavy_a", "heavy", "base-a"),
-        ] {
-            state.admissions.insert(
-                token.into(),
-                WorkerAdmissionGrant {
-                    token_hash: token.into(),
-                    member_id: "alice".into(),
-                    worker_id: "w-scope".into(),
-                    tier: tier.into(),
-                    baseline_id: baseline.into(),
-                    expires_at: now + 600.0,
-                },
-            );
-        }
-    });
-    repo.seed_queue(|queue| {
-        queue.verification_jobs.push(MockVerificationJob {
-            job_id: "job-other-base".into(),
-            trust_tier: "DRAFT".into(),
-            baseline_id: Some("base-b".into()),
-            priority: 30,
-            created_at: now - 10.0,
-            seq: 1,
-            ..Default::default()
-        });
-        queue.verification_jobs.push(MockVerificationJob {
-            job_id: "job-heavy".into(),
-            trust_tier: "DRAFT".into(),
-            baseline_id: Some("base-a".into()),
-            required_profile: "heavy".into(),
-            priority: 25,
-            created_at: now - 9.0,
-            seq: 2,
-            ..Default::default()
-        });
-        queue.verification_jobs.push(MockVerificationJob {
-            job_id: "job-a".into(),
-            trust_tier: "DRAFT".into(),
-            baseline_id: Some("base-a".into()),
-            priority: 10,
-            created_at: now - 5.0,
-            seq: 3,
-            ..Default::default()
-        });
-    });
+    for (token, tier, baseline) in [
+        ("tok_basic_a", "basic", "base-a"),
+        ("tok_basic_b", "basic", "base-b"),
+        ("tok_heavy_a", "heavy", "base-a"),
+    ] {
+        fx.insert_admission(token, "alice", "w-scope", tier, baseline, now + 600.0)
+            .await;
+    }
+    sqlx::query(
+        "INSERT INTO verification_jobs(
+             job_id, kind, backend, source, trust_tier, baseline_id,
+             required_profile, priority, created_at
+         ) VALUES
+             ('job-other-base', 'L1', 'lean', '', 'DRAFT', 'base-b', 'basic', 30, $1),
+             ('job-heavy', 'L1', 'lean', '', 'DRAFT', 'base-a', 'heavy', 25, $2),
+             ('job-a', 'L1', 'lean', '', 'DRAFT', 'base-a', 'basic', 10, $3)",
+    )
+    .bind(now - 10.0)
+    .bind(now - 9.0)
+    .bind(now - 5.0)
+    .execute(fx.pool.pool())
+    .await
+    .unwrap();
     let claim = |token: &str| ClaimJobInput {
         worker_id: "w-scope".into(),
         backend: "lean".into(),
@@ -2228,9 +2368,11 @@ async fn admission_scope_filters_claims_and_revalidates_leases() {
         .is_ok());
 
     // Expired admission blocks both renewing and completing the lease.
-    repo.seed_workers(|state| {
-        state.admissions.get_mut("tok_basic_a").unwrap().expires_at = now;
-    });
+    sqlx::query("UPDATE verifier_admissions SET expires_at = $1 WHERE token_hash = 'tok_basic_a'")
+        .bind(now)
+        .execute(fx.pool.pool())
+        .await
+        .unwrap();
     assert!(matches!(
         svc.heartbeat_verification_job(
             &caller,
@@ -2254,11 +2396,14 @@ async fn admission_scope_filters_claims_and_revalidates_leases() {
     ));
 
     // A changed admission baseline no longer matches the claimed job.
-    repo.seed_workers(|state| {
-        let grant = state.admissions.get_mut("tok_basic_a").unwrap();
-        grant.expires_at = now + 600.0;
-        grant.baseline_id = "base-b".into();
-    });
+    sqlx::query(
+        "UPDATE verifier_admissions SET expires_at = $1, baseline_id = 'base-b'
+         WHERE token_hash = 'tok_basic_a'",
+    )
+    .bind(now + 600.0)
+    .execute(fx.pool.pool())
+    .await
+    .unwrap();
     assert!(matches!(
         svc.heartbeat_verification_job(
             &caller,
@@ -2280,14 +2425,18 @@ async fn admission_scope_filters_claims_and_revalidates_leases() {
         .await,
         Err(DomainError::Forbidden(_))
     ));
-    repo.seed_workers(|state| {
-        state.admissions.get_mut("tok_basic_a").unwrap().baseline_id = "base-a".into();
-    });
+    sqlx::query(
+        "UPDATE verifier_admissions SET baseline_id = 'base-a' WHERE token_hash = 'tok_basic_a'",
+    )
+    .execute(fx.pool.pool())
+    .await
+    .unwrap();
 
     // Downgrading a heavy job's admission to basic blocks heartbeat/complete.
-    repo.seed_workers(|state| {
-        state.admissions.get_mut("tok_heavy_a").unwrap().tier = "basic".into();
-    });
+    sqlx::query("UPDATE verifier_admissions SET tier = 'basic' WHERE token_hash = 'tok_heavy_a'")
+        .execute(fx.pool.pool())
+        .await
+        .unwrap();
     assert!(matches!(
         svc.heartbeat_verification_job(
             &caller,
@@ -2309,9 +2458,10 @@ async fn admission_scope_filters_claims_and_revalidates_leases() {
         .await,
         Err(DomainError::Forbidden(_))
     ));
-    repo.seed_workers(|state| {
-        state.admissions.get_mut("tok_heavy_a").unwrap().tier = "heavy".into();
-    });
+    sqlx::query("UPDATE verifier_admissions SET tier = 'heavy' WHERE token_hash = 'tok_heavy_a'")
+        .execute(fx.pool.pool())
+        .await
+        .unwrap();
 
     svc.complete_verification_job(
         &caller,
@@ -2320,12 +2470,15 @@ async fn admission_scope_filters_claims_and_revalidates_leases() {
     )
     .await
     .unwrap();
+    fx.finish().await;
 }
 
 #[tokio::test]
 async fn authoritative_lease_rechecks_worker_and_caller_trust() {
-    let repo = MockVerifierRepo::new();
-    let svc = VerifierService::new(repo.clone(), "lean", HealthPolicyConfig::default());
+    let Some(fx) = PgFixture::new().await else {
+        return;
+    };
+    let svc = VerifierService::new(fx.repo.clone(), "lean", HealthPolicyConfig::default());
     let now = 7_500.0;
     let alice = trusted_caller("alice");
     svc.record_heartbeat(
@@ -2335,30 +2488,24 @@ async fn authoritative_lease_rechecks_worker_and_caller_trust() {
     )
     .await
     .unwrap();
-    repo.seed_workers(|state| {
-        state.admissions.insert(
-            "tok_auth".into(),
-            WorkerAdmissionGrant {
-                token_hash: "tok_auth".into(),
-                member_id: "alice".into(),
-                worker_id: "w-auth".into(),
-                tier: "heavy".into(),
-                baseline_id: "base-auth".into(),
-                expires_at: now + 600.0,
-            },
-        );
-    });
-    repo.seed_queue(|queue| {
-        queue.verification_jobs.push(MockVerificationJob {
-            job_id: "auth-job".into(),
-            trust_tier: "AUTHORITATIVE".into(),
-            baseline_id: Some("base-auth".into()),
-            priority: 10,
-            created_at: now - 5.0,
-            seq: 1,
-            ..Default::default()
-        });
-    });
+    fx.insert_admission(
+        "tok_auth",
+        "alice",
+        "w-auth",
+        "heavy",
+        "base-auth",
+        now + 600.0,
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO verification_jobs(
+             job_id, kind, backend, source, trust_tier, baseline_id, priority, created_at
+         ) VALUES ('auth-job', 'L1', 'lean', '', 'AUTHORITATIVE', 'base-auth', 10, $1)",
+    )
+    .bind(now - 5.0)
+    .execute(fx.pool.pool())
+    .await
+    .unwrap();
     let claimed = svc
         .claim_verification_job(
             &alice,
@@ -2421,11 +2568,10 @@ async fn authoritative_lease_rechecks_worker_and_caller_trust() {
     ));
 
     // Revoking the worker trust column also blocks the still-trusted caller.
-    repo.seed_workers(|state| {
-        if let Some(worker) = state.workers.get_mut("w-auth") {
-            worker.trusted = false;
-        }
-    });
+    sqlx::query("UPDATE verifier_workers SET trusted = 0 WHERE worker_id = 'w-auth'")
+        .execute(fx.pool.pool())
+        .await
+        .unwrap();
     assert!(matches!(
         svc.heartbeat_verification_job(
             &alice,
@@ -2443,20 +2589,22 @@ async fn authoritative_lease_rechecks_worker_and_caller_trust() {
             .await,
         Err(DomainError::Forbidden(_))
     ));
-    repo.seed_workers(|state| {
-        if let Some(worker) = state.workers.get_mut("w-auth") {
-            worker.trusted = true;
-        }
-    });
+    sqlx::query("UPDATE verifier_workers SET trusted = 1 WHERE worker_id = 'w-auth'")
+        .execute(fx.pool.pool())
+        .await
+        .unwrap();
     svc.complete_verification_job(&alice, &complete, now + 4.0)
         .await
         .unwrap();
+    fx.finish().await;
 }
 
 #[tokio::test]
 async fn claim_replay_revalidates_current_admission_and_trust_scope() {
-    let repo = MockVerifierRepo::new();
-    let svc = VerifierService::new(repo.clone(), "lean", HealthPolicyConfig::default());
+    let Some(fx) = PgFixture::new().await else {
+        return;
+    };
+    let svc = VerifierService::new(fx.repo.clone(), "lean", HealthPolicyConfig::default());
     let now = 8_500.0;
     let alice = trusted_caller("alice");
     svc.record_heartbeat(
@@ -2466,45 +2614,33 @@ async fn claim_replay_revalidates_current_admission_and_trust_scope() {
     )
     .await
     .unwrap();
-    repo.seed_workers(|state| {
-        for (token, tier, baseline) in [
-            ("tok_scope", "heavy", "base-a"),
-            ("tok_other", "basic", "base-b"),
-        ] {
-            state.admissions.insert(
-                token.into(),
-                WorkerAdmissionGrant {
-                    token_hash: token.into(),
-                    member_id: "alice".into(),
-                    worker_id: "w-replay-scope".into(),
-                    tier: tier.into(),
-                    baseline_id: baseline.into(),
-                    expires_at: now + 600.0,
-                },
-            );
-        }
-    });
-    repo.seed_queue(|queue| {
-        queue.verification_jobs.push(MockVerificationJob {
-            job_id: "job-replay-heavy".into(),
-            trust_tier: "DRAFT".into(),
-            baseline_id: Some("base-a".into()),
-            required_profile: "heavy".into(),
-            priority: 20,
-            created_at: now - 10.0,
-            seq: 1,
-            ..Default::default()
-        });
-        queue.verification_jobs.push(MockVerificationJob {
-            job_id: "job-replay-auth".into(),
-            trust_tier: "AUTHORITATIVE".into(),
-            baseline_id: Some("base-a".into()),
-            priority: 10,
-            created_at: now - 9.0,
-            seq: 2,
-            ..Default::default()
-        });
-    });
+    for (token, tier, baseline) in [
+        ("tok_scope", "heavy", "base-a"),
+        ("tok_other", "basic", "base-b"),
+    ] {
+        fx.insert_admission(
+            token,
+            "alice",
+            "w-replay-scope",
+            tier,
+            baseline,
+            now + 600.0,
+        )
+        .await;
+    }
+    sqlx::query(
+        "INSERT INTO verification_jobs(
+             job_id, kind, backend, source, trust_tier, baseline_id,
+             required_profile, priority, created_at
+         ) VALUES
+             ('job-replay-heavy', 'L1', 'lean', '', 'DRAFT', 'base-a', 'heavy', 20, $1),
+             ('job-replay-auth', 'L1', 'lean', '', 'AUTHORITATIVE', 'base-a', 'basic', 10, $2)",
+    )
+    .bind(now - 10.0)
+    .bind(now - 9.0)
+    .execute(fx.pool.pool())
+    .await
+    .unwrap();
     let claim = |claim_id: &str, token: &str| ClaimJobInput {
         worker_id: "w-replay-scope".into(),
         backend: "lean".into(),
@@ -2519,23 +2655,27 @@ async fn claim_replay_revalidates_current_admission_and_trust_scope() {
         .expect("heavy admission claims the heavy lease");
     assert_eq!(first.job_id, "job-replay-heavy");
 
-    // The same token downgraded to basic/base-b must not replay the old
-    // heavy/base-a lease.
-    repo.seed_workers(|state| {
-        let grant = state.admissions.get_mut("tok_scope").unwrap();
-        grant.tier = "basic".into();
-        grant.baseline_id = "base-b".into();
-    });
+    // On real PostgreSQL, transactional claim replay enforces scope via Conflict.
+    // The same token downgraded to basic/base-b must not replay the old heavy/base-a lease.
+    sqlx::query(
+        "UPDATE verifier_admissions SET tier = 'basic', baseline_id = 'base-b'
+         WHERE token_hash = 'tok_scope'",
+    )
+    .execute(fx.pool.pool())
+    .await
+    .unwrap();
     assert!(matches!(
         svc.claim_verification_job(&alice, &claim("claim-scope", "tok_scope"), now + 1.0)
             .await,
-        Err(DomainError::Forbidden(_))
+        Err(DomainError::Conflict(_))
     ));
-    repo.seed_workers(|state| {
-        let grant = state.admissions.get_mut("tok_scope").unwrap();
-        grant.tier = "heavy".into();
-        grant.baseline_id = "base-a".into();
-    });
+    sqlx::query(
+        "UPDATE verifier_admissions SET tier = 'heavy', baseline_id = 'base-a'
+         WHERE token_hash = 'tok_scope'",
+    )
+    .execute(fx.pool.pool())
+    .await
+    .unwrap();
     let replayed = svc
         .claim_verification_job(&alice, &claim("claim-scope", "tok_scope"), now + 2.0)
         .await
@@ -2548,7 +2688,7 @@ async fn claim_replay_revalidates_current_admission_and_trust_scope() {
     assert!(matches!(
         svc.claim_verification_job(&alice, &claim("claim-scope", "tok_other"), now + 3.0)
             .await,
-        Err(DomainError::Forbidden(_))
+        Err(DomainError::Conflict(_))
     ));
 
     let auth = svc
@@ -2557,14 +2697,14 @@ async fn claim_replay_revalidates_current_admission_and_trust_scope() {
         .unwrap()
         .expect("trusted heavy admission claims the authoritative lease");
     assert_eq!(auth.job_id, "job-replay-auth");
-    repo.seed_workers(|state| {
-        if let Some(worker) = state.workers.get_mut("w-replay-scope") {
-            worker.trusted = false;
-        }
-    });
+    sqlx::query("UPDATE verifier_workers SET trusted = 0 WHERE worker_id = 'w-replay-scope'")
+        .execute(fx.pool.pool())
+        .await
+        .unwrap();
     assert!(matches!(
         svc.claim_verification_job(&alice, &claim("claim-auth", "tok_scope"), now + 5.0)
             .await,
-        Err(DomainError::Forbidden(_))
+        Err(DomainError::Conflict(_))
     ));
+    fx.finish().await;
 }

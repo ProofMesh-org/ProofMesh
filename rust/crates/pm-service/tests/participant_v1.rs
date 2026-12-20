@@ -1,20 +1,85 @@
 //! The standalone participant image reports the artifact version, not a Host semver (#481).
-use pm_data::{mock::MockVerificationJob, MockVerifierRepo};
+use pm_data::{queue_channel_for_schema, PgPoolConfig, PgPoolHandle, PgRepositories};
 use pm_domain::{
     ClaimJobInput, DomainError, HealthPolicyConfig, WorkerCaller, WorkerHeartbeatInput,
 };
 use pm_service::VerifierService;
 use serde_json::{json, Value};
 
+struct Cleanup {
+    admin: PgPoolHandle,
+    pool: PgPoolHandle,
+    schema: String,
+}
+
+impl Cleanup {
+    async fn finish(self) {
+        self.pool.close().await;
+        sqlx::query(&format!("DROP SCHEMA {} CASCADE", self.schema))
+            .execute(self.admin.pool())
+            .await
+            .unwrap();
+        self.admin.close().await;
+    }
+}
+
+fn test_dsn() -> Option<String> {
+    let required = std::env::var("PROOFMESH_REQUIRE_PG_TEST").ok().as_deref() == Some("1");
+    match std::env::var("PROOFMESH_DATABASE_URL") {
+        Ok(dsn) if !dsn.trim().is_empty() => Some(dsn),
+        _ if required => {
+            panic!("PROOFMESH_REQUIRE_PG_TEST=1 requires PROOFMESH_DATABASE_URL to be set")
+        }
+        _ => None,
+    }
+}
+
+async fn fixture() -> Option<(PgPoolHandle, PgRepositories, Cleanup)> {
+    let dsn = test_dsn()?;
+    let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
+        .await
+        .unwrap();
+    let suffix: String = sqlx::query_scalar("SELECT replace(gen_random_uuid()::text, '-', '')")
+        .fetch_one(admin.pool())
+        .await
+        .unwrap();
+    let schema = format!("pm_part_v1_{suffix}");
+    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+    let pool = PgPoolHandle::connect(&PgPoolConfig::new(&dsn).with_schema(&schema))
+        .await
+        .unwrap();
+    pm_data::apply_schema_migrations(
+        &pool,
+        &pm_data::load_schema_bundle().unwrap(),
+        1_700_000_000.0,
+    )
+    .await
+    .unwrap();
+    let repo = PgRepositories::new(pool.clone())
+        .with_notify_channel(queue_channel_for_schema(Some(&schema)));
+    let cleanup = Cleanup {
+        admin,
+        pool: pool.clone(),
+        schema,
+    };
+    Some((pool, repo, cleanup))
+}
+
 #[tokio::test]
 async fn participant_v1_selfcheck_unlocks_l1_on_protocol_one() {
-    let repo = MockVerifierRepo::new();
-    repo.seed_queue(|queue| {
-        queue.verification_jobs.push(MockVerificationJob {
-            job_id: "fixture".into(),
-            ..Default::default()
-        })
-    });
+    let Some((pool, repo, cleanup)) = fixture().await else {
+        return;
+    };
+    sqlx::query(
+        "INSERT INTO verification_jobs(job_id, kind, backend, source, created_at)
+         VALUES ('fixture', 'L1', 'lean', '', 1.0)",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
     let svc = VerifierService::new(repo, "lean", HealthPolicyConfig::default());
     let caller = WorkerCaller {
         member_id: Some("alice".into()),
@@ -89,4 +154,5 @@ async fn participant_v1_selfcheck_unlocks_l1_on_protocol_one() {
         .unwrap()
         .unwrap();
     assert_eq!(job.job_id, "fixture");
+    cleanup.finish().await;
 }

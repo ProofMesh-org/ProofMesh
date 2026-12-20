@@ -2,8 +2,6 @@
 //! and contribution sessions are stored in insertion order.
 pub mod account;
 pub mod nodes;
-pub mod queue;
-pub mod verifier_workers;
 use crate::{
     repo::schedule, AuthRepository, ClusterRepository, DataError, GoldbachCandidate,
     GoldbachCertificateRow, GoldbachCreditRow, GoldbachEvidenceRepository, GoldbachModuleManifest,
@@ -16,15 +14,10 @@ pub use nodes::{
     MockNodeWriteRepo, MockNodeWriteState, MockProofNode, MockProofTask, MockWorkerJob,
 };
 use pm_domain::*;
-pub use queue::{
-    MockCertificateJob, MockModuleBuildJob, MockNodeLease, MockQueueRepo, MockQueueState,
-    MockVerificationJob, MockWorkerProfile, MockWorkerSlot,
-};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     sync::{Arc, RwLock},
 };
-pub use verifier_workers::{MockVerifierRepo, MockVerifierWorkerState};
 
 #[derive(Default)]
 pub struct MockState {
