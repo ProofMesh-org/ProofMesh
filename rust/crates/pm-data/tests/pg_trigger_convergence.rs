@@ -595,8 +595,8 @@ async fn explicit_transactions_maintain_node_summary_changes_without_triggers() 
         member_id: Some("Ops".into()),
     };
 
-    // 1. create_task inserts root node and creates initial node_summary_changes row.
-    repo.create_task(&CreateTaskDbParams {
+    // 1. create_root_task inserts root node and creates initial node_summary_changes row.
+    repo.create_root_task(&CreateTaskDbParams {
         task_id: "t-g2".into(),
         root_node_id: "n-g2".into(),
         module_name: "Demo.G2".into(),
