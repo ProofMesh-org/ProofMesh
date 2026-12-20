@@ -1,6 +1,6 @@
 //! Blocking transport for a dedicated Worker thread. No automatic POST replay.
 mod probe;
-pub use probe::probe_loopback;
+pub use probe::{probe_host, probe_loopback};
 
 use crate::{
     lease::{Lease, State},
@@ -34,9 +34,36 @@ pub struct Host {
 
 impl Host {
     pub fn new(url: &str, token: &str, timeout: Duration) -> Result<Self, Error> {
+        Self::build(url, token, timeout, false)
+    }
+
+    /// Construct a Host transport for an externally isolated container participant.
+    /// Allows HTTPS, loopback HTTP, or literal RFC1918/link-local HTTP (e.g. Docker bridge).
+    #[cfg(target_os = "linux")]
+    pub fn new_container(url: &str, token: &str, timeout: Duration) -> Result<Self, Error> {
+        Self::build(url, token, timeout, true)
+    }
+
+    fn build(
+        url: &str,
+        token: &str,
+        timeout: Duration,
+        allow_private_http: bool,
+    ) -> Result<Self, Error> {
         let base = Url::parse(url).map_err(|_| Error::Configuration)?;
         let loopback = matches!(base.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
-        if !(base.scheme() == "https" || (base.scheme() == "http" && loopback))
+        let private_ip = allow_private_http
+            && base
+                .host_str()
+                .map(|h| h.trim_start_matches('[').trim_end_matches(']'))
+                .and_then(|h| h.parse::<std::net::IpAddr>().ok())
+                .is_some_and(|ip| match ip {
+                    std::net::IpAddr::V4(v4) => {
+                        v4.is_loopback() || v4.is_private() || v4.is_link_local()
+                    }
+                    std::net::IpAddr::V6(v6) => v6.is_loopback(),
+                });
+        if !(base.scheme() == "https" || (base.scheme() == "http" && (loopback || private_ip)))
             || !base.username().is_empty()
             || base.password().is_some()
             || base.query().is_some()

@@ -6,13 +6,30 @@ use std::{net::IpAddr, time::Duration};
 
 /// Probe a literal loopback Host using the existing Worker transport configuration.
 pub fn probe_loopback(url: &str, worker: &str, token: &str) -> Result<Value, Error> {
+    probe_target(url, worker, token, false)
+}
+
+/// Probe an HTTPS or loopback HTTP Host (used by `pm-worker --probe-host` and `release-smoke`).
+pub fn probe_host(url: &str, worker: &str, token: &str) -> Result<Value, Error> {
+    probe_target(url, worker, token, true)
+}
+
+fn probe_target(url: &str, worker: &str, token: &str, allow_https: bool) -> Result<Value, Error> {
     let base = Url::parse(url).map_err(|_| Error::Configuration)?;
     let hostname = base
         .host_str()
         .unwrap_or("")
         .trim_start_matches('[')
         .trim_end_matches(']');
-    if !hostname.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    let literal_loopback = hostname.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    let allowed_url = if allow_https {
+        base.scheme() == "https"
+            || (base.scheme() == "http"
+                && (literal_loopback || hostname.eq_ignore_ascii_case("localhost")))
+    } else {
+        literal_loopback
+    };
+    if !allowed_url
         || worker.len() > 80
         || !worker
             .as_bytes()

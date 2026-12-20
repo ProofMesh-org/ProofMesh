@@ -652,3 +652,191 @@ fn admission_get_reports_framing_json_and_status_failures_without_replay() {
         });
     }
 }
+
+#[test]
+fn probe_accepts_release_smoke_flags_and_https_targets() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (path, _, s) = read(&listener);
+        assert_eq!(path, "/api/verifiers/heartbeat");
+        reply(s, 200, serde_json::json!({"ok":true}));
+        let (path, _, s) = read(&listener);
+        assert!(path.contains("/admission?worker_id=release-smoke-0123456789abcdef&tier=basic"));
+        reply(
+            s,
+            200,
+            serde_json::json!({"baseline_id":"fixture","session_seconds":60,"probes":{"L1":["Lean"]}}),
+        );
+        let (path, _, s) = read(&listener);
+        assert_eq!(path, "/api/verifiers/jobs/claim");
+        reply(s, 200, serde_json::json!({"job":null}));
+    });
+    let output = Command::new(worker_binary())
+        .args([
+            "--url",
+            &format!("http://{addr}"),
+            "--tier",
+            "basic",
+            "--sandbox-external",
+            "--worker-id",
+            "release-smoke-0123456789abcdef",
+            "--probe-host",
+        ])
+        .env("PROOFMESH_TOKEN", "synthetic-token")
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["probe"], "host_compatibility");
+
+    let heavy = Command::new(worker_binary())
+        .args([
+            "--url",
+            "https://host.example",
+            "--tier",
+            "heavy",
+            "--sandbox-external",
+            "--worker-id",
+            "release-smoke-0123456789abcdef",
+            "--probe-host",
+        ])
+        .env("PROOFMESH_TOKEN", "synthetic-token")
+        .output()
+        .unwrap();
+    assert_eq!(heavy.status.code(), Some(2));
+
+    // HTTPS non-loopback URLs pass configuration validation (probe runs and reports transport failure).
+    let https_dead = Command::new(worker_binary())
+        .args([
+            "--url",
+            "https://127.0.0.1:1",
+            "--tier",
+            "basic",
+            "--sandbox-external",
+            "--worker-id",
+            "release-smoke-0123456789abcdef",
+            "--probe-host",
+        ])
+        .env("PROOFMESH_TOKEN", "synthetic-token")
+        .output()
+        .unwrap();
+    assert_eq!(https_dead.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&https_dead.stdout).unwrap();
+    assert_eq!(report["ok"], false);
+    assert_eq!(report["probe"], "host_compatibility");
+}
+
+#[test]
+fn healthcheck_checks_heartbeat_marker_freshness_and_flags() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("proofmesh-heartbeat");
+
+    let missing = Command::new(worker_binary())
+        .arg("--healthcheck")
+        .env("PROOFMESH_HEARTBEAT_FILE", &marker)
+        .output()
+        .unwrap();
+    assert_eq!(missing.status.code(), Some(1));
+
+    std::fs::write(&marker, b"ok\n").unwrap();
+    let fresh = Command::new(worker_binary())
+        .args(["--healthcheck", "--max-age", "120"])
+        .env("PROOFMESH_HEARTBEAT_FILE", &marker)
+        .output()
+        .unwrap();
+    assert_eq!(fresh.status.code(), Some(0));
+
+    for bad in [
+        &["--healthcheck", "--max-age", "0"][..],
+        &["--healthcheck", "--unknown"],
+    ] {
+        let out = Command::new(worker_binary())
+            .args(bad)
+            .env("PROOFMESH_HEARTBEAT_FILE", &marker)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn container_mode_accepts_compose_flags_and_rejects_conflicts() {
+    use std::os::unix::fs::DirBuilderExt;
+    for bad in [
+        &["--sandbox-external", "--only-own", "--no-only-own"][..],
+        &["--sandbox-external", "--tier", "heavy"],
+        &["--sandbox-external", "--backend", "mock"],
+        &["--sandbox-external", "--unknown"],
+    ] {
+        let out = Command::new(worker_binary())
+            .env_clear()
+            .args(bad)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{bad:?}");
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let project = tmp.path().join("project");
+    let state = tmp.path().join("state");
+    let bin = tmp.path().join("bin");
+    std::fs::create_dir_all(project.join(".lake/packages/mathlib/.lake/build/lib/lean")).unwrap();
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&state)
+        .unwrap();
+    std::fs::write(project.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
+    let mathlib_rev = "11".repeat(20);
+    std::fs::write(
+        project.join("lake-manifest.json"),
+        serde_json::json!({"packages": [{"name": "mathlib", "rev": mathlib_rev}]}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        project.join(".lake/packages/mathlib/.lake/build/lib/lean/Mathlib.olean"),
+        b"stub",
+    )
+    .unwrap();
+    std::fs::write(bin.join("lean"), b"").unwrap();
+    std::fs::write(bin.join("lake"), b"").unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let expected_rev = mathlib_rev.clone();
+    let server = thread::spawn(move || {
+        let (path, body, conn) = read_request(
+            listener.accept().unwrap().0,
+            Some("Bearer compose-fixture-token"),
+        );
+        assert_eq!(path, "/api/verifiers/heartbeat");
+        assert_eq!(body["capabilities"]["only_own"], false);
+        assert_eq!(body["capabilities"]["participant_shared_drafts"], true);
+        assert_eq!(body["capabilities"]["mathlib_available"], true);
+        assert_eq!(body["capabilities"]["mathlib_rev"], expected_rev);
+        reply(conn, 403, serde_json::json!({"error": "denied"}));
+    });
+    let out = Command::new(worker_binary())
+        .env_clear()
+        .args(["--sandbox-external", "--no-only-own", "--once"])
+        .env("PROOFMESH_URL", format!("http://{addr}"))
+        .env("PROOFMESH_TOKEN", "compose-fixture-token")
+        .env("PROOFMESH_CONTAINER_READINESS", "1")
+        .env("PROOFMESH_LEAN_PROJECT", &project)
+        .env("PROOFMESH_LEAN_BIN", &bin)
+        .env("PROOFMESH_WORKER_STATE", &state)
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("HTTP 403"));
+}

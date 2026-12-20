@@ -133,20 +133,42 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Install musl toolchain on ARM64 runner
+        if: runner.arch == 'ARM64'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends musl-tools
       - uses: dtolnay/rust-toolchain@stable
         if: runner.arch == 'ARM64'
+        with:
+          targets: aarch64-unknown-linux-musl
       - name: Run the stable installer with the release Worker and real Lean
         env:
           IMAGE: ${{ needs.plan.outputs.image }}
           NEW_IMAGE: ${{ needs.plan.outputs.new_image }}
+          CC_aarch64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
         run: |
           set -euo pipefail
           python -m pip install 'psycopg[binary]>=3.2'
           cmp deploy/verifier/compose.yml candidate/production-client/compose.yml
           tar -xzf candidate/production-host/pm-host-release.tar.gz -C candidate
           jq -e --arg sha "$GITHUB_SHA" '.engine_commit == $sha' candidate/worker/worker-bundle.json
+          if [[ "$RUNNER_ARCH" == ARM64 ]]; then
+            cargo build --release --locked --manifest-path rust/Cargo.toml \
+              --target aarch64-unknown-linux-musl -p pm-worker --bin pm-worker
+            mkdir -p candidate/docker-worker/arm64
+            install -m 0755 rust/target/aarch64-unknown-linux-musl/release/pm-worker \
+              candidate/docker-worker/arm64/pm-worker
+            arch=arm64
+          else
+            mkdir -p candidate/docker-worker/amd64
+            install -m 0755 candidate/worker/pm-worker candidate/docker-worker/amd64/pm-worker
+            arch=amd64
+          fi
           if [[ "$NEW_IMAGE" == true ]]; then
-            docker build --network=none -t "$IMAGE" -f deploy/verifier/Dockerfile candidate/worker
+            docker build --network=none --build-arg "TARGETARCH=$arch" \
+              -t "$IMAGE" -f deploy/verifier/Dockerfile candidate/docker-worker
           else
             docker pull "$IMAGE"
           fi
@@ -156,6 +178,12 @@ jobs:
             host=rust/target/debug/pm-host
           fi
           python scripts/e2e_participant.py --host "$host" --fallback fallback --client candidate/production-client/client.pyz
+      - uses: actions/upload-artifact@v4
+        if: runner.arch == 'ARM64'
+        with:
+          name: production-worker-arm64
+          path: candidate/docker-worker/arm64/pm-worker
+          if-no-files-found: error
 
   release-gate:
     needs: [core, rust, integration, web]

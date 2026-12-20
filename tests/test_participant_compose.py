@@ -17,9 +17,11 @@ def test_participant_compose_matches_worker():
     assert service["cap_drop"] == ["ALL"]
     assert service["environment"]["PROOFMESH_TOKEN"].startswith("${PROOFMESH_TOKEN:?")
     assert service["environment"]["PROOFMESH_CONTAINER_READINESS"] == "1"
-    probe = service["healthcheck"]["test"][-1]
-    assert "/tmp/proofmesh-heartbeat" in probe and "TOKEN" not in probe
-    compile(probe, "healthcheck", "exec")
+    probe = service["healthcheck"]["test"]
+    assert probe == ["CMD", "/opt/proofmesh/pm-worker", "--healthcheck"]
+    assert "python" not in " ".join(probe).lower() and "TOKEN" not in " ".join(probe)
+    assert "/tmp/proofmesh-heartbeat" in (root / "rust/crates/pm-worker/src/personal.rs").read_text()
+    assert "/tmp/proofmesh-heartbeat" in (root / "rust/crates/pm-worker/src/main.rs").read_text()
 
 
 def test_participant_publish_channel_and_permissions():

@@ -75,8 +75,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {arch: amd64, runner: ubuntu-24.04}
-          - {arch: arm64, runner: ubuntu-24.04-arm}
+          - {arch: amd64, runner: ubuntu-24.04, target: x86_64-unknown-linux-musl}
+          - {arch: arm64, runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 300
     permissions:
@@ -92,13 +92,31 @@ jobs:
           ref: ${{ needs.baseline.outputs.revision }}
           path: baseline
           persist-credentials: false
+      - name: Install musl toolchain for static Linux binary
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends musl-tools
       - uses: dtolnay/rust-toolchain@stable
-      - name: Prepare the standalone Rust pm-worker binary
+        with:
+          targets: ${{ matrix.target }}
+      - name: Prepare the standalone static Rust pm-worker binary
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
         run: |
           set -euo pipefail
-          cargo build --release --locked --manifest-path rust/Cargo.toml -p pm-worker --bin pm-worker
+          cargo build --release --locked --manifest-path rust/Cargo.toml \
+            --target "${{ matrix.target }}" -p pm-worker --bin pm-worker
+          bin="rust/target/${{ matrix.target }}/release/pm-worker"
+          file "$bin"
+          if ldd "$bin" 2>&1 | grep -q 'libc\.so'; then
+            echo "ERROR: pm-worker unexpectedly linked dynamically against glibc" >&2
+            exit 1
+          fi
           mkdir -p "$RUNNER_TEMP/worker"
-          install -m 0755 rust/target/release/pm-worker "$RUNNER_TEMP/worker/pm-worker"
+          install -m 0755 "$bin" "$RUNNER_TEMP/worker/pm-worker"
           cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-verifier-image -- deploy/Dockerfile.verifier
       - uses: docker/setup-buildx-action@v4
       - uses: docker/login-action@v4

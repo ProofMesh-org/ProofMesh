@@ -170,6 +170,31 @@ def test_host_archive_accepts_build_sidecar_only(tmp_path, monkeypatch):
 
 
 @linux
+def test_unpack_sets_pm_worker_executable_and_keeps_metadata_non_executable(tmp_path, monkeypatch):
+    monkeypatch.setattr(receive, "require_space", lambda *_: None)
+    stream = io.BytesIO()
+    with tarfile.open(fileobj=stream, mode="w:gz") as archive:
+        for name, data in (
+            ("bin/pm-host", b"host-elf"),
+            ("bin/pm-host.sha256", b"0" * 64 + b"\n"),
+            ("worker/pm-worker", b"worker-elf"),
+            ("worker/pm-worker.sha256", b"1" * 64 + b"\n"),
+            ("worker/worker-bundle.json", b"{}\n"),
+        ):
+            item = tarfile.TarInfo("./" + name)
+            item.size = len(data)
+            item.mode = 0o644
+            archive.addfile(item, io.BytesIO(data))
+    stream.seek(0)
+    receive.unpack(stream, tmp_path)
+    assert (tmp_path / "bin/pm-host").stat().st_mode & 0o777 == 0o755
+    assert (tmp_path / "worker/pm-worker").stat().st_mode & 0o777 == 0o755
+    assert os.access(tmp_path / "worker/pm-worker", os.X_OK)
+    assert not os.access(tmp_path / "worker/pm-worker.sha256", os.X_OK)
+    assert not os.access(tmp_path / "worker/worker-bundle.json", os.X_OK)
+
+
+@linux
 @pytest.mark.parametrize("name", ["../outside", "/outside", "web/link"])
 def test_reject_archive_escape(tmp_path, name, monkeypatch):
     monkeypatch.setattr(receive, "require_space", lambda *_: None)

@@ -12,6 +12,8 @@ on:
       - 'deploy/production/release.json'
       - '.github/workflows/participant-v3.yml'
       - 'scripts/e2e_participant.py'
+      - 'rust/crates/pm-worker/**'
+      - 'rust/crates/pm-executor/**'
       - 'rust/crates/pm-service/src/verifier/**'
       - 'rust/crates/pm-service/src/account/**'
       - 'rust/crates/pm-data/src/repo/account.rs'
@@ -24,6 +26,8 @@ on:
       - 'deploy/production/release.json'
       - '.github/workflows/participant-v3.yml'
       - 'scripts/e2e_participant.py'
+      - 'rust/crates/pm-worker/**'
+      - 'rust/crates/pm-executor/**'
       - 'rust/crates/pm-service/src/verifier/**'
 permissions:
   contents: read
@@ -35,7 +39,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        include:
+          - {runner: ubuntu-24.04, arch: amd64, target: x86_64-unknown-linux-musl}
+          - {runner: ubuntu-24.04-arm, arch: arm64, target: aarch64-unknown-linux-musl}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     steps:
@@ -60,20 +66,43 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Install musl toolchain for static Linux pm-worker
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends musl-tools
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
       - run: python -m pip install 'psycopg[binary]>=3.2'
       - run: cargo build --locked --manifest-path rust/Cargo.toml -p pm-host --bin pm-host
-      - name: Exercise real Lean, Mathlib, PostgreSQL and Rust Host
+      - name: Exercise real Lean, Mathlib, PostgreSQL and Rust Host with candidate pm-worker
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
         run: |
           set -euo pipefail
           image=$(awk '$1=="image:" {print $2}' deploy/verifier/compose.yml)
-          docker pull "$image"
+          cargo build --release --locked --manifest-path rust/Cargo.toml \
+            --target "${{ matrix.target }}" -p pm-worker --bin pm-worker
+          bin="rust/target/${{ matrix.target }}/release/pm-worker"
+          file "$bin"
+          if ldd "$bin" 2>&1 | grep -q 'libc\.so'; then
+            echo "ERROR: pm-worker unexpectedly linked dynamically against glibc" >&2
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/worker/${{ matrix.arch }}"
+          install -m 0755 "$bin" "$RUNNER_TEMP/worker/${{ matrix.arch }}/pm-worker"
+          docker build --network=none --build-arg TARGETARCH=${{ matrix.arch }} \
+            -f deploy/verifier/Dockerfile -t "$image" "$RUNNER_TEMP/worker"
           python scripts/e2e_participant.py --host rust/target/debug/pm-host --fallback fallback
       - name: Exercise the DEV installer against the same candidate
         if: github.event_name == 'pull_request' || github.ref == 'refs/heads/dev'
         run: |
           set -euo pipefail
-          diff -I '^    image:' deploy/verifier/compose.yml client/proofmesh_client/installers/compose.yml
+          diff -I '^    image:' -I '^      # No extra endpoint' -I '^      test:' \
+            deploy/verifier/compose.yml client/proofmesh_client/installers/compose.yml
           (cd client && python -m proofmesh_client.bundle dist --dev-revision "$GITHUB_SHA")
           python client/scripts/check_bundle.py client/dist --dev-revision "$GITHUB_SHA"
           docker tag "$(awk '$1=="image:" {print $2}' deploy/verifier/compose.yml)" \
@@ -84,6 +113,12 @@ jobs:
         with:
           name: tested-dev-client
           path: client/dist/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request'
+        with:
+          name: tested-worker-${{ matrix.arch }}
+          path: ${{ runner.temp }}/worker/${{ matrix.arch }}/pm-worker
           if-no-files-found: error
 
   release-request:
@@ -135,6 +170,14 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: tested-worker-amd64
+          path: worker/amd64
+      - uses: actions/download-artifact@v4
+        with:
+          name: tested-worker-arm64
+          path: worker/arm64
       - name: Check the channel and image before registry login
         env:
           REQUESTED_TAG: ${{ needs.release-request.outputs.tag }}
@@ -163,10 +206,11 @@ jobs:
             # A retry can finish publishing the same DEV installer after a transient failure.
             [[ "$GITHUB_REF" == refs/heads/dev ]] || { echo "Release tag already exists"; exit 1; }
           elif grep -Eiq 'manifest unknown|manifest_unknown|: not found$' "$RUNNER_TEMP/lookup-error"; then
+            chmod 0755 worker/amd64/pm-worker worker/arm64/pm-worker
             docker buildx build --platform linux/amd64,linux/arm64 --network=none \
               --label "org.opencontainers.image.revision=$GITHUB_SHA" \
               --label "org.opencontainers.image.version=${IMAGE##*:}" \
-              -f deploy/verifier/Dockerfile -t "$IMAGE" --push deploy/verifier
+              -f deploy/verifier/Dockerfile -t "$IMAGE" --push worker
           else
             echo "Unable to confirm tag availability. Refusing to publish."
             exit 1

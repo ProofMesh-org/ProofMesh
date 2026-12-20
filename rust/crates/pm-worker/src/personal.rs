@@ -20,11 +20,15 @@ use std::{
 const MATHLIB: &str = "fc4f59e577feb1a4956671bc04ac18aaaf8cd842";
 const MANIFEST: &str = "11887e45895bc6c521059db7957e78e9fd7aec1884e8c931db4a42be6c1af9b5";
 
+pub const HEARTBEAT_MARKER: &str = "/tmp/proofmesh-heartbeat";
+
 pub struct Personal<'a> {
     host: Host,
     reg: Registration,
     verifier: Verifier<'a>,
     checked: Option<Instant>,
+    mathlib_rev: Option<String>,
+    container_readiness: bool,
 }
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -55,6 +59,8 @@ impl<'a> Personal<'a> {
             reg: Registration::new(worker)?,
             verifier,
             checked: None,
+            mathlib_rev: None,
+            container_readiness: false,
         })
     }
     /// Only the pinned Mathlib checkout in an externally isolated participant is supported.
@@ -92,11 +98,29 @@ impl<'a> Personal<'a> {
         }
         let mut node = Self::new(host, worker, verifier)?;
         node.reg.shared_drafts = true;
+        node.mathlib_rev = Some(MATHLIB.to_owned());
         Ok(node)
     }
+
+    /// Construct a participant worker running inside an externally isolated container.
+    pub fn container_participant(
+        host: Host,
+        worker: String,
+        verifier: Verifier<'a>,
+        shared: bool,
+        mathlib_rev: Option<String>,
+        container_readiness: bool,
+    ) -> Result<Self, Error> {
+        let mut node = Self::new(host, worker, verifier)?;
+        node.reg.shared_drafts = shared;
+        node.mathlib_rev = mathlib_rev;
+        node.container_readiness = container_readiness;
+        Ok(node)
+    }
+
     fn heartbeat(&mut self, result: Option<&Value>) -> Result<Value, Error> {
         let mut hb = Heartbeat::for_registration(&self.reg, "none");
-        hb.inventory = Some(inventory(&self.verifier, self.reg.shared_drafts));
+        hb.inventory = Some(inventory(&self.verifier, self.mathlib_rev.as_deref()));
         let check = hb.selfcheck.as_mut().ok_or(Error::Configuration)?;
         check.start = self.checked.is_none() && result.is_none();
         check.result = result;
@@ -108,6 +132,9 @@ impl<'a> Personal<'a> {
             || (self.reg.shared_drafts && reply["participant_shared_drafts"] != true)
         {
             return Err(Error::InvalidReply);
+        }
+        if self.container_readiness && self.reg.ready {
+            touch_readiness_marker();
         }
         Ok(reply)
     }
@@ -143,7 +170,8 @@ impl<'a> Personal<'a> {
                 .as_object()
                 .ok_or(Error::InvalidReply)?;
 
-            let identity = inventory(&self.verifier, self.reg.shared_drafts).environment_id()?;
+            let identity =
+                inventory(&self.verifier, self.mathlib_rev.as_deref()).environment_id()?;
             let toolchain = self.verifier.baseline.lean_toolchain;
             let id = challenge["id"]
                 .as_str()
@@ -153,7 +181,8 @@ impl<'a> Personal<'a> {
                             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
                 })
                 .ok_or(Error::InvalidReply)?;
-            let paths: &[(&str, &[&str])] = if self.reg.shared_drafts {
+            let has_mathlib = self.reg.shared_drafts || self.mathlib_rev.is_some();
+            let paths: &[(&str, &[&str])] = if has_mathlib {
                 &[("L1", &["Lean"]), ("L1_MATHLIB", &["Lean", "Mathlib"])]
             } else {
                 &[("L1", &["Lean"])]
@@ -170,7 +199,7 @@ impl<'a> Personal<'a> {
                     || env["environment_id"] != identity
                     || env["imports"] != json!(imports)
                     || !env["baseline"].is_null()
-                    || env["mathlib_rev"] != json!(self.reg.shared_drafts.then_some(MATHLIB))
+                    || env["mathlib_rev"] != json!(self.mathlib_rev.as_deref())
                 {
                     return Err(Error::InvalidReply);
                 }
@@ -199,9 +228,9 @@ impl<'a> Personal<'a> {
         if stop.load(Ordering::Acquire) {
             return Ok(Outcome::Paused);
         }
-        let shared = self.reg.shared_drafts;
+        let has_mathlib = self.reg.shared_drafts || self.mathlib_rev.is_some();
         run_draft(&self.host, &mut self.reg, stop, |job, flag| {
-            execute(&self.verifier, job, flag, shared)
+            execute(&self.verifier, job, flag, has_mathlib)
         })
     }
 }
@@ -242,11 +271,18 @@ pub(crate) fn run_draft(
     Ok(Outcome::Confirmed)
 }
 
-fn inventory<'a>(v: &Verifier<'a>, shared: bool) -> LocalInventory<'a> {
+fn touch_readiness_marker() {
+    let path = std::env::var_os("PROOFMESH_HEARTBEAT_FILE")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(HEARTBEAT_MARKER));
+    let _ = std::fs::write(path, b"ok\n");
+}
+
+fn inventory<'a>(v: &Verifier<'a>, mathlib_rev: Option<&'a str>) -> LocalInventory<'a> {
     LocalInventory {
         toolchain: Some(v.baseline.lean_toolchain),
-        mathlib_available: Some(shared),
-        mathlib_rev: shared.then_some(MATHLIB),
+        mathlib_available: Some(mathlib_rev.is_some()),
+        mathlib_rev,
         modules: Some(&[]),
         module_builds: Some(&[]),
     }
@@ -255,7 +291,7 @@ fn execute(
     v: &Verifier<'_>,
     job: &ClaimedVerificationJob,
     stop: &AtomicBool,
-    shared: bool,
+    has_mathlib: bool,
 ) -> Value {
     let unsupported = || json!({"ok":false,"backend":"lean","guard_ok":false,"compiler_checked":false,"execution_class":"ENV_FAULT","diagnostic":"verifier dependency missing: unsupported draft job","duration_ms":0});
     let Some(sig) = job.expected_signature.as_deref() else {
@@ -268,10 +304,12 @@ fn execute(
         || !job.required_modules.is_empty()
         || !job.required_imports.is_empty()
         || job.audit_target.is_some()
-        || job
-            .allowed_imports
-            .iter()
-            .any(|name| !shared || !matches!(name.as_str(), "Lean" | "Mathlib"))
+        || job.allowed_imports.iter().any(|name| {
+            !has_mathlib
+                || !(matches!(name.as_str(), "Lean" | "Mathlib")
+                    || name.starts_with("Lean.")
+                    || name.starts_with("Mathlib."))
+        })
     {
         return unsupported();
     }

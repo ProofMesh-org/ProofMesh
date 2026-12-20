@@ -66,9 +66,9 @@ class VerifierWorker:
             raise
 
     def _post_replayable(self, path, payload):
-        deadline = time.monotonic() + 15.0
+        deadline = time.monotonic() + 4.5
         for attempt in range(1, 9):
-            timeout = min(10.0, deadline - time.monotonic())
+            timeout = min(1.5, deadline - time.monotonic())
             if timeout <= 0:
                 raise TimeoutError("verification retry budget exhausted")
             try:
@@ -81,12 +81,15 @@ class VerifierWorker:
                 elif reply.get("ok") is not True:
                     raise http.client.HTTPException("missing verification acknowledgement")
                 return reply
-            except (HTTPError, URLError, OSError, http.client.HTTPException) as exc:
+            except (HTTPError, URLError, TimeoutError, OSError, http.client.HTTPException, ValueError) as exc:
                 transient = not isinstance(exc, HTTPError) or exc.code in (408, 429, 500, 502, 503, 504)
                 if not transient or attempt == 8 or not self._verification_replay:
                     raise
                 ceiling = min(1.0, 0.25 * 2 ** (attempt - 1))
-                time.sleep(random.uniform(ceiling / 2, ceiling))
+                delay = random.uniform(ceiling / 2, ceiling)
+                if time.monotonic() + delay >= deadline:
+                    raise
+                time.sleep(delay)
 
     def _heartbeat(self):
         payload = {
@@ -127,7 +130,7 @@ class VerifierWorker:
                 "lease_epoch": job["lease_epoch"],
                 **completion,
             }
-            submit("jobs/complete", complete_body)
+            submit(f"jobs/{quote(job['job_id'], safe='')}/complete", complete_body)
             return True
         finally:
             self._active = 0

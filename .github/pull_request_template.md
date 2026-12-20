@@ -15,7 +15,6 @@
 <!-- 记录以下命令的执行结果。 -->
 
 - `pytest -q`
-- `cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin build-worker -- --out /tmp/worker-check`
 - `cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-rust-layers`
 - `cargo test --manifest-path rust/Cargo.toml --workspace`
 

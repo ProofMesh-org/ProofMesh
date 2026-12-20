@@ -14,8 +14,8 @@ services:
     cap_drop: [ALL]
     security_opt: ['no-new-privileges:true']
     healthcheck:
-      # No extra endpoint or token reader. The Worker touches this after Host accepts both Lean and Mathlib checks.
-      test: ['CMD', 'python3', '-c', "import os,time,sys; sys.exit(time.time()-os.stat('/tmp/proofmesh-heartbeat').st_mtime > 120)"]
+      # No extra endpoint or token reader. The Worker touches /tmp/proofmesh-heartbeat after Host accepts both Lean and Mathlib checks.
+      test: ['CMD', '/opt/proofmesh/pm-worker', '--healthcheck']
       interval: 10s
       timeout: 5s
       start_period: 300s
