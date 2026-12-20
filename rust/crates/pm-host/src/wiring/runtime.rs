@@ -15,7 +15,7 @@ pub async fn build_host_runtime(
     .await
 }
 
-pub(crate) async fn build_with_github(
+async fn build_with_github(
     config: &HostConfig,
     #[cfg(unix)] event_archive: Option<Arc<std::sync::Mutex<pm_host::archive::Archive>>>,
     github: Option<Arc<dyn GitHubWebApi>>,

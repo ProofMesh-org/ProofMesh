@@ -852,5 +852,3 @@ mod runtime;
 #[cfg(test)]
 pub use runtime::build_host_router;
 pub use runtime::build_host_runtime;
-#[cfg(test)]
-pub(crate) use runtime::build_with_github;
