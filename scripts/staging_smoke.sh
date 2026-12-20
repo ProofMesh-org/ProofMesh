@@ -84,7 +84,7 @@ fetch_http() {
   : > "$BODY_FILE"
   local err_file="${TMP_DIR}/curl.err"
   : > "$err_file"
-  if ! HTTP_CODE="$(curl -sS --max-time "$TIMEOUT" -X "$method" \
+  if ! HTTP_CODE="$(curl -sS --compressed --max-time "$TIMEOUT" -X "$method" \
       -D "$HEADERS_FILE" -o "$BODY_FILE" -w '%{http_code}' \
       "$@" "${BASE}${path}" 2>"$err_file")"; then
     local err_msg
