@@ -53,11 +53,18 @@ pub fn contains_unsafe_client_error_detail(message: &str) -> bool {
         return true;
     }
     let lower = message.to_ascii_lowercase();
+    if contains_bearer_credential(&lower) {
+        return true;
+    }
     const UNSAFE_SUBSTRINGS: &[&str] = &[
         // Credentials & database DSNs
         "postgres://",
         "postgresql://",
-        "bearer ",
+        "pm_web_",
+        "pm_setup_",
+        "pm_inst_",
+        "pmi_",
+        "pmx_",
         "ghp_",
         "gho_",
         "github_pat_",
@@ -93,6 +100,26 @@ pub fn contains_unsafe_client_error_detail(message: &str) -> bool {
     UNSAFE_SUBSTRINGS
         .iter()
         .any(|needle| lower.contains(needle))
+}
+
+fn contains_bearer_credential(lower: &str) -> bool {
+    let mut rest = lower;
+    while let Some(idx) = rest.find("bearer ") {
+        let after = &rest[idx + "bearer ".len()..];
+        let token = after
+            .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | '}'))
+            .next()
+            .unwrap_or("");
+        if token.len() >= 12
+            && token
+                .bytes()
+                .any(|b| b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.'))
+        {
+            return true;
+        }
+        rest = after;
+    }
+    false
 }
 
 /// Projects any [`DomainError`] to its shared HTTP/MCP client-safe form.
