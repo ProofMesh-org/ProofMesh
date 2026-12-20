@@ -142,7 +142,15 @@ pub(crate) fn parse_capabilities(raw: &str, source: &str) -> Result<BTreeSet<Rou
             }
             return Err(format!("invalid {source} {raw:?}; empty capability name"));
         }
-        if matches!(part, "research-closeout" | "closeout") {
+        if matches!(
+            part,
+            "research-closeout"
+                | "closeout"
+                | "invites"
+                | "github-device"
+                | "auth-device"
+                | "device"
+        ) {
             tracing::warn!(
                 source,
                 capability = part,
@@ -188,7 +196,15 @@ pub(crate) fn parse_routes(
         }
         // A staging host can still have the former research branch's opt-in
         // setting. Drop only those exact spellings, never enable defaults.
-        if matches!(part, "research-closeout" | "closeout") {
+        if matches!(
+            part,
+            "research-closeout"
+                | "closeout"
+                | "invites"
+                | "github-device"
+                | "auth-device"
+                | "device"
+        ) {
             tracing::warn!(
                 source,
                 route = part,
@@ -263,11 +279,18 @@ pub(crate) fn load_python_member_tokens(
     }
 }
 
-/// Roles the Python Host accepts for a static credential.
+/// Roles accepted for a static credential (3-tier + internal/verifier aliases).
 pub(crate) fn valid_role(role: &str) -> bool {
     matches!(
         role,
-        "prover" | "planner" | "admin" | "verifier" | "draft_verifier" | "trusted_verifier"
+        "member"
+            | "maintainer"
+            | "prover"
+            | "planner"
+            | "admin"
+            | "verifier"
+            | "draft_verifier"
+            | "trusted_verifier"
     )
 }
 
@@ -601,7 +624,6 @@ pub(crate) fn token_config(config: &HostConfig) -> StaticTokenConfig {
         members,
         public_dashboard: config.public_dashboard,
         github_login: config.github_login,
-        github_enforced: config.github_enforced,
     }
 }
 
@@ -640,7 +662,6 @@ impl fmt::Debug for HostConfig {
             .field("deployed_at", &self.deployed_at)
             .field("github_login", &self.github_login)
             .field("open_registration", &self.open_registration)
-            .field("github_enforced", &self.github_enforced)
             .field("github_origin", &self.github_origin)
             .field("github_client_id", &self.github_client_id)
             .field(

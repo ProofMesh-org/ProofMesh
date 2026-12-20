@@ -209,28 +209,12 @@ async fn run_contract_checks(config: HostConfig, fixture_config: PgPoolConfig, d
     .await
     .unwrap();
 
-    // Seed GitHub members, pending request, and audit log.
+    // Seed GitHub member.
     sqlx::query(
         "INSERT INTO github_members (github_id, login, member_id, roles, joined_at)
          VALUES (1001, 'ops-gh', 'Ops', '[\"admin\"]', $1)",
     )
     .bind(now - 100.0)
-    .execute(pool.pool())
-    .await
-    .unwrap();
-    sqlx::query(
-        "INSERT INTO github_requests (github_id, login, member_id, credential_hash, requested_at, request_id, roles)
-         VALUES (2002, 'ada-gh', 'Ada', 'req_credential_hash_secret', $1, 'req-1003', '[\"prover\"]')",
-    )
-    .bind(now - 50.0)
-    .execute(pool.pool())
-    .await
-    .unwrap();
-    sqlx::query(
-        "INSERT INTO github_audit (actor, action, github_id, member_id, at)
-         VALUES ('Ops', 'bind', 1001, 'Ops', $1)",
-    )
-    .bind(now - 20.0)
     .execute(pool.pool())
     .await
     .unwrap();
@@ -440,12 +424,11 @@ async fn run_contract_checks(config: HostConfig, fixture_config: PgPoolConfig, d
     assert!(has_node_lease);
 
     // github section
+    assert!(overview["github"]["deadline"].is_null());
     assert_eq!(overview["github"]["members"].as_array().unwrap().len(), 1);
-    assert_eq!(overview["github"]["requests"].as_array().unwrap().len(), 1);
-    let pending_req = &overview["github"]["requests"][0];
-    assert!(pending_req.get("credential_hash").is_none());
-    assert_eq!(overview["github"]["audit"].as_array().unwrap().len(), 1);
-    assert!(!overview["github"]["legacy"].as_array().unwrap().is_empty());
+    assert_eq!(overview["github"]["requests"], json!([]));
+    assert_eq!(overview["github"]["audit"], json!([]));
+    assert_eq!(overview["github"]["legacy"], json!([]));
 
     // maintenance section
     assert_eq!(overview["maintenance"]["enabled"], false);

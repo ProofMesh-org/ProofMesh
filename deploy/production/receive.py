@@ -164,12 +164,12 @@ def fetch(url, *, timeout=5):
 
 
 def check_github(origin):
-    # /api/github/join can answer even when the browser login service is missing.
-    registration = json.loads(fetch(origin + "/api/github/join"))
+    # /api/web/bootstrap advertises GitHub login status and browser bootstrap facts.
+    bootstrap = json.loads(fetch(origin + "/api/web/bootstrap"))
     session = json.loads(fetch(origin + "/auth/github/session"))
-    if (not isinstance(registration, dict) or not isinstance(registration.get("open_registration"), bool)
+    if (not isinstance(bootstrap, dict) or bootstrap.get("github_enabled") is not True
             or session != {"login": None, "bound": False}):
-        raise RuntimeError("unexpected GitHub registration or anonymous session")
+        raise RuntimeError("unexpected GitHub bootstrap or anonymous session")
 
     # Inspect the redirect without following it or logging the temporary state.
     host = urlsplit(origin)

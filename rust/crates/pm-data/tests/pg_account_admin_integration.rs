@@ -62,7 +62,7 @@ async fn exercise_account_admin(config: PgPoolConfig) {
     let attached_agent = repo
         .prover_attach(
             "Ada",
-            ProverIssuer::Other("issuer_1"),
+            "issuer_1",
             1,
             "Ada:prover-1-0001",
             "sess_hash_1",
@@ -76,7 +76,7 @@ async fn exercise_account_admin(config: PgPoolConfig) {
     let double_err = repo
         .prover_attach(
             "Ada",
-            ProverIssuer::Other("issuer_2"),
+            "issuer_2",
             1,
             "Ada:prover-1-0001",
             "sess_hash_2",
@@ -105,42 +105,38 @@ async fn exercise_account_admin(config: PgPoolConfig) {
         .await
         .unwrap();
 
-    // 4. Invites -> redeem -> promote trust -> revoke member token
-    let inv = repo
-        .create_invite(&InsertInviteParams {
-            invite_id: "inv_0001".into(),
-            code_hash: "code_hash_0001".into(),
-            code_hint: "pmi_00…0001".into(),
-            role: "planner".into(),
-            roles: vec!["planner".into()],
-            max_uses: 1,
-            expires_at: Some(5000.0),
-            created_by: Some("admin".into()),
-            created_at: 2100.0,
-            note: "pg test".into(),
-        })
+    // 4. Personal Access Tokens (create, list, promote trust, revoke cascade)
+    let created_pat = repo
+        .create_member_token(
+            &InsertPatParams {
+                token_id: "pat_0001".into(),
+                token_hash: "tok_hash_0001".into(),
+                token_hint: "pmt_00…0001".into(),
+                member_id: "Euler_PG".into(),
+                role: "planner".into(),
+                roles: vec!["draft_verifier".into(), "planner".into()],
+                label: "ci-runner".into(),
+                created_by: "Euler_PG".into(),
+                created_at: 2110.0,
+                expires_at: Some(5000.0),
+            },
+            PAT_MAX_ACTIVE_PER_MEMBER,
+        )
         .await
         .unwrap();
-    assert!(inv.active);
+    assert!(created_pat.active);
+    assert_eq!(created_pat.label, "ci-runner");
+    assert_eq!(created_pat.roles, vec!["draft_verifier", "planner"]);
 
-    let redeemed = repo
-        .redeem_invite(&RedeemInviteDbParams {
-            code_hash: "code_hash_0001".into(),
-            member_id: "Euler_PG".into(),
-            requested_roles: Some(vec!["planner".into(), "verifier".into()]),
-            reserved_members: vec![],
-            token_id: "tok_0001".into(),
-            token_hash: "tok_hash_0001".into(),
-            token_hint: "pm_000…0001".into(),
-            now: 2110.0,
-        })
+    let own_list = repo
+        .list_member_tokens_for_member("euler_pg", 2115.0)
         .await
         .unwrap();
-    assert_eq!(redeemed.role, "planner");
-    assert_eq!(redeemed.roles, vec!["draft_verifier", "planner"]);
+    assert_eq!(own_list.len(), 1);
+    assert_eq!(own_list[0].token_id, "pat_0001");
 
     let promoted = repo
-        .set_member_token_trusted("tok_0001", true, 2120.0)
+        .set_member_token_trusted("pat_0001", true, 2120.0)
         .await
         .unwrap();
     assert_eq!(promoted.roles, vec!["planner", "trusted_verifier"]);
@@ -165,7 +161,18 @@ async fn exercise_account_admin(config: PgPoolConfig) {
     .await
     .unwrap();
 
-    let revoked_tok = repo.revoke_member_token("tok_0001", 2130.0).await.unwrap();
+    // Non-owner cannot revoke another member's PAT
+    assert!(matches!(
+        repo.revoke_own_member_token("SomeoneElse", "pat_0001", 2125.0)
+            .await
+            .unwrap_err(),
+        DataError::NotFound(_)
+    ));
+
+    let revoked_tok = repo
+        .revoke_own_member_token("Euler_PG", "pat_0001", 2130.0)
+        .await
+        .unwrap();
     assert!(!revoked_tok.active);
 
     assert_eq!(
@@ -183,12 +190,12 @@ async fn exercise_account_admin(config: PgPoolConfig) {
     assert_eq!(sqlx::query_as::<_, (String, f64)>(
         "SELECT w.status, g.handoff_until FROM explorations w JOIN exploration_grants g USING(work_id) ORDER BY w.work_id",
     ).fetch_all(pool.pool()).await.unwrap(), vec![("OPEN".into(), 2130.0), ("LEASED".into(), 2130.0)]);
-    repo.revoke_member_token("tok_0001", 2140.0).await.unwrap();
+    repo.revoke_member_token("pat_0001", 2140.0).await.unwrap();
     assert_eq!(sqlx::query_scalar::<_, i64>(
         "SELECT COUNT(*) FROM exploration_events WHERE kind = 'revoked' AND work_id IN (100, 101)",
     ).fetch_one(pool.pool()).await.unwrap(), 1);
 
-    // 5. GitHub OAuth flow (single-use) & session lifecycle
+    // 5. GitHub OAuth flow (single-use), atomic first-login auto-provision, & logout
     repo.create_github_flow("state_h1", "verifier_pkce_1", 2200.0, 2800.0)
         .await
         .unwrap();
@@ -205,100 +212,18 @@ async fn exercise_account_admin(config: PgPoolConfig) {
         .unwrap()
         .is_none());
 
-    repo.create_github_session("gh_sess_1", 99, "euler-gh", 2220.0, 5000.0)
+    repo.create_github_session("gh_sess_1", 99, "euler-gh", &[], 2220.0, 5000.0)
         .await
         .unwrap();
+    let provisioned: (String, String) =
+        sqlx::query_as("SELECT member_id, roles FROM github_members WHERE github_id = 99")
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+    assert_eq!(provisioned.0, "euler-gh");
+    assert_eq!(provisioned.1, r#"["draft_verifier","prover"]"#);
     assert!(repo.delete_github_session("gh_sess_1").await.unwrap());
     assert!(!repo.delete_github_session("gh_sess_1").await.unwrap());
-
-    // 5b. GitHub device credential: INSERT + ON CONFLICT(github_id,name,role) DO UPDATE token_hash
-    repo.create_github_device(4242, "laptop", "prover", "dev_tok_a")
-        .await
-        .unwrap();
-    repo.create_github_device(4242, "laptop", "prover", "dev_tok_b")
-        .await
-        .unwrap();
-    assert_eq!(
-        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM github_devices WHERE github_id = 4242",)
-            .fetch_one(pool.pool())
-            .await
-            .unwrap(),
-        1
-    );
-    assert_eq!(
-        sqlx::query_scalar::<_, String>(
-            "SELECT token_hash FROM github_devices \
-             WHERE github_id = 4242 AND name = 'laptop' AND role = 'prover'",
-        )
-        .fetch_one(pool.pool())
-        .await
-        .unwrap(),
-        "dev_tok_b"
-    );
-    repo.create_github_device(4242, "laptop", "draft_verifier", "dev_tok_c")
-        .await
-        .unwrap();
-    assert_eq!(
-        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM github_devices WHERE github_id = 4242",)
-            .fetch_one(pool.pool())
-            .await
-            .unwrap(),
-        2
-    );
-
-    // 5c. Device-flow repo additions (#416 Cut 2): verifier mutual-exclusion
-    // delete, replacement issuer fence (instances.release_issuer) and the
-    // account pending read.
-    repo.create_github_device(4242, "gpu", "draft_verifier", "dev_tok_draft")
-        .await
-        .unwrap();
-    assert!(repo
-        .delete_github_device(4242, "gpu", "draft_verifier")
-        .await
-        .unwrap());
-    assert!(!repo
-        .delete_github_device(4242, "gpu", "draft_verifier")
-        .await
-        .unwrap());
-
-    repo.create_github_device(4242, "gpu2", "trusted_verifier", "dev_tok_trusted_old")
-        .await
-        .unwrap();
-    sqlx::query(
-        "INSERT INTO prover_instances(member_id, slot, agent_id, enabled, session_hash, issuer_hash, last_seen_at) \
-         VALUES('Fence', 1, 'Fence:prover-1-0001', 1, 'fence_sess', 'dev_tok_trusted_old', 10.0)",
-    )
-    .execute(pool.pool())
-    .await
-    .unwrap();
-    repo.release_github_device_replacement(4242, "gpu2", "trusted_verifier", 3000.0)
-        .await
-        .unwrap();
-    let (session, issuer): (Option<String>, Option<String>) = sqlx::query_as(
-        "SELECT session_hash, issuer_hash FROM prover_instances WHERE agent_id = 'Fence:prover-1-0001'",
-    )
-    .fetch_one(pool.pool())
-    .await
-    .unwrap();
-    assert_eq!(session, None);
-    assert_eq!(issuer, None);
-    // A triple with no device row is a no-op, not an error.
-    repo.release_github_device_replacement(4242, "gpu2", "planner", 3001.0)
-        .await
-        .unwrap();
-
-    sqlx::query(
-        "INSERT INTO github_requests(github_id, login, member_id, credential_hash, requested_at, request_id, roles) \
-         VALUES(4343, 'pending-gh', 'Pending', 'cred', 1000.0, 'req_1', '[]')",
-    )
-    .execute(pool.pool())
-    .await
-    .unwrap();
-    assert_eq!(
-        repo.github_request_member(4343).await.unwrap(),
-        Some("Pending".into())
-    );
-    assert_eq!(repo.github_request_member(9999).await.unwrap(), None);
 
     // 6. Global notice publish (idempotent) + revoke
     let notice = repo
@@ -343,8 +268,7 @@ async fn exercise_account_admin(config: PgPoolConfig) {
         notice.id
     );
 
-    check_activation_atomicity(&pool, &repo).await;
-    check_join_accounting(&pool, &repo).await;
+    check_auto_provision_edge_cases(&pool, &repo).await;
     lock_order::check_membership_lock_order(&pool, &repo).await;
     pool.close().await;
 }
@@ -383,381 +307,91 @@ async fn postgres_phase4_account_admin_contract() {
     result.unwrap();
 }
 
-async fn check_activation_atomicity(pool: &PgPoolHandle, repo: &PgRepositories) {
+async fn check_auto_provision_edge_cases(pool: &PgPoolHandle, repo: &PgRepositories) {
     let db = pool.pool();
-    let member = GitHubMemberRecord {
-        github_id: 7171,
-        member_id: "Activation".into(),
-        roles: vec!["planner".into()],
-        ..Default::default()
-    };
-    sqlx::query(
-        r#"INSERT INTO github_members(github_id, login, member_id, roles, joined_at)
-        VALUES (7171,'test','Activation','["planner"]',0)"#,
-    )
-    .execute(db)
-    .await
-    .unwrap();
-    repo.create_github_session("activate_once", 7171, "test", 100., 5000.)
+    // Colliding login falls back deterministically to `gh-{github_id}`.
+    repo.create_github_session("sess-collide", 9010, "EULER-GH", &[], 3000.0, 6000.0)
         .await
         .unwrap();
-    repo.create_github_device(7171, "box", "prover", "old_digest")
-        .await
-        .unwrap();
-    sqlx::query("INSERT INTO prover_instances(member_id,slot,agent_id,enabled,session_hash,issuer_hash,last_seen_at)
-        VALUES('Activation',1,'Activation:prover-1-0001',1,'active_session','old_digest',1.)").execute(db).await.unwrap();
-    let mut devices = [
-        DeviceEnrollment {
-            name: "box".into(),
-            role: "prover".into(),
-            token_hash: "replacement".into(),
-        },
-        DeviceEnrollment {
-            name: "box".into(),
-            role: "planner".into(),
-            token_hash: "replacement".into(),
-        },
-    ];
-    // Force a constraint failure on device two, after the issuer was fenced.
-    assert!(repo
-        .activate_github_devices("activate_once", &member, &devices, 200.)
-        .await
-        .is_err());
-    let before: (String, String, i64) = sqlx::query_as(
-        "SELECT token_hash,session_hash,
-        (SELECT count(*) FROM github_audit WHERE github_id=7171)
-        FROM github_devices JOIN prover_instances ON issuer_hash=token_hash WHERE github_id=7171",
-    )
-    .fetch_one(db)
-    .await
-    .unwrap();
-    assert_eq!(before, ("old_digest".into(), "active_session".into(), 0));
-    devices[1].token_hash = "another_digest".into();
-    let mut stale = member.clone();
-    stale.roles = vec!["admin".into()];
-    assert!(matches!(
-        repo.activate_github_devices("activate_once", &stale, &devices, 201.)
-            .await,
-        Err(DataError::InvalidGitHubSession)
-    ));
-    let (l, r) = tokio::join!(
-        repo.activate_github_devices("activate_once", &member, &devices, 204.),
-        repo.activate_github_devices("activate_once", &member, &devices, 204.)
-    );
-    assert!(matches!(
-        (l, r),
-        (Ok(()), Err(DataError::InvalidGitHubSession))
-            | (Err(DataError::InvalidGitHubSession), Ok(()))
-    ));
-    let after: (i64, i64, i64, i64) = sqlx::query_as(
-        "SELECT
-       (SELECT count(*) FROM github_sessions WHERE github_id=7171),
-       (SELECT count(*) FROM github_devices WHERE github_id=7171),
-       (SELECT count(*) FROM github_audit WHERE github_id=7171 AND action='authorize_device'),
-       (SELECT count(*) FROM prover_instances WHERE issuer_hash='old_digest')",
-    )
-    .fetch_one(db)
-    .await
-    .unwrap();
-    assert_eq!(after, (0, 2, 2, 0));
-    assert!(matches!(
-        repo.prover_attach(
-            "Activation",
-            ProverIssuer::Device("old_digest"),
-            1,
-            "Activation:prover-1-0001",
-            "stale_session",
-            209.
-        )
-        .await,
-        Err(DataError::InvalidGitHubSession)
-    ));
-    repo.prover_attach(
-        "Activation",
-        ProverIssuer::Device("replacement"),
-        1,
-        "Activation:prover-1-0001",
-        "fresh_session",
-        210.,
-    )
-    .await
-    .unwrap();
-}
-
-async fn check_join_accounting(pool: &PgPoolHandle, repo: &PgRepositories) {
-    let db = pool.pool();
-    sqlx::query("INSERT INTO github_sessions(session_hash,github_id,login,expires_at) VALUES ('join-one',9001,'join-demo',5000),('join-two',9001,'join-demo',5000),('other',9002,'other',5000)").execute(db).await.unwrap();
-    let mut join = GitHubJoinParams {
-        bind_only: false,
-        session_hash: "join-one".into(),
-        code_hash: None,
-        open_registration: true,
-        member_id: "JoinDemo".into(),
-        roles: vec!["prover".into()],
-        now: 3000.,
-    };
-    for (session, at) in [("join-one", 5000.), ("absent", 3000.)] {
-        join.session_hash = session.into();
-        join.now = at;
-        let Err(error) = repo.join_github(&join, &[]).await else {
-            panic!("invalid session accepted")
-        };
-        assert!(matches!(error.into_domain(), DomainError::Unauthorized(_)));
-    }
-    join.session_hash = "join-one".into();
-    join.now = 3000.;
-    join.open_registration = false;
-    // Closed registration stays invite-only for first-time members (#515
-    // review): even the automatic low-tier grant requires an invite here.
-    assert!(matches!(
-        repo.join_github(&join, &[]).await,
-        Err(DataError::NotFound(_))
-    ));
-    join.open_registration = true;
-    // A schema-level advisory lock with the same numeric ID must not block a join.
-    let mut lock = db.begin().await.unwrap();
-    sqlx::query("SELECT pg_advisory_xact_lock(9001::bigint)")
-        .execute(&mut *lock)
-        .await
-        .unwrap();
-    // #515: a first-time join also carries the automatic low-tier grants, so
-    // the joined role set is the sorted union of defaults and the request.
-    let mut joined_roles =
-        tokio::time::timeout(Duration::from_secs(5), repo.join_github(&join, &[]))
+    let collided: (String, String) =
+        sqlx::query_as("SELECT member_id, roles FROM github_members WHERE github_id = 9010")
+            .fetch_one(db)
             .await
-            .unwrap()
-            .unwrap()
-            .roles;
-    joined_roles.sort();
-    assert_eq!(
-        joined_roles,
-        vec!["draft_verifier".to_string(), "prover".to_string()]
-    );
-    lock.rollback().await.unwrap();
+            .unwrap();
+    assert_eq!(collided.0, "gh-9010");
+    assert_eq!(collided.1, r#"["draft_verifier","prover"]"#);
 
-    // A second session for the same account can use the other low-tier grant.
-    // Repeated login must neither change the binding nor duplicate its audit.
-    join.session_hash = "join-two".into();
-    join.roles = vec!["draft_verifier".into()];
-    let mut repeated = repo.join_github(&join, &[]).await.unwrap().roles;
-    repeated.sort();
-    assert_eq!(repeated, joined_roles);
-    let actions: Vec<String> = sqlx::query_scalar(
-        "SELECT action FROM github_audit WHERE github_id=9001 AND member_id='JoinDemo'",
-    )
-    .fetch_all(db)
-    .await
-    .unwrap();
-    assert_eq!(actions, ["bind"]);
-
-    join.session_hash = "join-one".into();
-    join.roles = vec!["planner".into()];
-    assert!(repo.join_github(&join, &[]).await.is_err());
-    repo.create_invite(&InsertInviteParams {
-        invite_id: "join-invite".into(),
-        code_hash: "synthetic-join-code".into(),
-        code_hint: "fixture".into(),
-        role: "planner".into(),
-        roles: vec!["planner".into()],
-        max_uses: 2,
-        expires_at: Some(5000.),
-        created_by: Some("admin".into()),
-        created_at: 2999.,
-        note: "fixture".into(),
-    })
-    .await
-    .unwrap();
-    join.code_hash = Some("synthetic-join-code".into());
-    let other = GitHubJoinParams {
-        bind_only: false,
-        session_hash: "join-two".into(),
-        code_hash: join.code_hash.clone(),
-        open_registration: true,
-        member_id: join.member_id.clone(),
-        roles: join.roles.clone(),
-        now: 3001.,
-    };
-    let (a, b) = tokio::join!(repo.join_github(&join, &[]), repo.join_github(&other, &[]));
-    // #515: the member already carries the automatic draft_verifier from the
-    // first join, and the planner branch of extend_member_roles replaces only
-    // prover, so the granted set keeps draft_verifier alongside planner.
-    assert_eq!(a.unwrap().roles, ["draft_verifier", "planner"]);
-    assert_eq!(b.unwrap().roles, ["draft_verifier", "planner"]);
-    join.session_hash = "other".into();
-    join.member_id = "joindemo".into();
-    assert!(matches!(
-        repo.join_github(&join, &[]).await,
-        Err(DataError::Conflict(_))
-    ));
-    assert_eq!(
-        sqlx::query_scalar::<_, i32>(
-            "SELECT uses_count FROM invite_codes WHERE invite_id='join-invite'"
-        )
-        .fetch_one(db)
+    // Invalid / overlong login also falls back to `gh-{github_id}`.
+    repo.create_github_session("sess-invalid", 9011, "-bad-login", &[], 3000.0, 6000.0)
         .await
-        .unwrap(),
-        1
-    );
-    assert_eq!(
-        sqlx::query_scalar::<_, i64>(
-            "SELECT count(*) FROM github_audit WHERE github_id=9001 AND action='grant_planner'"
-        )
-        .fetch_one(db)
-        .await
-        .unwrap(),
-        1
-    );
+        .unwrap();
+    let invalid_id: String =
+        sqlx::query_scalar("SELECT member_id FROM github_members WHERE github_id = 9011")
+            .fetch_one(db)
+            .await
+            .unwrap();
+    assert_eq!(invalid_id, "gh-9011");
 
-    // #968: reserved names, pending legacy bindings, and removed memberships must
-    // never bind or reactivate on open-registration joins.
+    // Reserved static member name also falls back to `gh-{github_id}`.
+    repo.create_github_session(
+        "sess-reserved",
+        9012,
+        "ReservedStatic",
+        &["reservedstatic".into()],
+        3000.0,
+        6000.0,
+    )
+    .await
+    .unwrap();
+    let reserved_id: String =
+        sqlx::query_scalar("SELECT member_id FROM github_members WHERE github_id = 9012")
+            .fetch_one(db)
+            .await
+            .unwrap();
+    assert_eq!(reserved_id, "gh-9012");
+
+    // Admin-removed row (`roles = '[]'`) must never be re-enabled by re-login.
     sqlx::query(
-        "INSERT INTO github_sessions(session_hash,github_id,login,expires_at) VALUES \
-         ('join-reserved',9003,'reserved-gh',5000),\
-         ('join-pending',9004,'pending-gh',5000),\
-         ('join-removed',9005,'removed-gh',5000)",
+        "INSERT INTO github_members(github_id, login, member_id, roles, joined_at)
+         VALUES (9013, 'removed-gh', 'removed-gh', '[]', 2999.0)",
     )
     .execute(db)
     .await
     .unwrap();
-    sqlx::query(
-        "INSERT INTO github_requests(github_id,login,member_id,credential_hash,requested_at,request_id,roles) \
-         VALUES (9004,'pending-gh','PendingLegacy','legacy-h',2999,'req-9004','[\"prover\"]')",
-    )
-    .execute(db)
-    .await
-    .unwrap();
-    sqlx::query(
-        "INSERT INTO github_members(github_id,login,member_id,roles,joined_at,legacy_blocked) \
-         VALUES (9005,'removed-gh','removed-gh','[]',2999,1)",
-    )
-    .execute(db)
-    .await
-    .unwrap();
-    let default_roles: Vec<String> = DEFAULT_NEW_MEMBER_GRANTS
-        .iter()
-        .map(|&r| r.to_string())
-        .collect();
-    assert!(matches!(
-        repo.join_github(
-            &GitHubJoinParams {
-                bind_only: false,
-                session_hash: "join-reserved".into(),
-                code_hash: None,
-                open_registration: true,
-                member_id: "reserved-gh".into(),
-                roles: default_roles.clone(),
-                now: 3002.,
-            },
-            &["Reserved-GH".into()],
-        )
-        .await,
-        Err(DataError::Conflict(_))
-    ));
-    assert!(matches!(
-        repo.join_github(
-            &GitHubJoinParams {
-                bind_only: false,
-                session_hash: "join-pending".into(),
-                code_hash: None,
-                open_registration: true,
-                member_id: "pending-gh".into(),
-                roles: default_roles.clone(),
-                now: 3002.,
-            },
-            &[],
-        )
-        .await,
-        Err(DataError::Conflict(_))
-    ));
-    assert!(matches!(
-        repo.join_github(
-            &GitHubJoinParams {
-                bind_only: false,
-                session_hash: "join-removed".into(),
-                code_hash: None,
-                open_registration: true,
-                member_id: "removed-gh".into(),
-                roles: default_roles,
-                now: 3002.,
-            },
-            &[],
-        )
-        .await,
-        Err(DataError::NotFound(_))
-    ));
+    repo.create_github_session("sess-removed", 9013, "removed-gh", &[], 3001.0, 6000.0)
+        .await
+        .unwrap();
     let removed_roles: String =
-        sqlx::query_scalar("SELECT roles FROM github_members WHERE github_id=9005")
+        sqlx::query_scalar("SELECT roles FROM github_members WHERE github_id = 9013")
             .fetch_one(db)
             .await
             .unwrap();
     assert_eq!(removed_roles, "[]");
 
-    // #968 TOCTOU guard: empty requested roles seed DEFAULT_NEW_MEMBER_GRANTS for a
-    // brand-new account, while remaining a strict no-op for an existing ["prover"] member.
+    // Existing custom / demoted roles stay intact on re-login; login handle refreshes.
     sqlx::query(
-        "INSERT INTO github_sessions(session_hash,github_id,login,expires_at) VALUES \
-         ('join-empty-new',9006,'empty-req-gh',5000),\
-         ('join-empty-demoted',9007,'demoted-gh',5000)",
+        "INSERT INTO github_members(github_id, login, member_id, roles, joined_at)
+         VALUES (9014, 'old-handle', 'Demoted', '[\"prover\"]', 2999.0)",
     )
     .execute(db)
     .await
     .unwrap();
-    sqlx::query(
-        "INSERT INTO github_members(github_id,login,member_id,roles,joined_at) \
-         VALUES (9007,'demoted-gh','demoted-gh','[\"prover\"]',2999)",
-    )
-    .execute(db)
-    .await
-    .unwrap();
-    let mut auto_new = repo
-        .join_github(
-            &GitHubJoinParams {
-                bind_only: false,
-                session_hash: "join-empty-new".into(),
-                code_hash: None,
-                open_registration: true,
-                member_id: "empty-req-gh".into(),
-                roles: Vec::new(),
-                now: 3003.,
-            },
-            &[],
-        )
-        .await
-        .unwrap()
-        .roles;
-    auto_new.sort();
-    assert_eq!(
-        auto_new,
-        vec!["draft_verifier".to_string(), "prover".to_string()]
-    );
-    let existing_prover = repo
-        .join_github(
-            &GitHubJoinParams {
-                bind_only: false,
-                session_hash: "join-empty-demoted".into(),
-                code_hash: None,
-                open_registration: true,
-                member_id: "demoted-gh".into(),
-                roles: Vec::new(),
-                now: 3003.,
-            },
-            &[],
-        )
+    repo.create_github_session("sess-demoted", 9014, "new-handle", &[], 3002.0, 6000.0)
         .await
         .unwrap();
-    assert_eq!(existing_prover.roles, vec!["prover".to_string()]);
-    let demoted_roles: String =
-        sqlx::query_scalar("SELECT roles FROM github_members WHERE github_id=9007")
+    let demoted: (String, String, String) =
+        sqlx::query_as("SELECT login, member_id, roles FROM github_members WHERE github_id = 9014")
             .fetch_one(db)
             .await
             .unwrap();
-    assert_eq!(demoted_roles, r#"["prover"]"#);
-    let demoted_audits: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM github_audit WHERE github_id=9007")
-            .fetch_one(db)
-            .await
-            .unwrap();
-    assert_eq!(demoted_audits, 0);
+    assert_eq!(
+        demoted,
+        (
+            "new-handle".into(),
+            "Demoted".into(),
+            r#"["prover"]"#.into()
+        )
+    );
 }
 
 /// #411 §3: `request_key` is the idempotency key for `publish_global_notice`. Concurrent retries

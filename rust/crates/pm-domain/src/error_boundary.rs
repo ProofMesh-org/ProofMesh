@@ -63,6 +63,7 @@ pub fn contains_unsafe_client_error_detail(message: &str) -> bool {
         "pm_web_",
         "pm_setup_",
         "pm_inst_",
+        "pmt_",
         "pmi_",
         "pmx_",
         "ghp_",

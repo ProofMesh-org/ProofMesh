@@ -34,10 +34,7 @@
 | GET | `/install.sh`、`/install.ps1`、`/client.pyz`、`/client.pyz.sha256` | 独立 Client 发布的制品；`GET /api/runtime` 的 `client_artifacts_hosted` 字段指示是否配置目录（仅配置 `PROOFMESH_RUST_CLIENT_ARTIFACTS` 时提供，未配置返回 JSON 404） |
 | GET | `/client-bundle.json` | 同一制品目录中的可选 Client 发布清单。存在时返回原始 JSON。目录未配置或文件缺失时返回 JSON 404，Client 随后尝试使用 `/client.pyz.sha256` 查更新。 |
 | OPTIONS | `*` | 可选 CORS 预检（`--cors-origin` / `PROOFMESH_CORS_ORIGIN` 已随 #387 退役，`pm-host` 无该配置） |
-| POST | `/mcp` | MCP over HTTP，受保护的 Host 需要凭据 |
-| GET | `/api/github/join` | 启用 GitHub 登录的 Rust Host 返回布尔字段 `open_registration` |
-| POST | `/api/github/join` | GitHub 网页或设备登录会话加入或追加身份，返回 `member_id` 和 `roles` |
-| POST | `/api/invites/redeem` | 使用邀请码兑换；开始旧令牌迁移后停用 |
+| POST | `/mcp` | MCP over HTTP，受保护的 Host 需要凭据（支持 `pmt_` PAT、GitHub 网页会话、静态令牌与 Prover 实例凭据） |
 
 > 注：前端页面（`/live`、`/status`、`/admin`、`/join`、`/join/form`、`/static/workbench/*`）已从 Engine 移出至 `proofmesh-web`，直接请求 Engine 将返回 JSON 404；成员客户端与 stdio 代理移出至 `proofmesh-client`。`GET /auth/github/account` 在 Engine 侧返回 JSON 会话状态，`POST /auth/github/account` 返回账号详情（见 2.4）。
 
@@ -51,51 +48,38 @@ Rust 接管 `GET /api/health` 时，身份、角色和版本由 Rust Host 返回
 | POST | `/api/patrol/candidates/review`、`/api/patrol/run`（#642 第三刀：planner/admin；cookie 认证写要求同源 Origin；run 单飞且要求 `Content-Type: application/json`） |
 | GET/POST | `/api/me/agents` |
 | POST | `/api/me/agents/attach`、`/api/me/agents/revoke`；实例心跳与断开使用 `/api/me/agents/heartbeat`、`/api/me/agents/disconnect` |
+| GET/POST | `/api/me/tokens`（Cutover-1E / `#1016`：成员 Personal Access Token `pmt_` 查询与签发；Cookie 写校验同源 Origin；拒绝 Prover 实例凭据与纯 Verifier；单成员上限 20 个有效 PAT，禁止越权签发高于自身角色权限的令牌） |
+| POST | `/api/me/tokens/<token_id>/revoke`（成员自吊销本人 `pmt_` PAT；Cookie 写校验同源 Origin；同步级联释放关联探索/节点租约与实例会话） |
 
 ### 2.3 管理（admin）
-`/api/admin/` 族（需 admin）：`overview` `settings` `tokens` `reload` `dispatch/capture` `github`
-`goldbach` `goldbach/catalogue` `goldbach/report` `invites` `modules` `notices` `notices/revoke`
-`verifiers/cooldown` `verifiers/health-events` `verifiers/selfcheck-legacy`。
+`/api/admin/` 族（需 admin）：`overview` `settings` `tokens` `github`
+`goldbach` `goldbach/catalogue` `goldbach/report` `notices` `notices/revoke` `maintenance`
+`verifiers/cooldown` `verifiers/health-events`。
 
-`POST /api/admin/github/promote-verifier` 由 Rust Host 的 `admin-control` 路由组处理。
-请求携带 `github_id`、`member_id` 和按面板读取顺序传入的 `expected_roles` 数组。
-Host 只允许将已有的 `draft_verifier` 提升为 `trusted_verifier`，返回 `promoted_devices` 设备数。
-绑定不存在返回 404，角色变化或已提升返回 409。客户端应刷新成员列表，禁止自动重试为普通角色修改。
+### 2.4 GitHub 网页登录、3 级角色与 `pmt_` PAT（Cutover-1E / `#1016`）
 
-### 2.4 GitHub 网页与设备登录
+Rust `pm-host` 原生处理 GitHub 网页登录与账号路由。启用需 PostgreSQL、`PROOFMESH_RUST_GITHUB_LOGIN=1`、`PROOFMESH_GITHUB_CLIENT_ID`、`PROOFMESH_GITHUB_CLIENT_SECRET` 和规范 HTTPS `PROOFMESH_ORIGIN`（本地回环可用 HTTP）。两种 Cookie 均使用 `Path=/; Secure; HttpOnly; SameSite=Lax`。
 
-Rust `pm-host` 原生处理下列网页和账号路由，无需 Python fallback 或 `github-device` 路由组。
-启用需 PostgreSQL、`PROOFMESH_RUST_GITHUB_LOGIN=1`、`PROOFMESH_GITHUB_CLIENT_ID`、
-`PROOFMESH_GITHUB_CLIENT_SECRET` 和规范 HTTPS `PROOFMESH_ORIGIN`（本地回环可用 HTTP）。
-缺少 origin 时仅禁用网页登录。两种 Cookie 均使用 `Path=/; Secure; HttpOnly; SameSite=Lax`。
+**3 级清晰角色**（对外规范名与内部权限映射）：
+- `member`（内部映射 `prover`，首次 GitHub 登录自动初始化 `["draft_verifier", "prover"]`）
+- `maintainer`（内部映射 `planner`）
+- `admin`（内部映射 `admin`）
+- 兼容保留 `prover`、`planner`、`verifier`、`draft_verifier`、`trusted_verifier` 供 Verifier / Goldbach / Projects 业务逻辑继续消费。
 
+**核心端点**：
 - `GET /auth/github/start` 设置 600 秒的 `__Host-proofmesh_state`，302 到 GitHub（PKCE S256）。可传 URL 编码的站内绝对路径 `next`，默认 `/`，非法路径返回 400。
-- `GET /auth/github/callback` 一次性消费与 Cookie 匹配的 state，签发 8 小时的 `__Host-proofmesh_session`，302 回到原路径。状态不符、过期或重放返回 403，上游失败返回 503。
-- `GET /auth/github/session` 接受网页 Cookie 或显式 Bearer（优先），返回 `{"login":"octo","bound":true}`。未绑定时保留用户名，未登录、过期或成员资格已移除时返回 `{"login":null,"bound":false}`。
+- `GET /auth/github/callback` 一次性消费与 Cookie 匹配的 state，**在同一事务中签发 8 小时的 `__Host-proofmesh_session` 并自动为首次登录用户初始化最小成员态**（优先使用合法的 GitHub `login`，如碰撞/保留/不合规则自动回退至确定性 `gh-{github_id}`；绝不重激活已被管理员移除的 `roles = []` 账号，也不覆盖已有成员的自定义角色），随后 302 回到原路径。状态不符、过期或重放返回 403，上游失败返回 503。
+- `GET /auth/github/session` 接受网页 Cookie 或显式 Bearer（优先），返回 `{"login":"octo","bound":true}`；未登录、过期或成员资格已移除时返回 `{"login":null,"bound":false}`。
 - `POST /auth/github/logout` 接受 `{}`，Cookie 请求要求 Origin 匹配，失败返回 403。成功吊销当前网页会话，清除 Cookie 并返回 `{"ok":true}`。
-
 - `GET /auth/github/account` 与 `GET /auth/github/session` 共用会话状态。
-- `POST /auth/github/account` 使用网页 Cookie 或 Bearer（`pm_web_`、`pm_setup_`）。显式 Authorization 优先，失效时不回退到 Cookie。设备令牌不能充当账号会话。
+- `POST /auth/github/account` 接受 `{}`（要求同源 Origin 且使用 `pm_web_` Cookie 或 Bearer），返回 200：`{"github_id","login","member_id","tier","roles","work","verifier_history","verifier_mode":"remote","pending":null,"devices":[]}`（其中 `tier` 为 `"member"` / `"maintainer"` / `"admin"`）。
+- `GET /api/me/tokens` 返回当前登录成员的 PAT 列表（仅返回 `token_hint`，永不回传明文）。
+- `POST /api/me/tokens` 请求体 `{"label":"laptop","roles":["member"],"expires_hours":720}`（均可选，缺省继承当前成员角色、永不过期），返回 `201 Created` 与一次性明文 `token`（`pmt_` 前缀）。
+- `POST /api/me/tokens/<token_id>/revoke` 请求体 `{}`，吊销本人指定 PAT，返回更新后的记录，对应 `Bearer pmt_...` 立即失效（`401`）。
+- 管理员通过 `admin-control` 组的 `POST /api/admin/github` 管理成员：`{}` 返回 `{"members":[...],"requests":[],"audit":[],"legacy":[],"deadline":null}`；`{"action":"roles","github_id":<id>,"roles":["maintainer"]}` 调整角色；`{"action":"remove","github_id":<id>}` 移除成员资格（置 `roles=[]`，同步删除其会话、吊销名下 PAT 并释放全部在途实例与节点租约）。
 
-账号和管理 POST 接受最多 4096 字节的 `application/json` 对象。带 Cookie 必须提供唯一且与规范来源相同的 Origin。纯 Bearer 可以省略 Origin，提供时也必须匹配。跨源、会话过期或成员已移除返回 403。非法参数返回 400，超限返回 413，媒体类型不符返回 415。账号和设备流共用邀请限流，超限返回 429。
-
-| 账号请求体 | 行为 |
-| --- | --- |
-| `{}` | 读取当前账号 |
-| `{"code":"…","member_id":"Ada","roles":["prover"]}` | 未绑定账号使用邀请码加入。三个键都必需，`roles: null` 继承邀请角色。重名返回 409，无效或耗尽的邀请返回 403 |
-| `{"token":"…"}` | 未绑定账号在迁移窗口内凭有效的具名非管理员旧令牌申请绑定。验证角色降为 `draft_verifier`，重复申请替换旧申请 |
-| `{"revoke_device":17}` | 仅已绑定网页会话可吊销自己的设备。ID 必须是整数，设备不存在或不属于当前账号返回 404 |
-
-成功均返回 200 和操作后的 `github_id`、`login`、`member_id`、`roles`、`pending`、`devices`、`work`、`verifier_mode`、`verifier_history`。
-`pending` 是待审成员名称或 null。设备仅含 `id/name/role`，按 ID 排序。`work.solved` 和 `work.active` 各含 `total` 与最多 20 个节点。仅 setup 会话可见本人 Worker 历史。
-
-设备流由 `github-device` 路由组提供。先 POST `/auth/github/device/start` 和 `/auth/github/device/poll`，再用一次性 setup Bearer POST `/auth/github/device/activate`。
-单个 `{"name":"desk","role":"prover"}` 返回 201 和 `token/member_id/role`，批量 `{"devices":[…]}` 返回按角色索引的对象。使用新 setup 重登同名同角色设备会轮换令牌，保留设备 ID。轮换和吊销均使旧令牌失效，释放关联 Prover 工作并清除实例会话。
-
-管理员通过 `admin-control` 组的 `POST /api/admin/github` 管理迁移。`{}` 返回 `deadline/legacy/members/requests/audit`，审计按最新优先最多 50 条。写操作返回相同结构。
-`{"action":"start_migration"}` 要求已批准的 GitHub 网页管理员并设置一次性的 30 天窗口。
-`approve`、`reject` 需传 `github_id` 与当前 `request_id`，过期申请编号返回 404，批准时复核凭据和角色。
-`roles` 需传 `github_id` 和 `roles`，`remove` 需传 `github_id`。两者均禁用该成员的旧凭据并撤销设备和实例会话，移除时同时删除 GitHub 会话。
+> **已退役路由与表（Cutover-1E / 迁移 0025 `simplify-identity-tables`）**：
+> 已拆除邀请码、设备流与旧令牌迁移子面：`/api/github/join`、`/api/invites/redeem`、`/api/admin/invites*`、`/api/admin/github/promote-verifier`、`/auth/github/device/*` 全部不再挂载（返回 `404 route_not_taken_over`）；数据库通过只追加迁移 `0025` 删除 `invite_codes`、`github_requests`、`github_policy`、`github_legacy_usage`、`github_devices`、`github_audit` 共 6 张表以及 `member_tokens.invite_id`、`github_members.legacy_blocked` 两列，仅保留 4 张核心身份表（`github_members`、`github_flows`、`github_sessions`、`member_tokens`）。
 
 ### 2.5 实例 / Worker HTTP
 - Worker/Verifier：`POST /api/verifiers/*`；`GET /api/verifiers/admission`；`POST /api/verifiers/heartbeat`、
@@ -121,7 +105,8 @@ Rust `pm-host` 原生处理下列网页和账号路由，无需 Python fallback 
 ### 2.6 动态子路由（regex 全匹配）
 - `GET /api/verification-jobs/(vj_[0-9a-f]{32})`
 - `/api/admin/goldbach/<GAP>`、`/api/admin/goldbach/catalogue/<GAP>`
-- `/api/admin/(invites|tokens)/<id>/revoke`、`/api/admin/tokens/<id>/trust`
+- `/api/me/tokens/<token_id>/revoke`
+- `/api/admin/tokens/<id>/revoke`、`/api/admin/tokens/<id>/trust`
 - `/api/(admin/)?explorations/<n>/candidates/<n>/adopt`
 - `/api/tasks/<task>/nodes/<node>/(replan|guidance|release|routing|review-count-counterexample)`
 - `/api/tasks/<task>/policy`、`/proposals`、`/(replan-)?proposals/<id>/review`、`/notes`、`/certificate/retry`
@@ -298,13 +283,13 @@ MCP 侧：-32600 Invalid Request；-32602 参数错误；-32003 角色越权或�
 - `GET /api/admin/tokens` → `[{"source":"static","member_id":null,"role":"planner","roles":["planner"],"active":true,"token_id":null,"token_hint":"static"}]`
 - 配置了 host token 时 `GET /api/health` 亦 gate bearer：`{"error":"bearer token required"}`（无 token 配置时 health 公开，见上）。
 
-### 8.2 成员端点（历史抓包，令牌已脱敏）
+### 8.2 成员端点（脱敏样例）
 
-下面的兑换响应采自尚未开始旧令牌迁移的兼容 Host。开始迁移后，启用 GitHub 登录的成员通过团队邀请链接登录，在 `/account` 加入团队，再用发行版 Client 完成设备授权。详见[邀请与令牌运维说明](OPERATIONS_AND_DEPLOYMENT.md#两档自由组合邀请与令牌治理)。
+成员通过 GitHub 网页登录自动完成账号初始化，并在 `/api/me/tokens` 签发 `pmt_` Personal Access Token 供 CLI / MCP / 研究台客户端使用：
 
-- `POST /api/admin/invites` body `{"role":"prover"}` → `{"invite_id":"inv_<hex>","code":"pmi_<secret>","code_hint":"pmi_<prefix>…","role":"prover","roles":["prover"],"max_uses":1,"uses_count":0,"expires_at":<ts>,"created_by":null,"revoked_at":null,"note":""}`（完整 code 仅创建响应给出一次）
-- `POST /api/github/join` 使用 JSON 字段 `member_id`、非空 `roles` 和可选 `code`。开放注册时，首次申请 Prover、Researcher 或个人 Verifier 中任一普通身份，即使不传邀请码，也会同时获得 `prover` 和 `draft_verifier`。Researcher 复用 Prover 权限。新增 `planner` 需要有效高级码，关闭开放注册时新增身份均需相应邀请。已有成员不自动补回之前被撤销的身份。重复申请已有身份不扣次数。禁止改变现有成员 ID 或申请可信验证及管理员权限。旧账号待审和重名返回 409，授权不足返回 403。
-- `POST /api/invites/redeem` body `{"code":"pmi_<secret>","member_id":"<member>"}` → `{"ok":true,"token":"pm_<secret>","token_id":"tok_<hex>","token_hint":"pm_<prefix>…","member_id":"<member>","role":"prover","roles":["prover"],"invite_id":"inv_<hex>","trusted_verifier":…}`
+- `POST /api/me/tokens` body `{"label":"laptop","roles":["member"]}` → `201` `{"token_id":"pat_<hex>","token":"pmt_<secret>","token_hint":"pmt_<prefix>…","label":"laptop","member_id":"<member>","role":"prover","roles":["prover"],"created_at":<ts>,"expires_at":null,"revoked_at":null,"last_used_at":null,"active":true,"notice":"This token is shown only once. Save it in PROOFMESH_TOKEN."}`
+- `GET /api/me/tokens`（member session/PAT）→ `[...]`
+- `POST /api/me/tokens/<token_id>/revoke` body `{}` → 吊销并返回更新后的 PAT 记录
 - `GET /api/me/agents`（member bearer）→ `{"desired_count":1,"max_instances":32,"lease_limit":4,"active_leases":0,"agents":[{"slot":1,"agent_id":"<member>:prover-1-<hex>","enabled":true,"status":"offline","node_id":null,"last_seen_at":null}]}`
 - `GET /api/tasks`（member bearer）→ `[]`
 
@@ -347,4 +332,4 @@ cargo run --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-host-
 
 ## MCP 鉴权与历史 OAuth 2.1 移除
 
-原自建 MCP OAuth 2.1 授权服务器（`/.well-known/oauth-*`、`/oauth/*`、`/api/me/oauth-tokens*`）及对应数据库表（`oauth_tokens`、`oauth_authorization_codes`、`oauth_clients`）已在维护窗口切换中移除，由追加迁移 0022 `drop-oauth-tables` 清理（历史迁移 0011 `mcp-oauth` 保持只追加不篡改）。`POST /mcp` 的未授权响应返回 `401` 与 `WWW-Authenticate: Bearer`，继续使用 `PROOFMESH_TOKEN`、成员令牌、GitHub 设备流与网页会话等原有鉴权入口。
+原自建 MCP OAuth 2.1 授权服务器（`/.well-known/oauth-*`、`/oauth/*`、`/api/me/oauth-tokens*`）及对应数据库表（`oauth_tokens`、`oauth_authorization_codes`、`oauth_clients`）已在维护窗口切换中移除，由追加迁移 0022 `drop-oauth-tables` 清理（历史迁移 0011 `mcp-oauth` 保持只追加不篡改）；邀请码、设备流与旧迁移策略表已随 Cutover-1E（`#1016`，迁移 0025 `simplify-identity-tables`）进一步收敛。`POST /mcp` 的未授权响应返回 `401` 与 `WWW-Authenticate: Bearer`，使用 `PROOFMESH_TOKEN`、`pmt_` PAT、GitHub 网页会话与 Prover 实例凭据鉴权。

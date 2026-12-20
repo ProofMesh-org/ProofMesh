@@ -135,7 +135,17 @@ async fn run_contract(
             .unwrap();
         assert!(found.is_some(), "missing relation {relation}");
     }
-    for retired in ["oauth_clients", "oauth_authorization_codes", "oauth_tokens"] {
+    for retired in [
+        "oauth_clients",
+        "oauth_authorization_codes",
+        "oauth_tokens",
+        "invite_codes",
+        "github_requests",
+        "github_policy",
+        "github_legacy_usage",
+        "github_devices",
+        "github_audit",
+    ] {
         let found: Option<String> = sqlx::query_scalar("SELECT to_regclass($1)::text")
             .bind(retired)
             .fetch_one(pool.pool())
@@ -143,6 +153,28 @@ async fn run_contract(
             .unwrap();
         assert!(found.is_none(), "retired table {retired} must be dropped");
     }
+    let pat_columns: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM information_schema.columns \
+          WHERE table_schema = current_schema() AND table_name = 'member_tokens' \
+            AND column_name IN ('label', 'expires_at')",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(pat_columns, 2, "migration 25 PAT columns missing");
+    let retired_columns: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM information_schema.columns \
+          WHERE table_schema = current_schema() \
+            AND ((table_name = 'member_tokens' AND column_name = 'invite_id') \
+              OR (table_name = 'github_members' AND column_name = 'legacy_blocked'))",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        retired_columns, 0,
+        "migration 25 retired identity columns must be dropped"
+    );
     let hardware_columns: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM information_schema.columns \
           WHERE table_schema = current_schema() AND table_name = 'verifier_workers' \

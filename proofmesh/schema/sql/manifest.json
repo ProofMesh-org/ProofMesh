@@ -196,6 +196,12 @@
       "name": "project-work-sources",
       "sql": "migrations/0024-project-work-sources.sql",
       "checksum": "3aa7685fc65b0ba8d9ef423be702240997927903dc0275fa59f404b4ce9192d1"
+    },
+    {
+      "version": 25,
+      "name": "simplify-identity-tables",
+      "sql": "migrations/0025-simplify-identity-tables.sql",
+      "checksum": "6669266dbe167717efb890eba305cb1e267a39be83652f3d153edaf5f2d10918"
     }
   ]
 }

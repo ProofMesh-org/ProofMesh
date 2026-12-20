@@ -262,8 +262,8 @@ async fn postgres_score_ledger_contract() {
     // Floor (保底分) ingestion: the main-site heartbeat counter mirrors into
     // one-point floor events, idempotently and only for newly credited hours.
     sqlx::query(
-        "INSERT INTO github_members(github_id, login, member_id, roles, joined_at, legacy_blocked)
-         VALUES(101, 'alice', 'Alice', '[]', 0, 0)",
+        "INSERT INTO github_members(github_id, login, member_id, roles, joined_at)
+         VALUES(101, 'alice', 'Alice', '[]', 0)",
     )
     .execute(pool.pool())
     .await

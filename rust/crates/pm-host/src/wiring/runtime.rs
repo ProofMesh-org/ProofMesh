@@ -47,16 +47,6 @@ async fn build_with_github(
             verify_startup_schema_migrations(repositories.clone()).await?;
             let system = PgSystemRepository::new(pool.clone(), runtime_info(config));
             let tokens = token_config(config);
-            let legacy = tokens
-                .members
-                .iter()
-                .map(|(token, m)| {
-                    (
-                        pm_service::account::sha256_hex(token),
-                        (m.member_id.clone(), m.roles.clone()),
-                    )
-                })
-                .collect();
             let mut reserved_members = Vec::new();
             let mut static_identities = Vec::new();
             for member in tokens.members.values() {
@@ -244,40 +234,32 @@ async fn build_with_github(
                 operator_settings.clone(),
             ));
 
-            // Device flow (#416 E): real GitHub client when the App
-            // credentials are configured, otherwise the fail-closed 404 stub
-            // (Python: `github` unset → "GitHub login is disabled").
             let mut web: Option<Arc<dyn WebFlow>> = None;
-            let device_flow: Arc<dyn DeviceFlowControlService> = match (
+            if let (Some(client_id), Some(secret)) = (
                 config.github_client_id.as_deref(),
                 config.github_client_secret.as_deref(),
             ) {
-                (Some(client_id), Some(secret)) if config.github_login => {
-                    let client = GitHubDeviceHttpClient::new(client_id)
-                        .map_err(|_| "cannot initialize the GitHub device-flow client")?;
-                    let client = Arc::new(client);
+                if config.github_login {
                     if let Some(origin) = config.github_origin.as_deref() {
+                        let api: Arc<dyn GitHubWebApi> = match github {
+                            Some(custom) => custom,
+                            None => Arc::new(
+                                GitHubOAuthClient::new(client_id)
+                                    .map_err(|_| "cannot initialize the GitHub OAuth client")?,
+                            ),
+                        };
                         let service = GitHubWebService::new(
                             repositories.clone(),
-                            github.unwrap_or_else(|| client.clone()),
+                            api,
                             client_id,
                             secret,
                             origin,
                         )?
-                        .with_open_registration(config.open_registration, reserved_members.clone());
+                        .with_reserved_members(reserved_members);
                         web = Some(Arc::new(service));
                     }
-                    Arc::new(HostDeviceFlowService::new(
-                        GitHubDeviceFlowService::new(repositories.clone(), client)
-                            .with_account_config(legacy, config.worker_stale_window.as_secs_f64()),
-                    ))
                 }
-                _ => Arc::new(DisabledDeviceFlowService),
-            };
-            // The Rust Host always wires the certificate queue next to the
-            // verifier module, so kproof submissions keep their source once a
-            // ready certificate exists (the Python knob for the same fact was
-            // `verifier.certificates` being present).
+            }
             let gateway: Arc<dyn GoldbachGatewaySurface> = Arc::new(GoldbachGatewayService::new(
                 repositories.clone(),
                 repositories.clone(),
@@ -286,14 +268,14 @@ async fn build_with_github(
             let account = Arc::new(RegistryAccountService::new(
                 repositories.clone(),
                 config.max_active_leases_per_member.unwrap_or(4),
-                reserved_members,
+                config.worker_stale_window.as_secs_f64(),
                 static_identities,
                 registry,
                 AdminOverviewDeps {
                     summary: AdminOverviewSummary::from_config(config),
                     runtime_settings: pm_service::RuntimeSettingsService::new(repositories.clone()),
                     operator_settings: operator_settings.clone(),
-                    device_flow: device_flow.clone(),
+                    github: GitHubAccountService::new(repositories.clone()),
                     gateway: gateway.clone(),
                 },
             ));
@@ -320,7 +302,6 @@ async fn build_with_github(
                 web,
                 read,
                 account,
-                device_flow,
                 metrics: Some(metrics),
                 verifier: Some(verifier),
                 mcp: Some(mcp),
@@ -334,7 +315,6 @@ async fn build_with_github(
             web: None,
             read: Arc::new(UnwiredReadService),
             account: Arc::new(UnwiredAccountControlService),
-            device_flow: Arc::new(UnwiredDeviceFlowService),
             metrics: None,
             verifier: None,
             mcp: None,
@@ -365,7 +345,6 @@ async fn build_with_github(
         .with_github_web(wired.web)
         .with_traffic(config.traffic)
         .with_account_service(wired.account)
-        .with_device_flow_service(wired.device_flow)
         .with_trust_proxy_hops(config.trust_proxy_hops)
         .with_metrics_service(wired.metrics)
         .with_verifier_service(wired.verifier)
@@ -396,6 +375,21 @@ pub async fn build_host_router(config: &HostConfig) -> Result<Router, String> {
         config,
         #[cfg(unix)]
         None,
+    )
+    .await
+    .map(|runtime| runtime.router)
+}
+
+#[cfg(test)]
+pub async fn build_host_router_with_github(
+    config: &HostConfig,
+    github: Arc<dyn GitHubWebApi>,
+) -> Result<Router, String> {
+    build_with_github(
+        config,
+        #[cfg(unix)]
+        None,
+        Some(github),
     )
     .await
     .map(|runtime| runtime.router)

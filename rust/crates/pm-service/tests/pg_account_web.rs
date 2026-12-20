@@ -5,8 +5,9 @@ use async_trait::async_trait;
 use pm_data::{PgPoolConfig, PgPoolHandle, PgRepositories};
 use pm_domain::DomainError;
 use pm_service::account::base64url_no_pad;
-use pm_service::account::device::{GitHubApiError, GitHubProfile};
-use pm_service::account::web::{GitHubWebApi, GitHubWebService, WebFlow};
+use pm_service::account::web::{
+    GitHubApiError, GitHubProfile, GitHubWebApi, GitHubWebService, WebFlow,
+};
 use pm_service::auth::{AuthService, Credentials, StaticTokenConfig};
 use reqwest::Url;
 use sha2::{Digest, Sha256};
@@ -81,21 +82,18 @@ async fn seed_member(
     member_id: &str,
     roles: &[&str],
     joined_at: f64,
-    legacy_blocked: bool,
 ) {
     let encoded = serde_json::to_string(roles).unwrap();
-    let blocked = i32::from(legacy_blocked);
     sqlx::query(
         "INSERT INTO github_members \
-         (github_id, login, member_id, roles, joined_at, legacy_blocked) \
-         VALUES ($1, $2, $3, $4, $5, $6)",
+         (github_id, login, member_id, roles, joined_at) \
+         VALUES ($1, $2, $3, $4, $5)",
     )
     .bind(github_id)
     .bind(login)
     .bind(member_id)
     .bind(encoded)
     .bind(joined_at)
-    .bind(blocked)
     .execute(pool.pool())
     .await
     .unwrap();
@@ -114,13 +112,6 @@ async fn fetch_member(pool: &PgPoolHandle, github_id: i64) -> Option<(String, Ve
 async fn member_count(pool: &PgPoolHandle) -> i64 {
     sqlx::query_scalar("SELECT COUNT(*) FROM github_members")
         .fetch_one(pool.pool())
-        .await
-        .unwrap()
-}
-
-async fn audit_actions(pool: &PgPoolHandle) -> Vec<String> {
-    sqlx::query_scalar("SELECT action FROM github_audit ORDER BY id")
-        .fetch_all(pool.pool())
         .await
         .unwrap()
 }
@@ -173,7 +164,6 @@ fn flow_for(
     repo: PgRepositories,
     id: i64,
     login: &str,
-    open: bool,
     reserved: Vec<String>,
 ) -> GitHubWebService<PgRepositories> {
     GitHubWebService::new(
@@ -187,7 +177,7 @@ fn flow_for(
         "https://host.test",
     )
     .unwrap()
-    .with_open_registration(open, reserved)
+    .with_reserved_members(reserved)
 }
 
 async fn complete_login(flow: &GitHubWebService<PgRepositories>, now: f64) -> String {
@@ -295,20 +285,23 @@ async fn pkce_expiry_and_current_membership() {
     assert_eq!(path, next);
     assert_eq!(
         flow.session(&token, 702.).await.unwrap(),
-        Some(("octo".into(), false))
+        Some(("octo".into(), true))
     );
     assert_eq!(flow.session(&token, 701. + 28800.).await.unwrap(), None);
-    seed_member(&pool, 42, "octo", "octo", &[], 0.0, false).await;
+    sqlx::query("UPDATE github_members SET roles = '[]' WHERE github_id = 42")
+        .execute(pool.pool())
+        .await
+        .unwrap();
     assert_eq!(flow.session(&token, 703.).await.unwrap(), None);
     cleanup.finish().await;
 }
 
 #[tokio::test]
-async fn open_registration_auto_binds_new_user_and_authenticates() {
+async fn first_login_auto_provisions_new_user_and_authenticates() {
     let Some((pool, repo, cleanup)) = fixture().await else {
         return;
     };
-    let flow = flow_for(repo.clone(), 101, "new-user", true, vec![]);
+    let flow = flow_for(repo.clone(), 101, "new-user", vec![]);
     let token = complete_login(&flow, 1000.).await;
 
     assert_eq!(
@@ -321,7 +314,6 @@ async fn open_registration_auto_binds_new_user_and_authenticates() {
         roles,
         vec!["draft_verifier".to_string(), "prover".to_string()]
     );
-    assert_eq!(audit_actions(&pool).await, vec!["bind".to_string()]);
 
     let ctx = web_auth(repo)
         .resolve_identity(Credentials::Bearer(&token), 1002.)
@@ -338,91 +330,76 @@ async fn open_registration_auto_binds_new_user_and_authenticates() {
 }
 
 #[tokio::test]
-async fn closed_registration_keeps_new_user_unbound() {
-    let Some((pool, repo, cleanup)) = fixture().await else {
-        return;
-    };
-    let flow = flow_for(repo.clone(), 102, "closed-user", false, vec![]);
-    let token = complete_login(&flow, 1000.).await;
-
-    assert_eq!(
-        flow.session(&token, 1002.).await.unwrap(),
-        Some(("closed-user".into(), false))
-    );
-    assert!(fetch_member(&pool, 102).await.is_none());
-    assert!(matches!(
-        web_auth(repo)
-            .resolve_identity(Credentials::Bearer(&token), 1002.)
-            .await,
-        Err(DomainError::Unauthorized(_))
-    ));
-    cleanup.finish().await;
-}
-
-#[tokio::test]
-async fn open_registration_fail_soft_on_invalid_or_overlong_login() {
+async fn invalid_or_overlong_login_falls_back_to_gh_id() {
     let Some((pool, repo, cleanup)) = fixture().await else {
         return;
     };
     let overlong = "a".repeat(33);
-    let cred_like = "pmi_0123456789abcdefghijklmnop";
+    let cred_like = "pmt_0123456789abcdefghijklmnop";
     for (idx, login) in [overlong.as_str(), "-bad-start", cred_like]
         .into_iter()
         .enumerate()
     {
-        let flow = flow_for(repo.clone(), 200 + idx as i64, login, true, vec![]);
+        let github_id = 200 + idx as i64;
+        let flow = flow_for(repo.clone(), github_id, login, vec![]);
         let token = complete_login(&flow, 1000.).await;
         assert_eq!(
             flow.session(&token, 1002.).await.unwrap(),
-            Some((login.into(), false))
+            Some((login.into(), true))
         );
-        assert_eq!(member_count(&pool).await, 0);
+        let (member_id, roles) = fetch_member(&pool, github_id).await.unwrap();
+        assert_eq!(member_id, format!("gh-{github_id}"));
+        assert_eq!(
+            roles,
+            vec!["draft_verifier".to_string(), "prover".to_string()]
+        );
     }
+    assert_eq!(member_count(&pool).await, 3);
     cleanup.finish().await;
 }
 
 #[tokio::test]
-async fn open_registration_fail_soft_on_reserved_and_colliding_member_id() {
+async fn reserved_and_colliding_login_falls_back_to_gh_id() {
     let Some((pool, repo, cleanup)) = fixture().await else {
         return;
     };
-    seed_member(&pool, 10, "octo-orig", "Octo", &["planner"], 100., false).await;
+    seed_member(&pool, 10, "octo-orig", "Octo", &["planner"], 100.).await;
 
-    let reserved_flow = flow_for(repo.clone(), 20, "alice", true, vec!["Alice".into()]);
+    let reserved_flow = flow_for(repo.clone(), 20, "alice", vec!["Alice".into()]);
     let reserved_token = complete_login(&reserved_flow, 1000.).await;
     assert_eq!(
         reserved_flow.session(&reserved_token, 1002.).await.unwrap(),
-        Some(("alice".into(), false))
+        Some(("alice".into(), true))
     );
+    assert_eq!(fetch_member(&pool, 20).await.unwrap().0, "gh-20");
 
-    let collide_flow = flow_for(repo, 21, "octo", true, vec![]);
+    let collide_flow = flow_for(repo, 21, "octo", vec![]);
     let collide_token = complete_login(&collide_flow, 1010.).await;
     assert_eq!(
         collide_flow.session(&collide_token, 1012.).await.unwrap(),
-        Some(("octo".into(), false))
+        Some(("octo".into(), true))
     );
+    assert_eq!(fetch_member(&pool, 21).await.unwrap().0, "gh-21");
 
-    assert_eq!(member_count(&pool).await, 1);
+    assert_eq!(member_count(&pool).await, 3);
     let (member_id, roles) = fetch_member(&pool, 10).await.unwrap();
     assert_eq!(member_id, "Octo");
     assert_eq!(roles, vec!["planner".to_string()]);
-    assert!(audit_actions(&pool).await.is_empty());
     cleanup.finish().await;
 }
 
 #[tokio::test]
-async fn open_registration_never_reenables_removed_member() {
+async fn first_login_never_reenables_removed_member() {
     let Some((pool, repo, cleanup)) = fixture().await else {
         return;
     };
-    seed_member(&pool, 30, "ex-member", "ex-member", &[], 100., true).await;
+    seed_member(&pool, 30, "ex-member", "ex-member", &[], 100.).await;
 
-    let flow = flow_for(repo.clone(), 30, "ex-member", true, vec![]);
+    let flow = flow_for(repo.clone(), 30, "ex-member", vec![]);
     let token = complete_login(&flow, 1000.).await;
     assert_eq!(flow.session(&token, 1002.).await.unwrap(), None);
     let (_, roles) = fetch_member(&pool, 30).await.unwrap();
     assert!(roles.is_empty());
-    assert!(audit_actions(&pool).await.is_empty());
     assert!(matches!(
         web_auth(repo)
             .resolve_identity(Credentials::Bearer(&token), 1002.)
@@ -433,37 +410,7 @@ async fn open_registration_never_reenables_removed_member() {
 }
 
 #[tokio::test]
-async fn open_registration_fail_soft_on_pending_legacy_request() {
-    let Some((pool, repo, cleanup)) = fixture().await else {
-        return;
-    };
-    sqlx::query(
-        "INSERT INTO github_requests \
-         (github_id, login, member_id, credential_hash, requested_at, request_id, roles) \
-         VALUES (40, 'legacy-user', 'LegacyMember', 'legacy-h', 100.0, 'req-40', '[\"prover\"]')",
-    )
-    .execute(pool.pool())
-    .await
-    .unwrap();
-
-    let flow = flow_for(repo, 40, "legacy-user", true, vec![]);
-    let token = complete_login(&flow, 1000.).await;
-    assert_eq!(
-        flow.session(&token, 1002.).await.unwrap(),
-        Some(("legacy-user".into(), false))
-    );
-    assert!(fetch_member(&pool, 40).await.is_none());
-    let pending: Option<String> =
-        sqlx::query_scalar("SELECT member_id FROM github_requests WHERE github_id = 40")
-            .fetch_optional(pool.pool())
-            .await
-            .unwrap();
-    assert_eq!(pending.as_deref(), Some("LegacyMember"));
-    cleanup.finish().await;
-}
-
-#[tokio::test]
-async fn open_registration_preserves_already_bound_and_demoted_members() {
+async fn first_login_preserves_already_bound_and_demoted_members() {
     let Some((pool, repo, cleanup)) = fixture().await else {
         return;
     };
@@ -474,19 +421,18 @@ async fn open_registration_preserves_already_bound_and_demoted_members() {
         "Ada",
         &["prover", "trusted_verifier"],
         100.,
-        false,
     )
     .await;
-    seed_member(&pool, 51, "demoted", "demoted", &["prover"], 100., false).await;
+    seed_member(&pool, 51, "demoted", "demoted", &["prover"], 100.).await;
 
-    let ada_flow = flow_for(repo.clone(), 50, "ada", true, vec![]);
+    let ada_flow = flow_for(repo.clone(), 50, "ada", vec![]);
     let ada_token = complete_login(&ada_flow, 1000.).await;
     assert_eq!(
         ada_flow.session(&ada_token, 1002.).await.unwrap(),
         Some(("ada".into(), true))
     );
 
-    let demoted_flow = flow_for(repo, 51, "demoted", true, vec![]);
+    let demoted_flow = flow_for(repo, 51, "demoted", vec![]);
     let demoted_token = complete_login(&demoted_flow, 1010.).await;
     assert_eq!(
         demoted_flow.session(&demoted_token, 1012.).await.unwrap(),
@@ -501,6 +447,5 @@ async fn open_registration_preserves_already_bound_and_demoted_members() {
     );
     let (_, demoted_roles) = fetch_member(&pool, 51).await.unwrap();
     assert_eq!(demoted_roles, vec!["prover".to_string()]);
-    assert!(audit_actions(&pool).await.is_empty());
     cleanup.finish().await;
 }

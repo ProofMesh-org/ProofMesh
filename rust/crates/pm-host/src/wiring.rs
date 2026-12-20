@@ -20,25 +20,22 @@ use pm_data::{
 use pm_domain::{
     AdminMemberTokenRecord, AdminSetting, ClaimBuildInput, ClaimCertificateInput, ClaimJobInput,
     ClaimedCertificateJob, ClaimedModuleBuildJob, ClaimedVerificationJob, ClassifiedOutcome,
-    CompleteCertificateJobRequest, CompleteJobInput, CompleteModuleBuildJobRequest,
-    CreateInviteInput, CreateTaskInput, CreatedInvite, DeviceActivateSpec, DevicePollOutcome,
-    DeviceStartOutcome, DomainError, ForceReleaseNodeResult, GitHubAccountRead, GoldbachCatalogue,
-    HealthPolicyConfig, HeartbeatCertificateInput, InviteRecord, IssuedDevice, MaintenanceState,
-    MigrationCheckReport, MigrationDefinition, PlannerActor, ProverAttachResult,
+    CompleteCertificateJobRequest, CompleteJobInput, CompleteModuleBuildJobRequest, CreatePatInput,
+    CreateTaskInput, CreatedPat, DomainError, ForceReleaseNodeResult, GitHubAccountRead,
+    GoldbachCatalogue, HealthPolicyConfig, HeartbeatCertificateInput, MaintenanceState,
+    MemberPatRecord, MigrationCheckReport, MigrationDefinition, PlannerActor, ProverAttachResult,
     ProverConfigureCommand, ProverInstancesSnapshot, ProverPulseResult, PublishNoticeInput,
-    RedeemInviteInput, RedeemedToken, RuntimeInfo, SetNodeGuidanceResult, SetNodeRoutingInput,
-    SetNodeRoutingResult, SetWorkerCooldownInput, SiteNoticeRecord, TaskPolicyMetadata, TaskQuery,
-    UpdateTaskPolicyInput, WorkerCaller, WorkerHealthEventRecord, WorkerHeartbeatInput,
-    WorkerHeartbeatResponse,
+    RuntimeInfo, SetNodeGuidanceResult, SetNodeRoutingInput, SetNodeRoutingResult,
+    SetWorkerCooldownInput, SiteNoticeRecord, TaskPolicyMetadata, TaskQuery, UpdateTaskPolicyInput,
+    WorkerCaller, WorkerHealthEventRecord, WorkerHeartbeatInput, WorkerHeartbeatResponse,
 };
 use pm_router::{
-    build_router, now_seconds, AccountControlService, AppState, DeviceFlowControlService,
-    LiveResponse, McpControlService, MetricsService, PlannerControlService, ReadService,
-    RouterTelemetry, RuntimeFlags, SettingsControlService, UnwiredAccountControlService,
-    UnwiredDeviceFlowService, VerifierControlService,
+    build_router, now_seconds, AccountControlService, AppState, LiveResponse, McpControlService,
+    MetricsService, PlannerControlService, ReadService, RouterTelemetry, RuntimeFlags,
+    SettingsControlService, UnwiredAccountControlService, VerifierControlService,
 };
 use pm_service::account::sha256_hex;
-use pm_service::account::web::{GitHubWebApi, GitHubWebService, WebFlow};
+use pm_service::account::web::{GitHubOAuthClient, GitHubWebApi, GitHubWebService, WebFlow};
 use pm_service::auth::{sha256_bearer, AuthContext, AuthService, Credentials, ReadRoute};
 use pm_service::goldbach::{GoldbachGatewayService, GoldbachGatewaySurface};
 use pm_service::live::tiers::TierConfig;
@@ -46,9 +43,9 @@ use pm_service::live::LiveSnapshot;
 use pm_service::mcp::{signatures::SignatureIndex, toolkit::ToolkitCatalog};
 use pm_service::mcp::{McpConfig, McpOutcome, McpSession, RepositoryPlannerTools};
 use pm_service::{
-    AdminControlService, AdminSettingsService, GitHubDeviceFlowService, GitHubDeviceHttpClient,
-    InviteTokenService, McpService, PlannerWriteService, ProverInstanceService,
-    SchemaMigrationService, ServiceRegistry, VerifierService,
+    AdminControlService, AdminSettingsService, GitHubAccountService, McpService, PatTokenService,
+    PlannerWriteService, ProverInstanceService, SchemaMigrationService, ServiceRegistry,
+    VerifierService,
 };
 use serde_json::Value;
 use tokio::sync::{broadcast, watch};
@@ -350,12 +347,13 @@ pub(crate) fn pool_config(config: &HostConfig, dsn: &str) -> PgPoolConfig {
     pool
 }
 
-/// Adapter wiring Phase 4 account/Prover/invite/admin services into `pm-router`.
+/// Adapter wiring account/Prover/PAT/GitHub/admin services into `pm-router`.
 pub struct RegistryAccountService<R, S> {
     provers: ProverInstanceService<R>,
-    invites: InviteTokenService<R>,
+    pats: PatTokenService<R>,
+    github: GitHubAccountService<R>,
     admin: AdminControlService<R>,
-    reserved_members: Vec<String>,
+    worker_stale_secs: f64,
     static_identities: Vec<(String, Vec<String>, String)>,
     registry: Arc<ServiceRegistry<R, S>>,
     overview: AdminOverviewDeps<R>,
@@ -365,16 +363,17 @@ impl<R: Clone + AccountAdminRepository, S> RegistryAccountService<R, S> {
     pub(crate) fn new(
         repo: R,
         lease_limit: i64,
-        reserved_members: Vec<String>,
+        worker_stale_secs: f64,
         static_identities: Vec<(String, Vec<String>, String)>,
         registry: Arc<ServiceRegistry<R, S>>,
         overview: AdminOverviewDeps<R>,
     ) -> Self {
         Self {
             provers: ProverInstanceService::new(repo.clone(), lease_limit),
-            invites: InviteTokenService::new(repo.clone()),
+            pats: PatTokenService::new(repo.clone()),
+            github: GitHubAccountService::new(repo.clone()),
             admin: AdminControlService::new(repo),
-            reserved_members,
+            worker_stale_secs,
             static_identities,
             registry,
             overview,
@@ -449,28 +448,6 @@ where
         + 'static,
     S: pm_data::SystemRepository + Send + Sync + 'static,
 {
-    async fn join_github(
-        &self,
-        secret: &str,
-        input: pm_domain::GitHubJoinInput,
-        open: bool,
-        now: f64,
-    ) -> Result<pm_domain::GitHubMembership, DomainError> {
-        self.invites
-            .join_github(secret, input, open, &self.reserved_members, now)
-            .await
-    }
-
-    async fn redeem_invite(
-        &self,
-        input: RedeemInviteInput,
-        now: f64,
-    ) -> Result<RedeemedToken, DomainError> {
-        self.invites
-            .redeem_invite(input, &self.reserved_members, now)
-            .await
-    }
-
     async fn prover_snapshot(
         &self,
         auth: &AuthContext,
@@ -505,12 +482,7 @@ where
             ));
         }
         let issuer_hash = sha256_hex(issuer_token);
-        let issuer = if issuer_token.starts_with(pm_domain::GITHUB_DEVICE_TOKEN_PREFIX) {
-            pm_domain::ProverIssuer::Device(&issuer_hash)
-        } else {
-            pm_domain::ProverIssuer::Other(&issuer_hash)
-        };
-        self.provers.attach(member, issuer, slot, now).await
+        self.provers.attach(member, &issuer_hash, slot, now).await
     }
 
     async fn prover_revoke(
@@ -556,33 +528,54 @@ where
         attach_prover_broadcasts(result, feed).await
     }
 
-    async fn list_invites(
+    async fn list_own_pats(
         &self,
         auth: &AuthContext,
         now: f64,
-    ) -> Result<Vec<InviteRecord>, DomainError> {
-        require_admin_role(auth)?;
-        self.invites.list_invites(now).await
+    ) -> Result<Vec<MemberPatRecord>, DomainError> {
+        let member = require_member_id(auth)?;
+        self.pats.list_own_pats(member, now).await
     }
 
-    async fn create_invite(
+    async fn create_pat(
         &self,
         auth: &AuthContext,
-        input: CreateInviteInput,
+        input: CreatePatInput,
         now: f64,
-    ) -> Result<CreatedInvite, DomainError> {
-        require_admin_role(auth)?;
-        self.invites.create_invite(input, now).await
+    ) -> Result<CreatedPat, DomainError> {
+        let member = require_member_id(auth)?;
+        self.pats.create_pat(member, &auth.roles, input, now).await
     }
 
-    async fn revoke_invite(
+    async fn revoke_own_pat(
         &self,
         auth: &AuthContext,
-        invite_id: &str,
+        token_id: &str,
         now: f64,
-    ) -> Result<InviteRecord, DomainError> {
+    ) -> Result<MemberPatRecord, DomainError> {
+        let member = require_member_id(auth)?;
+        self.pats.revoke_own_pat(member, token_id, now).await
+    }
+
+    async fn github_account(
+        &self,
+        bearer: &str,
+        body: Value,
+        now: f64,
+    ) -> Result<GitHubAccountRead, DomainError> {
+        self.github
+            .account_read(bearer, body, self.worker_stale_secs, now)
+            .await
+    }
+
+    async fn manage_github(
+        &self,
+        auth: &AuthContext,
+        body: Value,
+        now: f64,
+    ) -> Result<Value, DomainError> {
         require_admin_role(auth)?;
-        self.invites.revoke_invite(invite_id, now).await
+        self.github.manage_github(body, now).await
     }
 
     async fn list_member_tokens(
@@ -591,7 +584,7 @@ where
         now: f64,
     ) -> Result<Vec<AdminMemberTokenRecord>, DomainError> {
         require_admin_role(auth)?;
-        self.invites
+        self.pats
             .list_member_tokens(&self.static_identities, now)
             .await
     }
@@ -603,7 +596,7 @@ where
         now: f64,
     ) -> Result<AdminMemberTokenRecord, DomainError> {
         require_admin_role(auth)?;
-        self.invites.revoke_member_token(token_id, now).await
+        self.pats.revoke_member_token(token_id, now).await
     }
 
     async fn set_member_token_trusted(
@@ -614,20 +607,9 @@ where
         now: f64,
     ) -> Result<AdminMemberTokenRecord, DomainError> {
         require_admin_role(auth)?;
-        self.invites
+        self.pats
             .set_member_token_trusted(token_id, trusted, now)
             .await
-    }
-
-    async fn promote_github_verifier(
-        &self,
-        auth: &AuthContext,
-        input: &pm_domain::PromoteGitHubVerifier,
-        now: f64,
-    ) -> Result<u64, DomainError> {
-        require_admin_role(auth)?;
-        let actor = auth.member_id.as_deref().unwrap_or("host");
-        self.admin.promote_github_verifier(actor, input, now).await
     }
 
     async fn publish_notice(
@@ -738,117 +720,11 @@ pub async fn verify_startup_schema_migrations<R: SchemaMigrationRepository>(
     Ok(report)
 }
 
-/// Device-flow boundary (#416 E) over the `pm-service` orchestration. The
-/// wrapper exists because the trait lives in `pm-router` while the service
-/// type lives in `pm-service` (orphan rule).
-pub struct HostDeviceFlowService<R> {
-    inner: GitHubDeviceFlowService<R>,
-}
-
-impl<R> HostDeviceFlowService<R> {
-    pub fn new(inner: GitHubDeviceFlowService<R>) -> Self {
-        Self { inner }
-    }
-}
-
-#[async_trait]
-impl<R> DeviceFlowControlService for HostDeviceFlowService<R>
-where
-    R: Clone + AccountAdminRepository + AuthRepository + Send + Sync,
-{
-    async fn device_start(&self) -> Result<DeviceStartOutcome, DomainError> {
-        self.inner.device_start().await
-    }
-    async fn device_poll(
-        &self,
-        device_code: &str,
-        now: f64,
-    ) -> Result<DevicePollOutcome, DomainError> {
-        self.inner.device_poll(device_code, now).await
-    }
-    async fn device_activate(
-        &self,
-        bearer: &str,
-        devices: Vec<DeviceActivateSpec>,
-        now: f64,
-    ) -> Result<BTreeMap<String, IssuedDevice>, DomainError> {
-        self.inner.activate_devices(bearer, &devices, now).await
-    }
-    async fn manage_github(
-        &self,
-        actor: &str,
-        bearer: &str,
-        body: Value,
-        now: f64,
-    ) -> Result<Value, DomainError> {
-        self.inner.manage(actor, bearer, body, now).await
-    }
-    async fn github_account(
-        &self,
-        bearer: &str,
-        body: Value,
-        now: f64,
-    ) -> Result<GitHubAccountRead, DomainError> {
-        self.inner.account(bearer, body, now).await
-    }
-}
-
-/// The `github-device` route group is enabled but no GitHub App credentials
-/// are configured: mirrors the Python Host's 404
-/// `{"error": "GitHub login is disabled"}` for every `/auth/github/*` route.
-pub struct DisabledDeviceFlowService;
-
-macro_rules! device_flow_disabled {
-    () => {
-        Err(DomainError::NotFound("GitHub login is disabled".into()))
-    };
-}
-
-#[async_trait]
-impl DeviceFlowControlService for DisabledDeviceFlowService {
-    async fn manage_github(
-        &self,
-        _: &str,
-        _: &str,
-        _: Value,
-        _: f64,
-    ) -> Result<Value, DomainError> {
-        device_flow_disabled!()
-    }
-    async fn device_start(&self) -> Result<DeviceStartOutcome, DomainError> {
-        device_flow_disabled!()
-    }
-    async fn device_poll(
-        &self,
-        _device_code: &str,
-        _now: f64,
-    ) -> Result<DevicePollOutcome, DomainError> {
-        device_flow_disabled!()
-    }
-    async fn device_activate(
-        &self,
-        _bearer: &str,
-        _devices: Vec<DeviceActivateSpec>,
-        _now: f64,
-    ) -> Result<BTreeMap<String, IssuedDevice>, DomainError> {
-        device_flow_disabled!()
-    }
-    async fn github_account(
-        &self,
-        _bearer: &str,
-        _body: Value,
-        _now: f64,
-    ) -> Result<GitHubAccountRead, DomainError> {
-        device_flow_disabled!()
-    }
-}
-
 struct WiredServices {
     projects: Option<Arc<dyn pm_service::projects::ProjectApi>>,
     web: Option<Arc<dyn WebFlow>>,
     read: Arc<dyn ReadService>,
     account: Arc<dyn AccountControlService>,
-    device_flow: Arc<dyn DeviceFlowControlService>,
     metrics: Option<Arc<dyn MetricsService>>,
     verifier: Option<Arc<dyn VerifierControlService>>,
     mcp: Option<Arc<dyn McpControlService>>,
@@ -874,6 +750,6 @@ pub(crate) fn load_mcp_config(config: &HostConfig) -> Result<McpConfig, String> 
 }
 
 mod runtime;
-#[cfg(test)]
-pub use runtime::build_host_router;
 pub use runtime::build_host_runtime;
+#[cfg(test)]
+pub use runtime::{build_host_router, build_host_router_with_github};

@@ -3,8 +3,11 @@ use async_trait::async_trait;
 
 #[async_trait]
 pub trait AuthRepository: Send + Sync {
-    async fn member_token(&self, token_hash: &str) -> Result<Option<MemberTokenRecord>, DataError>;
-    async fn github_policy(&self) -> Result<GitHubPolicyRecord, DataError>;
+    async fn member_token(
+        &self,
+        token_hash: &str,
+        now: f64,
+    ) -> Result<Option<MemberTokenRecord>, DataError>;
     async fn github_member(&self, member_id: &str)
         -> Result<Option<GitHubMemberRecord>, DataError>;
     async fn github_session(
@@ -12,10 +15,6 @@ pub trait AuthRepository: Send + Sync {
         session_hash: &str,
         now: f64,
     ) -> Result<Option<GitHubSessionRecord>, DataError>;
-    async fn github_device(
-        &self,
-        token_hash: &str,
-    ) -> Result<Option<GitHubDeviceRecord>, DataError>;
     async fn prover_instance(
         &self,
         session_hash: &str,
@@ -24,27 +23,17 @@ pub trait AuthRepository: Send + Sync {
 
 #[async_trait]
 impl AuthRepository for PgRepositories {
-    async fn member_token(&self, token_hash: &str) -> Result<Option<MemberTokenRecord>, DataError> {
+    async fn member_token(
+        &self,
+        token_hash: &str,
+        now: f64,
+    ) -> Result<Option<MemberTokenRecord>, DataError> {
         let mut tx = self.pool.begin_read_only().await?;
-        let value = optional(&mut tx, sqlx::query(MEMBER_TOKEN).bind(token_hash)).await?;
-        tx.commit().await?;
-        Ok(value)
-    }
-    async fn github_policy(&self) -> Result<GitHubPolicyRecord, DataError> {
-        let mut tx = self.pool.begin_read_only().await?;
-        let value = {
-            use sqlx::Row;
-            let row = sqlx::query("SELECT legacy_deadline FROM github_policy WHERE singleton=1")
-                .fetch_optional(&mut *tx)
-                .await?;
-            GitHubPolicyRecord {
-                enforced: row.is_some(),
-                legacy_deadline: row
-                    .map(|r| r.try_get("legacy_deadline"))
-                    .transpose()?
-                    .flatten(),
-            }
-        };
+        let value = optional(
+            &mut tx,
+            sqlx::query(MEMBER_TOKEN).bind(token_hash).bind(now),
+        )
+        .await?;
         tx.commit().await?;
         Ok(value)
     }
@@ -71,15 +60,6 @@ impl AuthRepository for PgRepositories {
         tx.commit().await?;
         Ok(value)
     }
-    async fn github_device(
-        &self,
-        token_hash: &str,
-    ) -> Result<Option<GitHubDeviceRecord>, DataError> {
-        let mut tx = self.pool.begin_read_only().await?;
-        let value = optional(&mut tx, sqlx::query(GITHUB_DEVICE).bind(token_hash)).await?;
-        tx.commit().await?;
-        Ok(value)
-    }
     async fn prover_instance(
         &self,
         session_hash: &str,
@@ -92,28 +72,25 @@ impl AuthRepository for PgRepositories {
 }
 
 const MEMBER_TOKEN: &str = "
-SELECT token_id, member_id, role, roles, created_at, last_used_at
-FROM member_tokens
-WHERE token_hash = $1 AND revoked_at IS NULL";
+SELECT t.token_id, t.member_id, t.role, t.roles, t.label, t.created_at, t.expires_at, t.last_used_at
+FROM member_tokens t
+LEFT JOIN github_members m ON LOWER(m.member_id) = LOWER(t.member_id)
+WHERE t.token_hash = $1
+  AND t.revoked_at IS NULL
+  AND (t.expires_at IS NULL OR t.expires_at > $2)
+  AND (m.github_id IS NULL OR m.roles <> '[]')";
 
 const GITHUB_MEMBER: &str = "
-SELECT github_id, login, member_id, roles, joined_at, legacy_blocked
+SELECT github_id, login, member_id, roles, joined_at
 FROM github_members
 WHERE lower(member_id) = lower($1)";
 
 const GITHUB_SESSION: &str = "
 SELECT s.github_id, s.login, s.expires_at, m.member_id, m.login AS member_login, m.roles,
-    m.joined_at, m.legacy_blocked
+    m.joined_at
 FROM github_sessions s
 LEFT JOIN github_members m USING(github_id)
 WHERE s.session_hash = $1 AND s.expires_at > $2";
-
-const GITHUB_DEVICE: &str = "
-SELECT d.id, d.github_id, d.name, d.role, m.member_id, m.login AS member_login, m.roles,
-    m.joined_at, m.legacy_blocked
-FROM github_devices d
-LEFT JOIN github_members m USING(github_id)
-WHERE d.token_hash = $1";
 
 const PROVER_INSTANCE: &str = "
 SELECT member_id, slot, agent_id, enabled, issuer_hash, last_seen_at

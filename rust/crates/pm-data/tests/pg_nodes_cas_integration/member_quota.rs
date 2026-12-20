@@ -33,12 +33,10 @@ pub(super) async fn check_member_fence(pool: &PgPoolHandle, repo: &PgRepositorie
     };
     assert!(matches!(loser,DataError::Conflict(msg) if msg.contains("LEASE_LIMIT_REACHED")));
     repo.manage_github(
-        "admin",
         GitHubManagement::Membership {
             uid: 724,
             roles: None,
         },
-        &LegacyMembers::default(),
         now + 1.,
     )
     .await

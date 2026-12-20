@@ -1,18 +1,42 @@
-//! Browser GitHub OAuth. Only the short-lived exchange needs GitHub credentials.
-use super::{
-    device::{GitHubApiError, GitHubDeviceApi, GitHubDeviceHttpClient, GitHubProfile},
-    sha256_hex, GitHubAccountService,
-};
+//! Browser GitHub OAuth. Only the short-lived code exchange needs GitHub credentials.
+use super::{sha256_hex, GitHubAccountService};
 use async_trait::async_trait;
 use pm_data::{AccountAdminRepository, AuthRepository, DataError};
-use pm_domain::{contains_proofmesh_secret, validate_member_id, DomainError, GitHubJoinParams};
+use pm_domain::DomainError;
 use reqwest::Url;
+use serde_json::Value;
+use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
+
+/// A validated `api.github.com/user` profile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitHubProfile {
+    pub id: i64,
+    pub login: String,
+}
+
+/// Outbound failure taxonomy for GitHub Web OAuth exchange.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GitHubApiError {
+    Unavailable,
+    InvalidProfile,
+}
+
+impl fmt::Display for GitHubApiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let message = match self {
+            Self::Unavailable => "GitHub login unavailable",
+            Self::InvalidProfile => "invalid GitHub profile",
+        };
+        f.write_str(message)
+    }
+}
+
+impl std::error::Error for GitHubApiError {}
 
 pub(super) fn validate_next(next: &str) -> Result<(), DomainError> {
     let path = next.split(['?', '#']).next().unwrap_or_default();
-    // Keep nested OAuth query escapes intact. Disallow encoded separators,
-    // dot segments and ambiguous authorities in the path itself.
     if next.len() > 8192
         || !next.bytes().all(|b| b.is_ascii_graphic() && b != b'\\')
         || !path.starts_with('/')
@@ -36,8 +60,74 @@ pub trait GitHubWebApi: Send + Sync {
     ) -> Result<GitHubProfile, GitHubApiError>;
 }
 
+/// Minimal production GitHub Web OAuth client (code exchange + `/user` profile).
+pub struct GitHubOAuthClient {
+    http: reqwest::Client,
+    client_id: String,
+}
+
+impl GitHubOAuthClient {
+    pub fn new(client_id: impl Into<String>) -> Result<Self, GitHubApiError> {
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(10))
+            .build()
+            .map_err(|_| GitHubApiError::Unavailable)?;
+        Ok(Self {
+            http,
+            client_id: client_id.into(),
+        })
+    }
+
+    async fn read_json(mut response: reqwest::Response) -> Result<Value, GitHubApiError> {
+        const LIMIT: usize = 64 * 1024;
+        if !response.status().is_success()
+            || response.content_length().is_some_and(|n| n > LIMIT as u64)
+        {
+            return Err(GitHubApiError::Unavailable);
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| GitHubApiError::Unavailable)?
+        {
+            if chunk.len() > LIMIT - bytes.len() {
+                return Err(GitHubApiError::Unavailable);
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        serde_json::from_slice(&bytes).map_err(|_| GitHubApiError::Unavailable)
+    }
+
+    async fn profile(&self, access_token: &str) -> Result<GitHubProfile, GitHubApiError> {
+        let response = self
+            .http
+            .get("https://api.github.com/user")
+            .header(reqwest::header::ACCEPT, "application/json")
+            .header(reqwest::header::USER_AGENT, "ProofMesh")
+            .bearer_auth(access_token)
+            .send()
+            .await
+            .map_err(|_| GitHubApiError::Unavailable)?;
+        let value = Self::read_json(response).await?;
+        let id = value.get("id").and_then(Value::as_i64).filter(|id| *id > 0);
+        let login = value
+            .get("login")
+            .and_then(Value::as_str)
+            .filter(|login| !login.is_empty());
+        match (id, login) {
+            (Some(id), Some(login)) => Ok(GitHubProfile {
+                id,
+                login: login.to_string(),
+            }),
+            _ => Err(GitHubApiError::InvalidProfile),
+        }
+    }
+}
+
 #[async_trait]
-impl GitHubWebApi for GitHubDeviceHttpClient {
+impl GitHubWebApi for GitHubOAuthClient {
     async fn identify(
         &self,
         secret: &str,
@@ -45,18 +135,22 @@ impl GitHubWebApi for GitHubDeviceHttpClient {
         code: &str,
         verifier: &str,
     ) -> Result<GitHubProfile, GitHubApiError> {
-        let value = self
-            .post_form(
-                "https://github.com/login/oauth/access_token",
-                &[
-                    ("client_id", &self.client_id),
-                    ("client_secret", secret),
-                    ("redirect_uri", callback),
-                    ("code", code),
-                    ("code_verifier", verifier),
-                ],
-            )
-            .await?;
+        let response = self
+            .http
+            .post("https://github.com/login/oauth/access_token")
+            .header(reqwest::header::ACCEPT, "application/json")
+            .header(reqwest::header::USER_AGENT, "ProofMesh")
+            .form(&[
+                ("client_id", self.client_id.as_str()),
+                ("client_secret", secret),
+                ("redirect_uri", callback),
+                ("code", code),
+                ("code_verifier", verifier),
+            ])
+            .send()
+            .await
+            .map_err(|_| GitHubApiError::Unavailable)?;
+        let value = Self::read_json(response).await?;
         let token = value["access_token"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -86,7 +180,6 @@ pub struct GitHubWebService<R> {
     id: String,
     secret: String,
     origin: String,
-    open_registration: bool,
     reserved_members: Vec<String>,
 }
 
@@ -116,94 +209,17 @@ impl<R: AccountAdminRepository> GitHubWebService<R> {
             id: id.into(),
             secret: secret.into(),
             origin: canonical,
-            open_registration: false,
             reserved_members: Vec::new(),
         })
     }
 
-    pub fn with_open_registration(
-        mut self,
-        open_registration: bool,
-        reserved_members: Vec<String>,
-    ) -> Self {
-        self.open_registration = open_registration;
+    pub fn with_reserved_members(mut self, reserved_members: Vec<String>) -> Self {
         self.reserved_members = reserved_members;
         self
     }
 
     fn callback(&self) -> String {
         format!("{}/auth/github/callback", self.origin)
-    }
-}
-
-impl<R: AccountAdminRepository + AuthRepository> GitHubWebService<R> {
-    async fn try_auto_bind(&self, bearer: &str, profile: &GitHubProfile, now: f64) {
-        if !self.open_registration {
-            return;
-        }
-        let session_hash = sha256_hex(bearer);
-        let session = match self.account.repo.github_session(&session_hash, now).await {
-            Ok(Some(session)) => session,
-            Ok(None) => return,
-            Err(error) => {
-                tracing::warn!(
-                    github_id = profile.id,
-                    %error,
-                    "skipping GitHub web auto-bind: session lookup failed"
-                );
-                return;
-            }
-        };
-        // Skip already-bound accounts (including previously removed rows with roles = [])
-        // so browser login never overwrites custom roles or re-enables removed members.
-        if session.member.is_some() {
-            return;
-        }
-        let Ok(member_id) = validate_member_id(&profile.login) else {
-            tracing::debug!(
-                github_id = profile.id,
-                "skipping GitHub web auto-bind: login is not a valid member_id"
-            );
-            return;
-        };
-        if contains_proofmesh_secret(&member_id) {
-            tracing::debug!(
-                github_id = profile.id,
-                "skipping GitHub web auto-bind: login matches credential pattern"
-            );
-            return;
-        }
-        // Pass empty requested roles so first-time rows receive DEFAULT_NEW_MEMBER_GRANTS
-        // under lock while any concurrently created/demoted existing row is a strict no-op.
-        let params = GitHubJoinParams {
-            bind_only: false,
-            session_hash,
-            code_hash: None,
-            open_registration: self.open_registration,
-            member_id,
-            roles: Vec::new(),
-            now,
-        };
-        if let Err(error) = self
-            .account
-            .repo
-            .join_github(&params, &self.reserved_members)
-            .await
-        {
-            if matches!(error, DataError::Conflict(_) | DataError::NotFound(_)) {
-                tracing::debug!(
-                    github_id = profile.id,
-                    %error,
-                    "GitHub web auto-bind skipped (fail-soft)"
-                );
-            } else {
-                tracing::warn!(
-                    github_id = profile.id,
-                    %error,
-                    "GitHub web auto-bind failed (fail-soft)"
-                );
-            }
-        }
     }
 }
 
@@ -243,9 +259,8 @@ impl<R: AccountAdminRepository + AuthRepository> WebFlow for GitHubWebService<R>
             .ok_or_else(|| DomainError::ServiceUnavailable("GitHub login unavailable".into()))?;
         let token = self
             .account
-            .create_web_session(profile.id, &profile.login, now)
+            .create_web_session(profile.id, &profile.login, &self.reserved_members, now)
             .await?;
-        self.try_auto_bind(&token, &profile, now).await;
         Ok((token, next))
     }
     async fn session(&self, bearer: &str, now: f64) -> Result<Option<(String, bool)>, DomainError> {

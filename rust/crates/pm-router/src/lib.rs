@@ -22,9 +22,8 @@ pub use live_response::LiveResponse;
 pub use middleware::RouterTelemetry;
 pub use routes::endpoint_directory;
 pub use service::{
-    AccountControlService, DeviceFlowControlService, McpControlService, MetricsService,
-    PlannerControlService, ReadService, SettingsControlService, UnwiredAccountControlService,
-    UnwiredDeviceFlowService, VerifierControlService,
+    AccountControlService, McpControlService, MetricsService, PlannerControlService, ReadService,
+    SettingsControlService, UnwiredAccountControlService, VerifierControlService,
 };
 
 use std::collections::BTreeSet;
@@ -95,14 +94,10 @@ pub enum RouteGroup {
     ModelsTiers,
     SiteNotices,
     Tasks,
-    /// Opt-in account route: `POST /api/invites/redeem`.
-    Invites,
-    /// Opt-in account route: `/api/me/agents` and sub-routes.
+    /// Opt-in account route: `/api/me/agents` and `/api/me/tokens`.
     ProverAgents,
-    /// Opt-in admin control plane: `/api/admin/{invites,tokens,notices,maintenance,settings}`.
+    /// Opt-in admin control plane: `/api/admin/{tokens,github,notices,maintenance,settings,overview}`.
     AdminControl,
-    /// Opt-in GitHub device flow (#416 E): `/auth/github/device/*`.
-    GitHubDevice,
     /// Opt-in result patrol slice (#642): `/api/patrol/*` queue, digest and the
     /// planner-gated review/run writes.
     Patrol,
@@ -163,12 +158,7 @@ impl RouteGroup {
 
     /// Security-restricted account and admin route groups; always explicit
     /// opt-in and never implied by `core`.
-    pub const ACCOUNT_ADMIN_OPT_IN: [Self; 4] = [
-        Self::Invites,
-        Self::ProverAgents,
-        Self::AdminControl,
-        Self::GitHubDevice,
-    ];
+    pub const ACCOUNT_ADMIN_OPT_IN: [Self; 2] = [Self::ProverAgents, Self::AdminControl];
 
     /// Optional platform business modules; always explicit opt-in.
     pub const OPTIONAL_BUSINESS: [Self; 2] = [Self::Projects, Self::Patrol];
@@ -179,7 +169,7 @@ impl RouteGroup {
         [Self::SyncHealth, Self::RefluxCongestion, Self::TaskBreaker];
 
     /// Every route group wired in this build.
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 17] = [
         Self::Health,
         Self::Runtime,
         Self::ClusterLive,
@@ -190,10 +180,8 @@ impl RouteGroup {
         Self::Verifiers,
         Self::Mcp,
         Self::Planner,
-        Self::Invites,
         Self::ProverAgents,
         Self::AdminControl,
-        Self::GitHubDevice,
         Self::Patrol,
         Self::SyncHealth,
         Self::RefluxCongestion,
@@ -201,7 +189,7 @@ impl RouteGroup {
         Self::Projects,
     ];
 
-    pub const PHASE_FOUR: [Self; 3] = [Self::Invites, Self::ProverAgents, Self::AdminControl];
+    pub const PHASE_FOUR: [Self; 2] = [Self::ProverAgents, Self::AdminControl];
 
     /// Returns the architectural [`RouteCategory`] for this route group.
     pub const fn category(self) -> RouteCategory {
@@ -215,9 +203,7 @@ impl RouteGroup {
             Self::Metrics | Self::Verifiers | Self::Mcp | Self::Planner => {
                 RouteCategory::CoreControl
             }
-            Self::Invites | Self::ProverAgents | Self::AdminControl | Self::GitHubDevice => {
-                RouteCategory::AccountAdminOptIn
-            }
+            Self::ProverAgents | Self::AdminControl => RouteCategory::AccountAdminOptIn,
             Self::Projects | Self::Patrol => RouteCategory::OptionalBusiness,
             Self::SyncHealth | Self::RefluxCongestion | Self::TaskBreaker => {
                 RouteCategory::TopicAdapter
@@ -234,10 +220,8 @@ impl RouteGroup {
             Self::ModelsTiers => "/api/models/tiers",
             Self::SiteNotices => "/api/site-notices",
             Self::Tasks => "/api/tasks",
-            Self::Invites => "/api/invites/redeem",
             Self::ProverAgents => "/api/me/agents",
-            Self::AdminControl => "/api/admin/invites",
-            Self::GitHubDevice => "/auth/github/device/start",
+            Self::AdminControl => "/api/admin/tokens",
             Self::Patrol => "/api/patrol/candidates",
             Self::SyncHealth => "/api/goldbach/sync-health",
             Self::RefluxCongestion => "/api/goldbach/reflux-congestion",
@@ -259,10 +243,8 @@ impl RouteGroup {
             Self::ModelsTiers => "tiers",
             Self::SiteNotices => "notices",
             Self::Tasks => "tasks",
-            Self::Invites => "invites",
             Self::ProverAgents => "agents",
             Self::AdminControl => "admin-control",
-            Self::GitHubDevice => "github-device",
             Self::Patrol => "patrol",
             Self::SyncHealth => "sync-health",
             Self::RefluxCongestion => "reflux-congestion",
@@ -284,10 +266,8 @@ impl RouteGroup {
             "tiers" | "models-tiers" => Ok(Self::ModelsTiers),
             "notices" | "site-notices" => Ok(Self::SiteNotices),
             "tasks" => Ok(Self::Tasks),
-            "invites" => Ok(Self::Invites),
             "agents" | "me-agents" => Ok(Self::ProverAgents),
             "admin-control" | "admin" => Ok(Self::AdminControl),
-            "github-device" | "auth-device" | "device" => Ok(Self::GitHubDevice),
             "patrol" => Ok(Self::Patrol),
             "sync-health" | "goldbach-sync" => Ok(Self::SyncHealth),
             "reflux-congestion" | "goldbach-reflux" => Ok(Self::RefluxCongestion),
@@ -334,7 +314,7 @@ impl std::fmt::Display for RouteGroup {
 ///
 /// Single source of truth shared by `build_router` and the `pm-host`
 /// configuration check, so a group cannot be "declared but unwired".
-pub const WIRED_GROUPS: [RouteGroup; 19] = RouteGroup::ALL;
+pub const WIRED_GROUPS: [RouteGroup; 17] = RouteGroup::ALL;
 
 mod state;
 pub use state::AppState;

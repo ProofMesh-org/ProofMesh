@@ -75,29 +75,22 @@ pub(super) async fn check_membership_lock_order(pool: &PgPoolHandle, repo: &PgRe
         .await
         .unwrap();
     }
-    repo.create_github_device(7777, "box1", "prover", "lock-dev-1")
-        .await
-        .unwrap();
-    repo.create_github_device(7777, "box2", "prover", "lock-dev-2")
-        .await
-        .unwrap();
     sqlx::query(
         "INSERT INTO prover_instances(member_id,slot,agent_id,enabled,session_hash,issuer_hash,last_seen_at)
-         VALUES('LockTest',1,'LockTest:prover-1',1,'lock-s1','lock-dev-1',10.0),
-               ('LockTest',2,'LockTest:prover-2',1,'lock-s2','lock-dev-2',10.0)",
+         VALUES('LockTest',1,'LockTest:prover-1',1,'lock-s1','lock-pat-1',10.0),
+               ('LockTest',2,'LockTest:prover-2',1,'lock-s2','lock-pat-2',10.0)",
     )
     .execute(db)
     .await
     .unwrap();
 
-    // Path A: manage_github(remove) must lock github_devices BEFORE prover_instances,
-    // nodes, and contribution_sessions (matching prover_attach).
+    // Path A: manage_github(remove) must lock prover_instances BEFORE nodes and contribution_sessions.
     let mut holder = db.begin().await.unwrap();
     let holder_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut *holder)
         .await
         .unwrap();
-    sqlx::query("SELECT id FROM github_devices WHERE token_hash = 'lock-dev-1' FOR UPDATE")
+    sqlx::query("SELECT agent_id FROM prover_instances WHERE member_id = 'LockTest' AND slot = 1 FOR UPDATE")
         .execute(&mut *holder)
         .await
         .unwrap();
@@ -105,12 +98,10 @@ pub(super) async fn check_membership_lock_order(pool: &PgPoolHandle, repo: &PgRe
     let task_a = tokio::task::spawn_local(async move {
         repo_a
             .manage_github(
-                "admin",
                 GitHubManagement::Membership {
                     uid: 7777,
                     roles: None,
                 },
-                &LegacyMembers::default(),
                 4000.0,
             )
             .await
@@ -119,7 +110,6 @@ pub(super) async fn check_membership_lock_order(pool: &PgPoolHandle, repo: &PgRe
     assert_nowait_lockable(
         db,
         &[
-            "SELECT 1 FROM prover_instances WHERE member_id = 'LockTest' FOR UPDATE NOWAIT",
             "SELECT 1 FROM nodes WHERE task_id = 'lock-task' FOR UPDATE NOWAIT",
             "SELECT 1 FROM contribution_sessions WHERE task_id = 'lock-task' FOR UPDATE NOWAIT",
         ],
@@ -128,9 +118,8 @@ pub(super) async fn check_membership_lock_order(pool: &PgPoolHandle, repo: &PgRe
     holder.commit().await.unwrap();
     task_a.await.unwrap().unwrap();
 
-    let after_remove: (i64, i64, i64, i64) = sqlx::query_as(
+    let after_remove: (i64, i64, i64) = sqlx::query_as(
         "SELECT
-            (SELECT count(*) FROM github_devices WHERE github_id = 7777),
             (SELECT count(*) FROM prover_instances WHERE member_id = 'LockTest' AND session_hash IS NOT NULL),
             (SELECT count(*) FROM nodes WHERE task_id = 'lock-task' AND status = 'LEASED'),
             (SELECT count(*) FROM contribution_sessions WHERE task_id = 'lock-task' AND outcome = 'ACTIVE')",
@@ -138,7 +127,7 @@ pub(super) async fn check_membership_lock_order(pool: &PgPoolHandle, repo: &PgRe
     .fetch_one(db)
     .await
     .unwrap();
-    assert_eq!(after_remove, (0, 0, 0, 0));
+    assert_eq!(after_remove, (0, 0, 0));
 
     // Path B (role change): nodes (ascending node_id) must be locked BEFORE contribution_sessions.
     sqlx::query(
@@ -197,12 +186,10 @@ pub(super) async fn check_membership_lock_order(pool: &PgPoolHandle, repo: &PgRe
     let task_b = tokio::task::spawn_local(async move {
         repo_b
             .manage_github(
-                "admin",
                 GitHubManagement::Membership {
                     uid: 7777,
                     roles: Some(vec!["prover".into()]),
                 },
-                &LegacyMembers::default(),
                 4100.0,
             )
             .await
@@ -219,7 +206,7 @@ pub(super) async fn check_membership_lock_order(pool: &PgPoolHandle, repo: &PgRe
     holder_b.commit().await.unwrap();
     task_b.await.unwrap().unwrap();
 
-    // Path B (prover_revoke -> release_prover_agent_tx): nodes BEFORE contribution_sessions.
+    // Path C (prover_revoke -> release_prover_agent_tx): nodes BEFORE contribution_sessions.
     sqlx::query(
         "UPDATE prover_instances SET enabled = 1, session_hash = 'lock-s1-c', last_seen_at = 4150.0
          WHERE agent_id = 'LockTest:prover-1'",

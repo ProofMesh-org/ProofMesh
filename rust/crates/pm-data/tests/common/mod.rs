@@ -342,31 +342,25 @@ pub async fn check(repo: &(impl AuthRepository + ClusterRepository + TaskReposit
         .collect();
     assert_eq!(agent_feed, vec![7, 8]);
     assert_eq!(
-        repo.member_token("token").await.unwrap(),
+        repo.member_token("token", 100.).await.unwrap(),
         Some(MemberTokenRecord {
             token_id: "id".into(),
             member_id: "Ada".into(),
             role: "prover".into(),
             roles: vec!["prover".into()],
+            label: String::new(),
             created_at: 50.,
+            expires_at: None,
             last_used_at: Some(60.)
         })
     );
-    assert!(repo.member_token("revoked").await.unwrap().is_none());
-    assert_eq!(
-        repo.github_policy().await.unwrap(),
-        GitHubPolicyRecord {
-            enforced: true,
-            legacy_deadline: Some(200.)
-        }
-    );
+    assert!(repo.member_token("revoked", 100.).await.unwrap().is_none());
     let member = GitHubMemberRecord {
         github_id: 42,
         login: "ada-gh".into(),
         member_id: "Ada".into(),
         roles: vec!["prover".into()],
         joined_at: 40.,
-        legacy_blocked: true,
     };
     assert_eq!(
         repo.github_member("aDA").await.unwrap(),
@@ -378,7 +372,7 @@ pub async fn check(repo: &(impl AuthRepository + ClusterRepository + TaskReposit
             github_id: 42,
             login: "session-login".into(),
             expires_at: 101.,
-            member: Some(member.clone())
+            member: Some(member)
         })
     );
     assert!(repo
@@ -386,16 +380,6 @@ pub async fn check(repo: &(impl AuthRepository + ClusterRepository + TaskReposit
         .await
         .unwrap()
         .is_none());
-    assert_eq!(
-        repo.github_device("device").await.unwrap(),
-        Some(GitHubDeviceRecord {
-            id: 1,
-            github_id: 42,
-            name: "laptop".into(),
-            role: "prover".into(),
-            member: Some(member)
-        })
-    );
     assert_eq!(
         repo.prover_instance("instance").await.unwrap(),
         Some(ProverInstanceRecord {

@@ -586,6 +586,7 @@ pub(crate) fn scrub(text: &str, secrets: &[String]) -> String {
                     "pm_web_",
                     "pm_inst_",
                     "pm_agent_",
+                    "pmt_",
                     "pmx_",
                     "pm_",
                 ]
