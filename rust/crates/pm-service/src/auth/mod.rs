@@ -185,6 +185,12 @@ impl AuthContext {
                 "verifier role restricted to worker endpoints".into(),
             ));
         }
+        if route == ReadRoute::ProjectsRead
+            && self.authenticated()
+            && self.member_id.as_deref().is_none_or(str::is_empty)
+        {
+            return Err(DomainError::Forbidden("named_member_required".into()));
+        }
         Ok(())
     }
 }
@@ -318,7 +324,8 @@ impl<R: AuthRepository> AuthService<R> {
         else {
             return Ok(None);
         };
-        let bound = match session.member.filter(|m| !m.roles.is_empty()) {
+        let bound = match session.member {
+            Some(m) if m.roles.is_empty() => return Ok(None),
             Some(m) => {
                 let mut ctx = identity(Some(m.member_id), &m.roles)?;
                 ctx.trusted_verifier |= ctx.roles.contains("admin");

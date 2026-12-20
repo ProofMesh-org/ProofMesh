@@ -208,6 +208,10 @@ pub(super) async fn exercise(host: &Host, dsn: &str, schema: &str, manifest: &Va
         host.get("Host", path, 403).await;
         host.get("Unknown", path, 401).await;
     }
+    assert_eq!(
+        host.get("Host", "/public-lab?bad=1", 403).await["error"],
+        "named_member_required"
+    );
     for path in ["", "/public-lab"] {
         send_raw(
             host,

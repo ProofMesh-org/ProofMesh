@@ -575,10 +575,17 @@ async fn projects_read_allows_anonymous_and_unbound_web_only() {
             roles: vec!["verifier".into()],
             ..Default::default()
         });
+        s.github_members.push(GitHubMemberRecord {
+            github_id: 3,
+            member_id: "Removed".into(),
+            roles: vec![],
+            ..Default::default()
+        });
         for (key, github_id, expires_at) in [
             ("pm_web_unbound", 99, 200.),
             ("pm_web_bound", 1, 200.),
             ("pm_web_verifier", 2, 200.),
+            ("pm_web_removed", 3, 200.),
             ("pm_web_expired", 99, 50.),
         ] {
             s.github_sessions.insert(
@@ -667,6 +674,7 @@ async fn projects_read_allows_anonymous_and_unbound_web_only() {
     for bad in [
         "unknown",
         "pm_dev_missing",
+        "pm_web_removed",
         "pm_web_expired",
         "pm_web_missing",
     ] {
@@ -680,6 +688,7 @@ async fn projects_read_allows_anonymous_and_unbound_web_only() {
     }
 
     for key in [
+        "host-key",
         "pmx_example",
         "pm_inst_live",
         "verifier-key",
