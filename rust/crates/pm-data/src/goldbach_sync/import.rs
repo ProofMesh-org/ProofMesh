@@ -158,12 +158,13 @@ pub(super) async fn stage(
         "INSERT INTO nodes(node_id,task_id,statement,imports,status)
          VALUES($1,$2,$3,to_jsonb($4::text[])::text,'OPEN')",
     )
-    .bind(root)
+    .bind(&root)
     .bind(&gap.task_id)
     .bind(&gap.frozen_statement)
     .bind(&gap.imports)
     .execute(&mut *db)
     .await?;
+    crate::summary_changes::touch_node_summary_change(db, &root, &gap.task_id).await?;
     sqlx::query(
         "INSERT INTO task_notes(task_id,author_member,author_role,authority,kind,content,created_at)
          VALUES($1,'goldbach-gateway:auto','host','authoritative','goldbach_created',

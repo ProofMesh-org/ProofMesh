@@ -1,46 +1,4 @@
 
-CREATE OR REPLACE FUNCTION pm_trg_summary_on_node_insert() RETURNS TRIGGER
-LANGUAGE plpgsql AS $$
-BEGIN
-    INSERT INTO node_summary_changes(node_id, task_id) VALUES(NEW.node_id, NEW.task_id);
-    RETURN NEW;
-END;
-$$;
-CREATE OR REPLACE TRIGGER summary_on_insert
-    AFTER INSERT ON nodes
-    FOR EACH ROW EXECUTE FUNCTION pm_trg_summary_on_node_insert();
-
-CREATE OR REPLACE FUNCTION pm_trg_summary_on_node_update() RETURNS TRIGGER
-LANGUAGE plpgsql AS $$
-BEGIN
-    INSERT INTO node_summary_changes(node_id, task_id) VALUES(NEW.node_id, NEW.task_id)
-        ON CONFLICT (node_id) DO UPDATE SET task_id = EXCLUDED.task_id, change_id = DEFAULT;
-    RETURN NEW;
-END;
-$$;
-CREATE OR REPLACE TRIGGER summary_on_update
-    AFTER UPDATE OF status, version, planner_guidance, dispatch_paused, pause_reason,
-                    pause_category, draft_checkpoint, difficulty, min_tier, preferred_tier, depends_on
-    ON nodes
-    FOR EACH ROW EXECUTE FUNCTION pm_trg_summary_on_node_update();
-
-CREATE OR REPLACE FUNCTION pm_trg_summary_on_failure() RETURNS TRIGGER
-LANGUAGE plpgsql AS $$
-BEGIN
-    INSERT INTO node_summary_changes(node_id, task_id)
-        SELECT node_id, task_id FROM nodes WHERE node_id = NEW.node_id
-        ON CONFLICT (node_id) DO UPDATE SET task_id = EXCLUDED.task_id, change_id = DEFAULT;
-    RETURN NEW;
-END;
-$$;
-CREATE OR REPLACE TRIGGER summary_on_failure
-    AFTER INSERT ON negative_cache
-    FOR EACH ROW EXECUTE FUNCTION pm_trg_summary_on_failure();
-
-CREATE OR REPLACE TRIGGER summary_on_failure_update
-    AFTER UPDATE ON negative_cache
-    FOR EACH ROW EXECUTE FUNCTION pm_trg_summary_on_failure();
-
 CREATE OR REPLACE FUNCTION pm_trg_release_worker_slot() RETURNS TRIGGER
 LANGUAGE plpgsql AS $$
 BEGIN

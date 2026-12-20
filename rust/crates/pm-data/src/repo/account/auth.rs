@@ -331,7 +331,7 @@ pub(super) async fn manage_github(
             }
             if removed {
                 // Bare and member-prefixed agents need not have an instance.
-                sqlx::query(
+                let released_node_ids: Vec<String> = sqlx::query_scalar(
                     "WITH locked AS MATERIALIZED (
                          SELECT node_id FROM nodes
                          WHERE status = 'LEASED' AND (
@@ -344,12 +344,15 @@ pub(super) async fn manage_github(
                      UPDATE nodes SET status = 'OPEN', claimed_by = NULL, lease_expires_at = NULL,
                                       initial_activity_deadline_at = NULL, session_deadline_at = NULL,
                                       max_verify_attempts = NULL, token_budget = NULL, verify_attempts_used = 0
-                     WHERE node_id IN (SELECT node_id FROM locked)",
+                     WHERE node_id IN (SELECT node_id FROM locked)
+                     RETURNING node_id",
                 )
                 .bind(&member)
                 .bind(&agents)
-                .execute(&mut *tx)
+                .fetch_all(&mut *tx)
                 .await?;
+                crate::summary_changes::touch_node_summary_changes(&mut tx, &released_node_ids)
+                    .await?;
                 sqlx::query(
                     "WITH locked AS MATERIALIZED (
                          SELECT session_id FROM contribution_sessions

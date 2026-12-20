@@ -158,6 +158,7 @@ async fn seed_benchmark_data(
     )
     .execute(&mut *tx)
     .await?;
+    crate::summary_changes::touch_node_summary_change(&mut tx, "bench_root", "bench_task").await?;
 
     for idx in 0..workers {
         let worker_id = format!("bench-worker-{idx}");

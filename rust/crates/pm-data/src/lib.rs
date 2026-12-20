@@ -18,6 +18,7 @@ pub mod pool;
 mod quorum;
 pub mod reclaim;
 pub mod repo;
+pub mod summary_changes;
 pub use bench::{validate_bench_schema_name, DbLoadConfig, DbLoadWorkload};
 pub use error::DataError;
 pub use migrate::{

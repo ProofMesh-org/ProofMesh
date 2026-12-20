@@ -164,17 +164,20 @@ pub(super) async fn replan_node(
         .await
         .map_err(map_sqlx)?;
 
+    let mut touched_nodes = Vec::with_capacity(descendant_ids.len() + 1);
     if !descendant_ids.is_empty() {
-        sqlx::query(
+        let pruned_ids: Vec<String> = sqlx::query_scalar(
             "UPDATE nodes SET status='PRUNED',claimed_by=NULL,lease_expires_at=NULL,
                               initial_activity_deadline_at=NULL,session_deadline_at=NULL,
                               max_verify_attempts=NULL,token_budget=NULL,verify_attempts_used=0
-             WHERE node_id = ANY($1) AND status <> 'PRUNED'",
+             WHERE node_id = ANY($1) AND status <> 'PRUNED'
+             RETURNING node_id",
         )
         .bind(&descendant_ids)
-        .execute(&mut *tx)
+        .fetch_all(&mut *tx)
         .await
         .map_err(map_sqlx)?;
+        touched_nodes.extend(pruned_ids);
     }
     let updated = sqlx::query(
         "UPDATE nodes SET version=version+1,replan_count=replan_count+1,status='OPEN',
@@ -191,6 +194,10 @@ pub(super) async fn replan_node(
     .fetch_one(&mut *tx)
     .await
     .map_err(map_sqlx)?;
+    touched_nodes.push(node_id.to_string());
+    crate::summary_changes::touch_node_summary_changes(&mut tx, &touched_nodes)
+        .await
+        .map_err(DataError::into_domain)?;
     sqlx::query("UPDATE tasks SET merged_source=NULL,merge_error=NULL WHERE task_id=$1")
         .bind(&task_id)
         .execute(&mut *tx)
@@ -313,6 +320,9 @@ pub(super) async fn review_count_counterexample(
             .execute(&mut *tx)
             .await
             .map_err(map_sqlx)?;
+        crate::summary_changes::touch_node_summary_change_by_id(&mut tx, node_id)
+            .await
+            .map_err(DataError::into_domain)?;
     }
     tx.commit().await.map_err(map_sqlx)?;
     let resulting_status = if was_pending && decision == "confirm" {

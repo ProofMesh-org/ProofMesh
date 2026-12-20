@@ -425,7 +425,7 @@ pub(super) async fn revoke_member_token(
     .bind(&record.member_id)
     .execute(&mut *tx)
     .await?;
-    let nodes = sqlx::query(
+    let released_node_ids: Vec<String> = sqlx::query_scalar(
         "WITH locked AS MATERIALIZED (
              SELECT node_id FROM nodes
              WHERE status = 'LEASED'
@@ -435,11 +435,13 @@ pub(super) async fn revoke_member_token(
          UPDATE nodes SET status = 'OPEN', claimed_by = NULL, lease_expires_at = NULL,
                           initial_activity_deadline_at = NULL, session_deadline_at = NULL,
                           max_verify_attempts = NULL, token_budget = NULL, verify_attempts_used = 0
-         WHERE node_id IN (SELECT node_id FROM locked)",
+         WHERE node_id IN (SELECT node_id FROM locked)
+         RETURNING node_id",
     )
     .bind(&record.member_id)
-    .execute(&mut *tx)
+    .fetch_all(&mut *tx)
     .await?;
+    crate::summary_changes::touch_node_summary_changes(&mut tx, &released_node_ids).await?;
     let sessions = sqlx::query(
         "WITH locked AS MATERIALIZED (
              SELECT session_id FROM contribution_sessions
@@ -462,7 +464,7 @@ pub(super) async fn revoke_member_token(
             .elapsed_ms(started.elapsed().as_secs_f64() * 1000.0)
             .member_id(Some(record.member_id.as_str()))
             .detail_kv("sessions_revoked", json!(sessions.rows_affected()))
-            .detail_kv("nodes_released", json!(nodes.rows_affected()))
+            .detail_kv("nodes_released", json!(released_node_ids.len() as u64))
             .detail_kv("action", json!("revoke_member_token"))
             .detail_kv("token_id", json!(token_id))
             .detail_kv("prover_instances_cleared", json!(cleared.rows_affected()));

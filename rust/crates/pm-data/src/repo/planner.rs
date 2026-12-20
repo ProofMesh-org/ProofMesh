@@ -213,6 +213,13 @@ impl PlannerWriteRepository for PgRepositories {
         .execute(&mut *tx)
         .await
         .map_err(map_sqlx)?;
+        crate::summary_changes::touch_node_summary_change(
+            &mut tx,
+            &params.root_node_id,
+            &params.task_id,
+        )
+        .await
+        .map_err(DataError::into_domain)?;
 
         let meta = decode_task_metadata(&row)?;
         tx.commit().await.map_err(map_sqlx)?;
@@ -356,6 +363,9 @@ impl PlannerWriteRepository for PgRepositories {
             .execute(&mut *tx)
             .await
             .map_err(map_sqlx)?;
+        crate::summary_changes::touch_node_summary_change_by_id(&mut tx, node_id)
+            .await
+            .map_err(DataError::into_domain)?;
         tx.commit().await.map_err(map_sqlx)?;
         Ok(SetNodeGuidanceResult {
             node_id: node_id.to_string(),
@@ -411,6 +421,9 @@ impl PlannerWriteRepository for PgRepositories {
         .execute(&mut *tx)
         .await
         .map_err(map_sqlx)?;
+        crate::summary_changes::touch_node_summary_change_by_id(&mut tx, &params.node_id)
+            .await
+            .map_err(DataError::into_domain)?;
         tx.commit().await.map_err(map_sqlx)?;
         Ok(SetNodeRoutingResult {
             node_id: params.node_id.clone(),
@@ -500,6 +513,9 @@ impl PlannerWriteRepository for PgRepositories {
             .await
             .map_err(map_sqlx)?;
         }
+        crate::summary_changes::touch_node_summary_changes(&mut tx, &sorted_ids)
+            .await
+            .map_err(DataError::into_domain)?;
         tx.commit().await.map_err(map_sqlx)?;
         Ok(SetNodeDispatchResult {
             node_ids: sorted_ids,
@@ -628,6 +644,9 @@ impl PlannerWriteRepository for PgRepositories {
                 skipped.push(node_id);
             }
         }
+        crate::summary_changes::touch_node_summary_changes(&mut tx, &resumed)
+            .await
+            .map_err(DataError::into_domain)?;
         sqlx::query("UPDATE failure_aggregates SET status='RESOLVED', paused_node_ids='[]', resolved_at=$1, resolution_reason=$2, updated_at=$1 WHERE aggregate_id=$3")
             .bind(now).bind(reason).bind(aggregate_id).execute(&mut *tx).await.map_err(map_sqlx)?;
         tx.commit().await.map_err(map_sqlx)?;

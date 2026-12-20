@@ -354,7 +354,7 @@ async fn release_agents_nodes_then_sessions(
     if agent_ids.is_empty() {
         return Ok((0, 0));
     }
-    let nodes_res = sqlx::query(
+    let released_node_ids: Vec<String> = sqlx::query_scalar(
         "WITH locked AS MATERIALIZED (
              SELECT node_id FROM nodes
              WHERE status = 'LEASED' AND claimed_by = ANY($1)
@@ -363,11 +363,13 @@ async fn release_agents_nodes_then_sessions(
          UPDATE nodes SET status = 'OPEN', claimed_by = NULL, lease_expires_at = NULL,
                           initial_activity_deadline_at = NULL, session_deadline_at = NULL,
                           max_verify_attempts = NULL, token_budget = NULL, verify_attempts_used = 0
-         WHERE node_id IN (SELECT node_id FROM locked)",
+         WHERE node_id IN (SELECT node_id FROM locked)
+         RETURNING node_id",
     )
     .bind(agent_ids)
-    .execute(&mut *tx)
+    .fetch_all(&mut *tx)
     .await?;
+    crate::summary_changes::touch_node_summary_changes(tx, &released_node_ids).await?;
     let sessions_res = sqlx::query(
         "WITH locked AS MATERIALIZED (
              SELECT session_id FROM contribution_sessions
@@ -383,7 +385,7 @@ async fn release_agents_nodes_then_sessions(
     .bind(agent_ids)
     .execute(&mut *tx)
     .await?;
-    Ok((nodes_res.rows_affected(), sessions_res.rows_affected()))
+    Ok((released_node_ids.len() as u64, sessions_res.rows_affected()))
 }
 
 async fn release_prover_agent_tx(

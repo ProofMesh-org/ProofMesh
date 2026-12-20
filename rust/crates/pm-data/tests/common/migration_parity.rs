@@ -23,6 +23,13 @@ pub async fn summary_cursor(pool: &PgPoolHandle, failure_first: bool) {
         .execute(db)
         .await
         .unwrap();
+    {
+        let mut init_tx = db.begin().await.unwrap();
+        pm_data::summary_changes::touch_node_summary_change(&mut init_tx, id, id)
+            .await
+            .unwrap();
+        init_tx.commit().await.unwrap();
+    }
     let summary = || {
         sqlx::query_scalar::<_, i64>(
             "SELECT change_id FROM node_summary_changes WHERE node_id=$1 AND task_id=$1",
@@ -51,6 +58,9 @@ pub async fn summary_cursor(pool: &PgPoolHandle, failure_first: bool) {
         .await
         .unwrap();
     sqlx::query(a).bind(id).execute(&mut *first).await.unwrap();
+    pm_data::summary_changes::touch_node_summary_change_by_id(&mut first, id)
+        .await
+        .unwrap();
     let intermediate = summary().fetch_one(&mut *first).await.unwrap();
     assert!(intermediate > initial);
     // Observe the actual lock dependency instead of guessing the scheduler order.
@@ -73,6 +83,9 @@ pub async fn summary_cursor(pool: &PgPoolHandle, failure_first: bool) {
     };
     let write = async {
         sqlx::query(b).bind(id).execute(&mut *second).await.unwrap();
+        pm_data::summary_changes::touch_node_summary_change_by_id(&mut second, id)
+            .await
+            .unwrap();
         second.commit().await.unwrap();
     };
     tokio::join!(release, write);
@@ -134,8 +147,6 @@ pub async fn replay_indexes(pool: &PgPoolHandle, bundle: &SchemaMigrationBundle)
             );
         }
         for name in [
-            "summary_on_insert",
-            "summary_on_update",
             "release_verifier_slot",
             "internal_score_events_append_only_trigger",
         ] {
@@ -150,19 +161,24 @@ pub async fn replay_indexes(pool: &PgPoolHandle, bundle: &SchemaMigrationBundle)
             .unwrap();
             assert!(found, "missing {name}");
         }
-        let retired_budget_trigger: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid
-             JOIN pg_namespace n ON n.oid=c.relnamespace
-             WHERE n.nspname=current_schema() AND NOT t.tgisinternal
-               AND t.tgname='clear_participant_budget')",
-        )
-        .fetch_one(db)
-        .await
-        .unwrap();
-        assert!(
-            !retired_budget_trigger,
-            "migration 0019 must drop clear_participant_budget"
-        );
+        for retired in [
+            "clear_participant_budget",
+            "summary_on_insert",
+            "summary_on_update",
+            "summary_on_failure",
+            "summary_on_failure_update",
+        ] {
+            let found: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid
+                 JOIN pg_namespace n ON n.oid=c.relnamespace
+                 WHERE n.nspname=current_schema() AND NOT t.tgisinternal AND t.tgname=$1)",
+            )
+            .bind(retired)
+            .fetch_one(db)
+            .await
+            .unwrap();
+            assert!(!found, "retired trigger {retired} must be dropped");
+        }
         if pass == 0 {
             for (name, _, _) in indexes {
                 sqlx::query(&format!("DROP INDEX {name}"))

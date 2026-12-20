@@ -163,6 +163,8 @@ pub(super) async fn claim_node(
         ));
     };
     let lease = decode_claimed_lease(&claimed_row)?;
+    crate::summary_changes::touch_node_summary_change(&mut tx, &lease.node_id, &lease.task_id)
+        .await?;
 
     sqlx::query(INSERT_CONTRIBUTION_SESSION)
         .bind(&lease.task_id)
@@ -262,6 +264,8 @@ pub(super) async fn claim_next_node(
         return Ok(None);
     };
     let lease = decode_claimed_lease(&row)?;
+    crate::summary_changes::touch_node_summary_change(&mut tx, &lease.node_id, &lease.task_id)
+        .await?;
 
     sqlx::query(INSERT_CONTRIBUTION_SESSION)
         .bind(&lease.task_id)
@@ -598,7 +602,6 @@ pub(super) async fn save_checkpoint(
 
     let draft = (!req.checkpoint_code.trim().is_empty()).then_some(req.checkpoint_code.as_str());
     if req.release {
-        // Do NOT clear budget columns manually: `clear_participant_budget` trigger handles them.
         sqlx::query(SAVE_CHECKPOINT_AND_RELEASE)
             .bind(draft)
             .bind(&req.node_id)
@@ -615,6 +618,7 @@ pub(super) async fn save_checkpoint(
             .execute(&mut *tx)
             .await?;
     }
+    crate::summary_changes::touch_node_summary_change_by_id(&mut tx, &req.node_id).await?;
 
     let total_tokens =
         super::effective_total_tokens(req.input_tokens, req.output_tokens, req.total_tokens);
@@ -793,6 +797,7 @@ pub(super) async fn report_failure(
             .execute(&mut *tx)
             .await?;
     }
+    crate::summary_changes::touch_node_summary_change_by_id(&mut tx, &req.node_id).await?;
 
     let outcome = ReportFailureOutcome {
         failure_id,

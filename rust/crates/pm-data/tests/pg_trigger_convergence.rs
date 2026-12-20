@@ -1,10 +1,12 @@
-//! PostgreSQL 16 verification suite for Work Package G Slice 1 (#876):
-//! - Fresh vs upgraded `pg_trigger` inventory equivalence after migration 0019;
+//! PostgreSQL 16 verification suite for Work Package G (#876):
+//! - Fresh vs upgraded `pg_trigger` inventory equivalence after migrations 0019 & 0020;
 //! - Preservation of append-only tamper-proof `internal_score_events` triggers
 //!   and reversal-based score rollback;
 //! - Explicit transaction participant-budget clearing across reclaim,
 //!   checkpoint release, failure release, duplicate submission replay, planner
-//!   force-release, pause/resume, overdue takeover, replan, and DB rollback.
+//!   force-release, pause/resume, overdue takeover, replan, and DB rollback;
+//! - Explicit transaction `node_summary_changes` cursor maintenance across all
+//!   node and failure write paths plus atomic rollback.
 
 #[path = "common/test_schema.rs"]
 mod test_schema;
@@ -14,8 +16,8 @@ use pm_data::{
     PgPoolHandle, PgRepositories, PlannerWriteRepository,
 };
 use pm_domain::{
-    ClaimNodeRequest, PlannerActor, ReportFailureRequest, SaveCheckpointRequest,
-    SetNodeDispatchDbParams,
+    ClaimNextNodeRequest, ClaimNodeRequest, CreateTaskDbParams, PlannerActor, ReportFailureRequest,
+    SaveCheckpointRequest, SetNodeDispatchDbParams, SetNodeRoutingDbParams,
 };
 use sqlx::Row;
 
@@ -115,17 +117,17 @@ async fn fresh_and_upgraded_schemas_match_pg_trigger_inventory_and_preserve_audi
         return;
     };
     let full_bundle = load_schema_bundle().unwrap();
-    assert_eq!(full_bundle.migrations.last().unwrap().version, 19);
+    assert_eq!(full_bundle.migrations.last().unwrap().version, 20);
 
-    // 1. Fresh schema migrated directly to version 19.
+    // 1. Fresh schema migrated directly to version 20.
     let fresh_schema = test_schema::create_and_migrate(&dsn, "pm_trg_fresh").await;
     let fresh_pool = PgPoolHandle::connect(&PgPoolConfig::new(&dsn).with_schema(&fresh_schema))
         .await
         .unwrap();
     let fresh_triggers = query_user_triggers(&fresh_pool).await;
 
-    // 2. Pre-0019 schema (migrations 1..=18 + legacy clear_participant_budget
-    //    trigger) upgraded in-place via migration 0019.
+    // 2. Pre-0019 schema (migrations 1..=18 + legacy budget & summary triggers)
+    //    upgraded in-place via migrations 0019 & 0020.
     let admin = PgPoolHandle::connect(&PgPoolConfig {
         max_connections: 1,
         ..PgPoolConfig::new(&dsn)
@@ -143,7 +145,7 @@ async fn fresh_and_upgraded_schemas_match_pg_trigger_inventory_and_preserve_audi
     apply_schema_migrations(&upg_pool, &pre19_bundle, 1_700_000_000.0)
         .await
         .unwrap();
-    // Simulate legacy pre-0019 database that still had `clear_participant_budget`.
+    // Simulate legacy pre-0019/pre-0020 database that still had budget + summary triggers.
     sqlx::raw_sql(
         "CREATE OR REPLACE FUNCTION pm_trg_clear_participant_budget() RETURNS TRIGGER
          LANGUAGE plpgsql AS $$
@@ -163,26 +165,72 @@ async fn fresh_and_upgraded_schemas_match_pg_trigger_inventory_and_preserve_audi
                    AND (NEW.initial_activity_deadline_at IS NOT NULL OR NEW.session_deadline_at IS NOT NULL
                         OR NEW.max_verify_attempts IS NOT NULL
                         OR NEW.token_budget IS NOT NULL OR NEW.verify_attempts_used != 0))
-             EXECUTE FUNCTION pm_trg_clear_participant_budget();",
+             EXECUTE FUNCTION pm_trg_clear_participant_budget();
+         CREATE OR REPLACE FUNCTION pm_trg_summary_on_node_insert() RETURNS TRIGGER
+         LANGUAGE plpgsql AS $$
+         BEGIN
+             INSERT INTO node_summary_changes(node_id, task_id) VALUES(NEW.node_id, NEW.task_id);
+             RETURN NEW;
+         END;
+         $$;
+         CREATE OR REPLACE TRIGGER summary_on_insert
+             AFTER INSERT ON nodes
+             FOR EACH ROW EXECUTE FUNCTION pm_trg_summary_on_node_insert();
+         CREATE OR REPLACE FUNCTION pm_trg_summary_on_node_update() RETURNS TRIGGER
+         LANGUAGE plpgsql AS $$
+         BEGIN
+             INSERT INTO node_summary_changes(node_id, task_id) VALUES(NEW.node_id, NEW.task_id)
+                 ON CONFLICT (node_id) DO UPDATE SET task_id = EXCLUDED.task_id, change_id = DEFAULT;
+             RETURN NEW;
+         END;
+         $$;
+         CREATE OR REPLACE TRIGGER summary_on_update
+             AFTER UPDATE OF status, version, planner_guidance, dispatch_paused, pause_reason,
+                             pause_category, draft_checkpoint, difficulty, min_tier, preferred_tier, depends_on
+             ON nodes
+             FOR EACH ROW EXECUTE FUNCTION pm_trg_summary_on_node_update();
+         CREATE OR REPLACE FUNCTION pm_trg_summary_on_failure() RETURNS TRIGGER
+         LANGUAGE plpgsql AS $$
+         BEGIN
+             INSERT INTO node_summary_changes(node_id, task_id)
+                 SELECT node_id, task_id FROM nodes WHERE node_id = NEW.node_id
+                 ON CONFLICT (node_id) DO UPDATE SET task_id = EXCLUDED.task_id, change_id = DEFAULT;
+             RETURN NEW;
+         END;
+         $$;
+         CREATE OR REPLACE TRIGGER summary_on_failure
+             AFTER INSERT ON negative_cache
+             FOR EACH ROW EXECUTE FUNCTION pm_trg_summary_on_failure();
+         CREATE OR REPLACE TRIGGER summary_on_failure_update
+             AFTER UPDATE ON negative_cache
+             FOR EACH ROW EXECUTE FUNCTION pm_trg_summary_on_failure();",
     )
     .execute(upg_pool.pool())
     .await
     .unwrap();
     let pre19_triggers = query_user_triggers(&upg_pool).await;
-    assert!(
-        pre19_triggers.iter().any(|(t, name, mode)| t == "nodes"
-            && name == "clear_participant_budget"
-            && mode == "O"),
-        "pre-0019 schema must contain clear_participant_budget"
-    );
+    for legacy_name in [
+        "clear_participant_budget",
+        "summary_on_insert",
+        "summary_on_update",
+        "summary_on_failure",
+        "summary_on_failure_update",
+    ] {
+        assert!(
+            pre19_triggers
+                .iter()
+                .any(|(_, name, mode)| name == legacy_name && mode == "O"),
+            "pre-0019/0020 schema must contain {legacy_name}"
+        );
+    }
 
-    // Upgrade to version 19.
+    // Upgrade to version 20.
     apply_schema_migrations(&upg_pool, &full_bundle, 1_700_000_010.0)
         .await
         .unwrap();
     let upgraded_triggers = query_user_triggers(&upg_pool).await;
 
-    // Fresh and upgraded schemas must expose the exact same 14 user triggers.
+    // Fresh and upgraded schemas must expose the exact same 10 user triggers.
     assert_eq!(fresh_triggers, upgraded_triggers);
     let expected: Vec<(String, String, String)> = vec![
         ("certificate_jobs", "release_certificate_slot", "O"),
@@ -198,10 +246,6 @@ async fn fresh_and_upgraded_schemas_match_pg_trigger_inventory_and_preserve_audi
             "O",
         ),
         ("module_build_jobs", "release_build_slot", "O"),
-        ("negative_cache", "summary_on_failure", "O"),
-        ("negative_cache", "summary_on_failure_update", "O"),
-        ("nodes", "summary_on_insert", "O"),
-        ("nodes", "summary_on_update", "O"),
         ("runtime_settings", "capture_gateway_receipt", "D"),
         ("verification_jobs", "capture_terminal_job", "D"),
         ("verification_jobs", "capture_verification_event", "D"),
@@ -213,12 +257,17 @@ async fn fresh_and_upgraded_schemas_match_pg_trigger_inventory_and_preserve_audi
     .collect();
     assert_eq!(fresh_triggers, expected);
 
-    // Confirm legacy function is also dropped cleanly.
+    // Confirm legacy trigger functions are also dropped cleanly.
     let fn_count: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM pg_proc p
          JOIN pg_namespace n ON n.oid = p.pronamespace
          WHERE n.nspname = current_schema()
-           AND p.proname = 'pm_trg_clear_participant_budget'",
+           AND p.proname IN (
+               'pm_trg_clear_participant_budget',
+               'pm_trg_summary_on_node_insert',
+               'pm_trg_summary_on_node_update',
+               'pm_trg_summary_on_failure'
+           )",
     )
     .fetch_one(upg_pool.pool())
     .await
@@ -517,6 +566,258 @@ async fn explicit_transactions_clear_participant_budget_without_trigger_across_a
     .await
     .unwrap();
     assert_cleared(&budget_snapshot(&pool, "n-g1").await, "OPEN");
+
+    pool.close().await;
+    test_schema::drop(&dsn, &schema).await;
+}
+
+async fn summary_change_id(pool: &PgPoolHandle, node_id: &str) -> i64 {
+    sqlx::query_scalar("SELECT change_id FROM node_summary_changes WHERE node_id = $1")
+        .bind(node_id)
+        .fetch_one(pool.pool())
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn explicit_transactions_maintain_node_summary_changes_without_triggers() {
+    let Some(dsn) = test_dsn() else {
+        return;
+    };
+    let schema = test_schema::create_and_migrate(&dsn, "pm_trg_summary").await;
+    let pool = PgPoolHandle::connect(&PgPoolConfig::new(&dsn).with_schema(&schema))
+        .await
+        .unwrap();
+    let repo = PgRepositories::new(pool.clone());
+    let now = 1_700_000_000.0;
+    let admin = PlannerActor {
+        role: "admin".into(),
+        member_id: Some("Ops".into()),
+    };
+
+    // 1. create_task inserts root node and creates initial node_summary_changes row.
+    repo.create_task(&CreateTaskDbParams {
+        task_id: "t-g2".into(),
+        root_node_id: "n-g2".into(),
+        module_name: "Demo.G2".into(),
+        frozen_statement: "True".into(),
+        imports: Vec::new(),
+        backend: "lean".into(),
+        allowed_imports: Vec::new(),
+        shared_prelude: String::new(),
+        owner_planner: Some("Ops".into()),
+        co_planners: Vec::new(),
+        priority: 10,
+        tags: Vec::new(),
+        dispatch_enabled: true,
+    })
+    .await
+    .unwrap();
+    let mut prev = summary_change_id(&pool, "n-g2").await;
+
+    // 2. claim_next_node advances change_id.
+    let leased = repo
+        .claim_next_node(&ClaimNextNodeRequest {
+            task_ids: Some(vec!["t-g2".into()]),
+            agent_id: "Ada".into(),
+            member_key: "Ada".into(),
+            model_id: "test".into(),
+            model_family: "test".into(),
+            harness: "test".into(),
+            harness_version: "1".into(),
+            allowed_tiers: Vec::new(),
+            lease_ttl_seconds: 600.0,
+            initial_activity_ttl_seconds: 300.0,
+            now,
+            max_active_leases_per_member: None,
+        })
+        .await
+        .unwrap()
+        .expect("should claim n-g2");
+    assert_eq!(leased.node_id, "n-g2");
+    let cur = summary_change_id(&pool, "n-g2").await;
+    assert!(cur > prev, "claim_next_node must advance change_id");
+    prev = cur;
+
+    // 3. save_checkpoint (keep lease) and save_checkpoint (release) both advance change_id.
+    repo.save_checkpoint(&SaveCheckpointRequest {
+        node_id: "n-g2".into(),
+        agent_id: "Ada".into(),
+        member_key: "Ada".into(),
+        checkpoint_code: "-- step 1".into(),
+        release: false,
+        lease_epoch: Some(leased.lease_epoch),
+        expected_version: Some(1),
+        submission_id: Some("sub-g2-cp-keep".into()),
+        request_digest: Some("dig-g2-cp-keep".into()),
+        input_tokens: 1,
+        output_tokens: 1,
+        total_tokens: 2,
+        now: now + 1.0,
+    })
+    .await
+    .unwrap();
+    let cur = summary_change_id(&pool, "n-g2").await;
+    assert!(cur > prev, "save_checkpoint keep must advance change_id");
+    prev = cur;
+
+    repo.save_checkpoint(&SaveCheckpointRequest {
+        node_id: "n-g2".into(),
+        agent_id: "Ada".into(),
+        member_key: "Ada".into(),
+        checkpoint_code: "-- step 2".into(),
+        release: true,
+        lease_epoch: Some(leased.lease_epoch),
+        expected_version: Some(1),
+        submission_id: Some("sub-g2-cp-rel".into()),
+        request_digest: Some("dig-g2-cp-rel".into()),
+        input_tokens: 1,
+        output_tokens: 1,
+        total_tokens: 2,
+        now: now + 2.0,
+    })
+    .await
+    .unwrap();
+    let cur = summary_change_id(&pool, "n-g2").await;
+    assert!(cur > prev, "save_checkpoint release must advance change_id");
+    prev = cur;
+
+    // 4. claim_node + report_failure (keep then release) advance change_id.
+    let leased2 = repo
+        .claim_node(&ClaimNodeRequest {
+            node_id: "n-g2".into(),
+            agent_id: "Ada".into(),
+            member_key: "Ada".into(),
+            model_id: "test".into(),
+            model_family: "test".into(),
+            harness: "test".into(),
+            harness_version: "1".into(),
+            lease_ttl_seconds: 600.0,
+            initial_activity_ttl_seconds: 300.0,
+            now: now + 3.0,
+            force_takeover: false,
+            planner_override: false,
+            allowed_tiers: Vec::new(),
+            max_active_leases_per_member: None,
+        })
+        .await
+        .unwrap();
+    let cur = summary_change_id(&pool, "n-g2").await;
+    assert!(cur > prev, "claim_node must advance change_id");
+    prev = cur;
+
+    repo.report_failure(&ReportFailureRequest {
+        node_id: "n-g2".into(),
+        agent_id: "Ada".into(),
+        member_key: "Ada".into(),
+        model_family: "test".into(),
+        failure_class: "LOCAL_STUCK".into(),
+        strategy_fingerprint: "fp-g2-1".into(),
+        tried_approach: "try 1".into(),
+        lean_error_digest: "err 1".into(),
+        verifiable_fact: "fact 1".into(),
+        recommended_action: "retry".into(),
+        compiler_fact: String::new(),
+        compiler_digest: String::new(),
+        release: false,
+        lease_epoch: Some(leased2.lease_epoch),
+        expected_version: Some(1),
+        submission_id: Some("sub-g2-fail-keep".into()),
+        request_digest: Some("dig-g2-fail-keep".into()),
+        input_tokens: 1,
+        output_tokens: 1,
+        total_tokens: 2,
+        now: now + 4.0,
+    })
+    .await
+    .unwrap();
+    let cur = summary_change_id(&pool, "n-g2").await;
+    assert!(cur > prev, "report_failure keep must advance change_id");
+    prev = cur;
+
+    // 5. Planner guidance, routing, dispatch pause+force_release, resume, replan all advance change_id.
+    repo.set_node_guidance(&admin, "n-g2", "focus on lemma A")
+        .await
+        .unwrap();
+    let cur = summary_change_id(&pool, "n-g2").await;
+    assert!(cur > prev, "set_node_guidance must advance change_id");
+    prev = cur;
+
+    repo.set_node_routing(&SetNodeRoutingDbParams {
+        actor: admin.clone(),
+        node_id: "n-g2".into(),
+        difficulty: Some("hard".into()),
+        min_tier: Some(Some("S".into())),
+        preferred_tier: Some(Some("S".into())),
+    })
+    .await
+    .unwrap();
+    let cur = summary_change_id(&pool, "n-g2").await;
+    assert!(cur > prev, "set_node_routing must advance change_id");
+    prev = cur;
+
+    repo.set_node_dispatch(&SetNodeDispatchDbParams {
+        actor: admin.clone(),
+        actor_label: "Ops".into(),
+        node_ids: vec!["n-g2".into()],
+        paused: true,
+        reason: "pause test".into(),
+        category: "MANUAL".into(),
+        force_release: true,
+        now: now + 5.0,
+    })
+    .await
+    .unwrap();
+    let cur = summary_change_id(&pool, "n-g2").await;
+    assert!(cur > prev, "set_node_dispatch pause must advance change_id");
+    prev = cur;
+
+    repo.set_node_dispatch(&SetNodeDispatchDbParams {
+        actor: admin.clone(),
+        actor_label: "Ops".into(),
+        node_ids: vec!["n-g2".into()],
+        paused: false,
+        reason: "resume test".into(),
+        category: "MANUAL".into(),
+        force_release: false,
+        now: now + 6.0,
+    })
+    .await
+    .unwrap();
+    let cur = summary_change_id(&pool, "n-g2").await;
+    assert!(
+        cur > prev,
+        "set_node_dispatch resume must advance change_id"
+    );
+    prev = cur;
+
+    // 6. Expired lease reclaim advances change_id.
+    seed_budgeted_lease(&pool, "n-g2", leased2.lease_epoch + 1, now + 10.0).await;
+    let reclaimed = repo.reclaim_if_leader(now + 20.0).await.unwrap();
+    assert_eq!(reclaimed.expired_nodes, 1);
+    let cur = summary_change_id(&pool, "n-g2").await;
+    assert!(cur > prev, "reclaim_if_leader must advance change_id");
+    prev = cur;
+
+    // 7. Replan advances change_id.
+    repo.replan_node(&admin, &serde_json::json!({"node_id": "n-g2"}), now + 25.0)
+        .await
+        .unwrap();
+    let cur = summary_change_id(&pool, "n-g2").await;
+    assert!(cur > prev, "replan_node must advance change_id");
+    prev = cur;
+
+    // 8. Rolled-back transaction leaves node_summary_changes untouched.
+    let mut tx = pool.begin_read_write().await.unwrap();
+    pm_data::summary_changes::touch_node_summary_change(&mut tx, "n-g2", "t-g2")
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    assert_eq!(
+        summary_change_id(&pool, "n-g2").await,
+        prev,
+        "rolled-back transaction must not commit summary cursor advance"
+    );
 
     pool.close().await;
     test_schema::drop(&dsn, &schema).await;

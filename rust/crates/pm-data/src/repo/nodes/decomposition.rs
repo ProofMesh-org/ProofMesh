@@ -511,6 +511,11 @@ async fn attempt(
         }
     }
 
+    let mut touched_nodes: Vec<String> = Vec::with_capacity(child_outcomes.len() + 1);
+    touched_nodes.push(req.parent_node_id.clone());
+    touched_nodes.extend(child_outcomes.iter().map(|c| c.node_id.clone()));
+    crate::summary_changes::touch_node_summary_changes(&mut tx, &touched_nodes).await?;
+
     let outcome = CommitDecompositionOutcome {
         node_id: req.parent_node_id.clone(),
         task_id: parent.task_id.clone(),

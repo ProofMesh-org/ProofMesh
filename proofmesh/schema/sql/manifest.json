@@ -166,6 +166,12 @@
       "name": "drop-clear-participant-budget-trigger",
       "sql": "migrations/0019-drop-clear-participant-budget-trigger.sql",
       "checksum": "405be2cc6f94c884266a8597e224889bf1fa57e8abd689792d2e909e445da33b"
+    },
+    {
+      "version": 20,
+      "name": "drop-summary-change-triggers",
+      "sql": "migrations/0020-drop-summary-change-triggers.sql",
+      "checksum": "b11e185f20448ce6c0e7b9ef86731142b84b4a8210bc6b669302ba2d617d9788"
     }
   ]
 }

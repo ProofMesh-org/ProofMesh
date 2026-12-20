@@ -74,13 +74,15 @@ impl LeaseReclaimer for PgRepositories {
         let expired_nodes = if expired_node_ids.is_empty() {
             0
         } else {
-            // Explicitly clear participant budget columns in the same transaction
-            // (replaces the retired `clear_participant_budget` trigger, migration 0019).
-            sqlx::query(REOPEN_EXPIRED_NODES)
+            // Explicitly clear participant budget columns and touch summary changes
+            // in the same transaction (migrations 0019 & 0020).
+            let reopened = sqlx::query(REOPEN_EXPIRED_NODES)
                 .bind(expired_node_ids.as_slice())
                 .execute(&mut *tx)
                 .await?
-                .rows_affected()
+                .rows_affected();
+            crate::summary_changes::touch_node_summary_changes(&mut tx, &expired_node_ids).await?;
+            reopened
         };
 
         // Lock expired jobs before touching their attempts. Completion and heartbeat
