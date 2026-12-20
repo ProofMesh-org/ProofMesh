@@ -72,6 +72,10 @@ impl ReadService for StubService {
             }
             _ => AuthContext::default(),
         };
+        let is_public = matches!(&self.runtime_result, Ok(info) if info.public_dashboard);
+        if !auth.authenticated() && route.public_dashboard() && !is_public {
+            return Err(DomainError::Unauthorized("bearer token required".into()));
+        }
         auth.authorize(route)?;
         Ok(auth)
     }
