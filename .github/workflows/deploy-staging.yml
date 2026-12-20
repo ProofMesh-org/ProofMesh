@@ -9,6 +9,7 @@ on:
       - '.github/workflows/deploy-staging.yml'
       - '.github/workflows/build-host.yml'
       - 'deploy/proofmesh-host-deploy.sh'
+      - 'scripts/staging_smoke.py'
   workflow_dispatch:
 
 permissions:
@@ -72,6 +73,9 @@ jobs:
     runs-on: ubuntu-latest
     environment: staging
     steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts/staging_smoke.py
       - uses: actions/download-artifact@v4
         with:
           name: pm-host-staging-release
@@ -111,9 +115,14 @@ jobs:
       - name: External health check
         env:
           STAGING_HEALTH_BASE: ${{ vars.STAGING_HEALTH_BASE || 'https://proofmesh.dwknowledge.cloud' }}
+          STAGING_MIN_PUBLIC_PROJECTS: ${{ vars.STAGING_MIN_PUBLIC_PROJECTS || '0' }}
+          STAGING_MIN_ONLINE_VERIFIERS: ${{ vars.STAGING_MIN_ONLINE_VERIFIERS || '0' }}
         run: |
           set -euo pipefail
           base="${STAGING_HEALTH_BASE%/}"
-          curl -fsS --max-time 15 "${base}/api/runtime" > /dev/null
-          curl -fsS --max-time 15 "${base}/api/cluster/live?public=1" > /dev/null
+          python3 scripts/staging_smoke.py \
+            --base "${base}" \
+            --expect-commit "${GITHUB_SHA}" \
+            --min-public-projects "${STAGING_MIN_PUBLIC_PROJECTS}" \
+            --min-online-verifiers "${STAGING_MIN_ONLINE_VERIFIERS}"
           echo "External staging health check OK (${base})"

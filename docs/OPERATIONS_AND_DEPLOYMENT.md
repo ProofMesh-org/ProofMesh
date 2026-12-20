@@ -560,6 +560,20 @@ jq -s 'group_by([.pm_route,.pm_encoding]) | map({
 | 控制台和大屏、浏览器以 `Accept: text/html` 获取 `/auth/github/account` | `127.0.0.1:3000`，可用 `PROOFMESH_WEB_UPSTREAM` 指向实际 Web 服务 | 从同一域名打开账户页面，并单独验证账户 JSON |
 | `/metrics` | Caddy 直接响应 404 | 本机采集器直连 `http://127.0.0.1:8788/metrics`，按 Host 配置认证 |
 
+### 预发外部健康检查契约（`scripts/staging_smoke.py`）
+
+`.github/workflows/deploy-staging.yml` 在发布归档并完成本机健康探活后，执行只读匿名验收脚本 `python3 scripts/staging_smoke.py --base <STAGING_HEALTH_BASE> --expect-commit <GITHUB_SHA>`（无需凭据），验证全量匿名接口契约、前端入口与已开启能力组：
+
+| 探测项 | 预期状态与载荷 | 目的 |
+| --- | --- | --- |
+| `GET /api/runtime` | `200 application/json`；含 `version`、`capabilities` 及匹配 `GITHUB_SHA` 的 `commit` | 确认发版生效且无版本漂移（#1005） |
+| `GET /api/web/bootstrap` | `200 application/json`；含 `Cache-Control: no-store` 且 `version` 与 `runtime` 一致 | 确认前端冷启动零 404（#1008） |
+| `GET /api/cluster/live?public=1`、`GET /api/site-notices`、`GET /api/models/tiers`、`GET /api/v4/projects`（开启 `projects` 时） | `200 application/json`；字段形状完整 | 确认公开大屏与匿名只读目录可用 |
+| `GET /api/health`、`/api/tasks`、`/api/leaderboard`、`/api/verifiers`（开启 `verifiers` 时）、`/api/admin/overview`（开启 `admin-control` 时）、`POST /mcp`（开启 `mcp` 时） | `401 application/json` | 同时防止已开启能力组回退 404（#1003）与鉴权门禁意外放开 |
+| `GET /api/__staging_smoke_unknown__` | `404 application/json`（`{"error":"route_not_taken_over"}`） | 防止未知 `/api/*` 路径误回退为前端 SPA HTML |
+| `GET /release.txt`、`GET /`、`GET /projects` 及入口 `/assets/*.js` | `200`；有效 hex commit、`text/html` 含 module script、JS 可下载 | 确认同域静态前端与资源完整可达 |
+| 预发数据就绪度（`online_workers` / 公开项目数） | 默认为 `0` 仅告警；配置 `STAGING_MIN_ONLINE_VERIFIERS` / `STAGING_MIN_PUBLIC_PROJECTS` > 0 时不达标即失败 | 支持按环境收紧预发基线门禁 |
+
 `pm-host` 裸启动默认监听 `127.0.0.1:8787`。已有部署采用其他监听地址时，在 **Caddy 的配置环境**中将 `PROOFMESH_ENGINE_UPSTREAM` 设为实际的 `host:port`。该变量同时切换表中所有 Engine 请求；Web 路由保持独立。
 
 **需要外部上游的功能。** 当前 `dev` 的 `pm-host` 原生处理 `submit_proof`，默认将 `submit_skeleton`、`submit_refinement` 和未接管的 GitHub OAuth 路径转发给兼容上游。需要这些功能时，先运行确实实现对应协议的可信服务，再在 **pm-host 的环境**中设置 `PROOFMESH_FALLBACK_UPSTREAM`，例如 `http://127.0.0.1:8765`。这里填写上游的直接地址；指回 Caddy 公网入口或 pm-host 本身会产生转发循环。未配置上游时，需转发的请求返回 404。当前仓库不再提供旧 Python HTTP Host 启动命令。
