@@ -1,7 +1,7 @@
 //! Composition root (`pm-host`) for the ProofMesh Rust Host control plane.
 //!
 //! This is the only crate allowed to wire `pm-data`, `pm-service`, and
-//! `pm-router` together, and the only crate allowed to depend on an HTTP client.
+//! `pm-router` together.
 
 #[cfg(unix)]
 mod archive_capacity_cli;
@@ -60,6 +60,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 #[tokio::main]
 async fn run_async() -> Result<(), Box<dyn Error>> {
     let args = std::env::args().skip(1);
+    #[cfg(unix)]
     let mut args = args.peekable();
     #[cfg(unix)]
     if args.peek().is_some_and(|arg| arg == "--replay-events") {

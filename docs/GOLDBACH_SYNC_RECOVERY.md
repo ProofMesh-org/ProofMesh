@@ -85,15 +85,15 @@ Host 以 `goldbach_host_priority_rotation` 单独保存上一次轮转的任务 
 
 同一 schema 的各副本每轮先读取共享快照。只有达到 `next_scan_at` 和 `retry_after` 两个时间点且按版本成功抢占的副本才读取上游。存储不可用时跳过本轮。抢占期间 `next_scan_at` 至少覆盖 CLI 的 120 秒超时，完成后按本轮起点和配置间隔计算。结果按抢占版本写回，迟到的成功不能清除新限流，迟到的 429 只能延长仍有效的退避。
 
-后台 loop 由 `PROOFMESH_RUST_GOLDBACH_SYNC_INTERVAL_SECS`（60–86400 秒，opt-in）启用，需要 `PROOFMESH_RUST_GOLDBACH_CLI` 指向可信 CLI 的绝对路径，站点用 `GOLDBACH_SITE`（默认 `https://www.goldbach.tech`）。`PROOFMESH_RUST_GOLDBACH_SYNC_STAGING_ALLOW` 是逗号分隔的题号前缀允许清单：命中的题目标为 `candidate` 暂存候选，其余保持 `observe` 只读观察；允许清单为空时全部只读观察。该 loop 是 Unix Host 适配器（可信 CLI 读取器是 Unix 组件），非 Unix 平台设置间隔时告警并不启动。loop 不推进两段对账水位，与旧调度器职责不同；但切换发现到 loop 前仍应遵守「不得同时启动新旧写入者」的纪律，避免上游配额双份消耗。
+> **Cutover-2B 状态（#1017）**：`pm-host` 进程内的定期缺口发现（`PROOFMESH_RUST_GOLDBACH_SYNC_*`）、全量快照自动补题（`PROOFMESH_RUST_GOLDBACH_GAPS_FILE` / `IMPORT_*`）及 `--sync-goldbach` 单轮命令均已在 Cutover-2B Slice 1 中从 `pm-host` 摘除并迁往独立 Goldbach 适配器（调用 `pm-host --sync-goldbach` 会在启动前以退出码 `1` 拒绝；切流时需从 `/etc/proofmesh/pm-host.env` 清理已退役的 15 项 `*GOLDBACH*` 与 `PROOFMESH_REPORT_SECRET` 环境变量）。下文记录的 `pm_data::goldbach_sync` 仓储与隔离 PG16 用例保留至 Slice 2；仅作只读运营快照读取的 `GET /api/goldbach/sync-health` 在本阶段仍保留。
 
-读端点 `GET /api/goldbach/sync-health`（路由组 `sync-health`，任意认证角色可读，verifier 受限）返回快照、最近 24 小时新增/停派计数与快照年龄，从不访问上游。每次实际扫描结束写一条 `sync.scan.done` checkpoint 事件，等待共享时间窗时记录 `sync.scan.deferred`。
+后台 loop 原由独立适配器的 `PROOFMESH_RUST_GOLDBACH_SYNC_INTERVAL_SECS` 等参数启用（不再由 `pm-host` 消费）。`PROOFMESH_RUST_GOLDBACH_SYNC_STAGING_ALLOW` 是逗号分隔的题号前缀允许清单：命中的题目标为 `candidate` 暂存候选，其余保持 `observe` 只读观察；允许清单为空时全部只读观察。切换发现到独立适配器前仍应遵守「不得同时启动新旧写入者」的纪律，避免上游配额双份消耗。
 
-### 全量快照自动补题（#726 片 4）
+读端点 `GET /api/goldbach/sync-health`（路由组 `sync-health`，任意认证角色可读，verifier 受限）返回快照、最近 24 小时新增/停派计数与快照年龄，从不访问上游。
 
-主站 `research/gaps.json` 的只读快照带有完整公开契约（`id`/`module`/`statement`/`imports`）与选题信号（`program`/`track`/`points_base`），不必逐题拉详情。设置 `PROOFMESH_RUST_GOLDBACH_GAPS_FILE`（绝对路径）与 `PROOFMESH_RUST_GOLDBACH_IMPORT_INTERVAL_SECS`（60–86400 秒，opt-in）后 Host 启动平台中性的补题 loop；`PROOFMESH_RUST_GOLDBACH_GAPS_REVISION` 可把主站 commit SHA 写进健康快照的 `catalogue_revision`。每 tick 先以该快照刷新健康快照（`gaps.json` 列出的条目按开放 gap 对待），再在运行时开关 `goldbach_auto_import_enabled`（`runtime_settings`，`{"enabled": true}`，默认关）打开时按选择器补题。
+### 全量快照自动补题（#726 片 4，已外移至独立适配器）
 
-选择器环境变量：`PROOFMESH_RUST_GOLDBACH_IMPORT_PROGRAMS`、`PROOFMESH_RUST_GOLDBACH_IMPORT_TRACKS`（逗号分隔，命中任一即通过对应维度）、`PROOFMESH_RUST_GOLDBACH_IMPORT_MIN_POINTS`（`points_base` 下限）、`PROOFMESH_RUST_GOLDBACH_IMPORT_MAX`（每 tick 上限，1–200，默认 25，硬上限 200）。三者都没配时**不导入任何题**（fail closed），只刷新健康。导入走共享的公开契约校验与 `goldbach_import` 暂存（`GOLDBACH_STANDBY`、`dispatch_enabled=0`、根节点、`goldbach_created` 笔记），已有同 id 任务直接跳过、不改动；同批按 `points_base` 降序取前 `MAX` 条。上一轮结果写在 `runtime_settings.goldbach_auto_import_state`（`last_run_at`/`created`/`eligible`/`skipped_existing`/`skipped_invalid`/`capped`/`last_error`），读端点把它放在 `auto_import` 并补充 `sync_lag_minutes`（扫描距今分钟数，未扫描过为 `null`）与 `coverage_ratio`（`imported_gaps / open_gaps`，开放题为 0 时为 `null`）。该 loop 不推进两段对账水位，也不退役/刷新已导入题的上游状态（另走既有全量/优先对账入口）。
+主站 `research/gaps.json` 的只读快照带有完整公开契约（`id`/`module`/`statement`/`imports`）与选题信号（`program`/`track`/`points_base`），不必逐题拉详情。原 Host 进程内消费的 `PROOFMESH_RUST_GOLDBACH_GAPS_FILE`、`PROOFMESH_RUST_GOLDBACH_IMPORT_*` 与 `PROOFMESH_RUST_GOLDBACH_GAPS_REVISION` 已从 `pm-host` 移除并移交独立适配器；`pm_data::goldbach_sync::autofill` 与下述隔离 PG16 用例在本阶段保留。
 
 在隔离 PG16 复验：
 
@@ -103,33 +103,13 @@ PROOFMESH_REQUIRE_PG_TEST=1 cargo test --locked --manifest-path rust/Cargo.toml 
 
 测试使用合成目录，不发起官方站点请求。
 
-## Gateway 多目录复核
+## Gateway 多目录复核（已外移至独立适配器）
 
-`pm_host::gateway_scan::prepare` 先固定 Gateway 进度和缓存版本，再通过注入的 `DeskReader` 依次读取每个问题的目录、同一修订的注册表和活动页。读取时不占用数据库事务。`max_active` 限制全部目录合计的活动行数。分页结果需要从偏移零再次读取，只有两轮的 ID 集合相同时才使用第二轮的内容。这个限制不约束单条响应的字节数，实际传输适配器还需限制响应大小和请求时间。
+`pm-host` 内的 `gateway_scan` 模块与对应的 `gateway_scan` 测试套件已在 #1017 Cutover-2B Slice 1 中随 Host 外联同步逻辑一并移除（迁往独立 Goldbach 适配器）。下述状态键读写与只读对账原则保留供切换期间核对 `runtime_settings`。
 
-读取中断或丢弃计划时保留旧缓存。有效的限流截止时间只写入 `goldbach_gateway_sync_state`，重启后在截止前不请求任何目录。冲突时放弃旧计划，从零重新读取。读取成功后调用者仍须逐项提供 `Resolution`，所有决定与冻结契约校验通过后才会一起提交 `goldbach_gateway_catalogue` 和 Gateway 进度。错误或过期的旧缓存不能单独用作派发凭据。
+## Unix Host 单轮命令（已从 `pm-host` 退役）
 
-用隔离的 PostgreSQL 16 数据库复验。测试中第二个目录发生故障，再次读取遇到限流，旧计划无法提交。重新连接后先验证截止前上游调用数为零，再验证截止时一次完整扫描写入三个合成 ID 的首次发现时间。
-
-```sh
-PROOFMESH_REQUIRE_PG_TEST=1 cargo test --locked --manifest-path rust/Cargo.toml -p pm-host --test gateway_scan
-```
-
-测试使用本地替身。这里没有启用生产网络适配器或定时任务。
-
-## Unix Host 单轮命令
-
-从仓库根目录构建 `cargo build --locked --manifest-path rust/Cargo.toml -p pm-host`。以下命令只适用于已迁移的独立 PG16 模式。通过受控环境设置 `PROOFMESH_DATABASE_URL`、`PROOFMESH_RUST_PG_SCHEMA` 和可信 CLI 可执行文件的绝对路径 `GOLDBACH_CLI`。命令要求显式模式，不回落到 public。CLI 必须能在自己的目录中以 `catalogue-status --problem goldbach` 输出 JSON，使用与详情请求一致的 `GOLDBACH_SITE`，默认 `https://www.goldbach.tech`。目录输出和错误合计限制 16 MiB、120 秒，单条详情限制 1 MiB、30 秒，不跟随重定向。HTTP 仅用于数字回环测试。
-
-```sh
-rust/target/debug/pm-host --sync-goldbach "$GOLDBACH_CLI"
-# 只在独立演练库或已获准的单写者窗口执行下一行
-rust/target/debug/pm-host --sync-goldbach "$GOLDBACH_CLI" --apply
-```
-
-预览读取到期轮次和上游数据，输出候选 ID 与缺失 ID，不写数据库。应用时重新读取，锁定并复核冻结契约，旧预览不构成写入授权。每次启动最多提交一个轮次。可由单个外部定时器每 15 秒调用一次，禁止与旧写入者同时运行。先全量后优先，优先每次最多 32 项。全量读取暂时不可用时允许已到期的优先检查独立提交，输出 `full_read_failed` 并以非零退出，不能将其算作全量成功。详情 HTTP 429 按 Retry-After 秒数或日期退避，无法解析时默认 60 秒。限流期间不请求上游。与旧实现不同，部分详情失败不推进对应轮次。此命令仅复核已有任务。`missing` 仅供后续经过认证的选择性补缺使用，命令不认领、不派发、不提交。
-
-在切换前后使用同一受控 psql 服务配置和目标模式，保存下面的查询结果与单轮 JSON 日志。用已提交的 `operation_id` 中的版本号核对 Host 水位，再按 `checked` 中任务 ID 和轮次时间核对状态、历史记录。无状态变化的检查可能没有新增笔记。
+`pm-host --sync-goldbach` 已在 #1017 Cutover-2B Slice 1 中退役（调用会在启动前以退出码 `1` 拒绝；`host_sync` 与 `gateway_scan` 测试套件亦已移除），周期增量缺口发现与目录同步由独立 Goldbach 适配器负责。切换前后仍可用下述只读 SQL 在目标 PG16 schema 中核对历史同步水位与笔记状态：
 
 ```sh
 psql -X -v ON_ERROR_STOP=1 -v schema="$PROOFMESH_RUST_PG_SCHEMA" <<'SQL'
@@ -147,7 +127,7 @@ SQL
 
 若有差异，暂停新定时器并等待当前进程退出，按上面的 SQL 复核后，在原有环境中只恢复旧的单实例入口 `python -m proofmesh.goldbach_sync --config "$SYNC_CONFIG" --mode two-tier --interval 300 --priority-interval 15`。不要恢复旧水位覆盖已提交的业务状态。调度器回退不撤销已经完成的任务变更。
 
-隔离复验用 `PROOFMESH_REQUIRE_PG_TEST=1 cargo test --locked --manifest-path rust/Cargo.toml -p pm-host --test host_sync --test gateway_scan`。合成 CLI 与回环响应覆盖并发全量、优先回退、预览、429、进程重启、冻结命题冲突、退役和空闲轮次。实际部署、正式站点和生产定时器未在此测试中使用。
+若需查看历史只读事件或回溯，隔离库复验仅保留数据层用例 `PROOFMESH_REQUIRE_PG_TEST=1 cargo test --locked --manifest-path rust/Cargo.toml -p pm-data --test pg_goldbach_sync --test pg_goldbach_import --test pg_goldbach_sync_scan`；退役命令拒绝行为由 `pm-host` 的 `retired_adapter_cli` 用例覆盖。
 
 ### 同快照优先轮次对照
 

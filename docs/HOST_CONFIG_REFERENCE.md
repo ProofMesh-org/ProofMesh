@@ -4,7 +4,7 @@
 
 > [!IMPORTANT]
 > - 敏感值（`PROOFMESH_DATABASE_URL`、`PROOFMESH_RUST_HOST_TOKEN`、`PROOFMESH_RUST_MEMBER_TOKENS`、`PROOFMESH_GITHUB_CLIENT_SECRET` 等）已在 `HostConfig` 与 `StaticMemberToken` 的 `Debug` 实现中统一脱敏为 `[REDACTED]`，不得写入启动日志或错误回显。
-> - Goldbach 外联配置由独立适配器管理。Host 不再启动抓题、导入、状态轮询和上报任务。切换前须确认适配器已接管，避免漏报或重复提交。
+> - Goldbach 外联配置由独立适配器管理。Host 不再启动抓题、导入、状态轮询和上报任务。切换前须确认适配器已接管，避免漏报或重复提交，并在切流时从 `/etc/proofmesh/pm-host.env` 清理已退役的 15 项 `*GOLDBACH*` 与 `PROOFMESH_REPORT_SECRET` 环境变量（其中 `planner` 能力下仍暂留 `POST /api/admin/goldbach/{catalogue,catalogue/{task_id},report}` 至 Cutover-2B Slice 2）。
 
 ---
 

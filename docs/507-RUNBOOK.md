@@ -38,7 +38,9 @@ INSERT INTO runtime_settings(name,value,version) VALUES('proofmesh_report_signer
 `proofmesh_receiver_url` 必须是 HTTPS 源（无 userinfo/query/fragment/非根路径）；
 仅字面 loopback 允许 http（测试用）。
 
-## 3. 配签名密钥与轮询器环境变量（进程环境）
+## 3. 配签名密钥与轮询器环境变量（独立 Goldbach 适配器进程环境）
+
+> **Cutover-2B 说明（#1017）**：`pm-host` 本身不再读取 `PROOFMESH_REPORT_SECRET` 与 `PROOFMESH_RUST_GOLDBACH_*`，也不再在进程内运行上报或接受状态轮询循环（切流时请从 `/etc/proofmesh/pm-host.env` 清理上述已退役变量）。外联上报、状态轮询与（若由适配器接管的）`ingest_floor_credits` 保底积分摄入统一配置在独立适配器进程环境中：
 
 ```
 PROOFMESH_REPORT_SECRET=<与主站一致的共享密钥>
@@ -48,8 +50,7 @@ PROOFMESH_RUST_GOLDBACH_CLI=<绝对路径，官方 status CLI>
 GOLDBACH_SITE=https://<main-site>
 ```
 
-轮询器只在 `PROOFMESH_RUST_GOLDBACH_STATE_DIR`、`..._ACCEPT_INTERVAL_SECS`、
-`PROOFMESH_RUST_GOLDBACH_CLI` 三者齐备且为 unix 时启动；缺任一项不启动。
+上述参数仅用于独立 Goldbach 适配器；`pm-host` 只保留通用的 `internal_score_events` 账本与只读配置，切流前须确认 `ProofMesh-Adapter-Goldbach#6/#7` 已完成保底积分摄入与上报验收。
 
 ## 4. 主站侧登记签名密钥
 

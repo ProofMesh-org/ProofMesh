@@ -141,7 +141,7 @@ async fn postgres_reflux_congestion_contract() {
         .find(|r| r.task_id == "L-b")
         .expect("L-b congested");
     assert_eq!(push.stage, CongestionStage::AwaitingPushback);
-    assert_eq!(push.recommended_action, "dispatch-goldbach");
+    assert_eq!(push.recommended_action, "adapter-dispatch");
 
     // The snapshot persists the stall clock.
     let row: String = sqlx::query_scalar("SELECT value FROM runtime_settings WHERE name=$1")
@@ -170,7 +170,7 @@ async fn postgres_reflux_congestion_contract() {
         .iter()
         .find(|r| r.task_id == "L-b")
         .expect("L-b congested");
-    assert_eq!(push.recommended_action, "reconcile-upload");
+    assert_eq!(push.recommended_action, "adapter-reconcile");
 
     // Repository read-back mirrors the persisted snapshot for the read route.
     let repo = PgRepositories::new(pool.clone());
@@ -323,7 +323,7 @@ async fn postgres_reflux_congestion_canonical_leaves_reconciled_and_cas() {
         .find(|r| r.task_id == "L-claimed")
         .expect("L-claimed awaiting pushback");
     assert_eq!(claimed.stage, CongestionStage::AwaitingPushback);
-    assert_eq!(claimed.recommended_action, "dispatch-goldbach");
+    assert_eq!(claimed.recommended_action, "adapter-dispatch");
     for id in ["L-pruned", "L-shared"] {
         let rec = snap2
             .records
