@@ -63,16 +63,56 @@ fn service_inherits_host_environment() {
 #[test]
 fn forwarded_groups_present() {
     let env = template("pm-host.env.example");
-    let routes: Vec<_> = env
+    assert!(
+        !env.lines()
+            .any(|l| l.trim().starts_with("PROOFMESH_RUST_ROUTES=")),
+        "deploy/pm-host.env.example should configure PROOFMESH_CAPABILITIES instead of legacy PROOFMESH_RUST_ROUTES"
+    );
+    let mut routes: Vec<&str> = Vec::new();
+    for token in env
         .lines()
-        .filter_map(|s| s.trim().strip_prefix("PROOFMESH_RUST_ROUTES="))
+        .filter_map(|s| s.trim().strip_prefix("PROOFMESH_CAPABILITIES="))
         .flat_map(|s| s.split(','))
         .map(str::trim)
-        .collect();
+        .filter(|s| !s.is_empty())
+    {
+        match token {
+            "core" => routes.extend([
+                "health",
+                "runtime",
+                "live",
+                "tiers",
+                "notices",
+                "tasks",
+                "metrics",
+                "verifiers",
+                "mcp",
+                "planner",
+            ]),
+            "core-read" => {
+                routes.extend(["health", "runtime", "live", "tiers", "notices", "tasks"])
+            }
+            other => routes.push(other),
+        }
+    }
     for group in [
         "health", "runtime", "live", "tiers", "notices", "tasks", "mcp",
     ] {
         assert!(routes.contains(&group), "missing route group {group}");
+    }
+    for opt_in in [
+        "admin-control",
+        "invites",
+        "agents",
+        "github-device",
+        "projects",
+        "patrol",
+        "goldbach-ops",
+    ] {
+        assert!(
+            !routes.contains(&opt_in),
+            "default template must not auto-enable opt-in capability {opt_in}"
+        );
     }
 }
 #[test]

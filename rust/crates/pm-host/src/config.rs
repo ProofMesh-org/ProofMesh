@@ -14,11 +14,11 @@ mod parsing;
 #[cfg(test)]
 mod tests;
 
-use parsing::traffic_config;
 pub(crate) use parsing::{
-    flag, load_python_member_tokens, parse_member_tier_rules, parse_member_tokens, parse_routes,
+    flag, load_python_member_tokens, parse_member_tier_rules, parse_member_tokens,
     parse_tier_rules, runtime_info, token_config,
 };
+use parsing::{resolve_capabilities, traffic_config};
 
 pub(crate) const DEFAULT_BIND_ADDR: &str = "127.0.0.1:8787";
 pub(crate) const DEFAULT_TIMEOUT_SECS: u64 = 30;
@@ -36,7 +36,10 @@ pub(crate) const DEFAULT_JOB_LEASE_TTL_SECS: u64 = 60;
 pub(crate) const DEFAULT_MCP_LEASE_TTL_SECS: u64 = 1800;
 
 /// A static member credential declared on the command line/environment.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Custom `Debug` (implemented in `parsing.rs`) redacts `token` so secrets
+/// never appear in logs or panic formatting.
+#[derive(Clone, PartialEq, Eq)]
 pub struct StaticMemberToken {
     pub member_id: String,
     pub token: String,
@@ -53,7 +56,10 @@ pub struct HealthExtras {
 }
 
 /// Host configuration resolved from the environment.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// Custom `Debug` (implemented in `parsing.rs`) redacts `database_url`,
+/// `host_token`, `github_client_secret`, and every static member token.
+#[derive(Clone, PartialEq)]
 pub struct HostConfig {
     pub bind: SocketAddr,
     pub database_url: Option<String>,
@@ -224,21 +230,7 @@ impl HostConfig {
             None => BTreeMap::new(),
         };
 
-        // `PROOFMESH_RUST_TAKEOVER` stays supported as the pre-#316 spelling.
-        let routes = match (
-            lookup("PROOFMESH_RUST_ROUTES"),
-            lookup("PROOFMESH_RUST_TAKEOVER"),
-        ) {
-            (Some(raw), Some(_)) => {
-                tracing::warn!(
-                    "PROOFMESH_RUST_TAKEOVER is deprecated; PROOFMESH_RUST_ROUTES takes precedence"
-                );
-                parse_routes(&raw, "PROOFMESH_RUST_ROUTES", false)?
-            }
-            (Some(raw), None) => parse_routes(&raw, "PROOFMESH_RUST_ROUTES", false)?,
-            (None, Some(raw)) => parse_routes(&raw, "PROOFMESH_RUST_TAKEOVER", true)?,
-            (None, None) => RouteGroup::PHASE_ONE.into_iter().collect(),
-        };
+        let routes = resolve_capabilities(&lookup)?;
 
         let allow_unwired = flag(&lookup, "PROOFMESH_RUST_ALLOW_UNWIRED");
         if database_url.is_none() && !allow_unwired {
@@ -313,6 +305,12 @@ impl HostConfig {
                     "conflicting PostgreSQL schemas: PROOFMESH_RUST_PG_SCHEMA={rust:?} and PROOFMESH_DB_SCHEMA={legacy:?}"
                 ));
             }
+        }
+        if rust_pg_schema.is_none() && legacy_pg_schema.is_some() {
+            tracing::warn!(
+                "PROOFMESH_DB_SCHEMA is deprecated; migrate to PROOFMESH_RUST_PG_SCHEMA \
+                 (see docs/HOST_CONFIG_REFERENCE.md)"
+            );
         }
         let pg_schema = rust_pg_schema.or(legacy_pg_schema);
         let pg_max_connections = match lookup("PROOFMESH_RUST_PG_MAX_CONNECTIONS") {
@@ -639,6 +637,11 @@ impl HostConfig {
         {
             match value.as_str() {
                 "1" | "true" | "yes" | "on" => {
+                    tracing::warn!(
+                        "PROOFMESH_RUST_NATIVE_VERIFICATION is deprecated and always enabled \
+                         when PostgreSQL and background tasks are active; remove it from the \
+                         Host environment (see docs/HOST_CONFIG_REFERENCE.md)"
+                    );
                     if !background_tasks || database_url.is_none() {
                         return Err(
                             "PROOFMESH_RUST_NATIVE_VERIFICATION requires PostgreSQL and \

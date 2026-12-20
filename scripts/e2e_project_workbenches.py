@@ -7,7 +7,7 @@ to either workbench process:
 1. Verifies pinned commits and byte-exact bench.json manifests against
    ``tests/cross_repo/workbenches-v1.json`` and ProofMesh fixtures.
 2. Migrates an empty PostgreSQL 16 database and starts standalone ``pm-host``
-   with ``PROOFMESH_RUST_ROUTES=health,runtime,projects``.
+   with ``PROOFMESH_CAPABILITIES=health,runtime,projects``.
 3. Binds ``parity-725`` and ``lean4-proof`` into projects ``alpha`` and ``beta``.
 4. Runs ``ProofMesh-Bench-725`` (``pm-parity-lab``) as an isolated process,
    checks deterministic excerpt & SHA-256 digests, submits with 24-way
@@ -250,7 +250,7 @@ def start_pm_host(
         "PATH": os.environ.get("PATH", ""),
         "PROOFMESH_DATABASE_URL": dsn,
         "PROOFMESH_RUST_BIND": f"127.0.0.1:{port}",
-        "PROOFMESH_RUST_ROUTES": routes,
+        "PROOFMESH_CAPABILITIES": routes,
         "PROOFMESH_RUST_BACKGROUND_TASKS": "0",
         "PROOFMESH_RUST_BACKEND": "mock",
         "PROOFMESH_RUST_PLANNER_CAN_CREATE_TASKS": "true",

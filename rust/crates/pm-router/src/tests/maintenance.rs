@@ -1,7 +1,7 @@
 use super::*;
 
-struct MaintenanceAccount {
-    enabled: std::sync::atomic::AtomicBool,
+pub(super) struct MaintenanceAccount {
+    pub(super) enabled: std::sync::atomic::AtomicBool,
     /// Artificial delay for `maintenance_enabled` (stale-probe test).
     delay_ms: std::sync::atomic::AtomicU64,
     /// When set, `maintenance_enabled` fails like an unavailable DB.

@@ -121,28 +121,29 @@ PROOFMESH_RUST_HOST_TOKEN=host-key \
 cargo run --manifest-path rust/Cargo.toml -p pm-host
 ```
 
-The host serves the routes listed in `PROOFMESH_RUST_ROUTES` (default: all six
-Phase 1 read routes). Unmatched requests usually return `404 route_not_taken_over`
-unless `PROOFMESH_FALLBACK_UPSTREAM` names a loopback Host to proxy to. That
-variable is optional: this repository no longer ships the Python Host, so there
-is no default upstream. The deployment templates fix the listener at
-`127.0.0.1:8788` (`deploy/pm-host.env.example`, matched by
-`deploy/Caddyfile.example`); the bare-cargo default below stays `8787` so a
-local run cannot collide with a deployed instance.
+The host serves the capability route groups listed in `PROOFMESH_CAPABILITIES`
+(default when unset: `core-read`, the six read-only core routes; `deploy/pm-host.env.example`
+sets `PROOFMESH_CAPABILITIES=core` for the standard 10-group control plane).
+Unmatched or disabled requests return `404 route_not_taken_over` (or
+`404 project_route_not_found` under `/api/v4/projects`). Legacy
+`PROOFMESH_RUST_ROUTES` and `PROOFMESH_RUST_TAKEOVER` remain accepted during
+migration with a startup deprecation warning. See the full inventory and
+migration guide in [HOST_CONFIG_REFERENCE.md](../docs/HOST_CONFIG_REFERENCE.md).
+The deployment templates fix the listener at `127.0.0.1:8788`
+(`deploy/pm-host.env.example`, matched by `deploy/Caddyfile.example`); the
+bare-cargo default below stays `8787` so a local run cannot collide with a
+deployed instance.
 
 The [project pilot](../docs/PROJECT_WORKBENCHES.md) requires the `projects`
-route group. The Host always reserves `/api/v4/projects` and its subpaths.
-When disabled, they return `404 project_route_not_found` locally, even if a
-fallback upstream is configured.
+capability. The Host always reserves `/api/v4/projects` and its subpaths.
+When disabled, they return `404 project_route_not_found` locally.
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `PROOFMESH_RUST_BIND` | `127.0.0.1:8787` | Listen address (loopback unless `PROOFMESH_RUST_ALLOW_PUBLIC_BIND=1`); `deploy/pm-host.env.example` pins `127.0.0.1:8788` to match the Caddy template |
 | `PROOFMESH_DATABASE_URL` | — | PostgreSQL 16 DSN; startup fails without it unless `PROOFMESH_RUST_ALLOW_UNWIRED=1` |
-| `PROOFMESH_FALLBACK_UPSTREAM` | — | Optional loopback Host base URL for requests no route group takes over (loopback unless `PROOFMESH_RUST_ALLOW_REMOTE_UPSTREAM=1`); unset answers `404 route_not_taken_over` |
-| `PROOFMESH_RUST_ROUTES` | all six | Comma-separated route groups. Unset enables only `health,runtime,live,tiers,notices,tasks`. Optional groups include `metrics,verifiers,mcp,planner,projects`. Use `none` to disable all selectable groups. Legacy alias `PROOFMESH_RUST_TAKEOVER` |
-| `PROOFMESH_RUST_TIMEOUT_SECS` | `30` | Deadline for the Rust-native read routes |
-| `PROOFMESH_RUST_FALLBACK_TIMEOUT_SECS` | `300` | Deadline for requests forwarded to the Python Host; `0` removes it |
+| `PROOFMESH_CAPABILITIES` | `core-read` (6 read routes) | Comma-separated capability bundles (`core`, `core-read`, `goldbach-ops`, `none`) and individual route groups (`projects`, `patrol`, `admin-control`, `invites`, `agents`, `github-device`, etc.). Legacy aliases `PROOFMESH_RUST_ROUTES` and `PROOFMESH_RUST_TAKEOVER` emit a deprecation warning |
+| `PROOFMESH_RUST_TIMEOUT_SECS` | `30` | Deadline for HTTP requests |
 | `PROOFMESH_RUST_HOST_TOKEN` / `PROOFMESH_TOKEN` | — | Host token (planner); `PROOFMESH_TOKEN` is the Python Host's `--token` default |
 | `PROOFMESH_RUST_MEMBER_TOKENS` | — | Member credentials: `member_id:token:role[,role];...` (a token may contain `:`) |
 | `PROOFMESH_TOKENS` / `PROOFMESH_TOKENS_FILE` | — | Python-shaped JSON roster (`{"secret": {"member_id": .., "role": ..}}`), read when `PROOFMESH_RUST_MEMBER_TOKENS` is unset |
@@ -161,7 +162,7 @@ fallback upstream is configured.
 
 A deployment whose `PROOFMESH_DATABASE_URL` is set needs no static credential: member tokens and GitHub sessions enrolled in PostgreSQL authenticate normally. `PROOFMESH_RUST_ALLOW_UNWIRED=1` without a database still requires one static source.
 
-Forwarded requests keep a 300 s router deadline by default so a hung upstream cannot hold a connection forever; raise `PROOFMESH_RUST_FALLBACK_TIMEOUT_SECS` (or set it to `0`) if `/mcp` compiles routinely take longer.
+For the full 74-variable inventory (core startup, operations/traffic/archive, Goldbach topic adapter keys, and legacy compatibility aliases), see [docs/HOST_CONFIG_REFERENCE.md](../docs/HOST_CONFIG_REFERENCE.md).
 
 If the Host shares an environment file with a Worker, keep the Worker's `PROOFMESH_TOKEN` out of the Host's environment: the Host reads that variable as a planner host token.
 

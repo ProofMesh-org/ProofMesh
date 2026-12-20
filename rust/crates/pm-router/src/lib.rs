@@ -58,7 +58,30 @@ pub struct RuntimeFlags {
     pub open_registration: Option<bool>,
 }
 
-/// Route groups the Rust Host can take over from the Python Host.
+/// Architectural classification of a [`RouteGroup`], separating core host
+/// surfaces from security-restricted account/admin controls, optional
+/// platform modules, and topic adapters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RouteCategory {
+    /// Safe read-only core endpoints enabled by default when no capability
+    /// list is configured.
+    CoreRead,
+    /// Standard host control-plane endpoints (`metrics`, `verifiers`, `mcp`,
+    /// `planner`), included in the `core` capability bundle.
+    CoreControl,
+    /// Security-restricted account, invitation, agent-slot, and admin
+    /// surfaces; always explicit opt-in and never implied by `core`.
+    AccountAdminOptIn,
+    /// Optional platform business modules (`projects`, `patrol`); explicit
+    /// opt-in.
+    OptionalBusiness,
+    /// Topic-specific read-only status adapters (`sync-health`,
+    /// `reflux-congestion`, `task-breaker`); explicit opt-in via
+    /// `goldbach-ops` or individual tokens until externalized.
+    TopicAdapter,
+}
+
+/// Selectable capability route groups mounted by the ProofMesh Rust Host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RouteGroup {
     Health,
@@ -67,15 +90,15 @@ pub enum RouteGroup {
     ModelsTiers,
     SiteNotices,
     Tasks,
-    /// Phase 4 opt-in: `POST /api/invites/redeem`.
+    /// Opt-in account route: `POST /api/invites/redeem`.
     Invites,
-    /// Phase 4 opt-in: `/api/me/agents` and sub-routes.
+    /// Opt-in account route: `/api/me/agents` and sub-routes.
     ProverAgents,
-    /// Phase 4 opt-in: `/api/admin/{invites,tokens,notices,maintenance,settings}`.
+    /// Opt-in admin control plane: `/api/admin/{invites,tokens,notices,maintenance,settings}`.
     AdminControl,
-    /// Phase 4 opt-in (#416 E): GitHub device flow — `/auth/github/device/*`.
+    /// Opt-in GitHub device flow (#416 E): `/auth/github/device/*`.
     GitHubDevice,
-    /// Result patrol slice (#642): `/api/patrol/*` queue, digest and the
+    /// Opt-in result patrol slice (#642): `/api/patrol/*` queue, digest and the
     /// planner-gated review/run writes.
     Patrol,
     /// Goldbach sync-health slice (#726): `GET /api/goldbach/sync-health`,
@@ -98,9 +121,11 @@ pub enum RouteGroup {
 }
 
 impl RouteGroup {
-    /// Phase 1 read-only route groups enabled by default when `PROOFMESH_RUST_ROUTES`
-    /// is unset. Phase 2-4 write routes stay opt-in for staged cutover.
-    pub const PHASE_ONE: [Self; 6] = [
+    /// Safe read-only core route groups enabled by default when neither
+    /// `PROOFMESH_CAPABILITIES` nor legacy `PROOFMESH_RUST_ROUTES` is set.
+    /// Write, admin, optional business, and topic-adapter routes stay explicit
+    /// opt-in so a bare startup never exposes write surfaces unintentionally.
+    pub const CORE_READ: [Self; 6] = [
         Self::Health,
         Self::Runtime,
         Self::ClusterLive,
@@ -109,9 +134,46 @@ impl RouteGroup {
         Self::Tasks,
     ];
 
-    /// Every route group wired in this build (Phase 1 reads, Phase 2 `/metrics` &
-    /// verifiers, Phase 3 `/mcp` & verification jobs, Phase 4 Planner writes,
-    /// the #642 patrol slice, the #726 sync-health slice and the project pilot).
+    /// Legacy alias for [`Self::CORE_READ`] kept for internal and test
+    /// callers during route-config convergence.
+    pub const PHASE_ONE: [Self; 6] = Self::CORE_READ;
+
+    /// Standard host capability bundle (`PROOFMESH_CAPABILITIES=core`):
+    /// core read routes plus the four core control-plane groups
+    /// (`metrics`, `verifiers`, `mcp`, `planner`). Excludes security-restricted
+    /// account/admin groups, optional modules (`projects`, `patrol`), and
+    /// topic adapters.
+    pub const STANDARD_CORE: [Self; 10] = [
+        Self::Health,
+        Self::Runtime,
+        Self::ClusterLive,
+        Self::ModelsTiers,
+        Self::SiteNotices,
+        Self::Tasks,
+        Self::Metrics,
+        Self::Verifiers,
+        Self::Mcp,
+        Self::Planner,
+    ];
+
+    /// Security-restricted account and admin route groups; always explicit
+    /// opt-in and never implied by `core`.
+    pub const ACCOUNT_ADMIN_OPT_IN: [Self; 4] = [
+        Self::Invites,
+        Self::ProverAgents,
+        Self::AdminControl,
+        Self::GitHubDevice,
+    ];
+
+    /// Optional platform business modules; always explicit opt-in.
+    pub const OPTIONAL_BUSINESS: [Self; 2] = [Self::Projects, Self::Patrol];
+
+    /// Topic-specific Goldbach operational read routes (`goldbach-ops` bundle);
+    /// explicit opt-in until externalized by the adapter boundary (#877).
+    pub const GOLDBACH_OPS: [Self; 3] =
+        [Self::SyncHealth, Self::RefluxCongestion, Self::TaskBreaker];
+
+    /// Every route group wired in this build.
     pub const ALL: [Self; 19] = [
         Self::Health,
         Self::Runtime,
@@ -135,6 +197,28 @@ impl RouteGroup {
     ];
 
     pub const PHASE_FOUR: [Self; 3] = [Self::Invites, Self::ProverAgents, Self::AdminControl];
+
+    /// Returns the architectural [`RouteCategory`] for this route group.
+    pub const fn category(self) -> RouteCategory {
+        match self {
+            Self::Health
+            | Self::Runtime
+            | Self::ClusterLive
+            | Self::ModelsTiers
+            | Self::SiteNotices
+            | Self::Tasks => RouteCategory::CoreRead,
+            Self::Metrics | Self::Verifiers | Self::Mcp | Self::Planner => {
+                RouteCategory::CoreControl
+            }
+            Self::Invites | Self::ProverAgents | Self::AdminControl | Self::GitHubDevice => {
+                RouteCategory::AccountAdminOptIn
+            }
+            Self::Projects | Self::Patrol => RouteCategory::OptionalBusiness,
+            Self::SyncHealth | Self::RefluxCongestion | Self::TaskBreaker => {
+                RouteCategory::TopicAdapter
+            }
+        }
+    }
 
     /// Primary path owned by this route group.
     pub fn path(self) -> &'static str {
@@ -161,8 +245,7 @@ impl RouteGroup {
         }
     }
 
-    /// Configuration token for this route group, matching
-    /// `PROOFMESH_RUST_ROUTES`.
+    /// Canonical capability token for this route group.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Health => "health",
@@ -187,7 +270,7 @@ impl RouteGroup {
         }
     }
 
-    /// Parses a configuration token.
+    /// Parses a single route group token.
     pub fn parse(value: &str) -> Result<Self, String> {
         match value.trim() {
             "health" => Ok(Self::Health),
@@ -210,6 +293,20 @@ impl RouteGroup {
             "planner" => Ok(Self::Planner),
             "projects" => Ok(Self::Projects),
             other => Err(format!("unknown route group {other:?}")),
+        }
+    }
+
+    /// Expands a `PROOFMESH_CAPABILITIES` token (either a named capability
+    /// bundle such as `core`, `core-read`, or `goldbach-ops`, or an individual
+    /// [`RouteGroup`] token) into its constituent route groups.
+    pub fn expand_capability_token(value: &str) -> Result<Vec<Self>, String> {
+        match value.trim() {
+            "core" => Ok(Self::STANDARD_CORE.to_vec()),
+            "core-read" => Ok(Self::CORE_READ.to_vec()),
+            "goldbach-ops" => Ok(Self::GOLDBACH_OPS.to_vec()),
+            other => Self::parse(other)
+                .map(|group| vec![group])
+                .map_err(|_| format!("unknown capability or route group {other:?}")),
         }
     }
 }

@@ -2,6 +2,7 @@
 //! projection helpers for `pm-host::config`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
 use pm_domain::{RuntimeEndpoints, RuntimeInfo, HOST_VERSION, SERVICE_NAME};
 use pm_router::{RouteGroup, TrafficConfig, TrafficMode};
@@ -63,6 +64,97 @@ pub(crate) fn flag(lookup: &impl Fn(&str) -> Option<String>, key: &str) -> bool 
             || value.eq_ignore_ascii_case("yes")
             || value.eq_ignore_ascii_case("on")
     })
+}
+
+/// Resolves enabled route capabilities with precedence:
+/// `PROOFMESH_CAPABILITIES > PROOFMESH_RUST_ROUTES > PROOFMESH_RUST_TAKEOVER`.
+///
+/// Unset defaults to [`RouteGroup::CORE_READ`] (6 read-only core endpoints) so
+/// a bare startup never exposes write, admin, optional business, or topic
+/// adapter surfaces accidentally.
+pub(super) fn resolve_capabilities(
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<BTreeSet<RouteGroup>, String> {
+    let caps = lookup("PROOFMESH_CAPABILITIES");
+    let legacy_routes = lookup("PROOFMESH_RUST_ROUTES");
+    let legacy_takeover = lookup("PROOFMESH_RUST_TAKEOVER");
+
+    if let Some(raw) = caps {
+        if legacy_routes.is_some() {
+            tracing::warn!(
+                "PROOFMESH_RUST_ROUTES is deprecated and ignored because PROOFMESH_CAPABILITIES \
+                 is set; remove PROOFMESH_RUST_ROUTES (see docs/HOST_CONFIG_REFERENCE.md)"
+            );
+        }
+        if legacy_takeover.is_some() {
+            tracing::warn!(
+                "PROOFMESH_RUST_TAKEOVER is deprecated and ignored because PROOFMESH_CAPABILITIES \
+                 is set; remove PROOFMESH_RUST_TAKEOVER (see docs/HOST_CONFIG_REFERENCE.md)"
+            );
+        }
+        return parse_capabilities(&raw, "PROOFMESH_CAPABILITIES");
+    }
+
+    match (legacy_routes, legacy_takeover) {
+        (Some(raw), Some(_)) => {
+            tracing::warn!(
+                "PROOFMESH_RUST_ROUTES and PROOFMESH_RUST_TAKEOVER are deprecated; \
+                 PROOFMESH_RUST_ROUTES takes precedence — migrate to PROOFMESH_CAPABILITIES \
+                 (for example PROOFMESH_CAPABILITIES=core; see docs/HOST_CONFIG_REFERENCE.md)"
+            );
+            parse_routes(&raw, "PROOFMESH_RUST_ROUTES", false)
+        }
+        (Some(raw), None) => {
+            tracing::warn!(
+                "PROOFMESH_RUST_ROUTES is deprecated; migrate to PROOFMESH_CAPABILITIES \
+                 (for example PROOFMESH_CAPABILITIES=core; see docs/HOST_CONFIG_REFERENCE.md)"
+            );
+            parse_routes(&raw, "PROOFMESH_RUST_ROUTES", false)
+        }
+        (None, Some(raw)) => {
+            tracing::warn!(
+                "PROOFMESH_RUST_TAKEOVER is deprecated; migrate to PROOFMESH_CAPABILITIES \
+                 (for example PROOFMESH_CAPABILITIES=core; see docs/HOST_CONFIG_REFERENCE.md)"
+            );
+            parse_routes(&raw, "PROOFMESH_RUST_TAKEOVER", true)
+        }
+        (None, None) => Ok(RouteGroup::CORE_READ.into_iter().collect()),
+    }
+}
+
+pub(crate) fn parse_capabilities(raw: &str, source: &str) -> Result<BTreeSet<RouteGroup>, String> {
+    let raw = raw.trim();
+    if raw.eq_ignore_ascii_case("none") {
+        return Ok(BTreeSet::new());
+    }
+    if raw.is_empty() {
+        return Err(format!(
+            "{source} is empty; set `none` to disable all selectable route groups or `core` for the standard host surface"
+        ));
+    }
+    let parts: Vec<&str> = raw.split(',').collect();
+    let mut routes = BTreeSet::new();
+    for (index, part) in parts.iter().enumerate() {
+        let part = part.trim();
+        if part.is_empty() {
+            if index + 1 == parts.len() {
+                continue;
+            }
+            return Err(format!("invalid {source} {raw:?}; empty capability name"));
+        }
+        if matches!(part, "research-closeout" | "closeout") {
+            tracing::warn!(
+                source,
+                capability = part,
+                "ignoring retired route group; remove it from the Host environment"
+            );
+            continue;
+        }
+        for group in RouteGroup::expand_capability_token(part)? {
+            routes.insert(group);
+        }
+    }
+    Ok(routes)
 }
 
 pub(crate) fn parse_routes(
@@ -510,5 +602,95 @@ pub(crate) fn token_config(config: &HostConfig) -> StaticTokenConfig {
         public_dashboard: config.public_dashboard,
         github_login: config.github_login,
         github_enforced: config.github_enforced,
+    }
+}
+
+impl fmt::Debug for StaticMemberToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StaticMemberToken")
+            .field("member_id", &self.member_id)
+            .field("token", &"[REDACTED]")
+            .field("roles", &self.roles)
+            .finish()
+    }
+}
+
+impl fmt::Debug for HostConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HostConfig")
+            .field("bind", &self.bind)
+            .field(
+                "database_url",
+                &self.database_url.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("trust_proxy_hops", &self.trust_proxy_hops)
+            .field("routes", &self.routes)
+            .field("timeout", &self.timeout)
+            .field("traffic", &self.traffic)
+            .field("public_live_cache", &self.public_live_cache)
+            .field("l1_sandbox", &self.l1_sandbox)
+            .field("unsafe_host_l1", &self.unsafe_host_l1)
+            .field("tier_overrides", &self.tier_overrides)
+            .field("member_tier_overrides", &self.member_tier_overrides)
+            .field("allow_unwired", &self.allow_unwired)
+            .field("metacognition", &self.metacognition)
+            .field("client_artifacts_hosted", &self.client_artifacts_hosted)
+            .field("github_login", &self.github_login)
+            .field("open_registration", &self.open_registration)
+            .field("github_enforced", &self.github_enforced)
+            .field("github_origin", &self.github_origin)
+            .field("github_client_id", &self.github_client_id)
+            .field(
+                "github_client_secret",
+                &self.github_client_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("public_dashboard", &self.public_dashboard)
+            .field(
+                "host_token",
+                &self.host_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("member_tokens", &self.member_tokens)
+            .field("pg_schema", &self.pg_schema)
+            .field("pg_max_connections", &self.pg_max_connections)
+            .field("pg_statement_timeout", &self.pg_statement_timeout)
+            .field("backend", &self.backend)
+            .field("verifier_baseline_policy", &self.verifier_baseline_policy)
+            .field("reclaim_interval", &self.reclaim_interval)
+            .field("patrol_interval", &self.patrol_interval)
+            .field("goldbach_sync_interval", &self.goldbach_sync_interval)
+            .field("goldbach_cli", &self.goldbach_cli)
+            .field("goldbach_site", &self.goldbach_site)
+            .field(
+                "goldbach_sync_staging_allow",
+                &self.goldbach_sync_staging_allow,
+            )
+            .field("goldbach_state_dir", &self.goldbach_state_dir)
+            .field(
+                "goldbach_accepted_interval",
+                &self.goldbach_accepted_interval,
+            )
+            .field("goldbach_gaps_file", &self.goldbach_gaps_file)
+            .field("goldbach_gaps_revision", &self.goldbach_gaps_revision)
+            .field(
+                "goldbach_auto_import_interval",
+                &self.goldbach_auto_import_interval,
+            )
+            .field(
+                "goldbach_auto_import_policy",
+                &self.goldbach_auto_import_policy,
+            )
+            .field("queue_poll_interval", &self.queue_poll_interval)
+            .field("background_tasks", &self.background_tasks)
+            .field("worker_stale_window", &self.worker_stale_window)
+            .field("job_lease_ttl", &self.job_lease_ttl)
+            .field("signature_index", &self.signature_index)
+            .field("toolkit_catalog", &self.toolkit_catalog)
+            .field("mcp_lease_ttl", &self.mcp_lease_ttl)
+            .field(
+                "max_active_leases_per_member",
+                &self.max_active_leases_per_member,
+            )
+            .field("planner_can_create_tasks", &self.planner_can_create_tasks)
+            .finish()
     }
 }

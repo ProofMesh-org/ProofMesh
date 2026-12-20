@@ -230,7 +230,7 @@ def run(args, stack):
                PROOFMESH_RUST_ALLOW_PUBLIC_BIND="1", PROOFMESH_RUST_PG_SCHEMA=schema,
                PROOFMESH_RUST_HOST_TOKEN=secrets.token_urlsafe(32), PROOFMESH_RUST_GITHUB_LOGIN="1",
                PROOFMESH_RUST_GITHUB_ENFORCED="1", PROOFMESH_OPEN_REGISTRATION="1",
-               PROOFMESH_RUST_ROUTES="health,runtime,tasks,mcp,verifiers,github-device",
+               PROOFMESH_CAPABILITIES="health,runtime,tasks,mcp,verifiers,github-device",
                PROOFMESH_RUST_BACKEND="lean", PROOFMESH_RUST_L1_SANDBOX="remote",
                RUST_LOG="error")
     def start_host():

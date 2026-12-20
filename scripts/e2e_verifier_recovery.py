@@ -41,7 +41,7 @@ def host_environment(dsn, token):
     return {
         "PROOFMESH_DATABASE_URL": dsn,
         "PROOFMESH_RUST_BACKEND": "mock",
-        "PROOFMESH_RUST_ROUTES": "health,runtime,verifiers,live",
+        "PROOFMESH_CAPABILITIES": "health,runtime,verifiers,live",
         "PROOFMESH_RUST_PUBLIC_DASHBOARD": "true",
         "PROOFMESH_RUST_BACKGROUND_TASKS": "0",
         "PROOFMESH_RUST_MEMBER_TOKENS": f"Fixture:{token}:trusted_verifier",
@@ -317,7 +317,7 @@ class Lab:
         port = loopback_port()
         config = dict(self.env, PROOFMESH_RUST_BIND=f"127.0.0.1:{port}")
         if reject:
-            config["PROOFMESH_RUST_ROUTES"] = "fixture_not_a_route"
+            config["PROOFMESH_CAPABILITIES"] = "fixture_not_a_route"
         proc = sp.Popen(
             [self.options.host], env=config, stdout=sp.PIPE, stderr=sp.STDOUT
         )
