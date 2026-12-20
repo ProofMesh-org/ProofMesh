@@ -8,11 +8,10 @@
 use crate::LiveResponse;
 use async_trait::async_trait;
 use pm_domain::{
-    AdminMemberTokenRecord, AdminSetting, CreateInviteInput, CreateTaskInput, CreatedInvite,
-    DeviceActivateSpec, DevicePollOutcome, DeviceStartOutcome, DomainError, ForceReleaseNodeResult,
-    GitHubAccountRead, GoldbachCatalogue, InviteRecord, IssuedDevice, MaintenanceState,
-    PlannerActor, ProverAttachResult, ProverConfigureCommand, ProverInstancesSnapshot,
-    ProverPulseResult, PublishNoticeInput, RedeemInviteInput, RedeemedToken, RuntimeInfo,
+    AdminMemberTokenRecord, AdminSetting, CreatePatInput, CreateTaskInput, CreatedPat, DomainError,
+    ForceReleaseNodeResult, GitHubAccountRead, GoldbachCatalogue, MaintenanceState,
+    MemberPatRecord, PlannerActor, ProverAttachResult, ProverConfigureCommand,
+    ProverInstancesSnapshot, ProverPulseResult, PublishNoticeInput, RuntimeInfo,
     SetNodeGuidanceResult, SetNodeRoutingInput, SetNodeRoutingResult, SiteNoticeRecord,
     TaskPolicyMetadata, TaskQuery, UpdateTaskPolicyInput,
 };
@@ -351,27 +350,11 @@ pub trait SettingsControlService: Send + Sync {
     ) -> Result<AdminSetting, DomainError>;
 }
 
-/// Phase 4 account, Prover instance, invite/token, and admin control service boundary.
+/// Account, Prover instance, Personal Access Token (`pmt_`), GitHub account, and admin control boundary.
 ///
 /// Implemented in the composition root (`pm-host`) so `pm-router` stays free of `pm-data`/`sqlx`.
 #[async_trait]
 pub trait AccountControlService: Send + Sync {
-    async fn join_github(
-        &self,
-        _secret: &str,
-        _input: pm_domain::GitHubJoinInput,
-        _open: bool,
-        _now: f64,
-    ) -> Result<pm_domain::GitHubMembership, DomainError> {
-        Err(account_unwired())
-    }
-
-    async fn redeem_invite(
-        &self,
-        input: RedeemInviteInput,
-        now: f64,
-    ) -> Result<RedeemedToken, DomainError>;
-
     async fn prover_snapshot(
         &self,
         auth: &AuthContext,
@@ -409,25 +392,49 @@ pub trait AccountControlService: Send + Sync {
         now: f64,
     ) -> Result<ProverPulseResult, DomainError>;
 
-    async fn list_invites(
+    async fn list_own_pats(
         &self,
-        auth: &AuthContext,
-        now: f64,
-    ) -> Result<Vec<InviteRecord>, DomainError>;
+        _auth: &AuthContext,
+        _now: f64,
+    ) -> Result<Vec<MemberPatRecord>, DomainError> {
+        Err(account_unwired())
+    }
 
-    async fn create_invite(
+    async fn create_pat(
         &self,
-        auth: &AuthContext,
-        input: CreateInviteInput,
-        now: f64,
-    ) -> Result<CreatedInvite, DomainError>;
+        _auth: &AuthContext,
+        _input: CreatePatInput,
+        _now: f64,
+    ) -> Result<CreatedPat, DomainError> {
+        Err(account_unwired())
+    }
 
-    async fn revoke_invite(
+    async fn revoke_own_pat(
         &self,
-        auth: &AuthContext,
-        invite_id: &str,
-        now: f64,
-    ) -> Result<InviteRecord, DomainError>;
+        _auth: &AuthContext,
+        _token_id: &str,
+        _now: f64,
+    ) -> Result<MemberPatRecord, DomainError> {
+        Err(account_unwired())
+    }
+
+    async fn github_account(
+        &self,
+        _bearer: &str,
+        _body: Value,
+        _now: f64,
+    ) -> Result<GitHubAccountRead, DomainError> {
+        Err(account_unwired())
+    }
+
+    async fn manage_github(
+        &self,
+        _auth: &AuthContext,
+        _body: Value,
+        _now: f64,
+    ) -> Result<Value, DomainError> {
+        Err(account_unwired())
+    }
 
     async fn list_member_tokens(
         &self,
@@ -449,13 +456,6 @@ pub trait AccountControlService: Send + Sync {
         trusted: bool,
         now: f64,
     ) -> Result<AdminMemberTokenRecord, DomainError>;
-
-    async fn promote_github_verifier(
-        &self,
-        auth: &AuthContext,
-        input: &pm_domain::PromoteGitHubVerifier,
-        now: f64,
-    ) -> Result<u64, DomainError>;
 
     async fn publish_notice(
         &self,
@@ -506,13 +506,6 @@ fn account_unwired() -> DomainError {
 
 #[async_trait]
 impl AccountControlService for UnwiredAccountControlService {
-    async fn redeem_invite(
-        &self,
-        _input: RedeemInviteInput,
-        _now: f64,
-    ) -> Result<RedeemedToken, DomainError> {
-        Err(account_unwired())
-    }
     async fn prover_snapshot(
         &self,
         _auth: &AuthContext,
@@ -555,29 +548,6 @@ impl AccountControlService for UnwiredAccountControlService {
     ) -> Result<ProverPulseResult, DomainError> {
         Err(account_unwired())
     }
-    async fn list_invites(
-        &self,
-        _auth: &AuthContext,
-        _now: f64,
-    ) -> Result<Vec<InviteRecord>, DomainError> {
-        Err(account_unwired())
-    }
-    async fn create_invite(
-        &self,
-        _auth: &AuthContext,
-        _input: CreateInviteInput,
-        _now: f64,
-    ) -> Result<CreatedInvite, DomainError> {
-        Err(account_unwired())
-    }
-    async fn revoke_invite(
-        &self,
-        _auth: &AuthContext,
-        _invite_id: &str,
-        _now: f64,
-    ) -> Result<InviteRecord, DomainError> {
-        Err(account_unwired())
-    }
     async fn list_member_tokens(
         &self,
         _auth: &AuthContext,
@@ -600,14 +570,6 @@ impl AccountControlService for UnwiredAccountControlService {
         _trusted: bool,
         _now: f64,
     ) -> Result<AdminMemberTokenRecord, DomainError> {
-        Err(account_unwired())
-    }
-    async fn promote_github_verifier(
-        &self,
-        _auth: &AuthContext,
-        _input: &pm_domain::PromoteGitHubVerifier,
-        _now: f64,
-    ) -> Result<u64, DomainError> {
         Err(account_unwired())
     }
     async fn publish_notice(
@@ -634,63 +596,4 @@ impl AccountControlService for UnwiredAccountControlService {
     ) -> Result<MaintenanceState, DomainError> {
         Err(account_unwired())
     }
-}
-
-/// Phase 4 GitHub device-flow boundary (`/auth/github/device/*` plus the
-/// account and membership actions, #416 E).
-///
-/// Implemented in the composition root (`pm-host`) over
-/// `pm_service::GitHubDeviceFlowService`; `pm-router` never sees the outbound
-/// GitHub client or the storage layer.
-#[async_trait]
-pub trait DeviceFlowControlService: Send + Sync {
-    /// `POST /auth/github/device/start` — stateless GitHub device/code proxy.
-    async fn device_start(&self) -> Result<DeviceStartOutcome, DomainError> {
-        Err(device_flow_unwired())
-    }
-    /// `POST /auth/github/device/poll` — device-grant exchange.
-    async fn device_poll(
-        &self,
-        _device_code: &str,
-        _now: f64,
-    ) -> Result<DevicePollOutcome, DomainError> {
-        Err(device_flow_unwired())
-    }
-    /// `POST /auth/github/device/activate` — enroll devices with a setup bearer.
-    async fn device_activate(
-        &self,
-        _bearer: &str,
-        _devices: Vec<DeviceActivateSpec>,
-        _now: f64,
-    ) -> Result<BTreeMap<String, IssuedDevice>, DomainError> {
-        Err(device_flow_unwired())
-    }
-    async fn manage_github(
-        &self,
-        _actor: &str,
-        _bearer: &str,
-        _body: Value,
-        _now: f64,
-    ) -> Result<Value, DomainError> {
-        Err(device_flow_unwired())
-    }
-    async fn github_account(
-        &self,
-        _bearer: &str,
-        _body: Value,
-        _now: f64,
-    ) -> Result<GitHubAccountRead, DomainError> {
-        Err(device_flow_unwired())
-    }
-}
-
-/// Fail-closed default used when the device flow is not wired; every method
-/// inherits the trait default (503).
-pub struct UnwiredDeviceFlowService;
-
-#[async_trait]
-impl DeviceFlowControlService for UnwiredDeviceFlowService {}
-
-fn device_flow_unwired() -> DomainError {
-    DomainError::ServiceUnavailable("GitHub device flow is not wired".into())
 }

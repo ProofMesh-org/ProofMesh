@@ -99,7 +99,6 @@ fn config() -> StaticTokenConfig {
             },
         )]
         .into(),
-        ..Default::default()
     }
 }
 
@@ -124,9 +123,17 @@ async fn resolve(
 }
 
 #[tokio::test]
-async fn dashboard_and_legacy_policy() {
-    run_pg(|pool, repo| async move {
-        let svc = AuthService::new(repo.clone(), config());
+async fn dashboard_and_static_tokens() {
+    run_pg(|_pool, repo| async move {
+        let mut cfg = config();
+        cfg.members.insert(
+            "maintainer-key".into(),
+            StaticMember {
+                member_id: "Grace".into(),
+                roles: vec!["maintainer".into()],
+            },
+        );
+        let svc = AuthService::new(repo.clone(), cfg);
         assert!(!svc
             .resolve_identity(Credentials::Anonymous, 100.)
             .await
@@ -139,38 +146,12 @@ async fn dashboard_and_legacy_policy() {
         ));
         let host = resolve(&svc, "host-key").await.unwrap();
         assert!(host.trusted_verifier && host.planner() && host.member_id.is_none());
-        sqlx::query("INSERT INTO github_policy (singleton, legacy_deadline) VALUES (1, 101.)")
-            .execute(pool.pool())
-            .await
-            .unwrap();
-        assert_eq!(
-            resolve(&svc, "member-key")
-                .await
-                .unwrap()
-                .member_id
-                .as_deref(),
-            Some("Ada")
-        );
-        sqlx::query(
-            "INSERT INTO github_members \
-             (github_id, login, member_id, roles, joined_at, legacy_blocked) \
-             VALUES (1, 'ada', 'ada', '[]', 1., 1)",
-        )
-        .execute(pool.pool())
-        .await
-        .unwrap();
-        assert!(matches!(
-            resolve(&svc, "member-key").await,
-            Err(DomainError::Unauthorized(_))
-        ));
-        sqlx::query("UPDATE github_policy SET legacy_deadline = 100. WHERE singleton = 1")
-            .execute(pool.pool())
-            .await
-            .unwrap();
-        assert!(matches!(
-            resolve(&svc, "host-key").await,
-            Err(DomainError::Unauthorized(_))
-        ));
+        let ada = resolve(&svc, "member-key").await.unwrap();
+        assert_eq!(ada.member_id.as_deref(), Some("Ada"));
+        assert_eq!(ada.primary_role.as_deref(), Some("prover"));
+        let grace = resolve(&svc, "maintainer-key").await.unwrap();
+        assert_eq!(grace.member_id.as_deref(), Some("Grace"));
+        assert!(grace.planner());
     })
     .await;
 }
@@ -218,12 +199,8 @@ async fn dynamic_grants_precedence_trust_and_revocation() {
 }
 
 #[tokio::test]
-async fn github_sessions_require_current_grants_and_devices_narrow_them() {
+async fn github_sessions_and_pats_require_current_grants() {
     run_pg(|pool, repo| async move {
-        sqlx::query("INSERT INTO github_policy (singleton, legacy_deadline) VALUES (1, 80.)")
-            .execute(pool.pool())
-            .await
-            .unwrap();
         sqlx::query(
             "INSERT INTO github_members (github_id, login, member_id, roles, joined_at) \
              VALUES (1, 'ada', 'Ada', '[\"admin\"]', 1.)",
@@ -231,48 +208,46 @@ async fn github_sessions_require_current_grants_and_devices_narrow_them() {
         .execute(pool.pool())
         .await
         .unwrap();
-        for key in ["pm_web_test", "pm_recovery_test"] {
-            sqlx::query(
-                "INSERT INTO github_sessions (session_hash, github_id, login, expires_at) \
-                 VALUES ($1, 1, 'ada', 101.)",
-            )
-            .bind(hash(key))
-            .execute(pool.pool())
-            .await
-            .unwrap();
-        }
-        for key in ["pm_dev_test", "pm_device_test"] {
-            sqlx::query(
-                "INSERT INTO github_devices (github_id, name, role, token_hash) \
-                 VALUES (1, $1, 'planner', $2)",
-            )
-            .bind(key)
-            .bind(hash(key))
-            .execute(pool.pool())
-            .await
-            .unwrap();
-        }
+        sqlx::query(
+            "INSERT INTO github_sessions (session_hash, github_id, login, expires_at) \
+             VALUES ($1, 1, 'ada', 101.)",
+        )
+        .bind(hash("pm_web_test"))
+        .execute(pool.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO member_tokens \
+             (token_id, token_hash, token_hint, member_id, role, roles, label, created_at, expires_at) \
+             VALUES ('pat_1', $1, 'pmt_..test', 'Ada', 'planner', '[\"planner\"]', 'cli', 50., 105.)",
+        )
+        .bind(hash("pmt_test"))
+        .execute(pool.pool())
+        .await
+        .unwrap();
         let svc = AuthService::new(repo, config());
-        for key in ["pm_web_test", "pm_recovery_test"] {
-            let ctx = resolve(&svc, key).await.unwrap();
-            assert!(ctx.roles.contains("admin") && ctx.trusted_verifier);
-            assert!(matches!(
-                svc.resolve_identity(Credentials::Bearer(key), 101.).await,
-                Err(DomainError::Unauthorized(_))
-            ));
-        }
-        for key in ["pm_dev_test", "pm_device_test"] {
-            assert_eq!(
-                resolve(&svc, key).await.unwrap().roles,
-                ["planner".to_owned()].into()
-            );
-        }
-        sqlx::query("UPDATE github_members SET roles = '[\"prover\"]' WHERE github_id = 1")
+        let ctx = resolve(&svc, "pm_web_test").await.unwrap();
+        assert!(ctx.roles.contains("admin") && ctx.trusted_verifier);
+        assert!(matches!(
+            svc.resolve_identity(Credentials::Bearer("pm_web_test"), 101.)
+                .await,
+            Err(DomainError::Unauthorized(_))
+        ));
+        assert_eq!(
+            resolve(&svc, "pmt_test").await.unwrap().roles,
+            ["planner".to_owned()].into()
+        );
+        assert!(matches!(
+            svc.resolve_identity(Credentials::Bearer("pmt_test"), 105.)
+                .await,
+            Err(DomainError::Unauthorized(_))
+        ));
+        sqlx::query("UPDATE github_members SET roles = '[]' WHERE github_id = 1")
             .execute(pool.pool())
             .await
             .unwrap();
         assert!(matches!(
-            resolve(&svc, "pm_dev_test").await,
+            resolve(&svc, "pmt_test").await,
             Err(DomainError::Unauthorized(_))
         ));
     })

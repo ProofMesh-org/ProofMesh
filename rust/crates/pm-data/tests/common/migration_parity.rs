@@ -193,15 +193,15 @@ async fn check_upgrade_shape(conn: &mut sqlx::PgConnection) {
             .unwrap();
     assert!(
         dropped.is_none(),
-        "migration 0025 must drop verifier_workers"
+        "migration 0026 must drop verifier_workers"
     );
 }
 
 pub async fn upgrade_from_three(pool: &PgPoolHandle, bundle: &SchemaMigrationBundle) {
     let db = pool.pool();
     let before = recorded_versions(pool).await;
-    // Recreate a clean v3 snapshot so historical migrations 0004..0025 execute
-    // against their original base DDL before migration 0025 drops verifier tables.
+    // Recreate a clean v3 snapshot so historical migrations 0004..0026 execute
+    // against their original base DDL before migrations 0025/0026 drop retired tables.
     sqlx::raw_sql(&bundle.base_schema)
         .execute(db)
         .await

@@ -6,14 +6,12 @@ use axum::body::Body;
 use axum::http::{header, HeaderMap, Request, StatusCode};
 use http_body_util::BodyExt;
 use pm_domain::{
-    DeviceActivateSpec, DevicePollOutcome, DeviceStartOutcome, DomainError, GitHubAccountRead,
-    IssuedDevice, RuntimeEndpoints, RuntimeInfo, TaskQuery, HOST_VERSION, SERVICE_NAME,
+    DomainError, RuntimeEndpoints, RuntimeInfo, TaskQuery, HOST_VERSION, SERVICE_NAME,
 };
 use pm_service::auth::{AuthContext, Credentials, ReadRoute};
 use pm_service::live::LiveSnapshot;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Mutex;
 use tower::ServiceExt;
 
 struct StubService {
@@ -551,10 +549,7 @@ async fn runtime_serves_the_full_python_payload_with_etag_and_304() {
     assert_eq!(payload["client_artifacts_hosted"], false);
     assert_eq!(payload["endpoints"]["runtime"], "/api/runtime");
     assert_eq!(payload["endpoints"]["web_bootstrap"], "/api/web/bootstrap");
-    assert_eq!(
-        payload["endpoints"]["auth_github_device_activate"],
-        "/auth/github/device/activate"
-    );
+    assert_eq!(payload["endpoints"]["me_tokens"], "/api/me/tokens");
 
     let etag = header_text(&headers, "etag");
     assert_weak_etag(&etag);
@@ -942,10 +937,7 @@ async fn every_wired_group_is_registered_by_build_router() {
             RouteGroup::Mcp
                 | RouteGroup::Planner
                 | RouteGroup::Projects
-                | RouteGroup::Invites
                 | RouteGroup::ProverAgents
-                | RouteGroup::AdminControl
-                | RouteGroup::GitHubDevice
         ) {
             Request::builder()
                 .method("POST")
@@ -2891,77 +2883,31 @@ async fn catalogue_policy_preserves_caller_planner_actor_role() {
 }
 
 #[tokio::test]
-async fn invite_rate_limit_is_shared_across_requests_and_scoped_by_peer() {
-    use axum::extract::ConnectInfo;
-    use std::net::SocketAddr;
-
-    let app = build_router(state_with(&[RouteGroup::Invites]));
-    let request = |ip: &str| {
-        let mut request = post_json("/api/invites/redeem", None, json!({}));
-        request
-            .extensions_mut()
-            .insert(ConnectInfo(ip.parse::<SocketAddr>().unwrap()));
-        request
-    };
-    for _ in 0..20 {
-        let (status, _, _) = call(app.clone(), request("192.0.2.1:1000")).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-    }
-    let (status, _, _) = call(app.clone(), request("192.0.2.1:2000")).await;
-    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
-    let (status, _, _) = call(app, request("192.0.2.2:2000")).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-}
-
-#[tokio::test]
 async fn phase_four_routes_require_opt_in_and_enforce_rbac() {
     // Default Phase 1 route set leaves Phase 4 endpoints unregistered (404).
     let default_app = build_router(state());
-    let post_redeem = Request::builder()
-        .method("POST")
-        .uri("/api/invites/redeem")
-        .body(Body::from("{}"))
-        .unwrap();
-    let (status, _, _) = call(default_app, post_redeem).await;
+    let (status, _, _) = call(default_app, request_with_token("/api/me/tokens", "member")).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
     // Opting in enables Phase 4 routes natively with RBAC & validation.
     let phase4_routes: BTreeSet<RouteGroup> = RouteGroup::PHASE_FOUR.into_iter().collect();
     let phase4_state = state().with_routes(phase4_routes);
-    let promotion = "/api/admin/github/promote-verifier";
     let app = build_router(phase4_state);
-    assert_eq!(
-        call(app.clone(), request("/api/invites/redeem")).await.0,
-        StatusCode::NOT_FOUND
-    );
-    assert_eq!(
-        call(app.clone(), request(promotion)).await.0,
-        StatusCode::NOT_FOUND
-    );
     for path in [
-        "/api/admin/invites/a/b/revoke",
         "/api/admin/tokens/a/b/trust",
         "/api/admin/tokens//revoke",
+        "/api/me/tokens/a/b/revoke",
     ] {
         let (status, _, body) = call(app.clone(), post_json(path, Some("admin"), json!({}))).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
         assert_eq!(json(&body)["error"], "route_not_taken_over", "{path}");
     }
-    let (status, _, _) = call(app.clone(), post_json(promotion, Some("member"), json!({}))).await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    let invalid = json!({
-        "github_id": 7,
-        "member_id": "test",
-        "expected_roles": ["draft_verifier"],
-        "roles": ["admin"]
-    });
-    let (status, _, _) = call(app.clone(), post_json(promotion, Some("planner"), invalid)).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
 
-    // Malformed JSON on POST /api/invites/redeem -> 400
+    // Malformed JSON / wrong content-type / oversized body on POST /api/me/tokens
     let bad_json = Request::builder()
         .method("POST")
-        .uri("/api/invites/redeem")
+        .uri("/api/me/tokens")
+        .header(header::AUTHORIZATION, "Bearer member")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from("{not-json"))
         .unwrap();
@@ -2970,18 +2916,12 @@ async fn phase_four_routes_require_opt_in_and_enforce_rbac() {
 
     let missing_type = Request::builder()
         .method("POST")
-        .uri("/api/invites/redeem")
+        .uri("/api/me/tokens")
+        .header(header::AUTHORIZATION, "Bearer member")
         .body(Body::from("{}"))
         .unwrap();
     let (status, _, _) = call(app.clone(), missing_type).await;
     assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
-    let oversized = post_json(
-        "/api/invites/redeem",
-        None,
-        json!({"code": "x".repeat(4096)}),
-    );
-    let (status, _, _) = call(app.clone(), oversized).await;
-    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
 
     let (status, _, _) = call(
         app.clone(),
@@ -3000,7 +2940,7 @@ async fn phase_four_routes_require_opt_in_and_enforce_rbac() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
-    // Non-admin member calling /api/admin/maintenance -> 403
+    // Non-admin member calling /api/admin/maintenance or /api/admin/github -> 403
     let non_admin = Request::builder()
         .method("POST")
         .uri("/api/admin/maintenance")
@@ -3008,6 +2948,13 @@ async fn phase_four_routes_require_opt_in_and_enforce_rbac() {
         .body(Body::from(r#"{"enabled":true}"#))
         .unwrap();
     let (status, _, _) = call(app.clone(), non_admin).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, _, _) = call(
+        app.clone(),
+        post_json("/api/admin/github", Some("member"), json!({})),
+    )
+    .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 
     // Missing bearer on /api/me/agents/heartbeat -> 401
@@ -3018,335 +2965,4 @@ async fn phase_four_routes_require_opt_in_and_enforce_rbac() {
         .unwrap();
     let (status, _, _) = call(app, no_auth).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-}
-
-// -------------------------------------------------------------------------
-// GitHub device flow (#416 E)
-// -------------------------------------------------------------------------
-
-fn device_post(uri: &str, payload: Value) -> Request<Body> {
-    Request::builder()
-        .method("POST")
-        .uri(uri)
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(payload.to_string()))
-        .expect("request")
-}
-
-fn device_post_auth(uri: &str, payload: Value, token: &str) -> Request<Body> {
-    Request::builder()
-        .method("POST")
-        .uri(uri)
-        .header(header::CONTENT_TYPE, "application/json")
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .body(Body::from(payload.to_string()))
-        .expect("request")
-}
-
-/// Configurable device-flow stub mirroring the Python wire shapes; the
-/// activate method reproduces the service's setup-prefix gate so the
-/// router-level 403 stays testable without storage.
-struct StubDeviceFlow {
-    account_expired: bool,
-    activate_calls: Mutex<Vec<(String, usize)>>,
-    poll_codes: Mutex<Vec<String>>,
-}
-
-impl StubDeviceFlow {
-    fn ok() -> Self {
-        Self {
-            account_expired: false,
-            activate_calls: Mutex::new(Vec::new()),
-            poll_codes: Mutex::new(Vec::new()),
-        }
-    }
-    fn account_expired() -> Self {
-        Self {
-            account_expired: true,
-            ..Self::ok()
-        }
-    }
-}
-
-#[async_trait::async_trait]
-impl DeviceFlowControlService for StubDeviceFlow {
-    async fn device_start(&self) -> Result<DeviceStartOutcome, DomainError> {
-        Ok(DeviceStartOutcome {
-            device_code: "dev-code".into(),
-            user_code: "ABCD-1234".into(),
-            expires_in: 900,
-            interval: 5,
-        })
-    }
-    async fn device_poll(
-        &self,
-        device_code: &str,
-        _now: f64,
-    ) -> Result<DevicePollOutcome, DomainError> {
-        self.poll_codes
-            .lock()
-            .unwrap()
-            .push(device_code.to_string());
-        Ok(DevicePollOutcome::Approved {
-            setup_token: "pm_setup_test".into(),
-            device_token_version: 1,
-        })
-    }
-    async fn device_activate(
-        &self,
-        bearer: &str,
-        devices: Vec<DeviceActivateSpec>,
-        _now: f64,
-    ) -> Result<BTreeMap<String, IssuedDevice>, DomainError> {
-        self.activate_calls
-            .lock()
-            .unwrap()
-            .push((bearer.to_string(), devices.len()));
-        if !bearer.starts_with("pm_setup_") {
-            return Err(DomainError::Forbidden("device sign-in required".into()));
-        }
-        let mut issued = BTreeMap::new();
-        for spec in &devices {
-            issued.insert(
-                spec.role.clone(),
-                IssuedDevice {
-                    token: format!("pm_device_{}", spec.role),
-                    member_id: "Ada".into(),
-                    role: spec.role.clone(),
-                },
-            );
-        }
-        Ok(issued)
-    }
-    async fn github_account(
-        &self,
-        _bearer: &str,
-        body: Value,
-        _now: f64,
-    ) -> Result<GitHubAccountRead, DomainError> {
-        if self.account_expired {
-            return Err(DomainError::Forbidden("GitHub session expired".into()));
-        }
-        if body != json!({}) {
-            return Err(DomainError::BadRequest(
-                "GitHub account already bound".into(),
-            ));
-        }
-        Ok(GitHubAccountRead {
-            work: pm_domain::empty_github_work(),
-            verifier_history: vec![],
-            verifier_mode: "remote".into(),
-            github_id: 42,
-            login: "octo".into(),
-            member_id: Some("Ada".into()),
-            roles: vec!["prover".into()],
-            pending: None,
-            devices: vec![],
-        })
-    }
-}
-
-fn device_flow_state(flow: Arc<dyn DeviceFlowControlService>) -> AppState {
-    state_with(&[RouteGroup::GitHubDevice]).with_device_flow_service(flow)
-}
-
-#[tokio::test]
-async fn device_flow_full_chain_matches_the_python_wire() {
-    let flow = Arc::new(StubDeviceFlow::ok());
-    let app = build_router(device_flow_state(flow.clone()));
-
-    // device/start: anonymous 200 with the four GitHub fields.
-    let (status, _, body) = call(
-        app.clone(),
-        device_post("/auth/github/device/start", json!({})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    let payload = json(&body);
-    assert_eq!(payload["device_code"], "dev-code");
-    assert_eq!(payload["user_code"], "ABCD-1234");
-    assert_eq!(payload["expires_in"], 900);
-    assert_eq!(payload["interval"], 5);
-
-    // device/poll: approved with the one-time setup bearer.
-    let (status, _, body) = call(
-        app.clone(),
-        device_post(
-            "/auth/github/device/poll",
-            json!({"device_code": "dev-code"}),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    let payload = json(&body);
-    assert_eq!(payload["status"], "approved");
-    assert_eq!(payload["setup_token"], "pm_setup_test");
-    assert_eq!(payload["device_token_version"], 1);
-    assert_eq!(
-        *flow.poll_codes.lock().unwrap(),
-        vec!["dev-code".to_string()]
-    );
-
-    // device/activate single form: 201 answering issued[role] directly.
-    let (status, _, body) = call(
-        app.clone(),
-        device_post_auth(
-            "/auth/github/device/activate",
-            json!({"role": "prover", "name": "laptop"}),
-            "pm_setup_test",
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    let payload = json(&body);
-    assert_eq!(payload["token"], "pm_device_prover");
-    assert_eq!(payload["member_id"], "Ada");
-    assert_eq!(payload["role"], "prover");
-
-    // device/activate batch form: 201 answering the whole issued map.
-    let (status, _, body) = call(
-        app.clone(),
-        device_post_auth(
-            "/auth/github/device/activate",
-            json!({"devices": [{"role": "prover", "name": "laptop"}]}),
-            "pm_setup_test",
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    let payload = json(&body);
-    assert_eq!(payload["prover"]["token"], "pm_device_prover");
-    assert_eq!(payload["prover"]["member_id"], "Ada");
-
-    // account read segment: 200 with the session view.
-    let (status, _, body) = call(
-        app,
-        device_post_auth("/auth/github/account", json!({}), "pm_setup_test"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    let payload = json(&body);
-    assert_eq!(payload["github_id"], 42);
-    assert_eq!(payload["login"], "octo");
-    assert_eq!(payload["member_id"], "Ada");
-    assert_eq!(payload["roles"], json!(["prover"]));
-}
-
-#[tokio::test]
-async fn device_routes_share_the_invite_rate_limit() {
-    let flow = Arc::new(StubDeviceFlow::ok());
-    let app = build_router(device_flow_state(flow));
-    // The gate allows 20 attempts per 60s per IP (old server.py:1039);
-    // the 21st call must answer 429 with the Python error body.
-    let mut status = StatusCode::OK;
-    let mut body = Vec::new();
-    for _ in 0..21 {
-        let (next, _, payload) = call(
-            app.clone(),
-            device_post("/auth/github/device/start", json!({})),
-        )
-        .await;
-        status = next;
-        body = payload;
-    }
-    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(
-        json(&body)["error"],
-        "too many invite attempts; try again later"
-    );
-}
-
-#[tokio::test]
-async fn device_activate_without_setup_bearer_is_403() {
-    let flow = Arc::new(StubDeviceFlow::ok());
-    let app = build_router(device_flow_state(flow));
-    let (status, _, body) = call(
-        app,
-        device_post(
-            "/auth/github/device/activate",
-            json!({"role": "prover", "name": "laptop"}),
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(json(&body)["error"], "device sign-in required");
-}
-
-#[tokio::test]
-async fn account_read_with_expired_session_is_403() {
-    let flow = Arc::new(StubDeviceFlow::account_expired());
-    let app = build_router(device_flow_state(flow));
-    let (status, _, body) = call(
-        app,
-        device_post_auth("/auth/github/account", json!({}), "pm_setup_expired"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(json(&body)["error"], "GitHub session expired");
-}
-
-#[tokio::test]
-async fn device_account_never_forwards_registration_or_legacy_binding() {
-    let app = build_router(device_flow_state(Arc::new(StubDeviceFlow::ok())));
-    for input in [
-        json!({"member_id":"Ada","code":"sample","roles":["prover"]}),
-        json!({"token":"test-only"}),
-    ] {
-        let (status, _, body) = call(
-            app.clone(),
-            device_post_auth("/auth/github/account", input.clone(), "pm_setup_test"),
-        )
-        .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(json(&body)["error"], "GitHub account already bound");
-    }
-    let (status, _, body) = call(
-        app,
-        device_post_auth("/auth/github/account", json!({}), "pm_setup_test"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(json(&body)["member_id"], "Ada");
-}
-
-#[tokio::test]
-async fn device_account_rejects_unavailable_actions_and_bad_poll_payloads() {
-    let flow = Arc::new(StubDeviceFlow::ok());
-    let app = build_router(device_flow_state(flow));
-
-    // Setup sessions cannot revoke devices.
-    let (status, _, body) = call(
-        app.clone(),
-        device_post_auth(
-            "/auth/github/account",
-            json!({"revoke_device": 1}),
-            "pm_setup_test",
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(json(&body)["error"], "GitHub account already bound");
-    // poll without a string device_code fails like the Python string().
-    let (status, _, body) = call(
-        app.clone(),
-        device_post("/auth/github/device/poll", json!({})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(
-        json(&body)["error"],
-        "invalid device_code (maximum 512 bytes)"
-    );
-}
-
-#[tokio::test]
-async fn device_flow_group_gates_device_routes() {
-    let off = build_router(state_with(&[RouteGroup::Runtime]));
-    let (status, _, _) = call(off, device_post("/auth/github/device/start", json!({}))).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    // Unwired service answers 503 instead of pretending to work.
-    let app = build_router(state_with(&[RouteGroup::GitHubDevice]));
-    let (status, _, body) = call(app, device_post("/auth/github/device/start", json!({}))).await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(json(&body)["error"], "GitHub device flow is not wired");
 }

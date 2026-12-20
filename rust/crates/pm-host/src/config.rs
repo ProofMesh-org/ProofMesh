@@ -88,13 +88,10 @@ pub struct HostConfig {
     pub deployed_at: Option<String>,
     pub github_login: bool,
     pub open_registration: bool,
-    pub github_enforced: bool,
-    /// Canonical browser origin. Device-only installations may omit it.
+    /// Canonical browser origin (`PROOFMESH_ORIGIN`).
     pub github_origin: Option<String>,
-    /// GitHub App credentials shared by browser and device flows
-    /// (`PROOFMESH_GITHUB_CLIENT_ID`/`PROOFMESH_GITHUB_CLIENT_SECRET`, the
-    /// same variables the Python Host reads). `None` when neither is set;
-    /// setting only one is a configuration error (Python `App.configured`).
+    /// GitHub OAuth credentials (`PROOFMESH_GITHUB_CLIENT_ID`/`PROOFMESH_GITHUB_CLIENT_SECRET`).
+    /// `None` when neither is set; setting only one is a configuration error.
     pub github_client_id: Option<String>,
     pub github_client_secret: Option<String>,
     pub public_dashboard: bool,
@@ -327,10 +324,6 @@ impl HostConfig {
                 )
             }),
         };
-        let github_enforced = flag(&lookup, "PROOFMESH_RUST_GITHUB_ENFORCED");
-        // Python `github_auth.App.configured`: both unset disables GitHub
-        // login; exactly one set is a startup error rather than a silent
-        // half-configuration.
         let github_client_id = lookup("PROOFMESH_GITHUB_CLIENT_ID")
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty());
@@ -346,13 +339,6 @@ impl HostConfig {
                         .into(),
                 );
             }
-        }
-        if routes.contains(&RouteGroup::GitHubDevice) && github_client_id.is_some() && !github_login
-        {
-            return Err(
-                "github-device with a configured GitHub App requires PROOFMESH_RUST_GITHUB_LOGIN=1"
-                    .into(),
-            );
         }
         let rust_pg_schema = lookup("PROOFMESH_RUST_PG_SCHEMA")
             .map(|value| value.trim().to_string())
@@ -614,7 +600,6 @@ impl HostConfig {
             deployed_at,
             github_login,
             open_registration,
-            github_enforced,
             github_origin,
             github_client_id,
             github_client_secret,

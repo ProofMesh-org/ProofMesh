@@ -199,9 +199,15 @@
     },
     {
       "version": 25,
+      "name": "simplify-identity-tables",
+      "sql": "migrations/0025-simplify-identity-tables.sql",
+      "checksum": "6669266dbe167717efb890eba305cb1e267a39be83652f3d153edaf5f2d10918"
+    },
+    {
+      "version": 26,
       "name": "drop-verifier-tables",
-      "sql": "migrations/0025-drop-verifier-tables.sql",
-      "checksum": "9b8ebbd37de094e0fe228ff11cf6884968512b10197829489832365e0b990e20"
+      "sql": "migrations/0026-drop-verifier-tables.sql",
+      "checksum": "84f7661389d39757f8dfdb347515c1a4f09d9a772d13f1c4572acde5a8ff7c93"
     }
   ]
 }

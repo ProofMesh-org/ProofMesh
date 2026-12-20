@@ -137,6 +137,12 @@ async fn run_contract(
         "oauth_clients",
         "oauth_authorization_codes",
         "oauth_tokens",
+        "invite_codes",
+        "github_requests",
+        "github_policy",
+        "github_legacy_usage",
+        "github_devices",
+        "github_audit",
         "verifier_worker_owners",
         "verifier_worker_instances",
         "verifier_workers",
@@ -166,6 +172,28 @@ async fn run_contract(
             .unwrap();
         assert!(found.is_none(), "retired table {retired} must be dropped");
     }
+    let pat_columns: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM information_schema.columns \
+          WHERE table_schema = current_schema() AND table_name = 'member_tokens' \
+            AND column_name IN ('label', 'expires_at')",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(pat_columns, 2, "migration 25 PAT columns missing");
+    let retired_columns: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM information_schema.columns \
+          WHERE table_schema = current_schema() \
+            AND ((table_name = 'member_tokens' AND column_name = 'invite_id') \
+              OR (table_name = 'github_members' AND column_name = 'legacy_blocked'))",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        retired_columns, 0,
+        "migration 25 retired identity columns must be dropped"
+    );
     let audit_trigger_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) \
            FROM pg_trigger t \
@@ -216,7 +244,7 @@ async fn run_contract(
             .unwrap();
     assert!(
         resurrected.is_none(),
-        "second apply must not resurrect tables dropped by migration 0025"
+        "second apply must not resurrect tables dropped by migration 0026"
     );
 
     // Empty-board housekeeping must really acquire leadership. A standby
@@ -516,7 +544,7 @@ async fn run_legacy_repair_contract(
             .unwrap();
     assert!(
         dropped_owner_table.is_none(),
-        "migration 0025 must drop verifier_worker_owners after historical repair"
+        "migration 0026 must drop verifier_worker_owners after historical repair"
     );
     let proposal_status: String = sqlx::query_scalar(
         "SELECT status FROM replan_proposals WHERE proposal_id='repair_proposal'",

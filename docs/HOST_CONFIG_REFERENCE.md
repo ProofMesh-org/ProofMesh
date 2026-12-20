@@ -8,15 +8,15 @@
 
 ---
 
-## 一、19 组路由能力分类与安全边界
+## 一、17 组路由能力分类与安全边界
 
-`pm-router` 将全部 19 个 `RouteGroup` 划分为 5 个架构类别（`RouteCategory`），以 `PROOFMESH_CAPABILITIES` 统一配置。**未设置任何能力变量时，Host 默认仅开放 6 组只读核心路由（`core-read`），不会意外暴露写入口、管理台或课题路由。**
+`pm-router` 将全部 17 个 `RouteGroup` 划分为 5 个架构类别（`RouteCategory`），以 `PROOFMESH_CAPABILITIES` 统一配置。**未设置任何能力变量时，Host 默认仅开放 6 组只读核心路由（`core-read`），不会意外暴露写入口、管理台或课题路由。**
 
-| 能力类别 (`RouteCategory`) | 包含的 `RouteGroup`（共 19 组） | 预设包 / 开启方式 | 默认与访问控制说明 |
+| 能力类别 (`RouteCategory`) | 包含的 `RouteGroup`（共 17 组） | 预设包 / 开启方式 | 默认与访问控制说明 |
 | --- | --- | --- | --- |
 | **CoreRead（核心只读，6 组）** | `health`, `runtime`, `live`, `tiers`, `notices`, `tasks` | `core-read`（未配置时默认） | 公开大屏开启时 `runtime`/`live?public=1`/`tiers`/`notices` 支持匿名只读；`runtime` 同时挂载匿名只读的 `GET /api/web/bootstrap`（`no-store`）；`health` 与 `tasks` 始终要求已认证身份；Verifier 角色受限。 |
 | **CoreControl（核心控制面，4 组）** | `metrics`, `verifiers`, `mcp`, `planner` | 随 `core` 预设包一起启用（`core` = 6 CoreRead + 4 CoreControl = 10 组） | `metrics` 仅限 Admin；`verifiers` 区分 Worker 与 Admin；`mcp` 拒绝匿名和纯 Verifier；`planner` 写接口要求 Planner/Admin。 |
-| **AccountAdminOptIn（账号与管理，4 组）** | `invites`, `agents`, `admin-control`, `github-device` | **必须显式逐项 opt-in**，永不随 `core` 开启 | `admin-control` 仅限 Admin 或 Host 令牌（具名普通 Planner 403）；`agents` 要求登录成员；`github-device` 搭配 GitHub App 时要求同时开启 `PROOFMESH_RUST_GITHUB_LOGIN=1`。 |
+| **AccountAdminOptIn（账号与管理，2 组）** | `agents`, `admin-control` | **必须显式逐项 opt-in**，永不随 `core` 开启 | `admin-control` 仅限 Admin 或 Host 令牌（具名普通 Planner 403）；`agents` 要求登录成员（启用 GitHub 网页登录时 `/api/me/tokens*` 也自动开放给已登录成员）。已退役的 `invites` 与 `github-device` 在配置中将被告警忽略。 |
 | **OptionalBusiness（可选业务模块，2 组）** | `projects`, `patrol` | **必须显式 opt-in** | `projects` 关闭时本地返回 `404 project_route_not_found`，开启后写接口需认证；`patrol` 读需登录，写（`review`/`run`）限 Planner/Admin 且 Cookie 写校验同源。 |
 | **TopicAdapter（课题适配器，3 组）** | `sync-health`, `reflux-congestion`, `task-breaker` | `goldbach-ops` 预设包或逐项 opt-in | 只读运营快照，要求已认证非 Verifier 身份；待 `#877` 外移至独立适配器后退役。 |
 
@@ -38,9 +38,9 @@ PROOFMESH_CAPABILITIES  >  PROOFMESH_RUST_ROUTES  >  PROOFMESH_RUST_TAKEOVER  > 
 - **推荐写法**：
   - 最小只读验证：不设置 `PROOFMESH_CAPABILITIES`（仅 6 组只读）或显式设置 `PROOFMESH_CAPABILITIES=core-read`。
   - 标准生产控制面（对齐 `deploy/pm-host.env.example`）：`PROOFMESH_CAPABILITIES=core`。
-  - 按需叠加可选能力：`PROOFMESH_CAPABILITIES=core,projects,patrol,admin-control,agents,github-device`。
+  - 按需叠加可选能力：`PROOFMESH_CAPABILITIES=core,projects,patrol,admin-control,agents`。
   - 禁用全部可选路由组：`PROOFMESH_CAPABILITIES=none`。
-- **兼容与告警**：仍设置 `PROOFMESH_RUST_ROUTES` 或 `PROOFMESH_RUST_TAKEOVER` 时，Host 会继续按旧语义解析并在启动日志输出 `WARN` 迁移提示；若同时设置了 `PROOFMESH_CAPABILITIES`，旧变量将被忽略并输出告警。已退役的 `research-closeout` / `closeout` 仍以告警方式忽略，不会放开其他默认路由。
+- **兼容与告警**：仍设置 `PROOFMESH_RUST_ROUTES` 或 `PROOFMESH_RUST_TAKEOVER` 时，Host 会继续按旧语义解析并在启动日志输出 `WARN` 迁移提示；若同时设置了 `PROOFMESH_CAPABILITIES`，旧变量将被忽略并输出告警。已退役的 `research-closeout` / `closeout` / `invites` / `github-device` 仍以告警方式忽略，不会放开其他默认路由。
 - **回滚方式**：如部署脚本暂未切换，可将 `PROOFMESH_CAPABILITIES` 删去并恢复原 `PROOFMESH_RUST_ROUTES=...` 重启 `pm-host`，行为与旧版完全等价。
 
 ---
@@ -86,7 +86,6 @@ PROOFMESH_CAPABILITIES  >  PROOFMESH_RUST_ROUTES  >  PROOFMESH_RUST_TAKEOVER  > 
 | `PROOFMESH_RUST_TIMEOUT_SECS` | `30` | `config.rs` | HTTP 请求硬超时秒数；保留（运维） |
 | `PROOFMESH_RUST_PUBLIC_LIVE_CACHE_SECS` | `2` | `config.rs` | 匿名大屏快照缓存秒数（`0..=3600`）；保留（运维） |
 | `PROOFMESH_RUST_ALLOW_UNWIRED` | `false` | `config.rs` | 无数据库演示/只读启动开关（须配合静态凭据或 GitHub 登录）；保留（运维） |
-| `PROOFMESH_RUST_GITHUB_ENFORCED` | `false` | `config.rs` | 强制旧令牌白名单策略；保留（运维） |
 | `PROOFMESH_RUST_L1_SANDBOX` | `remote` | `config.rs` | `/api/health` 上报的 L1 沙箱模式；保留（运维） |
 | `PROOFMESH_RUST_UNSAFE_HOST_L1` | `false` | `config.rs` | `/api/health` 上报的非安全本机 L1 标志；保留（运维） |
 | `PROOFMESH_RUST_METACOGNITION` | `false` | `config.rs` | `/api/runtime` 与 `/api/web/bootstrap` 暴露的元认知标志；保留（运维） |

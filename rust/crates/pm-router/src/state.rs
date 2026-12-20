@@ -6,7 +6,6 @@ pub struct AppState {
     pub(super) service: Arc<dyn ReadService>,
     pub(super) projects: Option<Arc<dyn pm_service::projects::ProjectApi>>,
     pub(super) account_service: Arc<dyn AccountControlService>,
-    pub(super) device_flow: Arc<dyn DeviceFlowControlService>,
     pub(super) trust_proxy_hops: usize,
     pub(super) invite_attempts: Arc<std::sync::Mutex<routes::account::InviteAttempts>>,
     pub(super) metrics: Option<Arc<dyn MetricsService>>,
@@ -51,7 +50,6 @@ impl AppState {
             service,
             projects: None,
             account_service: Arc::new(UnwiredAccountControlService),
-            device_flow: Arc::new(UnwiredDeviceFlowService),
             invite_attempts: Default::default(),
             trust_proxy_hops: 0,
             metrics: None,
@@ -83,15 +81,6 @@ impl AppState {
     /// Attaches the Phase 4 account/admin service boundary.
     pub fn with_account_service(mut self, account_service: Arc<dyn AccountControlService>) -> Self {
         self.account_service = account_service;
-        self
-    }
-
-    /// Attaches the Phase 4 GitHub device-flow boundary (`/auth/github/device/*`).
-    pub fn with_device_flow_service(
-        mut self,
-        device_flow: Arc<dyn DeviceFlowControlService>,
-    ) -> Self {
-        self.device_flow = device_flow;
         self
     }
 
@@ -234,10 +223,6 @@ impl AppState {
                     .unwrap_or(false)
             }
         }
-    }
-
-    pub fn device_flow(&self) -> &dyn DeviceFlowControlService {
-        self.device_flow.as_ref()
     }
 
     pub fn metrics(&self) -> Option<&dyn MetricsService> {

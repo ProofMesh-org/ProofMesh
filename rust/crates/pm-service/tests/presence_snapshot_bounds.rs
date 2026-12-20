@@ -91,7 +91,6 @@ fn config() -> StaticTokenConfig {
             },
         )]
         .into(),
-        ..Default::default()
     }
 }
 

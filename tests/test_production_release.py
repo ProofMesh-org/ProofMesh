@@ -392,8 +392,8 @@ def test_github_gate_requires_session_callback_and_public_redirect(monkeypatch):
                 return
             self.send_response(statuses.get(self.path, 200))
             self.end_headers()
-            if self.path == "/api/github/join":
-                self.wfile.write(b'{"open_registration":true}')
+            if self.path == "/api/web/bootstrap":
+                self.wfile.write(b'{"github_enabled":true,"open_registration":true}')
             elif self.path == "/auth/github/session":
                 self.wfile.write(b'{"login":null,"bound":false}')
 

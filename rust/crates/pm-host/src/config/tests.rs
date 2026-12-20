@@ -16,7 +16,15 @@ fn retired_routes_do_not_change_the_configured_takeover_set() {
                 _ => None,
             })
         };
-        for old in ["research-closeout", "closeout", "verifiers"] {
+        for old in [
+            "research-closeout",
+            "closeout",
+            "verifiers",
+            "invites",
+            "github-device",
+            "auth-device",
+            "device",
+        ] {
             let routes = format!("health, {old}, runtime,live, {old},");
             assert_eq!(
                 config(&routes).unwrap().routes,
@@ -31,24 +39,19 @@ fn retired_routes_do_not_change_the_configured_takeover_set() {
 }
 
 #[test]
-fn device_flow_requires_a_matching_login_reader() {
-    let config = |login: bool| {
-        HostConfig::from_lookup(|key| match key {
-            "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".to_owned()),
-            "PROOFMESH_RUST_ROUTES" => Some("github-device".to_owned()),
-            "PROOFMESH_GITHUB_CLIENT_ID" | "PROOFMESH_GITHUB_CLIENT_SECRET" => {
-                Some("fixture".into())
-            }
-            "PROOFMESH_RUST_GITHUB_LOGIN" if login => Some("1".into()),
-            _ => None,
-        })
-    };
-    assert!(config(false)
-        .err()
-        .unwrap()
-        .contains("PROOFMESH_RUST_GITHUB_LOGIN"));
-    let enabled = config(true).unwrap();
-    assert!(token_config(&enabled).github_login && runtime_info(&enabled).github_login);
+fn member_tokens_accept_three_tier_role_aliases() {
+    let cfg = HostConfig::from_lookup(|key| match key {
+        "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".to_owned()),
+        "PROOFMESH_RUST_MEMBER_TOKENS" => {
+            Some("Ada:k-ada:member;Grace:k-grace:maintainer;Ops:k-ops:admin".to_owned())
+        }
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(cfg.member_tokens.len(), 3);
+    assert_eq!(cfg.member_tokens[0].roles, vec!["member"]);
+    assert_eq!(cfg.member_tokens[1].roles, vec!["maintainer"]);
+    assert_eq!(cfg.member_tokens[2].roles, vec!["admin"]);
 }
 
 #[test]
@@ -146,10 +149,8 @@ fn minimal_startup_defaults_to_core_read_without_exposing_write_routes() {
         RouteGroup::Metrics,
         RouteGroup::Mcp,
         RouteGroup::Planner,
-        RouteGroup::Invites,
         RouteGroup::ProverAgents,
         RouteGroup::AdminControl,
-        RouteGroup::GitHubDevice,
         RouteGroup::Projects,
         RouteGroup::Patrol,
         RouteGroup::SyncHealth,
@@ -221,13 +222,13 @@ fn capabilities_take_precedence_over_legacy_route_variables() {
         "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
         "PROOFMESH_CAPABILITIES" => Some("core-read,projects".into()),
         "PROOFMESH_RUST_ROUTES" => Some("admin-control".into()),
-        "PROOFMESH_RUST_TAKEOVER" => Some("invites".into()),
+        "PROOFMESH_RUST_TAKEOVER" => Some("agents".into()),
         _ => None,
     })
     .unwrap();
     assert!(cfg.routes.contains(&RouteGroup::Projects));
     assert!(!cfg.routes.contains(&RouteGroup::AdminControl));
-    assert!(!cfg.routes.contains(&RouteGroup::Invites));
+    assert!(!cfg.routes.contains(&RouteGroup::ProverAgents));
 
     // Legacy PROOFMESH_RUST_ROUTES still works and beats PROOFMESH_RUST_TAKEOVER.
     let legacy_routes = HostConfig::from_lookup(|key| match key {

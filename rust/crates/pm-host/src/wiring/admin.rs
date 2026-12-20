@@ -137,7 +137,7 @@ pub(crate) struct AdminOverviewDeps<R> {
     pub summary: AdminOverviewSummary,
     pub runtime_settings: RuntimeSettingsService<R>,
     pub operator_settings: Arc<AdminSettingsService<R>>,
-    pub device_flow: Arc<dyn DeviceFlowControlService>,
+    pub github: GitHubAccountService<R>,
     pub gateway: Arc<dyn GoldbachGatewaySurface>,
 }
 
@@ -150,7 +150,12 @@ pub(crate) async fn assemble_admin_overview<R, S>(
     online_window_seconds: f64,
 ) -> Result<Value, DomainError>
 where
-    R: ClusterRepository + RuntimeSettingsRepository + Send + Sync + 'static,
+    R: AccountAdminRepository
+        + ClusterRepository
+        + RuntimeSettingsRepository
+        + Send
+        + Sync
+        + 'static,
     S: pm_data::SystemRepository + Send + Sync + 'static,
 {
     let planner_perm = deps.operator_settings.planner_permission().await?;
@@ -202,13 +207,8 @@ where
     let maintenance = registry.live.maintenance_state().await?;
     let gateway = deps.gateway.latest_gateway_report();
 
-    let actor = auth.member_id.as_deref().unwrap_or("host");
     let github = if deps.summary.github_login && deps.summary.github_app_configured {
-        match deps
-            .device_flow
-            .manage_github(actor, "", json!({}), now)
-            .await
-        {
+        match deps.github.manage_github(json!({}), now).await {
             Ok(report) => report,
             Err(DomainError::NotFound(_)) => Value::Null,
             Err(err) => return Err(err),

@@ -32,7 +32,6 @@ fn joined_member(row: &PgRow) -> Result<Option<GitHubMemberRecord>, DataError> {
         login: row.try_get("member_login")?,
         roles: strings(row, "roles")?,
         joined_at: row.try_get("joined_at")?,
-        legacy_blocked: row.try_get::<i32, _>("legacy_blocked")? != 0,
     }))
 }
 impl DecodeRow for TaskFailureClassRecord {
@@ -300,7 +299,9 @@ impl DecodeRow for MemberTokenRecord {
             member_id: row.try_get("member_id")?,
             role: row.try_get("role")?,
             roles: strings(row, "roles")?,
+            label: row.try_get("label")?,
             created_at: row.try_get("created_at")?,
+            expires_at: row.try_get("expires_at")?,
             last_used_at: row.try_get("last_used_at")?,
         })
     }
@@ -313,7 +314,6 @@ impl DecodeRow for GitHubMemberRecord {
             member_id: row.try_get("member_id")?,
             roles: strings(row, "roles")?,
             joined_at: row.try_get("joined_at")?,
-            legacy_blocked: row.try_get::<i32, _>("legacy_blocked")? != 0,
         })
     }
 }
@@ -323,17 +323,6 @@ impl DecodeRow for GitHubSessionRecord {
             github_id: row.try_get("github_id")?,
             login: row.try_get("login")?,
             expires_at: row.try_get("expires_at")?,
-            member: joined_member(row)?,
-        })
-    }
-}
-impl DecodeRow for GitHubDeviceRecord {
-    fn decode(row: &PgRow) -> Result<Self, DataError> {
-        Ok(Self {
-            id: row.try_get("id")?,
-            github_id: row.try_get("github_id")?,
-            name: row.try_get("name")?,
-            role: row.try_get("role")?,
             member: joined_member(row)?,
         })
     }
