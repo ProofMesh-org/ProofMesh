@@ -322,7 +322,11 @@ async fn run(opts: Args) -> Result<(), String> {
     {
         return Err("invalid image reference".into());
     }
-    if !opts.digest.strip_prefix("sha256:").is_some_and(is_sha256_hex) {
+    if !opts
+        .digest
+        .strip_prefix("sha256:")
+        .is_some_and(is_sha256_hex)
+    {
         return Err("digest must be 'sha256:' followed by 64 lowercase hex characters".into());
     }
     let url = target(&opts.url)?;
@@ -393,7 +397,12 @@ mod tests {
     #[test]
     fn validates_version_and_bundle_info_contract() {
         assert_eq!(check_version(b"0.1.0\n").unwrap(), "0.1.0");
-        for bad in [&b""[..], &b"\n"[..], &b"0.1.0\nextra\n"[..], &b"0.1\x07"[..]] {
+        for bad in [
+            &b""[..],
+            &b"\n"[..],
+            &b"0.1.0\nextra\n"[..],
+            &b"0.1\x07"[..],
+        ] {
             assert!(check_version(bad).is_err());
         }
         let sha = "a".repeat(64);

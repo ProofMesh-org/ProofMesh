@@ -934,10 +934,7 @@ async fn every_wired_group_is_registered_by_build_router() {
     for group in WIRED_GROUPS {
         let req = if matches!(
             group,
-            RouteGroup::Mcp
-                | RouteGroup::Planner
-                | RouteGroup::Projects
-                | RouteGroup::ProverAgents
+            RouteGroup::Mcp | RouteGroup::Planner | RouteGroup::Projects | RouteGroup::ProverAgents
         ) {
             Request::builder()
                 .method("POST")

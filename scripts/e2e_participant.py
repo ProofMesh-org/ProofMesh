@@ -404,7 +404,7 @@ def exercise_pat_auth(origin, db):
     call_pat("/api/me/tokens", basic, {"label": "csrf"}, expected=403, cookie=True)
     call_pat("/api/me/tokens", basic, {"label": "esc-admin", "roles": ["admin"]}, expected=403)
     call_pat("/api/me/tokens", basic, {"label": "esc-plan", "roles": ["planner"]}, expected=403)
-    call_pat("/api/me/tokens", removed, {"label": "gone", "roles": ["member"]}, expected=403)
+    call_pat("/api/me/tokens", removed, {"label": "gone", "roles": ["member"]}, expected=401)
 
     minted = call_pat(
         "/api/me/tokens",

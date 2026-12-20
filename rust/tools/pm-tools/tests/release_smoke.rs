@@ -112,7 +112,10 @@ fn health_server(
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
         let mut lines = BufReader::new(&stream).lines().map(|l| l.unwrap());
-        assert_eq!(lines.next().unwrap(), format!("GET {expected_path} HTTP/1.1"));
+        assert_eq!(
+            lines.next().unwrap(),
+            format!("GET {expected_path} HTTP/1.1")
+        );
         let headers: Vec<_> = lines.take_while(|line| !line.is_empty()).collect();
         if require_auth {
             assert!(headers
@@ -173,10 +176,16 @@ fn runs_the_pinned_digest_offline_probes_and_optional_verifier_healthz() {
     let lines: Vec<_> = calls.lines().collect();
     assert_eq!(lines.len(), 3, "{calls}");
     let pinned = format!("{IMAGE}@{DIGEST}");
-    for (line, flag) in lines.iter().zip(["--version", "--bundle-info", "--healthcheck"]) {
+    for (line, flag) in lines
+        .iter()
+        .zip(["--version", "--bundle-info", "--healthcheck"])
+    {
         assert!(line.contains("--network=none"), "{line}");
         assert!(line.contains("--cap-drop=ALL"), "{line}");
-        assert!(line.contains("--security-opt=no-new-privileges:true"), "{line}");
+        assert!(
+            line.contains("--security-opt=no-new-privileges:true"),
+            "{line}"
+        );
         assert!(line.contains(&pinned), "{line}");
         assert!(line.ends_with(flag), "{line}");
         assert!(!line.contains(TOKEN), "{line}");
