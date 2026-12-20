@@ -7,8 +7,9 @@
 //! tables carry no timestamps, so the loop persists `first_seen_congested_at`
 //! per task and alerts only once `now - first_seen` exceeds the threshold.
 //! Detection is read-only and never dispatches; the takeover list only points
-//! operators at `--reconcile-upload` / `--dispatch-goldbach` (see
-//! `docs/GOLDBACH_UPLOAD_RECOVERY.md`). Issue #642 red line respected: the
+//! operators at the standalone Goldbach adapter (`adapter-reconcile` /
+//! `adapter-dispatch`; `--reconcile-upload` and `--dispatch-goldbach` on `pm-host`
+//! are retired per #1017, see `docs/GOLDBACH_UPLOAD_RECOVERY.md`). Issue #642 red line respected: the
 //! verified ratio is an alert signal, never an attribution or a patrol input.
 
 use crate::DataError;
@@ -217,9 +218,9 @@ pub fn congestion_record(
         (
             CongestionStage::AwaitingPushback,
             if input.pushback_started {
-                "reconcile-upload"
+                "adapter-reconcile"
             } else {
-                "dispatch-goldbach"
+                "adapter-dispatch"
             },
         )
     } else {
@@ -530,11 +531,11 @@ mod tests {
         assert!(case.is_congested_condition());
         let record = congestion_record("t2", &case, 300.);
         assert_eq!(record.stage, CongestionStage::AwaitingPushback);
-        assert_eq!(record.recommended_action, "dispatch-goldbach");
+        assert_eq!(record.recommended_action, "adapter-dispatch");
         case.pushback_started = true;
         assert_eq!(
             congestion_record("t2", &case, 300.).recommended_action,
-            "reconcile-upload"
+            "adapter-reconcile"
         );
     }
 

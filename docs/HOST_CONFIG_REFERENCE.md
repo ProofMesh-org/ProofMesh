@@ -4,7 +4,7 @@
 
 > [!IMPORTANT]
 > - 敏感值（`PROOFMESH_DATABASE_URL`、`PROOFMESH_RUST_HOST_TOKEN`、`PROOFMESH_RUST_MEMBER_TOKENS`、`PROOFMESH_GITHUB_CLIENT_SECRET` 等）已在 `HostConfig` 与 `StaticMemberToken` 的 `Debug` 实现中统一脱敏为 `[REDACTED]`，不得写入启动日志或错误回显。
-> - 课题适配器（Goldbach）相关的 15 个环境变量归属外部适配器解耦任务（`#877` / D 包）统一移出后再清理，本文单列但不提前删键。
+> - Goldbach 外联配置由独立适配器管理。Host 不再启动抓题、导入、状态轮询和上报任务。切换前须确认适配器已接管，避免漏报或重复提交，并在切流时从 `/etc/proofmesh/pm-host.env` 清理已退役的 15 项 `*GOLDBACH*` 与 `PROOFMESH_REPORT_SECRET` 环境变量（其中 `planner` 能力下仍暂留 `POST /api/admin/goldbach/{catalogue,catalogue/{task_id},report}` 至 Cutover-2B Slice 2）。
 
 ---
 
@@ -45,13 +45,12 @@ PROOFMESH_CAPABILITIES  >  PROOFMESH_RUST_ROUTES  >  PROOFMESH_RUST_TAKEOVER  > 
 
 ---
 
-## 三、完整环境变量清单（共 78 项真实消费点）
+## 三、完整环境变量清单（共 63 项真实消费点）
 
 按 `rust/crates/pm-host/src`（排除测试代码）实际读取点逐键盘点：
 
 - **通用启动项（Core Startup）**：**19 项**（满足 ≤ 20 目标）
 - **运维、流量、归档、诊断与调优项**：**36 项**
-- **课题适配器项（Goldbach，归属 D 包 / `#877`）**：**15 项**
 - **历史兼容与迁移过渡项**：**8 项**
 
 ### 3.1 通用启动项（19 项，目标 ≤ 20）
@@ -119,29 +118,7 @@ PROOFMESH_CAPABILITIES  >  PROOFMESH_RUST_ROUTES  >  PROOFMESH_RUST_TAKEOVER  > 
 | `PROOFMESH_CHECKPOINT_LOG_PATH` | stderr | `checkpoint_sink.rs`（经 `pm_domain` 常量） | 检查点日志输出文件路径；保留（诊断） |
 | `PROOFMESH_CHECKPOINT_SLOW_MS` | `200` | `checkpoint_sink.rs`（经 `pm_domain` 常量） | 慢阶段标记阈值（毫秒）；保留（诊断） |
 
-### 3.3 课题适配器项（Goldbach，15 项 — 归属 D 包 / `#877`）
-
-> 下列键当前仍由 `pm-host` 读取以保持 Goldbach 线上同步兼容；待 D 包将 Goldbach 同步逻辑迁入独立外部适配器后，再由适配器统一接管并从核心移除。**不配置这些键时，平台不触发任何 Goldbach 外连或后台轮询。**
-
-| 环境变量 | 默认值 | 敏感值 | 真实消费点 (`pm-host/src`) | 迁移去向 |
-| --- | --- | --- | --- | --- |
-| `GOLDBACH_SITE` | `https://www.goldbach.tech` | 否 | `config.rs`, `gateway_dispatch.rs`, `gateway_status.rs`, `sync_cli.rs`, `upload_recovery.rs` | 随 D 包迁入 Goldbach 外部适配器 |
-| `PROOFMESH_GOLDBACH_SENDER` | 无 | 否 | `gateway_dispatch.rs` | 随 D 包迁入 Goldbach 外部适配器 |
-| `PROOFMESH_REPORT_SECRET` | 无 | 是 | `proofmesh_report.rs` | 随 D 包迁入 Goldbach 外部适配器 |
-| `PROOFMESH_RUST_GOLDBACH_CLI` | 无 | 否 | `config.rs` | 随 D 包迁入 Goldbach 外部适配器 |
-| `PROOFMESH_RUST_GOLDBACH_STATE_DIR` | 无 | 否 | `config.rs` | 随 D 包迁入 Goldbach 外部适配器 |
-| `PROOFMESH_RUST_GOLDBACH_SYNC_INTERVAL_SECS` | 无（关闭） | 否 | `config.rs` | 随 D 包迁入 Goldbach 外部适配器 |
-| `PROOFMESH_RUST_GOLDBACH_SYNC_STAGING_ALLOW` | 空 | 否 | `config.rs` | 随 D 包迁入 Goldbach 外部适配器 |
-| `PROOFMESH_RUST_GOLDBACH_ACCEPT_INTERVAL_SECS` | 无（关闭） | 否 | `config.rs` | 随 D 包迁入 Goldbach 外部适配器 |
-| `PROOFMESH_RUST_GOLDBACH_GAPS_FILE` | 无 | 否 | `config.rs` | 随 D 包迁入 Goldbach 外部适配器 |
-| `PROOFMESH_RUST_GOLDBACH_GAPS_REVISION` | 无 | 否 | `config.rs` | 随 D 包迁入 Goldbach 外部适配器 |
-| `PROOFMESH_RUST_GOLDBACH_IMPORT_INTERVAL_SECS` | 无（关闭） | 否 | `config.rs` | 随 D 包迁入 Goldbach 外部适配器 |
-| `PROOFMESH_RUST_GOLDBACH_IMPORT_PROGRAMS` | 空 | 否 | `config.rs` | 随 D 包迁入 Goldbach 外部适配器 |
-| `PROOFMESH_RUST_GOLDBACH_IMPORT_TRACKS` | 空 | 否 | `config.rs` | 随 D 包迁入 Goldbach 外部适配器 |
-| `PROOFMESH_RUST_GOLDBACH_IMPORT_MIN_POINTS` | `0` | 否 | `config.rs` | 随 D 包迁入 Goldbach 外部适配器 |
-| `PROOFMESH_RUST_GOLDBACH_IMPORT_MAX` | `25` | 否 | `config.rs` | 随 D 包迁入 Goldbach 外部适配器 |
-
-### 3.4 历史兼容与迁移过渡项（8 项）
+### 3.3 历史兼容与迁移过渡项（8 项）
 
 | 环境变量 | 替代配置 | 兼容行为与告警 | 计划退役窗口 |
 | --- | --- | --- | --- |

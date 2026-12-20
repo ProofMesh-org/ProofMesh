@@ -14,7 +14,6 @@ mkdir -m755 "$stage"
 cargo test --no-run --locked --manifest-path rust/Cargo.toml --message-format=json \
     -p pm-tools --test archive_inspect --test archive_drill \
     -p pm-domain -p pm-data -p pm-service -p pm-host \
-    --test host_sync --test gateway_scan --test gateway_status_evidence --test reconcile_upload_cli \
     --test event_replay_cli --test archive_capacity_cli \
     --test mcp_service --test live_parity \
     --test pg_goldbach_import --test pg_goldbach_intent --test pg_goldbach_receipt --test pg_goldbach_sync \
@@ -29,7 +28,7 @@ cargo test --no-run --locked --manifest-path rust/Cargo.toml --message-format=js
              [.target.name, .executable] | @tsv else empty end' |
     while IFS=$'\t' read -r target binary; do
         case "$target" in
-            check-native-suite|native-host-smoke|host_sync|gateway_scan|gateway_status_evidence|reconcile_upload_cli|host-cli|event_replay_cli|archive_capacity_cli|archive_drill|archive_inspect|pm-archive-inspect|pg_*|mcp_service|pm_domain|live_parity|pm-host)
+            check-native-suite|native-host-smoke|host-cli|event_replay_cli|archive_capacity_cli|archive_drill|archive_inspect|pm-archive-inspect|pg_*|mcp_service|pm_domain|live_parity|pm-host)
                 install -m755 "$binary" "$stage/$target" ;;
         esac
     done
@@ -38,8 +37,6 @@ for group in anomalies flaps stage-stats waterfalls; do
     install -Dm644 "rust/tools/pm-tools/tests/fixtures/$group/input.jsonl" "$stage/fixtures/$group/input.jsonl"
 done
 chmod 755 "$stage/fixtures" "$stage/fixtures"/*
-
-install -m755 rust/crates/pm-host/tests/fixtures/{catalogue-read,receipt-status,status-evidence}.sh "$stage/fixtures/"
 
 "$runtime" run --rm --network="container:$PG_CONTAINER_ID" --read-only \
     --tmpfs /tmp:rw,nosuid,nodev,size=128m,mode=1777 --user 65534:65534 \

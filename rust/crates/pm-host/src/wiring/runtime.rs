@@ -143,99 +143,6 @@ async fn build_with_github(
                     Duration::from_secs(300),
                     shutdown_rx.clone(),
                 ));
-                // #726 slice 4: read-only full gaps snapshot auto import. The
-                // loop itself is opt-in via `goldbach_auto_import_enabled`;
-                // this mount only refreshes discovery health when it runs.
-                match (
-                    config.goldbach_auto_import_interval,
-                    config.goldbach_gaps_file.clone(),
-                ) {
-                    (Some(interval), Some(gaps_file)) => {
-                        tracing::info!(
-                            interval_secs = interval.as_secs(),
-                            "background goldbach auto import loop enabled (#726 slice 4)"
-                        );
-                        handles.push(spawn_goldbach_auto_import_loop(
-                            pool.clone(),
-                            gaps_file,
-                            config.goldbach_gaps_revision.clone(),
-                            config.goldbach_auto_import_policy.clone(),
-                            interval,
-                            shutdown_rx.clone(),
-                        ));
-                    }
-                    (None, None) => {}
-                    _ => {
-                        tracing::warn!(
-                            "goldbach auto import loop requires both \
-                             PROOFMESH_RUST_GOLDBACH_GAPS_FILE and \
-                             PROOFMESH_RUST_GOLDBACH_IMPORT_INTERVAL_SECS; loop not started"
-                        );
-                    }
-                }
-                // #507 transport: report staged problem passes to the
-                // mainboard receiver; the loop itself is opt-in via the
-                // `goldbach_report_enabled` switch.
-                handles.push(spawn_proofmesh_report_loop(
-                    pool.clone(),
-                    Duration::from_secs(300),
-                    shutdown_rx.clone(),
-                ));
-                // #507: accepted-status poller (opt-in; hook switch inside).
-                #[cfg(unix)]
-                if let (Some(interval), Some(state_dir), Some(cli)) = (
-                    config.goldbach_accepted_interval,
-                    config.goldbach_state_dir.clone(),
-                    config.goldbach_cli.clone(),
-                ) {
-                    tracing::info!(
-                        interval_secs = interval.as_secs(),
-                        "background goldbach accepted-status loop enabled (#507)"
-                    );
-                    handles.push(spawn_goldbach_accepted_status_loop(
-                        pool.clone(),
-                        cli,
-                        state_dir,
-                        config.goldbach_site.clone(),
-                        interval,
-                        shutdown_rx.clone(),
-                    ));
-                }
-                #[cfg(unix)]
-                if let Some(interval) = config.goldbach_sync_interval {
-                    match &config.goldbach_cli {
-                        Some(cli) => match PublicReader::new(cli.clone(), &config.goldbach_site) {
-                            Ok(reader) => {
-                                tracing::info!(
-                                    interval_secs = interval.as_secs(),
-                                    "background goldbach gap discovery loop enabled (#726)"
-                                );
-                                handles.push(spawn_goldbach_sync_scan_loop(
-                                    pool.clone(),
-                                    reader,
-                                    interval,
-                                    config.goldbach_sync_staging_allow.clone(),
-                                    shutdown_rx.clone(),
-                                ));
-                            }
-                            Err(_) => {
-                                tracing::warn!(
-                                    "PROOFMESH_RUST_GOLDBACH_CLI is not a usable trusted CLI \
-                                     (absolute existing file, see docs/GOLDBACH_SYNC_RECOVERY.md); \
-                                     goldbach gap discovery loop not started"
-                                );
-                            }
-                        },
-                        None => {
-                            tracing::warn!(
-                                interval_secs = interval.as_secs(),
-                                "PROOFMESH_RUST_GOLDBACH_SYNC_INTERVAL_SECS is set but \
-                                 PROOFMESH_RUST_GOLDBACH_CLI is missing; goldbach gap discovery \
-                                 loop not started"
-                            );
-                        }
-                    }
-                }
                 #[cfg(unix)]
                 let handles = handles.into_iter().chain(consumer).collect();
                 BackgroundTasks::new(shutdown_tx, handles)
@@ -247,25 +154,8 @@ async fn build_with_github(
                          disabled (PROOFMESH_RUST_BACKGROUND_TASKS); result patrol loop not started"
                     );
                 }
-                #[cfg(unix)]
-                if let Some(interval) = config.goldbach_sync_interval {
-                    tracing::warn!(
-                        interval_secs = interval.as_secs(),
-                        "PROOFMESH_RUST_GOLDBACH_SYNC_INTERVAL_SECS is set but background tasks \
-                         are disabled (PROOFMESH_RUST_BACKGROUND_TASKS); goldbach gap discovery \
-                         loop not started"
-                    );
-                }
                 BackgroundTasks::empty()
             };
-            #[cfg(not(unix))]
-            if config.goldbach_sync_interval.is_some() {
-                tracing::warn!(
-                    "goldbach gap discovery requires a Unix host (the trusted-CLI reader is a \
-                     Unix adapter); PROOFMESH_RUST_GOLDBACH_SYNC_INTERVAL_SECS has no effect \
-                     on this platform"
-                );
-            }
 
             let metrics_svc = Arc::new(MetricsExportService::new(repositories.clone()));
             let auth_svc = Arc::new(AuthService::new(repositories.clone(), tokens));

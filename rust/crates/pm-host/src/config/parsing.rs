@@ -660,28 +660,6 @@ impl fmt::Debug for HostConfig {
             .field("verifier_baseline_policy", &self.verifier_baseline_policy)
             .field("reclaim_interval", &self.reclaim_interval)
             .field("patrol_interval", &self.patrol_interval)
-            .field("goldbach_sync_interval", &self.goldbach_sync_interval)
-            .field("goldbach_cli", &self.goldbach_cli)
-            .field("goldbach_site", &self.goldbach_site)
-            .field(
-                "goldbach_sync_staging_allow",
-                &self.goldbach_sync_staging_allow,
-            )
-            .field("goldbach_state_dir", &self.goldbach_state_dir)
-            .field(
-                "goldbach_accepted_interval",
-                &self.goldbach_accepted_interval,
-            )
-            .field("goldbach_gaps_file", &self.goldbach_gaps_file)
-            .field("goldbach_gaps_revision", &self.goldbach_gaps_revision)
-            .field(
-                "goldbach_auto_import_interval",
-                &self.goldbach_auto_import_interval,
-            )
-            .field(
-                "goldbach_auto_import_policy",
-                &self.goldbach_auto_import_policy,
-            )
             .field("queue_poll_interval", &self.queue_poll_interval)
             .field("background_tasks", &self.background_tasks)
             .field("worker_stale_window", &self.worker_stale_window)

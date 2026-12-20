@@ -377,7 +377,7 @@ impl ReadService for StubService {
                 "stage": "awaiting_pushback",
                 "verified_ratio": 1.0,
                 "stalled_seconds": 10800.0,
-                "recommended_action": "reconcile-upload",
+                "recommended_action": "adapter-reconcile",
             }],
             "scanned_age_seconds": 50.0,
         }))
