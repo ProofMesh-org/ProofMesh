@@ -717,6 +717,16 @@ async fn check_web_auto_bind(mut config: HostConfig, fixture: PgPoolConfig) {
             .status(),
         200
     );
+    assert_eq!(
+        c.post(format!("{open_url}/api/v4/projects"))
+            .header("cookie", &fresh)
+            .json(&json!({"project_id": "fresh-denied", "title": "Denied"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
     let (member_id, roles): (String, String) =
         sqlx::query_as("SELECT member_id, roles FROM github_members WHERE github_id = 201")
             .fetch_one(pool.pool())
@@ -749,9 +759,21 @@ async fn check_web_auto_bind(mut config: HostConfig, fixture: PgPoolConfig) {
         .await,
         json!({"login": "a".repeat(33), "bound": false})
     );
+    // Active unbound web sessions may browse public projects read-only (#972),
+    // while member-only writes stay 401.
     assert_eq!(
         c.get(format!("{open_url}/api/v4/projects"))
             .header("cookie", &overlong)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        c.post(format!("{open_url}/api/v4/projects"))
+            .header("cookie", &overlong)
+            .json(&json!({"project_id": "overlong-denied", "title": "Denied"}))
             .send()
             .await
             .unwrap()
@@ -915,6 +937,16 @@ async fn check_web_auto_bind(mut config: HostConfig, fixture: PgPoolConfig) {
     assert_eq!(
         c.get(format!("{closed_url}/api/v4/projects"))
             .header("cookie", &closed)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        c.post(format!("{closed_url}/api/v4/projects"))
+            .header("cookie", &closed)
+            .json(&json!({"project_id": "closed-denied", "title": "Denied"}))
             .send()
             .await
             .unwrap()
