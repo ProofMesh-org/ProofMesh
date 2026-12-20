@@ -335,7 +335,7 @@ async fn invalid_or_overlong_login_falls_back_to_gh_id() {
         return;
     };
     let overlong = "a".repeat(33);
-    let cred_like = "pmt_0123456789abcdefghijklmnop";
+    let cred_like = "pmi_0123456789abcdefghijklmnop";
     for (idx, login) in [overlong.as_str(), "-bad-start", cred_like]
         .into_iter()
         .enumerate()
