@@ -364,7 +364,7 @@ async fn live_snapshot_projects_presence_leases_outcomes_and_redacts_metadata() 
             p["online"]["role_counts"],
             json!({"planner": 1, "prover": 1, "verifier": 0, "researcher": 0})
         );
-        assert_eq!(p["online"]["total_nodes"], 3);
+        assert_eq!(p["online"]["total_nodes"], 2);
         assert_eq!(p["online"]["provers"]["active_leased_nodes"], 1);
         assert_eq!(p["online"]["verifiers"]["busy_slots"], 0);
         assert_eq!(p["online"]["verifiers"]["total_slots"], 0);
