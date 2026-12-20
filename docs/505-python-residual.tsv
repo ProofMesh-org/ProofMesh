@@ -6,8 +6,10 @@ scripts/check_image_pull.py	maintenance_script	#498/#505	Rust maintenance/checki
 scripts/e2e_participant.py	participant_e2e	#499/#505	Pure Rust participant end-to-end replacement and rollback evidence
 scripts/e2e_project_workbenches.py	participant_e2e	#886	Replace with native Rust cross-repo harness after #886 P0-A/D stabilization
 scripts/e2e_verifier_recovery.py	participant_e2e	#890/#505	Retire after a native verifier rehearsal covers lost acknowledgements, Caddy cutover and worker retries
+scripts/staging_smoke.py	maintenance_script	#1006	Replace with native pm-tools staging smoke verifier once deploy-staging runs a Rust smoke binary
 tests/test_cross_repo_pin.py	legacy_test	#886	Retire once P0-A cross-repo harness moves to native pm-tools
 tests/test_image_pull_preflight.py	legacy_test	#499	Equivalent Rust contract coverage and pytest retirement review
 tests/test_participant_compose.py	legacy_test	#499	Equivalent Rust contract coverage and pytest retirement review
 tests/test_production_release.py	legacy_test	#691/#505	Replace with native deployment tests covering failed promotion, archive isolation and MCP verification
 tests/test_runner_contract.py	legacy_test	#954/#877	Port Lab Runner Contract v1 schema and CLI regression tests to native pm-tools once Rust reference runner ships
+tests/test_staging_smoke.py	legacy_test	#1006	Retire alongside scripts/staging_smoke.py once native pm-tools staging smoke verifier ships
