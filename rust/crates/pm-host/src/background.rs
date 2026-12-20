@@ -2,16 +2,10 @@
 //! (#642), PostgreSQL `LISTEN/NOTIFY` queue listener, and lock-free host
 //! runtime telemetry for `/metrics`.
 
-mod auto_import;
-#[cfg(unix)]
-mod goldbach;
 mod task_health;
 #[cfg(test)]
 mod tests;
 
-pub use auto_import::*;
-#[cfg(unix)]
-pub use goldbach::*;
 pub use task_health::{spawn_reflux_congestion_loop, spawn_task_breaker_loop};
 
 use std::sync::atomic::{AtomicU64, Ordering};

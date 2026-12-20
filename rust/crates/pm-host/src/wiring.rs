@@ -53,17 +53,11 @@ use pm_service::{
 use serde_json::Value;
 use tokio::sync::{broadcast, watch};
 
-#[cfg(unix)]
-use crate::background::{spawn_goldbach_accepted_status_loop, spawn_goldbach_sync_scan_loop};
 use crate::background::{
-    spawn_goldbach_auto_import_loop, spawn_patrol_loop, spawn_queue_notifier_loop,
-    spawn_reclaimer_loop, spawn_reflux_congestion_loop, spawn_task_breaker_loop, BackgroundTasks,
-    HostTelemetry,
+    spawn_patrol_loop, spawn_queue_notifier_loop, spawn_reclaimer_loop,
+    spawn_reflux_congestion_loop, spawn_task_breaker_loop, BackgroundTasks, HostTelemetry,
 };
 use crate::config::{runtime_info, token_config, HealthExtras, HostConfig};
-#[cfg(unix)]
-use pm_host::host_sync::PublicReader;
-use pm_host::proofmesh_report::spawn_proofmesh_report_loop;
 
 /// Adapter from the composition root's `ServiceRegistry` to the router's
 /// [`ReadService`] boundary.

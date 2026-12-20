@@ -100,60 +100,12 @@ fn patrol_interval_is_opt_in_and_bounded() {
 }
 
 #[test]
-fn goldbach_sync_discovery_config_is_opt_in_and_bounded() {
-    let config = |interval: Option<&str>, cli: Option<&str>, allow: Option<&str>| {
-        HostConfig::from_lookup(|key| match key {
-            "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".to_owned()),
-            "PROOFMESH_RUST_GOLDBACH_SYNC_INTERVAL_SECS" => interval.map(str::to_owned),
-            "PROOFMESH_RUST_GOLDBACH_CLI" => cli.map(str::to_owned),
-            "PROOFMESH_RUST_GOLDBACH_SYNC_STAGING_ALLOW" => allow.map(str::to_owned),
-            _ => None,
-        })
-    };
-    // Discovery is opt-in: an unset interval leaves the loop unspawned.
-    assert_eq!(
-        config(None, None, None).unwrap().goldbach_sync_interval,
-        None
-    );
-    assert_eq!(
-        config(Some("300"), None, None)
-            .unwrap()
-            .goldbach_sync_interval,
-        Some(Duration::from_secs(300))
-    );
-    for raw in ["0", "59", "abc", "86401"] {
-        let error = config(Some(raw), None, None).expect_err("invalid interval must be rejected");
-        assert!(
-            error.contains("PROOFMESH_RUST_GOLDBACH_SYNC_INTERVAL_SECS"),
-            "invalid sync interval must reference PROOFMESH_RUST_GOLDBACH_SYNC_INTERVAL_SECS"
-        );
-    }
-    // The CLI must be an absolute path when provided; current_exe is one
-    // on every platform.
-    assert!(config(None, Some("relative/cli"), None).is_err());
-    let exe = std::env::current_exe().unwrap();
-    assert_eq!(
-        config(None, Some(exe.to_str().unwrap()), None)
-            .unwrap()
-            .goldbach_cli,
-        Some(exe.clone())
-    );
-    // The staging allow-list parses comma-separated prefixes, dropping blanks.
-    assert_eq!(
-        config(None, None, Some("L-a-, ,L-b-"))
-            .unwrap()
-            .goldbach_sync_staging_allow,
-        vec!["L-a-".to_string(), "L-b-".to_string()]
-    );
-    assert!(config(None, None, None)
-        .unwrap()
-        .goldbach_sync_staging_allow
-        .is_empty());
-    // The site defaults to the public Goldbach site.
-    assert_eq!(
-        config(None, None, None).unwrap().goldbach_site,
-        "https://www.goldbach.tech"
-    );
+fn host_no_longer_reads_adapter_settings() {
+    HostConfig::from_lookup(|key| {
+        assert!(!key.contains("GOLDBACH") && key != "PROOFMESH_REPORT_SECRET");
+        (key == "PROOFMESH_DATABASE_URL").then(|| "postgres://localhost/unused".into())
+    })
+    .unwrap();
 }
 
 #[test]

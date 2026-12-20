@@ -14,7 +14,6 @@ mkdir -m755 "$stage"
 cargo test --no-run --locked --manifest-path rust/Cargo.toml --message-format=json \
     -p pm-tools --test archive_inspect --test archive_drill \
     -p pm-domain -p pm-data -p pm-service -p pm-host -p pm-worker -p pm-executor \
-    --test host_sync --test gateway_scan --test gateway_status_evidence --test reconcile_upload_cli \
     --test probe --test event_replay_cli --test archive_capacity_cli \
     --test guard --test verification --test mcp_service --test capacity --test lifecycle --test live_parity --test pg_selfcheck --test pg_verifier_workers_integration \
     --test pg_goldbach_import --test pg_goldbach_intent --test pg_goldbach_receipt --test pg_goldbach_sync \
@@ -29,7 +28,7 @@ cargo test --no-run --locked --manifest-path rust/Cargo.toml --message-format=js
              [.target.name, .executable] | @tsv else empty end' |
     while IFS=$'\t' read -r target binary; do
         case "$target" in
-            check-native-suite|native-host-smoke|host_sync|gateway_scan|gateway_status_evidence|reconcile_upload_cli|probe|pm-worker|host-cli|event_replay_cli|archive_capacity_cli|archive_drill|archive_inspect|pm-archive-inspect|pg_*|guard|verification|mcp_service|capacity|lifecycle|pm_executor|pm_domain|live_parity|pm_worker|pm-host)
+            check-native-suite|native-host-smoke|probe|pm-worker|host-cli|event_replay_cli|archive_capacity_cli|archive_drill|archive_inspect|pm-archive-inspect|pg_*|guard|verification|mcp_service|capacity|lifecycle|pm_executor|pm_domain|live_parity|pm_worker|pm-host)
                 install -m755 "$binary" "$stage/$target" ;;
         esac
     done
@@ -39,8 +38,6 @@ for group in anomalies flaps stage-stats waterfalls; do
 done
 chmod 755 "$stage/fixtures" "$stage/fixtures"/*
 install -m755 rust/crates/pm-executor/tests/fixtures/probe-outcomes.sh "$stage/fixtures/"
-
-install -m755 rust/crates/pm-host/tests/fixtures/{catalogue-read,receipt-status,status-evidence}.sh "$stage/fixtures/"
 
 # The shared PG container has no fixed memory ceiling. Exercise this one
 # ignored case separately, without the database URL or a network interface.

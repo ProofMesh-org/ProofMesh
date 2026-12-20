@@ -220,7 +220,6 @@ fn inspection_errors_hide_paths_and_never_initialize_or_repair() {
 fn capacity_flag_is_only_a_command_in_first_position() {
     // Invalid arguments stop each mode before it opens any data source.
     for (mode, usage) in [
-        ("--reconcile-upload", "usage: pm-host --reconcile-upload"),
         ("--replay-events", "usage: pm-host --replay-events"),
         ("--migrate", "usage: pm-host [--migrate|migrate]"),
         ("migrate", "usage: pm-host [--migrate|migrate]"),
