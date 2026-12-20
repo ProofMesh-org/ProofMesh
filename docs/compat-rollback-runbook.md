@@ -22,14 +22,9 @@ deploy/ 文档为准；本手册只承载验收级回滚步骤与留痕。
 
 ### 先辨认两个构建
 
-同一个 `worker_version` 和协议区间可能对应不同的程序。先记录来源提交、制品 SHA-256、字节数与协议。下面是 Windows x64、Git Bash、CPython 3.12.14、zlib 1.3.2 的本地结果，两个构建均报告 Worker 0.1.0、协议 [1, 1]。
+> 说明：`scripts/build_worker.py`、`pm-tools build-worker` 与 Python `worker.pyz` 已随 `#1014` 退役，[预发部署接收脚本](../deploy/proofmesh-host-deploy.sh) 会直接拒绝含 `worker/worker.pyz` 的归档。当前单栈 Worker 制品为静态 Rust 二进制 `pm-worker`、`pm-worker.sha256` 与 `worker-bundle.json`（`pm-worker --bundle-info` 生成，schema 2）。
 
-| 来源 | 字节数 | 本次构建的 SHA-256 |
-| --- | ---: | --- |
-| A · dev `ec62542` | 113506 | `c5887fc231fa139144b1100e9d5f716b112fc6a367bdf4b259281b7bcd58ad40` |
-| B · v3.0.0 `ef31e31` | 108310 | `2e31a65291f7d02d62762f24f68588ebba5da6c40c1fb6e0fdfcd890204d34be` |
-
-用包含这两个提交的完整可信检出，在仓库根目录的独立 shell 运行。可设 `PYTHON` 指向 Python 3.11+ 的绝对路径。输出保存在新建的 `worker-check/`，请勿提交。只加载本地构建的帮助入口，按 A → B → A 核对启动与复原，任一步失败即停止。不同压缩库或检出换行可能影响摘要，表中数值仅用于复现实验。部署时以可信发布清单为准，同目录的摘要只能检查一致性。
+同一个 `worker_version` 和协议区间可能对应不同的构建。先记录来源提交、二进制 SHA-256、字节数与协议。用包含目标两个提交（`$a`、`$b`）的完整可信检出，在仓库根目录的独立 shell 运行离线构建（按需加 `--target x86_64-unknown-linux-musl`）。输出保存在新建的 `worker-check/`，请勿提交。只加载本地构建的 `--version` 与 `--bundle-info` 入口，按 `A → B → A` 核对摘要与自检复原，任一步失败即停止。部署时以可信发布清单为准。
 
 ```sh
 set -eu
@@ -37,35 +32,37 @@ test ! -e worker-check
 mkdir worker-check
 root="$PWD/worker-check"
 git clone -q --no-checkout . "$root/src"
-a=ec625427d0eab7fc25b9e7fac02e2990e86e7fff
-b=ef31e318d60a1030b9af24a958aa6f0e462f28d5
+a=<commit-A>
+b=<commit-B>
 for ref in "$a" "$b"
 do
   (
     cd "$root/src"
     git checkout -q --detach "$ref"
     test -z "$(git status --porcelain)"
-    "${PYTHON:-python3}" scripts/build_worker.py --out "$root/$ref"
+    cargo build --release --offline --locked --manifest-path rust/Cargo.toml -p pm-worker --bin pm-worker
+    mkdir -p "$root/$ref"
+    install -m 0755 rust/target/release/pm-worker "$root/$ref/pm-worker"
+    (cd "$root/$ref" && sha256sum pm-worker > pm-worker.sha256)
+    "$root/$ref/pm-worker" --bundle-info > "$root/$ref/worker-bundle.json"
   )
 done
 for ref in "$a" "$b" "$a"
 do
   (
     cd "$root/$ref"
+    (sha256sum -c pm-worker.sha256 >/dev/null)
     "${PYTHON:-python3}" -I - "$ref" <<'PY'
 import hashlib, json, pathlib, sys
 p = pathlib.Path
 m = json.loads(p("worker-bundle.json").read_bytes())
-data = p("worker.pyz").read_bytes()
+data = p("pm-worker").read_bytes()
 sha = hashlib.sha256(data).hexdigest()
-if (m["engine_commit"] != sys.argv[1] or m["artifact"] != "worker.pyz"
-        or m["files"]["worker.pyz"]["size"] != len(data)
-        or m["files"]["worker.pyz"]["sha256"] != sha
-        or p("worker.pyz.sha256").read_text().strip() != sha):
+if m["files"]["pm-worker"]["size"] != len(data) or m["files"]["pm-worker"]["sha256"] != sha:
     sys.exit("worker bundle mismatch")
-print(m["engine_commit"], m["worker_version"], m["protocol"], len(data), sha)
+print(sys.argv[1], m["worker_version"], m["protocol"], len(data), sha)
 PY
-    "${PYTHON:-python3}" -I worker.pyz --help >/dev/null
+    ./pm-worker --version >/dev/null
   )
 done
 ```

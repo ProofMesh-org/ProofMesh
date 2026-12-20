@@ -2,11 +2,15 @@
 
 ## Active tool entry points
 
-Linux and Windows CI, staging packaging and the participant-v1 image build now use `cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin build-worker -- --out DIR`. The participant-v1 smoke job builds `release-smoke` before exposing the verifier credential and passes the environment variable name to the executable. It checks the same pinned digest before promotion. No image tag or promotion policy changes.
+> **#1014 update (`639fd9a`)**: `scripts/build_worker.py`, `pm-tools --bin build-worker`, and Python `worker.pyz` are **retired**. Single-stack Rust `pm-worker` is now built directly via `cargo build --release --locked --manifest-path rust/Cargo.toml -p pm-worker --bin pm-worker` (or `--target x86_64-unknown-linux-musl` / `aarch64-unknown-linux-musl` for static container/staging artifacts), and `deploy/proofmesh-host-deploy.sh` rejects archives containing `worker/worker.pyz`.
 
-The separately gated participant-v3 workflow still uses the reference packager and Python end-to-end harness. Historical rollback drills retain their checkout-specific commands. The Rust packager writes a stored ZIP with a new digest and size. Deploy the generated sidecar and manifest together with the new archive. For rollback, restore the corresponding workflow step and all three assets from the same previous revision. Avoid mixing artifacts from different builders.
+Staging packaging (`build-host.yml` -> `deploy-staging.yml`) and the Verifier image workflows (`participant-image.yml`, `participant-v3.yml`) build the static Rust `pm-worker` binary directly and emit `pm-worker --bundle-info` metadata (`worker-bundle.json`, schema 2) alongside `pm-worker` and `pm-worker.sha256`. The participant-v1 smoke job builds `release-smoke` before exposing the verifier credential and passes the environment variable name to the executable. It checks the same pinned digest before promotion. No image tag or promotion policy changes.
 
-## Historical caller inventory
+The separately gated participant-v3 workflow builds `pm-worker` into `deploy/verifier/Dockerfile` and exercises real Lean, Mathlib, PostgreSQL, and Rust Host via `scripts/e2e_participant.py`. Historical rollback drills retain their checkout-specific commands for archival checkouts prior to `#1014`.
+
+## Historical caller inventory (pre-#1014 snapshot at `4b2c6b693905`)
+
+> Note: Rows below referencing `scripts/build_worker.py`, `tests/test_worker_bundle.py`, `proofmesh/worker.py`, and `test_worker_probe_host.py` document the pre-`#1014` baseline and were removed in `#1014` (`639fd9a`). Keep using `ProofMesh-Verifier` and `pm-worker` for current runs.
 
 At `4b2c6b693905`, **five Python tools remain in `scripts/`**. Four workflows make eight direct calls to three Engine tools. The two offline tools still have Python test callers and documented operator uses. Staging uses Python to check the packaged Worker's version and Rust to migrate the database.
 
@@ -20,20 +24,17 @@ This map covers tracked files in the Engine checkout. Links point to call sites,
 | [`scripts/checkpoint_inspector.py`](../scripts/checkpoint_inspector.py#L693) | [Offline investigation](OFFLINE_ARCHIVE_INVESTIGATION.md#L33) and fixture generation instructions. No workflow step invokes it. | [`tests/test_checkpoint_log.py`](../tests/test_checkpoint_log.py#L26) loads it by path. The [cross-service test](../tests/test_checkpoint_log.py#L183) calls `inspect_checkpoint_files` and `main`, checking broken hops, state flaps, findings and exit 2. |
 | [`scripts/migrate_sqlite_to_pg.py`](../scripts/migrate_sqlite_to_pg.py#L2111) | [Operator import and verification](OPERATIONS_AND_DEPLOYMENT.md#L593). The references in [`ci-rust.yml` push](../.github/workflows/ci-rust.yml#L10) and [pull request](../.github/workflows/ci-rust.yml#L23) are path filters only. | [`tests/test_sqlite_to_pg_migration.py`](../tests/test_sqlite_to_pg_migration.py) checks Python checkpoint order during rollback and retry with the [`pg_db` fixture](../tests/conftest.py#L11). |
 
-## Worker packaging
+## Worker packaging (post-#1014 single-stack Rust `pm-worker`)
 
-[The Rust builder](../rust/tools/pm-tools/src/bin/build-worker.rs) now exists alongside the original entry point. Its [comparison test](../rust/tools/pm-tools/tests/build_worker.rs) executes both builders and checks member equivalence. The uncompressed Rust package changes size and digest. Both packages still run a Python Worker.
+Both `scripts/build_worker.py` and `pm-tools --bin build-worker` were retired in `#1014` (`639fd9a`) along with Python `worker.pyz`. Current workflows build and stage the static Rust `pm-worker` binary directly:
 
-[`build_worker.py`](../scripts/build_worker.py#L153) checks the Worker import closure for Host modules and third-party imports, reads [the Worker version and protocol](../proofmesh/worker_version.py), and [writes](../scripts/build_worker.py#L181) `worker.pyz`, `worker.pyz.sha256` and `worker-bundle.json`. The [generated `__main__.py`](../scripts/build_worker.py#L108) calls `proofmesh.worker.main`. The archive uses the Python standard library. Collecting [`test_worker_bundle.py`](../tests/test_worker_bundle.py#L17) also imports [Goldbach sync](../proofmesh/goldbach_sync.py#L51), which loads [`psycopg`](../proofmesh/pg.py#L15).
-
-| Builder caller | What consumes the output |
+| Workflow / consumer | Current artifact & entry point |
 | --- | --- |
-| [`ci.yml` → `verify`](../.github/workflows/ci.yml#L51) and [`verify-windows`](../.github/workflows/ci.yml#L104) | Both build into runner temporary storage as a packaging check. |
-| [`deploy-staging.yml` → `build`](../.github/workflows/deploy-staging.yml#L98) | The staging archive includes the static `pm-host`, Worker files and a separate copy of `proofmesh/`. |
-| [`participant-image.yml` → `build`](../.github/workflows/participant-image.yml#L98) | On a push, the build passes the output as the `worker_bundle` context to the `participant` target of [`deploy/Dockerfile.verifier`](../deploy/Dockerfile.verifier#L34). |
-| [`participant-v3.yml` → `test`](../.github/workflows/participant-v3.yml#L66) | Both architectures build [`deploy/verifier/Dockerfile`](../deploy/verifier/Dockerfile#L3) from the output directory. The [publish job](../.github/workflows/participant-v3.yml#L144) reuses the `tested-worker` zipapp [uploaded by the x64 runner](../.github/workflows/participant-v3.yml#L89). |
+| [`build-host.yml`](../.github/workflows/build-host.yml) -> [`deploy-staging.yml`](../.github/workflows/deploy-staging.yml) | Builds static musl `pm-host` and `pm-worker`, stages `worker/pm-worker`, `worker/pm-worker.sha256`, and `worker/worker-bundle.json` (`pm-worker --bundle-info`). |
+| [`participant-image.yml`](../.github/workflows/participant-image.yml) -> `build` | Compiles static `pm-worker` for `amd64`/`arm64` and passes `worker_bundle` containing `pm-worker` to the `participant` target of [`deploy/Dockerfile.verifier`](../deploy/Dockerfile.verifier#L34). |
+| [`participant-v3.yml`](../.github/workflows/participant-v3.yml) -> `test` | Builds static `pm-worker` into [`deploy/verifier/Dockerfile`](../deploy/verifier/Dockerfile#L6) and runs `scripts/e2e_participant.py` against `pm-host`. |
 
-The [quickstart](../README.md#L48) uses the Rust builder. Python build instructions appear in the [PR checklist](../.github/pull_request_template.md#L18), [architecture guide](ARCHITECTURE.md#L284), [onboarding](MEMBER_ONBOARDING.md#L17), [operations guide](OPERATIONS_AND_DEPLOYMENT.md#L267) and [image release guide](IMAGE_RELEASE.md#L515). The last shows how `image-manifest` output reaches the builder via `--runtime-json`.
+See [the personal Rust Worker guide](RUST_PERSONAL_WORKER.md) and [the image release guide](IMAGE_RELEASE.md) for current build and release steps.
 
 ## Deployment and release checks
 
@@ -48,8 +49,8 @@ The [quickstart](../README.md#L48) uses the Rust builder. Python build instructi
 
 | Consumer | Execution path |
 | --- | --- |
-| Worker images | [`deploy/Dockerfile.verifier`](../deploy/Dockerfile.verifier#L34) copies the archive and sets `python3 -I /opt/proofmesh/worker.pyz` as the entry point. The [participant and basic build checks](../deploy/Dockerfile.verifier#L40) run `--version`. The [v3 recipe](../deploy/verifier/Dockerfile#L3) replaces the archive and inherits its base image's entry point. [Compose](../deploy/verifier/compose.yml#L13) supplies Worker arguments and a separate Python heartbeat health check. |
-| Installed Worker | [`proofmesh-verifier-worker.service.example`](../deploy/proofmesh-verifier-worker.service.example#L14) calls [`proofmesh verifier-worker`](../proofmesh/cli.py#L39). The installed Worker can [upgrade via pip](../proofmesh/updater.py#L88) and [restart via `proofmesh.cli`](../proofmesh/worker.py#L587). The [zipapp rejects self-update](../proofmesh/worker.py#L1639). [`pm-worker`](../rust/crates/pm-worker/README.md#L7) provides a protocol library with no packaged daemon. |
+| Worker images | [`deploy/Dockerfile.verifier`](../deploy/Dockerfile.verifier#L34) and [`deploy/verifier/Dockerfile`](../deploy/verifier/Dockerfile#L6) install the static Rust `pm-worker` binary at `/opt/proofmesh/pm-worker` and set it as `ENTRYPOINT` (Python `worker.pyz` retired in `#1014`). [Compose](../deploy/verifier/compose.yml#L13) passes Worker arguments and runs `/opt/proofmesh/pm-worker --healthcheck`. |
+| Standalone / personal Worker | [`pm-worker-personal.service.example`](../deploy/pm-worker-personal.service.example#L15) runs `/opt/proofmesh/pm-worker --personal` (see [personal Worker guide](RUST_PERSONAL_WORKER.md)); standalone verifier workloads belong in `ProofMesh-Verifier`. |
 | Host and legacy database bootstrap | [`pm-host.service.example`](../deploy/pm-host.service.example#L12) starts Rust. [Serving and migration](../rust/crates/pm-host/src/main.rs#L61) are separate commands. The [quickstart](../README.md#L40) uses `pm-host --migrate`. [`proofmesh db-init`](../proofmesh/cli.py#L16) remains a legacy Python path through [`ProofMeshDB`](../proofmesh/db.py#L320) and the [packaged SQL reader](../proofmesh/schema/_source.py). |
 | Goldbach | [Gateway service](../deploy/proofmesh-goldbach-gateway.service.example#L14) calls `proofmesh goldbach-gateway run`. [Points service](../deploy/proofmesh-goldbach-points.service.example#L12) runs `python -m proofmesh.goldbach_points`. [CLI dispatch](../proofmesh/cli.py#L42) also exposes `goldbach-sync` and `import-gap`, with standalone `proofmesh-goldbach-sync` and `proofmesh-import-gap` commands. |
 
