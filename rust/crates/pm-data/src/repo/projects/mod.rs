@@ -18,12 +18,16 @@ use std::time::Duration;
 
 #[async_trait]
 pub trait ProjectRepository: Send + Sync {
-    async fn list_projects(&self, actor: &str, page: &ProjectPage) -> Result<Value, DomainError>;
+    async fn list_projects(
+        &self,
+        actor: Option<&str>,
+        page: &ProjectPage,
+    ) -> Result<Value, DomainError>;
 
     async fn project_action(
         &self,
         project: &str,
-        actor: &str,
+        actor: Option<&str>,
         action: &ProjectAction,
         lease_ttl: Duration,
     ) -> Result<Value, DomainError>;
@@ -91,14 +95,18 @@ impl From<sqlx::Error> for Failure {
 
 #[async_trait]
 impl ProjectRepository for PgRepositories {
-    async fn list_projects(&self, actor: &str, page: &ProjectPage) -> Result<Value, DomainError> {
+    async fn list_projects(
+        &self,
+        actor: Option<&str>,
+        page: &ProjectPage,
+    ) -> Result<Value, DomainError> {
         list::projects(self, actor, page).await.map_err(|e| e.0)
     }
 
     async fn project_action(
         &self,
         project: &str,
-        actor: &str,
+        actor: Option<&str>,
         action: &ProjectAction,
         lease_ttl: Duration,
     ) -> Result<Value, DomainError> {
@@ -120,71 +128,98 @@ async fn check_maintenance(db: &mut PgConnection) -> DbResult<()> {
 async fn execute(
     repo: &PgRepositories,
     project: &str,
-    actor: &str,
+    actor: Option<&str>,
     action: &ProjectAction,
     ttl: Duration,
 ) -> DbResult<Value> {
     use ProjectAction::*;
-    let mut tx = match action {
-        Inspect | ListWork { .. } | Work(_) | ListDeliveries { .. } | Delivery(_) => {
-            repo.pool.begin_read_only().await?
-        }
-        _ => repo.pool.begin_read_write().await?,
+    let read_only = action.is_read();
+    let mut tx = if read_only {
+        repo.pool.begin_read_only().await?
+    } else {
+        repo.pool.begin_read_write().await?
     };
     check_maintenance(&mut tx).await?;
-    if !matches!(action, Create { .. }) {
-        // Keep non-members and unknown projects indistinguishable.
-        let owner: String = sqlx::query_scalar(
-            "SELECT owner_id FROM pm_projects
-             WHERE project_id=$1 AND (owner_id=$2 OR $2=ANY(members))",
+    let result = if read_only {
+        // Public projects allow read-only browsing; keep private non-members
+        // and unknown projects indistinguishable.
+        sqlx::query_scalar::<_, String>(
+            "SELECT project_id FROM pm_projects
+             WHERE project_id=$1
+               AND (visibility='public'
+                    OR ($2::text IS NOT NULL AND (owner_id=$2 OR $2=ANY(members))))",
         )
         .bind(project)
         .bind(actor)
         .fetch_one(&mut *tx)
         .await?;
-        if matches!(action, Bind(..)) && owner != actor {
-            return Err(forbidden("project_owner_required"));
+        match action {
+            Inspect => inspect(&mut tx, project).await?,
+            ListWork {
+                page,
+                claimable_only,
+            } => list::work(&mut tx, project, page, *claimable_only).await?,
+            Work(id) => work::get(&mut tx, project, id).await?,
+            ListDeliveries { page, pending_only } => {
+                list::deliveries(&mut tx, project, page, *pending_only).await?
+            }
+            Delivery(id) => delivery::get(&mut tx, project, id).await?,
+            _ => unreachable!("handled in write branch"),
         }
-    }
-    let result = match action {
-        Create { title, members } => {
-            let inserted = sqlx::query(
-                "INSERT INTO pm_projects(project_id,title,owner_id,members)
-                VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING",
+    } else {
+        let actor = actor.ok_or_else(|| forbidden("named_member_required"))?;
+        if !matches!(action, Create { .. }) {
+            // Public visibility never grants write access. Keep non-members
+            // and unknown projects indistinguishable.
+            let owner: String = sqlx::query_scalar(
+                "SELECT owner_id FROM pm_projects
+                 WHERE project_id=$1 AND (owner_id=$2 OR $2=ANY(members))",
             )
             .bind(project)
-            .bind(title)
             .bind(actor)
-            .bind(members)
-            .execute(&mut *tx)
+            .fetch_one(&mut *tx)
             .await?;
-            if inserted.rows_affected() == 0 {
-                return Err(conflict("project_exists"));
+            if matches!(action, Bind(..)) && owner != actor {
+                return Err(forbidden("project_owner_required"));
             }
-            json!({"project_id":project,"owner_id":actor})
         }
-        Inspect => inspect(&mut tx, project).await?,
-        Bind(bench, args) => bind(&mut tx, project, bench, args).await?,
-        CreateWork(input) => work::create(&mut tx, project, actor, input).await?,
-        ListWork {
-            page,
-            claimable_only,
-        } => list::work(&mut tx, project, page, *claimable_only).await?,
-        Work(id) => work::get(&mut tx, project, id).await?,
-        Claim(id, c) => work::claim(&mut tx, project, id, actor, c, ttl).await?,
-        Submit(id, s) => delivery::submit(&mut tx, project, id, actor, s).await?,
-        ListDeliveries { page, pending_only } => {
-            list::deliveries(&mut tx, project, page, *pending_only).await?
+        match action {
+            Create {
+                title,
+                members,
+                visibility,
+            } => {
+                let visibility = visibility.as_str();
+                let inserted = sqlx::query(
+                    "INSERT INTO pm_projects(project_id,title,owner_id,members,visibility)
+                    VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING",
+                )
+                .bind(project)
+                .bind(title)
+                .bind(actor)
+                .bind(members)
+                .bind(visibility)
+                .execute(&mut *tx)
+                .await?;
+                if inserted.rows_affected() == 0 {
+                    return Err(conflict("project_exists"));
+                }
+                json!({"project_id":project,"owner_id":actor,"visibility":visibility})
+            }
+            Bind(bench, args) => bind(&mut tx, project, bench, args).await?,
+            CreateWork(input) => work::create(&mut tx, project, actor, input).await?,
+            Claim(id, c) => work::claim(&mut tx, project, id, actor, c, ttl).await?,
+            Submit(id, s) => delivery::submit(&mut tx, project, id, actor, s).await?,
+            Review(id, r) => delivery::review(&mut tx, project, id, actor, r).await?,
+            _ => unreachable!("handled in read branch"),
         }
-        Delivery(id) => delivery::get(&mut tx, project, id).await?,
-        Review(id, r) => delivery::review(&mut tx, project, id, actor, r).await?,
     };
     tx.commit().await?;
     Ok(result)
 }
 
 async fn inspect(db: &mut PgConnection, p: &str) -> DbResult<Value> {
-    let row = sqlx::query("SELECT owner_id,title FROM pm_projects WHERE project_id=$1")
+    let row = sqlx::query("SELECT owner_id,title,visibility FROM pm_projects WHERE project_id=$1")
         .bind(p)
         .fetch_one(&mut *db)
         .await?;
@@ -198,10 +233,13 @@ async fn inspect(db: &mut PgConnection, p: &str) -> DbResult<Value> {
     .bind(p)
     .fetch_all(db)
     .await?;
-    Ok(
-        json!({"project_id":p,"title":row.try_get::<String,_>("title")?,
-        "owner_id":row.try_get::<String,_>("owner_id")?,"benches":benches}),
-    )
+    Ok(json!({
+        "project_id": p,
+        "title": row.try_get::<String, _>("title")?,
+        "owner_id": row.try_get::<String, _>("owner_id")?,
+        "visibility": row.try_get::<String, _>("visibility")?,
+        "benches": benches,
+    }))
 }
 
 async fn bind(db: &mut PgConnection, p: &str, bench: &str, b: &Binding) -> DbResult<Value> {

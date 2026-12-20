@@ -154,6 +154,12 @@
       "name": "verifier-replay",
       "sql": "migrations/0017-verifier-replay.sql",
       "checksum": "5d108cf80a012175e346b7bbc43eb3e785fadb3b8b246ff01c14279d7ae8d44e"
+    },
+    {
+      "version": 18,
+      "name": "project-visibility",
+      "sql": "migrations/0018-project-visibility.sql",
+      "checksum": "02e6454ee905eefd29aef59ffa9849628acc8952dd89e02cfee94d078050f83a"
     }
   ]
 }

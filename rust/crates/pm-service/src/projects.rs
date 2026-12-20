@@ -53,6 +53,18 @@ fn member(auth: &AuthContext) -> Result<&str, DomainError> {
         .ok_or_else(|| DomainError::Forbidden("named_member_required".into()))
 }
 
+fn reader(auth: &AuthContext) -> Result<Option<&str>, DomainError> {
+    auth.authorize(ReadRoute::ProjectsRead)?;
+    if !auth.authenticated() {
+        return Ok(None);
+    }
+    auth.member_id
+        .as_deref()
+        .filter(|id| !id.is_empty())
+        .map(Some)
+        .ok_or_else(|| DomainError::Forbidden("named_member_required".into()))
+}
+
 #[async_trait]
 impl<R: ProjectRepository + RuntimeSettingsRepository> ProjectApi for ProjectService<R> {
     async fn list_projects(
@@ -60,7 +72,7 @@ impl<R: ProjectRepository + RuntimeSettingsRepository> ProjectApi for ProjectSer
         auth: &AuthContext,
         page: ProjectPage,
     ) -> Result<Value, DomainError> {
-        self.repo.list_projects(member(auth)?, &page).await
+        self.repo.list_projects(reader(auth)?, &page).await
     }
 
     async fn execute(
@@ -70,13 +82,18 @@ impl<R: ProjectRepository + RuntimeSettingsRepository> ProjectApi for ProjectSer
         action: ProjectAction,
     ) -> Result<Value, DomainError> {
         use ProjectAction::*;
-        let actor = member(auth)?;
-        if matches!(
-            action,
-            Create { .. } | Bind(..) | CreateWork(_) | Review(..)
-        ) {
-            auth.to_planner_actor()?;
-        }
+        let actor = if action.is_read() {
+            reader(auth)?
+        } else {
+            let actor = member(auth)?;
+            if matches!(
+                action,
+                Create { .. } | Bind(..) | CreateWork(_) | Review(..)
+            ) {
+                auth.to_planner_actor()?;
+            }
+            Some(actor)
+        };
         action.validate(project)?;
         if matches!(action, Create { .. } | CreateWork(_))
             && !auth.is_host_admin()

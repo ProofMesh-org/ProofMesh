@@ -1,5 +1,6 @@
-//! Member-only discovery. Filter in SQL before taking one extra row for
-//! pagination. The last returned ID is exclusive on the next request.
+//! Project discovery (public projects plus member-visible projects). Filter in
+//! SQL before taking one extra row for pagination. The last returned ID is
+//! exclusive on the next request.
 use super::{check_maintenance, work::dispatch_allowed, DbResult, PgRepositories};
 use pm_domain::projects::ProjectPage;
 use serde_json::{json, Value};
@@ -17,15 +18,18 @@ fn page(mut items: Vec<Value>, limit: u16, key: &str) -> Value {
 
 pub(super) async fn projects(
     repo: &PgRepositories,
-    actor: &str,
+    actor: Option<&str>,
     query: &ProjectPage,
 ) -> DbResult<Value> {
     let mut tx = repo.pool.begin_read_only().await?;
     check_maintenance(&mut tx).await?;
     let rows = sqlx::query_scalar(
-        "SELECT jsonb_build_object('project_id',project_id,'title',title,'owner_id',owner_id)
+        "SELECT jsonb_build_object(
+             'project_id',project_id,'title',title,'owner_id',owner_id,'visibility',visibility)
          FROM pm_projects
-         WHERE (owner_id=$1 OR $1=ANY(members)) AND ($2::text IS NULL OR project_id>$2)
+         WHERE (visibility='public'
+                OR ($1::text IS NOT NULL AND (owner_id=$1 OR $1=ANY(members))))
+           AND ($2::text IS NULL OR project_id>$2)
          ORDER BY project_id LIMIT $3",
     )
     .bind(actor)

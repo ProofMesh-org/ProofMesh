@@ -7,13 +7,15 @@ use crate::{
 };
 use axum::{
     extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Path, Request},
-    http::{header, request::Parts, Method, StatusCode},
+    http::{header, request::Parts, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post, put},
     Json, Router,
 };
 use pm_domain::{
-    projects::{Binding, Claim, NewWork, ProjectAction, ProjectPage, Review, Submission},
+    projects::{
+        Binding, Claim, NewWork, ProjectAction, ProjectPage, ProjectVisibility, Review, Submission,
+    },
     DomainError,
 };
 use pm_service::{
@@ -48,6 +50,8 @@ struct Caller {
     traffic: Arc<Traffic>,
 }
 
+struct Reader(Caller);
+
 fn public_error(error: DomainError) -> ApiError {
     match error {
         DomainError::Internal(_) => ApiError::internal("internal_error"),
@@ -64,7 +68,7 @@ fn public_error(error: DomainError) -> ApiError {
 impl FromRequestParts<AppState> for Caller {
     type Rejection = ApiError;
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
-        let caller = Caller::authenticated(parts, state).await?;
+        let caller = Caller::authenticated(parts, state, ReadRoute::Tasks).await?;
         if parts.uri.query().is_some() {
             return Err(ApiError::bad_request("unexpected_query"));
         }
@@ -72,11 +76,26 @@ impl FromRequestParts<AppState> for Caller {
     }
 }
 
+impl FromRequestParts<AppState> for Reader {
+    type Rejection = ApiError;
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+        let caller = Caller::authenticated(parts, state, ReadRoute::ProjectsRead).await?;
+        if parts.uri.query().is_some() {
+            return Err(ApiError::bad_request("unexpected_query"));
+        }
+        Ok(Self(caller))
+    }
+}
+
 impl Caller {
-    async fn authenticated(parts: &Parts, state: &AppState) -> Result<Self, ApiError> {
+    async fn authenticated(
+        parts: &Parts,
+        state: &AppState,
+        route: ReadRoute,
+    ) -> Result<Self, ApiError> {
         let auth = state
             .service()
-            .authorize(credentials(&parts.headers), ReadRoute::Tasks, now_seconds())
+            .authorize(credentials(&parts.headers), route, now_seconds())
             .await
             .map_err(public_error)?;
         let api = state
@@ -123,8 +142,12 @@ impl Caller {
     }
 
     fn respond(self, data: serde_json::Value) -> Reply {
-        let response = ([(header::CACHE_CONTROL, "no-store")], Json(data)).into_response();
+        let mut response = ([(header::CACHE_CONTROL, "no-store")], Json(data)).into_response();
         if matches!(self.method, Method::GET | Method::HEAD) {
+            response.headers_mut().insert(
+                header::VARY,
+                HeaderValue::from_static("Authorization, Cookie"),
+            );
             Ok(self
                 .traffic
                 .apply(&self.method, &self.auth, Query::PROJECTS, response))
@@ -134,8 +157,8 @@ impl Caller {
     }
 }
 
-// Only the three collection reads accept a query. Detail reads and writes
-// continue to use the strict Caller extractor, even on a shared route.
+// Only the three collection reads accept a query. Detail reads use Reader and
+// writes continue to use the strict Caller extractor, even on a shared route.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ListQuery {
@@ -155,7 +178,7 @@ struct Listing {
 impl FromRequestParts<AppState> for Listing {
     type Rejection = ApiError;
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
-        let caller = Caller::authenticated(parts, state).await?;
+        let caller = Caller::authenticated(parts, state, ReadRoute::ProjectsRead).await?;
         let axum::extract::Query(q) =
             axum::extract::Query::<ListQuery>::try_from_uri(&parts.uri)
                 .map_err(|_| ApiError::bad_request("invalid_project_query"))?;
@@ -219,6 +242,8 @@ struct CreateProject {
     title: String,
     #[serde(default)]
     members: Vec<String>,
+    #[serde(default)]
+    visibility: ProjectVisibility,
 }
 
 async fn create_project(c: Caller, Input(input): Input<CreateProject>) -> Reply {
@@ -227,11 +252,12 @@ async fn create_project(c: Caller, Input(input): Input<CreateProject>) -> Reply 
         ProjectAction::Create {
             title: input.title,
             members: input.members,
+            visibility: input.visibility,
         },
     )
     .await
 }
-async fn project(c: Caller, Path(p): Path<String>) -> Reply {
+async fn project(Reader(c): Reader, Path(p): Path<String>) -> Reply {
     c.run(&p, ProjectAction::Inspect).await
 }
 async fn bind(
@@ -244,7 +270,7 @@ async fn bind(
 async fn create_work(c: Caller, Path(p): Path<String>, Input(input): Input<NewWork>) -> Reply {
     c.run(&p, ProjectAction::CreateWork(input)).await
 }
-async fn work(c: Caller, Path((p, w)): Path<(String, String)>) -> Reply {
+async fn work(Reader(c): Reader, Path((p, w)): Path<(String, String)>) -> Reply {
     c.run(&p, ProjectAction::Work(w)).await
 }
 async fn claim(
@@ -261,7 +287,7 @@ async fn submit(
 ) -> Reply {
     c.run(&p, ProjectAction::Submit(w, input)).await
 }
-async fn delivery(c: Caller, Path((p, d)): Path<(String, String)>) -> Reply {
+async fn delivery(Reader(c): Reader, Path((p, d)): Path<(String, String)>) -> Reply {
     c.run(&p, ProjectAction::Delivery(d)).await
 }
 async fn review(

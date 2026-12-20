@@ -4,6 +4,23 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectVisibility {
+    #[default]
+    Private,
+    Public,
+}
+
+impl ProjectVisibility {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Private => "private",
+            Self::Public => "public",
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct BenchManifest {
@@ -119,6 +136,7 @@ pub enum ProjectAction {
     Create {
         title: String,
         members: Vec<String>,
+        visibility: ProjectVisibility,
     },
     Inspect,
     Bind(String, Binding),
@@ -181,10 +199,21 @@ impl BenchManifest {
 }
 
 impl ProjectAction {
+    pub fn is_read(&self) -> bool {
+        matches!(
+            self,
+            Self::Inspect
+                | Self::ListWork { .. }
+                | Self::Work(_)
+                | Self::ListDeliveries { .. }
+                | Self::Delivery(_)
+        )
+    }
+
     pub fn validate(&self, project: &str) -> Result<(), DomainError> {
         let valid = id(project)
             && match self {
-                Self::Create { title, members } => {
+                Self::Create { title, members, .. } => {
                     text(title, 256)
                         && members.len() <= 128
                         && members

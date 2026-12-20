@@ -560,6 +560,142 @@ async fn public_route_fallback_does_not_authorize_private_requests() {
 }
 
 #[tokio::test]
+async fn projects_read_allows_anonymous_and_unbound_web_only() {
+    let db = repo();
+    db.seed(|s| {
+        s.github_members.push(GitHubMemberRecord {
+            github_id: 1,
+            member_id: "Ada".into(),
+            roles: vec!["prover".into()],
+            ..Default::default()
+        });
+        s.github_members.push(GitHubMemberRecord {
+            github_id: 2,
+            member_id: "Vera".into(),
+            roles: vec!["verifier".into()],
+            ..Default::default()
+        });
+        for (key, github_id, expires_at) in [
+            ("pm_web_unbound", 99, 200.),
+            ("pm_web_bound", 1, 200.),
+            ("pm_web_verifier", 2, 200.),
+            ("pm_web_expired", 99, 50.),
+        ] {
+            s.github_sessions.insert(
+                hash(key),
+                GitHubSessionRecord {
+                    github_id,
+                    expires_at,
+                    ..Default::default()
+                },
+            );
+        }
+        s.prover_instances.insert(
+            hash("pm_inst_live"),
+            ProverInstanceRecord {
+                member_id: "Ada".into(),
+                agent_id: "Ada:1".into(),
+                enabled: true,
+                issuer_hash: Some(hash("member-key")),
+                last_seen_at: Some(90.),
+                ..Default::default()
+            },
+        );
+    });
+    let mut cfg = config();
+    cfg.members.insert(
+        "verifier-key".into(),
+        StaticMember {
+            member_id: "Vera".into(),
+            roles: vec!["verifier".into()],
+        },
+    );
+    let svc = AuthService::new(db.clone(), cfg);
+
+    let anon = svc
+        .authorize(Credentials::Anonymous, ReadRoute::ProjectsRead, 100.)
+        .await
+        .unwrap();
+    assert!(!anon.authenticated() && anon.member_id.is_none());
+
+    // Anonymous browsing on ProjectsRead works even when public_dashboard is false.
+    let closed = AuthService::new(db, StaticTokenConfig::default());
+    let anon_closed = closed
+        .authorize(Credentials::Anonymous, ReadRoute::ProjectsRead, 100.)
+        .await
+        .unwrap();
+    assert!(!anon_closed.authenticated() && anon_closed.member_id.is_none());
+
+    let unbound = svc
+        .authorize(
+            Credentials::Bearer("pm_web_unbound"),
+            ReadRoute::ProjectsRead,
+            100.,
+        )
+        .await
+        .unwrap();
+    assert!(!unbound.authenticated() && unbound.member_id.is_none());
+    let denied = svc
+        .authorize(
+            Credentials::Bearer("pm_web_unbound"),
+            ReadRoute::Tasks,
+            100.,
+        )
+        .await;
+    assert!(matches!(denied, Err(DomainError::Unauthorized(_))));
+
+    let bound = svc
+        .authorize(
+            Credentials::Bearer("pm_web_bound"),
+            ReadRoute::ProjectsRead,
+            100.,
+        )
+        .await
+        .unwrap();
+    assert_eq!(bound.member_id.as_deref(), Some("Ada"));
+
+    let static_member = svc
+        .authorize(
+            Credentials::Bearer("member-key"),
+            ReadRoute::ProjectsRead,
+            100.,
+        )
+        .await
+        .unwrap();
+    assert_eq!(static_member.member_id.as_deref(), Some("Ada"));
+
+    for bad in [
+        "unknown",
+        "pm_dev_missing",
+        "pm_web_expired",
+        "pm_web_missing",
+    ] {
+        let res = svc
+            .authorize(Credentials::Bearer(bad), ReadRoute::ProjectsRead, 100.)
+            .await;
+        assert!(
+            matches!(res, Err(DomainError::Unauthorized(_))),
+            "expected 401 for {bad}"
+        );
+    }
+
+    for key in [
+        "pmx_example",
+        "pm_inst_live",
+        "verifier-key",
+        "pm_web_verifier",
+    ] {
+        let res = svc
+            .authorize(Credentials::Bearer(key), ReadRoute::ProjectsRead, 100.)
+            .await;
+        assert!(
+            matches!(res, Err(DomainError::Forbidden(_))),
+            "expected 403 for {key}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn dependency_and_pause_state_limit_ready_open_nodes() {
     let db = repo();
     db.seed(|s| {

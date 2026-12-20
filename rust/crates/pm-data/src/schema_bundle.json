@@ -93,6 +93,12 @@
       "name": "verifier-replay",
       "sql": "-- One row per accepted attempt. Legacy readers retain their result and digest\n-- columns. A retry can be identified even after a vote clears the job owner.\nCREATE TABLE IF NOT EXISTS verification_attempt_receipts (\n    job_id TEXT NOT NULL,\n    epoch INTEGER NOT NULL,\n    claim_key BYTEA UNIQUE,\n    claim_scope BYTEA,\n    report_hash BYTEA,\n    PRIMARY KEY (job_id, epoch),\n    FOREIGN KEY (job_id, epoch) REFERENCES verification_attempts(job_id, epoch) ON DELETE CASCADE,\n    CHECK ((claim_key IS NULL) = (claim_scope IS NULL)),\n    CHECK (claim_key IS NOT NULL OR report_hash IS NOT NULL)\n);\n",
       "checksum": "5d108cf80a012175e346b7bbc43eb3e785fadb3b8b246ff01c14279d7ae8d44e"
+    },
+    {
+      "version": 18,
+      "name": "project-visibility",
+      "sql": "ALTER TABLE pm_projects\n    ADD COLUMN IF NOT EXISTS visibility TEXT NOT NULL DEFAULT 'private'\n    CHECK (visibility IN ('public', 'private'));\nCREATE INDEX IF NOT EXISTS pm_projects_public_id\n    ON pm_projects (project_id) WHERE visibility = 'public';\n",
+      "checksum": "02e6454ee905eefd29aef59ffa9849628acc8952dd89e02cfee94d078050f83a"
     }
   ]
 }

@@ -4,7 +4,8 @@ use serde_json::{json, Value};
 
 pub(super) async fn exercise(host: &Host, manifest: &Value) {
     let empty = json!({"items":[], "next_after":null});
-    host.get("", "", 401).await;
+    assert_eq!(host.get("", "", 200).await, empty);
+    host.get("Unknown", "", 401).await;
     host.get("Host", "", 403).await;
     host.get("Worker", "", 403).await;
     assert_eq!(host.get("Ada", "", 200).await, empty);
@@ -30,7 +31,12 @@ pub(super) async fn exercise(host: &Host, manifest: &Value) {
         host.post("Plan", "/lab/work", &probe(id), 200).await;
     }
 
-    // Admin is not a member. Neither the project nor any nested list is visible.
+    // Admin and anonymous callers are not members; private projects stay hidden.
+    assert_eq!(host.get("", "", 200).await, empty);
+    assert_eq!(
+        host.get("", "/lab", 404).await["error"],
+        "project_resource_not_found"
+    );
     assert_eq!(host.get("Admin", "", 200).await, empty);
     for path in ["/lab/work", "/lab/deliveries", "/absent/work"] {
         assert_eq!(
@@ -79,6 +85,7 @@ pub(super) async fn exercise(host: &Host, manifest: &Value) {
     assert!(head.bytes().await.unwrap().is_empty());
     let projects = host.get("Ada", "?limit=50", 200).await;
     let project = &projects["items"][0];
+    assert_eq!(project["visibility"], "private");
     assert!(project.get("members").is_none());
     let p = project["project_id"].as_str().unwrap();
     let available = format!("/{p}/work?claimable=true&limit=1");

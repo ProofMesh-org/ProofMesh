@@ -52,6 +52,8 @@ pub enum ReadRoute {
     SiteNotices,
     Notices,
     Tasks,
+    /// Public and member read-only browsing on `/api/v4/projects` (#969).
+    ProjectsRead,
     /// Member-level toolkit catalog search (`GET /api/toolkit/search`, #416 E).
     ToolkitSearch,
     /// Cross-task leaderboard (`GET /api/leaderboard`, #416 E).
@@ -158,7 +160,7 @@ impl AuthContext {
             }
             return Ok(());
         }
-        if !self.authenticated() && !route.public_dashboard() {
+        if !self.authenticated() && !route.public_dashboard() && route != ReadRoute::ProjectsRead {
             return Err(unauthorized());
         }
         if self.instance_enabled.is_some() {
@@ -170,6 +172,7 @@ impl AuthContext {
             && matches!(
                 route,
                 ReadRoute::Tasks
+                    | ReadRoute::ProjectsRead
                     | ReadRoute::Runtime
                     | ReadRoute::ToolkitSearch
                     | ReadRoute::PatrolQueue
@@ -302,19 +305,32 @@ impl<R: AuthRepository> AuthService<R> {
         }
     }
 
-    async fn web(&self, hash: &str, now: f64) -> Result<Option<AuthContext>, DomainError> {
-        self.repo
+    async fn web_session(
+        &self,
+        hash: &str,
+        now: f64,
+    ) -> Result<Option<Option<AuthContext>>, DomainError> {
+        let Some(session) = self
+            .repo
             .github_session(hash, now)
             .await
             .map_err(DataError::into_domain)?
-            .and_then(|s| s.member)
-            .filter(|m| !m.roles.is_empty())
-            .map(|m| {
+        else {
+            return Ok(None);
+        };
+        let bound = match session.member.filter(|m| !m.roles.is_empty()) {
+            Some(m) => {
                 let mut ctx = identity(Some(m.member_id), &m.roles)?;
                 ctx.trusted_verifier |= ctx.roles.contains("admin");
-                Ok(ctx)
-            })
-            .transpose()
+                Some(ctx)
+            }
+            None => None,
+        };
+        Ok(Some(bound))
+    }
+
+    async fn web(&self, hash: &str, now: f64) -> Result<Option<AuthContext>, DomainError> {
+        Ok(self.web_session(hash, now).await?.flatten())
     }
     async fn device(&self, hash: &str) -> Result<Option<AuthContext>, DomainError> {
         let Some(d) = self
@@ -426,7 +442,11 @@ impl<R: AuthRepository> AuthService<R> {
         route: ReadRoute,
         now: f64,
     ) -> Result<AuthContext, DomainError> {
-        let ctx = match self.resolve_identity(credentials, now).await {
+        let allow_unbound_web = route == ReadRoute::ProjectsRead;
+        let resolved = self
+            .resolve_identity_inner(credentials, now, allow_unbound_web)
+            .await;
+        let ctx = match resolved {
             Err(DomainError::Unauthorized(_))
                 if self.public_dashboard && route.public_dashboard() =>
             {
@@ -508,8 +528,17 @@ impl<R: AuthRepository> AuthService<R> {
         credentials: Credentials<'_>,
         now: f64,
     ) -> Result<AuthContext, DomainError> {
+        self.resolve_identity_inner(credentials, now, false).await
+    }
+
+    async fn resolve_identity_inner(
+        &self,
+        credentials: Credentials<'_>,
+        now: f64,
+        allow_unbound_web: bool,
+    ) -> Result<AuthContext, DomainError> {
         let Credentials::Bearer(secret) = credentials else {
-            return if self.public_dashboard {
+            return if self.public_dashboard || allow_unbound_web {
                 Ok(AuthContext::default())
             } else {
                 Err(unauthorized())
@@ -548,9 +577,14 @@ impl<R: AuthRepository> AuthService<R> {
             None
         };
         if legacy.is_none() {
-            if (secret.starts_with("pm_web_") && self.github_login)
-                || (secret.starts_with("pm_recovery_") && enforced)
-            {
+            if secret.starts_with("pm_web_") && self.github_login {
+                return match self.web_session(&hash, now).await? {
+                    Some(Some(ctx)) => Ok(ctx),
+                    Some(None) if allow_unbound_web => Ok(AuthContext::default()),
+                    _ => Err(unauthorized()),
+                };
+            }
+            if secret.starts_with("pm_recovery_") && enforced {
                 return self.web(&hash, now).await?.ok_or_else(unauthorized);
             }
             if self.github_login

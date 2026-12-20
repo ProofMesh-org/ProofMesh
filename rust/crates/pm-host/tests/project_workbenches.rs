@@ -15,6 +15,8 @@ use tokio::time::{sleep, timeout};
 
 #[path = "project_workbenches/discovery.rs"]
 mod discovery;
+#[path = "project_workbenches/public_browsing.rs"]
+mod public_browsing;
 
 // Pinned bench.json snapshots, so CI needs neither sibling checkout.
 // ProofMesh-Bench-725 @ 86e38ff78014d2fa58d3cff36f1db1d92acf30df
@@ -65,6 +67,7 @@ impl Host {
             .env("PROOFMESH_RUST_BIND", addr.to_string())
             .env("PROOFMESH_RUST_ROUTES", routes)
             .env("PROOFMESH_RUST_PLANNER_CAN_CREATE_TASKS", allow_planner_create.to_string())
+            .env("PROOFMESH_RUST_GITHUB_LOGIN", "1")
             .env("PROOFMESH_RUST_BACKGROUND_TASKS", "0")
             .env("PROOFMESH_RUST_BACKEND", "mock")
             .env("PROOFMESH_RUST_HOST_TOKEN", format!("Host-{secret}"))
@@ -125,6 +128,9 @@ impl Host {
         let actual = response.status();
         if actual.is_success() {
             assert_eq!(response.headers()["cache-control"], "no-store");
+            if method == Method::GET {
+                assert_eq!(response.headers()["vary"], "Authorization, Cookie");
+            }
         }
         let text = response.text().await.unwrap();
         assert_eq!(actual.as_u16(), status, "{actor} {method} {path}: {text}");
@@ -397,6 +403,7 @@ async fn exercise(dsn: String, schema: String) {
     let receipt = deliver(&host, &report).await;
     review_and_link(&host, receipt["delivery_id"].as_str().unwrap()).await;
     third_manifest::exercise(&host).await;
+    public_browsing::exercise(&host, &dsn, &schema, &manifest).await;
     drop(host);
 
     let disabled = Host::start(&dsn, &schema, "none", false).await;
