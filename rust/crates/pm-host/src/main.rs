@@ -8,6 +8,7 @@ mod archive_capacity_cli;
 mod background;
 mod checkpoint_sink;
 mod config;
+mod external_verifier;
 mod migrate_cli;
 mod wiring;
 

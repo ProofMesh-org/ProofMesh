@@ -1100,6 +1100,8 @@ dependencies = [
 name = "pm-domain"
 version = "3.3.0"
 dependencies = [
+ "hex",
+ "hmac",
  "serde",
  "serde_json",
  "sha2",
@@ -1112,6 +1114,7 @@ version = "3.3.0"
 dependencies = [
  "async-trait",
  "axum",
+ "hex",
  "http-body-util",
  "libc",
  "pm-data",
@@ -1120,7 +1123,9 @@ dependencies = [
  "pm-service",
  "reqwest",
  "serde_json",
+ "sha2",
  "sqlx",
+ "tempfile",
  "tokio",
  "tower",
  "tracing",
@@ -1178,7 +1183,6 @@ version = "3.3.0"
 dependencies = [
  "getrandom 0.2.17",
  "hex",
- "hmac",
  "pm-domain",
  "regex",
  "regex-automata",

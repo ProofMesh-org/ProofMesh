@@ -32,6 +32,7 @@ pub struct PgRepositories {
     pub(crate) pool: PgPoolHandle,
     pub(crate) notify_channel: String,
     live_cache: std::sync::Arc<live_cache::LiveCache>,
+    external_environment: Option<String>,
 }
 impl PgRepositories {
     pub fn new(pool: PgPoolHandle) -> Self {
@@ -39,7 +40,12 @@ impl PgRepositories {
             pool,
             notify_channel: QUEUE_NOTIFY_CHANNEL.to_string(),
             live_cache: Default::default(),
+            external_environment: None,
         }
+    }
+    pub fn with_external_verifier(mut self, environment: String) -> Self {
+        self.external_environment = Some(environment);
+        self
     }
     pub fn with_notify_channel(mut self, channel: impl Into<String>) -> Self {
         self.notify_channel = channel.into();

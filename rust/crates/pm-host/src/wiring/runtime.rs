@@ -35,6 +35,15 @@ async fn build_with_github(
             let channel = queue_channel_for_schema(config.pg_schema.as_deref());
             let repositories = PgRepositories::new(pool.clone()).with_notify_channel(channel);
             verify_startup_schema_migrations(repositories.clone()).await?;
+            let bridge = crate::external_verifier::Bridge::configured()?;
+            let repositories = if let Some(bridge) = &bridge {
+                if !config.background_tasks {
+                    return Err("external verification requires background tasks".into());
+                }
+                repositories.with_external_verifier(bridge.environment.clone())
+            } else {
+                repositories
+            };
             let system = PgSystemRepository::new(pool.clone(), runtime_info(config));
             let tokens = token_config(config);
             let mut reserved_members = Vec::new();
@@ -81,6 +90,11 @@ async fn build_with_github(
             let background = if config.background_tasks {
                 let (shutdown_tx, shutdown_rx) = watch::channel(false);
                 let mut handles = Vec::new();
+                if let Some(bridge) = bridge {
+                    handles.push(tokio::spawn(
+                        bridge.run(repositories.clone(), shutdown_rx.clone()),
+                    ));
+                }
                 #[cfg(unix)]
                 let consumer = event_archive.map(|sink| {
                     let db = pool.clone();

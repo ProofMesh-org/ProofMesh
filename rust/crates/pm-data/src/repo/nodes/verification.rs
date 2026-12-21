@@ -1,9 +1,8 @@
 //! Verified leaf-proof commits (`pm-data::repo::nodes::verification`).
 //!
 //! Built-in Verifier queue tables (`verification_jobs`, `public_verification_jobs`)
-//! were retired in migration 0026 (#985 / #1018). Enqueueing against the retired
-//! built-in queue fails closed with [`DataError::Unavailable`], while trusted
-//! proof commits remain intact under strict lease CAS fencing.
+//! were retired in migration 0026 (#985 / #1018). The opt-in external bridge
+//! persists delivery receipts and reuses the lease-fenced leaf commit.
 
 use super::{check_receipt_replay, insert_receipt, ReceiptKey, CLOSE_SESSION_ON_TERMINAL};
 use crate::{notify::emit_notify, DataError, PgRepositories};
@@ -36,23 +35,9 @@ SELECT EXISTS(
     WHERE task_id = $1 AND status NOT IN ('DECOMPOSED', 'VERIFIED', 'PRUNED')
 )";
 
-pub(super) async fn enqueue_verification_job(
-    _repo: &PgRepositories,
-    _req: &EnqueueVerificationJobRequest,
-) -> Result<PublicVerificationJobRecord, DataError> {
-    Err(DataError::Unavailable(
-        "built-in verifier queue retired; dispatch verification via external ProofMesh-Verifier"
-            .into(),
-    ))
-}
-
-pub(super) async fn get_verification_job(
-    _repo: &PgRepositories,
-    _job_id: &str,
-    _now: f64,
-) -> Result<Option<PublicVerificationJobRecord>, DataError> {
-    Ok(None)
-}
+mod external;
+mod obligation;
+pub(super) use external::{enqueue_verification_job, get_verification_job, owners};
 
 pub(super) async fn commit_verified_proof(
     repo: &PgRepositories,

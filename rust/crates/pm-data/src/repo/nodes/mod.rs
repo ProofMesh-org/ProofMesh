@@ -598,10 +598,9 @@ impl NodeWriteRepository for PgRepositories {
 
     async fn verification_job_owners(
         &self,
-        _ids: &[String],
+        ids: &[String],
     ) -> Result<Vec<VerificationJobOwner>, DataError> {
-        // Built-in public verification queue retired in migration 0026 (#985 / #1018).
-        Ok(Vec::new())
+        verification::owners(self, ids).await
     }
 
     async fn get_verification_job(

@@ -1,7 +1,7 @@
 //! One-shot, explicitly scoped, read-only PM bridge to the offline verifier queue.
 #[path = "verifier_shadow/remote.rs"]
 mod remote;
-use pm_domain::projects::BenchManifest;
+use pm_domain::{projects::BenchManifest, verifier::id};
 use reqwest::blocking::Client;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -26,14 +26,6 @@ struct Scope {
     verifier: PathBuf,
     #[serde(default)]
     state_dir: PathBuf,
-}
-
-fn id(value: &str) -> bool {
-    (1..=128).contains(&value.len())
-        && !matches!(value, "." | "..")
-        && value
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"-_:.".contains(&c))
 }
 
 fn get(client: &Client, url: &str, token: &str) -> Result<Value> {

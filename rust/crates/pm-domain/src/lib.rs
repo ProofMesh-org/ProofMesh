@@ -4,6 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+pub mod verifier;
 
 /// ProofMesh Host compatibility version.
 pub const HOST_VERSION: &str = "3.3.0";

@@ -621,3 +621,13 @@ pub struct TaskOverviewBundle {
     pub focus_paused: bool,
     pub exploration: Option<OverviewExplorationSettings>,
 }
+
+/// Private handoff to the independent L1 service. Never returned to the caller.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExternalProof {
+    pub job: PublicVerificationJobRecord,
+    pub environment: String,
+    pub source: String,
+    pub signature: String,
+    pub commit: CommitVerifiedProofRequest,
+}
