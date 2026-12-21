@@ -427,24 +427,7 @@ impl<R: AccountAdminRepository> ProverInstanceService<R> {
 // ---------------------------------------------------------------------------
 
 fn caller_allows_role(caller_roles: &BTreeSet<String>, requested: &str) -> bool {
-    match requested {
-        "admin" => caller_roles.contains("admin"),
-        "planner" => caller_roles.contains("planner") || caller_roles.contains("admin"),
-        "prover" => {
-            caller_roles.contains("prover")
-                || caller_roles.contains("planner")
-                || caller_roles.contains("admin")
-        }
-        "trusted_verifier" => {
-            caller_roles.contains("trusted_verifier") || caller_roles.contains("admin")
-        }
-        "draft_verifier" | "verifier" => {
-            caller_roles.contains("draft_verifier")
-                || caller_roles.contains("trusted_verifier")
-                || caller_roles.contains("admin")
-        }
-        _ => false,
-    }
+    pm_domain::member_allows_role(caller_roles, requested)
 }
 
 #[derive(Clone)]

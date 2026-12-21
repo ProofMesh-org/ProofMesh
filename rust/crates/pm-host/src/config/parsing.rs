@@ -224,24 +224,29 @@ pub(crate) fn parse_routes(
 /// `PROOFMESH_RUST_MEMBER_TOKENS` format: `member_id:token:role[,role];...`.
 pub(crate) fn parse_member_tokens(raw: &str) -> Result<Vec<StaticMemberToken>, String> {
     let mut members = Vec::new();
-    for entry in raw.split(';').filter(|entry| !entry.trim().is_empty()) {
+    for (idx, entry) in raw
+        .split(';')
+        .filter(|entry| !entry.trim().is_empty())
+        .enumerate()
+    {
+        let pos = idx + 1;
         // `member_id:token:roles`; a token may itself contain ':' so peel the
         // role list off the right and the member id off the left.
         let (left, roles_raw) = entry.trim().rsplit_once(':').ok_or_else(|| {
             format!(
-                "invalid PROOFMESH_RUST_MEMBER_TOKENS entry {entry:?}; expected member_id:token:roles"
+                "invalid PROOFMESH_RUST_MEMBER_TOKENS entry #{pos}; expected member_id:token:roles"
             )
         })?;
         let (member_id, token) = left.split_once(':').ok_or_else(|| {
             format!(
-                "invalid PROOFMESH_RUST_MEMBER_TOKENS entry {entry:?}; expected member_id:token:roles"
+                "invalid PROOFMESH_RUST_MEMBER_TOKENS entry #{pos}; expected member_id:token:roles"
             )
         })?;
         let member_id = member_id.trim();
         let token = token.trim();
         if member_id.is_empty() || token.is_empty() {
             return Err(format!(
-                "invalid PROOFMESH_RUST_MEMBER_TOKENS entry {entry:?}; member_id and token must not be empty"
+                "invalid PROOFMESH_RUST_MEMBER_TOKENS entry #{pos}; member_id and token must not be empty"
             ));
         }
         let roles: Vec<String> = roles_raw
@@ -252,12 +257,12 @@ pub(crate) fn parse_member_tokens(raw: &str) -> Result<Vec<StaticMemberToken>, S
             .collect();
         if roles.is_empty() {
             return Err(format!(
-                "invalid PROOFMESH_RUST_MEMBER_TOKENS entry {entry:?}; roles must not be empty"
+                "invalid PROOFMESH_RUST_MEMBER_TOKENS entry #{pos} (member {member_id:?}); roles must not be empty"
             ));
         }
         if let Some(bad) = roles.iter().find(|role| !valid_role(role)) {
             return Err(format!(
-                "invalid PROOFMESH_RUST_MEMBER_TOKENS entry {entry:?}; unknown role {bad:?}"
+                "invalid PROOFMESH_RUST_MEMBER_TOKENS entry #{pos} (member {member_id:?}); unknown role {bad:?}"
             ));
         }
         members.push(StaticMemberToken {
@@ -329,16 +334,17 @@ pub(crate) fn parse_python_tokens(
         ));
     };
     let mut members = Vec::with_capacity(map.len());
-    for (secret, identity) in map {
+    for (idx, (secret, identity)) in map.iter().enumerate() {
+        let pos = idx + 1;
         let Some(identity) = identity.as_object() else {
-            return Err(format!("{source} entry {secret:?} must be an object"));
+            return Err(format!("{source} entry #{pos} must be an object"));
         };
         let member_id = identity
             .get("member_id")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|value| !value.is_empty())
-            .ok_or_else(|| format!("{source} entry {secret:?} needs a member_id"))?;
+            .ok_or_else(|| format!("{source} entry #{pos} needs a member_id"))?;
         let mut roles: Vec<String> = match identity.get("roles") {
             Some(Value::Array(items)) => items
                 .iter()
@@ -358,17 +364,13 @@ pub(crate) fn parse_python_tokens(
             }
         }
         if roles.is_empty() {
-            return Err(format!("{source} entry {secret:?} needs role or roles"));
+            return Err(format!("{source} entry #{pos} needs role or roles"));
         }
         if !valid_member_id(member_id) {
-            return Err(format!(
-                "{source} entry {secret:?} has an invalid member_id"
-            ));
+            return Err(format!("{source} entry #{pos} has an invalid member_id"));
         }
         if let Some(bad) = roles.iter().find(|role| !valid_role(role)) {
-            return Err(format!(
-                "{source} entry {secret:?} has an unknown role {bad:?}"
-            ));
+            return Err(format!("{source} entry #{pos} has an unknown role {bad:?}"));
         }
         members.push(StaticMemberToken {
             member_id: member_id.to_string(),

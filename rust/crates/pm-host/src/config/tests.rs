@@ -587,3 +587,44 @@ fn external_verifier_config_defaults_off_and_fails_closed_on_partial_or_invalid_
         std::time::Duration::from_millis(1500)
     );
 }
+
+#[test]
+fn static_token_parse_errors_never_leak_raw_secrets() {
+    let raw_secret = "pmt_super_secret_should_not_appear_in_error_12345";
+    for bad in [
+        format!("Ada:{raw_secret}:unknown_role"),
+        format!("Ada:{raw_secret}:"),
+        raw_secret.to_string(),
+        format!(":{raw_secret}:prover"),
+    ] {
+        let err = HostConfig::from_lookup(|key| match key {
+            "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+            "PROOFMESH_RUST_MEMBER_TOKENS" => Some(bad.clone()),
+            _ => None,
+        })
+        .unwrap_err();
+        assert!(
+            !err.contains(raw_secret),
+            "parse_member_tokens error leaked secret: {err}"
+        );
+    }
+
+    for bad_json in [
+        format!(r#"{{"{raw_secret}": 123}}"#),
+        format!(r#"{{"{raw_secret}": {{}}}}"#),
+        format!(r#"{{"{raw_secret}": {{"member_id": "Ada"}}}}"#),
+        format!(r#"{{"{raw_secret}": {{"member_id": "-bad", "roles": ["prover"]}}}}"#),
+        format!(r#"{{"{raw_secret}": {{"member_id": "Ada", "roles": ["bogus"]}}}}"#),
+    ] {
+        let err = HostConfig::from_lookup(|key| match key {
+            "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+            "PROOFMESH_TOKENS" => Some(bad_json.clone()),
+            _ => None,
+        })
+        .unwrap_err();
+        assert!(
+            !err.contains(raw_secret),
+            "parse_python_tokens error leaked secret: {err}"
+        );
+    }
+}

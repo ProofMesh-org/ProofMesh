@@ -571,6 +571,137 @@ async fn check(mut config: HostConfig, fixture: PgPoolConfig) {
     .await;
     assert_eq!(promoted["tier"], "maintainer");
     assert_eq!(promoted["roles"], json!(["planner"]));
+    // Promotion preserves least-privilege scoped `prover` PAT.
+    expect(
+        post(
+            "/mcp",
+            json!({"jsonrpc": "2.0", "id": 10, "method": "tools/list", "params": {}}),
+        )
+        .bearer_auth(&pat2_secret),
+        200,
+    )
+    .await;
+
+    // #1050 P0-1: Promote to admin, mint an admin PAT, then downgrade back to member.
+    // The admin PAT must be immediately revoked and unable to re-escalate.
+    expect(
+        manage(json!({"action": "roles", "github_id": 1, "roles": ["admin"]})),
+        200,
+    )
+    .await;
+    let admin_pat = expect_no_store(
+        mint(json!({"label": "temp-admin", "roles": ["admin"]})).header("origin", origin),
+        201,
+    )
+    .await;
+    let admin_pat_secret = admin_pat["token"].as_str().unwrap().to_string();
+    expect(
+        post("/api/admin/github", json!({})).bearer_auth(&admin_pat_secret),
+        200,
+    )
+    .await;
+    expect(
+        manage(json!({"action": "roles", "github_id": 1, "roles": ["member"]})),
+        200,
+    )
+    .await;
+    expect(
+        post("/api/admin/github", json!({})).bearer_auth(&admin_pat_secret),
+        401,
+    )
+    .await;
+    expect(
+        post(
+            "/api/admin/github",
+            json!({"action": "roles", "github_id": 1, "roles": ["admin"]}),
+        )
+        .bearer_auth(&admin_pat_secret),
+        401,
+    )
+    .await;
+    // Scoped `prover` PAT remains authorized for MCP after downgrade from admin -> member.
+    expect(
+        post(
+            "/mcp",
+            json!({"jsonrpc": "2.0", "id": 11, "method": "tools/list", "params": {}}),
+        )
+        .bearer_auth(&pat2_secret),
+        200,
+    )
+    .await;
+    // Read-time defense-in-depth: out-of-band DB downgrade to verifier-only must
+    // immediately reject the `prover` PAT without needing a manage_github call.
+    sqlx::query("UPDATE github_members SET roles = '[\"draft_verifier\"]' WHERE github_id = 1")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    expect(
+        post(
+            "/mcp",
+            json!({"jsonrpc": "2.0", "id": 12, "method": "tools/list", "params": {}}),
+        )
+        .bearer_auth(&pat2_secret),
+        401,
+    )
+    .await;
+    sqlx::query("UPDATE github_members SET roles = '[\"prover\"]' WHERE github_id = 1")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+
+    // #1050 P1-3: A new GitHub login matching a private v4 project's owner_id or
+    // members entry must not hijack that member_id; it must fall back to `gh-{id}`.
+    sqlx::query(
+        "INSERT INTO pm_projects(project_id, title, owner_id, members, visibility)
+         VALUES('priv-acl', 'Private ACL', 'legacy-owner', ARRAY['legacy-member'], 'private')",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    let mut tx = pool.begin_read_write().await.unwrap();
+    sqlx::query("DELETE FROM github_members WHERE github_id IN (901, 902)")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let repos = pm_data::PgRepositories::new(pool.clone());
+    use pm_data::AccountAdminRepository;
+    repos
+        .create_github_session(
+            &sha256_bearer("pm_web_owner_collide_test_session_000000000000001"),
+            901,
+            "legacy-owner",
+            &[],
+            true,
+            pm_router::now_seconds(),
+            pm_router::now_seconds() + 600.0,
+        )
+        .await
+        .unwrap();
+    repos
+        .create_github_session(
+            &sha256_bearer("pm_web_member_collide_test_session_00000000000002"),
+            902,
+            "legacy-member",
+            &[],
+            true,
+            pm_router::now_seconds(),
+            pm_router::now_seconds() + 600.0,
+        )
+        .await
+        .unwrap();
+    let owner_assigned: String =
+        sqlx::query_scalar("SELECT member_id FROM github_members WHERE github_id = 901")
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+    let member_assigned: String =
+        sqlx::query_scalar("SELECT member_id FROM github_members WHERE github_id = 902")
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+    assert_eq!(owner_assigned, "gh-901");
+    assert_eq!(member_assigned, "gh-902");
 
     expect(manage(json!({"action": "remove", "github_id": 1})), 200).await;
     assert_eq!(

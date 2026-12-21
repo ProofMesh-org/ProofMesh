@@ -1,5 +1,6 @@
 use super::*;
 use async_trait::async_trait;
+use sqlx::Row;
 
 #[async_trait]
 pub trait AuthRepository: Send + Sync {
@@ -29,13 +30,33 @@ impl AuthRepository for PgRepositories {
         now: f64,
     ) -> Result<Option<MemberTokenRecord>, DataError> {
         let mut tx = self.pool.begin_read_only().await?;
-        let value = optional(
-            &mut tx,
-            sqlx::query(MEMBER_TOKEN).bind(token_hash).bind(now),
-        )
-        .await?;
+        let row = sqlx::query(MEMBER_TOKEN)
+            .bind(token_hash)
+            .bind(now)
+            .fetch_optional(&mut *tx)
+            .await?;
         tx.commit().await?;
-        Ok(value)
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let mut record = MemberTokenRecord::decode(&row)?;
+        let member_roles_raw: Option<String> = row.try_get("member_roles")?;
+        if let Some(raw) = member_roles_raw {
+            let member_roles: Vec<String> = serde_json::from_str(&raw)
+                .map_err(|e| DataError::Decode(format!("member_roles: {e}")))?;
+            let intersected = pm_domain::effective_token_roles(&record.roles, &member_roles);
+            if intersected.is_empty() {
+                return Ok(None);
+            }
+            record.role = intersected
+                .iter()
+                .find(|r| !pm_domain::is_verifier_role(r))
+                .or_else(|| intersected.first())
+                .cloned()
+                .unwrap_or_default();
+            record.roles = intersected;
+        }
+        Ok(Some(record))
     }
     async fn github_member(
         &self,
@@ -72,7 +93,8 @@ impl AuthRepository for PgRepositories {
 }
 
 const MEMBER_TOKEN: &str = "
-SELECT t.token_id, t.member_id, t.role, t.roles, t.label, t.created_at, t.expires_at, t.last_used_at
+SELECT t.token_id, t.member_id, t.role, t.roles, t.label, t.created_at, t.expires_at,
+       t.last_used_at, m.roles AS member_roles
 FROM member_tokens t
 LEFT JOIN github_members m ON LOWER(m.member_id) = LOWER(t.member_id)
 WHERE t.token_hash = $1

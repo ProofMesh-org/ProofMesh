@@ -289,13 +289,25 @@ pub fn redact_checkpoint_text(input: &str) -> String {
         }
     }
 
-    out = redact_prefix_token(&out, "Bearer ");
-    out = redact_prefix_token(&out, "bearer ");
-    out = redact_prefix_token(&out, "pm_web_");
-    out = redact_prefix_token(&out, "pmx_");
-    out = redact_prefix_token(&out, "ghp_");
-    out = redact_prefix_token(&out, "gho_");
-    out = redact_prefix_token(&out, "github_pat_");
+    out = redact_bearer_token(&out);
+    for prefix in [
+        "pm_recovery_",
+        "pm_device_",
+        "pm_setup_",
+        "pm_agent_",
+        "pm_inst_",
+        "pm_web_",
+        "pm_dev_",
+        "pmt_",
+        "pmi_",
+        "pmx_",
+        "ghp_",
+        "gho_",
+        "github_pat_",
+    ] {
+        out = redact_prefix_token(&out, prefix);
+    }
+    out = redact_long_prefix_token(&out, "pm_", 24);
     out = redact_dsn_password(&out);
 
     if out.len() > MAX_CHECKPOINT_TEXT_BYTES {
@@ -306,6 +318,54 @@ pub fn redact_checkpoint_text(input: &str) -> String {
         out.truncate(end);
         out.push_str("...[truncated]");
     }
+    out
+}
+
+fn redact_bearer_token(text: &str) -> String {
+    const NEEDLE: &[u8] = b"bearer ";
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut pos = 0;
+    while pos < bytes.len() {
+        if pos + NEEDLE.len() <= bytes.len()
+            && bytes[pos..pos + NEEDLE.len()].eq_ignore_ascii_case(NEEDLE)
+        {
+            out.push_str(&text[pos..pos + NEEDLE.len()]);
+            out.push_str("<REDACTED>");
+            let after = &text[pos + NEEDLE.len()..];
+            let skip = after
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | '}')
+                })
+                .unwrap_or(after.len());
+            pos += NEEDLE.len() + skip;
+        } else {
+            let ch = text[pos..].chars().next().unwrap();
+            out.push(ch);
+            pos += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn redact_long_prefix_token(text: &str, prefix: &str, min_tail_len: usize) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(idx) = rest.find(prefix) {
+        let after = &rest[idx + prefix.len()..];
+        let skip = after
+            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-')))
+            .unwrap_or(after.len());
+        if skip >= min_tail_len {
+            out.push_str(&rest[..idx]);
+            out.push_str("<REDACTED>");
+            rest = &after[skip..];
+        } else {
+            out.push_str(&rest[..idx + prefix.len()]);
+            rest = after;
+        }
+    }
+    out.push_str(rest);
     out
 }
 
@@ -369,13 +429,27 @@ mod tests {
 
     #[test]
     fn redacts_tokens_dsn_and_bidi() {
-        let raw = "Authorization: Bearer secret123 dsn=postgresql://pm:topsecret@10.0.0.2:5432/db sess=pm_web_abcdef123456 \u{202e}hi";
-        let scrubbed = redact_checkpoint_text(raw);
-        assert!(!scrubbed.contains("secret123"));
-        assert!(!scrubbed.contains("topsecret"));
-        assert!(!scrubbed.contains("abcdef123456"));
+        let long_pm = format!("pm_{}", "z".repeat(43));
+        let raw = format!(
+            "Authorization: BEARER secret123 dsn=postgresql://pm:topsecret@10.0.0.2:5432/db \
+             sess=pm_web_abcdef123456 pat=pmt_987654321 agent=pm_agent_xyz123 inst=pm_inst_uvw456 \
+             raw={long_pm} table=pm_projects \u{202e}hi"
+        );
+        let scrubbed = redact_checkpoint_text(&raw);
+        for leaked in [
+            "secret123",
+            "topsecret",
+            "abcdef123456",
+            "987654321",
+            "xyz123",
+            "uvw456",
+            &long_pm,
+        ] {
+            assert!(!scrubbed.contains(leaked), "leaked {leaked}: {scrubbed}");
+        }
         assert!(!scrubbed.contains('\u{202e}'));
         assert!(scrubbed.contains("postgresql://pm:<REDACTED>@10.0.0.2:5432/db"));
+        assert!(scrubbed.contains("table=pm_projects"));
     }
 
     #[test]

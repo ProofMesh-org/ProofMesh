@@ -241,6 +241,68 @@ pub fn normalize_role_token(role: &str) -> &str {
     }
 }
 
+/// Returns true when a member holding `member_roles` (normalized internal
+/// tokens, with legacy `"verifier"` normalized to `"draft_verifier"`) is
+/// permitted to exercise `requested`.
+pub fn member_allows_role(member_roles: &BTreeSet<String>, requested: &str) -> bool {
+    match normalize_role_token(requested) {
+        "admin" => member_roles.contains("admin"),
+        "planner" => member_roles.contains("planner") || member_roles.contains("admin"),
+        "prover" => {
+            member_roles.contains("prover")
+                || member_roles.contains("planner")
+                || member_roles.contains("admin")
+        }
+        "trusted_verifier" => {
+            member_roles.contains("trusted_verifier") || member_roles.contains("admin")
+        }
+        "draft_verifier" | "verifier" => {
+            member_roles.contains("draft_verifier")
+                || member_roles.contains("trusted_verifier")
+                || member_roles.contains("admin")
+        }
+        _ => false,
+    }
+}
+
+/// Normalizes a slice of raw role strings into the canonical internal role set.
+pub fn normalize_role_set(roles: &[String]) -> BTreeSet<String> {
+    roles
+        .iter()
+        .map(|r| {
+            let norm = normalize_role_token(r.as_str());
+            if norm == "verifier" {
+                "draft_verifier".to_string()
+            } else {
+                norm.to_string()
+            }
+        })
+        .collect()
+}
+
+/// Intersects a dynamic token's recorded roles against the member's current
+/// effective roles (#1050). Returns an empty vec when the member was removed or
+/// no token role remains authorized.
+pub fn effective_token_roles(token_roles: &[String], member_roles: &[String]) -> Vec<String> {
+    let member_set = normalize_role_set(member_roles);
+    if member_set.is_empty() {
+        return Vec::new();
+    }
+    let mut kept = BTreeSet::new();
+    for raw in token_roles {
+        let norm = normalize_role_token(raw.as_str());
+        let canonical = if norm == "verifier" {
+            "draft_verifier"
+        } else {
+            norm
+        };
+        if member_allows_role(&member_set, canonical) {
+            kept.insert(canonical.to_string());
+        }
+    }
+    kept.into_iter().collect()
+}
+
 pub const PAT_PREFIX: &str = "pmt_";
 pub const PAT_MAX_ACTIVE_PER_MEMBER: i64 = 20;
 pub const PAT_CREATE_NOTICE: &str = "This token is shown only once. Save it in PROOFMESH_TOKEN.";
@@ -592,5 +654,31 @@ mod tests {
     #[test]
     fn secret_hint_matches_format() {
         assert_eq!(secret_hint("pmt_1234567890abcdef"), "pmt_12…cdef");
+    }
+
+    #[test]
+    fn effective_token_roles_blocks_downgraded_grants_and_preserves_promoted_subsets() {
+        let s = |vals: &[&str]| vals.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+        // Downgraded admin loses admin PAT completely.
+        assert!(effective_token_roles(&s(&["admin"]), &s(&["prover"])).is_empty());
+        assert!(effective_token_roles(&s(&["admin"]), &s(&["planner"])).is_empty());
+        assert!(effective_token_roles(&s(&["admin"]), &s(&[])).is_empty());
+        // Downgraded trusted_verifier loses trusted_verifier while keeping prover.
+        assert_eq!(
+            effective_token_roles(
+                &s(&["prover", "trusted_verifier"]),
+                &s(&["prover", "draft_verifier"]),
+            ),
+            s(&["prover"])
+        );
+        // Promotion preserves least-privilege scoped PATs.
+        assert_eq!(
+            effective_token_roles(&s(&["prover"]), &s(&["planner"])),
+            s(&["prover"])
+        );
+        assert_eq!(
+            effective_token_roles(&s(&["draft_verifier"]), &s(&["trusted_verifier"])),
+            s(&["draft_verifier"])
+        );
     }
 }

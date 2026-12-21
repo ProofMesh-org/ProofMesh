@@ -377,6 +377,9 @@ async fn is_member_id_available(
          UNION ALL SELECT 1 FROM tasks, \
              jsonb_array_elements_text(COALESCE(NULLIF(tasks.co_planners, ''), '[]')::jsonb) AS co(val) \
              WHERE LOWER(co.val) = LOWER($1) \
+         UNION ALL SELECT 1 FROM pm_projects WHERE LOWER(owner_id) = LOWER($1) \
+         UNION ALL SELECT 1 FROM pm_projects, unnest(pm_projects.members) AS pm_m(val) \
+             WHERE LOWER(pm_m.val) = LOWER($1) \
          LIMIT 1",
     )
     .bind(member)

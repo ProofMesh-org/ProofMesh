@@ -329,11 +329,12 @@ impl<R: AuthRepository> AuthService<R> {
             ctx.member_id.as_ref() == Some(&slot.member_id)
                 && (ctx.planner() || ctx.roles.contains("prover"))
         };
-        let web_ok = self
-            .web(&parent, now)
-            .await?
-            .as_ref()
-            .is_some_and(participant);
+        let web_ok = self.github_login
+            && self
+                .web(&parent, now)
+                .await?
+                .as_ref()
+                .is_some_and(participant);
         if !web_ok
             && !self
                 .static_identity(&parent)?
@@ -648,5 +649,73 @@ mod instance_role_tests {
         let host = svc.static_identity(&digest("k-host")).unwrap().unwrap();
         assert!(host.trusted_verifier && host.member_id.is_none());
         assert!(svc.static_identity(&digest("unknown")).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn web_backed_prover_instance_rejected_when_github_login_disabled() {
+        struct WebOnlyRepo;
+        #[async_trait]
+        impl AuthRepository for WebOnlyRepo {
+            async fn member_token(
+                &self,
+                _token_hash: &str,
+                _now: f64,
+            ) -> Result<Option<MemberTokenRecord>, DataError> {
+                Ok(None)
+            }
+            async fn github_member(
+                &self,
+                _member_id: &str,
+            ) -> Result<Option<GitHubMemberRecord>, DataError> {
+                Ok(None)
+            }
+            async fn github_session(
+                &self,
+                _session_hash: &str,
+                _now: f64,
+            ) -> Result<Option<GitHubSessionRecord>, DataError> {
+                Ok(Some(GitHubSessionRecord {
+                    github_id: 7,
+                    login: "octo".into(),
+                    expires_at: 999.0,
+                    member: Some(GitHubMemberRecord {
+                        github_id: 7,
+                        login: "octo".into(),
+                        member_id: "m1".into(),
+                        roles: vec!["prover".into()],
+                        joined_at: 1.0,
+                    }),
+                }))
+            }
+            async fn prover_instance(
+                &self,
+                _session_hash: &str,
+            ) -> Result<Option<ProverInstanceRecord>, DataError> {
+                Ok(Some(ProverInstanceRecord {
+                    member_id: "m1".into(),
+                    slot: 1,
+                    agent_id: "agent-1".into(),
+                    enabled: true,
+                    issuer_hash: Some("web-hash".into()),
+                    last_seen_at: Some(100.0),
+                }))
+            }
+        }
+        let disabled = AuthService::new(
+            WebOnlyRepo,
+            StaticTokenConfig {
+                github_login: false,
+                ..Default::default()
+            },
+        );
+        assert!(disabled.instance("sess", 100.0).await.unwrap().is_none());
+        let enabled = AuthService::new(
+            WebOnlyRepo,
+            StaticTokenConfig {
+                github_login: true,
+                ..Default::default()
+            },
+        );
+        assert!(enabled.instance("sess", 100.0).await.unwrap().is_some());
     }
 }

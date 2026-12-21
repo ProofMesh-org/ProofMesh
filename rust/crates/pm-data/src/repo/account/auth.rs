@@ -83,6 +83,12 @@ pub(super) async fn manage_github(
             .fetch_optional(&mut *tx)
             .await?
             .ok_or_else(|| DataError::NotFound("not found".into()))?;
+            sqlx::query(
+                "SELECT pg_advisory_xact_lock(hashtext('pm_member_pat'), hashtext(lower($1)))",
+            )
+            .bind(&member)
+            .execute(&mut *tx)
+            .await?;
             if removed {
                 sqlx::query(
                     "UPDATE member_tokens SET revoked_at = COALESCE(revoked_at, $1)
@@ -92,6 +98,39 @@ pub(super) async fn manage_github(
                 .bind(&member)
                 .execute(&mut *tx)
                 .await?;
+            } else {
+                // Revoke any active PAT carrying roles no longer authorized after a role downgrade (#1050).
+                let allowed_set =
+                    pm_domain::normalize_role_set(roles.as_deref().unwrap_or_default());
+                let active_pats: Vec<(String, String)> = sqlx::query_as(
+                    "SELECT token_id, roles FROM member_tokens
+                     WHERE LOWER(member_id) = LOWER($1) AND revoked_at IS NULL
+                     ORDER BY token_id ASC FOR UPDATE",
+                )
+                .bind(&member)
+                .fetch_all(&mut *tx)
+                .await?;
+                let mut to_revoke = Vec::new();
+                for (token_id, roles_json) in active_pats {
+                    let pat_roles = decode_roles_json(&roles_json)?;
+                    if pat_roles.is_empty()
+                        || !pat_roles
+                            .iter()
+                            .all(|r| pm_domain::member_allows_role(&allowed_set, r))
+                    {
+                        to_revoke.push(token_id);
+                    }
+                }
+                if !to_revoke.is_empty() {
+                    sqlx::query(
+                        "UPDATE member_tokens SET revoked_at = COALESCE(revoked_at, $1)
+                         WHERE token_id = ANY($2) AND revoked_at IS NULL",
+                    )
+                    .bind(now)
+                    .bind(&to_revoke)
+                    .execute(&mut *tx)
+                    .await?;
+                }
             }
             // Canonical lock order: prover_instances (member_id ASC, slot ASC) ->
             // nodes (node_id ASC) -> contribution_sessions (session_id ASC).

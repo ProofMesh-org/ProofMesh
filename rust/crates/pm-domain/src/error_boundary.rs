@@ -62,6 +62,10 @@ pub fn contains_unsafe_client_error_detail(message: &str) -> bool {
         "postgresql://",
         "pm_web_",
         "pm_setup_",
+        "pm_recovery_",
+        "pm_device_",
+        "pm_dev_",
+        "pm_agent_",
         "pm_inst_",
         "pmt_",
         "pmi_",
@@ -201,6 +205,11 @@ mod tests {
             ),
             (
                 DomainError::Forbidden("token pm_web_1234567890abcdef rejected".into()),
+                ClientErrorKind::Forbidden,
+                "forbidden",
+            ),
+            (
+                DomainError::Forbidden("session pm_agent_short rejected".into()),
                 ClientErrorKind::Forbidden,
                 "forbidden",
             ),
