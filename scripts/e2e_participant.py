@@ -181,10 +181,9 @@ def exercise_independent_verifier(verifier_server, image, stack):
 
     root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="pm-participant-verify-")))
     os.chmod(root, 0o755)
-    plans = root / "plans"
     workspace = root / "workspace"
     state = root / "state"
-    for directory, mode in ((plans, 0o755), (workspace, 0o777), (state, 0o700)):
+    for directory, mode in ((workspace, 0o777), (state, 0o700)):
         directory.mkdir()
         os.chmod(directory, mode)
     revision = "a" * 40
@@ -265,7 +264,11 @@ def exercise_independent_verifier(verifier_server, image, stack):
         PM_VERIFY_URL=f"http://{addr}",
         PM_VERIFY_WORKER_TOKEN=worker_tok,
         PM_VERIFY_WORKER_ID="participant-worker",
-        PM_VERIFY_PLANS="/verify/plans",
+        # Exercise the data-only remote payload path. The image entrypoint
+        # derives the local Lean baseline and leaves executable/workspace
+        # paths inside the container.
+        PM_VERIFY_PLANS="",
+        PM_VERIFY_LEAN_MEMORY_MB="8192",
     )
     compose_active = [True]
 
@@ -291,7 +294,6 @@ def exercise_independent_verifier(verifier_server, image, stack):
     assert health == "healthy", f"expected healthy verifier container, got {health!r}"
     print(f"Docker Compose verifier service healthy via --healthcheck ({project})", flush=True)
 
-    manifest_sha = hashlib.sha256(b"{}").hexdigest()
     last_rid = None
     last_result = None
     for idx, (proof, expected_outcome, expected_failure) in enumerate([
@@ -313,19 +315,6 @@ def exercise_independent_verifier(verifier_server, image, stack):
             capability="lean4:l1",
             content_sha256=hashlib.sha256(source.encode()).hexdigest(),
         )
-        plan = dict(
-            request=job,
-            source=source,
-            signatures=["theorem demo_root : 2 + 2 <= 8"],
-            lean="/opt/lean/bin/lean",
-            directory="/verify/workspace",
-            toolchain=pin,
-            revision=revision,
-            manifest_sha256=manifest_sha,
-        )
-        plan_path = plans / (hashlib.sha256(rid.encode()).hexdigest() + ".json")
-        plan_path.write_text(json.dumps(plan), encoding="utf-8")
-        os.chmod(plan_path, 0o644)
         vpost("enqueue", job, worker_tok, 401)
         assert vpost("enqueue", job, submit)["status"] == "enqueued"
         assert vpost("enqueue", job, submit)["status"] == "replayed"

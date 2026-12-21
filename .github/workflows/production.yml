@@ -183,6 +183,8 @@ jobs:
             install -m 0755 candidate/worker/pm-worker candidate/docker-worker/amd64/pm-worker
             arch=amd64
           fi
+          install -m 0555 deploy/verifier/participant-entrypoint.sh \
+            candidate/docker-worker/participant-entrypoint.sh
           if [[ "$NEW_IMAGE" == true ]]; then
             docker build --network=none --build-arg "TARGETARCH=$arch" \
               -t "$IMAGE" -f deploy/verifier/Dockerfile candidate/docker-worker

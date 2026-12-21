@@ -104,6 +104,8 @@ jobs:
           fi
           mkdir -p "$RUNNER_TEMP/worker/${{ matrix.arch }}"
           install -m 0755 "$bin" "$RUNNER_TEMP/worker/${{ matrix.arch }}/pm-worker"
+          install -m 0555 deploy/verifier/participant-entrypoint.sh \
+            "$RUNNER_TEMP/worker/participant-entrypoint.sh"
           docker build --network=none --build-arg TARGETARCH=${{ matrix.arch }} \
             -f deploy/verifier/Dockerfile -t "$image" "$RUNNER_TEMP/worker"
           python scripts/e2e_participant.py --host rust/target/debug/pm-host --fallback fallback \
@@ -221,6 +223,7 @@ jobs:
             [[ "$GITHUB_REF" == refs/heads/dev ]] || { echo "Release tag already exists"; exit 1; }
           elif grep -Eiq 'manifest unknown|manifest_unknown|: not found$' "$RUNNER_TEMP/lookup-error"; then
             chmod 0755 worker/amd64/pm-worker worker/arm64/pm-worker
+            install -m 0555 deploy/verifier/participant-entrypoint.sh worker/participant-entrypoint.sh
             docker buildx build --platform linux/amd64,linux/arm64 --network=none \
               --label "org.opencontainers.image.revision=$GITHUB_SHA" \
               --label "org.opencontainers.image.version=${IMAGE##*:}" \
