@@ -28,6 +28,31 @@
     route {
         # Scrape the Engine listener directly from the host.
         respond /metrics 404
+        # Never expose pm-draft-server loopback-only /internal/* endpoints publicly
+        # or let them fall through to the Web SPA.
+        @internal path /internal /internal/*
+        respond @internal 404
+        # Volunteer draft verification endpoints (pm-draft-server).
+        # Keep the trusted verifier on a separate origin; only POST on these five
+        # paths reaches the volunteer draft adapter.
+        @draftPost {
+            path /v1/draft/enroll /v1/draft/plan /v1/claim /v1/renew /v1/complete
+            method POST
+        }
+        handle @draftPost {
+            request_body {
+                max_size 32768
+            }
+            reverse_proxy {$PROOFMESH_DRAFT_UPSTREAM:127.0.0.1:8792}
+        }
+        @draftNotPost {
+            path /v1/draft/enroll /v1/draft/plan /v1/claim /v1/renew /v1/complete
+            not method POST
+        }
+        handle @draftNotPost {
+            header Allow POST
+            respond 405
+        }
         # The default matches pm-host.env.example. Override this address in the
         # Caddy environment to switch all Engine routes together.
         @engine path /api/* /mcp /auth/github/start /auth/github/callback /auth/github/session /auth/github/logout /auth/github/device/start /auth/github/device/poll

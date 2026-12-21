@@ -55,6 +55,11 @@ fn separate_web_service() {
         .contains(&"{$PROOFMESH_WEB_UPSTREAM:127.0.0.1:3000}"));
 }
 #[test]
+fn separate_draft_service() {
+    assert!(proxies(&template("Caddyfile.example"))
+        .contains(&"{$PROOFMESH_DRAFT_UPSTREAM:127.0.0.1:8792}"));
+}
+#[test]
 fn service_inherits_host_environment() {
     let unit = template("pm-host.service.example");
     assert!(unit.contains("EnvironmentFile=/etc/proofmesh/pm-host.env"));
@@ -174,10 +179,10 @@ fn caddy() -> Command {
     cmd.env("PROOFMESH_DOMAIN", "example.test");
     cmd
 }
-fn adapt(engine: Option<&str>) -> Vec<String> {
+fn adapt_with(overrides: &[(&str, &str)]) -> Vec<String> {
     let mut cmd = caddy();
-    if let Some(address) = engine {
-        cmd.env("PROOFMESH_ENGINE_UPSTREAM", address);
+    for (key, value) in overrides {
+        cmd.env(key, value);
     }
     let output = cmd
         .args(["adapt", "--adapter", "caddyfile", "--config"])
@@ -199,18 +204,30 @@ fn adapt(engine: Option<&str>) -> Vec<String> {
 #[test]
 #[ignore = "requires Caddy; CI runs the ignored deployment tests explicitly"]
 fn default_caddy_targets() {
-    let targets = adapt(None);
+    let targets = adapt_with(&[]);
     let expected = bind();
     assert_eq!(targets.iter().filter(|s| **s == expected).count(), 3);
     assert_eq!(targets.iter().filter(|s| *s == "127.0.0.1:3000").count(), 2);
+    assert_eq!(targets.iter().filter(|s| *s == "127.0.0.1:8792").count(), 1);
 }
 #[test]
 #[ignore = "requires Caddy; CI runs the ignored deployment tests explicitly"]
 fn caddy_overrides_only_engine() {
-    let targets = adapt(Some("127.0.0.1:9999"));
+    let targets = adapt_with(&[("PROOFMESH_ENGINE_UPSTREAM", "127.0.0.1:9999")]);
     assert_eq!(targets.iter().filter(|s| *s == "127.0.0.1:9999").count(), 3);
     assert!(!targets.contains(&bind()));
     assert_eq!(targets.iter().filter(|s| *s == "127.0.0.1:3000").count(), 2);
+    assert_eq!(targets.iter().filter(|s| *s == "127.0.0.1:8792").count(), 1);
+}
+#[test]
+#[ignore = "requires Caddy; CI runs the ignored deployment tests explicitly"]
+fn caddy_overrides_only_draft() {
+    let targets = adapt_with(&[("PROOFMESH_DRAFT_UPSTREAM", "127.0.0.1:9998")]);
+    let expected = bind();
+    assert_eq!(targets.iter().filter(|s| **s == expected).count(), 3);
+    assert_eq!(targets.iter().filter(|s| *s == "127.0.0.1:3000").count(), 2);
+    assert_eq!(targets.iter().filter(|s| *s == "127.0.0.1:9998").count(), 1);
+    assert!(!targets.iter().any(|s| s == "127.0.0.1:8792"));
 }
 
 #[cfg(target_os = "linux")]
@@ -286,6 +303,259 @@ fn public_metrics_denied() {
         matches!(response.split_whitespace().nth(1), Some("403" | "404")),
         "{response}"
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires Caddy; CI runs the ignored deployment tests explicitly"]
+fn draft_routes_and_internal_isolation() {
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::{SocketAddr, TcpListener, TcpStream},
+        process::Child,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        },
+        time::{Duration, Instant},
+    };
+    struct Server(Child);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    struct MockUpstream {
+        addr: SocketAddr,
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+    impl Drop for MockUpstream {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            let _ = TcpStream::connect(self.addr);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+    fn spawn_mock(label: &'static str) -> MockUpstream {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                if stop_flag.load(Ordering::Acquire) {
+                    break;
+                }
+                let Ok(mut stream) = conn else { continue };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut parts = req_line.split_whitespace();
+                let method = parts.next().unwrap_or("").to_owned();
+                let path = parts.next().unwrap_or("").to_owned();
+                let mut auth = String::new();
+                let mut host = String::new();
+                let mut content_len: usize = 0;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        let k = k.trim().to_ascii_lowercase();
+                        let v = v.trim();
+                        match k.as_str() {
+                            "authorization" => auth = v.to_owned(),
+                            "host" => host = v.to_owned(),
+                            "content-length" => content_len = v.parse().unwrap_or(0),
+                            _ => {}
+                        }
+                    }
+                }
+                let mut body_buf = vec![0u8; content_len];
+                if content_len > 0 && reader.read_exact(&mut body_buf).is_err() {
+                    continue;
+                }
+                let body = format!("{label}:{method}:{path}:{auth}:{host}:{}", body_buf.len());
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+            }
+        });
+        MockUpstream {
+            addr,
+            stop,
+            handle: Some(handle),
+        }
+    }
+    fn send(addr: SocketAddr, req: &str) -> (u16, String, String) {
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        if let Err(err) = stream.write_all(req.as_bytes()) {
+            assert!(
+                matches!(
+                    err.kind(),
+                    std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                ),
+                "unexpected write error: {err}"
+            );
+        }
+        let mut bytes = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => bytes.extend_from_slice(&chunk[..n]),
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::ConnectionReset && !bytes.is_empty() =>
+                {
+                    break;
+                }
+                Err(err) => panic!("unexpected read error: {err}"),
+            }
+        }
+        let raw = String::from_utf8_lossy(&bytes);
+        let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+        let status: u16 = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        (status, head.to_owned(), body.to_owned())
+    }
+
+    let draft_mock = spawn_mock("draft");
+    let web_mock = spawn_mock("web");
+    let dir = tempfile::tempdir().unwrap();
+    let addr = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let mut server = Server(
+        caddy()
+            .args(["run", "--adapter", "caddyfile", "--config"])
+            .arg(root().join("deploy/Caddyfile.example"))
+            .env("PROOFMESH_DOMAIN", format!("http://{addr}"))
+            .env("XDG_CONFIG_HOME", dir.path().join("config"))
+            .env("XDG_DATA_HOME", dir.path().join("data"))
+            .env(
+                "CADDY_ADMIN",
+                format!("unix/{}/admin.sock", dir.path().display()),
+            )
+            .env(
+                "PROOFMESH_ENGINE_UPSTREAM",
+                format!("unix/{}/engine.sock", dir.path().display()),
+            )
+            .env("PROOFMESH_WEB_UPSTREAM", web_mock.addr.to_string())
+            .env("PROOFMESH_DRAFT_UPSTREAM", draft_mock.addr.to_string())
+            .spawn()
+            .unwrap(),
+    );
+    let started = Instant::now();
+    loop {
+        if TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok() {
+            break;
+        }
+        assert!(
+            server.0.try_wait().unwrap().is_none(),
+            "Caddy exited before serving requests"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "Caddy startup timeout"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    // 1. /internal and /internal/* must return 404 publicly (never leak to Web SPA or draft server).
+    for (method, path) in [
+        ("GET", "/internal"),
+        ("GET", "/internal/drafts/test"),
+        ("POST", "/internal/drafts"),
+    ] {
+        let req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+        let (status, head, body) = send(addr, &req);
+        assert_eq!(status, 404, "{method} {path}: {head}\n{body}");
+    }
+
+    // 2. The five volunteer draft routes proxy POST with Authorization and Host intact.
+    for path in [
+        "/v1/draft/enroll",
+        "/v1/draft/plan",
+        "/v1/claim",
+        "/v1/renew",
+        "/v1/complete",
+    ] {
+        let req = format!(
+            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer pmt_test_token\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        );
+        let (status, head, body) = send(addr, &req);
+        assert_eq!(status, 200, "POST {path}: {head}\n{body}");
+        assert_eq!(
+            body,
+            format!("draft:POST:{path}:Bearer pmt_test_token:{addr}:2")
+        );
+    }
+
+    // 3. Non-POST methods on the five draft routes are denied with 405 and Allow: POST.
+    for (method, path) in [
+        ("GET", "/v1/draft/enroll"),
+        ("HEAD", "/v1/draft/plan"),
+        ("PUT", "/v1/claim"),
+        ("DELETE", "/v1/complete"),
+    ] {
+        let req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+        let (status, head, _) = send(addr, &req);
+        assert_eq!(status, 405, "{method} {path}: {head}");
+        assert!(
+            head.lines().any(|l| l.eq_ignore_ascii_case("allow: post")),
+            "missing Allow: POST for {method} {path}: {head}"
+        );
+    }
+
+    // 4. Request body limit on draft routes is 32768 bytes (32 KiB).
+    let ok_payload = "x".repeat(32_768);
+    let req_ok = format!(
+        "POST /v1/draft/enroll HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok_payload}",
+        ok_payload.len()
+    );
+    let (status, head, body) = send(addr, &req_ok);
+    assert_eq!(status, 200, "32768B draft body: {head}\n{body}");
+    assert_eq!(body, format!("draft:POST:/v1/draft/enroll::{addr}:32768"));
+
+    let too_big = "x".repeat(32_769);
+    let req_big = format!(
+        "POST /v1/draft/enroll HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{too_big}",
+        too_big.len()
+    );
+    let (status, head, _) = send(addr, &req_big);
+    assert_eq!(status, 413, "32769B draft body must fail with 413: {head}");
+
+    // 5. Non-allowlisted /v1/* paths never reach pm-draft-server.
+    for path in ["/v1/other", "/v1/draft/enroll/extra"] {
+        let req = format!(
+            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        );
+        let (status, head, body) = send(addr, &req);
+        assert_eq!(status, 200, "POST {path}: {head}\n{body}");
+        assert!(
+            body.starts_with("web:"),
+            "non-allowlisted {path} leaked to draft upstream: {body}"
+        );
+    }
 }
 
 /// #1032: every third-party Action is pinned to a full commit SHA with a version comment.
