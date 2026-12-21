@@ -10,11 +10,13 @@ use std::time::Duration;
 use pm_domain::{sanitize_build_commit, sanitize_deployed_at, sanitize_origin};
 use pm_router::{RouteGroup, TrafficConfig};
 use pm_service::live::tiers::TierRules;
+use pm_service::verifier::ExternalVerifierConfig;
 
 mod parsing;
 mod release;
 #[cfg(test)]
 mod tests;
+mod verifier;
 
 pub(crate) use parsing::{
     flag, load_python_member_tokens, parse_member_tier_rules, parse_member_tokens,
@@ -103,6 +105,7 @@ pub struct HostConfig {
     pub mcp_lease_ttl: Duration,
     pub max_active_leases_per_member: Option<i64>,
     pub planner_can_create_tasks: bool,
+    pub external_verifier: Option<ExternalVerifierConfig>,
 }
 
 impl HostConfig {
@@ -460,10 +463,15 @@ impl HostConfig {
                 }
             },
         };
+        let external_verifier = verifier::parse_external_verifier(&lookup)?;
         let background_tasks = match lookup("PROOFMESH_RUST_BACKGROUND_TASKS")
             .map(|value| value.trim().to_lowercase())
         {
-            None => database_url.is_some() && routes.contains(&RouteGroup::Mcp),
+            None => {
+                database_url.is_some()
+                    && (routes.contains(&RouteGroup::Mcp)
+                        || (routes.contains(&RouteGroup::Projects) && external_verifier.is_some()))
+            }
             Some(value) => match value.as_str() {
                 "1" | "true" | "yes" | "on" => true,
                 "0" | "false" | "no" | "off" => false,
@@ -541,6 +549,7 @@ impl HostConfig {
             mcp_lease_ttl: Duration::from_secs(mcp_lease_ttl_secs),
             max_active_leases_per_member,
             planner_can_create_tasks,
+            external_verifier,
         })
     }
 }

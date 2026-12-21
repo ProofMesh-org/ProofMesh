@@ -1,0 +1,431 @@
+use super::*;
+use std::{
+    collections::VecDeque,
+    io::{Read, Write},
+    net::TcpListener,
+    sync::{Arc, Mutex},
+    thread,
+};
+
+fn sample_request() -> VerifierRequestEnvelope {
+    VerifierRequestEnvelope {
+        schema_version: 1,
+        request_id: "pmjob-0123456789abcdef0123456789abcdef".into(),
+        project_id: "alpha".into(),
+        bench_id: "lean4-proof".into(),
+        manifest_version: "1".into(),
+        work_id: "node-1".into(),
+        work_version: 1,
+        delivery_id: "vj_0123456789abcdef0123456789abcdef".into(),
+        capability: "lean4:l1".into(),
+        environment_id: "lean436".into(),
+        content_sha256: "a".repeat(64),
+    }
+}
+
+fn sign_view(req: &VerifierRequestEnvelope, receipt: &Value, key: &str) -> Value {
+    let payload = receipt.to_string();
+    let mut mac = Hmac::<Sha256>::new_from_slice(key.as_bytes()).unwrap();
+    mac.update(SIGNING_DOMAIN);
+    mac.update(payload.as_bytes());
+    json!({
+        "state": "completed",
+        "attempts": 1,
+        "request": req,
+        "signed": {
+            "payload": payload,
+            "mac": hex::encode(mac.finalize().into_bytes()),
+        }
+    })
+}
+
+#[derive(Debug, Clone)]
+struct RecordedHttpRequest {
+    method: String,
+    path: String,
+    auth: Option<String>,
+    body: String,
+}
+
+fn spawn_scripted_http_server(
+    responses: Vec<(u16, String)>,
+) -> (
+    String,
+    Arc<Mutex<Vec<RecordedHttpRequest>>>,
+    thread::JoinHandle<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let recorded_bg = Arc::clone(&recorded);
+    let mut queue = VecDeque::from(responses);
+
+    let handle = thread::spawn(move || {
+        while let Some((status, resp_body)) = queue.pop_front() {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let header_end = loop {
+                let n = stream.read(&mut buf).unwrap();
+                assert!(n > 0, "unexpected EOF reading HTTP headers");
+                raw.extend_from_slice(&buf[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let header_str = std::str::from_utf8(&raw[..header_end]).unwrap().to_owned();
+            let mut lines = header_str.lines();
+            let req_line = lines.next().unwrap();
+            let mut parts = req_line.split_whitespace();
+            let method = parts.next().unwrap().to_owned();
+            let path = parts.next().unwrap().to_owned();
+            let mut content_length = 0usize;
+            let mut auth = None;
+            for line in lines {
+                if let Some((k, v)) = line.split_once(':') {
+                    let k_low = k.trim().to_ascii_lowercase();
+                    if k_low == "content-length" {
+                        content_length = v.trim().parse().unwrap_or(0);
+                    } else if k_low == "authorization" {
+                        auth = Some(v.trim().to_owned());
+                    }
+                }
+            }
+            while raw.len() < header_end + content_length {
+                let n = stream.read(&mut buf).unwrap();
+                assert!(n > 0, "unexpected EOF reading HTTP body");
+                raw.extend_from_slice(&buf[..n]);
+            }
+            let body =
+                String::from_utf8(raw[header_end..header_end + content_length].to_vec()).unwrap();
+            recorded_bg.lock().unwrap().push(RecordedHttpRequest {
+                method,
+                path,
+                auth,
+                body,
+            });
+
+            let reason = match status {
+                200 => "OK",
+                404 => "Not Found",
+                409 => "Conflict",
+                _ => "Error",
+            };
+            let reply = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            stream.write_all(reply.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        }
+    });
+
+    (
+        format!("http://127.0.0.1:{}", addr.port()),
+        recorded,
+        handle,
+    )
+}
+
+#[test]
+fn verifies_signed_receipt_key_rotation_and_rejects_tampering() {
+    let req = sample_request();
+    let mut receipt = serde_json::to_value(&req).unwrap();
+    receipt.as_object_mut().unwrap().extend(
+        json!({
+            "lease_id": "lease-0000000000000001",
+            "worker_id": "trusted-1",
+            "epoch": 1,
+            "attempt": 1,
+            "outcome": "passed",
+            "trusted": true
+        })
+        .as_object()
+        .unwrap()
+        .clone(),
+    );
+    let key_v1 = "k1-receipt-secret-0123456789abcdef";
+    let key_v2 = "k2-receipt-secret-fedcba9876543210";
+    let view = sign_view(&req, &receipt, key_v1);
+
+    // Primary key match.
+    let status = verify_signed_status(&view, &req, &[key_v1], "trusted-1").unwrap();
+    assert!(matches!(
+        status,
+        TrustedJobStatus::Completed { verified: true, .. }
+    ));
+
+    // Rotated key verifies historical receipt via fallback key.
+    let status = verify_signed_status(&view, &req, &[key_v2, key_v1], "trusted-1").unwrap();
+    assert!(matches!(
+        status,
+        TrustedJobStatus::Completed { verified: true, .. }
+    ));
+
+    // Wrong key, wrong worker, or tampered binding fails closed.
+    assert!(verify_signed_status(&view, &req, &[key_v2], "trusted-1").is_err());
+    assert!(verify_signed_status(&view, &req, &[key_v1], "other-worker").is_err());
+
+    let mut tampered_receipt = receipt.clone();
+    tampered_receipt["content_sha256"] = json!("b".repeat(64));
+    let tampered_view = sign_view(&req, &tampered_receipt, key_v1);
+    assert!(verify_signed_status(&tampered_view, &req, &[key_v1], "trusted-1").is_err());
+
+    let mut untrusted_pass = receipt;
+    untrusted_pass["trusted"] = json!(false);
+    let untrusted_view = sign_view(&req, &untrusted_pass, key_v1);
+    assert!(verify_signed_status(&untrusted_view, &req, &[key_v1], "trusted-1").is_err());
+}
+
+#[test]
+fn debug_redacts_verifier_secrets() {
+    let cfg = ExternalVerifierConfig {
+        trusted: Some(TrustedVerifierConfig {
+            url: "http://127.0.0.1:8791".into(),
+            submit_token: "submit-secret-0123456789abcdef012345".into(),
+            receipt_key: "receipt-secret-0123456789abcdef01234".into(),
+            fallback_receipt_keys: vec!["old-receipt-secret-0123456789abcdef".into()],
+            worker_id: "worker-1".into(),
+            capability: "lean4:l1".into(),
+            environment_id: "lean436".into(),
+            same_host_plans: None,
+        }),
+        draft: Some(DraftVerifierConfig {
+            url: "http://127.0.0.1:8792".into(),
+            submit_token: "draft-secret-0123456789abcdef0123456".into(),
+        }),
+        reconcile_interval: Duration::from_secs(2),
+    };
+    let rendered = format!("{cfg:?}");
+    for secret in [
+        "submit-secret-0123456789abcdef012345",
+        "receipt-secret-0123456789abcdef01234",
+        "old-receipt-secret-0123456789abcdef",
+        "draft-secret-0123456789abcdef0123456",
+    ] {
+        assert!(!rendered.contains(secret), "leaked {secret}: {rendered}");
+    }
+    assert!(rendered.contains("[REDACTED]"));
+}
+
+#[tokio::test]
+async fn http_client_roundtrip_cross_host_trusted_and_draft_endpoints() {
+    let req = sample_request();
+    let receipt_key = "receipt-secret-0123456789abcdef01234";
+    let submit_token = "submit-secret-0123456789abcdef012345";
+    let draft_token = "draft-secret-0123456789abcdef0123456";
+
+    let mut receipt = serde_json::to_value(&req).unwrap();
+    receipt.as_object_mut().unwrap().extend(
+        json!({
+            "lease_id": "lease-0000000000000001",
+            "worker_id": "worker-1",
+            "epoch": 1,
+            "attempt": 1,
+            "outcome": "passed",
+            "trusted": true
+        })
+        .as_object()
+        .unwrap()
+        .clone(),
+    );
+    let signed_status_body = sign_view(&req, &receipt, receipt_key).to_string();
+
+    let (trusted_url, trusted_reqs, trusted_handle) = spawn_scripted_http_server(vec![
+        (200, json!({"status": "enqueued"}).to_string()),
+        (200, signed_status_body),
+    ]);
+    let (draft_url, draft_reqs, draft_handle) = spawn_scripted_http_server(vec![
+        (200, json!({"request_id": "draft-1234"}).to_string()),
+        (
+            200,
+            json!({"request_id": "draft-1234", "pending": true}).to_string(),
+        ),
+        (
+            200,
+            json!({"request_id": "draft-1234", "outcome": "passed", "trusted": false}).to_string(),
+        ),
+        (404, String::new()),
+    ]);
+
+    let client = HttpExternalVerifier::new(ExternalVerifierConfig {
+        trusted: Some(TrustedVerifierConfig {
+            url: trusted_url,
+            submit_token: submit_token.into(),
+            receipt_key: receipt_key.into(),
+            fallback_receipt_keys: vec![],
+            worker_id: "worker-1".into(),
+            capability: "lean4:l1".into(),
+            environment_id: "lean436".into(),
+            same_host_plans: None,
+        }),
+        draft: Some(DraftVerifierConfig {
+            url: draft_url,
+            submit_token: draft_token.into(),
+        }),
+        reconcile_interval: Duration::from_secs(1),
+    })
+    .unwrap();
+
+    let payload = VerifierLeanPayload {
+        request: req.clone(),
+        source: "theorem demo : 2 + 2 = 4 := by decide\n".into(),
+        signatures: vec!["theorem demo : 2 + 2 = 4".into()],
+        allowed_imports: BTreeSet::from(["Mathlib".to_owned()]),
+        target_module: None,
+    };
+    let enqueue_status = client.enqueue_trusted_lean(&payload).await.unwrap();
+    assert_eq!(enqueue_status, "enqueued");
+
+    let trusted_status = client.poll_trusted_status(&req).await.unwrap();
+    assert!(matches!(
+        trusted_status,
+        TrustedJobStatus::Completed {
+            verified: true,
+            trusted: true,
+            ..
+        }
+    ));
+
+    let draft_id = client
+        .submit_draft(&payload.source, &payload.signatures)
+        .await
+        .unwrap();
+    assert_eq!(draft_id, "draft-1234");
+    assert_eq!(
+        client.poll_draft_status(&draft_id).await.unwrap(),
+        DraftJobStatus::Pending
+    );
+    assert_eq!(
+        client.poll_draft_status(&draft_id).await.unwrap(),
+        DraftJobStatus::Completed {
+            outcome: "passed".into()
+        }
+    );
+    assert_eq!(
+        client.poll_draft_status(&draft_id).await.unwrap(),
+        DraftJobStatus::ExpiredOrLost
+    );
+
+    trusted_handle.join().unwrap();
+    draft_handle.join().unwrap();
+
+    let t_reqs = trusted_reqs.lock().unwrap();
+    assert_eq!(t_reqs.len(), 2);
+    assert_eq!(t_reqs[0].method, "POST");
+    assert_eq!(t_reqs[0].path, "/v1/enqueue-lean");
+    assert_eq!(
+        t_reqs[0].auth.as_deref(),
+        Some(&format!("Bearer {submit_token}") as &str)
+    );
+    let sent_payload: Value = serde_json::from_str(&t_reqs[0].body).unwrap();
+    assert_eq!(sent_payload["request"]["request_id"], req.request_id);
+    assert_eq!(
+        sent_payload["signatures"],
+        json!(["theorem demo : 2 + 2 = 4"])
+    );
+    assert_eq!(t_reqs[1].path, "/v1/status");
+
+    let d_reqs = draft_reqs.lock().unwrap();
+    assert_eq!(d_reqs.len(), 4);
+    assert_eq!(d_reqs[0].method, "POST");
+    assert_eq!(d_reqs[0].path, "/internal/drafts");
+    assert_eq!(
+        d_reqs[0].auth.as_deref(),
+        Some(&format!("Bearer {draft_token}") as &str)
+    );
+    assert_eq!(d_reqs[1].method, "GET");
+    assert_eq!(d_reqs[1].path, "/internal/drafts/draft-1234");
+}
+
+#[tokio::test]
+async fn http_client_same_host_plan_mode_writes_atomic_plan_and_calls_v1_enqueue() {
+    let dir = std::env::temp_dir().join(format!(
+        "pm-service-same-host-plan-test-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let req = sample_request();
+    let submit_token = "submit-secret-0123456789abcdef012345";
+    let (trusted_url, trusted_reqs, trusted_handle) =
+        spawn_scripted_http_server(vec![(200, json!({"status": "enqueued"}).to_string())]);
+
+    let lean_bin = dir.join("lean");
+    let lean_dir = dir.join("project");
+    let client = HttpExternalVerifier::new(ExternalVerifierConfig {
+        trusted: Some(TrustedVerifierConfig {
+            url: trusted_url,
+            submit_token: submit_token.into(),
+            receipt_key: "receipt-secret-0123456789abcdef01234".into(),
+            fallback_receipt_keys: vec![],
+            worker_id: "worker-1".into(),
+            capability: "lean4:l1".into(),
+            environment_id: "lean436".into(),
+            same_host_plans: Some(SameHostPlanConfig {
+                plans_dir: dir.clone(),
+                lean: lean_bin.clone(),
+                lake: None,
+                directory: lean_dir.clone(),
+                revision: "1".repeat(40),
+                toolchain: "leanprover/lean4:v4.36.0".into(),
+                manifest_sha256: "2".repeat(64),
+                timeout_secs: 60,
+                memory_mb: 1024,
+            }),
+        }),
+        draft: None,
+        reconcile_interval: Duration::from_secs(1),
+    })
+    .unwrap();
+
+    let payload = VerifierLeanPayload {
+        request: req.clone(),
+        source: "theorem demo : 2 + 2 = 4 := by decide\n".into(),
+        signatures: vec!["theorem demo : 2 + 2 = 4".into()],
+        allowed_imports: BTreeSet::from(["Mathlib".to_owned()]),
+        target_module: None,
+    };
+    let status = client.enqueue_trusted_lean(&payload).await.unwrap();
+    assert_eq!(status, "enqueued");
+    trusted_handle.join().unwrap();
+
+    // Must hit `/v1/enqueue` (NOT `/v1/enqueue-lean`) with the 11-field request.
+    let t_reqs = trusted_reqs.lock().unwrap();
+    assert_eq!(t_reqs.len(), 1);
+    assert_eq!(t_reqs[0].path, "/v1/enqueue");
+    let sent_req: VerifierRequestEnvelope = serde_json::from_str(&t_reqs[0].body).unwrap();
+    assert_eq!(sent_req, req);
+
+    // Plan JSON written atomically to `<plans_dir>/<sha256(request_id)>.json`,
+    // matching `pm-worker::service::plan::LeanPlan`, with no stray temp files.
+    let expected_name = format!(
+        "{}.json",
+        hex::encode(Sha256::digest(req.request_id.as_bytes()))
+    );
+    let plan_file = dir.join(&expected_name);
+    let plan: Value = serde_json::from_str(&fs::read_to_string(&plan_file).unwrap()).unwrap();
+    assert_eq!(plan["request"], serde_json::to_value(&req).unwrap());
+    assert_eq!(plan["source"], payload.source);
+    assert_eq!(plan["signatures"], json!(["theorem demo : 2 + 2 = 4"]));
+    assert_eq!(plan["allowed_imports"], json!(["Mathlib"]));
+    assert_eq!(plan["lean"], lean_bin.to_string_lossy().as_ref());
+    assert_eq!(plan["directory"], lean_dir.to_string_lossy().as_ref());
+    assert_eq!(plan["toolchain"], "leanprover/lean4:v4.36.0");
+    assert_eq!(plan["revision"], "1".repeat(40));
+    assert_eq!(plan["manifest_sha256"], "2".repeat(64));
+    assert_eq!(plan["timeout_secs"], 60);
+    assert_eq!(plan["memory_mb"], 1024);
+
+    let entries: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries, vec![expected_name]);
+
+    let _ = fs::remove_dir_all(&dir);
+}

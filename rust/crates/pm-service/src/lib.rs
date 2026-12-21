@@ -12,6 +12,7 @@ pub mod mcp;
 pub mod metrics;
 pub mod planner;
 pub mod projects;
+pub mod verifier;
 pub mod workbench;
 pub use account::web::{
     GitHubApiError, GitHubOAuthClient, GitHubProfile, GitHubWebApi, GitHubWebService, WebFlow,

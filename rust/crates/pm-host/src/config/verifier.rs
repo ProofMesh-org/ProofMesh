@@ -1,0 +1,260 @@
+//! Environment parsing and fail-closed validation for optional external
+//! `ProofMesh-Verifier` (`pm-verifier-server` + `pm-draft-server`) integration.
+
+use pm_service::verifier::{
+    client::{
+        is_safe_abs_path, is_valid_verifier_identifier, is_valid_verifier_secret, validate_origin,
+    },
+    DraftVerifierConfig, ExternalVerifierConfig, SameHostPlanConfig, TrustedVerifierConfig,
+};
+use std::{path::PathBuf, time::Duration};
+
+const DEFAULT_CAPABILITY: &str = "lean4:l1";
+const DEFAULT_ENVIRONMENT: &str = "lean436";
+const DEFAULT_LEAN_TIMEOUT_SECS: u64 = 60;
+const DEFAULT_LEAN_MEMORY_MB: u32 = 1024;
+const DEFAULT_RECONCILE_INTERVAL_MS: u64 = 2_000;
+
+fn nonempty(lookup: &impl Fn(&str) -> Option<String>, key: &str) -> Option<String> {
+    lookup(key)
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+}
+
+fn is_lower_hex(value: &str, len: usize) -> bool {
+    value.len() == len
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn parse_same_host_plans(
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<Option<SameHostPlanConfig>, String> {
+    let plans_dir = nonempty(lookup, "PM_VERIFY_PLANS");
+    let lean = nonempty(lookup, "PM_VERIFY_LEAN_BIN");
+    let lake = nonempty(lookup, "PM_VERIFY_LAKE_BIN");
+    let directory = nonempty(lookup, "PM_VERIFY_LEAN_DIR");
+    let toolchain = nonempty(lookup, "PM_VERIFY_LEAN_TOOLCHAIN");
+    let manifest_sha256 = nonempty(lookup, "PM_VERIFY_LAKE_MANIFEST_SHA256");
+    let revision = nonempty(lookup, "PM_VERIFY_PROJECT_REVISION");
+    let timeout_raw = nonempty(lookup, "PM_VERIFY_LEAN_TIMEOUT_SECS");
+    let memory_raw = nonempty(lookup, "PM_VERIFY_LEAN_MEMORY_MB");
+
+    let any = [
+        &plans_dir,
+        &lean,
+        &lake,
+        &directory,
+        &toolchain,
+        &manifest_sha256,
+        &revision,
+        &timeout_raw,
+        &memory_raw,
+    ]
+    .iter()
+    .any(|v| v.is_some());
+    if !any {
+        return Ok(None);
+    }
+
+    let plans_dir = PathBuf::from(
+        plans_dir
+            .ok_or_else(|| "PM_VERIFY_PLANS is required for same-host plan mode".to_owned())?,
+    );
+    let lean = PathBuf::from(
+        lean.ok_or_else(|| "PM_VERIFY_LEAN_BIN is required with PM_VERIFY_PLANS".to_owned())?,
+    );
+    let lake = lake.map(PathBuf::from);
+    let directory = PathBuf::from(
+        directory
+            .ok_or_else(|| "PM_VERIFY_LEAN_DIR is required with PM_VERIFY_PLANS".to_owned())?,
+    );
+    let toolchain = toolchain
+        .ok_or_else(|| "PM_VERIFY_LEAN_TOOLCHAIN is required with PM_VERIFY_PLANS".to_owned())?;
+    let manifest_sha256 = manifest_sha256.ok_or_else(|| {
+        "PM_VERIFY_LAKE_MANIFEST_SHA256 is required with PM_VERIFY_PLANS".to_owned()
+    })?;
+    let revision = revision
+        .ok_or_else(|| "PM_VERIFY_PROJECT_REVISION is required with PM_VERIFY_PLANS".to_owned())?;
+
+    if !is_safe_abs_path(&plans_dir)
+        || !is_safe_abs_path(&lean)
+        || !is_safe_abs_path(&directory)
+        || !lake.as_deref().is_none_or(is_safe_abs_path)
+    {
+        return Err("same-host PM_VERIFY_* paths must be absolute without '..'".into());
+    }
+    if !is_lower_hex(&manifest_sha256, 64) {
+        return Err("PM_VERIFY_LAKE_MANIFEST_SHA256 must be 64 lowercase hex characters".into());
+    }
+    if !is_lower_hex(&revision, 40) {
+        return Err("PM_VERIFY_PROJECT_REVISION must be 40 lowercase hex characters".into());
+    }
+
+    let timeout_secs = match timeout_raw {
+        Some(raw) => raw
+            .parse::<u64>()
+            .map_err(|_| format!("invalid PM_VERIFY_LEAN_TIMEOUT_SECS {raw:?}"))?,
+        None => DEFAULT_LEAN_TIMEOUT_SECS,
+    };
+    if !(1..=600).contains(&timeout_secs) {
+        return Err("PM_VERIFY_LEAN_TIMEOUT_SECS must be between 1 and 600".into());
+    }
+
+    let memory_mb = match memory_raw {
+        Some(raw) => raw
+            .parse::<u32>()
+            .map_err(|_| format!("invalid PM_VERIFY_LEAN_MEMORY_MB {raw:?}"))?,
+        None => DEFAULT_LEAN_MEMORY_MB,
+    };
+    if !(256..=32_768).contains(&memory_mb) {
+        return Err("PM_VERIFY_LEAN_MEMORY_MB must be between 256 and 32768".into());
+    }
+
+    Ok(Some(SameHostPlanConfig {
+        plans_dir,
+        lean,
+        lake,
+        directory,
+        revision,
+        toolchain,
+        manifest_sha256,
+        timeout_secs,
+        memory_mb,
+    }))
+}
+
+fn parse_trusted(
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<Option<TrustedVerifierConfig>, String> {
+    let url = nonempty(lookup, "PM_VERIFY_URL");
+    let submit_token = nonempty(lookup, "PM_VERIFY_SUBMIT_TOKEN");
+    let receipt_key = nonempty(lookup, "PM_VERIFY_RECEIPT_KEY");
+    let fallback_raw = nonempty(lookup, "PM_VERIFY_RECEIPT_FALLBACK_KEYS");
+    let worker_id = nonempty(lookup, "PM_VERIFY_WORKER_ID");
+    let capability = nonempty(lookup, "PM_VERIFY_CAPABILITY");
+    let environment_id = nonempty(lookup, "PM_VERIFY_ENVIRONMENT");
+    let same_host_plans = parse_same_host_plans(lookup)?;
+
+    let any = [
+        &url,
+        &submit_token,
+        &receipt_key,
+        &fallback_raw,
+        &worker_id,
+        &capability,
+        &environment_id,
+    ]
+    .iter()
+    .any(|v| v.is_some())
+        || same_host_plans.is_some();
+    if !any {
+        return Ok(None);
+    }
+
+    let url =
+        validate_origin(&url.ok_or_else(|| {
+            "PM_VERIFY_URL is required when PM_VERIFY_* is configured".to_owned()
+        })?)?;
+    let submit_token = submit_token.ok_or_else(|| {
+        "PM_VERIFY_SUBMIT_TOKEN is required when PM_VERIFY_* is configured".to_owned()
+    })?;
+    let receipt_key = receipt_key.ok_or_else(|| {
+        "PM_VERIFY_RECEIPT_KEY is required when PM_VERIFY_* is configured".to_owned()
+    })?;
+    let worker_id = worker_id.ok_or_else(|| {
+        "PM_VERIFY_WORKER_ID is required when PM_VERIFY_* is configured".to_owned()
+    })?;
+    if !is_valid_verifier_secret(&submit_token) {
+        return Err("PM_VERIFY_SUBMIT_TOKEN must be >= 32 ASCII graphic characters".into());
+    }
+    if !is_valid_verifier_secret(&receipt_key) {
+        return Err("PM_VERIFY_RECEIPT_KEY must be >= 32 ASCII graphic characters".into());
+    }
+    if submit_token == receipt_key {
+        return Err("PM_VERIFY_SUBMIT_TOKEN and PM_VERIFY_RECEIPT_KEY must be distinct".into());
+    }
+    if !is_valid_verifier_identifier(&worker_id) {
+        return Err("invalid PM_VERIFY_WORKER_ID".into());
+    }
+
+    let mut fallback_receipt_keys = Vec::new();
+    if let Some(raw) = fallback_raw {
+        for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if !is_valid_verifier_secret(part) || part == submit_token {
+                return Err(
+                    "each PM_VERIFY_RECEIPT_FALLBACK_KEYS entry must be >= 32 ASCII graphic chars and distinct from submit token"
+                        .into(),
+                );
+            }
+            fallback_receipt_keys.push(part.to_owned());
+        }
+    }
+
+    let capability = capability.unwrap_or_else(|| DEFAULT_CAPABILITY.to_owned());
+    let environment_id = environment_id.unwrap_or_else(|| DEFAULT_ENVIRONMENT.to_owned());
+    if !is_valid_verifier_identifier(&capability) || !is_valid_verifier_identifier(&environment_id)
+    {
+        return Err("invalid PM_VERIFY_CAPABILITY or PM_VERIFY_ENVIRONMENT".into());
+    }
+
+    Ok(Some(TrustedVerifierConfig {
+        url,
+        submit_token,
+        receipt_key,
+        fallback_receipt_keys,
+        worker_id,
+        capability,
+        environment_id,
+        same_host_plans,
+    }))
+}
+
+fn parse_draft(
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<Option<DraftVerifierConfig>, String> {
+    let url = nonempty(lookup, "PM_DRAFT_URL");
+    let submit_token = nonempty(lookup, "PM_DRAFT_SUBMIT_TOKEN");
+    if url.is_none() && submit_token.is_none() {
+        return Ok(None);
+    }
+    let url =
+        validate_origin(&url.ok_or_else(|| {
+            "PM_DRAFT_URL is required when PM_DRAFT_SUBMIT_TOKEN is set".to_owned()
+        })?)?;
+    let submit_token = submit_token
+        .ok_or_else(|| "PM_DRAFT_SUBMIT_TOKEN is required when PM_DRAFT_URL is set".to_owned())?;
+    if !is_valid_verifier_secret(&submit_token) || submit_token.starts_with("pmt_") {
+        return Err(
+            "PM_DRAFT_SUBMIT_TOKEN must be >= 32 ASCII graphic characters and not start with pmt_"
+                .into(),
+        );
+    }
+    Ok(Some(DraftVerifierConfig { url, submit_token }))
+}
+
+pub(crate) fn parse_external_verifier(
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<Option<ExternalVerifierConfig>, String> {
+    let trusted = parse_trusted(lookup)?;
+    let draft = parse_draft(lookup)?;
+    let interval_raw = nonempty(lookup, "PM_VERIFY_RECONCILE_INTERVAL_MS");
+    if trusted.is_none() && draft.is_none() {
+        return Ok(None);
+    }
+    let interval_ms = match interval_raw {
+        Some(raw) => raw
+            .parse::<u64>()
+            .map_err(|_| format!("invalid PM_VERIFY_RECONCILE_INTERVAL_MS {raw:?}"))?,
+        None => DEFAULT_RECONCILE_INTERVAL_MS,
+    };
+    if !(100..=60_000).contains(&interval_ms) {
+        return Err("PM_VERIFY_RECONCILE_INTERVAL_MS must be between 100 and 60000".into());
+    }
+    Ok(Some(ExternalVerifierConfig {
+        trusted,
+        draft,
+        reconcile_interval: Duration::from_millis(interval_ms),
+    }))
+}

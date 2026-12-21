@@ -569,6 +569,16 @@ jq -s 'group_by([.pm_route,.pm_encoding]) | map({
 | 控制台和大屏、浏览器以 `Accept: text/html` 获取 `/auth/github/account` | `127.0.0.1:3000`，可用 `PROOFMESH_WEB_UPSTREAM` 指向实际 Web 服务 | 从同一域名打开账户页面，并单独验证账户 JSON |
 | `/metrics`、`/internal`、`/internal/*` | Caddy 直接响应 404 | 本机采集器直连 `http://127.0.0.1:8788/metrics`；公网 `GET /internal/drafts/test` 须返回 `404`（不回退至 Web SPA） |
 
+### 对接独立 ProofMesh-Verifier（`pm-verifier-server` 与 `pm-draft-server`）
+
+`pm-host` 默认关闭外部验证器桥接（未配置时 MCP `submit_proof` / `verify_draft` 保持 HTTP 503，v4 项目交付保持 `unverified`）。在 `/etc/proofmesh/pm-host.env` 中按需启用后（并完成数据库迁移 `0028`），后台对账循环与提交入口自动接通独立验证服务：
+
+- **可信验证通道（`PM_VERIFY_*`）**：配置 `PM_VERIFY_URL`、`PM_VERIFY_SUBMIT_TOKEN`、`PM_VERIFY_RECEIPT_KEY`（须与提交令牌不同，支持 `PM_VERIFY_RECEIPT_FALLBACK_KEYS` 逗号分隔轮换）与 `PM_VERIFY_WORKER_ID` 后，MCP `submit_proof(mode="final")` 与声明了 `auto_verify_capability` 的 v4 交付（`/api/v4/projects/{p}/work/{w}/deliveries`）经 `pm-verifier-server` 调度并在核验 `pm-verifier-v1\n` HMAC-SHA256 与 11 字段绑定回执后原子落库。
+  - **跨主机模式（默认）**：不设置 `PM_VERIFY_PLANS`，`pm-host` 仅发送数据载荷到 `POST /v1/enqueue-lean`，由受信 `pm-worker` 结合本地 `PM_VERIFY_LEAN_*` 构造执行计划。
+  - **同主机计划目录模式**：额外设置 `PM_VERIFY_PLANS`、`PM_VERIFY_LEAN_BIN`、`PM_VERIFY_LEAN_DIR`、`PM_VERIFY_LEAN_TOOLCHAIN`、`PM_VERIFY_LAKE_MANIFEST_SHA256`、`PM_VERIFY_PROJECT_REVISION` 时，`pm-host` 原子写入 `<plans>/<request_id>.json` 并调用 `POST /v1/enqueue`。
+- **志愿草稿通道（`PM_DRAFT_*`）**：配置 `PM_DRAFT_URL=http://127.0.0.1:8792` 与非 `pmt_` 前缀的 `PM_DRAFT_SUBMIT_TOKEN` 后，MCP `verify_draft` 与 `submit_proof(mode="draft")` 对接 `pm-draft-server` 的 `POST /internal/drafts` 与 `GET /internal/drafts/{id}`，供外部参与者容器领取验证；草稿回执恒为 `trusted: false`，绝不写入正式证明。
+- **回滚**：从 `/etc/proofmesh/pm-host.env` 移除 `PM_VERIFY_*` / `PM_DRAFT_*` 并重启 `pm-host`，即可立即恢复 fail-closed 默认态，无需回退数据库迁移。
+
 `pm-host` 裸启动默认监听 `127.0.0.1:8787`。已有部署采用其他监听地址时，在 **Caddy 的配置环境**中将 `PROOFMESH_ENGINE_UPSTREAM` 设为实际的 `host:port`。该变量同时切换表中所有 Engine 请求；Web 路由保持独立。
 
 **需要外部上游的功能。** 当前 `dev` 的 `pm-host` 原生处理 `submit_proof`，默认将 `submit_skeleton`、`submit_refinement` 和未接管的 GitHub OAuth 路径转发给兼容上游。需要这些功能时，先运行确实实现对应协议的可信服务，再在 **pm-host 的环境**中设置 `PROOFMESH_FALLBACK_UPSTREAM`，例如 `http://127.0.0.1:8765`。这里填写上游的直接地址；指回 Caddy 公网入口或 pm-host 本身会产生转发循环。未配置上游时，需转发的请求返回 404。当前仓库不再提供旧 Python HTTP Host 启动命令。

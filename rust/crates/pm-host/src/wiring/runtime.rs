@@ -74,6 +74,20 @@ async fn build_with_github(
                 },
             ));
 
+            let verifier_bridge = match config.external_verifier.clone() {
+                Some(ext_cfg) => {
+                    let interval = ext_cfg.reconcile_interval;
+                    let client = pm_service::verifier::HttpExternalVerifier::new(ext_cfg)?;
+                    let bridge = Arc::new(pm_service::verifier::ExternalVerifierBridge::new(
+                        repositories.clone(),
+                        Arc::new(client),
+                    ));
+                    let wake = Arc::new(tokio::sync::Notify::new());
+                    Some((bridge, interval, wake))
+                }
+                None => None,
+            };
+
             let host_telemetry = Arc::new(HostTelemetry::new(
                 router_telemetry.clone(),
                 Some(pool.clone()),
@@ -121,6 +135,14 @@ async fn build_with_github(
                     Duration::from_secs(300),
                     shutdown_rx.clone(),
                 ));
+                if let Some((ref bridge, interval, ref wake)) = verifier_bridge {
+                    handles.push(spawn_verifier_reconciler_loop(
+                        bridge.clone(),
+                        interval,
+                        wake.clone(),
+                        shutdown_rx.clone(),
+                    ));
+                }
                 #[cfg(unix)]
                 let handles = handles.into_iter().chain(consumer).collect();
                 BackgroundTasks::new(shutdown_tx, handles)
@@ -141,6 +163,9 @@ async fn build_with_github(
                 RepositoryPlannerTools::new(repositories.clone(), &config.backend)
                     .with_workbench(registry.workbench.clone()),
             ));
+            if let Some((ref bridge, _, _)) = verifier_bridge {
+                mcp_config = mcp_config.with_external_verifier(bridge.clone());
+            }
             mcp_config.model_tiers = registry.live.model_tier_catalog();
             let mcp_svc = Arc::new(McpService::new(repositories.clone(), mcp_config));
             let mcp: Arc<dyn McpControlService> = Arc::new(HostMcpService::new(
@@ -193,11 +218,17 @@ async fn build_with_github(
                     gateway: gateway.clone(),
                 },
             ));
-            let projects = Arc::new(pm_service::projects::ProjectService::new(
+            let mut projects_svc = pm_service::projects::ProjectService::new(
                 repositories.clone(),
                 operator_settings.clone(),
                 config.mcp_lease_ttl,
-            ));
+            );
+            if let Some((_, _, wake)) = verifier_bridge {
+                projects_svc = projects_svc.with_on_delivery_submitted(Arc::new(move || {
+                    wake.notify_one();
+                }));
+            }
+            let projects = Arc::new(projects_svc);
             let host_settings: Arc<dyn SettingsControlService> =
                 Arc::new(HostSettingsService::new(operator_settings));
             let planner_svc = Arc::new(

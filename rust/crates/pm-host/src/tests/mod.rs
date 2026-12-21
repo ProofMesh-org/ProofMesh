@@ -102,6 +102,7 @@ fn unwired_config() -> HostConfig {
         mcp_lease_ttl: Duration::from_secs(1800),
         max_active_leases_per_member: None,
         planner_can_create_tasks: true,
+        external_verifier: None,
     }
 }
 

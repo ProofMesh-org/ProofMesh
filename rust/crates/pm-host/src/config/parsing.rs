@@ -690,6 +690,7 @@ impl fmt::Debug for HostConfig {
                 &self.max_active_leases_per_member,
             )
             .field("planner_can_create_tasks", &self.planner_can_create_tasks)
+            .field("external_verifier", &self.external_verifier)
             .finish()
     }
 }

@@ -1,0 +1,130 @@
+//! Pure domain models for bridging external `ProofMesh-Verifier` jobs and
+//! v4 project delivery verifications (`migration 0028`, #985).
+
+use crate::PublicVerificationJobRecord;
+use serde::{Deserialize, Serialize};
+
+/// Frozen statement and imports of a prerequisite node (`depends_on`) required
+/// to assemble a standalone Lean 4 leaf verification file.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeafDependencyStatement {
+    pub node_id: String,
+    pub statement: String,
+    pub imports: Vec<String>,
+}
+
+/// Read snapshot of a leaf node, its owning task, and its `depends_on`
+/// prerequisites needed for external L1 verification assembly and lease checks.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LeafVerificationContext {
+    pub node_id: String,
+    pub task_id: String,
+    pub node_version: i32,
+    pub lease_epoch: i32,
+    pub status: String,
+    pub claimed_by: Option<String>,
+    pub lease_expires_at: Option<f64>,
+    pub statement: String,
+    pub node_imports: Vec<String>,
+    pub task_imports: Vec<String>,
+    pub allowed_imports: Vec<String>,
+    pub shared_prelude: String,
+    pub module_name: String,
+    pub backend: String,
+    pub deps: Vec<LeafDependencyStatement>,
+}
+
+/// Stored row in `external_verification_jobs` linking a public `vj_*` job to
+/// an external `pm-verifier-server` or `pm-draft-server` request.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ExternalVerificationJobRecord {
+    pub job_id: String,
+    pub operation: String,
+    pub node_id: String,
+    pub task_id: String,
+    pub node_version: i32,
+    pub lease_epoch: i32,
+    pub agent_id: String,
+    pub member_id: String,
+    pub authenticated_member: Option<String>,
+    pub instance_session: Option<String>,
+    pub submission_id: String,
+    pub explicit_submission: bool,
+    pub request_digest: String,
+    pub payload_json: String,
+    pub verifier_target: String,
+    pub verifier_request_id: String,
+    pub verifier_request_json: String,
+    pub status: String,
+    pub pending: bool,
+    pub result_json: Option<String>,
+    pub created_at: f64,
+    pub updated_at: f64,
+}
+
+impl ExternalVerificationJobRecord {
+    pub fn to_public(&self) -> PublicVerificationJobRecord {
+        PublicVerificationJobRecord {
+            job_id: self.job_id.clone(),
+            operation: self.operation.clone(),
+            status: self.status.clone(),
+            pending: self.pending,
+            node_id: self.node_id.clone(),
+            node_version: self.node_version,
+            lease_epoch: self.lease_epoch,
+            submission_id: self.submission_id.clone(),
+            authenticated_member: self.authenticated_member.clone(),
+            instance_session: self.instance_session.clone(),
+            explicit_submission: self.explicit_submission,
+            result_json: self.result_json.clone(),
+            exception_type: None,
+        }
+    }
+}
+
+/// Parameters required to insert a new `external_verification_jobs` dispatch row.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CreateExternalVerificationJobRequest {
+    pub job_id: String,
+    pub operation: String,
+    pub node_id: String,
+    pub task_id: String,
+    pub node_version: i32,
+    pub lease_epoch: i32,
+    pub agent_id: String,
+    pub member_id: String,
+    pub authenticated_member: Option<String>,
+    pub instance_session: Option<String>,
+    pub submission_id: String,
+    pub explicit_submission: bool,
+    pub request_digest: String,
+    pub payload_json: String,
+    pub verifier_target: String,
+    pub verifier_request_id: String,
+    pub verifier_request_json: String,
+    pub now: f64,
+}
+
+/// Active v4 project delivery verification candidate joined with its delivery
+/// content and work metadata.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliveryVerificationCandidate {
+    pub project_id: String,
+    pub delivery_id: String,
+    pub work_id: String,
+    pub work_version: u64,
+    pub bench_id: String,
+    pub manifest_version: String,
+    pub delivery_kind: String,
+    pub capability: String,
+    pub environment_id: String,
+    pub verifier_request_id: String,
+    pub verifier_request_json: Option<String>,
+    pub delivery_content_sha256: String,
+    pub verifier_content_sha256: Option<String>,
+    pub dispatch_state: String,
+    pub content: String,
+    pub work_status: String,
+    pub review_status: String,
+    pub bench_enabled: bool,
+}

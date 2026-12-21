@@ -62,10 +62,11 @@ pub(super) async fn work(
                         ORDER BY s.source_delivery_id,s.source_version),'[]'::jsonb)
                     FROM pm_work_sources s
                     WHERE s.project_id=w.project_id AND s.work_id=w.work_id) AS sources,
-                   'unverified'::text AS verification_status
+                   COALESCE(v.verification_status,'unverified')::text AS verification_status
             FROM pm_work_items w
             JOIN pm_project_benches b USING(project_id,bench_id)
             LEFT JOIN pm_deliveries d ON (d.project_id,d.work_id,d.version)=(w.project_id,w.work_id,w.version)
+            LEFT JOIN pm_delivery_verifications v ON (v.project_id,v.delivery_id)=(d.project_id,d.delivery_id)
             WHERE w.project_id=$1 AND ($2::text IS NULL OR w.work_id>$2)
          ) item
          WHERE NOT $4 OR item.claimable
@@ -91,8 +92,12 @@ pub(super) async fn deliveries(
         "SELECT to_jsonb(item) FROM (
             SELECT d.project_id,d.delivery_id,d.work_id,d.version,w.bench_id,w.manifest_version,
                    d.kind,d.author_id,d.review_status,d.evidence_level,d.content_sha256,
-                   d.version=w.version AS is_current,'unverified'::text AS verification_status
-            FROM pm_deliveries d JOIN pm_work_items w USING(project_id,work_id)
+                   d.version=w.version AS is_current,
+                   COALESCE(v.verification_status,'unverified')::text AS verification_status
+            FROM pm_deliveries d
+            JOIN pm_work_items w USING(project_id,work_id)
+            LEFT JOIN pm_delivery_verifications v
+              ON (v.project_id,v.delivery_id)=(d.project_id,d.delivery_id)
             WHERE d.project_id=$1 AND ($2::text IS NULL OR d.delivery_id>$2)
               AND (NOT $3 OR (d.review_status='pending' AND d.version=w.version AND w.status='SUBMITTED'))
          ) item ORDER BY item.delivery_id LIMIT $4",

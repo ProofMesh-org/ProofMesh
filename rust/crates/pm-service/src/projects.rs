@@ -33,6 +33,7 @@ pub struct ProjectService<R> {
     repo: R,
     settings: Arc<AdminSettingsService<R>>,
     lease_ttl: Duration,
+    on_delivery_submitted: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl<R> ProjectService<R> {
@@ -41,7 +42,13 @@ impl<R> ProjectService<R> {
             repo,
             settings,
             lease_ttl,
+            on_delivery_submitted: None,
         }
+    }
+
+    pub fn with_on_delivery_submitted(mut self, callback: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.on_delivery_submitted = Some(callback);
+        self
     }
 }
 
@@ -101,8 +108,15 @@ impl<R: ProjectRepository + RuntimeSettingsRepository> ProjectApi for ProjectSer
         {
             return Err(DomainError::Forbidden("planner_creation_disabled".into()));
         }
-        self.repo
+        let result = self
+            .repo
             .project_action(project, actor, &action, self.lease_ttl)
-            .await
+            .await?;
+        if matches!(action, Submit(..)) {
+            if let Some(notify) = &self.on_delivery_submitted {
+                notify();
+            }
+        }
+        Ok(result)
     }
 }

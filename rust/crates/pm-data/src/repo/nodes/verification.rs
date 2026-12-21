@@ -46,12 +46,69 @@ pub(super) async fn enqueue_verification_job(
     ))
 }
 
+pub(super) async fn verification_job_owners(
+    repo: &PgRepositories,
+    ids: &[String],
+) -> Result<Vec<VerificationJobOwner>, DataError> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut tx = repo.pool.begin_read_only().await?;
+    let rows = sqlx::query(
+        "SELECT job_id, authenticated_member, instance_session
+         FROM external_verification_jobs
+         WHERE job_id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    rows.into_iter()
+        .map(|row| {
+            Ok(VerificationJobOwner {
+                job_id: row.try_get("job_id")?,
+                authenticated_member: row.try_get("authenticated_member")?,
+                instance_session: row.try_get("instance_session")?,
+            })
+        })
+        .collect()
+}
+
 pub(super) async fn get_verification_job(
-    _repo: &PgRepositories,
-    _job_id: &str,
+    repo: &PgRepositories,
+    job_id: &str,
     _now: f64,
 ) -> Result<Option<PublicVerificationJobRecord>, DataError> {
-    Ok(None)
+    let mut tx = repo.pool.begin_read_only().await?;
+    let row = sqlx::query(
+        "SELECT job_id, operation, status, pending, node_id, node_version, lease_epoch,
+                submission_id, authenticated_member, instance_session, explicit_submission,
+                result_json
+         FROM external_verification_jobs
+         WHERE job_id = $1",
+    )
+    .bind(job_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    row.map(|row| {
+        Ok(PublicVerificationJobRecord {
+            job_id: row.try_get("job_id")?,
+            operation: row.try_get("operation")?,
+            status: row.try_get("status")?,
+            pending: row.try_get("pending")?,
+            node_id: row.try_get("node_id")?,
+            node_version: row.try_get("node_version")?,
+            lease_epoch: row.try_get("lease_epoch")?,
+            submission_id: row.try_get("submission_id")?,
+            authenticated_member: row.try_get("authenticated_member")?,
+            instance_session: row.try_get("instance_session")?,
+            explicit_submission: row.try_get("explicit_submission")?,
+            result_json: row.try_get("result_json")?,
+            exception_type: None,
+        })
+    })
+    .transpose()
 }
 
 pub(super) async fn commit_verified_proof(

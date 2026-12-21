@@ -455,12 +455,15 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         job_id: &str,
         now: f64,
     ) -> Result<Value, NativeToolError> {
-        let job = self
-            .repo
-            .get_verification_job(job_id, now)
-            .await
-            .map_err(DataError::into_domain)?
-            .ok_or_else(|| DomainError::NotFound("verification job not found".into()))?;
+        let job = if let Some(verifier) = &self.config.external_verifier {
+            verifier.poll_mcp_job(job_id, now).await?
+        } else {
+            self.repo
+                .get_verification_job(job_id, now)
+                .await
+                .map_err(DataError::into_domain)?
+        }
+        .ok_or_else(|| DomainError::NotFound("verification job not found".into()))?;
         authorize_verification_job(session, &job)?;
         Ok(verification_job_payload(&job))
     }
@@ -558,7 +561,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             "proof_body": cmd.proof_body,
             "helpers": cmd.helpers,
         });
-        if let Some(imports) = validated_imports {
+        if let Some(ref imports) = validated_imports {
             payload["imports"] = json!(imports);
         }
         if cmd.operation == ProofDeliveryOperation::SubmitProof {
@@ -568,26 +571,47 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         }
 
         let request_digest = submission_payload_digest(&payload);
-        let job = self
-            .repo
-            .enqueue_verification_job(&EnqueueVerificationJobRequest {
-                operation: cmd.operation.as_str().to_string(),
-                node_id: cmd.node_id,
-                agent_id,
-                member_id,
-                authenticated_member: session.auth.member_id.clone(),
-                instance_session: session.instance_session.clone(),
-                caller_role: session.auth.primary_role.clone(),
-                lease_epoch: cmd.lease_epoch,
-                submission_id: cmd.submission_id,
-                explicit_submission,
-                request_digest,
-                request_json: payload.to_string(),
-                lease_ttl_seconds: self.config.default_lease_ttl_seconds,
-                now,
-            })
-            .await
-            .map_err(DataError::into_domain)?;
+        let job = if let Some(verifier) = &self.config.external_verifier {
+            verifier
+                .dispatch_mcp_proof(crate::verifier::McpProofDispatchInput {
+                    operation: cmd.operation.as_str().to_string(),
+                    node_id: cmd.node_id,
+                    proof_body: cmd.proof_body,
+                    helpers: cmd.helpers,
+                    imports: validated_imports,
+                    agent_id,
+                    member_id,
+                    authenticated_member: session.auth.member_id.clone(),
+                    instance_session: session.instance_session.clone(),
+                    lease_epoch: cmd.lease_epoch,
+                    submission_id: cmd.submission_id,
+                    explicit_submission,
+                    request_digest,
+                    payload_json: payload.to_string(),
+                    now,
+                })
+                .await?
+        } else {
+            self.repo
+                .enqueue_verification_job(&EnqueueVerificationJobRequest {
+                    operation: cmd.operation.as_str().to_string(),
+                    node_id: cmd.node_id,
+                    agent_id,
+                    member_id,
+                    authenticated_member: session.auth.member_id.clone(),
+                    instance_session: session.instance_session.clone(),
+                    caller_role: session.auth.primary_role.clone(),
+                    lease_epoch: cmd.lease_epoch,
+                    submission_id: cmd.submission_id,
+                    explicit_submission,
+                    request_digest,
+                    request_json: payload.to_string(),
+                    lease_ttl_seconds: self.config.default_lease_ttl_seconds,
+                    now,
+                })
+                .await
+                .map_err(DataError::into_domain)?
+        };
         authorize_verification_job(session, &job)?;
         Ok(verification_job_payload(&job))
     }

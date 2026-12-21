@@ -217,7 +217,7 @@ pub(super) async fn get(db: &mut PgConnection, p: &str, w: &str) -> DbResult<Val
         "SELECT jsonb_build_object('project_id',w.project_id,'work_id',w.work_id,
             'work_version',w.version,'bench_id',w.bench_id,'manifest_version',w.manifest_version,
             'manifest',m.manifest,'enabled',b.enabled,'kind',w.kind,'title',w.title,'spec',w.spec,
-            'verification_status','unverified','lease_epoch',w.lease_epoch,
+            'verification_status',COALESCE(own_v.verification_status,'unverified'),'lease_epoch',w.lease_epoch,
             'status',CASE WHEN w.expires_at<=statement_timestamp() THEN 'OPEN' ELSE w.status END,
             'holder_id',CASE WHEN w.expires_at>statement_timestamp() THEN w.holder_id END,
             'expires_at',CASE WHEN w.expires_at>statement_timestamp() THEN w.expires_at END,
@@ -225,14 +225,16 @@ pub(super) async fn get(db: &mut PgConnection, p: &str, w: &str) -> DbResult<Val
             'source',CASE WHEN d.delivery_id IS NOT NULL THEN jsonb_build_object(
                 'project_id',d.project_id,'work_id',d.work_id,'delivery_id',d.delivery_id,
                 'version',d.version,'evidence_level',d.evidence_level,'content_sha256',d.content_sha256,
-                'verification_status','unverified','review_status',d.review_status,'reviewer_id',d.reviewer_id) END,
+                'verification_status',COALESCE(src_v.verification_status,'unverified'),'review_status',d.review_status,'reviewer_id',d.reviewer_id) END,
             'sources',(SELECT coalesce(jsonb_agg(jsonb_build_object(
                 'project_id',sd.project_id,'work_id',sd.work_id,'delivery_id',sd.delivery_id,
                 'version',sd.version,'evidence_level',sd.evidence_level,'content_sha256',sd.content_sha256,
-                'verification_status','unverified','review_status',sd.review_status,'reviewer_id',sd.reviewer_id
+                'verification_status',COALESCE(sv.verification_status,'unverified'),'review_status',sd.review_status,'reviewer_id',sd.reviewer_id
                 ) ORDER BY sd.delivery_id,sd.version),'[]'::jsonb)
                 FROM pm_work_sources s JOIN pm_deliveries sd
                   ON (sd.project_id,sd.delivery_id,sd.version)=(s.project_id,s.source_delivery_id,s.source_version)
+                LEFT JOIN pm_delivery_verifications sv
+                  ON (sv.project_id,sv.delivery_id)=(sd.project_id,sd.delivery_id)
                 WHERE s.project_id=w.project_id AND s.work_id=w.work_id),
             'events',(SELECT coalesce(jsonb_agg(e ORDER BY e.event_id),'[]'::jsonb) FROM
                 (SELECT event_id,event_kind,actor_id,work_version,lease_epoch,delivery_id,created_at
@@ -241,7 +243,9 @@ pub(super) async fn get(db: &mut PgConnection, p: &str, w: &str) -> DbResult<Val
          JOIN pm_bench_manifests m ON (m.project_id,m.bench_id,m.version)=(w.project_id,w.bench_id,w.manifest_version)
          JOIN pm_project_benches b ON (b.project_id,b.bench_id)=(w.project_id,w.bench_id)
          LEFT JOIN pm_deliveries d ON (d.project_id,d.delivery_id,d.version)=(w.project_id,w.source_delivery_id,w.source_version)
+         LEFT JOIN pm_delivery_verifications src_v ON (src_v.project_id,src_v.delivery_id)=(d.project_id,d.delivery_id)
          LEFT JOIN pm_deliveries own ON (own.project_id,own.work_id,own.version)=(w.project_id,w.work_id,w.version)
+         LEFT JOIN pm_delivery_verifications own_v ON (own_v.project_id,own_v.delivery_id)=(own.project_id,own.delivery_id)
          WHERE w.project_id=$1 AND w.work_id=$2",
     )
     .bind(p)

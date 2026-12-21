@@ -3,6 +3,7 @@ mod account;
 mod auth;
 mod cluster;
 mod contribution;
+mod external_verifier;
 mod goldbach;
 mod live_cache;
 mod nodes;
@@ -15,6 +16,7 @@ use crate::{notify::QUEUE_NOTIFY_CHANNEL, DataError, PgPoolHandle, SystemReposit
 pub use account::{AccountAdminRepository, SchemaMigrationRepository};
 pub use auth::AuthRepository;
 pub use cluster::ClusterRepository;
+pub use external_verifier::ExternalVerifierRepository;
 pub use goldbach::{
     GoldbachCandidate, GoldbachCertificateRow, GoldbachCreditRow, GoldbachEvidenceRepository,
     GoldbachModuleManifest, GoldbachReadRepository, GoldbachTaskSnapshot,

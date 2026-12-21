@@ -253,6 +253,10 @@ fn host_config_debug_redacts_all_sensitive_values() {
     let member_secret_a = "pm-member-secret-alpha-111111";
     let member_secret_b = "pm-member-secret-beta-222222";
     let github_secret = "gh-app-client-secret-zzzzzz";
+    let verify_submit_secret = "pm-verify-submit-secret-0123456789abcdef";
+    let verify_receipt_secret = "pm-verify-receipt-secret-fedcba9876543210";
+    let verify_fallback_secret = "pm-verify-fallback-secret-1122334455667788";
+    let draft_submit_secret = "pm-draft-submit-secret-998877665544332211";
 
     let cfg = HostConfig::from_lookup(|key| match key {
         "PROOFMESH_DATABASE_URL" => Some(format!(
@@ -265,6 +269,13 @@ fn host_config_debug_redacts_all_sensitive_values() {
         )),
         "PROOFMESH_GITHUB_CLIENT_ID" => Some("gh-client-public-id".into()),
         "PROOFMESH_GITHUB_CLIENT_SECRET" => Some(github_secret.into()),
+        "PM_VERIFY_URL" => Some("http://127.0.0.1:8791".into()),
+        "PM_VERIFY_SUBMIT_TOKEN" => Some(verify_submit_secret.into()),
+        "PM_VERIFY_RECEIPT_KEY" => Some(verify_receipt_secret.into()),
+        "PM_VERIFY_RECEIPT_FALLBACK_KEYS" => Some(verify_fallback_secret.into()),
+        "PM_VERIFY_WORKER_ID" => Some("trusted-worker-1".into()),
+        "PM_DRAFT_URL" => Some("http://127.0.0.1:8792".into()),
+        "PM_DRAFT_SUBMIT_TOKEN" => Some(draft_submit_secret.into()),
         _ => None,
     })
     .unwrap();
@@ -281,6 +292,10 @@ fn host_config_debug_redacts_all_sensitive_values() {
             member_secret_a,
             member_secret_b,
             github_secret,
+            verify_submit_secret,
+            verify_receipt_secret,
+            verify_fallback_secret,
+            draft_submit_secret,
         ] {
             assert!(
                 !rendered.contains(secret),
@@ -426,4 +441,107 @@ fn process_release_discovery_prefers_compiled_commit_and_ignores_stale_marker() 
     assert_eq!(deployed_at.as_deref(), Some("2026-12-20T10:11:12Z"));
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn external_verifier_config_defaults_off_and_fails_closed_on_partial_or_invalid_inputs() {
+    // Default unset leaves external verifier disabled (migration 0026 behavior preserved).
+    let minimal = HostConfig::from_lookup(|key| match key {
+        "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+        _ => None,
+    })
+    .unwrap();
+    assert!(minimal.external_verifier.is_none());
+
+    // Partial trusted config must fail closed.
+    assert!(HostConfig::from_lookup(|key| match key {
+        "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+        "PM_VERIFY_URL" => Some("http://127.0.0.1:8791".into()),
+        _ => None,
+    })
+    .is_err());
+
+    // Non-loopback plain HTTP verifier URL must be rejected.
+    assert!(HostConfig::from_lookup(|key| match key {
+        "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+        "PM_VERIFY_URL" => Some("http://verifier.internal:8791".into()),
+        "PM_VERIFY_SUBMIT_TOKEN" => Some("submit-secret-0123456789abcdef012345".into()),
+        "PM_VERIFY_RECEIPT_KEY" => Some("receipt-secret-0123456789abcdef01234".into()),
+        "PM_VERIFY_WORKER_ID" => Some("worker-1".into()),
+        _ => None,
+    })
+    .is_err());
+
+    // Reusing submit token as receipt key must fail closed.
+    let reused = "shared-secret-0123456789abcdef012345";
+    assert!(HostConfig::from_lookup(|key| match key {
+        "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+        "PM_VERIFY_URL" => Some("http://127.0.0.1:8791".into()),
+        "PM_VERIFY_SUBMIT_TOKEN" => Some(reused.into()),
+        "PM_VERIFY_RECEIPT_KEY" => Some(reused.into()),
+        "PM_VERIFY_WORKER_ID" => Some("worker-1".into()),
+        _ => None,
+    })
+    .is_err());
+
+    // Draft submit token must not use user PAT `pmt_` prefix or be partial.
+    assert!(HostConfig::from_lookup(|key| match key {
+        "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+        "PM_DRAFT_URL" => Some("http://127.0.0.1:8792".into()),
+        "PM_DRAFT_SUBMIT_TOKEN" => Some("pmt_0123456789abcdef0123456789abcdef".into()),
+        _ => None,
+    })
+    .is_err());
+    assert!(HostConfig::from_lookup(|key| match key {
+        "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+        "PM_DRAFT_URL" => Some("http://127.0.0.1:8792".into()),
+        _ => None,
+    })
+    .is_err());
+
+    // Partial same-host plan config must fail closed.
+    let abs_root = std::env::temp_dir();
+    assert!(HostConfig::from_lookup(|key| match key {
+        "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+        "PM_VERIFY_URL" => Some("http://127.0.0.1:8791".into()),
+        "PM_VERIFY_SUBMIT_TOKEN" => Some("submit-secret-0123456789abcdef012345".into()),
+        "PM_VERIFY_RECEIPT_KEY" => Some("receipt-secret-0123456789abcdef01234".into()),
+        "PM_VERIFY_WORKER_ID" => Some("worker-1".into()),
+        "PM_VERIFY_PLANS" => Some(abs_root.join("plans").to_string_lossy().into_owned()),
+        _ => None,
+    })
+    .is_err());
+
+    // Valid full trusted (same-host) + draft config parses cleanly.
+    let full = HostConfig::from_lookup(|key| match key {
+        "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+        "PM_VERIFY_URL" => Some("https://verifier.example.org".into()),
+        "PM_VERIFY_SUBMIT_TOKEN" => Some("submit-secret-0123456789abcdef012345".into()),
+        "PM_VERIFY_RECEIPT_KEY" => Some("receipt-secret-0123456789abcdef01234".into()),
+        "PM_VERIFY_RECEIPT_FALLBACK_KEYS" => Some("old-receipt-secret-0123456789abcdef".into()),
+        "PM_VERIFY_WORKER_ID" => Some("trusted-worker-1".into()),
+        "PM_VERIFY_PLANS" => Some(abs_root.join("plans").to_string_lossy().into_owned()),
+        "PM_VERIFY_LEAN_BIN" => Some(abs_root.join("lean").to_string_lossy().into_owned()),
+        "PM_VERIFY_LEAN_DIR" => Some(abs_root.join("lean-proj").to_string_lossy().into_owned()),
+        "PM_VERIFY_LEAN_TOOLCHAIN" => Some("leanprover/lean4:v4.36.0".into()),
+        "PM_VERIFY_LAKE_MANIFEST_SHA256" => Some("a".repeat(64)),
+        "PM_VERIFY_PROJECT_REVISION" => Some("b".repeat(40)),
+        "PM_DRAFT_URL" => Some("http://127.0.0.1:8792".into()),
+        "PM_DRAFT_SUBMIT_TOKEN" => Some("draft-secret-0123456789abcdef0123456".into()),
+        "PM_VERIFY_RECONCILE_INTERVAL_MS" => Some("1500".into()),
+        _ => None,
+    })
+    .unwrap();
+    let ext = full.external_verifier.as_ref().unwrap();
+    let trusted = ext.trusted.as_ref().unwrap();
+    assert_eq!(trusted.url, "https://verifier.example.org");
+    assert_eq!(trusted.capability, "lean4:l1");
+    assert_eq!(trusted.environment_id, "lean436");
+    assert_eq!(trusted.fallback_receipt_keys.len(), 1);
+    assert!(trusted.same_host_plans.is_some());
+    assert_eq!(ext.draft.as_ref().unwrap().url, "http://127.0.0.1:8792");
+    assert_eq!(
+        ext.reconcile_interval,
+        std::time::Duration::from_millis(1500)
+    );
 }

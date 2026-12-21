@@ -214,6 +214,12 @@
       "name": "drop-patrol-tables",
       "sql": "migrations/0027-drop-patrol-tables.sql",
       "checksum": "bcae274517886207f5cc4198dc6e9f0351f3db0749740ede20b25bf41e880076"
+    },
+    {
+      "version": 28,
+      "name": "external-verifier-dispatches",
+      "sql": "migrations/0028-external-verifier-dispatches.sql",
+      "checksum": "82d6def716065c2e069f2b9e6469ae3cac61a095b31cec2719978cd1e850b321"
     }
   ]
 }

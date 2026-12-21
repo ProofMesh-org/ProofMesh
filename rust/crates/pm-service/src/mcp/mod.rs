@@ -114,6 +114,7 @@ pub struct McpConfig {
     pub import_evidence: Arc<dyn ImportEvidence>,
     pub observed_verifier_ready: bool,
     pub planner_tools: Option<Arc<dyn PlannerToolsBackend>>,
+    pub external_verifier: Option<Arc<dyn crate::verifier::ExternalVerifierRuntime>>,
 }
 
 impl std::fmt::Debug for McpConfig {
@@ -144,6 +145,7 @@ impl Default for McpConfig {
             import_evidence: Arc::new(BaseImportsOnly),
             observed_verifier_ready: false,
             planner_tools: None,
+            external_verifier: None,
         }
     }
 }
@@ -157,6 +159,14 @@ impl McpConfig {
 
     pub fn with_planner_tools(mut self, backend: Arc<dyn PlannerToolsBackend>) -> Self {
         self.planner_tools = Some(backend);
+        self
+    }
+
+    pub fn with_external_verifier(
+        mut self,
+        verifier: Arc<dyn crate::verifier::ExternalVerifierRuntime>,
+    ) -> Self {
+        self.external_verifier = Some(verifier);
         self
     }
 }

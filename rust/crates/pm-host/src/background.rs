@@ -10,11 +10,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use pm_data::{LeaseReclaimer, PgPoolHandle};
+use pm_data::{ExternalVerifierRepository, LeaseReclaimer, PgPoolHandle};
 use pm_domain::checkpoint::{CheckpointEvent, CheckpointOutcome, CHECKPOINT_TARGET};
 use pm_domain::{HostRuntimeMetrics, ReclaimReport};
 use pm_router::{now_seconds, RouterTelemetry};
-use tokio::sync::watch;
+use pm_service::verifier::ExternalVerifierBridge;
+use tokio::sync::{watch, Notify};
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 
@@ -179,5 +180,46 @@ where
             }
         }
         tracing::info!("background lease reclaimer stopped");
+    })
+}
+
+/// Spawns the external `ProofMesh-Verifier` reconciliation loop for pending MCP
+/// verification jobs and v4 project deliveries.
+pub fn spawn_verifier_reconciler_loop<R>(
+    bridge: Arc<ExternalVerifierBridge<R>>,
+    interval: Duration,
+    wake: Arc<Notify>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> JoinHandle<()>
+where
+    R: ExternalVerifierRepository + Send + Sync + 'static,
+{
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
+        loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            tokio::select! {
+                _ = shutdown_rx.changed() => break,
+                _ = ticker.tick() => {}
+                _ = wake.notified() => {}
+            }
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            let mcp_settled = bridge.reconcile_pending_mcp_jobs(now_seconds()).await;
+            let v4_progressed = bridge.reconcile_delivery_verifications().await;
+            if mcp_settled > 0 || v4_progressed > 0 {
+                tracing::info!(
+                    mcp_settled,
+                    v4_progressed,
+                    "reconciled external verification dispatches"
+                );
+            }
+        }
+        tracing::info!("background external verifier reconciler stopped");
     })
 }
