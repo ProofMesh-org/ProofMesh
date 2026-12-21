@@ -165,6 +165,12 @@
       "name": "retire-gateway-receipt-capture",
       "sql": "-- #1017. Apply in the cutover window after stopping the legacy gateway.\n-- 0009 attached receipt capture to shared runtime_settings. Keep the settings,\n-- historical outbox rows, replay indexes and score ledger for reconciliation.\n-- Qualify both objects so an already-retired tenant cannot drop a public function.\nDO $retire$\nBEGIN\n    EXECUTE pg_catalog.format(\n        'DROP TRIGGER IF EXISTS capture_gateway_receipt ON %I.runtime_settings',\n        current_schema()\n    );\n    EXECUTE pg_catalog.format(\n        'DROP FUNCTION IF EXISTS %I.capture_gateway_receipt()',\n        current_schema()\n    );\nEND;\n$retire$;\n",
       "checksum": "98d300360c6a0e5175a97695278c5ffda369ad8b4a29e77626f2d3985a3e3c77"
+    },
+    {
+      "version": 30,
+      "name": "external-verifier-decomposition-ops",
+      "sql": "-- Migration 0030: allow decomposition glue verification operations\n-- (submit_skeleton, submit_refinement) in external_verification_jobs.\nALTER TABLE external_verification_jobs\n    DROP CONSTRAINT IF EXISTS external_verification_jobs_operation_check;\nALTER TABLE external_verification_jobs\n    ADD CONSTRAINT external_verification_jobs_operation_check\n    CHECK (operation IN ('submit_proof', 'verify_draft', 'submit_skeleton', 'submit_refinement'));\n",
+      "checksum": "dfb6d0145f21e9ced2e5c09f343b14342de0d4fa9e7d53b9238cbd1212732813"
     }
   ]
 }

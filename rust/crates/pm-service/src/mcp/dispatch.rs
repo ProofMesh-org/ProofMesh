@@ -648,6 +648,12 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                     )
                     .into());
                 }
+                let Some(verifier) = &self.config.external_verifier else {
+                    return Err(DomainError::ServiceUnavailable(
+                        "trusted external verifier is not configured for submit_skeleton".into(),
+                    )
+                    .into());
+                };
                 let node_id = required_str(args, "node_id")?;
                 let skeleton_proof = required_str(args, "skeleton_proof")?;
                 let agent_id = resolve_agent_id(session, args)?;
@@ -679,7 +685,12 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                     )
                     .into());
                 }
-                let imports = validate_module_names(&optional_str_list(args, "imports")?)?;
+                let submitted_imports = if args.get("imports").is_some_and(|v| !v.is_null()) {
+                    Some(validate_module_names(&optional_str_list(args, "imports")?)?)
+                } else {
+                    None
+                };
+                let imports = submitted_imports.clone().unwrap_or_default();
                 let request_digest = canonical_digest("submit_skeleton", args);
                 let id_prefix = format!("micro_{}", &request_digest[..16]);
                 let mut expanded =
@@ -735,42 +746,54 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                     optional_i64(args, "input_tokens")?,
                     optional_i64(args, "output_tokens")?,
                 )?;
-                let outcome = self
-                    .repo
-                    .commit_decomposition(&CommitDecompositionRequest {
-                        operation: "submit_skeleton".into(),
-                        parent_node_id: node_id.to_string(),
-                        agent_id,
-                        member_key,
-                        lease_epoch: Some(lease_epoch),
-                        expected_version: optional_i32(args, "version")?,
-                        glue_proof: expanded.glue,
-                        glue_helpers: helpers.to_string(),
-                        parent_imports: imports,
-                        children: expanded.children,
-                        shared_child_ids: Vec::new(),
-                        keep_child_id,
-                        keep_fallback: keep_fallback.to_string(),
-                        allowed_tiers: Vec::new(),
-                        max_active_leases_per_member: if session.auth.planner()
-                            && !session.is_instance()
-                        {
-                            None
-                        } else {
-                            self.config.max_active_leases_per_member
-                        },
-                        lease_ttl_seconds: self.config.default_lease_ttl_seconds,
-                        initial_activity_ttl_seconds: self.config.initial_activity_ttl_seconds,
-                        input_tokens,
-                        output_tokens,
-                        total_tokens,
-                        submission_id: Some(submission_id),
-                        request_digest: Some(request_digest),
-                        now,
+                let commit_req = CommitDecompositionRequest {
+                    operation: "submit_skeleton".into(),
+                    parent_node_id: node_id.to_string(),
+                    agent_id,
+                    member_key,
+                    lease_epoch: Some(lease_epoch),
+                    expected_version: optional_i32(args, "version")?,
+                    glue_proof: expanded.glue,
+                    glue_helpers: helpers.to_string(),
+                    parent_imports: imports,
+                    children: expanded.children,
+                    shared_child_ids: Vec::new(),
+                    keep_child_id,
+                    keep_fallback: keep_fallback.to_string(),
+                    allowed_tiers: Vec::new(),
+                    max_active_leases_per_member: if session.auth.planner()
+                        && !session.is_instance()
+                    {
+                        None
+                    } else {
+                        self.config.max_active_leases_per_member
+                    },
+                    lease_ttl_seconds: self.config.default_lease_ttl_seconds,
+                    initial_activity_ttl_seconds: self.config.initial_activity_ttl_seconds,
+                    input_tokens,
+                    output_tokens,
+                    total_tokens,
+                    submission_id: Some(submission_id),
+                    request_digest: Some(request_digest.clone()),
+                    now,
+                };
+                match verifier
+                    .dispatch_mcp_decomposition(crate::verifier::McpDecompositionDispatchInput {
+                        commit_req,
+                        submitted_imports,
+                        authenticated_member: session.auth.member_id.clone(),
+                        instance_session: session.instance_session.clone(),
+                        primary_role: session.auth.primary_role.clone(),
+                        explicit_submission: true,
+                        request_digest,
                     })
-                    .await
-                    .map_err(DataError::into_domain)?;
-                Ok(json!(outcome))
+                    .await?
+                {
+                    crate::verifier::McpDecompositionOutcome::Committed(outcome) => {
+                        Ok(json!(outcome))
+                    }
+                    crate::verifier::McpDecompositionOutcome::Rejected(payload) => Ok(payload),
+                }
             }
             "submit_refinement" => {
                 if !self.config.native_decomposition {
@@ -779,6 +802,12 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                     )
                     .into());
                 }
+                let Some(verifier) = &self.config.external_verifier else {
+                    return Err(DomainError::ServiceUnavailable(
+                        "trusted external verifier is not configured for submit_refinement".into(),
+                    )
+                    .into());
+                };
                 let node_id = required_str(args, "node_id")?;
                 let glue_proof = required_str(args, "glue_proof")?;
                 let helpers = optional_str(args, "helpers").unwrap_or("");
@@ -805,54 +834,70 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                         "setting min_tier requires a task planner".into(),
                     ));
                 }
-                let imports = validate_module_names(&optional_str_list(args, "imports")?)?;
+                let submitted_imports = if args.get("imports").is_some_and(|v| !v.is_null()) {
+                    Some(validate_module_names(&optional_str_list(args, "imports")?)?)
+                } else {
+                    None
+                };
+                let imports = submitted_imports.clone().unwrap_or_default();
                 let lease_epoch = optional_i32(args, "lease_epoch")?;
                 let submission_id = optional_str(args, "submission_id").map(str::to_string);
                 validate_paired_submission(lease_epoch, submission_id.as_deref(), false)?;
-                let request_digest = submission_id
-                    .as_ref()
-                    .map(|_| canonical_digest("submit_refinement", args));
+                let explicit_submission = lease_epoch.is_some();
+                let request_digest = canonical_digest("submit_refinement", args);
                 let (input_tokens, output_tokens, total_tokens) = validate_token_usage(
                     optional_i64(args, "tokens_used")?,
                     optional_i64(args, "input_tokens")?,
                     optional_i64(args, "output_tokens")?,
                 )?;
-                let outcome = self
-                    .repo
-                    .commit_decomposition(&CommitDecompositionRequest {
-                        operation: "submit_refinement".into(),
-                        parent_node_id: node_id.to_string(),
-                        agent_id,
-                        member_key,
-                        lease_epoch,
-                        expected_version: optional_i32(args, "version")?,
-                        glue_proof: glue_proof.to_string(),
-                        glue_helpers: helpers.to_string(),
-                        parent_imports: imports,
-                        children,
-                        shared_child_ids,
-                        keep_child_id: None,
-                        keep_fallback: "rollback".into(),
-                        allowed_tiers: Vec::new(),
-                        max_active_leases_per_member: if session.auth.planner()
-                            && !session.is_instance()
-                        {
-                            None
-                        } else {
-                            self.config.max_active_leases_per_member
-                        },
-                        lease_ttl_seconds: self.config.default_lease_ttl_seconds,
-                        initial_activity_ttl_seconds: self.config.initial_activity_ttl_seconds,
-                        input_tokens,
-                        output_tokens,
-                        total_tokens,
-                        submission_id,
+                let commit_req = CommitDecompositionRequest {
+                    operation: "submit_refinement".into(),
+                    parent_node_id: node_id.to_string(),
+                    agent_id,
+                    member_key,
+                    lease_epoch,
+                    expected_version: optional_i32(args, "version")?,
+                    glue_proof: glue_proof.to_string(),
+                    glue_helpers: helpers.to_string(),
+                    parent_imports: imports,
+                    children,
+                    shared_child_ids,
+                    keep_child_id: None,
+                    keep_fallback: "rollback".into(),
+                    allowed_tiers: Vec::new(),
+                    max_active_leases_per_member: if session.auth.planner()
+                        && !session.is_instance()
+                    {
+                        None
+                    } else {
+                        self.config.max_active_leases_per_member
+                    },
+                    lease_ttl_seconds: self.config.default_lease_ttl_seconds,
+                    initial_activity_ttl_seconds: self.config.initial_activity_ttl_seconds,
+                    input_tokens,
+                    output_tokens,
+                    total_tokens,
+                    submission_id,
+                    request_digest: explicit_submission.then(|| request_digest.clone()),
+                    now,
+                };
+                match verifier
+                    .dispatch_mcp_decomposition(crate::verifier::McpDecompositionDispatchInput {
+                        commit_req,
+                        submitted_imports,
+                        authenticated_member: session.auth.member_id.clone(),
+                        instance_session: session.instance_session.clone(),
+                        primary_role: session.auth.primary_role.clone(),
+                        explicit_submission,
                         request_digest,
-                        now,
                     })
-                    .await
-                    .map_err(DataError::into_domain)?;
-                Ok(json!(outcome))
+                    .await?
+                {
+                    crate::verifier::McpDecompositionOutcome::Committed(outcome) => {
+                        Ok(json!(outcome))
+                    }
+                    crate::verifier::McpDecompositionOutcome::Rejected(payload) => Ok(payload),
+                }
             }
             "post_note" => {
                 let (task_id, node_id, content) = bounds::post_note_fields(args)?;

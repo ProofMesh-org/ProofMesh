@@ -1,6 +1,8 @@
 use super::*;
 use pm_domain::{
-    DeliveryVerificationCandidate, LeafVerificationContext, ReserveExternalJobOutcome,
+    ChildNodeSpec, CommitDecompositionOutcome, CommitDecompositionRequest, DecomposedChildOutcome,
+    DecompositionVerificationContext, DeliveryVerificationCandidate, LeafDependencyStatement,
+    LeafVerificationContext, ReserveExternalJobOutcome,
 };
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -8,8 +10,10 @@ use std::sync::Mutex;
 #[derive(Default)]
 struct MemState {
     leaf: Option<LeafVerificationContext>,
+    shared_children: Vec<LeafDependencyStatement>,
     jobs: HashMap<String, ExternalVerificationJobRecord>,
     committed_nodes: Vec<String>,
+    committed_decomps: Vec<CommitDecompositionRequest>,
     touched_jobs: Vec<String>,
     aborted_jobs: Vec<String>,
     deliveries: Vec<DeliveryVerificationCandidate>,
@@ -33,6 +37,31 @@ impl ExternalVerifierRepository for MemRepo {
             .leaf
             .clone()
             .filter(|c| c.node_id == node_id))
+    }
+
+    async fn load_decomposition_verification_context(
+        &self,
+        node_id: &str,
+        shared_child_ids: &[String],
+    ) -> Result<Option<DecompositionVerificationContext>, DataError> {
+        let state = self.0.lock().unwrap();
+        let Some(leaf) = state.leaf.clone().filter(|c| c.node_id == node_id) else {
+            return Ok(None);
+        };
+        let mut shared_children = Vec::new();
+        for sid in shared_child_ids {
+            let found = state
+                .shared_children
+                .iter()
+                .find(|s| &s.node_id == sid)
+                .cloned()
+                .ok_or_else(|| DataError::NotFound(format!("shared child {sid}")))?;
+            shared_children.push(found);
+        }
+        Ok(Some(DecompositionVerificationContext {
+            leaf,
+            shared_children,
+        }))
     }
 
     async fn find_external_job_by_key(
@@ -236,6 +265,101 @@ impl ExternalVerifierRepository for MemRepo {
         job.result_json = Some(result_json);
         job.updated_at = now;
         Ok(job.clone())
+    }
+
+    async fn commit_decomposition_and_complete_job(
+        &self,
+        commit_req: &CommitDecompositionRequest,
+        job_id: &str,
+        now: f64,
+    ) -> Result<ExternalVerificationJobRecord, DataError> {
+        let mut state = self.0.lock().unwrap();
+        if let Some(existing) = state.jobs.get(job_id) {
+            if !existing.pending {
+                return Ok(existing.clone());
+            }
+        }
+        state.committed_decomps.push(commit_req.clone());
+        let mut version = 1;
+        let mut epoch = commit_req.lease_epoch.unwrap_or(1);
+        let mut task_id = "task-1".to_string();
+        if let Some(leaf) = state
+            .leaf
+            .as_mut()
+            .filter(|l| l.node_id == commit_req.parent_node_id)
+        {
+            leaf.status = "DECOMPOSED".into();
+            version = leaf.node_version;
+            epoch = leaf.lease_epoch;
+            task_id = leaf.task_id.clone();
+        }
+        let outcome = CommitDecompositionOutcome {
+            node_id: commit_req.parent_node_id.clone(),
+            task_id,
+            version,
+            lease_epoch: epoch,
+            status: "DECOMPOSED".into(),
+            children: commit_req
+                .children
+                .iter()
+                .map(|c| DecomposedChildOutcome {
+                    node_id: c.node_id.clone(),
+                    hole_name: c.hole_name.clone(),
+                    leaf_check: "UNVERIFIED".into(),
+                })
+                .collect(),
+            shared_child_ids: commit_req.shared_child_ids.clone(),
+            kept_claim: None,
+            keep_status: None,
+            keep_reason: None,
+            replayed: false,
+        };
+        let result_json = json!({
+            "ok": true,
+            "verified": true,
+            "trusted": true,
+            "compiler_checked": true,
+            "decomposition": outcome,
+        })
+        .to_string();
+        let job = state
+            .jobs
+            .get_mut(job_id)
+            .ok_or_else(|| DataError::NotFound(job_id.into()))?;
+        job.status = "DONE".into();
+        job.pending = false;
+        job.result_json = Some(result_json);
+        job.updated_at = now;
+        Ok(job.clone())
+    }
+
+    async fn commit_mock_decomposition(
+        &self,
+        commit_req: &CommitDecompositionRequest,
+    ) -> Result<CommitDecompositionOutcome, DataError> {
+        let mut state = self.0.lock().unwrap();
+        state.committed_decomps.push(commit_req.clone());
+        Ok(CommitDecompositionOutcome {
+            node_id: commit_req.parent_node_id.clone(),
+            task_id: "task-mock".into(),
+            version: 1,
+            lease_epoch: commit_req.lease_epoch.unwrap_or(1),
+            status: "DECOMPOSED".into(),
+            children: commit_req
+                .children
+                .iter()
+                .map(|c| DecomposedChildOutcome {
+                    node_id: c.node_id.clone(),
+                    hole_name: c.hole_name.clone(),
+                    leaf_check: "UNVERIFIED".into(),
+                })
+                .collect(),
+            shared_child_ids: commit_req.shared_child_ids.clone(),
+            kept_claim: None,
+            keep_status: None,
+            keep_reason: None,
+            replayed: false,
+        })
     }
 
     async fn skip_superseded_delivery_verifications(&self) -> Result<u64, DataError> {
@@ -883,4 +1007,225 @@ async fn trusted_reservation_waits_for_ack_and_recovers_if_ack_was_lost() {
         .unwrap();
     assert!(!recovered.pending);
     assert_eq!(repo.0.lock().unwrap().committed_nodes.len(), 1);
+}
+
+fn sample_decomp_input(
+    operation: &str,
+    sub_id: Option<&str>,
+    digest: &str,
+) -> McpDecompositionDispatchInput {
+    McpDecompositionDispatchInput {
+        commit_req: CommitDecompositionRequest {
+            operation: operation.into(),
+            parent_node_id: "n-1".into(),
+            agent_id: "Ada:1".into(),
+            member_key: "Ada".into(),
+            lease_epoch: sub_id.map(|_| 2),
+            expected_version: None,
+            glue_proof:
+                "by\n  have h1 : 2 + 2 = 4 := by exact micro_0123456789abcdef_1\n  exact h1".into(),
+            glue_helpers: String::new(),
+            parent_imports: vec![],
+            children: vec![ChildNodeSpec {
+                node_id: "micro_0123456789abcdef_1".into(),
+                hole_name: Some("h1".into()),
+                statement: "2 + 2 = 4".into(),
+                imports: vec![],
+                depends_on: vec![],
+                difficulty: "chore".into(),
+                ..Default::default()
+            }],
+            shared_child_ids: vec![],
+            keep_child_id: None,
+            keep_fallback: "rollback".into(),
+            allowed_tiers: vec![],
+            max_active_leases_per_member: Some(4),
+            lease_ttl_seconds: 1800.0,
+            initial_activity_ttl_seconds: 600.0,
+            input_tokens: 0,
+            output_tokens: 0,
+            total_tokens: 0,
+            submission_id: sub_id.map(str::to_string),
+            request_digest: sub_id.map(|_| digest.to_string()),
+            now: 100.0,
+        },
+        submitted_imports: None,
+        authenticated_member: Some("Ada".into()),
+        instance_session: None,
+        primary_role: Some("prover".into()),
+        explicit_submission: sub_id.is_some(),
+        request_digest: digest.to_string(),
+    }
+}
+
+#[tokio::test]
+async fn decomposition_commits_on_trusted_pass_and_replays_after_decomposed() {
+    let repo = MemRepo::default();
+    repo.0.lock().unwrap().leaf = Some(sample_leaf());
+    let api = Arc::new(FakeApi {
+        trusted_enabled: true,
+        draft_enabled: true,
+        trusted_status: Mutex::new(Ok(TrustedJobStatus::Completed {
+            outcome: "passed".into(),
+            trusted: true,
+            failure_class: None,
+            verified: true,
+            receipt_json: json!({"outcome": "passed", "trusted": true}),
+        })),
+        draft_status: Mutex::new(DraftJobStatus::Pending),
+        trusted_enqueues: Mutex::new(vec![]),
+        draft_submits: Mutex::new(0),
+        fail_enqueue: false,
+        enqueue_gate: None,
+    });
+    let bridge = ExternalVerifierBridge::new(repo.clone(), api.clone())
+        .with_glue_inline_wait(Duration::ZERO);
+    let input = sample_decomp_input("submit_skeleton", Some("skel-1"), &"b".repeat(64));
+
+    let first = bridge
+        .dispatch_mcp_decomposition(input.clone())
+        .await
+        .unwrap();
+    let McpDecompositionOutcome::Committed(outcome) = first else {
+        panic!("expected committed decomposition, got {first:?}");
+    };
+    assert_eq!(outcome.status, "DECOMPOSED");
+    assert!(!outcome.replayed);
+    assert_eq!(outcome.children.len(), 1);
+    // Must NEVER route decomposition glue to volunteer draft verifier.
+    assert_eq!(*api.draft_submits.lock().unwrap(), 0);
+    assert_eq!(api.trusted_enqueues.lock().unwrap().len(), 1);
+    // Inherited Mathlib imports applied to both parent and child when omitted.
+    let committed = repo.0.lock().unwrap().committed_decomps[0].clone();
+    assert_eq!(committed.parent_imports, vec!["Mathlib".to_string()]);
+    assert_eq!(committed.children[0].imports, vec!["Mathlib".to_string()]);
+
+    // Replay after parent transitioned to DECOMPOSED returns replayed=true without re-enqueueing.
+    let replay = bridge.dispatch_mcp_decomposition(input).await.unwrap();
+    let McpDecompositionOutcome::Committed(replayed) = replay else {
+        panic!("expected replayed committed outcome, got {replay:?}");
+    };
+    assert!(replayed.replayed);
+    assert_eq!(api.trusted_enqueues.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn decomposition_rejects_broken_glue_with_diagnostics_without_committing() {
+    let repo = MemRepo::default();
+    repo.0.lock().unwrap().leaf = Some(sample_leaf());
+    let api = Arc::new(FakeApi {
+        trusted_enabled: true,
+        draft_enabled: false,
+        trusted_status: Mutex::new(Ok(TrustedJobStatus::Completed {
+            outcome: "failed".into(),
+            trusted: true,
+            failure_class: Some("lean_error".into()),
+            verified: false,
+            receipt_json: json!({
+                "outcome": "failed",
+                "trusted": true,
+                "detail": "Target.lean:5:2: error: type mismatch"
+            }),
+        })),
+        draft_status: Mutex::new(DraftJobStatus::Pending),
+        trusted_enqueues: Mutex::new(vec![]),
+        draft_submits: Mutex::new(0),
+        fail_enqueue: false,
+        enqueue_gate: None,
+    });
+    let bridge =
+        ExternalVerifierBridge::new(repo.clone(), api).with_glue_inline_wait(Duration::ZERO);
+    let input = sample_decomp_input("submit_skeleton", Some("skel-bad"), &"c".repeat(64));
+
+    let res = bridge.dispatch_mcp_decomposition(input).await.unwrap();
+    let McpDecompositionOutcome::Rejected(payload) = res else {
+        panic!("expected rejected glue outcome, got {res:?}");
+    };
+    assert_eq!(payload["ok"], false);
+    assert_eq!(payload["execution_class"], "PROOF_REJECTED");
+    assert!(payload["diagnostic"]
+        .as_str()
+        .unwrap()
+        .contains("type mismatch"));
+    assert_eq!(payload["errors"].as_array().unwrap().len(), 1);
+    // Node must remain LEASED and uncommitted.
+    assert!(repo.0.lock().unwrap().committed_decomps.is_empty());
+    assert_eq!(
+        repo.0.lock().unwrap().leaf.as_ref().unwrap().status,
+        "LEASED"
+    );
+}
+
+#[tokio::test]
+async fn decomposition_returns_pending_when_slow_then_settles_on_retry() {
+    let repo = MemRepo::default();
+    repo.0.lock().unwrap().leaf = Some(sample_leaf());
+    let api = Arc::new(FakeApi {
+        trusted_enabled: true,
+        draft_enabled: false,
+        trusted_status: Mutex::new(Ok(TrustedJobStatus::Pending {
+            state: "running".into(),
+        })),
+        draft_status: Mutex::new(DraftJobStatus::Pending),
+        trusted_enqueues: Mutex::new(vec![]),
+        draft_submits: Mutex::new(0),
+        fail_enqueue: false,
+        enqueue_gate: None,
+    });
+    let bridge = ExternalVerifierBridge::new(repo.clone(), api.clone())
+        .with_glue_inline_wait(Duration::ZERO);
+    let input = sample_decomp_input("submit_refinement", None, &"d".repeat(64));
+
+    // First call times out inline wait -> returns retryable pending error without committing.
+    let pending_err = bridge
+        .dispatch_mcp_decomposition(input.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(pending_err, DomainError::ServiceUnavailable(ref m) if m.contains("glue verification pending")),
+        "unexpected error: {pending_err:?}"
+    );
+    assert!(repo.0.lock().unwrap().committed_decomps.is_empty());
+
+    // Trusted verifier finishes and background sweep settles the job.
+    *api.trusted_status.lock().unwrap() = Ok(TrustedJobStatus::Completed {
+        outcome: "passed".into(),
+        trusted: true,
+        failure_class: None,
+        verified: true,
+        receipt_json: json!({"outcome": "passed", "trusted": true}),
+    });
+    assert_eq!(bridge.reconcile_pending_mcp_jobs(110.0).await, 1);
+    assert_eq!(repo.0.lock().unwrap().committed_decomps.len(), 1);
+
+    // Caller retries with the exact original implicit args -> receives committed outcome.
+    let settled = bridge.dispatch_mcp_decomposition(input).await.unwrap();
+    let McpDecompositionOutcome::Committed(outcome) = settled else {
+        panic!("expected committed outcome on retry, got {settled:?}");
+    };
+    assert!(outcome.replayed);
+    assert_eq!(api.trusted_enqueues.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn decomposition_fails_closed_when_only_draft_verifier_configured() {
+    let repo = MemRepo::default();
+    repo.0.lock().unwrap().leaf = Some(sample_leaf());
+    let api = Arc::new(FakeApi {
+        trusted_enabled: false,
+        draft_enabled: true,
+        trusted_status: Mutex::new(Ok(TrustedJobStatus::Exhausted)),
+        draft_status: Mutex::new(DraftJobStatus::Pending),
+        trusted_enqueues: Mutex::new(vec![]),
+        draft_submits: Mutex::new(0),
+        fail_enqueue: false,
+        enqueue_gate: None,
+    });
+    let bridge = ExternalVerifierBridge::new(repo.clone(), api.clone());
+    let input = sample_decomp_input("submit_skeleton", Some("skel-untrusted"), &"e".repeat(64));
+
+    let err = bridge.dispatch_mcp_decomposition(input).await.unwrap_err();
+    assert!(matches!(err, DomainError::ServiceUnavailable(_)));
+    assert_eq!(*api.draft_submits.lock().unwrap(), 0);
+    assert!(repo.0.lock().unwrap().committed_decomps.is_empty());
 }

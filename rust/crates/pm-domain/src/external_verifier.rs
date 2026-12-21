@@ -38,6 +38,15 @@ pub struct LeafVerificationContext {
     pub deps: Vec<LeafDependencyStatement>,
 }
 
+/// Read snapshot of a parent node, its owning task, its `depends_on`
+/// prerequisites, and any referenced `shared_child_ids` needed to assemble
+/// and verify a Lean 4 decomposition glue obligation.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DecompositionVerificationContext {
+    pub leaf: LeafVerificationContext,
+    pub shared_children: Vec<LeafDependencyStatement>,
+}
+
 /// Stored row in `external_verification_jobs` linking a public `vj_*` job to
 /// an external `pm-verifier-server` or `pm-draft-server` request.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

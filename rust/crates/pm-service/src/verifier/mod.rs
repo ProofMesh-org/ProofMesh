@@ -10,7 +10,11 @@ pub mod client;
 pub mod reconciler;
 
 use async_trait::async_trait;
-use pm_domain::{DomainError, PublicVerificationJobRecord};
+use pm_domain::{
+    CommitDecompositionOutcome, CommitDecompositionRequest, DomainError,
+    PublicVerificationJobRecord,
+};
+use serde_json::Value;
 
 pub use client::{
     DraftJobStatus, DraftVerifierConfig, ExternalVerifierApi, ExternalVerifierConfig,
@@ -46,6 +50,30 @@ pub struct McpProofDispatchInput {
     pub now: f64,
 }
 
+/// Normalized input handed from `McpService` (`submit_skeleton` /
+/// `submit_refinement`) into the external verifier runtime.
+#[derive(Debug, Clone)]
+pub struct McpDecompositionDispatchInput {
+    pub commit_req: CommitDecompositionRequest,
+    pub submitted_imports: Option<Vec<String>>,
+    pub authenticated_member: Option<String>,
+    pub instance_session: Option<String>,
+    pub primary_role: Option<String>,
+    pub explicit_submission: bool,
+    pub request_digest: String,
+}
+
+/// Outcome of dispatching and waiting on an MCP decomposition glue check.
+#[derive(Debug, Clone, PartialEq)]
+pub enum McpDecompositionOutcome {
+    /// Trusted glue verification passed and the decomposition committed.
+    Committed(Box<CommitDecompositionOutcome>),
+    /// Trusted glue verification rejected the Lean glue proof; payload has
+    /// `"ok": false` so MCP surfaces structured Lean diagnostics with
+    /// `isError: true` while preserving the caller's lease.
+    Rejected(Value),
+}
+
 /// Dyn-compatible runtime bridge injected into `McpConfig` when external
 /// `ProofMesh-Verifier` integration is configured.
 #[async_trait]
@@ -54,6 +82,11 @@ pub trait ExternalVerifierRuntime: Send + Sync {
         &self,
         input: McpProofDispatchInput,
     ) -> Result<PublicVerificationJobRecord, DomainError>;
+
+    async fn dispatch_mcp_decomposition(
+        &self,
+        input: McpDecompositionDispatchInput,
+    ) -> Result<McpDecompositionOutcome, DomainError>;
 
     async fn poll_mcp_job(
         &self,

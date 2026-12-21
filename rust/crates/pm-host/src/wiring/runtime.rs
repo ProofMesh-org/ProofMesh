@@ -69,20 +69,19 @@ async fn build_with_github(
                 .as_ref()
                 .and_then(|ext| ext.draft.as_ref())
             {
-                registry = registry.with_verifier_pool(pm_service::live::ExternalVerifierPoolConfig {
-                    url: draft.url.clone(),
-                    token: Some(draft.submit_token.clone()),
-                });
+                registry =
+                    registry.with_verifier_pool(pm_service::live::ExternalVerifierPoolConfig {
+                        url: draft.url.clone(),
+                        token: Some(draft.submit_token.clone()),
+                    });
             }
             if let Some(trusted) = config
                 .external_verifier
                 .as_ref()
                 .and_then(|ext| ext.trusted.as_ref())
             {
-                registry = registry.with_trusted_verifier_stats(
-                    trusted.url.clone(),
-                    trusted.submit_token.clone(),
-                );
+                registry = registry
+                    .with_trusted_verifier_stats(trusted.url.clone(), trusted.submit_token.clone());
             }
             let registry = Arc::new(registry);
             let read: Arc<dyn ReadService> = Arc::new(RegistryService::new(
@@ -191,6 +190,11 @@ async fn build_with_github(
             ));
             if let Some((ref bridge, _, _)) = verifier_bridge {
                 mcp_config = mcp_config.with_external_verifier(bridge.clone());
+                mcp_config.native_decomposition = config.background_tasks
+                    && config
+                        .external_verifier
+                        .as_ref()
+                        .is_some_and(|ext| ext.trusted.is_some());
             }
             mcp_config.model_tiers = registry.live.model_tier_catalog();
             let mcp_svc = Arc::new(McpService::new(repositories.clone(), mcp_config));

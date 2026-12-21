@@ -13,7 +13,10 @@
 //!   in helpers and normalizes `@[simp]` -> `@[local simp]` across all fragments.
 
 use crate::mcp::skeleton::{check_scoped_fragment, validate_module_names, visible_lean_source};
-use pm_domain::{DomainError, LeafVerificationContext};
+use pm_domain::{
+    ChildNodeSpec, DecompositionVerificationContext, DomainError, LeafDependencyStatement,
+    LeafVerificationContext,
+};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -561,6 +564,128 @@ pub fn assemble_leaf_obligation(
     })
 }
 
+fn is_valid_glue_child_binder(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !is_lean_reserved_binder(name)
+}
+
+/// Assembles a standalone Lean 4 decomposition glue verification file for an
+/// MCP `submit_skeleton` / `submit_refinement` (`decompose_node`) request.
+///
+/// Binds parent `depends_on` prerequisites, referenced `shared_child_ids`,
+/// and newly proposed `children` as `Prop` hypotheses before the parent
+/// theorem statement so the trusted external verifier checks that the glue
+/// proves the parent strictly from those hypotheses without `sorry`.
+pub fn assemble_glue_obligation(
+    ctx: &DecompositionVerificationContext,
+    children: &[ChildNodeSpec],
+    glue_proof: &str,
+    glue_helpers: &str,
+    submitted_imports: Option<&[String]>,
+) -> Result<AssembledLeanLeaf, DomainError> {
+    if children.is_empty() && ctx.shared_children.is_empty() {
+        return Err(DomainError::BadRequest(
+            "decomposition requires at least one child or shared child".into(),
+        ));
+    }
+
+    // Build authoritative server-side allowlist strictly from DB state
+    // (never expanding it from caller-submitted `submitted_imports` or
+    // `children[*].imports`).
+    let mut raw_allowed = Vec::new();
+    raw_allowed.extend(ctx.leaf.allowed_imports.iter().cloned());
+    raw_allowed.extend(ctx.leaf.task_imports.iter().cloned());
+    raw_allowed.extend(ctx.leaf.node_imports.iter().cloned());
+    for dep in &ctx.leaf.deps {
+        raw_allowed.extend(dep.imports.iter().cloned());
+    }
+    for shared in &ctx.shared_children {
+        raw_allowed.extend(shared.imports.iter().cloned());
+    }
+    let mut allowed_imports: BTreeSet<String> =
+        validate_module_names(&raw_allowed)?.into_iter().collect();
+    if allowed_imports.is_empty() {
+        allowed_imports.insert("Mathlib".into());
+    }
+
+    // Inherit parent/task imports, then union explicit caller imports and
+    // child/shared/dependency imports, validating everything against the
+    // server-side allowlist.
+    let mut raw_effective: Vec<String> = if !ctx.leaf.node_imports.is_empty() {
+        ctx.leaf.node_imports.clone()
+    } else {
+        ctx.leaf.task_imports.clone()
+    };
+    if let Some(extra) = submitted_imports {
+        raw_effective.extend(extra.iter().cloned());
+    }
+    for dep in &ctx.leaf.deps {
+        raw_effective.extend(dep.imports.iter().cloned());
+    }
+    for shared in &ctx.shared_children {
+        raw_effective.extend(shared.imports.iter().cloned());
+    }
+
+    let mut glue_deps: Vec<LeafDependencyStatement> =
+        Vec::with_capacity(ctx.leaf.deps.len() + ctx.shared_children.len() + children.len());
+    let mut seen_existing = BTreeSet::new();
+    for dep in &ctx.leaf.deps {
+        if seen_existing.insert(dep.node_id.clone()) {
+            glue_deps.push(dep.clone());
+        }
+    }
+    // A node may legally be both a parent prerequisite and a shared child; bind
+    // it once in first-seen order without duplicating the Lean binder.
+    for shared in &ctx.shared_children {
+        if seen_existing.insert(shared.node_id.clone()) {
+            glue_deps.push(shared.clone());
+        }
+    }
+
+    let mut seen_children = BTreeSet::new();
+    for child in children {
+        if !is_valid_glue_child_binder(&child.node_id) {
+            return Err(DomainError::BadRequest(format!(
+                "child node_id {:?} must be a non-reserved Lean identifier (ASCII letters, digits, underscore)",
+                child.node_id
+            )));
+        }
+        if child.node_id == ctx.leaf.node_id
+            || seen_existing.contains(&child.node_id)
+            || !seen_children.insert(child.node_id.clone())
+        {
+            return Err(DomainError::Conflict("duplicate or shadowed child".into()));
+        }
+        check_scoped_fragment(&child.statement, "child statement", false)?;
+        let child_imports: BTreeSet<String> =
+            validate_module_names(&child.imports)?.into_iter().collect();
+        validate_imports_against_allowlist(&child_imports, &allowed_imports)?;
+        raw_effective.extend(child_imports);
+        glue_deps.push(LeafDependencyStatement {
+            node_id: child.node_id.clone(),
+            statement: child.statement.clone(),
+            // Keep child imports empty here so `assemble_leaf_obligation`
+            // derives `allowed_imports` strictly from DB state.
+            imports: Vec::new(),
+        });
+    }
+
+    let effective_imports: BTreeSet<String> =
+        validate_module_names(&raw_effective)?.into_iter().collect();
+    validate_imports_against_allowlist(&effective_imports, &allowed_imports)?;
+    let effective_list: Vec<String> = effective_imports.iter().cloned().collect();
+
+    let mut glue_ctx = ctx.leaf.clone();
+    glue_ctx.deps = glue_deps;
+    assemble_leaf_obligation(&glue_ctx, glue_proof, glue_helpers, Some(&effective_list))
+}
+
 fn spec_string_array(spec: &Value, key: &str) -> Vec<String> {
     spec.get(key)
         .and_then(Value::as_array)
@@ -869,5 +994,84 @@ mod tests {
             "Mathlib".into(),
             "ResearchSupport.Defs".into()
         ])));
+    }
+
+    #[test]
+    fn assembles_glue_obligation_with_deps_shared_children_and_holes() {
+        let ctx = DecompositionVerificationContext {
+            leaf: LeafVerificationContext {
+                node_id: "root_node".into(),
+                task_id: "task-1".into(),
+                statement: "theorem target (n : Nat) : n + 0 = n".into(),
+                node_imports: vec!["Mathlib".into()],
+                task_imports: vec!["Mathlib".into()],
+                allowed_imports: vec!["Mathlib".into()],
+                backend: "lean".into(),
+                deps: vec![LeafDependencyStatement {
+                    node_id: "dep_a".into(),
+                    statement: "True".into(),
+                    imports: vec![],
+                }],
+                ..Default::default()
+            },
+            shared_children: vec![
+                // Duplicate of parent dep_a must be bound only once.
+                LeafDependencyStatement {
+                    node_id: "dep_a".into(),
+                    statement: "True".into(),
+                    imports: vec![],
+                },
+                LeafDependencyStatement {
+                    node_id: "shared_b".into(),
+                    statement: "∀ n : Nat, n + 0 = n".into(),
+                    imports: vec![],
+                },
+            ],
+        };
+        let children = vec![ChildNodeSpec {
+            node_id: "micro_1234567890abcdef_1".into(),
+            statement: "∀ n : Nat, n = n".into(),
+            imports: vec![],
+            ..Default::default()
+        }];
+        let assembled = assemble_glue_obligation(
+            &ctx,
+            &children,
+            "by\n  have _ := micro_1234567890abcdef_1\n  exact shared_b",
+            "",
+            None,
+        )
+        .unwrap();
+        assert!(assembled.source.starts_with("import Mathlib\n"));
+        assert!(assembled.effective_imports.contains("Mathlib"));
+        assert_eq!(
+            assembled.signature,
+            "theorem goal (dep_a : (True)) (shared_b : (∀ n : Nat, n + 0 = n)) (micro_1234567890abcdef_1 : (∀ n : Nat, n = n)) : (∀ (n : Nat), (n + 0 = n))"
+        );
+
+        // Reject invalid Lean identifier in child_specs.
+        let bad_id = vec![ChildNodeSpec {
+            node_id: "bad-child".into(),
+            statement: "True".into(),
+            ..Default::default()
+        }];
+        assert!(assemble_glue_obligation(&ctx, &bad_id, "by trivial", "", None).is_err());
+
+        // Reject shadowed child colliding with existing dep.
+        let shadowed = vec![ChildNodeSpec {
+            node_id: "dep_a".into(),
+            statement: "True".into(),
+            ..Default::default()
+        }];
+        assert!(assemble_glue_obligation(&ctx, &shadowed, "by trivial", "", None).is_err());
+
+        // Reject unapproved child import (never expands allowlist).
+        let evil_child = vec![ChildNodeSpec {
+            node_id: "child_ok".into(),
+            statement: "True".into(),
+            imports: vec!["Secret.Backdoor".into()],
+            ..Default::default()
+        }];
+        assert!(assemble_glue_obligation(&ctx, &evil_child, "by trivial", "", None).is_err());
     }
 }

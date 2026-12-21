@@ -27,6 +27,7 @@ mod member_quota;
 mod overview;
 mod verification;
 
+pub(super) use decomposition::execute_commit_decomposition_in_tx;
 pub(super) use verification::execute_commit_verified_proof_in_tx;
 
 use super::*;
