@@ -113,6 +113,7 @@ fn prover_auth() -> AuthContext {
         trusted_verifier: false,
         instance_enabled: None,
         agent_id: None,
+        via_pat: false,
     }
 }
 

@@ -287,4 +287,20 @@ pub(super) async fn exercise(host: &Host, dsn: &str, schema: &str, manifest: &Va
             host.call("Admin", method, path, body, admin_status).await;
         }
     }
+
+    // Planner-only project writes must return 403 before JSON schema validation
+    // even when a non-planner supplies an incomplete payload.
+    let empty = json!({});
+    for (method, path) in [
+        (Method::POST, ""),
+        (Method::PUT, bench_path),
+        (Method::POST, "/public-lab/work"),
+        (Method::POST, "/public-lab/knowledge"),
+        (Method::POST, review_path.as_str()),
+    ] {
+        assert_eq!(
+            host.call("Ada", method, path, &empty, 403).await["error"],
+            "planner role required"
+        );
+    }
 }

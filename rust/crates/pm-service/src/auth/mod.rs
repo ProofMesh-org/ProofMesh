@@ -37,6 +37,7 @@ pub struct AuthContext {
     pub trusted_verifier: bool,
     pub instance_enabled: Option<bool>,
     pub agent_id: Option<String>,
+    pub via_pat: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -504,6 +505,7 @@ impl<R: AuthRepository> AuthService<R> {
         {
             let mut ctx = identity(Some(m.member_id), &m.roles)?;
             ctx.trusted_verifier |= ctx.roles.contains("admin");
+            ctx.via_pat = secret.starts_with(pm_domain::PAT_PREFIX);
             return Ok(ctx);
         }
         Err(unauthorized())

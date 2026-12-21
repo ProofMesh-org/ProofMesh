@@ -88,12 +88,28 @@ async fn migrated_pool(fixture_config: PgPoolConfig) -> PgPoolHandle {
     pool
 }
 
-async fn expect(r: RequestBuilder, status: u16) -> Value {
+async fn expect_inner(r: RequestBuilder, status: u16, require_no_store: bool) -> Value {
     let r = r.send().await.unwrap();
     let actual = r.status();
+    let cache = r
+        .headers()
+        .get("cache-control")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
     let text = r.text().await.unwrap();
     assert_eq!(actual, status, "{text}");
+    if require_no_store {
+        assert_eq!(cache.as_deref(), Some("no-store"));
+    }
     serde_json::from_str(&text).unwrap()
+}
+
+async fn expect(r: RequestBuilder, status: u16) -> Value {
+    expect_inner(r, status, false).await
+}
+
+async fn expect_no_store(r: RequestBuilder, status: u16) -> Value {
+    expect_inner(r, status, true).await
 }
 
 fn extract_cookie(headers: &reqwest::header::HeaderMap, name: &str) -> String {
@@ -306,7 +322,7 @@ async fn check(mut config: HostConfig, fixture: PgPoolConfig) {
     )
     .await;
 
-    let created = expect(
+    let created = expect_no_store(
         mint(json!({"label": "cli", "roles": ["member"], "expires_hours": 24.0}))
             .header("origin", origin),
         201,
@@ -320,7 +336,16 @@ async fn check(mut config: HostConfig, fixture: PgPoolConfig) {
     assert_eq!(created["roles"], json!(["prover"]));
     assert_eq!(created["active"], true);
 
-    let listed = expect(
+    // A PAT cannot mint another PAT (prevents leaked-token persistence amplification).
+    expect(
+        post("/api/me/tokens", json!({"label": "sub-pat"}))
+            .bearer_auth(&pat_secret)
+            .header("origin", origin),
+        403,
+    )
+    .await;
+
+    let listed = expect_no_store(
         c.get(endpoint("/api/me/tokens")).header("cookie", &cookie),
         200,
     )
@@ -381,7 +406,7 @@ async fn check(mut config: HostConfig, fixture: PgPoolConfig) {
     .await;
 
     // 6. Revoking PAT immediately invalidates MCP, agents, and attached prover sessions.
-    let revoked = expect(
+    let revoked = expect_no_store(
         post(&format!("/api/me/tokens/{pat_id}/revoke"), json!({}))
             .header("cookie", &cookie)
             .header("origin", origin),

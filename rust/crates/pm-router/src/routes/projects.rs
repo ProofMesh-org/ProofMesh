@@ -56,6 +56,8 @@ struct Caller {
     traffic: Arc<Traffic>,
 }
 
+struct PlannerCaller(Caller);
+
 struct Reader(Caller);
 
 fn public_error(error: DomainError) -> ApiError {
@@ -74,11 +76,14 @@ fn public_error(error: DomainError) -> ApiError {
 impl FromRequestParts<AppState> for Caller {
     type Rejection = ApiError;
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
-        let caller = Caller::authenticated(parts, state, ReadRoute::Tasks).await?;
-        if parts.uri.query().is_some() {
-            return Err(ApiError::bad_request("unexpected_query"));
-        }
-        Ok(caller)
+        Caller::from_write_parts(parts, state, false).await
+    }
+}
+
+impl FromRequestParts<AppState> for PlannerCaller {
+    type Rejection = ApiError;
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+        Caller::from_write_parts(parts, state, true).await.map(Self)
     }
 }
 
@@ -94,6 +99,24 @@ impl FromRequestParts<AppState> for Reader {
 }
 
 impl Caller {
+    async fn from_write_parts(
+        parts: &mut Parts,
+        state: &AppState,
+        require_planner: bool,
+    ) -> Result<Self, ApiError> {
+        let caller = Caller::authenticated(parts, state, ReadRoute::Tasks).await?;
+        if caller.auth.member_id.as_deref().is_none_or(str::is_empty) {
+            return Err(ApiError::forbidden("named_member_required"));
+        }
+        if require_planner {
+            caller.auth.to_planner_actor().map_err(public_error)?;
+        }
+        if parts.uri.query().is_some() {
+            return Err(ApiError::bad_request("unexpected_query"));
+        }
+        Ok(caller)
+    }
+
     async fn authenticated(
         parts: &Parts,
         state: &AppState,
@@ -283,7 +306,10 @@ struct CreateProject {
     visibility: ProjectVisibility,
 }
 
-async fn create_project(c: Caller, Input(input): Input<CreateProject>) -> Reply {
+async fn create_project(
+    PlannerCaller(c): PlannerCaller,
+    Input(input): Input<CreateProject>,
+) -> Reply {
     c.run(
         &input.project_id,
         ProjectAction::Create {
@@ -298,13 +324,17 @@ async fn project(Reader(c): Reader, Path(p): Path<String>) -> Reply {
     c.run(&p, ProjectAction::Inspect).await
 }
 async fn bind(
-    c: Caller,
+    PlannerCaller(c): PlannerCaller,
     Path((p, b)): Path<(String, String)>,
     Input(input): Input<Binding>,
 ) -> Reply {
     c.run(&p, ProjectAction::Bind(b, input)).await
 }
-async fn create_work(c: Caller, Path(p): Path<String>, Input(input): Input<NewWork>) -> Reply {
+async fn create_work(
+    PlannerCaller(c): PlannerCaller,
+    Path(p): Path<String>,
+    Input(input): Input<NewWork>,
+) -> Reply {
     c.run(&p, ProjectAction::CreateWork(input)).await
 }
 async fn work(Reader(c): Reader, Path((p, w)): Path<(String, String)>) -> Reply {
@@ -328,7 +358,7 @@ async fn delivery(Reader(c): Reader, Path((p, d)): Path<(String, String)>) -> Re
     c.run(&p, ProjectAction::Delivery(d)).await
 }
 async fn review(
-    c: Caller,
+    PlannerCaller(c): PlannerCaller,
     Path((p, d)): Path<(String, String)>,
     Input(input): Input<Review>,
 ) -> Reply {
@@ -340,7 +370,7 @@ async fn knowledge_entry(Reader(c): Reader, Path((p, entry)): Path<(String, Stri
 }
 
 async fn record_knowledge(
-    c: Caller,
+    PlannerCaller(c): PlannerCaller,
     Path(p): Path<String>,
     Input(input): Input<NewKnowledgeEntry>,
 ) -> Reply {

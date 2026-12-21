@@ -145,6 +145,15 @@ fn ok_json<T: serde::Serialize>(value: &T) -> Response {
     status_json(StatusCode::OK, value)
 }
 
+fn no_store_json<T: serde::Serialize>(status: StatusCode, value: &T) -> Response {
+    match serde_json::to_value(value) {
+        Ok(v) => (status, [(header::CACHE_CONTROL, "no-store")], axum::Json(v)).into_response(),
+        Err(e) => ApiError::internal("serialize_payload")
+            .with_message(e.to_string())
+            .into_response(),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Per-IP rate limiter & Personal Access Tokens (/api/me/tokens*)
 // ---------------------------------------------------------------------------
@@ -202,7 +211,7 @@ pub async fn me_tokens(State(state): State<AppState>, request: Request) -> Respo
                 Err(err) => return err.into_response(),
             };
             match state.account_service().list_own_pats(&auth, now).await {
-                Ok(items) => ok_json(&items),
+                Ok(items) => no_store_json(StatusCode::OK, &items),
                 Err(err) => ApiError::from(err).into_response(),
             }
         }
@@ -214,6 +223,10 @@ pub async fn me_tokens(State(state): State<AppState>, request: Request) -> Respo
                 Ok(a) => a,
                 Err(err) => return err.into_response(),
             };
+            if auth.via_pat {
+                return ApiError::forbidden("personal access token cannot mint another token")
+                    .into_response();
+            }
             let body: CreatePatPayload = match read_json_body(request, ACCOUNT_JSON_LIMIT).await {
                 Ok(v) => v,
                 Err(err) => return err.into_response(),
@@ -224,7 +237,7 @@ pub async fn me_tokens(State(state): State<AppState>, request: Request) -> Respo
                 expires_hours: body.expires_hours,
             };
             match state.account_service().create_pat(&auth, input, now).await {
-                Ok(created) => status_json(StatusCode::CREATED, &created),
+                Ok(created) => no_store_json(StatusCode::CREATED, &created),
                 Err(err) => ApiError::from(err).into_response(),
             }
         }
@@ -256,7 +269,7 @@ pub async fn me_token_revoke(
         .revoke_own_pat(&auth, &token_id, now)
         .await
     {
-        Ok(token) => ok_json(&token),
+        Ok(token) => no_store_json(StatusCode::OK, &token),
         Err(err) => ApiError::from(err).into_response(),
     }
 }
