@@ -112,6 +112,25 @@ async fn authorize_member(
     Ok(auth)
 }
 
+async fn authorize_token_owner(
+    state: &AppState,
+    headers: &HeaderMap,
+    now: f64,
+) -> Result<AuthContext, ApiError> {
+    let creds = credentials(headers);
+    let auth = state
+        .service()
+        .authorize(creds, ReadRoute::Health, now)
+        .await
+        .map_err(ApiError::from)?;
+    if auth.member_id.is_none() {
+        return Err(ApiError::forbidden(
+            "a named Prover member token is required",
+        ));
+    }
+    Ok(auth)
+}
+
 pub(super) async fn authorize_admin(
     state: &AppState,
     headers: &HeaderMap,
@@ -257,7 +276,7 @@ pub async fn me_token_revoke(
         return err.into_response();
     }
     let now = now_seconds();
-    let auth = match authorize_member(&state, request.headers(), now).await {
+    let auth = match authorize_token_owner(&state, request.headers(), now).await {
         Ok(a) => a,
         Err(err) => return err.into_response(),
     };

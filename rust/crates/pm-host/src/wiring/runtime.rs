@@ -170,7 +170,8 @@ async fn build_with_github(
                             secret,
                             origin,
                         )?
-                        .with_reserved_members(reserved_members);
+                        .with_reserved_members(reserved_members)
+                        .with_open_registration(config.open_registration);
                         web = Some(Arc::new(service));
                     }
                 }

@@ -523,6 +523,41 @@ async fn role_access_matrix_across_anonymous_member_planner_and_admin() {
             .0,
         StatusCode::SERVICE_UNAVAILABLE
     );
+    // POST /api/me/tokens/{token_id}/revoke additionally permits named verifier-only
+    // PATs to revoke themselves during reinstall / --reauthorize.
+    assert_eq!(
+        call(
+            app.clone(),
+            post_json("/api/me/tokens/pat_1/revoke", None, json!({}))
+        )
+        .await
+        .0,
+        StatusCode::UNAUTHORIZED
+    );
+    for forbidden in ["prover-instance", "planner"] {
+        assert_eq!(
+            call(
+                app.clone(),
+                post_json("/api/me/tokens/pat_1/revoke", Some(forbidden), json!({}))
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN,
+            "POST /api/me/tokens/{{id}}/revoke must forbid {forbidden}"
+        );
+    }
+    for allowed in ["member", "verifier"] {
+        assert_eq!(
+            call(
+                app.clone(),
+                post_json("/api/me/tokens/pat_1/revoke", Some(allowed), json!({}))
+            )
+            .await
+            .0,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "POST /api/me/tokens/{{id}}/revoke must admit {allowed}"
+        );
+    }
 }
 
 #[tokio::test]

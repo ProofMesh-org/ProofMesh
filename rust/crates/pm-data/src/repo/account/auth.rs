@@ -218,12 +218,14 @@ pub(super) async fn consume_github_flow(
         .transpose()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn create_github_session(
     repo: &PgRepositories,
     session_hash: &str,
     github_id: i64,
     login: &str,
     reserved_members: &[String],
+    open_registration: bool,
     now: f64,
     expires_at: f64,
 ) -> Result<(), DataError> {
@@ -242,7 +244,15 @@ pub(super) async fn create_github_session(
     .bind(expires_at)
     .execute(&mut *tx)
     .await?;
-    provision_github_member(&mut tx, github_id, login, reserved_members, now).await?;
+    provision_github_member(
+        &mut tx,
+        github_id,
+        login,
+        reserved_members,
+        open_registration,
+        now,
+    )
+    .await?;
     tx.commit().await?;
     Ok(())
 }
@@ -252,10 +262,12 @@ pub(super) async fn provision_github_member(
     github_id: i64,
     login: &str,
     reserved_members: &[String],
+    open_registration: bool,
     now: f64,
 ) -> Result<(), DataError> {
-    // Atomically provision a minimal member row on first GitHub login under lock.
-    // Never overwrite custom roles or re-enable admin-removed (`roles = '[]'`) rows.
+    // Atomically provision a minimal member row on first GitHub login under lock
+    // when open registration is enabled. Existing rows always refresh their login
+    // handle without overwriting custom roles or re-enabling admin-removed rows.
     lock_github_uid(conn, github_id).await?;
     let existing: Option<String> =
         sqlx::query_scalar("SELECT member_id FROM github_members WHERE github_id = $1 FOR UPDATE")
@@ -268,7 +280,7 @@ pub(super) async fn provision_github_member(
             .bind(github_id)
             .execute(&mut *conn)
             .await?;
-    } else {
+    } else if open_registration {
         let primary = validate_member_id(login)
             .ok()
             .filter(|id| !contains_proofmesh_secret(id));

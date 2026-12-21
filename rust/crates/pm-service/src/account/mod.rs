@@ -713,6 +713,18 @@ impl<R: AccountAdminRepository> GitHubAccountService<R> {
         reserved_members: &[String],
         now: f64,
     ) -> Result<String, DomainError> {
+        self.create_web_session_with_registration(github_id, login, reserved_members, true, now)
+            .await
+    }
+
+    pub async fn create_web_session_with_registration(
+        &self,
+        github_id: i64,
+        login: &str,
+        reserved_members: &[String],
+        open_registration: bool,
+        now: f64,
+    ) -> Result<String, DomainError> {
         if github_id <= 0 || login.is_empty() {
             return Err(DomainError::BadRequest("invalid GitHub profile".into()));
         }
@@ -726,6 +738,7 @@ impl<R: AccountAdminRepository> GitHubAccountService<R> {
                 github_id,
                 login,
                 reserved_members,
+                open_registration,
                 now,
                 now + GITHUB_SESSION_TTL_SECS,
             )

@@ -203,10 +203,26 @@ impl<R: AccountAdminRepository> GitHubWebService<R> {
         now: f64,
     ) -> Result<Value, DomainError> {
         let repo = &self.account.repo;
-        let (member, grants) = repo
-            .provision_device_member(profile.id, &profile.login, &self.reserved_members, now)
+        let Some((member, grants)) = repo
+            .provision_device_member(
+                profile.id,
+                &profile.login,
+                &self.reserved_members,
+                self.open_registration,
+                now,
+            )
             .await
-            .map_err(DataError::into_domain)?;
+            .map_err(DataError::into_domain)?
+        else {
+            return Err(DomainError::Forbidden(
+                if self.open_registration {
+                    "GitHub account is not bound"
+                } else {
+                    "open registration is disabled"
+                }
+                .into(),
+            ));
+        };
         let allowed = grants.iter().cloned().collect();
         let mut issued = serde_json::Map::new();
         let mut batch = Vec::new();

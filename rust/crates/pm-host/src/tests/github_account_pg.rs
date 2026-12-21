@@ -149,6 +149,7 @@ async fn check(mut config: HostConfig, fixture: PgPoolConfig) {
     use pm_router::RouteGroup::*;
     let pool = migrated_pool(fixture).await;
     config.github_login = true;
+    config.open_registration = true;
     config
         .routes
         .extend([Runtime, Projects, Mcp, ProverAgents, AdminControl]);
@@ -515,6 +516,24 @@ async fn check(mut config: HostConfig, fixture: PgPoolConfig) {
             json!({"jsonrpc":"2.0","id":6,"method":"tools/list","params":{}}),
         )
         .bearer_auth(token),
+        401,
+    )
+    .await;
+    // Draft-verifier-only PAT must be able to self-revoke (reinstall / --reauthorize).
+    let verifier_token = result["issued"]["draft_verifier"]["token"]
+        .as_str()
+        .unwrap();
+    let verifier_id = result["issued"]["draft_verifier"]["token_id"]
+        .as_str()
+        .unwrap();
+    expect(
+        post(&format!("/api/me/tokens/{verifier_id}/revoke"), json!({}))
+            .bearer_auth(verifier_token),
+        200,
+    )
+    .await;
+    expect(
+        c.get(endpoint("/api/health")).bearer_auth(verifier_token),
         401,
     )
     .await;

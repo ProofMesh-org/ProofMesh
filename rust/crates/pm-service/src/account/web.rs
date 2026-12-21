@@ -207,6 +207,7 @@ pub struct GitHubWebService<R> {
     secret: String,
     origin: String,
     reserved_members: Vec<String>,
+    open_registration: bool,
 }
 
 impl<R: AccountAdminRepository> GitHubWebService<R> {
@@ -237,11 +238,17 @@ impl<R: AccountAdminRepository> GitHubWebService<R> {
             secret: secret.into(),
             origin: canonical,
             reserved_members: Vec::new(),
+            open_registration: true,
         })
     }
 
     pub fn with_reserved_members(mut self, reserved_members: Vec<String>) -> Self {
         self.reserved_members = reserved_members;
+        self
+    }
+
+    pub fn with_open_registration(mut self, open_registration: bool) -> Self {
+        self.open_registration = open_registration;
         self
     }
 
@@ -293,7 +300,13 @@ impl<R: AccountAdminRepository + AuthRepository> WebFlow for GitHubWebService<R>
             .ok_or_else(|| DomainError::ServiceUnavailable("GitHub login unavailable".into()))?;
         let token = self
             .account
-            .create_web_session(profile.id, &profile.login, &self.reserved_members, now)
+            .create_web_session_with_registration(
+                profile.id,
+                &profile.login,
+                &self.reserved_members,
+                self.open_registration,
+                now,
+            )
             .await?;
         Ok((token, next))
     }
