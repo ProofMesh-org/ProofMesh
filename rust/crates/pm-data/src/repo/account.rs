@@ -87,8 +87,9 @@ pub trait AccountAdminRepository: Send + Sync {
         github_id: i64,
         login: &str,
         reserved: &[String],
+        open_registration: bool,
         now: f64,
-    ) -> Result<(String, Vec<String>), DataError>;
+    ) -> Result<Option<(String, Vec<String>)>, DataError>;
     async fn create_device_tokens(
         &self,
         github_id: i64,
@@ -153,12 +154,14 @@ pub trait AccountAdminRepository: Send + Sync {
         state_hash: &str,
         now: f64,
     ) -> Result<Option<String>, DataError>;
+    #[allow(clippy::too_many_arguments)]
     async fn create_github_session(
         &self,
         session_hash: &str,
         github_id: i64,
         login: &str,
         reserved_members: &[String],
+        open_registration: bool,
         now: f64,
         expires_at: f64,
     ) -> Result<(), DataError>;
@@ -568,19 +571,24 @@ impl AccountAdminRepository for PgRepositories {
         github_id: i64,
         login: &str,
         reserved: &[String],
+        open_registration: bool,
         now: f64,
-    ) -> Result<(String, Vec<String>), DataError> {
+    ) -> Result<Option<(String, Vec<String>)>, DataError> {
         let mut tx = self.pool.begin_read_write().await?;
-        auth::provision_github_member(&mut tx, github_id, login, reserved, now).await?;
-        let (member, raw): (String, String) =
+        auth::provision_github_member(&mut tx, github_id, login, reserved, open_registration, now)
+            .await?;
+        let Some((member, raw)): Option<(String, String)> =
             sqlx::query_as("SELECT member_id, roles FROM github_members WHERE github_id=$1")
                 .bind(github_id)
                 .fetch_optional(&mut *tx)
                 .await?
-                .ok_or(DataError::InvalidGitHubSession)?;
+        else {
+            tx.commit().await?;
+            return Ok(None);
+        };
         let grants = serde_json::from_str(&raw).map_err(|e| DataError::Decode(e.to_string()))?;
         tx.commit().await?;
-        Ok((member, grants))
+        Ok(Some((member, grants)))
     }
     async fn create_device_tokens(
         &self,
@@ -697,12 +705,14 @@ impl AccountAdminRepository for PgRepositories {
         auth::consume_github_flow(self, state_hash, now).await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn create_github_session(
         &self,
         session_hash: &str,
         github_id: i64,
         login: &str,
         reserved_members: &[String],
+        open_registration: bool,
         now: f64,
         expires_at: f64,
     ) -> Result<(), DataError> {
@@ -712,6 +722,7 @@ impl AccountAdminRepository for PgRepositories {
             github_id,
             login,
             reserved_members,
+            open_registration,
             now,
             expires_at,
         )

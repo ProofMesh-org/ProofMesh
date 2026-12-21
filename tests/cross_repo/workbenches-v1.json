@@ -77,7 +77,7 @@
   },
   "verifier": {
     "repo": "ProofMesh-org/ProofMesh-Verifier",
-    "commit": "d046548fd3b57b528589317c1ea13fde9c9cc308",
+    "commit": "bb744c80e3b99e9331f893735b4cef6ce8603593",
     "example_725": "examples/parity-725.json",
     "example_lean4": "examples/lean4-proof.json"
   }
