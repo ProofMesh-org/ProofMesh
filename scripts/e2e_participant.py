@@ -334,9 +334,26 @@ def exercise_independent_verifier(verifier_server, image, stack):
         assert hmac.compare_digest(mac.hex(), signed["mac"])
         receipt = json.loads(signed["payload"])
         assert all(receipt[k] == v for k, v in job.items())
-        assert receipt["trusted"] is True
-        assert receipt["outcome"] == expected_outcome, receipt
-        assert receipt.get("failure_class") == expected_failure, receipt
+        if (
+            receipt.get("trusted") is not True
+            or receipt.get("outcome") != expected_outcome
+            or receipt.get("failure_class") != expected_failure
+        ):
+            subprocess.run(dc + ["logs", "--no-color", "verifier"], env=compose_env)
+            raise AssertionError(
+                "participant receipt mismatch: "
+                + json.dumps(
+                    {
+                        "trusted": receipt.get("trusted"),
+                        "outcome": receipt.get("outcome"),
+                        "failure_class": receipt.get("failure_class"),
+                        "compiler_checked": receipt.get("compiler_checked"),
+                        "execution_class": receipt.get("execution_class"),
+                        "diagnostic": receipt.get("diagnostic"),
+                    },
+                    sort_keys=True,
+                )
+            )
         print(f"Independent Verifier receipt {rid}: {receipt['outcome']}", flush=True)
         last_rid = rid
         last_result = result
