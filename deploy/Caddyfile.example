@@ -47,10 +47,7 @@
         handle /auth/github/account {
             reverse_proxy {$PROOFMESH_ENGINE_UPSTREAM:127.0.0.1:8788}
         }
-        # Host redirects root installers to the Web release. Keep the legacy archive separate.
-        handle /client/v3/* {
-            reverse_proxy {$PROOFMESH_WEB_UPSTREAM:127.0.0.1:3000}
-        }
+        # Root installers redirect to /client/v3/*, served by the Web fallback below.
         @client path /install.sh /install.ps1 /client.pyz /client.pyz.sha256 /client-bundle.json
         handle @client {
             reverse_proxy {$PROOFMESH_ENGINE_UPSTREAM:127.0.0.1:8788}
