@@ -2,6 +2,7 @@ use super::{build_host_router_with_github, create_test_schema, lookup, spawn, Ho
 use async_trait::async_trait;
 use pm_data::{PgPoolConfig, PgPoolHandle};
 use pm_service::account::base64url_no_pad;
+use pm_service::account::web::device::{DeviceGrant, Exchange};
 use pm_service::account::web::{GitHubApiError, GitHubProfile, GitHubWebApi};
 use pm_service::auth::sha256_bearer;
 use reqwest::{Client, RequestBuilder, Url};
@@ -15,6 +16,22 @@ struct TestGitHubApi {
 
 #[async_trait]
 impl GitHubWebApi for TestGitHubApi {
+    async fn device_code(&self) -> Result<DeviceGrant, GitHubApiError> {
+        Ok(DeviceGrant {
+            device_code: "private-upstream".into(),
+            user_code: "ABCD-1234".into(),
+            expires_in: 600,
+            interval: 1,
+        })
+    }
+    async fn exchange_device(&self, code: &str) -> Result<Exchange, GitHubApiError> {
+        assert_eq!(code, "private-upstream");
+        Ok(Exchange::Approved(GitHubProfile {
+            id: self.id,
+            login: self.login.clone(),
+        }))
+    }
+
     async fn identify(
         &self,
         _: &str,
@@ -197,7 +214,7 @@ async fn check(mut config: HostConfig, fixture: PgPoolConfig) {
         "/api/invites/redeem",
         "/api/admin/invites",
         "/api/admin/github/promote-verifier",
-        "/auth/github/device/start",
+        "/auth/github/device/activate",
     ] {
         expect(post(retired, json!({})), 404).await;
     }
@@ -436,6 +453,76 @@ async fn check(mut config: HostConfig, fixture: PgPoolConfig) {
     .await
     .unwrap();
     assert_eq!(attached, 0);
+
+    // Exactly one GitHub grant for a multi-role installation.
+    let start = |roles: Value| post("/auth/github/device/start", json!({"roles":roles}));
+    expect(start(json!(["admin"])), 400).await;
+    expect(
+        start(json!(["prover"])).header("origin", "https://evil.test"),
+        403,
+    )
+    .await;
+    let flow = expect(start(json!(["planner", "prover", "draft_verifier"])), 200).await;
+    assert_ne!(flow["device_code"], "private-upstream");
+    let poll = || {
+        post(
+            "/auth/github/device/poll",
+            json!({"device_code":flow["device_code"]}),
+        )
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let response = poll().send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let result: Value = serde_json::from_str(&response.text().await.unwrap()).unwrap();
+    assert_eq!(result["status"], "approved");
+    assert!(result.get("setup_token").is_none());
+    assert_eq!(result["issued"].as_object().unwrap().len(), 2);
+    assert!(result["issued"].get("planner").is_none());
+    for role in ["prover", "draft_verifier"] {
+        let device = &result["issued"][role];
+        assert_eq!(device["member_id"], "octo");
+        assert_eq!(device["role"], role);
+        assert!(device["token"].as_str().unwrap().starts_with("pmt_"));
+    }
+    expect(poll(), 400).await;
+    let token = result["issued"]["prover"]["token"].as_str().unwrap();
+    expect(
+        post(
+            "/mcp",
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/list","params":{}}),
+        )
+        .bearer_auth(token),
+        200,
+    )
+    .await;
+    expect(
+        mint(json!({"label":"nested"}))
+            .bearer_auth(token)
+            .header("origin", origin),
+        403,
+    )
+    .await;
+    let id = result["issued"]["prover"]["token_id"].as_str().unwrap();
+    expect(
+        post(&format!("/api/me/tokens/{id}/revoke"), json!({})).bearer_auth(token),
+        200,
+    )
+    .await;
+    expect(
+        post(
+            "/mcp",
+            json!({"jsonrpc":"2.0","id":6,"method":"tools/list","params":{}}),
+        )
+        .bearer_auth(token),
+        401,
+    )
+    .await;
+    for name in ["install.sh", "install.ps1"] {
+        let res = c.get(endpoint(&format!("/{name}"))).send().await.unwrap();
+        assert_eq!(res.status(), 307);
+        assert_eq!(res.headers()["location"], format!("/client/v3/{name}"));
+    }
 
     // 7. Admin management: list, 3-tier role update (`maintainer`), and remove cascades to PATs.
     let pat2 = expect(

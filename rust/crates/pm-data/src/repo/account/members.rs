@@ -6,9 +6,19 @@ pub(super) async fn create_member_token(
     max_active: i64,
 ) -> Result<MemberPatRecord, DataError> {
     let mut tx = repo.pool.begin_read_write().await?;
+    let record = insert_pat(&mut tx, params, max_active).await?;
+    tx.commit().await?;
+    Ok(record)
+}
+
+pub(super) async fn insert_pat(
+    conn: &mut PgConnection,
+    params: &InsertPatParams,
+    max_active: i64,
+) -> Result<MemberPatRecord, DataError> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext('pm_member_pat'), hashtext(lower($1)))")
         .bind(&params.member_id)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
     let active_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM member_tokens \
@@ -18,7 +28,7 @@ pub(super) async fn create_member_token(
     )
     .bind(&params.member_id)
     .bind(params.created_at)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut *conn)
     .await?;
     if active_count >= max_active {
         return Err(DataError::Conflict(format!(
@@ -44,11 +54,9 @@ pub(super) async fn create_member_token(
     .bind(&params.created_by)
     .bind(params.created_at)
     .bind(params.expires_at)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut *conn)
     .await?;
-    let record = decode_pat_row(&row, params.created_at)?;
-    tx.commit().await?;
-    Ok(record)
+    decode_pat_row(&row, params.created_at)
 }
 
 pub(super) async fn list_member_tokens_for_member(

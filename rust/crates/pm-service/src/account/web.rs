@@ -1,6 +1,8 @@
 //! Browser GitHub OAuth. Only the short-lived code exchange needs GitHub credentials.
+pub mod device;
 use super::{sha256_hex, GitHubAccountService};
 use async_trait::async_trait;
+use device::{DeviceGrant, Exchange, PendingDevices};
 use pm_data::{AccountAdminRepository, AuthRepository, DataError};
 use pm_domain::DomainError;
 use reqwest::Url;
@@ -21,12 +23,14 @@ pub struct GitHubProfile {
 pub enum GitHubApiError {
     Unavailable,
     InvalidProfile,
+    DeviceFlowDisabled,
 }
 
 impl fmt::Display for GitHubApiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let message = match self {
             Self::Unavailable => "GitHub login unavailable",
+            Self::DeviceFlowDisabled => "Enable Device Flow in the GitHub App",
             Self::InvalidProfile => "invalid GitHub profile",
         };
         f.write_str(message)
@@ -51,6 +55,13 @@ pub(super) fn validate_next(next: &str) -> Result<(), DomainError> {
 
 #[async_trait]
 pub trait GitHubWebApi: Send + Sync {
+    async fn device_code(&self) -> Result<DeviceGrant, GitHubApiError> {
+        Err(GitHubApiError::DeviceFlowDisabled)
+    }
+    async fn exchange_device(&self, _code: &str) -> Result<Exchange, GitHubApiError> {
+        Err(GitHubApiError::DeviceFlowDisabled)
+    }
+
     async fn identify(
         &self,
         secret: &str,
@@ -128,6 +139,13 @@ impl GitHubOAuthClient {
 
 #[async_trait]
 impl GitHubWebApi for GitHubOAuthClient {
+    async fn device_code(&self) -> Result<DeviceGrant, GitHubApiError> {
+        self.request_device_code().await
+    }
+    async fn exchange_device(&self, code: &str) -> Result<Exchange, GitHubApiError> {
+        self.exchange_device_code(code).await
+    }
+
     async fn identify(
         &self,
         secret: &str,
@@ -161,6 +179,13 @@ impl GitHubWebApi for GitHubOAuthClient {
 
 #[async_trait]
 pub trait WebFlow: Send + Sync {
+    async fn device_start(&self, _roles: Vec<String>, _now: f64) -> Result<Value, DomainError> {
+        Err(DomainError::NotFound("device flow disabled".into()))
+    }
+    async fn device_poll(&self, _key: String, _now: f64) -> Result<Value, DomainError> {
+        Err(DomainError::NotFound("device flow disabled".into()))
+    }
+
     fn origin(&self) -> &str;
     async fn start(&self, next: &str, now: f64) -> Result<(String, String), DomainError>;
     async fn finish(
@@ -175,6 +200,7 @@ pub trait WebFlow: Send + Sync {
 }
 
 pub struct GitHubWebService<R> {
+    devices: PendingDevices,
     account: GitHubAccountService<R>,
     api: Arc<dyn GitHubWebApi>,
     id: String,
@@ -204,6 +230,7 @@ impl<R: AccountAdminRepository> GitHubWebService<R> {
             return Err(invalid.into());
         }
         Ok(Self {
+            devices: PendingDevices::default(),
             account: GitHubAccountService::new(repo),
             api,
             id: id.into(),
@@ -225,6 +252,13 @@ impl<R: AccountAdminRepository> GitHubWebService<R> {
 
 #[async_trait]
 impl<R: AccountAdminRepository + AuthRepository> WebFlow for GitHubWebService<R> {
+    async fn device_start(&self, roles: Vec<String>, now: f64) -> Result<Value, DomainError> {
+        self.begin_device(roles, now).await
+    }
+    async fn device_poll(&self, key: String, now: f64) -> Result<Value, DomainError> {
+        self.poll_device(key, now).await
+    }
+
     fn origin(&self) -> &str {
         &self.origin
     }

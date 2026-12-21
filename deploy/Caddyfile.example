@@ -30,7 +30,7 @@
         respond /metrics 404
         # The default matches pm-host.env.example. Override this address in the
         # Caddy environment to switch all Engine routes together.
-        @engine path /api/* /mcp /auth/github/start /auth/github/callback /auth/github/session /auth/github/logout
+        @engine path /api/* /mcp /auth/github/start /auth/github/callback /auth/github/session /auth/github/logout /auth/github/device/start /auth/github/device/poll
         handle @engine {
             reverse_proxy {$PROOFMESH_ENGINE_UPSTREAM:127.0.0.1:8788}
         }
@@ -47,7 +47,10 @@
         handle /auth/github/account {
             reverse_proxy {$PROOFMESH_ENGINE_UPSTREAM:127.0.0.1:8788}
         }
-        # Installer and release files follow the Engine, including its fallback.
+        # Host redirects root installers to the Web release. Keep the legacy archive separate.
+        handle /client/v3/* {
+            reverse_proxy {$PROOFMESH_WEB_UPSTREAM:127.0.0.1:3000}
+        }
         @client path /install.sh /install.ps1 /client.pyz /client.pyz.sha256 /client-bundle.json
         handle @client {
             reverse_proxy {$PROOFMESH_ENGINE_UPSTREAM:127.0.0.1:8788}

@@ -242,19 +242,31 @@ pub(super) async fn create_github_session(
     .bind(expires_at)
     .execute(&mut *tx)
     .await?;
+    provision_github_member(&mut tx, github_id, login, reserved_members, now).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+pub(super) async fn provision_github_member(
+    conn: &mut PgConnection,
+    github_id: i64,
+    login: &str,
+    reserved_members: &[String],
+    now: f64,
+) -> Result<(), DataError> {
     // Atomically provision a minimal member row on first GitHub login under lock.
     // Never overwrite custom roles or re-enable admin-removed (`roles = '[]'`) rows.
-    lock_github_uid(&mut tx, github_id).await?;
+    lock_github_uid(conn, github_id).await?;
     let existing: Option<String> =
         sqlx::query_scalar("SELECT member_id FROM github_members WHERE github_id = $1 FOR UPDATE")
             .bind(github_id)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut *conn)
             .await?;
     if existing.is_some() {
         sqlx::query("UPDATE github_members SET login = $1 WHERE github_id = $2")
             .bind(login)
             .bind(github_id)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
     } else {
         let primary = validate_member_id(login)
@@ -263,11 +275,11 @@ pub(super) async fn create_github_session(
         let fallback = format!("gh-{github_id}");
         let mut chosen = None;
         if let Some(candidate) = primary {
-            if is_member_id_available(&mut tx, &candidate, reserved_members).await? {
+            if is_member_id_available(conn, &candidate, reserved_members).await? {
                 chosen = Some(candidate);
             }
         }
-        if chosen.is_none() && is_member_id_available(&mut tx, &fallback, reserved_members).await? {
+        if chosen.is_none() && is_member_id_available(conn, &fallback, reserved_members).await? {
             chosen = Some(fallback);
         }
         if let Some(member_id) = chosen {
@@ -282,11 +294,10 @@ pub(super) async fn create_github_session(
             .bind(&member_id)
             .bind(json!(roles).to_string())
             .bind(now)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
         }
     }
-    tx.commit().await?;
     Ok(())
 }
 

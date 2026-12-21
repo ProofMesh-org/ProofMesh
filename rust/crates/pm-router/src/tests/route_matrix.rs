@@ -653,8 +653,17 @@ async fn retired_oauth21_and_cutover_1e_routes_are_not_mounted() {
             Some("admin"),
             json!({}),
         ),
-        post_json("/auth/github/device/start", None, json!({})),
-        post_json("/auth/github/device/poll", None, json!({})),
+        // No GitHub provider configured on this test router.
+        post_json(
+            "/auth/github/device/start",
+            None,
+            json!({"roles":["prover"]}),
+        ),
+        post_json(
+            "/auth/github/device/poll",
+            None,
+            json!({"device_code":"unknown"}),
+        ),
         post_json("/auth/github/device/activate", None, json!({})),
     ] {
         let (status, _, body) = call(app.clone(), req).await;

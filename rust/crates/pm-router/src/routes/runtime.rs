@@ -92,6 +92,7 @@ pub fn bootstrap_payload(
     };
     json!({
         "github_enabled": runtime.github_login,
+        "github_device_pat": runtime.github_login,
         "github_username": github_username,
         "github_bound": github_bound,
         "installer_origin": installer_origin,

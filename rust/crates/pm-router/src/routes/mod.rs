@@ -87,6 +87,8 @@ pub fn endpoint_directory() -> &'static Value {
             "mcp": "/mcp",
             "metrics": "/metrics",
             "auth_github_session": "/auth/github/session",
+            "auth_github_device_start": "/auth/github/device/start",
+            "auth_github_device_poll": "/auth/github/device/poll",
             "auth_github_start": "/auth/github/start",
             "auth_github_callback": "/auth/github/callback",
             "auth_github_account": "/auth/github/account",

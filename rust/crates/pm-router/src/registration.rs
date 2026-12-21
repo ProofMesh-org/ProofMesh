@@ -28,6 +28,30 @@ pub fn build_router(state: AppState) -> Router {
         "/auth/github/account",
         axum::routing::get(routes::github::session).post(routes::github::account),
     );
+    if state.web.is_some() {
+        app = app
+            .route(
+                "/auth/github/device/start",
+                axum::routing::post(routes::github::device_start),
+            )
+            .route(
+                "/auth/github/device/poll",
+                axum::routing::post(routes::github::device_poll),
+            );
+    }
+    if routes.contains(&RouteGroup::Runtime) {
+        for (path, target) in [
+            ("/install.sh", "/client/v3/install.sh"),
+            ("/install.ps1", "/client/v3/install.ps1"),
+        ] {
+            app = app.route(
+                path,
+                axum::routing::get(
+                    move || async move { axum::response::Redirect::temporary(target) },
+                ),
+            );
+        }
+    }
     if routes.contains(&RouteGroup::Health) {
         app = app.route(
             RouteGroup::Health.path(),

@@ -82,6 +82,20 @@ pub trait AccountAdminRepository: Send + Sync {
     ) -> Result<ProverPulseResult, DataError>;
 
     // Personal Access Tokens (/api/me/tokens*, /api/admin/tokens*)
+    async fn provision_device_member(
+        &self,
+        github_id: i64,
+        login: &str,
+        reserved: &[String],
+        now: f64,
+    ) -> Result<(String, Vec<String>), DataError>;
+    async fn create_device_tokens(
+        &self,
+        github_id: i64,
+        grants: &[String],
+        tokens: &[InsertPatParams],
+        max_active: i64,
+    ) -> Result<(), DataError>;
     async fn create_member_token(
         &self,
         params: &InsertPatParams,
@@ -549,6 +563,52 @@ impl AccountAdminRepository for PgRepositories {
         prover::prover_pulse(self, session_hash, disconnect, now).await
     }
 
+    async fn provision_device_member(
+        &self,
+        github_id: i64,
+        login: &str,
+        reserved: &[String],
+        now: f64,
+    ) -> Result<(String, Vec<String>), DataError> {
+        let mut tx = self.pool.begin_read_write().await?;
+        auth::provision_github_member(&mut tx, github_id, login, reserved, now).await?;
+        let (member, raw): (String, String) =
+            sqlx::query_as("SELECT member_id, roles FROM github_members WHERE github_id=$1")
+                .bind(github_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or(DataError::InvalidGitHubSession)?;
+        let grants = serde_json::from_str(&raw).map_err(|e| DataError::Decode(e.to_string()))?;
+        tx.commit().await?;
+        Ok((member, grants))
+    }
+    async fn create_device_tokens(
+        &self,
+        github_id: i64,
+        grants: &[String],
+        tokens: &[InsertPatParams],
+        max_active: i64,
+    ) -> Result<(), DataError> {
+        let mut tx = self.pool.begin_read_write().await?;
+        // A role change or removal between profile lookup and issuance invalidates the batch.
+        let (member, raw): (String, String) = sqlx::query_as(
+            "SELECT member_id, roles FROM github_members WHERE github_id=$1 FOR SHARE",
+        )
+        .bind(github_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(DataError::InvalidGitHubSession)?;
+        let current: Vec<String> =
+            serde_json::from_str(&raw).map_err(|e| DataError::Decode(e.to_string()))?;
+        if current.is_empty() || current != grants || tokens.iter().any(|p| p.member_id != member) {
+            return Err(DataError::InvalidGitHubSession);
+        }
+        for params in tokens {
+            members::insert_pat(&mut tx, params, max_active).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
     async fn create_member_token(
         &self,
         params: &InsertPatParams,

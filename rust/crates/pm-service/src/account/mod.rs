@@ -473,6 +473,27 @@ impl<R: AccountAdminRepository> PatTokenService<R> {
         input: CreatePatInput,
         now: f64,
     ) -> Result<CreatedPat, DomainError> {
+        let (params, token) =
+            Self::prepare_pat(&*self.secrets, member_id, caller_roles, input, now)?;
+        let pat = self
+            .repo
+            .create_member_token(&params, PAT_MAX_ACTIVE_PER_MEMBER)
+            .await
+            .map_err(DataError::into_domain)?;
+        Ok(CreatedPat {
+            pat,
+            token,
+            notice: PAT_CREATE_NOTICE.to_string(),
+        })
+    }
+
+    fn prepare_pat(
+        secrets: &dyn SecretGenerator,
+        member_id: &str,
+        caller_roles: &BTreeSet<String>,
+        input: CreatePatInput,
+        now: f64,
+    ) -> Result<(InsertPatParams, String), DomainError> {
         let member_id = validate_member_id(member_id)?;
         let label = clean_peer_text(input.label.trim());
         if label.len() > 128 {
@@ -505,8 +526,8 @@ impl<R: AccountAdminRepository> PatTokenService<R> {
                 "cannot create token with roles above caller grants".into(),
             ));
         }
-        let token_id = format!("pat_{}", self.secrets.token_hex(6)?);
-        let token = format!("{PAT_PREFIX}{}", self.secrets.token_urlsafe(32)?);
+        let token_id = format!("pat_{}", secrets.token_hex(6)?);
+        let token = format!("{PAT_PREFIX}{}", secrets.token_urlsafe(32)?);
         let token_hint = secret_hint(&token);
         let expires_at = input.expires_hours.map(|h| now + h * 3600.0);
         let params = InsertPatParams {
@@ -521,16 +542,7 @@ impl<R: AccountAdminRepository> PatTokenService<R> {
             created_at: now,
             expires_at,
         };
-        let pat = self
-            .repo
-            .create_member_token(&params, PAT_MAX_ACTIVE_PER_MEMBER)
-            .await
-            .map_err(DataError::into_domain)?;
-        Ok(CreatedPat {
-            pat,
-            token,
-            notice: PAT_CREATE_NOTICE.to_string(),
-        })
+        Ok((params, token))
     }
 
     pub async fn list_own_pats(
