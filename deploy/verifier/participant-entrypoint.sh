@@ -19,5 +19,5 @@ if [ -z "${PM_VERIFY_PROJECT_REVISION:-}" ]; then
     export PM_VERIFY_PROJECT_REVISION
 fi
 
-export PM_VERIFY_LEAN_MEMORY_MB="${PM_VERIFY_LEAN_MEMORY_MB:-8192}"
+export PM_VERIFY_LEAN_MEMORY_MB="${PM_VERIFY_LEAN_MEMORY_MB:-1024}"
 exec /opt/proofmesh/pm-worker "$@"
