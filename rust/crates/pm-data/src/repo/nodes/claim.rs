@@ -18,6 +18,44 @@ use serde_json::json;
 use sqlx::Row;
 use std::time::Instant;
 
+pub(super) fn initial_claim_expiries(
+    now: f64,
+    capped_lease_expiry: f64,
+    initial_activity_ttl_seconds: f64,
+    planner_override: bool,
+) -> (f64, Option<f64>) {
+    if planner_override || initial_activity_ttl_seconds <= 0.0 {
+        return (capped_lease_expiry, None);
+    }
+    let init_deadline = (now + initial_activity_ttl_seconds).min(capped_lease_expiry);
+    (init_deadline, Some(init_deadline))
+}
+
+pub(super) fn compute_renew_expiry(
+    now: f64,
+    lease_ttl_seconds: f64,
+    old_expiry: Option<f64>,
+    initial_deadline: Option<f64>,
+    planner_override: bool,
+    capped_expiry_value: f64,
+) -> f64 {
+    let mut next_expiry = if planner_override {
+        now + lease_ttl_seconds
+    } else {
+        capped_expiry_value
+    };
+    if !planner_override {
+        if let Some(init_dl) = initial_deadline {
+            // Do not extend past the initial-activity window before first
+            // substantive activity, and never shrink a pre-existing lease whose
+            // expiry was already beyond `init_dl`.
+            let cap = old_expiry.map_or(init_dl, |old| init_dl.max(old));
+            next_expiry = next_expiry.min(cap);
+        }
+    }
+    next_expiry
+}
+
 pub(super) async fn claim_node(
     repo: &PgRepositories,
     req: &ClaimNodeRequest,
@@ -138,11 +176,12 @@ pub(super) async fn claim_node(
     } else {
         capped_expiry(&policy, &task_id, req.now + req.lease_ttl_seconds)
     };
-    let init_deadline = if req.planner_override {
-        next_expiry
-    } else {
-        (req.now + req.initial_activity_ttl_seconds).min(next_expiry)
-    };
+    let (lease_expiry, init_deadline) = initial_claim_expiries(
+        req.now,
+        next_expiry,
+        req.initial_activity_ttl_seconds,
+        req.planner_override,
+    );
 
     let updated = sqlx::query(CAS_CLAIM_NODE)
         .bind(&req.agent_id)
@@ -150,7 +189,7 @@ pub(super) async fn claim_node(
         .bind(&req.model_family)
         .bind(&req.harness)
         .bind(&req.harness_version)
-        .bind(next_expiry)
+        .bind(lease_expiry)
         .bind(init_deadline)
         .bind(&req.node_id)
         .bind(version)
@@ -198,12 +237,12 @@ pub(super) async fn claim_node(
             .member_id(Some(req.member_key.as_str()))
             .transition(Some(node_status.as_str()), Some("LEASED"))
             .anomaly_if(
-                lease.lease_expires_at > init_deadline + 1.0,
+                init_deadline.is_some_and(|dl| lease.lease_expires_at > dl + 1.0),
                 "init_deadline_uncapped",
             )
             .detail_kv("mode", json!("claim_node"))
             .detail_kv("expired_lease", json!(expired_lease))
-            .detail_kv("next_expiry", json!(next_expiry))
+            .detail_kv("next_expiry", json!(lease_expiry))
             .detail_kv("init_deadline", json!(init_deadline));
         tracing::info!(
             target: CHECKPOINT_TARGET,
@@ -244,7 +283,12 @@ pub(super) async fn claim_next_node(
     }
 
     let next_expiry = req.now + req.lease_ttl_seconds;
-    let init_deadline = (req.now + req.initial_activity_ttl_seconds).min(next_expiry);
+    let (lease_expiry, init_deadline) = initial_claim_expiries(
+        req.now,
+        next_expiry,
+        req.initial_activity_ttl_seconds,
+        false,
+    );
 
     let row = sqlx::query(CLAIM_NEXT_NODE_SKIP_LOCKED)
         .bind(task_ids)
@@ -255,7 +299,7 @@ pub(super) async fn claim_next_node(
         .bind(&req.model_family)
         .bind(&req.harness)
         .bind(&req.harness_version)
-        .bind(next_expiry)
+        .bind(lease_expiry)
         .bind(init_deadline)
         .fetch_optional(&mut *tx)
         .await?;
@@ -299,12 +343,12 @@ pub(super) async fn claim_next_node(
             .member_id(Some(req.member_key.as_str()))
             .transition(Some("OPEN"), Some("LEASED"))
             .anomaly_if(
-                lease.lease_expires_at > init_deadline + 1.0,
+                init_deadline.is_some_and(|dl| lease.lease_expires_at > dl + 1.0),
                 "init_deadline_uncapped",
             )
             .detail_kv("mode", json!("claim_next_node"))
             .detail_kv("schedule_mode", json!(policy.mode))
-            .detail_kv("next_expiry", json!(next_expiry))
+            .detail_kv("next_expiry", json!(lease_expiry))
             .detail_kv("init_deadline", json!(init_deadline));
         tracing::info!(
             target: CHECKPOINT_TARGET,
@@ -335,16 +379,15 @@ pub(super) async fn renew_lease(
     let task_id: String = existing.try_get("task_id")?;
     let old_expiry: Option<f64> = existing.try_get("lease_expires_at")?;
     let initial_deadline: Option<f64> = existing.try_get("initial_activity_deadline_at")?;
-    let mut next_expiry = if req.planner_override {
-        req.now + req.lease_ttl_seconds
-    } else {
-        capped_expiry(&policy, &task_id, req.now + req.lease_ttl_seconds)
-    };
-    if !req.planner_override {
-        if let Some(init_dl) = initial_deadline {
-            next_expiry = next_expiry.min(init_dl);
-        }
-    }
+    let capped = capped_expiry(&policy, &task_id, req.now + req.lease_ttl_seconds);
+    let next_expiry = compute_renew_expiry(
+        req.now,
+        req.lease_ttl_seconds,
+        old_expiry,
+        initial_deadline,
+        req.planner_override,
+        capped,
+    );
 
     let updated = sqlx::query(CAS_RENEW_LEASE)
         .bind(next_expiry)
@@ -889,4 +932,75 @@ pub(super) async fn record_or_replay_submission_receipt(
         .ok_or_else(|| DataError::Conflict("submission receipt disappeared".into()))?;
     tx.commit().await?;
     Ok(SubmissionReceiptOutcome::Replayed(cached))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn initial_claim_caps_lease_expiry_to_initial_activity_deadline() {
+        let now = 1_700_000_000.0;
+        let (lease_exp, init_dl) = initial_claim_expiries(now, now + 1800.0, 600.0, false);
+        assert_eq!(lease_exp, now + 600.0);
+        assert_eq!(init_dl, Some(now + 600.0));
+
+        // When schedule cap is tighter than initial_activity_ttl, both clamp to schedule cap.
+        let (tight_exp, tight_dl) = initial_claim_expiries(now, now + 120.0, 600.0, false);
+        assert_eq!(tight_exp, now + 120.0);
+        assert_eq!(tight_dl, Some(now + 120.0));
+
+        // Planner override or non-positive initial_activity_ttl grants full TTL with no init deadline.
+        let (planner_exp, planner_dl) = initial_claim_expiries(now, now + 7200.0, 600.0, true);
+        assert_eq!(planner_exp, now + 7200.0);
+        assert_eq!(planner_dl, None);
+
+        let (disabled_exp, disabled_dl) = initial_claim_expiries(now, now + 1800.0, 0.0, false);
+        assert_eq!(disabled_exp, now + 1800.0);
+        assert_eq!(disabled_dl, None);
+    }
+
+    #[test]
+    fn renew_respects_initial_activity_window_without_shrinking_existing_lease() {
+        let t0 = 1_700_000_000.0;
+        let t1 = t0 + 100.0;
+
+        // Fresh claim (expiry == init_dl == t0 + 600): renew before first activity does not shrink
+        // and does not bypass the initial-activity cap.
+        let renewed = compute_renew_expiry(
+            t1,
+            1800.0,
+            Some(t0 + 600.0),
+            Some(t0 + 600.0),
+            false,
+            t1 + 1800.0,
+        );
+        assert_eq!(renewed, t0 + 600.0);
+
+        // Once substantive activity clears initial_activity_deadline_at, renew extends to full TTL.
+        let extended = compute_renew_expiry(t1, 1800.0, Some(t0 + 600.0), None, false, t1 + 1800.0);
+        assert_eq!(extended, t1 + 1800.0);
+
+        // Pre-fix legacy in-flight lease where old_expiry > init_dl must never shrink on renew.
+        let legacy = compute_renew_expiry(
+            t1,
+            1800.0,
+            Some(t0 + 1800.0),
+            Some(t0 + 600.0),
+            false,
+            t1 + 1800.0,
+        );
+        assert_eq!(legacy, t0 + 1800.0);
+
+        // Planner override always gets full custom/planner TTL.
+        let planner = compute_renew_expiry(
+            t1,
+            7200.0,
+            Some(t0 + 600.0),
+            Some(t0 + 600.0),
+            true,
+            t1 + 1800.0,
+        );
+        assert_eq!(planner, t1 + 7200.0);
+    }
 }

@@ -375,18 +375,19 @@ async fn attempt(
 
             let raw_expiry = req.now + req.lease_ttl_seconds.max(1.0);
             let lease_expires_at = capped_expiry(&policy, &parent.task_id, raw_expiry);
-            let init_deadline = if req.initial_activity_ttl_seconds > 0.0 {
-                Some((req.now + req.initial_activity_ttl_seconds).min(lease_expires_at))
-            } else {
-                None
-            };
+            let (initial_expiry, init_deadline) = super::claim::initial_claim_expiries(
+                req.now,
+                lease_expires_at,
+                req.initial_activity_ttl_seconds,
+                false,
+            );
             let claimed_row = sqlx::query(CAS_CLAIM_NODE)
                 .bind(&req.agent_id)
                 .bind(&parent.model_id)
                 .bind(&parent.model_family)
                 .bind(&parent.harness)
                 .bind(&parent.harness_version)
-                .bind(lease_expires_at)
+                .bind(initial_expiry)
                 .bind(init_deadline)
                 .bind(keep_id)
                 .bind(1_i32)

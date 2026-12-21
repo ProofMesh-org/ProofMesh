@@ -8,8 +8,10 @@
 use pm_data::bench::{compute_percentiles, run_db_load};
 use pm_data::{
     queue_channel_for_schema, validate_bench_schema_name, DataError, DbLoadConfig, DbLoadWorkload,
-    LeaseReclaimer, PgPoolConfig, PgPoolHandle, PgRepositories, QUEUE_NOTIFY_CHANNEL,
+    LeaseReclaimer, NodeWriteRepository, PgPoolConfig, PgPoolHandle, PgRepositories,
+    QUEUE_NOTIFY_CHANNEL,
 };
+use pm_domain::{ClaimNextNodeRequest, ClaimNodeRequest, RenewLeaseRequest, SaveCheckpointRequest};
 use std::env;
 use std::time::Duration;
 
@@ -168,4 +170,138 @@ fn percentiles_and_channel_helpers() {
     let scoped = queue_channel_for_schema(Some("pm_test_1"));
     assert_eq!(scoped, "pmq_pm_test_1");
     assert!(scoped.len() <= 63);
+}
+
+#[tokio::test]
+async fn claim_caps_initial_lease_and_renew_never_shrinks() {
+    let Some(dsn) = test_dsn() else {
+        return;
+    };
+    let schema = test_schema::create_and_migrate(&dsn, "pm_lease_init").await;
+    let pool = PgPoolHandle::connect(&PgPoolConfig {
+        max_connections: 4,
+        acquire_timeout: Duration::from_secs(10),
+        statement_timeout: Some(Duration::from_secs(15)),
+        ..PgPoolConfig::new(&dsn).with_schema(&schema)
+    })
+    .await
+    .unwrap();
+    let repo = PgRepositories::new(pool.clone())
+        .with_notify_channel(queue_channel_for_schema(Some(&schema)));
+    let t0 = 1_700_000_000.0;
+
+    sqlx::query(
+        "INSERT INTO tasks(task_id, module_name, frozen_statement, imports, backend)
+         VALUES ('t-lease', 'Demo.Lease', 'True', '[]', 'lean')",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO nodes(task_id, node_id, status, statement, imports)
+         VALUES ('t-lease', 'n-direct', 'OPEN', 'True', '[]'),
+                ('t-lease', 'n-auto', 'OPEN', 'True', '[]')",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+
+    // 1. Direct claim_node caps initial lease_expires_at to initial_activity_deadline_at.
+    let direct = repo
+        .claim_node(&ClaimNodeRequest {
+            node_id: "n-direct".into(),
+            agent_id: "Ada:1".into(),
+            member_key: "Ada".into(),
+            model_id: "test-model".into(),
+            model_family: "test".into(),
+            harness: "cli".into(),
+            harness_version: "1".into(),
+            lease_ttl_seconds: 1800.0,
+            initial_activity_ttl_seconds: 600.0,
+            now: t0,
+            force_takeover: false,
+            planner_override: false,
+            allowed_tiers: Vec::new(),
+            max_active_leases_per_member: Some(4),
+        })
+        .await
+        .unwrap();
+    assert_eq!(direct.lease_expires_at, t0 + 600.0);
+    assert_eq!(direct.initial_activity_deadline_at, Some(t0 + 600.0));
+
+    // 2. Renew before first substantive activity does NOT shrink the lease.
+    let before_activity = repo
+        .renew_lease(&RenewLeaseRequest {
+            node_id: "n-direct".into(),
+            agent_id: "Ada:1".into(),
+            lease_epoch: Some(direct.lease_epoch),
+            lease_ttl_seconds: 1800.0,
+            now: t0 + 60.0,
+            planner_override: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(before_activity.lease_expires_at, Some(t0 + 600.0));
+    assert_eq!(
+        before_activity.initial_activity_deadline_at,
+        Some(t0 + 600.0)
+    );
+
+    // 3. Substantive checkpoint clears initial_activity_deadline_at; subsequent renew extends to full TTL.
+    repo.save_checkpoint(&SaveCheckpointRequest {
+        node_id: "n-direct".into(),
+        agent_id: "Ada:1".into(),
+        member_key: "Ada".into(),
+        lease_epoch: Some(direct.lease_epoch),
+        expected_version: None,
+        checkpoint_code: "{\"partial_code\":\"by trivial\"}".into(),
+        release: false,
+        input_tokens: 0,
+        output_tokens: 0,
+        total_tokens: 0,
+        submission_id: None,
+        request_digest: None,
+        now: t0 + 120.0,
+    })
+    .await
+    .unwrap();
+    let after_activity = repo
+        .renew_lease(&RenewLeaseRequest {
+            node_id: "n-direct".into(),
+            agent_id: "Ada:1".into(),
+            lease_epoch: Some(direct.lease_epoch),
+            lease_ttl_seconds: 1800.0,
+            now: t0 + 125.0,
+            planner_override: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(after_activity.lease_expires_at, Some(t0 + 1925.0));
+    assert_eq!(after_activity.initial_activity_deadline_at, None);
+
+    // 4. Auto claim_next_node also caps initial lease_expires_at to initial_activity_deadline_at.
+    let auto = repo
+        .claim_next_node(&ClaimNextNodeRequest {
+            task_ids: Some(vec!["t-lease".into()]),
+            agent_id: "Ada:2".into(),
+            member_key: "Ada".into(),
+            model_id: "test-model".into(),
+            model_family: "test".into(),
+            harness: "cli".into(),
+            harness_version: "1".into(),
+            allowed_tiers: Vec::new(),
+            lease_ttl_seconds: 1800.0,
+            initial_activity_ttl_seconds: 600.0,
+            now: t0,
+            max_active_leases_per_member: Some(4),
+        })
+        .await
+        .unwrap()
+        .expect("claim_next_node should lease n-auto");
+    assert_eq!(auto.node_id, "n-auto");
+    assert_eq!(auto.lease_expires_at, t0 + 600.0);
+    assert_eq!(auto.initial_activity_deadline_at, Some(t0 + 600.0));
+
+    pool.close().await;
+    test_schema::drop(&dsn, &schema).await;
 }
