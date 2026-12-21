@@ -152,7 +152,7 @@ async fn check(mut config: HostConfig, fixture: PgPoolConfig) {
     config.open_registration = true;
     config
         .routes
-        .extend([Runtime, Projects, Mcp, ProverAgents, AdminControl]);
+        .extend([Health, Runtime, Projects, Mcp, ProverAgents, AdminControl]);
     let origin = "https://host.test";
     let build_commit = "ae3e4bf61234567890abcdef1234567890abcdef";
     let deployed_at = "2026-12-20T08:27:35Z";
