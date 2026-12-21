@@ -147,6 +147,11 @@ async fn build_with_github(
                 let handles = handles.into_iter().chain(consumer).collect();
                 BackgroundTasks::new(shutdown_tx, handles)
             } else {
+                if verifier_bridge.is_some() {
+                    tracing::warn!(
+                        "external ProofMesh-Verifier is configured but PROOFMESH_RUST_BACKGROUND_TASKS=false; v4 delivery verifications and background MCP reconciliation will not run"
+                    );
+                }
                 BackgroundTasks::empty()
             };
 

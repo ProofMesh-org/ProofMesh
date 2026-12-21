@@ -484,7 +484,14 @@ fn external_verifier_config_defaults_off_and_fails_closed_on_partial_or_invalid_
     })
     .is_err());
 
-    // Draft submit token must not use user PAT `pmt_` prefix or be partial.
+    // Draft submit token must not use user PAT `pmt_` prefix, remote HTTPS URL, or be partial.
+    assert!(HostConfig::from_lookup(|key| match key {
+        "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+        "PM_DRAFT_URL" => Some("https://draft.remote.example".into()),
+        "PM_DRAFT_SUBMIT_TOKEN" => Some("draft-secret-0123456789abcdef0123456".into()),
+        _ => None,
+    })
+    .is_err());
     assert!(HostConfig::from_lookup(|key| match key {
         "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
         "PM_DRAFT_URL" => Some("http://127.0.0.1:8792".into()),
@@ -499,7 +506,37 @@ fn external_verifier_config_defaults_off_and_fails_closed_on_partial_or_invalid_
     })
     .is_err());
 
-    // Partial same-host plan config must fail closed.
+    // Orphan reconcile interval, invalid toolchain, empty fallback CSV, and
+    // cross-group secret reuse must fail closed.
+    assert!(HostConfig::from_lookup(|key| match key {
+        "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+        "PM_VERIFY_RECONCILE_INTERVAL_MS" => Some("2000".into()),
+        _ => None,
+    })
+    .is_err());
+    assert!(HostConfig::from_lookup(|key| match key {
+        "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+        "PM_VERIFY_URL" => Some("http://127.0.0.1:8791".into()),
+        "PM_VERIFY_SUBMIT_TOKEN" => Some("submit-secret-0123456789abcdef012345".into()),
+        "PM_VERIFY_RECEIPT_KEY" => Some("receipt-secret-0123456789abcdef01234".into()),
+        "PM_VERIFY_RECEIPT_FALLBACK_KEYS" => Some("old-receipt-secret-0123456789abcdef,".into()),
+        "PM_VERIFY_WORKER_ID" => Some("worker-1".into()),
+        _ => None,
+    })
+    .is_err());
+    assert!(HostConfig::from_lookup(|key| match key {
+        "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+        "PM_VERIFY_URL" => Some("http://127.0.0.1:8791".into()),
+        "PM_VERIFY_SUBMIT_TOKEN" => Some("submit-secret-0123456789abcdef012345".into()),
+        "PM_VERIFY_RECEIPT_KEY" => Some("receipt-secret-0123456789abcdef01234".into()),
+        "PM_VERIFY_WORKER_ID" => Some("worker-1".into()),
+        "PM_DRAFT_URL" => Some("http://127.0.0.1:8792".into()),
+        "PM_DRAFT_SUBMIT_TOKEN" => Some("receipt-secret-0123456789abcdef01234".into()),
+        _ => None,
+    })
+    .is_err());
+
+    // Partial same-host plan config or invalid toolchain must fail closed.
     let abs_root = std::env::temp_dir();
     assert!(HostConfig::from_lookup(|key| match key {
         "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
@@ -508,6 +545,11 @@ fn external_verifier_config_defaults_off_and_fails_closed_on_partial_or_invalid_
         "PM_VERIFY_RECEIPT_KEY" => Some("receipt-secret-0123456789abcdef01234".into()),
         "PM_VERIFY_WORKER_ID" => Some("worker-1".into()),
         "PM_VERIFY_PLANS" => Some(abs_root.join("plans").to_string_lossy().into_owned()),
+        "PM_VERIFY_LEAN_BIN" => Some(abs_root.join("lean").to_string_lossy().into_owned()),
+        "PM_VERIFY_LEAN_DIR" => Some(abs_root.join("lean-proj").to_string_lossy().into_owned()),
+        "PM_VERIFY_LEAN_TOOLCHAIN" => Some("bad-toolchain".into()),
+        "PM_VERIFY_LAKE_MANIFEST_SHA256" => Some("a".repeat(64)),
+        "PM_VERIFY_PROJECT_REVISION" => Some("b".repeat(40)),
         _ => None,
     })
     .is_err());

@@ -1,15 +1,15 @@
 //! PostgreSQL repository for external `ProofMesh-Verifier` dispatches (`migration 0028`, #985).
 
-use super::{NodeWriteRepository, PgRepositories};
+use super::{nodes::execute_commit_verified_proof_in_tx, PgRepositories};
 use crate::DataError;
 use async_trait::async_trait;
 use pm_domain::{
     CommitVerifiedProofRequest, CreateExternalVerificationJobRequest,
     DeliveryVerificationCandidate, ExternalVerificationJobRecord, LeafDependencyStatement,
-    LeafVerificationContext,
+    LeafVerificationContext, ReserveExternalJobOutcome,
 };
 use serde_json::{json, Value};
-use sqlx::{postgres::PgRow, Row};
+use sqlx::{postgres::PgRow, Acquire, Row};
 use std::collections::HashMap;
 
 #[async_trait]
@@ -29,10 +29,34 @@ pub trait ExternalVerifierRepository: Send + Sync {
         submission_id: &str,
     ) -> Result<Option<ExternalVerificationJobRecord>, DataError>;
 
-    async fn insert_external_job(
+    /// Atomically verifies the active lease + attempt budget, inserts a pending
+    /// `external_verification_jobs` row (or returns the conflicting existing row
+    /// with `inserted = false`), clears `initial_activity_deadline_at`, extends
+    /// the active lease within `session_deadline_at`, increments
+    /// `verify_attempts_used`, and touches `contribution_sessions.last_activity_at`.
+    async fn reserve_external_job(
         &self,
         req: &CreateExternalVerificationJobRequest,
-    ) -> Result<ExternalVerificationJobRecord, DataError>;
+    ) -> Result<ReserveExternalJobOutcome, DataError>;
+
+    /// Attaches the external `verifier_request_id` / `verifier_request_json`
+    /// returned by an external server (e.g. `pm-draft-server`) to a reserved row.
+    async fn attach_external_job_request(
+        &self,
+        job_id: &str,
+        verifier_request_id: &str,
+        verifier_request_json: &str,
+        now: f64,
+    ) -> Result<Option<ExternalVerificationJobRecord>, DataError>;
+
+    /// Rolls back a freshly reserved row when the immediate outbound dispatch
+    /// fails before the external verifier accepts the job.
+    async fn abort_reserved_external_job(
+        &self,
+        job_id: &str,
+        node_id: &str,
+        lease_epoch: i32,
+    ) -> Result<(), DataError>;
 
     async fn get_external_job(
         &self,
@@ -44,6 +68,8 @@ pub trait ExternalVerifierRepository: Send + Sync {
         limit: i64,
     ) -> Result<Vec<ExternalVerificationJobRecord>, DataError>;
 
+    async fn touch_external_job(&self, job_id: &str, now: f64) -> Result<(), DataError>;
+
     async fn complete_external_job(
         &self,
         job_id: &str,
@@ -51,6 +77,9 @@ pub trait ExternalVerifierRepository: Send + Sync {
         now: f64,
     ) -> Result<Option<ExternalVerificationJobRecord>, DataError>;
 
+    /// Atomically locks the `external_verification_jobs` row (`FOR UPDATE`),
+    /// commits the verified leaf proof inside a nested PostgreSQL savepoint,
+    /// and settles `external_verification_jobs` in the SAME outer transaction.
     async fn commit_verified_proof_and_complete_job(
         &self,
         commit_req: &CommitVerifiedProofRequest,
@@ -59,10 +88,26 @@ pub trait ExternalVerifierRepository: Send + Sync {
         now: f64,
     ) -> Result<ExternalVerificationJobRecord, DataError>;
 
+    /// Marks stale `pending_dispatch` v4 delivery verifications whose delivery
+    /// was already rejected (`needs_revision`) or superseded by a newer work
+    /// version as `'skipped'` so they never get dispatched or starve the queue.
+    async fn skip_superseded_delivery_verifications(&self) -> Result<u64, DataError>;
+
+    /// Lists active v4 delivery verification rows matching `capability` that are
+    /// ready to poll (`dispatched`) or eligible to dispatch (`pending_dispatch`
+    /// with enabled bench, pending review, current work version, and active
+    /// submitted/accepted work status).
     async fn list_active_delivery_verifications(
         &self,
+        capability: &str,
         limit: i64,
     ) -> Result<Vec<DeliveryVerificationCandidate>, DataError>;
+
+    async fn touch_delivery_verification(
+        &self,
+        project_id: &str,
+        delivery_id: &str,
+    ) -> Result<(), DataError>;
 
     async fn mark_delivery_dispatched(
         &self,
@@ -136,8 +181,9 @@ impl ExternalVerifierRepository for PgRepositories {
         let mut tx = self.pool.begin_read_only().await?;
         let row = sqlx::query(
             "SELECT n.node_id, n.task_id, n.version, n.lease_epoch, n.status,
-                    n.claimed_by, n.lease_expires_at, n.statement,
-                    n.imports AS node_imports, n.depends_on,
+                    n.claimed_by, n.lease_expires_at,
+                    n.max_verify_attempts, n.verify_attempts_used, n.session_deadline_at,
+                    n.statement, n.imports AS node_imports, n.depends_on,
                     t.imports AS task_imports, t.allowed_imports,
                     t.shared_prelude, t.module_name, t.backend
              FROM nodes n
@@ -192,6 +238,9 @@ impl ExternalVerifierRepository for PgRepositories {
             status: row.try_get("status")?,
             claimed_by: row.try_get("claimed_by")?,
             lease_expires_at: row.try_get("lease_expires_at")?,
+            max_verify_attempts: row.try_get("max_verify_attempts")?,
+            verify_attempts_used: row.try_get("verify_attempts_used")?,
+            session_deadline_at: row.try_get("session_deadline_at")?,
             statement: row.try_get("statement")?,
             node_imports: decode_str_vec(&row.try_get::<String, _>("node_imports")?)?,
             task_imports: decode_str_vec(&row.try_get::<String, _>("task_imports")?)?,
@@ -234,12 +283,78 @@ impl ExternalVerifierRepository for PgRepositories {
         row.as_ref().map(decode_external_job).transpose()
     }
 
-    async fn insert_external_job(
+    async fn reserve_external_job(
         &self,
         req: &CreateExternalVerificationJobRequest,
-    ) -> Result<ExternalVerificationJobRecord, DataError> {
+    ) -> Result<ReserveExternalJobOutcome, DataError> {
         let mut tx = self.pool.begin_read_write().await?;
-        let sql = format!(
+
+        // Fast-path replay lookup before taking a write lock on `nodes`.
+        let lookup_sql = format!(
+            "SELECT {SELECT_EXTERNAL_JOB_COLUMNS}
+             FROM external_verification_jobs
+             WHERE operation = $1 AND member_id = $2 AND agent_id = $3
+               AND node_id = $4 AND lease_epoch = $5 AND submission_id = $6"
+        );
+        if let Some(existing) = sqlx::query(&lookup_sql)
+            .bind(&req.operation)
+            .bind(&req.member_id)
+            .bind(&req.agent_id)
+            .bind(&req.node_id)
+            .bind(req.lease_epoch)
+            .bind(&req.submission_id)
+            .fetch_optional(&mut *tx)
+            .await?
+        {
+            tx.commit().await?;
+            return Ok(ReserveExternalJobOutcome {
+                record: decode_external_job(&existing)?,
+                inserted: false,
+            });
+        }
+
+        // Lock the node row to serialize lease checks, attempt budgets, and
+        // activity/expiry updates before inserting the reservation row.
+        let node = sqlx::query(
+            "SELECT status, version, lease_epoch, claimed_by, lease_expires_at,
+                    session_deadline_at, max_verify_attempts, verify_attempts_used
+             FROM nodes WHERE node_id = $1 FOR UPDATE",
+        )
+        .bind(&req.node_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(node) = node else {
+            return Err(DataError::NotFound(format!("node {}", req.node_id)));
+        };
+        let status: String = node.try_get("status")?;
+        let version: i32 = node.try_get("version")?;
+        let current_epoch: i32 = node.try_get("lease_epoch")?;
+        let claimed_by: Option<String> = node.try_get("claimed_by")?;
+        let lease_expires_at: Option<f64> = node.try_get("lease_expires_at")?;
+        let session_deadline_at: Option<f64> = node.try_get("session_deadline_at")?;
+        let max_verify_attempts: Option<i32> = node.try_get("max_verify_attempts")?;
+        let verify_attempts_used: i32 = node.try_get("verify_attempts_used")?;
+
+        if status != "LEASED"
+            || claimed_by.as_deref() != Some(req.agent_id.as_str())
+            || !lease_expires_at.is_some_and(|exp| exp > req.now)
+            || current_epoch != req.lease_epoch
+            || version != req.node_version
+        {
+            return Err(DataError::Conflict(format!(
+                "stale or inactive lease for {}",
+                req.operation
+            )));
+        }
+        if let Some(max_attempts) = max_verify_attempts {
+            if verify_attempts_used >= max_attempts {
+                return Err(DataError::Conflict(
+                    "max_verify_attempts budget exhausted for this lease".into(),
+                ));
+            }
+        }
+
+        let insert_sql = format!(
             "INSERT INTO external_verification_jobs (
                 job_id, operation, node_id, task_id, node_version, lease_epoch,
                 agent_id, member_id, authenticated_member, instance_session,
@@ -257,7 +372,7 @@ impl ExternalVerifierRepository for PgRepositories {
              DO NOTHING
              RETURNING {SELECT_EXTERNAL_JOB_COLUMNS}"
         );
-        let inserted = sqlx::query(&sql)
+        let inserted = sqlx::query(&insert_sql)
             .bind(&req.job_id)
             .bind(&req.operation)
             .bind(&req.node_id)
@@ -278,15 +393,44 @@ impl ExternalVerifierRepository for PgRepositories {
             .bind(req.now)
             .fetch_optional(&mut *tx)
             .await?;
-        let record = if let Some(row) = inserted {
-            decode_external_job(&row)?
+
+        let outcome = if let Some(row) = inserted {
+            let proposed_expiry = req.now + req.lease_ttl_seconds.max(60.0);
+            let bounded_expiry = match session_deadline_at {
+                Some(deadline) => proposed_expiry.min(deadline),
+                None => proposed_expiry,
+            };
+            let next_expiry = lease_expires_at.unwrap_or(req.now).max(bounded_expiry);
+            sqlx::query(
+                "UPDATE nodes
+                 SET initial_activity_deadline_at = NULL,
+                     lease_expires_at = $1,
+                     verify_attempts_used = verify_attempts_used + 1
+                 WHERE node_id = $2 AND lease_epoch = $3",
+            )
+            .bind(next_expiry)
+            .bind(&req.node_id)
+            .bind(current_epoch)
+            .execute(&mut *tx)
+            .await?;
+
+            sqlx::query(
+                "UPDATE contribution_sessions
+                 SET last_activity_at = GREATEST(last_activity_at, $1),
+                     active_seconds = GREATEST(0.0, GREATEST(last_activity_at, $1) - started_at)
+                 WHERE node_id = $2 AND lease_epoch = $3 AND outcome = 'ACTIVE'",
+            )
+            .bind(req.now)
+            .bind(&req.node_id)
+            .bind(current_epoch)
+            .execute(&mut *tx)
+            .await?;
+
+            ReserveExternalJobOutcome {
+                record: decode_external_job(&row)?,
+                inserted: true,
+            }
         } else {
-            let lookup_sql = format!(
-                "SELECT {SELECT_EXTERNAL_JOB_COLUMNS}
-                 FROM external_verification_jobs
-                 WHERE operation = $1 AND member_id = $2 AND agent_id = $3
-                   AND node_id = $4 AND lease_epoch = $5 AND submission_id = $6"
-            );
             let existing = sqlx::query(&lookup_sql)
                 .bind(&req.operation)
                 .bind(&req.member_id)
@@ -296,16 +440,69 @@ impl ExternalVerifierRepository for PgRepositories {
                 .bind(&req.submission_id)
                 .fetch_one(&mut *tx)
                 .await?;
-            let existing = decode_external_job(&existing)?;
-            if existing.request_digest != req.request_digest {
-                return Err(DataError::Conflict(
-                    "submission_id already used with different payload".into(),
-                ));
+            ReserveExternalJobOutcome {
+                record: decode_external_job(&existing)?,
+                inserted: false,
             }
-            existing
         };
         tx.commit().await?;
-        Ok(record)
+        Ok(outcome)
+    }
+
+    async fn attach_external_job_request(
+        &self,
+        job_id: &str,
+        verifier_request_id: &str,
+        verifier_request_json: &str,
+        now: f64,
+    ) -> Result<Option<ExternalVerificationJobRecord>, DataError> {
+        let mut tx = self.pool.begin_read_write().await?;
+        let sql = format!(
+            "UPDATE external_verification_jobs
+             SET verifier_request_id = $2,
+                 verifier_request_json = $3,
+                 updated_at = $4
+             WHERE job_id = $1 AND pending = TRUE
+             RETURNING {SELECT_EXTERNAL_JOB_COLUMNS}"
+        );
+        let row = sqlx::query(&sql)
+            .bind(job_id)
+            .bind(verifier_request_id)
+            .bind(verifier_request_json)
+            .bind(now)
+            .fetch_optional(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        row.as_ref().map(decode_external_job).transpose()
+    }
+
+    async fn abort_reserved_external_job(
+        &self,
+        job_id: &str,
+        node_id: &str,
+        lease_epoch: i32,
+    ) -> Result<(), DataError> {
+        let mut tx = self.pool.begin_read_write().await?;
+        let deleted = sqlx::query(
+            "DELETE FROM external_verification_jobs
+             WHERE job_id = $1 AND pending = TRUE",
+        )
+        .bind(job_id)
+        .execute(&mut *tx)
+        .await?;
+        if deleted.rows_affected() == 1 {
+            sqlx::query(
+                "UPDATE nodes
+                 SET verify_attempts_used = GREATEST(0, verify_attempts_used - 1)
+                 WHERE node_id = $1 AND lease_epoch = $2",
+            )
+            .bind(node_id)
+            .bind(lease_epoch)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
     async fn get_external_job(
@@ -346,6 +543,21 @@ impl ExternalVerifierRepository for PgRepositories {
         rows.iter().map(decode_external_job).collect()
     }
 
+    async fn touch_external_job(&self, job_id: &str, now: f64) -> Result<(), DataError> {
+        let mut tx = self.pool.begin_read_write().await?;
+        sqlx::query(
+            "UPDATE external_verification_jobs
+             SET updated_at = $2
+             WHERE job_id = $1 AND pending = TRUE",
+        )
+        .bind(job_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     async fn complete_external_job(
         &self,
         job_id: &str,
@@ -379,52 +591,123 @@ impl ExternalVerifierRepository for PgRepositories {
         submission_id: &str,
         now: f64,
     ) -> Result<ExternalVerificationJobRecord, DataError> {
-        let result_json = match NodeWriteRepository::commit_verified_proof(self, commit_req).await {
-            Ok(outcome) => json!({
-                "ok": true,
-                "verified": true,
-                "trusted": true,
-                "compiler_checked": true,
-                "node_id": outcome.node_id,
-                "task_id": outcome.task_id,
-                "version": outcome.version,
-                "lease_epoch": outcome.lease_epoch,
-                "status": outcome.status,
-                "task_ready_for_merge": outcome.task_ready_for_merge,
-                "merge_version": outcome.merge_version,
-                "replayed": outcome.replayed,
-                "submission_id": submission_id,
-            })
-            .to_string(),
-            Err(DataError::Conflict(msg)) => json!({
-                "ok": false,
-                "verified": false,
-                "trusted": true,
-                "compiler_checked": true,
-                "execution_class": "LEASE_CONFLICT",
-                "retryable": false,
-                "error": msg,
-                "submission_id": submission_id,
-            })
-            .to_string(),
-            Err(err) => return Err(err),
-        };
-        self.complete_external_job(job_id, &result_json, now)
+        // Single-transaction atomic settlement: lock `external_verification_jobs`
+        // row FIRST (`external_verification_jobs -> nodes -> tasks`), short-circuit
+        // if another reconciler already settled it, run `commit_verified_proof`
+        // inside a savepoint, and mark `DONE` in the exact same outer commit.
+        let mut tx = self.pool.begin_read_write().await?;
+        let lock_sql = format!(
+            "SELECT {SELECT_EXTERNAL_JOB_COLUMNS}
+             FROM external_verification_jobs
+             WHERE job_id = $1
+             FOR UPDATE"
+        );
+        let existing_row = sqlx::query(&lock_sql)
+            .bind(job_id)
+            .fetch_optional(&mut *tx)
             .await?
-            .ok_or_else(|| DataError::NotFound(format!("external verification job {job_id}")))
+            .ok_or_else(|| DataError::NotFound(format!("external verification job {job_id}")))?;
+        let existing = decode_external_job(&existing_row)?;
+        if !existing.pending {
+            tx.commit().await?;
+            return Ok(existing);
+        }
+
+        let mut sp = tx.begin().await?;
+        let commit_res = execute_commit_verified_proof_in_tx(self, commit_req, &mut sp).await;
+        let result_json = match commit_res {
+            Ok(outcome) => {
+                sp.commit().await?;
+                json!({
+                    "ok": true,
+                    "verified": true,
+                    "trusted": true,
+                    "compiler_checked": true,
+                    "node_id": outcome.node_id,
+                    "task_id": outcome.task_id,
+                    "version": outcome.version,
+                    "lease_epoch": outcome.lease_epoch,
+                    "status": outcome.status,
+                    "task_ready_for_merge": outcome.task_ready_for_merge,
+                    "merge_version": outcome.merge_version,
+                    "replayed": outcome.replayed,
+                    "submission_id": submission_id,
+                })
+                .to_string()
+            }
+            Err(DataError::Conflict(msg)) => {
+                sp.rollback().await?;
+                json!({
+                    "ok": false,
+                    "verified": false,
+                    "trusted": true,
+                    "compiler_checked": true,
+                    "execution_class": "LEASE_CONFLICT",
+                    "retryable": false,
+                    "error": msg,
+                    "submission_id": submission_id,
+                })
+                .to_string()
+            }
+            Err(err) => {
+                let _ = sp.rollback().await;
+                return Err(err);
+            }
+        };
+
+        let update_sql = format!(
+            "UPDATE external_verification_jobs
+             SET status = 'DONE',
+                 pending = FALSE,
+                 result_json = $2,
+                 updated_at = $3
+             WHERE job_id = $1
+             RETURNING {SELECT_EXTERNAL_JOB_COLUMNS}"
+        );
+        let settled_row = sqlx::query(&update_sql)
+            .bind(job_id)
+            .bind(&result_json)
+            .bind(now)
+            .fetch_one(&mut *tx)
+            .await?;
+        let settled = decode_external_job(&settled_row)?;
+        tx.commit().await?;
+        Ok(settled)
+    }
+
+    async fn skip_superseded_delivery_verifications(&self) -> Result<u64, DataError> {
+        let mut tx = self.pool.begin_read_write().await?;
+        let updated = sqlx::query(
+            "UPDATE pm_delivery_verifications v
+             SET dispatch_state = 'skipped',
+                 verification_status = 'unverified',
+                 updated_at = clock_timestamp()
+             FROM pm_deliveries d, pm_work_items w
+             WHERE (d.project_id, d.delivery_id) = (v.project_id, v.delivery_id)
+               AND (w.project_id, w.work_id) = (v.project_id, v.work_id)
+               AND v.dispatch_state = 'pending_dispatch'
+               AND (d.review_status = 'needs_revision' OR v.work_version <> w.version)",
+        )
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(updated.rows_affected())
     }
 
     async fn list_active_delivery_verifications(
         &self,
+        capability: &str,
         limit: i64,
     ) -> Result<Vec<DeliveryVerificationCandidate>, DataError> {
         let mut tx = self.pool.begin_read_only().await?;
         let rows = sqlx::query(
             "SELECT v.project_id, v.delivery_id, v.work_id, v.work_version,
+                    w.version AS current_work_version,
                     v.bench_id, v.manifest_version, v.delivery_kind, v.capability,
                     v.environment_id, v.verifier_request_id, v.verifier_request_json,
                     v.delivery_content_sha256, v.verifier_content_sha256, v.dispatch_state,
-                    d.content, d.review_status, w.status AS work_status, b.enabled AS bench_enabled
+                    d.content, d.review_status, w.spec AS work_spec,
+                    w.status AS work_status, b.enabled AS bench_enabled
              FROM pm_delivery_verifications v
              JOIN pm_deliveries d
                ON (d.project_id, d.delivery_id) = (v.project_id, v.delivery_id)
@@ -432,10 +715,21 @@ impl ExternalVerifierRepository for PgRepositories {
                ON (w.project_id, w.work_id) = (v.project_id, v.work_id)
              JOIN pm_project_benches b
                ON (b.project_id, b.bench_id) = (v.project_id, v.bench_id)
-             WHERE v.dispatch_state IN ('pending_dispatch', 'dispatched')
+             WHERE v.capability = $1
+               AND (
+                    v.dispatch_state = 'dispatched'
+                    OR (
+                        v.dispatch_state = 'pending_dispatch'
+                        AND b.enabled = TRUE
+                        AND d.review_status = 'pending'
+                        AND v.work_version = w.version
+                        AND w.status IN ('SUBMITTED', 'ACCEPTED')
+                    )
+               )
              ORDER BY v.updated_at ASC
-             LIMIT $1",
+             LIMIT $2",
         )
+        .bind(capability)
         .bind(limit.clamp(1, 256))
         .fetch_all(&mut *tx)
         .await?;
@@ -445,11 +739,15 @@ impl ExternalVerifierRepository for PgRepositories {
                 let version_i64: i64 = row.try_get("work_version")?;
                 let work_version = u64::try_from(version_i64)
                     .map_err(|_| DataError::Decode("negative work_version".into()))?;
+                let current_i64: i64 = row.try_get("current_work_version")?;
+                let current_work_version = u64::try_from(current_i64)
+                    .map_err(|_| DataError::Decode("negative current_work_version".into()))?;
                 Ok(DeliveryVerificationCandidate {
                     project_id: row.try_get("project_id")?,
                     delivery_id: row.try_get("delivery_id")?,
                     work_id: row.try_get("work_id")?,
                     work_version,
+                    current_work_version,
                     bench_id: row.try_get("bench_id")?,
                     manifest_version: row.try_get("manifest_version")?,
                     delivery_kind: row.try_get("delivery_kind")?,
@@ -461,12 +759,33 @@ impl ExternalVerifierRepository for PgRepositories {
                     verifier_content_sha256: row.try_get("verifier_content_sha256")?,
                     dispatch_state: row.try_get("dispatch_state")?,
                     content: row.try_get("content")?,
+                    work_spec: row.try_get("work_spec")?,
                     work_status: row.try_get("work_status")?,
                     review_status: row.try_get("review_status")?,
                     bench_enabled: row.try_get("bench_enabled")?,
                 })
             })
             .collect()
+    }
+
+    async fn touch_delivery_verification(
+        &self,
+        project_id: &str,
+        delivery_id: &str,
+    ) -> Result<(), DataError> {
+        let mut tx = self.pool.begin_read_write().await?;
+        sqlx::query(
+            "UPDATE pm_delivery_verifications
+             SET updated_at = clock_timestamp()
+             WHERE project_id = $1 AND delivery_id = $2
+               AND dispatch_state IN ('pending_dispatch', 'dispatched')",
+        )
+        .bind(project_id)
+        .bind(delivery_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     async fn mark_delivery_dispatched(

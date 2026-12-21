@@ -3,6 +3,7 @@
 
 use crate::PublicVerificationJobRecord;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 /// Frozen statement and imports of a prerequisite node (`depends_on`) required
 /// to assemble a standalone Lean 4 leaf verification file.
@@ -24,6 +25,9 @@ pub struct LeafVerificationContext {
     pub status: String,
     pub claimed_by: Option<String>,
     pub lease_expires_at: Option<f64>,
+    pub max_verify_attempts: Option<i32>,
+    pub verify_attempts_used: i32,
+    pub session_deadline_at: Option<f64>,
     pub statement: String,
     pub node_imports: Vec<String>,
     pub task_imports: Vec<String>,
@@ -82,7 +86,8 @@ impl ExternalVerificationJobRecord {
     }
 }
 
-/// Parameters required to insert a new `external_verification_jobs` dispatch row.
+/// Parameters required to atomically reserve a new `external_verification_jobs`
+/// dispatch row and update node lease activity / verification attempt budgets.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CreateExternalVerificationJobRequest {
     pub job_id: String,
@@ -102,17 +107,27 @@ pub struct CreateExternalVerificationJobRequest {
     pub verifier_target: String,
     pub verifier_request_id: String,
     pub verifier_request_json: String,
+    pub lease_ttl_seconds: f64,
     pub now: f64,
 }
 
+/// Result of reserving an `external_verification_jobs` row prior to outbound
+/// external verifier dispatch.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReserveExternalJobOutcome {
+    pub record: ExternalVerificationJobRecord,
+    pub inserted: bool,
+}
+
 /// Active v4 project delivery verification candidate joined with its delivery
-/// content and work metadata.
+/// content and authoritative work metadata (`pm_work_items.spec` & `version`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeliveryVerificationCandidate {
     pub project_id: String,
     pub delivery_id: String,
     pub work_id: String,
     pub work_version: u64,
+    pub current_work_version: u64,
     pub bench_id: String,
     pub manifest_version: String,
     pub delivery_kind: String,
@@ -124,6 +139,7 @@ pub struct DeliveryVerificationCandidate {
     pub verifier_content_sha256: Option<String>,
     pub dispatch_state: String,
     pub content: String,
+    pub work_spec: Value,
     pub work_status: String,
     pub review_status: String,
     pub bench_enabled: bool,

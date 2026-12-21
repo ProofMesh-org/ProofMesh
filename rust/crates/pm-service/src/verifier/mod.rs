@@ -32,11 +32,13 @@ pub struct McpProofDispatchInput {
     pub member_id: String,
     pub authenticated_member: Option<String>,
     pub instance_session: Option<String>,
+    pub primary_role: Option<String>,
     pub lease_epoch: Option<i32>,
     pub submission_id: Option<String>,
     pub explicit_submission: bool,
     pub request_digest: String,
     pub payload_json: String,
+    pub lease_ttl_seconds: f64,
     pub now: f64,
 }
 

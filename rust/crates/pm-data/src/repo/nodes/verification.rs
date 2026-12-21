@@ -124,13 +124,27 @@ pub(super) async fn commit_in_transaction(
     req: &CommitVerifiedProofRequest,
     mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
 ) -> Result<CommitVerifiedProofOutcome, DataError> {
+    let outcome = execute_commit_verified_proof_in_tx(repo, req, &mut tx).await?;
+    tx.commit().await?;
+    Ok(outcome)
+}
+
+/// Executes the leaf-proof commit inside the caller's open PostgreSQL
+/// transaction (or savepoint) without committing the outer transaction.
+/// Global lock order: callers locking `external_verification_jobs` must do so
+/// before acquiring `nodes` -> `tasks` here.
+pub(crate) async fn execute_commit_verified_proof_in_tx(
+    repo: &PgRepositories,
+    req: &CommitVerifiedProofRequest,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> Result<CommitVerifiedProofOutcome, DataError> {
     let started = Instant::now();
     let row = sqlx::query(
         "SELECT task_id, status, version, lease_epoch, claimed_by, lease_expires_at
          FROM nodes WHERE node_id = $1 FOR UPDATE",
     )
     .bind(&req.node_id)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut **tx)
     .await?;
     let Some(row) = row else {
         return Err(DataError::NotFound(format!("node {}", req.node_id)));
@@ -152,11 +166,10 @@ pub(super) async fn commit_in_transaction(
             lease_epoch: req.lease_epoch,
             submission_id: sub_id,
         };
-        if let Some(cached_json) = check_receipt_replay(&mut tx, &receipt_key, digest).await? {
+        if let Some(cached_json) = check_receipt_replay(tx, &receipt_key, digest).await? {
             let mut replayed: CommitVerifiedProofOutcome = serde_json::from_str(&cached_json)
                 .map_err(|e| DataError::Decode(format!("corrupt proof receipt: {e}")))?;
             replayed.replayed = true;
-            tx.commit().await?;
             return Ok(replayed);
         }
     }
@@ -182,14 +195,14 @@ pub(super) async fn commit_in_transaction(
         .bind(&req.node_id)
         .bind(current_epoch)
         .bind(version)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
     if updated.rows_affected() != 1 {
         return Err(DataError::Conflict(
             "concurrent node mutation during commit_verified_proof".into(),
         ));
     }
-    crate::summary_changes::touch_node_summary_change(&mut tx, &req.node_id, &task_id).await?;
+    crate::summary_changes::touch_node_summary_change(tx, &req.node_id, &task_id).await?;
 
     let total_tokens =
         super::effective_total_tokens(req.input_tokens, req.output_tokens, req.total_tokens);
@@ -201,7 +214,7 @@ pub(super) async fn commit_in_transaction(
         .bind(total_tokens)
         .bind(&req.node_id)
         .bind(current_epoch)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
 
     // Global lock order `nodes -> tasks`: serialize task-level terminal readiness checks
@@ -210,12 +223,12 @@ pub(super) async fn commit_in_transaction(
     let current_merge_version: i32 =
         sqlx::query_scalar("SELECT merge_version FROM tasks WHERE task_id = $1 FOR UPDATE")
             .bind(&task_id)
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut **tx)
             .await?;
 
     let non_terminal_exists: bool = sqlx::query_scalar(HAS_NON_TERMINAL_TASK_NODE)
         .bind(&task_id)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await?;
     let task_ready_for_merge = !non_terminal_exists;
     let merge_version: i32 = if task_ready_for_merge {
@@ -224,7 +237,7 @@ pub(super) async fn commit_in_transaction(
              WHERE task_id = $1 RETURNING merge_version",
         )
         .bind(&task_id)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await?
     } else {
         current_merge_version
@@ -252,16 +265,15 @@ pub(super) async fn commit_in_transaction(
             lease_epoch: current_epoch,
             submission_id: sub_id,
         };
-        insert_receipt(&mut tx, &receipt_key, digest, &encoded).await?;
+        insert_receipt(tx, &receipt_key, digest, &encoded).await?;
     }
 
     emit_notify(
-        &mut tx,
+        tx,
         &repo.notify_channel,
         &format!("node_verified:{}", req.node_id),
     )
     .await?;
-    tx.commit().await?;
     if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
         let ev = CheckpointEvent::new("data", "prover_mcp", "mcp.commit_proof.done")
             .outcome(CheckpointOutcome::Ok)

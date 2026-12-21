@@ -217,6 +217,7 @@ pub(super) fn verification_job_payload(job: &PublicVerificationJobRecord) -> Val
                     Some("ENV_FAULT") => "WORKER_ENV_FAULT",
                     Some("RESOURCE_LIMIT") => "RESOURCE_LIMIT",
                     Some("TRANSPORT") => "TRANSPORT_TIMEOUT",
+                    Some("LEASE_CONFLICT") => "LEASE_CONFLICT",
                     _ => "COMPILE_ERROR",
                 };
                 Value::String(code.into())
@@ -455,16 +456,24 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         job_id: &str,
         now: f64,
     ) -> Result<Value, NativeToolError> {
-        let job = if let Some(verifier) = &self.config.external_verifier {
-            verifier.poll_mcp_job(job_id, now).await?
+        // Authorize against the stored DB row FIRST before triggering any
+        // outbound external verifier poll or state settlement.
+        let stored = self
+            .repo
+            .get_verification_job(job_id, now)
+            .await
+            .map_err(DataError::into_domain)?
+            .ok_or_else(|| DomainError::NotFound("verification job not found".into()))?;
+        authorize_verification_job(session, &stored)?;
+        let job = if stored.pending {
+            if let Some(verifier) = &self.config.external_verifier {
+                verifier.poll_mcp_job(job_id, now).await?.unwrap_or(stored)
+            } else {
+                stored
+            }
         } else {
-            self.repo
-                .get_verification_job(job_id, now)
-                .await
-                .map_err(DataError::into_domain)?
-        }
-        .ok_or_else(|| DomainError::NotFound("verification job not found".into()))?;
-        authorize_verification_job(session, &job)?;
+            stored
+        };
         Ok(verification_job_payload(&job))
     }
 
@@ -583,11 +592,13 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                     member_id,
                     authenticated_member: session.auth.member_id.clone(),
                     instance_session: session.instance_session.clone(),
+                    primary_role: session.auth.primary_role.clone(),
                     lease_epoch: cmd.lease_epoch,
                     submission_id: cmd.submission_id,
                     explicit_submission,
                     request_digest,
                     payload_json: payload.to_string(),
+                    lease_ttl_seconds: self.config.default_lease_ttl_seconds,
                     now,
                 })
                 .await?

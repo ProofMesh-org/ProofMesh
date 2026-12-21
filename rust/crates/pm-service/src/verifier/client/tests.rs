@@ -174,10 +174,23 @@ fn verifies_signed_receipt_key_rotation_and_rejects_tampering() {
     let tampered_view = sign_view(&req, &tampered_receipt, key_v1);
     assert!(verify_signed_status(&tampered_view, &req, &[key_v1], "trusted-1").is_err());
 
-    let mut untrusted_pass = receipt;
+    let mut untrusted_pass = receipt.clone();
     untrusted_pass["trusted"] = json!(false);
     let untrusted_view = sign_view(&req, &untrusted_pass, key_v1);
     assert!(verify_signed_status(&untrusted_view, &req, &[key_v1], "trusted-1").is_err());
+
+    // `infra_fault` with `trusted: true` is permitted by pm-verifier-contract and yields `verified: false`.
+    let mut infra_receipt = receipt;
+    infra_receipt["outcome"] = json!("infra_fault");
+    infra_receipt["failure_class"] = json!("environment");
+    let infra_view = sign_view(&req, &infra_receipt, key_v1);
+    assert!(matches!(
+        verify_signed_status(&infra_view, &req, &[key_v1], "trusted-1").unwrap(),
+        TrustedJobStatus::Completed {
+            verified: false,
+            ..
+        }
+    ));
 }
 
 #[test]
@@ -352,8 +365,10 @@ async fn http_client_same_host_plan_mode_writes_atomic_plan_and_calls_v1_enqueue
 
     let req = sample_request();
     let submit_token = "submit-secret-0123456789abcdef012345";
-    let (trusted_url, trusted_reqs, trusted_handle) =
-        spawn_scripted_http_server(vec![(200, json!({"status": "enqueued"}).to_string())]);
+    let (trusted_url, trusted_reqs, trusted_handle) = spawn_scripted_http_server(vec![
+        (200, json!({"status": "enqueued"}).to_string()),
+        (404, json!({"error": "unknown_request"}).to_string()),
+    ]);
 
     let lean_bin = dir.join("lean");
     let lean_dir = dir.join("project");
@@ -392,22 +407,22 @@ async fn http_client_same_host_plan_mode_writes_atomic_plan_and_calls_v1_enqueue
     };
     let status = client.enqueue_trusted_lean(&payload).await.unwrap();
     assert_eq!(status, "enqueued");
-    trusted_handle.join().unwrap();
-
-    // Must hit `/v1/enqueue` (NOT `/v1/enqueue-lean`) with the 11-field request.
-    let t_reqs = trusted_reqs.lock().unwrap();
-    assert_eq!(t_reqs.len(), 1);
-    assert_eq!(t_reqs[0].path, "/v1/enqueue");
-    let sent_req: VerifierRequestEnvelope = serde_json::from_str(&t_reqs[0].body).unwrap();
-    assert_eq!(sent_req, req);
 
     // Plan JSON written atomically to `<plans_dir>/<sha256(request_id)>.json`,
-    // matching `pm-worker::service::plan::LeanPlan`, with no stray temp files.
+    // matching `pm-worker::service::plan::LeanPlan`, with 0640 group-readable perms.
     let expected_name = format!(
         "{}.json",
         hex::encode(Sha256::digest(req.request_id.as_bytes()))
     );
     let plan_file = dir.join(&expected_name);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&plan_file).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+    }
     let plan: Value = serde_json::from_str(&fs::read_to_string(&plan_file).unwrap()).unwrap();
     assert_eq!(plan["request"], serde_json::to_value(&req).unwrap());
     assert_eq!(plan["source"], payload.source);
@@ -426,6 +441,21 @@ async fn http_client_same_host_plan_mode_writes_atomic_plan_and_calls_v1_enqueue
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     assert_eq!(entries, vec![expected_name]);
+
+    // Terminal 404 maps to DomainError::NotFound and cleans up the staged plan file.
+    assert!(matches!(
+        client.poll_trusted_status(&req).await,
+        Err(DomainError::NotFound(_))
+    ));
+    assert!(!plan_file.exists());
+    trusted_handle.join().unwrap();
+
+    // Must hit `/v1/enqueue` (NOT `/v1/enqueue-lean`) with the 11-field request.
+    let t_reqs = trusted_reqs.lock().unwrap();
+    assert_eq!(t_reqs.len(), 2);
+    assert_eq!(t_reqs[0].path, "/v1/enqueue");
+    let sent_req: VerifierRequestEnvelope = serde_json::from_str(&t_reqs[0].body).unwrap();
+    assert_eq!(sent_req, req);
 
     let _ = fs::remove_dir_all(&dir);
 }

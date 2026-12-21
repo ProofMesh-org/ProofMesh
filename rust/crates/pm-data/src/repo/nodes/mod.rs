@@ -27,6 +27,8 @@ mod member_quota;
 mod overview;
 mod verification;
 
+pub(super) use verification::execute_commit_verified_proof_in_tx;
+
 use super::*;
 use async_trait::async_trait;
 use sqlx::{postgres::PgRow, Row};

@@ -210,8 +210,16 @@ where
             if *shutdown_rx.borrow() {
                 break;
             }
-            let mcp_settled = bridge.reconcile_pending_mcp_jobs(now_seconds()).await;
-            let v4_progressed = bridge.reconcile_delivery_verifications().await;
+            let stop_check = || *shutdown_rx.borrow();
+            let mcp_settled = bridge
+                .reconcile_pending_mcp_jobs_until(now_seconds(), &stop_check)
+                .await;
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            let v4_progressed = bridge
+                .reconcile_delivery_verifications_until(&stop_check)
+                .await;
             if mcp_settled > 0 || v4_progressed > 0 {
                 tracing::info!(
                     mcp_settled,

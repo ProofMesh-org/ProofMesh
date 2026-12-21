@@ -19,6 +19,11 @@ use std::{
 
 const SIGNING_DOMAIN: &[u8] = b"pm-verifier-v1\n";
 const MAX_RESPONSE_BYTES: usize = 262_144;
+/// Matches `pm-worker::service::plan::MAX_PLAN_BYTES` (2 MiB total JSON plan).
+pub const MAX_SAME_HOST_PLAN_BYTES: usize = 2 * 1024 * 1024;
+/// Conservative source cap leaving headroom under `pm-draft-server`'s 128 KiB
+/// `DefaultBodyLimit` after JSON escaping and `signatures` framing.
+pub const DRAFT_MAX_SOURCE_BYTES: usize = 110 * 1024;
 static PLAN_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Optional same-host local `PM_VERIFY_PLANS` configuration. When set, the Host
@@ -221,6 +226,27 @@ pub fn validate_origin(raw: &str) -> Result<String, String> {
     Ok(url.origin().ascii_serialization())
 }
 
+/// Validates loopback-only HTTP origins required for `pm-draft-server`
+/// (`/internal/drafts` must never transmit `PM_DRAFT_SUBMIT_TOKEN` off-host).
+pub fn validate_loopback_http_origin(raw: &str) -> Result<String, String> {
+    let url =
+        reqwest::Url::parse(raw).map_err(|_| format!("invalid draft verifier URL {raw:?}"))?;
+    let local = matches!(url.host_str(), Some("127.0.0.1" | "[::1]"));
+    if url.scheme() != "http"
+        || !local
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(format!(
+            "PM_DRAFT_URL must be a loopback HTTP origin (http://127.0.0.1:... or http://[::1]:...), got {raw:?}"
+        ));
+    }
+    Ok(url.origin().ascii_serialization())
+}
+
 pub fn is_valid_verifier_identifier(value: &str) -> bool {
     (1..=128).contains(&value.len())
         && !matches!(value, "." | "..")
@@ -235,6 +261,30 @@ pub fn is_valid_verifier_secret(value: &str) -> bool {
 
 pub fn is_safe_abs_path(path: &Path) -> bool {
     path.is_absolute() && !path.components().any(|c| matches!(c, Component::ParentDir))
+}
+
+/// Validates pinned Lean 4 toolchain strings matching `pm-executor::baseline`:
+/// `leanprover/lean4:v<major>.<minor>.<patch>[-rc<n>]`.
+pub fn is_valid_lean_toolchain(value: &str) -> bool {
+    let Some(version) = value.strip_prefix("leanprover/lean4:v") else {
+        return false;
+    };
+    let (core, rc) = match version.split_once("-rc") {
+        Some((c, r)) => (c, Some(r)),
+        None => (version, None),
+    };
+    let parts: Vec<&str> = core.split('.').collect();
+    if parts.len() != 3
+        || !parts
+            .iter()
+            .all(|p| !p.is_empty() && p.len() <= 6 && p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    match rc {
+        Some(r) => !r.is_empty() && r.len() <= 6 && r.bytes().all(|b| b.is_ascii_digit()),
+        None => true,
+    }
 }
 
 /// Verifies a `/v1/status` response from `pm-verifier-server` against the
@@ -325,7 +375,7 @@ pub fn verify_signed_status(
     let verified = match (outcome.as_str(), trusted, failure_class.as_deref()) {
         ("passed", true, None) => true,
         ("failed", true, Some("proof_rejected")) => false,
-        ("not_run" | "infra_fault", false, _) => false,
+        ("not_run", false, _) | ("infra_fault", _, _) => false,
         _ => {
             return Err(DomainError::Internal(
                 "external verifier receipt has invalid outcome/trust combination".into(),
@@ -342,10 +392,18 @@ pub fn verify_signed_status(
     })
 }
 
-fn write_same_host_lean_plan(
+fn same_host_plan_path(plans_dir: &Path, request_id: &str) -> PathBuf {
+    let file_name = format!(
+        "{}.json",
+        hex::encode(Sha256::digest(request_id.as_bytes()))
+    );
+    plans_dir.join(file_name)
+}
+
+fn write_same_host_lean_plan_sync(
     cfg: &SameHostPlanConfig,
     payload: &VerifierLeanPayload,
-) -> Result<(), DomainError> {
+) -> Result<PathBuf, DomainError> {
     if !is_safe_abs_path(&cfg.plans_dir) {
         return Err(DomainError::Internal(
             "invalid same-host plans directory".into(),
@@ -373,12 +431,17 @@ fn write_same_host_lean_plan(
     let mut bytes = serde_json::to_vec(&plan)
         .map_err(|err| DomainError::Internal(format!("serialize lean plan: {err}")))?;
     bytes.push(b'\n');
+    if bytes.len() > MAX_SAME_HOST_PLAN_BYTES {
+        return Err(DomainError::BadRequest(format!(
+            "assembled same-host Lean plan exceeds {MAX_SAME_HOST_PLAN_BYTES} bytes"
+        )));
+    }
 
-    let file_name = format!(
-        "{}.json",
-        hex::encode(Sha256::digest(payload.request.request_id.as_bytes()))
-    );
-    let final_path = cfg.plans_dir.join(&file_name);
+    let final_path = same_host_plan_path(&cfg.plans_dir, &payload.request.request_id);
+    let file_name = final_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("plan.json");
     let pid = std::process::id();
     let mut attempt = 0u32;
     let (temp_path, mut file) = loop {
@@ -395,7 +458,7 @@ fn write_same_host_lean_plan(
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+            opts.mode(0o640);
         }
         match opts.open(&candidate) {
             Ok(file) => break (candidate, file),
@@ -417,13 +480,44 @@ fn write_same_host_lean_plan(
             "failed to write same-host plan: {err}"
         )));
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Apply 0o640 explicitly so a restrictive process umask (e.g. systemd
+        // `UMask=0077`) does not block a shared-group `pm-worker` UID from
+        // reading the staged plan file.
+        if let Err(err) = fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o640)) {
+            let _ = fs::remove_file(&temp_path);
+            return Err(DomainError::ServiceUnavailable(format!(
+                "failed to set same-host plan permissions: {err}"
+            )));
+        }
+    }
     if let Err(err) = fs::rename(&temp_path, &final_path) {
         let _ = fs::remove_file(&temp_path);
         return Err(DomainError::ServiceUnavailable(format!(
             "failed to commit same-host plan: {err}"
         )));
     }
-    Ok(())
+    Ok(final_path)
+}
+
+async fn write_same_host_lean_plan(
+    cfg: &SameHostPlanConfig,
+    payload: &VerifierLeanPayload,
+) -> Result<PathBuf, DomainError> {
+    let cfg = cfg.clone();
+    let payload = payload.clone();
+    tokio::task::spawn_blocking(move || write_same_host_lean_plan_sync(&cfg, &payload))
+        .await
+        .map_err(|err| DomainError::Internal(format!("same-host plan task failed: {err}")))?
+}
+
+async fn remove_same_host_plan(path: PathBuf) {
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = fs::remove_file(path);
+    })
+    .await;
 }
 
 /// Production HTTP client for `pm-verifier-server` and `pm-draft-server`.
@@ -443,48 +537,30 @@ impl HttpExternalVerifier {
         Ok(Self { http, config })
     }
 
-    async fn read_bounded_json(mut response: reqwest::Response) -> Result<Value, DomainError> {
+    async fn read_bounded_bytes(
+        mut response: reqwest::Response,
+        limit: usize,
+    ) -> Result<Vec<u8>, DomainError> {
         let mut bytes = Vec::new();
         while let Some(chunk) = response
             .chunk()
             .await
             .map_err(|_| DomainError::ServiceUnavailable("external verifier read failed".into()))?
         {
-            if bytes.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
-                return Err(DomainError::Internal(
+            if bytes.len().saturating_add(chunk.len()) > limit {
+                return Err(DomainError::ServiceUnavailable(
                     "external verifier response exceeded size limit".into(),
                 ));
             }
             bytes.extend_from_slice(&chunk);
         }
-        serde_json::from_slice(&bytes)
-            .map_err(|_| DomainError::Internal("external verifier returned invalid JSON".into()))
+        Ok(bytes)
     }
 
-    async fn post_json(
-        &self,
-        url: &str,
-        bearer: &str,
-        body: &Value,
-    ) -> Result<(u16, Value), DomainError> {
-        let raw = serde_json::to_vec(body)
-            .map_err(|err| DomainError::Internal(format!("serialize verifier body: {err}")))?;
-        let resp = self
-            .http
-            .post(url)
-            .bearer_auth(bearer)
-            .header("content-type", "application/json")
-            .body(raw)
-            .send()
-            .await
-            .map_err(|_| DomainError::ServiceUnavailable("external verifier unreachable".into()))?;
-        let status = resp.status().as_u16();
-        let json = if status == 200 {
-            Self::read_bounded_json(resp).await?
-        } else {
-            Value::Null
-        };
-        Ok((status, json))
+    async fn read_bounded_json(response: reqwest::Response) -> Result<Value, DomainError> {
+        let bytes = Self::read_bounded_bytes(response, MAX_RESPONSE_BYTES).await?;
+        serde_json::from_slice(&bytes)
+            .map_err(|_| DomainError::Internal("external verifier returned invalid JSON".into()))
     }
 
     fn trusted(&self) -> Result<&TrustedVerifierConfig, DomainError> {
@@ -497,6 +573,37 @@ impl HttpExternalVerifier {
         self.config.draft.as_ref().ok_or_else(|| {
             DomainError::ServiceUnavailable("volunteer draft verifier is not configured".into())
         })
+    }
+
+    async fn post_json(
+        &self,
+        url: &str,
+        bearer: &str,
+        body: &Value,
+    ) -> Result<(u16, Value), DomainError> {
+        let encoded = serde_json::to_vec(body)
+            .map_err(|err| DomainError::Internal(format!("serialize verifier payload: {err}")))?;
+        let resp = self
+            .http
+            .post(url)
+            .bearer_auth(bearer)
+            .header("content-type", "application/json")
+            .body(encoded)
+            .send()
+            .await
+            .map_err(|_| {
+                DomainError::ServiceUnavailable("external verifier request failed".into())
+            })?;
+        let status = resp.status().as_u16();
+        if matches!(status, 200..=202) {
+            let parsed = Self::read_bounded_json(resp).await?;
+            return Ok((status, parsed));
+        }
+        if let Ok(err_bytes) = Self::read_bounded_bytes(resp, 4096).await {
+            let snippet = String::from_utf8_lossy(&err_bytes);
+            tracing::warn!(status, body = %snippet.chars().take(256).collect::<String>(), "external verifier non-success response");
+        }
+        Ok((status, Value::Null))
     }
 }
 
@@ -519,8 +626,14 @@ impl ExternalVerifierApi for HttpExternalVerifier {
     ) -> Result<String, DomainError> {
         let cfg = self.trusted()?;
         if let Some(local_plans) = &cfg.same_host_plans {
-            write_same_host_lean_plan(local_plans, payload)?;
-            return self.enqueue_trusted_request(&payload.request).await;
+            let plan_path = write_same_host_lean_plan(local_plans, payload).await?;
+            match self.enqueue_trusted_request(&payload.request).await {
+                Ok(status) => return Ok(status),
+                Err(err) => {
+                    remove_same_host_plan(plan_path).await;
+                    return Err(err);
+                }
+            }
         }
         let body = serde_json::to_value(payload)
             .map_err(|err| DomainError::Internal(format!("serialize lean payload: {err}")))?;
@@ -532,11 +645,11 @@ impl ExternalVerifierApi for HttpExternalVerifier {
             )
             .await?;
         match status {
-            200 => Ok(reply["status"].as_str().unwrap_or("enqueued").to_owned()),
+            200..=202 => Ok(reply["status"].as_str().unwrap_or("enqueued").to_owned()),
             409 => Err(DomainError::Conflict(
                 "external verifier request conflict".into(),
             )),
-            400 | 422 => Err(DomainError::BadRequest(
+            400 | 413 | 422 => Err(DomainError::BadRequest(
                 "external verifier rejected verification request".into(),
             )),
             _ => Err(DomainError::ServiceUnavailable(format!(
@@ -556,11 +669,11 @@ impl ExternalVerifierApi for HttpExternalVerifier {
             .post_json(&format!("{}/v1/enqueue", cfg.url), &cfg.submit_token, &body)
             .await?;
         match status {
-            200 => Ok(reply["status"].as_str().unwrap_or("enqueued").to_owned()),
+            200..=202 => Ok(reply["status"].as_str().unwrap_or("enqueued").to_owned()),
             409 => Err(DomainError::Conflict(
                 "external verifier request conflict".into(),
             )),
-            400 | 422 => Err(DomainError::BadRequest(
+            400 | 413 | 422 => Err(DomainError::BadRequest(
                 "external verifier rejected verification request".into(),
             )),
             _ => Err(DomainError::ServiceUnavailable(format!(
@@ -581,17 +694,45 @@ impl ExternalVerifierApi for HttpExternalVerifier {
                 &json!({ "request_id": request.request_id }),
             )
             .await?;
-        if status != 200 {
-            return Err(DomainError::ServiceUnavailable(format!(
-                "external verifier status failed with HTTP {status}"
-            )));
+        match status {
+            200 => {}
+            404 => {
+                if let Some(local_plans) = &cfg.same_host_plans {
+                    remove_same_host_plan(same_host_plan_path(
+                        &local_plans.plans_dir,
+                        &request.request_id,
+                    ))
+                    .await;
+                }
+                return Err(DomainError::NotFound(
+                    "external verifier request not found".into(),
+                ));
+            }
+            _ => {
+                return Err(DomainError::ServiceUnavailable(format!(
+                    "external verifier status failed with HTTP {status}"
+                )));
+            }
         }
         let mut keys = Vec::with_capacity(1 + cfg.fallback_receipt_keys.len());
         keys.push(cfg.receipt_key.as_str());
         for fallback in &cfg.fallback_receipt_keys {
             keys.push(fallback.as_str());
         }
-        verify_signed_status(&reply, request, &keys, &cfg.worker_id)
+        let parsed = verify_signed_status(&reply, request, &keys, &cfg.worker_id)?;
+        if matches!(
+            parsed,
+            TrustedJobStatus::Completed { .. } | TrustedJobStatus::Exhausted
+        ) {
+            if let Some(local_plans) = &cfg.same_host_plans {
+                remove_same_host_plan(same_host_plan_path(
+                    &local_plans.plans_dir,
+                    &request.request_id,
+                ))
+                .await;
+            }
+        }
+        Ok(parsed)
     }
 
     async fn submit_draft(
@@ -611,19 +752,29 @@ impl ExternalVerifierApi for HttpExternalVerifier {
                 &body,
             )
             .await?;
-        if status != 200 {
-            return Err(DomainError::ServiceUnavailable(format!(
+        match status {
+            200..=202 => reply["request_id"]
+                .as_str()
+                .filter(|id| is_valid_verifier_identifier(id))
+                .map(ToOwned::to_owned)
+                .ok_or_else(|| {
+                    DomainError::Internal("draft verifier returned invalid request_id".into())
+                }),
+            400 | 413 | 422 => Err(DomainError::BadRequest(format!(
+                "volunteer draft verifier rejected draft (HTTP {status})"
+            ))),
+            _ => Err(DomainError::ServiceUnavailable(format!(
                 "volunteer draft verifier submit failed with HTTP {status}"
-            )));
+            ))),
         }
-        reply["request_id"]
-            .as_str()
-            .filter(|id| !id.is_empty())
-            .map(ToOwned::to_owned)
-            .ok_or_else(|| DomainError::Internal("draft verifier missing request_id".into()))
     }
 
     async fn poll_draft_status(&self, request_id: &str) -> Result<DraftJobStatus, DomainError> {
+        if !is_valid_verifier_identifier(request_id) {
+            return Err(DomainError::Internal(
+                "invalid stored draft request_id".into(),
+            ));
+        }
         let cfg = self.draft()?;
         let resp = self
             .http

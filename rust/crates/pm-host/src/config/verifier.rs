@@ -3,11 +3,12 @@
 
 use pm_service::verifier::{
     client::{
-        is_safe_abs_path, is_valid_verifier_identifier, is_valid_verifier_secret, validate_origin,
+        is_safe_abs_path, is_valid_lean_toolchain, is_valid_verifier_identifier,
+        is_valid_verifier_secret, validate_loopback_http_origin, validate_origin,
     },
     DraftVerifierConfig, ExternalVerifierConfig, SameHostPlanConfig, TrustedVerifierConfig,
 };
-use std::{path::PathBuf, time::Duration};
+use std::{collections::BTreeSet, path::PathBuf, time::Duration};
 
 const DEFAULT_CAPABILITY: &str = "lean4:l1";
 const DEFAULT_ENVIRONMENT: &str = "lean436";
@@ -84,6 +85,12 @@ fn parse_same_host_plans(
         || !lake.as_deref().is_none_or(is_safe_abs_path)
     {
         return Err("same-host PM_VERIFY_* paths must be absolute without '..'".into());
+    }
+    if !is_valid_lean_toolchain(&toolchain) {
+        return Err(
+            "PM_VERIFY_LEAN_TOOLCHAIN must match leanprover/lean4:v<major>.<minor>.<patch>[-rc<n>]"
+                .into(),
+        );
     }
     if !is_lower_hex(&manifest_sha256, 64) {
         return Err("PM_VERIFY_LAKE_MANIFEST_SHA256 must be 64 lowercase hex characters".into());
@@ -181,7 +188,14 @@ fn parse_trusted(
 
     let mut fallback_receipt_keys = Vec::new();
     if let Some(raw) = fallback_raw {
-        for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        for entry in raw.split(',') {
+            let part = entry.trim();
+            if part.is_empty() {
+                return Err(
+                    "PM_VERIFY_RECEIPT_FALLBACK_KEYS must not contain empty comma-separated entries"
+                        .into(),
+                );
+            }
             if !is_valid_verifier_secret(part) || part == submit_token {
                 return Err(
                     "each PM_VERIFY_RECEIPT_FALLBACK_KEYS entry must be >= 32 ASCII graphic chars and distinct from submit token"
@@ -197,6 +211,12 @@ fn parse_trusted(
     if !is_valid_verifier_identifier(&capability) || !is_valid_verifier_identifier(&environment_id)
     {
         return Err("invalid PM_VERIFY_CAPABILITY or PM_VERIFY_ENVIRONMENT".into());
+    }
+    if same_host_plans.is_some() && !matches!(capability.as_str(), "lean4:l1" | "lean4:l1-glue") {
+        return Err(
+            "same-host PM_VERIFY_PLANS requires PM_VERIFY_CAPABILITY to be lean4:l1 or lean4:l1-glue"
+                .into(),
+        );
     }
 
     Ok(Some(TrustedVerifierConfig {
@@ -219,8 +239,10 @@ fn parse_draft(
     if url.is_none() && submit_token.is_none() {
         return Ok(None);
     }
+    // `pm-draft-server` binds loopback-only; never allow off-host HTTPS origins
+    // that could transmit the server-private `PM_DRAFT_SUBMIT_TOKEN` over the network.
     let url =
-        validate_origin(&url.ok_or_else(|| {
+        validate_loopback_http_origin(&url.ok_or_else(|| {
             "PM_DRAFT_URL is required when PM_DRAFT_SUBMIT_TOKEN is set".to_owned()
         })?)?;
     let submit_token = submit_token
@@ -240,18 +262,41 @@ pub(crate) fn parse_external_verifier(
     let trusted = parse_trusted(lookup)?;
     let draft = parse_draft(lookup)?;
     let interval_raw = nonempty(lookup, "PM_VERIFY_RECONCILE_INTERVAL_MS");
-    if trusted.is_none() && draft.is_none() {
-        return Ok(None);
-    }
     let interval_ms = match interval_raw {
-        Some(raw) => raw
-            .parse::<u64>()
-            .map_err(|_| format!("invalid PM_VERIFY_RECONCILE_INTERVAL_MS {raw:?}"))?,
+        Some(ref raw) => {
+            let parsed = raw
+                .parse::<u64>()
+                .map_err(|_| format!("invalid PM_VERIFY_RECONCILE_INTERVAL_MS {raw:?}"))?;
+            if !(100..=60_000).contains(&parsed) {
+                return Err("PM_VERIFY_RECONCILE_INTERVAL_MS must be between 100 and 60000".into());
+            }
+            parsed
+        }
         None => DEFAULT_RECONCILE_INTERVAL_MS,
     };
-    if !(100..=60_000).contains(&interval_ms) {
-        return Err("PM_VERIFY_RECONCILE_INTERVAL_MS must be between 100 and 60000".into());
+
+    if trusted.is_none() && draft.is_none() {
+        if interval_raw.is_some() {
+            return Err(
+                "PM_VERIFY_RECONCILE_INTERVAL_MS requires PM_VERIFY_* or PM_DRAFT_* to be configured"
+                    .into(),
+            );
+        }
+        return Ok(None);
     }
+
+    if let (Some(t), Some(d)) = (&trusted, &draft) {
+        let mut trusted_secrets = BTreeSet::new();
+        trusted_secrets.insert(t.submit_token.as_str());
+        trusted_secrets.insert(t.receipt_key.as_str());
+        for fallback in &t.fallback_receipt_keys {
+            trusted_secrets.insert(fallback.as_str());
+        }
+        if trusted_secrets.contains(d.submit_token.as_str()) {
+            return Err("PM_DRAFT_SUBMIT_TOKEN must be distinct from PM_VERIFY_* secrets".into());
+        }
+    }
+
     Ok(Some(ExternalVerifierConfig {
         trusted,
         draft,
