@@ -1,13 +1,13 @@
 {
   "schema": 1,
-  "client_version": "3.0.1.dev0+ge973aee2785e",
+  "client_version": "3.0.1.dev0+g4f9fa7b53f9e",
   "contract": {
     "min": 1,
     "max": 1
   },
   "files": {
     "client.pyz": {
-      "sha256": "830ac7fb76b388122005e662e37b15adf8afe2a64661fb6024e134a3b7f461c6",
+      "sha256": "0e6da0ad7ebb60fc97d40a57a3b40ebecd3d1ad6e774d9d24fcc311cfaa5392d",
       "size": 23433
     },
     "install.sh": {
@@ -20,5 +20,5 @@
     }
   },
   "channel": "dev",
-  "engine_commit": "e973aee2785ec85a6e4a8e8ab91dbab5c2f6ed96"
+  "engine_commit": "4f9fa7b53f9e54bb48fff2d1c371391be419bfa7"
 }
