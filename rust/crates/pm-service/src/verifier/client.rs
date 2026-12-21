@@ -373,7 +373,8 @@ pub fn verify_signed_status(
     let failure_class = receipt["failure_class"].as_str().map(ToOwned::to_owned);
 
     let verified = match (outcome.as_str(), trusted, failure_class.as_deref()) {
-        ("passed", true, None) => true,
+        // Lab Runner passes are valid experiment outcomes, not verified proofs.
+        ("passed", true, None) => super::is_lean_l1_capability(&expected_request.capability),
         ("failed", true, Some("proof_rejected")) => false,
         ("not_run", false, _) | ("infra_fault", _, _) => false,
         _ => {
@@ -605,6 +606,47 @@ impl HttpExternalVerifier {
         }
         Ok((status, Value::Null))
     }
+
+    async fn post_enqueue(
+        &self,
+        endpoint: &str,
+        request: &VerifierRequestEnvelope,
+        body: &Value,
+    ) -> Result<String, DomainError> {
+        let cfg = self.trusted()?;
+        let url = format!("{}/v1/{endpoint}", cfg.url);
+        let error = match self.post_json(&url, &cfg.submit_token, body).await {
+            Ok((200..=202, reply)) => {
+                return Ok(reply["status"].as_str().unwrap_or("enqueued").to_owned());
+            }
+            Ok((409, _)) => {
+                return Err(DomainError::Conflict(
+                    "external verifier request conflict".into(),
+                ))
+            }
+            Ok((400 | 413 | 422, _)) => {
+                return Err(DomainError::BadRequest(
+                    "external verifier rejected verification request".into(),
+                ))
+            }
+            Ok((status, _)) => {
+                let error = DomainError::ServiceUnavailable(format!(
+                    "external verifier enqueue failed with HTTP {status}"
+                ));
+                if status < 500 {
+                    return Err(error);
+                }
+                error
+            }
+            Err(error) => error,
+        };
+        // A lost response or proxy failure can hide a successful enqueue. Only
+        // acknowledge it if the verifier confirms the original request binding.
+        match self.poll_trusted_status(request).await {
+            Ok(_) => Ok("enqueued".into()),
+            Err(_) => Err(error),
+        }
+    }
 }
 
 #[async_trait]
@@ -637,49 +679,17 @@ impl ExternalVerifierApi for HttpExternalVerifier {
         }
         let body = serde_json::to_value(payload)
             .map_err(|err| DomainError::Internal(format!("serialize lean payload: {err}")))?;
-        let (status, reply) = self
-            .post_json(
-                &format!("{}/v1/enqueue-lean", cfg.url),
-                &cfg.submit_token,
-                &body,
-            )
-            .await?;
-        match status {
-            200..=202 => Ok(reply["status"].as_str().unwrap_or("enqueued").to_owned()),
-            409 => Err(DomainError::Conflict(
-                "external verifier request conflict".into(),
-            )),
-            400 | 413 | 422 => Err(DomainError::BadRequest(
-                "external verifier rejected verification request".into(),
-            )),
-            _ => Err(DomainError::ServiceUnavailable(format!(
-                "external verifier enqueue failed with HTTP {status}"
-            ))),
-        }
+        self.post_enqueue("enqueue-lean", &payload.request, &body)
+            .await
     }
 
     async fn enqueue_trusted_request(
         &self,
         request: &VerifierRequestEnvelope,
     ) -> Result<String, DomainError> {
-        let cfg = self.trusted()?;
         let body = serde_json::to_value(request)
             .map_err(|err| DomainError::Internal(format!("serialize request: {err}")))?;
-        let (status, reply) = self
-            .post_json(&format!("{}/v1/enqueue", cfg.url), &cfg.submit_token, &body)
-            .await?;
-        match status {
-            200..=202 => Ok(reply["status"].as_str().unwrap_or("enqueued").to_owned()),
-            409 => Err(DomainError::Conflict(
-                "external verifier request conflict".into(),
-            )),
-            400 | 413 | 422 => Err(DomainError::BadRequest(
-                "external verifier rejected verification request".into(),
-            )),
-            _ => Err(DomainError::ServiceUnavailable(format!(
-                "external verifier enqueue failed with HTTP {status}"
-            ))),
-        }
+        self.post_enqueue("enqueue", request, &body).await
     }
 
     async fn poll_trusted_status(

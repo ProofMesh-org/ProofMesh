@@ -19,6 +19,10 @@ pub use client::{
 };
 pub use reconciler::ExternalVerifierBridge;
 
+fn is_lean_l1_capability(capability: &str) -> bool {
+    matches!(capability, "lean4:l1" | "lean4:l1-glue")
+}
+
 /// Normalized input handed from `McpService::deliver_proof` into the external
 /// verifier runtime.
 #[derive(Debug, Clone)]

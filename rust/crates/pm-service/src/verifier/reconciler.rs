@@ -9,7 +9,7 @@ use super::{
         is_valid_verifier_identifier, DraftJobStatus, ExternalVerifierApi, TrustedJobStatus,
         VerifierLeanPayload, VerifierRequestEnvelope, DRAFT_MAX_SOURCE_BYTES,
     },
-    ExternalVerifierRuntime, McpProofDispatchInput,
+    is_lean_l1_capability, ExternalVerifierRuntime, McpProofDispatchInput,
 };
 use async_trait::async_trait;
 use pm_data::{DataError, ExternalVerifierRepository};
@@ -21,7 +21,8 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
-const RESERVED_DRAFT_TIMEOUT_SECS: f64 = 30.0;
+// Allow the verifier HTTP call (15s timeout) to finish before crash recovery.
+const DISPATCH_TIMEOUT_SECS: f64 = 30.0;
 
 fn random_job_id() -> Result<String, DomainError> {
     let mut bytes = [0u8; 16];
@@ -72,10 +73,6 @@ fn job_is_retryable_failure(job: &ExternalVerificationJobRecord) -> bool {
         })
 }
 
-fn is_lean_l1_capability(capability: &str) -> bool {
-    matches!(capability, "lean4:l1" | "lean4:l1-glue")
-}
-
 /// Bridges `ExternalVerifierRepository` (PG16) and `ExternalVerifierApi`
 /// (trusted `pm-verifier-server` + optional volunteer `pm-draft-server`).
 pub struct ExternalVerifierBridge<R> {
@@ -124,6 +121,26 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         if !job.pending {
             return Ok(job.to_public());
         }
+        // The sweeper, job reads and submission replays can all see a reservation
+        // before enqueue returns. A status lookup here would race the enqueue.
+        if job.verifier_request_id.starts_with("pending-") {
+            if now - job.created_at <= DISPATCH_TIMEOUT_SECS {
+                let _ = self.repo.touch_external_job(&job.job_id, now).await;
+                return Ok(job.to_public());
+            }
+            // A draft ID is only assigned by the server. For trusted jobs the
+            // persisted request already contains our ID, so after a crash we can
+            // recover the original receipt without enqueueing a second time.
+            if job.verifier_target == "draft" {
+                return self
+                    .complete_permanent_mcp_fault(
+                        job,
+                        "draft verifier dispatch did not complete before timeout",
+                        now,
+                    )
+                    .await;
+            }
+        }
         if job.verifier_target == "draft" {
             return self.reconcile_draft_mcp_job(job, now).await;
         }
@@ -143,20 +160,6 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     now,
                 )
                 .await;
-        }
-        // Reservation in progress on another task; expire if orphaned by a crash.
-        if job.verifier_request_id.starts_with("pending-") {
-            if now - job.created_at > RESERVED_DRAFT_TIMEOUT_SECS {
-                return self
-                    .complete_permanent_mcp_fault(
-                        job,
-                        "draft verifier dispatch did not complete before timeout",
-                        now,
-                    )
-                    .await;
-            }
-            let _ = self.repo.touch_external_job(&job.job_id, now).await;
-            return Ok(job.to_public());
         }
         match self.api.poll_draft_status(&job.verifier_request_id).await {
             Ok(DraftJobStatus::Pending) => {
@@ -542,13 +545,8 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
             && is_mathlib_only_imports(&assembled.effective_imports);
         let use_draft = draft_compatible && assembled.source.len() <= DRAFT_MAX_SOURCE_BYTES;
 
-        let (verifier_target, reserved_req_id, reserved_req_json, trusted_payload) = if use_draft {
-            (
-                "draft".to_owned(),
-                format!("pending-{}", &job_id[3..]),
-                "{}".to_owned(),
-                None,
-            )
+        let (verifier_target, reserved_req_json, trusted_payload) = if use_draft {
+            ("draft".to_owned(), "{}".to_owned(), None)
         } else {
             // `submit_proof` ALWAYS requires the trusted verifier; never route to volunteer drafts.
             let Some((trusted_cap, trusted_env)) = self.api.trusted_scope() else {
@@ -583,18 +581,13 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
             let req_json = serde_json::to_string(&req)
                 .map_err(|err| DomainError::Internal(format!("serialize request: {err}")))?;
             let lean_payload = VerifierLeanPayload {
-                request: req.clone(),
+                request: req,
                 source: assembled.source.clone(),
                 signatures: vec![assembled.signature.clone()],
                 allowed_imports: assembled.allowed_imports.clone(),
                 target_module: None,
             };
-            (
-                "trusted".to_owned(),
-                req.request_id,
-                req_json,
-                Some(lean_payload),
-            )
+            ("trusted".to_owned(), req_json, Some(lean_payload))
         };
 
         // Reserve DB row and update lease activity / attempt budget BEFORE
@@ -617,7 +610,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
                 request_digest: input.request_digest.clone(),
                 payload_json: stored_payload.to_string(),
                 verifier_target,
-                verifier_request_id: reserved_req_id,
+                verifier_request_id: format!("pending-{}", &job_id[3..]),
                 verifier_request_json: reserved_req_json,
                 lease_ttl_seconds: input.lease_ttl_seconds,
                 now: input.now,
@@ -643,25 +636,28 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
             self.api
                 .enqueue_trusted_lean(&lean_payload)
                 .await
-                .map(|_| None)
+                .map(|_| lean_payload.request.request_id)
         } else {
             self.api
                 .submit_draft(&assembled.source, &[assembled.signature])
                 .await
-                .map(Some)
         };
 
         match dispatch_res {
-            Ok(Some(draft_id)) => {
+            Ok(request_id) => {
                 let updated = self
                     .repo
-                    .attach_external_job_request(&job_id, &draft_id, "{}", input.now)
+                    .attach_external_job_request(
+                        &job_id,
+                        &request_id,
+                        &reserved.record.verifier_request_json,
+                        input.now,
+                    )
                     .await
                     .map_err(DataError::into_domain)?
                     .unwrap_or(reserved.record);
                 Ok(updated.to_public())
             }
-            Ok(None) => Ok(reserved.record.to_public()),
             Err(err) => {
                 let _ = self
                     .repo

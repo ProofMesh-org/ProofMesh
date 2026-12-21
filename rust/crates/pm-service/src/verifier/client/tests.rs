@@ -165,6 +165,20 @@ fn verifies_signed_receipt_key_rotation_and_rejects_tampering() {
         TrustedJobStatus::Completed { verified: true, .. }
     ));
 
+    // The lab result is authentic execution evidence, not a Lean proof.
+    let mut lab = req.clone();
+    lab.capability = "sample:experiment".into();
+    lab.bench_id = "sample-experiment".into();
+    let mut lab_receipt = receipt.clone();
+    lab_receipt["capability"] = json!(lab.capability);
+    lab_receipt["bench_id"] = json!(lab.bench_id);
+    let lab_view = sign_view(&lab, &lab_receipt, key_v1);
+    assert!(matches!(
+        verify_signed_status(&lab_view, &lab, &[key_v1], "trusted-1").unwrap(),
+        TrustedJobStatus::Completed { outcome, verified: false, trusted: true, .. }
+            if outcome == "passed"
+    ));
+
     // Wrong key, wrong worker, or tampered binding fails closed.
     assert!(verify_signed_status(&view, &req, &[key_v2], "trusted-1").is_err());
     assert!(verify_signed_status(&view, &req, &[key_v1], "other-worker").is_err());
@@ -250,6 +264,12 @@ async fn http_client_roundtrip_cross_host_trusted_and_draft_endpoints() {
     let (trusted_url, trusted_reqs, trusted_handle) = spawn_scripted_http_server(vec![
         (200, json!({"status": "enqueued"}).to_string()),
         (200, signed_status_body),
+        // Lost enqueue acknowledgement, then a bound queue status.
+        (502, String::new()),
+        (200, json!({"request": req, "state":"queued"}).to_string()),
+        // A missing request cannot be treated as accepted.
+        (502, String::new()),
+        (404, String::new()),
     ]);
     let (draft_url, draft_reqs, draft_handle) = spawn_scripted_http_server(vec![
         (200, json!({"request_id": "draft-1234"}).to_string()),
@@ -303,6 +323,15 @@ async fn http_client_roundtrip_cross_host_trusted_and_draft_endpoints() {
         }
     ));
 
+    assert_eq!(
+        client.enqueue_trusted_lean(&payload).await.unwrap(),
+        "enqueued"
+    );
+    assert!(matches!(
+        client.enqueue_trusted_lean(&payload).await,
+        Err(DomainError::ServiceUnavailable(_))
+    ));
+
     let draft_id = client
         .submit_draft(&payload.source, &payload.signatures)
         .await
@@ -327,7 +356,7 @@ async fn http_client_roundtrip_cross_host_trusted_and_draft_endpoints() {
     draft_handle.join().unwrap();
 
     let t_reqs = trusted_reqs.lock().unwrap();
-    assert_eq!(t_reqs.len(), 2);
+    assert_eq!(t_reqs.len(), 6);
     assert_eq!(t_reqs[0].method, "POST");
     assert_eq!(t_reqs[0].path, "/v1/enqueue-lean");
     assert_eq!(
@@ -340,7 +369,12 @@ async fn http_client_roundtrip_cross_host_trusted_and_draft_endpoints() {
         sent_payload["signatures"],
         json!(["theorem demo : 2 + 2 = 4"])
     );
-    assert_eq!(t_reqs[1].path, "/v1/status");
+    for [enqueue, status] in t_reqs.as_chunks::<2>().0 {
+        assert_eq!(enqueue.path, "/v1/enqueue-lean");
+        assert_eq!(status.path, "/v1/status");
+        let query: Value = serde_json::from_str(&status.body).unwrap();
+        assert_eq!(query["request_id"], req.request_id);
+    }
 
     let d_reqs = draft_reqs.lock().unwrap();
     assert_eq!(d_reqs.len(), 4);

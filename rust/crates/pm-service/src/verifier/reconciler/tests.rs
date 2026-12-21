@@ -353,6 +353,7 @@ struct FakeApi {
     trusted_enqueues: Mutex<Vec<String>>,
     draft_submits: Mutex<usize>,
     fail_enqueue: bool,
+    enqueue_gate: Option<tokio::sync::Notify>,
 }
 
 #[async_trait]
@@ -367,6 +368,9 @@ impl ExternalVerifierApi for FakeApi {
         &self,
         payload: &VerifierLeanPayload,
     ) -> Result<String, DomainError> {
+        if let Some(gate) = &self.enqueue_gate {
+            gate.notified().await;
+        }
         if self.fail_enqueue {
             return Err(DomainError::ServiceUnavailable("verifier down".into()));
         }
@@ -470,6 +474,7 @@ async fn submit_proof_commits_and_replays_cleanly_even_after_lease_closes() {
         trusted_enqueues: Mutex::new(vec![]),
         draft_submits: Mutex::new(0),
         fail_enqueue: false,
+        enqueue_gate: None,
     });
     let bridge = ExternalVerifierBridge::new(repo.clone(), api.clone());
 
@@ -558,6 +563,7 @@ async fn implicit_retryable_failure_allows_clean_resubmission_and_404_terminates
         trusted_enqueues: Mutex::new(vec![]),
         draft_submits: Mutex::new(0),
         fail_enqueue: false,
+        enqueue_gate: None,
     });
     let bridge = ExternalVerifierBridge::new(repo.clone(), api.clone());
 
@@ -604,6 +610,7 @@ async fn verify_draft_routes_to_draft_server_and_never_commits_and_final_fails_c
         trusted_enqueues: Mutex::new(vec![]),
         draft_submits: Mutex::new(0),
         fail_enqueue: false,
+        enqueue_gate: None,
     });
     let bridge = ExternalVerifierBridge::new(repo.clone(), api.clone());
 
@@ -719,6 +726,7 @@ async fn v4_delivery_reconciler_anchors_work_spec_skips_stale_and_defers_with_ro
         trusted_enqueues: Mutex::new(vec![]),
         draft_submits: Mutex::new(0),
         fail_enqueue: true,
+        enqueue_gate: None,
     });
     let bridge_down = ExternalVerifierBridge::new(repo.clone(), down_api);
     assert_eq!(bridge_down.reconcile_delivery_verifications().await, 1);
@@ -758,6 +766,7 @@ async fn v4_delivery_reconciler_anchors_work_spec_skips_stale_and_defers_with_ro
         trusted_enqueues: Mutex::new(vec![]),
         draft_submits: Mutex::new(0),
         fail_enqueue: false,
+        enqueue_gate: None,
     });
     let bridge_up = ExternalVerifierBridge::new(repo.clone(), up_api);
     assert_eq!(bridge_up.reconcile_delivery_verifications().await, 1);
@@ -770,4 +779,63 @@ async fn v4_delivery_reconciler_anchors_work_spec_skips_stale_and_defers_with_ro
             .get(&("alpha".into(), "del-1".into())),
         Some(&("completed".into(), "verified".into()))
     );
+}
+
+#[tokio::test]
+async fn trusted_reservation_waits_for_ack_and_recovers_if_ack_was_lost() {
+    let repo = MemRepo::default();
+    repo.0.lock().unwrap().leaf = Some(sample_leaf());
+    let api = Arc::new(FakeApi {
+        trusted_enabled: true,
+        draft_enabled: false,
+        trusted_status: Mutex::new(Err(DomainError::NotFound("not yet enqueued".into()))),
+        draft_status: Mutex::new(DraftJobStatus::Pending),
+        trusted_enqueues: Mutex::new(vec![]),
+        draft_submits: Mutex::new(0),
+        fail_enqueue: false,
+        enqueue_gate: Some(tokio::sync::Notify::new()),
+    });
+    let bridge = ExternalVerifierBridge::new(repo.clone(), api.clone());
+    let input = sample_dispatch("submit_proof", Some("slow"), &"a".repeat(64));
+    let (sent, reservation) = tokio::join!(
+        biased;
+        bridge.dispatch_mcp_proof(input.clone()),
+        async {
+            // No network acknowledgement yet. Neither the sweep, GET nor a
+            // duplicate submission should consume the transient 404.
+            let job = repo.list_pending_external_jobs(1).await.unwrap().pop().unwrap();
+            assert_eq!(bridge.reconcile_pending_mcp_jobs(102.0).await, 0);
+            assert!(bridge.poll_mcp_job(&job.job_id, 103.0).await.unwrap().unwrap().pending);
+            assert!(bridge.dispatch_mcp_proof(input).await.unwrap().pending);
+            api.enqueue_gate.as_ref().unwrap().notify_one();
+            job
+        }
+    );
+    let job = sent.unwrap();
+    assert_eq!(job.job_id, reservation.job_id);
+    let request_id = api.trusted_enqueues.lock().unwrap()[0].clone();
+    let stored = repo.get_external_job(&job.job_id).await.unwrap().unwrap();
+    assert_eq!(stored.verifier_request_id, request_id);
+    assert_eq!(api.trusted_enqueues.lock().unwrap().len(), 1);
+
+    // A crash after remote acceptance can leave only the reservation.
+    repo.0
+        .lock()
+        .unwrap()
+        .jobs
+        .insert(job.job_id.clone(), reservation);
+    *api.trusted_status.lock().unwrap() = Ok(TrustedJobStatus::Completed {
+        outcome: "passed".into(),
+        trusted: true,
+        verified: true,
+        failure_class: None,
+        receipt_json: json!({}),
+    });
+    let recovered = bridge
+        .poll_mcp_job(&job.job_id, 140.0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!recovered.pending);
+    assert_eq!(repo.0.lock().unwrap().committed_nodes.len(), 1);
 }
