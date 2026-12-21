@@ -315,9 +315,16 @@ def exercise_independent_verifier(verifier_server, image, stack):
             capability="lean4:l1",
             content_sha256=hashlib.sha256(source.encode()).hexdigest(),
         )
-        vpost("enqueue", job, worker_tok, 401)
-        assert vpost("enqueue", job, submit)["status"] == "enqueued"
-        assert vpost("enqueue", job, submit)["status"] == "replayed"
+        vpost("enqueue-lean", job, worker_tok, 401)
+        payload = dict(
+            request=job,
+            source=source,
+            signatures=["theorem demo_root : 2 + 2 <= 8"],
+            allowed_imports=[],
+            target_module=None,
+        )
+        assert vpost("enqueue-lean", payload, submit)["status"] == "enqueued"
+        assert vpost("enqueue-lean", payload, submit)["status"] == "replayed"
         vpost("complete", dict(job, outcome="passed", trusted=True), submit, 401)
         deadline = time.monotonic() + 180.0
         result = None
