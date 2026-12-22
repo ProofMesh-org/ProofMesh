@@ -1,0 +1,147 @@
+//! Recover a completed proof tree after restart, through the real gateway projection.
+use async_trait::async_trait;
+use pm_data::{GoldbachReadRepository, PgPoolConfig, PgPoolHandle, PgRepositories};
+use pm_domain::DomainError;
+use pm_service::verifier::*;
+use std::sync::{Arc, Mutex};
+
+#[derive(Default)]
+struct Verifier(Mutex<Option<VerifierLeanPayload>>);
+
+#[async_trait]
+impl ExternalVerifierApi for Verifier {
+    fn trusted_scope(&self) -> Option<(&str, &str)> {
+        Some(("lean4:l1", "lean436"))
+    }
+    fn has_draft(&self) -> bool {
+        false
+    }
+    async fn enqueue_trusted_lean(&self, p: &VerifierLeanPayload) -> Result<String, DomainError> {
+        assert!(self.0.lock().unwrap().replace(p.clone()).is_none());
+        Ok("queued".into())
+    }
+    async fn poll_trusted_status(
+        &self,
+        r: &VerifierRequestEnvelope,
+    ) -> Result<TrustedJobStatus, DomainError> {
+        let guard = self.0.lock().unwrap();
+        let Some(p) = guard.as_ref() else {
+            return Err(DomainError::NotFound("not queued".into()));
+        };
+        assert_eq!(&p.request, r);
+        Ok(TrustedJobStatus::Completed {
+            outcome: "passed".into(),
+            trusted: true,
+            verified: true,
+            failure_class: None,
+            receipt_json: serde_json::Value::Null,
+        })
+    }
+    async fn enqueue_trusted_request(
+        &self,
+        _: &VerifierRequestEnvelope,
+    ) -> Result<String, DomainError> {
+        unreachable!()
+    }
+    async fn submit_draft(&self, _: &str, _: &[String], _: bool) -> Result<String, DomainError> {
+        unreachable!()
+    }
+    async fn poll_draft_status(&self, _: &str) -> Result<DraftJobStatus, DomainError> {
+        unreachable!()
+    }
+}
+
+#[tokio::test]
+async fn preflight_recovers_terminal_dag_and_fences_stale_results() {
+    let Ok(dsn) = std::env::var("PROOFMESH_DATABASE_URL") else {
+        assert_ne!(
+            std::env::var("PROOFMESH_REQUIRE_PG_TEST").as_deref(),
+            Ok("1")
+        );
+        return;
+    };
+    let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
+        .await
+        .unwrap();
+    let mut nonce = [0u8; 8];
+    getrandom::getrandom(&mut nonce).unwrap();
+    let schema = format!("merge_{}", hex::encode(nonce));
+    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+    let pool = PgPoolHandle::connect_isolated(&PgPoolConfig::new(&dsn).with_schema(&schema))
+        .await
+        .unwrap();
+    pm_data::apply_schema_migrations(
+        &pool,
+        &pm_data::load_schema_bundle().unwrap(),
+        1_700_000_000.,
+    )
+    .await
+    .unwrap();
+    let repo = PgRepositories::new(pool.clone());
+    for statement in [
+        "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,merge_version)
+         VALUES ('L-test','Conjectures.Erdos.Test','True','[]','lean',1)",
+        "INSERT INTO nodes(task_id,node_id,parent_node_id,status,statement,imports,glue_proof,verified_body) VALUES
+         ('L-test','root',NULL,'DECOMPOSED','True','[]','by exact branch',NULL),
+         ('L-test','branch','root','DECOMPOSED','True','[]','by exact shared',NULL),
+         ('L-test','shared','root','VERIFIED','True','[]',NULL,'by trivial'),
+         ('L-test','old','root','PRUNED','False','[]',NULL,NULL)",
+        "INSERT INTO node_edges(task_id,parent_id,child_id) VALUES ('L-test','branch','shared')",
+    ] {sqlx::query(statement).execute(pool.pool()).await.unwrap();}
+    let mut stale = repo.next_merge_task("").await.unwrap().unwrap();
+    stale.merge_version += 1;
+    assert!(!repo.finish_merge(&stale, Err("stale")).await.unwrap());
+    let verifier = Arc::new(Verifier::default());
+    let bridge = || ExternalVerifierBridge::new(repo.clone(), verifier.clone());
+    bridge().reconcile_merge(&mut String::new()).await.unwrap();
+    assert!(repo
+        .goldbach_task_snapshot("L-test")
+        .await
+        .unwrap()
+        .unwrap()
+        .source
+        .is_none());
+    let payload = verifier.0.lock().unwrap().clone().unwrap();
+    assert_eq!(
+        payload.signatures,
+        ["theorem Conjectures.Erdos.Test : (True)"]
+    );
+    assert_eq!(payload.source.matches("theorem goal").count(), 3);
+    assert!(!payload.source.contains("False"));
+    if let Ok(lean) = std::env::var("PROOFMESH_TEST_LEAN") {
+        use std::io::Write;
+        let mut child = std::process::Command::new(lean)
+            .arg("--stdin")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.source.as_bytes())
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+    }
+    let current = repo.next_merge_task("").await.unwrap().unwrap();
+    bridge().reconcile_merge(&mut String::new()).await.unwrap();
+    assert!(!repo.finish_merge(&current, Err("late")).await.unwrap());
+    assert!(repo.next_merge_task("").await.unwrap().is_none());
+    assert!(repo.goldbach_candidates().await.unwrap()[0].preflight_passed);
+    let snapshot = repo
+        .goldbach_task_snapshot("L-test")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(snapshot.status, "PREFLIGHT_PASSED");
+    assert_eq!(snapshot.source.as_ref(), Some(&payload.source));
+    assert!(snapshot.source_for_format("kproof", true).is_none());
+    pool.close().await;
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+}

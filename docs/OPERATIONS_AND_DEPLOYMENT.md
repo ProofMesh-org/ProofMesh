@@ -750,3 +750,11 @@ Host 在建题时写入来源公告，在派发探索工单时写入来源事件
 2. 仅在积分服务的私有环境文件中配置 `GOLDBACH_PROOFMESH_SECRET` 与 `PROOFMESH_POINTS_URL`（HTTPS 站点根地址，默认 www.goldbach.tech）。不要给提交 checkout、成员或 Worker 传递密钥。按 deploy/proofmesh-goldbach-points.service.example 运行单个同步进程。
 3. 在提交网关专用环境中启用 `PROOFMESH_POINTS_ENABLED=1`。仅对启用后首次确认的官方通过记录建账。核对主站总榜、小时榜与个人回执。原题切换重计，同题子节点切换继续，个人报备优先。没有新鲜实例心跳或无有效原题节点的连接不代报。
 4. 查询 runtime_settings 中 goldbach_points:batch: 前缀的记录时只读取 state、next 和 failures。排查 no_weight、连续失败或长期 pending。原始快照仅供计分进程处理，禁止将库内容复制到日志或 PR。提交成功后的补绑每小时复核一次，已完成批次每日对账。单独暂停积分服务可停止全部跨站写入，网关继续排队。关闭网关开关会停止为新通过任务建账。
+
+### 纯 Rust Host 的整题预检
+
+启用 Host 后台任务和可信外部 Lean Verifier 后，Host 每五秒轮询一项已完成的 Lean 任务。任务必须处于 ACTIVE，merge_version 大于零，且所有节点都已验证、已拆分或已剪枝。重启后沿用相同的验证请求标识，可恢复切换期间遗留的任务。单文件上限为 2 MiB。
+
+预检将完整模块和冻结的根命题交给现有签名 Lean 通道。只有成功通过的整文件回执才会在同一事务中生成 FULL/lean 验证记录、写入 merged_source 并设置 PREFLIGHT_PASSED。原 Docker L2 回执仍有效。草稿、单叶 L1 和 KProof 资格相互独立。拼接错误、证明被拒或连续三次验证作业耗尽会留下 MERGE_FAILED 和 merge_error。通信中断时保留任务等待恢复。
+
+授权 Planner 调用 `GET /api/admin/goldbach` 可从 `preflight_candidates` 读取已预检的候选题号。适配器在提交前还须回读每题详情，检查主站目录、账号、提交开关、版本和可用源码。该列表本身不授予上传权限。

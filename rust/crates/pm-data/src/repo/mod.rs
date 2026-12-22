@@ -6,6 +6,8 @@ mod contribution;
 mod external_verifier;
 mod goldbach;
 mod live_cache;
+mod merge;
+pub use merge::{MergeNode, MergeTask};
 mod nodes;
 mod planner;
 mod projects;

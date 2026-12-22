@@ -3,6 +3,7 @@
 
 mod decomposition;
 mod delivery;
+mod merge;
 
 use super::{
     assembly::{assemble_leaf_obligation, is_mathlib_only_imports},

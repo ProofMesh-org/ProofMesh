@@ -156,6 +156,23 @@ async fn build_with_github(
                     shutdown_rx.clone(),
                 ));
                 if let Some((ref bridge, interval, ref wake)) = verifier_bridge {
+                    // Full-file checks must not delay leaf or delivery reconciliation.
+                    let merger = bridge.clone();
+                    let mut stop = shutdown_rx.clone();
+                    handles.push(tokio::spawn(async move {
+                        let mut cursor = String::new();
+                        let mut timer = tokio::time::interval(Duration::from_secs(5));
+                        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                        loop {
+                            tokio::select! {
+                                _ = stop.changed() => break,
+                                _ = timer.tick() => {}
+                            }
+                            if let Err(error) = merger.reconcile_merge(&mut cursor).await {
+                                tracing::warn!(%error,"full-file verifier reconciliation failed");
+                            }
+                        }
+                    }));
                     handles.push(spawn_verifier_reconciler_loop(
                         bridge.clone(),
                         interval,

@@ -14,6 +14,7 @@ use sqlx::{postgres::PgRow, Row};
 /// One plan-view candidate row.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GoldbachCandidate {
+    pub preflight_passed: bool,
     pub task_id: String,
 }
 
@@ -62,7 +63,8 @@ pub trait GoldbachReadRepository: Send + Sync {
     ) -> Result<Option<GoldbachTaskSnapshot>, DataError>;
 }
 
-const CANDIDATES: &str = "SELECT t.task_id FROM tasks t JOIN nodes n USING(task_id)
+const CANDIDATES: &str = "SELECT t.task_id, (t.status='PREFLIGHT_PASSED' AND t.merged_source IS NOT NULL)
+                    AS preflight_passed FROM tasks t JOIN nodes n USING(task_id)
                     WHERE t.backend='lean' AND t.task_id LIKE 'L-%' AND n.status IN ('DECOMPOSED','VERIFIED')
                     GROUP BY t.task_id ORDER BY (t.merged_source IS NOT NULL) DESC,t.task_id";
 
@@ -75,8 +77,8 @@ const SNAPSHOT: &str = "WITH snapshot AS MATERIALIZED (
                             WHERE v.node_id=p.node_id AND v.tier='L1' ORDER BY v.run_id DESC LIMIT 1)) AS progress,
                     FALSE AS certificate_ready,
                     (t.status='PREFLIGHT_PASSED' AND
-                       (SELECT v.backend='docker' AND v.compiler_checked!=0 AND v.guard_ok!=0 AND v.ok!=0 FROM verifications v
-                        WHERE v.node_id=n.node_id AND v.tier='L2' ORDER BY v.run_id DESC LIMIT 1)) AS preflight_ready
+                       (SELECT ((v.backend='docker' AND v.tier='L2') OR (v.backend='lean' AND v.tier='FULL')) AND v.compiler_checked!=0 AND v.guard_ok!=0 AND v.ok!=0 FROM verifications v
+                        WHERE v.node_id=n.node_id AND v.tier IN ('L2','FULL') ORDER BY v.run_id DESC LIMIT 1)) AS preflight_ready
                 FROM tasks t JOIN nodes n ON n.task_id=t.task_id AND n.parent_node_id IS NULL
                 WHERE t.task_id=$1
             )
@@ -89,6 +91,7 @@ impl DecodeRow for GoldbachCandidate {
     fn decode(row: &PgRow) -> Result<Self, DataError> {
         Ok(Self {
             task_id: row.try_get("task_id")?,
+            preflight_passed: row.try_get("preflight_passed")?,
         })
     }
 }

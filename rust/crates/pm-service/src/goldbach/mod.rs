@@ -145,7 +145,13 @@ where
             .repo
             .goldbach_candidates()
             .await
-            .map_err(DataError::into_domain)?
+            .map_err(DataError::into_domain)?;
+        let preflight_candidates = candidates
+            .iter()
+            .filter(|row| row.preflight_passed)
+            .map(|row| row.task_id.clone())
+            .collect::<Vec<_>>();
+        let candidates = candidates
             .into_iter()
             .map(|candidate| candidate.task_id)
             .collect::<Vec<_>>();
@@ -154,6 +160,7 @@ where
             "mode": mode,
             "submit_format": format,
             "candidates": candidates,
+            "preflight_candidates":preflight_candidates,
         }))
     }
 

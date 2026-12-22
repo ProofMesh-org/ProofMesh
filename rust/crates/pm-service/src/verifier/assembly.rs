@@ -12,7 +12,9 @@
 //! - Rejects `private` / `mutual` / `protected` / `export` / non-local `instance`
 //!   in helpers and normalizes `@[simp]` -> `@[local simp]` across all fragments.
 
+mod merge;
 use crate::mcp::skeleton::{check_scoped_fragment, validate_module_names, visible_lean_source};
+pub use merge::assemble_task;
 use pm_domain::{
     ChildNodeSpec, DecompositionVerificationContext, DomainError, LeafDependencyStatement,
     LeafVerificationContext,
