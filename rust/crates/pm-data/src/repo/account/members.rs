@@ -432,6 +432,38 @@ pub(super) async fn set_member_token_trusted(
     .bind(token_id)
     .fetch_one(&mut *tx)
     .await?;
+    if trusted {
+        // Keep github_members.roles aligned so #1050 token/member role intersection
+        // grants trusted_verifier instead of rejecting the promoted PAT with 401.
+        if let Some(member_row) = sqlx::query(
+            "SELECT roles FROM github_members WHERE LOWER(member_id) = LOWER($1) FOR UPDATE",
+        )
+        .bind(&current.member_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        {
+            let raw_member_roles: String = member_row.try_get("roles")?;
+            let member_roles: Vec<String> = serde_json::from_str(&raw_member_roles)
+                .map_err(|e| DataError::Decode(format!("github_members.roles: {e}")))?;
+            let member_role_set: std::collections::BTreeSet<String> =
+                member_roles.iter().cloned().collect();
+            if !pm_domain::member_allows_role(&member_role_set, "trusted_verifier") {
+                let mut next_member_roles = member_roles;
+                next_member_roles.push("trusted_verifier".to_string());
+                let (_, normalized) = validate_member_roles(&next_member_roles, None)
+                    .map_err(|e| DataError::Conflict(e.to_string()))?;
+                let member_roles_json = serde_json::to_string(&normalized)
+                    .map_err(|e| DataError::Query(format!("serialize member roles: {e}")))?;
+                sqlx::query(
+                    "UPDATE github_members SET roles = $1 WHERE LOWER(member_id) = LOWER($2)",
+                )
+                .bind(&member_roles_json)
+                .bind(&current.member_id)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+    }
     let record = decode_token_row(&row, now)?;
     tx.commit().await?;
     Ok(record)

@@ -447,8 +447,8 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     build_diagnostic_fields(ok, compiler_checked, &job.operation, detail);
                 let result_json = json!({
                     "ok": ok,
-                    "verified": verified,
-                    "trusted": trusted,
+                    "verified": !is_draft && verified,
+                    "trusted": !is_draft && trusted,
                     "draft_only": is_draft,
                     "outcome": outcome,
                     "failure_class": failure_class,

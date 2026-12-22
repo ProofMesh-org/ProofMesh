@@ -1112,3 +1112,39 @@ def test_staging_smoke_script_matrix():
         finally:
             server.shutdown()
             thread.join()
+
+
+def test_receive_fetch_sends_gzip_and_decompresses_response():
+    import gzip
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from threading import Thread
+
+    seen = []
+    payload = b'{"version":"4.0.0"}'
+
+    class GzipHandler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_GET(self):
+            seen.append(self.headers.get("Accept-Encoding"))
+            if "gzip" not in (self.headers.get("Accept-Encoding") or ""):
+                self.send_response(429)
+                self.end_headers()
+                return
+            body = gzip.compress(payload)
+            self.send_response(200)
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with HTTPServer(("127.0.0.1", 0), GzipHandler) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            assert receive.fetch(f"http://127.0.0.1:{server.server_port}/api/runtime") == payload
+            assert seen == ["gzip"]
+        finally:
+            server.shutdown()
+            thread.join()

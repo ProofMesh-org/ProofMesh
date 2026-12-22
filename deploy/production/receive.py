@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Forced SSH command. Install outside the checkout, owned by root (see README)."""
 import fcntl
+import gzip
 import hashlib
 import http.client
 import json
@@ -14,7 +15,7 @@ import tempfile
 import time
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 BASE = Path("/opt/proofmesh/production")
 PUBLIC = "https://proofmesh.goldbach.tech"
@@ -157,10 +158,14 @@ def switch(link, target):
 
 
 def fetch(url, *, timeout=5):
-    with urlopen(url, timeout=timeout) as response:
+    req = Request(url, headers={"Accept-Encoding": "gzip"})
+    with urlopen(req, timeout=timeout) as response:
         if response.url != url:
             raise ValueError("unexpected redirect")
-        return response.read()
+        body = response.read()
+        if response.headers.get("Content-Encoding", "").lower() == "gzip":
+            body = gzip.decompress(body)
+        return body
 
 
 def check_github(origin):
@@ -176,12 +181,12 @@ def check_github(origin):
     connection = http.client.HTTPSConnection if host.scheme == "https" else http.client.HTTPConnection
     client = connection(host.netloc, timeout=5)
     try:
-        client.request("GET", "/auth/github/callback")
+        client.request("GET", "/auth/github/callback", headers={"Accept-Encoding": "gzip"})
         with client.getresponse() as response:
             response.read()
             if response.status != 403:
                 raise RuntimeError("GitHub callback did not reject missing state")
-        client.request("GET", "/auth/github/start")
+        client.request("GET", "/auth/github/start", headers={"Accept-Encoding": "gzip"})
         with client.getresponse() as response:
             location = urlsplit(response.getheader("Location", ""))
             params = parse_qs(location.query)

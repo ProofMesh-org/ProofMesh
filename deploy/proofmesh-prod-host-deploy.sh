@@ -123,8 +123,14 @@ deployed_at="${ts:0:4}-${ts:4:2}-${ts:6:2}T${ts:9:2}:${ts:11:2}:${ts:13:2}Z"
 
 printf 'PROOFMESH_BUILD_COMMIT=%s\n' "$sha" > "${stage}/host.env"
 chmod 0644 "${stage}/host.env"
-printf '{"engine":"%s","deployed_at":"%s","source":"deploy-production-host"}\n' \
-  "$sha" "$deployed_at" > "${stage}/release.json"
+release_version="$(jq -r '.engine_version // ""' "${stage}/worker/worker-bundle.json" 2>/dev/null || true)"
+if [ -n "$release_version" ]; then
+  printf '{"engine":"%s","version":"%s","deployed_at":"%s","source":"deploy-production-host"}\n' \
+    "$sha" "$release_version" "$deployed_at" > "${stage}/release.json"
+else
+  printf '{"engine":"%s","deployed_at":"%s","source":"deploy-production-host"}\n' \
+    "$sha" "$deployed_at" > "${stage}/release.json"
+fi
 chmod 0644 "${stage}/release.json"
 
 target="${RELEASES_DIR}/${short_sha}-${ts}"

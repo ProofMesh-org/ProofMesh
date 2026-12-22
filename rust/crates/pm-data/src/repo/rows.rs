@@ -266,11 +266,16 @@ impl DecodeRow for SkeletonHoleReceipt {
 }
 impl DecodeRow for MemberTokenRecord {
     fn decode(row: &PgRow) -> Result<Self, DataError> {
+        let role: String = row.try_get("role")?;
+        let mut roles = strings(row, "roles")?;
+        if roles.is_empty() && !role.is_empty() {
+            roles.push(role.clone());
+        }
         Ok(Self {
             token_id: row.try_get("token_id")?,
             member_id: row.try_get("member_id")?,
-            role: row.try_get("role")?,
-            roles: strings(row, "roles")?,
+            role,
+            roles,
             label: row.try_get("label")?,
             created_at: row.try_get("created_at")?,
             expires_at: row.try_get("expires_at")?,

@@ -1229,3 +1229,47 @@ async fn decomposition_fails_closed_when_only_draft_verifier_configured() {
     assert_eq!(*api.draft_submits.lock().unwrap(), 0);
     assert!(repo.0.lock().unwrap().committed_decomps.is_empty());
 }
+
+#[tokio::test]
+async fn verify_draft_on_trusted_fallback_never_reports_verified_or_trusted() {
+    let repo = MemRepo::default();
+    repo.0.lock().unwrap().leaf = Some(sample_leaf());
+    let api = Arc::new(FakeApi {
+        trusted_enabled: true,
+        draft_enabled: false,
+        trusted_status: Mutex::new(Ok(TrustedJobStatus::Completed {
+            outcome: "passed".into(),
+            trusted: true,
+            failure_class: None,
+            verified: true,
+            receipt_json: json!({"outcome": "passed", "trusted": true}),
+        })),
+        draft_status: Mutex::new(DraftJobStatus::Pending),
+        trusted_enqueues: Mutex::new(vec![]),
+        draft_submits: Mutex::new(0),
+        fail_enqueue: false,
+        enqueue_gate: None,
+    });
+    let bridge = ExternalVerifierBridge::new(repo.clone(), api.clone());
+    let job = bridge
+        .dispatch_mcp_proof(sample_dispatch(
+            "verify_draft",
+            Some("sub-draft-trusted-fallback"),
+            &"f".repeat(64),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(api.trusted_enqueues.lock().unwrap().len(), 1);
+    let done = bridge
+        .poll_mcp_job(&job.job_id, 110.0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!done.pending);
+    let parsed: Value = serde_json::from_str(done.result_json.as_deref().unwrap()).unwrap();
+    assert_eq!(parsed["ok"], true);
+    assert_eq!(parsed["verified"], false);
+    assert_eq!(parsed["trusted"], false);
+    assert_eq!(parsed["draft_only"], true);
+    assert!(repo.0.lock().unwrap().committed_nodes.is_empty());
+}

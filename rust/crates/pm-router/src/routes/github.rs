@@ -175,14 +175,46 @@ pub async fn manage(State(state): State<AppState>, req: Request) -> Result<Respo
     Ok(super::json_response(&result))
 }
 
+fn origin_matches_host_header(
+    origin: &axum::http::HeaderValue,
+    headers: &axum::http::HeaderMap,
+) -> bool {
+    let Ok(origin_str) = origin.to_str() else {
+        return false;
+    };
+    let Some(rest) = origin_str
+        .strip_prefix("https://")
+        .or_else(|| origin_str.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    if rest.is_empty() || rest.contains(['/', '?', '#', '@']) {
+        return false;
+    }
+    let Some(host_str) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    rest.eq_ignore_ascii_case(host_str.trim())
+}
+
 pub(super) fn same_origin(state: &AppState, req: &Request) -> Result<(), ApiError> {
     let mut origins = req.headers().get_all(header::ORIGIN).iter();
     let origin = origins.next();
-    if origins.next().is_some()
-        || origin.is_some_and(|h| state.web.as_ref().is_none_or(|flow| h != flow.origin()))
-        || (origin.is_none() && req.headers().contains_key(header::COOKIE))
+    if origins.next().is_some() || (origin.is_none() && req.headers().contains_key(header::COOKIE))
     {
         return Err(ApiError::forbidden("same-origin request required"));
+    }
+    if let Some(origin_header) = origin {
+        let allowed = match state.web.as_ref() {
+            Some(flow) => origin_header == flow.origin(),
+            None => {
+                !req.headers().contains_key(header::COOKIE)
+                    && origin_matches_host_header(origin_header, req.headers())
+            }
+        };
+        if !allowed {
+            return Err(ApiError::forbidden("same-origin request required"));
+        }
     }
     Ok(())
 }
@@ -225,4 +257,36 @@ pub async fn device_poll(
     let input: PollDevice = super::account::read_json_body(req, 4096).await?;
     let reply = flow.device_poll(input.device_code, now_seconds()).await?;
     Ok(super::json_response(&reply))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    #[test]
+    fn origin_matches_host_header_accepts_same_host_and_rejects_cross_origin() {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static("mesh.example:8443"));
+        assert!(origin_matches_host_header(
+            &HeaderValue::from_static("https://mesh.example:8443"),
+            &headers
+        ));
+        assert!(origin_matches_host_header(
+            &HeaderValue::from_static("http://MESH.EXAMPLE:8443"),
+            &headers
+        ));
+        assert!(!origin_matches_host_header(
+            &HeaderValue::from_static("https://evil.example"),
+            &headers
+        ));
+        assert!(!origin_matches_host_header(
+            &HeaderValue::from_static("https://mesh.example:8443/path"),
+            &headers
+        ));
+        assert!(!origin_matches_host_header(
+            &HeaderValue::from_static("null"),
+            &headers
+        ));
+    }
 }
