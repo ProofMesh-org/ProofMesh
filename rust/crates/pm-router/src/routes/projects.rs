@@ -104,8 +104,9 @@ impl Caller {
         state: &AppState,
         require_planner: bool,
     ) -> Result<Self, ApiError> {
+        let auth = Self::authorize(parts, state, ReadRoute::Tasks).await?;
         super::github::same_origin_headers(state, &parts.headers)?;
-        let caller = Caller::authenticated(parts, state, ReadRoute::Tasks).await?;
+        let caller = Self::from_auth(parts, state, auth)?;
         if caller.auth.member_id.as_deref().is_none_or(str::is_empty) {
             return Err(ApiError::forbidden("named_member_required"));
         }
@@ -123,11 +124,23 @@ impl Caller {
         state: &AppState,
         route: ReadRoute,
     ) -> Result<Self, ApiError> {
-        let auth = state
+        let auth = Self::authorize(parts, state, route).await?;
+        Self::from_auth(parts, state, auth)
+    }
+
+    async fn authorize(
+        parts: &Parts,
+        state: &AppState,
+        route: ReadRoute,
+    ) -> Result<AuthContext, ApiError> {
+        state
             .service()
             .authorize(credentials(&parts.headers), route, now_seconds())
             .await
-            .map_err(public_error)?;
+            .map_err(public_error)
+    }
+
+    fn from_auth(parts: &Parts, state: &AppState, auth: AuthContext) -> Result<Self, ApiError> {
         let api = state
             .projects
             .clone()

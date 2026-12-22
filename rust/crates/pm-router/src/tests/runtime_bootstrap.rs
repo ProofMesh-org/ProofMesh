@@ -283,3 +283,72 @@ async fn web_bootstrap_stays_readable_when_public_dashboard_or_github_is_disable
     assert_eq!(payload["remote_verifier"], false);
     assert_eq!(payload["tokenless_workbench"], true);
 }
+
+#[tokio::test]
+async fn project_writes_keep_unbound_cookie_401_and_enforce_same_origin_for_bound_cookie() {
+    let web = Arc::new(BootstrapWebFlow {
+        origin: "https://proofmesh.dwknowledge.cloud",
+        sessions: BTreeMap::new(),
+    });
+    let app = build_router(
+        state_with_runtime(runtime_info(), &[RouteGroup::Projects]).with_github_web(Some(web)),
+    );
+
+    let unbound_cookie = format!(
+        "{}={}",
+        crate::extract::SESSION_COOKIE,
+        session_cookie_for("unbound")
+    );
+    let unbound_req = Request::builder()
+        .method(axum::http::Method::POST)
+        .uri("/api/v4/projects")
+        .header(header::COOKIE, unbound_cookie)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from("{}"))
+        .unwrap();
+    assert_eq!(
+        call(app.clone(), unbound_req).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+
+    let bound_cookie = format!(
+        "{}={}",
+        crate::extract::SESSION_COOKIE,
+        session_cookie_for("member")
+    );
+    let no_origin_req = Request::builder()
+        .method(axum::http::Method::POST)
+        .uri("/api/v4/projects")
+        .header(header::COOKIE, &bound_cookie)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from("{}"))
+        .unwrap();
+    let (status, _, body) = call(app.clone(), no_origin_req).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(json(&body)["error"], "same-origin request required");
+
+    let cross_origin_req = Request::builder()
+        .method(axum::http::Method::POST)
+        .uri("/api/v4/projects")
+        .header(header::COOKIE, &bound_cookie)
+        .header(header::ORIGIN, "https://evil.example")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from("{}"))
+        .unwrap();
+    let (status, _, body) = call(app.clone(), cross_origin_req).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(json(&body)["error"], "same-origin request required");
+
+    let same_origin_req = Request::builder()
+        .method(axum::http::Method::POST)
+        .uri("/api/v4/projects")
+        .header(header::COOKIE, &bound_cookie)
+        .header(header::ORIGIN, "https://proofmesh.dwknowledge.cloud")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from("{}"))
+        .unwrap();
+    assert_eq!(
+        call(app, same_origin_req).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+}
