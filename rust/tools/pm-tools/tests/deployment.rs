@@ -544,16 +544,16 @@ fn draft_routes_and_internal_isolation() {
     let (status, head, _) = send(addr, &req_big);
     assert_eq!(status, 413, "32769B draft body must fail with 413: {head}");
 
-    // 5. Non-allowlisted /v1/* paths never reach pm-draft-server.
-    for path in ["/v1/other", "/v1/draft/enroll/extra"] {
+    // 5. Non-allowlisted /v1/* paths return 404 (never reach pm-draft-server or Web SPA).
+    for path in ["/v1", "/v1/other", "/v1/payload", "/v1/draft/enroll/extra"] {
         let req = format!(
-            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer pmt_test_token\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
         );
         let (status, head, body) = send(addr, &req);
-        assert_eq!(status, 200, "POST {path}: {head}\n{body}");
+        assert_eq!(status, 404, "POST {path}: {head}\n{body}");
         assert!(
-            body.starts_with("web:"),
-            "non-allowlisted {path} leaked to draft upstream: {body}"
+            !body.starts_with("draft:") && !body.starts_with("web:"),
+            "non-allowlisted {path} leaked to upstream: {body}"
         );
     }
 }
