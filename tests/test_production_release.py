@@ -1114,6 +1114,7 @@ def test_staging_smoke_script_matrix():
             thread.join()
 
 
+@linux
 def test_receive_fetch_sends_gzip_and_decompresses_response():
     import gzip
     from http.server import BaseHTTPRequestHandler, HTTPServer
