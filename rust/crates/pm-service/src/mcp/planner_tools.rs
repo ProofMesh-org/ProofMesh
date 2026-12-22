@@ -14,6 +14,7 @@ use pm_domain::{
     SetNodeRoutingInput, TaskQuery, UpdateTaskPolicyInput,
 };
 use serde_json::{json, Value};
+use std::sync::Arc;
 
 #[async_trait]
 pub trait PlannerToolsBackend: Send + Sync {
@@ -33,6 +34,7 @@ pub struct RepositoryPlannerTools<R> {
     repo: R,
     backend: String,
     workbench: crate::workbench::WorkbenchService<R>,
+    verifier_pool: Option<Arc<crate::live::ExternalVerifierPoolClient>>,
 }
 
 impl<R: TaskRepository + Clone> RepositoryPlannerTools<R> {
@@ -41,11 +43,20 @@ impl<R: TaskRepository + Clone> RepositoryPlannerTools<R> {
             workbench: crate::workbench::WorkbenchService::new(repo.clone(), Default::default()),
             repo,
             backend: backend.into(),
+            verifier_pool: None,
         }
     }
 
     pub fn with_workbench(mut self, workbench: crate::workbench::WorkbenchService<R>) -> Self {
         self.workbench = workbench;
+        self
+    }
+
+    pub fn with_verifier_pool(
+        mut self,
+        verifier_pool: Option<Arc<crate::live::ExternalVerifierPoolClient>>,
+    ) -> Self {
+        self.verifier_pool = verifier_pool;
         self
     }
 }
@@ -346,7 +357,17 @@ where
                     .dispatch_queue(&session.auth, now, &query, &self.backend)
                     .await
             }
-            "get_cluster_verifiers" => Ok(json!([])),
+            "get_cluster_verifiers" => {
+                let workers = match &self.verifier_pool {
+                    Some(pool) => pool
+                        .fetch()
+                        .await
+                        .map(|snap| snap.workers)
+                        .unwrap_or_default(),
+                    None => Vec::new(),
+                };
+                Ok(json!(workers))
+            }
             "create_task" => {
                 let input = CreateTaskInput {
                     task_id: args

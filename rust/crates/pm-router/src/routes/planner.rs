@@ -192,6 +192,9 @@ async fn read_buffered_object(request: Request) -> Result<Map<String, Value>, Ap
 }
 
 async fn handle_create_task_inner(state: AppState, request: Request) -> Response {
+    if let Err(err) = super::github::same_origin(&state, &request) {
+        return err.into_response();
+    }
     let now = now_seconds();
     let planner = match require_planner_service(&state) {
         Ok(svc) => svc,
@@ -365,6 +368,9 @@ pub async fn update_task_policy(
     Path(task_id): Path<String>,
     request: Request,
 ) -> Response {
+    if let Err(err) = super::github::same_origin(&state, &request) {
+        return err.into_response();
+    }
     let started = Instant::now();
     let now = now_seconds();
     let planner = match require_planner_service(&state) {
@@ -478,6 +484,9 @@ pub async fn catalogue_policy(
     Path(task_id): Path<String>,
     request: Request,
 ) -> Response {
+    if let Err(err) = super::github::same_origin(&state, &request) {
+        return err.into_response();
+    }
     let started = Instant::now();
     let now = now_seconds();
     let planner = match require_planner_service(&state) {
@@ -593,6 +602,9 @@ pub async fn set_node_guidance(
     Path((task_id, node_id)): Path<(String, String)>,
     request: Request,
 ) -> Response {
+    if let Err(err) = super::github::same_origin(&state, &request) {
+        return err.into_response();
+    }
     let now = now_seconds();
     let planner = match require_planner_service(&state) {
         Ok(svc) => svc,
@@ -650,6 +662,9 @@ pub async fn set_node_routing(
     Path((task_id, node_id)): Path<(String, String)>,
     request: Request,
 ) -> Response {
+    if let Err(err) = super::github::same_origin(&state, &request) {
+        return err.into_response();
+    }
     let now = now_seconds();
     let planner = match require_planner_service(&state) {
         Ok(svc) => svc,
@@ -699,6 +714,9 @@ pub async fn force_release_node(
     Path((task_id, node_id)): Path<(String, String)>,
     request: Request,
 ) -> Response {
+    if let Err(err) = super::github::same_origin(&state, &request) {
+        return err.into_response();
+    }
     let now = now_seconds();
     let planner = match require_planner_service(&state) {
         Ok(svc) => svc,

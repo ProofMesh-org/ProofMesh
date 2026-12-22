@@ -732,6 +732,8 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                         primary_role: session.auth.primary_role.clone(),
                         explicit_submission: true,
                         request_digest,
+                        auth: session.auth.clone(),
+                        model_tiers: self.config.model_tiers.clone(),
                     })
                     .await?
                 {
@@ -836,6 +838,8 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                         primary_role: session.auth.primary_role.clone(),
                         explicit_submission,
                         request_digest,
+                        auth: session.auth.clone(),
+                        model_tiers: self.config.model_tiers.clone(),
                     })
                     .await?
                 {

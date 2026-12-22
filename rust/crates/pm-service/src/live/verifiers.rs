@@ -80,7 +80,7 @@ const POOL_CACHE_TTL: Duration = Duration::from_secs(2);
 const POOL_FETCH_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_POOL_RESPONSE_BYTES: usize = 262_144;
 
-pub(crate) struct ExternalVerifierPoolClient {
+pub struct ExternalVerifierPoolClient {
     http: reqwest::Client,
     summary: Option<(String, Option<String>)>,
     trusted: Option<(String, String)>,
@@ -469,6 +469,7 @@ pub fn verifiers_etag(payload: &Value) -> String {
     if let Some(workers) = state.get_mut("workers").and_then(Value::as_array_mut) {
         for worker in workers.iter_mut().filter_map(Value::as_object_mut) {
             worker.remove("last_heartbeat_at");
+            worker.remove("last_seen");
         }
     }
     if let Some(queued) = state.get_mut("queued") {

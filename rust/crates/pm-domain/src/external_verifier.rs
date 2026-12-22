@@ -25,6 +25,8 @@ pub struct LeafVerificationContext {
     pub status: String,
     pub claimed_by: Option<String>,
     pub lease_expires_at: Option<f64>,
+    #[serde(default)]
+    pub model_id: String,
     pub max_verify_attempts: Option<i32>,
     pub verify_attempts_used: i32,
     pub session_deadline_at: Option<f64>,

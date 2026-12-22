@@ -61,6 +61,8 @@ pub struct McpDecompositionDispatchInput {
     pub primary_role: Option<String>,
     pub explicit_submission: bool,
     pub request_digest: String,
+    pub auth: crate::auth::AuthContext,
+    pub model_tiers: crate::live::ModelTierCatalog,
 }
 
 /// Outcome of dispatching and waiting on an MCP decomposition glue check.

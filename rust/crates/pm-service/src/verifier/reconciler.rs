@@ -27,8 +27,10 @@ use std::time::Duration;
 // Allow the verifier HTTP call (15s timeout) to finish before crash recovery.
 const DISPATCH_TIMEOUT_SECS: f64 = 30.0;
 // Bounded inline wait for decomposition glue verification before returning a
-// retryable pending response (`decompose_node` contract).
-const DEFAULT_GLUE_INLINE_WAIT: Duration = Duration::from_secs(25);
+// retryable pending response (`decompose_node` contract). Kept well below
+// `pm-router`'s 30s hard request timeout so slow enqueue + poll never loses
+// the structured `job_id` recovery hint.
+const DEFAULT_GLUE_INLINE_WAIT: Duration = Duration::from_secs(20);
 
 fn random_job_id() -> Result<String, DomainError> {
     let mut bytes = [0u8; 16];

@@ -329,6 +329,9 @@ pub async fn me_agents(State(state): State<AppState>, request: Request) -> Respo
             }
         }
         Method::POST => {
+            if let Err(err) = super::github::same_origin(&state, &request) {
+                return err.into_response();
+            }
             let auth = match authorize_member(&state, request.headers(), now).await {
                 Ok(a) => a,
                 Err(err) => return err.into_response(),
@@ -369,6 +372,9 @@ pub async fn me_agents_attach(State(state): State<AppState>, request: Request) -
     if request.method() != Method::POST {
         return crate::route_not_taken_over();
     }
+    if let Err(err) = super::github::same_origin(&state, &request) {
+        return err.into_response();
+    }
     let now = now_seconds();
     let auth = match authorize_member(&state, request.headers(), now).await {
         Ok(a) => a,
@@ -387,7 +393,7 @@ pub async fn me_agents_attach(State(state): State<AppState>, request: Request) -
         .prover_attach(&auth, &issuer, body.slot, now)
         .await
     {
-        Ok(res) => status_json(StatusCode::CREATED, &res),
+        Ok(res) => no_store_json(StatusCode::CREATED, &res),
         Err(err) => ApiError::from(err).into_response(),
     }
 }
@@ -402,6 +408,9 @@ struct RevokeAgentPayload {
 pub async fn me_agents_revoke(State(state): State<AppState>, request: Request) -> Response {
     if request.method() != Method::POST {
         return crate::route_not_taken_over();
+    }
+    if let Err(err) = super::github::same_origin(&state, &request) {
+        return err.into_response();
     }
     let now = now_seconds();
     let auth = match authorize_member(&state, request.headers(), now).await {
@@ -479,6 +488,9 @@ pub async fn admin_token_revoke(
     if request.method() != Method::POST || token_id.is_empty() {
         return crate::route_not_taken_over();
     }
+    if let Err(err) = super::github::same_origin(&state, &request) {
+        return err.into_response();
+    }
     let now = now_seconds();
     let auth = match authorize_admin(&state, request.headers(), now).await {
         Ok(a) => a,
@@ -510,6 +522,9 @@ pub async fn admin_token_trust(
 ) -> Response {
     if request.method() != Method::POST || token_id.is_empty() {
         return crate::route_not_taken_over();
+    }
+    if let Err(err) = super::github::same_origin(&state, &request) {
+        return err.into_response();
     }
     let now = now_seconds();
     let auth = match authorize_admin(&state, request.headers(), now).await {
@@ -563,6 +578,9 @@ pub async fn admin_notices(State(state): State<AppState>, request: Request) -> R
     if request.method() != Method::POST {
         return crate::route_not_taken_over();
     }
+    if let Err(err) = super::github::same_origin(&state, &request) {
+        return err.into_response();
+    }
     let now = now_seconds();
     let auth = match authorize_admin(&state, request.headers(), now).await {
         Ok(a) => a,
@@ -606,6 +624,9 @@ pub async fn admin_notices_revoke(State(state): State<AppState>, request: Reques
     if request.method() != Method::POST {
         return crate::route_not_taken_over();
     }
+    if let Err(err) = super::github::same_origin(&state, &request) {
+        return err.into_response();
+    }
     let now = now_seconds();
     let auth = match authorize_admin(&state, request.headers(), now).await {
         Ok(a) => a,
@@ -634,6 +655,9 @@ struct MaintenancePayload {
 pub async fn admin_maintenance(State(state): State<AppState>, request: Request) -> Response {
     if request.method() != Method::POST {
         return crate::route_not_taken_over();
+    }
+    if let Err(err) = super::github::same_origin(&state, &request) {
+        return err.into_response();
     }
     let now = now_seconds();
     let auth = match authorize_admin(&state, request.headers(), now).await {
@@ -697,6 +721,9 @@ pub async fn admin_settings(State(state): State<AppState>, request: Request) -> 
             }
         }
         Method::POST => {
+            if let Err(err) = super::github::same_origin(&state, &request) {
+                return err.into_response();
+            }
             if let Err(err) = authorize_admin(&state, request.headers(), now_seconds()).await {
                 return err.into_response();
             }

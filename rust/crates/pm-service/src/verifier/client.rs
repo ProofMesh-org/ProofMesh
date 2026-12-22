@@ -415,6 +415,16 @@ fn write_same_host_lean_plan_sync(
             "invalid same-host plans directory".into(),
         ));
     }
+    const MATHLIB_MIN_MEMORY_MB: u32 = 8192;
+    let requires_mathlib = payload
+        .allowed_imports
+        .iter()
+        .any(|m| m == "Mathlib" || m.starts_with("Mathlib."));
+    let memory_mb = if requires_mathlib {
+        cfg.memory_mb.max(MATHLIB_MIN_MEMORY_MB)
+    } else {
+        cfg.memory_mb
+    };
     let mut plan = json!({
         "request": payload.request,
         "source": payload.source,
@@ -426,7 +436,7 @@ fn write_same_host_lean_plan_sync(
         "toolchain": cfg.toolchain,
         "manifest_sha256": cfg.manifest_sha256,
         "timeout_secs": cfg.timeout_secs,
-        "memory_mb": cfg.memory_mb,
+        "memory_mb": memory_mb,
     });
     if let Some(lake) = &cfg.lake {
         plan["lake"] = json!(lake);

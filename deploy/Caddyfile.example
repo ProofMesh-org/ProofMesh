@@ -53,6 +53,10 @@
             header Allow POST
             respond 405
         }
+        # Reject any other /v1/* path (such as /v1/payload) instead of letting it
+        # fall through to the Web SPA with a volunteer Bearer token attached.
+        @v1Other path /v1 /v1/*
+        respond @v1Other 404
         # The default matches pm-host.env.example. Override this address in the
         # Caddy environment to switch all Engine routes together.
         @engine path /api/* /mcp /auth/github/start /auth/github/callback /auth/github/session /auth/github/logout /auth/github/device/start /auth/github/device/poll

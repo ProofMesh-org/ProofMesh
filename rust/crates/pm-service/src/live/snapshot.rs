@@ -256,10 +256,20 @@ pub fn snapshot_etag(snapshot: &Value, public: bool) -> String {
         if let Some(workers) = pool.get_mut("workers").and_then(Value::as_array_mut) {
             for w in workers.iter_mut().filter_map(Value::as_object_mut) {
                 w.remove("last_heartbeat_at");
+                w.remove("last_seen");
             }
         }
         if let Some(queued) = pool.get_mut("queued") {
             *queued = json!({"count":queued["count"]});
+        }
+    }
+    if let Some(workers) = state
+        .pointer_mut("/leaderboards/verifiers")
+        .and_then(Value::as_array_mut)
+    {
+        for w in workers.iter_mut().filter_map(Value::as_object_mut) {
+            w.remove("last_heartbeat_at");
+            w.remove("last_seen");
         }
     }
     let mut encoded = String::new();
@@ -312,5 +322,49 @@ mod tests {
         let clipped = clip_snapshot_text(&raw, 64, &[]);
         assert_eq!(clipped, "é".repeat(32));
         assert_eq!(clipped.len(), 64);
+    }
+
+    #[test]
+    fn etags_ignore_worker_last_seen_and_heartbeat_timestamps() {
+        let mut verifiers_a = json!({
+            "workers": [{
+                "worker_id": "w-1",
+                "status": "ONLINE",
+                "last_heartbeat_at": 100.0,
+                "last_seen": 100.0,
+            }],
+            "queued": {"count": 0, "max_wait_ms": 10},
+        });
+        let mut verifiers_b = verifiers_a.clone();
+        verifiers_b["workers"][0]["last_heartbeat_at"] = json!(250.0);
+        verifiers_b["workers"][0]["last_seen"] = json!(250.0);
+        assert_eq!(
+            super::super::verifiers_etag(&verifiers_a),
+            super::super::verifiers_etag(&verifiers_b),
+        );
+
+        let snap_a = json!({
+            "runtime": {"server_time": 100.0, "uptime_seconds": 10.0},
+            "online": {"verifiers": {"queued": {"count": 0, "max_wait_ms": 5}}},
+            "leaderboards": {
+                "verifiers": [{
+                    "worker_id": "w-1",
+                    "status": "ONLINE",
+                    "last_heartbeat_at": 100.0,
+                    "last_seen": 100.0,
+                }]
+            }
+        });
+        let mut snap_b = snap_a.clone();
+        snap_b["runtime"]["server_time"] = json!(250.0);
+        snap_b["leaderboards"]["verifiers"][0]["last_heartbeat_at"] = json!(250.0);
+        snap_b["leaderboards"]["verifiers"][0]["last_seen"] = json!(250.0);
+        assert_eq!(snapshot_etag(&snap_a, false), snapshot_etag(&snap_b, false));
+        // Mutating an actual worker field must still change the ETag.
+        verifiers_a["workers"][0]["status"] = json!("OFFLINE");
+        assert_ne!(
+            super::super::verifiers_etag(&verifiers_a),
+            super::super::verifiers_etag(&verifiers_b),
+        );
     }
 }

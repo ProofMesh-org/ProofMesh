@@ -479,7 +479,31 @@ async fn http_client_same_host_plan_mode_writes_atomic_plan_and_calls_v1_enqueue
     assert_eq!(plan["revision"], "1".repeat(40));
     assert_eq!(plan["manifest_sha256"], "2".repeat(64));
     assert_eq!(plan["timeout_secs"], 60);
-    assert_eq!(plan["memory_mb"], 1024);
+    // Mathlib imports automatically promote same-host plan memory_mb to at least 8192 MiB.
+    assert_eq!(plan["memory_mb"], 8192);
+
+    // Pure Lean 4 plans without Mathlib preserve the configured memory_mb.
+    let mut pure_payload = payload.clone();
+    pure_payload.request.request_id = "req-pure-00000001".into();
+    pure_payload.allowed_imports = BTreeSet::new();
+    let pure_path = write_same_host_lean_plan_sync(
+        &SameHostPlanConfig {
+            plans_dir: dir.clone(),
+            lean: lean_bin.clone(),
+            lake: None,
+            directory: lean_dir.clone(),
+            revision: "1".repeat(40),
+            toolchain: "leanprover/lean4:v4.36.0".into(),
+            manifest_sha256: "2".repeat(64),
+            timeout_secs: 60,
+            memory_mb: 1024,
+        },
+        &pure_payload,
+    )
+    .unwrap();
+    let pure_plan: Value = serde_json::from_str(&fs::read_to_string(&pure_path).unwrap()).unwrap();
+    assert_eq!(pure_plan["memory_mb"], 1024);
+    let _ = fs::remove_file(&pure_path);
 
     let entries: Vec<_> = fs::read_dir(&dir)
         .unwrap()

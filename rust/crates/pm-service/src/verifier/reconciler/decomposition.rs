@@ -105,29 +105,48 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         })))
     }
 
+    fn pending_decomposition_error(job_id: &str, lease_epoch: i32) -> DomainError {
+        DomainError::ServiceUnavailable(format!(
+            "glue verification pending (job_id={job_id}, lease_epoch={lease_epoch}). Retry with the original parameters and submission_id, or poll get_verification_job"
+        ))
+    }
+
     pub(super) async fn wait_and_settle_decomposition(
         &self,
         mut job: ExternalVerificationJobRecord,
         base_now: f64,
         already_settled_before_call: bool,
+        dispatch_started: Instant,
     ) -> Result<McpDecompositionOutcome, DomainError> {
-        let started = Instant::now();
         let mut delay = Duration::from_millis(250);
         let job_id = job.job_id.clone();
+        let lease_epoch = job.lease_epoch;
+        let deadline = dispatch_started + self.glue_inline_wait;
+        let mut first_attempt = true;
         loop {
-            let now = base_now + started.elapsed().as_secs_f64();
-            let public = self.reconcile_mcp_record(job, now).await?;
+            let now = base_now + dispatch_started.elapsed().as_secs_f64();
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let public = if first_attempt && self.glue_inline_wait.is_zero() {
+                self.reconcile_mcp_record(job, now).await?
+            } else if remaining.is_zero() {
+                return Err(Self::pending_decomposition_error(&job_id, lease_epoch));
+            } else {
+                match tokio::time::timeout(remaining, self.reconcile_mcp_record(job, now)).await {
+                    Ok(result) => result?,
+                    Err(_) => return Err(Self::pending_decomposition_error(&job_id, lease_epoch)),
+                }
+            };
+            first_attempt = false;
             if !public.pending {
                 return Self::project_settled_decomposition(public, already_settled_before_call);
             }
-            let elapsed = started.elapsed();
-            if elapsed >= self.glue_inline_wait {
-                return Err(DomainError::ServiceUnavailable(format!(
-                    "glue verification pending (job_id={}, lease_epoch={}). Retry with the original parameters and submission_id, or poll get_verification_job",
-                    public.job_id, public.lease_epoch
-                )));
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(Self::pending_decomposition_error(
+                    &public.job_id,
+                    public.lease_epoch,
+                ));
             }
-            let remaining = self.glue_inline_wait.saturating_sub(elapsed);
             tokio::time::sleep(delay.min(remaining)).await;
             delay = (delay * 2).min(Duration::from_secs(2));
             job = self
@@ -143,6 +162,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         &self,
         mut input: McpDecompositionDispatchInput,
     ) -> Result<McpDecompositionOutcome, DomainError> {
+        let dispatch_started = Instant::now();
         let req = &input.commit_req;
         let now = req.now;
 
@@ -181,7 +201,12 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     }
                     let already_done = !existing.pending;
                     return self
-                        .wait_and_settle_decomposition(existing, now, already_done)
+                        .wait_and_settle_decomposition(
+                            existing,
+                            now,
+                            already_done,
+                            dispatch_started,
+                        )
                         .await;
                 }
             }
@@ -194,6 +219,19 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             .await
             .map_err(DataError::into_domain)?
             .ok_or_else(|| DomainError::NotFound(format!("node {}", req.parent_node_id)))?;
+
+        // Populate `allowed_tiers` from the parent lease's model so `keep_hole`
+        // enforces `KEEP_TIER_CHANGED` against inherited `min_tier`.
+        if input.commit_req.keep_child_id.is_some() && input.commit_req.allowed_tiers.is_empty() {
+            let model_id = if ctx.leaf.model_id.trim().is_empty() {
+                "unknown"
+            } else {
+                ctx.leaf.model_id.as_str()
+            };
+            input.commit_req.allowed_tiers =
+                input.model_tiers.eligible_minima(&input.auth, model_id)?;
+        }
+        let req = &input.commit_req;
 
         if ctx.leaf.backend == "mock" {
             let outcome = self
@@ -247,7 +285,12 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 if !job_is_retryable_failure(&existing) {
                     let already_done = !existing.pending;
                     return self
-                        .wait_and_settle_decomposition(existing, now, already_done)
+                        .wait_and_settle_decomposition(
+                            existing,
+                            now,
+                            already_done,
+                            dispatch_started,
+                        )
                         .await;
                 }
                 implicit_retry_needed = true;
@@ -419,7 +462,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             }
             let already_done = !reserved.record.pending;
             return self
-                .wait_and_settle_decomposition(reserved.record, now, already_done)
+                .wait_and_settle_decomposition(reserved.record, now, already_done, dispatch_started)
                 .await;
         }
 
@@ -437,7 +480,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     .await
                     .map_err(DataError::into_domain)?
                     .unwrap_or(reserved.record);
-                self.wait_and_settle_decomposition(updated, now, false)
+                self.wait_and_settle_decomposition(updated, now, false, dispatch_started)
                     .await
             }
             Err(err) => {

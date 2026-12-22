@@ -41,6 +41,16 @@ def test_participant_entrypoint_disables_core_dumps():
     )
     assert result.stdout.strip() == "(0, 0)"
 
+    # When PM_VERIFY_PLANS is set (volunteer draft mode), PM_VERIFY_LEAN_* must not be exported.
+    plans_env = {k: v for k, v in os.environ.items() if not k.startswith("PM_VERIFY_LEAN_")}
+    plans_env.update(TEST_WORKER=sys.executable, PM_VERIFY_PLANS="/tmp/plans")
+    plans_res = subprocess.run(
+        ["/bin/sh", "-c", probe, "entrypoint", "-c",
+         "import os; print([k for k in os.environ if k.startswith('PM_VERIFY_LEAN_')])"],
+        env=plans_env, check=True, capture_output=True, text=True,
+    )
+    assert plans_res.stdout.strip() == "[]"
+
 
 def test_participant_publish_channel_and_permissions():
     root = Path(__file__).resolve().parents[1]

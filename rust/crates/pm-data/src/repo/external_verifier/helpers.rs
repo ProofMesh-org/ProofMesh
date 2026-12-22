@@ -142,7 +142,7 @@ pub(super) async fn load_leaf_context_in_tx(
 ) -> Result<Option<LeafVerificationContext>, DataError> {
     let row = sqlx::query(
         "SELECT n.node_id, n.task_id, n.version, n.lease_epoch, n.status,
-                n.claimed_by, n.lease_expires_at,
+                n.claimed_by, n.lease_expires_at, n.model_id,
                 n.max_verify_attempts, n.verify_attempts_used, n.session_deadline_at,
                 n.statement, n.imports AS node_imports, n.depends_on,
                 t.imports AS task_imports, t.allowed_imports,
@@ -198,6 +198,7 @@ pub(super) async fn load_leaf_context_in_tx(
         status: row.try_get("status")?,
         claimed_by: row.try_get("claimed_by")?,
         lease_expires_at: row.try_get("lease_expires_at")?,
+        model_id: row.try_get("model_id")?,
         max_verify_attempts: row.try_get("max_verify_attempts")?,
         verify_attempts_used: row.try_get("verify_attempts_used")?,
         session_deadline_at: row.try_get("session_deadline_at")?,

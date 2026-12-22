@@ -94,6 +94,9 @@ pub async fn mcp_handler(State(state): State<AppState>, request: Request) -> Res
     if request.method() != Method::POST {
         return crate::route_not_taken_over();
     }
+    if let Err(err) = super::github::same_origin(&state, &request) {
+        return err.into_response();
+    }
 
     let started = Instant::now();
     let now = now_seconds();

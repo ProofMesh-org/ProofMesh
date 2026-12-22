@@ -786,6 +786,7 @@ pub fn assemble_v4_lean_delivery(
         status: "LEASED".into(),
         claimed_by: None,
         lease_expires_at: None,
+        model_id: String::new(),
         max_verify_attempts: None,
         verify_attempts_used: 0,
         session_deadline_at: None,

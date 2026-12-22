@@ -15,7 +15,7 @@ pub use snapshot::{snapshot_etag, LiveSnapshot};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use tiers::{tier_catalog_payload, TierConfig};
-pub use verifiers::{verifiers_etag, ExternalVerifierPoolConfig};
+pub use verifiers::{verifiers_etag, ExternalVerifierPoolClient, ExternalVerifierPoolConfig};
 
 /// Optional sections of the live dashboard. The default wire view includes both.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,6 +32,18 @@ pub enum LiveSections {
 pub struct ModelTierCatalog {
     tiers: Arc<TierConfig>,
     secrets: Arc<[String]>,
+}
+
+impl std::fmt::Debug for ModelTierCatalog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ModelTierCatalog")
+            .field("tier_overrides_len", &self.tiers.tier_overrides.len())
+            .field(
+                "member_tier_overrides_len",
+                &self.tiers.member_tier_overrides.len(),
+            )
+            .finish()
+    }
 }
 
 pub struct LiveService<R, S> {
@@ -102,6 +114,10 @@ impl<R, S> LiveService<R, S> {
         self.verifier_pool_trusted = Some((url, token));
         self.rebuild_verifier_pool();
         self
+    }
+
+    pub fn verifier_pool_client(&self) -> Option<Arc<verifiers::ExternalVerifierPoolClient>> {
+        self.verifier_pool.clone()
     }
 
     async fn fetch_verifier_pool(&self) -> Option<verifiers::ExternalVerifierPoolSnapshot> {

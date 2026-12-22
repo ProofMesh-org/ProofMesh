@@ -12,6 +12,7 @@ fn assembles_isolated_leaf_with_deps_helpers_sanitized_binders_and_hygiene() {
         status: "LEASED".into(),
         claimed_by: Some("Ada:1".into()),
         lease_expires_at: Some(2000.0),
+        model_id: String::new(),
         max_verify_attempts: None,
         verify_attempts_used: 0,
         session_deadline_at: None,

@@ -186,7 +186,8 @@ async fn build_with_github(
             ));
             let mut mcp_config = mcp_config.with_planner_tools(Arc::new(
                 RepositoryPlannerTools::new(repositories.clone(), &config.backend)
-                    .with_workbench(registry.workbench.clone()),
+                    .with_workbench(registry.workbench.clone())
+                    .with_verifier_pool(registry.live.verifier_pool_client()),
             ));
             if let Some((ref bridge, _, _)) = verifier_bridge {
                 mcp_config = mcp_config.with_external_verifier(bridge.clone());

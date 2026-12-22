@@ -104,6 +104,7 @@ impl Caller {
         state: &AppState,
         require_planner: bool,
     ) -> Result<Self, ApiError> {
+        super::github::same_origin_headers(state, &parts.headers)?;
         let caller = Caller::authenticated(parts, state, ReadRoute::Tasks).await?;
         if caller.auth.member_id.as_deref().is_none_or(str::is_empty) {
             return Err(ApiError::forbidden("named_member_required"));
