@@ -289,28 +289,56 @@ impl McpProverRepository for PgRepositories {
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.trim().is_empty())
                     .ok_or_else(|| DataError::Query("target_node_id is required".into()))?;
-                let _glue = args
+                let glue = args
                     .get("glue_proof")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| DataError::Query("glue_proof is required".into()))?;
-                let _rationale = args
+                let rationale = args
                     .get("rationale")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| DataError::Query("rationale is required".into()))?;
-                let row = sqlx::query("SELECT status FROM nodes WHERE node_id=$1")
+                let row = sqlx::query("SELECT task_id, version, status FROM nodes WHERE node_id=$1")
                     .bind(node)
                     .fetch_optional(&mut *tx)
                     .await?
                     .ok_or_else(|| DataError::NotFound(node.into()))?;
+                let task_id: String = row.try_get("task_id")?;
+                let target_version: i32 = row.try_get("version")?;
                 let status: String = row.try_get("status")?;
                 if matches!(status.as_str(), "PRUNED" | "VERIFIED") {
                     return Err(DataError::Conflict(format!(
                         "cannot propose replan for {status} node"
                     )));
                 }
-                return Err(DataError::Unavailable(
-                    "native propose_replan requires upstream Lean glue verification".into(),
-                ));
+                let child_specs = match args.get("child_specs") {
+                    Some(v) if !v.is_null() => v.to_string(),
+                    _ => "[]".to_string(),
+                };
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let proposal_id = format!("rp-{nanos:x}");
+                sqlx::query(
+                    "INSERT INTO replan_proposals(proposal_id,task_id,target_node_id,proposer_member,status,child_specs,glue_proof,rationale,target_version,created_at) VALUES ($1,$2,$3,$4,'PENDING',$5,$6,$7,$8,$9)",
+                )
+                .bind(&proposal_id)
+                .bind(&task_id)
+                .bind(node)
+                .bind(actor)
+                .bind(&child_specs)
+                .bind(glue)
+                .bind(rationale)
+                .bind(target_version)
+                .bind(now)
+                .execute(&mut *tx)
+                .await?;
+                serde_json::json!({
+                    "proposal_id": proposal_id,
+                    "status": "PENDING",
+                    "target_node_id": node,
+                    "target_version": target_version,
+                })
             }
             "list_replan_proposals" => {
                 let task = args

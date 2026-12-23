@@ -394,15 +394,16 @@ async fn replan_requires_checked_glue_and_rejects_repeated_reviews() {
     let outcome = repo
         .prover_replan_call("propose_replan", "Ada", &proposal, 1.)
         .await;
-    assert!(
-        matches!(outcome, Err(DataError::Unavailable(_))),
-        "{outcome:?}"
-    );
+    let created = match &outcome {
+        Ok(v) => v["proposal_id"].as_str().unwrap_or("").to_string(),
+        Err(e) => panic!("propose_replan should commit a PENDING proposal: {e:?}"),
+    };
+    assert!(!created.is_empty(), "{outcome:?}");
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM replan_proposals")
         .fetch_one(pool.pool())
         .await
         .unwrap();
-    assert_eq!(count, 0);
+    assert_eq!(count, 1);
     sqlx::query("INSERT INTO replan_proposals(proposal_id,task_id,target_node_id,proposer_member,child_specs,glue_proof,rationale,target_version,created_at) VALUES ('p','r','n','Ada','[]','fixture','test',1,1)").execute(pool.pool()).await.unwrap();
     let review = async |who: &str, decision: &str| {
         repo.prover_replan_call(
