@@ -65,6 +65,23 @@ pub struct McpDecompositionDispatchInput {
     pub model_tiers: crate::live::ModelTierCatalog,
 }
 
+/// Input for a replan glue check (planner-review lane; no active lease required).
+#[derive(Debug, Clone)]
+pub struct ReplanGlueCheckInput {
+    pub node_id: String,
+    pub children: Vec<pm_domain::ChildNodeSpec>,
+    pub shared_child_ids: Vec<String>,
+    pub glue_proof: String,
+    pub glue_helpers: String,
+}
+
+/// Outcome of a replan glue check against the trusted external verifier.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ReplanGlueCheckOutcome {
+    Verified,
+    Rejected(Value),
+}
+
 /// Outcome of dispatching and waiting on an MCP decomposition glue check.
 #[derive(Debug, Clone, PartialEq)]
 pub enum McpDecompositionOutcome {
@@ -95,4 +112,9 @@ pub trait ExternalVerifierRuntime: Send + Sync {
         job_id: &str,
         now: f64,
     ) -> Result<Option<PublicVerificationJobRecord>, DomainError>;
+
+    async fn verify_replan_glue(
+        &self,
+        input: ReplanGlueCheckInput,
+    ) -> Result<ReplanGlueCheckOutcome, DomainError>;
 }

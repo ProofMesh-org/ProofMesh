@@ -196,7 +196,7 @@ pub(crate) async fn execute<R: NodeWriteRepository + McpProverRepository>(
             )
         }
         "propose_replan" => {
-            let _ = required_non_empty(args, "target_node_id")?;
+            let node_id = required_non_empty(args, "target_node_id")?;
             let glue_proof = args
                 .get("glue_proof")
                 .and_then(Value::as_str)
@@ -212,14 +212,16 @@ pub(crate) async fn execute<R: NodeWriteRepository + McpProverRepository>(
             if let Some(helpers) = args.get("glue_helpers").and_then(Value::as_str) {
                 crate::mcp::skeleton::check_scoped_fragment(helpers, "glue_helpers", true)?;
             }
-            if args.get("child_specs").is_some_and(|v| !v.is_null()) {
-                let children = super::parse_child_specs(args)?;
-                if children.len() > 8 {
-                    return Err(DomainError::BadRequest(
-                        "child_specs accepts at most 8 entries".into(),
-                    )
-                    .into());
-                }
+            let children = if args.get("child_specs").is_some_and(|v| !v.is_null()) {
+                super::parse_child_specs(args)?
+            } else {
+                Vec::new()
+            };
+            if children.len() > 8 {
+                return Err(DomainError::BadRequest(
+                    "child_specs accepts at most 8 entries".into(),
+                )
+                .into());
             }
             for key in ["keep_children", "shared_child_ids"] {
                 if args.get(key).is_some_and(|v| !v.is_null()) {
@@ -235,6 +237,33 @@ pub(crate) async fn execute<R: NodeWriteRepository + McpProverRepository>(
                         )
                         .into())
                     }
+                }
+            }
+            let Some(verifier) = &service.config.external_verifier else {
+                return Err(DomainError::ServiceUnavailable(
+                    "trusted external verifier is not configured for propose_replan".into(),
+                )
+                .into());
+            };
+            let shared_child_ids = super::optional_str_list(args, "shared_child_ids")?;
+            let glue_helpers = args
+                .get("glue_helpers")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            match verifier
+                .verify_replan_glue(crate::verifier::ReplanGlueCheckInput {
+                    node_id: node_id.to_string(),
+                    children,
+                    shared_child_ids,
+                    glue_proof: glue_proof.to_string(),
+                    glue_helpers,
+                })
+                .await?
+            {
+                crate::verifier::ReplanGlueCheckOutcome::Verified => {}
+                crate::verifier::ReplanGlueCheckOutcome::Rejected(payload) => {
+                    return Ok(Some(payload));
                 }
             }
             Some(

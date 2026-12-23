@@ -11,7 +11,7 @@ use super::{
         VerifierRequestEnvelope,
     },
     is_lean_l1_capability, ExternalVerifierRuntime, McpDecompositionDispatchInput,
-    McpDecompositionOutcome, McpProofDispatchInput,
+    McpDecompositionOutcome, McpProofDispatchInput, ReplanGlueCheckInput, ReplanGlueCheckOutcome,
 };
 use async_trait::async_trait;
 use pm_data::{DataError, ExternalVerifierRepository};
@@ -780,6 +780,96 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
             return Ok(None);
         };
         Ok(Some(self.reconcile_mcp_record(job, now).await?))
+    }
+
+    async fn verify_replan_glue(
+        &self,
+        input: ReplanGlueCheckInput,
+    ) -> Result<ReplanGlueCheckOutcome, DomainError> {
+        let ctx = self
+            .repo
+            .load_decomposition_verification_context(&input.node_id, &input.shared_child_ids)
+            .await
+            .map_err(DataError::into_domain)?
+            .ok_or_else(|| DomainError::NotFound(format!("node {}", input.node_id)))?;
+        let assembled = crate::verifier::assembly::assemble_glue_obligation(
+            &ctx,
+            &input.children,
+            &input.glue_proof,
+            &input.glue_helpers,
+            None,
+        )?;
+        let Some((trusted_cap, trusted_env)) = self.api.trusted_scope() else {
+            return Err(DomainError::ServiceUnavailable(
+                "trusted external verifier is not configured for replan glue".into(),
+            ));
+        };
+        if !is_lean_l1_capability(trusted_cap) {
+            return Err(DomainError::ServiceUnavailable(format!(
+                "configured trusted external verifier capability {trusted_cap:?} does not accept Lean L1 glue proofs"
+            )));
+        }
+        let job_id = random_job_id()?;
+        let request = VerifierRequestEnvelope {
+            schema_version: 1,
+            request_id: format!("pmjob-{}", &job_id[3..]),
+            project_id: contract_identifier("task", &ctx.leaf.task_id),
+            bench_id: "lean4-glue".into(),
+            manifest_version: "1".into(),
+            work_id: contract_identifier("node", &ctx.leaf.node_id),
+            work_version: u64::try_from(ctx.leaf.node_version.max(1)).unwrap_or(1),
+            delivery_id: job_id.clone(),
+            capability: trusted_cap.to_owned(),
+            environment_id: trusted_env.to_owned(),
+            content_sha256: assembled.content_sha256.clone(),
+        };
+        let payload = VerifierLeanPayload {
+            request: request.clone(),
+            source: assembled.source.clone(),
+            signatures: vec![assembled.signature.clone()],
+            allowed_imports: assembled.allowed_imports.clone(),
+            target_module: None,
+        };
+        self.api.enqueue_trusted_lean(&payload).await?;
+        let deadline = std::time::Instant::now() + self.glue_inline_wait;
+        let mut delay = Duration::from_millis(250);
+        loop {
+            match self.api.poll_trusted_status(&request).await? {
+                TrustedJobStatus::Pending { .. } => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(DomainError::ServiceUnavailable(format!(
+                            "replan glue verification pending for job {job_id}; retry"
+                        )));
+                    }
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(Duration::from_secs(2));
+                }
+                TrustedJobStatus::Completed {
+                    outcome,
+                    trusted,
+                    failure_class,
+                    verified,
+                    receipt_json,
+                } => {
+                    if verified {
+                        return Ok(ReplanGlueCheckOutcome::Verified);
+                    }
+                    return Ok(ReplanGlueCheckOutcome::Rejected(serde_json::json!({
+                        "ok": false,
+                        "verified": verified,
+                        "trusted": trusted,
+                        "outcome": outcome,
+                        "failure_class": failure_class,
+                        "receipt": receipt_json,
+                    })));
+                }
+                TrustedJobStatus::Exhausted => {
+                    return Err(DomainError::ServiceUnavailable(
+                        "external verifier exhausted retry attempts".into(),
+                    ));
+                }
+            }
+        }
     }
 }
 
