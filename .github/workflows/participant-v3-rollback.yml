@@ -1,0 +1,94 @@
+name: Participant v3 Stable Alias Rollback
+on:
+  workflow_dispatch:
+    inputs:
+      target_tag:
+        description: Immutable participant-v3.X.Y tag to restore
+        required: true
+        type: string
+      expected_digest:
+        description: Expected multi-arch OCI index digest (sha256:...)
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: participant-v3-stable-alias
+  cancel-in-progress: false
+jobs:
+  rollback:
+    if: >-
+      github.repository == 'ProofMesh-org/ProofMesh' &&
+      github.ref == 'refs/heads/main' &&
+      github.event.repository.default_branch == 'main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Verify rollback target tag, digest, and dual-arch index
+        env:
+          TARGET_TAG: ${{ inputs.target_tag }}
+          EXPECTED_DIGEST: ${{ inputs.expected_digest }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == refs/heads/main ]]
+          [[ "$TARGET_TAG" =~ ^participant-v3\.[0-9]+\.[0-9]+$ ]]
+          [[ "$EXPECTED_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          SOURCE_IMAGE="ghcr.io/proofmesh-org/proofmesh-verifier:$TARGET_TAG"
+          resolved_digest=$(DOCKER_CONFIG=$(mktemp -d) docker buildx imagetools inspect "$SOURCE_IMAGE" --format '{{json .Manifest.Digest}}' | jq -er '.')
+          [[ "$resolved_digest" == "$EXPECTED_DIGEST" ]] || {
+            echo "::error::Target tag $TARGET_TAG digest $resolved_digest != expected digest $EXPECTED_DIGEST"
+            exit 1
+          }
+          DOCKER_CONFIG=$(mktemp -d) docker buildx imagetools inspect --raw "$SOURCE_IMAGE" |
+            jq -e '[.manifests[].platform | select(.os=="linux") | .architecture] | unique == ["amd64","arm64"]'
+      - name: Record pre-rollback stable digest
+        env:
+          TARGET_TAG: ${{ inputs.target_tag }}
+          EXPECTED_DIGEST: ${{ inputs.expected_digest }}
+        run: |
+          set -euo pipefail
+          STABLE_ALIAS="ghcr.io/proofmesh-org/proofmesh-verifier:participant-v3"
+          err_file="$RUNNER_TEMP/stable-lookup-error"
+          if raw_digest=$(DOCKER_CONFIG=$(mktemp -d) docker buildx imagetools inspect "$STABLE_ALIAS" --format '{{json .Manifest.Digest}}' 2>"$err_file"); then
+            previous_digest=$(printf '%s' "$raw_digest" | jq -er '.')
+            [[ "$previous_digest" =~ ^sha256:[0-9a-f]{64}$ ]] || {
+              echo "::error::Unexpected pre-rollback stable digest format: $previous_digest"
+              exit 1
+            }
+          elif grep -Eiq 'manifest unknown|manifest_unknown|not found' "$err_file"; then
+            previous_digest="none"
+          else
+            cat "$err_file" >&2
+            echo "::error::Unable to inspect pre-rollback $STABLE_ALIAS digest. Failing closed."
+            exit 1
+          fi
+          {
+            printf '### participant-v3 stable alias rollback\n'
+            printf -- '- Alias: `%s`\n' "$STABLE_ALIAS"
+            printf -- '- Pre-rollback digest: `%s`\n' "$previous_digest"
+            printf -- '- Target tag: `%s`\n' "$TARGET_TAG"
+            printf -- '- Expected digest: `%s`\n' "$EXPECTED_DIGEST"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Roll back stable alias by digest and verify read-back
+        env:
+          EXPECTED_DIGEST: ${{ inputs.expected_digest }}
+        run: |
+          set -euo pipefail
+          STABLE_ALIAS="ghcr.io/proofmesh-org/proofmesh-verifier:participant-v3"
+          docker buildx imagetools create -t "$STABLE_ALIAS" \
+            "ghcr.io/proofmesh-org/proofmesh-verifier@$EXPECTED_DIGEST"
+          promoted_digest=$(DOCKER_CONFIG=$(mktemp -d) docker buildx imagetools inspect "$STABLE_ALIAS" --format '{{json .Manifest.Digest}}' | jq -er '.')
+          [[ "$promoted_digest" == "$EXPECTED_DIGEST" ]] || {
+            echo "::error::Rolled-back digest $promoted_digest != expected digest $EXPECTED_DIGEST"
+            exit 1
+          }
+          DOCKER_CONFIG=$(mktemp -d) docker buildx imagetools inspect --raw "$STABLE_ALIAS" |
+            jq -e '[.manifests[].platform | select(.os=="linux") | .architecture] | unique == ["amd64","arm64"]'

@@ -1,5 +1,6 @@
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -24,6 +25,15 @@ def test_participant_compose_matches_worker():
     probe = service["healthcheck"]["test"]
     assert probe == ["CMD", "/opt/proofmesh/pm-worker", "--healthcheck"]
     assert "python" not in " ".join(probe).lower() and "TOKEN" not in " ".join(probe)
+    compose = yaml.safe_load((root / "deploy/verifier/compose.yml").read_text())
+    assert set(compose["services"]) == {"verifier"}
+    assert "watchtower" not in compose["services"]
+    assert service["stop_grace_period"] == "780s"
+    assert service["environment"]["PM_VERIFY_DRAIN_TIMEOUT_SECS"] == "${PM_VERIFY_DRAIN_TIMEOUT_SECS:-750}"
+    assert re.fullmatch(
+        r"ghcr\.io/proofmesh-org/proofmesh-verifier:participant-v3\.\d+\.\d+",
+        service["image"],
+    ), service["image"]
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux participant image")
@@ -178,3 +188,337 @@ def test_dev_installer_migration_and_replays(tmp_path):
     assert publish(latest, True) == updated
     (dist / "client.pyz").write_bytes(b"changed artifact")
     assert publish(latest, False) == updated
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux participant image")
+def test_participant_entrypoint_accepts_token_file_without_env_token():
+    root = Path(__file__).resolve().parents[1]
+    script = (root / "deploy/verifier/participant-entrypoint.sh").read_text()
+    probe = script.replace("/opt/proofmesh/pm-worker", '"$TEST_WORKER"')
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in {"PM_VERIFY_WORKER_TOKEN", "PM_VERIFY_PLANS"}
+    }
+    env.update(
+        TEST_WORKER=sys.executable,
+        PM_VERIFY_WORKER_TOKEN_FILE="/run/secrets/draft_pat",
+        PM_VERIFY_DRAIN_TIMEOUT_SECS="750",
+        PM_VERIFY_LEAN_TOOLCHAIN="test",
+        PM_VERIFY_LAKE_MANIFEST_SHA256="test",
+        PM_VERIFY_PROJECT_REVISION="test",
+    )
+    result = subprocess.run(
+        [
+            "/bin/sh",
+            "-c",
+            probe,
+            "entrypoint",
+            "-c",
+            "import json, os, sys; print(json.dumps({"
+            "'token_present': 'PM_VERIFY_WORKER_TOKEN' in os.environ, "
+            "'token_file': os.environ.get('PM_VERIFY_WORKER_TOKEN_FILE'), "
+            "'drain': os.environ.get('PM_VERIFY_DRAIN_TIMEOUT_SECS'), "
+            "'args': sys.argv[1:]}))",
+            "--service",
+        ],
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    observed = json.loads(result.stdout.strip())
+    assert observed == {
+        "token_present": False,
+        "token_file": "/run/secrets/draft_pat",
+        "drain": "750",
+        "args": ["--service"],
+    }
+
+
+def _make_docker_stub(bin_dir: Path, calls_log: Path) -> Path:
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    stub = bin_dir / "docker"
+    stub.write_text(
+        r"""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+with open(os.environ["DOCKER_CALLS_LOG"], "a", encoding="utf-8") as fh:
+    fh.write(json.dumps(args) + "\n")
+
+if args[:3] == ["buildx", "imagetools", "create"]:
+    sys.exit(int(os.environ.get("DOCKER_CREATE_RC", "0")))
+
+if args[:3] == ["buildx", "imagetools", "inspect"]:
+    if "--raw" in args:
+        rc = int(os.environ.get("DOCKER_RAW_RC", "0"))
+        if rc != 0:
+            sys.stderr.write(os.environ.get("DOCKER_RAW_ERR", "error"))
+            sys.exit(rc)
+        archs = json.loads(os.environ.get("DOCKER_RAW_ARCHS", '["amd64","arm64"]'))
+        sys.stdout.write(json.dumps({
+            "manifests": [{"platform": {"os": "linux", "architecture": a}} for a in archs]
+        }))
+        sys.exit(0)
+    target = args[3]
+    is_alias = target.endswith(":participant-v3")
+    if is_alias:
+        mode = os.environ.get("DOCKER_ALIAS_MODE", "present")
+        if mode == "missing":
+            sys.stderr.write("ERROR: manifest unknown: manifest unknown\n")
+            sys.exit(1)
+        if mode == "error":
+            sys.stderr.write("ERROR: 500 Internal Server Error\n")
+            sys.exit(1)
+        if mode == "bad_format":
+            sys.stdout.write(json.dumps("not-a-digest"))
+            sys.exit(0)
+        digest = os.environ["DOCKER_ALIAS_DIGEST"]
+    else:
+        rc = int(os.environ.get("DOCKER_SOURCE_RC", "0"))
+        if rc != 0:
+            sys.stderr.write(os.environ.get("DOCKER_SOURCE_ERR", "not found"))
+            sys.exit(rc)
+        digest = os.environ["DOCKER_SOURCE_DIGEST"]
+    sys.stdout.write(json.dumps(digest))
+    sys.exit(0)
+
+sys.stderr.write(f"unexpected docker args: {args}\n")
+sys.exit(2)
+""",
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+    return stub
+
+
+def test_participant_promote_stable_contract_and_guards(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    workflow = yaml.load((root / ".github/workflows/participant-v3.yml").read_text(), Loader=yaml.BaseLoader)
+    publish = workflow["jobs"]["publish"]
+    assert publish["outputs"] == {"digest": "${{ steps.publish.outputs.digest }}"}
+    pub_step = next(s for s in publish["steps"] if s.get("id") == "publish")
+    assert 'echo "digest=$verified_digest" >> "$GITHUB_OUTPUT"' in pub_step["run"]
+    assert pub_step["run"].index('unique == ["amd64","arm64"]') < pub_step["run"].index("verified_digest=")
+
+    promote = workflow["jobs"]["promote-stable"]
+    assert promote["needs"] == ["test", "release-request", "publish"]
+    for clause in (
+        "github.repository == 'ProofMesh-org/ProofMesh'",
+        "github.event_name != 'pull_request'",
+        "github.ref == 'refs/heads/main'",
+        "github.event.repository.default_branch == 'main'",
+        "needs.release-request.outputs.tag != ''",
+    ):
+        assert clause in promote["if"]
+    assert promote["concurrency"] == {
+        "group": "participant-v3-stable-alias",
+        "cancel-in-progress": "false",
+    }
+    assert promote["permissions"] == {"contents": "read", "packages": "write"}
+
+    steps = promote["steps"]
+    guard_i = next(i for i, s in enumerate(steps) if "Guard stable promotion" in s.get("name", ""))
+    record_i = next(i for i, s in enumerate(steps) if s.get("id") == "previous")
+    upload_i = next(i for i, s in enumerate(steps) if s.get("uses", "").startswith("actions/upload-artifact"))
+    login_i = next(i for i, s in enumerate(steps) if s.get("uses", "").startswith("docker/login-action"))
+    promo_i = next(i for i, s in enumerate(steps) if "Promote exact verified digest" in s.get("name", ""))
+    assert guard_i < record_i < upload_i < login_i < promo_i
+    assert steps[upload_i]["with"]["path"] == "participant-v3-promotion-audit.json"
+    assert "ghcr.io/proofmesh-org/proofmesh-verifier@$VERIFIED_DIGEST" in steps[promo_i]["run"]
+    assert "imagetools create" in steps[promo_i]["run"]
+
+    if sys.platform == "win32":
+        return
+
+    # Execute promote-stable bash steps against real bare git origin + stubbed docker.
+    origin = tmp_path / "origin.git"
+    repo = tmp_path / "repo"
+    bin_dir = tmp_path / "bin"
+    calls_log = tmp_path / "docker-calls.jsonl"
+    _make_docker_stub(bin_dir, calls_log)
+
+    stable_tag = (root / "deploy/verifier/release-tag").read_text().strip()
+    verified_digest = "sha256:" + "ab" * 32
+    previous_digest = "sha256:" + "cd" * 32
+    sha = "12" * 20
+
+    base_env = dict(
+        PATH=f"{bin_dir}:{os.environ['PATH']}",
+        HOME=str(tmp_path),
+        GIT_ALLOW_PROTOCOL="file",
+        RUNNER_TEMP=str(tmp_path),
+        GITHUB_REF="refs/heads/main",
+        GITHUB_SHA=sha,
+        DOCKER_CALLS_LOG=str(calls_log),
+        DOCKER_SOURCE_DIGEST=verified_digest,
+        DOCKER_ALIAS_DIGEST=previous_digest,
+    )
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=repo, env=base_env, text=True).strip()
+
+    repo.mkdir()
+    git("init", "-q", "--bare", str(origin))
+    git("init", "-q", "-b", "main")
+    git("config", "user.name", "Test")
+    git("config", "user.email", "test@example.invalid")
+    git("remote", "add", "origin", str(origin))
+    (repo / "deploy/verifier").mkdir(parents=True)
+    (repo / "deploy/verifier/release-tag").write_text(f"{stable_tag}\n", encoding="utf-8")
+    (repo / "deploy/verifier/compose.yml").write_bytes((root / "deploy/verifier/compose.yml").read_bytes())
+    git("add", ".")
+    git("commit", "-qm", "initial")
+    git("push", "-q", "origin", "main")
+
+    guard_script = steps[guard_i]["run"]
+    record_script = steps[record_i]["run"]
+    promo_script = steps[promo_i]["run"]
+
+    def run_step(script, **extra):
+        return subprocess.run(["bash", "-c", script], cwd=repo, env=dict(base_env, **extra), capture_output=True, text=True)
+
+    # Guard accepts exact matching release.
+    assert run_step(guard_script, REQUESTED_TAG=stable_tag, VERIFIED_DIGEST=verified_digest).returncode == 0
+    # Reject DEV tag, floating tag, invalid digest, non-main ref, digest mismatch, single-arch.
+    assert run_step(guard_script, REQUESTED_TAG=f"participant-v3-dev-{sha}", VERIFIED_DIGEST=verified_digest).returncode != 0
+    assert run_step(guard_script, REQUESTED_TAG="participant-v3", VERIFIED_DIGEST=verified_digest).returncode != 0
+    assert run_step(guard_script, REQUESTED_TAG=stable_tag, VERIFIED_DIGEST="sha256:bad").returncode != 0
+    assert run_step(guard_script, REQUESTED_TAG=stable_tag, VERIFIED_DIGEST=verified_digest, GITHUB_REF="refs/heads/dev").returncode != 0
+    assert run_step(guard_script, REQUESTED_TAG=stable_tag, VERIFIED_DIGEST=verified_digest, DOCKER_SOURCE_DIGEST=previous_digest).returncode != 0
+    assert run_step(guard_script, REQUESTED_TAG=stable_tag, VERIFIED_DIGEST=verified_digest, DOCKER_RAW_ARCHS='["amd64"]').returncode != 0
+
+    # Stale-run guard blocks promotion once origin/main moves to a newer release-tag.
+    (repo / "deploy/verifier/release-tag").write_text("participant-v3.99.0\n", encoding="utf-8")
+    git("add", "deploy/verifier/release-tag")
+    git("commit", "-qm", "newer release")
+    git("push", "-q", "origin", "main")
+    stale = run_step(guard_script, REQUESTED_TAG=stable_tag, VERIFIED_DIGEST=verified_digest)
+    assert stale.returncode != 0
+    assert "stale promotion" in stale.stdout + stale.stderr
+
+    # Record previous digest: present, missing ("none"), and unexpected error (fail closed).
+    gh_out = tmp_path / "gh_output"
+    gh_sum = tmp_path / "gh_summary"
+    for mode, expected_prev, should_pass in [
+        ("present", previous_digest, True),
+        ("missing", "none", True),
+        ("error", None, False),
+        ("bad_format", None, False),
+    ]:
+        gh_out.write_text("", encoding="utf-8")
+        gh_sum.write_text("", encoding="utf-8")
+        res = run_step(
+            record_script,
+            REQUESTED_TAG=stable_tag,
+            VERIFIED_DIGEST=verified_digest,
+            DOCKER_ALIAS_MODE=mode,
+            GITHUB_OUTPUT=str(gh_out),
+            GITHUB_STEP_SUMMARY=str(gh_sum),
+        )
+        assert (res.returncode == 0) == should_pass, (mode, res.stdout, res.stderr)
+        if should_pass:
+            audit = json.loads((repo / "participant-v3-promotion-audit.json").read_text(encoding="utf-8"))
+            assert audit == {
+                "alias": "ghcr.io/proofmesh-org/proofmesh-verifier:participant-v3",
+                "previous_digest": expected_prev,
+                "requested_tag": stable_tag,
+                "verified_digest": verified_digest,
+                "github_sha": sha,
+            }
+            assert f"previous_digest={expected_prev}" in gh_out.read_text(encoding="utf-8")
+            assert f"`{expected_prev}`" in gh_sum.read_text(encoding="utf-8")
+
+    # Promote by exact digest and verify read-back.
+    calls_log.write_text("", encoding="utf-8")
+    ok = run_step(promo_script, VERIFIED_DIGEST=verified_digest, DOCKER_ALIAS_DIGEST=verified_digest)
+    assert ok.returncode == 0, ok.stderr
+    calls = [json.loads(line) for line in calls_log.read_text(encoding="utf-8").splitlines()]
+    create_call = next(c for c in calls if c[:3] == ["buildx", "imagetools", "create"])
+    assert create_call == [
+        "buildx",
+        "imagetools",
+        "create",
+        "-t",
+        "ghcr.io/proofmesh-org/proofmesh-verifier:participant-v3",
+        f"ghcr.io/proofmesh-org/proofmesh-verifier@{verified_digest}",
+    ]
+    # Read-back mismatch fails.
+    assert run_step(promo_script, VERIFIED_DIGEST=verified_digest, DOCKER_ALIAS_DIGEST=previous_digest).returncode != 0
+
+
+def test_participant_rollback_workflow(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    wf_file = root / ".github/workflows/participant-v3-rollback.yml"
+    assert wf_file.is_file()
+    workflow = yaml.load(wf_file.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+    assert list(workflow["on"].keys()) == ["workflow_dispatch"]
+    inputs = workflow["on"]["workflow_dispatch"]["inputs"]
+    assert inputs["target_tag"]["required"] == "true"
+    assert inputs["expected_digest"]["required"] == "true"
+    assert workflow["concurrency"] == {
+        "group": "participant-v3-stable-alias",
+        "cancel-in-progress": "false",
+    }
+    assert workflow["permissions"] == {"contents": "read"}
+    job = workflow["jobs"]["rollback"]
+    for clause in (
+        "github.repository == 'ProofMesh-org/ProofMesh'",
+        "github.ref == 'refs/heads/main'",
+        "github.event.repository.default_branch == 'main'",
+    ):
+        assert clause in job["if"]
+    assert job["permissions"] == {"contents": "read", "packages": "write"}
+
+    steps = job["steps"]
+    verify_i = next(i for i, s in enumerate(steps) if "Verify rollback target" in s.get("name", ""))
+    record_i = next(i for i, s in enumerate(steps) if "Record pre-rollback" in s.get("name", ""))
+    login_i = next(i for i, s in enumerate(steps) if s.get("uses", "").startswith("docker/login-action"))
+    roll_i = next(i for i, s in enumerate(steps) if "Roll back stable alias" in s.get("name", ""))
+    assert verify_i < record_i < login_i < roll_i
+
+    if sys.platform == "win32":
+        return
+
+    bin_dir = tmp_path / "bin"
+    calls_log = tmp_path / "docker-calls.jsonl"
+    _make_docker_stub(bin_dir, calls_log)
+    target_tag = "participant-v3.3.1"
+    expected_digest = "sha256:" + "ef" * 32
+    current_digest = "sha256:" + "01" * 32
+    gh_sum = tmp_path / "gh_summary"
+    base_env = dict(
+        PATH=f"{bin_dir}:{os.environ['PATH']}",
+        HOME=str(tmp_path),
+        RUNNER_TEMP=str(tmp_path),
+        GITHUB_REF="refs/heads/main",
+        GITHUB_STEP_SUMMARY=str(gh_sum),
+        DOCKER_CALLS_LOG=str(calls_log),
+        DOCKER_SOURCE_DIGEST=expected_digest,
+        DOCKER_ALIAS_DIGEST=current_digest,
+    )
+
+    def run_step(script, **extra):
+        return subprocess.run(["bash", "-c", script], cwd=tmp_path, env=dict(base_env, **extra), capture_output=True, text=True)
+
+    verify_s, record_s, roll_s = steps[verify_i]["run"], steps[record_i]["run"], steps[roll_i]["run"]
+    assert run_step(verify_s, TARGET_TAG=target_tag, EXPECTED_DIGEST=expected_digest).returncode == 0
+    assert run_step(verify_s, TARGET_TAG="participant-v3-dev-" + "a" * 40, EXPECTED_DIGEST=expected_digest).returncode != 0
+    assert run_step(verify_s, TARGET_TAG=target_tag, EXPECTED_DIGEST="sha256:bad").returncode != 0
+    assert run_step(verify_s, TARGET_TAG=target_tag, EXPECTED_DIGEST=current_digest).returncode != 0
+    assert run_step(verify_s, TARGET_TAG=target_tag, EXPECTED_DIGEST=expected_digest, GITHUB_REF="refs/heads/dev").returncode != 0
+    assert run_step(verify_s, TARGET_TAG=target_tag, EXPECTED_DIGEST=expected_digest, DOCKER_RAW_ARCHS='["arm64"]').returncode != 0
+
+    gh_sum.write_text("", encoding="utf-8")
+    assert run_step(record_s, TARGET_TAG=target_tag, EXPECTED_DIGEST=expected_digest).returncode == 0
+    assert f"`{current_digest}`" in gh_sum.read_text(encoding="utf-8")
+    assert run_step(record_s, TARGET_TAG=target_tag, EXPECTED_DIGEST=expected_digest, DOCKER_ALIAS_MODE="error").returncode != 0
+
+    calls_log.write_text("", encoding="utf-8")
+    assert run_step(roll_s, EXPECTED_DIGEST=expected_digest, DOCKER_ALIAS_DIGEST=expected_digest).returncode == 0
+    calls = [json.loads(line) for line in calls_log.read_text(encoding="utf-8").splitlines()]
+    create_call = next(c for c in calls if c[:3] == ["buildx", "imagetools", "create"])
+    assert create_call[-1] == f"ghcr.io/proofmesh-org/proofmesh-verifier@{expected_digest}"
+    assert run_step(roll_s, EXPECTED_DIGEST=expected_digest, DOCKER_ALIAS_DIGEST=current_digest).returncode != 0

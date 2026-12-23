@@ -42,6 +42,36 @@ Production 只在该文件变更进入 main 时自动发布新镜像。其他版
 验证匿名拉取，不移动 participant-v1。更换镜像时同步更新 Client 安装资源中的 Compose 版本。
 客户端用自带的 Compose 和 GitHub 设备授权启动，Host 无须额外提供 Compose 文件。
 
+### 稳定别名、可选自动升级与回滚
+
+`participant-v3` 浮动别名只指向已通过双架构验证并正式发布的稳定版 OCI 索引 digest。基础模板 `deploy/verifier/compose.yml` 始终保持固定不可变标签（例如 `participant-v3.3.1`），不包含 Watchtower，并配置 `stop_grace_period: 780s` 与 `PM_VERIFY_DRAIN_TIMEOUT_SECS: ${PM_VERIFY_DRAIN_TIMEOUT_SECS:-750}`（与 Worker 750s 有界排空严格对齐）。
+
+#### 分阶段迁移与发布顺序
+
+1. **阶段一（固定版本 + 有界排空）**：先合入 `ProofMesh-Verifier` 有界排空变更并记录提交号，再更新本仓 `tests/cross_repo/workbenches-v1.json`、`deploy/verifier/release-tag`、`deploy/verifier/compose.yml` 与 `scripts/check_image_pull.py`，发布经过 `amd64`/`arm64` 双架构验收的不可变镜像（如 `participant-v3.4.0`）。
+2. **阶段二（客户端凭据持久化）**：发布同步更新 `compose.yml`（字节级一致）的新版 `proofmesh-client`（默认手动固定版本模式）。存量社区节点在空闲窗口重跑一次安装脚本，即可复用现有有效 `draft_verifier.token`，移除 `PM_DRAFT_PAT` 环境变量依赖并启用只读凭据挂载与 780s 排空配置。
+3. **阶段三（可选 `participant-v3` 自动升级通道）**：确认新稳定版本健康并由 `promote-stable` 提升到 `participant-v3` 后，社区参与者可显式通过 `--auto-upgrade`（或交互式确认 `y`）切换到 `participant-v3` 与受限 Watchtower。
+
+#### 稳定别名自动提升（`promote-stable`）
+
+- 仅在 `ProofMesh-org/ProofMesh` 非 PR 的 `refs/heads/main` 且 `test`、`release-request`、`publish` 全部成功后运行，与回滚工作流共享串行并发组 `participant-v3-stable-alias`（`cancel-in-progress: false`）。
+- 严格拒绝 DEV 标签（`participant-v3-dev-*`），要求 `REQUESTED_TAG` 匹配 `^participant-v3\.[0-9]+\.[0-9]+$` 且 `VERIFIED_DIGEST` 匹配 `^sha256:[0-9a-f]{64}$`。
+- 登录 GHCR 前实时抓取 `origin main`，确认 `deploy/verifier/release-tag` 与 `deploy/verifier/compose.yml` 仍指向当前版本，阻断过期发布作业覆盖较新的稳定别名；并匿名复核源标签的 digest 与 `linux/amd64` + `linux/arm64` 索引。
+- 变更前匿名查询并记录上一个 `participant-v3` digest（首次提升若为 `manifest unknown` 则记录 `"none"`，其他查询错误失败关闭），写入 `$GITHUB_STEP_SUMMARY` 并上传 `participant-v3-promotion-audit.json` 审计构件。
+- 通过 `docker buildx imagetools create -t ...:participant-v3 ...@<verified_digest>` 按精确 digest 提升，随后匿名回读校验 digest 与双架构索引完全一致。
+
+#### Watchtower 可选自动升级安全边界
+
+- 默认关闭；仅在用户显式传入 `--auto-upgrade` 或交互确认 `y`（默认 `N`）时生成 `participant.auto-upgrade.yml`。`.dev` 构建禁止启用自动升级。
+- Watchtower 需挂载 `/var/run/docker.sock`（具备等同宿主机 root 级别的 Docker 容器管理权限），因此安装器在开启前必须显式提示该权限风险。
+- 仅监听唯一项目作用域（`WATCHTOWER_SCOPE=<project>` 与同名 label），启用 `WATCHTOWER_LABEL_ENABLE=true`，仅对 `verifier` 设置 `enable=true`，对 Watchtower 自身设置 `enable=false`，不暴露 HTTP API 或任何端口；配置 `WATCHTOWER_POLL_INTERVAL=3600`、`WATCHTOWER_TIMEOUT=780s`、`WATCHTOWER_CLEANUP=true`。
+
+#### 稳定别名回滚与故障恢复
+
+- **无法依赖 Watchtower 自动恢复启动失败的坏镜像**：Watchtower 默认每小时轮询，且有意不启用 `--include-stopped` / `--revive-stopped`（避免擅自拉起用户手动停止的 Verifier）。若新提升镜像出现启动即崩溃或反复退出，必须走显式回滚与手动恢复。
+- **平台侧回滚**：维护者在 `main` 分支手动触发 [Participant v3 Stable Alias Rollback](../.github/workflows/participant-v3-rollback.yml)，输入 `promote-stable` 审计构件/摘要中记录的上一个已知良好 `target_tag` 与 `expected_digest`。工作流共享 `participant-v3-stable-alias` 并发组，匿名校验目标标签与双架构 digest，记录回滚前 digest 到摘要，按 digest 将 `participant-v3` 指回目标版本并匿名回读校验。
+- **节点侧立即恢复**：受影响参与者可重跑安装脚本并传入 `--no-auto-upgrade`（停止并移除 Watchtower、删除 `participant.auto-upgrade.yml`，通过 `--remove-orphans` 切回 `participant.yml` 中固定的已知良好不可变标签），或直接针对已知良好不可变标签执行 `docker compose ... up -d --force-recreate`。
+
 ## 既有镜像流水线
 
 | 镜像 | 谁构建 | 触发方式 |
