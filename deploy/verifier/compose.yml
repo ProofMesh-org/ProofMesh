@@ -1,7 +1,7 @@
 # Participant image with precompiled Lean and Mathlib, amd64 + arm64.
 services:
   verifier:
-    image: ghcr.io/proofmesh-org/proofmesh-verifier:participant-v3.3.0
+    image: ghcr.io/proofmesh-org/proofmesh-verifier:participant-v3.3.1
     init: true
     restart: unless-stopped
     tmpfs: [/tmp:mode=1777]
