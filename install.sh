@@ -17,8 +17,30 @@ install_proofmesh() (
     mkdir -p "$dir"
     tmp=$(mktemp "$dir/.client-XXXXXXXX")
     trap 'rm -f "$tmp"' EXIT
-    curl -fsS --max-time 120 -o "$tmp" "$artifacts/client.pyz"
-    digest=$(curl -fsS --max-time 30 "$artifacts/client.pyz.sha256")
+    fetch() {
+        rc=0
+        if [ -n "$2" ]; then
+            curl -fsS --compressed --connect-timeout 10 --max-time "$1" -o "$2" "$3" || rc=$?
+        else
+            curl -fsS --compressed --connect-timeout 10 --max-time "$1" "$3" || rc=$?
+        fi
+        if [ "$rc" -eq 0 ]; then return 0; fi
+        case "$rc" in
+            5|6|7|28|35|52|56)
+                if [ -n "${HTTPS_PROXY:-}${https_proxy:-}${HTTP_PROXY:-}${http_proxy:-}${ALL_PROXY:-}${all_proxy:-}" ]; then
+                    printf '[ProofMesh] proxy download failed (curl %s), retrying direct...\n' "$rc" >&2
+                    if [ -n "$2" ]; then
+                        curl -fsS --compressed --noproxy '*' --connect-timeout 10 --max-time "$1" -o "$2" "$3"
+                    else
+                        curl -fsS --compressed --noproxy '*' --connect-timeout 10 --max-time "$1" "$3"
+                    fi
+                    return $?
+                fi ;;
+        esac
+        return "$rc"
+    }
+    fetch 120 "$tmp" "$artifacts/client.pyz"
+    digest=$(fetch 30 "" "$artifacts/client.pyz.sha256")
     "$py" -I -c 'import hashlib,sys
 with open(sys.argv[1],"rb") as f: hashlib.file_digest(f,"sha256").hexdigest()==sys.argv[2].strip() or sys.exit("client.pyz checksum mismatch")' "$tmp" "$digest"
     if [ ! -t 0 ]; then
