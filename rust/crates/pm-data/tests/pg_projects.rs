@@ -352,6 +352,25 @@ async fn dispatch_guard_pins_accepted_work_until_owner_releases_and_tombstones_i
         },
     );
     assert!(f.run("owner", delayed).await.is_err());
+    sqlx::query("UPDATE pm_work_items SET spec='{}'::jsonb WHERE project_id='demo' AND work_id='experiment'")
+        .execute(f.pool.pool()).await.unwrap();
+    let null_spec_guard = Action::DispatchGuard(
+        "experiment".into(),
+        DispatchGuard {
+            guard_id: "30112233-4455-4677-8899-aabbccddeeff".into(),
+            delivery_id: delivery.clone(),
+            work_version: 1,
+            lease_epoch: 1,
+            manifest_version: "v1".into(),
+            bench_id: "input".into(),
+            kind: "test".into(),
+            content_sha256: sha.clone(),
+        },
+    );
+    assert!(matches!(f.run("owner", null_spec_guard).await,
+        Err(DomainError::Conflict(ref code)) if code == "dispatch_target_not_current"));
+    sqlx::query("UPDATE pm_work_items SET spec=jsonb_build_object('task_id','experiment') WHERE project_id='demo' AND work_id='experiment'")
+        .execute(f.pool.pool()).await.unwrap();
     assert_eq!(
         f.run("owner", guard()).await.unwrap(),
         json!({"guard_id":guard_id,"active":true})

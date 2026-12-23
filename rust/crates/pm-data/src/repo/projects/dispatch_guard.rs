@@ -49,7 +49,7 @@ pub(super) async fn acquire(
         && row.try_get::<i64, _>("delivery_version")? == guard.work_version
         && row.try_get::<i64, _>("delivery_epoch")? == guard.lease_epoch
         && row.try_get::<String, _>("work_kind")? == guard.kind
-        && row.try_get::<String, _>("spec_task_id")? == work_id
+        && row.try_get::<Option<String>, _>("spec_task_id")?.as_deref() == Some(work_id)
         && row.try_get::<String, _>("content_sha256")? == guard.content_sha256
         && row.try_get::<String, _>("review_status")? == "accepted"
         && row.try_get::<String, _>("evidence_level")? == "l2_merged";
