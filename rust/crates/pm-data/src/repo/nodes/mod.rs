@@ -297,11 +297,12 @@ impl McpProverRepository for PgRepositories {
                     .get("rationale")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| DataError::Query("rationale is required".into()))?;
-                let row = sqlx::query("SELECT task_id, version, status FROM nodes WHERE node_id=$1")
-                    .bind(node)
-                    .fetch_optional(&mut *tx)
-                    .await?
-                    .ok_or_else(|| DataError::NotFound(node.into()))?;
+                let row =
+                    sqlx::query("SELECT task_id, version, status FROM nodes WHERE node_id=$1")
+                        .bind(node)
+                        .fetch_optional(&mut *tx)
+                        .await?
+                        .ok_or_else(|| DataError::NotFound(node.into()))?;
                 let task_id: String = row.try_get("task_id")?;
                 let target_version: i32 = row.try_get("version")?;
                 let status: String = row.try_get("status")?;
