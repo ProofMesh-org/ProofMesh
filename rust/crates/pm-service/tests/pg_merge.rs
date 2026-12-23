@@ -469,3 +469,99 @@ async fn preflight_pending_after_transient_faults_does_not_sleep_exponential_bac
         .await
         .unwrap();
 }
+
+// Run alone against the disposable two-lane fixture in tests/closure_e2e.py.
+#[tokio::test]
+#[ignore = "requires two local verifier processes, Lean and isolated PostgreSQL"]
+async fn live_closure_precedes_independent_full() {
+    let (admin, pool, schema) = merge_fixture().await.unwrap();
+    let repo = PgRepositories::new(pool.clone());
+    let env = |name: &str| std::env::var(format!("PM_TEST_L1_{name}")).unwrap();
+    let api = HttpExternalVerifier::new(ExternalVerifierConfig {
+        trusted: Some(TrustedVerifierConfig {
+            url: env("URL"),
+            submit_token: env("SUBMIT_TOKEN"),
+            receipt_key: env("RECEIPT_KEY"),
+            fallback_receipt_keys: vec![],
+            worker_id: "l1-test".into(),
+            capability: "lean4:l1".into(),
+            environment_id: "lean436".into(),
+            same_host_plans: None,
+        }),
+        reconcile_interval: Duration::from_secs(1),
+    })
+    .unwrap();
+    let bridge = ExternalVerifierBridge::new(repo.clone(), Arc::new(api));
+    sqlx::raw_sql(r#"
+        UPDATE tasks SET module_name='diamond',frozen_statement='theorem diamond (n : Nat) : n = n',
+            imports='["Init"]',allowed_imports='["Init"]' WHERE task_id='L-test';
+        UPDATE nodes SET statement='theorem diamond (n : Nat) : n = n',status='DECOMPOSED',
+            verified_body=NULL,glue_proof='by exact @lhs' WHERE node_id='root';
+        INSERT INTO nodes(task_id,node_id,parent_node_id,status,statement,imports,verified_body,depends_on) VALUES
+            ('L-test','lhs','root','VERIFIED','theorem lhsGoal (n : Nat) : n = n','[]','by exact @base','["base"]'),
+            ('L-test','rhs','root','VERIFIED','theorem rhsGoal (n : Nat) : n = n','[]','by exact @base','["base"]'),
+            ('L-test','base','root','VERIFIED','theorem baseGoal (n : Nat) : n = n','[]','by rfl','[]');
+        INSERT INTO verifications(node_id,lease_epoch,tier,backend,ok,guard_ok,duration_ms,lean_error_digest,verifiable_fact,compiler_checked)
+            SELECT node_id,lease_epoch,CASE WHEN node_id='root' THEN 'GLUE' ELSE 'L1' END,'lean',1,1,0,'','synthetic fixture',1 FROM nodes;
+    "#).execute(pool.pool()).await.unwrap();
+    let mut cursor = String::new();
+    for _ in 0..100 {
+        bridge.reconcile_merge(&mut cursor).await.unwrap();
+        let state = repo
+            .goldbach_task_snapshot("L-test")
+            .await
+            .unwrap()
+            .unwrap();
+        if state.status != "ACTIVE" {
+            assert_eq!(state.status, "PREFLIGHT_PASSED");
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    let facts: Vec<String> =
+        sqlx::query_scalar("SELECT verifiable_fact FROM verifications WHERE tier='FULL'")
+            .fetch_all(pool.pool())
+            .await
+            .unwrap();
+    assert_eq!(facts.len(), 1);
+    assert!(facts[0].contains("internal closure closure-"));
+    pool.close().await;
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn revoked_node_fences_even_identical_source() {
+    let Some((admin, pool, schema)) = merge_fixture().await else {
+        return;
+    };
+    let repo = PgRepositories::new(pool.clone());
+    let stale = repo.next_merge_task("").await.unwrap().unwrap();
+    sqlx::query("UPDATE nodes SET version=version+1 WHERE node_id='root'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    assert!(!repo
+        .finish_merge(&stale, Ok(("old", "expired")))
+        .await
+        .unwrap());
+    assert!(!repo
+        .finish_merge(&stale, Err("old rejection"))
+        .await
+        .unwrap());
+    assert_eq!(
+        repo.goldbach_task_snapshot("L-test")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "ACTIVE"
+    );
+    pool.close().await;
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+}

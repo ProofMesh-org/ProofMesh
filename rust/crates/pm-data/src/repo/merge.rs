@@ -4,7 +4,7 @@ use crate::DataError;
 use serde::Deserialize;
 use sqlx::Row;
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, serde::Serialize)]
 pub struct MergeNode {
     pub id: String,
     pub root: bool,
@@ -16,9 +16,15 @@ pub struct MergeNode {
     pub helpers: String,
     pub decomposed: bool,
     pub seq: i64,
+    #[serde(default)]
+    pub version: i32,
+    #[serde(default)]
+    pub lease_epoch: i32,
+    #[serde(default)]
+    pub verification_run: Option<i64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, serde::Serialize)]
 pub struct MergeTask {
     pub task_id: String,
     pub merge_version: i32,
@@ -35,7 +41,7 @@ pub struct MergeTask {
 const NEXT: &str = r#"
 WITH candidate AS (
  SELECT t.* FROM tasks t
- WHERE t.backend='lean' AND t.status='ACTIVE' AND t.merge_version>0
+ WHERE ($2::text IS NULL OR t.task_id=$2) AND t.backend='lean' AND t.status='ACTIVE' AND t.merge_version>0
  AND EXISTS (SELECT 1 FROM nodes n WHERE n.task_id=t.task_id
              AND n.parent_node_id IS NULL AND n.status IN ('VERIFIED','DECOMPOSED'))
  AND NOT EXISTS (SELECT 1 FROM nodes n WHERE n.task_id=t.task_id
@@ -47,7 +53,11 @@ SELECT jsonb_build_object(
  'imports',t.imports::jsonb,'allowed_imports',t.allowed_imports::jsonb,
  'shared_prelude',t.shared_prelude,'nodes',(
  SELECT coalesce(jsonb_agg(jsonb_build_object(
-    'id',n.node_id,'seq',n.seq,'root',n.parent_node_id IS NULL,
+    'id',n.node_id,'seq',n.seq,'version',n.version,'lease_epoch',n.lease_epoch,
+    'verification_run',(SELECT max(v.run_id) FROM verifications v WHERE v.node_id=n.node_id
+        AND v.lease_epoch=n.lease_epoch AND v.backend='lean' AND v.ok=1 AND v.guard_ok=1
+        AND v.compiler_checked=1 AND v.tier=CASE WHEN n.status='VERIFIED' THEN 'L1' ELSE 'GLUE' END),
+    'root',n.parent_node_id IS NULL,
     'statement',n.statement,'imports',n.imports::jsonb,'deps',n.depends_on::jsonb,
     'decomposed',n.status='DECOMPOSED',
     'body',CASE WHEN n.status='VERIFIED' THEN n.verified_body ELSE n.glue_proof END,
@@ -69,6 +79,7 @@ impl PgRepositories {
         let mut tx = self.pool.begin_read_only().await?;
         let row = sqlx::query(NEXT)
             .bind(after)
+            .bind(Option::<&str>::None)
             .fetch_optional(&mut *tx)
             .await?;
         tx.commit().await?;
@@ -86,6 +97,33 @@ impl PgRepositories {
         result: Result<(&str, &str), &str>,
     ) -> Result<bool, DataError> {
         let mut tx = self.pool.begin_read_write().await?;
+        // Fence replan/revocation between the remote checks and publication.
+        // A replan may already hold the node before locking the task. NOWAIT
+        // aborts this attempt on contention; reconciliation retries from scratch.
+        sqlx::query("SELECT task_id FROM tasks WHERE task_id=$1 FOR UPDATE NOWAIT")
+            .bind(&task.task_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "SELECT node_id FROM nodes WHERE task_id=$1 ORDER BY node_id FOR UPDATE NOWAIT",
+        )
+        .bind(&task.task_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("SELECT parent_id FROM node_edges WHERE task_id=$1 ORDER BY parent_id,child_id FOR UPDATE NOWAIT")
+            .bind(&task.task_id).execute(&mut *tx).await?;
+        let current = sqlx::query(NEXT)
+            .bind("")
+            .bind(&task.task_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(row) = current else { return Ok(false) };
+        let doc: serde_json::Value = row.try_get("doc")?;
+        let fresh: MergeTask =
+            serde_json::from_value(doc).map_err(|e| DataError::Decode(e.to_string()))?;
+        if fresh != *task {
+            return Ok(false);
+        }
         let (status, source, error) = match result {
             Ok((source, _)) => ("PREFLIGHT_PASSED", Some(source), None),
             Err(reason) => ("MERGE_FAILED", None, Some(reason)),

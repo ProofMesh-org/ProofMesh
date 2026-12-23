@@ -1,0 +1,73 @@
+# Internal closure verification (experimental)
+
+The default is off. The normal trusted L1 service still checks the standalone
+merged source. The optional Linux closure service additionally verifies a
+generated import-only consumer before that preflight. It does not mark any
+node verified, credit a contributor, publish a certificate or authorize an
+official submission. The FULL fact records the two request IDs, plan digest,
+ordered artifact digest and digest of the authenticated closure receipt.
+
+## Boundaries
+
+The Host uses the terminal graph already read by the merge reconciler. An
+eligible node has a current positive L1 or GLUE verification run in its lease,
+a version and the recorded verified body or glue. DRAFT and FULL records do
+not qualify. The request commits to that entire snapshot. Original L1 source
+bytes and historical HMACs cannot be reconstructed from the verification
+rows. The closure service rechecks generated code in its own environment.
+An object or a run ID alone cannot authorize publication.
+
+The topology is task-local. A prerequisite that is also a shared child has
+one binder. Each node exports a conditional declaration and a closureResult
+that explicitly applies the already closed prerequisites. The root consumer
+imports one module. The imported ancestry is visible to Lean, so all of it is
+in scope. There is no public arbitrary-module import API, cross-project
+registry or binary distribution. Open subgraphs are not scheduled yet.
+No independent static extension inventory is supported by this lane. Use
+only an immutable, admitted project. The existing full preflight still incurs
+its own compile cost. The timing for the closure stream is not a speedup
+claim for the complete merge.
+
+The Host re-reads the snapshot under task, node and edge locks before either
+success or rejection writes. Contention aborts the transaction for later
+reconciliation. A version, evidence, body, graph or environment change
+invalidates the old request. A missing or corrupt object fails closed.
+The worker queue applies its existing retries. After three unsuccessful
+closure requests the Host stops reissuing for that snapshot until a new
+generation or restart. Unavailable evidence leaves the task ACTIVE.
+Do not enable against an unsupported fleet.
+
+## Isolated test
+
+From the Host root, with Docker's postgres:16 image already present, cached
+Cargo dependencies, Python 3.11+, matching Verifier binaries and Lean 4.36.0,
+run the following. This starts two loopback servers and workers with ephemeral
+credentials and a disposable PostgreSQL container. No existing DB is used.
+
+```sh
+python3 tests/closure_e2e.py "$VERIFIER_BIN_DIR" "$LEAN_BIN_DIR"
+```
+
+The fixture seeds synthetic successful L1/GLUE rows. It checks real Host
+reconciliation, HTTP queues, trusted receipts, private artifacts and a single
+FULL publication. Run the activation test alone. To export a parameterized
+diamond for the Verifier cache benchmark, use the following.
+
+```sh
+PM_CLOSURE_EXPORT=/tmp/diamond.json cargo test --manifest-path rust/Cargo.toml -p pm-service --lib closure_protocol
+```
+
+## Coordination and rollback
+
+Keep a dedicated data-only server for lean4:closure-v1. The Host opt-in is
+PM_ENABLE_CLOSURE_V1=1 with PM_CLOSURE_ prefixed URL, SUBMIT_TOKEN,
+RECEIPT_KEY, WORKER_ID, ENVIRONMENT, TOOLCHAIN, LAKE_MANIFEST_SHA256 and
+PROJECT_REVISION. Require an exact trusted worker and separate credentials.
+The configuration is operator-only. Never give the submitter control of
+the project, cache or executable paths. The service is intentionally absent
+from draft, participant and contribution routing.
+
+Disable the Host flag and restart the test process before draining or rolling
+back the dedicated Verifier. No schema migration or bundle pin change is
+required. Previously published full preflights remain subject to the
+existing review and revocation workflow.
