@@ -78,7 +78,7 @@ pub struct ReplanGlueCheckInput {
 /// Outcome of a replan glue check against the trusted external verifier.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ReplanGlueCheckOutcome {
-    Verified,
+    Verified { node_version: i32 },
     Rejected(Value),
 }
 

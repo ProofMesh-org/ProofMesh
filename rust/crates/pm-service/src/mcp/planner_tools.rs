@@ -35,6 +35,7 @@ pub struct RepositoryPlannerTools<R> {
     backend: String,
     workbench: crate::workbench::WorkbenchService<R>,
     verifier_pool: Option<Arc<crate::live::ExternalVerifierPoolClient>>,
+    external_verifier: Option<Arc<dyn crate::verifier::ExternalVerifierRuntime>>,
 }
 
 impl<R: TaskRepository + Clone> RepositoryPlannerTools<R> {
@@ -44,6 +45,7 @@ impl<R: TaskRepository + Clone> RepositoryPlannerTools<R> {
             repo,
             backend: backend.into(),
             verifier_pool: None,
+            external_verifier: None,
         }
     }
 
@@ -57,6 +59,14 @@ impl<R: TaskRepository + Clone> RepositoryPlannerTools<R> {
         verifier_pool: Option<Arc<crate::live::ExternalVerifierPoolClient>>,
     ) -> Self {
         self.verifier_pool = verifier_pool;
+        self
+    }
+
+    pub fn with_external_verifier(
+        mut self,
+        external_verifier: Arc<dyn crate::verifier::ExternalVerifierRuntime>,
+    ) -> Self {
+        self.external_verifier = Some(external_verifier);
         self
     }
 }
@@ -554,6 +564,63 @@ where
                             return Err(DomainError::BadRequest(
                                 "a counterexample requires rejection".into(),
                             ));
+                        }
+                        let detail = self
+                            .repo
+                            .replan_proposal_verification(&proposal_id)
+                            .await?
+                            .ok_or_else(|| DomainError::NotFound(proposal_id.clone()))?;
+                        if detail["status"].as_str() != Some("PENDING") {
+                            return Err(DomainError::Conflict(format!(
+                                "replan proposal is no longer pending (current status: {})",
+                                detail["status"].as_str().unwrap_or("unknown")
+                            )));
+                        }
+                        let Some(verifier) = &self.external_verifier else {
+                            return Err(DomainError::ServiceUnavailable(
+                                "trusted external verifier is not configured for replan approval"
+                                    .into(),
+                            ));
+                        };
+                        let children: Vec<pm_domain::ChildNodeSpec> =
+                            serde_json::from_value(detail["children"].clone()).map_err(|e| {
+                                DomainError::Internal(format!(
+                                    "invalid stored replan child_specs: {e}"
+                                ))
+                            })?;
+                        let shared_child_ids: Vec<String> = serde_json::from_value(
+                            detail["shared_child_ids"].clone(),
+                        )
+                        .map_err(|e| {
+                            DomainError::Internal(format!("invalid stored replan shared ids: {e}"))
+                        })?;
+                        let target_version = detail["target_version"].as_i64().unwrap_or(-1) as i32;
+                        match verifier
+                            .verify_replan_glue(crate::verifier::ReplanGlueCheckInput {
+                                node_id: detail["target_node_id"]
+                                    .as_str()
+                                    .unwrap_or("")
+                                    .to_string(),
+                                children,
+                                shared_child_ids,
+                                glue_proof: detail["glue_proof"].as_str().unwrap_or("").to_string(),
+                                glue_helpers: detail["glue_helpers"]
+                                    .as_str()
+                                    .unwrap_or("")
+                                    .to_string(),
+                            })
+                            .await?
+                        {
+                            crate::verifier::ReplanGlueCheckOutcome::Verified { node_version } => {
+                                if node_version != target_version {
+                                    return Err(DomainError::Conflict(
+                                        "target node changed since proposal was created".into(),
+                                    ));
+                                }
+                            }
+                            crate::verifier::ReplanGlueCheckOutcome::Rejected(payload) => {
+                                return Ok(payload)
+                            }
                         }
                         Ok(json!(
                             crate::planner::PlannerWriteService::new(self.repo.clone())

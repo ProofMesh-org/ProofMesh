@@ -251,7 +251,7 @@ pub(crate) async fn execute<R: NodeWriteRepository + McpProverRepository>(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
-            match verifier
+            let verified_version = match verifier
                 .verify_replan_glue(crate::verifier::ReplanGlueCheckInput {
                     node_id: node_id.to_string(),
                     children,
@@ -261,15 +261,22 @@ pub(crate) async fn execute<R: NodeWriteRepository + McpProverRepository>(
                 })
                 .await?
             {
-                crate::verifier::ReplanGlueCheckOutcome::Verified => {}
+                crate::verifier::ReplanGlueCheckOutcome::Verified { node_version } => node_version,
                 crate::verifier::ReplanGlueCheckOutcome::Rejected(payload) => {
                     return Ok(Some(payload));
                 }
+            };
+            let mut verified_args = args.clone();
+            if let Some(obj) = verified_args.as_object_mut() {
+                obj.insert(
+                    "verified_node_version".to_string(),
+                    serde_json::json!(verified_version),
+                );
             }
             Some(
                 service
                     .repo
-                    .prover_replan_call(name, actor, args, now)
+                    .prover_replan_call(name, actor, &verified_args, now)
                     .await
                     .map_err(DataError::into_domain)?,
             )

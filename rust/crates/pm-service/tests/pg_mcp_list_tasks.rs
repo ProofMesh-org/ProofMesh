@@ -10,6 +10,37 @@ use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+struct AcceptReplanGlue;
+
+#[async_trait::async_trait]
+impl pm_service::verifier::ExternalVerifierRuntime for AcceptReplanGlue {
+    async fn dispatch_mcp_proof(
+        &self,
+        _: pm_service::verifier::McpProofDispatchInput,
+    ) -> Result<pm_domain::PublicVerificationJobRecord, pm_domain::DomainError> {
+        Err(pm_domain::DomainError::ServiceUnavailable("unused".into()))
+    }
+    async fn dispatch_mcp_decomposition(
+        &self,
+        _: pm_service::verifier::McpDecompositionDispatchInput,
+    ) -> Result<pm_service::verifier::McpDecompositionOutcome, pm_domain::DomainError> {
+        Err(pm_domain::DomainError::ServiceUnavailable("unused".into()))
+    }
+    async fn poll_mcp_job(
+        &self,
+        _: &str,
+        _: f64,
+    ) -> Result<Option<pm_domain::PublicVerificationJobRecord>, pm_domain::DomainError> {
+        Ok(None)
+    }
+    async fn verify_replan_glue(
+        &self,
+        _: pm_service::verifier::ReplanGlueCheckInput,
+    ) -> Result<pm_service::verifier::ReplanGlueCheckOutcome, pm_domain::DomainError> {
+        Ok(pm_service::verifier::ReplanGlueCheckOutcome::Verified { node_version: 1 })
+    }
+}
+
 struct Cleanup {
     admin: PgPoolHandle,
     schema: String,
@@ -448,7 +479,10 @@ async fn replan_proposal_persists_fields_and_rejects_repeated_reviews() {
     // MCP-level regression checks: validation errors never mask as "internal_error",
     // publish_global_notice enforces scheduling/secret invariants, and replan_node
     // rejects keep_children & externally shared descendants.
-    let planner = Arc::new(RepositoryPlannerTools::new(repo.clone(), "lean"));
+    let planner = Arc::new(
+        RepositoryPlannerTools::new(repo.clone(), "lean")
+            .with_external_verifier(Arc::new(AcceptReplanGlue)),
+    );
     let service = McpService::new(
         repo.clone(),
         McpConfig::default().with_planner_tools(planner),

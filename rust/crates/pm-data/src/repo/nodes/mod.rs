@@ -306,6 +306,13 @@ impl McpProverRepository for PgRepositories {
                 .ok_or_else(|| DataError::NotFound(node.into()))?;
                 let task_id: String = row.try_get("task_id")?;
                 let target_version: i32 = row.try_get("version")?;
+                if let Some(verified) = args.get("verified_node_version").and_then(|v| v.as_i64()) {
+                    if i64::from(target_version) != verified {
+                        return Err(DataError::Conflict(
+                            "node changed during replan glue verification; retry".into(),
+                        ));
+                    }
+                }
                 let status: String = row.try_get("status")?;
                 if matches!(status.as_str(), "PRUNED" | "VERIFIED") {
                     return Err(DataError::Conflict(format!(

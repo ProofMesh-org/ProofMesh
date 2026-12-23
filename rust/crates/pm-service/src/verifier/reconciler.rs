@@ -852,7 +852,9 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
                     receipt_json,
                 } => {
                     if verified {
-                        return Ok(ReplanGlueCheckOutcome::Verified);
+                        return Ok(ReplanGlueCheckOutcome::Verified {
+                            node_version: ctx.leaf.node_version,
+                        });
                     }
                     return Ok(ReplanGlueCheckOutcome::Rejected(serde_json::json!({
                         "ok": false,

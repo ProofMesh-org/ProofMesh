@@ -204,11 +204,16 @@ async fn build_with_github(
                 repositories.clone(),
                 config.planner_can_create_tasks,
             ));
-            let mut mcp_config = mcp_config.with_planner_tools(Arc::new(
+            let mut planner_tools =
                 RepositoryPlannerTools::new(repositories.clone(), &config.backend)
                     .with_workbench(registry.workbench.clone())
-                    .with_verifier_pool(registry.live.verifier_pool_client()),
-            ));
+                    .with_verifier_pool(registry.live.verifier_pool_client());
+            if let Some((ref bridge, _, _)) = verifier_bridge {
+                let verifier: Arc<dyn pm_service::verifier::ExternalVerifierRuntime> =
+                    bridge.clone();
+                planner_tools = planner_tools.with_external_verifier(verifier);
+            }
+            let mut mcp_config = mcp_config.with_planner_tools(Arc::new(planner_tools));
             if let Some((ref bridge, _, _)) = verifier_bridge {
                 mcp_config = mcp_config.with_external_verifier(bridge.clone());
                 mcp_config.native_decomposition = config.background_tasks

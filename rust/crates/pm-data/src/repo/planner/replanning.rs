@@ -335,7 +335,7 @@ pub(super) async fn review_count_counterexample(
     )
 }
 
-fn parse_replan_child_specs(raw: &str) -> Result<Vec<ChildNodeSpec>, DomainError> {
+pub(super) fn parse_replan_child_specs(raw: &str) -> Result<Vec<ChildNodeSpec>, DomainError> {
     let items: Vec<serde_json::Value> = serde_json::from_str(raw)
         .map_err(|e| DomainError::BadRequest(format!("invalid child_specs JSON: {e}")))?;
     let mut out = Vec::with_capacity(items.len());
@@ -439,15 +439,28 @@ pub(super) async fn approve_replan_proposal(
     let shared_child_ids = decode_str_list(&raw_shared)?;
     let children = parse_replan_child_specs(&raw_children)?;
 
-    let node_row = sqlx::query(
-        "SELECT task_id, status, version, replan_count, imports \
-         FROM nodes WHERE node_id = $1 FOR UPDATE",
+    // Lock the target subtree plus explicitly shared children in strictly
+    // ascending node_id order BEFORE touching the task row (repo-wide lock
+    // hierarchy: nodes asc -> tasks -> proposal).
+    let locked_nodes = sqlx::query(
+        "WITH RECURSIVE sub(node_id) AS ( \
+             SELECT $1::text \
+             UNION SELECT n.node_id FROM nodes n JOIN sub s ON n.parent_node_id = s.node_id \
+         ) \
+         SELECT node_id, task_id, status, version, replan_count, imports \
+         FROM nodes WHERE node_id IN (SELECT node_id FROM sub) OR node_id = ANY($2) \
+         ORDER BY node_id ASC FOR UPDATE",
     )
     .bind(&target_node_id)
-    .fetch_optional(&mut *tx)
+    .bind(&shared_child_ids)
+    .fetch_all(&mut *tx)
     .await
-    .map_err(map_sqlx)?
-    .ok_or_else(|| DomainError::NotFound(target_node_id.clone()))?;
+    .map_err(map_sqlx)?;
+    let Some(node_row) = locked_nodes.iter().find(|r| {
+        r.try_get::<String, _>("node_id").ok().as_deref() == Some(target_node_id.as_str())
+    }) else {
+        return Err(DomainError::NotFound(target_node_id.clone()));
+    };
     authorize_locked_targets(&mut tx, actor, std::slice::from_ref(&row)).await?;
     let status: String =
         sqlx::query_scalar("SELECT status FROM replan_proposals WHERE proposal_id = $1 FOR UPDATE")
@@ -550,13 +563,12 @@ pub(super) async fn approve_replan_proposal(
                 "cannot reference target node as its own shared child".into(),
             ));
         }
-        let shared_row =
-            sqlx::query("SELECT task_id, status FROM nodes WHERE node_id = $1 FOR UPDATE")
-                .bind(shared_id)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(map_sqlx)?
-                .ok_or_else(|| DomainError::NotFound(format!("shared child {shared_id}")))?;
+        let shared_row = sqlx::query("SELECT task_id, status FROM nodes WHERE node_id = $1")
+            .bind(shared_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_sqlx)?
+            .ok_or_else(|| DomainError::NotFound(format!("shared child {shared_id}")))?;
         let shared_task: String = shared_row.try_get("task_id").map_err(map_sqlx)?;
         if shared_task != task_id {
             return Err(DomainError::Conflict(format!(

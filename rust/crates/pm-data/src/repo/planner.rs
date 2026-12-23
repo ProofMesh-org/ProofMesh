@@ -108,6 +108,11 @@ pub trait PlannerWriteRepository: Send + Sync {
         review_note: &str,
         now: f64,
     ) -> Result<serde_json::Value, DomainError>;
+
+    async fn replan_proposal_verification(
+        &self,
+        proposal_id: &str,
+    ) -> Result<Option<serde_json::Value>, DomainError>;
 }
 
 // ---------------------------------------------------------------------------
@@ -754,5 +759,44 @@ impl PlannerWriteRepository for PgRepositories {
     ) -> Result<serde_json::Value, DomainError> {
         replanning::approve_replan_proposal(self, actor, proposal_id, reviewer, review_note, now)
             .await
+    }
+
+    async fn replan_proposal_verification(
+        &self,
+        proposal_id: &str,
+    ) -> Result<Option<serde_json::Value>, DomainError> {
+        let mut tx = self
+            .pool
+            .begin_read_only()
+            .await
+            .map_err(DataError::into_domain)?;
+        let row = sqlx::query(
+            "SELECT target_node_id, status, child_specs, shared_child_ids, glue_proof, \
+                    glue_helpers, target_version \
+             FROM replan_proposals WHERE proposal_id = $1",
+        )
+        .bind(proposal_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+        let Some(row) = row else {
+            tx.commit().await.map_err(map_sqlx)?;
+            return Ok(None);
+        };
+        let raw_children: String = row.try_get("child_specs").map_err(map_sqlx)?;
+        let raw_shared: String = row.try_get("shared_child_ids").map_err(map_sqlx)?;
+        let children = replanning::parse_replan_child_specs(&raw_children)?;
+        let detail = serde_json::json!({
+            "target_node_id": row.try_get::<String, _>("target_node_id").map_err(map_sqlx)?,
+            "status": row.try_get::<String, _>("status").map_err(map_sqlx)?,
+            "target_version": row.try_get::<i32, _>("target_version").map_err(map_sqlx)?,
+            "children": serde_json::to_value(&children)
+                .map_err(|e| DomainError::Internal(format!("encode replan children: {e}")))?,
+            "shared_child_ids": decode_str_list(&raw_shared)?,
+            "glue_proof": row.try_get::<String, _>("glue_proof").map_err(map_sqlx)?,
+            "glue_helpers": row.try_get::<String, _>("glue_helpers").map_err(map_sqlx)?,
+        });
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(Some(detail))
     }
 }
