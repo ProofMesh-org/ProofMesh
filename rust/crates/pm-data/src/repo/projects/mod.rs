@@ -64,6 +64,9 @@ impl From<sqlx::Error> for Failure {
             return missing();
         }
         if let Some(db) = error.as_database_error() {
+            if db.code().as_deref() == Some("55000") && db.message() == "dispatch_guard_active" {
+                return conflict("dispatch_guard_active");
+            }
             match db.code().as_deref() {
                 Some("23505" | "40001" | "40P01") => return conflict("concurrent_change"),
                 Some("22P02" | "22P05" | "22003") => {
@@ -197,7 +200,11 @@ async fn execute(
             .bind(actor)
             .fetch_one(&mut *tx)
             .await?;
-            if matches!(action, Bind(..)) && owner != actor {
+            if matches!(
+                action,
+                Bind(..) | DispatchGuard(..) | ReleaseDispatchGuard(..)
+            ) && owner != actor
+            {
                 return Err(forbidden("project_owner_required"));
             }
         }
@@ -229,6 +236,12 @@ async fn execute(
             Claim(id, c) => work::claim(&mut tx, project, id, actor, c, ttl).await?,
             Submit(id, s) => delivery::submit(&mut tx, project, id, actor, s).await?,
             Review(id, r) => delivery::review(&mut tx, project, id, actor, r).await?,
+            DispatchGuard(work_id, g) => {
+                dispatch_guard::acquire(&mut tx, project, work_id, g).await?
+            }
+            ReleaseDispatchGuard(work_id, guard_id) => {
+                dispatch_guard::release(&mut tx, project, work_id, guard_id).await?
+            }
             RecordKnowledge(entry) => knowledge::record(&mut tx, project, actor, entry).await?,
             _ => unreachable!("handled in read branch"),
         }
@@ -236,6 +249,8 @@ async fn execute(
     tx.commit().await?;
     Ok(result)
 }
+
+mod dispatch_guard;
 
 async fn inspect(db: &mut PgConnection, p: &str) -> DbResult<Value> {
     let row = sqlx::query("SELECT owner_id,title,visibility FROM pm_projects WHERE project_id=$1")

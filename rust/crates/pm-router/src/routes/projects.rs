@@ -14,8 +14,8 @@ use axum::{
 };
 use pm_domain::{
     projects::{
-        Binding, Claim, NewKnowledgeEntry, NewWork, ProjectAction, ProjectPage, ProjectVisibility,
-        Review, Submission,
+        Binding, Claim, DispatchGuard, NewKnowledgeEntry, NewWork, ProjectAction, ProjectPage,
+        ProjectVisibility, Review, Submission,
     },
     DomainError,
 };
@@ -37,6 +37,14 @@ pub(crate) fn router(enabled: bool) -> Router<AppState> {
         .route("/{project}/work", get(list_work).post(create_work))
         .route("/{project}/work/{work}", get(work))
         .route("/{project}/work/{work}/claim", post(claim))
+        .route(
+            "/{project}/work/{work}/dispatch-guard",
+            post(dispatch_guard),
+        )
+        .route(
+            "/{project}/work/{work}/dispatch-guard/release",
+            post(release_dispatch_guard),
+        )
         .route("/{project}/work/{work}/deliveries", post(submit))
         .route("/{project}/deliveries", get(list_deliveries))
         .route("/{project}/deliveries/{delivery}", get(delivery))
@@ -360,6 +368,26 @@ async fn claim(
     Input(input): Input<Claim>,
 ) -> Reply {
     c.run(&p, ProjectAction::Claim(w, input)).await
+}
+async fn dispatch_guard(
+    c: Caller,
+    Path((p, w)): Path<(String, String)>,
+    Input(input): Input<DispatchGuard>,
+) -> Reply {
+    c.run(&p, ProjectAction::DispatchGuard(w, input)).await
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReleaseGuard {
+    guard_id: String,
+}
+async fn release_dispatch_guard(
+    c: Caller,
+    Path((p, w)): Path<(String, String)>,
+    Input(input): Input<ReleaseGuard>,
+) -> Reply {
+    c.run(&p, ProjectAction::ReleaseDispatchGuard(w, input.guard_id))
+        .await
 }
 async fn submit(
     c: Caller,

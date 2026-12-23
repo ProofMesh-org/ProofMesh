@@ -121,6 +121,19 @@ pub struct Review {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct DispatchGuard {
+    pub guard_id: String,
+    pub delivery_id: String,
+    pub work_version: i64,
+    pub lease_epoch: i64,
+    pub manifest_version: String,
+    pub bench_id: String,
+    pub kind: String,
+    pub content_sha256: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NewKnowledgeEntry {
     pub entry_id: String,
     pub kind: String,
@@ -185,6 +198,8 @@ pub enum ProjectAction {
     },
     Delivery(String),
     Review(String, Review),
+    DispatchGuard(String, DispatchGuard),
+    ReleaseDispatchGuard(String, String),
     ListKnowledge {
         page: ProjectPage,
         kind: Option<String>,
@@ -200,6 +215,20 @@ fn id(s: &str) -> bool {
         && !matches!(s, "." | "..")
         && s.bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"-_:.".contains(&c))
+}
+
+fn sha256(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn uuid(s: &str) -> bool {
+    s.len() == 36
+        && s.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_digit() || (b'a'..=b'f').contains(&b),
+        })
 }
 
 fn text(s: &str, max: usize) -> bool {
@@ -460,6 +489,18 @@ impl ProjectAction {
                             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
                 }
                 Self::Review(key, r) => id(key) && r.version > 0 && text(&r.note, 4096),
+                Self::DispatchGuard(work, g) => {
+                    id(work)
+                        && uuid(&g.guard_id)
+                        && id(&g.delivery_id)
+                        && g.work_version > 0
+                        && g.lease_epoch > 0
+                        && id(&g.manifest_version)
+                        && id(&g.bench_id)
+                        && id(&g.kind)
+                        && sha256(&g.content_sha256)
+                }
+                Self::ReleaseDispatchGuard(work, guard) => id(work) && uuid(guard),
                 Self::RecordKnowledge(entry) => {
                     id(&entry.entry_id)
                         && id(&entry.kind)

@@ -5,8 +5,8 @@ use pm_data::{
 };
 use pm_domain::{
     projects::{
-        Claim, Decision, NewWork, ProjectAction as Action, ProjectPage, ProjectVisibility, Review,
-        Source, Submission,
+        Claim, Decision, DispatchGuard, NewWork, ProjectAction as Action, ProjectPage,
+        ProjectVisibility, Review, Source, Submission,
     },
     DomainError,
 };
@@ -156,7 +156,7 @@ fn new_work(id: &str, source: Option<&str>) -> Action {
         manifest_version: "v1".into(),
         kind: "test".into(),
         title: "Synthetic".into(),
-        spec: json!({}),
+        spec: json!({"task_id": id}),
         source: source.map(|s| Source {
             delivery_id: s.into(),
             version: 1,
@@ -268,6 +268,147 @@ async fn discovery_pages_filter_members_before_the_limit_and_do_not_write() {
     assert_eq!(visible["items"][0]["work_id"], "experiment");
     assert_eq!(visible["items"][0]["lease_epoch"], 0);
     assert_eq!(f.count("work.claimed").await, 0);
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn dispatch_guard_pins_accepted_work_until_owner_releases_and_tombstones_ids() {
+    let Some(f) = Fixture::setup("dispatch_guard").await else {
+        return;
+    };
+    f.init().await;
+    f.run("a", claim(1, 0)).await.unwrap();
+    f.run(
+        "a",
+        Action::Submit(
+            "experiment".into(),
+            Submission {
+                work_version: 1,
+                lease_epoch: 1,
+                request_id: "guard-submit".into(),
+                kind: "report".into(),
+                input_fingerprint: "fixture".into(),
+                config_sha256: "a".repeat(64),
+                evidence_level: "l2_merged".into(),
+                content: "verified source".into(),
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    let delivery: String = sqlx::query_scalar(
+        "SELECT delivery_id FROM pm_deliveries WHERE project_id='demo' AND work_id='experiment'",
+    )
+    .fetch_one(f.pool.pool())
+    .await
+    .unwrap();
+    f.run("owner", review(&delivery, 1, Decision::Accepted))
+        .await
+        .unwrap();
+    let sha: String = sqlx::query_scalar(
+        "SELECT content_sha256 FROM pm_deliveries WHERE project_id='demo' AND delivery_id=$1",
+    )
+    .bind(&delivery)
+    .fetch_one(f.pool.pool())
+    .await
+    .unwrap();
+    let guard_id = "00112233-4455-4677-8899-aabbccddeeff";
+    let guard = || {
+        Action::DispatchGuard(
+            "experiment".into(),
+            DispatchGuard {
+                guard_id: guard_id.into(),
+                delivery_id: delivery.clone(),
+                work_version: 1,
+                lease_epoch: 1,
+                manifest_version: "v1".into(),
+                bench_id: "input".into(),
+                kind: "test".into(),
+                content_sha256: sha.clone(),
+            },
+        )
+    };
+    let early_id = "10112233-4455-4677-8899-aabbccddeeff";
+    assert_eq!(
+        f.run(
+            "owner",
+            Action::ReleaseDispatchGuard("experiment".into(), early_id.into())
+        )
+        .await
+        .unwrap(),
+        json!({"guard_id":early_id,"active":false})
+    );
+    let delayed = Action::DispatchGuard(
+        "experiment".into(),
+        DispatchGuard {
+            guard_id: early_id.into(),
+            delivery_id: delivery.clone(),
+            work_version: 1,
+            lease_epoch: 1,
+            manifest_version: "v1".into(),
+            bench_id: "input".into(),
+            kind: "test".into(),
+            content_sha256: sha.clone(),
+        },
+    );
+    assert!(f.run("owner", delayed).await.is_err());
+    assert_eq!(
+        f.run("owner", guard()).await.unwrap(),
+        json!({"guard_id":guard_id,"active":true})
+    );
+    assert!(matches!(
+        f.run("a", guard()).await,
+        Err(DomainError::Forbidden(_))
+    ));
+    f.run("owner", new_work("other", None)).await.unwrap();
+    assert!(matches!(
+        f.run(
+            "owner",
+            Action::ReleaseDispatchGuard("other".into(), guard_id.into())
+        )
+        .await,
+        Err(DomainError::Conflict(_))
+    ));
+    assert!(f.run("owner", claim(1, 1)).await.is_err());
+    let release = || Action::ReleaseDispatchGuard("experiment".into(), guard_id.into());
+    let (release_result, bind_result) = tokio::join!(
+        f.run("owner", release()),
+        f.run("owner", binding("input", 1, "v2", true))
+    );
+    assert_eq!(
+        release_result.unwrap(),
+        json!({"guard_id":guard_id,"active":false})
+    );
+    if bind_result.is_err() {
+        assert!(
+            matches!(bind_result, Err(DomainError::Conflict(ref code)) if code == "dispatch_guard_active")
+        );
+        f.run("owner", binding("input", 1, "v2", true))
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        f.run("owner", release()).await.unwrap(),
+        json!({"guard_id":guard_id,"active":false})
+    );
+    assert!(f.run("owner", guard()).await.is_err());
+    let stale_manifest = Action::DispatchGuard(
+        "experiment".into(),
+        DispatchGuard {
+            guard_id: "20112233-4455-4677-8899-aabbccddeeff".into(),
+            delivery_id: delivery.clone(),
+            work_version: 1,
+            lease_epoch: 1,
+            manifest_version: "v1".into(),
+            bench_id: "input".into(),
+            kind: "test".into(),
+            content_sha256: sha.clone(),
+        },
+    );
+    assert!(f.run("owner", stale_manifest).await.is_err());
+    f.run("owner", binding("input", 2, "v2", false))
+        .await
+        .unwrap();
     f.finish().await;
 }
 
