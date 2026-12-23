@@ -27,36 +27,65 @@ pub(super) async fn acquire(
     let work = sqlx::query(
         "SELECT w.version,w.lease_epoch,w.status,w.bench_id,w.manifest_version,
                 b.enabled,b.manifest_version AS bench_manifest_version,
-                d.delivery_id,d.version AS delivery_version,d.lease_epoch AS delivery_epoch,
-                w.kind AS work_kind,d.kind AS delivery_kind,d.content_sha256,d.review_status,d.evidence_level,
-                (m.manifest->'delivery_kinds'->d.kind) ? 'auto_verify_capability' AS auto_verify,
+                w.kind AS work_kind,m.manifest->'delivery_kinds' AS delivery_kinds,
                 w.spec->>'task_id' AS spec_task_id
          FROM pm_work_items w
          JOIN pm_project_benches b ON (b.project_id,b.bench_id)=(w.project_id,w.bench_id)
          JOIN pm_bench_manifests m ON (m.project_id,m.bench_id,m.version)=(w.project_id,w.bench_id,w.manifest_version)
-         JOIN pm_deliveries d ON (d.project_id,d.work_id,d.version)=(w.project_id,w.work_id,w.version)
-         WHERE w.project_id=$1 AND w.work_id=$2 FOR UPDATE OF w,d"
-    ).bind(project).bind(work_id).fetch_optional(&mut *db).await?;
-    let row = work.ok_or_else(missing)?;
-    let matches = row.try_get::<i64, _>("version")? == guard.work_version
-        && row.try_get::<i64, _>("lease_epoch")? == guard.lease_epoch
-        && row.try_get::<String, _>("status")? == "ACCEPTED"
-        && row.try_get::<bool, _>("enabled")?
-        && row.try_get::<String, _>("bench_id")? == guard.bench_id
-        && row.try_get::<String, _>("manifest_version")? == guard.manifest_version
-        && row.try_get::<String, _>("bench_manifest_version")? == guard.manifest_version
-        && row.try_get::<String, _>("delivery_id")? == guard.delivery_id
-        && row.try_get::<i64, _>("delivery_version")? == guard.work_version
-        && row.try_get::<i64, _>("delivery_epoch")? == guard.lease_epoch
-        && row.try_get::<String, _>("work_kind")? == guard.kind
-        && row.try_get::<Option<String>, _>("spec_task_id")?.as_deref() == Some(work_id)
-        && row.try_get::<String, _>("content_sha256")? == guard.content_sha256
-        && row.try_get::<String, _>("review_status")? == "accepted"
-        && row.try_get::<String, _>("evidence_level")? == "l2_merged";
+         WHERE w.project_id=$1 AND w.work_id=$2 FOR UPDATE OF w",
+    )
+    .bind(project)
+    .bind(work_id)
+    .fetch_optional(&mut *db)
+    .await?;
+    let work_row = work.ok_or_else(missing)?;
+    let work_version: i64 = work_row.try_get("version")?;
+    let delivery = sqlx::query(
+        "SELECT delivery_id,version AS delivery_version,lease_epoch AS delivery_epoch,
+                kind AS delivery_kind,content_sha256,review_status,evidence_level
+         FROM pm_deliveries
+         WHERE project_id=$1 AND work_id=$2 AND version=$3 FOR UPDATE",
+    )
+    .bind(project)
+    .bind(work_id)
+    .bind(work_version)
+    .fetch_optional(&mut *db)
+    .await?;
+    let Some(delivery_row) = delivery else {
+        return Err(conflict("dispatch_target_not_current"));
+    };
+    let delivery_kind: String = delivery_row.try_get("delivery_kind")?;
+    let delivery_kinds: Option<Value> = work_row.try_get("delivery_kinds")?;
+    let Some(policy) = delivery_kinds
+        .as_ref()
+        .and_then(|kinds| kinds.get(&delivery_kind))
+        .and_then(Value::as_object)
+    else {
+        return Err(conflict("dispatch_target_not_current"));
+    };
+    let matches = work_version == guard.work_version
+        && work_row.try_get::<i64, _>("lease_epoch")? == guard.lease_epoch
+        && work_row.try_get::<String, _>("status")? == "ACCEPTED"
+        && work_row.try_get::<bool, _>("enabled")?
+        && work_row.try_get::<String, _>("bench_id")? == guard.bench_id
+        && work_row.try_get::<String, _>("manifest_version")? == guard.manifest_version
+        && work_row.try_get::<String, _>("bench_manifest_version")? == guard.manifest_version
+        && delivery_row.try_get::<String, _>("delivery_id")? == guard.delivery_id
+        && delivery_row.try_get::<i64, _>("delivery_version")? == guard.work_version
+        && delivery_row.try_get::<i64, _>("delivery_epoch")? == guard.lease_epoch
+        && work_row.try_get::<String, _>("work_kind")? == guard.kind
+        && work_row
+            .try_get::<Option<String>, _>("spec_task_id")?
+            .as_deref()
+            == Some(work_id)
+        && delivery_row.try_get::<String, _>("content_sha256")? == guard.content_sha256
+        && delivery_row.try_get::<String, _>("review_status")? == "accepted"
+        && delivery_row.try_get::<String, _>("evidence_level")? == "l2_merged";
     if !matches {
         return Err(conflict("dispatch_target_not_current"));
     }
-    if row.try_get::<bool, _>("auto_verify")? && verification.as_deref() != Some("verified") {
+    if policy.contains_key("auto_verify_capability") && verification.as_deref() != Some("verified")
+    {
         return Err(conflict("dispatch_target_not_current"));
     }
     let tombstoned: bool = sqlx::query_scalar(
@@ -144,8 +173,29 @@ pub(super) async fn release(
     if row.is_none() && prior_tombstone.is_none() {
         // Release-before-acquire installs a permanent tombstone. The FK
         // identity is attached when the subsequent acquire is rejected.
-        sqlx::query("INSERT INTO pm_project_dispatch_guard_tombstones(guard_id,project_id,work_id) VALUES($1::uuid,$2,$3) ON CONFLICT DO NOTHING")
-            .bind(guard_id).bind(project).bind(work_id).execute(&mut *db).await?;
+        let inserted = sqlx::query(
+            "INSERT INTO pm_project_dispatch_guard_tombstones(guard_id,project_id,work_id)
+             VALUES($1::uuid,$2,$3) ON CONFLICT (guard_id) DO NOTHING",
+        )
+        .bind(guard_id)
+        .bind(project)
+        .bind(work_id)
+        .execute(&mut *db)
+        .await?;
+        if inserted.rows_affected() == 0 {
+            let raced: Option<(String, String)> = sqlx::query_as(
+                "SELECT project_id,work_id FROM pm_project_dispatch_guard_tombstones WHERE guard_id=$1::uuid",
+            )
+            .bind(guard_id)
+            .fetch_optional(&mut *db)
+            .await?;
+            if raced
+                .as_ref()
+                .is_some_and(|(p, w)| p != project || w != work_id)
+            {
+                return Err(conflict("dispatch_guard_scope_mismatch"));
+            }
+        }
     }
     Ok(json!({"guard_id":guard_id,"active":false}))
 }

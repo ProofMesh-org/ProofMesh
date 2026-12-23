@@ -17,8 +17,8 @@ CREATE TABLE IF NOT EXISTS pm_project_dispatch_guards (
     FOREIGN KEY (project_id, delivery_id) REFERENCES pm_deliveries(project_id, delivery_id),
     CHECK ((active AND released_at IS NULL) OR (NOT active AND released_at IS NOT NULL))
 );
-CREATE INDEX IF NOT EXISTS pm_project_dispatch_guards_active_work
-    ON pm_project_dispatch_guards(project_id, work_id) WHERE active;
+CREATE INDEX IF NOT EXISTS pm_project_dispatch_guards_active_bench
+    ON pm_project_dispatch_guards(project_id, bench_id) WHERE active;
 CREATE UNIQUE INDEX IF NOT EXISTS pm_project_dispatch_guards_one_active_work
     ON pm_project_dispatch_guards(project_id, work_id) WHERE active;
 
@@ -33,7 +33,7 @@ CREATE TABLE IF NOT EXISTS pm_project_dispatch_guard_tombstones (
 -- the pinned tuple immutable while any guard remains active.
 CREATE OR REPLACE FUNCTION pm_reject_guarded_work_change() RETURNS trigger
 LANGUAGE plpgsql AS $$
-DECLARE p TEXT; w TEXT; bench TEXT; busy BOOLEAN;
+DECLARE p TEXT; w TEXT; bench TEXT; d_old TEXT; d_new TEXT; busy BOOLEAN;
 BEGIN
     IF TG_TABLE_NAME = 'pm_work_items' THEN
         p := COALESCE(OLD.project_id, NEW.project_id);
@@ -44,6 +44,21 @@ BEGIN
         PERFORM 1 FROM pm_work_items WHERE project_id=p AND bench_id=bench ORDER BY work_id FOR UPDATE;
         SELECT EXISTS(SELECT 1 FROM pm_project_dispatch_guards
                       WHERE project_id=p AND bench_id=bench AND active) INTO busy;
+        IF busy THEN RAISE EXCEPTION 'dispatch_guard_active' USING ERRCODE='55000'; END IF;
+        IF TG_OP='DELETE' THEN RETURN OLD; ELSE RETURN NEW; END IF;
+    ELSIF TG_TABLE_NAME = 'pm_delivery_verifications' THEN
+        p := OLD.project_id;
+        w := OLD.work_id;
+        d_old := OLD.delivery_id;
+        IF TG_OP = 'UPDATE' THEN
+            d_new := NEW.delivery_id;
+        END IF;
+        PERFORM 1 FROM pm_work_items WHERE project_id=p AND work_id=w FOR UPDATE;
+        SELECT EXISTS(
+            SELECT 1 FROM pm_project_dispatch_guards
+            WHERE project_id=p AND work_id=w AND active
+              AND (delivery_id=d_old OR (d_new IS NOT NULL AND delivery_id=d_new))
+        ) INTO busy;
         IF busy THEN RAISE EXCEPTION 'dispatch_guard_active' USING ERRCODE='55000'; END IF;
         IF TG_OP='DELETE' THEN RETURN OLD; ELSE RETURN NEW; END IF;
     ELSIF TG_TABLE_NAME = 'pm_deliveries' THEN

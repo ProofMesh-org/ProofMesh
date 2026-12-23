@@ -237,7 +237,7 @@
       "version": 31,
       "name": "project-dispatch-guards",
       "sql": "migrations/0031-project-dispatch-guards.sql",
-      "checksum": "eab3b5ad27eebeab101ee1ca81483b6a6f33038ff7c618940d514a7e4744b0d4"
+      "checksum": "673bd730256666f271c98cf0fc0d2dae2c2a1b3ef751038a222a08113c1fd683"
     }
   ]
 }
