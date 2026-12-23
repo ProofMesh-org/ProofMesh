@@ -382,7 +382,7 @@ async fn postgres_notice_replay_delivery_acknowledgement_and_revoke_share_one_re
 }
 
 #[tokio::test]
-async fn replan_requires_checked_glue_and_rejects_repeated_reviews() {
+async fn replan_proposal_persists_fields_and_rejects_repeated_reviews() {
     use pm_data::{DataError, McpProverRepository};
     let Some((pool, cleanup)) = fixture().await else {
         return;
@@ -390,7 +390,10 @@ async fn replan_requires_checked_glue_and_rejects_repeated_reviews() {
     let repo = PgRepositories::new(pool.clone());
     sqlx::query("INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend) VALUES ('r','Demo.Plan','True','[]','lean')").execute(pool.pool()).await.unwrap();
     sqlx::query("INSERT INTO nodes(task_id,node_id,status,statement,imports) VALUES ('r','n','OPEN','True','[]')").execute(pool.pool()).await.unwrap();
-    let proposal = json!({"target_node_id":"n","glue_proof":"demo","rationale":"fixture"});
+    let proposal = json!({"target_node_id":"n","glue_proof":"demo","rationale":"fixture",
+        "keep_children":["k1"],"shared_child_ids":["s1"],
+        "glue_helpers":"lemma h : True := trivial","model_id":"m","model_family":"f",
+        "harness":"h","proposer_tier":"B"});
     let outcome = repo
         .prover_replan_call("propose_replan", "Ada", &proposal, 1.)
         .await;
@@ -404,6 +407,17 @@ async fn replan_requires_checked_glue_and_rejects_repeated_reviews() {
         .await
         .unwrap();
     assert_eq!(count, 1);
+    let (kc, sci, helpers, tier): (String, String, String, String) = sqlx::query_as(
+        "SELECT keep_children, shared_child_ids, glue_helpers, proposer_tier FROM replan_proposals WHERE proposal_id=$1",
+    )
+    .bind(&created)
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(kc, r#"["k1"]"#);
+    assert_eq!(sci, r#"["s1"]"#);
+    assert_eq!(helpers, "lemma h : True := trivial");
+    assert_eq!(tier, "B");
     sqlx::query("INSERT INTO replan_proposals(proposal_id,task_id,target_node_id,proposer_member,child_specs,glue_proof,rationale,target_version,created_at) VALUES ('p','r','n','Ada','[]','fixture','test',1,1)").execute(pool.pool()).await.unwrap();
     let review = async |who: &str, decision: &str| {
         repo.prover_replan_call(

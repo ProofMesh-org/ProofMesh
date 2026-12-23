@@ -297,12 +297,13 @@ impl McpProverRepository for PgRepositories {
                     .get("rationale")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| DataError::Query("rationale is required".into()))?;
-                let row =
-                    sqlx::query("SELECT task_id, version, status FROM nodes WHERE node_id=$1")
-                        .bind(node)
-                        .fetch_optional(&mut *tx)
-                        .await?
-                        .ok_or_else(|| DataError::NotFound(node.into()))?;
+                let row = sqlx::query(
+                    "SELECT task_id, version, status FROM nodes WHERE node_id=$1 FOR UPDATE",
+                )
+                .bind(node)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| DataError::NotFound(node.into()))?;
                 let task_id: String = row.try_get("task_id")?;
                 let target_version: i32 = row.try_get("version")?;
                 let status: String = row.try_get("status")?;
@@ -311,28 +312,45 @@ impl McpProverRepository for PgRepositories {
                         "cannot propose replan for {status} node"
                     )));
                 }
-                let child_specs = match args.get("child_specs") {
-                    Some(v) if !v.is_null() => v.to_string(),
-                    _ => "[]".to_string(),
+                let json_field = |key: &str, default: &str| -> String {
+                    match args.get(key) {
+                        Some(v) if !v.is_null() => v.to_string(),
+                        _ => default.to_string(),
+                    }
                 };
-                let nanos = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0);
-                let proposal_id = format!("rp-{nanos:x}");
-                sqlx::query(
-                    "INSERT INTO replan_proposals(proposal_id,task_id,target_node_id,proposer_member,status,child_specs,glue_proof,rationale,target_version,created_at) VALUES ($1,$2,$3,$4,'PENDING',$5,$6,$7,$8,$9)",
+                let str_field = |key: &str, default: &str| -> String {
+                    args.get(key)
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(default)
+                        .to_string()
+                };
+                let child_specs = json_field("child_specs", "[]");
+                let keep_children = json_field("keep_children", "[]");
+                let shared_child_ids = json_field("shared_child_ids", "[]");
+                let glue_helpers = str_field("glue_helpers", "");
+                let proposer_model_id = str_field("model_id", "unknown");
+                let proposer_model_family = str_field("model_family", "unknown");
+                let proposer_harness = str_field("harness", "unknown");
+                let proposer_tier = str_field("proposer_tier", "U");
+                let proposal_id: String = sqlx::query_scalar(
+                    "INSERT INTO replan_proposals(proposal_id,task_id,target_node_id,proposer_member,proposer_model_id,proposer_model_family,proposer_harness,proposer_tier,status,keep_children,shared_child_ids,child_specs,glue_proof,glue_helpers,rationale,target_version,created_at) VALUES ('prop_' || gen_random_uuid()::text,$1,$2,$3,$4,$5,$6,$7,'PENDING',$8,$9,$10,$11,$12,$13,$14,$15) RETURNING proposal_id",
                 )
-                .bind(&proposal_id)
                 .bind(&task_id)
                 .bind(node)
                 .bind(actor)
+                .bind(&proposer_model_id)
+                .bind(&proposer_model_family)
+                .bind(&proposer_harness)
+                .bind(&proposer_tier)
+                .bind(&keep_children)
+                .bind(&shared_child_ids)
                 .bind(&child_specs)
                 .bind(glue)
+                .bind(&glue_helpers)
                 .bind(rationale)
                 .bind(target_version)
                 .bind(now)
-                .execute(&mut *tx)
+                .fetch_one(&mut *tx)
                 .await?;
                 serde_json::json!({
                     "proposal_id": proposal_id,

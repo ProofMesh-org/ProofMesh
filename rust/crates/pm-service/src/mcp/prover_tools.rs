@@ -197,11 +197,45 @@ pub(crate) async fn execute<R: NodeWriteRepository + McpProverRepository>(
         }
         "propose_replan" => {
             let _ = required_non_empty(args, "target_node_id")?;
-            if args.get("glue_proof").and_then(Value::as_str).is_none() {
-                return Err(DomainError::BadRequest("glue_proof is required".into()).into());
+            let glue_proof = args
+                .get("glue_proof")
+                .and_then(Value::as_str)
+                .ok_or_else(|| DomainError::BadRequest("glue_proof is required".into()))?;
+            crate::mcp::skeleton::check_scoped_fragment(glue_proof, "glue_proof", false)?;
+            let rationale = args
+                .get("rationale")
+                .and_then(Value::as_str)
+                .ok_or_else(|| DomainError::BadRequest("rationale is required".into()))?;
+            if rationale.len() > 1024 {
+                return Err(DomainError::BadRequest("rationale exceeds 1024 bytes".into()).into());
             }
-            if args.get("rationale").and_then(Value::as_str).is_none() {
-                return Err(DomainError::BadRequest("rationale is required".into()).into());
+            if let Some(helpers) = args.get("glue_helpers").and_then(Value::as_str) {
+                crate::mcp::skeleton::check_scoped_fragment(helpers, "glue_helpers", true)?;
+            }
+            if args.get("child_specs").is_some_and(|v| !v.is_null()) {
+                let children = super::parse_child_specs(args)?;
+                if children.len() > 8 {
+                    return Err(DomainError::BadRequest(
+                        "child_specs accepts at most 8 entries".into(),
+                    )
+                    .into());
+                }
+            }
+            for key in ["keep_children", "shared_child_ids"] {
+                if args.get(key).is_some_and(|v| !v.is_null()) {
+                    let _ = super::optional_str_list(args, key)?;
+                }
+            }
+            if let Some(tier) = args.get("proposer_tier").filter(|v| !v.is_null()) {
+                match tier.as_str() {
+                    Some("S" | "A" | "B" | "C" | "U") => {}
+                    _ => {
+                        return Err(DomainError::BadRequest(
+                            "proposer_tier must be S, A, B, C, or U".into(),
+                        )
+                        .into())
+                    }
+                }
             }
             Some(
                 service
