@@ -8,7 +8,17 @@ pub const DECOMPOSITION_GUIDANCE: &str = "Before decomposing, inspect task failu
     (inspect_task view='failures') and search references via /api/v4/projects/{project}/knowledge \
     or search_knowledge(scope='lemmas'). \
     Treat papers as leads, never Lean axioms. Establish the mathematical route, test boundaries \
-    and counterexamples, require strict Lean checks, and record difficulty and routing.";
+    and counterexamples, require strict Lean checks, and record difficulty and routing.\n\
+    Reflector self-check before decompose_node (both modes, including shared children): \
+    prove directly with submit_proof if possible. Never copy the parent, use bare True/False/⊤/⊥ \
+    as children, or extend a same-shape chain past three nodes including its start. \
+    On REFLECTOR_* rejection, stop retrying that split and report the blocker. \
+    Renaming is not progress. This is a self-check, not a separate tool call.";
+
+pub(super) const PLANNER_REFLECTOR: &str = "Planner: before assigning or replanning a split, \
+    compare each child with the parent and ancestors. State what becomes easier, which assumptions \
+    remain and how the children prove the parent. If progress is unclear, keep verified work, \
+    record the gap and change strategy. Never execute replan_node just to clear a rejection.";
 
 /// 13 canonical orthogonal MCP tools visible to Prover / Researcher / Instance
 /// (and inherited by Planner / Admin). Shared tools (`list_work`, `inspect_task`,

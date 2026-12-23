@@ -130,6 +130,14 @@ pub trait AccountAdminRepository: Send + Sync {
         trusted: bool,
         now: f64,
     ) -> Result<AdminMemberTokenRecord, DataError>;
+    async fn demote_tokens_by_participant_worker_id(
+        &self,
+        worker_id: &str,
+        now: f64,
+    ) -> Result<usize, DataError> {
+        let _ = (worker_id, now);
+        Ok(0)
+    }
 
     // GitHub Web OAuth flows, sessions & membership (/auth/github/*, /api/admin/github)
     async fn manage_github(
@@ -420,7 +428,14 @@ fn decode_token_row(
     now: f64,
 ) -> Result<AdminMemberTokenRecord, DataError> {
     let pat = decode_pat_row(r, now)?;
+    let participant_worker_id = if pat.roles.iter().any(|role| is_verifier_role(role)) && pat.active
+    {
+        r.try_get("participant_worker_id")?
+    } else {
+        None
+    };
     Ok(AdminMemberTokenRecord {
+        participant_worker_id,
         token_id: Some(pat.token_id),
         token_hint: pat.token_hint,
         label: pat.label,
@@ -672,6 +687,14 @@ impl AccountAdminRepository for PgRepositories {
         now: f64,
     ) -> Result<AdminMemberTokenRecord, DataError> {
         members::set_member_token_trusted(self, token_id, trusted, now).await
+    }
+
+    async fn demote_tokens_by_participant_worker_id(
+        &self,
+        worker_id: &str,
+        now: f64,
+    ) -> Result<usize, DataError> {
+        members::demote_tokens_by_participant_worker_id(self, worker_id, now).await
     }
 
     async fn github_activity(

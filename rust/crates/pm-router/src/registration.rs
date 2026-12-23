@@ -201,6 +201,14 @@ pub fn build_router(state: AppState) -> Router {
                 post_route_with_pair!(routes::planner::force_release_node),
             )
             .route(
+                "/api/tasks/{task_id}/proposals",
+                read_route_with_path!(routes::proposals::list),
+            )
+            .route(
+                "/api/tasks/{task_id}/proposals/{proposal_id}/review",
+                post_route_with_pair!(routes::proposals::review),
+            )
+            .route(
                 "/api/admin/goldbach/catalogue",
                 any(|state: axum::extract::State<AppState>, request: axum::extract::Request| async move {
                     match *request.method() {
@@ -292,6 +300,12 @@ pub fn build_router(state: AppState) -> Router {
                 read_route!(routes::account::admin_overview),
             )
             .route("/api/admin/settings", any(routes::account::admin_settings));
+    }
+    if state.verifier_quarantine_token().is_some() {
+        app = app.route(
+            "/internal/verifiers/quarantine",
+            post_route!(routes::account::internal_verifier_quarantine),
+        );
     }
 
     let middleware_state = state.clone();

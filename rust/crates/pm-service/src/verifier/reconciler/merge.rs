@@ -3,6 +3,8 @@ use crate::verifier::assembly::assemble_task;
 use pm_data::PgRepositories;
 use std::time::Instant;
 
+const PENDING_POLL_MIN_INTERVAL: Duration = Duration::from_secs(1);
+
 pub(super) struct MergeRetry {
     generation: String,
     attempt: u64,
@@ -17,6 +19,30 @@ impl MergeRetry {
 }
 
 impl ExternalVerifierBridge<PgRepositories> {
+    fn schedule_merge_retry(
+        &self,
+        task_id: &str,
+        generation: &str,
+        attempt: u64,
+        increment_attempt: bool,
+        delay: Option<Duration>,
+    ) -> Result<(), DomainError> {
+        let mut retries = self
+            .merge_retries
+            .lock()
+            .map_err(|_| DomainError::Internal("merge retry state poisoned".into()))?;
+        if let Some(retry) = retries.get_mut(task_id) {
+            if retry.generation == generation && retry.attempt == attempt {
+                let wait = delay.unwrap_or_else(|| retry.backoff());
+                retry.retry_at = Instant::now() + wait;
+                if increment_attempt {
+                    retry.attempt = retry.attempt.saturating_add(1);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Poll before enqueueing, so restarts can recover an acknowledged request
     /// without relying on a live client, a proof lease, or a pending MCP job.
     pub async fn reconcile_merge(&self, cursor: &mut String) -> Result<(), DomainError> {
@@ -79,7 +105,6 @@ impl ExternalVerifierBridge<PgRepositories> {
             if now < retry.retry_at {
                 return Ok(());
             }
-            retry.retry_at = now + retry.backoff();
             retry.attempt
         };
         let id = format!("{generation}-{attempt}");
@@ -104,12 +129,33 @@ impl ExternalVerifierBridge<PgRepositories> {
                     signatures: vec![module.signature],
                     allowed_imports: module.allowed_imports,
                     target_module: None,
+                    allow_sorry: false,
+                    submitter_member_id: None,
                 };
                 self.api.enqueue_trusted_lean(&payload).await?;
+                self.schedule_merge_retry(
+                    &task.task_id,
+                    &generation,
+                    attempt,
+                    false,
+                    Some(PENDING_POLL_MIN_INTERVAL),
+                )?;
                 return Ok(());
             }
-            Err(err) => return Err(err),
-            Ok(TrustedJobStatus::Pending { .. }) => return Ok(()),
+            Err(err) => {
+                self.schedule_merge_retry(&task.task_id, &generation, attempt, false, None)?;
+                return Err(err);
+            }
+            Ok(TrustedJobStatus::Pending { .. }) => {
+                self.schedule_merge_retry(
+                    &task.task_id,
+                    &generation,
+                    attempt,
+                    false,
+                    Some(PENDING_POLL_MIN_INTERVAL),
+                )?;
+                return Ok(());
+            }
             Ok(TrustedJobStatus::Completed {
                 trusted: true,
                 verified: true,
@@ -133,18 +179,14 @@ impl ExternalVerifierBridge<PgRepositories> {
                         failure_class,
                         ..
                     } => (outcome, failure_class),
+                    TrustedJobStatus::DraftCompleted {
+                        outcome,
+                        failure_class,
+                        ..
+                    } => (outcome, failure_class),
                     _ => ("exhausted".into(), None),
                 };
-                let mut retries = self
-                    .merge_retries
-                    .lock()
-                    .map_err(|_| DomainError::Internal("merge retry state poisoned".into()))?;
-                if let Some(retry) = retries.get_mut(&task.task_id) {
-                    if retry.generation == generation && retry.attempt == attempt {
-                        retry.retry_at = Instant::now() + retry.backoff();
-                        retry.attempt = retry.attempt.saturating_add(1);
-                    }
-                }
+                self.schedule_merge_retry(&task.task_id, &generation, attempt, true, None)?;
                 tracing::warn!(task_id=%task.task_id,request_id=%id,%outcome,?failure_class,"whole-task preflight deferred; task remains ACTIVE");
                 return Ok(());
             }

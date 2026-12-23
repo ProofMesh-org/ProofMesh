@@ -348,6 +348,18 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             }
         }
 
+        // Only new submissions reach this point. Reject no-progress jobs before
+        // assembling glue or reserving verifier capacity. Recheck on commit.
+        for statement in req
+            .children
+            .iter()
+            .map(|n| &n.statement)
+            .chain(ctx.shared_children.iter().map(|n| &n.statement))
+        {
+            pm_domain::reflector::check_child(&ctx.leaf.statement, statement)
+                .map_err(DomainError::BadRequest)?;
+        }
+
         let submission_id = if let Some(explicit) = req.submission_id.clone() {
             explicit
         } else if implicit_retry_needed {
@@ -416,6 +428,8 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             signatures: vec![assembled.signature],
             allowed_imports: assembled.allowed_imports,
             target_module: None,
+            allow_sorry: false,
+            submitter_member_id: Some(input.commit_req.member_key.clone()),
         };
 
         // 6. Reserve DB row before sending outbound request to trusted verifier.

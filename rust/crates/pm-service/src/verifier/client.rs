@@ -1,5 +1,5 @@
 //! HTTP client, same-host plan writer, and HMAC-SHA256 receipt verifier for
-//! external `ProofMesh-Verifier` (`pm-verifier-server` + `pm-draft-server`).
+//! external unified `ProofMesh-Verifier` (`pm-verifier-server`).
 
 use async_trait::async_trait;
 use hmac::{Hmac, Mac};
@@ -21,9 +21,6 @@ const SIGNING_DOMAIN: &[u8] = b"pm-verifier-v1\n";
 const MAX_RESPONSE_BYTES: usize = 262_144;
 /// Matches `pm-worker::service::plan::MAX_PLAN_BYTES` (2 MiB total JSON plan).
 pub const MAX_SAME_HOST_PLAN_BYTES: usize = 2 * 1024 * 1024;
-/// Conservative source cap leaving headroom under `pm-draft-server`'s 128 KiB
-/// `DefaultBodyLimit` after JSON escaping and `signatures` framing.
-pub const DRAFT_MAX_SOURCE_BYTES: usize = 110 * 1024;
 static PLAN_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Optional same-host local `PM_VERIFY_PLANS` configuration. When set, the Host
@@ -90,27 +87,10 @@ impl fmt::Debug for TrustedVerifierConfig {
     }
 }
 
-/// Configuration for the loopback volunteer `pm-draft-server` (`:8792`).
-#[derive(Clone, PartialEq, Eq)]
-pub struct DraftVerifierConfig {
-    pub url: String,
-    pub submit_token: String,
-}
-
-impl fmt::Debug for DraftVerifierConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("DraftVerifierConfig")
-            .field("url", &self.url)
-            .field("submit_token", &"[REDACTED]")
-            .finish()
-    }
-}
-
 /// Combined external verifier configuration held by `HostConfig`.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ExternalVerifierConfig {
     pub trusted: Option<TrustedVerifierConfig>,
-    pub draft: Option<DraftVerifierConfig>,
     pub reconcile_interval: Duration,
 }
 
@@ -118,7 +98,6 @@ impl fmt::Debug for ExternalVerifierConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ExternalVerifierConfig")
             .field("trusted", &self.trusted)
-            .field("draft", &self.draft)
             .field("reconcile_interval", &self.reconcile_interval)
             .finish()
     }
@@ -141,6 +120,10 @@ pub struct VerifierRequestEnvelope {
     pub content_sha256: String,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Data-only Lean verification payload sent to `POST /v1/enqueue-lean` or
 /// merged with local `SameHostPlanConfig` into `PM_VERIFY_PLANS`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,10 +136,15 @@ pub struct VerifierLeanPayload {
     pub allowed_imports: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_module: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub allow_sorry: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submitter_member_id: Option<String>,
 }
 
-/// Reconciled status of a trusted `pm-verifier-server` job after HMAC and
-/// 11-field binding verification.
+/// Reconciled status of a unified `pm-verifier-server` job after HMAC and
+/// 11-field binding verification (for formal jobs) or unsigned draft
+/// extraction (for `lean4:l1-draft` jobs).
 #[derive(Debug, Clone, PartialEq)]
 pub enum TrustedJobStatus {
     Pending {
@@ -169,25 +157,25 @@ pub enum TrustedJobStatus {
         verified: bool,
         receipt_json: Value,
     },
-    Exhausted,
-}
-
-/// Reconciled status of a transient `pm-draft-server` volunteer job.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DraftJobStatus {
-    Pending,
-    Completed {
+    /// Unsigned draft elaboration verdict (`capability == "lean4:l1-draft"`).
+    /// NEVER carries `verified = true` or HMAC signing authority.
+    DraftCompleted {
         outcome: String,
         failure_class: Option<String>,
         detail: Option<String>,
+        worker_id: Option<String>,
     },
-    ExpiredOrLost,
+    Exhausted,
 }
 
 #[async_trait]
 pub trait ExternalVerifierApi: Send + Sync {
     fn trusted_scope(&self) -> Option<(&str, &str)>;
-    fn has_draft(&self) -> bool;
+
+    fn supports_draft(&self) -> bool {
+        self.trusted_scope()
+            .is_some_and(|(cap, _)| super::is_lean_l1_capability(cap))
+    }
 
     async fn enqueue_trusted_lean(
         &self,
@@ -203,15 +191,6 @@ pub trait ExternalVerifierApi: Send + Sync {
         &self,
         request: &VerifierRequestEnvelope,
     ) -> Result<TrustedJobStatus, DomainError>;
-
-    async fn submit_draft(
-        &self,
-        source: &str,
-        signatures: &[String],
-        allow_sorry: bool,
-    ) -> Result<String, DomainError>;
-
-    async fn poll_draft_status(&self, request_id: &str) -> Result<DraftJobStatus, DomainError>;
 }
 
 pub fn validate_origin(raw: &str) -> Result<String, String> {
@@ -226,27 +205,6 @@ pub fn validate_origin(raw: &str) -> Result<String, String> {
     {
         return Err(format!(
             "expected HTTPS origin or loopback HTTP for verifier URL {raw:?}"
-        ));
-    }
-    Ok(url.origin().ascii_serialization())
-}
-
-/// Validates loopback-only HTTP origins required for `pm-draft-server`
-/// (`/internal/drafts` must never transmit `PM_DRAFT_SUBMIT_TOKEN` off-host).
-pub fn validate_loopback_http_origin(raw: &str) -> Result<String, String> {
-    let url =
-        reqwest::Url::parse(raw).map_err(|_| format!("invalid draft verifier URL {raw:?}"))?;
-    let local = matches!(url.host_str(), Some("127.0.0.1" | "[::1]"));
-    if url.scheme() != "http"
-        || !local
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.path() != "/"
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        return Err(format!(
-            "PM_DRAFT_URL must be a loopback HTTP origin (http://127.0.0.1:... or http://[::1]:...), got {raw:?}"
         ));
     }
     Ok(url.origin().ascii_serialization())
@@ -328,6 +286,44 @@ pub fn verify_signed_status(
             });
         }
         "exhausted" if view["signed"].is_null() => return Ok(TrustedJobStatus::Exhausted),
+        "completed" if expected_request.capability == "lean4:l1-draft" => {
+            if !view["signed"].is_null() {
+                return Err(DomainError::Internal(
+                    "draft verification status must never carry a signed receipt".into(),
+                ));
+            }
+            let draft = view["draft_result"].as_object().ok_or_else(|| {
+                DomainError::Internal("external verifier missing draft_result".into())
+            })?;
+            let outcome = draft
+                .get("outcome")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    DomainError::Internal("external verifier draft_result missing outcome".into())
+                })?
+                .to_owned();
+            let failure_class = draft
+                .get("failure_class")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let detail = draft
+                .get("detail")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let worker_id = draft
+                .get("worker_id")
+                .and_then(Value::as_str)
+                .filter(|id| is_valid_verifier_identifier(id))
+                .map(ToOwned::to_owned);
+            return Ok(TrustedJobStatus::DraftCompleted {
+                outcome,
+                failure_class,
+                detail,
+                worker_id,
+            });
+        }
         "completed" => {}
         _ => {
             return Err(DomainError::Internal(
@@ -363,9 +359,18 @@ pub fn verify_signed_status(
     let fields = expected_val
         .as_object()
         .ok_or_else(|| DomainError::Internal("expected request is not an object".into()))?;
+    let worker_matches = if expected_worker_id == "*"
+        && super::is_lean_l1_capability(&expected_request.capability)
+    {
+        receipt["worker_id"]
+            .as_str()
+            .is_some_and(is_valid_verifier_identifier)
+    } else {
+        receipt["worker_id"].as_str() == Some(expected_worker_id)
+    };
     if fields.len() != 11
         || !fields.iter().all(|(k, v)| receipt.get(k) == Some(v))
-        || receipt["worker_id"].as_str() != Some(expected_worker_id)
+        || !worker_matches
         || receipt["epoch"].as_u64().unwrap_or(0) == 0
         || !receipt["lease_id"].as_str().is_some_and(valid_lease_id)
         || !matches!(receipt["attempt"].as_u64(), Some(1..=0xffff_ffff))
@@ -546,7 +551,7 @@ async fn remove_same_host_plan(path: PathBuf) {
     .await;
 }
 
-/// Production HTTP client for `pm-verifier-server` and `pm-draft-server`.
+/// Production HTTP client for the unified `pm-verifier-server`.
 pub struct HttpExternalVerifier {
     http: reqwest::Client,
     config: ExternalVerifierConfig,
@@ -592,12 +597,6 @@ impl HttpExternalVerifier {
     fn trusted(&self) -> Result<&TrustedVerifierConfig, DomainError> {
         self.config.trusted.as_ref().ok_or_else(|| {
             DomainError::ServiceUnavailable("trusted external verifier is not configured".into())
-        })
-    }
-
-    fn draft(&self) -> Result<&DraftVerifierConfig, DomainError> {
-        self.config.draft.as_ref().ok_or_else(|| {
-            DomainError::ServiceUnavailable("volunteer draft verifier is not configured".into())
         })
     }
 
@@ -688,22 +687,22 @@ impl ExternalVerifierApi for HttpExternalVerifier {
             .map(|cfg| (cfg.capability.as_str(), cfg.environment_id.as_str()))
     }
 
-    fn has_draft(&self) -> bool {
-        self.config.draft.is_some()
-    }
-
     async fn enqueue_trusted_lean(
         &self,
         payload: &VerifierLeanPayload,
     ) -> Result<String, DomainError> {
         let cfg = self.trusted()?;
-        if let Some(local_plans) = &cfg.same_host_plans {
-            let plan_path = write_same_host_lean_plan(local_plans, payload).await?;
-            match self.enqueue_trusted_request(&payload.request).await {
-                Ok(status) => return Ok(status),
-                Err(err) => {
-                    remove_same_host_plan(plan_path).await;
-                    return Err(err);
+        // Draft jobs (`lean4:l1-draft`) always travel via data-only `/v1/enqueue-lean`
+        // so they enter the unified server's in-memory draft queue instead of disk plans.
+        if payload.request.capability != "lean4:l1-draft" {
+            if let Some(local_plans) = &cfg.same_host_plans {
+                let plan_path = write_same_host_lean_plan(local_plans, payload).await?;
+                match self.enqueue_trusted_request(&payload.request).await {
+                    Ok(status) => return Ok(status),
+                    Err(err) => {
+                        remove_same_host_plan(plan_path).await;
+                        return Err(err);
+                    }
                 }
             }
         }
@@ -762,7 +761,9 @@ impl ExternalVerifierApi for HttpExternalVerifier {
         let parsed = verify_signed_status(&reply, request, &keys, &cfg.worker_id)?;
         if matches!(
             parsed,
-            TrustedJobStatus::Completed { .. } | TrustedJobStatus::Exhausted
+            TrustedJobStatus::Completed { .. }
+                | TrustedJobStatus::DraftCompleted { .. }
+                | TrustedJobStatus::Exhausted
         ) {
             if let Some(local_plans) = &cfg.same_host_plans {
                 remove_same_host_plan(same_host_plan_path(
@@ -773,88 +774,6 @@ impl ExternalVerifierApi for HttpExternalVerifier {
             }
         }
         Ok(parsed)
-    }
-
-    async fn submit_draft(
-        &self,
-        source: &str,
-        signatures: &[String],
-        allow_sorry: bool,
-    ) -> Result<String, DomainError> {
-        let cfg = self.draft()?;
-        let body = json!({
-            "source": source,
-            "signatures": signatures,
-            "allow_sorry": allow_sorry,
-        });
-        let (status, reply) = self
-            .post_json(
-                &format!("{}/internal/drafts", cfg.url),
-                &cfg.submit_token,
-                &body,
-            )
-            .await?;
-        match status {
-            200..=202 => reply["request_id"]
-                .as_str()
-                .filter(|id| is_valid_verifier_identifier(id))
-                .map(ToOwned::to_owned)
-                .ok_or_else(|| {
-                    DomainError::Internal("draft verifier returned invalid request_id".into())
-                }),
-            400 | 413 | 422 => Err(DomainError::BadRequest(format!(
-                "volunteer draft verifier rejected draft (HTTP {status})"
-            ))),
-            _ => Err(DomainError::ServiceUnavailable(format!(
-                "volunteer draft verifier submit failed with HTTP {status}"
-            ))),
-        }
-    }
-
-    async fn poll_draft_status(&self, request_id: &str) -> Result<DraftJobStatus, DomainError> {
-        if !is_valid_verifier_identifier(request_id) {
-            return Err(DomainError::Internal(
-                "invalid stored draft request_id".into(),
-            ));
-        }
-        let cfg = self.draft()?;
-        let resp = self
-            .http
-            .get(format!("{}/internal/drafts/{request_id}", cfg.url))
-            .bearer_auth(&cfg.submit_token)
-            .send()
-            .await
-            .map_err(|_| {
-                DomainError::ServiceUnavailable("volunteer draft verifier unreachable".into())
-            })?;
-        match resp.status().as_u16() {
-            200 => {
-                let body = Self::read_bounded_json(resp).await?;
-                if body["pending"].as_bool() == Some(true) {
-                    Ok(DraftJobStatus::Pending)
-                } else if let Some(outcome) = body["outcome"].as_str() {
-                    let failure_class = body["failure_class"].as_str().map(ToOwned::to_owned);
-                    let detail = body["detail"]
-                        .as_str()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToOwned::to_owned);
-                    Ok(DraftJobStatus::Completed {
-                        outcome: outcome.to_owned(),
-                        failure_class,
-                        detail,
-                    })
-                } else {
-                    Err(DomainError::Internal(
-                        "volunteer draft verifier returned unexpected status body".into(),
-                    ))
-                }
-            }
-            404 => Ok(DraftJobStatus::ExpiredOrLost),
-            code => Err(DomainError::ServiceUnavailable(format!(
-                "volunteer draft verifier status failed with HTTP {code}"
-            ))),
-        }
     }
 }
 

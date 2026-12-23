@@ -6,7 +6,7 @@
 //! and locks multi-node mutations in ascending `node_id` order (`ORDER BY node_id ASC FOR UPDATE`).
 
 mod helpers;
-mod replanning;
+pub(crate) mod replanning;
 mod runtime_settings;
 
 use helpers::{
@@ -99,6 +99,40 @@ pub trait PlannerWriteRepository: Send + Sync {
         review_note: &str,
         now: f64,
     ) -> Result<RejectReplanProposalResult, DomainError>;
+
+    async fn insert_replan_proposal(
+        &self,
+        req: &ProposeReplanRequest,
+    ) -> Result<serde_json::Value, DomainError>;
+
+    async fn get_replan_proposal(
+        &self,
+        proposal_id: &str,
+    ) -> Result<Option<ReplanProposalDetail>, DomainError>;
+
+    async fn list_replan_proposals_detail(
+        &self,
+        task_id: &str,
+        status: Option<&str>,
+    ) -> Result<Vec<ReplanProposalDetail>, DomainError>;
+
+    async fn authorize_task_management(
+        &self,
+        actor: &PlannerActor,
+        task_id: &str,
+    ) -> Result<(), DomainError>;
+
+    async fn apply_replan_decomposition(
+        &self,
+        actor: &PlannerActor,
+        req: &ApplyReplanDecompositionRequest,
+    ) -> Result<serde_json::Value, DomainError>;
+
+    async fn supersede_stale_replan_proposal(
+        &self,
+        actor: &PlannerActor,
+        proposal_id: &str,
+    ) -> Result<bool, DomainError>;
 }
 
 // ---------------------------------------------------------------------------
@@ -688,6 +722,31 @@ impl PlannerWriteRepository for PgRepositories {
             .begin_read_write()
             .await
             .map_err(DataError::into_domain)?;
+        // Global lock order `nodes -> tasks -> replan_proposals`:
+        // resolve `task_id` unlocked, lock `tasks` FOR SHARE and authorize,
+        // then lock `replan_proposals` FOR UPDATE so concurrent approve/replan
+        // and reject never invert lock order (`40P01`).
+        let task_id: Option<String> =
+            sqlx::query_scalar("SELECT task_id FROM replan_proposals WHERE proposal_id = $1")
+                .bind(proposal_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_sqlx)?;
+        let Some(task_id) = task_id else {
+            return Err(DomainError::NotFound(proposal_id.to_string()));
+        };
+        let task_row = sqlx::query(
+            "SELECT task_id, owner_planner, co_planners FROM tasks WHERE task_id = $1 FOR SHARE",
+        )
+        .bind(&task_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx)?
+        .ok_or_else(|| DomainError::NotFound(task_id.clone()))?;
+        let owner: Option<String> = task_row.try_get("owner_planner").map_err(map_sqlx)?;
+        let co_raw: String = task_row.try_get("co_planners").map_err(map_sqlx)?;
+        check_can_manage_task(actor, owner.as_deref(), &decode_str_list(&co_raw)?, false)?;
+
         let row = sqlx::query(
             "SELECT p.proposal_id, p.task_id, p.target_node_id, p.status \
              FROM replan_proposals p \
@@ -700,7 +759,6 @@ impl PlannerWriteRepository for PgRepositories {
         let Some(row) = row else {
             return Err(DomainError::NotFound(proposal_id.to_string()));
         };
-        authorize_locked_targets(&mut tx, actor, std::slice::from_ref(&row)).await?;
 
         let status: String = row.try_get("status").map_err(map_sqlx)?;
         if status != "PENDING" {
@@ -733,5 +791,51 @@ impl PlannerWriteRepository for PgRepositories {
         };
         tx.commit().await.map_err(map_sqlx)?;
         Ok(res)
+    }
+
+    async fn insert_replan_proposal(
+        &self,
+        req: &ProposeReplanRequest,
+    ) -> Result<serde_json::Value, DomainError> {
+        replanning::proposals::insert_replan_proposal(self, req).await
+    }
+
+    async fn get_replan_proposal(
+        &self,
+        proposal_id: &str,
+    ) -> Result<Option<ReplanProposalDetail>, DomainError> {
+        replanning::proposals::get_replan_proposal(self, proposal_id).await
+    }
+
+    async fn list_replan_proposals_detail(
+        &self,
+        task_id: &str,
+        status: Option<&str>,
+    ) -> Result<Vec<ReplanProposalDetail>, DomainError> {
+        replanning::proposals::list_replan_proposals_detail(self, task_id, status).await
+    }
+
+    async fn authorize_task_management(
+        &self,
+        actor: &PlannerActor,
+        task_id: &str,
+    ) -> Result<(), DomainError> {
+        replanning::proposals::authorize_task_management(self, actor, task_id).await
+    }
+
+    async fn apply_replan_decomposition(
+        &self,
+        actor: &PlannerActor,
+        req: &ApplyReplanDecompositionRequest,
+    ) -> Result<serde_json::Value, DomainError> {
+        replanning::proposals::apply_replan_decomposition(self, actor, req).await
+    }
+
+    async fn supersede_stale_replan_proposal(
+        &self,
+        actor: &PlannerActor,
+        proposal_id: &str,
+    ) -> Result<bool, DomainError> {
+        replanning::dag::supersede_stale_replan_proposal(self, actor, proposal_id).await
     }
 }

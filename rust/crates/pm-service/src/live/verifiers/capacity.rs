@@ -48,7 +48,11 @@ pub(super) fn project(pool: Option<&ExternalVerifierPoolSnapshot>) -> Value {
         let mut workers = 0usize;
         let mut free_slots = 0i64;
         for row in rows {
-            if !row["worker_id"].as_str().is_some_and(|id| !id.is_empty()) || !supports(row, lane) {
+            if !row["worker_id"].as_str().is_some_and(|id| !id.is_empty())
+                || row["quarantined"] == true
+                || row["status"] == "QUARANTINED"
+                || !supports(row, lane)
+            {
                 continue;
             }
             reported = true;
@@ -143,6 +147,7 @@ mod tests {
             json!({"worker_id":"unspecified"}),
             json!({"worker_id":"build","trusted":true,"capability":"lean4:module-build"}),
             json!({"worker_id":"draft","trusted":false,"capability":"lean4:l2"}),
+            json!({"worker_id":"quarantined-l1","trusted":false,"status":"QUARANTINED","quarantined":true,"capability":"lean4:l1","effective_kinds":["L1","L1_MATHLIB"]}),
             json!({"trusted":true,"effective_kinds":["BUILD_L1"]}),
         ] {
             pool.workers.push(normalize_worker_row(&raw, false));

@@ -105,7 +105,7 @@ fn unwired_config() -> HostConfig {
         planner_can_create_tasks: true,
         external_verifier: None,
         delivery_verifiers: Vec::new(),
-        verifier_pool: None,
+        verifier_quarantine_token: None,
     }
 }
 

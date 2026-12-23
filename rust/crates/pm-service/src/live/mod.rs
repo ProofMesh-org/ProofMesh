@@ -414,9 +414,11 @@ impl<R: ClusterRepository, S: SystemRepository> LiveService<R, S> {
             .await
             .map_err(DataError::into_domain)?;
         let r = self.runtime()?;
-        Ok(
-            json!({"ok":true, "version":r.version, "api_mode":r.api_mode, "database_backend":r.database_backend, "backend":r.backend,"verifier_mode":r.verifier_mode,"roles":auth.roles,"role":auth.primary_role,"member_id":auth.member_id}),
-        )
+        let mut payload = json!({"ok":true, "version":r.version, "api_mode":r.api_mode, "database_backend":r.database_backend, "backend":r.backend,"verifier_mode":r.verifier_mode,"roles":auth.roles,"role":auth.primary_role,"member_id":auth.member_id});
+        if auth.planner() {
+            payload["planner_can_approve_replan"] = json!(true);
+        }
+        Ok(payload)
     }
     pub async fn cluster_live(
         &self,

@@ -135,11 +135,48 @@ async fn exercise_account_admin(config: PgPoolConfig) {
     assert_eq!(own_list.len(), 1);
     assert_eq!(own_list[0].token_id, "pat_0001");
 
+    sqlx::query(
+        r#"INSERT INTO github_members(github_id,login,member_id,roles,joined_at)
+           VALUES (9876,'euler-gh','Euler_PG','["planner","draft_verifier"]',2100)"#,
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
     let promoted = repo
         .set_member_token_trusted("pat_0001", true, 2120.0)
         .await
         .unwrap();
     assert_eq!(promoted.roles, vec!["planner", "trusted_verifier"]);
+    assert_eq!(
+        promoted.participant_worker_id.as_deref(),
+        Some("draft-tok_hash_000")
+    );
+    let demoted_count = repo
+        .demote_tokens_by_participant_worker_id("draft-tok_hash_000", 2120.5)
+        .await
+        .unwrap();
+    assert_eq!(demoted_count, 1);
+    let after_quarantine = repo
+        .get_member_token("pat_0001", 2120.5)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_quarantine.roles, vec!["draft_verifier", "planner"]);
+    // Re-promote and manually demote to confirm normal admin toggle still works.
+    let re_promoted = repo
+        .set_member_token_trusted("pat_0001", true, 2121.0)
+        .await
+        .unwrap();
+    assert_eq!(re_promoted.roles, vec!["planner", "trusted_verifier"]);
+    let demoted = repo
+        .set_member_token_trusted("pat_0001", false, 2121.5)
+        .await
+        .unwrap();
+    assert_eq!(demoted.roles, vec!["draft_verifier", "planner"]);
+    assert_eq!(
+        demoted.participant_worker_id,
+        promoted.participant_worker_id
+    );
 
     sqlx::raw_sql(
         "INSERT INTO tasks(task_id, module_name, frozen_statement, imports, backend)

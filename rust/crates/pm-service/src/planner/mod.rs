@@ -6,6 +6,7 @@
 use pm_data::{DataError, PlannerWriteRepository, RuntimeSettingsRepository};
 use pm_domain::*;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 // ---------------------------------------------------------------------------
 // 1. Runtime settings & Goldbach policy service (#336 — goldbach_policy.py)
@@ -205,6 +206,7 @@ pub struct PlannerWriteService<R> {
     repo: R,
     #[allow(dead_code)]
     planner_can_create_tasks: bool,
+    external_verifier: Option<Arc<dyn crate::verifier::ExternalVerifierRuntime>>,
 }
 
 impl<R: PlannerWriteRepository> PlannerWriteService<R> {
@@ -212,6 +214,7 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
         Self {
             repo,
             planner_can_create_tasks: true,
+            external_verifier: None,
         }
     }
 
@@ -221,6 +224,22 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
 
     pub fn with_planner_can_create_tasks(mut self, allowed: bool) -> Self {
         self.planner_can_create_tasks = allowed;
+        self
+    }
+
+    pub fn with_external_verifier(
+        mut self,
+        verifier: Arc<dyn crate::verifier::ExternalVerifierRuntime>,
+    ) -> Self {
+        self.external_verifier = Some(verifier);
+        self
+    }
+
+    pub fn with_external_verifier_opt(
+        mut self,
+        verifier: Option<Arc<dyn crate::verifier::ExternalVerifierRuntime>>,
+    ) -> Self {
+        self.external_verifier = verifier;
         self
     }
 
@@ -536,6 +555,14 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
                 "invalid counterexample (maximum 2048 bytes)".into(),
             ));
         }
+        if [&input.review_note, &input.small_case, &input.counterexample]
+            .into_iter()
+            .any(|s| contains_proofmesh_secret(s))
+        {
+            return Err(DomainError::BadRequest(
+                "submitted text contains a ProofMesh credential".into(),
+            ));
+        }
         let note = clean_planner_text(&input.review_note).trim().to_string();
         let small = clean_planner_text(&input.small_case).trim().to_string();
         let ce = clean_planner_text(&input.counterexample).trim().to_string();
@@ -563,6 +590,287 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
             .unwrap_or_else(|| actor.role.clone());
         self.repo
             .reject_replan_proposal(actor, &input.proposal_id, &reviewer, &combined, now)
+            .await
+    }
+
+    pub async fn reject_replan_proposal_for_task(
+        &self,
+        actor: &PlannerActor,
+        expected_task_id: Option<&str>,
+        input: RejectReplanProposalInput,
+        now: f64,
+    ) -> Result<RejectReplanProposalResult, DomainError> {
+        if !matches!(actor.role.as_str(), "planner" | "admin") {
+            return Err(DomainError::Forbidden("planner role required".into()));
+        }
+        if let Some(tid) = expected_task_id {
+            let proposal = self
+                .repo
+                .get_replan_proposal(&input.proposal_id)
+                .await?
+                .ok_or_else(|| DomainError::NotFound(input.proposal_id.clone()))?;
+            if proposal.task_id != tid {
+                return Err(DomainError::NotFound(input.proposal_id.clone()));
+            }
+        }
+        self.reject_replan_proposal(actor, input, now).await
+    }
+
+    pub async fn list_replan_proposals(
+        &self,
+        task_id: &str,
+        status: Option<&str>,
+    ) -> Result<Vec<ReplanProposalDetail>, DomainError> {
+        if task_id.trim().is_empty() {
+            return Err(DomainError::BadRequest("task_id is required".into()));
+        }
+        if let Some(st) = status {
+            if !matches!(st, "PENDING" | "APPROVED" | "REJECTED" | "SUPERSEDED") {
+                return Err(DomainError::BadRequest(
+                    "status must be PENDING, APPROVED, REJECTED, or SUPERSEDED".into(),
+                ));
+            }
+        }
+        self.repo
+            .list_replan_proposals_detail(task_id, status)
+            .await
+    }
+
+    pub async fn approve_replan_proposal(
+        &self,
+        actor: &PlannerActor,
+        expected_task_id: Option<&str>,
+        proposal_id: &str,
+        review_note: &str,
+        now: f64,
+    ) -> Result<serde_json::Value, DomainError> {
+        if !matches!(actor.role.as_str(), "planner" | "admin") {
+            return Err(DomainError::Forbidden("planner role required".into()));
+        }
+        if proposal_id.trim().is_empty() {
+            return Err(DomainError::BadRequest("proposal_id is required".into()));
+        }
+        if review_note.len() > 1024 {
+            return Err(DomainError::BadRequest(
+                "invalid review_note (maximum 1024 bytes)".into(),
+            ));
+        }
+        if contains_proofmesh_secret(review_note) {
+            return Err(DomainError::BadRequest(
+                "submitted text contains a ProofMesh credential".into(),
+            ));
+        }
+        let proposal = self
+            .repo
+            .get_replan_proposal(proposal_id)
+            .await?
+            .ok_or_else(|| DomainError::NotFound(proposal_id.to_string()))?;
+        if let Some(tid) = expected_task_id {
+            if proposal.task_id != tid {
+                return Err(DomainError::NotFound(proposal_id.to_string()));
+            }
+        }
+        self.repo
+            .authorize_task_management(actor, &proposal.task_id)
+            .await?;
+        if proposal.status != "PENDING" {
+            return Err(DomainError::Conflict(format!(
+                "replan proposal is no longer pending (current status: {})",
+                proposal.status
+            )));
+        }
+        let total = proposal.keep_children.len()
+            + proposal.child_specs.len()
+            + proposal.shared_child_ids.len();
+        if total == 0 || total > 8 {
+            return Err(DomainError::BadRequest(
+                "proposal must have 1 to 8 children (kept + new/shared)".into(),
+            ));
+        }
+        crate::mcp::skeleton::check_scoped_fragment(&proposal.glue_proof, "glue_proof", false)?;
+        crate::mcp::skeleton::check_scoped_fragment(&proposal.glue_helpers, "glue_helpers", true)?;
+        for child in &proposal.child_specs {
+            crate::mcp::skeleton::check_scoped_fragment(
+                &child.statement,
+                "child_spec.statement",
+                false,
+            )?;
+        }
+
+        let Some(verifier) = &self.external_verifier else {
+            return Err(DomainError::ServiceUnavailable(
+                "trusted external verifier is not configured for approve_replan_proposal".into(),
+            ));
+        };
+        let effective_imports = match verifier
+            .verify_replan_glue(crate::verifier::ReplanGlueVerifyInput {
+                operation: "approve_replan_proposal".into(),
+                target_node_id: proposal.target_node_id.clone(),
+                expected_version: Some(proposal.target_version),
+                keep_children: proposal.keep_children.clone(),
+                shared_child_ids: proposal.shared_child_ids.clone(),
+                children: proposal.child_specs.clone(),
+                glue_proof: proposal.glue_proof.clone(),
+                glue_helpers: proposal.glue_helpers.clone(),
+            })
+            .await?
+        {
+            crate::verifier::ReplanGlueVerifyOutcome::Passed {
+                effective_imports, ..
+            } => effective_imports,
+            crate::verifier::ReplanGlueVerifyOutcome::Stale {
+                target_status,
+                current_version,
+            } => {
+                let marked = self
+                    .repo
+                    .supersede_stale_replan_proposal(actor, &proposal.proposal_id)
+                    .await?;
+                let suffix = if marked { "; marked SUPERSEDED" } else { "" };
+                return Err(DomainError::Conflict(format!(
+                    "proposal {} targeted node version {}, but current node is {} v{}{}",
+                    proposal.proposal_id,
+                    proposal.target_version,
+                    target_status,
+                    current_version,
+                    suffix
+                )));
+            }
+            crate::verifier::ReplanGlueVerifyOutcome::Rejected(payload) => return Ok(payload),
+        };
+
+        let reviewer = actor
+            .member_id
+            .clone()
+            .unwrap_or_else(|| actor.role.clone());
+        let cleaned_note = clean_planner_text(review_note).trim().to_string();
+        self.repo
+            .apply_replan_decomposition(
+                actor,
+                &ApplyReplanDecompositionRequest {
+                    target_node_id: proposal.target_node_id,
+                    expected_version: Some(proposal.target_version),
+                    keep_children: proposal.keep_children,
+                    shared_child_ids: proposal.shared_child_ids,
+                    children: proposal.child_specs,
+                    glue_proof: proposal.glue_proof,
+                    glue_helpers: proposal.glue_helpers,
+                    parent_imports: effective_imports,
+                    proposal_id: Some(proposal.proposal_id),
+                    reviewer: Some(reviewer),
+                    review_note: cleaned_note,
+                    now,
+                },
+            )
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_replan_decomposition(
+        &self,
+        actor: &PlannerActor,
+        target_node_id: &str,
+        keep_children: Vec<String>,
+        shared_child_ids: Vec<String>,
+        children: Vec<ChildNodeSpec>,
+        glue_proof: String,
+        glue_helpers: String,
+        now: f64,
+    ) -> Result<serde_json::Value, DomainError> {
+        if !matches!(actor.role.as_str(), "planner" | "admin") {
+            return Err(DomainError::Forbidden("planner role required".into()));
+        }
+        let task_id = self
+            .repo
+            .node_task_id(target_node_id)
+            .await?
+            .ok_or_else(|| DomainError::NotFound(target_node_id.to_string()))?;
+        self.repo.authorize_task_management(actor, &task_id).await?;
+
+        let mut seen_keep = BTreeSet::new();
+        for id in &keep_children {
+            if !seen_keep.insert(id.as_str()) {
+                return Err(DomainError::BadRequest(format!(
+                    "duplicate entry {id:?} in keep_children"
+                )));
+            }
+        }
+        let mut seen_shared = BTreeSet::new();
+        for id in &shared_child_ids {
+            if !seen_shared.insert(id.as_str()) {
+                return Err(DomainError::BadRequest(format!(
+                    "duplicate entry {id:?} in shared_child_ids"
+                )));
+            }
+        }
+        let total = keep_children.len() + children.len() + shared_child_ids.len();
+        if total == 0 || total > 8 {
+            return Err(DomainError::BadRequest(
+                "replan decomposition requires 1 to 8 children (kept + new/shared)".into(),
+            ));
+        }
+        crate::mcp::skeleton::check_scoped_fragment(&glue_proof, "glue_proof", false)?;
+        crate::mcp::skeleton::check_scoped_fragment(&glue_helpers, "glue_helpers", true)?;
+        for child in &children {
+            crate::mcp::skeleton::check_scoped_fragment(
+                &child.statement,
+                "child_spec.statement",
+                false,
+            )?;
+        }
+
+        let Some(verifier) = &self.external_verifier else {
+            return Err(DomainError::ServiceUnavailable(
+                "trusted external verifier is not configured for replan_node".into(),
+            ));
+        };
+        let (effective_imports, target_version) = match verifier
+            .verify_replan_glue(crate::verifier::ReplanGlueVerifyInput {
+                operation: "replan_node".into(),
+                target_node_id: target_node_id.to_string(),
+                expected_version: None,
+                keep_children: keep_children.clone(),
+                shared_child_ids: shared_child_ids.clone(),
+                children: children.clone(),
+                glue_proof: glue_proof.clone(),
+                glue_helpers: glue_helpers.clone(),
+            })
+            .await?
+        {
+            crate::verifier::ReplanGlueVerifyOutcome::Passed {
+                effective_imports,
+                target_version,
+                ..
+            } => (effective_imports, target_version),
+            crate::verifier::ReplanGlueVerifyOutcome::Stale {
+                target_status,
+                current_version,
+            } => {
+                return Err(DomainError::Conflict(format!(
+                    "node {target_node_id} is {target_status} v{current_version}"
+                )));
+            }
+            crate::verifier::ReplanGlueVerifyOutcome::Rejected(payload) => return Ok(payload),
+        };
+
+        self.repo
+            .apply_replan_decomposition(
+                actor,
+                &ApplyReplanDecompositionRequest {
+                    target_node_id: target_node_id.to_string(),
+                    expected_version: Some(target_version),
+                    keep_children,
+                    shared_child_ids,
+                    children,
+                    glue_proof,
+                    glue_helpers,
+                    parent_imports: effective_imports,
+                    proposal_id: None,
+                    reviewer: None,
+                    review_note: String::new(),
+                    now,
+                },
+            )
             .await
     }
 }

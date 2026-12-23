@@ -66,19 +66,6 @@ async fn build_with_github(
             .with_reflux_congestion(Arc::new(repositories.clone()))
             .with_task_breaker(Arc::new(repositories.clone()))
             .with_presence_tracker(presence_tracker.clone());
-            if let Some(pool_cfg) = config.verifier_pool.clone() {
-                registry = registry.with_verifier_pool(pool_cfg);
-            } else if let Some(draft) = config
-                .external_verifier
-                .as_ref()
-                .and_then(|ext| ext.draft.as_ref())
-            {
-                registry =
-                    registry.with_verifier_pool(pm_service::live::ExternalVerifierPoolConfig {
-                        url: draft.url.clone(),
-                        token: Some(draft.submit_token.clone()),
-                    });
-            }
             if let Some(trusted) = config
                 .external_verifier
                 .as_ref()
@@ -234,11 +221,14 @@ async fn build_with_github(
                 repositories.clone(),
                 config.planner_can_create_tasks,
             ));
-            let mut mcp_config = mcp_config.with_planner_tools(Arc::new(
+            let mut planner_tools =
                 RepositoryPlannerTools::new(repositories.clone(), &config.backend)
                     .with_workbench(registry.workbench.clone())
-                    .with_verifier_pool(registry.live.verifier_pool_client()),
-            ));
+                    .with_verifier_pool(registry.live.verifier_pool_client());
+            if let Some((ref bridge, _, _)) = verifier_bridge {
+                planner_tools = planner_tools.with_external_verifier(bridge.clone());
+            }
+            let mut mcp_config = mcp_config.with_planner_tools(Arc::new(planner_tools));
             if let Some((ref bridge, _, _)) = verifier_bridge {
                 mcp_config = mcp_config.with_external_verifier(bridge.clone());
                 mcp_config.native_decomposition = config.background_tasks
@@ -306,6 +296,11 @@ async fn build_with_github(
                 operator_settings.clone(),
                 config.mcp_lease_ttl,
             );
+            let external_verifier_runtime: Option<
+                Arc<dyn pm_service::verifier::ExternalVerifierRuntime>,
+            > = verifier_bridge.as_ref().map(|(bridge, _, _)| {
+                bridge.clone() as Arc<dyn pm_service::verifier::ExternalVerifierRuntime>
+            });
             if let Some((_, _, wake)) = verifier_bridge {
                 projects_svc = projects_svc.with_on_delivery_submitted(Arc::new(move || {
                     wake.notify_one();
@@ -316,7 +311,8 @@ async fn build_with_github(
                 Arc::new(HostSettingsService::new(operator_settings));
             let planner_svc = Arc::new(
                 PlannerWriteService::new(repositories)
-                    .with_planner_can_create_tasks(config.planner_can_create_tasks),
+                    .with_planner_can_create_tasks(config.planner_can_create_tasks)
+                    .with_external_verifier_opt(external_verifier_runtime),
             );
             let planner: Arc<dyn PlannerControlService> = Arc::new(HostPlannerService::new(
                 auth_svc,
@@ -376,6 +372,7 @@ async fn build_with_github(
         .with_mcp_service(wired.mcp)
         .with_planner_service(wired.planner)
         .with_settings_service(wired.settings)
+        .with_verifier_quarantine_token(config.verifier_quarantine_token.clone())
         .with_telemetry(router_telemetry)
         .with_routes(config.routes.clone())
         .with_timeout(config.timeout)
@@ -386,12 +383,11 @@ async fn build_with_github(
             installer_origin,
             build_commit: config.build_commit.clone(),
             deployed_at: config.deployed_at.clone(),
-            verifier_pool_enabled: config.verifier_pool.is_some()
-                || !config.delivery_verifiers.is_empty()
+            verifier_pool_enabled: !config.delivery_verifiers.is_empty()
                 || config
                     .external_verifier
                     .as_ref()
-                    .is_some_and(|ext| ext.draft.is_some() || ext.trusted.is_some()),
+                    .is_some_and(|ext| ext.trusted.is_some()),
         })
         .with_host_started_at(Some(now_seconds()));
     Ok(HostRuntime {

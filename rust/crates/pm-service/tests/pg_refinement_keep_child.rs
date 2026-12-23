@@ -87,13 +87,19 @@ async fn insert_leased(
     agent_id: &str,
     lease_epoch: i32,
 ) {
+    let statement = match node_id {
+        "root" => "2 + 2 = 4",
+        "sh" => "2 < 3",
+        _ => "3 < 4",
+    };
     sqlx::query(
         "INSERT INTO nodes(node_id,task_id,statement,imports,status,difficulty,claimed_by,\
          lease_expires_at,lease_epoch,model_id,model_family,harness,version) \
-         VALUES ($1,$2,'True','[]','LEASED','normal',$3,$4,$5,'model','family','cli',1)",
+         VALUES ($1,$2,$3,'[]','LEASED','normal',$4,$5,$6,'model','family','cli',1)",
     )
     .bind(node_id)
     .bind(task_id)
+    .bind(statement)
     .bind(agent_id)
     .bind(EXPIRY)
     .bind(lease_epoch)
@@ -237,8 +243,8 @@ fn refinement_args(keep_child: Value) -> Value {
         "agent_id": "Ada:1",
         "glue_proof": "True",
         "child_specs": [
-            {"node_id": "c1", "statement": "True"},
-            {"node_id": "c2", "statement": "True"}
+            {"node_id": "c1", "statement": "0 + 1 = 1"},
+            {"node_id": "c2", "statement": "1 + 1 = 2"}
         ],
         "shared_child_ids": ["sh"],
         "lease_epoch": 3,
@@ -586,9 +592,14 @@ async fn refinement_keep_child_rolls_back_on_quota_failure_then_plain_retry_succ
 }
 
 fn child(node_id: &str, difficulty: &str) -> ChildNodeSpec {
+    let statement = match node_id {
+        "c1" => "0 + 1 = 1",
+        "c2" => "1 + 1 = 2",
+        _ => "1 + 2 = 3",
+    };
     ChildNodeSpec {
         node_id: node_id.into(),
-        statement: "True".into(),
+        statement: statement.into(),
         difficulty: difficulty.into(),
         ..Default::default()
     }

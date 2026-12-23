@@ -21,8 +21,9 @@ use pm_domain::{
     ForceReleaseNodeResult, GitHubAccountRead, GoldbachCatalogue, MaintenanceState,
     MemberPatRecord, MigrationCheckReport, MigrationDefinition, PlannerActor, ProverAttachResult,
     ProverConfigureCommand, ProverInstancesSnapshot, ProverPulseResult, PublishNoticeInput,
-    RuntimeInfo, SetNodeGuidanceResult, SetNodeRoutingInput, SetNodeRoutingResult,
-    SiteNoticeRecord, TaskPolicyMetadata, TaskQuery, UpdateTaskPolicyInput,
+    RejectReplanProposalInput, RejectReplanProposalResult, ReplanProposalDetail, RuntimeInfo,
+    SetNodeGuidanceResult, SetNodeRoutingInput, SetNodeRoutingResult, SiteNoticeRecord,
+    TaskPolicyMetadata, TaskQuery, UpdateTaskPolicyInput,
 };
 use pm_router::{
     build_router, now_seconds, AccountControlService, AppState, LiveResponse, McpControlService,
@@ -572,6 +573,15 @@ where
         self.pats
             .set_member_token_trusted(token_id, trusted, now)
             .await
+    }
+
+    async fn quarantine_verifier_worker(
+        &self,
+        worker_id: &str,
+        _reason: &str,
+        now: f64,
+    ) -> Result<usize, DomainError> {
+        self.pats.demote_quarantined_worker(worker_id, now).await
     }
 
     async fn publish_notice(

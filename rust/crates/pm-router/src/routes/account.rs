@@ -766,6 +766,70 @@ pub async fn admin_overview(State(state): State<AppState>, request: Request) -> 
     }
 }
 
+#[derive(Deserialize)]
+struct InternalQuarantinePayload {
+    worker_id: String,
+    #[serde(default)]
+    member_id: Option<String>,
+    #[serde(default)]
+    reason: String,
+    #[serde(default)]
+    sample_request_id: Option<String>,
+}
+
+/// `POST /internal/verifiers/quarantine` — loopback-only callback invoked by
+/// `pm-verifier-server` when a worker fails a negative canary check.
+pub async fn internal_verifier_quarantine(
+    State(state): State<AppState>,
+    request: Request,
+) -> Response {
+    let Some(expected) = state.verifier_quarantine_token() else {
+        return crate::route_not_taken_over();
+    };
+    let Some(token) = crate::bearer_token(request.headers()) else {
+        return ApiError::unauthorized("missing_bearer_token").into_response();
+    };
+    if !pm_service::account::constant_time_eq(expected, token) {
+        return ApiError::unauthorized("invalid_quarantine_token").into_response();
+    }
+    let body: InternalQuarantinePayload = match read_json_body(request, ADMIN_JSON_LIMIT).await {
+        Ok(v) => v,
+        Err(err) => return err.into_response(),
+    };
+    if !pm_service::verifier::client::is_valid_verifier_identifier(&body.worker_id) {
+        return ApiError::bad_request("invalid_worker_id").into_response();
+    }
+    let reason = if body.reason.trim().is_empty() {
+        "CANARY_FALSE_PASS"
+    } else {
+        body.reason.trim()
+    };
+    let now = now_seconds();
+    match state
+        .account_service()
+        .quarantine_verifier_worker(&body.worker_id, reason, now)
+        .await
+    {
+        Ok(demoted) => {
+            tracing::warn!(
+                target: "proofmesh.verifier",
+                worker_id = %body.worker_id,
+                member_id = ?body.member_id,
+                reason,
+                sample_request_id = ?body.sample_request_id,
+                demoted,
+                "quarantined verifier worker demoted in Host"
+            );
+            json_response(&json!({
+                "ok": true,
+                "worker_id": body.worker_id,
+                "demoted": demoted,
+            }))
+        }
+        Err(err) => ApiError::from(err).into_response(),
+    }
+}
+
 #[cfg(test)]
 mod invite_attempt_tests {
     use super::{InviteAttempts, PEER_ATTEMPTS, UNKNOWN_PEER_ATTEMPTS};

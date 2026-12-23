@@ -28,15 +28,15 @@
     route {
         # Scrape the Engine listener directly from the host.
         respond /metrics 404
-        # Never expose pm-draft-server loopback-only /internal/* endpoints publicly
+        # Never expose Host or verifier loopback-only /internal/* endpoints publicly
         # or let them fall through to the Web SPA.
         @internal path /internal /internal/*
         respond @internal 404
-        # Volunteer draft verification endpoints (pm-draft-server).
-        # Keep the trusted verifier on a separate origin; only POST on these five
-        # paths reaches the volunteer draft adapter.
+        # Unified verifier worker-only listener (`pm-verifier-server` PM_VERIFY_WORKER_BIND :8792).
+        # The internal Host queue listener (:8791) stays strictly on loopback and is NEVER proxied.
+        # Only POST on the four native worker routes plus transitional v3.1/v3.2 compat paths is allowed.
         @draftPost {
-            path /v1/draft/enroll /v1/draft/plan /v1/claim /v1/renew /v1/complete
+            path /v1/claim /v1/payload /v1/renew /v1/complete /v1/draft/enroll /v1/draft/plan
             method POST
         }
         handle @draftPost {
@@ -46,15 +46,15 @@
             reverse_proxy {$PROOFMESH_DRAFT_UPSTREAM:127.0.0.1:8792}
         }
         @draftNotPost {
-            path /v1/draft/enroll /v1/draft/plan /v1/claim /v1/renew /v1/complete
+            path /v1/claim /v1/payload /v1/renew /v1/complete /v1/draft/enroll /v1/draft/plan
             not method POST
         }
         handle @draftNotPost {
             header Allow POST
             respond 405
         }
-        # Reject any other /v1/* path (such as /v1/payload) instead of letting it
-        # fall through to the Web SPA with a volunteer Bearer token attached.
+        # Reject any other /v1/* path (such as /v1/enqueue, /v1/enqueue-lean, /v1/status,
+        # /v1/stats, /v1/workers/unquarantine) instead of letting it fall through to the Web SPA.
         @v1Other path /v1 /v1/*
         respond @v1Other 404
         # The default matches pm-host.env.example. Override this address in the

@@ -36,6 +36,8 @@ const NEXT: &str = r#"
 WITH candidate AS (
  SELECT t.* FROM tasks t
  WHERE t.backend='lean' AND t.status='ACTIVE' AND t.merge_version>0
+ AND EXISTS (SELECT 1 FROM nodes n WHERE n.task_id=t.task_id
+             AND n.parent_node_id IS NULL AND n.status IN ('VERIFIED','DECOMPOSED'))
  AND NOT EXISTS (SELECT 1 FROM nodes n WHERE n.task_id=t.task_id
                  AND n.status NOT IN ('VERIFIED','DECOMPOSED','PRUNED'))
  ORDER BY (t.task_id <= $1), t.task_id LIMIT 1
@@ -91,7 +93,10 @@ impl PgRepositories {
         let applied = sqlx::query(
             "UPDATE tasks t SET status=$3,merged_source=$4,merge_error=$5
              WHERE task_id=$1 AND merge_version=$2 AND status='ACTIVE' AND backend='lean'
-               AND frozen_statement=$6 AND module_name=$7 AND NOT EXISTS (SELECT 1 FROM nodes n
+               AND frozen_statement=$6 AND module_name=$7
+               AND EXISTS (SELECT 1 FROM nodes n WHERE n.task_id=t.task_id
+                AND n.parent_node_id IS NULL AND n.status IN ('VERIFIED','DECOMPOSED'))
+               AND NOT EXISTS (SELECT 1 FROM nodes n
                 WHERE n.task_id=t.task_id AND n.status NOT IN ('VERIFIED','DECOMPOSED','PRUNED'))",
         )
         .bind(&task.task_id)

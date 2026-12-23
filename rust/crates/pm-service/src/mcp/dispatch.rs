@@ -1,3 +1,4 @@
+mod initialize;
 mod presence;
 
 use super::*;
@@ -39,7 +40,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         }
 
         match method {
-            "initialize" => self.handle_initialize(session, rpc_id, &params),
+            "initialize" => initialize::reply(session, rpc_id, &params),
             "ping" => rpc_ok(rpc_id, json!({})),
             "tools/list" => {
                 self.touch_mcp_presence(session, "tools/list", None, now)
@@ -49,36 +50,6 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             "tools/call" => self.handle_tools_call(session, rpc_id, &params, now).await,
             _ => rpc_error(rpc_id, -32601, "Method not found"),
         }
-    }
-
-    fn handle_initialize(&self, session: &McpSession, rpc_id: Value, params: &Value) -> McpOutcome {
-        let requested = params.get("protocolVersion").and_then(Value::as_str);
-        let negotiated = requested
-            .filter(|v| MCP_PROTOCOL_VERSIONS.contains(v))
-            .unwrap_or(MCP_PROTOCOL_VERSIONS[0]);
-        let mut instructions = Vec::new();
-        if let Some(ref agent_id) = session.auth.agent_id {
-            instructions.push(format!(
-                "Use your assigned agent_id for Prover tools: {agent_id}"
-            ));
-        }
-        instructions.push(DECOMPOSITION_GUIDANCE.to_string());
-        if session.is_instance() || session.auth.member_id.is_some() {
-            instructions.push(
-                "Pass actual model_id and harness on claim_node (or call legacy \
-                 report_presence at session start and whenever the model changes)."
-                    .to_string(),
-            );
-        }
-        let mut result = json!({
-            "protocolVersion": negotiated,
-            "capabilities": {"tools": {"listChanged": true}},
-            "serverInfo": {"name": "ProofMesh", "version": HOST_VERSION},
-        });
-        if !instructions.is_empty() {
-            result["instructions"] = Value::String(instructions.join("\n"));
-        }
-        rpc_ok(rpc_id, result)
     }
 
     fn handle_tools_list(&self, session: &McpSession, rpc_id: Value) -> McpOutcome {
@@ -172,12 +143,12 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         }
         if target == "review_replan_proposal"
             && !session.allow_agent_approve_replan
-            && !matches!(primary_role, "planner" | "admin")
+            && resolved.args.get("decision").and_then(Value::as_str) == Some("approve")
         {
             return rpc_error(
                 rpc_id,
                 -32003,
-                "review_replan_proposal requires human approval via Web Console under the current Host approval policy",
+                "review_replan_proposal approval requires human approval via Web Console under the current Host approval policy",
             );
         }
 
@@ -995,3 +966,6 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         }
     }
 }
+
+#[cfg(test)]
+mod reflector_tests;

@@ -12,15 +12,14 @@ pub mod reconciler;
 
 use async_trait::async_trait;
 use pm_domain::{
-    CommitDecompositionOutcome, CommitDecompositionRequest, DomainError,
+    ChildNodeSpec, CommitDecompositionOutcome, CommitDecompositionRequest, DomainError,
     PublicVerificationJobRecord,
 };
 use serde_json::Value;
 
 pub use client::{
-    DraftJobStatus, DraftVerifierConfig, ExternalVerifierApi, ExternalVerifierConfig,
-    HttpExternalVerifier, SameHostPlanConfig, TrustedJobStatus, TrustedVerifierConfig,
-    VerifierLeanPayload, VerifierRequestEnvelope,
+    ExternalVerifierApi, ExternalVerifierConfig, HttpExternalVerifier, SameHostPlanConfig,
+    TrustedJobStatus, TrustedVerifierConfig, VerifierLeanPayload, VerifierRequestEnvelope,
 };
 pub use reconciler::ExternalVerifierBridge;
 
@@ -77,6 +76,36 @@ pub enum McpDecompositionOutcome {
     Rejected(Value),
 }
 
+/// Lease-free Lean glue verification input for replan workflows
+/// (`propose_replan`, `approve_replan_proposal`, and `replan_node`).
+#[derive(Debug, Clone)]
+pub struct ReplanGlueVerifyInput {
+    pub operation: String,
+    pub target_node_id: String,
+    pub expected_version: Option<i32>,
+    pub keep_children: Vec<String>,
+    pub shared_child_ids: Vec<String>,
+    pub children: Vec<ChildNodeSpec>,
+    pub glue_proof: String,
+    pub glue_helpers: String,
+}
+
+/// Result of running a trusted Lean glue check for a replan operation.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ReplanGlueVerifyOutcome {
+    Passed {
+        effective_imports: Vec<String>,
+        task_id: String,
+        target_version: i32,
+    },
+    /// Target node moved past `expected_version` or was pruned before Lean check.
+    Stale {
+        target_status: String,
+        current_version: i32,
+    },
+    Rejected(Value),
+}
+
 /// Dyn-compatible runtime bridge injected into `McpConfig` when external
 /// `ProofMesh-Verifier` integration is configured.
 #[async_trait]
@@ -90,6 +119,16 @@ pub trait ExternalVerifierRuntime: Send + Sync {
         &self,
         input: McpDecompositionDispatchInput,
     ) -> Result<McpDecompositionOutcome, DomainError>;
+
+    async fn verify_replan_glue(
+        &self,
+        input: ReplanGlueVerifyInput,
+    ) -> Result<ReplanGlueVerifyOutcome, DomainError> {
+        Err(DomainError::ServiceUnavailable(format!(
+            "trusted external verifier is not configured for {}",
+            input.operation
+        )))
+    }
 
     async fn poll_mcp_job(
         &self,

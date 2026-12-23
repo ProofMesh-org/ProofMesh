@@ -87,6 +87,8 @@ pub fn assemble_delivery_lean(
             signatures: Vec::new(),
             allowed_imports: BTreeSet::new(),
             target_module: Some(target.into()),
+            allow_sorry: false,
+            submitter_member_id: None,
         }));
     }
     let assembled = if specialized(&request.capability) {
@@ -126,6 +128,8 @@ pub fn assemble_delivery_lean(
         signatures: vec![leaf.signature],
         allowed_imports: leaf.allowed_imports,
         target_module,
+        allow_sorry: false,
+        submitter_member_id: None,
     }))
 }
 

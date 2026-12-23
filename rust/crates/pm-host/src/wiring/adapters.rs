@@ -243,6 +243,39 @@ where
             .force_release_node(actor, node_id, reason, now)
             .await
     }
+
+    async fn list_replan_proposals(
+        &self,
+        task_id: &str,
+        status: Option<&str>,
+    ) -> Result<Vec<ReplanProposalDetail>, DomainError> {
+        self.planner.list_replan_proposals(task_id, status).await
+    }
+
+    async fn approve_replan_proposal(
+        &self,
+        actor: &PlannerActor,
+        task_id: &str,
+        proposal_id: &str,
+        review_note: &str,
+        now: f64,
+    ) -> Result<Value, DomainError> {
+        self.planner
+            .approve_replan_proposal(actor, Some(task_id), proposal_id, review_note, now)
+            .await
+    }
+
+    async fn reject_replan_proposal(
+        &self,
+        actor: &PlannerActor,
+        task_id: &str,
+        input: RejectReplanProposalInput,
+        now: f64,
+    ) -> Result<RejectReplanProposalResult, DomainError> {
+        self.planner
+            .reject_replan_proposal_for_task(actor, Some(task_id), input, now)
+            .await
+    }
 }
 
 /// Composition adapter exposing `AdminSettingsService` across the router's

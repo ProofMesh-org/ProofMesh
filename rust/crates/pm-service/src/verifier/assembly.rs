@@ -118,7 +118,7 @@ fn is_lean_reserved_binder(name: &str) -> bool {
     )
 }
 
-fn sanitize_lean_binder(raw: &str, used: &mut BTreeSet<String>) -> String {
+fn normalize_lean_binder_base(raw: &str) -> String {
     let mut candidate = String::with_capacity(raw.len() + 4);
     for ch in raw.chars() {
         if ch.is_ascii_alphanumeric() || ch == '_' {
@@ -136,6 +136,11 @@ fn sanitize_lean_binder(raw: &str, used: &mut BTreeSet<String>) -> String {
     {
         candidate = format!("dep_{candidate}");
     }
+    candidate
+}
+
+fn sanitize_lean_binder(raw: &str, used: &mut BTreeSet<String>) -> String {
+    let candidate = normalize_lean_binder_base(raw);
     if used.insert(candidate.clone()) {
         return candidate;
     }
@@ -637,8 +642,24 @@ pub fn assemble_glue_obligation(
     let mut glue_deps: Vec<LeafDependencyStatement> =
         Vec::with_capacity(ctx.leaf.deps.len() + ctx.shared_children.len() + children.len());
     let mut seen_existing = BTreeSet::new();
+    let mut seen_binders: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
+    let mut register_binder = |node_id: &str| -> Result<(), DomainError> {
+        let binder = normalize_lean_binder_base(node_id);
+        if let Some(prev) = seen_binders.get(&binder) {
+            if prev != node_id {
+                return Err(DomainError::Conflict(format!(
+                    "Lean glue binder collision: {prev:?} and {node_id:?} both map to `{binder}`"
+                )));
+            }
+        } else {
+            seen_binders.insert(binder, node_id.to_string());
+        }
+        Ok(())
+    };
     for dep in &ctx.leaf.deps {
         if seen_existing.insert(dep.node_id.clone()) {
+            register_binder(&dep.node_id)?;
             glue_deps.push(dep.clone());
         }
     }
@@ -646,6 +667,7 @@ pub fn assemble_glue_obligation(
     // it once in first-seen order without duplicating the Lean binder.
     for shared in &ctx.shared_children {
         if seen_existing.insert(shared.node_id.clone()) {
+            register_binder(&shared.node_id)?;
             glue_deps.push(shared.clone());
         }
     }
@@ -664,6 +686,7 @@ pub fn assemble_glue_obligation(
         {
             return Err(DomainError::Conflict("duplicate or shadowed child".into()));
         }
+        register_binder(&child.node_id)?;
         check_scoped_fragment(&child.statement, "child statement", false)?;
         let child_imports: BTreeSet<String> =
             validate_module_names(&child.imports)?.into_iter().collect();

@@ -482,9 +482,22 @@ async fn replan_requires_checked_glue_and_rejects_repeated_reviews() {
         .execute(pool.pool())
         .await
         .unwrap();
-    let keep_err = call_mcp(
+    let keep_no_glue = call_mcp(
         "replan_node",
         json!({"node_id":"n","keep_children":["child"]}),
+    )
+    .await;
+    assert_eq!(keep_no_glue["isError"], true, "{keep_no_glue}");
+    assert!(
+        keep_no_glue["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("glue_proof"),
+        "{keep_no_glue}"
+    );
+    let keep_err = call_mcp(
+        "replan_node",
+        json!({"node_id":"n","keep_children":["child"],"glue_proof":"exact child"}),
     )
     .await;
     assert_eq!(keep_err["isError"], true, "{keep_err}");
@@ -492,7 +505,7 @@ async fn replan_requires_checked_glue_and_rejects_repeated_reviews() {
         keep_err["content"][0]["text"]
             .as_str()
             .unwrap()
-            .contains("upstream Lean verifier"),
+            .contains("external verifier is not configured"),
         "{keep_err}"
     );
     let shared_err = call_mcp("replan_node", json!({"node_id":"n"})).await;

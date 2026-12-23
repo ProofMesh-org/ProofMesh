@@ -179,6 +179,51 @@ fn verifies_signed_receipt_key_rotation_and_rejects_tampering() {
             if outcome == "passed"
     ));
 
+    // Wildcard pool mode (`*`) accepts any valid worker_id on L1/L1-glue,
+    // while non-L1 capabilities still require an exact worker_id match.
+    let mut dynamic_receipt = receipt.clone();
+    dynamic_receipt["worker_id"] = json!("draft-402247418ddd");
+    let dynamic_view = sign_view(&req, &dynamic_receipt, key_v1);
+    assert!(matches!(
+        verify_signed_status(&dynamic_view, &req, &[key_v1], "*").unwrap(),
+        TrustedJobStatus::Completed {
+            verified: true,
+            trusted: true,
+            ..
+        }
+    ));
+    assert!(verify_signed_status(&lab_view, &lab, &[key_v1], "*").is_err());
+
+    // Unified `lean4:l1-draft` status returns unsigned DraftCompleted and
+    // rejects any response that tries to attach a signed receipt.
+    let mut draft_req = req.clone();
+    draft_req.capability = "lean4:l1-draft".into();
+    let draft_view = json!({
+        "state": "completed",
+        "attempts": 1,
+        "request": draft_req,
+        "signed": null,
+        "draft_result": {
+            "outcome": "passed",
+            "failure_class": null,
+            "detail": null,
+            "worker_id": "draft-402247418ddd",
+            "trusted": false
+        }
+    });
+    assert_eq!(
+        verify_signed_status(&draft_view, &draft_req, &[key_v1], "*").unwrap(),
+        TrustedJobStatus::DraftCompleted {
+            outcome: "passed".into(),
+            failure_class: None,
+            detail: None,
+            worker_id: Some("draft-402247418ddd".into()),
+        }
+    );
+    let mut bad_signed_draft = draft_view;
+    bad_signed_draft["signed"] = json!({"payload": "{}", "mac": "00"});
+    assert!(verify_signed_status(&bad_signed_draft, &draft_req, &[key_v1], "*").is_err());
+
     // Wrong key, wrong worker, or tampered binding fails closed.
     assert!(verify_signed_status(&view, &req, &[key_v2], "trusted-1").is_err());
     assert!(verify_signed_status(&view, &req, &[key_v1], "other-worker").is_err());
@@ -234,10 +279,6 @@ fn debug_redacts_verifier_secrets() {
             environment_id: "lean436".into(),
             same_host_plans: None,
         }),
-        draft: Some(DraftVerifierConfig {
-            url: "http://127.0.0.1:8792".into(),
-            submit_token: "draft-secret-0123456789abcdef0123456".into(),
-        }),
         reconcile_interval: Duration::from_secs(2),
     };
     let rendered = format!("{cfg:?}");
@@ -245,7 +286,6 @@ fn debug_redacts_verifier_secrets() {
         "submit-secret-0123456789abcdef012345",
         "receipt-secret-0123456789abcdef01234",
         "old-receipt-secret-0123456789abcdef",
-        "draft-secret-0123456789abcdef0123456",
     ] {
         assert!(!rendered.contains(secret), "leaked {secret}: {rendered}");
     }
@@ -253,17 +293,19 @@ fn debug_redacts_verifier_secrets() {
 }
 
 #[tokio::test]
-async fn http_client_roundtrip_cross_host_trusted_and_draft_endpoints() {
+async fn http_client_roundtrip_unified_trusted_and_draft_endpoints() {
     let req = sample_request();
+    let mut draft_req = sample_request();
+    draft_req.request_id = "pmjob-draft0000000000000000000000000001".into();
+    draft_req.capability = "lean4:l1-draft".into();
     let receipt_key = "receipt-secret-0123456789abcdef01234";
     let submit_token = "submit-secret-0123456789abcdef012345";
-    let draft_token = "draft-secret-0123456789abcdef0123456";
 
     let mut receipt = serde_json::to_value(&req).unwrap();
     receipt.as_object_mut().unwrap().extend(
         json!({
             "lease_id": "lease-0000000000000001",
-            "worker_id": "worker-1",
+            "worker_id": "draft-402247418ddd",
             "epoch": 1,
             "attempt": 1,
             "outcome": "passed",
@@ -290,25 +332,33 @@ async fn http_client_roundtrip_cross_host_trusted_and_draft_endpoints() {
             json!({"status":"replayed", "request_id":"unrelated"}).to_string(),
         ),
         (404, String::new()),
-    ]);
-    let (draft_url, draft_reqs, draft_handle) = spawn_scripted_http_server(vec![
-        (200, json!({"request_id": "draft-1234"}).to_string()),
+        // Unified draft submission and polling over the same /v1/enqueue-lean + /v1/status.
         (
             200,
-            json!({"request_id": "draft-1234", "pending": true}).to_string(),
+            json!({"status": "enqueued", "request_id": draft_req.request_id}).to_string(),
+        ),
+        (
+            200,
+            json!({"state": "queued", "request": draft_req, "attempts": 0, "signed": null})
+                .to_string(),
         ),
         (
             200,
             json!({
-                "request_id": "draft-1234",
-                "outcome": "failed",
-                "failure_class": "proof_rejected",
-                "detail": "line 3: unknown tactic",
-                "trusted": false
+                "state": "completed",
+                "request": draft_req,
+                "attempts": 1,
+                "signed": null,
+                "draft_result": {
+                    "outcome": "failed",
+                    "failure_class": "proof_rejected",
+                    "detail": "line 3: unknown tactic",
+                    "worker_id": "draft-112233445566",
+                    "trusted": false
+                }
             })
             .to_string(),
         ),
-        (404, String::new()),
     ]);
 
     let client = HttpExternalVerifier::new(ExternalVerifierConfig {
@@ -317,14 +367,10 @@ async fn http_client_roundtrip_cross_host_trusted_and_draft_endpoints() {
             submit_token: submit_token.into(),
             receipt_key: receipt_key.into(),
             fallback_receipt_keys: vec![],
-            worker_id: "worker-1".into(),
+            worker_id: "*".into(),
             capability: "lean4:l1".into(),
             environment_id: "lean436".into(),
             same_host_plans: None,
-        }),
-        draft: Some(DraftVerifierConfig {
-            url: draft_url,
-            submit_token: draft_token.into(),
         }),
         reconcile_interval: Duration::from_secs(1),
     })
@@ -336,6 +382,8 @@ async fn http_client_roundtrip_cross_host_trusted_and_draft_endpoints() {
         signatures: vec!["theorem demo : 2 + 2 = 4".into()],
         allowed_imports: BTreeSet::from(["Mathlib".to_owned()]),
         target_module: None,
+        allow_sorry: false,
+        submitter_member_id: Some("Ada".into()),
     };
     let enqueue_status = client.enqueue_trusted_lean(&payload).await.unwrap();
     assert_eq!(enqueue_status, "enqueued");
@@ -359,33 +407,39 @@ async fn http_client_roundtrip_cross_host_trusted_and_draft_endpoints() {
         Err(DomainError::ServiceUnavailable(_))
     ));
 
-    let draft_id = client
-        .submit_draft(&payload.source, &payload.signatures, true)
-        .await
-        .unwrap();
-    assert_eq!(draft_id, "draft-1234");
+    let draft_payload = VerifierLeanPayload {
+        request: draft_req.clone(),
+        source: "theorem demo : 2 + 2 = 4 := by sorry\n".into(),
+        signatures: vec!["theorem demo : 2 + 2 = 4".into()],
+        allowed_imports: BTreeSet::from(["Mathlib".to_owned()]),
+        target_module: None,
+        allow_sorry: true,
+        submitter_member_id: Some("Ada".into()),
+    };
     assert_eq!(
-        client.poll_draft_status(&draft_id).await.unwrap(),
-        DraftJobStatus::Pending
+        client.enqueue_trusted_lean(&draft_payload).await.unwrap(),
+        "enqueued"
     );
     assert_eq!(
-        client.poll_draft_status(&draft_id).await.unwrap(),
-        DraftJobStatus::Completed {
-            outcome: "failed".into(),
-            failure_class: Some("proof_rejected".into()),
-            detail: Some("line 3: unknown tactic".into()),
+        client.poll_trusted_status(&draft_req).await.unwrap(),
+        TrustedJobStatus::Pending {
+            state: "queued".into()
         }
     );
     assert_eq!(
-        client.poll_draft_status(&draft_id).await.unwrap(),
-        DraftJobStatus::ExpiredOrLost
+        client.poll_trusted_status(&draft_req).await.unwrap(),
+        TrustedJobStatus::DraftCompleted {
+            outcome: "failed".into(),
+            failure_class: Some("proof_rejected".into()),
+            detail: Some("line 3: unknown tactic".into()),
+            worker_id: Some("draft-112233445566".into()),
+        }
     );
 
     trusted_handle.join().unwrap();
-    draft_handle.join().unwrap();
 
     let t_reqs = trusted_reqs.lock().unwrap();
-    assert_eq!(t_reqs.len(), 6);
+    assert_eq!(t_reqs.len(), 9);
     assert_eq!(t_reqs[0].method, "POST");
     assert_eq!(t_reqs[0].path, "/v1/enqueue-lean");
     assert_eq!(
@@ -394,29 +448,11 @@ async fn http_client_roundtrip_cross_host_trusted_and_draft_endpoints() {
     );
     let sent_payload: Value = serde_json::from_str(&t_reqs[0].body).unwrap();
     assert_eq!(sent_payload["request"]["request_id"], req.request_id);
-    assert_eq!(
-        sent_payload["signatures"],
-        json!(["theorem demo : 2 + 2 = 4"])
-    );
-    for [enqueue, status] in t_reqs.as_chunks::<2>().0 {
-        assert_eq!(enqueue.path, "/v1/enqueue-lean");
-        assert_eq!(status.path, "/v1/status");
-        let query: Value = serde_json::from_str(&status.body).unwrap();
-        assert_eq!(query["request_id"], req.request_id);
-    }
-
-    let d_reqs = draft_reqs.lock().unwrap();
-    assert_eq!(d_reqs.len(), 4);
-    assert_eq!(d_reqs[0].method, "POST");
-    assert_eq!(d_reqs[0].path, "/internal/drafts");
-    let sent_draft: Value = serde_json::from_str(&d_reqs[0].body).unwrap();
+    assert_eq!(sent_payload["submitter_member_id"], "Ada");
+    assert!(sent_payload.get("allow_sorry").is_none());
+    let sent_draft: Value = serde_json::from_str(&t_reqs[6].body).unwrap();
+    assert_eq!(sent_draft["request"]["capability"], "lean4:l1-draft");
     assert_eq!(sent_draft["allow_sorry"], true);
-    assert_eq!(
-        d_reqs[0].auth.as_deref(),
-        Some(&format!("Bearer {draft_token}") as &str)
-    );
-    assert_eq!(d_reqs[1].method, "GET");
-    assert_eq!(d_reqs[1].path, "/internal/drafts/draft-1234");
 }
 
 #[tokio::test]
@@ -461,7 +497,6 @@ async fn http_client_same_host_plan_mode_writes_atomic_plan_and_calls_v1_enqueue
                 memory_mb: 1024,
             }),
         }),
-        draft: None,
         reconcile_interval: Duration::from_secs(1),
     })
     .unwrap();
@@ -472,6 +507,8 @@ async fn http_client_same_host_plan_mode_writes_atomic_plan_and_calls_v1_enqueue
         signatures: vec!["theorem demo : 2 + 2 = 4".into()],
         allowed_imports: BTreeSet::from(["Mathlib".to_owned()]),
         target_module: None,
+        allow_sorry: false,
+        submitter_member_id: None,
     };
     let status = client.enqueue_trusted_lean(&payload).await.unwrap();
     assert_eq!(status, "enqueued");

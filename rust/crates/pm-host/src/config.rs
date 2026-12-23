@@ -107,7 +107,7 @@ pub struct HostConfig {
     pub planner_can_create_tasks: bool,
     pub external_verifier: Option<ExternalVerifierConfig>,
     pub delivery_verifiers: Vec<(String, ExternalVerifierConfig)>,
-    pub verifier_pool: Option<pm_service::live::ExternalVerifierPoolConfig>,
+    pub verifier_quarantine_token: Option<String>,
 }
 
 impl HostConfig {
@@ -407,6 +407,10 @@ impl HostConfig {
             "PROOFMESH_RUST_WORKER_STALE_SECS",
             "PROOFMESH_RUST_JOB_LEASE_TTL_SECS",
             "PROOFMESH_RUST_NATIVE_VERIFICATION",
+            "PM_DRAFT_URL",
+            "PM_DRAFT_SUBMIT_TOKEN",
+            "PM_VERIFIER_POOL_URL",
+            "PM_VERIFIER_POOL_TOKEN",
         ] {
             if lookup(retired_var).is_some_and(|raw| !raw.trim().is_empty()) {
                 tracing::warn!(
@@ -466,11 +470,12 @@ impl HostConfig {
             },
         };
         let external_verifier = verifier::parse_external_verifier(&lookup)?;
-        let verifier_pool = verifier::parse_verifier_pool(&lookup)?;
+        let verifier_quarantine_token =
+            verifier::parse_verifier_quarantine_token(&lookup, external_verifier.as_ref())?;
         let delivery_verifiers = verifier::parse_delivery_verifiers(
             &lookup,
             external_verifier.as_ref(),
-            verifier_pool.as_ref(),
+            verifier_quarantine_token.as_deref(),
         )?;
         let background_tasks = match lookup("PROOFMESH_RUST_BACKGROUND_TASKS")
             .map(|value| value.trim().to_lowercase())
@@ -560,7 +565,7 @@ impl HostConfig {
             planner_can_create_tasks,
             external_verifier,
             delivery_verifiers,
-            verifier_pool,
+            verifier_quarantine_token,
         })
     }
 }

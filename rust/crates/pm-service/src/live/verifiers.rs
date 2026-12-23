@@ -71,6 +71,8 @@ struct UpstreamPoolReply {
     #[serde(default)]
     total_slots: Option<i64>,
     #[serde(default)]
+    queued_trusted_jobs: Option<i64>,
+    #[serde(default)]
     queued_draft_jobs: i64,
     #[serde(default)]
     queued_jobs: i64,
@@ -140,6 +142,7 @@ fn normalize_worker_row(raw: &Value, default_trusted: bool) -> Value {
             match status.as_str() {
                 "ONLINE" => "HEALTHY",
                 "PROBING" => "STARTING",
+                "QUARANTINED" => "QUARANTINED",
                 _ => "OFFLINE",
             }
             .into(),
@@ -270,11 +273,17 @@ impl ExternalVerifierPoolClient {
         let mut snap = ExternalVerifierPoolSnapshot::default();
         let mut seen_ids = BTreeSet::new();
         for (r, default_trusted) in replies.into_values() {
-            let queued = r
-                .queued_draft_jobs
-                .max(0)
-                .saturating_add(r.queued_jobs.max(0))
-                .max(r.jobs.get("QUEUED").copied().unwrap_or(0).max(0));
+            let queued = match r.queued_trusted_jobs {
+                Some(trusted_q) => trusted_q
+                    .max(0)
+                    .saturating_add(r.queued_draft_jobs.max(0))
+                    .max(r.queued_jobs.max(0)),
+                None => r
+                    .queued_draft_jobs
+                    .max(0)
+                    .saturating_add(r.queued_jobs.max(0)),
+            }
+            .max(r.jobs.get("QUEUED").copied().unwrap_or(0).max(0));
             snap.queued_draft_jobs = snap.queued_draft_jobs.saturating_add(queued);
             let mut added_online = 0usize;
             let mut added_total = 0usize;
@@ -399,7 +408,14 @@ const JOB_STATUSES: [&str; 8] = [
 /// Fields exposed per worker inside `GET /api/admin/overview` (`live.workers`).
 /// Hardware fields (`hardware`, `hardware_at`) are intentionally excluded to
 /// match `proofmesh-web`'s `AdminWorker` contract.
-const ADMIN_WORKER_FIELDS: [&str; 16] = [
+const ADMIN_WORKER_FIELDS: [&str; 23] = [
+    "trusted_dispatch",
+    "verification_checks",
+    "environment_faults",
+    "canary_passed",
+    "canary_failed",
+    "quarantined",
+    "quarantine_reason",
     "worker_id",
     "member_id",
     "status",

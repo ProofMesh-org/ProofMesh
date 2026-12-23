@@ -12,6 +12,7 @@ pub mod mcp;
 pub mod metrics;
 pub mod planner;
 pub mod projects;
+pub mod proposals;
 pub mod reflux;
 pub mod runtime;
 pub mod sync;

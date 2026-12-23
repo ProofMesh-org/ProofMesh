@@ -356,6 +356,10 @@ pub struct CreatedPat {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AdminMemberTokenRecord {
+    /// Derived participant verifier worker alias (`draft-<12hex>`) for active
+    /// verifier PATs. Display/audit correlation only; not an authorization key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub participant_worker_id: Option<String>,
     pub token_id: Option<String>,
     pub token_hint: String,
     pub label: String,

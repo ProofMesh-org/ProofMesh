@@ -212,3 +212,35 @@ pub(super) async fn load_leaf_context_in_tx(
         deps,
     }))
 }
+
+pub(super) async fn record_delivery_verification_outcome(
+    repo: &crate::PgRepositories,
+    project_id: &str,
+    delivery_id: &str,
+    dispatch_state: &str,
+    verification_status: &str,
+    outcome: Option<&str>,
+    receipt_json: Option<&serde_json::Value>,
+) -> Result<(), DataError> {
+    let mut tx = repo.pool.begin_read_write().await?;
+    sqlx::query(
+        "UPDATE pm_delivery_verifications
+         SET dispatch_state = $3,
+             verification_status = $4,
+             outcome = $5,
+             receipt_json = $6,
+             updated_at = clock_timestamp()
+         WHERE project_id = $1 AND delivery_id = $2
+           AND dispatch_state IN ('pending_dispatch', 'dispatched')",
+    )
+    .bind(project_id)
+    .bind(delivery_id)
+    .bind(dispatch_state)
+    .bind(verification_status)
+    .bind(outcome)
+    .bind(receipt_json)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}

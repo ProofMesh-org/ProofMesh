@@ -325,6 +325,74 @@ pub struct RejectReplanProposalResult {
     pub reviewed_at: f64,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReplanPreflightRequest {
+    pub target_node_id: String,
+    pub keep_children: Vec<String>,
+    pub shared_child_ids: Vec<String>,
+    pub children: Vec<crate::ChildNodeSpec>,
+    pub reject_verified_target: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProposeReplanRequest {
+    pub proposal_id: String,
+    pub target_node_id: String,
+    pub proposer_member: String,
+    pub proposer_model_id: String,
+    pub proposer_model_family: String,
+    pub proposer_harness: String,
+    pub proposer_tier: String,
+    pub keep_children: Vec<String>,
+    pub shared_child_ids: Vec<String>,
+    pub child_specs: Vec<crate::ChildNodeSpec>,
+    pub glue_proof: String,
+    pub glue_helpers: String,
+    pub rationale: String,
+    pub expected_version: i32,
+    pub now: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApplyReplanDecompositionRequest {
+    pub target_node_id: String,
+    pub expected_version: Option<i32>,
+    pub keep_children: Vec<String>,
+    pub shared_child_ids: Vec<String>,
+    pub children: Vec<crate::ChildNodeSpec>,
+    pub glue_proof: String,
+    pub glue_helpers: String,
+    pub parent_imports: Vec<String>,
+    pub proposal_id: Option<String>,
+    pub reviewer: Option<String>,
+    pub review_note: String,
+    pub now: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReplanProposalDetail {
+    pub proposal_id: String,
+    pub task_id: String,
+    pub target_node_id: String,
+    pub proposer_member: String,
+    pub proposer_model_id: String,
+    pub proposer_model_family: String,
+    pub proposer_harness: String,
+    pub proposer_tier: String,
+    pub status: String,
+    pub keep_children: Vec<String>,
+    pub shared_child_ids: Vec<String>,
+    pub child_specs: Vec<crate::ChildNodeSpec>,
+    pub glue_proof: String,
+    pub glue_helpers: String,
+    pub rationale: String,
+    pub target_version: i32,
+    pub reviewed_by: Option<String>,
+    pub review_note: String,
+    pub created_at: f64,
+    pub reviewed_at: Option<f64>,
+}
+
 // ---------------------------------------------------------------------------
 // Pure validators (MSRV 1.80 compatible)
 // ---------------------------------------------------------------------------

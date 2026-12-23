@@ -1,12 +1,12 @@
 //! Environment parsing and fail-closed validation for optional external
-//! `ProofMesh-Verifier` (`pm-verifier-server` + `pm-draft-server`) integration.
+//! unified `ProofMesh-Verifier` (`pm-verifier-server`) integration.
 
 use pm_service::verifier::{
     client::{
         is_safe_abs_path, is_valid_lean_toolchain, is_valid_verifier_identifier,
-        is_valid_verifier_secret, validate_loopback_http_origin, validate_origin,
+        is_valid_verifier_secret, validate_origin,
     },
-    DraftVerifierConfig, ExternalVerifierConfig, SameHostPlanConfig, TrustedVerifierConfig,
+    ExternalVerifierConfig, SameHostPlanConfig, TrustedVerifierConfig,
 };
 use std::{collections::BTreeSet, path::PathBuf, time::Duration};
 
@@ -182,7 +182,21 @@ fn parse_trusted(
     if submit_token == receipt_key {
         return Err("PM_VERIFY_SUBMIT_TOKEN and PM_VERIFY_RECEIPT_KEY must be distinct".into());
     }
-    if !is_valid_verifier_identifier(&worker_id) {
+    let capability = capability.unwrap_or_else(|| DEFAULT_CAPABILITY.to_owned());
+    let environment_id = environment_id.unwrap_or_else(|| DEFAULT_ENVIRONMENT.to_owned());
+    if !is_valid_verifier_identifier(&capability) || !is_valid_verifier_identifier(&environment_id)
+    {
+        return Err("invalid PM_VERIFY_CAPABILITY or PM_VERIFY_ENVIRONMENT".into());
+    }
+    let wildcard_worker = worker_id == "*";
+    if wildcard_worker {
+        if !matches!(capability.as_str(), "lean4:l1" | "lean4:l1-glue") {
+            return Err(
+                "PM_VERIFY_WORKER_ID=* is only permitted for lean4:l1 or lean4:l1-glue pools"
+                    .into(),
+            );
+        }
+    } else if !is_valid_verifier_identifier(&worker_id) {
         return Err("invalid PM_VERIFY_WORKER_ID".into());
     }
 
@@ -206,12 +220,6 @@ fn parse_trusted(
         }
     }
 
-    let capability = capability.unwrap_or_else(|| DEFAULT_CAPABILITY.to_owned());
-    let environment_id = environment_id.unwrap_or_else(|| DEFAULT_ENVIRONMENT.to_owned());
-    if !is_valid_verifier_identifier(&capability) || !is_valid_verifier_identifier(&environment_id)
-    {
-        return Err("invalid PM_VERIFY_CAPABILITY or PM_VERIFY_ENVIRONMENT".into());
-    }
     if same_host_plans.is_some() && !matches!(capability.as_str(), "lean4:l1" | "lean4:l1-glue") {
         return Err(
             "same-host PM_VERIFY_PLANS requires PM_VERIFY_CAPABILITY to be lean4:l1 or lean4:l1-glue"
@@ -231,36 +239,10 @@ fn parse_trusted(
     }))
 }
 
-fn parse_draft(
-    lookup: &impl Fn(&str) -> Option<String>,
-) -> Result<Option<DraftVerifierConfig>, String> {
-    let url = nonempty(lookup, "PM_DRAFT_URL");
-    let submit_token = nonempty(lookup, "PM_DRAFT_SUBMIT_TOKEN");
-    if url.is_none() && submit_token.is_none() {
-        return Ok(None);
-    }
-    // `pm-draft-server` binds loopback-only; never allow off-host HTTPS origins
-    // that could transmit the server-private `PM_DRAFT_SUBMIT_TOKEN` over the network.
-    let url =
-        validate_loopback_http_origin(&url.ok_or_else(|| {
-            "PM_DRAFT_URL is required when PM_DRAFT_SUBMIT_TOKEN is set".to_owned()
-        })?)?;
-    let submit_token = submit_token
-        .ok_or_else(|| "PM_DRAFT_SUBMIT_TOKEN is required when PM_DRAFT_URL is set".to_owned())?;
-    if !is_valid_verifier_secret(&submit_token) || submit_token.starts_with("pmt_") {
-        return Err(
-            "PM_DRAFT_SUBMIT_TOKEN must be >= 32 ASCII graphic characters and not start with pmt_"
-                .into(),
-        );
-    }
-    Ok(Some(DraftVerifierConfig { url, submit_token }))
-}
-
 pub(crate) fn parse_external_verifier(
     lookup: &impl Fn(&str) -> Option<String>,
 ) -> Result<Option<ExternalVerifierConfig>, String> {
     let trusted = parse_trusted(lookup)?;
-    let draft = parse_draft(lookup)?;
     let interval_raw = nonempty(lookup, "PM_VERIFY_RECONCILE_INTERVAL_MS");
     let interval_ms = match interval_raw {
         Some(ref raw) => {
@@ -275,33 +257,45 @@ pub(crate) fn parse_external_verifier(
         None => DEFAULT_RECONCILE_INTERVAL_MS,
     };
 
-    if trusted.is_none() && draft.is_none() {
+    if trusted.is_none() {
         if interval_raw.is_some() {
             return Err(
-                "PM_VERIFY_RECONCILE_INTERVAL_MS requires PM_VERIFY_* or PM_DRAFT_* to be configured"
-                    .into(),
+                "PM_VERIFY_RECONCILE_INTERVAL_MS requires PM_VERIFY_* to be configured".into(),
             );
         }
         return Ok(None);
     }
 
-    if let (Some(t), Some(d)) = (&trusted, &draft) {
-        let mut trusted_secrets = BTreeSet::new();
-        trusted_secrets.insert(t.submit_token.as_str());
-        trusted_secrets.insert(t.receipt_key.as_str());
-        for fallback in &t.fallback_receipt_keys {
-            trusted_secrets.insert(fallback.as_str());
-        }
-        if trusted_secrets.contains(d.submit_token.as_str()) {
-            return Err("PM_DRAFT_SUBMIT_TOKEN must be distinct from PM_VERIFY_* secrets".into());
-        }
-    }
-
     Ok(Some(ExternalVerifierConfig {
         trusted,
-        draft,
         reconcile_interval: Duration::from_millis(interval_ms),
     }))
+}
+
+pub(crate) fn parse_verifier_quarantine_token(
+    lookup: &impl Fn(&str) -> Option<String>,
+    primary: Option<&ExternalVerifierConfig>,
+) -> Result<Option<String>, String> {
+    let Some(token) = nonempty(lookup, "PM_VERIFY_QUARANTINE_TOKEN") else {
+        return Ok(None);
+    };
+    if !is_valid_verifier_secret(&token) || token.starts_with("pmt_") {
+        return Err(
+            "PM_VERIFY_QUARANTINE_TOKEN must be >= 32 ASCII graphic characters and not start with pmt_"
+                .into(),
+        );
+    }
+    if let Some(t) = primary.and_then(|cfg| cfg.trusted.as_ref()) {
+        if t.submit_token == token
+            || t.receipt_key == token
+            || t.fallback_receipt_keys.iter().any(|k| k == &token)
+        {
+            return Err(
+                "PM_VERIFY_QUARANTINE_TOKEN must be distinct from PM_VERIFY_* secrets".into(),
+            );
+        }
+    }
+    Ok(Some(token))
 }
 
 /// Extra queues are independent of the default MCP verifier. One explicitly
@@ -309,7 +303,7 @@ pub(crate) fn parse_external_verifier(
 pub(crate) fn parse_delivery_verifiers(
     lookup: &impl Fn(&str) -> Option<String>,
     primary: Option<&ExternalVerifierConfig>,
-    pool: Option<&pm_service::live::ExternalVerifierPoolConfig>,
+    quarantine_token: Option<&str>,
 ) -> Result<Vec<(String, ExternalVerifierConfig)>, String> {
     use pm_service::verifier::lanes::{build_tier, specialized, DELIVERY_LANES};
     let mut urls = BTreeSet::new();
@@ -320,16 +314,14 @@ pub(crate) fn parse_delivery_verifiers(
             return Err("use PM_VERIFY_DELIVERY_LANES for project-scoped Lean capabilities".into());
         }
         urls.insert(t.url.clone());
-        workers.insert(t.worker_id.clone());
+        if t.worker_id != "*" {
+            workers.insert(t.worker_id.clone());
+        }
         secrets.extend([t.submit_token.clone(), t.receipt_key.clone()]);
         secrets.extend(t.fallback_receipt_keys.iter().cloned());
     }
-    if let Some(d) = primary.and_then(|cfg| cfg.draft.as_ref()) {
-        secrets.insert(d.submit_token.clone());
-        urls.insert(d.url.clone());
-    }
-    if let Some(token) = pool.and_then(|cfg| cfg.token.as_ref()) {
-        secrets.insert(token.clone());
+    if let Some(tok) = quarantine_token {
+        secrets.insert(tok.to_owned());
     }
     let Some(names) = nonempty(lookup, "PM_VERIFY_DELIVERY_LANES") else {
         return Ok(Vec::new());
@@ -368,11 +360,12 @@ pub(crate) fn parse_delivery_verifiers(
         .ok_or_else(|| format!("missing {name} queue"))?;
         let t = config.trusted.as_ref().ok_or("missing trusted verifier")?;
         if t.same_host_plans.is_some()
+            || t.worker_id == "*"
             || !urls.insert(t.url.clone())
             || !workers.insert(t.worker_id.clone())
         {
             return Err(format!(
-                "{name} requires an independent URL, worker and data-only payloads"
+                "{name} requires an independent URL, pinned worker and data-only payloads"
             ));
         }
         for key in [&t.submit_token, &t.receipt_key]
@@ -386,29 +379,4 @@ pub(crate) fn parse_delivery_verifiers(
         routes.push((project, config));
     }
     Ok(routes)
-}
-
-pub(crate) fn parse_verifier_pool(
-    lookup: &impl Fn(&str) -> Option<String>,
-) -> Result<Option<pm_service::live::ExternalVerifierPoolConfig>, String> {
-    let url = nonempty(lookup, "PM_VERIFIER_POOL_URL");
-    let token = nonempty(lookup, "PM_VERIFIER_POOL_TOKEN");
-    if url.is_none() && token.is_none() {
-        return Ok(None);
-    }
-    let url = validate_loopback_http_origin(&url.ok_or_else(|| {
-        "PM_VERIFIER_POOL_URL is required when PM_VERIFIER_POOL_TOKEN is set".to_owned()
-    })?)?;
-    if let Some(ref tok) = token {
-        if !is_valid_verifier_secret(tok) || tok.starts_with("pmt_") {
-            return Err(
-                "PM_VERIFIER_POOL_TOKEN must be >= 32 ASCII graphic characters and not start with pmt_"
-                    .into(),
-            );
-        }
-    }
-    Ok(Some(pm_service::live::ExternalVerifierPoolConfig {
-        url,
-        token,
-    }))
 }

@@ -164,6 +164,7 @@ pub mod projects;
 mod proof;
 mod queue;
 mod records;
+pub mod reflector;
 pub mod runtime_meta;
 pub use account::*;
 pub use checkpoint::*;

@@ -4,15 +4,16 @@
 mod decomposition;
 mod delivery;
 mod merge;
+mod replan;
 
 use super::{
-    assembly::{assemble_leaf_obligation, is_mathlib_only_imports},
+    assembly::assemble_leaf_obligation,
     client::{
-        is_valid_verifier_identifier, DraftJobStatus, ExternalVerifierApi, TrustedJobStatus,
-        VerifierLeanPayload, VerifierRequestEnvelope, DRAFT_MAX_SOURCE_BYTES,
+        is_valid_verifier_identifier, ExternalVerifierApi, TrustedJobStatus, VerifierLeanPayload,
+        VerifierRequestEnvelope,
     },
     is_lean_l1_capability, ExternalVerifierRuntime, McpDecompositionDispatchInput,
-    McpDecompositionOutcome, McpProofDispatchInput,
+    McpDecompositionOutcome, McpProofDispatchInput, ReplanGlueVerifyInput, ReplanGlueVerifyOutcome,
 };
 use async_trait::async_trait;
 use pm_data::{DataError, ExternalVerifierRepository};
@@ -138,7 +139,7 @@ fn job_is_retryable_failure(job: &ExternalVerificationJobRecord) -> bool {
 }
 
 /// Bridges `ExternalVerifierRepository` (PG16) and `ExternalVerifierApi`
-/// (trusted `pm-verifier-server` + optional volunteer `pm-draft-server`).
+/// (unified `pm-verifier-server`).
 pub struct ExternalVerifierBridge<R> {
     repo: R,
     api: Arc<dyn ExternalVerifierApi>,
@@ -207,123 +208,24 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         }
         // The sweeper, job reads and submission replays can all see a reservation
         // before enqueue returns. A status lookup here would race the enqueue.
-        if job.verifier_request_id.starts_with("pending-") {
-            if now - job.created_at <= DISPATCH_TIMEOUT_SECS {
-                let _ = self.repo.touch_external_job(&job.job_id, now).await;
-                return Ok(job.to_public());
-            }
-            // A draft ID is only assigned by the server. For trusted jobs the
-            // persisted request already contains our ID, so after a crash we can
-            // recover the original receipt without enqueueing a second time.
-            if job.verifier_target == "draft" {
-                return self
-                    .complete_permanent_mcp_fault(
-                        job,
-                        "draft verifier dispatch did not complete before timeout",
-                        now,
-                    )
-                    .await;
-            }
+        if job.verifier_request_id.starts_with("pending-")
+            && now - job.created_at <= DISPATCH_TIMEOUT_SECS
+        {
+            let _ = self.repo.touch_external_job(&job.job_id, now).await;
+            return Ok(job.to_public());
         }
-        if job.verifier_target == "draft" {
-            return self.reconcile_draft_mcp_job(job, now).await;
-        }
-        self.reconcile_trusted_mcp_job(job, now).await
-    }
-
-    async fn reconcile_draft_mcp_job(
-        &self,
-        job: ExternalVerificationJobRecord,
-        now: f64,
-    ) -> Result<PublicVerificationJobRecord, DomainError> {
-        if !self.api.has_draft() {
+        // Gracefully retire any legacy pre-upgrade `pm-draft-server` row whose
+        // stored request envelope was `{}`.
+        if job.verifier_target == "draft" && job.verifier_request_json.trim() == "{}" {
             return self
                 .complete_permanent_mcp_fault(
                     job,
-                    "volunteer draft verifier is no longer configured",
+                    "draft verifier upgraded to unified channel; retry draft verification",
                     now,
                 )
                 .await;
         }
-        match self.api.poll_draft_status(&job.verifier_request_id).await {
-            Ok(DraftJobStatus::Pending) => {
-                let _ = self.repo.touch_external_job(&job.job_id, now).await;
-                Ok(job.to_public())
-            }
-            Ok(DraftJobStatus::Completed {
-                outcome,
-                failure_class,
-                detail,
-            }) => {
-                // Volunteer draft results are untrusted and NEVER commit proofs.
-                let (ok, compiler_checked, execution_class, retryable) = match outcome.as_str() {
-                    "passed" => (true, true, Value::Null, false),
-                    "failed" => (false, true, json!("PROOF_REJECTED"), false),
-                    _ => (
-                        false,
-                        false,
-                        json!(match failure_class.as_deref() {
-                            Some("resource_limit") => "RESOURCE_LIMIT",
-                            Some("timeout") => "TRANSPORT",
-                            _ => "ENV_FAULT",
-                        }),
-                        true,
-                    ),
-                };
-                let (diagnostic, lean_error_digest, errors, verifiable_fact) =
-                    build_diagnostic_fields(
-                        ok,
-                        compiler_checked,
-                        "verify_draft",
-                        detail.as_deref(),
-                    );
-                let result_json = json!({
-                    "ok": ok,
-                    "verified": false,
-                    "trusted": false,
-                    "draft_only": true,
-                    "outcome": outcome,
-                    "failure_class": failure_class,
-                    "compiler_checked": compiler_checked,
-                    "execution_class": execution_class,
-                    "retryable": retryable,
-                    "errors": errors,
-                    "diagnostic": diagnostic,
-                    "lean_error_digest": lean_error_digest,
-                    "verifiable_fact": verifiable_fact,
-                })
-                .to_string();
-                let updated = self
-                    .repo
-                    .complete_external_job(&job.job_id, &result_json, now)
-                    .await
-                    .map_err(DataError::into_domain)?
-                    .unwrap_or(job);
-                Ok(updated.to_public())
-            }
-            Ok(DraftJobStatus::ExpiredOrLost) => {
-                self.complete_permanent_mcp_fault(
-                    job,
-                    "volunteer draft job expired or draft service restarted",
-                    now,
-                )
-                .await
-            }
-            Err(DomainError::Internal(msg)) => {
-                tracing::warn!(job_id = %job.job_id, error = %msg, "permanent draft verifier poll error");
-                self.complete_permanent_mcp_fault(
-                    job,
-                    "volunteer draft verifier returned invalid status",
-                    now,
-                )
-                .await
-            }
-            Err(err) => {
-                tracing::warn!(job_id = %job.job_id, error = %err, "draft verifier poll deferred");
-                let _ = self.repo.touch_external_job(&job.job_id, now).await;
-                Ok(job.to_public())
-            }
-        }
+        self.reconcile_trusted_mcp_job(job, now).await
     }
 
     async fn reconcile_trusted_mcp_job(
@@ -361,6 +263,60 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 )
                 .await
             }
+            Ok(TrustedJobStatus::DraftCompleted {
+                outcome,
+                failure_class,
+                detail,
+                worker_id,
+            }) => {
+                // Draft results are unsigned and NEVER commit proofs.
+                let (ok, compiler_checked, execution_class, retryable) = match outcome.as_str() {
+                    "passed" => (true, true, Value::Null, false),
+                    "failed" => (false, true, json!("PROOF_REJECTED"), false),
+                    _ => (
+                        false,
+                        false,
+                        json!(match failure_class.as_deref() {
+                            Some("resource_limit") => "RESOURCE_LIMIT",
+                            Some("timeout") => "TRANSPORT",
+                            _ => "ENV_FAULT",
+                        }),
+                        true,
+                    ),
+                };
+                let (diagnostic, lean_error_digest, errors, verifiable_fact) =
+                    build_diagnostic_fields(
+                        ok,
+                        compiler_checked,
+                        "verify_draft",
+                        detail.as_deref(),
+                    );
+                let mut payload = json!({
+                    "ok": ok,
+                    "verified": false,
+                    "trusted": false,
+                    "draft_only": true,
+                    "outcome": outcome,
+                    "failure_class": failure_class,
+                    "compiler_checked": compiler_checked,
+                    "execution_class": execution_class,
+                    "retryable": retryable,
+                    "errors": errors,
+                    "diagnostic": diagnostic,
+                    "lean_error_digest": lean_error_digest,
+                    "verifiable_fact": verifiable_fact,
+                });
+                if let Some(wid) = worker_id {
+                    payload["verifier_worker_id"] = json!(wid);
+                }
+                let updated = self
+                    .repo
+                    .complete_external_job(&job.job_id, &payload.to_string(), now)
+                    .await
+                    .map_err(DataError::into_domain)?
+                    .unwrap_or(job);
+                Ok(updated.to_public())
+            }
             Ok(TrustedJobStatus::Completed {
                 outcome,
                 trusted,
@@ -368,7 +324,11 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 verified,
                 receipt_json,
             }) => {
-                if job.operation == "submit_proof" && verified {
+                let verifier_worker_id = receipt_json.get("worker_id").and_then(Value::as_str);
+                if job.operation == "submit_proof"
+                    && verified
+                    && request.capability != "lean4:l1-draft"
+                {
                     let payload: Value = serde_json::from_str(&job.payload_json).map_err(|_| {
                         DomainError::Internal("corrupt stored proof payload".into())
                     })?;
@@ -419,13 +379,17 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                             &commit_req,
                             &job.job_id,
                             &job.submission_id,
+                            verifier_worker_id,
                             now,
                         )
                         .await
                         .map_err(DataError::into_domain)?;
                     return Ok(settled.to_public());
                 }
-                if is_decomposition_operation(&job.operation) && verified {
+                if is_decomposition_operation(&job.operation)
+                    && verified
+                    && request.capability != "lean4:l1-draft"
+                {
                     let mut commit_req: CommitDecompositionRequest =
                         serde_json::from_str(&job.payload_json).map_err(|_| {
                             DomainError::Internal("corrupt stored decomposition payload".into())
@@ -433,7 +397,12 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     commit_req.now = now;
                     let settled = self
                         .repo
-                        .commit_decomposition_and_complete_job(&commit_req, &job.job_id, now)
+                        .commit_decomposition_and_complete_job(
+                            &commit_req,
+                            &job.job_id,
+                            verifier_worker_id,
+                            now,
+                        )
                         .await
                         .map_err(DataError::into_domain)?;
                     return Ok(settled.to_public());
@@ -458,7 +427,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 let detail = receipt_json.get("detail").and_then(Value::as_str);
                 let (diagnostic, lean_error_digest, errors, verifiable_fact) =
                     build_diagnostic_fields(ok, compiler_checked, &job.operation, detail);
-                let result_json = json!({
+                let mut result_val = json!({
                     "ok": ok,
                     "verified": !is_draft && verified,
                     "trusted": !is_draft && trusted,
@@ -472,8 +441,11 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     "diagnostic": diagnostic,
                     "lean_error_digest": lean_error_digest,
                     "verifiable_fact": verifiable_fact,
-                })
-                .to_string();
+                });
+                if let Some(wid) = verifier_worker_id {
+                    result_val["verifier_worker_id"] = json!(wid);
+                }
+                let result_json = result_val.to_string();
                 let updated = self
                     .repo
                     .complete_external_job(&job.job_id, &result_json, now)
@@ -672,54 +644,50 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
                 .or_insert_with(|| json!(effective_imports));
         }
 
-        let draft_compatible = input.operation == "verify_draft"
-            && self.api.has_draft()
-            && is_mathlib_only_imports(&assembled.effective_imports);
-        let use_draft = draft_compatible && assembled.source.len() <= DRAFT_MAX_SOURCE_BYTES;
-
-        let (verifier_target, reserved_req_json, trusted_payload) = if use_draft {
-            ("draft".to_owned(), "{}".to_owned(), None)
+        let Some((trusted_cap, trusted_env)) = self.api.trusted_scope() else {
+            return Err(DomainError::ServiceUnavailable(format!(
+                "external verifier is not configured for {}",
+                input.operation
+            )));
+        };
+        if !is_lean_l1_capability(trusted_cap) {
+            return Err(DomainError::ServiceUnavailable(format!(
+                "configured external verifier capability {trusted_cap:?} does not accept Lean L1 proofs"
+            )));
+        }
+        let is_draft = input.operation == "verify_draft";
+        let req = VerifierRequestEnvelope {
+            schema_version: 1,
+            request_id: format!("pmjob-{}", &job_id[3..]),
+            project_id: contract_identifier("task", &ctx.task_id),
+            bench_id: "lean4-proof".into(),
+            manifest_version: "1".into(),
+            work_id: contract_identifier("node", &ctx.node_id),
+            work_version: u64::try_from(ctx.node_version.max(1)).unwrap_or(1),
+            delivery_id: job_id.clone(),
+            capability: if is_draft {
+                "lean4:l1-draft".to_owned()
+            } else {
+                trusted_cap.to_owned()
+            },
+            environment_id: trusted_env.to_owned(),
+            content_sha256: assembled.content_sha256,
+        };
+        let reserved_req_json = serde_json::to_string(&req)
+            .map_err(|err| DomainError::Internal(format!("serialize request: {err}")))?;
+        let verifier_target = if is_draft {
+            "draft".to_owned()
         } else {
-            // `submit_proof` ALWAYS requires the trusted verifier; never route to volunteer drafts.
-            let Some((trusted_cap, trusted_env)) = self.api.trusted_scope() else {
-                if draft_compatible && assembled.source.len() > DRAFT_MAX_SOURCE_BYTES {
-                    return Err(DomainError::BadRequest(format!(
-                        "draft source exceeds volunteer draft verifier {DRAFT_MAX_SOURCE_BYTES}-byte limit"
-                    )));
-                }
-                return Err(DomainError::ServiceUnavailable(format!(
-                    "trusted external verifier is not configured for {}",
-                    input.operation
-                )));
-            };
-            if !is_lean_l1_capability(trusted_cap) {
-                return Err(DomainError::ServiceUnavailable(format!(
-                    "configured trusted external verifier capability {trusted_cap:?} does not accept Lean L1 proofs"
-                )));
-            }
-            let req = VerifierRequestEnvelope {
-                schema_version: 1,
-                request_id: format!("pmjob-{}", &job_id[3..]),
-                project_id: contract_identifier("task", &ctx.task_id),
-                bench_id: "lean4-proof".into(),
-                manifest_version: "1".into(),
-                work_id: contract_identifier("node", &ctx.node_id),
-                work_version: u64::try_from(ctx.node_version.max(1)).unwrap_or(1),
-                delivery_id: job_id.clone(),
-                capability: trusted_cap.to_owned(),
-                environment_id: trusted_env.to_owned(),
-                content_sha256: assembled.content_sha256,
-            };
-            let req_json = serde_json::to_string(&req)
-                .map_err(|err| DomainError::Internal(format!("serialize request: {err}")))?;
-            let lean_payload = VerifierLeanPayload {
-                request: req,
-                source: assembled.source.clone(),
-                signatures: vec![assembled.signature.clone()],
-                allowed_imports: assembled.allowed_imports.clone(),
-                target_module: None,
-            };
-            ("trusted".to_owned(), req_json, Some(lean_payload))
+            "trusted".to_owned()
+        };
+        let lean_payload = VerifierLeanPayload {
+            request: req,
+            source: assembled.source.clone(),
+            signatures: vec![assembled.signature.clone()],
+            allowed_imports: assembled.allowed_imports.clone(),
+            target_module: None,
+            allow_sorry: is_draft,
+            submitter_member_id: Some(input.member_id.clone()),
         };
 
         // Reserve DB row and update lease activity / attempt budget BEFORE
@@ -764,16 +732,11 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
             return self.reconcile_mcp_record(reserved.record, input.now).await;
         }
 
-        let dispatch_res = if let Some(lean_payload) = trusted_payload {
-            self.api
-                .enqueue_trusted_lean(&lean_payload)
-                .await
-                .map(|_| lean_payload.request.request_id)
-        } else {
-            self.api
-                .submit_draft(&assembled.source, &[assembled.signature], true)
-                .await
-        };
+        let dispatch_res = self
+            .api
+            .enqueue_trusted_lean(&lean_payload)
+            .await
+            .map(|_| lean_payload.request.request_id);
 
         match dispatch_res {
             Ok(request_id) => {
@@ -805,6 +768,13 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
         input: McpDecompositionDispatchInput,
     ) -> Result<McpDecompositionOutcome, DomainError> {
         self.dispatch_mcp_decomposition_impl(input).await
+    }
+
+    async fn verify_replan_glue(
+        &self,
+        input: ReplanGlueVerifyInput,
+    ) -> Result<ReplanGlueVerifyOutcome, DomainError> {
+        self.verify_replan_glue_impl(input).await
     }
 
     async fn poll_mcp_job(

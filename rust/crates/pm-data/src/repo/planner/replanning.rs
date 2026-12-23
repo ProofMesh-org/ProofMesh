@@ -1,4 +1,7 @@
 //! Replanning mutations hold node locks in order before locking the task.
+pub(crate) mod dag;
+pub(crate) mod proposals;
+
 use super::*;
 
 pub(super) async fn replan_node(
@@ -195,6 +198,15 @@ pub(super) async fn replan_node(
     .await
     .map_err(map_sqlx)?;
     touched_nodes.push(node_id.to_string());
+    sqlx::query(
+        "UPDATE replan_proposals
+         SET status = 'SUPERSEDED'
+         WHERE target_node_id = ANY($1) AND status = 'PENDING'",
+    )
+    .bind(&subtree_ids)
+    .execute(&mut *tx)
+    .await
+    .map_err(map_sqlx)?;
     crate::summary_changes::touch_node_summary_changes(&mut tx, &touched_nodes)
         .await
         .map_err(DataError::into_domain)?;

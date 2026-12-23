@@ -327,10 +327,10 @@ fn optional_positive_f64(args: &Value, key: &str) -> Result<Option<f64>, DomainE
     }
 }
 
-fn reject_embedded_credentials(val: &Value) -> Result<(), DomainError> {
+pub(super) fn reject_embedded_credentials(val: &Value) -> Result<(), DomainError> {
     match val {
         Value::String(s) => {
-            if crate::live::scrub(s, &[]) != *s {
+            if pm_domain::contains_proofmesh_secret(s) || crate::live::scrub(s, &[]) != *s {
                 return Err(DomainError::BadRequest(
                     "submitted text contains a ProofMesh credential".into(),
                 ));
@@ -671,7 +671,7 @@ fn canonical_member_from_agent(agent: &str) -> String {
     agent.split(':').next().unwrap_or(agent).trim().to_string()
 }
 
-fn optional_str_list(args: &Value, key: &str) -> Result<Vec<String>, DomainError> {
+pub(super) fn optional_str_list(args: &Value, key: &str) -> Result<Vec<String>, DomainError> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(Vec::new()),
         Some(Value::Array(items)) => items
@@ -715,7 +715,14 @@ mod jobs;
 use jobs::*;
 pub use jobs::{ProofDeliveryCommand, ProofDeliveryOperation};
 
-fn parse_child_specs(args: &Value) -> Result<Vec<ChildNodeSpec>, DomainError> {
+pub(super) fn parse_optional_child_specs(args: &Value) -> Result<Vec<ChildNodeSpec>, DomainError> {
+    match args.get("child_specs") {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(_) => parse_child_specs(args),
+    }
+}
+
+pub(super) fn parse_child_specs(args: &Value) -> Result<Vec<ChildNodeSpec>, DomainError> {
     let Some(items) = args.get("child_specs").and_then(Value::as_array) else {
         return Err(DomainError::BadRequest(
             "child_specs must be an array".into(),
@@ -733,6 +740,7 @@ fn parse_child_specs(args: &Value) -> Result<Vec<ChildNodeSpec>, DomainError> {
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| DomainError::BadRequest("child_spec.node_id is required".into()))?;
+        pm_domain::validate_entity_id("child_spec.node_id", node_id)?;
         let statement = obj
             .get("statement")
             .and_then(Value::as_str)
@@ -772,21 +780,48 @@ fn parse_child_specs(args: &Value) -> Result<Vec<ChildNodeSpec>, DomainError> {
         };
         let item_val = Value::Object(obj.clone());
         let imports = validate_module_names(&optional_str_list(&item_val, "imports")?)?;
+        let mut seen_deps = BTreeSet::new();
+        let depends_on: Vec<String> = optional_str_list(&item_val, "depends_on")?
+            .into_iter()
+            .filter(|d| seen_deps.insert(d.clone()))
+            .collect();
+        if depends_on.len() > 32 {
+            return Err(DomainError::BadRequest(
+                "child_spec.depends_on supports at most 32 entries".into(),
+            ));
+        }
+        let hypothesis_changes = optional_str_list(&item_val, "hypothesis_changes")?;
+        if hypothesis_changes.len() > 8 || hypothesis_changes.iter().any(|h| h.len() > 512) {
+            return Err(DomainError::BadRequest(
+                "child_spec.hypothesis_changes supports at most 8 entries (<= 512 bytes each)"
+                    .into(),
+            ));
+        }
+        let raw_guidance = match obj.get("planner_guidance") {
+            None | Some(Value::Null) => "",
+            Some(Value::String(s)) => s.as_str(),
+            Some(_) => {
+                return Err(DomainError::BadRequest(
+                    "child_spec.planner_guidance must be a string".into(),
+                ))
+            }
+        };
+        if raw_guidance.len() > 4096 {
+            return Err(DomainError::BadRequest(
+                "child_spec.planner_guidance must be at most 4096 bytes".into(),
+            ));
+        }
         out.push(ChildNodeSpec {
             node_id: node_id.to_string(),
             hole_name: None,
             statement: statement.to_string(),
             imports,
-            depends_on: optional_str_list(&item_val, "depends_on")?,
+            depends_on,
             difficulty: difficulty.to_string(),
             min_tier,
             preferred_tier,
-            hypothesis_changes: optional_str_list(&item_val, "hypothesis_changes")?,
-            planner_guidance: obj
-                .get("planner_guidance")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string(),
+            hypothesis_changes,
+            planner_guidance: clean_planner_text(raw_guidance),
         });
     }
     Ok(out)

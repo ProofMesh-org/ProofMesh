@@ -26,6 +26,9 @@ pub struct AppState {
     /// concurrent toggles cannot leave the cache disagreeing with the
     /// database in this process (#806 review).
     pub(super) maintenance_admin_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Shared secret authenticating loopback `POST /internal/verifiers/quarantine`
+    /// notifications from the unified `pm-verifier-server`.
+    pub(super) verifier_quarantine_token: Option<String>,
 }
 
 impl AppState {
@@ -63,7 +66,17 @@ impl AppState {
             web: None,
             maintenance_gate: Arc::new(middleware::MaintenanceGate::new()),
             maintenance_admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+            verifier_quarantine_token: None,
         }
+    }
+
+    pub fn with_verifier_quarantine_token(mut self, token: Option<String>) -> Self {
+        self.verifier_quarantine_token = token;
+        self
+    }
+
+    pub fn verifier_quarantine_token(&self) -> Option<&str> {
+        self.verifier_quarantine_token.as_deref()
     }
 
     pub fn with_projects(

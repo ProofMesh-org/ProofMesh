@@ -299,6 +299,17 @@ pub(crate) async fn execute_commit_verified_proof_in_tx(
             .fetch_one(&mut **tx)
             .await?;
 
+    // Supersede any pending replan proposals targeting the now-VERIFIED node
+    // (`nodes -> tasks -> replan_proposals` lock order).
+    sqlx::query(
+        "UPDATE replan_proposals
+         SET status = 'SUPERSEDED'
+         WHERE target_node_id = $1 AND status = 'PENDING'",
+    )
+    .bind(&req.node_id)
+    .execute(&mut **tx)
+    .await?;
+
     let non_terminal_exists: bool = sqlx::query_scalar(HAS_NON_TERMINAL_TASK_NODE)
         .bind(&task_id)
         .fetch_one(&mut **tx)

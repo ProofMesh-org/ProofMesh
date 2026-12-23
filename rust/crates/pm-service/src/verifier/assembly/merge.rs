@@ -11,7 +11,9 @@ fn invalid(message: &str) -> DomainError {
 fn ordered_nodes(task: &MergeTask) -> Result<Vec<&MergeNode>, DomainError> {
     let mut roots = task.nodes.iter().filter(|n| n.root);
     let root = roots.next().ok_or_else(|| invalid("missing root"))?;
-    if roots.next().is_some() || root.statement.trim() != task.frozen_statement.trim() {
+    let root_stmt = normalize_statement(&root.statement, "root statement")?;
+    let frozen_stmt = normalize_statement(&task.frozen_statement, "frozen statement")?;
+    if roots.next().is_some() || root_stmt != frozen_stmt {
         return Err(invalid("ambiguous or changed root statement"));
     }
     let index: BTreeMap<_, _> = task.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
@@ -194,5 +196,53 @@ mod tests {
         t.nodes[0].deps.clear();
         t.frozen_statement = "False".into();
         assert!(assemble_task(&t).is_err());
+    }
+
+    #[test]
+    fn root_statement_normalization_tolerates_crlf_and_comments_and_implicit_binders() {
+        let task: MergeTask = serde_json::from_value(serde_json::json!({
+            "task_id": "L-implicit",
+            "module_name": "Conjectures.Demo.Implicit",
+            "merge_version": 1,
+            "imports": [],
+            "allowed_imports": [],
+            "shared_prelude": "",
+            "frozen_statement": "theorem demo (k : Nat) : k = k",
+            "nodes": [
+                {
+                    "id": "root",
+                    "seq": 1,
+                    "root": true,
+                    "statement": "theorem demo (k : Nat) : k = k -- trailing comment\r\n",
+                    "imports": [],
+                    "deps": [],
+                    "children": ["leaf"],
+                    "decomposed": true,
+                    "helpers": "",
+                    "body": "by intro k; exact leaf k"
+                },
+                {
+                    "id": "leaf",
+                    "seq": 2,
+                    "root": false,
+                    "statement": "theorem helper {α : Type} [Inhabited α] (x : α) : x = x",
+                    "imports": [],
+                    "deps": [],
+                    "children": [],
+                    "decomposed": false,
+                    "helpers": "",
+                    "body": "by rfl"
+                }
+            ]
+        }))
+        .unwrap();
+        let assembled = assemble_task(&task).unwrap();
+        assert_eq!(assembled.signature, "theorem demo : (∀ (k : Nat), (k = k))");
+        assert!(assembled
+            .source
+            .contains("theorem goal {α : Type} [Inhabited α] (x : α) : x = x :="));
+        assert!(assembled
+            .source
+            .contains("let leaf := @ProofMesh.Node_n2.goal"));
     }
 }

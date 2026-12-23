@@ -755,6 +755,6 @@ Host 在建题时写入来源公告，在派发探索工单时写入来源事件
 
 启用 Host 后台任务和可信外部 Lean Verifier 后，Host 每五秒轮询一项已完成的 Lean 任务。任务必须处于 ACTIVE，merge_version 大于零，且所有节点都已验证、已拆分或已剪枝。重启后沿用相同的验证请求标识，可恢复切换期间遗留的任务。单文件上限为 2 MiB。
 
-预检将完整模块和冻结的根命题交给现有签名 Lean 通道。只有成功通过的整文件回执才会在同一事务中生成 FULL/lean 验证记录、写入 merged_source 并设置 PREFLIGHT_PASSED。原 Docker L2 回执仍有效。草稿、单叶 L1 和 KProof 资格相互独立。拼接错误、证明被拒或连续三次验证作业耗尽会留下 MERGE_FAILED 和 merge_error。通信中断时保留任务等待恢复。
+预检将完整模块和冻结的根命题交给现有签名 Lean 通道。只有成功通过的整文件回执才会在同一事务中生成 FULL/lean 验证记录、写入 merged_source 并设置 PREFLIGHT_PASSED。原 Docker L2 回执仍有效。草稿、单叶 L1 和 KProof 资格相互独立。拼接错误或可信 Verifier 明确拒绝证明（`proof_rejected`）会留下 MERGE_FAILED 和 merge_error；基础设施故障（`infra_fault`）、未执行（`not_run`）、作业耗尽或通信中断时保留 ACTIVE 状态并按任务版本退避重试。
 
 授权 Planner 调用 `GET /api/admin/goldbach` 可从 `preflight_candidates` 读取已预检的候选题号。适配器在提交前还须回读每题详情，检查主站目录、账号、提交开关、版本和可用源码。该列表本身不授予上传权限。

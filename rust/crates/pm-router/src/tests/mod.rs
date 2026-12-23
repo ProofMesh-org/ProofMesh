@@ -513,6 +513,35 @@ impl PlannerControlService for StubPlanner {
     ) -> Result<pm_domain::ForceReleaseNodeResult, DomainError> {
         Err(DomainError::ServiceUnavailable("stub".into()))
     }
+
+    async fn list_replan_proposals(
+        &self,
+        _task_id: &str,
+        _status: Option<&str>,
+    ) -> Result<Vec<pm_domain::ReplanProposalDetail>, DomainError> {
+        Ok(Vec::new())
+    }
+
+    async fn approve_replan_proposal(
+        &self,
+        _actor: &pm_domain::PlannerActor,
+        _task_id: &str,
+        _proposal_id: &str,
+        _review_note: &str,
+        _now: f64,
+    ) -> Result<Value, DomainError> {
+        Err(DomainError::ServiceUnavailable("stub".into()))
+    }
+
+    async fn reject_replan_proposal(
+        &self,
+        _actor: &pm_domain::PlannerActor,
+        _task_id: &str,
+        _input: pm_domain::RejectReplanProposalInput,
+        _now: f64,
+    ) -> Result<pm_domain::RejectReplanProposalResult, DomainError> {
+        Err(DomainError::ServiceUnavailable("stub".into()))
+    }
 }
 
 #[tokio::test]
@@ -651,4 +680,276 @@ async fn responses_carry_security_headers_and_request_ids() {
 
     let (_, headers, _) = call(app, request("/api/tasks")).await;
     assert_security_headers(&headers);
+}
+
+struct ProposalTestPlanner;
+
+#[async_trait::async_trait]
+impl PlannerControlService for ProposalTestPlanner {
+    fn default_backend(&self) -> &str {
+        "lean"
+    }
+    async fn authenticate(
+        &self,
+        credentials: Credentials<'_>,
+        now: f64,
+    ) -> Result<AuthContext, DomainError> {
+        StubPlanner.authenticate(credentials, now).await
+    }
+    async fn goldbach_catalogue(&self) -> Result<pm_domain::GoldbachCatalogue, DomainError> {
+        StubPlanner.goldbach_catalogue().await
+    }
+    async fn goldbach_plan(&self) -> Result<Value, DomainError> {
+        StubPlanner.goldbach_plan().await
+    }
+    async fn goldbach_gap(
+        &self,
+        gap: &str,
+        submit_format: Option<&str>,
+    ) -> Result<Value, DomainError> {
+        StubPlanner.goldbach_gap(gap, submit_format).await
+    }
+    async fn goldbach_report(&self, body: Value) -> Result<Value, DomainError> {
+        StubPlanner.goldbach_report(body).await
+    }
+    async fn goldbach_certificate(
+        &self,
+        task_id: &str,
+        download: bool,
+        viewer: &pm_domain::CertificateViewer,
+    ) -> Result<Value, DomainError> {
+        StubPlanner
+            .goldbach_certificate(task_id, download, viewer)
+            .await
+    }
+    async fn goldbach_credits(&self, task_id: &str) -> Result<Value, DomainError> {
+        StubPlanner.goldbach_credits(task_id).await
+    }
+    async fn create_task(
+        &self,
+        actor: &pm_domain::PlannerActor,
+        input: pm_domain::CreateTaskInput,
+    ) -> Result<pm_domain::TaskPolicyMetadata, DomainError> {
+        StubPlanner.create_task(actor, input).await
+    }
+    async fn update_task_policy(
+        &self,
+        actor: &pm_domain::PlannerActor,
+        input: pm_domain::UpdateTaskPolicyInput,
+    ) -> Result<pm_domain::TaskPolicyMetadata, DomainError> {
+        StubPlanner.update_task_policy(actor, input).await
+    }
+    async fn verify_node_in_task(&self, task_id: &str, node_id: &str) -> Result<(), DomainError> {
+        StubPlanner.verify_node_in_task(task_id, node_id).await
+    }
+    async fn set_node_guidance(
+        &self,
+        actor: &pm_domain::PlannerActor,
+        node_id: &str,
+        guidance: &str,
+    ) -> Result<pm_domain::SetNodeGuidanceResult, DomainError> {
+        StubPlanner
+            .set_node_guidance(actor, node_id, guidance)
+            .await
+    }
+    async fn set_node_routing(
+        &self,
+        actor: &pm_domain::PlannerActor,
+        input: pm_domain::SetNodeRoutingInput,
+    ) -> Result<pm_domain::SetNodeRoutingResult, DomainError> {
+        StubPlanner.set_node_routing(actor, input).await
+    }
+    async fn force_release_node(
+        &self,
+        actor: &pm_domain::PlannerActor,
+        node_id: &str,
+        reason: &str,
+        now: f64,
+    ) -> Result<pm_domain::ForceReleaseNodeResult, DomainError> {
+        StubPlanner
+            .force_release_node(actor, node_id, reason, now)
+            .await
+    }
+    async fn list_replan_proposals(
+        &self,
+        task_id: &str,
+        status: Option<&str>,
+    ) -> Result<Vec<pm_domain::ReplanProposalDetail>, DomainError> {
+        Ok(vec![pm_domain::ReplanProposalDetail {
+            proposal_id: "rp_1".into(),
+            task_id: task_id.into(),
+            target_node_id: "n_1".into(),
+            proposer_member: "Ada".into(),
+            proposer_model_id: "gemini-4-neon".into(),
+            proposer_model_family: "gemini-4-neon".into(),
+            proposer_harness: "antigravity".into(),
+            proposer_tier: "S".into(),
+            status: status.unwrap_or("PENDING").into(),
+            keep_children: vec!["c_keep".into()],
+            shared_child_ids: Vec::new(),
+            child_specs: Vec::new(),
+            glue_proof: "exact c_keep".into(),
+            glue_helpers: String::new(),
+            rationale: "preserve verified branch".into(),
+            target_version: 1,
+            reviewed_by: None,
+            review_note: String::new(),
+            created_at: 100.0,
+            reviewed_at: None,
+        }])
+    }
+    async fn approve_replan_proposal(
+        &self,
+        _actor: &pm_domain::PlannerActor,
+        _task_id: &str,
+        proposal_id: &str,
+        review_note: &str,
+        _now: f64,
+    ) -> Result<Value, DomainError> {
+        if proposal_id == "rp_bad_glue" {
+            return Ok(json!({
+                "ok": false,
+                "verified": false,
+                "error": "Lean rejected replan glue"
+            }));
+        }
+        Ok(json!({
+            "proposal_id": proposal_id,
+            "proposal_status": "APPROVED",
+            "status": "DECOMPOSED",
+            "review_note": review_note
+        }))
+    }
+    async fn reject_replan_proposal(
+        &self,
+        actor: &pm_domain::PlannerActor,
+        task_id: &str,
+        input: pm_domain::RejectReplanProposalInput,
+        now: f64,
+    ) -> Result<pm_domain::RejectReplanProposalResult, DomainError> {
+        Ok(pm_domain::RejectReplanProposalResult {
+            proposal_id: input.proposal_id,
+            task_id: task_id.into(),
+            target_node_id: "n_1".into(),
+            status: "REJECTED".into(),
+            reviewed_by: actor
+                .member_id
+                .clone()
+                .unwrap_or_else(|| actor.role.clone()),
+            review_note: input.review_note,
+            reviewed_at: now,
+        })
+    }
+}
+
+#[tokio::test]
+async fn task_proposals_list_and_review_http_contract() {
+    let app = build_router(
+        state_with(&[RouteGroup::Tasks, RouteGroup::Planner])
+            .with_planner_service(Some(Arc::new(ProposalTestPlanner))),
+    );
+
+    // Anonymous list -> 401
+    let (status, _, _) = call(app.clone(), request("/api/tasks/T-1/proposals")).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Authenticated member list -> 200 with full fields
+    let (status, _, body) = call(
+        app.clone(),
+        request_with_token("/api/tasks/T-1/proposals?status=PENDING", "member"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let payload = json(&body);
+    assert_eq!(payload["task_id"], "T-1");
+    assert_eq!(payload["proposals"][0]["proposal_id"], "rp_1");
+    assert_eq!(payload["proposals"][0]["glue_proof"], "exact c_keep");
+
+    // Prover cannot review -> 403
+    let (status, _, _) = call(
+        app.clone(),
+        post_json(
+            "/api/tasks/T-1/proposals/rp_1/review",
+            Some("member"),
+            json!({"decision": "approve"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Unknown body key -> 400
+    let (status, _, _) = call(
+        app.clone(),
+        post_json(
+            "/api/tasks/T-1/proposals/rp_1/review",
+            Some("named-planner"),
+            json!({"decision": "approve", "extra": 1}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Planner approve -> 200
+    let (status, _, body) = call(
+        app.clone(),
+        post_json(
+            "/api/tasks/T-1/proposals/rp_1/review",
+            Some("named-planner"),
+            json!({"decision": "approve", "review_note": "looks good"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json(&body)["proposal_status"], "APPROVED");
+
+    // Planner approve with Lean rejection (`ok: false`) -> 422
+    let (status, _, body) = call(
+        app.clone(),
+        post_json(
+            "/api/tasks/T-1/proposals/rp_bad_glue/review",
+            Some("named-planner"),
+            json!({"decision": "approve"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(json(&body)["ok"], false);
+
+    // Planner approve with small_case/counterexample -> 400
+    let (status, _, _) = call(
+        app.clone(),
+        post_json(
+            "/api/tasks/T-1/proposals/rp_1/review",
+            Some("named-planner"),
+            json!({"decision": "approve", "small_case": "n=6"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Cookie-authenticated cross-origin review -> 403 CSRF guard
+    let csrf_req = Request::builder()
+        .method(axum::http::Method::POST)
+        .uri("/api/tasks/T-1/proposals/rp_1/review")
+        .header(header::HOST, "mesh.example")
+        .header(header::ORIGIN, "https://evil.example")
+        .header(header::COOKIE, "__Host-proofmesh_session=pm_web_test")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({"decision": "approve"}).to_string()))
+        .expect("request");
+    let (status, _, _) = call(app.clone(), csrf_req).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Planner reject -> 200
+    let (status, _, body) = call(
+        app,
+        post_json(
+            "/api/tasks/T-1/proposals/rp_1/review",
+            Some("named-planner"),
+            json!({"decision": "reject", "review_note": "counterexample found"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json(&body)["status"], "REJECTED");
 }

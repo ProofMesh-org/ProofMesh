@@ -3,7 +3,9 @@
 //! The adapter deliberately sits above the existing service and repository
 //! layers.  It contains JSON-RPC argument decoding and wire shaping only.
 
-use super::McpSession;
+use super::{
+    optional_str_list, parse_optional_child_specs, reject_embedded_credentials, McpSession,
+};
 use async_trait::async_trait;
 use pm_data::{
     ClusterRepository, GoldbachEvidenceRepository, GoldbachReadRepository, PlannerWriteRepository,
@@ -35,6 +37,7 @@ pub struct RepositoryPlannerTools<R> {
     backend: String,
     workbench: crate::workbench::WorkbenchService<R>,
     verifier_pool: Option<Arc<crate::live::ExternalVerifierPoolClient>>,
+    external_verifier: Option<Arc<dyn crate::verifier::ExternalVerifierRuntime>>,
 }
 
 impl<R: TaskRepository + Clone> RepositoryPlannerTools<R> {
@@ -44,6 +47,7 @@ impl<R: TaskRepository + Clone> RepositoryPlannerTools<R> {
             repo,
             backend: backend.into(),
             verifier_pool: None,
+            external_verifier: None,
         }
     }
 
@@ -57,6 +61,22 @@ impl<R: TaskRepository + Clone> RepositoryPlannerTools<R> {
         verifier_pool: Option<Arc<crate::live::ExternalVerifierPoolClient>>,
     ) -> Self {
         self.verifier_pool = verifier_pool;
+        self
+    }
+
+    pub fn with_external_verifier(
+        mut self,
+        verifier: Arc<dyn crate::verifier::ExternalVerifierRuntime>,
+    ) -> Self {
+        self.external_verifier = Some(verifier);
+        self
+    }
+
+    pub fn with_external_verifier_opt(
+        mut self,
+        verifier: Option<Arc<dyn crate::verifier::ExternalVerifierRuntime>>,
+    ) -> Self {
+        self.external_verifier = verifier;
         self
     }
 }
@@ -515,43 +535,93 @@ where
                     )
                     .await?
             )),
-            "replan_node" | "review_count_counterexample" => {
-                if tool == "review_count_counterexample" {
-                    let _ = required(args, "node_id")?;
-                    if required_i64(args, "failure_id")? <= 0 {
-                        return Err(DomainError::BadRequest(
-                            "failure_id must be positive".into(),
-                        ));
-                    }
-                    let decision = required(args, "decision")?;
-                    if !matches!(decision, "confirm" | "dismiss") {
-                        return Err(DomainError::BadRequest(
-                            "decision must be confirm or dismiss".into(),
-                        ));
-                    }
-                    if required(args, "review_note")?.len() > 2048 {
-                        return Err(DomainError::BadRequest("review_note is too long".into()));
-                    }
-                } else {
-                    let _ = required(args, "node_id")?;
+            "replan_node" => {
+                reject_embedded_credentials(args)?;
+                if args.get("helpers").is_some_and(|v| !v.is_null()) {
+                    return Err(DomainError::BadRequest(
+                        "use glue_helpers instead of helpers for replan_node".into(),
+                    ));
                 }
-                Ok(if tool == "replan_node" {
-                    self.repo.replan_node(&actor(session), args, now).await?
+                let node_id = required(args, "node_id")?;
+                let has_stmt_or_proof = args.get("new_statement").is_some_and(|v| !v.is_null())
+                    || args.get("proof_body").is_some_and(|v| !v.is_null());
+                let has_non_empty_list = |key: &str| {
+                    args.get(key)
+                        .is_some_and(|v| !v.is_null() && v.as_array().is_none_or(|a| !a.is_empty()))
+                };
+                let has_non_empty_str = |key: &str| {
+                    args.get(key).is_some_and(|v| {
+                        !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty())
+                    })
+                };
+                let has_decomp_payload = !has_stmt_or_proof
+                    && (has_non_empty_list("child_specs")
+                        || args.get("glue_proof").is_some_and(|v| !v.is_null())
+                        || has_non_empty_str("glue_helpers")
+                        || has_non_empty_list("keep_children")
+                        || has_non_empty_list("shared_child_ids"));
+                if has_decomp_payload {
+                    let keep_children = optional_str_list(args, "keep_children")?;
+                    let shared_child_ids = optional_str_list(args, "shared_child_ids")?;
+                    let children = parse_optional_child_specs(args)?;
+                    let glue_proof = required(args, "glue_proof")?.to_string();
+                    let glue_helpers = optional_string(args, "glue_helpers")?.unwrap_or_default();
+                    Ok(crate::planner::PlannerWriteService::new(self.repo.clone())
+                        .with_external_verifier_opt(self.external_verifier.clone())
+                        .execute_replan_decomposition(
+                            &actor(session),
+                            node_id,
+                            keep_children,
+                            shared_child_ids,
+                            children,
+                            glue_proof,
+                            glue_helpers,
+                            now,
+                        )
+                        .await?)
                 } else {
-                    self.repo
-                        .review_count_counterexample(&actor(session), args, now)
-                        .await?
-                })
+                    Ok(self.repo.replan_node(&actor(session), args, now).await?)
+                }
+            }
+            "review_count_counterexample" => {
+                let _ = required(args, "node_id")?;
+                if required_i64(args, "failure_id")? <= 0 {
+                    return Err(DomainError::BadRequest(
+                        "failure_id must be positive".into(),
+                    ));
+                }
+                let decision = required(args, "decision")?;
+                if !matches!(decision, "confirm" | "dismiss") {
+                    return Err(DomainError::BadRequest(
+                        "decision must be confirm or dismiss".into(),
+                    ));
+                }
+                if required(args, "review_note")?.len() > 2048 {
+                    return Err(DomainError::BadRequest("review_note is too long".into()));
+                }
+                Ok(self
+                    .repo
+                    .review_count_counterexample(&actor(session), args, now)
+                    .await?)
             }
             "review_replan_proposal" => {
+                reject_embedded_credentials(args)?;
                 let proposal_id = required(args, "proposal_id")?.to_string();
                 let decision = required(args, "decision")?;
                 match decision {
-                    "approve" => Err(DomainError::ServiceUnavailable(
-                        "native review_replan_proposal approval requires upstream Lean \
-                         verification and transactional apply"
-                            .into(),
-                    )),
+                    "approve" => {
+                        let review_note = optional_string(args, "review_note")?.unwrap_or_default();
+                        Ok(crate::planner::PlannerWriteService::new(self.repo.clone())
+                            .with_external_verifier_opt(self.external_verifier.clone())
+                            .approve_replan_proposal(
+                                &actor(session),
+                                None,
+                                &proposal_id,
+                                &review_note,
+                                now,
+                            )
+                            .await?)
+                    }
                     "reject" => {
                         let input = RejectReplanProposalInput {
                             proposal_id,

@@ -127,7 +127,7 @@ async fn insert_leased(
 async fn insert_open(pool: &PgPoolHandle, task_id: &str, node_id: &str) {
     sqlx::query(
         "INSERT INTO nodes(node_id,task_id,statement,imports,difficulty,status) \
-         VALUES ($1,$2,'True','[]','normal','OPEN')",
+         VALUES ($1,$2,'2 < 3','[]','normal','OPEN')",
     )
     .bind(node_id)
     .bind(task_id)
@@ -354,9 +354,10 @@ fn decomp_req(
         parent_imports: Vec::new(),
         children: child_ids
             .iter()
-            .map(|id| ChildNodeSpec {
+            .enumerate()
+            .map(|(i, id)| ChildNodeSpec {
                 node_id: (*id).to_string(),
-                statement: "True".into(),
+                statement: format!("{i} + 1 = {}", i + 1),
                 difficulty: "normal".into(),
                 ..Default::default()
             })
@@ -580,7 +581,7 @@ async fn distinguishes_not_found_queued_running_succeeded_failed() {
         &["sh"],
         &format!("{:064x}", 3),
     );
-    repo.commit_decomposition_and_complete_job(&s_req, &s_job, NOW + 12.0)
+    repo.commit_decomposition_and_complete_job(&s_req, &s_job, None, NOW + 12.0)
         .await
         .expect("atomic decomposition success commit");
     let s = query_status(
@@ -987,6 +988,7 @@ async fn cross_member_receipt_isolation_and_key_fields() {
             &"e".repeat(64),
         ),
         &both_job,
+        None,
         NOW + 12.0,
     )
     .await
@@ -1161,7 +1163,7 @@ async fn later_submissions_and_new_epochs_never_overwrite_prior_results() {
         &["sh"],
         &"4".repeat(64),
     );
-    repo.commit_decomposition_and_complete_job(&b_req, &b_job, NOW + 30.0)
+    repo.commit_decomposition_and_complete_job(&b_req, &b_job, None, NOW + 30.0)
         .await
         .expect("sub-B succeeds on same node and epoch");
 
@@ -1276,7 +1278,7 @@ async fn later_submissions_and_new_epochs_never_overwrite_prior_results() {
         &[],
         &"6".repeat(64),
     );
-    repo.commit_decomposition_and_complete_job(&new_req, &new_epoch_job, NOW + 50.0)
+    repo.commit_decomposition_and_complete_job(&new_req, &new_epoch_job, None, NOW + 50.0)
         .await
         .expect("epoch 4 decomposition commits");
 
@@ -1642,7 +1644,7 @@ async fn query_is_strictly_read_only_and_never_polls_or_writes() {
         &["sh"],
         &"a".repeat(64),
     );
-    repo.commit_decomposition_and_complete_job(&s_req, &s_job, NOW + 12.0)
+    repo.commit_decomposition_and_complete_job(&s_req, &s_job, None, NOW + 12.0)
         .await
         .expect("ro_s commits");
     let f_job = reserve_job(
