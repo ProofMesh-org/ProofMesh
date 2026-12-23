@@ -829,6 +829,8 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
             signatures: vec![assembled.signature.clone()],
             allowed_imports: assembled.allowed_imports.clone(),
             target_module: None,
+            allow_sorry: false,
+            submitter_member_id: None,
         };
         self.api.enqueue_trusted_lean(&payload).await?;
         let deadline = std::time::Instant::now() + self.glue_inline_wait;
@@ -863,6 +865,23 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
                         "outcome": outcome,
                         "failure_class": failure_class,
                         "receipt": receipt_json,
+                    })));
+                }
+                TrustedJobStatus::DraftCompleted {
+                    outcome,
+                    failure_class,
+                    detail,
+                    worker_id,
+                } => {
+                    return Ok(ReplanGlueCheckOutcome::Rejected(serde_json::json!({
+                        "ok": false,
+                        "verified": false,
+                        "trusted": false,
+                        "draft_only": true,
+                        "outcome": outcome,
+                        "failure_class": failure_class,
+                        "detail": detail,
+                        "worker_id": worker_id,
                     })));
                 }
                 TrustedJobStatus::Exhausted => {
