@@ -408,7 +408,7 @@ const JOB_STATUSES: [&str; 8] = [
 /// Fields exposed per worker inside `GET /api/admin/overview` (`live.workers`).
 /// Hardware fields (`hardware`, `hardware_at`) are intentionally excluded to
 /// match `proofmesh-web`'s `AdminWorker` contract.
-const ADMIN_WORKER_FIELDS: [&str; 23] = [
+const ADMIN_WORKER_FIELDS: [&str; 24] = [
     "trusted_dispatch",
     "verification_checks",
     "environment_faults",
@@ -417,6 +417,7 @@ const ADMIN_WORKER_FIELDS: [&str; 23] = [
     "quarantined",
     "quarantine_reason",
     "worker_id",
+    "display_name",
     "member_id",
     "status",
     "trusted",
