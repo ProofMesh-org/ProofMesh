@@ -30,16 +30,9 @@ impl ExternalVerifierApi for Verifier {
         &self,
         r: &VerifierRequestEnvelope,
     ) -> Result<TrustedJobStatus, DomainError> {
-        self.2.fetch_add(1, Ordering::SeqCst);
+        let poll = self.2.fetch_add(1, Ordering::SeqCst);
         if !self.1.is_empty() {
-            let attempt = r
-                .request_id
-                .rsplit('-')
-                .next()
-                .unwrap()
-                .parse::<usize>()
-                .unwrap();
-            return Ok(self.1[attempt.saturating_sub(1).min(self.1.len() - 1)].clone());
+            return Ok(self.1[poll.min(self.1.len() - 1)].clone());
         }
         let guard = self.0.lock().unwrap();
         let Some(p) = guard.as_ref() else {
@@ -66,6 +59,87 @@ impl ExternalVerifierApi for Verifier {
     async fn poll_draft_status(&self, _: &str) -> Result<DraftJobStatus, DomainError> {
         unreachable!()
     }
+}
+
+#[tokio::test]
+async fn preflight_pending_keeps_active_and_retries_same_request() {
+    let Some((admin, pool, schema)) = merge_fixture().await else {
+        return;
+    };
+    let repo = PgRepositories::new(pool.clone());
+    let verifier = Arc::new(Verifier(
+        Mutex::new(None),
+        vec![
+            TrustedJobStatus::Pending {
+                state: "queued".into(),
+            },
+            completed(None, true),
+        ],
+        AtomicUsize::new(0),
+    ));
+    let bridge = ExternalVerifierBridge::new(repo.clone(), verifier.clone());
+    bridge.reconcile_merge(&mut String::new()).await.unwrap();
+    assert_eq!(verifier.2.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        repo.goldbach_task_snapshot("L-test")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "ACTIVE"
+    );
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    bridge.reconcile_merge(&mut String::new()).await.unwrap();
+    assert_eq!(verifier.2.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        repo.goldbach_task_snapshot("L-test")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "PREFLIGHT_PASSED"
+    );
+    pool.close().await;
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn preflight_not_found_enqueues_then_retries_after_backoff() {
+    let Some((admin, pool, schema)) = merge_fixture().await else {
+        return;
+    };
+    let repo = PgRepositories::new(pool.clone());
+    let verifier = Arc::new(Verifier(Mutex::new(None), Vec::new(), AtomicUsize::new(0)));
+    let bridge = ExternalVerifierBridge::new(repo.clone(), verifier.clone());
+    bridge.reconcile_merge(&mut String::new()).await.unwrap();
+    assert_eq!(verifier.2.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        repo.goldbach_task_snapshot("L-test")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "ACTIVE"
+    );
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    bridge.reconcile_merge(&mut String::new()).await.unwrap();
+    assert_eq!(verifier.2.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        repo.goldbach_task_snapshot("L-test")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "PREFLIGHT_PASSED"
+    );
+    pool.close().await;
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
 }
 
 fn completed(failure_class: Option<&str>, trusted: bool) -> TrustedJobStatus {
