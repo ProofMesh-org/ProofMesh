@@ -115,6 +115,10 @@ pub trait ExternalVerifierRuntime: Send + Sync {
 
     async fn verify_replan_glue(
         &self,
-        input: ReplanGlueCheckInput,
-    ) -> Result<ReplanGlueCheckOutcome, DomainError>;
+        _input: ReplanGlueCheckInput,
+    ) -> Result<ReplanGlueCheckOutcome, DomainError> {
+        Err(DomainError::ServiceUnavailable(
+            "replan glue verification is not supported by this verifier".into(),
+        ))
+    }
 }

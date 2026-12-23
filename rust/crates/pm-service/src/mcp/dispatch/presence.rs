@@ -193,7 +193,7 @@ mod tests {
     use crate::presence::{PresenceSnapshot, PresenceTracker};
     use crate::verifier::{
         ExternalVerifierRuntime, McpDecompositionDispatchInput, McpDecompositionOutcome,
-        McpProofDispatchInput, ReplanGlueCheckInput, ReplanGlueCheckOutcome,
+        McpProofDispatchInput,
     };
     use pm_data::{DataError, McpProverRepository, McpReadRepository, NodeWriteRepository};
     use pm_domain::*;
@@ -430,20 +430,6 @@ mod tests {
             _: f64,
         ) -> Result<Option<PublicVerificationJobRecord>, DomainError> {
             Ok(None)
-        }
-        async fn verify_replan_glue(
-            &self,
-            _: ReplanGlueCheckInput,
-        ) -> Result<ReplanGlueCheckOutcome, DomainError> {
-            match *self.mode.lock().unwrap() {
-                DecompMode::Commit => Ok(ReplanGlueCheckOutcome::Verified),
-                DecompMode::Reject => Ok(ReplanGlueCheckOutcome::Rejected(json!({
-                    "ok": false,
-                    "verified": false,
-                    "error": "glue verification failed",
-                }))),
-                DecompMode::FailDomain => Err(DomainError::Conflict("glue check failed".into())),
-            }
         }
     }
 
