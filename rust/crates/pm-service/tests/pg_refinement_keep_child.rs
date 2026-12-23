@@ -13,7 +13,7 @@ use pm_service::auth::AuthContext;
 use pm_service::mcp::{McpConfig, McpOutcome, McpService, McpSession};
 use pm_service::verifier::{
     ExternalVerifierRuntime, McpDecompositionDispatchInput, McpDecompositionOutcome,
-    McpProofDispatchInput,
+    McpProofDispatchInput, ReplanGlueCheckInput, ReplanGlueCheckOutcome,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -173,6 +173,15 @@ impl ExternalVerifierRuntime for CommitRuntime {
     ) -> Result<Option<PublicVerificationJobRecord>, DomainError> {
         self.poll_calls.lock().unwrap().push(job_id.to_string());
         Ok(None)
+    }
+
+    async fn verify_replan_glue(
+        &self,
+        _input: ReplanGlueCheckInput,
+    ) -> Result<ReplanGlueCheckOutcome, DomainError> {
+        Err(DomainError::Internal(
+            "replan glue check is not used in refinement keep tests".into(),
+        ))
     }
 }
 

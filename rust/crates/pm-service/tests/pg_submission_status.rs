@@ -16,7 +16,7 @@ use pm_service::auth::AuthContext;
 use pm_service::mcp::{McpConfig, McpOutcome, McpService, McpSession};
 use pm_service::verifier::{
     ExternalVerifierRuntime, McpDecompositionDispatchInput, McpDecompositionOutcome,
-    McpProofDispatchInput,
+    McpProofDispatchInput, ReplanGlueCheckInput, ReplanGlueCheckOutcome,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -187,6 +187,15 @@ impl ExternalVerifierRuntime for RecordingRuntime {
     ) -> Result<Option<PublicVerificationJobRecord>, DomainError> {
         *self.poll_calls.lock().unwrap() += 1;
         Ok(None)
+    }
+
+    async fn verify_replan_glue(
+        &self,
+        _input: ReplanGlueCheckInput,
+    ) -> Result<ReplanGlueCheckOutcome, DomainError> {
+        Err(DomainError::Internal(
+            "read-only submission status query must never dispatch replan glue".into(),
+        ))
     }
 }
 
