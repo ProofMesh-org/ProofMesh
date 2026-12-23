@@ -485,6 +485,38 @@ async fn replan_proposal_persists_fields_and_rejects_repeated_reviews() {
     assert_eq!(bad_rev["isError"], true, "{bad_rev}");
     assert_ne!(bad_rev["content"][0]["text"], "internal_error", "{bad_rev}");
 
+    // Native approve applies the proposal transactionally.
+    let approve_specs = json!([{
+        "node_id":"kid",
+        "statement":"True",
+        "imports":[],
+        "depends_on":[],
+        "difficulty":"normal",
+        "hypothesis_changes":[],
+        "planner_guidance":""
+    }])
+    .to_string();
+    sqlx::query(
+        "INSERT INTO replan_proposals(proposal_id,task_id,target_node_id,proposer_member,child_specs,glue_proof,rationale,target_version,created_at) VALUES ('p2','r','n','Ada',$1,'by trivial glue','approve test',1,1)",
+    )
+    .bind(&approve_specs)
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    let approved = call_mcp(
+        "review_replan_proposal",
+        json!({"proposal_id":"p2","decision":"approve","review_note":"ok"}),
+    )
+    .await;
+    assert_eq!(approved["isError"], false, "{approved}");
+    let (node_status, node_version): (String, i32) =
+        sqlx::query_as("SELECT status, version FROM nodes WHERE node_id='n'")
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+    assert_eq!(node_status, "DECOMPOSED");
+    assert_eq!(node_version, 2);
+
     sqlx::query(
         "INSERT INTO nodes(task_id,node_id,parent_node_id,status,statement,imports) VALUES
          ('r','child','n','OPEN','True','[]'),

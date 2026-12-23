@@ -565,4 +565,29 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
             .reject_replan_proposal(actor, &input.proposal_id, &reviewer, &combined, now)
             .await
     }
+
+    pub async fn approve_replan_proposal(
+        &self,
+        actor: &PlannerActor,
+        proposal_id: &str,
+        review_note: &str,
+        now: f64,
+    ) -> Result<serde_json::Value, DomainError> {
+        if !matches!(actor.role.as_str(), "planner" | "admin") {
+            return Err(DomainError::Forbidden("planner role required".into()));
+        }
+        if review_note.len() > 1024 {
+            return Err(DomainError::BadRequest(
+                "invalid review_note (maximum 1024 bytes)".into(),
+            ));
+        }
+        let reviewer = actor
+            .member_id
+            .clone()
+            .unwrap_or_else(|| actor.role.clone());
+        let note = clean_planner_text(review_note).trim().to_string();
+        self.repo
+            .approve_replan_proposal(actor, proposal_id, &reviewer, &note, now)
+            .await
+    }
 }

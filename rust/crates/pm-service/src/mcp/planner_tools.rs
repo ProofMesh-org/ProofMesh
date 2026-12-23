@@ -547,11 +547,25 @@ where
                 let proposal_id = required(args, "proposal_id")?.to_string();
                 let decision = required(args, "decision")?;
                 match decision {
-                    "approve" => Err(DomainError::ServiceUnavailable(
-                        "native review_replan_proposal approval requires upstream Lean \
-                         verification and transactional apply"
-                            .into(),
-                    )),
+                    "approve" => {
+                        if optional_string(args, "counterexample")?
+                            .is_some_and(|v| !v.trim().is_empty())
+                        {
+                            return Err(DomainError::BadRequest(
+                                "a counterexample requires rejection".into(),
+                            ));
+                        }
+                        Ok(json!(
+                            crate::planner::PlannerWriteService::new(self.repo.clone())
+                                .approve_replan_proposal(
+                                    &actor(session),
+                                    &proposal_id,
+                                    &optional_string(args, "review_note")?.unwrap_or_default(),
+                                    now,
+                                )
+                                .await?
+                        ))
+                    }
                     "reject" => {
                         let input = RejectReplanProposalInput {
                             proposal_id,

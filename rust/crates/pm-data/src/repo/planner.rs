@@ -99,6 +99,15 @@ pub trait PlannerWriteRepository: Send + Sync {
         review_note: &str,
         now: f64,
     ) -> Result<RejectReplanProposalResult, DomainError>;
+
+    async fn approve_replan_proposal(
+        &self,
+        actor: &PlannerActor,
+        proposal_id: &str,
+        reviewer: &str,
+        review_note: &str,
+        now: f64,
+    ) -> Result<serde_json::Value, DomainError>;
 }
 
 // ---------------------------------------------------------------------------
@@ -733,5 +742,17 @@ impl PlannerWriteRepository for PgRepositories {
         };
         tx.commit().await.map_err(map_sqlx)?;
         Ok(res)
+    }
+
+    async fn approve_replan_proposal(
+        &self,
+        actor: &PlannerActor,
+        proposal_id: &str,
+        reviewer: &str,
+        review_note: &str,
+        now: f64,
+    ) -> Result<serde_json::Value, DomainError> {
+        replanning::approve_replan_proposal(self, actor, proposal_id, reviewer, review_note, now)
+            .await
     }
 }
