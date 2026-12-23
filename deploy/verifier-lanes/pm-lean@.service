@@ -1,0 +1,34 @@
+[Unit]
+Description=ProofMesh isolated Lean worker %i
+After=pm-queue@%i.service
+Wants=pm-queue@%i.service
+
+[Service]
+User=pm-lean-%i
+Group=pm-lean-%i
+WorkingDirectory=/srv/pm-lean/%i
+EnvironmentFile=/etc/proofmesh-lanes/worker/%i.env
+ExecStart=/opt/proofmesh-lanes/%i/pm-worker --service
+ReadWritePaths=/srv/pm-lean/%i/.workspace.lock
+TasksMax=256
+Restart=on-failure
+RestartSec=4s
+LimitCORE=0
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

@@ -89,6 +89,81 @@ def test_production_contract():
     assert set(jobs["integration"]["needs"]) == {"plan", "host", "client"}
 
 
+def test_delivery_release_uses_a_separate_kit_and_explicit_smoke():
+    def job(file, name):
+        config = yaml.load((ROOT / f".github/workflows/{file}.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+        return config["jobs"][name]
+
+    build = job("build-host", "build")
+    uploads = [s["with"] for s in build["steps"] if s.get("uses", "").startswith("actions/upload-artifact@")]
+    assert {u["name"] for u in uploads} == {"${{ inputs.artifact }}", "${{ inputs.artifact }}-verifier-lanes"}
+    host = next(u for u in uploads if u["name"] == "${{ inputs.artifact }}")
+    assert host["path"].endswith("/pm-host-release.tar.gz")
+    package = next(s["run"] for s in build["steps"] if "verifier-lanes/package.sh" in s.get("run", ""))
+    assert 'release-stage/worker/pm-worker' in package and 'independent-verifier/target/' in package
+    assert "pm-verifier-server" in package
+    single = job("deploy-production-host", "deploy")
+    assert single["env"]["EXPECTED_VERIFY_LANES"] == "${{ vars.PRODUCTION_VERIFY_LANES }}"
+    assert "check_verifier_lanes.sh" in single["steps"][-1]["run"]
+    publish = job("production", "publish")
+    assert publish["steps"][-1]["env"]["EXPECTED_VERIFY_LANES"] == "${{ vars.PRODUCTION_VERIFY_LANES }}"
+    commands = (ROOT / "deploy/production/publish.sh").read_text(encoding="utf-8")
+    before, after = commands.split('| remote host "$previous" "$GITHUB_SHA"')
+    assert '--validate-only' in before and 'cmp - "$stage/worker/pm-worker"' in before
+    assert after.index('check_verifier_lanes.sh') < after.index('client_git push')
+    assert '"$kit" "$kit.sha256"' in after
+
+
+@linux
+def test_expected_delivery_workers_do_not_use_free_slots_or_pool_totals(tmp_path, monkeypatch):
+    if not shutil.which("jq"):
+        pytest.skip("jq is required on the deploy runner")
+    script = ROOT / "scripts/check_verifier_lanes.sh"
+    for path in [script, *(ROOT / "deploy/verifier-lanes").glob("*.sh")]:
+        subprocess.run(["bash", "-n", path], check=True)
+    _write_deploy_stub(tmp_path / "curl", '#!/bin/sh\necho called >> "$CALLS"\nprintf "%s" "$RESPONSE"\n')
+    _write_deploy_stub(tmp_path / "sleep", "#!/bin/sh\nexit 0\n")
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    calls = tmp_path / "calls"
+    monkeypatch.setenv("CALLS", str(calls))
+
+    def check(names, value, *flags):
+        monkeypatch.setenv("RESPONSE", json.dumps({
+            "online": {"verifiers": {"online_workers": 10, "total_slots": 20, "capacity": value}}
+        }))
+        return subprocess.run(["bash", script, names, "https://host.invalid", *flags], capture_output=True).returncode
+
+    assert check("", {}) == 0
+    for bad in ["L1", "A", "AXIOMS,", "AXIOMS,AXIOMS", "AXIOMS L2", "BUILD_L2\n"]:
+        assert check(bad, {}) == 2
+    assert check("AXIOMS,BUILD_L2", {}, "--validate-only") == 0
+    assert not calls.exists()
+    busy = {"reported": True, "workers": 1, "free_slots": 0}
+    assert check("BUILD_L1,BUILD_L2", {"BUILD_L1": busy, "BUILD_L2": busy}) == 0
+    assert len(calls.read_text().splitlines()) == 1
+    for invalid in [None, {}, {**busy, "reported": False}, {**busy, "workers": 0}, {**busy, "workers": "1"}]:
+        assert check("L2,AXIOMS", {"L2": busy, "AXIOMS": invalid}) == 1
+
+
+@linux
+def test_verifier_installer_accepts_only_split_role_values(tmp_path):
+    installer = (ROOT / "deploy/verifier-lanes/install-node.sh").read_text(encoding="utf-8")
+    checks = installer[installer.index("validate_env() {"):installer.index('grep -Fxq "PM_VERIFY_STATE=')]
+    queue, worker = tmp_path / "queue", tmp_path / "worker"
+    queue.write_text("PM_VERIFY_BIND=127.0.0.1:8794\nPM_VERIFY_CAPABILITY=lean4:l2\n")
+    good = "PM_VERIFY_URL=http://127.0.0.1:8794\nPM_VERIFY_TOOLKIT_BIN=/opt/bin/check_guards.py\n"
+
+    def status(extra):
+        worker.write_text(good + extra)
+        command = 'set -eu\nqueue=$1\nworker=$2\n' + checks
+        return subprocess.run(["bash", "-c", command, "check", queue, worker], capture_output=True).returncode
+
+    assert status("") == 0
+    for extra in ["PM_VERIFY_RECEIPT_KEY=x", "PM_VERIFY_URL=http://other", "PM_VERIFY_PLANS=/tmp",
+                  "OTHER=x", "PM_VERIFY_TOOLKIT_REPO=bad path", "PM_VERIFY_WORKER_ID=x=y"]:
+        assert status(extra + "\n") != 0
+
+
 def test_version_drift_blocks_release(tmp_path):
     for name, data in {
         "pyproject.toml": '[project]\nversion = "3.1.0"',

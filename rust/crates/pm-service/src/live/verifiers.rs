@@ -5,6 +5,8 @@
 //! `ProofMesh-Verifier` repository. These projections preserve the stable JSON
 //! wire contracts and enrich live pools from external verifier endpoints.
 
+mod capacity;
+
 use super::{redact, schedule, LiveService, LiveSnapshot};
 use pm_data::SystemRepository;
 use pm_domain::{BroadcastOverviewRaw, DomainError};
@@ -91,7 +93,7 @@ const MAX_POOL_RESPONSE_BYTES: usize = 262_144;
 pub struct ExternalVerifierPoolClient {
     http: reqwest::Client,
     summary: Option<(String, Option<String>)>,
-    trusted: Option<(String, String)>,
+    trusted: Vec<(String, String)>,
     cache: Mutex<Option<(Instant, ExternalVerifierPoolSnapshot)>>,
 }
 
@@ -120,8 +122,14 @@ fn normalize_worker_row(raw: &Value, default_trusted: bool) -> Value {
     obj.entry("status".to_string())
         .or_insert_with(|| Value::String(status.clone()));
     obj.insert("trusted".into(), Value::Bool(trusted));
-    obj.entry("participant_shared_drafts".to_string())
-        .or_insert(Value::Bool(!trusted));
+    // The draft server reports readiness and busy state. The legacy bridge
+    // reports shared-draft eligibility explicitly. Trust alone says neither.
+    let shared = raw
+        .get("participant_shared_drafts")
+        .or_else(|| raw.pointer("/capabilities/participant_shared_drafts"))
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| !trusted && raw["ready"].is_boolean() && raw["busy"].is_boolean());
+    obj.insert("participant_shared_drafts".into(), Value::Bool(shared));
     obj.entry("active_jobs".to_string())
         .or_insert(json!(i64::from(busy)));
     obj.entry("max_concurrency".to_string()).or_insert(json!(1));
@@ -147,16 +155,17 @@ fn normalize_worker_row(raw: &Value, default_trusted: bool) -> Value {
         }
     }
     obj.entry("capabilities".to_string())
-        .or_insert_with(|| json!({ "participant_shared_drafts": !trusted }));
+        .or_insert_with(|| json!({ "participant_shared_drafts": shared }));
     Value::Object(obj)
 }
 
 impl ExternalVerifierPoolClient {
     pub(crate) fn new(
         summary: Option<ExternalVerifierPoolConfig>,
-        trusted: Option<(String, String)>,
+        trusted: impl IntoIterator<Item = (String, String)>,
     ) -> Option<Self> {
-        if summary.is_none() && trusted.is_none() {
+        let trusted: Vec<_> = trusted.into_iter().collect();
+        if summary.is_none() && trusted.is_empty() {
             return None;
         }
         let http = reqwest::Client::builder()
@@ -174,15 +183,18 @@ impl ExternalVerifierPoolClient {
             };
             (url, config.token)
         });
-        let trusted = trusted.map(|(url, token)| {
-            let base = url.trim_end_matches('/').to_string();
-            let stats_url = if base.ends_with("/v1/stats") {
-                base
-            } else {
-                format!("{base}/v1/stats")
-            };
-            (stats_url, token)
-        });
+        let trusted = trusted
+            .into_iter()
+            .map(|(url, token)| {
+                let base = url.trim_end_matches('/').to_string();
+                let stats_url = if base.ends_with("/v1/stats") {
+                    base
+                } else {
+                    format!("{base}/v1/stats")
+                };
+                (stats_url, token)
+            })
+            .collect();
         Some(Self {
             http,
             summary,
@@ -191,8 +203,12 @@ impl ExternalVerifierPoolClient {
         })
     }
 
-    async fn fetch_one(&self, url: &str, token: Option<&str>) -> Option<UpstreamPoolReply> {
-        let mut req = self.http.get(url);
+    async fn fetch_one(
+        http: &reqwest::Client,
+        url: &str,
+        token: Option<&str>,
+    ) -> Option<UpstreamPoolReply> {
+        let mut req = http.get(url);
         if let Some(tok) = token {
             req = req.bearer_auth(tok);
         }
@@ -219,24 +235,41 @@ impl ExternalVerifierPoolClient {
                 }
             }
         }
-        let summary_fut = async {
-            let (url, token) = self.summary.as_ref()?;
-            self.fetch_one(url, token.as_deref()).await
-        };
-        let trusted_fut = async {
-            let (url, token) = self.trusted.as_ref()?;
-            self.fetch_one(url, Some(token.as_str())).await
-        };
-        let (summary_res, trusted_res) = tokio::join!(summary_fut, trusted_fut);
-        if summary_res.is_none() && trusted_res.is_none() {
+        // Keep one timeout window for the draft pool and all trusted queues.
+        // Preserve configured priority when duplicate workers are reported.
+        let mut reads = tokio::task::JoinSet::new();
+        for (index, (url, token)) in self.trusted.iter().cloned().enumerate() {
+            let http = self.http.clone();
+            reads.spawn(async move {
+                (
+                    index,
+                    true,
+                    Self::fetch_one(&http, &url, Some(&token)).await,
+                )
+            });
+        }
+        if let Some((url, token)) = self.summary.clone() {
+            let http = self.http.clone();
+            reads.spawn(async move {
+                (
+                    usize::MAX,
+                    false,
+                    Self::fetch_one(&http, &url, token.as_deref()).await,
+                )
+            });
+        }
+        let mut replies = BTreeMap::new();
+        while let Some(reply) = reads.join_next().await {
+            if let Ok((index, trusted, Some(result))) = reply {
+                replies.insert(index, (result, trusted));
+            }
+        }
+        if replies.is_empty() {
             return None;
         }
         let mut snap = ExternalVerifierPoolSnapshot::default();
         let mut seen_ids = BTreeSet::new();
-        for (reply, default_trusted) in [(trusted_res, true), (summary_res, false)] {
-            let Some(r) = reply else {
-                continue;
-            };
+        for (r, default_trusted) in replies.into_values() {
             let queued = r
                 .queued_draft_jobs
                 .max(0)
@@ -276,16 +309,20 @@ impl ExternalVerifierPoolClient {
                 let is_online = normalized.get("status").and_then(Value::as_str) == Some("ONLINE");
                 if is_online {
                     added_online += 1;
-                    added_slots += normalized
-                        .get("max_concurrency")
-                        .and_then(Value::as_i64)
-                        .unwrap_or(1)
-                        .max(1);
-                    added_busy += normalized
-                        .get("active_jobs")
-                        .and_then(Value::as_i64)
-                        .unwrap_or(0)
-                        .max(0);
+                    added_slots = added_slots.saturating_add(
+                        normalized
+                            .get("max_concurrency")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(1)
+                            .max(1),
+                    );
+                    added_busy = added_busy.saturating_add(
+                        normalized
+                            .get("active_jobs")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0)
+                            .max(0),
+                    );
                 }
                 snap.workers.push(normalized);
             }
@@ -359,16 +396,6 @@ const JOB_STATUSES: [&str; 8] = [
     "EXPIRED",
 ];
 
-const CAPACITY_LANES: [&str; 7] = [
-    "L1",
-    "L2",
-    "AXIOMS",
-    "L1_MATHLIB",
-    "BUILD_L1",
-    "BUILD_L2",
-    "CERTIFICATE",
-];
-
 /// Fields exposed per worker inside `GET /api/admin/overview` (`live.workers`).
 /// Hardware fields (`hardware`, `hardware_at`) are intentionally excluded to
 /// match `proofmesh-web`'s `AdminWorker` contract.
@@ -395,17 +422,6 @@ fn zero_jobs() -> BTreeMap<&'static str, i64> {
     JOB_STATUSES.into_iter().map(|status| (status, 0)).collect()
 }
 
-fn zero_capacity() -> Value {
-    let mut capacity = Map::new();
-    for lane in CAPACITY_LANES {
-        capacity.insert(
-            lane.into(),
-            json!({"workers": 0, "free_slots": 0, "queued": 0}),
-        );
-    }
-    Value::Object(capacity)
-}
-
 fn project_jobs(pool: &ExternalVerifierPoolSnapshot) -> BTreeMap<&'static str, i64> {
     let mut jobs = zero_jobs();
     for &status in &JOB_STATUSES {
@@ -427,24 +443,10 @@ pub(super) fn live_verifiers_summary(
     pool: Option<&ExternalVerifierPoolSnapshot>,
 ) -> Value {
     let mut jobs = zero_jobs();
-    let mut capacity = zero_capacity();
     let (online_workers, total_workers, busy_slots, total_slots, queued_count) = match pool {
         Some(p) => {
             jobs = project_jobs(p);
             let queued = jobs["QUEUED"];
-            let free_slots = (p.total_slots - p.busy_slots).max(0);
-            if let Some(cap_map) = capacity.as_object_mut() {
-                for lane in ["L1", "L1_MATHLIB"] {
-                    cap_map.insert(
-                        lane.into(),
-                        json!({
-                            "workers": p.online_workers,
-                            "free_slots": free_slots,
-                            "queued": queued,
-                        }),
-                    );
-                }
-            }
             (
                 p.online_workers,
                 p.total_workers.max(p.online_workers),
@@ -463,7 +465,7 @@ pub(super) fn live_verifiers_summary(
         "verifier_mode": mode,
         "backend": backend,
         "jobs": jobs,
-        "capacity": capacity,
+        "capacity": capacity::project(pool),
         "capacity_alerts": [],
         "attempt_classes": {},
         "module_builds": {},
@@ -487,24 +489,10 @@ pub(super) fn project_verifier_pool<R, S: SystemRepository>(
 ) -> Result<LiveSnapshot, DomainError> {
     let runtime = svc.runtime()?;
     let mut jobs = zero_jobs();
-    let mut capacity = zero_capacity();
     let (workers, queued_count) = match pool {
         Some(p) => {
             jobs = project_jobs(p);
             let queued = jobs["QUEUED"];
-            let free_slots = (p.total_slots - p.busy_slots).max(0);
-            if let Some(cap_map) = capacity.as_object_mut() {
-                for lane in ["L1", "L1_MATHLIB"] {
-                    cap_map.insert(
-                        lane.into(),
-                        json!({
-                            "workers": p.online_workers,
-                            "free_slots": free_slots,
-                            "queued": queued,
-                        }),
-                    );
-                }
-            }
             (p.workers.clone(), queued)
         }
         None => (Vec::new(), 0),
@@ -514,7 +502,7 @@ pub(super) fn project_verifier_pool<R, S: SystemRepository>(
         "backend": runtime.backend,
         "jobs": jobs,
         "workers": workers,
-        "capacity": capacity,
+        "capacity": capacity::project(pool),
         "capacity_alerts": [],
         "attempt_classes": {},
         "module_builds": {},
@@ -793,6 +781,25 @@ mod tests {
 
         // Graceful 404 degradation when trusted server lacks /v1/stats
         let old_trusted = spawn_mock("404 Not Found", r#"{"error":"not_found"}"#).await;
+        let mixed_client = ExternalVerifierPoolClient::new(
+            Some(ExternalVerifierPoolConfig {
+                url: draft_url.clone(),
+                token: Some("draft-submit-secret-0123456789abcdef".into()),
+            }),
+            [
+                (old_trusted.clone(), "trusted-submit-secret-0123456789abcdef".into()),
+                (spawn_mock("200 OK", r#"{"online_workers":1,"total_workers":1,"total_slots":1,"workers":[{"worker_id":"axioms","effective_kinds":["AXIOMS"]}]}"#).await, "a".repeat(32)),
+                (spawn_mock("200 OK", r#"{"online_workers":1,"total_workers":1,"total_slots":1,"workers":[{"worker_id":"l2","effective_kinds":["L2"]}]}"#).await, "b".repeat(32)),
+            ],
+        )
+        .unwrap();
+        let mixed = mixed_client.fetch().await.unwrap();
+        assert_eq!(mixed.online_workers, 3);
+        assert_eq!(mixed.workers.len(), 3);
+        assert_eq!(mixed.workers[0]["effective_kinds"], json!(["AXIOMS"]));
+        assert_eq!(mixed.workers[1]["effective_kinds"], json!(["L2"]));
+        assert_eq!(mixed.workers[2]["participant_shared_drafts"], true);
+
         let partial_client = ExternalVerifierPoolClient::new(
             Some(ExternalVerifierPoolConfig {
                 url: draft_url,
@@ -830,5 +837,34 @@ mod tests {
         assert_eq!(summary["jobs"]["QUEUED"], 1);
         assert_eq!(summary["jobs"]["DONE"], 9);
         assert_eq!(summary["jobs"]["FAILED"], 1);
+        assert_eq!(capacity::project(Some(&partial))["L1"]["workers"], 1);
+
+        // A legacy bridge can include a row already returned by /v1/stats.
+        // Preserve the trusted row and do not count its slots a second time.
+        let bridge = spawn_mock(
+            "200 OK",
+            r#"{"online_workers":2,"workers":[{"worker_id":"shared","participant_shared_drafts":true},{"worker_id":"draft","participant_shared_drafts":true,"max_concurrency":4,"active_jobs":1}]}"#,
+        ).await;
+        let trusted = spawn_mock(
+            "200 OK",
+            r#"{"online_workers":1,"workers":[{"worker_id":"shared","capability":"lean4:l2","status":"ONLINE"}]}"#,
+        ).await;
+        let mixed = ExternalVerifierPoolClient::new(
+            Some(ExternalVerifierPoolConfig {
+                url: bridge,
+                token: None,
+            }),
+            Some((trusted, "trusted-submit-secret-0123456789abcdef".into())),
+        )
+        .unwrap()
+        .fetch()
+        .await
+        .unwrap();
+        let lanes = capacity::project(Some(&mixed));
+        assert_eq!(mixed.online_workers, 2);
+        assert_eq!(mixed.total_slots, 5);
+        assert_eq!(lanes["L1"]["workers"], 1);
+        assert_eq!(lanes["L1"]["free_slots"], 3);
+        assert_eq!(lanes["L2"]["free_slots"], 1);
     }
 }

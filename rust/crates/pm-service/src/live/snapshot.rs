@@ -26,7 +26,7 @@ const SNAPSHOT_LAST_ACTION_BYTES: usize = 64;
 /// the MCP boundary. Redact before clipping so a credential that crosses the
 /// byte boundary is replaced as a whole instead of leaving a prefix fragment
 /// that the later full-payload redaction can no longer match.
-fn clip_snapshot_text(raw: &str, max_bytes: usize, secrets: &[String]) -> String {
+pub(super) fn clip_snapshot_text(raw: &str, max_bytes: usize, secrets: &[String]) -> String {
     let scrubbed = super::scrub(raw, secrets);
     let mut out = String::new();
     for ch in scrubbed.chars() {
@@ -53,6 +53,7 @@ pub(super) fn project<R, S: SystemRepository>(
     window: Window,
     verifier_pool: Option<&verifiers::ExternalVerifierPoolSnapshot>,
 ) -> Result<Value, DomainError> {
+    let (provers_value, prover_keys) = super::presence::provers_summary(svc, &raw, &window);
     let Window {
         now,
         started,
@@ -60,55 +61,40 @@ pub(super) fn project<R, S: SystemRepository>(
         public,
         tasks_summary,
         leaderboards,
-        viewer_member,
-        admin,
+        ..
     } = window;
     let runtime = svc.runtime()?;
     let mut planners = vec![];
     let mut planner_ids = BTreeSet::new();
-    let mut provers = BTreeMap::new();
     for p in &raw.presence {
         if p.roles.iter().any(|r| r == "planner") {
             planner_ids.insert(p.member_key.clone());
             planners.push(json!({"member":p.member_key,"roles":p.roles,"last_seen_at":p.last_seen_at,"last_action":clip_snapshot_text(&p.last_action, SNAPSHOT_LAST_ACTION_BYTES, svc.secrets.as_ref())}));
         }
-        if p.roles.iter().any(|r| r == "prover") {
-            provers.insert(p.member_key.clone(),json!({"member":p.member_key,"last_seen_at":p.last_seen_at,"last_action":clip_snapshot_text(&p.last_action, SNAPSHOT_LAST_ACTION_BYTES, svc.secrets.as_ref()),"harness":clip_snapshot_text(&p.harness, super::tiers::MAX_HARNESS_BYTES, svc.secrets.as_ref()),"model_id":clip_snapshot_text(&p.model_id, super::tiers::MAX_MODEL_ID_BYTES, svc.secrets.as_ref()),"leased_nodes":0}));
-        }
-    }
-    for lease in &raw.active_leases {
-        if let Some(owner) = lease.claimed_by.as_deref().or(lease.member_key.as_deref()) {
-            let member = owner.split(':').next().unwrap_or(owner).trim();
-            let p=provers.entry(member.into()).or_insert_with(||json!({"member":member,"last_seen_at":lease.last_seen_at,"last_action":clip_snapshot_text(&lease.last_action, SNAPSHOT_LAST_ACTION_BYTES, svc.secrets.as_ref()),"model_id":clip_snapshot_text(&lease.model_id, super::tiers::MAX_MODEL_ID_BYTES, svc.secrets.as_ref()),"harness":clip_snapshot_text(lease.harness.as_deref().unwrap_or("unknown"), super::tiers::MAX_HARNESS_BYTES, svc.secrets.as_ref()),"leased_nodes":0}));
-            p["leased_nodes"] = json!(p["leased_nodes"].as_i64().unwrap_or(0) + 1);
-        }
-    }
-    for (member, p) in &mut provers {
-        // Public snapshots are shared. A member exception is visible only
-        // to its owner and administrators on the private dashboard.
-        let personal = !public && (admin || viewer_member.as_ref() == Some(member));
-        p["model_tier"] = json!(svc.tiers.tier_for(
-            p["model_id"].as_str().unwrap_or("unknown"),
-            personal.then_some(member.as_str()),
-        ));
     }
     let researchers: BTreeSet<_> = raw.researchers.iter().cloned().collect();
     let planner_count = planner_ids.difference(&researchers).count();
-    let prover_count = provers
-        .keys()
+    let prover_count = prover_keys
+        .iter()
         .filter(|m| !planner_ids.contains(*m) && !researchers.contains(*m))
         .count();
     let online_members = planner_ids
         .iter()
-        .chain(provers.keys())
+        .chain(prover_keys.iter())
         .chain(researchers.iter())
         .cloned()
         .collect();
+    use super::contribution::Boards;
+    let boards = match (leaderboards, public) {
+        (false, _) => Boards::Omit,
+        (true, true) => Boards::Public,
+        (true, false) => Boards::Full,
+    };
     let report = super::contribution::aggregate(
         &raw.contributions,
         &online_members,
         &svc.tiers.tier_overrides,
-        leaderboards,
+        boards,
     )?;
     let verifiers = super::verifiers::live_verifiers_summary(
         &runtime.verifier_mode,
@@ -202,10 +188,7 @@ pub(super) fn project<R, S: SystemRepository>(
         "window_seconds":seconds,"total_nodes":planner_count+prover_count+researchers.len()+verifier_count,
         "role_counts":{"planner":planner_count,"prover":prover_count,"verifier":verifier_count,"researcher":researchers.len()},
         "planners":{"count":planners.len(),"members":planners},
-        "provers":{
-            "count":provers.len(),"members":provers.into_values().collect::<Vec<_>>(),
-            "active_leased_nodes":raw.active_leases.len(),
-        },
+        "provers": provers_value,
         "verifiers":verifiers,
     });
     let mut payload = json!({

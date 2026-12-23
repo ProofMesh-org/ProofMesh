@@ -31,6 +31,14 @@ pub fn settlement_weights(
         .collect())
 }
 
+/// Only full readers need member identities, presence, and individual scores.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Boards {
+    Omit,
+    Public,
+    Full,
+}
+
 pub(super) struct Report {
     pub outcomes: Value,
     pub leaderboards: Value,
@@ -165,7 +173,7 @@ pub(super) fn aggregate(
     input: &ContributionInputs,
     online: &BTreeSet<String>,
     tiers: &[(String, String)],
-    include_leaderboards: bool,
+    boards: Boards,
 ) -> Result<Report, DomainError> {
     let mut groups = Groups::default();
     let nodes = input
@@ -173,7 +181,7 @@ pub(super) fn aggregate(
         .iter()
         .map(|n| (n.node_id.as_str(), n))
         .collect();
-    let impact = if include_leaderboards {
+    let impact = if boards == Boards::Full {
         proof_impact(&input.nodes, &nodes)?
     } else {
         BTreeMap::new()
@@ -272,7 +280,7 @@ pub(super) fn aggregate(
         lines += person.lines;
         assists += person.handoffs.len();
         triggers += person.triggers.len();
-        if !include_leaderboards {
+        if boards != Boards::Full {
             continue;
         }
         let seconds = round(counts.active_seconds, 1);
@@ -295,7 +303,7 @@ pub(super) fn aggregate(
             "self_reported_output":output_tokens,"self_reported_exploration":research_tokens});
     let outcomes = json!({"verified_leaves":leaves,"accepted_decompositions":decomps,"verified_lines":lines,
             "assisted_handoffs":assists,"useful_replan_triggers":triggers});
-    if !include_leaderboards {
+    if boards == Boards::Omit {
         return Ok(Report {
             tokens,
             outcomes,
@@ -377,10 +385,31 @@ mod tests {
             inputs,
             &BTreeSet::from(["A".to_owned()]),
             &[("model".into(), "S".into())],
-            true,
+            Boards::Full,
         )
         .unwrap()
     }
+    #[test]
+    fn public_aggregates_keep_totals_without_a_named_leaderboard() {
+        let raw = ContributionInputs {
+            nodes: vec![node("n", None, "PrivateHandle", "VERIFIED", "example")],
+            ..Default::default()
+        };
+        let online = BTreeSet::from(["PrivateHandle".to_owned()]);
+        let view = |boards| aggregate(&raw, &online, &[], boards).unwrap();
+        let full = view(Boards::Full);
+        let public = view(Boards::Public);
+        assert_eq!(full.leaderboards["members"][0]["member"], "PrivateHandle");
+        assert_eq!(public.leaderboards["members"], json!([]));
+        assert!(!public.leaderboards.to_string().contains("PrivateHandle"));
+        for key in ["models", "harnesses", "scoring_formula"] {
+            assert_eq!(public.leaderboards[key], full.leaderboards[key]);
+        }
+        assert_eq!(public.tokens, full.tokens);
+        assert_eq!(public.outcomes, full.outcomes);
+        assert!(view(Boards::Omit).leaderboards.is_null());
+    }
+
     #[test]
     fn ancestor_shares_ignore_repeated_templates_and_pruned_branches() {
         let mut raw = ContributionInputs {

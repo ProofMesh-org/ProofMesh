@@ -15,6 +15,7 @@ regex = "1"
 toml = { version = "0.8", default-features = false, features = ["parse"] }
 tempfile = "3"
 pm-domain.workspace = true
+pm-service.workspace = true
 serde.workspace = true
 wait-timeout = "0.2"
 getrandom.workspace = true

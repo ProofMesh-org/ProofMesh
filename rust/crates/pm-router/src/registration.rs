@@ -1,4 +1,22 @@
 use super::*;
+use axum::http::{Method, Uri};
+
+/// Keep 404 for clients that use it to stop legacy setup. Match only retired
+/// method/path pairs. Do not inspect credentials, query parameters or bodies.
+async fn missing_route(method: Method, uri: Uri) -> ApiError {
+    let message = match (method, uri.path()) {
+        (Method::GET | Method::POST, "/api/github/join")
+        | (Method::POST, "/api/invites/redeem") => {
+            "Invite enrollment has retired. Sign in with GitHub at /account or use the v4 installer. Contact an administrator for role access."
+        }
+        (Method::POST, "/api/verifiers/heartbeat")
+        | (Method::GET | Method::POST, "/api/verifiers/admission") => {
+            "The built-in verifier has retired. Use the v4 installer for volunteer drafts or configure the independent ProofMesh-Verifier service for trusted workers."
+        }
+        _ => return ApiError::not_found("route_not_taken_over"),
+    };
+    ApiError::not_found("route_retired").with_message(message)
+}
 
 /// Builds the router for the configured route set.
 pub fn build_router(state: AppState) -> Router {
@@ -277,7 +295,7 @@ pub fn build_router(state: AppState) -> Router {
     }
 
     let middleware_state = state.clone();
-    app.fallback(|| async { route_not_taken_over() })
+    app.fallback(missing_route)
         .layer(from_fn_with_state(
             middleware_state,
             middleware::request_context,

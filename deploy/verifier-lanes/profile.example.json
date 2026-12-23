@@ -1,0 +1,57 @@
+{
+  "project_id": "alpha",
+  "environment": "lean436-r1",
+  "lean_bin": "/opt/lean/bin/lean",
+  "lake_bin": "/opt/lean/bin/lake",
+  "toolchain": "leanprover/lean4:v4.36.0",
+  "lanes": [
+    {
+      "name": "AXIOMS",
+      "port": 8794,
+      "revision": "REPLACE_WITH_ADMITTED_40_HEX_COMMIT",
+      "manifest_sha256": "REPLACE_WITH_ADMITTED_64_HEX_LAKE_MANIFEST_SHA256",
+      "timeout_secs": 300,
+      "memory_mb": 1536
+    },
+    {
+      "name": "L2",
+      "port": 8795,
+      "revision": "REPLACE_WITH_ADMITTED_40_HEX_COMMIT",
+      "manifest_sha256": "REPLACE_WITH_ADMITTED_64_HEX_LAKE_MANIFEST_SHA256",
+      "timeout_secs": 300,
+      "memory_mb": 1536,
+      "toolkit_bin": "/opt/toolkit/scripts/check_guards.py",
+      "toolkit_repo": "/srv/goldbach-proofs"
+    },
+    {
+      "name": "BUILD_L1",
+      "port": 8796,
+      "revision": "REPLACE_WITH_ADMITTED_40_HEX_COMMIT",
+      "manifest_sha256": "REPLACE_WITH_ADMITTED_64_HEX_LAKE_MANIFEST_SHA256",
+      "timeout_secs": 300,
+      "memory_mb": 1536,
+      "modules": [
+        "Example"
+      ]
+    },
+    {
+      "name": "BUILD_L2",
+      "port": 8797,
+      "revision": "REPLACE_WITH_ADMITTED_40_HEX_COMMIT",
+      "manifest_sha256": "REPLACE_WITH_ADMITTED_64_HEX_LAKE_MANIFEST_SHA256",
+      "timeout_secs": 300,
+      "memory_mb": 1536,
+      "modules": [
+        "Example"
+      ]
+    },
+    {
+      "name": "CERTIFICATE",
+      "port": 8798,
+      "revision": "REPLACE_WITH_ADMITTED_40_HEX_COMMIT",
+      "manifest_sha256": "REPLACE_WITH_ADMITTED_64_HEX_LAKE_MANIFEST_SHA256",
+      "timeout_secs": 600,
+      "memory_mb": 5888
+    }
+  ]
+}

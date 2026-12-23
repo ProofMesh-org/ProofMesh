@@ -41,7 +41,7 @@ jobs:
       PROOFMESH_DATABASE_URL: postgresql://proofmesh:proofmesh@127.0.0.1:5432/proofmesh
       PROOFMESH_REQUIRE_PG_TEST: '1'
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: ${{ matrix.python }}
@@ -71,7 +71,7 @@ jobs:
       PROOFMESH_DATABASE_URL: postgresql://postgres:root@127.0.0.1:5432/postgres
       PROOFMESH_REQUIRE_PG_TEST: '1'
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
@@ -125,7 +125,7 @@ jobs:
       PROOFMESH_DATABASE_URL: postgresql://proofmesh:proofmesh@127.0.0.1:5432/proofmesh
     steps:
       # Skeleton writes run on the pinned Python compatibility Host.
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: d5cd8cf6d7ba554a85d2e77cdfd0425d8bea4862
           persist-credentials: false

@@ -244,6 +244,7 @@ def start_pm_host(
     routes: str,
     secret: str,
     schema: str | None = None,
+    verifier_env: dict[str, str] | None = None,
 ) -> tuple[subprocess.Popen[str], str]:
     port = free_port()
     env = {
@@ -264,25 +265,33 @@ def start_pm_host(
         ),
         "RUST_LOG": "warn",
     }
+    if verifier_env:
+        if any(not k.startswith("PM_VERIFY_") for k in verifier_env):
+            raise ValueError("only verifier settings can be extended")
+        env.update(verifier_env, PROOFMESH_RUST_BACKGROUND_TASKS="1", PROOFMESH_RUST_BACKEND="lean")
     if schema:
         env["PROOFMESH_RUST_PG_SCHEMA"] = schema
-    proc = subprocess.Popen(
-        [str(host_bin)],
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    deadline = time.monotonic() + 20.0
-    while time.monotonic() < deadline:
-        if proc.poll() is not None:
-            out, err = proc.communicate(timeout=5)
-            raise RuntimeError(f"pm-host exited early ({proc.returncode}): {out}\n{err}")
-        try:
-            with socket.create_connection(("127.0.0.1", port), timeout=0.5):
-                return proc, f"http://127.0.0.1:{port}/api/v4/projects"
-        except OSError:
-            time.sleep(0.05)
+    # No pipe reader runs during the outage drills. An unread pipe can
+    # block the reconciler itself before the independent queue comes back.
+    with tempfile.TemporaryFile() as log:
+        proc = subprocess.Popen(
+            [str(host_bin)],
+            env=env,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        deadline = time.monotonic() + 20.0
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                log.seek(0)
+                diagnostic = log.read(4096).decode("utf-8", errors="replace")
+                raise RuntimeError(f"pm-host exited early ({proc.returncode}): {diagnostic}")
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+                    return proc, f"http://127.0.0.1:{port}/api/v4/projects"
+            except OSError:
+                time.sleep(0.05)
     proc.kill()
     proc.wait()
     raise RuntimeError("pm-host did not bind within 20s")

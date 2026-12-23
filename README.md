@@ -24,11 +24,11 @@ ProofMesh 是为 [goldbach-proofs](https://github.com/CGandGameEngineLearner/gol
 | :--- | :--- |
 | [本地一键跑通](docs/LOCAL_QUICKSTART.md) | 原生 `pm-tools` 子命令 `local-up`：一条命令在临时 PostgreSQL 16 schema 上完成迁移、启动启用 `projects` 路由的 `pm-host`、绑定合成研究台清单，并走完项目/工作认领→提交→复核→引用→清理 |
 | [五分钟角色指南](docs/ROLE_GUIDES.md) | 单人模式、Prover、Planner、独立 Verifier 与 Host 的开箱提示词和速查表 |
-| [成员接入指南](docs/MEMBER_ONBOARDING.md) | 团队邀请、独立客户端与设备接入 |
+| [成员接入与 v4 升级](docs/MEMBER_ONBOARDING.md) | Windows / Codex 接入、凭据迁移、MCP 压缩和 401 排查 |
 | [协作工作流与分层派发](docs/WORKFLOW_AND_DISPATCH.md) | 闭合引理交接、多 Planner 调度、FrontierMath v2 / MathArena / AA HLE-Diamond 模型分档（[证据表](docs/MODEL_TIERS.md)）、自适应重规划、公告板与贡献榜 |
 | [红队审计](docs/RED_TEAM.md) | 确定性只读审查：冻结陈述一致性、拆题形状、依赖环、胶水覆盖与证明卫生 |
 | [Planner 的元认知层](docs/METACOGNITION.md) | 可选、默认关闭（`PROOFMESH_RUST_METACOGNITION=1`）：Host 侧确定性监控器 + 预测—监测—调节—复盘四环、子代理复盘模板、证据阈值与度量 |
-| [集群运维与安全部署](docs/OPERATIONS_AND_DEPLOYMENT.md) | `/admin` 管理员配置与监控、`/live` 实时大屏、两档自由组合邀请码与可信算力管理、L1 Docker/bwrap 沙箱、分布式验证池、热升级、Goldbach 题库同步与自动提交 |
+| [集群运维与安全部署](docs/OPERATIONS_AND_DEPLOYMENT.md) | `/admin` 管理员配置与监控、`/live` 实时大屏、成员角色与可信算力管理、L1 Docker/bwrap 沙箱、分布式验证池、热升级、Goldbach 题库同步与自动提交 |
 | [系统架构真相源](docs/SYSTEM_ARCHITECTURE.md) | 四仓职责边界、Rust/Python 冷热分界与 Phase 1–4、单一 PostgreSQL 16 Schema、物理分层与 CI 门禁 |
 | [在线统计口径 RFC](docs/ONLINE_METRICS_RFC.md) | 成员、Prover 实例、Verifier Worker 与节点租约的计数规则和待确认的验收场景 |
 | [黑板与验证契约](docs/ARCHITECTURE.md) | MCP 工具契约、状态机、合并器、失败缓存与验证池协议 |
@@ -56,7 +56,7 @@ independent-verifier/target/release/pm-worker --version
 
 请在仓库根目录运行。启动 Host 后，在另一个终端执行第 3 步。Linux 上 `pm-worker --bundle-info` 输出 schema 2 启动清单（`worker-bundle.json`）；发布用的静态 musl `pm-worker`、`pm-worker.sha256` 与 `worker-bundle.json` 由 [build-host.yml](.github/workflows/build-host.yml) 生成；Worker 以 `pm-worker --service` 连接独立验证服务，配置见 [Verifier Compose](deploy/verifier/compose.yml)。原 Python Worker zipapp 及其打包器已随 #1014 退役。
 
-本地健康检查为 `GET http://127.0.0.1:8787/api/health`（`cargo run -p pm-host` 的默认监听；部署模板 `deploy/pm-host.env.example` 用 8788）。裸跑默认只启用 Phase 1 六组（`health,runtime,live,tiers,notices,tasks`），`/mcp` 与 `metrics`、`verifiers`、`planner` 组需要显式设置 `PROOFMESH_RUST_ROUTES`；`pm-host` 没有匿名模式，启动前需提供 `PROOFMESH_RUST_HOST_TOKEN`（或 `PROOFMESH_TOKENS` / `PROOFMESH_TOKENS_FILE`）。建题、邀请兑换等仍依赖 fallback 上游。运行 `pytest -q` 与 `cargo test --manifest-path rust/Cargo.toml --workspace` 可校验核心契约与 PostgreSQL 16 迁移。
+本地健康检查为 `GET http://127.0.0.1:8787/api/health`（`cargo run -p pm-host` 的默认监听；部署模板 `deploy/pm-host.env.example` 用 8788）。裸跑默认只启用 Phase 1 六组（`health,runtime,live,tiers,notices,tasks`），`/mcp` 与 `metrics`、`verifiers`、`planner` 组需要显式设置 `PROOFMESH_RUST_ROUTES`；`pm-host` 没有匿名模式，启动前需提供 `PROOFMESH_RUST_HOST_TOKEN`（或 `PROOFMESH_TOKENS` / `PROOFMESH_TOKENS_FILE`）。成员接入与授权见[接入指南](docs/MEMBER_ONBOARDING.md)。运行 `pytest -q` 与 `cargo test --manifest-path rust/Cargo.toml --workspace` 可校验核心契约与 PostgreSQL 16 迁移。
 
 同域部署时，将 `PROOFMESH_WEB_UPSTREAM` 指向独立 Web 服务。GitHub 登录与客户端安装制品尚未迁到 `pm-host`：需要这些能力时按 [pm-host.env.example](deploy/pm-host.env.example) 的说明配置回环 fallback 上游，否则相应路径返回 `route_not_taken_over`。参见 [Caddy 配置](deploy/Caddyfile.example) 与 [Host 接口契约](docs/INTERFACE_CONTRACT.md)。
 

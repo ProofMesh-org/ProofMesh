@@ -15,7 +15,8 @@
 任务列表和任务详情的 GET 支持 `ETag`。缓存按请求 URL 和身份隔离，每次携带
 `If-None-Match` 重新鉴权。命中时返回 304 和空正文，客户端沿用对应缓存。
 [查询限流](OPERATIONS_AND_DEPLOYMENT.md#查询流量与限流)也适用于部分 MCP 只读工具。
-收到 HTTP 429 后，丢弃过期轮询，至少等到 `Retry-After` 指定的时间再查最新状态。
+查询限流返回 HTTP 429 时，丢弃过期轮询，至少等到 `Retry-After` 指定的时间再查最新状态。
+若正式站网关返回 `429 compression required`，请先检查 `Accept-Encoding: gzip` 与响应解压能力，见[成员接入与升级](MEMBER_ONBOARDING.md)。
 禁止据此自动重放认领、提交或续租。
 
 ## 2. REST 接口登记
@@ -77,10 +78,12 @@ Rust `pm-host` 原生处理 GitHub 网页登录与账号路由。启用需 Postg
 - 管理员通过 `admin-control` 组的 `POST /api/admin/github` 管理成员：`{}` 返回 `{"members":[...],"requests":[],"audit":[],"legacy":[],"deadline":null}`；`{"action":"roles","github_id":<id>,"roles":["maintainer"]}` 调整角色；`{"action":"remove","github_id":<id>}` 移除成员资格（置 `roles=[]`，同步删除其会话、吊销名下 PAT 并释放全部在途实例与节点租约）。
 
 > **已退役路由与表（Cutover-1E / 迁移 0025 `simplify-identity-tables`）**：
-> 已拆除邀请码、设备流与旧令牌迁移子面：`/api/github/join`、`/api/invites/redeem`、`/api/admin/invites*`、`/api/admin/github/promote-verifier`、`/auth/github/device/*` 全部不再挂载（返回 `404 route_not_taken_over`）；数据库通过只追加迁移 `0025` 删除 `invite_codes`、`github_requests`、`github_policy`、`github_legacy_usage`、`github_devices`、`github_audit` 共 6 张表以及 `member_tokens.invite_id`、`github_members.legacy_blocked` 两列，仅保留 4 张核心身份表（`github_members`、`github_flows`、`github_sessions`、`member_tokens`）。
+> 已退役的 GET / POST `/api/github/join`、POST `/api/invites/redeem` 仅返回 `404 route_retired` 和固定的 `message`，提示改用 GitHub 登录或 v4 安装器。保留 404 供旧安装器识别并停止尝试。管理员邀请、旧提权及 `/auth/github/device/activate` 等未挂载路由仍返回 `404 route_not_taken_over`。启用 GitHub 登录后，v4 设备授权由 `/auth/github/device/start` 和 `/auth/github/device/poll` 完成。
+>
+> 数据库通过只追加迁移 `0025` 删除 `invite_codes`、`github_requests`、`github_policy`、`github_legacy_usage`、`github_devices`、`github_audit` 共 6 张表以及 `member_tokens.invite_id`、`github_members.legacy_blocked` 两列，仅保留 4 张核心身份表（`github_members`、`github_flows`、`github_sessions`、`member_tokens`）。
 
 ### 2.5 实例 / Worker HTTP
-- Worker/Verifier（已停服迁至独立 `ProofMesh-Verifier` 仓库，见迁移 0026）：原内置写接口（`POST /api/verifiers/heartbeat`、`GET /api/verifiers/admission`、`jobs/claim`、`builds/claim`、`certificates/claim` 及各 `heartbeat`/`complete` 路由）已不再挂载，统一返回 `404 {"error":"route_not_taken_over"}`。只读 `GET /api/verifiers` 仍挂载于 `ClusterLive` 组，返回空内置池投影与弱 ETag。
+- 内置 Worker 已迁往独立的 `ProofMesh-Verifier`（迁移 0026）。POST `/api/verifiers/heartbeat` 及 GET / POST `/api/verifiers/admission` 仅返回 `404 route_retired` 和迁移说明，其他未挂载的旧领取及回执路径仍返回 `404 route_not_taken_over`。只读 `GET /api/verifiers` 属于 `ClusterLive` 组，提供验证池快照与弱 ETag。
 - 验证作业：`POST /api/verification-jobs`（已停服返回 `503`）；`GET /api/verification-jobs/<job_id>`（无内置记录返回 `404`）。
 - 模块：`GET /api/modules/<id>`。
 - 凭据边界：instance credential 仅限其 Prover session；named Prover member token 必需；
@@ -115,7 +118,7 @@ JSON-RPC `-32003`，绝不放宽权限）。
   - `manage_lease`：`action` 为 `renew` / `status` / `list`（对应 `renew_lease` / `get_lease_status` / `list_active_leases`）。
   - `submit_proof`：`mode` 为 `final`（默认，兼容旧调用）或 `draft`（原 `verify_draft`；`draft` 禁止传 token 计数）。
   - `get_verification_job`：按 `job_id` 轮询异步验证作业状态与结果，或按 `submission_id` + 六元组键纯只读回查提交状态（见 §3.2.2）。
-  - `decompose_node`：`mode` 为 `skeleton` / `refinement`（对应 `submit_skeleton` / `submit_refinement`，仍受 `native_decomposition` 门控）。
+  - `decompose_node`：`mode` 为 `skeleton` / `refinement`（对应 `submit_skeleton` / `submit_refinement`，仍受 `native_decomposition` 门控）。`refinement`（含旧别名 `submit_refinement`）可选传 `keep_child_id`，必须是本次 `child_specs` 新建子节点之一的 `node_id`，不得指向 `shared_child_ids` 或其他节点；成功时在同一事务内按拆分保留租约的资格、并发上限与租约治理，由原提交者为该新子节点取得租约，回包沿用 `kept_claim`（含新 `node_id` 与当前 `lease_epoch`），其他共享节点和他人租约不变。保留失败沿用默认 `rollback`，明确返回错误并回滚整个拆分；`keep_hole` 与 `keep_fallback` 仅属于 `skeleton`，`refinement` 明确拒绝 `keep_hole` 和非 `rollback` 的 `keep_fallback`（`"rollback"` 为默认值，可省略）；`skeleton` 传入 `keep_child_id` 也会被拒绝。`keep_child_id` 参与规范请求摘要。
   - `save_checkpoint`：保存纯文本或结构化断点并可选释放租约。
   - `report_failure`：上报结构化负缓存失败证据并默认释放租约。
   - `search_knowledge`：`scope` 仅保留 `lemmas`（对应 `search_verified_lemmas`）；原 `signatures` / `imports` / `toolkit` 已退役，请改用 `GET /api/v4/projects/{project}/knowledge`。
@@ -226,7 +229,7 @@ RBAC（调用纯旧别名时记录 `tracing::debug!` 提示，但不改变 JSON-
 
 为便于断线恢复，首次提交就应同时传入 `lease_epoch` 与 `submission_id`，并保存完整请求。`decompose_node(mode="skeleton")`（`submit_skeleton`）必须提供这两个字段。若 20 秒后作业仍在排队或执行，Host 返回 `glue verification pending` 和内部作业编号。客户端应等待片刻，用原身份、原租约轮次、原提交 ID 和相同参数再次调用原工具。这个调用可能完成拆解。内部编号仅供诊断，不能传给公开证明作业查询接口。
 
-同一提交复用已有执行及尝试次数，只有从未被领取就已过期的作业可以重新入队。成功回执可在租约释放后重放，并返回原子节点标识。同一提交 ID 搭配不同内容会返回冲突。若租约已失效且没有成功回执，请先查阅 `manage_lease(action="status")`（或旧别名 `get_lease_status`）。
+同一提交复用已有执行及尝试次数，只有从未被领取就已过期的作业可以重新入队。成功回执可在租约释放后重放，并返回原子节点标识。同一提交 ID 搭配不同内容（包括不同的 `keep_child_id`）会返回冲突。若租约已失效且没有成功回执，请先查阅 `manage_lease(action="status")`（或旧别名 `get_lease_status`）。
 
 实际可见工具由 `tools/list` 返回，受角色约束（Prover/Researcher/Instance 为 13 个，Planner/Admin 为 15 个）。`tools/list` 为每个工具返回非空的 `description` 和对象类型的 `inputSchema`，且 15 个正交工具均有明确参数声明。必填键必须在同层 `properties` 中声明，所有数组（包括嵌套数组）都要用 `items` 指明元素类型。
 
@@ -239,6 +242,12 @@ RBAC（调用纯旧别名时记录 `tracing::debug!` 提示，但不改变 JSON-
   并要求 task 为 ACTIVE 且 `dispatch_enabled=1`、非 `goldbach:catalogue-paused`。
   因此同一节点可在详情显示 OPEN 而摘要 OPEN 计数不计——此为刻意语义，非缺陷。
 - `paused_count` 为暂停派发节点数；分页游标 `change_cursor` / `since_change` / `has_more` / `next_offset`。
+
+### Verifier 分档容量
+
+`GET /api/cluster/live` 的 `online.verifiers.capacity` 和 `GET /api/verifiers` 的 `capacity` 共用一套统计。按 `worker_id` 合并节点，再按明确支持的档位计数。`reported: true` 表示至少一个节点报告该能力，`workers` 只计在线、就绪且无待完成探测的节点，`free_slots` 逐节点扣除正在执行的作业，最低为零。已报告但全离线时两项均可为零。`reported: false` 表示没有该档位的可用遥测，兼容字段中的零不能用来判定缺机。部分上游不可达时只统计可见节点。
+
+优先采用 `effective_kinds`，再识别独立服务的 `capability`。共享草稿节点仅在缺少显式能力时按 L1 和 L1_MATHLIB 展示。单一 `lean4:module-build` 未区分构建档位，不推定 BUILD_L1 或 BUILD_L2。各档位可能共用同一节点和槽位，不能逐行累加。上游仅提供总排队数时，读取 `queued.count`，各行 `queue_reported: false`，`queued` 保留数字占位。能力统计不决定任务准入或调度。
 
 ## 5. 标识语义
 
@@ -275,10 +284,10 @@ RBAC（调用纯旧别名时记录 `tracing::debug!` 提示，但不改变 JSON-
 
 | 状态 | 触发 |
 |---|---|
-| 401 | bearer 缺失；研究委派过期或撤销 |
+| 401 | Bearer 凭据未送达或未通过校验，包括已过期或已撤销的凭据。仅凭错误文案无法区分 |
 | 403 | 非同源 / origin 拒绝 / 角色越权（instance·verifier·admin·prover-token）/ GitHub cookie 无效 |
 | 404 | 登录禁用；未找到 |
-| 429 | 登录尝试过多，或 Host 开启查询限流后超额。查询限流返回整数秒 `Retry-After` 和 JSON 字段 `error`、`retry_after_seconds` |
+| 429 | 网关压缩协商失败（`compression required`）、登录尝试过多，或 Host 开启查询限流后超额。查询限流返回整数秒 `Retry-After` 和 JSON 字段 `error`、`retry_after_seconds` |
 | 503 | 数据库不可用、维护、配置重载 pending、连接上限或 Host 升级；响应细节依路由而定 |
 
 MCP 侧：-32600 Invalid Request；-32602 参数错误；-32003 角色越权或跨调用者私有资源拒绝。
@@ -319,7 +328,7 @@ MCP 侧：-32600 Invalid Request；-32602 参数错误；-32003 角色越权或�
 - `GET /api/tasks`（member bearer）→ `[]`
 
 ### 8.3 脱敏 CI 样例（供三仓 CI）
-- 公开大屏启用时，匿名请求使用 `/api/cluster/live?public=1`。
+- 公开大屏启用时，匿名请求使用 `/api/cluster/live?public=1`。公开视图（含仅具验证角色的视图）保留模型、工具与汇总指标，成员榜和验证节点榜均返回空数组。请求省略排行榜时不返回该区块。登录后的完整视图才包含具名榜单，查询参数不能代替身份验证。
 - 健康检查启用 API 鉴权时，匿名请求 `/api/health` 应返回 401，使用有效成员 bearer 应返回 200。
 - 贡献榜 `/api/leaderboard` 在受保护的 Host 上使用有效凭据。
 - 管理：`/api/admin/overview`、`/api/admin/tokens`（admin bearer）。
@@ -362,3 +371,193 @@ cargo run --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-host-
 ## 内置 Verifier 队列与 Worker 控制面移除（迁移 0026）
 
 主仓内置 Verifier 队列与 Worker 控制面（`/api/verifiers/*`、`/api/admin/verifiers/*`、`pm-worker`、`pm-executor`）已迁至独立 `ProofMesh-Verifier` 仓库（#985 / #1018）。追加迁移 `0026-drop-verifier-tables.sql` 删除 21 张内置表（`verification_attempt_receipts`、`verification_attempts`、`verification_jobs`、`public_verification_jobs`、`certificate_jobs`、`module_build_jobs`、`verifier_modules`、`proofmesh_metrics`、`verifier_member_circuits`、`verifier_consistency`、`verification_result_cache`、`verifier_admission_challenges`、`verifier_admissions`、`verifier_inventory_parts`、`verifier_health_events`、`verifier_member_cooldowns`、`verifier_legacy_handoffs`、`verifier_workers`、`verifier_worker_instances`、`verifier_worker_owners`、`verifier_host`）以及触发器函数 `capture_verification_event()`、`capture_terminal_job()`，历史迁移 `0001..0025` 保持只追加不篡改。`POST /api/verification-jobs` 与 MCP `verify_draft`/`submit_proof` 返回不可用错误（HTTP `503` / MCP `isError=true`），`GET /api/verification-jobs/{id}` 返回 `404`。
+
+## Prover 在线心跳与 Working / Connected 状态（#1093）
+
+本节定义服务端切片（不含客户端周期保活与 Web 展示改动）。节点锁仍由显式 `LEASED` 租约与
+`lease_epoch` 栅栏保护：心跳**绝不**续租、绝不改变 `lease_expires_at` 或 `lease_epoch`。
+接口契约真相源代码：`pm-service/src/presence.rs`（内存 TTL 表、实质工作目标白名单与成功后判定
+`is_successful_work_payload`）、`pm-service/src/live/presence.rs`（`online.provers` 投影）与
+`pm-host/src/wiring/runtime.rs`（生产环境 MCP 与 Live 共享同一个 `Arc<PresenceTracker>`）。
+
+### MCP 保活与实质工作分类
+
+- **轻量保活（纯内存，presence 处理不写库）**：已认证且非 verifier 角色、且绑定了 `member_id` 的会话调用
+  JSON-RPC **带 `id`** 的 `ping` 时，响应仍为 `{"jsonrpc":"2.0","id":<id>,"result":{}}`，仅刷新服务端
+  纯内存 TTL 表中的通用 `last_seen_at`（Prover 会话同时刷新 `last_prover_seen_at`；均不刷 `last_work_at`）：
+  - `ping` 的 presence 处理不写任何 repository（不调用 `report_presence` 等写接口、不写 `member_presence`、
+    不写 `global_receipts`）；HTTP 传输层的鉴权检查仍可做只读查询（如校验 token / 成员身份），不因此写库。
+    `pm-router` 对 `ping` 跳过 `pending_broadcasts`（该路径的 `notice_page` 会对未读公告写
+    `global_receipts`），因此 `ping` 结果也不会附带 `_meta["proofmesh/broadcasts"]`。
+  - 无 `id` 的 JSON-RPC notification（包括 notification `ping` 与 notification `tools/call`）在 dispatch
+    前置直接返回 `McpOutcome::NotificationAccepted`（HTTP `202` 空响应），**不进入 presence 记录**，既不刷
+    `last_seen_at` 也不刷 `last_work_at`。
+  - `initialize` 与 `tools/list`（带 `id` 且 `params` 为 object）同样只刷新内存 liveness TTL（Prover 会话
+    同时刷新 `last_prover_seen_at`；`tools/list` 保留原有 `member_presence` `last_action="tools/list"`
+    动作写入以兼容 Planner 列表口径，但不写 `harness`/`model_id`，也不构成实质工作）。
+  - `tools/call` 在 RBAC 与 `orthogonal::resolve` 均通过后、执行 `execute_native_tool` **之前**只记活跃/动作：
+    刷新内存 `last_seen_at`（只记 `connected`，此时 `target=None` 不记 `last_work_at`），PG 仅更新
+    `last_action` 等活跃字段，**不写**调用参数中的 `harness`/`model_id`。
+  - **元数据与活跃时间分离（身份只由验证后的成功更新）**：`ping`/`initialize`/`tools/list` 与
+    `tools/call` 的 pre-execute 均不读取、不保存参数/argument 中的 `harness`/`model_id`；`ping` 附带这些
+    字段被忽略，不改变模型、Harness、档位或 ETag，只刷新 `last_seen_at`。`member_presence` 与内存 tracker
+    的 `harness`/`model_id` 仅在执行及校验成功后更新：
+    - `report_presence` 必须通过 `required_str` + `normalize_model_id` + `normalize_harness` +
+      `repo.report_presence` 全部成功（返回 payload `ok:true`）后才更新（使用规范化后的值）；校验失败或
+      仓库写入失败均不改变已有身份或档位；
+    - 成功的实质工作（下列 `is_successful_work_payload` 通过者）保留成功后路径，可在成功返回后记录自报的
+      `harness`/`model_id`；
+    - 任何失败的 `tools/call`（`NativeToolError`）、`ok:false` 载荷（如拆解被拒）、`claimed:false` 空轮询
+      与非实质工具都不更新身份元数据。
+  - 以下情况在到达 presence 记录之前就返回，**既不写 `last_seen_at` 也不写 `last_work_at`**（也不写 PG
+    `member_presence`）：verifier 角色（认证 403 或 dispatch `-32003`）、`member_id=None`、RBAC 拒绝
+    （`-32003`，含 canonical Planner 前置 RBAC 与 resolve 后 native target RBAC）、未知工具或非法工具参数
+    形态（`-32602`）、非 object 的顶层 `params` 或 `arguments`（`-32602`），以及 `orthogonal::resolve`
+    失败（返回 `isError:true` 的 `tool_error`）。纯 `planner`/`admin` 角色会话的活动（含 `ping`）以
+    `is_prover=false` 进入 tracker：只刷通用 `last_seen_at`，不刷 `last_prover_seen_at` 或
+    `last_work_at`（也不写身份元数据），不会仅凭 planner/admin 心跳混入 `online.provers`。
+- **实质工作目标白名单 + 成功后判定**：`is_substantive_work_target` 对 `orthogonal::resolve` 后的
+  **`resolved.target`** 做正向白名单匹配（`SUBSTANTIVE_WORK_TARGETS`，共 10 项），canonical 与 legacy 别名
+  统一按 `resolved.target` 分类：
+  `claim_node`、`claim_next_node`、`submit_proof`、`verify_draft`、`submit_skeleton`、
+  `submit_refinement`、`save_checkpoint`、`report_failure`、`search_verified_lemmas`、`renew_lease`。
+  - 因此 `manage_lease(action="renew")`（target `renew_lease`）与旧别名 `renew_lease`、`verify_draft` 等共享同一
+    target 分类；`claim_node` 不带 `node_id` 映射为 `claim_next_node`，`decompose_node` `mode="skeleton"|"refinement"`
+    映射为 `submit_skeleton` / `submit_refinement`，`search_knowledge(scope="lemmas")` 映射为
+    `search_verified_lemmas`；
+  - 而 `manage_lease(action="status"|"list")`（target 为 `get_lease_status` / `list_active_leases`）、
+    `report_presence`、`get_verification_job`、`list_work`、`inspect_task`、`initialize`、`tools/list`、
+    `ping` 均**不算**实质工作（即使调用成功也只刷新 liveness，不刷 `last_work_at`）。
+  - 白名单命中只是必要条件；**`execute_native_tool` 成功执行后**还须通过集中判定
+    `is_successful_work_payload(target, Some(payload))` 才补记 `last_work_at`：
+    - 任何 `NativeToolError`（`execute_native_tool` 返回 `Err`，对外为 JSON-RPC `error` 或 `isError:true`）
+      都不刷 `last_work_at`——例如失败 `renew`（节点不存在 `NotFound`、租约冲突/过期 `Conflict`）和不存在节点
+      的 `claim_node` 只保留执行前已记录的 `connected`；
+    - payload `ok:false`（与 `tool_ok` 输出 `isError:true` 的条件完全一致）不算成功；`submit_skeleton` /
+      `submit_refinement` 的 `McpDecompositionOutcome::Rejected` 自带既有 `"ok": false`（及 `"verified": false`），
+      故 glue 被拒**不刷** `working`；`Committed` 返回 `CommitDecompositionOutcome`（无 `ok:false`），正常算成功
+      （协议无 `accepted` 字段，不臆造新字段）；
+    - `claim_next_node`（以及 `claim_node` 若返回同形态字段）的 `claimed:false` 空轮询即使 `isError:false` 也
+      **不算**实际工作（保持 `connected`）；成功领到节点才记 `last_work_at`；
+    - `search_knowledge`（target `search_verified_lemmas`）即使搜索结果为空（`results: []`）只要调用成功
+      仍算实质研究；`report_failure` 工具调用成功（成功记录失败报告）也算实际工作。
+
+### `working` 与 `connected` 判定
+
+- `working`：满足任一条件，且**优先于 `connected`**（两者互斥）：
+  1. 持有未过期的有效 `LEASED` 租约（`status='LEASED'` 且 `lease_expires_at > now`，来自现有
+     `ACTIVE_LEASES` 查询）——即使超过 300s（如 `now+310s`）没有任何 MCP 调用也保持 `working`；
+  2. 内存 tracker 中 `last_work_at` 距 `now` 小于工作窗口 `W`（默认 `W=300s`，
+     `DEFAULT_WORK_WINDOW_SECONDS`，即 `S_W` / `work_recent`）。`last_work_at` 只由 `is_prover=true` 的上述
+     实质工作 target 在**执行成功后**刷新；planner/admin 活动、失败调用、`claimed:false` 空轮询、`tools/list`、
+     只读调用均不刷新它；后续只读调用覆盖 PG `last_action` 或 planner-only `ping` 也不会提前清除 `S_W`。
+- tracker 维护两类内存活跃时间戳，**不使用只升不降的 sticky `is_prover` 标志**：
+  - 通用 `last_seen_at`（快照 `connected`）：任意已认证活动（含 planner/admin `ping`）刷新，距 `now` 小于
+    `TTL` 时 `connected=true`。tracker 条目的存活与物理清理由 `connected || work_recent` 维持
+    （惰性清理：写入时按 TTL 间隔摊销扫描 + 读取快照时清理，无后台任务；条目过期即物理回收）。因此
+    纯 planner 心跳可让条目继续留在内存 tracker 中，但纯 planner 条目不会进入 `online.provers`。
+  - Prover 活跃时间 `last_prover_seen_at`（快照 `prover_connected`）：只在 `is_prover=true` 的活动时按 `max`
+    更新，planner/admin 活动**不**刷新它；`last_prover_seen_at` 在 Prover TTL（默认 `TTL=180s`，
+    `DEFAULT_PRESENCE_TTL_SECONDS`，`now - last_prover_seen_at < TTL`）内且不属于 `working` 时，该成员在
+    `online.provers` 中的 `state` 为 `connected`（即 `H`）。
+  - TTL 过期与 `members` 去留：停止 Prover 活动后至多 1 个 TTL 周期即退出 `H`。Prover 心跳 TTL 过期时，
+    **仅当没有有效租约且 `S_W` 也已过期时才从 `online.provers.members` 移除，否则仅以 `working` 留在榜内**
+    （若 Prover 心跳 TTL 未过期，则因仍在 `H` 中而留作 `connected`）。Host 重启会清空内存 `last_seen_at`、
+    `last_prover_seen_at` 与 `last_work_at`，但未过期租约持有者仍由 PG 租约恢复 `working`。
+    tracker 条目在生命周期内对乱序时间戳不回退 `last_seen_at`/`last_prover_seen_at`/`last_action`/`last_work_at`，
+    且 `now < last_sweep_at` 不触发误清理。
+- **`online.provers` 集合驱动规则**：成员集合 = 有效租约持有者 `L` ∪ 内存近期实质工作者 `S_W` ∪
+  存活内存心跳 Prover `H`（`S_W` 取 tracker `work_recent`，`H` 取 tracker `prover_connected`）。
+  对无有效租约成员，收录条件为 `entry.work_recent || entry.prover_connected`（另有有效租约者总在 `L` 中）。
+  因此同一成员先 Prover 活动、随后只用 planner-only token 持续 `ping` 时：planner `ping` 在 `W` 内不隐藏
+  `S_W`；`W` 过后若 `last_prover_seen_at` 已超 TTL 且只有 planner 心跳，则从 `provers` 移除；随后一次
+  Prover 活动（如 Prover `ping`）刷新 `last_prover_seen_at` 即重新以 `connected` 进入 `H`。
+  PG `member_presence`（`raw.presence`）只用于补充展示字段
+  （`last_action`/`harness`/`model_id`），不单独决定 `provers` 成员资格，因此残留的
+  `last_action='tools/list'` 行不会在 TTL 过期后继续把成员留在 `provers`。
+
+### `GET /api/cluster/live` 兼容扩展
+
+在保留 `online.provers` 原有字段的前提下新增字段（无新增 HTTP 路由、无新增 canonical MCP 工具名）：
+
+- `online.provers` 对象：保留 `count`、`members`、`active_leased_nodes`（原有总租约计数，口径不变），
+  新增整数 `working_count` 与 `connected_count`。恒等式：
+  `count == members.length == working_count + connected_count`。
+- 成员条目保留 `member`、`last_seen_at`、`last_action`、`harness`、`model_id`、`leased_nodes`、
+  `model_tier`，新增：
+  - `state`：`"working"` 或 `"connected"`；
+  - `active_leased_nodes`：非负整数，该成员当前未过期 `LEASED` 租约按 `node_id` **去重**后的数量，
+    只来自 `ACTIVE_LEASES` 租约聚合，不由心跳合成（成员 `leased_nodes` 保留按租约行计数的原口径，
+    故重复 `node_id` 行会使 `leased_nodes` 大于 `active_leased_nodes`；`online.provers.active_leased_nodes`
+    顶层字段同样保留 `raw.active_leases` 总行数原口径）。
+  - `last_seen_at` 取 PG `member_presence`、tracker 与**该成员全部未过期租约** `last_seen_at` 的最大非空值
+    （租约按成员聚合所有未过期行的 `Option<last_seen_at>` 最大值，与租约行/node_id 顺序无关，首条为 `NULL`
+    不会遮蔽后续非空列；`lease_fallback` 仍只负责展示 `last_action`/`model_id`/`harness`）；当所有来源均
+    无时间戳（例如仅有 `last_seen_at IS NULL` 租约行的成员）时保留原字段 `null`，不伪造成 `now`。
+  - `last_action` 展示优先级：PG `member_presence`（SQL 在线窗口内的行）第一优先；PG 无行时，tracker 非
+    `ping` 的实际工具动作优先于租约动作，而 tracker 动作为 `ping`（或无 tracker 条目）时优先取租约的非空
+    `last_action`，租约也无非空动作时纯 `ping` 仍显示 `ping`。因此有效租约但 PG presence 已超 300s 的
+    lease-only 成员在 tracker 新建 `ping` 条目后，`last_action` 仍为租约动作而非 `ping`。
+- 覆盖视图：`cluster_live`（完整/私有）、公开脱敏视图（`?public=1` 匿名或 verifier 视角）、
+  `omit=tasks_summary` / `omit=leaderboards` 等 Dashboard section 视图，以及
+  `?view=online`（`LiveSections::Online`）。`?view=online` 保留原有 `online.total_nodes` 和
+  `online.window_seconds`，并新增同一投影产出的 `online.provers`。匿名公开快照仍按
+  `PROOFMESH_RUST_PUBLIC_LIVE_CACHE_SECS`（默认 2s）按 section 缓存，缓存键与隐私边界不变。
+- 与 `total_nodes` / 排行榜 `online` 的一致性：完整快照与 `?view=online` 的 `online.total_nodes`、
+  `GET /api/leaderboard` 的 `members[].online` 标记及 `/api/cluster/live` 内部 `leaderboards.members[].online`
+  标记共用 `planners ∪ online.provers members ∪ researchers` 成员并集，避免出现成员在 `provers` 为
+  `connected` 却在同视图 `total_nodes` / `online` 中被算作离线的分裂。`online.role_counts` 原有分桶优先级不变。
+  **只有 `online.total_nodes` 在成员并集数量上额外加上 `verifier_count`（在线 Verifier Worker 数）**；
+  排行榜成员行的 `online` 是布尔标记（`true`/`false`），不加 `verifier_count`，排行榜也不新增 `online` 计数。
+  注：MCP Planner 工具 `get_leaderboard`（`leaderboard_for_repo`）不走 `LiveService`，仍沿用其原有
+  PG `online_members(raw)` 投影口径；HTTP `GET /api/leaderboard` 与 `/api/cluster/live` 内部榜单则用
+  上述含内存 presence 的成员并集。
+- 隐私与脱敏：公开快照保持原有 `model_tier` personal override 规则（仅 `!public` 且本人或 admin
+  可见成员级例外），所有字符串经既有 `scrub`/`redact` 脱敏，公开 `recent_notes` 仍为 `[]`，
+  `recent_completions` 不含 `member_key`，公开告警不泄漏内部 `node_id`，成员条目也不新增
+  `agent_id` 或节点 ID。
+- ETag / 缓存验证：`ping` 不修改展示用 `last_action`（tracker 不以 ping 覆盖已有非空动作，PG
+  `last_action` 不被 ping 写入；lease-only 成员即使由纯 `ping` 新建 tracker 条目，展示 `last_action`
+  仍优先取租约非空动作而非 tracker `ping`），也不修改 `harness`/`model_id`/`model_tier`（心跳参数里的
+  身份字段被忽略），且 `snapshot_etag` 忽略成员 `last_seen_at`，因此纯心跳刷新不会改变 ETag（客户端
+  `If-None-Match` 仍得到 `304`）；而 `state`、`working_count`、`connected_count`、
+  `active_leased_nodes` 或成员进出变化会改变 ETag。
+
+示例节选：
+
+- MCP 带 `id` 请求 `{"jsonrpc":"2.0","id":9,"method":"ping"}` → `{"jsonrpc":"2.0","id":9,"result":{}}`（刷新 `last_seen_at`）。
+- 无 `id` 通知 `{"jsonrpc":"2.0","method":"ping"}` → HTTP `202` 空响应体，不刷新 `last_seen_at` / `last_work_at`。
+- `online.provers`（成员与数值仅为示意）：
+
+```json
+{
+  "count": 2,
+  "members": [
+    {
+      "member": "Ada",
+      "last_seen_at": 1700000100.0,
+      "last_action": "claim_node",
+      "harness": "cli",
+      "model_id": "model-a",
+      "leased_nodes": 1,
+      "model_tier": "U",
+      "state": "working",
+      "active_leased_nodes": 1
+    },
+    {
+      "member": "Bob",
+      "last_seen_at": 1700000120.0,
+      "last_action": "ping",
+      "harness": "unknown",
+      "model_id": "unknown",
+      "leased_nodes": 0,
+      "model_tier": "U",
+      "state": "connected",
+      "active_leased_nodes": 0
+    }
+  ],
+  "active_leased_nodes": 1,
+  "working_count": 1,
+  "connected_count": 1
+}
+```

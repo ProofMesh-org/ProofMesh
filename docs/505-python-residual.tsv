@@ -5,6 +5,7 @@ deploy/production/receive.py	maintenance_script	#691/#505	Retire after a native 
 scripts/check_image_pull.py	maintenance_script	#498/#505	Rust maintenance/checking command replacement and CI parity acceptance
 scripts/e2e_participant.py	participant_e2e	#499/#505	Pure Rust participant end-to-end replacement and rollback evidence
 scripts/e2e_project_workbenches.py	participant_e2e	#886	Replace with native Rust cross-repo harness after #886 P0-A/D stabilization
+scripts/e2e_verifier_lanes.py	participant_e2e	#985	Replace when a native harness covers five queues, per-project isolation and signed shadow reconciliation
 scripts/e2e_verifier_recovery.py	participant_e2e	#890/#505	Retire after a native verifier rehearsal covers lost acknowledgements, Caddy cutover and worker retries
 tests/test_cross_repo_pin.py	legacy_test	#886	Retire once P0-A cross-repo harness moves to native pm-tools
 tests/test_image_pull_preflight.py	legacy_test	#499	Equivalent Rust contract coverage and pytest retirement review

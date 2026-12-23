@@ -3,10 +3,16 @@ use async_trait::async_trait;
 use pm_data::{GoldbachReadRepository, PgPoolConfig, PgPoolHandle, PgRepositories};
 use pm_domain::DomainError;
 use pm_service::verifier::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 #[derive(Default)]
-struct Verifier(Mutex<Option<VerifierLeanPayload>>);
+struct Verifier(
+    Mutex<Option<VerifierLeanPayload>>,
+    Vec<TrustedJobStatus>,
+    AtomicUsize,
+);
 
 #[async_trait]
 impl ExternalVerifierApi for Verifier {
@@ -24,6 +30,17 @@ impl ExternalVerifierApi for Verifier {
         &self,
         r: &VerifierRequestEnvelope,
     ) -> Result<TrustedJobStatus, DomainError> {
+        self.2.fetch_add(1, Ordering::SeqCst);
+        if !self.1.is_empty() {
+            let attempt = r
+                .request_id
+                .rsplit('-')
+                .next()
+                .unwrap()
+                .parse::<usize>()
+                .unwrap();
+            return Ok(self.1[attempt.saturating_sub(1).min(self.1.len() - 1)].clone());
+        }
         let guard = self.0.lock().unwrap();
         let Some(p) = guard.as_ref() else {
             return Err(DomainError::NotFound("not queued".into()));
@@ -49,6 +66,173 @@ impl ExternalVerifierApi for Verifier {
     async fn poll_draft_status(&self, _: &str) -> Result<DraftJobStatus, DomainError> {
         unreachable!()
     }
+}
+
+fn completed(failure_class: Option<&str>, trusted: bool) -> TrustedJobStatus {
+    TrustedJobStatus::Completed {
+        outcome: if failure_class.is_none() {
+            "passed"
+        } else {
+            "failed"
+        }
+        .into(),
+        trusted,
+        verified: failure_class.is_none(),
+        failure_class: failure_class.map(str::to_owned),
+        receipt_json: serde_json::Value::Null,
+    }
+}
+
+async fn merge_fixture() -> Option<(PgPoolHandle, PgPoolHandle, String)> {
+    let Ok(dsn) = std::env::var("PROOFMESH_DATABASE_URL") else {
+        assert_ne!(
+            std::env::var("PROOFMESH_REQUIRE_PG_TEST").as_deref(),
+            Ok("1")
+        );
+        return None;
+    };
+    let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
+        .await
+        .unwrap();
+    let mut nonce = [0u8; 8];
+    getrandom::getrandom(&mut nonce).unwrap();
+    let schema = format!("merge_retry_{}", hex::encode(nonce));
+    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+    let pool = PgPoolHandle::connect_isolated(&PgPoolConfig::new(&dsn).with_schema(&schema))
+        .await
+        .unwrap();
+    pm_data::apply_schema_migrations(
+        &pool,
+        &pm_data::load_schema_bundle().unwrap(),
+        1_700_000_000.,
+    )
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,merge_version) VALUES ('L-test','Conjectures.Erdos.Test','True','[]','lean',1)").execute(pool.pool()).await.unwrap();
+    sqlx::query("INSERT INTO nodes(task_id,node_id,status,statement,imports,verified_body) VALUES ('L-test','root','VERIFIED','True','[]','by trivial')").execute(pool.pool()).await.unwrap();
+    Some((admin, pool, schema))
+}
+
+#[tokio::test]
+async fn preflight_infra_fault_not_run_and_untrusted_rejection_retry_past_three_attempts() {
+    let Some((admin, pool, schema)) = merge_fixture().await else {
+        return;
+    };
+    let repo = PgRepositories::new(pool.clone());
+    let verifier = Arc::new(Verifier(
+        Mutex::new(None),
+        vec![
+            completed(Some("infra_fault"), true),
+            completed(Some("not_run"), true),
+            completed(Some("proof_rejected"), false),
+            completed(None, true),
+        ],
+        AtomicUsize::new(0),
+    ));
+    let bridge = ExternalVerifierBridge::new(repo.clone(), verifier.clone());
+    for attempt in 1..=3 {
+        bridge.reconcile_merge(&mut String::new()).await.unwrap();
+        assert_eq!(verifier.2.load(Ordering::SeqCst), attempt);
+        let snapshot = repo
+            .goldbach_task_snapshot("L-test")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(snapshot.status, "ACTIVE");
+        assert!(snapshot.source.is_none());
+        assert!(repo.next_merge_task("").await.unwrap().is_some());
+        bridge.reconcile_merge(&mut String::new()).await.unwrap();
+        assert_eq!(
+            verifier.2.load(Ordering::SeqCst),
+            attempt,
+            "backoff must suppress polling"
+        );
+        tokio::time::sleep(Duration::from_secs(1 << (attempt - 1))).await;
+    }
+    bridge.reconcile_merge(&mut String::new()).await.unwrap();
+    assert_eq!(verifier.2.load(Ordering::SeqCst), 4);
+    assert_eq!(
+        repo.goldbach_task_snapshot("L-test")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "PREFLIGHT_PASSED"
+    );
+    assert!(repo.goldbach_candidates().await.unwrap()[0].preflight_passed);
+    pool.close().await;
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn preflight_trusted_proof_rejected_is_terminal() {
+    let Some((admin, pool, schema)) = merge_fixture().await else {
+        return;
+    };
+    let repo = PgRepositories::new(pool.clone());
+    let verifier = Arc::new(Verifier(
+        Mutex::new(None),
+        vec![completed(Some("proof_rejected"), true)],
+        AtomicUsize::new(0),
+    ));
+    ExternalVerifierBridge::new(repo.clone(), verifier)
+        .reconcile_merge(&mut String::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.goldbach_task_snapshot("L-test")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "MERGE_FAILED"
+    );
+    assert!(repo.next_merge_task("").await.unwrap().is_none());
+    pool.close().await;
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn preflight_exhausted_retry_resets_on_new_generation() {
+    let Some((admin, pool, schema)) = merge_fixture().await else {
+        return;
+    };
+    let repo = PgRepositories::new(pool.clone());
+    let verifier = Arc::new(Verifier(
+        Mutex::new(None),
+        vec![TrustedJobStatus::Exhausted],
+        AtomicUsize::new(0),
+    ));
+    let bridge = ExternalVerifierBridge::new(repo.clone(), verifier.clone());
+    bridge.reconcile_merge(&mut String::new()).await.unwrap();
+    assert_eq!(
+        repo.goldbach_task_snapshot("L-test")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "ACTIVE"
+    );
+    sqlx::query("UPDATE tasks SET merge_version=2 WHERE task_id='L-test'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    bridge.reconcile_merge(&mut String::new()).await.unwrap();
+    assert_eq!(verifier.2.load(Ordering::SeqCst), 2);
+    pool.close().await;
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

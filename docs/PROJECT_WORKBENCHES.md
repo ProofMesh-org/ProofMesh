@@ -1,6 +1,6 @@
 # 项目与研究台试点（#886）
 
-在同一合成项目内，成员提交 725 报告，另一名成员人工接受，规划者引用该版本创建 Lean 工作。**人工接受只允许引用。** 工作和交付的 `verification_status` 均为 `unverified`，`evidence_level` 保留作者声明。清单中的验证能力只作元数据，Host 不调度验证、不生成通过结论，也不触发官方提交。
+在同一合成项目内，成员提交 725 报告，另一名成员人工接受，规划者引用该版本创建 Lean 工作。**人工接受只允许引用。** 工作和交付的 `verification_status` 均为 `unverified`，`evidence_level` 保留作者声明。本节演示关闭自动派发时的行为。配置[独立 Verifier](VERIFIER_DELIVERY.md) 后，可按清单请求外部验证。验证不会触发官方提交。
 
 本试点使用[固定版离线契约](https://github.com/ProofMesh-org/ProofMesh/tree/0cfb48a51b2530fabc98b724879ae20004875bc5/contracts/workbench-v1)的清单。研究台经 Host 操作，不能直连 PM 库。迁移 [0016](../proofmesh/schema/sql/migrations/0016-project-workbenches.sql) 只增设项目相关表，迁移 [0018](../proofmesh/schema/sql/migrations/0018-project-visibility.sql) 为项目增加可见性字段（默认 `private`）与公开项目部分索引，迁移 [0023](../proofmesh/schema/sql/migrations/0023-project-knowledge-entries.sql) 增设跨研究台共用的 `pm_knowledge_entries` 通用知识条目表，迁移 [0024](../proofmesh/schema/sql/migrations/0024-project-work-sources.sql) 增设 `pm_work_sources` 以支持拆解扇出与多来源合并，沿用 v3 写入路径，无须导入 725-dev 数据。
 
@@ -179,9 +179,9 @@ python3 scripts/e2e_project_workbenches.py "${common[@]}" \
 1. **暂停单个研究台**前先 GET 项目。若 `parity-725` 的 `revision` 为 1，所有者向 `/{p}/benches/parity-725` PUT `{"expected_revision":1,"enabled":false}`。新建和认领返回 409 `bench_paused`。已有有效租约仍可提交，历史引用仍可读，其他绑定照常工作。若最新修订号为 2，PUT `{"expected_revision":2,"enabled":true}` 即可恢复。
 2. **关闭整个试点**时保留当前 Host 和 0016，从显式路由列表只移除 `projects`，按原有 v3 路由及兼容服务配置重启。检查项目路径返回 404 `project_route_not_found` 且未转发到兼容服务，再核对原有 v3 读写。保留迁移记录、清单、交付和事件，不删表、不执行旧版迁移。恢复时重新追加 `projects` 并重启，读回项目、工作和租约再继续。若需切换二进制，另见 [Host 回滚演练](host-rollback.md)。
 
-### 独立 Verifier 只读对拍（#985 第一阶段）
+### 独立 Verifier 离线对拍
 
-v3 的 `public_verification_jobs` 保存提交方可见的状态，`verification_jobs` 保存执行租约。现有 L1 路径由 [runner](../rust/crates/pm-data/src/repo/nodes/runner.rs) 关联执行任务并结算。遇到 `enqueue_no_worker_bridge` 应核查原任务的 runner 关联和执行记录，不能用 v4 离线回执填补。下面的工具仅处理 v4 工作台交付，保留原队列、证明和人工复核路径。
+v4 迁移 0026 已删除 `public_verification_jobs` 和 `verification_jobs`。迁移 0028 引入 MCP 派发记录 `external_verification_jobs` 与项目交付记录 `pm_delivery_verifications`。历史 `enqueue_no_worker_bridge` 不可用离线回执补签。受信执行、项目灰度和回滚见 [独立 Verifier 项目派发](VERIFIER_DELIVERY.md)。以下步骤只验证离线队列。
 
 默认关闭。管理员先按 [跨库固定版本](../tests/cross_repo/workbenches-v1.json) 构建独立仓库的 `pm-verifier-contract`，在受控目录准备仅本人可写的 scope.json 和专用队列目录。配置决定读取凭据的目标和运行的程序，只能使用本机管理员核准的文件。每份配置限定一个项目、研究台、能力和环境。
 
@@ -209,4 +209,4 @@ rust/target/debug/verifier-shadow status scope.json "$DELIVERY_ID"
 
 独立队列由单独的执行者领取和完成。status 读取队列快照，完成时比对请求和末次租约，只接受非可信 not_run 或 infra_fault，始终输出 unverified。队列完成不代表 Lean 编译通过。停止调用即可回滚，无需改 Host 配置、重启或迁移数据库。留存队列供审计。
 
-跨库 CI 用两个工作台验证重放、摘要冲突、超时换租、基础设施故障重排、旧回执拒绝及独立程序缺失，最后核对 PM 工单未变。可信 Lean 执行、其余验证类别和正式切流仍待独立验收。
+跨库 CI 用两个工作台验证重放、摘要冲突、超时换租、基础设施故障重排、旧回执拒绝及独立程序缺失，最后核对 PM 工单未变。独立的 `trusted-lean-lanes` 作业在临时 PG16 上验证六档派发和回执。生产使用的 Worker 版本由发布流程单独固定。

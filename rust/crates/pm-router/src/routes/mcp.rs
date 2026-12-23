@@ -166,13 +166,17 @@ pub async fn mcp_handler(State(state): State<AppState>, request: Request) -> Res
             response
         }
         McpOutcome::Reply(mut payload) => {
-            if let Some(result) = payload.get_mut("result").and_then(Value::as_object_mut) {
-                if let Some(feed) =
-                    super::pending_broadcasts(&state, session.notice_recipient(), now).await
-                {
-                    let meta = result.entry("_meta").or_insert_with(|| json!({}));
-                    if let Some(fields) = meta.as_object_mut() {
-                        fields.insert("proofmesh/broadcasts".into(), feed);
+            // MCP `ping` is a pure presence heartbeat (#1093): skip pending_broadcasts,
+            // whose notice_page fan-out writes `global_receipts` on unacknowledged notices.
+            if rpc_method != "ping" {
+                if let Some(result) = payload.get_mut("result").and_then(Value::as_object_mut) {
+                    if let Some(feed) =
+                        super::pending_broadcasts(&state, session.notice_recipient(), now).await
+                    {
+                        let meta = result.entry("_meta").or_insert_with(|| json!({}));
+                        if let Some(fields) = meta.as_object_mut() {
+                            fields.insert("proofmesh/broadcasts".into(), feed);
+                        }
                     }
                 }
             }

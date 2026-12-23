@@ -126,7 +126,12 @@ pub trait ExternalVerifierRepository: Send + Sync {
     /// Marks stale `pending_dispatch` v4 delivery verifications whose delivery
     /// was already rejected (`needs_revision`) or superseded by a newer work
     /// version as `'skipped'` so they never get dispatched or starve the queue.
-    async fn skip_superseded_delivery_verifications(&self) -> Result<u64, DataError>;
+    async fn skip_superseded_delivery_verifications(
+        &self,
+        capability: &str,
+        project_id: Option<&str>,
+        build_tier: Option<&str>,
+    ) -> Result<u64, DataError>;
 
     /// Lists active v4 delivery verification rows matching `capability` that are
     /// ready to poll (`dispatched`) or eligible to dispatch (`pending_dispatch`
@@ -135,6 +140,9 @@ pub trait ExternalVerifierRepository: Send + Sync {
     async fn list_active_delivery_verifications(
         &self,
         capability: &str,
+        environment: &str,
+        project_id: Option<&str>,
+        build_tier: Option<&str>,
         limit: i64,
     ) -> Result<Vec<DeliveryVerificationCandidate>, DataError>;
 
@@ -780,7 +788,12 @@ impl ExternalVerifierRepository for PgRepositories {
         NodeWriteRepository::commit_decomposition(self, commit_req).await
     }
 
-    async fn skip_superseded_delivery_verifications(&self) -> Result<u64, DataError> {
+    async fn skip_superseded_delivery_verifications(
+        &self,
+        capability: &str,
+        project_id: Option<&str>,
+        build_tier: Option<&str>,
+    ) -> Result<u64, DataError> {
         let mut tx = self.pool.begin_read_write().await?;
         let updated = sqlx::query(
             "UPDATE pm_delivery_verifications v
@@ -791,8 +804,13 @@ impl ExternalVerifierRepository for PgRepositories {
              WHERE (d.project_id, d.delivery_id) = (v.project_id, v.delivery_id)
                AND (w.project_id, w.work_id) = (v.project_id, v.work_id)
                AND v.dispatch_state = 'pending_dispatch'
+               AND v.capability = $1 AND ($2::text IS NULL OR v.project_id = $2)
+               AND ($3::text IS NULL OR w.spec->>'build_tier' = $3)
                AND (d.review_status = 'needs_revision' OR v.work_version <> w.version)",
         )
+        .bind(capability)
+        .bind(project_id)
+        .bind(build_tier)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -802,6 +820,9 @@ impl ExternalVerifierRepository for PgRepositories {
     async fn list_active_delivery_verifications(
         &self,
         capability: &str,
+        environment: &str,
+        project_id: Option<&str>,
+        build_tier: Option<&str>,
         limit: i64,
     ) -> Result<Vec<DeliveryVerificationCandidate>, DataError> {
         let mut tx = self.pool.begin_read_only().await?;
@@ -821,10 +842,12 @@ impl ExternalVerifierRepository for PgRepositories {
              JOIN pm_project_benches b
                ON (b.project_id, b.bench_id) = (v.project_id, v.bench_id)
              WHERE v.capability = $1
+               AND ($3::text IS NULL OR v.project_id = $3)
                AND (
-                    v.dispatch_state = 'dispatched'
+                    (v.dispatch_state = 'dispatched' AND v.environment_id = $4)
                     OR (
                         v.dispatch_state = 'pending_dispatch'
+                        AND ($5::text IS NULL OR w.spec->>'build_tier' = $5)
                         AND b.enabled = TRUE
                         AND d.review_status = 'pending'
                         AND v.work_version = w.version
@@ -836,6 +859,9 @@ impl ExternalVerifierRepository for PgRepositories {
         )
         .bind(capability)
         .bind(limit.clamp(1, 256))
+        .bind(project_id)
+        .bind(environment)
+        .bind(build_tier)
         .fetch_all(&mut *tx)
         .await?;
         tx.commit().await?;

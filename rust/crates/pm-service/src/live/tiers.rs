@@ -363,3 +363,30 @@ pub fn normalize_model_id(raw: &str) -> Result<String, pm_domain::DomainError> {
 }
 
 const HARNESSES:&str="aider amazon-q amp antigravity auggie augment-code claude-code claude-desktop cline codebuddy codegeex codex comate continue crush cursor deepseek-harness devin devin-desktop factory-droid gemini-cli github-copilot github-copilot-cli goose hermes-agent iflycode jetbrains-ai jetbrains-air junie kilo-code kimi-code kiro lingma mini-swe-agent minimax-code mistral-vibe muse-code omp open-interpreter openclaw opencode openhands other pi qoder qoder-cn qwen-code replit-agent roo-code step-code swe-agent tabnine trae unknown visual-studio warp windsurf workbuddy xiaomi-mimo-code zcode zed";
+
+#[test]
+fn model_spelling_preserves_versions_and_classification_sources() {
+    // The fixture override does not assign a built-in tier to a new version.
+    let rules = [("gpt-6.3-astra".into(), "B".into())];
+    for (raw, canonical, tier, rank, source) in [
+        ("GPT_6.3_Astra-xhigh", "gpt-6.3-astra", "B", 2, "override"),
+        ("Gemini_4_Hydrogen", "gemini-4-hydrogen", "A", 3, "catalog"),
+        ("Moonshot/K3.1_Pro", "kimi-k3.1-pro", "B", 2, "catalog"),
+        ("MiniMax_M4", "minimax-m4", "A", 3, "routing_default"),
+        ("Codex/OpenAI/gpt-5.4-high", "gpt-5.4", "B", 2, "catalog"),
+        ("DeepSeek_Flash", "deepseek-v4.1-flash", "C", 1, "catalog"),
+        (
+            "DeepSeek_Flash_9999",
+            "deepseek-flash-9999",
+            "U",
+            1,
+            "unknown",
+        ),
+    ] {
+        let result = classify_model(raw, &rules);
+        assert_eq!(result["canonical_model"], canonical, "{raw}");
+        assert_eq!(result["tier"], tier, "{raw}");
+        assert_eq!(result["rank"], rank, "{raw}");
+        assert_eq!(result["matched_by"], source, "{raw}");
+    }
+}

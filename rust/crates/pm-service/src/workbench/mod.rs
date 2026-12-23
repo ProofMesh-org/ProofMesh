@@ -251,8 +251,15 @@ pub(crate) fn solvability(
             );
         }
     }
-    let ready = completed || ready_nodes > 0;
-    let mut tags = vec![if ready { "solvable" } else { "not_solvable" }];
+    // Completion is a task status, not evidence that an open leaf is ready.
+    let ready = ready_nodes > 0;
+    let mut tags = vec![if completed {
+        "no_open_nodes"
+    } else if ready {
+        "solvable"
+    } else {
+        "not_solvable"
+    }];
     if !completed {
         tags.extend([
             if any_imports {
@@ -664,6 +671,60 @@ mod tests {
                 "query {bad:?} must fail"
             );
         }
+    }
+
+    #[test]
+    fn completed_tasks_do_not_advertise_ready_work_or_missing_environment() {
+        for status in ["MERGED", "PREFLIGHT_PASSED", "GOLDBACH_PROVED"] {
+            let task = TaskSummaryRecord {
+                status: status.into(),
+                ..Default::default()
+            };
+            for failures in [None, Some(&[][..])] {
+                let result = solvability(&task, &[], &BaseImportsOnly, failures);
+                assert_eq!(result.ready_open_nodes, 0);
+                assert!(!result.ready);
+                assert!(!result.environment_ready);
+                assert_eq!(result.tags, ["no_open_nodes"]);
+                assert_eq!(result.blockers, failures.map(|_| vec![]));
+            }
+        }
+    }
+
+    #[test]
+    fn ready_leaf_requires_a_satisfied_dependency_in_the_same_task() {
+        let task = TaskSummaryRecord {
+            status: "ACTIVE".into(),
+            open_nodes: 1,
+            ..Default::default()
+        };
+        let mut nodes = [
+            NodeSummaryRecord {
+                node_id: "leaf".into(),
+                status: "OPEN".into(),
+                depends_on: vec!["dep".into()],
+                ..Default::default()
+            },
+            NodeSummaryRecord {
+                node_id: "dep".into(),
+                status: "LEASED".into(),
+                ..Default::default()
+            },
+        ];
+        let waiting = solvability(&task, &nodes, &BaseImportsOnly, None);
+        assert!(waiting.environment_ready);
+        assert!(!waiting.ready);
+        assert_eq!(waiting.ready_open_nodes, 0);
+        nodes[1].status = "VERIFIED".into();
+        let ready = solvability(&task, &nodes, &BaseImportsOnly, None);
+        assert!(
+            ready.ready
+                && ready.environment_ready
+                && ready.dependencies_ready
+                && ready.signature_index_ready
+        );
+        assert_eq!(ready.ready_open_nodes, 1);
+        assert_eq!(ready.tags[0], "solvable");
     }
 
     #[test]

@@ -1,6 +1,8 @@
 //! Dashboard snapshots, model catalogue and broadcast feeds.
 mod contribution;
 pub use contribution::settlement_weights;
+use contribution::{aggregate, Boards};
+mod presence;
 mod snapshot;
 pub mod tiers;
 mod verifiers;
@@ -55,8 +57,9 @@ pub struct LiveService<R, S> {
     public_dashboard: bool,
     tier_summary: Value,
     verifier_pool_summary: Option<ExternalVerifierPoolConfig>,
-    verifier_pool_trusted: Option<(String, String)>,
+    verifier_pool_trusted: Vec<(String, String)>,
     verifier_pool: Option<Arc<verifiers::ExternalVerifierPoolClient>>,
+    presence: Arc<crate::presence::PresenceTracker>,
 }
 impl<R, S> LiveService<R, S> {
     pub fn new(repo: R, system: S, config: &StaticTokenConfig, tiers: TierConfig) -> Self {
@@ -77,8 +80,9 @@ impl<R, S> LiveService<R, S> {
             secrets: secrets.into(),
             public_dashboard: config.public_dashboard,
             verifier_pool_summary: None,
-            verifier_pool_trusted: None,
+            verifier_pool_trusted: Vec::new(),
             verifier_pool: None,
+            presence: Arc::new(crate::presence::PresenceTracker::default()),
         }
     }
 
@@ -111,7 +115,7 @@ impl<R, S> LiveService<R, S> {
 
     pub fn with_trusted_verifier_stats(mut self, url: String, token: String) -> Self {
         self.push_secret(&token);
-        self.verifier_pool_trusted = Some((url, token));
+        self.verifier_pool_trusted.push((url, token));
         self.rebuild_verifier_pool();
         self
     }
@@ -383,7 +387,12 @@ pub(crate) async fn leaderboard_for_repo<R: ClusterRepository>(
         .leaderboard_projection(now, 90.0)
         .await
         .map_err(DataError::into_domain)?;
-    let report = contribution::aggregate(&raw.contributions, &online_members(&raw), &[], true)?;
+    let report = aggregate(
+        &raw.contributions,
+        &presence::legacy_online_members(&raw),
+        &[],
+        Boards::Full,
+    )?;
     let boards = report.leaderboards;
     let members = boards.get("members").cloned().unwrap_or_else(|| json!([]));
     Ok(json!({
@@ -454,21 +463,9 @@ impl<R: ClusterRepository, S: SystemRepository> LiveService<R, S> {
             leaderboards,
         } = sections
         else {
-            let raw = self
-                .repo
-                .online_projection(now, online_window_seconds)
-                .await
-                .map_err(DataError::into_domain)?;
-            let pool = self.fetch_verifier_pool().await;
-            let verifier_count = pool.as_ref().map_or(0, |p| p.online_workers);
-            let payload = json!({"online":{
-                "total_nodes": online_members(&raw).len() + verifier_count,
-                "window_seconds":online_window_seconds,
-            }});
-            return Ok(LiveSnapshot {
-                etag: snapshot_etag(&payload, public),
-                payload,
-            });
+            return self
+                .online_section(now, online_window_seconds, public, auth)
+                .await;
         };
         let raw = self
             .repo
@@ -549,11 +546,11 @@ impl<R: ClusterRepository, S: SystemRepository> LiveService<R, S> {
             .leaderboard_projection(now, online_window_seconds)
             .await
             .map_err(DataError::into_domain)?;
-        let report = contribution::aggregate(
+        let report = aggregate(
             &raw.contributions,
-            &online_members(&raw),
+            &self.online_member_keys(&raw, now, online_window_seconds),
             &self.tiers.tier_overrides,
-            true,
+            Boards::Full,
         )?;
         let leaderboards = report.leaderboards;
         let members = leaderboards
@@ -683,28 +680,6 @@ fn decimal_round(value: f64, places: usize) -> f64 {
     format!("{value:.places$}")
         .parse()
         .expect("formatted float")
-}
-
-/// The live snapshot's online-member set (planner/prover presence, lease
-/// owners and researchers), so board rows carry the same online flag the
-/// dashboard shows.
-fn online_members(raw: &ClusterLiveRaw) -> BTreeSet<String> {
-    let mut members: BTreeSet<String> = BTreeSet::new();
-    for p in &raw.presence {
-        if p.roles
-            .iter()
-            .any(|role| role == "planner" || role == "prover")
-        {
-            members.insert(p.member_key.clone());
-        }
-    }
-    for lease in &raw.active_leases {
-        if let Some(owner) = lease.claimed_by.as_deref().or(lease.member_key.as_deref()) {
-            members.insert(owner.split(':').next().unwrap_or(owner).trim().to_string());
-        }
-    }
-    members.extend(raw.researchers.iter().cloned());
-    members
 }
 
 /// Retired `service.member_markdown` + `get_leaderboard` assembly, verbatim:
@@ -842,7 +817,15 @@ mod leaderboard_tests {
             _private: bool,
             _task_details: bool,
         ) -> Result<ClusterLiveRaw, DataError> {
-            Ok(ClusterLiveRaw::default())
+            let mut raw = ClusterLiveRaw::default();
+            raw.contributions.nodes.push(pm_domain::ContributionNode {
+                node_id: "leaf".into(),
+                contributor: Some("PrivateHandle".into()),
+                difficulty: "hard".into(),
+                status: "VERIFIED".into(),
+                ..Default::default()
+            });
+            Ok(raw)
         }
         async fn dispatch_tasks(
             &self,
@@ -967,6 +950,14 @@ mod leaderboard_tests {
             2
         );
         assert_eq!(public_snap.payload["leaderboards"]["verifiers"], json!([]));
+        assert_eq!(public_snap.payload["leaderboards"]["members"], json!([]));
+        let private = svc
+            .cluster_live(&admin, 1700000120.0, false, None, 300.0)
+            .await
+            .unwrap();
+        let rows = &private.payload["leaderboards"]["members"];
+        assert_eq!(rows[0]["member"], "PrivateHandle");
+        assert_ne!(public_snap.etag, private.etag);
         let public_json = public_snap.payload.to_string();
         assert!(!public_json.contains("draft-abc123"));
         assert!(!public_json.contains("Crescent12138"));

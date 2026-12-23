@@ -11,6 +11,9 @@ pub mod live;
 pub mod mcp;
 pub mod metrics;
 pub mod planner;
+pub mod presence;
+#[cfg(test)]
+mod presence_tests;
 pub mod projects;
 pub mod verifier;
 pub mod workbench;
@@ -93,6 +96,15 @@ impl<R: Clone + pm_data::AuthRepository + pm_data::TaskRepository, S> ServiceReg
 
     pub fn with_trusted_verifier_stats(mut self, url: String, token: String) -> Self {
         self.live = self.live.with_trusted_verifier_stats(url, token);
+        self
+    }
+
+    /// Share one in-memory presence tracker with MCP and live dashboard services (#1093).
+    pub fn with_presence_tracker(
+        mut self,
+        tracker: std::sync::Arc<presence::PresenceTracker>,
+    ) -> Self {
+        self.live = self.live.with_presence_tracker(tracker);
         self
     }
 

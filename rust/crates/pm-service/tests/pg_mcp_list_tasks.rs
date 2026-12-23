@@ -2,10 +2,11 @@
 //! task JSON (#807) and validation before creating a task and its root (#785).
 
 use pm_data::{PgPoolConfig, PgPoolHandle, PgRepositories};
-use pm_service::auth::AuthContext;
+use pm_service::auth::{AuthContext, StaticTokenConfig};
+use pm_service::live::{tiers::TierConfig, LiveService};
 use pm_service::mcp::planner_tools::RepositoryPlannerTools;
 use pm_service::mcp::{McpConfig, McpOutcome, McpService, McpSession};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -159,6 +160,92 @@ async fn native_create_rejects_unchecked_preludes_and_stores_blanks_as_empty() {
             .await
             .unwrap();
     assert_eq!(stored, "");
+    pool.close().await;
+    cleanup.finish().await;
+}
+
+#[tokio::test]
+async fn member_model_tier_controls_both_claim_paths() {
+    let Some((pool, cleanup)) = fixture().await else {
+        return;
+    };
+    sqlx::raw_sql(
+        "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend)
+         VALUES ('tiers','Demo.Tiers','True','[]','lean');
+         INSERT INTO nodes(task_id,node_id,status,statement,imports,min_tier) VALUES
+         ('tiers','direct','OPEN','True','[]','B'), ('tiers','next','OPEN','True','[]','B')",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    let model = "DeepSeek/DeepSeek_Flash_1214-high";
+    let rule = |tier: &str| vec![("deepseek-flash-1214".into(), tier.to_owned())];
+    let live = LiveService::new(
+        (),
+        (),
+        &StaticTokenConfig {
+            public_dashboard: true,
+            ..Default::default()
+        },
+        TierConfig {
+            tier_overrides: rule("C"),
+            member_tier_overrides: [("Ada".into(), rule("B"))].into(),
+        },
+    );
+    let mcp = McpService::new(
+        PgRepositories::new(pool.clone()),
+        McpConfig {
+            model_tiers: live.model_tier_catalog(),
+            ..Default::default()
+        },
+    );
+    let classify = |auth: &AuthContext| {
+        live.model_tiers_for(auth, Some(model)).unwrap()["classification"].take()
+    };
+    assert_eq!(classify(&AuthContext::default())["tier"], "C");
+    for (member, tier) in [("Bob", "C"), ("Ada", "B")] {
+        let auth = AuthContext {
+            member_id: Some(member.into()),
+            primary_role: Some("prover".into()),
+            roles: BTreeSet::from(["prover".into()]),
+            ..Default::default()
+        };
+        let expected = classify(&auth);
+        assert_eq!(expected["canonical_model"], "deepseek-flash-1214");
+        assert_eq!(expected["tier"], tier);
+        assert_eq!(expected["matched_by"], "override");
+        let session = McpSession::from_auth(auth);
+        let call = async |name: &str, mut args: Value| {
+            args["model_id"] = json!(model);
+            let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":name,"arguments":args}});
+            let McpOutcome::Reply(reply) = mcp.dispatch(&session, &request, 1_700_000_000.).await
+            else {
+                panic!("expected MCP reply");
+            };
+            let result = &reply["result"];
+            let text = result["content"][0]["text"]
+                .as_str()
+                .expect("tool response");
+            if result["isError"] == true {
+                return Err(text.to_owned());
+            }
+            Ok(serde_json::from_str::<Value>(text).unwrap())
+        };
+        let lookup = call("get_model_tiers", json!({})).await.unwrap();
+        assert_eq!(lookup["classification"], expected);
+        let direct = call("claim_node", json!({"node_id":"direct"})).await;
+        let next = call("claim_node", json!({"task_id":"tiers"}))
+            .await
+            .unwrap();
+        if tier == "C" {
+            assert!(direct.unwrap_err().contains("minimum tier"));
+            assert_eq!(next["dispatched"], false);
+        } else {
+            assert_eq!(direct.unwrap()["node_id"], "direct");
+            assert_eq!(next["node_id"], "next");
+        }
+    }
     pool.close().await;
     cleanup.finish().await;
 }

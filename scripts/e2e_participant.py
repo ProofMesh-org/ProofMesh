@@ -81,7 +81,7 @@ def exercise(url, token, db, proxy, author):
     except HTTPError as exc:
         body = json.load(exc)
         exc.close()
-        assert exc.code == 404 and body.get("error") == "route_not_taken_over", (exc.code, body)
+        assert exc.code == 404 and body.get("error") == "route_retired", (exc.code, body)
     else:
         raise AssertionError("retired /api/verifiers/heartbeat unexpectedly succeeded")
     print("Host confirmed migrations 0025/0026 dropped retired identity and built-in verifier tables", flush=True)

@@ -537,7 +537,7 @@ Host 公布 Engine 版本号；Engine 升级命令默认从 `https://github.com/
 
 旧调用方无需改参数。新 Web 按页面选择响应内容，建议先升级 Engine。直接使用 HTTP 的脚本应启用自动解压，例如 `curl --compressed`。未声明支持压缩的请求仍会收到原始响应。Engine 内的流量预算继续按代理压缩前的响应体计量。
 
-- 首页使用 `GET /api/cluster/live?public=1&view=online`，只取 `online.total_nodes` 和 `online.window_seconds`。与完整快照共用权限规则，数据库仅读在线统计所需的记录。
+- 首页使用 `GET /api/cluster/live?public=1&view=online`，可只取 `online.total_nodes` 和 `online.window_seconds`（该视图同时附带同口径的 `online.provers` 状态摘要，含 `working_count` / `connected_count`，见 `INTERFACE_CONTRACT.md` #1093 节）。与完整快照共用权限规则，数据库仅读在线统计所需的记录。
 - 监控页通过 `omit=leaderboards`、`omit=tasks_summary` 或 `omit=tasks_summary,leaderboards` 省略当前标签不展示的数据。缺省请求保留完整响应。匿名缓存按视图分开，私有快照不进入共享缓存。
 - 工作台通过 `GET /api/tasks/{id}?include_proofs=0` 省略 Planner 的合并源码。完整详情仍遵循原权限。节点本身只含状态、命题和调度等信息。
 - 任务列表、详情、调度队列和排行榜支持 `If-None-Match`。只有视图内容不变才返回空体 304。客户端按完整查询地址和登录身份隔离缓存，凭据改变时清空。内容有变化时返回所选视图的完整新内容。

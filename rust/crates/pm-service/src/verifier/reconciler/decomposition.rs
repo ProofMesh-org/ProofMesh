@@ -220,8 +220,9 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             .map_err(DataError::into_domain)?
             .ok_or_else(|| DomainError::NotFound(format!("node {}", req.parent_node_id)))?;
 
-        // Populate `allowed_tiers` from the parent lease's model so `keep_hole`
-        // enforces `KEEP_TIER_CHANGED` against inherited `min_tier`.
+        // Populate `allowed_tiers` from the parent lease's model so a retained
+        // child (`keep_hole` for skeletons or `keep_child_id` for refinements)
+        // enforces `KEEP_TIER_CHANGED` against its inherited `min_tier`.
         if input.commit_req.keep_child_id.is_some() && input.commit_req.allowed_tiers.is_empty() {
             let model_id = if ctx.leaf.model_id.trim().is_empty() {
                 "unknown"

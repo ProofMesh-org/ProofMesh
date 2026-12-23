@@ -193,6 +193,20 @@ fn verifies_signed_receipt_key_rotation_and_rejects_tampering() {
     let untrusted_view = sign_view(&req, &untrusted_pass, key_v1);
     assert!(verify_signed_status(&untrusted_view, &req, &[key_v1], "trusted-1").is_err());
 
+    for (field, value) in [
+        ("lease_id", json!("lease-other")),
+        ("lease_id", json!("lease-0000000000000000")),
+        ("lease_id", json!("lease-000000000000000A")),
+        ("failure_class", json!(true)),
+        ("outcome", json!("infra_fault")),
+        ("attempt", json!(0)),
+    ] {
+        let mut invalid = receipt.clone();
+        invalid[field] = value;
+        let invalid_view = sign_view(&req, &invalid, key_v1);
+        assert!(verify_signed_status(&invalid_view, &req, &[key_v1], "trusted-1").is_err());
+    }
+
     // `infra_fault` with `trusted: true` is permitted by pm-verifier-contract and yields `verified: false`.
     let mut infra_receipt = receipt;
     infra_receipt["outcome"] = json!("infra_fault");
@@ -262,13 +276,19 @@ async fn http_client_roundtrip_cross_host_trusted_and_draft_endpoints() {
     let signed_status_body = sign_view(&req, &receipt, receipt_key).to_string();
 
     let (trusted_url, trusted_reqs, trusted_handle) = spawn_scripted_http_server(vec![
-        (200, json!({"status": "enqueued"}).to_string()),
+        (
+            200,
+            json!({"status": "enqueued", "request_id": req.request_id}).to_string(),
+        ),
         (200, signed_status_body),
         // Lost enqueue acknowledgement, then a bound queue status.
         (502, String::new()),
         (200, json!({"request": req, "state":"queued"}).to_string()),
-        // A missing request cannot be treated as accepted.
-        (502, String::new()),
+        // An acknowledgement for another ID cannot stand in for this job.
+        (
+            200,
+            json!({"status":"replayed", "request_id":"unrelated"}).to_string(),
+        ),
         (404, String::new()),
     ]);
     let (draft_url, draft_reqs, draft_handle) = spawn_scripted_http_server(vec![
@@ -411,7 +431,10 @@ async fn http_client_same_host_plan_mode_writes_atomic_plan_and_calls_v1_enqueue
     let req = sample_request();
     let submit_token = "submit-secret-0123456789abcdef012345";
     let (trusted_url, trusted_reqs, trusted_handle) = spawn_scripted_http_server(vec![
-        (200, json!({"status": "enqueued"}).to_string()),
+        (
+            200,
+            json!({"status": "enqueued", "request_id": req.request_id}).to_string(),
+        ),
         (404, json!({"error": "unknown_request"}).to_string()),
     ]);
 

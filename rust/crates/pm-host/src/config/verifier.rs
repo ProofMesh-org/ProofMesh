@@ -304,6 +304,90 @@ pub(crate) fn parse_external_verifier(
     }))
 }
 
+/// Extra queues are independent of the default MCP verifier. One explicitly
+/// named project per lane, one authority per queue, no same-host plan paths.
+pub(crate) fn parse_delivery_verifiers(
+    lookup: &impl Fn(&str) -> Option<String>,
+    primary: Option<&ExternalVerifierConfig>,
+    pool: Option<&pm_service::live::ExternalVerifierPoolConfig>,
+) -> Result<Vec<(String, ExternalVerifierConfig)>, String> {
+    use pm_service::verifier::lanes::{build_tier, specialized, DELIVERY_LANES};
+    let mut urls = BTreeSet::new();
+    let mut workers = BTreeSet::new();
+    let mut secrets = BTreeSet::new();
+    if let Some(t) = primary.and_then(|cfg| cfg.trusted.as_ref()) {
+        if specialized(&t.capability) {
+            return Err("use PM_VERIFY_DELIVERY_LANES for project-scoped Lean capabilities".into());
+        }
+        urls.insert(t.url.clone());
+        workers.insert(t.worker_id.clone());
+        secrets.extend([t.submit_token.clone(), t.receipt_key.clone()]);
+        secrets.extend(t.fallback_receipt_keys.iter().cloned());
+    }
+    if let Some(d) = primary.and_then(|cfg| cfg.draft.as_ref()) {
+        secrets.insert(d.submit_token.clone());
+        urls.insert(d.url.clone());
+    }
+    if let Some(token) = pool.and_then(|cfg| cfg.token.as_ref()) {
+        secrets.insert(token.clone());
+    }
+    let Some(names) = nonempty(lookup, "PM_VERIFY_DELIVERY_LANES") else {
+        return Ok(Vec::new());
+    };
+    let mut routes = Vec::new();
+    for name in names.split(',').map(str::trim) {
+        let Some((_, cap)) = DELIVERY_LANES.iter().find(|(lane, _)| *lane == name) else {
+            return Err("unknown PM_VERIFY_DELIVERY_LANES entry".into());
+        };
+        if primary
+            .and_then(|cfg| cfg.trusted.as_ref())
+            .is_some_and(|t| t.capability == *cap)
+        {
+            return Err(format!("{name} is already handled by the primary verifier"));
+        }
+        let prefix = format!("PM_VERIFY_{name}_");
+        let project = nonempty(lookup, &format!("{prefix}PROJECT_ID"))
+            .filter(|p| is_valid_verifier_identifier(p) && !matches!(p.as_str(), "." | ".."))
+            .ok_or_else(|| format!("{prefix}PROJECT_ID must identify exactly one project"))?;
+        let env = nonempty(lookup, &format!("{prefix}ENVIRONMENT"))
+            .ok_or_else(|| format!("missing {prefix}ENVIRONMENT"))?;
+        if *cap == "lean4:module-build" && build_tier(&env) != Some(name) {
+            return Err(format!(
+                "{prefix}ENVIRONMENT does not bind the configured build tier"
+            ));
+        }
+        let config = parse_external_verifier(&|key| {
+            let suffix = key.strip_prefix("PM_VERIFY_")?;
+            match suffix {
+                "CAPABILITY" => Some((*cap).to_owned()),
+                "ENVIRONMENT" => Some(env.clone()),
+                _ => lookup(&format!("{prefix}{suffix}")),
+            }
+        })
+        .map_err(|err| format!("{name} queue: {err}"))?
+        .ok_or_else(|| format!("missing {name} queue"))?;
+        let t = config.trusted.as_ref().ok_or("missing trusted verifier")?;
+        if t.same_host_plans.is_some()
+            || !urls.insert(t.url.clone())
+            || !workers.insert(t.worker_id.clone())
+        {
+            return Err(format!(
+                "{name} requires an independent URL, worker and data-only payloads"
+            ));
+        }
+        for key in [&t.submit_token, &t.receipt_key]
+            .into_iter()
+            .chain(&t.fallback_receipt_keys)
+        {
+            if key.starts_with("pmt_") || !secrets.insert(key.clone()) {
+                return Err(format!("{name} requires independent service credentials"));
+            }
+        }
+        routes.push((project, config));
+    }
+    Ok(routes)
+}
+
 pub(crate) fn parse_verifier_pool(
     lookup: &impl Fn(&str) -> Option<String>,
 ) -> Result<Option<pm_service::live::ExternalVerifierPoolConfig>, String> {

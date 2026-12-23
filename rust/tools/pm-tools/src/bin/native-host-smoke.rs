@@ -90,7 +90,11 @@ async fn smoke(binary: &Path, dsn: &str, schema: &str) -> Result<()> {
         .into());
     }
     let retired_body: Value = retired.json().await?;
-    if retired_body["error"] != json!("route_not_taken_over") {
+    if retired_body["error"] != json!("route_retired")
+        || !retired_body["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("ProofMesh-Verifier"))
+    {
         return Err("POST /api/verifiers/heartbeat: unexpected error body".into());
     }
     println!("POST /api/verifiers/heartbeat 404 OK");

@@ -2,8 +2,8 @@
 
 use super::{contract_identifier, ExternalVerifierBridge};
 use crate::verifier::{
-    assembly::assemble_v4_lean_delivery,
-    client::{TrustedJobStatus, VerifierLeanPayload, VerifierRequestEnvelope},
+    client::{TrustedJobStatus, VerifierRequestEnvelope},
+    lanes::{assemble_delivery_lean, build_tier, specialized},
 };
 use pm_data::ExternalVerifierRepository;
 use pm_domain::{DeliveryVerificationCandidate, DomainError};
@@ -21,6 +21,31 @@ fn deterministic_v4_request_id(
     format!("v4-{}", &hash[..48])
 }
 
+fn envelope(
+    cand: &DeliveryVerificationCandidate,
+    environment: &str,
+    digest: &str,
+) -> VerifierRequestEnvelope {
+    VerifierRequestEnvelope {
+        schema_version: 1,
+        request_id: deterministic_v4_request_id(
+            &cand.project_id,
+            &cand.delivery_id,
+            &cand.capability,
+            environment,
+        ),
+        project_id: contract_identifier("proj", &cand.project_id),
+        bench_id: cand.bench_id.clone(),
+        manifest_version: cand.manifest_version.clone(),
+        work_id: contract_identifier("work", &cand.work_id),
+        work_version: cand.work_version,
+        delivery_id: contract_identifier("del", &cand.delivery_id),
+        capability: cand.capability.clone(),
+        environment_id: environment.to_owned(),
+        content_sha256: digest.to_owned(),
+    }
+}
+
 impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
     /// Background sweep dispatching and reconciling v4 project deliveries.
     /// Never blocks project collaboration or mutates `review_status`.
@@ -36,7 +61,25 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         let Some((trusted_cap, trusted_env)) = self.api.trusted_scope() else {
             return 0;
         };
-        if let Err(err) = self.repo.skip_superseded_delivery_verifications().await {
+        let project = self.delivery_project.as_deref();
+        if (specialized(trusted_cap) && project.is_none())
+            || (project.is_some() && !specialized(trusted_cap) && trusted_cap != "lean4:l1")
+        {
+            return 0;
+        }
+        let tier = if trusted_cap == "lean4:module-build" {
+            let Some(tier) = build_tier(trusted_env) else {
+                return 0;
+            };
+            Some(tier)
+        } else {
+            None
+        };
+        if let Err(err) = self
+            .repo
+            .skip_superseded_delivery_verifications(trusted_cap, project, tier)
+            .await
+        {
             tracing::warn!(error = %err, "failed to sweep superseded v4 delivery verifications");
         }
         if should_stop() {
@@ -44,7 +87,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         }
         let Ok(candidates) = self
             .repo
-            .list_active_delivery_verifications(trusted_cap, 64)
+            .list_active_delivery_verifications(trusted_cap, trusted_env, project, tier, 64)
             .await
         else {
             tracing::warn!("failed to list active v4 delivery verifications");
@@ -121,6 +164,14 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         trusted_cap: &str,
         trusted_env: &str,
     ) -> bool {
+        if cand.capability != trusted_cap
+            || self
+                .delivery_project
+                .as_deref()
+                .is_some_and(|p| p != cand.project_id)
+        {
+            return false;
+        }
         if cand.dispatch_state == "pending_dispatch" {
             // Never dispatch rejected (`needs_revision`) or superseded deliveries.
             if cand.review_status == "needs_revision"
@@ -140,67 +191,27 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             if !cand.bench_enabled
                 || cand.review_status != "pending"
                 || !matches!(cand.work_status.as_str(), "SUBMITTED" | "ACCEPTED")
-                || cand.capability != trusted_cap
             {
                 return false;
             }
-            let request_id = deterministic_v4_request_id(
-                &cand.project_id,
-                &cand.delivery_id,
-                &cand.capability,
-                trusted_env,
-            );
-            let dispatch_res = if cand.capability == "lean4:l1" {
-                match assemble_v4_lean_delivery(
-                    &cand.work_id,
+            let req = envelope(&cand, trusted_env, &cand.delivery_content_sha256);
+            let request_id = req.request_id.clone();
+            let dispatch_res = if req.capability == "lean4:l1" || specialized(&req.capability) {
+                match assemble_delivery_lean(
+                    req,
                     &cand.delivery_kind,
                     &cand.work_spec,
                     &cand.content,
                 ) {
-                    Ok(Some(assembled)) => {
-                        let req = VerifierRequestEnvelope {
-                            schema_version: 1,
-                            request_id: request_id.clone(),
-                            project_id: contract_identifier("proj", &cand.project_id),
-                            bench_id: cand.bench_id.clone(),
-                            manifest_version: cand.manifest_version.clone(),
-                            work_id: contract_identifier("work", &cand.work_id),
-                            work_version: cand.work_version,
-                            delivery_id: contract_identifier("del", &cand.delivery_id),
-                            capability: cand.capability.clone(),
-                            environment_id: trusted_env.to_owned(),
-                            content_sha256: assembled.content_sha256.clone(),
-                        };
-                        let payload = VerifierLeanPayload {
-                            request: req.clone(),
-                            source: assembled.source,
-                            signatures: vec![assembled.signature],
-                            allowed_imports: assembled.allowed_imports,
-                            target_module: None,
-                        };
-                        self.api
-                            .enqueue_trusted_lean(&payload)
-                            .await
-                            .map(|_| (req, assembled.content_sha256))
-                    }
-                    Ok(None) => {
-                        return self
-                            .record_v4_outcome(
-                                &cand.project_id,
-                                &cand.delivery_id,
-                                "skipped",
-                                "unverified",
-                                None,
-                                None,
-                            )
-                            .await;
-                    }
-                    Err(err) => {
+                    Ok(Some(payload)) => self
+                        .api
+                        .enqueue_trusted_lean(&payload)
+                        .await
+                        .map(|_| payload.request),
+                    Ok(None) | Err(_) => {
                         tracing::warn!(
-                            project_id = %cand.project_id,
-                            delivery_id = %cand.delivery_id,
-                            error = %err,
-                            "v4 Lean delivery rejected during assembly; keeping unverified"
+                            project_id = %cand.project_id, delivery_id = %cand.delivery_id,
+                            "no matching frozen Lean input; keeping delivery unverified"
                         );
                         return self
                             .record_v4_outcome(
@@ -214,9 +225,9 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                             .await;
                     }
                 }
-            } else if cand.capability == "lean4:l1-glue" {
-                // Glue decomposition assembly is not supported by leaf verifier;
-                // skip cleanly instead of blocking the queue.
+            } else if req.capability.starts_with("lean4:") {
+                // Glue requires a decomposition context. Never downgrade an
+                // unknown Lean capability to a generic Runner request.
                 return self
                     .record_v4_outcome(
                         &cand.project_id,
@@ -228,27 +239,11 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     )
                     .await;
             } else {
-                let req = VerifierRequestEnvelope {
-                    schema_version: 1,
-                    request_id: request_id.clone(),
-                    project_id: contract_identifier("proj", &cand.project_id),
-                    bench_id: cand.bench_id.clone(),
-                    manifest_version: cand.manifest_version.clone(),
-                    work_id: contract_identifier("work", &cand.work_id),
-                    work_version: cand.work_version,
-                    delivery_id: contract_identifier("del", &cand.delivery_id),
-                    capability: cand.capability.clone(),
-                    environment_id: trusted_env.to_owned(),
-                    content_sha256: cand.delivery_content_sha256.clone(),
-                };
-                self.api
-                    .enqueue_trusted_request(&req)
-                    .await
-                    .map(|_| (req, cand.delivery_content_sha256.clone()))
+                self.api.enqueue_trusted_request(&req).await.map(|_| req)
             };
 
             match dispatch_res {
-                Ok((req, verifier_sha)) => match serde_json::to_string(&req) {
+                Ok(req) => match serde_json::to_string(&req) {
                     Ok(req_json) => {
                         match self
                             .repo
@@ -258,7 +253,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                                 trusted_env,
                                 &request_id,
                                 &req_json,
-                                &verifier_sha,
+                                &req.content_sha256,
                             )
                             .await
                         {
@@ -311,31 +306,23 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         }
 
         // `dispatched`: poll status and persist signed verdict.
-        let Some(raw_req) = cand.verifier_request_json.as_deref() else {
-            return self
-                .record_v4_outcome(
-                    &cand.project_id,
-                    &cand.delivery_id,
-                    "exhausted",
-                    "unverified",
-                    Some("infra_fault"),
-                    None,
-                )
-                .await;
-        };
-        let Ok(req) = serde_json::from_str::<VerifierRequestEnvelope>(raw_req) else {
-            return self
-                .record_v4_outcome(
-                    &cand.project_id,
-                    &cand.delivery_id,
-                    "exhausted",
-                    "unverified",
-                    Some("infra_fault"),
-                    None,
-                )
-                .await;
-        };
-        if cand.verifier_content_sha256.as_deref() != Some(req.content_sha256.as_str()) {
+        let digest = cand.verifier_content_sha256.as_deref().unwrap_or_default();
+        let req = envelope(&cand, trusted_env, digest);
+        // Compare the persisted envelope against the delivery before allowing
+        // a network lookup. A valid MAC for another row is not evidence here.
+        if cand.environment_id != trusted_env
+            || cand.verifier_request_id != req.request_id
+            || digest.len() != 64
+            || !digest
+                .bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+            || cand
+                .verifier_request_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<VerifierRequestEnvelope>(raw).ok())
+                .as_ref()
+                != Some(&req)
+        {
             return self
                 .record_v4_outcome(
                     &cand.project_id,
@@ -369,7 +356,12 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 receipt_json,
                 ..
             }) => {
-                let verification_status = if verified { "verified" } else { "unverified" };
+                // Audit/build/preflight/certificate evidence never promotes a PM proof.
+                let verification_status = if verified && trusted_cap == "lean4:l1" {
+                    "verified"
+                } else {
+                    "unverified"
+                };
                 self.record_v4_outcome(
                     &cand.project_id,
                     &cand.delivery_id,

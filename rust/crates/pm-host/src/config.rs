@@ -106,6 +106,7 @@ pub struct HostConfig {
     pub max_active_leases_per_member: Option<i64>,
     pub planner_can_create_tasks: bool,
     pub external_verifier: Option<ExternalVerifierConfig>,
+    pub delivery_verifiers: Vec<(String, ExternalVerifierConfig)>,
     pub verifier_pool: Option<pm_service::live::ExternalVerifierPoolConfig>,
 }
 
@@ -466,13 +467,19 @@ impl HostConfig {
         };
         let external_verifier = verifier::parse_external_verifier(&lookup)?;
         let verifier_pool = verifier::parse_verifier_pool(&lookup)?;
+        let delivery_verifiers = verifier::parse_delivery_verifiers(
+            &lookup,
+            external_verifier.as_ref(),
+            verifier_pool.as_ref(),
+        )?;
         let background_tasks = match lookup("PROOFMESH_RUST_BACKGROUND_TASKS")
             .map(|value| value.trim().to_lowercase())
         {
             None => {
                 database_url.is_some()
                     && (routes.contains(&RouteGroup::Mcp)
-                        || (routes.contains(&RouteGroup::Projects) && external_verifier.is_some()))
+                        || (routes.contains(&RouteGroup::Projects)
+                            && (external_verifier.is_some() || !delivery_verifiers.is_empty())))
             }
             Some(value) => match value.as_str() {
                 "1" | "true" | "yes" | "on" => true,
@@ -552,6 +559,7 @@ impl HostConfig {
             max_active_leases_per_member,
             planner_can_create_tasks,
             external_verifier,
+            delivery_verifiers,
             verifier_pool,
         })
     }

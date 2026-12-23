@@ -1,7 +1,11 @@
-//! One-shot, explicitly scoped, read-only PM bridge to the offline verifier queue.
+//! One-shot, explicitly scoped offline or trusted queue comparison. PM access stays read-only.
 #[path = "verifier_shadow/remote.rs"]
 mod remote;
 use pm_domain::projects::BenchManifest;
+use pm_service::verifier::{
+    lanes::{assemble_delivery_lean, specialized},
+    VerifierRequestEnvelope,
+};
 use reqwest::blocking::Client;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -22,10 +26,30 @@ struct Scope {
     bench_id: String,
     capability: String,
     environment_id: String,
+    /// Explicit opt-in. Legacy scopes never transmit delivery content.
+    #[serde(default)]
+    send_lean_payload: bool,
+    #[serde(default)]
+    reference: Option<Reference>,
     #[serde(default)]
     verifier: PathBuf,
     #[serde(default)]
     state_dir: PathBuf,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Reference {
+    request: VerifierRequestEnvelope,
+    outcome: String,
+}
+
+fn compare(result: &mut Value, expected: &str) {
+    result["comparison"] = json!(match result["outcome"].as_str() {
+        Some(actual @ ("passed" | "failed")) if actual == expected => "agrees",
+        Some("passed" | "failed") => "differs",
+        _ => "inconclusive",
+    });
 }
 
 fn id(value: &str) -> bool {
@@ -259,6 +283,12 @@ fn run() -> Result<Value> {
     {
         return Err("invalid scope, path or delivery id");
     }
+    if !remote && (scope.send_lean_payload || scope.reference.is_some()) {
+        return Err("payload comparison requires dispatch or receipt");
+    }
+    if remote && specialized(&scope.capability) && !scope.send_lean_payload {
+        return Err("explicit send_lean_payload opt-in required for this lane");
+    }
     let token = std::env::var("PM_SHADOW_TOKEN")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -280,10 +310,40 @@ fn run() -> Result<Value> {
         .filter(|s| id(s))
         .ok_or("invalid work id")?;
     let w = get(&client, &format!("{project}/work/{work}"), &token)?;
-    let request = envelope(&scope, delivery_id, &d, &w)?;
+    let mut request = envelope(&scope, delivery_id, &d, &w)?;
+    let mut payload = None;
+    if scope.send_lean_payload {
+        let prepared = assemble_delivery_lean(
+            serde_json::from_value(request.clone()).map_err(|_| "invalid Lean request")?,
+            d["kind"].as_str().ok_or("missing kind")?,
+            &w["spec"],
+            d["content"].as_str().ok_or("missing content")?,
+        )
+        .map_err(|_| "rejected Lean input")?
+        .ok_or("no matching frozen Lean input")?;
+        request = json!(prepared.request);
+        payload = Some(json!(prepared));
+    }
+    if let Some(reference) = &scope.reference {
+        if json!(reference.request) != request
+            || !matches!(reference.outcome.as_str(), "passed" | "failed")
+        {
+            return Err("reference outcome or binding mismatch");
+        }
+    }
     let response = match op.as_str() {
-        "dispatch" => remote::call(&client, "enqueue", &request)?,
-        "receipt" => return remote::call(&client, "status", &request),
+        "dispatch" => remote::call(&client, "enqueue", &request, payload.as_ref())?,
+        "receipt" => {
+            let mut result = remote::call(&client, "status", &request, None)?;
+            if scope.send_lean_payload {
+                result["verification_status"] = json!("unverified");
+                result["primary_status"] = d["verification_status"].clone();
+            }
+            if let Some(reference) = &scope.reference {
+                compare(&mut result, &reference.outcome);
+            }
+            return Ok(result);
+        }
         _ => invoke(&scope, op, &request)?,
     };
     if op == "status" {
@@ -294,9 +354,11 @@ fn run() -> Result<Value> {
     {
         return Err("invalid enqueue acknowledgement");
     }
-    Ok(
-        json!({"request_id":request["request_id"],"status":response["status"],"verification_status":"unverified"}),
-    )
+    let mut result = json!({"request_id":request["request_id"],"status":response["status"],"verification_status":"unverified"});
+    if scope.send_lean_payload {
+        result["request"] = request;
+    }
+    Ok(result)
 }
 fn main() -> std::process::ExitCode {
     match run() {
@@ -322,6 +384,8 @@ mod tests {
             bench_id: "bench".into(),
             capability: "example:probe".into(),
             environment_id: "env".into(),
+            send_lean_payload: false,
+            reference: None,
             verifier: "bin".into(),
             state_dir: "state".into(),
         };
@@ -339,6 +403,22 @@ mod tests {
         d["review_status"] = json!("pending");
         (scope, d, w)
     }
+    #[test]
+    fn comparison_requires_a_terminal_verdict_and_never_promotes() {
+        for (outcome, expected) in [
+            (json!("passed"), "agrees"),
+            (json!("failed"), "differs"),
+            (json!("not_run"), "inconclusive"),
+            (json!("infra_fault"), "inconclusive"),
+            (Value::Null, "inconclusive"),
+        ] {
+            let mut result = json!({"outcome":outcome, "verification_status":"unverified"});
+            compare(&mut result, "passed");
+            assert_eq!(result["comparison"], expected);
+            assert_eq!(result["verification_status"], "unverified");
+        }
+    }
+
     #[test]
     fn scope_and_current_delivery_are_required() {
         let (mut scope, mut d, w) = sample();

@@ -7,6 +7,7 @@
 
 pub mod assembly;
 pub mod client;
+pub mod lanes;
 pub mod reconciler;
 
 use async_trait::async_trait;

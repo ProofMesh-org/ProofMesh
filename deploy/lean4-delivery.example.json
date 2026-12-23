@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "bench_id": "lean4-proof",
+  "display_name": "Lean 4 证明研究台（受信验证试点）",
+  "version": "0.1.0-verifier.1",
+  "work_kinds": {
+    "theorem_node": {
+      "label": "theorem_node"
+    },
+    "module": {
+      "label": "module"
+    }
+  },
+  "delivery_kinds": {
+    "leaf_proof": {
+      "auto_verify_capability": "lean4:l1",
+      "auto_accept_on_verify_pass": false,
+      "capabilities": [
+        "lean4:axioms",
+        "lean4:l2",
+        "lean4:certificate"
+      ]
+    },
+    "decomposition": {
+      "auto_verify_capability": "lean4:l1-glue",
+      "auto_accept_on_verify_pass": false
+    },
+    "audit": {
+      "auto_verify_capability": "lean4:axioms",
+      "auto_accept_on_verify_pass": false
+    },
+    "preflight": {
+      "auto_verify_capability": "lean4:l2",
+      "auto_accept_on_verify_pass": false
+    },
+    "module_build": {
+      "auto_verify_capability": "lean4:module-build",
+      "auto_accept_on_verify_pass": false
+    },
+    "certificate": {
+      "auto_verify_capability": "lean4:certificate",
+      "auto_accept_on_verify_pass": false
+    }
+  }
+}

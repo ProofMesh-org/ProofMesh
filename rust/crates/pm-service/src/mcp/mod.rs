@@ -115,6 +115,8 @@ pub struct McpConfig {
     pub observed_verifier_ready: bool,
     pub planner_tools: Option<Arc<dyn PlannerToolsBackend>>,
     pub external_verifier: Option<Arc<dyn crate::verifier::ExternalVerifierRuntime>>,
+    /// Shared in-memory presence TTL tracker (#1093); heartbeats never touch PG.
+    pub presence: Arc<crate::presence::PresenceTracker>,
 }
 
 impl std::fmt::Debug for McpConfig {
@@ -146,6 +148,7 @@ impl Default for McpConfig {
             observed_verifier_ready: false,
             planner_tools: None,
             external_verifier: None,
+            presence: Arc::new(crate::presence::PresenceTracker::default()),
         }
     }
 }
@@ -167,6 +170,11 @@ impl McpConfig {
         verifier: Arc<dyn crate::verifier::ExternalVerifierRuntime>,
     ) -> Self {
         self.external_verifier = Some(verifier);
+        self
+    }
+
+    pub fn with_presence_tracker(mut self, tracker: Arc<crate::presence::PresenceTracker>) -> Self {
+        self.presence = tracker;
         self
     }
 }
@@ -784,6 +792,51 @@ fn parse_child_specs(args: &Value) -> Result<Vec<ChildNodeSpec>, DomainError> {
     Ok(out)
 }
 
+/// Resolve the optional `keep_child_id` of a refinement request.
+///
+/// The retained child must be one of the children created by this request and
+/// never a `shared_child_ids` entry. Skeleton-only retained-lease options are
+/// rejected explicitly instead of being silently ignored in refinement mode.
+fn parse_refinement_keep_child_id(
+    args: &Value,
+    children: &[ChildNodeSpec],
+    shared_child_ids: &[String],
+) -> Result<Option<String>, DomainError> {
+    if args.get("keep_hole").is_some_and(|v| !v.is_null()) {
+        return Err(DomainError::BadRequest(
+            "keep_hole is only valid for decompose_node(mode=\"skeleton\")".into(),
+        ));
+    }
+    if let Some(value) = args.get("keep_fallback").filter(|v| !v.is_null()) {
+        let fallback = value
+            .as_str()
+            .ok_or_else(|| DomainError::BadRequest("keep_fallback must be a string".into()))?;
+        if fallback != "rollback" {
+            return Err(DomainError::BadRequest(
+                "keep_fallback is only supported with keep_hole in decompose_node(mode=\"skeleton\")"
+                    .into(),
+            ));
+        }
+    }
+    let Some(keep_child_id) = optional_nonempty_str(args, "keep_child_id")? else {
+        return Ok(None);
+    };
+    if shared_child_ids
+        .iter()
+        .any(|id| id.as_str() == keep_child_id)
+    {
+        return Err(DomainError::BadRequest(
+            "keep_child_id must name a child in child_specs, not shared_child_ids".into(),
+        ));
+    }
+    if !children.iter().any(|c| c.node_id.as_str() == keep_child_id) {
+        return Err(DomainError::BadRequest(
+            "keep_child_id must name a child in child_specs".into(),
+        ));
+    }
+    Ok(Some(keep_child_id.to_string()))
+}
+
 mod dispatch;
 mod knowledge;
 
@@ -810,6 +863,9 @@ fn native_error_to_domain(err: NativeToolError) -> DomainError {
         NativeToolError::Rpc(_, msg) => DomainError::BadRequest(msg),
     }
 }
+
+#[cfg(test)]
+mod refinement_tests;
 
 impl From<DomainError> for NativeToolError {
     fn from(value: DomainError) -> Self {

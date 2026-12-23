@@ -5,7 +5,7 @@
 //! - Locks the task before reading its live graph, both before queueing glue
 //!   and when committing a completed verification under READ COMMITTED.
 //! - Enforces `hole_dependencies` subset validation against parent `depends_on` and
-//!   full `keep_hole` lease governance (`GOLDBACH_STANDBY`, `GLOBAL_SCHEDULE`,
+//!   full retained-child lease governance (`GOLDBACH_STANDBY`, `GLOBAL_SCHEDULE`,
 //!   `prover_instances` draining/concurrency, `max_active_leases_per_member`, and
 //!   `KEEP_TIER_CHANGED`).
 
@@ -66,6 +66,8 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
     }
     let req = &request;
     let started = Instant::now();
+
+    validate_keep_fallback(req)?;
 
     // A retained child is a new lease. Fence against removal before locking
     // nodes so its cleanup cannot miss a concurrent parent-to-child transfer.
@@ -211,6 +213,13 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
         }
         unique_shared.push(shared_id.clone());
     }
+    if let Some(ref keep_id) = req.keep_child_id {
+        if unique_shared.iter().any(|id| id == keep_id) {
+            return Err(DataError::Conflict(
+                "keep_child_id must name a newly created child, not a shared child".into(),
+            ));
+        }
+    }
 
     graph::validate(tx, &parent.task_id, req, &unique_shared).await?;
 
@@ -307,7 +316,8 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
         .execute(&mut **tx)
         .await?;
 
-    // 7. Optional atomic `keep_hole` child lease with full lease governance.
+    // 7. Optional atomic retained-child lease (`keep_hole` for skeletons or
+    //    `keep_child_id` for refinements) with full lease governance.
     let mut kept_claim = None;
     let mut keep_status = None;
     let mut keep_reason = None;
@@ -343,9 +353,13 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
 
         if let Some(reason) = soft_blocker {
             if req.keep_fallback == "rollback" {
+                let retry_hint = if req.operation == "submit_skeleton" {
+                    "retry without keep_hole or with keep_fallback=open"
+                } else {
+                    "refinement rolled back; retry without keep_child_id"
+                };
                 return Err(DataError::Conflict(format!(
-                    "{reason}: parent lease retained; retry without keep_hole or with \
-                     keep_fallback=open"
+                    "{reason}: parent lease retained; {retry_hint}"
                 )));
             }
             keep_status = Some("OPEN".into());
@@ -545,3 +559,66 @@ SELECT EXISTS(
     SELECT 1 FROM nodes
     WHERE claimed_by = $1 AND status = 'LEASED' AND lease_expires_at > $2
 )";
+
+// Fail closed on an unrecognized `keep_fallback` instead of treating every
+// non-`rollback` value as `open`; `open` is a skeleton-only fallback.
+fn validate_keep_fallback(req: &CommitDecompositionRequest) -> Result<(), DataError> {
+    if req.keep_child_id.is_some() {
+        match req.keep_fallback.as_str() {
+            "rollback" => {}
+            "open" if req.operation == "submit_skeleton" => {}
+            other => {
+                return Err(DataError::Conflict(format!(
+                    "invalid keep_fallback {other:?} for {}: expected rollback, or open with \
+                     submit_skeleton",
+                    req.operation
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(
+        operation: &str,
+        fallback: &str,
+        keep_child_id: Option<&str>,
+    ) -> CommitDecompositionRequest {
+        CommitDecompositionRequest {
+            operation: operation.into(),
+            keep_child_id: keep_child_id.map(str::to_string),
+            keep_fallback: fallback.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn keep_fallback_fails_closed_except_skeleton_open() {
+        for (operation, fallback, keep_child_id, ok) in [
+            ("submit_skeleton", "rollback", Some("c1"), true),
+            ("submit_skeleton", "open", Some("c1"), true),
+            ("submit_refinement", "rollback", Some("c1"), true),
+            ("submit_refinement", "open", Some("c1"), false),
+            ("submit_refinement", "bogus", Some("c1"), false),
+            ("submit_skeleton", "bogus", Some("c1"), false),
+            ("submit_refinement", "", Some("c1"), false),
+            ("submit_refinement", "bogus", None, true),
+        ] {
+            let req = request(operation, fallback, keep_child_id);
+            let result = validate_keep_fallback(&req);
+            assert_eq!(
+                result.is_ok(),
+                ok,
+                "{operation} {fallback} {keep_child_id:?} => {result:?}"
+            );
+            if !ok {
+                let message = result.unwrap_err().to_string();
+                assert!(message.contains("invalid keep_fallback"), "{message}");
+            }
+        }
+    }
+}

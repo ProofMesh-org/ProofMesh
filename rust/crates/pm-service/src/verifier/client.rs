@@ -292,6 +292,16 @@ pub fn is_valid_lean_toolchain(value: &str) -> bool {
     }
 }
 
+fn valid_lease_id(value: &str) -> bool {
+    value.strip_prefix("lease-").is_some_and(|seq| {
+        seq.len() == 16
+            && seq
+                .bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+            && seq != "0000000000000000"
+    })
+}
+
 /// Verifies a `/v1/status` response from `pm-verifier-server` against the
 /// expected 11-field request, trusted worker identity, and HMAC-SHA256 signing
 /// keys (primary + optional rotated fallback keys).
@@ -357,10 +367,9 @@ pub fn verify_signed_status(
         || !fields.iter().all(|(k, v)| receipt.get(k) == Some(v))
         || receipt["worker_id"].as_str() != Some(expected_worker_id)
         || receipt["epoch"].as_u64().unwrap_or(0) == 0
-        || !receipt["lease_id"]
-            .as_str()
-            .is_some_and(is_valid_verifier_identifier)
-        || receipt["attempt"].as_u64().unwrap_or(0) == 0
+        || !receipt["lease_id"].as_str().is_some_and(valid_lease_id)
+        || !matches!(receipt["attempt"].as_u64(), Some(1..=0xffff_ffff))
+        || !(receipt["failure_class"].is_null() || receipt["failure_class"].is_string())
         || receipt["attempt"] != view["attempts"]
     {
         return Err(DomainError::Internal(
@@ -381,7 +390,8 @@ pub fn verify_signed_status(
         // Lab Runner passes are valid experiment outcomes, not verified proofs.
         ("passed", true, None) => super::is_lean_l1_capability(&expected_request.capability),
         ("failed", true, Some("proof_rejected")) => false,
-        ("not_run", false, _) | ("infra_fault", _, _) => false,
+        ("not_run", false, None)
+        | ("infra_fault", _, Some("resource_limit" | "timeout" | "environment")) => false,
         _ => {
             return Err(DomainError::Internal(
                 "external verifier receipt has invalid outcome/trust combination".into(),
@@ -632,7 +642,12 @@ impl HttpExternalVerifier {
         let url = format!("{}/v1/{endpoint}", cfg.url);
         let error = match self.post_json(&url, &cfg.submit_token, body).await {
             Ok((200..=202, reply)) => {
-                return Ok(reply["status"].as_str().unwrap_or("enqueued").to_owned());
+                if let Some(status @ ("enqueued" | "replayed")) = reply["status"].as_str() {
+                    if reply["request_id"] == request.request_id {
+                        return Ok(status.to_owned());
+                    }
+                }
+                DomainError::ServiceUnavailable("invalid verifier enqueue acknowledgement".into())
             }
             Ok((409, _)) => {
                 return Err(DomainError::Conflict(

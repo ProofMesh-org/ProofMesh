@@ -1182,6 +1182,7 @@ dependencies = [
  "hex",
  "hmac",
  "pm-domain",
+ "pm-service",
  "regex",
  "regex-automata",
  "reqwest",

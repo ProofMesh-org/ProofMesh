@@ -668,6 +668,49 @@ async fn maintenance_mode_matrix_blocks_every_group_except_admin_toggle() {
 }
 
 #[tokio::test]
+async fn retired_endpoints_give_static_migration_guidance_without_accepting_writes() {
+    let app = build_router(full_wired_state(&RouteGroup::ALL));
+    for (req, hint) in [
+        (request("/api/github/join"), "/account"),
+        (post_json("/api/github/join", None, json!({})), "/account"),
+        (
+            post_json(
+                "/api/invites/redeem?code=test-marker",
+                None,
+                json!({"code":"test-marker"}),
+            ),
+            "/account",
+        ),
+        (request("/api/verifiers/admission"), "ProofMesh-Verifier"),
+        (
+            post_json("/api/verifiers/admission", None, json!({})),
+            "ProofMesh-Verifier",
+        ),
+        (
+            post_json("/api/verifiers/heartbeat", Some("test-marker"), json!({})),
+            "ProofMesh-Verifier",
+        ),
+    ] {
+        let (status, _, body) = call(app.clone(), req).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let payload = json(&body);
+        assert_eq!(payload["error"], "route_retired");
+        assert!(payload["message"].as_str().unwrap().contains(hint));
+        assert!(!payload.to_string().contains("test-marker"));
+    }
+
+    for path in [
+        "/api/verifiers/heartbeat",
+        "/api/invites/redeem",
+        "/api/github/join/other",
+    ] {
+        let (status, _, body) = call(app.clone(), request(path)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(json(&body)["error"], "route_not_taken_over");
+    }
+}
+
+#[tokio::test]
 async fn retired_oauth21_and_cutover_1e_routes_are_not_mounted() {
     let app = build_router(full_wired_state(&RouteGroup::ALL));
     for req in [
@@ -679,8 +722,6 @@ async fn retired_oauth21_and_cutover_1e_routes_are_not_mounted() {
         post_json("/oauth/token", None, json!({})),
         post_json("/oauth/revoke", None, json!({})),
         request_with_token("/api/me/oauth-tokens", "member"),
-        post_json("/api/github/join", None, json!({})),
-        post_json("/api/invites/redeem", None, json!({})),
         request_with_token("/api/admin/invites", "admin"),
         post_json("/api/admin/invites", Some("admin"), json!({})),
         post_json(
@@ -711,7 +752,6 @@ async fn retired_oauth21_and_cutover_1e_routes_are_not_mounted() {
 async fn retired_verifier_routes_are_not_mounted() {
     let app = build_router(full_wired_state(&RouteGroup::ALL));
     for req in [
-        post_json("/api/verifiers/heartbeat", Some("verifier"), json!({})),
         post_json("/api/verifiers/jobs/claim", Some("verifier"), json!({})),
         post_json(
             "/api/verifiers/jobs/vj_001/heartbeat",

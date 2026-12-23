@@ -34,7 +34,7 @@ codex mcp add proofmesh --url http://127.0.0.1:8788/mcp --bearer-token-env-var P
 用 create_task 建题。演练可取 module_name=Conjectures.Demo.Solo，frozen_statement="2 + 2 ≤ 6"，子题 lowerStep 为 "2 + 2 ≤ 4"，upperStep 为 "4 ≤ 6"，glue_proof 为 "by exact Nat.le_trans lowerStep upperStep"。给子题用全新 ID，并同步修改胶水。把同一 task_id 给各窗口，通过 set_node_guidance 写下思路。每个窗口 claim_node 一个开放子题并 submit_proof；这两个例子的证明项都可用 "by decide"。主窗口也可以随时用 replan_node 直接证明或重拆节点，最后用 get_merged_proof 和 get_task_credits 取结果。
 ```
 
-邀请朋友时，先用自己的数据库创建并兑换一枚 Admin 邀请，或使用现有管理员令牌。登录控制台生成成员邀请，再通过团队 HTTPS 地址分享。首次签发动态令牌后，本地窗口也需要令牌；请为自己的窗口配置对应成员身份。
+团队成员通过站点的 [v4 接入指南](MEMBER_ONBOARDING.md) 完成 GitHub 授权和客户端配置。未开放注册的团队请先联系管理员。Planner 权限由管理员授予。请勿在群聊中分享凭据。
 
 ## 角色 1：Prover（证明成员 · 5 分钟上手）
 

@@ -296,22 +296,12 @@ pub(super) fn build_task_overview_payload(
             seq: 0,
         })
         .collect();
-    let mut task_solvability = solvability(
+    let task_solvability = solvability(
         &summary_record,
         &summary_nodes,
         evidence,
         Some(&bundle.failure_history),
     );
-    if task_solvability.open_nodes == 0
-        && matches!(
-            t.status.as_str(),
-            "MERGED" | "PREFLIGHT_PASSED" | "GOLDBACH_PROVED"
-        )
-    {
-        task_solvability.ready = true;
-        task_solvability.tags = vec!["solvable".into()];
-        task_solvability.blockers = Some(Vec::new());
-    }
 
     let mut cache_by_node: BTreeMap<&str, Vec<&OverviewNegativeCacheRecord>> = BTreeMap::new();
     let mut negative_cache_by_id: HashMap<i64, &OverviewNegativeCacheRecord> = HashMap::new();

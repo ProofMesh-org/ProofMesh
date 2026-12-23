@@ -717,6 +717,16 @@ pub fn assemble_v4_lean_delivery(
     if delivery_kind != "leaf_proof" {
         return Ok(None);
     }
+    assemble_frozen_leaf(work_id, work_spec, content)
+}
+
+/// Specialized manifest kinds can request separate evidence for this same
+/// leaf format. Their delivery kind is never treated as a primary L1 proof.
+pub(super) fn assemble_frozen_leaf(
+    work_id: &str,
+    work_spec: &Value,
+    content: &str,
+) -> Result<Option<AssembledLeanLeaf>, DomainError> {
     let Some(authoritative_raw) = work_spec
         .get("frozen_statement")
         .or_else(|| work_spec.get("statement"))

@@ -193,7 +193,7 @@ fn contract(name: &str, is_planner: bool) -> Contract {
             child["properties"]["hypothesis_changes"] = strings();
             child["properties"]["planner_guidance"] = json!({"type":"string"});
             (
-                "Decompose a leased node using a skeleton with 1–8 named holes (mode='skeleton'; requires skeleton_proof, lease_epoch, submission_id) or explicit glue with 2–4 total children (mode='refinement'; requires glue_proof, child_specs). If glue is pending, retry with the original arguments.",
+                "Decompose a leased node using a skeleton with 1–8 named holes (mode='skeleton'; requires skeleton_proof, lease_epoch, submission_id; optional keep_hole and keep_fallback) or explicit glue with 2–4 total children (mode='refinement'; requires glue_proof, child_specs; optional keep_child_id naming one new child_specs node, never a shared child). Skeleton-only keep_hole and non-default keep_fallback are rejected in refinement mode. If glue is pending, retry with the original arguments.",
                 &["mode","node_id"],
                 json!({
                     "mode":{"type":"string","enum":["skeleton","refinement"]},
@@ -205,6 +205,7 @@ fn contract(name: &str, is_planner: bool) -> Contract {
                     "default_difficulty":{"type":"string","enum":["chore","normal"],"default":"chore"},
                     "keep_fallback":{"type":"string","enum":["rollback","open"],"default":"rollback"},
                     "keep_hole":nonempty(),
+                    "keep_child_id":nonempty(),
                     "hole_dependencies":hole_map("Map hole names to parent dependency IDs.",strings()),
                     "lease_epoch":epoch(), "submission_id":submission_id(), "version":epoch(),
                 }),

@@ -1,4 +1,5 @@
 mod github_account_pg;
+mod presence_pg;
 mod verifiers_admin_pg;
 
 use std::collections::BTreeMap;
@@ -103,6 +104,7 @@ fn unwired_config() -> HostConfig {
         max_active_leases_per_member: None,
         planner_can_create_tasks: true,
         external_verifier: None,
+        delivery_verifiers: Vec::new(),
         verifier_pool: None,
     }
 }

@@ -30,7 +30,16 @@ git merge-base --is-ancestor "$previous" "$GITHUB_SHA"
 stage="$work/release"
 mkdir "$stage"
 archive=candidate/production-host/pm-host-release.tar.gz
+kit=candidate/production-host-verifier-lanes/pm-verifier-lanes-linux-amd64.tar.gz
+expected_lanes=${EXPECTED_VERIFY_LANES:-}
+live=https://proofmesh.goldbach.tech
+bash scripts/check_verifier_lanes.sh "$expected_lanes" "$live" --validate-only
+(cd "$(dirname "$kit")" && sha256sum -c pm-verifier-lanes-linux-amd64.tar.gz.sha256)
+tar -xOf "$kit" ./bundle.json | jq -e --arg engine "$GITHUB_SHA" \
+  --arg verifier "$(jq -er .verifier.commit tests/cross_repo/workbenches-v1.json)" \
+  '.engine == $engine and .verifier == $verifier'
 tar -xzf "$archive" -C "$stage" ./bin ./worker
+tar -xOf "$kit" ./bin/pm-worker | cmp - "$stage/worker/pm-worker"
 cp proofmesh/schema/sql/manifest.json "$stage/"
 cp -R candidate/production-web "$stage/web"
 mkdir "$stage/client"
@@ -104,6 +113,7 @@ jq --arg engine "$GITHUB_SHA" --arg version "$VERSION" --arg image "$IMAGE" --ar
 require_tip
 tar -czf - -C "$stage" . | remote host "$previous" "$GITHUB_SHA"
 # The receiver verifies the running executable, loopback and public APIs before returning.
+bash scripts/check_verifier_lanes.sh "$expected_lanes" "$live"
 require_tip
 GIT_DIR="$work/client.git" client_git push "$client_repo" "$client_commit:$channel"
 base=https://raw.githubusercontent.com/ProofMesh-org/proofmesh-client/v3-dist
@@ -130,10 +140,13 @@ if [[ $(gh release view "$tag" --json isDraft --jq .isDraft) == true ]]; then
   test "$(gh release view "$tag" --json targetCommitish --jq .targetCommitish)" = "$GITHUB_SHA"
   cp "$archive" "$work/proofmesh-engine-$VERSION-linux-amd64.tar.gz"
   gh release upload "$tag" "$work/proofmesh-engine-$VERSION-linux-amd64.tar.gz" \
+    "$kit" "$kit.sha256" \
     "$stage"/worker/{pm-worker,pm-worker.sha256,worker-bundle.json} "$stage/release.json" --clobber
   gh release edit "$tag" --draft=false --latest
 fi
 test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)" = "$GITHUB_SHA"
 test "$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)" = "$tag"
 gh release download "$tag" --pattern release.json --output - | cmp - "$stage/release.json"
+gh release download "$tag" --pattern "${kit##*/}" --output - | cmp - "$kit"
+gh release download "$tag" --pattern "${kit##*/}.sha256" --output - | cmp - "$kit.sha256"
 cat "$stage/release.json" >> "$GITHUB_STEP_SUMMARY"
