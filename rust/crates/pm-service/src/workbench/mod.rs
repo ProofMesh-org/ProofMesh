@@ -329,26 +329,6 @@ pub(crate) fn solvability(
     }
 }
 
-async fn catalogue_entry<R: TaskRepository>(
-    repo: &R,
-    task: TaskSummaryRecord,
-    now: f64,
-    evidence: &dyn ImportEvidence,
-) -> Result<TaskCatalogueEntry, DomainError> {
-    let nodes = if task.open_nodes > 0 {
-        repo.list_task_nodes(&task.task_id, now)
-            .await
-            .map_err(DataError::into_domain)?
-    } else {
-        vec![]
-    };
-    let failures = repo
-        .task_failure_history(&task.task_id, now)
-        .await
-        .map_err(DataError::into_domain)?;
-    Ok(summary(task, &nodes, evidence, Some(&failures)))
-}
-
 pub(crate) fn summary(
     mut task: TaskSummaryRecord,
     nodes: &[NodeSummaryRecord],
@@ -397,14 +377,20 @@ impl<R: TaskRepository> WorkbenchService<R> {
                 None
             },
         };
-        let mut tasks = vec![];
-        for t in self
+        let (summaries, nodes, failures) = self
             .repo
-            .task_summaries(now, &filter)
+            .task_catalogue(now, &filter)
             .await
-            .map_err(DataError::into_domain)?
-        {
-            let entry = catalogue_entry(&self.repo, t, now, self.evidence.as_ref()).await?;
+            .map_err(DataError::into_domain)?;
+        let mut tasks = vec![];
+        for t in summaries {
+            let task_nodes = if t.open_nodes > 0 {
+                nodes.get(&t.task_id).map(Vec::as_slice).unwrap_or(&[])
+            } else {
+                &[]
+            };
+            let task_failures = failures.get(&t.task_id).map(Vec::as_slice).unwrap_or(&[]);
+            let entry = summary(t, task_nodes, self.evidence.as_ref(), Some(task_failures));
             if !query.ready_only || entry.solvability.ready_open_nodes > 0 {
                 tasks.push(json!(entry));
             }

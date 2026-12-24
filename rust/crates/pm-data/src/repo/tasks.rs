@@ -17,6 +17,19 @@ pub trait TaskRepository: Send + Sync {
         now: f64,
     ) -> Result<Vec<TaskFailureClassRecord>, DataError>;
 
+    async fn task_catalogue(
+        &self,
+        now: f64,
+        filter: &TaskListFilter,
+    ) -> Result<
+        (
+            Vec<TaskSummaryRecord>,
+            BTreeMap<String, Vec<NodeSummaryRecord>>,
+            BTreeMap<String, Vec<TaskFailureClassRecord>>,
+        ),
+        DataError,
+    >;
+
     async fn list_task_nodes(
         &self,
         task_id: &str,
@@ -51,6 +64,24 @@ impl TaskRepository for PgRepositories {
         let value = summaries(&mut tx, now, filter).await?;
         tx.commit().await?;
         Ok(value)
+    }
+    async fn task_catalogue(
+        &self,
+        now: f64,
+        filter: &TaskListFilter,
+    ) -> Result<
+        (
+            Vec<TaskSummaryRecord>,
+            BTreeMap<String, Vec<NodeSummaryRecord>>,
+            BTreeMap<String, Vec<TaskFailureClassRecord>>,
+        ),
+        DataError,
+    > {
+        let mut tx = self.pool.begin_read_only().await?;
+        let tasks = summaries(&mut tx, now, filter).await?;
+        let (nodes, failures) = live_details(&mut tx, now, &tasks, true).await?;
+        tx.commit().await?;
+        Ok((tasks, nodes, failures))
     }
     async fn task_failure_history(
         &self,
