@@ -301,6 +301,9 @@ async fn build_with_github(
             > = verifier_bridge.as_ref().map(|(bridge, _, _)| {
                 bridge.clone() as Arc<dyn pm_service::verifier::ExternalVerifierRuntime>
             });
+            let recovery = verifier_bridge
+                .as_ref()
+                .map(|(bridge, _, _)| bridge.clone());
             if let Some((_, _, wake)) = verifier_bridge {
                 projects_svc = projects_svc.with_on_delivery_submitted(Arc::new(move || {
                     wake.notify_one();
@@ -322,6 +325,7 @@ async fn build_with_github(
             ));
 
             WiredServices {
+                recovery,
                 projects: Some(projects),
                 web,
                 read,
@@ -334,6 +338,7 @@ async fn build_with_github(
             }
         }
         None if config.allow_unwired => WiredServices {
+            recovery: None,
             projects: None,
             web: None,
             read: Arc::new(UnwiredReadService),
@@ -363,6 +368,7 @@ async fn build_with_github(
             .flatten()
     });
     let state = AppState::new(wired.read)
+        .with_submission_recovery(wired.recovery)
         .with_projects(wired.projects)
         .with_github_web(wired.web)
         .with_traffic(config.traffic)

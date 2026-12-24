@@ -830,6 +830,45 @@ pub async fn internal_verifier_quarantine(
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecoveryBatch {
+    job_ids: Vec<String>,
+    #[serde(default)]
+    execute: bool,
+}
+
+pub async fn admin_recover_submissions(
+    State(state): State<AppState>,
+    request: Request,
+) -> Response {
+    if request.method() != Method::POST {
+        return crate::route_not_taken_over();
+    }
+    if let Err(err) = super::github::same_origin(&state, &request) {
+        return err.into_response();
+    }
+    let now = now_seconds();
+    let auth = match authorize_admin(&state, request.headers(), now).await {
+        Ok(a) => a,
+        Err(err) => return err.into_response(),
+    };
+    let body: RecoveryBatch = match read_json_body(request, ADMIN_JSON_LIMIT).await {
+        Ok(v) => v,
+        Err(err) => return err.into_response(),
+    };
+    let Some(bridge) = state.recovery.as_ref() else {
+        return ApiError::service_unavailable("external_verifier_not_wired").into_response();
+    };
+    match bridge
+        .recover_submissions(&auth, &body.job_ids, body.execute, now)
+        .await
+    {
+        Ok(batch) => ok_json(&batch),
+        Err(err) => ApiError::from(err).into_response(),
+    }
+}
+
 #[cfg(test)]
 mod invite_attempt_tests {
     use super::{InviteAttempts, PEER_ATTEMPTS, UNKNOWN_PEER_ATTEMPTS};

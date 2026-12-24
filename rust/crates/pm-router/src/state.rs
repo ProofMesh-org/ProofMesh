@@ -3,6 +3,7 @@ use super::*;
 /// Shared router state holding the service boundaries and proxy configuration.
 #[derive(Clone)]
 pub struct AppState {
+    pub(super) recovery: Option<Arc<pm_service::verifier::SubmissionRecovery>>,
     pub(super) service: Arc<dyn ReadService>,
     pub(super) projects: Option<Arc<dyn pm_service::projects::ProjectApi>>,
     pub(super) account_service: Arc<dyn AccountControlService>,
@@ -32,6 +33,14 @@ pub struct AppState {
 }
 
 impl AppState {
+    pub fn with_submission_recovery(
+        mut self,
+        recovery: Option<Arc<pm_service::verifier::SubmissionRecovery>>,
+    ) -> Self {
+        self.recovery = recovery;
+        self
+    }
+
     pub fn with_github_web(
         mut self,
         web: Option<Arc<dyn pm_service::account::web::WebFlow>>,
@@ -48,6 +57,7 @@ impl AppState {
     pub fn new(service: Arc<dyn ReadService>) -> Self {
         Self {
             service,
+            recovery: None,
             projects: None,
             account_service: Arc::new(UnwiredAccountControlService),
             invite_attempts: Default::default(),
