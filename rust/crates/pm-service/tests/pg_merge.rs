@@ -469,3 +469,48 @@ async fn preflight_pending_after_transient_faults_does_not_sleep_exponential_bac
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn preflight_recovers_historical_merged_task_into_preflight_passed() {
+    let Some((admin, pool, schema)) = merge_fixture().await else {
+        return;
+    };
+    sqlx::query(
+        "UPDATE tasks SET status='MERGED', merged_source='-- old unverified merge' WHERE task_id='L-test'",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    let repo = PgRepositories::new(pool.clone());
+    assert!(!repo.goldbach_candidates().await.unwrap()[0].preflight_passed);
+    let task = repo
+        .next_merge_task("")
+        .await
+        .unwrap()
+        .expect("historical MERGED task must be queued for trusted preflight");
+    let expected = pm_service::verifier::assembly::assemble_task(&task).unwrap();
+    let verifier = Arc::new(Verifier(
+        Mutex::new(None),
+        vec![completed(None, true)],
+        AtomicUsize::new(0),
+    ));
+    ExternalVerifierBridge::new(repo.clone(), verifier.clone())
+        .reconcile_merge(&mut String::new())
+        .await
+        .unwrap();
+    assert_eq!(verifier.2.load(Ordering::SeqCst), 1);
+    assert!(repo.next_merge_task("").await.unwrap().is_none());
+    assert!(repo.goldbach_candidates().await.unwrap()[0].preflight_passed);
+    let snapshot = repo
+        .goldbach_task_snapshot("L-test")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(snapshot.status, "PREFLIGHT_PASSED");
+    assert_eq!(snapshot.source.as_deref(), Some(expected.source.as_str()));
+    pool.close().await;
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+}

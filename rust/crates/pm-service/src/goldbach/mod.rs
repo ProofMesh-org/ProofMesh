@@ -30,6 +30,7 @@ use pm_domain::CATALOGUE_PAUSE_TAG;
 const SETTING_ACCOUNT: &str = "goldbach_account";
 const SETTING_MODE: &str = "goldbach_claim_mode";
 const SETTING_FORMAT: &str = "goldbach_submit_format";
+const SETTING_ADMIN: &str = "admin";
 
 /// `goldbach_host.GATEWAY_STATES`.
 const GATEWAY_STATES: [&str; 12] = [
@@ -122,7 +123,7 @@ where
     async fn controls(&self) -> Result<(String, String, String), DomainError> {
         let map = self
             .settings
-            .read_runtime_settings(&[SETTING_ACCOUNT, SETTING_MODE, SETTING_FORMAT])
+            .read_runtime_settings(&[SETTING_ACCOUNT, SETTING_MODE, SETTING_FORMAT, SETTING_ADMIN])
             .await
             .map_err(DataError::into_domain)?;
         Ok((
@@ -708,8 +709,15 @@ fn is_github_login(value: &str) -> bool {
 }
 
 fn setting_text(map: &BTreeMap<String, RuntimeSettingRecord>, name: &str, default: &str) -> String {
-    map.get(name)
+    if let Some(value) = map
+        .get(name)
         .and_then(|record| serde_json::from_str::<String>(&record.value_json).ok())
+    {
+        return value;
+    }
+    map.get(SETTING_ADMIN)
+        .and_then(|record| serde_json::from_str::<Value>(&record.value_json).ok())
+        .and_then(|admin| admin.get(name).and_then(Value::as_str).map(str::to_string))
         .unwrap_or_else(|| default.to_string())
 }
 
@@ -831,5 +839,46 @@ mod tests {
         );
         assert_eq!(split_module_ref("Mod"), None);
         assert_eq!(split_module_ref(&format!("Mod@{}", "A".repeat(64))), None);
+    }
+
+    #[test]
+    fn setting_text_prefers_individual_row_and_falls_back_to_admin_blob() {
+        let mut map = BTreeMap::new();
+        assert_eq!(setting_text(&map, SETTING_ACCOUNT, ""), "");
+        assert_eq!(setting_text(&map, SETTING_MODE, "disabled"), "disabled");
+
+        map.insert(
+            SETTING_ADMIN.to_string(),
+            RuntimeSettingRecord {
+                name: SETTING_ADMIN.to_string(),
+                value_json: json!({
+                    "goldbach_account": "legacy-acct",
+                    "goldbach_claim_mode": "before_submit",
+                    "goldbach_submit_format": 123,
+                })
+                .to_string(),
+                version: 1,
+            },
+        );
+        assert_eq!(setting_text(&map, SETTING_ACCOUNT, ""), "legacy-acct");
+        assert_eq!(
+            setting_text(&map, SETTING_MODE, "disabled"),
+            "before_submit"
+        );
+        assert_eq!(setting_text(&map, SETTING_FORMAT, "source"), "source");
+
+        map.insert(
+            SETTING_ACCOUNT.to_string(),
+            RuntimeSettingRecord {
+                name: SETTING_ACCOUNT.to_string(),
+                value_json: json!("explicit-acct").to_string(),
+                version: 2,
+            },
+        );
+        assert_eq!(setting_text(&map, SETTING_ACCOUNT, ""), "explicit-acct");
+        assert_eq!(
+            setting_text(&map, SETTING_MODE, "disabled"),
+            "before_submit"
+        );
     }
 }
