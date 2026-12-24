@@ -16,6 +16,7 @@ const CATALOG: &[(&str, &str)] = &[
     ("claude-fable-5-2", "S"),
     ("claude-mythos-5-2", "S"),
     ("claude-opus-5-5", "S"),
+    ("claude-opus-5-6", "S"),
     ("gemini-4-neon", "S"),
     ("gemini-4-carbon", "S"),
     ("gpt-6.1-terra", "A"),
@@ -23,6 +24,7 @@ const CATALOG: &[(&str, &str)] = &[
     ("gpt-6-sol", "A"),
     ("gpt-5.6-sol", "A"),
     ("claude-sonnet-5-5", "A"),
+    ("claude-sonnet-5-6", "A"),
     ("gemini-4-hydrogen", "A"),
     ("gpt-5.5-pro", "A"),
     ("claude-fable-5", "A"),
@@ -42,6 +44,7 @@ const CATALOG: &[(&str, &str)] = &[
     ("claude-opus-4-7", "B"),
     ("kimi-k3.1-pro", "B"),
     ("muse-wonder", "B"),
+    ("deepseek-v4.1-flash-1214", "B"),
     ("glm-5.3", "C"),
     ("gemini-3.8-flash", "C"),
     ("deepseek-v4.1-flash", "C"),
@@ -53,6 +56,7 @@ const CATALOG: &[(&str, &str)] = &[
     ("qwen3.7-max", "C"),
     ("gemini-3.5-flash", "C"),
     ("kimi-k3", "C"),
+    ("kimi-k3.2-flash", "C"),
     ("hy4", "C"),
 ];
 const ROUTING: &[(&str, &str)] = &[
@@ -388,5 +392,30 @@ fn model_spelling_preserves_versions_and_classification_sources() {
         assert_eq!(result["tier"], tier, "{raw}");
         assert_eq!(result["rank"], rank, "{raw}");
         assert_eq!(result["matched_by"], source, "{raw}");
+    }
+}
+
+#[test]
+fn december_release_models_are_catalogued() {
+    for (model, tier) in [
+        ("claude-opus-5-6", "S"),
+        ("claude-sonnet-5-6", "A"),
+        ("deepseek-v4.1-flash-1214", "B"),
+        ("kimi-k3.2-flash", "C"),
+    ] {
+        let result = classify_model(model, &[]);
+        assert_eq!(result["tier"], tier, "{model}");
+        assert_eq!(result["matched_by"], "catalog", "{model}");
+    }
+    for (raw, canonical) in [
+        ("Claude_Opus_5.6-max", "claude-opus-5-6"),
+        ("Claude_Sonnet_5.6-max", "claude-sonnet-5-6"),
+        ("Moonshot/Kimi_K3.2_Flash", "kimi-k3.2-flash"),
+    ] {
+        assert_eq!(
+            classify_model(raw, &[])["canonical_model"],
+            canonical,
+            "{raw}"
+        );
     }
 }

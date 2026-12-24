@@ -873,7 +873,7 @@ mod leaderboard_tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let body = r#"{"online_workers":1,"ready_workers":1,"busy_workers":0,"queued_jobs":2,"workers":[{"worker_id":"draft-abc123","member_id":"Crescent12138","ready":true,"busy":false,"jobs_completed":4,"last_seen":1700000110}]}"#;
+        let body = r#"{"online_workers":1,"ready_workers":1,"busy_workers":0,"queued_jobs":2,"workers":[{"worker_id":"draft-abc123","display_name":"home-lean-01","member_id":"Crescent12138","ready":true,"busy":false,"jobs_completed":4,"last_seen":1700000110}]}"#;
         tokio::spawn(async move {
             loop {
                 let Ok((mut sock, _)) = listener.accept().await else {
@@ -962,6 +962,7 @@ mod leaderboard_tests {
         assert_ne!(public_snap.etag, private.etag);
         let public_json = public_snap.payload.to_string();
         assert!(!public_json.contains("draft-abc123"));
+        assert!(!public_json.contains("home-lean-01"));
         assert!(!public_json.contains("Crescent12138"));
 
         let admin_live = svc
@@ -971,6 +972,7 @@ mod leaderboard_tests {
         let admin_workers = admin_live["workers"].as_array().unwrap();
         assert_eq!(admin_workers.len(), 1);
         assert_eq!(admin_workers[0]["worker_id"], "draft-abc123");
+        assert_eq!(admin_workers[0]["display_name"], "home-lean-01");
         assert_eq!(admin_workers[0]["member_id"], "Crescent12138");
         assert!(admin_workers[0].get("hardware").is_none());
 
@@ -979,12 +981,14 @@ mod leaderboard_tests {
         let workers = pool.payload["workers"].as_array().unwrap();
         assert_eq!(workers.len(), 1);
         assert_eq!(workers[0]["worker_id"], "draft-abc123");
+        assert_eq!(workers[0]["display_name"], "home-lean-01");
         assert_eq!(workers[0]["member_id"], "Crescent12138");
         assert_eq!(workers[0]["jobs_completed"], 4);
 
         let own = svc.member_verifiers("crescent12138").await;
         assert_eq!(own.len(), 1);
         assert_eq!(own[0]["worker_id"], "draft-abc123");
+        assert_eq!(own[0]["display_name"], "home-lean-01");
         assert!(own[0].get("hardware").is_none());
         assert!(svc.member_verifiers("someone-else").await.is_empty());
     }
