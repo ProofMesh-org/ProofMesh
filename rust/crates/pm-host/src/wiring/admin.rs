@@ -10,7 +10,7 @@ use pm_service::RuntimeSettingsService;
 use serde_json::json;
 
 /// Sanitized, secret-free deployment summary extracted from [`HostConfig`] at startup.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub(crate) struct AdminOverviewSummary {
     pub bind_ip: String,
     pub bind_port: u16,
@@ -22,7 +22,6 @@ pub(crate) struct AdminOverviewSummary {
     pub github_app_configured: bool,
     pub open_registration: bool,
     pub metacognition: bool,
-    tiers: TierConfig,
     pub mcp_lease_ttl_secs: u64,
     pub backend: String,
     pub background_tasks: bool,
@@ -30,7 +29,7 @@ pub(crate) struct AdminOverviewSummary {
 }
 
 impl AdminOverviewSummary {
-    pub(crate) fn from_config(config: &HostConfig, tiers: TierConfig) -> Self {
+    pub(crate) fn from_config(config: &HostConfig) -> Self {
         Self {
             bind_ip: config.bind.ip().to_string(),
             bind_port: config.bind.port(),
@@ -44,7 +43,6 @@ impl AdminOverviewSummary {
                 && config.github_client_secret.is_some(),
             open_registration: config.open_registration,
             metacognition: config.metacognition,
-            tiers,
             mcp_lease_ttl_secs: config.mcp_lease_ttl.as_secs(),
             backend: config.backend.clone(),
             background_tasks: config.background_tasks,
@@ -52,7 +50,7 @@ impl AdminOverviewSummary {
         }
     }
 
-    pub(crate) fn deployment_rows(&self) -> Vec<Value> {
+    pub(crate) fn deployment_rows(&self, model_count: usize) -> Vec<Value> {
         vec![
             json!(["监听地址", self.bind_ip, "PROOFMESH_RUST_BIND"]),
             json!(["监听端口", self.bind_port, "PROOFMESH_RUST_BIND"]),
@@ -91,11 +89,7 @@ impl AdminOverviewSummary {
                 self.metacognition,
                 "PROOFMESH_RUST_METACOGNITION"
             ]),
-            json!([
-                "全局模型目录条数",
-                self.tiers.snapshot().models.len(),
-                "PostgreSQL"
-            ]),
+            json!(["全局模型目录条数", model_count, "PostgreSQL"]),
             json!([
                 "节点租约（秒）",
                 self.mcp_lease_ttl_secs,
@@ -172,7 +166,7 @@ where
         "persistent": true,
         "goldbach_focus": goldbach_focus,
         "controls": controls,
-        "deployment": deps.summary.deployment_rows(),
+        "deployment": deps.summary.deployment_rows(registry.live.global_model_count()),
     });
 
     let live = registry

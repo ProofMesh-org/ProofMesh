@@ -163,6 +163,10 @@ impl<R, S> LiveService<R, S> {
         self.model_tier_catalog().query(auth, model_id)
     }
 
+    pub fn global_model_count(&self) -> usize {
+        self.tiers.snapshot().models.len()
+    }
+
     pub fn model_tier_catalog(&self) -> ModelTierCatalog {
         ModelTierCatalog {
             tiers: self.tiers.clone(),

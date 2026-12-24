@@ -283,7 +283,7 @@ async fn build_with_github(
                 static_identities,
                 registry,
                 AdminOverviewDeps {
-                    summary: AdminOverviewSummary::from_config(config, tiers.clone()),
+                    summary: AdminOverviewSummary::from_config(config),
                     runtime_settings: pm_service::RuntimeSettingsService::new(repositories.clone()),
                     operator_settings: operator_settings.clone(),
                     github: GitHubAccountService::new(repositories.clone()),
