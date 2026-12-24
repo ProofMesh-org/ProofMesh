@@ -150,7 +150,6 @@ fn optional_string_list(args: &Value, key: &str) -> Result<Vec<String>, DomainEr
 }
 
 /// The wire format also accepts JSON numbers and booleans from native clients.
-/// The legacy HTTP query parser still handles scalar text, never an array.
 fn dispatch_query(args: &Value) -> Result<crate::dispatch::DispatchQuery, DomainError> {
     let limit = match args.get("limit") {
         None | Some(Value::Null) => None,
@@ -173,23 +172,13 @@ fn dispatch_query(args: &Value) -> Result<crate::dispatch::DispatchQuery, Domain
             ))
         }
     };
-    let mut query = crate::dispatch::DispatchQuery::parse(
+    crate::dispatch::DispatchQuery::parse(
         args.get("model_family").and_then(Value::as_str),
-        None,
+        optional_string_list(args, "required_tags")?,
         limit.as_deref(),
         args.get("model_id").and_then(Value::as_str),
         ready,
-    )?;
-    for tag in optional_string_list(args, "required_tags")? {
-        let tag = tag.trim();
-        if tag.is_empty() {
-            return Err(DomainError::BadRequest(
-                "required_tags must contain non-empty strings".into(),
-            ));
-        }
-        query.required_tags.push(tag.to_owned());
-    }
-    Ok(query)
+    )
 }
 
 fn actor(session: &McpSession) -> PlannerActor {

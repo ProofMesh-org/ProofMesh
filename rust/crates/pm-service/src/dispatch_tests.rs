@@ -3,7 +3,7 @@ use crate::workbench::ImportReadiness;
 
 #[test]
 fn query_defaults_and_valid_values() {
-    let query = DispatchQuery::parse(None, None, None, None, None).expect("defaults");
+    let query = DispatchQuery::parse(None, vec![], None, None, None).expect("defaults");
     assert_eq!(query.model_family, "unknown");
     assert_eq!(query.limit, 50);
     assert!(!query.ready_only);
@@ -11,7 +11,7 @@ fn query_defaults_and_valid_values() {
 
     let query = DispatchQuery::parse(
         Some("  GPT "),
-        None,
+        vec![],
         Some("10"),
         Some("gpt-4o"),
         Some("TRUE"),
@@ -26,27 +26,27 @@ fn query_defaults_and_valid_values() {
 fn query_rejects_bad_values_with_retired_messages() {
     for (args, message) in [
         (
-            (None, None, None, None, Some("yes")),
+            (None, vec![], None, None, Some("yes")),
             "ready_only must be true or false",
         ),
         (
-            (None, None, Some("abc"), None, None),
+            (None, vec![], Some("abc"), None, None),
             "limit must be a positive integer",
         ),
         (
-            (None, None, Some("0"), None, None),
+            (None, vec![], Some("0"), None, None),
             "limit must be a positive integer",
         ),
         (
-            (None, Some("a"), None, None, None),
-            "required_tags must be a list",
+            (None, vec![" ".into()], None, None, None),
+            "required_tags must contain non-empty strings",
         ),
         (
-            (None, None, None, Some("bad id!"), None),
+            (None, vec![], None, Some("bad id!"), None),
             "invalid model_id",
         ),
         (
-            (Some("bad family!"), None, None, None, None),
+            (Some("bad family!"), vec![], None, None, None),
             "invalid model_family",
         ),
     ] {
@@ -272,7 +272,7 @@ fn bundle(task_id: &str, nodes: Vec<DispatchNodeRow>, gateway: bool) -> Dispatch
 }
 
 fn query(limit: &str, ready_only: &str) -> DispatchQuery {
-    DispatchQuery::parse(None, None, Some(limit), None, Some(ready_only)).expect("valid query")
+    DispatchQuery::parse(None, vec![], Some(limit), None, Some(ready_only)).expect("valid query")
 }
 
 #[test]

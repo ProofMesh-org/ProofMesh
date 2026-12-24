@@ -44,7 +44,7 @@ Rust 接管 `GET /api/health` 时，身份、角色和版本由 Rust Host 返回
 ### 2.2 成员（登录后）
 | 方法 | 路径 |
 |---|---|
-| GET | `/api/tasks`、`/api/dispatch/queue`、`/api/notices`（原 `/api/toolkit/search` 与 `/api/patrol/*` 已于 Cutover-4C Slice 1 / 迁移 0027 退役，返回 `404 route_not_taken_over`） |
+| GET | `/api/tasks`、`/api/dispatch/queue`（可重复传 `required_tags`，例如 `?required_tags=alpha&required_tags=beta` 仅返回同时含两个标签的任务；空标签返回 400）、`/api/notices`（原 `/api/toolkit/search` 与 `/api/patrol/*` 已于 Cutover-4C Slice 1 / 迁移 0027 退役，返回 `404 route_not_taken_over`） |
 | GET/POST | `/api/me/agents` |
 | POST | `/api/me/agents/attach`、`/api/me/agents/revoke`；实例心跳与断开使用 `/api/me/agents/heartbeat`、`/api/me/agents/disconnect` |
 | GET/POST | `/api/me/tokens`（Cutover-1E / `#1016`：成员 Personal Access Token `pmt_` 查询与签发；Cookie 写校验同源 Origin；拒绝 Prover 实例凭据与纯 Verifier；单成员上限 20 个有效 PAT，禁止越权签发高于自身角色权限的令牌） |
