@@ -8,12 +8,18 @@
 use pm_data::bench::{compute_percentiles, run_db_load};
 use pm_data::{
     queue_channel_for_schema, validate_bench_schema_name, DataError, DbLoadConfig, DbLoadWorkload,
-    LeaseReclaimer, NodeWriteRepository, PgPoolConfig, PgPoolHandle, PgRepositories,
-    QUEUE_NOTIFY_CHANNEL,
+    ExternalVerifierRepository, LeaseReclaimer, NodeWriteRepository, PgPoolConfig, PgPoolHandle,
+    PgRepositories, QUEUE_NOTIFY_CHANNEL,
 };
-use pm_domain::{ClaimNextNodeRequest, ClaimNodeRequest, RenewLeaseRequest, SaveCheckpointRequest};
+use pm_domain::{
+    ChildNodeSpec, ClaimNextNodeRequest, ClaimNodeRequest, CommitDecompositionRequest,
+    CommitVerifiedProofRequest, CreateExternalVerificationJobRequest, PostNoteRequest,
+    RenewLeaseRequest, SaveCheckpointRequest,
+};
 use std::env;
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Barrier;
 
 #[path = "common/test_schema.rs"]
 mod test_schema;
@@ -304,4 +310,904 @@ async fn claim_caps_initial_lease_and_renew_never_shrinks() {
 
     pool.close().await;
     test_schema::drop(&dsn, &schema).await;
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1166: node proof-commit CAS/idempotency/CAS-serialization/atomicity and
+// external-job reservation & decomposition mid-loop rollback contracts.
+// ---------------------------------------------------------------------------
+
+struct QueueCasFixture {
+    dsn: String,
+    schema: String,
+    pool: PgPoolHandle,
+    repo: PgRepositories,
+}
+
+async fn queue_cas_fixture(prefix: &str, max_connections: u32) -> Option<QueueCasFixture> {
+    let dsn = test_dsn()?;
+    let schema = test_schema::create_and_migrate(&dsn, prefix).await;
+    let pool = PgPoolHandle::connect(&PgPoolConfig {
+        max_connections,
+        acquire_timeout: Duration::from_secs(15),
+        statement_timeout: Some(Duration::from_secs(30)),
+        ..PgPoolConfig::new(&dsn).with_schema(&schema)
+    })
+    .await
+    .unwrap();
+    let repo = PgRepositories::new(pool.clone());
+    Some(QueueCasFixture {
+        dsn,
+        schema,
+        pool,
+        repo,
+    })
+}
+
+impl QueueCasFixture {
+    async fn cleanup(self) {
+        self.pool.close().await;
+        test_schema::drop(&self.dsn, &self.schema).await;
+    }
+
+    async fn insert_task(&self, task_id: &str) {
+        sqlx::query(
+            "INSERT INTO tasks(task_id, module_name, frozen_statement, imports, allowed_imports, backend)
+             VALUES ($1, 'Demo', 'theorem t : True', '[\"Mathlib\"]', '[\"Mathlib\"]', 'lean')",
+        )
+        .bind(task_id)
+        .execute(self.pool.pool())
+        .await
+        .unwrap();
+    }
+
+    async fn insert_open_node(&self, task_id: &str, node_id: &str) {
+        sqlx::query(
+            "INSERT INTO nodes(node_id, task_id, statement, imports, difficulty, status)
+             VALUES ($1, $2, 'theorem t : True', '[\"Mathlib\"]', 'normal', 'OPEN')",
+        )
+        .bind(node_id)
+        .bind(task_id)
+        .execute(self.pool.pool())
+        .await
+        .unwrap();
+    }
+
+    async fn claim(
+        &self,
+        node_id: &str,
+        agent_id: &str,
+        member_key: &str,
+        now: f64,
+    ) -> pm_domain::ClaimedNodeLease {
+        self.repo
+            .claim_node(&ClaimNodeRequest {
+                node_id: node_id.into(),
+                agent_id: agent_id.into(),
+                member_key: member_key.into(),
+                model_id: "test-model".into(),
+                model_family: "test".into(),
+                harness: "cli".into(),
+                harness_version: "1".into(),
+                lease_ttl_seconds: 600.0,
+                initial_activity_ttl_seconds: 600.0,
+                now,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+    }
+
+    async fn merge_version(&self, task_id: &str) -> i32 {
+        sqlx::query_scalar("SELECT merge_version FROM tasks WHERE task_id = $1")
+            .bind(task_id)
+            .fetch_one(self.pool.pool())
+            .await
+            .unwrap()
+    }
+
+    async fn verify_attempts_used(&self, node_id: &str) -> i32 {
+        sqlx::query_scalar("SELECT verify_attempts_used FROM nodes WHERE node_id = $1")
+            .bind(node_id)
+            .fetch_one(self.pool.pool())
+            .await
+            .unwrap()
+    }
+
+    async fn session_tokens(&self, node_id: &str, lease_epoch: i32) -> (String, i64, i64, i64) {
+        sqlx::query_as(
+            "SELECT outcome, CAST(reported_input_tokens AS BIGINT), CAST(reported_output_tokens AS BIGINT), CAST(reported_total_tokens AS BIGINT)
+             FROM contribution_sessions WHERE node_id = $1 AND lease_epoch = $2",
+        )
+        .bind(node_id)
+        .bind(lease_epoch)
+        .fetch_one(self.pool.pool())
+        .await
+        .unwrap()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verified_req(
+    node_id: &str,
+    agent_id: &str,
+    member_key: &str,
+    lease_epoch: i32,
+    expected_version: i32,
+    sub_id: &str,
+    digest: &str,
+    now: f64,
+) -> CommitVerifiedProofRequest {
+    CommitVerifiedProofRequest {
+        node_id: node_id.into(),
+        agent_id: agent_id.into(),
+        member_key: member_key.into(),
+        lease_epoch,
+        expected_version,
+        proof_body: "by trivial".into(),
+        helpers: String::new(),
+        imports: vec!["Mathlib".into()],
+        input_tokens: 120,
+        output_tokens: 45,
+        total_tokens: 165,
+        submission_id: Some(sub_id.into()),
+        request_digest: Some(digest.into()),
+        now,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn external_reserve_req(
+    job_id: &str,
+    node_id: &str,
+    task_id: &str,
+    agent_id: &str,
+    member_id: &str,
+    epoch: i32,
+    node_version: i32,
+    sub_id: &str,
+    now: f64,
+) -> CreateExternalVerificationJobRequest {
+    CreateExternalVerificationJobRequest {
+        job_id: job_id.into(),
+        operation: "submit_proof".into(),
+        node_id: node_id.into(),
+        task_id: task_id.into(),
+        node_version,
+        lease_epoch: epoch,
+        agent_id: agent_id.into(),
+        member_id: member_id.into(),
+        authenticated_member: Some(member_id.into()),
+        instance_session: None,
+        submission_id: sub_id.into(),
+        explicit_submission: true,
+        request_digest: format!("{:064x}", sub_id.len() * 17 + sub_id.as_bytes()[0] as usize),
+        payload_json: "{\"proof_body\":\"by trivial\",\"helpers\":\"\"}".into(),
+        verifier_target: "trusted".into(),
+        verifier_request_id: format!("req-{job_id}"),
+        verifier_request_json: "{}".into(),
+        lease_ttl_seconds: 1200.0,
+        now,
+    }
+}
+
+#[tokio::test]
+async fn commit_verified_proof_is_atomic_idempotent_and_cas_safe() {
+    let f = queue_cas_fixture("pm_vc_cas", 8).await.unwrap();
+    let t0 = 1_700_100_000.0;
+
+    // --- Part 1: single-leaf commit, exact side effects, post-expiry replay, digest conflict ---
+    f.insert_task("t-vc").await;
+    f.insert_open_node("t-vc", "leaf-a").await;
+    f.insert_open_node("t-vc", "leaf-a-sibling").await;
+    let la = f.claim("leaf-a", "Ada:1", "Ada", t0).await;
+    assert_eq!(la.lease_epoch, 1);
+    sqlx::query(
+        "UPDATE nodes SET max_verify_attempts = 5, token_budget = 5000 WHERE node_id = 'leaf-a'",
+    )
+    .execute(f.pool.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO replan_proposals(
+             proposal_id, task_id, target_node_id, proposer_member, status,
+             child_specs, glue_proof, rationale, target_version, created_at
+         ) VALUES ('rp-1', 't-vc', 'leaf-a', 'Ada', 'PENDING', '[]', 'by trivial', 'split', $1, $2)",
+    )
+    .bind(la.version)
+    .bind(t0)
+    .execute(f.pool.pool())
+    .await
+    .unwrap();
+
+    let mv0 = f.merge_version("t-vc").await;
+    assert_eq!(mv0, 0);
+    let req_a = verified_req(
+        "leaf-a",
+        "Ada:1",
+        "Ada",
+        la.lease_epoch,
+        la.version,
+        "cp-a",
+        &"1".repeat(64),
+        t0 + 5.0,
+    );
+    let out_a = f.repo.commit_verified_proof(&req_a).await.unwrap();
+    assert_eq!(out_a.status, "VERIFIED");
+    assert!(!out_a.task_ready_for_merge);
+    assert_eq!(out_a.merge_version, mv0);
+    assert!(!out_a.replayed);
+
+    type NodeBudgetRow = (
+        String,
+        Option<String>,
+        Option<String>,
+        Option<f64>,
+        Option<f64>,
+        Option<i32>,
+        Option<i64>,
+        i32,
+    );
+    let row_a: NodeBudgetRow = sqlx::query_as(
+        "SELECT status, claimed_by, verified_body, lease_expires_at, session_deadline_at,
+                    max_verify_attempts, token_budget, verify_attempts_used
+             FROM nodes WHERE node_id = 'leaf-a'",
+    )
+    .fetch_one(f.pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(row_a.0, "VERIFIED");
+    assert_eq!(row_a.1, None);
+    assert_eq!(row_a.2.as_deref(), Some("by trivial"));
+    assert_eq!(row_a.3, None);
+    assert_eq!(row_a.4, None);
+    assert_eq!(row_a.5, None);
+    assert_eq!(row_a.6, None);
+    assert_eq!(row_a.7, 0);
+    assert_eq!(
+        f.session_tokens("leaf-a", la.lease_epoch).await,
+        ("VERIFIED".into(), 120, 45, 165)
+    );
+
+    let prop_status: String =
+        sqlx::query_scalar("SELECT status FROM replan_proposals WHERE proposal_id = 'rp-1'")
+            .fetch_one(f.pool.pool())
+            .await
+            .unwrap();
+    assert_eq!(prop_status, "SUPERSEDED");
+    let receipts: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM submission_receipts WHERE node_id = 'leaf-a' AND submission_id = 'cp-a'",
+    )
+    .fetch_one(f.pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(receipts, 1);
+
+    // Replay after lease expiry still hits receipt cache and never re-accumulates tokens.
+    let mut replay_req = req_a.clone();
+    replay_req.now = t0 + 100_000.0;
+    let replay = f.repo.commit_verified_proof(&replay_req).await.unwrap();
+    assert!(replay.replayed);
+    assert_eq!(replay.merge_version, out_a.merge_version);
+    assert_eq!(
+        f.session_tokens("leaf-a", la.lease_epoch).await,
+        ("VERIFIED".into(), 120, 45, 165)
+    );
+    assert_eq!(f.merge_version("t-vc").await, mv0);
+
+    // Same submission_id with a different request digest is a Conflict and leaves DB untouched.
+    let mut conflict_req = req_a.clone();
+    conflict_req.request_digest = Some("2".repeat(64));
+    conflict_req.now = t0 + 100_000.0;
+    assert!(matches!(
+        f.repo.commit_verified_proof(&conflict_req).await,
+        Err(DataError::Conflict(_))
+    ));
+    assert_eq!(
+        f.session_tokens("leaf-a", la.lease_epoch).await,
+        ("VERIFIED".into(), 120, 45, 165)
+    );
+    let receipts: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM submission_receipts WHERE node_id = 'leaf-a'")
+            .fetch_one(f.pool.pool())
+            .await
+            .unwrap();
+    assert_eq!(receipts, 1);
+
+    // Direct commit guards: expired lease time (without reclaimer), wrong epoch, wrong version.
+    f.insert_task("t-guard").await;
+    for (nid, exp, wrong_epoch, wrong_ver) in [
+        ("g-exp", true, false, false),
+        ("g-ep", false, true, false),
+        ("g-ver", false, false, true),
+    ] {
+        f.insert_open_node("t-guard", nid).await;
+        let lease = f.claim(nid, "Ada:1", "Ada", t0).await;
+        let now = if exp { t0 + 601.0 } else { t0 + 5.0 };
+        let mut r = verified_req(
+            nid,
+            "Ada:1",
+            "Ada",
+            if wrong_epoch {
+                lease.lease_epoch + 1
+            } else {
+                lease.lease_epoch
+            },
+            if wrong_ver {
+                lease.version + 1
+            } else {
+                lease.version
+            },
+            "sub-x",
+            &"3".repeat(64),
+            now,
+        );
+        assert!(matches!(
+            f.repo.commit_verified_proof(&r).await,
+            Err(DataError::Conflict(_))
+        ));
+        r.lease_epoch = lease.lease_epoch;
+        r.expected_version = lease.version;
+        // A wrong claimant on an otherwise valid lease is also rejected.
+        r.agent_id = "Mallory:9".into();
+        assert!(matches!(
+            f.repo.commit_verified_proof(&r).await,
+            Err(DataError::Conflict(_))
+        ));
+        let st: String = sqlx::query_scalar("SELECT status FROM nodes WHERE node_id = $1")
+            .bind(nid)
+            .fetch_one(f.pool.pool())
+            .await
+            .unwrap();
+        assert_eq!(st, "LEASED");
+        assert_eq!(f.session_tokens(nid, lease.lease_epoch).await.0, "ACTIVE");
+    }
+
+    // --- Part 2: concurrent final two leaves -> merge_version exactly +1 per round, 5 rounds ---
+    for round in 0..5u32 {
+        let task_id = format!("t-race-{round}");
+        let na = format!("r{round}-a");
+        let nb = format!("r{round}-b");
+        f.insert_task(&task_id).await;
+        f.insert_open_node(&task_id, &na).await;
+        f.insert_open_node(&task_id, &nb).await;
+        let ca = f.claim(&na, "Ada:1", "Ada", t0).await;
+        let cb = f.claim(&nb, "Bob:2", "Bob", t0).await;
+        let mv_before = f.merge_version(&task_id).await;
+
+        let pool_b = PgPoolHandle::connect(&PgPoolConfig {
+            max_connections: 2,
+            acquire_timeout: Duration::from_secs(15),
+            ..PgPoolConfig::new(&f.dsn).with_schema(&f.schema)
+        })
+        .await
+        .unwrap();
+        let repo_b = PgRepositories::new(pool_b.clone());
+        let barrier = Arc::new(Barrier::new(2));
+        let b1 = barrier.clone();
+        let b2 = barrier;
+        let mut ra = verified_req(
+            &na,
+            "Ada:1",
+            "Ada",
+            ca.lease_epoch,
+            ca.version,
+            "sub-a",
+            &format!("{round:a>03x}"),
+            t0 + 10.0,
+        );
+        ra.request_digest = Some(format!("{:064x}", round + 10));
+        let mut rb = verified_req(
+            &nb,
+            "Bob:2",
+            "Bob",
+            cb.lease_epoch,
+            cb.version,
+            "sub-b",
+            "digest-b",
+            t0 + 10.0,
+        );
+        rb.request_digest = Some(format!("{:064x}", round + 100));
+
+        let h1 = tokio::spawn({
+            let repo = f.repo.clone();
+            async move {
+                b1.wait().await;
+                repo.commit_verified_proof(&ra).await
+            }
+        });
+        let h2 = tokio::spawn({
+            let repo = repo_b.clone();
+            async move {
+                b2.wait().await;
+                repo.commit_verified_proof(&rb).await
+            }
+        });
+        let (r1, r2) = tokio::join!(h1, h2);
+        let o1 = r1.unwrap().unwrap();
+        let o2 = r2.unwrap().unwrap();
+        assert!(
+            o1.task_ready_for_merge ^ o2.task_ready_for_merge,
+            "round {round}: exactly one final leaf wins merge readiness: {o1:?} {o2:?}"
+        );
+        let loser_merge = if o1.task_ready_for_merge {
+            o2.merge_version
+        } else {
+            o1.merge_version
+        };
+        let winner_merge = if o1.task_ready_for_merge {
+            o1.merge_version
+        } else {
+            o2.merge_version
+        };
+        assert_eq!(
+            winner_merge,
+            mv_before + 1,
+            "round {round}: merge_version bumps exactly once"
+        );
+        assert_eq!(loser_merge, mv_before);
+        assert_eq!(f.merge_version(&task_id).await, mv_before + 1);
+        pool_b.close().await;
+    }
+
+    // --- Part 3: rollback atomicity of commit_verified_proof_and_complete_job on non-Conflict failure ---
+    f.insert_task("t-rb").await;
+    f.insert_open_node("t-rb", "rb-leaf").await;
+    let lr = f.claim("rb-leaf", "Ada:1", "Ada", t0).await;
+    let job_id_rb = format!("vj_{:032x}", 777);
+    let rres = f
+        .repo
+        .reserve_external_job(&external_reserve_req(
+            &job_id_rb,
+            "rb-leaf",
+            "t-rb",
+            "Ada:1",
+            "Ada",
+            lr.lease_epoch,
+            lr.version,
+            "rb-sub",
+            t0 + 1.0,
+        ))
+        .await
+        .unwrap();
+    assert!(rres.inserted);
+    assert_eq!(f.verify_attempts_used("rb-leaf").await, 1);
+
+    // Failing trigger on external_verification_jobs UPDATE makes the final job settle fail AFTER
+    // node/session/receipt writes succeeded inside the savepoint; everything must roll back.
+    sqlx::query(
+        "CREATE OR REPLACE FUNCTION fail_ext_job_update() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'injected job settle failure'; END; $$",
+    )
+    .execute(f.pool.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER trg_fail_ext_job_update BEFORE UPDATE ON external_verification_jobs
+         FOR EACH ROW EXECUTE FUNCTION fail_ext_job_update()",
+    )
+    .execute(f.pool.pool())
+    .await
+    .unwrap();
+
+    let commit_req_rb = verified_req(
+        "rb-leaf",
+        "Ada:1",
+        "Ada",
+        lr.lease_epoch,
+        lr.version,
+        "rb-sub",
+        &"9".repeat(64),
+        t0 + 2.0,
+    );
+    let err = f
+        .repo
+        .commit_verified_proof_and_complete_job(
+            &commit_req_rb,
+            &job_id_rb,
+            "rb-sub",
+            Some("worker-1"),
+            t0 + 2.0,
+        )
+        .await
+        .expect_err("trigger failure must fail the transaction");
+    assert!(
+        !matches!(err, DataError::Conflict(_)),
+        "non-Conflict rollback path, got {err:?}"
+    );
+
+    let job_after = f.repo.get_external_job(&job_id_rb).await.unwrap().unwrap();
+    assert!(
+        job_after.pending,
+        "job stays pending for retry after rollback"
+    );
+    assert_eq!(job_after.status, "QUEUED");
+    assert!(job_after.result_json.is_none());
+    let rb_node: (String, Option<String>) =
+        sqlx::query_as("SELECT status, verified_body FROM nodes WHERE node_id = 'rb-leaf'")
+            .fetch_one(f.pool.pool())
+            .await
+            .unwrap();
+    assert_eq!(rb_node, ("LEASED".into(), None));
+    assert_eq!(
+        f.session_tokens("rb-leaf", lr.lease_epoch).await,
+        ("ACTIVE".into(), 0, 0, 0)
+    );
+    let rb_receipts: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM submission_receipts WHERE node_id = 'rb-leaf'")
+            .fetch_one(f.pool.pool())
+            .await
+            .unwrap();
+    assert_eq!(
+        rb_receipts, 0,
+        "no partial receipt survives rolled-back settlement"
+    );
+    let rb_verifs: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM verifications WHERE node_id = 'rb-leaf'")
+            .fetch_one(f.pool.pool())
+            .await
+            .unwrap();
+    assert_eq!(rb_verifs, 0);
+
+    sqlx::query("DROP TRIGGER trg_fail_ext_job_update ON external_verification_jobs")
+        .execute(f.pool.pool())
+        .await
+        .unwrap();
+    sqlx::query("DROP FUNCTION fail_ext_job_update()")
+        .execute(f.pool.pool())
+        .await
+        .unwrap();
+
+    // After dropping the trigger the same pending job settles cleanly (recovery control).
+    let settled = f
+        .repo
+        .commit_verified_proof_and_complete_job(
+            &commit_req_rb,
+            &job_id_rb,
+            "rb-sub",
+            Some("worker-1"),
+            t0 + 3.0,
+        )
+        .await
+        .unwrap();
+    assert!(!settled.pending);
+    assert_eq!(settled.status, "DONE");
+
+    f.cleanup().await;
+}
+
+#[tokio::test]
+async fn reserve_external_job_guards_budget_and_abort_compensate() {
+    let f = queue_cas_fixture("pm_ext_res", 4).await.unwrap();
+    let t0 = 1_700_200_000.0;
+    f.insert_task("t-res").await;
+    f.insert_open_node("t-res", "n-res").await;
+
+    // Default claim has no max_verify_attempts; pin session_deadline_at and max_verify_attempts = 2.
+    let lease = f.claim("n-res", "Ada:1", "Ada", t0).await;
+    let session_deadline = t0 + 700.0; // lease_exp = t0 + 600; proposed reserve expiry = t0 + 1200 > session_deadline
+    sqlx::query("UPDATE nodes SET max_verify_attempts = 2, session_deadline_at = $1 WHERE node_id = 'n-res'")
+        .bind(session_deadline)
+        .execute(f.pool.pool())
+        .await
+        .unwrap();
+    let epoch = lease.lease_epoch;
+    let ver = lease.version;
+
+    // Five negative cases on a fresh node state (used = 0 first, then used = max for budget check).
+    type RejectCase<'a> = (&'a str, i32, i32, &'a str, f64);
+    let cases: Vec<RejectCase<'_>> = vec![
+        ("wrong-epoch", epoch + 1, ver, "Ada:1", t0 + 5.0),
+        ("wrong-ver", epoch, ver + 1, "Ada:1", t0 + 5.0),
+        ("expired-now", epoch, ver, "Ada:1", t0 + 601.0),
+        ("wrong-agent", epoch, ver, "Bob:2", t0 + 5.0),
+    ];
+    for (label, ep, node_ver, agent, now) in cases {
+        let jid = format!("vj_{:032x}", label.len());
+        let mut r = external_reserve_req(
+            &jid, "n-res", "t-res", agent, "Ada", ep, node_ver, "sub-rej", now,
+        );
+        r.request_digest = format!("{:064x}", now as u64);
+        let err = f.repo.reserve_external_job(&r).await.expect_err(label);
+        assert!(
+            matches!(err, DataError::Conflict(_)),
+            "{label} expected Conflict, got {err:?}"
+        );
+    }
+    // Over-budget rejection: set used == max == 2.
+    sqlx::query("UPDATE nodes SET verify_attempts_used = 2 WHERE node_id = 'n-res'")
+        .execute(f.pool.pool())
+        .await
+        .unwrap();
+    let over = external_reserve_req(
+        &format!("vj_{:032x}", 0xc001),
+        "n-res",
+        "t-res",
+        "Ada:1",
+        "Ada",
+        epoch,
+        ver,
+        "sub-over",
+        t0 + 10.0,
+    );
+    assert!(matches!(
+        f.repo.reserve_external_job(&over).await,
+        Err(DataError::Conflict(ref m)) if m.contains("max_verify_attempts")
+    ));
+
+    // All five rejections wrote zero job rows and left budget/session untouched.
+    let jobs_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM external_verification_jobs WHERE node_id = 'n-res'",
+    )
+    .fetch_one(f.pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(jobs_count, 0);
+    assert_eq!(f.verify_attempts_used("n-res").await, 2);
+    let init_dl: Option<f64> = sqlx::query_scalar(
+        "SELECT initial_activity_deadline_at FROM nodes WHERE node_id = 'n-res'",
+    )
+    .fetch_one(f.pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        init_dl,
+        Some(t0 + 600.0),
+        "rejected reservations must not clear initial_activity_deadline_at"
+    );
+
+    // Positive reserve: used + 1, initial_activity_deadline_at cleared, lease_expires_at <= session_deadline_at.
+    sqlx::query("UPDATE nodes SET verify_attempts_used = 0 WHERE node_id = 'n-res'")
+        .execute(f.pool.pool())
+        .await
+        .unwrap();
+    let ok_req = external_reserve_req(
+        &format!("vj_{:032x}", 0xc002),
+        "n-res",
+        "t-res",
+        "Ada:1",
+        "Ada",
+        epoch,
+        ver,
+        "sub-ok",
+        t0 + 10.0,
+    );
+    let reserved = f.repo.reserve_external_job(&ok_req).await.unwrap();
+    assert!(reserved.inserted);
+    assert_eq!(f.verify_attempts_used("n-res").await, 1);
+    let (exp, init_dl): (Option<f64>, Option<f64>) = sqlx::query_as(
+        "SELECT lease_expires_at, initial_activity_deadline_at FROM nodes WHERE node_id = 'n-res'",
+    )
+    .fetch_one(f.pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(init_dl, None);
+    assert!(exp.is_some_and(|e| e <= session_deadline && e >= t0 + 600.0));
+
+    // abort_reserved_external_job deletes pending job and decrements verify_attempts_used back.
+    f.repo
+        .abort_reserved_external_job(&ok_req.job_id, "n-res", epoch)
+        .await
+        .unwrap();
+    assert_eq!(f.verify_attempts_used("n-res").await, 0);
+    assert!(f
+        .repo
+        .get_external_job(&ok_req.job_id)
+        .await
+        .unwrap()
+        .is_none());
+
+    // Completed (non-pending) job cannot be aborted/deleted by abort_reserved_external_job.
+    let done_req = external_reserve_req(
+        &format!("vj_{:032x}", 0xc003),
+        "n-res",
+        "t-res",
+        "Ada:1",
+        "Ada",
+        epoch,
+        ver,
+        "sub-done",
+        t0 + 20.0,
+    );
+    f.repo.reserve_external_job(&done_req).await.unwrap();
+    f.repo
+        .complete_external_job(
+            &done_req.job_id,
+            "{\"ok\":true,\"verified\":true}",
+            t0 + 21.0,
+        )
+        .await
+        .unwrap();
+    f.repo
+        .abort_reserved_external_job(&done_req.job_id, "n-res", epoch)
+        .await
+        .unwrap();
+    assert!(f
+        .repo
+        .get_external_job(&done_req.job_id)
+        .await
+        .unwrap()
+        .is_some());
+    assert_eq!(f.verify_attempts_used("n-res").await, 1);
+
+    f.cleanup().await;
+}
+
+#[tokio::test]
+async fn commit_decomposition_child_conflict_rolls_back_prior_children_and_parent() {
+    let f = queue_cas_fixture("pm_dec_rb", 4).await.unwrap();
+    let t0 = 1_700_300_000.0;
+    f.insert_task("t-dec").await;
+    f.insert_task("t-dec-other").await;
+    // Use distinct non-implication statements so graph split passes reflector checks.
+    sqlx::query("INSERT INTO nodes(node_id, task_id, statement, imports, difficulty, status) VALUES ('parent-p', 't-dec', 'theorem root_t : P → Q', '[\"Mathlib\"]', 'normal', 'OPEN')")
+        .execute(f.pool.pool()).await.unwrap();
+    sqlx::query("INSERT INTO nodes(node_id, task_id, statement, imports, difficulty, status) VALUES ('existing-child', 't-dec-other', 'theorem other : S → R', '[\"Mathlib\"]', 'normal', 'OPEN')")
+        .execute(f.pool.pool()).await.unwrap();
+    let lp = f.claim("parent-p", "Ada:1", "Ada", t0).await;
+
+    let children = [
+        ChildNodeSpec {
+            node_id: "new_c1".into(),
+            statement: "theorem c1 : P".into(),
+            difficulty: "normal".into(),
+            ..Default::default()
+        },
+        ChildNodeSpec {
+            node_id: "existing-child".into(),
+            statement: "theorem c2 : Q → R".into(),
+            difficulty: "normal".into(),
+            ..Default::default()
+        },
+    ];
+    let req = CommitDecompositionRequest {
+        operation: "submit_refinement".into(),
+        parent_node_id: "parent-p".into(),
+        agent_id: "Ada:1".into(),
+        member_key: "Ada".into(),
+        lease_epoch: Some(lp.lease_epoch),
+        expected_version: Some(lp.version),
+        glue_proof: "by constructor".into(),
+        glue_helpers: String::new(),
+        parent_imports: vec!["Mathlib".into()],
+        children: children.to_vec(),
+        shared_child_ids: Vec::new(),
+        keep_child_id: None,
+        keep_fallback: "rollback".into(),
+        allowed_tiers: Vec::new(),
+        max_active_leases_per_member: None,
+        lease_ttl_seconds: 1500.0,
+        initial_activity_ttl_seconds: 600.0,
+        input_tokens: 10,
+        output_tokens: 5,
+        total_tokens: 15,
+        submission_id: Some("decomp-1".into()),
+        request_digest: Some("d".repeat(64)),
+        now: t0 + 10.0,
+    };
+
+    let res = f.repo.commit_decomposition(&req).await;
+    assert!(
+        matches!(res, Err(DataError::Conflict(ref m)) if m.contains("already exists")),
+        "expected second-child conflict from insert loop, got {res:?}"
+    );
+
+    let new_c1_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM nodes WHERE node_id = 'new_c1'")
+            .fetch_one(f.pool.pool())
+            .await
+            .unwrap();
+    assert_eq!(
+        new_c1_count, 0,
+        "first inserted child must roll back when second child conflicts"
+    );
+    let parent: (String, Option<String>, i32) = sqlx::query_as(
+        "SELECT status, claimed_by, lease_epoch FROM nodes WHERE node_id = 'parent-p'",
+    )
+    .fetch_one(f.pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        parent,
+        ("LEASED".into(), Some("Ada:1".into()), lp.lease_epoch)
+    );
+    assert_eq!(
+        f.session_tokens("parent-p", lp.lease_epoch).await.0,
+        "ACTIVE"
+    );
+    let receipts: i64 = sqlx::query_scalar("SELECT count(*) FROM submission_receipts WHERE node_id = 'parent-p' AND submission_id = 'decomp-1'")
+        .fetch_one(f.pool.pool()).await.unwrap();
+    assert_eq!(receipts, 0);
+    let child_edges: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM nodes WHERE parent_node_id = 'parent-p'")
+            .fetch_one(f.pool.pool())
+            .await
+            .unwrap();
+    assert_eq!(child_edges, 0);
+
+    f.cleanup().await;
+}
+
+#[tokio::test]
+async fn post_note_enforces_500_cap_under_concurrency_and_node_ownership() {
+    let f = queue_cas_fixture("pm_notes", 6).await.unwrap();
+    let t0 = 1_700_400_000.0;
+    f.insert_task("t-notes").await;
+    f.insert_task("t-other").await;
+    f.insert_open_node("t-notes", "n-notes").await;
+    f.insert_open_node("t-other", "n-other").await;
+
+    sqlx::query(
+        "INSERT INTO task_notes(task_id, node_id, author_member, author_role, kind, authority, content, created_at)
+         SELECT 't-notes', 'n-notes', 'Ada', 'prover', 'note', 'member', 'prefill ' || g, $1 FROM generate_series(1, 499) g",
+    )
+    .bind(t0)
+    .execute(f.pool.pool())
+    .await
+    .unwrap();
+
+    let mut handles = Vec::new();
+    for i in 0..4usize {
+        let repo = f.repo.clone();
+        handles.push(tokio::spawn(async move {
+            repo.post_note(&PostNoteRequest {
+                task_id: "t-notes".into(),
+                node_id: Some("n-notes".into()),
+                author_member: "Ada".into(),
+                author_role: "prover".into(),
+                kind: "note".into(),
+                authority: "member".into(),
+                content: format!("concurrent note {i}"),
+                now: t0 + i as f64,
+            })
+            .await
+        }));
+    }
+    let mut ok_count = 0;
+    let mut conflicts = 0;
+    for h in handles {
+        match h.await.unwrap() {
+            Ok(rec) => {
+                ok_count += 1;
+                assert!(rec.content.starts_with("concurrent note "));
+            }
+            Err(DataError::Conflict(ref msg)) => {
+                conflicts += 1;
+                assert!(
+                    msg.contains("500"),
+                    "conflict message names the 500 cap: {msg}"
+                );
+            }
+            Err(other) => panic!("unexpected post_note error: {other:?}"),
+        }
+    }
+    assert_eq!(
+        ok_count, 1,
+        "499 prefilled + 4 concurrent -> exactly 1 succeeds"
+    );
+    assert_eq!(conflicts, 3);
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM task_notes WHERE task_id = 't-notes'")
+            .fetch_one(f.pool.pool())
+            .await
+            .unwrap();
+    assert_eq!(count, 500);
+
+    // Cross-task node_id returns NotFound and does not write a row.
+    let cross = PostNoteRequest {
+        task_id: "t-notes".into(),
+        node_id: Some("n-other".into()),
+        author_member: "Bob".into(),
+        author_role: "prover".into(),
+        kind: "note".into(),
+        authority: "member".into(),
+        content: "cross task note".into(),
+        now: t0 + 10.0,
+    };
+    assert!(matches!(
+        f.repo.post_note(&cross).await,
+        Err(DataError::NotFound(_))
+    ));
+
+    f.cleanup().await;
 }

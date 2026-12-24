@@ -1836,12 +1836,25 @@ async fn validation_legacy_job_id_compatibility_and_tools_list_gate() {
     let mut c6 = base.clone();
     c6["submission_id"] = json!(12345);
     invalid_cases.push(c6);
-    for bad in invalid_cases {
+    for (bad, expected_keyword) in invalid_cases.into_iter().map(|bad| {
+        let keyword = if bad.get("operation") != Some(&json!("submit_refinement")) {
+            "operation"
+        } else if bad.get("node_id").is_none() {
+            "node_id"
+        } else if bad.get("lease_epoch") != Some(&json!(3)) {
+            "lease_epoch"
+        } else {
+            "submission_id"
+        };
+        (bad, keyword)
+    }) {
         let reply = call_tool(&service, &ada, "get_verification_job", bad.clone()).await;
+        // Exact `isError == true` and non-RPC-error contract via tool_error_text, plus parameter keyword.
+        assert_eq!(reply["result"]["isError"], json!(true), "{bad}: {reply}");
         let msg = tool_error_text(&reply);
         assert!(
-            !msg.is_empty(),
-            "expected non-empty error message for {bad}"
+            msg.contains(expected_keyword) && msg != "internal_error",
+            "expected error for {expected_keyword} (got {msg:?}) for {bad}"
         );
     }
     assert_eq!(
