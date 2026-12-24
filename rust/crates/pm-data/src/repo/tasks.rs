@@ -58,21 +58,6 @@ impl TaskRepository for PgRepositories {
         tx.commit().await?;
         Ok(value)
     }
-    async fn node_detail(
-        &self,
-        task_id: &str,
-        node_id: &str,
-    ) -> Result<Option<NodeDetailRecord>, DataError> {
-        let mut tx = self.pool.begin_read_only().await?;
-        let value = optional(&mut tx, sqlx::query(
-            "SELECT task_id, node_id, version, status, planner_guidance, pause_reason, pause_category, imports,
-                CASE WHEN status = 'VERIFIED' THEN verified_body END AS verified_body,
-                CASE WHEN status = 'VERIFIED' AND verified_body IS NOT NULL THEN verified_helpers END AS verified_helpers
-             FROM nodes WHERE task_id = $1 AND node_id = $2"
-        ).bind(task_id).bind(node_id)).await?;
-        tx.commit().await?;
-        Ok(value)
-    }
     async fn task_failure_history(
         &self,
         task_id: &str,
@@ -106,6 +91,22 @@ impl TaskRepository for PgRepositories {
             sqlx::query(NODES).bind(now).bind([task_id].as_slice()),
         )
         .await?;
+        tx.commit().await?;
+        Ok(value)
+    }
+
+    async fn node_detail(
+        &self,
+        task_id: &str,
+        node_id: &str,
+    ) -> Result<Option<NodeDetailRecord>, DataError> {
+        let mut tx = self.pool.begin_read_only().await?;
+        let value = optional(&mut tx, sqlx::query(
+            "SELECT task_id, node_id, version, status, planner_guidance, pause_reason, pause_category, imports,
+                CASE WHEN status = 'VERIFIED' THEN verified_body END AS verified_body,
+                CASE WHEN status = 'VERIFIED' AND verified_body IS NOT NULL THEN verified_helpers END AS verified_helpers
+             FROM nodes WHERE task_id = $1 AND node_id = $2"
+        ).bind(task_id).bind(node_id)).await?;
         tx.commit().await?;
         Ok(value)
     }
