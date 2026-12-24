@@ -1,6 +1,8 @@
 # Internal Lean closures (proposed, opt-in)
 
-Baseline: Host dev 93365c5, Verifier dev 291a615. Host pins e0ed9df.
+Integration baseline: Host dev 014f37d0, Verifier dev 0c2fbe6. The Host
+cross-repository fixture still pins 267630a. Test the closure branches
+together without changing the release pin.
 [Routing #16](https://github.com/ProofMesh-org/ProofMesh/issues/16) separates actual imports
 and affinity. [#637](https://github.com/ProofMesh-org/ProofMesh/pull/637) supplied a
 private Linux cache for independently authorized inputs. [Verifier #11](https://github.com/ProofMesh-org/ProofMesh-Verifier/pull/11)
@@ -32,6 +34,10 @@ calls verify. pm-executor/overlay.rs and verify_with_overlays are separate APIs.
   baseline (toolchain, manifest, project revision), ordered edges, sources,
   target signature, allowed imports and snapshot evidence. Match all redundant
   fields. No paths, binary downloads or caller-selected executables.
+  Only an explicitly configured static worker may claim this lane. The
+  successful signed receipt carries `sha256:<64 hex digits>` in `detail`
+  for the ordered artifacts. Neither a wildcard worker nor a missing digest
+  can authorize the independent FULL check.
   Old workers cannot claim this lane. Disable scheduling before rollback.
 * Worker checks local baseline and strict guards before compilation. Build
   once per immutable version in a private cache. Include transitive paths
@@ -47,7 +53,10 @@ calls verify. pm-executor/overlay.rs and verify_with_overlays are separate APIs.
 
 ## Acceptance and rollback
 
-Run a real parameterized diamond, transitive-only reference, malformed edge,
+Check both assembly paths against the same decomposition invariant. A
+terminal leaf has no children and is not decomposed. A decomposed node
+must have children. Explicit prerequisites are distinct from child edges.
+Run a real single leaf and parameterized diamond, transitive-only reference, malformed edge,
 changed leaf, reused cache with zero dependency compiles, concurrent callers,
 tampered object, stale receipt, legacy routing and draft isolation. Compare
 cold and warm wall time and lock contention separately. Roll out executor
