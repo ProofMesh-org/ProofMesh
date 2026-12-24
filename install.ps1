@@ -4,7 +4,7 @@ $ErrorActionPreference = 'Stop'
 $origin = '__ORIGIN__'
 $artifacts = $origin
 if ($origin.StartsWith('__')) {
-    $origin = 'https://proofmesh.dwknowledge.cloud'
+    $origin = 'https://proofmesh.atan2.cc'
     $artifacts = 'https://raw.githubusercontent.com/ProofMesh-org/ProofMesh/v3-dev-dist'
 }
 $python = $null; $opts = @()
