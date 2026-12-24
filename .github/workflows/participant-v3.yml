@@ -188,6 +188,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: tested-worker-amd64
@@ -222,8 +223,47 @@ jobs:
         run: |
           set -euo pipefail
           if docker buildx imagetools inspect "$IMAGE" >/dev/null 2>"$RUNNER_TEMP/lookup-error"; then
-            # A retry can finish publishing the same DEV installer after a transient failure.
-            [[ "$GITHUB_REF" == refs/heads/dev ]] || { echo "Release tag already exists"; exit 1; }
+            if [[ "$GITHUB_REF" == refs/heads/dev ]]; then
+              # A retry can finish publishing the same DEV installer after a transient failure.
+              echo "Reusing existing DEV image $IMAGE for retry"
+            elif [[ "$GITHUB_REF" == refs/heads/main && "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+              # Allow verified promotion of an immutable release already pushed by production.yml
+              # (or a prior same-lineage publish) without ever overwriting the release tag:
+              # 1) anonymous dual-arch index check strictly equals ["amd64","arm64"];
+              # 2) both architectures carry the same 40-hex org.opencontainers.image.revision;
+              # 3) that revision is an ancestor of current main HEAD;
+              # 4) none of the 4 verifier image input files changed between that revision and HEAD.
+              DOCKER_CONFIG=$(mktemp -d) docker buildx imagetools inspect --raw "$IMAGE" |
+                jq -e '[.manifests[].platform | select(.os=="linux") | .architecture] | unique == ["amd64","arm64"]' || {
+                echo "::error::Existing release tag $IMAGE is not a dual-arch linux/amd64+arm64 index"
+                exit 1
+              }
+              existing_rev=$(DOCKER_CONFIG=$(mktemp -d) docker buildx imagetools inspect "$IMAGE" --format '{{json .Image}}' |
+                jq -er '[.["linux/amd64"].config.Labels["org.opencontainers.image.revision"], .["linux/arm64"].config.Labels["org.opencontainers.image.revision"]] | unique | if length == 1 then .[0] else empty end') || {
+                echo "::error::Existing release tag $IMAGE lacks a matching dual-arch revision label"
+                exit 1
+              }
+              [[ "$existing_rev" =~ ^[0-9a-f]{40}$ ]] || {
+                echo "::error::Existing release tag $IMAGE lacks a matching dual-arch revision label"
+                exit 1
+              }
+              git merge-base --is-ancestor "$existing_rev" "$GITHUB_SHA" || {
+                echo "::error::Existing release tag $IMAGE revision $existing_rev is not an ancestor of $GITHUB_SHA"
+                exit 1
+              }
+              git diff --quiet "$existing_rev" "$GITHUB_SHA" -- \
+                deploy/verifier/Dockerfile \
+                deploy/verifier/participant-entrypoint.sh \
+                deploy/verifier/release-tag \
+                tests/cross_repo/workbenches-v1.json || {
+                echo "::error::Release tag $IMAGE already exists for a different verifier build ($existing_rev); bump deploy/verifier/release-tag"
+                exit 1
+              }
+              echo "Verified existing immutable release $IMAGE from $existing_rev; proceeding to read-back and stable promotion"
+            else
+              echo "Release tag already exists"
+              exit 1
+            fi
           elif grep -Eiq 'manifest unknown|manifest_unknown|: not found$' "$RUNNER_TEMP/lookup-error"; then
             chmod 0755 worker/amd64/pm-worker worker/arm64/pm-worker
             install -m 0555 deploy/verifier/participant-entrypoint.sh worker/participant-entrypoint.sh
@@ -232,6 +272,7 @@ jobs:
               --label "org.opencontainers.image.version=${IMAGE##*:}" \
               -f deploy/verifier/Dockerfile -t "$IMAGE" --push worker
           else
+            cat "$RUNNER_TEMP/lookup-error" >&2
             echo "Unable to confirm tag availability. Refusing to publish."
             exit 1
           fi
@@ -248,7 +289,9 @@ jobs:
       github.event_name != 'pull_request' &&
       github.ref == 'refs/heads/main' &&
       github.event.repository.default_branch == 'main' &&
-      needs.release-request.outputs.tag != ''
+      needs.publish.result == 'success' &&
+      needs.release-request.outputs.tag != '' &&
+      needs.publish.outputs.digest != ''
     runs-on: ubuntu-latest
     concurrency:
       group: participant-v3-stable-alias

@@ -248,10 +248,39 @@ args = sys.argv[1:]
 with open(os.environ["DOCKER_CALLS_LOG"], "a", encoding="utf-8") as fh:
     fh.write(json.dumps(args) + "\n")
 
+if args[:2] == ["buildx", "build"]:
+    rc = int(os.environ.get("DOCKER_BUILD_RC", "0"))
+    if rc == 0 and "--push" in args and "-t" in args:
+        pushed = Path(os.environ["DOCKER_CALLS_LOG"]).with_suffix(".pushed")
+        pushed.write_text(args[args.index("-t") + 1], encoding="utf-8")
+    sys.exit(rc)
+
 if args[:3] == ["buildx", "imagetools", "create"]:
     sys.exit(int(os.environ.get("DOCKER_CREATE_RC", "0")))
 
 if args[:3] == ["buildx", "imagetools", "inspect"]:
+    if "--format" in args and args[args.index("--format") + 1] == "{{json .Image}}":
+        rc = int(os.environ.get("DOCKER_IMAGE_RC", "0"))
+        if rc != 0:
+            sys.stderr.write(os.environ.get("DOCKER_IMAGE_ERR", "error"))
+            sys.exit(rc)
+        if "DOCKER_IMAGE_JSON" in os.environ:
+            sys.stdout.write(os.environ["DOCKER_IMAGE_JSON"])
+            sys.exit(0)
+        default_rev = os.environ.get("DOCKER_IMAGE_REV", "")
+        payload = {}
+        for arch, key in [("amd64", "DOCKER_IMAGE_AMD64_REV"), ("arm64", "DOCKER_IMAGE_ARM64_REV")]:
+            val = os.environ.get(key, default_rev)
+            if val == "__MISSING__":
+                continue
+            if val == "__NULL__":
+                payload[f"linux/{arch}"] = {"config": {"Labels": None}}
+            elif val == "__NO_LABEL__":
+                payload[f"linux/{arch}"] = {"config": {"Labels": {}}}
+            else:
+                payload[f"linux/{arch}"] = {"config": {"Labels": {"org.opencontainers.image.revision": val}}}
+        sys.stdout.write(json.dumps(payload))
+        sys.exit(0)
     if "--raw" in args:
         rc = int(os.environ.get("DOCKER_RAW_RC", "0"))
         if rc != 0:
@@ -283,8 +312,10 @@ if args[:3] == ["buildx", "imagetools", "inspect"]:
             sys.exit(0)
         digest = os.environ["DOCKER_ALIAS_DIGEST"]
     else:
+        pushed = Path(os.environ["DOCKER_CALLS_LOG"]).with_suffix(".pushed")
+        is_pushed = pushed.is_file() and pushed.read_text(encoding="utf-8").strip() == target
         rc = int(os.environ.get("DOCKER_SOURCE_RC", "0"))
-        if rc != 0:
+        if rc != 0 and not is_pushed:
             sys.stderr.write(os.environ.get("DOCKER_SOURCE_ERR", "not found"))
             sys.exit(rc)
         digest = os.environ["DOCKER_SOURCE_DIGEST"]
@@ -304,6 +335,7 @@ def test_participant_promote_stable_contract_and_guards(tmp_path):
     root = Path(__file__).resolve().parents[1]
     workflow = yaml.load((root / ".github/workflows/participant-v3.yml").read_text(), Loader=yaml.BaseLoader)
     publish = workflow["jobs"]["publish"]
+    assert publish["steps"][0]["with"]["fetch-depth"] == "0"
     assert publish["outputs"] == {"digest": "${{ steps.publish.outputs.digest }}"}
     pub_step = next(s for s in publish["steps"] if s.get("id") == "publish")
     assert 'echo "digest=$verified_digest" >> "$GITHUB_OUTPUT"' in pub_step["run"]
@@ -316,7 +348,9 @@ def test_participant_promote_stable_contract_and_guards(tmp_path):
         "github.event_name != 'pull_request'",
         "github.ref == 'refs/heads/main'",
         "github.event.repository.default_branch == 'main'",
+        "needs.publish.result == 'success'",
         "needs.release-request.outputs.tag != ''",
+        "needs.publish.outputs.digest != ''",
     ):
         assert clause in promote["if"]
     assert promote["concurrency"] == {
@@ -483,9 +517,13 @@ def test_participant_rollback_workflow(tmp_path):
     steps = job["steps"]
     verify_i = next(i for i, s in enumerate(steps) if "Verify rollback target" in s.get("name", ""))
     record_i = next(i for i, s in enumerate(steps) if "Record pre-rollback" in s.get("name", ""))
+    upload_i = next(i for i, s in enumerate(steps) if s.get("uses", "").startswith("actions/upload-artifact"))
     login_i = next(i for i, s in enumerate(steps) if s.get("uses", "").startswith("docker/login-action"))
     roll_i = next(i for i, s in enumerate(steps) if "Roll back stable alias" in s.get("name", ""))
-    assert verify_i < record_i < login_i < roll_i
+    assert verify_i < record_i < upload_i < login_i < roll_i
+    assert steps[upload_i]["with"]["name"] == "participant-v3-rollback-audit"
+    assert steps[upload_i]["with"]["path"] == "participant-v3-rollback-audit.json"
+    assert steps[upload_i]["with"]["if-no-files-found"] == "error"
 
     if sys.platform == "win32":
         return
@@ -497,11 +535,17 @@ def test_participant_rollback_workflow(tmp_path):
     expected_digest = "sha256:" + "ef" * 32
     current_digest = "sha256:" + "01" * 32
     gh_sum = tmp_path / "gh_summary"
+    rollback_sha = "34" * 20
+    rollback_actor = "maintainer-bot"
+    rollback_run_id = "987654321"
     base_env = dict(
         PATH=f"{bin_dir}:{os.environ['PATH']}",
         HOME=str(tmp_path),
         RUNNER_TEMP=str(tmp_path),
         GITHUB_REF="refs/heads/main",
+        GITHUB_SHA=rollback_sha,
+        GITHUB_ACTOR=rollback_actor,
+        GITHUB_RUN_ID=rollback_run_id,
         GITHUB_STEP_SUMMARY=str(gh_sum),
         DOCKER_CALLS_LOG=str(calls_log),
         DOCKER_SOURCE_DIGEST=expected_digest,
@@ -535,7 +579,21 @@ def test_participant_rollback_workflow(tmp_path):
         )
         assert (res.returncode == 0) == should_pass, (mode, res.stdout, res.stderr)
         if should_pass:
-            assert f"`{expected_prev}`" in gh_sum.read_text(encoding="utf-8")
+            summary = gh_sum.read_text(encoding="utf-8")
+            assert f"`{expected_prev}`" in summary
+            assert f"`{rollback_sha}`" in summary
+            assert f"`{rollback_actor}`" in summary
+            assert f"`{rollback_run_id}`" in summary
+            audit = json.loads((tmp_path / "participant-v3-rollback-audit.json").read_text(encoding="utf-8"))
+            assert audit == {
+                "alias": "ghcr.io/proofmesh-org/proofmesh-verifier:participant-v3",
+                "previous_digest": expected_prev,
+                "target_tag": target_tag,
+                "expected_digest": expected_digest,
+                "github_sha": rollback_sha,
+                "actor": rollback_actor,
+                "run_id": rollback_run_id,
+            }
 
     calls_log.write_text("", encoding="utf-8")
     assert run_step(roll_s, EXPECTED_DIGEST=expected_digest, DOCKER_ALIAS_DIGEST=expected_digest).returncode == 0
@@ -543,3 +601,220 @@ def test_participant_rollback_workflow(tmp_path):
     create_call = next(c for c in calls if c[:3] == ["buildx", "imagetools", "create"])
     assert create_call[-1] == f"ghcr.io/proofmesh-org/proofmesh-verifier@{expected_digest}"
     assert run_step(roll_s, EXPECTED_DIGEST=expected_digest, DOCKER_ALIAS_DIGEST=current_digest).returncode != 0
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="GitHub Actions Linux shell and jq")
+def test_participant_publish_reuses_same_lineage_main_image_and_blocks_drift(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    workflow = yaml.load((root / ".github/workflows/participant-v3.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+    pub_step = next(s for s in workflow["jobs"]["publish"]["steps"] if s.get("id") == "publish")
+    pub_script = pub_step["run"]
+
+    repo = tmp_path / "repo"
+    bin_dir = tmp_path / "bin"
+    calls_log = tmp_path / "docker-calls.jsonl"
+    _make_docker_stub(bin_dir, calls_log)
+
+    stable_tag = (root / "deploy/verifier/release-tag").read_text(encoding="utf-8").strip()
+    stable_image = f"ghcr.io/proofmesh-org/proofmesh-verifier:{stable_tag}"
+    verified_digest = "sha256:" + "56" * 32
+
+    # Build a real git repository with the 4 verifier image input files + unrelated doc.
+    (repo / "deploy/verifier").mkdir(parents=True)
+    (repo / "tests/cross_repo").mkdir(parents=True)
+    (repo / "docs").mkdir(parents=True)
+    (repo / "worker/amd64").mkdir(parents=True)
+    (repo / "worker/arm64").mkdir(parents=True)
+    (repo / "worker/amd64/pm-worker").write_text("amd64", encoding="utf-8")
+    (repo / "worker/arm64/pm-worker").write_text("arm64", encoding="utf-8")
+    (repo / "deploy/verifier/Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+    (repo / "deploy/verifier/participant-entrypoint.sh").write_text("#!/bin/sh\nexec true\n", encoding="utf-8")
+    (repo / "deploy/verifier/release-tag").write_text(f"{stable_tag}\n", encoding="utf-8")
+    (repo / "tests/cross_repo/workbenches-v1.json").write_text('{"verifier":{"commit":"' + "a" * 40 + '"}}\n', encoding="utf-8")
+    (repo / "docs/README.md").write_text("initial\n", encoding="utf-8")
+
+    gh_out = tmp_path / "gh_output"
+    base_env = dict(
+        PATH=f"{bin_dir}:{os.environ['PATH']}",
+        HOME=str(tmp_path),
+        RUNNER_TEMP=str(tmp_path),
+        GITHUB_OUTPUT=str(gh_out),
+        DOCKER_CALLS_LOG=str(calls_log),
+        DOCKER_SOURCE_DIGEST=verified_digest,
+        IMAGE=stable_image,
+    )
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=repo, env=base_env, text=True).strip()
+
+    git("init", "-q", "-b", "main")
+    git("config", "user.name", "Test")
+    git("config", "user.email", "test@example.invalid")
+    git("add", "deploy", "tests", "docs")
+    git("commit", "-qm", "base release")
+    ancestor_sha = git("rev-parse", "HEAD")
+
+    # Unrelated doc commit descended from ancestor_sha: all 4 verifier inputs unchanged.
+    (repo / "docs/README.md").write_text("doc update\n", encoding="utf-8")
+    git("add", "docs/README.md")
+    git("commit", "-qm", "unrelated docs")
+    doc_sha = git("rev-parse", "HEAD")
+
+    # One commit per critical input file (without bumping release-tag except for the release-tag case).
+    drift_commits = {}
+    for rel, content in [
+        ("deploy/verifier/Dockerfile", "FROM scratch\nLABEL drifted=1\n"),
+        ("deploy/verifier/participant-entrypoint.sh", "#!/bin/sh\nexec false\n"),
+        ("deploy/verifier/release-tag", "participant-v3.99.0\n"),
+        ("tests/cross_repo/workbenches-v1.json", '{"verifier":{"commit":"' + "b" * 40 + '"}}\n'),
+    ]:
+        git("checkout", "-q", doc_sha)
+        (repo / rel).write_text(content, encoding="utf-8")
+        git("add", rel)
+        git("commit", "-qm", f"drift {rel}")
+        drift_commits[rel] = git("rev-parse", "HEAD")
+
+    # Unrelated side branch commit (not an ancestor of doc_sha).
+    git("checkout", "-q", "--orphan", "unrelated")
+    git("commit", "--allow-empty", "-qm", "unrelated history")
+    unrelated_sha = git("rev-parse", "HEAD")
+    git("checkout", "-q", "main")
+
+    def run_publish(**extra):
+        gh_out.write_text("", encoding="utf-8")
+        calls_log.write_text("", encoding="utf-8")
+        pushed_marker = calls_log.with_suffix(".pushed")
+        if pushed_marker.exists():
+            pushed_marker.unlink()
+        env = dict(base_env, **extra)
+        res = subprocess.run(["bash", "-c", pub_script], cwd=repo, env=env, capture_output=True, text=True)
+        calls = [json.loads(line) for line in calls_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+        built = any(c[:2] == ["buildx", "build"] for c in calls)
+        return res, calls, built, gh_out.read_text(encoding="utf-8")
+
+    # 1. main + workflow_dispatch with existing immutable tag from ancestor_sha and zero critical diff -> reuse!
+    res, _calls, built, out = run_publish(
+        GITHUB_REF="refs/heads/main",
+        GITHUB_EVENT_NAME="workflow_dispatch",
+        GITHUB_SHA=doc_sha,
+        DOCKER_IMAGE_REV=ancestor_sha,
+    )
+    assert res.returncode == 0, res.stderr + res.stdout
+    assert not built
+    assert f"digest={verified_digest}" in out
+
+    # 2. main + workflow_dispatch with existing tag from exact HEAD -> reuse!
+    res, _calls, built, out = run_publish(
+        GITHUB_REF="refs/heads/main",
+        GITHUB_EVENT_NAME="workflow_dispatch",
+        GITHUB_SHA=doc_sha,
+        DOCKER_IMAGE_REV=doc_sha,
+    )
+    assert res.returncode == 0, res.stderr + res.stdout
+    assert not built
+    assert f"digest={verified_digest}" in out
+
+    # 3. main + push encountering existing immutable tag -> refused!
+    res, _calls, built, out = run_publish(
+        GITHUB_REF="refs/heads/main",
+        GITHUB_EVENT_NAME="push",
+        GITHUB_SHA=doc_sha,
+        DOCKER_IMAGE_REV=ancestor_sha,
+    )
+    assert res.returncode != 0
+    assert not built
+    assert "Release tag already exists" in res.stdout + res.stderr
+    assert out == ""
+
+    # 4. Mismatched, missing, null, or malformed revision labels -> fail closed!
+    for label_env in [
+        dict(DOCKER_IMAGE_AMD64_REV=ancestor_sha, DOCKER_IMAGE_ARM64_REV=doc_sha),
+        dict(DOCKER_IMAGE_AMD64_REV=ancestor_sha, DOCKER_IMAGE_ARM64_REV="__MISSING__"),
+        dict(DOCKER_IMAGE_AMD64_REV=ancestor_sha, DOCKER_IMAGE_ARM64_REV="__NO_LABEL__"),
+        dict(DOCKER_IMAGE_AMD64_REV="__NULL__", DOCKER_IMAGE_ARM64_REV="__NULL__"),
+        dict(DOCKER_IMAGE_REV="not-a-sha"),
+    ]:
+        res, _calls, built, out = run_publish(
+            GITHUB_REF="refs/heads/main",
+            GITHUB_EVENT_NAME="workflow_dispatch",
+            GITHUB_SHA=doc_sha,
+            **label_env,
+        )
+        assert res.returncode != 0, label_env
+        assert not built
+        assert out == ""
+
+    # 5. Single-arch existing tag -> fail closed!
+    res, _calls, built, out = run_publish(
+        GITHUB_REF="refs/heads/main",
+        GITHUB_EVENT_NAME="workflow_dispatch",
+        GITHUB_SHA=doc_sha,
+        DOCKER_IMAGE_REV=ancestor_sha,
+        DOCKER_RAW_ARCHS='["amd64"]',
+    )
+    assert res.returncode != 0
+    assert not built
+    assert out == ""
+
+    # 6. Revision not an ancestor of GITHUB_SHA (unrelated or unknown commit) -> fail closed!
+    for bad_rev in (unrelated_sha, "deadbeef" * 5):
+        res, _calls, built, out = run_publish(
+            GITHUB_REF="refs/heads/main",
+            GITHUB_EVENT_NAME="workflow_dispatch",
+            GITHUB_SHA=doc_sha,
+            DOCKER_IMAGE_REV=bad_rev,
+        )
+        assert res.returncode != 0, bad_rev
+        assert not built
+        assert out == ""
+
+    # 7. Any diff in any of the 4 critical verifier inputs -> fail closed!
+    for rel, drift_sha in drift_commits.items():
+        res, _calls, built, out = run_publish(
+            GITHUB_REF="refs/heads/main",
+            GITHUB_EVENT_NAME="workflow_dispatch",
+            GITHUB_SHA=drift_sha,
+            DOCKER_IMAGE_REV=ancestor_sha,
+        )
+        assert res.returncode != 0, rel
+        assert not built
+        assert out == ""
+
+    # 8. Unknown lookup error -> fail closed AND print raw lookup error to stderr (E3)!
+    raw_err = "lookup ghcr.io: temporary DNS failure\nERROR: 500 Internal Server Error\n"
+    res, _calls, built, out = run_publish(
+        GITHUB_REF="refs/heads/main",
+        GITHUB_EVENT_NAME="workflow_dispatch",
+        GITHUB_SHA=doc_sha,
+        DOCKER_SOURCE_RC="1",
+        DOCKER_SOURCE_ERR=raw_err,
+    )
+    assert res.returncode != 0
+    assert not built
+    assert out == ""
+    assert "temporary DNS failure" in res.stderr
+    assert "500 Internal Server Error" in res.stderr
+
+    # 9. DEV retry still reuses existing DEV tag without rebuilding.
+    dev_sha = "cd" * 20
+    res, _calls, built, out = run_publish(
+        GITHUB_REF="refs/heads/dev",
+        GITHUB_EVENT_NAME="push",
+        GITHUB_SHA=dev_sha,
+        IMAGE=f"ghcr.io/proofmesh-org/proofmesh-verifier:participant-v3-dev-{dev_sha}",
+    )
+    assert res.returncode == 0, res.stderr + res.stdout
+    assert not built
+    assert f"digest={verified_digest}" in out
+
+    # 10. Missing tag (manifest unknown) builds & pushes once and outputs digest.
+    res, _calls, built, out = run_publish(
+        GITHUB_REF="refs/heads/main",
+        GITHUB_EVENT_NAME="workflow_dispatch",
+        GITHUB_SHA=doc_sha,
+        DOCKER_SOURCE_RC="1",
+        DOCKER_SOURCE_ERR="ERROR: manifest unknown: manifest unknown\n",
+    )
+    assert res.returncode == 0, res.stderr + res.stdout
+    assert built
+    assert f"digest={verified_digest}" in out
