@@ -67,13 +67,16 @@ flowchart TD
 
 1. Engine 拥有模板、稳定标签和独立 Verifier 锁。先在 Engine dev 提交下方清单的 1、4、5（Engine 侧）、6，保留上次已审核的 Client 引用。两架构从锁定源码构建本地候选，旧 Client 用 `--dev-revision` 测试。若旧安装器不支持新协议，先单独合入向后兼容的 Client 改动并回填引用，再重试。无需等 GHCR 发布稳定镜像。
 2. 仅 Engine dev 推送通过两架构测试后，查看 **Participant v3** 的运行摘要。工作流只需 `contents: read`，将公开 Client dev 当作数据，不执行该分支代码。它比较 Client 测试锁指向的 Engine 和当前候选的 Compose、release-tag、Verifier 提交、Dockerfile 和入口脚本。单独改 Verifier 锁也会产生测试候选。正式替换 Worker 必须另换不可变标签，Production 在标签未变时仍拉取既有镜像。
-3. 在干净的 Client dev 分支按摘要下载补丁，检查来源和差异后提交一个 PR。以下命令中的 RUN_ID 取自对应的 Engine Actions 运行。只允许变更测试锁和离线模板，已相同的文件可以没有差异。
+3. 在干净的 Client dev 分支按摘要下载补丁，检查来源和差异后提交一个 PR。先将 RUN_ID 设为对应的 Engine Actions 运行编号。只允许变更测试锁和离线模板，已相同的文件可以没有差异。
 
 ```sh
-git switch -c sync/participant-候选编号 origin/dev
-gh run download RUN_ID -R ProofMesh-org/ProofMesh -n participant-candidate-完整Engine提交 -D ../candidate
-git apply --check ../candidate/participant-candidate.patch
-git apply ../candidate/participant-candidate.patch
+git fetch origin dev
+E=$(gh run view "$RUN_ID" -R ProofMesh-org/ProofMesh --json headSha --jq .headSha)
+git switch -c "sync/participant-$E" origin/dev
+candidate=$(mktemp -d)
+gh run download "$RUN_ID" -R ProofMesh-org/ProofMesh -n "participant-candidate-$E" -D "$candidate"
+git apply --check "$candidate/participant-candidate.patch"
+git apply "$candidate/participant-candidate.patch"
 git diff -- tests/participant-engine.sha proofmesh_client/installers/compose.yml
 ```
 

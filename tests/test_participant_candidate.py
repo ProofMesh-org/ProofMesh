@@ -121,3 +121,49 @@ def test_rejects_invalid_verifier_lock_and_client_pin(tmp_path):
     client_repo(client2, pin="bad")
     result = invoke(engine2, client2, revision2, tmp_path / "unknown-pin")
     assert result.returncode != 0 and "Invalid Client" in result.stderr
+
+
+def test_verifier_only_then_client_backfill(tmp_path):
+    engine, client = tmp_path / "engine", tmp_path / "client"
+    revision, _ = engine_repo(engine)
+    client_repo(client, pin=revision)
+    template = client / "proofmesh_client/installers/compose.yml"
+    template.write_bytes(CURRENT_COMPOSE.encode())
+    commit(client, "unrelated Client PR with matching template")
+    lock = engine / "tests/cross_repo/workbenches-v1.json"
+    data = json.loads(lock.read_text())
+    data["verifier"]["commit"] = "f" * 40
+    lock.write_text(json.dumps(data))
+    candidate = commit(engine, "update only the independent Verifier")
+    git(engine, "update-ref", "refs/remotes/origin/dev", candidate)
+    out = tmp_path / "out"
+    result = invoke(engine, client, candidate, out)
+    assert result.returncode == 0, result.stderr
+    patch = out / "participant-candidate.patch"
+    assert b"compose.yml" not in patch.read_bytes()
+    git(client, "apply", str(patch))
+    assert (client / "tests/participant-engine.sha").read_bytes() == (candidate + "\n").encode()
+    reviewed = commit(client, "reviewed candidate")
+    release = engine / "deploy/production/release.json"
+    release.write_text(json.dumps({"client": reviewed, "web": "d" * 40}))
+    backfill = commit(engine, "pin reviewed Client")
+    git(engine, "update-ref", "refs/remotes/origin/dev", backfill)
+    result = invoke(engine, client, backfill, out)
+    assert result.returncode == 0, result.stderr
+    assert not patch.exists()
+
+
+def test_only_successful_dev_matrix_can_offer_a_patch():
+    import yaml
+
+    workflow = SCRIPT.parents[1] / ".github/workflows/participant-v3.yml"
+    spec = yaml.load(workflow.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+    job = spec["jobs"]["participant-candidate"]
+    assert job["needs"] == ["test"]
+    assert job["if"] == (
+        "github.repository == 'ProofMesh-org/ProofMesh' && "
+        "github.event_name == 'push' && github.ref == 'refs/heads/dev'"
+    )
+    assert job.get("permissions", spec["permissions"]) == {"contents": "read"}
+    assert "secrets." not in str(job)
+    assert "scripts/participant_candidate.py" in spec["on"]["push"]["paths"]
