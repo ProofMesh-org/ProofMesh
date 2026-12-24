@@ -221,7 +221,8 @@ fn ordered_nodes(task: &MergeTask) -> Result<Vec<&MergeNode>, DomainError> {
             order.push(node);
             continue;
         }
-        if !visiting.insert(&node.id) || node.decomposed == node.children.is_empty() {
+        let has_children = !node.children.is_empty();
+        if !visiting.insert(&node.id) || node.decomposed != has_children {
             return Err(invalid("cycle or inconsistent decomposition"));
         }
         stack.push((node, true));
@@ -374,6 +375,59 @@ mod tests {
         assert!(assembled
             .source
             .contains("example : proofMeshRootFrozenContract := @demo"));
+    }
+
+    #[test]
+    fn closure_single_leaf_exports_root_without_dependencies() {
+        let mut task = fixture();
+        task.nodes[0].version = 1;
+        task.nodes[0].verification_run = Some(1);
+        let assembled = assemble_closure(&task, "lean-v4", "manifest", "revision").unwrap();
+        let doc: serde_json::Value = serde_json::from_str(&assembled.source).unwrap();
+        let modules = doc["modules"].as_array().unwrap();
+        assert_eq!(modules.len(), 1);
+        assert_eq!(modules[0]["name"], "PmClosureN1");
+        assert_eq!(modules[0]["dependencies"], serde_json::json!([]));
+        let source = modules[0]["source"].as_str().unwrap();
+        assert!(source.contains("theorem conditional (n : Nat) : n = n"));
+        assert!(source.contains("theorem closureResult : (∀ (n : Nat), (n = n)) := @conditional"));
+        assert_eq!(assembled.signature, "theorem demo : (∀ (n : Nat), (n = n))");
+        assert_eq!(doc["signature"], assembled.signature);
+        assert_eq!(doc["consumer"], "import PmClosureN1\ntheorem demo : (∀ (n : Nat), (n = n)) := by\n  exact @PmClosureN1.closureResult\n");
+    }
+
+    #[test]
+    fn both_assemblers_reject_inconsistent_decomposition() {
+        let mut task = fixture();
+        task.nodes[0].version = 1;
+        task.nodes[0].verification_run = Some(1);
+        task.nodes[0].decomposed = true;
+        let assert_decomposition_error = |task: &MergeTask| {
+            for result in [
+                assemble_task(task),
+                assemble_closure(task, "lean-v4", "manifest", "revision"),
+            ] {
+                assert!(matches!(result, Err(DomainError::BadRequest(ref message))
+                    if message.contains("inconsistent decomposition")));
+            }
+        };
+        assert_decomposition_error(&task);
+
+        let mut child = task.nodes[0].clone();
+        child.id = "child".into();
+        child.root = false;
+        child.decomposed = false;
+        child.seq = 2;
+        child.verification_run = Some(2);
+        child.statement = "theorem helper (n : Nat) : n = n".into();
+        task.nodes[0].children.push(child.id.clone());
+        task.nodes[0].body = Some("by exact @child".into());
+        task.nodes.push(child);
+        assemble_task(&task).unwrap();
+        assemble_closure(&task, "lean-v4", "manifest", "revision").unwrap();
+
+        task.nodes[0].decomposed = false;
+        assert_decomposition_error(&task);
     }
 
     #[test]
