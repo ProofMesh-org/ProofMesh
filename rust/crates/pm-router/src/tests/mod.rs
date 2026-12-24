@@ -492,6 +492,7 @@ impl PlannerControlService for StubPlanner {
         _actor: &pm_domain::PlannerActor,
         _node_id: &str,
         _guidance: &str,
+        _expected: Option<&pm_domain::GuidanceBaseline>,
     ) -> Result<pm_domain::SetNodeGuidanceResult, DomainError> {
         Err(DomainError::ServiceUnavailable("stub".into()))
     }
@@ -747,9 +748,10 @@ impl PlannerControlService for ProposalTestPlanner {
         actor: &pm_domain::PlannerActor,
         node_id: &str,
         guidance: &str,
+        expected: Option<&pm_domain::GuidanceBaseline>,
     ) -> Result<pm_domain::SetNodeGuidanceResult, DomainError> {
         StubPlanner
-            .set_node_guidance(actor, node_id, guidance)
+            .set_node_guidance(actor, node_id, guidance, expected)
             .await
     }
     async fn set_node_routing(

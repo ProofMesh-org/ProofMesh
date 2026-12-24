@@ -411,6 +411,7 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
         actor: &PlannerActor,
         node_id: &str,
         guidance: &str,
+        expected: Option<&pm_domain::GuidanceBaseline>,
     ) -> Result<SetNodeGuidanceResult, DomainError> {
         if guidance.len() > 4096 {
             return Err(DomainError::BadRequest(
@@ -418,7 +419,9 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
             ));
         }
         let cleaned = clean_planner_text(guidance);
-        self.repo.set_node_guidance(actor, node_id, &cleaned).await
+        self.repo
+            .set_node_guidance(actor, node_id, &cleaned, expected)
+            .await
     }
 
     pub async fn set_node_routing(
