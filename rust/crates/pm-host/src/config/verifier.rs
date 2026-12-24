@@ -143,6 +143,27 @@ fn parse_trusted(
     let capability = nonempty(lookup, "PM_VERIFY_CAPABILITY");
     let environment_id = nonempty(lookup, "PM_VERIFY_ENVIRONMENT");
     let same_host_plans = parse_same_host_plans(lookup)?;
+    let required_raw = lookup("PM_VERIFY_REQUIRED_MODULES");
+    if required_raw.as_ref().is_some_and(|raw| raw.len() > 8192) {
+        return Err("PM_VERIFY_REQUIRED_MODULES exceeds 8192 bytes".into());
+    }
+    let required_raw = required_raw
+        .map(|raw| raw.trim().to_owned())
+        .filter(|raw| !raw.is_empty());
+    let mut required_modules = BTreeSet::new();
+    if let Some(raw) = &required_raw {
+        if raw.split(',').count() > 128 {
+            return Err("PM_VERIFY_REQUIRED_MODULES must contain at most 128 entries".into());
+        }
+        for entry in raw.split(',').map(str::trim) {
+            pm_domain::validate_import_module(entry).map_err(|_| {
+                "PM_VERIFY_REQUIRED_MODULES must contain valid Lean module names".to_owned()
+            })?;
+            if !required_modules.insert(entry.to_owned()) {
+                return Err("PM_VERIFY_REQUIRED_MODULES must not contain duplicates".into());
+            }
+        }
+    }
 
     let any = [
         &url,
@@ -155,7 +176,8 @@ fn parse_trusted(
     ]
     .iter()
     .any(|v| v.is_some())
-        || same_host_plans.is_some();
+        || same_host_plans.is_some()
+        || required_raw.is_some();
     if !any {
         return Ok(None);
     }
@@ -220,6 +242,12 @@ fn parse_trusted(
         }
     }
 
+    if !required_modules.is_empty() && (capability != "lean4:l1" || same_host_plans.is_some()) {
+        return Err(
+            "PM_VERIFY_REQUIRED_MODULES requires data-only PM_VERIFY_CAPABILITY=lean4:l1".into(),
+        );
+    }
+
     if same_host_plans.is_some() && !matches!(capability.as_str(), "lean4:l1" | "lean4:l1-glue") {
         return Err(
             "same-host PM_VERIFY_PLANS requires PM_VERIFY_CAPABILITY to be lean4:l1 or lean4:l1-glue"
@@ -235,6 +263,7 @@ fn parse_trusted(
         worker_id,
         capability,
         environment_id,
+        required_modules,
         same_host_plans,
     }))
 }

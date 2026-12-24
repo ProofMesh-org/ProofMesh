@@ -324,6 +324,7 @@ fn debug_redacts_verifier_secrets() {
             worker_id: "worker-1".into(),
             capability: "lean4:l1".into(),
             environment_id: "lean436".into(),
+            required_modules: BTreeSet::new(),
             same_host_plans: None,
         }),
         reconcile_interval: Duration::from_secs(2),
@@ -417,6 +418,7 @@ async fn http_client_roundtrip_unified_trusted_and_draft_endpoints() {
             worker_id: "*".into(),
             capability: "lean4:l1".into(),
             environment_id: "lean436".into(),
+            required_modules: BTreeSet::from(["Mathlib".into()]),
             same_host_plans: None,
         }),
         reconcile_interval: Duration::from_secs(1),
@@ -425,7 +427,7 @@ async fn http_client_roundtrip_unified_trusted_and_draft_endpoints() {
 
     let payload = VerifierLeanPayload {
         request: req.clone(),
-        source: "theorem demo : 2 + 2 = 4 := by decide\n".into(),
+        source: "import Mathlib\ntheorem demo : 2 + 2 = 4 := by decide\n".into(),
         signatures: vec!["theorem demo : 2 + 2 = 4".into()],
         allowed_imports: BTreeSet::from(["Mathlib".to_owned()]),
         target_module: None,
@@ -497,9 +499,11 @@ async fn http_client_roundtrip_unified_trusted_and_draft_endpoints() {
     assert_eq!(sent_payload["request"]["request_id"], req.request_id);
     assert_eq!(sent_payload["submitter_member_id"], "Ada");
     assert!(sent_payload.get("allow_sorry").is_none());
+    assert_eq!(sent_payload["required_modules"], json!(["Mathlib"]));
     let sent_draft: Value = serde_json::from_str(&t_reqs[6].body).unwrap();
     assert_eq!(sent_draft["request"]["capability"], "lean4:l1-draft");
     assert_eq!(sent_draft["allow_sorry"], true);
+    assert!(sent_draft.get("required_modules").is_none());
 }
 
 #[tokio::test]
@@ -532,6 +536,7 @@ async fn http_client_same_host_plan_mode_writes_atomic_plan_and_calls_v1_enqueue
             worker_id: "worker-1".into(),
             capability: "lean4:l1".into(),
             environment_id: "lean436".into(),
+            required_modules: BTreeSet::new(),
             same_host_plans: Some(SameHostPlanConfig {
                 plans_dir: dir.clone(),
                 lean: lean_bin.clone(),
@@ -634,4 +639,61 @@ async fn http_client_same_host_plan_mode_writes_atomic_plan_and_calls_v1_enqueue
     assert_eq!(sent_req, req);
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn required_modules_are_bound_to_allowed_canonical_header_and_trusted_lane() {
+    let cfg = TrustedVerifierConfig {
+        url: "http://127.0.0.1:8791".into(),
+        submit_token: "test".into(),
+        receipt_key: "test".into(),
+        fallback_receipt_keys: vec![],
+        worker_id: "worker".into(),
+        capability: "lean4:l1".into(),
+        environment_id: "lean436".into(),
+        required_modules: BTreeSet::from([
+            "Lib.A".into(),
+            "Lib.B".into(),
+            "Lib.C".into(),
+            "Lib.D".into(),
+        ]),
+        same_host_plans: None,
+    };
+    let mut payload = VerifierLeanPayload {
+        request: sample_request(),
+        source: "import Lib.A\nimport Lib.B\n-- import Lib.C\ntheorem t : True := by trivial\nimport Lib.D\n".into(),
+        signatures: vec![],
+        allowed_imports: BTreeSet::from(["Lib.A".into(), "Lib.C".into(), "Lib.D".into()]),
+        target_module: None,
+        allow_sorry: false,
+        submitter_member_id: None,
+    };
+    let body = lean_enqueue_body(&cfg, &payload).unwrap();
+    assert_eq!(body["required_modules"], json!(["Lib.A"]));
+    payload.request.environment_id = "other".into();
+    assert!(lean_enqueue_body(&cfg, &payload).is_err());
+    payload.request.capability = "lean4:l1-draft".into();
+    payload.allow_sorry = true;
+    assert!(lean_enqueue_body(&cfg, &payload)
+        .unwrap()
+        .get("required_modules")
+        .is_none());
+    payload.request.capability = "lean4:l1-glue".into();
+    assert!(lean_enqueue_body(&cfg, &payload)
+        .unwrap()
+        .get("required_modules")
+        .is_none());
+    payload.request.capability = "lean4:l1".into();
+    payload.request.environment_id = cfg.environment_id.clone();
+    payload.source = "-- comment\nimport Lib.A\n".into();
+    assert!(lean_enqueue_body(&cfg, &payload)
+        .unwrap()
+        .get("required_modules")
+        .is_none());
+    let mut disabled = cfg.clone();
+    disabled.required_modules.clear();
+    assert_eq!(
+        lean_enqueue_body(&disabled, &payload).unwrap(),
+        serde_json::to_value(&payload).unwrap()
+    );
 }

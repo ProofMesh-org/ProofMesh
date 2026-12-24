@@ -43,6 +43,7 @@ fn closure_client() -> Result<HttpExternalVerifier, DomainError> {
             submit_token,
             fallback_receipt_keys: Vec::new(),
             capability: "lean4:closure-v1".into(),
+            required_modules: Default::default(),
             same_host_plans: None,
         }),
         reconcile_interval: Duration::from_secs(1),

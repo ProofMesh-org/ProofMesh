@@ -66,6 +66,7 @@ pub struct TrustedVerifierConfig {
     pub worker_id: String,
     pub capability: String,
     pub environment_id: String,
+    pub required_modules: BTreeSet<String>,
     pub same_host_plans: Option<SameHostPlanConfig>,
 }
 
@@ -82,6 +83,7 @@ impl fmt::Debug for TrustedVerifierConfig {
             .field("worker_id", &self.worker_id)
             .field("capability", &self.capability)
             .field("environment_id", &self.environment_id)
+            .field("required_modules", &self.required_modules)
             .field("same_host_plans", &self.same_host_plans)
             .finish()
     }
@@ -558,6 +560,44 @@ async fn remove_same_host_plan(path: PathBuf) {
     .await;
 }
 
+/// Attach operator requirements only to the bound trusted lane. The Host assembler
+/// emits a sorted sequence of exact `import MODULE\n` lines at the beginning.
+fn lean_enqueue_body(
+    cfg: &TrustedVerifierConfig,
+    payload: &VerifierLeanPayload,
+) -> Result<Value, DomainError> {
+    let mut body = serde_json::to_value(payload)
+        .map_err(|err| DomainError::Internal(format!("serialize lean payload: {err}")))?;
+    if cfg.required_modules.is_empty() || payload.request.capability != "lean4:l1" {
+        return Ok(body);
+    }
+    if cfg.capability != "lean4:l1" || payload.request.environment_id != cfg.environment_id {
+        return Err(DomainError::Internal(
+            "required module environment binding mismatch".into(),
+        ));
+    }
+    let imports: BTreeSet<&str> = payload
+        .source
+        .split_inclusive('\n')
+        .map_while(|line| {
+            let module = line.strip_prefix("import ")?.strip_suffix('\n')?;
+            pm_domain::validate_import_module(module).ok()?;
+            Some(module)
+        })
+        .collect();
+    let required: Vec<&String> = cfg
+        .required_modules
+        .iter()
+        .filter(|module| {
+            payload.allowed_imports.contains(*module) && imports.contains(module.as_str())
+        })
+        .collect();
+    if !required.is_empty() {
+        body["required_modules"] = json!(required);
+    }
+    Ok(body)
+}
+
 /// Production HTTP client for the unified `pm-verifier-server`.
 pub struct HttpExternalVerifier {
     http: reqwest::Client,
@@ -566,6 +606,28 @@ pub struct HttpExternalVerifier {
 
 impl HttpExternalVerifier {
     pub fn new(config: ExternalVerifierConfig) -> Result<Self, String> {
+        if let Some(cfg) = &config.trusted {
+            if cfg.required_modules.len() > 128
+                || cfg
+                    .required_modules
+                    .iter()
+                    .map(String::len)
+                    .sum::<usize>()
+                    .saturating_add(cfg.required_modules.len().saturating_sub(1))
+                    > 8192
+                || cfg
+                    .required_modules
+                    .iter()
+                    .any(|name| pm_domain::validate_import_module(name).is_err())
+            {
+                return Err("invalid required modules".into());
+            }
+            if !cfg.required_modules.is_empty()
+                && (cfg.capability != "lean4:l1" || cfg.same_host_plans.is_some())
+            {
+                return Err("required modules require data-only lean4:l1 verification".into());
+            }
+        }
         let http = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -713,8 +775,7 @@ impl ExternalVerifierApi for HttpExternalVerifier {
                 }
             }
         }
-        let body = serde_json::to_value(payload)
-            .map_err(|err| DomainError::Internal(format!("serialize lean payload: {err}")))?;
+        let body = lean_enqueue_body(cfg, payload)?;
         self.post_enqueue("enqueue-lean", &payload.request, &body)
             .await
     }

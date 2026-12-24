@@ -486,6 +486,7 @@ async fn live_closure_precedes_independent_full() {
             worker_id: "l1-test".into(),
             capability: "lean4:l1".into(),
             environment_id: "lean436".into(),
+            required_modules: Default::default(),
             same_host_plans: None,
         }),
         reconcile_interval: Duration::from_secs(1),
