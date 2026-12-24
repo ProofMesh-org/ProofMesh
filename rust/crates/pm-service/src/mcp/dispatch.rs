@@ -262,27 +262,31 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                     .eligible_minima(&session.auth, model)?;
                 let (model_family, harness, harness_version) =
                     bounds::claim_attribution_fields(args)?;
+                let req = ClaimNodeRequest {
+                    node_id: node_id.to_string(),
+                    agent_id,
+                    member_key,
+                    model_id: model.into(),
+                    allowed_tiers,
+                    model_family,
+                    harness,
+                    harness_version,
+                    lease_ttl_seconds,
+                    initial_activity_ttl_seconds,
+                    now,
+                    force_takeover,
+                    planner_override: is_planner,
+                    max_active_leases_per_member: if is_planner {
+                        None
+                    } else {
+                        self.config.max_active_leases_per_member
+                    },
+                };
                 let lease = self
                     .repo
-                    .claim_node(&ClaimNodeRequest {
-                        node_id: node_id.to_string(),
-                        agent_id,
-                        member_key,
-                        model_id: model.into(),
-                        allowed_tiers,
-                        model_family,
-                        harness,
-                        harness_version,
-                        lease_ttl_seconds,
-                        initial_activity_ttl_seconds,
-                        now,
-                        force_takeover,
-                        planner_override: is_planner,
-                        max_active_leases_per_member: if is_planner {
-                            None
-                        } else {
-                            self.config.max_active_leases_per_member
-                        },
+                    .claim_node(&req, &|receipt| {
+                        crate::dispatch::eligible_holes(receipt, &self.config.model_tiers.tiers)
+                            .any(|id| id == node_id)
                     })
                     .await
                     .map_err(DataError::into_domain)?;
@@ -299,17 +303,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                     .member_id
                     .clone()
                     .unwrap_or_else(|| canonical_member_from_agent(&agent_id));
-                let mut task_ids = match args.get("task_ids") {
-                    None | Some(Value::Null) => None,
-                    Some(_) => Some(optional_str_list(args, "task_ids")?),
-                };
-                if args.get("task_id").is_some_and(|value| !value.is_null()) {
-                    let task_id = required_str(args, "task_id")?;
-                    match &mut task_ids {
-                        Some(ids) => ids.retain(|id| id == task_id),
-                        None => task_ids = Some(vec![task_id.to_string()]),
-                    }
-                }
+                let query = super::planner_tools::claim_query(args)?;
                 let model = optional_present_str(args, "model_id")?.unwrap_or("unknown");
                 let allowed_tiers = self
                     .config
@@ -317,10 +311,22 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                     .eligible_minima(&session.auth, model)?;
                 let (model_family, harness, harness_version) =
                     bounds::claim_attribution_fields(args)?;
+                let candidates = match &self.config.planner_tools {
+                    Some(preview) => preview.claim_candidates(session, &query, now).await?,
+                    None => {
+                        return Err(DomainError::ServiceUnavailable(
+                            "dispatch preview is required to claim the next node".into(),
+                        )
+                        .into())
+                    }
+                };
                 let lease = self
                     .repo
                     .claim_next_node(&ClaimNextNodeRequest {
-                        task_ids,
+                        task_ids: query.task_ids,
+                        exclude_task_ids: query.exclude_task_ids,
+                        required_tags: query.required_tags,
+                        candidates,
                         agent_id,
                         member_key,
                         model_id: model.into(),
@@ -369,7 +375,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                                 "node_id": null,
                                 "claimed": false,
                                 "dispatched": false,
-                                "reason": "no claimable open nodes"
+                                "reason": "No eligible node matched the filters and model tier. Omitting model_id selects tier U."
                             })
                         }
                     }

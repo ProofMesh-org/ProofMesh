@@ -8,7 +8,9 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use pm_domain::{DispatchNodeRow, DispatchTaskRow, DomainError, SkeletonHoleReceipt};
+use pm_domain::{
+    ClaimCandidate, DispatchNodeRow, DispatchTaskRow, DomainError, SkeletonHoleReceipt,
+};
 use serde_json::{json, Value};
 
 use crate::live::tiers::{canonical_model_name, normalize_model_id, tier_rank, TierConfig};
@@ -84,6 +86,23 @@ pub fn tier_distance(caller_tier: &str, difficulty: &str, preferred_tier: Option
         },
     };
     (tier_rank(caller_tier) as i64 - target).abs()
+}
+
+pub(crate) fn eligible_holes<'a>(
+    receipt: &'a SkeletonHoleReceipt,
+    tiers: &TierConfig,
+) -> impl Iterator<Item = &'a str> {
+    let author = receipt
+        .author_tier
+        .clone()
+        .unwrap_or_else(|| tiers.tier_for(&receipt.model_id, Some(&receipt.member_key)));
+    receipt
+        .holes
+        .as_array()
+        .filter(|_| tier_rank(&author) > tier_rank("C"))
+        .into_iter()
+        .flatten()
+        .filter_map(|hole| hole.get("node_id")?.as_str())
 }
 
 /// Retired `service._claim_tier_block`: which tier scope keeps this caller
@@ -166,6 +185,9 @@ pub struct DispatchQuery {
     pub required_tags: Vec<String>,
     pub limit: i64,
     pub ready_only: bool,
+    pub task_ids: Option<Vec<String>>,
+    pub exclude_task_ids: Vec<String>,
+    pub preferred_task_id: Option<String>,
 }
 
 impl DispatchQuery {
@@ -212,6 +234,9 @@ impl DispatchQuery {
             required_tags: Vec::new(),
             limit,
             ready_only,
+            task_ids: None,
+            exclude_task_ids: Vec::new(),
+            preferred_task_id: None,
         })
     }
 }
@@ -312,7 +337,11 @@ fn node_solvability(
     );
     let mut blockers = Vec::new();
     if !coverage.environment_ready {
-        blockers.push(evidence.environment_blocker(task, &merged));
+        blockers.push(if evidence.has_inventory(task) {
+            evidence.environment_blocker(task, &merged)
+        } else {
+            "Verifier module inventory unavailable".into()
+        });
     }
     if !coverage.signature_index_ready {
         for name in merged
@@ -353,11 +382,67 @@ pub fn build_dispatch_queue(
     tiers: &TierConfig,
     backend: &str,
 ) -> Value {
-    let mut active_tasks: Vec<Value> = Vec::new();
-    let mut ranked: Vec<(RankParts, Value)> = Vec::new();
-    let mut unavailable: BTreeMap<String, String> = BTreeMap::new();
-    // [minimum, skeleton, hard_skeleton] — the retired exclusions counters.
-    let mut tier_blocks = [0i64; 3];
+    let mut preview = DispatchPreview::default();
+    let ranked = rank_dispatch(
+        bundles,
+        caller_tier,
+        query,
+        evidence,
+        tiers,
+        Some(&mut preview),
+    );
+    let queue: Vec<_> = ranked
+        .into_iter()
+        .take(query.limit as usize)
+        .map(|(_, _, entry)| entry)
+        .collect();
+    json!({
+        "backend": backend,
+        "active_tasks": preview.active_tasks,
+        "queue": queue,
+        "unavailable_nodes": preview.unavailable,
+        "paused_count": preview.paused_count,
+        "caller_tier": caller_tier,
+        "blocked_by_min_tier": preview.tier_blocks[0],
+        "blocked_by_skeleton_scope": preview.tier_blocks[1],
+        "blocked_by_hard_skeleton": preview.tier_blocks[2],
+    })
+}
+
+#[derive(Default)]
+struct DispatchPreview {
+    active_tasks: Vec<Value>,
+    unavailable: BTreeMap<String, String>,
+    paused_count: i64,
+    tier_blocks: [i64; 3],
+}
+
+/// A locked or stale first choice must not hide eligible nodes beyond the preview page.
+pub(crate) fn claim_candidates(
+    bundles: &[DispatchTaskBundle],
+    caller_tier: &str,
+    query: &DispatchQuery,
+    evidence: &dyn ImportEvidence,
+    tiers: &TierConfig,
+) -> Vec<ClaimCandidate> {
+    rank_dispatch(bundles, caller_tier, query, evidence, tiers, None)
+        .into_iter()
+        .map(|(_, node, _)| ClaimCandidate {
+            node_id: node.node_id.clone(),
+            version: node.version,
+        })
+        .collect()
+}
+
+fn rank_dispatch<'a>(
+    bundles: &'a [DispatchTaskBundle],
+    caller_tier: &str,
+    query: &DispatchQuery,
+    evidence: &dyn ImportEvidence,
+    tiers: &TierConfig,
+    mut preview: Option<&mut DispatchPreview>,
+) -> Vec<(RankParts, &'a DispatchNodeRow, Value)> {
+    let mut ranked = Vec::new();
     let skeleton_caller = matches!(caller_tier, "C" | "U");
 
     for bundle in bundles {
@@ -400,33 +485,42 @@ pub fn build_dispatch_queue(
             open_nodes,
             ..Default::default()
         };
-        let node_records: Vec<pm_domain::NodeSummaryRecord> = nodes
-            .iter()
-            .map(|n| pm_domain::NodeSummaryRecord {
-                task_id: task.task_id.clone(),
-                node_id: n.node_id.clone(),
-                parent_node_id: n.parent_node_id.clone(),
-                has_active_shared_children: !n.shared_children.is_empty(),
-                status: n.status.clone(),
-                imports: n.imports.clone(),
-                depends_on: n.depends_on.clone(),
-                version: n.version,
-                dispatch_paused: n.dispatch_paused,
-                difficulty: n.difficulty.clone(),
-                min_tier: n.min_tier.clone(),
-                preferred_tier: n.preferred_tier.clone(),
-                lease_expires_at: n.lease_expires_at,
-                seq: n.seq,
-                ..Default::default()
-            })
-            .collect();
-        let task_solvability = crate::workbench::solvability(
-            &task_record,
-            &node_records,
-            evidence,
-            Some(&bundle.failures),
-        );
+        if let Some(view) = preview.as_deref_mut() {
+            view.paused_count += paused_count;
+            let node_records: Vec<pm_domain::NodeSummaryRecord> = nodes
+                .iter()
+                .map(|n| pm_domain::NodeSummaryRecord {
+                    task_id: task.task_id.clone(),
+                    node_id: n.node_id.clone(),
+                    parent_node_id: n.parent_node_id.clone(),
+                    has_active_shared_children: !n.shared_children.is_empty(),
+                    status: n.status.clone(),
+                    imports: n.imports.clone(),
+                    depends_on: n.depends_on.clone(),
+                    version: n.version,
+                    dispatch_paused: n.dispatch_paused,
+                    difficulty: n.difficulty.clone(),
+                    min_tier: n.min_tier.clone(),
+                    preferred_tier: n.preferred_tier.clone(),
+                    lease_expires_at: n.lease_expires_at,
+                    seq: n.seq,
+                    ..Default::default()
+                })
+                .collect();
+            let task_solvability = crate::workbench::solvability(
+                &task_record,
+                &node_records,
+                evidence,
+                Some(&bundle.failures),
+            );
 
+            view.active_tasks.push(json!({
+                "task_id": task.task_id, "module_name": task.module_name,
+                "owner_planner": task.owner_planner, "priority": task.priority, "tags": task.tags,
+                "active_leased_in_task": leased, "fair_share_load": load, "paused_count": paused_count,
+                "solvability": task_solvability, "solvability_tags": task_solvability.tags,
+            }));
+        }
         // Retired `failed` map: counterexample families per open node.
         let mut families: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
         for (node_id, family) in &bundle.cache_families {
@@ -442,35 +536,16 @@ pub fn build_dispatch_queue(
         let mut holes: BTreeSet<String> = BTreeSet::new();
         if skeleton_caller {
             for receipt in &bundle.holes {
-                let tier = match receipt.author_tier.as_deref() {
-                    Some(tier) => tier.to_string(),
-                    None => tiers.tier_for(&receipt.model_id, Some(&receipt.member_key)),
-                };
-                if tier_rank(&tier) > tier_rank("C") {
-                    if let Some(list) = receipt.holes.as_array() {
-                        for hole in list {
-                            if let Some(node_id) = hole.get("node_id").and_then(Value::as_str) {
-                                holes.insert(node_id.to_string());
-                            }
-                        }
-                    }
-                }
+                holes.extend(eligible_holes(receipt, tiers).map(str::to_owned));
             }
         }
-        let assembled = assemblable_set(nodes);
+        let assembled = preview.is_some().then(|| assemblable_set(nodes));
         let mut unblocks: BTreeMap<&str, i64> = BTreeMap::new();
         for node in nodes {
             for dep in &node.depends_on {
                 *unblocks.entry(dep.as_str()).or_default() += 1;
             }
         }
-
-        active_tasks.push(json!({
-            "task_id": task.task_id, "module_name": task.module_name,
-            "owner_planner": task.owner_planner, "priority": task.priority, "tags": task.tags,
-            "active_leased_in_task": leased, "fair_share_load": load, "paused_count": paused_count,
-            "solvability": task_solvability, "solvability_tags": task_solvability.tags,
-        }));
 
         for node in nodes {
             // Preview semantics: expired leases already read OPEN upstream,
@@ -486,6 +561,10 @@ pub fn build_dispatch_queue(
                 &node.node_id,
                 &holes,
             ) {
+                let Some(view) = preview.as_deref_mut() else {
+                    continue;
+                };
+                let tier_blocks = &mut view.tier_blocks;
                 match block {
                     "minimum" => tier_blocks[0] += 1,
                     "skeleton" => tier_blocks[1] += 1,
@@ -520,14 +599,17 @@ pub fn build_dispatch_queue(
             if query.ready_only && !solvability.ready {
                 continue;
             }
-            if !solvability.environment_ready {
+            if !solvability.environment_ready && evidence.has_inventory(&task_record) {
+                let Some(view) = preview.as_deref_mut() else {
+                    continue;
+                };
                 let mut merged: BTreeSet<&str> = node.imports.iter().map(String::as_str).collect();
                 for dep in &node.depends_on {
                     if let Some(dep_node) = nodes_by_id.get(dep.as_str()) {
                         merged.extend(dep_node.imports.iter().map(String::as_str));
                     }
                 }
-                unavailable.insert(
+                view.unavailable.insert(
                     node.node_id.clone(),
                     evidence.environment_blocker(&task_record, &merged),
                 );
@@ -556,7 +638,7 @@ pub fn build_dispatch_queue(
             };
             let parts = RankParts {
                 gateway_created: task.gateway_created,
-                preferred_match: false,
+                preferred_match: query.preferred_task_id.as_deref() == Some(task.task_id.as_str()),
                 solvability_ready: solvability.ready,
                 deps_ready,
                 tier_distance: fit,
@@ -566,6 +648,10 @@ pub fn build_dispatch_queue(
                 fair_share_load: load,
                 diversity_rank: diversity,
                 seq: node.seq,
+            };
+            let Some(assembled) = &assembled else {
+                ranked.push((parts, node, Value::Null));
+                continue;
             };
             let entry = json!({
                 "task_id": task.task_id, "module_name": task.module_name,
@@ -580,7 +666,7 @@ pub fn build_dispatch_queue(
                     .all(|dep| assembled.contains(dep.as_str())),
                 "diversity_rank": diversity, "fair_share_load": load,
                 "unblock_count": parts.unblock_count, "has_checkpoint": node.has_checkpoint,
-                "preferred_match": false, "active_leased_in_task": leased,
+                "preferred_match": parts.preferred_match, "active_leased_in_task": leased,
                 "solvability": {
                     "ready": solvability.ready,
                     "environment_ready": solvability.environment_ready,
@@ -594,27 +680,12 @@ pub fn build_dispatch_queue(
                 "solvability_ready": solvability.ready,
                 "solvability_tags": solvability.tags,
             });
-            ranked.push((parts, entry));
+            ranked.push((parts, node, entry));
         }
     }
 
     ranked.sort_by(|a, b| rank_less(&a.0, &b.0));
-    ranked.truncate(query.limit as usize);
-    let paused_total: i64 = active_tasks
-        .iter()
-        .map(|task| task["paused_count"].as_i64().unwrap_or(0))
-        .sum();
-    json!({
-        "backend": backend,
-        "active_tasks": active_tasks,
-        "queue": ranked.into_iter().map(|(_, entry)| entry).collect::<Vec<_>>(),
-        "unavailable_nodes": unavailable,
-        "paused_count": paused_total,
-        "caller_tier": caller_tier,
-        "blocked_by_min_tier": tier_blocks[0],
-        "blocked_by_skeleton_scope": tier_blocks[1],
-        "blocked_by_hard_skeleton": tier_blocks[2],
-    })
+    ranked
 }
 
 #[cfg(test)]

@@ -32,7 +32,7 @@ pub enum LiveSections {
 /// The HTTP and MCP readers share the host's rules and redaction inputs.
 #[derive(Clone, Default)]
 pub struct ModelTierCatalog {
-    tiers: Arc<TierConfig>,
+    pub(crate) tiers: Arc<TierConfig>,
     secrets: Arc<[String]>,
 }
 

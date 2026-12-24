@@ -66,6 +66,15 @@ impl ClaimNodeRequest {
 pub struct ClaimNextNodeRequest {
     /// When present, only these tasks are eligible. An empty list matches no tasks.
     pub task_ids: Option<Vec<String>>,
+    /// Additional task exclusions applied to the preview and rechecked in SQL.
+    #[serde(default)]
+    pub exclude_task_ids: Vec<String>,
+    /// Every listed tag must be present on the task.
+    #[serde(default)]
+    pub required_tags: Vec<String>,
+    /// Preview-ranked node IDs with observed versions. SQL revalidates every row.
+    #[serde(default)]
+    pub candidates: Vec<ClaimCandidate>,
     pub agent_id: String,
     pub member_key: String,
     pub model_id: String,
@@ -79,6 +88,13 @@ pub struct ClaimNextNodeRequest {
     /// Optional per-member active lease cap enforced atomically on claim.
     #[serde(default)]
     pub max_active_leases_per_member: Option<i64>,
+}
+
+/// Preview-ranked candidate pinned to the version observed before transactional claim.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimCandidate {
+    pub node_id: String,
+    pub version: i32,
 }
 
 /// Request to renew an active node lease with optimistic epoch fencing.

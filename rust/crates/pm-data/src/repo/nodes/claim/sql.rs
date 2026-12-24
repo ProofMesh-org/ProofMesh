@@ -2,7 +2,7 @@
 
 pub(super) const LOCK_NODE_WITH_TASK: &str = "
 SELECT n.node_id, n.task_id, n.status, n.dispatch_paused, n.version, n.lease_epoch,
-       n.lease_expires_at, n.depends_on, n.min_tier,
+       n.lease_expires_at, n.depends_on, n.min_tier, n.difficulty,
        t.status AS task_status, t.dispatch_enabled, t.tags AS task_tags
 FROM nodes n
 JOIN tasks t USING(task_id)
@@ -42,21 +42,33 @@ SET outcome = 'FORCE_RELEASED',
 WHERE node_id = $2 AND lease_epoch = $3 AND outcome = 'ACTIVE'";
 
 pub(super) const CLAIM_NEXT_NODE_SKIP_LOCKED: &str = "
-WITH candidate AS (
+WITH selected AS (
+    SELECT candidate.node_id, candidate.version, candidate.ordinality
+    FROM unnest($1::text[], $2::int[]) WITH ORDINALITY
+         AS candidate(node_id, version, ordinality)
+), candidate AS (
     SELECT n.node_id
     FROM nodes n
     JOIN tasks t USING(task_id)
+    JOIN selected s ON s.node_id=n.node_id AND s.version=n.version
     WHERE t.status = 'ACTIVE'
       AND t.dispatch_enabled = 1
-      AND NOT (t.tags::jsonb ? $2)
-      AND ($1::text[] IS NULL OR n.task_id = ANY($1))
-      AND n.status = 'OPEN'
+      AND NOT (t.tags::jsonb ? $3)
+      AND ($4::text[] IS NULL OR n.task_id = ANY($4))
+      AND NOT (n.task_id = ANY($5::text[]))
+      AND NOT EXISTS (
+          SELECT 1 FROM unnest($6::text[]) required(tag)
+          WHERE NOT (t.tags::jsonb ? required.tag)
+      )
+      AND ((n.status = 'OPEN' AND (n.session_deadline_at IS NULL OR n.session_deadline_at > $16))
+           OR (n.status = 'LEASED' AND n.lease_expires_at <= $16))
       AND n.dispatch_paused = 0
       AND (
-          cardinality($3::text[]) = 0
+          cardinality($7::text[]) = 0
           OR n.min_tier IS NULL
-          OR n.min_tier = ANY($3)
+          OR n.min_tier = ANY($7)
       )
+      AND (NOT $8::boolean OR (n.version = 1 AND n.difficulty <> 'hard'))
       AND NOT EXISTS (
           SELECT 1 FROM nodes c
           WHERE c.parent_node_id = n.node_id AND c.status <> 'PRUNED'
@@ -74,19 +86,23 @@ WITH candidate AS (
           LEFT JOIN nodes dn ON dn.node_id = dep.dep_id
           WHERE dn.node_id IS NULL OR dn.status NOT IN ('VERIFIED', 'DECOMPOSED')
       )
-    ORDER BY t.priority DESC, n.seq ASC
+    ORDER BY s.ordinality
     FOR UPDATE OF n SKIP LOCKED
     LIMIT 1
 )
 UPDATE nodes n
 SET status = 'LEASED',
-    claimed_by = $4,
-    model_id = $5,
-    model_family = $6,
-    harness = $7,
-    harness_version = $8,
-    lease_expires_at = $9,
-    initial_activity_deadline_at = $10,
+    claimed_by = $9,
+    model_id = $10,
+    model_family = $11,
+    harness = $12,
+    harness_version = $13,
+    lease_expires_at = $14,
+    initial_activity_deadline_at = $15,
+    session_deadline_at = CASE WHEN n.status = 'LEASED' THEN NULL ELSE n.session_deadline_at END,
+    max_verify_attempts = CASE WHEN n.status = 'LEASED' THEN NULL ELSE n.max_verify_attempts END,
+    token_budget = CASE WHEN n.status = 'LEASED' THEN NULL ELSE n.token_budget END,
+    verify_attempts_used = CASE WHEN n.status = 'LEASED' THEN 0 ELSE n.verify_attempts_used END,
     lease_epoch = n.lease_epoch + 1
 FROM candidate
 WHERE n.node_id = candidate.node_id

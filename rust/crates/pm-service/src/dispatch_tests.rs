@@ -456,3 +456,20 @@ fn min_tier_blocks_are_counted_not_queued() {
     assert_eq!(payload["blocked_by_min_tier"], 1);
     assert_eq!(payload["queue"].as_array().expect("queue").len(), 0);
 }
+
+#[test]
+fn absent_inventory_keeps_extensions_unconfirmed_but_available_for_default_claims() {
+    let mut leaf = node("extension", "OPEN", 1);
+    leaf.imports = vec!["Custom.Lemmas".into()];
+    let bundles = [bundle("demo", vec![leaf], false)];
+    let tiers = TierConfig::default();
+    let evidence = crate::workbench::BaseImportsOnly;
+    let default = query("50", "false");
+    let preview = build_dispatch_queue(&bundles, "B", &default, &evidence, &tiers, "lean");
+    assert_eq!(preview["queue"][0]["solvability_ready"], false);
+    assert_eq!(
+        claim_candidates(&bundles, "B", &default, &evidence, &tiers)[0].node_id,
+        "extension"
+    );
+    assert!(claim_candidates(&bundles, "B", &query("50", "true"), &evidence, &tiers).is_empty());
+}

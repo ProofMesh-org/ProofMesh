@@ -65,6 +65,10 @@ pub struct ImportReadiness {
 
 pub trait ImportEvidence: Send + Sync {
     fn check(&self, task: &TaskSummaryRecord, imports: &BTreeSet<&str>) -> ImportReadiness;
+    /// An absent inventory cannot establish that a module is unavailable.
+    fn has_inventory(&self, _task: &TaskSummaryRecord) -> bool {
+        true
+    }
     /// The host can supply a more specific audited-module or overlay lookup error.
     fn environment_blocker(&self, _task: &TaskSummaryRecord, imports: &BTreeSet<&str>) -> String {
         let required: Vec<_> = imports
@@ -96,6 +100,9 @@ pub struct TaskImportCoverage {
 }
 
 impl ImportEvidence for HashMap<String, TaskImportCoverage> {
+    fn has_inventory(&self, task: &TaskSummaryRecord) -> bool {
+        self.contains_key(&task.task_id)
+    }
     fn signature_index_revision(&self, task: &TaskSummaryRecord) -> Option<&str> {
         self.get(&task.task_id)?.signature_index_revision.as_deref()
     }
@@ -129,6 +136,9 @@ impl ImportEvidence for HashMap<String, TaskImportCoverage> {
 
 pub(crate) struct BaseImportsOnly;
 impl ImportEvidence for BaseImportsOnly {
+    fn has_inventory(&self, _: &TaskSummaryRecord) -> bool {
+        false
+    }
     fn check(&self, _: &TaskSummaryRecord, imports: &BTreeSet<&str>) -> ImportReadiness {
         let base_only = imports.iter().all(|name| base_import(name));
         ImportReadiness {
@@ -561,6 +571,43 @@ impl<R: TaskRepository + ClusterRepository> WorkbenchService<R> {
         backend: &str,
     ) -> Result<Value, DomainError> {
         auth.authorize(ReadRoute::DispatchQueue)?;
+        let (tier, bundles) = self.dispatch_inputs(auth, now, query, backend).await?;
+        Ok(crate::dispatch::build_dispatch_queue(
+            &bundles,
+            &tier,
+            query,
+            self.evidence.as_ref(),
+            &self.tiers,
+            backend,
+        ))
+    }
+
+    pub(crate) async fn dispatch_candidates(
+        &self,
+        auth: &AuthContext,
+        now: f64,
+        query: &crate::dispatch::DispatchQuery,
+        backend: &str,
+    ) -> Result<Vec<pm_domain::ClaimCandidate>, DomainError> {
+        // MCP authorizes the claim itself. Prover instance sessions cannot read the
+        // dashboard, so keep this path internal and never return its preview.
+        let (tier, bundles) = self.dispatch_inputs(auth, now, query, backend).await?;
+        Ok(crate::dispatch::claim_candidates(
+            &bundles,
+            &tier,
+            query,
+            self.evidence.as_ref(),
+            &self.tiers,
+        ))
+    }
+
+    async fn dispatch_inputs(
+        &self,
+        auth: &AuthContext,
+        now: f64,
+        query: &crate::dispatch::DispatchQuery,
+        backend: &str,
+    ) -> Result<(String, Vec<crate::dispatch::DispatchTaskBundle>), DomainError> {
         let schedule = self
             .repo
             .schedule_policy(now)
@@ -577,6 +624,16 @@ impl<R: TaskRepository + ClusterRepository> WorkbenchService<R> {
             .map_err(DataError::into_domain)?;
         let mut bundles = Vec::new();
         for task in tasks {
+            if query
+                .task_ids
+                .as_ref()
+                .is_some_and(|ids| !ids.contains(&task.task_id))
+            {
+                continue;
+            }
+            if query.exclude_task_ids.iter().any(|id| id == &task.task_id) {
+                continue;
+            }
             if !crate::dispatch::schedule_permits(&schedule, &task.task_id) {
                 continue;
             }
@@ -623,14 +680,7 @@ impl<R: TaskRepository + ClusterRepository> WorkbenchService<R> {
                 holes,
             });
         }
-        Ok(crate::dispatch::build_dispatch_queue(
-            &bundles,
-            &caller_tier,
-            query,
-            self.evidence.as_ref(),
-            &self.tiers,
-            backend,
-        ))
+        Ok((caller_tier, bundles))
     }
 }
 

@@ -507,7 +507,9 @@ ORDER BY t.task_id";
 // ASSEMBLY_BODY CASE (verified body / glue proof presence).
 const DISPATCH_NODES: &str = "
 SELECT n.seq, n.node_id, n.parent_node_id,
-    CASE WHEN n.status = 'LEASED' AND n.lease_expires_at <= $1 THEN 'OPEN' ELSE n.status END AS status,
+    CASE WHEN n.status = 'LEASED' AND n.lease_expires_at <= $1 THEN 'OPEN'
+         WHEN n.status = 'OPEN' AND n.session_deadline_at <= $1 THEN 'EXPIRED'
+         ELSE n.status END AS status,
     n.imports, n.lease_expires_at, n.depends_on,
     CASE n.status WHEN 'VERIFIED' THEN CASE WHEN length(n.verified_body) > 0 THEN 1 ELSE 0 END
          WHEN 'DECOMPOSED' THEN CASE WHEN length(n.glue_proof) > 0 THEN 1 ELSE 0 END
@@ -533,8 +535,8 @@ WHERE n.task_id = $1 AND n.status = 'OPEN' AND c.count_counterexample IS NULL";
 // Retired `_higher_tier_skeleton_holes`: one receipt per (node, lease epoch)
 // — the submit_skeleton receipt of the earliest decomposing session — with
 // the hole list and author tier read out of the receipt JSON.
-const SKELETON_HOLES: &str = "
-SELECT coalesce(r.result_json::jsonb -> 'holes', '[]'::jsonb) AS holes,
+pub(super) const SKELETON_HOLES: &str = "
+SELECT coalesce(r.result_json::jsonb -> 'holes', r.result_json::jsonb -> 'children', '[]'::jsonb) AS holes,
        r.result_json::jsonb ->> 'author_tier' AS author_tier,
        s.model_id, s.member_key
 FROM contribution_sessions s
