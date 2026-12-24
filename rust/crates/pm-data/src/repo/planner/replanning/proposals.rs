@@ -733,6 +733,29 @@ pub(crate) async fn apply_replan_decomposition(
     )
     .await?;
 
+    let unresolved_shared_count = unique_shared
+        .iter()
+        .filter(|id| {
+            locked_map
+                .get(*id)
+                .is_some_and(|shared| shared.2 != "VERIFIED")
+        })
+        .count();
+    let unresolved_retained_count = req
+        .keep_children
+        .iter()
+        .filter(|id| {
+            locked_map
+                .get(*id)
+                .is_some_and(|retained| retained.2 != "VERIFIED")
+        })
+        .count();
+    let single_new_obligation = crate::repo::nodes::has_single_unresolved_new_child(
+        seen_new.len(),
+        unresolved_shared_count,
+        unresolved_retained_count,
+    );
+
     // 8. Force-release active sessions & remove outgoing shared edges on target + pruned nodes.
     sqlx::query(
         "UPDATE contribution_sessions
@@ -778,7 +801,7 @@ pub(crate) async fn apply_replan_decomposition(
                 target_min_tier.as_deref(),
                 target_preferred_tier.as_deref(),
                 child,
-                deduped_children.len() == 1 && unique_shared.is_empty(),
+                single_new_obligation,
             );
         let imports = if child.imports.is_empty() {
             &req.parent_imports

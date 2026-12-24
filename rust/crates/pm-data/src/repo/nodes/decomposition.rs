@@ -231,9 +231,6 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
 
     // 6. Insert new children, shared edges, and transition parent to DECOMPOSED.
     let mut seen_children = BTreeSet::new();
-    let mut child_effective_tiers: BTreeMap<String, Option<String>> = BTreeMap::new();
-    let single_new_obligation = req.children.len() == 1 && req.shared_child_ids.is_empty();
-    let mut child_outcomes = Vec::with_capacity(req.children.len());
     for child in &req.children {
         if !seen_children.insert(child.node_id.clone()) {
             return Err(DataError::Conflict(format!(
@@ -241,6 +238,20 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
                 child.node_id
             )));
         }
+    }
+    let unresolved_shared_count = unique_shared
+        .iter()
+        .filter(|id| {
+            locked_map
+                .get(*id)
+                .is_some_and(|shared| shared.status != "VERIFIED")
+        })
+        .count();
+    let single_new_obligation =
+        has_single_unresolved_new_child(seen_children.len(), unresolved_shared_count, 0);
+    let mut child_effective_tiers: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut child_outcomes = Vec::with_capacity(req.children.len());
+    for child in &req.children {
         let (child_difficulty, child_min_tier, child_preferred_tier) = effective_child_routing(
             &parent.difficulty,
             parent.min_tier.as_deref(),
@@ -623,6 +634,16 @@ pub(crate) fn effective_child_routing(
     (difficulty, min_tier, preferred_tier)
 }
 
+/// Return whether the deduplicated final obligation set contains exactly one
+/// unresolved obligation and that obligation is the new child.
+pub(crate) fn has_single_unresolved_new_child(
+    new_child_count: usize,
+    unresolved_shared_count: usize,
+    unresolved_retained_count: usize,
+) -> bool {
+    new_child_count == 1 && unresolved_shared_count == 0 && unresolved_retained_count == 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -705,5 +726,55 @@ mod tests {
         };
         let routing = effective_child_routing("hard", Some("B"), Some("S"), &child, true);
         assert_eq!(routing, ("hard".into(), Some("C".into()), Some("A".into())));
+    }
+
+    #[test]
+    fn final_unresolved_obligations_gate_hard_inheritance_for_decomposition() {
+        let child = ChildNodeSpec {
+            node_id: "new-child".into(),
+            difficulty: "normal".into(),
+            ..Default::default()
+        };
+
+        // A: the VERIFIED shared child is terminal, so the new child is the
+        // only unresolved obligation and keeps the Hard parent difficulty.
+        let only_new = has_single_unresolved_new_child(1, 0, 0);
+        assert_eq!(
+            effective_child_routing("hard", None, None, &child, only_new).0,
+            "hard"
+        );
+
+        // B: an unfinished shared child remains in the final obligation set.
+        let shared_unfinished = has_single_unresolved_new_child(1, 1, 0);
+        assert!(!shared_unfinished);
+        assert_eq!(
+            effective_child_routing("hard", None, None, &child, shared_unfinished).0,
+            "normal"
+        );
+    }
+
+    #[test]
+    fn final_unresolved_obligations_gate_hard_inheritance_for_replan() {
+        let child = ChildNodeSpec {
+            node_id: "new-child".into(),
+            difficulty: "normal".into(),
+            ..Default::default()
+        };
+
+        // C: an unfinished retained child prevents a new child from being
+        // promoted, while a VERIFIED retained child does not.
+        let retained_unfinished = has_single_unresolved_new_child(1, 0, 1);
+        assert!(!retained_unfinished);
+        assert_eq!(
+            effective_child_routing("hard", None, None, &child, retained_unfinished).0,
+            "normal"
+        );
+
+        let retained_verified = has_single_unresolved_new_child(1, 0, 0);
+        assert!(retained_verified);
+        assert_eq!(
+            effective_child_routing("hard", None, None, &child, retained_verified).0,
+            "hard"
+        );
     }
 }
