@@ -270,9 +270,9 @@ pub fn expand_skeleton(
     imports: &[String],
     id_prefix: &str,
 ) -> Result<ExpandedSkeleton, DomainError> {
-    if !matches!(default_difficulty, "chore" | "normal") {
+    if !matches!(default_difficulty, "hard" | "chore" | "normal") {
         return Err(DomainError::BadRequest(
-            "default_difficulty must be chore or normal".into(),
+            "default_difficulty must be hard, normal, or chore".into(),
         ));
     }
     if skeleton_proof.trim().is_empty() || skeleton_proof.len() > MAX_SKELETON_BYTES {
@@ -570,4 +570,29 @@ pub fn validate_module_names(values: &[String]) -> Result<Vec<String>, DomainErr
         unique.insert(raw.clone());
     }
     Ok(unique.into_iter().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::expand_skeleton;
+
+    #[test]
+    fn skeleton_accepts_hard_default_difficulty() {
+        let expanded = expand_skeleton(
+            "theorem demo : True := by\n  have h : True := by sorry\n  exact h",
+            "hard",
+            &[],
+            "micro_test",
+        )
+        .unwrap();
+        assert_eq!(expanded.children.len(), 1);
+        assert_eq!(expanded.children[0].difficulty, "hard");
+        assert!(!expanded.glue.contains("sorry"));
+    }
+
+    #[test]
+    fn skeleton_rejects_unknown_default_difficulty() {
+        let result = expand_skeleton("have h : True := by sorry", "expert", &[], "micro_test");
+        assert!(result.is_err());
+    }
 }

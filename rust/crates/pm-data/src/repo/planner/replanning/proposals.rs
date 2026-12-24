@@ -461,7 +461,7 @@ pub(crate) async fn apply_replan_decomposition(
     }
     let ordered_lock_ids: Vec<String> = lock_set.into_iter().collect();
     let locked_rows = sqlx::query(
-        "SELECT node_id, task_id, parent_node_id, status, version, replan_count, min_tier
+        "SELECT node_id, task_id, parent_node_id, status, version, replan_count, difficulty, min_tier, preferred_tier
          FROM nodes
          WHERE node_id = ANY($1)
          ORDER BY node_id ASC
@@ -497,14 +497,25 @@ pub(crate) async fn apply_replan_decomposition(
                 row.try_get::<String, _>("status").map_err(map_sqlx)?,
                 row.try_get::<i32, _>("version").map_err(map_sqlx)?,
                 row.try_get::<i32, _>("replan_count").map_err(map_sqlx)?,
+                row.try_get::<String, _>("difficulty").map_err(map_sqlx)?,
                 row.try_get::<Option<String>, _>("min_tier")
+                    .map_err(map_sqlx)?,
+                row.try_get::<Option<String>, _>("preferred_tier")
                     .map_err(map_sqlx)?,
             ),
         );
     }
 
-    let Some((task_id, _, target_status, target_version, replan_count, target_min_tier)) =
-        locked_map.get(&req.target_node_id).cloned()
+    let Some((
+        task_id,
+        _,
+        target_status,
+        target_version,
+        replan_count,
+        target_difficulty,
+        target_min_tier,
+        target_preferred_tier,
+    )) = locked_map.get(&req.target_node_id).cloned()
     else {
         return Err(DomainError::NotFound(req.target_node_id.clone()));
     };
@@ -586,7 +597,7 @@ pub(crate) async fn apply_replan_decomposition(
 
     // 4. Validate keep_children and partition descendants into kept vs pruned.
     for keep_id in &req.keep_children {
-        let Some((ktask, kparent, kstatus, _, _, _)) = locked_map.get(keep_id) else {
+        let Some((ktask, kparent, kstatus, _, _, _, _, _)) = locked_map.get(keep_id) else {
             return Err(DomainError::NotFound(format!("keep child {keep_id}")));
         };
         if ktask != &task_id {
@@ -619,7 +630,7 @@ pub(crate) async fn apply_replan_decomposition(
     let subtree_set: BTreeSet<&str> = subtree_ids.iter().map(String::as_str).collect();
     let unique_shared = req.shared_child_ids.clone();
     for shared_id in &unique_shared {
-        let Some((stask, _, sstatus, _, _, _)) = locked_map.get(shared_id) else {
+        let Some((stask, _, sstatus, _, _, _, _, _)) = locked_map.get(shared_id) else {
             return Err(DomainError::NotFound(format!("shared child {shared_id}")));
         };
         if stask != &task_id {
@@ -701,7 +712,7 @@ pub(crate) async fn apply_replan_decomposition(
                     child.node_id
                 )));
             }
-            let Some((dtask, _, dstatus, _, _, _)) = locked_map.get(dep) else {
+            let Some((dtask, _, dstatus, _, _, _, _, _)) = locked_map.get(dep) else {
                 return Err(DomainError::NotFound(format!("dependency node {dep}")));
             };
             if dtask != &task_id || dstatus == "PRUNED" {
@@ -761,11 +772,14 @@ pub(crate) async fn apply_replan_decomposition(
     // 9. Insert new child nodes and shared edges.
     let mut created_children = Vec::with_capacity(deduped_children.len());
     for child in &deduped_children {
-        let child_min_tier = if child.difficulty == "hard" && child.min_tier.is_none() {
-            target_min_tier.as_ref()
-        } else {
-            child.min_tier.as_ref()
-        };
+        let (child_difficulty, child_min_tier, child_preferred_tier) =
+            crate::repo::nodes::effective_child_routing(
+                &target_difficulty,
+                target_min_tier.as_deref(),
+                target_preferred_tier.as_deref(),
+                child,
+                deduped_children.len() == 1 && unique_shared.is_empty(),
+            );
         let imports = if child.imports.is_empty() {
             &req.parent_imports
         } else {
@@ -784,9 +798,9 @@ pub(crate) async fn apply_replan_decomposition(
             .bind(&child.statement)
             .bind(&imports_json)
             .bind(&deps_json)
-            .bind(&child.difficulty)
+            .bind(&child_difficulty)
             .bind(child_min_tier)
-            .bind(&child.preferred_tier)
+            .bind(child_preferred_tier)
             .bind(&hyp_json)
             .bind(&child.planner_guidance)
             .fetch_optional(&mut *tx)

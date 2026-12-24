@@ -32,6 +32,8 @@ struct LockedDecompRow {
     lease_expires_at: Option<f64>,
     depends_on: Vec<String>,
     min_tier: Option<String>,
+    difficulty: String,
+    preferred_tier: Option<String>,
     model_id: String,
     model_family: String,
     harness: String,
@@ -108,6 +110,8 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
                 lease_expires_at: row.try_get("lease_expires_at")?,
                 depends_on: decode_json_vec(&depends_raw)?,
                 min_tier: row.try_get("min_tier")?,
+                difficulty: row.try_get("difficulty")?,
+                preferred_tier: row.try_get("preferred_tier")?,
                 model_id: row.try_get("model_id")?,
                 model_family: row
                     .try_get::<Option<String>, _>("model_family")?
@@ -228,6 +232,7 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
     // 6. Insert new children, shared edges, and transition parent to DECOMPOSED.
     let mut seen_children = BTreeSet::new();
     let mut child_effective_tiers: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let single_new_obligation = req.children.len() == 1 && req.shared_child_ids.is_empty();
     let mut child_outcomes = Vec::with_capacity(req.children.len());
     for child in &req.children {
         if !seen_children.insert(child.node_id.clone()) {
@@ -236,11 +241,13 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
                 child.node_id
             )));
         }
-        let child_min_tier = if child.difficulty == "hard" && child.min_tier.is_none() {
-            parent.min_tier.clone()
-        } else {
-            child.min_tier.clone()
-        };
+        let (child_difficulty, child_min_tier, child_preferred_tier) = effective_child_routing(
+            &parent.difficulty,
+            parent.min_tier.as_deref(),
+            parent.preferred_tier.as_deref(),
+            child,
+            single_new_obligation,
+        );
         let imports_json = serde_json::to_string(&child.imports)
             .map_err(|e| DataError::Decode(format!("encode child imports: {e}")))?;
         let deps_json = serde_json::to_string(&child.depends_on)
@@ -255,9 +262,9 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
             .bind(&child.statement)
             .bind(&imports_json)
             .bind(&deps_json)
-            .bind(&child.difficulty)
+            .bind(&child_difficulty)
             .bind(&child_min_tier)
-            .bind(&child.preferred_tier)
+            .bind(&child_preferred_tier)
             .bind(&hyp_json)
             .bind(&child.planner_guidance)
             .fetch_optional(&mut **tx)
@@ -508,7 +515,7 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
 
 const LOCK_NODES_FOR_DECOMPOSITION: &str = "
 SELECT node_id, task_id, status, version, lease_epoch, claimed_by, lease_expires_at,
-       depends_on, min_tier, model_id, model_family, harness, harness_version
+       depends_on, min_tier, difficulty, preferred_tier, model_id, model_family, harness, harness_version
 FROM nodes
 WHERE node_id = ANY($1)
 ORDER BY node_id ASC
@@ -579,6 +586,43 @@ fn validate_keep_fallback(req: &CommitDecompositionRequest) -> Result<(), DataEr
     Ok(())
 }
 
+fn difficulty_rank(value: &str) -> u8 {
+    match value {
+        "hard" => 2,
+        "normal" => 1,
+        _ => 0,
+    }
+}
+
+/// Apply the routing inheritance shared by skeletons, refinements, and replans.
+/// An explicit child minimum or preference remains an authorized planner choice.
+/// With one remaining new obligation, the child keeps at least the parent's
+/// difficulty. A parent minimum is inherited whenever the child leaves it unset.
+pub(crate) fn effective_child_routing(
+    parent_difficulty: &str,
+    parent_min_tier: Option<&str>,
+    parent_preferred_tier: Option<&str>,
+    child: &ChildNodeSpec,
+    single_new_obligation: bool,
+) -> (String, Option<String>, Option<String>) {
+    let difficulty = if single_new_obligation
+        && difficulty_rank(parent_difficulty) > difficulty_rank(&child.difficulty)
+    {
+        parent_difficulty.to_owned()
+    } else {
+        child.difficulty.clone()
+    };
+    let min_tier = child
+        .min_tier
+        .clone()
+        .or_else(|| parent_min_tier.map(str::to_owned));
+    let preferred_tier = child
+        .preferred_tier
+        .clone()
+        .or_else(|| parent_preferred_tier.map(str::to_owned));
+    (difficulty, min_tier, preferred_tier)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -620,5 +664,46 @@ mod tests {
                 assert!(message.contains("invalid keep_fallback"), "{message}");
             }
         }
+    }
+
+    #[test]
+    fn single_child_inherits_parent_routing_without_promoting_preference_to_minimum() {
+        let child = ChildNodeSpec {
+            node_id: "child".into(),
+            difficulty: "chore".into(),
+            ..Default::default()
+        };
+        let (difficulty, min_tier, preferred_tier) =
+            effective_child_routing("hard", Some("B"), Some("S"), &child, true);
+        assert_eq!(difficulty, "hard");
+        assert_eq!(min_tier.as_deref(), Some("B"));
+        assert_eq!(preferred_tier.as_deref(), Some("S"));
+    }
+
+    #[test]
+    fn multiple_children_can_lower_difficulty_but_keep_parent_minimum() {
+        let child = ChildNodeSpec {
+            node_id: "child".into(),
+            difficulty: "chore".into(),
+            ..Default::default()
+        };
+        let (difficulty, min_tier, preferred_tier) =
+            effective_child_routing("hard", Some("A"), Some("S"), &child, false);
+        assert_eq!(difficulty, "chore");
+        assert_eq!(min_tier.as_deref(), Some("A"));
+        assert_eq!(preferred_tier.as_deref(), Some("S"));
+    }
+
+    #[test]
+    fn explicit_child_routing_remains_an_override() {
+        let child = ChildNodeSpec {
+            node_id: "child".into(),
+            difficulty: "normal".into(),
+            min_tier: Some("C".into()),
+            preferred_tier: Some("A".into()),
+            ..Default::default()
+        };
+        let routing = effective_child_routing("hard", Some("B"), Some("S"), &child, true);
+        assert_eq!(routing, ("hard".into(), Some("C".into()), Some("A".into())));
     }
 }
