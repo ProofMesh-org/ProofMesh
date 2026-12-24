@@ -56,7 +56,7 @@ jobs:
           repository: ProofMesh-org/proofmesh-client
           # Do not dispatch a privileged workflow with a computed checkout ref.
           # test_participant_publish_channel_and_permissions checks release.json.
-          ref: 4bb65d4135a3e2b1a281a5bb303735b892543773
+          ref: c3f8c4c2c7634311c18f29d0d3996044d4e67958
           path: client
           persist-credentials: false
       - name: Resolve pinned independent ProofMesh-Verifier revision
@@ -179,6 +179,8 @@ jobs:
     needs: [test, release-request]
     if: needs.release-request.outputs.tag != ''
     runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.publish.outputs.digest }}
     permissions:
       contents: read
       packages: write
@@ -186,6 +188,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: tested-worker-amd64
@@ -215,12 +218,52 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Publish only the new participant channel
+      - id: publish
+        name: Publish only the new participant channel
         run: |
           set -euo pipefail
           if docker buildx imagetools inspect "$IMAGE" >/dev/null 2>"$RUNNER_TEMP/lookup-error"; then
-            # A retry can finish publishing the same DEV installer after a transient failure.
-            [[ "$GITHUB_REF" == refs/heads/dev ]] || { echo "Release tag already exists"; exit 1; }
+            if [[ "$GITHUB_REF" == refs/heads/dev ]]; then
+              # A retry can finish publishing the same DEV installer after a transient failure.
+              echo "Reusing existing DEV image $IMAGE for retry"
+            elif [[ "$GITHUB_REF" == refs/heads/main && "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+              # Allow verified promotion of an immutable release already pushed by production.yml
+              # (or a prior same-lineage publish) without ever overwriting the release tag:
+              # 1) anonymous dual-arch index check strictly equals ["amd64","arm64"];
+              # 2) both architectures carry the same 40-hex org.opencontainers.image.revision;
+              # 3) that revision is an ancestor of current main HEAD;
+              # 4) none of the 4 verifier image input files changed between that revision and HEAD.
+              DOCKER_CONFIG=$(mktemp -d) docker buildx imagetools inspect --raw "$IMAGE" |
+                jq -e '[.manifests[].platform | select(.os=="linux") | .architecture] | unique == ["amd64","arm64"]' || {
+                echo "::error::Existing release tag $IMAGE is not a dual-arch linux/amd64+arm64 index"
+                exit 1
+              }
+              existing_rev=$(DOCKER_CONFIG=$(mktemp -d) docker buildx imagetools inspect "$IMAGE" --format '{{json .Image}}' |
+                jq -er '[.["linux/amd64"].config.Labels["org.opencontainers.image.revision"], .["linux/arm64"].config.Labels["org.opencontainers.image.revision"]] | unique | if length == 1 then .[0] else empty end') || {
+                echo "::error::Existing release tag $IMAGE lacks a matching dual-arch revision label"
+                exit 1
+              }
+              [[ "$existing_rev" =~ ^[0-9a-f]{40}$ ]] || {
+                echo "::error::Existing release tag $IMAGE lacks a matching dual-arch revision label"
+                exit 1
+              }
+              git merge-base --is-ancestor "$existing_rev" "$GITHUB_SHA" || {
+                echo "::error::Existing release tag $IMAGE revision $existing_rev is not an ancestor of $GITHUB_SHA"
+                exit 1
+              }
+              git diff --quiet "$existing_rev" "$GITHUB_SHA" -- \
+                deploy/verifier/Dockerfile \
+                deploy/verifier/participant-entrypoint.sh \
+                deploy/verifier/release-tag \
+                tests/cross_repo/workbenches-v1.json || {
+                echo "::error::Release tag $IMAGE already exists for a different verifier build ($existing_rev); bump deploy/verifier/release-tag"
+                exit 1
+              }
+              echo "Verified existing immutable release $IMAGE from $existing_rev; proceeding to read-back and stable promotion"
+            else
+              echo "Release tag already exists"
+              exit 1
+            fi
           elif grep -Eiq 'manifest unknown|manifest_unknown|: not found$' "$RUNNER_TEMP/lookup-error"; then
             chmod 0755 worker/amd64/pm-worker worker/arm64/pm-worker
             install -m 0555 deploy/verifier/participant-entrypoint.sh worker/participant-entrypoint.sh
@@ -229,10 +272,131 @@ jobs:
               --label "org.opencontainers.image.version=${IMAGE##*:}" \
               -f deploy/verifier/Dockerfile -t "$IMAGE" --push worker
           else
+            cat "$RUNNER_TEMP/lookup-error" >&2
             echo "Unable to confirm tag availability. Refusing to publish."
             exit 1
           fi
           DOCKER_CONFIG=$(mktemp -d) docker buildx imagetools inspect --raw "$IMAGE" |
+            jq -e '[.manifests[].platform | select(.os=="linux") | .architecture] | unique == ["amd64","arm64"]'
+          verified_digest=$(DOCKER_CONFIG=$(mktemp -d) docker buildx imagetools inspect "$IMAGE" --format '{{json .Manifest.Digest}}' | jq -er '.')
+          [[ "$verified_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "digest=$verified_digest" >> "$GITHUB_OUTPUT"
+
+  promote-stable:
+    needs: [test, release-request, publish]
+    if: >-
+      github.repository == 'ProofMesh-org/ProofMesh' &&
+      github.event_name != 'pull_request' &&
+      github.ref == 'refs/heads/main' &&
+      github.event.repository.default_branch == 'main' &&
+      needs.publish.result == 'success' &&
+      needs.release-request.outputs.tag != '' &&
+      needs.publish.outputs.digest != ''
+    runs-on: ubuntu-latest
+    concurrency:
+      group: participant-v3-stable-alias
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Guard stable promotion before registry login
+        env:
+          REQUESTED_TAG: ${{ needs.release-request.outputs.tag }}
+          VERIFIED_DIGEST: ${{ needs.publish.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == refs/heads/main ]]
+          [[ "$REQUESTED_TAG" =~ ^participant-v3\.[0-9]+\.[0-9]+$ ]]
+          [[ "$VERIFIED_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          git fetch --no-tags --depth=1 origin main
+          live_tag=$(git show FETCH_HEAD:deploy/verifier/release-tag)
+          live_image=$(git show FETCH_HEAD:deploy/verifier/compose.yml | awk '$1=="image:" {print $2}')
+          [[ "$live_tag" == "$REQUESTED_TAG" ]] || {
+            echo "::error::Refusing stale promotion: live release-tag is $live_tag, requested $REQUESTED_TAG"
+            exit 1
+          }
+          [[ "$live_image" == "ghcr.io/proofmesh-org/proofmesh-verifier:$REQUESTED_TAG" ]] || {
+            echo "::error::Refusing stale promotion: live compose image is $live_image"
+            exit 1
+          }
+          SOURCE_IMAGE="ghcr.io/proofmesh-org/proofmesh-verifier:$REQUESTED_TAG"
+          resolved_digest=$(DOCKER_CONFIG=$(mktemp -d) docker buildx imagetools inspect "$SOURCE_IMAGE" --format '{{json .Manifest.Digest}}' | jq -er '.')
+          [[ "$resolved_digest" == "$VERIFIED_DIGEST" ]] || {
+            echo "::error::Resolved digest $resolved_digest != verified digest $VERIFIED_DIGEST"
+            exit 1
+          }
+          DOCKER_CONFIG=$(mktemp -d) docker buildx imagetools inspect --raw "$SOURCE_IMAGE" |
+            jq -e '[.manifests[].platform | select(.os=="linux") | .architecture] | unique == ["amd64","arm64"]'
+      - name: Record previous stable digest before mutation
+        id: previous
+        env:
+          REQUESTED_TAG: ${{ needs.release-request.outputs.tag }}
+          VERIFIED_DIGEST: ${{ needs.publish.outputs.digest }}
+        run: |
+          set -euo pipefail
+          STABLE_ALIAS="ghcr.io/proofmesh-org/proofmesh-verifier:participant-v3"
+          err_file="$RUNNER_TEMP/stable-lookup-error"
+          if raw_digest=$(DOCKER_CONFIG=$(mktemp -d) docker buildx imagetools inspect "$STABLE_ALIAS" --format '{{json .Manifest.Digest}}' 2>"$err_file"); then
+            previous_digest=$(printf '%s' "$raw_digest" | jq -er '.')
+            [[ "$previous_digest" =~ ^sha256:[0-9a-f]{64}$ ]] || {
+              echo "::error::Unexpected previous stable digest format: $previous_digest"
+              exit 1
+            }
+          elif grep -Eiq 'manifest unknown|manifest_unknown|: not found$' "$err_file"; then
+            previous_digest="none"
+          else
+            cat "$err_file" >&2
+            echo "::error::Unable to inspect previous $STABLE_ALIAS digest. Failing closed."
+            exit 1
+          fi
+          echo "previous_digest=$previous_digest" >> "$GITHUB_OUTPUT"
+          jq -n \
+            --arg alias "$STABLE_ALIAS" \
+            --arg previous_digest "$previous_digest" \
+            --arg requested_tag "$REQUESTED_TAG" \
+            --arg verified_digest "$VERIFIED_DIGEST" \
+            --arg github_sha "$GITHUB_SHA" \
+            '{alias: $alias, previous_digest: $previous_digest, requested_tag: $requested_tag, verified_digest: $verified_digest, github_sha: $github_sha}' \
+            > participant-v3-promotion-audit.json
+          {
+            printf '### participant-v3 stable alias promotion\n'
+            printf -- '- Alias: `%s`\n' "$STABLE_ALIAS"
+            printf -- '- Previous digest: `%s`\n' "$previous_digest"
+            printf -- '- Requested tag: `%s`\n' "$REQUESTED_TAG"
+            printf -- '- Verified digest: `%s`\n' "$VERIFIED_DIGEST"
+            printf -- '- Source commit: `%s`\n' "$GITHUB_SHA"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload promotion audit artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: participant-v3-promotion-audit
+          path: participant-v3-promotion-audit.json
+          if-no-files-found: error
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Promote exact verified digest and verify read-back
+        env:
+          VERIFIED_DIGEST: ${{ needs.publish.outputs.digest }}
+        run: |
+          set -euo pipefail
+          STABLE_ALIAS="ghcr.io/proofmesh-org/proofmesh-verifier:participant-v3"
+          docker buildx imagetools create -t "$STABLE_ALIAS" \
+            "ghcr.io/proofmesh-org/proofmesh-verifier@$VERIFIED_DIGEST"
+          promoted_digest=$(DOCKER_CONFIG=$(mktemp -d) docker buildx imagetools inspect "$STABLE_ALIAS" --format '{{json .Manifest.Digest}}' | jq -er '.')
+          [[ "$promoted_digest" == "$VERIFIED_DIGEST" ]] || {
+            echo "::error::Promoted digest $promoted_digest != verified digest $VERIFIED_DIGEST"
+            exit 1
+          }
+          DOCKER_CONFIG=$(mktemp -d) docker buildx imagetools inspect --raw "$STABLE_ALIAS" |
             jq -e '[.manifests[].platform | select(.os=="linux") | .architecture] | unique == ["amd64","arm64"]'
 
   dev-installer:

@@ -1,9 +1,10 @@
 # Participant image with precompiled Lean and Mathlib, amd64 + arm64.
 services:
   verifier:
-    image: ghcr.io/proofmesh-org/proofmesh-verifier:participant-v3.3.1
+    image: ghcr.io/proofmesh-org/proofmesh-verifier:participant-v3.4.0
     init: true
     restart: unless-stopped
+    stop_grace_period: 780s
     tmpfs: [/tmp:mode=1777]
     environment:
       PM_VERIFY_URL: ${PM_VERIFY_URL:?missing independent verifier URL}
@@ -14,6 +15,7 @@ services:
       # remote verifier without receiving executable or workspace paths.
       PM_VERIFY_PLANS: ${PM_VERIFY_PLANS:-}
       PM_VERIFY_LEAN_MEMORY_MB: ${PM_VERIFY_LEAN_MEMORY_MB:-8192}
+      PM_VERIFY_DRAIN_TIMEOUT_SECS: ${PM_VERIFY_DRAIN_TIMEOUT_SECS:-750}
       PM_VERIFY_HEARTBEAT_FILE: ${PM_VERIFY_HEARTBEAT_FILE:-/tmp/proofmesh-heartbeat}
       HOME: /tmp
     command: [--service]
