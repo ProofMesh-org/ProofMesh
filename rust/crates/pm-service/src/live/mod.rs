@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 pub use snapshot::{snapshot_etag, LiveSnapshot};
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use tiers::{tier_catalog_payload, TierConfig};
+use tiers::TierConfig;
 pub use verifiers::{verifiers_etag, ExternalVerifierPoolClient, ExternalVerifierPoolConfig};
 
 /// Optional sections of the live dashboard. The default wire view includes both.
@@ -32,17 +32,18 @@ pub enum LiveSections {
 /// The HTTP and MCP readers share the host's rules and redaction inputs.
 #[derive(Clone, Default)]
 pub struct ModelTierCatalog {
-    tiers: Arc<TierConfig>,
+    tiers: TierConfig,
     secrets: Arc<[String]>,
 }
 
 impl std::fmt::Debug for ModelTierCatalog {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let snapshot = self.tiers.snapshot();
         f.debug_struct("ModelTierCatalog")
-            .field("tier_overrides_len", &self.tiers.tier_overrides.len())
+            .field("tier_overrides_len", &snapshot.tier_overrides.len())
             .field(
                 "member_tier_overrides_len",
-                &self.tiers.member_tier_overrides.len(),
+                &snapshot.member_tier_overrides.len(),
             )
             .finish()
     }
@@ -52,10 +53,9 @@ pub struct LiveService<R, S> {
     pub(crate) evidence: std::sync::Arc<dyn crate::workbench::ImportEvidence>,
     repo: R,
     system: DefaultHostService<S>,
-    tiers: Arc<TierConfig>,
+    tiers: TierConfig,
     secrets: Arc<[String]>,
     public_dashboard: bool,
-    tier_summary: Value,
     verifier_pool_summary: Option<ExternalVerifierPoolConfig>,
     verifier_pool_trusted: Vec<(String, String)>,
     verifier_pool: Option<Arc<verifiers::ExternalVerifierPoolClient>>,
@@ -75,8 +75,7 @@ impl<R, S> LiveService<R, S> {
             evidence: std::sync::Arc::new(crate::workbench::BaseImportsOnly),
             repo,
             system: DefaultHostService::new(system),
-            tier_summary: tiers::summary(&tiers.tier_overrides),
-            tiers: Arc::new(tiers),
+            tiers,
             secrets: secrets.into(),
             public_dashboard: config.public_dashboard,
             verifier_pool_summary: None,
@@ -181,7 +180,7 @@ impl ModelTierCatalog {
         model_id: &str,
     ) -> Result<Vec<String>, DomainError> {
         let model = self.checked_model(model_id)?;
-        let tier = self.tiers.tier_for(
+        let tier = self.tiers.read().tier_for(
             &model,
             auth.member_id.as_deref().filter(|_| auth.authenticated()),
         );
@@ -211,14 +210,11 @@ impl ModelTierCatalog {
         auth: &AuthContext,
         model_id: Option<&str>,
     ) -> Result<Value, DomainError> {
-        let rules = self
-            .tiers
-            .rules(auth.member_id.as_deref().filter(|_| auth.authenticated()));
-        let mut value = tier_catalog_payload(&rules);
-        if let Some(id) = model_id {
-            let normalized = self.checked_model(id)?;
-            value["classification"] = tiers::classify_model(&normalized, &rules);
-        }
+        let normalized = model_id.map(|id| self.checked_model(id)).transpose()?;
+        let mut value = self.tiers.read().query(
+            auth.member_id.as_deref().filter(|_| auth.authenticated()),
+            normalized.as_deref(),
+        );
         redact(&mut value, &self.secrets);
         Ok(value)
     }
@@ -381,6 +377,7 @@ impl<R: ClusterRepository, S> LiveService<R, S> {
 /// the HTTP-facing LiveService, whose system adapter is unrelated to MCP.
 pub(crate) async fn leaderboard_for_repo<R: ClusterRepository>(
     repo: &R,
+    tiers: &TierConfig,
     now: f64,
 ) -> Result<Value, DomainError> {
     let raw = repo
@@ -390,7 +387,7 @@ pub(crate) async fn leaderboard_for_repo<R: ClusterRepository>(
     let report = aggregate(
         &raw.contributions,
         &presence::legacy_online_members(&raw),
-        &[],
+        &tiers.read(),
         Boards::Full,
     )?;
     let boards = report.leaderboards;
@@ -551,7 +548,7 @@ impl<R: ClusterRepository, S: SystemRepository> LiveService<R, S> {
         let report = aggregate(
             &raw.contributions,
             &self.online_member_keys(&raw, now, online_window_seconds),
-            &self.tiers.tier_overrides,
+            &self.tiers.read(),
             Boards::Full,
         )?;
         let leaderboards = report.leaderboards;

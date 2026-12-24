@@ -134,6 +134,15 @@ pub(super) fn provers_summary<R, S>(
     raw: &ClusterLiveRaw,
     window: &Window,
 ) -> (Value, BTreeSet<String>) {
+    provers_summary_at(svc, raw, window, &svc.tiers.read())
+}
+
+pub(super) fn provers_summary_at<R, S>(
+    svc: &LiveService<R, S>,
+    raw: &ClusterLiveRaw,
+    window: &Window,
+    tiers: &super::tiers::Resolver,
+) -> (Value, BTreeSet<String>) {
     let now = window.now;
     let public = window.public;
 
@@ -259,9 +268,7 @@ pub(super) fn provers_summary<R, S>(
         // Public snapshots are shared. A member exception is visible only
         // to its owner and administrators on the private dashboard.
         let personal = !public && (window.admin || window.viewer_member.as_ref() == Some(member));
-        let model_tier = svc
-            .tiers
-            .tier_for(&model_id, personal.then_some(member.as_str()));
+        let model_tier = tiers.tier_for(&model_id, personal.then_some(member.as_str()));
         let leased_nodes = lease_rows.get(member).copied().unwrap_or(0);
         let active_leased_nodes = lease_nodes.get(member).map_or(0, BTreeSet::len);
 

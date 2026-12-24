@@ -10,7 +10,7 @@ use pm_service::RuntimeSettingsService;
 use serde_json::json;
 
 /// Sanitized, secret-free deployment summary extracted from [`HostConfig`] at startup.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct AdminOverviewSummary {
     pub bind_ip: String,
     pub bind_port: u16,
@@ -22,7 +22,7 @@ pub(crate) struct AdminOverviewSummary {
     pub github_app_configured: bool,
     pub open_registration: bool,
     pub metacognition: bool,
-    pub tier_overrides_count: usize,
+    tiers: TierConfig,
     pub mcp_lease_ttl_secs: u64,
     pub backend: String,
     pub background_tasks: bool,
@@ -30,7 +30,7 @@ pub(crate) struct AdminOverviewSummary {
 }
 
 impl AdminOverviewSummary {
-    pub(crate) fn from_config(config: &HostConfig) -> Self {
+    pub(crate) fn from_config(config: &HostConfig, tiers: TierConfig) -> Self {
         Self {
             bind_ip: config.bind.ip().to_string(),
             bind_port: config.bind.port(),
@@ -44,7 +44,7 @@ impl AdminOverviewSummary {
                 && config.github_client_secret.is_some(),
             open_registration: config.open_registration,
             metacognition: config.metacognition,
-            tier_overrides_count: config.tier_overrides.len(),
+            tiers,
             mcp_lease_ttl_secs: config.mcp_lease_ttl.as_secs(),
             backend: config.backend.clone(),
             background_tasks: config.background_tasks,
@@ -92,9 +92,9 @@ impl AdminOverviewSummary {
                 "PROOFMESH_RUST_METACOGNITION"
             ]),
             json!([
-                "模型分级覆盖条数",
-                self.tier_overrides_count,
-                "PROOFMESH_RUST_TIER_OVERRIDES"
+                "全局模型目录条数",
+                self.tiers.snapshot().models.len(),
+                "PostgreSQL"
             ]),
             json!([
                 "节点租约（秒）",

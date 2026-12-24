@@ -24,7 +24,7 @@ use crate::routes::json_response;
 use crate::{AppState, SettingsControlService};
 
 const ACCOUNT_JSON_LIMIT: usize = 4096;
-const ADMIN_JSON_LIMIT: usize = 64 * 1024;
+pub(super) const ADMIN_JSON_LIMIT: usize = 64 * 1024;
 
 /// Anonymous invite/join/device attempts per peer IP in a 60 s window.
 const PEER_ATTEMPTS: usize = 20;
@@ -690,7 +690,9 @@ pub async fn admin_maintenance(State(state): State<AppState>, request: Request) 
 // GET/POST /api/admin/settings (#416 B admin runtime-settings surface)
 // ---------------------------------------------------------------------------
 
-fn require_settings_service(state: &AppState) -> Result<&dyn SettingsControlService, ApiError> {
+pub(super) fn require_settings_service(
+    state: &AppState,
+) -> Result<&dyn SettingsControlService, ApiError> {
     state
         .settings()
         .ok_or_else(|| ApiError::service_unavailable("settings_service_not_wired"))

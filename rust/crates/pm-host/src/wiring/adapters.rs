@@ -280,21 +280,137 @@ where
 
 /// Composition adapter exposing `AdminSettingsService` across the router's
 /// [`SettingsControlService`] boundary (#416 B admin settings surface).
-pub struct HostSettingsService<S> {
-    settings: Arc<AdminSettingsService<S>>,
+pub(super) struct HostSettingsService {
+    settings: Arc<AdminSettingsService<PgRepositories>>,
+    catalog: Arc<CatalogWriter>,
 }
 
-impl<S> HostSettingsService<S> {
-    pub fn new(settings: Arc<AdminSettingsService<S>>) -> Self {
-        Self { settings }
+struct CatalogWriter {
+    repo: PgRepositories,
+    tiers: TierConfig,
+    read: Arc<RegistryService<PgRepositories, PgSystemRepository>>,
+    writes: tokio::sync::Mutex<()>,
+}
+
+fn admin_row(row: &pm_data::ModelTierRow) -> Value {
+    serde_json::json!({"model_id":row.model_id, "tier":row.tier, "aliases":row.aliases})
+}
+
+impl HostSettingsService {
+    pub(super) fn new(
+        settings: Arc<AdminSettingsService<PgRepositories>>,
+        repo: PgRepositories,
+        tiers: TierConfig,
+        read: Arc<RegistryService<PgRepositories, PgSystemRepository>>,
+    ) -> Self {
+        Self {
+            settings,
+            catalog: Arc::new(CatalogWriter {
+                repo,
+                tiers,
+                read,
+                writes: Default::default(),
+            }),
+        }
+    }
+
+    async fn change(
+        &self,
+        actor: &str,
+        id: String,
+        update: Option<pm_data::ModelTierRow>,
+    ) -> Result<Value, DomainError> {
+        let validate_catalog_name = |name: &str| {
+            if self
+                .catalog
+                .read
+                .registry
+                .live
+                .contains_configured_credential(name)
+            {
+                return Err("invalid model name".to_string());
+            }
+            pm_service::live::tiers::validate_catalog_name(name)
+        };
+        // Legacy override keys can be stricter to query than to import.
+        // Deletion matches an existing canonical DB key without redirecting aliases.
+        if let Some(row) = &update {
+            validate_catalog_name(&id).map_err(DomainError::BadRequest)?;
+            if !matches!(row.tier.as_str(), "S" | "A" | "B" | "C" | "U") {
+                return Err(DomainError::BadRequest(
+                    "tier must be S, A, B, C or U".into(),
+                ));
+            }
+            let mut names = std::collections::HashSet::from([&id]);
+            for alias in &row.aliases {
+                validate_catalog_name(alias).map_err(DomainError::BadRequest)?;
+                if !names.insert(alias) {
+                    return Err(DomainError::BadRequest(format!(
+                        "duplicate model name: {alias}"
+                    )));
+                }
+            }
+        }
+
+        // Keep commit and publication together even if the HTTP request is cancelled.
+        let writer = self.catalog.clone();
+        let actor = actor.to_owned();
+        tokio::spawn(async move {
+            let _guard = writer.writes.lock().await;
+            let snapshot = match &update {
+                Some(row) => writer.repo.put_model_tier(&actor, row).await,
+                None => writer.repo.delete_model_tier(&actor, &id).await,
+            }
+            .map_err(pm_data::DataError::into_domain)?;
+            let saved = snapshot
+                .models
+                .iter()
+                .find(|row| row.model_id == id)
+                .map(admin_row);
+            writer.tiers.publish(snapshot);
+            for cache in &writer.read.public_live_cache {
+                *cache.slot.lock().expect("live cache") = Arc::default();
+            }
+            match (update, saved) {
+                (Some(_), Some(row)) => Ok(row),
+                (None, None) => Ok(Value::Null),
+                _ => Err(DomainError::Internal(
+                    "model catalog refresh mismatch".into(),
+                )),
+            }
+        })
+        .await
+        .map_err(|_| DomainError::Internal("model catalog update interrupted".into()))?
     }
 }
 
 #[async_trait]
-impl<S> SettingsControlService for HostSettingsService<S>
-where
-    S: RuntimeSettingsRepository + Send + Sync + 'static,
-{
+impl SettingsControlService for HostSettingsService {
+    fn admin_model_tiers(&self) -> Value {
+        let snapshot = self.catalog.tiers.snapshot();
+        serde_json::json!({"models":snapshot.models.iter().map(admin_row).collect::<Vec<_>>()})
+    }
+
+    async fn put_model_tier(
+        &self,
+        actor: &str,
+        model_id: String,
+        tier: String,
+        aliases: Vec<String>,
+    ) -> Result<Value, DomainError> {
+        let row = pm_data::ModelTierRow {
+            model_id: model_id.clone(),
+            tier,
+            aliases,
+            source: "override".into(),
+        };
+        self.change(actor, model_id, Some(row)).await
+    }
+
+    async fn delete_model_tier(&self, actor: &str, model_id: String) -> Result<(), DomainError> {
+        self.change(actor, model_id, None).await.map(|_| ())
+    }
+
     async fn list_settings(&self) -> Result<BTreeMap<String, AdminSetting>, DomainError> {
         self.settings.list_settings().await
     }

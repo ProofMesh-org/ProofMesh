@@ -10,6 +10,7 @@ pub mod health;
 pub mod live;
 pub mod mcp;
 pub mod metrics;
+pub mod model_tiers;
 pub mod planner;
 pub mod projects;
 pub mod proposals;
@@ -85,6 +86,7 @@ pub fn endpoint_directory() -> &'static Value {
             "verification_jobs": "/api/verification-jobs",
             "admin_overview": "/api/admin/overview",
             "admin_settings": "/api/admin/settings",
+            "admin_model_tiers": "/api/admin/model-tiers",
             "mcp": "/mcp",
             "metrics": "/metrics",
             "auth_github_session": "/auth/github/session",

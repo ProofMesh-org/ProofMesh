@@ -35,6 +35,12 @@ async fn build_with_github(
             let channel = queue_channel_for_schema(config.pg_schema.as_deref());
             let repositories = PgRepositories::new(pool.clone()).with_notify_channel(channel);
             verify_startup_schema_migrations(repositories.clone()).await?;
+            let tiers = TierConfig::new(
+                repositories
+                    .init_model_tiers(&config.tier_overrides, &config.member_tier_overrides)
+                    .await
+                    .map_err(|e| format!("failed to initialize model tiers: {e}"))?,
+            );
             let system = PgSystemRepository::new(pool.clone(), runtime_info(config));
             let tokens = token_config(config);
             let mut reserved_members = Vec::new();
@@ -53,19 +59,12 @@ async fn build_with_github(
             // Shared in-memory MCP presence TTL tracker (#1093): MCP heartbeats
             // and live dashboard snapshots observe the same map without PG writes.
             let presence_tracker = Arc::new(pm_service::presence::PresenceTracker::default());
-            let mut registry = ServiceRegistry::new(
-                repositories.clone(),
-                system,
-                tokens.clone(),
-                TierConfig {
-                    tier_overrides: config.tier_overrides.clone(),
-                    member_tier_overrides: config.member_tier_overrides.clone(),
-                },
-            )
-            .with_sync_health(Arc::new(repositories.clone()))
-            .with_reflux_congestion(Arc::new(repositories.clone()))
-            .with_task_breaker(Arc::new(repositories.clone()))
-            .with_presence_tracker(presence_tracker.clone());
+            let mut registry =
+                ServiceRegistry::new(repositories.clone(), system, tokens.clone(), tiers.clone())
+                    .with_sync_health(Arc::new(repositories.clone()))
+                    .with_reflux_congestion(Arc::new(repositories.clone()))
+                    .with_task_breaker(Arc::new(repositories.clone()))
+                    .with_presence_tracker(presence_tracker.clone());
             if let Some(trusted) = config
                 .external_verifier
                 .as_ref()
@@ -83,7 +82,7 @@ async fn build_with_github(
                 }
             }
             let registry = Arc::new(registry);
-            let read: Arc<dyn ReadService> = Arc::new(RegistryService::new(
+            let read = Arc::new(RegistryService::new(
                 registry.clone(),
                 config.public_live_cache,
                 HealthExtras {
@@ -284,7 +283,7 @@ async fn build_with_github(
                 static_identities,
                 registry,
                 AdminOverviewDeps {
-                    summary: AdminOverviewSummary::from_config(config),
+                    summary: AdminOverviewSummary::from_config(config, tiers.clone()),
                     runtime_settings: pm_service::RuntimeSettingsService::new(repositories.clone()),
                     operator_settings: operator_settings.clone(),
                     github: GitHubAccountService::new(repositories.clone()),
@@ -308,7 +307,12 @@ async fn build_with_github(
             }
             let projects = Arc::new(projects_svc);
             let host_settings: Arc<dyn SettingsControlService> =
-                Arc::new(HostSettingsService::new(operator_settings));
+                Arc::new(HostSettingsService::new(
+                    operator_settings,
+                    repositories.clone(),
+                    tiers,
+                    read.clone(),
+                ));
             let planner_svc = Arc::new(
                 PlannerWriteService::new(repositories)
                     .with_planner_can_create_tasks(config.planner_can_create_tasks)

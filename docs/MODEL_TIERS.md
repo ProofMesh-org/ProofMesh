@@ -26,7 +26,7 @@ S、A 档模型认领后可以用 `submit_refinement` 或 `submit_skeleton` 拆�
 
 邀请页和调度队列预览可选择 `minimax-m4`、`minimax-m3.1-flash` 和 `minimax-m3`，也可手填其他模型 ID。三个选项对应 [MiniMax 官方文本 API 的支持列表](https://platform.minimax.io/docs/api-reference/text-anthropic-api)。
 
-ProofMesh 沿用 2026-12-03 Host 实测时的派单配置，M4 默认为 A 档。M3.1 Flash 和 M3 默认为 U 档。这些路由默认值独立于下方评测快照，Host 可通过 `--model-tiers-file` 覆盖。
+ProofMesh 沿用 2026-12-03 Host 实测时的派单配置，M4 默认为 A 档。M3.1 Flash 和 M3 默认为 U 档。这些路由默认值独立于下方评测快照；运行时全局目录及别名由 PostgreSQL 管理，不再通过 `--model-tiers-file` 加载。
 
 ## 评测目录（45 个模型）
 
@@ -84,7 +84,7 @@ ProofMesh 沿用 2026-12-03 Host 实测时的派单配置，M4 默认为 A 档�
 - **压线模型**：`gemini-4-carbon` FM 90.526（A 区间）但 MathArena 85.4 过 S 线，按「或」规则进 S；`gpt-6.2-sol` 只有 MathArena 数据（91.2）同样进 S。若只看 FrontierMath，这两个会是 A，但 MathArena 是更新鲜的竞赛题，规则本就允许任一榜达标即算。
 - **U 是硬边界**：`gpt-6-astra-pro`、`deepseek-v4.1-flash-free` 虽然名字命中模型族前缀，但三榜没有任何结果，显式走 U（只有 Host override 能给它们指定档位）；`gemini-3.1-pro` 的 FM 为 59.649%，落在 C 档 60% 下限之下，因此归 U；`deepseek-v4-flash`（MathArena 24.2）、`gpt-5.4-mini`（51.2）、`o3`（33.3）同理。
 - **推理档位**：`deepseek-v4-pro-max`、`qwen3.8-max-high`、`gpt-6.2-astra-xhigh` 这类名字会先归一化（去 provider 前缀、去 `-low/-medium/-high/-xhigh/-max` 后缀）再匹配，所以 `deepseek-v4-pro-max` 就是 `deepseek-v4-pro`（C 档），不会因为写了 max 而虚高。
-- **Host 覆盖**：`PROOFMESH_RUST_TIER_OVERRIDES` 与 `PROOFMESH_RUST_MEMBER_TIER_OVERRIDES` 的覆盖优先级仍然是「精确匹配 → 通配符（按声明顺序）→ 内置目录 → 模型族正则」，与本目录无关；覆盖可以给未收录的内部模型指定档位（原 `proofmesh serve --model-tiers-file` 已随 #387 退役）。
+- **运行时来源**：规范模型 ID 和别名由 PostgreSQL 中的全局模型目录提供。种子数据只用于首次初始化；管理员后续新增、修改或删除的记录在重启后保留。先按成员精确规则、全局精确覆盖、按声明顺序匹配的全局通配符、基础目录依次判定。未命中时回落 U。
 
 ## 复现查询
 
@@ -103,6 +103,16 @@ curl "$BASE/api/models/tiers?model_id=gemini-4-carbon"   # 单个模型的分级
 
 私有大屏中，本人和管理员看到该成员的有效档位。公开快照、其他成员看到的记录及按模型汇总的历史榜单使用全局口径，以免泄露成员特例。不要用公开汇总判断个人的领题资格。
 
+## Web 管理 API
+
+管理员可在 Web 管理后台的“模型目录”页维护全局目录。普通模型试查仍使用 `GET /api/models/tiers?model_id=...`，返回当前请求身份的实际判定；管理列表只返回全局模型和别名，不混入成员个性化规则。
+
+- `GET /api/admin/model-tiers`：返回 `{ "models": [{ "model_id": "example-model", "tier": "B", "aliases": ["example-alias"] }] }`。
+- `PUT /api/admin/model-tiers/{model_id}`：用 `{ "tier": "B", "aliases": ["example-alias"] }` 新建或整体替换该目录项，返回保存后的对象。
+- `DELETE /api/admin/model-tiers/{model_id}`：删除该模型及其别名，成功返回空 `204`。没有其他匹配规则时模型回落 U。
+
+写入需管理员身份并通过 cookie 会话的同源校验。路径 ID 是固定的规范 ID；别名与规范 ID 共用唯一命名空间。路径段需进行 URL 编码。档位接受 S/A/B/C/U，名称长度上限为 96 字节，使用小写规范拼写。非法输入返回 400，名称冲突返回 409，删除不存在的模型返回 404。旧 Host 未实现管理接口时，Web 将 404/405 显示为功能不可用，既有只读试查继续工作。
+
 ### Pending models and member exceptions
 
 `step-5`, `step-5-preview`, and `glm-5.4` are listed as U pending Host evaluation;
@@ -110,9 +120,4 @@ listing a model is not a benchmark endorsement. `gpt-6.2astra` is an exact spell
 alias, not a prefix rule. Agents must read `get_model_tiers` and report their actual
 model rather than substituting a stronger catalog name.
 
-The administrator settings panel already supports live `tier_overrides`. It now
-also accepts `member_tier_overrides`, for example
-`{"alice":{"step-5":"A"}}`. Exceptions use the authenticated member ID, apply to
-future claims (including exploration and decomposition), and do not rewrite old
-contribution attribution. Remove the entry to revoke it. Host 侧覆盖保存在 PostgreSQL 的 `runtime_settings` 表（见 `proofmesh/schema/metadata.py`）。
-原 `--admin-settings-file` 文件存储已随 #387 退役，`pm-host` 改为读 `PROOFMESH_RUST_TIER_OVERRIDES`。
+成员精确规则和有序通配符在首次启动时从旧环境变量导入 PostgreSQL，与模型目录一起加载。成员规则按已认证成员 ID 生效，不改写历史贡献归属。管理 API 只修改全局目录，拒绝将成员规则引用的规范 ID 重新分配为别名。详见[迁移与回滚](OPERATIONS_AND_DEPLOYMENT.md#模型目录迁移与回滚)。

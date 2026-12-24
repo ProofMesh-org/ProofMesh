@@ -20,6 +20,10 @@
 | **OptionalBusiness（可选业务模块，1 组）** | `projects` | **必须显式 opt-in** | `projects` 关闭时本地返回 `404 project_route_not_found`，开启后写接口需认证。已退役的 `patrol` 在配置中将被告警忽略。 |
 | **TopicAdapter（课题适配器，3 组）** | `sync-health`, `reflux-congestion`, `task-breaker` | `goldbach-ops` 预设包或逐项 opt-in | 只读运营快照，要求已认证非 Verifier 身份；待 `#877` 外移至独立适配器后退役。 |
 
+### 模型目录
+
+启用 `admin-control` 后，具名管理员和 Host 令牌可以使用 [模型目录接口](MODEL_TIERS.md)。`tiers`、`live` 和 `mcp` 仍分别控制查询、队列和工具。首次导入后可移除两项环境变量，保留时仍检查格式，重启不会重新导入。Rust Host 的 `reload_supported` 仍为 false，目录提交后自动刷新。详见[迁移与回滚](OPERATIONS_AND_DEPLOYMENT.md#模型目录迁移与回滚)。
+
 ### 维护模式（`host_maintenance`）边界
 
 - 开启维护模式后，**仅 `POST /api/admin/maintenance` 保持豁免**（且仍校验 Admin 权限，非 Admin 返回 `403`）。
@@ -95,8 +99,8 @@ PROOFMESH_CAPABILITIES  >  PROOFMESH_RUST_ROUTES  >  PROOFMESH_RUST_TAKEOVER  > 
 | `PROOFMESH_BUILD_COMMIT` | 无（回退编译期内嵌 commit / 发布标记） | `config.rs`, `build.rs` | `/api/runtime` 与 `/api/web/bootstrap` 暴露的 7–40 位十六进制提交 SHA（严格白名单校验，绝不回显非法值或秘钥）；保留（诊断） |
 | `PROOFMESH_DEPLOYED_AT` | 无（回退发布标记或版本化文件名） | `config.rs` | `/api/runtime` 与 `/api/web/bootstrap` 暴露的 UTC 部署时间（接受 RFC 3339 或 `YYYYMMDDTHHMMSSZ` 并规范化）；保留（诊断） |
 | `PROOFMESH_RELEASE_FILE` | 无（自动探测同目录 `pm-host.release` / 上级 `release.json`） | `config.rs`, `config/release.rs` | 显式发布元数据文件绝对路径（上限 16 KiB，仅在显式环境变量未设时补齐 `commit`/`deployed_at`）；保留（诊断） |
-| `PROOFMESH_RUST_TIER_OVERRIDES` | 无 | `config.rs` | 全局模型分级覆盖规则；保留（运维） |
-| `PROOFMESH_RUST_MEMBER_TIER_OVERRIDES` | 无 | `config.rs`, `config/parsing.rs` | 按成员模型分级覆盖规则；保留（运维） |
+| `PROOFMESH_RUST_TIER_OVERRIDES` | 无 | `config.rs` | 首次启动导入 PostgreSQL，分号分隔的全局规则，如 `example=A;family-*=B`。精确项存为目录记录，通配符按声明顺序保存。 |
+| `PROOFMESH_RUST_MEMBER_TIER_OVERRIDES` | 无 | `config.rs`, `config/parsing.rs` | 首次启动导入成员精确规则，如 `Ada:example=B|other-model=A;Bob:example=C`。两类导入均沿用 S/A/B/C。 |
 | `PROOFMESH_VERIFIER_BASELINE_POLICY` | 无（已退役） | `config.rs` | 已退役（#1018 / #1051，内置 Verifier 迁出）；启动告警忽略 |
 | `PROOFMESH_RUST_RECLAIM_INTERVAL_SECS` | `5` | `config.rs` | 过期租约回收周期（`1..=300` 秒）；保留（运维） |
 | `PROOFMESH_RUST_QUEUE_POLL_MS` | 无（已退役） | `config.rs` | 已退役（#1018 / #1051，内置队列 LISTEN 摘除）；启动告警忽略 |

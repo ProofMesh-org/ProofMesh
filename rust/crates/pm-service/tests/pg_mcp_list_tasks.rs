@@ -178,8 +178,15 @@ async fn member_model_tier_controls_both_claim_paths() {
     .execute(pool.pool())
     .await
     .unwrap();
-    let model = "DeepSeek/DeepSeek_Flash_1214-high";
+    let original = "DeepSeek/DeepSeek_Flash_1214-high";
     let rule = |tier: &str| vec![("deepseek-flash-1214".into(), tier.to_owned())];
+    let repo = PgRepositories::new(pool.clone());
+    let tiers = TierConfig::new(
+        repo.init_model_tiers(&rule("S"), &[("Ada".into(), rule("B"))].into())
+            .await
+            .unwrap(),
+    );
+    let workbench = pm_service::workbench::WorkbenchService::new(repo.clone(), tiers.clone());
     let live = LiveService::new(
         (),
         (),
@@ -187,10 +194,7 @@ async fn member_model_tier_controls_both_claim_paths() {
             public_dashboard: true,
             ..Default::default()
         },
-        TierConfig {
-            tier_overrides: rule("C"),
-            member_tier_overrides: [("Ada".into(), rule("B"))].into(),
-        },
+        tiers.clone(),
     );
     let mcp = McpService::new(
         PgRepositories::new(pool.clone()),
@@ -199,6 +203,27 @@ async fn member_model_tier_controls_both_claim_paths() {
             ..Default::default()
         },
     );
+    assert_eq!(
+        live.model_tiers_for(&AuthContext::default(), Some(original))
+            .unwrap()["classification"]["tier"],
+        "S"
+    );
+    // All readers were constructed above. Downgrading the global tier should
+    // immediately block Bob's new claims while Ada keeps her personal tier.
+    tiers.publish(
+        repo.put_model_tier(
+            "admin",
+            &pm_data::ModelTierRow {
+                model_id: "deepseek-flash-1214".into(),
+                tier: "C".into(),
+                aliases: vec!["example-alias".into()],
+                source: "override".into(),
+            },
+        )
+        .await
+        .unwrap(),
+    );
+    let model = "DeepSeek/Example_Alias-high";
     let classify = |auth: &AuthContext| {
         live.model_tiers_for(auth, Some(model)).unwrap()["classification"].take()
     };
@@ -214,6 +239,13 @@ async fn member_model_tier_controls_both_claim_paths() {
         assert_eq!(expected["canonical_model"], "deepseek-flash-1214");
         assert_eq!(expected["tier"], tier);
         assert_eq!(expected["matched_by"], "override");
+        let query = pm_service::dispatch::DispatchQuery::parse(None, None, None, Some(model), None)
+            .unwrap();
+        let preview = workbench
+            .dispatch_queue(&auth, 1_700_000_000., &query, "lean")
+            .await
+            .unwrap();
+        assert_eq!(preview["caller_tier"], tier);
         let session = McpSession::from_auth(auth);
         let call = async |name: &str, mut args: Value| {
             args["model_id"] = json!(model);
@@ -278,7 +310,16 @@ async fn dispatch_queue_honours_typed_limits_text_clients_and_task_tags() {
         .unwrap();
 
     let repo = PgRepositories::new(pool.clone());
-    let planner = Arc::new(RepositoryPlannerTools::new(repo.clone(), "lean"));
+    let tiers = TierConfig::new(
+        repo.init_model_tiers(&[], &Default::default())
+            .await
+            .unwrap(),
+    );
+    let planner = Arc::new(
+        RepositoryPlannerTools::new(repo.clone(), "lean").with_workbench(
+            pm_service::workbench::WorkbenchService::new(repo.clone(), tiers),
+        ),
+    );
     let service = McpService::new(repo, McpConfig::default().with_planner_tools(planner));
     let session = McpSession::from_auth(AuthContext {
         member_id: Some("Plan".into()),

@@ -1,4 +1,5 @@
 mod github_account_pg;
+mod model_tiers_pg;
 mod presence_pg;
 mod verifiers_admin_pg;
 

@@ -9,6 +9,8 @@ pub mod error;
 pub mod event_outbox;
 pub mod goldbach_sync;
 pub mod migrate;
+mod model_tiers;
+pub use model_tiers::{ModelTierRow, TierSnapshot};
 pub mod notify;
 pub mod pool;
 pub mod reclaim;

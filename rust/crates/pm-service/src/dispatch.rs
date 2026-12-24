@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use pm_domain::{DispatchNodeRow, DispatchTaskRow, DomainError, SkeletonHoleReceipt};
 use serde_json::{json, Value};
 
-use crate::live::tiers::{canonical_model_name, normalize_model_id, tier_rank, TierConfig};
+use crate::live::tiers::{normalize_model_form, normalize_model_id, tier_rank, Resolver};
 use crate::workbench::ImportEvidence;
 
 /// Retired `attribution.MODEL_ID` character set: a leading alphanumeric,
@@ -40,7 +40,7 @@ pub fn infer_model_family(model_id: &str, explicit_family: &str) -> Result<Strin
         }
         return Ok(explicit_family.to_string());
     }
-    let name = canonical_model_name(model_id).to_lowercase();
+    let name = normalize_model_form(model_id);
     let name = name.rsplit('/').next().unwrap_or(name.as_str()).to_string();
     let bytes = name.as_bytes();
     if bytes.len() >= 2
@@ -171,7 +171,7 @@ pub struct DispatchQuery {
 impl DispatchQuery {
     /// Validates the retired query surface: `ready_only` boolean text,
     /// normalized `model_id`, positive `limit`, casefolded `model_family`
-    /// resolved through `infer_model_family`. Duplicate query keys are the
+    /// (family inference uses the queue snapshot). Duplicate query keys are the
     /// router layer's concern (the retired route rejected them too).
     pub fn parse(
         model_family: Option<&str>,
@@ -204,8 +204,10 @@ impl DispatchQuery {
                 "limit must be a positive integer".into(),
             ));
         }
-        let family = model_family.unwrap_or("unknown").trim().to_lowercase();
-        let model_family = infer_model_family(&canonical_model_name(&model_id), &family)?;
+        let model_family = model_family.unwrap_or("unknown").trim().to_lowercase();
+        if !valid_model_id(&model_family) {
+            return Err(DomainError::BadRequest("invalid model_family".into()));
+        }
         Ok(Self {
             model_family,
             model_id,
@@ -345,12 +347,12 @@ fn node_solvability(
 /// subset), everything else — leased/load, ready deps, counterexample
 /// families, skeleton holes, tier blocks, environment gates, the 11-component
 /// ranking and the response envelope — happens here.
-pub fn build_dispatch_queue(
+pub(crate) fn build_dispatch_queue(
     bundles: &[DispatchTaskBundle],
     caller_tier: &str,
     query: &DispatchQuery,
     evidence: &dyn ImportEvidence,
-    tiers: &TierConfig,
+    tiers: &Resolver,
     backend: &str,
 ) -> Value {
     let mut active_tasks: Vec<Value> = Vec::new();

@@ -2,7 +2,7 @@
 //! Uses recording in-memory repository stubs; no real time sleeps and no network.
 
 use crate::auth::{AuthContext, StaticTokenConfig};
-use crate::live::tiers::TierConfig;
+use crate::live::tiers::{test_snapshot, TierConfig};
 use crate::live::{snapshot_etag, LiveSections, LiveService};
 use crate::mcp::{McpConfig, McpOutcome, McpService, McpSession};
 use crate::presence::PresenceTracker;
@@ -426,7 +426,8 @@ impl Fixture {
     }
 
     fn simple() -> Self {
-        Self::new(TierConfig::default(), &StaticTokenConfig::default())
+        let tiers = TierConfig::new(test_snapshot());
+        Self::new(tiers, &StaticTokenConfig::default())
     }
 
     fn session(member: &str, role: &str) -> McpSession {
@@ -800,12 +801,11 @@ async fn substantive_target_whitelist_and_tools_list_does_not_clear_working() {
 
 #[tokio::test]
 async fn snapshots_views_privacy_and_etag_semantics_hold() {
-    let mut member_overrides = BTreeMap::new();
-    member_overrides.insert("Ada".to_string(), vec![("*".to_string(), "S".to_string())]);
-    let tiers = TierConfig {
-        tier_overrides: Vec::new(),
-        member_tier_overrides: member_overrides,
-    };
+    let rules = vec![("*".into(), "S".into())];
+    let tiers = TierConfig::new(pm_data::TierSnapshot {
+        member_tier_overrides: [("Ada".into(), rules)].into(),
+        ..Default::default()
+    });
     let secret_cfg = StaticTokenConfig {
         public_dashboard: true,
         host_token: Some("pm_hosttoken_0123456789abcdef0123456789abcdef".into()),

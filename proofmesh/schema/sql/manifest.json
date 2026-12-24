@@ -238,6 +238,12 @@
       "name": "project-dispatch-guards",
       "sql": "migrations/0031-project-dispatch-guards.sql",
       "checksum": "673bd730256666f271c98cf0fc0d2dae2c2a1b3ef751038a222a08113c1fd683"
+    },
+    {
+      "version": 32,
+      "name": "model-tiers",
+      "sql": "migrations/0032-model-tiers.sql",
+      "checksum": "032bed3bf31b8a13aba889dd4e2d6a0ff39f0362cfddce38b0c3df08db2c4acb"
     }
   ]
 }

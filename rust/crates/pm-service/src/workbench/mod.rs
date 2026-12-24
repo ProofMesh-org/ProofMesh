@@ -370,7 +370,7 @@ pub(crate) fn summary(
 pub struct WorkbenchService<R> {
     pub(crate) evidence: Arc<dyn ImportEvidence>,
     repo: R,
-    tiers: TierConfig,
+    pub(crate) tiers: TierConfig,
 }
 impl<R: TaskRepository> WorkbenchService<R> {
     pub fn new(repo: R, tiers: TierConfig) -> Self {
@@ -566,9 +566,13 @@ impl<R: TaskRepository + ClusterRepository> WorkbenchService<R> {
             .schedule_policy(now)
             .await
             .map_err(DataError::into_domain)?;
-        let caller_tier = self
-            .tiers
-            .tier_for(&query.model_id, auth.member_id.as_deref());
+        let tiers = self.tiers.read();
+        let mut query = query.clone();
+        query.model_family = crate::dispatch::infer_model_family(
+            &tiers.canonical(&query.model_id),
+            &query.model_family,
+        )?;
+        let caller_tier = tiers.tier_for(&query.model_id, auth.member_id.as_deref());
         let skeleton_caller = matches!(caller_tier.as_str(), "C" | "U");
         let tasks = self
             .repo
@@ -626,9 +630,9 @@ impl<R: TaskRepository + ClusterRepository> WorkbenchService<R> {
         Ok(crate::dispatch::build_dispatch_queue(
             &bundles,
             &caller_tier,
-            query,
+            &query,
             self.evidence.as_ref(),
-            &self.tiers,
+            &tiers,
             backend,
         ))
     }

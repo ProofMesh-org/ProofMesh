@@ -67,6 +67,18 @@ python -m proofmesh.github_auth --db "$PROOFMESH_DATABASE_URL" --github-id 12345
 
 在 Host 的 `/admin` 打开控制台，或在大屏导航选择「管理员」。使用具名 Admin 或 Host 单令牌连接。远程浏览器使用 HTTPS，本机可使用回环地址。经过反向代理时，将 `PROOFMESH_ORIGIN` 设为浏览器访问的完整来源，例如 `https://proof.example.org`，以便保存配置。浏览器在本地存储中按 Host 保存连接令牌，有效期从连接时起算七天。刷新后通过 Bearer 请求恢复身份，过期后需要重新连接。点击「清除令牌」或「退出管理」可清除保存的令牌和页面中的管理数据。
 
+### 模型目录迁移与回滚
+
+1. 在切换前备份数据库和两项分级环境变量。用匿名身份及一名有例外规则的成员分别保存 `GET /api/models/tiers` 和典型 ID、别名的 `classification`，保留各档模型集合与来源供比对。停掉旧写入端，执行新版本 `pm-host --migrate` 和 `pm-host --check-migrations`。
+2. 迁移 0032 在新库、升级库各执行一次。种子包含 45 条评测记录、3 条路由默认值、3 条待定记录、4 条历史特例、1 条保留拼写和 7 个别名。历史特例和保留拼写沿用旧的公开列表可见性。首次启动时带上原有的 `PROOFMESH_RUST_TIER_OVERRIDES`、`PROOFMESH_RUST_MEMBER_TIER_OVERRIDES`。检查 `SELECT imported_at FROM pm_model_import`。空配置同样标记完成；导入失败会回滚，修正后重新启动。
+3. 逐项对照升级前记录。以 `example=B;ex*=C` 和 `Ada:example=A` 为例，迁移前后 Ada 查 example 均为 A，其他人查 example 为 B，查 extra 为 C。成员精确规则优先，其次是管理员保存或导入的全局精确项，再按声明顺序匹配全局通配符，最后使用基础目录和未知回落 U。全局精确项替换原条目，删除同时移除别名，原种子不会复活。成员规则与通配符保存在 `pm_model_rules`，本次 UI 只编辑目录。
+4. 启用 `admin-control`，用管理页或[管理 API](MODEL_TIERS.md)保存变更。单个运行中的 Rust Host 在事务内读回完整快照，提交后发布并清除公开大屏缓存。记录可查 `SELECT actor,changed_at,action,model_id,tier,aliases FROM pm_model_audit ORDER BY id DESC LIMIT 20`。新认领按当前档位判定，已有租约和历史记录保持原样。当前部署只支持一个活动 Host，其他进程不会收到通知，切换时需重新启动接管进程。直接改库也不会触发在线刷新。
+5. 撤回一次编辑可按备份或审计记录重新保存原档位和别名。版本回滚前暂停写入，导出新增目录及审计，保留切换后业务数据备份。在隔离库验证旧二进制与迁移账本兼容性，必要时恢复切换前的整库备份并核对增量业务数据，再带原环境变量启动旧版。旧版无法读取新目录，不要手工删除迁移账本或清空导入标记。
+
+### 旧版控制台与文件配置
+
+以下文件配置、SIGHUP 和通用重载步骤仅适用于旧 Host。当前 Rust Host 保持 `reload_supported=false`，无需向进程发信号。
+
 **在线调整。** 每项设置列出当前值、启动值和生效范围。输入新值后点「应用」，或用「恢复启动值」撤回覆盖。多个管理员修改同一项时，过期的提交会提示重新编辑。Host 日志记录操作者、配置名和变更前后的值。
 
 | 在线设置 | 界面取值 | 启动配置 |
@@ -107,7 +119,7 @@ Host 默认将面板覆盖值保存在 PostgreSQL，同一 schema 的 Host 会�
 
 文件更新失败后，Host 保留当前有效值，并每隔约一秒重试。依赖文件修正或数据库恢复后，待应用的更改会自动生效。
 
-### 重载部署配置
+### 旧 Host 重载部署配置
 
 示例 systemd 单元从 `/etc/proofmesh/host.args` 加载参数。准备好 `/etc/proofmesh` 目录后，在仓库根目录以 root 执行下列命令，按需建立服务账户可读的参数文件。[参数文件示例](../deploy/host.args.example)
 
@@ -613,7 +625,7 @@ caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile
 | 浏览器引导 | `GET /api/web/bootstrap` | `200` | 合法 JSON，`.capabilities` 为数组；设置 `EXPECTED_SHA` 时 `.commit` 精确匹配，防止前端引导路由回退为 404（#1003）。 |
 | 公开实时大屏 | `GET /api/cluster/live?public=1` | `200` | 合法 JSON，包含 `.online` 与 `.leaderboards` 对象，验证公开看板读取链路可用。 |
 | 站点公告 | `GET /api/site-notices` | `200` | 合法 JSON，验证匿名公告接口可读。 |
-| 模型分级 | `GET /api/models/tiers` | `200` | 合法 JSON，验证静态模型分级契约可达。 |
+| 模型分级 | `GET /api/models/tiers` | `200` | 合法 JSON，验证数据库模型分级契约可达。 |
 | 公开项目列表 | `GET /api/v4/projects` | `200` | 合法 JSON，包含数组 `.items` 与 `next_after` 字段；列表为空时默认输出 `::warning::`，`STAGING_REQUIRE_PUBLIC_PROJECTS=1` 时阻断。 |
 | 健康检查鉴权墙 | `GET /api/health` | `401` | 匿名必须拒绝，防止误关闭 Host 鉴权。 |
 | 任务列表鉴权墙 | `GET /api/tasks` | `401` | 匿名必须拒绝，防止任务数据裸奔。 |

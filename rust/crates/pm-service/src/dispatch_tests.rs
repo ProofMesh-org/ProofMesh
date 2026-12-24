@@ -285,7 +285,7 @@ fn queue_carries_the_retired_envelope_and_ranks_by_seq() {
     let evidence = FakeEvidence {
         environment_ready: true,
     };
-    let tiers = TierConfig::default();
+    let tiers = Resolver::default();
     let payload = build_dispatch_queue(
         &bundles,
         "B",
@@ -322,7 +322,7 @@ fn gateway_tasks_sort_after_ordinary_ones() {
     let evidence = FakeEvidence {
         environment_ready: true,
     };
-    let tiers = TierConfig::default();
+    let tiers = Resolver::default();
     let payload = build_dispatch_queue(
         &bundles,
         "B",
@@ -342,7 +342,7 @@ fn unavailable_nodes_capture_environment_gaps() {
     let evidence = FakeEvidence {
         environment_ready: false,
     };
-    let tiers = TierConfig::default();
+    let tiers = Resolver::default();
     let payload = build_dispatch_queue(
         &bundles,
         "B",
@@ -375,7 +375,7 @@ fn shared_children_exclude_the_parent_from_ready_dispatch() {
         "B",
         &query("50", "true"),
         &evidence,
-        &TierConfig::default(),
+        &Resolver::default(),
         "lean",
     );
     let queue = ready["queue"].as_array().unwrap();
@@ -408,7 +408,7 @@ fn ready_only_filters_unready_nodes() {
     let evidence = FakeEvidence {
         environment_ready: true,
     };
-    let tiers = TierConfig::default();
+    let tiers = Resolver::default();
     let ready = build_dispatch_queue(
         &bundles,
         "B",
@@ -444,7 +444,7 @@ fn min_tier_blocks_are_counted_not_queued() {
     let evidence = FakeEvidence {
         environment_ready: true,
     };
-    let tiers = TierConfig::default();
+    let tiers = Resolver::default();
     let payload = build_dispatch_queue(
         &bundles,
         "B",

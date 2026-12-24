@@ -370,7 +370,9 @@ where
                 .goldbach_credits(task_id)
                 .await?)
             }
-            "get_leaderboard" => crate::live::leaderboard_for_repo(&self.repo, now).await,
+            "get_leaderboard" => {
+                crate::live::leaderboard_for_repo(&self.repo, &self.workbench.tiers, now).await
+            }
             "get_dispatch_queue" => {
                 let query = dispatch_query(args)?;
                 self.workbench
