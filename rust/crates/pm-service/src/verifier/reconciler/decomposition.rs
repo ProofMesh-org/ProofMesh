@@ -89,7 +89,12 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             let result = json!({"ok":false,"execution_class":"LEASE_CONFLICT","error":"decomposition context or lease changed during auto-close"});
             return Ok(self
                 .repo
-                .complete_external_job(&job.job_id, &result.to_string(), now)
+                .complete_external_job(
+                    &job.job_id,
+                    &job.verifier_request_json,
+                    &result.to_string(),
+                    now,
+                )
                 .await
                 .map_err(DataError::into_domain)?
                 .as_ref()

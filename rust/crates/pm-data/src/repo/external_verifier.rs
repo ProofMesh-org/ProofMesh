@@ -111,6 +111,7 @@ pub trait ExternalVerifierRepository: Send + Sync {
     async fn complete_external_job(
         &self,
         job_id: &str,
+        expected_request_json: &str,
         result_json: &str,
         now: f64,
     ) -> Result<Option<ExternalVerificationJobRecord>, DataError>;
@@ -614,6 +615,7 @@ impl ExternalVerifierRepository for PgRepositories {
     async fn complete_external_job(
         &self,
         job_id: &str,
+        expected_request_json: &str,
         result_json: &str,
         now: f64,
     ) -> Result<Option<ExternalVerificationJobRecord>, DataError> {
@@ -624,13 +626,14 @@ impl ExternalVerifierRepository for PgRepositories {
                  pending = FALSE,
                  result_json = COALESCE(result_json, $2),
                  updated_at = $3
-             WHERE job_id = $1 AND pending = TRUE
+             WHERE job_id = $1 AND pending = TRUE AND verifier_request_json = $4
              RETURNING {SELECT_EXTERNAL_JOB_COLUMNS}"
         );
         if let Some(row) = sqlx::query(&update_sql)
             .bind(job_id)
             .bind(result_json)
             .bind(now)
+            .bind(expected_request_json)
             .fetch_optional(&mut *tx)
             .await?
         {

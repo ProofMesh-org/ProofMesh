@@ -639,7 +639,7 @@ async fn distinguishes_not_found_queued_running_succeeded_failed() {
         "errors": ["type mismatch in glue"]
     })
     .to_string();
-    repo.complete_external_job(&f_job, &fail_json, NOW + 20.0)
+    repo.complete_external_job(&f_job, "{}", &fail_json, NOW + 20.0)
         .await
         .unwrap()
         .expect("failed job settled");
@@ -757,6 +757,7 @@ async fn cross_member_agent_and_operation_key_isolation() {
     .await;
     repo.complete_external_job(
         &bob_job,
+        "{}",
         &json!({"ok": false, "execution_class": "PROOF_REJECTED", "error": "bob failed"})
             .to_string(),
         NOW + 20.0,
@@ -1133,7 +1134,7 @@ async fn later_submissions_and_new_epochs_never_overwrite_prior_results() {
     )
     .await;
     repo.complete_external_job(
-        &a_job,
+        &a_job, "{}",
         &json!({"ok": false, "execution_class": "PROOF_REJECTED", "retryable": false, "error": "first attempt rejected"}).to_string(),
         NOW + 15.0,
     )
@@ -1230,7 +1231,7 @@ async fn later_submissions_and_new_epochs_never_overwrite_prior_results() {
     )
     .await;
     repo.complete_external_job(
-        &old_epoch_job,
+        &old_epoch_job, "{}",
         &json!({"ok": false, "execution_class": "TRANSPORT", "retryable": true, "error": "epoch 3 timeout"}).to_string(),
         NOW + 15.0,
     )
@@ -1405,7 +1406,7 @@ async fn receipt_priority_and_receipt_only_and_same_sub_id_across_nodes() {
     // Even if the still-pending job row later settles with a stale failure result,
     // top-level status/child_node_ids AND result all still come from the receipt.
     repo.complete_external_job(
-        &pri_job,
+        &pri_job, "{}",
         &json!({"ok": false, "execution_class": "PROOF_REJECTED", "retryable": false, "error": "stale failure after commit"}).to_string(),
         NOW + 30.0,
     )
@@ -1552,6 +1553,7 @@ async fn receipt_priority_and_receipt_only_and_same_sub_id_across_nodes() {
     .await;
     repo.complete_external_job(
         &y_job,
+        "{}",
         &json!({"ok": false, "execution_class": "PROOF_REJECTED", "error": "node y failed"})
             .to_string(),
         NOW + 20.0,
@@ -1662,7 +1664,7 @@ async fn query_is_strictly_read_only_and_never_polls_or_writes() {
     )
     .await;
     repo.complete_external_job(
-        &f_job,
+        &f_job, "{}",
         &json!({"ok": false, "execution_class": "ENV_FAULT", "retryable": true, "error": "env fault"}).to_string(),
         NOW + 20.0,
     )
@@ -1907,6 +1909,26 @@ async fn auto_close_settles_only_the_current_plan_and_keeps_the_original_receipt
             .await
             .unwrap();
         assert!(stale.pending);
+        // A second reconciler can report an enqueue error after the first
+        // has already switched this same job to another formal request.
+        let late = repo
+            .complete_external_job(
+                &id,
+                &job.verifier_request_json,
+                r#"{"ok":false,"execution_class":"ENV_FAULT"}"#,
+                NOW + 3.,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(late.pending && late.result_json.is_none());
+        assert_eq!(late.verifier_request_json, binding);
+        let runs: i64 = sqlx::query_scalar("SELECT count(*) FROM verifications WHERE node_id=$1")
+            .bind(node)
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+        assert_eq!(runs, 0);
         let settled = repo
             .commit_decomposition_and_complete_job(&req, &id, binding, None, NOW + 10.)
             .await

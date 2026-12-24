@@ -234,6 +234,7 @@ impl ExternalVerifierRepository for MemRepo {
     async fn complete_external_job(
         &self,
         job_id: &str,
+        expected_request_json: &str,
         result_json: &str,
         now: f64,
     ) -> Result<Option<ExternalVerificationJobRecord>, DataError> {
@@ -241,6 +242,9 @@ impl ExternalVerifierRepository for MemRepo {
         let Some(job) = state.jobs.get_mut(job_id) else {
             return Ok(None);
         };
+        if !job.pending || job.verifier_request_json != expected_request_json {
+            return Ok(Some(job.clone()));
+        }
         job.status = "DONE".into();
         job.pending = false;
         job.result_json = Some(result_json.to_owned());

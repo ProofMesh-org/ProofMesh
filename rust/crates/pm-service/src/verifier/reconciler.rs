@@ -192,7 +192,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         .to_string();
         let updated = self
             .repo
-            .complete_external_job(&job.job_id, &result_json, now)
+            .complete_external_job(&job.job_id, &job.verifier_request_json, &result_json, now)
             .await
             .map_err(DataError::into_domain)?
             .unwrap_or(job);
@@ -326,7 +326,12 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 }
                 let updated = self
                     .repo
-                    .complete_external_job(&job.job_id, &payload.to_string(), now)
+                    .complete_external_job(
+                        &job.job_id,
+                        &job.verifier_request_json,
+                        &payload.to_string(),
+                        now,
+                    )
                     .await
                     .map_err(DataError::into_domain)?
                     .unwrap_or(job);
@@ -476,7 +481,12 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 let result_json = result_val.to_string();
                 let updated = self
                     .repo
-                    .complete_external_job(&job.job_id, &result_json, now)
+                    .complete_external_job(
+                        &job.job_id,
+                        &job.verifier_request_json,
+                        &result_json,
+                        now,
+                    )
                     .await
                     .map_err(DataError::into_domain)?
                     .unwrap_or(job);
