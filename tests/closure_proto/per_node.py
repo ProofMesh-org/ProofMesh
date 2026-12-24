@@ -64,13 +64,16 @@ def main():
             if manifest.get(rel) == src_hash and (base / f"{rel}.olean").is_file(): hot_hits += 1
             else: compile_one(base, rel, env)
         hot_dep_calls = calls - cold_calls
+        before_consumer = calls
         downstream_secs = compile_one(base, "Consumer", env)
-        downstream_calls = calls - cold_calls
+        downstream_calls = calls - before_consumer
         start = time.perf_counter()
         p = subprocess.run([LEAN, "WrongOrder.lean"], cwd=base, env=env, text=True, encoding="utf-8", errors="replace", capture_output=True)
         wrong_secs = time.perf_counter() - start
         if p.returncode == 0: raise RuntimeError("wrong-order fixture unexpectedly compiled")
-        diagnostic = (p.stdout + p.stderr).strip().splitlines()[-1]
+        diagnostic = (p.stdout + p.stderr).strip()
+        if "Unknown identifier `later`" not in diagnostic or "WrongOrder.lean:" not in diagnostic:
+            raise RuntimeError(f"unexpected wrong-order failure: {diagnostic}")
         report = {
             "lean": subprocess.run([LEAN, "--version"], capture_output=True, text=True, encoding="utf-8", errors="replace").stdout.strip(),
             "depth": DEPTH, "width": WIDTH, "node_count": sum(map(len, layers)), "module_count_including_core": len(ordered),
