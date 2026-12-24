@@ -693,6 +693,7 @@ pub async fn verify_startup_schema_migrations<R: SchemaMigrationRepository>(
 }
 
 struct WiredServices {
+    recovery: Option<Arc<pm_service::verifier::SubmissionRecovery>>,
     projects: Option<Arc<dyn pm_service::projects::ProjectApi>>,
     web: Option<Arc<dyn WebFlow>>,
     read: Arc<dyn ReadService>,

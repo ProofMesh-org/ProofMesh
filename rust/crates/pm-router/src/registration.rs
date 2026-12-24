@@ -286,6 +286,10 @@ pub fn build_router(state: AppState) -> Router {
                 "/api/admin/tokens/{token_id}/trust",
                 any(routes::account::admin_token_trust),
             )
+            .route(
+                "/api/admin/submissions/recover",
+                any(routes::account::admin_recover_submissions),
+            )
             .route("/api/admin/notices", any(routes::account::admin_notices))
             .route(
                 "/api/admin/notices/revoke",

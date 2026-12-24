@@ -1386,3 +1386,35 @@ async fn decomposition_inline_wait_caps_total_budget_and_preserves_job_id() {
         other => panic!("expected ServiceUnavailable with job_id, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn sweeper_retires_only_expired_recovery_jobs() {
+    let repo = MemRepo::default();
+    repo.0.lock().unwrap().leaf = Some(sample_leaf());
+    let api = FakeApi::new(
+        true,
+        Ok(TrustedJobStatus::Pending {
+            state: "queued".into(),
+        }),
+    );
+    let bridge = ExternalVerifierBridge::new(repo.clone(), api);
+    let job = bridge
+        .dispatch_mcp_proof(sample_dispatch("submit_proof", None, &"d".repeat(64)))
+        .await
+        .unwrap();
+    assert_eq!(bridge.reconcile_pending_mcp_jobs(190.0).await, 0);
+    repo.0
+        .lock()
+        .unwrap()
+        .jobs
+        .get_mut(&job.job_id)
+        .unwrap()
+        .payload_json = json!({"recovery":{"lease_expires_at":200.0}}).to_string();
+    assert_eq!(bridge.reconcile_pending_mcp_jobs(199.0).await, 0);
+    assert_eq!(bridge.reconcile_pending_mcp_jobs(200.0).await, 1);
+    assert_eq!(bridge.reconcile_pending_mcp_jobs(201.0).await, 0);
+    let settled = repo.get_external_job(&job.job_id).await.unwrap().unwrap();
+    let result: Value = serde_json::from_str(&settled.result_json.unwrap()).unwrap();
+    assert_eq!(result["execution_class"], "LEASE_CONFLICT");
+    assert!(repo.0.lock().unwrap().committed_nodes.is_empty());
+}

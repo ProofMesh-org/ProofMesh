@@ -21,7 +21,7 @@ pub use client::{
     ExternalVerifierApi, ExternalVerifierConfig, HttpExternalVerifier, SameHostPlanConfig,
     TrustedJobStatus, TrustedVerifierConfig, VerifierLeanPayload, VerifierRequestEnvelope,
 };
-pub use reconciler::ExternalVerifierBridge;
+pub use reconciler::{ExternalVerifierBridge, SubmissionRecovery};
 
 fn is_lean_l1_capability(capability: &str) -> bool {
     matches!(capability, "lean4:l1" | "lean4:l1-glue")

@@ -18,6 +18,7 @@ The [Rust runner](../rust/tools/pm-tools/src/bin/check-native-suite.rs) executes
 | [`pg_queue_integration`](../rust/crates/pm-data/tests/pg_queue_integration.rs) | `pm-data` | Lease reclaimer leadership and expiry handling. |
 | [`pg_account`](../rust/crates/pm-service/tests/pg_account.rs) | `pm-service` | GitHub account service, `pmt_` PAT lifecycle, prover instances, and 3-tier RBAC. |
 | [`pg_account_web`](../rust/crates/pm-service/tests/pg_account_web.rs) | `pm-service` | Browser GitHub OAuth and web session flows. |
+| [`pg_admin_retry_recovery`](../rust/crates/pm-service/tests/pg_admin_retry_recovery.rs) | `pm-service` | Admin recovery after a verifier environment failure, lease fencing and original-author settlement. |
 
 Run `cargo test --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-native-suite` for the runner's unit tests.
 

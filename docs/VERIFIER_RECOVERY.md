@@ -54,3 +54,22 @@ python3 scripts/e2e_verifier_recovery.py --host rust/target/debug/pm-host --in-f
 ## 适用边界
 
 本机代理使用 150 毫秒拨号超时、失败一次后停用该上游 2 秒的策略。候选就绪检查使用直接连接，业务恢复检查全部经过代理。此脚本用于发布前回归，不能替代真实预发入口的发布演练。实际部署仍需验证数据库迁移顺序、单一后台调度、旧连接排空、回滚和站点限流配置。详见 [#890](https://github.com/ProofMesh-org/ProofMesh/issues/890)。
+
+## 管理员重验已终止的正式提交（#1164）
+
+先确认事故已修复、Host 已启用管理员路由、Trusted L1 和后台对账。按事故记录收集原始 `vj_` 作业 ID，等待正常租约回收使节点回到 `OPEN`。每批 1 至 32 个 ID，按请求顺序处理。示例使用测试环境和占位 ID。
+
+```bash
+url="$HOST/api/admin/submissions/recover"
+curl -fsS "$url" -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H 'Content-Type: application/json' -d '{"job_ids":["vj_example1","vj_example2"]}'
+# 核对 eligible 的节点和原作者，显式执行选中的作业
+curl -fsS "$url" -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H 'Content-Type: application/json' -d '{"job_ids":["vj_example1"],"execute":true}'
+```
+
+预览不改库、不派发，也不返回源码。仅支持保留完整材料和原贡献会话的 Trusted L1 `submit_proof`，须有可重试的 `infra_fault/environment` 终态证据。验证器可以修复实现，原环境、能力和重组后的证明输入仍须匹配。节点已被领取、任务暂停、依赖不满足、材料缺失或已有在途作业时跳过。相同节点和证明内容在批内只取首个合格项。
+
+响应的 `items` 逐项列出 `job_id` 和 `status`。预览返回 `eligible`，跳过项返回 `skipped` 和 `reason`。执行时逐项重查资格。`submitted` 表示已派发，`dispatch_failed` 表示派发失败，均返回 `new_job_id`。预留后无法确认数据库更新时返回 `pending_reconciliation` 和新 ID。批次非原子，连接中断后可重新预览。用管理员凭据访问 `GET /api/verification-jobs/{new_job_id}` 跟踪结果。旧作业保留，新作业的 `payload_json.recovery` 记录原作业、操作者和原贡献代次，最终结果写入同一行的 `result_json`。若新作业再次出现符合条件的环境故障，需用新 ID 重新预览。
+
+恢复占用最多 10 分钟。成功写回时复查代次、输入和原作者，沿用正常提交的贡献结算。失败时释放占用，超时由既有租约回收和对账流程处理。不要手工恢复旧租约或修改旧作业。

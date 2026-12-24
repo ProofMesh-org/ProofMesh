@@ -985,3 +985,21 @@ async fn internal_verifier_quarantine_requires_configured_token_and_demotes() {
     assert_eq!(parsed["demoted"], 1);
     assert_eq!(parsed["worker_id"], "draft-1234567890ab");
 }
+
+#[tokio::test]
+async fn submission_recovery_requires_host_admin_before_dispatch() {
+    let app = build_router(full_wired_state(&RouteGroup::ALL));
+    for (token, status) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some("member"), StatusCode::FORBIDDEN),
+        (Some("named-planner"), StatusCode::FORBIDDEN),
+        (Some("admin"), StatusCode::SERVICE_UNAVAILABLE),
+    ] {
+        let req = post_json(
+            "/api/admin/submissions/recover",
+            token,
+            json!({"job_ids":["vj_example"],"execute":true}),
+        );
+        assert_eq!(call(app.clone(), req).await.0, status);
+    }
+}

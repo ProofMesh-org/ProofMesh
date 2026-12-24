@@ -28,13 +28,14 @@ cargo test --no-run --locked --manifest-path rust/Cargo.toml --message-format=js
     -p pm-data -p pm-service \
     --test pg_migration_integration --test pg_integration --test pg_projects \
     --test pg_account_admin_integration --test pg_queue_integration \
+    --test pg_admin_retry_recovery \
     --test pg_account --test pg_account_web |
     jq -r 'if .reason == "compiler-message" then .message.rendered | stderr | empty
            elif .reason == "compiler-artifact" and .executable and .profile.test then
              [.target.name, .executable] | @tsv else empty end' |
     while IFS=$'\t' read -r target binary; do
         case "$target" in
-            pg_migration_integration|pg_integration|pg_projects|pg_account_admin_integration|pg_queue_integration|pg_account|pg_account_web)
+            pg_migration_integration|pg_integration|pg_projects|pg_account_admin_integration|pg_queue_integration|pg_admin_retry_recovery|pg_account|pg_account_web)
                 install -m755 "$binary" "$stage/$target" ;;
         esac
     done

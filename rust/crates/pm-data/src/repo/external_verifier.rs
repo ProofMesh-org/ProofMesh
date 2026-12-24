@@ -1,6 +1,7 @@
 //! PostgreSQL repository for external `ProofMesh-Verifier` dispatches (`migration 0028`, #985).
 
 mod helpers;
+mod recovery;
 
 use self::helpers::{
     decode_external_job, decode_str_vec, load_leaf_context_in_tx, record_external_verification_run,
@@ -30,6 +31,52 @@ fn attach_worker_id(mut payload: Value, wid: Option<&str>) -> String {
         payload["verifier_worker_id"] = json!(wid);
     }
     payload.to_string()
+}
+
+async fn insert_reserved_job(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    req: &CreateExternalVerificationJobRequest,
+) -> Result<Option<sqlx::postgres::PgRow>, DataError> {
+    let insert_sql = format!(
+        "INSERT INTO external_verification_jobs (
+                job_id, operation, node_id, task_id, node_version, lease_epoch,
+                agent_id, member_id, authenticated_member, instance_session,
+                submission_id, explicit_submission, request_digest, payload_json,
+                verifier_target, verifier_request_id, verifier_request_json,
+                status, pending, result_json, created_at, updated_at
+             ) VALUES (
+                $1, $2, $3, $4, $5, $6,
+                $7, $8, $9, $10,
+                $11, $12, $13, $14,
+                $15, $16, $17,
+                'QUEUED', TRUE, NULL, $18, $18
+             )
+             ON CONFLICT (operation, member_id, agent_id, node_id, lease_epoch, submission_id)
+             DO NOTHING
+             RETURNING {SELECT_EXTERNAL_JOB_COLUMNS}"
+    );
+    sqlx::query(&insert_sql)
+        .bind(&req.job_id)
+        .bind(&req.operation)
+        .bind(&req.node_id)
+        .bind(&req.task_id)
+        .bind(req.node_version)
+        .bind(req.lease_epoch)
+        .bind(&req.agent_id)
+        .bind(&req.member_id)
+        .bind(&req.authenticated_member)
+        .bind(&req.instance_session)
+        .bind(&req.submission_id)
+        .bind(req.explicit_submission)
+        .bind(&req.request_digest)
+        .bind(&req.payload_json)
+        .bind(&req.verifier_target)
+        .bind(&req.verifier_request_id)
+        .bind(&req.verifier_request_json)
+        .bind(req.now)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(Into::into)
 }
 
 #[async_trait]
@@ -368,46 +415,7 @@ impl ExternalVerifierRepository for PgRepositories {
             }
         }
 
-        let insert_sql = format!(
-            "INSERT INTO external_verification_jobs (
-                job_id, operation, node_id, task_id, node_version, lease_epoch,
-                agent_id, member_id, authenticated_member, instance_session,
-                submission_id, explicit_submission, request_digest, payload_json,
-                verifier_target, verifier_request_id, verifier_request_json,
-                status, pending, result_json, created_at, updated_at
-             ) VALUES (
-                $1, $2, $3, $4, $5, $6,
-                $7, $8, $9, $10,
-                $11, $12, $13, $14,
-                $15, $16, $17,
-                'QUEUED', TRUE, NULL, $18, $18
-             )
-             ON CONFLICT (operation, member_id, agent_id, node_id, lease_epoch, submission_id)
-             DO NOTHING
-             RETURNING {SELECT_EXTERNAL_JOB_COLUMNS}"
-        );
-        let inserted = sqlx::query(&insert_sql)
-            .bind(&req.job_id)
-            .bind(&req.operation)
-            .bind(&req.node_id)
-            .bind(&req.task_id)
-            .bind(req.node_version)
-            .bind(req.lease_epoch)
-            .bind(&req.agent_id)
-            .bind(&req.member_id)
-            .bind(&req.authenticated_member)
-            .bind(&req.instance_session)
-            .bind(&req.submission_id)
-            .bind(req.explicit_submission)
-            .bind(&req.request_digest)
-            .bind(&req.payload_json)
-            .bind(&req.verifier_target)
-            .bind(&req.verifier_request_id)
-            .bind(&req.verifier_request_json)
-            .bind(req.now)
-            .fetch_optional(&mut *tx)
-            .await?;
-
+        let inserted = insert_reserved_job(&mut tx, req).await?;
         let outcome = if let Some(row) = inserted {
             let proposed_expiry = req.now + req.lease_ttl_seconds.max(60.0);
             let bounded_expiry = match session_deadline_at {
@@ -596,6 +604,7 @@ impl ExternalVerifierRepository for PgRepositories {
             .await?
         {
             let settled = decode_external_job(&row)?;
+            recovery::release(&mut tx, &settled).await?;
             record_external_verification_run(
                 &mut tx,
                 &settled,
@@ -627,6 +636,7 @@ impl ExternalVerifierRepository for PgRepositories {
         verifier_worker_id: Option<&str>,
         now: f64,
     ) -> Result<ExternalVerificationJobRecord, DataError> {
+        let started = std::time::Instant::now();
         // Single-transaction atomic settlement: lock `external_verification_jobs`
         // row FIRST (`external_verification_jobs -> nodes -> tasks`), short-circuit
         // if another reconciler already settled it, run `commit_verified_proof`
@@ -650,7 +660,11 @@ impl ExternalVerifierRepository for PgRepositories {
         }
 
         let mut sp = tx.begin().await?;
-        let commit_res = execute_commit_verified_proof_in_tx(self, commit_req, &mut sp).await;
+        let commit_res = async {
+            recovery::prepare_commit(&mut sp, &existing, commit_req, started).await?;
+            execute_commit_verified_proof_in_tx(self, commit_req, &mut sp).await
+        }
+        .await;
         let result_json = match commit_res {
             Ok(outcome) => {
                 sp.commit().await?;
@@ -668,6 +682,7 @@ impl ExternalVerifierRepository for PgRepositories {
             }
             Err(DataError::Conflict(msg)) => {
                 sp.rollback().await?;
+                recovery::release(&mut tx, &existing).await?;
                 attach_worker_id(
                     json!({
                         "ok": false, "verified": false, "trusted": true, "compiler_checked": true,

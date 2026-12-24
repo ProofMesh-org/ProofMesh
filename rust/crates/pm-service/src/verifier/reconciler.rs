@@ -3,7 +3,10 @@
 
 mod decomposition;
 mod delivery;
+mod incident;
+pub use incident::SubmissionRecovery;
 mod merge;
+mod recovery;
 mod replan;
 
 use super::{
@@ -33,6 +36,43 @@ const DISPATCH_TIMEOUT_SECS: f64 = 30.0;
 // `pm-router`'s 30s hard request timeout so slow enqueue + poll never loses
 // the structured `job_id` recovery hint.
 const DEFAULT_GLUE_INLINE_WAIT: Duration = Duration::from_secs(20);
+
+fn leaf_payload(
+    ctx: &pm_domain::LeafVerificationContext,
+    assembled: super::assembly::AssembledLeanLeaf,
+    job_id: &str,
+    member: &str,
+    is_draft: bool,
+    trusted_cap: &str,
+    trusted_env: &str,
+) -> VerifierLeanPayload {
+    let req = VerifierRequestEnvelope {
+        schema_version: 1,
+        request_id: format!("pmjob-{}", &job_id[3..]),
+        project_id: contract_identifier("task", &ctx.task_id),
+        bench_id: "lean4-proof".into(),
+        manifest_version: "1".into(),
+        work_id: contract_identifier("node", &ctx.node_id),
+        work_version: u64::try_from(ctx.node_version.max(1)).unwrap_or(1),
+        delivery_id: job_id.to_owned(),
+        capability: if is_draft {
+            "lean4:l1-draft".to_owned()
+        } else {
+            trusted_cap.to_owned()
+        },
+        environment_id: trusted_env.to_owned(),
+        content_sha256: assembled.content_sha256,
+    };
+    VerifierLeanPayload {
+        request: req,
+        source: assembled.source,
+        signatures: vec![assembled.signature],
+        allowed_imports: assembled.allowed_imports,
+        target_module: None,
+        allow_sorry: is_draft,
+        submitter_member_id: Some(member.to_owned()),
+    }
+}
 
 fn random_job_id() -> Result<String, DomainError> {
     let mut bytes = [0u8; 16];
@@ -206,6 +246,28 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         if !job.pending {
             return Ok(job.to_public());
         }
+        // No prover can renew an ownerless recovery lease. Settle it even
+        // when the verifier never answers, so it cannot block the next job.
+        if job.operation == "submit_proof"
+            && job.payload_json.contains("\"recovery\"")
+            && serde_json::from_str::<Value>(&job.payload_json)
+                .ok()
+                .and_then(|v| v["recovery"]["lease_expires_at"].as_f64())
+                .is_some_and(|expiry| expiry <= now)
+        {
+            let result = json!({
+                "ok": false, "verified": false, "trusted": false, "compiler_checked": false,
+                "execution_class": "LEASE_CONFLICT", "retryable": false,
+                "error": "recovery lease expired",
+            });
+            let settled = self
+                .repo
+                .complete_external_job(&job.job_id, &result.to_string(), now)
+                .await
+                .map_err(DataError::into_domain)?
+                .unwrap_or(job);
+            return Ok(settled.to_public());
+        }
         // The sweeper, job reads and submission replays can all see a reservation
         // before enqueue returns. A status lookup here would race the enqueue.
         if job.verifier_request_id.starts_with("pending-")
@@ -250,6 +312,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 .complete_permanent_mcp_fault(job, "corrupt stored verifier request", now)
                 .await;
         };
+        let poll_started = std::time::Instant::now();
         match self.api.poll_trusted_status(&request).await {
             Ok(TrustedJobStatus::Pending { .. }) => {
                 let _ = self.repo.touch_external_job(&job.job_id, now).await;
@@ -357,6 +420,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                             )
                         })
                         .unwrap_or((0, 0, 0));
+                    let now = now + poll_started.elapsed().as_secs_f64();
                     let commit_req = CommitVerifiedProofRequest {
                         node_id: job.node_id.clone(),
                         agent_id: job.agent_id.clone(),
@@ -494,6 +558,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         if self.delivery_project.is_some() {
             return 0;
         }
+        let started = std::time::Instant::now();
         let Ok(jobs) = self.repo.list_pending_external_jobs(64).await else {
             tracing::warn!("failed to list pending external verification jobs");
             return 0;
@@ -503,7 +568,10 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             if should_stop() {
                 break;
             }
-            match self.reconcile_mcp_record(job, now).await {
+            match self
+                .reconcile_mcp_record(job, now + started.elapsed().as_secs_f64())
+                .await
+            {
                 Ok(public) if !public.pending => settled += 1,
                 Ok(_) => {}
                 Err(err) => tracing::warn!(error = %err, "reconcile MCP verification job failed"),
@@ -656,40 +724,22 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
             )));
         }
         let is_draft = input.operation == "verify_draft";
-        let req = VerifierRequestEnvelope {
-            schema_version: 1,
-            request_id: format!("pmjob-{}", &job_id[3..]),
-            project_id: contract_identifier("task", &ctx.task_id),
-            bench_id: "lean4-proof".into(),
-            manifest_version: "1".into(),
-            work_id: contract_identifier("node", &ctx.node_id),
-            work_version: u64::try_from(ctx.node_version.max(1)).unwrap_or(1),
-            delivery_id: job_id.clone(),
-            capability: if is_draft {
-                "lean4:l1-draft".to_owned()
-            } else {
-                trusted_cap.to_owned()
-            },
-            environment_id: trusted_env.to_owned(),
-            content_sha256: assembled.content_sha256,
-        };
-        let reserved_req_json = serde_json::to_string(&req)
+        let lean_payload = leaf_payload(
+            &ctx,
+            assembled,
+            &job_id,
+            &input.member_id,
+            is_draft,
+            trusted_cap,
+            trusted_env,
+        );
+        let reserved_req_json = serde_json::to_string(&lean_payload.request)
             .map_err(|err| DomainError::Internal(format!("serialize request: {err}")))?;
         let verifier_target = if is_draft {
             "draft".to_owned()
         } else {
             "trusted".to_owned()
         };
-        let lean_payload = VerifierLeanPayload {
-            request: req,
-            source: assembled.source.clone(),
-            signatures: vec![assembled.signature.clone()],
-            allowed_imports: assembled.allowed_imports.clone(),
-            target_module: None,
-            allow_sorry: is_draft,
-            submitter_member_id: Some(input.member_id.clone()),
-        };
-
         // Reserve DB row and update lease activity / attempt budget BEFORE
         // sending any request to external verifier services.
         let reserved = self
