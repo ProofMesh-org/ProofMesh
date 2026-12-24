@@ -161,8 +161,13 @@ impl ClusterRepository for PgRepositories {
         }
         value.contributions = super::contribution::load(&mut tx, &self.live_cache).await?;
         if task_details {
-            (value.task_nodes, value.task_failures) =
-                tasks::live_details(&mut tx, now, &value.tasks, private).await?;
+            (value.task_nodes, value.task_failures) = tasks::task_details(
+                &mut tx,
+                now,
+                &value.tasks,
+                tasks::TaskDetails::Live { private },
+            )
+            .await?;
         }
         tx.commit().await?;
         Ok(value)

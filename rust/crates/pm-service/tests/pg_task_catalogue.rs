@@ -1,5 +1,5 @@
 //! Task catalogue response semantics through the PostgreSQL repository.
-use pm_data::{PgPoolConfig, PgPoolHandle, PgRepositories};
+use pm_data::{PgPoolConfig, PgPoolHandle, PgRepositories, TaskRepository};
 use pm_domain::TaskQuery;
 use pm_service::auth::AuthContext;
 use pm_service::live::tiers::TierConfig;
@@ -74,13 +74,25 @@ async fn list_tasks_keeps_catalogue_order_and_ready_filter_after_bulk_details() 
     .execute(pool.pool())
     .await
     .unwrap();
-    let service = WorkbenchService::new(PgRepositories::new(pool), TierConfig::default());
+    let repo = PgRepositories::new(pool);
+    let (_, nodes, _) = repo
+        .task_catalogue(1_700_000_001., &Default::default())
+        .await
+        .unwrap();
+    assert!(nodes["t-a"][0].statement.is_empty());
+    assert!(!nodes.contains_key("t-b"));
+    let service = WorkbenchService::new(repo, TierConfig::default());
     let auth = AuthContext {
         member_id: Some("owner".into()),
         primary_role: Some("planner".into()),
         roles: BTreeSet::from(["planner".to_string()]),
         ..Default::default()
     };
+    let overview = service
+        .get_task_overview(&auth, 1_700_000_001., "t-a")
+        .await
+        .unwrap();
+    assert_eq!(overview["nodes"][0]["statement"], "True");
     let all = service
         .list_tasks(&auth, 1_700_000_001., TaskQuery::default())
         .await
