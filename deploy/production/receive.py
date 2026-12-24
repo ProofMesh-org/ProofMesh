@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Forced SSH command. Install outside the checkout, owned by root (see README)."""
+from contextlib import contextmanager
 import fcntl
 import gzip
 import hashlib
@@ -25,6 +26,8 @@ DIGEST = re.compile("[a-f0-9]{64}")
 MAX_RELEASE_BYTES = 512 * 1024**2
 RESERVE_BYTES = 4 * 1024**3
 CLIENT_FILES = ("client-bundle.json", "client.pyz", "client.pyz.sha256", "install.sh", "install.ps1")
+HOSTED_CHECKSUMS = ("client-bundle.json.sha256", "install.sh.sha256", "install.ps1.sha256")
+HOSTED_CLIENT_FILES = CLIENT_FILES + HOSTED_CHECKSUMS
 
 
 def require_space(directory, additional=0):
@@ -103,6 +106,22 @@ def check_release(path, sha):
     if (path / "worker/worker.pyz").exists() or (path / "worker/worker.pyz").is_symlink():
         raise ValueError("retired legacy worker artifact not allowed: worker/worker.pyz")
     _verify_sha256(path / "worker/pm-worker", path / "worker/pm-worker.sha256")
+    hosted = path / "web/client/v3"
+    if hosted.is_dir():
+        hosted_bundle = read(hosted / "client-bundle.json")
+        if hosted_bundle["client_version"] != info["client_version"] or "channel" in hosted_bundle:
+            raise ValueError("unexpected hosted client bundle")
+        for name in HOSTED_CLIENT_FILES:
+            if not (hosted / name).is_file() or not (hosted / name).stat().st_size:
+                raise ValueError(f"empty asset: web/client/v3/{name}")
+        if (hosted / "client.pyz").read_bytes() != (path / "client/client.pyz").read_bytes():
+            raise ValueError("hosted and channel client.pyz mismatch")
+        for checksum_name in HOSTED_CHECKSUMS:
+            asset_name = checksum_name.removesuffix(".sha256")
+            raw = (hosted / checksum_name).read_text(encoding="utf-8")
+            if not re.fullmatch(r"[a-f0-9]{64}\n", raw):
+                raise ValueError(f"invalid hosted checksum format: web/client/v3/{checksum_name}")
+            _verify_sha256(hosted / asset_name, hosted / checksum_name)
 
 
 def preflight(path):
@@ -154,7 +173,11 @@ def switch(link, target):
     if pending.is_symlink():
         pending.unlink()
     pending.symlink_to(target)
-    os.replace(pending, link)
+    try:
+        os.replace(pending, link)
+    except BaseException:
+        pending.unlink(missing_ok=True)
+        raise
 
 
 def fetch(url, *, timeout=5):
@@ -202,23 +225,33 @@ def check_github(origin):
         client.close()
 
 
-def check_client_files(prefix, directory):
-    for name in CLIENT_FILES:
+def check_client_files(prefix, directory, files=CLIENT_FILES):
+    for name in files:
         route = prefix + "/" + name
         expected = (directory / name).read_bytes()
-        if not prefix and name in ("install.sh", "install.ps1"):
-            # The compatibility Host renders the request origin into the v2 templates.
-            expected = expected.replace(b"__ORIGIN__", PUBLIC.encode())
         if fetch(PUBLIC + route) != expected:
             raise RuntimeError(f"production content mismatch at {route}")
 
 
-def check_legacy_client():
-    # v2 upgrade --url replaces the active profile in place, including its MCP entrypoint.
-    legacy = BASE / "legacy-client"
-    if not read(legacy / "client-bundle.json")["client_version"].startswith("2."):
-        raise RuntimeError("expected the v2 profile update channel")
-    check_client_files("", legacy)
+def check_root_installer_redirects(origin):
+    # Pure-Rust Host redirects root installer entrypoints to the hosted /client/v3/ channel.
+    host = urlsplit(origin)
+    connection = http.client.HTTPSConnection if host.scheme == "https" else http.client.HTTPConnection
+    client = connection(host.netloc, timeout=5)
+    try:
+        for name in ("install.sh", "install.ps1"):
+            route = "/" + name
+            expected = "/client/v3/" + name
+            client.request("GET", route, headers={"Accept-Encoding": "gzip"})
+            with client.getresponse() as response:
+                response.read()
+                location = response.getheader("Location", "")
+                if response.status not in (301, 302, 307, 308) or location not in (expected, PUBLIC + expected):
+                    raise RuntimeError(
+                        f"unexpected installer redirect at {route}: {response.status} {location!r}"
+                    )
+    finally:
+        client.close()
 
 
 def check_smoke_identity():
@@ -267,58 +300,97 @@ def verify(component, target):
         ).strip()
         if not (target / "bin/pm-host").samefile(f"/proc/{pid}/exe"):
             raise RuntimeError("pm-host.service is not running the selected binary")
-        subprocess.run(["systemctl", "is-active", "--quiet", "proofmesh-compat-v3.service"], check=True)
+        expected_info = read(target / "release.json")
         for origin in ("http://127.0.0.1:8788", PUBLIC):
             runtime = json.loads(fetch(origin + "/api/runtime"))
-            if runtime["version"] != read(target / "release.json")["version"]:
+            if runtime["version"] != expected_info["version"]:
                 raise RuntimeError("wrong runtime version")
+            if runtime.get("commit") != expected_info["engine"]:
+                raise RuntimeError("wrong runtime commit")
             check_cluster(origin)
             if runtime.get("github_login") is not True:
                 raise RuntimeError("GitHub login not advertised")
-        check_legacy_client()
+        check_root_installer_redirects(PUBLIC)
         check_mcp(target)
         check_github(PUBLIC)
     else:
         if fetch(PUBLIC + "/") != (target / "web/index.html").read_bytes():
             raise RuntimeError("production content mismatch at /")
-        check_client_files("/client/v3", target / "client")
-        check_legacy_client()
+        hosted = target / "web/client/v3"
+        if hosted.is_dir():
+            check_client_files("/client/v3", hosted, HOSTED_CLIENT_FILES)
+        else:
+            check_client_files("/client/v3", target / "client")
+        check_root_installer_redirects(PUBLIC)
+
+
+@contextmanager
+def component_lock(component):
+    # Share locks with proofmesh-prod-web-deploy (.deploy-web.lock) and
+    # proofmesh-prod-host-deploy (.deploy-host.lock) across link read, verify, and rollback.
+    name = ".deploy-web.lock" if component == "assets" else ".deploy-host.lock"
+    with (BASE / name).open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
 
 
 def activate(component, target):
-    link = BASE / component
-    old = link.resolve(strict=True)
-    if old == target:
-        verify(component, target)
-        return
-    switch(BASE / (component + "-previous"), old)
-    switch(link, target)
-    try:
-        if component == "host":
-            subprocess.run(["systemctl", "restart", "pm-host.service"], check=True)
-        for attempt in range(10):
-            try:
-                verify(component, target)
-                return
-            except (OSError, RuntimeError, ValueError, http.client.HTTPException, subprocess.CalledProcessError):
-                if attempt == 9:
-                    raise
-                time.sleep(2)
-    except BaseException:
-        switch(link, old)
-        if component == "host":
-            subprocess.run(["systemctl", "restart", "pm-host.service"], check=True)
-            subprocess.run(["systemctl", "is-active", "--quiet", "pm-host.service"], check=True)
-        raise
+    with component_lock(component):
+        link = BASE / component
+        old = link.resolve(strict=True)
+        web_link = BASE / "web"
+        manage_web = component == "assets" and web_link.is_symlink()
+        old_web = web_link.resolve(strict=True) if manage_web else None
+        web_target = target / "web"
+        if old == target and (not manage_web or old_web == web_target):
+            verify(component, target)
+            return
+        switched_main = False
+        switched_web = False
+        try:
+            if old != target:
+                switch(BASE / (component + "-previous"), old)
+                switch(link, target)
+                switched_main = True
+            if manage_web and old_web != web_target:
+                switch(BASE / "web-previous", old_web)
+                switch(web_link, web_target)
+                switched_web = True
+            if component == "host":
+                subprocess.run(["systemctl", "restart", "pm-host.service"], check=True)
+            for attempt in range(10):
+                try:
+                    verify(component, target)
+                    return
+                except (OSError, RuntimeError, ValueError, http.client.HTTPException, subprocess.CalledProcessError):
+                    if attempt == 9:
+                        raise
+                    time.sleep(2)
+        except BaseException:
+            if switched_web:
+                switch(web_link, old_web)
+            if switched_main:
+                switch(link, old)
+            if component == "host" and switched_main:
+                subprocess.run(["systemctl", "restart", "pm-host.service"], check=True)
+                subprocess.run(["systemctl", "is-active", "--quiet", "pm-host.service"], check=True)
+            raise
 
 
 def retention_report():
     """Report only. Neither the SSH key nor the deployment job can request deletion."""
     protected = set()
-    for link in ("host", "assets", "host-previous", "assets-previous"):
+    releases_root = (BASE / "releases").resolve()
+    for link in ("host", "assets", "host-previous", "assets-previous", "web", "web-previous"):
         path = BASE / link
         if path.is_symlink():
-            protected.add(path.resolve(strict=True))
+            resolved = path.resolve(strict=True)
+            protected.add(resolved)
+            if resolved.parent.parent == releases_root:
+                protected.add(resolved.parent)
         elif path.exists() or link in ("host", "assets"):
             raise RuntimeError(f"expected a symlink: {link}")
 
@@ -361,6 +433,9 @@ def receive(command, stream):
         stage.mkdir()
         unpack(stream, stage)
         check_release(stage, sha)
+        host_env = stage / "host.env"
+        host_env.write_text(f"PROOFMESH_BUILD_COMMIT={sha}\n", encoding="utf-8")
+        host_env.chmod(0o644)
         if target.exists():
             # Retry only the same combination, never overwrite a live tree.
             files = {p.relative_to(stage) for p in stage.rglob("*") if p.is_file()}
@@ -368,8 +443,9 @@ def receive(command, stream):
             if files != existing or any((stage / p).read_bytes() != (target / p).read_bytes() for p in files):
                 raise RuntimeError("different files for existing release")
         # A failed schema check or incomplete backup must not leave a new release.
-        if current != sha:
+        if host.resolve() != target:
             check_smoke_identity()
+        if current != sha:
             preflight(stage)
             require_space(target.parent)
         if not target.exists():

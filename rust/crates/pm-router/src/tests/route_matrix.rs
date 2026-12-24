@@ -4,6 +4,8 @@
 use super::*;
 use std::sync::atomic::Ordering;
 
+mod node_attribution;
+
 fn full_wired_state(routes: &[RouteGroup]) -> AppState {
     state_with(routes)
         .with_metrics_service(Some(Arc::new(StubMetrics)))
@@ -631,6 +633,14 @@ async fn maintenance_mode_matrix_blocks_every_group_except_admin_toggle() {
         (
             "GET /api/admin/overview",
             request_with_token("/api/admin/overview", "admin"),
+        ),
+        (
+            "GET /api/admin/nodes/n",
+            request_with_token("/api/admin/nodes/n", "admin"),
+        ),
+        (
+            "POST /api/admin/nodes/n/contributor",
+            post_json("/api/admin/nodes/n/contributor", Some("admin"), json!({})),
         ),
         (
             "GET /api/admin/maintenance",

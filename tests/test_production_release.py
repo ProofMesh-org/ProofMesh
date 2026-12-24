@@ -408,34 +408,221 @@ def test_preflight_failure_leaves_no_release_or_switched_links(tmp_path, monkeyp
 
 
 @linux
-def test_old_profile_and_v3_artifacts_cannot_cross_channels(tmp_path, monkeypatch):
+def test_assets_verify_uses_hosted_v3_client_and_root_redirects(tmp_path, monkeypatch):
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from threading import Thread
+
     monkeypatch.setattr(receive, "BASE", tmp_path)
-    legacy = tmp_path / "legacy-client"
     candidate = tmp_path / "candidate"
     client = candidate / "client"
-    legacy.mkdir()
+    hosted = candidate / "web/client/v3"
     client.mkdir(parents=True)
-    (candidate / "web").mkdir()
+    hosted.mkdir(parents=True)
     (candidate / "web/index.html").write_bytes(b"home")
     served = {"/": b"home"}
     for name in receive.CLIENT_FILES:
-        old = f"v2-{name}".encode()
-        if name == "client-bundle.json":
-            old = b'{"client_version":"2.15.0"}'
-        if name.startswith("install."):
-            old = b"__ORIGIN__/client.pyz"
-        (legacy / name).write_bytes(old)
-        served["/" + name] = old.replace(b"__ORIGIN__", receive.PUBLIC.encode())
-        served["/client/v3/" + name] = f"v3-{name}".encode()
-        (client / name).write_bytes(served["/client/v3/" + name])
+        (client / name).write_bytes(f"raw-{name}".encode())
+        hosted_bytes = f"hosted-{name}".encode()
+        (hosted / name).write_bytes(hosted_bytes)
+        served["/client/v3/" + name] = hosted_bytes
+    for checksum_name in receive.HOSTED_CHECKSUMS:
+        asset_name = checksum_name.removesuffix(".sha256")
+        digest_bytes = (hashlib.sha256((hosted / asset_name).read_bytes()).hexdigest() + "\n").encode("ascii")
+        (hosted / checksum_name).write_bytes(digest_bytes)
+        served["/client/v3/" + checksum_name] = digest_bytes
 
-    monkeypatch.setattr(receive, "fetch", lambda url: served[url.removeprefix(receive.PUBLIC)])
-    receive.verify("assets", candidate)
-    for name in receive.CLIENT_FILES:
-        with monkeypatch.context() as changed:
-            changed.setitem(served, "/" + name, served["/client/v3/" + name])
-            with pytest.raises(RuntimeError, match="production content mismatch"):
-                receive.verify("assets", candidate)
+    redirects = {
+        "/install.sh": (307, "/client/v3/install.sh"),
+        "/install.ps1": (307, "/client/v3/install.ps1"),
+    }
+
+    class RedirectServer(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_GET(self):
+            code, loc = redirects.get(self.path, (404, ""))
+            self.send_response(code)
+            if loc:
+                self.send_header("Location", loc)
+            self.end_headers()
+
+    with HTTPServer(("127.0.0.1", 0), RedirectServer) as server:
+        origin = f"http://127.0.0.1:{server.server_port}"
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            monkeypatch.setattr(receive, "PUBLIC", origin)
+            monkeypatch.setattr(receive, "fetch", lambda url: served[url.removeprefix(origin)])
+            receive.verify("assets", candidate)
+
+            # Serving raw channel bytes instead of hosted bytes at /client/v3/ must fail.
+            with monkeypatch.context() as changed:
+                changed.setitem(served, "/client/v3/install.sh", b"raw-install.sh")
+                with pytest.raises(RuntimeError, match="production content mismatch"):
+                    receive.verify("assets", candidate)
+
+            # Drifting hosted checksum sidecar on public /client/v3/ must fail.
+            with monkeypatch.context() as changed:
+                changed.setitem(served, "/client/v3/install.sh.sha256", b"0" * 64 + b"\n")
+                with pytest.raises(RuntimeError, match="production content mismatch"):
+                    receive.verify("assets", candidate)
+
+            # Missing or misdirected root /install.sh redirect must fail.
+            with monkeypatch.context() as changed:
+                changed.setitem(redirects, "/install.sh", (404, ""))
+                with pytest.raises(RuntimeError, match="unexpected installer redirect"):
+                    receive.verify("assets", candidate)
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+@linux
+def test_assets_switch_atomically_updates_and_rolls_back_web_symlink(tmp_path, monkeypatch):
+    import fcntl
+
+    monkeypatch.setattr(receive, "BASE", tmp_path)
+    old_release = tmp_path / "releases" / ("a" * 40)
+    new_release = tmp_path / "releases" / ("b" * 40)
+    old_web = tmp_path / "web-releases" / "old-web"
+    (old_release / "web").mkdir(parents=True)
+    (new_release / "web").mkdir(parents=True)
+    old_web.mkdir(parents=True)
+    (tmp_path / "assets").symlink_to(old_release)
+    (tmp_path / "web").symlink_to(old_web)
+    monkeypatch.setattr(receive.time, "sleep", lambda _: None)
+
+    def assert_web_lock_held():
+        with (tmp_path / ".deploy-web.lock").open("a") as probe:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def assert_web_lock_free():
+        with (tmp_path / ".deploy-web.lock").open("a") as probe:
+            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(probe, fcntl.LOCK_UN)
+
+    # Second-stage switch failure (e.g., web-previous is an existing directory) rolls back assets.
+    (tmp_path / "web-previous").mkdir()
+    with pytest.raises(IsADirectoryError):
+        receive.activate("assets", new_release)
+    assert (tmp_path / "assets").resolve() == old_release
+    assert (tmp_path / "web").resolve() == old_web
+    assert_web_lock_free()
+    (tmp_path / "web-previous").rmdir()
+
+    # Failure during verify holds .deploy-web.lock across verify & rollback, restoring both links.
+    orig_switch = receive.switch
+    rollback_lock_checked = []
+
+    def tracking_switch(link, target):
+        if link == tmp_path / "assets" and target == old_release:
+            assert_web_lock_held()
+            rollback_lock_checked.append(True)
+        return orig_switch(link, target)
+
+    def failing_verify(*_args):
+        assert_web_lock_held()
+        raise RuntimeError("bad web")
+
+    monkeypatch.setattr(receive, "switch", tracking_switch)
+    monkeypatch.setattr(receive, "verify", failing_verify)
+    with pytest.raises(RuntimeError, match="bad web"):
+        receive.activate("assets", new_release)
+    assert rollback_lock_checked == [True]
+    assert (tmp_path / "assets").resolve() == old_release
+    assert (tmp_path / "web").resolve() == old_web
+    assert_web_lock_free()
+
+    # Success holds .deploy-web.lock during verify, switches both links, and releases lock afterwards.
+    verify_lock_checked = []
+
+    def passing_verify(*_args):
+        assert_web_lock_held()
+        verify_lock_checked.append(True)
+
+    monkeypatch.setattr(receive, "switch", orig_switch)
+    monkeypatch.setattr(receive, "verify", passing_verify)
+    receive.activate("assets", new_release)
+    assert verify_lock_checked == [True]
+    assert (tmp_path / "assets").resolve() == new_release
+    assert (tmp_path / "assets-previous").resolve() == old_release
+    assert (tmp_path / "web").resolve() == new_release / "web"
+    assert (tmp_path / "web-previous").resolve() == old_web
+    assert_web_lock_free()
+
+
+@linux
+def test_host_verify_checks_pure_rust_runtime_without_retired_compat_service(tmp_path, monkeypatch):
+    sha = "a" * 40
+    target = tmp_path / "releases" / sha
+    (target / "bin").mkdir(parents=True)
+    exe = target / "bin/pm-host"
+    exe.write_bytes(b"host")
+    (target / "release.json").write_text(json.dumps({"engine": sha, "version": "4.2.0"}))
+
+    monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: "12345\n")
+    monkeypatch.setattr(Path, "samefile", lambda self, other: self == exe and other == "/proc/12345/exe")
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda args, **kw: pytest.fail(f"unexpected subprocess call: {args}"),
+    )
+    runtime_payload = {"version": "4.2.0", "commit": sha, "github_login": True}
+    monkeypatch.setattr(
+        receive,
+        "fetch",
+        lambda url, **kw: json.dumps(runtime_payload).encode() if url.endswith("/api/runtime") else b"{}",
+    )
+    monkeypatch.setattr(receive, "check_cluster", lambda origin: None)
+    monkeypatch.setattr(receive, "check_root_installer_redirects", lambda origin: None)
+    monkeypatch.setattr(receive, "check_mcp", lambda path: None)
+    monkeypatch.setattr(receive, "check_github", lambda origin: None)
+
+    receive.verify("host", target)
+
+    runtime_payload["commit"] = "b" * 40
+    with pytest.raises(RuntimeError, match="wrong runtime commit"):
+        receive.verify("host", target)
+
+
+@linux
+def test_receive_writes_host_env_and_retention_protects_web_release(tmp_path, monkeypatch):
+    monkeypatch.setattr(receive, "BASE", tmp_path)
+    old = "a" * 40
+    new = "b" * 40
+    releases = tmp_path / "releases"
+    releases.mkdir()
+    old_dir = releases / old
+    old_dir.mkdir()
+    (old_dir / "release.json").write_text(json.dumps({"engine": old}))
+    (tmp_path / "host").symlink_to(old_dir)
+    (tmp_path / "assets").symlink_to(old_dir)
+
+    monkeypatch.setattr(receive, "unpack", lambda _s, stage: None)
+    monkeypatch.setattr(receive, "check_release", lambda _stage, _sha: None)
+    monkeypatch.setattr(receive, "check_smoke_identity", lambda: None)
+    monkeypatch.setattr(receive, "preflight", lambda _stage: None)
+    monkeypatch.setattr(receive, "require_space", lambda *_a: None)
+    monkeypatch.setattr(receive, "activate", lambda _comp, _target: None)
+
+    receive.receive(f"host {old} {new}", io.BytesIO())
+    host_env = releases / new / "host.env"
+    assert host_env.read_text(encoding="utf-8") == f"PROOFMESH_BUILD_COMMIT={new}\n"
+    assert host_env.stat().st_mode & 0o777 == 0o644
+
+    # Retention report protects a release referenced via web -> releases/<sha>/web.
+    (releases / new / "web").mkdir()
+    (tmp_path / "web").symlink_to(releases / new / "web")
+    (tmp_path / "backups").mkdir()
+    for idx in range(4):
+        d = releases / f"{idx:040x}"
+        d.mkdir()
+        os.utime(d, (1000 + idx, 1000 + idx))
+    os.utime(releases / new, (1, 1))
+    report = receive.retention_report()
+    assert new not in report["review_releases"]
 
 
 @linux
@@ -931,6 +1118,28 @@ def test_receive_check_release_verifies_pm_worker_digest_and_rejects_legacy(tmp_
     # Reject missing digest sidecar.
     (stage / "worker" / "pm-worker.sha256").unlink()
     with pytest.raises(ValueError, match="missing digest"):
+        receive.check_release(stage, sha)
+    (stage / "worker" / "pm-worker.sha256").write_bytes(digest)
+
+    # Validate hosted same-origin web/client/v3 bundle and pure-hex checksum sidecars when present.
+    hosted = stage / "web" / "client" / "v3"
+    hosted.mkdir(parents=True)
+    for name in receive.CLIENT_FILES:
+        (hosted / name).write_bytes((stage / "client" / name).read_bytes())
+    for checksum_name in receive.HOSTED_CHECKSUMS:
+        asset_name = checksum_name.removesuffix(".sha256")
+        digest_hex = hashlib.sha256((hosted / asset_name).read_bytes()).hexdigest()
+        (hosted / checksum_name).write_text(f"{digest_hex}\n", encoding="utf-8")
+    receive.check_release(stage, sha)
+    # Reject sha256sum output with trailing filename.
+    install_hex = hashlib.sha256((hosted / "install.sh").read_bytes()).hexdigest()
+    (hosted / "install.sh.sha256").write_text(f"{install_hex}  install.sh\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="invalid hosted checksum format"):
+        receive.check_release(stage, sha)
+    (hosted / "install.sh.sha256").write_text(f"{install_hex}\n", encoding="utf-8")
+    # Reject client.pyz drift between hosted and raw channel.
+    (hosted / "client.pyz").write_bytes(b"drifted")
+    with pytest.raises(ValueError, match="hosted and channel client.pyz mismatch"):
         receive.check_release(stage, sha)
 
 

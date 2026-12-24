@@ -465,6 +465,23 @@ pub trait AccountControlService: Send + Sync {
         Ok(false)
     }
 
+    async fn admin_node(
+        &self,
+        _auth: &AuthContext,
+        _node_id: &str,
+    ) -> Result<pm_domain::AdminNodeDetail, DomainError> {
+        Err(account_unwired())
+    }
+
+    async fn correct_contributor(
+        &self,
+        _auth: &AuthContext,
+        _node_id: &str,
+        _input: pm_domain::ContributorCorrection,
+    ) -> Result<pm_domain::ContributorCorrectionResult, DomainError> {
+        Err(account_unwired())
+    }
+
     /// Aggregated admin console overview for `GET /api/admin/overview` (#1003).
     async fn admin_overview(
         &self,

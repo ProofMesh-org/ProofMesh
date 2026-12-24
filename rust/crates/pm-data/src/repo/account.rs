@@ -29,6 +29,14 @@ pub trait SchemaMigrationRepository: Send + Sync {
 
 #[async_trait]
 pub trait AccountAdminRepository: Send + Sync {
+    async fn admin_node(&self, node_id: &str) -> Result<AdminNodeDetail, DataError>;
+    async fn correct_contributor(
+        &self,
+        node_id: &str,
+        actor: &str,
+        input: ContributorCorrection,
+    ) -> Result<ContributorCorrectionResult, DataError>;
+
     // Maintenance (/api/admin/settings / host_drain)
     async fn set_maintenance(&self, enabled: bool, now: f64)
         -> Result<MaintenanceState, DataError>;
@@ -486,6 +494,19 @@ async fn lock_github_uid(tx: &mut PgConnection, uid: i64) -> Result<(), DataErro
 
 #[async_trait]
 impl AccountAdminRepository for PgRepositories {
+    async fn admin_node(&self, node_id: &str) -> Result<AdminNodeDetail, DataError> {
+        attribution::detail(self, node_id).await
+    }
+
+    async fn correct_contributor(
+        &self,
+        node_id: &str,
+        actor: &str,
+        input: ContributorCorrection,
+    ) -> Result<ContributorCorrectionResult, DataError> {
+        attribution::correct(self, node_id, actor, input).await
+    }
+
     async fn set_maintenance(
         &self,
         enabled: bool,
@@ -778,6 +799,7 @@ impl AccountAdminRepository for PgRepositories {
 
 pub(crate) use auth::member_removed;
 
+mod attribution;
 mod auth;
 mod members;
 mod notices;

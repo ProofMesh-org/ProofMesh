@@ -1,7 +1,7 @@
 //! HTTP route handlers for Personal Access Tokens (`/api/me/tokens*`),
 //! Prover instances (`/api/me/agents/*`), and admin control endpoints
 //! (`/api/admin/tokens*`, `/api/admin/notices*`, `/api/admin/maintenance`,
-//! `/api/admin/settings`, `/api/admin/overview`).
+//! `/api/admin/settings`, `/api/admin/overview`, `/api/admin/nodes/*`).
 //!
 //! Strictly free of storage drivers and HTTP clients; delegates exclusively through
 //! [`crate::AccountControlService`] and [`crate::ReadService`].
@@ -464,6 +464,37 @@ async fn prover_pulse_handler(state: AppState, request: Request, disconnect: boo
 // ---------------------------------------------------------------------------
 // Admin control routes (/api/admin/tokens*, notices, maintenance, settings)
 // ---------------------------------------------------------------------------
+
+pub async fn admin_node(
+    State(state): State<AppState>,
+    Path(node_id): Path<String>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    if !matches!(*request.method(), Method::GET | Method::HEAD) || node_id.is_empty() {
+        return Ok(crate::route_not_taken_over());
+    }
+    let auth = authorize_admin(&state, request.headers(), now_seconds()).await?;
+    let detail = state.account_service().admin_node(&auth, &node_id).await?;
+    Ok(no_store_json(StatusCode::OK, &detail))
+}
+
+pub async fn admin_node_contributor(
+    State(state): State<AppState>,
+    Path(node_id): Path<String>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    if request.method() != Method::POST || node_id.is_empty() {
+        return Ok(crate::route_not_taken_over());
+    }
+    super::github::same_origin(&state, &request)?;
+    let auth = authorize_admin(&state, request.headers(), now_seconds()).await?;
+    let input = read_json_body(request, ADMIN_JSON_LIMIT).await?;
+    let result = state
+        .account_service()
+        .correct_contributor(&auth, &node_id, input)
+        .await?;
+    Ok(no_store_json(StatusCode::OK, &result))
+}
 
 pub async fn admin_tokens(State(state): State<AppState>, request: Request) -> Response {
     if request.method() != Method::GET {

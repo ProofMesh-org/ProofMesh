@@ -85,6 +85,8 @@ pub fn endpoint_directory() -> &'static Value {
             "verification_jobs": "/api/verification-jobs",
             "admin_overview": "/api/admin/overview",
             "admin_settings": "/api/admin/settings",
+            "admin_node": "/api/admin/nodes/{node_id}",
+            "admin_node_contributor": "/api/admin/nodes/{node_id}/contributor",
             "mcp": "/mcp",
             "metrics": "/metrics",
             "auth_github_session": "/auth/github/session",

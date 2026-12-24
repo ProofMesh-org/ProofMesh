@@ -690,6 +690,31 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
         crate::mcp::skeleton::check_scoped_fragment(&proposal.glue_proof, "glue_proof", false)?;
         crate::mcp::skeleton::check_scoped_fragment(&proposal.glue_helpers, "glue_helpers", true)?;
         for child in &proposal.child_specs {
+            validate_entity_id("child_spec.node_id", &child.node_id)?;
+            if child.statement.trim().is_empty() {
+                return Err(DomainError::BadRequest(
+                    "child_spec.statement is required".into(),
+                ));
+            }
+            if !matches!(child.difficulty.as_str(), "hard" | "normal" | "chore") {
+                return Err(DomainError::BadRequest(
+                    "child_spec.difficulty must be hard, normal, or chore".into(),
+                ));
+            }
+            if let Some(tier) = child.min_tier.as_deref() {
+                if !matches!(tier, "S" | "A" | "B" | "C") {
+                    return Err(DomainError::BadRequest(
+                        "child_spec.min_tier must be S, A, B, or C".into(),
+                    ));
+                }
+            }
+            if let Some(tier) = child.preferred_tier.as_deref() {
+                if !matches!(tier, "S" | "A" | "B" | "C") {
+                    return Err(DomainError::BadRequest(
+                        "child_spec.preferred_tier must be S, A, B, or C".into(),
+                    ));
+                }
+            }
             crate::mcp::skeleton::check_scoped_fragment(
                 &child.statement,
                 "child_spec.statement",

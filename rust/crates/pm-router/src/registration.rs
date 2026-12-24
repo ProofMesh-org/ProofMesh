@@ -279,6 +279,14 @@ pub fn build_router(state: AppState) -> Router {
             )
             .route("/api/admin/tokens", any(routes::account::admin_tokens))
             .route(
+                "/api/admin/nodes/{node_id}",
+                any(routes::account::admin_node),
+            )
+            .route(
+                "/api/admin/nodes/{node_id}/contributor",
+                any(routes::account::admin_node_contributor),
+            )
+            .route(
                 "/api/admin/tokens/{token_id}/revoke",
                 any(routes::account::admin_token_revoke),
             )

@@ -83,7 +83,7 @@ async fn build_with_github(
                 }
             }
             let registry = Arc::new(registry);
-            let read: Arc<dyn ReadService> = Arc::new(RegistryService::new(
+            let read = Arc::new(RegistryService::new(
                 registry.clone(),
                 config.public_live_cache,
                 HealthExtras {
@@ -290,6 +290,7 @@ async fn build_with_github(
                     github: GitHubAccountService::new(repositories.clone()),
                     gateway: gateway.clone(),
                 },
+                read.public_live_cache.clone(),
             ));
             let mut projects_svc = pm_service::projects::ProjectService::new(
                 repositories.clone(),

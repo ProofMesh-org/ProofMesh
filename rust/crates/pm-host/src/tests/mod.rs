@@ -1,3 +1,4 @@
+mod admin_node_pg;
 mod github_account_pg;
 mod presence_pg;
 mod verifiers_admin_pg;
@@ -229,6 +230,11 @@ async fn anonymous_live_snapshot_cache_honours_ttl() {
         .unwrap();
     assert!(hit);
     assert_eq!(second.etag, first.etag);
+
+    cache.invalidate();
+    let (updated, hit) = cache.get_or_load(async { Ok(snapshot(2)) }).await.unwrap();
+    assert!(!hit);
+    assert_eq!(updated.etag, snapshot(2).etag);
 
     let disabled = SnapshotCache::new(Duration::ZERO);
     for n in 1..=2 {

@@ -57,7 +57,7 @@ pub struct RegistryService<R, S> {
     registry: Arc<ServiceRegistry<R, S>>,
     /// Short-lived cache for the anonymous public snapshot; the Python host
     /// serves the same snapshot for `public_live_cache_seconds`.
-    public_live_cache: [SnapshotCache; 5],
+    public_live_cache: Arc<[SnapshotCache; 5]>,
     health_extras: HealthExtras,
 }
 
@@ -78,6 +78,10 @@ impl SnapshotCache {
             ttl,
             slot: Default::default(),
         }
+    }
+
+    pub(crate) fn invalidate(&self) {
+        *self.slot.lock().expect("live cache") = Arc::default();
     }
 
     /// The generation pointer is only held while picking the cell. An old
@@ -122,7 +126,9 @@ impl<R, S> RegistryService<R, S> {
     ) -> Self {
         Self {
             registry,
-            public_live_cache: std::array::from_fn(|_| SnapshotCache::new(public_live_cache_ttl)),
+            public_live_cache: Arc::new(std::array::from_fn(|_| {
+                SnapshotCache::new(public_live_cache_ttl)
+            })),
             health_extras,
         }
     }
@@ -315,6 +321,7 @@ pub struct RegistryAccountService<R, S> {
     pats: PatTokenService<R>,
     github: GitHubAccountService<R>,
     admin: AdminControlService<R>,
+    public_live_cache: Arc<[SnapshotCache; 5]>,
     static_identities: Vec<(String, Vec<String>, String)>,
     registry: Arc<ServiceRegistry<R, S>>,
     overview: AdminOverviewDeps<R>,
@@ -327,12 +334,14 @@ impl<R: Clone + AccountAdminRepository, S> RegistryAccountService<R, S> {
         static_identities: Vec<(String, Vec<String>, String)>,
         registry: Arc<ServiceRegistry<R, S>>,
         overview: AdminOverviewDeps<R>,
+        public_live_cache: Arc<[SnapshotCache; 5]>,
     ) -> Self {
         Self {
             provers: ProverInstanceService::new(repo.clone(), lease_limit),
             pats: PatTokenService::new(repo.clone()),
             github: GitHubAccountService::new(repo.clone()),
             admin: AdminControlService::new(repo),
+            public_live_cache,
             static_identities,
             registry,
             overview,
@@ -627,6 +636,43 @@ where
 
     async fn maintenance_enabled(&self) -> Result<bool, DomainError> {
         self.admin.maintenance_enabled().await
+    }
+
+    async fn admin_node(
+        &self,
+        auth: &AuthContext,
+        node_id: &str,
+    ) -> Result<pm_domain::AdminNodeDetail, DomainError> {
+        require_admin_role(auth)?;
+        self.admin.admin_node(node_id).await
+    }
+
+    async fn correct_contributor(
+        &self,
+        auth: &AuthContext,
+        node_id: &str,
+        input: pm_domain::ContributorCorrection,
+    ) -> Result<pm_domain::ContributorCorrectionResult, DomainError> {
+        require_admin_role(auth)?;
+        if [&input.contributor, &input.reason]
+            .into_iter()
+            .any(|s| self.registry.live.contains_configured_credential(s))
+        {
+            return Err(DomainError::BadRequest(
+                "submitted data contains a ProofMesh credential".into(),
+            ));
+        }
+        let actor = auth.member_id.as_deref().unwrap_or("host");
+        let result = self
+            .admin
+            .correct_contributor(node_id, actor, input)
+            .await?;
+        if result.changed {
+            for cache in self.public_live_cache.iter() {
+                cache.invalidate();
+            }
+        }
+        Ok(result)
     }
 
     async fn admin_overview(

@@ -1088,6 +1088,124 @@ async fn replan_audit_guards_dag_cycles_verified_staleness_deadlock_and_mock_bac
         "mock backend must not enqueue external Lean jobs"
     );
 
+    // 9. Legacy v3 replan_proposals rows (missing optional fields, `id`/`title`
+    //    aliases, structured object `hypothesis_changes`, double-encoded JSON
+    //    strings, and bare statement strings) must list/reject cleanly, fail fast
+    //    on approval when node_id is missing/invalid, and approve cleanly when valid.
+    let m_ver: i32 = sqlx::query_scalar("SELECT version FROM nodes WHERE node_id = 'm_root'")
+        .fetch_one(pool.pool())
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO replan_proposals(
+             proposal_id, task_id, target_node_id, proposer_member,
+             status, keep_children, shared_child_ids, child_specs,
+             glue_proof, glue_helpers, rationale, target_version, created_at
+         ) VALUES
+         (
+             'rp_legacy_bare', 't-mock', 'm_root', 'Ada',
+             'PENDING', '[]', '[]',
+             '[\"True\", {\"title\":\"q0 = 6257\",\"statement\":\"True\"}]',
+             'trivial', '', 'legacy bare string spec', $1, 222.0
+         ),
+         (
+             'rp_legacy_minimal', 't-mock', 'm_root', 'Ada',
+             'PENDING', '[]', '[]',
+             '[{\"id\":\"m_legacy_1\",\"statement\":\"True\",\"min_tier\":null,\"hypothesis_changes\":[{\"kind\":\"weakened\",\"before\":\"old\",\"after\":\"new\"}]}, \"{\\\"node_id\\\":\\\"m_legacy_2\\\",\\\"statement\\\":\\\"True\\\"}\"]',
+             'exact m_legacy_1', '', 'legacy minimal object spec', $1, 223.0
+         )",
+    )
+    .bind(m_ver)
+    .execute(pool.pool())
+    .await
+    .unwrap();
+
+    let listed_legacy = planner_svc
+        .list_replan_proposals("t-mock", Some("PENDING"))
+        .await
+        .expect("listing legacy proposals must not fail");
+    assert_eq!(listed_legacy.len(), 2);
+
+    let mcp_listed_legacy = call_tool(
+        &service,
+        &prover_session,
+        "replan_node",
+        json!({"action": "list", "task_id": "t-mock", "status": "PENDING"}),
+        223.5,
+    )
+    .await;
+    assert_eq!(
+        mcp_listed_legacy["result"]["isError"], false,
+        "{mcp_listed_legacy}"
+    );
+
+    let enqueues_before_legacy = api.enqueue_count();
+    let bad_legacy_approve = planner_svc
+        .approve_replan_proposal(
+            &planner_actor,
+            Some("t-mock"),
+            "rp_legacy_bare",
+            "reject invalid legacy ids",
+            224.0,
+        )
+        .await;
+    assert!(
+        matches!(bad_legacy_approve, Err(DomainError::BadRequest(_))),
+        "expected BadRequest for bare-string legacy proposal, got {bad_legacy_approve:?}"
+    );
+    assert_eq!(
+        api.enqueue_count(),
+        enqueues_before_legacy,
+        "invalid legacy proposal must fail fast before verifier dispatch"
+    );
+
+    let reject_bare = call_tool(
+        &service,
+        &planner_session,
+        "review_replan_proposal",
+        json!({
+            "proposal_id": "rp_legacy_bare",
+            "decision": "reject",
+            "review_note": "superseded legacy format"
+        }),
+        224.5,
+    )
+    .await;
+    assert_eq!(reject_bare["result"]["isError"], false, "{reject_bare}");
+    let bare_status: String = sqlx::query_scalar(
+        "SELECT status FROM replan_proposals WHERE proposal_id = 'rp_legacy_bare'",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(bare_status, "REJECTED");
+
+    planner_svc
+        .approve_replan_proposal(
+            &planner_actor,
+            Some("t-mock"),
+            "rp_legacy_minimal",
+            "approve legacy minimal",
+            225.0,
+        )
+        .await
+        .expect("legacy minimal proposal with valid node_ids should approve");
+    let legacy_nodes: Vec<(String, String)> = sqlx::query_as(
+        "SELECT node_id, difficulty FROM nodes
+         WHERE node_id IN ('m_legacy_1', 'm_legacy_2')
+         ORDER BY node_id",
+    )
+    .fetch_all(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        legacy_nodes,
+        vec![
+            ("m_legacy_1".to_string(), "normal".to_string()),
+            ("m_legacy_2".to_string(), "normal".to_string()),
+        ]
+    );
+
     pool.close().await;
     cleanup.finish().await;
 }

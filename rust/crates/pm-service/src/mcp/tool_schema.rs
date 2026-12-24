@@ -192,7 +192,7 @@ fn contract(name: &str, is_planner: bool) -> Contract {
                     "child_specs":{"type":"array","maxItems":4,"items":child},
                     "shared_child_ids":{"type":"array","maxItems":4,"items":nonempty()},
                     "helpers":helpers(), "imports":modules(),
-                    "default_difficulty":{"type":"string","enum":["chore","normal"],"default":"chore"},
+                    "default_difficulty":{"type":"string","enum":["hard","normal","chore"],"default":"chore"},
                     "keep_fallback":{"type":"string","enum":["rollback","open"],"default":"rollback"},
                     "keep_hole":nonempty(),
                     "keep_child_id":nonempty(),

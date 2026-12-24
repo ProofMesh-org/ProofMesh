@@ -44,6 +44,11 @@ cp proofmesh/schema/sql/manifest.json "$stage/"
 cp -R candidate/production-web "$stage/web"
 mkdir "$stage/client"
 cp candidate/production-client/{client.pyz,client.pyz.sha256,client-bundle.json,install.sh,install.ps1} "$stage/client/"
+mkdir -p "$stage/web/client/v3"
+cp candidate/production-client/hosted/{client.pyz,client.pyz.sha256,client-bundle.json,install.sh,install.ps1} "$stage/web/client/v3/"
+for f in client-bundle.json install.sh install.ps1; do
+  sha256sum "$stage/web/client/v3/$f" | awk '{print $1}' > "$stage/web/client/v3/$f.sha256"
+done
 cmp deploy/verifier/compose.yml candidate/production-client/compose.yml
 jq -e --arg sha "$GITHUB_SHA" --arg v "$VERSION" \
   '.engine_commit == $sha and .engine_version == $v' "$stage/worker/worker-bundle.json"

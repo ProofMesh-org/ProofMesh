@@ -365,18 +365,30 @@ pub struct CommitVerifiedProofOutcome {
     pub replayed: bool,
 }
 
+fn default_child_difficulty() -> String {
+    "normal".to_string()
+}
+
 /// Child node specification emitted by `submit_skeleton` or `submit_refinement`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChildNodeSpec {
     pub node_id: String,
+    #[serde(default)]
     pub hole_name: Option<String>,
     pub statement: String,
+    #[serde(default)]
     pub imports: Vec<String>,
+    #[serde(default)]
     pub depends_on: Vec<String>,
+    #[serde(default = "default_child_difficulty")]
     pub difficulty: String,
+    #[serde(default)]
     pub min_tier: Option<String>,
+    #[serde(default)]
     pub preferred_tier: Option<String>,
+    #[serde(default)]
     pub hypothesis_changes: Vec<String>,
+    #[serde(default)]
     pub planner_guidance: String,
 }
 
@@ -620,4 +632,25 @@ pub struct TaskOverviewBundle {
     pub negative_cache: Vec<OverviewNegativeCacheRecord>,
     pub focus_paused: bool,
     pub exploration: Option<OverviewExplorationSettings>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn child_node_spec_deserializes_with_legacy_defaults() {
+        let spec: ChildNodeSpec = serde_json::from_str(r#"{"node_id":"c_1","statement":"True"}"#)
+            .expect("minimal ChildNodeSpec should deserialize");
+        assert_eq!(spec.node_id, "c_1");
+        assert_eq!(spec.statement, "True");
+        assert_eq!(spec.hole_name, None);
+        assert!(spec.imports.is_empty());
+        assert!(spec.depends_on.is_empty());
+        assert_eq!(spec.difficulty, "normal");
+        assert_eq!(spec.min_tier, None);
+        assert_eq!(spec.preferred_tier, None);
+        assert!(spec.hypothesis_changes.is_empty());
+        assert_eq!(spec.planner_guidance, "");
+    }
 }

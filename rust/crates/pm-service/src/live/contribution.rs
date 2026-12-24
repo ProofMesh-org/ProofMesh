@@ -4,8 +4,8 @@
 mod impact;
 
 use super::{decimal_round as round, tiers::classify_model};
-use impact::{canonical_member, proof_impact};
-use pm_domain::{ContributionInputs, DomainError};
+use impact::proof_impact;
+use pm_domain::{canonical_member, ContributionInputs, DomainError};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 

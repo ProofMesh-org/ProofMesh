@@ -1,4 +1,5 @@
 //! Replanning mutations hold node locks in order before locking the task.
+pub(crate) mod child_specs;
 pub(crate) mod dag;
 pub(crate) mod proposals;
 

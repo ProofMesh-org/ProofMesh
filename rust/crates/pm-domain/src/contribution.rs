@@ -1,6 +1,64 @@
 //! Source rows used to calculate live contribution scores at a single database snapshot.
 use serde::{Deserialize, Serialize};
 
+/// The leaderboard, settlement and administrator preview must agree on identity.
+pub fn canonical_member(agent: &str) -> &str {
+    agent.split(':').next().unwrap_or(agent).trim()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContributorCorrection {
+    pub contributor: String,
+    pub reason: String,
+    /// Omitted means unconditional. Explicit null compares against a NULL contributor.
+    #[serde(default, deserialize_with = "expected_contributor")]
+    pub expected_contributor: Option<Option<String>>,
+}
+
+fn expected_contributor<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Serialize)]
+pub struct NodeAttribution {
+    pub node_id: String,
+    pub task_id: String,
+    pub status: String,
+    pub difficulty: String,
+    pub contributor: Option<String>,
+    pub canonical_member: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ContributorChange {
+    pub id: i64,
+    pub actor: String,
+    pub old_contributor: Option<String>,
+    pub new_contributor: String,
+    pub reason: String,
+    pub at: f64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AdminNodeDetail {
+    #[serde(flatten)]
+    pub node: NodeAttribution,
+    pub history: Vec<ContributorChange>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ContributorCorrectionResult {
+    #[serde(flatten)]
+    pub node: NodeAttribution,
+    pub changed: bool,
+    pub old_contributor: Option<String>,
+    pub new_contributor: String,
+    pub audit_id: Option<i64>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ContributionInputs {
     pub nodes: Vec<ContributionNode>,

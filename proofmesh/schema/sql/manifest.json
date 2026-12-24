@@ -19,6 +19,7 @@
     "base/tasks/02-task_notes.sql",
     "base/tasks/03-nodes.sql",
     "base/tasks/04-node_edges.sql",
+    "base/tasks/05-node_contributor_changes.sql",
     "base/exploration/01-exploration_settings.sql",
     "base/exploration/02-explorations.sql",
     "base/exploration/03-exploration_grants.sql",
@@ -238,6 +239,12 @@
       "name": "project-dispatch-guards",
       "sql": "migrations/0031-project-dispatch-guards.sql",
       "checksum": "673bd730256666f271c98cf0fc0d2dae2c2a1b3ef751038a222a08113c1fd683"
+    },
+    {
+      "version": 32,
+      "name": "node-contributor-changes",
+      "sql": "migrations/0032-node-contributor-changes.sql",
+      "checksum": "cb54589b6ab7d42317a989b443111911340a0df6d0166c472cdddc773c968a6a"
     }
   ]
 }

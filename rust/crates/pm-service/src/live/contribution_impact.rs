@@ -1,13 +1,9 @@
-use pm_domain::{ContributionNode, DomainError};
+use pm_domain::{canonical_member, ContributionNode, DomainError};
 use regex_automata::meta::Regex;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::LazyLock,
 };
-
-pub(super) fn canonical_member(agent: &str) -> &str {
-    agent.split(':').next().unwrap_or(agent).trim()
-}
 
 // Match the Python guard's visible_source, including fallback to the original
 // statement when a block comment is unbalanced. Whitespace separates tokens.
