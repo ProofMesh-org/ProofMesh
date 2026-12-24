@@ -1,6 +1,6 @@
 # Internal Lean closures (proposed, opt-in)
 
-Integration baseline: Host dev 014f37d0, Verifier dev 0c2fbe6. The Host
+Integration baseline: Host dev 82d6f05e, Verifier dev cd44c57. The Host
 cross-repository fixture still pins 267630a. Test the closure branches
 together without changing the release pin.
 [Routing #16](https://github.com/ProofMesh-org/ProofMesh/issues/16) separates actual imports
