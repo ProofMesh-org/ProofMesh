@@ -5,7 +5,10 @@
 //! `inline_candidates` before committing anything.
 
 use super::super::{
-    assembly::{assemble_leaf_obligation, glue_child_proposition_type, AssembledLeanLeaf},
+    assembly::{
+        assemble_leaf_obligation, glue_child_proposition_type, normalize_lean_binder_base,
+        AssembledLeanLeaf,
+    },
     client::{TrustedJobStatus, VerifierLeanPayload, VerifierRequestEnvelope},
     ExternalVerifierBridge,
 };
@@ -148,11 +151,18 @@ pub(super) fn inline_candidates(
     let mut have_bindings = String::new();
     for child in req.children.iter().filter(|c| ids.contains(&c.node_id)) {
         let ty = glue_child_proposition_type(&child.statement)?;
-        let helper = format!("autoClosed_{}", child.node_id);
+        let binder = normalize_lean_binder_base(&child.node_id);
+        // Keep existing requests byte-stable. The apostrophe separates
+        // encoded IDs from all legacy autoClosed_ names.
+        let helper = if binder == child.node_id {
+            format!("autoClosed_{binder}")
+        } else {
+            format!("autoClosed'{}", hex::encode(child.node_id.as_bytes()))
+        };
         // A separate declaration before the author's helpers keeps the tactic
         // out of the scope of any remaining hypotheses, even on a draft misfire.
         generated.push_str(&format!("theorem {helper} : {ty} := {CANDIDATE}\n"));
-        have_bindings.push_str(&format!("  have {} : {ty} := @{helper}\n", child.node_id));
+        have_bindings.push_str(&format!("  have {binder} : {ty} := @{helper}\n"));
     }
     req.glue_helpers = format!("{}\n{}", generated, req.glue_helpers);
     let existing = req.glue_proof.trim();
@@ -231,5 +241,21 @@ mod tests {
             .contains("have easy : (True) := @autoClosed_easy"));
         assert!(req.glue_proof.contains("exact (\n    by exact easy"));
         assert_eq!(req.keep_child_id, None);
+    }
+
+    #[test]
+    fn inline_uses_assembly_binder_for_punctuated_ids_and_disjoint_helper_names() {
+        let mut req = CommitDecompositionRequest {
+            operation: "submit_refinement".into(),
+            glue_proof: "by exact c_a_b".into(),
+            children: vec![child("c-a:b", &[])],
+            ..Default::default()
+        };
+        inline_candidates(&mut req, &["c-a:b".into()]).unwrap();
+        assert!(req.glue_proof.contains("have c_a_b : (True)"));
+        assert!(req
+            .glue_helpers
+            .contains("theorem autoClosed'632d613a62 : (True)"));
+        assert!(!req.glue_helpers.contains("autoClosed_c_a_b"));
     }
 }

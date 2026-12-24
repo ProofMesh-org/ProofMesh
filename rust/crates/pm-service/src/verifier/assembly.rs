@@ -118,7 +118,7 @@ fn is_lean_reserved_binder(name: &str) -> bool {
     )
 }
 
-fn normalize_lean_binder_base(raw: &str) -> String {
+pub(super) fn normalize_lean_binder_base(raw: &str) -> String {
     let mut candidate = String::with_capacity(raw.len() + 4);
     for ch in raw.chars() {
         if ch.is_ascii_alphanumeric() || ch == '_' {
@@ -595,17 +595,6 @@ pub fn assemble_leaf_obligation(
     })
 }
 
-fn is_valid_glue_child_binder(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 128
-        && name
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        && !is_lean_reserved_binder(name)
-}
-
 /// Assembles a standalone Lean 4 decomposition glue verification file for an
 /// MCP `submit_skeleton` / `submit_refinement` (`decompose_node`) request.
 ///
@@ -698,11 +687,8 @@ pub fn assemble_glue_obligation(
 
     let mut seen_children = BTreeSet::new();
     for child in children {
-        if !is_valid_glue_child_binder(&child.node_id) {
-            return Err(DomainError::BadRequest(format!(
-                "child node_id {:?} must be a non-reserved Lean identifier (ASCII letters, digits, underscore)",
-                child.node_id
-            )));
+        if pm_domain::validate_entity_id("child node_id", &child.node_id)? != child.node_id {
+            return Err(DomainError::BadRequest("invalid child node_id".into()));
         }
         if child.node_id == ctx.leaf.node_id
             || seen_existing.contains(&child.node_id)

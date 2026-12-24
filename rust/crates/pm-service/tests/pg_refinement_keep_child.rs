@@ -1178,11 +1178,25 @@ async fn auto_close_through_mcp_and_lean() {
             "fallback",
             json!({
                 "mode":"refinement", "glue_proof":"by decide",
-                "helpers":"theorem autoClosed_a1 : True := by trivial",
-                "child_specs":[{"node_id":"a1","statement":"True ∧ True"},{"node_id":"a2","statement":"1 + 1 = 2"}]
+                "helpers":"theorem autoClosed'612d31 : True := by trivial",
+                "child_specs":[{"node_id":"a-1","statement":"True ∧ True"},{"node_id":"a:2","statement":"1 + 1 = 2"}]
             }),
             "DECOMPOSED",
             2,
+        ),
+        (
+            "punctuated",
+            json!({
+                "mode":"refinement", "keep_child_id":"child-1",
+                "glue_proof":"by have _ := child_slot; have _ := child_10; rw [child_1]; decide",
+                "child_specs":[
+                    {"node_id":"child-1","statement":"4 = 3 + 1"},
+                    {"node_id":"child:slot","statement":"True ∧ True"},
+                    {"node_id":"child-10","statement":"∀ a b : Nat, a * b = b * a","difficulty":"chore"}
+                ]
+            }),
+            "DECOMPOSED",
+            1,
         ),
     ] {
         insert_task(&pool, node).await;
@@ -1220,8 +1234,15 @@ async fn auto_close_through_mcp_and_lean() {
             .unwrap();
         assert_eq!(count, remaining as i64 + 1);
         if remaining == 1 {
+            let survivor = if node == "punctuated" {
+                "child-10"
+            } else {
+                "hard"
+            };
             let difficulty: String =
-                sqlx::query_scalar("SELECT difficulty FROM nodes WHERE node_id='hard'")
+                sqlx::query_scalar("SELECT difficulty FROM nodes WHERE task_id=$1 AND node_id=$2")
+                    .bind(node)
+                    .bind(survivor)
                     .fetch_one(pool.pool())
                     .await
                     .unwrap();
