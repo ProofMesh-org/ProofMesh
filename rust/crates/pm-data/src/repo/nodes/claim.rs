@@ -20,6 +20,10 @@ use serde_json::json;
 use sqlx::Row;
 use std::time::Instant;
 
+// Bound the lock query without truncating the ranked queue. Busy or stale
+// batches fall through in order under the same member quota lock.
+const CLAIM_CANDIDATE_BATCH_SIZE: usize = 128;
+
 pub(super) fn initial_claim_expiries(
     now: f64,
     capped_lease_expiry: f64,
@@ -136,7 +140,7 @@ pub(super) async fn claim_node(
         }
         let receipts = super::super::list::<SkeletonHoleReceipt>(
             &mut tx,
-            sqlx::query(super::super::cluster::SKELETON_HOLES).bind(&task_id),
+            sqlx::query(super::super::cluster::SKELETON_HOLES).bind([task_id.as_str()].as_slice()),
         )
         .await?;
         if !receipts.iter().any(eligible) {
@@ -312,36 +316,23 @@ pub(super) async fn claim_next_node(
         false,
     );
 
-    let candidate_ids: Vec<&str> = req
-        .candidates
-        .iter()
-        .map(|candidate| candidate.node_id.as_str())
-        .collect();
-    let candidate_versions: Vec<i32> = req
-        .candidates
-        .iter()
-        .map(|candidate| candidate.version)
-        .collect();
     let skeleton_only = req.allowed_tiers.as_slice() == ["C"];
-    let row = sqlx::query(CLAIM_NEXT_NODE_SKIP_LOCKED)
-        .bind(&candidate_ids)
-        .bind(&candidate_versions)
-        .bind(PAUSED_TAG)
-        .bind(task_ids)
-        .bind(&req.exclude_task_ids)
-        .bind(&req.required_tags)
-        .bind(req.allowed_tiers.as_slice())
-        .bind(skeleton_only)
-        .bind(&req.agent_id)
-        .bind(&req.model_id)
-        .bind(&req.model_family)
-        .bind(&req.harness)
-        .bind(&req.harness_version)
-        .bind(lease_expiry)
-        .bind(init_deadline)
-        .bind(req.now)
-        .fetch_optional(&mut *tx)
+    let mut row = None;
+    for batch in req.candidates.chunks(CLAIM_CANDIDATE_BATCH_SIZE) {
+        row = claim_next_node_batch(
+            &mut tx,
+            batch,
+            req,
+            task_ids,
+            skeleton_only,
+            lease_expiry,
+            init_deadline,
+        )
         .await?;
+        if row.is_some() {
+            break;
+        }
+    }
     let Some(row) = row else {
         tx.commit().await?;
         return Ok(None);

@@ -204,8 +204,6 @@ pub struct DispatchTaskRow {
     pub owner_planner: Option<String>,
     pub priority: i32,
     pub tags: Vec<String>,
-    pub overlay_pins: String,
-    pub trusted_module_versions: String,
     pub gateway_created: bool,
 }
 
@@ -242,6 +240,15 @@ pub struct SkeletonHoleReceipt {
     pub model_id: String,
     pub member_key: String,
     pub holes: serde_json::Value,
+}
+
+/// Batched narrow rows used to build dispatch candidates without per-task transactions.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DispatchReadBatch {
+    pub nodes: std::collections::BTreeMap<String, Vec<DispatchNodeRow>>,
+    pub failures: std::collections::BTreeMap<String, Vec<TaskFailureClassRecord>>,
+    pub cache_families: std::collections::BTreeMap<String, Vec<(String, String)>>,
+    pub holes: std::collections::BTreeMap<String, Vec<SkeletonHoleReceipt>>,
 }
 
 /// Current-version failure evidence for one class on one open node.

@@ -362,24 +362,15 @@ impl ClusterRepository for StubRepo {
         self.bump();
         Ok(Vec::new())
     }
-    async fn dispatch_nodes(
+    async fn dispatch_read_batch(
         &self,
-        _task_id: &str,
+        _task_ids: &[String],
         _now: f64,
-    ) -> Result<Vec<DispatchNodeRow>, DataError> {
+        _include_failures: bool,
+        _include_holes: bool,
+    ) -> Result<pm_domain::DispatchReadBatch, DataError> {
         self.bump();
-        Ok(Vec::new())
-    }
-    async fn negative_cache_families(
-        &self,
-        _task_id: &str,
-    ) -> Result<Vec<(String, String)>, DataError> {
-        self.bump();
-        Ok(Vec::new())
-    }
-    async fn skeleton_holes(&self, _task_id: &str) -> Result<Vec<SkeletonHoleReceipt>, DataError> {
-        self.bump();
-        Ok(Vec::new())
+        Ok(Default::default())
     }
     async fn broadcasts_overview(&self, _now: f64) -> Result<BroadcastOverviewRaw, DataError> {
         self.bump();

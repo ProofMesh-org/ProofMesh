@@ -291,22 +291,15 @@ struct QueueNodeSolvability {
 
 fn node_solvability(
     task: &pm_domain::TaskSummaryRecord,
-    node: &DispatchNodeRow,
-    nodes_by_id: &HashMap<&str, &DispatchNodeRow>,
+    ranked: &RankParts,
     open_leaf: bool,
-    deps_ready: bool,
+    merged: &BTreeSet<&str>,
+    coverage: crate::workbench::ImportReadiness,
     evidence: &dyn ImportEvidence,
     node_failures: &[pm_domain::TaskFailureClassRecord],
 ) -> QueueNodeSolvability {
-    let mut merged: BTreeSet<&str> = node.imports.iter().map(String::as_str).collect();
-    for dep in &node.depends_on {
-        if let Some(dep_node) = nodes_by_id.get(dep.as_str()) {
-            merged.extend(dep_node.imports.iter().map(String::as_str));
-        }
-    }
-    let coverage = evidence.check(task, &merged);
-    let ready =
-        open_leaf && coverage.environment_ready && coverage.signature_index_ready && deps_ready;
+    let ready = ranked.solvability_ready;
+    let deps_ready = ranked.deps_ready;
     let mut tags = vec![
         if ready { "solvable" } else { "not_solvable" }.to_string(),
         if coverage.environment_ready {
@@ -338,7 +331,7 @@ fn node_solvability(
     let mut blockers = Vec::new();
     if !coverage.environment_ready {
         blockers.push(if evidence.has_inventory(task) {
-            evidence.environment_blocker(task, &merged)
+            evidence.environment_blocker(task, merged)
         } else {
             "Verifier module inventory unavailable".into()
         });
@@ -354,7 +347,7 @@ fn node_solvability(
     if !deps_ready {
         blockers.push("dependencies are not ready".to_string());
     }
-    if node.status == "OPEN" && !open_leaf {
+    if !open_leaf {
         blockers.push("node is not dispatchable".to_string());
     }
     QueueNodeSolvability {
@@ -394,7 +387,38 @@ pub fn build_dispatch_queue(
     let queue: Vec<_> = ranked
         .into_iter()
         .take(query.limit as usize)
-        .map(|(_, _, entry)| entry)
+        .map(|(parts, node, entry)| {
+            let PreviewEntry {
+                task,
+                leased,
+                deps_assemblable,
+                solvability,
+            } = *entry.expect("preview requested");
+            json!({
+                "task_id": task.task_id, "module_name": task.module_name,
+                "owner_planner": task.owner_planner, "priority": task.priority, "tags": task.tags,
+                "node_id": node.node_id, "difficulty": node.difficulty,
+                "min_tier": node.min_tier, "preferred_tier": node.preferred_tier,
+                "tier_distance": parts.tier_distance, "caller_tier": caller_tier,
+                "deps_ready": parts.deps_ready,
+                "deps_assemblable": deps_assemblable,
+                "diversity_rank": parts.diversity_rank, "fair_share_load": parts.fair_share_load,
+                "unblock_count": parts.unblock_count, "has_checkpoint": node.has_checkpoint,
+                "preferred_match": parts.preferred_match, "active_leased_in_task": leased,
+                "solvability": {
+                    "ready": solvability.ready,
+                    "environment_ready": solvability.environment_ready,
+                    "dependencies_ready": solvability.dependencies_ready,
+                    "signature_index_ready": solvability.signature_index_ready,
+                    "signature_index_revision": solvability.signature_index_revision,
+                    "failure_history": solvability.failure_history,
+                    "blockers": solvability.blockers,
+                    "tags": solvability.tags,
+                },
+                "solvability_ready": solvability.ready,
+                "solvability_tags": solvability.tags,
+            })
+        })
         .collect();
     json!({
         "backend": backend,
@@ -416,6 +440,21 @@ struct DispatchPreview {
     paused_count: i64,
     tier_blocks: [i64; 3],
 }
+
+// Delay JSON expansion until after ranking and the preview limit. Automatic
+// claims need neither the UI diagnostics nor the serialized response.
+struct PreviewEntry<'a> {
+    task: &'a DispatchTaskRow,
+    leased: i64,
+    deps_assemblable: bool,
+    solvability: QueueNodeSolvability,
+}
+
+type RankedNode<'a> = (
+    RankParts,
+    &'a DispatchNodeRow,
+    Option<Box<PreviewEntry<'a>>>,
+);
 
 /// A locked or stale first choice must not hide eligible nodes beyond the preview page.
 pub(crate) fn claim_candidates(
@@ -441,7 +480,7 @@ fn rank_dispatch<'a>(
     evidence: &dyn ImportEvidence,
     tiers: &TierConfig,
     mut preview: Option<&mut DispatchPreview>,
-) -> Vec<(RankParts, &'a DispatchNodeRow, Value)> {
+) -> Vec<RankedNode<'a>> {
     let mut ranked = Vec::new();
     let skeleton_caller = matches!(caller_tier, "C" | "U");
 
@@ -581,38 +620,27 @@ fn rank_dispatch<'a>(
                 .depends_on
                 .iter()
                 .all(|dep| ready_deps.contains(dep.as_str()));
-            let node_failures: Vec<pm_domain::TaskFailureClassRecord> = bundle
-                .failures
-                .iter()
-                .filter(|failure| failure.node_id == node.node_id)
-                .cloned()
-                .collect();
-            let solvability = node_solvability(
-                &task_record,
-                node,
-                &nodes_by_id,
-                open_leaf,
-                deps_ready,
-                evidence,
-                &node_failures,
-            );
-            if query.ready_only && !solvability.ready {
+            let mut merged: BTreeSet<&str> = node.imports.iter().map(String::as_str).collect();
+            for dep in &node.depends_on {
+                if let Some(dep_node) = nodes_by_id.get(dep.as_str()) {
+                    merged.extend(dep_node.imports.iter().map(String::as_str));
+                }
+            }
+            let coverage = evidence.check(&task_record, &merged);
+            let ready = open_leaf
+                && deps_ready
+                && coverage.environment_ready
+                && coverage.signature_index_ready;
+            if query.ready_only && !ready {
                 continue;
             }
-            if !solvability.environment_ready && evidence.has_inventory(&task_record) {
-                let Some(view) = preview.as_deref_mut() else {
-                    continue;
-                };
-                let mut merged: BTreeSet<&str> = node.imports.iter().map(String::as_str).collect();
-                for dep in &node.depends_on {
-                    if let Some(dep_node) = nodes_by_id.get(dep.as_str()) {
-                        merged.extend(dep_node.imports.iter().map(String::as_str));
-                    }
+            if !coverage.environment_ready && evidence.has_inventory(&task_record) {
+                if let Some(view) = preview.as_deref_mut() {
+                    view.unavailable.insert(
+                        node.node_id.clone(),
+                        evidence.environment_blocker(&task_record, &merged),
+                    );
                 }
-                view.unavailable.insert(
-                    node.node_id.clone(),
-                    evidence.environment_blocker(&task_record, &merged),
-                );
                 continue;
             }
             let fit = tier_distance(
@@ -639,7 +667,7 @@ fn rank_dispatch<'a>(
             let parts = RankParts {
                 gateway_created: task.gateway_created,
                 preferred_match: query.preferred_task_id.as_deref() == Some(task.task_id.as_str()),
-                solvability_ready: solvability.ready,
+                solvability_ready: ready,
                 deps_ready,
                 tier_distance: fit,
                 priority: task.priority,
@@ -650,37 +678,38 @@ fn rank_dispatch<'a>(
                 seq: node.seq,
             };
             let Some(assembled) = &assembled else {
-                ranked.push((parts, node, Value::Null));
+                ranked.push((parts, node, None));
                 continue;
             };
-            let entry = json!({
-                "task_id": task.task_id, "module_name": task.module_name,
-                "owner_planner": task.owner_planner, "priority": task.priority, "tags": task.tags,
-                "node_id": node.node_id, "difficulty": node.difficulty,
-                "min_tier": node.min_tier, "preferred_tier": node.preferred_tier,
-                "tier_distance": fit, "caller_tier": caller_tier,
-                "deps_ready": deps_ready,
-                "deps_assemblable": node
-                    .depends_on
-                    .iter()
-                    .all(|dep| assembled.contains(dep.as_str())),
-                "diversity_rank": diversity, "fair_share_load": load,
-                "unblock_count": parts.unblock_count, "has_checkpoint": node.has_checkpoint,
-                "preferred_match": parts.preferred_match, "active_leased_in_task": leased,
-                "solvability": {
-                    "ready": solvability.ready,
-                    "environment_ready": solvability.environment_ready,
-                    "dependencies_ready": solvability.dependencies_ready,
-                    "signature_index_ready": solvability.signature_index_ready,
-                    "signature_index_revision": solvability.signature_index_revision,
-                    "failure_history": solvability.failure_history,
-                    "blockers": solvability.blockers,
-                    "tags": solvability.tags,
-                },
-                "solvability_ready": solvability.ready,
-                "solvability_tags": solvability.tags,
-            });
-            ranked.push((parts, node, entry));
+            let node_failures: Vec<_> = bundle
+                .failures
+                .iter()
+                .filter(|failure| failure.node_id == node.node_id)
+                .cloned()
+                .collect();
+            let solvability = node_solvability(
+                &task_record,
+                &parts,
+                open_leaf,
+                &merged,
+                coverage,
+                evidence,
+                &node_failures,
+            );
+            let deps_assemblable = node
+                .depends_on
+                .iter()
+                .all(|dep| assembled.contains(dep.as_str()));
+            ranked.push((
+                parts,
+                node,
+                Some(Box::new(PreviewEntry {
+                    task,
+                    leased,
+                    deps_assemblable,
+                    solvability,
+                })),
+            ));
         }
     }
 

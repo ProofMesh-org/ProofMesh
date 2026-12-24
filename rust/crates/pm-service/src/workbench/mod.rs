@@ -571,7 +571,9 @@ impl<R: TaskRepository + ClusterRepository> WorkbenchService<R> {
         backend: &str,
     ) -> Result<Value, DomainError> {
         auth.authorize(ReadRoute::DispatchQueue)?;
-        let (tier, bundles) = self.dispatch_inputs(auth, now, query, backend).await?;
+        let (tier, bundles) = self
+            .dispatch_inputs(auth, now, query, backend, true)
+            .await?;
         Ok(crate::dispatch::build_dispatch_queue(
             &bundles,
             &tier,
@@ -591,7 +593,9 @@ impl<R: TaskRepository + ClusterRepository> WorkbenchService<R> {
     ) -> Result<Vec<pm_domain::ClaimCandidate>, DomainError> {
         // MCP authorizes the claim itself. Prover instance sessions cannot read the
         // dashboard, so keep this path internal and never return its preview.
-        let (tier, bundles) = self.dispatch_inputs(auth, now, query, backend).await?;
+        let (tier, bundles) = self
+            .dispatch_inputs(auth, now, query, backend, false)
+            .await?;
         Ok(crate::dispatch::claim_candidates(
             &bundles,
             &tier,
@@ -607,6 +611,7 @@ impl<R: TaskRepository + ClusterRepository> WorkbenchService<R> {
         now: f64,
         query: &crate::dispatch::DispatchQuery,
         backend: &str,
+        include_failures: bool,
     ) -> Result<(String, Vec<crate::dispatch::DispatchTaskBundle>), DomainError> {
         let schedule = self
             .repo
@@ -622,7 +627,7 @@ impl<R: TaskRepository + ClusterRepository> WorkbenchService<R> {
             .dispatch_tasks(backend)
             .await
             .map_err(DataError::into_domain)?;
-        let mut bundles = Vec::new();
+        let mut selected_tasks = Vec::new();
         for task in tasks {
             if query
                 .task_ids
@@ -649,35 +654,28 @@ impl<R: TaskRepository + ClusterRepository> WorkbenchService<R> {
             {
                 continue;
             }
-            let nodes = self
-                .repo
-                .dispatch_nodes(&task.task_id, now)
-                .await
-                .map_err(DataError::into_domain)?;
-            let failures = self
-                .repo
-                .task_failure_history(&task.task_id, now)
-                .await
-                .map_err(DataError::into_domain)?;
-            let cache_families = self
-                .repo
-                .negative_cache_families(&task.task_id)
-                .await
-                .map_err(DataError::into_domain)?;
-            let holes = if skeleton_caller {
-                self.repo
-                    .skeleton_holes(&task.task_id)
-                    .await
-                    .map_err(DataError::into_domain)?
-            } else {
-                Vec::new()
-            };
+            selected_tasks.push(task);
+        }
+        let task_ids: Vec<String> = selected_tasks
+            .iter()
+            .map(|task| task.task_id.clone())
+            .collect();
+        let mut batch = self
+            .repo
+            .dispatch_read_batch(&task_ids, now, include_failures, skeleton_caller)
+            .await
+            .map_err(DataError::into_domain)?;
+        let mut bundles = Vec::with_capacity(selected_tasks.len());
+        for task in selected_tasks {
             bundles.push(crate::dispatch::DispatchTaskBundle {
+                nodes: batch.nodes.remove(&task.task_id).unwrap_or_default(),
+                failures: batch.failures.remove(&task.task_id).unwrap_or_default(),
+                cache_families: batch
+                    .cache_families
+                    .remove(&task.task_id)
+                    .unwrap_or_default(),
+                holes: batch.holes.remove(&task.task_id).unwrap_or_default(),
                 task,
-                nodes,
-                failures,
-                cache_families,
-                holes,
             });
         }
         Ok((caller_tier, bundles))

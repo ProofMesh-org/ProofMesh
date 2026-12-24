@@ -1,5 +1,43 @@
 //! SQL statements for `pm-data::repo::nodes::claim`.
 
+use super::PAUSED_TAG;
+use pm_domain::{ClaimCandidate, ClaimNextNodeRequest};
+use sqlx::{postgres::PgRow, PgConnection};
+
+pub(super) async fn claim_next_node_batch(
+    db: &mut PgConnection,
+    candidates: &[ClaimCandidate],
+    req: &ClaimNextNodeRequest,
+    task_ids: Option<&[String]>,
+    skeleton_only: bool,
+    lease_expiry: f64,
+    init_deadline: Option<f64>,
+) -> Result<Option<PgRow>, sqlx::Error> {
+    let (ids, versions): (Vec<_>, Vec<_>) = candidates
+        .iter()
+        .map(|c| (c.node_id.as_str(), c.version))
+        .unzip();
+    sqlx::query(CLAIM_NEXT_NODE_SKIP_LOCKED)
+        .bind(&ids)
+        .bind(&versions)
+        .bind(PAUSED_TAG)
+        .bind(task_ids)
+        .bind(&req.exclude_task_ids)
+        .bind(&req.required_tags)
+        .bind(req.allowed_tiers.as_slice())
+        .bind(skeleton_only)
+        .bind(&req.agent_id)
+        .bind(&req.model_id)
+        .bind(&req.model_family)
+        .bind(&req.harness)
+        .bind(&req.harness_version)
+        .bind(lease_expiry)
+        .bind(init_deadline)
+        .bind(req.now)
+        .fetch_optional(db)
+        .await
+}
+
 pub(super) const LOCK_NODE_WITH_TASK: &str = "
 SELECT n.node_id, n.task_id, n.status, n.dispatch_paused, n.version, n.lease_epoch,
        n.lease_expires_at, n.depends_on, n.min_tier, n.difficulty,
