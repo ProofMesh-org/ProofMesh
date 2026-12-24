@@ -119,11 +119,17 @@ impl PgRepositories {
             .bind(&task.task_id)
             .fetch_optional(&mut *tx)
             .await?;
-        let Some(row) = current else { return Ok(false) };
+        // Complete rollback before reporting a stale snapshot. A caller may
+        // immediately retry on a different connection using NOWAIT.
+        let Some(row) = current else {
+            tx.rollback().await?;
+            return Ok(false);
+        };
         let doc: serde_json::Value = row.try_get("doc")?;
         let fresh: MergeTask =
             serde_json::from_value(doc).map_err(|e| DataError::Decode(e.to_string()))?;
         if fresh != *task {
+            tx.rollback().await?;
             return Ok(false);
         }
         let (status, source, error) = match result {
