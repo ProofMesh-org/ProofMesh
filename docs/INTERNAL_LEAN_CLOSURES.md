@@ -33,8 +33,13 @@ success or rejection writes. Contention aborts the transaction for later
 reconciliation. A version, evidence, body, graph or environment change
 invalidates the old request. A missing or corrupt object fails closed.
 The worker queue applies its existing retries. After three unsuccessful
-closure requests the Host stops reissuing for that snapshot until a new
-generation or restart. Unavailable evidence leaves the task ACTIVE.
+closure requests the Host stops reissuing for that generation. Restarting
+the Host resets its in-memory counter but reuses the same request IDs.
+If the Verifier retains all three failed receipts, polling replays those
+failures and no new job is queued. After fixing the cause, a new frozen
+generation (for example a new verification run or a changed baseline)
+produces fresh IDs. Never discard retained receipts to force a retry.
+Unavailable evidence leaves the task ACTIVE.
 Do not enable against an unsupported fleet.
 
 ## Isolated test
@@ -49,8 +54,8 @@ python3 tests/closure_e2e.py "$VERIFIER_BIN_DIR" "$LEAN_BIN_DIR"
 ```
 
 The fixture seeds synthetic successful L1/GLUE rows. The script runs the
-database regressions first, then enables the `closure-e2e` Cargo feature
-for the live test alone. A single leaf and a diamond with a shared child
+database regressions first, then sets `PM_TEST_CLOSURE_E2E=1` to compile
+the live test alone. Ordinary `--all-features` runs need no live fixture. A single leaf and a diamond with a shared child
 each require real Host reconciliation, two HTTP queues, trusted receipts
 and exactly one FULL publication. The script checks for five private
 artifacts so an empty test selection fails. To export a parameterized

@@ -472,7 +472,7 @@ async fn preflight_pending_after_transient_faults_does_not_sleep_exponential_bac
 
 // Run alone against the disposable two-lane fixture in tests/closure_e2e.py.
 #[tokio::test]
-#[cfg(feature = "closure-e2e")]
+#[cfg(closure_e2e)]
 async fn live_closure_precedes_independent_full() {
     let (admin, pool, schema) = merge_fixture().await.unwrap();
     let repo = PgRepositories::new(pool.clone());
@@ -528,7 +528,7 @@ async fn live_closure_precedes_independent_full() {
         .unwrap();
 }
 
-#[cfg(feature = "closure-e2e")]
+#[cfg(closure_e2e)]
 async fn wait_for_preflight(
     bridge: &ExternalVerifierBridge<PgRepositories>,
     repo: &PgRepositories,

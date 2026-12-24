@@ -167,8 +167,8 @@ impl ExternalVerifierBridge<PgRepositories> {
                 retry.attempt
             };
             // The server already retries infrastructure failures. Bound
-            // further requests for a persistently broken snapshot. A new
-            // generation or operator restart clears this in-memory circuit.
+            // further requests for a persistently broken snapshot. Restart
+            // replays retained receipts. Only a new generation changes IDs.
             if attempt > 3 {
                 return Ok(());
             }

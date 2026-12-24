@@ -60,7 +60,7 @@ def run(bins, lean):
         test = ["cargo", "test", "--locked", "--offline", "--manifest-path", "rust/Cargo.toml",
                 "-p", "pm-service", "--test", "pg_merge"]
         sp.run(test, env=host, check=True, timeout=240)
-        host.update(PM_ENABLE_CLOSURE_V1="1", PM_CLOSURE_TOOLCHAIN=pin,
+        host.update(PM_TEST_CLOSURE_E2E="1", PM_ENABLE_CLOSURE_V1="1", PM_CLOSURE_TOOLCHAIN=pin,
                     PM_CLOSURE_LAKE_MANIFEST_SHA256=manifest, PM_CLOSURE_PROJECT_REVISION="a" * 40,
                     PM_CLOSURE_WORKER_ID="closure-test", PM_CLOSURE_ENVIRONMENT="lean436")
         for lane, cap, prefix in [("l1", "lean4:l1", "PM_TEST_L1_"),
@@ -92,8 +92,7 @@ def run(bins, lean):
                 PM_VERIFY_LAKE_MANIFEST_SHA256=manifest, PM_CLOSURE_CACHE=str(cache),
                 PM_VERIFY_HEARTBEAT_FILE=str(state / "hb")))
             stack.callback(stop, proc)
-        sp.run(test + ["--features", "pm-service/closure-e2e",
-                       "live_closure_precedes_independent_full", "--", "--exact", "--nocapture"],
+        sp.run(test + ["live_closure_precedes_independent_full", "--", "--exact", "--nocapture"],
                env=host, check=True, timeout=160)
         artifacts = list(cache.rglob("*.olean"))
         if len(artifacts) != 5:
