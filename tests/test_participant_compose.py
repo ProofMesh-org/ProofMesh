@@ -269,6 +269,12 @@ if args[:3] == ["buildx", "imagetools", "inspect"]:
         if mode == "missing":
             sys.stderr.write("ERROR: manifest unknown: manifest unknown\n")
             sys.exit(1)
+        if mode == "missing_not_found":
+            sys.stderr.write(f"ERROR: {target}: not found\n")
+            sys.exit(1)
+        if mode == "host_not_found":
+            sys.stderr.write("lookup ghcr.io: host not found\n")
+            sys.exit(1)
         if mode == "error":
             sys.stderr.write("ERROR: 500 Internal Server Error\n")
             sys.exit(1)
@@ -405,6 +411,8 @@ def test_participant_promote_stable_contract_and_guards(tmp_path):
     for mode, expected_prev, should_pass in [
         ("present", previous_digest, True),
         ("missing", "none", True),
+        ("missing_not_found", "none", True),
+        ("host_not_found", None, False),
         ("error", None, False),
         ("bad_format", None, False),
     ]:
@@ -511,10 +519,23 @@ def test_participant_rollback_workflow(tmp_path):
     assert run_step(verify_s, TARGET_TAG=target_tag, EXPECTED_DIGEST=expected_digest, GITHUB_REF="refs/heads/dev").returncode != 0
     assert run_step(verify_s, TARGET_TAG=target_tag, EXPECTED_DIGEST=expected_digest, DOCKER_RAW_ARCHS='["arm64"]').returncode != 0
 
-    gh_sum.write_text("", encoding="utf-8")
-    assert run_step(record_s, TARGET_TAG=target_tag, EXPECTED_DIGEST=expected_digest).returncode == 0
-    assert f"`{current_digest}`" in gh_sum.read_text(encoding="utf-8")
-    assert run_step(record_s, TARGET_TAG=target_tag, EXPECTED_DIGEST=expected_digest, DOCKER_ALIAS_MODE="error").returncode != 0
+    for mode, expected_prev, should_pass in [
+        ("present", current_digest, True),
+        ("missing", "none", True),
+        ("missing_not_found", "none", True),
+        ("host_not_found", None, False),
+        ("error", None, False),
+    ]:
+        gh_sum.write_text("", encoding="utf-8")
+        res = run_step(
+            record_s,
+            TARGET_TAG=target_tag,
+            EXPECTED_DIGEST=expected_digest,
+            DOCKER_ALIAS_MODE=mode,
+        )
+        assert (res.returncode == 0) == should_pass, (mode, res.stdout, res.stderr)
+        if should_pass:
+            assert f"`{expected_prev}`" in gh_sum.read_text(encoding="utf-8")
 
     calls_log.write_text("", encoding="utf-8")
     assert run_step(roll_s, EXPECTED_DIGEST=expected_digest, DOCKER_ALIAS_DIGEST=expected_digest).returncode == 0

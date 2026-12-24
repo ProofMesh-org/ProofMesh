@@ -71,6 +71,7 @@ Production 只在该文件变更进入 main 时自动发布新镜像。其他版
 - **无法依赖 Watchtower 自动恢复启动失败的坏镜像**：Watchtower 默认每小时轮询，且有意不启用 `--include-stopped` / `--revive-stopped`（避免擅自拉起用户手动停止的 Verifier）。若新提升镜像出现启动即崩溃或反复退出，必须走显式回滚与手动恢复。
 - **平台侧回滚**：维护者在 `main` 分支手动触发 [Participant v3 Stable Alias Rollback](../.github/workflows/participant-v3-rollback.yml)，输入 `promote-stable` 审计构件/摘要中记录的上一个已知良好 `target_tag` 与 `expected_digest`。工作流共享 `participant-v3-stable-alias` 并发组，匿名校验目标标签与双架构 digest，记录回滚前 digest 到摘要，按 digest 将 `participant-v3` 指回目标版本并匿名回读校验。
 - **节点侧立即恢复**：受影响参与者可重跑安装脚本并传入 `--no-auto-upgrade`（停止并移除 Watchtower、删除 `participant.auto-upgrade.yml`，通过 `--remove-orphans` 切回 `participant.yml` 中固定的已知良好不可变标签），或直接针对已知良好不可变标签执行 `docker compose ... up -d --force-recreate`。
+- **凭据轮换与恢复**：由于 `worker_id` 由 PAT 派生（`draft-<hash>`），若轮换为**不同**的 PAT，必须重新运行安装器（如 `install.sh verifier` 或 `proofmesh login --install verifier`），以便 `PM_VERIFY_WORKER_ID` 及 Mode B 命名卷与 `draft_verifier.token` 一并更新；切勿仅替换 `draft_verifier.token` 后直接执行 `docker compose up -d --force-recreate`（该命令仅适用于使用同一令牌的容器重建，否则旧 `PM_VERIFY_WORKER_ID` 会触发 `lease binding mismatch` 并反复重启）。
 
 ## 既有镜像流水线
 

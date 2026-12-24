@@ -58,7 +58,7 @@ jobs:
               echo "::error::Unexpected pre-rollback stable digest format: $previous_digest"
               exit 1
             }
-          elif grep -Eiq 'manifest unknown|manifest_unknown|not found' "$err_file"; then
+          elif grep -Eiq 'manifest unknown|manifest_unknown|: not found$' "$err_file"; then
             previous_digest="none"
           else
             cat "$err_file" >&2
