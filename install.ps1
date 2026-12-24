@@ -1,5 +1,5 @@
 #requires -Version 5.1
-param([switch]$Direct, [switch]$Reauthorize, [Parameter(ValueFromRemainingArguments=$true)][string[]]$Roles)
+param([switch]$Direct, [switch]$Reauthorize, [switch]$AutoUpgrade, [switch]$NoAutoUpgrade, [Parameter(ValueFromRemainingArguments=$true)][string[]]$Roles)
 $ErrorActionPreference = 'Stop'
 $origin = '__ORIGIN__'
 $artifacts = $origin
@@ -39,6 +39,9 @@ sys.exit(0 if hashlib.sha256(d).hexdigest()==s.decode().strip() else "client.pyz
     if ($LASTEXITCODE) { throw 'client.pyz download or checksum failed' }
     if ($Reauthorize) { $Roles = @($Roles) + '--reauthorize' }
     if ($Direct) { $Roles = @($Roles) + '--direct' }
+    if ($AutoUpgrade -and $NoAutoUpgrade) { throw 'Cannot specify both -AutoUpgrade and -NoAutoUpgrade.' }
+    if ($AutoUpgrade) { $Roles = @($Roles) + '--auto-upgrade' }
+    if ($NoAutoUpgrade) { $Roles = @($Roles) + '--no-auto-upgrade' }
     & $python @opts -I -X utf8 $tmp login --publish --url $origin --install @Roles
     if ($LASTEXITCODE) { throw "ProofMesh exited with code $LASTEXITCODE." }
 } finally { if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp } }
