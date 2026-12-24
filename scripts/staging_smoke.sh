@@ -10,7 +10,7 @@ Usage: scripts/staging_smoke.sh
 Read-only anonymous smoke check matrix for ProofMesh staging.
 
 Environment variables:
-  STAGING_HEALTH_BASE              Base URL (default: https://proofmesh.dwknowledge.cloud)
+  STAGING_HEALTH_BASE              Base URL (default: https://proofmesh.atan2.cc)
   EXPECTED_SHA                     Optional 7-40 hex commit SHA; when set, asserts
                                    /api/runtime and /api/web/bootstrap report .commit == EXPECTED_SHA
   STAGING_SMOKE_RETRIES            Attempts per probe (default: 3)
@@ -32,7 +32,7 @@ for bin in curl jq grep sed tr mktemp; do
   fi
 done
 
-BASE="${STAGING_HEALTH_BASE:-https://proofmesh.dwknowledge.cloud}"
+BASE="${STAGING_HEALTH_BASE:-https://proofmesh.atan2.cc}"
 BASE="${BASE%/}"
 EXPECTED_SHA="$(printf '%s' "${EXPECTED_SHA:-}" | tr -d ' \t\r\n' | tr '[:upper:]' '[:lower:]')"
 RETRIES="${STAGING_SMOKE_RETRIES:-3}"

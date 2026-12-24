@@ -162,7 +162,7 @@ jobs:
 
       - name: External health check
         env:
-          STAGING_HEALTH_BASE: ${{ vars.STAGING_HEALTH_BASE || 'https://proofmesh.dwknowledge.cloud' }}
+          STAGING_HEALTH_BASE: ${{ vars.STAGING_HEALTH_BASE || 'https://proofmesh.atan2.cc' }}
           EXPECTED_SHA: ${{ github.sha }}
           STAGING_SMOKE_RETRIES: '4'
         run: bash scripts/staging_smoke.sh

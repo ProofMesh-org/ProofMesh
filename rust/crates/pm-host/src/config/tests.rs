@@ -434,7 +434,7 @@ fn release_metadata_env_vars_and_release_file_sanitize_and_respect_precedence() 
     let from_file = HostConfig::from_lookup(|key| match key {
         "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
         "PROOFMESH_RELEASE_FILE" => Some(kv_file.to_str().unwrap().into()),
-        "PROOFMESH_INSTALLER_ORIGIN" => Some("https://proofmesh.dwknowledge.cloud/".into()),
+        "PROOFMESH_INSTALLER_ORIGIN" => Some("https://proofmesh.atan2.cc/".into()),
         _ => None,
     })
     .unwrap();
@@ -448,7 +448,7 @@ fn release_metadata_env_vars_and_release_file_sanitize_and_respect_precedence() 
     );
     assert_eq!(
         from_file.installer_origin.as_deref(),
-        Some("https://proofmesh.dwknowledge.cloud")
+        Some("https://proofmesh.atan2.cc")
     );
 
     // Explicit env vars override PROOFMESH_RELEASE_FILE.

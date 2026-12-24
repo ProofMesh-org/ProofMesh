@@ -90,7 +90,7 @@ python3 -I "$HOME/.local/share/ProofMesh/v3/client.pyz" --version
 ## DEV 预发测试
 
 确认 [Participant v3](../.github/workflows/participant-v3.yml) 的 dev-installer 任务成功后，
-在安装过程中通过 GitHub 登录[预发站](https://proofmesh.dwknowledge.cloud)。使用 Python 3.11+ 和 Docker Compose v2。
+在安装过程中通过 GitHub 登录[预发站](https://proofmesh.atan2.cc)。使用 Python 3.11+ 和 Docker Compose v2。
 维护者启用 DEV 发布通道并确认公开下载可用后，以下命令仅安装预发个人 Verifier，去掉末尾的身份参数可打开多选菜单。
 
 ```sh

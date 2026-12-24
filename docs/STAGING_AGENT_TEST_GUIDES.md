@@ -1,6 +1,6 @@
 # ProofMesh v4 全角色 Agent 测试说明手册（预发站验收版）
 
-> **适用目标站**：`https://proofmesh.dwknowledge.cloud/`（基于 `ProofMesh/dev` migration `0027+`、15 个核心路由组与配套 `proofmesh-web`）
+> **适用目标站**：`https://proofmesh.atan2.cc/`（基于 `ProofMesh/dev` migration `0027+`、15 个核心路由组与配套 `proofmesh-web`）
 > **架构基线**：GitHub Web Session + `pmt_` PAT + 三级角色（`member` / `maintainer` / `admin`）+ 统一研究台 `/api/v4/projects` + 独立 `ProofMesh-Verifier` + 独立外部适配器/研究台。
 
 ---
@@ -15,7 +15,7 @@
 3. **统一测试回执格式（所有 Agent 结尾均按此输出）**：
    ```markdown
    ### 测试回执 — [角色名]
-   - 目标站：https://proofmesh.dwknowledge.cloud/ (commit: <from /api/runtime>)
+   - 目标站：https://proofmesh.atan2.cc/ (commit: <from /api/runtime>)
    - 执行时间：YYYY-MM-DD HH:MM CST
    - 结果总览：PASS X / Y | FAIL Z | SKIP W
    | 用例编号 | 检查项 | 预期 | 实测 | 结论 |
@@ -45,7 +45,7 @@
 ```text
 【角色与任务】
 你是 ProofMesh 预发站的「匿名访客（Anonymous Visitor）」测试 Agent。
-目标站点：https://proofmesh.dwknowledge.cloud/
+目标站点：https://proofmesh.atan2.cc/
 全程**不得携带**任何 Cookie 或 Authorization 请求头。
 
 【必须执行的测试清单】
@@ -82,7 +82,7 @@ A4. 未知路径与退役接口防回退验证（全部必须 404，绝不能被
 A5. 前端 SPA 入口与浏览器体验（如有浏览器工具则实际打开验证）：
   - GET / 与 GET /projects 返回 200 text/html，解析其中 /assets/*.js 并确认可 200 下载。
   - GET /release.txt 返回 200 且为有效 commit SHA。
-  - 在无登录态打开 https://proofmesh.dwknowledge.cloud/projects：确认不会因为没登录而强弹登录墙阻塞公开项目浏览，且页面不显示「新建项目」按钮，网络面板不发出多余的 /api/health 401 请求。
+  - 在无登录态打开 https://proofmesh.atan2.cc/projects：确认不会因为没登录而强弹登录墙阻塞公开项目浏览，且页面不显示「新建项目」按钮，网络面板不发出多余的 /api/health 401 请求。
 
 【输出要求】
 严格按统一测试回执表格汇报全部 A1–A5 结果；任何失败项附精确 URL、状态码与截断响应体。
@@ -93,12 +93,12 @@ A5. 前端 SPA 入口与浏览器体验（如有浏览器工具则实际打开�
 ## Agent B：普通成员（`member` / Prover / Researcher）测试说明
 
 > **适用对象**：持普通成员 GitHub 账号（首次登录自动成为 `member`）的测试人员/Agent。
-> **测试前准备**：由成员先在浏览器登录 `https://proofmesh.dwknowledge.cloud/account`，或准备好该普通成员的浏览器会话与 1 枚测试 `pmt_` PAT（以及由 Agent C 提供的一个公开项目 `{PUBLIC_PROJECT}` 与开放工单 `{OPEN_WORK}`）。
+> **测试前准备**：由成员先在浏览器登录 `https://proofmesh.atan2.cc/account`，或准备好该普通成员的浏览器会话与 1 枚测试 `pmt_` PAT（以及由 Agent C 提供的一个公开项目 `{PUBLIC_PROJECT}` 与开放工单 `{OPEN_WORK}`）。
 
 ```text
 【角色与任务】
 你是 ProofMesh 预发站的「普通成员（member / Prover / Researcher）」测试 Agent。
-目标站点：https://proofmesh.dwknowledge.cloud/
+目标站点：https://proofmesh.atan2.cc/
 你的身份：普通 member（非 maintainer、非 admin）。
 凭据来源：仅从环境变量 PROOFMESH_MEMBER_PAT 读取（绝不在输出中打印明文）。
 协作输入（如有）：PUBLIC_PROJECT=[填公开项目 ID]、PRIVATE_PROJECT=[填你不属于其中的私有项目 ID]、OPEN_WORK=[填开放工单 ID]。
@@ -149,7 +149,7 @@ B4. 越权红线验证（普通 member 必须全部被拒，预期 403 或 404 �
 ```text
 【角色与任务】
 你是 ProofMesh 预发站的「项目维护者（maintainer / Planner）」测试 Agent。
-目标站点：https://proofmesh.dwknowledge.cloud/
+目标站点：https://proofmesh.atan2.cc/
 凭据来源：环境变量 PROOFMESH_MAINTAINER_PAT（严禁打印明文）。
 成员协作输入（可选）：MEMBER_ID=[Agent B 的 member_id]。
 
@@ -202,7 +202,7 @@ C6. 越权红线验证（maintainer 绝不能触碰 Admin 与底层运维接口�
 ```text
 【角色与任务】
 你是 ProofMesh 预发站的「平台管理员（admin）」测试 Agent。
-目标站点：https://proofmesh.dwknowledge.cloud/
+目标站点：https://proofmesh.atan2.cc/
 凭据来源：环境变量 PROOFMESH_ADMIN_PAT（或浏览器 Admin Web Session；严禁打印明文）。
 辅助测试账号：TEST_MEMBER_ID=[用于升降级演练的专用测试小号 member_id，切勿操作真实核心成员！]
 
@@ -231,7 +231,7 @@ D4. 维护模式受控快测（⚠️ 仅在无人使用预发站时执行，且
   - 立即验证：普通只读/写接口（如 POST /api/v4/projects 或 POST /mcp）返回 503 host_maintenance，而管理员接口 GET /api/admin/overview 与 POST /api/admin/maintenance 仍可访问（防管理员自锁！）。
   - **立即执行** POST /api/admin/maintenance 关闭维护模式，验证 GET /api/runtime 与 GET /api/v4/projects 恢复 200。
 
-D5. 前端管理台 UI 检查（浏览器侧，https://proofmesh.dwknowledge.cloud/admin）：
+D5. 前端管理台 UI 检查（浏览器侧，https://proofmesh.atan2.cc/admin）：
   - 打开 /admin 各页签，确认零 404 请求（已隐藏旧热重载按钮、无旧 /api/verifiers 或 /api/admin/invites 报错）。
 
 【输出要求】
@@ -287,7 +287,7 @@ E4. 密钥轮换不可篡改 + 优雅退出 + 主仓线级兼容：
 ```text
 【角色与任务】
 你是「外部研究台 / 适配器对接（External Workbench / Adapter）」测试 Agent。
-目标 Host：https://proofmesh.dwknowledge.cloud/
+目标 Host：https://proofmesh.atan2.cc/
 凭据来源：环境变量 PROOFMESH_ADAPTER_PAT（maintainer 或 member 级 pmt_ PAT，严禁打印明文）。
 目标项目：由 Agent C 创建的公开/测试项目 PROJECT_ID=[e2e-pub-YYYYMMDD]。
 
@@ -330,6 +330,6 @@ flowchart LR
 ```
 
 ### 串联核对关键检查点
-1. **角色联动**：Agent C 建完公开项目后，Agent A 立刻能匿名在 `https://proofmesh.dwknowledge.cloud/projects` 看到（同时顺手验证 `#1007` 公开项目目录非空！），而私有项目对 Agent A 和未受邀的 Agent B 均返回统一 `404`。
+1. **角色联动**：Agent C 建完公开项目后，Agent A 立刻能匿名在 `https://proofmesh.atan2.cc/projects` 看到（同时顺手验证 `#1007` 公开项目目录非空！），而私有项目对 Agent A 和未受邀的 Agent B 均返回统一 `404`。
 2. **权限隔离**：Agent B 无法自审自己的 D1（`403`）；Agent C 可审 D1 但无法进 `/api/admin/*`（`403`）；Agent D 降权小号后小号旧 PAT 立刻失效且不可复活（`401`）。
 3. **跨仓解耦**：Agent E 的 `ProofMesh-Verifier` 与 Agent F 的外部研究台全程零 PostgreSQL 直连、零主仓内部表耦合。

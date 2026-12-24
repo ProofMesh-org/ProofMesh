@@ -312,7 +312,7 @@ impl HostConfig {
             None => github_origin.as_deref().is_some_and(|origin| {
                 matches!(
                     origin.trim_end_matches('/'),
-                    "https://proofmesh.dwknowledge.cloud" | "https://proofmesh.goldbach.tech"
+                    "https://proofmesh.atan2.cc" | "https://proofmesh.goldbach.tech"
                 )
             }),
         };
