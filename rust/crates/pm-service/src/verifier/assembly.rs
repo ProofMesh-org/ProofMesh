@@ -215,6 +215,39 @@ impl ParsedTheorem<'_> {
     }
 }
 
+/// Converts a frozen child statement to the proposition type used by both a
+/// standalone helper theorem and an inline `have` binding.
+pub(super) fn glue_child_proposition_type(statement: &str) -> Result<String, DomainError> {
+    let normalized = normalize_statement(statement, "child statement")?;
+    if normalized.starts_with("theorem ") {
+        let parsed = parse_theorem_statement(&normalized)
+            .ok_or_else(|| DomainError::BadRequest("invalid theorem statement syntax".into()))?;
+        Ok(parsed.type_expr())
+    } else {
+        Ok(proposition_term(&normalized))
+    }
+}
+
+// Glue with hypotheses proves the entire forall. A standalone named leaf
+// already has the theorem binders in scope, so specialize that same proof.
+pub(super) fn specialize_glue(
+    ctx: &LeafVerificationContext,
+    body: &mut String,
+) -> Result<(), DomainError> {
+    if ctx.deps.is_empty() {
+        let statement = normalize_statement(&ctx.statement, "node statement")?;
+        if let Some(parsed) = parse_theorem_statement(&statement).filter(|p| !p.binders.is_empty())
+        {
+            *body = format!(
+                "by\n  apply (show {} from\n{}\n  ) <;> assumption",
+                parsed.type_expr(),
+                indent_lines(body, "    ")
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Masks Lean comments to spaces and normalizes CRLF so the emitted signature
 /// matches `pm-executor::guard::mask_comments` verbatim.
 fn normalize_statement(raw: &str, label: &str) -> Result<String, DomainError> {
@@ -451,16 +484,7 @@ pub fn assemble_leaf_obligation(
                 "duplicate dependency hypothesis name".into(),
             ));
         }
-        let dep_stmt = normalize_statement(&dep.statement, "dependency statement")?;
-        let dep_type = if dep_stmt.starts_with("theorem ") {
-            parse_theorem_statement(&dep_stmt)
-                .ok_or_else(|| {
-                    DomainError::BadRequest("invalid dependency theorem statement".into())
-                })?
-                .type_expr()
-        } else {
-            proposition_term(&dep_stmt)
-        };
+        let dep_type = glue_child_proposition_type(&dep.statement)?;
         let binder = sanitize_lean_binder(&dep.node_id, &mut used_binders);
         source.push_str("example : Prop := ");
         source.push_str(&dep_type);

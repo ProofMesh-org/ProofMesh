@@ -1,6 +1,7 @@
 //! External verifier dispatch and reconciliation bridge for both MCP leaf proof
 //! submissions (`submit_proof` / `verify_draft`) and v4 project deliveries.
 
+mod auto_close;
 mod decomposition;
 mod delivery;
 mod merge;
@@ -233,6 +234,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         job: ExternalVerificationJobRecord,
         now: f64,
     ) -> Result<PublicVerificationJobRecord, DomainError> {
+        let reconcile_started = std::time::Instant::now();
         if self.api.trusted_scope().is_none() {
             return self
                 .complete_permanent_mcp_fault(
@@ -254,6 +256,19 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             Ok(TrustedJobStatus::Pending { .. }) => {
                 let _ = self.repo.touch_external_job(&job.job_id, now).await;
                 Ok(job.to_public())
+            }
+            Ok(TrustedJobStatus::Exhausted) | Err(DomainError::NotFound(_))
+                if is_decomposition_operation(&job.operation)
+                    && request.request_id.starts_with("pminline-") =>
+            {
+                self.settle_inline_plan(
+                    &job,
+                    &request,
+                    false,
+                    None,
+                    now + reconcile_started.elapsed().as_secs_f64(),
+                )
+                .await
             }
             Ok(TrustedJobStatus::Exhausted) => {
                 self.complete_permanent_mcp_fault(
@@ -386,6 +401,18 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                         .map_err(DataError::into_domain)?;
                     return Ok(settled.to_public());
                 }
+                let now = now + reconcile_started.elapsed().as_secs_f64();
+                if is_decomposition_operation(&job.operation)
+                    && request.request_id.starts_with("pminline-")
+                {
+                    let passed = verified
+                        && trusted
+                        && outcome == "passed"
+                        && is_lean_l1_capability(&request.capability);
+                    return self
+                        .settle_inline_plan(&job, &request, passed, verifier_worker_id, now)
+                        .await;
+                }
                 if is_decomposition_operation(&job.operation)
                     && verified
                     && request.capability != "lean4:l1-draft"
@@ -400,6 +427,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                         .commit_decomposition_and_complete_job(
                             &commit_req,
                             &job.job_id,
+                            &job.verifier_request_json,
                             verifier_worker_id,
                             now,
                         )
