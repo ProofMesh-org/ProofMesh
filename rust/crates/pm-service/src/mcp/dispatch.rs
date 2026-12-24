@@ -256,6 +256,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                     self.config.initial_activity_ttl_seconds
                 };
                 let model = optional_present_str(args, "model_id")?.unwrap_or("unknown");
+                let (available_minutes, max_verify_attempts) = bounds::claim_budgets(args)?;
                 let allowed_tiers = self
                     .config
                     .model_tiers
@@ -271,6 +272,8 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                     model_family,
                     harness,
                     harness_version,
+                    available_minutes,
+                    max_verify_attempts,
                     lease_ttl_seconds,
                     initial_activity_ttl_seconds,
                     now,
@@ -305,6 +308,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                     .unwrap_or_else(|| canonical_member_from_agent(&agent_id));
                 let query = super::planner_tools::claim_query(args)?;
                 let model = optional_present_str(args, "model_id")?.unwrap_or("unknown");
+                let (available_minutes, max_verify_attempts) = bounds::claim_budgets(args)?;
                 let allowed_tiers = self
                     .config
                     .model_tiers
@@ -334,6 +338,8 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                         model_family,
                         harness,
                         harness_version,
+                        available_minutes,
+                        max_verify_attempts,
                         lease_ttl_seconds: self.config.default_lease_ttl_seconds,
                         initial_activity_ttl_seconds: self.config.initial_activity_ttl_seconds,
                         now,

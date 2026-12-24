@@ -26,7 +26,9 @@
 
 HTTP 守护线程每 `min(30, max(1, min(lease_ttl, initial_activity_ttl) // 3))` 秒回收一次，列出开放节点和认领时也回收。在途编译每隔三分之一租期为原认领轮次续租，编译结束即停止。重启后按数据库中的绝对到期时间处理。验证结果只能写回最初的认领轮次，即使同名成员再次认领，也会拒绝上一轮的迟到结果。
 
-默认不设会话时限和草稿验证次数上限。认领时可指定 `available_minutes`（1–10080）和 `max_verify_attempts`（1–10000）。Token 预算暂停，旧客户端传入的 `token_budget` 会被忽略。每次到期时间取“当前时间 + 短租期”和已配置的会话截止时间中的较早者。草稿验证在编译前的写事务中预占一次额度，耗尽时直接拒绝。认领、心跳和草稿验证返回 `budget`（含 `lease_policy=rolling_inactivity`、`limits_configured`和无上限时的提醒），未设置会话时限时 `remaining_seconds` 表示当前租约剩余秒数。离开 LEASED 状态即清空本轮预算。过期接管或规划者强制接管时，节点仍处于 LEASED，新一轮也会清空原参与者的会话截止时间、验证次数上限、旧 Token 预算与已用次数。原租约续期保留本轮预算，首次认领保留节点预设值。异步验证回执在与 worker 终态同步时，只有本回执自己的租约仍是 `LEASED`、`claimed_by` 是提交者、`lease_epoch` 未前进且租约未过期，才重算 `budget`；节点已释放、已被他人或同一成员重新领取、已被 planner 预留、或租约已过期时，回执不再携带该字段。
+普通认领默认不设会话时限和草稿验证次数上限。定向和自动认领可指定 `available_minutes`（1–10080）和 `max_verify_attempts`（1–10000）。认领回包直接给出 `session_deadline_at`、`max_verify_attempts` 和 `verify_attempts_used`。前两项为 null 时表示对应预算未设上限。短租约仍受活动窗口约束，认领、续租与验证均不能超过会话截止时间。首次认领保留更严格的节点预设，接管过期租约或 Planner 强制接管时清除前一轮的预算和已用次数。
+
+`max_verify_attempts` 只限制 `verify_draft`。新草稿在提交验证前的写事务中预占一次额度，重复读取同一回执不会再次计数，撤销未启动的草稿会退回额度。耗尽后仍可在有效租约内正式提交或进行拆题核验。旧 `token_budget` 不生效。
 
 ## 成员提供的 Prover 实例
 

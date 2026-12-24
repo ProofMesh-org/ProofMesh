@@ -239,15 +239,29 @@ async fn member_model_tier_controls_both_claim_paths() {
         };
         let lookup = call("get_model_tiers", json!({})).await.unwrap();
         assert_eq!(lookup["classification"], expected);
-        let direct = call("claim_node", json!({"node_id":"direct"})).await;
-        let next = call("claim_node", json!({"task_id":"tiers"}))
-            .await
-            .unwrap();
+        let direct = call(
+            "claim_node",
+            json!({"node_id":"direct","available_minutes":60,"max_verify_attempts":4}),
+        )
+        .await;
+        let next = call(
+            "claim_node",
+            json!({"task_id":"tiers","available_minutes":30,"max_verify_attempts":2}),
+        )
+        .await
+        .unwrap();
         if tier == "C" {
             assert!(direct.unwrap_err().contains("minimum tier"));
             assert_eq!(next["dispatched"], false);
         } else {
-            assert_eq!(direct.unwrap()["node_id"], "direct");
+            let direct = direct.unwrap();
+            assert_eq!(direct["node_id"], "direct");
+            assert_eq!(direct["session_deadline_at"], 1_700_003_600.0);
+            assert_eq!(direct["max_verify_attempts"], 4);
+            assert_eq!(direct["verify_attempts_used"], 0);
+            assert_eq!(next["session_deadline_at"], 1_700_001_800.0);
+            assert_eq!(next["max_verify_attempts"], 2);
+            assert_eq!(next["verify_attempts_used"], 0);
             assert_eq!(next["node_id"], "next");
         }
     }

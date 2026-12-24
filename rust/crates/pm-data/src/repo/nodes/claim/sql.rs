@@ -1,8 +1,9 @@
 //! SQL statements for `pm-data::repo::nodes::claim`.
 
 use super::PAUSED_TAG;
+use crate::DataError;
 use pm_domain::{ClaimCandidate, ClaimNextNodeRequest};
-use sqlx::{postgres::PgRow, PgConnection};
+use sqlx::{postgres::PgRow, PgConnection, Row};
 
 pub(super) async fn claim_next_node_batch(
     db: &mut PgConnection,
@@ -36,6 +37,49 @@ pub(super) async fn claim_next_node_batch(
         .bind(req.now)
         .fetch_optional(db)
         .await
+}
+
+pub(super) async fn apply_claim_budgets(
+    db: &mut PgConnection,
+    row: PgRow,
+    now: f64,
+    available_minutes: Option<i32>,
+    max_verify_attempts: Option<i32>,
+) -> Result<PgRow, DataError> {
+    let existing_deadline: Option<f64> = row.try_get("session_deadline_at")?;
+    let deadline = available_minutes.map(|minutes| now + f64::from(minutes) * 60.0);
+    if existing_deadline.is_some_and(|end| end <= now) {
+        return Err(DataError::Conflict(
+            "lease session deadline has passed".into(),
+        ));
+    }
+    if deadline.is_none() && existing_deadline.is_none() && max_verify_attempts.is_none() {
+        return Ok(row);
+    }
+    let node_id: String = row.try_get("node_id")?;
+    let lease_epoch: i32 = row.try_get("lease_epoch")?;
+    Ok(sqlx::query(
+        "UPDATE nodes
+         SET session_deadline_at = LEAST(session_deadline_at, $2::double precision),
+             lease_expires_at = LEAST(lease_expires_at, session_deadline_at, $2::double precision),
+             initial_activity_deadline_at = CASE
+                 WHEN initial_activity_deadline_at IS NULL THEN NULL
+                 ELSE LEAST(initial_activity_deadline_at, session_deadline_at, $2::double precision)
+             END,
+             max_verify_attempts = LEAST(max_verify_attempts, $3::int)
+         WHERE node_id = $1 AND lease_epoch = $4
+         RETURNING node_id, task_id, version, lease_epoch, status, claimed_by,
+                   lease_expires_at, initial_activity_deadline_at, session_deadline_at,
+                   max_verify_attempts, verify_attempts_used, statement, imports,
+                   depends_on, draft_checkpoint, planner_guidance, difficulty,
+                   min_tier, preferred_tier",
+    )
+    .bind(node_id)
+    .bind(deadline)
+    .bind(max_verify_attempts)
+    .bind(lease_epoch)
+    .fetch_one(db)
+    .await?)
 }
 
 pub(super) const LOCK_NODE_WITH_TASK: &str = "
@@ -146,6 +190,7 @@ FROM candidate
 WHERE n.node_id = candidate.node_id
 RETURNING n.node_id, n.task_id, n.version, n.lease_epoch, n.status, n.claimed_by,
           n.lease_expires_at, n.initial_activity_deadline_at, n.statement, n.imports,
+          n.session_deadline_at, n.max_verify_attempts, n.verify_attempts_used,
           n.depends_on, n.draft_checkpoint, n.planner_guidance, n.difficulty,
           n.min_tier, n.preferred_tier";
 
@@ -156,6 +201,7 @@ WHERE node_id = $2
   AND status = 'LEASED'
   AND claimed_by = $3
   AND lease_expires_at > $4
+  AND (session_deadline_at IS NULL OR session_deadline_at > $4)
   AND ($5::int IS NULL OR lease_epoch = $5)
 RETURNING version, lease_epoch, lease_expires_at, initial_activity_deadline_at";
 

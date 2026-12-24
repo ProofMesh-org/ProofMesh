@@ -14,6 +14,10 @@ pub struct ClaimedNodeLease {
     pub claimed_by: String,
     pub lease_expires_at: f64,
     pub initial_activity_deadline_at: Option<f64>,
+    pub session_deadline_at: Option<f64>,
+    pub max_verify_attempts: Option<i32>,
+    #[serde(default)]
+    pub verify_attempts_used: i32,
     pub statement: String,
     pub imports: Vec<String>,
     pub depends_on: Vec<String>,
@@ -51,6 +55,12 @@ pub struct ClaimNodeRequest {
     /// Optional per-member active lease cap enforced atomically on claim.
     #[serde(default)]
     pub max_active_leases_per_member: Option<i64>,
+    /// Optional work-time budget for this lease, in minutes.
+    #[serde(default)]
+    pub available_minutes: Option<i32>,
+    /// Optional cap on draft verifications for this lease.
+    #[serde(default)]
+    pub max_verify_attempts: Option<i32>,
 }
 
 impl ClaimNodeRequest {
@@ -88,6 +98,12 @@ pub struct ClaimNextNodeRequest {
     /// Optional per-member active lease cap enforced atomically on claim.
     #[serde(default)]
     pub max_active_leases_per_member: Option<i64>,
+    /// Optional work-time budget for this lease, in minutes.
+    #[serde(default)]
+    pub available_minutes: Option<i32>,
+    /// Optional cap on draft verifications for this lease.
+    #[serde(default)]
+    pub max_verify_attempts: Option<i32>,
 }
 
 /// Preview-ranked candidate pinned to the version observed before transactional claim.

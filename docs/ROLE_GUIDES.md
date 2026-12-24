@@ -40,7 +40,7 @@ codex mcp add proofmesh --url http://127.0.0.1:8788/mcp --bearer-token-env-var P
 
 在向导中选择 Prover，填写实际模型 ID 和并发数。需要交互使用 MCP 的成员可同时选择已获准的 Planner 角色。
 
-**默认不设会话时限和草稿验证次数上限。** 向导会在确认后注册并启动 Provider。如需控制消耗，认领时按需填写 `available_minutes`或 `max_verify_attempts`。Token 用量可选上报，仅用于统计。需要本地时间和调用次数上限时，可选用带 `--max-minutes`、`--max-calls` 的 stdio 代理。无论声明多长时间，超过短租约仍无活动，服务端都会回收节点。
+**默认不设会话时限和草稿验证次数上限。** 向导会在确认后注册并启动 Provider。如需控制消耗，认领时按需填写 `available_minutes` 或 `max_verify_attempts`。次数上限只用于草稿验证，耗尽后仍可在租约有效时正式提交或进行拆题核验。Token 用量可选上报，仅用于统计。需要本地时间和调用次数上限时，可选用带 `--max-minutes`、`--max-calls` 的 stdio 代理。无论声明多长时间，超过短租约仍无活动，服务端都会回收节点。
 
 ```text
 【项目背景（零前置知识可读）】
