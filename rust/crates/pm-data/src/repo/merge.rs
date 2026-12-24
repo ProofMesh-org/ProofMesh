@@ -57,7 +57,8 @@ SELECT jsonb_build_object(
     'id',n.node_id,'seq',n.seq,'version',n.version,'lease_epoch',n.lease_epoch,
     'verification_run',(SELECT max(v.run_id) FROM verifications v WHERE v.node_id=n.node_id
         AND v.lease_epoch=n.lease_epoch AND v.backend='lean' AND v.ok=1 AND v.guard_ok=1
-        AND v.compiler_checked=1 AND v.tier=CASE WHEN n.status='VERIFIED' THEN 'L1' ELSE 'GLUE' END),
+        AND v.compiler_checked=1 AND v.counts_toward_job_outcome=1
+        AND v.tier=CASE WHEN n.status='VERIFIED' THEN 'L1' ELSE 'GLUE' END),
     'root',n.parent_node_id IS NULL,
     'statement',n.statement,'imports',n.imports::jsonb,'deps',n.depends_on::jsonb,
     'decomposed',n.status='DECOMPOSED',

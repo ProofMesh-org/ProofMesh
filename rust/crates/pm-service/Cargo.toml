@@ -23,3 +23,6 @@ tracing.workspace = true
 
 [dev-dependencies]
 sqlx.workspace = true
+
+[features]
+closure-e2e = []

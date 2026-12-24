@@ -57,7 +57,7 @@ def run(bins, lean):
             time.sleep(0.5)
         else:
             raise RuntimeError("temporary PostgreSQL did not start")
-        test = ["cargo", "test", "--offline", "--manifest-path", "rust/Cargo.toml",
+        test = ["cargo", "test", "--locked", "--offline", "--manifest-path", "rust/Cargo.toml",
                 "-p", "pm-service", "--test", "pg_merge"]
         sp.run(test, env=host, check=True, timeout=240)
         host.update(PM_ENABLE_CLOSURE_V1="1", PM_CLOSURE_TOOLCHAIN=pin,
@@ -92,9 +92,12 @@ def run(bins, lean):
                 PM_VERIFY_LAKE_MANIFEST_SHA256=manifest, PM_CLOSURE_CACHE=str(cache),
                 PM_VERIFY_HEARTBEAT_FILE=str(state / "hb")))
             stack.callback(stop, proc)
-        sp.run(test + ["live_closure_precedes_independent_full", "--", "--ignored", "--nocapture"],
+        sp.run(test + ["--features", "pm-service/closure-e2e",
+                       "live_closure_precedes_independent_full", "--", "--exact", "--nocapture"],
                env=host, check=True, timeout=160)
-        assert len(list(cache.rglob("*.olean"))) == 4
+        artifacts = list(cache.rglob("*.olean"))
+        if len(artifacts) != 5:
+            raise AssertionError(f"expected one leaf plus four diamond artifacts, got {len(artifacts)}")
 
 
 if __name__ == "__main__":

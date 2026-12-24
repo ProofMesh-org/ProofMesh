@@ -10,7 +10,7 @@ ordered artifact digest and digest of the authenticated closure receipt.
 ## Boundaries
 
 The Host uses the terminal graph already read by the merge reconciler. An
-eligible node has a current positive L1 or GLUE verification run in its lease,
+eligible node has a current positive L1 or GLUE verification run that counts toward the outcome in its lease,
 a version and the recorded verified body or glue. DRAFT and FULL records do
 not qualify. The request commits to that entire snapshot. Original L1 source
 bytes and historical HMACs cannot be reconstructed from the verification
@@ -48,9 +48,12 @@ credentials and a disposable PostgreSQL container. No existing DB is used.
 python3 tests/closure_e2e.py "$VERIFIER_BIN_DIR" "$LEAN_BIN_DIR"
 ```
 
-The fixture seeds synthetic successful L1/GLUE rows. It checks real Host
-reconciliation, HTTP queues, trusted receipts, private artifacts and a single
-FULL publication. Run the activation test alone. To export a parameterized
+The fixture seeds synthetic successful L1/GLUE rows. The script runs the
+database regressions first, then enables the `closure-e2e` Cargo feature
+for the live test alone. A single leaf and a diamond with a shared child
+each require real Host reconciliation, two HTTP queues, trusted receipts
+and exactly one FULL publication. The script checks for five private
+artifacts so an empty test selection fails. To export a parameterized
 diamond for the Verifier cache benchmark, use the following.
 
 ```sh
