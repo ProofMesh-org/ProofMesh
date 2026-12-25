@@ -104,6 +104,27 @@ fn rejects_unapproved_submitted_imports_and_executor_unsafe_helper_modifiers() {
         None,
     )
     .is_ok());
+
+    // Dotted namespace scope escapes are rejected before assembly, while
+    // balanced dotted namespaces are permitted.
+    for bad_scope in [
+        "namespace A.B\nlemma aux : True := trivial\nend B",
+        "namespace A\nend A.B",
+    ] {
+        assert!(
+            assemble_leaf_obligation(&ctx, "by trivial", bad_scope, None).is_err(),
+            "expected scope rejection for helper: {bad_scope}"
+        );
+    }
+    for good_scope in [
+        "namespace A.B\nlemma aux : True := trivial\nend B\nend A",
+        "namespace A.B\nlemma aux : True := trivial\nend A.B",
+    ] {
+        assert!(
+            assemble_leaf_obligation(&ctx, "by trivial", good_scope, None).is_ok(),
+            "expected scope acceptance for helper: {good_scope}"
+        );
+    }
 }
 
 #[test]
