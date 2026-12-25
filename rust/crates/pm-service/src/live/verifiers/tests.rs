@@ -282,3 +282,61 @@ fn project_verifier_pool_emits_online_and_total_workers() {
     assert_eq!(with_offline.payload["online_workers"], 2);
     assert_eq!(with_offline.payload["total_workers"], 5);
 }
+
+#[tokio::test]
+async fn concurrent_pool_reads_share_a_sample_and_outage_drops_import_evidence() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&calls);
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            socket.read(&mut buf).await.unwrap();
+            let (status, body) = match observed.fetch_add(1, Ordering::SeqCst) {
+                1 => ("503 Unavailable", "{}"),
+                _ => (
+                    "200 OK",
+                    r#"{"online_workers":1,"workers":[{"worker_id":"w","status":"ONLINE","ready":true,"mathlib":true}]}"#,
+                ),
+            };
+            let reply = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(reply.as_bytes()).await.unwrap();
+        }
+    });
+    let client = ExternalVerifierPoolClient::new(None, [(url, "test".into())]).unwrap();
+    // Both futures start before the mock can respond on the single-threaded runtime.
+    let (a, b) = tokio::join!(client.fetch(), client.fetch());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(a.unwrap().online_workers, 1);
+    assert_eq!(b.unwrap().online_workers, 1);
+    assert!(client.fetch().await.is_some());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let has_imports = || {
+        client
+            .latest_import_snapshot
+            .read()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|workers| !workers.is_empty())
+    };
+    assert!(has_imports());
+    // Invalidate the successful generation without waiting for the wall-clock TTL.
+    *client.cache.lock().await = Default::default();
+    let (a, b) = tokio::join!(client.fetch(), client.fetch());
+    assert!(a.is_none() && b.is_none());
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(!has_imports());
+    assert_eq!(client.fetch().await.unwrap().online_workers, 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert!(has_imports());
+    server.abort();
+}

@@ -279,6 +279,8 @@ impl<R: ClusterRepository, S: SystemRepository> LiveService<R, S> {
             .live_projection_with_details(now, online_window_seconds, !public, tasks_summary)
             .await
             .map_err(DataError::into_domain)?;
+        // Refresh per-worker import evidence before projecting readiness.
+        let verifier_pool = self.fetch_verifier_pool().await;
         let mut tasks = Vec::new();
         if tasks_summary {
             for task in &raw.tasks {
@@ -313,7 +315,6 @@ impl<R: ClusterRepository, S: SystemRepository> LiveService<R, S> {
                 tasks.push(row);
             }
         }
-        let verifier_pool = self.fetch_verifier_pool().await;
         let mut value = snapshot::project(
             self,
             raw,
