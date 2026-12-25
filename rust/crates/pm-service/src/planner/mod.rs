@@ -9,6 +9,9 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+mod release;
+pub use release::expected_release_epoch;
+
 // ---------------------------------------------------------------------------
 // 1. Operator settings service (`runtime_settings`)
 // ---------------------------------------------------------------------------
@@ -117,28 +120,6 @@ pub fn generate_entity_id(prefix: &str) -> Result<String, DomainError> {
     getrandom::getrandom(&mut bytes)
         .map_err(|e| DomainError::Internal(format!("random id generation failed: {e}")))?;
     Ok(format!("{prefix}_{}", hex::encode(bytes)))
-}
-
-/// Shared by HTTP and MCP. An omitted precondition remains available to legacy
-/// non-browser callers. An explicit invalid value must never disable the guard.
-pub fn expected_release_epoch(
-    value: Option<&Value>,
-    required: bool,
-) -> Result<Option<i32>, DomainError> {
-    match value {
-        Some(value) => value
-            .as_i64()
-            .and_then(|n| i32::try_from(n).ok())
-            .filter(|n| *n > 0)
-            .map(Some)
-            .ok_or_else(|| {
-                DomainError::BadRequest("expected_lease_epoch must be a positive integer".into())
-            }),
-        None if required => Err(DomainError::Conflict(
-            "expected_lease_epoch required, refresh the workbench and confirm again".into(),
-        )),
-        None => Ok(None),
-    }
 }
 
 #[derive(Clone)]
