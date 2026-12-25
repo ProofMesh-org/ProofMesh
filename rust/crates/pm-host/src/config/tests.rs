@@ -129,6 +129,13 @@ fn retired_routes_do_not_change_the_configured_takeover_set() {
             "github-device",
             "auth-device",
             "device",
+            "goldbach-ops",
+            "sync-health",
+            "goldbach-sync",
+            "reflux-congestion",
+            "goldbach-reflux",
+            "task-breaker",
+            "goldbach-breaker",
         ] {
             let routes = format!("health, {old}, runtime,live, {old},");
             assert_eq!(
@@ -249,9 +256,6 @@ fn minimal_startup_defaults_to_core_read_without_exposing_write_routes() {
         RouteGroup::ProverAgents,
         RouteGroup::AdminControl,
         RouteGroup::Projects,
-        RouteGroup::SyncHealth,
-        RouteGroup::RefluxCongestion,
-        RouteGroup::TaskBreaker,
     ] {
         assert!(
             !cfg.routes.contains(&restricted),
@@ -295,10 +299,11 @@ fn capabilities_bundles_and_opt_in_composition() {
     expected_projects.insert(RouteGroup::Projects);
     assert_eq!(with_projects.routes, expected_projects);
 
-    let with_goldbach_ops = load("core-read,goldbach-ops").unwrap();
-    let mut expected_ops: BTreeSet<RouteGroup> = RouteGroup::CORE_READ.into_iter().collect();
-    expected_ops.extend(RouteGroup::GOLDBACH_OPS);
-    assert_eq!(with_goldbach_ops.routes, expected_ops);
+    let with_retired_goldbach_ops = load("core-read,goldbach-ops").unwrap();
+    assert_eq!(
+        with_retired_goldbach_ops.routes,
+        RouteGroup::CORE_READ.into_iter().collect::<BTreeSet<_>>()
+    );
 
     let none = load("none").unwrap();
     assert!(none.routes.is_empty());

@@ -19,7 +19,7 @@ use sql::{
 
 use super::{
     capped_expiry, current_schedule_policy, decode_claimed_lease, decode_json_vec,
-    schedule_permits_task, CAS_CLAIM_NODE, INSERT_CONTRIBUTION_SESSION, PAUSED_TAG,
+    schedule_permits_task, CAS_CLAIM_NODE, INSERT_CONTRIBUTION_SESSION,
 };
 use crate::{notify::emit_notify, DataError, PgRepositories};
 use pm_domain::*;
@@ -106,8 +106,6 @@ pub(super) async fn claim_node(
     let task_id: String = row.try_get("task_id")?;
     let task_status: String = row.try_get("task_status")?;
     let dispatch_enabled: i32 = row.try_get("dispatch_enabled")?;
-    let task_tags_raw: String = row.try_get("task_tags")?;
-    let task_tags = decode_json_vec(&task_tags_raw)?;
     let node_status: String = row.try_get("status")?;
     let dispatch_paused: i32 = row.try_get("dispatch_paused")?;
     let version: i32 = row.try_get("version")?;
@@ -122,10 +120,7 @@ pub(super) async fn claim_node(
             policy.mode
         )));
     }
-    if task_status != "ACTIVE"
-        || (!req.planner_override
-            && (dispatch_enabled == 0 || task_tags.iter().any(|t| t == PAUSED_TAG)))
-    {
+    if task_status != "ACTIVE" || (!req.planner_override && dispatch_enabled == 0) {
         return Err(DataError::Conflict(
             "task dispatch is disabled or paused".into(),
         ));

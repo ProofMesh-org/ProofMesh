@@ -6,8 +6,6 @@ use crate::DataError;
 use pm_domain::{ClaimedNodeLease, SchedulePolicyRecord, SiteNoticeRecord};
 use sqlx::{postgres::PgRow, PgConnection, Row};
 
-pub(super) const PAUSED_TAG: &str = "goldbach:catalogue-paused";
-
 pub(super) fn effective_total_tokens(
     input_tokens: i64,
     output_tokens: i64,

@@ -103,10 +103,6 @@ impl PlannerWriteRepository for InMemoryPlannerRepo {
         unused_domain()
     }
 
-    async fn goldbach_catalogue(&self) -> Result<GoldbachCatalogue, DomainError> {
-        Ok(GoldbachCatalogue::default())
-    }
-
     async fn create_root_task(
         &self,
         params: &CreateTaskDbParams,
@@ -454,7 +450,6 @@ impl PlannerToolsBackend for PlannerToolsBridge {
                     priority: 10,
                     tags: Vec::new(),
                     dispatch_enabled: true,
-                    catalogue_paused: None,
                 };
                 Ok(json!(
                     PlannerWriteService::new(self.repo.clone())
@@ -489,7 +484,6 @@ fn sample_input(task_id: &str) -> CreateTaskInput {
         priority: 10,
         tags: Vec::new(),
         dispatch_enabled: true,
-        catalogue_paused: None,
     }
 }
 

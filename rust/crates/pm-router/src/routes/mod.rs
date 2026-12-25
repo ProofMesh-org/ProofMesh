@@ -13,10 +13,7 @@ pub mod metrics;
 pub mod planner;
 pub mod projects;
 pub mod proposals;
-pub mod reflux;
 pub mod runtime;
-pub mod sync;
-pub mod task_breaker;
 pub mod tasks;
 
 use std::sync::OnceLock;
@@ -73,9 +70,6 @@ pub fn endpoint_directory() -> &'static Value {
             "leaderboard": "/api/leaderboard",
             "tasks": "/api/tasks",
             "dispatch_queue": "/api/dispatch/queue",
-            "sync_health": "/api/goldbach/sync-health",
-            "reflux_congestion": "/api/goldbach/reflux-congestion",
-            "task_breaker": "/api/goldbach/task-breaker",
             "models_tiers": "/api/models/tiers",
             "site_notices": "/api/site-notices",
             "notices": "/api/notices",

@@ -309,12 +309,23 @@ impl HostConfig {
             .filter(|v| !v.is_empty());
         let open_registration = match lookup("PROOFMESH_OPEN_REGISTRATION") {
             Some(_) => flag(&lookup, "PROOFMESH_OPEN_REGISTRATION"),
-            None => github_origin.as_deref().is_some_and(|origin| {
-                matches!(
-                    origin.trim_end_matches('/'),
-                    "https://proofmesh.atan2.cc" | "https://proofmesh.goldbach.tech"
-                )
-            }),
+            None => {
+                let fallback = github_origin.as_deref().is_some_and(|origin| {
+                    matches!(
+                        origin.trim_end_matches('/'),
+                        "https://proofmesh.atan2.cc" | "https://proofmesh.goldbach.tech"
+                    )
+                });
+                if fallback {
+                    tracing::warn!(
+                        origin = github_origin.as_deref().unwrap_or_default(),
+                        "PROOFMESH_OPEN_REGISTRATION is unset; enabling open registration via \
+                         legacy origin fallback — set PROOFMESH_OPEN_REGISTRATION=1 explicitly \
+                         before the origin fallback is removed"
+                    );
+                }
+                fallback
+            }
         };
         let github_client_id = lookup("PROOFMESH_GITHUB_CLIENT_ID")
             .map(|value| value.trim().to_string())

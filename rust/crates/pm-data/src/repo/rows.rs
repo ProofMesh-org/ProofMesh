@@ -243,7 +243,6 @@ impl DecodeRow for DispatchTaskRow {
             owner_planner: row.try_get("owner_planner")?,
             priority: row.try_get("priority")?,
             tags: strings(row, "tags")?,
-            gateway_created: row.try_get("gateway_created")?,
         })
     }
 }

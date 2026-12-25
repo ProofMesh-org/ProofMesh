@@ -210,9 +210,7 @@ pub struct NodeSummaryRecord {
     pub seq: i64,
 }
 
-/// One dispatch-eligible task for the queue projection (#416 E dispatch):
-/// the retired `_dispatch_candidates` task row, with the gateway markers the
-/// old loop read from task_notes carried as EXISTS flags.
+/// One dispatch-eligible task for the queue projection (#416 E dispatch).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DispatchTaskRow {
     pub task_id: String,
@@ -220,7 +218,6 @@ pub struct DispatchTaskRow {
     pub owner_planner: Option<String>,
     pub priority: i32,
     pub tags: Vec<String>,
-    pub gateway_created: bool,
 }
 
 /// One node of a dispatch task, with queue-preview status semantics (an

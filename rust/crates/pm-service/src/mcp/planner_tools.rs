@@ -8,8 +8,7 @@ use super::{
 };
 use async_trait::async_trait;
 use pm_data::{
-    ClusterRepository, GoldbachEvidenceRepository, GoldbachReadRepository, PlannerWriteRepository,
-    RuntimeSettingsRepository, TaskRepository,
+    ClusterRepository, PlannerWriteRepository, RuntimeSettingsRepository, TaskRepository,
 };
 use pm_domain::{
     CreateTaskInput, DomainError, PlannerActor, RejectReplanProposalInput, SetNodeDispatchInput,
@@ -231,8 +230,6 @@ where
         + Clone
         + TaskRepository
         + ClusterRepository
-        + GoldbachEvidenceRepository
-        + GoldbachReadRepository
         + PlannerWriteRepository
         + RuntimeSettingsRepository,
 {
@@ -317,7 +314,7 @@ where
                         }
                     }
                 }
-                let catalogue_paused = task.tags.iter().any(|t| t == "goldbach:catalogue-paused");
+                let catalogue_paused = !task.dispatch_enabled && task.pause_reason.is_some();
                 let open_dispatchable =
                     if task.status == "ACTIVE" && task.dispatch_enabled && !catalogue_paused {
                         all_nodes
@@ -432,7 +429,6 @@ where
                     priority: optional_i32(args, "priority")?.unwrap_or(10),
                     tags: optional_string_list(args, "tags")?,
                     dispatch_enabled: optional_bool(args, "dispatch_enabled")?.unwrap_or(true),
-                    catalogue_paused: optional_bool(args, "catalogue_paused")?,
                 };
                 Ok(json!(
                     crate::planner::PlannerWriteService::new(self.repo.clone())
@@ -453,7 +449,6 @@ where
                         .get("expected_tags")
                         .map(|_| optional_string_list(args, "expected_tags"))
                         .transpose()?,
-                    catalogue_paused: optional_bool(args, "catalogue_paused")?,
                     co_planners: args
                         .get("co_planners")
                         .map(|_| optional_string_list(args, "co_planners"))

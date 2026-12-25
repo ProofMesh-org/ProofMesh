@@ -134,12 +134,11 @@ pub fn claim_tier_block(
     None
 }
 
-/// The ranking inputs of one candidate, mirroring the retired order tuple
-/// `(gateway_created, -match, -ready, -deps_ready, fit, -priority,
-/// -checkpoint, -unblocks, load, -diversity, seq)`.
+/// The ranking inputs of one candidate, mirroring the order tuple
+/// `(-match, -ready, -deps_ready, fit, -priority, -checkpoint, -unblocks,
+/// load, -diversity, seq)`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RankParts {
-    pub gateway_created: bool,
     pub preferred_match: bool,
     pub solvability_ready: bool,
     pub deps_ready: bool,
@@ -152,12 +151,11 @@ pub struct RankParts {
     pub seq: i64,
 }
 
-/// Lexicographic `heapq.nsmallest` order of the retired tuple: negated
-/// components compare in reverse, plain components ascending.
+/// Lexicographic `heapq.nsmallest` order: negated components compare in
+/// reverse, plain components ascending.
 pub fn rank_less(a: &RankParts, b: &RankParts) -> Ordering {
-    fn key(p: &RankParts) -> (u8, u8, u8, u8, i64, i32, u8, i64, u64, i32, i64) {
+    fn key(p: &RankParts) -> (u8, u8, u8, i64, i32, u8, i64, u64, i32, i64) {
         (
-            p.gateway_created as u8,
             (!p.preferred_match) as u8,
             (!p.solvability_ready) as u8,
             (!p.deps_ready) as u8,
@@ -668,7 +666,6 @@ fn rank_dispatch<'a>(
                 2
             };
             let parts = RankParts {
-                gateway_created: task.gateway_created,
                 preferred_match: query.preferred_task_id.as_deref() == Some(task.task_id.as_str()),
                 solvability_ready: ready,
                 deps_ready,

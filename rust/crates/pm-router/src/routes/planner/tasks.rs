@@ -43,7 +43,6 @@ const CREATE_TASK_ALLOWED_KEYS: &[&str] = &[
     "tags",
     "dispatch_enabled",
     "glue_helpers",
-    "catalogue_paused",
     "overlay_pins",
     "shared_child_ids",
 ];
@@ -57,7 +56,6 @@ const UPDATE_POLICY_ALLOWED_KEYS: &[&str] = &[
     "exploration_enabled",
     "exploration_active_limit",
     "exploration_draft_limit",
-    "catalogue_paused",
     "expected_tags",
 ];
 
@@ -196,7 +194,6 @@ fn parse_create_task_input(
         priority,
         tags: optional_string_list(map, "tags")?.unwrap_or_default(),
         dispatch_enabled,
-        catalogue_paused: optional_bool(map, "catalogue_paused")?,
     })
 }
 
@@ -285,7 +282,6 @@ pub async fn update_task_policy(
             priority: optional_i32(&map, "priority")?,
             tags: optional_string_list(&map, "tags")?,
             expected_tags,
-            catalogue_paused: optional_bool(&map, "catalogue_paused")?,
             co_planners: optional_string_list(&map, "co_planners")?,
             dispatch_enabled: optional_bool(&map, "dispatch_enabled")?,
             owner_planner,
@@ -337,7 +333,7 @@ pub async fn task_credits(
     {
         return ApiError::from(err).into_response();
     }
-    match planner.goldbach_credits(&task_id).await {
+    match planner.task_credits(&task_id).await {
         Ok(payload) => json_response(&payload),
         Err(err) => ApiError::from(err).into_response(),
     }

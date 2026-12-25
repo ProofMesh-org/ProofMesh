@@ -156,8 +156,6 @@ pub mod checkpoint;
 pub mod error_boundary;
 pub mod event_stream;
 mod external_verifier;
-pub mod goldbach_gap;
-pub mod goldbach_policy;
 mod metrics;
 mod planner;
 pub mod projects;

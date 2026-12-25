@@ -41,8 +41,7 @@
 ### 2.2 成员（登录后）
 | 方法 | 路径 |
 |---|---|
-| GET | `/api/tasks`、`/api/tasks/{task_id}`、`/api/tasks/{task_id}/notes`（`Tasks` 组；发公告请用 MCP `task_notes`）、`/api/dispatch/queue`（`ClusterLive` 组；可重复传 `required_tags`，例如 `?required_tags=alpha&required_tags=beta` 仅返回同时含两个标签的任务，空标签返回 400）、`/api/notices`（`SiteNotices` 组）；原 `/api/toolkit/search` 与 `/api/patrol/*` 已于迁移 0027 退役 |
-| GET | `/api/goldbach/sync-health`、`/api/goldbach/reflux-congestion`、`/api/goldbach/task-breaker`（分别为 `SyncHealth`、`RefluxCongestion`、`TaskBreaker` 组 / `goldbach-ops`） |
+| GET | `/api/tasks`、`/api/tasks/{task_id}`、`/api/tasks/{task_id}/notes`（`Tasks` 组；发公告请用 MCP `task_notes`）、`/api/dispatch/queue`（`ClusterLive` 组；可重复传 `required_tags`，例如 `?required_tags=alpha&required_tags=beta` 仅返回同时含两个标签的任务，空标签返回 400）、`/api/notices`（`SiteNotices` 组）；原 `/api/toolkit/search` 与 `/api/patrol/*` 已于迁移 0027 退役；原 `/api/goldbach/{sync-health,reflux-congestion,task-breaker}` 已随 Cutover-2B（`#1017`）退役并返回 `404 route_retired`（指引使用独立 `ProofMesh-Adapter-Goldbach`） |
 | GET/POST | `/api/me/agents`（`ProverAgents` 组） |
 | POST | `/api/me/agents/attach`、`/api/me/agents/revoke`、`/api/me/agents/heartbeat`、`/api/me/agents/disconnect`（`ProverAgents` 组） |
 | GET/POST | `/api/me/tokens`（Cutover-1E / `#1016`：成员 Personal Access Token `pmt_` 查询与签发；Cookie 写校验同源 Origin；拒绝 Prover 实例凭据与纯 Verifier；单成员上限 20 个有效 PAT，禁止越权签发高于自身角色权限的令牌；`ProverAgents` 组或网页登录启用时挂载） |
@@ -53,11 +52,10 @@
   - `GET /api/admin/overview`、`GET/POST /api/admin/settings`、`GET /api/admin/tokens`、`POST /api/admin/tokens/{token_id}/revoke`、`POST /api/admin/tokens/{token_id}/trust`
   - `GET /api/admin/nodes/{node_id}`、`POST /api/admin/nodes/{node_id}/contributor`（`#1169` / 迁移 `0032`：查询节点归属及最近 10 条更正审计，或对 `VERIFIED`/`DECOMPOSED` 节点做同源 CSRF + 可选 `expected_contributor` CAS 归属订正）
   - `POST /api/admin/github`、`POST /api/admin/notices`、`POST /api/admin/notices/revoke`、`POST /api/admin/maintenance`
-- `/api/admin/goldbach/*`（`Planner` 组）：
-  - `GET /api/admin/goldbach`、`GET /api/admin/goldbach/{gap}`、`GET/POST /api/admin/goldbach/catalogue`、`POST /api/admin/goldbach/catalogue/{task_id}`、`POST /api/admin/goldbach/report`
 - `/api/tasks/*` 写与管理（`Planner` 组）：
   - `POST /api/tasks`、`POST /api/tasks/{task_id}/policy`、`POST /api/tasks/{task_id}/nodes/{node_id}/guidance`、`POST /api/tasks/{task_id}/nodes/{node_id}/routing`、`POST /api/tasks/{task_id}/nodes/{node_id}/release`
-  - `GET /api/tasks/{task_id}/proposals`、`POST /api/tasks/{task_id}/proposals/{proposal_id}/review`、`GET /api/tasks/{task_id}/credits`、`GET /api/tasks/{task_id}/certificate`
+  - `GET /api/tasks/{task_id}/proposals`、`POST /api/tasks/{task_id}/proposals/{proposal_id}/review`、`GET /api/tasks/{task_id}/credits`（任意已认证身份可读）
+- **已退役 Goldbach 路由（Cutover-2B / `#1017`）**：`/api/admin/goldbach`、`/api/admin/goldbach/*`、`GET /api/goldbach/{sync-health,reflux-congestion,task-breaker}` 以及 `GET /api/tasks/{task_id}/certificate` 均已从 `pm-host` 移除，统一返回 `404 route_retired` 并提示使用独立 `ProofMesh-Adapter-Goldbach` 服务。
 
 ### 2.4 GitHub 网页登录、3 级角色与 `pmt_` PAT（Cutover-1E / `#1016`）
 
@@ -100,10 +98,9 @@ Rust `pm-host` 原生处理 GitHub 网页登录与账号路由。启用需 Postg
 - `POST /api/me/tokens/{token_id}/revoke`
 - `GET /api/admin/nodes/{node_id}`、`POST /api/admin/nodes/{node_id}/contributor`
 - `POST /api/admin/tokens/{token_id}/revoke`、`POST /api/admin/tokens/{token_id}/trust`
-- `GET /api/admin/goldbach/{gap}`、`POST /api/admin/goldbach/catalogue/{task_id}`
 - `GET /api/tasks/{task_id}`、`GET /api/tasks/{task_id}/notes`、`POST /api/tasks/{task_id}/policy`
 - `GET /api/tasks/{task_id}/proposals`、`POST /api/tasks/{task_id}/proposals/{proposal_id}/review`
-- `GET /api/tasks/{task_id}/credits`、`GET /api/tasks/{task_id}/certificate`
+- `GET /api/tasks/{task_id}/credits`
 - `POST /api/tasks/{task_id}/nodes/{node_id}/(guidance|routing|release)`
 
 `POST /api/tasks/{task_id}/policy` 收到任一非 null 探索字段（`exploration_enabled`、`exploration_active_limit`、`exploration_draft_limit`）时，直接拒绝整个请求并返回 HTTP `501 exploration_policy_unsupported`，同一请求中的优先级、派题等字段也不会写入。
@@ -251,7 +248,7 @@ Refinement 的 `glue_proof` 按 Lean 局部名引用子题。把节点 ID 中的
 
 - `get_task_summary` 的 `counts` 为 per-status 总数（GROUP BY status）并附 `sum(dispatch_paused)`。
 - **摘要 OPEN 计数**额外排除：`dispatch_paused=1` 的节点；「是活跃子节点之父」的父节点；
-  并要求 task 为 ACTIVE 且 `dispatch_enabled=1`、非 `goldbach:catalogue-paused`。
+  并要求 task 为 ACTIVE 且 `dispatch_enabled=1`（迁移 `0033` 已将历史 `goldbach:catalogue-paused` 标签迁入 `tasks.pause_reason` 并将 `dispatch_enabled` 置 `0`；读侧兼容字段 `catalogue_paused` 按 `!dispatch_enabled && pause_reason.is_some()` 派生，写侧不再接受 `catalogue_paused`）。
   因此同一节点可在详情显示 OPEN 而摘要 OPEN 计数不计——此为刻意语义，非缺陷。
 - `paused_count` 为暂停派发节点数；分页游标 `change_cursor` / `since_change` / `has_more` / `next_offset`。
 
@@ -318,7 +315,7 @@ MCP 侧：-32600 Invalid Request；-32602 参数错误；-32003 角色越权或�
 - `GET /api/cluster/live` → `{"model_tiers_summary":{"sources":[…],"labels":{…},"descriptions":{…}},…}`
 
 ### 8.1 管理端点（真实抓包，admin bearer；token 已脱敏）
-- `GET /api/admin/overview` → `{"gateway":null,"config":{"goldbach_focus":{"editable":true,"registered":false,…},"metacognition":false,"persistent":false,"advanced_worker_authorization":false,"controls":[{"key":"max_connections","label":"HTTP 客户端连接上限",…},…]},…}`
+- `GET /api/admin/overview` → `{"gateway":null,"config":{"metacognition":false,"reload_supported":false,"reload_status":"unsupported","persistent":true,"controls":[{"key":"planner_can_create_tasks","label":"Planner 建题权限",…}],…},…}`（`gateway` 固定为 `null` 以兼容前端，`goldbach_focus` 已随 Cutover-2B 移除）
 - `GET /api/admin/tokens` → `[{"source":"static","member_id":null,"role":"planner","roles":["planner"],"active":true,"token_id":null,"token_hint":"static"}]`
 - `GET /api/health` 始终需要凭据，匿名请求返回 `401 {"error":"bearer token required"}`。
 
@@ -360,7 +357,7 @@ cargo run --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-host-
 
 内部榜单的 `total_score` 仅计有效证明与拆分贡献，`effort_score` 为兼容保留为 0。时长和自报 token 仍作统计。分配时先归并同一成员的实例，以百万分之一贡献分为单位，非零贡献至少 1 单位。全簇权重包含离线贡献和未绑定成员，按 GitHub UID 逐人向上取整。
 
-`GET /api/me/agents?activity=1` 在已有活动响应上增加可选 `goldbach_points`。仅当前成员经核验的 GitHub UID 可以看到对应回执。整数 `solve` 与 `heartbeat` 分别累计本站同步的过题分和保底分。可选 `last` 给出最近一次分配变动的 gap 和 points，`report` 给出最近报备的 desk、gap、next_bonus_at 或 error。到账数据来自同步回执，最终以主站个人榜为准。
+`GET /api/me/agents?activity=1` 已随 Cutover-2B（`#1017`）移除 `goldbach_points` 字段；Goldbach 过题分与保底分同步由独立 `ProofMesh-Adapter-Goldbach` 服务与外部主站负责，最终以主站个人榜为准。
 
 网关从官方 status 首次观察到 accepted 且核对 verdict、提交编号与运行编号时，在写入 accepted 的同一 PostgreSQL 事务中冻结贡献输入。上传回执、kernel_verified 和他人过题均不触发。每个 desk 和 submission_id 对应唯一批次。同步进程先持久化权重再发送，不重算历史榜单。未绑定成员保留在分母，后续按 github_members 补领。主站自行确认首解、并发份额或共享奖池，未结算时延迟重试。等待结算期间保留已确认金额。posted 必须覆盖请求中的全部 UID，金额须为非负整数。no_credit 以空 awards 明确撤销。reversed 对本地已入账的该批次逐笔追加 reversal 事件使净额归零并保留上次结算金额作为历史；冲销只匹配该批次精确的 desk、submission_id 与成员结算键（含更正代次），不会命中 subject 恰好相同的其他 desk 手工确认批次。首次发送时固化 UID 到成员 ID 的映射，之后成员解绑或改名仍按该映射归属与冲销；之后如收到更正后的 posted，按新旧回执净差额重新结算该批次。
 

@@ -513,18 +513,11 @@ SELECT (SELECT count(merged_source) FROM tasks) AS tasks_merged,
        (SELECT coalesce(sum(active_seconds), 0) FROM contribution_sessions) AS active_seconds_total
 FROM verifications";
 
-// Dispatch queue projection (#416 E): the retired `_dispatch_candidates`
-// task loop — ACTIVE, dispatch-enabled, one backend, gateway-focus pause and
-// catalogue state handled by the caller via tags. The gateway markers are the
-// retired exploration.GATEWAY_TASK / GATEWAY_PAUSED task_notes EXISTS checks.
+// Dispatch queue projection (#416 E): ACTIVE, dispatch-enabled tasks for one backend.
 const DISPATCH_TASKS: &str = "
-SELECT t.task_id, t.module_name, t.owner_planner, t.priority, t.tags,
-    EXISTS (SELECT 1 FROM task_notes origin WHERE origin.task_id = t.task_id
-            AND origin.author_role = 'host' AND origin.kind = 'goldbach_created') AS gateway_created
+SELECT t.task_id, t.module_name, t.owner_planner, t.priority, t.tags
 FROM tasks t
 WHERE t.status = 'ACTIVE' AND t.dispatch_enabled = 1 AND t.backend = $1
-  AND NOT EXISTS (SELECT 1 FROM task_notes pause WHERE pause.task_id = t.task_id
-                  AND pause.author_role = 'host' AND pause.kind = 'goldbach_focus_paused')
 ORDER BY t.task_id";
 
 // Queue-preview node rows: an expired, unreclaimed lease reads as OPEN
@@ -626,7 +619,4 @@ const ACTIVE_RESEARCHERS: &str = "SELECT DISTINCT w.operator  FROM explorations 
         AND w.created_at+60*w.minutes<=$1 THEN 'GRANT_EXPIRED'
     WHEN w.status='BUDGET_EXHAUSTED' OR (w.status='LEASED' AND w.expires_at<=$1) THEN 'OPEN'
     ELSE w.status END)='LEASED' AND w.version=n.version
-        AND n.status NOT IN ('PRUNED','VERIFIED') AND (t.status='ACTIVE' OR
-    (t.status='GOLDBACH_STANDBY' AND NOT (EXISTS (SELECT 1 FROM exploration_events origin WHERE origin.work_id=w.work_id
-    AND origin.kind='goldbach_issued') OR
-    (w.planner_agent='goldbach-gateway:auto' AND w.delegated_by!='goldbach-gateway')))) AND w.operator IS NOT NULL AND EXISTS (SELECT 1 FROM exploration_settings s WHERE s.task_id=w.task_id AND s.enabled=1) ORDER BY w.operator";
+        AND n.status NOT IN ('PRUNED','VERIFIED') AND t.status='ACTIVE' AND w.operator IS NOT NULL AND EXISTS (SELECT 1 FROM exploration_settings s WHERE s.task_id=w.task_id AND s.enabled=1) ORDER BY w.operator";

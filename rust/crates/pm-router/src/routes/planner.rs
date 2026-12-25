@@ -2,27 +2,18 @@
 //! - `POST /api/tasks` (`201 Created`)
 //! - `POST /api/tasks/{task_id}/policy` (`200 OK`)
 //! - `POST /api/tasks/{task_id}/nodes/{node_id}/{guidance,routing,release}` (`200 OK`)
-//! - `GET /api/admin/goldbach/catalogue` (`200 OK`)
-//! - `POST /api/admin/goldbach/catalogue` (`201 Created`)
-//! - `POST /api/admin/goldbach/catalogue/{task_id}` (`200 OK`)
-//! - `GET /api/admin/goldbach`, `GET /api/admin/goldbach/{gap}`, `POST /api/admin/goldbach/report`
-//! - `GET /api/tasks/{task_id}/credits`, `GET /api/tasks/{task_id}/certificate`
+//! - `GET /api/tasks/{task_id}/credits` (`200 OK`)
 
-mod goldbach_legacy;
 mod nodes;
 mod tasks;
 
-pub use goldbach_legacy::{
-    catalogue_create, catalogue_get, catalogue_policy, gateway_gap, gateway_plan, gateway_report,
-    task_certificate,
-};
 pub use nodes::{force_release_node, set_node_guidance, set_node_routing};
 pub use tasks::{create_task, task_credits, update_task_policy};
 
 use axum::extract::Request;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::Response;
-use pm_domain::{TaskPolicyMetadata, CATALOGUE_PAUSE_TAG};
+use pm_domain::TaskPolicyMetadata;
 use serde_json::{json, Map, Value};
 
 use crate::error::ApiError;
@@ -123,13 +114,7 @@ fn json_status(status: StatusCode, payload: &Value) -> Response {
 
 /// Wire format matching `proofmesh/service.py::task_metadata`.
 fn task_metadata_json(meta: &TaskPolicyMetadata) -> Value {
-    let catalogue_paused = meta.tags.iter().any(|t| t == CATALOGUE_PAUSE_TAG);
-    let visible_tags: Vec<&str> = meta
-        .tags
-        .iter()
-        .filter(|t| t.as_str() != CATALOGUE_PAUSE_TAG)
-        .map(String::as_str)
-        .collect();
+    let catalogue_paused = !meta.dispatch_enabled && meta.pause_reason.is_some();
     json!({
         "task_id": meta.task_id,
         "module_name": meta.module_name,
@@ -138,8 +123,9 @@ fn task_metadata_json(meta: &TaskPolicyMetadata) -> Value {
         "owner_planner": meta.owner_planner,
         "co_planners": meta.co_planners,
         "priority": meta.priority,
-        "tags": visible_tags,
+        "tags": meta.tags,
         "catalogue_paused": catalogue_paused,
+        "pause_reason": meta.pause_reason,
         "dispatch_enabled": meta.dispatch_enabled,
     })
 }

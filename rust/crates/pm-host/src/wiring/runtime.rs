@@ -62,9 +62,6 @@ async fn build_with_github(
                     member_tier_overrides: config.member_tier_overrides.clone(),
                 },
             )
-            .with_sync_health(Arc::new(repositories.clone()))
-            .with_reflux_congestion(Arc::new(repositories.clone()))
-            .with_task_breaker(Arc::new(repositories.clone()))
             .with_presence_tracker(presence_tracker.clone());
             if let Some(trusted) = config
                 .external_verifier
@@ -153,20 +150,6 @@ async fn build_with_github(
                     shutdown_rx.clone(),
                 );
                 handles.push(reclaimer_handle);
-                // #726 slice 2: reflux congestion pass; the loop itself is
-                // opt-in via the `reflux_congestion_enabled` switch.
-                handles.push(spawn_reflux_congestion_loop(
-                    pool.clone(),
-                    Duration::from_secs(300),
-                    shutdown_rx.clone(),
-                ));
-                // #726 slice 3: task-breaker pass; the loop itself is opt-in
-                // via the `task_breaker_enabled` switch.
-                handles.push(spawn_task_breaker_loop(
-                    pool.clone(),
-                    Duration::from_secs(300),
-                    shutdown_rx.clone(),
-                ));
                 if let Some((ref bridge, interval, ref wake)) = verifier_bridge {
                     // Full-file checks must not delay leaf or delivery reconciliation.
                     let merger = bridge.clone();
@@ -273,11 +256,6 @@ async fn build_with_github(
                     }
                 }
             }
-            let gateway: Arc<dyn GoldbachGatewaySurface> = Arc::new(GoldbachGatewayService::new(
-                repositories.clone(),
-                repositories.clone(),
-                true,
-            ));
             let account = Arc::new(RegistryAccountService::new(
                 repositories.clone(),
                 config.max_active_leases_per_member.unwrap_or(4),
@@ -285,10 +263,8 @@ async fn build_with_github(
                 registry,
                 AdminOverviewDeps {
                     summary: AdminOverviewSummary::from_config(config),
-                    runtime_settings: pm_service::RuntimeSettingsService::new(repositories.clone()),
                     operator_settings: operator_settings.clone(),
                     github: GitHubAccountService::new(repositories.clone()),
-                    gateway: gateway.clone(),
                 },
                 read.public_live_cache.clone(),
             ));
@@ -318,7 +294,6 @@ async fn build_with_github(
             let planner: Arc<dyn PlannerControlService> = Arc::new(HostPlannerService::new(
                 auth_svc,
                 planner_svc,
-                gateway,
                 config.backend.clone(),
             ));
 

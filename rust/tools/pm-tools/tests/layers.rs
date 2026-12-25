@@ -180,6 +180,15 @@ fn architecture_gate_enforces_budgets_and_topics() {
         "pub fn run_Vaughan() {}\n",
         "pub fn check_Liouville() {}\n",
         "pub const X: &str = \"https://example.com/Goldbach_Barrier\";\n",
+        "pub const G: &str = \"goldbach\";\n",
+        "pub const GRH_U: &str = \"grh_support\";\n",
+        "pub const GRH_D: &str = \"GRH-mode\";\n",
+        "pub const R: &str = \"RiemannHypothesis\";\n",
+        "pub const TB_U: &str = \"task_breaker\";\n",
+        "pub const TB_D: &str = \"task-breaker\";\n",
+        "pub const RC_U: &str = \"reflux_congestion\";\n",
+        "pub const RC_D: &str = \"reflux-congestion\";\n",
+        "pub const CP: &str = \"catalogue-paused\";\n",
         "pub const Y: &str = \"PM_SUCCESS_MINER\";\n",
     ] {
         fs::write(root.join("crates/pm-service/src/lib.rs"), sample).unwrap();
@@ -190,6 +199,17 @@ fn architecture_gate_enforces_budgets_and_topics() {
             "{stderr}"
         );
     }
+    // Generic Lean module import `ResearchSupport.GRH` has no separator after `GRH` and stays allowed.
+    fs::write(
+        root.join("crates/pm-service/src/lib.rs"),
+        "pub const MOD: &str = \"ResearchSupport.GRH\";\n",
+    )
+    .unwrap();
+    let (code, _, stderr) = run_native(tmp.path(), &["--rust-root", "ws"]);
+    assert_eq!(
+        code, 0,
+        "ResearchSupport.GRH must not trigger topic gate: {stderr}"
+    );
     fs::write(
         root.join("crates/pm-service/src/lib.rs"),
         "pub fn ok() {}\n",
@@ -471,5 +491,30 @@ fn architecture_isolates_topic_scan_from_inline_cfg_test() {
     assert!(
         err.contains("research logic belongs in an external lab"),
         "{err}"
+    );
+    fs::write(&target, "pub fn ok() {}\n").unwrap();
+
+    // Dedicated test modules (`*_tests.rs`, `*_tests/`, `/tests/`, `/tests.rs`) are exempt
+    // from the topic scan just like inline `#[cfg(test)]` blocks.
+    let test_payload = concat!(
+        "const G: &str = \"goldbach\";\n",
+        "const R: &str = \"riemann\";\n",
+        "const T: &str = \"task_breaker reflux-congestion catalogue-paused grh_support\";\n",
+    );
+    let test_paths = [
+        "crates/pm-service/src/retired_tests.rs",
+        "crates/pm-service/src/retired_tests/goldbach_compat.rs",
+        "crates/pm-router/src/tests/route_matrix.rs",
+        "crates/pm-host/src/tests.rs",
+    ];
+    for rel in test_paths {
+        let full = root.join(rel);
+        fs::create_dir_all(full.parent().unwrap()).unwrap();
+        fs::write(&full, test_payload).unwrap();
+    }
+    let (exit, _, err) = run();
+    assert_eq!(
+        exit, 0,
+        "test modules must be exempt from topic scan: {err}"
     );
 }

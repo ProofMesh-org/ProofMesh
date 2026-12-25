@@ -31,8 +31,7 @@ use crate::mcp::catalog::{
 };
 use crate::mcp::skeleton::{check_scoped_fragment, expand_skeleton, validate_module_names};
 use crate::workbench::{
-    extension_module, failure_summary, solvability, tags as split_paused_tags, BaseImportsOnly,
-    ImportEvidence,
+    extension_module, failure_summary, solvability, BaseImportsOnly, ImportEvidence,
 };
 use jobs::*;
 use overview::*;
@@ -60,8 +59,7 @@ use rpc::{
 use serde_json::{json, Map, Value};
 use spotlight::{
     clean_peer_text, display_hypothesis_changes, generate_untrusted_nonce, is_standard_agent_id,
-    spotlight_evidence_json, spotlight_untrusted, ATTRIBUTION_POLICY, GRH_BASE_MODULES,
-    GRH_BASE_PREFIXES, GRH_PROVED_THEOREMS, PEER_POLICY,
+    spotlight_evidence_json, spotlight_untrusted, ATTRIBUTION_POLICY, PEER_POLICY,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;

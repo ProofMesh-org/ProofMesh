@@ -420,7 +420,7 @@ WITH active AS (
 )
 SELECT t.task_id, t.module_name, t.status, t.backend, t.owner_planner, t.co_planners, t.priority, t.tags, t.dispatch_enabled, t.pause_reason,
     count(*) FILTER (WHERE n.status = 'OPEN' AND n.dispatch_paused = 0 AND t.status = 'ACTIVE' AND t.dispatch_enabled = 1
-        AND NOT (t.tags::jsonb ? 'goldbach:catalogue-paused') AND p.parent_node_id IS NULL) AS open_nodes,
+        AND p.parent_node_id IS NULL) AS open_nodes,
     count(*) FILTER (WHERE n.status = 'LEASED') AS leased_nodes,
     count(*) FILTER (WHERE n.status = 'VERIFIED' AND p.parent_node_id IS NULL) AS verified_leaves,
     count(n.node_id) FILTER (WHERE p.parent_node_id IS NULL) AS total_leaves,

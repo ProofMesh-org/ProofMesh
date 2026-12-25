@@ -9,12 +9,11 @@ use crate::LiveResponse;
 use async_trait::async_trait;
 use pm_domain::{
     AdminMemberTokenRecord, AdminSetting, CreatePatInput, CreateTaskInput, CreatedPat, DomainError,
-    ForceReleaseNodeResult, GitHubAccountRead, GoldbachCatalogue, MaintenanceState,
-    MemberPatRecord, PlannerActor, ProverAttachResult, ProverConfigureCommand,
-    ProverInstancesSnapshot, ProverPulseResult, PublishNoticeInput, RejectReplanProposalInput,
-    RejectReplanProposalResult, ReplanProposalDetail, RuntimeInfo, SetNodeGuidanceResult,
-    SetNodeRoutingInput, SetNodeRoutingResult, SiteNoticeRecord, TaskPolicyMetadata, TaskQuery,
-    UpdateTaskPolicyInput,
+    ForceReleaseNodeResult, GitHubAccountRead, MaintenanceState, MemberPatRecord, PlannerActor,
+    ProverAttachResult, ProverConfigureCommand, ProverInstancesSnapshot, ProverPulseResult,
+    PublishNoticeInput, RejectReplanProposalInput, RejectReplanProposalResult,
+    ReplanProposalDetail, RuntimeInfo, SetNodeGuidanceResult, SetNodeRoutingInput,
+    SetNodeRoutingResult, SiteNoticeRecord, TaskPolicyMetadata, TaskQuery, UpdateTaskPolicyInput,
 };
 use pm_service::auth::{AuthContext, Credentials, ReadRoute};
 use pm_service::mcp::{McpOutcome, McpSession};
@@ -154,33 +153,6 @@ pub trait ReadService: Send + Sync {
             "dispatch queue service is not wired".into(),
         ))
     }
-
-    /// Goldbach sync health snapshot for `GET /api/goldbach/sync-health`
-    /// (#726). Read-only: the discovery loop writes the snapshot, this only
-    /// reads it back with rolling-window local counters.
-    async fn sync_health(&self, _auth: &AuthContext) -> Result<Value, DomainError> {
-        Err(DomainError::ServiceUnavailable(
-            "goldbach sync health service is not wired".into(),
-        ))
-    }
-
-    /// Goldbach reflux congestion takeover list for
-    /// `GET /api/goldbach/reflux-congestion` (#726). Read-only: the congestion
-    /// loop writes the snapshot, this only reads it back.
-    async fn reflux_congestion(&self, _auth: &AuthContext) -> Result<Value, DomainError> {
-        Err(DomainError::ServiceUnavailable(
-            "goldbach reflux congestion service is not wired".into(),
-        ))
-    }
-
-    /// Goldbach task-breaker snapshot and paused population for
-    /// `GET /api/goldbach/task-breaker` (#726). Read-only: the breaker loop
-    /// writes the snapshot, this only reads it back.
-    async fn task_breaker(&self, _auth: &AuthContext) -> Result<Value, DomainError> {
-        Err(DomainError::ServiceUnavailable(
-            "goldbach task breaker service is not wired".into(),
-        ))
-    }
 }
 
 /// Prometheus metrics exposition boundary consumed by `GET /metrics`.
@@ -224,8 +196,8 @@ pub trait McpControlService: Send + Sync {
 }
 
 /// Planner control-plane boundary consumed by `/api/tasks`,
-/// `/api/tasks/{task_id}/policy`, `/api/tasks/{task_id}/nodes/{node_id}/{guidance,routing,release}`,
-/// and `/api/admin/goldbach/catalogue*`.
+/// `/api/tasks/{task_id}/policy`, `/api/tasks/{task_id}/credits`, and
+/// `/api/tasks/{task_id}/nodes/{node_id}/{guidance,routing,release}`.
 #[async_trait]
 pub trait PlannerControlService: Send + Sync {
     fn default_backend(&self) -> &str;
@@ -236,35 +208,8 @@ pub trait PlannerControlService: Send + Sync {
         now: f64,
     ) -> Result<AuthContext, DomainError>;
 
-    async fn goldbach_catalogue(&self) -> Result<GoldbachCatalogue, DomainError>;
-
-    /// Submission-gateway plan view (`GET /api/admin/goldbach`, #416 A).
-    async fn goldbach_plan(&self) -> Result<Value, DomainError>;
-
-    /// Submission-gateway detail view for one gap
-    /// (`GET /api/admin/goldbach/{gap}`, #416 A).
-    async fn goldbach_gap(
-        &self,
-        gap: &str,
-        submit_format: Option<&str>,
-    ) -> Result<Value, DomainError>;
-
-    /// Submission-gateway report intake (`POST /api/admin/goldbach/report`,
-    /// #416 A second cut).
-    async fn goldbach_report(&self, body: Value) -> Result<Value, DomainError>;
-
-    /// Task certificate view (`GET /api/tasks/{task_id}/certificate`, #416 A
-    /// second cut); `viewer` carries the retired `_task` authorization.
-    async fn goldbach_certificate(
-        &self,
-        task_id: &str,
-        download: bool,
-        viewer: &pm_domain::CertificateViewer,
-    ) -> Result<Value, DomainError>;
-
-    /// Task credits view (`GET /api/tasks/{task_id}/credits`, #416 A second
-    /// cut).
-    async fn goldbach_credits(&self, task_id: &str) -> Result<Value, DomainError>;
+    /// Task contributor credits view (`GET /api/tasks/{task_id}/credits`).
+    async fn task_credits(&self, task_id: &str) -> Result<Value, DomainError>;
 
     async fn create_task(
         &self,
@@ -328,7 +273,7 @@ pub trait PlannerControlService: Send + Sync {
 
 /// Runtime settings admin boundary consumed by `GET`/`POST /api/admin/settings`
 /// (#416 B admin settings surface). Implemented in the composition root
-/// (`pm-host`) over `pm_service::RuntimeSettingsService`, keeping `pm-router`
+/// (`pm-host`) over `pm_service::AdminSettingsService`, keeping `pm-router`
 /// free of `pm-data`.
 #[async_trait]
 pub trait SettingsControlService: Send + Sync {

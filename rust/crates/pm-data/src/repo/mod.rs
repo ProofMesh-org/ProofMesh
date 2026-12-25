@@ -4,7 +4,6 @@ mod auth;
 mod cluster;
 mod contribution;
 mod external_verifier;
-mod goldbach;
 mod live_cache;
 mod merge;
 pub use merge::{MergeNode, MergeTask};
@@ -19,10 +18,6 @@ pub use account::{AccountAdminRepository, SchemaMigrationRepository};
 pub use auth::AuthRepository;
 pub use cluster::ClusterRepository;
 pub use external_verifier::ExternalVerifierRepository;
-pub use goldbach::{
-    GoldbachCandidate, GoldbachCertificateRow, GoldbachCreditRow, GoldbachEvidenceRepository,
-    GoldbachModuleManifest, GoldbachReadRepository, GoldbachTaskSnapshot,
-};
 /// Service policy evaluated against the locked node's task receipts for C/U claims.
 pub type SkeletonEligibility<'a> = dyn Fn(&SkeletonHoleReceipt) -> bool + Send + Sync + 'a;
 

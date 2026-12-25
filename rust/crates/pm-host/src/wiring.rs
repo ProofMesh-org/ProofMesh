@@ -18,8 +18,8 @@ use pm_data::{
 };
 use pm_domain::{
     AdminMemberTokenRecord, AdminSetting, CreatePatInput, CreateTaskInput, CreatedPat, DomainError,
-    ForceReleaseNodeResult, GitHubAccountRead, GoldbachCatalogue, MaintenanceState,
-    MemberPatRecord, MigrationCheckReport, MigrationDefinition, PlannerActor, ProverAttachResult,
+    ForceReleaseNodeResult, GitHubAccountRead, MaintenanceState, MemberPatRecord,
+    MigrationCheckReport, MigrationDefinition, PlannerActor, ProverAttachResult,
     ProverConfigureCommand, ProverInstancesSnapshot, ProverPulseResult, PublishNoticeInput,
     RejectReplanProposalInput, RejectReplanProposalResult, ReplanProposalDetail, RuntimeInfo,
     SetNodeGuidanceResult, SetNodeRoutingInput, SetNodeRoutingResult, SiteNoticeRecord,
@@ -33,7 +33,6 @@ use pm_router::{
 use pm_service::account::sha256_hex;
 use pm_service::account::web::{GitHubOAuthClient, GitHubWebApi, GitHubWebService, WebFlow};
 use pm_service::auth::{sha256_bearer, AuthContext, AuthService, Credentials, ReadRoute};
-use pm_service::goldbach::{GoldbachGatewayService, GoldbachGatewaySurface};
 use pm_service::live::tiers::TierConfig;
 use pm_service::live::LiveSnapshot;
 use pm_service::mcp::{McpConfig, McpOutcome, McpSession, RepositoryPlannerTools};
@@ -46,8 +45,7 @@ use serde_json::Value;
 use tokio::sync::watch;
 
 use crate::background::{
-    spawn_reclaimer_loop, spawn_reflux_congestion_loop, spawn_task_breaker_loop,
-    spawn_verifier_reconciler_loop, BackgroundTasks, HostTelemetry,
+    spawn_reclaimer_loop, spawn_verifier_reconciler_loop, BackgroundTasks, HostTelemetry,
 };
 use crate::config::{runtime_info, token_config, HealthExtras, HostConfig};
 
@@ -131,48 +129,6 @@ impl<R, S> RegistryService<R, S> {
             })),
             health_extras,
         }
-    }
-
-    /// #726 sync-health slice; fail-closed when the host did not wire a
-    /// sync-health repository (mock registries without a Goldbach pool).
-    fn sync_health_service(
-        &self,
-    ) -> Result<&dyn pm_data::GoldbachSyncHealthRepository, DomainError> {
-        self.registry
-            .sync_health
-            .as_ref()
-            .ok_or_else(|| {
-                DomainError::ServiceUnavailable("goldbach sync health service is not wired".into())
-            })
-            .map(std::sync::Arc::as_ref)
-    }
-
-    /// #726 reflux congestion slice; fail-closed when the host did not wire a
-    /// reflux repository (mock registries without a Goldbach pool).
-    fn reflux_congestion_service(
-        &self,
-    ) -> Result<&dyn pm_data::RefluxCongestionRepository, DomainError> {
-        self.registry
-            .reflux_congestion
-            .as_ref()
-            .ok_or_else(|| {
-                DomainError::ServiceUnavailable(
-                    "goldbach reflux congestion service is not wired".into(),
-                )
-            })
-            .map(std::sync::Arc::as_ref)
-    }
-
-    /// #726 task-breaker slice; fail-closed when the host did not wire a
-    /// breaker repository (mock registries without a Goldbach pool).
-    fn task_breaker_service(&self) -> Result<&dyn pm_data::TaskBreakerRepository, DomainError> {
-        self.registry
-            .task_breaker
-            .as_ref()
-            .ok_or_else(|| {
-                DomainError::ServiceUnavailable("goldbach task breaker service is not wired".into())
-            })
-            .map(std::sync::Arc::as_ref)
     }
 }
 
@@ -290,10 +246,6 @@ impl ReadService for UnwiredReadService {
         _now: f64,
         _query: &pm_service::dispatch::DispatchQuery,
     ) -> Result<Value, DomainError> {
-        Err(unwired())
-    }
-
-    async fn sync_health(&self, _auth: &AuthContext) -> Result<Value, DomainError> {
         Err(unwired())
     }
 }

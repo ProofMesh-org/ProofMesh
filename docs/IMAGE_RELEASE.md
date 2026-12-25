@@ -120,10 +120,10 @@ docker buildx build \
   -f deploy/Dockerfile.verifier \
   --build-context worker_bundle="$worker_bundle" \
   -t verifier:basic \
-  /path/to/goldbach-proofs/lean
+  /path/to/lean-project
 ```
 
-不传 `--build-arg GOLDBACH_COMMIT` 时 `basic` 对整项目执行 `lake build`；要按官方目标构建，同时传 `GOLDBACH_COMMIT`（40 位提交）、`GOLDBACH_MANIFEST_SHA256` 与空格分隔的 `COMMUNITY_TARGETS`。`heavy` 需要先取出 `basic` 阶段产出的预热树，再把它当作 `prewarmed` 上下文：
+不传 `--build-arg LAKE_PREBUILD_TARGETS` 时 `basic` 对整项目执行 `lake build`；按需预构建指定模块并做清单校验时，可传 `PROJECT_REVISION`（40 位提交，可选）、`LAKE_MANIFEST_SHA256`（可选，核验 `lake-manifest.json`）与空格分隔的 `LAKE_PREBUILD_TARGETS`（可选，每个目标须为合法 Lean 模块标识符）。`heavy` 需要先取出 `basic` 阶段产出的预热树，再把它当作 `prewarmed` 上下文：
 
 ```sh
 container=$(docker create verifier:basic)
@@ -139,7 +139,7 @@ docker buildx build \
   --build-context worker_bundle="$worker_bundle" \
   --build-context prewarmed=prewarmed \
   -t verifier:heavy \
-  /path/to/goldbach-proofs/lean
+  /path/to/lean-project
 ```
 
 手动构建注意事项：
@@ -278,7 +278,7 @@ cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin ima
 手动构建约定：
 
 - 部署时用小写 `name@sha256:<digest>` 固定镜像。
-- 记录所有改变镜像内容的输入（Lean 提交、`deploy/Dockerfile.verifier` 指纹、`COMMUNITY_TARGETS`、预热模块列表）。
+- 记录所有改变镜像内容的输入（Lean 提交、`deploy/Dockerfile.verifier` 指纹、`LAKE_PREBUILD_TARGETS`、预热模块列表）。
 - 构建上下文中不得包含 `.git` 或凭据文件。
 - 两个架构的预热产物各自构建，不跨架构复用；`deploy/Dockerfile.verifier` 会断言上下文 `lean-toolchain` 与 `ARG LEAN_VERSION` 一致。
 
@@ -323,7 +323,7 @@ cargo test --locked --manifest-path independent-verifier/Cargo.toml -p pm-worker
 | 现象 | 原因 |
 | :--- | :--- |
 | `RUN test "$(cat lean-toolchain)"` 失败 | 构建上下文的 `lean-toolchain` 与 `deploy/Dockerfile.verifier` 的 `ARG LEAN_VERSION` 不一致；同步修改 `LEAN_VERSION`、`LEAN_SHA256`、`LEAN_ARM64_SHA256` |
-| `sha256sum -c` 失败 | `GOLDBACH_MANIFEST_SHA256` 与上下文 `lake-manifest.json` 不符 |
+| `sha256sum -c` 失败 | `LAKE_MANIFEST_SHA256` 与上下文 `lake-manifest.json` 不符 |
 | `COPY --from=prewarmed` 阶段报错或产物为空 | `basic` 阶段未产出 `.lake/build/lib/lean/`，或 `prewarmed` 目录为空 |
 | arm64 构建超时 / `exec format error` | 未启用 QEMU，或缓存下载链路受限 |
 | GHCR `403` / `404` | token 缺 `packages: write`、包未设为 Public，或镜像路径含大写 |
