@@ -121,9 +121,9 @@ JSON-RPC `-32003`，绝不放宽权限）。
   - `decompose_node`：`mode` 为 `skeleton` / `refinement`（对应 `submit_skeleton` / `submit_refinement`，仍受 `native_decomposition` 门控）。`refinement`（含旧别名 `submit_refinement`）可选传 `keep_child_id`，必须是本次 `child_specs` 新建子节点之一的 `node_id`，不得指向 `shared_child_ids` 或其他节点；成功时在同一事务内按拆分保留租约的资格、并发上限与租约治理，由原提交者为该新子节点取得租约，回包沿用 `kept_claim`（含新 `node_id` 与当前 `lease_epoch`），其他共享节点和他人租约不变。保留失败沿用默认 `rollback`，明确返回错误并回滚整个拆分；`keep_hole` 与 `keep_fallback` 仅属于 `skeleton`，`refinement` 明确拒绝 `keep_hole` 和非 `rollback` 的 `keep_fallback`（`"rollback"` 为默认值，可省略）；`skeleton` 传入 `keep_child_id` 也会被拒绝。`keep_child_id` 参与规范请求摘要。
   - `save_checkpoint`：保存纯文本或结构化断点并可选释放租约。
   - `report_failure`：上报结构化负缓存失败证据并默认释放租约。
-  - `search_knowledge`：`scope` 仅保留 `lemmas`（对应 `search_verified_lemmas`）；原 `signatures` / `imports` / `toolkit` 已退役，请改用 `GET /api/v4/projects/{project}/knowledge`。
+  - `search_knowledge`：`scope` 仅保留 `lemmas`（对应 `search_verified_lemmas`，必填 `query`）；原 `signatures` / `imports` / `toolkit` 已退役，请改用 `GET /api/v4/projects/{project}/knowledge`。
 - **共享读写与协作（5，Prover+，按视图/动作强制 RBAC）**：
-  - `list_work`：`view` 为 `open_nodes`（Prover+，原 `list_open_nodes`）、`tasks`（仅 Planner+，原 `list_tasks`）、`dispatch_queue`（仅 Planner+，原 `get_dispatch_queue`，支持 `required_tags` 全匹配筛选）。
+  - `list_work`：`view` 为 `open_nodes`（Prover+，原 `list_open_nodes`，必填 `task_id`）、`tasks`（仅 Planner+，原 `list_tasks`）、`dispatch_queue`（仅 Planner+，原 `get_dispatch_queue`，支持 `required_tags` 全匹配筛选）。
   - `inspect_task`：`view` 为 `failures`（Prover+，原 `list_failure_history`）、`summary` / `overview` / `merged`（仅 Planner+，对应 `get_task_summary` / `get_task_overview` / `get_merged_proof`）。
   - `task_notes`：`action` 为 `list` / `post`（对应 `list_notes` / `post_note`；`kind="planner_broadcast"` 仍需 Planner+）。
   - `notices`：`action` 为 `list` / `ack`（对应 `list_global_notices` / `acknowledge_global_notice`）。
