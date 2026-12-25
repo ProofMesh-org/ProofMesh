@@ -114,6 +114,43 @@ async fn node_detail_and_guidance(pool: &PgPoolHandle, repo: &PgRepositories) {
     ));
 }
 
+async fn check_overview_fragment_bytes(pool: &PgPoolHandle, repo: &PgRepositories) {
+    for statement in [
+        "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend)
+         VALUES ('capacity','Capacity','True','[]','lean')",
+        "INSERT INTO nodes(task_id,node_id,parent_node_id,status,statement,imports,
+                           verified_body,verified_helpers,glue_proof,glue_helpers)
+         VALUES ('capacity','cap-root',NULL,'DECOMPOSED','True','[]','old','old','∀','α'),
+                ('capacity','cap-child','cap-root','VERIFIED','True','[]','λ','β','old','old'),
+                ('capacity','cap-old','cap-root','PRUNED','True','[]','old','old','old','old')",
+    ] {
+        sqlx::query(statement).execute(pool.pool()).await.unwrap();
+    }
+    let sizes = |bundle: pm_domain::TaskOverviewBundle| {
+        bundle
+            .nodes
+            .iter()
+            .map(|n| n.assembly_fragment_bytes)
+            .collect::<Vec<_>>()
+    };
+    let before = repo
+        .get_task_overview_bundle("capacity", 100.)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(sizes(before), [5, 4, 0]);
+    sqlx::query("UPDATE nodes SET version=version+1, status='OPEN' WHERE node_id='cap-child'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    let after = repo
+        .get_task_overview_bundle("capacity", 101.)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(sizes(after), [5, 0, 0]);
+}
+
 async fn exercise(config: PgPoolConfig) {
     let pool = PgPoolHandle::connect(&config).await.unwrap();
     pool.health_check().await.unwrap();
@@ -269,6 +306,8 @@ async fn exercise(config: PgPoolConfig) {
     );
     assert!(matches!(DataError::from(e), DataError::Unavailable(_)));
     tx.rollback().await.unwrap();
+
+    check_overview_fragment_bytes(&pool, &repo).await;
 
     let mut tx = pool.begin_read_write().await.unwrap();
     let e = sqlx::query("INSERT INTO host_maintenance(singleton) VALUES ($1)")
