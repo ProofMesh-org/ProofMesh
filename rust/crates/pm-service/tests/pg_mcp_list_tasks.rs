@@ -458,7 +458,7 @@ async fn replan_requires_checked_glue_and_rejects_repeated_reviews() {
         .await
         .unwrap();
     assert_eq!(count, 0);
-    sqlx::query("INSERT INTO replan_proposals(proposal_id,task_id,target_node_id,proposer_member,child_specs,glue_proof,rationale,target_version,created_at) VALUES ('p','r','n','Ada','[]','fixture','test',1,1)").execute(pool.pool()).await.unwrap();
+    sqlx::query("INSERT INTO replan_proposals(proposal_id,task_id,target_node_id,proposer_member,child_specs,glue_proof,rationale,target_version,created_at) VALUES ('p','r','n','Ada','[{\"node_id\":\"n_c1\",\"statement\":\"True\"}]','exact n_c1','test',1,1)").execute(pool.pool()).await.unwrap();
     let planner_svc = pm_service::PlannerWriteService::new(repo.clone());
     let actor = |who: &str| PlannerActor {
         role: "planner".into(),
