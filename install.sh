@@ -10,7 +10,7 @@ install_proofmesh() (
     origin='__ORIGIN__'
     artifacts=$origin
     case "$origin" in
-        __*) origin=https://proofmesh.atan2.cc
+        __*) origin=https://proofmesh.dwknowledge.cloud
              artifacts=https://raw.githubusercontent.com/ProofMesh-org/ProofMesh/v3-dev-dist ;;
     esac
     dir="$HOME/.local/share/ProofMesh/v3-dev"
