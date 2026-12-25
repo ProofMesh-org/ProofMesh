@@ -116,9 +116,10 @@ pub(super) async fn claim_node(
     let policy = current_schedule_policy(&mut tx, req.now).await?;
 
     if !req.planner_override {
-        super::member_quota::enforce_member_limit(
+        super::member_quota::enforce_claim_gates(
             &mut tx,
             &req.member_key,
+            &req.agent_id,
             req.max_active_leases_per_member,
             req.now,
         )
@@ -336,9 +337,10 @@ pub(super) async fn claim_next_node(
         tx.commit().await?;
         return Ok(None);
     }
-    super::member_quota::enforce_member_limit(
+    super::member_quota::enforce_claim_gates(
         &mut tx,
         &req.member_key,
+        &req.agent_id,
         req.max_active_leases_per_member,
         req.now,
     )
