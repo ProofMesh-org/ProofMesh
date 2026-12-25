@@ -51,7 +51,7 @@
 | `job_id` | 标识符 `^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$` | 本次执行作业唯一标识（与 `ProofMesh-Verifier` 标识符规则对齐） |
 | `runner_kind` | `^[a-z0-9][a-z0-9_-]{1,63}$` | 执行器类型；参考实现内置 `lean4` 与 `lab_probe`，新研究台可自由扩展小写类型名而无需修改核心 Schema |
 | `params` | JSON `object` | 执行器专属参数，完整纳入 `config_sha256` |
-| `timeout_secs` | 整数 `1..=86400` | 墙钟执行超时秒数 |
+| `timeout_secs` | 整数 `1..=86400` | 墙钟执行超时秒数。`runner_kind="parity_725"` 的 Lab 仅支持 `1..=600` 秒，超出范围时 Engine 预检拒绝该参数，适配器在启动 Lab 前返回 `invalid_input`。 |
 | `resource_limits` | 严格对象（`additionalProperties: false`） | 见下表 |
 
 `resource_limits` 字段：

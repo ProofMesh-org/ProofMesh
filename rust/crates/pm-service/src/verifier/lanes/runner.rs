@@ -1,4 +1,4 @@
-//! Domain-agnostic `runner-v1` delivery assembly (`C-024`, `DEC-08` Option A).
+//! `runner-v1` delivery assembly (`C-024`, `DEC-08` Option A).
 //!
 //! Anchors `runner_kind`, `timeout_secs`, `resource_limits`, and locked
 //! `params` strictly to authoritative `pm_work_items.spec["runner_v1"]`.
@@ -17,6 +17,8 @@ const MAX_RUNNER_PAYLOAD_BYTES: usize = 1_048_576;
 const MIN_MEMORY_MB: u64 = 16;
 const MAX_MEMORY_MB: u64 = 1_048_576;
 const MAX_TIMEOUT_SECS: u64 = 86_400;
+// pm-parity-lab run rejects longer timeouts before executing a job.
+const PARITY_LAB_MAX_TIMEOUT_SECS: u64 = 600;
 const MIN_OUTPUT_BYTES: u64 = 1_024;
 const MAX_OUTPUT_BYTES: u64 = 1_073_741_824;
 
@@ -134,14 +136,22 @@ fn frozen_runner(work_spec: &Value) -> Result<Option<FrozenRunner<'_>>, DomainEr
             "invalid work_spec.runner_v1.runner_kind".into(),
         ));
     };
+    let timeout_cap = match runner_kind {
+        "parity_725" => Some(PARITY_LAB_MAX_TIMEOUT_SECS),
+        _ => None,
+    };
+    let max_timeout_secs = timeout_cap.unwrap_or(MAX_TIMEOUT_SECS);
     let Some(timeout_secs) = runner
         .get("timeout_secs")
         .and_then(Value::as_u64)
-        .filter(|t| (1..=MAX_TIMEOUT_SECS).contains(t))
+        .filter(|t| (1..=max_timeout_secs).contains(t))
     else {
-        return Err(DomainError::BadRequest(
-            "invalid work_spec.runner_v1.timeout_secs".into(),
-        ));
+        return Err(DomainError::BadRequest(match timeout_cap {
+            Some(max) => format!(
+                "invalid work_spec.runner_v1.timeout_secs for {runner_kind}: expected integer in 1..={max}"
+            ),
+            None => "invalid work_spec.runner_v1.timeout_secs".into(),
+        }));
     };
     let limits = validate_resource_limits(runner.get("resource_limits").unwrap_or(&Value::Null))?;
     let Some(locked_params) = runner.get("params").and_then(Value::as_object) else {
@@ -261,6 +271,8 @@ pub fn assemble_delivery_runner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod timeout;
 
     fn sample_req(content: &str) -> VerifierRequestEnvelope {
         VerifierRequestEnvelope {
