@@ -1,17 +1,13 @@
 #[test]
 fn reserve_external_job_rechecks_existing_key_after_node_lock_before_insert() {
-    let source = include_str!("../external_verifier.rs");
-    let impl_start = source
-        .find("impl ExternalVerifierRepository for PgRepositories")
-        .expect("PgRepositories impl present");
-    let impl_body = &source[impl_start..];
-    let fn_start = impl_body
-        .find("async fn reserve_external_job(")
+    let source = include_str!("mcp_jobs.rs");
+    let fn_start = source
+        .find("pub(super) async fn reserve_external_job(")
         .expect("reserve_external_job impl present");
-    let fn_end = impl_body[fn_start..]
-        .find("async fn replace_decomposition_plan(")
+    let fn_end = source[fn_start..]
+        .find("pub(super) async fn replace_decomposition_plan(")
         .expect("reserve_external_job end boundary");
-    let body = &impl_body[fn_start..fn_start + fn_end];
+    let body = &source[fn_start..fn_start + fn_end];
 
     let node_lock_pos = body
         .find("FROM nodes WHERE node_id = $1 FOR UPDATE")

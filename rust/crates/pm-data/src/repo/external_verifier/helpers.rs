@@ -1,8 +1,11 @@
-use crate::DataError;
-use pm_domain::{ExternalVerificationJobRecord, LeafDependencyStatement, LeafVerificationContext};
+use crate::{DataError, PgRepositories};
+use pm_domain::{
+    DecompositionVerificationContext, ExternalVerificationJobRecord, LeafDependencyStatement,
+    LeafVerificationContext,
+};
 use serde_json::Value;
 use sqlx::{postgres::PgRow, Row};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 pub(super) const SELECT_EXTERNAL_JOB_COLUMNS: &str = "
     job_id, operation, node_id, task_id, node_version, lease_epoch,
@@ -218,36 +221,84 @@ pub(super) async fn load_leaf_context_in_tx(
     }))
 }
 
-pub(super) async fn record_delivery_verification_outcome(
-    repo: &crate::PgRepositories,
-    project_id: &str,
-    delivery_id: &str,
-    dispatch_state: &str,
-    verification_status: &str,
-    outcome: Option<&str>,
-    receipt_json: Option<&serde_json::Value>,
-) -> Result<(), DataError> {
-    let mut tx = repo.pool.begin_read_write().await?;
-    sqlx::query(
-        "UPDATE pm_delivery_verifications
-         SET dispatch_state = $3,
-             verification_status = $4,
-             outcome = $5,
-             receipt_json = $6,
-             updated_at = clock_timestamp()
-         WHERE project_id = $1 AND delivery_id = $2
-           AND dispatch_state IN ('pending_dispatch', 'dispatched')",
-    )
-    .bind(project_id)
-    .bind(delivery_id)
-    .bind(dispatch_state)
-    .bind(verification_status)
-    .bind(outcome)
-    .bind(receipt_json)
-    .execute(&mut *tx)
-    .await?;
+pub(super) async fn load_leaf_verification_context(
+    repo: &PgRepositories,
+    node_id: &str,
+) -> Result<Option<LeafVerificationContext>, DataError> {
+    let mut tx = repo.pool.begin_read_only().await?;
+    let ctx = load_leaf_context_in_tx(&mut tx, node_id).await?;
     tx.commit().await?;
-    Ok(())
+    Ok(ctx)
+}
+
+pub(super) async fn load_decomposition_verification_context(
+    repo: &PgRepositories,
+    node_id: &str,
+    shared_child_ids: &[String],
+) -> Result<Option<DecompositionVerificationContext>, DataError> {
+    let mut tx = repo.pool.begin_read_only().await?;
+    let Some(leaf) = load_leaf_context_in_tx(&mut tx, node_id).await? else {
+        tx.commit().await?;
+        return Ok(None);
+    };
+    let mut unique_shared = Vec::with_capacity(shared_child_ids.len());
+    let mut seen = BTreeSet::new();
+    for shared_id in shared_child_ids {
+        if !seen.insert(shared_id.as_str()) {
+            continue;
+        }
+        if shared_id == node_id {
+            return Err(DataError::Conflict(
+                "cannot reference parent node as its own shared child".into(),
+            ));
+        }
+        unique_shared.push(shared_id.clone());
+    }
+    let mut shared_children = Vec::with_capacity(unique_shared.len());
+    if !unique_shared.is_empty() {
+        let rows = sqlx::query(
+            "SELECT node_id, task_id, status, statement, imports
+             FROM nodes
+             WHERE node_id = ANY($1)",
+        )
+        .bind(&unique_shared)
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut by_id = HashMap::with_capacity(rows.len());
+        for row in rows {
+            let id: String = row.try_get("node_id")?;
+            let task_id: String = row.try_get("task_id")?;
+            let status: String = row.try_get("status")?;
+            let statement: String = row.try_get("statement")?;
+            let imports = decode_str_vec(&row.try_get::<String, _>("imports")?)?;
+            by_id.insert(id, (task_id, status, statement, imports));
+        }
+        for shared_id in unique_shared {
+            let Some((task_id, status, statement, imports)) = by_id.remove(&shared_id) else {
+                return Err(DataError::NotFound(format!("shared child {shared_id}")));
+            };
+            if task_id != leaf.task_id {
+                return Err(DataError::Conflict(format!(
+                    "shared child {shared_id} belongs to a different task"
+                )));
+            }
+            if status == "PRUNED" {
+                return Err(DataError::Conflict(format!(
+                    "shared child {shared_id} is PRUNED"
+                )));
+            }
+            shared_children.push(LeafDependencyStatement {
+                node_id: shared_id,
+                statement,
+                imports,
+            });
+        }
+    }
+    tx.commit().await?;
+    Ok(Some(DecompositionVerificationContext {
+        leaf,
+        shared_children,
+    }))
 }
 
 pub(super) async fn settle_decomposition(
