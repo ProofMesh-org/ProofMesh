@@ -13,6 +13,8 @@
 //!   versions are verified, and an empty recorded checksum is adopted in place;
 //! * all-or-nothing: any failure rolls the whole attempt back.
 
+mod dev_0033;
+
 use std::collections::BTreeMap;
 
 use pm_domain::{
@@ -227,6 +229,40 @@ fn execute_error(error: sqlx::Error) -> MigrationError {
     MigrationError::Execute(error.to_string())
 }
 
+fn expected_ledger(
+    bundle: &SchemaMigrationBundle,
+) -> impl Iterator<Item = (i32, &String, &String)> {
+    let base = &bundle.baseline;
+    std::iter::once((base.version, &base.name, &base.checksum)).chain(
+        bundle
+            .migrations
+            .iter()
+            .map(|m| (m.version, &m.name, &m.checksum)),
+    )
+}
+
+async fn verify_ledger(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    bundle: &SchemaMigrationBundle,
+) -> Result<(), MigrationError> {
+    let actual: Vec<(i32, String, Option<String>)> =
+        sqlx::query_as("SELECT version, name, checksum FROM schema_migrations ORDER BY version")
+            .fetch_all(&mut **tx)
+            .await
+            .map_err(execute_error)?;
+    if !actual
+        .iter()
+        .map(|(v, name, sum)| (*v, name, sum.as_ref()))
+        .eq(expected_ledger(bundle).map(|(v, name, sum)| (v, name, Some(sum))))
+    {
+        return Err(MigrationError::Drift(
+            "schema ledger does not match this release; review pending migrations before cutover"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Check the release ledger without creating a schema, adopting checksums or running DDL.
 /// Like the production receiver, require an exact match including baseline and future rows.
 pub async fn check_schema_migrations(
@@ -256,28 +292,7 @@ pub async fn check_schema_migrations(
         .execute(&mut *tx)
         .await
         .map_err(execute_error)?;
-    let actual: Vec<(i32, String, Option<String>)> =
-        sqlx::query_as("SELECT version, name, checksum FROM schema_migrations ORDER BY version")
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(execute_error)?;
-    let base = &bundle.baseline;
-    let expected = std::iter::once((base.version, &base.name, Some(&base.checksum))).chain(
-        bundle
-            .migrations
-            .iter()
-            .map(|m| (m.version, &m.name, Some(&m.checksum))),
-    );
-    if !actual
-        .iter()
-        .map(|(v, name, sum)| (*v, name, sum.as_ref()))
-        .eq(expected)
-    {
-        return Err(MigrationError::Drift(
-            "schema ledger does not match this release; review pending migrations before cutover"
-                .into(),
-        ));
-    }
+    verify_ledger(&mut tx, bundle).await?;
     tx.commit().await.map_err(execute_error)
 }
 
@@ -366,6 +381,8 @@ pub async fn apply_schema_migrations_with_lock_timeout(
             },
         );
     }
+
+    let rekeyed = dev_0033::reconcile(&mut tx, bundle, &mut recorded).await?;
 
     let baseline_recorded = recorded.contains_key(&bundle.baseline.version);
     if !baseline_recorded {
@@ -456,6 +473,11 @@ pub async fn apply_schema_migrations_with_lock_timeout(
             .execute(&mut *tx)
             .await
             .map_err(execute_error)?;
+    }
+
+    if rekeyed {
+        // Commit the legacy transition only with a complete canonical ledger.
+        verify_ledger(&mut tx, bundle).await?;
     }
 
     let highest_version: i32 =
