@@ -59,7 +59,7 @@
   - 成员通过 `/api/me/agents/*` 管理 Prover 实例槽位（`prover_instances`，每实例同时最多持有一个活跃租约；`enabled=0` 停用后禁止新领或自留子节点，在途结果仍可按原轮次结算）。
 - **模型档位资格与自留租约**：
   - 仅 S、A 档模型可执行 `decompose_node`（`skeleton` / `refinement`）；C、U 档仅可认领具备合格骨架来源（S/A 或历史 B 档回执）且非 `hard` 的初始版本骨架孔。模型分档目录、归一化与 `PROOFMESH_RUST_TIER_OVERRIDES` / `PROOFMESH_RUST_MEMBER_TIER_OVERRIDES` 覆盖规则见 [MODEL_TIERS.md](MODEL_TIERS.md)，分层派发排序见 [WORKFLOW_AND_DISPATCH.md](WORKFLOW_AND_DISPATCH.md#按模型能力分层派发)。
-  - `decompose_node` 支持在拆分事务内同批授予自留子租约（`skeleton` 的 `keep_hole` 或 `refinement` 的 `keep_child_id`）。若新子节点因继承父门槛等原因导致原提交者不再满足 `min_tier`（`KEEP_TIER_CHANGED`）、受全局调度/待命阻塞，默认回滚整个拆分；仅 `skeleton` 显式传 `keep_fallback="open"` 时可提交拆解并公开自留坑。
+  - `decompose_node` 支持在拆分事务内同批授予自留子租约（`skeleton` 的 `keep_hole` 或 `refinement` 的 `keep_child_id`）。自留与普通认领都要求任务为 `ACTIVE` 且启用派发，子节点的全部依赖为 `VERIFIED` 或 `DECOMPOSED`。任务停派（`TASK_DISPATCH_DISABLED`）、依赖未就绪（`DEPENDENCIES_NOT_READY`）、档位不符（`KEEP_TIER_CHANGED`）、全局调度或待命阻塞时，默认回滚整个拆分并保留父租约。仅 `skeleton` 显式传 `keep_fallback="open"` 时可提交拆解并让该子节点保持 `OPEN`，不授予租约。
 - **在线状态与计分口径**：
   - 心跳**绝不**续租。`member_presence` 持久化与纯内存 `PresenceTracker`（`working` / `connected`）的准确定义见 [INTERFACE_CONTRACT.md](INTERFACE_CONTRACT.md#prover-在线心跳与-working--connected-状态1093)。
   - 贡献榜总分严格为 `total_score = impact_score`、`effort_score = 0`，多窗口按冒号前成员名归并；计分明细见 [WORKFLOW_AND_DISPATCH.md](WORKFLOW_AND_DISPATCH.md#导出证明与贡献榜)。
