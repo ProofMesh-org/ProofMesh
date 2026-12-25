@@ -53,30 +53,61 @@ impl VerifierStub {
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
         let handle = thread::spawn(move || {
+            const MAX_REQUEST_BYTES: usize = 64 * 1024;
             while !thread_stop.load(Ordering::Relaxed) {
                 let Ok((mut stream, _)) = listener.accept() else {
                     thread::sleep(Duration::from_millis(5));
                     continue;
                 };
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .expect("set verifier stub read timeout");
                 let mut request = Vec::new();
                 let mut buffer = [0u8; 4096];
-                while let Ok(read) = stream.read(&mut buffer) {
+                let mut header_end = None;
+                while header_end.is_none() && request.len() < MAX_REQUEST_BYTES {
+                    let Ok(read) = stream.read(&mut buffer) else {
+                        break;
+                    };
                     if read == 0 {
                         break;
                     }
                     request.extend_from_slice(&buffer[..read]);
-                    if request.windows(4).any(|window| window == b"\r\n\r\n") {
-                        break;
-                    }
-                    if request.len() > 64 * 1024 {
-                        break;
-                    }
+                    header_end = request.windows(4).position(|window| window == b"\r\n\r\n");
                 }
-                let body = request
-                    .windows(4)
-                    .position(|window| window == b"\r\n\r\n")
-                    .map(|header_end| &request[header_end + 4..])
-                    .and_then(|body| serde_json::from_slice::<Value>(body).ok());
+                let content_length = header_end
+                    .and_then(|end| {
+                        request[..end]
+                            .split(|byte| *byte == b'\n')
+                            .find_map(|line| {
+                                let line = std::str::from_utf8(line).ok()?.trim();
+                                let (name, value) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                    })
+                    .unwrap_or(0);
+                let body_start = header_end.map_or(request.len(), |end| end + 4);
+                let body_end = body_start.saturating_add(content_length);
+                while header_end.is_some()
+                    && request.len() < body_end
+                    && request.len() < MAX_REQUEST_BYTES
+                {
+                    let Ok(read) = stream.read(&mut buffer) else {
+                        break;
+                    };
+                    if read == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buffer[..read]);
+                }
+                let body = header_end
+                    .filter(|_| content_length <= MAX_REQUEST_BYTES)
+                    .filter(|_| request.len() >= body_end)
+                    .and_then(|_| {
+                        serde_json::from_slice::<Value>(&request[body_start..body_end]).ok()
+                    });
                 let valid = body.is_some();
                 let response = if let Some(body) = body {
                     let request_id = body["request"]["request_id"]
@@ -518,8 +549,8 @@ async fn graceful_rolling_cutover_preserves_mcp_leases_checkpoints_and_live_snap
         assert_eq!(saved["replayed"], false);
         assert_live_claim(&host_a).await;
 
-        let mut host_b = Host::start(&dsn, &schema, &verifier_url).await;
         let cutover_ready = Instant::now();
+        let mut host_b = Host::start(&dsn, &schema, &verifier_url).await;
         host_b.wait_until_healthy().await;
         assert!(
             cutover_ready.elapsed() < Duration::from_secs(5),
@@ -621,7 +652,7 @@ async fn failed_candidate_startup_does_not_disrupt_active_host() {
             .local_addr()
             .expect("read invalid candidate port");
         let mut candidate = host_command(
-            "postgresql://arcane@127.0.0.1:5890/postgres?connect_timeout=1",
+            "postgresql://invalid:invalid@127.0.0.1:1/invalid?connect_timeout=1",
             "pm_candidate_missing_890",
         )
         .env("PROOFMESH_RUST_BIND", invalid_addr.to_string())
