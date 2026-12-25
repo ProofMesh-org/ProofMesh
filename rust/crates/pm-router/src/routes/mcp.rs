@@ -143,6 +143,12 @@ pub async fn mcp_handler(State(state): State<AppState>, request: Request) -> Res
         .and_then(Value::as_str);
 
     let query = Query::mcp(&rpc_method, tool_name.as_deref(), tool_view);
+    if let Some(query) = query {
+        if let Some(mut response) = state.traffic.preflight(&Method::POST, &session.auth, query) {
+            attach_mcp_headers(&mut response);
+            return response;
+        }
+    }
     let response = match mcp.dispatch_mcp(&session, &message, now).await {
         McpOutcome::NotificationAccepted => {
             if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {

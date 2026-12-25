@@ -184,6 +184,14 @@ type Reply = Result<Response, ApiError>;
 
 impl Caller {
     async fn run(self, project: &str, action: ProjectAction) -> Reply {
+        if matches!(self.method, Method::GET | Method::HEAD) && action.is_read() {
+            if let Some(response) =
+                self.traffic
+                    .preflight(&self.method, &self.auth, Query::PROJECTS)
+            {
+                return Ok(response);
+            }
+        }
         let data = self
             .api
             .execute(&self.auth, project, action)
@@ -262,6 +270,9 @@ async fn list_projects(list: Listing) -> Reply {
         return Err(ApiError::bad_request("invalid_project_query"));
     }
     let c = list.caller;
+    if let Some(response) = c.traffic.preflight(&c.method, &c.auth, Query::PROJECTS) {
+        return Ok(response);
+    }
     let data = c
         .api
         .list_projects(&c.auth, list.page)
