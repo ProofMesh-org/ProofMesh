@@ -71,7 +71,7 @@ PROOFMESH_CAPABILITIES  >  PROOFMESH_RUST_ROUTES  >  PROOFMESH_RUST_TAKEOVER  > 
 | `PROOFMESH_GITHUB_CLIENT_ID` | 无 | 否 | `config.rs` | GitHub App Client ID（须与 Secret 成对配置） |
 | `PROOFMESH_GITHUB_CLIENT_SECRET` | 无 | 是（已脱敏） | `config.rs` | GitHub App Client Secret（成对配置） |
 | `PROOFMESH_OPEN_REGISTRATION` | 除官方双域名外默认 `false` | 否 | `config.rs` | 是否开放 GitHub 自助注册（`proofmesh.atan2.cc` 与 `proofmesh.goldbach.tech` 默认 `true`） |
-| `PROOFMESH_TRUST_PROXY_HOPS` | `0` | 否 | `config.rs` | 反向代理可信跳数（限流与来源 IP 解析） |
+| `PROOFMESH_TRUST_PROXY_HOPS` | `0`（模板 `1`） | 否 | `config.rs` | 反向代理可信跳数（限流与来源 IP 解析） |
 | `PROOFMESH_RUST_BACKEND` | `lean` | 否 | `config.rs` | 验证后端标识（`lean` 或 `mock`） |
 | `PROOFMESH_RUST_BACKGROUND_TASKS` | 见右侧公式 | 否 | `config.rs` | 默认值为 `database_url.is_some() && (routes.contains(Mcp) \|\| (routes.contains(Projects) && (external_verifier.is_some() \|\| !delivery_verifiers.is_empty())))`；启停后台租约回收、外部 Verifier 对账（MCP 与 v4 交付）及按路由启用的课题快照循环 |
 | `PROOFMESH_RUST_PUBLIC_DASHBOARD` | `true` | 否 | `config.rs` | 是否允许匿名访问公开大屏只读接口 |
