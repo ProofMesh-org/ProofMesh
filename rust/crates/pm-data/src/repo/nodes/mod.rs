@@ -431,7 +431,11 @@ pub(super) const PAUSED_TAG: &str = "goldbach:catalogue-paused";
 
 #[async_trait]
 pub trait NodeWriteRepository: McpReadRepository + Send + Sync {
-    async fn claim_node(&self, req: &ClaimNodeRequest) -> Result<ClaimedNodeLease, DataError>;
+    async fn claim_node(
+        &self,
+        req: &ClaimNodeRequest,
+        eligible: &SkeletonEligibility<'_>,
+    ) -> Result<ClaimedNodeLease, DataError>;
 
     async fn claim_next_node(
         &self,
@@ -566,8 +570,12 @@ pub trait McpReadRepository: Send + Sync {
 
 #[async_trait]
 impl NodeWriteRepository for PgRepositories {
-    async fn claim_node(&self, req: &ClaimNodeRequest) -> Result<ClaimedNodeLease, DataError> {
-        claim::claim_node(self, req).await
+    async fn claim_node(
+        &self,
+        req: &ClaimNodeRequest,
+        eligible: &SkeletonEligibility<'_>,
+    ) -> Result<ClaimedNodeLease, DataError> {
+        claim::claim_node(self, req, eligible).await
     }
 
     async fn claim_next_node(

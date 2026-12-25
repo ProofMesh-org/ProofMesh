@@ -92,7 +92,11 @@ async fn exercise(config: PgPoolConfig) {
     let tasks = repo.dispatch_tasks("lean").await.unwrap();
     assert_eq!(tasks.len(), 1);
     assert_eq!(tasks[0].task_id, "t");
-    let nodes = repo.dispatch_nodes("t", 100.).await.unwrap();
+    let batch = repo
+        .dispatch_read_batch(&["t".into()], 100., true, true)
+        .await
+        .unwrap();
+    let nodes = &batch.nodes["t"];
     assert_eq!(nodes.len(), 5);
     assert_eq!(
         nodes
@@ -106,8 +110,8 @@ async fn exercise(config: PgPoolConfig) {
         nodes.iter().find(|n| n.node_id == "live").unwrap().status,
         "LEASED"
     );
-    assert!(repo.negative_cache_families("t").await.unwrap().is_empty());
-    assert!(repo.skeleton_holes("t").await.unwrap().is_empty());
+    assert!(batch.cache_families.is_empty());
+    assert!(batch.holes.is_empty());
     check_note_pages(&pool, &repo).await;
     live_snapshot::consistent_across_write(&pool).await;
 

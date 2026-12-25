@@ -138,7 +138,11 @@ impl McpReadRepository for StubRepo {
 
 #[async_trait::async_trait]
 impl NodeWriteRepository for StubRepo {
-    async fn claim_node(&self, _req: &ClaimNodeRequest) -> Result<ClaimedNodeLease, DataError> {
+    async fn claim_node(
+        &self,
+        _req: &ClaimNodeRequest,
+        _eligible: &pm_data::SkeletonEligibility<'_>,
+    ) -> Result<ClaimedNodeLease, DataError> {
         self.bump();
         unused()
     }
@@ -358,24 +362,15 @@ impl ClusterRepository for StubRepo {
         self.bump();
         Ok(Vec::new())
     }
-    async fn dispatch_nodes(
+    async fn dispatch_read_batch(
         &self,
-        _task_id: &str,
+        _task_ids: &[String],
         _now: f64,
-    ) -> Result<Vec<DispatchNodeRow>, DataError> {
+        _include_failures: bool,
+        _include_holes: bool,
+    ) -> Result<pm_domain::DispatchReadBatch, DataError> {
         self.bump();
-        Ok(Vec::new())
-    }
-    async fn negative_cache_families(
-        &self,
-        _task_id: &str,
-    ) -> Result<Vec<(String, String)>, DataError> {
-        self.bump();
-        Ok(Vec::new())
-    }
-    async fn skeleton_holes(&self, _task_id: &str) -> Result<Vec<SkeletonHoleReceipt>, DataError> {
-        self.bump();
-        Ok(Vec::new())
+        Ok(Default::default())
     }
     async fn broadcasts_overview(&self, _now: f64) -> Result<BroadcastOverviewRaw, DataError> {
         self.bump();
@@ -396,7 +391,9 @@ impl Fixture {
         let repo = StubRepo::new();
         let mcp = McpService::new(
             repo.clone(),
-            McpConfig::default().with_presence_tracker(tracker.clone()),
+            McpConfig::default()
+                .with_presence_tracker(tracker.clone())
+                .with_planner_tools(Arc::new(fixtures::PreviewStub)),
         );
         let info = RuntimeInfo {
             service: SERVICE_NAME.to_string(),
@@ -486,21 +483,6 @@ impl Fixture {
             .await
             .expect("online section")
             .payload
-    }
-}
-
-fn member_row<'a>(snap: &'a Value, member: &str) -> Option<&'a Value> {
-    snap["online"]["provers"]["members"]
-        .as_array()?
-        .iter()
-        .find(|m| m["member"].as_str() == Some(member))
-}
-
-fn prover_state(snap: &Value, member: &str) -> Option<&'static str> {
-    match member_row(snap, member).map(|m| m["state"].as_str()) {
-        Some(Some("working")) => Some("working"),
-        Some(Some("connected")) => Some("connected"),
-        _ => None,
     }
 }
 
@@ -996,5 +978,7 @@ async fn snapshots_views_privacy_and_etag_semantics_hold() {
         "leaderboard has no online count"
     );
 }
+pub(crate) mod fixtures;
+use fixtures::{member_row, prover_state};
 mod metadata_regressions;
 mod multi_role_regressions;

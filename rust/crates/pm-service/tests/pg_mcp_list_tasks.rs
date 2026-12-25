@@ -180,6 +180,10 @@ async fn member_model_tier_controls_both_claim_paths() {
     .unwrap();
     let model = "DeepSeek/DeepSeek_Flash_1214-high";
     let rule = |tier: &str| vec![("deepseek-flash-1214".into(), tier.to_owned())];
+    let tiers = TierConfig {
+        tier_overrides: rule("C"),
+        member_tier_overrides: [("Ada".into(), rule("B"))].into(),
+    };
     let live = LiveService::new(
         (),
         (),
@@ -187,17 +191,18 @@ async fn member_model_tier_controls_both_claim_paths() {
             public_dashboard: true,
             ..Default::default()
         },
-        TierConfig {
-            tier_overrides: rule("C"),
-            member_tier_overrides: [("Ada".into(), rule("B"))].into(),
-        },
+        tiers.clone(),
     );
+    let repo = PgRepositories::new(pool.clone());
+    let planner = RepositoryPlannerTools::new(repo.clone(), "lean")
+        .with_workbench(pm_service::WorkbenchService::new(repo.clone(), tiers));
     let mcp = McpService::new(
-        PgRepositories::new(pool.clone()),
+        repo,
         McpConfig {
             model_tiers: live.model_tier_catalog(),
             ..Default::default()
-        },
+        }
+        .with_planner_tools(Arc::new(planner)),
     );
     let classify = |auth: &AuthContext| {
         live.model_tiers_for(auth, Some(model)).unwrap()["classification"].take()
@@ -518,6 +523,71 @@ async fn replan_requires_checked_glue_and_rejects_repeated_reviews() {
         "{shared_err}"
     );
 
+    pool.close().await;
+    cleanup.finish().await;
+}
+
+#[tokio::test]
+async fn skeleton_scope_agrees_for_direct_and_automatic_claims() {
+    let Some((pool, cleanup)) = fixture().await else {
+        return;
+    };
+    sqlx::raw_sql(
+        r#"INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend)
+           VALUES ('t','Demo.T','True','[]','lean'), ('u','Demo.U','True','[]','lean');
+           INSERT INTO nodes(task_id,node_id,status,statement,imports,difficulty,version) VALUES
+           ('t','p','DECOMPOSED','True','[]','normal',1),
+           ('t','q','DECOMPOSED','True','[]','normal',1),
+           ('t','r','DECOMPOSED','True','[]','normal',1),
+           ('t','old','OPEN','True','[]','normal',1),
+           ('t','new','OPEN','True','[]','normal',1),
+           ('t','hard','OPEN','True','[]','hard',1),
+           ('t','edited','OPEN','True','[]','normal',2),
+           ('t','low','OPEN','True','[]','normal',1),
+           ('u','foreign','OPEN','True','[]','normal',1);
+           INSERT INTO contribution_sessions(task_id,node_id,lease_epoch,agent_id,member_key,model_id,started_at,last_activity_at,outcome)
+           SELECT 't',node_id,1,'maker','maker','gpt-6-luna',1,2,'DECOMPOSED' FROM nodes WHERE status='DECOMPOSED';
+           INSERT INTO submission_receipts(operation,member_id,agent_id,node_id,lease_epoch,submission_id,request_digest,result_json)
+           VALUES ('submit_skeleton','maker','maker','p',1,'1','a','{"children":[{"node_id":"new"},{"node_id":"hard"},{"node_id":"edited"},{"node_id":"foreign"}]}'),
+                  ('submit_skeleton','maker','maker','q',1,'2','b','{"author_tier":"B","holes":[{"node_id":"old"}]}'),
+                  ('submit_skeleton','maker','maker','r',1,'3','c','{"author_tier":"C","holes":[{"node_id":"low"}]}');"#,
+    ).execute(pool.pool()).await.unwrap();
+    let repo = PgRepositories::new(pool.clone());
+    let planner = Arc::new(RepositoryPlannerTools::new(repo.clone(), "lean"));
+    let service = McpService::new(repo, McpConfig::default().with_planner_tools(planner));
+    let session = McpSession::from_auth(AuthContext {
+        member_id: Some("Ada".into()),
+        primary_role: Some("prover".into()),
+        roles: BTreeSet::from(["prover".into()]),
+        ..Default::default()
+    });
+    let claim = async |model: &str, mut args: Value| {
+        args["model_id"] = json!(model);
+        let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"claim_node","arguments":args}});
+        let McpOutcome::Reply(reply) = service.dispatch(&session, &request, 1_700_000_000.).await
+        else {
+            panic!("expected MCP reply");
+        };
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        if reply["result"]["isError"] == true {
+            return Err(text.to_owned());
+        }
+        Ok(serde_json::from_str::<Value>(text).unwrap())
+    };
+    for node in ["foreign", "hard", "edited", "low"] {
+        let error = claim("glm-5.3", json!({"node_id":node})).await.unwrap_err();
+        assert!(error.contains("higher-tier skeleton"), "{node}: {error}");
+    }
+    assert_eq!(
+        claim("unknown", json!({"node_id":"old"})).await.unwrap()["node_id"],
+        "old"
+    );
+    assert_eq!(claim("glm-5.3", json!({})).await.unwrap()["node_id"], "new");
+    assert_eq!(
+        claim("unknown", json!({})).await.unwrap()["dispatched"],
+        false
+    );
     pool.close().await;
     cleanup.finish().await;
 }

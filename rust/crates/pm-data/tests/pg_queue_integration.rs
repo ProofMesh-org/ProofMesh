@@ -205,25 +205,51 @@ async fn claim_caps_initial_lease_and_renew_never_shrinks() {
     .execute(pool.pool())
     .await
     .unwrap();
+    sqlx::query(
+        "INSERT INTO nodes(task_id, node_id, status, statement, imports, claimed_by,
+                           lease_epoch, lease_expires_at, session_deadline_at,
+                           max_verify_attempts, token_budget, verify_attempts_used)
+         VALUES ('t-lease', 'n-ranked-first', 'LEASED', 'True', '[]', 'Former:1',
+                 4, $1, $2, 5, 1000, 3)",
+    )
+    .bind(t0 - 5.0)
+    .bind(t0 - 2.0)
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO contribution_sessions(
+             task_id, node_id, node_version, lease_epoch, agent_id, member_key,
+             model_id, model_family, harness, harness_version, started_at, last_activity_at
+         ) VALUES ('t-lease', 'n-ranked-first', 1, 4, 'Former:1', 'Former',
+                   'model', 'family', 'cli', '1', $1, $1)",
+    )
+    .bind(t0 - 600.0)
+    .execute(pool.pool())
+    .await
+    .unwrap();
 
     // 1. Direct claim_node caps initial lease_expires_at to initial_activity_deadline_at.
     let direct = repo
-        .claim_node(&ClaimNodeRequest {
-            node_id: "n-direct".into(),
-            agent_id: "Ada:1".into(),
-            member_key: "Ada".into(),
-            model_id: "test-model".into(),
-            model_family: "test".into(),
-            harness: "cli".into(),
-            harness_version: "1".into(),
-            lease_ttl_seconds: 1800.0,
-            initial_activity_ttl_seconds: 600.0,
-            now: t0,
-            force_takeover: false,
-            planner_override: false,
-            allowed_tiers: Vec::new(),
-            max_active_leases_per_member: Some(4),
-        })
+        .claim_node(
+            &ClaimNodeRequest {
+                node_id: "n-direct".into(),
+                agent_id: "Ada:1".into(),
+                member_key: "Ada".into(),
+                model_id: "test-model".into(),
+                model_family: "test".into(),
+                harness: "cli".into(),
+                harness_version: "1".into(),
+                lease_ttl_seconds: 1800.0,
+                initial_activity_ttl_seconds: 600.0,
+                now: t0,
+                force_takeover: false,
+                planner_override: false,
+                allowed_tiers: Vec::new(),
+                max_active_leases_per_member: Some(4),
+            },
+            &|_| false,
+        )
         .await
         .unwrap();
     assert_eq!(direct.lease_expires_at, t0 + 600.0);
@@ -283,6 +309,28 @@ async fn claim_caps_initial_lease_and_renew_never_shrinks() {
     let auto = repo
         .claim_next_node(&ClaimNextNodeRequest {
             task_ids: Some(vec!["t-lease".into()]),
+            exclude_task_ids: Vec::new(),
+            required_tags: Vec::new(),
+            candidates: (0..128)
+                .map(|index| pm_domain::ClaimCandidate {
+                    node_id: format!("missing-{index}"),
+                    version: 1,
+                })
+                .chain([
+                    pm_domain::ClaimCandidate {
+                        node_id: "n-auto".into(),
+                        version: 999,
+                    },
+                    pm_domain::ClaimCandidate {
+                        node_id: "n-ranked-first".into(),
+                        version: 1,
+                    },
+                    pm_domain::ClaimCandidate {
+                        node_id: "n-auto".into(),
+                        version: 1,
+                    },
+                ])
+                .collect(),
             agent_id: "Ada:2".into(),
             member_key: "Ada".into(),
             model_id: "test-model".into(),
@@ -297,10 +345,69 @@ async fn claim_caps_initial_lease_and_renew_never_shrinks() {
         })
         .await
         .unwrap()
-        .expect("claim_next_node should lease n-auto");
-    assert_eq!(auto.node_id, "n-auto");
+        .expect("claim_next_node should honor preview ranking");
+    assert_eq!(auto.node_id, "n-ranked-first");
+    assert_eq!(auto.lease_epoch, 5);
     assert_eq!(auto.lease_expires_at, t0 + 600.0);
     assert_eq!(auto.initial_activity_deadline_at, Some(t0 + 600.0));
+    let budgets: (Option<f64>, Option<i32>, Option<i64>, i32) = sqlx::query_as(
+        "SELECT session_deadline_at, max_verify_attempts, token_budget, verify_attempts_used
+         FROM nodes WHERE node_id='n-ranked-first'",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(budgets, (None, None, None, 0));
+    let prior_session: String = sqlx::query_scalar(
+        "SELECT outcome FROM contribution_sessions
+         WHERE node_id='n-ranked-first' AND lease_epoch=4",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(prior_session, "EXPIRED");
+
+    sqlx::query(
+        "INSERT INTO tasks(task_id, module_name, frozen_statement, imports, backend, tags)
+         VALUES ('t-filter', 'Demo.Filter', 'True', '[]', 'lean', '[\"alpha\"]')",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO nodes(task_id, node_id, status, statement, imports)
+         VALUES ('t-filter', 'n-filter', 'OPEN', 'True', '[]')",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    let filtered = repo
+        .claim_next_node(&ClaimNextNodeRequest {
+            task_ids: None,
+            exclude_task_ids: vec!["t-filter".into()],
+            required_tags: vec!["alpha".into()],
+            candidates: vec![pm_domain::ClaimCandidate {
+                node_id: "n-filter".into(),
+                version: 1,
+            }],
+            agent_id: "Ada:3".into(),
+            member_key: "Ada".into(),
+            model_id: "test-model".into(),
+            model_family: "test".into(),
+            harness: "cli".into(),
+            harness_version: "1".into(),
+            allowed_tiers: Vec::new(),
+            lease_ttl_seconds: 1800.0,
+            initial_activity_ttl_seconds: 600.0,
+            now: t0,
+            max_active_leases_per_member: Some(4),
+        })
+        .await
+        .unwrap();
+    assert!(
+        filtered.is_none(),
+        "exclusion wins over preferred task and candidate list"
+    );
 
     pool.close().await;
     test_schema::drop(&dsn, &schema).await;

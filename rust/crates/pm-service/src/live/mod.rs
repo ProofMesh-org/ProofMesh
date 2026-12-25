@@ -32,7 +32,7 @@ pub enum LiveSections {
 /// The HTTP and MCP readers share the host's rules and redaction inputs.
 #[derive(Clone, Default)]
 pub struct ModelTierCatalog {
-    tiers: Arc<TierConfig>,
+    pub(crate) tiers: Arc<TierConfig>,
     secrets: Arc<[String]>,
 }
 
@@ -835,24 +835,14 @@ mod leaderboard_tests {
         ) -> Result<Vec<pm_domain::DispatchTaskRow>, DataError> {
             Ok(Vec::new())
         }
-        async fn dispatch_nodes(
+        async fn dispatch_read_batch(
             &self,
-            _task_id: &str,
+            _task_ids: &[String],
             _now: f64,
-        ) -> Result<Vec<pm_domain::DispatchNodeRow>, DataError> {
-            Ok(Vec::new())
-        }
-        async fn negative_cache_families(
-            &self,
-            _task_id: &str,
-        ) -> Result<Vec<(String, String)>, DataError> {
-            Ok(Vec::new())
-        }
-        async fn skeleton_holes(
-            &self,
-            _task_id: &str,
-        ) -> Result<Vec<pm_domain::SkeletonHoleReceipt>, DataError> {
-            Ok(Vec::new())
+            _include_failures: bool,
+            _include_holes: bool,
+        ) -> Result<pm_domain::DispatchReadBatch, DataError> {
+            Ok(Default::default())
         }
         async fn broadcasts_overview(
             &self,

@@ -23,6 +23,9 @@ pub use goldbach::{
     GoldbachCandidate, GoldbachCertificateRow, GoldbachCreditRow, GoldbachEvidenceRepository,
     GoldbachModuleManifest, GoldbachReadRepository, GoldbachTaskSnapshot,
 };
+/// Service policy evaluated against the locked node's task receipts for C/U claims.
+pub type SkeletonEligibility<'a> = dyn Fn(&SkeletonHoleReceipt) -> bool + Send + Sync + 'a;
+
 pub use nodes::{McpProverRepository, McpReadRepository, NodeWriteRepository};
 pub use planner::{PlannerWriteRepository, RuntimeSettingsRepository};
 use pm_domain::*;
