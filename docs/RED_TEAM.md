@@ -1,4 +1,6 @@
-# 红队审计（Red Team）
+# 红队审计（Red Team · 历史归档）
+
+> **状态（Cutover-4C）**：旧版 `run_red_team_audit`（MCP）、`GET /api/tasks/<task_id>/red-team`（REST）与 `proofmesh red-team`（CLI）均已随 Cutover-4C 退役并从 `pm-host` 移除。拆题与证明卫生硬守卫现已内建于原生 `pm_domain::reflector`、`pm_service::mcp::skeleton` 与独立 `ProofMesh-Verifier` 流水线。本文仅保留为历史设计档案。
 
 红队审计是一个**确定性的、只读的**审查层：它不重新证明任何东西——Lean 仍然是证明正确性的唯一权威——它审的是 Lean 看不到的东西：
 

@@ -77,16 +77,103 @@ def test_cluster_gate_retries_only_one_timeout(monkeypatch):
 
 def test_production_contract():
     pins = plan.plan(ROOT)
+    wb = json.loads((ROOT / "tests/cross_repo/workbenches-v1.json").read_text(encoding="utf-8"))
+    assert pins["verifier"] == wb["verifier"]["commit"]
     assert pins["image"].endswith((ROOT / "deploy/verifier/release-tag").read_text().strip())
     workflow = yaml.load((ROOT / ".github/workflows/production.yml").read_text(), Loader=yaml.BaseLoader)
     assert workflow["on"]["push"]["branches"] == ["main"]
     assert workflow["permissions"] == {"contents": "read"}
     jobs = workflow["jobs"]
+    assert jobs["plan"]["outputs"]["verifier"] == "${{ steps.plan.outputs.verifier }}"
     assert jobs["publish"]["environment"] == "production"
     assert "github.event_name == 'push'" in jobs["publish"]["if"]
     assert "release-gate" in jobs["publish"]["needs"]
     assert set(jobs["release-gate"]["needs"]) == {"core", "rust", "integration", "web"}
     assert set(jobs["integration"]["needs"]) == {"plan", "host", "client"}
+
+
+def test_plan_check_bom_rejects_drift(tmp_path):
+    for rel in (
+        "deploy/production/release.json",
+        "deploy/verifier/release-tag",
+        "deploy/verifier/compose.yml",
+        "tests/cross_repo/workbenches-v1.json",
+        ".github/workflows/participant-v3.yml",
+        ".github/workflows/participant-image.yml",
+        ".github/workflows/workbench-cross-repo.yml",
+    ):
+        dst = tmp_path / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes((ROOT / rel).read_bytes())
+
+    assert plan.check_bom(tmp_path)["verifier"] == plan.plan(tmp_path)["verifier"]
+
+    # 1. Verifier commit mismatch between release.json and workbenches-v1.json.
+    wb_path = tmp_path / "tests/cross_repo/workbenches-v1.json"
+    orig_wb = wb_path.read_text(encoding="utf-8")
+    wb = json.loads(orig_wb)
+    wb["verifier"]["commit"] = "0" * 40
+    wb_path.write_text(json.dumps(wb), encoding="utf-8")
+    with pytest.raises(ValueError, match="workbenches-v1.json verifier.commit"):
+        plan.check_bom(tmp_path)
+    wb_path.write_text(orig_wb, encoding="utf-8")
+
+    # 2. Floating goldbach-proofs refs/heads/main in participant-image.yml.
+    pimg_path = tmp_path / ".github/workflows/participant-image.yml"
+    orig_pimg = pimg_path.read_text(encoding="utf-8")
+    pimg_path.write_text(
+        orig_pimg + "\n# git ls-remote https://github.com/ProofMesh-org/goldbach-proofs.git refs/heads/main\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="floating goldbach-proofs"):
+        plan.check_bom(tmp_path)
+    pimg_path.write_text(orig_pimg, encoding="utf-8")
+
+    # 3. Hardcoded ProofMesh-Verifier 40-hex ref in workbench-cross-repo.yml (fetch or checkout).
+    wcr_path = tmp_path / ".github/workflows/workbench-cross-repo.yml"
+    orig_wcr = wcr_path.read_text(encoding="utf-8")
+    assert 'ProofMesh-Verifier.git "$sha"' in orig_wcr
+    wcr_path.write_text(
+        orig_wcr.replace(
+            'ProofMesh-Verifier.git "$sha"',
+            "ProofMesh-Verifier.git " + "3" * 40,
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="resolve ProofMesh-Verifier from workbenches-v1.json"):
+        plan.check_bom(tmp_path)
+    wcr_path.write_text(
+        orig_wcr + "\n# repository: ProofMesh-org/ProofMesh-Verifier\n# comment\n# ref: " + "3" * 40 + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="resolve ProofMesh-Verifier from workbenches-v1.json"):
+        plan.check_bom(tmp_path)
+    wcr_path.write_text(orig_wcr, encoding="utf-8")
+
+    # 4. Invalid goldbach_baseline repo in release.json.
+    rel_path = tmp_path / "deploy/production/release.json"
+    orig_rel = rel_path.read_text(encoding="utf-8")
+    rel = json.loads(orig_rel)
+    rel["goldbach_baseline"]["repo"] = "evil-org/goldbach-proofs"
+    rel_path.write_text(json.dumps(rel), encoding="utf-8")
+    with pytest.raises(ValueError, match="invalid goldbach_baseline pin"):
+        plan.check_bom(tmp_path)
+    rel_path.write_text(orig_rel, encoding="utf-8")
+
+    # 5. Re-introducing retired :participant-v1 alias in participant-image.yml (DEC-29).
+    pimg_path.write_text(
+        orig_pimg + '\n          docker buildx imagetools create -t "$IMAGE:participant-v1" "$IMAGE@sha256:0"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="retired :participant-v1 alias"):
+        plan.check_bom(tmp_path)
+    pimg_path.write_text(orig_pimg, encoding="utf-8")
+
+    # 6. Orphan SHA prefix in workflow or BOM (PR-W4-04).
+    pimg_path.write_text(orig_pimg + "\n# ref: 120c92f0\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="orphan commit prefix"):
+        plan.check_bom(tmp_path)
+    pimg_path.write_text(orig_pimg, encoding="utf-8")
 
 
 def test_delivery_release_uses_a_separate_kit_and_explicit_smoke():
@@ -102,9 +189,7 @@ def test_delivery_release_uses_a_separate_kit_and_explicit_smoke():
     package = next(s["run"] for s in build["steps"] if "verifier-lanes/package.sh" in s.get("run", ""))
     assert 'release-stage/worker/pm-worker' in package and 'independent-verifier/target/' in package
     assert "pm-verifier-server" in package
-    single = job("deploy-production-host", "deploy")
-    assert single["env"]["EXPECTED_VERIFY_LANES"] == "${{ vars.PRODUCTION_VERIFY_LANES }}"
-    assert "check_verifier_lanes.sh" in single["steps"][-1]["run"]
+    assert not (ROOT / ".github/workflows/deploy-production-host.yml").exists()
     publish = job("production", "publish")
     assert publish["steps"][-1]["env"]["EXPECTED_VERIFY_LANES"] == "${{ vars.PRODUCTION_VERIFY_LANES }}"
     commands = (ROOT / "deploy/production/publish.sh").read_text(encoding="utf-8")
@@ -605,7 +690,7 @@ def test_receive_writes_host_env_and_retention_protects_web_release(tmp_path, mo
     monkeypatch.setattr(receive, "check_smoke_identity", lambda: None)
     monkeypatch.setattr(receive, "preflight", lambda _stage: None)
     monkeypatch.setattr(receive, "require_space", lambda *_a: None)
-    monkeypatch.setattr(receive, "activate", lambda _comp, _target: None)
+    monkeypatch.setattr(receive, "activate", lambda _comp, _target, **_kw: None)
 
     receive.receive(f"host {old} {new}", io.BytesIO())
     host_env = releases / new / "host.env"
@@ -1433,3 +1518,171 @@ def test_receive_fetch_sends_gzip_and_decompresses_response():
         finally:
             server.shutdown()
             thread.join()
+
+
+@linux
+def test_staging_deploy_rejects_symlinks_hardlinks_traversal_and_unexpected_paths(tmp_path):
+    """BLIND-J5-05: staging receiver rejects symlink chmod escalation & unsafe tar entries."""
+    victim = tmp_path / "victim.txt"
+    victim.write_text("secret")
+    victim.chmod(0o600)
+
+    script_text = (ROOT / "deploy" / "proofmesh-host-deploy.sh").read_text(encoding="utf-8")
+    base_dir = tmp_path / "proofmesh"
+    server_env = tmp_path / "server.env"
+    host_env = tmp_path / "pm-host.env"
+    server_env.write_text("DATABASE_URL=unused\n")
+    host_env.write_text("")
+    for old, new in {
+        'BASE_DIR="/opt/proofmesh"': f'BASE_DIR={base_dir.as_posix()!r}',
+        'SERVER_ENV="/etc/proofmesh/server.env"': f'SERVER_ENV={server_env.as_posix()!r}',
+        'HOST_ENV="/etc/proofmesh/pm-host.env"': f'HOST_ENV={host_env.as_posix()!r}',
+    }.items():
+        script_text = script_text.replace(old, new)
+    deployed_script = tmp_path / "proofmesh-host-deploy.sh"
+    _write_deploy_stub(deployed_script, script_text)
+
+    def run_tar(build_fn):
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as ar:
+            build_fn(ar)
+        return subprocess.run(
+            [str(deployed_script), "abcdef123456"],
+            input=buf.getvalue(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env={**os.environ, "PM_DEPLOY_MIN_FREE_KB": "1"},
+            check=False,
+        )
+
+    # 1. Symlink inside worker/ attempting chmod escalation on external file.
+    def add_symlink(ar):
+        info = tarfile.TarInfo("worker/pwn")
+        info.type = tarfile.SYMTYPE
+        info.linkname = str(victim)
+        ar.addfile(info)
+
+    res = run_tar(add_symlink)
+    assert res.returncode != 0
+    assert b"non-regular entry" in res.stderr
+    assert victim.stat().st_mode & 0o777 == 0o600
+
+    # 2. Hardlink entry.
+    def add_hardlink(ar):
+        info = tarfile.TarInfo("worker/hl")
+        info.type = tarfile.LNKTYPE
+        info.linkname = "bin/pm-host"
+        ar.addfile(info)
+
+    res = run_tar(add_hardlink)
+    assert res.returncode != 0
+    assert b"non-regular entry" in res.stderr
+
+    # 3. Path traversal entry.
+    def add_traversal(ar):
+        data = b"oops"
+        info = tarfile.TarInfo("../escape")
+        info.size = len(data)
+        ar.addfile(info, io.BytesIO(data))
+
+    res = run_tar(add_traversal)
+    assert res.returncode != 0
+    assert b"unsafe path" in res.stderr
+
+    # 4. Unexpected top-level entry outside allowlist.
+    def add_unexpected(ar):
+        data = b"oops"
+        info = tarfile.TarInfo("etc/evil")
+        info.size = len(data)
+        ar.addfile(info, io.BytesIO(data))
+
+    res = run_tar(add_unexpected)
+    assert res.returncode != 0
+    assert b"unexpected entry" in res.stderr
+
+
+@linux
+def test_receive_concurrent_advance_same_sha_transition_and_legacy_retention(tmp_path, monkeypatch):
+    """C-049: activate refuses concurrent host advance, same-SHA host-releases transition runs preflight, retention reports host-releases."""
+    monkeypatch.setattr(receive, "BASE", tmp_path)
+    sha_a = "a" * 40
+    sha_b = "b" * 40
+    releases = tmp_path / "releases"
+    legacy_dir = tmp_path / "host-releases"
+    backups = tmp_path / "backups"
+    releases.mkdir()
+    legacy_dir.mkdir()
+    backups.mkdir()
+
+    # Legacy host-releases/<sha_a>-ts currently backing `host` symlink.
+    legacy_active = legacy_dir / f"{sha_a[:12]}-20261220T000000Z"
+    legacy_stale = legacy_dir / f"{sha_b[:12]}-20261219T000000Z"
+    legacy_active.mkdir()
+    legacy_stale.mkdir()
+    (legacy_active / "release.json").write_text(json.dumps({"engine": sha_a}))
+    (legacy_stale / "release.json").write_text(json.dumps({"engine": sha_b}))
+    (tmp_path / "host").symlink_to(legacy_active)
+    (tmp_path / "assets").symlink_to(legacy_active)
+
+    # Retention report surfaces unprotected legacy host-releases only.
+    report = receive.retention_report()
+    assert report["review_legacy_host_releases"] == [legacy_stale.name]
+
+    # activate() refuses if live host advanced concurrently past expected_current.
+    target_b = releases / sha_b
+    target_b.mkdir()
+    (target_b / "release.json").write_text(json.dumps({"engine": sha_b}))
+    with pytest.raises(RuntimeError, match="advanced concurrently"):
+        receive.activate("host", target_b, expected_current="c" * 40)
+
+    # Same-SHA transition from host-releases/ -> releases/<sha_a> still runs preflight & activates.
+    preflight_calls = []
+    activated = []
+    monkeypatch.setattr(receive, "unpack", lambda _s, _stage: None)
+    monkeypatch.setattr(receive, "check_release", lambda _stage, _sha: None)
+    monkeypatch.setattr(receive, "check_smoke_identity", lambda: None)
+    monkeypatch.setattr(receive, "preflight", lambda stage: preflight_calls.append(stage.name))
+    monkeypatch.setattr(receive, "require_space", lambda *_a: None)
+    monkeypatch.setattr(
+        receive,
+        "activate",
+        lambda comp, target, expected_current=None: activated.append((comp, target, expected_current)),
+    )
+    receive.receive(f"host {sha_a} {sha_a}", io.BytesIO())
+    assert preflight_calls == [sha_a]
+    assert activated == [("host", releases / sha_a, sha_a)]
+
+
+@linux
+def test_retired_prod_host_deploy_stub_fails_closed_and_forwards_receive_commands(tmp_path):
+    """DEC-14 Option A: legacy bare-SHA fails closed (exit 2); valid receive.py commands forward cleanly."""
+    script = ROOT / "deploy" / "proofmesh-prod-host-deploy.sh"
+    fake_receive = tmp_path / "fake-receive"
+    _write_deploy_stub(fake_receive, '#!/bin/sh\nprintf "FORWARDED:%s\\n" "$SSH_ORIGINAL_COMMAND"\n')
+
+    # Legacy bare-SHA fails closed with exit 2.
+    legacy = subprocess.run(
+        ["bash", str(script), "a" * 40],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env={**os.environ, "PM_PRODUCTION_RECEIVE_BIN": str(fake_receive)},
+        check=False,
+    )
+    assert legacy.returncode == 2
+    assert b"Retired deploy receiver" in legacy.stderr
+
+    # Valid receive.py protocol commands forward cleanly to canonical receiver.
+    for cmd in ("status", f"host {'a' * 40} {'b' * 40}", f"assets {'b' * 40} {'b' * 40}"):
+        ok = subprocess.run(
+            ["bash", str(script)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env={
+                **os.environ,
+                "SSH_ORIGINAL_COMMAND": cmd,
+                "PM_PRODUCTION_RECEIVE_BIN": str(fake_receive),
+            },
+            check=False,
+        )
+        assert ok.returncode == 0, ok.stderr.decode()
+        assert ok.stdout.decode().strip() == f"FORWARDED:{cmd}"

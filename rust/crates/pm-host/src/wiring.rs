@@ -14,14 +14,15 @@ use pm_data::{
     queue_channel_for_schema, AccountAdminRepository, AuthRepository, ClusterRepository,
     McpProverRepository, NodeWriteRepository, PgPoolConfig, PgPoolHandle, PgRepositories,
     PgSystemRepository, PlannerWriteRepository, RuntimeSettingsRepository,
-    SchemaMigrationRepository,
+    SchemaMigrationRepository, SystemRepository, TaskRepository,
 };
 use pm_domain::{
     AdminMemberTokenRecord, AdminSetting, CreatePatInput, CreateTaskInput, CreatedPat, DomainError,
     ForceReleaseNodeResult, GitHubAccountRead, GoldbachCatalogue, MaintenanceState,
     MemberPatRecord, MigrationCheckReport, MigrationDefinition, PlannerActor, ProverAttachResult,
     ProverConfigureCommand, ProverInstancesSnapshot, ProverPulseResult, PublishNoticeInput,
-    RejectReplanProposalInput, RejectReplanProposalResult, ReplanProposalDetail, RuntimeInfo,
+    RejectReplanProposalInput, RejectReplanProposalResult, ReplanProposalDetail,
+    ReviewCountCounterexampleRequest, ReviewCountCounterexampleResult, RuntimeInfo,
     SetNodeGuidanceResult, SetNodeRoutingInput, SetNodeRoutingResult, SiteNoticeRecord,
     TaskPolicyMetadata, TaskQuery, UpdateTaskPolicyInput,
 };
@@ -40,7 +41,8 @@ use pm_service::mcp::{McpConfig, McpOutcome, McpSession, RepositoryPlannerTools}
 use pm_service::{
     AdminControlService, AdminSettingsService, GitHubAccountService, McpService,
     MetricsExportService, PatTokenService, PlannerWriteService, ProverInstanceService,
-    SchemaMigrationService, ServiceRegistry,
+    RefluxCongestionService, SchemaMigrationService, ServiceRegistry, SyncHealthService,
+    TaskBreakerService,
 };
 use serde_json::Value;
 use tokio::sync::watch;
@@ -59,6 +61,7 @@ pub struct RegistryService<R, S> {
     /// serves the same snapshot for `public_live_cache_seconds`.
     public_live_cache: Arc<[SnapshotCache; 5]>,
     health_extras: HealthExtras,
+    settings: Option<Arc<dyn SettingsControlService>>,
 }
 
 /// One anonymous public view. Concurrent readers share a single in-progress load.
@@ -130,14 +133,18 @@ impl<R, S> RegistryService<R, S> {
                 SnapshotCache::new(public_live_cache_ttl)
             })),
             health_extras,
+            settings: None,
         }
     }
 
-    /// #726 sync-health slice; fail-closed when the host did not wire a
-    /// sync-health repository (mock registries without a Goldbach pool).
-    fn sync_health_service(
-        &self,
-    ) -> Result<&dyn pm_data::GoldbachSyncHealthRepository, DomainError> {
+    pub fn with_settings(mut self, settings: Arc<dyn SettingsControlService>) -> Self {
+        self.settings = Some(settings);
+        self
+    }
+
+    /// #726 sync-health slice; fail-closed when the host did not wire the
+    /// sync-health service.
+    fn sync_health_service(&self) -> Result<&SyncHealthService, DomainError> {
         self.registry
             .sync_health
             .as_ref()
@@ -147,11 +154,9 @@ impl<R, S> RegistryService<R, S> {
             .map(std::sync::Arc::as_ref)
     }
 
-    /// #726 reflux congestion slice; fail-closed when the host did not wire a
-    /// reflux repository (mock registries without a Goldbach pool).
-    fn reflux_congestion_service(
-        &self,
-    ) -> Result<&dyn pm_data::RefluxCongestionRepository, DomainError> {
+    /// #726 reflux congestion slice; fail-closed when the host did not wire the
+    /// reflux congestion service.
+    fn reflux_congestion_service(&self) -> Result<&RefluxCongestionService, DomainError> {
         self.registry
             .reflux_congestion
             .as_ref()
@@ -163,9 +168,9 @@ impl<R, S> RegistryService<R, S> {
             .map(std::sync::Arc::as_ref)
     }
 
-    /// #726 task-breaker slice; fail-closed when the host did not wire a
-    /// breaker repository (mock registries without a Goldbach pool).
-    fn task_breaker_service(&self) -> Result<&dyn pm_data::TaskBreakerRepository, DomainError> {
+    /// #726 task-breaker slice; fail-closed when the host did not wire the
+    /// task-breaker service.
+    fn task_breaker_service(&self) -> Result<&TaskBreakerService, DomainError> {
         self.registry
             .task_breaker
             .as_ref()
@@ -587,10 +592,13 @@ where
     async fn quarantine_verifier_worker(
         &self,
         worker_id: &str,
+        member_id: Option<&str>,
         _reason: &str,
         now: f64,
     ) -> Result<usize, DomainError> {
-        self.pats.demote_quarantined_worker(worker_id, now).await
+        self.pats
+            .demote_quarantined_worker(worker_id, member_id, now)
+            .await
     }
 
     async fn publish_notice(

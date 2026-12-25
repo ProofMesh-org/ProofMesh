@@ -1,4 +1,12 @@
 {
-  "client": "7a5f01379085db687653664431fc03d395b4b392",
-  "web": "0b148b2ee09fb49943c45d24f083edba29065155"
+  "schema_version": 2,
+  "client": "bb5e74f08a3db0406605a552dd22446e10428b02",
+  "web": "401d8548785bb82e4d72d267e96f4c1e99315d08",
+  "verifier": "7f850e442b0786e39deb678f8c51d3d31b409af3",
+  "goldbach_baseline": {
+    "repo": "CGandGameEngineLearner/goldbach-proofs",
+    "commit": "1598e3408e397d4d6598fda18ad796b9ff5eec5b",
+    "lake_manifest_sha256": "417bd1396920d57f7b887c0716a110ab4cab2e66302f5f5537136009168628d0",
+    "lean_toolchain": "leanprover/lean4:v4.36.0"
+  }
 }

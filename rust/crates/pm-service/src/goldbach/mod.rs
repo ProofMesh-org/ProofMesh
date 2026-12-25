@@ -12,14 +12,14 @@
 //! `certificates.CertificateQueue.fetch`, `service.get_task_credits` and
 //! `overlays.module_manifest`.
 
+pub mod ops;
+pub use ops::{RefluxCongestionService, SyncHealthService, TaskBreakerService};
+
 use async_trait::async_trait;
-use base64::engine::general_purpose::STANDARD;
-use base64::Engine as _;
 use pm_data::{
-    DataError, GoldbachCertificateRow, GoldbachEvidenceRepository, GoldbachModuleManifest,
-    GoldbachReadRepository, RuntimeSettingsRepository,
+    DataError, GoldbachEvidenceRepository, GoldbachReadRepository, RuntimeSettingsRepository,
 };
-use pm_domain::{CertificateViewer, DomainError, RuntimeSettingRecord};
+use pm_domain::{DomainError, RuntimeSettingRecord};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -31,6 +31,7 @@ const SETTING_ACCOUNT: &str = "goldbach_account";
 const SETTING_MODE: &str = "goldbach_claim_mode";
 const SETTING_FORMAT: &str = "goldbach_submit_format";
 const SETTING_ADMIN: &str = "admin";
+pub const SETTING_GATEWAY_REPORT: &str = "goldbach_gateway_report";
 
 /// `goldbach_host.GATEWAY_STATES`.
 const GATEWAY_STATES: [&str; 12] = [
@@ -55,7 +56,6 @@ const MAX_SUMMARY_KEYS: usize = 32;
 const MAX_SUMMARY_NESTED_KEYS: usize = 16;
 const MAX_SUMMARY_TEXT_LEN: usize = 256;
 const MAX_GITHUB_LOGIN_LEN: usize = 39;
-const CERTIFICATE_AUTH_MESSAGE: &str = "certificate access requires task planner authorization";
 
 /// Router-facing boundary for the gateway read surface.
 #[async_trait]
@@ -74,17 +74,6 @@ pub trait GoldbachGatewaySurface: Send + Sync {
     /// in-memory `admin_settings.gateway_report` slot.
     async fn goldbach_report(&self, body: Value) -> Result<Value, DomainError>;
 
-    /// Task certificate view (`GET /api/tasks/<id>/certificate`, #416 A):
-    /// queue status, READY extras and the `download=1` bundle, mirroring the
-    /// retired `CertificateQueue.fetch`. `viewer` carries the `_task`
-    /// authorization (admin or named-planner membership).
-    async fn goldbach_certificate(
-        &self,
-        task_id: &str,
-        download: bool,
-        viewer: &CertificateViewer,
-    ) -> Result<Value, DomainError>;
-
     /// Task credits view (`GET /api/tasks/<id>/credits`, #416 A): per-member
     /// attribution rows, the primary model/harness selection and the
     /// acknowledgment Markdown, mirroring the retired `get_task_credits`.
@@ -95,14 +84,19 @@ pub trait GoldbachGatewaySurface: Send + Sync {
     fn latest_gateway_report(&self) -> Option<Value> {
         None
     }
+
+    /// Async replica-consistent load of the latest submission-gateway report
+    /// from persistent `runtime_settings` (`C-048`), refreshing the local cache.
+    async fn load_latest_gateway_report(&self) -> Option<Value> {
+        self.latest_gateway_report()
+    }
 }
 
 pub struct GoldbachGatewayService<R, S> {
     repo: R,
     settings: S,
     certificates_enabled: bool,
-    /// Latest normalized gateway report, mirroring the retired in-memory
-    /// `admin_settings.gateway_report` slot (process-local by design).
+    /// Synchronous read cache mirroring persisted `runtime_settings["goldbach_gateway_report"]`.
     report: Mutex<Option<Value>>,
 }
 
@@ -208,6 +202,35 @@ where
 
     async fn goldbach_report(&self, body: Value) -> Result<Value, DomainError> {
         let normalized = validate_gateway_report(&body)?;
+        let encoded = serde_json::to_string(&normalized)
+            .map_err(|err| DomainError::Internal(format!("serialize gateway report: {err}")))?;
+        const MAX_CAS_ATTEMPTS: usize = 4;
+        let mut persisted = false;
+        for attempt in 0..MAX_CAS_ATTEMPTS {
+            let expected_version = self
+                .settings
+                .read_runtime_setting(SETTING_GATEWAY_REPORT)
+                .await
+                .map_err(DataError::into_domain)?
+                .map_or(0, |record| record.version);
+            match self
+                .settings
+                .save_runtime_setting_cas(SETTING_GATEWAY_REPORT, expected_version, &encoded)
+                .await
+            {
+                Ok(_) => {
+                    persisted = true;
+                    break;
+                }
+                Err(DataError::Conflict(_)) if attempt + 1 < MAX_CAS_ATTEMPTS => continue,
+                Err(err) => return Err(err.into_domain()),
+            }
+        }
+        if !persisted {
+            return Err(DomainError::Conflict(
+                "concurrent gateway report update conflict".into(),
+            ));
+        }
         match self.report.lock() {
             Ok(mut slot) => *slot = Some(normalized),
             Err(_) => return Err(DomainError::Internal("report slot poisoned".into())),
@@ -219,97 +242,35 @@ where
         self.report.lock().ok().and_then(|slot| slot.clone())
     }
 
-    async fn goldbach_certificate(
-        &self,
-        task_id: &str,
-        download: bool,
-        viewer: &CertificateViewer,
-    ) -> Result<Value, DomainError> {
-        // Retired `_task`: only admin/planner roles; a named planner must own
-        // or co-plan the task. Role check first, so an unauthorized role gets
-        // 403 even for an unknown task.
-        if !viewer.role_allowed {
-            return Err(DomainError::Forbidden(CERTIFICATE_AUTH_MESSAGE.into()));
-        }
-        let row = self
-            .repo
-            .goldbach_certificate_row(task_id)
+    async fn load_latest_gateway_report(&self) -> Option<Value> {
+        match self
+            .settings
+            .read_runtime_setting(SETTING_GATEWAY_REPORT)
             .await
-            .map_err(DataError::into_domain)?;
-        let Some(row) = row else {
-            return Err(DomainError::NotFound(format!("task {task_id}")));
-        };
-        if !viewer.is_admin && !task_membership_covers(&row, viewer.member_id.as_deref()) {
-            return Err(DomainError::Forbidden(CERTIFICATE_AUTH_MESSAGE.into()));
-        }
-        // Retired fetch: no job, a stale merge version or no merged source all
-        // collapse to NOT_QUEUED.
-        let not_queued = match (row.job_merge_version, row.merged_source.as_deref()) {
-            (None, _) => true,
-            (Some(job_version), source) => {
-                job_version != row.task_merge_version || source.unwrap_or("").is_empty()
-            }
-        };
-        if not_queued {
-            return Ok(json!({
-                "task_id": task_id,
-                "task_status": row.task_status,
-                "status": "NOT_QUEUED",
-            }));
-        }
-        // A CLAIMED lease past its deadline reads as FAILED (attempts spent)
-        // or QUEUED (retryable); the adjustment is display-only.
-        let mut status = row.job_status.clone().unwrap_or_default();
-        if status == "CLAIMED"
-            && row
-                .job_lease_expires_at
-                .is_some_and(|lease| lease <= now_epoch_seconds())
         {
-            status = if row.job_attempts.unwrap_or(0) >= 3 {
-                "FAILED".to_string()
-            } else {
-                "QUEUED".to_string()
-            };
-        }
-        let mut result = json!({
-            "task_id": task_id,
-            "task_status": row.task_status,
-            "status": status,
-            "module": row.module_name,
-            "merge_version": row.job_merge_version,
-            "source_sha256": row.job_source_sha256,
-            "baseline": parse_json_field(row.job_baseline_json.as_deref())?,
-            "attempts": row.job_attempts,
-            "diagnostic": row.job_diagnostic,
-        });
-        if result["status"] == "READY" {
-            result["kproof_sha256"] = row
-                .job_artifact_sha256
-                .clone()
-                .map_or(Value::Null, Value::from);
-            result["dependencies"] = parse_json_field(row.job_dependency_json.as_deref())?;
-            result["worker_image"] = row.job_image.clone().map_or(Value::Null, Value::from);
-            if download {
-                result["overlays"] = json!(
-                    self.overlay_manifests(row.job_overlay_modules.as_deref())
-                        .await?
-                );
-                result["lean"] = json!(row.merged_source);
-                result["statement"] = json!(row.frozen_statement);
-                let artifact = self
-                    .repo
-                    .goldbach_certificate_artifact(&row)
-                    .await
-                    .map_err(DataError::into_domain)?;
-                let Some(artifact) = artifact else {
-                    return Err(DomainError::Conflict(
-                        "certificate changed or unavailable".into(),
-                    ));
-                };
-                result["kproof"] = json!(STANDARD.encode(artifact));
+            Ok(Some(record)) => match serde_json::from_str::<Value>(&record.value_json) {
+                Ok(parsed) => {
+                    if let Ok(mut slot) = self.report.lock() {
+                        *slot = Some(parsed.clone());
+                    }
+                    Some(parsed)
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "persisted goldbach_gateway_report is not valid JSON; using local cache");
+                    self.latest_gateway_report()
+                }
+            },
+            Ok(None) => {
+                if let Ok(mut slot) = self.report.lock() {
+                    *slot = None;
+                }
+                None
+            }
+            Err(err) => {
+                tracing::warn!(%err, "failed to load persisted goldbach_gateway_report; using local cache");
+                self.latest_gateway_report()
             }
         }
-        Ok(result)
     }
 
     async fn goldbach_credits(&self, task_id: &str) -> Result<Value, DomainError> {
@@ -397,108 +358,11 @@ where
     }
 }
 
-impl<R, S> GoldbachGatewayService<R, S>
-where
-    R: GoldbachReadRepository + GoldbachEvidenceRepository + 'static,
-    S: RuntimeSettingsRepository + 'static,
-{
-    /// Overlay module manifests for the download bundle: every `name@sha256`
-    /// reference must resolve in `verifier_modules` (retired `module_manifest`).
-    async fn overlay_manifests(
-        &self,
-        overlay_modules: Option<&str>,
-    ) -> Result<Vec<Value>, DomainError> {
-        let references: Vec<String> = match parse_json_field(overlay_modules)? {
-            Value::Array(items) => items
-                .into_iter()
-                .map(|item| {
-                    item.as_str().map(str::to_string).ok_or_else(|| {
-                        DomainError::Internal("invalid overlay module reference".into())
-                    })
-                })
-                .collect::<Result<_, _>>()?,
-            _ => return Err(DomainError::Internal("invalid overlay module list".into())),
-        };
-        let mut manifests = Vec::with_capacity(references.len());
-        for reference in references {
-            let Some((name, version)) = split_module_ref(&reference) else {
-                return Err(DomainError::Internal(format!(
-                    "invalid overlay module reference {reference}"
-                )));
-            };
-            let manifest = self
-                .repo
-                .goldbach_module_manifest(name, version)
-                .await
-                .map_err(DataError::into_domain)?;
-            let Some(manifest) = manifest else {
-                return Err(DomainError::NotFound(format!("module {reference}")));
-            };
-            manifests.push(module_manifest_json(&manifest));
-        }
-        Ok(manifests)
-    }
-}
-
-/// Retired `certificates._task` membership: owner or co-planner covers the
-/// named planner; an unnamed Host token (`member_id == None`) always passes.
-fn task_membership_covers(row: &GoldbachCertificateRow, member: Option<&str>) -> bool {
-    let Some(member) = member else {
-        return true;
-    };
-    if row.owner_planner.as_deref() == Some(member) {
-        return true;
-    }
-    serde_json::from_str::<Value>(&row.co_planners)
-        .ok()
-        .and_then(|value| value.as_array().cloned())
-        .into_iter()
-        .flatten()
-        .filter_map(|item| item.as_str().map(str::to_string))
-        .any(|owner| owner == member)
-}
-
 fn now_epoch_seconds() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs_f64())
         .unwrap_or_default()
-}
-
-fn parse_json_field(text: Option<&str>) -> Result<Value, DomainError> {
-    match text {
-        None => Ok(Value::Null),
-        Some(text) => serde_json::from_str(text)
-            .map_err(|err| DomainError::Internal(format!("invalid stored JSON: {err}"))),
-    }
-}
-
-/// `overlays.MODULE_REF`: `<module_name>@<64 lowercase hex>`.
-fn split_module_ref(reference: &str) -> Option<(&str, &str)> {
-    let (name, version) = reference.split_once('@')?;
-    if name.is_empty()
-        || version.len() != 64
-        || !version
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-    {
-        return None;
-    }
-    Some((name, version))
-}
-
-fn module_manifest_json(manifest: &GoldbachModuleManifest) -> Value {
-    json!({
-        "module_name": manifest.module_name,
-        "version_sha256": manifest.version_sha256,
-        "source": manifest.source,
-        "toolchain": manifest.toolchain,
-        "mathlib_rev": manifest.mathlib_rev,
-        "dependencies": serde_json::from_str::<Value>(&manifest.dependencies).unwrap_or(Value::Null),
-        "static_imports": serde_json::from_str::<Value>(&manifest.static_imports).unwrap_or(Value::Null),
-        "seq": manifest.seq,
-        "content_sha256": manifest.content_sha256,
-    })
 }
 
 /// Retired `primary(counts)`: largest total first, name ascending on ties.
@@ -722,163 +586,4 @@ fn setting_text(map: &BTreeMap<String, RuntimeSettingRecord>, name: &str, defaul
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn valid_job() -> Value {
-        json!({
-            "task": "L-1-2",
-            "account": "goldbach-bot",
-            "state": "submitted",
-            "version": 3,
-            "submission_id": "sub_1",
-            "published_sha": "",
-            "diagnostic": "",
-        })
-    }
-
-    #[test]
-    fn report_accepts_minimal_payload() {
-        let body = json!({"jobs": [valid_job()]});
-        let normalized = validate_gateway_report(&body).expect("valid report");
-        assert_eq!(
-            normalized["jobs"].as_array().map_or(0, |jobs| jobs.len()),
-            1
-        );
-        assert!(normalized["at"].as_f64().unwrap_or_default() > 0.0);
-    }
-
-    #[test]
-    fn report_rejects_unknown_top_level_keys() {
-        let body = json!({"jobs": [], "extra": 1});
-        assert!(matches!(
-            validate_gateway_report(&body),
-            Err(DomainError::BadRequest(_))
-        ));
-    }
-
-    #[test]
-    fn report_rejects_job_over_limit() {
-        let jobs: Vec<Value> = (0..101).map(|_| valid_job()).collect();
-        assert!(matches!(
-            validate_gateway_report(&json!({"jobs": jobs})),
-            Err(DomainError::BadRequest(_))
-        ));
-    }
-
-    #[test]
-    fn report_rejects_bad_state_and_login() {
-        let mut job = valid_job();
-        job["state"] = json!("bogus");
-        assert!(validate_gateway_report(&json!({"jobs": [job]})).is_err());
-        let mut job = valid_job();
-        job["account"] = json!("-bad");
-        assert!(validate_gateway_report(&json!({"jobs": [job]})).is_err());
-    }
-
-    #[test]
-    fn report_rejects_extra_job_keys() {
-        let mut job = valid_job();
-        job["extra"] = json!(1);
-        assert!(validate_gateway_report(&json!({"jobs": [job]})).is_err());
-    }
-
-    #[test]
-    fn report_rejects_float_version() {
-        let mut job = valid_job();
-        job["version"] = json!(3.0);
-        assert!(validate_gateway_report(&json!({"jobs": [job]})).is_err());
-    }
-
-    #[test]
-    fn summary_blocks_enforce_bounds() {
-        let ok = json!({
-            "jobs": [],
-            "outbox": {"k1": 1, "k2": "text", "k3": true, "k4": {"n": 2}},
-        });
-        assert!(validate_gateway_report(&ok).is_ok());
-        let too_many: BTreeMap<String, Value> = (0..33)
-            .map(|index| (format!("k{index}"), json!(1)))
-            .collect();
-        assert!(matches!(
-            validate_gateway_report(&json!({"jobs": [], "outbox": too_many})),
-            Err(DomainError::BadRequest(_))
-        ));
-        // Nested values are strictly numeric: bools are rejected.
-        let nested = json!({"jobs": [], "outbox": {"k": {"n": true}}});
-        assert!(validate_gateway_report(&nested).is_err());
-    }
-
-    #[test]
-    fn github_login_shape() {
-        assert!(is_github_login("a"));
-        assert!(is_github_login("Goldbach-Bot"));
-        assert!(!is_github_login(""));
-        assert!(!is_github_login("-abc"));
-        assert!(!is_github_login("abc-"));
-        assert!(!is_github_login(&"a".repeat(40)));
-    }
-
-    #[test]
-    fn primary_picks_largest_count_then_name() {
-        let mut counts: BTreeMap<&str, i64> = BTreeMap::new();
-        counts.insert("zeta", 3);
-        counts.insert("alpha", 3);
-        counts.insert("beta", 1);
-        assert_eq!(primary_of(&counts), "alpha");
-        let empty: BTreeMap<&str, i64> = BTreeMap::new();
-        assert_eq!(primary_of(&empty), "unknown");
-    }
-
-    #[test]
-    fn module_ref_shape() {
-        let sha = "a".repeat(64);
-        assert_eq!(
-            split_module_ref(&format!("Mod@{sha}")),
-            Some(("Mod", sha.as_str()))
-        );
-        assert_eq!(split_module_ref("Mod"), None);
-        assert_eq!(split_module_ref(&format!("Mod@{}", "A".repeat(64))), None);
-    }
-
-    #[test]
-    fn setting_text_prefers_individual_row_and_falls_back_to_admin_blob() {
-        let mut map = BTreeMap::new();
-        assert_eq!(setting_text(&map, SETTING_ACCOUNT, ""), "");
-        assert_eq!(setting_text(&map, SETTING_MODE, "disabled"), "disabled");
-
-        map.insert(
-            SETTING_ADMIN.to_string(),
-            RuntimeSettingRecord {
-                name: SETTING_ADMIN.to_string(),
-                value_json: json!({
-                    "goldbach_account": "legacy-acct",
-                    "goldbach_claim_mode": "before_submit",
-                    "goldbach_submit_format": 123,
-                })
-                .to_string(),
-                version: 1,
-            },
-        );
-        assert_eq!(setting_text(&map, SETTING_ACCOUNT, ""), "legacy-acct");
-        assert_eq!(
-            setting_text(&map, SETTING_MODE, "disabled"),
-            "before_submit"
-        );
-        assert_eq!(setting_text(&map, SETTING_FORMAT, "source"), "source");
-
-        map.insert(
-            SETTING_ACCOUNT.to_string(),
-            RuntimeSettingRecord {
-                name: SETTING_ACCOUNT.to_string(),
-                value_json: json!("explicit-acct").to_string(),
-                version: 2,
-            },
-        );
-        assert_eq!(setting_text(&map, SETTING_ACCOUNT, ""), "explicit-acct");
-        assert_eq!(
-            setting_text(&map, SETTING_MODE, "disabled"),
-            "before_submit"
-        );
-    }
-}
+mod tests;

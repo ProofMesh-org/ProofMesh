@@ -177,6 +177,7 @@ fn flow_for(
         "https://host.test",
     )
     .unwrap()
+    .with_open_registration(true)
     .with_reserved_members(reserved)
 }
 
@@ -254,7 +255,8 @@ async fn pkce_expiry_and_current_membership() {
         "fixture",
         "https://host.test",
     )
-    .unwrap();
+    .unwrap()
+    .with_open_registration(true);
     let (expired, _) = flow.start("/", 0.).await.unwrap();
     assert!(matches!(
         flow.finish(&expired, &expired, "code", 600.).await,

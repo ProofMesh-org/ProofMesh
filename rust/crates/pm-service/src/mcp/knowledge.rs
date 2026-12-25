@@ -79,7 +79,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             tag: tag.clone(),
             only_merged,
             include_proof,
-            limit,
+            candidate_limit: 500,
         };
         let candidates = self
             .repo

@@ -151,17 +151,8 @@ pub(super) async fn authorize_admin(
     Ok(auth)
 }
 
-fn status_json<T: serde::Serialize>(status: StatusCode, value: &T) -> Response {
-    match serde_json::to_value(value) {
-        Ok(v) => (status, axum::Json(v)).into_response(),
-        Err(e) => ApiError::internal("serialize_payload")
-            .with_message(e.to_string())
-            .into_response(),
-    }
-}
-
 fn ok_json<T: serde::Serialize>(value: &T) -> Response {
-    status_json(StatusCode::OK, value)
+    no_store_json(StatusCode::OK, value)
 }
 
 fn no_store_json<T: serde::Serialize>(status: StatusCode, value: &T) -> Response {
@@ -817,6 +808,16 @@ pub async fn internal_verifier_quarantine(
     let Some(expected) = state.verifier_quarantine_token() else {
         return crate::route_not_taken_over();
     };
+    let is_loopback = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .is_some_and(|info| info.0.ip().to_canonical().is_loopback());
+    let has_proxy_header = ["x-forwarded-for", "forwarded", "x-real-ip"]
+        .iter()
+        .any(|name| request.headers().contains_key(*name));
+    if !is_loopback || has_proxy_header {
+        return ApiError::forbidden("direct loopback peer required").into_response();
+    }
     let Some(token) = crate::bearer_token(request.headers()) else {
         return ApiError::unauthorized("missing_bearer_token").into_response();
     };
@@ -830,6 +831,15 @@ pub async fn internal_verifier_quarantine(
     if !pm_service::verifier::client::is_valid_verifier_identifier(&body.worker_id) {
         return ApiError::bad_request("invalid_worker_id").into_response();
     }
+    let member_id = match body.member_id.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(id) => {
+            if id.len() > 64 || !id.bytes().all(|b| b.is_ascii_graphic()) {
+                return ApiError::bad_request("invalid_member_id").into_response();
+            }
+            Some(id)
+        }
+    };
     let reason = if body.reason.trim().is_empty() {
         "CANARY_FALSE_PASS"
     } else {
@@ -838,14 +848,14 @@ pub async fn internal_verifier_quarantine(
     let now = now_seconds();
     match state
         .account_service()
-        .quarantine_verifier_worker(&body.worker_id, reason, now)
+        .quarantine_verifier_worker(&body.worker_id, member_id, reason, now)
         .await
     {
         Ok(demoted) => {
             tracing::warn!(
                 target: "proofmesh.verifier",
                 worker_id = %body.worker_id,
-                member_id = ?body.member_id,
+                member_id = ?member_id,
                 reason,
                 sample_request_id = ?body.sample_request_id,
                 demoted,

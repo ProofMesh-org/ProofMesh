@@ -12,9 +12,9 @@ use pm_domain::{
     ForceReleaseNodeResult, GitHubAccountRead, GoldbachCatalogue, MaintenanceState,
     MemberPatRecord, PlannerActor, ProverAttachResult, ProverConfigureCommand,
     ProverInstancesSnapshot, ProverPulseResult, PublishNoticeInput, RejectReplanProposalInput,
-    RejectReplanProposalResult, ReplanProposalDetail, RuntimeInfo, SetNodeGuidanceResult,
-    SetNodeRoutingInput, SetNodeRoutingResult, SiteNoticeRecord, TaskPolicyMetadata, TaskQuery,
-    UpdateTaskPolicyInput,
+    RejectReplanProposalResult, ReplanProposalDetail, ReviewCountCounterexampleRequest,
+    ReviewCountCounterexampleResult, RuntimeInfo, SetNodeGuidanceResult, SetNodeRoutingInput,
+    SetNodeRoutingResult, SiteNoticeRecord, TaskPolicyMetadata, TaskQuery, UpdateTaskPolicyInput,
 };
 use pm_service::auth::{AuthContext, Credentials, ReadRoute};
 use pm_service::mcp::{McpOutcome, McpSession};
@@ -242,15 +242,6 @@ pub trait PlannerControlService: Send + Sync {
     /// #416 A second cut).
     async fn goldbach_report(&self, body: Value) -> Result<Value, DomainError>;
 
-    /// Task certificate view (`GET /api/tasks/{task_id}/certificate`, #416 A
-    /// second cut); `viewer` carries the retired `_task` authorization.
-    async fn goldbach_certificate(
-        &self,
-        task_id: &str,
-        download: bool,
-        viewer: &pm_domain::CertificateViewer,
-    ) -> Result<Value, DomainError>;
-
     /// Task credits view (`GET /api/tasks/{task_id}/credits`, #416 A second
     /// cut).
     async fn goldbach_credits(&self, task_id: &str) -> Result<Value, DomainError>;
@@ -289,6 +280,12 @@ pub trait PlannerControlService: Send + Sync {
         reason: &str,
         now: f64,
     ) -> Result<ForceReleaseNodeResult, DomainError>;
+
+    async fn review_count_counterexample(
+        &self,
+        actor: &PlannerActor,
+        req: &ReviewCountCounterexampleRequest,
+    ) -> Result<ReviewCountCounterexampleResult, DomainError>;
 
     async fn list_replan_proposals(
         &self,
@@ -499,6 +496,7 @@ pub trait AccountControlService: Send + Sync {
     async fn quarantine_verifier_worker(
         &self,
         _worker_id: &str,
+        _member_id: Option<&str>,
         _reason: &str,
         _now: f64,
     ) -> Result<usize, DomainError> {

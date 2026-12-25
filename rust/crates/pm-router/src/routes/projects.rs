@@ -15,7 +15,7 @@ use axum::{
 use pm_domain::{
     projects::{
         Binding, Claim, DispatchGuard, NewKnowledgeEntry, NewWork, ProjectAction, ProjectPage,
-        ProjectVisibility, Review, Submission,
+        ProjectVisibility, Review, SettlementEvent, Submission,
     },
     DomainError,
 };
@@ -45,6 +45,10 @@ pub(crate) fn router(enabled: bool) -> Router<AppState> {
             "/{project}/work/{work}/dispatch-guard/release",
             post(release_dispatch_guard),
         )
+        .route(
+            "/{project}/work/{work}/dispatch-guard/force-release",
+            post(force_release_dispatch_guard),
+        )
         .route("/{project}/work/{work}/deliveries", post(submit))
         .route("/{project}/deliveries", get(list_deliveries))
         .route("/{project}/deliveries/{delivery}", get(delivery))
@@ -54,6 +58,8 @@ pub(crate) fn router(enabled: bool) -> Router<AppState> {
             get(list_knowledge).post(record_knowledge),
         )
         .route("/{project}/knowledge/{entry}", get(knowledge_entry))
+        .route("/{project}/roster", get(roster))
+        .route("/{project}/settlements", post(record_settlement))
         .layer(DefaultBodyLimit::max(128 * 1024))
 }
 
@@ -66,7 +72,14 @@ struct Caller {
 
 struct PlannerCaller(Caller);
 
+struct AdminCaller(Caller);
+
 struct Reader(Caller);
+
+/// Authenticated named-member GET extractor (used by `GET /{project}/roster`
+/// so anonymous callers never observe linked member GitHub IDs/logins even on
+/// `visibility='public'` projects; `SEAM-05`).
+struct MemberReader(Caller);
 
 fn public_error(error: DomainError) -> ApiError {
     match error {
@@ -95,10 +108,40 @@ impl FromRequestParts<AppState> for PlannerCaller {
     }
 }
 
+impl FromRequestParts<AppState> for AdminCaller {
+    type Rejection = ApiError;
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+        let auth = Caller::authorize(parts, state, ReadRoute::Tasks).await?;
+        super::github::same_origin_headers(state, &parts.headers)?;
+        let caller = Caller::from_auth(parts, state, auth)?;
+        if caller.auth.instance_enabled.is_some() || !caller.auth.is_host_admin() {
+            return Err(ApiError::forbidden("admin_required"));
+        }
+        if parts.uri.query().is_some() {
+            return Err(ApiError::bad_request("unexpected_query"));
+        }
+        Ok(Self(caller))
+    }
+}
+
 impl FromRequestParts<AppState> for Reader {
     type Rejection = ApiError;
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
         let caller = Caller::authenticated(parts, state, ReadRoute::ProjectsRead).await?;
+        if parts.uri.query().is_some() {
+            return Err(ApiError::bad_request("unexpected_query"));
+        }
+        Ok(Self(caller))
+    }
+}
+
+impl FromRequestParts<AppState> for MemberReader {
+    type Rejection = ApiError;
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+        let caller = Caller::authenticated(parts, state, ReadRoute::Tasks).await?;
+        if caller.auth.member_id.as_deref().is_none_or(str::is_empty) {
+            return Err(ApiError::forbidden("named_member_required"));
+        }
         if parts.uri.query().is_some() {
             return Err(ApiError::bad_request("unexpected_query"));
         }
@@ -389,6 +432,28 @@ async fn release_dispatch_guard(
     c.run(&p, ProjectAction::ReleaseDispatchGuard(w, input.guard_id))
         .await
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ForceReleaseGuard {
+    #[serde(default)]
+    guard_id: Option<String>,
+    reason: String,
+}
+async fn force_release_dispatch_guard(
+    AdminCaller(c): AdminCaller,
+    Path((p, w)): Path<(String, String)>,
+    Input(input): Input<ForceReleaseGuard>,
+) -> Reply {
+    c.run(
+        &p,
+        ProjectAction::ForceReleaseDispatchGuard {
+            work_id: w,
+            guard_id: input.guard_id,
+            reason: input.reason,
+        },
+    )
+    .await
+}
 async fn submit(
     c: Caller,
     Path((p, w)): Path<(String, String)>,
@@ -417,4 +482,16 @@ async fn record_knowledge(
     Input(input): Input<NewKnowledgeEntry>,
 ) -> Reply {
     c.run(&p, ProjectAction::RecordKnowledge(input)).await
+}
+
+async fn roster(MemberReader(c): MemberReader, Path(p): Path<String>) -> Reply {
+    c.run(&p, ProjectAction::Roster).await
+}
+
+async fn record_settlement(
+    c: Caller,
+    Path(p): Path<String>,
+    Input(input): Input<SettlementEvent>,
+) -> Reply {
+    c.run(&p, ProjectAction::RecordSettlement(input)).await
 }

@@ -102,6 +102,9 @@ fn unwired_config() -> HostConfig {
         reclaim_interval: Duration::from_secs(5),
         background_tasks: false,
         mcp_lease_ttl: Duration::from_secs(1800),
+        dispatch_guard_ttl: Some(Duration::from_secs(
+            pm_domain::projects::DEFAULT_DISPATCH_GUARD_TTL_SECS,
+        )),
         max_active_leases_per_member: None,
         planner_can_create_tasks: true,
         external_verifier: None,

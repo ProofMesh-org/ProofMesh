@@ -181,7 +181,7 @@ where
         .await?;
     let broadcasts = registry.live.broadcasts_overview(now).await?;
     let maintenance = registry.live.maintenance_state().await?;
-    let gateway = deps.gateway.latest_gateway_report();
+    let gateway = deps.gateway.load_latest_gateway_report().await;
 
     let github = if deps.summary.github_login && deps.summary.github_app_configured {
         match deps.github.manage_github(json!({}), now).await {

@@ -54,7 +54,7 @@ The native CLI contract test uses a temporary workspace with a space in its name
 | Clean workspace | 0 | `Rust 3-layer boundary check OK (fixture workspace)` | Empty |
 | Missing workspace manifest | 1 | Empty | Names the missing manifest |
 | Missing host, forbidden imports and dependencies | 1 | Empty | Lists the missing host, `axum` and `sqlx` imports, renamed `pm-data` and target build dependency `reqwest` in the router, and `pm-host` in the benchmark |
-| `--self-test` | 0 | `check_rust_layers.py --self-test: OK (1 positive + 7 negative boundary checks passed)` | Empty |
+| `--self-test` | 0 | `check_rust_layers.py --self-test: OK (3 positive + 10 negative boundary checks passed)` | Empty |
 
 Run `cargo test --locked --manifest-path rust/Cargo.toml -p pm-tools --test layers` for exact output and exit-code assertions. Set `PM_REFERENCE_ROOT` to a checkout of `c60fb7cd648aa45699d112d8d853399f3cb89a3f` and `PM_LAYER_REFERENCE_PYTHON` to a Python 3.11+ executable to run both implementations against the same fixtures. The self-test keeps the original success text for log compatibility. Invalid CLI usage exits 2, and unreadable or invalid TOML exits 1 with a diagnostic from the native parser. For rollback use the pinned historical checkout and pass the current workspace via `--rust-root`.
 

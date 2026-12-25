@@ -178,17 +178,6 @@ where
         self.gateway.goldbach_report(body).await
     }
 
-    async fn goldbach_certificate(
-        &self,
-        task_id: &str,
-        download: bool,
-        viewer: &pm_domain::CertificateViewer,
-    ) -> Result<Value, DomainError> {
-        self.gateway
-            .goldbach_certificate(task_id, download, viewer)
-            .await
-    }
-
     async fn goldbach_credits(&self, task_id: &str) -> Result<Value, DomainError> {
         self.gateway.goldbach_credits(task_id).await
     }
@@ -242,6 +231,14 @@ where
         self.planner
             .force_release_node(actor, node_id, reason, now)
             .await
+    }
+
+    async fn review_count_counterexample(
+        &self,
+        actor: &PlannerActor,
+        req: &ReviewCountCounterexampleRequest,
+    ) -> Result<ReviewCountCounterexampleResult, DomainError> {
+        self.planner.review_count_counterexample(actor, req).await
     }
 
     async fn list_replan_proposals(

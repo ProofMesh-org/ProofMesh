@@ -8,7 +8,7 @@ candidate participant image.
 """
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import hashlib
 import hmac
 import json
@@ -25,6 +25,38 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def digest(secret: str) -> str:
+    return hashlib.sha256(secret.encode("utf-8")).hexdigest()
+
+
+class PgConn:
+    def __init__(self, dsn: str, schema: str) -> None:
+        self._dsn = dsn
+        self._schema = schema
+
+    @contextmanager
+    def transaction(self, write: bool = True):
+        import psycopg
+
+        conn = psycopg.connect(
+            self._dsn,
+            options=f"-c search_path={self._schema},public",
+        )
+        try:
+            if not write:
+                conn.read_only = True
+            yield conn
+            if write:
+                conn.commit()
+            else:
+                conn.rollback()
+        except BaseException:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
 
 
 def docker(*args):
@@ -53,8 +85,6 @@ def request(url, path, token=None, body=None):
 
 
 def exercise(url, token, db, proxy, author):
-    from proofmesh import broadcasts
-
     def rpc(method, **params):
         message = dict(jsonrpc="2.0", id=1, method=method, params=params)
         if proxy is None:
@@ -87,7 +117,14 @@ def exercise(url, token, db, proxy, author):
     print("Host confirmed migrations 0025/0026 dropped retired identity and built-in verifier tables", flush=True)
     # A reconnecting Agent can acknowledge its first delivery without polling.
     with db.transaction() as conn:
-        notice = broadcasts.publish(conn, "host", "maintenance", "Maintenance notice")
+        now = time.time()
+        nid = conn.execute(
+            "INSERT INTO global_notices"
+            "(publisher, request_key, audience, body, level, public, action, created_at, starts_at) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id",
+            ("host", "maintenance", "agent", "Maintenance notice", "info", 0, "inform", now, now),
+        ).fetchone()[0]
+        notice = {"id": nid}
     for method in ("initialize", "tools/list"):
         feed = rpc(method)["_meta"]["proofmesh/broadcasts"]
         assert [row["id"] for row in feed["notices"]] == [notice["id"]]
@@ -374,17 +411,15 @@ def exercise_independent_verifier(verifier_server, image, stack):
 
 
 def exercise_pat_auth(origin, db):
-    from proofmesh.invites import digest
-
     def seed_member(uid, login, roles):
         secret = "pm_web_" + secrets.token_urlsafe(32)
         with db.transaction() as conn:
             conn.execute(
-                "INSERT INTO github_members(github_id,login,member_id,roles,joined_at) VALUES(?,?,?,?,?)",
+                "INSERT INTO github_members(github_id,login,member_id,roles,joined_at) VALUES(%s,%s,%s,%s,%s)",
                 (uid, login, login, json.dumps(roles), time.time()),
             )
             conn.execute(
-                "INSERT INTO github_sessions VALUES(?,?,?,?)",
+                "INSERT INTO github_sessions VALUES(%s,%s,%s,%s)",
                 (digest(secret), uid, login, time.time() + 900),
             )
         return secret
@@ -435,31 +470,18 @@ def exercise_pat_auth(origin, db):
 
 
 def run(args, stack):
-    sys.path.insert(0, str(args.fallback.resolve()))
-    from proofmesh import server
-    from proofmesh.invites import digest
-
-    gateway = docker("network", "inspect", "bridge", "--format", "{{(index .IPAM.Config 0).Gateway}}")
     with socket.socket() as sock:
-        sock.bind((gateway, 0))
-        bind = f"{gateway}:{sock.getsockname()[1]}"
+        sock.bind(("127.0.0.1", 0))
+        bind = f"127.0.0.1:{sock.getsockname()[1]}"
     origin = "http://" + bind
     dsn = database(stack)
     schema = "pm_e2e_" + secrets.token_hex(6)
-    opts = server.host_parser().parse_args(["--db", dsn, "--db-schema", schema, "--verifier-backend",
-                                           "lean", "--verifier-mode", "remote", "--no-public-dashboard"])
-    db = server.ProofMeshDB(dsn, opts.lease_ttl, schema=schema)
-    with db.transaction() as conn:
-        conn.execute("""INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,allowed_imports)
-            VALUES ('even_sum_bound','Conjectures.Demo.EvenSumBound','2 + 2 ≤ 8','["Mathlib.Data.Nat.Prime.Basic"]','lean','["Mathlib.Data.Nat.Prime.Basic"]')""")
-        conn.execute("""INSERT INTO nodes(task_id,node_id,status,statement,imports)
-            VALUES ('even_sum_bound','demo_root','OPEN','2 + 2 ≤ 8','["Mathlib.Data.Nat.Prime.Basic"]')""")
 
     # Supply ephemeral App settings to enable session validation. No OAuth request is sent.
     os.environ.update(PROOFMESH_GITHUB_CLIENT_ID=secrets.token_hex(10),
                       PROOFMESH_GITHUB_CLIENT_SECRET=secrets.token_hex(24))
     env = dict(os.environ, PROOFMESH_DATABASE_URL=dsn, PROOFMESH_RUST_BIND=bind,
-               PROOFMESH_RUST_ALLOW_PUBLIC_BIND="1", PROOFMESH_RUST_PG_SCHEMA=schema,
+               PROOFMESH_RUST_PG_SCHEMA=schema,
                PROOFMESH_RUST_HOST_TOKEN=secrets.token_urlsafe(32), PROOFMESH_RUST_GITHUB_LOGIN="1",
                PROOFMESH_ORIGIN="https://proofmesh.test",
                PROOFMESH_OPEN_REGISTRATION="1",
@@ -490,14 +512,19 @@ def run(args, stack):
                 proc.wait()
 
     subprocess.run([args.host, "--migrate"], check=True, env=env)
+    db = PgConn(dsn, schema)
     web_session = "pm_web_" + secrets.token_urlsafe(32)
     with db.transaction() as conn:
+        conn.execute("""INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,allowed_imports)
+            VALUES ('even_sum_bound','Conjectures.Demo.EvenSumBound','2 + 2 ≤ 8','["Mathlib.Data.Nat.Prime.Basic"]','lean','["Mathlib.Data.Nat.Prime.Basic"]')""")
+        conn.execute("""INSERT INTO nodes(task_id,node_id,status,statement,imports)
+            VALUES ('even_sum_bound','demo_root','OPEN','2 + 2 ≤ 8','["Mathlib.Data.Nat.Prime.Basic"]')""")
         conn.execute(
-            "INSERT INTO github_members(github_id,login,member_id,roles,joined_at) VALUES(?,?,?,?,?)",
+            "INSERT INTO github_members(github_id,login,member_id,roles,joined_at) VALUES(%s,%s,%s,%s,%s)",
             (456, "member", "member", '["draft_verifier","prover"]', time.time()),
         )
         conn.execute(
-            "INSERT INTO github_sessions VALUES(?,?,?,?)",
+            "INSERT INTO github_sessions VALUES(%s,%s,%s,%s)",
             (digest(web_session), 456, "member", time.time() + 900),
         )
     host = start_host()
@@ -544,7 +571,7 @@ def run(args, stack):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", type=Path, required=True)
-    parser.add_argument("--fallback", type=Path, required=True)
+    parser.add_argument("--fallback", type=Path, required=False, help=argparse.SUPPRESS)
     parser.add_argument("--client", type=Path)
     parser.add_argument("--verifier-server", type=Path)
     parser.add_argument("--image")

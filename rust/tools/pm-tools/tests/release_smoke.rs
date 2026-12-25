@@ -138,7 +138,7 @@ fn output(cmd: &mut Command, status: &str, body: &str, redirect: Option<&str>) -
     out
 }
 
-const HEALTH: &str = r#"{"component":"pm-host","version":"fixture"}"#;
+const HEALTH: &str = r#"{"ok":true,"version":"fixture","api_mode":"headless","database_backend":"postgresql","backend":"lean","verifier_mode":"remote","roles":["draft_verifier"],"role":"draft_verifier","member_id":"smoke","l1_sandbox":"remote","unsafe_host_l1":false,"metacognition":false}"#;
 
 #[test]
 fn runs_the_pinned_digest_offline_probes_and_optional_verifier_healthz() {
@@ -205,8 +205,18 @@ fn refuses_redirect_and_invalid_target_before_launching_the_probe() {
     for (status, body, redirect) in [
         ("302 Found", "private-body", Some(location.as_str())),
         ("401 Unauthorized", "private-body", None),
-        ("200 OK", r#"{"component":"other","version":"v"}"#, None),
-        ("200 OK", r#"{"component":"pm-host","version":" "}"#, None),
+        (
+            "200 OK",
+            r#"{"ok":false,"version":"v","api_mode":"headless","database_backend":"postgresql"}"#,
+            None,
+        ),
+        (
+            "200 OK",
+            r#"{"ok":true,"version":" ","api_mode":"headless","database_backend":"postgresql"}"#,
+            None,
+        ),
+        ("200 OK", r#"{"ok":true,"version":"v"}"#, None),
+        ("200 OK", r#"{"component":"pm-host","version":"v"}"#, None),
         ("200 OK", "private-body", None),
     ] {
         let out = output(&mut command(dir), status, body, redirect);

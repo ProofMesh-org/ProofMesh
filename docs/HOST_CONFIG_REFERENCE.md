@@ -57,8 +57,8 @@ PROOFMESH_CAPABILITIES  >  PROOFMESH_RUST_ROUTES  >  PROOFMESH_RUST_TAKEOVER  > 
 
 | 环境变量 | 默认值 | 敏感值 | 真实消费点 (`pm-host/src`) | 说明与保留去向 |
 | --- | --- | --- | --- | --- |
-| `PROOFMESH_DATABASE_URL` | 无（必填，除非 `ALLOW_UNWIRED=1`） | 是（已脱敏） | `config.rs`, `migrate_cli.rs` | PostgreSQL 16 连接串；保留 |
-| `PROOFMESH_RUST_PG_SCHEMA` | 无（使用库默认） | 否 | `config.rs`, `migrate_cli.rs` | 独立 PG schema 隔离；保留 |
+| `PROOFMESH_DATABASE_URL` | 无（必填，除非 `ALLOW_UNWIRED=1`） | 是（已脱敏） | `config/pg.rs` | PostgreSQL 16 连接串（统一支持 `DATABASE_URL` 兜底，冲突报错）；保留 |
+| `PROOFMESH_RUST_PG_SCHEMA` | 无（使用库默认） | 否 | `config/pg.rs` | 独立 PG schema 隔离；保留 |
 | `PROOFMESH_RUST_BIND` | `127.0.0.1:8787`（模板 `8788`） | 否 | `config.rs` | Host 监听地址；保留 |
 | `PROOFMESH_RUST_ALLOW_PUBLIC_BIND` | `false` | 否 | `config.rs` | 允许监听非回环网卡的安全确认开关；保留 |
 | `PROOFMESH_CAPABILITIES` | 未设=`core-read`（模板=`core`） | 否 | `config/parsing.rs` | 统一路由能力配置（支持 `core`/`core-read`/`goldbach-ops`/`none` 及单项）；保留 |
@@ -68,10 +68,10 @@ PROOFMESH_CAPABILITIES  >  PROOFMESH_RUST_ROUTES  >  PROOFMESH_RUST_TAKEOVER  > 
 | `PROOFMESH_RUST_GITHUB_LOGIN` | `false` | 否 | `config.rs` | 启用 GitHub 登录与会话读取；保留 |
 | `PROOFMESH_GITHUB_CLIENT_ID` | 无 | 否 | `config.rs` | GitHub App Client ID（须与 Secret 成对配置）；保留 |
 | `PROOFMESH_GITHUB_CLIENT_SECRET` | 无 | 是（已脱敏） | `config.rs` | GitHub App Client Secret（成对配置）；保留 |
-| `PROOFMESH_OPEN_REGISTRATION` | 除官方双域名外默认 `false` | 否 | `config.rs` | 是否开放 GitHub 自助注册；保留 |
+| `PROOFMESH_OPEN_REGISTRATION` | 始终默认 `false`（无域名例外） | 否 | `config.rs` | 是否开放 GitHub 自助注册；必须显式设置 `1`/`true` 才开放，staging/prod 升级前须先行写入 env；保留 |
 | `PROOFMESH_TRUST_PROXY_HOPS` | `0` | 否 | `config.rs` | 反向代理可信跳数（限流与来源 IP 解析）；保留 |
 | `PROOFMESH_RUST_BACKEND` | `lean` | 否 | `config.rs` | 验证后端标识（`lean` 或 `mock`）；保留 |
-| `PROOFMESH_RUST_BACKGROUND_TASKS` | 有库且含 `verifiers` 时为 `true` | 否 | `config.rs` | 启停 Host 后台租约回收与原生验证队列循环；保留 |
+| `PROOFMESH_RUST_BACKGROUND_TASKS` | 有库且启用 `mcp` 或（启用 `projects` 且配置外部/交付验证桥）时为 `true` | 否 | `config.rs` | 启停 Host 后台租约回收、外部验证对账与按能力门控的课题运营循环；保留 |
 | `PROOFMESH_RUST_PUBLIC_DASHBOARD` | `true` | 否 | `config.rs` | 是否允许匿名访问公开大屏只读接口；保留 |
 | `PROOFMESH_RUST_PLANNER_CAN_CREATE_TASKS` | `true` | 否 | `config.rs` | 具名 Planner 建题启动默认值（支持在线覆盖）；保留 |
 | `PROOFMESH_TOOLKIT_CATALOG` | 无 | 否 | `config.rs` | 已退役（#1019 Cutover-4C Slice 1）；保留启动告警忽略以保证滚动升级兼容，改用 `/api/v4/projects/{project}/knowledge` |
@@ -81,9 +81,9 @@ PROOFMESH_CAPABILITIES  >  PROOFMESH_RUST_ROUTES  >  PROOFMESH_RUST_TAKEOVER  > 
 
 | 环境变量 | 默认值 | 真实消费点 (`pm-host/src`) | 用途与去向 |
 | --- | --- | --- | --- |
-| `PROOFMESH_RUST_PG_MAX_CONNECTIONS` | `8`（模板 `16`） | `config.rs`, `migrate_cli.rs` | PG 连接池上限；保留（运维） |
-| `PROOFMESH_RUST_PG_STATEMENT_TIMEOUT_MS` | 无（库默认） | `config.rs`, `migrate_cli.rs` | PG 语句超时毫秒数（`0` 禁用）；保留（运维） |
-| `PROOFMESH_MIGRATION_LOCK_TIMEOUT_MS` | `5000` | `migrate_cli.rs` | 仅迁移和只读清单检查，每次等待锁的上限为 1–2147483647 毫秒，见[停服窗口](host-rollback.md) |
+| `PROOFMESH_RUST_PG_MAX_CONNECTIONS` | `8`（模板 `16`） | `config/pg.rs` | PG 连接池上限（serve / `--migrate` / `--replay-events` 统一解析）；保留（运维） |
+| `PROOFMESH_RUST_PG_STATEMENT_TIMEOUT_MS` | 无（库默认） | `config/pg.rs` | PG 语句超时毫秒数（`0` 或空串保持库默认不覆盖，有效范围 `1..=2147483647` ms，超限报错）；保留（运维） |
+| `PROOFMESH_MIGRATION_LOCK_TIMEOUT_MS` | `5000` | `migrate_cli.rs`（经 `config::env_var`） | 仅迁移和只读清单检查，每次等待锁的上限为 1–2147483647 毫秒，见[停服窗口](host-rollback.md) |
 | `PROOFMESH_RUST_TIMEOUT_SECS` | `30` | `config.rs` | HTTP 请求硬超时秒数；保留（运维） |
 | `PROOFMESH_RUST_PUBLIC_LIVE_CACHE_SECS` | `2` | `config.rs` | 匿名大屏快照缓存秒数（`0..=3600`）；保留（运维） |
 | `PROOFMESH_RUST_ALLOW_UNWIRED` | `false` | `config.rs` | 无数据库演示/只读启动开关（须配合静态凭据或 GitHub 登录）；保留（运维） |
@@ -111,12 +111,13 @@ PROOFMESH_CAPABILITIES  >  PROOFMESH_RUST_ROUTES  >  PROOFMESH_RUST_TAKEOVER  > 
 | `PROOFMESH_TRAFFIC_REQUEST_UNITS_PER_SEC` | `4` | `config/parsing.rs` | 查询单位每秒补充速率；保留（流量） |
 | `PROOFMESH_TRAFFIC_BURST_SECONDS` | `8` | `config/parsing.rs` | 令牌桶突发容忍秒数；保留（流量） |
 | `PROOFMESH_TRAFFIC_DAILY_BYTES` | `0`（关闭） | `config/parsing.rs` | 可选 UTC 每日查询字节上限；保留（流量） |
-| `PROOFMESH_EVENT_CONSUMER` | `0` | `main.rs` | 启用事件外发归档消费者（须配 `PROOFMESH_ARCHIVE_DIR`）；保留（归档） |
-| `PROOFMESH_ARCHIVE_DIR` | 无 | `checkpoint_sink.rs` | 本地持久化事件归档目录（Unix）；保留（归档） |
-| `PROOFMESH_ARCHIVE_BUDGET_BYTES` | 内置默认 | `checkpoint_sink.rs` | 事件归档磁盘预算字节上限；保留（归档） |
-| `PROOFMESH_CHECKPOINT_LOG` | `false` | `checkpoint_sink.rs`（经 `pm_domain` 常量） | 启用 JSONL 检查点诊断日志；保留（诊断） |
-| `PROOFMESH_CHECKPOINT_LOG_PATH` | stderr | `checkpoint_sink.rs`（经 `pm_domain` 常量） | 检查点日志输出文件路径；保留（诊断） |
-| `PROOFMESH_CHECKPOINT_SLOW_MS` | `200` | `checkpoint_sink.rs`（经 `pm_domain` 常量） | 慢阶段标记阈值（毫秒）；保留（诊断） |
+| `PROOFMESH_EVENT_CONSUMER` | `0` | `config/observability.rs` | 启用事件外发归档消费者（须配 `PROOFMESH_ARCHIVE_DIR`，仅接受合法布尔值）；保留（归档） |
+| `PROOFMESH_ARCHIVE_DIR` | 无 | `config/observability.rs` | 本地持久化事件归档目录（Unix）；保留（归档） |
+| `PROOFMESH_ARCHIVE_BUDGET_BYTES` | 内置默认 | `config/observability.rs` | 事件归档磁盘预算字节上限（非法非整数启动报错）；保留（归档） |
+| `PROOFMESH_CHECKPOINT_LOG` | `false` | `config/observability.rs`（经 `pm_domain` 常量） | 启用 JSONL 检查点诊断日志；保留（诊断） |
+| `PROOFMESH_CHECKPOINT_LOG_PATH` | stderr | `config/observability.rs`（经 `pm_domain` 常量） | 检查点日志输出文件路径；保留（诊断） |
+| `PROOFMESH_CHECKPOINT_SLOW_MS` | `200` | `config/observability.rs`（经 `pm_domain` 常量） | 慢阶段标记阈值（毫秒）；保留（诊断） |
+| `PM_VERIFY_QUARANTINE_TOKEN` | 无（`PM_VERIFY_WORKER_ID=*` 时必填，fail-closed） | `config/verifier.rs` | 统一 L1 池模式负样本隔离回调共享密钥（废弃别名 `PM_VERIFY_HOST_CALLBACK_TOKEN`，两键冲突报错）；保留（安全） |
 
 ### 3.3 历史兼容与迁移过渡项（8 项）
 
@@ -129,4 +130,4 @@ PROOFMESH_CAPABILITIES  >  PROOFMESH_RUST_ROUTES  >  PROOFMESH_RUST_TAKEOVER  > 
 | `PROOFMESH_TOKEN` | `PROOFMESH_RUST_HOST_TOKEN` | 未设新键时作为 Host 令牌兜底（注意勿与 Worker 环境混用） | Python 旧脚本退役后移除 |
 | `PROOFMESH_TOKENS` | `PROOFMESH_RUST_MEMBER_TOKENS` | JSON 名册兜底（当 `PROOFMESH_RUST_MEMBER_TOKENS` 未设） | 同上 |
 | `PROOFMESH_TOKENS_FILE` | `PROOFMESH_RUST_MEMBER_TOKENS` 或数据库成员表 | 0600 JSON 名册文件兜底 | 同上 |
-| `DATABASE_URL` | `PROOFMESH_DATABASE_URL` | 仅 `pm-host --migrate` / `--replay-events` 兜底 | 长期低成本兼容（标准 PG 习惯） |
+| `DATABASE_URL` | `PROOFMESH_DATABASE_URL` | `pm-host` 全入口（serve / `--migrate` / `--replay-events`）统一兜底；与 `PROOFMESH_DATABASE_URL` 同时设置且不一致时直接拒绝启动 | 长期低成本兼容（标准 PG 习惯） |

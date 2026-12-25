@@ -15,11 +15,13 @@
     "base/identity/09-github_audit.sql",
     "base/identity/10-invite_codes.sql",
     "base/identity/11-member_tokens.sql",
+    "base/identity/12-github_device_flows.sql",
     "base/tasks/01-tasks.sql",
     "base/tasks/02-task_notes.sql",
     "base/tasks/03-nodes.sql",
     "base/tasks/04-node_edges.sql",
     "base/tasks/05-node_contributor_changes.sql",
+    "base/tasks/06-task_merge_retries.sql",
     "base/exploration/01-exploration_settings.sql",
     "base/exploration/02-explorations.sql",
     "base/exploration/03-exploration_grants.sql",
@@ -245,6 +247,42 @@
       "name": "node-contributor-changes",
       "sql": "migrations/0032-node-contributor-changes.sql",
       "checksum": "cb54589b6ab7d42317a989b443111911340a0df6d0166c472cdddc773c968a6a"
+    },
+    {
+      "version": 33,
+      "name": "dispatch-guard-ttl",
+      "sql": "migrations/0033-dispatch-guard-ttl.sql",
+      "checksum": "50a0dc4d6039cce271056d28f443d62a4f16952ed30098ba5316779b784e5488"
+    },
+    {
+      "version": 34,
+      "name": "github-device-flows",
+      "sql": "migrations/0034-github-device-flows.sql",
+      "checksum": "662c212abbd2a1fcdad56344169c82a5d9882556df897523bd7ecbd9057e7c10"
+    },
+    {
+      "version": 35,
+      "name": "task-merge-retries",
+      "sql": "migrations/0035-task-merge-retries.sql",
+      "checksum": "a0ecc76918ca2738b65f684d00cf9bbe6c68444bdd6887809da4a94742c16f27"
+    },
+    {
+      "version": 36,
+      "name": "drop-node-summary-changes",
+      "sql": "migrations/0036-drop-node-summary-changes.sql",
+      "checksum": "ee0ce97946778dd144d43e11a887a9ef088df0474d1971ac1511e6d049b744f4"
+    },
+    {
+      "version": 37,
+      "name": "drop-retired-legacy-tables",
+      "sql": "migrations/0037-drop-retired-legacy-tables.sql",
+      "checksum": "cf14bb687514a6c26c15da3606cec689c2acbbb44f1eff1ee654f518a736d105"
+    },
+    {
+      "version": 38,
+      "name": "drop-archived-outbox-and-exploration-tables",
+      "sql": "migrations/0038-drop-archived-outbox-and-exploration-tables.sql",
+      "checksum": "bbc8c145acb145fc37133fd19e4a4f6adf1b8a3f4c31993b0d8ed4e0b8bdfe7f"
     }
   ]
 }

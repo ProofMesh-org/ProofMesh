@@ -202,9 +202,17 @@ impl PgPoolHandle {
         if config.schema.is_none() {
             return Err(DataError::Query("explicit schema required".into()));
         }
+        let started = Instant::now();
         let (pool, opts) = config.options(true)?;
+        let res = pool.connect_with(opts).await;
+        emit_pool_init_checkpoint(
+            config,
+            "isolated",
+            started.elapsed().as_secs_f64() * 1000.0,
+            res.is_ok(),
+        );
         Ok(Self {
-            pool: pool.connect_with(opts).await?,
+            pool: res?,
             config: config.clone(),
             isolated: true,
         })

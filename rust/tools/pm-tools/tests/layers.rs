@@ -86,13 +86,13 @@ fn layer_gate_cli_contract() {
         .join("lib.rs");
     let errors = format!("Rust layer boundary violations detected:\n  - missing required crate: pm-host\n  - {0} references forbidden crate 'axum'\n  - {0} references forbidden crate 'sqlx'\n  - pm-router/Cargo.toml forbids dependency 'pm-data'\n  - pm-router/Cargo.toml forbids dependency 'reqwest'\n  - pm-bench/Cargo.toml forbids dependency 'pm-host'\n", source.display());
     assert_run(cwd, &args, 1, "", &errors);
-    assert_run(
-        cwd,
-        &["--self-test"],
-        0,
-        "check_rust_layers.py --self-test: OK (1 positive + 7 negative boundary checks passed)\n",
-        "",
+    let (code, stdout, stderr) = run_native(cwd, &["--self-test"]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(
+        stdout,
+        "check_rust_layers.py --self-test: OK (3 positive + 10 negative boundary checks passed)\n"
     );
+    assert_eq!(stderr, "");
 }
 
 fn run_native(cwd: &Path, args: &[&str]) -> (i32, String, String) {
@@ -321,4 +321,51 @@ fn architecture_rejects_unapproved_members_and_topic_packages_behind_aliases() {
             );
         }
     }
+}
+
+#[test]
+fn service_concrete_types_and_host_grouped_data_modules_are_blocked() {
+    let tmp = architecture_fixture();
+    let root = tmp.path().join("ws");
+    fs::write(root.join("architecture.toml"), APPROVED_MEMBERS).unwrap();
+    let run = || run_native(tmp.path(), &["--rust-root", "ws"]);
+
+    // pm-service forbids concrete PG handles/repos in production code, not #[cfg(test)].
+    let service = root.join("crates/pm-service/src/lib.rs");
+    fs::write(&service, "use pm_data::PgPoolHandle;\n").unwrap();
+    let (code, _, err) = run();
+    assert_eq!(code, 1);
+    assert!(
+        err.contains("forbidden concrete pm-data type 'PgPoolHandle'"),
+        "{err}"
+    );
+    fs::write(
+        &service,
+        "#[cfg(test)]\nmod tests { use pm_data::PgRepositories; }\npub fn ok() {}\n",
+    )
+    .unwrap();
+    assert_eq!(run().0, 0);
+
+    // pm-host blocks direct, single-line grouped, and multiline grouped business-module imports.
+    let host = root.join("crates/pm-host/src/lib.rs");
+    for sample in [
+        "use pm_data::event_outbox::Replay;\n",
+        "use pm_data::{event_outbox::Delivery, DataError, PgPoolHandle};\n",
+        "use pm_data::{\n    event_outbox::{Replay, ReplayRange},\n    PgPoolHandle,\n};\n",
+        "use pm_data::{\n    PgPoolHandle,\n    task_breaker::Config,\n};\n",
+    ] {
+        fs::write(&host, sample).unwrap();
+        let (code, _, err) = run();
+        assert_eq!(code, 1, "expected block for: {sample}");
+        assert!(err.contains("forbidden pm-data business module"), "{err}");
+    }
+
+    // Composition-root wiring + unrelated local identifiers after `;` must not false-positive.
+    fs::write(
+        &host,
+        "use pm_data::{PgPoolConfig, PgPoolHandle, PgRepositories};\nconst event_outbox: usize = 1;\npub fn ok() {}\n",
+    )
+    .unwrap();
+    let (code, _, err) = run();
+    assert_eq!(code, 0, "{err}");
 }

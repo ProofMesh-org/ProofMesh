@@ -193,6 +193,7 @@ fn retired_env_vars_are_ignored_for_rolling_upgrade() {
         "PROOFMESH_RUST_WORKER_STALE_SECS" => Some("90".to_owned()),
         "PROOFMESH_RUST_JOB_LEASE_TTL_SECS" => Some("60".to_owned()),
         "PROOFMESH_RUST_NATIVE_VERIFICATION" => Some("1".to_owned()),
+        "PROOFMESH_EVENT_CONSUMER" => Some("1".to_owned()),
         _ => None,
     })
     .expect(
@@ -661,6 +662,44 @@ fn external_verifier_config_defaults_off_and_fails_closed_on_partial_or_invalid_
     })
     .is_err());
 
+    // Wildcard worker_id (`*`) requires a quarantine token (fail-closed),
+    // accepts deprecated PM_VERIFY_HOST_CALLBACK_TOKEN alias, and fails closed
+    // when both env vars are set with differing values.
+    assert!(HostConfig::from_lookup(|key| match key {
+        "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+        "PM_VERIFY_URL" => Some("http://127.0.0.1:8791".into()),
+        "PM_VERIFY_SUBMIT_TOKEN" => Some("submit-secret-0123456789abcdef012345".into()),
+        "PM_VERIFY_RECEIPT_KEY" => Some("receipt-secret-0123456789abcdef01234".into()),
+        "PM_VERIFY_WORKER_ID" => Some("*".into()),
+        _ => None,
+    })
+    .is_err());
+    let alias_cfg = HostConfig::from_lookup(|key| match key {
+        "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+        "PM_VERIFY_URL" => Some("http://127.0.0.1:8791".into()),
+        "PM_VERIFY_SUBMIT_TOKEN" => Some("submit-secret-0123456789abcdef012345".into()),
+        "PM_VERIFY_RECEIPT_KEY" => Some("receipt-secret-0123456789abcdef01234".into()),
+        "PM_VERIFY_WORKER_ID" => Some("*".into()),
+        "PM_VERIFY_HOST_CALLBACK_TOKEN" => Some("quarantine-secret-0123456789abcdef01".into()),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(
+        alias_cfg.verifier_quarantine_token.as_deref(),
+        Some("quarantine-secret-0123456789abcdef01")
+    );
+    assert!(HostConfig::from_lookup(|key| match key {
+        "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+        "PM_VERIFY_URL" => Some("http://127.0.0.1:8791".into()),
+        "PM_VERIFY_SUBMIT_TOKEN" => Some("submit-secret-0123456789abcdef012345".into()),
+        "PM_VERIFY_RECEIPT_KEY" => Some("receipt-secret-0123456789abcdef01234".into()),
+        "PM_VERIFY_WORKER_ID" => Some("*".into()),
+        "PM_VERIFY_QUARANTINE_TOKEN" => Some("quarantine-secret-0123456789abcdef01".into()),
+        "PM_VERIFY_HOST_CALLBACK_TOKEN" => Some("different-secret-0123456789abcdef012".into()),
+        _ => None,
+    })
+    .is_err());
+
     // Valid full unified L1 pool (wildcard worker_id + same-host plans + quarantine token) parses cleanly.
     let full = HostConfig::from_lookup(|key| match key {
         "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
@@ -821,4 +860,39 @@ fn required_modules_configuration_is_validated_and_scoped() {
         ("PM_VERIFY_REQUIRED_MODULES", "Lib.A"),
     ]))
     .is_err());
+}
+
+#[test]
+fn dispatch_guard_ttl_env_parsing_supports_default_manual_override_and_bounds() {
+    let parse = |raw: Option<&str>| {
+        HostConfig::from_lookup(|key| match key {
+            "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+            "PROOFMESH_RUST_DISPATCH_GUARD_TTL_SECS" => raw.map(str::to_owned),
+            _ => None,
+        })
+    };
+
+    assert_eq!(
+        parse(None).unwrap().dispatch_guard_ttl,
+        Some(Duration::from_secs(1800))
+    );
+    assert_eq!(
+        parse(Some("   ")).unwrap().dispatch_guard_ttl,
+        Some(Duration::from_secs(1800))
+    );
+    assert_eq!(parse(Some("0")).unwrap().dispatch_guard_ttl, None);
+    assert_eq!(
+        parse(Some("60")).unwrap().dispatch_guard_ttl,
+        Some(Duration::from_secs(60))
+    );
+    assert_eq!(
+        parse(Some("86400")).unwrap().dispatch_guard_ttl,
+        Some(Duration::from_secs(86_400))
+    );
+    for invalid in ["1", "59", "86401", "-1", "abc"] {
+        assert!(
+            parse(Some(invalid)).is_err(),
+            "expected invalid PROOFMESH_RUST_DISPATCH_GUARD_TTL_SECS={invalid:?} to fail"
+        );
+    }
 }

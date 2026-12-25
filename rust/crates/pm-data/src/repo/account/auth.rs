@@ -4,11 +4,12 @@ pub(crate) async fn member_removed(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     member_id: &str,
 ) -> Result<bool, DataError> {
-    let roles_json: Option<String> =
-        sqlx::query_scalar("SELECT roles FROM github_members WHERE member_id=$1 FOR SHARE")
-            .bind(member_id)
-            .fetch_optional(&mut **tx)
-            .await?;
+    let roles_json: Option<String> = sqlx::query_scalar(
+        "SELECT roles FROM github_members WHERE LOWER(member_id) = LOWER($1) FOR SHARE",
+    )
+    .bind(member_id)
+    .fetch_optional(&mut **tx)
+    .await?;
     let Some(raw) = roles_json else {
         return Ok(false);
     };
@@ -56,6 +57,49 @@ pub(super) async fn github_activity(
     Ok((work, workers))
 }
 
+pub(super) async fn member_internal_credits(
+    repo: &PgRepositories,
+    member: &str,
+) -> Result<Option<serde_json::Value>, DataError> {
+    let mut tx = repo.pool.begin_read_only().await?;
+    let row: Option<(f64, f64, i64)> = sqlx::query_as(
+        "WITH totals AS (
+             SELECT LOWER(member_id) AS member_key,
+                    SUM(points) AS score
+             FROM internal_score_events
+             GROUP BY LOWER(member_id)
+         ),
+         ranked AS (
+             SELECT member_key,
+                    score,
+                    SUM(GREATEST(score, 0.0)) OVER () AS positive_total,
+                    DENSE_RANK() OVER (ORDER BY score DESC) AS rank
+             FROM totals
+         )
+         SELECT score,
+                CASE WHEN positive_total > 0.0 AND score > 0.0
+                     THEN (score * 100.0) / positive_total
+                     ELSE 0.0
+                END AS share_pct,
+                rank
+         FROM ranked
+         WHERE member_key = LOWER($1)",
+    )
+    .bind(member)
+    .fetch_optional(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(row.map(|(score, share_pct, rank)| {
+        json!({
+            "internal": {
+                "score": score,
+                "share_pct": share_pct,
+                "rank": rank,
+            }
+        })
+    }))
+}
+
 pub(super) async fn manage_github(
     repo: &PgRepositories,
     action: GitHubManagement,
@@ -64,35 +108,100 @@ pub(super) async fn manage_github(
     let mut tx = repo.pool.begin_read_write().await?;
     match action {
         GitHubManagement::List => {}
-        GitHubManagement::Membership { uid, roles } => {
+        GitHubManagement::Membership {
+            uid,
+            roles,
+            expected_roles,
+        } => {
             let removed = roles.as_deref().is_none_or(<[_]>::is_empty);
+            // Canonical lock order (`SEAM-02`, `BLIND-J5-07`):
+            // pm_github_members_admin -> github_members -> pm_member_pat ->
+            // member_tokens (ORDER BY token_id ASC) -> prover_instances -> nodes -> contribution_sessions.
+            sqlx::query(
+                "SELECT pg_advisory_xact_lock(
+                     hashtext('pm_github_members_admin'),
+                     hashtext(current_schema())
+                 )",
+            )
+            .execute(&mut *tx)
+            .await?;
+            let (member, current_roles_json): (String, String) = sqlx::query_as(
+                "SELECT member_id, roles FROM github_members WHERE github_id = $1 FOR UPDATE",
+            )
+            .bind(uid)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| DataError::NotFound("not found".into()))?;
+            let mut current_roles: Vec<String> = decode_roles_json(&current_roles_json)?
+                .into_iter()
+                .map(|r| pm_domain::normalize_role_token(&r).to_string())
+                .collect();
+            current_roles.sort();
+            current_roles.dedup();
+            if let Some(mut expected) = expected_roles {
+                for r in &mut expected {
+                    *r = pm_domain::normalize_role_token(r).to_string();
+                }
+                expected.sort();
+                expected.dedup();
+                if current_roles != expected {
+                    return Err(DataError::Conflict(
+                        "github member roles changed concurrently; reload and retry".into(),
+                    ));
+                }
+            }
+            // Protect the last active GitHub admin from removal or demotion so OAuth web
+            // operators cannot lock themselves out of /admin (static Host env tokens stay
+            // independent break-glass credentials outside github_members).
+            let was_admin = current_roles.iter().any(|r| r == "admin");
+            let will_be_admin = roles
+                .as_deref()
+                .is_some_and(|rs| rs.iter().any(|r| r == "admin"));
+            if was_admin && !will_be_admin {
+                let other_admins: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM github_members
+                     WHERE github_id <> $1
+                       AND EXISTS (
+                           SELECT 1 FROM jsonb_array_elements_text(
+                               CASE WHEN jsonb_typeof(pm_json_extract_jsonb(roles, '$')) = 'array'
+                                    THEN pm_json_extract_jsonb(roles, '$')
+                                    ELSE '[]'::jsonb
+                               END
+                           ) AS r WHERE r = 'admin'
+                       )",
+                )
+                .bind(uid)
+                .fetch_one(&mut *tx)
+                .await?;
+                if other_admins == 0 {
+                    return Err(DataError::Conflict(
+                        "cannot remove or demote the last active admin".into(),
+                    ));
+                }
+            }
+            sqlx::query("UPDATE github_members SET roles=$1 WHERE github_id=$2")
+                .bind(json!(roles.as_deref().unwrap_or_default()).to_string())
+                .bind(uid)
+                .execute(&mut *tx)
+                .await?;
+            // Invalidate sessions strictly AFTER CAS and last-admin validation so
+            // a 409 Conflict never revokes an active session (`SEAM-02`).
             if removed {
                 sqlx::query("DELETE FROM github_sessions WHERE github_id=$1")
                     .bind(uid)
                     .execute(&mut *tx)
                     .await?;
             }
-            let member: String = sqlx::query_scalar(
-                "UPDATE github_members
-                 SET roles=$1
-                 WHERE github_id=$2
-                 RETURNING member_id",
-            )
-            .bind(json!(roles.as_deref().unwrap_or_default()).to_string())
-            .bind(uid)
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or_else(|| DataError::NotFound("not found".into()))?;
-            sqlx::query(
-                "SELECT pg_advisory_xact_lock(hashtext('pm_member_pat'), hashtext(lower($1)))",
-            )
-            .bind(&member)
-            .execute(&mut *tx)
-            .await?;
+            lock_member_pat(&mut tx, &member).await?;
             if removed {
                 sqlx::query(
-                    "UPDATE member_tokens SET revoked_at = COALESCE(revoked_at, $1)
-                     WHERE LOWER(member_id) = LOWER($2) AND revoked_at IS NULL",
+                    "WITH locked AS MATERIALIZED (
+                         SELECT token_id FROM member_tokens
+                         WHERE LOWER(member_id) = LOWER($2) AND revoked_at IS NULL
+                         ORDER BY token_id ASC FOR UPDATE
+                     )
+                     UPDATE member_tokens SET revoked_at = COALESCE(revoked_at, $1)
+                     WHERE token_id IN (SELECT token_id FROM locked)",
                 )
                 .bind(now)
                 .bind(&member)
@@ -136,7 +245,7 @@ pub(super) async fn manage_github(
             // nodes (node_id ASC) -> contribution_sessions (session_id ASC).
             let agents: Vec<String> = sqlx::query_scalar(
                 "SELECT agent_id FROM prover_instances
-                 WHERE member_id = $1
+                 WHERE LOWER(member_id) = LOWER($1)
                  ORDER BY member_id ASC, slot ASC FOR UPDATE",
             )
             .bind(&member)
@@ -153,7 +262,7 @@ pub(super) async fn manage_github(
                 .await?;
             }
             if removed {
-                let released_node_ids: Vec<String> = sqlx::query_scalar(
+                sqlx::query(
                     "WITH locked AS MATERIALIZED (
                          SELECT node_id FROM nodes
                          WHERE status = 'LEASED' AND (
@@ -166,15 +275,12 @@ pub(super) async fn manage_github(
                      UPDATE nodes SET status = 'OPEN', claimed_by = NULL, lease_expires_at = NULL,
                                       initial_activity_deadline_at = NULL, session_deadline_at = NULL,
                                       max_verify_attempts = NULL, token_budget = NULL, verify_attempts_used = 0
-                     WHERE node_id IN (SELECT node_id FROM locked)
-                     RETURNING node_id",
+                     WHERE node_id IN (SELECT node_id FROM locked)",
                 )
                 .bind(&member)
                 .bind(&agents)
-                .fetch_all(&mut *tx)
+                .execute(&mut *tx)
                 .await?;
-                crate::summary_changes::touch_node_summary_changes(&mut tx, &released_node_ids)
-                    .await?;
                 sqlx::query(
                     "WITH locked AS MATERIALIZED (
                          SELECT session_id FROM contribution_sessions
@@ -202,7 +308,12 @@ pub(super) async fn manage_github(
         "SELECT jsonb_build_object(
              'deadline', NULL,
              'members', ARRAY(SELECT to_jsonb(m) FROM (
-                 SELECT github_id, login, member_id, roles, joined_at
+                 SELECT github_id, login, member_id,
+                        CASE WHEN jsonb_typeof(pm_json_extract_jsonb(roles, '$')) = 'array'
+                             THEN pm_json_extract_jsonb(roles, '$')
+                             ELSE '[]'::jsonb
+                        END AS roles,
+                        joined_at
                  FROM github_members ORDER BY github_id LIMIT 1000
              ) m),
              'requests', '[]'::jsonb,
@@ -255,6 +366,111 @@ pub(super) async fn consume_github_flow(
     tx.commit().await?;
     row.map(|r| r.try_get("verifier").map_err(DataError::from))
         .transpose()
+}
+
+const MAX_PENDING_DEVICE_FLOWS: i64 = 1024;
+
+pub(super) async fn create_github_device_flow(
+    repo: &PgRepositories,
+    handle_hash: &str,
+    record: &PendingDeviceFlowRecord,
+    now: f64,
+) -> Result<(), DataError> {
+    let roles_json = serde_json::to_string(&record.roles)
+        .map_err(|e| DataError::Decode(format!("serialize device roles: {e}")))?;
+    let poll_interval = i64::try_from(record.poll_interval)
+        .map_err(|_| DataError::InvalidInput("invalid device poll_interval".into()))?;
+    let mut tx = repo.pool.begin_read_write().await?;
+    sqlx::query("DELETE FROM github_device_flows WHERE expires_at <= $1")
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM github_device_flows")
+        .fetch_one(&mut *tx)
+        .await?;
+    if count >= MAX_PENDING_DEVICE_FLOWS {
+        return Err(DataError::Unavailable("too many pending devices".into()));
+    }
+    sqlx::query(
+        "INSERT INTO github_device_flows(\
+             handle_hash, device_code, roles_json, expires_at, next_poll_at, poll_interval\
+         ) VALUES($1, $2, $3, $4, $5, $6)",
+    )
+    .bind(handle_hash)
+    .bind(&record.device_code)
+    .bind(&roles_json)
+    .bind(record.expires_at)
+    .bind(record.next_poll_at)
+    .bind(poll_interval)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+pub(super) async fn take_github_device_flow(
+    repo: &PgRepositories,
+    handle_hash: &str,
+    now: f64,
+) -> Result<Option<PendingDeviceFlowRecord>, DataError> {
+    let mut tx = repo.pool.begin_read_write().await?;
+    let row = sqlx::query(
+        "DELETE FROM github_device_flows \
+         WHERE handle_hash = $1 AND expires_at > $2 \
+         RETURNING device_code, roles_json, expires_at, next_poll_at, poll_interval",
+    )
+    .bind(handle_hash)
+    .bind(now)
+    .fetch_optional(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    row.map(|r| {
+        let roles_raw: String = r.try_get("roles_json")?;
+        let roles: Vec<String> = serde_json::from_str(&roles_raw)
+            .map_err(|e| DataError::Decode(format!("invalid device roles JSON: {e}")))?;
+        let poll_interval_i64: i64 = r.try_get("poll_interval")?;
+        let poll_interval = u64::try_from(poll_interval_i64).map_err(|_| {
+            DataError::Decode(format!("invalid poll_interval: {poll_interval_i64}"))
+        })?;
+        Ok(PendingDeviceFlowRecord {
+            device_code: r.try_get("device_code")?,
+            roles,
+            expires_at: r.try_get("expires_at")?,
+            next_poll_at: r.try_get("next_poll_at")?,
+            poll_interval,
+        })
+    })
+    .transpose()
+}
+
+pub(super) async fn restore_github_device_flow(
+    repo: &PgRepositories,
+    handle_hash: &str,
+    record: &PendingDeviceFlowRecord,
+) -> Result<(), DataError> {
+    let roles_json = serde_json::to_string(&record.roles)
+        .map_err(|e| DataError::Decode(format!("serialize device roles: {e}")))?;
+    let poll_interval = i64::try_from(record.poll_interval)
+        .map_err(|_| DataError::InvalidInput("invalid device poll_interval".into()))?;
+    let mut tx = repo.pool.begin_read_write().await?;
+    sqlx::query(
+        "INSERT INTO github_device_flows(\
+             handle_hash, device_code, roles_json, expires_at, next_poll_at, poll_interval\
+         ) VALUES($1, $2, $3, $4, $5, $6) \
+         ON CONFLICT (handle_hash) DO UPDATE \
+             SET next_poll_at = EXCLUDED.next_poll_at, \
+                 poll_interval = EXCLUDED.poll_interval",
+    )
+    .bind(handle_hash)
+    .bind(&record.device_code)
+    .bind(&roles_json)
+    .bind(record.expires_at)
+    .bind(record.next_poll_at)
+    .bind(poll_interval)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

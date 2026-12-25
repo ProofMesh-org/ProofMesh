@@ -233,15 +233,68 @@ pub async fn lease_threshold(pool: &crate::PgPoolHandle) -> Result<i64, DataErro
     read_count_setting(pool, LEASE_THRESHOLD_KEY, DEFAULT_LEASE_THRESHOLD).await
 }
 
+pub async fn load_breaker_snapshot_versioned(
+    pool: &crate::PgPoolHandle,
+) -> Result<(BreakerSnapshot, i64), DataError> {
+    let row: Option<(String, i64)> =
+        sqlx::query_as("SELECT value, version FROM runtime_settings WHERE name=$1")
+            .bind(SNAPSHOT_KEY)
+            .fetch_optional(pool.pool())
+            .await?;
+    let Some((raw, version)) = row else {
+        return Ok((BreakerSnapshot::empty(), 0));
+    };
+    let snapshot = serde_json::from_str::<Value>(&raw)
+        .ok()
+        .and_then(|doc| BreakerSnapshot::read(&doc))
+        .unwrap_or_else(BreakerSnapshot::empty);
+    Ok((snapshot, version))
+}
+
 pub async fn load_breaker_snapshot(
     pool: &crate::PgPoolHandle,
 ) -> Result<BreakerSnapshot, DataError> {
-    let row = read_switch(pool, SNAPSHOT_KEY).await?;
-    Ok(row
-        .as_deref()
-        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-        .and_then(|doc| BreakerSnapshot::read(&doc))
-        .unwrap_or_else(BreakerSnapshot::empty))
+    Ok(load_breaker_snapshot_versioned(pool).await?.0)
+}
+
+/// Persist the breaker snapshot with optimistic CAS on `runtime_settings.version`.
+/// Returns `DataError::Conflict` if another replica updated the snapshot first.
+pub async fn save_breaker_snapshot_cas(
+    pool: &crate::PgPoolHandle,
+    expected_version: i64,
+    snapshot: &BreakerSnapshot,
+) -> Result<i64, DataError> {
+    let payload = serde_json::to_string(snapshot)
+        .map_err(|_| DataError::Decode("invalid task breaker snapshot".into()))?;
+    let mut tx = pool.begin_read_write().await?;
+    let changed = if expected_version == 0 {
+        sqlx::query(
+            "INSERT INTO runtime_settings(name, value, version) VALUES($1, $2, 1)
+             ON CONFLICT (name) DO NOTHING",
+        )
+        .bind(SNAPSHOT_KEY)
+        .bind(payload)
+        .execute(&mut *tx)
+        .await?
+    } else {
+        sqlx::query(
+            "UPDATE runtime_settings
+             SET value = $2, version = version + 1
+             WHERE name = $1 AND version = $3",
+        )
+        .bind(SNAPSHOT_KEY)
+        .bind(payload)
+        .bind(expected_version)
+        .execute(&mut *tx)
+        .await?
+    };
+    if changed.rows_affected() != 1 {
+        return Err(DataError::Conflict(
+            "task breaker snapshot changed concurrently".into(),
+        ));
+    }
+    tx.commit().await?;
+    Ok(expected_version + 1)
 }
 
 pub async fn save_breaker_snapshot(
@@ -274,16 +327,27 @@ async fn save_evidence_window(
     reset_through: i64,
     paused_through: i64,
 ) -> Result<(), DataError> {
-    let value = serde_json::json!({
-        "reset_through": reset_through,
-        "paused_through": paused_through,
-    });
     sqlx::query(
-        "INSERT INTO runtime_settings(name,value,version) VALUES ($1,$2,1)
-         ON CONFLICT (name) DO UPDATE SET value=EXCLUDED.value, version=runtime_settings.version+1",
+        "INSERT INTO runtime_settings(name, value, version)
+         VALUES ($1, jsonb_build_object('reset_through', $2::bigint, 'paused_through', $3::bigint)::text, 1)
+         ON CONFLICT (name) DO UPDATE SET
+             value = jsonb_build_object(
+                 'reset_through',
+                 GREATEST(
+                     COALESCE((pm_json_extract_jsonb(runtime_settings.value, '$')->>'reset_through')::bigint, 0),
+                     $2::bigint
+                 ),
+                 'paused_through',
+                 GREATEST(
+                     COALESCE((pm_json_extract_jsonb(runtime_settings.value, '$')->>'paused_through')::bigint, 0),
+                     $3::bigint
+                 )
+             )::text,
+             version = runtime_settings.version + 1",
     )
     .bind(format!("{EVIDENCE_PREFIX}{task_id}"))
-    .bind(value.to_string())
+    .bind(reset_through)
+    .bind(paused_through)
     .execute(conn)
     .await?;
     Ok(())
@@ -298,7 +362,8 @@ pub(crate) async fn acknowledge_task_failures(
         "SELECT GREATEST(
              (SELECT MAX(nc.id) FROM negative_cache nc JOIN nodes n USING (node_id)
                WHERE n.task_id=$1),
-             (SELECT (value::jsonb->>'paused_through')::bigint FROM runtime_settings WHERE name=$2),
+             (SELECT (pm_json_extract_jsonb(value, '$')->>'paused_through')::bigint
+                FROM runtime_settings WHERE name=$2),
              0::bigint)",
     )
     .bind(task_id)
@@ -325,9 +390,9 @@ async fn failure_evidence(
         "WITH windows AS (
              SELECT t.task_id,
                     CASE WHEN r.name IS NULL THEN 0
-                         WHEN pm_json_extract_jsonb(t.tags, '$') ? $3
-                         THEN (r.value::jsonb->>'reset_through')::bigint
-                         ELSE (r.value::jsonb->>'paused_through')::bigint END AS cutoff
+                         WHEN COALESCE(pm_json_extract_jsonb(t.tags, '$'), '[]'::jsonb) ? $3
+                         THEN COALESCE((pm_json_extract_jsonb(r.value, '$')->>'reset_through')::bigint, 0)
+                         ELSE COALESCE((pm_json_extract_jsonb(r.value, '$')->>'paused_through')::bigint, 0) END AS cutoff
                FROM tasks t LEFT JOIN runtime_settings r ON r.name=$4 || t.task_id
               WHERE ($5::text IS NULL OR t.task_id=$5)
          )
@@ -445,8 +510,22 @@ pub async fn run_task_breaker_pass(
     if false_threshold < 1 || lease_threshold < 1 {
         return Err(DataError::Query("invalid breaker thresholds".into()));
     }
-    let previous = load_breaker_snapshot(pool).await?;
     let mut tx = pool.begin_read_only().await?;
+    let prev_row: Option<(String, i64)> =
+        sqlx::query_as("SELECT value, version FROM runtime_settings WHERE name=$1")
+            .bind(SNAPSHOT_KEY)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let (previous, expected_version) = match prev_row {
+        Some((raw, version)) => {
+            let snap = serde_json::from_str::<Value>(&raw)
+                .ok()
+                .and_then(|doc| BreakerSnapshot::read(&doc))
+                .unwrap_or_else(BreakerSnapshot::empty);
+            (snap, version)
+        }
+        None => (BreakerSnapshot::empty(), 0),
+    };
     let failures = failure_evidence(&mut tx, None).await?;
     let leases: Vec<(String, i64)> = sqlx::query_as(
         "SELECT task_id, COUNT(*)
@@ -460,6 +539,12 @@ pub async fn run_task_breaker_pass(
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
+
+    if previous.scanned_at > now {
+        return Err(DataError::Conflict(
+            "task breaker snapshot has newer scanned_at".into(),
+        ));
+    }
 
     let lease_map: BTreeMap<String, i64> = leases.into_iter().collect();
     let mut tripped: Vec<TaskFailureFacts> = failures
@@ -518,7 +603,7 @@ pub async fn run_task_breaker_pass(
         records,
         trip_state,
     };
-    save_breaker_snapshot(pool, &snapshot).await?;
+    save_breaker_snapshot_cas(pool, expected_version, &snapshot).await?;
     if let Some(error) = decode_error {
         return Err(error);
     }
@@ -529,13 +614,22 @@ pub async fn run_task_breaker_pass(
     })
 }
 
-/// Read-side repository boundary for `GET /api/goldbach/task-breaker`. The
-/// breaker snapshot is written by the loop; the paused population is computed
-/// live so the route answers even while the loop is off. Read-only either
-/// way: it never re-evaluates or mutates state.
+/// Repository boundary for `GET /api/goldbach/task-breaker` and its
+/// background sweep (`C-055`).
 #[async_trait::async_trait]
 pub trait TaskBreakerRepository: Send + Sync {
     async fn task_breaker(&self, now: f64) -> Result<Value, DataError>;
+    async fn task_breaker_enabled(&self) -> Result<bool, DataError>;
+    async fn false_threshold(&self) -> Result<i64, DataError>;
+    async fn lease_threshold(&self) -> Result<i64, DataError>;
+    async fn auto_pause_enabled(&self) -> Result<bool, DataError>;
+    async fn run_task_breaker_pass(
+        &self,
+        now: f64,
+        false_threshold: i64,
+        lease_threshold: i64,
+        auto_pause: bool,
+    ) -> Result<BreakerPassOutcome, DataError>;
 }
 
 #[async_trait::async_trait]
@@ -548,7 +642,7 @@ impl TaskBreakerRepository for crate::repo::PgRepositories {
         let mut tx = self.pool.begin_read_only().await?;
         let (active_total, paused_total): (i64, i64) = sqlx::query_as(
             "SELECT COUNT(*) FILTER (WHERE status = 'ACTIVE'),
-                    COUNT(*) FILTER (WHERE status = 'ACTIVE' AND tags::jsonb ? $1)
+                    COUNT(*) FILTER (WHERE status = 'ACTIVE' AND COALESCE(pm_json_extract_jsonb(tags, '$'), '[]'::jsonb) ? $1)
                FROM tasks",
         )
         .bind(pm_domain::CATALOGUE_PAUSE_TAG)
@@ -556,7 +650,7 @@ impl TaskBreakerRepository for crate::repo::PgRepositories {
         .await?;
         let paused_tasks: Vec<String> = sqlx::query_scalar(
             "SELECT task_id FROM tasks
-              WHERE status = 'ACTIVE' AND tags::jsonb ? $1
+              WHERE status = 'ACTIVE' AND COALESCE(pm_json_extract_jsonb(tags, '$'), '[]'::jsonb) ? $1
               ORDER BY task_id",
         )
         .bind(pm_domain::CATALOGUE_PAUSE_TAG)
@@ -584,6 +678,39 @@ impl TaskBreakerRepository for crate::repo::PgRepositories {
             .max(-1.)),
         });
         Ok(payload)
+    }
+
+    async fn task_breaker_enabled(&self) -> Result<bool, DataError> {
+        task_breaker_enabled(&self.pool).await
+    }
+
+    async fn false_threshold(&self) -> Result<i64, DataError> {
+        false_threshold(&self.pool).await
+    }
+
+    async fn lease_threshold(&self) -> Result<i64, DataError> {
+        lease_threshold(&self.pool).await
+    }
+
+    async fn auto_pause_enabled(&self) -> Result<bool, DataError> {
+        auto_pause_enabled(&self.pool).await
+    }
+
+    async fn run_task_breaker_pass(
+        &self,
+        now: f64,
+        false_threshold: i64,
+        lease_threshold: i64,
+        auto_pause: bool,
+    ) -> Result<BreakerPassOutcome, DataError> {
+        run_task_breaker_pass(
+            &self.pool,
+            now,
+            false_threshold,
+            lease_threshold,
+            auto_pause,
+        )
+        .await
     }
 }
 

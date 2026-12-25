@@ -1,6 +1,7 @@
 use super::Result;
-use pm_service::verifier::client::{
-    is_valid_lean_toolchain, is_valid_verifier_identifier as id, validate_origin,
+use pm_service::verifier::{
+    client::{is_valid_lean_toolchain, is_valid_verifier_identifier as id, validate_origin},
+    lanes::{deployable_specialized_lanes, lean_delivery_lane, valid_module_name},
 };
 use serde::Deserialize;
 use std::{
@@ -11,17 +12,17 @@ use std::{
     path::Path,
 };
 
-// The build capability alone cannot distinguish the two execution environments.
-pub(super) const LANES: [&str; 5] = ["AXIOMS", "L2", "BUILD_L1", "BUILD_L2", "CERTIFICATE"];
+pub(super) fn deployable_lane_names() -> Vec<&'static str> {
+    deployable_specialized_lanes()
+        .map(|spec| spec.lane)
+        .collect()
+}
 
 pub(super) fn route(lane: &str) -> Result<(&'static str, &'static str)> {
-    match lane {
-        "AXIOMS" => Ok(("lean4:axioms", "audit")),
-        "L2" => Ok(("lean4:l2", "preflight")),
-        "BUILD_L1" | "BUILD_L2" => Ok(("lean4:module-build", "module_build")),
-        "CERTIFICATE" => Ok(("lean4:certificate", "certificate")),
-        _ => Err("unsupported delivery lane"),
-    }
+    lean_delivery_lane(lane)
+        .filter(|spec| spec.deployable_specialized)
+        .and_then(|spec| spec.delivery_kind.map(|kind| (spec.capability, kind)))
+        .ok_or("unsupported delivery lane")
 }
 
 pub(super) fn slug(lane: &str) -> String {
@@ -29,12 +30,7 @@ pub(super) fn slug(lane: &str) -> String {
 }
 
 pub(super) fn module(name: &str) -> bool {
-    name.len() <= 256
-        && name.split('.').all(|s| {
-            let mut it = s.bytes();
-            it.next().is_some_and(|c| c.is_ascii_alphabetic())
-                && it.all(|c| c.is_ascii_alphanumeric() || c == b'_')
-        })
+    valid_module_name(name)
 }
 
 pub(super) fn digest(s: &str, size: usize) -> bool {
@@ -109,8 +105,8 @@ type Keys = BTreeMap<String, [String; 3]>;
 
 pub(super) fn init(file: &str) -> Result<()> {
     let mut keys = Keys::new();
-    for name in LANES {
-        keys.insert(name.into(), [random()?, random()?, random()?]);
+    for spec in deployable_specialized_lanes() {
+        keys.insert(spec.lane.into(), [random()?, random()?, random()?]);
     }
     write_new(
         Path::new(file),
@@ -169,9 +165,10 @@ pub(super) fn render(plan: &str, key_file: &str, out: &str) -> Result<()> {
         .map_err(|_| "invalid deployment profile")?;
     let keys: Keys = serde_json::from_slice(&private_read(Path::new(key_file))?)
         .map_err(|_| "invalid key file")?;
+    let expected_lanes = deployable_lane_names();
     let mut seen = BTreeSet::new();
-    if keys.len() != LANES.len()
-        || !LANES.iter().all(|lane| keys.contains_key(*lane))
+    if keys.len() != expected_lanes.len()
+        || !expected_lanes.iter().all(|lane| keys.contains_key(*lane))
         || !keys
             .values()
             .flatten()

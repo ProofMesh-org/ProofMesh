@@ -7,8 +7,19 @@ pub(super) async fn prover_snapshot_raw(
     activity: bool,
     now: f64,
 ) -> Result<ProverSnapshotRaw, DataError> {
-    let mut tx = repo.pool.begin_read_write().await?;
-    let instances = ensure_prover_slots(&mut tx, member_id, default_agent_id, false).await?;
+    let mut tx = repo.pool.begin_read_only().await?;
+    let mut instances = fetch_prover_slots(&mut tx, member_id, false).await?;
+    if instances.is_empty() {
+        instances.push(ProverInstanceRow {
+            member_id: member_id.to_string(),
+            slot: 1,
+            agent_id: default_agent_id.to_string(),
+            enabled: true,
+            session_hash: None,
+            issuer_hash: None,
+            last_seen_at: None,
+        });
+    }
     let prefix = format!("{member_id}:");
     let lease_rows = sqlx::query(
         "SELECT claimed_by, node_id FROM nodes \
@@ -49,19 +60,8 @@ pub(super) async fn prover_snapshot_raw(
             solved_last_hour.insert(agent_id, cnt);
         }
     }
-    let goldbach_points = if activity {
-        let receipt: Option<String> = sqlx::query_scalar(
-            "SELECT value FROM runtime_settings r JOIN github_members g
-                 ON r.name = 'goldbach_points:user:' || g.github_id::text
-                 WHERE g.member_id = $1",
-        )
-        .bind(member_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        receipt.and_then(|value| serde_json::from_str(&value).ok())
-    } else {
-        None
-    };
+    // Legacy `goldbach_points:user:*` runtime_settings rows have no writer post-#1014 (`C-045`).
+    let goldbach_points = None;
     tx.commit().await?;
     Ok(ProverSnapshotRaw {
         goldbach_points,
@@ -79,6 +79,10 @@ pub(super) async fn prover_configure(
 ) -> Result<(), DataError> {
     let mut tx = repo.pool.begin_read_write().await?;
     let rows = ensure_prover_slots(&mut tx, member_id, default_agent_id, true).await?;
+    let canonical_member = rows
+        .first()
+        .map(|r| r.member_id.as_str())
+        .unwrap_or(member_id);
     match cmd {
         ProverConfigureCommand::Count(count) => {
             let target = *count as usize;
@@ -87,9 +91,9 @@ pub(super) async fn prover_configure(
                 for &slot in &enabled[target..] {
                     sqlx::query(
                         "UPDATE prover_instances SET enabled = 0 \
-                             WHERE member_id = $1 AND slot = $2",
+                             WHERE LOWER(member_id) = LOWER($1) AND slot = $2",
                     )
-                    .bind(member_id)
+                    .bind(canonical_member)
                     .bind(slot)
                     .execute(&mut *tx)
                     .await?;
@@ -101,9 +105,9 @@ pub(super) async fn prover_configure(
                 for &slot in disabled.iter().take(need) {
                     sqlx::query(
                         "UPDATE prover_instances SET enabled = 1 \
-                             WHERE member_id = $1 AND slot = $2",
+                             WHERE LOWER(member_id) = LOWER($1) AND slot = $2",
                     )
-                    .bind(member_id)
+                    .bind(canonical_member)
                     .bind(slot)
                     .execute(&mut *tx)
                     .await?;
@@ -117,7 +121,7 @@ pub(super) async fn prover_configure(
                         "INSERT INTO prover_instances(member_id, slot, agent_id) \
                              VALUES($1, $2, $3)",
                     )
-                    .bind(member_id)
+                    .bind(canonical_member)
                     .bind(slot)
                     .bind(agent_id)
                     .execute(&mut *tx)
@@ -133,9 +137,9 @@ pub(super) async fn prover_configure(
             for &slot in slots {
                 sqlx::query(
                     "UPDATE prover_instances SET enabled = 0 \
-                         WHERE member_id = $1 AND slot = $2",
+                         WHERE LOWER(member_id) = LOWER($1) AND slot = $2",
                 )
-                .bind(member_id)
+                .bind(canonical_member)
                 .bind(slot)
                 .execute(&mut *tx)
                 .await?;
@@ -175,7 +179,7 @@ pub(super) async fn prover_attach(
     release_prover_agent_tx(&mut tx, &row.agent_id, now).await?;
     sqlx::query(
         "UPDATE prover_instances SET session_hash = $1, issuer_hash = $2, last_seen_at = $3 \
-             WHERE member_id = $4 AND slot = $5",
+             WHERE LOWER(member_id) = LOWER($4) AND slot = $5",
     )
     .bind(new_session_hash)
     .bind(issuer_hash)
@@ -194,7 +198,7 @@ pub(super) async fn prover_session_hash(
 ) -> Result<Option<Option<String>>, DataError> {
     let mut tx = repo.pool.begin_read_only().await?;
     let row = sqlx::query(
-        "SELECT session_hash FROM prover_instances WHERE member_id = $1 AND agent_id = $2",
+        "SELECT session_hash FROM prover_instances WHERE LOWER(member_id) = LOWER($1) AND agent_id = $2",
     )
     .bind(member_id)
     .bind(agent_id)
@@ -216,7 +220,7 @@ pub(super) async fn prover_revoke(
     let mut tx = repo.pool.begin_read_write().await?;
     let row = sqlx::query(
         "SELECT session_hash FROM prover_instances \
-             WHERE member_id = $1 AND agent_id = $2 FOR UPDATE",
+             WHERE LOWER(member_id) = LOWER($1) AND agent_id = $2 FOR UPDATE",
     )
     .bind(member_id)
     .bind(agent_id)
@@ -232,7 +236,7 @@ pub(super) async fn prover_revoke(
     release_prover_agent_tx(&mut tx, agent_id, now).await?;
     sqlx::query(
         "UPDATE prover_instances SET enabled = 0, session_hash = NULL, issuer_hash = NULL \
-             WHERE member_id = $1 AND agent_id = $2",
+             WHERE LOWER(member_id) = LOWER($1) AND agent_id = $2",
     )
     .bind(member_id)
     .bind(agent_id)

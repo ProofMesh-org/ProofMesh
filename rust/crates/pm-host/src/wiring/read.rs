@@ -3,14 +3,8 @@ use super::*;
 #[async_trait]
 impl<R, S> ReadService for RegistryService<R, S>
 where
-    R: Clone
-        + pm_data::AuthRepository
-        + pm_data::TaskRepository
-        + pm_data::ClusterRepository
-        + Send
-        + Sync
-        + 'static,
-    S: pm_data::SystemRepository + Send + Sync + 'static,
+    R: Clone + AuthRepository + TaskRepository + ClusterRepository + Send + Sync + 'static,
+    S: SystemRepository + Send + Sync + 'static,
 {
     fn runtime(&self) -> Result<RuntimeInfo, DomainError> {
         self.registry.live.runtime()
@@ -27,6 +21,23 @@ where
 
     async fn health(&self, auth: &AuthContext) -> Result<Value, DomainError> {
         let mut payload = self.registry.live.health_for(auth).await?;
+        let planner_can_create_tasks = if auth.planner() {
+            if auth.is_host_admin() {
+                Some(true)
+            } else if let Some(settings) = &self.settings {
+                let items = settings.list_settings().await?;
+                Some(
+                    items
+                        .get("planner_can_create_tasks")
+                        .map(|s| s.value)
+                        .unwrap_or(true),
+                )
+            } else {
+                Some(true)
+            }
+        } else {
+            None
+        };
         if let Some(object) = payload.as_object_mut() {
             object.insert(
                 "l1_sandbox".to_string(),
@@ -40,6 +51,9 @@ where
                 "metacognition".to_string(),
                 Value::Bool(self.health_extras.metacognition),
             );
+            if let Some(allowed) = planner_can_create_tasks {
+                object.insert("planner_can_create_tasks".to_string(), Value::Bool(allowed));
+            }
         }
         Ok(payload)
     }
@@ -213,24 +227,21 @@ where
     async fn sync_health(&self, _auth: &AuthContext) -> Result<Value, DomainError> {
         // The route handler already authorized ReadRoute::SyncHealth.
         self.sync_health_service()?
-            .goldbach_sync_health(pm_router::now_seconds())
+            .snapshot(pm_router::now_seconds())
             .await
-            .map_err(pm_data::DataError::into_domain)
     }
 
     async fn reflux_congestion(&self, _auth: &AuthContext) -> Result<Value, DomainError> {
         // The route handler already authorized ReadRoute::RefluxCongestion.
         self.reflux_congestion_service()?
-            .reflux_congestion(pm_router::now_seconds())
+            .snapshot(pm_router::now_seconds())
             .await
-            .map_err(pm_data::DataError::into_domain)
     }
 
     async fn task_breaker(&self, _auth: &AuthContext) -> Result<Value, DomainError> {
         // The route handler already authorized ReadRoute::TaskBreaker.
         self.task_breaker_service()?
-            .task_breaker(pm_router::now_seconds())
+            .snapshot(pm_router::now_seconds())
             .await
-            .map_err(pm_data::DataError::into_domain)
     }
 }

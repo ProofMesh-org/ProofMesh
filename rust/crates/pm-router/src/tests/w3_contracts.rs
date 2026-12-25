@@ -1,0 +1,291 @@
+//! Wave 3 (`PR-W3-01`) router contract tests:
+//! - `POST /api/tasks/{task_id}/nodes/{node_id}/review-count-counterexample` (`C-012`)
+
+use super::*;
+use pm_domain::{ReviewCountCounterexampleRequest, ReviewCountCounterexampleResult};
+use std::sync::Arc;
+
+struct CounterexampleTestPlanner;
+
+#[async_trait::async_trait]
+impl PlannerControlService for CounterexampleTestPlanner {
+    fn default_backend(&self) -> &str {
+        "lean"
+    }
+    async fn authenticate(
+        &self,
+        credentials: Credentials<'_>,
+        now: f64,
+    ) -> Result<AuthContext, DomainError> {
+        StubPlanner.authenticate(credentials, now).await
+    }
+    async fn goldbach_catalogue(&self) -> Result<pm_domain::GoldbachCatalogue, DomainError> {
+        StubPlanner.goldbach_catalogue().await
+    }
+    async fn goldbach_plan(&self) -> Result<Value, DomainError> {
+        StubPlanner.goldbach_plan().await
+    }
+    async fn goldbach_gap(
+        &self,
+        gap: &str,
+        submit_format: Option<&str>,
+    ) -> Result<Value, DomainError> {
+        StubPlanner.goldbach_gap(gap, submit_format).await
+    }
+    async fn goldbach_report(&self, body: Value) -> Result<Value, DomainError> {
+        StubPlanner.goldbach_report(body).await
+    }
+    async fn goldbach_credits(&self, task_id: &str) -> Result<Value, DomainError> {
+        StubPlanner.goldbach_credits(task_id).await
+    }
+    async fn create_task(
+        &self,
+        actor: &pm_domain::PlannerActor,
+        input: pm_domain::CreateTaskInput,
+    ) -> Result<pm_domain::TaskPolicyMetadata, DomainError> {
+        StubPlanner.create_task(actor, input).await
+    }
+    async fn update_task_policy(
+        &self,
+        actor: &pm_domain::PlannerActor,
+        input: pm_domain::UpdateTaskPolicyInput,
+    ) -> Result<pm_domain::TaskPolicyMetadata, DomainError> {
+        StubPlanner.update_task_policy(actor, input).await
+    }
+    async fn verify_node_in_task(&self, task_id: &str, node_id: &str) -> Result<(), DomainError> {
+        if task_id == "T-1" && matches!(node_id, "n-1" | "n-conflict") {
+            Ok(())
+        } else {
+            Err(DomainError::NotFound(format!("{task_id}/{node_id}")))
+        }
+    }
+    async fn set_node_guidance(
+        &self,
+        actor: &pm_domain::PlannerActor,
+        node_id: &str,
+        guidance: &str,
+    ) -> Result<pm_domain::SetNodeGuidanceResult, DomainError> {
+        StubPlanner
+            .set_node_guidance(actor, node_id, guidance)
+            .await
+    }
+    async fn set_node_routing(
+        &self,
+        actor: &pm_domain::PlannerActor,
+        input: pm_domain::SetNodeRoutingInput,
+    ) -> Result<pm_domain::SetNodeRoutingResult, DomainError> {
+        StubPlanner.set_node_routing(actor, input).await
+    }
+    async fn force_release_node(
+        &self,
+        actor: &pm_domain::PlannerActor,
+        node_id: &str,
+        reason: &str,
+        now: f64,
+    ) -> Result<pm_domain::ForceReleaseNodeResult, DomainError> {
+        StubPlanner
+            .force_release_node(actor, node_id, reason, now)
+            .await
+    }
+    async fn review_count_counterexample(
+        &self,
+        _actor: &pm_domain::PlannerActor,
+        req: &ReviewCountCounterexampleRequest,
+    ) -> Result<ReviewCountCounterexampleResult, DomainError> {
+        if req.node_id == "n-conflict" {
+            return Err(DomainError::Conflict(
+                "counterexample was already reviewed".into(),
+            ));
+        }
+        Ok(ReviewCountCounterexampleResult {
+            node_id: req.node_id.clone(),
+            version: 2,
+            failure_id: req.failure_id,
+            disposition: if req.confirm {
+                "CONFIRMED"
+            } else {
+                "DISMISSED"
+            }
+            .into(),
+            status: if req.confirm { "NEEDS_REPLAN" } else { "OPEN" }.into(),
+        })
+    }
+    async fn list_replan_proposals(
+        &self,
+        task_id: &str,
+        status: Option<&str>,
+    ) -> Result<Vec<pm_domain::ReplanProposalDetail>, DomainError> {
+        StubPlanner.list_replan_proposals(task_id, status).await
+    }
+    async fn approve_replan_proposal(
+        &self,
+        actor: &pm_domain::PlannerActor,
+        task_id: &str,
+        proposal_id: &str,
+        review_note: &str,
+        now: f64,
+    ) -> Result<Value, DomainError> {
+        StubPlanner
+            .approve_replan_proposal(actor, task_id, proposal_id, review_note, now)
+            .await
+    }
+    async fn reject_replan_proposal(
+        &self,
+        actor: &pm_domain::PlannerActor,
+        task_id: &str,
+        input: pm_domain::RejectReplanProposalInput,
+        now: f64,
+    ) -> Result<pm_domain::RejectReplanProposalResult, DomainError> {
+        StubPlanner
+            .reject_replan_proposal(actor, task_id, input, now)
+            .await
+    }
+}
+
+fn counterexample_app() -> Router {
+    let state = AppState::new(Arc::new(StubService {
+        runtime_result: Ok(runtime_info()),
+        live_error: None,
+    }))
+    .with_routes([RouteGroup::Planner].into_iter().collect())
+    .with_planner_service(Some(Arc::new(CounterexampleTestPlanner)));
+    build_router(state)
+}
+
+fn post_review(path: &str, token: Option<&str>, body: Value) -> Request<Body> {
+    let mut b = Request::builder()
+        .method(axum::http::Method::POST)
+        .uri(path)
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(tok) = token {
+        b = b.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+    }
+    b.body(Body::from(body.to_string())).expect("request")
+}
+
+#[tokio::test]
+async fn review_count_counterexample_enforces_auth_validation_and_transitions() {
+    let app = counterexample_app();
+    let path = "/api/tasks/T-1/nodes/n-1/review-count-counterexample";
+
+    // Anonymous -> 401
+    let (status, _, _) = call(
+        app.clone(),
+        post_review(
+            path,
+            None,
+            json!({"failure_id": 7, "decision": "confirm", "review_note": "verified"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Non-planner prover -> 403
+    let (status, _, _) = call(
+        app.clone(),
+        post_review(
+            path,
+            Some("member"),
+            json!({"failure_id": 7, "decision": "confirm", "review_note": "verified"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Cookie-authenticated cross-origin -> 403 CSRF guard
+    let csrf_req = Request::builder()
+        .method(axum::http::Method::POST)
+        .uri(path)
+        .header(header::HOST, "mesh.example")
+        .header(header::ORIGIN, "https://evil.example")
+        .header(header::COOKIE, "__Host-proofmesh_session=pm_web_test")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({"failure_id": 7, "decision": "confirm", "review_note": "verified"}).to_string(),
+        ))
+        .expect("request");
+    let (status, _, _) = call(app.clone(), csrf_req).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Invalid payloads -> 400 (boolean/float/string/non-positive failure_id, bad decision, empty note, unknown key)
+    for bad_body in [
+        json!({"failure_id": true, "decision": "confirm", "review_note": "ok"}),
+        json!({"failure_id": 7.5, "decision": "confirm", "review_note": "ok"}),
+        json!({"failure_id": "7", "decision": "confirm", "review_note": "ok"}),
+        json!({"failure_id": 0, "decision": "confirm", "review_note": "ok"}),
+        json!({"failure_id": -2, "decision": "confirm", "review_note": "ok"}),
+        json!({"failure_id": 7, "decision": "approve", "review_note": "ok"}),
+        json!({"failure_id": 7, "decision": "confirm", "review_note": "   "}),
+        json!({"failure_id": 7, "decision": "confirm", "review_note": "x".repeat(2049)}),
+        json!({"failure_id": 7, "decision": "confirm", "review_note": "ok", "extra": 1}),
+    ] {
+        let (status, _, _) = call(
+            app.clone(),
+            post_review(path, Some("named-planner"), bad_body.clone()),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "expected 400 for body {bad_body}"
+        );
+    }
+
+    // Node not in task -> 404
+    let (status, _, _) = call(
+        app.clone(),
+        post_review(
+            "/api/tasks/T-other/nodes/n-1/review-count-counterexample",
+            Some("named-planner"),
+            json!({"failure_id": 7, "decision": "confirm", "review_note": "verified"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Already reviewed -> 409
+    let (status, _, _) = call(
+        app.clone(),
+        post_review(
+            "/api/tasks/T-1/nodes/n-conflict/review-count-counterexample",
+            Some("named-planner"),
+            json!({"failure_id": 7, "decision": "confirm", "review_note": "verified"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // Confirm -> 200 NEEDS_REPLAN
+    let (status, _, body) = call(
+        app.clone(),
+        post_review(
+            path,
+            Some("named-planner"),
+            json!({"failure_id": 7, "decision": "confirm", "review_note": "  reproduced n=6  "}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let confirmed = json(&body);
+    assert_eq!(confirmed["node_id"], "n-1");
+    assert_eq!(confirmed["version"], 2);
+    assert_eq!(confirmed["failure_id"], 7);
+    assert_eq!(confirmed["disposition"], "CONFIRMED");
+    assert_eq!(confirmed["status"], "NEEDS_REPLAN");
+
+    // Dismiss -> 200 OPEN
+    let (status, _, body) = call(
+        app,
+        post_review(
+            path,
+            Some("admin"),
+            json!({"failure_id": 8, "decision": "dismiss", "review_note": "false alarm"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let dismissed = json(&body);
+    assert_eq!(dismissed["failure_id"], 8);
+    assert_eq!(dismissed["disposition"], "DISMISSED");
+    assert_eq!(dismissed["status"], "OPEN");
+}

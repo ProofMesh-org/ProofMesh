@@ -1,7 +1,11 @@
 //! Dashboard snapshots, model catalogue and broadcast feeds.
 mod contribution;
 pub use contribution::settlement_weights;
-use contribution::{aggregate, Boards};
+mod import_evidence;
+pub use import_evidence::{LivePoolImportEvidence, WorkerImportState};
+mod leaderboard;
+pub(crate) use leaderboard::leaderboard_with_context;
+pub use leaderboard::LeaderboardContext;
 mod presence;
 mod snapshot;
 pub mod tiers;
@@ -11,7 +15,7 @@ use crate::{
     DefaultHostService, HostService,
 };
 use pm_data::{ClusterRepository, DataError, SystemRepository};
-use pm_domain::{ClusterLiveRaw, DomainError, HealthStatus, RuntimeInfo, SchedulePolicyRecord};
+use pm_domain::{ClusterLiveRaw, DomainError, RuntimeInfo, SchedulePolicyRecord};
 use serde_json::{json, Value};
 pub use snapshot::{snapshot_etag, LiveSnapshot};
 use std::collections::BTreeSet;
@@ -224,9 +228,6 @@ impl ModelTierCatalog {
     }
 }
 impl<R, S: SystemRepository> LiveService<R, S> {
-    pub fn health(&self) -> HealthStatus {
-        self.system.health()
-    }
     pub fn runtime(&self) -> Result<RuntimeInfo, DomainError> {
         self.system.runtime()
     }
@@ -317,6 +318,7 @@ impl<R: ClusterRepository, S> LiveService<R, S> {
                 after_id: cursor,
                 unread_only,
                 member: auth.member_id.clone(),
+                record_delivery: false,
             },
         )
         .await
@@ -332,6 +334,7 @@ impl<R: ClusterRepository, S> LiveService<R, S> {
                 after_id: 0,
                 unread_only: true,
                 member: Some(agent_id.into()),
+                record_delivery: true,
             },
         )
         .await
@@ -377,34 +380,6 @@ impl<R: ClusterRepository, S> LiveService<R, S> {
     }
 }
 
-/// Planner MCP shares the exact leaderboard projection without constructing
-/// the HTTP-facing LiveService, whose system adapter is unrelated to MCP.
-pub(crate) async fn leaderboard_for_repo<R: ClusterRepository>(
-    repo: &R,
-    now: f64,
-) -> Result<Value, DomainError> {
-    let raw = repo
-        .leaderboard_projection(now, 90.0)
-        .await
-        .map_err(DataError::into_domain)?;
-    let report = aggregate(
-        &raw.contributions,
-        &presence::legacy_online_members(&raw),
-        &[],
-        Boards::Full,
-    )?;
-    let boards = report.leaderboards;
-    let members = boards.get("members").cloned().unwrap_or_else(|| json!([]));
-    Ok(json!({
-        "tasks_total": raw.tasks.len(),
-        "tasks_merged": raw.totals.tasks_merged,
-        "members": members,
-        "models": boards.get("models").cloned().unwrap_or_else(|| json!([])),
-        "harnesses": boards.get("harnesses").cloned().unwrap_or_else(|| json!([])),
-        "scoring_formula": boards.get("scoring_formula").cloned().unwrap_or(Value::Null),
-        "leaderboard_markdown": leaderboard_markdown(&members),
-    }))
-}
 impl<R: ClusterRepository, S: SystemRepository> LiveService<R, S> {
     /// Authenticated health response for the Phase 1 adapter. A dead pool is a service error.
     pub async fn health_for(&self, auth: &AuthContext) -> Result<Value, DomainError> {
@@ -416,7 +391,11 @@ impl<R: ClusterRepository, S: SystemRepository> LiveService<R, S> {
         let r = self.runtime()?;
         let mut payload = json!({"ok":true, "version":r.version, "api_mode":r.api_mode, "database_backend":r.database_backend, "backend":r.backend,"verifier_mode":r.verifier_mode,"roles":auth.roles,"role":auth.primary_role,"member_id":auth.member_id});
         if auth.planner() {
+            // Fixed human-in-the-loop replan approval policy (DEC-33 / C-020):
+            // HTTP Web Console planners can approve replan proposals, while MCP
+            // agent sessions never approve replans (`allow_agent_approve_replan = false`).
             payload["planner_can_approve_replan"] = json!(true);
+            payload["allow_agent_approve_replan"] = json!(false);
         }
         Ok(payload)
     }
@@ -543,33 +522,12 @@ impl<R: ClusterRepository, S: SystemRepository> LiveService<R, S> {
         now: f64,
         online_window_seconds: f64,
     ) -> Result<Value, DomainError> {
-        let raw = self
-            .repo
-            .leaderboard_projection(now, online_window_seconds)
-            .await
-            .map_err(DataError::into_domain)?;
-        let report = aggregate(
-            &raw.contributions,
-            &self.online_member_keys(&raw, now, online_window_seconds),
-            &self.tiers.tier_overrides,
-            Boards::Full,
-        )?;
-        let leaderboards = report.leaderboards;
-        let members = leaderboards
-            .get("members")
-            .cloned()
-            .unwrap_or_else(|| json!([]));
-        let mut value = json!({
-            "tasks_total": raw.tasks.len(),
-            "tasks_merged": raw.totals.tasks_merged,
-            "members": members,
-            "models": leaderboards.get("models").cloned().unwrap_or_else(|| json!([])),
-            "harnesses": leaderboards.get("harnesses").cloned().unwrap_or_else(|| json!([])),
-            "scoring_formula": leaderboards.get("scoring_formula").cloned().unwrap_or(Value::Null),
-            "leaderboard_markdown": leaderboard_markdown(&members),
-        });
-        redact(&mut value, &self.secrets);
-        Ok(value)
+        leaderboard_with_context(
+            &self.repo,
+            &self.leaderboard_context(online_window_seconds),
+            now,
+        )
+        .await
     }
 
     /// Bounded verifier pool health summary for `GET /api/verifiers` (#1003).
@@ -668,7 +626,7 @@ pub(crate) fn scrub(text: &str, secrets: &[String]) -> String {
     }
     out
 }
-fn redact(value: &mut Value, secrets: &[String]) {
+pub(super) fn redact(value: &mut Value, secrets: &[String]) {
     match value {
         Value::String(s) => *s = scrub(s, secrets),
         Value::Array(a) => a.iter_mut().for_each(|v| redact(v, secrets)),
@@ -684,106 +642,9 @@ fn decimal_round(value: f64, places: usize) -> f64 {
         .expect("formatted float")
 }
 
-/// Retired `service.member_markdown` + `get_leaderboard` assembly, verbatim:
-/// the board header plus one indented line per member, or the empty-board line.
-fn leaderboard_markdown(members: &Value) -> String {
-    let mut lines: Vec<String> = Vec::new();
-    if let Some(rows) = members.as_array() {
-        for row in rows {
-            let Some(name) = row.get("member").and_then(Value::as_str) else {
-                continue;
-            };
-            let float_of = |key: &str| row.get(key).and_then(Value::as_f64).unwrap_or(0.0);
-            // Token totals can exceed u64. Preserve the exact integer from the
-            // aggregate instead of silently rendering it as zero.
-            let int_of = |key: &str| {
-                row.get(key)
-                    .filter(|v| v.is_number())
-                    .map_or_else(|| "0".into(), Value::to_string)
-            };
-            lines.push(format!(
-                "    {} | {:.2} pts ({:.1}%) | {} leaves, {} decompositions, {} handoffs, {} replan triggers | {} exploration events ({} exploration tokens) | {:.2} active min [SERVER-MEASURED] | {} tokens [SELF-REPORTED]",
-                collapse_whitespace(&pm_domain::clean_peer_text(name)),
-                float_of("total_score"),
-                float_of("share_pct"),
-                int_of("verified_leaves"),
-                int_of("accepted_decompositions"),
-                int_of("assisted_handoffs"),
-                int_of("useful_replan_triggers"),
-                int_of("research_events"),
-                int_of("research_self_reported_tokens"),
-                float_of("active_minutes"),
-                int_of("self_reported_tokens"),
-            ));
-        }
-    }
-    if lines.is_empty() {
-        lines.push("No contributions yet.".to_string());
-    }
-    let mut board = vec!["### ProofMesh leaderboard".to_string(), String::new()];
-    board.extend(lines);
-    board.join("\n")
-}
-
-fn collapse_whitespace(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
 #[cfg(test)]
-mod leaderboard_tests {
+mod live_tests {
     use super::*;
-
-    fn member_row(member: &str, total: f64, share: f64) -> Value {
-        json!({
-            "member": member,
-            "total_score": total,
-            "share_pct": share,
-            "verified_leaves": 3,
-            "accepted_decompositions": 1,
-            "assisted_handoffs": 2,
-            "useful_replan_triggers": 0,
-            "research_events": 4,
-            "research_self_reported_tokens": 1000,
-            "active_minutes": 12.5,
-            "self_reported_tokens": 20000,
-        })
-    }
-
-    #[test]
-    fn board_renders_the_retired_member_line() {
-        let members = json!([member_row("Ada", 14.0, 87.5)]);
-        let board = leaderboard_markdown(&members);
-        assert!(board.starts_with("### ProofMesh leaderboard\n\n"));
-        assert!(board.contains(
-            "    Ada | 14.00 pts (87.5%) | 3 leaves, 1 decompositions, 2 handoffs, 0 replan triggers | 4 exploration events (1000 exploration tokens) | 12.50 active min [SERVER-MEASURED] | 20000 tokens [SELF-REPORTED]"
-        ));
-    }
-
-    #[test]
-    fn markdown_matches_wide_json_counts() {
-        let amount = (1u128 << 64) + 7;
-        let mut member = member_row("Ada", 14., 100.);
-        member["self_reported_tokens"] = json!(amount);
-        member["research_self_reported_tokens"] = json!(amount - 1);
-        let board = leaderboard_markdown(&json!([member]));
-        assert!(board.contains(&format!("{amount} tokens [SELF-REPORTED]")));
-        assert!(board.contains(&format!("{} exploration tokens", amount - 1)));
-    }
-
-    #[test]
-    fn empty_board_says_so() {
-        assert_eq!(
-            leaderboard_markdown(&json!([])),
-            "### ProofMesh leaderboard\n\nNo contributions yet."
-        );
-        assert!(leaderboard_markdown(&Value::Null).contains("No contributions yet."));
-    }
-
-    #[test]
-    fn member_names_get_the_legacy_whitespace_treatment() {
-        let members = json!([member_row("  Ada   Lovelace ", 1.0, 1.0)]);
-        assert!(leaderboard_markdown(&members).contains("    Ada Lovelace |"));
-    }
 
     struct StubClusterRepo;
 
@@ -977,7 +838,12 @@ mod leaderboard_tests {
         assert!(admin_workers[0].get("hardware").is_none());
 
         let pool = svc.cluster_verifiers(&admin, 1700000120.0).await.unwrap();
+        assert_eq!(pool.payload["online_workers"], 1);
+        assert_eq!(pool.payload["total_workers"], 1);
         assert_eq!(pool.payload["jobs"]["QUEUED"], 2);
+        let health = svc.health_for(&admin).await.unwrap();
+        assert_eq!(health["planner_can_approve_replan"], true);
+        assert_eq!(health["allow_agent_approve_replan"], false);
         let workers = pool.payload["workers"].as_array().unwrap();
         assert_eq!(workers.len(), 1);
         assert_eq!(workers[0]["worker_id"], "draft-abc123");

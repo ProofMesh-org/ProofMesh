@@ -22,6 +22,7 @@ SERVICE_USER="proofmesh"
 SERVICE_GROUP="proofmesh"
 HEALTH_BIND="${PM_HOST_HEALTH_URL:-http://127.0.0.1:8788}"
 KEEP_RELEASES=5
+MIN_FREE_KB="${PM_DEPLOY_MIN_FREE_KB:-$((2 * 1024 * 1024))}"
 
 sha="${1:-${SSH_ORIGINAL_COMMAND:-}}"
 sha="$(printf '%s' "$sha" | tr -d ' \t\r\n')"
@@ -34,6 +35,12 @@ short_sha="${sha:0:12}"
 mkdir -p "$BIN_DIR" "$WORKER_RELEASES_DIR"
 exec 9>"$LOCK_FILE"
 flock -w 120 9
+
+avail_kb="$(df -Pk "$BASE_DIR" | awk 'NR==2 {print $4}')"
+if [[ ! "$avail_kb" =~ ^[0-9]+$ ]] || [ "$avail_kb" -lt "$MIN_FREE_KB" ]; then
+  echo "Rejected deploy: insufficient free disk space on ${BASE_DIR} (${avail_kb} KiB < ${MIN_FREE_KB} KiB)" >&2
+  exit 1
+fi
 
 stage="$(mktemp -d "${BASE_DIR}/.host-stage-${short_sha}-XXXXXX")"
 resume_before_ddl=0
@@ -56,7 +63,63 @@ cleanup() {
 }
 trap cleanup EXIT
 
-tar -xzf - -C "$stage" --no-same-owner --no-same-permissions
+python3 -c '
+import sys
+import tarfile
+from pathlib import Path
+
+dest = Path(sys.argv[1]).resolve(strict=True)
+MAX_BYTES = 512 * 1024 * 1024
+MAX_ENTRIES = 10_000
+ALLOWED_EXACT = {"bin/pm-host", "bin/pm-host.sha256"}
+ALLOWED_PREFIXES = ("worker/", "proofmesh/schema/")
+remaining = MAX_BYTES
+
+try:
+    with tarfile.open(fileobj=sys.stdin.buffer, mode="r|gz") as ar:
+        for count, item in enumerate(ar, 1):
+            if count > MAX_ENTRIES:
+                raise SystemExit("Rejected archive: too many entries")
+            raw = item.name
+            while raw.startswith("./"):
+                raw = raw[2:]
+            if not raw or raw == ".":
+                continue
+            rel = Path(raw)
+            if rel.is_absolute() or ".." in rel.parts:
+                raise SystemExit(f"Rejected archive: unsafe path {item.name!r}")
+            if item.isdir():
+                continue
+            if not item.isfile() or item.issym() or item.islnk() or item.size < 0:
+                raise SystemExit(f"Rejected archive: non-regular entry {item.name!r}")
+            s = rel.as_posix()
+            if s not in ALLOWED_EXACT and not s.startswith(ALLOWED_PREFIXES):
+                raise SystemExit(f"Rejected archive: unexpected entry {s!r}")
+            remaining -= item.size
+            if remaining < 0:
+                raise SystemExit("Rejected archive: exceeds 512 MiB limit")
+            target = (dest / rel).resolve(strict=False)
+            if not target.is_relative_to(dest):
+                raise SystemExit(f"Rejected archive: escaping path {item.name!r}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            src = ar.extractfile(item)
+            if src is None:
+                raise SystemExit("Rejected archive: unreadable entry")
+            copied = 0
+            with target.open("xb") as out:
+                while chunk := src.read(1024 * 1024):
+                    copied += len(chunk)
+                    if copied > item.size:
+                        raise SystemExit("Rejected archive: size mismatch")
+                    out.write(chunk)
+except (tarfile.TarError, OSError) as exc:
+    raise SystemExit(f"Rejected archive: {exc}")
+' "$stage"
+
+if find "$stage" \( -type l -o ! \( -type d -o -type f \) \) | grep -q .; then
+  echo "Rejected archive: symbolic links or special files are not allowed" >&2
+  exit 1
+fi
 
 # 1. Verify release archive contents and SHA-256 digests.
 if [ -e "${stage}/worker/worker.pyz" ] || [ -L "${stage}/worker/worker.pyz" ]; then
@@ -89,13 +152,15 @@ if [[ ! "$expected_worker_sha" =~ ^[0-9a-f]{64}$ ]] || [ "$expected_worker_sha" 
   exit 1
 fi
 
-chmod 0755 "${stage}/bin/pm-host"
-chmod -R a+rX "${stage}/worker"
+chmod 0755 "$stage" "${stage}/bin" "${stage}/bin/pm-host"
+chmod 0644 "${stage}/bin/pm-host.sha256"
+find "${stage}/worker" -type d -exec chmod 0755 {} +
+find "${stage}/worker" -type f -exec chmod 0644 {} +
 chmod 0755 "${stage}/worker/pm-worker"
-if [ -d "${stage}/proofmesh" ]; then
-  chmod -R a+rX "${stage}/proofmesh"
+if [ -d "${stage}/proofmesh" ] && [ ! -L "${stage}/proofmesh" ]; then
+  find "${stage}/proofmesh" -type d -exec chmod 0755 {} +
+  find "${stage}/proofmesh" -type f -exec chmod 0644 {} +
 fi
-chmod 0755 "$stage"
 
 echo "==> Pre-switch check: pm-worker self-check..."
 # Even --version executes the staged binary. Drop privileges and close the deploy lock.

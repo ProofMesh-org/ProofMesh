@@ -377,6 +377,11 @@ async fn preflight_recovers_terminal_dag_and_fences_stale_results() {
         assert!(child.wait().unwrap().success());
     }
     let current = repo.next_merge_task("").await.unwrap().unwrap();
+    // Persisted `task_merge_retries` enforces `PENDING_POLL_MIN_INTERVAL` across
+    // fresh bridge instances (restarts / sibling replicas) before allowing retry.
+    bridge().reconcile_merge(&mut String::new()).await.unwrap();
+    assert_eq!(verifier.2.load(Ordering::SeqCst), 1);
+    tokio::time::sleep(Duration::from_secs(1)).await;
     bridge().reconcile_merge(&mut String::new()).await.unwrap();
     assert!(!repo.finish_merge(&current, Err("late")).await.unwrap());
     assert!(repo.next_merge_task("").await.unwrap().is_none());
@@ -388,7 +393,7 @@ async fn preflight_recovers_terminal_dag_and_fences_stale_results() {
         .unwrap();
     assert_eq!(snapshot.status, "PREFLIGHT_PASSED");
     assert_eq!(snapshot.source.as_ref(), Some(&payload.source));
-    assert!(snapshot.source_for_format("kproof", true).is_none());
+    assert!(snapshot.source_for_format("kproof", false).is_none());
     pool.close().await;
     sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
         .execute(admin.pool())

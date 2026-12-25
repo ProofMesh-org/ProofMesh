@@ -1,27 +1,34 @@
 //! HTTP client, same-host plan writer, and HMAC-SHA256 receipt verifier for
 //! external unified `ProofMesh-Verifier` (`pm-verifier-server`).
 
+mod plans;
+mod runner;
+
+pub use runner::VerifierRunnerPayload;
+
 use async_trait::async_trait;
 use hmac::{Hmac, Mac};
+#[cfg(test)]
+use plans::{payload_requires_mathlib, write_same_host_lean_plan_sync};
+use plans::{
+    remove_same_host_plan, same_host_plan_path, scan_stale_same_host_plans_sync,
+    write_same_host_lean_plan,
+};
 use pm_domain::DomainError;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
 use std::{
     collections::BTreeSet,
     fmt,
-    fs::{self, OpenOptions},
-    io::Write,
     path::{Component, Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 const SIGNING_DOMAIN: &[u8] = b"pm-verifier-v1\n";
 const MAX_RESPONSE_BYTES: usize = 262_144;
 /// Matches `pm-worker::service::plan::MAX_PLAN_BYTES` (2 MiB total JSON plan).
 pub const MAX_SAME_HOST_PLAN_BYTES: usize = 2 * 1024 * 1024;
-static PLAN_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Optional same-host local `PM_VERIFY_PLANS` configuration. When set, the Host
 /// writes a complete `LeanPlan` JSON atomically to `plans_dir` and calls
@@ -184,6 +191,16 @@ pub trait ExternalVerifierApi: Send + Sync {
         payload: &VerifierLeanPayload,
     ) -> Result<String, DomainError>;
 
+    async fn enqueue_trusted_runner(
+        &self,
+        payload: &VerifierRunnerPayload,
+    ) -> Result<String, DomainError> {
+        let _ = payload;
+        Err(DomainError::ServiceUnavailable(
+            "trusted runner enqueue is not supported by this verifier client".into(),
+        ))
+    }
+
     async fn enqueue_trusted_request(
         &self,
         request: &VerifierRequestEnvelope,
@@ -193,6 +210,11 @@ pub trait ExternalVerifierApi: Send + Sync {
         &self,
         request: &VerifierRequestEnvelope,
     ) -> Result<TrustedJobStatus, DomainError>;
+
+    /// Sweep stale `PM_VERIFY_PLANS` files after verifying status with the external verifier.
+    async fn sweep_stale_same_host_plans(&self, _max_age: Duration) -> usize {
+        0
+    }
 }
 
 pub fn validate_origin(raw: &str) -> Result<String, String> {
@@ -213,11 +235,7 @@ pub fn validate_origin(raw: &str) -> Result<String, String> {
 }
 
 pub fn is_valid_verifier_identifier(value: &str) -> bool {
-    (1..=128).contains(&value.len())
-        && !matches!(value, "." | "..")
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':' | b'.'))
+    pm_domain::is_valid_protocol_identifier(value)
 }
 
 pub fn is_valid_verifier_secret(value: &str) -> bool {
@@ -398,7 +416,11 @@ pub fn verify_signed_status(
         ("passed", true, None) => super::is_lean_l1_capability(&expected_request.capability),
         ("failed", true, Some("proof_rejected")) => false,
         ("not_run", false, None)
-        | ("infra_fault", _, Some("resource_limit" | "timeout" | "environment")) => false,
+        | (
+            "infra_fault",
+            _,
+            Some("resource_limit" | "timeout" | "environment" | "invalid_input"),
+        ) => false,
         _ => {
             return Err(DomainError::Internal(
                 "external verifier receipt has invalid outcome/trust combination".into(),
@@ -413,144 +435,6 @@ pub fn verify_signed_status(
         verified,
         receipt_json: receipt,
     })
-}
-
-fn same_host_plan_path(plans_dir: &Path, request_id: &str) -> PathBuf {
-    let file_name = format!(
-        "{}.json",
-        hex::encode(Sha256::digest(request_id.as_bytes()))
-    );
-    plans_dir.join(file_name)
-}
-
-fn write_same_host_lean_plan_sync(
-    cfg: &SameHostPlanConfig,
-    payload: &VerifierLeanPayload,
-) -> Result<PathBuf, DomainError> {
-    if !is_safe_abs_path(&cfg.plans_dir) {
-        return Err(DomainError::Internal(
-            "invalid same-host plans directory".into(),
-        ));
-    }
-    const MATHLIB_MIN_MEMORY_MB: u32 = 8192;
-    let requires_mathlib = payload
-        .allowed_imports
-        .iter()
-        .any(|m| m == "Mathlib" || m.starts_with("Mathlib."));
-    let memory_mb = if requires_mathlib {
-        cfg.memory_mb.max(MATHLIB_MIN_MEMORY_MB)
-    } else {
-        cfg.memory_mb
-    };
-    let mut plan = json!({
-        "request": payload.request,
-        "source": payload.source,
-        "signatures": payload.signatures,
-        "allowed_imports": payload.allowed_imports,
-        "lean": cfg.lean,
-        "directory": cfg.directory,
-        "revision": cfg.revision,
-        "toolchain": cfg.toolchain,
-        "manifest_sha256": cfg.manifest_sha256,
-        "timeout_secs": cfg.timeout_secs,
-        "memory_mb": memory_mb,
-    });
-    if let Some(lake) = &cfg.lake {
-        plan["lake"] = json!(lake);
-    }
-    if let Some(target_module) = &payload.target_module {
-        plan["target_module"] = json!(target_module);
-    }
-    let mut bytes = serde_json::to_vec(&plan)
-        .map_err(|err| DomainError::Internal(format!("serialize lean plan: {err}")))?;
-    bytes.push(b'\n');
-    if bytes.len() > MAX_SAME_HOST_PLAN_BYTES {
-        return Err(DomainError::BadRequest(format!(
-            "assembled same-host Lean plan exceeds {MAX_SAME_HOST_PLAN_BYTES} bytes"
-        )));
-    }
-
-    let final_path = same_host_plan_path(&cfg.plans_dir, &payload.request.request_id);
-    let file_name = final_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("plan.json");
-    let pid = std::process::id();
-    let mut attempt = 0u32;
-    let (temp_path, mut file) = loop {
-        let seq = PLAN_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let candidate = cfg
-            .plans_dir
-            .join(format!(".{file_name}.tmp-{pid}-{nanos}-{seq}"));
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o640);
-        }
-        match opts.open(&candidate) {
-            Ok(file) => break (candidate, file),
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && attempt < 32 => {
-                attempt += 1;
-            }
-            Err(err) => {
-                return Err(DomainError::ServiceUnavailable(format!(
-                    "failed to stage same-host plan: {err}"
-                )));
-            }
-        }
-    };
-    let write_res = file.write_all(&bytes).and_then(|()| file.sync_all());
-    drop(file);
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&temp_path);
-        return Err(DomainError::ServiceUnavailable(format!(
-            "failed to write same-host plan: {err}"
-        )));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        // Apply 0o640 explicitly so a restrictive process umask (e.g. systemd
-        // `UMask=0077`) does not block a shared-group `pm-worker` UID from
-        // reading the staged plan file.
-        if let Err(err) = fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o640)) {
-            let _ = fs::remove_file(&temp_path);
-            return Err(DomainError::ServiceUnavailable(format!(
-                "failed to set same-host plan permissions: {err}"
-            )));
-        }
-    }
-    if let Err(err) = fs::rename(&temp_path, &final_path) {
-        let _ = fs::remove_file(&temp_path);
-        return Err(DomainError::ServiceUnavailable(format!(
-            "failed to commit same-host plan: {err}"
-        )));
-    }
-    Ok(final_path)
-}
-
-async fn write_same_host_lean_plan(
-    cfg: &SameHostPlanConfig,
-    payload: &VerifierLeanPayload,
-) -> Result<PathBuf, DomainError> {
-    let cfg = cfg.clone();
-    let payload = payload.clone();
-    tokio::task::spawn_blocking(move || write_same_host_lean_plan_sync(&cfg, &payload))
-        .await
-        .map_err(|err| DomainError::Internal(format!("same-host plan task failed: {err}")))?
-}
-
-async fn remove_same_host_plan(path: PathBuf) {
-    let _ = tokio::task::spawn_blocking(move || {
-        let _ = fs::remove_file(path);
-    })
-    .await;
 }
 
 /// Attach operator requirements only to the bound trusted lane. The Host assembler
@@ -762,7 +646,13 @@ impl ExternalVerifierApi for HttpExternalVerifier {
                 match self.enqueue_trusted_request(&payload.request).await {
                     Ok(status) => return Ok(status),
                     Err(err) => {
-                        remove_same_host_plan(plan_path).await;
+                        // Only delete immediately when the verifier definitively
+                        // rejected the request; `poll_trusted_status` already
+                        // deletes on 404. On ambiguous `ServiceUnavailable`, keep
+                        // `plan_path` for worker execution / periodic GC (`C-048`).
+                        if matches!(err, DomainError::BadRequest(_) | DomainError::Conflict(_)) {
+                            remove_same_host_plan(plan_path).await;
+                        }
                         return Err(err);
                     }
                 }
@@ -771,6 +661,13 @@ impl ExternalVerifierApi for HttpExternalVerifier {
         let body = lean_enqueue_body(cfg, payload)?;
         self.post_enqueue("enqueue-lean", &payload.request, &body)
             .await
+    }
+
+    async fn enqueue_trusted_runner(
+        &self,
+        payload: &VerifierRunnerPayload,
+    ) -> Result<String, DomainError> {
+        runner::enqueue_trusted_runner(self, payload).await
     }
 
     async fn enqueue_trusted_request(
@@ -835,6 +732,49 @@ impl ExternalVerifierApi for HttpExternalVerifier {
             }
         }
         Ok(parsed)
+    }
+
+    async fn sweep_stale_same_host_plans(&self, max_age: Duration) -> usize {
+        let Some(plans_dir) = self
+            .config
+            .trusted
+            .as_ref()
+            .and_then(|cfg| cfg.same_host_plans.as_ref())
+            .map(|local| local.plans_dir.clone())
+        else {
+            return 0;
+        };
+        let scan_dir = plans_dir.clone();
+        let Ok(scan) = tokio::task::spawn_blocking(move || {
+            scan_stale_same_host_plans_sync(&scan_dir, max_age)
+        })
+        .await
+        else {
+            return 0;
+        };
+        let mut removed = scan.removed_immediately;
+        for (path, request) in scan.candidates {
+            let terminal_or_missing = match self.poll_trusted_status(&request).await {
+                Err(DomainError::NotFound(_)) => true,
+                Ok(
+                    TrustedJobStatus::Completed { .. }
+                    | TrustedJobStatus::DraftCompleted { .. }
+                    | TrustedJobStatus::Exhausted,
+                ) => true,
+                Ok(TrustedJobStatus::Pending { .. }) | Err(_) => false,
+            };
+            if terminal_or_missing {
+                let expected = same_host_plan_path(&plans_dir, &request.request_id);
+                if path != expected {
+                    if remove_same_host_plan(path).await {
+                        removed += 1;
+                    }
+                } else if !path.exists() || remove_same_host_plan(path).await {
+                    removed += 1;
+                }
+            }
+        }
+        removed
     }
 }
 

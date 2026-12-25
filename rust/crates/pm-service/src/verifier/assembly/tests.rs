@@ -265,4 +265,88 @@ fn assembles_glue_obligation_with_deps_shared_children_and_holes() {
         ..Default::default()
     }];
     assert!(assemble_glue_obligation(&ctx, &evil_child, "by trivial", "", None).is_err());
+
+    // Reject @[simp] and other attributes on child.statement without mutating ctx.statement.
+    for attr_stmt in ["@[simp] True", "@[inline] 1 = 1"] {
+        let attr_child = vec![ChildNodeSpec {
+            node_id: "child_attr".into(),
+            statement: attr_stmt.into(),
+            ..Default::default()
+        }];
+        assert!(
+            assemble_glue_obligation(&ctx, &attr_child, "by trivial", "", None).is_err(),
+            "expected attribute rejection for child statement `{attr_stmt}`"
+        );
+    }
+}
+
+#[test]
+fn strict_import_allowlist_and_unified_proof_body_frame_guards() {
+    // DEC-05 Option A: empty allowlist rejects Mathlib/Main/Statements/Lib.*/New.*/Init/Std.
+    let empty = BTreeSet::new();
+    for module in [
+        "Mathlib",
+        "Mathlib.Data.Nat.Basic",
+        "Main",
+        "Statements",
+        "Lib.Helper",
+        "New.Lemma",
+        "Init",
+        "Std",
+    ] {
+        assert!(
+            validate_imports_against_allowlist(&BTreeSet::from([module.into()]), &empty).is_err(),
+            "empty allowlist must reject {module}"
+        );
+    }
+
+    // Explicit `Init` allowlist rejects implicit Mathlib/Main/Statements/Lib.*/New.*.
+    let init_only = BTreeSet::from(["Init".to_owned()]);
+    assert!(
+        validate_imports_against_allowlist(&BTreeSet::from(["Init".into()]), &init_only).is_ok()
+    );
+    for module in ["Mathlib", "Main", "Statements", "Lib.A", "New.B", "Std"] {
+        assert!(
+            validate_imports_against_allowlist(&BTreeSet::from([module.into()]), &init_only)
+                .is_err(),
+            "Init-only allowlist must reject {module}"
+        );
+    }
+
+    // Explicit `Main` allows Lib.* and New.* but not Mathlib; explicit `ResearchSupport.GRH` allows GRHSource.*.
+    let main_only = BTreeSet::from(["Main".to_owned()]);
+    assert!(validate_imports_against_allowlist(
+        &BTreeSet::from(["Lib.X".into(), "New.Y".into()]),
+        &main_only
+    )
+    .is_ok());
+    assert!(
+        validate_imports_against_allowlist(&BTreeSet::from(["Mathlib".into()]), &main_only)
+            .is_err()
+    );
+
+    // C-026: proof_body itself enforces unified frame-stack & scope.rs guards (not only helpers).
+    let ctx = LeafVerificationContext {
+        node_id: "n-scope".into(),
+        task_id: "t-scope".into(),
+        statement: "True".into(),
+        node_imports: vec!["Mathlib".into()],
+        task_imports: vec!["Mathlib".into()],
+        allowed_imports: vec!["Mathlib".into()],
+        backend: "lean".into(),
+        ..Default::default()
+    };
+    for bad_body in [
+        "by trivial; section",
+        "section A\nend B",
+        "private lemma x : True := trivial",
+        "protected lemma x : True := trivial",
+        "scoped simp",
+        "by exact proofMeshExecutorExpectedType_0",
+    ] {
+        assert!(
+            assemble_leaf_obligation(&ctx, bad_body, "", None).is_err(),
+            "expected proof_body rejection for `{bad_body}`"
+        );
+    }
 }

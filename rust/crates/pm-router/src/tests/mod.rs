@@ -1,5 +1,7 @@
 mod route_matrix;
 mod runtime_bootstrap;
+mod w2_contracts;
+mod w3_contracts;
 use super::*;
 use axum::body::Body;
 use axum::http::{header, HeaderMap, Request, StatusCode};
@@ -450,15 +452,6 @@ impl PlannerControlService for StubPlanner {
         Err(DomainError::ServiceUnavailable("stub".into()))
     }
 
-    async fn goldbach_certificate(
-        &self,
-        _task_id: &str,
-        _download: bool,
-        _viewer: &pm_domain::CertificateViewer,
-    ) -> Result<Value, DomainError> {
-        Err(DomainError::ServiceUnavailable("stub".into()))
-    }
-
     async fn goldbach_credits(&self, _task_id: &str) -> Result<Value, DomainError> {
         Err(DomainError::ServiceUnavailable("stub".into()))
     }
@@ -512,6 +505,30 @@ impl PlannerControlService for StubPlanner {
         _now: f64,
     ) -> Result<pm_domain::ForceReleaseNodeResult, DomainError> {
         Err(DomainError::ServiceUnavailable("stub".into()))
+    }
+
+    async fn review_count_counterexample(
+        &self,
+        _actor: &pm_domain::PlannerActor,
+        req: &pm_domain::ReviewCountCounterexampleRequest,
+    ) -> Result<pm_domain::ReviewCountCounterexampleResult, DomainError> {
+        if req.failure_id <= 0 {
+            return Err(DomainError::BadRequest(
+                "failure_id must be a positive integer".into(),
+            ));
+        }
+        Ok(pm_domain::ReviewCountCounterexampleResult {
+            node_id: req.node_id.clone(),
+            version: 1,
+            failure_id: req.failure_id,
+            disposition: if req.confirm {
+                "CONFIRMED"
+            } else {
+                "DISMISSED"
+            }
+            .into(),
+            status: if req.confirm { "NEEDS_REPLAN" } else { "OPEN" }.into(),
+        })
     }
 
     async fn list_replan_proposals(
@@ -712,16 +729,6 @@ impl PlannerControlService for ProposalTestPlanner {
     async fn goldbach_report(&self, body: Value) -> Result<Value, DomainError> {
         StubPlanner.goldbach_report(body).await
     }
-    async fn goldbach_certificate(
-        &self,
-        task_id: &str,
-        download: bool,
-        viewer: &pm_domain::CertificateViewer,
-    ) -> Result<Value, DomainError> {
-        StubPlanner
-            .goldbach_certificate(task_id, download, viewer)
-            .await
-    }
     async fn goldbach_credits(&self, task_id: &str) -> Result<Value, DomainError> {
         StubPlanner.goldbach_credits(task_id).await
     }
@@ -769,6 +776,13 @@ impl PlannerControlService for ProposalTestPlanner {
         StubPlanner
             .force_release_node(actor, node_id, reason, now)
             .await
+    }
+    async fn review_count_counterexample(
+        &self,
+        actor: &pm_domain::PlannerActor,
+        req: &pm_domain::ReviewCountCounterexampleRequest,
+    ) -> Result<pm_domain::ReviewCountCounterexampleResult, DomainError> {
+        StubPlanner.review_count_counterexample(actor, req).await
     }
     async fn list_replan_proposals(
         &self,

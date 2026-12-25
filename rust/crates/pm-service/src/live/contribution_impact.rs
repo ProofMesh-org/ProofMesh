@@ -12,9 +12,16 @@ fn visible_source(statement: &str) -> String {
     let mut rest = statement;
     let mut depth = 0usize;
     while !rest.is_empty() {
-        if rest.starts_with("/-") {
-            depth += 1;
+        if depth == 0 && rest.starts_with("/-") {
+            depth = 1;
             source.push(' ');
+            let after = &rest[2..];
+            let Some(third) = after.chars().next() else {
+                return statement.to_owned();
+            };
+            rest = &after[third.len_utf8()..];
+        } else if depth > 0 && rest.starts_with("/-") {
+            depth += 1;
             rest = &rest[2..];
         } else if rest.starts_with("-/") {
             if depth == 0 {
@@ -132,4 +139,20 @@ pub(super) fn proof_impact<'a>(
         }
     }
     Ok(impact)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::visible_source;
+
+    #[test]
+    fn visible_source_follows_basic_lean_third_char_rule() {
+        let hidden = "/-/- -/\nTrue\n-- -/";
+        assert!(visible_source(hidden).contains("True"));
+        assert_eq!(visible_source("/-"), "/-");
+        assert_eq!(visible_source("/-/"), "/-/");
+        assert_eq!(visible_source("/--/"), "/--/");
+        assert!(visible_source("/- /--/ -/").trim().is_empty());
+        assert!(visible_source("/--/- -/ -/").trim().is_empty());
+    }
 }

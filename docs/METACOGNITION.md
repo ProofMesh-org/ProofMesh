@@ -1,4 +1,6 @@
-# Planner 的元认知层
+# Planner 的元认知层（历史归档 · 已退役）
+
+> **状态（Cutover-4C）**：原 MCP 工具 `get_metacognition_report` 与 `reflect_route`（以及对应 Python 监控器 `proofmesh/metacognition.py` 与 REST `/reflect` 接口）均已随 Cutover-4C 退役并从 `pm-host` 移除，无 fallback 代理。本文仅保留为历史方法论与设计档案；日常巡检请使用规范 MCP 工具 `inspect_task(view="overview"|"failures")`、`task_notes(action="list")` 与 `list_work(view="dispatch_queue")`。
 
 > 元认知（metacognition）不是"多想一步"，而是**把自己的判断当作对象来监测和调节**：我知道什么、我不知道什么、我凭什么相信当前判断、什么证据会推翻它。Flavell（1979）把元认知拆成三块：元认知知识（关于自己、任务与策略的知识）、元认知体验（对"卡住/顺畅"的觉察）、元认知调节（计划、监测、评估）。Brown 的说法更直白：元认知就是"确认自己处于无知还是已知状态"的能力。
 
@@ -11,9 +13,7 @@ PROOFMESH_RUST_METACOGNITION=1 \
   cargo run --manifest-path rust/Cargo.toml -p pm-host
 ```
 
-> **状态（#387）**：Python 侧监控器 `proofmesh/metacognition.py` 已随控制面删除，`pm-host` 对
-> `get_metacognition_report` 只保留 fallback 路由。本页信号、字段与阈值是契约描述，运行时是否可用
-> 取决于部署侧是否另有实现；CLI 路径已不存在。
+> **历史状态（Cutover-4C）**：Python 侧监控器 `proofmesh/metacognition.py` 及 MCP `get_metacognition_report` 已退役移除（`pm-host` 无 fallback 路由）。下文信号、字段与阈值仅作历史设计记录。
 
 | 状态 | 行为 |
 | :--- | :--- |

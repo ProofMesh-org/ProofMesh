@@ -39,7 +39,7 @@
 
 > 注：前端页面（`/live`、`/status`、`/admin`、`/join`、`/join/form`、`/static/workbench/*`）已从 Engine 移出至 `proofmesh-web`，直接请求 Engine 将返回 JSON 404；成员客户端与 stdio 代理移出至 `proofmesh-client`。`GET /auth/github/account` 在 Engine 侧返回 JSON 会话状态，`POST /auth/github/account` 返回账号详情（见 2.4）。
 
-Rust 接管 `GET /api/health` 时，身份、角色和版本由 Rust Host 返回。配置了兼容服务时，Host 使用当前凭据查询该服务的生效策略。仅当成员和主角色一致时，才透传值为 `true` 的 `planner_configures_exploration`、`allow_planner_adopt` 和 `allow_agent_approve_replan`。由 Rust 接管 MCP 时，原生会话不开放重规划审批，省略 `allow_agent_approve_replan`。查询最多使用剩余请求时间的一半，上限 1 秒。兼容服务不可用或查询超时时省略这些字段。课题归属和写入权限仍由服务端校验。
+Rust Host 原生提供 `GET /api/health` 的身份、角色、版本与策略声明：对具备 `planner` / `admin` 角色的凭据固定返回 `planner_can_approve_replan: true` 与 `allow_agent_approve_replan: false`（`DEC-33` 固定人工审批边界——仅允许人工通过 Web 控制台 HTTP 端点审批重规划提案，原生 MCP 代理会话永久禁止自动审批重规划提案）。课题归属和写入权限仍由服务端校验。
 
 ### 2.2 成员（登录后）
 | 方法 | 路径 |

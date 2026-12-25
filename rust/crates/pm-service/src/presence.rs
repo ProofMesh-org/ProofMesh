@@ -19,6 +19,9 @@ pub const DEFAULT_PRESENCE_TTL_SECONDS: f64 = 180.0;
 /// Default window in which a substantive work target counts as `working`.
 pub const DEFAULT_WORK_WINDOW_SECONDS: f64 = 300.0;
 
+/// Hard upper bound on physically stored presence entries (`C-048`).
+pub const MAX_TRACKED_MEMBERS: usize = 4_096;
+
 const MAX_TRACKED_ACTION_CHARS: usize = 64;
 
 /// Candidate substantive proof-work targets (#1093), matched uniformly on the
@@ -229,6 +232,31 @@ impl PresenceTracker {
             return;
         }
         let mut inner = self.lock_inner();
+        let ttl = self.ttl_seconds;
+        let work_window = self.work_window_seconds;
+        if !inner.entries.contains_key(member_key) && inner.entries.len() >= MAX_TRACKED_MEMBERS {
+            inner
+                .entries
+                .retain(|_, e| is_live_entry(e, now, ttl, work_window));
+            if now >= inner.last_sweep_at {
+                inner.last_sweep_at = now;
+            }
+            while inner.entries.len() >= MAX_TRACKED_MEMBERS {
+                let oldest_key = inner
+                    .entries
+                    .iter()
+                    .min_by(|(ka, a), (kb, b)| {
+                        a.last_seen_at
+                            .total_cmp(&b.last_seen_at)
+                            .then_with(|| ka.cmp(kb))
+                    })
+                    .map(|(k, _)| k.clone());
+                let Some(oldest_key) = oldest_key else {
+                    break;
+                };
+                inner.entries.remove(&oldest_key);
+            }
+        }
         let entry = inner
             .entries
             .entry(member_key.to_owned())
@@ -266,8 +294,6 @@ impl PresenceTracker {
         }
         apply_tracked_metadata(entry, activity.harness, activity.model_id, is_latest);
 
-        let ttl = self.ttl_seconds;
-        let work_window = self.work_window_seconds;
         if now >= inner.last_sweep_at && now - inner.last_sweep_at >= ttl {
             inner
                 .entries
@@ -732,5 +758,40 @@ mod tests {
             .active(10_020.0)
             .iter()
             .any(|e| e.member_key == "Ada"));
+    }
+
+    #[test]
+    fn hard_cap_sweeps_expired_then_evicts_oldest_last_seen_at() {
+        let tracker = PresenceTracker::new(180.0);
+        let base = 50_000.0;
+        for i in 0..MAX_TRACKED_MEMBERS {
+            tracker.record(
+                &format!("m-{i:04}"),
+                &activity("ping", true, false),
+                base + (i as f64) * 0.01,
+            );
+        }
+        assert_eq!(tracker.stored_len(), MAX_TRACKED_MEMBERS);
+
+        // Updating an existing member at cap must not evict anyone.
+        tracker.record("m-0000", &activity("ping", true, false), base + 50.0);
+        assert_eq!(tracker.stored_len(), MAX_TRACKED_MEMBERS);
+
+        // Inserting a brand-new member while all entries are live evicts the
+        // oldest `last_seen_at` (`m-0001`, since `m-0000` was refreshed).
+        tracker.record("m-new", &activity("ping", true, false), base + 51.0);
+        assert_eq!(tracker.stored_len(), MAX_TRACKED_MEMBERS);
+        let keys: std::collections::BTreeSet<String> = tracker
+            .active(base + 51.0)
+            .into_iter()
+            .map(|s| s.member_key)
+            .collect();
+        assert!(keys.contains("m-0000"));
+        assert!(keys.contains("m-new"));
+        assert!(!keys.contains("m-0001"));
+
+        // Once expired, a single new write sweeps all expired entries first.
+        tracker.record("m-fresh", &activity("ping", true, false), base + 500.0);
+        assert_eq!(tracker.stored_len(), 1);
     }
 }

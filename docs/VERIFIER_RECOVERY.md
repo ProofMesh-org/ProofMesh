@@ -1,22 +1,29 @@
 # 验证器切换和回执恢复演练
 
-此测试只启动本机子进程。它创建临时 PostgreSQL 16 集群，启动两个 Rust Host 和一个本机 Caddy，用真实的 Python Worker 和合成 DRAFT 任务检查故障恢复。结果由测试预置，排除 Lean 编译耗时。脚本不读取共享服务的令牌，不接收外部 DSN，不调用 systemd，也不修改站点配置。两个 Host 的后台调度都关闭。
+> **状态（Cutover-3B / C-042）**：旧版 `scripts/e2e_verifier_recovery.py` 脚本针对已退役的内嵌 `/api/verifiers/*` 路由与 Python Worker，已从主仓移除。
+> 独立验证服务（`pm-verifier-server` + `pm-worker --service`）的恢复与切流演练请使用：
+> - 独立 Verifier 仓 `ProofMesh-Verifier/tests/service_e2e.py` 与 `cargo test --locked -p pm-verifier-server -p pm-worker`；
+> - 本仓多通道受信验证演练 `scripts/e2e_verifier_lanes.py`（PostgreSQL 16 + `pm-host` + `pm-verifier-server` + `pm-worker`）。
+
+下文保留原 #890 场景与恢复 SLA 判据作为演练口径参考。
 
 ## 运行
 
-在 Linux 上准备 Python 3.11+、psycopg 3、Rust、Caddy 2，以及提供 pg_virtualenv 和 pg_stat_statements 的 PostgreSQL 16 环境。以仓库根目录为工作目录，使用当前提交的 Host 和 Worker。脚本已在 Ubuntu 的 postgresql-common 临时集群布局上测试。
+在 Linux 上准备 Python 3.11+、psycopg 3、Rust 与 PostgreSQL 16 环境，运行当前独立的五档验证与恢复演练：
 
 ```bash
-cargo build --locked --manifest-path rust/Cargo.toml -p pm-host --bin pm-host
-python3 scripts/e2e_verifier_recovery.py --host rust/target/debug/pm-host
+cargo build --locked --manifest-path rust/Cargo.toml -p pm-host --bin pm-host -p pm-tools --bin verifier-shadow
+python3 scripts/e2e_verifier_lanes.py \
+  --host rust/target/debug/pm-host \
+  --verifier ../ProofMesh-Verifier \
+  --lean "$(which lean)"
 ```
 
-第一条命令若指定了其他 Cargo 输出目录，相应调整 `--host`。可用 `--caddy` 指定可执行文件。默认每个场景跑一次，每轮确认恢复后再观察 3 秒。完整演练约需 41 分钟。下例要求 Host 提供 SQLx 连接池获取耗时日志（#909）。去掉 `--require-pool-stats` 可检查未启用该日志的版本，输出中的 `pool.n = 0` 表示没有样本。
+独立验证服务 `pm-verifier-server` 的重启、租约恢复与熔断回放请在 `ProofMesh-Verifier` 仓库运行：
 
 ```bash
-python3 scripts/e2e_verifier_recovery.py \
-  --host rust/target/debug/pm-host --rounds 10 --observe 60 \
-  --require-pool-stats --output-json /tmp/pm-recovery.json
+cargo test --locked --workspace
+python3 tests/service_e2e.py
 ```
 
 ## 场景和判定
@@ -41,10 +48,10 @@ python3 scripts/e2e_verifier_recovery.py \
 
 加上 `--in-flight 20` 可单独检查切换前已有作业与恢复后新领作业。可选范围为 1 到 20。默认值 0 保留上面的轮流探测，便于复查切换时的连续请求。
 
-例如，在仓库根目录执行一次短测。
+例如，在独立验证仓库中运行并发租约与恢复演练（旧版 `--in-flight 20` 对应参数化回归）：
 
 ```bash
-python3 scripts/e2e_verifier_recovery.py --host rust/target/debug/pm-host --in-flight 20
+cargo test --locked --manifest-path ../ProofMesh-Verifier/Cargo.toml -p pm-verifier-server
 ```
 
 每轮先通过代理为 N 个不同的 Worker 各领取一单。允许并发领取顺序改变，但交付要与预置的 N 个任务一一对应。所有 Worker 均已进入执行阶段、尚未提交结果时，查库核对每个活动槽位和首次租约。再记 T0，执行表中动作，复查所有租约，统一放行完成请求。计划发布期间这批 Worker 持有租约等候切换，不在切换中途另发轮询请求。看板持续轮询。

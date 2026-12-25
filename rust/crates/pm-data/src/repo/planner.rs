@@ -28,21 +28,19 @@ use sqlx::Row;
 /// directly so 403/400/404/409/503 semantics are preserved without cross-transaction TOCTOU.
 #[async_trait]
 pub trait PlannerWriteRepository: Send + Sync {
-    /// Apply the planner-owned, version-fenced node replan transaction.
+    /// Apply the planner-owned, version-fenced node replan transaction (`C-064`).
     async fn replan_node(
         &self,
         actor: &PlannerActor,
-        args: &serde_json::Value,
-        now: f64,
-    ) -> Result<serde_json::Value, DomainError>;
+        req: &ResetNodeReplanRequest,
+    ) -> Result<ResetNodeReplanResult, DomainError>;
 
-    /// Review a count counterexample attached to the current node version.
+    /// Review a count counterexample attached to the current node version (`C-064`).
     async fn review_count_counterexample(
         &self,
         actor: &PlannerActor,
-        args: &serde_json::Value,
-        now: f64,
-    ) -> Result<serde_json::Value, DomainError>;
+        req: &ReviewCountCounterexampleRequest,
+    ) -> Result<ReviewCountCounterexampleResult, DomainError>;
 
     async fn goldbach_catalogue(&self) -> Result<GoldbachCatalogue, DomainError>;
 
@@ -144,19 +142,17 @@ impl PlannerWriteRepository for PgRepositories {
     async fn replan_node(
         &self,
         actor: &PlannerActor,
-        args: &serde_json::Value,
-        now: f64,
-    ) -> Result<serde_json::Value, DomainError> {
-        replanning::replan_node(self, actor, args, now).await
+        req: &ResetNodeReplanRequest,
+    ) -> Result<ResetNodeReplanResult, DomainError> {
+        replanning::replan_node(self, actor, req).await
     }
 
     async fn review_count_counterexample(
         &self,
         actor: &PlannerActor,
-        args: &serde_json::Value,
-        now: f64,
-    ) -> Result<serde_json::Value, DomainError> {
-        replanning::review_count_counterexample(self, actor, args, now).await
+        req: &ReviewCountCounterexampleRequest,
+    ) -> Result<ReviewCountCounterexampleResult, DomainError> {
+        replanning::review_count_counterexample(self, actor, req).await
     }
 
     async fn goldbach_catalogue(&self) -> Result<GoldbachCatalogue, DomainError> {
@@ -247,13 +243,6 @@ impl PlannerWriteRepository for PgRepositories {
         .execute(&mut *tx)
         .await
         .map_err(map_sqlx)?;
-        crate::summary_changes::touch_node_summary_change(
-            &mut tx,
-            &params.root_node_id,
-            &params.task_id,
-        )
-        .await
-        .map_err(DataError::into_domain)?;
 
         let meta = decode_task_metadata(&row)?;
         tx.commit().await.map_err(map_sqlx)?;
@@ -397,9 +386,6 @@ impl PlannerWriteRepository for PgRepositories {
             .execute(&mut *tx)
             .await
             .map_err(map_sqlx)?;
-        crate::summary_changes::touch_node_summary_change_by_id(&mut tx, node_id)
-            .await
-            .map_err(DataError::into_domain)?;
         tx.commit().await.map_err(map_sqlx)?;
         Ok(SetNodeGuidanceResult {
             node_id: node_id.to_string(),
@@ -455,9 +441,6 @@ impl PlannerWriteRepository for PgRepositories {
         .execute(&mut *tx)
         .await
         .map_err(map_sqlx)?;
-        crate::summary_changes::touch_node_summary_change_by_id(&mut tx, &params.node_id)
-            .await
-            .map_err(DataError::into_domain)?;
         tx.commit().await.map_err(map_sqlx)?;
         Ok(SetNodeRoutingResult {
             node_id: params.node_id.clone(),
@@ -547,9 +530,6 @@ impl PlannerWriteRepository for PgRepositories {
             .await
             .map_err(map_sqlx)?;
         }
-        crate::summary_changes::touch_node_summary_changes(&mut tx, &sorted_ids)
-            .await
-            .map_err(DataError::into_domain)?;
         tx.commit().await.map_err(map_sqlx)?;
         Ok(SetNodeDispatchResult {
             node_ids: sorted_ids,
@@ -652,35 +632,44 @@ impl PlannerWriteRepository for PgRepositories {
                 .as_str(),
         )
         .map_err(|_| DomainError::Internal("invalid stored paused_node_ids".into()))?;
+        let ordered_paused: Vec<String> = paused
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
         let origin = format!("AUTO_FAILURE_AGGREGATE_{aggregate_id}");
         let mut resumed = Vec::new();
         let mut skipped = Vec::new();
-        for node_id in paused {
-            let node = sqlx::query(
-                "SELECT dispatch_paused, dispatch_pause_origin FROM nodes WHERE node_id=$1 FOR UPDATE",
+        if !ordered_paused.is_empty() {
+            let locked_nodes = sqlx::query(
+                "SELECT node_id, dispatch_paused, dispatch_pause_origin
+                 FROM nodes
+                 WHERE node_id = ANY($1)
+                 ORDER BY node_id ASC
+                 FOR UPDATE",
             )
-            .bind(&node_id)
-            .fetch_optional(&mut *tx)
+            .bind(&ordered_paused)
+            .fetch_all(&mut *tx)
             .await
             .map_err(map_sqlx)?;
-            let Some(node) = node else { continue };
-            let paused_now: i32 = node.try_get("dispatch_paused").map_err(map_sqlx)?;
-            let node_origin: String = node.try_get("dispatch_pause_origin").map_err(map_sqlx)?;
-            if paused_now != 0 && node_origin == origin {
-                sqlx::query("UPDATE nodes SET dispatch_paused=0, pause_reason='', pause_category='', dispatch_pause_origin='' WHERE node_id=$1")
-                    .bind(&node_id).execute(&mut *tx).await.map_err(map_sqlx)?;
-                sqlx::query("INSERT INTO dispatch_events(node_id,actor,paused,category,reason,created_at) VALUES($1,$2,0,'MANUAL',$3,$4)")
-                    .bind(&node_id).bind(actor.member_id.as_deref().unwrap_or(&actor.role))
-                    .bind(format!("Resolved failure aggregate {aggregate_id}: {reason}").chars().take(512).collect::<String>())
-                    .bind(now).execute(&mut *tx).await.map_err(map_sqlx)?;
-                resumed.push(node_id);
-            } else if paused_now != 0 {
-                skipped.push(node_id);
+            for node in locked_nodes {
+                let node_id: String = node.try_get("node_id").map_err(map_sqlx)?;
+                let paused_now: i32 = node.try_get("dispatch_paused").map_err(map_sqlx)?;
+                let node_origin: String =
+                    node.try_get("dispatch_pause_origin").map_err(map_sqlx)?;
+                if paused_now != 0 && node_origin == origin {
+                    sqlx::query("UPDATE nodes SET dispatch_paused=0, pause_reason='', pause_category='', dispatch_pause_origin='' WHERE node_id=$1")
+                        .bind(&node_id).execute(&mut *tx).await.map_err(map_sqlx)?;
+                    sqlx::query("INSERT INTO dispatch_events(node_id,actor,paused,category,reason,created_at) VALUES($1,$2,0,'MANUAL',$3,$4)")
+                        .bind(&node_id).bind(actor.member_id.as_deref().unwrap_or(&actor.role))
+                        .bind(format!("Resolved failure aggregate {aggregate_id}: {reason}").chars().take(512).collect::<String>())
+                        .bind(now).execute(&mut *tx).await.map_err(map_sqlx)?;
+                    resumed.push(node_id);
+                } else if paused_now != 0 {
+                    skipped.push(node_id);
+                }
             }
         }
-        crate::summary_changes::touch_node_summary_changes(&mut tx, &resumed)
-            .await
-            .map_err(DataError::into_domain)?;
         sqlx::query("UPDATE failure_aggregates SET status='RESOLVED', paused_node_ids='[]', resolved_at=$1, resolution_reason=$2, updated_at=$1 WHERE aggregate_id=$3")
             .bind(now).bind(reason).bind(aggregate_id).execute(&mut *tx).await.map_err(map_sqlx)?;
         tx.commit().await.map_err(map_sqlx)?;

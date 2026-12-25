@@ -156,14 +156,55 @@ impl MaintenanceGate {
     }
 }
 
+fn is_valid_route_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment != "."
+        && segment != ".."
+        && !segment
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+}
+
+fn is_dispatch_guard_force_release_path(path: &str) -> bool {
+    let mut parts = path.split('/');
+    matches!(
+        (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ),
+        (
+            Some(""),
+            Some("api"),
+            Some("v4"),
+            Some("projects"),
+            Some(project),
+            Some("work"),
+            Some(work),
+            Some("dispatch-guard"),
+            Some("force-release"),
+            None,
+        ) if is_valid_route_segment(project) && is_valid_route_segment(work)
+    )
+}
+
 /// Requests that stay reachable while `host_maintenance` is enabled so an
-/// administrator can turn the switch back off. Only the native POST toggle is
-/// exempt: non-POST requests on that path are forwarded to the fallback by the
-/// route handler and must not bypass the gate (#806 review). Everything else —
-/// including `/mcp`, `/api/*` and `/api/health` — returns 503
-/// `host_maintenance` (docs/OPERATIONS_AND_DEPLOYMENT.md).
+/// administrator can turn the switch back off, verifier negative-canary
+/// quarantines still demote compromised PATs, and host admins can force-release
+/// a stuck v4 project dispatch guard. Everything else — including `/mcp`,
+/// `/api/*` and `/api/health` — returns 503 `host_maintenance`.
 fn maintenance_exempt(method: &str, path: &str) -> bool {
-    method == "POST" && path == "/api/admin/maintenance"
+    method == "POST"
+        && (path == "/api/admin/maintenance"
+            || path == "/internal/verifiers/quarantine"
+            || is_dispatch_guard_force_release_path(path))
 }
 
 static REQUEST_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -357,5 +398,50 @@ mod tests {
         let second = generate_request_id();
         assert_ne!(first, second);
         assert!(is_safe_request_id(&first));
+    }
+
+    #[test]
+    fn maintenance_exempt_matches_only_the_three_recovery_routes() {
+        assert!(maintenance_exempt("POST", "/api/admin/maintenance"));
+        assert!(maintenance_exempt("POST", "/internal/verifiers/quarantine"));
+        assert!(maintenance_exempt(
+            "POST",
+            "/api/v4/projects/alpha/work/w1/dispatch-guard/force-release"
+        ));
+
+        for (method, path) in [
+            ("GET", "/api/admin/maintenance"),
+            ("GET", "/internal/verifiers/quarantine"),
+            (
+                "GET",
+                "/api/v4/projects/alpha/work/w1/dispatch-guard/force-release",
+            ),
+            (
+                "POST",
+                "/api/v4/projects/alpha/work/w1/dispatch-guard/release",
+            ),
+            (
+                "POST",
+                "/api/v4/projects//work/w1/dispatch-guard/force-release",
+            ),
+            (
+                "POST",
+                "/api/v4/projects/../work/w1/dispatch-guard/force-release",
+            ),
+            (
+                "POST",
+                "/api/v4/projects/a/b/work/w1/dispatch-guard/force-release",
+            ),
+            (
+                "POST",
+                "/api/v4/projects/alpha/work/w1/dispatch-guard/force-release/",
+            ),
+            ("POST", "/api/tasks"),
+        ] {
+            assert!(
+                !maintenance_exempt(method, path),
+                "unexpected maintenance exemption for {method} {path}"
+            );
+        }
     }
 }

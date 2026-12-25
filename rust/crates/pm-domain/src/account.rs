@@ -383,6 +383,16 @@ pub const GITHUB_WEB_TOKEN_PREFIX: &str = "pm_web_";
 pub const GITHUB_FLOW_TTL_SECS: f64 = 600.0;
 pub const GITHUB_SESSION_TTL_SECS: f64 = 8.0 * 3600.0;
 
+/// Persistent GitHub CLI Device Flow record stored in `github_device_flows` (`C-021`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingDeviceFlowRecord {
+    pub device_code: String,
+    pub roles: Vec<String>,
+    pub expires_at: f64,
+    pub next_poll_at: f64,
+    pub poll_interval: u64,
+}
+
 pub fn empty_github_work() -> serde_json::Value {
     serde_json::json!({"active":{"total":0,"nodes":[]},"solved":{"total":0,"nodes":[]}})
 }
@@ -392,6 +402,7 @@ pub enum GitHubManagement {
     Membership {
         uid: i64,
         roles: Option<Vec<String>>,
+        expected_roles: Option<Vec<String>>,
     },
 }
 
@@ -408,6 +419,8 @@ pub struct GitHubAccountRead {
     pub roles: Vec<String>,
     pub pending: Option<String>,
     pub devices: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credits: Option<serde_json::Value>,
 }
 
 // ---------------------------------------------------------------------------

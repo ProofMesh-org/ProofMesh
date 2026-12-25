@@ -204,8 +204,6 @@ pub(super) async fn claim_node(
         ));
     };
     let lease = decode_claimed_lease(&claimed_row)?;
-    crate::summary_changes::touch_node_summary_change(&mut tx, &lease.node_id, &lease.task_id)
-        .await?;
 
     sqlx::query(INSERT_CONTRIBUTION_SESSION)
         .bind(&lease.task_id)
@@ -303,6 +301,7 @@ pub(super) async fn claim_next_node(
         .bind(&req.harness_version)
         .bind(lease_expiry)
         .bind(init_deadline)
+        .bind(req.now)
         .fetch_optional(&mut *tx)
         .await?;
     let Some(row) = row else {
@@ -310,8 +309,16 @@ pub(super) async fn claim_next_node(
         return Ok(None);
     };
     let lease = decode_claimed_lease(&row)?;
-    crate::summary_changes::touch_node_summary_change(&mut tx, &lease.node_id, &lease.task_id)
-        .await?;
+    let prev_status: String = row.try_get("prev_status")?;
+    let prev_lease_epoch: i32 = row.try_get("prev_lease_epoch")?;
+    if prev_status == "LEASED" {
+        sqlx::query(EXPIRE_ACTIVE_SESSION_FOR_NODE)
+            .bind(req.now)
+            .bind(&lease.node_id)
+            .bind(prev_lease_epoch)
+            .execute(&mut *tx)
+            .await?;
+    }
 
     sqlx::query(INSERT_CONTRIBUTION_SESSION)
         .bind(&lease.task_id)
@@ -663,7 +670,6 @@ pub(super) async fn save_checkpoint(
             .execute(&mut *tx)
             .await?;
     }
-    crate::summary_changes::touch_node_summary_change_by_id(&mut tx, &req.node_id).await?;
 
     let total_tokens =
         super::effective_total_tokens(req.input_tokens, req.output_tokens, req.total_tokens);
@@ -842,7 +848,6 @@ pub(super) async fn report_failure(
             .execute(&mut *tx)
             .await?;
     }
-    crate::summary_changes::touch_node_summary_change_by_id(&mut tx, &req.node_id).await?;
 
     let outcome = ReportFailureOutcome {
         failure_id,

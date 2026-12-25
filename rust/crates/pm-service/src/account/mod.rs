@@ -612,10 +612,11 @@ impl<R: AccountAdminRepository> PatTokenService<R> {
     pub async fn demote_quarantined_worker(
         &self,
         worker_id: &str,
+        member_id_hint: Option<&str>,
         now: f64,
     ) -> Result<usize, DomainError> {
         self.repo
-            .demote_tokens_by_participant_worker_id(worker_id, now)
+            .demote_tokens_for_quarantined_worker(worker_id, member_id_hint, now)
             .await
             .map_err(DataError::into_domain)
     }
@@ -637,7 +638,7 @@ pub struct GitHubAccountService<R> {
     secrets: Arc<dyn SecretGenerator>,
 }
 
-impl<R: AccountAdminRepository> GitHubAccountService<R> {
+impl<R> GitHubAccountService<R> {
     pub fn new(repo: R) -> Self {
         Self {
             repo,
@@ -649,7 +650,9 @@ impl<R: AccountAdminRepository> GitHubAccountService<R> {
         self.secrets = secrets;
         self
     }
+}
 
+impl<R: AccountAdminRepository> GitHubAccountService<R> {
     pub async fn begin_oauth_flow(
         &self,
         next: &str,
@@ -696,7 +699,9 @@ impl<R: AccountAdminRepository> GitHubAccountService<R> {
             .map_err(DataError::into_domain)?;
         let record = verifier
             .ok_or_else(|| DomainError::Forbidden("GitHub login expired or already used".into()))?;
-        let (verifier, next) = record.split_once('\n').unwrap_or((&record, "/"));
+        let (verifier, next) = record
+            .split_once('\n')
+            .unwrap_or((&record, "/auth/github/account#welcome"));
         web::validate_next(next)?;
         Ok((verifier.into(), next.into()))
     }
@@ -763,14 +768,45 @@ impl<R: AccountAdminRepository> GitHubAccountService<R> {
                 .as_i64()
                 .filter(|i| *i > 0)
                 .ok_or_else(|| DomainError::BadRequest("invalid GitHub ID".into()))?;
+            let expected_roles = match body.get("expected_roles") {
+                None | Some(Value::Null) => None,
+                Some(val) => {
+                    let parsed: Vec<String> = serde_json::from_value(val.clone())
+                        .map_err(|_| DomainError::BadRequest("invalid expected_roles".into()))?;
+                    let mut normalized = Vec::with_capacity(parsed.len());
+                    for raw in &parsed {
+                        let token = normalize_role_token(raw.as_str());
+                        if !matches!(
+                            token,
+                            "prover"
+                                | "planner"
+                                | "admin"
+                                | "verifier"
+                                | "trusted_verifier"
+                                | "draft_verifier"
+                        ) {
+                            return Err(DomainError::BadRequest("invalid expected_roles".into()));
+                        }
+                        normalized.push(token.to_string());
+                    }
+                    normalized.sort();
+                    normalized.dedup();
+                    Some(normalized)
+                }
+            };
             match body["action"].as_str() {
-                Some("remove") => GitHubManagement::Membership { uid, roles: None },
+                Some("remove") => GitHubManagement::Membership {
+                    uid,
+                    roles: None,
+                    expected_roles,
+                },
                 Some("roles") => {
                     let roles: Vec<String> = serde_json::from_value(body["roles"].clone())
                         .map_err(|_| DomainError::BadRequest("invalid member roles".into()))?;
                     GitHubManagement::Membership {
                         uid,
                         roles: Some(validate_member_roles(&roles, None)?.1),
+                        expected_roles,
                     }
                 }
                 _ => return Err(DomainError::BadRequest("unknown github action".into())),
@@ -799,14 +835,14 @@ impl<R: AccountAdminRepository + AuthRepository> GitHubAccountService<R> {
             ));
         }
         if bearer.is_empty() {
-            return Err(DomainError::Forbidden("GitHub session expired".into()));
+            return Err(DomainError::Unauthorized("GitHub session expired".into()));
         }
         let session = self
             .repo
             .github_session(&sha256_hex(bearer), now)
             .await
             .map_err(DataError::into_domain)?
-            .ok_or_else(|| DomainError::Forbidden("GitHub session expired".into()))?;
+            .ok_or_else(|| DomainError::Unauthorized("GitHub session expired".into()))?;
         let (member_id, roles, tier) = match &session.member {
             None => (None, Vec::new(), None),
             Some(member) if member.roles.is_empty() => {
@@ -827,6 +863,14 @@ impl<R: AccountAdminRepository + AuthRepository> GitHubAccountService<R> {
                 .map_err(DataError::into_domain)?,
             None => (empty_github_work(), vec![]),
         };
+        let credits = match &member_id {
+            Some(member) => self
+                .repo
+                .member_internal_credits(member)
+                .await
+                .map_err(DataError::into_domain)?,
+            None => None,
+        };
         Ok(GitHubAccountRead {
             work,
             verifier_history,
@@ -838,6 +882,51 @@ impl<R: AccountAdminRepository + AuthRepository> GitHubAccountService<R> {
             roles,
             pending: None,
             devices: Vec::new(),
+            credits,
         })
+    }
+}
+
+#[cfg(test)]
+mod w3_tests;
+
+#[cfg(test)]
+mod credits_tests {
+    use super::*;
+    use pm_domain::GitHubAccountRead;
+    use serde_json::json;
+
+    #[test]
+    fn github_account_read_serializes_credits_only_when_present() {
+        let without = GitHubAccountRead {
+            work: empty_github_work(),
+            verifier_history: vec![],
+            verifier_mode: "remote".into(),
+            github_id: 1,
+            login: "ada".into(),
+            member_id: Some("Ada".into()),
+            tier: Some(CanonicalRole::Member),
+            roles: vec!["prover".into()],
+            pending: None,
+            devices: vec![],
+            credits: None,
+        };
+        let without_json = serde_json::to_value(&without).unwrap();
+        assert!(without_json.get("credits").is_none());
+
+        let with = GitHubAccountRead {
+            credits: Some(json!({
+                "internal": {
+                    "score": 42.5,
+                    "share_pct": 60.0,
+                    "rank": 1
+                }
+            })),
+            ..without
+        };
+        let with_json = serde_json::to_value(&with).unwrap();
+        assert_eq!(with_json["credits"]["internal"]["score"], 42.5);
+        assert_eq!(with_json["credits"]["internal"]["share_pct"], 60.0);
+        assert_eq!(with_json["credits"]["internal"]["rank"], 1);
     }
 }

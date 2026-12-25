@@ -147,6 +147,10 @@ def _is_str(value: Any) -> bool:
     return isinstance(value, str)
 
 
+def _is_valid_identifier(value: Any) -> bool:
+    return _is_str(value) and bool(IDENTIFIER_RE.match(value)) and ".." not in value
+
+
 def _reject_json_constant(token: str) -> Any:
     raise ValueError(f"non-standard JSON numeric constant not allowed: {token}")
 
@@ -258,7 +262,7 @@ def _validate_provenance(doc: dict[str, Any], errors: list[str]) -> None:
     for key in JOB_PROVENANCE_STR_KEYS:
         if key in doc:
             val = doc[key]
-            if not _is_str(val) or not IDENTIFIER_RE.match(val):
+            if not _is_valid_identifier(val):
                 errors.append(f"{key} must be a valid protocol identifier (1..=128 chars)")
     for key in JOB_PROVENANCE_INT_KEYS:
         if key in doc:
@@ -294,7 +298,7 @@ def validate_job(doc: Any) -> list[str]:
             errors.append(f"schema_version must equal {SCHEMA_VERSION}")
 
     if "job_id" in doc:
-        if not _is_str(doc["job_id"]) or not IDENTIFIER_RE.match(doc["job_id"]):
+        if not _is_valid_identifier(doc["job_id"]):
             errors.append("job_id must be a valid identifier (1..=128 safe ASCII chars)")
 
     if "runner_kind" in doc:
@@ -371,7 +375,7 @@ def validate_result(doc: Any, *, verify_digest: bool = True) -> list[str]:
             errors.append(f"schema_version must equal {SCHEMA_VERSION}")
 
     if "job_id" in doc:
-        if not _is_str(doc["job_id"]) or not IDENTIFIER_RE.match(doc["job_id"]):
+        if not _is_valid_identifier(doc["job_id"]):
             errors.append("job_id must be a valid identifier")
 
     if "runner_kind" in doc:
@@ -751,7 +755,7 @@ def _run_lean4_dry_run(
         raise _InvalidParamsError("lean4 params.toolchain must be a non-empty string (<=128 chars)")
 
     capability = params.get("capability", "lean4:l1")
-    if not _is_str(capability) or not IDENTIFIER_RE.match(capability):
+    if not _is_valid_identifier(capability):
         raise _InvalidParamsError("lean4 params.capability must be a valid identifier")
 
     check_axioms = params.get("check_axioms", True)
@@ -829,7 +833,7 @@ def _extract_valid_provenance(job: dict[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for key in JOB_PROVENANCE_STR_KEYS:
         val = job.get(key)
-        if _is_str(val) and IDENTIFIER_RE.match(val):
+        if _is_valid_identifier(val):
             out[key] = val
     for key in JOB_PROVENANCE_INT_KEYS:
         val = job.get(key)
@@ -1049,9 +1053,7 @@ def execute_job_file(
 
     safe_job_id = (
         doc["job_id"]
-        if isinstance(doc, dict)
-        and _is_str(doc.get("job_id"))
-        and IDENTIFIER_RE.match(doc["job_id"])
+        if isinstance(doc, dict) and _is_valid_identifier(doc.get("job_id"))
         else "invalid-job"
     )
     safe_runner_kind = (

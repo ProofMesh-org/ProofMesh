@@ -13,6 +13,14 @@ async fn missing_route(method: Method, uri: Uri) -> ApiError {
         | (Method::GET | Method::POST, "/api/verifiers/admission") => {
             "The built-in verifier has retired. Use the v4 installer for volunteer drafts or configure the independent ProofMesh-Verifier service for trusted workers."
         }
+        (Method::GET, path)
+            if path
+                .strip_prefix("/api/tasks/")
+                .and_then(|rest| rest.strip_suffix("/certificate"))
+                .is_some_and(|id| !id.is_empty() && !id.contains('/')) =>
+        {
+            "The built-in certificate queue retired in migration 0026; use source submission format."
+        }
         _ => return ApiError::not_found("route_not_taken_over"),
     };
     ApiError::not_found("route_retired").with_message(message)
@@ -44,7 +52,7 @@ pub fn build_router(state: AppState) -> Router {
         );
     app = app.route(
         "/auth/github/account",
-        axum::routing::get(routes::github::session).post(routes::github::account),
+        axum::routing::get(routes::github::account_get).post(routes::github::account),
     );
     if state.web.is_some() {
         app = app
@@ -201,6 +209,10 @@ pub fn build_router(state: AppState) -> Router {
                 post_route_with_pair!(routes::planner::force_release_node),
             )
             .route(
+                "/api/tasks/{task_id}/nodes/{node_id}/review-count-counterexample",
+                post_route_with_pair!(routes::planner::review_count_counterexample),
+            )
+            .route(
                 "/api/tasks/{task_id}/proposals",
                 read_route_with_path!(routes::proposals::list),
             )
@@ -209,38 +221,8 @@ pub fn build_router(state: AppState) -> Router {
                 post_route_with_pair!(routes::proposals::review),
             )
             .route(
-                "/api/admin/goldbach/catalogue",
-                any(|state: axum::extract::State<AppState>, request: axum::extract::Request| async move {
-                    match *request.method() {
-                        axum::http::Method::GET => routes::planner::catalogue_get(state, request).await,
-                        axum::http::Method::POST => routes::planner::catalogue_create(state, request).await,
-                        _ => crate::route_not_taken_over(),
-                    }
-                }),
-            )
-            .route(
-                "/api/admin/goldbach/catalogue/{task_id}",
-                post_route_with_path!(routes::planner::catalogue_policy),
-            )
-            .route(
-                "/api/admin/goldbach",
-                read_route!(routes::planner::gateway_plan),
-            )
-            .route(
-                "/api/admin/goldbach/{gap}",
-                read_route_with_path!(routes::planner::gateway_gap),
-            )
-            .route(
-                "/api/admin/goldbach/report",
-                post_route!(routes::planner::gateway_report),
-            )
-            .route(
                 "/api/tasks/{task_id}/credits",
                 read_route_with_path!(routes::planner::task_credits),
-            )
-            .route(
-                "/api/tasks/{task_id}/certificate",
-                read_route_with_path!(routes::planner::task_certificate),
             );
     }
     if routes.contains(&RouteGroup::ProverAgents) || state.web.is_some() {
@@ -307,7 +289,33 @@ pub fn build_router(state: AppState) -> Router {
                 "/api/admin/overview",
                 read_route!(routes::account::admin_overview),
             )
-            .route("/api/admin/settings", any(routes::account::admin_settings));
+            .route("/api/admin/settings", any(routes::account::admin_settings))
+            .route(
+                "/api/admin/goldbach/catalogue",
+                any(|state: axum::extract::State<AppState>, request: axum::extract::Request| async move {
+                    match *request.method() {
+                        axum::http::Method::GET => routes::planner::catalogue_get(state, request).await,
+                        axum::http::Method::POST => routes::planner::catalogue_create(state, request).await,
+                        _ => crate::route_not_taken_over(),
+                    }
+                }),
+            )
+            .route(
+                "/api/admin/goldbach/catalogue/{task_id}",
+                post_route_with_path!(routes::planner::catalogue_policy),
+            )
+            .route(
+                "/api/admin/goldbach",
+                read_route!(routes::planner::gateway_plan),
+            )
+            .route(
+                "/api/admin/goldbach/{gap}",
+                read_route_with_path!(routes::planner::gateway_gap),
+            )
+            .route(
+                "/api/admin/goldbach/report",
+                post_route!(routes::planner::gateway_report),
+            );
     }
     if state.verifier_quarantine_token().is_some() {
         app = app.route(

@@ -122,8 +122,8 @@ B2. /api/v4/projects 研究台正向协作闭环（需配合 PUBLIC_PROJECT & OP
   - **自审拦截验证**：尝试自己对刚提交的交付调用 POST /api/v4/projects/{PUBLIC_PROJECT}/deliveries/{delivery_id}/review -> 必须被拒绝（403，禁止作者自审）。
 
 B3. MCP 协议与 Prover 工具链验证（POST /mcp + Bearer $PROOFMESH_MEMBER_PAT）：
-  - 发送 JSON-RPC initialize 与 tools/list -> 200，核对工具目录仅包含 member 允许的工具，不含 Planner/Admin 专属管理工具（如 create_task、replan_node）。
-  - 调用只读工具 get_model_tiers 与 list_open_nodes -> 200，检查返回结构完整。
+  - 发送 JSON-RPC initialize 与 tools/list -> 200，核对工具目录仅包含 member 允许的 13 个规范工具（如 list_work、claim_node、manage_lease、submit_proof、inspect_task、search_knowledge、task_notes、notices、decompose_node、replan_node 等），不含 Planner/Admin 专属管理工具（manage_task、update_node）。
+  - 调用只读规范工具 list_work(view="open_nodes") 与 HTTP GET /api/models/tiers -> 200，检查返回结构完整（旧 v4.1 别名如 list_open_nodes、get_model_tiers 仍可在 tools/call 兼容调用，见 INTERFACE_CONTRACT.md §3.2）。
   - 调用 GET /api/dispatch/queue 与 GET /api/leaderboard -> 200。
 
 B4. 越权红线验证（普通 member 必须全部被拒，预期 403 或 404 隐私隐藏）：
@@ -177,7 +177,7 @@ C4. v4 通用知识条目沉淀与检索（#1024）：
   - GET /api/v4/projects/{pub}/knowledge（列表分页）与 GET /api/v4/projects/{pub}/knowledge/{entry_id}（详情）-> 200，核对字段与来源引用完整。
 
 C5. 传统任务 / Planner MCP 工具校验：
-  - POST /mcp tools/list -> 200，确认包含 Planner 工具（create_task、set_node_guidance、set_node_routing、get_task_overview、get_dispatch_queue 等），不含已退役的 patrol / toolkit 工具（#1048 已移除）。
+  - POST /mcp tools/list -> 200，确认包含 15 个规范工具（含 Planner 专属 manage_task、update_node 及共享的 list_work、inspect_task、replan_node 等；旧 v4.1 别名如 create_task、set_node_guidance、set_node_routing、get_task_overview、get_dispatch_queue 仅在 tools/call 兼容接受而不出现在 tools/list），且不含已退役的 patrol / toolkit / exploration 工具。
   - GET /api/tasks -> 200；校验可读取任务列表与详情。
 
 C6. 越权红线验证（maintainer 绝不能触碰 Admin 与底层运维接口）：

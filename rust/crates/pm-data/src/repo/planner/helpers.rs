@@ -97,8 +97,5 @@ pub(super) async fn force_release_node_session_tx(
     .execute(&mut *tx)
     .await
     .map_err(map_sqlx)?;
-    crate::summary_changes::touch_node_summary_change_by_id(&mut *tx, node_id)
-        .await
-        .map_err(crate::DataError::into_domain)?;
     Ok(())
 }

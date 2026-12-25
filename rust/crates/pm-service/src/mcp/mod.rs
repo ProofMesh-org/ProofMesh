@@ -18,19 +18,21 @@ use crate::mcp::catalog::{
     is_planner_tool, is_prover_tool, tools_for_role, DECOMPOSITION_GUIDANCE, FAILURE_CLASSES,
     MCP_PROTOCOL_VERSIONS, NOTE_KINDS,
 };
-use crate::mcp::skeleton::{check_scoped_fragment, expand_skeleton, validate_module_names};
+use crate::mcp::skeleton::{
+    check_child_statement_attributes, check_scoped_fragment, expand_skeleton, validate_module_names,
+};
 use crate::workbench::{
     extension_module, failure_summary, solvability, tags as split_paused_tags, BaseImportsOnly,
     ImportEvidence,
 };
 use pm_data::{DataError, McpProverRepository, NodeWriteRepository};
 use pm_domain::{
-    clean_planner_text, ChildNodeSpec, ClaimNextNodeRequest, ClaimNodeRequest,
-    CommitDecompositionRequest, DomainError, EnqueueVerificationJobRequest, ListNotesQuery,
-    ModuleSolvability, NodeSummaryRecord, OverviewNegativeCacheRecord, OverviewNodeRecord,
-    PostNoteRequest, PublicVerificationJobRecord, RenewLeaseRequest, ReportFailureRequest,
-    ReportPresenceRequest, SaveCheckpointRequest, SearchVerifiedLemmasQuery,
-    TaskFailureClassRecord, TaskOverviewBundle, TaskSolvability, TaskSummaryRecord, HOST_VERSION,
+    clean_planner_text, ClaimNextNodeRequest, ClaimNodeRequest, CommitDecompositionRequest,
+    DomainError, EnqueueVerificationJobRequest, ListNotesQuery, ModuleSolvability,
+    NodeSummaryRecord, OverviewNegativeCacheRecord, OverviewNodeRecord, PostNoteRequest,
+    PublicVerificationJobRecord, RenewLeaseRequest, ReportFailureRequest, ReportPresenceRequest,
+    SaveCheckpointRequest, SearchVerifiedLemmasQuery, TaskFailureClassRecord, TaskOverviewBundle,
+    TaskSolvability, TaskSummaryRecord, HOST_VERSION,
 };
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -60,10 +62,14 @@ impl McpSession {
         self.auth.primary_role.as_deref().unwrap_or("prover")
     }
 
-    fn can_create_tasks(&self) -> bool {
-        matches!(self.discovery_role(), "planner" | "admin")
-            || self.auth.member_id.is_none()
-            || self.planner_can_create_tasks
+    pub(crate) fn can_create_tasks(&self) -> bool {
+        if self.is_instance() {
+            return false;
+        }
+        if self.auth.is_host_admin() {
+            return true;
+        }
+        self.discovery_role() == "planner" && self.planner_can_create_tasks
     }
 
     pub fn is_verifier_role(&self) -> bool {
@@ -85,6 +91,12 @@ impl McpSession {
 
     pub fn is_instance(&self) -> bool {
         self.auth.instance_enabled.is_some()
+    }
+
+    /// Deterministic 16-hex SHA-256 fingerprint of the `tools/list` schema
+    /// visible to this session, emitted in `X-ProofMesh-Tools-Hash` (`C-014`).
+    pub fn tools_hash(&self) -> &'static str {
+        tool_schema::tools_hash_for_session(self)
     }
 }
 
@@ -715,162 +727,10 @@ mod jobs;
 use jobs::*;
 pub use jobs::{ProofDeliveryCommand, ProofDeliveryOperation};
 
-pub(super) fn parse_optional_child_specs(args: &Value) -> Result<Vec<ChildNodeSpec>, DomainError> {
-    match args.get("child_specs") {
-        None | Some(Value::Null) => Ok(Vec::new()),
-        Some(_) => parse_child_specs(args),
-    }
-}
-
-pub(super) fn parse_child_specs(args: &Value) -> Result<Vec<ChildNodeSpec>, DomainError> {
-    let Some(items) = args.get("child_specs").and_then(Value::as_array) else {
-        return Err(DomainError::BadRequest(
-            "child_specs must be an array".into(),
-        ));
-    };
-    let mut out = Vec::with_capacity(items.len());
-    for item in items {
-        let Some(obj) = item.as_object() else {
-            return Err(DomainError::BadRequest(
-                "each child_spec must be an object".into(),
-            ));
-        };
-        let node_id = obj
-            .get("node_id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| DomainError::BadRequest("child_spec.node_id is required".into()))?;
-        pm_domain::validate_entity_id("child_spec.node_id", node_id)?;
-        let statement = obj
-            .get("statement")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| DomainError::BadRequest("child_spec.statement is required".into()))?;
-        check_scoped_fragment(statement, "child_spec.statement", false)?;
-        let difficulty = obj
-            .get("difficulty")
-            .and_then(Value::as_str)
-            .unwrap_or("normal");
-        if !matches!(difficulty, "hard" | "normal" | "chore") {
-            return Err(DomainError::BadRequest(
-                "child_spec.difficulty must be hard, normal, or chore".into(),
-            ));
-        }
-        let min_tier = match obj.get("min_tier") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(s)) if matches!(s.as_str(), "S" | "A" | "B" | "C") => {
-                Some(s.clone())
-            }
-            Some(_) => {
-                return Err(DomainError::BadRequest(
-                    "child_spec.min_tier must be S, A, B, or C".into(),
-                ))
-            }
-        };
-        let preferred_tier = match obj.get("preferred_tier") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(s)) if matches!(s.as_str(), "S" | "A" | "B" | "C") => {
-                Some(s.clone())
-            }
-            Some(_) => {
-                return Err(DomainError::BadRequest(
-                    "child_spec.preferred_tier must be S, A, B, or C".into(),
-                ))
-            }
-        };
-        let item_val = Value::Object(obj.clone());
-        let imports = validate_module_names(&optional_str_list(&item_val, "imports")?)?;
-        let mut seen_deps = BTreeSet::new();
-        let depends_on: Vec<String> = optional_str_list(&item_val, "depends_on")?
-            .into_iter()
-            .filter(|d| seen_deps.insert(d.clone()))
-            .collect();
-        if depends_on.len() > 32 {
-            return Err(DomainError::BadRequest(
-                "child_spec.depends_on supports at most 32 entries".into(),
-            ));
-        }
-        let hypothesis_changes = optional_str_list(&item_val, "hypothesis_changes")?;
-        if hypothesis_changes.len() > 8 || hypothesis_changes.iter().any(|h| h.len() > 512) {
-            return Err(DomainError::BadRequest(
-                "child_spec.hypothesis_changes supports at most 8 entries (<= 512 bytes each)"
-                    .into(),
-            ));
-        }
-        let raw_guidance = match obj.get("planner_guidance") {
-            None | Some(Value::Null) => "",
-            Some(Value::String(s)) => s.as_str(),
-            Some(_) => {
-                return Err(DomainError::BadRequest(
-                    "child_spec.planner_guidance must be a string".into(),
-                ))
-            }
-        };
-        if raw_guidance.len() > 4096 {
-            return Err(DomainError::BadRequest(
-                "child_spec.planner_guidance must be at most 4096 bytes".into(),
-            ));
-        }
-        out.push(ChildNodeSpec {
-            node_id: node_id.to_string(),
-            hole_name: None,
-            statement: statement.to_string(),
-            imports,
-            depends_on,
-            difficulty: difficulty.to_string(),
-            min_tier,
-            preferred_tier,
-            hypothesis_changes,
-            planner_guidance: clean_planner_text(raw_guidance),
-        });
-    }
-    Ok(out)
-}
-
-/// Resolve the optional `keep_child_id` of a refinement request.
-///
-/// The retained child must be one of the children created by this request and
-/// never a `shared_child_ids` entry. Skeleton-only retained-lease options are
-/// rejected explicitly instead of being silently ignored in refinement mode.
-fn parse_refinement_keep_child_id(
-    args: &Value,
-    children: &[ChildNodeSpec],
-    shared_child_ids: &[String],
-) -> Result<Option<String>, DomainError> {
-    if args.get("keep_hole").is_some_and(|v| !v.is_null()) {
-        return Err(DomainError::BadRequest(
-            "keep_hole is only valid for decompose_node(mode=\"skeleton\")".into(),
-        ));
-    }
-    if let Some(value) = args.get("keep_fallback").filter(|v| !v.is_null()) {
-        let fallback = value
-            .as_str()
-            .ok_or_else(|| DomainError::BadRequest("keep_fallback must be a string".into()))?;
-        if fallback != "rollback" {
-            return Err(DomainError::BadRequest(
-                "keep_fallback is only supported with keep_hole in decompose_node(mode=\"skeleton\")"
-                    .into(),
-            ));
-        }
-    }
-    let Some(keep_child_id) = optional_nonempty_str(args, "keep_child_id")? else {
-        return Ok(None);
-    };
-    if shared_child_ids
-        .iter()
-        .any(|id| id.as_str() == keep_child_id)
-    {
-        return Err(DomainError::BadRequest(
-            "keep_child_id must name a child in child_specs, not shared_child_ids".into(),
-        ));
-    }
-    if !children.iter().any(|c| c.node_id.as_str() == keep_child_id) {
-        return Err(DomainError::BadRequest(
-            "keep_child_id must name a child in child_specs".into(),
-        ));
-    }
-    Ok(Some(keep_child_id.to_string()))
-}
+mod child_specs;
+pub(crate) use child_specs::{
+    parse_child_specs, parse_optional_child_specs, parse_refinement_keep_child_id,
+};
 
 mod dispatch;
 mod knowledge;
@@ -886,6 +746,7 @@ fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
     format!("{}...", &s[..end])
 }
 
+#[derive(Debug)]
 enum NativeToolError {
     Rpc(i64, String),
     Domain(DomainError),
@@ -986,5 +847,57 @@ mod handoff_tests {
         });
         annotate_empty_checkpoint(&mut helpers_only);
         assert!(helpers_only.get("checkpoint_note").is_none());
+    }
+
+    #[test]
+    fn can_create_tasks_enforces_instance_admin_and_planner_kill_switch() {
+        let mut instance_admin = McpSession::from_auth(AuthContext {
+            member_id: Some("root".into()),
+            primary_role: Some("admin".into()),
+            roles: BTreeSet::from(["admin".into()]),
+            instance_enabled: Some(true),
+            agent_id: Some("root:1".into()),
+            ..Default::default()
+        });
+        instance_admin.planner_can_create_tasks = true;
+        assert!(!instance_admin.can_create_tasks());
+
+        let mut named_planner = McpSession::from_auth(AuthContext {
+            member_id: Some("alice".into()),
+            primary_role: Some("planner".into()),
+            roles: BTreeSet::from(["planner".into()]),
+            ..Default::default()
+        });
+        named_planner.planner_can_create_tasks = false;
+        assert!(!named_planner.can_create_tasks());
+        named_planner.planner_can_create_tasks = true;
+        assert!(named_planner.can_create_tasks());
+
+        let mut named_admin = McpSession::from_auth(AuthContext {
+            member_id: Some("root".into()),
+            primary_role: Some("admin".into()),
+            roles: BTreeSet::from(["admin".into()]),
+            ..Default::default()
+        });
+        named_admin.planner_can_create_tasks = false;
+        assert!(named_admin.can_create_tasks());
+
+        let mut host_token = McpSession::from_auth(AuthContext {
+            member_id: None,
+            primary_role: Some("planner".into()),
+            roles: BTreeSet::from(["planner".into()]),
+            ..Default::default()
+        });
+        host_token.planner_can_create_tasks = false;
+        assert!(host_token.can_create_tasks());
+
+        let mut prover = McpSession::from_auth(AuthContext {
+            member_id: Some("bob".into()),
+            primary_role: Some("prover".into()),
+            roles: BTreeSet::from(["prover".into()]),
+            ..Default::default()
+        });
+        prover.planner_can_create_tasks = true;
+        assert!(!prover.can_create_tasks());
     }
 }

@@ -70,29 +70,6 @@ impl<R: RuntimeSettingsRepository> RuntimeSettingsService<R> {
 
         pm_domain::goldbach_policy::snapshot(&rows, default_limit)
     }
-
-    /// Update Goldbach policy with optimistic version CAS, mirroring `goldbach_policy.py::update`.
-    pub async fn update_goldbach_policy(
-        &self,
-        expected: &GoldbachPolicyValue,
-        expected_version: Option<i64>,
-        new_value: Option<&GoldbachPolicyValue>,
-    ) -> Result<GoldbachPolicySnapshot, DomainError> {
-        use pm_domain::goldbach_policy::{validate_update, DEFAULT_FOCUS_LIMIT};
-        let current = self.goldbach_policy_snapshot(DEFAULT_FOCUS_LIMIT).await?;
-        let update = validate_update(
-            &current,
-            expected,
-            expected_version,
-            &serde_json::json!(new_value),
-        )?;
-        let payload = update.changes.to_string();
-        self.repo
-            .save_runtime_setting_cas("policy", current.version, &payload)
-            .await
-            .map_err(DataError::into_domain)?;
-        self.goldbach_policy_snapshot(DEFAULT_FOCUS_LIMIT).await
-    }
 }
 
 /// Operator controls are distinct from gateway-owned rows in `runtime_settings`.
@@ -204,7 +181,6 @@ pub fn generate_entity_id(prefix: &str) -> Result<String, DomainError> {
 #[derive(Clone)]
 pub struct PlannerWriteService<R> {
     repo: R,
-    #[allow(dead_code)]
     planner_can_create_tasks: bool,
     external_verifier: Option<Arc<dyn crate::verifier::ExternalVerifierRuntime>>,
 }
@@ -254,15 +230,41 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
         if !matches!(actor.role.as_str(), "planner" | "admin") {
             return Err(DomainError::Forbidden("planner role required".into()));
         }
-        let mut owner_planner = input.owner_planner.clone();
-        if actor.role == "planner" && owner_planner.is_none() {
-            if let Some(member) = actor.member_id.as_deref() {
-                owner_planner = Some(member.to_string());
-            }
+        if actor.role == "planner"
+            && actor.member_id.is_some()
+            && !planner_permission(&self.repo, self.planner_can_create_tasks)
+                .await?
+                .value
+        {
+            return Err(DomainError::Forbidden(
+                "planner task creation disabled by host".into(),
+            ));
         }
-        let owner_planner = match owner_planner {
-            Some(o) => Some(validate_planner_member_id(&o)?),
-            None => None,
+        let owner_planner = if actor.role == "planner" {
+            if let Some(member) = actor.member_id.as_deref() {
+                let canonical_member = validate_planner_member_id(member)?;
+                if let Some(requested) = input.owner_planner.as_deref() {
+                    let validated = validate_planner_member_id(requested)?;
+                    if !validated.eq_ignore_ascii_case(&canonical_member) {
+                        return Err(DomainError::Forbidden(
+                            "named planner cannot assign owner_planner to another member".into(),
+                        ));
+                    }
+                }
+                Some(canonical_member)
+            } else {
+                input
+                    .owner_planner
+                    .as_deref()
+                    .map(validate_planner_member_id)
+                    .transpose()?
+            }
+        } else {
+            input
+                .owner_planner
+                .as_deref()
+                .map(validate_planner_member_id)
+                .transpose()?
         };
         let mut co_planners = Vec::new();
         let mut co_seen = BTreeSet::new();
@@ -720,6 +722,10 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
                 "child_spec.statement",
                 false,
             )?;
+            crate::mcp::skeleton::check_child_statement_attributes(
+                &child.statement,
+                "child_spec.statement",
+            )?;
         }
 
         let Some(verifier) = &self.external_verifier else {
@@ -842,6 +848,10 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
                 "child_spec.statement",
                 false,
             )?;
+            crate::mcp::skeleton::check_child_statement_attributes(
+                &child.statement,
+                "child_spec.statement",
+            )?;
         }
 
         let Some(verifier) = &self.external_verifier else {
@@ -898,4 +908,43 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
             )
             .await
     }
+
+    /// Review a count counterexample attached to the active node version (`C-012` / `C-064`).
+    pub async fn review_count_counterexample(
+        &self,
+        actor: &PlannerActor,
+        req: &ReviewCountCounterexampleRequest,
+    ) -> Result<ReviewCountCounterexampleResult, DomainError> {
+        if !matches!(actor.role.as_str(), "planner" | "admin") {
+            return Err(DomainError::Forbidden("planner role required".into()));
+        }
+        let node_id = req.node_id.trim();
+        if node_id.is_empty() {
+            return Err(DomainError::BadRequest("node_id is required".into()));
+        }
+        if req.failure_id <= 0 {
+            return Err(DomainError::BadRequest(
+                "failure_id must be a positive integer".into(),
+            ));
+        }
+        let trimmed = req.review_note.trim();
+        if trimmed.is_empty() || trimmed.len() > 2048 {
+            return Err(DomainError::BadRequest(
+                "review_note must be non-empty and at most 2048 bytes".into(),
+            ));
+        }
+        let normalized = ReviewCountCounterexampleRequest {
+            node_id: node_id.to_string(),
+            failure_id: req.failure_id,
+            confirm: req.confirm,
+            review_note: trimmed.to_string(),
+            now: req.now,
+        };
+        self.repo
+            .review_count_counterexample(actor, &normalized)
+            .await
+    }
 }
+
+#[cfg(test)]
+mod tests;
