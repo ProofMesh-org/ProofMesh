@@ -51,6 +51,41 @@ Production 只在该文件变更进入 main 时自动发布新镜像。其他版
 2. **阶段二（客户端凭据持久化）**：发布同步更新 `compose.yml`（字节级一致）的新版 `proofmesh-client`（默认手动固定版本模式）。存量社区节点在空闲窗口重跑一次安装脚本，即可复用现有有效 `draft_verifier.token`，移除 `PM_DRAFT_PAT` 环境变量依赖并启用只读凭据挂载与 780s 排空配置。
 3. **阶段三（可选 `participant-v3` 自动升级通道）**：确认新稳定版本健康并由 `promote-stable` 提升到 `participant-v3` 后，社区参与者可显式通过 `--auto-upgrade`（或交互式确认 `y`）切换到 `participant-v3` 与受限 Watchtower。
 
+#### Participant 候选同步
+
+```mermaid
+flowchart TD
+  V[Verifier 已审核提交] -->|verifier.commit| E[Engine dev 候选 E]
+  E --> T[Participant v3 双架构测试]
+  C0[已锁定的 Client] -->|DEV 安装包| T
+  T -->|通过且候选仍有效| P[只读同步补丁]
+  P -->|人工审查| C[Client dev PR]
+  C -->|锁定 E 并执行 cmp 和真实 E2E| R[已审核 Client 提交 C]
+  R -->|回填两个 Client 引用| M[Engine dev → main 发布 PR]
+  M --> G[Production 双架构验收与发布门禁]
+```
+
+1. Engine 拥有模板、稳定标签和独立 Verifier 锁。先在 Engine dev 提交下方清单的 1、4、5（Engine 侧）、6，保留上次已审核的 Client 引用。两架构从锁定源码构建本地候选，旧 Client 用 `--dev-revision` 测试。若旧安装器不支持新协议，先单独合入向后兼容的 Client 改动并回填引用，再重试。无需等 GHCR 发布稳定镜像。
+2. 仅 Engine dev 推送通过两架构测试后，查看 **Participant v3** 的运行摘要。工作流只需 `contents: read`，将公开 Client dev 当作数据，不执行该分支代码。它比较 Client 测试锁指向的 Engine 和当前候选的 Compose、release-tag、Verifier 提交、Dockerfile 和入口脚本。单独改 Verifier 锁也会产生测试候选。正式替换 Worker 必须另换不可变标签，Production 在标签未变时仍拉取既有镜像。
+3. 在干净的 Client dev 分支按摘要下载补丁，检查来源和差异后提交一个 PR。先将 RUN_ID 设为对应的 Engine Actions 运行编号。只允许变更测试锁和离线模板，已相同的文件可以没有差异。
+
+```sh
+git fetch origin dev
+E=$(gh run view "$RUN_ID" -R ProofMesh-org/ProofMesh --json headSha --jq .headSha)
+git switch -c "sync/participant-$E" origin/dev
+candidate=$(mktemp -d)
+gh run download "$RUN_ID" -R ProofMesh-org/ProofMesh -n "participant-candidate-$E" -D "$candidate"
+git apply --check "$candidate/participant-candidate.patch"
+git apply "$candidate/participant-candidate.patch"
+git diff -- tests/participant-engine.sha proofmesh_client/installers/compose.yml
+```
+
+4. Client 的普通 PR 始终使用仓内完整 Engine SHA。独立 Verifier 由该 Engine 的锁解析，模板逐字节比较，离线安装包和本地构建的镜像经过真实 E2E。旧 `engine-smoke` 和 `fallback` 维持独立兼容基线。Client 审核合入后才回填下方 2、3。只回填 Client 不改变候选输入，避免循环。
+
+候选测试失败时检查失败作业，修复后重跑或推新候选。相同输入已同步时无补丁。重复运行不写分支，按 Engine SHA 复用同一个审核 PR。并发时只采用仍与 dev 候选输入一致的成功运行，合入前再次核对，新候选取代旧补丁。补丁冲突时从最新 Client dev 重新生成，不强制套用。候选同步不依赖生产 App、发布环境或 DEV 镜像分发开关，不自动合并或发布。
+
+首次启用先将 Client 测试锁与离线模板一起合入 dev，再启用 Engine 作业。撤回未发布候选时关闭同步 PR，已合入则一并还原测试锁和模板，并恢复相应的 Engine 引用。生产回滚仍按下方独立流程执行。
+
 #### 正式发版前 6 文件原子锁版本门禁清单
 
 在将稳定通道与有界排空相关变更（如 `participant-v3.4.0`）从 `dev` 提升至 `main` 正式发布时，必须在**同一个发布 PR** 中原子更新并核对以下 6 处：
