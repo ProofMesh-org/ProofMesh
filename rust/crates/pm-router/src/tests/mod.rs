@@ -219,9 +219,9 @@ impl ReadService for StubService {
         &self,
         _auth: &AuthContext,
         _now: f64,
-        _query: &pm_service::dispatch::DispatchQuery,
+        query: &pm_service::dispatch::DispatchQuery,
     ) -> Result<Value, DomainError> {
-        Ok(json!({"backend": "lean", "queue": []}))
+        Ok(json!({"backend": "lean", "queue": [], "tags": query.required_tags}))
     }
 
     async fn sync_health(&self, _auth: &AuthContext) -> Result<Value, DomainError> {
@@ -952,4 +952,29 @@ async fn task_proposals_list_and_review_http_contract() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(json(&body)["status"], "REJECTED");
+}
+
+#[tokio::test]
+async fn dispatch_queue_collects_only_repeated_tag_keys() {
+    let app = build_router(state_with(&[RouteGroup::ClusterLive]));
+    for (query, tags) in [
+        ("required_tags=Mathlib", json!(["Mathlib"])),
+        (
+            "required_tags=alpha&limit=1&required_tags=%20beta%20",
+            json!(["alpha", "beta"]),
+        ),
+    ] {
+        let uri = format!("/api/dispatch/queue?{query}");
+        let (status, _, body) = call(app.clone(), request_with_token(&uri, "member")).await;
+        assert_eq!(status, StatusCode::OK, "{query}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap()["tags"],
+            tags
+        );
+    }
+    for query in ["required_tags=%20", "limit=1&limit=2", "unexpected=x"] {
+        let uri = format!("/api/dispatch/queue?{query}");
+        let (status, _, _) = call(app.clone(), request_with_token(&uri, "member")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}");
+    }
 }

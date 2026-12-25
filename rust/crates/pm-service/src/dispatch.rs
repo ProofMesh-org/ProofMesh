@@ -176,8 +176,7 @@ pub fn rank_less(a: &RankParts, b: &RankParts) -> Ordering {
 }
 
 /// Dispatch candidates filtered by task tags and caller capabilities.
-/// The HTTP query parser accepts scalar text only. Native MCP also supplies
-/// a validated list of required tags, which the workbench applies together.
+/// HTTP repeated keys and the MCP array both require every listed tag.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct DispatchQuery {
     pub model_family: String,
@@ -193,19 +192,23 @@ pub struct DispatchQuery {
 impl DispatchQuery {
     /// Validates the retired query surface: `ready_only` boolean text,
     /// normalized `model_id`, positive `limit`, casefolded `model_family`
-    /// resolved through `infer_model_family`. Duplicate query keys are the
-    /// router layer's concern (the retired route rejected them too).
+    /// resolved through `infer_model_family`.
     pub fn parse(
         model_family: Option<&str>,
-        required_tags: Option<&str>,
+        required_tags: Vec<String>,
         limit: Option<&str>,
         model_id: Option<&str>,
         ready_only: Option<&str>,
     ) -> Result<Self, DomainError> {
-        if required_tags.is_some() {
-            return Err(DomainError::BadRequest(
-                "required_tags must be a list".into(),
-            ));
+        let mut tags = Vec::with_capacity(required_tags.len());
+        for raw in required_tags {
+            let tag = raw.trim();
+            if tag.is_empty() {
+                return Err(DomainError::BadRequest(
+                    "required_tags must contain non-empty strings".into(),
+                ));
+            }
+            tags.push(tag.to_owned());
         }
         let ready_only = match ready_only.unwrap_or("false").to_lowercase().as_str() {
             "true" => true,
@@ -231,7 +234,7 @@ impl DispatchQuery {
         Ok(Self {
             model_family,
             model_id,
-            required_tags: Vec::new(),
+            required_tags: tags,
             limit,
             ready_only,
             task_ids: None,
