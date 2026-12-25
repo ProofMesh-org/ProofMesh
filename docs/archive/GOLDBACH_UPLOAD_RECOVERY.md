@@ -1,3 +1,5 @@
+> **归档文档（历史留痕，不再维护）**：适用版本/基线 `#497 / #1017（Cutover-2B Slice 1）`；现役替代入口见 [集群运维、安全边界与团队部署](../OPERATIONS_AND_DEPLOYMENT.md#独立-goldbach-适配器对接与只读接口)。
+
 # Goldbach 受控发送与回执核对（#497）
 
 > **Cutover-2B 状态（#1017）**：`pm-host --reconcile-upload` 与 `pm-host --dispatch-goldbach`（以及环境变量 `GOLDBACH_SITE`、`PROOFMESH_GOLDBACH_SENDER` 与 Host 级测试 `reconcile_upload_cli`、`gateway_status_evidence`、`dispatch_cli`）已在 Cutover-2B Slice 1 中从 `pm-host` 退役并迁往独立 Goldbach 适配器（现在直接调用上述旧 CLI 会在启动前以退出码 `1` 退出；切流时需从 `/etc/proofmesh/pm-host.env` 清理已退役的 15 项 `*GOLDBACH*` 与 `PROOFMESH_REPORT_SECRET` 环境变量）。下文保留 `pm_data::goldbach_receipt` 账本与只读核对规则供独立适配器及 Slice 2 过渡对照。

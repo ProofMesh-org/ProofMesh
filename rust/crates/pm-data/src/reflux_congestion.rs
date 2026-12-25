@@ -9,7 +9,7 @@
 //! Detection is read-only and never dispatches; the takeover list only points
 //! operators at the standalone Goldbach adapter (`adapter-reconcile` /
 //! `adapter-dispatch`; `--reconcile-upload` and `--dispatch-goldbach` on `pm-host`
-//! are retired per #1017, see `docs/GOLDBACH_UPLOAD_RECOVERY.md`). Issue #642 red line respected: the
+//! are retired per #1017, see `docs/archive/GOLDBACH_UPLOAD_RECOVERY.md`). Issue #642 red line respected: the
 //! verified ratio is an alert signal, never an attribution or a patrol input.
 
 use crate::DataError;

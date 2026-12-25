@@ -1,3 +1,5 @@
+> **归档文档（历史留痕，不再维护）**：适用版本/基线 `RFC #263 / ec62542`；现役替代入口见 [Host 接口契约](../INTERFACE_CONTRACT.md)。
+
 # 在线成员、实例与租约的统计口径（RFC #263）
 
 [讨论与裁决](https://github.com/ProofMesh-org/ProofMesh/issues/263) · 待维护者确认。本文列出当前行为和建议验收值，未变更 API 或页面。

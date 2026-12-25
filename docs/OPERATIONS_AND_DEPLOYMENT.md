@@ -147,7 +147,7 @@ SSH_TARGET=proofmesh-staging bash scripts/manual_deploy_staging.sh \
 
 ## 独立 Goldbach 适配器对接与只读接口
 
-自 Cutover-2B（`#1017`）起，`pm-host` 与本仓不再运行内置 Goldbach 抓题、目录同步、提交网关或积分同步 Python 进程；相关外联适配由独立适配器承担（状态键、同步恢复与历史对账见 [Goldbach 同步进度与恢复](GOLDBACH_SYNC_RECOVERY.md)）：
+自 Cutover-2B（`#1017`）起，`pm-host` 与本仓不再运行内置 Goldbach 抓题、目录同步、提交网关或积分同步 Python 进程；相关外联适配由独立适配器承担（状态键、同步恢复与历史对账见 [Goldbach 同步进度与恢复](archive/GOLDBACH_SYNC_RECOVERY.md)）：
 
 - 切换至独立适配器时，须从 `/etc/proofmesh/pm-host.env` 清理已退役的 `*GOLDBACH*` 与 `PROOFMESH_REPORT_SECRET` 环境变量。
 - `pm-host` 按 `goldbach-ops` 能力包暴露只读运营快照接口：`GET /api/goldbach/sync-health`、`GET /api/goldbach/reflux-congestion`、`GET /api/goldbach/task-breaker`（要求已认证非 Verifier 身份），并在 `planner` 能力下暂留 Goldbach 侧 `GET/POST` 接口至 Slice 2（完整路径列表见[Host 配置参考](HOST_CONFIG_REFERENCE.md)）。
