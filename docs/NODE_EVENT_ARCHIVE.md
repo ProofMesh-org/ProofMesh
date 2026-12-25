@@ -47,10 +47,10 @@ Run from the repository root. All test volumes are temporary. No command fills a
 
 ```sh
 cargo test --locked --manifest-path rust/Cargo.toml -p pm-host archive -- --nocapture
-PM_ARCHIVE_TEST_IMAGE=docker.io/library/debian:trixie cargo test --offline --locked --manifest-path rust/Cargo.toml -p pm-host --lib offline_container_recovery -- --ignored --nocapture
+cargo test --locked --manifest-path rust/Cargo.toml -p pm-domain checkpoint
 ```
 
-The first command checks a real SIGKILL and tail recovery, interprocess exclusion, byte and UTC-hour rotation, backward clocks, the 23:59:59 / 24:00:00 / grace boundaries, explicit loss intervals and bounded state reserve replay. The controlled clock test writes 1,501 individual minute markers and compares all 1,440 IDs in the final rolling day. The container smoke test uses an already installed compatible image and two `--network=none` containers sharing a temporary bind-mounted directory. It kills the first after two durable records and a 14-byte torn tail, recreates the writer, and verifies IDs 1, 2 and 3 after one new append. A real 25-hour staging soak remains a separate acceptance gate.
+The first command runs `pm-host`'s `archive::capacity::tests` (9 unit tests covering read-only inspection preserving torn tails, directory entry bounds, symlink/non-regular rejection, inconsistent metadata rejection, 90% budget / 10% volume warning thresholds, and reserve headroom accounting) and `checkpoint_sink::tests::*archive*` (2 unit tests covering blank archive config handling and `CheckpointLayer` persistence of `pm.event.v2` rows into a private `0700` directory). The second command verifies `pm.checkpoint.v1` serialization and secret redaction. A real 25-hour staging soak remains a separate acceptance gate.
 
 ## 验证作业历史事件与归档投递（#501）
 
