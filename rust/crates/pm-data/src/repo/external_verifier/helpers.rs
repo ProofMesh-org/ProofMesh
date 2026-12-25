@@ -356,7 +356,7 @@ pub(super) async fn settle_decomposition(
         request_digest: None,
         now: commit_req.now,
     };
-    let proof = execute_commit_verified_proof_in_tx(repo, &proof_req, sp).await?;
+    let proof = execute_commit_verified_proof_in_tx(repo, &proof_req, sp, || proof_req.now).await?;
     let outcome = CommitDecompositionOutcome {
         node_id: proof.node_id,
         task_id: proof.task_id,

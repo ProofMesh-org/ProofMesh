@@ -451,6 +451,9 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                             )
                         })
                         .unwrap_or((0, 0, 0));
+                    // Advance the caller's logical clock through the verifier RPC.
+                    // The repository accounts for its own waits under the node lock.
+                    let now = now + reconcile_started.elapsed().as_secs_f64();
                     let commit_req = CommitVerifiedProofRequest {
                         node_id: job.node_id.clone(),
                         agent_id: job.agent_id.clone(),
@@ -625,11 +628,11 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         if self.delivery_project.is_some() {
             return 0;
         }
+        let sweep_started = std::time::Instant::now();
         let Ok(jobs) = self.repo.list_pending_external_jobs(64).await else {
             tracing::warn!("failed to list pending external verification jobs");
             return 0;
         };
-        let sweep_started = std::time::Instant::now();
         let mut settled = 0;
         for job in jobs {
             if should_stop() {
@@ -669,6 +672,8 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
         &self,
         input: McpProofDispatchInput,
     ) -> Result<PublicVerificationJobRecord, DomainError> {
+        let started = std::time::Instant::now();
+        let replay_time = || input.now + started.elapsed().as_secs_f64();
         // Explicit `(lease_epoch, submission_id)` replay runs BEFORE active-lease
         // validation so post-commit disconnect retries return the settled job,
         // and enforces caller authorization BEFORE digest comparison or polling.
@@ -698,7 +703,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
                             "submission_id already used with different payload".into(),
                         ));
                     }
-                    return self.reconcile_mcp_record(existing, input.now).await;
+                    return self.reconcile_mcp_record(existing, replay_time()).await;
                 }
             }
         }
@@ -765,7 +770,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
             {
                 ImplicitSubmission::Reserve(key) => key,
                 ImplicitSubmission::Replay(existing) => {
-                    return self.reconcile_mcp_record(*existing, input.now).await;
+                    return self.reconcile_mcp_record(*existing, replay_time()).await;
                 }
             }
         };
@@ -870,7 +875,9 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
                     "submission_id already used with different payload".into(),
                 ));
             }
-            return self.reconcile_mcp_record(reserved.record, input.now).await;
+            return self
+                .reconcile_mcp_record(reserved.record, replay_time())
+                .await;
         }
 
         match self.api.enqueue_trusted_lean(&lean_payload).await {
@@ -937,6 +944,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
         job_id: &str,
         now: f64,
     ) -> Result<Option<PublicVerificationJobRecord>, DomainError> {
+        let started = std::time::Instant::now();
         let Some(job) = self
             .repo
             .get_external_job(job_id)
@@ -945,6 +953,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
         else {
             return Ok(None);
         };
+        let now = now + started.elapsed().as_secs_f64();
         Ok(Some(self.reconcile_mcp_record(job, now).await?))
     }
 }
