@@ -13,7 +13,10 @@
 //!   in helpers and normalizes `@[simp]` -> `@[local simp]` across all fragments.
 
 mod merge;
-use crate::mcp::skeleton::{check_scoped_fragment, validate_module_names, visible_lean_source};
+use crate::mcp::skeleton::{
+    check_scoped_fragment, mask_lean_comments_and_strings, validate_module_names,
+    visible_lean_source,
+};
 pub use merge::assemble_task;
 use pm_domain::{
     ChildNodeSpec, DecompositionVerificationContext, DomainError, LeafDependencyStatement,
@@ -276,8 +279,11 @@ fn check_executor_safe_fragment(code: &str, label: &str) -> Result<(), DomainErr
     if code.trim().is_empty() {
         return Ok(());
     }
-    let visible = visible_lean_source(code)
-        .map_err(|_| DomainError::BadRequest(format!("{label} has unbalanced Lean comments")))?;
+    let visible = mask_lean_comments_and_strings(code).map_err(|_| {
+        DomainError::BadRequest(format!(
+            "{label} has unbalanced Lean comments or string literals"
+        ))
+    })?;
     for line in visible.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -336,7 +342,7 @@ fn has_wildcard_sort(visible: &str) -> bool {
 }
 
 fn frozen_contract(name: &str, expression: &str) -> String {
-    let visible = visible_lean_source(expression).unwrap_or_default();
+    let visible = mask_lean_comments_and_strings(expression).unwrap_or_default();
     if has_wildcard_sort(&visible) {
         format!(
             "private abbrev {name} (witness : (\n{}\n) → True := fun _ => True.intro) : Prop :=\n  (fun {{p : Prop}} (_ : p → True) => p) witness\n",

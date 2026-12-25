@@ -1,4 +1,5 @@
-use super::{is_ident_continue, line_indent_at, visible_lean_source, MAX_PROOF_BYTES};
+use super::lexer::{scan_lean_source, LeanScanError};
+use super::{is_ident_continue, line_indent_at, MAX_PROOF_BYTES};
 use pm_domain::DomainError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -170,7 +171,7 @@ fn scan_guillemet(visible: &str, start: usize) -> Option<usize> {
     for (rel, ch) in rest.char_indices() {
         match ch {
             '»' => return Some(start + open_len + rel + '»'.len_utf8()),
-            '\n' | '\r' | '"' | '«' => return None,
+            '\n' | '\r' | '«' => return None,
             _ => {}
         }
     }
@@ -343,8 +344,8 @@ pub fn check_scoped_fragment(code: &str, name: &str, allow_empty: bool) -> Resul
         return Ok(());
     }
 
-    let visible = visible_lean_source(code)
-        .map_err(|_| DomainError::BadRequest(format!("{name}: unbalanced comment in fragment")))?;
+    let visible = scan_lean_source(code, true, true)
+        .map_err(|err| LeanScanError::into_fragment_error(err, name))?;
     if [
         "ProofMeshHelpers",
         "ProofMesh.Node_",
@@ -369,10 +370,20 @@ pub fn check_scoped_fragment(code: &str, name: &str, allow_empty: bool) -> Resul
         let word = token.text;
         let same_line_after_prev =
             previous.is_some_and(|prev| !visible[prev.end..token.start].contains('\n'));
-        let cmd_start = if same_line_after_prev
-            && previous.is_some_and(|prev| matches!(prev.text, "noncomputable" | "public"))
+        let cmd_start = if previous
+            .is_some_and(|prev| matches!(prev.text, "noncomputable" | "public"))
         {
-            modifier_cmd_start.unwrap_or(token.start)
+            if let Some(mod_start) = modifier_cmd_start {
+                if same_line_after_prev
+                    || line_indent_at(&visible, token.start) > line_indent_at(&visible, mod_start)
+                {
+                    mod_start
+                } else {
+                    token.start
+                }
+            } else {
+                token.start
+            }
         } else {
             token.start
         };
