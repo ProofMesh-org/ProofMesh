@@ -581,7 +581,7 @@ async fn distinguishes_not_found_queued_running_succeeded_failed() {
         &["sh"],
         &format!("{:064x}", 3),
     );
-    repo.commit_decomposition_and_complete_job(&s_req, &s_job, None, NOW + 12.0)
+    repo.commit_decomposition_and_complete_job(&s_req, &s_job, "{}", None, NOW + 12.0)
         .await
         .expect("atomic decomposition success commit");
     let s = query_status(
@@ -639,7 +639,7 @@ async fn distinguishes_not_found_queued_running_succeeded_failed() {
         "errors": ["type mismatch in glue"]
     })
     .to_string();
-    repo.complete_external_job(&f_job, &fail_json, NOW + 20.0)
+    repo.complete_external_job(&f_job, "{}", &fail_json, NOW + 20.0)
         .await
         .unwrap()
         .expect("failed job settled");
@@ -839,6 +839,7 @@ async fn cross_member_agent_and_operation_key_isolation() {
     .await;
     repo.complete_external_job(
         &bob_job,
+        "{}",
         &json!({"ok": false, "execution_class": "PROOF_REJECTED", "error": "bob failed"})
             .to_string(),
         NOW + 20.0,
@@ -1070,6 +1071,7 @@ async fn cross_member_receipt_isolation_and_key_fields() {
             &"e".repeat(64),
         ),
         &both_job,
+        "{}",
         None,
         NOW + 12.0,
     )
@@ -1214,7 +1216,7 @@ async fn later_submissions_and_new_epochs_never_overwrite_prior_results() {
     )
     .await;
     repo.complete_external_job(
-        &a_job,
+        &a_job, "{}",
         &json!({"ok": false, "execution_class": "PROOF_REJECTED", "retryable": false, "error": "first attempt rejected"}).to_string(),
         NOW + 15.0,
     )
@@ -1245,7 +1247,7 @@ async fn later_submissions_and_new_epochs_never_overwrite_prior_results() {
         &["sh"],
         &"4".repeat(64),
     );
-    repo.commit_decomposition_and_complete_job(&b_req, &b_job, None, NOW + 30.0)
+    repo.commit_decomposition_and_complete_job(&b_req, &b_job, "{}", None, NOW + 30.0)
         .await
         .expect("sub-B succeeds on same node and epoch");
 
@@ -1311,7 +1313,7 @@ async fn later_submissions_and_new_epochs_never_overwrite_prior_results() {
     )
     .await;
     repo.complete_external_job(
-        &old_epoch_job,
+        &old_epoch_job, "{}",
         &json!({"ok": false, "execution_class": "TRANSPORT", "retryable": true, "error": "epoch 3 timeout"}).to_string(),
         NOW + 15.0,
     )
@@ -1360,7 +1362,7 @@ async fn later_submissions_and_new_epochs_never_overwrite_prior_results() {
         &[],
         &"6".repeat(64),
     );
-    repo.commit_decomposition_and_complete_job(&new_req, &new_epoch_job, None, NOW + 50.0)
+    repo.commit_decomposition_and_complete_job(&new_req, &new_epoch_job, "{}", None, NOW + 50.0)
         .await
         .expect("epoch 4 decomposition commits");
 
@@ -1486,7 +1488,7 @@ async fn receipt_priority_and_receipt_only_and_same_sub_id_across_nodes() {
     // Even if the still-pending job row later settles with a stale failure result,
     // top-level status/child_node_ids AND result all still come from the receipt.
     repo.complete_external_job(
-        &pri_job,
+        &pri_job, "{}",
         &json!({"ok": false, "execution_class": "PROOF_REJECTED", "retryable": false, "error": "stale failure after commit"}).to_string(),
         NOW + 30.0,
     )
@@ -1633,6 +1635,7 @@ async fn receipt_priority_and_receipt_only_and_same_sub_id_across_nodes() {
     .await;
     repo.complete_external_job(
         &y_job,
+        "{}",
         &json!({"ok": false, "execution_class": "PROOF_REJECTED", "error": "node y failed"})
             .to_string(),
         NOW + 20.0,
@@ -1726,7 +1729,7 @@ async fn query_is_strictly_read_only_and_never_polls_or_writes() {
         &["sh"],
         &"a".repeat(64),
     );
-    repo.commit_decomposition_and_complete_job(&s_req, &s_job, None, NOW + 12.0)
+    repo.commit_decomposition_and_complete_job(&s_req, &s_job, "{}", None, NOW + 12.0)
         .await
         .expect("ro_s commits");
     let f_job = reserve_job(
@@ -1743,7 +1746,7 @@ async fn query_is_strictly_read_only_and_never_polls_or_writes() {
     )
     .await;
     repo.complete_external_job(
-        &f_job,
+        &f_job, "{}",
         &json!({"ok": false, "execution_class": "ENV_FAULT", "retryable": true, "error": "env fault"}).to_string(),
         NOW + 20.0,
     )
@@ -1947,6 +1950,100 @@ async fn validation_legacy_job_id_compatibility_and_tools_list_gate() {
         .unwrap_or("")
         .contains("submission_id"));
 
+    pool.close().await;
+    cleanup.finish().await;
+}
+
+#[tokio::test]
+async fn auto_close_settles_only_the_current_plan_and_keeps_the_original_receipt_key() {
+    let Some((pool, cleanup)) = fixture().await else {
+        return;
+    };
+    let repo = PgRepositories::new(pool.clone());
+    let runtime = Arc::new(RecordingRuntime::new());
+    let service = service(&pool, &runtime);
+    let op = "submit_refinement";
+    for (number, node, closed) in [(81, "first", "easy"), (82, "second", "first")] {
+        insert_task(&pool, node).await;
+        insert_leased(&pool, node, node, "Ada", "Ada", 3).await;
+        let id = reserve_job(&repo, number, op, node, node, "Ada", "Ada", 3, "sub", None).await;
+        let job = repo.get_external_job(&id).await.unwrap().unwrap();
+        let mut req = decomp_req(
+            op,
+            node,
+            "Ada",
+            "Ada",
+            3,
+            "sub",
+            &[],
+            &[],
+            &job.request_digest,
+        );
+        req.glue_proof = "by trivial".into();
+        let binding = r#"{"request_id":"inline"}"#;
+        let payload = json!({"auto_close":[closed],"original":req});
+        repo.replace_decomposition_plan(&job, "inline", binding, &payload.to_string(), NOW + 1.)
+            .await
+            .unwrap()
+            .unwrap();
+        let stale = repo
+            .commit_decomposition_and_complete_job(&req, &id, "{}", None, NOW + 2.)
+            .await
+            .unwrap();
+        assert!(stale.pending);
+        // A second reconciler can report an enqueue error after the first
+        // has already switched this same job to another formal request.
+        let late = repo
+            .complete_external_job(
+                &id,
+                &job.verifier_request_json,
+                r#"{"ok":false,"execution_class":"ENV_FAULT"}"#,
+                NOW + 3.,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(late.pending && late.result_json.is_none());
+        assert_eq!(late.verifier_request_json, binding);
+        let runs: i64 = sqlx::query_scalar("SELECT count(*) FROM verifications WHERE node_id=$1")
+            .bind(node)
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+        assert_eq!(runs, 0);
+        let settled = repo
+            .commit_decomposition_and_complete_job(&req, &id, binding, None, NOW + 10.)
+            .await
+            .unwrap();
+        assert!(!settled.pending);
+        let status = query_status(
+            &service,
+            &prover_session("Ada"),
+            sub_args(op, node, 3, "sub"),
+        )
+        .await;
+        if node == "second" {
+            assert_eq!(status["status"], "failed", "{status}");
+            let state: String =
+                sqlx::query_scalar("SELECT status FROM nodes WHERE node_id='second'")
+                    .fetch_one(pool.pool())
+                    .await
+                    .unwrap();
+            assert_eq!(state, "LEASED");
+            continue;
+        }
+        assert_eq!(status["result"]["status"], "VERIFIED", "{status}");
+        assert_eq!(status["result"]["children"], json!([]));
+        let row: (String,String,i32,String,i64) = sqlx::query_as(
+            "SELECT n.verified_body,s.outcome,t.merge_version,v.tier,(SELECT count(*) FROM nodes)
+             FROM nodes n JOIN contribution_sessions s USING(node_id,task_id)
+             JOIN tasks t USING(task_id) JOIN verifications v USING(node_id) WHERE n.node_id='first'"
+        ).fetch_one(pool.pool()).await.unwrap();
+        assert_eq!(
+            row,
+            ("by trivial".into(), "VERIFIED".into(), 1, "L1".into(), 1)
+        );
+    }
     pool.close().await;
     cleanup.finish().await;
 }
