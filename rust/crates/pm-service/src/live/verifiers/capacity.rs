@@ -24,6 +24,24 @@ fn supports(worker: &Value, lane: &str) -> bool {
     draft_lane && worker["participant_shared_drafts"] == true
 }
 
+fn worker_free_slots(row: &Value, lane: &str) -> i64 {
+    let slots = row["max_concurrency"].as_i64().unwrap_or(0).max(0);
+    let active = row["active_jobs"].as_i64().unwrap_or(slots).max(0);
+    let remaining = (slots - active).max(0);
+    // The server has already deducted live leases from all availability
+    // fields. Older servers may only report the shared count or the ceiling.
+    let shared = row["available_slots"]
+        .as_i64()
+        .unwrap_or(remaining)
+        .clamp(0, remaining);
+    let field = if lane == "L1_MATHLIB" {
+        "available_draft_slots"
+    } else {
+        "available_trusted_slots"
+    };
+    row[field].as_i64().unwrap_or(shared).clamp(0, shared)
+}
+
 pub(super) fn project(pool: Option<&ExternalVerifierPoolSnapshot>) -> Value {
     let rows = pool.map_or(&[][..], |p| p.workers.as_slice());
     let mut capacity = Map::new();
@@ -43,10 +61,8 @@ pub(super) fn project(pool: Option<&ExternalVerifierPoolSnapshot>) -> Value {
             if row["status"] != "ONLINE" || row["ready"] == false || row["probe_pending"] == true {
                 continue;
             }
-            let slots = row["max_concurrency"].as_i64().unwrap_or(0).max(0);
-            let active = row["active_jobs"].as_i64().unwrap_or(slots).max(0);
             workers += 1;
-            free_slots = free_slots.saturating_add((slots - active).max(0));
+            free_slots = free_slots.saturating_add(worker_free_slots(row, lane));
         }
         // Both upstreams expose a pool-wide queue only. Keep the numeric
         // compatibility slot, never multiply a shared queue across lanes.
@@ -120,6 +136,59 @@ mod tests {
             assert_eq!(lanes[lane]["workers"], workers, "{lane}");
             assert_eq!(lanes[lane]["free_slots"], free, "{lane}");
         }
+    }
+
+    #[test]
+    fn trusted_and_draft_capacity_use_distinct_overlapping_slots() {
+        let mut pool = ExternalVerifierPoolSnapshot::default();
+        for raw in [
+            json!({
+                "worker_id": "shared", "trusted": true, "effective_kinds": ["L1","L1_MATHLIB"],
+                "max_concurrency": 4, "active_jobs": 1, "available_slots": 2,
+                "available_trusted_slots": 0, "available_draft_slots": 2,
+            }),
+            json!({
+                "worker_id": "glue", "trusted": true, "capability": "lean4:l1-glue",
+                "max_concurrency": 2, "active_jobs": 1, "available_slots": 0,
+                "available_trusted_slots": 0, "available_draft_slots": 0,
+            }),
+            json!({
+                "worker_id": "l2", "trusted": true, "capability": "lean4:l2",
+                "max_concurrency": 4, "active_jobs": 0, "available_trusted_slots": 1,
+            }),
+        ] {
+            pool.workers.push(normalize_worker_row(&raw, false));
+        }
+        let lanes = project(Some(&pool));
+        assert_eq!(lanes["L1"]["reported"], true);
+        assert_eq!(lanes["L1"]["workers"], 2);
+        assert_eq!(lanes["L1"]["free_slots"], 0);
+        assert_eq!(lanes["L1_MATHLIB"]["free_slots"], 2);
+        assert_eq!(lanes["L2"]["free_slots"], 1);
+        assert_eq!(lanes["AXIOMS"]["reported"], false);
+
+        // After the trusted job finishes, one of the same slots can take
+        // either class. The physical ceiling is still four.
+        let shared = &mut pool.workers[0];
+        shared["active_jobs"] = json!(0);
+        shared["available_trusted_slots"] = json!(1);
+        let live = live_verifiers_summary("remote", "lean", false, Some(&pool));
+        assert_eq!(live["capacity"]["L1"]["free_slots"], 1);
+        assert_eq!(live["capacity"]["L1_MATHLIB"]["free_slots"], 2);
+    }
+
+    #[test]
+    fn legacy_shared_counts_bound_free_slots_without_double_subtraction() {
+        let mut row = json!({"max_concurrency": 4, "active_jobs": 1});
+        assert_eq!(worker_free_slots(&row, "L1"), 3);
+        row["available_slots"] = json!(2);
+        assert_eq!(worker_free_slots(&row, "L1"), 2);
+        row["available_slots"] = json!(0);
+        assert_eq!(worker_free_slots(&row, "L1"), 0);
+        row["available_slots"] = json!(9);
+        assert_eq!(worker_free_slots(&row, "L1"), 3);
+        row["available_trusted_slots"] = json!(-1);
+        assert_eq!(worker_free_slots(&row, "L1"), 0);
     }
 
     #[test]
