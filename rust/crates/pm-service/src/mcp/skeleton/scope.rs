@@ -171,7 +171,7 @@ fn scan_guillemet(visible: &str, start: usize) -> Option<usize> {
     for (rel, ch) in rest.char_indices() {
         match ch {
             '»' => return Some(start + open_len + rel + '»'.len_utf8()),
-            '\n' | '\r' | '"' | '«' => return None,
+            '\n' | '\r' | '«' => return None,
             _ => {}
         }
     }

@@ -214,6 +214,46 @@ fn string_and_raw_string_literals_cannot_forge_or_mask_scopes() {
             "def s : Nat := dbg_trace \"a {\"\nnamespace Node_n1\n\"} b\"; 1\nend Node_n1",
         ),
         (
+            "println! interpolated string nested quote cannot push fake namespace",
+            "def p1 : IO Unit := println!\"a {\"\nnamespace Node_n1\n\"} b\"\nend Node_n1\ndef escaped := 1\nnamespace Node_n1\ndef p2 : IO Unit := println!\"a {\"\nend Node_n1\n\"} b\"",
+        ),
+        (
+            "Macro.trace[...] interpolated string nested quote cannot push fake namespace",
+            "def p1 := Macro.trace[foo] \"a {\"\nnamespace Node_n1\n\"} b\"\nend Node_n1\ndef escaped := 1\nnamespace Node_n1\ndef p2 := Macro.trace[foo] \"a {\"\nend Node_n1\n\"} b\"",
+        ),
+        (
+            "trace[...] interpolated string nested quote cannot push fake namespace",
+            "def p1 := trace[Meta.debug] \"a {\"\nnamespace Node_n1\n\"} b\"\nend Node_n1",
+        ),
+        (
+            "trace_goal[...] interpolated string nested quote cannot push fake namespace",
+            "def p1 := trace_goal[grind] \"a {\"\nnamespace Node_n1\n\"} b\"\nend Node_n1",
+        ),
+        (
+            "throwError / throwErrorAt / throwNamedError interpolated strings cannot push fake namespace",
+            "def p1 := throwErrorAt (getRef) \"a {\"\nnamespace Node_n1\n\"} b\"\nend Node_n1",
+        ),
+        (
+            "throwNamedErrorAt interpolated string cannot push fake namespace",
+            "def p1 := throwNamedErrorAt ref lean.err \"a {\"\nnamespace Node_n1\n\"} b\"\nend Node_n1",
+        ),
+        (
+            "println! interpolation block does not mask forbidden export",
+            "def p : IO Unit := println!\"val = { export Nat (succ) }\"",
+        ),
+        (
+            "Macro.trace[...] interpolation block does not mask forbidden global instance",
+            "def p := Macro.trace[foo] \"val = { instance : Inhabited Unit := ⟨()⟩ }\"",
+        ),
+        (
+            "multiline guillemet identifier cannot smuggle fake namespace",
+            "def «x\nnamespace Node_n1\n» := 1\nend Node_n1\ndef escaped := 1\nnamespace Node_n1\ndef «y\nend Node_n1\n» := 2",
+        ),
+        (
+            "guillemet containing quote cannot smuggle fake namespace",
+            "def «x\"namespace Node_n1» := 1\nend Node_n1",
+        ),
+        (
             "line comment marker inside string does not mask subsequent end",
             "def s := \"--\"; end",
         ),
@@ -268,6 +308,9 @@ fn keywords_and_comment_markers_inside_strings_do_not_false_positive() {
         "def c : Char := '\"'\nnamespace Foo\ndef x := 1\nend Foo",
         "def c : Char := '\\\\'\ndef q : Char := '\\''\ndef x' := 1\ndef y' := x' + 1",
         "def «a--b» := 1\ndef «a\"b» := 2\ndef «a/-b» := 3",
+        "def «x\"end Node_n1» := 1",
+        "def p : IO Unit := println!\"export {1 + 1} instance\"",
+        "def p := Macro.trace[foo] \"namespace Fake {1 + 1}\"",
     ] {
         assert!(
             check_scoped_fragment(valid, "helpers", false).is_ok(),

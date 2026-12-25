@@ -141,8 +141,60 @@ fn match_lean_raw_string(rest: &str) -> Option<Result<(usize, usize, usize), Lea
     Some(Err(LeanScanError::UnclosedString))
 }
 
-fn is_interp_prefix(ident: &str) -> bool {
-    matches!(ident, "s!" | "m!" | "f!" | "dbg_trace")
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InterpState {
+    None,
+    /// Next `"` (after optional whitespace/comments) opens an interpolated string.
+    Ready,
+    /// Saw `trace` / `Macro.trace` / `trace_goal`; waiting for `[` before `]`.
+    ExpectTraceBracket,
+    /// Inside `[...]` after `trace` / `Macro.trace` / `trace_goal`.
+    InTraceBracket {
+        depth: usize,
+    },
+    /// Waiting for `remaining` atomic arguments before an interpolated string
+    /// (for `throwErrorAt`, `throwNamedError*`, `logNamed*`).
+    PendingArgs {
+        remaining: u8,
+        in_dotted_ident: bool,
+    },
+    /// Inside a balanced `(...)` / `[...]` argument of `PendingArgs`.
+    InArgGroup {
+        remaining: u8,
+        open: char,
+        close: char,
+        depth: usize,
+    },
+}
+
+fn interp_state_for_ident(ident: &str) -> InterpState {
+    match ident {
+        "s!" | "m!" | "f!" | "v!" | "println!" | "dbg_trace" | "throwError" | "reportIssue!"
+        | "reportDbgIssue!" | "reportEMatchIssue!" => InterpState::Ready,
+        "trace" | "trace_goal" => InterpState::ExpectTraceBracket,
+        "throwErrorAt" | "throwNamedError" | "logNamedError" | "logNamedWarning" => {
+            InterpState::PendingArgs {
+                remaining: 1,
+                in_dotted_ident: false,
+            }
+        }
+        "throwNamedErrorAt" | "logNamedErrorAt" | "logNamedWarningAt" => InterpState::PendingArgs {
+            remaining: 2,
+            in_dotted_ident: false,
+        },
+        _ => InterpState::None,
+    }
+}
+
+fn finish_pending_arg(remaining: u8) -> InterpState {
+    if remaining <= 1 {
+        InterpState::Ready
+    } else {
+        InterpState::PendingArgs {
+            remaining: remaining - 1,
+            in_dotted_ident: false,
+        }
+    }
 }
 
 pub(super) fn scan_lean_source(
@@ -154,7 +206,7 @@ pub(super) fn scan_lean_source(
     let mut modes = vec![LexMode::Normal];
     let mut i = 0usize;
     let mut prev_is_ident_char = false;
-    let mut last_word_is_interp_prefix = false;
+    let mut interp_state = InterpState::None;
 
     while i < source.len() {
         let current_mode = *modes.last().expect("lexer mode stack non-empty");
@@ -181,14 +233,14 @@ pub(super) fn scan_lean_source(
                     i += 1;
                     modes.pop();
                     prev_is_ident_char = false;
-                    last_word_is_interp_prefix = false;
+                    interp_state = InterpState::None;
                 }
                 '{' => {
                     out.push('{');
                     i += 1;
                     modes.push(LexMode::InterpExpr { brace_depth: 0 });
                     prev_is_ident_char = false;
-                    last_word_is_interp_prefix = false;
+                    interp_state = InterpState::None;
                 }
                 _ => {
                     let ch_len = ch.len_utf8();
@@ -218,6 +270,13 @@ pub(super) fn scan_lean_source(
                 i += ch.len_utf8();
             }
             prev_is_ident_char = false;
+            if let InterpState::PendingArgs {
+                remaining,
+                in_dotted_ident: true,
+            } = interp_state
+            {
+                interp_state = finish_pending_arg(remaining);
+            }
             continue;
         }
 
@@ -250,18 +309,26 @@ pub(super) fn scan_lean_source(
                 return Err(LeanScanError::UnbalancedComment);
             }
             prev_is_ident_char = false;
+            if let InterpState::PendingArgs {
+                remaining,
+                in_dotted_ident: true,
+            } = interp_state
+            {
+                interp_state = finish_pending_arg(remaining);
+            }
             continue;
         }
 
         let ch = rest.chars().next().unwrap();
 
-        // Guillemet identifier `«...»` (preserves `--`, `/-`, `"` inside identifier).
+        // Guillemet identifier `«...»` (preserves `--`, `/-`, `"` inside identifier;
+        // rejects embedded newlines fail-closed so line-based and token-based guards stay in sync).
         if ch == '«' {
             let open_len = '«'.len_utf8();
             let after_open = &rest[open_len..];
             let mut close_end = None;
             for (rel, c) in after_open.char_indices() {
-                if c == '«' {
+                if matches!(c, '«' | '\n' | '\r') {
                     return Err(LeanScanError::UnclosedQuotedIdent);
                 }
                 if c == '»' {
@@ -275,7 +342,14 @@ pub(super) fn scan_lean_source(
             out.push_str(&source[i..end]);
             i = end;
             prev_is_ident_char = true;
-            last_word_is_interp_prefix = false;
+            interp_state = match interp_state {
+                InterpState::InTraceBracket { .. } | InterpState::InArgGroup { .. } => interp_state,
+                InterpState::PendingArgs { remaining, .. } => InterpState::PendingArgs {
+                    remaining,
+                    in_dotted_ident: true,
+                },
+                _ => InterpState::None,
+            };
             continue;
         }
 
@@ -287,7 +361,12 @@ pub(super) fn scan_lean_source(
                 out.push('\'');
                 i += len;
                 prev_is_ident_char = false;
-                last_word_is_interp_prefix = false;
+                if !matches!(
+                    interp_state,
+                    InterpState::InTraceBracket { .. } | InterpState::InArgGroup { .. }
+                ) {
+                    interp_state = InterpState::None;
+                }
                 continue;
             }
         }
@@ -317,19 +396,24 @@ pub(super) fn scan_lean_source(
                 }
                 i += close_end;
                 prev_is_ident_char = false;
-                last_word_is_interp_prefix = false;
+                if !matches!(
+                    interp_state,
+                    InterpState::InTraceBracket { .. } | InterpState::InArgGroup { .. }
+                ) {
+                    interp_state = InterpState::None;
+                }
                 continue;
             }
         }
 
         // Plain or interpolated double-quoted string literal `"..."`.
         if ch == '"' {
-            if last_word_is_interp_prefix {
+            if interp_state == InterpState::Ready {
                 out.push('"');
                 i += 1;
                 modes.push(LexMode::InterpString);
                 prev_is_ident_char = false;
-                last_word_is_interp_prefix = false;
+                interp_state = InterpState::None;
                 continue;
             }
             out.push('"');
@@ -374,7 +458,12 @@ pub(super) fn scan_lean_source(
                 return Err(LeanScanError::UnclosedString);
             }
             prev_is_ident_char = false;
-            last_word_is_interp_prefix = false;
+            if !matches!(
+                interp_state,
+                InterpState::InTraceBracket { .. } | InterpState::InArgGroup { .. }
+            ) {
+                interp_state = InterpState::None;
+            }
             continue;
         }
 
@@ -385,7 +474,12 @@ pub(super) fn scan_lean_source(
                 out.push('{');
                 i += 1;
                 prev_is_ident_char = false;
-                last_word_is_interp_prefix = false;
+                if !matches!(
+                    interp_state,
+                    InterpState::InTraceBracket { .. } | InterpState::InArgGroup { .. }
+                ) {
+                    interp_state = InterpState::None;
+                }
                 continue;
             }
             if ch == '}' {
@@ -393,11 +487,17 @@ pub(super) fn scan_lean_source(
                 i += 1;
                 if *brace_depth == 0 {
                     modes.pop();
+                    interp_state = InterpState::None;
                 } else {
                     *brace_depth -= 1;
+                    if !matches!(
+                        interp_state,
+                        InterpState::InTraceBracket { .. } | InterpState::InArgGroup { .. }
+                    ) {
+                        interp_state = InterpState::None;
+                    }
                 }
                 prev_is_ident_char = false;
-                last_word_is_interp_prefix = false;
                 continue;
             }
         }
@@ -406,6 +506,13 @@ pub(super) fn scan_lean_source(
             out.push(ch);
             i += ch.len_utf8();
             prev_is_ident_char = false;
+            if let InterpState::PendingArgs {
+                remaining,
+                in_dotted_ident: true,
+            } = interp_state
+            {
+                interp_state = finish_pending_arg(remaining);
+            }
             continue;
         }
 
@@ -422,14 +529,91 @@ pub(super) fn scan_lean_source(
             let ident = &source[start..i];
             out.push_str(ident);
             prev_is_ident_char = true;
-            last_word_is_interp_prefix = is_interp_prefix(ident);
+            interp_state = match interp_state {
+                InterpState::InTraceBracket { .. } | InterpState::InArgGroup { .. } => interp_state,
+                InterpState::PendingArgs { remaining, .. } => InterpState::PendingArgs {
+                    remaining,
+                    in_dotted_ident: true,
+                },
+                _ => interp_state_for_ident(ident),
+            };
             continue;
         }
 
         out.push(ch);
         i += ch.len_utf8();
         prev_is_ident_char = is_ident_continue(ch);
-        last_word_is_interp_prefix = false;
+        interp_state = match interp_state {
+            InterpState::ExpectTraceBracket if ch == '[' => {
+                InterpState::InTraceBracket { depth: 1 }
+            }
+            InterpState::InTraceBracket { depth } if ch == '[' => {
+                InterpState::InTraceBracket { depth: depth + 1 }
+            }
+            InterpState::InTraceBracket { depth } if ch == ']' => {
+                if depth <= 1 {
+                    InterpState::Ready
+                } else {
+                    InterpState::InTraceBracket { depth: depth - 1 }
+                }
+            }
+            InterpState::InTraceBracket { .. } => interp_state,
+            InterpState::PendingArgs {
+                remaining,
+                in_dotted_ident: true,
+            } if ch == '.' => InterpState::PendingArgs {
+                remaining,
+                in_dotted_ident: true,
+            },
+            InterpState::PendingArgs {
+                remaining,
+                in_dotted_ident: false,
+            } if matches!(ch, '(' | '[') => InterpState::InArgGroup {
+                remaining,
+                open: ch,
+                close: if ch == '(' { ')' } else { ']' },
+                depth: 1,
+            },
+            InterpState::PendingArgs {
+                remaining,
+                in_dotted_ident: true,
+            } if ch == '[' => InterpState::InArgGroup {
+                remaining,
+                open: '[',
+                close: ']',
+                depth: 1,
+            },
+            InterpState::InArgGroup {
+                remaining,
+                open,
+                close,
+                depth,
+            } if ch == open => InterpState::InArgGroup {
+                remaining,
+                open,
+                close,
+                depth: depth + 1,
+            },
+            InterpState::InArgGroup {
+                remaining,
+                open,
+                close,
+                depth,
+            } if ch == close => {
+                if depth <= 1 {
+                    finish_pending_arg(remaining)
+                } else {
+                    InterpState::InArgGroup {
+                        remaining,
+                        open,
+                        close,
+                        depth: depth - 1,
+                    }
+                }
+            }
+            InterpState::InArgGroup { .. } => interp_state,
+            _ => InterpState::None,
+        };
     }
 
     if modes.len() > 1 {
