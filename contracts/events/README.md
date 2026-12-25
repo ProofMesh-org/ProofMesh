@@ -33,7 +33,7 @@
 
 ## 复现
 
-在仓库根目录运行 `cargo test --locked --manifest-path rust/Cargo.toml -p pm-domain --test event_stream`。监控端用支持 Draft 2020-12 的校验器逐行验证输出。以下命令使用已安装 `jsonschema` 的 Python 环境。
+在仓库根目录运行 `cargo test --locked --manifest-path rust/Cargo.toml -p pm-host --bin pm-host checkpoint_sink` 验证 `pm.event.v2` 清洗与本地归档写入（PG outbox 与触发器兼容性见 `pm-data` 的 `pg_migration_integration`；原独立夹具测试 `--test event_stream` 已随 `#1043` 清理）。监控端用支持 Draft 2020-12 的校验器逐行验证输出。以下命令使用已安装 `jsonschema` 的 Python 环境。
 
 ```sh
 python - <<'PY'
@@ -51,6 +51,6 @@ for row in rows:
 PY
 ```
 
-## 兼容扩展（迁移 9）
+## 兼容扩展（迁移 9）与历史事件保留
 
-`pm.event.v2` 新增两个可选生产阶段。`job.completed` 使用 DONE、FAILED、EXPIRED，并按作业关联。`verification.result` 使用 VERIFIED、REJECTED、INCONCLUSIVE，并按节点关联。原七行夹具与 ID 算法未变。旧读者只接受原枚举，需先升级读者再开启新触发器。具体判定与回退步骤见[节点档案说明](../../docs/NODE_EVENT_ARCHIVE.md)。
+`pm.event.v2` 新增可选生产阶段：`job.completed` 使用 `DONE`、`FAILED`、`EXPIRED` 并按作业关联；`verification.result` 使用 `VERIFIED`、`REJECTED`、`INCONCLUSIVE` 并按节点关联。原七行夹具与 ID 算法未变。触发器演进方面：`job.completed`（随迁移 `0026` 删除 `verification_jobs` 及 `capture_terminal_job`）与 `gateway.receipt`（随迁移 `0029` 移除 `capture_gateway_receipt`）采集触发器均已退役；`pm_domain::event_stream` 与 `pm_data::event_outbox` 继续保留对应阶段枚举，用于解码和回放历史归档与 outbox 记录。具体判定与回退步骤见[节点档案说明](../../docs/NODE_EVENT_ARCHIVE.md)。

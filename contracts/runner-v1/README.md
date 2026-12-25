@@ -1,6 +1,6 @@
 # Lab Runner Contract v1
 
-承接 [#877](https://github.com/ProofMesh-org/ProofMesh/issues/877) 验收标准第 2 项与 [#954](https://github.com/ProofMesh-org/ProofMesh/issues/954)，定义 ProofMesh v4 可插拔研究台与 Lean 4 验证的标准化容器 / CLI 执行契约。完整架构与跨仓边界见 [docs/LAB_RUNNER_CONTRACT.md](../../docs/LAB_RUNNER_CONTRACT.md)。
+承接 [#877](https://github.com/ProofMesh-org/ProofMesh/issues/877) 验收标准第 2 项与 [#954](https://github.com/ProofMesh-org/ProofMesh/issues/954)，定义 ProofMesh v4 可插拔研究台与 Lean 4 验证的标准化容器 / CLI 执行契约。本文仅作目录与快速复现指引，**完整协议规范与跨仓边界以主源 [docs/LAB_RUNNER_CONTRACT.md](../../docs/LAB_RUNNER_CONTRACT.md) 为准**。
 
 ## 文件清单
 

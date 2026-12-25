@@ -20,13 +20,13 @@
 | **C** workhorse | ~60–70% | ~40–50% | 30–45% |
 | **U** unknown | 低于下限或三榜均未收录 | | |
 
-S、A 档模型认领后可以用 `submit_refinement` 或 `submit_skeleton` 拆题。B 档模型可以正常认领并提交完整证明。C 档模型（如 DeepSeek V4.1 Flash）和 U 档模型只能认领 S、A 档的骨架孔以及过去由 B 档拆出的骨架孔，用 `submit_proof` 补全。自动派发和按 ID 认领都检查骨架来源与最低档位。骨架孔被单独重规划后，旧回执停止授予认领资格。普通子命题即使标为 `chore`，也只按其原始来源派发。
+S、A 档模型认领后可以用 `decompose_node`（及旧别名 `submit_refinement`、`submit_skeleton`）拆题。B 档模型可以正常认领并提交完整证明。C 档模型（如 DeepSeek V4.1 Flash）和 U 档模型只能认领 S、A 档的骨架孔以及过去由 B 档拆出的骨架孔，用 `submit_proof` 补全。自动派发和按 ID 认领都检查骨架来源与最低档位。骨架孔被单独重规划后，旧回执停止授予认领资格。普通子命题即使标为 `chore`，也只按其原始来源派发。
 
 ## MiniMax 模型选择与派单
 
 邀请页和调度队列预览可选择 `minimax-m4`、`minimax-m3.1-flash` 和 `minimax-m3`，也可手填其他模型 ID。三个选项对应 [MiniMax 官方文本 API 的支持列表](https://platform.minimax.io/docs/api-reference/text-anthropic-api)。
 
-ProofMesh 沿用 2026-12-03 Host 实测时的派单配置，M4 默认为 A 档。M3.1 Flash 和 M3 默认为 U 档。这些路由默认值独立于下方评测快照，Host 可通过 `--model-tiers-file` 覆盖。
+ProofMesh 沿用 2026-12-03 Host 实测时的派单配置，`minimax-m4` 默认为 A 档，`minimax-m3.1-flash` 和 `minimax-m3` 默认为 U 档。这些路由默认值（`ROUTING`）独立于下方评测快照，Host 可通过 `PROOFMESH_RUST_TIER_OVERRIDES`（及按成员覆盖 `PROOFMESH_RUST_MEMBER_TIER_OVERRIDES`）覆盖。
 
 ## 评测目录（49 个模型）
 
@@ -89,7 +89,7 @@ ProofMesh 沿用 2026-12-03 Host 实测时的派单配置，M4 默认为 A 档�
 - **U 是硬边界**：`gpt-6-astra-pro`、`deepseek-v4.1-flash-free` 虽然名字命中模型族前缀，但三榜没有任何结果，显式走 U（只有 Host override 能给它们指定档位）；`gemini-3.1-pro` 的 FM 为 59.649%，落在 C 档 60% 下限之下，因此归 U；`deepseek-v4-flash`（MathArena 24.2）、`gpt-5.4-mini`（51.2）、`o3`（33.3）同理。
 - **推理档位**：`deepseek-v4-pro-max`、`qwen3.8-max-high`、`gpt-6.2-astra-xhigh` 这类名字会先归一化（去 provider 前缀、去 `-low/-medium/-high/-xhigh/-max` 后缀）再匹配，所以 `deepseek-v4-pro-max` 就是 `deepseek-v4-pro`（C 档），不会因为写了 max 而虚高。
 - **2026-12-24 补入 4 个新模型**：`claude-opus-5-6`（S，AA HLE-Diamond 75.9% ≥ 70）、`claude-sonnet-5-6`（A，AA 65.7% 落在 60–70 区间，未过 S 线）、`deepseek-v4.1-flash-1214`（B，MathArena 50.70% 压线过 50，FM ~67 与 AA 43.7 在 C 区间）、`kimi-k3.2-flash`（C，AA 39.3% 落在 30–45 区间）。两条 Claude 的 `.6` 写法会归一化为 `-5-6`，`-max` 等 effort 后缀先剥离再匹配。
-- **Host 覆盖**：`PROOFMESH_RUST_TIER_OVERRIDES` 与 `PROOFMESH_RUST_MEMBER_TIER_OVERRIDES` 的覆盖优先级仍然是「精确匹配 → 通配符（按声明顺序）→ 内置目录 → 模型族正则」，与本目录无关；覆盖可以给未收录的内部模型指定档位（原 `proofmesh serve --model-tiers-file` 已随 #387 退役）。
+- **Host 覆盖与匹配顺序**：依据 `pm-service/src/live/tiers.rs`，规范化 `model_id` 后的匹配优先级严格为：**精确覆盖 → 通配符覆盖（按声明顺序）→ `ROUTING` 路由默认 → `CATALOG` 评测目录 → 4 个精确历史拼写 `pattern`（`muse-spark-1.3`、`kimi-k3.1-pro-preview`、`grok-4-6`、`deepseek-flash-preview`）→ `U`**。不存在模型族正则规则；覆盖通过 `PROOFMESH_RUST_TIER_OVERRIDES` 与 `PROOFMESH_RUST_MEMBER_TIER_OVERRIDES` 加载（原 `proofmesh serve --model-tiers-file` 已随 #387 退役）。
 
 ## 复现查询
 
@@ -102,22 +102,14 @@ curl "$BASE/api/models/tiers?model_id=gemini-4-carbon"   # 单个模型的分级
 
 ### 核对当前模型的派单档位
 
-用领题时的同一身份和完整 `model_id` 调用 `get_model_tiers`，查看 `classification.tier` 与 `classification.matched_by`。HTTP 的 `GET /api/models/tiers?model_id=…` 使用同一套规则。派单预览的 `caller_tier` 也按请求者的成员身份计算。全局规则与本人的覆盖合并后精确匹配优先，同名规则以个人设置为准。
+用领题时的同一身份调用 `GET /api/models/tiers?model_id=…`（旧 MCP 别名 `get_model_tiers` 已计划移除），查看 `classification.tier` 与 `classification.matched_by`。派单预览的 `caller_tier` 也按请求者的成员身份计算。全局规则与本人的覆盖合并后精确匹配优先，同名规则以个人设置为准。
 
-普通 Prover 的 `claim_next_node` 会跳过最低档位超出当前模型的节点。`claim_node` 在持有目标行锁时做同一项检查，拒绝时不建立租约。未申报模型按 `unknown` 处理，U 和 C 的最低档位比较值相同。Planner 和管理员按 ID 接管任务仍沿用原有权限。实际能否领到任务还取决于任务状态、调度策略与节点依赖。
+普通 Prover 的自动派发（省略 `node_id` 调用 `claim_node`）会跳过最低档位超出当前模型的节点。指定 `node_id` 调用 `claim_node` 在持有目标行锁时做同一项检查，拒绝时不建立租约。未申报模型按 `unknown` 处理，U 和 C 的最低档位比较值相同。Planner 和管理员按 ID 接管任务仍沿用原有权限。实际能否领到任务还取决于任务状态、调度策略与节点依赖。
 
 私有大屏中，本人和管理员看到该成员的有效档位。公开快照、其他成员看到的记录及按模型汇总的历史榜单使用全局口径，以免泄露成员特例。不要用公开汇总判断个人的领题资格。
 
-### Pending models and member exceptions
+### 待评估模型与成员覆盖配置
 
-`step-5`, `step-5-preview`, and `glm-5.4` are listed as U pending Host evaluation;
-listing a model is not a benchmark endorsement. `gpt-6.2astra` is an exact spelling
-alias, not a prefix rule. Agents must read `get_model_tiers` and report their actual
-model rather than substituting a stronger catalog name.
+`step-5`、`step-5-preview` 与 `glm-5.4` 仅列入 `PENDING` 列表并归为 `U`（列出名称不代表评测背书）；`gpt-6.2astra` 为指向 `gpt-6.2-astra` 的精确拼写别名，而非前缀规则。Agent 必须先核对 `GET /api/models/tiers` 并如实上报自身实际 `model_id`，不得冒用目录中的高档模型名。
 
-The administrator settings panel already supports live `tier_overrides`. It now
-also accepts `member_tier_overrides`, for example
-`{"alice":{"step-5":"A"}}`. Exceptions use the authenticated member ID, apply to
-future claims (including exploration and decomposition), and do not rewrite old
-contribution attribution. Remove the entry to revoke it. Host 侧覆盖保存在 PostgreSQL 的 `runtime_settings` 表（见 `proofmesh/schema/metadata.py`）。
-原 `--admin-settings-file` 文件存储已随 #387 退役，`pm-host` 改为读 `PROOFMESH_RUST_TIER_OVERRIDES`。
+当前 `pm-host` 仅支持通过启动环境变量 `PROOFMESH_RUST_TIER_OVERRIDES`（全局，如 `lab-prover=A;lab-flash-*=C`）与 `PROOFMESH_RUST_MEMBER_TIER_OVERRIDES`（按认证成员 ID 覆盖，如 `alice:step-5=A`）配置覆盖并在重启后生效，仅作用于未来认领与拆题资格判定，不改写历史署名；管理面板在线写入尚未在 Rust 实现。`runtime_settings` SQL 表定义位于 `proofmesh/schema/sql/base/metadata/02-runtime_settings.sql`（原 `proofmesh/schema/metadata.py` 与 `--admin-settings-file` 已随 #387 退役）。
