@@ -7,6 +7,12 @@
 use pm_domain::{ChildNodeSpec, DomainError};
 use std::collections::BTreeSet;
 
+mod scope;
+#[cfg(test)]
+mod tests;
+
+pub use scope::check_scoped_fragment;
+
 pub(super) const MAX_SKELETON_BYTES: usize = 256 * 1024;
 pub(super) const MAX_PROOF_BYTES: usize = 2 * 1024 * 1024;
 
@@ -414,145 +420,6 @@ pub fn expand_skeleton(
     Ok(ExpandedSkeleton { children, glue })
 }
 
-/// `local` anywhere in the current command prefix scopes the instance
-/// (`local instance`, `local noncomputable instance`, ...), mirroring
-/// `proofmesh/guard.py::_instance_is_local_scoped`.
-fn instance_is_local_scoped(visible: &str, token_start: usize) -> bool {
-    let cut = visible[..token_start]
-        .rfind([';', '\n'])
-        .map(|idx| idx + 1)
-        .unwrap_or(0);
-    let prefix = &visible[cut..token_start];
-    let mut start = 0;
-    while let Some(rel) = prefix[start..].find("local") {
-        let lo = start + rel;
-        let hi = lo + "local".len();
-        let before_ok = lo == 0
-            || !prefix[..lo]
-                .chars()
-                .next_back()
-                .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '\'');
-        let after_ok = hi == prefix.len()
-            || !prefix[hi..]
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '\'');
-        if before_ok && after_ok {
-            return true;
-        }
-        start = hi;
-    }
-    false
-}
-
-/// Validate a member-supplied Lean fragment (`proof_body`, `helpers`, `glue_proof`)
-/// for size, comment balance, reserved ProofMesh identifiers, block scoping, and
-/// forbidden global `export` / non-`local` `instance` declarations, matching
-/// `proofmesh/guard.py::check_scoped_fragment` and `proofmesh/service.py::scoped_fragment`.
-pub fn check_scoped_fragment(code: &str, name: &str, allow_empty: bool) -> Result<(), DomainError> {
-    if code.len() > MAX_PROOF_BYTES {
-        return Err(DomainError::BadRequest(format!(
-            "{name} exceeds maximum size of {MAX_PROOF_BYTES} bytes"
-        )));
-    }
-    if !allow_empty && code.trim().is_empty() {
-        return Err(DomainError::BadRequest(format!(
-            "{name} must be a non-empty string"
-        )));
-    }
-    if code.is_empty() {
-        return Ok(());
-    }
-
-    let visible = visible_lean_source(code)
-        .map_err(|_| DomainError::BadRequest(format!("{name}: unbalanced comment in fragment")))?;
-    if [
-        "ProofMeshHelpers",
-        "ProofMesh.Node_",
-        "proofMeshRootFrozenContract",
-    ]
-    .iter()
-    .any(|reserved| visible.contains(reserved))
-    {
-        return Err(DomainError::BadRequest(format!(
-            "{name}: reserved ProofMesh identifier in fragment"
-        )));
-    }
-
-    let mut depth: i32 = 0;
-    let mut previous: Option<&str> = None;
-    let mut previous_end: usize = 0;
-    let mut pos: usize = 0;
-
-    while pos < visible.len() {
-        let Some(ch) = visible[pos..].chars().next() else {
-            break;
-        };
-        if ch.is_whitespace() {
-            pos += ch.len_utf8();
-            continue;
-        }
-        let token_start = pos;
-        if ch.is_alphanumeric() || matches!(ch, '_' | '.' | '\'') {
-            pos += ch.len_utf8();
-            while let Some(next_ch) = visible[pos..].chars().next() {
-                if next_ch.is_alphanumeric() || matches!(next_ch, '_' | '.' | '\'') {
-                    pos += next_ch.len_utf8();
-                } else {
-                    break;
-                }
-            }
-        } else {
-            pos += ch.len_utf8();
-        }
-        let word = &visible[token_start..pos];
-
-        if matches!(previous, Some("namespace") | Some("end"))
-            && (word == "ProofMesh" || word.starts_with("ProofMesh."))
-        {
-            return Err(DomainError::BadRequest(format!(
-                "{name}: reserved ProofMesh identifier in fragment"
-            )));
-        }
-
-        if matches!(word, "namespace" | "section" | "mutual") {
-            let allowed_prev = matches!(
-                previous,
-                None | Some(";") | Some("noncomputable") | Some("public")
-            );
-            if !allowed_prev && !visible[previous_end..token_start].contains('\n') {
-                return Err(DomainError::BadRequest(format!(
-                    "{name}: block opener must start a command in fragment"
-                )));
-            }
-            depth += 1;
-        } else if word == "end" {
-            depth -= 1;
-            if depth < 0 {
-                return Err(DomainError::BadRequest(format!(
-                    "{name}: unbalanced 'end' escapes enclosing scope"
-                )));
-            }
-        } else if word == "export"
-            || (word == "instance" && !instance_is_local_scoped(&visible, token_start))
-        {
-            return Err(DomainError::BadRequest(format!(
-                "{name}: global instance or export in fragment"
-            )));
-        }
-
-        previous = Some(word);
-        previous_end = pos;
-    }
-
-    if depth != 0 {
-        return Err(DomainError::BadRequest(format!(
-            "{name}: unclosed section/namespace/mutual block in fragment"
-        )));
-    }
-    Ok(())
-}
-
 /// Validate and deduplicate Lean module names strictly matching
 /// `^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)*$` (`proofmesh/service.py::module_names`).
 pub fn validate_module_names(values: &[String]) -> Result<Vec<String>, DomainError> {
@@ -570,29 +437,4 @@ pub fn validate_module_names(values: &[String]) -> Result<Vec<String>, DomainErr
         unique.insert(raw.clone());
     }
     Ok(unique.into_iter().collect())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::expand_skeleton;
-
-    #[test]
-    fn skeleton_accepts_hard_default_difficulty() {
-        let expanded = expand_skeleton(
-            "theorem demo : True := by\n  have h : True := by sorry\n  exact h",
-            "hard",
-            &[],
-            "micro_test",
-        )
-        .unwrap();
-        assert_eq!(expanded.children.len(), 1);
-        assert_eq!(expanded.children[0].difficulty, "hard");
-        assert!(!expanded.glue.contains("sorry"));
-    }
-
-    #[test]
-    fn skeleton_rejects_unknown_default_difficulty() {
-        let result = expand_skeleton("have h : True := by sorry", "expert", &[], "micro_test");
-        assert!(result.is_err());
-    }
 }
