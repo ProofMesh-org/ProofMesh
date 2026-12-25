@@ -169,6 +169,20 @@ pub struct TaskRecord {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct NodeDetailRecord {
+    pub task_id: String,
+    pub node_id: String,
+    pub version: i32,
+    pub status: String,
+    pub planner_guidance: String,
+    pub pause_reason: String,
+    pub pause_category: String,
+    pub imports: Vec<String>,
+    pub verified_body: Option<String>,
+    pub verified_helpers: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct NodeSummaryRecord {
     /// Internal projection for deciding whether this node is a leaf.
     #[serde(skip)]
@@ -204,8 +218,6 @@ pub struct DispatchTaskRow {
     pub owner_planner: Option<String>,
     pub priority: i32,
     pub tags: Vec<String>,
-    pub overlay_pins: String,
-    pub trusted_module_versions: String,
     pub gateway_created: bool,
 }
 
@@ -242,6 +254,15 @@ pub struct SkeletonHoleReceipt {
     pub model_id: String,
     pub member_key: String,
     pub holes: serde_json::Value,
+}
+
+/// Batched narrow rows used to build dispatch candidates without per-task transactions.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DispatchReadBatch {
+    pub nodes: std::collections::BTreeMap<String, Vec<DispatchNodeRow>>,
+    pub failures: std::collections::BTreeMap<String, Vec<TaskFailureClassRecord>>,
+    pub cache_families: std::collections::BTreeMap<String, Vec<(String, String)>>,
+    pub holes: std::collections::BTreeMap<String, Vec<SkeletonHoleReceipt>>,
 }
 
 /// Current-version failure evidence for one class on one open node.

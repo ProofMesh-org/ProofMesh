@@ -228,6 +228,13 @@ pub struct UpdateTaskPolicyDbParams {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GuidanceBaseline {
+    pub version: i32,
+    pub planner_guidance: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetNodeGuidanceResult {
     pub node_id: String,
     pub planner_guidance: String,

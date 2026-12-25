@@ -431,7 +431,11 @@ pub(super) const PAUSED_TAG: &str = "goldbach:catalogue-paused";
 
 #[async_trait]
 pub trait NodeWriteRepository: McpReadRepository + Send + Sync {
-    async fn claim_node(&self, req: &ClaimNodeRequest) -> Result<ClaimedNodeLease, DataError>;
+    async fn claim_node(
+        &self,
+        req: &ClaimNodeRequest,
+        eligible: &SkeletonEligibility<'_>,
+    ) -> Result<ClaimedNodeLease, DataError>;
 
     async fn claim_next_node(
         &self,
@@ -566,8 +570,12 @@ pub trait McpReadRepository: Send + Sync {
 
 #[async_trait]
 impl NodeWriteRepository for PgRepositories {
-    async fn claim_node(&self, req: &ClaimNodeRequest) -> Result<ClaimedNodeLease, DataError> {
-        claim::claim_node(self, req).await
+    async fn claim_node(
+        &self,
+        req: &ClaimNodeRequest,
+        eligible: &SkeletonEligibility<'_>,
+    ) -> Result<ClaimedNodeLease, DataError> {
+        claim::claim_node(self, req, eligible).await
     }
 
     async fn claim_next_node(
@@ -749,6 +757,9 @@ pub(super) fn decode_claimed_lease(row: &PgRow) -> Result<ClaimedNodeLease, Data
         claimed_by: row.try_get("claimed_by")?,
         lease_expires_at: row.try_get("lease_expires_at")?,
         initial_activity_deadline_at: row.try_get("initial_activity_deadline_at")?,
+        session_deadline_at: row.try_get("session_deadline_at")?,
+        max_verify_attempts: row.try_get("max_verify_attempts")?,
+        verify_attempts_used: row.try_get("verify_attempts_used")?,
         statement: row.try_get("statement")?,
         imports: decode_json_vec(&imports_raw)?,
         depends_on: decode_json_vec(&depends_raw)?,
@@ -915,7 +926,8 @@ WHERE node_id = $8
   AND version = $9
   AND lease_epoch = $10
 RETURNING node_id, task_id, version, lease_epoch, status, claimed_by,
-          lease_expires_at, initial_activity_deadline_at, statement, imports,
+          lease_expires_at, initial_activity_deadline_at, session_deadline_at,
+          max_verify_attempts, verify_attempts_used, statement, imports,
           depends_on, draft_checkpoint, planner_guidance, difficulty,
           min_tier, preferred_tier";
 

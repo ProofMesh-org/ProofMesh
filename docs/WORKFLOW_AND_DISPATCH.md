@@ -19,6 +19,10 @@
 
 Prover 省略 `node_id` 调用 `claim_node`（兼容别名 `claim_next_node`）即可跨多位 Planner 的任务自动领题，指定节点时传 `node_id` 调用 `claim_node`。控制台、`GET /api/dispatch/queue`、`proofmesh-client dispatch-queue --url "$BASE" --model-id "$MODEL_ID"` 以及 MCP 工具 `list_work(view="dispatch_queue")`（兼容别名 `get_dispatch_queue`）展示同一套排队结果。
 
+自动领取可用 `claim_node` 省略 `node_id`。例如 `{"model_id":"gpt-6-luna","required_tags":["alpha","shared"],"exclude_task_ids":["demo"],"preferred_task_id":"t1","ready_only":true}` 只领同时带两个标签的就绪叶子，跳过 demo，优先考虑 t1。`task_id` 与 `task_ids` 同时提供时取交集，空列表或无匹配时返回 `dispatched=false`。队首已被锁定或不再满足版本、依赖、状态与筛选条件时，继续按顺序尝试后续候选。
+
+Prover 省略 `model_id` 按 U 档处理。C/U 档定向及自动认领均限高档骨架回执中的非 hard 孔，且版本必须为 1。缺少验证器模块清单时，扩展导入的环境就绪度无法确认，默认保留在队列中，`ready_only=true` 时排除。若已有清单明确表明环境不可用，两种模式均排除。
+
 `paused_count` 统计已设置节点级暂停的 `OPEN`、`LEASED`、`NEEDS_REPLAN` 节点。队列顶层汇总本次后端、调度策略和标签筛选范围内各任务的计数，`active_tasks[].paused_count` 给出分项，两者均在排名截断前计算。`inspect_task(view="overview" | "summary")`（兼容别名 `get_task_overview` / `get_task_summary`）返回整个任务的计数，集群状态的 `outcomes.paused_count` 汇总所有任务。暂停中的租约完成证明后，该节点从计数中移出。
 
 > **状态说明**：原由 `report_failure` 自动写入 `failure_aggregates` 并触发跨成员连续阈值暂停的设计尚未在纯 Rust `pm-host` 中实现（相关参数 `--failure-pause-threshold` 与 `PROOFMESH_AUTO_PAUSE_FAILURE_THRESHOLD` 已随 #387 退役）。当前 `report_failure` 写入 `negative_cache` 并可选释放租约，不会自动更新 `failure_aggregates` 或触发自动暂停/提档，需由 Planner 巡检 `inspect_task(view="failures")` 后手动评估处置；`resolve_failure_aggregate`（兼容别名）仅保留用于清理已有历史聚合记录。

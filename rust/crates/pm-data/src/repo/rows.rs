@@ -191,6 +191,22 @@ impl DecodeRow for TaskRecord {
         })
     }
 }
+impl DecodeRow for NodeDetailRecord {
+    fn decode(row: &PgRow) -> Result<Self, DataError> {
+        Ok(Self {
+            task_id: row.try_get("task_id")?,
+            node_id: row.try_get("node_id")?,
+            version: row.try_get("version")?,
+            status: row.try_get("status")?,
+            planner_guidance: row.try_get("planner_guidance")?,
+            pause_reason: row.try_get("pause_reason")?,
+            pause_category: row.try_get("pause_category")?,
+            imports: strings(row, "imports")?,
+            verified_body: row.try_get("verified_body")?,
+            verified_helpers: row.try_get("verified_helpers")?,
+        })
+    }
+}
 impl DecodeRow for NodeSummaryRecord {
     fn decode(row: &PgRow) -> Result<Self, DataError> {
         Ok(Self {
@@ -225,8 +241,6 @@ impl DecodeRow for DispatchTaskRow {
             owner_planner: row.try_get("owner_planner")?,
             priority: row.try_get("priority")?,
             tags: strings(row, "tags")?,
-            overlay_pins: row.try_get("overlay_pins")?,
-            trusted_module_versions: row.try_get("trusted_module_versions")?,
             gateway_created: row.try_get("gateway_created")?,
         })
     }

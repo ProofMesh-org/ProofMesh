@@ -218,9 +218,10 @@ where
         actor: &PlannerActor,
         node_id: &str,
         guidance: &str,
+        expected: Option<&pm_domain::GuidanceBaseline>,
     ) -> Result<SetNodeGuidanceResult, DomainError> {
         self.planner
-            .set_node_guidance(actor, node_id, guidance)
+            .set_node_guidance(actor, node_id, guidance, expected)
             .await
     }
 

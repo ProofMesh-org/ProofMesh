@@ -69,6 +69,51 @@ async fn seed(pool: &PgPoolHandle) {
     tx.commit().await.unwrap();
 }
 
+async fn node_detail_and_guidance(pool: &PgPoolHandle, repo: &PgRepositories) {
+    use pm_data::PlannerWriteRepository;
+    use pm_domain::{DomainError, GuidanceBaseline, PlannerActor};
+    let mut tx = pool.begin_read_write().await.unwrap();
+    sqlx::query("UPDATE nodes SET verified_body='by trivial', verified_helpers='lemma h : True := by trivial', draft_checkpoint='private' WHERE node_id IN ('done','paused')")
+        .execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    assert!(repo.node_detail("wrong", "done").await.unwrap().is_none());
+    let solved = repo.node_detail("t", "done").await.unwrap().unwrap();
+    assert_eq!(solved.verified_body.as_deref(), Some("by trivial"));
+    assert_eq!(
+        solved.verified_helpers.as_deref(),
+        Some("lemma h : True := by trivial")
+    );
+    let paused = repo.node_detail("t", "paused").await.unwrap().unwrap();
+    assert!(paused.verified_body.is_none() && paused.verified_helpers.is_none());
+    let base = GuidanceBaseline {
+        version: paused.version,
+        planner_guidance: paused.planner_guidance,
+    };
+    let actor = PlannerActor {
+        role: "planner".into(),
+        member_id: Some("owner".into()),
+    };
+    repo.set_node_guidance(&actor, "paused", "first", Some(&base))
+        .await
+        .unwrap();
+    assert!(matches!(
+        repo.set_node_guidance(&actor, "paused", "stale", Some(&base))
+            .await,
+        Err(DomainError::Conflict(_))
+    ));
+    let latest = repo.node_detail("t", "paused").await.unwrap().unwrap();
+    assert_eq!(latest.planner_guidance, "first");
+    let old_version = GuidanceBaseline {
+        version: latest.version - 1,
+        planner_guidance: latest.planner_guidance,
+    };
+    assert!(matches!(
+        repo.set_node_guidance(&actor, "paused", "", Some(&old_version))
+            .await,
+        Err(DomainError::Conflict(_))
+    ));
+}
+
 async fn exercise(config: PgPoolConfig) {
     let pool = PgPoolHandle::connect(&config).await.unwrap();
     pool.health_check().await.unwrap();
@@ -89,10 +134,15 @@ async fn exercise(config: PgPoolConfig) {
     seed(&pool).await;
     let repo = PgRepositories::new(pool.clone());
     common::check(&repo).await;
+    node_detail_and_guidance(&pool, &repo).await;
     let tasks = repo.dispatch_tasks("lean").await.unwrap();
     assert_eq!(tasks.len(), 1);
     assert_eq!(tasks[0].task_id, "t");
-    let nodes = repo.dispatch_nodes("t", 100.).await.unwrap();
+    let batch = repo
+        .dispatch_read_batch(&["t".into()], 100., true, true)
+        .await
+        .unwrap();
+    let nodes = &batch.nodes["t"];
     assert_eq!(nodes.len(), 5);
     assert_eq!(
         nodes
@@ -106,8 +156,8 @@ async fn exercise(config: PgPoolConfig) {
         nodes.iter().find(|n| n.node_id == "live").unwrap().status,
         "LEASED"
     );
-    assert!(repo.negative_cache_families("t").await.unwrap().is_empty());
-    assert!(repo.skeleton_holes("t").await.unwrap().is_empty());
+    assert!(batch.cache_families.is_empty());
+    assert!(batch.holes.is_empty());
     check_note_pages(&pool, &repo).await;
     live_snapshot::consistent_across_write(&pool).await;
 
