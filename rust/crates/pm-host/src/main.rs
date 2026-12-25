@@ -93,8 +93,8 @@ async fn replay_events(args: Vec<String>) -> Result<(), Box<dyn Error>> {
         "source-ms" => ReplayRange::SourceMs(start, end),
         _ => return Err(USAGE.into()),
     };
-    let config = migrate_cli::MigrationConfig::pool_config(|key| std::env::var(key).ok())
-        .map_err(|_| "invalid PostgreSQL replay configuration")?;
+    let config = migrate_cli::MigrationConfig::pool_config(config::env_value)
+        .map_err(|error| format!("invalid PostgreSQL replay configuration: {error}"))?;
     let pool = pm_data::PgPoolHandle::connect(&config)
         .await
         .map_err(|_| "replay database unavailable")?;

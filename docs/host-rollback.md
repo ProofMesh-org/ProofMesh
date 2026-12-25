@@ -13,7 +13,7 @@
 
 ### 预发接收器
 
-由运维人员单独更新固定的 [SSH 接收器](../deploy/proofmesh-host-deploy.sh)。普通上传只运行 `--check-migrations`，不执行 DDL。旧版二进制若不支持此命令会被拒绝。首次部署在确认空库及目标 schema 后，先以服务用户在已经加载 Host 环境的会话运行候选 `pm-host --migrate`，再核对清单。
+由运维人员单独更新固定的 [SSH 接收器](../deploy/proofmesh-host-deploy.sh)。普通上传（未创建迁移窗口）只运行 `--check-migrations`，不执行 DDL；普通上传的 `--check-migrations` 才是停服前的预检，失败时不会进入 `systemctl stop`、备份或切换。旧版二进制若不支持此命令会被拒绝。自 `#1194` 起，`--check-migrations` 与 `--migrate` 在连接数据库前都会拒绝残留的 `PROOFMESH_RUST_ROUTES` / `PROOFMESH_RUST_TAKEOVER`（含空串或与新键同设）、非法 `PROOFMESH_CAPABILITIES` 和 `PROOFMESH_DB_SCHEMA`（含空串）。但在迁移窗口模式下，`host_command --migrate` 的配置拒绝发生在 `systemctl stop`、备份与 `.host-migration-pending` 生成**之后**，而非停服前：一旦触发，脚本不会执行 DDL，也不会自动重启服务，而是保持 `pm-host.service` 停服并保留 `.host-migration-pending`，要求按既有 pending 流程人工恢复（见本节下方 `.host-migration-pending` 说明与“生产与恢复”）。因此运维必须在创建窗口和上传候选包之前清理 `server.env`、`pm-host.env` 等实际环境来源中的旧键，仅保留并验证现行 `PROOFMESH_CAPABILITIES`（旧空 `PROOFMESH_RUST_TAKEOVER` 改写为 `PROOFMESH_CAPABILITIES=none`）与 `PROOFMESH_RUST_PG_SCHEMA` 配置有效；可先在不创建窗口的普通上传或等价加载 Host 环境的会话中用候选 `--check-migrations` 预先验证。首次部署在确认空库及目标 schema 后，先以服务用户在已经加载 Host 环境的会话运行候选 `pm-host --migrate`，再核对清单。
 
 需要改库时，运维人员在预发主机上以 root 创建 `/opt/proofmesh/.host-migration-window`，权限 `0600`，内容为本次上传使用的完整提交 SHA（单行）。授权文件由接收器所有，禁止符号链接和组或其他用户写入。它只匹配一次指定发布，SSH 上传不能开启此模式。
 

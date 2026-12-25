@@ -72,7 +72,7 @@ async fn with_schema<F: std::future::Future<Output = ()> + 'static>(
     let config = HostConfig::from_lookup(lookup(&[
         ("PROOFMESH_DATABASE_URL", &dsn),
         ("PROOFMESH_RUST_PG_SCHEMA", &schema),
-        ("PROOFMESH_RUST_ROUTES", "live"),
+        ("PROOFMESH_CAPABILITIES", "live"),
         ("PROOFMESH_RUST_PUBLIC_DASHBOARD", "1"),
         ("PROOFMESH_RUST_PUBLIC_LIVE_CACHE_SECS", "60"),
         (

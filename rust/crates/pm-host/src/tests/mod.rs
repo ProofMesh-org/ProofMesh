@@ -314,9 +314,12 @@ fn configuration_defaults_apply_when_nothing_is_set() {
 #[test]
 fn invalid_configuration_is_rejected_instead_of_silently_degrading() {
     let rejected = [
-        ("PROOFMESH_RUST_ROUTES", "runtime,nope"),
-        ("PROOFMESH_RUST_ROUTES", ""),
-        ("PROOFMESH_RUST_ROUTES", ","),
+        ("PROOFMESH_CAPABILITIES", "runtime,nope"),
+        ("PROOFMESH_CAPABILITIES", ""),
+        ("PROOFMESH_CAPABILITIES", ","),
+        ("PROOFMESH_RUST_ROUTES", "runtime,health"),
+        ("PROOFMESH_RUST_TAKEOVER", ""),
+        ("PROOFMESH_DB_SCHEMA", "legacy_schema"),
         ("PROOFMESH_RUST_L1_SANDBOX", "nope"),
         ("PROOFMESH_RUST_TIMEOUT_SECS", "0"),
         ("PROOFMESH_RUST_TIMEOUT_SECS", "abc"),

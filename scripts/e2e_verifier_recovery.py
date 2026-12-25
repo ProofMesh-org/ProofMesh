@@ -148,7 +148,7 @@ def host_environment(dsn, token):
     return {
         "PROOFMESH_DATABASE_URL": dsn,
         "PROOFMESH_RUST_BACKEND": "mock",
-        "PROOFMESH_CAPABILITIES": "health,runtime,verifiers,live",
+        "PROOFMESH_CAPABILITIES": "health,runtime,live",
         "PROOFMESH_RUST_PUBLIC_DASHBOARD": "true",
         "PROOFMESH_RUST_BACKGROUND_TASKS": "0",
         "PROOFMESH_RUST_MEMBER_TOKENS": f"Fixture:{token}:trusted_verifier",

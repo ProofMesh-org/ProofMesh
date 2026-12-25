@@ -141,7 +141,7 @@ exit=1
 
 先决条件（见 [PROJECT_WORKBENCHES.md](PROJECT_WORKBENCHES.md) 与 [HOST_CONFIG_REFERENCE.md](HOST_CONFIG_REFERENCE.md)）：运行 `pm-host --migrate` 应用全部迁移（详情见 [PROJECT_WORKBENCHES.md](PROJECT_WORKBENCHES.md)；Host 启动前会检查完整迁移清单）；启动 Host 时用 `PROOFMESH_CAPABILITIES` 启用 `projects`，标准控制面写法是 `PROOFMESH_CAPABILITIES=core,projects`（`projects` 属于可选业务模块，必须显式 opt-in；未设置能力变量时默认只开 6 组 `core-read`，项目路径返回 404 `project_route_not_found`）；写操作要求项目内具名成员；准备一个项目内规划者令牌（`$PLANNER_TOKEN`，复核/规划用）和一个作者令牌（`$TOKEN`，认领/交付用，不能与复核者是同一成员）。`planner` 创建项目和工作还需要 `planner_can_create_tasks` 生效（管理员或运行时设置为真）。`public` 项目的只读 GET/HEAD 可匿名、未绑定 `pm_web_*` 会话或非项目成员具名用户访问，但下面的写调用仍带 Bearer 令牌。
 
-旧变量 `PROOFMESH_RUST_ROUTES` 仍兼容但已弃用：只设旧变量时 Host 在启动日志输出 `WARN` 迁移提示；同时设置 `PROOFMESH_CAPABILITIES` 时旧变量被忽略并告警。优先级与各预设包（`core-read`、`core`、`none` 等）见 [HOST_CONFIG_REFERENCE.md](HOST_CONFIG_REFERENCE.md)。
+旧变量 `PROOFMESH_RUST_ROUTES` / `PROOFMESH_RUST_TAKEOVER` 已退役：只要设置（包括空串或与 `PROOFMESH_CAPABILITIES` 同时设置）Host 即拒绝启动并给出升级错误（`--check-migrations` / `--migrate` 同样拒绝），不再兼容解析或告警忽略。迁移对照与各预设包（`core-read`、`core`、`none` 等）见 [HOST_CONFIG_REFERENCE.md](HOST_CONFIG_REFERENCE.md)。
 
 ```bash
 BASE=http://127.0.0.1:8787/api/v4/projects

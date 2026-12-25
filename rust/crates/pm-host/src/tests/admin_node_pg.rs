@@ -91,7 +91,7 @@ async fn run(dsn: String, schema: String) {
     let config = HostConfig::from_lookup(lookup(&[
         ("PROOFMESH_DATABASE_URL", &dsn),
         ("PROOFMESH_RUST_PG_SCHEMA", &schema),
-        ("PROOFMESH_RUST_ROUTES", "live,admin-control,planner"),
+        ("PROOFMESH_CAPABILITIES", "live,admin-control,planner"),
         (
             "PROOFMESH_TOKEN",
             "pm_host_attribution_test_0123456789abcdef0123456789",
