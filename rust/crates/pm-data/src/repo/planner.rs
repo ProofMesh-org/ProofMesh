@@ -416,6 +416,7 @@ impl PlannerWriteRepository for PgRepositories {
         &self,
         params: &SetNodeDispatchDbParams,
     ) -> Result<SetNodeDispatchResult, DomainError> {
+        let started = std::time::Instant::now();
         let mut tx = self
             .pool
             .begin_read_write()
@@ -449,6 +450,9 @@ impl PlannerWriteRepository for PgRepositories {
 
         authorize_locked_targets(&mut tx, &params.actor, &rows).await?;
 
+        // Advance the caller's clock by the time spent waiting for the
+        // connection and locks. A renewal under the same epoch remains valid.
+        let checked_at = params.now + started.elapsed().as_secs_f64();
         let mut released = Vec::new();
         let paused_flag = if params.paused { 1_i32 } else { 0_i32 };
         let pause_reason = if params.paused {
@@ -467,7 +471,7 @@ impl PlannerWriteRepository for PgRepositories {
             let nid: String = r.try_get("node_id").map_err(map_sqlx)?;
             if params.paused && params.force_release {
                 if let Some(epoch) =
-                    locked_release_epoch(r, params.expected_lease_epoch, params.now)?
+                    locked_release_epoch(r, params.expected_lease_epoch, checked_at)?
                 {
                     force_release_node_session_tx(&mut tx, &nid, epoch, params.now).await?;
                     released.push(nid.clone());
@@ -518,6 +522,7 @@ impl PlannerWriteRepository for PgRepositories {
         expected_lease_epoch: Option<i32>,
         now: f64,
     ) -> Result<ForceReleaseNodeResult, DomainError> {
+        let started = std::time::Instant::now();
         let mut tx = self
             .pool
             .begin_read_write()
@@ -537,7 +542,8 @@ impl PlannerWriteRepository for PgRepositories {
         };
         authorize_locked_targets(&mut tx, actor, std::slice::from_ref(&row)).await?;
 
-        let lease_epoch = locked_release_epoch(&row, expected_lease_epoch, now)?
+        let checked_at = now + started.elapsed().as_secs_f64();
+        let lease_epoch = locked_release_epoch(&row, expected_lease_epoch, checked_at)?
             .ok_or_else(|| DomainError::BadRequest("node is not leased".into()))?;
         force_release_node_session_tx(&mut tx, node_id, lease_epoch, now).await?;
         tx.commit().await.map_err(map_sqlx)?;

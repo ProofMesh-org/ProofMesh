@@ -43,6 +43,47 @@ async fn release_checks_the_confirmed_epoch_after_the_claim_lock() {
         stale
     );
 
+    // The epoch can stay unchanged while the last few milliseconds of a
+    // lease elapse behind a row lock. Neither write may end that session.
+    for pause in [false, true] {
+        let mut blocker = db.begin().await.unwrap();
+        let pid: i32 =
+            sqlx::query_scalar("SELECT pg_backend_pid() FROM nodes WHERE node_id='n' FOR UPDATE")
+                .fetch_one(&mut *blocker)
+                .await
+                .unwrap();
+        let blocked = repo.clone();
+        let epoch = Some(shown.lease_epoch);
+        let release = tokio::spawn(async move {
+            let now = expired - 0.02;
+            if pause {
+                blocked
+                    .set_node_dispatch(&SetNodeDispatchDbParams {
+                        actor: owner_actor(),
+                        node_ids: vec!["n".into()],
+                        paused: true,
+                        reason: "review".into(),
+                        category: "MANUAL".into(),
+                        force_release: true,
+                        expected_lease_epoch: epoch,
+                        actor_label: "owner".into(),
+                        now,
+                    })
+                    .await
+                    .unwrap_err()
+            } else {
+                blocked
+                    .force_release_node(&owner_actor(), "n", "", epoch, now)
+                    .await
+                    .unwrap_err()
+            }
+        });
+        wait_until_blocked_by(db, pid).await;
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        blocker.commit().await.unwrap();
+        assert_eq!(release.await.unwrap(), stale);
+    }
+
     // Block the claimant on tasks FOR SHARE while it holds nodes FOR UPDATE.
     // Then queue the old confirmation behind that claimant, before its commit.
     let mut blocker = db.begin().await.unwrap();
