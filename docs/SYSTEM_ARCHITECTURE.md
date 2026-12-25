@@ -24,7 +24,7 @@ ProofMesh Host = rust/crates/pm-host（唯一控制面与装配点）
 | 组件 / 仓 | 承担 | 明确不做 |
 | :--- | :--- | :--- |
 | `pm-host`（本仓控制面） | 纯 Rust 无头控制面：HTTP/MCP、GitHub OAuth 与 `pmt_` PAT、租约、合并拼装、`/api/v4/projects` 研究台协作、`external_verification_jobs` 派发与对账 | 页面渲染；内置验证队列或直连执行不可信学科脚本 |
-| `proofmesh/schema/sql/` + `pm-schema-bundle` | 唯一 PG16 DDL 与有序迁移源（`0001`–`0040`），编译期打包进 `pm-host`，通过 `pm-host --migrate` 执行 | 不由外部脚本或 Python 兼容入口绕过变更库结构 |
+| `proofmesh/schema/sql/` + `pm-schema-bundle` | 唯一 PG16 DDL 与[有序迁移清单](../proofmesh/schema/sql/manifest.json)，编译期打包进 `pm-host`，通过 `pm-host --migrate` 执行 | 不由外部脚本或 Python 兼容入口绕过变更库结构 |
 | `ProofMesh-Verifier`（独立仓） | 统一队列服务（`pm-verifier-server`）与静态 `pm-worker`，负责 Lean 4 编译（含草稿与正式验证）、公理检查、L2 预检与回执签名 | 不直连 PM 数据库，不自行写入证明树或复核状态 |
 | `proofmesh-web` | React 19 + TypeScript 构建为**纯静态产物**，由 Caddy/Nginx 托管 | 不做 BFF/SSR，不持有会话真相，不直连数据库 |
 | `proofmesh-client` | 成员 CLI、MCP stdio 代理、安装器、本地容器编排 | 不实现业务状态机，不自行发放租约，不绕过 `/mcp` 直连 DB |
