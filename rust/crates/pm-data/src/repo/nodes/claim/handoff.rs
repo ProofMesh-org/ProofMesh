@@ -1,13 +1,17 @@
 //! Lease checkpointing, failure reporting, and idempotent submission receipts
 //! (`pm-data::repo::nodes::claim::handoff`).
 
-use super::super::{check_receipt_replay, effective_total_tokens, insert_receipt, ReceiptKey};
+use super::super::{
+    capped_expiry, check_receipt_replay, current_schedule_policy, effective_total_tokens,
+    insert_receipt, ReceiptKey,
+};
 use super::sql::{
     CLOSE_SESSION_ON_CHECKPOINT_RELEASE, CLOSE_SESSION_ON_FAILURE, EVICT_NEGATIVE_CACHE_OVER_CAP,
     INSERT_NEGATIVE_CACHE, INSERT_SUBMISSION_RECEIPT, RELEASE_NODE_TO_OPEN,
     SAVE_CHECKPOINT_AND_RELEASE, SAVE_CHECKPOINT_KEEP_LEASE, UPDATE_SESSION_ON_CHECKPOINT,
     UPDATE_SESSION_ON_FAILURE,
 };
+use super::{compute_checkpoint_keep_lease_expiry, effective_checkpoint_lease_ttl};
 use crate::{DataError, PgRepositories};
 use pm_domain::*;
 use serde_json::json;
@@ -23,7 +27,8 @@ pub(crate) async fn save_checkpoint(
 
     // Lock the target node row first to serialize retries against original execution.
     let row = sqlx::query(
-        "SELECT status, version, lease_epoch, claimed_by, lease_expires_at
+        "SELECT task_id, status, version, lease_epoch, claimed_by, lease_expires_at,
+                initial_activity_deadline_at, session_deadline_at
          FROM nodes WHERE node_id = $1 FOR UPDATE",
     )
     .bind(&req.node_id)
@@ -33,11 +38,14 @@ pub(crate) async fn save_checkpoint(
         return Err(DataError::NotFound(format!("node {}", req.node_id)));
     };
 
+    let task_id: String = row.try_get("task_id")?;
     let status: String = row.try_get("status")?;
     let version: i32 = row.try_get("version")?;
     let current_epoch: i32 = row.try_get("lease_epoch")?;
     let claimed_by: Option<String> = row.try_get("claimed_by")?;
     let lease_expires_at: Option<f64> = row.try_get("lease_expires_at")?;
+    let initial_activity_deadline_at: Option<f64> = row.try_get("initial_activity_deadline_at")?;
+    let session_deadline_at: Option<f64> = row.try_get("session_deadline_at")?;
 
     // Check disconnect-replay receipt BEFORE lease status check so a released retry replays cleanly.
     if let (Some(sub_id), Some(digest)) = (&req.submission_id, &req.request_digest) {
@@ -69,7 +77,14 @@ pub(crate) async fn save_checkpoint(
         ));
     }
 
+    if !req.release && session_deadline_at.is_some_and(|deadline| deadline <= req.now) {
+        return Err(DataError::Conflict(
+            "lease session deadline has passed".into(),
+        ));
+    }
+
     let draft = (!req.checkpoint_code.trim().is_empty()).then_some(req.checkpoint_code.as_str());
+    let has_draft = draft.is_some();
     if req.release {
         sqlx::query(SAVE_CHECKPOINT_AND_RELEASE)
             .bind(draft)
@@ -79,8 +94,24 @@ pub(crate) async fn save_checkpoint(
             .execute(&mut *tx)
             .await?;
     } else {
+        let policy = current_schedule_policy(&mut tx, req.now).await?;
+        let ttl = effective_checkpoint_lease_ttl(req.lease_ttl_seconds);
+        let capped_proposed = capped_expiry(&policy, &task_id, req.now + ttl);
+        let initial_deadline_after = if has_draft {
+            None
+        } else {
+            initial_activity_deadline_at
+        };
+        let next_expiry = compute_checkpoint_keep_lease_expiry(
+            req.now,
+            lease_expires_at,
+            initial_deadline_after,
+            capped_proposed,
+            session_deadline_at,
+        );
         sqlx::query(SAVE_CHECKPOINT_KEEP_LEASE)
             .bind(draft)
+            .bind(next_expiry)
             .bind(&req.node_id)
             .bind(current_epoch)
             .bind(version)
@@ -99,6 +130,7 @@ pub(crate) async fn save_checkpoint(
             .bind(total_tokens)
             .bind(&req.node_id)
             .bind(current_epoch)
+            .bind(has_draft)
             .execute(&mut *tx)
             .await?;
     } else {
@@ -109,6 +141,7 @@ pub(crate) async fn save_checkpoint(
             .bind(total_tokens)
             .bind(&req.node_id)
             .bind(current_epoch)
+            .bind(has_draft)
             .execute(&mut *tx)
             .await?;
     }
@@ -151,10 +184,9 @@ pub(crate) async fn save_checkpoint(
             .submission_id(req.submission_id.as_deref())
             .member_id(Some(req.member_key.as_str()))
             .transition(Some(status.as_str()), Some(outcome.status.as_str()))
-            .anomaly_if(draft.is_none(), "blank_checkpoint_marked_saved")
             .detail_kv("op", json!("save_checkpoint"))
             .detail_kv("release", json!(req.release))
-            .detail_kv("draft_present", json!(draft.is_some()));
+            .detail_kv("draft_present", json!(has_draft));
         tracing::info!(
             target: CHECKPOINT_TARGET,
             checkpoint_json = %ev.to_json_line()

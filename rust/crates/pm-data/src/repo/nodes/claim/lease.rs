@@ -37,7 +37,10 @@ pub(crate) async fn renew_lease(
     let old_expiry: Option<f64> = existing.try_get("lease_expires_at")?;
     let initial_deadline: Option<f64> = existing.try_get("initial_activity_deadline_at")?;
     let session_deadline: Option<f64> = existing.try_get("session_deadline_at")?;
-    let capped = capped_expiry(&policy, &task_id, req.now + req.lease_ttl_seconds);
+    let proposed = old_expiry.map_or(req.now + req.lease_ttl_seconds, |old| {
+        old.max(req.now + req.lease_ttl_seconds)
+    });
+    let capped = capped_expiry(&policy, &task_id, proposed);
     let next_expiry = compute_renew_expiry(
         req.now,
         req.lease_ttl_seconds,

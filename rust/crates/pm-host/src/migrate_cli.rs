@@ -126,7 +126,7 @@ impl MigrationConfig {
             let millis = raw.parse::<u64>().map_err(|error| {
                 format!("invalid PROOFMESH_RUST_PG_STATEMENT_TIMEOUT_MS {raw:?}: {error}")
             })?;
-            pool.statement_timeout = Some(Duration::from_millis(millis));
+            pool.statement_timeout = (millis > 0).then(|| Duration::from_millis(millis));
         }
         pool.validate().map_err(|error| error.to_string())?;
         Ok(pool)
@@ -357,6 +357,28 @@ mod tests {
                 "unexpectedly accepted {raw:?}"
             );
         }
+    }
+
+    #[test]
+    fn migration_statement_timeout_zero_inherits_server_default() {
+        let zero = MigrationConfig::from_lookup(|key| match key {
+            "PROOFMESH_DATABASE_URL" => Some("postgresql:///proofmesh".into()),
+            "PROOFMESH_RUST_PG_STATEMENT_TIMEOUT_MS" => Some("0".into()),
+            _ => None,
+        })
+        .expect("zero statement timeout should map to None");
+        assert_eq!(zero.pool.statement_timeout, None);
+
+        let positive = MigrationConfig::from_lookup(|key| match key {
+            "PROOFMESH_DATABASE_URL" => Some("postgresql:///proofmesh".into()),
+            "PROOFMESH_RUST_PG_STATEMENT_TIMEOUT_MS" => Some("5000".into()),
+            _ => None,
+        })
+        .expect("positive statement timeout should parse");
+        assert_eq!(
+            positive.pool.statement_timeout,
+            Some(Duration::from_millis(5000))
+        );
     }
 
     #[tokio::test]

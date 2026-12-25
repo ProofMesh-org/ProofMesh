@@ -75,13 +75,18 @@ impl PgPoolConfig {
         if self.max_connections == 0 || self.min_connections > self.max_connections {
             return Err(DataError::Query("invalid pool size".into()));
         }
-        if self
-            .statement_timeout
-            .is_some_and(|d| d.as_nanos().div_ceil(1_000_000) > i32::MAX as u128)
-        {
-            return Err(DataError::Query(
-                "statement timeout exceeds PostgreSQL millisecond range".into(),
-            ));
+        if let Some(timeout) = self.statement_timeout {
+            if timeout.is_zero() {
+                return Err(DataError::Query(
+                    "statement timeout must be greater than zero; use None to inherit PostgreSQL default"
+                        .into(),
+                ));
+            }
+            if timeout.as_nanos().div_ceil(1_000_000) > i32::MAX as u128 {
+                return Err(DataError::Query(
+                    "statement timeout exceeds PostgreSQL millisecond range".into(),
+                ));
+            }
         }
         Ok(())
     }

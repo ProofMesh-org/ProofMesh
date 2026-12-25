@@ -72,4 +72,86 @@ fn renew_respects_initial_activity_window_without_shrinking_existing_lease() {
     let budgeted =
         compute_renew_expiry(t1, 7200.0, None, None, true, t1 + 7200.0, Some(t0 + 600.0));
     assert_eq!(budgeted, t0 + 600.0);
+
+    // Non-shrinking when an existing lease is already beyond now + ttl, still capped at session_deadline.
+    let non_shrinking_planner = compute_renew_expiry(
+        t1,
+        1800.0,
+        Some(t0 + 5000.0),
+        None,
+        true,
+        t0 + 5000.0,
+        Some(t0 + 6000.0),
+    );
+    assert_eq!(non_shrinking_planner, t0 + 5000.0);
+
+    let clamped_existing = compute_renew_expiry(
+        t1,
+        1800.0,
+        Some(t0 + 5000.0),
+        None,
+        true,
+        t0 + 5000.0,
+        Some(t0 + 2100.0),
+    );
+    assert_eq!(clamped_existing, t0 + 2100.0);
+}
+
+#[test]
+fn checkpoint_keep_lease_extends_without_shrinking_and_respects_deadlines() {
+    let t0 = 1_700_000_000.0;
+    let t1 = t0 + 120.0;
+
+    assert_eq!(
+        effective_checkpoint_lease_ttl(None),
+        DEFAULT_CHECKPOINT_LEASE_TTL_SECONDS
+    );
+    assert_eq!(
+        effective_checkpoint_lease_ttl(Some(0.0)),
+        DEFAULT_CHECKPOINT_LEASE_TTL_SECONDS
+    );
+    assert_eq!(
+        effective_checkpoint_lease_ttl(Some(-10.0)),
+        DEFAULT_CHECKPOINT_LEASE_TTL_SECONDS
+    );
+    assert_eq!(
+        effective_checkpoint_lease_ttl(Some(f64::NAN)),
+        DEFAULT_CHECKPOINT_LEASE_TTL_SECONDS
+    );
+    assert_eq!(effective_checkpoint_lease_ttl(Some(900.0)), 900.0);
+
+    // Substantive checkpoint clears initial_activity_deadline_at and extends lease_expires_at.
+    let extended =
+        compute_checkpoint_keep_lease_expiry(t1, Some(t0 + 600.0), None, t1 + 1800.0, None);
+    assert_eq!(extended, t1 + 1800.0);
+
+    // Capped at session_deadline_at when set.
+    let capped = compute_checkpoint_keep_lease_expiry(
+        t1,
+        Some(t0 + 600.0),
+        None,
+        t1 + 1800.0,
+        Some(t0 + 1500.0),
+    );
+    assert_eq!(capped, t0 + 1500.0);
+
+    // Never shrinks an already longer lease below session_deadline_at.
+    let preserved = compute_checkpoint_keep_lease_expiry(
+        t1,
+        Some(t0 + 5000.0),
+        None,
+        t1 + 1800.0,
+        Some(t0 + 6000.0),
+    );
+    assert_eq!(preserved, t0 + 5000.0);
+
+    // Blank checkpoint retains initial_activity_deadline_at and does not bypass it.
+    let blank_bounded = compute_checkpoint_keep_lease_expiry(
+        t1,
+        Some(t0 + 600.0),
+        Some(t0 + 600.0),
+        t1 + 1800.0,
+        None,
+    );
+    assert_eq!(blank_bounded, t0 + 600.0);
 }
