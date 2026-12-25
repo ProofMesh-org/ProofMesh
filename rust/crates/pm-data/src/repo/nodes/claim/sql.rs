@@ -313,17 +313,25 @@ WHERE node_id = $1
     LIMIT 32
   )";
 
-pub(super) const RELEASE_NODE_TO_OPEN: &str = "
+pub(super) const RELEASE_NODE_ON_FAILURE: &str = "
 UPDATE nodes
-SET status = 'OPEN',
+SET status = $1,
     claimed_by = NULL,
     lease_expires_at = NULL,
     initial_activity_deadline_at = NULL,
     session_deadline_at = NULL,
     max_verify_attempts = NULL,
     token_budget = NULL,
-    verify_attempts_used = 0
-WHERE node_id = $1 AND lease_epoch = $2 AND version = $3";
+    verify_attempts_used = 0,
+    first_false_family = $2,
+    first_false_version = $3
+WHERE node_id = $4 AND lease_epoch = $5 AND version = $6";
+
+pub(super) const UPDATE_NODE_FALSE_CLAIM_KEEP_LEASE: &str = "
+UPDATE nodes
+SET first_false_family = $1,
+    first_false_version = $2
+WHERE node_id = $3 AND lease_epoch = $4 AND version = $5";
 
 pub(super) const UPDATE_SESSION_ON_FAILURE: &str = "
 UPDATE contribution_sessions
@@ -335,11 +343,11 @@ WHERE node_id = $5 AND lease_epoch = $6 AND outcome = 'ACTIVE'";
 
 pub(super) const CLOSE_SESSION_ON_FAILURE: &str = "
 UPDATE contribution_sessions
-SET outcome = 'FAILED',
-    last_activity_at = GREATEST(last_activity_at, $1),
-    ended_at = $1,
-    active_seconds = GREATEST(0.0, GREATEST(last_activity_at, $1) - started_at),
-    reported_input_tokens = reported_input_tokens + $2::bigint,
-    reported_output_tokens = reported_output_tokens + $3::bigint,
-    reported_total_tokens = reported_total_tokens + $4::bigint
-WHERE node_id = $5 AND lease_epoch = $6 AND outcome = 'ACTIVE'";
+SET outcome = $1,
+    last_activity_at = GREATEST(last_activity_at, $2),
+    ended_at = $2,
+    active_seconds = GREATEST(0.0, GREATEST(last_activity_at, $2) - started_at),
+    reported_input_tokens = reported_input_tokens + $3::bigint,
+    reported_output_tokens = reported_output_tokens + $4::bigint,
+    reported_total_tokens = reported_total_tokens + $5::bigint
+WHERE node_id = $6 AND lease_epoch = $7 AND outcome = 'ACTIVE'";
