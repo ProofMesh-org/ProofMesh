@@ -186,6 +186,19 @@ pub trait ExternalVerifierApi: Send + Sync {
             .is_some_and(|(cap, _)| super::is_lean_l1_capability(cap))
     }
 
+    /// Extra execution constraints outside the request envelope. Never include credentials.
+    fn lean_replay_scope(&self) -> Value {
+        Value::Null
+    }
+
+    /// Read before dispatch without deleting a concurrently staged same-host plan on 404.
+    async fn probe_trusted_status(
+        &self,
+        request: &VerifierRequestEnvelope,
+    ) -> Result<TrustedJobStatus, DomainError> {
+        self.poll_trusted_status(request).await
+    }
+
     async fn enqueue_trusted_lean(
         &self,
         payload: &VerifierLeanPayload,
@@ -570,6 +583,10 @@ impl HttpExternalVerifier {
             let parsed = Self::read_bounded_json(resp).await?;
             return Ok((status, parsed));
         }
+        // A missing job is the normal first lookup for a resumable approval.
+        if status == 404 && url.ends_with("/v1/status") {
+            return Ok((status, Value::Null));
+        }
         if let Ok(err_bytes) = Self::read_bounded_bytes(resp, 4096).await {
             let snippet = String::from_utf8_lossy(&err_bytes);
             tracing::warn!(status, body = %snippet.chars().take(256).collect::<String>(), "external verifier non-success response");
@@ -679,7 +696,40 @@ impl ExternalVerifierApi for HttpExternalVerifier {
         self.post_enqueue("enqueue", request, &body).await
     }
 
+    fn lean_replay_scope(&self) -> Value {
+        let Some(cfg) = &self.config.trusted else {
+            return Value::Null;
+        };
+        let plan = cfg.same_host_plans.as_ref().map(|p| {
+            json!([
+                p.revision,
+                p.toolchain,
+                p.manifest_sha256,
+                p.timeout_secs,
+                p.memory_mb
+            ])
+        });
+        json!([cfg.worker_id, cfg.required_modules, plan])
+    }
+
     async fn poll_trusted_status(
+        &self,
+        request: &VerifierRequestEnvelope,
+    ) -> Result<TrustedJobStatus, DomainError> {
+        let result = self.probe_trusted_status(request).await;
+        if matches!(result, Err(DomainError::NotFound(_))) {
+            if let Some(local_plans) = &self.trusted()?.same_host_plans {
+                remove_same_host_plan(same_host_plan_path(
+                    &local_plans.plans_dir,
+                    &request.request_id,
+                ))
+                .await;
+            }
+        }
+        result
+    }
+
+    async fn probe_trusted_status(
         &self,
         request: &VerifierRequestEnvelope,
     ) -> Result<TrustedJobStatus, DomainError> {
@@ -694,13 +744,6 @@ impl ExternalVerifierApi for HttpExternalVerifier {
         match status {
             200 => {}
             404 => {
-                if let Some(local_plans) = &cfg.same_host_plans {
-                    remove_same_host_plan(same_host_plan_path(
-                        &local_plans.plans_dir,
-                        &request.request_id,
-                    ))
-                    .await;
-                }
                 return Err(DomainError::NotFound(
                     "external verifier request not found".into(),
                 ));

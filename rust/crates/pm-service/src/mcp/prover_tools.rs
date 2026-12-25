@@ -390,6 +390,7 @@ pub(crate) async fn execute<R: NodeWriteRepository + McpProverRepository>(
             match verifier
                 .verify_replan_glue(crate::verifier::ReplanGlueVerifyInput {
                     operation: "propose_replan".into(),
+                    proposal_id: None,
                     target_node_id: target_node_id.clone(),
                     expected_version: None,
                     keep_children: keep_children.clone(),
@@ -434,7 +435,8 @@ pub(crate) async fn execute<R: NodeWriteRepository + McpProverRepository>(
                     ))
                     .into());
                 }
-                crate::verifier::ReplanGlueVerifyOutcome::Rejected(payload) => Some(payload),
+                crate::verifier::ReplanGlueVerifyOutcome::Pending(payload)
+                | crate::verifier::ReplanGlueVerifyOutcome::Rejected(payload) => Some(payload),
             }
         }
         "list_replan_proposals" => {

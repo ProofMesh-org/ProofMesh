@@ -676,6 +676,7 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
         let effective_imports = match verifier
             .verify_replan_glue(crate::verifier::ReplanGlueVerifyInput {
                 operation: "approve_replan_proposal".into(),
+                proposal_id: Some(proposal.proposal_id.clone()),
                 target_node_id: proposal.target_node_id.clone(),
                 expected_version: Some(proposal.target_version),
                 keep_children: proposal.keep_children.clone(),
@@ -707,7 +708,8 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
                     suffix
                 )));
             }
-            crate::verifier::ReplanGlueVerifyOutcome::Rejected(payload) => return Ok(payload),
+            crate::verifier::ReplanGlueVerifyOutcome::Pending(payload)
+            | crate::verifier::ReplanGlueVerifyOutcome::Rejected(payload) => return Ok(payload),
         };
 
         let reviewer = actor
@@ -802,6 +804,7 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
         let (effective_imports, target_version) = match verifier
             .verify_replan_glue(crate::verifier::ReplanGlueVerifyInput {
                 operation: "replan_node".into(),
+                proposal_id: None,
                 target_node_id: target_node_id.to_string(),
                 expected_version: None,
                 keep_children: keep_children.clone(),
@@ -825,7 +828,8 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
                     "node {target_node_id} is {target_status} v{current_version}"
                 )));
             }
-            crate::verifier::ReplanGlueVerifyOutcome::Rejected(payload) => return Ok(payload),
+            crate::verifier::ReplanGlueVerifyOutcome::Pending(payload)
+            | crate::verifier::ReplanGlueVerifyOutcome::Rejected(payload) => return Ok(payload),
         };
 
         self.repo

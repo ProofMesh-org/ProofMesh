@@ -1,6 +1,6 @@
 //! Task replan proposal HTTP routes:
 //! - `GET /api/tasks/{task_id}/proposals` (`200 OK`)
-//! - `POST /api/tasks/{task_id}/proposals/{proposal_id}/review` (`200 OK` / `422 Unprocessable Entity`)
+//! - `POST /api/tasks/{task_id}/proposals/{proposal_id}/review` (`200 OK` / `503 pending` / `422 Unprocessable Entity`)
 
 use axum::extract::{Path, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -168,7 +168,15 @@ pub async fn review(
             {
                 Ok(payload) => {
                     let mut response = json_response(&payload);
-                    if payload.get("ok").and_then(Value::as_bool) == Some(false) {
+                    // Existing web clients treat any 2xx as a committed approval.
+                    if payload["error_code"] == "REPLAN_VERIFICATION_PENDING" {
+                        *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+                        if let Some(seconds) = payload["retry_after_seconds"].as_u64() {
+                            response
+                                .headers_mut()
+                                .insert(header::RETRY_AFTER, seconds.into());
+                        }
+                    } else if payload.get("ok").and_then(Value::as_bool) == Some(false) {
                         *response.status_mut() = StatusCode::UNPROCESSABLE_ENTITY;
                     }
                     response

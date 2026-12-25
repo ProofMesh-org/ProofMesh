@@ -547,6 +547,8 @@ impl ExternalVerifierRepository for MemRepo {
     }
 }
 
+mod replan;
+
 struct FakeApi {
     draft: Option<TrustedJobStatus>,
     trusted_enabled: bool,
