@@ -109,12 +109,16 @@ impl ExternalVerifierRepository for MemRepo {
             });
         }
         if let Some(leaf) = state.leaf.as_mut().filter(|l| l.node_id == req.node_id) {
-            if let Some(max) = leaf.max_verify_attempts {
-                if leaf.verify_attempts_used >= max {
-                    return Err(DataError::Conflict("max_verify_attempts exhausted".into()));
+            if req.operation == "verify_draft" {
+                if let Some(max) = leaf.max_verify_attempts {
+                    if leaf.verify_attempts_used >= max {
+                        return Err(DataError::Conflict("max_verify_attempts exhausted".into()));
+                    }
                 }
             }
-            leaf.verify_attempts_used += 1;
+            if req.operation == "verify_draft" {
+                leaf.verify_attempts_used += 1;
+            }
         }
         let rec = ExternalVerificationJobRecord {
             job_id: req.job_id.clone(),
@@ -171,10 +175,12 @@ impl ExternalVerifierRepository for MemRepo {
         _lease_epoch: i32,
     ) -> Result<(), DataError> {
         let mut state = self.0.lock().unwrap();
-        if state.jobs.remove(job_id).is_some() {
+        if let Some(job) = state.jobs.remove(job_id) {
             state.aborted_jobs.push(job_id.to_owned());
             if let Some(leaf) = state.leaf.as_mut().filter(|l| l.node_id == node_id) {
-                leaf.verify_attempts_used = (leaf.verify_attempts_used - 1).max(0);
+                if job.operation == "verify_draft" {
+                    leaf.verify_attempts_used = (leaf.verify_attempts_used - 1).max(0);
+                }
             }
         }
         Ok(())

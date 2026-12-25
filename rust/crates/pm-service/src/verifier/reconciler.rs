@@ -575,6 +575,14 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
                 input.operation
             )));
         }
+        if ctx
+            .session_deadline_at
+            .is_some_and(|deadline| deadline <= input.now)
+        {
+            return Err(DomainError::Conflict(
+                "lease session deadline has passed".into(),
+            ));
+        }
         if let Some(expected_epoch) = input.lease_epoch {
             if expected_epoch != ctx.lease_epoch {
                 return Err(DomainError::Conflict(
@@ -582,14 +590,6 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
                 ));
             }
         }
-        if let Some(max_attempts) = ctx.max_verify_attempts {
-            if ctx.verify_attempts_used >= max_attempts {
-                return Err(DomainError::Conflict(
-                    "max_verify_attempts budget exhausted for this lease".into(),
-                ));
-            }
-        }
-
         // For implicit submissions, dedupe in-flight or terminal non-retryable
         // attempts, but allocate a fresh submission_id if the prior attempt ended
         // with a retryable infrastructure fault so retries are never poisoned.

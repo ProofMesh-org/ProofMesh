@@ -200,7 +200,8 @@ async fn claim_caps_initial_lease_and_renew_never_shrinks() {
     sqlx::query(
         "INSERT INTO nodes(task_id, node_id, status, statement, imports)
          VALUES ('t-lease', 'n-direct', 'OPEN', 'True', '[]'),
-                ('t-lease', 'n-auto', 'OPEN', 'True', '[]')",
+                ('t-lease', 'n-auto', 'OPEN', 'True', '[]'),
+                ('t-lease', 'n-presets', 'OPEN', 'True', '[]')",
     )
     .execute(pool.pool())
     .await
@@ -247,6 +248,8 @@ async fn claim_caps_initial_lease_and_renew_never_shrinks() {
                 planner_override: false,
                 allowed_tiers: Vec::new(),
                 max_active_leases_per_member: Some(4),
+                available_minutes: Some(35),
+                max_verify_attempts: Some(2),
             },
             &|_| false,
         )
@@ -254,6 +257,9 @@ async fn claim_caps_initial_lease_and_renew_never_shrinks() {
         .unwrap();
     assert_eq!(direct.lease_expires_at, t0 + 600.0);
     assert_eq!(direct.initial_activity_deadline_at, Some(t0 + 600.0));
+    assert_eq!(direct.session_deadline_at, Some(t0 + 2100.0));
+    assert_eq!(direct.max_verify_attempts, Some(2));
+    assert_eq!(direct.verify_attempts_used, 0);
 
     // 2. Renew before first substantive activity does NOT shrink the lease.
     let before_activity = repo
@@ -304,6 +310,18 @@ async fn claim_caps_initial_lease_and_renew_never_shrinks() {
         .unwrap();
     assert_eq!(after_activity.lease_expires_at, Some(t0 + 1925.0));
     assert_eq!(after_activity.initial_activity_deadline_at, None);
+    let mut renew = RenewLeaseRequest {
+        node_id: "n-direct".into(),
+        agent_id: "Ada:1".into(),
+        lease_epoch: Some(direct.lease_epoch),
+        lease_ttl_seconds: 1800.0,
+        now: t0 + 400.0,
+        planner_override: false,
+    };
+    let bounded = repo.renew_lease(&renew).await.unwrap();
+    assert_eq!(bounded.lease_expires_at, Some(t0 + 2100.0));
+    renew.now = t0 + 2100.0;
+    assert!(repo.renew_lease(&renew).await.is_err());
 
     // 4. Auto claim_next_node also caps initial lease_expires_at to initial_activity_deadline_at.
     let auto = repo
@@ -342,6 +360,8 @@ async fn claim_caps_initial_lease_and_renew_never_shrinks() {
             initial_activity_ttl_seconds: 600.0,
             now: t0,
             max_active_leases_per_member: Some(4),
+            available_minutes: None,
+            max_verify_attempts: None,
         })
         .await
         .unwrap()
@@ -401,6 +421,8 @@ async fn claim_caps_initial_lease_and_renew_never_shrinks() {
             initial_activity_ttl_seconds: 600.0,
             now: t0,
             max_active_leases_per_member: Some(4),
+            available_minutes: None,
+            max_verify_attempts: None,
         })
         .await
         .unwrap();
@@ -408,6 +430,42 @@ async fn claim_caps_initial_lease_and_renew_never_shrinks() {
         filtered.is_none(),
         "exclusion wins over preferred task and candidate list"
     );
+
+    sqlx::query(
+        "UPDATE nodes SET session_deadline_at=$1, max_verify_attempts=1, verify_attempts_used=1
+         WHERE node_id='n-presets'",
+    )
+    .bind(t0 + 900.0)
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    let preset = repo
+        .claim_node(
+            &ClaimNodeRequest {
+                node_id: "n-presets".into(),
+                agent_id: "Ada:3".into(),
+                member_key: "Ada".into(),
+                model_id: "test-model".into(),
+                model_family: "test".into(),
+                harness: "cli".into(),
+                harness_version: "1".into(),
+                lease_ttl_seconds: 1800.0,
+                initial_activity_ttl_seconds: 600.0,
+                now: t0,
+                force_takeover: false,
+                planner_override: false,
+                allowed_tiers: Vec::new(),
+                max_active_leases_per_member: Some(4),
+                available_minutes: Some(30),
+                max_verify_attempts: Some(9),
+            },
+            &|_| false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(preset.session_deadline_at, Some(t0 + 900.0));
+    assert_eq!(preset.max_verify_attempts, Some(1));
+    assert_eq!(preset.verify_attempts_used, 1);
 
     pool.close().await;
     test_schema::drop(&dsn, &schema).await;

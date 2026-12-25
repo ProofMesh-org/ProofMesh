@@ -701,6 +701,88 @@ async fn distinguishes_not_found_queued_running_succeeded_failed() {
 }
 
 #[tokio::test]
+async fn max_verify_attempts_only_limits_drafts_and_keeps_idempotent_retries() {
+    let Some((pool, cleanup)) = fixture().await else {
+        return;
+    };
+    insert_task(&pool, "t_budget").await;
+    insert_leased(&pool, "t_budget", "n_budget", "Ada:1", "Ada", 1).await;
+    sqlx::query("UPDATE nodes SET max_verify_attempts=1 WHERE node_id='n_budget'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    let repo = PgRepositories::new(pool.clone());
+    let make_request =
+        |job_num: u32, operation: &str, submission_id: &str| CreateExternalVerificationJobRequest {
+            job_id: job_id(job_num),
+            operation: operation.into(),
+            node_id: "n_budget".into(),
+            task_id: "t_budget".into(),
+            node_version: 1,
+            lease_epoch: 1,
+            agent_id: "Ada:1".into(),
+            member_id: "Ada".into(),
+            authenticated_member: Some("Ada".into()),
+            instance_session: None,
+            submission_id: submission_id.into(),
+            explicit_submission: true,
+            request_digest: format!("{job_num:064x}"),
+            payload_json: "{}".into(),
+            verifier_target: "trusted".into(),
+            verifier_request_id: format!("pending-{job_num:016x}"),
+            verifier_request_json: "{}".into(),
+            lease_ttl_seconds: 1500.0,
+            now: NOW,
+        };
+
+    let draft = make_request(901, "verify_draft", "draft-1");
+    assert!(repo.reserve_external_job(&draft).await.unwrap().inserted);
+    assert!(!repo.reserve_external_job(&draft).await.unwrap().inserted);
+    assert!(
+        repo.reserve_external_job(&make_request(902, "submit_proof", "final-1"))
+            .await
+            .unwrap()
+            .inserted
+    );
+    repo.abort_reserved_external_job(&job_id(902), "n_budget", 1)
+        .await
+        .unwrap();
+    let used: i32 =
+        sqlx::query_scalar("SELECT verify_attempts_used FROM nodes WHERE node_id='n_budget'")
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+    assert_eq!(used, 1);
+    assert!(matches!(
+        repo.reserve_external_job(&make_request(903, "verify_draft", "draft-2"))
+            .await,
+        Err(DataError::Conflict(_))
+    ));
+
+    repo.abort_reserved_external_job(&draft.job_id, "n_budget", 1)
+        .await
+        .unwrap();
+    let retry = make_request(904, "verify_draft", "draft-3");
+    let other = make_request(905, "verify_draft", "draft-4");
+    let (first, second) = tokio::join!(
+        repo.reserve_external_job(&retry),
+        repo.reserve_external_job(&other)
+    );
+    let (accepted, rejected) = if first.is_ok() {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    assert!(accepted.unwrap().inserted);
+    assert!(
+        matches!(rejected, Err(DataError::Conflict(message)) if message.contains("max_verify_attempts"))
+    );
+
+    pool.close().await;
+    cleanup.finish().await;
+}
+
+#[tokio::test]
 async fn cross_member_agent_and_operation_key_isolation() {
     let Some((pool, cleanup)) = fixture().await else {
         return;

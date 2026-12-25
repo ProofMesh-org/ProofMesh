@@ -360,14 +360,11 @@ impl ExternalVerifierRepository for PgRepositories {
                 req.operation
             )));
         }
-        if let Some(max_attempts) = max_verify_attempts {
-            if verify_attempts_used >= max_attempts {
-                return Err(DataError::Conflict(
-                    "max_verify_attempts budget exhausted for this lease".into(),
-                ));
-            }
+        if session_deadline_at.is_some_and(|deadline| deadline <= req.now) {
+            return Err(DataError::Conflict(
+                "lease session deadline has passed".into(),
+            ));
         }
-
         let insert_sql = format!(
             "INSERT INTO external_verification_jobs (
                 job_id, operation, node_id, task_id, node_version, lease_epoch,
@@ -409,22 +406,30 @@ impl ExternalVerifierRepository for PgRepositories {
             .await?;
 
         let outcome = if let Some(row) = inserted {
+            if req.operation == "verify_draft"
+                && max_verify_attempts.is_some_and(|max| verify_attempts_used >= max)
+            {
+                return Err(DataError::Conflict(
+                    "max_verify_attempts budget exhausted for this lease".into(),
+                ));
+            }
             let proposed_expiry = req.now + req.lease_ttl_seconds.max(60.0);
-            let bounded_expiry = match session_deadline_at {
-                Some(deadline) => proposed_expiry.min(deadline),
-                None => proposed_expiry,
-            };
-            let next_expiry = lease_expires_at.unwrap_or(req.now).max(bounded_expiry);
+            let next_expiry = lease_expires_at
+                .unwrap_or(req.now)
+                .max(proposed_expiry)
+                .min(session_deadline_at.unwrap_or(f64::INFINITY));
             sqlx::query(
                 "UPDATE nodes
                  SET initial_activity_deadline_at = NULL,
                      lease_expires_at = $1,
-                     verify_attempts_used = verify_attempts_used + 1
+                     verify_attempts_used = verify_attempts_used
+                         + CASE WHEN $4 = 'verify_draft' THEN 1 ELSE 0 END
                  WHERE node_id = $2 AND lease_epoch = $3",
             )
             .bind(next_expiry)
             .bind(&req.node_id)
             .bind(current_epoch)
+            .bind(&req.operation)
             .execute(&mut *tx)
             .await?;
 
@@ -497,14 +502,15 @@ impl ExternalVerifierRepository for PgRepositories {
         lease_epoch: i32,
     ) -> Result<(), DataError> {
         let mut tx = self.pool.begin_read_write().await?;
-        let deleted = sqlx::query(
+        let operation = sqlx::query_scalar::<_, String>(
             "DELETE FROM external_verification_jobs
-             WHERE job_id = $1 AND pending = TRUE",
+             WHERE job_id = $1 AND pending = TRUE
+             RETURNING operation",
         )
         .bind(job_id)
-        .execute(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await?;
-        if deleted.rows_affected() == 1 {
+        if operation.as_deref() == Some("verify_draft") {
             sqlx::query(
                 "UPDATE nodes
                  SET verify_attempts_used = GREATEST(0, verify_attempts_used - 1)

@@ -146,6 +146,8 @@ fn contract(name: &str, is_planner: bool) -> Contract {
                 "harness_version":{"type":"string","maxLength":64},
                 "force_takeover":{"type":"boolean","default":false},
                 "lease_ttl_seconds":lease_duration(),
+                "available_minutes":{"type":"integer","minimum":1,"maximum":10080,"description":"Hard session duration in minutes, including renewals."},
+                "max_verify_attempts":{"type":"integer","minimum":1,"maximum":10000,"description":"Maximum draft checks for this lease. Final submissions do not use this quota."},
             }),
         ),
         "manage_lease" => (

@@ -44,6 +44,7 @@ pub(super) fn compute_renew_expiry(
     initial_deadline: Option<f64>,
     planner_override: bool,
     capped_expiry_value: f64,
+    session_deadline: Option<f64>,
 ) -> f64 {
     let mut next_expiry = if planner_override {
         now + lease_ttl_seconds
@@ -58,6 +59,9 @@ pub(super) fn compute_renew_expiry(
             let cap = old_expiry.map_or(init_dl, |old| init_dl.max(old));
             next_expiry = next_expiry.min(cap);
         }
+    }
+    if let Some(deadline) = session_deadline {
+        next_expiry = next_expiry.min(deadline);
     }
     next_expiry
 }
@@ -227,6 +231,14 @@ pub(super) async fn claim_node(
             "concurrent modification on target node".into(),
         ));
     };
+    let claimed_row = apply_claim_budgets(
+        &mut tx,
+        claimed_row,
+        req.now,
+        req.available_minutes,
+        req.max_verify_attempts,
+    )
+    .await?;
     let lease = decode_claimed_lease(&claimed_row)?;
     crate::summary_changes::touch_node_summary_change(&mut tx, &lease.node_id, &lease.task_id)
         .await?;
@@ -337,6 +349,14 @@ pub(super) async fn claim_next_node(
         tx.commit().await?;
         return Ok(None);
     };
+    let row = apply_claim_budgets(
+        &mut tx,
+        row,
+        req.now,
+        req.available_minutes,
+        req.max_verify_attempts,
+    )
+    .await?;
     let lease = decode_claimed_lease(&row)?;
     // The preview treats expired leases as OPEN. End the previous contribution
     // epoch before inserting the newly claimed active session.
@@ -405,7 +425,7 @@ pub(super) async fn renew_lease(
     let policy = current_schedule_policy(&mut tx, req.now).await?;
 
     let existing = sqlx::query(
-        "SELECT task_id, lease_expires_at, initial_activity_deadline_at
+        "SELECT task_id, lease_expires_at, initial_activity_deadline_at, session_deadline_at
          FROM nodes WHERE node_id = $1 FOR UPDATE",
     )
     .bind(&req.node_id)
@@ -417,6 +437,7 @@ pub(super) async fn renew_lease(
     let task_id: String = existing.try_get("task_id")?;
     let old_expiry: Option<f64> = existing.try_get("lease_expires_at")?;
     let initial_deadline: Option<f64> = existing.try_get("initial_activity_deadline_at")?;
+    let session_deadline: Option<f64> = existing.try_get("session_deadline_at")?;
     let capped = capped_expiry(&policy, &task_id, req.now + req.lease_ttl_seconds);
     let next_expiry = compute_renew_expiry(
         req.now,
@@ -425,6 +446,7 @@ pub(super) async fn renew_lease(
         initial_deadline,
         req.planner_override,
         capped,
+        session_deadline,
     );
 
     let updated = sqlx::query(CAS_RENEW_LEASE)

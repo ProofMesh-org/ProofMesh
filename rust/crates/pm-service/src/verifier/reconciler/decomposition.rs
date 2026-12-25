@@ -326,13 +326,6 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 ));
             }
         }
-        if let Some(max_attempts) = ctx.leaf.max_verify_attempts {
-            if ctx.leaf.verify_attempts_used >= max_attempts {
-                return Err(DomainError::Conflict(
-                    "max_verify_attempts budget exhausted for this lease".into(),
-                ));
-            }
-        }
         if req.operation == "submit_skeleton" {
             let allowed_deps: BTreeSet<&str> =
                 ctx.leaf.deps.iter().map(|d| d.node_id.as_str()).collect();
