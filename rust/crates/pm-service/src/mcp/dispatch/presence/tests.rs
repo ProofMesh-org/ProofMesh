@@ -638,6 +638,21 @@ async fn rbac_unknown_resolve_and_non_object_params_never_touch_presence() {
     assert_eq!(u1["error"]["code"], -32602);
     let retired = ctx.tool(&prover, "verify_draft", json!({}), 14.5).await;
     assert_eq!(retired["error"]["code"], -32602);
+    let planner = Ctx::session("PlanA", "planner");
+    let retired_ce = ctx
+        .tool(
+            &planner,
+            "review_count_counterexample",
+            json!({
+                "node_id": "n_1",
+                "failure_id": 1,
+                "decision": "dismiss",
+                "review_note": "checked"
+            }),
+            14.7,
+        )
+        .await;
+    assert_eq!(retired_ce["error"]["code"], -32602);
     let u2 = ctx
         .rpc(
             &prover,

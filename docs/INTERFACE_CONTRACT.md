@@ -55,7 +55,7 @@ Rust Host 原生提供 `GET /api/health` 的身份、角色、版本与策略声
   - `GET /api/admin/nodes/{node_id}`、`POST /api/admin/nodes/{node_id}/contributor`（`#1169` / 迁移 `0032`：查询节点归属及最近 10 条更正审计，或对 `VERIFIED`/`DECOMPOSED` 节点做同源 CSRF + 可选 `expected_contributor` CAS 归属订正）
   - `POST /api/admin/github`、`POST /api/admin/notices`、`POST /api/admin/notices/revoke`、`POST /api/admin/maintenance`
 - `/api/tasks/*` 写与管理（`Planner` 组）：
-  - `POST /api/tasks`、`POST /api/tasks/{task_id}/policy`、`POST /api/tasks/{task_id}/nodes/{node_id}/guidance`、`POST /api/tasks/{task_id}/nodes/{node_id}/routing`、`POST /api/tasks/{task_id}/nodes/{node_id}/release`
+  - `POST /api/tasks`、`POST /api/tasks/{task_id}/policy`、`POST /api/tasks/{task_id}/nodes/{node_id}/guidance`、`POST /api/tasks/{task_id}/nodes/{node_id}/routing`、`POST /api/tasks/{task_id}/nodes/{node_id}/release`、`POST /api/tasks/{task_id}/nodes/{node_id}/review-count-counterexample`
   - 工作台从 `GET /api/tasks/{task_id}` 的同一节点记录读取 `claimed_by` 和 `lease_epoch`，仅活跃租约返回代次。打开确认框时保存该代次，调用 `release` 时传入正整数 `expected_lease_epoch`。租约已过期、结束或重新认领均返回 HTTP 409（`stale_lease`），应刷新后重新确认。同一代次续期仍可释放。
   - 带 `Origin` 的请求及使用 `reason="workbench_force_release"` 的旧页面缺失代次时返回 HTTP 409。为兼容旧运维脚本，其他无 `Origin` 的调用仍可省略该字段，省略时会操作当前租约。显式传入 `null`、非整数或非正数均会被拒绝。
   - `GET /api/tasks/{task_id}/proposals`、`POST /api/tasks/{task_id}/proposals/{proposal_id}/review`、`GET /api/tasks/{task_id}/credits`（任意已认证身份可读）
@@ -106,7 +106,7 @@ Rust `pm-host` 原生处理 GitHub 网页登录与账号路由。启用需 Postg
   - 任务概览的 `nodes[].has_failure_history` 是可选布尔值，供有任务读取权限的 Prover、Planner 和 Admin 判断该节点当前版本是否有失败记录。所有节点状态均按返回的 `version` 匹配，同一节点多条记录只计一次。概览不返回原始缓存。字段缺失表示未提供，客户端应禁用依赖完整信息的筛选。
 - `GET /api/tasks/{task_id}/proposals`、`POST /api/tasks/{task_id}/proposals/{proposal_id}/review`
 - `GET /api/tasks/{task_id}/credits`
-- `POST /api/tasks/{task_id}/nodes/{node_id}/(guidance|routing|release)`
+- `POST /api/tasks/{task_id}/nodes/{node_id}/(guidance|routing|release|review-count-counterexample)`
 
 `POST /api/tasks/{task_id}/policy` 收到任一非 null 探索字段（`exploration_enabled`、`exploration_active_limit`、`exploration_draft_limit`）时，直接拒绝整个请求并返回 HTTP `501 exploration_policy_unsupported`，同一请求中的优先级、派题等字段也不会写入。
 

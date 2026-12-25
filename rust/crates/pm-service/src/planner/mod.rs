@@ -886,10 +886,16 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
                 "failure_id must be a positive integer".into(),
             ));
         }
-        let trimmed = req.review_note.trim();
+        let cleaned = clean_planner_text(&req.review_note);
+        let trimmed = cleaned.trim();
         if trimmed.is_empty() || trimmed.len() > 2048 {
             return Err(DomainError::BadRequest(
                 "review_note must be non-empty and at most 2048 bytes".into(),
+            ));
+        }
+        if contains_proofmesh_secret(trimmed) {
+            return Err(DomainError::BadRequest(
+                "submitted text contains a ProofMesh credential".into(),
             ));
         }
         let normalized = ReviewCountCounterexampleRequest {

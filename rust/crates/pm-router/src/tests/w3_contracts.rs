@@ -18,7 +18,12 @@ impl PlannerControlService for CounterexampleTestPlanner {
         credentials: Credentials<'_>,
         now: f64,
     ) -> Result<AuthContext, DomainError> {
-        StubPlanner.authenticate(credentials, now).await
+        match credentials {
+            Credentials::Bearer(raw) if raw == session_cookie_for("named-planner") => {
+                Ok(context(Some("PlanA"), "planner"))
+            }
+            _ => StubPlanner.authenticate(credentials, now).await,
+        }
     }
     async fn task_credits(&self, task_id: &str) -> Result<Value, DomainError> {
         StubPlanner.task_credits(task_id).await
@@ -319,4 +324,51 @@ async fn review_count_counterexample_enforces_auth_validation_and_transitions() 
     assert_eq!(dismissed["failure_id"], 8);
     assert_eq!(dismissed["disposition"], "DISMISSED");
     assert_eq!(dismissed["status"], "OPEN");
+}
+
+#[tokio::test]
+async fn counterexample_review_requires_same_origin_for_planner_cookies() {
+    let origin = "https://mesh.example";
+    let path = "/api/tasks/T-1/nodes/n-1/review-count-counterexample";
+    let app = build_router(
+        state_with(&[RouteGroup::Planner])
+            .with_github_web(Some(Arc::new(auth_csrf_ratelimit::CsrfWebFlow(origin))))
+            .with_planner_service(Some(Arc::new(CounterexampleTestPlanner))),
+    );
+    let cookie = format!(
+        "{}={}",
+        crate::extract::SESSION_COOKIE,
+        session_cookie_for("named-planner")
+    );
+    for (source, expected) in [
+        (None, StatusCode::FORBIDDEN),
+        (Some("https://evil.example"), StatusCode::FORBIDDEN),
+        (Some(origin), StatusCode::OK),
+    ] {
+        let mut request = post_review(
+            path,
+            None,
+            json!({
+                "failure_id": 7, "decision": "confirm", "review_note": "verified"
+            }),
+        );
+        request
+            .headers_mut()
+            .insert(header::COOKIE, cookie.parse().unwrap());
+        if let Some(value) = source {
+            request
+                .headers_mut()
+                .insert(header::ORIGIN, value.parse().unwrap());
+        }
+        let (status, _, body) = call(app.clone(), request).await;
+        assert_eq!(status, expected);
+        if expected == StatusCode::OK {
+            assert_eq!(json(&body)["disposition"], "CONFIRMED");
+        } else {
+            assert_eq!(json(&body)["error"], "same-origin request required");
+        }
+    }
+    let (status, _, body) = call(app, request_with_token(path, "admin")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(json(&body)["error"], "route_not_taken_over");
 }

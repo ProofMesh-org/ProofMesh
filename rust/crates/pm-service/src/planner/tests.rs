@@ -101,9 +101,21 @@ impl PlannerWriteRepository for InMemoryPlannerRepo {
     async fn review_count_counterexample(
         &self,
         _: &PlannerActor,
-        _: &ReviewCountCounterexampleRequest,
+        req: &ReviewCountCounterexampleRequest,
     ) -> Result<ReviewCountCounterexampleResult, DomainError> {
-        unused_domain()
+        assert_eq!(req.review_note, "reproduced n=38");
+        Ok(ReviewCountCounterexampleResult {
+            node_id: req.node_id.clone(),
+            version: 1,
+            failure_id: req.failure_id,
+            disposition: if req.confirm {
+                "CONFIRMED"
+            } else {
+                "DISMISSED"
+            }
+            .into(),
+            status: if req.confirm { "NEEDS_REPLAN" } else { "OPEN" }.into(),
+        })
     }
 
     async fn create_root_task(
@@ -771,4 +783,56 @@ async fn mcp_dispatch_create_task_and_manage_task_respect_planner_permission() {
         assert_eq!(reply["result"]["isError"], false, "{tool}: {reply}");
     }
     assert_eq!(repo.created_count(), 3);
+}
+
+#[tokio::test]
+async fn review_count_counterexample_validates_actor_and_payload_and_delegates() {
+    let svc = PlannerWriteService::new(InMemoryPlannerRepo::default());
+    let prover = PlannerActor {
+        member_id: Some("Ada".into()),
+        role: "prover".into(),
+    };
+    let planner = PlannerActor {
+        member_id: Some("PlanA".into()),
+        role: "planner".into(),
+    };
+    let review = ReviewCountCounterexampleRequest {
+        node_id: "n_1".into(),
+        failure_id: 42,
+        confirm: true,
+        review_note: "  reproduced \u{200b}n=38  ".into(),
+        now: 10.0,
+    };
+    assert!(matches!(
+        svc.review_count_counterexample(&prover, &review).await,
+        Err(DomainError::Forbidden(_))
+    ));
+    for invalid in [
+        ReviewCountCounterexampleRequest {
+            failure_id: 0,
+            ..review.clone()
+        },
+        ReviewCountCounterexampleRequest {
+            review_note: " \u{200b} ".into(),
+            ..review.clone()
+        },
+        ReviewCountCounterexampleRequest {
+            review_note: format!("pmi_{}", "a".repeat(24)),
+            ..review.clone()
+        },
+    ] {
+        assert!(matches!(
+            svc.review_count_counterexample(&planner, &invalid).await,
+            Err(DomainError::BadRequest(_))
+        ));
+    }
+    let res = svc
+        .review_count_counterexample(&planner, &review)
+        .await
+        .unwrap();
+    assert_eq!(res.node_id, review.node_id);
+    assert_eq!(res.failure_id, review.failure_id);
+    assert_eq!(res.version, 1);
+    assert_eq!(res.disposition, "CONFIRMED");
+    assert_eq!(res.status, "NEEDS_REPLAN");
 }
