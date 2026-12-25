@@ -57,13 +57,27 @@ pub trait ClusterRepository: Send + Sync {
     /// `_dispatch_candidates` loop read from task_notes.
     async fn dispatch_tasks(&self, backend: &str) -> Result<Vec<DispatchTaskRow>, DataError>;
 
+    /// An explicit empty task selection matches nothing, unlike an absent filter.
+    async fn dispatch_tasks_for(
+        &self,
+        backend: &str,
+        task_ids: Option<&[String]>,
+    ) -> Result<Vec<DispatchTaskRow>, DataError> {
+        let mut tasks = self.dispatch_tasks(backend).await?;
+        if let Some(ids) = task_ids {
+            tasks.retain(|task| ids.contains(&task.task_id));
+        }
+        Ok(tasks)
+    }
+
     /// Queue inputs for the selected tasks, read in a single snapshot.
-    /// Failure history is preview-only. Only skeleton callers need receipts.
+    /// Previews need assembly details and failure history. Claims only need
+    /// shared child presence on candidate rows. Skeleton callers need receipts.
     async fn dispatch_read_batch(
         &self,
         task_ids: &[String],
         now: f64,
-        include_failures: bool,
+        include_preview: bool,
         include_holes: bool,
     ) -> Result<DispatchReadBatch, DataError>;
 
@@ -165,9 +179,20 @@ impl ClusterRepository for PgRepositories {
     }
 
     async fn dispatch_tasks(&self, backend: &str) -> Result<Vec<DispatchTaskRow>, DataError> {
+        self.dispatch_tasks_for(backend, None).await
+    }
+
+    async fn dispatch_tasks_for(
+        &self,
+        backend: &str,
+        task_ids: Option<&[String]>,
+    ) -> Result<Vec<DispatchTaskRow>, DataError> {
         let mut tx = self.pool.begin_read_only().await?;
-        let rows =
-            list::<DispatchTaskRow>(&mut tx, sqlx::query(DISPATCH_TASKS).bind(backend)).await?;
+        let rows = list::<DispatchTaskRow>(
+            &mut tx,
+            sqlx::query(DISPATCH_TASKS).bind(backend).bind(task_ids),
+        )
+        .await?;
         tx.commit().await?;
         Ok(rows)
     }
@@ -176,7 +201,7 @@ impl ClusterRepository for PgRepositories {
         &self,
         task_ids: &[String],
         now: f64,
-        include_failures: bool,
+        include_preview: bool,
         include_holes: bool,
     ) -> Result<DispatchReadBatch, DataError> {
         if task_ids.is_empty() {
@@ -184,7 +209,12 @@ impl ClusterRepository for PgRepositories {
         }
         let mut tx = self.pool.begin_read_only().await?;
         let mut batch = DispatchReadBatch::default();
-        for row in sqlx::query(DISPATCH_NODES)
+        let nodes = if include_preview {
+            DISPATCH_NODES
+        } else {
+            CLAIM_NODES
+        };
+        for row in sqlx::query(nodes)
             .bind(now)
             .bind(task_ids)
             .fetch_all(&mut *tx)
@@ -195,7 +225,7 @@ impl ClusterRepository for PgRepositories {
                 .nodes
                 .entry(task_id)
                 .or_default()
-                .push(DispatchNodeRow::decode(&row)?);
+                .push(rows::dispatch_node(&row, include_preview)?);
         }
         for row in sqlx::query(CACHE_FAMILIES)
             .bind(task_ids)
@@ -206,7 +236,7 @@ impl ClusterRepository for PgRepositories {
             let item = (row.try_get("node_id")?, row.try_get("model_family")?);
             batch.cache_families.entry(task_id).or_default().push(item);
         }
-        if include_failures {
+        if include_preview {
             for row in sqlx::query(super::tasks::FAILURE_HISTORY)
                 .bind(task_ids)
                 .bind(now)
@@ -507,6 +537,7 @@ const DISPATCH_TASKS: &str = "
 SELECT t.task_id, t.module_name, t.owner_planner, t.priority, t.tags
 FROM tasks t
 WHERE t.status = 'ACTIVE' AND t.dispatch_enabled = 1 AND t.backend = $1
+  AND ($2::text[] IS NULL OR t.task_id = ANY($2::text[]))
 ORDER BY t.task_id";
 
 // Queue-preview node rows: an expired, unreclaimed lease reads as OPEN
@@ -530,6 +561,31 @@ SELECT n.task_id, n.seq, n.node_id, n.parent_node_id,
 FROM nodes n
 WHERE n.task_id = ANY($2::text[]) AND n.status != 'PRUNED'
 ORDER BY n.task_id, n.seq";
+
+// All non-pruned rows contribute to load, parents, dependency imports or
+// unblock counts. Only an effective OPEN, unpaused node needs a leaf test.
+// Stop at the first live same-task edge without fetching child IDs or proofs.
+const CLAIM_NODES: &str = "
+SELECT ranked.*,
+    CASE WHEN ranked.status = 'OPEN' AND ranked.dispatch_paused = 0 THEN
+        coalesce((SELECT true FROM node_edges e
+                  JOIN nodes c ON c.task_id=e.task_id AND c.node_id=e.child_id
+                  WHERE e.task_id=ranked.task_id AND e.parent_id=ranked.node_id
+                    AND c.status!='PRUNED'
+                  LIMIT 1), false)
+        ELSE false END AS has_unlisted_shared_children
+FROM (
+    SELECT n.task_id, n.seq, n.node_id, n.parent_node_id,
+        CASE WHEN n.status = 'LEASED' AND n.lease_expires_at <= $1 THEN 'OPEN'
+             WHEN n.status = 'OPEN' AND n.session_deadline_at <= $1 THEN 'EXPIRED'
+             ELSE n.status END AS status,
+        n.imports, n.depends_on,
+        n.first_false_family, n.first_false_version, n.difficulty, n.min_tier, n.preferred_tier,
+        n.version, n.dispatch_paused, n.draft_checkpoint IS NOT NULL AS has_checkpoint
+    FROM nodes n
+    WHERE n.task_id = ANY($2::text[]) AND n.status != 'PRUNED'
+) ranked
+ORDER BY ranked.task_id, ranked.seq";
 
 // Retired `failed` map: counterexample families recorded against the node's
 // current version, without a counterexample receipt (count_counterexample IS
