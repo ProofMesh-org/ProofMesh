@@ -71,6 +71,38 @@ fn versions_after(bundle: &pm_domain::SchemaMigrationBundle, version: i32) -> Ve
         .collect()
 }
 
+async fn migration_snapshot(pool: &PgPoolHandle) -> (Vec<(String, String)>, Vec<String>) {
+    let objects: Vec<(String, String)> = sqlx::query_as(
+        "SELECT c.relname::text, c.oid::text FROM pg_catalog.pg_class c
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = current_schema() ORDER BY c.relname",
+    )
+    .fetch_all(pool.pool())
+    .await
+    .unwrap();
+    let ledger = if objects.iter().any(|(name, _)| name == "schema_migrations") {
+        sqlx::query_scalar("SELECT to_jsonb(m)::text FROM schema_migrations m ORDER BY version")
+            .fetch_all(pool.pool())
+            .await
+            .unwrap()
+    } else {
+        Vec::new()
+    };
+    (objects, ledger)
+}
+
+async fn assert_missing_baseline(pool: &PgPoolHandle, bundle: &pm_domain::SchemaMigrationBundle) {
+    let before = migration_snapshot(pool).await;
+    let error = apply_schema_migrations(pool, bundle, 6000.)
+        .await
+        .expect_err("non-empty schema without baseline must reject base replay");
+    assert!(
+        matches!(&error, MigrationError::Drift(message) if message.contains("baseline version 0")),
+        "{error}"
+    );
+    assert_eq!(migration_snapshot(pool).await, before);
+}
+
 async fn run_contract(
     dsn: &str,
     bundle: &pm_domain::SchemaMigrationBundle,
@@ -383,8 +415,29 @@ async fn run_contract(
     assert_eq!(second.highest_version, latest);
     let race_rows = recorded_versions(&first_pool).await;
     assert_eq!(race_rows, recorded, "concurrent and fresh ledgers differ");
-    first_pool.close().await;
     second_pool.close().await;
+
+    // Restore simulations on the disposable, fully migrated schema. Losing
+    // just version 0 used to recreate retired tables and report a no-op.
+    sqlx::query("DELETE FROM schema_migrations WHERE version = 0")
+        .execute(first_pool.pool())
+        .await
+        .unwrap();
+    assert_missing_baseline(&first_pool, bundle).await;
+
+    // A missing ledger or a newly created empty one cannot authorize base
+    // replay in a schema that still contains application tables.
+    sqlx::query("ALTER TABLE schema_migrations RENAME TO saved_migrations")
+        .execute(first_pool.pool())
+        .await
+        .unwrap();
+    assert_missing_baseline(&first_pool, bundle).await;
+    sqlx::raw_sql(&bundle.migration_table_sql)
+        .execute(first_pool.pool())
+        .await
+        .unwrap();
+    assert_missing_baseline(&first_pool, bundle).await;
+    first_pool.close().await;
     admin.close().await;
 }
 
@@ -422,9 +475,27 @@ async fn run_schema_bootstrap_contract(
     assert_eq!(current_schema, schema);
     let mut previous = bundle.clone();
     previous.migrations.retain(|m| m.version <= 9);
+
+    // A pre-checksum ledger alone is enough to detect lost history. With
+    // no rows it is safe to upgrade the ledger and bootstrap the schema.
+    sqlx::raw_sql(
+        "CREATE TABLE schema_migrations (
+             version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at DOUBLE PRECISION NOT NULL
+         );
+         INSERT INTO schema_migrations VALUES (1, 'fixture', 1.0);",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    assert_missing_baseline(&pool, &previous).await;
+    sqlx::query("DELETE FROM schema_migrations WHERE version = 1")
+        .execute(pool.pool())
+        .await
+        .unwrap();
     let report = apply_schema_migrations(&pool, &previous, 1234.5)
         .await
         .unwrap();
+    assert!(!report.baseline_recorded);
     assert_eq!(report.applied_versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
     sqlx::raw_sql(
         "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend) VALUES('fixture','Demo','True','[]','lean');

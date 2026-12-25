@@ -106,7 +106,7 @@ advisory lock, so concurrent migrators serialize.
 | Exit code | Meaning |
 |---|---|
 | `0` | Migrations applied or already up to date (no-op) |
-| `2` | Migration drift: an applied migration was edited or renamed |
+| `2` | Migration drift, including a missing baseline in a non-empty schema or an edited or renamed migration |
 | `3` | Database connection failure |
 | `1` | Any other SQL or configuration error |
 
