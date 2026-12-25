@@ -307,8 +307,6 @@ async fn exercise(config: PgPoolConfig) {
     assert!(matches!(DataError::from(e), DataError::Unavailable(_)));
     tx.rollback().await.unwrap();
 
-    check_overview_fragment_bytes(&pool, &repo).await;
-
     let mut tx = pool.begin_read_write().await.unwrap();
     let e = sqlx::query("INSERT INTO host_maintenance(singleton) VALUES ($1)")
         .bind(1)
@@ -335,6 +333,7 @@ async fn exercise(config: PgPoolConfig) {
         Err(DataError::Decode(_))
     ));
     check_failure_pages(&pool, &repo).await;
+    check_overview_fragment_bytes(&pool, &repo).await;
     pool.close().await;
 
     // Opening the connection shares the 100 ms acquire budget, which a loaded host can exceed.
