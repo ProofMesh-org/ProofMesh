@@ -133,17 +133,6 @@ impl DecodeRow for RecentCompletionRecord {
         })
     }
 }
-impl DecodeRow for ClusterTotalsRecord {
-    fn decode(row: &PgRow) -> Result<Self, DataError> {
-        Ok(Self {
-            tasks_merged: row.try_get("tasks_merged")?,
-            verification_runs: row.try_get("verification_runs")?,
-            verification_runs_passed: row.try_get("verification_runs_passed")?,
-            verification_ms_total: row.try_get("verification_ms_total")?,
-            active_seconds_total: row.try_get("active_seconds_total")?,
-        })
-    }
-}
 impl DecodeRow for TaskSummaryRecord {
     fn decode(row: &PgRow) -> Result<Self, DataError> {
         Ok(Self {
