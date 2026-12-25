@@ -1,3 +1,5 @@
+> **归档文档（历史留痕，不再维护）**：适用版本/基线 `#47 / 6b1f5606`；现役替代入口见 [做实验与自定义研究台](../EXPERIMENT_AND_CUSTOMIZATION.md)。
+
 # Local Lean benchmarks
 
 ```sh
