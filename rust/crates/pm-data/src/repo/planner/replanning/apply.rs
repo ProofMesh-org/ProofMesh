@@ -149,6 +149,15 @@ pub(crate) async fn apply_replan_decomposition(
         ));
     }
 
+    super::validation::check_verified_context(
+        &mut tx,
+        &locked,
+        &req.target_node_id,
+        &req.keep_children,
+        &req.shared_child_ids,
+        &req.expected_context_digest,
+    )
+    .await?;
     // 4. Validate keep_children and partition descendants into kept vs pruned.
     validate_keep_children(
         &locked.nodes,

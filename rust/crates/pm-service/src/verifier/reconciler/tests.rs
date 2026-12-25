@@ -16,6 +16,7 @@ struct MemState {
     committed_nodes: Vec<String>,
     committed_decomps: Vec<CommitDecompositionRequest>,
     touched_jobs: Vec<String>,
+    replan_resends: HashMap<String, f64>,
     aborted_jobs: Vec<String>,
     deliveries: Vec<DeliveryVerificationCandidate>,
     delivery_outcomes: HashMap<(String, String), (String, String)>,
@@ -243,6 +244,28 @@ impl ExternalVerifierRepository for MemRepo {
         }
         state.touched_jobs.push(job_id.to_owned());
         Ok(())
+    }
+
+    async fn claim_replan_resend(
+        &self,
+        job: &ExternalVerificationJobRecord,
+        now: f64,
+        cutoff: f64,
+    ) -> Result<bool, DataError> {
+        let mut state = self.0.lock().unwrap();
+        let current = &state.jobs[&job.job_id];
+        if !current.pending || !current.verifier_request_id.starts_with("pending-") {
+            return Ok(false);
+        }
+        let last = state
+            .replan_resends
+            .entry(job.job_id.clone())
+            .or_insert(job.created_at);
+        if *last >= cutoff {
+            return Ok(false);
+        }
+        *last = now;
+        Ok(true)
     }
 
     async fn complete_external_job(

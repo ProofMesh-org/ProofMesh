@@ -280,6 +280,9 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         if !job.pending {
             return Ok(job.to_public());
         }
+        if pm_domain::is_replan_verification_job(&job.operation) {
+            return self.reconcile_replan_job(job, now).await;
+        }
         // The sweeper, job reads and submission replays can all see a reservation
         // before enqueue returns. A status lookup here would race the enqueue.
         if job.verifier_request_id.starts_with("pending-")

@@ -673,9 +673,13 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
                 "trusted external verifier is not configured for approve_replan_proposal".into(),
             ));
         };
-        let effective_imports = match verifier
+        let (effective_imports, context_digest) = match verifier
             .verify_replan_glue(crate::verifier::ReplanGlueVerifyInput {
                 operation: "approve_replan_proposal".into(),
+                actor: actor.clone(),
+                agent_id: None,
+                instance_session: None,
+                now,
                 proposal_id: Some(proposal.proposal_id.clone()),
                 target_node_id: proposal.target_node_id.clone(),
                 expected_version: Some(proposal.target_version),
@@ -688,8 +692,10 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
             .await?
         {
             crate::verifier::ReplanGlueVerifyOutcome::Passed {
-                effective_imports, ..
-            } => effective_imports,
+                effective_imports,
+                context_digest,
+                ..
+            } => (effective_imports, context_digest),
             crate::verifier::ReplanGlueVerifyOutcome::Stale {
                 target_status,
                 current_version,
@@ -723,6 +729,7 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
                 &ApplyReplanDecompositionRequest {
                     target_node_id: proposal.target_node_id,
                     expected_version: Some(proposal.target_version),
+                    expected_context_digest: context_digest,
                     keep_children: proposal.keep_children,
                     shared_child_ids: proposal.shared_child_ids,
                     children: proposal.child_specs,
@@ -760,20 +767,17 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
             .ok_or_else(|| DomainError::NotFound(target_node_id.to_string()))?;
         self.repo.authorize_task_management(actor, &task_id).await?;
 
-        let mut seen_keep = BTreeSet::new();
-        for id in &keep_children {
-            if !seen_keep.insert(id.as_str()) {
-                return Err(DomainError::BadRequest(format!(
-                    "duplicate entry {id:?} in keep_children"
-                )));
-            }
-        }
-        let mut seen_shared = BTreeSet::new();
-        for id in &shared_child_ids {
-            if !seen_shared.insert(id.as_str()) {
-                return Err(DomainError::BadRequest(format!(
-                    "duplicate entry {id:?} in shared_child_ids"
-                )));
+        for (name, ids) in [
+            ("keep_children", &keep_children),
+            ("shared_child_ids", &shared_child_ids),
+        ] {
+            let mut seen = BTreeSet::new();
+            for id in ids {
+                if !seen.insert(id.as_str()) {
+                    return Err(DomainError::BadRequest(format!(
+                        "duplicate entry {id:?} in {name}"
+                    )));
+                }
             }
         }
         let total = keep_children.len() + children.len() + shared_child_ids.len();
@@ -801,9 +805,13 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
                 "trusted external verifier is not configured for replan_node".into(),
             ));
         };
-        let (effective_imports, target_version) = match verifier
+        let (effective_imports, target_version, context_digest) = match verifier
             .verify_replan_glue(crate::verifier::ReplanGlueVerifyInput {
                 operation: "replan_node".into(),
+                actor: actor.clone(),
+                agent_id: None,
+                instance_session: None,
+                now,
                 proposal_id: None,
                 target_node_id: target_node_id.to_string(),
                 expected_version: None,
@@ -818,8 +826,9 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
             crate::verifier::ReplanGlueVerifyOutcome::Passed {
                 effective_imports,
                 target_version,
+                context_digest,
                 ..
-            } => (effective_imports, target_version),
+            } => (effective_imports, target_version, context_digest),
             crate::verifier::ReplanGlueVerifyOutcome::Stale {
                 target_status,
                 current_version,
@@ -838,6 +847,7 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
                 &ApplyReplanDecompositionRequest {
                     target_node_id: target_node_id.to_string(),
                     expected_version: Some(target_version),
+                    expected_context_digest: context_digest,
                     keep_children,
                     shared_child_ids,
                     children,

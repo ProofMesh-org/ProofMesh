@@ -308,6 +308,7 @@ pub struct ProposeReplanRequest {
     pub glue_helpers: String,
     pub rationale: String,
     pub expected_version: i32,
+    pub expected_context_digest: String,
     pub now: f64,
 }
 
@@ -315,6 +316,7 @@ pub struct ProposeReplanRequest {
 pub struct ApplyReplanDecompositionRequest {
     pub target_node_id: String,
     pub expected_version: Option<i32>,
+    pub expected_context_digest: String,
     pub keep_children: Vec<String>,
     pub shared_child_ids: Vec<String>,
     pub children: Vec<crate::ChildNodeSpec>,

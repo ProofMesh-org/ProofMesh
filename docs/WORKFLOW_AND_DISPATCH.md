@@ -62,7 +62,11 @@ Prover 可通过 `replan_node(action="propose")`（兼容别名 `propose_replan`
 - 验证器完成编译后仍需重试审批才能提交。每次重试都重新鉴权、预检并检查绑定本次输入的签名结果。HTTP `200` 且 `proposal_status: "APPROVED"` 表示已提交。若提交响应丢失或遇到 `409`，用 `GET /api/tasks/{task_id}/proposals` 查回该提案状态。目标过期、已驳回或已替代时停止重试。
 - Lean 拒绝返回 `422` 和编译诊断。相同输入复用拒绝结果。仅当上一次验证已因基础设施故障终止或耗尽重试时，下一次审批才会用新编号重新派发。最多依次检查 8 个尝试编号，每次审批最多新建 1 个验证任务。网络超时或丢失响应时，继续使用原编号查询。
 
-以上行为只适用于已有提案的批准。新建提案、直接重拆和驳回流程保持原有语义。
+新建提案和带胶水证明的直接重拆使用 Host 的持久化验证队列（迁移 `0040`）。Host 先记录验证内容、目标版本、依赖摘要和调用者，再发送给可信验证器。默认内联等候 20 秒。若仍在排队，或发送后无法确认受理，MCP 返回 `isError: true`、`error_code: "REPLAN_VERIFICATION_PENDING"`、`pending: true`、`job_id`、`request_id` 和 `target_version`。
+
+- 保存 `vj_…` 格式的 `job_id`，用 `get_verification_job(job_id=...)` 或 `GET /api/verification-jobs/{job_id}` 查询。查询和后台对账只记录验证结果，`result.verification_only: true` 表示本次验证本身不会创建提案或修改任务图。
+- 用原身份和原参数重试 `replan_node` 即可继续。若发送中断且验证器查无记录，Host 在 30 秒派发保护期过后用原编号补发。验证通过后，重试时会复核权限、目标版本和依赖图，再创建提案或执行重拆。目标、依赖内容或验证环境变化时需要重新验证。
+- 重规划检查不占用草稿额度，不延长租约。直接重开、审批已有提案和驳回沿用各自的流程。
 
 ```sh
 proofmesh-client planner-watch --url "$BASE" --once --json

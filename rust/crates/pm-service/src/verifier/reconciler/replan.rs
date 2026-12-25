@@ -1,5 +1,6 @@
 //! Lease-free trusted Lean 4 glue verification for replan proposals,
 //! proposal approvals, and child-preserving planner replans.
+mod jobs;
 use super::{contract_identifier, ExternalVerifierBridge};
 use crate::verifier::{
     assembly::assemble_glue_obligation,
@@ -12,13 +13,6 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
-
-fn random_replan_request_id() -> Result<String, DomainError> {
-    let mut bytes = [0u8; 16];
-    getrandom::getrandom(&mut bytes)
-        .map_err(|_| DomainError::Internal("OS randomness unavailable".into()))?;
-    Ok(format!("pmreplan-{}", hex::encode(bytes)))
-}
 
 // Approval is asynchronous: this budget covers transport only, never a wait
 // for a worker to finish. Keep it below the router's default 30s deadline.
@@ -85,51 +79,25 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         )))
     }
 
-    // Proposal creation and direct planner execution keep their synchronous contract.
-    async fn inline_replan_status(
-        &self,
-        payload: &VerifierLeanPayload,
-        operation: &str,
-        started: Instant,
-    ) -> Result<TrustedJobStatus, DomainError> {
-        self.api.enqueue_trusted_lean(payload).await?;
-        let request = &payload.request;
-        let deadline = started + self.glue_inline_wait;
-        let timed_out = || {
-            DomainError::ServiceUnavailable(format!(
-                "replan glue verification timed out for {operation} (request_id={}); retry shortly",
-                request.request_id
-            ))
-        };
-        let mut delay = Duration::from_millis(250);
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            let status = if self.glue_inline_wait.is_zero() {
-                self.api.poll_trusted_status(request).await?
-            } else if remaining.is_zero() {
-                return Err(timed_out());
-            } else {
-                tokio::time::timeout(remaining, self.api.poll_trusted_status(request))
-                    .await
-                    .map_err(|_| timed_out())??
-            };
-            if !matches!(status, TrustedJobStatus::Pending { .. }) {
-                return Ok(status);
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(timed_out());
-            }
-            tokio::time::sleep(delay.min(remaining)).await;
-            delay = (delay * 2).min(Duration::from_secs(2));
-        }
-    }
-
     pub(super) async fn verify_replan_glue_impl(
         &self,
         input: ReplanGlueVerifyInput,
     ) -> Result<ReplanGlueVerifyOutcome, DomainError> {
         let started = Instant::now();
+        let approval = input.operation == "approve_replan_proposal";
+        if !approval && !pm_domain::is_replan_verification_job(&input.operation) {
+            return Err(DomainError::BadRequest("unknown replan operation".into()));
+        }
+        let planner = matches!(input.actor.role.as_str(), "admin" | "planner");
+        let proposer = input.operation == "propose_replan" && input.actor.role == "prover";
+        if !(planner || proposer) {
+            return Err(DomainError::Forbidden("replan role required".into()));
+        }
+        if input.instance_session.is_some() && input.operation != "propose_replan" {
+            return Err(DomainError::Forbidden(
+                "planner credentials required".into(),
+            ));
+        }
 
         // Check staleness BEFORE loading kept/shared children so an approval
         // targeting a node whose version moved (or became VERIFIED/PRUNED)
@@ -235,12 +203,15 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             None,
         )?;
         let effective_imports: Vec<String> = assembled.effective_imports.iter().cloned().collect();
+        let context_digest = ctx.replan_context_digest()?;
 
         if ctx.leaf.backend == "mock" {
             return Ok(ReplanGlueVerifyOutcome::Passed {
                 effective_imports,
                 task_id: ctx.leaf.task_id,
                 target_version: ctx.leaf.node_version,
+                context_digest,
+                job_id: None,
             });
         }
 
@@ -256,21 +227,15 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             )));
         }
 
-        let approval = input.operation == "approve_replan_proposal";
-        let req_id = if approval {
-            String::new()
-        } else {
-            random_replan_request_id()?
-        };
         let verifier_req = VerifierRequestEnvelope {
             schema_version: 1,
-            request_id: req_id.clone(),
+            request_id: String::new(),
             project_id: contract_identifier("task", &ctx.leaf.task_id),
             bench_id: crate::verifier::LEAN4_BENCH_ID.into(),
             manifest_version: "1".into(),
             work_id: contract_identifier("node", &ctx.leaf.node_id),
             work_version: u64::try_from(ctx.leaf.node_version.max(1)).unwrap_or(1),
-            delivery_id: req_id,
+            delivery_id: String::new(),
             capability: trusted_cap.to_owned(),
             environment_id: trusted_env.to_owned(),
             content_sha256: assembled.content_sha256,
@@ -285,7 +250,19 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             submitter_member_id: None,
         };
 
-        let status = if approval {
+        if !approval {
+            return self
+                .verify_replan_job(
+                    input,
+                    &ctx.leaf,
+                    context_digest,
+                    effective_imports,
+                    lean_payload,
+                    started,
+                )
+                .await;
+        }
+        let status = {
             let proposal_id = input
                 .proposal_id
                 .as_deref()
@@ -305,9 +282,6 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     )));
                 }
             }
-        } else {
-            self.inline_replan_status(&lean_payload, &input.operation, started)
-                .await?
         };
         let verifier_req = lean_payload.request;
         match status {
@@ -319,6 +293,8 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 effective_imports,
                 task_id: ctx.leaf.task_id,
                 target_version: ctx.leaf.node_version,
+                context_digest,
+                job_id: None,
             }),
             TrustedJobStatus::Completed {
                 outcome,

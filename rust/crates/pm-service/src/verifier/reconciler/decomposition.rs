@@ -297,14 +297,30 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
 
     pub(super) async fn wait_and_settle_decomposition(
         &self,
-        mut job: ExternalVerificationJobRecord,
+        job: ExternalVerificationJobRecord,
         base_now: f64,
         already_settled_before_call: bool,
         dispatch_started: Instant,
     ) -> Result<McpDecompositionOutcome, DomainError> {
-        let mut delay = Duration::from_millis(250);
         let job_id = job.job_id.clone();
         let lease_epoch = job.lease_epoch;
+        let public = self
+            .wait_for_glue_job(job, base_now, dispatch_started)
+            .await?
+            .ok_or_else(|| Self::pending_decomposition_error(&job_id, lease_epoch))?;
+        Self::project_settled_decomposition(public, already_settled_before_call)
+    }
+
+    /// Both decomposition and lease-free replan calls can resume a Host job.
+    /// The caller projects a deadline into its own pending response.
+    pub(super) async fn wait_for_glue_job(
+        &self,
+        mut job: ExternalVerificationJobRecord,
+        base_now: f64,
+        dispatch_started: Instant,
+    ) -> Result<Option<PublicVerificationJobRecord>, DomainError> {
+        let mut delay = Duration::from_millis(250);
+        let job_id = job.job_id.clone();
         let deadline = dispatch_started + self.glue_inline_wait;
         let mut first_attempt = true;
         loop {
@@ -313,23 +329,20 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             let public = if first_attempt && self.glue_inline_wait.is_zero() {
                 self.reconcile_mcp_record(job, now).await?
             } else if remaining.is_zero() {
-                return Err(Self::pending_decomposition_error(&job_id, lease_epoch));
+                return Ok(None);
             } else {
                 match tokio::time::timeout(remaining, self.reconcile_mcp_record(job, now)).await {
                     Ok(result) => result?,
-                    Err(_) => return Err(Self::pending_decomposition_error(&job_id, lease_epoch)),
+                    Err(_) => return Ok(None),
                 }
             };
             first_attempt = false;
             if !public.pending {
-                return Self::project_settled_decomposition(public, already_settled_before_call);
+                return Ok(Some(public));
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err(Self::pending_decomposition_error(
-                    &public.job_id,
-                    public.lease_epoch,
-                ));
+                return Ok(None);
             }
             tokio::time::sleep(delay.min(remaining)).await;
             delay = (delay * 2).min(Duration::from_secs(2));

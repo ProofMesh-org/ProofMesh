@@ -195,6 +195,15 @@ pub(crate) async fn insert_replan_proposal(
         ));
     }
 
+    super::validation::check_verified_context(
+        &mut tx,
+        &locked,
+        &req.target_node_id,
+        &req.keep_children,
+        &req.shared_child_ids,
+        &req.expected_context_digest,
+    )
+    .await?;
     validate_keep_children(
         &locked.nodes,
         &task_id,
@@ -241,7 +250,7 @@ pub(crate) async fn insert_replan_proposal(
     let specs_json = serde_json::to_string(&deduped_specs)
         .map_err(|e| DomainError::Internal(format!("serialize child_specs: {e}")))?;
 
-    sqlx::query(
+    let inserted = sqlx::query(
         "INSERT INTO replan_proposals(
              proposal_id, task_id, target_node_id, proposer_member,
              proposer_model_id, proposer_model_family, proposer_harness, proposer_tier,
@@ -252,7 +261,7 @@ pub(crate) async fn insert_replan_proposal(
              $5, $6, $7, $8,
              'PENDING', $9, $10, $11,
              $12, $13, $14, $15, $16
-         )",
+         ) ON CONFLICT (proposal_id) DO NOTHING",
     )
     .bind(&req.proposal_id)
     .bind(&task_id)
@@ -274,16 +283,36 @@ pub(crate) async fn insert_replan_proposal(
     .await
     .map_err(map_sqlx)?;
 
+    // A replay of a verified proposal must neither duplicate it nor put an
+    // already reviewed proposal back in PENDING.
+    let (status, created_at) = if inserted.rows_affected() == 0 {
+        sqlx::query_as::<_, (String, f64)>(
+            "SELECT status, created_at FROM replan_proposals
+             WHERE proposal_id = $1 AND task_id = $2 AND target_node_id = $3
+               AND target_version = $4 AND proposer_member = $5",
+        )
+        .bind(&req.proposal_id)
+        .bind(&task_id)
+        .bind(&req.target_node_id)
+        .bind(target_version)
+        .bind(&req.proposer_member)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx)?
+        .ok_or_else(|| DomainError::Conflict("replan proposal ID already used".into()))?
+    } else {
+        ("PENDING".to_string(), req.now)
+    };
     tx.commit().await.map_err(map_sqlx)?;
     Ok(json!({
         "proposal_id": req.proposal_id,
         "task_id": task_id,
         "target_node_id": req.target_node_id,
         "target_version": target_version,
-        "status": "PENDING",
+        "status": status,
         "keep_children": req.keep_children,
         "shared_child_ids": req.shared_child_ids,
         "child_count": req.child_specs.len(),
-        "created_at": req.now,
+        "created_at": created_at,
     }))
 }

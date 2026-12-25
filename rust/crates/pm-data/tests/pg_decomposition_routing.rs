@@ -1,6 +1,7 @@
 //! Issue #1135: exercise the locked status reads and both child INSERTs on PostgreSQL.
 use pm_data::{
-    NodeWriteRepository, PgPoolConfig, PgPoolHandle, PgRepositories, PlannerWriteRepository,
+    ExternalVerifierRepository, NodeWriteRepository, PgPoolConfig, PgPoolHandle, PgRepositories,
+    PlannerWriteRepository,
 };
 use pm_domain::{
     ApplyReplanDecompositionRequest, ChildNodeSpec, CommitDecompositionRequest,
@@ -108,11 +109,22 @@ async fn refinement_and_replan_route_from_shared_and_kept_child_status() {
             (2, vec![], vec![shared.clone()], shared_expected),
         ] {
             let id = format!("{task}_new_{version}");
+            let existing: Vec<_> = keep_children
+                .iter()
+                .chain(&shared_child_ids)
+                .cloned()
+                .collect();
+            let context = repo
+                .load_decomposition_verification_context(&root, &existing)
+                .await
+                .unwrap()
+                .unwrap();
             repo.apply_replan_decomposition(
                 &planner,
                 &ApplyReplanDecompositionRequest {
                     target_node_id: root.clone(),
                     expected_version: Some(version),
+                    expected_context_digest: context.replan_context_digest().unwrap(),
                     keep_children,
                     shared_child_ids,
                     children: vec![new_child(id.clone())],
