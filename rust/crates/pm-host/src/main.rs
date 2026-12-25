@@ -108,6 +108,7 @@ async fn run_server() -> Result<(), Box<dyn Error>> {
     if let Ok(directive) = format!("{}=off", pm_domain::CHECKPOINT_TARGET).parse() {
         env_filter = env_filter.add_directive(directive);
     }
+    env_filter = env_filter.add_directive("proofmesh.audit=info".parse()?);
     let checkpoint_cfg = CheckpointSinkConfig::from_env();
     let checkpoint_layer = CheckpointLayer::from_config(&checkpoint_cfg)
         .map_err(|error| format!("checkpoint log configuration error: {error}"))?;

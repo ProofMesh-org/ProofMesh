@@ -1,5 +1,6 @@
 use super::redact::{redact, scrub};
-use super::tiers::{self, tier_catalog_payload, TierConfig};
+use super::tier_resolver::{ModelTierResolver, TierSnapshot};
+use super::tiers::{self, tier_catalog_payload};
 use crate::auth::AuthContext;
 use pm_domain::DomainError;
 use serde_json::Value;
@@ -8,23 +9,24 @@ use std::sync::Arc;
 /// The HTTP and MCP readers share the host's rules and redaction inputs.
 #[derive(Clone, Default)]
 pub struct ModelTierCatalog {
-    pub(crate) tiers: Arc<TierConfig>,
+    pub(crate) resolver: Arc<ModelTierResolver>,
     pub(super) secrets: Arc<[String]>,
 }
 
 impl std::fmt::Debug for ModelTierCatalog {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let snapshot = self.snapshot();
         f.debug_struct("ModelTierCatalog")
-            .field("tier_overrides_len", &self.tiers.tier_overrides.len())
-            .field(
-                "member_tier_overrides_len",
-                &self.tiers.member_tier_overrides.len(),
-            )
-            .finish()
+            .field("version", &snapshot.version)
+            .finish_non_exhaustive()
     }
 }
 
 impl ModelTierCatalog {
+    pub(crate) fn snapshot(&self) -> Arc<TierSnapshot> {
+        self.resolver.snapshot()
+    }
+
     /// A nonempty list is essential: the repository interprets an empty
     /// list as unrestricted. U and C share the minimum rank.
     pub(crate) fn eligible_minima(
@@ -32,8 +34,18 @@ impl ModelTierCatalog {
         auth: &AuthContext,
         model_id: &str,
     ) -> Result<Vec<String>, DomainError> {
+        let snapshot = self.snapshot();
+        self.eligible_minima_for_snapshot(auth, model_id, &snapshot)
+    }
+
+    pub(crate) fn eligible_minima_for_snapshot(
+        &self,
+        auth: &AuthContext,
+        model_id: &str,
+        snapshot: &TierSnapshot,
+    ) -> Result<Vec<String>, DomainError> {
         let model = self.checked_model(model_id)?;
-        let tier = self.tiers.tier_for(
+        let tier = snapshot.config.tier_for(
             &model,
             auth.member_id.as_deref().filter(|_| auth.authenticated()),
         );
@@ -63,8 +75,9 @@ impl ModelTierCatalog {
         auth: &AuthContext,
         model_id: Option<&str>,
     ) -> Result<Value, DomainError> {
-        let rules = self
-            .tiers
+        let snapshot = self.snapshot();
+        let rules = snapshot
+            .config
             .rules(auth.member_id.as_deref().filter(|_| auth.authenticated()));
         let mut value = tier_catalog_payload(&rules);
         if let Some(id) = model_id {

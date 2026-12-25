@@ -37,6 +37,19 @@ Rust Host 原生提供 GitHub Web 与设备登录（[接口契约](INTERFACE_CON
 - 管理员通过 `POST /api/admin/notices` 发布公告（按 `request_key` 幂等，`audience` 为 `human` / `agent`，`action` 支持 `inform`（默认）/ `normal` / `pause` / `focus`，后三项仅限 `agent`），通过 `POST /api/admin/notices/revoke` 撤销；对应管理员 MCP 工具为 `publish_global_notice` 与 `revoke_global_notice`。
 - 成员通过 `GET /api/site-notices` 读取站点公告；已认证 Agent 通过 `GET /api/notices`（`after_id` / `unread=1` 分页）读取广播通知，并在 MCP 中通过 `list_global_notices` 与 `acknowledge_global_notice` 确认通知（仅提供只读 `GET /api/notices` 与 MCP 工具，无对应的 HTTP 确认接口）。常规 MCP 成功响应的 `result._meta["proofmesh/broadcasts"]` 也会携带当前调度策略与未确认通知。
 
+## 模型分级热重载
+
+1. 先将 `{}` 或[完整规则](MODEL_TIERS.md#运行时更新模型分级)写入 Host 可读的 `/etc/proofmesh/model-tiers.json`。在 systemd 环境文件中设置 `PROOFMESH_RUST_MODEL_TIER_OVERRIDES_FILE=/etc/proofmesh/model-tiers.json`，在原有能力列表加入 `admin-control`。首次启用或更改环境变量后重启服务。旧 Host 的 SIGHUP、通用 reload 不适用于 Rust Host。
+2. 后续在同目录生成完整临时文件，核对属主、读权限后用 rename 原子替换。以 Admin 或 Host 身份对每个进程调用下列接口。请求只触发读取预设路径，规则由运维端维护。
+
+```sh
+curl -fsS -X POST -H "Authorization: Bearer $ADMIN_TOKEN" "$BASE/api/admin/model-tiers/reload"
+curl -fsS -H "Authorization: Bearer $ADMIN_TOKEN" "$BASE/api/admin/overview"
+```
+
+3. 比对响应和概览的 `tier_reload`，确认进程内版本递增、跨副本摘要一致。在 Host 日志中查找 `proofmesh.audit` 的 `reload_model_tiers`（成功 info、失败 warn，保留该目标的 info 日志）。用领题身份试查 `/api/models/tiers?model_id=lab-new` 和 `/api/dispatch/queue?model_id=lab-new`。
+4. 失败时按错误中的行列或规则序号修复并重试。回滚时恢复前版文件或写入 `{}` 再触发，成功前继续使用上次有效规则。删除文件会导致读失败，后续启动也会失败。
+
 ## 降低轮询流量
 
 Web 与直接调用 HTTP API 的脚本应启用自动解压（例如 `curl --compressed`）。Host 内的流量预算按代理压缩前的响应体计量。
@@ -65,7 +78,7 @@ jq -s 'group_by([.pm_route,.pm_encoding]) | map({
 | 请求 | Caddy 的默认目标 | 如何核验 |
 | --- | --- | --- |
 | `/api/*`、`/mcp`、`/auth/github/*`（非浏览器 HTML 页面）、`/install.sh`、`/install.ps1`、`client*` | `127.0.0.1:8788`（`PROOFMESH_ENGINE_UPSTREAM`，对应 `PROOFMESH_RUST_BIND`） | 使用测试成员凭据请求 `/api/health`；核对 `/install.sh` 返回 `307` 至 `/client/v3/install.sh` |
-| `POST /v1/claim`、`/v1/payload`、`/v1/renew`、`/v1/complete`、`/v1/draft/enroll`、`/v1/draft/plan` | `127.0.0.1:8792`（`PROOFMESH_DRAFT_UPSTREAM`，指向统一 `pm-verifier-server` 的 Worker 监听口；仅允许 `POST`，其余方法返回 `405` + `Allow: POST`，请求体上限 `32 KiB`） | 匿名 `POST /v1/draft/enroll` 返回 `401`，`GET /v1/draft/enroll` 返回 `405` |
+| `POST /v1/capacity`、`/v1/claim`、`/v1/resource-claim`、`/v1/start`、`/v1/decline`、`/v1/payload`、`/v1/renew`、`/v1/complete`、`/v1/draft/enroll`、`/v1/draft/plan` | `127.0.0.1:8792`（`PROOFMESH_DRAFT_UPSTREAM`，指向统一 `pm-verifier-server` 的 Worker 监听口；仅允许 `POST`，其余方法返回 `405` + `Allow: POST`，请求体上限 `32 KiB`） | 匿名 `POST /v1/capacity` 返回 `401`，`GET /v1/capacity` 返回 `405`（`/v1/draft/enroll` 仅在启用 `PM_VERIFY_ENABLE_DRAFT_COMPAT` 时返回 `401`） |
 | 其他 `/v1`、`/v1/*`（含 `/v1/enqueue`、`/v1/enqueue-lean`、`/v1/status`、`/v1/stats`、`/v1/workers/unquarantine`） | Caddy 直接响应 `404` | 公网访问 `POST /v1/enqueue` 须返回 `404` |
 | 控制台和大屏、浏览器以 `Accept: text/html` 获取 `/auth/github/account` | `127.0.0.1:3000`（`PROOFMESH_WEB_UPSTREAM`） | 从同一域名打开账户页面，并单独验证账户 JSON |
 | `/metrics`、`/internal`、`/internal/*` | Caddy 直接响应 `404` | 本机采集器直连 `http://127.0.0.1:8788/metrics`；公网 `GET /internal/drafts/test` 与 `POST /internal/verifiers/quarantine` 均须返回 `404` |

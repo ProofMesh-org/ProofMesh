@@ -252,8 +252,9 @@ ON CONFLICT (operation, member_id, agent_id, node_id, lease_epoch, submission_id
 pub(super) const SAVE_CHECKPOINT_KEEP_LEASE: &str = "
 UPDATE nodes
 SET draft_checkpoint = COALESCE($1, draft_checkpoint),
+    lease_expires_at = $2,
     initial_activity_deadline_at = CASE WHEN $1::text IS NOT NULL THEN NULL ELSE initial_activity_deadline_at END
-WHERE node_id = $2 AND lease_epoch = $3 AND version = $4";
+WHERE node_id = $3 AND lease_epoch = $4 AND version = $5";
 
 pub(super) const SAVE_CHECKPOINT_AND_RELEASE: &str = "
 UPDATE nodes
@@ -270,7 +271,7 @@ WHERE node_id = $2 AND lease_epoch = $3 AND version = $4";
 
 pub(super) const UPDATE_SESSION_ON_CHECKPOINT: &str = "
 UPDATE contribution_sessions
-SET saved_checkpoint = 1,
+SET saved_checkpoint = CASE WHEN $7 THEN 1 ELSE saved_checkpoint END,
     last_activity_at = GREATEST(last_activity_at, $1),
     reported_input_tokens = reported_input_tokens + $2::bigint,
     reported_output_tokens = reported_output_tokens + $3::bigint,
@@ -279,7 +280,7 @@ WHERE node_id = $5 AND lease_epoch = $6 AND outcome = 'ACTIVE'";
 
 pub(super) const CLOSE_SESSION_ON_CHECKPOINT_RELEASE: &str = "
 UPDATE contribution_sessions
-SET saved_checkpoint = 1,
+SET saved_checkpoint = CASE WHEN $7 THEN 1 ELSE saved_checkpoint END,
     outcome = 'CHECKPOINT',
     last_activity_at = GREATEST(last_activity_at, $1),
     ended_at = $1,

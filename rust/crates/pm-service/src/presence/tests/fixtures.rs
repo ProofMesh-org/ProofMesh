@@ -14,6 +14,7 @@ impl PlannerToolsBackend for PreviewStub {
         _: &McpSession,
         _: &crate::dispatch::DispatchQuery,
         _: f64,
+        _: &crate::live::TierSnapshot,
     ) -> Result<Vec<ClaimCandidate>, DomainError> {
         Ok(vec![ClaimCandidate {
             node_id: "n-next".into(),

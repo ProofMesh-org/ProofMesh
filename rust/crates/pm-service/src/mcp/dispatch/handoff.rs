@@ -28,6 +28,12 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         let request_digest = submission_id
             .as_ref()
             .map(|_| canonical_digest("save_checkpoint", args));
+        let is_planner = session.auth.planner() && !session.is_instance();
+        let lease_ttl_seconds = if is_planner {
+            PLANNER_DEFAULT_LEASE_TTL_SECONDS
+        } else {
+            self.config.default_lease_ttl_seconds
+        };
         let outcome = self
             .repo
             .save_checkpoint(&SaveCheckpointRequest {
@@ -41,6 +47,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 input_tokens,
                 output_tokens,
                 total_tokens,
+                lease_ttl_seconds: Some(lease_ttl_seconds),
                 submission_id,
                 request_digest,
                 now,

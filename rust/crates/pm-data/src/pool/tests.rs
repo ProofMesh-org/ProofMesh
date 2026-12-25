@@ -109,3 +109,32 @@ fn schema_names() {
             .is_err());
     }
 }
+
+#[test]
+fn statement_timeout_rejects_zero_and_overflow() {
+    let mut cfg = PgPoolConfig::default();
+    assert!(cfg.validate().is_ok());
+
+    cfg.statement_timeout = Some(Duration::ZERO);
+    let err = cfg
+        .validate()
+        .expect_err("Duration::ZERO must not silently disable PostgreSQL statement_timeout");
+    assert!(
+        err.to_string().contains("greater than zero"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        PgPoolHandle::connect_lazy(&cfg).is_err(),
+        "connect_lazy must reject statement_timeout = Some(Duration::ZERO)"
+    );
+
+    // Sub-millisecond non-zero values round up to 1ms via div_ceil and remain valid.
+    cfg.statement_timeout = Some(Duration::from_nanos(1));
+    assert!(cfg.validate().is_ok());
+
+    cfg.statement_timeout = Some(Duration::from_millis(5_000));
+    assert!(cfg.validate().is_ok());
+
+    cfg.statement_timeout = Some(Duration::from_millis(i32::MAX as u64 + 1));
+    assert!(cfg.validate().is_err());
+}

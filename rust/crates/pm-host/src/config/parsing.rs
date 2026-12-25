@@ -491,6 +491,21 @@ pub(crate) fn valid_member_id(value: &str) -> bool {
     chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
 }
 
+pub(super) fn validate_rule(pattern: &str, tier: &str) -> Result<(String, String), &'static str> {
+    let pattern = override_pattern(pattern.trim());
+    let tier = tier.trim();
+    if !matches!(tier, "S" | "A" | "B" | "C") {
+        return Err("tier must be S, A, B or C");
+    }
+    if !valid_override_pattern(&pattern) {
+        return Err("invalid model pattern");
+    }
+    if !pattern.contains(['*', '?']) && canonical_model_name(&pattern) != pattern {
+        return Err("not a canonical model name; drop the effort suffix");
+    }
+    Ok((pattern, tier.to_owned()))
+}
+
 /// `PROOFMESH_RUST_TIER_OVERRIDES` format: `pattern=tier;pattern=tier`.
 ///
 /// Mirrors `model_tiers.validate_tier_overrides`: canonical keys, `S/A/B/C`
@@ -513,31 +528,14 @@ pub(crate) fn parse_tier_rules(
         let (pattern, tier) = entry
             .split_once('=')
             .ok_or_else(|| format!("invalid {source} entry {entry:?}; expected pattern=tier"))?;
-        let pattern = override_pattern(pattern.trim());
-        let tier = tier.trim();
-        if !matches!(tier, "S" | "A" | "B" | "C") {
-            return Err(format!(
-                "invalid {source} entry {entry:?}; tier must be S, A, B or C"
-            ));
-        }
-        if !valid_override_pattern(&pattern) {
-            return Err(format!(
-                "invalid {source} entry {entry:?}; invalid model pattern {pattern:?}"
-            ));
-        }
+        let (pattern, tier) = validate_rule(pattern, tier)
+            .map_err(|error| format!("invalid {source} entry {entry:?}; {error}"))?;
         if rules.iter().any(|(existing, _)| existing == &pattern) {
             return Err(format!(
                 "invalid {source} entry {entry:?}; duplicate model pattern {pattern:?}"
             ));
         }
-        let has_glob = pattern.contains(['*', '?']);
-        if !has_glob && canonical_model_name(&pattern) != pattern {
-            return Err(format!(
-                "invalid {source} entry {entry:?}; {pattern:?} is not a canonical model \
-                 name and would never match; drop the effort suffix"
-            ));
-        }
-        rules.push((pattern, tier.to_string()));
+        rules.push((pattern, tier));
     }
     if rules.is_empty() {
         return Err(format!(
@@ -661,6 +659,7 @@ impl fmt::Debug for HostConfig {
             .field("unsafe_host_l1", &self.unsafe_host_l1)
             .field("tier_overrides", &self.tier_overrides)
             .field("member_tier_overrides", &self.member_tier_overrides)
+            .field("tier_file_configured", &self.tier_overrides_file.is_some())
             .field("allow_unwired", &self.allow_unwired)
             .field("metacognition", &self.metacognition)
             .field("client_artifacts_hosted", &self.client_artifacts_hosted)

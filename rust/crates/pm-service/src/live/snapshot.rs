@@ -53,7 +53,9 @@ pub(super) fn project<R, S: SystemRepository>(
     window: Window,
     verifier_pool: Option<&verifiers::ExternalVerifierPoolSnapshot>,
 ) -> Result<Value, DomainError> {
-    let (provers_value, prover_keys) = super::presence::provers_summary(svc, &raw, &window);
+    let tier_snapshot = svc.tier_snapshot();
+    let (provers_value, prover_keys) =
+        super::presence::provers_with_tiers(svc, &raw, &window, &tier_snapshot.config);
     let Window {
         now,
         started,
@@ -93,7 +95,7 @@ pub(super) fn project<R, S: SystemRepository>(
     let report = super::contribution::aggregate(
         &raw.contributions,
         &online_members,
-        &svc.tiers.tier_overrides,
+        &tier_snapshot.config.tier_overrides,
         boards,
     )?;
     let verifiers = super::verifiers::live_verifiers_summary(
@@ -192,7 +194,7 @@ pub(super) fn project<R, S: SystemRepository>(
         "verifiers":verifiers,
     });
     let mut payload = json!({
-        "model_tiers_summary":svc.tier_summary,"maintenance":raw.maintenance.enabled,"schedule":policy,
+        "model_tiers_summary":tier_snapshot.summary,"maintenance":raw.maintenance.enabled,"schedule":policy,
         "runtime":runtime, "online":online, "outcomes":outcomes, "alerts":alerts,
         "tokens":report.tokens,
         "recent_activity":{

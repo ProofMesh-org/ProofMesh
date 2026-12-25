@@ -44,6 +44,14 @@ pub(super) fn initial_claim_expiries(
     (init_deadline, Some(init_deadline))
 }
 
+pub(super) const DEFAULT_CHECKPOINT_LEASE_TTL_SECONDS: f64 = 1800.0;
+
+pub(super) fn effective_checkpoint_lease_ttl(lease_ttl_seconds: Option<f64>) -> f64 {
+    lease_ttl_seconds
+        .filter(|ttl| ttl.is_finite() && *ttl > 0.0)
+        .unwrap_or(DEFAULT_CHECKPOINT_LEASE_TTL_SECONDS)
+}
+
 pub(super) fn compute_renew_expiry(
     now: f64,
     lease_ttl_seconds: f64,
@@ -54,7 +62,9 @@ pub(super) fn compute_renew_expiry(
     session_deadline: Option<f64>,
 ) -> f64 {
     let mut next_expiry = if planner_override {
-        now + lease_ttl_seconds
+        old_expiry.map_or(now + lease_ttl_seconds, |old| {
+            old.max(now + lease_ttl_seconds)
+        })
     } else {
         capped_expiry_value
     };
@@ -66,6 +76,26 @@ pub(super) fn compute_renew_expiry(
             let cap = old_expiry.map_or(init_dl, |old| init_dl.max(old));
             next_expiry = next_expiry.min(cap);
         }
+    }
+    if let Some(deadline) = session_deadline {
+        next_expiry = next_expiry.min(deadline);
+    }
+    next_expiry
+}
+
+pub(super) fn compute_checkpoint_keep_lease_expiry(
+    now: f64,
+    old_expiry: Option<f64>,
+    initial_deadline_after: Option<f64>,
+    capped_proposed_expiry: f64,
+    session_deadline: Option<f64>,
+) -> f64 {
+    let mut next_expiry = old_expiry.unwrap_or(now).max(capped_proposed_expiry);
+    if let Some(init_dl) = initial_deadline_after {
+        // Blank checkpoints do not clear the initial-activity window and must
+        // not bypass it, while never shrinking an already longer lease.
+        let cap = old_expiry.map_or(init_dl, |old| init_dl.max(old));
+        next_expiry = next_expiry.min(cap);
     }
     if let Some(deadline) = session_deadline {
         next_expiry = next_expiry.min(deadline);
