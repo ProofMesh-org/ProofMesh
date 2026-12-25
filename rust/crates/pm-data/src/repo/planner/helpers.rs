@@ -13,6 +13,15 @@ pub(super) fn decode_str_list(raw: &str) -> Result<Vec<String>, DomainError> {
         .map_err(|e| DomainError::Internal(format!("invalid JSON string array: {e}")))
 }
 
+/// Deduplicates and sorts node IDs into the canonical ascending lock order
+/// (`ORDER BY node_id ASC FOR UPDATE`) to prevent AB-BA deadlocks across
+/// multi-node planner writes.
+pub(super) fn canonical_node_lock_order(mut node_ids: Vec<String>) -> Vec<String> {
+    node_ids.sort();
+    node_ids.dedup();
+    node_ids
+}
+
 // Lock all target nodes (or the proposal) before tasks. FOR SHARE allows
 // concurrent writes on unrelated nodes but conflicts with membership updates.
 // Read the policy under this lock, including after waiting for a revocation.

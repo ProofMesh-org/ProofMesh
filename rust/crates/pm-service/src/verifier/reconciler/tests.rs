@@ -4,7 +4,7 @@ use pm_domain::{
     DecompositionVerificationContext, DeliveryVerificationCandidate, LeafDependencyStatement,
     LeafVerificationContext, ReserveExternalJobOutcome,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 #[derive(Default)]
@@ -12,6 +12,7 @@ struct MemState {
     leaf: Option<LeafVerificationContext>,
     shared_children: Vec<LeafDependencyStatement>,
     jobs: HashMap<String, ExternalVerificationJobRecord>,
+    fail_commit_job_ids: HashSet<String>,
     committed_nodes: Vec<String>,
     committed_decomps: Vec<CommitDecompositionRequest>,
     touched_jobs: Vec<String>,
@@ -215,9 +216,9 @@ impl ExternalVerifierRepository for MemRepo {
 
     async fn list_pending_external_jobs(
         &self,
-        _limit: i64,
+        limit: i64,
     ) -> Result<Vec<ExternalVerificationJobRecord>, DataError> {
-        Ok(self
+        let mut pending: Vec<ExternalVerificationJobRecord> = self
             .0
             .lock()
             .unwrap()
@@ -225,7 +226,14 @@ impl ExternalVerifierRepository for MemRepo {
             .values()
             .filter(|j| j.pending)
             .cloned()
-            .collect())
+            .collect();
+        pending.sort_by(|a, b| {
+            a.updated_at
+                .total_cmp(&b.updated_at)
+                .then_with(|| a.job_id.cmp(&b.job_id))
+        });
+        pending.truncate(limit.clamp(1, 256) as usize);
+        Ok(pending)
     }
 
     async fn touch_external_job(&self, job_id: &str, now: f64) -> Result<(), DataError> {
@@ -267,6 +275,11 @@ impl ExternalVerifierRepository for MemRepo {
         now: f64,
     ) -> Result<ExternalVerificationJobRecord, DataError> {
         let mut state = self.0.lock().unwrap();
+        if state.fail_commit_job_ids.contains(job_id) {
+            return Err(DataError::Query(format!(
+                "injected commit failure for {job_id}"
+            )));
+        }
         if let Some(existing) = state.jobs.get(job_id) {
             if !existing.pending {
                 return Ok(existing.clone());
@@ -310,6 +323,11 @@ impl ExternalVerifierRepository for MemRepo {
         now: f64,
     ) -> Result<ExternalVerificationJobRecord, DataError> {
         let mut state = self.0.lock().unwrap();
+        if state.fail_commit_job_ids.contains(job_id) {
+            return Err(DataError::Query(format!(
+                "injected commit failure for {job_id}"
+            )));
+        }
         if let Some(existing) = state.jobs.get(job_id) {
             if !existing.pending || existing.verifier_request_json != expected_request_json {
                 return Ok(existing.clone());
@@ -1620,4 +1638,296 @@ async fn decomposition_inline_wait_caps_total_budget_and_preserves_job_id() {
         }
         other => panic!("expected ServiceUnavailable with job_id, got {other:?}"),
     }
+}
+
+fn sample_pending_job(
+    job_id: &str,
+    operation: &str,
+    request_id: &str,
+    payload_json: &str,
+    updated_at: f64,
+) -> ExternalVerificationJobRecord {
+    let req = VerifierRequestEnvelope {
+        schema_version: 1,
+        request_id: request_id.into(),
+        project_id: "t-1".into(),
+        bench_id: if operation == "submit_proof" {
+            "lean4-proof".into()
+        } else {
+            "lean4-glue".into()
+        },
+        manifest_version: "1".into(),
+        work_id: "n-1".into(),
+        work_version: 1,
+        delivery_id: job_id.into(),
+        capability: "lean4:l1".into(),
+        environment_id: "lean436".into(),
+        content_sha256: "a".repeat(64),
+    };
+    ExternalVerificationJobRecord {
+        job_id: job_id.into(),
+        operation: operation.into(),
+        node_id: "n-1".into(),
+        task_id: "t-1".into(),
+        node_version: 1,
+        lease_epoch: 2,
+        agent_id: "Ada:1".into(),
+        member_id: "Ada".into(),
+        authenticated_member: Some("Ada".into()),
+        instance_session: None,
+        submission_id: format!("sub-{job_id}"),
+        explicit_submission: true,
+        request_digest: "b".repeat(64),
+        payload_json: payload_json.into(),
+        verifier_target: "trusted".into(),
+        verifier_request_id: request_id.into(),
+        verifier_request_json: serde_json::to_string(&req).unwrap(),
+        status: "QUEUED".into(),
+        pending: true,
+        result_json: None,
+        created_at: 100.0,
+        updated_at,
+    }
+}
+
+#[tokio::test]
+async fn corrupt_payload_json_completes_as_terminal_non_retryable_fault() {
+    let repo = MemRepo::default();
+    repo.0.lock().unwrap().leaf = Some(sample_leaf());
+
+    let jobs = [
+        sample_pending_job(
+            "vj_00000000000000000000000000000001",
+            "submit_proof",
+            "pmjob-proof-corrupt",
+            "{not valid json",
+            100.0,
+        ),
+        sample_pending_job(
+            "vj_00000000000000000000000000000002",
+            "submit_refinement",
+            "pmjob-ref-corrupt",
+            "{}",
+            101.0,
+        ),
+        sample_pending_job(
+            "vj_00000000000000000000000000000003",
+            "submit_skeleton",
+            "pmjob-skel-corrupt",
+            "not-json-at-all",
+            102.0,
+        ),
+        sample_pending_job(
+            "vj_00000000000000000000000000000004",
+            "submit_skeleton",
+            "pminline-corrupt-pass",
+            "{corrupt inline plan",
+            103.0,
+        ),
+    ];
+    {
+        let mut state = repo.0.lock().unwrap();
+        for job in &jobs {
+            state.jobs.insert(job.job_id.clone(), job.clone());
+        }
+    }
+
+    let api = FakeApi::new(true, Ok(formal_result(true)));
+    let bridge = ExternalVerifierBridge::new(repo.clone(), api.clone());
+
+    let settled = bridge.reconcile_pending_mcp_jobs(110.0).await;
+    assert_eq!(settled, 4);
+    assert!(repo
+        .list_pending_external_jobs(64)
+        .await
+        .unwrap()
+        .is_empty());
+
+    // Also cover `settle_inline_plan` entered via `TrustedJobStatus::Exhausted`.
+    let exhausted_inline = sample_pending_job(
+        "vj_00000000000000000000000000000005",
+        "submit_refinement",
+        "pminline-corrupt-exhausted",
+        "{\"unexpected\":true}",
+        104.0,
+    );
+    repo.0
+        .lock()
+        .unwrap()
+        .jobs
+        .insert(exhausted_inline.job_id.clone(), exhausted_inline.clone());
+    *api.trusted_status.lock().unwrap() = Ok(TrustedJobStatus::Exhausted);
+    assert_eq!(bridge.reconcile_pending_mcp_jobs(112.0).await, 1);
+    assert!(repo
+        .list_pending_external_jobs(64)
+        .await
+        .unwrap()
+        .is_empty());
+
+    let state = repo.0.lock().unwrap();
+    assert!(state.committed_nodes.is_empty());
+    assert!(state.committed_decomps.is_empty());
+    for job_id in jobs
+        .iter()
+        .map(|j| j.job_id.as_str())
+        .chain(std::iter::once(exhausted_inline.job_id.as_str()))
+    {
+        let stored = state.jobs.get(job_id).unwrap();
+        assert!(!stored.pending, "job {job_id} must leave pending queue");
+        assert_eq!(stored.status, "DONE");
+        let result: Value = serde_json::from_str(stored.result_json.as_deref().unwrap()).unwrap();
+        assert_eq!(result["ok"], false);
+        assert_eq!(result["execution_class"], "CORRUPT_PAYLOAD");
+        assert_eq!(result["error_code"], "CORRUPT_PAYLOAD");
+        assert_eq!(result["retryable"], false);
+    }
+}
+
+#[tokio::test]
+async fn reconcile_pending_mcp_jobs_rotates_failing_jobs_to_prevent_head_of_line_starvation() {
+    let repo = MemRepo::default();
+    repo.0.lock().unwrap().leaf = Some(sample_leaf());
+
+    let valid_payload =
+        json!({"proof_body":"by decide","helpers":"","imports":["Mathlib"],"tokens":[1,2,3]})
+            .to_string();
+    {
+        let mut state = repo.0.lock().unwrap();
+        // Fill the entire LIMIT 64 window with older failing jobs (`updated_at = 100.0`).
+        for idx in 0..64 {
+            let job_id = format!("vj_{idx:032x}");
+            state.fail_commit_job_ids.insert(job_id.clone());
+            state.jobs.insert(
+                job_id.clone(),
+                sample_pending_job(
+                    &job_id,
+                    "submit_proof",
+                    &format!("pmjob-fail-{idx}"),
+                    &valid_payload,
+                    100.0,
+                ),
+            );
+        }
+        // Place two healthy jobs behind the 64 failing jobs (`updated_at = 105.0`).
+        for idx in 64..66 {
+            let job_id = format!("vj_{idx:032x}");
+            state.jobs.insert(
+                job_id.clone(),
+                sample_pending_job(
+                    &job_id,
+                    "submit_proof",
+                    &format!("pmjob-ok-{idx}"),
+                    &valid_payload,
+                    105.0,
+                ),
+            );
+        }
+    }
+
+    let api = FakeApi::new(true, Ok(formal_result(true)));
+    let bridge = ExternalVerifierBridge::new(repo.clone(), api);
+
+    // Sweep 1 hits the 64 failing jobs, touches every one past 105.0, and settles 0.
+    assert_eq!(bridge.reconcile_pending_mcp_jobs(110.0).await, 0);
+    {
+        let state = repo.0.lock().unwrap();
+        assert_eq!(state.touched_jobs.len(), 64);
+        for idx in 0..64 {
+            let job_id = format!("vj_{idx:032x}");
+            assert!(
+                state.jobs[&job_id].updated_at >= 110.0,
+                "failing job {job_id} must rotate past healthy jobs"
+            );
+        }
+    }
+
+    // Sweep 2 picks the two healthy jobs first (updated_at = 105.0 < 110.0) and settles both.
+    assert_eq!(bridge.reconcile_pending_mcp_jobs(111.0).await, 2);
+    {
+        let state = repo.0.lock().unwrap();
+        for idx in 64..66 {
+            let job_id = format!("vj_{idx:032x}");
+            assert!(
+                !state.jobs[&job_id].pending,
+                "healthy job {job_id} must not be starved"
+            );
+            assert_eq!(state.jobs[&job_id].status, "DONE");
+        }
+    }
+
+    // Even when the caller's clock does not advance (`now <= prev_updated_at`),
+    // failing jobs still strictly advance `updated_at` so healthy ties are never starved.
+    let same_ts_repo = MemRepo::default();
+    same_ts_repo.0.lock().unwrap().leaf = Some(sample_leaf());
+    {
+        let mut state = same_ts_repo.0.lock().unwrap();
+        for idx in 0..64 {
+            let job_id = format!("vj_{idx:032x}");
+            state.fail_commit_job_ids.insert(job_id.clone());
+            state.jobs.insert(
+                job_id.clone(),
+                sample_pending_job(
+                    &job_id,
+                    "submit_proof",
+                    &format!("pmjob-same-{idx}"),
+                    &valid_payload,
+                    200.0,
+                ),
+            );
+        }
+        let healthy_id = format!("vj_{:032x}", 0xff);
+        state.jobs.insert(
+            healthy_id.clone(),
+            sample_pending_job(
+                &healthy_id,
+                "submit_proof",
+                "pmjob-same-ok",
+                &valid_payload,
+                200.0,
+            ),
+        );
+    }
+    let same_ts_bridge = ExternalVerifierBridge::new(
+        same_ts_repo.clone(),
+        FakeApi::new(true, Ok(formal_result(true))),
+    );
+    assert_eq!(same_ts_bridge.reconcile_pending_mcp_jobs(200.0).await, 0);
+    assert_eq!(same_ts_bridge.reconcile_pending_mcp_jobs(200.0).await, 1);
+    assert!(!same_ts_repo.0.lock().unwrap().jobs[&format!("vj_{:032x}", 0xff)].pending);
+}
+
+#[test]
+fn commit_decomposition_request_deserializes_with_defaulted_optional_fields() {
+    let minimal_legacy_json = json!({
+        "operation": "submit_skeleton",
+        "parent_node_id": "n-1",
+        "agent_id": "Ada:1",
+        "member_key": "Ada",
+        "glue_proof": "by exact h1",
+        "lease_ttl_seconds": 1800.0,
+        "initial_activity_ttl_seconds": 600.0
+    })
+    .to_string();
+    let parsed: CommitDecompositionRequest = serde_json::from_str(&minimal_legacy_json).unwrap();
+    assert_eq!(parsed.operation, "submit_skeleton");
+    assert_eq!(parsed.parent_node_id, "n-1");
+    assert!(parsed.lease_epoch.is_none());
+    assert!(parsed.expected_version.is_none());
+    assert!(parsed.glue_helpers.is_empty());
+    assert!(parsed.parent_imports.is_empty());
+    assert!(parsed.children.is_empty());
+    assert!(parsed.shared_child_ids.is_empty());
+    assert!(parsed.keep_child_id.is_none());
+    assert!(parsed.keep_fallback.is_empty());
+    assert!(parsed.allowed_tiers.is_empty());
+    assert!(parsed.max_active_leases_per_member.is_none());
+    assert_eq!(parsed.input_tokens, 0);
+    assert_eq!(parsed.output_tokens, 0);
+    assert_eq!(parsed.total_tokens, 0);
+    assert!(parsed.submission_id.is_none());
+    assert!(parsed.request_digest.is_none());
+
+    // Truly corrupt / missing required identity fields still fail deserialization.
+    assert!(serde_json::from_str::<CommitDecompositionRequest>("{}").is_err());
+    assert!(serde_json::from_str::<CommitDecompositionRequest>("{broken").is_err());
 }

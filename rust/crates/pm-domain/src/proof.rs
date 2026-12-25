@@ -432,25 +432,40 @@ pub struct CommitDecompositionRequest {
     pub parent_node_id: String,
     pub agent_id: String,
     pub member_key: String,
+    #[serde(default)]
     pub lease_epoch: Option<i32>,
+    #[serde(default)]
     pub expected_version: Option<i32>,
     pub glue_proof: String,
+    #[serde(default)]
     pub glue_helpers: String,
+    #[serde(default)]
     pub parent_imports: Vec<String>,
+    #[serde(default)]
     pub children: Vec<ChildNodeSpec>,
+    #[serde(default)]
     pub shared_child_ids: Vec<String>,
+    #[serde(default)]
     pub keep_child_id: Option<String>,
+    #[serde(default)]
     pub keep_fallback: String,
+    #[serde(default)]
     pub allowed_tiers: Vec<String>,
+    #[serde(default)]
     pub max_active_leases_per_member: Option<i64>,
     pub lease_ttl_seconds: f64,
     pub initial_activity_ttl_seconds: f64,
+    #[serde(default)]
     pub input_tokens: i64,
+    #[serde(default)]
     pub output_tokens: i64,
     #[serde(default)]
     pub total_tokens: i64,
+    #[serde(default)]
     pub submission_id: Option<String>,
+    #[serde(default)]
     pub request_digest: Option<String>,
+    #[serde(default)]
     pub now: f64,
 }
 
