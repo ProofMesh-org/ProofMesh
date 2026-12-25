@@ -37,6 +37,18 @@ pub async fn handler(State(state): State<AppState>, request: Request) -> Respons
         Ok(query) => query,
         Err(error) => return ApiError::from(error).into_response(),
     };
+    if query.managed_only && !auth.planner() {
+        return ApiError::from(pm_domain::DomainError::Forbidden(
+            "planner role required".into(),
+        ))
+        .into_response();
+    }
+    if let Some(response) = state
+        .traffic
+        .preflight(request.method(), &auth, Query::TASKS)
+    {
+        return response;
+    }
     match state.service().list_tasks(&auth, now, query).await {
         Ok(tasks) => state.traffic.apply(
             request.method(),
@@ -65,6 +77,12 @@ pub async fn node_detail(
         Ok(auth) => auth,
         Err(error) => return ApiError::from(error).into_response(),
     };
+    if let Some(response) = state
+        .traffic
+        .preflight(request.method(), &auth, Query::TASK)
+    {
+        return response;
+    }
     match state.service().node_detail(&auth, &task_id, &node_id).await {
         Ok(payload) => state.traffic.apply(
             request.method(),
@@ -101,6 +119,12 @@ pub async fn overview(
         Some("0") => false,
         _ => return ApiError::bad_request("include_proofs must be 0 or 1").into_response(),
     };
+    if let Some(response) = state
+        .traffic
+        .preflight(request.method(), &auth, Query::TASK)
+    {
+        return response;
+    }
     match state.service().task_overview(&auth, now, &task_id).await {
         Ok(mut payload) => {
             // The current node projection already excludes proof terms.
