@@ -583,11 +583,44 @@ impl PlannerWriteRepository for PgRepositories {
         .map_err(map_sqlx)?
         .ok_or_else(|| DomainError::NotFound(aggregate_id.to_string()))?;
         let task_id: String = row.try_get("task_id").map_err(map_sqlx)?;
-        let task = sqlx::query("SELECT owner_planner, co_planners FROM tasks WHERE task_id=$1")
-            .bind(&task_id)
-            .fetch_one(&mut *tx)
+        let status: String = row.try_get("status").map_err(map_sqlx)?;
+        let paused: Vec<String> = if status == "RESOLVED" {
+            Vec::new()
+        } else {
+            let parsed: Vec<String> = serde_json::from_str(
+                row.try_get::<String, _>("paused_node_ids")
+                    .map_err(map_sqlx)?
+                    .as_str(),
+            )
+            .map_err(|_| DomainError::Internal("invalid stored paused_node_ids".into()))?;
+            // Canonicalize and lock `nodes` in strictly ascending `node_id` order
+            // BEFORE locking `tasks FOR SHARE` so this path follows the global
+            // `nodes (ASC) -> tasks` lock hierarchy and cannot deadlock with
+            // `set_node_dispatch` + `update_task_policy`.
+            canonical_node_lock_order(parsed)
+        };
+        let locked_nodes = if !paused.is_empty() {
+            sqlx::query(
+                "SELECT node_id, dispatch_paused, dispatch_pause_origin
+                 FROM nodes
+                 WHERE node_id = ANY($1)
+                 ORDER BY node_id ASC
+                 FOR UPDATE",
+            )
+            .bind(&paused)
+            .fetch_all(&mut *tx)
             .await
-            .map_err(map_sqlx)?;
+            .map_err(map_sqlx)?
+        } else {
+            Vec::new()
+        };
+        let task = sqlx::query(
+            "SELECT owner_planner, co_planners FROM tasks WHERE task_id = $1 FOR SHARE",
+        )
+        .bind(&task_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
         let owner: Option<String> = task.try_get("owner_planner").map_err(map_sqlx)?;
         let co_planners: Vec<String> = serde_json::from_str(
             task.try_get::<String, _>("co_planners")
@@ -596,7 +629,6 @@ impl PlannerWriteRepository for PgRepositories {
         )
         .map_err(|_| DomainError::Internal("invalid stored co_planners".into()))?;
         check_can_manage_task(actor, owner.as_deref(), &co_planners, false)?;
-        let status: String = row.try_get("status").map_err(map_sqlx)?;
         if status == "RESOLVED" {
             tx.commit().await.map_err(map_sqlx)?;
             return Ok(ResolveFailureAggregateResult {
@@ -607,27 +639,11 @@ impl PlannerWriteRepository for PgRepositories {
                 skipped_manual_pause_ids: Vec::new(),
             });
         }
-        let paused: Vec<String> = serde_json::from_str(
-            row.try_get::<String, _>("paused_node_ids")
-                .map_err(map_sqlx)?
-                .as_str(),
-        )
-        .map_err(|_| DomainError::Internal("invalid stored paused_node_ids".into()))?;
-        // Lock nodes in strictly ascending `node_id` order (`ORDER BY node_id ASC FOR UPDATE`)
-        // to match `set_node_dispatch` and other multi-node writers and prevent AB-BA deadlocks.
-        let paused = canonical_node_lock_order(paused);
         let origin = format!("AUTO_FAILURE_AGGREGATE_{aggregate_id}");
         let mut resumed = Vec::new();
         let mut skipped = Vec::new();
-        for node_id in paused {
-            let node = sqlx::query(
-                "SELECT dispatch_paused, dispatch_pause_origin FROM nodes WHERE node_id=$1 FOR UPDATE",
-            )
-            .bind(&node_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(map_sqlx)?;
-            let Some(node) = node else { continue };
+        for node in locked_nodes {
+            let node_id: String = node.try_get("node_id").map_err(map_sqlx)?;
             let paused_now: i32 = node.try_get("dispatch_paused").map_err(map_sqlx)?;
             let node_origin: String = node.try_get("dispatch_pause_origin").map_err(map_sqlx)?;
             if paused_now != 0 && node_origin == origin {

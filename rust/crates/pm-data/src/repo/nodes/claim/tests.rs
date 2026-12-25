@@ -295,3 +295,61 @@ fn failure_transition_records_first_false_corroborates_second_family_and_respect
         assert!(!non_false.corroborated_false, "{class}");
     }
 }
+
+#[test]
+fn task_matches_claim_policy_checks_status_dispatch_and_required_tags() {
+    assert!(task_matches_claim_policy("ACTIVE", 1, "[]", &[]).unwrap());
+    assert!(!task_matches_claim_policy("ACTIVE", 0, "[]", &[]).unwrap());
+    assert!(!task_matches_claim_policy("ARCHIVED", 1, "[]", &[]).unwrap());
+    assert!(!task_matches_claim_policy("MERGED", 1, "[]", &[]).unwrap());
+
+    let required = vec!["algebra".to_string(), "easy".to_string()];
+    assert!(
+        task_matches_claim_policy("ACTIVE", 1, r#"["easy","algebra","extra"]"#, &required).unwrap()
+    );
+    assert!(!task_matches_claim_policy("ACTIVE", 1, r#"["algebra"]"#, &required).unwrap());
+}
+
+#[test]
+fn claim_paths_lock_nodes_before_tasks_for_share() {
+    let claim_src = include_str!("../claim.rs");
+    let sql_src = include_str!("sql.rs");
+    assert!(
+        sql_src.contains("FROM tasks\nWHERE task_id = $1\nFOR SHARE"),
+        "LOCK_TASK_FOR_CLAIM_SHARE must lock tasks FOR SHARE"
+    );
+
+    let claim_node_start = claim_src
+        .find("pub(super) async fn claim_node(")
+        .expect("claim_node present");
+    let claim_next_start = claim_src
+        .find("pub(super) async fn claim_next_node(")
+        .expect("claim_next_node present");
+
+    let claim_node_body = &claim_src[claim_node_start..claim_next_start];
+    let node_lock_pos = claim_node_body
+        .find("LOCK_NODE_FOR_CLAIM")
+        .expect("claim_node locks nodes");
+    let task_lock_pos = claim_node_body
+        .find("LOCK_TASK_FOR_CLAIM_SHARE")
+        .expect("claim_node locks tasks FOR SHARE");
+    assert!(
+        node_lock_pos < task_lock_pos,
+        "claim_node must lock nodes ({node_lock_pos}) before tasks FOR SHARE ({task_lock_pos})"
+    );
+
+    let claim_next_body = &claim_src[claim_next_start..];
+    let select_cand_pos = claim_next_body
+        .find("select_next_claim_candidate_batch")
+        .expect("claim_next_node selects & locks candidate node");
+    let next_task_lock_pos = claim_next_body
+        .find("LOCK_TASK_FOR_CLAIM_SHARE")
+        .expect("claim_next_node locks tasks FOR SHARE");
+    let update_node_pos = claim_next_body
+        .find("update_claimed_next_node")
+        .expect("claim_next_node updates node only after task FOR SHARE");
+    assert!(
+        select_cand_pos < next_task_lock_pos && next_task_lock_pos < update_node_pos,
+        "claim_next_node must lock node ({select_cand_pos}) < tasks FOR SHARE ({next_task_lock_pos}) < update node ({update_node_pos})"
+    );
+}

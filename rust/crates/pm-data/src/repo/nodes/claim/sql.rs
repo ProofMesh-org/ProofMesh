@@ -4,27 +4,42 @@ use crate::DataError;
 use pm_domain::{ClaimCandidate, ClaimNextNodeRequest};
 use sqlx::{postgres::PgRow, PgConnection, Row};
 
-pub(super) async fn claim_next_node_batch(
+pub(super) async fn select_next_claim_candidate_batch(
     db: &mut PgConnection,
     candidates: &[ClaimCandidate],
     req: &ClaimNextNodeRequest,
     task_ids: Option<&[String]>,
+    exclude_task_ids: &[String],
     skeleton_only: bool,
-    lease_expiry: f64,
-    init_deadline: Option<f64>,
 ) -> Result<Option<PgRow>, sqlx::Error> {
     let (ids, versions): (Vec<_>, Vec<_>) = candidates
         .iter()
         .map(|c| (c.node_id.as_str(), c.version))
         .unzip();
-    sqlx::query(CLAIM_NEXT_NODE_SKIP_LOCKED)
+    sqlx::query(SELECT_NEXT_CLAIM_CANDIDATE_SKIP_LOCKED)
         .bind(&ids)
         .bind(&versions)
         .bind(task_ids)
-        .bind(&req.exclude_task_ids)
+        .bind(exclude_task_ids)
         .bind(&req.required_tags)
         .bind(req.allowed_tiers.as_slice())
         .bind(skeleton_only)
+        .bind(req.now)
+        .fetch_optional(db)
+        .await
+}
+
+pub(super) async fn update_claimed_next_node(
+    db: &mut PgConnection,
+    node_id: &str,
+    version: i32,
+    lease_epoch: i32,
+    req: &ClaimNextNodeRequest,
+    lease_expiry: f64,
+    init_deadline: Option<f64>,
+) -> Result<Option<PgRow>, sqlx::Error> {
+    sqlx::query(UPDATE_CLAIMED_NEXT_NODE)
+        .bind(node_id)
         .bind(&req.agent_id)
         .bind(&req.model_id)
         .bind(&req.model_family)
@@ -32,7 +47,8 @@ pub(super) async fn claim_next_node_batch(
         .bind(&req.harness_version)
         .bind(lease_expiry)
         .bind(init_deadline)
-        .bind(req.now)
+        .bind(version)
+        .bind(lease_epoch)
         .fetch_optional(db)
         .await
 }
@@ -80,14 +96,22 @@ pub(super) async fn apply_claim_budgets(
     .await?)
 }
 
-pub(super) const LOCK_NODE_WITH_TASK: &str = "
-SELECT n.node_id, n.task_id, n.status, n.dispatch_paused, n.version, n.lease_epoch,
-       n.lease_expires_at, n.depends_on, n.min_tier, n.difficulty,
-       t.status AS task_status, t.dispatch_enabled
-FROM nodes n
-JOIN tasks t USING(task_id)
-WHERE n.node_id = $1
-FOR UPDATE OF n";
+pub(super) const LOCK_NODE_FOR_CLAIM: &str = "
+SELECT node_id, task_id, status, dispatch_paused, version, lease_epoch,
+       lease_expires_at, depends_on, min_tier, difficulty
+FROM nodes
+WHERE node_id = $1
+FOR UPDATE";
+
+// Acquired strictly AFTER locking the candidate `nodes` row (`nodes -> tasks`
+// canonical lock order) so concurrent `tasks` pause/archive/tag updates
+// serialize with claims without deadlocking against `update_task_policy` or
+// `nodes -> tasks` planner/verification transactions.
+pub(super) const LOCK_TASK_FOR_CLAIM_SHARE: &str = "
+SELECT status, dispatch_enabled, tags
+FROM tasks
+WHERE task_id = $1
+FOR SHARE";
 
 pub(super) const HAS_ACTIVE_CHILD: &str = "
 SELECT EXISTS(
@@ -121,70 +145,72 @@ SET outcome = 'FORCE_RELEASED',
     active_seconds = GREATEST(0.0, last_activity_at - started_at)
 WHERE node_id = $2 AND lease_epoch = $3 AND outcome = 'ACTIVE'";
 
-pub(super) const CLAIM_NEXT_NODE_SKIP_LOCKED: &str = "
+pub(super) const SELECT_NEXT_CLAIM_CANDIDATE_SKIP_LOCKED: &str = "
 WITH selected AS (
     SELECT candidate.node_id, candidate.version, candidate.ordinality
     FROM unnest($1::text[], $2::int[]) WITH ORDINALITY
          AS candidate(node_id, version, ordinality)
-), candidate AS (
-    SELECT n.node_id
-    FROM nodes n
-    JOIN tasks t USING(task_id)
-    JOIN selected s ON s.node_id=n.node_id AND s.version=n.version
-    WHERE t.status = 'ACTIVE'
-      AND t.dispatch_enabled = 1
-      AND ($3::text[] IS NULL OR n.task_id = ANY($3))
-      AND NOT (n.task_id = ANY($4::text[]))
-      AND NOT EXISTS (
-          SELECT 1 FROM unnest($5::text[]) required(tag)
-          WHERE NOT (t.tags::jsonb ? required.tag)
-      )
-      AND ((n.status = 'OPEN' AND (n.session_deadline_at IS NULL OR n.session_deadline_at > $15))
-           OR (n.status = 'LEASED' AND n.lease_expires_at <= $15))
-      AND n.dispatch_paused = 0
-      AND (
-          cardinality($6::text[]) = 0
-          OR n.min_tier IS NULL
-          OR n.min_tier = ANY($6)
-      )
-      AND (NOT $7::boolean OR (n.version = 1 AND n.difficulty <> 'hard'))
-      AND NOT EXISTS (
-          SELECT 1 FROM nodes c
-          WHERE c.parent_node_id = n.node_id AND c.status <> 'PRUNED'
-      )
-      AND NOT EXISTS (
-          SELECT 1
-          FROM node_edges edge
-          JOIN nodes c
-            ON c.task_id = edge.task_id AND c.node_id = edge.child_id
-          WHERE edge.task_id = n.task_id AND edge.parent_id = n.node_id AND c.status <> 'PRUNED'
-      )
-      AND NOT EXISTS (
-          SELECT 1
-          FROM jsonb_array_elements_text(n.depends_on::jsonb) AS dep(dep_id)
-          LEFT JOIN nodes dn ON dn.node_id = dep.dep_id
-          WHERE dn.node_id IS NULL OR dn.status NOT IN ('VERIFIED', 'DECOMPOSED')
-      )
-    ORDER BY s.ordinality
-    FOR UPDATE OF n SKIP LOCKED
-    LIMIT 1
 )
+SELECT n.node_id, n.task_id, n.version, n.lease_epoch
+FROM nodes n
+JOIN tasks t USING(task_id)
+JOIN selected s ON s.node_id=n.node_id AND s.version=n.version
+WHERE t.status = 'ACTIVE'
+  AND t.dispatch_enabled = 1
+  AND ($3::text[] IS NULL OR n.task_id = ANY($3))
+  AND NOT (n.task_id = ANY($4::text[]))
+  AND NOT EXISTS (
+      SELECT 1 FROM unnest($5::text[]) required(tag)
+      WHERE NOT (t.tags::jsonb ? required.tag)
+  )
+  AND ((n.status = 'OPEN' AND (n.session_deadline_at IS NULL OR n.session_deadline_at > $8))
+       OR (n.status = 'LEASED' AND n.lease_expires_at <= $8))
+  AND n.dispatch_paused = 0
+  AND (
+      cardinality($6::text[]) = 0
+      OR n.min_tier IS NULL
+      OR n.min_tier = ANY($6)
+  )
+  AND (NOT $7::boolean OR (n.version = 1 AND n.difficulty <> 'hard'))
+  AND NOT EXISTS (
+      SELECT 1 FROM nodes c
+      WHERE c.parent_node_id = n.node_id AND c.status <> 'PRUNED'
+  )
+  AND NOT EXISTS (
+      SELECT 1
+      FROM node_edges edge
+      JOIN nodes c
+        ON c.task_id = edge.task_id AND c.node_id = edge.child_id
+      WHERE edge.task_id = n.task_id AND edge.parent_id = n.node_id AND c.status <> 'PRUNED'
+  )
+  AND NOT EXISTS (
+      SELECT 1
+      FROM jsonb_array_elements_text(n.depends_on::jsonb) AS dep(dep_id)
+      LEFT JOIN nodes dn ON dn.node_id = dep.dep_id
+      WHERE dn.node_id IS NULL OR dn.status NOT IN ('VERIFIED', 'DECOMPOSED')
+  )
+ORDER BY s.ordinality
+FOR UPDATE OF n SKIP LOCKED
+LIMIT 1";
+
+pub(super) const UPDATE_CLAIMED_NEXT_NODE: &str = "
 UPDATE nodes n
 SET status = 'LEASED',
-    claimed_by = $8,
-    model_id = $9,
-    model_family = $10,
-    harness = $11,
-    harness_version = $12,
-    lease_expires_at = $13,
-    initial_activity_deadline_at = $14,
+    claimed_by = $2,
+    model_id = $3,
+    model_family = $4,
+    harness = $5,
+    harness_version = $6,
+    lease_expires_at = $7,
+    initial_activity_deadline_at = $8,
     session_deadline_at = CASE WHEN n.status = 'LEASED' THEN NULL ELSE n.session_deadline_at END,
     max_verify_attempts = CASE WHEN n.status = 'LEASED' THEN NULL ELSE n.max_verify_attempts END,
     token_budget = CASE WHEN n.status = 'LEASED' THEN NULL ELSE n.token_budget END,
     verify_attempts_used = CASE WHEN n.status = 'LEASED' THEN 0 ELSE n.verify_attempts_used END,
     lease_epoch = n.lease_epoch + 1
-FROM candidate
-WHERE n.node_id = candidate.node_id
+WHERE n.node_id = $1
+  AND n.version = $9
+  AND n.lease_epoch = $10
 RETURNING n.node_id, n.task_id, n.version, n.lease_epoch, n.status, n.claimed_by,
           n.lease_expires_at, n.initial_activity_deadline_at, n.statement, n.imports,
           n.session_deadline_at, n.max_verify_attempts, n.verify_attempts_used,
