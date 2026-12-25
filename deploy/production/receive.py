@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Forced SSH command. Install outside the checkout, owned by root (see README)."""
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import fcntl
 import gzip
 import hashlib
@@ -350,6 +350,30 @@ def component_lock(component):
             fcntl.flock(lock, fcntl.LOCK_UN)
 
 
+def _preserve_link(rollback, link):
+    """Remember the link itself, including relative targets and absent history."""
+    if link.is_symlink():
+        saved = link.readlink()
+    elif link.is_dir():
+        raise IsADirectoryError(link)
+    elif link.exists():
+        raise FileExistsError(link)
+    else:
+        saved = None
+
+    def restore():
+        if saved is None:
+            if link.is_symlink():
+                link.unlink()
+        elif not link.is_symlink() or link.readlink() != saved:
+            switch(link, saved)
+            if link == BASE / "host":
+                subprocess.run(["systemctl", "restart", "pm-host.service"], check=True)
+                subprocess.run(["systemctl", "is-active", "--quiet", "pm-host.service"], check=True)
+
+    rollback.callback(restore)
+
+
 def activate(component, target, *, expected_current=None):
     with component_lock(component):
         link = BASE / component
@@ -364,39 +388,42 @@ def activate(component, target, *, expected_current=None):
         manage_web = component == "assets" and web_link.is_symlink()
         old_web = web_link.resolve(strict=True) if manage_web else None
         web_target = target / "web"
-        if old == target and (not manage_web or old_web == web_target):
+        change_web = manage_web and old_web != web_target
+        # Stage the old web root before either public link moves. Some layouts
+        # point web through assets, and old sessions still need their hashed files.
+        changes = {}
+        if change_web:
+            changes[BASE / "web-previous"] = old_web
+        if old != target:
+            changes[link] = target
+        if change_web:
+            changes[web_link] = web_target
+        if not changes:
             verify(component, target)
             return
-        switched_main = False
-        switched_web = False
-        try:
-            if old != target:
-                switch(BASE / (component + "-previous"), old)
-                switch(link, target)
-                switched_main = True
-            if manage_web and old_web != web_target:
-                switch(BASE / "web-previous", old_web)
-                switch(web_link, web_target)
-                switched_web = True
+        previous = BASE / (component + "-previous")
+        with ExitStack() as rollback:
+            # Take all snapshots under the lock before the first rename. Restore
+            # in reverse order, even if one of the rollback operations fails.
+            if link in changes:
+                _preserve_link(rollback, previous)
+            for path in changes:
+                _preserve_link(rollback, path)
+            for path, destination in changes.items():
+                switch(path, destination)
             if component == "host":
                 subprocess.run(["systemctl", "restart", "pm-host.service"], check=True)
             for attempt in range(10):
                 try:
                     verify(component, target)
-                    return
+                    break
                 except (OSError, RuntimeError, ValueError, http.client.HTTPException, subprocess.CalledProcessError):
                     if attempt == 9:
                         raise
                     time.sleep(2)
-        except BaseException:
-            if switched_web:
-                switch(web_link, old_web)
-            if switched_main:
-                switch(link, old)
-            if component == "host" and switched_main:
-                subprocess.run(["systemctl", "restart", "pm-host.service"], check=True)
-                subprocess.run(["systemctl", "is-active", "--quiet", "pm-host.service"], check=True)
-            raise
+            if link in changes:
+                switch(previous, old)
+            rollback.pop_all()
 
 
 def retention_report():

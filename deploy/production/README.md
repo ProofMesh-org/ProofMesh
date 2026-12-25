@@ -33,8 +33,8 @@ Host 构建还会按同一 Verifier 锁定产出独立的[五档受信验证服�
 
 若 Host 已在运行目标提交，重跑发布时只读取公开镜像清单，无需重新下载 Lean 和 Mathlib 层。接收器会逐字节对比同名发布目录中的文件，包括记录镜像摘要和 Client 提交的 `release.json`。内容一致才继续，跳过备份和 Host 重启。切换网页前仍需验收 GitHub 登录入口、MCP、集群和公开下载。
 
-- Host 验收失败时恢复旧 host 链接并重启。安装包尚未开放。发布开始前要求新 Host 保持旧 Client 可用。
-- Client 公开下载失败时保持新 Host 和原站点。站点比对失败时恢复 assets 链接。此时部分用户可能已下载新版 Client，禁止自动退回不兼容的 Host。检查 host-previous、assets-previous 和 GitHub 分发分支，按实际兼容性向前修复。
+- Host 和 assets 各自在验收通过后才更新对应的 previous 链接。Host 验收失败时恢复旧 host 链接并重启，保留原 host-previous。安装包尚未开放。发布开始前要求新 Host 保持旧 Client 可用。
+- Client 公开下载失败时保持新 Host 和原站点。切换网页前先让 web-previous 指向原站点，供旧页面继续读取资源。站点切换或比对失败时恢复 assets、web 及各自的 previous 链接，首次切换前没有的链接也会移除。此时部分用户可能已下载新版 Client，禁止自动退回不兼容的 Host。检查 host-previous、assets-previous、web-previous 和 GitHub 分发分支，按实际兼容性向前修复。
 - 对同一 main 提交优先重跑失败的任务。已有镜像必须来自该提交，已发布的同一棵安装包文件树复用原分发提交，生产目录拒绝同名不同内容。若 main 已前进，旧任务停止，重新核对待发布的镜像标签及版本。处理进程强制中断时检查运行进程和链接，确认状态后再重试。旧版本目录和带时间戳的备份按运维留存策略管理。
 
 ## 40 GB 主机的空间管理
