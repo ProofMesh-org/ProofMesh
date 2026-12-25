@@ -43,14 +43,14 @@ WHERE node_id = $2 AND lease_epoch = $3 AND outcome = 'ACTIVE'";
 
 pub(super) const CLAIM_NEXT_NODE_SKIP_LOCKED: &str = "
 WITH candidate AS (
-    SELECT n.node_id
+    SELECT n.node_id, n.status AS prev_status, n.lease_epoch AS prev_lease_epoch
     FROM nodes n
     JOIN tasks t USING(task_id)
     WHERE t.status = 'ACTIVE'
       AND t.dispatch_enabled = 1
-      AND NOT (t.tags::jsonb ? $2)
+      AND NOT (COALESCE(pm_json_extract_jsonb(t.tags, '$'), '[]'::jsonb) ? $2)
       AND ($1::text[] IS NULL OR n.task_id = ANY($1))
-      AND n.status = 'OPEN'
+      AND (n.status = 'OPEN' OR (n.status = 'LEASED' AND n.lease_expires_at <= $11))
       AND n.dispatch_paused = 0
       AND (
           cardinality($3::text[]) = 0
@@ -70,7 +70,11 @@ WITH candidate AS (
       )
       AND NOT EXISTS (
           SELECT 1
-          FROM jsonb_array_elements_text(n.depends_on::jsonb) AS dep(dep_id)
+          FROM jsonb_array_elements_text(
+              CASE WHEN jsonb_typeof(pm_json_extract_jsonb(n.depends_on, '$')) = 'array'
+                   THEN pm_json_extract_jsonb(n.depends_on, '$')
+                   ELSE '[]'::jsonb END
+          ) AS dep(dep_id)
           LEFT JOIN nodes dn ON dn.node_id = dep.dep_id
           WHERE dn.node_id IS NULL OR dn.status NOT IN ('VERIFIED', 'DECOMPOSED')
       )
@@ -87,13 +91,17 @@ SET status = 'LEASED',
     harness_version = $8,
     lease_expires_at = $9,
     initial_activity_deadline_at = $10,
+    session_deadline_at = CASE WHEN n.status = 'LEASED' THEN NULL ELSE n.session_deadline_at END,
+    max_verify_attempts = CASE WHEN n.status = 'LEASED' THEN NULL ELSE n.max_verify_attempts END,
+    token_budget = CASE WHEN n.status = 'LEASED' THEN NULL ELSE n.token_budget END,
+    verify_attempts_used = CASE WHEN n.status = 'LEASED' THEN 0 ELSE n.verify_attempts_used END,
     lease_epoch = n.lease_epoch + 1
 FROM candidate
 WHERE n.node_id = candidate.node_id
 RETURNING n.node_id, n.task_id, n.version, n.lease_epoch, n.status, n.claimed_by,
           n.lease_expires_at, n.initial_activity_deadline_at, n.statement, n.imports,
           n.depends_on, n.draft_checkpoint, n.planner_guidance, n.difficulty,
-          n.min_tier, n.preferred_tier";
+          n.min_tier, n.preferred_tier, candidate.prev_status, candidate.prev_lease_epoch";
 
 pub(super) const CAS_RENEW_LEASE: &str = "
 UPDATE nodes
@@ -106,10 +114,10 @@ WHERE node_id = $2
 RETURNING version, lease_epoch, lease_expires_at, initial_activity_deadline_at";
 
 pub(super) const SELECT_LATEST_SUBMISSION_ATTEMPT: &str = "
-SELECT state, error
-FROM submission_attempts
+SELECT status AS state, COALESCE(pm_json_text(result_json, '$.error'), '') AS error
+FROM external_verification_jobs
 WHERE node_id = $1 AND agent_id = $2
-ORDER BY updated_at DESC, seq DESC
+ORDER BY updated_at DESC
 LIMIT 1";
 
 pub(super) const SELECT_OPEN_NODES_BY_TASK: &str = "

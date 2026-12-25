@@ -1,18 +1,19 @@
 //! Bounded blocking archive I/O stays off the async runtime and outside SQL locks.
 use super::{Archive, Receipt};
-use pm_data::{event_outbox::Delivery, DataError, PgPoolHandle};
+use pm_domain::DomainError;
+use pm_service::EventOutboxService;
 use std::sync::{Arc, Mutex};
 
 /// One bounded batch. A caller must pace batches, including empty ones.
 pub async fn drain_batch(
-    pool: &PgPoolHandle,
+    outbox: &EventOutboxService,
     archive: Arc<Mutex<Archive>>,
     limit: u16,
-) -> Result<usize, DataError> {
+) -> Result<usize, DomainError> {
     let mut acknowledged = 0;
-    for delivery in Delivery::claim(pool, limit).await? {
+    for delivery in outbox.claim_deliveries(limit).await? {
         let Some(record) = delivery.record.as_ref() else {
-            delivery.retry(pool).await?;
+            outbox.retry_delivery(delivery).await?;
             continue;
         };
         let sink = archive.clone();
@@ -29,9 +30,9 @@ pub async fn drain_batch(
         .await
         .unwrap_or(false);
         if durable {
-            acknowledged += usize::from(delivery.acknowledge(pool).await?);
+            acknowledged += usize::from(outbox.acknowledge_delivery(delivery).await?);
         } else {
-            delivery.retry(pool).await?;
+            outbox.retry_delivery(delivery).await?;
         }
     }
     Ok(acknowledged)

@@ -390,7 +390,7 @@ async fn failure_evidence(
         "WITH windows AS (
              SELECT t.task_id,
                     CASE WHEN r.name IS NULL THEN 0
-                         WHEN pm_json_extract_jsonb(t.tags, '$') ? $3
+                         WHEN COALESCE(pm_json_extract_jsonb(t.tags, '$'), '[]'::jsonb) ? $3
                          THEN COALESCE((pm_json_extract_jsonb(r.value, '$')->>'reset_through')::bigint, 0)
                          ELSE COALESCE((pm_json_extract_jsonb(r.value, '$')->>'paused_through')::bigint, 0) END AS cutoff
                FROM tasks t LEFT JOIN runtime_settings r ON r.name=$4 || t.task_id
@@ -614,13 +614,22 @@ pub async fn run_task_breaker_pass(
     })
 }
 
-/// Read-side repository boundary for `GET /api/goldbach/task-breaker`. The
-/// breaker snapshot is written by the loop; the paused population is computed
-/// live so the route answers even while the loop is off. Read-only either
-/// way: it never re-evaluates or mutates state.
+/// Repository boundary for `GET /api/goldbach/task-breaker` and its
+/// background sweep (`C-055`).
 #[async_trait::async_trait]
 pub trait TaskBreakerRepository: Send + Sync {
     async fn task_breaker(&self, now: f64) -> Result<Value, DataError>;
+    async fn task_breaker_enabled(&self) -> Result<bool, DataError>;
+    async fn false_threshold(&self) -> Result<i64, DataError>;
+    async fn lease_threshold(&self) -> Result<i64, DataError>;
+    async fn auto_pause_enabled(&self) -> Result<bool, DataError>;
+    async fn run_task_breaker_pass(
+        &self,
+        now: f64,
+        false_threshold: i64,
+        lease_threshold: i64,
+        auto_pause: bool,
+    ) -> Result<BreakerPassOutcome, DataError>;
 }
 
 #[async_trait::async_trait]
@@ -633,7 +642,7 @@ impl TaskBreakerRepository for crate::repo::PgRepositories {
         let mut tx = self.pool.begin_read_only().await?;
         let (active_total, paused_total): (i64, i64) = sqlx::query_as(
             "SELECT COUNT(*) FILTER (WHERE status = 'ACTIVE'),
-                    COUNT(*) FILTER (WHERE status = 'ACTIVE' AND tags::jsonb ? $1)
+                    COUNT(*) FILTER (WHERE status = 'ACTIVE' AND COALESCE(pm_json_extract_jsonb(tags, '$'), '[]'::jsonb) ? $1)
                FROM tasks",
         )
         .bind(pm_domain::CATALOGUE_PAUSE_TAG)
@@ -641,7 +650,7 @@ impl TaskBreakerRepository for crate::repo::PgRepositories {
         .await?;
         let paused_tasks: Vec<String> = sqlx::query_scalar(
             "SELECT task_id FROM tasks
-              WHERE status = 'ACTIVE' AND tags::jsonb ? $1
+              WHERE status = 'ACTIVE' AND COALESCE(pm_json_extract_jsonb(tags, '$'), '[]'::jsonb) ? $1
               ORDER BY task_id",
         )
         .bind(pm_domain::CATALOGUE_PAUSE_TAG)
@@ -669,6 +678,32 @@ impl TaskBreakerRepository for crate::repo::PgRepositories {
             .max(-1.)),
         });
         Ok(payload)
+    }
+
+    async fn task_breaker_enabled(&self) -> Result<bool, DataError> {
+        task_breaker_enabled(&self.pool).await
+    }
+
+    async fn false_threshold(&self) -> Result<i64, DataError> {
+        false_threshold(&self.pool).await
+    }
+
+    async fn lease_threshold(&self) -> Result<i64, DataError> {
+        lease_threshold(&self.pool).await
+    }
+
+    async fn auto_pause_enabled(&self) -> Result<bool, DataError> {
+        auto_pause_enabled(&self.pool).await
+    }
+
+    async fn run_task_breaker_pass(
+        &self,
+        now: f64,
+        false_threshold: i64,
+        lease_threshold: i64,
+        auto_pause: bool,
+    ) -> Result<BreakerPassOutcome, DataError> {
+        run_task_breaker_pass(&self.pool, now, false_threshold, lease_threshold, auto_pause).await
     }
 }
 

@@ -775,8 +775,7 @@ pub(crate) async fn apply_replan_decomposition(
         .await
         .map_err(map_sqlx)?;
 
-    let mut touched_nodes = Vec::with_capacity(prune_ids.len() + req.children.len() + 1);
-    let mut pruned_actual = Vec::new();
+    let mut pruned_actual: Vec<String> = Vec::new();
     if !prune_ids.is_empty() {
         pruned_actual = sqlx::query_scalar(
             "UPDATE nodes SET status='PRUNED',claimed_by=NULL,lease_expires_at=NULL,
@@ -789,7 +788,6 @@ pub(crate) async fn apply_replan_decomposition(
         .fetch_all(&mut *tx)
         .await
         .map_err(map_sqlx)?;
-        touched_nodes.extend(pruned_actual.iter().cloned());
     }
 
     // 9. Insert new child nodes and shared edges.
@@ -835,8 +833,7 @@ pub(crate) async fn apply_replan_decomposition(
                 child.node_id
             )));
         };
-        created_children.push(new_id.clone());
-        touched_nodes.push(new_id);
+        created_children.push(new_id);
     }
 
     for shared_id in &unique_shared {
@@ -876,7 +873,6 @@ pub(crate) async fn apply_replan_decomposition(
     .fetch_one(&mut *tx)
     .await
     .map_err(map_sqlx)?;
-    touched_nodes.push(req.target_node_id.clone());
 
     // 11. Settle approved proposal (if any) and supersede all other PENDING proposals
     //     on the replanned node and pruned descendants.
@@ -909,10 +905,6 @@ pub(crate) async fn apply_replan_decomposition(
     .execute(&mut *tx)
     .await
     .map_err(map_sqlx)?;
-
-    crate::summary_changes::touch_node_summary_changes(&mut tx, &touched_nodes)
-        .await
-        .map_err(DataError::into_domain)?;
 
     // If all task nodes are now terminal (e.g. replan kept only VERIFIED children),
     // bump merge_version so the background merge reconciler runs immediately.

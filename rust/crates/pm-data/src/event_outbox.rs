@@ -1,5 +1,6 @@
 //! Leased delivery of local state events. Never consumes external submission jobs.
 use crate::{DataError, PgPoolHandle};
+pub use pm_domain::event_stream::ReplayRange;
 use pm_domain::event_stream::{event_id, Reader, Record, EVENT_SCHEMA};
 use serde_json::json;
 use sqlx::Row;
@@ -100,27 +101,39 @@ impl Delivery {
     }
 }
 
-/// Half-open range inside one PostgreSQL repeatable-read snapshot.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReplayRange {
-    Cursor(i64, i64),
-    SourceMs(i64, i64),
+/// Read-only streaming cursor over a PostgreSQL repeatable-read outbox snapshot.
+#[async_trait::async_trait]
+pub trait OutboxReplayCursor: Send {
+    async fn next_page(&mut self) -> Result<Vec<(i64, Record)>, DataError>;
+    async fn close(self: Box<Self>) -> Result<(), DataError>;
+}
+
+/// Repository boundary for outbox delivery leasing and repeatable-read replay (`C-055`).
+#[async_trait::async_trait]
+pub trait EventOutboxRepository: Send + Sync {
+    async fn claim_deliveries(&self, limit: u16) -> Result<Vec<Delivery>, DataError>;
+    async fn acknowledge_delivery(&self, delivery: Delivery) -> Result<bool, DataError>;
+    async fn retry_delivery(&self, delivery: Delivery) -> Result<bool, DataError>;
+    async fn open_replay(
+        &self,
+        range: ReplayRange,
+    ) -> Result<Box<dyn OutboxReplayCursor>, DataError>;
 }
 
 /// Read-only view without a lease or acknowledgement capability.
-pub struct Replay<'a> {
-    tx: sqlx::Transaction<'a, sqlx::Postgres>,
+pub struct Replay {
+    tx: sqlx::Transaction<'static, sqlx::Postgres>,
     range: ReplayRange,
     after: i64,
 }
-impl<'a> Replay<'a> {
-    pub async fn open(pool: &'a PgPoolHandle, range: ReplayRange) -> Result<Self, DataError> {
+impl Replay {
+    pub async fn open(pool: &PgPoolHandle, range: ReplayRange) -> Result<Self, DataError> {
         let (ReplayRange::Cursor(start, end) | ReplayRange::SourceMs(start, end)) = range;
         if start < 0 || end <= start {
-            return Err(DataError::Query("invalid replay range".into()));
+            return Err(DataError::InvalidInput("invalid replay range".into()));
         }
         Ok(Self {
-            tx: pool.begin_read_only().await?,
+            tx: pool.begin_read_only_owned().await?,
             range,
             after: 0,
         })
@@ -155,5 +168,38 @@ impl<'a> Replay<'a> {
     pub async fn close(self) -> Result<(), DataError> {
         self.tx.commit().await?;
         Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl OutboxReplayCursor for Replay {
+    async fn next_page(&mut self) -> Result<Vec<(i64, Record)>, DataError> {
+        Replay::next_page(self).await
+    }
+
+    async fn close(self: Box<Self>) -> Result<(), DataError> {
+        (*self).close().await
+    }
+}
+
+#[async_trait::async_trait]
+impl EventOutboxRepository for crate::repo::PgRepositories {
+    async fn claim_deliveries(&self, limit: u16) -> Result<Vec<Delivery>, DataError> {
+        Delivery::claim(&self.pool, limit).await
+    }
+
+    async fn acknowledge_delivery(&self, delivery: Delivery) -> Result<bool, DataError> {
+        delivery.acknowledge(&self.pool).await
+    }
+
+    async fn retry_delivery(&self, delivery: Delivery) -> Result<bool, DataError> {
+        delivery.retry(&self.pool).await
+    }
+
+    async fn open_replay(
+        &self,
+        range: ReplayRange,
+    ) -> Result<Box<dyn OutboxReplayCursor>, DataError> {
+        Ok(Box::new(Replay::open(&self.pool, range).await?))
     }
 }

@@ -82,7 +82,7 @@ async fn run_async() -> Result<(), Box<dyn Error>> {
 
 #[cfg(unix)]
 async fn replay_events(args: Vec<String>) -> Result<(), Box<dyn Error>> {
-    use pm_data::event_outbox::ReplayRange;
+    use pm_domain::event_stream::ReplayRange;
     const USAGE: &str = "usage: pm-host --replay-events cursor|source-ms START END NEW_DIRECTORY";
     let [kind, start, end, dir] = args.as_slice() else {
         return Err(USAGE.into());
@@ -93,12 +93,16 @@ async fn replay_events(args: Vec<String>) -> Result<(), Box<dyn Error>> {
         "source-ms" => ReplayRange::SourceMs(start, end),
         _ => return Err(USAGE.into()),
     };
-    let config = migrate_cli::MigrationConfig::pool_config(|key| std::env::var(key).ok())
+    let config = config::pg::PgEnvConfig::from_env()
+        .and_then(|pg| pg.into_pool_config("--replay-events"))
         .map_err(|_| "invalid PostgreSQL replay configuration")?;
     let pool = pm_data::PgPoolHandle::connect(&config)
         .await
         .map_err(|_| "replay database unavailable")?;
-    let count = pm_host::archive::replay::export(&pool, range, std::path::Path::new(dir)).await?;
+    let outbox = pm_service::EventOutboxService::new(std::sync::Arc::new(
+        pm_data::PgRepositories::new(pool),
+    ));
+    let count = pm_host::archive::replay::export(&outbox, range, std::path::Path::new(dir)).await?;
     println!("exported {count} events");
     Ok(())
 }
@@ -108,7 +112,9 @@ async fn run_server() -> Result<(), Box<dyn Error>> {
     if let Ok(directive) = format!("{}=off", pm_domain::CHECKPOINT_TARGET).parse() {
         env_filter = env_filter.add_directive(directive);
     }
-    let checkpoint_cfg = CheckpointSinkConfig::from_env();
+    let obs_cfg = config::observability::ObservabilityConfig::from_env()
+        .map_err(|error| format!("observability configuration error: {error}"))?;
+    let checkpoint_cfg = CheckpointSinkConfig::from_observability(&obs_cfg);
     let checkpoint_layer = CheckpointLayer::from_config(&checkpoint_cfg)
         .map_err(|error| format!("checkpoint log configuration error: {error}"))?;
     #[cfg(unix)]
@@ -116,15 +122,15 @@ async fn run_server() -> Result<(), Box<dyn Error>> {
     #[cfg(unix)]
     let archive_maint_handle = checkpoint_layer.start_maintenance(archive_maint_rx);
     #[cfg(unix)]
-    let event_archive = match std::env::var("PROOFMESH_EVENT_CONSUMER").as_deref() {
-        Ok("1") => Some(
+    let event_archive = if obs_cfg.event_consumer_enabled {
+        Some(
             checkpoint_layer
                 .archive
                 .clone()
                 .ok_or("event consumer requires PROOFMESH_ARCHIVE_DIR")?,
-        ),
-        Ok("0") | Err(std::env::VarError::NotPresent) => None,
-        _ => return Err("PROOFMESH_EVENT_CONSUMER must be 0 or 1".into()),
+        )
+    } else {
+        None
     };
     let checkpoint_filter = CheckpointLayer::layer_filter(
         checkpoint_cfg.enabled || checkpoint_cfg.archive_dir.is_some(),

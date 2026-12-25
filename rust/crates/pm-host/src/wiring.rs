@@ -14,7 +14,7 @@ use pm_data::{
     queue_channel_for_schema, AccountAdminRepository, AuthRepository, ClusterRepository,
     McpProverRepository, NodeWriteRepository, PgPoolConfig, PgPoolHandle, PgRepositories,
     PgSystemRepository, PlannerWriteRepository, RuntimeSettingsRepository,
-    SchemaMigrationRepository,
+    SchemaMigrationRepository, SystemRepository, TaskRepository,
 };
 use pm_domain::{
     AdminMemberTokenRecord, AdminSetting, CreatePatInput, CreateTaskInput, CreatedPat, DomainError,
@@ -40,7 +40,8 @@ use pm_service::mcp::{McpConfig, McpOutcome, McpSession, RepositoryPlannerTools}
 use pm_service::{
     AdminControlService, AdminSettingsService, GitHubAccountService, McpService,
     MetricsExportService, PatTokenService, PlannerWriteService, ProverInstanceService,
-    SchemaMigrationService, ServiceRegistry,
+    RefluxCongestionService, SchemaMigrationService, ServiceRegistry, SyncHealthService,
+    TaskBreakerService,
 };
 use serde_json::Value;
 use tokio::sync::watch;
@@ -140,11 +141,9 @@ impl<R, S> RegistryService<R, S> {
         self
     }
 
-    /// #726 sync-health slice; fail-closed when the host did not wire a
-    /// sync-health repository (mock registries without a Goldbach pool).
-    fn sync_health_service(
-        &self,
-    ) -> Result<&dyn pm_data::GoldbachSyncHealthRepository, DomainError> {
+    /// #726 sync-health slice; fail-closed when the host did not wire the
+    /// sync-health service.
+    fn sync_health_service(&self) -> Result<&SyncHealthService, DomainError> {
         self.registry
             .sync_health
             .as_ref()
@@ -154,11 +153,9 @@ impl<R, S> RegistryService<R, S> {
             .map(std::sync::Arc::as_ref)
     }
 
-    /// #726 reflux congestion slice; fail-closed when the host did not wire a
-    /// reflux repository (mock registries without a Goldbach pool).
-    fn reflux_congestion_service(
-        &self,
-    ) -> Result<&dyn pm_data::RefluxCongestionRepository, DomainError> {
+    /// #726 reflux congestion slice; fail-closed when the host did not wire the
+    /// reflux congestion service.
+    fn reflux_congestion_service(&self) -> Result<&RefluxCongestionService, DomainError> {
         self.registry
             .reflux_congestion
             .as_ref()
@@ -170,9 +167,9 @@ impl<R, S> RegistryService<R, S> {
             .map(std::sync::Arc::as_ref)
     }
 
-    /// #726 task-breaker slice; fail-closed when the host did not wire a
-    /// breaker repository (mock registries without a Goldbach pool).
-    fn task_breaker_service(&self) -> Result<&dyn pm_data::TaskBreakerRepository, DomainError> {
+    /// #726 task-breaker slice; fail-closed when the host did not wire the
+    /// task-breaker service.
+    fn task_breaker_service(&self) -> Result<&TaskBreakerService, DomainError> {
         self.registry
             .task_breaker
             .as_ref()

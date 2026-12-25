@@ -210,7 +210,7 @@ pub struct GitHubWebService<R> {
     open_registration: bool,
 }
 
-impl<R: AccountAdminRepository> GitHubWebService<R> {
+impl<R> GitHubWebService<R> {
     pub fn new(
         repo: R,
         api: Arc<dyn GitHubWebApi>,
@@ -238,7 +238,7 @@ impl<R: AccountAdminRepository> GitHubWebService<R> {
             secret: secret.into(),
             origin: canonical,
             reserved_members: Vec::new(),
-            open_registration: true,
+            open_registration: false,
         })
     }
 
@@ -323,5 +323,44 @@ impl<R: AccountAdminRepository + AuthRepository> WebFlow for GitHubWebService<R>
     }
     async fn logout(&self, bearer: &str) -> Result<(), DomainError> {
         self.account.logout(bearer).await.map(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pm_data::UnwiredRepository;
+
+    struct DummyGitHubApi;
+
+    #[async_trait]
+    impl GitHubWebApi for DummyGitHubApi {
+        async fn identify(
+            &self,
+            _secret: &str,
+            _callback: &str,
+            _code: &str,
+            _verifier: &str,
+        ) -> Result<GitHubProfile, GitHubApiError> {
+            Err(GitHubApiError::Unavailable)
+        }
+    }
+
+    #[test]
+    fn github_web_service_defaults_open_registration_fail_closed() {
+        let svc = GitHubWebService::new(
+            UnwiredRepository,
+            Arc::new(DummyGitHubApi),
+            "client-id",
+            "client-secret",
+            "https://proofmesh.goldbach.tech",
+        )
+        .expect("service constructs");
+        assert!(
+            !svc.open_registration,
+            "GitHubWebService::new must default open_registration to false (C-067)"
+        );
+        let opted_in = svc.with_open_registration(true);
+        assert!(opted_in.open_registration);
     }
 }

@@ -285,7 +285,7 @@ WITH active AS (
 )
 SELECT t.task_id, t.module_name, t.status, t.backend, t.owner_planner, t.co_planners, t.priority, t.tags, t.dispatch_enabled,
     count(*) FILTER (WHERE n.status = 'OPEN' AND n.dispatch_paused = 0 AND t.status = 'ACTIVE' AND t.dispatch_enabled = 1
-        AND NOT (t.tags::jsonb ? 'goldbach:catalogue-paused') AND p.parent_node_id IS NULL) AS open_nodes,
+        AND NOT (COALESCE(pm_json_extract_jsonb(t.tags, '$'), '[]'::jsonb) ? 'goldbach:catalogue-paused') AND p.parent_node_id IS NULL) AS open_nodes,
     count(*) FILTER (WHERE n.status = 'LEASED') AS leased_nodes,
     count(*) FILTER (WHERE n.status = 'VERIFIED' AND p.parent_node_id IS NULL) AS verified_leaves,
     count(n.node_id) FILTER (WHERE p.parent_node_id IS NULL) AS total_leaves,
@@ -298,10 +298,14 @@ SELECT t.task_id, t.module_name, t.status, t.backend, t.owner_planner, t.co_plan
         UNION ALL SELECT last_activity_at FROM contribution_sessions WHERE task_id = t.task_id
         UNION ALL SELECT d.created_at FROM dispatch_events d JOIN nodes dn USING(node_id) WHERE dn.task_id = t.task_id
         UNION ALL SELECT created_at FROM replan_proposals WHERE task_id = t.task_id
-        UNION ALL SELECT a.updated_at FROM submission_attempts a JOIN nodes an USING(node_id) WHERE an.task_id = t.task_id
+        UNION ALL SELECT j.updated_at FROM external_verification_jobs j WHERE j.task_id = t.task_id
     ) recent) AS recent_activity_at
 FROM tasks t LEFT JOIN active n USING(task_id)
 LEFT JOIN parents p ON p.task_id = n.task_id AND p.parent_node_id = n.node_id
 WHERE $2::text IS NULL OR t.owner_planner = $2 OR EXISTS (
-    SELECT 1 FROM jsonb_array_elements_text(t.co_planners::jsonb) AS planner WHERE planner = $2)
+    SELECT 1 FROM jsonb_array_elements_text(
+        CASE WHEN jsonb_typeof(pm_json_extract_jsonb(t.co_planners, '$')) = 'array'
+             THEN pm_json_extract_jsonb(t.co_planners, '$')
+             ELSE '[]'::jsonb END
+    ) AS planner WHERE planner = $2)
 GROUP BY t.task_id ORDER BY t.task_id";

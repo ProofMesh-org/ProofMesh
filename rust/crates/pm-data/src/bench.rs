@@ -145,7 +145,6 @@ async fn seed_benchmark_data(pool: &PgPoolHandle) -> Result<(), DataError> {
     )
     .execute(&mut *tx)
     .await?;
-    crate::summary_changes::touch_node_summary_change(&mut tx, "bench_root", "bench_task").await?;
 
     tx.commit().await?;
     Ok(())

@@ -13,7 +13,7 @@
         ▼
 ProofMesh Host = rust/crates/pm-host（唯一装配点）
      ├── pm-router   Axum 路由、鉴权提取、ETag、错误映射
-     ├── pm-service  分域业务编排、权限守卫、MCP 状态机（零 SQL / 零 HTTP）
+     ├── pm-service  分域业务编排、权限守卫、MCP 状态机（零入站 HTTP 框架 / 零 SQL 驱动，出站适配器经 trait 隔离）
      └── pm-data     sqlx 0.8 连接池、Repository、SKIP LOCKED 队列
         │
         ├──► PostgreSQL 16（唯一 Schema 真相源）

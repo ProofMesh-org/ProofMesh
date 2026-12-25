@@ -219,7 +219,7 @@ async fn revoke_token_cascade(
     let cleared_agents: Vec<String> = sqlx::query_scalar(
         "WITH locked AS MATERIALIZED (
              SELECT member_id, slot, agent_id FROM prover_instances
-             WHERE member_id = $1 AND issuer_hash = $2
+             WHERE LOWER(member_id) = LOWER($1) AND issuer_hash = $2
              ORDER BY slot ASC FOR UPDATE
          )
          UPDATE prover_instances p SET session_hash = NULL, issuer_hash = NULL
@@ -296,7 +296,6 @@ async fn revoke_token_cascade(
     } else {
         Vec::new()
     };
-    crate::summary_changes::touch_node_summary_changes(&mut tx, &released_node_ids).await?;
     let sessions_revoked: u64 = if release_member_wide {
         sqlx::query(
             "WITH locked AS MATERIALIZED (

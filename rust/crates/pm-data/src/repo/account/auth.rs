@@ -4,11 +4,12 @@ pub(crate) async fn member_removed(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     member_id: &str,
 ) -> Result<bool, DataError> {
-    let roles_json: Option<String> =
-        sqlx::query_scalar("SELECT roles FROM github_members WHERE member_id=$1 FOR SHARE")
-            .bind(member_id)
-            .fetch_optional(&mut **tx)
-            .await?;
+    let roles_json: Option<String> = sqlx::query_scalar(
+        "SELECT roles FROM github_members WHERE LOWER(member_id) = LOWER($1) FOR SHARE",
+    )
+    .bind(member_id)
+    .fetch_optional(&mut **tx)
+    .await?;
     let Some(raw) = roles_json else {
         return Ok(false);
     };
@@ -147,7 +148,7 @@ pub(super) async fn manage_github(
             // nodes (node_id ASC) -> contribution_sessions (session_id ASC).
             let agents: Vec<String> = sqlx::query_scalar(
                 "SELECT agent_id FROM prover_instances
-                 WHERE member_id = $1
+                 WHERE LOWER(member_id) = LOWER($1)
                  ORDER BY member_id ASC, slot ASC FOR UPDATE",
             )
             .bind(&member)
@@ -164,7 +165,7 @@ pub(super) async fn manage_github(
                 .await?;
             }
             if removed {
-                let released_node_ids: Vec<String> = sqlx::query_scalar(
+                sqlx::query(
                     "WITH locked AS MATERIALIZED (
                          SELECT node_id FROM nodes
                          WHERE status = 'LEASED' AND (
@@ -177,15 +178,12 @@ pub(super) async fn manage_github(
                      UPDATE nodes SET status = 'OPEN', claimed_by = NULL, lease_expires_at = NULL,
                                       initial_activity_deadline_at = NULL, session_deadline_at = NULL,
                                       max_verify_attempts = NULL, token_budget = NULL, verify_attempts_used = 0
-                     WHERE node_id IN (SELECT node_id FROM locked)
-                     RETURNING node_id",
+                     WHERE node_id IN (SELECT node_id FROM locked)",
                 )
                 .bind(&member)
                 .bind(&agents)
-                .fetch_all(&mut *tx)
+                .execute(&mut *tx)
                 .await?;
-                crate::summary_changes::touch_node_summary_changes(&mut tx, &released_node_ids)
-                    .await?;
                 sqlx::query(
                     "WITH locked AS MATERIALIZED (
                          SELECT session_id FROM contribution_sessions

@@ -1,8 +1,6 @@
 //! Export an immutable snapshot into a fresh private directory. No live archive writer.
-use pm_data::{
-    event_outbox::{Replay, ReplayRange},
-    PgPoolHandle,
-};
+use pm_domain::event_stream::ReplayRange;
+use pm_service::EventOutboxService;
 use std::{
     fs::{self, DirBuilder, File, OpenOptions},
     io::{self, BufWriter, Write},
@@ -10,9 +8,13 @@ use std::{
     path::Path,
 };
 
-pub async fn export(pool: &PgPoolHandle, range: ReplayRange, dir: &Path) -> io::Result<u64> {
+pub async fn export(
+    outbox: &EventOutboxService,
+    range: ReplayRange,
+    dir: &Path,
+) -> io::Result<u64> {
     let failed = |_| io::Error::other("event snapshot unavailable or invalid");
-    let mut replay = Replay::open(pool, range).await.map_err(failed)?;
+    let mut replay = outbox.open_replay(range).await.map_err(failed)?;
     DirBuilder::new().mode(0o700).create(dir)?;
     let pending = dir.join("events.partial");
     let file = OpenOptions::new()

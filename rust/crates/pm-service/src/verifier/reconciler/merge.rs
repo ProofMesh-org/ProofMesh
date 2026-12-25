@@ -1,6 +1,6 @@
 use super::*;
 use crate::verifier::assembly::assemble_task;
-use pm_data::PgRepositories;
+use pm_data::MergeTaskRepository;
 use std::time::Instant;
 
 const PENDING_POLL_MIN_INTERVAL: Duration = Duration::from_secs(1);
@@ -18,7 +18,7 @@ impl MergeRetry {
     }
 }
 
-impl ExternalVerifierBridge<PgRepositories> {
+impl<R: MergeTaskRepository> ExternalVerifierBridge<R> {
     fn schedule_merge_retry(
         &self,
         task_id: &str,

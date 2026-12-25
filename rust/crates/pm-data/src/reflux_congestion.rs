@@ -333,12 +333,18 @@ pub async fn save_reflux_snapshot_cas(
     Ok(expected_version + 1)
 }
 
-/// Read-side repository boundary for `GET /api/goldbach/reflux-congestion`.
-/// The snapshot is written by the congestion loop; this method only reads it
-/// back and adds the scan age. It never re-evaluates or mutates state.
+/// Repository boundary for `GET /api/goldbach/reflux-congestion` and its
+/// background sweep (`C-055`).
 #[async_trait::async_trait]
 pub trait RefluxCongestionRepository: Send + Sync {
     async fn reflux_congestion(&self, now: f64) -> Result<Value, DataError>;
+    async fn reflux_congestion_enabled(&self) -> Result<bool, DataError>;
+    async fn threshold_seconds(&self) -> Result<f64, DataError>;
+    async fn run_reflux_congestion_pass(
+        &self,
+        now: f64,
+        threshold_seconds: f64,
+    ) -> Result<CongestionSnapshot, DataError>;
 }
 
 #[async_trait::async_trait]
@@ -356,6 +362,22 @@ impl RefluxCongestionRepository for crate::repo::PgRepositories {
         })
         .max(-1.));
         Ok(payload)
+    }
+
+    async fn reflux_congestion_enabled(&self) -> Result<bool, DataError> {
+        reflux_congestion_enabled(&self.pool).await
+    }
+
+    async fn threshold_seconds(&self) -> Result<f64, DataError> {
+        threshold_seconds(&self.pool).await
+    }
+
+    async fn run_reflux_congestion_pass(
+        &self,
+        now: f64,
+        threshold_seconds: f64,
+    ) -> Result<CongestionSnapshot, DataError> {
+        run_reflux_congestion_pass(&self.pool, now, threshold_seconds).await
     }
 }
 

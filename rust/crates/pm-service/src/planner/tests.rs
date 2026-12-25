@@ -72,18 +72,16 @@ impl PlannerWriteRepository for StubPlannerRepo {
     async fn replan_node(
         &self,
         _actor: &PlannerActor,
-        _args: &serde_json::Value,
-        _now: f64,
-    ) -> Result<serde_json::Value, DomainError> {
+        _req: &ResetNodeReplanRequest,
+    ) -> Result<ResetNodeReplanResult, DomainError> {
         stub_unimplemented()
     }
 
     async fn review_count_counterexample(
         &self,
         _actor: &PlannerActor,
-        _args: &serde_json::Value,
-        _now: f64,
-    ) -> Result<serde_json::Value, DomainError> {
+        _req: &ReviewCountCounterexampleRequest,
+    ) -> Result<ReviewCountCounterexampleResult, DomainError> {
         stub_unimplemented()
     }
 

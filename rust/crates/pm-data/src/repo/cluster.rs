@@ -103,7 +103,8 @@ impl ClusterRepository for PgRepositories {
         now: f64,
         query: &NoticeFeedQuery,
     ) -> Result<Vec<SiteNoticeRecord>, DataError> {
-        let mut tx = if query.audience == "agent"
+        let mut tx = if query.record_delivery
+            && query.audience == "agent"
             && query.member.as_deref().is_some_and(|id| !id.is_empty())
         {
             self.pool.begin_read_write().await?
@@ -311,7 +312,7 @@ pub(super) async fn notice_page(
             .bind(limit),
     )
     .await?;
-    if query.audience == "agent" && !entries.is_empty() {
+    if query.record_delivery && query.audience == "agent" && !entries.is_empty() {
         if let Some(member) = query.member.as_deref().filter(|id| !id.is_empty()) {
             let ids: Vec<i64> = entries.iter().map(|n| n.id).collect();
             sqlx::query(
@@ -534,8 +535,10 @@ WHERE n.task_id = $1 AND n.status = 'OPEN' AND c.count_counterexample IS NULL";
 // — the submit_skeleton receipt of the earliest decomposing session — with
 // the hole list and author tier read out of the receipt JSON.
 const SKELETON_HOLES: &str = "
-SELECT coalesce(r.result_json::jsonb -> 'holes', '[]'::jsonb) AS holes,
-       r.result_json::jsonb ->> 'author_tier' AS author_tier,
+SELECT CASE WHEN jsonb_typeof(pm_json_extract_jsonb(r.result_json, '$.holes')) = 'array'
+            THEN pm_json_extract_jsonb(r.result_json, '$.holes')
+            ELSE '[]'::jsonb END AS holes,
+       pm_json_text(r.result_json, '$.author_tier') AS author_tier,
        s.model_id, s.member_key
 FROM contribution_sessions s
 JOIN submission_receipts r

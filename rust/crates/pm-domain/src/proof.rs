@@ -541,7 +541,43 @@ pub struct SearchVerifiedLemmasQuery {
     pub tag: Option<String>,
     pub only_merged: bool,
     pub include_proof: bool,
-    pub limit: usize,
+    pub candidate_limit: i64,
+}
+
+/// Typed request for bare version-fenced node reset (`replan_node`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResetNodeReplanRequest {
+    pub node_id: String,
+    pub now: f64,
+}
+
+/// Typed result returned by `PlannerWriteRepository::replan_node`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResetNodeReplanResult {
+    pub node_id: String,
+    pub version: i32,
+    pub status: String,
+    pub replanned_at: f64,
+}
+
+/// Typed request for reviewing a count counterexample attached to the active node version.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReviewCountCounterexampleRequest {
+    pub node_id: String,
+    pub failure_id: i64,
+    pub confirm: bool,
+    pub review_note: String,
+    pub now: f64,
+}
+
+/// Typed result returned by `PlannerWriteRepository::review_count_counterexample`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewCountCounterexampleResult {
+    pub node_id: String,
+    pub version: i32,
+    pub failure_id: i64,
+    pub disposition: String,
+    pub status: String,
 }
 
 /// Cluster-verified Lean lemma projection returned by `search_verified_lemmas`.

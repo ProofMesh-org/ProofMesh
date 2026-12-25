@@ -638,7 +638,7 @@ pub struct GitHubAccountService<R> {
     secrets: Arc<dyn SecretGenerator>,
 }
 
-impl<R: AccountAdminRepository> GitHubAccountService<R> {
+impl<R> GitHubAccountService<R> {
     pub fn new(repo: R) -> Self {
         Self {
             repo,
@@ -650,6 +650,9 @@ impl<R: AccountAdminRepository> GitHubAccountService<R> {
         self.secrets = secrets;
         self
     }
+}
+
+impl<R: AccountAdminRepository> GitHubAccountService<R> {
 
     pub async fn begin_oauth_flow(
         &self,

@@ -276,7 +276,6 @@ pub(crate) async fn execute_commit_verified_proof_in_tx(
             "concurrent node mutation during commit_verified_proof".into(),
         ));
     }
-    crate::summary_changes::touch_node_summary_change(tx, &req.node_id, &task_id).await?;
 
     let total_tokens =
         super::effective_total_tokens(req.input_tokens, req.output_tokens, req.total_tokens);

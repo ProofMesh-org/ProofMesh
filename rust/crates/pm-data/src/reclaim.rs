@@ -48,7 +48,6 @@ impl LeaseReclaimer for PgRepositories {
         for row in &expired_node_rows {
             let node_id: String = row.try_get("node_id")?;
             let lease_epoch: i32 = row.try_get("lease_epoch")?;
-            let claimed_by: Option<String> = row.try_get("claimed_by")?;
             let outcome: String = row.try_get("outcome")?;
             expired_node_ids.push(node_id.clone());
 
@@ -59,30 +58,18 @@ impl LeaseReclaimer for PgRepositories {
                 .bind(lease_epoch)
                 .execute(&mut *tx)
                 .await?;
-
-            if let Some(agent_id) = claimed_by {
-                sqlx::query(FAIL_SUBMISSION_ATTEMPT)
-                    .bind(now)
-                    .bind(&node_id)
-                    .bind(lease_epoch)
-                    .bind(&agent_id)
-                    .execute(&mut *tx)
-                    .await?;
-            }
         }
 
         let expired_nodes = if expired_node_ids.is_empty() {
             0
         } else {
-            // Explicitly clear participant budget columns and touch summary changes
-            // in the same transaction (migrations 0019 & 0020).
-            let reopened = sqlx::query(REOPEN_EXPIRED_NODES)
+            // Explicitly clear participant budget columns in the same
+            // transaction (migration 0019).
+            sqlx::query(REOPEN_EXPIRED_NODES)
                 .bind(expired_node_ids.as_slice())
                 .execute(&mut *tx)
                 .await?
-                .rows_affected();
-            crate::summary_changes::touch_node_summary_changes(&mut tx, &expired_node_ids).await?;
-            reopened
+                .rows_affected()
         };
 
         let expired_dispatch_guards = sqlx::query(EXPIRE_DISPATCH_GUARDS)
@@ -105,7 +92,7 @@ impl LeaseReclaimer for PgRepositories {
 }
 
 const SELECT_EXPIRED_NODES: &str = "
-SELECT node_id, lease_epoch, claimed_by,
+SELECT node_id, lease_epoch,
        CASE WHEN lease_expires_at = initial_activity_deadline_at
             THEN 'EXPIRED_INITIAL_INACTIVITY'
             ELSE 'EXPIRED'
@@ -133,13 +120,6 @@ SET outcome = $1,
     ended_at = $2,
     active_seconds = GREATEST(0.0, last_activity_at - started_at)
 WHERE node_id = $3 AND lease_epoch = $4 AND outcome = 'ACTIVE'";
-
-const FAIL_SUBMISSION_ATTEMPT: &str = "
-UPDATE submission_attempts
-SET state = 'FAILED',
-    error = 'Lease expired before the submission completed',
-    updated_at = $1
-WHERE node_id = $2 AND lease_epoch = $3 AND agent_id = $4 AND state IN ('QUEUED', 'RUNNING')";
 
 const EXPIRE_DISPATCH_GUARDS: &str = "
 WITH expired AS (

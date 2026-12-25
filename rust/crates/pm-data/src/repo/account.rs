@@ -330,10 +330,10 @@ async fn fetch_prover_slots(
 ) -> Result<Vec<ProverInstanceRow>, DataError> {
     let sql = if for_update {
         "SELECT member_id, slot, agent_id, enabled, session_hash, issuer_hash, last_seen_at \
-         FROM prover_instances WHERE member_id = $1 ORDER BY slot FOR UPDATE"
+         FROM prover_instances WHERE LOWER(member_id) = LOWER($1) ORDER BY slot FOR UPDATE"
     } else {
         "SELECT member_id, slot, agent_id, enabled, session_hash, issuer_hash, last_seen_at \
-         FROM prover_instances WHERE member_id = $1 ORDER BY slot"
+         FROM prover_instances WHERE LOWER(member_id) = LOWER($1) ORDER BY slot"
     };
     let rows = sqlx::query(sql).bind(member_id).fetch_all(&mut *tx).await?;
     rows.iter()
@@ -376,7 +376,6 @@ async fn release_agents_nodes_then_sessions(
     .bind(agent_ids)
     .fetch_all(&mut *tx)
     .await?;
-    crate::summary_changes::touch_node_summary_changes(tx, &released_node_ids).await?;
     let sessions_res = sqlx::query(
         "WITH locked AS MATERIALIZED (
              SELECT session_id FROM contribution_sessions
@@ -445,7 +444,11 @@ async fn is_member_id_available(
          UNION ALL SELECT 1 FROM github_members WHERE LOWER(member_id) = LOWER($1) \
          UNION ALL SELECT 1 FROM tasks WHERE LOWER(owner_planner) = LOWER($1) \
          UNION ALL SELECT 1 FROM tasks, \
-             jsonb_array_elements_text(COALESCE(NULLIF(tasks.co_planners, ''), '[]')::jsonb) AS co(val) \
+             jsonb_array_elements_text(\
+                 CASE WHEN jsonb_typeof(pm_json_extract_jsonb(tasks.co_planners, '$')) = 'array' \
+                      THEN pm_json_extract_jsonb(tasks.co_planners, '$') \
+                      ELSE '[]'::jsonb END\
+             ) AS co(val) \
              WHERE LOWER(co.val) = LOWER($1) \
          UNION ALL SELECT 1 FROM pm_projects WHERE LOWER(owner_id) = LOWER($1) \
          UNION ALL SELECT 1 FROM pm_projects, unnest(pm_projects.members) AS pm_m(val) \

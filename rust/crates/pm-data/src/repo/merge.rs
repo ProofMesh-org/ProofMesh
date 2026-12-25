@@ -68,11 +68,14 @@ WITH candidate AS (
 )
 SELECT jsonb_build_object(
  'task_id',t.task_id,'module_name',t.module_name,'merge_version',t.merge_version,'frozen_statement',t.frozen_statement,
- 'imports',t.imports::jsonb,'allowed_imports',t.allowed_imports::jsonb,
+ 'imports',CASE WHEN jsonb_typeof(pm_json_extract_jsonb(t.imports, '$')) = 'array' THEN pm_json_extract_jsonb(t.imports, '$') ELSE '[]'::jsonb END,
+ 'allowed_imports',CASE WHEN jsonb_typeof(pm_json_extract_jsonb(t.allowed_imports, '$')) = 'array' THEN pm_json_extract_jsonb(t.allowed_imports, '$') ELSE '[]'::jsonb END,
  'shared_prelude',t.shared_prelude,'nodes',(
  SELECT coalesce(jsonb_agg(jsonb_build_object(
     'id',n.node_id,'seq',n.seq,'root',n.parent_node_id IS NULL,
-    'statement',n.statement,'imports',n.imports::jsonb,'deps',n.depends_on::jsonb,
+    'statement',n.statement,
+    'imports',CASE WHEN jsonb_typeof(pm_json_extract_jsonb(n.imports, '$')) = 'array' THEN pm_json_extract_jsonb(n.imports, '$') ELSE '[]'::jsonb END,
+    'deps',CASE WHEN jsonb_typeof(pm_json_extract_jsonb(n.depends_on, '$')) = 'array' THEN pm_json_extract_jsonb(n.depends_on, '$') ELSE '[]'::jsonb END,
     'decomposed',n.status='DECOMPOSED',
     'body',CASE WHEN n.status='VERIFIED' THEN n.verified_body ELSE n.glue_proof END,
     'helpers',CASE WHEN n.status='VERIFIED' THEN n.verified_helpers ELSE n.glue_helpers END,
@@ -170,5 +173,39 @@ impl PgRepositories {
         }
         tx.commit().await?;
         Ok(applied)
+    }
+}
+
+/// Repository boundary for whole-task Lean merge reconciliation (`C-055`).
+///
+/// Inherent methods on [`PgRepositories`] remain intact so integration tests
+/// calling them directly continue compiling without change.
+#[async_trait::async_trait]
+pub trait MergeTaskRepository: Send + Sync {
+    async fn try_acquire_merge_lock(&self) -> Result<Option<MergeLockGuard>, DataError>;
+    async fn next_merge_task(&self, after: &str) -> Result<Option<MergeTask>, DataError>;
+    async fn finish_merge(
+        &self,
+        task: &MergeTask,
+        result: Result<(&str, &str), &str>,
+    ) -> Result<bool, DataError>;
+}
+
+#[async_trait::async_trait]
+impl MergeTaskRepository for PgRepositories {
+    async fn try_acquire_merge_lock(&self) -> Result<Option<MergeLockGuard>, DataError> {
+        PgRepositories::try_acquire_merge_lock(self).await
+    }
+
+    async fn next_merge_task(&self, after: &str) -> Result<Option<MergeTask>, DataError> {
+        PgRepositories::next_merge_task(self, after).await
+    }
+
+    async fn finish_merge(
+        &self,
+        task: &MergeTask,
+        result: Result<(&str, &str), &str>,
+    ) -> Result<bool, DataError> {
+        PgRepositories::finish_merge(self, task, result).await
     }
 }

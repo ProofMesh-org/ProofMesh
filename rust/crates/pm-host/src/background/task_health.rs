@@ -1,7 +1,8 @@
 //! Database-backed congestion and task-breaker checks.
-use pm_data::PgPoolHandle;
 use pm_domain::checkpoint::{CheckpointEvent, CheckpointOutcome, CHECKPOINT_TARGET};
 use pm_router::now_seconds;
+use pm_service::{RefluxCongestionService, TaskBreakerService};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -12,7 +13,7 @@ use tokio::time::MissedTickBehavior;
 /// pass evaluates the snapshot-owned stall clock and persists the takeover
 /// list. Platform-neutral: it only reads the database and never dispatches.
 pub fn spawn_reflux_congestion_loop(
-    pool: PgPoolHandle,
+    service: Arc<RefluxCongestionService>,
     interval: Duration,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
@@ -30,23 +31,9 @@ pub fn spawn_reflux_congestion_loop(
             if !triggered || *shutdown_rx.borrow() {
                 break;
             }
-            if !pm_data::reflux_congestion::reflux_congestion_enabled(&pool)
-                .await
-                .unwrap_or(false)
-            {
-                continue;
-            }
-            let threshold = pm_data::reflux_congestion::threshold_seconds(&pool)
-                .await
-                .unwrap_or(pm_data::reflux_congestion::DEFAULT_THRESHOLD_SECONDS);
-            match pm_data::reflux_congestion::run_reflux_congestion_pass(
-                &pool,
-                now_seconds(),
-                threshold,
-            )
-            .await
-            {
-                Ok(snapshot) => {
+            match service.run_pass_if_enabled(now_seconds()).await {
+                Ok(None) => continue,
+                Ok(Some(snapshot)) => {
                     tracing::info!(
                         congested = snapshot.records.len(),
                         "reflux congestion pass completed"
@@ -56,7 +43,7 @@ pub fn spawn_reflux_congestion_loop(
                     {
                         let ev = CheckpointEvent::new(
                             "background",
-                            "goldbach_sync",
+                            "reflux_congestion",
                             "reflux.congestion",
                         )
                         .outcome(CheckpointOutcome::Error)
@@ -97,7 +84,7 @@ pub fn spawn_reflux_congestion_loop(
 /// Goldbach gap tasks (idempotent; resuming stays manual). Platform-neutral:
 /// it only reads the database plus that one idempotent tag write.
 pub fn spawn_task_breaker_loop(
-    pool: PgPoolHandle,
+    service: Arc<TaskBreakerService>,
     interval: Duration,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
@@ -115,31 +102,9 @@ pub fn spawn_task_breaker_loop(
             if !triggered || *shutdown_rx.borrow() {
                 break;
             }
-            if !pm_data::task_breaker::task_breaker_enabled(&pool)
-                .await
-                .unwrap_or(false)
-            {
-                continue;
-            }
-            let false_threshold = pm_data::task_breaker::false_threshold(&pool)
-                .await
-                .unwrap_or(pm_data::task_breaker::DEFAULT_FALSE_THRESHOLD);
-            let lease_threshold = pm_data::task_breaker::lease_threshold(&pool)
-                .await
-                .unwrap_or(pm_data::task_breaker::DEFAULT_LEASE_THRESHOLD);
-            let auto_pause = pm_data::task_breaker::auto_pause_enabled(&pool)
-                .await
-                .unwrap_or(false);
-            match pm_data::task_breaker::run_task_breaker_pass(
-                &pool,
-                now_seconds(),
-                false_threshold,
-                lease_threshold,
-                auto_pause,
-            )
-            .await
-            {
-                Ok(outcome) => {
+            match service.run_pass_if_enabled(now_seconds()).await {
+                Ok(None) => continue,
+                Ok(Some(outcome)) => {
                     tracing::info!(
                         tripped = outcome.snapshot.records.len(),
                         alerts = outcome.alerts.len(),

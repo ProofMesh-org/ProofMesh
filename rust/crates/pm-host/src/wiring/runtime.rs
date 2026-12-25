@@ -57,6 +57,18 @@ async fn build_with_github(
             // Shared in-memory MCP presence TTL tracker (#1093): MCP heartbeats
             // and live dashboard snapshots observe the same map without PG writes.
             let presence_tracker = Arc::new(pm_service::presence::PresenceTracker::default());
+            let sync_health_svc = config
+                .routes
+                .contains(&pm_router::RouteGroup::SyncHealth)
+                .then(|| Arc::new(SyncHealthService::new(Arc::new(repositories.clone()))));
+            let reflux_congestion_svc = config
+                .routes
+                .contains(&pm_router::RouteGroup::RefluxCongestion)
+                .then(|| Arc::new(RefluxCongestionService::new(Arc::new(repositories.clone()))));
+            let task_breaker_svc = config
+                .routes
+                .contains(&pm_router::RouteGroup::TaskBreaker)
+                .then(|| Arc::new(TaskBreakerService::new(Arc::new(repositories.clone()))));
             let mut registry = ServiceRegistry::new(
                 repositories.clone(),
                 system,
@@ -66,10 +78,16 @@ async fn build_with_github(
                     member_tier_overrides: config.member_tier_overrides.clone(),
                 },
             )
-            .with_sync_health(Arc::new(repositories.clone()))
-            .with_reflux_congestion(Arc::new(repositories.clone()))
-            .with_task_breaker(Arc::new(repositories.clone()))
             .with_presence_tracker(presence_tracker.clone());
+            if let Some(svc) = sync_health_svc {
+                registry = registry.with_sync_health(svc);
+            }
+            if let Some(svc) = reflux_congestion_svc.clone() {
+                registry = registry.with_reflux_congestion(svc);
+            }
+            if let Some(svc) = task_breaker_svc.clone() {
+                registry = registry.with_task_breaker(svc);
+            }
             if let Some(trusted) = config
                 .external_verifier
                 .as_ref()
@@ -131,6 +149,8 @@ async fn build_with_github(
             // Build all clients before spawning any task. Dedicated sweeps
             // prevent a stopped heavy queue from blocking L1 or MCP polling.
             let mut delivery_bridges = Vec::new();
+            let mut project_wakes: BTreeMap<String, Vec<Arc<tokio::sync::Notify>>> =
+                BTreeMap::new();
             for (project, ext) in &config.delivery_verifiers {
                 let client = pm_service::verifier::HttpExternalVerifier::new(ext.clone())?;
                 let bridge = pm_service::verifier::ExternalVerifierBridge::new(
@@ -138,7 +158,12 @@ async fn build_with_github(
                     Arc::new(client),
                 )
                 .for_delivery_project(project.clone());
-                delivery_bridges.push((Arc::new(bridge), ext.reconcile_interval));
+                let wake = Arc::new(tokio::sync::Notify::new());
+                project_wakes
+                    .entry(project.clone())
+                    .or_default()
+                    .push(wake.clone());
+                delivery_bridges.push((Arc::new(bridge), ext.reconcile_interval, wake));
             }
 
             let host_telemetry = Arc::new(HostTelemetry::new(
@@ -150,7 +175,7 @@ async fn build_with_github(
                 let mut handles = Vec::new();
                 #[cfg(unix)]
                 let consumer = event_archive.map(|sink| {
-                    let db = pool.clone();
+                    let outbox = pm_service::EventOutboxService::new(Arc::new(repositories.clone()));
                     let mut stop = shutdown_rx.clone();
                     tokio::spawn(async move {
                         loop {
@@ -158,7 +183,7 @@ async fn build_with_github(
                                 _ = stop.changed() => break,
                                 _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
                             }
-                            if pm_host::archive::delivery::drain_batch(&db, sink.clone(), 32)
+                            if pm_host::archive::delivery::drain_batch(&outbox, sink.clone(), 32)
                                 .await
                                 .is_err()
                             {
@@ -174,20 +199,24 @@ async fn build_with_github(
                     shutdown_rx.clone(),
                 );
                 handles.push(reclaimer_handle);
-                // #726 slice 2: reflux congestion pass; the loop itself is
-                // opt-in via the `reflux_congestion_enabled` switch.
-                handles.push(spawn_reflux_congestion_loop(
-                    pool.clone(),
-                    Duration::from_secs(300),
-                    shutdown_rx.clone(),
-                ));
-                // #726 slice 3: task-breaker pass; the loop itself is opt-in
-                // via the `task_breaker_enabled` switch.
-                handles.push(spawn_task_breaker_loop(
-                    pool.clone(),
-                    Duration::from_secs(300),
-                    shutdown_rx.clone(),
-                ));
+                // #726 slice 2: reflux congestion pass; gated on RouteGroup::RefluxCongestion
+                // and runtime_settings `reflux_congestion_enabled` switch (`C-068`).
+                if let Some(svc) = reflux_congestion_svc {
+                    handles.push(spawn_reflux_congestion_loop(
+                        svc,
+                        Duration::from_secs(300),
+                        shutdown_rx.clone(),
+                    ));
+                }
+                // #726 slice 3: task-breaker pass; gated on RouteGroup::TaskBreaker
+                // and runtime_settings `task_breaker_enabled` switch (`C-068`).
+                if let Some(svc) = task_breaker_svc {
+                    handles.push(spawn_task_breaker_loop(
+                        svc,
+                        Duration::from_secs(300),
+                        shutdown_rx.clone(),
+                    ));
+                }
                 if let Some((ref bridge, interval, ref wake)) = verifier_bridge {
                     // Full-file checks must not delay leaf or delivery reconciliation.
                     let merger = bridge.clone();
@@ -213,11 +242,11 @@ async fn build_with_github(
                         shutdown_rx.clone(),
                     ));
                 }
-                for (bridge, interval) in delivery_bridges {
+                for (bridge, interval, wake) in delivery_bridges {
                     handles.push(spawn_verifier_reconciler_loop(
                         bridge,
                         interval,
-                        Arc::new(tokio::sync::Notify::new()),
+                        wake,
                         shutdown_rx.clone(),
                     ));
                 }
@@ -323,7 +352,7 @@ async fn build_with_github(
             let gateway: Arc<dyn GoldbachGatewaySurface> = Arc::new(GoldbachGatewayService::new(
                 repositories.clone(),
                 repositories.clone(),
-                true,
+                false,
             ));
             let account = Arc::new(RegistryAccountService::new(
                 repositories.clone(),
@@ -350,10 +379,20 @@ async fn build_with_github(
             > = verifier_bridge.as_ref().map(|(bridge, _, _)| {
                 bridge.clone() as Arc<dyn pm_service::verifier::ExternalVerifierRuntime>
             });
-            if let Some((_, _, wake)) = verifier_bridge {
-                projects_svc = projects_svc.with_on_delivery_submitted(Arc::new(move || {
-                    wake.notify_one();
-                }));
+            let default_wake = verifier_bridge.map(|(_, _, wake)| wake);
+            if default_wake.is_some() || !project_wakes.is_empty() {
+                projects_svc = projects_svc.with_on_delivery_submitted(Arc::new(
+                    move |project_id: &str| {
+                        if let Some(wakes) = project_wakes.get(project_id) {
+                            for wake in wakes {
+                                wake.notify_one();
+                            }
+                        }
+                        if let Some(wake) = &default_wake {
+                            wake.notify_one();
+                        }
+                    },
+                ));
             }
             let projects = Arc::new(projects_svc);
             let planner_svc = Arc::new(

@@ -12,8 +12,9 @@ use pm_data::{
     RuntimeSettingsRepository, TaskRepository,
 };
 use pm_domain::{
-    CreateTaskInput, DomainError, PlannerActor, RejectReplanProposalInput, SetNodeDispatchInput,
-    SetNodeRoutingInput, TaskQuery, UpdateTaskPolicyInput,
+    CreateTaskInput, DomainError, PlannerActor, RejectReplanProposalInput, ResetNodeReplanRequest,
+    ReviewCountCounterexampleRequest, SetNodeDispatchInput, SetNodeRoutingInput, TaskQuery,
+    UpdateTaskPolicyInput,
 };
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -592,29 +593,17 @@ where
                         )
                         .await?)
                 } else {
-                    Ok(self.repo.replan_node(&actor(session), args, now).await?)
+                    let req = parse_reset_replan_request(node_id, args, now)?;
+                    Ok(json!(self.repo.replan_node(&actor(session), &req).await?))
                 }
             }
             "review_count_counterexample" => {
-                let _ = required(args, "node_id")?;
-                if required_i64(args, "failure_id")? <= 0 {
-                    return Err(DomainError::BadRequest(
-                        "failure_id must be positive".into(),
-                    ));
-                }
-                let decision = required(args, "decision")?;
-                if !matches!(decision, "confirm" | "dismiss") {
-                    return Err(DomainError::BadRequest(
-                        "decision must be confirm or dismiss".into(),
-                    ));
-                }
-                if required(args, "review_note")?.len() > 2048 {
-                    return Err(DomainError::BadRequest("review_note is too long".into()));
-                }
-                Ok(self
-                    .repo
-                    .review_count_counterexample(&actor(session), args, now)
-                    .await?)
+                let req = parse_review_count_counterexample_request(args, now)?;
+                Ok(json!(
+                    self.repo
+                        .review_count_counterexample(&actor(session), &req)
+                        .await?
+                ))
             }
             "review_replan_proposal" => {
                 reject_embedded_credentials(args)?;
@@ -654,6 +643,154 @@ where
                 }
             }
             _ => Err(DomainError::BadRequest("unknown planner tool".into())),
+        }
+    }
+}
+
+fn parse_reset_replan_request(
+    node_id: &str,
+    args: &Value,
+    now: f64,
+) -> Result<ResetNodeReplanRequest, DomainError> {
+    let has_keep_children = match args.get("keep_children") {
+        None | Some(Value::Null) => false,
+        Some(Value::Array(items)) => !items.is_empty(),
+        Some(_) => {
+            return Err(DomainError::BadRequest(
+                "keep_children must be an array".into(),
+            ));
+        }
+    };
+    let has_unsupported_payload = has_keep_children
+        || args.get("proof_body").is_some_and(|v| !v.is_null())
+        || args.get("child_specs").is_some_and(|v| !v.is_null())
+        || args.get("glue_proof").is_some_and(|v| !v.is_null());
+    if has_unsupported_payload {
+        return Err(DomainError::ServiceUnavailable(
+            "native replan proof and decomposition verification requires the upstream Lean verifier"
+                .into(),
+        ));
+    }
+    if let Some(new_stmt) = args.get("new_statement").filter(|v| !v.is_null()) {
+        if !new_stmt.is_string() {
+            return Err(DomainError::BadRequest(
+                "new_statement must be a string".into(),
+            ));
+        }
+        return Err(DomainError::ServiceUnavailable(
+            "native statement changes require upstream Lean revalidation".into(),
+        ));
+    }
+    Ok(ResetNodeReplanRequest {
+        node_id: node_id.trim().to_string(),
+        now,
+    })
+}
+
+fn parse_review_count_counterexample_request(
+    args: &Value,
+    now: f64,
+) -> Result<ReviewCountCounterexampleRequest, DomainError> {
+    let node_id = required(args, "node_id")?.trim().to_string();
+    let failure_id = required_i64(args, "failure_id")?;
+    let decision = required(args, "decision")?;
+    let confirm = match decision {
+        "confirm" => true,
+        "dismiss" => false,
+        _ => {
+            return Err(DomainError::BadRequest(
+                "decision must be confirm or dismiss".into(),
+            ));
+        }
+    };
+    let review_note = required(args, "review_note")?.trim().to_string();
+    if review_note.len() > 2048 {
+        return Err(DomainError::BadRequest("review_note is too long".into()));
+    }
+    Ok(ReviewCountCounterexampleRequest {
+        node_id,
+        failure_id,
+        confirm,
+        review_note,
+        now,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_reset_replan_enforces_typed_guards_before_storage() {
+        let ok = parse_reset_replan_request(" n1 ", &json!({ "node_id": " n1 " }), 50.0).unwrap();
+        assert_eq!(ok.node_id, "n1");
+        assert_eq!(ok.now, 50.0);
+
+        assert!(matches!(
+            parse_reset_replan_request("n1", &json!({ "keep_children": "bad" }), 50.0),
+            Err(DomainError::BadRequest(_))
+        ));
+        assert!(matches!(
+            parse_reset_replan_request("n1", &json!({ "keep_children": ["c1"] }), 50.0),
+            Err(DomainError::ServiceUnavailable(_))
+        ));
+        assert!(matches!(
+            parse_reset_replan_request("n1", &json!({ "proof_body": "by trivial" }), 50.0),
+            Err(DomainError::ServiceUnavailable(_))
+        ));
+        assert!(matches!(
+            parse_reset_replan_request("n1", &json!({ "new_statement": 123 }), 50.0),
+            Err(DomainError::BadRequest(_))
+        ));
+        assert!(matches!(
+            parse_reset_replan_request("n1", &json!({ "new_statement": "theorem x : True" }), 50.0),
+            Err(DomainError::ServiceUnavailable(_))
+        ));
+    }
+
+    #[test]
+    fn parse_review_count_counterexample_validates_fields_into_typed_dto() {
+        let req = parse_review_count_counterexample_request(
+            &json!({
+                "node_id": " n2 ",
+                "failure_id": 7,
+                "decision": "confirm",
+                "review_note": " confirmed counterexample ",
+            }),
+            99.0,
+        )
+        .unwrap();
+        assert_eq!(req.node_id, "n2");
+        assert_eq!(req.failure_id, 7);
+        assert!(req.confirm);
+        assert_eq!(req.review_note, "confirmed counterexample");
+        assert_eq!(req.now, 99.0);
+
+        let dismiss = parse_review_count_counterexample_request(
+            &json!({
+                "node_id": "n2",
+                "failure_id": 7,
+                "decision": "dismiss",
+                "review_note": "false positive",
+            }),
+            99.0,
+        )
+        .unwrap();
+        assert!(!dismiss.confirm);
+
+        for invalid in [
+            json!({ "node_id": "n2", "failure_id": 0, "decision": "confirm", "review_note": "ok" }),
+            json!({ "node_id": "n2", "failure_id": -3, "decision": "confirm", "review_note": "ok" }),
+            json!({ "node_id": "n2", "failure_id": 7, "decision": "maybe", "review_note": "ok" }),
+            json!({ "node_id": "n2", "failure_id": 7, "decision": "confirm", "review_note": "x".repeat(2049) }),
+        ] {
+            assert!(
+                matches!(
+                    parse_review_count_counterexample_request(&invalid, 99.0),
+                    Err(DomainError::BadRequest(_))
+                ),
+                "expected BadRequest for {invalid}"
+            );
         }
     }
 }

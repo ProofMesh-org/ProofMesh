@@ -12,11 +12,19 @@ use pm_router::{RouteGroup, TrafficConfig};
 use pm_service::live::tiers::TierRules;
 use pm_service::verifier::ExternalVerifierConfig;
 
+pub(crate) mod observability;
 mod parsing;
+pub(crate) mod pg;
 mod release;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_w2;
 mod verifier;
+
+pub(crate) fn env_var(key: &str) -> Option<String> {
+    std::env::var(key).ok()
+}
 
 pub(crate) use parsing::{
     flag, load_python_member_tokens, parse_member_tier_rules, parse_member_tokens,
@@ -147,8 +155,9 @@ impl HostConfig {
             ));
         }
 
-        let database_url =
-            lookup("PROOFMESH_DATABASE_URL").filter(|value| !value.trim().is_empty());
+        let pg_cfg = pg::PgEnvConfig::from_lookup(&lookup)?;
+        let _observability = observability::ObservabilityConfig::from_lookup(&lookup)?;
+        let database_url = pg_cfg.database_url;
 
         let trust_proxy_hops = lookup("PROOFMESH_TRUST_PROXY_HOPS")
             .map(|raw| {
@@ -308,14 +317,21 @@ impl HostConfig {
         let github_origin = lookup("PROOFMESH_ORIGIN")
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty());
-        let open_registration = match lookup("PROOFMESH_OPEN_REGISTRATION") {
-            Some(_) => flag(&lookup, "PROOFMESH_OPEN_REGISTRATION"),
-            None => github_origin.as_deref().is_some_and(|origin| {
-                matches!(
-                    origin.trim_end_matches('/'),
-                    "https://proofmesh.atan2.cc" | "https://proofmesh.goldbach.tech"
-                )
-            }),
+        let open_registration = match lookup("PROOFMESH_OPEN_REGISTRATION")
+            .map(|value| value.trim().to_lowercase())
+            .filter(|value| !value.is_empty())
+        {
+            None => false,
+            Some(value) => match value.as_str() {
+                "1" | "true" | "yes" | "on" => true,
+                "0" | "false" | "no" | "off" => false,
+                _ => {
+                    return Err(format!(
+                        "invalid PROOFMESH_OPEN_REGISTRATION {value:?}; \
+                         expected 1/0, true/false, yes/no or on/off"
+                    ))
+                }
+            },
         };
         let github_client_id = lookup("PROOFMESH_GITHUB_CLIENT_ID")
             .map(|value| value.trim().to_string())
@@ -333,44 +349,9 @@ impl HostConfig {
                 );
             }
         }
-        let rust_pg_schema = lookup("PROOFMESH_RUST_PG_SCHEMA")
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty());
-        let legacy_pg_schema = lookup("PROOFMESH_DB_SCHEMA")
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty());
-        if let (Some(rust), Some(legacy)) = (&rust_pg_schema, &legacy_pg_schema) {
-            if rust != legacy {
-                return Err(format!(
-                    "conflicting PostgreSQL schemas: PROOFMESH_RUST_PG_SCHEMA={rust:?} and PROOFMESH_DB_SCHEMA={legacy:?}"
-                ));
-            }
-        }
-        if rust_pg_schema.is_none() && legacy_pg_schema.is_some() {
-            tracing::warn!(
-                "PROOFMESH_DB_SCHEMA is deprecated; migrate to PROOFMESH_RUST_PG_SCHEMA \
-                 (see docs/HOST_CONFIG_REFERENCE.md)"
-            );
-        }
-        let pg_schema = rust_pg_schema.or(legacy_pg_schema);
-        let pg_max_connections = match lookup("PROOFMESH_RUST_PG_MAX_CONNECTIONS") {
-            Some(raw) => raw.trim().parse::<u32>().map_err(|error| {
-                format!("invalid PROOFMESH_RUST_PG_MAX_CONNECTIONS {raw:?}: {error}")
-            })?,
-            None => DEFAULT_PG_MAX_CONNECTIONS,
-        };
-        if pg_max_connections == 0 {
-            return Err("PROOFMESH_RUST_PG_MAX_CONNECTIONS must be positive".into());
-        }
-        let pg_statement_timeout = match lookup("PROOFMESH_RUST_PG_STATEMENT_TIMEOUT_MS") {
-            Some(raw) => {
-                let millis = raw.trim().parse::<u64>().map_err(|error| {
-                    format!("invalid PROOFMESH_RUST_PG_STATEMENT_TIMEOUT_MS {raw:?}: {error}")
-                })?;
-                (millis > 0).then(|| Duration::from_millis(millis))
-            }
-            None => None,
-        };
+        let pg_schema = pg_cfg.schema;
+        let pg_max_connections = pg_cfg.max_connections;
+        let pg_statement_timeout = pg_cfg.statement_timeout;
         let backend = match lookup("PROOFMESH_RUST_BACKEND")
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty())

@@ -13,7 +13,6 @@ pub mod notify;
 pub mod pool;
 pub mod reclaim;
 pub mod repo;
-pub mod summary_changes;
 pub use bench::{validate_bench_schema_name, DbLoadConfig, DbLoadWorkload};
 pub use error::DataError;
 pub use migrate::{
@@ -28,6 +27,7 @@ pub use repo::*;
 
 pub mod reflux_congestion;
 pub mod task_breaker;
+pub use event_outbox::{EventOutboxRepository, OutboxReplayCursor};
 pub use goldbach_sync::GoldbachSyncHealthRepository;
 pub use reflux_congestion::RefluxCongestionRepository;
 pub use task_breaker::TaskBreakerRepository;

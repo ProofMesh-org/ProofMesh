@@ -287,6 +287,11 @@ impl PgPoolHandle {
     pub async fn begin_read_only(&self) -> Result<Transaction<'_, Postgres>, DataError> {
         self.begin_transaction(Some(READ_ONLY_BEGIN)).await
     }
+    pub(crate) async fn begin_read_only_owned(
+        &self,
+    ) -> Result<Transaction<'static, Postgres>, DataError> {
+        self.begin_transaction(Some(READ_ONLY_BEGIN)).await
+    }
     pub async fn begin_read_write(&self) -> Result<Transaction<'_, Postgres>, DataError> {
         self.begin_transaction(None).await
     }
