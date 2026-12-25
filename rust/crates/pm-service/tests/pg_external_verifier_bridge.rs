@@ -165,20 +165,20 @@ struct BridgeRig {
     cleanup: Cleanup,
 }
 
-async fn rig() -> BridgeRig {
-    let (pool, repo, cleanup) = fixture(8).await.expect("PG fixture required");
+async fn rig() -> Option<BridgeRig> {
+    let (pool, repo, cleanup) = fixture(8).await?;
     let api = RecordingTrustedApi::new();
     let bridge = Arc::new(ExternalVerifierBridge::new(
         repo.clone(),
         Arc::new(api.clone()),
     ));
-    BridgeRig {
+    Some(BridgeRig {
         pool,
         repo,
         api,
         bridge,
         cleanup,
-    }
+    })
 }
 
 impl BridgeRig {
@@ -218,19 +218,22 @@ impl BridgeRig {
         ttl: f64,
     ) -> pm_domain::ClaimedNodeLease {
         self.repo
-            .claim_node(&ClaimNodeRequest {
-                node_id: node_id.into(),
-                agent_id: agent_id.into(),
-                member_key: member_key.into(),
-                model_id: "test-model".into(),
-                model_family: "test".into(),
-                harness: "cli".into(),
-                harness_version: "1".into(),
-                lease_ttl_seconds: ttl,
-                initial_activity_ttl_seconds: ttl,
-                now,
-                ..Default::default()
-            })
+            .claim_node(
+                &ClaimNodeRequest {
+                    node_id: node_id.into(),
+                    agent_id: agent_id.into(),
+                    member_key: member_key.into(),
+                    model_id: "test-model".into(),
+                    model_family: "test".into(),
+                    harness: "cli".into(),
+                    harness_version: "1".into(),
+                    lease_ttl_seconds: ttl,
+                    initial_activity_ttl_seconds: ttl,
+                    now,
+                    ..Default::default()
+                },
+                &|_| false,
+            )
             .await
             .unwrap()
     }
@@ -241,6 +244,18 @@ impl BridgeRig {
             .fetch_one(self.pool.pool())
             .await
             .unwrap()
+    }
+
+    async fn settle_job(&self, job_id: &str, result: &str, now: f64) {
+        let job = self.repo.get_external_job(job_id).await.unwrap().unwrap();
+        let settled = self
+            .repo
+            .complete_external_job(job_id, &job.verifier_request_json, result, now)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!settled.pending);
+        assert_eq!(settled.result_json.as_deref(), Some(result));
     }
 
     async fn job_count_for_node(&self, node_id: &str) -> i64 {
@@ -406,7 +421,9 @@ fn commit_req_for_job(job: &ExternalVerificationJobRecord, now: f64) -> CommitVe
 // ---------------------------------------------------------------------------
 #[tokio::test]
 async fn stale_epoch_bridge_receipt_settles_lease_conflict_without_overwriting_new_lease() {
-    let r = rig().await;
+    let Some(r) = rig().await else {
+        return;
+    };
     r.task("t-br-old").await;
     r.open_node("t-br-old", "n1").await;
 
@@ -527,7 +544,12 @@ async fn stale_epoch_bridge_receipt_settles_lease_conflict_without_overwriting_n
     assert_eq!(again.result_json, polled.result_json);
     let again_complete = r
         .repo
-        .complete_external_job(&stored_old.job_id, "{\"ok\":true}", T0 + 51.0)
+        .complete_external_job(
+            &stored_old.job_id,
+            &stored_old.verifier_request_json,
+            "{\"ok\":true}",
+            T0 + 51.0,
+        )
         .await
         .unwrap()
         .unwrap();
@@ -553,7 +575,9 @@ async fn polled_via_bridge_is_still_lease_conflict(r: &BridgeRig, job_id: &str, 
 
 #[tokio::test]
 async fn commit_verified_proof_direct_rejects_expired_wrong_epoch_and_wrong_version() {
-    let r = rig().await;
+    let Some(r) = rig().await else {
+        return;
+    };
     r.task("t-direct").await;
     for nid in ["n-exp", "n-ep", "n-ver"] {
         r.open_node("t-direct", nid).await;
@@ -665,7 +689,9 @@ fn commit_req_for_node(
 // ---------------------------------------------------------------------------
 #[tokio::test]
 async fn mcp_explicit_submission_replay_conflict_authz_and_pairing() {
-    let r = rig().await;
+    let Some(r) = rig().await else {
+        return;
+    };
     r.task("t-exp").await;
     r.open_node("t-exp", "n-exp").await;
     let lease = r.claim("n-exp", "Ada:1", "Ada", T0, 1200.0).await;
@@ -684,13 +710,13 @@ async fn mcp_explicit_submission_replay_conflict_authz_and_pairing() {
         Some("exp-1"),
     );
 
-    // First submission: 1 job, 1 enqueue, verify_attempts_used + 1.
+    // First submission: 1 job, 1 enqueue, no draft quota consumed.
     let first = assert_tool_ok_json(
         &mcp_call_tool(&service, &ada, "submit_proof", base_args.clone(), T0 + 5.0).await,
     );
     assert_eq!(first["pending"], true);
     assert_eq!(r.api.enqueue_count(), 1);
-    assert_eq!(r.verify_attempts_used("n-exp").await, 1);
+    assert_eq!(r.verify_attempts_used("n-exp").await, 0);
 
     // Concurrent + sequential replays with same (lease_epoch, submission_id, payload) dedupe to 1 job & 1 enqueue.
     let (j1, j2, j3, j4) = tokio::join!(
@@ -720,8 +746,8 @@ async fn mcp_explicit_submission_replay_conflict_authz_and_pairing() {
     );
     assert_eq!(
         r.verify_attempts_used("n-exp").await,
-        1,
-        "replay never double-charges verify budget"
+        0,
+        "final submission replays must not charge the draft budget"
     );
 
     // Same submission_id with a different proof_body (different digest) -> Conflict tool error, counts unchanged.
@@ -740,7 +766,7 @@ async fn mcp_explicit_submission_replay_conflict_authz_and_pairing() {
         "{diff_msg}"
     );
     assert_eq!(r.job_count_for_node("n-exp").await, 1);
-    assert_eq!(r.verify_attempts_used("n-exp").await, 1);
+    assert_eq!(r.verify_attempts_used("n-exp").await, 0);
 
     // Non-authorized caller replaying someone else's submission key -> Forbidden BEFORE digest comparison.
     // Case A: Bob supplies agent_id="Bob:2" -> six-tuple misses; instead use bridge direct input with Bob's
@@ -821,7 +847,7 @@ async fn mcp_explicit_submission_replay_conflict_authz_and_pairing() {
     );
     assert_eq!(r.job_count_for_node("n-exp").await, 1);
     assert_eq!(r.api.enqueue_count(), 1);
-    assert_eq!(r.verify_attempts_used("n-exp").await, 1);
+    assert_eq!(r.verify_attempts_used("n-exp").await, 0);
 
     let _ = bob_input;
     r.finish().await;
@@ -829,7 +855,9 @@ async fn mcp_explicit_submission_replay_conflict_authz_and_pairing() {
 
 #[tokio::test]
 async fn mcp_implicit_submission_dedup_retryable_resubmission_budget_and_abort() {
-    let r = rig().await;
+    let Some(r) = rig().await else {
+        return;
+    };
     r.task("t-imp").await;
     r.open_node("t-imp", "n-imp").await;
     let _lease = r.claim("n-imp", "Ada:1", "Ada", T0, 3600.0).await;
@@ -842,7 +870,7 @@ async fn mcp_implicit_submission_dedup_retryable_resubmission_budget_and_abort()
     let ada = prover_session("Ada", "1");
     let imp_args = mcp_submit_args("n-imp", "Ada:1", "by trivial", None, None);
 
-    // 5 concurrent implicit submissions of the same payload -> 1 job, 1 enqueue, attempts + 1.
+    // 5 concurrent implicit submissions of the same payload -> 1 job, 1 enqueue, no draft quota consumed.
     let (a, b, c, d, e) = tokio::join!(
         mcp_call_tool(&service, &ada, "submit_proof", imp_args.clone(), T0 + 1.0),
         mcp_call_tool(&service, &ada, "submit_proof", imp_args.clone(), T0 + 1.0),
@@ -860,7 +888,7 @@ async fn mcp_implicit_submission_dedup_retryable_resubmission_budget_and_abort()
         .starts_with("auto_"));
     assert_eq!(r.job_count_for_node("n-imp").await, 1);
     assert_eq!(r.api.enqueue_count(), 1);
-    assert_eq!(r.verify_attempts_used("n-imp").await, 1);
+    assert_eq!(r.verify_attempts_used("n-imp").await, 0);
     let (explicit_flag, stored_sub): (bool, String) = sqlx::query_as(
         "SELECT explicit_submission, submission_id FROM external_verification_jobs WHERE job_id = $1",
     ).bind(first["job_id"].as_str().unwrap()).fetch_one(r.pool.pool()).await.unwrap();
@@ -882,10 +910,8 @@ async fn mcp_implicit_submission_dedup_retryable_resubmission_budget_and_abort()
         "retryable": false, "submission_id": stored_sub
     })
     .to_string();
-    r.repo
-        .complete_external_job(first["job_id"].as_str().unwrap(), &rejected_json, T0 + 10.0)
-        .await
-        .unwrap();
+    r.settle_job(first["job_id"].as_str().unwrap(), &rejected_json, T0 + 10.0)
+        .await;
     let after_rejected = assert_tool_ok_json(
         &mcp_call_tool(&service, &ada, "submit_proof", imp_args.clone(), T0 + 11.0).await,
     );
@@ -905,7 +931,7 @@ async fn mcp_implicit_submission_dedup_retryable_resubmission_budget_and_abort()
     assert_eq!(after_rejected["submission_id"], first["submission_id"]);
     assert_eq!(r.job_count_for_node("n-imp").await, 1);
     assert_eq!(r.api.enqueue_count(), 1);
-    assert_eq!(r.verify_attempts_used("n-imp").await, 1);
+    assert_eq!(r.verify_attempts_used("n-imp").await, 0);
 
     // Now make a NEW job on a fresh node to exercise retryable ENV_FAULT -> fresh auto_ ID and new job.
     r.task("t-imp2").await;
@@ -916,7 +942,8 @@ async fn mcp_implicit_submission_dedup_retryable_resubmission_budget_and_abort()
         .execute(r.pool.pool())
         .await
         .unwrap();
-    let args2 = mcp_submit_args("n-imp2", "Ada:1", "by trivial", None, None);
+    let mut args2 = mcp_submit_args("n-imp2", "Ada:1", "by trivial", None, None);
+    args2["mode"] = json!("draft");
     let imp1 = assert_tool_ok_json(
         &mcp_call_tool(&service, &ada, "submit_proof", args2.clone(), T0 + 20.0).await,
     );
@@ -928,10 +955,8 @@ async fn mcp_implicit_submission_dedup_retryable_resubmission_budget_and_abort()
         "retryable": true, "submission_id": imp1["submission_id"]
     })
     .to_string();
-    r.repo
-        .complete_external_job(imp1["job_id"].as_str().unwrap(), &env_fault, T0 + 21.0)
-        .await
-        .unwrap();
+    r.settle_job(imp1["job_id"].as_str().unwrap(), &env_fault, T0 + 21.0)
+        .await;
     let imp2 = assert_tool_ok_json(
         &mcp_call_tool(&service, &ada, "submit_proof", args2.clone(), T0 + 22.0).await,
     );
@@ -947,16 +972,27 @@ async fn mcp_implicit_submission_dedup_retryable_resubmission_budget_and_abort()
 
     // Exhaust remaining budget (max_verify_attempts=3 -> 1 used left): new DIFFERENT payload implicit submission uses it,
     // then another fresh payload hits max_verify_attempts budget exhausted -> Conflict.
-    let args3 = mcp_submit_args("n-imp2", "Ada:1", "by decide", None, None);
+    let mut args3 = mcp_submit_args("n-imp2", "Ada:1", "by decide", None, None);
+    args3["mode"] = json!("draft");
     let _ =
         assert_tool_ok_json(&mcp_call_tool(&service, &ada, "submit_proof", args3, T0 + 23.0).await);
     assert_eq!(r.verify_attempts_used("n-imp2").await, 3);
-    let args4 = mcp_submit_args("n-imp2", "Ada:1", "by aesop", None, None);
+    let mut args4 = mcp_submit_args("n-imp2", "Ada:1", "by aesop", None, None);
+    args4["mode"] = json!("draft");
     let budget_msg = assert_tool_error_text(
         &mcp_call_tool(&service, &ada, "submit_proof", args4, T0 + 24.0).await,
     );
     assert!(budget_msg.contains("max_verify_attempts"), "{budget_msg}");
     assert_eq!(r.job_count_for_node("n-imp2").await, 3);
+    assert_eq!(r.verify_attempts_used("n-imp2").await, 3);
+
+    // A final proof remains eligible after all draft checks have been spent.
+    let final_args = mcp_submit_args("n-imp2", "Ada:1", "by decide", None, None);
+    let submitted = assert_tool_ok_json(
+        &mcp_call_tool(&service, &ada, "submit_proof", final_args, T0 + 25.0).await,
+    );
+    assert_eq!(submitted["operation"], "submit_proof");
+    assert_eq!(r.job_count_for_node("n-imp2").await, 4);
     assert_eq!(r.verify_attempts_used("n-imp2").await, 3);
 
     // enqueue_trusted_lean failure triggers abort_reserved_external_job -> pending job deleted, verify_attempts_used rolled back.
@@ -969,7 +1005,8 @@ async fn mcp_implicit_submission_dedup_retryable_resubmission_budget_and_abort()
         .unwrap();
     let before_enqueue = r.api.enqueue_count();
     r.api.fail_enqueue.store(true, Ordering::SeqCst);
-    let fail_args = mcp_submit_args("n-abort", "Ada:1", "by trivial", None, None);
+    let mut fail_args = mcp_submit_args("n-abort", "Ada:1", "by trivial", None, None);
+    fail_args["mode"] = json!("draft");
     let abort_reply = mcp_call_tool(&service, &ada, "submit_proof", fail_args, T0 + 30.0).await;
     // ServiceUnavailable with generic text projects to service_unavailable fallback; must be tool error (isError=true), not panic.
     assert_tool_error_text(&abort_reply);
