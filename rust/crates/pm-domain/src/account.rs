@@ -389,6 +389,11 @@ pub fn empty_github_work() -> serde_json::Value {
 
 pub enum GitHubManagement {
     List,
+    Search {
+        query: String,
+        offset: i64,
+        uid: Option<i64>,
+    },
     Membership {
         uid: i64,
         roles: Option<Vec<String>>,

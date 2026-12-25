@@ -65,6 +65,10 @@ pub struct ImportReadiness {
 
 pub trait ImportEvidence: Send + Sync {
     fn check(&self, task: &TaskSummaryRecord, imports: &BTreeSet<&str>) -> ImportReadiness;
+    /// An absent inventory cannot establish that a module is unavailable.
+    fn has_inventory(&self, _task: &TaskSummaryRecord) -> bool {
+        true
+    }
     /// The host can supply a more specific audited-module or overlay lookup error.
     fn environment_blocker(&self, _task: &TaskSummaryRecord, imports: &BTreeSet<&str>) -> String {
         let required: Vec<_> = imports
@@ -96,6 +100,9 @@ pub struct TaskImportCoverage {
 }
 
 impl ImportEvidence for HashMap<String, TaskImportCoverage> {
+    fn has_inventory(&self, task: &TaskSummaryRecord) -> bool {
+        self.contains_key(&task.task_id)
+    }
     fn signature_index_revision(&self, task: &TaskSummaryRecord) -> Option<&str> {
         self.get(&task.task_id)?.signature_index_revision.as_deref()
     }
@@ -129,6 +136,9 @@ impl ImportEvidence for HashMap<String, TaskImportCoverage> {
 
 pub(crate) struct BaseImportsOnly;
 impl ImportEvidence for BaseImportsOnly {
+    fn has_inventory(&self, _: &TaskSummaryRecord) -> bool {
+        false
+    }
     fn check(&self, _: &TaskSummaryRecord, imports: &BTreeSet<&str>) -> ImportReadiness {
         let base_only = imports.iter().all(|name| base_import(name));
         ImportReadiness {
@@ -329,26 +339,6 @@ pub(crate) fn solvability(
     }
 }
 
-async fn catalogue_entry<R: TaskRepository>(
-    repo: &R,
-    task: TaskSummaryRecord,
-    now: f64,
-    evidence: &dyn ImportEvidence,
-) -> Result<TaskCatalogueEntry, DomainError> {
-    let nodes = if task.open_nodes > 0 {
-        repo.list_task_nodes(&task.task_id, now)
-            .await
-            .map_err(DataError::into_domain)?
-    } else {
-        vec![]
-    };
-    let failures = repo
-        .task_failure_history(&task.task_id, now)
-        .await
-        .map_err(DataError::into_domain)?;
-    Ok(summary(task, &nodes, evidence, Some(&failures)))
-}
-
 pub(crate) fn summary(
     mut task: TaskSummaryRecord,
     nodes: &[NodeSummaryRecord],
@@ -397,19 +387,41 @@ impl<R: TaskRepository> WorkbenchService<R> {
                 None
             },
         };
-        let mut tasks = vec![];
-        for t in self
+        let (summaries, nodes, failures) = self
             .repo
-            .task_summaries(now, &filter)
+            .task_catalogue(now, &filter)
             .await
-            .map_err(DataError::into_domain)?
-        {
-            let entry = catalogue_entry(&self.repo, t, now, self.evidence.as_ref()).await?;
+            .map_err(DataError::into_domain)?;
+        let mut tasks = vec![];
+        for t in summaries {
+            let task_nodes = if t.open_nodes > 0 {
+                nodes.get(&t.task_id).map(Vec::as_slice).unwrap_or(&[])
+            } else {
+                &[]
+            };
+            let task_failures = failures.get(&t.task_id).map(Vec::as_slice).unwrap_or(&[]);
+            let entry = summary(t, task_nodes, self.evidence.as_ref(), Some(task_failures));
             if !query.ready_only || entry.solvability.ready_open_nodes > 0 {
                 tasks.push(json!(entry));
             }
         }
         Ok(tasks)
+    }
+
+    pub async fn node_detail(
+        &self,
+        auth: &AuthContext,
+        task_id: &str,
+        node_id: &str,
+    ) -> Result<Value, DomainError> {
+        auth.authorize(ReadRoute::Tasks)?;
+        let detail = self
+            .repo
+            .node_detail(task_id, node_id)
+            .await
+            .map_err(DataError::into_domain)?
+            .ok_or_else(|| DomainError::NotFound(node_id.into()))?;
+        Ok(json!(detail))
     }
 
     pub async fn get_task_overview(
@@ -436,9 +448,13 @@ impl<R: TaskRepository> WorkbenchService<R> {
                 n.dispatch_paused && matches!(n.status.as_str(), "OPEN" | "LEASED" | "NEEDS_REPLAN")
             })
             .count();
+        // Match the implicit MCP caller when the browser sends no agent_id.
+        let draft_agent = auth.agent_id.as_ref().or(auth.member_id.as_ref());
         let nodes: Vec<_>=nodes.iter().map(|n|{
             let leased=n.status=="LEASED";
             json!({
+                "draft_lease_matches":leased && draft_agent.is_some() && n.claimed_by.as_ref() == draft_agent,
+                "has_active_shared_children":n.has_active_shared_children,
                 "node_id":n.node_id,"parent_node_id":n.parent_node_id,"status":n.status,
                 "statement":n.statement,"imports":n.imports,"version":n.version,"depends_on":n.depends_on,
                 "dispatch_paused":n.dispatch_paused,"difficulty":n.difficulty,
@@ -561,6 +577,48 @@ impl<R: TaskRepository + ClusterRepository> WorkbenchService<R> {
         backend: &str,
     ) -> Result<Value, DomainError> {
         auth.authorize(ReadRoute::DispatchQueue)?;
+        let (tier, bundles) = self
+            .dispatch_inputs(auth, now, query, backend, true)
+            .await?;
+        Ok(crate::dispatch::build_dispatch_queue(
+            &bundles,
+            &tier,
+            query,
+            self.evidence.as_ref(),
+            &self.tiers,
+            backend,
+        ))
+    }
+
+    pub(crate) async fn dispatch_candidates(
+        &self,
+        auth: &AuthContext,
+        now: f64,
+        query: &crate::dispatch::DispatchQuery,
+        backend: &str,
+    ) -> Result<Vec<pm_domain::ClaimCandidate>, DomainError> {
+        // MCP authorizes the claim itself. Prover instance sessions cannot read the
+        // dashboard, so keep this path internal and never return its preview.
+        let (tier, bundles) = self
+            .dispatch_inputs(auth, now, query, backend, false)
+            .await?;
+        Ok(crate::dispatch::claim_candidates(
+            &bundles,
+            &tier,
+            query,
+            self.evidence.as_ref(),
+            &self.tiers,
+        ))
+    }
+
+    async fn dispatch_inputs(
+        &self,
+        auth: &AuthContext,
+        now: f64,
+        query: &crate::dispatch::DispatchQuery,
+        backend: &str,
+        include_failures: bool,
+    ) -> Result<(String, Vec<crate::dispatch::DispatchTaskBundle>), DomainError> {
         let schedule = self
             .repo
             .schedule_policy(now)
@@ -575,8 +633,18 @@ impl<R: TaskRepository + ClusterRepository> WorkbenchService<R> {
             .dispatch_tasks(backend)
             .await
             .map_err(DataError::into_domain)?;
-        let mut bundles = Vec::new();
+        let mut selected_tasks = Vec::new();
         for task in tasks {
+            if query
+                .task_ids
+                .as_ref()
+                .is_some_and(|ids| !ids.contains(&task.task_id))
+            {
+                continue;
+            }
+            if query.exclude_task_ids.iter().any(|id| id == &task.task_id) {
+                continue;
+            }
             if !crate::dispatch::schedule_permits(&schedule, &task.task_id) {
                 continue;
             }
@@ -592,45 +660,31 @@ impl<R: TaskRepository + ClusterRepository> WorkbenchService<R> {
             {
                 continue;
             }
-            let nodes = self
-                .repo
-                .dispatch_nodes(&task.task_id, now)
-                .await
-                .map_err(DataError::into_domain)?;
-            let failures = self
-                .repo
-                .task_failure_history(&task.task_id, now)
-                .await
-                .map_err(DataError::into_domain)?;
-            let cache_families = self
-                .repo
-                .negative_cache_families(&task.task_id)
-                .await
-                .map_err(DataError::into_domain)?;
-            let holes = if skeleton_caller {
-                self.repo
-                    .skeleton_holes(&task.task_id)
-                    .await
-                    .map_err(DataError::into_domain)?
-            } else {
-                Vec::new()
-            };
+            selected_tasks.push(task);
+        }
+        let task_ids: Vec<String> = selected_tasks
+            .iter()
+            .map(|task| task.task_id.clone())
+            .collect();
+        let mut batch = self
+            .repo
+            .dispatch_read_batch(&task_ids, now, include_failures, skeleton_caller)
+            .await
+            .map_err(DataError::into_domain)?;
+        let mut bundles = Vec::with_capacity(selected_tasks.len());
+        for task in selected_tasks {
             bundles.push(crate::dispatch::DispatchTaskBundle {
+                nodes: batch.nodes.remove(&task.task_id).unwrap_or_default(),
+                failures: batch.failures.remove(&task.task_id).unwrap_or_default(),
+                cache_families: batch
+                    .cache_families
+                    .remove(&task.task_id)
+                    .unwrap_or_default(),
+                holes: batch.holes.remove(&task.task_id).unwrap_or_default(),
                 task,
-                nodes,
-                failures,
-                cache_families,
-                holes,
             });
         }
-        Ok(crate::dispatch::build_dispatch_queue(
-            &bundles,
-            &caller_tier,
-            query,
-            self.evidence.as_ref(),
-            &self.tiers,
-            backend,
-        ))
+        Ok((caller_tier, bundles))
     }
 }
 

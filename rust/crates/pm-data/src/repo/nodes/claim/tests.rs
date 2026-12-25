@@ -36,11 +36,13 @@ fn renew_respects_initial_activity_window_without_shrinking_existing_lease() {
         Some(t0 + 600.0),
         false,
         t1 + 1800.0,
+        None,
     );
     assert_eq!(renewed, t0 + 600.0);
 
     // Once substantive activity clears initial_activity_deadline_at, renew extends to full TTL.
-    let extended = compute_renew_expiry(t1, 1800.0, Some(t0 + 600.0), None, false, t1 + 1800.0);
+    let extended =
+        compute_renew_expiry(t1, 1800.0, Some(t0 + 600.0), None, false, t1 + 1800.0, None);
     assert_eq!(extended, t1 + 1800.0);
 
     // Pre-fix legacy in-flight lease where old_expiry > init_dl must never shrink on renew.
@@ -51,6 +53,7 @@ fn renew_respects_initial_activity_window_without_shrinking_existing_lease() {
         Some(t0 + 600.0),
         false,
         t1 + 1800.0,
+        None,
     );
     assert_eq!(legacy, t0 + 1800.0);
 
@@ -62,6 +65,11 @@ fn renew_respects_initial_activity_window_without_shrinking_existing_lease() {
         Some(t0 + 600.0),
         true,
         t1 + 1800.0,
+        None,
     );
     assert_eq!(planner, t1 + 7200.0);
+
+    let budgeted =
+        compute_renew_expiry(t1, 7200.0, None, None, true, t1 + 7200.0, Some(t0 + 600.0));
+    assert_eq!(budgeted, t0 + 600.0);
 }

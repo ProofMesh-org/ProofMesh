@@ -64,6 +64,34 @@ pub(super) async fn manage_github(
     let mut tx = repo.pool.begin_read_write().await?;
     match action {
         GitHubManagement::List => {}
+        GitHubManagement::Search { query, offset, uid } => {
+            // Literal substrings, including the displayed @login and #id forms.
+            // Count admins across the entire team, independent of this page.
+            let page = sqlx::query_scalar(
+                "WITH matches AS (
+                     SELECT github_id, login, member_id, roles, joined_at
+                     FROM github_members
+                     WHERE ($3::bigint IS NULL OR github_id = $3)
+                       AND ($1 = '' OR strpos(lower(member_id), lower($1)) > 0
+                           OR strpos('@' || lower(login), lower($1)) > 0
+                           OR strpos('#' || github_id::text, $1) > 0)
+                 )
+                 SELECT jsonb_build_object(
+                     'members', ARRAY(SELECT to_jsonb(m) FROM (
+                         SELECT * FROM matches ORDER BY github_id LIMIT 20 OFFSET $2
+                     ) m),
+                     'total', (SELECT count(*) FROM matches),
+                     'admin_count', (SELECT count(*) FROM github_members WHERE roles::jsonb ? 'admin')
+                 )",
+            )
+            .bind(query)
+            .bind(offset)
+            .bind(uid)
+            .fetch_one(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            return Ok(page);
+        }
         GitHubManagement::Membership { uid, roles } => {
             let removed = roles.as_deref().is_none_or(<[_]>::is_empty);
             if removed {
@@ -200,6 +228,7 @@ pub(super) async fn manage_github(
     }
     let view: serde_json::Value = sqlx::query_scalar(
         "SELECT jsonb_build_object(
+             'member_search', true,
              'deadline', NULL,
              'members', ARRAY(SELECT to_jsonb(m) FROM (
                  SELECT github_id, login, member_id, roles, joined_at

@@ -107,6 +107,17 @@ pub trait ReadService: Send + Sync {
         query: TaskQuery,
     ) -> Result<Vec<Value>, DomainError>;
 
+    async fn node_detail(
+        &self,
+        _auth: &AuthContext,
+        _task_id: &str,
+        _node_id: &str,
+    ) -> Result<Value, DomainError> {
+        Err(DomainError::ServiceUnavailable(
+            "node detail service is not wired".into(),
+        ))
+    }
+
     /// Single task overview for `GET /api/tasks/{task_id}`.
     async fn task_overview(
         &self,
@@ -274,6 +285,7 @@ pub trait PlannerControlService: Send + Sync {
         actor: &PlannerActor,
         node_id: &str,
         guidance: &str,
+        expected: Option<&pm_domain::GuidanceBaseline>,
     ) -> Result<SetNodeGuidanceResult, DomainError>;
 
     async fn set_node_routing(

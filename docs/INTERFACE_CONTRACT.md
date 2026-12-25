@@ -41,7 +41,7 @@
 ### 2.2 成员（登录后）
 | 方法 | 路径 |
 |---|---|
-| GET | `/api/tasks`、`/api/tasks/{task_id}`、`/api/tasks/{task_id}/notes`（`Tasks` 组；发公告请用 MCP `task_notes`）、`/api/dispatch/queue`（`ClusterLive` 组）、`/api/notices`（`SiteNotices` 组）；原 `/api/toolkit/search` 与 `/api/patrol/*` 已于迁移 0027 退役 |
+| GET | `/api/tasks`、`/api/tasks/{task_id}`、`/api/tasks/{task_id}/notes`（`Tasks` 组；发公告请用 MCP `task_notes`）、`/api/dispatch/queue`（`ClusterLive` 组；可重复传 `required_tags`，例如 `?required_tags=alpha&required_tags=beta` 仅返回同时含两个标签的任务，空标签返回 400）、`/api/notices`（`SiteNotices` 组）；原 `/api/toolkit/search` 与 `/api/patrol/*` 已于迁移 0027 退役 |
 | GET | `/api/goldbach/sync-health`、`/api/goldbach/reflux-congestion`、`/api/goldbach/task-breaker`（分别为 `SyncHealth`、`RefluxCongestion`、`TaskBreaker` 组 / `goldbach-ops`） |
 | GET/POST | `/api/me/agents`（`ProverAgents` 组） |
 | POST | `/api/me/agents/attach`、`/api/me/agents/revoke`、`/api/me/agents/heartbeat`、`/api/me/agents/disconnect`（`ProverAgents` 组） |
@@ -234,6 +234,8 @@ RBAC（调用纯旧别名时记录 `tracing::debug!` 提示，但不改变 JSON-
 **成功回执优先与不覆盖保证**：`submission_receipts` 与图变更在同一事务写入且 `ON CONFLICT DO NOTHING` 永不覆盖，因此该六元组下只要存在成功回执即判 `succeeded`（即使外部作业行滞后仍为 `pending` 或其 `result_json` 非成功），且 `status`、`child_node_ids` 与 `result` 三者均以回执为准（`result` 即回执 JSON，不使用作业 `result_json`）。查询按原 `lease_epoch` 精确匹配历史行，**不读取 `nodes` 当前 `lease_epoch` 或 `status` 来推断提交成败**：后续新提交（同节点同轮次的不同 `submission_id`，或租约轮次推进后的新 `lease_epoch`，乃至在新轮次复用同一 `submission_id`）都不会覆盖前一次提交的查询结果。
 
 **权限与零副作用边界**：SQL 强制 `member_id` 等于当前认证成员键（已绑定 `member_id` 时为其本身；未绑定静态令牌时为 `agent_id` 规范前缀）且 `agent_id` 经 `resolve_agent_id` 校验归属，跨成员按默认身份查询只得到 `not_found`（`job_id` / `child_node_ids` / `result` 均为 `null`，不泄漏他人 `job_id`、子节点或提交存在性）；显式传入不属于本成员/本实例的 `agent_id` 返回 JSON-RPC 错误 `-32003`。命中外部作业行时再执行与 `get_verification_job` 相同的 `job_readable` 检查（保留角色与实例 `instance_session` 绑定规则，不满足时同样返回 JSON-RPC `-32003`）。该分支不调用 `poll_mcp_job` 或外部验证器、不更新作业 `updated_at`、不触发分解/证明结算、不创建或续期租约、不改变 `nodes` / `submission_receipts` / `verifications` / `contribution_sessions` 贡献计数；与所有 MCP 工具一致，`tools/call` 外层仍按现有规则登记 `member_presence` 在线心跳（成员已绑定时）。
+
+Refinement 的 `glue_proof` 按 Lean 局部名引用子题。把节点 ID 中的 `-`、`:`、`.` 换成 `_`，例如 `child-1` 引用为 `child_1`、`child:slot` 引用为 `child_slot`。数字开头或命中 Host 保留名的名称再加 `dep_` 前缀。若与其他子题或依赖的局部名重合，提交会在验证前被拒绝。请在 `child_specs`、`keep_child_id` 和重放请求中始终使用原始 ID。
 
 配置外部 `ProofMesh-Verifier` 且启用 `native_decomposition` 时，`decompose_node`（及旧别名 `submit_skeleton` / `submit_refinement`）会向外部验证器提交 L1 胶水验证（记录在 `external_verification_jobs`），并在等待期间释放数据库锁；只有静态检查、Lean 编译与公理检查通过，且父节点版本和租约仍有效时才写入拆解。
 

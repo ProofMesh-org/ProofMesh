@@ -160,6 +160,10 @@ pub fn build_router(state: AppState) -> Router {
                 read_route_with_path!(routes::tasks::overview),
             )
             .route(
+                "/api/tasks/{task_id}/nodes/{node_id}",
+                axum::routing::get(routes::tasks::node_detail),
+            )
+            .route(
                 "/api/tasks/{task_id}/notes",
                 read_route_with_path!(routes::tasks::notes),
             );

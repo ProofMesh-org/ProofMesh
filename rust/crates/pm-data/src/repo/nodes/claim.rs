@@ -20,6 +20,10 @@ use serde_json::json;
 use sqlx::Row;
 use std::time::Instant;
 
+// Bound the lock query without truncating the ranked queue. Busy or stale
+// batches fall through in order under the same member quota lock.
+const CLAIM_CANDIDATE_BATCH_SIZE: usize = 128;
+
 pub(super) fn initial_claim_expiries(
     now: f64,
     capped_lease_expiry: f64,
@@ -40,6 +44,7 @@ pub(super) fn compute_renew_expiry(
     initial_deadline: Option<f64>,
     planner_override: bool,
     capped_expiry_value: f64,
+    session_deadline: Option<f64>,
 ) -> f64 {
     let mut next_expiry = if planner_override {
         now + lease_ttl_seconds
@@ -55,12 +60,16 @@ pub(super) fn compute_renew_expiry(
             next_expiry = next_expiry.min(cap);
         }
     }
+    if let Some(deadline) = session_deadline {
+        next_expiry = next_expiry.min(deadline);
+    }
     next_expiry
 }
 
 pub(super) async fn claim_node(
     repo: &PgRepositories,
     req: &ClaimNodeRequest,
+    eligible: &crate::SkeletonEligibility<'_>,
 ) -> Result<ClaimedNodeLease, DataError> {
     let started = Instant::now();
     let mut tx = repo.pool.begin_read_write().await?;
@@ -122,6 +131,25 @@ pub(super) async fn claim_node(
         return Err(DataError::Conflict(
             "model does not meet node minimum tier".into(),
         ));
+    }
+
+    if !req.planner_override && req.allowed_tiers == ["C"] {
+        let denied = || {
+            DataError::Conflict(
+                "C/U models require a non-hard version-1 hole from a higher-tier skeleton".into(),
+            )
+        };
+        if version != 1 || row.try_get::<&str, _>("difficulty")? == "hard" {
+            return Err(denied());
+        }
+        let receipts = super::super::list::<SkeletonHoleReceipt>(
+            &mut tx,
+            sqlx::query(super::super::cluster::SKELETON_HOLES).bind([task_id.as_str()].as_slice()),
+        )
+        .await?;
+        if !receipts.iter().any(eligible) {
+            return Err(denied());
+        }
     }
 
     let expired_lease =
@@ -203,6 +231,14 @@ pub(super) async fn claim_node(
             "concurrent modification on target node".into(),
         ));
     };
+    let claimed_row = apply_claim_budgets(
+        &mut tx,
+        claimed_row,
+        req.now,
+        req.available_minutes,
+        req.max_verify_attempts,
+    )
+    .await?;
     let lease = decode_claimed_lease(&claimed_row)?;
     crate::summary_changes::touch_node_summary_change(&mut tx, &lease.node_id, &lease.task_id)
         .await?;
@@ -292,24 +328,44 @@ pub(super) async fn claim_next_node(
         false,
     );
 
-    let row = sqlx::query(CLAIM_NEXT_NODE_SKIP_LOCKED)
-        .bind(task_ids)
-        .bind(PAUSED_TAG)
-        .bind(req.allowed_tiers.as_slice())
-        .bind(&req.agent_id)
-        .bind(&req.model_id)
-        .bind(&req.model_family)
-        .bind(&req.harness)
-        .bind(&req.harness_version)
-        .bind(lease_expiry)
-        .bind(init_deadline)
-        .fetch_optional(&mut *tx)
+    let skeleton_only = req.allowed_tiers.as_slice() == ["C"];
+    let mut row = None;
+    for batch in req.candidates.chunks(CLAIM_CANDIDATE_BATCH_SIZE) {
+        row = claim_next_node_batch(
+            &mut tx,
+            batch,
+            req,
+            task_ids,
+            skeleton_only,
+            lease_expiry,
+            init_deadline,
+        )
         .await?;
+        if row.is_some() {
+            break;
+        }
+    }
     let Some(row) = row else {
         tx.commit().await?;
         return Ok(None);
     };
+    let row = apply_claim_budgets(
+        &mut tx,
+        row,
+        req.now,
+        req.available_minutes,
+        req.max_verify_attempts,
+    )
+    .await?;
     let lease = decode_claimed_lease(&row)?;
+    // The preview treats expired leases as OPEN. End the previous contribution
+    // epoch before inserting the newly claimed active session.
+    sqlx::query(EXPIRE_ACTIVE_SESSION_FOR_NODE)
+        .bind(req.now)
+        .bind(&lease.node_id)
+        .bind(lease.lease_epoch - 1)
+        .execute(&mut *tx)
+        .await?;
     crate::summary_changes::touch_node_summary_change(&mut tx, &lease.node_id, &lease.task_id)
         .await?;
 
@@ -369,7 +425,7 @@ pub(super) async fn renew_lease(
     let policy = current_schedule_policy(&mut tx, req.now).await?;
 
     let existing = sqlx::query(
-        "SELECT task_id, lease_expires_at, initial_activity_deadline_at
+        "SELECT task_id, lease_expires_at, initial_activity_deadline_at, session_deadline_at
          FROM nodes WHERE node_id = $1 FOR UPDATE",
     )
     .bind(&req.node_id)
@@ -381,6 +437,7 @@ pub(super) async fn renew_lease(
     let task_id: String = existing.try_get("task_id")?;
     let old_expiry: Option<f64> = existing.try_get("lease_expires_at")?;
     let initial_deadline: Option<f64> = existing.try_get("initial_activity_deadline_at")?;
+    let session_deadline: Option<f64> = existing.try_get("session_deadline_at")?;
     let capped = capped_expiry(&policy, &task_id, req.now + req.lease_ttl_seconds);
     let next_expiry = compute_renew_expiry(
         req.now,
@@ -389,6 +446,7 @@ pub(super) async fn renew_lease(
         initial_deadline,
         req.planner_override,
         capped,
+        session_deadline,
     );
 
     let updated = sqlx::query(CAS_RENEW_LEASE)

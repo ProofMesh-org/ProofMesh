@@ -17,11 +17,30 @@ pub trait TaskRepository: Send + Sync {
         now: f64,
     ) -> Result<Vec<TaskFailureClassRecord>, DataError>;
 
+    async fn task_catalogue(
+        &self,
+        now: f64,
+        filter: &TaskListFilter,
+    ) -> Result<
+        (
+            Vec<TaskSummaryRecord>,
+            BTreeMap<String, Vec<NodeSummaryRecord>>,
+            BTreeMap<String, Vec<TaskFailureClassRecord>>,
+        ),
+        DataError,
+    >;
+
     async fn list_task_nodes(
         &self,
         task_id: &str,
         now: f64,
     ) -> Result<Vec<NodeSummaryRecord>, DataError>;
+
+    async fn node_detail(
+        &self,
+        task_id: &str,
+        node_id: &str,
+    ) -> Result<Option<NodeDetailRecord>, DataError>;
 
     /// Retired `task_notes()` listing, ascending by note id: the newest
     /// `limit` notes when `since_id` is None, otherwise the next `limit`
@@ -51,6 +70,24 @@ impl TaskRepository for PgRepositories {
         let value = summaries(&mut tx, now, filter).await?;
         tx.commit().await?;
         Ok(value)
+    }
+    async fn task_catalogue(
+        &self,
+        now: f64,
+        filter: &TaskListFilter,
+    ) -> Result<
+        (
+            Vec<TaskSummaryRecord>,
+            BTreeMap<String, Vec<NodeSummaryRecord>>,
+            BTreeMap<String, Vec<TaskFailureClassRecord>>,
+        ),
+        DataError,
+    > {
+        let mut tx = self.pool.begin_read_only().await?;
+        let tasks = summaries(&mut tx, now, filter).await?;
+        let (nodes, failures) = task_details(&mut tx, now, &tasks, TaskDetails::Catalogue).await?;
+        tx.commit().await?;
+        Ok((tasks, nodes, failures))
     }
     async fn task_failure_history(
         &self,
@@ -82,9 +119,28 @@ impl TaskRepository for PgRepositories {
         let mut tx = self.pool.begin_read_only().await?;
         let value = list(
             &mut tx,
-            sqlx::query(NODES).bind(now).bind([task_id].as_slice()),
+            sqlx::query(NODES)
+                .bind(now)
+                .bind([task_id].as_slice())
+                .bind(true),
         )
         .await?;
+        tx.commit().await?;
+        Ok(value)
+    }
+
+    async fn node_detail(
+        &self,
+        task_id: &str,
+        node_id: &str,
+    ) -> Result<Option<NodeDetailRecord>, DataError> {
+        let mut tx = self.pool.begin_read_only().await?;
+        let value = optional(&mut tx, sqlx::query(
+            "SELECT task_id, node_id, version, status, planner_guidance, pause_reason, pause_category, imports,
+                CASE WHEN status = 'VERIFIED' THEN verified_body END AS verified_body,
+                CASE WHEN status = 'VERIFIED' AND verified_body IS NOT NULL THEN verified_helpers END AS verified_helpers
+             FROM nodes WHERE task_id = $1 AND node_id = $2"
+        ).bind(task_id).bind(node_id)).await?;
         tx.commit().await?;
         Ok(value)
     }
@@ -197,11 +253,16 @@ pub(super) async fn summaries(
     rows.iter().map(TaskSummaryRecord::decode).collect()
 }
 
-pub(super) async fn live_details(
+pub(super) enum TaskDetails {
+    Catalogue,
+    Live { private: bool },
+}
+
+pub(super) async fn task_details(
     db: &mut PgConnection,
     now: f64,
     tasks: &[TaskSummaryRecord],
-    private: bool,
+    view: TaskDetails,
 ) -> Result<
     (
         BTreeMap<String, Vec<NodeSummaryRecord>>,
@@ -217,8 +278,14 @@ pub(super) async fn live_details(
         .map(|t| t.task_id.as_str())
         .collect();
     if !open_tasks.is_empty() {
-        for node in
-            list::<NodeSummaryRecord>(db, sqlx::query(NODES).bind(now).bind(open_tasks)).await?
+        for node in list::<NodeSummaryRecord>(
+            db,
+            sqlx::query(NODES)
+                .bind(now)
+                .bind(open_tasks)
+                .bind(matches!(view, TaskDetails::Live { .. })),
+        )
+        .await?
         {
             nodes
                 .entry(node.task_id.clone())
@@ -226,7 +293,7 @@ pub(super) async fn live_details(
                 .push(node);
         }
     }
-    if private && !tasks.is_empty() {
+    if !matches!(view, TaskDetails::Live { private: false }) && !tasks.is_empty() {
         let task_ids: Vec<_> = tasks.iter().map(|t| t.task_id.as_str()).collect();
         for row in sqlx::query(FAILURE_HISTORY)
             .bind(task_ids)
@@ -258,8 +325,11 @@ FROM negative_cache c JOIN nodes n ON n.node_id=c.node_id AND n.version=c.versio
 WHERE n.task_id=ANY($1::text[]) AND (n.status='OPEN' OR (n.status='LEASED' AND n.lease_expires_at <= $2))
 GROUP BY n.task_id,n.node_id,c.failure_class ORDER BY n.task_id, n.node_id COLLATE \"C\", c.failure_class COLLATE \"C\"";
 
+// Catalogue solvability uses imports and dependencies, never statement text.
+// Keep the shared row shape without transferring large statements for the batch.
 const NODES: &str = "
-SELECT task_id, node_id, parent_node_id, statement, imports, depends_on, version,
+SELECT task_id, node_id, parent_node_id, CASE WHEN $3 THEN statement ELSE '' END AS statement,
+    imports, depends_on, version,
     CASE WHEN status = 'LEASED' AND lease_expires_at <= $1 THEN 'OPEN' ELSE status END AS status, dispatch_paused,
     difficulty, min_tier, preferred_tier, claimed_by, model_id, model_family, harness,
     lease_expires_at, lease_epoch, seq,

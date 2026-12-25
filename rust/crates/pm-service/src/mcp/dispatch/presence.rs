@@ -191,6 +191,7 @@ mod tests {
     use crate::auth::AuthContext;
     use crate::mcp::{McpConfig, McpOutcome, McpService, McpSession};
     use crate::presence::{PresenceSnapshot, PresenceTracker};
+    use crate::presence_tests::fixtures::{sample_lease, PreviewStub};
     use crate::verifier::{
         ExternalVerifierRuntime, McpDecompositionDispatchInput, McpDecompositionOutcome,
         McpProofDispatchInput,
@@ -262,7 +263,11 @@ mod tests {
 
     #[async_trait::async_trait]
     impl NodeWriteRepository for RecRepo {
-        async fn claim_node(&self, req: &ClaimNodeRequest) -> Result<ClaimedNodeLease, DataError> {
+        async fn claim_node(
+            &self,
+            req: &ClaimNodeRequest,
+            _eligible: &pm_data::SkeletonEligibility<'_>,
+        ) -> Result<ClaimedNodeLease, DataError> {
             match self.claim_node_lease.lock().unwrap().clone() {
                 Some(lease) => Ok(lease),
                 None => Err(DataError::NotFound(format!("node {}", req.node_id))),
@@ -455,6 +460,7 @@ mod tests {
         fn with_config(mut cfg: McpConfig) -> Self {
             let tracker = Arc::new(PresenceTracker::default());
             cfg.presence = tracker.clone();
+            cfg.planner_tools = Some(Arc::new(PreviewStub));
             let repo = RecRepo::new();
             let mcp = McpService::new(repo.clone(), cfg);
             Self { mcp, repo, tracker }
@@ -504,19 +510,6 @@ mod tests {
             let e = self.entry(member, now).expect("member in tracker");
             assert!(e.work_recent, "{member} must be work_recent");
             assert_eq!(e.last_work_at, Some(now), "{member} last_work_at");
-        }
-    }
-
-    fn sample_lease(node_id: &str, now: f64) -> ClaimedNodeLease {
-        ClaimedNodeLease {
-            node_id: node_id.into(),
-            task_id: "t1".into(),
-            version: 1,
-            lease_epoch: 1,
-            status: "LEASED".into(),
-            claimed_by: "Ada:1".into(),
-            lease_expires_at: now + 1800.0,
-            ..Default::default()
         }
     }
 

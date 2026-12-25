@@ -346,6 +346,29 @@ async fn check_github_admin_view(pool: &PgPoolHandle, repo: &PgRepositories) {
     }
     let row = members.iter().find(|m| m["github_id"] == 1031).unwrap();
     assert_eq!(row["member_id"], "ViewMember");
+    assert_eq!(view["member_search"], true);
+    sqlx::query(
+        "INSERT INTO github_members(github_id,login,member_id,roles,joined_at)
+         SELECT 100000 + i, 'batch-' || i, 'BatchUser' || i, '[]', 10
+         FROM generate_series(1,1001) i",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    let page = repo
+        .manage_github(
+            GitHubManagement::Search {
+                query: "@BATCH-".into(),
+                offset: 1000,
+                uid: None,
+            },
+            5000.0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(page["total"], 1001);
+    assert_eq!(page["members"][0]["github_id"], 101001);
+    assert!(page["members"][0].get("internal_note").is_none());
     sqlx::query("ALTER TABLE github_members DROP COLUMN internal_note")
         .execute(pool.pool())
         .await
