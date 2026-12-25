@@ -3,7 +3,7 @@
 //! Only this module wires the layers together; `pm-router` never sees a
 //! database or an HTTP client.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -35,7 +35,6 @@ use pm_service::account::sha256_hex;
 use pm_service::account::web::{GitHubOAuthClient, GitHubWebApi, GitHubWebService, WebFlow};
 use pm_service::auth::{sha256_bearer, AuthContext, AuthService, Credentials, ReadRoute};
 use pm_service::live::tiers::TierConfig;
-use pm_service::live::LiveSnapshot;
 use pm_service::live::TierSnapshot;
 use pm_service::mcp::{McpConfig, McpOutcome, McpSession, RepositoryPlannerTools};
 use pm_service::{
@@ -58,64 +57,11 @@ pub struct RegistryService<R, S> {
     /// Short-lived cache for the anonymous public snapshot; the Python host
     /// serves the same snapshot for `public_live_cache_seconds`.
     public_live_cache: Arc<[SnapshotCache; 5]>,
+    /// Zero-TTL in-flight singleflight coalescer for authenticated live requests (#890).
+    live_coalescer: Arc<InFlightLiveCoalescer>,
+    /// Digest-keyed index of members carrying personal model-tier overrides.
+    member_overrides: Arc<MemberOverrideIndex>,
     health_extras: HealthExtras,
-}
-
-/// One anonymous public view. Concurrent readers share a single in-progress load.
-pub(crate) struct SnapshotCache {
-    ttl: Duration,
-    slot: std::sync::Mutex<Arc<tokio::sync::OnceCell<SnapshotLoad>>>,
-}
-
-struct SnapshotLoad {
-    completed: std::time::Instant,
-    value: Result<LiveResponse, DomainError>,
-}
-
-impl SnapshotCache {
-    pub(crate) fn new(ttl: Duration) -> Self {
-        Self {
-            ttl,
-            slot: Default::default(),
-        }
-    }
-
-    pub(crate) fn invalidate(&self) {
-        *self.slot.lock().expect("live cache") = Arc::default();
-    }
-
-    /// The generation pointer is only held while picking the cell. An old
-    /// reader cannot publish into a newer generation, even if it resumes late.
-    /// A cancelled initializer leaves the cell available for another waiter.
-    pub(crate) async fn get_or_load(
-        &self,
-        load: impl std::future::Future<Output = Result<LiveSnapshot, DomainError>>,
-    ) -> Result<(LiveResponse, bool), DomainError> {
-        if self.ttl.is_zero() {
-            return load.await.map(|snapshot| (snapshot.into(), false));
-        }
-        let cell = {
-            let mut slot = self.slot.lock().expect("live cache");
-            if slot.get().is_some_and(|cached| {
-                cached.value.is_err() || cached.completed.elapsed() >= self.ttl
-            }) {
-                *slot = Arc::default();
-            }
-            Arc::clone(&slot)
-        };
-        let mut hit = true;
-        let cached = cell
-            .get_or_init(|| async {
-                hit = false;
-                let value = load.await.and_then(LiveResponse::shared);
-                SnapshotLoad {
-                    completed: std::time::Instant::now(),
-                    value,
-                }
-            })
-            .await;
-        cached.value.clone().map(|snapshot| (snapshot, hit))
-    }
 }
 
 impl<R, S> RegistryService<R, S> {
@@ -129,16 +75,36 @@ impl<R, S> RegistryService<R, S> {
             public_live_cache: Arc::new(std::array::from_fn(|_| {
                 SnapshotCache::new(public_live_cache_ttl)
             })),
+            live_coalescer: Arc::new(InFlightLiveCoalescer::default()),
+            member_overrides: Arc::new(MemberOverrideIndex::default()),
             health_extras,
         }
+    }
+
+    pub(crate) fn with_member_overrides(
+        mut self,
+        member_overrides: Arc<MemberOverrideIndex>,
+    ) -> Self {
+        self.member_overrides = member_overrides;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn live_in_flight_len(&self) -> usize {
+        self.live_coalescer.in_flight_len()
     }
 }
 
 mod adapters;
 mod admin;
+mod live_cache;
 mod read;
 pub use adapters::*;
 pub(crate) use admin::{AdminOverviewDeps, AdminOverviewSummary};
+pub(crate) use live_cache::{
+    live_sections_index, InFlightLiveCoalescer, LiveCoalesceKey, MemberOverrideIndex, PrivateScope,
+    SnapshotCache,
+};
 
 /// Fail-closed service used when the host is started without PostgreSQL.
 pub struct UnwiredReadService;
@@ -265,10 +231,13 @@ struct ModelTierReload {
 }
 
 impl ModelTierReload {
-    async fn read(self: &Arc<Self>) -> Result<TierSnapshot, String> {
+    async fn read(self: &Arc<Self>) -> Result<(TierSnapshot, BTreeSet<String>), String> {
         let source = self.clone();
         tokio::task::spawn_blocking(move || {
-            tier_file::load(&source.path, &source.base).map(TierSnapshot::prepare)
+            tier_file::load(&source.path, &source.base).map(|config| {
+                let override_members = config.member_tier_overrides.keys().cloned().collect();
+                (TierSnapshot::prepare(config), override_members)
+            })
         })
         .await
         .map_err(|_| "tier file reader failed".to_owned())?
@@ -303,6 +272,8 @@ pub struct RegistryAccountService<R, S> {
     github: GitHubAccountService<R>,
     admin: AdminControlService<R>,
     public_live_cache: Arc<[SnapshotCache; 5]>,
+    live_coalescer: Arc<InFlightLiveCoalescer>,
+    member_overrides: Arc<MemberOverrideIndex>,
     static_identities: Vec<(String, Vec<String>, String)>,
     registry: Arc<ServiceRegistry<R, S>>,
     overview: AdminOverviewDeps<R>,
@@ -310,6 +281,7 @@ pub struct RegistryAccountService<R, S> {
 }
 
 impl<R: Clone + AccountAdminRepository, S> RegistryAccountService<R, S> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         repo: R,
         lease_limit: i64,
@@ -317,6 +289,8 @@ impl<R: Clone + AccountAdminRepository, S> RegistryAccountService<R, S> {
         registry: Arc<ServiceRegistry<R, S>>,
         overview: AdminOverviewDeps<R>,
         public_live_cache: Arc<[SnapshotCache; 5]>,
+        live_coalescer: Arc<InFlightLiveCoalescer>,
+        member_overrides: Arc<MemberOverrideIndex>,
         tier_reload: Option<Arc<ModelTierReload>>,
     ) -> Self {
         Self {
@@ -325,6 +299,8 @@ impl<R: Clone + AccountAdminRepository, S> RegistryAccountService<R, S> {
             github: GitHubAccountService::new(repo.clone()),
             admin: AdminControlService::new(repo),
             public_live_cache,
+            live_coalescer,
+            member_overrides,
             static_identities,
             registry,
             overview,
@@ -655,6 +631,7 @@ where
             for cache in self.public_live_cache.iter() {
                 cache.invalidate();
             }
+            self.live_coalescer.invalidate();
         }
         Ok(result)
     }
@@ -691,15 +668,21 @@ where
         };
         // Serialize from open through publication so a slower read cannot roll back a newer one.
         let _guard = reload.lock.lock().await;
-        let next = reload.read().await.map_err(|error| {
+        let (next, override_members) = reload.read().await.map_err(|error| {
             tracing::warn!(target: "proofmesh.audit", action = "reload_model_tiers", actor,
                 version = self.registry.live.tier_snapshot().version, %error, "model tier reload failed");
             DomainError::BadRequest(error)
         })?;
+        // Record the new digest's member-override keys BEFORE publishing the
+        // snapshot so concurrent authenticated live readers never observe an
+        // untracked digest during the publish boundary.
+        self.member_overrides
+            .record(next.digest.clone(), override_members);
         let snapshot = self.registry.tier_resolver.publish(next);
         for cache in self.public_live_cache.iter() {
             cache.invalidate();
         }
+        self.live_coalescer.invalidate();
         let metadata = tier_metadata(&snapshot);
         tracing::info!(target: "proofmesh.audit", action = "reload_model_tiers", actor,
             result = %metadata, "model tiers reloaded");

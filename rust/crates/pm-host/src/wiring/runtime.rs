@@ -69,6 +69,8 @@ async fn build_with_github(
                 }
                 None => (base_tier_config, None),
             };
+            let override_members: BTreeSet<String> =
+                tiers.member_tier_overrides.keys().cloned().collect();
             let mut registry =
                 ServiceRegistry::new(repositories.clone(), system, tokens.clone(), tiers)
                     .with_presence_tracker(presence_tracker.clone());
@@ -89,15 +91,22 @@ async fn build_with_github(
                 }
             }
             let registry = Arc::new(registry);
-            let read = Arc::new(RegistryService::new(
-                registry.clone(),
-                config.public_live_cache,
-                HealthExtras {
-                    l1_sandbox: config.l1_sandbox.clone(),
-                    unsafe_host_l1: config.unsafe_host_l1,
-                    metacognition: config.metacognition,
-                },
+            let member_overrides = Arc::new(MemberOverrideIndex::new(
+                registry.live.tier_snapshot().digest.clone(),
+                override_members,
             ));
+            let read = Arc::new(
+                RegistryService::new(
+                    registry.clone(),
+                    config.public_live_cache,
+                    HealthExtras {
+                        l1_sandbox: config.l1_sandbox.clone(),
+                        unsafe_host_l1: config.unsafe_host_l1,
+                        metacognition: config.metacognition,
+                    },
+                )
+                .with_member_overrides(member_overrides),
+            );
 
             let verifier_bridge = match config.external_verifier.clone() {
                 Some(ext_cfg) => {
@@ -276,6 +285,8 @@ async fn build_with_github(
                     github: GitHubAccountService::new(repositories.clone()),
                 },
                 read.public_live_cache.clone(),
+                read.live_coalescer.clone(),
+                read.member_overrides.clone(),
                 tier_reload,
             ));
             let mut projects_svc = pm_service::projects::ProjectService::new(
