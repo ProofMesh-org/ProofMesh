@@ -26,7 +26,7 @@ pub(super) async fn check_github_cas_and_last_admin(pool: &PgPoolHandle, repo: &
     .await
     .unwrap();
     sqlx::query(
-        "INSERT INTO github_sessions(token_hash, github_id, login, expires_at)
+        "INSERT INTO github_sessions(session_hash, github_id, login, expires_at)
          VALUES ('sess-sole-admin', 8101, 'sole-admin', 99999.0)",
     )
     .execute(db)

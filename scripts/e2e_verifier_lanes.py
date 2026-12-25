@@ -314,8 +314,14 @@ def main(args):
                 assert response.headers.get("Cache-Control") == "private, no-cache"
                 snapshot = json.load(response)
             active = {w["worker_id"]: w for w in snapshot["workers"] if w["status"] == "ONLINE" and w["trusted"]}
-            return snapshot if all(active.get("demo-" + lane, {}).get("effective_kinds") == [lane]
-                                   for lane in LANES) else None
+
+            def lane_ok(lane: str) -> bool:
+                kinds = active.get("demo-" + lane, {}).get("effective_kinds")
+                if lane == "L1":
+                    return kinds in (["L1"], ["L1", "L1_MATHLIB"])
+                return kinds == [lane]
+
+            return snapshot if all(lane_ok(lane) for lane in LANES) else None
 
         # A real certificate check can outlast the online window of idle --service-once workers.
         for q in queues.values():
