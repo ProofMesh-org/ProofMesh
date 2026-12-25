@@ -298,8 +298,6 @@ pub(super) async fn claim_node(
     )
     .await?;
     let lease = decode_claimed_lease(&claimed_row)?;
-    crate::summary_changes::touch_node_summary_change(&mut tx, &lease.node_id, &lease.task_id)
-        .await?;
 
     sqlx::query(INSERT_CONTRIBUTION_SESSION)
         .bind(&lease.task_id)
@@ -470,8 +468,6 @@ pub(super) async fn claim_next_node(
             .bind(&lease.node_id)
             .bind(lease.lease_epoch - 1)
             .execute(&mut *tx)
-            .await?;
-        crate::summary_changes::touch_node_summary_change(&mut tx, &lease.node_id, &lease.task_id)
             .await?;
 
         sqlx::query(INSERT_CONTRIBUTION_SESSION)

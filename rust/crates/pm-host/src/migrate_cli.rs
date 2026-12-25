@@ -10,12 +10,12 @@
 //! * `3` — database connection failure;
 //! * `1` — any other SQL or configuration error.
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use pm_data::{load_schema_bundle, MigrationError, PgPoolConfig, PgPoolHandle};
 use pm_domain::MigrationApplyReport;
 
-use crate::config::DEFAULT_PG_MAX_CONNECTIONS;
+use crate::config::pg::PgEnvConfig;
 
 /// Command selected by the process arguments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,7 +65,7 @@ pub(crate) struct MigrationConfig {
 
 impl MigrationConfig {
     pub(crate) fn from_env() -> Result<Self, String> {
-        Self::from_lookup(|key| std::env::var(key).ok())
+        Self::from_lookup(crate::config::env_var)
     }
 
     pub(crate) fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
@@ -83,53 +83,7 @@ impl MigrationConfig {
     pub(crate) fn pool_config(
         lookup: impl Fn(&str) -> Option<String>,
     ) -> Result<PgPoolConfig, String> {
-        let dsn = lookup("PROOFMESH_DATABASE_URL")
-            .or_else(|| lookup("DATABASE_URL"))
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| {
-                "PROOFMESH_DATABASE_URL (or DATABASE_URL) is required for --migrate".to_string()
-            })?;
-
-        let mut pool = PgPoolConfig::new(&dsn);
-        let rust_schema = lookup("PROOFMESH_RUST_PG_SCHEMA")
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty());
-        let legacy_schema = lookup("PROOFMESH_DB_SCHEMA")
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty());
-        if let (Some(rust), Some(legacy)) = (&rust_schema, &legacy_schema) {
-            if rust != legacy {
-                return Err(format!(
-                    "conflicting PostgreSQL schemas: PROOFMESH_RUST_PG_SCHEMA={rust:?} and PROOFMESH_DB_SCHEMA={legacy:?}"
-                ));
-            }
-        }
-        if let Some(schema) = rust_schema.or(legacy_schema) {
-            pool = pool.with_schema(schema);
-        }
-        if let Some(raw) = lookup("PROOFMESH_RUST_PG_MAX_CONNECTIONS")
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-        {
-            let value = raw.parse::<u32>().map_err(|error| {
-                format!("invalid PROOFMESH_RUST_PG_MAX_CONNECTIONS {raw:?}: {error}")
-            })?;
-            pool.max_connections = value;
-        } else {
-            pool.max_connections = DEFAULT_PG_MAX_CONNECTIONS;
-        }
-        if let Some(raw) = lookup("PROOFMESH_RUST_PG_STATEMENT_TIMEOUT_MS")
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-        {
-            let millis = raw.parse::<u64>().map_err(|error| {
-                format!("invalid PROOFMESH_RUST_PG_STATEMENT_TIMEOUT_MS {raw:?}: {error}")
-            })?;
-            pool.statement_timeout = (millis > 0).then(|| Duration::from_millis(millis));
-        }
-        pool.validate().map_err(|error| error.to_string())?;
-        Ok(pool)
+        PgEnvConfig::from_lookup(lookup)?.into_pool_config("--migrate")
     }
 }
 
@@ -156,12 +110,16 @@ impl MigrationFailure {
 }
 
 async fn connect_migration_pool(config: &PgPoolConfig) -> Result<PgPoolHandle, MigrationFailure> {
-    match PgPoolHandle::connect(config).await {
+    let connect = if config.schema.is_some() {
+        PgPoolHandle::connect_isolated(config).await
+    } else {
+        PgPoolHandle::connect(config).await
+    };
+    match connect {
         Ok(pool) => Ok(pool),
-        Err(pm_data::DataError::Query(message)) => Err(MigrationFailure::new(
-            1,
-            format!("migration configuration error: {message}"),
-        )),
+        Err(pm_data::DataError::Query(message) | pm_data::DataError::InvalidInput(message)) => Err(
+            MigrationFailure::new(1, format!("migration configuration error: {message}")),
+        ),
         Err(error) => Err(MigrationFailure::new(
             3,
             format!("database connection failed: {error}"),
@@ -293,6 +251,7 @@ pub(crate) async fn run_migration_from_env(check_only: bool) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| (*value).to_string()).collect()

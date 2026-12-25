@@ -13,6 +13,6 @@
 
 1. 在同一发布提交统一 Engine 版本 `X.Y.Z`（对齐 `deploy/production/plan.py` 校验点）：更新 `pyproject.toml` 的 `version`、`rust/Cargo.toml` 的 workspace 版本及 `rust/crates/pm-domain/src/lib.rs` 的 `HOST_VERSION`，并同步 `rust/Cargo.lock` 中的工作区包版本。逐处核对 README/docs 中手写的本次安装、升级示例。
 2. 从待发版的 `main` 提交构建 Rust Host 和独立 Worker。核对 `worker-bundle.json` 的 `engine_version` 与 `engine_commit`，并记录该制品独立的 `worker_version`。Web 与成员客户端分别在 `proofmesh-web` 和 `ProofMesh-client` 发版，记录本次搭配的版本或提交。
-3. 停服切换时按 [生产发布指南](deploy/production/README.md) 备份数据库并校验待执行迁移：先运行 `pm-host --migrate`（或 `--check-migrations` 检查），配置 `deploy/pm-host.env.example` 中的正式域名、GitHub OAuth 凭据与可选 `PM_VERIFY_*` 桥接参数后启动纯 Rust `pm-host` 并切流。
-4. 通过正式域名完成一次 GitHub 登录与只读 MCP 握手，核对 `/api/runtime` 的 `version`（`X.Y.Z`）、`commit` 与 `capabilities`，并与独立 `ProofMesh-Verifier`（`pm-verifier-server` + `pm-worker --service`）完成联调验收。
+3. 停服切换时按 [生产发布指南](deploy/production/README.md) 备份数据库并校验待执行迁移：先运行 `pm-host --migrate`（或 `--check-migrations` 检查），配置 [Host 环境样例](deploy/pm-host.env.example) 中的正式域名、`PROOFMESH_RUST_GITHUB_LOGIN=1`、`PROOFMESH_ORIGIN`、`PROOFMESH_CAPABILITIES`、GitHub OAuth 凭据与可选 `PM_VERIFY_*` 桥接参数后启动纯 Rust `pm-host` 并切流（旧版外部兼容 fallback 代理已随 #387 退役）。
+4. 通过正式域名完成一次 GitHub 登录与只读 MCP 握手，核对 `/api/runtime` 的 `version`（`X.Y.Z`）、`commit` 与 `capabilities`，并在专用验收任务上验证原生 MCP `decompose_node`（及旧别名 `submit_skeleton` / `submit_refinement`）与独立 `ProofMesh-Verifier`（`pm-verifier-server` + `pm-worker --service`）联调链路。
 5. 将 `vX.Y.Z` 打在上述构建和部署所用的 `main` 提交上，创建同名 GitHub Release 并置为 Latest。

@@ -63,7 +63,7 @@ pub fn build_router(state: AppState) -> Router {
         );
     app = app.route(
         "/auth/github/account",
-        axum::routing::get(routes::github::session).post(routes::github::account),
+        axum::routing::get(routes::github::account_get).post(routes::github::account),
     );
     if state.web.is_some() {
         app = app
@@ -204,6 +204,10 @@ pub fn build_router(state: AppState) -> Router {
             .route(
                 "/api/tasks/{task_id}/nodes/{node_id}/release",
                 post_route_with_pair!(routes::planner::force_release_node),
+            )
+            .route(
+                "/api/tasks/{task_id}/nodes/{node_id}/review-count-counterexample",
+                post_route_with_pair!(routes::planner::review_count_counterexample),
             )
             .route(
                 "/api/tasks/{task_id}/proposals",

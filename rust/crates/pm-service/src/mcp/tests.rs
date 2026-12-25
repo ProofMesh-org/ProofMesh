@@ -69,3 +69,55 @@ fn structured_note_does_not_count_as_proof_code() {
     annotate_empty_checkpoint(&mut helpers_only);
     assert!(helpers_only.get("checkpoint_note").is_none());
 }
+
+#[test]
+fn can_create_tasks_enforces_instance_admin_and_planner_kill_switch() {
+    let mut instance_admin = McpSession::from_auth(AuthContext {
+        member_id: Some("root".into()),
+        primary_role: Some("admin".into()),
+        roles: BTreeSet::from(["admin".into()]),
+        instance_enabled: Some(true),
+        agent_id: Some("root:1".into()),
+        ..Default::default()
+    });
+    instance_admin.planner_can_create_tasks = true;
+    assert!(!instance_admin.can_create_tasks());
+
+    let mut named_planner = McpSession::from_auth(AuthContext {
+        member_id: Some("alice".into()),
+        primary_role: Some("planner".into()),
+        roles: BTreeSet::from(["planner".into()]),
+        ..Default::default()
+    });
+    named_planner.planner_can_create_tasks = false;
+    assert!(!named_planner.can_create_tasks());
+    named_planner.planner_can_create_tasks = true;
+    assert!(named_planner.can_create_tasks());
+
+    let mut named_admin = McpSession::from_auth(AuthContext {
+        member_id: Some("root".into()),
+        primary_role: Some("admin".into()),
+        roles: BTreeSet::from(["admin".into()]),
+        ..Default::default()
+    });
+    named_admin.planner_can_create_tasks = false;
+    assert!(named_admin.can_create_tasks());
+
+    let mut host_token = McpSession::from_auth(AuthContext {
+        member_id: None,
+        primary_role: Some("planner".into()),
+        roles: BTreeSet::from(["planner".into()]),
+        ..Default::default()
+    });
+    host_token.planner_can_create_tasks = false;
+    assert!(host_token.can_create_tasks());
+
+    let mut prover = McpSession::from_auth(AuthContext {
+        member_id: Some("bob".into()),
+        primary_role: Some("prover".into()),
+        roles: BTreeSet::from(["prover".into()]),
+        ..Default::default()
+    });
+    prover.planner_can_create_tasks = true;
+    assert!(!prover.can_create_tasks());
+}

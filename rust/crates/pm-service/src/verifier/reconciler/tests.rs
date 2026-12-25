@@ -1297,7 +1297,7 @@ async fn auto_close_keeps_shared_and_parent_hypotheses_out_of_drafts() {
         assert!(!sent[0].source.contains(name));
         assert!(sent[1].source.contains(name));
     }
-    assert_eq!(sent[1].request.bench_id, "lean4-glue");
+    assert_eq!(sent[1].request.bench_id, "lean4-proof");
     repo.0.lock().unwrap().shared_children.clear();
     *api.trusted_status.lock().unwrap() = Ok(formal_result(true));
     assert!(matches!(

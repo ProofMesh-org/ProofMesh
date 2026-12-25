@@ -16,10 +16,7 @@ pub(super) async fn insert_pat(
     params: &InsertPatParams,
     max_active: i64,
 ) -> Result<MemberPatRecord, DataError> {
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('pm_member_pat'), hashtext(lower($1)))")
-        .bind(&params.member_id)
-        .execute(&mut *conn)
-        .await?;
+    lock_member_pat(conn, &params.member_id).await?;
     let active_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM member_tokens \
          WHERE LOWER(member_id) = LOWER($1) \
@@ -123,6 +120,23 @@ async fn revoke_token_cascade(
 ) -> Result<MemberPatRecord, DataError> {
     let started = Instant::now();
     let mut tx = repo.pool.begin_read_write().await?;
+    // Unlocked lookup followed by `lock_member_pat` BEFORE `UPDATE member_tokens`
+    // eliminates READ COMMITTED write-skew when revoking the last two active
+    // prover PATs concurrently (`BLIND-J5-07`).
+    let token_member: Option<String> =
+        sqlx::query_scalar("SELECT member_id FROM member_tokens WHERE token_id = $1")
+            .bind(token_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some(token_member) = token_member else {
+        return Err(DataError::NotFound(token_id.to_string()));
+    };
+    if let Some(member) = owner_member_id {
+        if !token_member.eq_ignore_ascii_case(member) {
+            return Err(DataError::NotFound(token_id.to_string()));
+        }
+    }
+    lock_member_pat(&mut tx, &token_member).await?;
     let row = match owner_member_id {
         Some(member) => {
             sqlx::query(
@@ -155,57 +169,10 @@ async fn revoke_token_cascade(
     };
     let token_hash: String = row.try_get("token_hash")?;
     let record = decode_pat_row(&row, now)?;
-    // Invalidate delegated credentials and release only their current exploration epoch.
-    sqlx::query(
-        "UPDATE exploration_grants SET handoff_until = LEAST(handoff_until, $1)
-             WHERE parent_credential = (SELECT token_hash FROM member_tokens WHERE token_id = $2)",
-    )
-    .bind(now)
-    .bind(token_id)
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query(
-        "WITH released AS (
-            UPDATE explorations w
-            SET status = CASE WHEN EXISTS (
-                SELECT 1 FROM exploration_events e
-                WHERE e.work_id = w.work_id AND e.kind = 'candidate'
-                  AND e.event_id = (SELECT MAX(v.event_id) FROM exploration_events v
-                                    WHERE v.work_id = w.work_id AND v.kind = 'candidate')
-                  AND NOT EXISTS (
-                      SELECT 1 FROM exploration_events r
-                      WHERE r.work_id = w.work_id AND r.source_event = e.event_id
-                        AND r.kind IN ('candidate_returned','candidate_rejected','adopted'))
-                  AND NOT EXISTS (
-                      SELECT 1 FROM pm_json_each(e.candidate,'$.ancestor_versions') frozen
-                      LEFT JOIN nodes actual ON actual.node_id = frozen.key
-                      WHERE actual.version::text IS DISTINCT FROM frozen.value
-                         OR actual.status IN ('VERIFIED','PRUNED'))
-                  AND NOT EXISTS (
-                      SELECT 1 FROM nodes child
-                      WHERE child.parent_node_id = pm_json_text(e.candidate,'$.target_node_id')
-                        AND child.status != 'PRUNED'
-                        AND child.node_id NOT IN (
-                            SELECT value FROM pm_json_each(e.candidate,'$.keep_children')
-                            WHERE value IS NOT NULL))
-            ) THEN 'CANDIDATE' ELSE 'OPEN' END
-            FROM exploration_grants g JOIN member_tokens m ON m.token_hash = g.parent_credential
-            WHERE m.token_id = $2 AND w.work_id = g.work_id AND w.epoch = g.epoch
-              AND w.status = 'LEASED'
-            RETURNING w.work_id, w.epoch
-        )
-        INSERT INTO exploration_events(work_id, operator, agent, epoch, kind, content, created_at)
-        SELECT work_id, 'host', 'host', epoch, 'revoked', 'Parent membership credential revoked', $1
-        FROM released",
-    )
-    .bind(now)
-    .bind(token_id)
-    .execute(&mut *tx)
-    .await?;
     let cleared_agents: Vec<String> = sqlx::query_scalar(
         "WITH locked AS MATERIALIZED (
              SELECT member_id, slot, agent_id FROM prover_instances
-             WHERE member_id = $1 AND issuer_hash = $2
+             WHERE LOWER(member_id) = LOWER($1) AND issuer_hash = $2
              ORDER BY slot ASC FOR UPDATE
          )
          UPDATE prover_instances p SET session_hash = NULL, issuer_hash = NULL
@@ -282,7 +249,6 @@ async fn revoke_token_cascade(
     } else {
         Vec::new()
     };
-    crate::summary_changes::touch_node_summary_changes(&mut tx, &released_node_ids).await?;
     let sessions_revoked: u64 = if release_member_wide {
         sqlx::query(
             "WITH locked AS MATERIALIZED (
@@ -382,6 +348,29 @@ pub(super) async fn set_member_token_trusted(
     now: f64,
 ) -> Result<AdminMemberTokenRecord, DataError> {
     let mut tx = repo.pool.begin_read_write().await?;
+    // Unlocked discovery so locks follow canonical order (`BLIND-J5-07`):
+    // (1) github_members -> (2) pm_member_pat -> (3) member_tokens.
+    let resolved_member: Option<String> =
+        sqlx::query_scalar("SELECT member_id FROM member_tokens WHERE token_id = $1")
+            .bind(token_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some(resolved_member) = resolved_member else {
+        return Err(DataError::NotFound(token_id.to_string()));
+    };
+    let locked_member_row = if trusted {
+        sqlx::query(
+            "SELECT github_id, roles FROM github_members \
+             WHERE LOWER(member_id) = LOWER($1) \
+             ORDER BY github_id ASC FOR UPDATE",
+        )
+        .bind(&resolved_member)
+        .fetch_optional(&mut *tx)
+        .await?
+    } else {
+        None
+    };
+    lock_member_pat(&mut tx, &resolved_member).await?;
     let existing = sqlx::query(
         "SELECT token_id, token_hint, label, member_id, role, roles, \
                 'draft-' || left(token_hash, 12) AS participant_worker_id, \
@@ -437,41 +426,32 @@ pub(super) async fn set_member_token_trusted(
     .bind(token_id)
     .fetch_one(&mut *tx)
     .await?;
-    if trusted {
+    if let Some(member_row) = locked_member_row {
         // Keep github_members.roles aligned so #1050 token/member role intersection
         // grants trusted_verifier instead of rejecting the promoted PAT with 401.
-        if let Some(member_row) = sqlx::query(
-            "SELECT roles FROM github_members WHERE LOWER(member_id) = LOWER($1) FOR UPDATE",
-        )
-        .bind(&current.member_id)
-        .fetch_optional(&mut *tx)
-        .await?
+        let github_id: i64 = member_row.try_get("github_id")?;
+        let raw_member_roles: String = member_row.try_get("roles")?;
+        let member_roles: Vec<String> = serde_json::from_str(&raw_member_roles)
+            .map_err(|e| DataError::Decode(format!("github_members.roles: {e}")))?;
+        let member_role_set: std::collections::BTreeSet<String> =
+            member_roles.iter().cloned().collect();
+        if !member_roles.is_empty()
+            && !pm_domain::member_allows_role(&member_role_set, "trusted_verifier")
         {
-            let raw_member_roles: String = member_row.try_get("roles")?;
-            let member_roles: Vec<String> = serde_json::from_str(&raw_member_roles)
-                .map_err(|e| DataError::Decode(format!("github_members.roles: {e}")))?;
-            let member_role_set: std::collections::BTreeSet<String> =
-                member_roles.iter().cloned().collect();
-            if !member_roles.is_empty()
-                && !pm_domain::member_allows_role(&member_role_set, "trusted_verifier")
-            {
-                let mut next_member_roles = member_roles;
-                // Trusted membership includes draft access. Keeping both roles
-                // would violate validate_member_roles and roll back the PAT update.
-                next_member_roles.retain(|role| !is_verifier_role(role));
-                next_member_roles.push("trusted_verifier".to_string());
-                let (_, normalized) = validate_member_roles(&next_member_roles, None)
-                    .map_err(|e| DataError::Conflict(e.to_string()))?;
-                let member_roles_json = serde_json::to_string(&normalized)
-                    .map_err(|e| DataError::Query(format!("serialize member roles: {e}")))?;
-                sqlx::query(
-                    "UPDATE github_members SET roles = $1 WHERE LOWER(member_id) = LOWER($2)",
-                )
+            let mut next_member_roles = member_roles;
+            // Trusted membership includes draft access. Keeping both roles
+            // would violate validate_member_roles and roll back the PAT update.
+            next_member_roles.retain(|role| !is_verifier_role(role));
+            next_member_roles.push("trusted_verifier".to_string());
+            let (_, normalized) = validate_member_roles(&next_member_roles, None)
+                .map_err(|e| DataError::Conflict(e.to_string()))?;
+            let member_roles_json = serde_json::to_string(&normalized)
+                .map_err(|e| DataError::Query(format!("serialize member roles: {e}")))?;
+            sqlx::query("UPDATE github_members SET roles = $1 WHERE github_id = $2")
                 .bind(&member_roles_json)
-                .bind(&current.member_id)
+                .bind(github_id)
                 .execute(&mut *tx)
                 .await?;
-            }
         }
     }
     let record = decode_token_row(&row, now)?;
@@ -479,27 +459,80 @@ pub(super) async fn set_member_token_trusted(
     Ok(record)
 }
 
-pub(super) async fn demote_tokens_by_participant_worker_id(
+/// 3-phase batched quarantine demotion following the canonical lock order
+/// `(1) github_members (ORDER BY LOWER(member_id), github_id) -> (2) pm_member_pat ->
+///  (3) member_tokens (ORDER BY token_id ASC)` (`T07 C-046`, `X02 SEAM-02`, `DEC-03` Option A).
+///
+/// Demotes ALL active `trusted_verifier` PATs AND `github_members.roles` for
+/// every affected member (no multi-PAT `still_has_trusted` bypass).
+pub(super) async fn demote_tokens_for_quarantined_worker(
     repo: &PgRepositories,
     worker_id: &str,
+    member_id_hint: Option<&str>,
     now: f64,
 ) -> Result<usize, DataError> {
     let mut tx = repo.pool.begin_read_write().await?;
-    let rows = sqlx::query(
-        "SELECT token_id, token_hint, label, member_id, role, roles, \
-                'draft-' || left(token_hash, 12) AS participant_worker_id, \
-                created_at, expires_at, revoked_at, last_used_at \
-         FROM member_tokens \
-         WHERE 'draft-' || left(token_hash, 12) = $1 \
-         FOR UPDATE",
+
+    // Unlocked discovery: union owners of all PATs matching `worker_id`
+    // (including already-revoked/expired PATs so revoking PAT-1 cannot shield
+    // PAT-2) with the optional `member_id_hint` supplied by `pm-verifier-server`.
+    let matched_lower: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT LOWER(member_id) FROM member_tokens \
+         WHERE 'draft-' || left(token_hash, 12) = $1",
     )
     .bind(worker_id)
     .fetch_all(&mut *tx)
     .await?;
 
+    let mut affected_lower = std::collections::BTreeSet::new();
+    for m in matched_lower {
+        if !m.is_empty() {
+            affected_lower.insert(m);
+        }
+    }
+    if let Some(hint) = member_id_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        affected_lower.insert(hint.to_ascii_lowercase());
+    }
+    if affected_lower.is_empty() {
+        tx.commit().await?;
+        return Ok(0);
+    }
+    let affected_vec: Vec<String> = affected_lower.iter().cloned().collect();
+
+    // Phase 1: lock ALL affected `github_members` rows in canonical order.
+    let member_rows = sqlx::query(
+        "SELECT github_id, member_id, roles \
+         FROM github_members \
+         WHERE LOWER(member_id) = ANY($1) \
+         ORDER BY LOWER(member_id) ASC, github_id ASC \
+         FOR UPDATE",
+    )
+    .bind(&affected_vec)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    // Phase 2: acquire schema-scoped `pm_member_pat` locks in sorted order.
+    for member_lower in &affected_lower {
+        lock_member_pat(&mut tx, member_lower).await?;
+    }
+
+    // Phase 3: lock ALL `member_tokens` rows of affected members in `token_id ASC`
+    // order and demote EVERY active `trusted_verifier` PAT to `draft_verifier`.
+    let token_rows = sqlx::query(
+        "SELECT token_id, token_hint, label, member_id, role, roles, \
+                'draft-' || left(token_hash, 12) AS participant_worker_id, \
+                created_at, expires_at, revoked_at, last_used_at \
+         FROM member_tokens \
+         WHERE LOWER(member_id) = ANY($1) \
+         ORDER BY token_id ASC \
+         FOR UPDATE",
+    )
+    .bind(&affected_vec)
+    .fetch_all(&mut *tx)
+    .await?;
+
     let mut demoted = 0usize;
-    let mut affected_members = std::collections::BTreeSet::new();
-    for row in &rows {
+    for row in &token_rows {
         let current = decode_token_row(row, now)?;
         if !current.active || !current.roles.iter().any(|r| r == "trusted_verifier") {
             continue;
@@ -529,61 +562,38 @@ pub(super) async fn demote_tokens_by_participant_worker_id(
             .execute(&mut *tx)
             .await?;
         demoted += 1;
-        affected_members.insert(current.member_id);
     }
 
-    // If a quarantined member has no other active `trusted_verifier` PAT,
-    // also demote `github_members.roles` so they cannot immediately self-mint
-    // a fresh `trusted_verifier` PAT to evade quarantine.
-    for member_id in affected_members {
-        let remaining_rows = sqlx::query(
-            "SELECT roles, expires_at, revoked_at \
-             FROM member_tokens \
-             WHERE LOWER(member_id) = LOWER($1)",
-        )
-        .bind(&member_id)
-        .fetch_all(&mut *tx)
-        .await?;
-        let still_has_trusted = remaining_rows.iter().any(|r| {
-            let revoked_at: Option<f64> = r.try_get("revoked_at").unwrap_or(None);
-            let expires_at: Option<f64> = r.try_get("expires_at").unwrap_or(None);
-            let active = revoked_at.is_none() && expires_at.is_none_or(|exp| exp > now);
-            let raw: String = r.try_get("roles").unwrap_or_default();
-            active
-                && serde_json::from_str::<Vec<String>>(&raw)
-                    .is_ok_and(|roles| roles.iter().any(|role| role == "trusted_verifier"))
-        });
-        if still_has_trusted {
-            continue;
+    // Unconditionally demote `github_members.roles` (`trusted_verifier` ->
+    // `draft_verifier`) for every locked member row so a quarantined member
+    // cannot self-mint a fresh `trusted_verifier` PAT.
+    for member_row in &member_rows {
+        let github_id: i64 = member_row.try_get("github_id")?;
+        let member_id: String = member_row.try_get("member_id")?;
+        let raw_member_roles: String = member_row.try_get("roles")?;
+        let member_roles: Vec<String> = serde_json::from_str(&raw_member_roles)
+            .map_err(|e| DataError::Decode(format!("github_members.roles: {e}")))?;
+        if member_roles.iter().any(|role| role == "admin") {
+            tracing::error!(
+                target: "proofmesh.verifier",
+                github_id,
+                member_id = %member_id,
+                "quarantined member holds implicit trusted_verifier via admin role; manual review required; relies on verifier QuarantineStore member_id block"
+            );
         }
-        if let Some(member_row) = sqlx::query(
-            "SELECT roles FROM github_members WHERE LOWER(member_id) = LOWER($1) FOR UPDATE",
-        )
-        .bind(&member_id)
-        .fetch_optional(&mut *tx)
-        .await?
-        {
-            let raw_member_roles: String = member_row.try_get("roles")?;
-            let member_roles: Vec<String> = serde_json::from_str(&raw_member_roles)
-                .map_err(|e| DataError::Decode(format!("github_members.roles: {e}")))?;
-            if !member_roles.is_empty()
-                && member_roles.iter().any(|role| role == "trusted_verifier")
-            {
-                let mut next_roles = member_roles;
-                next_roles.retain(|role| !is_verifier_role(role));
-                next_roles.push("draft_verifier".to_string());
-                let (_, normalized) = validate_member_roles(&next_roles, None)
-                    .map_err(|e| DataError::Conflict(e.to_string()))?;
-                let member_roles_json = serde_json::to_string(&normalized)
-                    .map_err(|e| DataError::Query(format!("serialize member roles: {e}")))?;
-                sqlx::query(
-                    "UPDATE github_members SET roles = $1 WHERE LOWER(member_id) = LOWER($2)",
-                )
+        if !member_roles.is_empty() && member_roles.iter().any(|role| role == "trusted_verifier") {
+            let mut next_roles = member_roles;
+            next_roles.retain(|role| !is_verifier_role(role));
+            next_roles.push("draft_verifier".to_string());
+            let (_, normalized) = validate_member_roles(&next_roles, None)
+                .map_err(|e| DataError::Conflict(e.to_string()))?;
+            let member_roles_json = serde_json::to_string(&normalized)
+                .map_err(|e| DataError::Query(format!("serialize member roles: {e}")))?;
+            sqlx::query("UPDATE github_members SET roles = $1 WHERE github_id = $2")
                 .bind(&member_roles_json)
-                .bind(&member_id)
+                .bind(github_id)
                 .execute(&mut *tx)
                 .await?;
-            }
         }
     }
 

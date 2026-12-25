@@ -53,8 +53,9 @@ pub(super) async fn commit_decomposition(
 /// Executes the parent -> child decomposition commit inside the caller's open
 /// PostgreSQL transaction (or savepoint) without committing the outer
 /// transaction.
-/// Global lock order: callers locking `external_verification_jobs` must do so
-/// before acquiring member quota -> `nodes` (asc) -> `tasks` here.
+/// Global lock order: `github_members -> member_quota -> nodes (asc) -> tasks -> external_verification_jobs`.
+/// Callers settling `external_verification_jobs` must update it AFTER acquiring
+/// member quota -> `nodes` (asc) -> `tasks` here (via savepoint-fenced settlement).
 pub(crate) async fn execute_commit_decomposition_in_tx(
     repo: &PgRepositories,
     req: &CommitDecompositionRequest,
@@ -480,11 +481,6 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
         None
     };
 
-    let mut touched_nodes: Vec<String> = Vec::with_capacity(child_outcomes.len() + 1);
-    touched_nodes.push(req.parent_node_id.clone());
-    touched_nodes.extend(child_outcomes.iter().map(|c| c.node_id.clone()));
-    crate::summary_changes::touch_node_summary_changes(tx, &touched_nodes).await?;
-
     let outcome = CommitDecompositionOutcome {
         node_id: req.parent_node_id.clone(),
         task_id: parent.task_id.clone(),
@@ -564,7 +560,7 @@ SELECT EXISTS(
     WHERE node_id = $1
       AND version = $2
       AND count_counterexample IS NOT NULL
-      AND count_counterexample::jsonb ->> 'disposition' = 'PENDING'
+      AND pm_json_text(count_counterexample, '$.disposition') = 'PENDING'
 )";
 
 const INSERT_CHILD_NODE: &str = "

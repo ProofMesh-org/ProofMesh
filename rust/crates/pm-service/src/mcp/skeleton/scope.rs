@@ -1,12 +1,11 @@
 use super::lexer::{scan_lean_source, LeanScanError};
-use super::{is_ident_continue, line_indent_at, MAX_PROOF_BYTES};
+use super::{is_ident_continue, line_indent_at, DECL_KEYWORDS, MAX_PROOF_BYTES, MAX_SCOPE_FRAMES};
 use pm_domain::DomainError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ScopeFrame {
     Namespace(String),
     Section(Option<String>),
-    Mutual,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -134,35 +133,71 @@ fn is_scope_keyword(word: &str) -> bool {
     )
 }
 
-/// `local` anywhere in the current command prefix scopes the instance
-/// (`local instance`, `local noncomputable instance`, ...), mirroring
-/// `proofmesh/guard.py::_instance_is_local_scoped`.
-fn instance_is_local_scoped(visible: &str, token_start: usize) -> bool {
-    let cut = visible[..token_start]
-        .rfind([';', '\n'])
-        .map(|idx| idx + 1)
-        .unwrap_or(0);
-    let prefix = &visible[cut..token_start];
-    let mut start = 0;
-    while let Some(rel) = prefix[start..].find("local") {
-        let lo = start + rel;
-        let hi = lo + "local".len();
-        let before_ok = lo == 0
-            || !prefix[..lo]
-                .chars()
-                .next_back()
-                .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '\'');
-        let after_ok = hi == prefix.len()
-            || !prefix[hi..]
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '\'');
-        if before_ok && after_ok {
+/// Reject `proofMeshExecutorExpectedType*` whether bare, dotted, or guillemet-quoted.
+fn has_reserved_executor_segment(word: &str) -> bool {
+    if word.starts_with("proofMeshExecutorExpectedType") {
+        return true;
+    }
+    if let Ok(segments) = parse_scope_segments(word) {
+        if segments.iter().any(|seg| {
+            seg.split('.')
+                .any(|part| part.starts_with("proofMeshExecutorExpectedType"))
+        }) {
             return true;
         }
-        start = hi;
     }
-    false
+    word.split('.').any(|seg| {
+        seg.trim_matches(['«', '»'])
+            .starts_with("proofMeshExecutorExpectedType")
+    })
+}
+
+/// Check that `tokens[idx]` (`"instance"`) is a standalone `local instance` /
+/// `local noncomputable instance` / `noncomputable local instance` header on its
+/// line with no trailing declaration keywords on the same line, aligned with
+/// `pm-executor/src/scope.rs`.
+fn is_allowed_local_instance(visible: &str, tokens: &[Token<'_>], idx: usize) -> bool {
+    let mut line_start = idx;
+    while line_start > 0
+        && !visible[tokens[line_start - 1].end..tokens[line_start].start].contains('\n')
+    {
+        line_start -= 1;
+    }
+    let mut line_end = idx + 1;
+    while line_end < tokens.len()
+        && !visible[tokens[line_end - 1].end..tokens[line_end].start].contains('\n')
+    {
+        line_end += 1;
+    }
+    let line_tokens = &tokens[line_start..line_end];
+    let idx_in_line = idx - line_start;
+    let allowed_head = if line_tokens.first().map(|t| t.text) == Some("local")
+        && line_tokens.get(1).map(|t| t.text) == Some("instance")
+    {
+        Some(1)
+    } else if matches!(
+        (
+            line_tokens.first().map(|t| t.text),
+            line_tokens.get(1).map(|t| t.text),
+            line_tokens.get(2).map(|t| t.text),
+        ),
+        (Some("local"), Some("noncomputable"), Some("instance"))
+            | (Some("noncomputable"), Some("local"), Some("instance"))
+    ) {
+        Some(2)
+    } else {
+        None
+    };
+    allowed_head == Some(idx_in_line)
+        && !line_tokens[idx_in_line + 1..]
+            .iter()
+            .any(|t| DECL_KEYWORDS.contains(&t.text))
+}
+
+fn has_same_line_trailing_token(visible: &str, tokens: &[Token<'_>], last_idx: usize) -> bool {
+    tokens
+        .get(last_idx + 1)
+        .is_some_and(|after| !visible[tokens[last_idx].end..after.start].contains('\n'))
 }
 
 fn scan_guillemet(visible: &str, start: usize) -> Option<usize> {
@@ -325,10 +360,12 @@ fn classify_optional_scope_arg(token: Token<'_>) -> OptionalScopeArg {
     }
 }
 
-/// Validate a member-supplied Lean fragment (`proof_body`, `helpers`, `glue_proof`)
-/// for size, comment balance, reserved ProofMesh identifiers, block scoping, and
-/// forbidden global `export` / non-`local` `instance` declarations, matching
-/// `proofmesh/guard.py::check_scoped_fragment` and `proofmesh/service.py::scoped_fragment`.
+/// Validate a member-supplied Lean fragment (`proof_body`, `helpers`, `glue_proof`,
+/// `shared_prelude`, `child.statement`) for size, comment/literal balance,
+/// comment-only emptiness, reserved ProofMesh/executor identifiers, dotted/guillemet
+/// frame-stack block scoping aligned with `pm-executor/src/scope.rs`, and forbidden
+/// modifiers (`private`, `protected`, `mutual`, `export`, standalone `scoped`,
+/// non-standalone global `instance`).
 pub fn check_scoped_fragment(code: &str, name: &str, allow_empty: bool) -> Result<(), DomainError> {
     if code.len() > MAX_PROOF_BYTES {
         return Err(DomainError::BadRequest(format!(
@@ -346,6 +383,11 @@ pub fn check_scoped_fragment(code: &str, name: &str, allow_empty: bool) -> Resul
 
     let visible = scan_lean_source(code, true, true)
         .map_err(|err| LeanScanError::into_fragment_error(err, name))?;
+    if !allow_empty && visible.trim().is_empty() {
+        return Err(DomainError::BadRequest(format!(
+            "{name}: fragment must not be comment-only"
+        )));
+    }
     if [
         "ProofMeshHelpers",
         "ProofMesh.Node_",
@@ -362,7 +404,6 @@ pub fn check_scoped_fragment(code: &str, name: &str, allow_empty: bool) -> Resul
     let tokens = tokenize_visible(&visible);
     let mut stack: Vec<ScopeFrame> = Vec::new();
     let mut previous: Option<Token<'_>> = None;
-    let mut modifier_cmd_start: Option<usize> = None;
     let mut i = 0;
 
     while i < tokens.len() {
@@ -370,43 +411,57 @@ pub fn check_scoped_fragment(code: &str, name: &str, allow_empty: bool) -> Resul
         let word = token.text;
         let same_line_after_prev =
             previous.is_some_and(|prev| !visible[prev.end..token.start].contains('\n'));
-        let cmd_start = if previous
-            .is_some_and(|prev| matches!(prev.text, "noncomputable" | "public"))
-        {
-            if let Some(mod_start) = modifier_cmd_start {
-                if same_line_after_prev
-                    || line_indent_at(&visible, token.start) > line_indent_at(&visible, mod_start)
-                {
-                    mod_start
-                } else {
-                    token.start
-                }
-            } else {
-                token.start
-            }
-        } else {
-            token.start
-        };
 
-        if matches!(word, "namespace" | "section" | "mutual") {
-            let allowed_prev = matches!(
-                previous.map(|prev| prev.text),
-                None | Some(";") | Some("noncomputable") | Some("public")
-            );
-            if !allowed_prev && same_line_after_prev {
+        if has_reserved_executor_segment(word) {
+            return Err(DomainError::BadRequest(format!(
+                "{name}: reserved executor identifier `{word}` in fragment"
+            )));
+        }
+
+        if matches!(word, "private" | "protected" | "mutual" | "export") {
+            return Err(DomainError::BadRequest(format!(
+                "{name}: `{word}` is forbidden under external Lean verification"
+            )));
+        }
+        if word == "scoped"
+            && !(same_line_after_prev && previous.is_some_and(|prev| prev.text == "open"))
+        {
+            return Err(DomainError::BadRequest(format!(
+                "{name}: only `open scoped` is allowed, not standalone `scoped`"
+            )));
+        }
+        if word == "instance" && !is_allowed_local_instance(&visible, &tokens, i) {
+            return Err(DomainError::BadRequest(format!(
+                "{name}: only standalone `local instance` is allowed, not global `instance`"
+            )));
+        }
+
+        if matches!(word, "namespace" | "section") {
+            let indented_under_modifier = word == "section"
+                && previous.is_some_and(|prev| {
+                    matches!(prev.text, "noncomputable" | "public")
+                        && line_indent_at(&visible, token.start)
+                            > line_indent_at(&visible, prev.start)
+                });
+            if same_line_after_prev || indented_under_modifier {
                 return Err(DomainError::BadRequest(format!(
-                    "{name}: block opener must start a command in fragment"
+                    "{name}: `{word}` must start a command line in fragment"
                 )));
             }
 
             if word == "namespace" {
                 let Some(&next) = tokens.get(i + 1).filter(|next| {
-                    token_in_scope_arg_position(&visible, cmd_start, token.end, **next)
+                    token_in_scope_arg_position(&visible, token.start, token.end, **next)
                 }) else {
                     return Err(DomainError::BadRequest(format!(
                         "{name}: missing namespace name in fragment"
                     )));
                 };
+                if has_same_line_trailing_token(&visible, &tokens, i + 1) {
+                    return Err(DomainError::BadRequest(format!(
+                        "{name}: trailing tokens after `namespace` header in fragment"
+                    )));
+                }
                 if is_scope_keyword(next.text) {
                     return Err(DomainError::BadRequest(format!(
                         "{name}: invalid namespace name in fragment"
@@ -420,57 +475,91 @@ pub fn check_scoped_fragment(code: &str, name: &str, allow_empty: bool) -> Resul
                         "{name}: reserved ProofMesh identifier in fragment"
                     )));
                 }
+                if stack.len() + segments.len() > MAX_SCOPE_FRAMES {
+                    return Err(DomainError::BadRequest(format!(
+                        "{name}: scope nesting depth exceeds maximum"
+                    )));
+                }
                 for seg in segments {
                     stack.push(ScopeFrame::Namespace(seg));
                 }
                 previous = Some(next);
-                modifier_cmd_start = None;
                 i += 2;
                 continue;
             }
 
-            if word == "section" {
-                let next_arg = tokens.get(i + 1).copied().filter(|next| {
-                    token_in_scope_arg_position(&visible, cmd_start, token.end, *next)
-                });
-                if let Some(next) = next_arg {
-                    match classify_optional_scope_arg(next) {
-                        OptionalScopeArg::Anonymous => {
-                            stack.push(ScopeFrame::Section(None));
-                        }
-                        OptionalScopeArg::Malformed => {
-                            return Err(DomainError::BadRequest(format!(
-                                "{name}: invalid section name in fragment"
-                            )));
-                        }
-                        OptionalScopeArg::Named(segments) => {
-                            if has_reserved_proofmesh_segment(&segments) {
-                                return Err(DomainError::BadRequest(format!(
-                                    "{name}: reserved ProofMesh identifier in fragment"
-                                )));
-                            }
-                            for seg in segments {
-                                stack.push(ScopeFrame::Section(Some(seg)));
-                            }
-                            previous = Some(next);
-                            modifier_cmd_start = None;
-                            i += 2;
-                            continue;
-                        }
-                    }
-                } else {
-                    stack.push(ScopeFrame::Section(None));
-                }
-            } else {
-                stack.push(ScopeFrame::Mutual);
-            }
-        } else if word == "end" {
             let next_arg = tokens.get(i + 1).copied().filter(|next| {
                 token_in_scope_arg_position(&visible, token.start, token.end, *next)
             });
             if let Some(next) = next_arg {
                 match classify_optional_scope_arg(next) {
                     OptionalScopeArg::Anonymous => {
+                        if has_same_line_trailing_token(&visible, &tokens, i) {
+                            return Err(DomainError::BadRequest(format!(
+                                "{name}: trailing tokens after `section` header in fragment"
+                            )));
+                        }
+                        if stack.len() >= MAX_SCOPE_FRAMES {
+                            return Err(DomainError::BadRequest(format!(
+                                "{name}: scope nesting depth exceeds maximum"
+                            )));
+                        }
+                        stack.push(ScopeFrame::Section(None));
+                    }
+                    OptionalScopeArg::Malformed => {
+                        return Err(DomainError::BadRequest(format!(
+                            "{name}: invalid section name in fragment"
+                        )));
+                    }
+                    OptionalScopeArg::Named(segments) => {
+                        if has_same_line_trailing_token(&visible, &tokens, i + 1) {
+                            return Err(DomainError::BadRequest(format!(
+                                "{name}: trailing tokens after `section` header in fragment"
+                            )));
+                        }
+                        if has_reserved_proofmesh_segment(&segments) {
+                            return Err(DomainError::BadRequest(format!(
+                                "{name}: reserved ProofMesh identifier in fragment"
+                            )));
+                        }
+                        if stack.len() + segments.len() > MAX_SCOPE_FRAMES {
+                            return Err(DomainError::BadRequest(format!(
+                                "{name}: scope nesting depth exceeds maximum"
+                            )));
+                        }
+                        for seg in segments {
+                            stack.push(ScopeFrame::Section(Some(seg)));
+                        }
+                        previous = Some(next);
+                        i += 2;
+                        continue;
+                    }
+                }
+            } else {
+                if stack.len() >= MAX_SCOPE_FRAMES {
+                    return Err(DomainError::BadRequest(format!(
+                        "{name}: scope nesting depth exceeds maximum"
+                    )));
+                }
+                stack.push(ScopeFrame::Section(None));
+            }
+        } else if word == "end" {
+            if same_line_after_prev {
+                return Err(DomainError::BadRequest(format!(
+                    "{name}: `end` must start a command line in fragment"
+                )));
+            }
+            let next_arg = tokens.get(i + 1).copied().filter(|next| {
+                token_in_scope_arg_position(&visible, token.start, token.end, *next)
+            });
+            if let Some(next) = next_arg {
+                match classify_optional_scope_arg(next) {
+                    OptionalScopeArg::Anonymous => {
+                        if has_same_line_trailing_token(&visible, &tokens, i) {
+                            return Err(DomainError::BadRequest(format!(
+                                "{name}: trailing tokens after `end` in fragment"
+                            )));
+                        }
                         if stack.pop().is_none() {
                             return Err(DomainError::BadRequest(format!(
                                 "{name}: unbalanced 'end' escapes enclosing scope"
@@ -483,6 +572,11 @@ pub fn check_scoped_fragment(code: &str, name: &str, allow_empty: bool) -> Resul
                         )));
                     }
                     OptionalScopeArg::Named(segments) => {
+                        if has_same_line_trailing_token(&visible, &tokens, i + 1) {
+                            return Err(DomainError::BadRequest(format!(
+                                "{name}: trailing tokens after `end` in fragment"
+                            )));
+                        }
                         if has_reserved_proofmesh_segment(&segments) {
                             return Err(DomainError::BadRequest(format!(
                                 "{name}: reserved ProofMesh identifier in fragment"
@@ -506,7 +600,6 @@ pub fn check_scoped_fragment(code: &str, name: &str, allow_empty: bool) -> Resul
                             }
                         }
                         previous = Some(next);
-                        modifier_cmd_start = None;
                         i += 2;
                         continue;
                     }
@@ -516,26 +609,15 @@ pub fn check_scoped_fragment(code: &str, name: &str, allow_empty: bool) -> Resul
                     "{name}: unbalanced 'end' escapes enclosing scope"
                 )));
             }
-        } else if word == "export"
-            || (word == "instance" && !instance_is_local_scoped(&visible, token.start))
-        {
-            return Err(DomainError::BadRequest(format!(
-                "{name}: global instance or export in fragment"
-            )));
         }
 
-        modifier_cmd_start = if matches!(word, "noncomputable" | "public") {
-            Some(cmd_start)
-        } else {
-            None
-        };
         previous = Some(token);
         i += 1;
     }
 
     if !stack.is_empty() {
         return Err(DomainError::BadRequest(format!(
-            "{name}: unclosed section/namespace/mutual block in fragment"
+            "{name}: unclosed section/namespace block in fragment"
         )));
     }
     Ok(())

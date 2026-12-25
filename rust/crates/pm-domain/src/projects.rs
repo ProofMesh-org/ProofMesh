@@ -119,6 +119,10 @@ pub struct Review {
     pub note: String,
 }
 
+pub const DEFAULT_DISPATCH_GUARD_TTL_SECS: u64 = 1800;
+pub const MIN_DISPATCH_GUARD_TTL_SECS: u64 = 60;
+pub const MAX_DISPATCH_GUARD_TTL_SECS: u64 = 86_400;
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DispatchGuard {
@@ -130,6 +134,27 @@ pub struct DispatchGuard {
     pub bench_id: String,
     pub kind: String,
     pub content_sha256: String,
+    #[serde(default)]
+    pub evidence_level: Option<String>,
+    #[serde(default)]
+    pub ttl_secs: Option<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SettlementEvent {
+    pub event_id: String,
+    pub source: String,
+    pub member_id: String,
+    #[serde(default)]
+    pub subject: String,
+    pub points: f64,
+    #[serde(default)]
+    pub ratio_snapshot: Option<f64>,
+    #[serde(default)]
+    pub reversal_of: Option<String>,
+    pub idempotency_key: String,
+    pub created_at: f64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -200,6 +225,11 @@ pub enum ProjectAction {
     Review(String, Review),
     DispatchGuard(String, DispatchGuard),
     ReleaseDispatchGuard(String, String),
+    ForceReleaseDispatchGuard {
+        work_id: String,
+        guard_id: Option<String>,
+        reason: String,
+    },
     ListKnowledge {
         page: ProjectPage,
         kind: Option<String>,
@@ -208,13 +238,23 @@ pub enum ProjectAction {
     },
     Knowledge(String),
     RecordKnowledge(NewKnowledgeEntry),
+    Roster,
+    RecordSettlement(SettlementEvent),
+}
+
+/// Canonical ProofMesh protocol identifier (`C-038`):
+/// `1..=128` ASCII bytes, leading `[A-Za-z0-9]`, rest `[A-Za-z0-9_.:-]`, no `".."`.
+pub fn is_valid_protocol_identifier(s: &str) -> bool {
+    let b = s.as_bytes();
+    (1..=128).contains(&b.len())
+        && b[0].is_ascii_alphanumeric()
+        && !s.contains("..")
+        && b.iter()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_:.".contains(c))
 }
 
 fn id(s: &str) -> bool {
-    (1..=128).contains(&s.len())
-        && !matches!(s, "." | "..")
-        && s.bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"-_:.".contains(&c))
+    is_valid_protocol_identifier(s)
 }
 
 fn sha256(s: &str) -> bool {
@@ -272,11 +312,14 @@ impl BenchManifest {
                 self.bench_id
             ));
         }
-        if !id(&self.version) {
+        if matches!(self.version.as_str(), "" | "." | "..") {
             return Err(format!("invalid version {:?}", self.version));
         }
         if zero_version(&self.version) {
             return Err(format!("version {:?} must not be zero", self.version));
+        }
+        if !id(&self.version) {
+            return Err(format!("invalid version {:?}", self.version));
         }
         if !label_ok(&self.display_name) {
             return Err(
@@ -350,7 +393,11 @@ fn delivery_kind_error(name: &str, meta: &Value) -> Option<String> {
     if let Some(key) = fields.keys().find(|key| {
         !matches!(
             key.as_str(),
-            "auto_verify_capability" | "capabilities" | "auto_accept_on_verify_pass"
+            "auto_verify_capability"
+                | "capabilities"
+                | "auto_accept_on_verify_pass"
+                | "dispatch_evidence_levels"
+                | "require_spec_task_id_match"
         )
     }) {
         return Some(format!("delivery_kinds.{name}: unknown field {key:?}"));
@@ -372,37 +419,75 @@ fn delivery_kind_error(name: &str, meta: &Value) -> Option<String> {
             ))
         }
     };
-    let raw = fields.get("capabilities")?;
-    let Some(capabilities) = raw.as_array() else {
-        return Some(format!(
-            "delivery_kinds.{name}.capabilities: must be an array of identifiers"
-        ));
-    };
-    if capabilities.len() > 64 {
-        return Some(format!(
-            "delivery_kinds.{name}.capabilities: at most 64 entries"
-        ));
-    }
-    let mut seen = BTreeSet::new();
-    for capability in capabilities {
-        let Some(capability) = capability.as_str() else {
+    if let Some(raw) = fields.get("capabilities") {
+        let Some(capabilities) = raw.as_array() else {
             return Some(format!(
-                "delivery_kinds.{name}.capabilities: entries must be identifiers"
+                "delivery_kinds.{name}.capabilities: must be an array of identifiers"
             ));
         };
-        if !id(capability) {
+        if capabilities.len() > 64 {
             return Some(format!(
-                "delivery_kinds.{name}.capabilities: invalid identifier {capability:?}"
+                "delivery_kinds.{name}.capabilities: at most 64 entries"
             ));
         }
-        if Some(capability) == primary {
+        let mut seen = BTreeSet::new();
+        for capability in capabilities {
+            let Some(capability) = capability.as_str() else {
+                return Some(format!(
+                    "delivery_kinds.{name}.capabilities: entries must be identifiers"
+                ));
+            };
+            if !id(capability) {
+                return Some(format!(
+                    "delivery_kinds.{name}.capabilities: invalid identifier {capability:?}"
+                ));
+            }
+            if Some(capability) == primary {
+                return Some(format!(
+                    "delivery_kinds.{name}.capabilities: repeats auto_verify_capability {capability:?}"
+                ));
+            }
+            if !seen.insert(capability) {
+                return Some(format!(
+                    "delivery_kinds.{name}.capabilities: duplicate {capability:?}"
+                ));
+            }
+        }
+    }
+    if let Some(raw) = fields.get("dispatch_evidence_levels") {
+        let Some(levels) = raw.as_array() else {
             return Some(format!(
-                "delivery_kinds.{name}.capabilities: repeats auto_verify_capability {capability:?}"
+                "delivery_kinds.{name}.dispatch_evidence_levels: must be an array of identifiers"
+            ));
+        };
+        if !(1..=16).contains(&levels.len()) {
+            return Some(format!(
+                "delivery_kinds.{name}.dispatch_evidence_levels: must contain 1..=16 entries"
             ));
         }
-        if !seen.insert(capability) {
+        let mut seen = BTreeSet::new();
+        for level in levels {
+            let Some(level) = level.as_str() else {
+                return Some(format!(
+                    "delivery_kinds.{name}.dispatch_evidence_levels: entries must be identifiers"
+                ));
+            };
+            if !id(level) {
+                return Some(format!(
+                    "delivery_kinds.{name}.dispatch_evidence_levels: invalid identifier {level:?}"
+                ));
+            }
+            if !seen.insert(level) {
+                return Some(format!(
+                    "delivery_kinds.{name}.dispatch_evidence_levels: duplicate {level:?}"
+                ));
+            }
+        }
+    }
+    if let Some(raw) = fields.get("require_spec_task_id_match") {
+        if !raw.is_boolean() {
             return Some(format!(
-                "delivery_kinds.{name}.capabilities: duplicate {capability:?}"
+                "delivery_kinds.{name}.require_spec_task_id_match: must be a boolean"
             ));
         }
     }
@@ -420,6 +505,7 @@ impl ProjectAction {
                 | Self::Delivery(_)
                 | Self::ListKnowledge { .. }
                 | Self::Knowledge(_)
+                | Self::Roster
         )
     }
 
@@ -499,8 +585,19 @@ impl ProjectAction {
                         && id(&g.bench_id)
                         && id(&g.kind)
                         && sha256(&g.content_sha256)
+                        && g.evidence_level.as_deref().is_none_or(id)
+                        && g.ttl_secs.is_none_or(|t| {
+                            (MIN_DISPATCH_GUARD_TTL_SECS as i64
+                                ..=MAX_DISPATCH_GUARD_TTL_SECS as i64)
+                                .contains(&t)
+                        })
                 }
                 Self::ReleaseDispatchGuard(work, guard) => id(work) && uuid(guard),
+                Self::ForceReleaseDispatchGuard {
+                    work_id,
+                    guard_id,
+                    reason,
+                } => id(work_id) && guard_id.as_deref().is_none_or(uuid) && text(reason, 512),
                 Self::RecordKnowledge(entry) => {
                     id(&entry.entry_id)
                         && id(&entry.kind)
@@ -512,9 +609,126 @@ impl ProjectAction {
                         && entry.metadata.is_object()
                         && json_ok(&entry.metadata)
                 }
+                Self::Roster => true,
+                Self::RecordSettlement(ev) => {
+                    let source_ok = matches!(ev.source.as_str(), "problem_pass" | "reversal");
+                    let is_reversal = ev.source == "reversal";
+                    let reversal_ok = if is_reversal {
+                        ev.points <= 0.0 && ev.reversal_of.as_deref().is_some_and(id)
+                    } else {
+                        ev.points >= 0.0 && ev.reversal_of.is_none()
+                    };
+                    let idem_ok = !ev.idempotency_key.is_empty()
+                        && ev.idempotency_key.len() <= 256
+                        && ev.idempotency_key.trim() == ev.idempotency_key
+                        && !ev.idempotency_key.contains('\0');
+                    let subject_ok = ev.subject.len() <= 256 && !ev.subject.contains('\0');
+                    id(&ev.event_id)
+                        && source_ok
+                        && validate_member_id(&ev.member_id)
+                            .is_ok_and(|valid| valid == ev.member_id)
+                        && subject_ok
+                        && ev.points.is_finite()
+                        && ev
+                            .ratio_snapshot
+                            .is_none_or(|r| r.is_finite() && (0.0..=1.0).contains(&r))
+                        && reversal_ok
+                        && idem_ok
+                        && ev.created_at.is_finite()
+                        && ev.created_at >= 0.0
+                }
             };
         valid
             .then_some(())
             .ok_or_else(|| DomainError::BadRequest("invalid_project_request".into()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_protocol_identifier_accepts_and_rejects_shared_vectors() {
+        for valid in [
+            "alpha",
+            "lab725:holdout-check",
+            "lean4:l1-glue",
+            "v0.1.0",
+            "proj:2026",
+            "A",
+            &"a".repeat(128),
+        ] {
+            assert!(
+                is_valid_protocol_identifier(valid),
+                "expected valid: {valid:?}"
+            );
+        }
+        for invalid in [
+            "",
+            ".",
+            "..",
+            "a..b",
+            ".dot",
+            "-dash",
+            "_under",
+            "abc\n",
+            "a/b",
+            &"a".repeat(129),
+        ] {
+            assert!(
+                !is_valid_protocol_identifier(invalid),
+                "expected invalid: {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn settlement_event_validation_enforces_sign_and_reversal_invariants() {
+        let base = SettlementEvent {
+            event_id: "evt-1".into(),
+            source: "problem_pass".into(),
+            member_id: "Ada".into(),
+            subject: "goldbach:L-demo".into(),
+            points: 12.5,
+            ratio_snapshot: Some(0.5),
+            reversal_of: None,
+            idempotency_key: "goldbach:sub-1:settle:Ada".into(),
+            created_at: 100.0,
+        };
+        assert!(ProjectAction::RecordSettlement(base.clone())
+            .validate("demo")
+            .is_ok());
+
+        let mut neg_pass = base.clone();
+        neg_pass.points = -1.0;
+        assert!(ProjectAction::RecordSettlement(neg_pass)
+            .validate("demo")
+            .is_err());
+
+        let mut bad_source = base.clone();
+        bad_source.source = "floor".into();
+        assert!(ProjectAction::RecordSettlement(bad_source)
+            .validate("demo")
+            .is_err());
+
+        let rev = SettlementEvent {
+            event_id: "evt-2".into(),
+            source: "reversal".into(),
+            points: -12.5,
+            ratio_snapshot: None,
+            reversal_of: Some("evt-1".into()),
+            idempotency_key: "reversal:evt-1".into(),
+            ..base.clone()
+        };
+        assert!(ProjectAction::RecordSettlement(rev.clone())
+            .validate("demo")
+            .is_ok());
+
+        let mut pos_rev = rev;
+        pos_rev.points = 12.5;
+        assert!(ProjectAction::RecordSettlement(pos_rev)
+            .validate("demo")
+            .is_err());
     }
 }

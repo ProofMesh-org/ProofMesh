@@ -296,6 +296,82 @@ async fn check(mut config: HostConfig, fixture: PgPoolConfig) {
         .await,
         json!({"login": "octo", "bound": true})
     );
+    // GET /auth/github/account negotiates Accept (JSON -> 200, HTML -> 406, both Vary: Accept).
+    let acct_json_res = c
+        .get(endpoint("/auth/github/account"))
+        .header("cookie", &cookie)
+        .header("accept", "application/json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(acct_json_res.status(), 200);
+    assert_eq!(
+        acct_json_res
+            .headers()
+            .get("vary")
+            .and_then(|v| v.to_str().ok()),
+        Some("Accept")
+    );
+    let acct_json: Value = serde_json::from_str(&acct_json_res.text().await.unwrap()).unwrap();
+    assert_eq!(acct_json, json!({"login": "octo", "bound": true}));
+
+    let acct_html_res = c
+        .get(endpoint("/auth/github/account"))
+        .header("cookie", &cookie)
+        .header("accept", "text/html,application/xhtml+xml")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(acct_html_res.status(), 406);
+    assert_eq!(
+        acct_html_res
+            .headers()
+            .get("vary")
+            .and_then(|v| v.to_str().ok()),
+        Some("Accept")
+    );
+    let acct_html: Value = serde_json::from_str(&acct_html_res.text().await.unwrap()).unwrap();
+    assert_eq!(acct_html["error"], "not_acceptable");
+
+    // Bare GET /auth/github/start (no ?next=) redirects callback to /auth/github/account#welcome.
+    let bare_start_res = c.get(endpoint("/auth/github/start")).send().await.unwrap();
+    assert_eq!(bare_start_res.status(), 302);
+    let bare_cookie = extract_cookie(bare_start_res.headers(), "__Host-proofmesh_state");
+    let bare_loc = Url::parse(
+        bare_start_res
+            .headers()
+            .get("location")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let bare_state = bare_loc
+        .query_pairs()
+        .find_map(|(k, v)| (k == "state").then(|| v.into_owned()))
+        .unwrap();
+    let bare_challenge = bare_loc
+        .query_pairs()
+        .find_map(|(k, v)| (k == "code_challenge").then(|| v.into_owned()))
+        .unwrap();
+    let mut bare_cb_url = endpoint("/auth/github/callback");
+    bare_cb_url.set_query(Some(&format!("state={bare_state}&code={bare_challenge}")));
+    let bare_cb_res = c
+        .get(bare_cb_url)
+        .header("cookie", format!("__Host-proofmesh_state={bare_cookie}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bare_cb_res.status(), 302);
+    assert_eq!(
+        bare_cb_res
+            .headers()
+            .get("location")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "/auth/github/account#welcome"
+    );
     let bound_boot = expect(
         c.get(endpoint("/api/web/bootstrap"))
             .header("cookie", &cookie),

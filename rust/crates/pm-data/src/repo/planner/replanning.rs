@@ -10,14 +10,13 @@ use super::*;
 pub(super) async fn replan_node(
     repo: &PgRepositories,
     actor: &PlannerActor,
-    args: &serde_json::Value,
-    now: f64,
-) -> Result<serde_json::Value, DomainError> {
-    let node_id = args
-        .get("node_id")
-        .and_then(|v| v.as_str())
-        .filter(|v| !v.trim().is_empty())
-        .ok_or_else(|| DomainError::BadRequest("node_id is required".into()))?;
+    req: &ResetNodeReplanRequest,
+) -> Result<ResetNodeReplanResult, DomainError> {
+    let node_id = req.node_id.trim();
+    if node_id.is_empty() {
+        return Err(DomainError::BadRequest("node_id is required".into()));
+    }
+    let now = req.now;
     let mut tx = repo
         .pool
         .begin_read_write()
@@ -59,7 +58,7 @@ pub(super) async fn replan_node(
         ));
     }
     let target = sqlx::query(
-        "SELECT task_id, status, version, replan_count, parent_node_id
+        "SELECT task_id, status, version, replan_count
          FROM nodes
          WHERE node_id = $1",
     )
@@ -72,7 +71,6 @@ pub(super) async fn replan_node(
     let status: String = target.try_get("status").map_err(map_sqlx)?;
     let version: i32 = target.try_get("version").map_err(map_sqlx)?;
     let replan_count: i32 = target.try_get("replan_count").map_err(map_sqlx)?;
-    let parent: Option<String> = target.try_get("parent_node_id").map_err(map_sqlx)?;
 
     let descendant_ids: Vec<String> = subtree_ids
         .iter()
@@ -96,34 +94,6 @@ pub(super) async fn replan_node(
     }
     if replan_count >= 5 {
         return Err(DomainError::Conflict("node replan limit reached".into()));
-    }
-    let has_keep_children = match args.get("keep_children") {
-        None | Some(serde_json::Value::Null) => false,
-        Some(serde_json::Value::Array(items)) => !items.is_empty(),
-        Some(_) => {
-            return Err(DomainError::BadRequest(
-                "keep_children must be an array".into(),
-            ));
-        }
-    };
-    let has_unsupported_payload = has_keep_children
-        || args.get("proof_body").is_some_and(|v| !v.is_null())
-        || args.get("child_specs").is_some_and(|v| !v.is_null())
-        || args.get("glue_proof").is_some_and(|v| !v.is_null());
-    if has_unsupported_payload {
-        return Err(DomainError::ServiceUnavailable(
-            "native replan proof and decomposition verification requires the upstream Lean verifier".into(),
-        ));
-    }
-    if args.get("new_statement").is_some_and(|v| !v.is_null()) {
-        if parent.is_none() {
-            return Err(DomainError::BadRequest(
-                "the root statement is frozen and cannot be changed".into(),
-            ));
-        }
-        return Err(DomainError::ServiceUnavailable(
-            "native statement changes require upstream Lean revalidation".into(),
-        ));
     }
 
     if !descendant_ids.is_empty() {
@@ -170,20 +140,17 @@ pub(super) async fn replan_node(
         .await
         .map_err(map_sqlx)?;
 
-    let mut touched_nodes = Vec::with_capacity(descendant_ids.len() + 1);
     if !descendant_ids.is_empty() {
-        let pruned_ids: Vec<String> = sqlx::query_scalar(
+        sqlx::query(
             "UPDATE nodes SET status='PRUNED',claimed_by=NULL,lease_expires_at=NULL,
                               initial_activity_deadline_at=NULL,session_deadline_at=NULL,
                               max_verify_attempts=NULL,token_budget=NULL,verify_attempts_used=0
-             WHERE node_id = ANY($1) AND status <> 'PRUNED'
-             RETURNING node_id",
+             WHERE node_id = ANY($1) AND status <> 'PRUNED'",
         )
         .bind(&descendant_ids)
-        .fetch_all(&mut *tx)
+        .execute(&mut *tx)
         .await
         .map_err(map_sqlx)?;
-        touched_nodes.extend(pruned_ids);
     }
     let updated = sqlx::query(
         "UPDATE nodes SET version=version+1,replan_count=replan_count+1,status='OPEN',
@@ -200,7 +167,6 @@ pub(super) async fn replan_node(
     .fetch_one(&mut *tx)
     .await
     .map_err(map_sqlx)?;
-    touched_nodes.push(node_id.to_string());
     sqlx::query(
         "UPDATE replan_proposals
          SET status = 'SUPERSEDED'
@@ -210,53 +176,43 @@ pub(super) async fn replan_node(
     .execute(&mut *tx)
     .await
     .map_err(map_sqlx)?;
-    crate::summary_changes::touch_node_summary_changes(&mut tx, &touched_nodes)
-        .await
-        .map_err(DataError::into_domain)?;
     sqlx::query("UPDATE tasks SET merged_source=NULL,merge_error=NULL WHERE task_id=$1")
         .bind(&task_id)
         .execute(&mut *tx)
         .await
         .map_err(map_sqlx)?;
+    let new_version: i32 = updated.try_get("version").map_err(map_sqlx)?;
     tx.commit().await.map_err(map_sqlx)?;
-    Ok(
-        serde_json::json!({"node_id": node_id, "version": updated.try_get::<i32,_>("version").map_err(map_sqlx)?, "status": "OPEN", "replanned_at": now}),
-    )
+    Ok(ResetNodeReplanResult {
+        node_id: node_id.to_string(),
+        version: new_version,
+        status: "OPEN".into(),
+        replanned_at: now,
+    })
 }
 
 pub(super) async fn review_count_counterexample(
     repo: &PgRepositories,
     actor: &PlannerActor,
-    args: &serde_json::Value,
-    now: f64,
-) -> Result<serde_json::Value, DomainError> {
-    let node_id = args
-        .get("node_id")
-        .and_then(|v| v.as_str())
-        .filter(|v| !v.trim().is_empty())
-        .ok_or_else(|| DomainError::BadRequest("node_id is required".into()))?;
-    let failure_id = args
-        .get("failure_id")
-        .and_then(|v| v.as_i64())
-        .filter(|v| *v > 0)
-        .ok_or_else(|| DomainError::BadRequest("failure_id must be a positive integer".into()))?;
-    let decision = args
-        .get("decision")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| DomainError::BadRequest("decision is required".into()))?;
-    if !matches!(decision, "confirm" | "dismiss") {
+    req: &ReviewCountCounterexampleRequest,
+) -> Result<ReviewCountCounterexampleResult, DomainError> {
+    let node_id = req.node_id.trim();
+    if node_id.is_empty() {
+        return Err(DomainError::BadRequest("node_id is required".into()));
+    }
+    let failure_id = req.failure_id;
+    if failure_id <= 0 {
         return Err(DomainError::BadRequest(
-            "decision must be confirm or dismiss".into(),
+            "failure_id must be a positive integer".into(),
         ));
     }
-    let note = args
-        .get("review_note")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|v| !v.is_empty() && v.len() <= 2048)
-        .ok_or_else(|| {
-            DomainError::BadRequest("review_note must be non-empty and at most 2048 bytes".into())
-        })?;
+    let note = req.review_note.trim();
+    if note.is_empty() || note.len() > 2048 {
+        return Err(DomainError::BadRequest(
+            "review_note must be non-empty and at most 2048 bytes".into(),
+        ));
+    }
+    let now = req.now;
     let reviewer = actor.member_id.as_deref().unwrap_or(actor.role.as_str());
     let mut tx = repo
         .pool
@@ -277,7 +233,7 @@ pub(super) async fn review_count_counterexample(
         .ok_or_else(|| DomainError::Conflict("counterexample is not for the current active node version".into()))?;
     let mut evidence: serde_json::Value = serde_json::from_str(&raw)
         .map_err(|e| DomainError::Internal(format!("invalid counterexample: {e}")))?;
-    let disposition = if decision == "confirm" {
+    let disposition = if req.confirm {
         "CONFIRMED"
     } else {
         "DISMISSED"
@@ -294,7 +250,7 @@ pub(super) async fn review_count_counterexample(
         }
         prior == "PENDING"
     };
-    if was_pending && decision == "confirm" {
+    if was_pending && req.confirm {
         if !matches!(status.as_str(), "OPEN" | "LEASED" | "NEEDS_REPLAN") {
             return Err(DomainError::Conflict(
                 "confirmation requires an unresolved leaf".into(),
@@ -335,17 +291,18 @@ pub(super) async fn review_count_counterexample(
             .execute(&mut *tx)
             .await
             .map_err(map_sqlx)?;
-        crate::summary_changes::touch_node_summary_change_by_id(&mut tx, node_id)
-            .await
-            .map_err(DataError::into_domain)?;
     }
     tx.commit().await.map_err(map_sqlx)?;
-    let resulting_status = if was_pending && decision == "confirm" {
+    let resulting_status = if was_pending && req.confirm {
         "NEEDS_REPLAN"
     } else {
         status.as_str()
     };
-    Ok(
-        serde_json::json!({"node_id":node_id,"version":version,"failure_id":failure_id,"disposition":disposition,"status":resulting_status}),
-    )
+    Ok(ReviewCountCounterexampleResult {
+        node_id: node_id.to_string(),
+        version,
+        failure_id,
+        disposition: disposition.into(),
+        status: resulting_status.into(),
+    })
 }

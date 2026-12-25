@@ -79,13 +79,14 @@ async fn reclaimer_reopens_expired_node_leases_and_enforces_single_leader() {
     .await
     .unwrap();
 
-    // Hold the schema advisory lock on a competing transaction so the reclaimer yields cleanly.
+    // Hold the reclaimer advisory lock on a competing transaction so the reclaimer yields cleanly.
     let mut lock_tx = pool.begin_read_write().await.unwrap();
-    let got_lock: bool =
-        sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtext(current_schema()))")
-            .fetch_one(&mut *lock_tx)
-            .await
-            .unwrap();
+    let got_lock: bool = sqlx::query_scalar(
+        "SELECT pg_try_advisory_xact_lock(hashtext('pm_lease_reclaim'), hashtext(current_schema()))",
+    )
+    .fetch_one(&mut *lock_tx)
+    .await
+    .unwrap();
     assert!(got_lock);
 
     let contended = repo.reclaim_if_leader(now).await.unwrap();
@@ -1359,6 +1360,7 @@ async fn post_note_enforces_500_cap_under_concurrency_and_node_ownership() {
                 task_id: "t-notes".into(),
                 node_id: Some("n-notes".into()),
                 author_member: "Ada".into(),
+                actor_member_id: Some("Ada".into()),
                 author_role: "prover".into(),
                 kind: "note".into(),
                 authority: "member".into(),
@@ -1403,6 +1405,7 @@ async fn post_note_enforces_500_cap_under_concurrency_and_node_ownership() {
         task_id: "t-notes".into(),
         node_id: Some("n-other".into()),
         author_member: "Bob".into(),
+        actor_member_id: Some("Bob".into()),
         author_role: "prover".into(),
         kind: "note".into(),
         authority: "member".into(),

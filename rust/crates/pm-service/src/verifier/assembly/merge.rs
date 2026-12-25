@@ -68,7 +68,6 @@ pub fn assemble_task(task: &MergeTask) -> Result<AssembledLeanLeaf, DomainError>
     let mut source = import_header(&effective_imports);
     if !task.shared_prelude.trim().is_empty() {
         check_scoped_fragment(&task.shared_prelude, "shared_prelude", true)?;
-        check_executor_safe_fragment(&task.shared_prelude, "shared_prelude")?;
         source.push_str(&format!(
             "section\nnamespace ProofMesh.Shared\n{}\nend ProofMesh.Shared\nend\n",
             normalize_sublemma_hygiene(&task.shared_prelude)
@@ -96,7 +95,6 @@ pub fn assemble_task(task: &MergeTask) -> Result<AssembledLeanLeaf, DomainError>
             .ok_or_else(|| invalid("missing verified proof"))?;
         check_scoped_fragment(body, "proof", false)?;
         check_scoped_fragment(&node.helpers, "helpers", true)?;
-        check_executor_safe_fragment(&node.helpers, "helpers")?;
         let statement = normalize_statement(&node.statement, "statement")?;
         let parsed = if statement.starts_with("theorem ") {
             Some(parse_theorem_statement(&statement).ok_or_else(|| invalid("invalid theorem"))?)

@@ -66,6 +66,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         check_scoped_fragment(&expanded.glue, "skeleton_proof", false)?;
         for child in &expanded.children {
             check_scoped_fragment(&child.statement, "skeleton hole", false)?;
+            check_child_statement_attributes(&child.statement, "skeleton hole")?;
         }
 
         if let Some(deps_val) = args.get("hole_dependencies").filter(|v| !v.is_null()) {

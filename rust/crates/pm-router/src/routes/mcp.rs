@@ -41,21 +41,28 @@ fn check_json_content_type(headers: &HeaderMap) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn attach_mcp_headers(response: &mut Response) {
+fn attach_mcp_headers(response: &mut Response, tools_hash: Option<&str>) {
     response.headers_mut().insert(
         HeaderName::from_static("x-proofmesh-version"),
         HeaderValue::from_static(HOST_VERSION),
     );
+    if let Some(hash) = tools_hash {
+        if let Ok(value) = HeaderValue::from_str(hash) {
+            response
+                .headers_mut()
+                .insert(HeaderName::from_static("x-proofmesh-tools-hash"), value);
+        }
+    }
 }
 
-fn mcp_json_response(status: StatusCode, payload: &Value) -> Response {
+fn mcp_json_response(status: StatusCode, payload: &Value, tools_hash: Option<&str>) -> Response {
     let mut response = json_response(payload);
     *response.status_mut() = status;
-    attach_mcp_headers(&mut response);
+    attach_mcp_headers(&mut response, tools_hash);
     response
 }
 
-fn mcp_parse_error_response() -> Response {
+fn mcp_parse_error_response(tools_hash: Option<&str>) -> Response {
     let payload = json!({
         "jsonrpc": "2.0",
         "id": Value::Null,
@@ -64,7 +71,7 @@ fn mcp_parse_error_response() -> Response {
             "message": "Parse error",
         }
     });
-    mcp_json_response(StatusCode::BAD_REQUEST, &payload)
+    mcp_json_response(StatusCode::BAD_REQUEST, &payload, tools_hash)
 }
 
 fn mcp_preflight_authorized(message: &Value, session: &pm_service::mcp::McpSession) -> bool {
@@ -144,6 +151,7 @@ pub async fn mcp_handler(State(state): State<AppState>, request: Request) -> Res
         Ok(session) => session,
         Err(err) => return ApiError::from(err).into_response(),
     };
+    let tools_hash = session.tools_hash();
 
     if let Err(err) = check_json_content_type(request.headers()) {
         return err.into_response();
@@ -155,7 +163,7 @@ pub async fn mcp_handler(State(state): State<AppState>, request: Request) -> Res
     };
     let message: Value = match serde_json::from_slice(&bytes) {
         Ok(value) => value,
-        Err(_) => return mcp_parse_error_response(),
+        Err(_) => return mcp_parse_error_response(Some(tools_hash)),
     };
 
     let rpc_method = message
@@ -179,7 +187,7 @@ pub async fn mcp_handler(State(state): State<AppState>, request: Request) -> Res
     let charge_query = query.filter(|_| mcp_preflight_authorized(&message, &session));
     if let Some(query) = charge_query {
         if let Some(mut response) = state.traffic.preflight(&Method::POST, &session.auth, query) {
-            attach_mcp_headers(&mut response);
+            attach_mcp_headers(&mut response, Some(tools_hash));
             return response;
         }
     }
@@ -202,7 +210,7 @@ pub async fn mcp_handler(State(state): State<AppState>, request: Request) -> Res
             response
                 .headers_mut()
                 .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-            attach_mcp_headers(&mut response);
+            attach_mcp_headers(&mut response, Some(tools_hash));
             response
         }
         McpOutcome::Reply(mut payload) => {
@@ -243,7 +251,7 @@ pub async fn mcp_handler(State(state): State<AppState>, request: Request) -> Res
                     checkpoint_json = %ev.to_json_line()
                 );
             }
-            mcp_json_response(StatusCode::OK, &payload)
+            mcp_json_response(StatusCode::OK, &payload, Some(tools_hash))
         }
     };
     if let Some(query) = charge_query {
@@ -252,7 +260,7 @@ pub async fn mcp_handler(State(state): State<AppState>, request: Request) -> Res
             .traffic
             .apply(&Method::POST, &session.auth, query, response);
         if upstream_status != response.status() {
-            attach_mcp_headers(&mut response);
+            attach_mcp_headers(&mut response, Some(tools_hash));
         }
         response
     } else {

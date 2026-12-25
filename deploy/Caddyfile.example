@@ -34,27 +34,27 @@
         respond @internal 404
         # Unified verifier worker-only listener (`pm-verifier-server` PM_VERIFY_WORKER_BIND :8792).
         # The internal Host queue listener (:8791) stays strictly on loopback and is NEVER proxied.
-        # Only POST on the eight native worker routes plus transitional v3.1/v3.2 compat paths is allowed.
-        @draftPost {
-            path /v1/capacity /v1/claim /v1/resource-claim /v1/start /v1/decline /v1/payload /v1/renew /v1/complete /v1/draft/enroll /v1/draft/plan
+        # Allow ONLY POST on the 12 worker/enroll routes (+ transitional v3.1/v3.2 compat), 64 KiB cap.
+        @workerPost {
+            path /v1/capacity /v1/resource-claim /v1/start /v1/decline /v1/claim /v1/payload /v1/runner-payload /v1/renew /v1/complete /v1/enroll /v1/draft/enroll /v1/draft/plan
             method POST
         }
-        handle @draftPost {
+        handle @workerPost {
             request_body {
-                max_size 32768
+                max_size 65536
             }
             reverse_proxy {$PROOFMESH_DRAFT_UPSTREAM:127.0.0.1:8792}
         }
-        @draftNotPost {
-            path /v1/capacity /v1/claim /v1/resource-claim /v1/start /v1/decline /v1/payload /v1/renew /v1/complete /v1/draft/enroll /v1/draft/plan
+        @workerNotPost {
+            path /v1/capacity /v1/resource-claim /v1/start /v1/decline /v1/claim /v1/payload /v1/runner-payload /v1/renew /v1/complete /v1/enroll /v1/draft/enroll /v1/draft/plan
             not method POST
         }
-        handle @draftNotPost {
+        handle @workerNotPost {
             header Allow POST
             respond 405
         }
-        # Reject any other /v1/* path (such as /v1/enqueue, /v1/enqueue-lean, /v1/status,
-        # /v1/stats, /v1/workers/unquarantine) instead of letting it fall through to the Web SPA.
+        # Reject any other /v1/* path (such as /v1/enqueue, /v1/enqueue-lean, /v1/enqueue-runner,
+        # /v1/status, /v1/stats, /v1/workers/unquarantine) instead of letting it fall through to the Web SPA.
         @v1Other path /v1 /v1/*
         respond @v1Other 404
         # The default matches pm-host.env.example. Override this address in the
@@ -71,13 +71,17 @@
             header Accept *text/html*
         }
         handle @accountPage {
+            header Cache-Control "no-store"
+            header +Vary "Accept"
             reverse_proxy {$PROOFMESH_WEB_UPSTREAM:127.0.0.1:3000}
         }
         handle /auth/github/account {
+            header +Vary "Accept"
             reverse_proxy {$PROOFMESH_ENGINE_UPSTREAM:127.0.0.1:8788}
         }
-        # Root installers redirect to /client/v3/*, served by the Web fallback below.
-        @client path /install.sh /install.ps1 /client.pyz /client.pyz.sha256 /client-bundle.json
+        # Keep dedicated @client handle (preserves deployment.rs 3-engine-upstream invariant);
+        # /client.pyz*, /client-bundle.json, and /.well-known/* fall through to Web static upstream.
+        @client path /install.sh /install.ps1
         handle @client {
             reverse_proxy {$PROOFMESH_ENGINE_UPSTREAM:127.0.0.1:8788}
         }

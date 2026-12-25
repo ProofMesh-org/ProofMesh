@@ -6,13 +6,11 @@ use pm_domain::RuntimeInfo;
 
 pub mod bench;
 pub mod error;
-pub mod event_outbox;
 pub mod migrate;
 pub mod notify;
 pub mod pool;
 pub mod reclaim;
 pub mod repo;
-pub mod summary_changes;
 pub use bench::{validate_bench_schema_name, DbLoadConfig, DbLoadWorkload};
 pub use error::DataError;
 pub use migrate::{

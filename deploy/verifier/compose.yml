@@ -1,15 +1,18 @@
 # Participant image with precompiled Lean and Mathlib, amd64 + arm64.
 services:
   verifier:
-    image: ghcr.io/proofmesh-org/proofmesh-verifier:participant-v3.4.0
+    image: ghcr.io/proofmesh-org/proofmesh-verifier:participant-v3.5.0
     init: true
     restart: unless-stopped
     stop_grace_period: 780s
+    read_only: true
     tmpfs: [/tmp:mode=1777]
     environment:
       PM_VERIFY_URL: ${PM_VERIFY_URL:?missing independent verifier URL}
       PM_VERIFY_WORKER_TOKEN: ${PM_VERIFY_WORKER_TOKEN:?missing verifier worker credential}
-      PM_VERIFY_WORKER_ID: ${PM_VERIFY_WORKER_ID:?missing verifier worker id}
+      # Required for static PM_VERIFY_WORKER_TOKEN (enforced at startup by pm-worker);
+      # leave empty for pmt_* PATs so pm-worker derives draft-<12hex> automatically.
+      PM_VERIFY_WORKER_ID: ${PM_VERIFY_WORKER_ID:-}
       # Leave PM_VERIFY_PLANS empty by default. The entrypoint derives the
       # local Lean baseline so the Worker can fetch data-only payloads from a
       # remote verifier without receiving executable or workspace paths.
@@ -17,6 +20,7 @@ services:
       PM_VERIFY_LEAN_MEMORY_MB: ${PM_VERIFY_LEAN_MEMORY_MB:-8192}
       PM_VERIFY_DRAIN_TIMEOUT_SECS: ${PM_VERIFY_DRAIN_TIMEOUT_SECS:-750}
       PM_VERIFY_HEARTBEAT_FILE: ${PM_VERIFY_HEARTBEAT_FILE:-/tmp/proofmesh-heartbeat}
+      PM_VERIFY_WORKSPACE_LOCK: ${PM_VERIFY_WORKSPACE_LOCK:-/tmp/proofmesh-workspace.lock}
       HOME: /tmp
     command: [--service]
     cap_drop: [ALL]

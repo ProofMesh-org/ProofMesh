@@ -96,6 +96,7 @@ pub(super) fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
     format!("{}...", &s[..end])
 }
 
+#[derive(Debug)]
 pub(super) enum NativeToolError {
     Rpc(i64, String),
     Domain(DomainError),

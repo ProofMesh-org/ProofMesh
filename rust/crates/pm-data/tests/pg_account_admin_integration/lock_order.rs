@@ -101,6 +101,7 @@ pub(super) async fn check_membership_lock_order(pool: &PgPoolHandle, repo: &PgRe
                 GitHubManagement::Membership {
                     uid: 7777,
                     roles: None,
+                    expected_roles: None,
                 },
                 4000.0,
             )
@@ -189,6 +190,7 @@ pub(super) async fn check_membership_lock_order(pool: &PgPoolHandle, repo: &PgRe
                 GitHubManagement::Membership {
                     uid: 7777,
                     roles: Some(vec!["prover".into()]),
+                    expected_roles: None,
                 },
                 4100.0,
             )

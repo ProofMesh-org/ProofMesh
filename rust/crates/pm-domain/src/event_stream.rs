@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 pub const EVENT_SCHEMA: &str = "pm.event.v2";
+
 const CORRELATION_FIELDS: [&str; 9] = [
     "trace_id",
     "request_id",

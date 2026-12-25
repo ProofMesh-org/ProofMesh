@@ -1,4 +1,6 @@
-# 红队审计（Red Team）
+# 红队审计（Red Team · 历史归档）
+
+> **状态（Cutover-4C）**：旧版 `run_red_team_audit`（MCP）、`GET /api/tasks/<task_id>/red-team`（REST）与 `proofmesh red-team`（CLI）均已随 Cutover-4C 退役并从 `pm-host` 移除。拆题与证明卫生硬守卫现已内建于原生 `pm_domain::reflector`、`pm_service::mcp::skeleton` 与独立 `ProofMesh-Verifier` 流水线。本文仅保留为历史设计档案。
 
 > [!WARNING]
 > **接口状态（#387，已退役）**：原 `run_red_team_audit`（MCP）、`GET /api/tasks/<task_id>/red-team`（REST）与 `proofmesh red-team`（CLI）已随 Python 控制面退役，**当前 `pm-host` 中无对应实现**（调用 MCP 返回 `-32602`，REST 返回 `404`）。本文仅保留 16 项结构审计规则作为参考设计清单；现役 Rust 拆分门禁见 [REFLECTOR_PILOT.md](REFLECTOR_PILOT.md)。

@@ -60,6 +60,64 @@ fn separate_draft_service() {
         .contains(&"{$PROOFMESH_DRAFT_UPSTREAM:127.0.0.1:8792}"));
 }
 #[test]
+fn caddy_template_worker_account_and_client_contracts() {
+    let caddy = template("Caddyfile.example");
+    let worker_routes = [
+        "/v1/capacity",
+        "/v1/resource-claim",
+        "/v1/start",
+        "/v1/decline",
+        "/v1/claim",
+        "/v1/payload",
+        "/v1/runner-payload",
+        "/v1/renew",
+        "/v1/complete",
+        "/v1/enroll",
+        "/v1/draft/enroll",
+        "/v1/draft/plan",
+    ];
+    let expected_path_line = format!("path {}", worker_routes.join(" "));
+    assert_eq!(
+        caddy
+            .lines()
+            .filter(|line| line.trim() == expected_path_line)
+            .count(),
+        2,
+        "expected identical 12-route path allowlist in @workerPost and @workerNotPost"
+    );
+    assert!(caddy.contains("max_size 65536"));
+    assert!(!caddy.contains("max_size 32768"));
+    assert!(caddy.contains("header Accept *text/html*"));
+    assert!(caddy.contains("header Cache-Control \"no-store\""));
+    assert_eq!(
+        caddy
+            .lines()
+            .filter(|line| line.trim() == "header +Vary \"Accept\"")
+            .count(),
+        2
+    );
+    let client_line = caddy
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("@client path "))
+        .expect("missing @client matcher");
+    assert_eq!(client_line, "@client path /install.sh /install.ps1");
+    for retired in [
+        "/client.pyz",
+        "/client.pyz.sha256",
+        "/client-bundle.json",
+        "/.well-known/",
+    ] {
+        assert!(
+            !caddy
+                .lines()
+                .filter(|line| !line.trim_start().starts_with('#'))
+                .any(|line| line.contains(retired)),
+            "retired Host proxy path still active in Caddyfile.example: {retired}"
+        );
+    }
+}
+#[test]
 fn service_inherits_host_environment() {
     let unit = template("pm-host.service.example");
     assert!(unit.contains("EnvironmentFile=/etc/proofmesh/pm-host.env"));
@@ -491,16 +549,18 @@ fn draft_routes_and_internal_isolation() {
         assert_eq!(status, 404, "{method} {path}: {head}\n{body}");
     }
 
-    // 2. The ten unified worker routes proxy POST with Authorization and Host intact.
+    // 2. All 12 unified worker routes proxy POST with Authorization and Host intact.
     for path in [
         "/v1/capacity",
-        "/v1/claim",
         "/v1/resource-claim",
         "/v1/start",
         "/v1/decline",
+        "/v1/claim",
         "/v1/payload",
+        "/v1/runner-payload",
         "/v1/renew",
         "/v1/complete",
+        "/v1/enroll",
         "/v1/draft/enroll",
         "/v1/draft/plan",
     ] {
@@ -515,12 +575,14 @@ fn draft_routes_and_internal_isolation() {
         );
     }
 
-    // 3. Non-POST methods on the unified worker routes are denied with 405 and Allow: POST.
+    // 3. Non-POST methods on worker routes are denied with 405 and Allow: POST.
     for (method, path) in [
         ("GET", "/v1/capacity"),
-        ("PUT", "/v1/resource-claim"),
-        ("GET", "/v1/start"),
+        ("GET", "/v1/resource-claim"),
+        ("PUT", "/v1/start"),
         ("DELETE", "/v1/decline"),
+        ("GET", "/v1/runner-payload"),
+        ("GET", "/v1/enroll"),
         ("GET", "/v1/draft/enroll"),
         ("HEAD", "/v1/draft/plan"),
         ("PUT", "/v1/claim"),
@@ -535,23 +597,23 @@ fn draft_routes_and_internal_isolation() {
         );
     }
 
-    // 4. Request body limit on draft routes is 32768 bytes (32 KiB).
-    let ok_payload = "x".repeat(32_768);
+    // 4. Request body limit on worker routes is 65536 bytes (64 KiB, MAX_BODY_BYTES).
+    let ok_payload = "x".repeat(65_536);
     let req_ok = format!(
         "POST /v1/draft/enroll HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok_payload}",
         ok_payload.len()
     );
     let (status, head, body) = send(addr, &req_ok);
-    assert_eq!(status, 200, "32768B draft body: {head}\n{body}");
-    assert_eq!(body, format!("draft:POST:/v1/draft/enroll::{addr}:32768"));
+    assert_eq!(status, 200, "65536B worker body: {head}\n{body}");
+    assert_eq!(body, format!("draft:POST:/v1/draft/enroll::{addr}:65536"));
 
-    let too_big = "x".repeat(32_769);
+    let too_big = "x".repeat(65_537);
     let req_big = format!(
         "POST /v1/draft/enroll HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{too_big}",
         too_big.len()
     );
     let (status, head, _) = send(addr, &req_big);
-    assert_eq!(status, 413, "32769B draft body must fail with 413: {head}");
+    assert_eq!(status, 413, "65537B worker body must fail with 413: {head}");
 
     // 5. Non-allowlisted /v1/* paths (internal Host queue/stats/admin endpoints) return 404.
     for path in [
@@ -559,6 +621,7 @@ fn draft_routes_and_internal_isolation() {
         "/v1/other",
         "/v1/enqueue",
         "/v1/enqueue-lean",
+        "/v1/enqueue-runner",
         "/v1/status",
         "/v1/stats",
         "/v1/workers/unquarantine",
@@ -677,6 +740,172 @@ fn docs_do_not_instruct_retired_worker_packaging() {
     assert!(
         errors.is_empty(),
         "retired Worker packaging still documented:\n{}",
+        errors.join("\n")
+    );
+}
+
+/// C-017: active docs must not instruct the retired PROOFMESH_FALLBACK_UPSTREAM proxy.
+#[test]
+fn no_ghost_fallback_upstream_in_active_docs() {
+    let mut files = vec![root().join("README.md"), root().join("AGENTS.md")];
+    for entry in fs::read_dir(root().join("docs")).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if path.extension().is_some_and(|e| e == "md")
+            && !name.starts_with("317-")
+            && name != "493-python-inventory.md"
+        {
+            files.push(path);
+        }
+    }
+    let mut hits = Vec::new();
+    for path in files.iter().filter(|p| p.exists()) {
+        let text = fs::read_to_string(path).unwrap();
+        for (i, line) in text.lines().enumerate() {
+            if line.contains("PROOFMESH_FALLBACK_UPSTREAM") {
+                hits.push(format!("{}:{}: {}", path.display(), i + 1, line.trim()));
+            }
+        }
+    }
+    assert!(
+        hits.is_empty(),
+        "ghost PROOFMESH_FALLBACK_UPSTREAM still present in active docs:\n{}",
+        hits.join("\n")
+    );
+}
+
+/// C-022: active operator and agent guides must not instruct retired MCP tools.
+#[test]
+fn no_retired_mcp_tools_in_active_guides() {
+    let retired_tools = [
+        "validate_parity_promotion",
+        "search_success_cases",
+        "check_exploration",
+        "search_toolkit_catalog",
+        "get_allowed_import_signatures",
+        "search_task_imports",
+        "claim_next_exploration",
+        "claim_exploration",
+        "delegate_exploration",
+        "list_exploration",
+        "publish_exploration",
+        "resume_exploration",
+        "close_exploration",
+        "read_exploration_context",
+        "submit_exploration_candidate",
+        "apply_exploration_candidate",
+        "review_exploration_candidate",
+        "guide_exploration_node",
+        "resolve_exploration",
+        "run_red_team_audit",
+        "get_metacognition_report",
+        "reflect_route",
+    ];
+    let active_guides = [
+        root().join("docs/ROLE_GUIDES.md"),
+        root().join("docs/STAGING_AGENT_TEST_GUIDES.md"),
+        root().join("docs/OPERATIONS_AND_DEPLOYMENT.md"),
+    ];
+    let mut hits = Vec::new();
+    for path in active_guides {
+        let text = fs::read_to_string(&path).unwrap();
+        for (i, line) in text.lines().enumerate() {
+            for tool in retired_tools {
+                if line.contains(tool) {
+                    hits.push(format!(
+                        "{}:{} mentions retired tool `{tool}`: {}",
+                        path.display(),
+                        i + 1,
+                        line.trim()
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        hits.is_empty(),
+        "retired MCP tools still instructed in active guides:\n{}",
+        hits.join("\n")
+    );
+}
+
+/// PR-W4-04 & DEC-29: zero orphan SHAs, zero floating @main/@dev refs, cargo --locked
+/// across all workflows, and retired :participant-v1 promotion stays absent.
+#[test]
+fn workflows_and_bom_have_no_orphan_shas_floating_refs_or_unlocked_cargo() {
+    let orphan_shas = ["7a5f0137", "35a56586", "ff7e0eb2", "595b83ec", "120c92f0"];
+    let mut errors = Vec::new();
+
+    for rel in [
+        "deploy/production/release.json",
+        "tests/cross_repo/workbenches-v1.json",
+    ] {
+        let text = fs::read_to_string(root().join(rel)).unwrap();
+        for sha in orphan_shas {
+            if text.contains(sha) {
+                errors.push(format!("{rel}: contains orphan SHA prefix {sha}"));
+            }
+        }
+    }
+
+    let wf_dir = root().join(".github/workflows");
+    for entry in fs::read_dir(&wf_dir).unwrap() {
+        let path = entry.unwrap().path();
+        if !matches!(
+            path.extension().and_then(|e| e.to_str()),
+            Some("yml" | "yaml")
+        ) {
+            continue;
+        }
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let text = fs::read_to_string(&path).unwrap();
+        for sha in orphan_shas {
+            if text.contains(sha) {
+                errors.push(format!("{name}: contains orphan SHA prefix {sha}"));
+            }
+        }
+        for (idx, line) in text.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('#') {
+                continue;
+            }
+            if trimmed.contains("@main")
+                || trimmed.contains("@dev")
+                || trimmed == "ref: main"
+                || trimmed == "ref: dev"
+            {
+                errors.push(format!(
+                    "{name}:{}: floating branch ref: {trimmed}",
+                    idx + 1
+                ));
+            }
+            for subcmd in [
+                "cargo build ",
+                "cargo test ",
+                "cargo check ",
+                "cargo clippy ",
+                "cargo run ",
+                "cargo metadata ",
+            ] {
+                if trimmed.contains(subcmd) && !trimmed.contains("--locked") {
+                    errors.push(format!(
+                        "{name}:{}: cargo invocation missing --locked: {trimmed}",
+                        idx + 1
+                    ));
+                }
+            }
+            if name == "participant-image.yml" && trimmed.contains(":participant-v1") {
+                errors.push(format!(
+                    "{name}:{}: retired :participant-v1 alias promotion must stay removed (DEC-29)",
+                    idx + 1
+                ));
+            }
+        }
+    }
+
+    assert!(
+        errors.is_empty(),
+        "workflow/BOM hygiene violations:\n{}",
         errors.join("\n")
     );
 }

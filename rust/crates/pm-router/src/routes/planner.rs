@@ -1,12 +1,14 @@
 //! Planner control-plane routes:
 //! - `POST /api/tasks` (`201 Created`)
 //! - `POST /api/tasks/{task_id}/policy` (`200 OK`)
-//! - `POST /api/tasks/{task_id}/nodes/{node_id}/{guidance,routing,release}` (`200 OK`)
+//! - `POST /api/tasks/{task_id}/nodes/{node_id}/{guidance,routing,release,review-count-counterexample}` (`200 OK`)
 //! - `GET /api/tasks/{task_id}/credits` (`200 OK`)
 
+mod counterexample;
 mod nodes;
 mod tasks;
 
+pub use counterexample::review_count_counterexample;
 pub use nodes::{force_release_node, set_node_guidance, set_node_routing};
 pub use tasks::{create_task, task_credits, update_task_policy};
 

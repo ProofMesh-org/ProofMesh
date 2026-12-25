@@ -165,17 +165,15 @@ mod planner_permission_wiring_tests {
         async fn replan_node(
             &self,
             _: &PlannerActor,
-            _: &Value,
-            _: f64,
-        ) -> Result<Value, DomainError> {
+            _: &pm_domain::ResetNodeReplanRequest,
+        ) -> Result<pm_domain::ResetNodeReplanResult, DomainError> {
             unused_domain()
         }
         async fn review_count_counterexample(
             &self,
             _: &PlannerActor,
-            _: &Value,
-            _: f64,
-        ) -> Result<Value, DomainError> {
+            _: &ReviewCountCounterexampleRequest,
+        ) -> Result<ReviewCountCounterexampleResult, DomainError> {
             unused_domain()
         }
         async fn create_root_task(

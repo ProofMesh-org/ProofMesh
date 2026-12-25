@@ -101,4 +101,3 @@ proofmesh-client leaderboard --url "$BASE"
 
 - 控制台和 `GET /api/tasks/{task_id}/credits` 展示成员的验证叶子（按难度计分）、已采纳拆分、协助交接及促成重规划的报告，并提供可复制的鸣谢 Markdown。
 - 多窗口（如 `alice:codex`、`alice:cursor`）按冒号前成员名合并统计。**计分规则（主维护口径，对应 `pm-service/src/live/contribution.rs`）**：榜单总分仅计有效证明与拆分成果分（`total_score = impact_score`），`effort_score` 固定为 `0`；服务端活跃时间与自报增量 Token（`tokens_used` / `input_tokens` / `output_tokens`）仅作统计展示，不计入总分。
-

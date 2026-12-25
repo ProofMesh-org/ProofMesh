@@ -477,6 +477,55 @@ fn scan_source(source: &str, patterns: &[(String, Regex)]) -> Vec<String> {
         .collect()
 }
 
+const FORBIDDEN_SERVICE_TYPES: &[&str] = &["PgRepositories", "PgPoolHandle", "PgPoolConfig"];
+const FORBIDDEN_HOST_DATA_MODULES: &[&str] = &[
+    "reflux_congestion",
+    "task_breaker",
+    "event_outbox",
+    "summary_changes",
+];
+
+fn word_patterns(idents: &[&str]) -> Vec<(String, Regex)> {
+    idents
+        .iter()
+        .map(|ident| {
+            let expr = format!(r"\b{ident}\b");
+            (
+                (*ident).to_owned(),
+                Regex::new(&expr).expect("valid ident pattern"),
+            )
+        })
+        .collect()
+}
+
+fn host_data_module_patterns(modules: &[&str]) -> Vec<(String, Regex)> {
+    modules
+        .iter()
+        .map(|module| {
+            let expr = format!(r"(?:^|[^A-Za-z0-9_])pm_data\s*::(?:\s*\{{[^;]*\b|\s*){module}\b");
+            (
+                format!("pm_data::{module}"),
+                Regex::new(&expr).expect("valid host data module pattern"),
+            )
+        })
+        .collect()
+}
+
+fn sorted_source_files(src: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut files = Vec::new();
+    source_files(src, &mut files).map_err(|e| format!("{}: {e}", src.display()))?;
+    // pathlib orders Windows paths by case-insensitive components.
+    #[cfg(windows)]
+    files.sort_by_cached_key(|p| {
+        p.components()
+            .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+            .collect::<Vec<_>>()
+    });
+    #[cfg(not(windows))]
+    files.sort();
+    Ok(files)
+}
+
 fn check(root: &Path) -> Result<Vec<String>, String> {
     let manifest = root.join("Cargo.toml");
     if !manifest.is_file() {
@@ -510,24 +559,59 @@ fn check(root: &Path) -> Result<Vec<String>, String> {
         let src = dir.join("src");
         if src.is_dir() {
             let patterns = import_patterns(forbidden);
-            let mut files = Vec::new();
-            source_files(&src, &mut files).map_err(|e| format!("{}: {e}", src.display()))?;
-            // pathlib orders Windows paths by case-insensitive components.
-            #[cfg(windows)]
-            files.sort_by_cached_key(|p| {
-                p.components()
-                    .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
-                    .collect::<Vec<_>>()
-            });
-            #[cfg(not(windows))]
-            files.sort();
-            for file in files {
+            for file in sorted_source_files(&src)? {
                 let text =
                     fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
                 let path = file.strip_prefix(root).unwrap().display();
                 for ident in scan_source(&text, &patterns) {
                     errors.push(format!("{path} references forbidden crate '{ident}'"));
                 }
+            }
+        }
+    }
+    let service_src = crates.join("pm-service").join("src");
+    if service_src.is_dir() {
+        let patterns = word_patterns(FORBIDDEN_SERVICE_TYPES);
+        for file in sorted_source_files(&service_src)? {
+            let path_str = file
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            if path_str.contains("/tests/")
+                || path_str.ends_with("/tests.rs")
+                || path_str.ends_with("_tests.rs")
+            {
+                continue;
+            }
+            let text = fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+            for ident in scan_source(&text, &patterns) {
+                errors.push(format!(
+                    "{path_str} references forbidden concrete pm-data type '{ident}'"
+                ));
+            }
+        }
+    }
+    let host_src = crates.join("pm-host").join("src");
+    if host_src.is_dir() {
+        let patterns = host_data_module_patterns(FORBIDDEN_HOST_DATA_MODULES);
+        for file in sorted_source_files(&host_src)? {
+            let path_str = file
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            if path_str.contains("/tests/")
+                || path_str.ends_with("/tests.rs")
+                || path_str.ends_with("_tests.rs")
+            {
+                continue;
+            }
+            let text = fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+            for ident in scan_source(&text, &patterns) {
+                errors.push(format!(
+                    "{path_str} calls forbidden pm-data business module '{ident}' (route via pm-service)"
+                ));
             }
         }
     }
@@ -746,6 +830,52 @@ fn self_test() -> Result<(), Box<dyn std::error::Error>> {
         return Err("escaped single-quote char literal hid forbidden import".into());
     }
     fs::write(root.join(source), "pub fn ok() {}\n")?;
+    // C-055 / DEC-35 Option A: pm-service forbids concrete PG handles/repositories in prod code.
+    let service_src = root.join("crates/pm-service/src/lib.rs");
+    fs::write(&service_src, "use pm_data::PgRepositories;\n")?;
+    if !check(root)?
+        .iter()
+        .any(|e| e.contains("forbidden concrete pm-data type 'PgRepositories'"))
+    {
+        return Err("missed concrete PgRepositories violation in pm-service".into());
+    }
+    fs::write(
+        &service_src,
+        "#[cfg(test)]\nmod tests { use pm_data::PgRepositories; }\nconst DOC: &str = \"PgPoolHandle\";\n",
+    )?;
+    if !check(root)?.is_empty() {
+        return Err("false positive for PgRepositories in pm-service #[cfg(test)]".into());
+    }
+    // C-055 / X02 SEAM-07: pm-host forbids direct business-module calls into pm-data
+    // (including single-line and multiline grouped `pm_data::{ ... }` imports), while
+    // permitting composition-root PgPoolConfig/PgPoolHandle/PgRepositories wiring.
+    let host_src = root.join("crates/pm-host/src/lib.rs");
+    fs::write(&host_src, "use pm_data::event_outbox::Replay;\n")?;
+    if !check(root)?
+        .iter()
+        .any(|e| e.contains("forbidden pm-data business module 'pm_data::event_outbox'"))
+    {
+        return Err("missed pm-host direct pm_data::event_outbox violation".into());
+    }
+    fs::write(
+        &host_src,
+        "use pm_data::{\n    event_outbox::{Replay, ReplayRange},\n    PgPoolHandle,\n};\n",
+    )?;
+    if !check(root)?
+        .iter()
+        .any(|e| e.contains("forbidden pm-data business module 'pm_data::event_outbox'"))
+    {
+        return Err(
+            "missed pm-host multiline grouped pm_data::{event_outbox::...} violation".into(),
+        );
+    }
+    fs::write(
+        &host_src,
+        "use pm_data::{PgPoolConfig, PgPoolHandle, PgRepositories};\nconst event_outbox: usize = 1;\n#[cfg(test)]\nmod t { use pm_data::task_breaker::Config; }\n",
+    )?;
+    if !check(root)?.is_empty() {
+        return Err("false positive for composition-root pm-data wiring in pm-host".into());
+    }
     // Verify *_tests.rs and *_tests/foo.rs are exempt from the line-count limit.
     let suffix_test = root.join("crates/pm-service/src/presence_tests.rs");
     let subdir_test = root.join("crates/pm-service/src/presence_tests/helpers.rs");
@@ -760,18 +890,17 @@ fn self_test() -> Result<(), Box<dyn std::error::Error>> {
     fs::remove_file(&subdir_test)?;
     // Verify inline #[cfg(test)] lines & topic terms are excluded from production checks,
     // while oversized production code is still blocked.
-    let service_lib = root.join("crates/pm-service/src/lib.rs");
     let inline_tests = format!(
         "{}\n#[cfg(test)]\nmod tests {{\n    const B: &str = \"}}}} Vaughan goldbach_barrier\";\n{}}}\n",
         "pub fn prod() {}\n".repeat(100),
         "    fn t() {}\n".repeat(1050),
     );
-    fs::write(&service_lib, inline_tests)?;
+    fs::write(&service_src, inline_tests)?;
     if !check(root)?.is_empty() {
         return Err("inline #[cfg(test)] block inflated production lines or topic scan".into());
     }
     fs::write(
-        &service_lib,
+        &service_src,
         format!(
             "{}\n#[cfg(test)]\nmod tests {{}}\n",
             "pub fn prod() {}\n".repeat(1001)
@@ -784,7 +913,7 @@ fn self_test() -> Result<(), Box<dyn std::error::Error>> {
         return Err("oversized production file with #[cfg(test)] was not blocked".into());
     }
     println!(
-        "check_rust_layers.py --self-test: OK (1 positive + 7 negative boundary checks passed)"
+        "check_rust_layers.py --self-test: OK (3 positive + 10 negative boundary checks passed)"
     );
     Ok(())
 }

@@ -2,6 +2,7 @@ mod claim;
 mod decompose;
 mod handoff;
 mod initialize;
+mod notes;
 mod presence;
 
 use super::*;
@@ -251,8 +252,8 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             }
             "submit_skeleton" => self.handle_submit_skeleton(session, args, now).await,
             "submit_refinement" => self.handle_submit_refinement(session, args, now).await,
-            "post_note" => self.handle_post_note(session, args, now).await,
-            "list_notes" => self.handle_list_notes(args).await,
+            "post_note" => self.post_note_tool(session, args, now).await,
+            "list_notes" => self.list_notes_tool(args).await,
             "report_presence" => self.handle_report_presence(session, args, now).await,
             "get_task_overview" => {
                 reject_embedded_credentials(args)?;
@@ -269,6 +270,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 Ok(build_task_overview_payload(
                     &bundle,
                     self.config.import_evidence.as_ref(),
+                    self.config.observed_verifier_ready,
                     &verification_job_access,
                     now,
                 ))

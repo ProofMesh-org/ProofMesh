@@ -316,6 +316,23 @@ pub async fn apply_schema_migrations_with_lock_timeout(
         set_local_lock_timeout(&mut tx, timeout_ms).await?;
     }
 
+    // Isolate `search_path` to the active schema for this transaction so an
+    // empty tenant schema can never fall back to `public.schema_migrations`.
+    let active_schema: Option<String> = sqlx::query_scalar("SELECT current_schema()::text")
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(execute_error)?;
+    let Some(active_schema) = active_schema else {
+        return Err(MigrationError::Execute(
+            "PostgreSQL session has no active current_schema()".into(),
+        ));
+    };
+    sqlx::query("SELECT pg_catalog.set_config('search_path', pg_catalog.quote_ident($1), true)")
+        .bind(&active_schema)
+        .execute(&mut *tx)
+        .await
+        .map_err(execute_error)?;
+
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext(current_schema()))")
         .execute(&mut *tx)
         .await
@@ -551,5 +568,78 @@ mod tests {
         assert!(message.contains(&migration.version.to_string()));
         assert!(message.contains("stored-checksum"));
         assert!(message.contains(&migration.checksum));
+    }
+
+    #[test]
+    fn wave4_drop_migrations_retain_score_ledger_and_base_replay() {
+        let bundle = sample_bundle();
+        let by_version: BTreeMap<i32, &SchemaMigrationDefinition> =
+            bundle.migrations.iter().map(|m| (m.version, m)).collect();
+
+        let m36 = by_version
+            .get(&36)
+            .expect("migration 36 drop-node-summary-changes");
+        assert_eq!(m36.name, "drop-node-summary-changes");
+        assert!(m36
+            .sql
+            .contains("DROP TABLE IF EXISTS node_summary_changes"));
+
+        let m37 = by_version
+            .get(&37)
+            .expect("migration 37 drop-retired-legacy-tables");
+        assert_eq!(m37.name, "drop-retired-legacy-tables");
+        for tbl in [
+            "failure_evidence",
+            "proposal_attempts",
+            "submission_attempts",
+        ] {
+            assert!(
+                m37.sql.contains(&format!("DROP TABLE IF EXISTS {tbl}")),
+                "migration 37 missing drop for {tbl}"
+            );
+        }
+        assert!(
+            !m37.sql.contains("DROP TABLE IF EXISTS failure_aggregates"),
+            "failure_aggregates is still queried by planner.rs and nodes/overview.rs"
+        );
+
+        let m38 = by_version
+            .get(&38)
+            .expect("migration 38 drop-archived-outbox-and-exploration-tables");
+        assert_eq!(m38.name, "drop-archived-outbox-and-exploration-tables");
+        assert!(m38.sql.contains("capture_verification_result"));
+        for tbl in [
+            "node_event_outbox",
+            "exploration_events",
+            "exploration_grants",
+            "exploration_decisions",
+            "explorations",
+            "exploration_settings",
+        ] {
+            assert!(
+                m38.sql.contains(&format!("DROP TABLE IF EXISTS {tbl}")),
+                "migration 38 missing drop for {tbl}"
+            );
+        }
+        // DEC-07 Option A: strictly retain internal_score_events and its triggers.
+        for ver in [36, 37, 38] {
+            let sql = &by_version[&ver].sql;
+            assert!(
+                !sql.contains("DROP TABLE IF EXISTS internal_score_events")
+                    && !sql.contains("DROP TRIGGER IF EXISTS internal_score_events"),
+                "migration {ver} must retain internal_score_events (DEC-07 Option A)"
+            );
+        }
+        // DEC-38 Option A: historical base DDL remains intact for fresh-DB replay.
+        for base_table in [
+            "CREATE TABLE IF NOT EXISTS node_summary_changes",
+            "CREATE TABLE IF NOT EXISTS proposal_attempts",
+            "CREATE TABLE IF NOT EXISTS exploration_events",
+        ] {
+            assert!(
+                bundle.base_schema.contains(base_table),
+                "base_schema missing historical DDL for fresh-DB replay: {base_table}"
+            );
+        }
     }
 }

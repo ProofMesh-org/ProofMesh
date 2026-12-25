@@ -38,6 +38,8 @@
 
 > 注：前端页面（`/live`、`/status`、`/admin`、`/join`、`/join/form`、`/static/workbench/*`）已从 Engine 移出至 `proofmesh-web`，直接请求 Engine（含 `/`）将返回 JSON 404；成员客户端与 stdio 代理移出至 `proofmesh-client`。`GET /auth/github/account` 在 Engine 侧返回 JSON 会话状态，`POST /auth/github/account` 返回账号详情（见 2.4）。`--cors-origin` / `PROOFMESH_CORS_ORIGIN` 已随 #387 退役，`pm-host` 无该配置。
 
+Rust Host 原生提供 `GET /api/health` 的身份、角色、版本与策略声明：对具备 `planner` / `admin` 角色的凭据固定返回 `planner_can_approve_replan: true` 与 `allow_agent_approve_replan: false`（`DEC-33` 固定人工审批边界——仅允许人工通过 Web 控制台 HTTP 端点审批重规划提案，原生 MCP 代理会话永久禁止自动审批重规划提案）。课题归属和写入权限仍由服务端校验。
+
 ### 2.2 成员（登录后）
 | 方法 | 路径 |
 |---|---|
@@ -255,7 +257,7 @@ Refinement 的 `glue_proof` 按 Lean 局部名引用子题。把节点 ID 中的
 
 - `get_task_summary` 的 `counts` 为 per-status 总数（GROUP BY status）并附 `sum(dispatch_paused)`。
 - **摘要 OPEN 计数**额外排除：`dispatch_paused=1` 的节点；「是活跃子节点之父」的父节点；
-  并要求 task 为 ACTIVE 且 `dispatch_enabled=1`（迁移 `0033` 已将历史 `goldbach:catalogue-paused` 标签迁入 `tasks.pause_reason` 并将 `dispatch_enabled` 置 `0`；读侧兼容字段 `catalogue_paused` 按 `!dispatch_enabled && pause_reason.is_some()` 派生，写侧不再接受 `catalogue_paused`）。
+  并要求 task 为 ACTIVE 且 `dispatch_enabled=1`（迁移 `0039` 已将历史 `goldbach:catalogue-paused` 标签迁入 `tasks.pause_reason` 并将 `dispatch_enabled` 置 `0`；读侧兼容字段 `catalogue_paused` 按 `!dispatch_enabled && pause_reason.is_some()` 派生，写侧不再接受 `catalogue_paused`）。
   因此同一节点可在详情显示 OPEN 而摘要 OPEN 计数不计——此为刻意语义，非缺陷。
 - `paused_count` 为暂停派发节点数；分页游标 `change_cursor` / `since_change` / `has_more` / `next_offset`。
 

@@ -350,3 +350,38 @@ fn out_of_order_now_does_not_regress_fields_or_sweep_or_panic() {
         .iter()
         .any(|e| e.member_key == "Ada"));
 }
+
+#[test]
+fn hard_cap_sweeps_expired_then_evicts_oldest_last_seen_at() {
+    let tracker = PresenceTracker::new(180.0);
+    let base = 50_000.0;
+    for i in 0..MAX_TRACKED_MEMBERS {
+        tracker.record(
+            &format!("m-{i:04}"),
+            &activity("ping", true, false),
+            base + (i as f64) * 0.01,
+        );
+    }
+    assert_eq!(tracker.stored_len(), MAX_TRACKED_MEMBERS);
+
+    // Updating an existing member at cap must not evict anyone.
+    tracker.record("m-0000", &activity("ping", true, false), base + 50.0);
+    assert_eq!(tracker.stored_len(), MAX_TRACKED_MEMBERS);
+
+    // Inserting a brand-new member while all entries are live evicts the
+    // oldest `last_seen_at` (`m-0001`, since `m-0000` was refreshed).
+    tracker.record("m-new", &activity("ping", true, false), base + 51.0);
+    assert_eq!(tracker.stored_len(), MAX_TRACKED_MEMBERS);
+    let keys: std::collections::BTreeSet<String> = tracker
+        .active(base + 51.0)
+        .into_iter()
+        .map(|s| s.member_key)
+        .collect();
+    assert!(keys.contains("m-0000"));
+    assert!(keys.contains("m-new"));
+    assert!(!keys.contains("m-0001"));
+
+    // Once expired, a single new write sweeps all expired entries first.
+    tracker.record("m-fresh", &activity("ping", true, false), base + 500.0);
+    assert_eq!(tracker.stored_len(), 1);
+}

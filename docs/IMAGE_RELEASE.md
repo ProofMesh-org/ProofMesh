@@ -28,9 +28,9 @@ DEV 通道默认只验收。维护者确认预发发布窗口后，可将仓库 
 
 ### 正式通道
 
-发布版本随 `deploy/verifier/release-tag` 一同审查。`production.yml` 仅在该文件变更进入 `main` 时自动构建并推送新的不可变标签；未变更时复用已有镜像。手动 `workflow_dispatch` 限定在默认分支，`version_tag` 必须与 `deploy/verifier/release-tag` 及 `deploy/verifier/compose.yml` 一致，绝不覆盖已存在的不可变标签。
+发布版本随 `deploy/verifier/release-tag` 一同审查。`production.yml` 仅在该文件变更进入 `main` 时自动构建并推送新的不可变标签；未变更时复用已有镜像。手动 `workflow_dispatch` 限定在默认分支，`version_tag` 必须与 `deploy/verifier/release-tag` 及 `deploy/verifier/compose.yml` 一致，绝不覆盖已存在的不可变标签（旧 `:participant-v1` 渠道已按 DEC-29 退役，`:participant-v3` 为唯一参与者通道）。
 
-若 `production.yml` 已先一步推送同源不可变标签，在 `main` 上手动触发 `participant-v3.yml` 会以只读方式核验双架构索引、一致的 40 位 `org.opencontainers.image.revision`（须为当前 `main` 祖先且 4 个镜像输入文件无差异），通过后直接回读 digest 交给 `promote-stable` 提升稳定别名。
+若 `production.yml` 已先一步推送同源不可变标签，在 `main` 上手动触发 `participant-v3.yml` 会以只读方式核验双架构索引、一致的 40 位 `org.opencontainers.image.revision`（须为当前 `main` 祖先且 4 个镜像输入文件无差异），通过后直接回读 digest 交给 `promote-stable` 提升稳定别名。更换镜像时同步更新 Client 安装资源中的 Compose 版本。
 
 ### 稳定别名、可选自动升级与回滚
 
@@ -79,8 +79,8 @@ DEV 通道默认只验收。维护者确认预发发布窗口后，可将仓库 
 
 | 镜像 | 谁构建 | 触发方式 |
 | :--- | :--- | :--- |
-| `ghcr.io/proofmesh-org/proofmesh-verifier:participant-v3`（当前参与者发布镜像） | [`.github/workflows/participant-v3.yml`](../.github/workflows/participant-v3.yml) / [`production.yml`](../.github/workflows/production.yml) | PR 验收；合入 `main` 发布不可变标签并由 `workflow_dispatch` 提升别名 |
-| `ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1`（Lean + Mathlib 基础镜像层） | [`.github/workflows/participant-image.yml`](../.github/workflows/participant-image.yml) | 推 `verifier-image-v1-*` tag 构建候选；`participant-v1` 只在 `workflow_dispatch` 显式提升时移动 |
+| `ghcr.io/proofmesh-org/proofmesh-verifier:participant-v3`（当前唯一参与者发布通道） | [`.github/workflows/participant-v3.yml`](../.github/workflows/participant-v3.yml) / [`production.yml`](../.github/workflows/production.yml) | PR 验收；合入 `main` 发布不可变标签并由 `workflow_dispatch` 提升 `:participant-v3` 稳定别名 |
+| `ghcr.io/proofmesh-org/proofmesh-verifier:verifier-image-v1-*`（Lean 4.36 + Mathlib 基础层镜像，供 `deploy/verifier/Dockerfile` 按 digest 复用） | [`.github/workflows/participant-image.yml`](../.github/workflows/participant-image.yml) | 推 `verifier-image-v1-*` tag 构建并发布不可变双架构索引 digest；旧 `:participant-v1` 提升别名已退役（DEC-29） |
 | `basic` / `heavy` 两档验证镜像 | 人工 `docker buildx build` | 手动，**无 CI 流水线** |
 
 手动构建 `basic` / `heavy` 之前先跑静态契约检查：
@@ -148,44 +148,28 @@ docker buildx build \
 - 多架构可以 `--platform linux/amd64,linux/arm64` 加 `--push`，也可以每架构在本机原生构建。`docker buildx build` 默认只留构建缓存，单架构想在本机留下镜像须加 `--load`。
 - 推送后用 `docker buildx imagetools inspect <ref>` 记录每架构 digest。
 
-## 发布基础镜像层（`participant-v1`）
+## 发布 Lean 4.36 + Mathlib 基础层镜像（`participant-image.yml`）
 
-`participant-v1` 由 [`.github/workflows/participant-image.yml`](../.github/workflows/participant-image.yml) 发布，分两步：
-
-1. **推版本 tag = 构建候选**：工作流只发布不可变版本 tag（`verifier-image-v1-YYYYMMDD.N`），并把候选索引 digest 写入 Summary，**不会移动 `participant-v1`**。
-2. **显式提升**：通过 `workflow_dispatch` 先跑 `smoke` 作业，再将 `participant-v1` 指向已验收的版本 tag。
+> **DEC-29 说明**：旧版 `:participant-v1` 浮动别名与对应的 `workflow_dispatch` 提升流水线已退役。
+> [`.github/workflows/participant-image.yml`](../.github/workflows/participant-image.yml) 现仅负责构建并发布
+> 不可变 `verifier-image-v1-YYYYMMDD.N` 基础层索引 digest，供 [`deploy/verifier/Dockerfile`](../deploy/verifier/Dockerfile)
+> 通过 `FROM ghcr.io/proofmesh-org/proofmesh-verifier@sha256:...` 固定引用；面向参与者的唯一分发通道为
+> [`participant-v3.yml`](../.github/workflows/participant-v3.yml)（不可变 `participant-v3.x.y` 与稳定别名 `:participant-v3`）。
 
 ### 启用顺序
 
-维护者先将工作流交付至默认分支 `main`，随后才能为候选打标签。构建前会比对默认分支与候选提交的工作流文件，内容不一致时停止。提升必须填写实际测试过的索引 `expected_digest`（`sha256:` + 64 位小写十六进制）。
+维护者先通过正常发布流程将工作流交付至默认分支 `main`，确认 `deploy/production/release.json` 中的 `goldbach_baseline` 固定提交与 `lake-manifest.json` SHA-256 已审查合入，随后再为新基础层打标签。构建前会比对默认分支与候选提交的工作流文件，内容不一致时停止。
 
-### 第一步：构建候选（推版本 tag）
+### 构建并发布不可变基础层（推版本 tag）
 
 ```sh
 git tag verifier-image-v1-YYYYMMDD.N
 git push origin verifier-image-v1-YYYYMMDD.N
 ```
 
-工作流先由 `baseline` 作业解析公开 Goldbach 仓 `main` 的 HEAD 提交，再用原生 amd64（`ubuntu-24.04`）和 arm64（`ubuntu-24.04-arm`）runner 各构建一次 `deploy/Dockerfile.verifier` 的 `--target participant`（断网编译 `Nat.prime_two`），合并为双架构镜像索引并打上 `verifier-image-v1-YYYYMMDD.N`。`verify-anonymous` 作业在无凭据 runner 上匿名检验 `linux/amd64` + `linux/arm64` 索引。
+工作流先用 `baseline` 作业从 `deploy/production/release.json` 读取锁定的 `goldbach_baseline` 仓库、40 位提交与 `lake-manifest.json` SHA-256；再用原生 amd64（`ubuntu-24.04`）和 arm64（`ubuntu-24.04-arm`）runner 各构建一次 `deploy/Dockerfile.verifier` 的 `--target participant`（断网编译 `Nat.prime_two`）；`publish` 作业把两个架构的 digest 合并成不可变版本 tag `verifier-image-v1-YYYYMMDD.N`，并将索引 digest 及双架构 manifest digest 写入运行 Summary；`verify-anonymous` 作业在无凭据 runner（`permissions: {}`）上匿名读取该版本 tag 索引，确认 `linux` 平台集合恰好是 `amd64` + `arm64`。
 
-### 第二步：提升（`smoke` 作业自动执行，失败阻断）
-
-```sh
-gh workflow run participant-image.yml --ref main \
-  -f promote_version_tag=verifier-image-v1-YYYYMMDD.N \
-  -f expected_digest=sha256:<候选索引 digest>
-```
-
-`smoke` 作业校验 `expected_digest` 后，调用 `rust/tools/pm-tools/src/bin/release-smoke.rs` 执行三项检查：
-
-1. **Host 健康检查**（使用仓库 secret `SMOKE_HOST_URL` 与 `SMOKE_VERIFIER_TOKEN` 请求 `GET /api/health`）：`release-smoke.rs` 要求返回 JSON 中 `component == "pm-host"` 且 `version` 非空。注意：连接 PostgreSQL 16 运行中的 `pm-host`（`pm-service/src/live/mod.rs:410-422` 与 `pm-host/src/wiring/read.rs:28-45`）实际返回 `ok`、`version`、`api_mode`、`database_backend`、`backend`、`verifier_mode`、`roles`、`role`、`member_id`、`l1_sandbox`、`unsafe_host_l1`、`metacognition`（Planner 另带 `planner_can_approve_replan`），**不含 `component`**；仅未接库的 `HealthStatus::skeleton()`（`pm-domain/src/lib.rs:44-52`）或兼容桩返回 `component: "pm-host"`。
-2. **可选独立 Verifier 健康检查**：若配置 `SMOKE_VERIFIER_URL`（或 `--verifier-url`），请求独立 `pm-verifier-server` 的 `GET /healthz`，校验 `ok == true`。
-3. **无网络容器契约探针**（`--network=none --cap-drop=ALL --security-opt=no-new-privileges:true`）：按固定 `@sha256:<digest>` 依次执行：
-   - `pm-worker --version`（非空单行 UTF-8）；
-   - `pm-worker --bundle-info`（`schema >= 2`、`artifact == "pm-worker"`、`worker_version` 匹配且 `files.pm-worker` 含有效 `sha256` 与正数 `size`）；
-   - `pm-worker --healthcheck` 负向探针（无心跳文件时预期退出码 `1`）。
-
-本地复现 `release-smoke`：
+如需在本地或预发 Host 上校验某个候选 digest、可选独立 `pm-verifier-server` 的 `/healthz` 以及无网络容器契约探针（`--version`、`--bundle-info`、`--healthcheck`），可运行原生 `release-smoke` 驱动：
 
 ```sh
 cargo build --locked --manifest-path rust/Cargo.toml -p pm-tools --bin release-smoke
@@ -213,8 +197,8 @@ curl -fsS -H "Authorization: Bearer ${MEMBER_TOKEN:?}" "${PROOFMESH_URL:?}/api/h
   | jq '{ok, version, database_backend, backend, verifier_mode, l1_sandbox, unsafe_host_l1, roles}'
 ```
 
-- 已接库 `pm-host`（`pm-service/src/live/mod.rs:410-422`、`pm-host/src/wiring/read.rs:28-45`）：返回 `ok`、`version`、`api_mode`（`"headless"`）、`database_backend`（`"postgresql"`）、`backend`（`lean`/`mock`）、`verifier_mode`（`"remote"`）、`roles`、`role`、`member_id`、`l1_sandbox`、`unsafe_host_l1`、`metacognition`（Planner 另带 `planner_can_approve_replan`）。
-- 未接库桩 `HealthStatus::skeleton()`（`pm-domain/src/lib.rs:44-52`）：返回 `{ok, service, version, component: "pm-host", db_wired: false}`。
+- 已接库 `pm-host`（`pm-service/src/live/mod.rs`、`pm-host/src/wiring/read.rs`）：返回 `ok`、`version`、`api_mode`（`"headless"`）、`database_backend`（`"postgresql"`）、`backend`（`lean`/`mock`）、`verifier_mode`（`"remote"`）、`roles`、`role`、`member_id`、`l1_sandbox`、`unsafe_host_l1`、`metacognition`（Planner 另带 `planner_can_approve_replan`）。
+- 仅返回 `{"ok": true}` 而无 `api_mode`/`database_backend` 的是独立 `pm-verifier-server` `/healthz`。
 
 ### `pm-worker` 制品校验与回滚核对
 
@@ -234,12 +218,14 @@ curl -fsS -H "Authorization: Bearer ${MEMBER_TOKEN:?}" "${PROOFMESH_URL:?}/api/h
 
 `--bundle-info` 仅描述二进制自身属性，不认证下载来源；按发布清单选型时可使用 `pm-tools` 中的 `select-personal-worker`。
 
+发布门禁顺序固定为：构建不可变 `participant-v3.x.y` → 双架构 E2E 验收（`production.yml` / `participant-v3.yml`）→ 通过后通过 `promote-stable` 提升唯一稳定别名 `:participant-v3`（旧 `:participant-v1` 通道与 `--probe-host` 均已按 DEC-29 退役）。
+
 ### 校验镜像 digest
 
 参与者镜像体积超过 3 GB，拉取前后建议核对索引与平台清单 digest：
 
 ```sh
-IMAGE_REF=ghcr.io/proofmesh-org/proofmesh-verifier:participant-v3.4.0
+IMAGE_REF=ghcr.io/proofmesh-org/proofmesh-verifier:participant-v3
 docker pull "$IMAGE_REF"
 docker inspect --format='{{index .RepoDigests 0}}' "$IMAGE_REF"
 docker buildx imagetools inspect ghcr.io/proofmesh-org/proofmesh-verifier@<索引 digest>
@@ -316,7 +302,7 @@ cargo test --locked --manifest-path independent-verifier/Cargo.toml -p pm-worker
 - **arm64 真实编译**：参与者镜像走原生 `ubuntu-24.04-arm` runner；单机 QEMU 跨架构构建极慢，须在真机或 runner 实测。
 - **GHCR 推送与匿名拉取**：验证包可见性为 Public 且 `linux/amd64` + `linux/arm64` 索引完整。
 - **heavy 预热树与真实 Lean 上下文**：`prewarmed` 目录非空且目标模块存在于 `lake-manifest.json` 对应版本。
-- **端到端 Compose 与真实 Lean 验收**：由 `scripts/e2e_participant.py` 在真机或 Actions  runner 上验证。
+- **participant-v3 端到端 Compose 与真实 Lean 验收**：必须通过 `participant-v3.yml` / `production.yml` 中的 `scripts/e2e_participant.py` 在真机或 Actions runner 上验证（旧 `:participant-v1` 通道已退役）。
 
 ## 常见失败
 

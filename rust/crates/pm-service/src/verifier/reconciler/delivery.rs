@@ -3,7 +3,7 @@
 use super::{contract_identifier, ExternalVerifierBridge};
 use crate::verifier::{
     client::{TrustedJobStatus, VerifierRequestEnvelope},
-    lanes::{assemble_delivery_lean, build_tier, specialized},
+    lanes::{assemble_delivery_lean, assemble_delivery_runner, build_tier, is_specialized_lean},
 };
 use pm_data::ExternalVerifierRepository;
 use pm_domain::{DeliveryVerificationCandidate, DomainError};
@@ -62,8 +62,11 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             return 0;
         };
         let project = self.delivery_project.as_deref();
-        if (specialized(trusted_cap) && project.is_none())
-            || (project.is_some() && !specialized(trusted_cap) && trusted_cap != "lean4:l1")
+        if (is_specialized_lean(trusted_cap) && project.is_none())
+            || (project.is_some()
+                && trusted_cap.starts_with("lean4:")
+                && !is_specialized_lean(trusted_cap)
+                && !crate::verifier::is_lean_l1_capability(trusted_cap))
         {
             return 0;
         }
@@ -196,7 +199,9 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             }
             let req = envelope(&cand, trusted_env, &cand.delivery_content_sha256);
             let request_id = req.request_id.clone();
-            let dispatch_res = if req.capability == "lean4:l1" || specialized(&req.capability) {
+            let dispatch_res = if crate::verifier::is_lean_l1_capability(&req.capability)
+                || is_specialized_lean(&req.capability)
+            {
                 match assemble_delivery_lean(
                     req,
                     &cand.delivery_kind,
@@ -226,8 +231,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     }
                 }
             } else if req.capability.starts_with("lean4:") {
-                // Glue requires a decomposition context. Never downgrade an
-                // unknown Lean capability to a generic Runner request.
+                // Never downgrade an unknown Lean capability to a generic Runner request.
                 return self
                     .record_v4_outcome(
                         &cand.project_id,
@@ -239,7 +243,29 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     )
                     .await;
             } else {
-                self.api.enqueue_trusted_request(&req).await.map(|_| req)
+                match assemble_delivery_runner(req, &cand.work_spec, &cand.content) {
+                    Ok(Some(payload)) => self
+                        .api
+                        .enqueue_trusted_runner(&payload)
+                        .await
+                        .map(|_| payload.request),
+                    Ok(None) | Err(_) => {
+                        tracing::warn!(
+                            project_id = %cand.project_id, delivery_id = %cand.delivery_id,
+                            "no matching runner_v1 work spec input; keeping delivery unverified"
+                        );
+                        return self
+                            .record_v4_outcome(
+                                &cand.project_id,
+                                &cand.delivery_id,
+                                "skipped",
+                                "unverified",
+                                None,
+                                None,
+                            )
+                            .await;
+                    }
+                }
             };
 
             match dispatch_res {

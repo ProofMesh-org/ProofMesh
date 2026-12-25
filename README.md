@@ -88,7 +88,7 @@ independent-verifier/target/release/pm-worker --version
 
 本地健康检查为 `GET http://127.0.0.1:8787/api/health`（`cargo run -p pm-host` 的默认监听；部署模板 `deploy/pm-host.env.example` 用 8788）。未设置 `PROOFMESH_CAPABILITIES` 时默认只启用 `core-read` 六组只读路由（`health,runtime,live,tiers,notices,tasks`），`/mcp`、`metrics` 与 `planner` 需设 `PROOFMESH_CAPABILITIES=core`（使用项目研究台可设为 `core,projects`）；`pm-host` 没有匿名模式，启动前需提供 `PROOFMESH_RUST_HOST_TOKEN`（或 `PROOFMESH_RUST_MEMBER_TOKENS`）。成员接入与授权见[接入指南](docs/MEMBER_ONBOARDING.md)。运行 `cargo test --manifest-path rust/Cargo.toml --workspace` 与 `pytest -q` 可校验核心契约与 PostgreSQL 16 迁移。
 
-同域部署通过 Caddy（[Caddyfile.example](deploy/Caddyfile.example) 的 `PROOFMESH_WEB_UPSTREAM`）反代独立 Web 服务；GitHub 网页登录与设备流由 `pm-host` 原生提供（启用 `PROOFMESH_RUST_GITHUB_LOGIN=true` 并配置 GitHub App 凭据）；可通过 `PROOFMESH_RUST_CLIENT_ARTIFACTS=true`（配合 `PROOFMESH_INSTALLER_ORIGIN` 或 `PROOFMESH_ORIGIN`）声明客户端安装制品已由上游静态/Web 服务托管（`pm-host` 仅将 `/install.sh`、`/install.ps1` 重定向到 `/client/v3/*`），未开启的路径统一返回 `route_not_taken_over`。参见 [Caddy 配置](deploy/Caddyfile.example) 与 [Host 接口契约](docs/INTERFACE_CONTRACT.md)。
+同域部署通过 Caddy（[Caddyfile.example](deploy/Caddyfile.example) 的 `PROOFMESH_WEB_UPSTREAM`）反代独立 Web 服务；GitHub 网页登录与设备流由 `pm-host` 原生提供（启用 `PROOFMESH_RUST_GITHUB_LOGIN=true` 并配置 GitHub App 凭据）；可通过 `PROOFMESH_RUST_CLIENT_ARTIFACTS=true`（配合 `PROOFMESH_INSTALLER_ORIGIN` 或 `PROOFMESH_ORIGIN`）声明客户端安装制品已由上游静态/Web 服务托管（`pm-host` 仅将 `/install.sh`、`/install.ps1` 重定向到 `/client/v3/*`），未挂载的能力组或已退役路径统一返回 HTTP 404（`route_not_taken_over` / `route_retired`），不再存在外部 Python fallback 上游。参见 [Caddy 配置](deploy/Caddyfile.example)、[pm-host.env.example](deploy/pm-host.env.example) 与 [Host 接口契约](docs/INTERFACE_CONTRACT.md)。
 
 ## 核心架构
 

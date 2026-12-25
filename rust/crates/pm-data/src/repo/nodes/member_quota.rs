@@ -63,7 +63,7 @@ pub(super) async fn lock_member(
 ) -> Result<(), DataError> {
     sqlx::query(
         "SELECT pg_advisory_xact_lock(\
-         hashtext('pm_member_lease'), hashtext(current_schema() || ':' || $1))",
+         hashtext('pm_member_lease'), hashtext(current_schema() || ':' || lower($1)))",
     )
     .bind(member)
     .execute(&mut *db)

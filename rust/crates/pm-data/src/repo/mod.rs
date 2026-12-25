@@ -6,7 +6,7 @@ mod contribution;
 mod external_verifier;
 mod live_cache;
 mod merge;
-pub use merge::{MergeNode, MergeTask};
+pub use merge::{MergeLockGuard, MergeNode, MergeRetryRecord, MergeTask, MergeTaskRepository};
 mod nodes;
 mod planner;
 mod projects;

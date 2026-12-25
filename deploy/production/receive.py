@@ -45,7 +45,8 @@ def read(path):
 
 def unpack(stream, dest):
     """Accept regular files only. Never extract links, metadata or absolute paths."""
-    require_space(dest, MAX_RELEASE_BYTES)
+    dest_resolved = Path(dest).resolve(strict=True)
+    require_space(dest_resolved, MAX_RELEASE_BYTES)
     remaining = MAX_RELEASE_BYTES
     with tarfile.open(fileobj=stream, mode="r|gz") as archive:
         for count, item in enumerate(archive, 1):
@@ -56,20 +57,32 @@ def unpack(stream, dest):
                 raise ValueError("unsafe archive path")
             if item.isdir():
                 continue
+            if not item.isfile() or item.issym() or item.islnk() or item.size < 0:
+                raise ValueError("invalid release entry or size")
             remaining -= item.size
-            if not item.isfile() or item.size < 0 or remaining < 0:
+            if remaining < 0:
                 raise ValueError("invalid release entry or size")
             if name.parts[0] not in {"web", "client", "worker"} and str(name) not in {
                 "bin/pm-host", "bin/pm-host.sha256", "release.json", "manifest.json"
             }:
                 raise ValueError("unexpected release entry")
-            require_space(dest, item.size)
-            path = dest / name
+            require_space(dest_resolved, item.size)
+            path = dest_resolved / name
             path.parent.mkdir(parents=True, exist_ok=True)
+            src = archive.extractfile(item)
+            if src is None:
+                raise ValueError("invalid release entry or size")
+            copied = 0
             with path.open("xb") as out:
-                shutil.copyfileobj(archive.extractfile(item), out)
-    (dest / "bin/pm-host").chmod(0o755)
-    native_worker = dest / "worker/pm-worker"
+                while chunk := src.read(1024 * 1024):
+                    copied += len(chunk)
+                    if copied > item.size:
+                        raise ValueError("release entry size mismatch")
+                    out.write(chunk)
+    if any(p.is_symlink() for p in dest_resolved.rglob("*")):
+        raise ValueError("symbolic links are not allowed in release")
+    (dest_resolved / "bin/pm-host").chmod(0o755)
+    native_worker = dest_resolved / "worker/pm-worker"
     if native_worker.is_file():
         native_worker.chmod(0o755)
 
@@ -337,10 +350,16 @@ def component_lock(component):
             fcntl.flock(lock, fcntl.LOCK_UN)
 
 
-def activate(component, target):
+def activate(component, target, *, expected_current=None):
     with component_lock(component):
         link = BASE / component
         old = link.resolve(strict=True)
+        if component == "host" and expected_current is not None:
+            live_current = read(old / "release.json")["engine"]
+            if live_current != expected_current:
+                raise RuntimeError(
+                    f"production host advanced concurrently ({expected_current} -> {live_current})"
+                )
         web_link = BASE / "web"
         manage_web = component == "assets" and web_link.is_symlink()
         old_web = web_link.resolve(strict=True) if manage_web else None
@@ -402,11 +421,24 @@ def retention_report():
     # Always retain the three newest of each, even if rollback links are older.
     old = sorted(releases, key=lambda p: p.stat().st_mtime_ns, reverse=True)[3:]
     dumps = sorted(backups, key=lambda p: int(p.name.split("-")[0]), reverse=True)[3:]
+    legacy_host_releases = []
+    legacy_dir = BASE / "host-releases"
+    if legacy_dir.is_dir() and not legacy_dir.is_symlink():
+        legacy_entries = [
+            p for p in legacy_dir.iterdir()
+            if not p.is_symlink() and p.is_dir()
+        ]
+        legacy_host_releases = [
+            p.name
+            for p in sorted(legacy_entries, key=lambda p: p.stat().st_mtime_ns, reverse=True)
+            if p.resolve() not in protected
+        ]
     return {
         "free_bytes": shutil.disk_usage(BASE).free,
         "reserve_bytes": RESERVE_BYTES,
         "review_releases": [p.name for p in old if p.resolve() not in protected],
         "review_backups": [p.name for p in dumps],
+        "review_legacy_host_releases": legacy_host_releases,
     }
 
 
@@ -421,9 +453,11 @@ def receive(command, stream):
         raise ValueError("invalid release identity")
     target = BASE / "releases" / sha
     if action == "assets":
-        if current != sha or host.resolve() != target:
-            raise RuntimeError("refusing assets for an inactive host")
-        verify("host", target)
+        with component_lock("host"):
+            live_current = read(host / "release.json")["engine"]
+            if live_current != sha or host.resolve() != target:
+                raise RuntimeError("refusing assets for an inactive host")
+            verify("host", target)
         activate("assets", target)
         return
     if action != "host" or previous != current:
@@ -445,12 +479,12 @@ def receive(command, stream):
         # A failed schema check or incomplete backup must not leave a new release.
         if host.resolve() != target:
             check_smoke_identity()
-        if current != sha:
+        if current != sha or host.resolve() != target:
             preflight(stage)
             require_space(target.parent)
         if not target.exists():
             stage.rename(target)
-    activate("host", target)
+    activate("host", target, expected_current=current)
 
 
 if __name__ == "__main__":

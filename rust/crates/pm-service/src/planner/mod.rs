@@ -184,15 +184,31 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
                 "planner task creation disabled by host".into(),
             ));
         }
-        let mut owner_planner = input.owner_planner.clone();
-        if actor.role == "planner" && owner_planner.is_none() {
+        let owner_planner = if actor.role == "planner" {
             if let Some(member) = actor.member_id.as_deref() {
-                owner_planner = Some(member.to_string());
+                let canonical_member = validate_planner_member_id(member)?;
+                if let Some(requested) = input.owner_planner.as_deref() {
+                    let validated = validate_planner_member_id(requested)?;
+                    if !validated.eq_ignore_ascii_case(&canonical_member) {
+                        return Err(DomainError::Forbidden(
+                            "named planner cannot assign owner_planner to another member".into(),
+                        ));
+                    }
+                }
+                Some(canonical_member)
+            } else {
+                input
+                    .owner_planner
+                    .as_deref()
+                    .map(validate_planner_member_id)
+                    .transpose()?
             }
-        }
-        let owner_planner = match owner_planner {
-            Some(o) => Some(validate_planner_member_id(&o)?),
-            None => None,
+        } else {
+            input
+                .owner_planner
+                .as_deref()
+                .map(validate_planner_member_id)
+                .transpose()?
         };
         let mut co_planners = Vec::new();
         let mut co_seen = BTreeSet::new();
@@ -646,6 +662,10 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
                 "child_spec.statement",
                 false,
             )?;
+            crate::mcp::skeleton::check_child_statement_attributes(
+                &child.statement,
+                "child_spec.statement",
+            )?;
         }
 
         let Some(verifier) = &self.external_verifier else {
@@ -768,6 +788,10 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
                 "child_spec.statement",
                 false,
             )?;
+            crate::mcp::skeleton::check_child_statement_attributes(
+                &child.statement,
+                "child_spec.statement",
+            )?;
         }
 
         let Some(verifier) = &self.external_verifier else {
@@ -822,6 +846,42 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
                     now,
                 },
             )
+            .await
+    }
+
+    /// Review a count counterexample attached to the active node version (`C-012` / `C-064`).
+    pub async fn review_count_counterexample(
+        &self,
+        actor: &PlannerActor,
+        req: &ReviewCountCounterexampleRequest,
+    ) -> Result<ReviewCountCounterexampleResult, DomainError> {
+        if !matches!(actor.role.as_str(), "planner" | "admin") {
+            return Err(DomainError::Forbidden("planner role required".into()));
+        }
+        let node_id = req.node_id.trim();
+        if node_id.is_empty() {
+            return Err(DomainError::BadRequest("node_id is required".into()));
+        }
+        if req.failure_id <= 0 {
+            return Err(DomainError::BadRequest(
+                "failure_id must be a positive integer".into(),
+            ));
+        }
+        let trimmed = req.review_note.trim();
+        if trimmed.is_empty() || trimmed.len() > 2048 {
+            return Err(DomainError::BadRequest(
+                "review_note must be non-empty and at most 2048 bytes".into(),
+            ));
+        }
+        let normalized = ReviewCountCounterexampleRequest {
+            node_id: node_id.to_string(),
+            failure_id: req.failure_id,
+            confirm: req.confirm,
+            review_note: trimmed.to_string(),
+            now: req.now,
+        };
+        self.repo
+            .review_count_counterexample(actor, &normalized)
             .await
     }
 }

@@ -2,6 +2,7 @@
 //! collaboration domain models (pure, I/O-free).
 
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 
 /// Active node lease returned by `claim_node` / `claim_next_node`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -269,6 +270,8 @@ pub struct PostNoteRequest {
     pub node_id: Option<String>,
     pub author_member: String,
     pub author_role: String,
+    #[serde(default)]
+    pub actor_member_id: Option<String>,
     pub kind: String,
     pub authority: String,
     pub content: String,
@@ -498,6 +501,75 @@ pub struct CommitDecompositionOutcome {
     pub replayed: bool,
 }
 
+fn attach_verifier_worker_id(mut payload: Value, worker_id: Option<&str>) -> String {
+    if let Some(wid) = worker_id {
+        payload["verifier_worker_id"] = json!(wid);
+    }
+    payload.to_string()
+}
+
+/// Pure wire-envelope formatter for settled leaf-proof external verification jobs (`C-062`).
+pub fn format_verified_proof_job_result(
+    outcome: Result<&CommitVerifiedProofOutcome, &str>,
+    submission_id: &str,
+    verifier_worker_id: Option<&str>,
+) -> String {
+    let payload = match outcome {
+        Ok(outcome) => json!({
+            "ok": true,
+            "verified": true,
+            "trusted": true,
+            "compiler_checked": true,
+            "node_id": outcome.node_id,
+            "task_id": outcome.task_id,
+            "version": outcome.version,
+            "lease_epoch": outcome.lease_epoch,
+            "status": outcome.status,
+            "task_ready_for_merge": outcome.task_ready_for_merge,
+            "merge_version": outcome.merge_version,
+            "replayed": outcome.replayed,
+            "submission_id": submission_id,
+        }),
+        Err(msg) => json!({
+            "ok": false,
+            "verified": false,
+            "trusted": true,
+            "compiler_checked": true,
+            "execution_class": "LEASE_CONFLICT",
+            "retryable": false,
+            "error": msg,
+            "submission_id": submission_id,
+        }),
+    };
+    attach_verifier_worker_id(payload, verifier_worker_id)
+}
+
+/// Pure wire-envelope formatter for settled decomposition external verification jobs (`C-062`).
+pub fn format_decomposition_job_result(
+    outcome: Result<&CommitDecompositionOutcome, &str>,
+    verifier_worker_id: Option<&str>,
+) -> String {
+    let payload = match outcome {
+        Ok(outcome) => json!({
+            "ok": true,
+            "verified": true,
+            "trusted": true,
+            "compiler_checked": true,
+            "decomposition": outcome,
+        }),
+        Err(msg) => json!({
+            "ok": false,
+            "verified": false,
+            "trusted": true,
+            "compiler_checked": true,
+            "execution_class": "LEASE_CONFLICT",
+            "retryable": false,
+            "error": msg,
+        }),
+    };
+    attach_verifier_worker_id(payload, verifier_worker_id)
+}
+
 /// Frozen import scope for a single task (`get_allowed_import_signatures`, `search_task_imports`, `search_toolkit_catalog`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskScopeRecord {
@@ -521,7 +593,43 @@ pub struct SearchVerifiedLemmasQuery {
     pub tag: Option<String>,
     pub only_merged: bool,
     pub include_proof: bool,
-    pub limit: usize,
+    pub candidate_limit: i64,
+}
+
+/// Typed request for bare version-fenced node reset (`replan_node`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResetNodeReplanRequest {
+    pub node_id: String,
+    pub now: f64,
+}
+
+/// Typed result returned by `PlannerWriteRepository::replan_node`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResetNodeReplanResult {
+    pub node_id: String,
+    pub version: i32,
+    pub status: String,
+    pub replanned_at: f64,
+}
+
+/// Typed request for reviewing a count counterexample attached to the active node version.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReviewCountCounterexampleRequest {
+    pub node_id: String,
+    pub failure_id: i64,
+    pub confirm: bool,
+    pub review_note: String,
+    pub now: f64,
+}
+
+/// Typed result returned by `PlannerWriteRepository::review_count_counterexample`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewCountCounterexampleResult {
+    pub node_id: String,
+    pub version: i32,
+    pub failure_id: i64,
+    pub disposition: String,
+    pub status: String,
 }
 
 /// Cluster-verified Lean lemma projection returned by `search_verified_lemmas`.

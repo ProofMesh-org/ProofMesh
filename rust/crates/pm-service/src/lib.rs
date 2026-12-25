@@ -10,6 +10,7 @@ pub mod live;
 pub mod mcp;
 pub mod metrics;
 pub mod planner;
+pub mod planning;
 pub mod presence;
 pub mod projects;
 pub mod verifier;
@@ -86,11 +87,11 @@ impl<R: Clone + pm_data::AuthRepository + pm_data::TaskRepository, S> ServiceReg
     }
 }
 use pm_data::SystemRepository;
-use pm_domain::{DomainError, HealthStatus, RuntimeInfo};
+use pm_domain::{DomainError, RuntimeInfo};
 
 /// Control-plane service boundary consumed by `pm-router`.
 pub trait HostService: Send + Sync {
-    fn health(&self) -> HealthStatus;
+    fn is_wired(&self) -> bool;
     fn runtime(&self) -> Result<RuntimeInfo, DomainError>;
 }
 
@@ -107,10 +108,8 @@ impl<R> DefaultHostService<R> {
 }
 
 impl<R: SystemRepository> HostService for DefaultHostService<R> {
-    fn health(&self) -> HealthStatus {
-        let mut status = HealthStatus::skeleton();
-        status.db_wired = self.repo.is_wired();
-        status
+    fn is_wired(&self) -> bool {
+        self.repo.is_wired()
     }
 
     fn runtime(&self) -> Result<RuntimeInfo, DomainError> {
@@ -127,9 +126,7 @@ mod tests {
     #[test]
     fn unwired_service_reports_unwired_health_and_503_runtime() {
         let service = DefaultHostService::new(UnwiredRepository);
-        let health = service.health();
-        assert!(health.ok);
-        assert!(!health.db_wired);
+        assert!(!service.is_wired());
         assert!(matches!(
             service.runtime(),
             Err(DomainError::ServiceUnavailable(_))
@@ -151,7 +148,7 @@ mod tests {
             endpoints: RuntimeEndpoints::default(),
         };
         let service = DefaultHostService::new(MockSystemRepository::new(expected.clone()));
-        assert!(service.health().db_wired);
+        assert!(service.is_wired());
         assert_eq!(service.runtime().expect("runtime"), expected);
     }
 }

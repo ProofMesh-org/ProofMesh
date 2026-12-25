@@ -25,6 +25,11 @@ pub struct NoticeFeedQuery {
     pub unread_only: bool,
     pub member: Option<String>,
     pub latest: bool,
+    /// When true, agent notice reads record `global_receipts` delivery rows.
+    /// HTTP `GET /api/notices` keeps this `false` (strictly read-only); MCP
+    /// `POST /mcp` (`list_global_notices` / `prover_broadcasts`) sets `true`.
+    #[serde(default)]
+    pub record_delivery: bool,
 }
 
 impl Default for NoticeFeedQuery {
@@ -36,6 +41,7 @@ impl Default for NoticeFeedQuery {
             unread_only: false,
             member: None,
             latest: true,
+            record_delivery: false,
         }
     }
 }

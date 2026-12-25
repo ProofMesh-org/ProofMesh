@@ -2,28 +2,14 @@ use super::*;
 
 /// Builds the full service graph, router, and optional Phase 2 background tasks
 /// (single-active `LeaseReclaimer` and opt-in loops).
-pub async fn build_host_runtime(
-    config: &HostConfig,
-    #[cfg(unix)] event_archive: Option<Arc<std::sync::Mutex<pm_host::archive::Archive>>>,
-) -> Result<HostRuntime, String> {
-    build_with_github(
-        config,
-        #[cfg(unix)]
-        event_archive,
-        None,
-    )
-    .await
+pub async fn build_host_runtime(config: &HostConfig) -> Result<HostRuntime, String> {
+    build_with_github(config, None).await
 }
 
 async fn build_with_github(
     config: &HostConfig,
-    #[cfg(unix)] event_archive: Option<Arc<std::sync::Mutex<pm_host::archive::Archive>>>,
     github: Option<Arc<dyn GitHubWebApi>>,
 ) -> Result<HostRuntime, String> {
-    #[cfg(unix)]
-    if event_archive.is_some() && (!config.background_tasks || config.database_url.is_none()) {
-        return Err("event consumer requires PostgreSQL and background tasks".into());
-    }
     let router_telemetry = Arc::new(RouterTelemetry::new());
 
     let wired = match &config.database_url {
@@ -31,9 +17,12 @@ async fn build_with_github(
             let mcp_config = load_mcp_config(config)?;
             let mut pg_pool_config = pool_config(config, dsn);
             pg_pool_config.read_max_connections = config.pg_read_max_connections;
-            let pool = PgPoolHandle::connect(&pg_pool_config)
-                .await
-                .map_err(|error| format!("failed to connect to PostgreSQL: {error}"))?;
+            let pool = if config.pg_schema.is_some() {
+                PgPoolHandle::connect_isolated(&pg_pool_config).await
+            } else {
+                PgPoolHandle::connect(&pg_pool_config).await
+            }
+            .map_err(|error| format!("failed to connect to PostgreSQL: {error}"))?;
             let channel = queue_channel_for_schema(config.pg_schema.as_deref());
             let repositories = PgRepositories::new(pool.clone()).with_notify_channel(channel);
             verify_startup_schema_migrations(repositories.clone()).await?;
@@ -92,7 +81,22 @@ async fn build_with_github(
                     );
                 }
             }
+            let verifier_pool_client = registry.live.verifier_pool_client();
+            let live_import_evidence: Option<Arc<dyn pm_service::workbench::ImportEvidence>> =
+                verifier_pool_client.as_ref().map(|pool| {
+                    Arc::new(pool.import_evidence())
+                        as Arc<dyn pm_service::workbench::ImportEvidence>
+                });
+            if let Some(evidence) = live_import_evidence.clone() {
+                registry = registry.with_import_evidence(evidence);
+            }
             let registry = Arc::new(registry);
+            let operator_settings = Arc::new(AdminSettingsService::new(
+                repositories.clone(),
+                config.planner_can_create_tasks,
+            ));
+            let host_settings: Arc<dyn SettingsControlService> =
+                Arc::new(HostSettingsService::new(operator_settings.clone()));
             let member_overrides = Arc::new(MemberOverrideIndex::new(
                 registry.live.tier_snapshot().digest.clone(),
                 override_members,
@@ -107,6 +111,7 @@ async fn build_with_github(
                         metacognition: config.metacognition,
                     },
                 )
+                .with_settings(host_settings.clone())
                 .with_member_overrides(member_overrides),
             );
 
@@ -127,6 +132,8 @@ async fn build_with_github(
             // Build all clients before spawning any task. Dedicated sweeps
             // prevent a stopped heavy queue from blocking L1 or MCP polling.
             let mut delivery_bridges = Vec::new();
+            let mut project_wakes: BTreeMap<String, Vec<Arc<tokio::sync::Notify>>> =
+                BTreeMap::new();
             for (project, ext) in &config.delivery_verifiers {
                 let client = pm_service::verifier::HttpExternalVerifier::new(ext.clone())?;
                 let bridge = pm_service::verifier::ExternalVerifierBridge::new(
@@ -134,7 +141,12 @@ async fn build_with_github(
                     Arc::new(client),
                 )
                 .for_delivery_project(project.clone());
-                delivery_bridges.push((Arc::new(bridge), ext.reconcile_interval));
+                let wake = Arc::new(tokio::sync::Notify::new());
+                project_wakes
+                    .entry(project.clone())
+                    .or_default()
+                    .push(wake.clone());
+                delivery_bridges.push((Arc::new(bridge), ext.reconcile_interval, wake));
             }
 
             let host_telemetry = Arc::new(HostTelemetry::new(
@@ -144,25 +156,6 @@ async fn build_with_github(
             let background = if config.background_tasks {
                 let (shutdown_tx, shutdown_rx) = watch::channel(false);
                 let mut handles = Vec::new();
-                #[cfg(unix)]
-                let consumer = event_archive.map(|sink| {
-                    let db = pool.clone();
-                    let mut stop = shutdown_rx.clone();
-                    tokio::spawn(async move {
-                        loop {
-                            tokio::select! {
-                                _ = stop.changed() => break,
-                                _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
-                            }
-                            if pm_host::archive::delivery::drain_batch(&db, sink.clone(), 32)
-                                .await
-                                .is_err()
-                            {
-                                tracing::warn!("event outbox batch failed");
-                            }
-                        }
-                    })
-                });
                 let reclaimer_handle = spawn_reclaimer_loop(
                     repositories.clone(),
                     config.reclaim_interval,
@@ -195,16 +188,36 @@ async fn build_with_github(
                         shutdown_rx.clone(),
                     ));
                 }
-                for (bridge, interval) in delivery_bridges {
+                for (bridge, interval, wake) in delivery_bridges {
                     handles.push(spawn_verifier_reconciler_loop(
                         bridge,
                         interval,
-                        Arc::new(tokio::sync::Notify::new()),
+                        wake,
                         shutdown_rx.clone(),
                     ));
                 }
-                #[cfg(unix)]
-                let handles = handles.into_iter().chain(consumer).collect();
+                if let Some(pool_client) = verifier_pool_client.clone() {
+                    let mut stop = shutdown_rx.clone();
+                    handles.push(tokio::spawn(async move {
+                        tokio::select! {
+                            _ = stop.changed() => return,
+                            _ = pool_client.refresh_import_evidence() => {}
+                        }
+                        let mut timer = tokio::time::interval(Duration::from_secs(5));
+                        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                        timer.tick().await;
+                        loop {
+                            tokio::select! {
+                                _ = stop.changed() => break,
+                                _ = timer.tick() => {}
+                            }
+                            if *stop.borrow() {
+                                break;
+                            }
+                            pool_client.refresh_import_evidence().await;
+                        }
+                    }));
+                }
                 BackgroundTasks::new(shutdown_tx, handles)
             } else {
                 if verifier_bridge.is_some() || !delivery_bridges.is_empty() {
@@ -220,13 +233,14 @@ async fn build_with_github(
             let metrics: Arc<dyn MetricsService> =
                 Arc::new(HostMetricsService::new(metrics_svc, host_telemetry));
 
-            let operator_settings = Arc::new(AdminSettingsService::new(
-                repositories.clone(),
-                config.planner_can_create_tasks,
-            ));
             let mut planner_tools =
                 RepositoryPlannerTools::new(repositories.clone(), &config.backend)
                     .with_workbench(registry.workbench.clone())
+                    .with_leaderboard_context(
+                        registry
+                            .live
+                            .leaderboard_context(pm_router::DEFAULT_ONLINE_WINDOW_SECONDS),
+                    )
                     .with_verifier_pool(registry.live.verifier_pool_client());
             if let Some((ref bridge, _, _)) = verifier_bridge {
                 planner_tools = planner_tools.with_external_verifier(bridge.clone());
@@ -242,6 +256,9 @@ async fn build_with_github(
             }
             mcp_config.model_tiers = registry.live.model_tier_catalog();
             mcp_config = mcp_config.with_presence_tracker(presence_tracker);
+            if let Some(evidence) = live_import_evidence {
+                mcp_config = mcp_config.with_import_evidence(evidence);
+            }
             let mcp_svc = Arc::new(McpService::new(repositories.clone(), mcp_config));
             let mcp: Arc<dyn McpControlService> = Arc::new(HostMcpService::new(
                 auth_svc.clone(),
@@ -295,20 +312,28 @@ async fn build_with_github(
                 repositories.clone(),
                 operator_settings.clone(),
                 config.mcp_lease_ttl,
+                config.dispatch_guard_ttl,
             );
             let external_verifier_runtime: Option<
                 Arc<dyn pm_service::verifier::ExternalVerifierRuntime>,
             > = verifier_bridge.as_ref().map(|(bridge, _, _)| {
                 bridge.clone() as Arc<dyn pm_service::verifier::ExternalVerifierRuntime>
             });
-            if let Some((_, _, wake)) = verifier_bridge {
-                projects_svc = projects_svc.with_on_delivery_submitted(Arc::new(move || {
-                    wake.notify_one();
-                }));
+            let default_wake = verifier_bridge.map(|(_, _, wake)| wake);
+            if default_wake.is_some() || !project_wakes.is_empty() {
+                projects_svc =
+                    projects_svc.with_on_delivery_submitted(Arc::new(move |project_id: &str| {
+                        if let Some(wakes) = project_wakes.get(project_id) {
+                            for wake in wakes {
+                                wake.notify_one();
+                            }
+                        }
+                        if let Some(wake) = &default_wake {
+                            wake.notify_one();
+                        }
+                    }));
             }
             let projects = Arc::new(projects_svc);
-            let host_settings: Arc<dyn SettingsControlService> =
-                Arc::new(HostSettingsService::new(operator_settings));
             let planner_svc = Arc::new(
                 PlannerWriteService::new(repositories)
                     .with_planner_can_create_tasks(config.planner_can_create_tasks)
@@ -397,13 +422,9 @@ async fn build_with_github(
 
 #[cfg(test)]
 pub async fn build_host_router(config: &HostConfig) -> Result<Router, String> {
-    build_host_runtime(
-        config,
-        #[cfg(unix)]
-        None,
-    )
-    .await
-    .map(|runtime| runtime.router)
+    build_host_runtime(config)
+        .await
+        .map(|runtime| runtime.router)
 }
 
 #[cfg(test)]
@@ -411,12 +432,7 @@ pub async fn build_host_router_with_github(
     config: &HostConfig,
     github: Arc<dyn GitHubWebApi>,
 ) -> Result<Router, String> {
-    build_with_github(
-        config,
-        #[cfg(unix)]
-        None,
-        Some(github),
-    )
-    .await
-    .map(|runtime| runtime.router)
+    build_with_github(config, Some(github))
+        .await
+        .map(|runtime| runtime.router)
 }

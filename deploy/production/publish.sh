@@ -6,6 +6,7 @@ set -euo pipefail
 : "${DEPLOY_KEY:?}" "${KNOWN_HOSTS:?}" "${DEPLOY_HOST:?}" "${DEPLOY_USER:?}" "${CLIENT_TOKEN:?}"
 [[ "$DEPLOY_USER" =~ ^[a-z_][a-z0-9_-]*$ && "$DEPLOY_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
 work=$(mktemp -d "$RUNNER_TEMP/release.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
 umask 077
 printf '%s\n' "$DEPLOY_KEY" > "$work/key"
 printf '%s\n' "$KNOWN_HOSTS" > "$work/hosts"
@@ -38,7 +39,11 @@ bash scripts/check_verifier_lanes.sh "$expected_lanes" "$live" --validate-only
 tar -xOf "$kit" ./bundle.json | jq -e --arg engine "$GITHUB_SHA" \
   --arg verifier "$(jq -er .verifier.commit tests/cross_repo/workbenches-v1.json)" \
   '.engine == $engine and .verifier == $verifier'
-tar -xzf "$archive" -C "$stage" ./bin ./worker
+tar -xzf "$archive" -C "$stage" --no-same-owner --no-same-permissions ./bin ./worker
+if find "$stage" -type l | grep -q .; then
+  echo "Rejected archive: symbolic links are not allowed" >&2
+  exit 1
+fi
 tar -xOf "$kit" ./bin/pm-worker | cmp - "$stage/worker/pm-worker"
 cp proofmesh/schema/sql/manifest.json "$stage/"
 cp -R candidate/production-web "$stage/web"
@@ -100,7 +105,9 @@ if [[ "$NEW_IMAGE" == true && "$previous" != "$GITHUB_SHA" ]]; then
     install -m 0755 "$stage/worker/pm-worker" "$work/docker-worker/amd64/pm-worker"
     install -m 0755 candidate/production-worker-arm64/pm-worker "$work/docker-worker/arm64/pm-worker"
     install -m 0555 deploy/verifier/participant-entrypoint.sh "$work/docker-worker/participant-entrypoint.sh"
+    project_rev=$(jq -er '.goldbach_baseline.commit | select(test("^[0-9a-f]{40}$"))' deploy/production/release.json)
     docker buildx build --network=none --platform linux/amd64,linux/arm64 \
+      --build-arg "PROJECT_REVISION=$project_rev" \
       --label "org.opencontainers.image.revision=$GITHUB_SHA" \
       -f deploy/verifier/Dockerfile -t "$IMAGE" --push "$work/docker-worker"
   fi

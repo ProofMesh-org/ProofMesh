@@ -1,4 +1,4 @@
--- Migration 0033 (#1017 / #1124): Replace legacy goldbach:catalogue-paused task tag
+-- Migration 0039 (#1017 / #1124): Replace legacy goldbach:catalogue-paused task tag
 -- with generic tasks.pause_reason and explicit dispatch_enabled = 0.
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS pause_reason TEXT;
 

@@ -90,16 +90,19 @@ impl RuntimeSettingsRepository for InMemoryPlannerRepo {
 
 #[async_trait]
 impl PlannerWriteRepository for InMemoryPlannerRepo {
-    async fn replan_node(&self, _: &PlannerActor, _: &Value, _: f64) -> Result<Value, DomainError> {
+    async fn replan_node(
+        &self,
+        _: &PlannerActor,
+        _: &ResetNodeReplanRequest,
+    ) -> Result<ResetNodeReplanResult, DomainError> {
         unused_domain()
     }
 
     async fn review_count_counterexample(
         &self,
         _: &PlannerActor,
-        _: &Value,
-        _: f64,
-    ) -> Result<Value, DomainError> {
+        _: &ReviewCountCounterexampleRequest,
+    ) -> Result<ReviewCountCounterexampleResult, DomainError> {
         unused_domain()
     }
 
@@ -475,7 +478,7 @@ impl PlannerToolsBackend for PlannerToolsBridge {
     }
 }
 
-fn sample_input(task_id: &str) -> CreateTaskInput {
+fn sample_input(task_id: &str, owner_planner: Option<&str>) -> CreateTaskInput {
     CreateTaskInput {
         task_id: task_id.into(),
         root_node_id: format!("root_{task_id}"),
@@ -485,7 +488,7 @@ fn sample_input(task_id: &str) -> CreateTaskInput {
         backend: "lean".into(),
         allowed_imports: None,
         shared_prelude: String::new(),
-        owner_planner: None,
+        owner_planner: owner_planner.map(str::to_string),
         co_planners: Vec::new(),
         priority: 10,
         tags: Vec::new(),
@@ -556,7 +559,7 @@ async fn planner_write_create_task_respects_static_and_runtime_permission() {
     // 1. Static default = false, no runtime override.
     let disabled = PlannerWriteService::new(repo.clone()).with_planner_can_create_tasks(false);
     let err = disabled
-        .create_task(&named_planner, sample_input("t_disabled_1"))
+        .create_task(&named_planner, sample_input("t_disabled_1", None))
         .await
         .expect_err("named planner must be rejected when static default is false");
     assert_eq!(
@@ -564,16 +567,16 @@ async fn planner_write_create_task_respects_static_and_runtime_permission() {
         DomainError::Forbidden("planner task creation disabled by host".into())
     );
     assert!(disabled
-        .create_task(&admin, sample_input("t_admin_1"))
+        .create_task(&admin, sample_input("t_admin_1", None))
         .await
         .is_ok());
     assert!(disabled
-        .create_task(&host_token, sample_input("t_host_1"))
+        .create_task(&host_token, sample_input("t_host_1", None))
         .await
         .is_ok());
     assert_eq!(
         disabled
-            .create_task(&prover, sample_input("t_prover_1"))
+            .create_task(&prover, sample_input("t_prover_1", None))
             .await
             .unwrap_err(),
         DomainError::Forbidden("planner role required".into())
@@ -582,7 +585,7 @@ async fn planner_write_create_task_respects_static_and_runtime_permission() {
     // 2. Runtime override = true overrides static default = false.
     repo.set_setting(PLANNER_CAN_CREATE_TASKS, "true", 1);
     assert!(disabled
-        .create_task(&named_planner, sample_input("t_override_true"))
+        .create_task(&named_planner, sample_input("t_override_true", None))
         .await
         .is_ok());
 
@@ -590,7 +593,7 @@ async fn planner_write_create_task_respects_static_and_runtime_permission() {
     let enabled = PlannerWriteService::new(repo.clone()).with_planner_can_create_tasks(true);
     repo.set_setting(PLANNER_CAN_CREATE_TASKS, "false", 2);
     let err = enabled
-        .create_task(&named_planner, sample_input("t_override_false"))
+        .create_task(&named_planner, sample_input("t_override_false", None))
         .await
         .expect_err("named planner must be rejected when runtime override is false");
     assert_eq!(
@@ -598,28 +601,80 @@ async fn planner_write_create_task_respects_static_and_runtime_permission() {
         DomainError::Forbidden("planner task creation disabled by host".into())
     );
     assert!(enabled
-        .create_task(&admin, sample_input("t_admin_2"))
+        .create_task(&admin, sample_input("t_admin_2", None))
         .await
         .is_ok());
     assert!(enabled
-        .create_task(&host_token, sample_input("t_host_2"))
+        .create_task(&host_token, sample_input("t_host_2", None))
         .await
         .is_ok());
 
     // 4. Runtime override = null restores startup value.
     repo.set_setting(PLANNER_CAN_CREATE_TASKS, "null", 3);
     assert!(enabled
-        .create_task(&named_planner, sample_input("t_reset_true"))
+        .create_task(&named_planner, sample_input("t_reset_true", None))
         .await
         .is_ok());
     assert_eq!(
         disabled
-            .create_task(&named_planner, sample_input("t_reset_false"))
+            .create_task(&named_planner, sample_input("t_reset_false", None))
             .await
             .unwrap_err(),
         DomainError::Forbidden("planner task creation disabled by host".into())
     );
     assert_eq!(repo.created_count(), 6);
+}
+
+#[tokio::test]
+async fn create_task_prevents_named_planner_owner_spoofing() {
+    let svc = PlannerWriteService::new(InMemoryPlannerRepo::default())
+        .with_planner_can_create_tasks(true);
+    let named_planner = PlannerActor {
+        role: "planner".into(),
+        member_id: Some("Alice".into()),
+    };
+    let named_admin = PlannerActor {
+        role: "admin".into(),
+        member_id: Some("Ops".into()),
+    };
+    let host_token = PlannerActor {
+        role: "planner".into(),
+        member_id: None,
+    };
+
+    // Named planner omitting owner_planner defaults to own canonical member_id.
+    let defaulted = svc
+        .create_task(&named_planner, sample_input("t_spoof_1", None))
+        .await
+        .unwrap();
+    assert_eq!(defaulted.owner_planner.as_deref(), Some("Alice"));
+
+    // Named planner specifying self case-insensitively succeeds with canonical member_id.
+    let self_ci = svc
+        .create_task(&named_planner, sample_input("t_spoof_2", Some("alice")))
+        .await
+        .unwrap();
+    assert_eq!(self_ci.owner_planner.as_deref(), Some("Alice"));
+
+    // Named planner requesting a different owner_planner is rejected with Forbidden.
+    assert!(matches!(
+        svc.create_task(&named_planner, sample_input("t_spoof_3", Some("Bob")))
+            .await,
+        Err(DomainError::Forbidden(_))
+    ));
+
+    // Named admin and unnamed Host token may assign owner_planner to another member.
+    let admin_assigned = svc
+        .create_task(&named_admin, sample_input("t_spoof_4", Some("Bob")))
+        .await
+        .unwrap();
+    assert_eq!(admin_assigned.owner_planner.as_deref(), Some("Bob"));
+
+    let host_assigned = svc
+        .create_task(&host_token, sample_input("t_spoof_5", Some("Bob")))
+        .await
+        .unwrap();
+    assert_eq!(host_assigned.owner_planner.as_deref(), Some("Bob"));
 }
 
 #[tokio::test]

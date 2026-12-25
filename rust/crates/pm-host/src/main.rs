@@ -60,13 +60,6 @@ fn main() -> Result<(), Box<dyn Error>> {
 #[tokio::main]
 async fn run_async() -> Result<(), Box<dyn Error>> {
     let args = std::env::args().skip(1);
-    #[cfg(unix)]
-    let mut args = args.peekable();
-    #[cfg(unix)]
-    if args.peek().is_some_and(|arg| arg == "--replay-events") {
-        args.next();
-        return replay_events(args.collect()).await;
-    }
     match migrate_cli::parse_args(args) {
         Ok(migrate_cli::CliCommand::Serve) => run_server().await,
         Ok(command) => {
@@ -80,53 +73,21 @@ async fn run_async() -> Result<(), Box<dyn Error>> {
     }
 }
 
-#[cfg(unix)]
-async fn replay_events(args: Vec<String>) -> Result<(), Box<dyn Error>> {
-    use pm_data::event_outbox::ReplayRange;
-    const USAGE: &str = "usage: pm-host --replay-events cursor|source-ms START END NEW_DIRECTORY";
-    let [kind, start, end, dir] = args.as_slice() else {
-        return Err(USAGE.into());
-    };
-    let (start, end) = (start.parse::<i64>()?, end.parse::<i64>()?);
-    let range = match kind.as_str() {
-        "cursor" => ReplayRange::Cursor(start, end),
-        "source-ms" => ReplayRange::SourceMs(start, end),
-        _ => return Err(USAGE.into()),
-    };
-    let config = migrate_cli::MigrationConfig::pool_config(|key| std::env::var(key).ok())
-        .map_err(|_| "invalid PostgreSQL replay configuration")?;
-    let pool = pm_data::PgPoolHandle::connect(&config)
-        .await
-        .map_err(|_| "replay database unavailable")?;
-    let count = pm_host::archive::replay::export(&pool, range, std::path::Path::new(dir)).await?;
-    println!("exported {count} events");
-    Ok(())
-}
-
 async fn run_server() -> Result<(), Box<dyn Error>> {
     let mut env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
     if let Ok(directive) = format!("{}=off", pm_domain::CHECKPOINT_TARGET).parse() {
         env_filter = env_filter.add_directive(directive);
     }
     env_filter = env_filter.add_directive("proofmesh.audit=info".parse()?);
-    let checkpoint_cfg = CheckpointSinkConfig::from_env();
+    let obs_cfg = config::observability::ObservabilityConfig::from_env()
+        .map_err(|error| format!("observability configuration error: {error}"))?;
+    let checkpoint_cfg = CheckpointSinkConfig::from_observability(&obs_cfg);
     let checkpoint_layer = CheckpointLayer::from_config(&checkpoint_cfg)
         .map_err(|error| format!("checkpoint log configuration error: {error}"))?;
     #[cfg(unix)]
     let (archive_maint_tx, archive_maint_rx) = tokio::sync::watch::channel(false);
     #[cfg(unix)]
     let archive_maint_handle = checkpoint_layer.start_maintenance(archive_maint_rx);
-    #[cfg(unix)]
-    let event_archive = match std::env::var("PROOFMESH_EVENT_CONSUMER").as_deref() {
-        Ok("1") => Some(
-            checkpoint_layer
-                .archive
-                .clone()
-                .ok_or("event consumer requires PROOFMESH_ARCHIVE_DIR")?,
-        ),
-        Ok("0") | Err(std::env::VarError::NotPresent) => None,
-        _ => return Err("PROOFMESH_EVENT_CONSUMER must be 0 or 1".into()),
-    };
     let checkpoint_filter = CheckpointLayer::layer_filter(
         checkpoint_cfg.enabled || checkpoint_cfg.archive_dir.is_some(),
     );
@@ -136,12 +97,7 @@ async fn run_server() -> Result<(), Box<dyn Error>> {
         .init();
 
     let config = HostConfig::from_env().map_err(|error| format!("configuration error: {error}"))?;
-    let runtime = build_host_runtime(
-        &config,
-        #[cfg(unix)]
-        event_archive,
-    )
-    .await?;
+    let runtime = build_host_runtime(&config).await?;
     let listener = TcpListener::bind(config.bind).await?;
     tracing::info!(
         addr = %config.bind,

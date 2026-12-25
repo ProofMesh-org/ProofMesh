@@ -161,7 +161,9 @@ WHERE t.status = 'ACTIVE'
   AND NOT (n.task_id = ANY($4::text[]))
   AND NOT EXISTS (
       SELECT 1 FROM unnest($5::text[]) required(tag)
-      WHERE NOT (t.tags::jsonb ? required.tag)
+      WHERE NOT (
+          COALESCE(pm_json_extract_jsonb(t.tags, '$'), '[]'::jsonb) ? required.tag
+      )
   )
   AND ((n.status = 'OPEN' AND (n.session_deadline_at IS NULL OR n.session_deadline_at > $8))
        OR (n.status = 'LEASED' AND n.lease_expires_at <= $8))
@@ -185,7 +187,11 @@ WHERE t.status = 'ACTIVE'
   )
   AND NOT EXISTS (
       SELECT 1
-      FROM jsonb_array_elements_text(n.depends_on::jsonb) AS dep(dep_id)
+      FROM jsonb_array_elements_text(
+          CASE WHEN jsonb_typeof(pm_json_extract_jsonb(n.depends_on, '$')) = 'array'
+               THEN pm_json_extract_jsonb(n.depends_on, '$')
+               ELSE '[]'::jsonb END
+      ) AS dep(dep_id)
       LEFT JOIN nodes dn ON dn.node_id = dep.dep_id
       WHERE dn.node_id IS NULL OR dn.status NOT IN ('VERIFIED', 'DECOMPOSED')
   )
@@ -229,10 +235,10 @@ WHERE node_id = $2
 RETURNING version, lease_epoch, lease_expires_at, initial_activity_deadline_at";
 
 pub(super) const SELECT_LATEST_SUBMISSION_ATTEMPT: &str = "
-SELECT state, error
-FROM submission_attempts
+SELECT status AS state, COALESCE(pm_json_text(result_json, '$.error'), '') AS error
+FROM external_verification_jobs
 WHERE node_id = $1 AND agent_id = $2
-ORDER BY updated_at DESC, seq DESC
+ORDER BY updated_at DESC
 LIMIT 1";
 
 pub(super) const SELECT_OPEN_NODES_BY_TASK: &str = "

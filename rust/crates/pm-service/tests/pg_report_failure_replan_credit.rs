@@ -249,11 +249,17 @@ async fn failed_false_sessions_credit_useful_replan_triggers_after_replan() {
     };
     for node_id in ["leaf_false", "leaf_stuck"] {
         let replanned = repo
-            .replan_node(&planner, &json!({"node_id": node_id}), 1_700_000_170.0)
+            .replan_node(
+                &planner,
+                &pm_domain::ResetNodeReplanRequest {
+                    node_id: node_id.into(),
+                    now: 1_700_000_170.0,
+                },
+            )
             .await
             .unwrap();
-        assert_eq!(replanned["version"], json!(2));
-        assert_eq!(replanned["status"], json!("OPEN"));
+        assert_eq!(replanned.version, 2);
+        assert_eq!(replanned.status, "OPEN");
     }
 
     // After replan, both Ada and Bo's FAILED_FALSE sessions earn useful_replan_triggers (total 2),

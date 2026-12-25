@@ -7,7 +7,7 @@ use std::fmt;
 use pm_domain::{RuntimeEndpoints, RuntimeInfo, HOST_VERSION, SERVICE_NAME};
 use pm_router::{RouteGroup, TrafficConfig, TrafficMode};
 use pm_service::auth::{StaticMember, StaticTokenConfig};
-use pm_service::live::tiers::{canonical_model_name, TierRules};
+pub(crate) use pm_service::live::tiers::{canonical_model_name, override_pattern, TierRules};
 use serde_json::Value;
 
 use super::{HostConfig, StaticMemberToken};
@@ -382,84 +382,6 @@ pub(crate) fn parse_python_tokens(
     Ok(members)
 }
 
-/// Mirrors `model_tiers._ALIASES` so override keys resolve like the Python host.
-pub(crate) const TIER_ALIASES: &[(&str, &str)] = &[
-    ("gemini-neon", "gemini-4-neon"),
-    ("big-fat-fish-v4.1-flash", "deepseek-v4.1-flash"),
-    ("k3.1-pro", "kimi-k3.1-pro"),
-    ("tencent-hunyuan-hy", "hy4"),
-    ("hy4-preview", "hy4"),
-    ("deepseek-flash", "deepseek-v4.1-flash"),
-    ("gpt-6.2astra", "gpt-6.2-astra"),
-];
-
-/// Mirrors `model_tiers._normalize_name`: lowercase, collapse whitespace and
-/// underscores, strip gateway prefixes and normalise `claude-x-1.2`.
-pub(crate) fn normalize_model_form(value: &str) -> String {
-    let mut out = String::new();
-    let mut separator = false;
-    for ch in value.trim().to_lowercase().chars() {
-        if ch == '_' || ch.is_whitespace() {
-            separator = true;
-            continue;
-        }
-        if separator {
-            out.push('-');
-        }
-        separator = false;
-        out.push(ch);
-    }
-    for prefix in [
-        "openai/",
-        "codex/",
-        "anthropic/",
-        "google/",
-        "deepseek/",
-        "moonshot/",
-        "minimax/",
-    ] {
-        while let Some(stripped) = out.strip_prefix(prefix) {
-            out = stripped.to_string();
-        }
-    }
-    if separator {
-        out.push('-');
-    }
-    // `claude-sonnet-4.6` -> `claude-sonnet-4-6`; `claude-4.6` stays as-is,
-    // exactly like `model_tiers.canonical_model_name`.
-    if let Some((head, tail)) = out.split_once('.') {
-        let mut parts = head.split('-');
-        if parts.next() == Some("claude") {
-            let family: Vec<&str> = parts.collect();
-            if family.len() == 2
-                && !family[0].is_empty()
-                && family[0].chars().all(|ch| ch.is_ascii_lowercase())
-                && !family[1].is_empty()
-                && family[1].chars().all(|ch| ch.is_ascii_digit())
-                && !tail.is_empty()
-                && tail.chars().all(|ch| ch.is_ascii_digit())
-            {
-                return format!("{head}-{tail}");
-            }
-        }
-    }
-    out
-}
-
-pub(crate) fn apply_tier_alias(name: &str) -> String {
-    TIER_ALIASES
-        .iter()
-        .find(|(key, _)| *key == name)
-        .map(|(_, value)| value.to_string())
-        .unwrap_or_else(|| name.to_string())
-}
-
-/// Mirrors `model_tiers.override_pattern`: canonicalises the key but keeps
-/// effort suffixes, so `deepseek-*-max` keeps matching only that variant.
-pub(crate) fn override_pattern(value: &str) -> String {
-    apply_tier_alias(&normalize_model_form(value))
-}
-
 /// `[a-z0-9*?][a-z0-9.*?+:/-]{0,95}`.
 pub(crate) fn valid_override_pattern(pattern: &str) -> bool {
     let mut chars = pattern.chars();
@@ -688,6 +610,7 @@ impl fmt::Debug for HostConfig {
             .field("reclaim_interval", &self.reclaim_interval)
             .field("background_tasks", &self.background_tasks)
             .field("mcp_lease_ttl", &self.mcp_lease_ttl)
+            .field("dispatch_guard_ttl", &self.dispatch_guard_ttl)
             .field(
                 "max_active_leases_per_member",
                 &self.max_active_leases_per_member,

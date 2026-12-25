@@ -58,8 +58,8 @@ PROOFMESH_CAPABILITIES  >  PROOFMESH_RUST_ROUTES  >  PROOFMESH_RUST_TAKEOVER  > 
 
 | 环境变量 | 默认值 | 敏感值 | 真实消费点 (`pm-host/src`) | 说明 |
 | --- | --- | --- | --- | --- |
-| `PROOFMESH_DATABASE_URL` | 无（必填，除非 `ALLOW_UNWIRED=1`） | 是（已脱敏） | `config.rs`, `migrate_cli.rs` | PostgreSQL 16 连接串 |
-| `PROOFMESH_RUST_PG_SCHEMA` | 无（使用库默认） | 否 | `config.rs`, `migrate_cli.rs` | 独立 PG schema 隔离 |
+| `PROOFMESH_DATABASE_URL` | 无（必填，除非 `ALLOW_UNWIRED=1`） | 是（已脱敏） | `config/pg.rs` | PostgreSQL 16 连接串（统一支持 `DATABASE_URL` 兜底，冲突报错） |
+| `PROOFMESH_RUST_PG_SCHEMA` | 无（使用库默认） | 否 | `config/pg.rs` | 独立 PG schema 隔离 |
 | `PROOFMESH_RUST_BIND` | `127.0.0.1:8787`（模板 `8788`） | 否 | `config.rs` | Host 监听地址 |
 | `PROOFMESH_RUST_ALLOW_PUBLIC_BIND` | `false` | 否 | `config.rs` | 允许监听非回环网卡的安全确认开关 |
 | `PROOFMESH_CAPABILITIES` | 未设=`core-read`（模板=`core`） | 否 | `config/parsing.rs` | 统一路由能力配置（支持 `core`/`core-read`/`none` 及单项；已退役的 `goldbach-ops` 等令牌告警忽略） |
@@ -69,7 +69,7 @@ PROOFMESH_CAPABILITIES  >  PROOFMESH_RUST_ROUTES  >  PROOFMESH_RUST_TAKEOVER  > 
 | `PROOFMESH_RUST_GITHUB_LOGIN` | `false` | 否 | `config.rs` | 启用 GitHub 登录与会话读取 |
 | `PROOFMESH_GITHUB_CLIENT_ID` | 无 | 否 | `config.rs` | GitHub App Client ID（须与 Secret 成对配置） |
 | `PROOFMESH_GITHUB_CLIENT_SECRET` | 无 | 是（已脱敏） | `config.rs` | GitHub App Client Secret（成对配置） |
-| `PROOFMESH_OPEN_REGISTRATION` | 除历史官方域名回退外默认 `false` | 否 | `config.rs` | 是否开放 GitHub 自助注册；未显式设置时仅对 `proofmesh.atan2.cc` 与 `proofmesh.goldbach.tech` 触发兼容回退并输出 `WARN`（运维应显式设置 `PROOFMESH_OPEN_REGISTRATION=1`） |
+| `PROOFMESH_OPEN_REGISTRATION` | 始终默认 `false`（无域名例外） | 否 | `config.rs` | 是否开放 GitHub 自助注册；必须显式设置 `1`/`true` 才开放，staging/prod 升级前须先行写入 env |
 | `PROOFMESH_TRUST_PROXY_HOPS` | `0`（模板 `1`） | 否 | `config.rs` | 反向代理可信跳数（限流与来源 IP 解析） |
 | `PROOFMESH_RUST_BACKEND` | `lean` | 否 | `config.rs` | 验证后端标识（`lean` 或 `mock`） |
 | `PROOFMESH_RUST_BACKGROUND_TASKS` | 见右侧公式 | 否 | `config.rs` | 默认值为 `database_url.is_some() && (routes.contains(Mcp) \|\| (routes.contains(Projects) && (external_verifier.is_some() \|\| !delivery_verifiers.is_empty())))`；启停后台租约回收与外部 Verifier 对账（MCP、整题预检与 v4 交付） |
@@ -80,9 +80,9 @@ PROOFMESH_CAPABILITIES  >  PROOFMESH_RUST_ROUTES  >  PROOFMESH_RUST_TAKEOVER  > 
 
 | 环境变量 | 默认值 | 真实消费点 (`pm-host/src`) | 用途 |
 | --- | --- | --- | --- |
-| `PROOFMESH_RUST_PG_MAX_CONNECTIONS` | `8`（模板 `16`） | `config.rs`, `migrate_cli.rs` | PG 连接池上限 |
-| `PROOFMESH_RUST_PG_READ_MAX_CONNECTIONS` | 无（或 `0`） | `config.rs`, `wiring/runtime.rs` | 可选只读 PG 连接池上限，`1..=64` 启用独立读池，未设、空串或 `0` 与主池共享 |
-| `PROOFMESH_RUST_PG_STATEMENT_TIMEOUT_MS` | 无（库默认） | `config.rs`, `migrate_cli.rs` | PG 语句超时毫秒数（`0` 禁用） |
+| `PROOFMESH_RUST_PG_MAX_CONNECTIONS` | `8`（模板 `16`） | `config/pg.rs` | PG 连接池上限（serve / `--migrate` 统一解析） |
+| `PROOFMESH_RUST_PG_READ_MAX_CONNECTIONS` | 无（或 `0`） | `config/pg.rs`, `wiring/runtime.rs` | 可选只读 PG 连接池上限，`1..=64` 启用独立读池，未设、空串或 `0` 与主池共享 |
+| `PROOFMESH_RUST_PG_STATEMENT_TIMEOUT_MS` | 无（库默认） | `config/pg.rs` | PG 语句超时毫秒数（`0` 或空串保持库默认不覆盖，有效范围 `1..=2147483647` ms，超限报错） |
 | `PROOFMESH_MIGRATION_LOCK_TIMEOUT_MS` | `5000` | `migrate_cli.rs` | 仅迁移和只读清单检查，每次等待锁的上限为 1–2147483647 毫秒，见[停服窗口](host-rollback.md) |
 | `PROOFMESH_RUST_TIMEOUT_SECS` | `30` | `config.rs` | HTTP 请求硬超时秒数 |
 | `PROOFMESH_RUST_PUBLIC_LIVE_CACHE_SECS` | `2` | `config.rs` | 匿名大屏快照缓存秒数（`0..=3600`） |
@@ -100,6 +100,7 @@ PROOFMESH_CAPABILITIES  >  PROOFMESH_RUST_ROUTES  >  PROOFMESH_RUST_TAKEOVER  > 
 | `PROOFMESH_RUST_MODEL_TIER_OVERRIDES_FILE` | 无 | `config/tier_file.rs` | [模型分级 JSON 文件](MODEL_TIERS.md#运行时更新模型分级)，主变量为空时兼容 `PROOFMESH_MODEL_TIERS_FILE`。启动读取，配置无效会阻止服务启动。启用 admin-control 后通过 `POST /api/admin/model-tiers/reload` 重读。路径与环境基线变更须重启，Rust Host 不支持 SIGHUP 或通用配置 reload。 |
 | `PROOFMESH_RUST_RECLAIM_INTERVAL_SECS` | `5` | `config.rs` | 过期租约回收周期（`1..=300` 秒） |
 | `PROOFMESH_RUST_MCP_LEASE_TTL_SECS` | `1800` | `config.rs` | MCP 节点认领租约 TTL（`60..=86400` 秒） |
+| `PROOFMESH_RUST_DISPATCH_GUARD_TTL_SECS` | `1800` | `config.rs` | v4 项目派发守卫租约 TTL（`60..=86400` 秒；`0` 禁用自动过期） |
 | `PROOFMESH_RUST_MAX_ACTIVE_LEASES_PER_MEMBER` | 无上限 | `config.rs` | 单成员活跃租约硬上限 |
 | `PROOFMESH_TRAFFIC_MODE` | `observe` | `config/parsing.rs` | 查询限流模式（`off` / `observe` / `enforce`） |
 | `PROOFMESH_TRAFFIC_MEMBER_BPS` | `262144` | `config/parsing.rs` | 单成员每秒字节配额 |
@@ -107,12 +108,11 @@ PROOFMESH_CAPABILITIES  >  PROOFMESH_RUST_ROUTES  >  PROOFMESH_RUST_TAKEOVER  > 
 | `PROOFMESH_TRAFFIC_REQUEST_UNITS_PER_SEC` | `4` | `config/parsing.rs` | 查询单位每秒补充速率 |
 | `PROOFMESH_TRAFFIC_BURST_SECONDS` | `8` | `config/parsing.rs` | 令牌桶突发容忍秒数 |
 | `PROOFMESH_TRAFFIC_DAILY_BYTES` | `0`（关闭） | `config/parsing.rs` | 可选 UTC 每日查询字节上限 |
-| `PROOFMESH_EVENT_CONSUMER` | `0` | `main.rs` | 启用事件外发归档消费者（`0`/`1`，开启须配 `PROOFMESH_ARCHIVE_DIR`） |
-| `PROOFMESH_ARCHIVE_DIR` | 无 | `checkpoint_sink.rs` | 本地持久化事件归档目录（Unix，须 `0700`） |
-| `PROOFMESH_ARCHIVE_BUDGET_BYTES` | `4 GiB`（`4294967296`） | `checkpoint_sink.rs` | 事件归档磁盘预算字节上限 |
-| `PROOFMESH_CHECKPOINT_LOG` | `false` | `checkpoint_sink.rs`（经 `pm_domain` 常量） | 启用 JSONL 检查点诊断日志 |
-| `PROOFMESH_CHECKPOINT_LOG_PATH` | stderr | `checkpoint_sink.rs`（经 `pm_domain` 常量） | 检查点日志输出文件路径 |
-| `PROOFMESH_CHECKPOINT_SLOW_MS` | `250` | `checkpoint_sink.rs`（经 `pm_domain` 常量） | 慢阶段标记阈值（毫秒） |
+| `PROOFMESH_ARCHIVE_DIR` | 无 | `config/observability.rs`, `checkpoint_sink.rs` | 本地持久化检查点归档目录（Unix，须 `0700`） |
+| `PROOFMESH_ARCHIVE_BUDGET_BYTES` | `4 GiB`（`4294967296`） | `config/observability.rs`, `checkpoint_sink.rs` | 归档磁盘预算字节上限（非法非整数启动报错） |
+| `PROOFMESH_CHECKPOINT_LOG` | `false` | `config/observability.rs`（经 `pm_domain` 常量） | 启用 JSONL 检查点诊断日志 |
+| `PROOFMESH_CHECKPOINT_LOG_PATH` | stderr | `config/observability.rs`（经 `pm_domain` 常量） | 检查点日志输出文件路径 |
+| `PROOFMESH_CHECKPOINT_SLOW_MS` | `250` | `config/observability.rs`（经 `pm_domain` 常量） | 慢阶段标记阈值（毫秒） |
 
 ### 3.3 外部 Verifier 与多档派发
 
@@ -154,11 +154,11 @@ PROOFMESH_CAPABILITIES  >  PROOFMESH_RUST_ROUTES  >  PROOFMESH_RUST_TAKEOVER  > 
 
 | 环境变量 | 默认值 | 敏感值 | 用途与约束 |
 | --- | --- | --- | --- |
-| `PM_VERIFY_QUARANTINE_TOKEN` | 无 | 是 | 配置后自动挂载 `POST /internal/verifiers/quarantine`；须 `>= 32` 字符、不得以 `pmt_` 开头，且不得与 `PM_VERIFY_*` 秘钥重复 |
+| `PM_VERIFY_QUARANTINE_TOKEN` | 无（`PM_VERIFY_WORKER_ID=*` 时必填，fail-closed） | 是 | 配置后自动挂载 `POST /internal/verifiers/quarantine`；须 `>= 32` 字符、不得以 `pmt_` 开头，且不得与 `PM_VERIFY_*` 秘钥重复（废弃别名 `PM_VERIFY_HOST_CALLBACK_TOKEN`，两键冲突报错） |
 
 #### v4 项目多档派发（`PM_VERIFY_DELIVERY_LANES` 及 `PM_VERIFY_<LANE>_*`）
 
-`PM_VERIFY_DELIVERY_LANES` 接受逗号分隔的档位名：`L1`（`lean4:l1`）、`AXIOMS`（`lean4:axioms`）、`L2`（`lean4:l2`）、`BUILD_L1`（`lean4:module-build`）、`BUILD_L2`（`lean4:module-build`）、`CERTIFICATE`（`lean4:certificate`）。各档能力由档位名固定，不得与主通道 `PM_VERIFY_CAPABILITY` 冲突；仅支持纯数据载荷（全档禁止 `PLANS` 与 `*` Worker；5 个专用档位另禁止 `REQUIRED_MODULES`）。
+`PM_VERIFY_DELIVERY_LANES` 接受逗号分隔的档位名：`L1`（`lean4:l1`）、`L1_GLUE`（`lean4:l1-glue`）、`AXIOMS`（`lean4:axioms`）、`L2`（`lean4:l2`）、`BUILD_L1`（`lean4:module-build`）、`BUILD_L2`（`lean4:module-build`）、`CERTIFICATE`（`lean4:certificate`）。各档能力由档位名固定，不得与主通道 `PM_VERIFY_CAPABILITY` 冲突；仅支持纯数据载荷（全档禁止 `PLANS` 与 `*` Worker；5 个专用档位另禁止 `REQUIRED_MODULES`）。通用学科 Runner 档位另可通过 `PM_VERIFY_RUNNER_LANES` 配置。
 
 | 环境变量（`<LANE>` 为已启用档位名） | 默认值 | 敏感值 | 用途与约束 |
 | --- | --- | --- | --- |
@@ -184,11 +184,11 @@ PROOFMESH_CAPABILITIES  >  PROOFMESH_RUST_ROUTES  >  PROOFMESH_RUST_TAKEOVER  > 
 | `PROOFMESH_TOKEN` | `PROOFMESH_RUST_HOST_TOKEN` | 未设新键时作为 Host 令牌兜底 |
 | `PROOFMESH_TOKENS` | `PROOFMESH_RUST_MEMBER_TOKENS` | JSON 名册兜底（当 `PROOFMESH_RUST_MEMBER_TOKENS` 未设） |
 | `PROOFMESH_TOKENS_FILE` | `PROOFMESH_RUST_MEMBER_TOKENS` 或数据库成员表 | 0600 JSON 名册文件兜底 |
-| `DATABASE_URL` | `PROOFMESH_DATABASE_URL` | 仅 `pm-host --migrate` / `--check-migrations` / `--replay-events` 兜底 |
+| `DATABASE_URL` | `PROOFMESH_DATABASE_URL` | `pm-host` 全入口（serve / `--migrate` / `--check-migrations`）统一兜底；与 `PROOFMESH_DATABASE_URL` 冲突时拒绝启动 |
 
 ### 3.5 已退役 / 启动告警忽略变量
 
-以下变量已随内置验证队列、巡检、签名索引、独立草稿/池服务退役（见 `pm-host/src/config.rs:401-414`）。若非空存在于环境中，Host 会在启动日志输出 `WARN` 并直接忽略，以保证滚动升级兼容；运维应在确认新配置生效后从 `/etc/proofmesh/pm-host.env` 清理：
+以下变量已随内置验证队列、巡检、签名索引、独立草稿/池服务与旧事件外发表（迁移 `0038`）退役（见 `pm-host/src/config.rs`）。若非空存在于环境中，Host 会在启动日志输出 `WARN` 并直接忽略，以保证滚动升级兼容；运维应在确认新配置生效后从 `/etc/proofmesh/pm-host.env` 清理：
 
 | 已退役环境变量 | 退役说明与替代方式 |
 | --- | --- |
@@ -200,6 +200,7 @@ PROOFMESH_CAPABILITIES  >  PROOFMESH_RUST_ROUTES  >  PROOFMESH_RUST_TAKEOVER  > 
 | `PROOFMESH_RUST_WORKER_STALE_SECS` | 已退役（`#1018` / `#1051`，内置 Worker 池摘除） |
 | `PROOFMESH_RUST_JOB_LEASE_TTL_SECS` | 已退役（`#1018` / `#1051`，内置验证作业队列摘除） |
 | `PROOFMESH_RUST_NATIVE_VERIFICATION` | 已退役（`#1018` / `#1051`，避免与已退役 `verifiers` 路由冲突） |
+| `PROOFMESH_EVENT_CONSUMER` | 已退役（迁移 `0038` 删除 `node_event_outbox` 表） |
 | `PM_DRAFT_URL` | 已退役；草稿与正式 L1 统一经 `PM_VERIFY_URL` 对接 `pm-verifier-server` |
 | `PM_DRAFT_SUBMIT_TOKEN` | 已退役；统一使用 `PM_VERIFY_SUBMIT_TOKEN` |
 | `PM_VERIFIER_POOL_URL` | 已退役；统一从 `PM_VERIFY_URL/v1/stats` 获取池遥测 |

@@ -158,7 +158,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 .await;
         };
         let mut fallback = request.clone();
-        fallback.bench_id = "lean4-glue".into();
+        fallback.bench_id = crate::verifier::LEAN4_BENCH_ID.into();
         fallback.request_id = format!("pmjob-{}", &job.job_id[3..]);
         fallback.content_sha256 = original.content_sha256;
         let payload = VerifierLeanPayload {
@@ -588,7 +588,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             schema_version: 1,
             request_id: format!("pmjob-{}", &job_id[3..]),
             project_id: contract_identifier("task", &ctx.leaf.task_id),
-            bench_id: "lean4-glue".into(),
+            bench_id: crate::verifier::LEAN4_BENCH_ID.into(),
             manifest_version: "1".into(),
             work_id: contract_identifier("node", &ctx.leaf.node_id),
             work_version: u64::try_from(ctx.leaf.node_version.max(1)).unwrap_or(1),
@@ -670,7 +670,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 let request = &mut lean_payload.request;
                 request.request_id = format!("pminline-{}", &job_id[3..]);
                 if rewritten.children.is_empty() && rewritten.shared_child_ids.is_empty() {
-                    request.bench_id = "lean4-proof".into();
+                    request.bench_id = crate::verifier::LEAN4_BENCH_ID.into();
                 }
                 request.content_sha256 = candidate.content_sha256;
                 lean_payload.source = candidate.source;
@@ -696,21 +696,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
 
         // 7. Enqueue on trusted verifier, attach request ID, and inline-poll.
         match self.api.enqueue_trusted_lean(&lean_payload).await {
-            Ok(_) => {
-                let updated = self
-                    .repo
-                    .attach_external_job_request(
-                        &job_id,
-                        &lean_payload.request.request_id,
-                        &req_json,
-                        now + dispatch_started.elapsed().as_secs_f64(),
-                    )
-                    .await
-                    .map_err(DataError::into_domain)?
-                    .unwrap_or(reserved.record);
-                self.wait_and_settle_decomposition(updated, now, false, dispatch_started)
-                    .await
-            }
+            Ok(_) => {}
             Err(_) if lean_payload.request.request_id.starts_with("pminline-") => {
                 let public = self
                     .settle_inline_plan(
@@ -730,16 +716,59 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     .await
                     .map_err(DataError::into_domain)?
                     .ok_or_else(|| DomainError::NotFound(format!("verification job {job_id}")))?;
-                self.wait_and_settle_decomposition(current, now, false, dispatch_started)
-                    .await
+                return self
+                    .wait_and_settle_decomposition(current, now, false, dispatch_started)
+                    .await;
             }
             Err(err) => {
-                let _ = self
-                    .repo
-                    .abort_reserved_external_job(&job_id, &ctx.leaf.node_id, ctx.leaf.lease_epoch)
-                    .await;
-                Err(err)
+                if matches!(err, DomainError::BadRequest(_) | DomainError::Conflict(_)) {
+                    let _ = self
+                        .repo
+                        .abort_reserved_external_job(
+                            &job_id,
+                            &ctx.leaf.node_id,
+                            ctx.leaf.lease_epoch,
+                        )
+                        .await;
+                    return Err(err);
+                }
+                match self.api.poll_trusted_status(&lean_payload.request).await {
+                    Ok(_) => {}
+                    Err(DomainError::NotFound(_)) => {
+                        let _ = self
+                            .repo
+                            .abort_reserved_external_job(
+                                &job_id,
+                                &ctx.leaf.node_id,
+                                ctx.leaf.lease_epoch,
+                            )
+                            .await;
+                        return Err(err);
+                    }
+                    Err(probe_err) => {
+                        tracing::warn!(
+                            job_id = %job_id,
+                            enqueue_err = %err,
+                            probe_err = %probe_err,
+                            "decomposition enqueue failed with ambiguous status; retaining pending reservation for reconciliation"
+                        );
+                        return Err(err);
+                    }
+                }
             }
         }
+        let updated = self
+            .repo
+            .attach_external_job_request(
+                &job_id,
+                &lean_payload.request.request_id,
+                &req_json,
+                now + dispatch_started.elapsed().as_secs_f64(),
+            )
+            .await
+            .map_err(DataError::into_domain)?
+            .unwrap_or(reserved.record);
+        self.wait_and_settle_decomposition(updated, now, false, dispatch_started)
+            .await
     }
 }

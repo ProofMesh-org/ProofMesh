@@ -1,5 +1,6 @@
 //! Dashboard snapshots, model catalogue and broadcast feeds.
 mod contribution;
+mod import_evidence;
 mod leaderboard;
 mod notices;
 mod presence;
@@ -11,7 +12,9 @@ pub mod tiers;
 mod verifiers;
 
 pub use contribution::settlement_weights;
-pub(crate) use leaderboard::leaderboard_for_repo;
+pub use import_evidence::{LivePoolImportEvidence, WorkerImportState};
+pub(crate) use leaderboard::leaderboard_with_context;
+pub use leaderboard::LeaderboardContext;
 pub(crate) use redact::scrub;
 pub use snapshot::{snapshot_etag, LiveSnapshot};
 pub use tier_catalog::ModelTierCatalog;
@@ -24,7 +27,7 @@ use crate::{
 };
 use notices::schedule;
 use pm_data::{ClusterRepository, DataError, SystemRepository};
-use pm_domain::{ClusterLiveRaw, DomainError, HealthStatus, RuntimeInfo};
+use pm_domain::{ClusterLiveRaw, DomainError, RuntimeInfo};
 use redact::{decimal_round, redact};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -182,9 +185,6 @@ impl<R, S> LiveService<R, S> {
 }
 
 impl<R, S: SystemRepository> LiveService<R, S> {
-    pub fn health(&self) -> HealthStatus {
-        self.system.health()
-    }
     pub fn runtime(&self) -> Result<RuntimeInfo, DomainError> {
         self.system.runtime()
     }
@@ -217,7 +217,11 @@ impl<R: ClusterRepository, S: SystemRepository> LiveService<R, S> {
         let r = self.runtime()?;
         let mut payload = json!({"ok":true, "version":r.version, "api_mode":r.api_mode, "database_backend":r.database_backend, "backend":r.backend,"verifier_mode":r.verifier_mode,"roles":auth.roles,"role":auth.primary_role,"member_id":auth.member_id});
         if auth.planner() {
+            // Fixed human-in-the-loop replan approval policy (DEC-33 / C-020):
+            // HTTP Web Console planners can approve replan proposals, while MCP
+            // agent sessions never approve replans (`allow_agent_approve_replan = false`).
             payload["planner_can_approve_replan"] = json!(true);
+            payload["allow_agent_approve_replan"] = json!(false);
         }
         Ok(payload)
     }

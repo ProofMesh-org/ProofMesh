@@ -145,6 +145,48 @@ fn conditional_body(
 /// Compute the validator over the exact bytes that will go on the wire.
 /// Called only after authorization and view selection.
 fn validated_json_response(payload: &Value, headers: &HeaderMap) -> Response {
+    validated_json_response_ignoring_fields(payload, &[], headers)
+}
+
+/// Like [`validated_json_response`], but excludes specified volatile top-level
+/// fields (such as `server_time`) from weak ETag computation so `304 Not
+/// Modified` caching stays intact while the response body still includes them.
+pub(crate) fn validated_json_response_ignoring_fields(
+    payload: &Value,
+    ignored_top_keys: &[&str],
+    headers: &HeaderMap,
+) -> Response {
+    if !ignored_top_keys.is_empty() {
+        if let Value::Object(map) = payload {
+            let mut filtered = map.clone();
+            for key in ignored_top_keys {
+                filtered.remove(*key);
+            }
+            let etag_bytes = match serde_json::to_vec(&Value::Object(filtered)) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    return crate::error::ApiError::internal("serialize_payload")
+                        .with_message(error.to_string())
+                        .into_response()
+                }
+            };
+            let etag = crate::weak_etag(&etag_bytes);
+            if etag_matches_headers(headers, &etag) {
+                return not_modified(&etag);
+            }
+            let body_bytes = match serde_json::to_vec(payload) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    return crate::error::ApiError::internal("serialize_payload")
+                        .with_message(error.to_string())
+                        .into_response()
+                }
+            };
+            let mut response = json_bytes(body_bytes);
+            insert_validator_headers(&mut response, &etag);
+            return response;
+        }
+    }
     let bytes = match serde_json::to_vec(payload) {
         Ok(bytes) => bytes,
         Err(error) => {

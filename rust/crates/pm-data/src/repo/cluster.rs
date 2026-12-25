@@ -93,7 +93,8 @@ impl ClusterRepository for PgRepositories {
         now: f64,
         query: &NoticeFeedQuery,
     ) -> Result<Vec<SiteNoticeRecord>, DataError> {
-        let mut tx = if query.audience == "agent"
+        let mut tx = if query.record_delivery
+            && query.audience == "agent"
             && query.member.as_deref().is_some_and(|id| !id.is_empty())
         {
             self.pool.begin_read_write().await?
@@ -337,7 +338,7 @@ pub(super) async fn notice_page(
             .bind(limit),
     )
     .await?;
-    if query.audience == "agent" && !entries.is_empty() {
+    if query.record_delivery && query.audience == "agent" && !entries.is_empty() {
         if let Some(member) = query.member.as_deref().filter(|id| !id.is_empty()) {
             let ids: Vec<i64> = entries.iter().map(|n| n.id).collect();
             sqlx::query(
@@ -387,12 +388,8 @@ async fn member_presence(
     now: f64,
     window: f64,
 ) -> Result<ClusterLiveRaw, DataError> {
-    let researchers = sqlx::query_scalar(ACTIVE_RESEARCHERS)
-        .bind(now)
-        .fetch_all(&mut *db)
-        .await?;
     Ok(ClusterLiveRaw {
-        researchers,
+        researchers: Vec::new(),
         presence: list(db, sqlx::query(PRESENCE).bind(now - window)).await?,
         active_leases: list(db, sqlx::query(ACTIVE_LEASES).bind(now)).await?,
         ..Default::default()
@@ -404,16 +401,13 @@ async fn usage(db: &mut PgConnection, _now: f64) -> Result<LiveUsage, DataError>
         "SELECT COALESCE(sum(reported_total_tokens),0)::text AS proof,
         COALESCE(sum(reported_input_tokens),0)::text AS input,
         COALESCE(sum(reported_output_tokens),0)::text AS output,
-        (SELECT COALESCE(sum(tokens_used),0)::text FROM exploration_events WHERE kind IN
-         ('conjecture','observation','question','checkpoint','blocked','complete','handoff',
-          'claimed','candidate','draft_check','lean_verified')) AS exploration,
         (SELECT count(*) FROM task_notes) AS notes FROM contribution_sessions",
     )
     .fetch_one(&mut *db)
     .await?;
     Ok(LiveUsage {
         proof_tokens: rows::token_count(&tokens, "proof")?,
-        exploration_tokens: rows::token_count(&tokens, "exploration")?,
+        exploration_tokens: 0,
         input_tokens: rows::token_count(&tokens, "input")?,
         output_tokens: rows::token_count(&tokens, "output")?,
         notes_count: tokens.try_get("notes")?,
@@ -433,13 +427,8 @@ ORDER BY n.id DESC
 LIMIT 100";
 
 const BROADCAST_OVERVIEW_LEASES: &str = "
-SELECT queue, holder, expires_at FROM (
-    SELECT 'nodes'::text AS queue, coalesce(claimed_by, '') AS holder, lease_expires_at AS expires_at
-    FROM nodes WHERE status IN ('LEASED', 'CLAIMED') AND lease_expires_at > $1
-    UNION ALL
-    SELECT 'explorations'::text AS queue, coalesce(agent, '') AS holder, expires_at
-    FROM explorations WHERE status IN ('LEASED', 'CLAIMED') AND expires_at > $1
-) leases
+SELECT 'nodes'::text AS queue, coalesce(claimed_by, '') AS holder, lease_expires_at AS expires_at
+FROM nodes WHERE status IN ('LEASED', 'CLAIMED') AND lease_expires_at > $1
 ORDER BY expires_at ASC
 LIMIT 500";
 
@@ -554,8 +543,15 @@ WHERE n.task_id = ANY($1::text[]) AND n.status = 'OPEN' AND c.count_counterexamp
 // — the submit_skeleton receipt of the earliest decomposing session — with
 // the hole list and author tier read out of the receipt JSON.
 pub(super) const SKELETON_HOLES: &str = "
-SELECT s.task_id, coalesce(r.result_json::jsonb -> 'holes', r.result_json::jsonb -> 'children', '[]'::jsonb) AS holes,
-       r.result_json::jsonb ->> 'author_tier' AS author_tier,
+SELECT s.task_id,
+       coalesce(
+           CASE WHEN jsonb_typeof(pm_json_extract_jsonb(r.result_json, '$.holes')) = 'array'
+                THEN pm_json_extract_jsonb(r.result_json, '$.holes') END,
+           CASE WHEN jsonb_typeof(pm_json_extract_jsonb(r.result_json, '$.children')) = 'array'
+                THEN pm_json_extract_jsonb(r.result_json, '$.children') END,
+           '[]'::jsonb
+       ) AS holes,
+       pm_json_text(r.result_json, '$.author_tier') AS author_tier,
        s.model_id, s.member_key
 FROM contribution_sessions s
 JOIN submission_receipts r
@@ -598,25 +594,3 @@ FROM contribution_sessions
 WHERE outcome IN ('VERIFIED','DECOMPOSED')
 ORDER BY ended_at DESC, session_id DESC
 LIMIT 10";
-
-// Mirrors exploration.ACTIVE_LEASES, including invalidated candidate ancestry.
-const ACTIVE_RESEARCHERS: &str = "SELECT DISTINCT w.operator  FROM explorations w JOIN nodes n ON n.node_id=w.node_id
-    JOIN tasks t ON t.task_id=w.task_id
-    WHERE w.status='LEASED' AND CASE WHEN w.expires_at IS NULL THEN NULL ELSE LEAST(w.expires_at, COALESCE(CASE WHEN w.operations!='[]' THEN w.created_at+60*w.minutes END, w.expires_at)) END>$1 AND COALESCE(CASE WHEN w.epoch>0 AND w.status IN ('OPEN','LEASED','CANDIDATE','BUDGET_EXHAUSTED')
-    THEN (SELECT CASE WHEN NOT (NOT EXISTS (SELECT 1 FROM pm_json_each(e.candidate,'$.ancestor_versions') frozen
-    LEFT JOIN nodes actual ON actual.node_id=frozen.key
-    WHERE actual.version::text IS DISTINCT FROM frozen.value OR actual.status IN ('VERIFIED','PRUNED'))
-    AND NOT EXISTS (SELECT 1 FROM nodes child
-        WHERE child.parent_node_id=pm_json_text(e.candidate,'$.target_node_id') AND child.status!='PRUNED'
-        AND child.node_id NOT IN (SELECT value FROM pm_json_each(e.candidate,'$.keep_children') WHERE value IS NOT NULL))) THEN 'SUPERSEDED'
-    WHEN (w.status IN ('CANDIDATE','OPEN','BUDGET_EXHAUSTED')
-    OR (w.status='LEASED' AND CASE WHEN w.expires_at IS NULL THEN NULL ELSE LEAST(w.expires_at, COALESCE(CASE WHEN w.operations!='[]' THEN w.created_at+60*w.minutes END, w.expires_at)) END<=$1)) THEN 'CANDIDATE' ELSE w.status END
-    FROM exploration_events e WHERE e.work_id=w.work_id AND e.epoch=w.epoch AND e.kind='candidate' AND e.event_id=(
-    SELECT MAX(v.event_id) FROM exploration_events v WHERE v.work_id=e.work_id AND v.kind='candidate')
-    AND NOT EXISTS (SELECT 1 FROM exploration_events r WHERE r.work_id=e.work_id
-        AND r.source_event=e.event_id AND r.kind IN ('candidate_returned','candidate_rejected','adopted'))) END, CASE
-    WHEN w.status IN ('OPEN','LEASED','BUDGET_EXHAUSTED') AND w.operations!='[]'
-        AND w.created_at+60*w.minutes<=$1 THEN 'GRANT_EXPIRED'
-    WHEN w.status='BUDGET_EXHAUSTED' OR (w.status='LEASED' AND w.expires_at<=$1) THEN 'OPEN'
-    ELSE w.status END)='LEASED' AND w.version=n.version
-        AND n.status NOT IN ('PRUNED','VERIFIED') AND t.status='ACTIVE' AND w.operator IS NOT NULL AND EXISTS (SELECT 1 FROM exploration_settings s WHERE s.task_id=w.task_id AND s.enabled=1) ORDER BY w.operator";

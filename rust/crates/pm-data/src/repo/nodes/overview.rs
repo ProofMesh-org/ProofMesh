@@ -68,7 +68,11 @@ pub(super) async fn search_verified_lemmas(
            AND ($1::text IS NULL OR n.task_id = $1)
            AND ($2::boolean = FALSE OR t.status IN ('MERGED', 'GOLDBACH_PROVED'))
            AND ($4::text IS NULL OR EXISTS (
-               SELECT 1 FROM jsonb_array_elements_text(t.tags::jsonb) AS tag(value)
+               SELECT 1 FROM jsonb_array_elements_text(
+                   CASE WHEN jsonb_typeof(pm_json_extract_jsonb(t.tags, '$')) = 'array'
+                        THEN pm_json_extract_jsonb(t.tags, '$')
+                        ELSE '[]'::jsonb END
+               ) AS tag(value)
                WHERE lower(tag.value) = lower($4)
            ))
            AND NOT EXISTS (
@@ -83,20 +87,25 @@ pub(super) async fn search_verified_lemmas(
            )
          ORDER BY
            (EXISTS (
-               SELECT 1 FROM jsonb_array_elements_text(t.tags::jsonb) AS tag(value)
+               SELECT 1 FROM jsonb_array_elements_text(
+                   CASE WHEN jsonb_typeof(pm_json_extract_jsonb(t.tags, '$')) = 'array'
+                        THEN pm_json_extract_jsonb(t.tags, '$')
+                        ELSE '[]'::jsonb END
+               ) AS tag(value)
                WHERE lower(tag.value) = 'tool-kit'
            )) DESC,
            (t.status IN ('MERGED', 'GOLDBACH_PROVED')) DESC,
            (n.parent_node_id IS NULL) DESC,
            n.task_id ASC,
            n.seq ASC
-         LIMIT 500",
+         LIMIT $6",
     )
     .bind(query.task_id.as_deref())
     .bind(query.only_merged)
     .bind(&token_patterns)
     .bind(query.tag.as_deref())
     .bind(query.include_proof)
+    .bind(query.candidate_limit.clamp(1, 500))
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -231,37 +240,8 @@ pub(super) async fn get_task_overview_bundle(
     };
     let task = TaskRecord::decode(&task_row)?;
 
-    let exp_row = sqlx::query(
-        "SELECT enabled, max_active, draft_limit, drafts_used
-         FROM exploration_settings WHERE task_id = $1",
-    )
-    .bind(task_id)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let exploration = match exp_row {
-        Some(r) => {
-            let unresolved_decisions: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM exploration_decisions
-                 WHERE task_id = $1 AND resolved_by IS NULL",
-            )
-            .bind(task_id)
-            .fetch_one(&mut *tx)
-            .await?;
-            let pending_candidates: i64 = sqlx::query_scalar(PENDING_CANDIDATES_COUNT)
-                .bind(task_id)
-                .bind(now)
-                .fetch_one(&mut *tx)
-                .await?;
-            Some(OverviewExplorationSettings {
-                enabled: r.try_get::<i32, _>("enabled")? != 0,
-                max_active: r.try_get("max_active")?,
-                draft_limit: r.try_get("draft_limit")?,
-                drafts_used: r.try_get("drafts_used")?,
-                pending_decisions: unresolved_decisions + pending_candidates,
-            })
-        }
-        None => None,
-    };
+    // Legacy `exploration_*` tables were dropped in migration 0038 (DEC-22 Option A).
+    let exploration = None;
 
     let node_rows = sqlx::query(
         "SELECT node_id, parent_node_id,
@@ -470,53 +450,3 @@ pub(super) async fn get_task_overview_bundle(
         exploration,
     }))
 }
-
-const PENDING_CANDIDATES_COUNT: &str = r"
-SELECT count(*)
-FROM explorations w
-JOIN exploration_events e USING(work_id)
-JOIN nodes n ON n.node_id = w.node_id
-JOIN tasks t ON t.task_id = w.task_id
-JOIN exploration_settings s ON s.task_id = w.task_id
-WHERE w.task_id = $1
-  AND (
-      w.status IN ('CANDIDATE', 'OPEN', 'BUDGET_EXHAUSTED')
-      OR (
-          w.status = 'LEASED'
-          AND (
-              CASE WHEN w.expires_at IS NULL THEN NULL
-                   ELSE LEAST(w.expires_at, COALESCE(CASE WHEN w.operations <> '[]' THEN w.created_at + 60.0 * w.minutes END, w.expires_at))
-              END
-          ) <= $2
-      )
-  )
-  AND e.epoch = w.epoch
-  AND s.enabled <> 0
-  AND t.status = 'ACTIVE'
-  AND n.version = w.version
-  AND n.status NOT IN ('VERIFIED', 'PRUNED')
-  AND e.kind = 'candidate'
-  AND e.event_id = (
-      SELECT MAX(v.event_id) FROM exploration_events v WHERE v.work_id = e.work_id AND v.kind = 'candidate'
-  )
-  AND NOT EXISTS (
-      SELECT 1 FROM exploration_events r
-      WHERE r.work_id = e.work_id AND r.source_event = e.event_id
-        AND r.kind IN ('candidate_returned', 'candidate_rejected', 'adopted')
-  )
-  AND NOT EXISTS (
-      SELECT 1
-      FROM pm_json_each(e.candidate, '$.ancestor_versions') frozen
-      LEFT JOIN nodes actual ON actual.node_id = frozen.key
-      WHERE actual.version::text IS DISTINCT FROM frozen.value
-         OR actual.status IN ('VERIFIED', 'PRUNED')
-  )
-  AND NOT EXISTS (
-      SELECT 1 FROM nodes child
-      WHERE child.parent_node_id = pm_json_text(e.candidate, '$.target_node_id')
-        AND child.status <> 'PRUNED'
-        AND child.node_id NOT IN (
-            SELECT value FROM pm_json_each(e.candidate, '$.keep_children')
-            WHERE value IS NOT NULL
-        )
-  )";

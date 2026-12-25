@@ -68,17 +68,38 @@ pub struct NodeOwnershipRecord {
     pub co_planners: Vec<String>,
 }
 
-/// Mirror `service.py::assert_can_manage_task`.
+/// Mirror `service.py::assert_can_manage_task`: admins and unnamed Host tokens
+/// may manage any task; named planners may manage unowned tasks or tasks they
+/// own/co-plan, and only the owner (or admin/Host token) may change membership
+/// (`owner_planner` / `co_planners`).
 pub fn check_can_manage_task(
     actor: &PlannerActor,
-    _owner_planner: Option<&str>,
-    _co_planners: &[String],
-    _change_members: bool,
+    owner_planner: Option<&str>,
+    co_planners: &[String],
+    change_members: bool,
 ) -> Result<(), DomainError> {
-    if matches!(actor.role.as_str(), "admin" | "planner") {
+    if !matches!(actor.role.as_str(), "admin" | "planner") {
+        return Err(DomainError::Forbidden("planner role required".into()));
+    }
+    if actor.role == "admin" || actor.member_id.is_none() {
         return Ok(());
     }
-    Err(DomainError::Forbidden("planner role required".into()))
+    let Some(owner) = owner_planner else {
+        // Unowned legacy/host task: any named planner may manage (matches Web UI canManageTask).
+        return Ok(());
+    };
+    let member = actor.member_id.as_deref().unwrap_or_default();
+    if member == owner {
+        return Ok(());
+    }
+    if !change_members && co_planners.iter().any(|co| co == member) {
+        return Ok(());
+    }
+    Err(DomainError::Forbidden(if change_members {
+        "only the task owner_planner or admin may change task membership".into()
+    } else {
+        "task belongs to another planner".into()
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -495,25 +516,47 @@ mod tests {
             role: "admin".into(),
             member_id: Some("root".into()),
         };
+        assert!(check_can_manage_task(&admin, Some("alice"), &[], false).is_ok());
         assert!(check_can_manage_task(&admin, Some("alice"), &[], true).is_ok());
+
+        let host_token = PlannerActor {
+            role: "planner".into(),
+            member_id: None,
+        };
+        assert!(check_can_manage_task(&host_token, Some("alice"), &[], false).is_ok());
+        assert!(check_can_manage_task(&host_token, Some("alice"), &[], true).is_ok());
+
+        let owner = PlannerActor {
+            role: "planner".into(),
+            member_id: Some("alice".into()),
+        };
+        assert!(check_can_manage_task(&owner, Some("alice"), &["bob".into()], false).is_ok());
+        assert!(check_can_manage_task(&owner, Some("alice"), &["bob".into()], true).is_ok());
 
         let co = PlannerActor {
             role: "planner".into(),
             member_id: Some("bob".into()),
         };
         assert!(check_can_manage_task(&co, Some("alice"), &["bob".into()], false).is_ok());
-        assert!(check_can_manage_task(&co, Some("alice"), &["bob".into()], true).is_ok());
+        assert!(matches!(
+            check_can_manage_task(&co, Some("alice"), &["bob".into()], true),
+            Err(DomainError::Forbidden(_))
+        ));
 
         let other_planner = PlannerActor {
             role: "planner".into(),
             member_id: Some("eve".into()),
         };
-        assert!(
-            check_can_manage_task(&other_planner, Some("alice"), &["bob".into()], false).is_ok()
-        );
-        assert!(
-            check_can_manage_task(&other_planner, Some("alice"), &["bob".into()], true).is_ok()
-        );
+        assert!(matches!(
+            check_can_manage_task(&other_planner, Some("alice"), &["bob".into()], false),
+            Err(DomainError::Forbidden(_))
+        ));
+        assert!(matches!(
+            check_can_manage_task(&other_planner, Some("alice"), &["bob".into()], true),
+            Err(DomainError::Forbidden(_))
+        ));
+        assert!(check_can_manage_task(&other_planner, None, &[], false).is_ok());
+        assert!(check_can_manage_task(&other_planner, None, &[], true).is_ok());
 
         let prover = PlannerActor {
             role: "prover".into(),

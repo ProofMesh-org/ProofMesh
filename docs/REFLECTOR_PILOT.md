@@ -19,7 +19,7 @@
 
 对应 [#66](https://github.com/ProofMesh-org/ProofMesh/issues/66)。数学负责人选择一条牵动多个分支的未证引理，独立会话找可检查的风险，Planner 回应，负责人决定是否调整。现有[单次引理复核模板](METACOGNITION.md#单次引理复核负责人按需使用)可直接用于手工基线。
 
-> **状态（#387，已退役）**：原 Python 侧 `reflect_route(task_id, node_id=None, max_findings=3, has_human_lead=None)`（MCP）与 `GET /api/tasks/<task_id>/reflect`（REST）只读模块（回应 #66 与 #166）以及材料脚本、CLI 均已随 Python 控制面退役，**当前 `pm-host` 无对应接口**，仅上文 §1 的 `pm_domain::reflector` 拆分门禁在 Rust Host 实时运行。下方历史演练步骤**当前不可执行**，仅保留为设计记录。
+> **状态（#387 / Cutover-4C，已退役）**：原 Python 侧 `reflect_route(task_id, node_id=None, max_findings=3, has_human_lead=None)`（MCP）与 `GET /api/tasks/<task_id>/reflect`（REST）只读模块（回应 #66 与 #166）以及材料脚本、CLI 均已随 Python 控制面与 Cutover-4C 退役，**当前 `pm-host` 无对应接口**，仅上文 §1 的 `pm_domain::reflector` 拆分门禁在 Rust Host 实时运行。下方历史演练步骤**当前不可执行**，仅保留为设计记录。
 
 ## 35 分钟走一遍
 

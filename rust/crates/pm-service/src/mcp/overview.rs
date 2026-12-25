@@ -135,6 +135,7 @@ pub(super) fn single_node_solvability(
 pub(super) fn build_task_overview_payload(
     bundle: &TaskOverviewBundle,
     evidence: &dyn ImportEvidence,
+    _observed_verifier_ready: bool,
     verification_job_access: &BTreeMap<String, bool>,
     now: f64,
 ) -> Value {
@@ -574,7 +575,7 @@ pub(super) fn build_task_overview_payload(
                 "keep_children": p.keep_children,
                 "shared_child_ids": p.shared_child_ids,
                 "child_specs": specs,
-                "glue_check": "LEAN_CHECKED",
+                "glue_check": check_label,
                 "glue_proof": spotlight_untrusted(&p.glue_proof, &nonce),
                 "glue_helpers": spotlight_untrusted(&p.glue_helpers, &nonce),
                 "rationale": spotlight_untrusted(&p.rationale, &nonce),
@@ -592,11 +593,12 @@ pub(super) fn build_task_overview_payload(
         .recent_notes
         .iter()
         .map(|note| {
-            let content = if note.authority == "authoritative" {
-                note.content.clone()
-            } else {
-                spotlight_untrusted(&note.content, &nonce)
-            };
+            let content = crate::workbench::spotlight_note_content(
+                &note.content,
+                &note.authority,
+                &note.kind,
+                &delimiter,
+            );
             json!({
                 "note_id": note.note_id,
                 "task_id": note.task_id,
@@ -670,4 +672,62 @@ pub(super) fn build_task_overview_payload(
         "untrusted_data_delimiter": delimiter,
         "peer_policy": PEER_POLICY,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pm_domain::{OverviewProposalRecord, TaskRecord};
+
+    fn sample_bundle(backend: &str) -> TaskOverviewBundle {
+        TaskOverviewBundle {
+            task: TaskRecord {
+                task_id: "T-mock".into(),
+                module_name: "Demo.Mod".into(),
+                status: "ACTIVE".into(),
+                backend: backend.into(),
+                dispatch_enabled: true,
+                ..Default::default()
+            },
+            pending_proposals: vec![OverviewProposalRecord {
+                proposal_id: "rp-1".into(),
+                task_id: "T-mock".into(),
+                target_node_id: "n-1".into(),
+                status: "PENDING".into(),
+                child_specs: "[]".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn overview_uses_backend_check_label() {
+        let access = BTreeMap::new();
+        let mock_overview = build_task_overview_payload(
+            &sample_bundle("mock"),
+            &BaseImportsOnly,
+            false,
+            &access,
+            100.0,
+        );
+        assert_eq!(
+            mock_overview["pending_proposals"][0]["glue_check"],
+            "MOCK_CHECKED"
+        );
+        assert!(mock_overview.get("grh_support").is_none());
+
+        let lean_overview = build_task_overview_payload(
+            &sample_bundle("lean"),
+            &BaseImportsOnly,
+            true,
+            &access,
+            100.0,
+        );
+        assert_eq!(
+            lean_overview["pending_proposals"][0]["glue_check"],
+            "LEAN_CHECKED"
+        );
+        assert!(lean_overview.get("grh_support").is_none());
+    }
 }

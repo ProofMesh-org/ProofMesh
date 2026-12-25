@@ -3,6 +3,7 @@
 mod deliveries;
 mod helpers;
 mod mcp_jobs;
+mod settle;
 
 use super::PgRepositories;
 use crate::DataError;
@@ -107,9 +108,8 @@ pub trait ExternalVerifierRepository: Send + Sync {
         now: f64,
     ) -> Result<Option<ExternalVerificationJobRecord>, DataError>;
 
-    /// Atomically locks the `external_verification_jobs` row (`FOR UPDATE`),
-    /// commits the verified leaf proof inside a nested PostgreSQL savepoint,
-    /// and settles `external_verification_jobs` in the SAME outer transaction.
+    /// Savepoint-fenced atomic settlement following the strictly acyclic lock
+    /// order `nodes (asc) -> tasks -> external_verification_jobs`.
     async fn commit_verified_proof_and_complete_job(
         &self,
         commit_req: &CommitVerifiedProofRequest,
@@ -119,9 +119,8 @@ pub trait ExternalVerifierRepository: Send + Sync {
         now: f64,
     ) -> Result<ExternalVerificationJobRecord, DataError>;
 
-    /// Atomically locks the `external_verification_jobs` row (`FOR UPDATE`),
-    /// commits the verified decomposition inside a nested PostgreSQL savepoint,
-    /// and settles `external_verification_jobs` in the SAME outer transaction.
+    /// Savepoint-fenced atomic settlement following the strictly acyclic lock
+    /// order `github_members -> member_quota -> nodes (asc) -> tasks -> external_verification_jobs`.
     async fn commit_decomposition_and_complete_job(
         &self,
         commit_req: &CommitDecompositionRequest,
@@ -271,7 +270,7 @@ impl ExternalVerifierRepository for PgRepositories {
         node_id: &str,
         lease_epoch: i32,
     ) -> Result<(), DataError> {
-        mcp_jobs::abort_reserved_external_job(self, job_id, node_id, lease_epoch).await
+        settle::abort_reserved_external_job(self, job_id, node_id, lease_epoch).await
     }
 
     async fn get_external_job(
@@ -300,7 +299,7 @@ impl ExternalVerifierRepository for PgRepositories {
         refund_verify_attempt: bool,
         now: f64,
     ) -> Result<Option<ExternalVerificationJobRecord>, DataError> {
-        mcp_jobs::complete_external_job(
+        settle::complete_external_job(
             self,
             job_id,
             expected_request_json,
@@ -319,7 +318,7 @@ impl ExternalVerifierRepository for PgRepositories {
         verifier_worker_id: Option<&str>,
         now: f64,
     ) -> Result<ExternalVerificationJobRecord, DataError> {
-        mcp_jobs::commit_verified_proof_and_complete_job(
+        settle::commit_verified_proof_and_complete_job(
             self,
             commit_req,
             job_id,
@@ -338,7 +337,7 @@ impl ExternalVerifierRepository for PgRepositories {
         verifier_worker_id: Option<&str>,
         now: f64,
     ) -> Result<ExternalVerificationJobRecord, DataError> {
-        mcp_jobs::commit_decomposition_and_complete_job(
+        settle::commit_decomposition_and_complete_job(
             self,
             commit_req,
             job_id,

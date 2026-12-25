@@ -18,7 +18,7 @@ fn tokens(mut s: &str) -> Vec<&str> {
             continue;
         }
         if let Some(rest) = s.strip_prefix("/-") {
-            s = rest;
+            s = rest.chars().next().map_or("", |c| &rest[c.len_utf8()..]);
             let mut depth = 1;
             while depth > 0 && !s.is_empty() {
                 if let Some(rest) = s.strip_prefix("/-") {
@@ -351,6 +351,7 @@ mod tests {
             "⊥",
             "theorem stub : _root_.True",
             "/- note -/",
+            "/-/- -/\nTrue\n-- -/",
         ] {
             assert!(check_child("G", child).unwrap_err().contains("EMPTY_GOAL"));
         }

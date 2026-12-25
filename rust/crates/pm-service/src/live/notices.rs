@@ -76,6 +76,7 @@ impl<R: ClusterRepository, S> LiveService<R, S> {
                 after_id: cursor,
                 unread_only,
                 member: auth.member_id.clone(),
+                record_delivery: false,
             },
         )
         .await
@@ -91,6 +92,7 @@ impl<R: ClusterRepository, S> LiveService<R, S> {
                 after_id: 0,
                 unread_only: true,
                 member: Some(agent_id.into()),
+                record_delivery: true,
             },
         )
         .await

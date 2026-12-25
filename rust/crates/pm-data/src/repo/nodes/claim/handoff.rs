@@ -118,7 +118,6 @@ pub(crate) async fn save_checkpoint(
             .execute(&mut *tx)
             .await?;
     }
-    crate::summary_changes::touch_node_summary_change_by_id(&mut tx, &req.node_id).await?;
 
     let total_tokens =
         effective_total_tokens(req.input_tokens, req.output_tokens, req.total_tokens);
@@ -415,7 +414,6 @@ pub(crate) async fn report_failure(
             .execute(&mut *tx)
             .await?;
     }
-    crate::summary_changes::touch_node_summary_change_by_id(&mut tx, &req.node_id).await?;
 
     let outcome = ReportFailureOutcome {
         failure_id,

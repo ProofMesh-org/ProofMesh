@@ -333,6 +333,11 @@ async fn preflight_recovers_terminal_dag_and_fences_stale_results() {
         assert!(child.wait().unwrap().success());
     }
     let current = repo.next_merge_task("").await.unwrap().unwrap();
+    // Persisted `task_merge_retries` enforces `PENDING_POLL_MIN_INTERVAL` across
+    // fresh bridge instances (restarts / sibling replicas) before allowing retry.
+    bridge().reconcile_merge(&mut String::new()).await.unwrap();
+    assert_eq!(verifier.2.load(Ordering::SeqCst), 1);
+    tokio::time::sleep(Duration::from_secs(1)).await;
     bridge().reconcile_merge(&mut String::new()).await.unwrap();
     assert!(!repo.finish_merge(&current, Err("late")).await.unwrap());
     assert!(repo.next_merge_task("").await.unwrap().is_none());

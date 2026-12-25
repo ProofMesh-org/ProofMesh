@@ -22,6 +22,7 @@ jobs:
       github.ref == 'refs/heads/main' &&
       github.event.repository.default_branch == 'main'
     runs-on: ubuntu-latest
+    environment: release-ghcr
     permissions:
       contents: read
       packages: write

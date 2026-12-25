@@ -134,6 +134,29 @@ async fn read_json_response(
     serde_json::from_slice(&bytes).map_err(|_| failed.into())
 }
 
+fn validate_health_report(report: &Value) -> Result<(), String> {
+    const FAILED: &str = "authenticated pm-host health check failed";
+    if report["ok"].as_bool() != Some(true) {
+        return Err(FAILED.into());
+    }
+    if report["version"]
+        .as_str()
+        .is_none_or(|v| v.trim().is_empty())
+    {
+        return Err("missing Host version".into());
+    }
+    if report["api_mode"]
+        .as_str()
+        .is_none_or(|v| v.trim().is_empty())
+        || report["database_backend"]
+            .as_str()
+            .is_none_or(|v| v.trim().is_empty())
+    {
+        return Err(FAILED.into());
+    }
+    Ok(())
+}
+
 async fn health(url: &Url, token: &str) -> Result<(), String> {
     const FAILED: &str = "authenticated pm-host health check failed";
     let client = Client::builder()
@@ -151,16 +174,7 @@ async fn health(url: &Url, token: &str) -> Result<(), String> {
         .await
         .map_err(|_| FAILED)?;
     let report = read_json_response(response, FAILED).await?;
-    if report["component"].as_str() != Some("pm-host") {
-        return Err(FAILED.into());
-    }
-    if report["version"]
-        .as_str()
-        .is_none_or(|v| v.trim().is_empty())
-    {
-        return Err("missing Host version".into());
-    }
-    Ok(())
+    validate_health_report(&report)
 }
 
 async fn verifier_health(url: &Url) -> Result<(), String> {
@@ -435,5 +449,36 @@ mod tests {
         let mut bad_size = good;
         bad_size["files"]["pm-worker"]["size"] = 0.into();
         assert!(check_bundle_info(bad_size.to_string().as_bytes(), "0.1.0").is_err());
+    }
+
+    #[test]
+    fn validates_live_pm_host_health_contract() {
+        let live = serde_json::json!({
+            "ok": true,
+            "version": "4.2.1",
+            "api_mode": "headless",
+            "database_backend": "postgresql",
+            "backend": "lean",
+            "verifier_mode": "remote",
+            "roles": ["draft_verifier"],
+            "role": "draft_verifier",
+            "member_id": "smoke",
+            "l1_sandbox": "remote",
+            "unsafe_host_l1": false,
+            "metacognition": false
+        });
+        assert!(validate_health_report(&live).is_ok());
+
+        for bad in [
+            serde_json::json!({"ok": false, "version": "4.2.1", "api_mode": "headless", "database_backend": "postgresql"}),
+            serde_json::json!({"ok": true, "version": " ", "api_mode": "headless", "database_backend": "postgresql"}),
+            serde_json::json!({"ok": true, "version": "4.2.1"}),
+            serde_json::json!({"component": "pm-host", "version": "fixture"}),
+        ] {
+            assert!(
+                validate_health_report(&bad).is_err(),
+                "expected invalid health report rejection for {bad}"
+            );
+        }
     }
 }

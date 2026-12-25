@@ -400,6 +400,7 @@ mod tests {
             json!({"helpers": "x".repeat(MAX_CHECKPOINT_CODE_BYTES + 1)}),
             json!({"partial_code": "by\u{200b}sorry"}),
             json!({"helpers": "end Foo"}),
+            json!({"helpers": "let _ := \"--\"; end ProofMesh"}),
             json!({"note": format!("leak pm_{}", "a".repeat(43))}),
             json!({"note": 42}),
         ] {

@@ -4,6 +4,7 @@
 mod delivery;
 mod knowledge;
 mod list;
+mod settlement;
 mod work;
 
 use super::{cluster, PgRepositories};
@@ -31,6 +32,7 @@ pub trait ProjectRepository: Send + Sync {
         actor: Option<&str>,
         action: &ProjectAction,
         lease_ttl: Duration,
+        guard_ttl: Option<Duration>,
     ) -> Result<Value, DomainError>;
 }
 
@@ -66,6 +68,9 @@ impl From<sqlx::Error> for Failure {
         if let Some(db) = error.as_database_error() {
             if db.code().as_deref() == Some("55000") && db.message() == "dispatch_guard_active" {
                 return conflict("dispatch_guard_active");
+            }
+            if db.code().as_deref() == Some("P0001") && db.message().contains("reversal") {
+                return conflict("invalid_settlement_reversal");
             }
             match db.code().as_deref() {
                 Some("23505" | "40001" | "40P01") => return conflict("concurrent_change"),
@@ -113,8 +118,9 @@ impl ProjectRepository for PgRepositories {
         actor: Option<&str>,
         action: &ProjectAction,
         lease_ttl: Duration,
+        guard_ttl: Option<Duration>,
     ) -> Result<Value, DomainError> {
-        execute(self, project, actor, action, lease_ttl)
+        execute(self, project, actor, action, lease_ttl, guard_ttl)
             .await
             .map_err(|e| e.0)
     }
@@ -135,6 +141,7 @@ async fn execute(
     actor: Option<&str>,
     action: &ProjectAction,
     ttl: Duration,
+    guard_ttl: Option<Duration>,
 ) -> DbResult<Value> {
     use ProjectAction::*;
     let read_only = action.is_read();
@@ -143,53 +150,85 @@ async fn execute(
     } else {
         repo.pool.begin_read_write().await?
     };
-    check_maintenance(&mut tx).await?;
+    if !matches!(action, ForceReleaseDispatchGuard { .. }) {
+        check_maintenance(&mut tx).await?;
+    }
     let result = if read_only {
-        // Public projects allow read-only browsing; keep private non-members
-        // and unknown projects indistinguishable.
-        sqlx::query_scalar::<_, String>(
-            "SELECT project_id FROM pm_projects
-             WHERE project_id=$1
-               AND (visibility='public'
-                    OR ($2::text IS NOT NULL AND (owner_id=$2 OR $2=ANY(members))))",
-        )
-        .bind(project)
-        .bind(actor)
-        .fetch_one(&mut *tx)
-        .await?;
-        match action {
-            Inspect => inspect(&mut tx, project).await?,
-            ListWork {
-                page,
-                claimable_only,
-            } => list::work(&mut tx, project, page, *claimable_only).await?,
-            Work(id) => work::get(&mut tx, project, id).await?,
-            ListDeliveries { page, pending_only } => {
-                list::deliveries(&mut tx, project, page, *pending_only).await?
-            }
-            Delivery(id) => delivery::get(&mut tx, project, id).await?,
-            ListKnowledge {
-                page,
-                kind,
-                tag,
-                query,
-            } => {
-                knowledge::list(
-                    &mut tx,
-                    project,
+        if matches!(action, Roster) {
+            // `GET /roster` exposes member GitHub IDs/logins: require
+            // authenticated project membership even on `public` projects,
+            // using case-insensitive `LOWER(member_id)` matching (`SEAM-05`).
+            let member = actor.ok_or_else(|| forbidden("named_member_required"))?;
+            sqlx::query_scalar::<_, String>(
+                "SELECT project_id FROM pm_projects
+                 WHERE project_id=$1
+                   AND (LOWER(owner_id)=LOWER($2)
+                        OR EXISTS (
+                            SELECT 1 FROM unnest(members) AS m
+                            WHERE LOWER(m)=LOWER($2)
+                        ))",
+            )
+            .bind(project)
+            .bind(member)
+            .fetch_one(&mut *tx)
+            .await?;
+            settlement::roster(&mut tx, project).await?
+        } else {
+            // Public projects allow read-only browsing; keep private non-members
+            // and unknown projects indistinguishable.
+            sqlx::query_scalar::<_, String>(
+                "SELECT project_id FROM pm_projects
+                 WHERE project_id=$1
+                   AND (visibility='public'
+                        OR ($2::text IS NOT NULL AND (owner_id=$2 OR $2=ANY(members))))",
+            )
+            .bind(project)
+            .bind(actor)
+            .fetch_one(&mut *tx)
+            .await?;
+            match action {
+                Inspect => inspect(&mut tx, project).await?,
+                ListWork {
                     page,
-                    kind.as_deref(),
-                    tag.as_deref(),
-                    query.as_deref(),
-                )
-                .await?
+                    claimable_only,
+                } => list::work(&mut tx, project, page, *claimable_only).await?,
+                Work(id) => work::get(&mut tx, project, id).await?,
+                ListDeliveries { page, pending_only } => {
+                    list::deliveries(&mut tx, project, page, *pending_only).await?
+                }
+                Delivery(id) => delivery::get(&mut tx, project, id).await?,
+                ListKnowledge {
+                    page,
+                    kind,
+                    tag,
+                    query,
+                } => {
+                    knowledge::list(
+                        &mut tx,
+                        project,
+                        page,
+                        kind.as_deref(),
+                        tag.as_deref(),
+                        query.as_deref(),
+                    )
+                    .await?
+                }
+                Knowledge(id) => knowledge::get(&mut tx, project, id).await?,
+                _ => unreachable!("handled in write or roster branch"),
             }
-            Knowledge(id) => knowledge::get(&mut tx, project, id).await?,
-            _ => unreachable!("handled in write branch"),
         }
     } else {
         let actor = actor.ok_or_else(|| forbidden("named_member_required"))?;
-        if !matches!(action, Create { .. }) {
+        if matches!(action, ForceReleaseDispatchGuard { .. }) {
+            // Host admins may break a wedged dispatch guard even when not a
+            // project member; still verify the target project exists.
+            sqlx::query_scalar::<_, String>(
+                "SELECT project_id FROM pm_projects WHERE project_id=$1",
+            )
+            .bind(project)
+            .fetch_one(&mut *tx)
+            .await?;
+        } else if !matches!(action, Create { .. }) {
             // Public visibility never grants write access. Keep non-members
             // and unknown projects indistinguishable.
             let owner: String = sqlx::query_scalar(
@@ -202,8 +241,8 @@ async fn execute(
             .await?;
             if matches!(
                 action,
-                Bind(..) | DispatchGuard(..) | ReleaseDispatchGuard(..)
-            ) && owner != actor
+                Bind(..) | DispatchGuard(..) | ReleaseDispatchGuard(..) | RecordSettlement(..)
+            ) && !owner.eq_ignore_ascii_case(actor)
             {
                 return Err(forbidden("project_owner_required"));
             }
@@ -237,12 +276,28 @@ async fn execute(
             Submit(id, s) => delivery::submit(&mut tx, project, id, actor, s).await?,
             Review(id, r) => delivery::review(&mut tx, project, id, actor, r).await?,
             DispatchGuard(work_id, g) => {
-                dispatch_guard::acquire(&mut tx, project, work_id, g).await?
+                dispatch_guard::acquire(&mut tx, project, work_id, g, guard_ttl).await?
             }
             ReleaseDispatchGuard(work_id, guard_id) => {
                 dispatch_guard::release(&mut tx, project, work_id, guard_id).await?
             }
+            ForceReleaseDispatchGuard {
+                work_id,
+                guard_id,
+                reason,
+            } => {
+                dispatch_guard::force_release(
+                    &mut tx,
+                    project,
+                    work_id,
+                    guard_id.as_deref(),
+                    actor,
+                    reason,
+                )
+                .await?
+            }
             RecordKnowledge(entry) => knowledge::record(&mut tx, project, actor, entry).await?,
+            RecordSettlement(ev) => settlement::record(&mut tx, project, ev).await?,
             _ => unreachable!("handled in read branch"),
         }
     };

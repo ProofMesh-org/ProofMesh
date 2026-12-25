@@ -175,6 +175,13 @@ impl PlannerControlService for AcceptingPolicyPlanner {
     ) -> Result<pm_domain::ForceReleaseNodeResult, DomainError> {
         Err(DomainError::ServiceUnavailable("stub".into()))
     }
+    async fn review_count_counterexample(
+        &self,
+        _: &pm_domain::PlannerActor,
+        _: &pm_domain::ReviewCountCounterexampleRequest,
+    ) -> Result<pm_domain::ReviewCountCounterexampleResult, DomainError> {
+        Err(DomainError::ServiceUnavailable("stub".into()))
+    }
     async fn list_replan_proposals(
         &self,
         _: &str,

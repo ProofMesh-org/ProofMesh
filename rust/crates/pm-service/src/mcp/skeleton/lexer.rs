@@ -108,9 +108,10 @@ fn match_lean_char_literal(rest: &str) -> Option<usize> {
     }
 }
 
-/// Match a Lean 4 raw string literal (`r"..."`, `r#"..."#`, ...) at index 0 of `rest`.
+/// Match a Lean 4 raw string literal (`r#"..."#`, `r##"..."##`, ...) at index 0 of `rest`.
+/// Lean 4 requires at least one `#` (`hashes >= 1`); bare `r"..."` is NOT a raw string literal.
 /// Returns `Some((hashes, close_quote_offset, close_end_offset))` on match,
-/// `Some(Err(UnclosedString))` if `r#*"` opened a raw string without closing `"#*`,
+/// `Some(Err(UnclosedString))` if `r#+"` opened a raw string without closing `"#+`,
 /// or `None` if `rest` does not start with a raw string opener.
 fn match_lean_raw_string(rest: &str) -> Option<Result<(usize, usize, usize), LeanScanError>> {
     let bytes = rest.as_bytes();
@@ -121,7 +122,7 @@ fn match_lean_raw_string(rest: &str) -> Option<Result<(usize, usize, usize), Lea
     while bytes.get(1 + hashes) == Some(&b'#') {
         hashes += 1;
     }
-    if bytes.get(1 + hashes) != Some(&b'"') {
+    if hashes == 0 || bytes.get(1 + hashes) != Some(&b'"') {
         return None;
     }
     let content_start = 1 + hashes + 1;
@@ -285,11 +286,18 @@ pub(super) fn scan_lean_source(
             return Err(LeanScanError::UnbalancedComment);
         }
 
-        // Nested block comment `/- ... -/`
+        // Nested block comment `/- ... -/` matching Lean 4 `Basic.lean:578-585`:
+        // depth-0 `/-` always consumes the 3rd character before entering depth 1
+        // (so `/-/- -/` closes at `-/` instead of nesting to depth 2).
         if rest.starts_with("/-") {
             let mut depth = 1usize;
             out.push_str("  ");
             i += 2;
+            let Some(third) = source[i..].chars().next() else {
+                return Err(LeanScanError::UnbalancedComment);
+            };
+            push_masked_char(&mut out, third, char_width_spaces);
+            i += third.len_utf8();
             while i < source.len() && depth > 0 {
                 if source[i..].starts_with("/-") {
                     depth += 1;
@@ -628,9 +636,49 @@ pub fn visible_lean_source(source: &str) -> Result<String, DomainError> {
     scan_lean_source(source, false, false).map_err(LeanScanError::into_skeleton_error)
 }
 
+/// Mask Lean comments and string/raw-string/char literal interiors while preserving
+/// exact UTF-8 byte offsets (used by `expand_skeleton` and `contains_placeholder_token`).
+pub(super) fn mask_lean_comments_and_strings_bytes(source: &str) -> Result<String, DomainError> {
+    scan_lean_source(source, true, false).map_err(LeanScanError::into_skeleton_error)
+}
+
 /// Mask Lean comments (`-- ...`, nested `/- ... -/`) AND string/raw-string/char literal
 /// interiors with 1 ASCII space per Unicode scalar character (preserving `\n` and exact
 /// Lean 4 character column offsets) for static-guard analysis.
 pub fn mask_lean_comments_and_strings(source: &str) -> Result<String, DomainError> {
     scan_lean_source(source, true, true).map_err(LeanScanError::into_skeleton_error)
+}
+
+/// Detect unregistered placeholder tokens (`sorry`, `admit`, `sorryAx`) outside
+/// Lean comments and string/char literals, while also checking guillemet-quoted
+/// identifiers (`«sorry»`, `«admit»`, `«sorryAx»`).
+pub fn contains_placeholder_token(source: &str) -> Result<bool, DomainError> {
+    let masked = mask_lean_comments_and_strings_bytes(source)?;
+    let mut pos = 0;
+    while pos < masked.len() {
+        let rest = &masked[pos..];
+        if let Some(after_open) = rest.strip_prefix('«') {
+            let Some(rel_close) = after_open.find('»') else {
+                return Err(DomainError::BadRequest(
+                    "unclosed quoted identifier in skeleton".into(),
+                ));
+            };
+            let quoted = &after_open[..rel_close];
+            if matches!(quoted, "sorry" | "admit" | "sorryAx") {
+                return Ok(true);
+            }
+            pos += '«'.len_utf8() + rel_close + '»'.len_utf8();
+            continue;
+        }
+        let next_guil = rest.find('«').unwrap_or(rest.len());
+        let chunk = &rest[..next_guil];
+        if chunk
+            .split(|c: char| !is_ident_continue(c))
+            .any(|tok| matches!(tok, "sorry" | "admit" | "sorryAx"))
+        {
+            return Ok(true);
+        }
+        pos += next_guil;
+    }
+    Ok(false)
 }

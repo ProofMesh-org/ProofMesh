@@ -2,8 +2,6 @@ use super::*;
 use std::sync::{Arc, Mutex};
 use tracing::instrument::WithSubscriber;
 
-const HANDOFF_GRACE_SECONDS: f64 = 300.0;
-
 #[derive(Clone, Default)]
 struct CheckpointCapture {
     events: Arc<Mutex<Vec<serde_json::Value>>>,
@@ -69,7 +67,7 @@ impl tracing::Subscriber for CheckpointCapture {
     fn exit(&self, _span: &tracing::span::Id) {}
 }
 
-async fn seed_leased_work(db: &sqlx::PgPool, task_id: &str, work_ids: (i64, i64)) {
+async fn seed_leased_nodes(db: &sqlx::PgPool, task_id: &str) {
     sqlx::query(
         "INSERT INTO tasks(task_id, module_name, frozen_statement, imports, backend)
          VALUES ($1, 'GenMod', 'True', '[]', 'mock')",
@@ -89,41 +87,6 @@ async fn seed_leased_work(db: &sqlx::PgPool, task_id: &str, work_ids: (i64, i64)
         .bind(&node_id)
         .bind(task_id)
         .bind(&agent)
-        .execute(db)
-        .await
-        .unwrap();
-    }
-
-    sqlx::query(
-        "INSERT INTO exploration_settings(task_id, max_active, draft_limit) VALUES ($1, 2, 2)",
-    )
-    .bind(task_id)
-    .execute(db)
-    .await
-    .unwrap();
-
-    for (work_id, suffix) in [(work_ids.0, "a"), (work_ids.1, "b")] {
-        let node_id = format!("{task_id}-node-{suffix}");
-        let cred = format!("cred-{task_id}-{suffix}");
-        sqlx::query(
-            "INSERT INTO explorations(work_id, task_id, node_id, version, direction, delegated_by,
-                                      planner_agent, operations, minutes, token_budget, status,
-                                      epoch, expires_at, created_at)
-             VALUES ($1, $2, $3, 1, 'dir', 'host', 'host', '[]', 30, 1000, 'LEASED', 1, 9000.0, 1900.0)",
-        )
-        .bind(work_id)
-        .bind(task_id)
-        .bind(&node_id)
-        .execute(db)
-        .await
-        .unwrap();
-
-        sqlx::query(
-            "INSERT INTO exploration_grants(credential, work_id, epoch, operator, parent_credential, handoff_until)
-             VALUES ($1, $2, 1, 'op', 'parent-cred', 9500.0)",
-        )
-        .bind(&cred)
-        .bind(work_id)
         .execute(db)
         .await
         .unwrap();
@@ -154,9 +117,8 @@ async fn wait_for_blocked_pid(db: &sqlx::PgPool, holder_pid: i32) -> i32 {
 
 /// #411 §3.1d: concurrent schedule-changing `publish_global_notice` calls (`pause` vs `normal`)
 /// must serialize cleanly via the schedule-generation advisory lock with zero deadlock, keeping
-/// `exploration_grants -> explorations (work_id ASC) -> nodes (node_id ASC)` lock ordering and
-/// never allowing an older `pause` generation to retroactively truncate leases after a newer
-/// `normal` generation commits.
+/// `nodes (node_id ASC)` lock ordering and never allowing an older `pause` generation to
+/// retroactively truncate leases after a newer `normal` generation commits.
 #[tokio::test]
 async fn postgres_publish_global_notice_serializes_concurrent_schedule_generations() {
     let Ok(dsn) = env::var("PROOFMESH_DATABASE_URL") else {
@@ -182,18 +144,18 @@ async fn postgres_publish_global_notice_serializes_concurrent_schedule_generatio
             bootstrap::migrate(&config).await;
             let pool = PgPoolHandle::connect(&config).await.unwrap();
             let repo = PgRepositories::new(pool.clone());
-            seed_leased_work(pool.pool(), "gen-task", (10, 11)).await;
+            seed_leased_nodes(pool.pool(), "gen-task").await;
 
-            // Part 1: Verify lock ordering (`explorations` before `nodes`) and schedule-generation
-            // advisory-lock serialization (`pause` vs concurrent `normal`), while `inform` stays
-            // unblocked.
-            let mut exp_holder = pool.pool().begin().await.unwrap();
-            let exp_holder_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-                .fetch_one(&mut *exp_holder)
+            // Part 1: Verify ascending `node_id` lock ordering (`gen-task-node-a` before
+            // `gen-task-node-b`) and schedule-generation advisory-lock serialization (`pause` vs
+            // concurrent `normal`), while `inform` stays unblocked.
+            let mut node_holder = pool.pool().begin().await.unwrap();
+            let node_holder_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&mut *node_holder)
                 .await
                 .unwrap();
-            sqlx::query("SELECT work_id FROM explorations WHERE work_id = 10 FOR UPDATE")
-                .execute(&mut *exp_holder)
+            sqlx::query("SELECT node_id FROM nodes WHERE node_id = 'gen-task-node-a' FOR UPDATE")
+                .execute(&mut *node_holder)
                 .await
                 .unwrap();
 
@@ -217,18 +179,16 @@ async fn postgres_publish_global_notice_serializes_concurrent_schedule_generatio
                     .await
             });
 
-            // `pause_task` must block on `explorations` (work_id = 10) BEFORE locking `nodes`.
-            let pause_pid = wait_for_blocked_pid(pool.pool(), exp_holder_pid).await;
+            // `pause_task` must block on `gen-task-node-a` BEFORE locking `gen-task-node-b`.
+            let pause_pid = wait_for_blocked_pid(pool.pool(), node_holder_pid).await;
             {
                 let mut probe = pool.pool().begin().await.unwrap();
-                sqlx::query("SELECT 1 FROM nodes WHERE task_id = 'gen-task' FOR UPDATE NOWAIT")
-                    .execute(&mut *probe)
-                    .await
-                    .expect("nodes must remain lockable while publish_global_notice waits on explorations");
-                sqlx::query("SELECT 1 FROM explorations WHERE work_id = 11 FOR UPDATE NOWAIT")
-                    .execute(&mut *probe)
-                    .await
-                    .expect("work_id 11 must remain lockable while waiting on work_id 10 (ascending order)");
+                sqlx::query(
+                    "SELECT 1 FROM nodes WHERE node_id = 'gen-task-node-b' FOR UPDATE NOWAIT",
+                )
+                .execute(&mut *probe)
+                .await
+                .expect("gen-task-node-b must remain lockable while waiting on gen-task-node-a (ascending order)");
                 probe.rollback().await.unwrap();
             }
 
@@ -296,9 +256,9 @@ async fn postgres_publish_global_notice_serializes_concurrent_schedule_generatio
                 .expect("inform notice must not be blocked by schedule notice serialization");
             assert_eq!(inform.action, "inform");
 
-            // Release the `explorations` row lock: `pause` finishes capping and commits, then
+            // Release the `nodes` row lock: `pause` finishes capping and commits, then
             // `normal` acquires the lock and commits as the winning newer generation.
-            exp_holder.commit().await.unwrap();
+            node_holder.commit().await.unwrap();
             let pause_notice = pause_task.await.unwrap().expect("pause notice commits");
             let normal_notice = normal_task.await.unwrap().expect("normal notice commits");
             assert!(
@@ -319,16 +279,6 @@ async fn postgres_publish_global_notice_serializes_concurrent_schedule_generatio
                 .execute(pool.pool())
                 .await
                 .unwrap();
-            sqlx::query("UPDATE explorations SET expires_at = 9000.0 WHERE task_id = 'gen-task'")
-                .execute(pool.pool())
-                .await
-                .unwrap();
-            sqlx::query(
-                "UPDATE exploration_grants SET handoff_until = 9500.0 WHERE work_id IN (10, 11)",
-            )
-            .execute(pool.pool())
-            .await
-            .unwrap();
 
             let barrier = Arc::new(tokio::sync::Barrier::new(5));
             let mut set = tokio::task::JoinSet::new();
@@ -414,9 +364,8 @@ async fn postgres_publish_global_notice_serializes_concurrent_schedule_generatio
 }
 
 /// #411 §3.1d direct regression: if a newer schedule generation (`id > notice.id`) already exists
-/// before lease capping runs, `publish_global_notice` must skip truncating `nodes`, `explorations`,
-/// and `exploration_grants`, leaving leases untouched and recording `capped_nodes_count = 0` and
-/// `stale_generation_skipped = true`.
+/// before lease capping runs, `publish_global_notice` must skip truncating `nodes`, leaving leases
+/// untouched and recording `capped_nodes_count = 0` and `stale_generation_skipped = true`.
 #[tokio::test]
 async fn postgres_publish_global_notice_skips_capping_for_stale_schedule_generation() {
     let Ok(dsn) = env::var("PROOFMESH_DATABASE_URL") else {
@@ -442,7 +391,7 @@ async fn postgres_publish_global_notice_skips_capping_for_stale_schedule_generat
             bootstrap::migrate(&config).await;
             let pool = PgPoolHandle::connect(&config).await.unwrap();
             let repo = PgRepositories::new(pool.clone());
-            seed_leased_work(pool.pool(), "stale-task", (20, 21)).await;
+            seed_leased_nodes(pool.pool(), "stale-task").await;
 
             // Insert a newer `normal` schedule generation with explicit id=1000 without advancing
             // the identity sequence so the next `publish_global_notice` receives id=1 < 1000.
@@ -482,7 +431,7 @@ async fn postgres_publish_global_notice_skips_capping_for_stale_schedule_generat
                 stale_pause.id
             );
 
-            // Leases and handoff windows must be completely preserved.
+            // Leases must be completely preserved.
             let node_expiries: Vec<f64> = sqlx::query_scalar(
                 "SELECT lease_expires_at FROM nodes WHERE task_id = 'stale-task' ORDER BY node_id",
             )
@@ -490,22 +439,6 @@ async fn postgres_publish_global_notice_skips_capping_for_stale_schedule_generat
             .await
             .unwrap();
             assert_eq!(node_expiries, vec![9000.0, 9000.0]);
-
-            let exp_expiries: Vec<f64> = sqlx::query_scalar(
-                "SELECT expires_at FROM explorations WHERE task_id = 'stale-task' ORDER BY work_id",
-            )
-            .fetch_all(pool.pool())
-            .await
-            .unwrap();
-            assert_eq!(exp_expiries, vec![9000.0, 9000.0]);
-
-            let grant_handoffs: Vec<f64> = sqlx::query_scalar(
-                "SELECT handoff_until FROM exploration_grants WHERE work_id IN (20, 21) ORDER BY work_id",
-            )
-            .fetch_all(pool.pool())
-            .await
-            .unwrap();
-            assert_eq!(grant_handoffs, vec![9500.0, 9500.0]);
 
             let policy = repo.schedule_policy(2005.0).await.unwrap();
             assert_eq!(policy.mode, "normal");
@@ -520,7 +453,7 @@ async fn postgres_publish_global_notice_skips_capping_for_stale_schedule_generat
             assert_eq!(stale_ev["detail"]["stale_generation_skipped"], true);
 
             // Now advance the sequence past 1000 and verify a genuine newest `pause` generation
-            // DOES cap nodes, explorations, and grants cleanly.
+            // DOES cap nodes cleanly.
             sqlx::query(
                 "SELECT setval(pg_get_serial_sequence('global_notices', 'id'), 1000, true)",
             )
@@ -555,25 +488,6 @@ async fn postgres_publish_global_notice_skips_capping_for_stale_schedule_generat
             .await
             .unwrap();
             assert_eq!(capped_nodes, vec![2150.0, 2150.0]);
-
-            let capped_exps: Vec<f64> = sqlx::query_scalar(
-                "SELECT expires_at FROM explorations WHERE task_id = 'stale-task' ORDER BY work_id",
-            )
-            .fetch_all(pool.pool())
-            .await
-            .unwrap();
-            assert_eq!(capped_exps, vec![2150.0, 2150.0]);
-
-            let capped_grants: Vec<f64> = sqlx::query_scalar(
-                "SELECT handoff_until FROM exploration_grants WHERE work_id IN (20, 21) ORDER BY work_id",
-            )
-            .fetch_all(pool.pool())
-            .await
-            .unwrap();
-            assert_eq!(
-                capped_grants,
-                vec![2150.0 + HANDOFF_GRACE_SECONDS, 2150.0 + HANDOFF_GRACE_SECONDS]
-            );
 
             let fresh_events = capture.take_events();
             let fresh_ev = fresh_events

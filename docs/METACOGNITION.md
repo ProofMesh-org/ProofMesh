@@ -1,4 +1,6 @@
-# Planner 的元认知层
+# Planner 的元认知层（历史归档 · 已退役）
+
+> **状态（Cutover-4C）**：原 MCP 工具 `get_metacognition_report` 与 `reflect_route`（以及对应 Python 监控器 `proofmesh/metacognition.py` 与 REST `/reflect` 接口）均已随 Cutover-4C 退役并从 `pm-host` 移除，无 fallback 代理。本文仅保留为历史方法论与设计档案；日常巡检请使用规范 MCP 工具 `inspect_task(view="overview"|"failures")`、`task_notes(action="list")` 与 `list_work(view="dispatch_queue")`。
 
 > [!WARNING]
 > **服务端接口状态（#387，已退役）**：原 Python 侧服务端监控器与路线反射接口（MCP `get_metacognition_report`、`reflect_route`；REST `GET /api/tasks/<task_id>/metacognition`、`GET /api/tasks/<task_id>/reflect`；CLI `proofmesh metacognition`、`proofmesh reflect`）已随 Python 控制面退役，**当前 `pm-host` 中无对应实现**（调用上述 MCP 工具返回 JSON-RPC `-32602`，REST 返回 `404`）。`PROOFMESH_RUST_METACOGNITION` 目前仅作为元数据标志透出给 `/api/health`、`/api/runtime`、`/api/web/bootstrap` 与 `/api/admin/overview`。本文保留信号框架、四环纪律与子代理复盘模板，作为客户端人工复盘与后续设计参考。

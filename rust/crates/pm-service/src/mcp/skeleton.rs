@@ -12,7 +12,7 @@ mod scope;
 #[cfg(test)]
 mod tests;
 
-pub use lexer::{mask_lean_comments_and_strings, visible_lean_source};
+pub use lexer::{contains_placeholder_token, mask_lean_comments_and_strings, visible_lean_source};
 pub use scope::check_scoped_fragment;
 
 pub(super) const MAX_SKELETON_BYTES: usize = 256 * 1024;
@@ -46,6 +46,33 @@ const LEAN_KEYWORDS: &[&str] = &[
     "admit",
 ];
 
+pub(super) const DECL_KEYWORDS: &[&str] = &[
+    "def",
+    "abbrev",
+    "theorem",
+    "lemma",
+    "instance",
+    "structure",
+    "inductive",
+    "class",
+    "open",
+    "export",
+    "protected",
+    "mutual",
+    "private",
+    "scoped",
+    "local",
+    "noncomputable",
+    "namespace",
+    "section",
+    "end",
+    "example",
+    "deriving",
+    "universe",
+];
+
+pub(super) const MAX_SCOPE_FRAMES: usize = 120;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExpandedSkeleton {
     pub children: Vec<ChildNodeSpec>,
@@ -60,6 +87,17 @@ fn is_ident_boundary_char(ch: char) -> bool {
     is_ident_continue(ch) || ch == '.'
 }
 
+fn contains_ident_token(text: &str, token: &str) -> bool {
+    let mut pos = 0;
+    while let Some(rel) = text[pos..].find(token) {
+        let abs = pos + rel;
+        if match_keyword_at(text, abs, token) {
+            return true;
+        }
+        pos = abs + token.len();
+    }
+    false
+}
 fn match_keyword_at(text: &str, pos: usize, kw: &str) -> bool {
     if !text[pos..].starts_with(kw) {
         return false;
@@ -229,7 +267,9 @@ pub fn expand_skeleton(
         ));
     }
 
-    let visible = visible_lean_source(skeleton_proof)?;
+    let visible_src = visible_lean_source(skeleton_proof)?;
+    let masked_code = lexer::mask_lean_comments_and_strings_bytes(skeleton_proof)?;
+    let visible = &masked_code;
     let mut children = Vec::new();
     let mut seen_names = BTreeSet::new();
     let mut replacements: Vec<(usize, usize, String)> = Vec::new();
@@ -241,7 +281,7 @@ pub fn expand_skeleton(
         };
         let have_pos = pos + rel;
         pos = have_pos + 4;
-        if !match_keyword_at(&visible, have_pos, "have") {
+        if !match_keyword_at(visible, have_pos, "have") {
             continue;
         }
         // Expect whitespace + identifier + optional whitespace + ':' (not ':=').
@@ -285,11 +325,11 @@ pub fn expand_skeleton(
         }
         let after_colon = cursor + 1;
         let Some((assign_start, assign_end)) =
-            find_outer_assignment(&visible, have_pos, after_colon)
+            find_outer_assignment(visible, have_pos, after_colon)
         else {
             continue;
         };
-        let Some((had_by, sorry_start, sorry_end)) = match_sorry_rhs(&visible, assign_end) else {
+        let Some((had_by, sorry_start, sorry_end)) = match_sorry_rhs(visible, assign_end) else {
             continue;
         };
 
@@ -304,13 +344,25 @@ pub fn expand_skeleton(
             ));
         }
 
-        let statement = visible[after_colon..assign_start].trim();
+        let raw_statement = &skeleton_proof[after_colon..assign_start];
+        let statement = visible_src[after_colon..assign_start].trim();
         if statement.is_empty() {
             return Err(DomainError::BadRequest(
                 "empty skeleton hole proposition".into(),
             ));
         }
+        check_child_statement_attributes(raw_statement, "child statement")?;
         let node_id = format!("{id_prefix}_{}", children.len() + 1);
+        if contains_ident_token(&masked_code, &node_id)
+            || imports
+                .iter()
+                .flat_map(|imp| imp.split('.'))
+                .any(|seg| seg == node_id)
+        {
+            return Err(DomainError::BadRequest(format!(
+                "generated skeleton child id {node_id} collides with skeleton text or imports"
+            )));
+        }
         children.push(ChildNodeSpec {
             node_id: node_id.clone(),
             hole_name: Some(name.to_string()),
@@ -352,8 +404,26 @@ pub fn expand_skeleton(
             "unexpected sorry outside a skeleton hole (including comments)".into(),
         ));
     }
+    let glue_code = lexer::mask_lean_comments_and_strings_bytes(&glue)?;
+    if contains_ident_token(&glue_code, "admit") {
+        return Err(DomainError::BadRequest(
+            "unexpected admit outside a skeleton hole".into(),
+        ));
+    }
 
     Ok(ExpandedSkeleton { children, glue })
+}
+
+/// Reject Lean attributes (such as `@[simp]` or `@[inline]`) on newly submitted
+/// child propositions without mutating stored `ctx.statement`/`dep.statement`
+/// (`NB-J2-01`).
+pub fn check_child_statement_attributes(stmt: &str, label: &str) -> Result<(), DomainError> {
+    if stmt.contains("@[") {
+        return Err(DomainError::BadRequest(format!(
+            "{label} cannot contain Lean attributes (`@[...]`); move attributes into helpers or proof body"
+        )));
+    }
+    Ok(())
 }
 
 /// Validate and deduplicate Lean module names strictly matching

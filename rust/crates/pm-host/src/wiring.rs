@@ -15,14 +15,15 @@ use pm_data::{
     queue_channel_for_schema, AccountAdminRepository, AuthRepository, ClusterRepository,
     McpProverRepository, NodeWriteRepository, PgPoolConfig, PgPoolHandle, PgRepositories,
     PgSystemRepository, PlannerWriteRepository, RuntimeSettingsRepository,
-    SchemaMigrationRepository, TaskRepository,
+    SchemaMigrationRepository, SystemRepository, TaskRepository,
 };
 use pm_domain::{
     AdminMemberTokenRecord, AdminSetting, CreatePatInput, CreateTaskInput, CreatedPat, DomainError,
     ForceReleaseNodeResult, GitHubAccountRead, MaintenanceState, MemberPatRecord,
     MigrationCheckReport, MigrationDefinition, PlannerActor, ProverAttachResult,
     ProverConfigureCommand, ProverInstancesSnapshot, ProverPulseResult, PublishNoticeInput,
-    RejectReplanProposalInput, RejectReplanProposalResult, ReplanProposalDetail, RuntimeInfo,
+    RejectReplanProposalInput, RejectReplanProposalResult, ReplanProposalDetail,
+    ReviewCountCounterexampleRequest, ReviewCountCounterexampleResult, RuntimeInfo,
     SetNodeGuidanceResult, SetNodeRoutingInput, SetNodeRoutingResult, SiteNoticeRecord,
     TaskPolicyMetadata, TaskQuery, UpdateTaskPolicyInput,
 };
@@ -62,6 +63,7 @@ pub struct RegistryService<R, S> {
     /// Digest-keyed index of members carrying personal model-tier overrides.
     member_overrides: Arc<MemberOverrideIndex>,
     health_extras: HealthExtras,
+    settings: Option<Arc<dyn SettingsControlService>>,
 }
 
 impl<R, S> RegistryService<R, S> {
@@ -78,7 +80,13 @@ impl<R, S> RegistryService<R, S> {
             live_coalescer: Arc::new(InFlightLiveCoalescer::default()),
             member_overrides: Arc::new(MemberOverrideIndex::default()),
             health_extras,
+            settings: None,
         }
+    }
+
+    pub fn with_settings(mut self, settings: Arc<dyn SettingsControlService>) -> Self {
+        self.settings = Some(settings);
+        self
     }
 
     pub(crate) fn with_member_overrides(
@@ -552,10 +560,13 @@ where
     async fn quarantine_verifier_worker(
         &self,
         worker_id: &str,
+        member_id: Option<&str>,
         _reason: &str,
         now: f64,
     ) -> Result<usize, DomainError> {
-        self.pats.demote_quarantined_worker(worker_id, now).await
+        self.pats
+            .demote_quarantined_worker(worker_id, member_id, now)
+            .await
     }
 
     async fn publish_notice(

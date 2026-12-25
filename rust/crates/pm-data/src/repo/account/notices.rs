@@ -74,10 +74,15 @@ pub(super) async fn publish_global_notice(
     // notice of an in-flight publisher instead of racing it: without this lock the retry's
     // lookup cannot see the uncommitted row, and it would either hit the unique violation or
     // fail the time-window validation below before ever reaching the replay.
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-        .bind(notice_lock_key(&params.publisher, &params.request_key))
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(
+             hashtext('pm_global_notice'),
+             hashtext(current_schema() || ':' || $1)
+         )",
+    )
+    .bind(notice_lock_key(&params.publisher, &params.request_key))
+    .execute(&mut *tx)
+    .await?;
     // `request_key` is the publisher's idempotency key, so both the pre-check and the
     // post-conflict lookup read the same row.
     let by_request_key = "SELECT id, publisher, request_key, audience, body, level, public, \
@@ -156,8 +161,8 @@ pub(super) async fn publish_global_notice(
             let active = params.expires_at.is_none_or(|exp| params.now < exp);
             if active && start <= params.now {
                 // Re-check the latest published schedule generation inside the same
-                // transaction before truncating any active leases or handoff windows
-                // (#411 §3.1d): a stale generation must never cap leases under a newer one.
+                // transaction before truncating any active leases (#411 §3.1d): a stale
+                // generation must never cap leases under a newer one.
                 let latest_schedule_id: Option<i64> = sqlx::query_scalar(
                     "SELECT MAX(id) FROM global_notices \
                      WHERE action != 'inform' AND revoked_at IS NULL",
@@ -167,42 +172,6 @@ pub(super) async fn publish_global_notice(
                 if latest_schedule_id != Some(notice.id) {
                     stale_generation_skipped = true;
                 } else {
-                    let cutoff = dl + HANDOFF_GRACE_SECONDS;
-                    // Keep table lock ordering consistent with `revoke_token_cascade` and
-                    // Phase 3 node writers: `exploration_grants` (credential ASC) ->
-                    // `explorations` (work_id ASC) -> `nodes` (node_id ASC).
-                    sqlx::query(
-                        "WITH locked AS MATERIALIZED ( \
-                             SELECT g.credential FROM exploration_grants g \
-                             WHERE g.handoff_until > $1 AND (g.work_id, g.epoch) IN ( \
-                                 SELECT e.work_id, e.epoch FROM explorations e \
-                                 WHERE e.status = 'LEASED' AND e.expires_at >= $2 \
-                                   AND ($3::text IS NULL OR e.task_id != $3) \
-                             ) \
-                             ORDER BY g.credential ASC FOR UPDATE OF g \
-                         ) \
-                         UPDATE exploration_grants SET handoff_until = $1 \
-                         WHERE credential IN (SELECT credential FROM locked)",
-                    )
-                    .bind(cutoff)
-                    .bind(dl)
-                    .bind(&params.task_id)
-                    .execute(&mut *tx)
-                    .await?;
-                    sqlx::query(
-                        "WITH locked AS MATERIALIZED ( \
-                             SELECT work_id FROM explorations \
-                             WHERE status = 'LEASED' AND expires_at > $1 \
-                               AND ($2::text IS NULL OR task_id != $2) \
-                             ORDER BY work_id ASC FOR UPDATE \
-                         ) \
-                         UPDATE explorations SET expires_at = $1 \
-                         WHERE work_id IN (SELECT work_id FROM locked)",
-                    )
-                    .bind(dl)
-                    .bind(&params.task_id)
-                    .execute(&mut *tx)
-                    .await?;
                     // Lock affected nodes in ascending node_id order to stay deadlock-free
                     // with Phase 3's ORDER BY node_id ASC FOR UPDATE locking discipline.
                     let locked_node_ids: Vec<String> = sqlx::query(

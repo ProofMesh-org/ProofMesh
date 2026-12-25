@@ -1,7 +1,9 @@
 //! MCP argument decoders, credential checks, and decomposition spec parsers.
 
 use super::McpSession;
-use crate::mcp::skeleton::{check_scoped_fragment, validate_module_names};
+use crate::mcp::skeleton::{
+    check_child_statement_attributes, check_scoped_fragment, validate_module_names,
+};
 use pm_domain::{clean_planner_text, ChildNodeSpec, DomainError};
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -319,6 +321,7 @@ pub(super) fn parse_child_specs(args: &Value) -> Result<Vec<ChildNodeSpec>, Doma
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| DomainError::BadRequest("child_spec.statement is required".into()))?;
         check_scoped_fragment(statement, "child_spec.statement", false)?;
+        check_child_statement_attributes(statement, "child_spec.statement")?;
         let difficulty = obj
             .get("difficulty")
             .and_then(Value::as_str)

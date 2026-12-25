@@ -20,10 +20,15 @@ use serde_json::Value;
 pub use client::{
     ExternalVerifierApi, ExternalVerifierConfig, HttpExternalVerifier, SameHostPlanConfig,
     TrustedJobStatus, TrustedVerifierConfig, VerifierLeanPayload, VerifierRequestEnvelope,
+    VerifierRunnerPayload,
 };
 pub use reconciler::ExternalVerifierBridge;
 
-fn is_lean_l1_capability(capability: &str) -> bool {
+/// Canonical Lean 4 workbench identifier (`C-032`), matching
+/// `ProofMesh-Bench-Lean4/bench.json` and `deploy/lean4-delivery.example.json`.
+pub(crate) const LEAN4_BENCH_ID: &str = "lean4-proof";
+
+pub(crate) fn is_lean_l1_capability(capability: &str) -> bool {
     matches!(capability, "lean4:l1" | "lean4:l1-glue")
 }
 

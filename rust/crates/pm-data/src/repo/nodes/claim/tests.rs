@@ -313,7 +313,7 @@ fn task_matches_claim_policy_checks_status_dispatch_and_required_tags() {
 #[test]
 fn claim_paths_lock_nodes_before_tasks_for_share() {
     let claim_src = include_str!("../claim.rs");
-    let sql_src = include_str!("sql.rs");
+    let sql_src = include_str!("sql.rs").replace("\r\n", "\n");
     assert!(
         sql_src.contains("FROM tasks\nWHERE task_id = $1\nFOR SHARE"),
         "LOCK_TASK_FOR_CLAIM_SHARE must lock tasks FOR SHARE"

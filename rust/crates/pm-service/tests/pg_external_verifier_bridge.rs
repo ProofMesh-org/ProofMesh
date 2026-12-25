@@ -159,9 +159,18 @@ impl ExternalVerifierApi for RecordingTrustedApi {
 
     async fn poll_trusted_status(
         &self,
-        _request: &VerifierRequestEnvelope,
+        request: &VerifierRequestEnvelope,
     ) -> Result<TrustedJobStatus, DomainError> {
         self.poll_calls.fetch_add(1, Ordering::SeqCst);
+        if !self
+            .enqueued
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|payload| payload.request.request_id == request.request_id)
+        {
+            return Err(DomainError::NotFound(request.request_id.clone()));
+        }
         Ok(self.poll_result.lock().unwrap().clone())
     }
 }

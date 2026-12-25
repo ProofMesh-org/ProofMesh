@@ -29,7 +29,9 @@ use crate::mcp::catalog::{
     is_planner_tool, is_prover_tool, tools_for_role, DECOMPOSITION_GUIDANCE, FAILURE_CLASSES,
     MCP_PROTOCOL_VERSIONS, NOTE_KINDS,
 };
-use crate::mcp::skeleton::{check_scoped_fragment, expand_skeleton, validate_module_names};
+use crate::mcp::skeleton::{
+    check_child_statement_attributes, check_scoped_fragment, expand_skeleton, validate_module_names,
+};
 use crate::workbench::{
     extension_module, failure_summary, solvability, BaseImportsOnly, ImportEvidence,
 };
@@ -112,6 +114,12 @@ impl McpSession {
 
     pub fn is_instance(&self) -> bool {
         self.auth.instance_enabled.is_some()
+    }
+
+    /// Deterministic 16-hex SHA-256 fingerprint of the `tools/list` schema
+    /// visible to this session, emitted in `X-ProofMesh-Tools-Hash` (`C-014`).
+    pub fn tools_hash(&self) -> &'static str {
+        tool_schema::tools_hash_for_session(self)
     }
 }
 
@@ -238,8 +246,6 @@ const EMPTY_CHECKPOINT_WARNING: &str =
 const NOTE_ONLY_CHECKPOINT_WARNING: &str =
     "This note-only checkpoint contains no reusable Lean code.";
 
-#[cfg(test)]
-use pm_domain::ChildNodeSpec;
 #[cfg(test)]
 mod refinement_tests;
 #[cfg(test)]

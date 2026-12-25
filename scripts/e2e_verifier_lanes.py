@@ -11,6 +11,7 @@ import argparse
 from contextlib import ExitStack
 import hashlib
 import json
+import os
 from pathlib import Path
 import secrets
 import shutil
@@ -24,15 +25,19 @@ import psycopg
 
 from e2e_project_workbenches import docker_postgres, free_port, http_call, start_pm_host, stop_proc
 
-LANES = {
-    "L1": ("lean4:l1", "leaf_proof"),
-    "AXIOMS": ("lean4:axioms", "audit"),
-    "L2": ("lean4:l2", "preflight"),
-    "CERTIFICATE": ("lean4:certificate", "certificate"),
-    "BUILD_L1": ("lean4:module-build", "module_build"),
-    "BUILD_L2": ("lean4:module-build", "module_build"),
-}
 REPO = Path(__file__).resolve().parents[1]
+_LANE_CONTRACT = json.loads(
+    (REPO / "contracts/verifier-lanes-v1.json").read_text(encoding="utf-8")
+)
+ALL_DELIVERY_LANES = {
+    entry["lane"]: (entry["capability"], entry["delivery_kind"])
+    for entry in _LANE_CONTRACT["lean_lanes"]
+    if entry.get("delivery_kind") is not None
+}
+LANES = {
+    lane: ALL_DELIVERY_LANES[lane]
+    for lane in ("L1", "AXIOMS", "L2", "CERTIFICATE", "BUILD_L1", "BUILD_L2")
+}
 MANIFEST = json.loads((REPO / "deploy/lean4-delivery.example.json").read_text(encoding="utf-8"))
 TARGET = "Conjectures.Demo.Test"
 DEMO = "theorem exampleGoal : True := by trivial\n"
@@ -80,6 +85,7 @@ class Queue:
             PM_VERIFY_HEARTBEAT_FILE=str(self.state / "heartbeat"),
             PM_VERIFY_LEAN_TOOLCHAIN=PIN, PM_VERIFY_PROJECT_REVISION="a" * 40,
             PM_VERIFY_LAKE_MANIFEST_SHA256=sha((project / "lake-manifest.json").read_bytes()),
+            PM_VERIFY_SANDBOX=os.environ.get("PM_VERIFY_SANDBOX", "unsafe-none"),
         )
         fixtures = args.verifier / "rust/crates/pm-executor/tests/fixtures"
         if lane.startswith("BUILD"):
@@ -308,8 +314,14 @@ def main(args):
                 assert response.headers.get("Cache-Control") == "private, no-cache"
                 snapshot = json.load(response)
             active = {w["worker_id"]: w for w in snapshot["workers"] if w["status"] == "ONLINE" and w["trusted"]}
-            return snapshot if all(active.get("demo-" + lane, {}).get("effective_kinds") == [lane]
-                                   for lane in LANES) else None
+
+            def lane_ok(lane: str) -> bool:
+                kinds = active.get("demo-" + lane, {}).get("effective_kinds")
+                if lane == "L1":
+                    return kinds in (["L1"], ["L1", "L1_MATHLIB"])
+                return kinds == [lane]
+
+            return snapshot if all(lane_ok(lane) for lane in LANES) else None
 
         # A real certificate check can outlast the online window of idle --service-once workers.
         for q in queues.values():

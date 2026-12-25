@@ -629,11 +629,12 @@ async fn resolve_failure_aggregate_locks_nodes_before_tasks_for_share_and_serial
     .unwrap();
 
     // 1. Deterministic lock-order & `tasks FOR SHARE` serialization proof:
-    //    Holder locks `tasks(t1) FOR UPDATE`; an unauthorized prover actor runs
+    //    Holder locks `tasks(t1) FOR UPDATE`; co-planner `co1` runs
     //    `resolve_failure_aggregate`. It MUST lock `failure_aggregates` + `n_a` & `n_b`
     //    FIRST, then block on `tasks FOR SHARE` (proving `tasks FOR SHARE` is actually
     //    acquired rather than an unlocked MVCC read), and reject with `Forbidden` once
-    //    the holder commits without modifying nodes or the aggregate.
+    //    the holder commits revoking `co1` from `co_planners`, without modifying nodes
+    //    or the aggregate.
     let mut holder = pool.pool().begin().await.unwrap();
     let holder_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut *holder)
@@ -644,16 +645,13 @@ async fn resolve_failure_aggregate_locks_nodes_before_tasks_for_share_and_serial
         .await
         .unwrap();
 
-    let unauthorized_resolve = {
+    let revoked_resolve = {
         let repo = repo.clone();
         tokio::spawn(async move {
             repo.resolve_failure_aggregate(
-                &PlannerActor {
-                    role: "prover".into(),
-                    member_id: Some("co1".into()),
-                },
+                &co_planner_actor("co1"),
                 1,
-                "unauthorized",
+                "revoked while waiting",
                 1010.0,
             )
             .await
@@ -673,10 +671,10 @@ async fn resolve_failure_aggregate_locks_nodes_before_tasks_for_share_and_serial
         .unwrap();
     holder.commit().await.unwrap();
 
-    match unauthorized_resolve.await.unwrap() {
+    match revoked_resolve.await.unwrap() {
         Err(DomainError::Forbidden(_)) => {}
         other => {
-            panic!("expected DomainError::Forbidden for non-planner actor, got {other:?}")
+            panic!("expected DomainError::Forbidden for concurrently revoked co-planner, got {other:?}")
         }
     }
 
@@ -692,9 +690,14 @@ async fn resolve_failure_aggregate_locks_nodes_before_tasks_for_share_and_serial
     assert_eq!(agg_status, "PAUSED");
     assert_eq!(paused_count, 2);
 
-    // 2. Deterministic proof for an authorized planner: waits on `tasks FOR SHARE`
-    //    after locking `n_a` & `n_b` in ascending order, then commits cleanly after
-    //    concurrent `update_task_policy`-style `tasks FOR UPDATE` finishes.
+    // 2. Deterministic proof for an authorized planner: restore `co1`, wait on
+    //    `tasks FOR SHARE` after locking `n_a` & `n_b` in ascending order, then
+    //    commit cleanly after concurrent `update_task_policy`-style `tasks FOR UPDATE`
+    //    updates non-revoking fields.
+    sqlx::query("UPDATE tasks SET co_planners = '[\"co1\"]' WHERE task_id = 't1'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
     let mut holder2 = pool.pool().begin().await.unwrap();
     let holder2_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut *holder2)
@@ -721,7 +724,7 @@ async fn resolve_failure_aggregate_locks_nodes_before_tasks_for_share_and_serial
     assert_node_is_locked(pool.pool(), "n_a").await;
     assert_node_is_locked(pool.pool(), "n_b").await;
 
-    sqlx::query("UPDATE tasks SET co_planners = '[]', priority = 42 WHERE task_id = 't1'")
+    sqlx::query("UPDATE tasks SET priority = 42 WHERE task_id = 't1'")
         .execute(&mut *holder2)
         .await
         .unwrap();
@@ -820,10 +823,22 @@ async fn resolve_failure_aggregate_locks_nodes_before_tasks_for_share_and_serial
 
         dispatch_res.unwrap_or_else(|e| panic!("round {round}: set_node_dispatch failed: {e:?}"));
         policy_res.unwrap_or_else(|e| panic!("round {round}: update_task_policy failed: {e:?}"));
-        let resolved_round = resolve_res
-            .unwrap_or_else(|e| panic!("round {round}: resolve_failure_aggregate failed: {e:?}"));
-        assert_eq!(resolved_round.status, "RESOLVED");
+        match resolve_res {
+            Ok(resolved_round) => assert_eq!(resolved_round.status, "RESOLVED"),
+            Err(DomainError::Forbidden(_)) => {
+                // `update_task_policy` revoked `co1` before `resolve_failure_aggregate`
+                // acquired `tasks FOR SHARE`.
+            }
+            Err(other) => {
+                panic!("round {round}: resolve_failure_aggregate failed unexpectedly: {other:?}")
+            }
+        }
     }
+
+    // Ensure aggregate 1 is RESOLVED before step 4's already-RESOLVED checks.
+    repo.resolve_failure_aggregate(&owner_actor(), 1, "ensure resolved", 5000.0)
+        .await
+        .unwrap();
 
     // 4. Already-RESOLVED aggregate still enforces `tasks FOR SHARE` and authorization:
     //    prover gets Forbidden; owner gets idempotent RESOLVED with empty resumed_node_ids.

@@ -1,6 +1,6 @@
 # ProofMesh v4 全角色 Agent 测试说明手册（预发站验收版）
 
-> **适用目标站**：`https://proofmesh.atan2.cc/`（基于 `ProofMesh/dev` migration `0033+`、12 个核心路由组与配套 `proofmesh-web`）
+> **适用目标站**：`https://proofmesh.atan2.cc/`（基于 `ProofMesh` migration `0039+`、12 个核心路由组与配套 `proofmesh-web`）
 > **架构基线**：GitHub Web Session + `pmt_` PAT + 三级角色（`member` / `maintainer` / `admin`）+ 统一研究台 `/api/v4/projects` + 独立 `ProofMesh-Verifier` + 独立外部适配器/研究台。
 
 ---
@@ -124,7 +124,7 @@ B2. /api/v4/projects 研究台正向协作闭环（需配合 PUBLIC_PROJECT & OP
 
 B3. MCP 协议与 Prover 工具链验证（POST /mcp + Bearer $PROOFMESH_MEMBER_PAT）：
   - 发送 JSON-RPC initialize 与 tools/list -> 200，核对工具目录为 member 可见的 13 个规范正交工具（claim_node、manage_lease、submit_proof、get_verification_job、decompose_node、save_checkpoint、report_failure、search_knowledge、list_work、inspect_task、task_notes、notices、replan_node），不含 Planner/Admin 专属管理工具（manage_task、update_node）。
-  - 调用只读工具 list_work(view="open_nodes", task_id=...)（若存在公开任务）、search_knowledge(scope="lemmas", query=...) 或 GET /api/models/tiers -> 200，检查返回结构完整。
+  - 调用只读规范工具 list_work(view="open_nodes", task_id=...)（若存在公开任务）、search_knowledge(scope="lemmas", query=...) 与 HTTP GET /api/models/tiers -> 200，检查返回结构完整（旧 v4.1 别名如 list_open_nodes、get_model_tiers 仍可在 tools/call 兼容调用，见 INTERFACE_CONTRACT.md §3.2）。
   - 调用 GET /api/dispatch/queue 与 GET /api/leaderboard -> 200。
 
 B4. 越权红线验证（普通 member 必须全部被拒，预期 403 或 404 隐私隐藏）：
@@ -178,7 +178,7 @@ C4. v4 通用知识条目沉淀与检索（#1024）：
   - GET /api/v4/projects/{pub}/knowledge（列表分页）与 GET /api/v4/projects/{pub}/knowledge/{entry_id}（详情）-> 200，核对字段与元数据完整。
 
 C5. 传统任务 / Planner MCP 工具校验：
-  - POST /mcp tools/list -> 200，确认返回全部 15 个规范正交工具（含 Planner 专属 `manage_task`、`update_node` 及 `list_work`、`inspect_task`、`replan_node` 等），不含已退役的 patrol / toolkit 工具（#1048 已移除）。
+  - POST /mcp tools/list -> 200，确认返回全部 15 个规范正交工具（含 Planner 专属 `manage_task`、`update_node` 及共享的 `list_work`、`inspect_task`、`replan_node` 等；旧 v4.1 别名如 `create_task`、`set_node_guidance`、`set_node_routing`、`get_task_overview`、`get_dispatch_queue` 仅在 `tools/call` 兼容接受而不出现在 `tools/list`），且不含已退役的 patrol / toolkit / exploration 工具（#1048 已移除）。
   - GET /api/tasks -> 200；校验可读取任务列表与详情。
 
 C6. 越权红线验证（maintainer 绝不能触碰 Admin 与底层运维接口）：

@@ -1,6 +1,4 @@
-> **归档文档（历史留痕，不再维护）**：适用版本/基线 `#317 / v3.3.0 / d5cd8cf6（#880 清理双 Host 对拍）`；现役替代入口见 [Host 数据库切换与回滚](../host-rollback.md)。
-
-> 历史记录。双 Host 对拍程序已于 #880 清理，旧命令仅适用于 v3.3.0。当前单机压测使用 pm-bench 的 read_load。
+> **归档文档（历史留痕，不再维护）**：适用版本/基线 `#317 / v3.3.0 / d5cd8cf6（#880 清理双 Host 对拍）`；Phase 1 的 Python Host 与双跑转发路径已随 #387 退役，现役替代入口见 [Host 数据库切换与回滚](../host-rollback.md)。当前单机读压测使用 `pm-bench` 的 `read_load`。
 
 # #317 Phase 1 读热面切流验收 runbook（Go/No-Go 门禁）
 

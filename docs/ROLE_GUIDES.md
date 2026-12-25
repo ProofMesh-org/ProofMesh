@@ -154,3 +154,7 @@ Planner 核对保留范围、依赖与数学理由后，在 Web Console 审批�
 - **Planner / Prover**：设备凭据与 `proofmesh-client` 更新见[成员接入指南](MEMBER_ONBOARDING.md)。
 - **验证节点管理员**：独立 Worker 镜像与二进制升级见[Verifier 镜像发布与 Worker 升级](IMAGE_RELEASE.md)及[独立 Verifier 派发与多档交付](VERIFIER_DELIVERY.md)。
 - **房主与访客**：可在独立 Web 大屏顶部查看 Host 版本与提交号；版本变化时，未登录且未编辑的实时大屏会自动刷新，URL 加 `?no_auto_reload=1` 可关闭自动刷新。
+
+## v4 研究台与规范 MCP 协作（替代已退役的协同探索）
+
+> **已退役（Cutover-4C / 迁移 `0038`）**：旧版基于 `exploration_*` 数据表的协同探索工单及全部探索类 MCP 工具均已退役移除。多方向开放研究与项目级交付统一迁移至 `/api/v4/projects` 研究台（详见 [PROJECT_WORKBENCHES.md](PROJECT_WORKBENCHES.md)），常规证明树协作请使用规范的 15 个正交 MCP 工具。
