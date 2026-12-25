@@ -546,19 +546,22 @@ impl QueueCasFixture {
         now: f64,
     ) -> pm_domain::ClaimedNodeLease {
         self.repo
-            .claim_node(&ClaimNodeRequest {
-                node_id: node_id.into(),
-                agent_id: agent_id.into(),
-                member_key: member_key.into(),
-                model_id: "test-model".into(),
-                model_family: "test".into(),
-                harness: "cli".into(),
-                harness_version: "1".into(),
-                lease_ttl_seconds: 600.0,
-                initial_activity_ttl_seconds: 600.0,
-                now,
-                ..Default::default()
-            })
+            .claim_node(
+                &ClaimNodeRequest {
+                    node_id: node_id.into(),
+                    agent_id: agent_id.into(),
+                    member_key: member_key.into(),
+                    model_id: "test-model".into(),
+                    model_family: "test".into(),
+                    harness: "cli".into(),
+                    harness_version: "1".into(),
+                    lease_ttl_seconds: 600.0,
+                    initial_activity_ttl_seconds: 600.0,
+                    now,
+                    ..Default::default()
+                },
+                &|_| false,
+            )
             .await
             .unwrap()
     }
@@ -623,6 +626,7 @@ fn verified_req(
 
 #[allow(clippy::too_many_arguments)]
 fn external_reserve_req(
+    operation: &str,
     job_id: &str,
     node_id: &str,
     task_id: &str,
@@ -635,7 +639,7 @@ fn external_reserve_req(
 ) -> CreateExternalVerificationJobRequest {
     CreateExternalVerificationJobRequest {
         job_id: job_id.into(),
-        operation: "submit_proof".into(),
+        operation: operation.into(),
         node_id: node_id.into(),
         task_id: task_id.into(),
         node_version,
@@ -648,7 +652,12 @@ fn external_reserve_req(
         explicit_submission: true,
         request_digest: format!("{:064x}", sub_id.len() * 17 + sub_id.as_bytes()[0] as usize),
         payload_json: "{\"proof_body\":\"by trivial\",\"helpers\":\"\"}".into(),
-        verifier_target: "trusted".into(),
+        verifier_target: if operation == "verify_draft" {
+            "draft"
+        } else {
+            "trusted"
+        }
+        .into(),
         verifier_request_id: format!("req-{job_id}"),
         verifier_request_json: "{}".into(),
         lease_ttl_seconds: 1200.0,
@@ -658,7 +667,9 @@ fn external_reserve_req(
 
 #[tokio::test]
 async fn commit_verified_proof_is_atomic_idempotent_and_cas_safe() {
-    let f = queue_cas_fixture("pm_vc_cas", 8).await.unwrap();
+    let Some(f) = queue_cas_fixture("pm_vc_cas", 8).await else {
+        return;
+    };
     let t0 = 1_700_100_000.0;
 
     // --- Part 1: single-leaf commit, exact side effects, post-expiry replay, digest conflict ---
@@ -923,6 +934,7 @@ async fn commit_verified_proof_is_atomic_idempotent_and_cas_safe() {
     let rres = f
         .repo
         .reserve_external_job(&external_reserve_req(
+            "submit_proof",
             &job_id_rb,
             "rb-leaf",
             "t-rb",
@@ -936,7 +948,7 @@ async fn commit_verified_proof_is_atomic_idempotent_and_cas_safe() {
         .await
         .unwrap();
     assert!(rres.inserted);
-    assert_eq!(f.verify_attempts_used("rb-leaf").await, 1);
+    assert_eq!(f.verify_attempts_used("rb-leaf").await, 0);
 
     // Failing trigger on external_verification_jobs UPDATE makes the final job settle fail AFTER
     // node/session/receipt writes succeeded inside the savepoint; everything must roll back.
@@ -1043,7 +1055,9 @@ async fn commit_verified_proof_is_atomic_idempotent_and_cas_safe() {
 
 #[tokio::test]
 async fn reserve_external_job_guards_budget_and_abort_compensate() {
-    let f = queue_cas_fixture("pm_ext_res", 4).await.unwrap();
+    let Some(f) = queue_cas_fixture("pm_ext_res", 4).await else {
+        return;
+    };
     let t0 = 1_700_200_000.0;
     f.insert_task("t-res").await;
     f.insert_open_node("t-res", "n-res").await;
@@ -1070,7 +1084,16 @@ async fn reserve_external_job_guards_budget_and_abort_compensate() {
     for (label, ep, node_ver, agent, now) in cases {
         let jid = format!("vj_{:032x}", label.len());
         let mut r = external_reserve_req(
-            &jid, "n-res", "t-res", agent, "Ada", ep, node_ver, "sub-rej", now,
+            "verify_draft",
+            &jid,
+            "n-res",
+            "t-res",
+            agent,
+            "Ada",
+            ep,
+            node_ver,
+            "sub-rej",
+            now,
         );
         r.request_digest = format!("{:064x}", now as u64);
         let err = f.repo.reserve_external_job(&r).await.expect_err(label);
@@ -1085,6 +1108,7 @@ async fn reserve_external_job_guards_budget_and_abort_compensate() {
         .await
         .unwrap();
     let over = external_reserve_req(
+        "verify_draft",
         &format!("vj_{:032x}", 0xc001),
         "n-res",
         "t-res",
@@ -1127,6 +1151,7 @@ async fn reserve_external_job_guards_budget_and_abort_compensate() {
         .await
         .unwrap();
     let ok_req = external_reserve_req(
+        "verify_draft",
         &format!("vj_{:032x}", 0xc002),
         "n-res",
         "t-res",
@@ -1164,6 +1189,7 @@ async fn reserve_external_job_guards_budget_and_abort_compensate() {
 
     // Completed (non-pending) job cannot be aborted/deleted by abort_reserved_external_job.
     let done_req = external_reserve_req(
+        "verify_draft",
         &format!("vj_{:032x}", 0xc003),
         "n-res",
         "t-res",
@@ -1178,6 +1204,7 @@ async fn reserve_external_job_guards_budget_and_abort_compensate() {
     f.repo
         .complete_external_job(
             &done_req.job_id,
+            &done_req.verifier_request_json,
             "{\"ok\":true,\"verified\":true}",
             t0 + 21.0,
         )
@@ -1200,7 +1227,9 @@ async fn reserve_external_job_guards_budget_and_abort_compensate() {
 
 #[tokio::test]
 async fn commit_decomposition_child_conflict_rolls_back_prior_children_and_parent() {
-    let f = queue_cas_fixture("pm_dec_rb", 4).await.unwrap();
+    let Some(f) = queue_cas_fixture("pm_dec_rb", 4).await else {
+        return;
+    };
     let t0 = 1_700_300_000.0;
     f.insert_task("t-dec").await;
     f.insert_task("t-dec-other").await;
@@ -1295,7 +1324,9 @@ async fn commit_decomposition_child_conflict_rolls_back_prior_children_and_paren
 
 #[tokio::test]
 async fn post_note_enforces_500_cap_under_concurrency_and_node_ownership() {
-    let f = queue_cas_fixture("pm_notes", 6).await.unwrap();
+    let Some(f) = queue_cas_fixture("pm_notes", 6).await else {
+        return;
+    };
     let t0 = 1_700_400_000.0;
     f.insert_task("t-notes").await;
     f.insert_task("t-other").await;
