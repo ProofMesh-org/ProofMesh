@@ -391,15 +391,51 @@ pub(super) async fn delete_github_session(
         .bind(session_hash)
         .execute(&mut *tx)
         .await?;
-    tx.commit().await?;
     let deleted = res.rows_affected() > 0;
+    let mut cleared_agents = Vec::new();
+    let (mut nodes_released, mut sessions_released) = (0_u64, 0_u64);
+    if deleted {
+        // Canonical lock order: prover_instances (member_id ASC, slot ASC) ->
+        // nodes (node_id ASC) -> contribution_sessions (session_id ASC).
+        // Only run when a real `github_sessions` row was deleted so a non-session
+        // bearer (e.g. a PAT hash) cannot clear PAT-issued prover instances.
+        cleared_agents = sqlx::query_scalar(
+            "WITH locked AS MATERIALIZED (
+                 SELECT member_id, slot, agent_id FROM prover_instances
+                 WHERE issuer_hash = $1
+                 ORDER BY member_id ASC, slot ASC FOR UPDATE
+             )
+             UPDATE prover_instances p
+             SET session_hash = NULL, issuer_hash = NULL
+             FROM locked
+             WHERE p.member_id = locked.member_id AND p.slot = locked.slot
+             RETURNING p.agent_id",
+        )
+        .bind(session_hash)
+        .fetch_all(&mut *tx)
+        .await?;
+        if !cleared_agents.is_empty() {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs_f64();
+            (nodes_released, sessions_released) =
+                release_agents_nodes_then_sessions(&mut tx, &cleared_agents, now).await?;
+        }
+    }
+    tx.commit().await?;
     if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
         let ev = CheckpointEvent::new("data", "account_auth", "account.prover_or_revoke.done")
             .outcome(CheckpointOutcome::Ok)
             .elapsed_ms(started.elapsed().as_secs_f64() * 1000.0)
-            .anomaly_if(deleted, "revoke_without_lease_release")
             .detail_kv("action", json!("delete_github_session"))
-            .detail_kv("deleted", json!(deleted));
+            .detail_kv("deleted", json!(deleted))
+            .detail_kv(
+                "prover_instances_cleared",
+                json!(cleared_agents.len() as u64),
+            )
+            .detail_kv("nodes_released", json!(nodes_released))
+            .detail_kv("sessions_released", json!(sessions_released));
         tracing::info!(
             target: CHECKPOINT_TARGET,
             checkpoint_json = %ev.to_json_line()

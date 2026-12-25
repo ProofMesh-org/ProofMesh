@@ -3,7 +3,8 @@ use pm_data::{
     NodeWriteRepository, PgPoolConfig, PgPoolHandle, PgRepositories, PlannerWriteRepository,
 };
 use pm_domain::{
-    ApplyReplanDecompositionRequest, ChildNodeSpec, CommitDecompositionRequest, PlannerActor,
+    ApplyReplanDecompositionRequest, ChildNodeSpec, CommitDecompositionRequest,
+    CommitVerifiedProofRequest, PlannerActor,
 };
 
 #[path = "common/test_schema.rs"]
@@ -135,6 +136,176 @@ async fn refinement_and_replan_route_from_shared_and_kept_child_status() {
             assert_eq!(routing(&pool, &kept).await, inherited(shared_expected));
         }
     }
+    pool.close().await;
+    test_schema::drop(&dsn, &schema).await;
+}
+
+#[tokio::test]
+async fn pure_shared_child_decomposition_bumps_merge_version_when_task_becomes_terminal() {
+    let Ok(dsn) = std::env::var("PROOFMESH_DATABASE_URL") else {
+        assert_ne!(
+            std::env::var("PROOFMESH_REQUIRE_PG_TEST").as_deref(),
+            Ok("1")
+        );
+        return;
+    };
+    let schema = test_schema::create_and_migrate(&dsn, "pm_decomp_merge_ver").await;
+    let pool = PgPoolHandle::connect(&PgPoolConfig::new(&dsn).with_schema(&schema))
+        .await
+        .unwrap();
+    let repo = PgRepositories::new(pool.clone());
+
+    let merge_version = |task_id: &'static str| {
+        let db = pool.pool().clone();
+        async move {
+            sqlx::query_scalar::<_, i32>("SELECT merge_version FROM tasks WHERE task_id = $1")
+                .bind(task_id)
+                .fetch_one(&db)
+                .await
+                .unwrap()
+        }
+    };
+
+    // Case 1: Pure shared-child decomposition referencing only an already-VERIFIED
+    // shared sibling closes the task -> merge_version bumps 0 -> 1 and next_merge_task finds it.
+    sqlx::query(
+        "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,owner_planner)
+         VALUES ('pure_done','PureDone','2 + 2 = 4','[]','lean','owner')",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO nodes(task_id,node_id,parent_node_id,statement,imports,status,
+                           claimed_by,lease_expires_at,lease_epoch,verified_body,glue_proof)
+         VALUES ('pure_done','pd_root',NULL,'2 + 2 = 4','[]','DECOMPOSED',NULL,NULL,0,NULL,'by decide'),
+                ('pure_done','pd_shared','pd_root','2 < 3','[]','VERIFIED',NULL,NULL,0,'by decide',NULL),
+                ('pure_done','pd_last','pd_root','3 < 5','[]','LEASED','Ada:1',200,1,NULL,NULL)",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(merge_version("pure_done").await, 0);
+    assert!(repo.next_merge_task("").await.unwrap().is_none());
+
+    repo.commit_decomposition(&CommitDecompositionRequest {
+        operation: "submit_refinement".into(),
+        parent_node_id: "pd_last".into(),
+        agent_id: "Ada:1".into(),
+        member_key: "Ada".into(),
+        lease_epoch: Some(1),
+        expected_version: Some(1),
+        children: vec![],
+        shared_child_ids: vec!["pd_shared".into()],
+        glue_proof: "by decide".into(),
+        now: 100.0,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(merge_version("pure_done").await, 1);
+    let next = repo
+        .next_merge_task("")
+        .await
+        .unwrap()
+        .expect("completed pure-shared task must be queued for merge");
+    assert_eq!(next.task_id, "pure_done");
+    assert_eq!(next.merge_version, 1);
+
+    // Case 2: Pure shared-child decomposition while another node in the task is
+    // still OPEN must NOT bump merge_version.
+    sqlx::query(
+        "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,owner_planner)
+         VALUES ('pure_open_sib','PureOpenSib','2 + 2 = 4','[]','lean','owner')",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO nodes(task_id,node_id,parent_node_id,statement,imports,status,
+                           claimed_by,lease_expires_at,lease_epoch,verified_body,glue_proof)
+         VALUES ('pure_open_sib','pos_root',NULL,'2 + 2 = 4','[]','DECOMPOSED',NULL,NULL,0,NULL,'by decide'),
+                ('pure_open_sib','pos_a','pos_root','3 < 5','[]','LEASED','Ada:1',200,1,NULL,NULL),
+                ('pure_open_sib','pos_b','pos_root','4 < 6','[]','OPEN',NULL,NULL,0,NULL,NULL),
+                ('pure_open_sib','pos_shared','pos_root','2 < 3','[]','VERIFIED',NULL,NULL,0,'by decide',NULL)",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    repo.commit_decomposition(&CommitDecompositionRequest {
+        operation: "submit_refinement".into(),
+        parent_node_id: "pos_a".into(),
+        agent_id: "Ada:1".into(),
+        member_key: "Ada".into(),
+        lease_epoch: Some(1),
+        expected_version: Some(1),
+        children: vec![],
+        shared_child_ids: vec!["pos_shared".into()],
+        glue_proof: "by decide".into(),
+        now: 100.0,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(merge_version("pure_open_sib").await, 0);
+
+    // Case 3: Concurrent final completion — sibling A completes via commit_verified_proof
+    // while sibling B completes via pure shared-child commit_decomposition.
+    // Strict `nodes (asc) -> tasks` lock order prevents deadlock and bumps merge_version once.
+    sqlx::query(
+        "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,owner_planner)
+         VALUES ('pure_race','PureRace','2 + 2 = 4','[]','lean','owner')",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO nodes(task_id,node_id,parent_node_id,statement,imports,status,
+                           claimed_by,lease_expires_at,lease_epoch,verified_body,glue_proof)
+         VALUES ('pure_race','pr_root',NULL,'2 + 2 = 4','[]','DECOMPOSED',NULL,NULL,0,NULL,'by decide'),
+                ('pure_race','pr_a','pr_root','4 < 6','[]','LEASED','Ada:1',200,1,NULL,NULL),
+                ('pure_race','pr_b','pr_root','3 < 5','[]','LEASED','Bo:1',200,1,NULL,NULL),
+                ('pure_race','pr_shared','pr_root','2 < 3','[]','VERIFIED',NULL,NULL,0,'by decide',NULL)",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+
+    let repo_a = repo.clone();
+    let repo_b = repo.clone();
+    let proof_req = CommitVerifiedProofRequest {
+        node_id: "pr_a".into(),
+        agent_id: "Ada:1".into(),
+        member_key: "Ada".into(),
+        lease_epoch: 1,
+        expected_version: 1,
+        proof_body: "by decide".into(),
+        helpers: String::new(),
+        imports: vec![],
+        now: 100.0,
+        ..Default::default()
+    };
+    let decomp_req = CommitDecompositionRequest {
+        operation: "submit_refinement".into(),
+        parent_node_id: "pr_b".into(),
+        agent_id: "Bo:1".into(),
+        member_key: "Bo".into(),
+        lease_epoch: Some(1),
+        expected_version: Some(1),
+        children: vec![],
+        shared_child_ids: vec!["pr_shared".into()],
+        glue_proof: "by decide".into(),
+        now: 100.0,
+        ..Default::default()
+    };
+    let (res_a, res_b) = tokio::join!(
+        repo_a.commit_verified_proof(&proof_req),
+        repo_b.commit_decomposition(&decomp_req),
+    );
+    res_a.unwrap();
+    res_b.unwrap();
+    assert_eq!(merge_version("pure_race").await, 1);
+
     pool.close().await;
     test_schema::drop(&dsn, &schema).await;
 }
