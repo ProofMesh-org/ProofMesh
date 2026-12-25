@@ -84,6 +84,24 @@ fn parse_children(raw: &Value) -> Result<Vec<ChildNodeSpec>, DomainError> {
     Ok(out)
 }
 
+/// Resolve the planning draft's `glue` as `glue_proof` without rewriting the
+/// delivery bytes. Compare before filtering so an invalid field cannot be
+/// silently replaced by the other spelling.
+fn delivery_glue_proof(
+    fields: &serde_json::Map<String, Value>,
+) -> Result<Option<&str>, DomainError> {
+    let proof = match (fields.get("glue_proof"), fields.get("glue")) {
+        (Some(proof), Some(glue)) if proof != glue => {
+            return Err(DomainError::BadRequest(
+                "v4 decomposition glue_proof and glue must match".into(),
+            ));
+        }
+        (Some(proof), _) | (None, Some(proof)) => proof,
+        (None, None) => return Ok(None),
+    };
+    Ok(proof.as_str().filter(|s| !s.trim().is_empty()))
+}
+
 /// Assemble a Lean 4 glue obligation for a v4 project `decomposition` delivery
 /// (`lean4:l1-glue`), anchoring parent `frozen_statement`/`statement` and
 /// `allowed_imports`/`imports` strictly from `work_spec`.
@@ -132,11 +150,7 @@ pub fn assemble_v4_glue_delivery(
         }
     }
 
-    let Some(glue_proof) = map
-        .get("glue_proof")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-    else {
+    let Some(glue_proof) = delivery_glue_proof(&map)? else {
         return Ok(None);
     };
     let Some(raw_children) = map.get("children") else {
@@ -199,6 +213,65 @@ pub fn assemble_v4_glue_delivery(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn accepts_matching_glue_fields_and_rejects_conflicts_before_filtering() {
+        let spec = json!({"statement": "True", "imports": ["Init"]});
+        let assemble = |content: &Value| {
+            assemble_v4_glue_delivery("w-1", "decomposition", &spec, &content.to_string())
+        };
+        let mut content = json!({
+            "children": [{"node_id": "c1", "statement": "True"}],
+            "glue_proof": "by exact c1"
+        });
+        let canonical = assemble(&content).unwrap().unwrap();
+        content["glue"] = json!("by exact c1");
+        assert_eq!(assemble(&content).unwrap().unwrap(), canonical);
+        for key in ["glue", "glue_proof"] {
+            for value in [
+                json!("by trivial"),
+                json!("by exact c1 "),
+                json!(""),
+                Value::Null,
+            ] {
+                let mut conflict = content.clone();
+                conflict[key] = value;
+                assert!(matches!(
+                    assemble(&conflict),
+                    Err(DomainError::BadRequest(_))
+                ));
+            }
+        }
+        content.as_object_mut().unwrap().remove("glue_proof");
+        assert_eq!(assemble(&content).unwrap().unwrap(), canonical);
+        for invalid in [json!("  "), json!([]), Value::Null] {
+            content["glue"] = invalid;
+            assert!(assemble(&content).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn planning_glue_still_requires_work_statement_children_and_allowed_imports() {
+        let spec = json!({"statement": "True", "imports": ["Init"]});
+        let assemble = |spec: &Value, content: &Value| {
+            assemble_v4_glue_delivery("w-1", "decomposition", spec, &content.to_string())
+        };
+        let mut content = json!({"glue": "by exact c1", "frozen_statement": "True"});
+        assert!(assemble(&spec, &content).unwrap().is_none());
+        content["children"] = json!([]);
+        assert!(matches!(
+            assemble(&spec, &content),
+            Err(DomainError::BadRequest(_))
+        ));
+        content["children"] = json!([{"node_id": "c1", "statement": "True"}]);
+        assert!(assemble(&json!({}), &content).unwrap().is_none());
+        content["imports"] = json!(["Mathlib"]);
+        content["allowed_imports"] = json!(["Mathlib"]);
+        assert!(matches!(
+            assemble(&spec, &content),
+            Err(DomainError::BadRequest(_))
+        ));
+    }
 
     #[test]
     fn assembles_valid_v4_decomposition_glue_and_anchors_work_spec() {

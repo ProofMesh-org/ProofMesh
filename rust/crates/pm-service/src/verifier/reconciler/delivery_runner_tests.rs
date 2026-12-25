@@ -369,6 +369,30 @@ async fn v4_l1_glue_delivery_dispatches_via_lean_and_settles_completed_unverifie
         "glue_proof": "by exact step_a"
     })
     .to_string();
+    assert_glue_dispatch_stays_unverified(glue_content).await;
+}
+
+#[tokio::test]
+async fn v4_l1_glue_dispatches_unmodified_planning_draft_and_keeps_it_unverified() {
+    use crate::planning::{build_decomposition_draft, DecompositionDraftInput};
+
+    let draft = build_decomposition_draft(&DecompositionDraftInput {
+        project_id: "proj-lean".into(),
+        work_id: "w-glue".into(),
+        work_version: 1,
+        lease_epoch: 1,
+        request_id: "req-glue".into(),
+        prefix: "step".into(),
+        difficulty: "chore".into(),
+        imports: vec!["Init".into()],
+        skeleton_source: "by\n  have h1 : True := by sorry\n  exact h1\n".into(),
+        source: None,
+    })
+    .unwrap();
+    assert_glue_dispatch_stays_unverified(draft.content).await;
+}
+
+async fn assert_glue_dispatch_stays_unverified(glue_content: String) {
     let repo = DeliveryMemRepo::default();
     repo.0
         .lock()
@@ -417,13 +441,19 @@ async fn v4_l1_glue_delivery_dispatches_via_lean_and_settles_completed_unverifie
     let bridge = ExternalVerifierBridge::new(repo.clone(), api.clone())
         .for_delivery_project("proj-lean".to_string());
     assert_eq!(bridge.reconcile_delivery_verifications().await, 1);
-    assert_eq!(api.lean_payloads.lock().unwrap().len(), 1);
-    assert_eq!(
-        api.lean_payloads.lock().unwrap()[0].request.bench_id,
-        crate::verifier::LEAN4_BENCH_ID
-    );
+    {
+        let payloads = api.lean_payloads.lock().unwrap();
+        assert_eq!(payloads.len(), 1);
+        let payload = &payloads[0];
+        assert_eq!(payload.request.bench_id, crate::verifier::LEAN4_BENCH_ID);
+        assert!(!payload.allow_sorry);
+        assert_eq!(
+            payload.request.content_sha256,
+            hex::encode(Sha256::digest(payload.source.as_bytes()))
+        );
+    }
     assert_eq!(bridge.reconcile_delivery_verifications().await, 1);
-    // Per DEC-09 Option A (`VERIFIER_DELIVERY.md:37`), passing v4 `lean4:l1-glue`
+    // Per DEC-09 Option A (`VERIFIER_DELIVERY.md`), passing v4 `lean4:l1-glue`
     // settles as `completed` + `outcome="passed"` + `verification_status="unverified"`.
     assert_eq!(
         repo.0
