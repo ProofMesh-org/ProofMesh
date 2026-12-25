@@ -61,7 +61,8 @@ fn proof() -> Value {
 }
 
 fn helpers() -> Value {
-    json!({"type":"string","maxLength":MAX_PROOF_BYTES})
+    json!({"type":"string","maxLength":MAX_PROOF_BYTES,
+           "description":"Node-local Lean declarations. Use plain theorem or lemma names. External verification rejects private, protected, mutual, export, standalone scoped and global instances. Use open scoped or local instance where needed."})
 }
 
 fn epoch() -> Value {
@@ -206,14 +207,14 @@ fn contract(name: &str, is_planner: bool) -> Contract {
             )
         }
         "save_checkpoint" => (
-            "Save work on a leased node (plain checkpoint/code or structured partial_code, helpers and note) and optionally release it.",
+            "Save work on a leased node and optionally release it. Any nonblank save, even a note alone, replaces the entire previous checkpoint. Include code you want to keep (checkpoint/code or partial_code and helpers). To release without changing the checkpoint, set release=true and omit all content fields.",
             &["node_id"],
             json!({
                 "node_id":nonempty(), "agent_id":nonempty(),
                 "checkpoint":{"type":"string","maxLength":32768},
                 "code":{"type":"string","maxLength":32768,"description":"Alias for checkpoint."},
                 "partial_code":{"type":"string","maxLength":32768},
-                "helpers":{"type":"string","maxLength":32768}, "note":{"type":"string","maxLength":512},
+                "helpers":{"type":"string","maxLength":32768}, "note":{"type":"string","maxLength":512,"description":"Up to 512 UTF-8 bytes. Saving a note alone replaces any saved code."},
                 "release":{"type":"boolean","default":false}, "version":epoch(),
                 "lease_epoch":epoch(), "submission_id":submission_id(),
             }),
@@ -237,7 +238,7 @@ fn contract(name: &str, is_planner: bool) -> Contract {
         ),
         "search_knowledge" => (
             "Search cluster-verified lemmas (scope='lemmas', requires query; limit 1–20). Legacy toolkit and signature catalogs have moved to GET /api/v4/projects/{project}/knowledge.",
-            &["scope"],
+            &["scope","query"],
             json!({
                 "scope":{"type":"string","enum":["lemmas"]},
                 "task_id":bounded(512), "query":bounded(MAX_QUERY_BYTES),
@@ -260,8 +261,8 @@ fn contract(name: &str, is_planner: bool) -> Contract {
             }),
         ),
         "list_work" => (
-            "List open proof nodes and handoff information for a task (view='open_nodes', requires task_id).",
-            &["view"],
+            "List open proof nodes and handoff information for a known task. Without a task ID, use claim_node with model_id and harness and omit node_id to auto-claim.",
+            &["view","task_id"],
             json!({
                 "view":{"type":"string","enum":["open_nodes"]},
                 "task_id":nonempty(),
@@ -417,4 +418,25 @@ fn hole_map(description: &str, values: Value) -> Value {
     // that only inspect properties, with the same contract for every other key.
     json!({"type":"object","description":description,"maxProperties":8,
            "properties":{"h1":values},"additionalProperties":values})
+}
+
+#[test]
+fn discovery_requires_inputs_for_every_available_view() {
+    let mut session = McpSession::default();
+    for role in ["prover", "planner"] {
+        session.auth.primary_role = Some(role.into());
+        let knowledge = definition("search_knowledge", &session);
+        assert_eq!(
+            knowledge["inputSchema"]["required"],
+            json!(["scope", "query"])
+        );
+        let work = definition("list_work", &session);
+        let required = &work["inputSchema"]["required"];
+        if role == "prover" {
+            assert_eq!(required, &json!(["view", "task_id"]));
+        } else {
+            // A planner can list tasks or the dispatch queue without a task ID.
+            assert_eq!(required, &json!(["view"]));
+        }
+    }
 }
