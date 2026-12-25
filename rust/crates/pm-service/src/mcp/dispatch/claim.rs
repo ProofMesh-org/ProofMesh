@@ -34,10 +34,12 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         };
         let model = optional_present_str(args, "model_id")?.unwrap_or("unknown");
         let (available_minutes, max_verify_attempts) = bounds::claim_budgets(args)?;
-        let allowed_tiers = self
-            .config
-            .model_tiers
-            .eligible_minima(&session.auth, model)?;
+        let tier_snapshot = self.config.model_tiers.snapshot();
+        let allowed_tiers = self.config.model_tiers.eligible_minima_for_snapshot(
+            &session.auth,
+            model,
+            &tier_snapshot,
+        )?;
         let (model_family, harness, harness_version) = bounds::claim_attribution_fields(args)?;
         let req = ClaimNodeRequest {
             node_id: node_id.to_string(),
@@ -64,7 +66,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         let lease = self
             .repo
             .claim_node(&req, &|receipt| {
-                crate::dispatch::eligible_holes(receipt, &self.config.model_tiers.tiers)
+                crate::dispatch::eligible_holes(receipt, &tier_snapshot.config)
                     .any(|id| id == node_id)
             })
             .await
@@ -91,13 +93,19 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         let query = planner_tools::claim_query(args)?;
         let model = optional_present_str(args, "model_id")?.unwrap_or("unknown");
         let (available_minutes, max_verify_attempts) = bounds::claim_budgets(args)?;
-        let allowed_tiers = self
-            .config
-            .model_tiers
-            .eligible_minima(&session.auth, model)?;
+        let tier_snapshot = self.config.model_tiers.snapshot();
+        let allowed_tiers = self.config.model_tiers.eligible_minima_for_snapshot(
+            &session.auth,
+            model,
+            &tier_snapshot,
+        )?;
         let (model_family, harness, harness_version) = bounds::claim_attribution_fields(args)?;
         let candidates = match &self.config.planner_tools {
-            Some(preview) => preview.claim_candidates(session, &query, now).await?,
+            Some(preview) => {
+                preview
+                    .claim_candidates(session, &query, now, &tier_snapshot)
+                    .await?
+            }
             None => {
                 return Err(DomainError::ServiceUnavailable(
                     "dispatch preview is required to claim the next node".into(),

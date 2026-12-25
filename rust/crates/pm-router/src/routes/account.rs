@@ -834,6 +834,25 @@ pub async fn admin_overview(State(state): State<AppState>, request: Request) -> 
     }
 }
 
+/// `POST /api/admin/model-tiers/reload` — reload only model-tier overrides.
+pub async fn admin_model_tiers_reload(State(state): State<AppState>, request: Request) -> Response {
+    if request.method() != Method::POST {
+        return crate::route_not_taken_over();
+    }
+    if let Err(err) = super::github::same_origin(&state, &request) {
+        return err.into_response();
+    }
+    let now = now_seconds();
+    let auth = match authorize_admin(&state, request.headers(), now).await {
+        Ok(auth) => auth,
+        Err(err) => return err.into_response(),
+    };
+    match state.account_service().reload_model_tiers(&auth).await {
+        Ok(payload) => no_store_json(StatusCode::OK, &payload),
+        Err(err) => ApiError::from(err).into_response(),
+    }
+}
+
 #[derive(Deserialize)]
 struct InternalQuarantinePayload {
     worker_id: String,

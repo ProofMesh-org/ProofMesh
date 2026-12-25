@@ -282,6 +282,10 @@ pub fn build_router(state: AppState) -> Router {
                 "/api/admin/overview",
                 read_route!(routes::account::admin_overview),
             )
+            .route(
+                "/api/admin/model-tiers/reload",
+                axum::routing::post(routes::account::admin_model_tiers_reload),
+            )
             .route("/api/admin/settings", any(routes::account::admin_settings));
     }
     if state.verifier_quarantine_token().is_some() {

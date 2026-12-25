@@ -1,6 +1,7 @@
 mod admin_node_pg;
 mod github_account_pg;
 mod presence_pg;
+mod tier_reload_pg;
 mod verifiers_admin_pg;
 
 use std::collections::BTreeMap;
@@ -81,6 +82,7 @@ fn unwired_config() -> HostConfig {
         unsafe_host_l1: false,
         tier_overrides: Vec::new(),
         member_tier_overrides: BTreeMap::new(),
+        tier_overrides_file: None,
         allow_unwired: true,
         metacognition: false,
         client_artifacts_hosted: false,

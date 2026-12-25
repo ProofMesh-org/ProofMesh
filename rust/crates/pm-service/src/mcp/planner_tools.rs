@@ -31,8 +31,9 @@ pub trait PlannerToolsBackend: Send + Sync {
         session: &McpSession,
         query: &crate::dispatch::DispatchQuery,
         now: f64,
+        snapshot: &crate::live::TierSnapshot,
     ) -> Result<Vec<pm_domain::ClaimCandidate>, DomainError> {
-        let _ = (session, query, now);
+        let _ = (session, query, now, snapshot);
         Err(DomainError::ServiceUnavailable(
             "claim candidate preview is not configured".into(),
         ))
@@ -381,7 +382,14 @@ where
                 let task_id = required(args, "task_id")?;
                 crate::planner::task_credits(&self.repo, task_id).await
             }
-            "get_leaderboard" => crate::live::leaderboard_for_repo(&self.repo, now).await,
+            "get_leaderboard" => {
+                crate::live::leaderboard_for_repo(
+                    &self.repo,
+                    now,
+                    &self.workbench.tier_snapshot().config,
+                )
+                .await
+            }
             "get_dispatch_queue" => {
                 let query = claim_query(args)?;
                 self.workbench
@@ -660,9 +668,10 @@ where
         session: &McpSession,
         query: &crate::dispatch::DispatchQuery,
         now: f64,
+        snapshot: &crate::live::TierSnapshot,
     ) -> Result<Vec<pm_domain::ClaimCandidate>, DomainError> {
         self.workbench
-            .dispatch_candidates(&session.auth, now, query, &self.backend)
+            .dispatch_candidates(&session.auth, now, query, &self.backend, snapshot)
             .await
     }
 }

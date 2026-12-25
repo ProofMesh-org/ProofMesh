@@ -53,16 +53,25 @@ async fn build_with_github(
             // Shared in-memory MCP presence TTL tracker (#1093): MCP heartbeats
             // and live dashboard snapshots observe the same map without PG writes.
             let presence_tracker = Arc::new(pm_service::presence::PresenceTracker::default());
-            let mut registry = ServiceRegistry::new(
-                repositories.clone(),
-                system,
-                tokens.clone(),
-                TierConfig {
-                    tier_overrides: config.tier_overrides.clone(),
-                    member_tier_overrides: config.member_tier_overrides.clone(),
-                },
-            )
-            .with_presence_tracker(presence_tracker.clone());
+            let base_tier_config = TierConfig {
+                tier_overrides: config.tier_overrides.clone(),
+                member_tier_overrides: config.member_tier_overrides.clone(),
+            };
+            let (tiers, tier_reload) = match config.tier_overrides_file.clone() {
+                Some(path) => {
+                    let tiers = tier_file::load(&path, &base_tier_config)?;
+                    let reload = Arc::new(ModelTierReload {
+                        base: base_tier_config,
+                        path,
+                        lock: tokio::sync::Mutex::new(()),
+                    });
+                    (tiers, Some(reload))
+                }
+                None => (base_tier_config, None),
+            };
+            let mut registry =
+                ServiceRegistry::new(repositories.clone(), system, tokens.clone(), tiers)
+                    .with_presence_tracker(presence_tracker.clone());
             if let Some(trusted) = config
                 .external_verifier
                 .as_ref()
@@ -267,6 +276,7 @@ async fn build_with_github(
                     github: GitHubAccountService::new(repositories.clone()),
                 },
                 read.public_live_cache.clone(),
+                tier_reload,
             ));
             let mut projects_svc = pm_service::projects::ProjectService::new(
                 repositories.clone(),

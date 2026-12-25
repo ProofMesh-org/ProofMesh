@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 pub(crate) async fn leaderboard_for_repo<R: ClusterRepository>(
     repo: &R,
     now: f64,
+    tiers: &super::TierConfig,
 ) -> Result<Value, DomainError> {
     let raw = repo
         .leaderboard_projection(now, 90.0)
@@ -19,7 +20,7 @@ pub(crate) async fn leaderboard_for_repo<R: ClusterRepository>(
     let report = aggregate(
         &raw.contributions,
         &presence::legacy_online_members(&raw),
-        &[],
+        &tiers.tier_overrides,
         Boards::Full,
     )?;
     let boards = report.leaderboards;
@@ -52,10 +53,11 @@ impl<R: ClusterRepository, S: SystemRepository> LiveService<R, S> {
             .leaderboard_projection(now, online_window_seconds)
             .await
             .map_err(DataError::into_domain)?;
+        let tier_snapshot = self.tier_snapshot();
         let report = aggregate(
             &raw.contributions,
             &self.online_member_keys(&raw, now, online_window_seconds),
-            &self.tiers.tier_overrides,
+            &tier_snapshot.config.tier_overrides,
             Boards::Full,
         )?;
         let leaderboards = report.leaderboards;
