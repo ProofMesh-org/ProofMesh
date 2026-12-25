@@ -308,8 +308,13 @@ async fn build_with_github(
                 read.member_overrides.clone(),
                 tier_reload,
             ));
+            let runner_routes = pm_service::verifier::lanes::runner::RunnerRoutes::from_config(
+                config.background_tasks,
+                config.external_verifier.as_ref(),
+                &config.delivery_verifiers,
+            );
             let mut projects_svc = pm_service::projects::ProjectService::new(
-                repositories.clone(),
+                repositories.clone().with_runner_preflight(runner_routes),
                 operator_settings.clone(),
                 config.mcp_lease_ttl,
                 config.dispatch_guard_ttl,

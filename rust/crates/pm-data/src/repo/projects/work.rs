@@ -1,4 +1,8 @@
-use super::{cluster, conflict, event, DbResult};
+use super::{
+    cluster, conflict, event,
+    runner::{verification, RunnerVerification},
+    DbResult, Failure, ProjectRunnerPreflight,
+};
 use pm_domain::projects::{Claim, NewWork, Source};
 use serde_json::{json, Value};
 use sqlx::PgConnection;
@@ -9,6 +13,7 @@ pub(super) async fn create(
     p: &str,
     actor: &str,
     w: &NewWork,
+    policy: Option<&dyn ProjectRunnerPreflight>,
 ) -> DbResult<Value> {
     // Pause/rebind and admission have a single ordering. Readers of the same
     // binding share this lock; there is no project-wide work queue mutex.
@@ -42,8 +47,8 @@ pub(super) async fn create(
     if version != w.manifest_version {
         return Err(conflict("manifest_changed"));
     }
-    let supported: bool = sqlx::query_scalar(
-        "SELECT (manifest->'work_kinds') ? $4 FROM pm_bench_manifests
+    let (supported, delivery_kinds): (bool, Value) = sqlx::query_as(
+        "SELECT (manifest->'work_kinds') ? $4, manifest->'delivery_kinds' FROM pm_bench_manifests
          WHERE project_id=$1 AND bench_id=$2 AND version=$3",
     )
     .bind(p)
@@ -54,6 +59,11 @@ pub(super) async fn create(
     .await?;
     if !supported {
         return Err(conflict("unsupported_work_kind"));
+    }
+    if let RunnerVerification::Automatic(check) = verification(&w.spec, policy)? {
+        check
+            .check_work(p, &w.spec, &delivery_kinds)
+            .map_err(Failure)?;
     }
     for source in &sources {
         // A reviewed version is terminal. Never trust a source status or

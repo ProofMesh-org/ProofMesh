@@ -10,6 +10,9 @@ use pm_domain::DomainError;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
+mod preflight;
+pub use preflight::RunnerRoutes;
+
 const MAX_RUNNER_PAYLOAD_BYTES: usize = 1_048_576;
 const MIN_MEMORY_MB: u64 = 16;
 const MAX_MEMORY_MB: u64 = 1_048_576;
@@ -95,30 +98,15 @@ fn validate_resource_limits(raw: &Value) -> Result<Map<String, Value>, DomainErr
     Ok(out)
 }
 
-/// Assemble a canonical `runner-v1` job payload from authoritative
-/// `work_spec["runner_v1"]` and delivery `content`.
-///
-/// - Returns `Ok(None)` fail-closed when `work_spec["runner_v1"]` is absent (or
-///   when `content_param_key` is declared but absent/null in delivery `content`),
-///   so non-runner work items and excerpt-only deliveries skip cleanly.
-/// - Anchors `runner_kind`, `timeout_secs`, `resource_limits`, and locked
-///   `params` strictly from `work_spec["runner_v1"]`.
-/// - Sets provenance fields and `input_content_sha256` (original delivery
-///   content digest) and binds `request.content_sha256` to `sha256(job_json)`.
-pub fn assemble_delivery_runner(
-    mut request: VerifierRequestEnvelope,
-    work_spec: &Value,
-    content: &str,
-) -> Result<Option<VerifierRunnerPayload>, DomainError> {
-    let input_sha = hex::encode(Sha256::digest(content.as_bytes()));
-    if request.content_sha256 != input_sha {
-        return Err(DomainError::Conflict(
-            "delivery content digest mismatch".into(),
-        ));
-    }
-    if request.capability.starts_with("lean4:") {
-        return Ok(None);
-    }
+struct FrozenRunner<'a> {
+    runner_kind: &'a str,
+    timeout_secs: u64,
+    limits: Map<String, Value>,
+    locked_params: &'a Map<String, Value>,
+    content_param_key: Option<&'a str>,
+}
+
+fn frozen_runner(work_spec: &Value) -> Result<Option<FrozenRunner<'_>>, DomainError> {
     let Some(runner_val) = work_spec.get("runner_v1").filter(|v| !v.is_null()) else {
         return Ok(None);
     };
@@ -161,31 +149,84 @@ pub fn assemble_delivery_runner(
             "work_spec.runner_v1.params must be a JSON object".into(),
         ));
     };
-    let mut params = locked_params.clone();
+    let content_param_key =
+        if let Some(raw_key) = runner.get("content_param_key").filter(|v| !v.is_null()) {
+            let Some(param_key) = raw_key.as_str().filter(|s| is_valid_param_key(s)) else {
+                return Err(DomainError::BadRequest(
+                    "invalid work_spec.runner_v1.content_param_key".into(),
+                ));
+            };
+            if locked_params.contains_key(param_key) {
+                return Err(DomainError::BadRequest(
+                    "content_param_key must not overlap locked runner_v1 params".into(),
+                ));
+            }
+            Some(param_key)
+        } else {
+            None
+        };
+    Ok(Some(FrozenRunner {
+        runner_kind,
+        timeout_secs,
+        limits,
+        locked_params,
+        content_param_key,
+    }))
+}
 
-    if let Some(raw_key) = runner.get("content_param_key").filter(|v| !v.is_null()) {
-        let Some(param_key) = raw_key.as_str().filter(|s| is_valid_param_key(s)) else {
-            return Err(DomainError::BadRequest(
-                "invalid work_spec.runner_v1.content_param_key".into(),
-            ));
-        };
-        if params.contains_key(param_key) {
-            return Err(DomainError::BadRequest(
-                "content_param_key must not overlap locked runner_v1 params".into(),
-            ));
-        }
-        let parsed: Value = serde_json::from_str(content).map_err(|_| {
-            DomainError::BadRequest("runner delivery content must be a JSON object".into())
-        })?;
-        let Some(content_obj) = parsed.as_object() else {
-            return Err(DomainError::BadRequest(
-                "runner delivery content must be a JSON object".into(),
-            ));
-        };
-        let Some(extracted) = content_obj.get(param_key).filter(|v| !v.is_null()) else {
+fn content_param(content: &str, key: &str) -> Result<Option<Value>, DomainError> {
+    let Ok(Value::Object(mut obj)) = serde_json::from_str(content) else {
+        return Err(DomainError::BadRequest(
+            "runner delivery content must be a JSON object".into(),
+        ));
+    };
+    Ok(obj.remove(key).filter(|v| !v.is_null()))
+}
+
+/// Assemble a canonical `runner-v1` job payload from authoritative
+/// `work_spec["runner_v1"]` and delivery `content`.
+///
+/// - Returns `Ok(None)` for manual work, when `work_spec["runner_v1"]` is absent (or
+///   when `content_param_key` is declared but absent/null in delivery `content`),
+///   so non-runner work items and excerpt-only deliveries skip cleanly.
+/// - Anchors `runner_kind`, `timeout_secs`, `resource_limits`, and locked
+///   `params` strictly from `work_spec["runner_v1"]`.
+/// - Sets provenance fields and `input_content_sha256` (original delivery
+///   content digest) and binds `request.content_sha256` to `sha256(job_json)`.
+pub fn assemble_delivery_runner(
+    mut request: VerifierRequestEnvelope,
+    work_spec: &Value,
+    content: &str,
+) -> Result<Option<VerifierRunnerPayload>, DomainError> {
+    let input_sha = hex::encode(Sha256::digest(content.as_bytes()));
+    if request.content_sha256 != input_sha {
+        return Err(DomainError::Conflict(
+            "delivery content digest mismatch".into(),
+        ));
+    }
+    if request.capability.starts_with("lean4:")
+        || work_spec
+            .get("runner_verification")
+            .is_some_and(|v| v == "manual")
+    {
+        return Ok(None);
+    }
+    let Some(FrozenRunner {
+        runner_kind,
+        timeout_secs,
+        limits,
+        locked_params,
+        content_param_key,
+    }) = frozen_runner(work_spec)?
+    else {
+        return Ok(None);
+    };
+    let mut params = locked_params.clone();
+    if let Some(param_key) = content_param_key {
+        let Some(extracted) = content_param(content, param_key)? else {
             return Ok(None);
         };
-        params.insert(param_key.to_owned(), extracted.clone());
+        params.insert(param_key.to_owned(), extracted);
     }
 
     let mut job = Map::new();
@@ -262,6 +303,34 @@ mod tests {
         // Excerpt without `candidate` skips cleanly as Ok(None).
         assert!(
             assemble_delivery_runner(sample_req(&excerpt), &spec, &excerpt)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn frozen_path_cannot_be_overridden_and_manual_work_is_never_assembled() {
+        let mut spec = json!({
+            "runner_verification": "automatic",
+            "runner_v1": {
+                "runner_kind": "sample_probe",
+                "timeout_secs": 30,
+                "resource_limits": {"max_memory_mb": 256, "max_cpus": 1, "max_output_bytes": 65536},
+                "params": {"candidate_path":"fixtures/sample.json"}
+            }
+        });
+        let content = r#"{"candidate_path":"other.json","runner_verification":"automatic"}"#;
+        let job = assemble_delivery_runner(sample_req(content), &spec, content)
+            .unwrap()
+            .unwrap();
+        let payload: Value = serde_json::from_str(&job.job_json).unwrap();
+        assert_eq!(
+            payload["params"],
+            json!({"candidate_path":"fixtures/sample.json"})
+        );
+        spec["runner_verification"] = json!("manual");
+        assert!(
+            assemble_delivery_runner(sample_req(content), &spec, content)
                 .unwrap()
                 .is_none()
         );
