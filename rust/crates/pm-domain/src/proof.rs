@@ -156,6 +156,8 @@ pub struct SaveCheckpointRequest {
     pub output_tokens: i64,
     #[serde(default)]
     pub total_tokens: i64,
+    #[serde(default)]
+    pub lease_ttl_seconds: Option<f64>,
     pub submission_id: Option<String>,
     pub request_digest: Option<String>,
     pub now: f64,
