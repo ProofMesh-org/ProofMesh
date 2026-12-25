@@ -37,6 +37,12 @@ pub async fn handler(State(state): State<AppState>, request: Request) -> Respons
         Ok(query) => query,
         Err(error) => return ApiError::from(error).into_response(),
     };
+    if query.managed_only && !auth.planner() {
+        return ApiError::from(pm_domain::DomainError::Forbidden(
+            "planner role required".into(),
+        ))
+        .into_response();
+    }
     if let Some(response) = state
         .traffic
         .preflight(request.method(), &auth, Query::TASKS)

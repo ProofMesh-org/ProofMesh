@@ -1,6 +1,8 @@
 use super::*;
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
+use axum::response::Response;
+use http_body_util::BodyExt;
 use pm_domain::{
     projects::{ProjectAction, ProjectPage},
     DomainError, RuntimeEndpoints, RuntimeInfo, TaskQuery,
@@ -41,6 +43,7 @@ struct CountingReadService {
 fn read_auth(credentials: Credentials<'_>, route: ReadRoute) -> Result<AuthContext, DomainError> {
     let auth = match credentials {
         Credentials::Bearer("member") => member_context("Ada", "prover"),
+        Credentials::Bearer("planner") => member_context("PlanA", "planner"),
         Credentials::Bearer("verifier") => member_context("Vera", "draft_verifier"),
         _ => AuthContext::default(),
     };
@@ -193,6 +196,25 @@ async fn call_router(
     (response.status(), response.headers().clone())
 }
 
+async fn call_router_json(
+    app: &axum::Router,
+    uri: &str,
+    token: Option<&str>,
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder().uri(uri);
+    if let Some(token) = token {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    let response = app
+        .clone()
+        .oneshot(builder.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&body).unwrap())
+}
+
 fn read_app(routes: &[crate::RouteGroup], mode: TrafficMode) -> (axum::Router, Arc<AtomicUsize>) {
     let calls = Arc::new(AtomicUsize::new(0));
     let service: Arc<dyn crate::ReadService> = Arc::new(CountingReadService {
@@ -250,6 +272,33 @@ async fn enforce_preflight_blocks_targeted_reads_before_service() {
             "backend called twice for {uri}"
         );
     }
+}
+
+#[tokio::test]
+async fn managed_only_forbidden_precedes_preflight() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let service: Arc<dyn crate::ReadService> = Arc::new(CountingReadService {
+        calls: calls.clone(),
+    });
+    let state = crate::AppState::new(service)
+        .with_routes([crate::RouteGroup::Tasks].into_iter().collect())
+        .with_traffic(traffic_test_config(TrafficMode::Enforce));
+    let traffic = state.traffic.clone();
+    let app = crate::build_router(state);
+
+    let (status, _) = call_router(&app, "/api/tasks", Some("member")).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, payload) =
+        call_router_json(&app, "/api/tasks?managed_only=true", Some("member")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(payload["error"], "planner role required");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let mut metrics = String::new();
+    traffic.append_metrics(&mut metrics);
+    assert!(metrics.contains(
+        "proofmesh_query_rejected_total{kind=\"member\",member=\"Ada\",route=\"tasks\"} 0"
+    ));
 }
 
 struct CountingProjectApi {
@@ -314,6 +363,9 @@ impl crate::McpControlService for CountingMcp {
             Credentials::Bearer("member") => {
                 Ok(McpSession::from_auth(member_context("Ada", "prover")))
             }
+            Credentials::Bearer("planner") => {
+                Ok(McpSession::from_auth(member_context("PlanA", "planner")))
+            }
             _ => Err(DomainError::Unauthorized("bearer token required".into())),
         }
     }
@@ -326,8 +378,32 @@ impl crate::McpControlService for CountingMcp {
         Err(DomainError::Unauthorized("bearer token required".into()))
     }
 
-    async fn dispatch_mcp(&self, _session: &McpSession, message: &Value, _now: f64) -> McpOutcome {
+    async fn dispatch_mcp(&self, session: &McpSession, message: &Value, _now: f64) -> McpOutcome {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        if message
+            .get("params")
+            .and_then(|params| params.get("arguments"))
+            .is_some_and(|arguments| !arguments.is_object())
+        {
+            return McpOutcome::Reply(json!({
+                "jsonrpc": "2.0",
+                "id": message["id"],
+                "error": {"code": -32602, "message": "Unknown tool or invalid arguments"}
+            }));
+        }
+        if message
+            .get("params")
+            .and_then(|params| params.get("name"))
+            .and_then(Value::as_str)
+            == Some("get_leaderboard")
+            && !session.auth.planner()
+        {
+            return McpOutcome::Reply(json!({
+                "jsonrpc": "2.0",
+                "id": message["id"],
+                "error": {"code": -32003, "message": "planner role required"}
+            }));
+        }
         McpOutcome::Reply(json!({"jsonrpc": "2.0", "id": message["id"], "result": {}}))
     }
 
@@ -367,7 +443,7 @@ async fn enforce_preflight_blocks_read_only_mcp_before_dispatch() {
         Request::builder()
             .method("POST")
             .uri("/mcp")
-            .header(header::AUTHORIZATION, "Bearer member")
+            .header(header::AUTHORIZATION, "Bearer planner")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
                 r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_tasks"}}"#,
@@ -380,6 +456,90 @@ async fn enforce_preflight_blocks_read_only_mcp_before_dispatch() {
     assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
     assert!(second.headers().contains_key(header::RETRY_AFTER));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+async fn call_mcp(
+    app: &axum::Router,
+    token: &str,
+    tool: &str,
+    arguments: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut params = json!({"name": tool});
+    if let Some(arguments) = arguments {
+        params["arguments"] = arguments;
+    }
+    let request = Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params})
+                .to_string(),
+        ))
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&body).unwrap())
+}
+
+fn mcp_app() -> (axum::Router, Arc<AtomicUsize>, Arc<Traffic>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let service: Arc<dyn crate::ReadService> = Arc::new(CountingReadService {
+        calls: Arc::new(AtomicUsize::new(0)),
+    });
+    let state = crate::AppState::new(service)
+        .with_mcp_service(Some(Arc::new(CountingMcp {
+            calls: calls.clone(),
+        })))
+        .with_routes([crate::RouteGroup::Mcp].into_iter().collect())
+        .with_traffic(traffic_test_config(TrafficMode::Enforce));
+    let traffic = state.traffic.clone();
+    (crate::build_router(state), calls, traffic)
+}
+
+fn exhaust_member(traffic: &Arc<Traffic>, auth: &AuthContext) {
+    let response = traffic.apply(
+        &Method::POST,
+        auth,
+        Query::TASKS,
+        Response::new(Body::from("seed")),
+    );
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn mcp_rbac_precedes_preflight_for_provers_but_planners_are_rate_limited() {
+    let (prover_app, prover_calls, prover_traffic) = mcp_app();
+    exhaust_member(&prover_traffic, &member_context("Ada", "prover"));
+    let (status, payload) = call_mcp(&prover_app, "member", "get_leaderboard", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(payload["error"]["code"], -32003);
+    assert_eq!(payload["error"]["message"], "planner role required");
+    assert_eq!(prover_calls.load(Ordering::SeqCst), 1);
+    let mut metrics = String::new();
+    prover_traffic.append_metrics(&mut metrics);
+    assert!(metrics.contains(
+        "proofmesh_query_rejected_total{kind=\"member\",member=\"Ada\",route=\"tasks\"} 0"
+    ));
+
+    let (planner_app, planner_calls, planner_traffic) = mcp_app();
+    exhaust_member(&planner_traffic, &member_context("PlanA", "planner"));
+    let (status, _) = call_mcp(&planner_app, "planner", "get_leaderboard", None).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(planner_calls.load(Ordering::SeqCst), 0);
+
+    let (status, payload) = call_mcp(
+        &planner_app,
+        "planner",
+        "get_leaderboard",
+        Some(json!(["malformed"])),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(payload["error"]["code"], -32602);
+    assert_eq!(planner_calls.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

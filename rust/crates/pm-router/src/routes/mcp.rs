@@ -67,6 +67,39 @@ fn mcp_parse_error_response() -> Response {
     mcp_json_response(StatusCode::BAD_REQUEST, &payload)
 }
 
+fn mcp_preflight_authorized(message: &Value, session: &pm_service::mcp::McpSession) -> bool {
+    // Query::mcp currently recognizes only legacy Planner reads and shared
+    // views that resolve to Planner tools in the MCP dispatcher. The dispatcher
+    // validates this JSON-RPC envelope before it performs tool RBAC.
+    let Some(object) = message.as_object() else {
+        return false;
+    };
+    if object.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return false;
+    }
+    let Some(id) = object.get("id") else {
+        return false;
+    };
+    let valid_id = match id {
+        Value::String(_) => true,
+        Value::Number(number) => number.is_i64() || number.is_u64(),
+        _ => false,
+    };
+    if !valid_id {
+        return false;
+    }
+    if session.is_verifier_role() || session.is_instance() || !session.auth.planner() {
+        return false;
+    }
+    let Some(params) = message.get("params").and_then(Value::as_object) else {
+        return false;
+    };
+    match params.get("arguments") {
+        None => true,
+        Some(arguments) => arguments.is_object(),
+    }
+}
+
 /// Validates `vj_[0-9a-f]{32}` matching `proofmesh/server.py:719`.
 pub(crate) fn is_valid_verification_job_id(job_id: &str) -> bool {
     let Some(hex_part) = job_id.strip_prefix("vj_") else {
@@ -143,7 +176,8 @@ pub async fn mcp_handler(State(state): State<AppState>, request: Request) -> Res
         .and_then(Value::as_str);
 
     let query = Query::mcp(&rpc_method, tool_name.as_deref(), tool_view);
-    if let Some(query) = query {
+    let charge_query = query.filter(|_| mcp_preflight_authorized(&message, &session));
+    if let Some(query) = charge_query {
         if let Some(mut response) = state.traffic.preflight(&Method::POST, &session.auth, query) {
             attach_mcp_headers(&mut response);
             return response;
@@ -212,7 +246,7 @@ pub async fn mcp_handler(State(state): State<AppState>, request: Request) -> Res
             mcp_json_response(StatusCode::OK, &payload)
         }
     };
-    if let Some(query) = query {
+    if let Some(query) = charge_query {
         let upstream_status = response.status();
         let mut response = state
             .traffic
