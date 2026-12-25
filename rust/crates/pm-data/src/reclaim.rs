@@ -1,8 +1,9 @@
 //! Multi-instance single-active background lease reclaimer.
 //!
 //! Coordinates concurrent `pm-host` replicas via PostgreSQL's non-blocking
-//! `pg_try_advisory_xact_lock(hashtext(current_schema()))` so only one leader
-//! reclaims expired node leases at a time.
+//! `pg_try_advisory_xact_lock(hashtext('pm_lease_reclaim'), hashtext(current_schema()))`
+//! so only one leader reclaims expired node leases at a time (disjoint from
+//! `migrate.rs`'s 1-arg schema migration lock).
 //!
 //! Built-in Verifier queue tables were retired in migration 0026 (#985 / #1018);
 //! verifier queue reclaim counts stay zero.
@@ -23,10 +24,11 @@ pub trait LeaseReclaimer: Send + Sync {
 impl LeaseReclaimer for PgRepositories {
     async fn reclaim_if_leader(&self, now: f64) -> Result<ReclaimReport, DataError> {
         let mut tx = self.pool.begin_read_write().await?;
-        let acquired: bool =
-            sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtext(current_schema()))")
-                .fetch_one(&mut *tx)
-                .await?;
+        let acquired: bool = sqlx::query_scalar(
+            "SELECT pg_try_advisory_xact_lock(hashtext('pm_lease_reclaim'), hashtext(current_schema()))",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
         if !acquired {
             tx.commit().await?;
             return Ok(ReclaimReport {

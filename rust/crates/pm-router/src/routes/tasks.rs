@@ -85,7 +85,11 @@ pub async fn overview(
                 request.method(),
                 &auth,
                 Query::TASK,
-                super::validated_json_response(&payload, request.headers()),
+                super::validated_json_response_ignoring_fields(
+                    &payload,
+                    &["server_time"],
+                    request.headers(),
+                ),
             )
         }
         Err(error) => ApiError::from(error).into_response(),

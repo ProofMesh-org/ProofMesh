@@ -250,6 +250,16 @@ pub(crate) async fn execute<R: NodeWriteRepository + McpProverRepository>(
                 }
             }
             let child_specs = parse_optional_child_specs(args)?;
+            let mut seen_children = BTreeSet::new();
+            for spec in &child_specs {
+                if !seen_children.insert(spec.node_id.as_str()) {
+                    return Err(DomainError::BadRequest(format!(
+                        "duplicate child_specs node_id {:?}",
+                        spec.node_id
+                    ))
+                    .into());
+                }
+            }
             let total_children = keep_children.len() + child_specs.len() + shared_child_ids.len();
             if total_children == 0 || total_children > 8 {
                 return Err(DomainError::BadRequest(
@@ -383,7 +393,17 @@ pub(crate) async fn execute<R: NodeWriteRepository + McpProverRepository>(
         }
         "list_replan_proposals" => {
             let _ = required_non_empty(args, "task_id")?;
-            let _ = optional_str_arg(args, "status")?;
+            if let Some(status) = optional_str_arg(args, "status")?
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if !matches!(status, "PENDING" | "APPROVED" | "REJECTED" | "SUPERSEDED") {
+                    return Err(DomainError::BadRequest(
+                        "status must be PENDING, APPROVED, REJECTED, or SUPERSEDED".into(),
+                    )
+                    .into());
+                }
+            }
             Some(
                 service
                     .repo

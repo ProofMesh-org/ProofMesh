@@ -36,6 +36,7 @@ pub struct RepositoryPlannerTools<R> {
     repo: R,
     backend: String,
     workbench: crate::workbench::WorkbenchService<R>,
+    leaderboard: crate::live::LeaderboardContext,
     verifier_pool: Option<Arc<crate::live::ExternalVerifierPoolClient>>,
     external_verifier: Option<Arc<dyn crate::verifier::ExternalVerifierRuntime>>,
 }
@@ -46,6 +47,7 @@ impl<R: TaskRepository + Clone> RepositoryPlannerTools<R> {
             workbench: crate::workbench::WorkbenchService::new(repo.clone(), Default::default()),
             repo,
             backend: backend.into(),
+            leaderboard: crate::live::LeaderboardContext::default(),
             verifier_pool: None,
             external_verifier: None,
         }
@@ -53,6 +55,14 @@ impl<R: TaskRepository + Clone> RepositoryPlannerTools<R> {
 
     pub fn with_workbench(mut self, workbench: crate::workbench::WorkbenchService<R>) -> Self {
         self.workbench = workbench;
+        self
+    }
+
+    pub fn with_leaderboard_context(
+        mut self,
+        leaderboard: crate::live::LeaderboardContext,
+    ) -> Self {
+        self.leaderboard = leaderboard;
         self
     }
 
@@ -370,7 +380,9 @@ where
                 .goldbach_credits(task_id)
                 .await?)
             }
-            "get_leaderboard" => crate::live::leaderboard_for_repo(&self.repo, now).await,
+            "get_leaderboard" => {
+                crate::live::leaderboard_with_context(&self.repo, &self.leaderboard, now).await
+            }
             "get_dispatch_queue" => {
                 let query = dispatch_query(args)?;
                 self.workbench

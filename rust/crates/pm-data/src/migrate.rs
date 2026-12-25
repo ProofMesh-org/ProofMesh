@@ -316,6 +316,23 @@ pub async fn apply_schema_migrations_with_lock_timeout(
         set_local_lock_timeout(&mut tx, timeout_ms).await?;
     }
 
+    // Isolate `search_path` to the active schema for this transaction so an
+    // empty tenant schema can never fall back to `public.schema_migrations`.
+    let active_schema: Option<String> = sqlx::query_scalar("SELECT current_schema()::text")
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(execute_error)?;
+    let Some(active_schema) = active_schema else {
+        return Err(MigrationError::Execute(
+            "PostgreSQL session has no active current_schema()".into(),
+        ));
+    };
+    sqlx::query("SELECT pg_catalog.set_config('search_path', pg_catalog.quote_ident($1), true)")
+        .bind(&active_schema)
+        .execute(&mut *tx)
+        .await
+        .map_err(execute_error)?;
+
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext(current_schema()))")
         .execute(&mut *tx)
         .await

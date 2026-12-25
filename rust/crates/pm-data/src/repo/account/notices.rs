@@ -54,10 +54,15 @@ pub(super) async fn publish_global_notice(
     // notice of an in-flight publisher instead of racing it: without this lock the retry's
     // lookup cannot see the uncommitted row, and it would either hit the unique violation or
     // fail the time-window validation below before ever reaching the replay.
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-        .bind(notice_lock_key(&params.publisher, &params.request_key))
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(
+             hashtext('pm_global_notice'),
+             hashtext(current_schema() || ':' || $1)
+         )",
+    )
+    .bind(notice_lock_key(&params.publisher, &params.request_key))
+    .execute(&mut *tx)
+    .await?;
     // `request_key` is the publisher's idempotency key, so both the pre-check and the
     // post-conflict lookup read the same row.
     let by_request_key = "SELECT id, publisher, request_key, audience, body, level, public, \

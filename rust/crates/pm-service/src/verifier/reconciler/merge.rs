@@ -52,6 +52,27 @@ impl ExternalVerifierBridge<PgRepositories> {
         if !is_lean_l1_capability(capability) {
             return Ok(());
         }
+        let Some(lock) = self
+            .repo
+            .try_acquire_merge_lock()
+            .await
+            .map_err(DataError::into_domain)?
+        else {
+            return Ok(());
+        };
+        let result = self
+            .reconcile_merge_locked(cursor, capability, environment)
+            .await;
+        lock.release().await;
+        result
+    }
+
+    async fn reconcile_merge_locked(
+        &self,
+        cursor: &mut String,
+        capability: &str,
+        environment: &str,
+    ) -> Result<(), DomainError> {
         let Some(task) = self
             .repo
             .next_merge_task(cursor)

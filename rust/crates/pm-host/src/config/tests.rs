@@ -661,6 +661,44 @@ fn external_verifier_config_defaults_off_and_fails_closed_on_partial_or_invalid_
     })
     .is_err());
 
+    // Wildcard worker_id (`*`) requires a quarantine token (fail-closed),
+    // accepts deprecated PM_VERIFY_HOST_CALLBACK_TOKEN alias, and fails closed
+    // when both env vars are set with differing values.
+    assert!(HostConfig::from_lookup(|key| match key {
+        "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+        "PM_VERIFY_URL" => Some("http://127.0.0.1:8791".into()),
+        "PM_VERIFY_SUBMIT_TOKEN" => Some("submit-secret-0123456789abcdef012345".into()),
+        "PM_VERIFY_RECEIPT_KEY" => Some("receipt-secret-0123456789abcdef01234".into()),
+        "PM_VERIFY_WORKER_ID" => Some("*".into()),
+        _ => None,
+    })
+    .is_err());
+    let alias_cfg = HostConfig::from_lookup(|key| match key {
+        "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+        "PM_VERIFY_URL" => Some("http://127.0.0.1:8791".into()),
+        "PM_VERIFY_SUBMIT_TOKEN" => Some("submit-secret-0123456789abcdef012345".into()),
+        "PM_VERIFY_RECEIPT_KEY" => Some("receipt-secret-0123456789abcdef01234".into()),
+        "PM_VERIFY_WORKER_ID" => Some("*".into()),
+        "PM_VERIFY_HOST_CALLBACK_TOKEN" => Some("quarantine-secret-0123456789abcdef01".into()),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(
+        alias_cfg.verifier_quarantine_token.as_deref(),
+        Some("quarantine-secret-0123456789abcdef01")
+    );
+    assert!(HostConfig::from_lookup(|key| match key {
+        "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+        "PM_VERIFY_URL" => Some("http://127.0.0.1:8791".into()),
+        "PM_VERIFY_SUBMIT_TOKEN" => Some("submit-secret-0123456789abcdef012345".into()),
+        "PM_VERIFY_RECEIPT_KEY" => Some("receipt-secret-0123456789abcdef01234".into()),
+        "PM_VERIFY_WORKER_ID" => Some("*".into()),
+        "PM_VERIFY_QUARANTINE_TOKEN" => Some("quarantine-secret-0123456789abcdef01".into()),
+        "PM_VERIFY_HOST_CALLBACK_TOKEN" => Some("different-secret-0123456789abcdef012".into()),
+        _ => None,
+    })
+    .is_err());
+
     // Valid full unified L1 pool (wildcard worker_id + same-host plans + quarantine token) parses cleanly.
     let full = HostConfig::from_lookup(|key| match key {
         "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),

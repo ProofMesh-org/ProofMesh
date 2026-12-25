@@ -499,6 +499,7 @@ pub trait AccountControlService: Send + Sync {
     async fn quarantine_verifier_worker(
         &self,
         _worker_id: &str,
+        _member_id: Option<&str>,
         _reason: &str,
         _now: f64,
     ) -> Result<usize, DomainError> {

@@ -31,26 +31,32 @@ impl<R, S> LiveService<R, S> {
     }
 }
 
-impl<R, S> LiveService<R, S> {
-    pub(crate) fn online_member_keys(
-        &self,
-        raw: &ClusterLiveRaw,
-        now: f64,
-        window_seconds: f64,
-    ) -> BTreeSet<String> {
-        let window = Window {
-            now,
-            started: now,
-            seconds: window_seconds,
-            public: true,
-            tasks_summary: false,
-            leaderboards: false,
-            viewer_member: None,
-            admin: false,
+/// Online member keys consistent with `online.total_nodes` and `online.provers`
+/// without formatting the full `provers_summary` JSON payload.
+pub(super) fn online_member_keys_for_presence(
+    presence: &crate::presence::PresenceTracker,
+    raw: &ClusterLiveRaw,
+    now: f64,
+) -> BTreeSet<String> {
+    let mut prover_keys: BTreeSet<String> = BTreeSet::new();
+    for lease in &raw.active_leases {
+        if lease.lease_expires_at <= now {
+            continue;
+        }
+        let Some(owner) = lease.claimed_by.as_deref().or(lease.member_key.as_deref()) else {
+            continue;
         };
-        let (_, prover_keys) = provers_summary(self, raw, &window);
-        online_member_union(raw, &prover_keys)
+        let member = owner.split(':').next().unwrap_or(owner).trim();
+        if !member.is_empty() {
+            prover_keys.insert(member.to_string());
+        }
     }
+    for entry in presence.active(now) {
+        if entry.work_recent || entry.prover_connected {
+            prover_keys.insert(entry.member_key);
+        }
+    }
+    online_member_union(raw, &prover_keys)
 }
 
 /// Online member union consistent with full snapshot `online.total_nodes` and
@@ -68,27 +74,6 @@ pub(super) fn online_member_union(
     out.extend(prover_keys.iter().cloned());
     out.extend(raw.researchers.iter().cloned());
     out
-}
-
-/// Legacy PG-only online set for the planner MCP leaderboard. HTTP live views
-/// use `online_member_keys` above so they also include in-memory presence.
-pub(super) fn legacy_online_members(raw: &ClusterLiveRaw) -> BTreeSet<String> {
-    let mut members: BTreeSet<String> = BTreeSet::new();
-    for p in &raw.presence {
-        if p.roles
-            .iter()
-            .any(|role| role == "planner" || role == "prover")
-        {
-            members.insert(p.member_key.clone());
-        }
-    }
-    for lease in &raw.active_leases {
-        if let Some(owner) = lease.claimed_by.as_deref().or(lease.member_key.as_deref()) {
-            members.insert(owner.split(':').next().unwrap_or(owner).trim().to_string());
-        }
-    }
-    members.extend(raw.researchers.iter().cloned());
-    members
 }
 
 impl<R: ClusterRepository, S> LiveService<R, S> {

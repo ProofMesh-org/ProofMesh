@@ -27,6 +27,23 @@ where
 
     async fn health(&self, auth: &AuthContext) -> Result<Value, DomainError> {
         let mut payload = self.registry.live.health_for(auth).await?;
+        let planner_can_create_tasks = if auth.planner() {
+            if auth.is_host_admin() {
+                Some(true)
+            } else if let Some(settings) = &self.settings {
+                let items = settings.list_settings().await?;
+                Some(
+                    items
+                        .get("planner_can_create_tasks")
+                        .map(|s| s.value)
+                        .unwrap_or(true),
+                )
+            } else {
+                Some(true)
+            }
+        } else {
+            None
+        };
         if let Some(object) = payload.as_object_mut() {
             object.insert(
                 "l1_sandbox".to_string(),
@@ -40,6 +57,9 @@ where
                 "metacognition".to_string(),
                 Value::Bool(self.health_extras.metacognition),
             );
+            if let Some(allowed) = planner_can_create_tasks {
+                object.insert("planner_can_create_tasks".to_string(), Value::Bool(allowed));
+            }
         }
         Ok(payload)
     }

@@ -144,7 +144,8 @@ pub(crate) async fn validate_replan_graph(
 
 fn domain_to_data(err: DomainError) -> DataError {
     match err {
-        DomainError::BadRequest(m) => DataError::Query(m),
+        DomainError::BadRequest(m) => DataError::InvalidInput(m),
+        DomainError::Forbidden(m) => DataError::Forbidden(m),
         DomainError::NotFound(m) => DataError::NotFound(m),
         DomainError::Conflict(m) => DataError::Conflict(m),
         DomainError::ServiceUnavailable(m) => DataError::Unavailable(m),
@@ -246,7 +247,7 @@ pub(crate) async fn preflight_replan_structure(
             )));
         }
         if kparent.as_deref() != Some(req.target_node_id.as_str()) {
-            return Err(DataError::Query(format!(
+            return Err(DataError::InvalidInput(format!(
                 "keep_children entry {keep_id} is not a direct child of {}",
                 req.target_node_id
             )));
@@ -278,7 +279,7 @@ pub(crate) async fn preflight_replan_structure(
     let mut seen_new = BTreeSet::new();
     for child in &children {
         if !seen_new.insert(child.node_id.as_str()) {
-            return Err(DataError::Query(format!(
+            return Err(DataError::InvalidInput(format!(
                 "duplicate child_spec node_id {}",
                 child.node_id
             )));

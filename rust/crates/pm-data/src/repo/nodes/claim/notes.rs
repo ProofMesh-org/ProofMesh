@@ -15,20 +15,38 @@ pub(crate) async fn post_note(
 ) -> Result<TaskNoteRecord, DataError> {
     let mut tx = repo.pool.begin_read_write().await?;
     // Serialize note writers per task so the 500-row cap check and the insert
-    // cannot race across concurrent post_note calls (#804).
+    // cannot race across concurrent post_note calls (#804, SEAM-02).
     sqlx::query(
         "SELECT pg_advisory_xact_lock(\
-         hashtext(current_schema() || ':task_notes'), hashtext($1))",
+         hashtext('pm_task_notes'), hashtext(current_schema() || ':' || $1))",
     )
     .bind(&req.task_id)
     .execute(&mut *tx)
     .await?;
-    let task_exists: Option<i32> = sqlx::query_scalar("SELECT 1 FROM tasks WHERE task_id = $1")
-        .bind(&req.task_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-    if task_exists.is_none() {
+    let task_row = sqlx::query(
+        "SELECT owner_planner, co_planners FROM tasks WHERE task_id = $1 FOR SHARE",
+    )
+    .bind(&req.task_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(task_row) = task_row else {
         return Err(DataError::NotFound(format!("task {}", req.task_id)));
+    };
+    if req.kind == "planner_broadcast" {
+        let owner_planner: Option<String> = task_row.try_get("owner_planner")?;
+        let co_raw: String = task_row.try_get("co_planners")?;
+        let co_planners: Vec<String> = serde_json::from_str(&co_raw)
+            .map_err(|e| DataError::Decode(format!("invalid co_planners JSON: {e}")))?;
+        let actor = PlannerActor {
+            role: req.author_role.clone(),
+            member_id: req.actor_member_id.clone(),
+        };
+        check_can_manage_task(&actor, owner_planner.as_deref(), &co_planners, false).map_err(
+            |err| match err {
+                DomainError::Forbidden(msg) => DataError::Forbidden(msg),
+                other => DataError::Decode(other.to_string()),
+            },
+        )?;
     }
     if let Some(node_id) = req.node_id.as_deref() {
         let node_belongs: Option<i32> =

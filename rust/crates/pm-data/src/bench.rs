@@ -184,6 +184,8 @@ async fn run_single_workload(
                     let key = match err {
                         DataError::PoolTimeout(_) => "pool_timeout",
                         DataError::Conflict(_) => "conflict",
+                        DataError::InvalidInput(_) => "invalid_input",
+                        DataError::Forbidden(_) => "forbidden",
                         DataError::Unavailable(_) => "unavailable",
                         DataError::NotFound(_) => "not_found",
                         DataError::Decode(_) => "decode",

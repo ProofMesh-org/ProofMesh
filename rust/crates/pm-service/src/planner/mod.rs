@@ -204,7 +204,6 @@ pub fn generate_entity_id(prefix: &str) -> Result<String, DomainError> {
 #[derive(Clone)]
 pub struct PlannerWriteService<R> {
     repo: R,
-    #[allow(dead_code)]
     planner_can_create_tasks: bool,
     external_verifier: Option<Arc<dyn crate::verifier::ExternalVerifierRuntime>>,
 }
@@ -254,15 +253,41 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
         if !matches!(actor.role.as_str(), "planner" | "admin") {
             return Err(DomainError::Forbidden("planner role required".into()));
         }
-        let mut owner_planner = input.owner_planner.clone();
-        if actor.role == "planner" && owner_planner.is_none() {
-            if let Some(member) = actor.member_id.as_deref() {
-                owner_planner = Some(member.to_string());
-            }
+        if actor.role == "planner"
+            && actor.member_id.is_some()
+            && !planner_permission(&self.repo, self.planner_can_create_tasks)
+                .await?
+                .value
+        {
+            return Err(DomainError::Forbidden(
+                "planner task creation disabled by host".into(),
+            ));
         }
-        let owner_planner = match owner_planner {
-            Some(o) => Some(validate_planner_member_id(&o)?),
-            None => None,
+        let owner_planner = if actor.role == "planner" {
+            if let Some(member) = actor.member_id.as_deref() {
+                let canonical_member = validate_planner_member_id(member)?;
+                if let Some(requested) = input.owner_planner.as_deref() {
+                    let validated = validate_planner_member_id(requested)?;
+                    if !validated.eq_ignore_ascii_case(&canonical_member) {
+                        return Err(DomainError::Forbidden(
+                            "named planner cannot assign owner_planner to another member".into(),
+                        ));
+                    }
+                }
+                Some(canonical_member)
+            } else {
+                input
+                    .owner_planner
+                    .as_deref()
+                    .map(validate_planner_member_id)
+                    .transpose()?
+            }
+        } else {
+            input
+                .owner_planner
+                .as_deref()
+                .map(validate_planner_member_id)
+                .transpose()?
         };
         let mut co_planners = Vec::new();
         let mut co_seen = BTreeSet::new();
@@ -899,3 +924,6 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
             .await
     }
 }
+
+#[cfg(test)]
+mod tests;

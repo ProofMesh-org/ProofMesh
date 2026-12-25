@@ -5,6 +5,7 @@ use super::*;
 use std::sync::atomic::Ordering;
 
 mod node_attribution;
+mod security_hardening;
 
 fn full_wired_state(routes: &[RouteGroup]) -> AppState {
     state_with(routes)
@@ -16,6 +17,7 @@ fn full_wired_state(routes: &[RouteGroup]) -> AppState {
 #[derive(Default)]
 struct MaintenanceAccount {
     enabled: std::sync::atomic::AtomicBool,
+    last_quarantined_member: std::sync::Mutex<Option<String>>,
 }
 
 #[async_trait::async_trait]
@@ -132,9 +134,14 @@ impl AccountControlService for MaintenanceAccount {
     async fn quarantine_verifier_worker(
         &self,
         _worker_id: &str,
+        member_id: Option<&str>,
         _reason: &str,
         _now: f64,
     ) -> Result<usize, DomainError> {
+        *self
+            .last_quarantined_member
+            .lock()
+            .expect("quarantine test lock") = member_id.map(str::to_string);
         Ok(1)
     }
 }
@@ -416,7 +423,8 @@ async fn role_access_matrix_across_anonymous_member_planner_and_admin() {
         StatusCode::FORBIDDEN
     );
 
-    // CoreControl: Planner writes & gateway reads (planner/admin only).
+    // AccountAdminOptIn: Goldbach admin routes live under AdminControl and require
+    // an admin role or the unnamed Host token (named planners get 403).
     assert_eq!(
         call(app.clone(), request("/api/admin/goldbach")).await.0,
         StatusCode::UNAUTHORIZED
@@ -437,7 +445,7 @@ async fn role_access_matrix_across_anonymous_member_planner_and_admin() {
         )
         .await
         .0,
-        StatusCode::OK
+        StatusCode::FORBIDDEN
     );
     assert_eq!(
         call(
@@ -925,73 +933,4 @@ async fn verifiers_and_admin_overview_route_matrix_covers_switches_roles_and_eta
             "GET /api/admin/overview must authorize {token}"
         );
     }
-}
-
-#[tokio::test]
-async fn internal_verifier_quarantine_requires_configured_token_and_demotes() {
-    let secret = "quarantine-secret-0123456789abcdef01";
-    let unwired = build_router(state_with(&RouteGroup::CORE_READ));
-    let req = Request::builder()
-        .method("POST")
-        .uri("/internal/verifiers/quarantine")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(r#"{"worker_id":"draft-1234567890ab"}"#))
-        .unwrap();
-    assert_eq!(call(unwired, req).await.0, StatusCode::NOT_FOUND);
-
-    let app = build_router(
-        state_with(&RouteGroup::CORE_READ)
-            .with_account_service(Arc::new(MaintenanceAccount::default()))
-            .with_verifier_quarantine_token(Some(secret.to_string())),
-    );
-    let post = |auth: Option<&str>, body: &'static str| {
-        let mut b = Request::builder()
-            .method("POST")
-            .uri("/internal/verifiers/quarantine")
-            .header(header::CONTENT_TYPE, "application/json");
-        if let Some(tok) = auth {
-            b = b.header(header::AUTHORIZATION, format!("Bearer {tok}"));
-        }
-        b.body(Body::from(body)).unwrap()
-    };
-    assert_eq!(
-        call(
-            app.clone(),
-            post(None, r#"{"worker_id":"draft-1234567890ab"}"#)
-        )
-        .await
-        .0,
-        StatusCode::UNAUTHORIZED
-    );
-    assert_eq!(
-        call(
-            app.clone(),
-            post(Some("wrong-token"), r#"{"worker_id":"draft-1234567890ab"}"#)
-        )
-        .await
-        .0,
-        StatusCode::UNAUTHORIZED
-    );
-    assert_eq!(
-        call(
-            app.clone(),
-            post(Some(secret), r#"{"worker_id":"../escape"}"#)
-        )
-        .await
-        .0,
-        StatusCode::BAD_REQUEST
-    );
-    let (status, _, body) = call(
-        app,
-        post(
-            Some(secret),
-            r#"{"worker_id":"draft-1234567890ab","reason":"CANARY_FALSE_PASS"}"#,
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(parsed["ok"], true);
-    assert_eq!(parsed["demoted"], 1);
-    assert_eq!(parsed["worker_id"], "draft-1234567890ab");
 }

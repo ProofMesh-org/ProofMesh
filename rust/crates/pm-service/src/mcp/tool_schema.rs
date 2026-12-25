@@ -102,7 +102,8 @@ fn retained_ids() -> Value {
 pub(super) fn definition(name: &str, session: &McpSession) -> Value {
     let is_planner =
         matches!(session.discovery_role(), "planner" | "admin") && !session.is_instance();
-    let (description, required, mut properties) = contract(name, is_planner);
+    let can_create_tasks = session.can_create_tasks();
+    let (description, required, mut properties) = contract(name, is_planner, can_create_tasks);
     let mut required = required.to_vec();
 
     // resolve_agent_id supplies the authenticated identity. An unbound host
@@ -131,7 +132,7 @@ pub(super) fn definition(name: &str, session: &McpSession) -> Value {
     json!({"name":name,"description":description,"inputSchema":schema})
 }
 
-fn contract(name: &str, is_planner: bool) -> Contract {
+fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
     match name {
         "claim_node" => (
             "Lease a specific node (when node_id is provided) or auto-claim the next eligible open node (when node_id is omitted; task_id/task_ids intersect if both are given). Only planners can force a takeover or override lease duration.",
@@ -312,6 +313,18 @@ fn contract(name: &str, is_planner: bool) -> Contract {
                 "notice_id":positive_id(),
             }),
         ),
+        "manage_task" if !can_create_tasks => (
+            "Update task priority, tags, planners or dispatch policy (action='update_policy'; requires task_id; use expected_tags only with tags). Task creation for named planners is currently disabled by host policy.",
+            &["action"],
+            json!({
+                "action":{"type":"string","enum":["update_policy"]},
+                "task_id":nonempty(),
+                "owner_planner":member_id(), "co_planners":co_planners(),
+                "priority":{"type":"integer","minimum":1,"maximum":100},
+                "tags":tags(), "expected_tags":strings(),
+                "dispatch_enabled":{"type":"boolean"}, "catalogue_paused":{"type":"boolean"},
+            }),
+        ),
         "manage_task" => (
             "Create a proof task with a frozen root statement and dispatch policy (action='create'; requires module_name, frozen_statement) or update task priority, tags, planners or dispatch policy (action='update_policy'; requires task_id; use expected_tags only with tags).",
             &["action"],
@@ -413,4 +426,64 @@ fn hole_map(description: &str, values: Value) -> Value {
     // that only inspect properties, with the same contract for every other key.
     json!({"type":"object","description":description,"maxProperties":8,
            "properties":{"h1":values},"additionalProperties":values})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::AuthContext;
+    use std::collections::BTreeSet;
+
+    fn session(
+        role: &str,
+        member_id: Option<&str>,
+        instance: bool,
+        planner_can_create_tasks: bool,
+    ) -> McpSession {
+        let mut s = McpSession::from_auth(AuthContext {
+            member_id: member_id.map(str::to_string),
+            roles: BTreeSet::from([role.to_string()]),
+            primary_role: Some(role.to_string()),
+            instance_enabled: instance.then_some(true),
+            ..Default::default()
+        });
+        s.planner_can_create_tasks = planner_can_create_tasks;
+        s
+    }
+
+    #[test]
+    fn manage_task_schema_narrows_action_when_planner_task_creation_disabled() {
+        let disabled_planner = session("planner", Some("Alice"), false, false);
+        let narrowed = definition("manage_task", &disabled_planner);
+        assert_eq!(
+            narrowed["inputSchema"]["properties"]["action"]["enum"],
+            json!(["update_policy"])
+        );
+        assert!(narrowed["inputSchema"]["properties"]
+            .get("frozen_statement")
+            .is_none());
+
+        let enabled_planner = session("planner", Some("Alice"), false, true);
+        let full = definition("manage_task", &enabled_planner);
+        assert_eq!(
+            full["inputSchema"]["properties"]["action"]["enum"],
+            json!(["create", "update_policy"])
+        );
+        assert!(full["inputSchema"]["properties"]
+            .get("frozen_statement")
+            .is_some());
+
+        let admin = session("admin", Some("Ops"), false, false);
+        assert_eq!(
+            definition("manage_task", &admin)["inputSchema"]["properties"]["action"]["enum"],
+            json!(["create", "update_policy"])
+        );
+
+        let instance_admin = session("admin", Some("Ops"), true, true);
+        assert_eq!(
+            definition("manage_task", &instance_admin)["inputSchema"]["properties"]["action"]
+                ["enum"],
+            json!(["update_policy"])
+        );
+    }
 }

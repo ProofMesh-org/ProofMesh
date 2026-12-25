@@ -1,4 +1,5 @@
 mod initialize;
+mod notes;
 mod presence;
 
 use super::*;
@@ -841,70 +842,8 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                     crate::verifier::McpDecompositionOutcome::Rejected(payload) => Ok(payload),
                 }
             }
-            "post_note" => {
-                let (task_id, node_id, content) = bounds::post_note_fields(args)?;
-                let kind = optional_str(args, "kind").unwrap_or("proof_idea");
-                if !NOTE_KINDS.contains(&kind) {
-                    return Err(DomainError::BadRequest("invalid note kind".into()).into());
-                }
-                if kind == "planner_broadcast" && !session.auth.planner() {
-                    return Err(NativeToolError::Rpc(
-                        -32003,
-                        "planner role required for planner_broadcast".into(),
-                    ));
-                }
-                let author_member = session
-                    .auth
-                    .member_id
-                    .clone()
-                    .unwrap_or_else(|| "host".into());
-                let author_role = session
-                    .auth
-                    .primary_role
-                    .clone()
-                    .unwrap_or_else(|| "prover".into());
-                let authority = if session.auth.planner() {
-                    "planner"
-                } else {
-                    "member"
-                };
-                let note = self
-                    .repo
-                    .post_note(&PostNoteRequest {
-                        task_id,
-                        node_id,
-                        author_member,
-                        author_role,
-                        kind: kind.to_string(),
-                        authority: authority.to_string(),
-                        content,
-                        now,
-                    })
-                    .await
-                    .map_err(DataError::into_domain)?;
-                Ok(json!(note))
-            }
-            "list_notes" => {
-                let task_id = required_str(args, "task_id")?;
-                let after_note_id = optional_i64(args, "after_note_id")?.unwrap_or(0).max(0);
-                let limit = optional_i64(args, "limit")?.unwrap_or(50).clamp(1, 200);
-                let kind = optional_str(args, "kind");
-                if kind.is_some_and(|k| !NOTE_KINDS.contains(&k)) {
-                    return Err(DomainError::BadRequest("invalid note kind".into()).into());
-                }
-                let notes = self
-                    .repo
-                    .list_notes(&ListNotesQuery {
-                        task_id: task_id.to_string(),
-                        node_id: optional_str(args, "node_id").map(str::to_string),
-                        kind: kind.map(str::to_string),
-                        after_note_id,
-                        limit,
-                    })
-                    .await
-                    .map_err(DataError::into_domain)?;
-                Ok(json!({"task_id": task_id, "notes": notes}))
-            }
+            "post_note" => self.post_note_tool(session, args, now).await,
+            "list_notes" => self.list_notes_tool(args).await,
             "report_presence" => {
                 let member_key = session.auth.member_id.clone().ok_or_else(|| {
                     DomainError::BadRequest("authenticated member required for presence".into())

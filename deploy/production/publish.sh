@@ -38,7 +38,11 @@ bash scripts/check_verifier_lanes.sh "$expected_lanes" "$live" --validate-only
 tar -xOf "$kit" ./bundle.json | jq -e --arg engine "$GITHUB_SHA" \
   --arg verifier "$(jq -er .verifier.commit tests/cross_repo/workbenches-v1.json)" \
   '.engine == $engine and .verifier == $verifier'
-tar -xzf "$archive" -C "$stage" ./bin ./worker
+tar -xzf "$archive" -C "$stage" --no-same-owner --no-same-permissions ./bin ./worker
+if find "$stage" -type l | grep -q .; then
+  echo "Rejected archive: symbolic links are not allowed" >&2
+  exit 1
+fi
 tar -xOf "$kit" ./bin/pm-worker | cmp - "$stage/worker/pm-worker"
 cp proofmesh/schema/sql/manifest.json "$stage/"
 cp -R candidate/production-web "$stage/web"

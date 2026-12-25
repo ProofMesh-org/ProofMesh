@@ -305,8 +305,37 @@ pub(crate) fn parse_verifier_quarantine_token(
     lookup: &impl Fn(&str) -> Option<String>,
     primary: Option<&ExternalVerifierConfig>,
 ) -> Result<Option<String>, String> {
-    let Some(token) = nonempty(lookup, "PM_VERIFY_QUARANTINE_TOKEN") else {
-        return Ok(None);
+    let canonical = nonempty(lookup, "PM_VERIFY_QUARANTINE_TOKEN");
+    let alias = nonempty(lookup, "PM_VERIFY_HOST_CALLBACK_TOKEN");
+    let token = match (canonical, alias) {
+        (Some(c), Some(a)) => {
+            if c != a {
+                return Err(
+                    "PM_VERIFY_QUARANTINE_TOKEN and deprecated alias PM_VERIFY_HOST_CALLBACK_TOKEN are both set with different values"
+                        .into(),
+                );
+            }
+            c
+        }
+        (Some(c), None) => c,
+        (None, Some(a)) => {
+            tracing::warn!(
+                "PM_VERIFY_HOST_CALLBACK_TOKEN is deprecated on pm-host; set PM_VERIFY_QUARANTINE_TOKEN instead"
+            );
+            a
+        }
+        (None, None) => {
+            if primary
+                .and_then(|cfg| cfg.trusted.as_ref())
+                .is_some_and(|t| t.worker_id == "*")
+            {
+                return Err(
+                    "PM_VERIFY_QUARANTINE_TOKEN is required when PM_VERIFY_WORKER_ID=* is configured"
+                        .into(),
+                );
+            }
+            return Ok(None);
+        }
     };
     if !is_valid_verifier_secret(&token) || token.starts_with("pmt_") {
         return Err(

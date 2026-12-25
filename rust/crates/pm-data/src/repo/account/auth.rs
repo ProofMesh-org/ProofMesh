@@ -66,12 +66,17 @@ pub(super) async fn manage_github(
         GitHubManagement::List => {}
         GitHubManagement::Membership { uid, roles } => {
             let removed = roles.as_deref().is_none_or(<[_]>::is_empty);
-            if removed {
-                sqlx::query("DELETE FROM github_sessions WHERE github_id=$1")
-                    .bind(uid)
-                    .execute(&mut *tx)
-                    .await?;
-            }
+            // Canonical lock order (`SEAM-02`, `BLIND-J5-07`):
+            // pm_github_members_admin -> github_members -> pm_member_pat ->
+            // member_tokens (ORDER BY token_id ASC) -> prover_instances -> nodes -> contribution_sessions.
+            sqlx::query(
+                "SELECT pg_advisory_xact_lock(
+                     hashtext('pm_github_members_admin'),
+                     hashtext(current_schema())
+                 )",
+            )
+            .execute(&mut *tx)
+            .await?;
             let member: String = sqlx::query_scalar(
                 "UPDATE github_members
                  SET roles=$1
@@ -83,16 +88,22 @@ pub(super) async fn manage_github(
             .fetch_optional(&mut *tx)
             .await?
             .ok_or_else(|| DataError::NotFound("not found".into()))?;
-            sqlx::query(
-                "SELECT pg_advisory_xact_lock(hashtext('pm_member_pat'), hashtext(lower($1)))",
-            )
-            .bind(&member)
-            .execute(&mut *tx)
-            .await?;
+            if removed {
+                sqlx::query("DELETE FROM github_sessions WHERE github_id=$1")
+                    .bind(uid)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            lock_member_pat(&mut tx, &member).await?;
             if removed {
                 sqlx::query(
-                    "UPDATE member_tokens SET revoked_at = COALESCE(revoked_at, $1)
-                     WHERE LOWER(member_id) = LOWER($2) AND revoked_at IS NULL",
+                    "WITH locked AS MATERIALIZED (
+                         SELECT token_id FROM member_tokens
+                         WHERE LOWER(member_id) = LOWER($2) AND revoked_at IS NULL
+                         ORDER BY token_id ASC FOR UPDATE
+                     )
+                     UPDATE member_tokens SET revoked_at = COALESCE(revoked_at, $1)
+                     WHERE token_id IN (SELECT token_id FROM locked)",
                 )
                 .bind(now)
                 .bind(&member)

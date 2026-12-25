@@ -138,13 +138,22 @@ pub trait AccountAdminRepository: Send + Sync {
         trusted: bool,
         now: f64,
     ) -> Result<AdminMemberTokenRecord, DataError>;
+    async fn demote_tokens_for_quarantined_worker(
+        &self,
+        worker_id: &str,
+        member_id_hint: Option<&str>,
+        now: f64,
+    ) -> Result<usize, DataError> {
+        let _ = (worker_id, member_id_hint, now);
+        Ok(0)
+    }
     async fn demote_tokens_by_participant_worker_id(
         &self,
         worker_id: &str,
         now: f64,
     ) -> Result<usize, DataError> {
-        let _ = (worker_id, now);
-        Ok(0)
+        self.demote_tokens_for_quarantined_worker(worker_id, None, now)
+            .await
     }
 
     // GitHub Web OAuth flows, sessions & membership (/auth/github/*, /api/admin/github)
@@ -200,10 +209,27 @@ pub trait AccountAdminRepository: Send + Sync {
 // SchemaMigrationRepository for PgRepositories
 // ---------------------------------------------------------------------------
 
+async fn isolate_tx_search_path(tx: &mut PgConnection) -> Result<(), DataError> {
+    let active_schema: Option<String> = sqlx::query_scalar("SELECT current_schema()::text")
+        .fetch_one(&mut *tx)
+        .await?;
+    let Some(active_schema) = active_schema else {
+        return Err(DataError::Query(
+            "PostgreSQL session has no active current_schema()".into(),
+        ));
+    };
+    sqlx::query("SELECT pg_catalog.set_config('search_path', pg_catalog.quote_ident($1), true)")
+        .bind(&active_schema)
+        .execute(&mut *tx)
+        .await?;
+    Ok(())
+}
+
 #[async_trait]
 impl SchemaMigrationRepository for PgRepositories {
     async fn list_recorded_migrations(&self) -> Result<Vec<RecordedMigrationRecord>, DataError> {
         let mut tx = self.pool.begin_read_only().await?;
+        isolate_tx_search_path(&mut tx).await?;
         let rows = sqlx::query(
             "SELECT version, name, applied_at, COALESCE(checksum, '') AS checksum \
              FROM schema_migrations ORDER BY version",
@@ -229,6 +255,7 @@ impl SchemaMigrationRepository for PgRepositories {
         checksum: &str,
     ) -> Result<bool, DataError> {
         let mut tx = self.pool.begin_read_write().await?;
+        isolate_tx_search_path(&mut tx).await?;
         let res = sqlx::query(
             "UPDATE schema_migrations SET checksum = $1 WHERE version = $2 AND checksum = ''",
         )
@@ -245,6 +272,25 @@ impl SchemaMigrationRepository for PgRepositories {
 // Helpers for PG transactions
 // ---------------------------------------------------------------------------
 
+/// Canonical schema-scoped, case-insensitive advisory lock serializing all
+/// member PAT creations, revocations, trust updates, GitHub role changes, and
+/// quarantine demotions (`SEAM-02`, `C-046`, `BLIND-J1B-01`).
+pub(super) async fn lock_member_pat(
+    tx: &mut PgConnection,
+    member_id: &str,
+) -> Result<(), DataError> {
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(
+             hashtext('pm_member_pat'),
+             hashtext(current_schema() || ':' || lower($1))
+         )",
+    )
+    .bind(member_id)
+    .execute(tx)
+    .await?;
+    Ok(())
+}
+
 async fn ensure_prover_slots(
     tx: &mut PgConnection,
     member_id: &str,
@@ -253,7 +299,10 @@ async fn ensure_prover_slots(
 ) -> Result<Vec<ProverInstanceRow>, DataError> {
     if for_update {
         sqlx::query(
-            "SELECT pg_advisory_xact_lock(hashtext('pm_prover_slots'), hashtext(lower($1)))",
+            "SELECT pg_advisory_xact_lock(
+                 hashtext('pm_prover_slots'),
+                 hashtext(current_schema() || ':' || lower($1))
+             )",
         )
         .bind(member_id)
         .execute(&mut *tx)
@@ -382,10 +431,15 @@ async fn is_member_id_available(
     {
         return Ok(false);
     }
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('pm_member_id'), hashtext(lower($1)))")
-        .bind(member)
-        .execute(&mut *conn)
-        .await?;
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(
+             hashtext('pm_member_id'),
+             hashtext(current_schema() || ':' || lower($1))
+         )",
+    )
+    .bind(member)
+    .execute(&mut *conn)
+    .await?;
     let taken = sqlx::query(
         "SELECT 1 FROM member_tokens WHERE LOWER(member_id) = LOWER($1) \
          UNION ALL SELECT 1 FROM github_members WHERE LOWER(member_id) = LOWER($1) \
@@ -710,12 +764,21 @@ impl AccountAdminRepository for PgRepositories {
         members::set_member_token_trusted(self, token_id, trusted, now).await
     }
 
+    async fn demote_tokens_for_quarantined_worker(
+        &self,
+        worker_id: &str,
+        member_id_hint: Option<&str>,
+        now: f64,
+    ) -> Result<usize, DataError> {
+        members::demote_tokens_for_quarantined_worker(self, worker_id, member_id_hint, now).await
+    }
+
     async fn demote_tokens_by_participant_worker_id(
         &self,
         worker_id: &str,
         now: f64,
     ) -> Result<usize, DataError> {
-        members::demote_tokens_by_participant_worker_id(self, worker_id, now).await
+        members::demote_tokens_for_quarantined_worker(self, worker_id, None, now).await
     }
 
     async fn github_activity(

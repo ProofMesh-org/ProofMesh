@@ -2,7 +2,31 @@
 use super::PgRepositories;
 use crate::DataError;
 use serde::Deserialize;
-use sqlx::Row;
+use sqlx::{Connection, Row};
+
+/// Dedicated-connection RAII guard holding the 2-arg schema-scoped
+/// `pm_reconcile_merge` session advisory lock.
+///
+/// Using [`crate::PgPoolHandle::dedicated_connection`] guarantees both lock
+/// acquisition and unlock run on the exact same PostgreSQL session without
+/// occupying a pool slot; dropping the guard on task cancellation closes the
+/// dedicated backend so PostgreSQL releases the lock automatically.
+pub struct MergeLockGuard {
+    conn: Option<sqlx::PgConnection>,
+}
+
+impl MergeLockGuard {
+    pub async fn release(mut self) {
+        if let Some(mut conn) = self.conn.take() {
+            let _ = sqlx::query(
+                "SELECT pg_advisory_unlock(hashtext('pm_reconcile_merge'), hashtext(current_schema()))",
+            )
+            .execute(&mut conn)
+            .await;
+            let _ = conn.close().await;
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct MergeNode {
@@ -65,6 +89,24 @@ SELECT jsonb_build_object(
 "#;
 
 impl PgRepositories {
+    /// Acquire the 2-arg schema-scoped `pm_reconcile_merge` advisory lock on a
+    /// dedicated non-pooled PostgreSQL connection so only one replica runs
+    /// whole-task merge reconciliation at a time per schema.
+    pub async fn try_acquire_merge_lock(&self) -> Result<Option<MergeLockGuard>, DataError> {
+        let mut conn = self.pool.dedicated_connection().await?;
+        let acquired: bool = sqlx::query_scalar(
+            "SELECT pg_try_advisory_lock(hashtext('pm_reconcile_merge'), hashtext(current_schema()))",
+        )
+        .fetch_one(&mut conn)
+        .await?;
+        if acquired {
+            Ok(Some(MergeLockGuard { conn: Some(conn) }))
+        } else {
+            let _ = conn.close().await;
+            Ok(None)
+        }
+    }
+
     pub async fn next_merge_task(&self, after: &str) -> Result<Option<MergeTask>, DataError> {
         let mut tx = self.pool.begin_read_only().await?;
         let row = sqlx::query(NEXT)

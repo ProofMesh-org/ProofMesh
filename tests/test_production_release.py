@@ -102,9 +102,7 @@ def test_delivery_release_uses_a_separate_kit_and_explicit_smoke():
     package = next(s["run"] for s in build["steps"] if "verifier-lanes/package.sh" in s.get("run", ""))
     assert 'release-stage/worker/pm-worker' in package and 'independent-verifier/target/' in package
     assert "pm-verifier-server" in package
-    single = job("deploy-production-host", "deploy")
-    assert single["env"]["EXPECTED_VERIFY_LANES"] == "${{ vars.PRODUCTION_VERIFY_LANES }}"
-    assert "check_verifier_lanes.sh" in single["steps"][-1]["run"]
+    assert not (ROOT / ".github/workflows/deploy-production-host.yml").exists()
     publish = job("production", "publish")
     assert publish["steps"][-1]["env"]["EXPECTED_VERIFY_LANES"] == "${{ vars.PRODUCTION_VERIFY_LANES }}"
     commands = (ROOT / "deploy/production/publish.sh").read_text(encoding="utf-8")
@@ -605,7 +603,7 @@ def test_receive_writes_host_env_and_retention_protects_web_release(tmp_path, mo
     monkeypatch.setattr(receive, "check_smoke_identity", lambda: None)
     monkeypatch.setattr(receive, "preflight", lambda _stage: None)
     monkeypatch.setattr(receive, "require_space", lambda *_a: None)
-    monkeypatch.setattr(receive, "activate", lambda _comp, _target: None)
+    monkeypatch.setattr(receive, "activate", lambda _comp, _target, **_kw: None)
 
     receive.receive(f"host {old} {new}", io.BytesIO())
     host_env = releases / new / "host.env"
@@ -1433,3 +1431,171 @@ def test_receive_fetch_sends_gzip_and_decompresses_response():
         finally:
             server.shutdown()
             thread.join()
+
+
+@linux
+def test_staging_deploy_rejects_symlinks_hardlinks_traversal_and_unexpected_paths(tmp_path):
+    """BLIND-J5-05: staging receiver rejects symlink chmod escalation & unsafe tar entries."""
+    victim = tmp_path / "victim.txt"
+    victim.write_text("secret")
+    victim.chmod(0o600)
+
+    script_text = (ROOT / "deploy" / "proofmesh-host-deploy.sh").read_text(encoding="utf-8")
+    base_dir = tmp_path / "proofmesh"
+    server_env = tmp_path / "server.env"
+    host_env = tmp_path / "pm-host.env"
+    server_env.write_text("DATABASE_URL=unused\n")
+    host_env.write_text("")
+    for old, new in {
+        'BASE_DIR="/opt/proofmesh"': f'BASE_DIR={base_dir.as_posix()!r}',
+        'SERVER_ENV="/etc/proofmesh/server.env"': f'SERVER_ENV={server_env.as_posix()!r}',
+        'HOST_ENV="/etc/proofmesh/pm-host.env"': f'HOST_ENV={host_env.as_posix()!r}',
+    }.items():
+        script_text = script_text.replace(old, new)
+    deployed_script = tmp_path / "proofmesh-host-deploy.sh"
+    _write_deploy_stub(deployed_script, script_text)
+
+    def run_tar(build_fn):
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as ar:
+            build_fn(ar)
+        return subprocess.run(
+            [str(deployed_script), "abcdef123456"],
+            input=buf.getvalue(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env={**os.environ, "PM_DEPLOY_MIN_FREE_KB": "1"},
+            check=False,
+        )
+
+    # 1. Symlink inside worker/ attempting chmod escalation on external file.
+    def add_symlink(ar):
+        info = tarfile.TarInfo("worker/pwn")
+        info.type = tarfile.SYMTYPE
+        info.linkname = str(victim)
+        ar.addfile(info)
+
+    res = run_tar(add_symlink)
+    assert res.returncode != 0
+    assert b"non-regular entry" in res.stderr
+    assert victim.stat().st_mode & 0o777 == 0o600
+
+    # 2. Hardlink entry.
+    def add_hardlink(ar):
+        info = tarfile.TarInfo("worker/hl")
+        info.type = tarfile.LNKTYPE
+        info.linkname = "bin/pm-host"
+        ar.addfile(info)
+
+    res = run_tar(add_hardlink)
+    assert res.returncode != 0
+    assert b"non-regular entry" in res.stderr
+
+    # 3. Path traversal entry.
+    def add_traversal(ar):
+        data = b"oops"
+        info = tarfile.TarInfo("../escape")
+        info.size = len(data)
+        ar.addfile(info, io.BytesIO(data))
+
+    res = run_tar(add_traversal)
+    assert res.returncode != 0
+    assert b"unsafe path" in res.stderr
+
+    # 4. Unexpected top-level entry outside allowlist.
+    def add_unexpected(ar):
+        data = b"oops"
+        info = tarfile.TarInfo("etc/evil")
+        info.size = len(data)
+        ar.addfile(info, io.BytesIO(data))
+
+    res = run_tar(add_unexpected)
+    assert res.returncode != 0
+    assert b"unexpected entry" in res.stderr
+
+
+@linux
+def test_receive_concurrent_advance_same_sha_transition_and_legacy_retention(tmp_path, monkeypatch):
+    """C-049: activate refuses concurrent host advance, same-SHA host-releases transition runs preflight, retention reports host-releases."""
+    monkeypatch.setattr(receive, "BASE", tmp_path)
+    sha_a = "a" * 40
+    sha_b = "b" * 40
+    releases = tmp_path / "releases"
+    legacy_dir = tmp_path / "host-releases"
+    backups = tmp_path / "backups"
+    releases.mkdir()
+    legacy_dir.mkdir()
+    backups.mkdir()
+
+    # Legacy host-releases/<sha_a>-ts currently backing `host` symlink.
+    legacy_active = legacy_dir / f"{sha_a[:12]}-20261220T000000Z"
+    legacy_stale = legacy_dir / f"{sha_b[:12]}-20261219T000000Z"
+    legacy_active.mkdir()
+    legacy_stale.mkdir()
+    (legacy_active / "release.json").write_text(json.dumps({"engine": sha_a}))
+    (legacy_stale / "release.json").write_text(json.dumps({"engine": sha_b}))
+    (tmp_path / "host").symlink_to(legacy_active)
+    (tmp_path / "assets").symlink_to(legacy_active)
+
+    # Retention report surfaces unprotected legacy host-releases only.
+    report = receive.retention_report()
+    assert report["review_legacy_host_releases"] == [legacy_stale.name]
+
+    # activate() refuses if live host advanced concurrently past expected_current.
+    target_b = releases / sha_b
+    target_b.mkdir()
+    (target_b / "release.json").write_text(json.dumps({"engine": sha_b}))
+    with pytest.raises(RuntimeError, match="advanced concurrently"):
+        receive.activate("host", target_b, expected_current="c" * 40)
+
+    # Same-SHA transition from host-releases/ -> releases/<sha_a> still runs preflight & activates.
+    preflight_calls = []
+    activated = []
+    monkeypatch.setattr(receive, "unpack", lambda _s, _stage: None)
+    monkeypatch.setattr(receive, "check_release", lambda _stage, _sha: None)
+    monkeypatch.setattr(receive, "check_smoke_identity", lambda: None)
+    monkeypatch.setattr(receive, "preflight", lambda stage: preflight_calls.append(stage.name))
+    monkeypatch.setattr(receive, "require_space", lambda *_a: None)
+    monkeypatch.setattr(
+        receive,
+        "activate",
+        lambda comp, target, expected_current=None: activated.append((comp, target, expected_current)),
+    )
+    receive.receive(f"host {sha_a} {sha_a}", io.BytesIO())
+    assert preflight_calls == [sha_a]
+    assert activated == [("host", releases / sha_a, sha_a)]
+
+
+@linux
+def test_retired_prod_host_deploy_stub_fails_closed_and_forwards_receive_commands(tmp_path):
+    """DEC-14 Option A: legacy bare-SHA fails closed (exit 2); valid receive.py commands forward cleanly."""
+    script = ROOT / "deploy" / "proofmesh-prod-host-deploy.sh"
+    fake_receive = tmp_path / "fake-receive"
+    _write_deploy_stub(fake_receive, '#!/bin/sh\nprintf "FORWARDED:%s\\n" "$SSH_ORIGINAL_COMMAND"\n')
+
+    # Legacy bare-SHA fails closed with exit 2.
+    legacy = subprocess.run(
+        ["bash", str(script), "a" * 40],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env={**os.environ, "PM_PRODUCTION_RECEIVE_BIN": str(fake_receive)},
+        check=False,
+    )
+    assert legacy.returncode == 2
+    assert b"Retired deploy receiver" in legacy.stderr
+
+    # Valid receive.py protocol commands forward cleanly to canonical receiver.
+    for cmd in ("status", f"host {'a' * 40} {'b' * 40}", f"assets {'b' * 40} {'b' * 40}"):
+        ok = subprocess.run(
+            ["bash", str(script)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env={
+                **os.environ,
+                "SSH_ORIGINAL_COMMAND": cmd,
+                "PM_PRODUCTION_RECEIVE_BIN": str(fake_receive),
+            },
+            check=False,
+        )
+        assert ok.returncode == 0, ok.stderr.decode()
+        assert ok.stdout.decode().strip() == f"FORWARDED:{cmd}"

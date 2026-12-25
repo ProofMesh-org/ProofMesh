@@ -626,11 +626,12 @@ pub(super) fn build_task_overview_payload(
         .recent_notes
         .iter()
         .map(|note| {
-            let content = if note.authority == "authoritative" {
-                note.content.clone()
-            } else {
-                spotlight_untrusted(&note.content, &nonce)
-            };
+            let content = crate::workbench::spotlight_note_content(
+                &note.content,
+                &note.authority,
+                &note.kind,
+                &delimiter,
+            );
             json!({
                 "note_id": note.note_id,
                 "task_id": note.task_id,

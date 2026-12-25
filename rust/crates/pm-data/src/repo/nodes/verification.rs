@@ -204,8 +204,9 @@ pub(super) async fn commit_in_transaction(
 
 /// Executes the leaf-proof commit inside the caller's open PostgreSQL
 /// transaction (or savepoint) without committing the outer transaction.
-/// Global lock order: callers locking `external_verification_jobs` must do so
-/// before acquiring `nodes` -> `tasks` here.
+/// Global lock order: `github_members -> member_quota -> nodes (asc) -> tasks -> external_verification_jobs`.
+/// Callers settling `external_verification_jobs` must update it AFTER acquiring
+/// `nodes` -> `tasks` here (via savepoint-fenced settlement).
 pub(crate) async fn execute_commit_verified_proof_in_tx(
     repo: &PgRepositories,
     req: &CommitVerifiedProofRequest,

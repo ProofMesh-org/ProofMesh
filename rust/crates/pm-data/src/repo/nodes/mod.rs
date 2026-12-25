@@ -331,7 +331,7 @@ impl McpProverRepository for PgRepositories {
                     .and_then(|v| v.as_str())
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .ok_or_else(|| DataError::Query("task_id is required".into()))?;
+                    .ok_or_else(|| DataError::InvalidInput("task_id is required".into()))?;
                 let status = match args.get("status") {
                     None | Some(serde_json::Value::Null) => None,
                     Some(serde_json::Value::String(s))
@@ -343,7 +343,7 @@ impl McpProverRepository for PgRepositories {
                         Some(s.as_str())
                     }
                     Some(_) => {
-                        return Err(DataError::Query(
+                        return Err(DataError::InvalidInput(
                             "status must be PENDING, APPROVED, REJECTED, or SUPERSEDED".into(),
                         ));
                     }
@@ -354,6 +354,8 @@ impl McpProverRepository for PgRepositories {
                     )
                     .await
                     .map_err(|e| match e {
+                        DomainError::BadRequest(m) => DataError::InvalidInput(m),
+                        DomainError::Forbidden(m) => DataError::Forbidden(m),
                         DomainError::NotFound(m) => DataError::NotFound(m),
                         DomainError::Conflict(m) => DataError::Conflict(m),
                         DomainError::ServiceUnavailable(m) => DataError::Unavailable(m),

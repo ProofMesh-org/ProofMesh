@@ -191,7 +191,11 @@ async fn read_buffered_object(request: Request) -> Result<Map<String, Value>, Ap
     Ok(map)
 }
 
-async fn handle_create_task_inner(state: AppState, request: Request) -> Response {
+async fn handle_create_task_inner(
+    state: AppState,
+    request: Request,
+    admin_only: bool,
+) -> Response {
     if let Err(err) = super::github::same_origin(&state, &request) {
         return err.into_response();
     }
@@ -207,6 +211,9 @@ async fn handle_create_task_inner(state: AppState, request: Request) -> Response
         Ok(auth) => auth,
         Err(err) => return ApiError::from(err).into_response(),
     };
+    if admin_only && (auth.instance_enabled.is_some() || !auth.is_host_admin()) {
+        return ApiError::forbidden("admin role required").into_response();
+    }
     let actor = match auth.to_planner_actor() {
         Ok(actor) => actor,
         Err(err) => return ApiError::from(err).into_response(),
@@ -332,10 +339,10 @@ fn parse_create_task_input(
 
 /// `POST /api/tasks` -> `201 Created`.
 pub async fn create_task(State(state): State<AppState>, request: Request) -> Response {
-    handle_create_task_inner(state, request).await
+    handle_create_task_inner(state, request, false).await
 }
 
-/// `GET /api/admin/goldbach/catalogue` -> `200 OK` (planner, admin, or Host token).
+/// `GET /api/admin/goldbach/catalogue` -> `200 OK` (admin or Host token).
 pub async fn catalogue_get(State(state): State<AppState>, request: Request) -> Response {
     let planner = match require_planner_service(&state) {
         Ok(svc) => svc,
@@ -348,8 +355,8 @@ pub async fn catalogue_get(State(state): State<AppState>, request: Request) -> R
         Ok(auth) => auth,
         Err(err) => return ApiError::from(err).into_response(),
     };
-    if auth.instance_enabled.is_some() || !auth.planner() {
-        return ApiError::forbidden("planner role required").into_response();
+    if auth.instance_enabled.is_some() || !auth.is_host_admin() {
+        return ApiError::forbidden("admin role required").into_response();
     }
     match planner.goldbach_catalogue().await {
         Ok(catalogue) => json_response(&json!(catalogue)),
@@ -357,9 +364,9 @@ pub async fn catalogue_get(State(state): State<AppState>, request: Request) -> R
     }
 }
 
-/// `POST /api/admin/goldbach/catalogue` -> `201 Created` (planner, admin, or Host token).
+/// `POST /api/admin/goldbach/catalogue` -> `201 Created` (admin or Host token).
 pub async fn catalogue_create(State(state): State<AppState>, request: Request) -> Response {
-    handle_create_task_inner(state, request).await
+    handle_create_task_inner(state, request, true).await
 }
 
 /// `POST /api/tasks/{task_id}/policy` -> `200 OK`.
@@ -478,7 +485,7 @@ pub async fn update_task_policy(
     }
 }
 
-/// `POST /api/admin/goldbach/catalogue/{task_id}` -> `200 OK` (planner, admin, or Host token).
+/// `POST /api/admin/goldbach/catalogue/{task_id}` -> `200 OK` (admin or Host token).
 pub async fn catalogue_policy(
     State(state): State<AppState>,
     Path(task_id): Path<String>,
@@ -500,6 +507,9 @@ pub async fn catalogue_policy(
         Ok(auth) => auth,
         Err(err) => return ApiError::from(err).into_response(),
     };
+    if auth.instance_enabled.is_some() || !auth.is_host_admin() {
+        return ApiError::forbidden("admin role required").into_response();
+    }
     let actor = match auth.to_planner_actor() {
         Ok(actor) => actor,
         Err(err) => return ApiError::from(err).into_response(),
@@ -772,8 +782,8 @@ pub async fn gateway_plan(State(state): State<AppState>, request: Request) -> Re
         Ok(auth) => auth,
         Err(err) => return ApiError::from(err).into_response(),
     };
-    if auth.instance_enabled.is_some() || !auth.planner() {
-        return ApiError::forbidden("planner role required").into_response();
+    if auth.instance_enabled.is_some() || !auth.is_host_admin() {
+        return ApiError::forbidden("admin role required").into_response();
     }
     match planner.goldbach_plan().await {
         Ok(payload) => json_response(&payload),
@@ -783,14 +793,27 @@ pub async fn gateway_plan(State(state): State<AppState>, request: Request) -> Re
 
 /// `GET /api/admin/goldbach/{gap}` -> `200 OK` (admin or Host token; #416 A).
 ///
-/// Submission-gateway detail view. Query validation mirrors the retired
-/// `server.py` route: no query is fine, anything else must be exactly one
-/// `submit_format` in the known set, otherwise 400.
+/// Submission-gateway detail view. Authentication and admin RBAC run before
+/// gap/query parsing so unauthenticated callers never observe a 400 oracle.
 pub async fn gateway_gap(
     State(state): State<AppState>,
     Path(gap): Path<String>,
     request: Request,
 ) -> Response {
+    let planner = match require_planner_service(&state) {
+        Ok(svc) => svc,
+        Err(err) => return err.into_response(),
+    };
+    let auth = match planner
+        .authenticate(credentials(request.headers()), now_seconds())
+        .await
+    {
+        Ok(auth) => auth,
+        Err(err) => return ApiError::from(err).into_response(),
+    };
+    if auth.instance_enabled.is_some() || !auth.is_host_admin() {
+        return ApiError::forbidden("admin role required").into_response();
+    }
     if !pm_domain::is_goldbach_gap_id(&gap) {
         return ApiError::bad_request("invalid gap id").into_response();
     }
@@ -815,20 +838,6 @@ pub async fn gateway_gap(
         }
         Err(err) => return err.into_response(),
     };
-    let planner = match require_planner_service(&state) {
-        Ok(svc) => svc,
-        Err(err) => return err.into_response(),
-    };
-    let auth = match planner
-        .authenticate(credentials(request.headers()), now_seconds())
-        .await
-    {
-        Ok(auth) => auth,
-        Err(err) => return ApiError::from(err).into_response(),
-    };
-    if auth.instance_enabled.is_some() || !auth.planner() {
-        return ApiError::forbidden("planner role required").into_response();
-    }
     match planner.goldbach_gap(&gap, submit_format.as_deref()).await {
         Ok(payload) => json_response(&payload),
         Err(err) => ApiError::from(err).into_response(),
@@ -841,6 +850,9 @@ pub async fn gateway_gap(
 /// `goldbach_host.gateway_report` contract and keeps the normalized report,
 /// mirroring the retired Host's `admin_settings.gateway_report` slot.
 pub async fn gateway_report(State(state): State<AppState>, request: Request) -> Response {
+    if let Err(err) = super::github::same_origin(&state, &request) {
+        return err.into_response();
+    }
     let planner = match require_planner_service(&state) {
         Ok(svc) => svc,
         Err(err) => return err.into_response(),
@@ -852,8 +864,8 @@ pub async fn gateway_report(State(state): State<AppState>, request: Request) -> 
         Ok(auth) => auth,
         Err(err) => return ApiError::from(err).into_response(),
     };
-    if auth.instance_enabled.is_some() || !auth.planner() {
-        return ApiError::forbidden("planner role required").into_response();
+    if auth.instance_enabled.is_some() || !auth.is_host_admin() {
+        return ApiError::forbidden("admin role required").into_response();
     }
     let map = match read_buffered_object(request).await {
         Ok(map) => map,

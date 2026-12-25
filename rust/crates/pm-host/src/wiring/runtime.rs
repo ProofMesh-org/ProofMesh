@@ -29,9 +29,13 @@ async fn build_with_github(
     let wired = match &config.database_url {
         Some(dsn) => {
             let mcp_config = load_mcp_config(config)?;
-            let pool = PgPoolHandle::connect(&pool_config(config, dsn))
-                .await
-                .map_err(|error| format!("failed to connect to PostgreSQL: {error}"))?;
+            let pool_cfg = pool_config(config, dsn);
+            let pool = if config.pg_schema.is_some() {
+                PgPoolHandle::connect_isolated(&pool_cfg).await
+            } else {
+                PgPoolHandle::connect(&pool_cfg).await
+            }
+            .map_err(|error| format!("failed to connect to PostgreSQL: {error}"))?;
             let channel = queue_channel_for_schema(config.pg_schema.as_deref());
             let repositories = PgRepositories::new(pool.clone()).with_notify_channel(channel);
             verify_startup_schema_migrations(repositories.clone()).await?;
@@ -83,15 +87,24 @@ async fn build_with_github(
                 }
             }
             let registry = Arc::new(registry);
-            let read = Arc::new(RegistryService::new(
-                registry.clone(),
-                config.public_live_cache,
-                HealthExtras {
-                    l1_sandbox: config.l1_sandbox.clone(),
-                    unsafe_host_l1: config.unsafe_host_l1,
-                    metacognition: config.metacognition,
-                },
+            let operator_settings = Arc::new(AdminSettingsService::new(
+                repositories.clone(),
+                config.planner_can_create_tasks,
             ));
+            let host_settings: Arc<dyn SettingsControlService> =
+                Arc::new(HostSettingsService::new(operator_settings.clone()));
+            let read = Arc::new(
+                RegistryService::new(
+                    registry.clone(),
+                    config.public_live_cache,
+                    HealthExtras {
+                        l1_sandbox: config.l1_sandbox.clone(),
+                        unsafe_host_l1: config.unsafe_host_l1,
+                        metacognition: config.metacognition,
+                    },
+                )
+                .with_settings(host_settings.clone()),
+            );
 
             let verifier_bridge = match config.external_verifier.clone() {
                 Some(ext_cfg) => {
@@ -217,13 +230,14 @@ async fn build_with_github(
             let metrics: Arc<dyn MetricsService> =
                 Arc::new(HostMetricsService::new(metrics_svc, host_telemetry));
 
-            let operator_settings = Arc::new(AdminSettingsService::new(
-                repositories.clone(),
-                config.planner_can_create_tasks,
-            ));
             let mut planner_tools =
                 RepositoryPlannerTools::new(repositories.clone(), &config.backend)
                     .with_workbench(registry.workbench.clone())
+                    .with_leaderboard_context(
+                        registry
+                            .live
+                            .leaderboard_context(pm_router::DEFAULT_ONLINE_WINDOW_SECONDS),
+                    )
                     .with_verifier_pool(registry.live.verifier_pool_client());
             if let Some((ref bridge, _, _)) = verifier_bridge {
                 planner_tools = planner_tools.with_external_verifier(bridge.clone());
@@ -308,8 +322,6 @@ async fn build_with_github(
                 }));
             }
             let projects = Arc::new(projects_svc);
-            let host_settings: Arc<dyn SettingsControlService> =
-                Arc::new(HostSettingsService::new(operator_settings));
             let planner_svc = Arc::new(
                 PlannerWriteService::new(repositories)
                     .with_planner_can_create_tasks(config.planner_can_create_tasks)

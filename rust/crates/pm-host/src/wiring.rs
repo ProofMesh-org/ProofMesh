@@ -59,6 +59,7 @@ pub struct RegistryService<R, S> {
     /// serves the same snapshot for `public_live_cache_seconds`.
     public_live_cache: Arc<[SnapshotCache; 5]>,
     health_extras: HealthExtras,
+    settings: Option<Arc<dyn SettingsControlService>>,
 }
 
 /// One anonymous public view. Concurrent readers share a single in-progress load.
@@ -130,7 +131,13 @@ impl<R, S> RegistryService<R, S> {
                 SnapshotCache::new(public_live_cache_ttl)
             })),
             health_extras,
+            settings: None,
         }
+    }
+
+    pub fn with_settings(mut self, settings: Arc<dyn SettingsControlService>) -> Self {
+        self.settings = Some(settings);
+        self
     }
 
     /// #726 sync-health slice; fail-closed when the host did not wire a
@@ -587,10 +594,13 @@ where
     async fn quarantine_verifier_worker(
         &self,
         worker_id: &str,
+        member_id: Option<&str>,
         _reason: &str,
         now: f64,
     ) -> Result<usize, DomainError> {
-        self.pats.demote_quarantined_worker(worker_id, now).await
+        self.pats
+            .demote_quarantined_worker(worker_id, member_id, now)
+            .await
     }
 
     async fn publish_notice(

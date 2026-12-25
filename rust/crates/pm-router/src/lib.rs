@@ -96,7 +96,7 @@ pub enum RouteGroup {
     Tasks,
     /// Opt-in account route: `/api/me/agents` and `/api/me/tokens`.
     ProverAgents,
-    /// Opt-in admin control plane: `/api/admin/{tokens,github,notices,maintenance,settings,overview}`.
+    /// Opt-in admin control plane: `/api/admin/{tokens,github,notices,maintenance,settings,overview,goldbach*}`.
     AdminControl,
     /// Goldbach sync-health slice (#726): `GET /api/goldbach/sync-health`,
     /// the read-only discovery snapshot written by the background loop.

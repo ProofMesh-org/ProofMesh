@@ -156,12 +156,19 @@ impl MigrationFailure {
 }
 
 async fn connect_migration_pool(config: &PgPoolConfig) -> Result<PgPoolHandle, MigrationFailure> {
-    match PgPoolHandle::connect(config).await {
+    let connect = if config.schema.is_some() {
+        PgPoolHandle::connect_isolated(config).await
+    } else {
+        PgPoolHandle::connect(config).await
+    };
+    match connect {
         Ok(pool) => Ok(pool),
-        Err(pm_data::DataError::Query(message)) => Err(MigrationFailure::new(
-            1,
-            format!("migration configuration error: {message}"),
-        )),
+        Err(pm_data::DataError::Query(message) | pm_data::DataError::InvalidInput(message)) => {
+            Err(MigrationFailure::new(
+                1,
+                format!("migration configuration error: {message}"),
+            ))
+        }
         Err(error) => Err(MigrationFailure::new(
             3,
             format!("database connection failed: {error}"),
