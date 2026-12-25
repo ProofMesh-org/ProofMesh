@@ -7,6 +7,15 @@ pub(crate) mod validation;
 
 use super::*;
 
+fn ensure_task_not_archived(status: &str) -> Result<(), DomainError> {
+    if status == "ARCHIVED" {
+        return Err(DomainError::Conflict(
+            "cannot replan an archived task".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub(super) async fn replan_node(
     repo: &PgRepositories,
     actor: &PlannerActor,
@@ -79,7 +88,7 @@ pub(super) async fn replan_node(
         .collect();
 
     let task_row = sqlx::query(
-        "SELECT owner_planner, co_planners FROM tasks WHERE task_id = $1 FOR NO KEY UPDATE",
+        "SELECT status, owner_planner, co_planners FROM tasks WHERE task_id = $1 FOR NO KEY UPDATE",
     )
     .bind(&task_id)
     .fetch_optional(&mut *tx)
@@ -89,6 +98,7 @@ pub(super) async fn replan_node(
     let owner: Option<String> = task_row.try_get("owner_planner").map_err(map_sqlx)?;
     let co_raw: String = task_row.try_get("co_planners").map_err(map_sqlx)?;
     check_can_manage_task(actor, owner.as_deref(), &decode_str_list(&co_raw)?, false)?;
+    ensure_task_not_archived(task_row.try_get("status").map_err(map_sqlx)?)?;
     if status == "PRUNED" {
         return Err(DomainError::Conflict("cannot replan a pruned node".into()));
     }
@@ -176,11 +186,8 @@ pub(super) async fn replan_node(
     .execute(&mut *tx)
     .await
     .map_err(map_sqlx)?;
-    sqlx::query("UPDATE tasks SET merged_source=NULL,merge_error=NULL WHERE task_id=$1")
-        .bind(&task_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx)?;
+    // The reset target is OPEN, so the last leaf completion will advance the generation.
+    apply::reopen_task(&mut tx, &task_id, false).await?;
     let new_version: i32 = updated.try_get("version").map_err(map_sqlx)?;
     tx.commit().await.map_err(map_sqlx)?;
     Ok(ResetNodeReplanResult {
