@@ -406,11 +406,12 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
             child["properties"]["hypothesis_changes"] = strings();
             child["properties"]["planner_guidance"] = json!({"type":"string","maxLength":4096});
             (
-                "Replan workflow: propose replacement glue and rationale (action='propose'), list a task's replan proposals (action='list'), or execute a planner replan to reopen a node and prune descendants (action='execute', default when action is omitted; requires node_id). Before execution, apply the Reflector self-check and identify the new mathematical step. Do not prune to bypass a rejection.",
+                "Replan workflow: propose replacement glue and rationale (action='propose'), list a task's replan proposals (action='list'), or execute a planner replan to reopen a node and prune descendants (action='execute', default when action is omitted; requires node_id). For a bare reset only, supply operation_id and expected_version. Reuse the same ID and arguments on retry. Before execution, apply the Reflector self-check and identify the new mathematical step. Do not prune to bypass a rejection.",
                 &[],
                 json!({
                     "action":{"type":"string","enum":["propose","list","execute"],"default":"execute"},
                     "node_id":nonempty(), "target_node_id":nonempty(),
+                    "operation_id":entity_id(), "expected_version":epoch(),
                     "task_id":nonempty(),
                     "status":{"type":"string","enum":["PENDING","APPROVED","REJECTED","SUPERSEDED"]},
                     "child_specs":{"type":"array","maxItems":8,"items":child},
@@ -604,6 +605,9 @@ mod tests {
             assert!(props.get("child_specs").is_some());
             assert!(props.get("glue_proof").is_some());
             assert!(props.get("glue_helpers").is_some());
+            for key in ["operation_id", "expected_version"] {
+                assert_eq!(props.get(key).is_some(), role != "prover", "{role}/{key}");
+            }
         }
     }
 

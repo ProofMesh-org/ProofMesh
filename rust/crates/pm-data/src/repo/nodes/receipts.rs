@@ -94,7 +94,7 @@ pub(crate) struct ReceiptKey<'a> {
     pub submission_id: &'a str,
 }
 
-pub(super) async fn check_receipt_replay(
+pub(crate) async fn check_receipt_replay(
     db: &mut PgConnection,
     key: &ReceiptKey<'_>,
     request_digest: &str,

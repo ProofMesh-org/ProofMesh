@@ -35,6 +35,24 @@ pub trait PlannerWriteRepository: Send + Sync {
         req: &ResetNodeReplanRequest,
     ) -> Result<ResetNodeReplanResult, DomainError>;
 
+    /// Replay a bare reset by planner, node and operation ID. Check the
+    /// expected version only for a new operation. Older backends must never
+    /// silently discard either guard.
+    async fn replan_node_with_options(
+        &self,
+        actor: &PlannerActor,
+        req: &ResetNodeReplanRequest,
+        operation_id: Option<&str>,
+        expected_version: Option<i32>,
+    ) -> Result<ResetNodeReplanResult, DomainError> {
+        if operation_id.is_some() || expected_version.is_some() {
+            return Err(DomainError::ServiceUnavailable(
+                "guarded replan is not supported by this repository".into(),
+            ));
+        }
+        self.replan_node(actor, req).await
+    }
+
     /// Review a count counterexample attached to the current node version (`C-064`).
     async fn review_count_counterexample(
         &self,
@@ -143,7 +161,17 @@ impl PlannerWriteRepository for PgRepositories {
         actor: &PlannerActor,
         req: &ResetNodeReplanRequest,
     ) -> Result<ResetNodeReplanResult, DomainError> {
-        replanning::replan_node(self, actor, req).await
+        replanning::replan_node(self, actor, req, None, None).await
+    }
+
+    async fn replan_node_with_options(
+        &self,
+        actor: &PlannerActor,
+        req: &ResetNodeReplanRequest,
+        operation_id: Option<&str>,
+        expected_version: Option<i32>,
+    ) -> Result<ResetNodeReplanResult, DomainError> {
+        replanning::replan_node(self, actor, req, operation_id, expected_version).await
     }
 
     async fn review_count_counterexample(
