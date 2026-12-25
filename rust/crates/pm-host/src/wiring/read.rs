@@ -84,43 +84,91 @@ where
         online_window_seconds: f64,
         sections: pm_service::live::LiveSections,
     ) -> Result<LiveResponse, DomainError> {
+        // Authorization MUST run before any cache or singleflight lookup so
+        // unauthenticated, forbidden, or instance-scoped credentials fail
+        // immediately without waiting on or reading another caller's flight.
+        let route = if public {
+            ReadRoute::PublicLive
+        } else {
+            ReadRoute::PrivateLive
+        };
+        if !auth.authenticated() && !self.registry.live.runtime()?.public_dashboard {
+            return Err(DomainError::Unauthorized("bearer token required".into()));
+        }
+        auth.authorize(route)?;
+
+        // Anonymous variants must never share a validator or a cached body.
+        let index = live_sections_index(sections);
+        let started = std::time::Instant::now();
+        if !auth.authenticated() {
+            let load = self.registry.live.cluster_live_sections(
+                auth,
+                now,
+                public,
+                host_started_at,
+                online_window_seconds,
+                sections,
+            );
+            let cache = &self.public_live_cache[index];
+            let (snapshot, hit) = cache.get_or_load(load).await?;
+            emit_live_cache_checkpoint(started, hit, cache.ttl.as_secs_f64(), "public_cache");
+            return Ok(snapshot);
+        }
+
+        // Authenticated requests use zero-TTL in-flight singleflight coalescing
+        // partitioned by sections, active tier digest, and privacy scope (#890).
+        let public_effective = public || auth.verifier_only();
+        let tier_snapshot = self.registry.live.tier_snapshot();
+        let scope = if public_effective {
+            PrivateScope::Public
+        } else if auth.is_host_admin() {
+            PrivateScope::Admin
+        } else if let Some(member_id) = auth.member_id.as_deref() {
+            if self
+                .member_overrides
+                .has_personal_override(&tier_snapshot, member_id)
+            {
+                PrivateScope::PersonalMember(member_id.to_owned())
+            } else {
+                PrivateScope::SharedMember
+            }
+        } else {
+            PrivateScope::SharedMember
+        };
+        // For `SharedMember` flights, project with a member-less, non-admin
+        // `AuthContext` (`prover`, never `planner` which is host-admin when
+        // `member_id` is `None`) so a concurrent `reload_model_tiers` adding a
+        // personal override for the flight leader mid-I/O can never leak that
+        // override into coalesced followers.
+        let shared_member_auth;
+        let load_auth = if matches!(scope, PrivateScope::SharedMember) {
+            shared_member_auth = AuthContext {
+                member_id: None,
+                roles: BTreeSet::from(["prover".to_string()]),
+                primary_role: Some("prover".to_string()),
+                ..Default::default()
+            };
+            &shared_member_auth
+        } else {
+            auth
+        };
         let load = self.registry.live.cluster_live_sections(
-            auth,
+            load_auth,
             now,
             public,
             host_started_at,
             online_window_seconds,
             sections,
         );
-        if !public || auth.authenticated() {
-            return load.await.map(LiveResponse::from);
-        }
-        // Anonymous variants must never share a validator or a cached body.
-        let index = match sections {
-            pm_service::live::LiveSections::Online => 4,
-            pm_service::live::LiveSections::Dashboard {
-                tasks_summary,
-                leaderboards,
-            } => usize::from(tasks_summary) + 2 * usize::from(leaderboards),
+        let key = LiveCoalesceKey {
+            sections_index: index as u8,
+            tier_digest: tier_snapshot.digest.clone(),
+            scope,
+            online_window_bits: online_window_seconds.to_bits(),
+            host_started_bits: host_started_at.map(f64::to_bits),
         };
-        let cache = &self.public_live_cache[index];
-        let started = std::time::Instant::now();
-        let (snapshot, hit) = cache.get_or_load(load).await?;
-        if tracing::enabled!(
-            target: pm_domain::checkpoint::CHECKPOINT_TARGET,
-            tracing::Level::INFO
-        ) {
-            let ev =
-                pm_domain::checkpoint::CheckpointEvent::new("host", "pg_sre", "cache.live.lookup")
-                    .outcome(pm_domain::checkpoint::CheckpointOutcome::Ok)
-                    .elapsed_ms(started.elapsed().as_secs_f64() * 1000.0)
-                    .detail_kv("hit", serde_json::json!(hit))
-                    .detail_kv("ttl_secs", serde_json::json!(cache.ttl.as_secs_f64()));
-            tracing::info!(
-                target: pm_domain::checkpoint::CHECKPOINT_TARGET,
-                checkpoint_json = %ev.to_json_line()
-            );
-        }
+        let (snapshot, hit) = self.live_coalescer.get_or_load(key, load).await?;
+        emit_live_cache_checkpoint(started, hit, 0.0, "singleflight");
         Ok(snapshot)
     }
 
@@ -220,5 +268,28 @@ where
             .workbench
             .dispatch_queue(auth, now, query, &backend)
             .await
+    }
+}
+
+fn emit_live_cache_checkpoint(
+    started: std::time::Instant,
+    hit: bool,
+    ttl_secs: f64,
+    mode: &'static str,
+) {
+    if tracing::enabled!(
+        target: pm_domain::checkpoint::CHECKPOINT_TARGET,
+        tracing::Level::INFO
+    ) {
+        let ev = pm_domain::checkpoint::CheckpointEvent::new("host", "pg_sre", "cache.live.lookup")
+            .outcome(pm_domain::checkpoint::CheckpointOutcome::Ok)
+            .elapsed_ms(started.elapsed().as_secs_f64() * 1000.0)
+            .detail_kv("hit", serde_json::json!(hit))
+            .detail_kv("ttl_secs", serde_json::json!(ttl_secs))
+            .detail_kv("mode", serde_json::json!(mode));
+        tracing::info!(
+            target: pm_domain::checkpoint::CHECKPOINT_TARGET,
+            checkpoint_json = %ev.to_json_line()
+        );
     }
 }
