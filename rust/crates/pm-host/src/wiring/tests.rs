@@ -356,7 +356,13 @@ mod planner_permission_wiring_tests {
         ) -> Result<Option<LeaseStatusRecord>, DataError> {
             unused_data()
         }
-        async fn list_open_nodes(&self, _: &str, _: f64) -> Result<Vec<OpenNodeItem>, DataError> {
+        async fn list_open_nodes_page(
+            &self,
+            _: &str,
+            _: f64,
+            _: Option<&str>,
+            _: Option<i64>,
+        ) -> Result<Vec<OpenNodeItem>, DataError> {
             unused_data()
         }
         async fn list_active_leases(
