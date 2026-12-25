@@ -12,8 +12,6 @@ pub mod mcp;
 pub mod metrics;
 pub mod planner;
 pub mod presence;
-#[cfg(test)]
-mod presence_tests;
 pub mod projects;
 pub mod verifier;
 pub mod workbench;

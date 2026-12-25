@@ -1,0 +1,280 @@
+use super::super::*;
+
+impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
+    pub(super) async fn handle_claim_node(
+        &self,
+        session: &McpSession,
+        args: &Value,
+        now: f64,
+    ) -> Result<Value, NativeToolError> {
+        let node_id = required_str(args, "node_id")?;
+        let agent_id = resolve_agent_id(session, args)?;
+        let member_key = session
+            .auth
+            .member_id
+            .clone()
+            .unwrap_or_else(|| canonical_member_from_agent(&agent_id));
+        let is_planner = session.auth.planner() && !session.is_instance();
+        let force_takeover = optional_bool(args, "force_takeover")?.unwrap_or(false);
+        if force_takeover && !is_planner {
+            return Err(NativeToolError::Domain(DomainError::Forbidden(
+                "planner role required for force_takeover".into(),
+            )));
+        }
+        let custom_ttl = optional_positive_f64(args, "lease_ttl_seconds")?;
+        let lease_ttl_seconds = if is_planner {
+            custom_ttl.unwrap_or(PLANNER_DEFAULT_LEASE_TTL_SECONDS)
+        } else {
+            self.config.default_lease_ttl_seconds
+        };
+        let initial_activity_ttl_seconds = if is_planner {
+            lease_ttl_seconds
+        } else {
+            self.config.initial_activity_ttl_seconds
+        };
+        let model = optional_present_str(args, "model_id")?.unwrap_or("unknown");
+        let (available_minutes, max_verify_attempts) = bounds::claim_budgets(args)?;
+        let allowed_tiers = self
+            .config
+            .model_tiers
+            .eligible_minima(&session.auth, model)?;
+        let (model_family, harness, harness_version) = bounds::claim_attribution_fields(args)?;
+        let req = ClaimNodeRequest {
+            node_id: node_id.to_string(),
+            agent_id,
+            member_key,
+            model_id: model.into(),
+            allowed_tiers,
+            model_family,
+            harness,
+            harness_version,
+            available_minutes,
+            max_verify_attempts,
+            lease_ttl_seconds,
+            initial_activity_ttl_seconds,
+            now,
+            force_takeover,
+            planner_override: is_planner,
+            max_active_leases_per_member: if is_planner {
+                None
+            } else {
+                self.config.max_active_leases_per_member
+            },
+        };
+        let lease = self
+            .repo
+            .claim_node(&req, &|receipt| {
+                crate::dispatch::eligible_holes(receipt, &self.config.model_tiers.tiers)
+                    .any(|id| id == node_id)
+            })
+            .await
+            .map_err(DataError::into_domain)?;
+        let mut payload = json!(lease);
+        annotate_empty_checkpoint(&mut payload);
+        self.annotate_handoffs(session, std::slice::from_mut(&mut payload))
+            .await;
+        Ok(payload)
+    }
+
+    pub(super) async fn handle_claim_next_node(
+        &self,
+        session: &McpSession,
+        args: &Value,
+        now: f64,
+    ) -> Result<Value, NativeToolError> {
+        let agent_id = resolve_agent_id(session, args)?;
+        let member_key = session
+            .auth
+            .member_id
+            .clone()
+            .unwrap_or_else(|| canonical_member_from_agent(&agent_id));
+        let query = planner_tools::claim_query(args)?;
+        let model = optional_present_str(args, "model_id")?.unwrap_or("unknown");
+        let (available_minutes, max_verify_attempts) = bounds::claim_budgets(args)?;
+        let allowed_tiers = self
+            .config
+            .model_tiers
+            .eligible_minima(&session.auth, model)?;
+        let (model_family, harness, harness_version) = bounds::claim_attribution_fields(args)?;
+        let candidates = match &self.config.planner_tools {
+            Some(preview) => preview.claim_candidates(session, &query, now).await?,
+            None => {
+                return Err(DomainError::ServiceUnavailable(
+                    "dispatch preview is required to claim the next node".into(),
+                )
+                .into())
+            }
+        };
+        let lease = self
+            .repo
+            .claim_next_node(&ClaimNextNodeRequest {
+                task_ids: query.task_ids,
+                exclude_task_ids: query.exclude_task_ids,
+                required_tags: query.required_tags,
+                candidates,
+                agent_id,
+                member_key,
+                model_id: model.into(),
+                allowed_tiers,
+                model_family,
+                harness,
+                harness_version,
+                available_minutes,
+                max_verify_attempts,
+                lease_ttl_seconds: self.config.default_lease_ttl_seconds,
+                initial_activity_ttl_seconds: self.config.initial_activity_ttl_seconds,
+                now,
+                max_active_leases_per_member: if session.auth.planner() && !session.is_instance() {
+                    None
+                } else {
+                    self.config.max_active_leases_per_member
+                },
+            })
+            .await
+            .map_err(DataError::into_domain)?;
+        Ok(match lease {
+            Some(lease) => {
+                let mut reply = json!(lease);
+                annotate_empty_checkpoint(&mut reply);
+                self.annotate_handoffs(session, std::slice::from_mut(&mut reply))
+                    .await;
+                reply["dispatched"] = json!(true);
+                reply
+            }
+            None => {
+                let mode = self
+                    .repo
+                    .current_schedule_mode(now)
+                    .await
+                    .unwrap_or_else(|_| "normal".into());
+                if mode == "pause" {
+                    json!({
+                        "node_id": null,
+                        "claimed": false,
+                        "dispatched": false,
+                        "schedule_mode": "pause",
+                        "reason": "dispatch is restricted by schedule mode 'pause'"
+                    })
+                } else {
+                    json!({
+                        "node_id": null,
+                        "claimed": false,
+                        "dispatched": false,
+                        "reason": "No eligible node matched the filters and model tier. Omitting model_id selects tier U."
+                    })
+                }
+            }
+        })
+    }
+
+    pub(super) async fn handle_renew_lease(
+        &self,
+        session: &McpSession,
+        args: &Value,
+        now: f64,
+    ) -> Result<Value, NativeToolError> {
+        let node_id = required_str(args, "node_id")?;
+        let agent_id = resolve_agent_id(session, args)?;
+        let lease_epoch = optional_i32(args, "lease_epoch")?;
+        let is_planner = session.auth.planner() && !session.is_instance();
+        let custom_ttl = optional_positive_f64(args, "lease_ttl_seconds")?;
+        let lease_ttl_seconds = if is_planner {
+            custom_ttl.unwrap_or(PLANNER_DEFAULT_LEASE_TTL_SECONDS)
+        } else {
+            self.config.default_lease_ttl_seconds
+        };
+        let status = self
+            .repo
+            .renew_lease(&RenewLeaseRequest {
+                node_id: node_id.to_string(),
+                agent_id,
+                lease_epoch,
+                lease_ttl_seconds,
+                now,
+                planner_override: is_planner,
+            })
+            .await
+            .map_err(DataError::into_domain)?;
+        Ok(json!(status))
+    }
+
+    pub(super) async fn handle_get_lease_status(
+        &self,
+        session: &McpSession,
+        args: &Value,
+        now: f64,
+    ) -> Result<Value, NativeToolError> {
+        let node_id = required_str(args, "node_id")?;
+        let agent_id = if args.get("agent_id").is_some() || session.is_instance() {
+            Some(resolve_agent_id(session, args)?)
+        } else {
+            None
+        };
+        let status = self
+            .repo
+            .get_lease_status(node_id, agent_id.as_deref(), now)
+            .await
+            .map_err(DataError::into_domain)?
+            .ok_or_else(|| DomainError::NotFound(format!("node {node_id}")))?;
+        Ok(json!(status))
+    }
+
+    pub(super) async fn handle_list_open_nodes(
+        &self,
+        session: &McpSession,
+        args: &Value,
+        now: f64,
+    ) -> Result<Value, NativeToolError> {
+        let task_id = required_str(args, "task_id")?;
+        let after = optional_nonempty_str(args, "after_node_id")?;
+        let limit = optional_i64(args, "limit")?;
+        if limit.is_some_and(|n| !(1..=200).contains(&n)) {
+            return Err(DomainError::BadRequest("limit must be between 1 and 200".into()).into());
+        }
+        if after.is_some() && limit.is_none() {
+            return Err(DomainError::BadRequest("after_node_id requires limit".into()).into());
+        }
+        // Fetch one extra row to detect another page without counting the whole task.
+        let mut items = self
+            .repo
+            .list_open_nodes_page(task_id, now, after, limit.map(|n| n + 1))
+            .await
+            .map_err(DataError::into_domain)?;
+        let mut reply = json!({"task_id": task_id});
+        if let Some(limit) = limit {
+            let more = items.len() > limit as usize;
+            items.truncate(limit as usize);
+            reply["next_after_node_id"] = if more {
+                json!(items.last().map(|item| &item.node_id))
+            } else {
+                Value::Null
+            };
+        }
+        let mut nodes: Vec<_> = items.into_iter().map(|item| json!(item)).collect();
+        self.annotate_handoffs(session, &mut nodes).await;
+        reply["nodes"] = Value::Array(nodes);
+        Ok(reply)
+    }
+
+    pub(super) async fn handle_list_active_leases(
+        &self,
+        session: &McpSession,
+        args: &Value,
+        now: f64,
+    ) -> Result<Value, NativeToolError> {
+        let member = session
+            .auth
+            .member_id
+            .as_deref()
+            .or_else(|| optional_str(args, "member_id"))
+            .ok_or_else(|| {
+                DomainError::BadRequest("authenticated member identity required".into())
+            })?;
+        let leases = self
+            .repo
+            .list_active_leases(member, now)
+            .await
+            .map_err(DataError::into_domain)?;
+        Ok(json!({"member_id": member, "leases": leases}))
+    }
+}
