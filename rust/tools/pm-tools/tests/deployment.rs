@@ -491,9 +491,13 @@ fn draft_routes_and_internal_isolation() {
         assert_eq!(status, 404, "{method} {path}: {head}\n{body}");
     }
 
-    // 2. The six unified worker routes proxy POST with Authorization and Host intact.
+    // 2. The ten unified worker routes proxy POST with Authorization and Host intact.
     for path in [
+        "/v1/capacity",
         "/v1/claim",
+        "/v1/resource-claim",
+        "/v1/start",
+        "/v1/decline",
         "/v1/payload",
         "/v1/renew",
         "/v1/complete",
@@ -511,8 +515,12 @@ fn draft_routes_and_internal_isolation() {
         );
     }
 
-    // 3. Non-POST methods on the five draft routes are denied with 405 and Allow: POST.
+    // 3. Non-POST methods on the unified worker routes are denied with 405 and Allow: POST.
     for (method, path) in [
+        ("GET", "/v1/capacity"),
+        ("PUT", "/v1/resource-claim"),
+        ("GET", "/v1/start"),
+        ("DELETE", "/v1/decline"),
         ("GET", "/v1/draft/enroll"),
         ("HEAD", "/v1/draft/plan"),
         ("PUT", "/v1/claim"),
@@ -554,6 +562,7 @@ fn draft_routes_and_internal_isolation() {
         "/v1/status",
         "/v1/stats",
         "/v1/workers/unquarantine",
+        "/v1/capacity/extra",
         "/v1/draft/enroll/extra",
     ] {
         let req = format!(

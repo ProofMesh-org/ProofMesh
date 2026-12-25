@@ -34,9 +34,9 @@
         respond @internal 404
         # Unified verifier worker-only listener (`pm-verifier-server` PM_VERIFY_WORKER_BIND :8792).
         # The internal Host queue listener (:8791) stays strictly on loopback and is NEVER proxied.
-        # Only POST on the four native worker routes plus transitional v3.1/v3.2 compat paths is allowed.
+        # Only POST on the eight native worker routes plus transitional v3.1/v3.2 compat paths is allowed.
         @draftPost {
-            path /v1/claim /v1/payload /v1/renew /v1/complete /v1/draft/enroll /v1/draft/plan
+            path /v1/capacity /v1/claim /v1/resource-claim /v1/start /v1/decline /v1/payload /v1/renew /v1/complete /v1/draft/enroll /v1/draft/plan
             method POST
         }
         handle @draftPost {
@@ -46,7 +46,7 @@
             reverse_proxy {$PROOFMESH_DRAFT_UPSTREAM:127.0.0.1:8792}
         }
         @draftNotPost {
-            path /v1/claim /v1/payload /v1/renew /v1/complete /v1/draft/enroll /v1/draft/plan
+            path /v1/capacity /v1/claim /v1/resource-claim /v1/start /v1/decline /v1/payload /v1/renew /v1/complete /v1/draft/enroll /v1/draft/plan
             not method POST
         }
         handle @draftNotPost {
