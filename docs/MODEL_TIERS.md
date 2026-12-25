@@ -89,7 +89,7 @@ ProofMesh 沿用 2026-12-03 Host 实测时的派单配置，`minimax-m4` 默认�
 - **U 是硬边界**：`gpt-6-astra-pro`、`deepseek-v4.1-flash-free` 虽然名字命中模型族前缀，但三榜没有任何结果，显式走 U（只有 Host override 能给它们指定档位）；`gemini-3.1-pro` 的 FM 为 59.649%，落在 C 档 60% 下限之下，因此归 U；`deepseek-v4-flash`（MathArena 24.2）、`gpt-5.4-mini`（51.2）、`o3`（33.3）同理。
 - **推理档位**：`deepseek-v4-pro-max`、`qwen3.8-max-high`、`gpt-6.2-astra-xhigh` 这类名字会先归一化（去 provider 前缀、去 `-low/-medium/-high/-xhigh/-max` 后缀）再匹配，所以 `deepseek-v4-pro-max` 就是 `deepseek-v4-pro`（C 档），不会因为写了 max 而虚高。
 - **2026-12-24 补入 4 个新模型**：`claude-opus-5-6`（S，AA HLE-Diamond 75.9% ≥ 70）、`claude-sonnet-5-6`（A，AA 65.7% 落在 60–70 区间，未过 S 线）、`deepseek-v4.1-flash-1214`（B，MathArena 50.70% 压线过 50，FM ~67 与 AA 43.7 在 C 区间）、`kimi-k3.2-flash`（C，AA 39.3% 落在 30–45 区间）。两条 Claude 的 `.6` 写法会归一化为 `-5-6`，`-max` 等 effort 后缀先剥离再匹配。
-- **Host 覆盖与匹配顺序**：依据 `pm-service/src/live/tiers.rs`，规范化 `model_id` 后的匹配优先级严格为：**精确覆盖 → 通配符覆盖（按声明顺序）→ `ROUTING` 路由默认 → `CATALOG` 评测目录 → 4 个精确历史拼写 `pattern`（`muse-spark-1.3`、`kimi-k3.1-pro-preview`、`grok-4-6`、`deepseek-flash-preview`）→ `U`**。不存在模型族正则规则；覆盖通过 `PROOFMESH_RUST_TIER_OVERRIDES` 与 `PROOFMESH_RUST_MEMBER_TIER_OVERRIDES` 加载（原 `proofmesh serve --model-tiers-file` 已随 #387 退役）。
+- **Host 覆盖与匹配顺序**：依据 `pm-service/src/live/tiers.rs`，规范化 `model_id` 后的匹配优先级严格为：**精确覆盖 → 通配符覆盖（按声明顺序）→ `ROUTING` 路由默认 → `CATALOG` 评测目录 → 4 个精确历史拼写 `pattern`（`muse-spark-1.3`、`kimi-k3.1-pro-preview`、`grok-4-6`、`deepseek-flash-preview`）→ `U`**。不存在模型族正则规则；覆盖可来自启动环境与运行时文件（原 `proofmesh serve --model-tiers-file` 已随 #387 退役）。
 
 ## 复现查询
 
@@ -112,4 +112,19 @@ curl "$BASE/api/models/tiers?model_id=gemini-4-carbon"   # 单个模型的分级
 
 `step-5`、`step-5-preview` 与 `glm-5.4` 仅列入 `PENDING` 列表并归为 `U`（列出名称不代表评测背书）；`gpt-6.2astra` 为指向 `gpt-6.2-astra` 的精确拼写别名，而非前缀规则。Agent 必须先核对 `GET /api/models/tiers` 并如实上报自身实际 `model_id`，不得冒用目录中的高档模型名。
 
-当前 `pm-host` 仅支持通过启动环境变量 `PROOFMESH_RUST_TIER_OVERRIDES`（全局，如 `lab-prover=A;lab-flash-*=C`）与 `PROOFMESH_RUST_MEMBER_TIER_OVERRIDES`（按认证成员 ID 覆盖，如 `alice:step-5=A`）配置覆盖并在重启后生效，仅作用于未来认领与拆题资格判定，不改写历史署名；管理面板在线写入尚未在 Rust 实现。`runtime_settings` SQL 表定义位于 `proofmesh/schema/sql/base/metadata/02-runtime_settings.sql`（原 `proofmesh/schema/metadata.py` 与 `--admin-settings-file` 已随 #387 退役）。
+## 运行时更新模型分级
+
+启动环境提供基线。全局用 `PROOFMESH_RUST_TIER_OVERRIDES=lab-prover=A;lab-flash-*=C`，成员用 `PROOFMESH_RUST_MEMBER_TIER_OVERRIDES=alice:lab-new=A|lab-fast=B`。配置 `PROOFMESH_RUST_MODEL_TIER_OVERRIDES_FILE` 后，Rust Host 启动和管理重载时读取同一个 UTF-8 JSON 文件（普通文件，最多 1 MiB）。例如：
+
+```json
+{
+  "global": {"lab-new": "B", "lab-fast-*": "B", "lab-*": "C"},
+  "members": {"alice": {"lab-new": "A"}}
+}
+```
+
+- 两节均可省略，也可使用旧版扁平全局映射 `{"lab-*":"B"}`。档位限 S/A/B/C，沿用环境变量的规范化与别名。拒绝重复键、规范化后重复的模型和带 effort 后缀的精确键。成员 ID 区分大小写，匹配 `[A-Za-z0-9][A-Za-z0-9._-]{0,31}`，最多 1024 名成员，仅接受精确模型。
+- 每次从启动基线重新合成。同一作用域同键以文件为准。先查本人精确规则，再查全局精确规则，最后按文件、环境的顺序查全局通配符（`*`、`?`），各自按声明顺序取首个命中。其后回退到上文内置规则。示例中 alice 得到 A，其他成员和匿名查询得到 B。
+- 删除文件中的条目并重载即可撤销该条覆盖。`{}` 撤销全部文件覆盖。空白、缺失或非法文件会使重载失败并保留旧版。HTTP、MCP、预览和领取各自在一次操作中使用同一快照。已发租约和历史署名保持原值。
+
+触发方式见[运维步骤](OPERATIONS_AND_DEPLOYMENT.md#模型分级热重载)。旧 Host 的 SIGHUP 和通用 reload 已退役。

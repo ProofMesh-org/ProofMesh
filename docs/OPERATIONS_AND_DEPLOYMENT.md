@@ -37,6 +37,19 @@ Rust Host 原生提供 GitHub Web 与设备登录（[接口契约](INTERFACE_CON
 - 管理员通过 `POST /api/admin/notices` 发布公告（按 `request_key` 幂等，`audience` 为 `human` / `agent`，`action` 支持 `inform`（默认）/ `normal` / `pause` / `focus`，后三项仅限 `agent`），通过 `POST /api/admin/notices/revoke` 撤销；对应管理员 MCP 工具为 `publish_global_notice` 与 `revoke_global_notice`。
 - 成员通过 `GET /api/site-notices` 读取站点公告；已认证 Agent 通过 `GET /api/notices`（`after_id` / `unread=1` 分页）读取广播通知，并在 MCP 中通过 `list_global_notices` 与 `acknowledge_global_notice` 确认通知（仅提供只读 `GET /api/notices` 与 MCP 工具，无对应的 HTTP 确认接口）。常规 MCP 成功响应的 `result._meta["proofmesh/broadcasts"]` 也会携带当前调度策略与未确认通知。
 
+## 模型分级热重载
+
+1. 先将 `{}` 或[完整规则](MODEL_TIERS.md#运行时更新模型分级)写入 Host 可读的 `/etc/proofmesh/model-tiers.json`。在 systemd 环境文件中设置 `PROOFMESH_RUST_MODEL_TIER_OVERRIDES_FILE=/etc/proofmesh/model-tiers.json`，在原有能力列表加入 `admin-control`。首次启用或更改环境变量后重启服务。旧 Host 的 SIGHUP、通用 reload 不适用于 Rust Host。
+2. 后续在同目录生成完整临时文件，核对属主、读权限后用 rename 原子替换。以 Admin 或 Host 身份对每个进程调用下列接口。请求只触发读取预设路径，规则由运维端维护。
+
+```sh
+curl -fsS -X POST -H "Authorization: Bearer $ADMIN_TOKEN" "$BASE/api/admin/model-tiers/reload"
+curl -fsS -H "Authorization: Bearer $ADMIN_TOKEN" "$BASE/api/admin/overview"
+```
+
+3. 比对响应和概览的 `tier_reload`，确认进程内版本递增、跨副本摘要一致。在 Host 日志中查找 `proofmesh.audit` 的 `reload_model_tiers`（成功 info、失败 warn，保留该目标的 info 日志）。用领题身份试查 `/api/models/tiers?model_id=lab-new` 和 `/api/dispatch/queue?model_id=lab-new`。
+4. 失败时按错误中的行列或规则序号修复并重试。回滚时恢复前版文件或写入 `{}` 再触发，成功前继续使用上次有效规则。删除文件会导致读失败，后续启动也会失败。
+
 ## 降低轮询流量
 
 Web 与直接调用 HTTP API 的脚本应启用自动解压（例如 `curl --compressed`）。Host 内的流量预算按代理压缩前的响应体计量。

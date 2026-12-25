@@ -33,6 +33,7 @@ pub struct ServiceRegistry<R, S> {
     pub auth: AuthService<R>,
     pub live: LiveService<R, S>,
     pub workbench: WorkbenchService<R>,
+    pub tier_resolver: std::sync::Arc<live::ModelTierResolver>,
 }
 impl<R: Clone + pm_data::AuthRepository + pm_data::TaskRepository, S> ServiceRegistry<R, S> {
     pub fn with_import_evidence(
@@ -69,11 +70,18 @@ impl<R: Clone + pm_data::AuthRepository + pm_data::TaskRepository, S> ServiceReg
         credentials: auth::StaticTokenConfig,
         tiers: live::tiers::TierConfig,
     ) -> Self {
-        let live = LiveService::new(repo.clone(), system, &credentials, tiers.clone());
+        let tier_resolver = std::sync::Arc::new(live::ModelTierResolver::new(tiers));
+        let live = LiveService::new_with_resolver(
+            repo.clone(),
+            system,
+            &credentials,
+            tier_resolver.clone(),
+        );
         Self {
             auth: AuthService::new(repo.clone(), credentials),
             live,
-            workbench: WorkbenchService::new(repo, tiers),
+            workbench: WorkbenchService::new_with_resolver(repo, tier_resolver.clone()),
+            tier_resolver,
         }
     }
 }

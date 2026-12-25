@@ -21,6 +21,7 @@ pub(crate) struct AdminOverviewSummary {
     pub open_registration: bool,
     pub metacognition: bool,
     pub tier_overrides_count: usize,
+    pub tier_override_file_configured: bool,
     pub mcp_lease_ttl_secs: u64,
     pub backend: String,
     pub background_tasks: bool,
@@ -43,6 +44,7 @@ impl AdminOverviewSummary {
             open_registration: config.open_registration,
             metacognition: config.metacognition,
             tier_overrides_count: config.tier_overrides.len(),
+            tier_override_file_configured: config.tier_overrides_file.is_some(),
             mcp_lease_ttl_secs: config.mcp_lease_ttl.as_secs(),
             backend: config.backend.clone(),
             background_tasks: config.background_tasks,
@@ -93,6 +95,11 @@ impl AdminOverviewSummary {
                 "模型分级覆盖条数",
                 self.tier_overrides_count,
                 "PROOFMESH_RUST_TIER_OVERRIDES"
+            ]),
+            json!([
+                "模型分级运行时文件",
+                self.tier_override_file_configured,
+                "PROOFMESH_RUST_MODEL_TIER_OVERRIDES_FILE"
             ]),
             json!([
                 "节点租约（秒）",
@@ -160,10 +167,14 @@ where
         "metacognition": deps.summary.metacognition,
         "reload_supported": false,
         "reload_status": "unsupported",
+        "tier_reload_supported": deps.summary.tier_override_file_configured,
+        "tier_reload_status": if deps.summary.tier_override_file_configured { "ready" } else { "unconfigured" },
         "persistent": true,
         "controls": controls,
         "deployment": deps.summary.deployment_rows(),
     });
+
+    let tier_reload = tier_metadata(&registry.live.tier_snapshot());
 
     let live = registry
         .live
@@ -184,6 +195,7 @@ where
 
     let mut payload = json!({
         "config": config,
+        "tier_reload": tier_reload,
         "live": live,
         "gateway": Value::Null,
         "broadcasts": broadcasts,

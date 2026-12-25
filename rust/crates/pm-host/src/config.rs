@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use pm_domain::{sanitize_build_commit, sanitize_deployed_at, sanitize_origin};
@@ -16,6 +17,7 @@ mod parsing;
 mod release;
 #[cfg(test)]
 mod tests;
+pub(crate) mod tier_file;
 mod verifier;
 
 pub(crate) use parsing::{
@@ -73,6 +75,9 @@ pub struct HostConfig {
     pub unsafe_host_l1: bool,
     pub tier_overrides: TierRules,
     pub member_tier_overrides: BTreeMap<String, TierRules>,
+    /// Optional complete runtime override file. Environment rules remain the
+    /// base when a file section is absent or the file contains {}.
+    pub tier_overrides_file: Option<PathBuf>,
     pub allow_unwired: bool,
     pub metacognition: bool,
     pub client_artifacts_hosted: bool,
@@ -210,6 +215,12 @@ impl HostConfig {
             Some(raw) => parse_member_tier_rules(&raw)?,
             None => BTreeMap::new(),
         };
+        let tier_overrides_file = lookup("PROOFMESH_RUST_MODEL_TIER_OVERRIDES_FILE")
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| lookup("PROOFMESH_MODEL_TIERS_FILE"))
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from);
 
         let routes = resolve_capabilities(&lookup)?;
 
@@ -537,6 +548,7 @@ impl HostConfig {
             unsafe_host_l1: flag(&lookup, "PROOFMESH_RUST_UNSAFE_HOST_L1"),
             tier_overrides,
             member_tier_overrides,
+            tier_overrides_file,
             allow_unwired,
             metacognition: flag(&lookup, "PROOFMESH_RUST_METACOGNITION"),
             client_artifacts_hosted: flag(&lookup, "PROOFMESH_RUST_CLIENT_ARTIFACTS"),

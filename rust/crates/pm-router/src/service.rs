@@ -450,6 +450,12 @@ pub trait AccountControlService: Send + Sync {
         Err(account_unwired())
     }
 
+    /// Reloads only model-tier override rules. This deliberately does not
+    /// claim support for general deployment configuration reloads.
+    async fn reload_model_tiers(&self, _auth: &AuthContext) -> Result<Value, DomainError> {
+        Err(account_unwired())
+    }
+
     /// Internal callback invoked by `pm-verifier-server` when a participant
     /// worker fails a negative canary check and must immediately lose
     /// `trusted_verifier` authority in PostgreSQL.

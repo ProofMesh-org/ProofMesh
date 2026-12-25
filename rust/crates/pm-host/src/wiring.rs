@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -35,6 +36,7 @@ use pm_service::account::web::{GitHubOAuthClient, GitHubWebApi, GitHubWebService
 use pm_service::auth::{sha256_bearer, AuthContext, AuthService, Credentials, ReadRoute};
 use pm_service::live::tiers::TierConfig;
 use pm_service::live::LiveSnapshot;
+use pm_service::live::TierSnapshot;
 use pm_service::mcp::{McpConfig, McpOutcome, McpSession, RepositoryPlannerTools};
 use pm_service::{
     AdminControlService, AdminSettingsService, GitHubAccountService, McpService,
@@ -47,7 +49,7 @@ use tokio::sync::watch;
 use crate::background::{
     spawn_reclaimer_loop, spawn_verifier_reconciler_loop, BackgroundTasks, HostTelemetry,
 };
-use crate::config::{runtime_info, token_config, HealthExtras, HostConfig};
+use crate::config::{runtime_info, tier_file, token_config, HealthExtras, HostConfig};
 
 /// Adapter from the composition root's `ServiceRegistry` to the router's
 /// [`ReadService`] boundary.
@@ -256,6 +258,33 @@ pub struct HostRuntime {
     pub background: BackgroundTasks,
 }
 
+struct ModelTierReload {
+    base: TierConfig,
+    path: PathBuf,
+    lock: tokio::sync::Mutex<()>,
+}
+
+impl ModelTierReload {
+    async fn read(self: &Arc<Self>) -> Result<TierSnapshot, String> {
+        let source = self.clone();
+        tokio::task::spawn_blocking(move || {
+            tier_file::load(&source.path, &source.base).map(TierSnapshot::prepare)
+        })
+        .await
+        .map_err(|_| "tier file reader failed".to_owned())?
+    }
+}
+
+fn tier_metadata(snapshot: &TierSnapshot) -> Value {
+    serde_json::json!({
+        "version": snapshot.version,
+        "digest": snapshot.digest,
+        "global_rule_count": snapshot.global_rule_count,
+        "member_rule_count": snapshot.member_rule_count,
+        "member_count": snapshot.member_count,
+    })
+}
+
 /// Builds the PostgreSQL pool configuration from the environment overrides.
 pub(crate) fn pool_config(config: &HostConfig, dsn: &str) -> PgPoolConfig {
     let mut pool = PgPoolConfig::new(dsn);
@@ -277,16 +306,18 @@ pub struct RegistryAccountService<R, S> {
     static_identities: Vec<(String, Vec<String>, String)>,
     registry: Arc<ServiceRegistry<R, S>>,
     overview: AdminOverviewDeps<R>,
+    tier_reload: Option<Arc<ModelTierReload>>,
 }
 
 impl<R: Clone + AccountAdminRepository, S> RegistryAccountService<R, S> {
-    pub(crate) fn new(
+    fn new(
         repo: R,
         lease_limit: i64,
         static_identities: Vec<(String, Vec<String>, String)>,
         registry: Arc<ServiceRegistry<R, S>>,
         overview: AdminOverviewDeps<R>,
         public_live_cache: Arc<[SnapshotCache; 5]>,
+        tier_reload: Option<Arc<ModelTierReload>>,
     ) -> Self {
         Self {
             provers: ProverInstanceService::new(repo.clone(), lease_limit),
@@ -297,6 +328,7 @@ impl<R: Clone + AccountAdminRepository, S> RegistryAccountService<R, S> {
             static_identities,
             registry,
             overview,
+            tier_reload,
         }
     }
 }
@@ -644,6 +676,34 @@ where
             online_window_seconds,
         )
         .await
+    }
+
+    async fn reload_model_tiers(&self, auth: &AuthContext) -> Result<Value, DomainError> {
+        require_admin_role(auth)?;
+        let actor = auth.member_id.as_deref().unwrap_or("host");
+        let Some(reload) = &self.tier_reload else {
+            tracing::warn!(target: "proofmesh.audit", action = "reload_model_tiers", actor,
+                "tier file not configured");
+            return Err(DomainError::ServiceUnavailable(
+                "model tier reload is not configured; set PROOFMESH_RUST_MODEL_TIER_OVERRIDES_FILE or PROOFMESH_MODEL_TIERS_FILE"
+                    .into(),
+            ));
+        };
+        // Serialize from open through publication so a slower read cannot roll back a newer one.
+        let _guard = reload.lock.lock().await;
+        let next = reload.read().await.map_err(|error| {
+            tracing::warn!(target: "proofmesh.audit", action = "reload_model_tiers", actor,
+                version = self.registry.live.tier_snapshot().version, %error, "model tier reload failed");
+            DomainError::BadRequest(error)
+        })?;
+        let snapshot = self.registry.tier_resolver.publish(next);
+        for cache in self.public_live_cache.iter() {
+            cache.invalidate();
+        }
+        let metadata = tier_metadata(&snapshot);
+        tracing::info!(target: "proofmesh.audit", action = "reload_model_tiers", actor,
+            result = %metadata, "model tiers reloaded");
+        Ok(metadata)
     }
 }
 

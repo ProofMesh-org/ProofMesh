@@ -6,6 +6,7 @@ mod presence;
 mod redact;
 mod snapshot;
 mod tier_catalog;
+mod tier_resolver;
 pub mod tiers;
 mod verifiers;
 
@@ -14,6 +15,7 @@ pub(crate) use leaderboard::leaderboard_for_repo;
 pub(crate) use redact::scrub;
 pub use snapshot::{snapshot_etag, LiveSnapshot};
 pub use tier_catalog::ModelTierCatalog;
+pub use tier_resolver::{ModelTierResolver, TierSnapshot};
 pub use verifiers::{verifiers_etag, ExternalVerifierPoolClient, ExternalVerifierPoolConfig};
 
 use crate::{
@@ -43,10 +45,9 @@ pub struct LiveService<R, S> {
     pub(crate) evidence: std::sync::Arc<dyn crate::workbench::ImportEvidence>,
     repo: R,
     system: DefaultHostService<S>,
-    tiers: Arc<TierConfig>,
+    tier_resolver: Arc<ModelTierResolver>,
     secrets: Arc<[String]>,
     public_dashboard: bool,
-    tier_summary: Value,
     verifier_pool_summary: Option<ExternalVerifierPoolConfig>,
     verifier_pool_trusted: Vec<(String, String)>,
     verifier_pool: Option<Arc<verifiers::ExternalVerifierPoolClient>>,
@@ -54,6 +55,20 @@ pub struct LiveService<R, S> {
 }
 impl<R, S> LiveService<R, S> {
     pub fn new(repo: R, system: S, config: &StaticTokenConfig, tiers: TierConfig) -> Self {
+        Self::new_with_resolver(
+            repo,
+            system,
+            config,
+            Arc::new(ModelTierResolver::new(tiers)),
+        )
+    }
+
+    pub(crate) fn new_with_resolver(
+        repo: R,
+        system: S,
+        config: &StaticTokenConfig,
+        tier_resolver: Arc<ModelTierResolver>,
+    ) -> Self {
         let mut secrets: Vec<_> = config
             .members
             .keys()
@@ -66,8 +81,7 @@ impl<R, S> LiveService<R, S> {
             evidence: std::sync::Arc::new(crate::workbench::BaseImportsOnly),
             repo,
             system: DefaultHostService::new(system),
-            tier_summary: tiers::summary(&tiers.tier_overrides),
-            tiers: Arc::new(tiers),
+            tier_resolver,
             secrets: secrets.into(),
             public_dashboard: config.public_dashboard,
             verifier_pool_summary: None,
@@ -157,9 +171,13 @@ impl<R, S> LiveService<R, S> {
 
     pub fn model_tier_catalog(&self) -> ModelTierCatalog {
         ModelTierCatalog {
-            tiers: self.tiers.clone(),
+            resolver: self.tier_resolver.clone(),
             secrets: self.secrets.clone(),
         }
+    }
+
+    pub fn tier_snapshot(&self) -> Arc<TierSnapshot> {
+        self.tier_resolver.snapshot()
     }
 }
 

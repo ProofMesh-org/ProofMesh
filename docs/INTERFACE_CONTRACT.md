@@ -326,6 +326,8 @@ MCP 侧：-32600 Invalid Request；-32602 参数错误；-32003 角色越权或�
 
 ### 8.1 管理端点（真实抓包，admin bearer；token 已脱敏）
 - `GET /api/admin/overview` → `{"gateway":null,"config":{"metacognition":false,"reload_supported":false,"reload_status":"unsupported","persistent":true,"controls":[{"key":"planner_can_create_tasks","label":"Planner 建题权限",…}],…},…}`（`gateway` 固定为 `null` 以兼容前端，`goldbach_focus` 已随 Cutover-2B 移除）
+- Web 仅在概览 `config.tier_reload_supported=true` 时显示“重载模型分级”。`config.tier_reload_status` 为 `ready` 或 `unconfigured`，通用 `reload_supported` 仍为 false。顶层 `tier_reload` 给出当前有效版本。
+- `POST /api/admin/model-tiers/reload`（admin-control，Admin/Host，Cookie 需同源，无请求体）成功返回 200，结构同 `tier_reload`，包含 `version`（进程内从 1 开始，每次成功加一）、`digest`（有效规则的 SHA-256 十六进制摘要）、`global_rule_count`、`member_rule_count`、`member_count`。未认证 401，权限不足 403，未配置文件 503，读取或校验失败 400。失败保留有效版本。
 - `GET /api/admin/tokens` → `[{"source":"static","member_id":null,"role":"planner","roles":["planner"],"active":true,"token_id":null,"token_hint":"static"}]`
 - `GET /api/health` 始终需要凭据，匿名请求返回 `401 {"error":"bearer token required"}`。
 
