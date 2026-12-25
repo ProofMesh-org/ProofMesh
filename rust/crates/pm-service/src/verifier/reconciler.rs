@@ -145,7 +145,6 @@ pub struct ExternalVerifierBridge<R> {
     api: Arc<dyn ExternalVerifierApi>,
     glue_inline_wait: Duration,
     delivery_project: Option<String>,
-    merge_retries: std::sync::Mutex<std::collections::HashMap<String, merge::MergeRetry>>,
 }
 
 impl<R> ExternalVerifierBridge<R> {
@@ -155,7 +154,6 @@ impl<R> ExternalVerifierBridge<R> {
             api,
             glue_inline_wait: DEFAULT_GLUE_INLINE_WAIT,
             delivery_project: None,
-            merge_retries: Default::default(),
         }
     }
 
@@ -168,6 +166,11 @@ impl<R> ExternalVerifierBridge<R> {
     pub fn with_glue_inline_wait(mut self, wait: Duration) -> Self {
         self.glue_inline_wait = wait;
         self
+    }
+
+    /// Sweep stale `PM_VERIFY_PLANS` files verified against the external verifier (`C-048`).
+    pub async fn sweep_stale_same_host_plans(&self, max_age: Duration) -> usize {
+        self.api.sweep_stale_same_host_plans(max_age).await
     }
 }
 
@@ -732,35 +735,49 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
             return self.reconcile_mcp_record(reserved.record, input.now).await;
         }
 
-        let dispatch_res = self
-            .api
-            .enqueue_trusted_lean(&lean_payload)
-            .await
-            .map(|_| lean_payload.request.request_id);
-
-        match dispatch_res {
-            Ok(request_id) => {
-                let updated = self
-                    .repo
-                    .attach_external_job_request(
-                        &job_id,
-                        &request_id,
-                        &reserved.record.verifier_request_json,
-                        input.now,
-                    )
-                    .await
-                    .map_err(DataError::into_domain)?
-                    .unwrap_or(reserved.record);
-                Ok(updated.to_public())
-            }
+        match self.api.enqueue_trusted_lean(&lean_payload).await {
+            Ok(_) => {}
             Err(err) => {
-                let _ = self
-                    .repo
-                    .abort_reserved_external_job(&job_id, &ctx.node_id, ctx.lease_epoch)
-                    .await;
-                Err(err)
+                if matches!(err, DomainError::BadRequest(_) | DomainError::Conflict(_)) {
+                    let _ = self
+                        .repo
+                        .abort_reserved_external_job(&job_id, &ctx.node_id, ctx.lease_epoch)
+                        .await;
+                    return Err(err);
+                }
+                match self.api.poll_trusted_status(&lean_payload.request).await {
+                    Ok(_) => {}
+                    Err(DomainError::NotFound(_)) => {
+                        let _ = self
+                            .repo
+                            .abort_reserved_external_job(&job_id, &ctx.node_id, ctx.lease_epoch)
+                            .await;
+                        return Err(err);
+                    }
+                    Err(probe_err) => {
+                        tracing::warn!(
+                            job_id = %job_id,
+                            enqueue_err = %err,
+                            probe_err = %probe_err,
+                            "enqueue failed with ambiguous status; retaining pending reservation for reconciliation"
+                        );
+                        return Err(err);
+                    }
+                }
             }
         }
+        let updated = self
+            .repo
+            .attach_external_job_request(
+                &job_id,
+                &lean_payload.request.request_id,
+                &reserved.record.verifier_request_json,
+                input.now,
+            )
+            .await
+            .map_err(DataError::into_domain)?
+            .unwrap_or(reserved.record);
+        Ok(updated.to_public())
     }
 
     async fn dispatch_mcp_decomposition(
@@ -794,5 +811,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
     }
 }
 
+#[cfg(test)]
+mod race_tests;
 #[cfg(test)]
 mod tests;

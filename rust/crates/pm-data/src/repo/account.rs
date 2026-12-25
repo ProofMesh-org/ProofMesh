@@ -179,6 +179,22 @@ pub trait AccountAdminRepository: Send + Sync {
         state_hash: &str,
         now: f64,
     ) -> Result<Option<String>, DataError>;
+    async fn create_github_device_flow(
+        &self,
+        handle_hash: &str,
+        record: &PendingDeviceFlowRecord,
+        now: f64,
+    ) -> Result<(), DataError>;
+    async fn take_github_device_flow(
+        &self,
+        handle_hash: &str,
+        now: f64,
+    ) -> Result<Option<PendingDeviceFlowRecord>, DataError>;
+    async fn restore_github_device_flow(
+        &self,
+        handle_hash: &str,
+        record: &PendingDeviceFlowRecord,
+    ) -> Result<(), DataError>;
     #[allow(clippy::too_many_arguments)]
     async fn create_github_session(
         &self,
@@ -816,6 +832,31 @@ impl AccountAdminRepository for PgRepositories {
         now: f64,
     ) -> Result<Option<String>, DataError> {
         auth::consume_github_flow(self, state_hash, now).await
+    }
+
+    async fn create_github_device_flow(
+        &self,
+        handle_hash: &str,
+        record: &PendingDeviceFlowRecord,
+        now: f64,
+    ) -> Result<(), DataError> {
+        auth::create_github_device_flow(self, handle_hash, record, now).await
+    }
+
+    async fn take_github_device_flow(
+        &self,
+        handle_hash: &str,
+        now: f64,
+    ) -> Result<Option<PendingDeviceFlowRecord>, DataError> {
+        auth::take_github_device_flow(self, handle_hash, now).await
+    }
+
+    async fn restore_github_device_flow(
+        &self,
+        handle_hash: &str,
+        record: &PendingDeviceFlowRecord,
+    ) -> Result<(), DataError> {
+        auth::restore_github_device_flow(self, handle_hash, record).await
     }
 
     #[allow(clippy::too_many_arguments)]

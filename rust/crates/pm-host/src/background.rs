@@ -188,6 +188,9 @@ where
     })
 }
 
+const SAME_HOST_PLAN_SWEEP_INTERVAL: Duration = Duration::from_secs(600);
+const SAME_HOST_PLAN_MAX_AGE: Duration = Duration::from_secs(300);
+
 /// Spawns the external `ProofMesh-Verifier` reconciliation loop for pending MCP
 /// verification jobs and v4 project deliveries.
 pub fn spawn_verifier_reconciler_loop<R>(
@@ -200,6 +203,20 @@ where
     R: ExternalVerifierRepository + Send + Sync + 'static,
 {
     tokio::spawn(async move {
+        if !*shutdown_rx.borrow() {
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    tracing::info!("background external verifier reconciler stopped");
+                    return;
+                }
+                swept = bridge.sweep_stale_same_host_plans(SAME_HOST_PLAN_MAX_AGE) => {
+                    if swept > 0 {
+                        tracing::info!(swept, "swept stale same-host verifier plans at startup");
+                    }
+                }
+            }
+        }
+        let mut last_plan_sweep = Instant::now();
         let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
@@ -231,6 +248,16 @@ where
                     v4_progressed,
                     "reconciled external verification dispatches"
                 );
+            }
+            if !*shutdown_rx.borrow() && last_plan_sweep.elapsed() >= SAME_HOST_PLAN_SWEEP_INTERVAL
+            {
+                let swept = bridge
+                    .sweep_stale_same_host_plans(SAME_HOST_PLAN_MAX_AGE)
+                    .await;
+                last_plan_sweep = Instant::now();
+                if swept > 0 {
+                    tracing::info!(swept, "swept stale same-host verifier plans");
+                }
             }
         }
         tracing::info!("background external verifier reconciler stopped");

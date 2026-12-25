@@ -349,11 +349,10 @@ async fn build_with_github(
                     }
                 }
             }
-            let gateway: Arc<dyn GoldbachGatewaySurface> = Arc::new(GoldbachGatewayService::new(
-                repositories.clone(),
-                repositories.clone(),
-                false,
-            ));
+            let gateway_svc =
+                GoldbachGatewayService::new(repositories.clone(), repositories.clone(), false);
+            let _ = gateway_svc.load_latest_gateway_report().await;
+            let gateway: Arc<dyn GoldbachGatewaySurface> = Arc::new(gateway_svc);
             let account = Arc::new(RegistryAccountService::new(
                 repositories.clone(),
                 config.max_active_leases_per_member.unwrap_or(4),

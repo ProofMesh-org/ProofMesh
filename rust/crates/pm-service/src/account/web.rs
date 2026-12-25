@@ -2,7 +2,7 @@
 pub mod device;
 use super::{sha256_hex, GitHubAccountService};
 use async_trait::async_trait;
-use device::{DeviceGrant, Exchange, PendingDevices};
+use device::{DeviceGrant, Exchange};
 use pm_data::{AccountAdminRepository, AuthRepository, DataError};
 use pm_domain::DomainError;
 use reqwest::Url;
@@ -200,7 +200,6 @@ pub trait WebFlow: Send + Sync {
 }
 
 pub struct GitHubWebService<R> {
-    devices: PendingDevices,
     account: GitHubAccountService<R>,
     api: Arc<dyn GitHubWebApi>,
     id: String,
@@ -231,7 +230,6 @@ impl<R> GitHubWebService<R> {
             return Err(invalid.into());
         }
         Ok(Self {
-            devices: PendingDevices::default(),
             account: GitHubAccountService::new(repo),
             api,
             id: id.into(),

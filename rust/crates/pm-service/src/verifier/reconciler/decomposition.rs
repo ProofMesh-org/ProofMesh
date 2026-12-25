@@ -483,28 +483,56 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
 
         // 7. Enqueue on trusted verifier, attach request ID, and inline-poll.
         match self.api.enqueue_trusted_lean(&lean_payload).await {
-            Ok(_) => {
-                let updated = self
-                    .repo
-                    .attach_external_job_request(
-                        &job_id,
-                        &lean_payload.request.request_id,
-                        &req_json,
-                        now,
-                    )
-                    .await
-                    .map_err(DataError::into_domain)?
-                    .unwrap_or(reserved.record);
-                self.wait_and_settle_decomposition(updated, now, false, dispatch_started)
-                    .await
-            }
+            Ok(_) => {}
             Err(err) => {
-                let _ = self
-                    .repo
-                    .abort_reserved_external_job(&job_id, &ctx.leaf.node_id, ctx.leaf.lease_epoch)
-                    .await;
-                Err(err)
+                if matches!(err, DomainError::BadRequest(_) | DomainError::Conflict(_)) {
+                    let _ = self
+                        .repo
+                        .abort_reserved_external_job(
+                            &job_id,
+                            &ctx.leaf.node_id,
+                            ctx.leaf.lease_epoch,
+                        )
+                        .await;
+                    return Err(err);
+                }
+                match self.api.poll_trusted_status(&lean_payload.request).await {
+                    Ok(_) => {}
+                    Err(DomainError::NotFound(_)) => {
+                        let _ = self
+                            .repo
+                            .abort_reserved_external_job(
+                                &job_id,
+                                &ctx.leaf.node_id,
+                                ctx.leaf.lease_epoch,
+                            )
+                            .await;
+                        return Err(err);
+                    }
+                    Err(probe_err) => {
+                        tracing::warn!(
+                            job_id = %job_id,
+                            enqueue_err = %err,
+                            probe_err = %probe_err,
+                            "decomposition enqueue failed with ambiguous status; retaining pending reservation for reconciliation"
+                        );
+                        return Err(err);
+                    }
+                }
             }
         }
+        let updated = self
+            .repo
+            .attach_external_job_request(
+                &job_id,
+                &lean_payload.request.request_id,
+                &req_json,
+                now,
+            )
+            .await
+            .map_err(DataError::into_domain)?
+            .unwrap_or(reserved.record);
+        self.wait_and_settle_decomposition(updated, now, false, dispatch_started)
+            .await
     }
 }

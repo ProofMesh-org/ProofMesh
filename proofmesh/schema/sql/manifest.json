@@ -15,11 +15,13 @@
     "base/identity/09-github_audit.sql",
     "base/identity/10-invite_codes.sql",
     "base/identity/11-member_tokens.sql",
+    "base/identity/12-github_device_flows.sql",
     "base/tasks/01-tasks.sql",
     "base/tasks/02-task_notes.sql",
     "base/tasks/03-nodes.sql",
     "base/tasks/04-node_edges.sql",
     "base/tasks/05-node_contributor_changes.sql",
+    "base/tasks/06-task_merge_retries.sql",
     "base/exploration/01-exploration_settings.sql",
     "base/exploration/02-explorations.sql",
     "base/exploration/03-exploration_grants.sql",
@@ -251,6 +253,18 @@
       "name": "dispatch-guard-ttl",
       "sql": "migrations/0033-dispatch-guard-ttl.sql",
       "checksum": "50a0dc4d6039cce271056d28f443d62a4f16952ed30098ba5316779b784e5488"
+    },
+    {
+      "version": 34,
+      "name": "github-device-flows",
+      "sql": "migrations/0034-github-device-flows.sql",
+      "checksum": "662c212abbd2a1fcdad56344169c82a5d9882556df897523bd7ecbd9057e7c10"
+    },
+    {
+      "version": 35,
+      "name": "task-merge-retries",
+      "sql": "migrations/0035-task-merge-retries.sql",
+      "checksum": "a0ecc76918ca2738b65f684d00cf9bbe6c68444bdd6887809da4a94742c16f27"
     }
   ]
 }
