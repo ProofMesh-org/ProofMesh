@@ -682,6 +682,7 @@ impl fmt::Debug for HostConfig {
             .field("member_tokens", &self.member_tokens)
             .field("pg_schema", &self.pg_schema)
             .field("pg_max_connections", &self.pg_max_connections)
+            .field("pg_read_max_connections", &self.pg_read_max_connections)
             .field("pg_statement_timeout", &self.pg_statement_timeout)
             .field("backend", &self.backend)
             .field("reclaim_interval", &self.reclaim_interval)

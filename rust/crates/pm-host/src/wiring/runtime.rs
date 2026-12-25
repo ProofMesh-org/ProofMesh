@@ -29,7 +29,9 @@ async fn build_with_github(
     let wired = match &config.database_url {
         Some(dsn) => {
             let mcp_config = load_mcp_config(config)?;
-            let pool = PgPoolHandle::connect(&pool_config(config, dsn))
+            let mut pg_pool_config = pool_config(config, dsn);
+            pg_pool_config.read_max_connections = config.pg_read_max_connections;
+            let pool = PgPoolHandle::connect(&pg_pool_config)
                 .await
                 .map_err(|error| format!("failed to connect to PostgreSQL: {error}"))?;
             let channel = queue_channel_for_schema(config.pg_schema.as_deref());

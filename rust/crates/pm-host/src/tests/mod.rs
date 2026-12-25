@@ -100,6 +100,7 @@ fn unwired_config() -> HostConfig {
         member_tokens: Vec::new(),
         pg_schema: None,
         pg_max_connections: 8,
+        pg_read_max_connections: None,
         pg_statement_timeout: None,
         backend: "lean".to_string(),
         reclaim_interval: Duration::from_secs(5),
