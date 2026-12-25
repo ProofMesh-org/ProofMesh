@@ -163,6 +163,9 @@ fn decode_tool_json(resp: &Value) -> Value {
     serde_json::from_str(text).unwrap_or_else(|e| panic!("invalid JSON {text:?}: {e}"))
 }
 
+#[path = "pg_replan_lifecycle/task_status.rs"]
+mod task_status;
+
 #[tokio::test]
 async fn bare_reset_replays_after_a_new_claim_and_checks_new_operations() {
     let Some((pool, cleanup)) = fixture().await else {

@@ -1,43 +1,26 @@
 //! #1225: task state and merge generation must follow the graph in the same transaction.
-use pm_data::{
-    NodeWriteRepository, PgPoolConfig, PgPoolHandle, PgRepositories, PlannerWriteRepository,
-};
-use pm_domain::{
-    ApplyReplanDecompositionRequest, ChildNodeSpec, ClaimNodeRequest, CommitVerifiedProofRequest,
-    DomainError, PlannerActor, ResetNodeReplanRequest,
-};
+use super::*;
+use pm_data::PlannerWriteRepository;
+use pm_domain::{ChildNodeSpec, CommitVerifiedProofRequest, ResetNodeReplanRequest};
 
-#[path = "common/test_schema.rs"]
-mod test_schema;
-
-async fn fixture() -> Option<(String, String, PgPoolHandle)> {
-    let Ok(dsn) = std::env::var("PROOFMESH_DATABASE_URL") else {
-        assert_ne!(
-            std::env::var("PROOFMESH_REQUIRE_PG_TEST").as_deref(),
-            Ok("1")
-        );
-        return None;
-    };
-    let schema = test_schema::create_and_migrate(&dsn, "pm_replan_status").await;
-    let pool = PgPoolHandle::connect(&PgPoolConfig::new(&dsn).with_schema(&schema))
-        .await
-        .unwrap();
+async fn task_fixture() -> Option<(PgPoolHandle, Cleanup)> {
+    let (pool, cleanup) = fixture().await?;
     sqlx::query(
         "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,owner_planner,merge_version)
-         VALUES ('task','Demo','True','[]','lean','owner',1)",
+         VALUES ('task','Demo','theorem goal : True','[]','lean','owner',1)",
     )
     .execute(pool.pool())
     .await
     .unwrap();
     sqlx::query(
         "INSERT INTO nodes(task_id,node_id,parent_node_id,statement,imports,status,glue_proof,verified_body)
-         VALUES ('task','root',NULL,'True','[]','DECOMPOSED','by trivial',NULL),
+         VALUES ('task','root',NULL,'theorem goal : True','[]','DECOMPOSED','by trivial',NULL),
                 ('task','kept','root','True','[]','VERIFIED',NULL,'by trivial')",
     )
     .execute(pool.pool())
     .await
     .unwrap();
-    Some((dsn, schema, pool))
+    Some((pool, cleanup))
 }
 
 #[derive(Clone, Copy)]
@@ -59,29 +42,30 @@ async fn replan(repo: &PgRepositories, change: Change<'_>) -> Result<(), DomainE
         };
         repo.replan_node(&planner, &req).await?;
     } else {
-        let mut req = ApplyReplanDecompositionRequest {
-            target_node_id: "root".into(),
-            expected_version: None,
-            keep_children: vec!["kept".into()],
-            shared_child_ids: vec![],
-            children: vec![],
-            glue_proof: "by exact kept".into(),
-            glue_helpers: String::new(),
-            parent_imports: vec![],
-            proposal_id: None,
-            reviewer: None,
-            review_note: String::new(),
-            now: 99.,
-        };
+        let mut children = Vec::new();
         if let Change::Add(id) = change {
-            req.children.push(ChildNodeSpec {
+            children.push(ChildNodeSpec {
                 node_id: id.into(),
                 statement: "True".into(),
                 difficulty: "normal".into(),
                 ..Default::default()
             });
         }
-        repo.apply_replan_decomposition(&planner, &req).await?;
+        let api = Arc::new(MockTrustedApi::passing());
+        let bridge = Arc::new(ExternalVerifierBridge::new(repo.clone(), api));
+        PlannerWriteService::new(repo.clone())
+            .with_external_verifier(bridge)
+            .execute_replan_decomposition(
+                &planner,
+                "root",
+                vec!["kept".into()],
+                vec![],
+                children,
+                "by exact kept".into(),
+                String::new(),
+                99.,
+            )
+            .await?;
     }
     Ok(())
 }
@@ -119,7 +103,7 @@ async fn claim_and_verify(repo: &PgRepositories, id: &str) {
 
 #[tokio::test]
 async fn replan_reopens_terminal_tasks_and_advances_once_when_ready() {
-    let Some((dsn, schema, pool)) = fixture().await else {
+    let Some((pool, cleanup)) = task_fixture().await else {
         return;
     };
     let repo = PgRepositories::new(pool.clone());
@@ -158,7 +142,7 @@ async fn replan_reopens_terminal_tasks_and_advances_once_when_ready() {
         }
     }
     pool.close().await;
-    test_schema::drop(&dsn, &schema).await;
+    cleanup.finish().await;
 }
 
 async fn snapshot(pool: &PgPoolHandle) -> serde_json::Value {
@@ -173,7 +157,7 @@ async fn snapshot(pool: &PgPoolHandle) -> serde_json::Value {
 
 #[tokio::test]
 async fn archive_and_failed_task_update_leave_the_graph_unchanged() {
-    let Some((dsn, schema, pool)) = fixture().await else {
+    let Some((pool, cleanup)) = task_fixture().await else {
         return;
     };
     let repo = PgRepositories::new(pool.clone());
@@ -207,12 +191,12 @@ async fn archive_and_failed_task_update_leave_the_graph_unchanged() {
         assert_eq!(snapshot(&pool).await, previous);
     }
     pool.close().await;
-    test_schema::drop(&dsn, &schema).await;
+    cleanup.finish().await;
 }
 
 #[tokio::test]
 async fn replan_preserves_dispatch_policy_and_standby() {
-    let Some((dsn, schema, pool)) = fixture().await else {
+    let Some((pool, cleanup)) = task_fixture().await else {
         return;
     };
     let repo = PgRepositories::new(pool.clone());
@@ -234,5 +218,5 @@ async fn replan_preserves_dispatch_policy_and_standby() {
         assert_eq!(state, (expected.into(), 0));
     }
     pool.close().await;
-    test_schema::drop(&dsn, &schema).await;
+    cleanup.finish().await;
 }
