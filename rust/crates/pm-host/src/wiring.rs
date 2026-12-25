@@ -93,6 +93,11 @@ impl<R, S> RegistryService<R, S> {
     pub(crate) fn live_in_flight_len(&self) -> usize {
         self.live_coalescer.in_flight_len()
     }
+
+    #[cfg(test)]
+    pub(crate) fn invalidate_live_coalescer(&self) {
+        self.live_coalescer.invalidate();
+    }
 }
 
 mod adapters;

@@ -97,18 +97,18 @@ where
         }
         auth.authorize(route)?;
 
-        let load = self.registry.live.cluster_live_sections(
-            auth,
-            now,
-            public,
-            host_started_at,
-            online_window_seconds,
-            sections,
-        );
         // Anonymous variants must never share a validator or a cached body.
         let index = live_sections_index(sections);
         let started = std::time::Instant::now();
         if !auth.authenticated() {
+            let load = self.registry.live.cluster_live_sections(
+                auth,
+                now,
+                public,
+                host_started_at,
+                online_window_seconds,
+                sections,
+            );
             let cache = &self.public_live_cache[index];
             let (snapshot, hit) = cache.get_or_load(load).await?;
             emit_live_cache_checkpoint(started, hit, cache.ttl.as_secs_f64(), "public_cache");
@@ -135,6 +135,31 @@ where
         } else {
             PrivateScope::SharedMember
         };
+        // For `SharedMember` flights, project with a member-less, non-admin
+        // `AuthContext` (`prover`, never `planner` which is host-admin when
+        // `member_id` is `None`) so a concurrent `reload_model_tiers` adding a
+        // personal override for the flight leader mid-I/O can never leak that
+        // override into coalesced followers.
+        let shared_member_auth;
+        let load_auth = if matches!(scope, PrivateScope::SharedMember) {
+            shared_member_auth = AuthContext {
+                member_id: None,
+                roles: BTreeSet::from(["prover".to_string()]),
+                primary_role: Some("prover".to_string()),
+                ..Default::default()
+            };
+            &shared_member_auth
+        } else {
+            auth
+        };
+        let load = self.registry.live.cluster_live_sections(
+            load_auth,
+            now,
+            public,
+            host_started_at,
+            online_window_seconds,
+            sections,
+        );
         let key = LiveCoalesceKey {
             sections_index: index as u8,
             tier_digest: tier_snapshot.digest.clone(),
