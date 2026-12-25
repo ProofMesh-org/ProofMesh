@@ -49,7 +49,9 @@ jobs:
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     outputs:
+      repo: ${{ steps.project.outputs.repo }}
       revision: ${{ steps.project.outputs.revision }}
+      manifest_sha256: ${{ steps.project.outputs.manifest_sha256 }}
     steps:
       - name: Require the promotion workflow on the default branch first
         env:
@@ -62,12 +64,19 @@ jobs:
           candidate_blob=$(gh api "$workflow?ref=$GITHUB_SHA" --jq .sha)
           test -n "$default_blob" && test "$default_blob" = "$candidate_blob" || {
             echo '::error::Release the matching promotion workflow on the default branch before tagging'; exit 1; }
-      - name: Pin the public Goldbach project for both architectures
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Resolve pinned Goldbach baseline from release.json
         id: project
         run: |
-          revision=$(git ls-remote --exit-code https://github.com/CGandGameEngineLearner/goldbach-proofs.git refs/heads/main | cut -f1)
-          [[ "$revision" =~ ^[0-9a-f]{40}$ ]]
+          set -euo pipefail
+          repo=$(jq -er '.goldbach_baseline.repo | select(. == "ProofMesh-org/goldbach-proofs" or . == "CGandGameEngineLearner/goldbach-proofs")' deploy/production/release.json)
+          revision=$(jq -er '.goldbach_baseline.commit | select(test("^[0-9a-f]{40}$"))' deploy/production/release.json)
+          manifest_sha256=$(jq -er '.goldbach_baseline.lake_manifest_sha256 | select(test("^[0-9a-f]{64}$"))' deploy/production/release.json)
+          echo "repo=$repo" >> "$GITHUB_OUTPUT"
           echo "revision=$revision" >> "$GITHUB_OUTPUT"
+          echo "manifest_sha256=$manifest_sha256" >> "$GITHUB_OUTPUT"
 
   build:
     needs: baseline
@@ -89,10 +98,17 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: CGandGameEngineLearner/goldbach-proofs
+          repository: ${{ needs.baseline.outputs.repo }}
           ref: ${{ needs.baseline.outputs.revision }}
           path: baseline
           persist-credentials: false
+      - name: Verify pinned Goldbach lake-manifest.json digest
+        env:
+          MANIFEST_SHA256: ${{ needs.baseline.outputs.manifest_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$MANIFEST_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          printf '%s  baseline/lean/lake-manifest.json\n' "$MANIFEST_SHA256" | sha256sum -c -
       - name: Install musl toolchain for static Linux pm-worker
         run: |
           sudo apt-get update -qq
@@ -145,7 +161,9 @@ jobs:
           target: participant
           platforms: linux/${{ matrix.arch }}
           build-contexts: worker_bundle=${{ runner.temp }}/worker
-          build-args: PROJECT_REVISION=${{ needs.baseline.outputs.revision }}
+          build-args: |
+            PROJECT_REVISION=${{ needs.baseline.outputs.revision }}
+            GOLDBACH_MANIFEST_SHA256=${{ needs.baseline.outputs.manifest_sha256 }}
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
           labels: org.opencontainers.image.source=https://github.com/ProofMesh-org/ProofMesh
       - name: Record native digest

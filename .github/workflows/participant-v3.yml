@@ -45,18 +45,12 @@ jobs:
         with:
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ProofMesh-org/ProofMesh
-          ref: ff7e0eb2e5faaddbc4e914e8f45969ddd1ecc3f5
-          path: fallback
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: github.event_name == 'pull_request' || github.ref == 'refs/heads/dev'
         with:
           repository: ProofMesh-org/proofmesh-client
           # Do not dispatch a privileged workflow with a computed checkout ref.
           # test_participant_publish_channel_and_permissions checks release.json.
-          ref: 7a5f01379085db687653664431fc03d395b4b392
+          ref: c3f8c4c2c7634311c18f29d0d3996044d4e67958
           path: client
           persist-credentials: false
       - name: Resolve pinned independent ProofMesh-Verifier revision
@@ -106,9 +100,11 @@ jobs:
           install -m 0755 "$bin" "$RUNNER_TEMP/worker/${{ matrix.arch }}/pm-worker"
           install -m 0555 deploy/verifier/participant-entrypoint.sh \
             "$RUNNER_TEMP/worker/participant-entrypoint.sh"
+          project_rev=$(jq -er '.goldbach_baseline.commit | select(test("^[0-9a-f]{40}$"))' deploy/production/release.json)
           docker build --network=none --build-arg TARGETARCH=${{ matrix.arch }} \
+            --build-arg "PROJECT_REVISION=$project_rev" \
             -f deploy/verifier/Dockerfile -t "$image" "$RUNNER_TEMP/worker"
-          python scripts/e2e_participant.py --host rust/target/debug/pm-host --fallback fallback \
+          python scripts/e2e_participant.py --host rust/target/debug/pm-host \
             --verifier-server independent-verifier/target/debug/pm-verifier-server --image "$image"
       - name: Exercise the DEV installer against the same candidate
         if: github.event_name == 'pull_request' || github.ref == 'refs/heads/dev'
@@ -120,7 +116,7 @@ jobs:
           python client/scripts/check_bundle.py client/dist --dev-revision "$GITHUB_SHA"
           dev_image="ghcr.io/proofmesh-org/proofmesh-verifier:participant-v3-dev-$GITHUB_SHA"
           docker tag "$(awk '$1=="image:" {print $2}' deploy/verifier/compose.yml)" "$dev_image"
-          python scripts/e2e_participant.py --host rust/target/debug/pm-host --fallback fallback \
+          python scripts/e2e_participant.py --host rust/target/debug/pm-host \
             --client client/dist/client.pyz \
             --verifier-server independent-verifier/target/debug/pm-verifier-server \
             --image "$dev_image"
@@ -267,7 +263,9 @@ jobs:
           elif grep -Eiq 'manifest unknown|manifest_unknown|: not found$' "$RUNNER_TEMP/lookup-error"; then
             chmod 0755 worker/amd64/pm-worker worker/arm64/pm-worker
             install -m 0555 deploy/verifier/participant-entrypoint.sh worker/participant-entrypoint.sh
+            project_rev=$(jq -er '.goldbach_baseline.commit | select(test("^[0-9a-f]{40}$"))' deploy/production/release.json)
             docker buildx build --platform linux/amd64,linux/arm64 --network=none \
+              --build-arg "PROJECT_REVISION=$project_rev" \
               --label "org.opencontainers.image.revision=$GITHUB_SHA" \
               --label "org.opencontainers.image.version=${IMAGE##*:}" \
               -f deploy/verifier/Dockerfile -t "$IMAGE" --push worker

@@ -15,11 +15,13 @@ def test_participant_compose_matches_worker():
     root = Path(__file__).resolve().parents[1]
     service = yaml.safe_load((root / "deploy/verifier/compose.yml").read_text())["services"]["verifier"]
     assert service["command"] == ["--service"]
+    assert service["read_only"] is True
     assert service["cap_drop"] == ["ALL"]
     assert service["security_opt"] == ["no-new-privileges:true"]
     assert service["environment"]["PM_VERIFY_URL"].startswith("${PM_VERIFY_URL:?")
     assert service["environment"]["PM_VERIFY_WORKER_TOKEN"].startswith("${PM_VERIFY_WORKER_TOKEN:?")
-    assert service["environment"]["PM_VERIFY_WORKER_ID"].startswith("${PM_VERIFY_WORKER_ID:?")
+    assert service["environment"]["PM_VERIFY_WORKER_ID"] == "${PM_VERIFY_WORKER_ID:-}"
+    assert service["environment"]["PM_VERIFY_WORKSPACE_LOCK"] == "${PM_VERIFY_WORKSPACE_LOCK:-/tmp/proofmesh-workspace.lock}"
     assert "PROOFMESH_TOKEN" not in service["environment"]
     assert "PROOFMESH_URL" not in service["environment"]
     probe = service["healthcheck"]["test"]
@@ -621,6 +623,7 @@ def test_participant_publish_reuses_same_lineage_main_image_and_blocks_drift(tmp
 
     # Build a real git repository with the 4 verifier image input files + unrelated doc.
     (repo / "deploy/verifier").mkdir(parents=True)
+    (repo / "deploy/production").mkdir(parents=True)
     (repo / "tests/cross_repo").mkdir(parents=True)
     (repo / "docs").mkdir(parents=True)
     (repo / "worker/amd64").mkdir(parents=True)
@@ -630,6 +633,10 @@ def test_participant_publish_reuses_same_lineage_main_image_and_blocks_drift(tmp
     (repo / "deploy/verifier/Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
     (repo / "deploy/verifier/participant-entrypoint.sh").write_text("#!/bin/sh\nexec true\n", encoding="utf-8")
     (repo / "deploy/verifier/release-tag").write_text(f"{stable_tag}\n", encoding="utf-8")
+    (repo / "deploy/production/release.json").write_text(
+        json.dumps({"goldbach_baseline": {"commit": "c" * 40}}) + "\n",
+        encoding="utf-8",
+    )
     (repo / "tests/cross_repo/workbenches-v1.json").write_text('{"verifier":{"commit":"' + "a" * 40 + '"}}\n', encoding="utf-8")
     (repo / "docs/README.md").write_text("initial\n", encoding="utf-8")
 
@@ -818,3 +825,103 @@ def test_participant_publish_reuses_same_lineage_main_image_and_blocks_drift(tmp
     assert res.returncode == 0, res.stderr + res.stdout
     assert built
     assert f"digest={verified_digest}" in out
+
+
+def test_workflows_never_hardcode_raw_verifier_sha():
+    root = Path(__file__).resolve().parents[1]
+    for wf_path in sorted((root / ".github/workflows").glob("*.yml")):
+        text = wf_path.read_text(encoding="utf-8")
+        assert not re.search(
+            r"repository:\s*ProofMesh-org/ProofMesh-Verifier\b[\s\S]{0,300}?\bref:\s*[0-9a-f]{40}\b",
+            text,
+        ), f"{wf_path.name} hardcodes a raw ProofMesh-Verifier SHA"
+    bom_wf = (root / ".github/workflows/bom-drift.yml").read_text(encoding="utf-8")
+    assert "python3 deploy/production/plan.py --check-bom" in bom_wf
+    assert "cmp deploy/verifier/compose.yml" in bom_wf
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux participant image")
+def test_participant_entrypoint_requires_valid_revision_and_exports_workspace_lock(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    script = (root / "deploy/verifier/participant-entrypoint.sh").read_text(encoding="utf-8")
+    rev_file = tmp_path / ".proofmesh-revision"
+    probe = (
+        script.replace("/opt/proofmesh/pm-worker", '"$TEST_WORKER"')
+        .replace("/project/.proofmesh-revision", str(rev_file))
+    )
+    base_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k
+        not in {
+            "PM_VERIFY_PLANS",
+            "PM_VERIFY_PROJECT_REVISION",
+            "PROOFMESH_PROJECT_REVISION",
+            "PROOFMESH_IMAGE_REVISION",
+            "PM_VERIFY_WORKSPACE_LOCK",
+        }
+    }
+    base_env.update(
+        TEST_WORKER=sys.executable,
+        PM_VERIFY_LEAN_TOOLCHAIN="leanprover/lean4:v4.36.0",
+        PM_VERIFY_LAKE_MANIFEST_SHA256="a" * 64,
+    )
+
+    # Missing revision file fails closed with exit code 2 (never hashes lake-manifest.json).
+    missing = subprocess.run(
+        ["/bin/sh", "-c", probe, "entrypoint", "-c", "print('ok')"],
+        env=base_env,
+        capture_output=True,
+        text=True,
+    )
+    assert missing.returncode == 2
+    assert "missing or invalid 40-hex" in missing.stderr
+
+    # Malformed and multiline revision files or env vars fail closed with exit code 2.
+    valid_rev = "1598e3408e397d4d6598fda18ad796b9ff5eec5b"
+    for bad_text in (
+        "not-a-sha\n",
+        f"{valid_rev}\nevil\n",
+        f"{valid_rev[:20]}\n{valid_rev[20:]}",
+        f"{valid_rev}\n\n",
+    ):
+        rev_file.write_text(bad_text, encoding="utf-8")
+        bad = subprocess.run(
+            ["/bin/sh", "-c", probe, "entrypoint", "-c", "print('ok')"],
+            env=base_env,
+            capture_output=True,
+            text=True,
+        )
+        assert bad.returncode == 2, repr(bad_text)
+
+    bad_env = dict(base_env, PROOFMESH_PROJECT_REVISION=f"{valid_rev}\nevil")
+    bad_env_res = subprocess.run(
+        ["/bin/sh", "-c", probe, "entrypoint", "-c", "print('ok')"],
+        env=bad_env,
+        capture_output=True,
+        text=True,
+    )
+    assert bad_env_res.returncode == 2
+
+    # Valid 40-hex revision file succeeds and exports PM_VERIFY_WORKSPACE_LOCK.
+    rev_file.write_text(valid_rev + "\n", encoding="utf-8")
+    ok = subprocess.run(
+        [
+            "/bin/sh",
+            "-c",
+            probe,
+            "entrypoint",
+            "-c",
+            "import json, os; print(json.dumps({"
+            "'rev': os.environ.get('PM_VERIFY_PROJECT_REVISION'), "
+            "'lock': os.environ.get('PM_VERIFY_WORKSPACE_LOCK')}))",
+        ],
+        env=base_env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert json.loads(ok.stdout.strip()) == {
+        "rev": valid_rev,
+        "lock": "/tmp/proofmesh-workspace.lock",
+    }

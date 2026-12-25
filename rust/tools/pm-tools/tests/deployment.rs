@@ -60,6 +60,64 @@ fn separate_draft_service() {
         .contains(&"{$PROOFMESH_DRAFT_UPSTREAM:127.0.0.1:8792}"));
 }
 #[test]
+fn caddy_template_worker_account_and_client_contracts() {
+    let caddy = template("Caddyfile.example");
+    let worker_routes = [
+        "/v1/capacity",
+        "/v1/resource-claim",
+        "/v1/start",
+        "/v1/decline",
+        "/v1/claim",
+        "/v1/payload",
+        "/v1/runner-payload",
+        "/v1/renew",
+        "/v1/complete",
+        "/v1/enroll",
+        "/v1/draft/enroll",
+        "/v1/draft/plan",
+    ];
+    let expected_path_line = format!("path {}", worker_routes.join(" "));
+    assert_eq!(
+        caddy
+            .lines()
+            .filter(|line| line.trim() == expected_path_line)
+            .count(),
+        2,
+        "expected identical 12-route path allowlist in @workerPost and @workerNotPost"
+    );
+    assert!(caddy.contains("max_size 65536"));
+    assert!(!caddy.contains("max_size 32768"));
+    assert!(caddy.contains("header Accept *text/html*"));
+    assert!(caddy.contains("header Cache-Control \"no-store\""));
+    assert_eq!(
+        caddy
+            .lines()
+            .filter(|line| line.trim() == "header +Vary \"Accept\"")
+            .count(),
+        2
+    );
+    let client_line = caddy
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("@client path "))
+        .expect("missing @client matcher");
+    assert_eq!(client_line, "@client path /install.sh /install.ps1");
+    for retired in [
+        "/client.pyz",
+        "/client.pyz.sha256",
+        "/client-bundle.json",
+        "/.well-known/",
+    ] {
+        assert!(
+            !caddy
+                .lines()
+                .filter(|line| !line.trim_start().starts_with('#'))
+                .any(|line| line.contains(retired)),
+            "retired Host proxy path still active in Caddyfile.example: {retired}"
+        );
+    }
+}
+#[test]
 fn service_inherits_host_environment() {
     let unit = template("pm-host.service.example");
     assert!(unit.contains("EnvironmentFile=/etc/proofmesh/pm-host.env"));
@@ -491,12 +549,18 @@ fn draft_routes_and_internal_isolation() {
         assert_eq!(status, 404, "{method} {path}: {head}\n{body}");
     }
 
-    // 2. The six unified worker routes proxy POST with Authorization and Host intact.
+    // 2. All 12 unified worker routes proxy POST with Authorization and Host intact.
     for path in [
+        "/v1/capacity",
+        "/v1/resource-claim",
+        "/v1/start",
+        "/v1/decline",
         "/v1/claim",
         "/v1/payload",
+        "/v1/runner-payload",
         "/v1/renew",
         "/v1/complete",
+        "/v1/enroll",
         "/v1/draft/enroll",
         "/v1/draft/plan",
     ] {
@@ -511,8 +575,14 @@ fn draft_routes_and_internal_isolation() {
         );
     }
 
-    // 3. Non-POST methods on the five draft routes are denied with 405 and Allow: POST.
+    // 3. Non-POST methods on worker routes are denied with 405 and Allow: POST.
     for (method, path) in [
+        ("GET", "/v1/capacity"),
+        ("GET", "/v1/resource-claim"),
+        ("PUT", "/v1/start"),
+        ("DELETE", "/v1/decline"),
+        ("GET", "/v1/runner-payload"),
+        ("GET", "/v1/enroll"),
         ("GET", "/v1/draft/enroll"),
         ("HEAD", "/v1/draft/plan"),
         ("PUT", "/v1/claim"),
@@ -527,23 +597,23 @@ fn draft_routes_and_internal_isolation() {
         );
     }
 
-    // 4. Request body limit on draft routes is 32768 bytes (32 KiB).
-    let ok_payload = "x".repeat(32_768);
+    // 4. Request body limit on worker routes is 65536 bytes (64 KiB, MAX_BODY_BYTES).
+    let ok_payload = "x".repeat(65_536);
     let req_ok = format!(
         "POST /v1/draft/enroll HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok_payload}",
         ok_payload.len()
     );
     let (status, head, body) = send(addr, &req_ok);
-    assert_eq!(status, 200, "32768B draft body: {head}\n{body}");
-    assert_eq!(body, format!("draft:POST:/v1/draft/enroll::{addr}:32768"));
+    assert_eq!(status, 200, "65536B worker body: {head}\n{body}");
+    assert_eq!(body, format!("draft:POST:/v1/draft/enroll::{addr}:65536"));
 
-    let too_big = "x".repeat(32_769);
+    let too_big = "x".repeat(65_537);
     let req_big = format!(
         "POST /v1/draft/enroll HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{too_big}",
         too_big.len()
     );
     let (status, head, _) = send(addr, &req_big);
-    assert_eq!(status, 413, "32769B draft body must fail with 413: {head}");
+    assert_eq!(status, 413, "65537B worker body must fail with 413: {head}");
 
     // 5. Non-allowlisted /v1/* paths (internal Host queue/stats/admin endpoints) return 404.
     for path in [
@@ -551,6 +621,7 @@ fn draft_routes_and_internal_isolation() {
         "/v1/other",
         "/v1/enqueue",
         "/v1/enqueue-lean",
+        "/v1/enqueue-runner",
         "/v1/status",
         "/v1/stats",
         "/v1/workers/unquarantine",

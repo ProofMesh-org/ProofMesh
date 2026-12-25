@@ -77,16 +77,81 @@ def test_cluster_gate_retries_only_one_timeout(monkeypatch):
 
 def test_production_contract():
     pins = plan.plan(ROOT)
+    wb = json.loads((ROOT / "tests/cross_repo/workbenches-v1.json").read_text(encoding="utf-8"))
+    assert pins["verifier"] == wb["verifier"]["commit"]
     assert pins["image"].endswith((ROOT / "deploy/verifier/release-tag").read_text().strip())
     workflow = yaml.load((ROOT / ".github/workflows/production.yml").read_text(), Loader=yaml.BaseLoader)
     assert workflow["on"]["push"]["branches"] == ["main"]
     assert workflow["permissions"] == {"contents": "read"}
     jobs = workflow["jobs"]
+    assert jobs["plan"]["outputs"]["verifier"] == "${{ steps.plan.outputs.verifier }}"
     assert jobs["publish"]["environment"] == "production"
     assert "github.event_name == 'push'" in jobs["publish"]["if"]
     assert "release-gate" in jobs["publish"]["needs"]
     assert set(jobs["release-gate"]["needs"]) == {"core", "rust", "integration", "web"}
     assert set(jobs["integration"]["needs"]) == {"plan", "host", "client"}
+
+
+def test_plan_check_bom_rejects_drift(tmp_path):
+    for rel in (
+        "deploy/production/release.json",
+        "deploy/verifier/release-tag",
+        "deploy/verifier/compose.yml",
+        "tests/cross_repo/workbenches-v1.json",
+        ".github/workflows/participant-v3.yml",
+        ".github/workflows/participant-image.yml",
+        ".github/workflows/workbench-cross-repo.yml",
+    ):
+        dst = tmp_path / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes((ROOT / rel).read_bytes())
+
+    assert plan.check_bom(tmp_path)["verifier"] == plan.plan(tmp_path)["verifier"]
+
+    # 1. Verifier commit mismatch between release.json and workbenches-v1.json.
+    wb_path = tmp_path / "tests/cross_repo/workbenches-v1.json"
+    orig_wb = wb_path.read_text(encoding="utf-8")
+    wb = json.loads(orig_wb)
+    wb["verifier"]["commit"] = "0" * 40
+    wb_path.write_text(json.dumps(wb), encoding="utf-8")
+    with pytest.raises(ValueError, match="workbenches-v1.json verifier.commit"):
+        plan.check_bom(tmp_path)
+    wb_path.write_text(orig_wb, encoding="utf-8")
+
+    # 2. Floating goldbach-proofs refs/heads/main in participant-image.yml.
+    pimg_path = tmp_path / ".github/workflows/participant-image.yml"
+    orig_pimg = pimg_path.read_text(encoding="utf-8")
+    pimg_path.write_text(
+        orig_pimg + "\n# git ls-remote https://github.com/ProofMesh-org/goldbach-proofs.git refs/heads/main\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="floating goldbach-proofs"):
+        plan.check_bom(tmp_path)
+    pimg_path.write_text(orig_pimg, encoding="utf-8")
+
+    # 3. Hardcoded ProofMesh-Verifier 40-hex ref in workbench-cross-repo.yml (even across comments).
+    wcr_path = tmp_path / ".github/workflows/workbench-cross-repo.yml"
+    orig_wcr = wcr_path.read_text(encoding="utf-8")
+    wcr_path.write_text(
+        orig_wcr.replace(
+            "ref: ${{ steps.verifier.outputs.sha }}",
+            "# comment\n          ref: " + "3" * 40,
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="resolve ProofMesh-Verifier from workbenches-v1.json"):
+        plan.check_bom(tmp_path)
+    wcr_path.write_text(orig_wcr, encoding="utf-8")
+
+    # 4. Invalid goldbach_baseline repo in release.json.
+    rel_path = tmp_path / "deploy/production/release.json"
+    orig_rel = rel_path.read_text(encoding="utf-8")
+    rel = json.loads(orig_rel)
+    rel["goldbach_baseline"]["repo"] = "evil-org/goldbach-proofs"
+    rel_path.write_text(json.dumps(rel), encoding="utf-8")
+    with pytest.raises(ValueError, match="invalid goldbach_baseline pin"):
+        plan.check_bom(tmp_path)
+    rel_path.write_text(orig_rel, encoding="utf-8")
 
 
 def test_delivery_release_uses_a_separate_kit_and_explicit_smoke():

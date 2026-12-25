@@ -44,7 +44,7 @@ pub fn build_router(state: AppState) -> Router {
         );
     app = app.route(
         "/auth/github/account",
-        axum::routing::get(routes::github::session).post(routes::github::account),
+        axum::routing::get(routes::github::account_get).post(routes::github::account),
     );
     if state.web.is_some() {
         app = app

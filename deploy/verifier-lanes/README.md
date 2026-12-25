@@ -25,7 +25,7 @@
 | BUILD_L2 | build-l2 | module_build | 独立基线、`modules` 白名单，环境以 `:build-l2` 结束 |
 | CERTIFICATE | certificate | certificate | 预编译的 Mathlib、定义模块和真实 `.lake/build/bin/checklemma` |
 
-在计算节点将对应版本和缓存部署到 `/srv/pm-lean/<实例>`。预热 Lake，逐项验证 `.proofmesh-revision`、`lake-manifest.json`、`lean-toolchain` 和已安装工具的来源。项目目录需为真实目录，源码、基线文件、工具和依赖由运维持有，服务账户可读且不可修改，工具可执行。构建的输出目录按档专用，不能共享、复用其他身份拥有的构建树或向其中链接外部目录。详情见[执行端部署说明](https://github.com/ProofMesh-org/ProofMesh-Verifier/blob/35a5658651c3c3fe3991e3e410a39fc730867005/docs/TRUSTED_LEAN_LANES.md)。
+在计算节点将对应版本和缓存部署到 `/srv/pm-lean/<实例>`。预热 Lake，逐项验证 `.proofmesh-revision`、`lake-manifest.json`、`lean-toolchain` 和已安装工具的来源。项目目录需为真实目录，源码、基线文件、工具和依赖由运维持有，服务账户可读且不可修改，工具可执行。构建的输出目录按档专用，不能共享、复用其他身份拥有的构建树或向其中链接外部目录。详情见[执行端部署说明](https://github.com/ProofMesh-org/ProofMesh-Verifier/blob/8326f0fa2203b42ac2ff0449cdf1d2b36f32a991/docs/TRUSTED_LEAN_LANES.md)。
 
 在可信管理机的私有目录生成环境文件。每个项目独立保管一份密钥。也可由机密管理系统按同一 JSON 格式提供每档三个独立的 32 字节随机值，用小写十六进制表示，依次用于提交、执行和回执。
 

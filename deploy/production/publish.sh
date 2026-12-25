@@ -104,7 +104,9 @@ if [[ "$NEW_IMAGE" == true && "$previous" != "$GITHUB_SHA" ]]; then
     install -m 0755 "$stage/worker/pm-worker" "$work/docker-worker/amd64/pm-worker"
     install -m 0755 candidate/production-worker-arm64/pm-worker "$work/docker-worker/arm64/pm-worker"
     install -m 0555 deploy/verifier/participant-entrypoint.sh "$work/docker-worker/participant-entrypoint.sh"
+    project_rev=$(jq -er '.goldbach_baseline.commit | select(test("^[0-9a-f]{40}$"))' deploy/production/release.json)
     docker buildx build --network=none --platform linux/amd64,linux/arm64 \
+      --build-arg "PROJECT_REVISION=$project_rev" \
       --label "org.opencontainers.image.revision=$GITHUB_SHA" \
       -f deploy/verifier/Dockerfile -t "$IMAGE" --push "$work/docker-worker"
   fi

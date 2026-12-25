@@ -697,7 +697,9 @@ impl<R: AccountAdminRepository> GitHubAccountService<R> {
             .map_err(DataError::into_domain)?;
         let record = verifier
             .ok_or_else(|| DomainError::Forbidden("GitHub login expired or already used".into()))?;
-        let (verifier, next) = record.split_once('\n').unwrap_or((&record, "/"));
+        let (verifier, next) = record
+            .split_once('\n')
+            .unwrap_or((&record, "/auth/github/account#welcome"));
         web::validate_next(next)?;
         Ok((verifier.into(), next.into()))
     }

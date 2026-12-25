@@ -6,7 +6,7 @@ use crate::{
 use axum::{
     body::to_bytes,
     extract::{Request, State},
-    http::{header, HeaderValue, StatusCode},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     response::Response,
 };
 use pm_domain::{format_github_web_cookie, GITHUB_FLOW_TTL_SECS, GITHUB_SESSION_TTL_SECS};
@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 
 const STATE: &str = "__Host-proofmesh_state";
 const AUTH_JSON_LIMIT: usize = 16 * 1024;
+pub(crate) const DEFAULT_OAUTH_NEXT: &str = "/auth/github/account#welcome";
 
 fn service(state: &AppState) -> Result<&dyn WebFlow, ApiError> {
     state
@@ -75,7 +76,9 @@ fn redirect(location: &str) -> Result<Response, ApiError> {
 pub async fn start(State(state): State<AppState>, req: Request) -> Result<Response, ApiError> {
     let flow = service(&state)?;
     let pairs = parse_pairs(req.uri())?;
-    let next = param(&pairs, "next")?.unwrap_or("/");
+    let next = param(&pairs, "next")?
+        .filter(|v| !v.is_empty())
+        .unwrap_or(DEFAULT_OAUTH_NEXT);
     if !super::account::allow_attempt(&state, &req) {
         return Err(ApiError::new(
             StatusCode::TOO_MANY_REQUESTS,
@@ -124,6 +127,51 @@ pub async fn session(State(state): State<AppState>, req: Request) -> Result<Resp
     Ok(super::json_response(
         &json!({"login":login,"bound":bound.unwrap_or(false)}),
     ))
+}
+
+fn accepts_media_type(headers: &HeaderMap, media_type: &str) -> bool {
+    headers
+        .get_all(header::ACCEPT)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|raw| raw.split(','))
+        .any(|item| {
+            let mut parts = item.split(';').map(str::trim);
+            parts
+                .next()
+                .is_some_and(|k| k.eq_ignore_ascii_case(media_type))
+                && !parts.any(|p| {
+                    p.strip_prefix("q=")
+                        .or_else(|| p.strip_prefix("Q="))
+                        .and_then(|q| q.trim().parse::<f32>().ok())
+                        .is_some_and(|q| q <= 0.0)
+                })
+        })
+}
+
+fn prefers_html(headers: &HeaderMap) -> bool {
+    accepts_media_type(headers, "text/html") && !accepts_media_type(headers, "application/json")
+}
+
+pub async fn account_get(
+    State(state): State<AppState>,
+    req: Request,
+) -> Result<Response, ApiError> {
+    let _ = service(&state)?;
+    if prefers_html(req.headers()) {
+        let mut r = super::json_response(&json!({
+            "error": "not_acceptable",
+            "message": "GET /auth/github/account with Accept: text/html must be served by proofmesh-web"
+        }));
+        *r.status_mut() = StatusCode::NOT_ACCEPTABLE;
+        r.headers_mut()
+            .insert(header::VARY, HeaderValue::from_static("Accept"));
+        return Ok(r);
+    }
+    let mut r = session(State(state), req).await?;
+    r.headers_mut()
+        .insert(header::VARY, HeaderValue::from_static("Accept"));
+    Ok(r)
 }
 
 pub async fn logout(State(state): State<AppState>, req: Request) -> Result<Response, ApiError> {
@@ -331,5 +379,24 @@ mod tests {
             HeaderValue::from_static("https://evil.example"),
         );
         assert!(check_same_origin_headers(Some(expected), &cookie_cross_origin).is_err());
+    }
+
+    #[test]
+    fn prefers_html_negotiates_accept_header() {
+        let accept = |values: &[&str]| {
+            let mut headers = HeaderMap::new();
+            for value in values {
+                headers.append(header::ACCEPT, HeaderValue::from_str(value).unwrap());
+            }
+            prefers_html(&headers)
+        };
+        assert!(accept(&["text/html"]));
+        assert!(accept(&["text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"]));
+        assert!(accept(&["TEXT/HTML; charset=utf-8"]));
+        assert!(!accept(&[]));
+        assert!(!accept(&["*/*"]));
+        assert!(!accept(&["application/json"]));
+        assert!(!accept(&["text/html;q=0"]));
+        assert!(!accept(&["text/html, application/json"]));
     }
 }

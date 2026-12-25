@@ -15,7 +15,7 @@ Host 负责接收交付、冻结工单和研究台清单、派发以及核对回
 
 ## 准备队列
 
-每档单独部署受信 `pm-verifier-server` 和 `pm-worker --service`。按 [执行端要求](https://github.com/ProofMesh-org/ProofMesh-Verifier/blob/35a5658651c3c3fe3991e3e410a39fc730867005/docs/TRUSTED_LEAN_LANES.md) 固定环境、工具和数据目录。先用合成样例验证成功、失败及错误基线的行为，再允许项目交付进入队列。草稿池的在线人数不能用作专用档位的容量证明。
+每档单独部署受信 `pm-verifier-server` 和 `pm-worker --service`。按 [执行端要求](https://github.com/ProofMesh-org/ProofMesh-Verifier/blob/8326f0fa2203b42ac2ff0449cdf1d2b36f32a991/docs/TRUSTED_LEAN_LANES.md) 固定环境、工具和数据目录。先用合成样例验证成功、失败及错误基线的行为，再允许项目交付进入队列。草稿池的在线人数不能用作专用档位的容量证明。
 
 | 档位 | 清单中的 `auto_verify_capability` | 交付和环境 |
 | --- | --- | --- |
