@@ -79,6 +79,10 @@ def check_bom(root):
             r"\bref:\s*[0-9a-f]{40}\b[\s\S]{0,300}?repository:\s*ProofMesh-org/ProofMesh-Verifier\b",
             wcr,
         )
+        or re.search(
+            r"ProofMesh-org/ProofMesh-Verifier(?:\.git)?\b[^\n]{0,120}\b[0-9a-f]{40}\b",
+            wcr,
+        )
     ):
         raise ValueError("workbench-cross-repo.yml must resolve ProofMesh-Verifier from workbenches-v1.json")
     return pins

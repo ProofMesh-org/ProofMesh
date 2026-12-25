@@ -129,14 +129,21 @@ def test_plan_check_bom_rejects_drift(tmp_path):
         plan.check_bom(tmp_path)
     pimg_path.write_text(orig_pimg, encoding="utf-8")
 
-    # 3. Hardcoded ProofMesh-Verifier 40-hex ref in workbench-cross-repo.yml (even across comments).
+    # 3. Hardcoded ProofMesh-Verifier 40-hex ref in workbench-cross-repo.yml (fetch or checkout).
     wcr_path = tmp_path / ".github/workflows/workbench-cross-repo.yml"
     orig_wcr = wcr_path.read_text(encoding="utf-8")
+    assert 'ProofMesh-Verifier.git "$sha"' in orig_wcr
     wcr_path.write_text(
         orig_wcr.replace(
-            "ref: ${{ steps.verifier.outputs.sha }}",
-            "# comment\n          ref: " + "3" * 40,
+            'ProofMesh-Verifier.git "$sha"',
+            "ProofMesh-Verifier.git " + "3" * 40,
         ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="resolve ProofMesh-Verifier from workbenches-v1.json"):
+        plan.check_bom(tmp_path)
+    wcr_path.write_text(
+        orig_wcr + "\n# repository: ProofMesh-org/ProofMesh-Verifier\n# comment\n# ref: " + "3" * 40 + "\n",
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match="resolve ProofMesh-Verifier from workbenches-v1.json"):
