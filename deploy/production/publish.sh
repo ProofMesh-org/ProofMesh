@@ -6,6 +6,7 @@ set -euo pipefail
 : "${DEPLOY_KEY:?}" "${KNOWN_HOSTS:?}" "${DEPLOY_HOST:?}" "${DEPLOY_USER:?}" "${CLIENT_TOKEN:?}"
 [[ "$DEPLOY_USER" =~ ^[a-z_][a-z0-9_-]*$ && "$DEPLOY_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
 work=$(mktemp -d "$RUNNER_TEMP/release.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
 umask 077
 printf '%s\n' "$DEPLOY_KEY" > "$work/key"
 printf '%s\n' "$KNOWN_HOSTS" > "$work/hosts"

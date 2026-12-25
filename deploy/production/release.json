@@ -1,8 +1,8 @@
 {
   "schema_version": 2,
-  "client": "c3f8c4c2c7634311c18f29d0d3996044d4e67958",
-  "web": "0b148b2ee09fb49943c45d24f083edba29065155",
-  "verifier": "8326f0fa2203b42ac2ff0449cdf1d2b36f32a991",
+  "client": "4f3d98c7681451ee243dcaa54e78b6c595857208",
+  "web": "401d8548785bb82e4d72d267e96f4c1e99315d08",
+  "verifier": "7f850e442b0786e39deb678f8c51d3d31b409af3",
   "goldbach_baseline": {
     "repo": "ProofMesh-org/goldbach-proofs",
     "commit": "1598e3408e397d4d6598fda18ad796b9ff5eec5b",
