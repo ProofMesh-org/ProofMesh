@@ -7,6 +7,7 @@ scripts/e2e_participant.py	participant_e2e	#499/#505	Pure Rust participant end-t
 scripts/e2e_project_workbenches.py	participant_e2e	#886	Replace with native Rust cross-repo harness after #886 P0-A/D stabilization
 scripts/e2e_verifier_lanes.py	participant_e2e	#985	Replace when a native harness covers five queues, per-project isolation and signed shadow reconciliation
 scripts/e2e_verifier_recovery.py	participant_e2e	#890/#505	Retire after a native verifier rehearsal covers lost acknowledgements, Caddy cutover and worker retries
+tests/closure_e2e.py	participant_e2e	#1138	Retire when native Rust tests start both verifier lanes and isolated PostgreSQL for closure reconciliation
 tests/test_cross_repo_pin.py	legacy_test	#886	Retire once P0-A cross-repo harness moves to native pm-tools
 tests/test_image_pull_preflight.py	legacy_test	#499	Equivalent Rust contract coverage and pytest retirement review
 tests/test_participant_compose.py	legacy_test	#499	Equivalent Rust contract coverage and pytest retirement review

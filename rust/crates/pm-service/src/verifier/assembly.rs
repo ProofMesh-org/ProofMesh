@@ -14,7 +14,7 @@
 
 mod merge;
 use crate::mcp::skeleton::{check_scoped_fragment, validate_module_names, visible_lean_source};
-pub use merge::assemble_task;
+pub use merge::{assemble_closure, assemble_task};
 use pm_domain::{
     ChildNodeSpec, DecompositionVerificationContext, DomainError, LeafDependencyStatement,
     LeafVerificationContext,

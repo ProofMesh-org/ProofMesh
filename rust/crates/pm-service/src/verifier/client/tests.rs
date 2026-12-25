@@ -131,6 +131,53 @@ fn spawn_scripted_http_server(
 }
 
 #[test]
+fn closure_pass_requires_bound_plan_static_worker_and_artifact_digest() {
+    let mut req = sample_request();
+    req.capability = "lean4:closure-v1".into();
+    let key = "closure-fixture-receipt-secret-0123456789";
+    let mut receipt = serde_json::to_value(&req).unwrap();
+    receipt["lease_id"] = json!("lease-0000000000000001");
+    receipt["worker_id"] = json!("closure-1");
+    receipt["epoch"] = json!(1);
+    receipt["attempt"] = json!(1);
+    receipt["outcome"] = json!("passed");
+    receipt["trusted"] = json!(true);
+    receipt["detail"] = json!(format!("sha256:{}", "b".repeat(64)));
+    let view = sign_view(&req, &receipt, key);
+    assert!(matches!(
+        verify_signed_status(&view, &req, &[key], "closure-1").unwrap(),
+        TrustedJobStatus::Completed { verified: true, .. }
+    ));
+    assert!(verify_signed_status(&view, &req, &[key], "*").is_err());
+    for (field, value) in [
+        ("work_version", json!(2)),
+        ("content_sha256", json!("c".repeat(64))),
+        ("environment_id", json!("other")),
+        ("epoch", json!(0)),
+    ] {
+        let mut stale = receipt.clone();
+        stale[field] = value;
+        let view = sign_view(&req, &stale, key);
+        assert!(verify_signed_status(&view, &req, &[key], "closure-1").is_err());
+    }
+    for detail in [
+        Value::Null,
+        json!("sha256:abc"),
+        json!(format!("sha256:{}", "z".repeat(64))),
+    ] {
+        receipt["detail"] = detail;
+        let view = sign_view(&req, &receipt, key);
+        assert!(matches!(
+            verify_signed_status(&view, &req, &[key], "closure-1").unwrap(),
+            TrustedJobStatus::Completed {
+                verified: false,
+                ..
+            }
+        ));
+    }
+}
+
+#[test]
 fn verifies_signed_receipt_key_rotation_and_rejects_tampering() {
     let req = sample_request();
     let mut receipt = serde_json::to_value(&req).unwrap();

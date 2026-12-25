@@ -395,7 +395,14 @@ pub fn verify_signed_status(
 
     let verified = match (outcome.as_str(), trusted, failure_class.as_deref()) {
         // Lab Runner passes are valid experiment outcomes, not verified proofs.
-        ("passed", true, None) => super::is_lean_l1_capability(&expected_request.capability),
+        ("passed", true, None) => {
+            super::is_lean_l1_capability(&expected_request.capability)
+                || (expected_request.capability == "lean4:closure-v1"
+                    && receipt["detail"]
+                        .as_str()
+                        .and_then(|d| d.strip_prefix("sha256:"))
+                        .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())))
+        }
         ("failed", true, Some("proof_rejected")) => false,
         ("not_run", false, None)
         | ("infra_fault", _, Some("resource_limit" | "timeout" | "environment")) => false,
