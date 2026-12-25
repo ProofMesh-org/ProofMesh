@@ -27,12 +27,12 @@ use crate::workbench::{
 };
 use pm_data::{DataError, McpProverRepository, NodeWriteRepository};
 use pm_domain::{
-    clean_planner_text, ClaimNextNodeRequest, ClaimNodeRequest,
-    CommitDecompositionRequest, DomainError, EnqueueVerificationJobRequest, ListNotesQuery,
-    ModuleSolvability, NodeSummaryRecord, OverviewNegativeCacheRecord, OverviewNodeRecord,
-    PostNoteRequest, PublicVerificationJobRecord, RenewLeaseRequest, ReportFailureRequest,
-    ReportPresenceRequest, SaveCheckpointRequest, SearchVerifiedLemmasQuery,
-    TaskFailureClassRecord, TaskOverviewBundle, TaskSolvability, TaskSummaryRecord, HOST_VERSION,
+    clean_planner_text, ClaimNextNodeRequest, ClaimNodeRequest, CommitDecompositionRequest,
+    DomainError, EnqueueVerificationJobRequest, ListNotesQuery, ModuleSolvability,
+    NodeSummaryRecord, OverviewNegativeCacheRecord, OverviewNodeRecord, PostNoteRequest,
+    PublicVerificationJobRecord, RenewLeaseRequest, ReportFailureRequest, ReportPresenceRequest,
+    SaveCheckpointRequest, SearchVerifiedLemmasQuery, TaskFailureClassRecord, TaskOverviewBundle,
+    TaskSolvability, TaskSummaryRecord, HOST_VERSION,
 };
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};

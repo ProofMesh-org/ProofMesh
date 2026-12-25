@@ -4,16 +4,17 @@
 //! to authoritative `pm_work_items.spec` (never trusting author-submitted
 //! `frozen_statement` or author-expanded `allowed_imports`).
 
-use super::{
-    assemble_glue_obligation, normalize_statement, spec_string_array, AssembledLeanLeaf,
-};
+use super::{assemble_glue_obligation, normalize_statement, spec_string_array, AssembledLeanLeaf};
 use crate::mcp::skeleton::validate_module_names;
 use pm_domain::{
     ChildNodeSpec, DecompositionVerificationContext, DomainError, LeafVerificationContext,
 };
 use serde_json::Value;
 
-fn parse_string_list(value: Option<&Value>, label: &str) -> Result<Option<Vec<String>>, DomainError> {
+fn parse_string_list(
+    value: Option<&Value>,
+    label: &str,
+) -> Result<Option<Vec<String>>, DomainError> {
     let Some(raw) = value else {
         return Ok(None);
     };

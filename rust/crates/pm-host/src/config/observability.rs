@@ -3,8 +3,7 @@
 use std::path::PathBuf;
 
 use pm_domain::checkpoint::{
-    CHECKPOINT_ENABLED_ENV, CHECKPOINT_PATH_ENV, CHECKPOINT_SLOW_MS_ENV,
-    DEFAULT_CHECKPOINT_SLOW_MS,
+    CHECKPOINT_ENABLED_ENV, CHECKPOINT_PATH_ENV, CHECKPOINT_SLOW_MS_ENV, DEFAULT_CHECKPOINT_SLOW_MS,
 };
 
 /// Normalized observability and local archive configuration parsed from env.

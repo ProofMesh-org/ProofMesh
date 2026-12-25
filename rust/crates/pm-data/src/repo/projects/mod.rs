@@ -241,10 +241,7 @@ async fn execute(
             .await?;
             if matches!(
                 action,
-                Bind(..)
-                    | DispatchGuard(..)
-                    | ReleaseDispatchGuard(..)
-                    | RecordSettlement(..)
+                Bind(..) | DispatchGuard(..) | ReleaseDispatchGuard(..) | RecordSettlement(..)
             ) && !owner.eq_ignore_ascii_case(actor)
             {
                 return Err(forbidden("project_owner_required"));

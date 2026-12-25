@@ -655,7 +655,8 @@ impl PlannerWriteRepository for PgRepositories {
             for node in locked_nodes {
                 let node_id: String = node.try_get("node_id").map_err(map_sqlx)?;
                 let paused_now: i32 = node.try_get("dispatch_paused").map_err(map_sqlx)?;
-                let node_origin: String = node.try_get("dispatch_pause_origin").map_err(map_sqlx)?;
+                let node_origin: String =
+                    node.try_get("dispatch_pause_origin").map_err(map_sqlx)?;
                 if paused_now != 0 && node_origin == origin {
                     sqlx::query("UPDATE nodes SET dispatch_paused=0, pause_reason='', pause_category='', dispatch_pause_origin='' WHERE node_id=$1")
                         .bind(&node_id).execute(&mut *tx).await.map_err(map_sqlx)?;

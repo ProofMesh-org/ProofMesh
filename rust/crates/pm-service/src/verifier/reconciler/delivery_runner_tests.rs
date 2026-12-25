@@ -341,7 +341,11 @@ async fn project_scoped_runner_bridge_dispatches_runner_v1_and_skips_missing_spe
             .unwrap()
             .outcomes
             .get(&("proj-runner".into(), "del-run".into())),
-        Some(&("completed".into(), "unverified".into(), Some("passed".into())))
+        Some(&(
+            "completed".into(),
+            "unverified".into(),
+            Some("passed".into())
+        ))
     );
 }
 
@@ -353,32 +357,36 @@ async fn v4_l1_glue_delivery_dispatches_via_lean_and_settles_completed_unverifie
     })
     .to_string();
     let repo = DeliveryMemRepo::default();
-    repo.0.lock().unwrap().deliveries.push(DeliveryVerificationCandidate {
-        project_id: "proj-lean".into(),
-        delivery_id: "del-glue".into(),
-        work_id: "w-glue".into(),
-        work_version: 1,
-        current_work_version: 1,
-        bench_id: crate::verifier::LEAN4_BENCH_ID.into(),
-        manifest_version: "0.1.0".into(),
-        delivery_kind: "decomposition".into(),
-        capability: "lean4:l1-glue".into(),
-        environment_id: String::new(),
-        verifier_request_id: String::new(),
-        verifier_request_json: None,
-        delivery_content_sha256: hex::encode(Sha256::digest(glue_content.as_bytes())),
-        verifier_content_sha256: None,
-        dispatch_state: "pending_dispatch".into(),
-        content: glue_content,
-        work_spec: json!({
-            "frozen_statement": "theorem goal_parent : True",
-            "imports": ["Init"],
-            "allowed_imports": ["Init"]
-        }),
-        work_status: "SUBMITTED".into(),
-        review_status: "pending".into(),
-        bench_enabled: true,
-    });
+    repo.0
+        .lock()
+        .unwrap()
+        .deliveries
+        .push(DeliveryVerificationCandidate {
+            project_id: "proj-lean".into(),
+            delivery_id: "del-glue".into(),
+            work_id: "w-glue".into(),
+            work_version: 1,
+            current_work_version: 1,
+            bench_id: crate::verifier::LEAN4_BENCH_ID.into(),
+            manifest_version: "0.1.0".into(),
+            delivery_kind: "decomposition".into(),
+            capability: "lean4:l1-glue".into(),
+            environment_id: String::new(),
+            verifier_request_id: String::new(),
+            verifier_request_json: None,
+            delivery_content_sha256: hex::encode(Sha256::digest(glue_content.as_bytes())),
+            verifier_content_sha256: None,
+            dispatch_state: "pending_dispatch".into(),
+            content: glue_content,
+            work_spec: json!({
+                "frozen_statement": "theorem goal_parent : True",
+                "imports": ["Init"],
+                "allowed_imports": ["Init"]
+            }),
+            work_status: "SUBMITTED".into(),
+            review_status: "pending".into(),
+            bench_enabled: true,
+        });
 
     let api = Arc::new(ScopedApi {
         cap: "lean4:l1-glue".into(),
@@ -410,7 +418,11 @@ async fn v4_l1_glue_delivery_dispatches_via_lean_and_settles_completed_unverifie
             .unwrap()
             .outcomes
             .get(&("proj-lean".into(), "del-glue".into())),
-        Some(&("completed".into(), "unverified".into(), Some("passed".into())))
+        Some(&(
+            "completed".into(),
+            "unverified".into(),
+            Some("passed".into())
+        ))
     );
 }
 

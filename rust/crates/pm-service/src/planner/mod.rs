@@ -923,7 +923,9 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
             return Err(DomainError::BadRequest("node_id is required".into()));
         }
         if req.failure_id <= 0 {
-            return Err(DomainError::BadRequest("failure_id must be a positive integer".into()));
+            return Err(DomainError::BadRequest(
+                "failure_id must be a positive integer".into(),
+            ));
         }
         let trimmed = req.review_note.trim();
         if trimmed.is_empty() || trimmed.len() > 2048 {
@@ -938,7 +940,9 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
             review_note: trimmed.to_string(),
             now: req.now,
         };
-        self.repo.review_count_counterexample(actor, &normalized).await
+        self.repo
+            .review_count_counterexample(actor, &normalized)
+            .await
     }
 }
 

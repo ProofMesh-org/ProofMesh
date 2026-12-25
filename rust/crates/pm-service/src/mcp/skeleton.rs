@@ -90,9 +90,7 @@ fn is_valid_scope_name(name: &str) -> bool {
         && name.len() <= 128
         && name.split('.').all(|part| {
             let mut chars = part.chars();
-            chars
-                .next()
-                .is_some_and(|c| c.is_alphabetic() || c == '_')
+            chars.next().is_some_and(|c| c.is_alphabetic() || c == '_')
                 && chars.all(|c| c.is_alphanumeric() || matches!(c, '_' | '\''))
         })
 }

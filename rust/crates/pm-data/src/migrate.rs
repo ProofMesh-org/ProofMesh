@@ -573,23 +573,26 @@ mod tests {
     #[test]
     fn wave4_drop_migrations_retain_score_ledger_and_base_replay() {
         let bundle = sample_bundle();
-        let by_version: BTreeMap<i32, &SchemaMigrationDefinition> = bundle
-            .migrations
-            .iter()
-            .map(|m| (m.version, m))
-            .collect();
+        let by_version: BTreeMap<i32, &SchemaMigrationDefinition> =
+            bundle.migrations.iter().map(|m| (m.version, m)).collect();
 
         let m36 = by_version
             .get(&36)
             .expect("migration 36 drop-node-summary-changes");
         assert_eq!(m36.name, "drop-node-summary-changes");
-        assert!(m36.sql.contains("DROP TABLE IF EXISTS node_summary_changes"));
+        assert!(m36
+            .sql
+            .contains("DROP TABLE IF EXISTS node_summary_changes"));
 
         let m37 = by_version
             .get(&37)
             .expect("migration 37 drop-retired-legacy-tables");
         assert_eq!(m37.name, "drop-retired-legacy-tables");
-        for tbl in ["failure_evidence", "proposal_attempts", "submission_attempts"] {
+        for tbl in [
+            "failure_evidence",
+            "proposal_attempts",
+            "submission_attempts",
+        ] {
             assert!(
                 m37.sql.contains(&format!("DROP TABLE IF EXISTS {tbl}")),
                 "migration 37 missing drop for {tbl}"

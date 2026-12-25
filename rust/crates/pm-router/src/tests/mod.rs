@@ -513,13 +513,20 @@ impl PlannerControlService for StubPlanner {
         req: &pm_domain::ReviewCountCounterexampleRequest,
     ) -> Result<pm_domain::ReviewCountCounterexampleResult, DomainError> {
         if req.failure_id <= 0 {
-            return Err(DomainError::BadRequest("failure_id must be a positive integer".into()));
+            return Err(DomainError::BadRequest(
+                "failure_id must be a positive integer".into(),
+            ));
         }
         Ok(pm_domain::ReviewCountCounterexampleResult {
             node_id: req.node_id.clone(),
             version: 1,
             failure_id: req.failure_id,
-            disposition: if req.confirm { "CONFIRMED" } else { "DISMISSED" }.into(),
+            disposition: if req.confirm {
+                "CONFIRMED"
+            } else {
+                "DISMISSED"
+            }
+            .into(),
             status: if req.confirm { "NEEDS_REPLAN" } else { "OPEN" }.into(),
         })
     }

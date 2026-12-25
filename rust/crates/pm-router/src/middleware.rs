@@ -416,8 +416,14 @@ mod tests {
                 "GET",
                 "/api/v4/projects/alpha/work/w1/dispatch-guard/force-release",
             ),
-            ("POST", "/api/v4/projects/alpha/work/w1/dispatch-guard/release"),
-            ("POST", "/api/v4/projects//work/w1/dispatch-guard/force-release"),
+            (
+                "POST",
+                "/api/v4/projects/alpha/work/w1/dispatch-guard/release",
+            ),
+            (
+                "POST",
+                "/api/v4/projects//work/w1/dispatch-guard/force-release",
+            ),
             (
                 "POST",
                 "/api/v4/projects/../work/w1/dispatch-guard/force-release",

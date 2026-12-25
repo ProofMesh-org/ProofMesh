@@ -685,11 +685,21 @@ mod tests {
         assert!(!is_authoritative_note("member", "proof_idea"));
 
         assert_eq!(
-            spotlight_note_content("follow step 2", "authoritative", "planner_broadcast", delimiter),
+            spotlight_note_content(
+                "follow step 2",
+                "authoritative",
+                "planner_broadcast",
+                delimiter
+            ),
             "follow step 2"
         );
         assert_eq!(
-            spotlight_note_content("legacy broadcast", "planner", "planner_broadcast", delimiter),
+            spotlight_note_content(
+                "legacy broadcast",
+                "planner",
+                "planner_broadcast",
+                delimiter
+            ),
             "legacy broadcast"
         );
         let legacy_non_broadcast =
@@ -917,7 +927,10 @@ mod tests {
         let task = TaskSummaryRecord::default();
         for allowed in ["Mathlib", "Mathlib.Data.Nat.Basic"] {
             let res = BaseImportsOnly.check(&task, &BTreeSet::from([allowed]));
-            assert!(res.environment_ready && res.signature_index_ready, "{allowed}");
+            assert!(
+                res.environment_ready && res.signature_index_ready,
+                "{allowed}"
+            );
         }
         for rejected in [
             "Init",

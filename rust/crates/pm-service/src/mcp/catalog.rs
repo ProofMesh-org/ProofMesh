@@ -355,7 +355,8 @@ pub const LEGACY_TOOL_ALIASES: &[LegacyToolAlias] = &[
     },
     LegacyToolAlias {
         legacy_name: "review_count_counterexample",
-        canonical_replacement: "HTTP POST /api/tasks/{task_id}/nodes/{node_id}/review-count-counterexample",
+        canonical_replacement:
+            "HTTP POST /api/tasks/{task_id}/nodes/{node_id}/review-count-counterexample",
         min_role: "planner",
         known_callers: "legacy Planner scripts",
         retirement_target: "v4.1",

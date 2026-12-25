@@ -523,12 +523,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         }
         let updated = self
             .repo
-            .attach_external_job_request(
-                &job_id,
-                &lean_payload.request.request_id,
-                &req_json,
-                now,
-            )
+            .attach_external_job_request(&job_id, &lean_payload.request.request_id, &req_json, now)
             .await
             .map_err(DataError::into_domain)?
             .unwrap_or(reserved.record);

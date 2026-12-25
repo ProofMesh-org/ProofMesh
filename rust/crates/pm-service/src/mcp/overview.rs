@@ -721,9 +721,11 @@ pub(super) fn build_task_overview_payload(
             grh_imports.insert("ResearchSupport.GRH");
         }
         !grh_imports.is_empty()
-            && grh_imports
-                .iter()
-                .any(|&m| evidence.check(&summary_record, &BTreeSet::from([m])).environment_ready)
+            && grh_imports.iter().any(|&m| {
+                evidence
+                    .check(&summary_record, &BTreeSet::from([m]))
+                    .environment_ready
+            })
     });
     if let Some(grh) = build_grh_support(&t.allowed_imports, grh_verifier_ready) {
         overview["grh_support"] = grh;
@@ -781,7 +783,10 @@ mod tests {
             &access,
             100.0,
         );
-        assert_eq!(mock_unobserved["pending_proposals"][0]["glue_check"], "MOCK_CHECKED");
+        assert_eq!(
+            mock_unobserved["pending_proposals"][0]["glue_check"],
+            "MOCK_CHECKED"
+        );
         assert!(mock_unobserved["grh_support"]["verifier_ready_observed"].is_null());
         let usage = mock_unobserved["grh_support"]["usage"].as_str().unwrap();
         assert!(!usage.contains("check_exploration"));
@@ -797,7 +802,10 @@ mod tests {
             &access,
             100.0,
         );
-        assert_eq!(lean_observed_ready["pending_proposals"][0]["glue_check"], "LEAN_CHECKED");
+        assert_eq!(
+            lean_observed_ready["pending_proposals"][0]["glue_check"],
+            "LEAN_CHECKED"
+        );
         assert_eq!(
             lean_observed_ready["grh_support"]["verifier_ready_observed"],
             json!(true)

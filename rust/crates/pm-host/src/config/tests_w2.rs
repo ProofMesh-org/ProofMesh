@@ -188,10 +188,12 @@ fn observability_config_validates_archive_and_budget() {
         ("PROOFMESH_ARCHIVE_BUDGET_BYTES", "8192"),
         ("PROOFMESH_EVENT_CONSUMER", "1"),
     ]);
-    let obs =
-        ObservabilityConfig::from_lookup(|k| ok_map.get(k).map(|v| (*v).to_owned())).unwrap();
+    let obs = ObservabilityConfig::from_lookup(|k| ok_map.get(k).map(|v| (*v).to_owned())).unwrap();
     assert!(obs.checkpoint_enabled);
-    assert_eq!(obs.checkpoint_path, Some(PathBuf::from("/tmp/pm-ckpt.jsonl")));
+    assert_eq!(
+        obs.checkpoint_path,
+        Some(PathBuf::from("/tmp/pm-ckpt.jsonl"))
+    );
     assert_eq!(obs.checkpoint_slow_ms, 350.0);
     assert_eq!(obs.archive_dir, Some(PathBuf::from("/tmp/pm-archive")));
     assert_eq!(obs.archive_budget_bytes, Some(8192));

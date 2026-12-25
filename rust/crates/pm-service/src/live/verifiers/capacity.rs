@@ -19,10 +19,7 @@ fn supports(worker: &Value, lane: &str) -> bool {
             .is_some_and(|kinds| kinds.iter().any(|kind| kind == lane));
     }
     if let Some(capability) = worker.get("capability") {
-        return capability
-            .as_str()
-            .and_then(capacity_lane_for_capability)
-            == Some(lane);
+        return capability.as_str().and_then(capacity_lane_for_capability) == Some(lane);
     }
     draft_lane && worker["participant_shared_drafts"] == true
 }

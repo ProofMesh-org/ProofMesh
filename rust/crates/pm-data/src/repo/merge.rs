@@ -275,9 +275,8 @@ impl PgRepositories {
     ) -> Result<(), DataError> {
         let attempt_i64 = i64::try_from(attempt)
             .map_err(|_| DataError::InvalidInput("merge retry attempt out of range".into()))?;
-        let next_i64 = i64::try_from(next_attempt.min(i64::MAX as u64)).map_err(|_| {
-            DataError::InvalidInput("next merge retry attempt out of range".into())
-        })?;
+        let next_i64 = i64::try_from(next_attempt.min(i64::MAX as u64))
+            .map_err(|_| DataError::InvalidInput("next merge retry attempt out of range".into()))?;
         let mut tx = self.pool.begin_read_write().await?;
         lock_task_merge_retry(&mut tx, task_id).await?;
         sqlx::query(

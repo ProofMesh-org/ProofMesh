@@ -477,9 +477,7 @@ pub(crate) fn parse_delivery_verifiers(
             let cap = nonempty(lookup, &format!("{prefix}CAPABILITY"))
                 .filter(|c| !c.starts_with("lean4:") && is_valid_verifier_identifier(c))
                 .ok_or_else(|| {
-                    format!(
-                        "{prefix}CAPABILITY must be a valid non-lean4 protocol identifier"
-                    )
+                    format!("{prefix}CAPABILITY must be a valid non-lean4 protocol identifier")
                 })?;
             if primary_cap == Some(cap.as_str()) {
                 return Err(format!("{name} is already handled by the primary verifier"));

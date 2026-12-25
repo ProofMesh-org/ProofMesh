@@ -3,9 +3,7 @@
 use super::{contract_identifier, ExternalVerifierBridge};
 use crate::verifier::{
     client::{TrustedJobStatus, VerifierRequestEnvelope},
-    lanes::{
-        assemble_delivery_lean, assemble_delivery_runner, build_tier, is_specialized_lean,
-    },
+    lanes::{assemble_delivery_lean, assemble_delivery_runner, build_tier, is_specialized_lean},
 };
 use pm_data::ExternalVerifierRepository;
 use pm_domain::{DeliveryVerificationCandidate, DomainError};

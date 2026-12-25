@@ -11,6 +11,7 @@ import argparse
 from contextlib import ExitStack
 import hashlib
 import json
+import os
 from pathlib import Path
 import secrets
 import shutil
@@ -84,6 +85,7 @@ class Queue:
             PM_VERIFY_HEARTBEAT_FILE=str(self.state / "heartbeat"),
             PM_VERIFY_LEAN_TOOLCHAIN=PIN, PM_VERIFY_PROJECT_REVISION="a" * 40,
             PM_VERIFY_LAKE_MANIFEST_SHA256=sha((project / "lake-manifest.json").read_bytes()),
+            PM_VERIFY_SANDBOX=os.environ.get("PM_VERIFY_SANDBOX", "unsafe-none"),
         )
         fixtures = args.verifier / "rust/crates/pm-executor/tests/fixtures"
         if lane.startswith("BUILD"):

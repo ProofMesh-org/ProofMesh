@@ -391,7 +391,9 @@ mod tests {
             prefers_html(&headers)
         };
         assert!(accept(&["text/html"]));
-        assert!(accept(&["text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"]));
+        assert!(accept(&[
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+        ]));
         assert!(accept(&["TEXT/HTML; charset=utf-8"]));
         assert!(!accept(&[]));
         assert!(!accept(&["*/*"]));

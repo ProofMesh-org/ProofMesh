@@ -7,9 +7,7 @@ mod external_verifier;
 mod goldbach;
 mod live_cache;
 mod merge;
-pub use merge::{
-    MergeLockGuard, MergeNode, MergeRetryRecord, MergeTask, MergeTaskRepository,
-};
+pub use merge::{MergeLockGuard, MergeNode, MergeRetryRecord, MergeTask, MergeTaskRepository};
 mod nodes;
 mod planner;
 mod projects;

@@ -659,7 +659,10 @@ mod tests {
             "A",
             &"a".repeat(128),
         ] {
-            assert!(is_valid_protocol_identifier(valid), "expected valid: {valid:?}");
+            assert!(
+                is_valid_protocol_identifier(valid),
+                "expected valid: {valid:?}"
+            );
         }
         for invalid in [
             "",

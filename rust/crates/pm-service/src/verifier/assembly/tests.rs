@@ -302,7 +302,9 @@ fn strict_import_allowlist_and_unified_proof_body_frame_guards() {
 
     // Explicit `Init` allowlist rejects implicit Mathlib/Main/Statements/Lib.*/New.*.
     let init_only = BTreeSet::from(["Init".to_owned()]);
-    assert!(validate_imports_against_allowlist(&BTreeSet::from(["Init".into()]), &init_only).is_ok());
+    assert!(
+        validate_imports_against_allowlist(&BTreeSet::from(["Init".into()]), &init_only).is_ok()
+    );
     for module in ["Mathlib", "Main", "Statements", "Lib.A", "New.B", "Std"] {
         assert!(
             validate_imports_against_allowlist(&BTreeSet::from([module.into()]), &init_only)
@@ -313,8 +315,15 @@ fn strict_import_allowlist_and_unified_proof_body_frame_guards() {
 
     // Explicit `Main` allows Lib.* and New.* but not Mathlib; explicit `ResearchSupport.GRH` allows GRHSource.*.
     let main_only = BTreeSet::from(["Main".to_owned()]);
-    assert!(validate_imports_against_allowlist(&BTreeSet::from(["Lib.X".into(), "New.Y".into()]), &main_only).is_ok());
-    assert!(validate_imports_against_allowlist(&BTreeSet::from(["Mathlib".into()]), &main_only).is_err());
+    assert!(validate_imports_against_allowlist(
+        &BTreeSet::from(["Lib.X".into(), "New.Y".into()]),
+        &main_only
+    )
+    .is_ok());
+    assert!(
+        validate_imports_against_allowlist(&BTreeSet::from(["Mathlib".into()]), &main_only)
+            .is_err()
+    );
 
     // C-026: proof_body itself enforces unified frame-stack & scope.rs guards (not only helpers).
     let ctx = LeafVerificationContext {

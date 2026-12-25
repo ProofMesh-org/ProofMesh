@@ -155,11 +155,7 @@ pub fn assemble_delivery_runner(
             "invalid work_spec.runner_v1.timeout_secs".into(),
         ));
     };
-    let limits = validate_resource_limits(
-        runner
-            .get("resource_limits")
-            .unwrap_or(&Value::Null),
-    )?;
+    let limits = validate_resource_limits(runner.get("resource_limits").unwrap_or(&Value::Null))?;
     let Some(locked_params) = runner.get("params").and_then(Value::as_object) else {
         return Err(DomainError::BadRequest(
             "work_spec.runner_v1.params must be a JSON object".into(),

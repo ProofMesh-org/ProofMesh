@@ -93,7 +93,8 @@ async fn build_with_github(
             let verifier_pool_client = registry.live.verifier_pool_client();
             let live_import_evidence: Option<Arc<dyn pm_service::workbench::ImportEvidence>> =
                 verifier_pool_client.as_ref().map(|pool| {
-                    Arc::new(pool.import_evidence()) as Arc<dyn pm_service::workbench::ImportEvidence>
+                    Arc::new(pool.import_evidence())
+                        as Arc<dyn pm_service::workbench::ImportEvidence>
                 });
             if let Some(evidence) = live_import_evidence.clone() {
                 registry = registry.with_import_evidence(evidence);
@@ -345,8 +346,8 @@ async fn build_with_github(
             });
             let default_wake = verifier_bridge.map(|(_, _, wake)| wake);
             if default_wake.is_some() || !project_wakes.is_empty() {
-                projects_svc = projects_svc.with_on_delivery_submitted(Arc::new(
-                    move |project_id: &str| {
+                projects_svc =
+                    projects_svc.with_on_delivery_submitted(Arc::new(move |project_id: &str| {
                         if let Some(wakes) = project_wakes.get(project_id) {
                             for wake in wakes {
                                 wake.notify_one();
@@ -355,8 +356,7 @@ async fn build_with_github(
                         if let Some(wake) = &default_wake {
                             wake.notify_one();
                         }
-                    },
-                ));
+                    }));
             }
             let projects = Arc::new(projects_svc);
             let planner_svc = Arc::new(

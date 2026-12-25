@@ -195,9 +195,7 @@ pub(crate) async fn execute<R: NodeWriteRepository + McpProverRepository>(
                 latest: false,
                 public_only: false,
                 unread_only,
-                member: recipient
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned),
+                member: recipient.filter(|s| !s.is_empty()).map(str::to_owned),
                 record_delivery: true,
             };
             let (rows, schedule) = service
@@ -215,9 +213,7 @@ pub(crate) async fn execute<R: NodeWriteRepository + McpProverRepository>(
         }
         "acknowledge_global_notice" => {
             let Some(recipient) = session.notice_recipient() else {
-                return Err(
-                    DomainError::Forbidden("a member identity is required".into()).into(),
-                );
+                return Err(DomainError::Forbidden("a member identity is required".into()).into());
             };
             let id = require_positive_notice_id(args)?;
             service
@@ -229,16 +225,17 @@ pub(crate) async fn execute<R: NodeWriteRepository + McpProverRepository>(
         }
         "publish_global_notice" => {
             let params = parse_publish_notice_params(actor, args, now)?;
-            let notice = service
-                .repo
-                .publish_global_notice(&params)
-                .await
-                .map_err(|e| match e {
-                    DataError::Conflict(msg) if msg == "invalid notice time window" => {
-                        DomainError::BadRequest(msg)
-                    }
-                    other => other.into_domain(),
-                })?;
+            let notice =
+                service
+                    .repo
+                    .publish_global_notice(&params)
+                    .await
+                    .map_err(|e| match e {
+                        DataError::Conflict(msg) if msg == "invalid notice time window" => {
+                            DomainError::BadRequest(msg)
+                        }
+                        other => other.into_domain(),
+                    })?;
             Some(notice_wire_json(&notice))
         }
         "revoke_global_notice" => {

@@ -403,7 +403,10 @@ fn word_patterns(idents: &[&str]) -> Vec<(String, Regex)> {
         .iter()
         .map(|ident| {
             let expr = format!(r"\b{ident}\b");
-            ((*ident).to_owned(), Regex::new(&expr).expect("valid ident pattern"))
+            (
+                (*ident).to_owned(),
+                Regex::new(&expr).expect("valid ident pattern"),
+            )
         })
         .collect()
 }
@@ -412,8 +415,7 @@ fn host_data_module_patterns(modules: &[&str]) -> Vec<(String, Regex)> {
     modules
         .iter()
         .map(|module| {
-            let expr =
-                format!(r"(?:^|[^A-Za-z0-9_])pm_data\s*::(?:\s*\{{[^;]*\b|\s*){module}\b");
+            let expr = format!(r"(?:^|[^A-Za-z0-9_])pm_data\s*::(?:\s*\{{[^;]*\b|\s*){module}\b");
             (
                 format!("pm_data::{module}"),
                 Regex::new(&expr).expect("valid host data module pattern"),
@@ -495,8 +497,7 @@ fn check(root: &Path) -> Result<Vec<String>, String> {
             {
                 continue;
             }
-            let text =
-                fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+            let text = fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
             for ident in scan_source(&text, &patterns) {
                 errors.push(format!(
                     "{path_str} references forbidden concrete pm-data type '{ident}'"
@@ -519,8 +520,7 @@ fn check(root: &Path) -> Result<Vec<String>, String> {
             {
                 continue;
             }
-            let text =
-                fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+            let text = fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
             for ident in scan_source(&text, &patterns) {
                 errors.push(format!(
                     "{path_str} calls forbidden pm-data business module '{ident}' (route via pm-service)"
@@ -840,7 +840,9 @@ fn self_test() -> Result<(), Box<dyn std::error::Error>> {
         .iter()
         .any(|e| e.contains("forbidden pm-data business module 'pm_data::event_outbox'"))
     {
-        return Err("missed pm-host multiline grouped pm_data::{event_outbox::...} violation".into());
+        return Err(
+            "missed pm-host multiline grouped pm_data::{event_outbox::...} violation".into(),
+        );
     }
     fs::write(
         &host_src,

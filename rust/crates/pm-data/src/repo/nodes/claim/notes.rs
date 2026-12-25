@@ -23,12 +23,11 @@ pub(crate) async fn post_note(
     .bind(&req.task_id)
     .execute(&mut *tx)
     .await?;
-    let task_row = sqlx::query(
-        "SELECT owner_planner, co_planners FROM tasks WHERE task_id = $1 FOR SHARE",
-    )
-    .bind(&req.task_id)
-    .fetch_optional(&mut *tx)
-    .await?;
+    let task_row =
+        sqlx::query("SELECT owner_planner, co_planners FROM tasks WHERE task_id = $1 FOR SHARE")
+            .bind(&req.task_id)
+            .fetch_optional(&mut *tx)
+            .await?;
     let Some(task_row) = task_row else {
         return Err(DataError::NotFound(format!("task {}", req.task_id)));
     };

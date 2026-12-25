@@ -28,11 +28,7 @@ impl TaskRepository for OverviewStubRepo {
     ) -> Result<Vec<TaskFailureClassRecord>, DataError> {
         Ok(Vec::new())
     }
-    async fn list_task_nodes(
-        &self,
-        _: &str,
-        _: f64,
-    ) -> Result<Vec<NodeSummaryRecord>, DataError> {
+    async fn list_task_nodes(&self, _: &str, _: f64) -> Result<Vec<NodeSummaryRecord>, DataError> {
         Ok(Vec::new())
     }
     async fn list_task_notes(
@@ -107,7 +103,10 @@ async fn task_overview_includes_server_time_and_pending_proposals_for_prover_and
         primary_role: Some("prover".into()),
         ..Default::default()
     };
-    let prover_view = svc.get_task_overview(&prover, 1234.5, "T-19").await.unwrap();
+    let prover_view = svc
+        .get_task_overview(&prover, 1234.5, "T-19")
+        .await
+        .unwrap();
     assert_eq!(prover_view["server_time"], json!(1234.5));
     assert_eq!(prover_view["pending_proposals"][0]["proposal_id"], "rp-1");
     assert!(prover_view.get("merged_source").is_none());

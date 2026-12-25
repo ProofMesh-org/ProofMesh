@@ -7,9 +7,7 @@
 use super::helpers::{
     decode_external_job, record_external_verification_run, SELECT_EXTERNAL_JOB_COLUMNS,
 };
-use crate::repo::nodes::{
-    execute_commit_decomposition_in_tx, execute_commit_verified_proof_in_tx,
-};
+use crate::repo::nodes::{execute_commit_decomposition_in_tx, execute_commit_verified_proof_in_tx};
 use crate::{DataError, PgRepositories};
 use pm_domain::{
     format_decomposition_job_result, format_verified_proof_job_result, CommitDecompositionRequest,
@@ -215,8 +213,7 @@ pub(super) async fn commit_decomposition_and_complete_job(
     let commit_res = execute_commit_decomposition_in_tx(repo, commit_req, &mut sp).await;
     match commit_res {
         Ok(outcome) => {
-            let result_json =
-                format_decomposition_job_result(Ok(&outcome), verifier_worker_id);
+            let result_json = format_decomposition_job_result(Ok(&outcome), verifier_worker_id);
             if let Some(settled) = update_pending_job(&mut sp, job_id, &result_json, now).await? {
                 record_external_verification_run(&mut sp, &settled, &result_json, now).await?;
                 sp.commit().await?;

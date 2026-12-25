@@ -335,7 +335,10 @@ fn service_concrete_types_and_host_grouped_data_modules_are_blocked() {
     fs::write(&service, "use pm_data::PgPoolHandle;\n").unwrap();
     let (code, _, err) = run();
     assert_eq!(code, 1);
-    assert!(err.contains("forbidden concrete pm-data type 'PgPoolHandle'"), "{err}");
+    assert!(
+        err.contains("forbidden concrete pm-data type 'PgPoolHandle'"),
+        "{err}"
+    );
     fs::write(
         &service,
         "#[cfg(test)]\nmod tests { use pm_data::PgRepositories; }\npub fn ok() {}\n",

@@ -354,10 +354,7 @@ mod tests {
             &self,
             request: &VerifierRequestEnvelope,
         ) -> Result<TrustedJobStatus, DomainError> {
-            self.polled
-                .lock()
-                .unwrap()
-                .push(request.request_id.clone());
+            self.polled.lock().unwrap().push(request.request_id.clone());
             self.polls
                 .lock()
                 .unwrap()
@@ -450,7 +447,10 @@ mod tests {
             .unwrap();
         assert_eq!(api.polled.lock().unwrap().len(), 3);
         assert!(api.polled.lock().unwrap()[2].ends_with("-1"));
-        assert_eq!(*repo.finished.lock().unwrap(), vec![("L-ha-1".into(), true)]);
+        assert_eq!(
+            *repo.finished.lock().unwrap(),
+            vec![("L-ha-1".into(), true)]
+        );
         assert!(repo.retries.lock().unwrap().is_empty());
     }
 }

@@ -429,8 +429,9 @@ pub(super) async fn take_github_device_flow(
         let roles: Vec<String> = serde_json::from_str(&roles_raw)
             .map_err(|e| DataError::Decode(format!("invalid device roles JSON: {e}")))?;
         let poll_interval_i64: i64 = r.try_get("poll_interval")?;
-        let poll_interval = u64::try_from(poll_interval_i64)
-            .map_err(|_| DataError::Decode(format!("invalid poll_interval: {poll_interval_i64}")))?;
+        let poll_interval = u64::try_from(poll_interval_i64).map_err(|_| {
+            DataError::Decode(format!("invalid poll_interval: {poll_interval_i64}"))
+        })?;
         Ok(PendingDeviceFlowRecord {
             device_code: r.try_get("device_code")?,
             roles,

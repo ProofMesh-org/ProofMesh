@@ -38,9 +38,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             };
             (role, session.auth.member_id.clone(), "member")
         };
-        let author_member = actor_member_id
-            .clone()
-            .unwrap_or_else(|| "host".into());
+        let author_member = actor_member_id.clone().unwrap_or_else(|| "host".into());
         let note = self
             .repo
             .post_note(&PostNoteRequest {
@@ -244,7 +242,10 @@ mod tests {
                 created_at: req.now,
             })
         }
-        async fn list_notes(&self, query: &ListNotesQuery) -> Result<Vec<TaskNoteRecord>, DataError> {
+        async fn list_notes(
+            &self,
+            query: &ListNotesQuery,
+        ) -> Result<Vec<TaskNoteRecord>, DataError> {
             let notes = self.notes.lock().unwrap();
             Ok(notes
                 .iter()

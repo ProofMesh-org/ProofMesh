@@ -99,7 +99,11 @@ async fn internal_verifier_quarantine_enforces_loopback_proxy_headers_maintenanc
     assert_eq!(
         call(
             app.clone(),
-            build_post(None, r#"{"worker_id":"draft-1234567890ab"}"#, Some(loopback))
+            build_post(
+                None,
+                r#"{"worker_id":"draft-1234567890ab"}"#,
+                Some(loopback)
+            )
         )
         .await
         .0,
@@ -121,11 +125,7 @@ async fn internal_verifier_quarantine_enforces_loopback_proxy_headers_maintenanc
     assert_eq!(
         call(
             app.clone(),
-            build_post(
-                Some(secret),
-                r#"{"worker_id":"../escape"}"#,
-                Some(loopback)
-            )
+            build_post(Some(secret), r#"{"worker_id":"../escape"}"#, Some(loopback))
         )
         .await
         .0,

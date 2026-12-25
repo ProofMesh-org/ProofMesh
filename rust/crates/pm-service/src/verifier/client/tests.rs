@@ -575,7 +575,8 @@ async fn http_client_same_host_plan_mode_writes_atomic_plan_and_calls_v1_enqueue
     // Comment-masked source `import Mathlib` promotes memory_mb even when allowed_imports is empty,
     // while commented-out `import Mathlib` does not, and unbalanced comments fail closed to 8192.
     let mut source_mathlib = pure_payload.clone();
-    source_mathlib.source = "/-/- -/\nimport Mathlib.Data.Nat.Basic\n-- -/\ntheorem t : True := trivial\n".into();
+    source_mathlib.source =
+        "/-/- -/\nimport Mathlib.Data.Nat.Basic\n-- -/\ntheorem t : True := trivial\n".into();
     assert!(payload_requires_mathlib(&source_mathlib));
     let mut commented_mathlib = pure_payload.clone();
     commented_mathlib.source = "-- import Mathlib\ntheorem t : True := trivial\n".into();
@@ -701,8 +702,10 @@ async fn sweep_stale_same_host_plans_cleans_404_terminal_and_tmp_while_keeping_p
         allow_sorry: false,
         submitter_member_id: None,
     };
-    let p_gone = write_same_host_lean_plan_sync(&plan_cfg, &make_payload(req_gone.clone())).unwrap();
-    let p_done = write_same_host_lean_plan_sync(&plan_cfg, &make_payload(req_done.clone())).unwrap();
+    let p_gone =
+        write_same_host_lean_plan_sync(&plan_cfg, &make_payload(req_gone.clone())).unwrap();
+    let p_done =
+        write_same_host_lean_plan_sync(&plan_cfg, &make_payload(req_done.clone())).unwrap();
     let p_pending =
         write_same_host_lean_plan_sync(&plan_cfg, &make_payload(req_pending.clone())).unwrap();
     let p_tmp = dir.join(".orphan.json.tmp-123-456-0");
@@ -795,7 +798,10 @@ async fn sweep_stale_same_host_plans_cleans_404_terminal_and_tmp_while_keeping_p
     let removed = client.sweep_stale_same_host_plans(Duration::ZERO).await;
     handle.join().unwrap();
 
-    assert_eq!(removed, 3, "must remove .tmp, 404, and terminal exhausted plans");
+    assert_eq!(
+        removed, 3,
+        "must remove .tmp, 404, and terminal exhausted plans"
+    );
     assert!(!p_tmp.exists());
     assert!(!p_gone.exists());
     assert!(!p_done.exists());

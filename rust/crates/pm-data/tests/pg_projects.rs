@@ -398,7 +398,10 @@ async fn dispatch_guard_pins_accepted_work_until_owner_releases_and_tombstones_i
     assert_eq!(acquired["guard_id"], guard_id);
     assert_eq!(acquired["active"], true);
     assert!(acquired["expires_at"].is_string());
-    let work_view = f.run("owner", Action::Work("experiment".into())).await.unwrap();
+    let work_view = f
+        .run("owner", Action::Work("experiment".into()))
+        .await
+        .unwrap();
     assert_eq!(work_view["active_dispatch_guard"]["guard_id"], guard_id);
     assert_eq!(work_view["active_dispatch_guard"]["delivery_id"], delivery);
     assert!(work_view["active_dispatch_guard"]["expires_at"].is_string());
@@ -1474,7 +1477,10 @@ async fn dispatch_guard_ttl_expiry_reclaim_force_release_and_seam05_auto_verify_
     .await
     .unwrap();
     let lean_ok = f
-        .run("owner", make_lean_guard("62112233-4455-4677-8899-aabbccddeeff"))
+        .run(
+            "owner",
+            make_lean_guard("62112233-4455-4677-8899-aabbccddeeff"),
+        )
         .await
         .unwrap();
     assert_eq!(lean_ok["active"], true);

@@ -44,7 +44,9 @@ impl ProjectApi for StubProjects {
 }
 
 fn app_with_all_w2_surfaces() -> Router {
-    let mut routes = RouteGroup::STANDARD_CORE.into_iter().collect::<BTreeSet<_>>();
+    let mut routes = RouteGroup::STANDARD_CORE
+        .into_iter()
+        .collect::<BTreeSet<_>>();
     routes.insert(RouteGroup::AdminControl);
     routes.insert(RouteGroup::Projects);
     let state = AppState::new(Arc::new(StubService {
@@ -110,8 +112,8 @@ async fn retired_certificate_route_returns_404_and_kproof_gap_query_returns_400_
 #[tokio::test]
 async fn mcp_responses_emit_x_proofmesh_tools_hash_header() {
     let app = app_with_all_w2_surfaces();
-    let expected_hash = pm_service::mcp::McpSession::from_auth(context(Some("Ada"), "prover"))
-        .tools_hash();
+    let expected_hash =
+        pm_service::mcp::McpSession::from_auth(context(Some("Ada"), "prover")).tools_hash();
 
     // Standard JSON-RPC call.
     let resp = app
@@ -130,7 +132,10 @@ async fn mcp_responses_emit_x_proofmesh_tools_hash_header() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    assert_eq!(header_text(resp.headers(), "x-proofmesh-version"), HOST_VERSION);
+    assert_eq!(
+        header_text(resp.headers(), "x-proofmesh-version"),
+        HOST_VERSION
+    );
     assert_eq!(
         header_text(resp.headers(), "x-proofmesh-tools-hash"),
         expected_hash
@@ -236,7 +241,10 @@ async fn project_roster_and_settlements_enforce_auth_and_no_store_headers() {
         .await
         .unwrap();
     assert_eq!(ok_roster.status(), StatusCode::OK);
-    assert_eq!(header_text(ok_roster.headers(), "cache-control"), "no-store");
+    assert_eq!(
+        header_text(ok_roster.headers(), "cache-control"),
+        "no-store"
+    );
     assert_eq!(
         header_text(ok_roster.headers(), "vary"),
         "Authorization, Cookie"

@@ -323,9 +323,10 @@ mod tests {
 
     #[test]
     fn lean_lanes_registry_matches_contracts_verifier_lanes_v1_json() {
-        let contract: Value =
-            serde_json::from_str(include_str!("../../../../../contracts/verifier-lanes-v1.json"))
-                .expect("valid verifier-lanes-v1.json");
+        let contract: Value = serde_json::from_str(include_str!(
+            "../../../../../contracts/verifier-lanes-v1.json"
+        ))
+        .expect("valid verifier-lanes-v1.json");
         assert_eq!(contract["schema_version"], 1);
         let json_lanes = contract["lean_lanes"].as_array().expect("lean_lanes array");
         assert_eq!(json_lanes.len(), LEAN_LANES.len());

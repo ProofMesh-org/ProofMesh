@@ -65,7 +65,9 @@ impl PlannerControlService for CounterexampleTestPlanner {
         node_id: &str,
         guidance: &str,
     ) -> Result<pm_domain::SetNodeGuidanceResult, DomainError> {
-        StubPlanner.set_node_guidance(actor, node_id, guidance).await
+        StubPlanner
+            .set_node_guidance(actor, node_id, guidance)
+            .await
     }
     async fn set_node_routing(
         &self,
@@ -99,7 +101,12 @@ impl PlannerControlService for CounterexampleTestPlanner {
             node_id: req.node_id.clone(),
             version: 2,
             failure_id: req.failure_id,
-            disposition: if req.confirm { "CONFIRMED" } else { "DISMISSED" }.into(),
+            disposition: if req.confirm {
+                "CONFIRMED"
+            } else {
+                "DISMISSED"
+            }
+            .into(),
             status: if req.confirm { "NEEDS_REPLAN" } else { "OPEN" }.into(),
         })
     }

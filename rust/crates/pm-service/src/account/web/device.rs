@@ -324,13 +324,7 @@ mod tests {
         ) -> Result<Option<Option<String>>, DataError> {
             unimplemented!()
         }
-        async fn prover_revoke(
-            &self,
-            _: &str,
-            _: &str,
-            _: &str,
-            _: f64,
-        ) -> Result<(), DataError> {
+        async fn prover_revoke(&self, _: &str, _: &str, _: &str, _: f64) -> Result<(), DataError> {
             unimplemented!()
         }
         async fn prover_pulse(
@@ -386,7 +380,10 @@ mod tests {
         ) -> Result<MemberPatRecord, DataError> {
             unimplemented!()
         }
-        async fn list_member_tokens(&self, _: f64) -> Result<Vec<AdminMemberTokenRecord>, DataError> {
+        async fn list_member_tokens(
+            &self,
+            _: f64,
+        ) -> Result<Vec<AdminMemberTokenRecord>, DataError> {
             unimplemented!()
         }
         async fn revoke_member_token(
@@ -414,11 +411,7 @@ mod tests {
         async fn manage_github(&self, _: GitHubManagement, _: f64) -> Result<Value, DataError> {
             unimplemented!()
         }
-        async fn github_activity(
-            &self,
-            _: &str,
-            _: f64,
-        ) -> Result<(Value, Vec<Value>), DataError> {
+        async fn github_activity(&self, _: &str, _: f64) -> Result<(Value, Vec<Value>), DataError> {
             unimplemented!()
         }
         async fn create_github_flow(
@@ -565,7 +558,11 @@ mod tests {
             .await
             .unwrap();
         let handle = started["device_code"].as_str().unwrap().to_string();
-        assert!(repo.flows.lock().unwrap().contains_key(&sha256_hex(&handle)));
+        assert!(repo
+            .flows
+            .lock()
+            .unwrap()
+            .contains_key(&sha256_hex(&handle)));
         assert!(!repo.flows.lock().unwrap().contains_key(&handle));
 
         // Poll too early on replica B -> slow_down + poll_interval bumped to 10s.
@@ -585,13 +582,21 @@ mod tests {
             replica_b.poll_device(handle.clone(), 1030.0).await,
             Err(DomainError::ServiceUnavailable(_))
         ));
-        assert!(repo.flows.lock().unwrap().contains_key(&sha256_hex(&handle)));
+        assert!(repo
+            .flows
+            .lock()
+            .unwrap()
+            .contains_key(&sha256_hex(&handle)));
 
         // Approved consumes row atomically and mints PAT; replay fails with 400.
         let approved = replica_a.poll_device(handle.clone(), 1045.0).await.unwrap();
         assert_eq!(approved["status"], "approved");
         assert_eq!(approved["member_id"], "octo");
-        assert!(!repo.flows.lock().unwrap().contains_key(&sha256_hex(&handle)));
+        assert!(!repo
+            .flows
+            .lock()
+            .unwrap()
+            .contains_key(&sha256_hex(&handle)));
         assert!(matches!(
             replica_b.poll_device(handle, 1050.0).await,
             Err(DomainError::BadRequest(_))

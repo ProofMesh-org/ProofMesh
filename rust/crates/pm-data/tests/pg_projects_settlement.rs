@@ -102,10 +102,7 @@ async fn project_roster_enforces_authenticated_membership_and_case_insensitive_j
 
     // Public project allows anonymous Inspect, but Roster MUST reject anonymous
     // and non-member callers even when `visibility = 'public'` (`SEAM-05`).
-    assert!(f
-        .run_as("pub-roster", None, Action::Inspect)
-        .await
-        .is_ok());
+    assert!(f.run_as("pub-roster", None, Action::Inspect).await.is_ok());
     assert!(matches!(
         f.run_as("pub-roster", None, Action::Roster).await,
         Err(DomainError::Forbidden(ref code)) if code == "named_member_required"

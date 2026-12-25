@@ -38,7 +38,10 @@ impl GoldbachEvidenceRepository for MemGoldbachRepo {
     async fn goldbach_task_exists(&self, _task_id: &str) -> Result<bool, DataError> {
         Ok(false)
     }
-    async fn goldbach_credit_rows(&self, _task_id: &str) -> Result<Vec<GoldbachCreditRow>, DataError> {
+    async fn goldbach_credit_rows(
+        &self,
+        _task_id: &str,
+    ) -> Result<Vec<GoldbachCreditRow>, DataError> {
         Ok(Vec::new())
     }
 }

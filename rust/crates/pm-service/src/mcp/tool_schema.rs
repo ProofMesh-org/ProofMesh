@@ -538,7 +538,10 @@ mod tests {
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
         }
 
-        assert_eq!(prover.tools_hash(), session("prover", Some("Bob"), false, false).tools_hash());
+        assert_eq!(
+            prover.tools_hash(),
+            session("prover", Some("Bob"), false, false).tools_hash()
+        );
         assert_ne!(prover.tools_hash(), planner_create.tools_hash());
         assert_ne!(planner_create.tools_hash(), planner_no_create.tools_hash());
         assert_ne!(prover.tools_hash(), unbound_prover.tools_hash());

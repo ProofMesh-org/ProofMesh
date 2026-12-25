@@ -296,7 +296,9 @@ fn proof_input(sub: &str) -> McpProofDispatchInput {
         submission_id: Some(sub.into()),
         explicit_submission: true,
         request_digest: "a".repeat(64),
-        payload_json: json!({"proof_body":"by decide","helpers":"","imports":["Mathlib"],"tokens":[1,2,3]}).to_string(),
+        payload_json:
+            json!({"proof_body":"by decide","helpers":"","imports":["Mathlib"],"tokens":[1,2,3]})
+                .to_string(),
         lease_ttl_seconds: 1800.0,
         now: 100.0,
     }
@@ -311,7 +313,9 @@ fn decomp_input(sub: &str) -> McpDecompositionDispatchInput {
             member_key: "Ada".into(),
             lease_epoch: Some(2),
             expected_version: None,
-            glue_proof: "by\n  have h1 : 4 = 2 + 2 := by exact micro_0123456789abcdef_1\n  exact h1.symm".into(),
+            glue_proof:
+                "by\n  have h1 : 4 = 2 + 2 := by exact micro_0123456789abcdef_1\n  exact h1.symm"
+                    .into(),
             glue_helpers: String::new(),
             parent_imports: vec![],
             children: vec![ChildNodeSpec {
@@ -420,7 +424,11 @@ async fn ambiguous_enqueue_failure_retains_reservation_while_confirmed_404_or_40
         .expect("compensating Ok attaches reservation");
     assert!(attached.pending);
     assert!(repo4.0.lock().unwrap().aborted.is_empty());
-    let stored = repo4.get_external_job(&attached.job_id).await.unwrap().unwrap();
+    let stored = repo4
+        .get_external_job(&attached.job_id)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(stored.verifier_request_id.starts_with("pmjob-"));
 
     // 5) Decomposition enqueue 503 + compensating status 503 -> retain reservation.
@@ -435,7 +443,9 @@ async fn ambiguous_enqueue_failure_retains_reservation_while_confirmed_404_or_40
     )
     .with_glue_inline_wait(Duration::ZERO);
     assert!(matches!(
-        bridge5.dispatch_mcp_decomposition(decomp_input("decomp-ambig")).await,
+        bridge5
+            .dispatch_mcp_decomposition(decomp_input("decomp-ambig"))
+            .await,
         Err(DomainError::ServiceUnavailable(_))
     ));
     assert!(repo5.0.lock().unwrap().aborted.is_empty());

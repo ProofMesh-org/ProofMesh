@@ -4,15 +4,15 @@
 //! `pm_data::reflux_congestion`, `pm_data::task_breaker`, or raw repository
 //! trait methods directly.
 
-use pm_data::{
-    DataError, GoldbachSyncHealthRepository, RefluxCongestionRepository, TaskBreakerRepository,
-};
 pub use pm_data::reflux_congestion::{
     CongestionRecord, CongestionSnapshot, DEFAULT_THRESHOLD_SECONDS,
 };
 pub use pm_data::task_breaker::{
     BreakerPassOutcome, BreakerRecord, BreakerSnapshot, DEFAULT_FALSE_THRESHOLD,
     DEFAULT_LEASE_THRESHOLD,
+};
+use pm_data::{
+    DataError, GoldbachSyncHealthRepository, RefluxCongestionRepository, TaskBreakerRepository,
 };
 use pm_domain::DomainError;
 use serde_json::Value;
@@ -59,12 +59,7 @@ impl RefluxCongestionService {
         &self,
         now: f64,
     ) -> Result<Option<CongestionSnapshot>, DomainError> {
-        if !self
-            .repo
-            .reflux_congestion_enabled()
-            .await
-            .unwrap_or(false)
-        {
+        if !self.repo.reflux_congestion_enabled().await.unwrap_or(false) {
             return Ok(None);
         }
         let threshold = self

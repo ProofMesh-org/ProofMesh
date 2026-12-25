@@ -19,7 +19,6 @@ use crate::mcp::skeleton::{
     visible_lean_source,
 };
 pub use merge::assemble_task;
-pub use v4_glue::assemble_v4_glue_delivery;
 use pm_domain::{
     ChildNodeSpec, DecompositionVerificationContext, DomainError, LeafDependencyStatement,
     LeafVerificationContext,
@@ -27,6 +26,7 @@ use pm_domain::{
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
+pub use v4_glue::assemble_v4_glue_delivery;
 
 /// Assembled Lean 4 source file, frozen theorem signature, effective imports,
 /// server-authorized allowed imports, and SHA-256 digest bound to

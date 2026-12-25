@@ -117,12 +117,9 @@ async fn connect_migration_pool(config: &PgPoolConfig) -> Result<PgPoolHandle, M
     };
     match connect {
         Ok(pool) => Ok(pool),
-        Err(pm_data::DataError::Query(message) | pm_data::DataError::InvalidInput(message)) => {
-            Err(MigrationFailure::new(
-                1,
-                format!("migration configuration error: {message}"),
-            ))
-        }
+        Err(pm_data::DataError::Query(message) | pm_data::DataError::InvalidInput(message)) => Err(
+            MigrationFailure::new(1, format!("migration configuration error: {message}")),
+        ),
         Err(error) => Err(MigrationFailure::new(
             3,
             format!("database connection failed: {error}"),

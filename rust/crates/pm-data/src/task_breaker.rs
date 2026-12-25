@@ -703,7 +703,14 @@ impl TaskBreakerRepository for crate::repo::PgRepositories {
         lease_threshold: i64,
         auto_pause: bool,
     ) -> Result<BreakerPassOutcome, DataError> {
-        run_task_breaker_pass(&self.pool, now, false_threshold, lease_threshold, auto_pause).await
+        run_task_breaker_pass(
+            &self.pool,
+            now,
+            false_threshold,
+            lease_threshold,
+            auto_pause,
+        )
+        .await
     }
 }
 

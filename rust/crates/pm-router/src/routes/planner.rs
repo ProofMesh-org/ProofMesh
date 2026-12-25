@@ -194,11 +194,7 @@ async fn read_buffered_object(request: Request) -> Result<Map<String, Value>, Ap
     Ok(map)
 }
 
-async fn handle_create_task_inner(
-    state: AppState,
-    request: Request,
-    admin_only: bool,
-) -> Response {
+async fn handle_create_task_inner(state: AppState, request: Request, admin_only: bool) -> Response {
     if let Err(err) = super::github::same_origin(&state, &request) {
         return err.into_response();
     }

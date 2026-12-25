@@ -228,7 +228,8 @@ pub(super) fn scan_stale_same_host_plans_sync(
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };
-        let is_temp = name.starts_with(".tmp-") || (name.starts_with('.') && name.contains(".tmp-"));
+        let is_temp =
+            name.starts_with(".tmp-") || (name.starts_with('.') && name.contains(".tmp-"));
         if is_temp {
             if age >= min_age && fs::remove_file(&path).is_ok() {
                 scan.removed_immediately += 1;

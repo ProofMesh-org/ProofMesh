@@ -74,10 +74,7 @@ impl ExternalVerifierRepository for DraftLeaseRepo {
     ) -> Result<ReserveExternalJobOutcome, DataError> {
         let mut state = self.0.lock().unwrap();
         // Enforce DB-level strict lease equality exactly like `external_verifier.rs:356`.
-        let holder = state
-            .leaf
-            .as_ref()
-            .and_then(|l| l.claimed_by.as_deref());
+        let holder = state.leaf.as_ref().and_then(|l| l.claimed_by.as_deref());
         if holder != Some(req.agent_id.as_str()) {
             return Err(DataError::Conflict("db lease agent_id mismatch".into()));
         }

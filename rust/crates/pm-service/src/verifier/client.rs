@@ -8,12 +8,12 @@ pub use runner::VerifierRunnerPayload;
 
 use async_trait::async_trait;
 use hmac::{Hmac, Mac};
+#[cfg(test)]
+use plans::{payload_requires_mathlib, write_same_host_lean_plan_sync};
 use plans::{
     remove_same_host_plan, same_host_plan_path, scan_stale_same_host_plans_sync,
     write_same_host_lean_plan,
 };
-#[cfg(test)]
-use plans::{payload_requires_mathlib, write_same_host_lean_plan_sync};
 use pm_domain::DomainError;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -745,9 +745,10 @@ impl ExternalVerifierApi for HttpExternalVerifier {
             return 0;
         };
         let scan_dir = plans_dir.clone();
-        let Ok(scan) =
-            tokio::task::spawn_blocking(move || scan_stale_same_host_plans_sync(&scan_dir, max_age))
-                .await
+        let Ok(scan) = tokio::task::spawn_blocking(move || {
+            scan_stale_same_host_plans_sync(&scan_dir, max_age)
+        })
+        .await
         else {
             return 0;
         };

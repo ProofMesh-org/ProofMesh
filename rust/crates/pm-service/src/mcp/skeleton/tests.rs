@@ -32,7 +32,10 @@ fn visible_lean_source_matches_basic_lean_depth_zero_third_char_rules() {
     for balanced in ["/-/-/", "/--/ body -- -/", "/- /--/ -/", "/--/- -/ -/"] {
         let vis = visible_lean_source(balanced).unwrap();
         assert_eq!(vis.len(), balanced.len(), "byte length drift on {balanced}");
-        assert!(vis.trim().is_empty(), "expected masked comment on {balanced}");
+        assert!(
+            vis.trim().is_empty(),
+            "expected masked comment on {balanced}"
+        );
     }
 
     // Unbalanced cases per Lean 4 Basic.lean:578-585

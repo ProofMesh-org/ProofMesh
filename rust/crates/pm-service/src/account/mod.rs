@@ -653,7 +653,6 @@ impl<R> GitHubAccountService<R> {
 }
 
 impl<R: AccountAdminRepository> GitHubAccountService<R> {
-
     pub async fn begin_oauth_flow(
         &self,
         next: &str,

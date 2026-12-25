@@ -205,8 +205,16 @@ fn refuses_redirect_and_invalid_target_before_launching_the_probe() {
     for (status, body, redirect) in [
         ("302 Found", "private-body", Some(location.as_str())),
         ("401 Unauthorized", "private-body", None),
-        ("200 OK", r#"{"ok":false,"version":"v","api_mode":"headless","database_backend":"postgresql"}"#, None),
-        ("200 OK", r#"{"ok":true,"version":" ","api_mode":"headless","database_backend":"postgresql"}"#, None),
+        (
+            "200 OK",
+            r#"{"ok":false,"version":"v","api_mode":"headless","database_backend":"postgresql"}"#,
+            None,
+        ),
+        (
+            "200 OK",
+            r#"{"ok":true,"version":" ","api_mode":"headless","database_backend":"postgresql"}"#,
+            None,
+        ),
         ("200 OK", r#"{"ok":true,"version":"v"}"#, None),
         ("200 OK", r#"{"component":"pm-host","version":"v"}"#, None),
         ("200 OK", "private-body", None),
