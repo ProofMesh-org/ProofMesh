@@ -2,11 +2,11 @@
 
 在同一合成项目内，成员提交 725 报告，另一名成员人工接受，规划者引用该版本创建 Lean 工作。**人工接受只允许引用。** 工作和交付的 `verification_status` 均为 `unverified`，`evidence_level` 保留作者声明。本节演示关闭自动派发时的行为。配置[独立 Verifier](VERIFIER_DELIVERY.md) 后，可按清单请求外部验证。验证不会触发官方提交。
 
-本试点使用[固定版离线契约](https://github.com/ProofMesh-org/ProofMesh/tree/0cfb48a51b2530fabc98b724879ae20004875bc5/contracts/workbench-v1)的清单。研究台经 Host 操作，不能直连 PM 库。迁移 [0016](../proofmesh/schema/sql/migrations/0016-project-workbenches.sql) 只增设项目相关表，迁移 [0018](../proofmesh/schema/sql/migrations/0018-project-visibility.sql) 为项目增加可见性字段（默认 `private`）与公开项目部分索引，迁移 [0023](../proofmesh/schema/sql/migrations/0023-project-knowledge-entries.sql) 增设跨研究台共用的 `pm_knowledge_entries` 通用知识条目表，迁移 [0024](../proofmesh/schema/sql/migrations/0024-project-work-sources.sql) 增设 `pm_work_sources` 以支持拆解扇出与多来源合并，沿用 v3 写入路径，无须导入 725-dev 数据。
+本试点使用[固定版离线契约](https://github.com/ProofMesh-org/ProofMesh/tree/0cfb48a51b2530fabc98b724879ae20004875bc5/contracts/workbench-v1)的清单。研究台经 Host 操作，不能直连 PM 库。项目/研究台相关迁移（`proofmesh/schema/sql/migrations/` 下的 0016、0018、0023、0024、0028、0031 等）增设项目、可见性、`pm_knowledge_entries`、`pm_work_sources`、`pm_delivery_verifications` 与 `pm_project_dispatch_guards`，沿用 v3 写入路径，无须导入 725-dev 数据。
 
 ## HTTP 契约
 
-试点默认关闭。新版 Host 启动前会检查完整迁移清单，即使关闭试点也要先在测试库运行 `pm-host --migrate`。版本 13–15 保留给旧研究分支，主线由 12 升至 16、17、18、19、20、21、22、23、24。启用时在原有 `PROOFMESH_RUST_ROUTES` 列表中追加 `projects` 再启动 Host。以下路径相对 `/api/v4/projects`。只有四个集合读取接口接受下文列出的查询参数。可通过 `Authorization: Bearer <成员令牌>` 或已有成员会话访问；公开项目的只读 GET/HEAD 也允许匿名或未绑定 `pm_web_*` 浏览器会话访问。写入用 `Content-Type: application/json`，请求体上限 128 KiB。成功返回 HTTP 200、JSON 和 `Cache-Control: no-store`（GET/HEAD 另附 `Vary: Authorization, Cookie`）。
+试点默认关闭。新版 Host 启动前会检查完整迁移清单（以 `proofmesh/schema/sql/migrations/` 为准），即使关闭试点也要先在测试库运行 `pm-host --migrate`。启用时在 `PROOFMESH_CAPABILITIES` 中加入 `projects`（例如 `PROOFMESH_CAPABILITIES=core,projects`）再启动 Host。以下路径相对 `/api/v4/projects`。只有四个集合读取接口接受下文列出的查询参数。可通过 `Authorization: Bearer <成员令牌>` 或已有成员会话访问；公开项目的只读 GET/HEAD 也允许匿名或未绑定 `pm_web_*` 浏览器会话访问。写入用 `Content-Type: application/json`，请求体上限 128 KiB。成功返回 HTTP 200、JSON 和 `Cache-Control: no-store`（GET/HEAD 另附 `Vary: Authorization, Cookie`）。
 
 - **公开只读与写权限隔离**：项目创建时可传 `visibility`（`private` 或 `public`，缺省为 `private`；存量项目升级迁移 0018 后默认为 `private`）。`public` 项目允许匿名、未绑定 `pm_web_*` 会话或非成员具名用户只读浏览项目摘要、详情、工单、交付与复核历史，摘要与详情继续不返回 `members` 名单；`private` 项目对匿名及非成员从列表隐藏，详情与嵌套路径仍统一返回 404 `project_resource_not_found`。
 - **凭据与写操作红线**：全部写接口（创建、绑定、建工单、认领、提交交付、复核、写知识条目）及回执重放均严格要求项目内具名成员与对应角色，公开可见性绝不授予任何写权限，管理员也须属于该项目。无成员 ID 的 Host 凭据、实例凭据、`pmx_*` 委派令牌、仅有验证角色的身份及无效/伪造 Bearer 令牌在公开只读接口上仍一律拒绝。
@@ -23,6 +23,8 @@
 | `POST /{p}/work` | 项目内规划。传 `work_id, bench_id, manifest_version, kind, title, spec`，可选 `source` 或 `sources` | `project_id, work_id, bench_id, manifest_version, source, sources` |
 | `GET /{p}/work/{w}` | 公开项目可读，私有项目限成员 | 工作详情、锁定的清单、当前 `enabled`、状态、租约、当前版本的 `delivery_id`、主来源 `source`、全部来源 `sources` 和最近 64 条 `events`（按事件 ID 升序） |
 | `POST /{p}/work/{w}/claim` | 项目成员。传 `work_version, expected_epoch` | 项目、工作、研究台及清单版本，另含 `work_version, holder_id, lease_epoch, expires_at` |
+| `POST /{p}/work/{w}/dispatch-guard` | 项目成员（迁移 0031）。传 `guard_id`（UUID）, `delivery_id, work_version, lease_epoch, manifest_version, bench_id, kind, content_sha256` | `guard_id, active`（`true`）；同参数重放幂等，复用异参返回 409 |
+| `POST /{p}/work/{w}/dispatch-guard/release` | 项目成员（迁移 0031）。传 `guard_id`（UUID） | `guard_id, active`（`false`）；先于获取到达时安装永久墓碑 |
 | `POST /{p}/work/{w}/deliveries` | 有效租约持有者。传 `work_version, lease_epoch, request_id, kind, input_fingerprint, config_sha256, evidence_level, content` | 固定回执含项目、工作、研究台及清单版本和 `work_version, lease_epoch, request_id, author_id, delivery_id, version, content_sha256` |
 | `GET /{p}/deliveries` | 公开项目可读，私有项目限成员，可选 `pending=true` | 交付摘要，含版本、作者、证据等级、正文摘要与复核状态 |
 | `GET /{p}/deliveries/{d}` | 公开项目可读，私有项目限成员 | 报告原文与摘要、输入指纹、配置摘要、证据等级、版本、作者及 `review_status, reviewer_id, review_note` |
@@ -47,7 +49,7 @@ GET /api/v4/projects/alpha/deliveries?pending=true
 - 从项目项读取 `project_id` 与 `visibility`。公开项目对匿名与未绑定会话也可见；私有项目只有所有者和成员能看到。项目列表不返回成员名单，也不提供其他私有项目的数量。
 - 工作列表只列摘要。可认领项同时满足 `status=OPEN`、绑定启用和全局调度正常。过期租约显示为开放，原轮次仍保留。`claimable=true` 只返回这些项，省略或传 `false` 读取全部。按 `work_id` 读详情核对 `spec` 与锁定的清单，再将 `work_version` 和 `lease_epoch` 分别填入认领请求的 `work_version`、`expected_epoch`。列表不保留名额，遇到 409 应重读。
 - 交付列表默认保留历史版本，`is_current` 标识是否对应当前工作修订。`pending=true` 仅返回当前 `SUBMITTED` 工作中复核状态为 `pending` 的交付。列表不返回正文、请求 ID 或复核说明。复核者按 `delivery_id` 读取正文后带上 `version` 复核，禁止自审。来源可从工作摘要的 `source_delivery_id` 和 `source_version` 回查。所有列表保留原证据等级及未验证状态。
-- 知识条目以 `project_id + entry_id` 隔离，所有研究台使用同一组通用字段，不再为 Lean 证明树、工具库或成功案例各建专用接口。`kind` 为 1–64 字符标识符，`title` 最多 512 字节，`content` 最多 64 KiB，`tags` 最多 32 项，`metadata` 为 JSON 对象；`q` 使用 PostgreSQL `tsvector` 全文索引并对标题、正文与标签做大小写不敏感的子串匹配，`tag` 精确匹配标签，`kind` 精确匹配类型。列表只返回 512 字符正文预览，全文由详情接口读取。
+- 知识条目以 `project_id + entry_id` 隔离，所有研究台使用同一组通用字段，不再为 Lean 证明树、工具库或成功案例各建专用接口。`kind` 为 1–64 字符标识符，`title` 最多 512 字节，`content` 最多 64 KiB，`tags` 最多 32 项，`metadata` 为 JSON 对象；`q` 使用 PostgreSQL `tsvector` 全文索引（`websearch_to_tsquery('simple', ...)` 整词匹配标题与正文，不做子串回退），`tag` 精确匹配标签，`kind` 精确匹配类型。列表只返回 512 字符正文预览，全文由详情接口读取。
 - 非法游标、超限页长、重复参数、未知参数或在其他集合使用专属筛选返回 400 `invalid_project_query`。详情与写请求仍拒绝查询参数。列表沿用现有项目路由开关、流量预算与 `no-store`，关闭时不会转发到 v3。回退接口版本前先停用列表调用，保留迁移 0016 和全部已存交付。
 
 ### 版本与重放
@@ -116,12 +118,12 @@ SH
 
 ### 复现研究台输入
 
-黑盒测试内置[一份 725 数值实验节选](../rust/crates/pm-host/tests/fixtures/bench-725-report.json)，常规 CI 无需其他仓库。可在 Linux x86_64 上把 [725 的固定提交](https://github.com/ProofMesh-org/ProofMesh-Bench-725/tree/86e38ff78014d2fa58d3cff36f1db1d92acf30df) 检出到同级目录，在 PM 根目录用 Bash 和 jq 比对。
+黑盒测试内置[一份 725 数值实验节选](../rust/crates/pm-host/tests/fixtures/bench-725-report.json)，常规 CI 无需其他仓库。固定提交号以 [workbenches-v1.json](../tests/cross_repo/workbenches-v1.json) 为唯一真相源（当前 `bench_725.commit` 为 `707c3d8a5f79c2745348ef0d74fe6ad96c7258f3`）。可在 Linux x86_64 上按该提交将 `ProofMesh-Bench-725` 检出到同级目录，在 PM 根目录用 Bash 和 jq 比对：
 
 ```bash
 set -eo pipefail
 lab=../ProofMesh-Bench-725
-test "$(git -C "$lab" rev-parse HEAD)" = 86e38ff78014d2fa58d3cff36f1db1d92acf30df
+test "$(git -C "$lab" rev-parse HEAD)" = "$(jq -er .bench_725.commit tests/cross_repo/workbenches-v1.json)"
 cmp "$lab/bench.json" rust/crates/pm-host/tests/fixtures/bench-725.json
 cargo run -q --locked --manifest-path "$lab/rust/Cargo.toml" -p pm-parity-lab -- \
   run "$lab/rust/crates/pm-parity-lab/tests/fixtures/reflection_small.v02.json" \
@@ -177,7 +179,7 @@ python3 scripts/e2e_project_workbenches.py "${common[@]}" \
 ## 暂停、回滚与恢复
 
 1. **暂停单个研究台**前先 GET 项目。若 `parity-725` 的 `revision` 为 1，所有者向 `/{p}/benches/parity-725` PUT `{"expected_revision":1,"enabled":false}`。新建和认领返回 409 `bench_paused`。已有有效租约仍可提交，历史引用仍可读，其他绑定照常工作。若最新修订号为 2，PUT `{"expected_revision":2,"enabled":true}` 即可恢复。
-2. **关闭整个试点**时保留当前 Host 和 0016，从显式路由列表只移除 `projects`，按原有 v3 路由及兼容服务配置重启。检查项目路径返回 404 `project_route_not_found` 且未转发到兼容服务，再核对原有 v3 读写。保留迁移记录、清单、交付和事件，不删表、不执行旧版迁移。恢复时重新追加 `projects` 并重启，读回项目、工作和租约再继续。若需切换二进制，另见 [Host 回滚演练](host-rollback.md)。
+2. **关闭整个试点**时保留当前 Host 和所有已应用的迁移，从 `PROOFMESH_CAPABILITIES` 中移除 `projects`（例如改回 `PROOFMESH_CAPABILITIES=core`）后重启 `pm-host`。检查项目路径返回 404 `project_route_not_found`，再核对原有核心读写。保留迁移记录、清单、交付和事件，不删表、不执行旧版迁移。恢复时重新在 `PROOFMESH_CAPABILITIES` 中加入 `projects` 并重启，读回项目、工作和租约再继续。若需切换二进制，另见 [Host 回滚演练](host-rollback.md)。
 
 ### 独立 Verifier 离线对拍
 

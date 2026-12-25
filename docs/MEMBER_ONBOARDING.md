@@ -2,7 +2,7 @@
 
 ## 正式站成员通知
 
-ProofMesh 正式站已升级至 v4.0.0。使用 2.14.0 的成员请从 https://proofmesh.goldbach.tech/join 升级到 4.0.0 或更新版本。使用旧 GitHub 设备凭据或旧 OAuth 授权的成员，请按安装器提示重新授权。已经能正常连接的成员无需统一重装或换令牌。
+ProofMesh 正式站已升级至 v4（4.x）。使用 2.14.0 的成员请从 https://proofmesh.goldbach.tech/join 升级到 v4 或更新版本。使用旧 GitHub 设备凭据或旧 OAuth 授权的成员，请按安装器提示重新授权。已经能正常连接的成员无需统一重装或换令牌。
 
 Windows / Codex 用户请按安装器输出更新 MCP 启动命令和凭据文件路径，重启后确认能列出工具。直连 HTTP MCP 的客户端需支持 gzip 请求协商及响应解压。遇到 `429 compression required` 请先检查压缩支持和代理。遇到 `401` 请核对站点和凭据来源，必要时重新授权。反馈时只提供客户端版本、状态码和脱敏后的错误说明，请勿发送令牌、授权码或完整配置。
 
@@ -63,7 +63,7 @@ python3 -I "$HOME/.local/share/ProofMesh/v3/client.pyz" --version
 
 ### 直连 HTTP MCP 与错误排查
 
-- 正式站的 `POST /mcp` 要求客户端声明可接受的响应压缩格式，例如 `Accept-Encoding: gzip`，并能按 `Content-Encoding` 解压。4.0.0 的 stdio 代理已支持 gzip。若原生客户端无法解压，可使用安装器提供的 stdio 配置。
+- 正式站的 `POST /mcp` 要求客户端声明可接受的响应压缩格式，例如 `Accept-Encoding: gzip`，并能按 `Content-Encoding` 解压。v4（4.x）的 stdio 代理已支持 gzip。若原生客户端无法解压，可使用安装器提供的 stdio 配置。
 - 明确收到 `429 compression required` 时，单纯等待 `Retry-After` 无法修复协商。核对本机版本和代理是否保留该请求头。普通查询限流才按返回的退避时间重新查询。不要自动重放认领、提交或续租。
 - 收到 `401` 时，确认客户端从正确站点对应的私有文件或环境变量读取凭据，且代理转发了 `Authorization`。直连使用 Bearer 认证。不要把令牌放入 URL、命令行明文或排障记录。
 - 只有连接中断、没有收到 HTTP 响应时，无法由此推断凭据状态。记录时间、版本、连接方式和脱敏错误，检查代理及网络。
@@ -85,7 +85,7 @@ python3 -I "$HOME/.local/share/ProofMesh/v3/client.pyz" --version
   中的 `PM_VERIFY_URL`、`PM_VERIFY_WORKER_TOKEN`、`PM_VERIFY_WORKER_ID`、`PM_VERIFY_PLANS` 运行 `pm-worker --service`，连接独立验证服务。
   原 Python Worker zipapp 的直装路径已随 #1014 退役。
   不要在普通宿主机使用容器专用的 --sandbox-external。
-- 个人节点只接草稿。可信验证节点需要管理员另行配置，不会通过重装自动升级权限。
+- 个人节点只接草稿。可信验证节点需要管理员另行配置，不会通过重装自动升级权限；可信队列与多档派发部署见[独立 Verifier 派发与可信队列部署](VERIFIER_DELIVERY.md)。
 
 ## DEV 预发测试
 

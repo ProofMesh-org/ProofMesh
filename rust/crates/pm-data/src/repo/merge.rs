@@ -64,6 +64,16 @@ SELECT jsonb_build_object(
 )) AS doc FROM candidate t
 "#;
 
+// Global lock order `nodes -> tasks`: acquire `FOR KEY SHARE` on the root node
+// before `UPDATE tasks` (`FOR NO KEY UPDATE`) so the subsequent `verifications`
+// FK check on `nodes(root.id)` cannot invert lock order against Planner
+// `nodes FOR UPDATE -> tasks` transactions (`40P01`).
+const LOCK_MERGE_ROOT_FOR_KEY_SHARE: &str = "SELECT 1 FROM nodes WHERE node_id = $1 FOR KEY SHARE";
+
+fn merge_root_node_id(task: &MergeTask) -> Option<&str> {
+    task.nodes.iter().find(|n| n.root).map(|n| n.id.as_str())
+}
+
 impl PgRepositories {
     pub async fn next_merge_task(&self, after: &str) -> Result<Option<MergeTask>, DataError> {
         let mut tx = self.pool.begin_read_only().await?;
@@ -86,6 +96,13 @@ impl PgRepositories {
         result: Result<(&str, &str), &str>,
     ) -> Result<bool, DataError> {
         let mut tx = self.pool.begin_read_write().await?;
+        let root_id = result.is_ok().then(|| merge_root_node_id(task)).flatten();
+        if let Some(root_id) = root_id {
+            sqlx::query(LOCK_MERGE_ROOT_FOR_KEY_SHARE)
+                .bind(root_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        }
         let (status, source, error) = match result {
             Ok((source, _)) => ("PREFLIGHT_PASSED", Some(source), None),
             Err(reason) => ("MERGE_FAILED", None, Some(reason)),
@@ -111,17 +128,13 @@ impl PgRepositories {
         .rows_affected()
             == 1;
         if let (true, Ok((_, request_id))) = (applied, result) {
-            let root = task
-                .nodes
-                .iter()
-                .find(|n| n.root)
-                .ok_or_else(|| DataError::Query("missing merge root".into()))?;
+            let root_id = root_id.ok_or_else(|| DataError::Query("missing merge root".into()))?;
             sqlx::query(
                 "INSERT INTO verifications(node_id,lease_epoch,tier,backend,ok,guard_ok,
                 duration_ms,lean_error_digest,verifiable_fact,compiler_checked)
                 SELECT node_id,lease_epoch,'FULL','lean',1,1,0,'',$2,1 FROM nodes WHERE node_id=$1",
             )
-            .bind(&root.id)
+            .bind(root_id)
             .bind(format!("Trusted full-file Lean preflight {request_id}"))
             .execute(&mut *tx)
             .await?;
@@ -130,3 +143,6 @@ impl PgRepositories {
         Ok(applied)
     }
 }
+
+#[cfg(test)]
+mod tests;

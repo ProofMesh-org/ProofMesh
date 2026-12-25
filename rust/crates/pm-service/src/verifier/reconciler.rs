@@ -173,23 +173,29 @@ impl<R> ExternalVerifierBridge<R> {
 }
 
 impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
-    async fn complete_permanent_mcp_fault(
+    async fn complete_mcp_fault(
         &self,
         job: ExternalVerificationJobRecord,
+        execution_class: &str,
+        error_code: Option<&str>,
+        retryable: bool,
         message: &str,
         now: f64,
     ) -> Result<PublicVerificationJobRecord, DomainError> {
-        let result_json = json!({
+        let mut payload = json!({
             "ok": false,
             "verified": false,
             "trusted": false,
             "draft_only": job.operation == "verify_draft",
             "compiler_checked": false,
-            "execution_class": "ENV_FAULT",
-            "retryable": true,
+            "execution_class": execution_class,
+            "retryable": retryable,
             "error": message,
-        })
-        .to_string();
+        });
+        if let Some(code) = error_code {
+            payload["error_code"] = json!(code);
+        }
+        let result_json = payload.to_string();
         let updated = self
             .repo
             .complete_external_job(&job.job_id, &job.verifier_request_json, &result_json, now)
@@ -197,6 +203,33 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             .map_err(DataError::into_domain)?
             .unwrap_or(job);
         Ok(updated.to_public())
+    }
+
+    async fn complete_permanent_mcp_fault(
+        &self,
+        job: ExternalVerificationJobRecord,
+        message: &str,
+        now: f64,
+    ) -> Result<PublicVerificationJobRecord, DomainError> {
+        self.complete_mcp_fault(job, "ENV_FAULT", None, true, message, now)
+            .await
+    }
+
+    pub(super) async fn complete_corrupt_payload_fault(
+        &self,
+        job: ExternalVerificationJobRecord,
+        message: &str,
+        now: f64,
+    ) -> Result<PublicVerificationJobRecord, DomainError> {
+        self.complete_mcp_fault(
+            job,
+            "CORRUPT_PAYLOAD",
+            Some("CORRUPT_PAYLOAD"),
+            false,
+            message,
+            now,
+        )
+        .await
     }
 
     async fn reconcile_mcp_record(
@@ -349,9 +382,25 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     && verified
                     && request.capability != "lean4:l1-draft"
                 {
-                    let payload: Value = serde_json::from_str(&job.payload_json).map_err(|_| {
-                        DomainError::Internal("corrupt stored proof payload".into())
-                    })?;
+                    let payload: Value = match serde_json::from_str(&job.payload_json) {
+                        Ok(payload) => payload,
+                        Err(err) => {
+                            tracing::error!(
+                                job_id = %job.job_id,
+                                operation = %job.operation,
+                                node_id = %job.node_id,
+                                error = %err,
+                                "corrupt stored proof payload; completing job as terminal fault"
+                            );
+                            return self
+                                .complete_corrupt_payload_fault(
+                                    job,
+                                    "corrupt stored proof payload",
+                                    now,
+                                )
+                                .await;
+                        }
+                    };
                     let proof_body = payload["proof_body"]
                         .as_str()
                         .unwrap_or_default()
@@ -422,10 +471,27 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     && verified
                     && request.capability != "lean4:l1-draft"
                 {
-                    let mut commit_req: CommitDecompositionRequest =
-                        serde_json::from_str(&job.payload_json).map_err(|_| {
-                            DomainError::Internal("corrupt stored decomposition payload".into())
-                        })?;
+                    let mut commit_req: CommitDecompositionRequest = match serde_json::from_str(
+                        &job.payload_json,
+                    ) {
+                        Ok(req) => req,
+                        Err(err) => {
+                            tracing::error!(
+                                job_id = %job.job_id,
+                                operation = %job.operation,
+                                node_id = %job.node_id,
+                                error = %err,
+                                "corrupt stored decomposition payload; completing job as terminal fault"
+                            );
+                            return self
+                                .complete_corrupt_payload_fault(
+                                    job,
+                                    "corrupt stored decomposition payload",
+                                    now,
+                                )
+                                .await;
+                        }
+                    };
                     commit_req.now = now;
                     let settled = self
                         .repo
@@ -536,15 +602,34 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             tracing::warn!("failed to list pending external verification jobs");
             return 0;
         };
+        let sweep_started = std::time::Instant::now();
         let mut settled = 0;
         for job in jobs {
             if should_stop() {
                 break;
             }
-            match self.reconcile_mcp_record(job, now).await {
+            let job_id = job.job_id.clone();
+            let prev_updated_at = job.updated_at;
+            let iter_now = now + sweep_started.elapsed().as_secs_f64();
+            match self.reconcile_mcp_record(job, iter_now).await {
                 Ok(public) if !public.pending => settled += 1,
                 Ok(_) => {}
-                Err(err) => tracing::warn!(error = %err, "reconcile MCP verification job failed"),
+                Err(err) => {
+                    tracing::warn!(
+                        job_id = %job_id,
+                        error = %err,
+                        "reconcile MCP verification job failed"
+                    );
+                    let touch_at =
+                        (now + sweep_started.elapsed().as_secs_f64()).max(prev_updated_at + 1.0);
+                    if let Err(touch_err) = self.repo.touch_external_job(&job_id, touch_at).await {
+                        tracing::warn!(
+                            job_id = %job_id,
+                            error = %touch_err,
+                            "failed to rotate failing MCP verification job"
+                        );
+                    }
+                }
             }
         }
         settled
