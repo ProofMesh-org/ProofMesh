@@ -488,7 +488,8 @@ where
                         required(args, "node_id")?,
                         optional_string(args, "guidance")?
                             .unwrap_or_default()
-                            .as_str()
+                            .as_str(),
+                        None,
                     )
                     .await?
             )),

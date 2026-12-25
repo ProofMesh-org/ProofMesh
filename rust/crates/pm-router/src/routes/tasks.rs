@@ -48,6 +48,34 @@ pub async fn handler(State(state): State<AppState>, request: Request) -> Respons
     }
 }
 
+pub async fn node_detail(
+    State(state): State<AppState>,
+    Path((task_id, node_id)): Path<(String, String)>,
+    request: Request,
+) -> Response {
+    let auth = match state
+        .service()
+        .authorize(
+            credentials(request.headers()),
+            ReadRoute::Tasks,
+            now_seconds(),
+        )
+        .await
+    {
+        Ok(auth) => auth,
+        Err(error) => return ApiError::from(error).into_response(),
+    };
+    match state.service().node_detail(&auth, &task_id, &node_id).await {
+        Ok(payload) => state.traffic.apply(
+            request.method(),
+            &auth,
+            Query::TASK,
+            json_response(&payload),
+        ),
+        Err(error) => ApiError::from(error).into_response(),
+    }
+}
+
 /// `GET /api/tasks/{task_id}` — single task overview.
 pub async fn overview(
     State(state): State<AppState>,

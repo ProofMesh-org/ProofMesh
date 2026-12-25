@@ -408,6 +408,22 @@ impl<R: TaskRepository> WorkbenchService<R> {
         Ok(tasks)
     }
 
+    pub async fn node_detail(
+        &self,
+        auth: &AuthContext,
+        task_id: &str,
+        node_id: &str,
+    ) -> Result<Value, DomainError> {
+        auth.authorize(ReadRoute::Tasks)?;
+        let detail = self
+            .repo
+            .node_detail(task_id, node_id)
+            .await
+            .map_err(DataError::into_domain)?
+            .ok_or_else(|| DomainError::NotFound(node_id.into()))?;
+        Ok(json!(detail))
+    }
+
     pub async fn get_task_overview(
         &self,
         auth: &AuthContext,
@@ -432,9 +448,13 @@ impl<R: TaskRepository> WorkbenchService<R> {
                 n.dispatch_paused && matches!(n.status.as_str(), "OPEN" | "LEASED" | "NEEDS_REPLAN")
             })
             .count();
+        // Match the implicit MCP caller when the browser sends no agent_id.
+        let draft_agent = auth.agent_id.as_ref().or(auth.member_id.as_ref());
         let nodes: Vec<_>=nodes.iter().map(|n|{
             let leased=n.status=="LEASED";
             json!({
+                "draft_lease_matches":leased && draft_agent.is_some() && n.claimed_by.as_ref() == draft_agent,
+                "has_active_shared_children":n.has_active_shared_children,
                 "node_id":n.node_id,"parent_node_id":n.parent_node_id,"status":n.status,
                 "statement":n.statement,"imports":n.imports,"version":n.version,"depends_on":n.depends_on,
                 "dispatch_paused":n.dispatch_paused,"difficulty":n.difficulty,

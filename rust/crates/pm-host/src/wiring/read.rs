@@ -172,6 +172,18 @@ where
         self.registry.workbench.list_tasks(auth, now, query).await
     }
 
+    async fn node_detail(
+        &self,
+        auth: &AuthContext,
+        task_id: &str,
+        node_id: &str,
+    ) -> Result<Value, DomainError> {
+        self.registry
+            .workbench
+            .node_detail(auth, task_id, node_id)
+            .await
+    }
+
     async fn task_overview(
         &self,
         auth: &AuthContext,
