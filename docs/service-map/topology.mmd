@@ -1,0 +1,52 @@
+flowchart LR
+  %% 实线表示已实现的调用或部署关系。虚线表示按需配置、人工迁移或离线对照。
+  subgraph access["用户入口与部署"]
+    dashboard["旧面板已退役"]
+    web["Web 工作台"]
+    client["成员客户端"]
+    daemon["Daemon 自托管栈"]
+  end
+  subgraph control["控制面"]
+    host["Rust pm-host"]
+    pg[("PostgreSQL 16")]
+    github["GitHub OAuth"]
+  end
+  subgraph verify["独立验证"]
+    verifier["pm-verifier-server"]
+    worker["pm-worker"]
+    lean["Lean 与 Lake"]
+  end
+  subgraph research["研究台与外联"]
+    bench725["725 实验研究台"]
+    adapter["Goldbach 适配器"]
+    cli["受控 CLI"]
+    goldbach["Goldbach 主站"]
+  end
+  subgraph offline["离线材料与迁移"]
+    lean4["Lean4 独立规划库已弃用"]
+    config["Config 离线模板"]
+  end
+  dashboard -.->|"提示迁移至 /admin"| web
+  daemon -->|"托管静态资源"| web
+  daemon -->|"启动与反代"| host
+  web -->|"会话与业务请求"| host
+  client -->|"REST 与 MCP"| host
+  host -->|"业务事务"| pg
+  host -.->|"启用登录"| github
+  host -.->|"入队与回执查询"| verifier
+  verifier -.->|"成员鉴权与隔离回调"| host
+  client -.->|"安装参与者容器"| worker
+  worker -->|"申领作业并回报"| verifier
+  worker -.->|"编译与公理检查"| lean
+  worker -.->|"专用实验队列"| bench725
+  bench725 -.->|"项目交付"| host
+  adapter -.->|"项目工单与派发保护"| host
+  adapter -.->|"在线派发"| cli
+  cli -.->|"网关提交"| goldbach
+  adapter -.->|"查题与分配报告"| goldbach
+  config -.->|"比较测试清单"| host
+  lean4 -.->|"规划逻辑已并入"| host
+  classDef primary fill:#e6f1ff,stroke:#3d6394,color:#1a334e
+  classDef reference fill:#f2f4f7,stroke:#788390,color:#374151
+  class host,verifier,pg primary
+  class dashboard,lean4,config reference
