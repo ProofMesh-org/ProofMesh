@@ -135,6 +135,23 @@ async fn exercise(config: PgPoolConfig) {
     let repo = PgRepositories::new(pool.clone());
     common::check(&repo).await;
     node_detail_and_guidance(&pool, &repo).await;
+    let open = repo.list_open_nodes("t", 100.).await.unwrap();
+    assert_eq!(open[0].node_id, "expired");
+    assert!(!open[0].has_checkpoint);
+    for draft in [
+        "by trivial",
+        r#"{"note":"handoff","partial_code":"","helpers":""}"#,
+    ] {
+        sqlx::query("UPDATE nodes SET draft_checkpoint=$1 WHERE node_id='expired'")
+            .bind(draft)
+            .execute(pool.pool())
+            .await
+            .unwrap();
+        let listed = repo.list_open_nodes("t", 100.).await.unwrap();
+        let entry = serde_json::to_value(&listed[0]).unwrap();
+        assert_eq!(entry["has_checkpoint"], true);
+        assert!(entry.get("draft_checkpoint").is_none());
+    }
     let tasks = repo.dispatch_tasks("lean").await.unwrap();
     assert_eq!(tasks.len(), 1);
     assert_eq!(tasks[0].task_id, "t");

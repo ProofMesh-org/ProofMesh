@@ -134,7 +134,7 @@ pub(super) fn definition(name: &str, session: &McpSession) -> Value {
 fn contract(name: &str, is_planner: bool) -> Contract {
     match name {
         "claim_node" => (
-            "Lease a specific node (when node_id is provided) or auto-claim the next eligible open node (when node_id is omitted). Auto-claim intersects task_id and task_ids, requires every required_tags entry, skips exclude_task_ids, and optionally filters by ready_only. preferred_task_id is a soft preference. If model_id is omitted, the claim uses U tier. C/U claims require a version-1, non-hard hole from a higher-tier skeleton receipt. Only planners can force a takeover or override lease duration.",
+            "Lease a specific node (when node_id is provided) or auto-claim the next eligible open node (when node_id is omitted). To check for an existing draft or note before claiming, see has_checkpoint in list_work(view='open_nodes'). Auto-claim intersects task_id and task_ids, requires every required_tags entry, skips exclude_task_ids, and optionally filters by ready_only. preferred_task_id is a soft preference. If model_id is omitted, the claim uses U tier. C/U claims require a version-1, non-hard hole from a higher-tier skeleton receipt. Only planners can force a takeover or override lease duration.",
             &[],
             json!({
                 "node_id":nonempty(), "task_ids":strings(), "task_id":nonempty(),
