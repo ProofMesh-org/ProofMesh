@@ -745,6 +745,10 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
                 "child_spec.statement",
                 false,
             )?;
+            crate::mcp::skeleton::check_child_statement_attributes(
+                &child.statement,
+                "child_spec.statement",
+            )?;
         }
 
         let Some(verifier) = &self.external_verifier else {
@@ -866,6 +870,10 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
                 &child.statement,
                 "child_spec.statement",
                 false,
+            )?;
+            crate::mcp::skeleton::check_child_statement_attributes(
+                &child.statement,
+                "child_spec.statement",
             )?;
         }
 

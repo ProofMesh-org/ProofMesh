@@ -293,21 +293,20 @@ docker run --rm ghcr.io/proofmesh-org/proofmesh-verifier:participant-v1 --versio
 后两者在 `verifiers` 路由组启用后就是原生实现，admission 目前仍走回退。所以「`heartbeat`/`claim`
 绿、只有 `admission` 404」是纯 Rust 部署的典型形态，不是镜像的问题。
 
-### 判断对面是哪条线：看 `component`，不看 `version`
+### 判断对面是否是原生 Rust `pm-host`：看 `/api/health` 契约
 
-`/api/health` 的 `version` 随构建变化。例如 `dev@66bb00f` 返回 `2.14.0`，`v3.0.0` 返回 `3.0.0`
-（`rust/crates/pm-domain/src/lib.rs:9` 的 `HOST_VERSION` 注释就写着「aligned with proofmesh/__init__.py」）。
-要看 `component`：
+`/api/health` 的 `version` 随构建变化（例如 `v4.2.1`）。当前原生 Rust `pm-host` 返回的
+`/api/health` 响应不再包含已废弃的 `component` 字段，而是返回完整运行契约：
 
 ```sh
 curl -s -H "Authorization: Bearer $TOKEN" "$PROOFMESH_URL/api/health" \
-  | jq '{version, component, backend, verifier_mode}'
+  | jq '{ok, version, api_mode, database_backend, backend, verifier_mode}'
 ```
 
-| 响应特征 | 是哪条线 | 依据 |
+| 响应特征 | 含义 | 依据 |
 | :--- | :--- | :--- |
-| `component: "pm-host"`（值固定），没有 `backend` / `verifier_mode` | Rust Host，即 dev / `pm-host` 线 | `rust/crates/pm-domain/src/lib.rs:36-58`（`HealthStatus` 字段与 `skeleton()`），契约测试 `lib.rs:127` |
-| 没有 `component`，而有 `backend: "lean"`、`verifier_mode: "remote"` | Python 2.14.0 生产 Host | v2.14.0 的 `proofmesh/server.py:786-795` |
+| `ok: true`、`version` 非空、`api_mode: "headless"`、`database_backend: "postgresql"`，并带有 `backend` / `verifier_mode` / `roles` | 原生 Rust `pm-host`（v4+） | `pm-service/src/live/mod.rs`、`pm-host/src/wiring/read.rs` 与 `release-smoke.rs` 契约校验 |
+| 仅有 `{"ok": true}`（无 `api_mode` / `database_backend`） | 独立 `pm-verifier-server` `/healthz`（而非 Host `/api/health`） | `pm-verifier-server` `/healthz` |
 
 Rust Host 的 `/api/health` 要凭据（匿名 401，因为载荷里带成员角色），用成员或管理员令牌查。
 

@@ -86,6 +86,14 @@ async fn build_with_github(
                     );
                 }
             }
+            let verifier_pool_client = registry.live.verifier_pool_client();
+            let live_import_evidence: Option<Arc<dyn pm_service::workbench::ImportEvidence>> =
+                verifier_pool_client.as_ref().map(|pool| {
+                    Arc::new(pool.import_evidence()) as Arc<dyn pm_service::workbench::ImportEvidence>
+                });
+            if let Some(evidence) = live_import_evidence.clone() {
+                registry = registry.with_import_evidence(evidence);
+            }
             let registry = Arc::new(registry);
             let operator_settings = Arc::new(AdminSettingsService::new(
                 repositories.clone(),
@@ -213,6 +221,28 @@ async fn build_with_github(
                         shutdown_rx.clone(),
                     ));
                 }
+                if let Some(pool_client) = verifier_pool_client.clone() {
+                    let mut stop = shutdown_rx.clone();
+                    handles.push(tokio::spawn(async move {
+                        tokio::select! {
+                            _ = stop.changed() => return,
+                            _ = pool_client.refresh_import_evidence() => {}
+                        }
+                        let mut timer = tokio::time::interval(Duration::from_secs(5));
+                        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                        timer.tick().await;
+                        loop {
+                            tokio::select! {
+                                _ = stop.changed() => break,
+                                _ = timer.tick() => {}
+                            }
+                            if *stop.borrow() {
+                                break;
+                            }
+                            pool_client.refresh_import_evidence().await;
+                        }
+                    }));
+                }
                 #[cfg(unix)]
                 let handles = handles.into_iter().chain(consumer).collect();
                 BackgroundTasks::new(shutdown_tx, handles)
@@ -253,6 +283,9 @@ async fn build_with_github(
             }
             mcp_config.model_tiers = registry.live.model_tier_catalog();
             mcp_config = mcp_config.with_presence_tracker(presence_tracker);
+            if let Some(evidence) = live_import_evidence {
+                mcp_config = mcp_config.with_import_evidence(evidence);
+            }
             let mcp_svc = Arc::new(McpService::new(repositories.clone(), mcp_config));
             let mcp: Arc<dyn McpControlService> = Arc::new(HostMcpService::new(
                 auth_svc.clone(),
@@ -310,6 +343,7 @@ async fn build_with_github(
                 repositories.clone(),
                 operator_settings.clone(),
                 config.mcp_lease_ttl,
+                config.dispatch_guard_ttl,
             );
             let external_verifier_runtime: Option<
                 Arc<dyn pm_service::verifier::ExternalVerifierRuntime>,

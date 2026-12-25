@@ -21,6 +21,7 @@ pub fn extract_worker_import_states(workers: &[Value]) -> Vec<WorkerImportState>
     for worker in workers {
         if worker["trusted"] != true
             || worker["quarantined"] == true
+            || worker["online"] == false
             || worker["status"] != "ONLINE"
             || worker["ready"] == false
             || worker["probe_pending"] == true
@@ -102,7 +103,15 @@ impl ImportEvidence for LivePoolImportEvidence {
                 .iter()
                 .copied()
                 .filter(|m| extension_module(m))
-                .all(|m| indexed.contains(m)),
+                .all(|m| {
+                    indexed.contains(m)
+                        || (indexed.contains("ResearchSupport.GRH")
+                            && m.starts_with("ResearchSupport.GRHSource."))
+                        || (m == "ResearchSupport.GRH"
+                            && indexed
+                                .iter()
+                                .any(|name| name.starts_with("ResearchSupport.GRHSource.")))
+                }),
             None => environment_ready,
         };
         ImportReadiness {
@@ -172,5 +181,46 @@ mod tests {
         let r = evidence.check(&task, &imports);
         assert!(!r.environment_ready);
         assert!(!r.signature_index_ready);
+    }
+
+    #[test]
+    fn offline_flag_excluded_and_indexed_modules_supports_grh_source() {
+        let workers = extract_worker_import_states(&[
+            json!({
+                "worker_id": "w-offline",
+                "trusted": true,
+                "online": false,
+                "status": "ONLINE",
+                "ready": true,
+                "mathlib": true,
+                "verified_modules": ["ResearchSupport.GRH"],
+            }),
+            json!({
+                "worker_id": "w-online",
+                "trusted": true,
+                "online": true,
+                "status": "ONLINE",
+                "ready": true,
+                "mathlib": true,
+                "verified_modules": ["ResearchSupport.GRH"],
+            }),
+        ]);
+        assert_eq!(workers.len(), 1);
+
+        let snap = Arc::new(RwLock::new(Some(workers)));
+        let evidence = LivePoolImportEvidence::new(snap).with_indexed_modules(BTreeSet::from([
+            "ResearchSupport.GRHSource.Core".to_owned(),
+        ]));
+        let task = TaskSummaryRecord::default();
+
+        let grh = BTreeSet::from(["ResearchSupport.GRH"]);
+        let r_grh = evidence.check(&task, &grh);
+        assert!(r_grh.environment_ready);
+        assert!(r_grh.signature_index_ready);
+
+        let missing = BTreeSet::from(["ResearchSupport.Other"]);
+        let r_missing = evidence.check(&task, &missing);
+        assert!(!r_missing.environment_ready);
+        assert!(!r_missing.signature_index_ready);
     }
 }

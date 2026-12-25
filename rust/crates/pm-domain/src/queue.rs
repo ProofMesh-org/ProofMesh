@@ -5,11 +5,13 @@ use std::collections::BTreeMap;
 pub struct ReclaimReport {
     pub acquired_lock: bool,
     pub expired_nodes: u64,
+    #[serde(default)]
+    pub expired_dispatch_guards: u64,
 }
 
 impl ReclaimReport {
     pub fn total_reclaimed(&self) -> u64 {
-        self.expired_nodes
+        self.expired_nodes + self.expired_dispatch_guards
     }
 }
 

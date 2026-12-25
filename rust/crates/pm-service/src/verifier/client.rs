@@ -423,6 +423,30 @@ fn same_host_plan_path(plans_dir: &Path, request_id: &str) -> PathBuf {
     plans_dir.join(file_name)
 }
 
+fn payload_requires_mathlib(payload: &VerifierLeanPayload) -> bool {
+    if payload
+        .allowed_imports
+        .iter()
+        .any(|m| m == "Mathlib" || m.starts_with("Mathlib."))
+    {
+        return true;
+    }
+    let Ok(visible) = crate::mcp::skeleton::visible_lean_source(&payload.source) else {
+        // Fail closed to Mathlib memory floor when comments/literals cannot be scanned.
+        return true;
+    };
+    visible.lines().any(|line| {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("import") else {
+            return false;
+        };
+        rest.starts_with(char::is_whitespace)
+            && rest
+                .split_whitespace()
+                .any(|tok| tok == "Mathlib" || tok.starts_with("Mathlib."))
+    })
+}
+
 fn write_same_host_lean_plan_sync(
     cfg: &SameHostPlanConfig,
     payload: &VerifierLeanPayload,
@@ -433,10 +457,7 @@ fn write_same_host_lean_plan_sync(
         ));
     }
     const MATHLIB_MIN_MEMORY_MB: u32 = 8192;
-    let requires_mathlib = payload
-        .allowed_imports
-        .iter()
-        .any(|m| m == "Mathlib" || m.starts_with("Mathlib."));
+    let requires_mathlib = payload_requires_mathlib(payload);
     let memory_mb = if requires_mathlib {
         cfg.memory_mb.max(MATHLIB_MIN_MEMORY_MB)
     } else {

@@ -18,7 +18,9 @@ use crate::mcp::catalog::{
     is_planner_tool, is_prover_tool, tools_for_role, DECOMPOSITION_GUIDANCE, FAILURE_CLASSES,
     MCP_PROTOCOL_VERSIONS, NOTE_KINDS,
 };
-use crate::mcp::skeleton::{check_scoped_fragment, expand_skeleton, validate_module_names};
+use crate::mcp::skeleton::{
+    check_child_statement_attributes, check_scoped_fragment, expand_skeleton, validate_module_names,
+};
 use crate::workbench::{
     extension_module, failure_summary, solvability, tags as split_paused_tags, BaseImportsOnly,
     ImportEvidence,

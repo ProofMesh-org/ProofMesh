@@ -119,6 +119,10 @@ pub struct Review {
     pub note: String,
 }
 
+pub const DEFAULT_DISPATCH_GUARD_TTL_SECS: u64 = 1800;
+pub const MIN_DISPATCH_GUARD_TTL_SECS: u64 = 60;
+pub const MAX_DISPATCH_GUARD_TTL_SECS: u64 = 86_400;
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DispatchGuard {
@@ -130,6 +134,10 @@ pub struct DispatchGuard {
     pub bench_id: String,
     pub kind: String,
     pub content_sha256: String,
+    #[serde(default)]
+    pub evidence_level: Option<String>,
+    #[serde(default)]
+    pub ttl_secs: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -200,6 +208,11 @@ pub enum ProjectAction {
     Review(String, Review),
     DispatchGuard(String, DispatchGuard),
     ReleaseDispatchGuard(String, String),
+    ForceReleaseDispatchGuard {
+        work_id: String,
+        guard_id: Option<String>,
+        reason: String,
+    },
     ListKnowledge {
         page: ProjectPage,
         kind: Option<String>,
@@ -350,7 +363,11 @@ fn delivery_kind_error(name: &str, meta: &Value) -> Option<String> {
     if let Some(key) = fields.keys().find(|key| {
         !matches!(
             key.as_str(),
-            "auto_verify_capability" | "capabilities" | "auto_accept_on_verify_pass"
+            "auto_verify_capability"
+                | "capabilities"
+                | "auto_accept_on_verify_pass"
+                | "dispatch_evidence_levels"
+                | "require_spec_task_id_match"
         )
     }) {
         return Some(format!("delivery_kinds.{name}: unknown field {key:?}"));
@@ -372,37 +389,75 @@ fn delivery_kind_error(name: &str, meta: &Value) -> Option<String> {
             ))
         }
     };
-    let raw = fields.get("capabilities")?;
-    let Some(capabilities) = raw.as_array() else {
-        return Some(format!(
-            "delivery_kinds.{name}.capabilities: must be an array of identifiers"
-        ));
-    };
-    if capabilities.len() > 64 {
-        return Some(format!(
-            "delivery_kinds.{name}.capabilities: at most 64 entries"
-        ));
-    }
-    let mut seen = BTreeSet::new();
-    for capability in capabilities {
-        let Some(capability) = capability.as_str() else {
+    if let Some(raw) = fields.get("capabilities") {
+        let Some(capabilities) = raw.as_array() else {
             return Some(format!(
-                "delivery_kinds.{name}.capabilities: entries must be identifiers"
+                "delivery_kinds.{name}.capabilities: must be an array of identifiers"
             ));
         };
-        if !id(capability) {
+        if capabilities.len() > 64 {
             return Some(format!(
-                "delivery_kinds.{name}.capabilities: invalid identifier {capability:?}"
+                "delivery_kinds.{name}.capabilities: at most 64 entries"
             ));
         }
-        if Some(capability) == primary {
+        let mut seen = BTreeSet::new();
+        for capability in capabilities {
+            let Some(capability) = capability.as_str() else {
+                return Some(format!(
+                    "delivery_kinds.{name}.capabilities: entries must be identifiers"
+                ));
+            };
+            if !id(capability) {
+                return Some(format!(
+                    "delivery_kinds.{name}.capabilities: invalid identifier {capability:?}"
+                ));
+            }
+            if Some(capability) == primary {
+                return Some(format!(
+                    "delivery_kinds.{name}.capabilities: repeats auto_verify_capability {capability:?}"
+                ));
+            }
+            if !seen.insert(capability) {
+                return Some(format!(
+                    "delivery_kinds.{name}.capabilities: duplicate {capability:?}"
+                ));
+            }
+        }
+    }
+    if let Some(raw) = fields.get("dispatch_evidence_levels") {
+        let Some(levels) = raw.as_array() else {
             return Some(format!(
-                "delivery_kinds.{name}.capabilities: repeats auto_verify_capability {capability:?}"
+                "delivery_kinds.{name}.dispatch_evidence_levels: must be an array of identifiers"
+            ));
+        };
+        if !(1..=16).contains(&levels.len()) {
+            return Some(format!(
+                "delivery_kinds.{name}.dispatch_evidence_levels: must contain 1..=16 entries"
             ));
         }
-        if !seen.insert(capability) {
+        let mut seen = BTreeSet::new();
+        for level in levels {
+            let Some(level) = level.as_str() else {
+                return Some(format!(
+                    "delivery_kinds.{name}.dispatch_evidence_levels: entries must be identifiers"
+                ));
+            };
+            if !id(level) {
+                return Some(format!(
+                    "delivery_kinds.{name}.dispatch_evidence_levels: invalid identifier {level:?}"
+                ));
+            }
+            if !seen.insert(level) {
+                return Some(format!(
+                    "delivery_kinds.{name}.dispatch_evidence_levels: duplicate {level:?}"
+                ));
+            }
+        }
+    }
+    if let Some(raw) = fields.get("require_spec_task_id_match") {
+        if !raw.is_boolean() {
             return Some(format!(
-                "delivery_kinds.{name}.capabilities: duplicate {capability:?}"
+                "delivery_kinds.{name}.require_spec_task_id_match: must be a boolean"
             ));
         }
     }
@@ -499,8 +554,19 @@ impl ProjectAction {
                         && id(&g.bench_id)
                         && id(&g.kind)
                         && sha256(&g.content_sha256)
+                        && g.evidence_level.as_deref().is_none_or(id)
+                        && g.ttl_secs.is_none_or(|t| {
+                            (MIN_DISPATCH_GUARD_TTL_SECS as i64
+                                ..=MAX_DISPATCH_GUARD_TTL_SECS as i64)
+                                .contains(&t)
+                        })
                 }
                 Self::ReleaseDispatchGuard(work, guard) => id(work) && uuid(guard),
+                Self::ForceReleaseDispatchGuard {
+                    work_id,
+                    guard_id,
+                    reason,
+                } => id(work_id) && guard_id.as_deref().is_none_or(uuid) && text(reason, 512),
                 Self::RecordKnowledge(entry) => {
                     id(&entry.entry_id)
                         && id(&entry.kind)

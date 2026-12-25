@@ -860,3 +860,38 @@ fn required_modules_configuration_is_validated_and_scoped() {
     ]))
     .is_err());
 }
+
+#[test]
+fn dispatch_guard_ttl_env_parsing_supports_default_manual_override_and_bounds() {
+    let parse = |raw: Option<&str>| {
+        HostConfig::from_lookup(|key| match key {
+            "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+            "PROOFMESH_RUST_DISPATCH_GUARD_TTL_SECS" => raw.map(str::to_owned),
+            _ => None,
+        })
+    };
+
+    assert_eq!(
+        parse(None).unwrap().dispatch_guard_ttl,
+        Some(Duration::from_secs(1800))
+    );
+    assert_eq!(
+        parse(Some("   ")).unwrap().dispatch_guard_ttl,
+        Some(Duration::from_secs(1800))
+    );
+    assert_eq!(parse(Some("0")).unwrap().dispatch_guard_ttl, None);
+    assert_eq!(
+        parse(Some("60")).unwrap().dispatch_guard_ttl,
+        Some(Duration::from_secs(60))
+    );
+    assert_eq!(
+        parse(Some("86400")).unwrap().dispatch_guard_ttl,
+        Some(Duration::from_secs(86_400))
+    );
+    for invalid in ["1", "59", "86401", "-1", "abc"] {
+        assert!(
+            parse(Some(invalid)).is_err(),
+            "expected invalid PROOFMESH_RUST_DISPATCH_GUARD_TTL_SECS={invalid:?} to fail"
+        );
+    }
+}

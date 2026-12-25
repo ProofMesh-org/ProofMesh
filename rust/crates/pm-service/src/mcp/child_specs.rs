@@ -1,5 +1,6 @@
 use super::{
-    check_scoped_fragment, optional_nonempty_str, optional_str_list, validate_module_names,
+    check_child_statement_attributes, check_scoped_fragment, optional_nonempty_str,
+    optional_str_list, validate_module_names,
 };
 use pm_domain::{clean_planner_text, ChildNodeSpec, DomainError};
 use serde_json::Value;
@@ -37,6 +38,7 @@ pub(crate) fn parse_child_specs(args: &Value) -> Result<Vec<ChildNodeSpec>, Doma
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| DomainError::BadRequest("child_spec.statement is required".into()))?;
         check_scoped_fragment(statement, "child_spec.statement", false)?;
+        check_child_statement_attributes(statement, "child_spec.statement")?;
         let difficulty = obj
             .get("difficulty")
             .and_then(Value::as_str)

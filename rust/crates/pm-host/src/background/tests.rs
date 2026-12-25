@@ -30,6 +30,7 @@ impl LeaseReclaimer for StubReclaimer {
         Ok(ReclaimReport {
             acquired_lock: true,
             expired_nodes,
+            expired_dispatch_guards: 0,
         })
     }
 }

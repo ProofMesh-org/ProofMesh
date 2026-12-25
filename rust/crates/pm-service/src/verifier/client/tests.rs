@@ -570,6 +570,18 @@ async fn http_client_same_host_plan_mode_writes_atomic_plan_and_calls_v1_enqueue
     assert_eq!(pure_plan["memory_mb"], 1024);
     let _ = fs::remove_file(&pure_path);
 
+    // Comment-masked source `import Mathlib` promotes memory_mb even when allowed_imports is empty,
+    // while commented-out `import Mathlib` does not, and unbalanced comments fail closed to 8192.
+    let mut source_mathlib = pure_payload.clone();
+    source_mathlib.source = "/-/- -/\nimport Mathlib.Data.Nat.Basic\n-- -/\ntheorem t : True := trivial\n".into();
+    assert!(payload_requires_mathlib(&source_mathlib));
+    let mut commented_mathlib = pure_payload.clone();
+    commented_mathlib.source = "-- import Mathlib\ntheorem t : True := trivial\n".into();
+    assert!(!payload_requires_mathlib(&commented_mathlib));
+    let mut unbalanced_comment = pure_payload.clone();
+    unbalanced_comment.source = "/- unterminated\ntheorem t : True := trivial\n".into();
+    assert!(payload_requires_mathlib(&unbalanced_comment));
+
     let entries: Vec<_> = fs::read_dir(&dir)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())

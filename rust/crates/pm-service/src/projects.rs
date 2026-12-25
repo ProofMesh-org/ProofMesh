@@ -33,15 +33,22 @@ pub struct ProjectService<R> {
     repo: R,
     settings: Arc<AdminSettingsService<R>>,
     lease_ttl: Duration,
+    guard_ttl: Option<Duration>,
     on_delivery_submitted: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl<R> ProjectService<R> {
-    pub fn new(repo: R, settings: Arc<AdminSettingsService<R>>, lease_ttl: Duration) -> Self {
+    pub fn new(
+        repo: R,
+        settings: Arc<AdminSettingsService<R>>,
+        lease_ttl: Duration,
+        guard_ttl: Option<Duration>,
+    ) -> Self {
         Self {
             repo,
             settings,
             lease_ttl,
+            guard_ttl,
             on_delivery_submitted: None,
         }
     }
@@ -91,6 +98,17 @@ impl<R: ProjectRepository + RuntimeSettingsRepository> ProjectApi for ProjectSer
         use ProjectAction::*;
         let actor = if action.is_read() {
             reader(auth)?
+        } else if matches!(action, ForceReleaseDispatchGuard { .. }) {
+            auth.authorize(ReadRoute::Tasks)?;
+            if auth.instance_enabled.is_some() || !auth.is_host_admin() {
+                return Err(DomainError::Forbidden("admin_required".into()));
+            }
+            Some(
+                auth.member_id
+                    .as_deref()
+                    .filter(|id| !id.is_empty())
+                    .unwrap_or("host_admin"),
+            )
         } else {
             let actor = member(auth)?;
             if matches!(
@@ -110,7 +128,7 @@ impl<R: ProjectRepository + RuntimeSettingsRepository> ProjectApi for ProjectSer
         }
         let result = self
             .repo
-            .project_action(project, actor, &action, self.lease_ttl)
+            .project_action(project, actor, &action, self.lease_ttl, self.guard_ttl)
             .await?;
         if matches!(action, Submit(..)) {
             if let Some(notify) = &self.on_delivery_submitted {

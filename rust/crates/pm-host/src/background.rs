@@ -152,6 +152,7 @@ where
                     if report.total_reclaimed() > 0 {
                         tracing::info!(
                             expired_nodes = report.expired_nodes,
+                            expired_dispatch_guards = report.expired_dispatch_guards,
                             "reclaimed expired leases"
                         );
                     }
@@ -161,7 +162,11 @@ where
                             .elapsed_ms(elapsed_ms)
                             .detail_kv("trigger", serde_json::json!("timer"))
                             .detail_kv("acquired_lock", serde_json::json!(report.acquired_lock))
-                            .detail_kv("expired_nodes", serde_json::json!(report.expired_nodes));
+                            .detail_kv("expired_nodes", serde_json::json!(report.expired_nodes))
+                            .detail_kv(
+                                "expired_dispatch_guards",
+                                serde_json::json!(report.expired_dispatch_guards),
+                            );
                         tracing::info!(target: CHECKPOINT_TARGET, checkpoint_json = %ev.to_json_line());
                     }
                 }

@@ -85,9 +85,15 @@ impl LeaseReclaimer for PgRepositories {
             reopened
         };
 
+        let expired_dispatch_guards = sqlx::query(EXPIRE_DISPATCH_GUARDS)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+
         let report = ReclaimReport {
             acquired_lock: true,
             expired_nodes,
+            expired_dispatch_guards,
         };
 
         if report.total_reclaimed() > 0 {
@@ -134,3 +140,18 @@ SET state = 'FAILED',
     error = 'Lease expired before the submission completed',
     updated_at = $1
 WHERE node_id = $2 AND lease_epoch = $3 AND agent_id = $4 AND state IN ('QUEUED', 'RUNNING')";
+
+const EXPIRE_DISPATCH_GUARDS: &str = "
+WITH expired AS (
+    SELECT guard_id
+    FROM pm_project_dispatch_guards
+    WHERE active AND expires_at IS NOT NULL AND expires_at <= clock_timestamp()
+    ORDER BY guard_id
+    FOR UPDATE SKIP LOCKED
+)
+UPDATE pm_project_dispatch_guards g
+SET active = FALSE,
+    released_at = COALESCE(g.released_at, clock_timestamp()),
+    release_reason = COALESCE(g.release_reason, 'expired')
+FROM expired
+WHERE g.guard_id = expired.guard_id";

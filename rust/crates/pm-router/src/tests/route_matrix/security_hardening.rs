@@ -330,3 +330,114 @@ async fn csrf_same_origin_and_no_store_and_server_time_etag_hardening() {
     );
     assert_eq!(resp2.status(), StatusCode::NOT_MODIFIED);
 }
+
+#[derive(Default)]
+struct StubProjectForceRelease {
+    last_reason: std::sync::Mutex<Option<String>>,
+}
+
+#[async_trait::async_trait]
+impl pm_service::projects::ProjectApi for StubProjectForceRelease {
+    async fn list_projects(
+        &self,
+        _auth: &AuthContext,
+        _page: pm_domain::projects::ProjectPage,
+    ) -> Result<Value, DomainError> {
+        Ok(json!({"items": [], "next_after": null}))
+    }
+
+    async fn execute(
+        &self,
+        _auth: &AuthContext,
+        _project: &str,
+        action: pm_domain::projects::ProjectAction,
+    ) -> Result<Value, DomainError> {
+        match action {
+            pm_domain::projects::ProjectAction::ForceReleaseDispatchGuard {
+                guard_id,
+                reason,
+                ..
+            } => {
+                *self.last_reason.lock().unwrap() = Some(reason.clone());
+                Ok(json!({
+                    "guard_id": guard_id.unwrap_or_else(|| "00112233-4455-4677-8899-aabbccddeeff".into()),
+                    "active": false,
+                    "release_reason": "admin_force_released",
+                    "release_note": reason,
+                }))
+            }
+            _ => Err(DomainError::NotFound("unused".into())),
+        }
+    }
+}
+
+#[tokio::test]
+async fn dispatch_guard_force_release_requires_admin_enforces_csrf_and_bypasses_maintenance() {
+    let account = Arc::new(MaintenanceAccount::default());
+    account
+        .enabled
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let projects = Arc::new(StubProjectForceRelease::default());
+    let mut state = full_wired_state(&RouteGroup::ALL)
+        .with_account_service(account)
+        .with_projects(Some(projects.clone()));
+    state.maintenance_gate = Arc::new(middleware::MaintenanceGate::with_ttl(
+        std::time::Duration::from_secs(30),
+    ));
+    let app = build_router(state);
+    let path = "/api/v4/projects/alpha/work/w1/dispatch-guard/force-release";
+
+    // Ordinary project route is blocked by maintenance (503).
+    assert_eq!(
+        call(
+            app.clone(),
+            request_with_token("/api/v4/projects/alpha", "admin")
+        )
+        .await
+        .0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+
+    // Non-admin, named planner, verifier, and prover-instance tokens are forbidden (403).
+    for token in ["member", "named-planner", "verifier", "prover-instance"] {
+        assert_eq!(
+            call(
+                app.clone(),
+                post_json(path, Some(token), json!({"reason": "stuck"}))
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN,
+            "token {token} must be forbidden on force-release"
+        );
+    }
+
+    // Cross-origin CSRF is rejected (403).
+    let mut csrf = post_json(path, Some("admin"), json!({"reason": "stuck"}));
+    csrf.headers_mut()
+        .insert(header::ORIGIN, "https://evil.example".parse().unwrap());
+    assert_eq!(call(app.clone(), csrf).await.0, StatusCode::FORBIDDEN);
+
+    // Named admin and unnamed Host token ("planner") succeed even under maintenance, with no-store.
+    for token in ["admin", "planner"] {
+        let (status, headers, body) = call(
+            app.clone(),
+            post_json(path, Some(token), json!({"reason": "adapter lost db"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "admin token {token} must succeed");
+        assert_eq!(
+            headers
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        let parsed: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["release_reason"], "admin_force_released");
+        assert_eq!(parsed["release_note"], "adapter lost db");
+    }
+    assert_eq!(
+        projects.last_reason.lock().unwrap().as_deref(),
+        Some("adapter lost db")
+    );
+}

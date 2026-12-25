@@ -216,6 +216,13 @@ impl ExternalVerifierPoolClient {
         LivePoolImportEvidence::new(Arc::clone(&self.latest_import_snapshot))
     }
 
+    /// Refresh the cached external verifier pool telemetry and synchronously
+    /// update the `LivePoolImportEvidence` snapshot (safe to call from
+    /// background tasks without blocking request handlers).
+    pub async fn refresh_import_evidence(&self) {
+        let _ = self.fetch().await;
+    }
+
     async fn fetch_one(
         http: &reqwest::Client,
         url: &str,

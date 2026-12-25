@@ -30,28 +30,6 @@ pub enum DomainError {
     Internal(String),
 }
 
-/// Honest liveness/readiness payload for `GET /api/health`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HealthStatus {
-    pub ok: bool,
-    pub service: String,
-    pub version: String,
-    pub component: String,
-    pub db_wired: bool,
-}
-
-impl HealthStatus {
-    pub fn skeleton() -> Self {
-        Self {
-            ok: true,
-            service: SERVICE_NAME.to_string(),
-            version: HOST_VERSION.to_string(),
-            component: "pm-host".to_string(),
-            db_wired: false,
-        }
-    }
-}
-
 /// Public endpoint directory returned inside `GET /api/runtime`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeEndpoints {
@@ -115,16 +93,6 @@ pub(crate) fn is_unsafe_invisible_char(c: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn skeleton_health_serializes_expected_fields() {
-        let value = serde_json::to_value(HealthStatus::skeleton()).expect("serialize health");
-        assert_eq!(value["ok"], true);
-        assert_eq!(value["service"], "ProofMesh");
-        assert_eq!(value["version"], HOST_VERSION);
-        assert_eq!(value["component"], "pm-host");
-        assert_eq!(value["db_wired"], false);
-    }
 
     #[test]
     fn domain_error_displays_inner_message() {

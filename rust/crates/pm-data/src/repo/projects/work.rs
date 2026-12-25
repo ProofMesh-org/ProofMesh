@@ -222,6 +222,9 @@ pub(super) async fn get(db: &mut PgConnection, p: &str, w: &str) -> DbResult<Val
             'holder_id',CASE WHEN w.expires_at>statement_timestamp() THEN w.holder_id END,
             'expires_at',CASE WHEN w.expires_at>statement_timestamp() THEN w.expires_at END,
             'delivery_id',own.delivery_id,
+            'active_dispatch_guard',CASE WHEN g.guard_id IS NOT NULL THEN jsonb_build_object(
+                'guard_id',g.guard_id::text,'delivery_id',g.delivery_id,
+                'acquired_at',g.acquired_at,'expires_at',g.expires_at) END,
             'source',CASE WHEN d.delivery_id IS NOT NULL THEN jsonb_build_object(
                 'project_id',d.project_id,'work_id',d.work_id,'delivery_id',d.delivery_id,
                 'version',d.version,'evidence_level',d.evidence_level,'content_sha256',d.content_sha256,
@@ -246,6 +249,9 @@ pub(super) async fn get(db: &mut PgConnection, p: &str, w: &str) -> DbResult<Val
          LEFT JOIN pm_delivery_verifications src_v ON (src_v.project_id,src_v.delivery_id)=(d.project_id,d.delivery_id)
          LEFT JOIN pm_deliveries own ON (own.project_id,own.work_id,own.version)=(w.project_id,w.work_id,w.version)
          LEFT JOIN pm_delivery_verifications own_v ON (own_v.project_id,own_v.delivery_id)=(own.project_id,own.delivery_id)
+         LEFT JOIN pm_project_dispatch_guards g
+           ON (g.project_id,g.work_id)=(w.project_id,w.work_id)
+          AND g.active AND (g.expires_at IS NULL OR g.expires_at>statement_timestamp())
          WHERE w.project_id=$1 AND w.work_id=$2",
     )
     .bind(p)

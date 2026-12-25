@@ -63,12 +63,7 @@ pub(crate) fn tags(raw: &[String]) -> (Vec<&str>, bool) {
 }
 
 fn base_import(name: &str) -> bool {
-    matches!(
-        name.split('.').next(),
-        Some("Mathlib" | "Init" | "Lean" | "Std" | "Lake")
-    ) || matches!(name, "Main" | "Statements")
-        || name.starts_with("Lib.")
-        || name.starts_with("New.")
+    name == "Mathlib" || name.starts_with("Mathlib.")
 }
 
 pub(crate) fn extension_module(name: &str) -> bool {
@@ -904,5 +899,30 @@ mod tests {
         assert!(public.tags.iter().all(|tag| tag != "MISSING_HYPOTHESIS"));
         let json = json!(public);
         assert!(json.get("failure_history").is_none() && json.get("blockers").is_none());
+    }
+
+    #[test]
+    fn base_imports_only_allows_only_mathlib() {
+        let task = TaskSummaryRecord::default();
+        for allowed in ["Mathlib", "Mathlib.Data.Nat.Basic"] {
+            let res = BaseImportsOnly.check(&task, &BTreeSet::from([allowed]));
+            assert!(res.environment_ready && res.signature_index_ready, "{allowed}");
+        }
+        for rejected in [
+            "Init",
+            "Lean",
+            "Std",
+            "Lake",
+            "Main",
+            "Statements",
+            "Lib.Helper",
+            "New.Lemma",
+        ] {
+            let res = BaseImportsOnly.check(&task, &BTreeSet::from([rejected]));
+            assert!(
+                !res.environment_ready && !res.signature_index_ready,
+                "{rejected} must not be treated as a base Mathlib import"
+            );
+        }
     }
 }

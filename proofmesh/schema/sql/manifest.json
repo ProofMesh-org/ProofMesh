@@ -245,6 +245,12 @@
       "name": "node-contributor-changes",
       "sql": "migrations/0032-node-contributor-changes.sql",
       "checksum": "cb54589b6ab7d42317a989b443111911340a0df6d0166c472cdddc773c968a6a"
+    },
+    {
+      "version": 33,
+      "name": "dispatch-guard-ttl",
+      "sql": "migrations/0033-dispatch-guard-ttl.sql",
+      "checksum": "50a0dc4d6039cce271056d28f443d62a4f16952ed30098ba5316779b784e5488"
     }
   ]
 }

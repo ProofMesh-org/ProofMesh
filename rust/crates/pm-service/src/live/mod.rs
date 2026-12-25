@@ -15,7 +15,7 @@ use crate::{
     DefaultHostService, HostService,
 };
 use pm_data::{ClusterRepository, DataError, SystemRepository};
-use pm_domain::{ClusterLiveRaw, DomainError, HealthStatus, RuntimeInfo, SchedulePolicyRecord};
+use pm_domain::{ClusterLiveRaw, DomainError, RuntimeInfo, SchedulePolicyRecord};
 use serde_json::{json, Value};
 pub use snapshot::{snapshot_etag, LiveSnapshot};
 use std::collections::BTreeSet;
@@ -228,9 +228,6 @@ impl ModelTierCatalog {
     }
 }
 impl<R, S: SystemRepository> LiveService<R, S> {
-    pub fn health(&self) -> HealthStatus {
-        self.system.health()
-    }
     pub fn runtime(&self) -> Result<RuntimeInfo, DomainError> {
         self.system.runtime()
     }

@@ -31,6 +31,7 @@ pub trait ProjectRepository: Send + Sync {
         actor: Option<&str>,
         action: &ProjectAction,
         lease_ttl: Duration,
+        guard_ttl: Option<Duration>,
     ) -> Result<Value, DomainError>;
 }
 
@@ -113,8 +114,9 @@ impl ProjectRepository for PgRepositories {
         actor: Option<&str>,
         action: &ProjectAction,
         lease_ttl: Duration,
+        guard_ttl: Option<Duration>,
     ) -> Result<Value, DomainError> {
-        execute(self, project, actor, action, lease_ttl)
+        execute(self, project, actor, action, lease_ttl, guard_ttl)
             .await
             .map_err(|e| e.0)
     }
@@ -135,6 +137,7 @@ async fn execute(
     actor: Option<&str>,
     action: &ProjectAction,
     ttl: Duration,
+    guard_ttl: Option<Duration>,
 ) -> DbResult<Value> {
     use ProjectAction::*;
     let read_only = action.is_read();
@@ -143,7 +146,9 @@ async fn execute(
     } else {
         repo.pool.begin_read_write().await?
     };
-    check_maintenance(&mut tx).await?;
+    if !matches!(action, ForceReleaseDispatchGuard { .. }) {
+        check_maintenance(&mut tx).await?;
+    }
     let result = if read_only {
         // Public projects allow read-only browsing; keep private non-members
         // and unknown projects indistinguishable.
@@ -189,7 +194,16 @@ async fn execute(
         }
     } else {
         let actor = actor.ok_or_else(|| forbidden("named_member_required"))?;
-        if !matches!(action, Create { .. }) {
+        if matches!(action, ForceReleaseDispatchGuard { .. }) {
+            // Host admins may break a wedged dispatch guard even when not a
+            // project member; still verify the target project exists.
+            sqlx::query_scalar::<_, String>(
+                "SELECT project_id FROM pm_projects WHERE project_id=$1",
+            )
+            .bind(project)
+            .fetch_one(&mut *tx)
+            .await?;
+        } else if !matches!(action, Create { .. }) {
             // Public visibility never grants write access. Keep non-members
             // and unknown projects indistinguishable.
             let owner: String = sqlx::query_scalar(
@@ -237,10 +251,25 @@ async fn execute(
             Submit(id, s) => delivery::submit(&mut tx, project, id, actor, s).await?,
             Review(id, r) => delivery::review(&mut tx, project, id, actor, r).await?,
             DispatchGuard(work_id, g) => {
-                dispatch_guard::acquire(&mut tx, project, work_id, g).await?
+                dispatch_guard::acquire(&mut tx, project, work_id, g, guard_ttl).await?
             }
             ReleaseDispatchGuard(work_id, guard_id) => {
                 dispatch_guard::release(&mut tx, project, work_id, guard_id).await?
+            }
+            ForceReleaseDispatchGuard {
+                work_id,
+                guard_id,
+                reason,
+            } => {
+                dispatch_guard::force_release(
+                    &mut tx,
+                    project,
+                    work_id,
+                    guard_id.as_deref(),
+                    actor,
+                    reason,
+                )
+                .await?
             }
             RecordKnowledge(entry) => knowledge::record(&mut tx, project, actor, entry).await?,
             _ => unreachable!("handled in read branch"),

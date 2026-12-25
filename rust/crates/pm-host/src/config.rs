@@ -103,6 +103,7 @@ pub struct HostConfig {
     pub reclaim_interval: Duration,
     pub background_tasks: bool,
     pub mcp_lease_ttl: Duration,
+    pub dispatch_guard_ttl: Option<Duration>,
     pub max_active_leases_per_member: Option<i64>,
     pub planner_can_create_tasks: bool,
     pub external_verifier: Option<ExternalVerifierConfig>,
@@ -433,6 +434,33 @@ impl HostConfig {
             }
             None => DEFAULT_MCP_LEASE_TTL_SECS,
         };
+        let dispatch_guard_ttl = match lookup("PROOFMESH_RUST_DISPATCH_GUARD_TTL_SECS")
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+        {
+            Some(raw) => {
+                let value = raw.parse::<u64>().map_err(|error| {
+                    format!("invalid PROOFMESH_RUST_DISPATCH_GUARD_TTL_SECS {raw:?}: {error}")
+                })?;
+                if value == 0 {
+                    None
+                } else if (pm_domain::projects::MIN_DISPATCH_GUARD_TTL_SECS
+                    ..=pm_domain::projects::MAX_DISPATCH_GUARD_TTL_SECS)
+                    .contains(&value)
+                {
+                    Some(Duration::from_secs(value))
+                } else {
+                    return Err(format!(
+                        "PROOFMESH_RUST_DISPATCH_GUARD_TTL_SECS {raw:?} must be 0 or between {} and {}",
+                        pm_domain::projects::MIN_DISPATCH_GUARD_TTL_SECS,
+                        pm_domain::projects::MAX_DISPATCH_GUARD_TTL_SECS,
+                    ));
+                }
+            }
+            None => Some(Duration::from_secs(
+                pm_domain::projects::DEFAULT_DISPATCH_GUARD_TTL_SECS,
+            )),
+        };
         let max_active_leases_per_member =
             match lookup("PROOFMESH_RUST_MAX_ACTIVE_LEASES_PER_MEMBER")
                 .map(|v| v.trim().to_string())
@@ -561,6 +589,7 @@ impl HostConfig {
             reclaim_interval: Duration::from_secs(reclaim_interval_secs),
             background_tasks,
             mcp_lease_ttl: Duration::from_secs(mcp_lease_ttl_secs),
+            dispatch_guard_ttl,
             max_active_leases_per_member,
             planner_can_create_tasks,
             external_verifier,

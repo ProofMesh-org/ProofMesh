@@ -45,6 +45,10 @@ pub(crate) fn router(enabled: bool) -> Router<AppState> {
             "/{project}/work/{work}/dispatch-guard/release",
             post(release_dispatch_guard),
         )
+        .route(
+            "/{project}/work/{work}/dispatch-guard/force-release",
+            post(force_release_dispatch_guard),
+        )
         .route("/{project}/work/{work}/deliveries", post(submit))
         .route("/{project}/deliveries", get(list_deliveries))
         .route("/{project}/deliveries/{delivery}", get(delivery))
@@ -65,6 +69,8 @@ struct Caller {
 }
 
 struct PlannerCaller(Caller);
+
+struct AdminCaller(Caller);
 
 struct Reader(Caller);
 
@@ -92,6 +98,22 @@ impl FromRequestParts<AppState> for PlannerCaller {
     type Rejection = ApiError;
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
         Caller::from_write_parts(parts, state, true).await.map(Self)
+    }
+}
+
+impl FromRequestParts<AppState> for AdminCaller {
+    type Rejection = ApiError;
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+        let auth = Caller::authorize(parts, state, ReadRoute::Tasks).await?;
+        super::github::same_origin_headers(state, &parts.headers)?;
+        let caller = Caller::from_auth(parts, state, auth)?;
+        if caller.auth.instance_enabled.is_some() || !caller.auth.is_host_admin() {
+            return Err(ApiError::forbidden("admin_required"));
+        }
+        if parts.uri.query().is_some() {
+            return Err(ApiError::bad_request("unexpected_query"));
+        }
+        Ok(Self(caller))
     }
 }
 
@@ -388,6 +410,28 @@ async fn release_dispatch_guard(
 ) -> Reply {
     c.run(&p, ProjectAction::ReleaseDispatchGuard(w, input.guard_id))
         .await
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ForceReleaseGuard {
+    #[serde(default)]
+    guard_id: Option<String>,
+    reason: String,
+}
+async fn force_release_dispatch_guard(
+    AdminCaller(c): AdminCaller,
+    Path((p, w)): Path<(String, String)>,
+    Input(input): Input<ForceReleaseGuard>,
+) -> Reply {
+    c.run(
+        &p,
+        ProjectAction::ForceReleaseDispatchGuard {
+            work_id: w,
+            guard_id: input.guard_id,
+            reason: input.reason,
+        },
+    )
+    .await
 }
 async fn submit(
     c: Caller,
