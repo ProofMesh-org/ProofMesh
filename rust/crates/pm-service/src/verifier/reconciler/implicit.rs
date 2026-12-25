@@ -45,7 +45,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             return Ok(ImplicitSubmission::Reserve(key.submission_id));
         };
         check(&base)?;
-        if !base.is_retryable_failure() {
+        if !super::job_is_retryable_failure(&base) {
             return Ok(ImplicitSubmission::Replay(Box::new(base)));
         }
         let attempt = self

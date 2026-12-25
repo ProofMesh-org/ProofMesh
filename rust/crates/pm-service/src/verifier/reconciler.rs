@@ -151,6 +151,10 @@ fn build_diagnostic_fields(
     (diagnostic, lean_error_digest, errors, verifiable_fact)
 }
 
+fn job_is_retryable_failure(job: &ExternalVerificationJobRecord) -> bool {
+    job.is_retryable_failure()
+}
+
 /// Bridges `ExternalVerifierRepository` (PG16) and `ExternalVerifierApi`
 /// (unified `pm-verifier-server`).
 pub struct ExternalVerifierBridge<R> {

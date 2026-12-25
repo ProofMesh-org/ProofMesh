@@ -33,16 +33,6 @@ pub trait ExternalVerifierRepository: Send + Sync {
         Ok(())
     }
 
-    async fn find_external_job_by_key(
-        &self,
-        operation: &str,
-        member_id: &str,
-        agent_id: &str,
-        node_id: &str,
-        lease_epoch: i32,
-        submission_id: &str,
-    ) -> Result<Option<ExternalVerificationJobRecord>, DataError>;
-
     /// Resolve the current attempt after the original implicit job has failed
     /// retryably. Stores with historical random retry keys override this lookup.
     async fn resolve_implicit_retry(
@@ -74,6 +64,16 @@ pub trait ExternalVerifierRepository: Send + Sync {
             ordinal += 1;
         }
     }
+
+    async fn find_external_job_by_key(
+        &self,
+        operation: &str,
+        member_id: &str,
+        agent_id: &str,
+        node_id: &str,
+        lease_epoch: i32,
+        submission_id: &str,
+    ) -> Result<Option<ExternalVerificationJobRecord>, DataError>;
 
     /// Atomically verifies the active lease + attempt budget, inserts a pending
     /// `external_verification_jobs` row (or returns the conflicting existing row
