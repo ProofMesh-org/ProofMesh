@@ -21,6 +21,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Barrier;
 
+#[path = "pg_queue_integration/external_job_storage.rs"]
+mod external_job_storage;
 #[path = "common/test_schema.rs"]
 mod test_schema;
 
