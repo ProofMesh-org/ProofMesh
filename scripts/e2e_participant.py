@@ -148,8 +148,8 @@ def exercise(url, token, db, proxy, author):
         arguments=dict(**common, mode="draft", proof_body="by decide", submission_id=secrets.token_hex(12)),
     )
     assert retired_draft.get("isError") is True, retired_draft
-    assert "retired" not in retired_draft["content"][0]["text"], retired_draft
-    print("MCP submit_proof(mode=draft) reached the canonical draft queue", flush=True)
+    assert "built-in verifier queue retired" in retired_draft["content"][0]["text"], retired_draft
+    print("MCP submit_proof(mode=draft) failed closed on the retired built-in queue", flush=True)
     call("save_checkpoint", **common, release=True, note="Integration test", submission_id=secrets.token_hex(12))
     with db.transaction(write=False) as conn:
         assert conn.execute("SELECT status FROM nodes WHERE node_id='demo_root'").fetchone()[0] == "OPEN"
