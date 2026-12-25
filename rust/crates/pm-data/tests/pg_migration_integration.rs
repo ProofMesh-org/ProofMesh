@@ -823,6 +823,7 @@ fn postgres_schema_migrations_contract() {
     let repair_schema = unique_schema("pm_migrate_repair");
     let pause_reason_schema = unique_schema("pm_migrate_pause_reason");
     let dev_33_schema = unique_schema("pm_migrate_dev_33");
+    let research_schema = unique_schema("pm_migrate_research_dev_33");
     let restricted = match (
         env::var("PROOFMESH_PG_RESTRICTED_DATABASE_URL"),
         env::var("PROOFMESH_PG_RESTRICTED_SCHEMA"),
@@ -846,7 +847,8 @@ fn postgres_schema_migrations_contract() {
             run_schema_bootstrap_contract(&dsn, &bundle, &bootstrap_schema).await;
             run_legacy_repair_contract(&dsn, &bundle, &repair_schema).await;
             run_task_pause_reason_contract(&dsn, &bundle, &pause_reason_schema).await;
-            dev_0033::run(&dsn, &bundle, &dev_33_schema).await;
+            dev_0033::run(&dsn, &bundle, &dev_33_schema, false).await;
+            dev_0033::run(&dsn, &bundle, &research_schema, true).await;
             if let Some((restricted_dsn, restricted_schema)) = &restricted {
                 run_restricted_role_contract(restricted_dsn, restricted_schema).await;
             }
@@ -859,6 +861,7 @@ fn postgres_schema_migrations_contract() {
         cleanup_schema(&dsn, &repair_schema).await;
         cleanup_schema(&dsn, &pause_reason_schema).await;
         cleanup_schema(&dsn, &dev_33_schema).await;
+        cleanup_schema(&dsn, &research_schema).await;
     });
     if let Err(payload) = result {
         std::panic::resume_unwind(payload);

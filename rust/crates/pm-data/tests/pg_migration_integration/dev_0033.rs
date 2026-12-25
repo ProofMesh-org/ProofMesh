@@ -2,7 +2,7 @@ use super::*;
 use pm_data::{migrate::check_schema_migrations, migration_checksum};
 use pm_domain::SchemaMigrationBundle;
 
-pub(super) async fn run(dsn: &str, current: &SchemaMigrationBundle, schema: &str) {
+pub(super) async fn run(dsn: &str, current: &SchemaMigrationBundle, schema: &str, research: bool) {
     let admin = PgPoolHandle::connect(&PgPoolConfig::new(dsn))
         .await
         .unwrap();
@@ -33,6 +33,9 @@ pub(super) async fn run(dsn: &str, current: &SchemaMigrationBundle, schema: &str
          INSERT INTO exploration_settings(task_id,max_active,draft_limit) VALUES ('saved',2,3);
          INSERT INTO proposal_attempts(member_key,created_at) VALUES ('sample',4.0);"
     ).execute(pool.pool()).await.unwrap();
+    if research {
+        seed_research(&pool, current).await;
+    }
     let original = recorded_versions(&pool).await;
     // The read-only preflight must continue to reject this lineage.
     assert!(matches!(
@@ -81,6 +84,25 @@ pub(super) async fn run(dsn: &str, current: &SchemaMigrationBundle, schema: &str
         .collect();
     assert_eq!([a.applied_versions, b.applied_versions].concat(), expected);
     check_schema_migrations(&pool, current, 5000).await.unwrap();
+    let archived: Vec<(i32, String, String)> = sqlx::query_as(
+        "SELECT version, name, checksum FROM pm_dev33_schema_migrations ORDER BY version",
+    )
+    .fetch_all(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(archived, original);
+    if research {
+        let preserved: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM research_project_subscriptions WHERE project_id='project')
+             AND (SELECT count(*) FROM pm_dev33_schema_migrations
+                  WHERE version BETWEEN 13 AND 15 AND applied_at < 1) = 3
+             AND NOT EXISTS (SELECT FROM schema_migrations WHERE version BETWEEN 13 AND 15)",
+        )
+        .fetch_one(pool.pool())
+        .await
+        .unwrap();
+        assert!(preserved);
+    }
     let preserved: bool = sqlx::query_scalar(
         "SELECT (SELECT applied_at = 1.5 FROM schema_migrations WHERE version = 39)
          AND (SELECT applied_at = 3. FROM schema_migrations WHERE version = 33)
@@ -152,4 +174,30 @@ async fn check_drift(pool: &PgPoolHandle, current: &SchemaMigrationBundle, old: 
         apply_schema_migrations(pool, &changed, 2.).await,
         Err(MigrationError::Drift(_))
     ));
+}
+
+// Exercise the three archived ledger rows independently of the implementation
+// constants (captured from the 66a610c9 release). No retired application SQL
+// is required by the migrator.
+async fn seed_research(pool: &PgPoolHandle, current: &SchemaMigrationBundle) {
+    sqlx::raw_sql(
+        "CREATE TABLE research_project_subscriptions (project_id text);
+         INSERT INTO research_project_subscriptions VALUES ('project');
+         INSERT INTO schema_migrations(version,name,applied_at,checksum) VALUES
+         (13,'research-closeout-ledger',0.5,'59e807349c7f54021efeaeb1560cfce033f92b573f2e7baca9dfb6ea264df203'),
+         (14,'research-closeout-hardening',0.6,'524c4b74f199795aaab3e32b204a7ea073b7bae737803aadbc7a9451373693bc');",
+    ).execute(pool.pool()).await.unwrap();
+    for change in [
+        "INSERT INTO schema_migrations(version,name,applied_at,checksum) VALUES
+              (15,'research-closeout-extended',0.7,'unknown')",
+        "UPDATE schema_migrations SET checksum='75998770400392298242a2d04b99fb29ed9334fde6e45612cdc378dd10c3d410',
+              name='other' WHERE version=15",
+        "UPDATE schema_migrations SET name='research-closeout-extended' WHERE version=15",
+    ] {
+        let before = recorded_versions(pool).await;
+        let error = apply_schema_migrations(pool, current, 2.).await.unwrap_err();
+        assert!(matches!(error, MigrationError::Drift(ref msg) if msg.contains("research migration 15")));
+        assert_eq!(recorded_versions(pool).await, before);
+        sqlx::query(change).execute(pool.pool()).await.unwrap();
+    }
 }
