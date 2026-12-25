@@ -64,7 +64,8 @@ pub(crate) async fn compute_kept_and_pruned(
 }
 
 /// Validates the full post-replan live task DAG with `validate_assembly_graph`:
-/// excludes `prune_ids`, replaces `target_node_id`'s outgoing `node_edges` with
+/// sets the target to OPEN (reset) or DECOMPOSED (replacement), excludes
+/// `prune_ids`, replaces `target_node_id`'s outgoing `node_edges` with
 /// `unique_shared`, appends new `children`, and rejects cycles (via `parent_node_id`,
 /// `shared_child_ids`, or `depends_on`), duplicate `depends_on`, and dangling
 /// `depends_on` from kept/external live nodes into `prune_ids`.
@@ -72,6 +73,7 @@ pub(crate) async fn validate_replan_graph(
     db: &mut PgConnection,
     task_id: &str,
     target_node_id: &str,
+    target_status: &str,
     prune_ids: &[String],
     unique_shared: &[String],
     children: &[ChildNodeSpec],
@@ -116,7 +118,7 @@ pub(crate) async fn validate_replan_graph(
                 .collect()
         };
         let status: &str = if node_id == target_node_id {
-            "DECOMPOSED"
+            target_status
         } else {
             row.try_get("status").map_err(map_sqlx)?
         };
@@ -336,6 +338,7 @@ pub(crate) async fn preflight_replan_structure(
         &mut tx,
         &task_id,
         &req.target_node_id,
+        "DECOMPOSED",
         &prune_ids,
         &req.shared_child_ids,
         &children,

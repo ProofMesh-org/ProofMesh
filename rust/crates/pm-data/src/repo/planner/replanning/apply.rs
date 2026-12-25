@@ -227,6 +227,7 @@ pub(crate) async fn apply_replan_decomposition(
         &mut tx,
         &task_id,
         &req.target_node_id,
+        "DECOMPOSED",
         &prune_ids,
         &unique_shared,
         &deduped_children,

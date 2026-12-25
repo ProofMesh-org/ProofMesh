@@ -129,6 +129,19 @@ pub(super) async fn replan_node(
         }
     }
 
+    // A live node outside the subtree may depend on a descendant without
+    // sharing it via node_edges. Validate the reopened leaf before any writes.
+    dag::validate_replan_graph(
+        &mut tx,
+        &task_id,
+        node_id,
+        "OPEN",
+        &descendant_ids,
+        &[],
+        &[],
+    )
+    .await?;
+
     // Close any active contribution sessions on the target node and all pruned descendants.
     sqlx::query(
         "UPDATE contribution_sessions
