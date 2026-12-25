@@ -1181,6 +1181,90 @@ async fn public_visibility_allows_read_only_browsing_without_write_access() {
 }
 
 #[tokio::test]
+async fn reclaimer_pages_guards_independently_of_a_locked_node_and_retries_busy_guards() {
+    let Some(f) = Fixture::setup("guard_batches").await else {
+        return;
+    };
+    f.init().await;
+    sqlx::query(
+        "WITH t AS (
+             INSERT INTO tasks(task_id, module_name, frozen_statement, imports, backend)
+             VALUES ('guard-test', 'Demo', 'True', '[]', 'lean') RETURNING task_id
+         )
+         INSERT INTO nodes(task_id, node_id, statement, imports, status, lease_expires_at)
+         SELECT task_id, 'busy', 'True', '[]', 'LEASED', 999 FROM t",
+    )
+    .execute(f.pool.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "WITH items AS (
+             INSERT INTO pm_work_items(
+                 project_id, work_id, bench_id, manifest_version, kind, title, spec, created_by,
+                 status, lease_epoch
+             )
+             SELECT 'demo', 'w' || i, 'input', 'v1', 'test', 'Test', '{}', 'owner', 'ACCEPTED', 1
+             FROM generate_series(1, 132) i RETURNING work_id
+         ), deliveries AS (
+             INSERT INTO pm_deliveries(
+                 project_id, work_id, version, author_id, lease_epoch, request_id, kind,
+                 input_fingerprint, config_sha256, evidence_level, content, content_sha256,
+                 review_status, reviewer_id, review_note
+             )
+             SELECT 'demo', work_id, 1, 'a', 1, work_id, 'report', 'fixture', repeat('a', 64),
+                    'observation', 'test', repeat('b', 64), 'accepted', 'owner', 'ok'
+             FROM items RETURNING delivery_id, work_id, content_sha256
+         )
+         INSERT INTO pm_project_dispatch_guards(
+             guard_id, project_id, work_id, delivery_id, work_version, lease_epoch,
+             manifest_version, bench_id, kind, content_sha256, active, acquired_at, expires_at
+         )
+         SELECT gen_random_uuid(), 'demo', work_id, delivery_id, 1, 1, 'v1', 'input', 'test',
+                content_sha256, TRUE, now() - interval '2 hours',
+                CASE work_id WHEN 'w131' THEN NULL WHEN 'w132' THEN now() + interval '1 hour'
+                     ELSE now() - interval '1 hour' END
+         FROM deliveries",
+    )
+    .execute(f.pool.pool())
+    .await
+    .unwrap();
+
+    let mut busy = f.pool.begin_read_write().await.unwrap();
+    sqlx::query("SELECT node_id FROM nodes WHERE node_id = 'busy' FOR UPDATE")
+        .fetch_one(&mut *busy)
+        .await
+        .unwrap();
+    sqlx::query(
+        "SELECT 1 FROM pm_project_dispatch_guards WHERE expires_at < now()
+         ORDER BY guard_id LIMIT 1 FOR UPDATE",
+    )
+    .fetch_one(&mut *busy)
+    .await
+    .unwrap();
+    let sweep = || tokio::time::timeout(Duration::from_secs(5), f.repo.reclaim_if_leader(1000.0));
+    let report = sweep().await.unwrap().unwrap();
+    assert!(report.acquired_lock);
+    assert_eq!(report.expired_nodes, 0);
+    assert_eq!(report.expired_dispatch_guards, 129);
+    assert_eq!(sweep().await.unwrap().unwrap().total_reclaimed(), 0);
+    busy.rollback().await.unwrap();
+    let retried = sweep().await.unwrap().unwrap();
+    assert_eq!(retried.expired_nodes, 1);
+    assert_eq!(retried.expired_dispatch_guards, 1);
+    let (expired, protected): (i64, i64) = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE NOT active AND release_reason = 'expired'
+                                 AND released_at IS NOT NULL),
+                count(*) FILTER (WHERE active AND work_id IN ('w131', 'w132'))
+         FROM pm_project_dispatch_guards",
+    )
+    .fetch_one(f.pool.pool())
+    .await
+    .unwrap();
+    assert_eq!((expired, protected), (130, 2));
+    f.finish().await;
+}
+
+#[tokio::test]
 async fn dispatch_guard_ttl_expiry_reclaim_force_release_and_seam05_auto_verify_unlock() {
     let Some(f) = Fixture::setup("guard_ttl").await else {
         return;
