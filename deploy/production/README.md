@@ -2,21 +2,21 @@
 
 Host 构建还会按同一 Verifier 锁定产出独立的[五档受信验证服务包](../verifier-lanes/README.md)。Host 归档、草稿发布、正式接收器和项目绑定各自独立。上线后可在对应发布环境设置 `PRODUCTION_VERIFY_LANES`，例如 `AXIOMS,L2`，让独立 Host 更新和联合发布都核对这些档位已上报且在线。该变量默认空，不负责切流。
 
-日常改动先合入各仓 dev。发布 PR 将 Engine dev 合入 main。合并前在 [release.json](release.json) 固定已评审的 Client 和 Web 完整提交。更新 Client 时同步调整 participant-v3.yml 中固定的 Client checkout 提交，CI 会检查两处一致。Engine 取最终合并提交。Client 可以来自 dev，无须等它先进入 main。Web 从该提交在隔离 runner 上构建静态目录。两个仓库都不需要生产 SSH 权限。独立 Daemon、Goldbach 服务和 Python 兼容 Host 沿用线上版本。
+日常改动先合入各仓 dev。发布 PR 将 Engine dev 合入 main。合并前在 [release.json](release.json) 固定已评审的 Client 和 Web 完整提交。更新 Client 时同步调整 participant-v3.yml 中固定的 Client checkout 提交，CI 会检查两处一致。Engine 取最终合并提交。Client 可以来自 dev，无须等它先进入 main。Web 从该提交在隔离 runner 上构建静态目录。两个仓库都不需要生产 SSH 权限。独立 Daemon 与独立 Goldbach 服务沿用各自线上版本。
 
 ## 准备一次发布
 
-1. 订好 Engine 版本，核对 pyproject.toml、proofmesh/__init__.py、rust/Cargo.toml、Cargo.lock 和 pm-domain 的 HOST_VERSION。使用新的稳定版本。发布 PR 会拒绝版本分歧、倒退和指向其他提交的标签。
+1. 订好 Engine 版本，核对 `pyproject.toml`、`rust/Cargo.toml`、`Cargo.lock` 和 `rust/crates/pm-domain/src/lib.rs` 的 `HOST_VERSION`（与 `plan.py` 校验一致）。使用新的稳定版本。发布 PR 会拒绝版本分歧、倒退和指向其他提交的标签。
 2. 需要更新用户侧 Worker 时，同步更新 deploy/verifier/release-tag、Engine 和 Client 两份 Compose。未换标签时两个架构都拉取既有镜像测试。换标签时用同一份 release Worker 构建候选，正式版不移动 participant-v1。Web 或 Client 没有改动时保留对应提交。
 3. 核对预发站的设备登录和草稿回执。发布 PR 在两个原生架构上检查稳定版 Client 安装包、Compose、真实 Lean、Mathlib 和 PostgreSQL。amd64 使用待上线的静态 Host，arm64 使用同一提交的原生 Host。CI 里的 GitHub 会话由夹具创建。
 4. 合并后重新检查最终 main 提交。Production 调用核心和 Rust CI，发布任务串行执行。生产接收器先备份数据库，切换 Host，检查运行进程、回环、公网和候选 Client 的只读 MCP 握手。随后用 GitHub App 快进 Client v3-dist，逐个比对五个公开下载，再切换 /client/v3/ 镜像和 Web，并从公网比对实际内容。最后创建同名 Engine tag 和 Latest Release，附带 release.json、Host 归档和 Worker。v2 的 GitHub Release 和 Client 自身版本标签由 Client 仓管理。
 
 ## 首次启用前
 
-以下配置独立于合并到 dev 的操作。先在隔离环境演练成功、失败和重跑。现有 /opt/proofmesh/v3-ef31e31 路径和兼容服务热修必须保留，原地套用预发脚本会切错路径。
+以下配置独立于合并到 dev 的操作。先在隔离环境演练成功、失败和重跑。生产环境使用下文独立的 `/opt/proofmesh/production` 目录布局与 `receive.py`，勿原地套用预发部署脚本。
 
 - 在 Client dev 接入 [Client #38](https://github.com/ProofMesh-org/proofmesh-client/pull/38)，确保 Client main 不再独立写 v3-dist。创建仅安装到 proofmesh-client 的 GitHub App，授予 Contents 写权限。用分支规则约束其分发写入到 v3-dist，保护源分支。Engine 需能向已有 GHCR 包发布。
-- Engine 的 production Environment 限制 main。设置变量 RELEASE_APP_ID 和 secrets RELEASE_APP_PRIVATE_KEY、PRODUCTION_HOST、PRODUCTION_USER、PRODUCTION_SSH_KEY、PRODUCTION_SSH_KNOWN_HOSTS，非默认 SSH 端口用 PRODUCTION_PORT。首次切换保留环境审批，验收后在改用合并授权时移除二次审批。main 保留兼容 Host 的 skeleton-lean 实测，并将 release-gate 和 Linux、Windows 的 verify 作业列为必需检查。以发布 PR 实际出现的检查名配置。
+- Engine 的 production Environment 限制 main。设置变量 RELEASE_APP_ID 和 secrets RELEASE_APP_PRIVATE_KEY、PRODUCTION_HOST、PRODUCTION_USER、PRODUCTION_SSH_KEY、PRODUCTION_SSH_KNOWN_HOSTS，非默认 SSH 端口用 PRODUCTION_PORT。首次切换保留环境审批，验收后在改用合并授权时移除二次审批。main 分支的 `ci.yml` 仍对历史锁定提交运行 `skeleton-lean` 实测，并将 `release-gate` 和 Linux、Windows 的 `verify` 作业列为必需检查。以发布 PR 实际出现的检查名配置。
 - 生产接收器使用 Linux、Python 3.11+、PG16 客户端、systemd。将 receive.py 作为 root 所有的固定文件安装到 /usr/local/libexec，使用专用 SSH 公钥的 restrict 与强制命令，sudo 仅允许执行该固定接收器并保留 SSH_ORIGINAL_COMMAND。禁止通用 shell、端口转发及任意命令参数。接收器只支持 status、host 和 assets。接收器文件升级单独评审，禁止让上传包替换它。
 - 准备 root 管理的 /opt/proofmesh/production 和 releases 子目录。为当前已验证版本准备初始目录，内含 bin/pm-host、worker、web（含同源 web/client/v3 镜像）、client、host.env 和有 engine 完整提交号、version 的 release.json。host、assets 与 web 符号链接指向对应目录。pm-host.service 的 ExecStart 指向 /opt/proofmesh/production/host/bin/pm-host，并通过可选的 host.env 注入 PROOFMESH_BUILD_COMMIT。Caddy 站点根目录指向 /opt/proofmesh/production/web，/client/v3/ 优先从 web/client/v3 读取并回退至 assets/client，Worker 制品从 host/worker 读取。旧 Python 兼容 Host（proofmesh-compat-v3.service）已退役，根路径 /install.sh 与 /install.ps1 由纯 Rust Host 重定向到 /client/v3/。
 - 配置 root 的 libpq service proofmesh-production，与运行中 Host 的数据库及 search_path 保持一致。为无登录权限的 proofmesh-smoke 建立独立目录 /etc/proofmesh-smoke（root:proofmesh-smoke，0750）。专用 Prover 验收凭据存放在该目录的 prover.token（proofmesh-smoke，0400），无需授予它访问 /etc/proofmesh 的权限。接收器仅调用 initialize 和 tools/list，不领取或提交任务。确认备份空间、备份留存和恢复演练。pg_restore --list 只能检查备份目录可读。

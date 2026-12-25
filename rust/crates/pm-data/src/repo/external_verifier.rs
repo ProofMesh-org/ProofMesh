@@ -3,7 +3,8 @@
 mod helpers;
 
 use self::helpers::{
-    decode_external_job, decode_str_vec, load_leaf_context_in_tx, record_external_verification_run,
+    decode_external_job, decode_str_vec, find_external_job_by_key_in_tx,
+    find_external_job_for_req_in_tx, load_leaf_context_in_tx, record_external_verification_run,
     SELECT_EXTERNAL_JOB_COLUMNS,
 };
 use super::{
@@ -288,23 +289,18 @@ impl ExternalVerifierRepository for PgRepositories {
         submission_id: &str,
     ) -> Result<Option<ExternalVerificationJobRecord>, DataError> {
         let mut tx = self.pool.begin_read_only().await?;
-        let sql = format!(
-            "SELECT {SELECT_EXTERNAL_JOB_COLUMNS}
-             FROM external_verification_jobs
-             WHERE operation = $1 AND member_id = $2 AND agent_id = $3
-               AND node_id = $4 AND lease_epoch = $5 AND submission_id = $6"
-        );
-        let row = sqlx::query(&sql)
-            .bind(operation)
-            .bind(member_id)
-            .bind(agent_id)
-            .bind(node_id)
-            .bind(lease_epoch)
-            .bind(submission_id)
-            .fetch_optional(&mut *tx)
-            .await?;
+        let job = find_external_job_by_key_in_tx(
+            &mut tx,
+            operation,
+            member_id,
+            agent_id,
+            node_id,
+            lease_epoch,
+            submission_id,
+        )
+        .await?;
         tx.commit().await?;
-        row.as_ref().map(decode_external_job).transpose()
+        Ok(job)
     }
 
     async fn reserve_external_job(
@@ -314,25 +310,10 @@ impl ExternalVerifierRepository for PgRepositories {
         let mut tx = self.pool.begin_read_write().await?;
 
         // Fast-path replay lookup before taking a write lock on `nodes`.
-        let lookup_sql = format!(
-            "SELECT {SELECT_EXTERNAL_JOB_COLUMNS}
-             FROM external_verification_jobs
-             WHERE operation = $1 AND member_id = $2 AND agent_id = $3
-               AND node_id = $4 AND lease_epoch = $5 AND submission_id = $6"
-        );
-        if let Some(existing) = sqlx::query(&lookup_sql)
-            .bind(&req.operation)
-            .bind(&req.member_id)
-            .bind(&req.agent_id)
-            .bind(&req.node_id)
-            .bind(req.lease_epoch)
-            .bind(&req.submission_id)
-            .fetch_optional(&mut *tx)
-            .await?
-        {
+        if let Some(record) = find_external_job_for_req_in_tx(&mut tx, req).await? {
             tx.commit().await?;
             return Ok(ReserveExternalJobOutcome {
-                record: decode_external_job(&existing)?,
+                record,
                 inserted: false,
             });
         }
@@ -350,6 +331,20 @@ impl ExternalVerifierRepository for PgRepositories {
         let Some(node) = node else {
             return Err(DataError::NotFound(format!("node {}", req.node_id)));
         };
+
+        // Lock-free MVCC replay re-check AFTER holding `nodes FOR UPDATE`: all
+        // inserts for `node_id` serialize on this node lock, so any conflicting
+        // row is already visible here without waiting on `external_verification_jobs`.
+        // This prevents `INSERT ... ON CONFLICT` from blocking on concurrent
+        // `abort_reserved_external_job` / `complete_external_job` / settlement
+        // transactions that hold `external_verification_jobs -> nodes` (`40P01`).
+        if let Some(record) = find_external_job_for_req_in_tx(&mut tx, req).await? {
+            tx.commit().await?;
+            return Ok(ReserveExternalJobOutcome {
+                record,
+                inserted: false,
+            });
+        }
         let status: String = node.try_get("status")?;
         let version: i32 = node.try_get("version")?;
         let current_epoch: i32 = node.try_get("lease_epoch")?;
@@ -460,17 +455,13 @@ impl ExternalVerifierRepository for PgRepositories {
                 inserted: true,
             }
         } else {
-            let existing = sqlx::query(&lookup_sql)
-                .bind(&req.operation)
-                .bind(&req.member_id)
-                .bind(&req.agent_id)
-                .bind(&req.node_id)
-                .bind(req.lease_epoch)
-                .bind(&req.submission_id)
-                .fetch_one(&mut *tx)
-                .await?;
+            let record = find_external_job_for_req_in_tx(&mut tx, req)
+                .await?
+                .ok_or_else(|| {
+                    DataError::Conflict("concurrent external verification job disappeared".into())
+                })?;
             ReserveExternalJobOutcome {
-                record: decode_external_job(&existing)?,
+                record,
                 inserted: false,
             }
         };
@@ -971,3 +962,6 @@ impl ExternalVerifierRepository for PgRepositories {
         .await
     }
 }
+
+#[cfg(test)]
+mod tests;

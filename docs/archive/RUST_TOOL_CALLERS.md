@@ -1,3 +1,5 @@
+> **归档文档（历史留痕，不再维护）**：适用版本/基线 `#498 / #499 / 4b2c6b693905`；现役替代入口见 [系统架构真相源](../SYSTEM_ARCHITECTURE.md)。
+
 # Python callers during the Rust tool transition (#498 / #499)
 
 ## Active tool entry points

@@ -26,34 +26,38 @@
 ### 2.1 浏览器与客户端入口
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/`、`/api/runtime` | 无头引擎能力发现与通用端点清单；公开大屏开启时可匿名读取；含可核验版本元数据 `commit`（7–40 位小写十六进制或 `null`）、`deployed_at`（规范化 UTC 时间戳或 `null`）与已启用能力组 `capabilities`（按字母排序的 `RouteGroup` 列表），以及 `endpoints.web_bootstrap` |
-| GET | `/api/web/bootstrap` | 浏览器前端启动发现端点（随 `runtime` 能力组挂载，始终支持匿名只读，`Cache-Control: no-store`、`Vary: Authorization, Cookie`）；一次返回 `github_enabled`、`github_username`、`github_bound`、`installer_origin`、`version`、`commit`、`deployed_at`、`remote_verifier`、`tokenless_workbench`、`metacognition`、`project_api`（`projects` 启用时为 `"v4"`，否则 `"legacy"`）、`public_dashboard`、`open_registration` 与 `capabilities` |
-| GET | `/api/health` | 健康与版本、`api_mode: "headless"`、`metacognition`、工具指纹、verifier 模式。受保护的 Host 需要凭据 |
-| GET | `/api/cluster/live` | 公开大屏开启时可匿名读取脱敏快照；完整数据依赖调用身份 |
-| GET | `/api/leaderboard` | 跨任务贡献榜；受保护的 Host 需要凭据 |
-| GET | `/api/site-notices`、`/api/models/tiers` | 公开大屏开启时可匿名访问 |
-| GET | `/install.sh`、`/install.ps1`、`/client.pyz`、`/client.pyz.sha256` | 独立 Client 发布的制品；`GET /api/runtime` 的 `client_artifacts_hosted` 字段指示是否配置目录（仅配置 `PROOFMESH_RUST_CLIENT_ARTIFACTS` 时提供，未配置返回 JSON 404） |
-| GET | `/client-bundle.json` | 同一制品目录中的可选 Client 发布清单。存在时返回原始 JSON。目录未配置或文件缺失时返回 JSON 404，Client 随后尝试使用 `/client.pyz.sha256` 查更新。 |
-| OPTIONS | `*` | 可选 CORS 预检（`--cors-origin` / `PROOFMESH_CORS_ORIGIN` 已随 #387 退役，`pm-host` 无该配置） |
-| POST | `/mcp` | MCP over HTTP，受保护的 Host 需要凭据（支持 `pmt_` PAT、GitHub 网页会话、静态令牌与 Prover 实例凭据） |
+| GET | `/api/runtime` | 无头引擎能力发现与通用端点清单（`Runtime` 组）；公开大屏开启时可匿名读取；含可核验版本元数据 `commit`（7–40 位小写十六进制或 `null`）、`deployed_at`（规范化 UTC 时间戳或 `null`）、已启用能力组 `capabilities`（按字母排序的 `RouteGroup` 列表）、`client_artifacts_hosted`（布尔值）与 `endpoints` |
+| GET | `/api/web/bootstrap` | 浏览器前端启动发现端点（随 `Runtime` 组挂载，始终支持匿名只读，`Cache-Control: no-store`、`Vary: Authorization, Cookie`）；一次返回 `github_enabled`、`github_device_pat`、`github_username`、`github_bound`、`installer_origin`、`version`、`commit`、`deployed_at`、`remote_verifier`、`tokenless_workbench`、`metacognition`、`project_api`（`projects` 启用时为 `"v4"`，否则 `"legacy"`）、`public_dashboard`、`open_registration` 与 `capabilities` |
+| GET | `/api/health` | 健康与版本、`api_mode: "headless"`、`database_backend`、`backend`、`verifier_mode`、`roles`/`role`/`member_id`（`planner`/`admin` 另附 `planner_can_approve_replan: true`）。始终需要凭据 |
+| GET | `/api/cluster/live` | 公开大屏开启时可匿名读取脱敏快照；完整数据依赖调用身份（`ClusterLive` 组） |
+| GET | `/api/leaderboard` | 跨任务贡献榜；受保护的 Host 需要凭据（`ClusterLive` 组） |
+| GET | `/api/site-notices`、`/api/models/tiers` | 公开大屏开启时可匿名访问（分别为 `SiteNotices`、`ModelsTiers` 组） |
+| GET | `/install.sh`、`/install.ps1` | 随 `Runtime` 组挂载，返回 `307 Temporary Redirect` 分别指向 `/client/v3/install.sh`、`/client/v3/install.ps1`。`PROOFMESH_RUST_CLIENT_ARTIFACTS` 为布尔开关，仅控制 `/api/runtime` 的 `client_artifacts_hosted` 标志（反向代理同域托管客户端制品，Engine 不直接提供 `/client.pyz*` 或 `/client-bundle.json`） |
+| POST | `/mcp` | MCP over HTTP，受保护的 Host 需要凭据（支持 `pmt_` PAT、GitHub 网页会话、静态令牌与 Prover 实例凭据；`Mcp` 组） |
+| GET | `/metrics` | Prometheus 指标输出（`Metrics` 组） |
 
-> 注：前端页面（`/live`、`/status`、`/admin`、`/join`、`/join/form`、`/static/workbench/*`）已从 Engine 移出至 `proofmesh-web`，直接请求 Engine 将返回 JSON 404；成员客户端与 stdio 代理移出至 `proofmesh-client`。`GET /auth/github/account` 在 Engine 侧返回 JSON 会话状态，`POST /auth/github/account` 返回账号详情（见 2.4）。
-
-Rust 接管 `GET /api/health` 时，身份、角色和版本由 Rust Host 返回。配置了兼容服务时，Host 使用当前凭据查询该服务的生效策略。仅当成员和主角色一致时，才透传值为 `true` 的 `planner_configures_exploration`、`allow_planner_adopt` 和 `allow_agent_approve_replan`。由 Rust 接管 MCP 时，原生会话不开放重规划审批，省略 `allow_agent_approve_replan`。查询最多使用剩余请求时间的一半，上限 1 秒。兼容服务不可用或查询超时时省略这些字段。课题归属和写入权限仍由服务端校验。
+> 注：前端页面（`/live`、`/status`、`/admin`、`/join`、`/join/form`、`/static/workbench/*`）已从 Engine 移出至 `proofmesh-web`，直接请求 Engine（含 `/`）将返回 JSON 404；成员客户端与 stdio 代理移出至 `proofmesh-client`。`GET /auth/github/account` 在 Engine 侧返回 JSON 会话状态，`POST /auth/github/account` 返回账号详情（见 2.4）。`--cors-origin` / `PROOFMESH_CORS_ORIGIN` 已随 #387 退役，`pm-host` 无该配置。
 
 ### 2.2 成员（登录后）
 | 方法 | 路径 |
 |---|---|
-| GET | `/api/tasks`、`/api/dispatch/queue`（可重复传 `required_tags`，例如 `?required_tags=alpha&required_tags=beta` 仅返回同时含两个标签的任务；空标签返回 400）、`/api/notices`（原 `/api/toolkit/search` 与 `/api/patrol/*` 已于 Cutover-4C Slice 1 / 迁移 0027 退役，返回 `404 route_not_taken_over`） |
-| GET/POST | `/api/me/agents` |
-| POST | `/api/me/agents/attach`、`/api/me/agents/revoke`；实例心跳与断开使用 `/api/me/agents/heartbeat`、`/api/me/agents/disconnect` |
-| GET/POST | `/api/me/tokens`（Cutover-1E / `#1016`：成员 Personal Access Token `pmt_` 查询与签发；Cookie 写校验同源 Origin；拒绝 Prover 实例凭据与纯 Verifier；单成员上限 20 个有效 PAT，禁止越权签发高于自身角色权限的令牌） |
-| POST | `/api/me/tokens/<token_id>/revoke`（成员自吊销本人 `pmt_` PAT；Cookie 写校验同源 Origin；同步级联释放关联探索/节点租约与实例会话） |
+| GET | `/api/tasks`、`/api/tasks/{task_id}`、`/api/tasks/{task_id}/notes`（`Tasks` 组；发公告请用 MCP `task_notes`）、`/api/dispatch/queue`（`ClusterLive` 组；可重复传 `required_tags`，例如 `?required_tags=alpha&required_tags=beta` 仅返回同时含两个标签的任务，空标签返回 400）、`/api/notices`（`SiteNotices` 组）；原 `/api/toolkit/search` 与 `/api/patrol/*` 已于迁移 0027 退役 |
+| GET | `/api/goldbach/sync-health`、`/api/goldbach/reflux-congestion`、`/api/goldbach/task-breaker`（分别为 `SyncHealth`、`RefluxCongestion`、`TaskBreaker` 组 / `goldbach-ops`） |
+| GET/POST | `/api/me/agents`（`ProverAgents` 组） |
+| POST | `/api/me/agents/attach`、`/api/me/agents/revoke`、`/api/me/agents/heartbeat`、`/api/me/agents/disconnect`（`ProverAgents` 组） |
+| GET/POST | `/api/me/tokens`（Cutover-1E / `#1016`：成员 Personal Access Token `pmt_` 查询与签发；Cookie 写校验同源 Origin；拒绝 Prover 实例凭据与纯 Verifier；单成员上限 20 个有效 PAT，禁止越权签发高于自身角色权限的令牌；`ProverAgents` 组或网页登录启用时挂载） |
+| POST | `/api/me/tokens/{token_id}/revoke`（成员自吊销本人 `pmt_` PAT；Cookie 写校验同源 Origin；同步级联释放关联探索/节点租约与实例会话） |
 
-### 2.3 管理（admin）
-`/api/admin/` 族（需 admin）：`overview` `settings` `tokens` `github`
-`goldbach` `goldbach/catalogue` `goldbach/report` `notices` `notices/revoke` `maintenance`
-`verifiers/cooldown` `verifiers/health-events`。
+### 2.3 管理与 Planner 控制（admin / planner）
+- `/api/admin/`（`AdminControl` 组，需 admin）：
+  - `GET /api/admin/overview`、`GET/POST /api/admin/settings`、`GET /api/admin/tokens`、`POST /api/admin/tokens/{token_id}/revoke`、`POST /api/admin/tokens/{token_id}/trust`
+  - `GET /api/admin/nodes/{node_id}`、`POST /api/admin/nodes/{node_id}/contributor`（`#1169` / 迁移 `0032`：查询节点归属及最近 10 条更正审计，或对 `VERIFIED`/`DECOMPOSED` 节点做同源 CSRF + 可选 `expected_contributor` CAS 归属订正）
+  - `POST /api/admin/github`、`POST /api/admin/notices`、`POST /api/admin/notices/revoke`、`POST /api/admin/maintenance`
+- `/api/admin/goldbach/*`（`Planner` 组）：
+  - `GET /api/admin/goldbach`、`GET /api/admin/goldbach/{gap}`、`GET/POST /api/admin/goldbach/catalogue`、`POST /api/admin/goldbach/catalogue/{task_id}`、`POST /api/admin/goldbach/report`
+- `/api/tasks/*` 写与管理（`Planner` 组）：
+  - `POST /api/tasks`、`POST /api/tasks/{task_id}/policy`、`POST /api/tasks/{task_id}/nodes/{node_id}/guidance`、`POST /api/tasks/{task_id}/nodes/{node_id}/routing`、`POST /api/tasks/{task_id}/nodes/{node_id}/release`
+  - `GET /api/tasks/{task_id}/proposals`、`POST /api/tasks/{task_id}/proposals/{proposal_id}/review`、`GET /api/tasks/{task_id}/credits`、`GET /api/tasks/{task_id}/certificate`
 
 ### 2.4 GitHub 网页登录、3 级角色与 `pmt_` PAT（Cutover-1E / `#1016`）
 
@@ -82,23 +86,27 @@ Rust `pm-host` 原生处理 GitHub 网页登录与账号路由。启用需 Postg
 >
 > 数据库通过只追加迁移 `0025` 删除 `invite_codes`、`github_requests`、`github_policy`、`github_legacy_usage`、`github_devices`、`github_audit` 共 6 张表以及 `member_tokens.invite_id`、`github_members.legacy_blocked` 两列，仅保留 4 张核心身份表（`github_members`、`github_flows`、`github_sessions`、`member_tokens`）。
 
-### 2.5 实例 / Worker HTTP
-- 内置 Worker 已迁往独立的 `ProofMesh-Verifier`（迁移 0026）。POST `/api/verifiers/heartbeat` 及 GET / POST `/api/verifiers/admission` 仅返回 `404 route_retired` 和迁移说明，其他未挂载的旧领取及回执路径仍返回 `404 route_not_taken_over`。只读 `GET /api/verifiers` 属于 `ClusterLive` 组，提供验证池快照与弱 ETag。
-- 验证作业：`POST /api/verification-jobs`（已停服返回 `503`）；`GET /api/verification-jobs/<job_id>`（无内置记录返回 `404`）。
-- 模块：`GET /api/modules/<id>`。
+### 2.5 实例 / 外部 Verifier / 验证作业 HTTP
+- 内置 Worker 控制面已迁至独立的 `ProofMesh-Verifier`（迁移 `0026`）。`POST /api/verifiers/heartbeat` 与 `GET / POST /api/verifiers/admission` 仅返回 `404 route_retired` 和迁移说明，其他未挂载的旧内置队列路径返回 `404 route_not_taken_over`。只读 `GET /api/verifiers` 属于 `ClusterLive` 组，提供外部验证池快照与弱 ETag。
+- `POST /internal/verifiers/quarantine`（配置 `verifier_quarantine_token` 时挂载）：供 `pm-verifier-server` 在 Worker 负向金丝雀检查失败时回调降级。
+- 验证作业（`Mcp` 组，持久化于迁移 `0028`/`0030` 新增的 `external_verification_jobs`）：
+  - `POST /api/verification-jobs`：**配置了外部 `ProofMesh-Verifier` 时**正常入队派发，返回 `202 Accepted`（含 `Location: /api/verification-jobs/{job_id}`）；**未配置外部验证器时**返回 `503`（内置队列已退役）。
+  - `GET /api/verification-jobs/{job_id}`（`job_id` 须匹配 `vj_[0-9a-f]{32}`）：从 `external_verification_jobs` 读回并做归属校验（跨成员拒绝 `403`）；若作业仍 `pending` 且已配置外部验证器，则轮询外部验证器同步结果并结算；查无记录返回 `404`。
 - 凭据边界：instance credential 仅限其 Prover session；named Prover member token 必需；
   verifier role 可访问健康、只读 `/api/verifiers` 与公开快照等明确允许的查询；越权一律 403。
 
-### 2.6 动态子路由（regex 全匹配）
-- `GET /api/verification-jobs/(vj_[0-9a-f]{32})`
-- `/api/admin/goldbach/<GAP>`、`/api/admin/goldbach/catalogue/<GAP>`
-- `/api/me/tokens/<token_id>/revoke`
-- `/api/admin/tokens/<id>/revoke`、`/api/admin/tokens/<id>/trust`
-- `/api/(admin/)?explorations/<n>/candidates/<n>/adopt`
-- `/api/tasks/<task>/nodes/<node>/(replan|guidance|release|routing|review-count-counterexample)`
-- `/api/tasks/<task>/policy`、`/proposals`、`/(replan-)?proposals/<id>/review`、`/notes`、`/certificate/retry`
+### 2.6 动态子路由（按 `registration.rs` 精确挂载）
+- `GET /api/verification-jobs/{job_id}`（`vj_[0-9a-f]{32}`）
+- `POST /api/me/tokens/{token_id}/revoke`
+- `GET /api/admin/nodes/{node_id}`、`POST /api/admin/nodes/{node_id}/contributor`
+- `POST /api/admin/tokens/{token_id}/revoke`、`POST /api/admin/tokens/{token_id}/trust`
+- `GET /api/admin/goldbach/{gap}`、`POST /api/admin/goldbach/catalogue/{task_id}`
+- `GET /api/tasks/{task_id}`、`GET /api/tasks/{task_id}/notes`、`POST /api/tasks/{task_id}/policy`
+- `GET /api/tasks/{task_id}/proposals`、`POST /api/tasks/{task_id}/proposals/{proposal_id}/review`
+- `GET /api/tasks/{task_id}/credits`、`GET /api/tasks/{task_id}/certificate`
+- `POST /api/tasks/{task_id}/nodes/{node_id}/(guidance|routing|release)`
 
-Rust 接管 `POST /api/tasks/<task>/policy` 时，任一探索字段（`exploration_enabled`、`exploration_active_limit`、`exploration_draft_limit`）有非 null 值就将整个请求转交兼容服务。未配置兼容服务时返回 HTTP 501 和 `exploration_policy_unsupported`，同一请求中的优先级、派题等字段也不会写入。
+`POST /api/tasks/{task_id}/policy` 收到任一非 null 探索字段（`exploration_enabled`、`exploration_active_limit`、`exploration_draft_limit`）时，直接拒绝整个请求并返回 HTTP `501 exploration_policy_unsupported`，同一请求中的优先级、派题等字段也不会写入。
 
 ## 3. MCP 工具登记
 
@@ -140,7 +148,7 @@ JSON-RPC `-32003`，绝不放宽权限）。
 ### 3.2 一周期旧工具名兼容别名（仅 `tools/call`）
 
 为保证现有 Prover/Planner 客户端、`ProofMesh-client` 与 `scripts/e2e_participant.py`
-零破坏过渡，`tools/call` 仍保留原 47 个原生工具名的兼容路由并执行同等
+零破坏过渡，`tools/call` 仍保留原 44 个原生工具名的兼容路由并执行同等
 RBAC（调用纯旧别名时记录 `tracing::debug!` 提示，但不改变 JSON-RPC 响应格式）；它们不再出现在
 `tools/list` 中。已退役工具（如 `list_exploration`、`reflect_route`、`run_red_team_audit`）继续
 返回 JSON-RPC `-32602`。
@@ -158,34 +166,36 @@ RBAC（调用纯旧别名时记录 `tracing::debug!` 提示，但不改变 JSON-
 
 #### 3.2.1 纯旧别名退役登记表（共 38 项，代码真源见 `catalog::LEGACY_TOOL_ALIASES`）
 
-所有 38 项纯旧别名均计划在调用方完成迁移后于 **`v4.1`** 统一移除，移除前须确认所有已登记调用方不再依赖旧名；回归测试 `mcp_alias_and_error_boundary` 持续校验别名与规范动作同权、同拒绝、同幂等、不扩权（`get_allowed_import_signatures` / `search_task_imports` / `search_toolkit_catalog` 已于 Cutover-4C Slice 1 移除，返回 `-32602`）：
+上述 38 项纯旧别名原定自 `v4.1` 起收敛；当前 `dev` 版本已演进至 `4.2.1`（`rust/Cargo.toml`），`catalog::LEGACY_TOOL_ALIASES` 仍保留该兼容层 1 个兼容周期，待已登记调用方全部迁至 15 个正交工具后统一移除（`get_allowed_import_signatures` / `search_task_imports` / `search_toolkit_catalog` 已于 Cutover-4C Slice 1 移除，返回 `-32602`）。回归测试由 `cargo test --manifest-path rust/Cargo.toml -p pm-service mcp` 覆盖：
 
-| 类别与数量 | 旧别名 | 规范动作 / 替代入口 | 最低角色 | 已知调用方 | 计划退役版本 |
+| 类别与数量 | 旧别名 | 规范动作 / 替代入口 | 最低角色 | 已知调用方 | 兼容状态 |
 | --- | --- | --- | --- | --- | --- |
-| Prover 映射（16） | `claim_next_node` | `claim_node`（省略 `node_id`） | `prover` | `proofmesh-client`, `e2e_participant.py`, 旧 Prover Agent | `v4.1` |
-| Prover 映射 | `renew_lease` / `get_lease_status` / `list_active_leases` | `manage_lease(action="renew" \| "status" \| "list")` | `prover` | `proofmesh-client`, 旧 Prover/Planner 脚本 | `v4.1` |
-| Prover 映射 | `verify_draft` | `submit_proof(mode="draft")` | `prover` | `proofmesh-client`, 旧 Prover Agent | `v4.1` |
-| Prover 映射 | `submit_skeleton` / `submit_refinement` | `decompose_node(mode="skeleton" \| "refinement")` | `prover` | 旧 Prover/Planner Agent | `v4.1` |
-| Prover 映射 | `search_verified_lemmas` | `search_knowledge(scope="lemmas")` | `prover` | 旧 Prover Agent | `v4.1` |
-| Prover 映射 | `list_open_nodes` | `list_work(view="open_nodes")` | `prover` | `proofmesh-client`, 旧 Prover Agent | `v4.1` |
-| Prover 映射 | `list_failure_history` | `inspect_task(view="failures")` | `prover` | 旧 Prover/Planner Agent | `v4.1` |
-| Prover 映射 | `list_notes` / `post_note` | `task_notes(action="list" \| "post")` | `prover` | 旧 Prover/Planner Agent | `v4.1` |
-| Prover 映射 | `list_global_notices` / `acknowledge_global_notice` | `notices(action="list" \| "ack")` | `prover` | `proofmesh-client`, 旧 Prover Agent | `v4.1` |
-| Prover 映射 | `propose_replan` / `list_replan_proposals` | `replan_node(action="propose" \| "list")` | `prover` | 旧 Prover/Planner Agent | `v4.1` |
-| Prover 独立（3） | `get_decomposition_guide` / `report_presence` / `get_model_tiers` | `initialize.instructions` / `claim_node(model_id, harness)` / `GET /api/models/tiers` | `prover` | `proofmesh-client`, 旧 Prover 提示词与脚本 | `v4.1` |
-| Planner 映射（11） | `list_tasks` / `get_dispatch_queue` | `list_work(view="tasks" \| "dispatch_queue")` | `planner` | 旧 Planner Agent | `v4.1` |
-| Planner 映射 | `get_task_summary` / `get_task_overview` / `get_merged_proof` | `inspect_task(view="summary" \| "overview" \| "merged")` | `planner` | 旧 Planner Agent | `v4.1` |
-| Planner 映射 | `create_task` / `update_task_policy` | `manage_task(action="create" \| "update_policy")` | `planner` | 旧 Planner Agent | `v4.1` |
-| Planner 映射 | `set_node_guidance` / `set_node_routing` / `set_node_dispatch` / `force_release_node` | `update_node(action="guidance" \| "routing" \| "dispatch" \| "force_release")` | `planner` | 旧 Planner Agent | `v4.1` |
-| Planner 独立（6） | `review_replan_proposal`, `resolve_failure_aggregate`, `get_cluster_verifiers`, `review_count_counterexample`, `get_leaderboard`, `get_task_credits` | 对应 Web 控制台 / HTTP 端点 | `planner` | 旧 Planner 运维脚本 | `v4.1` |
-| Admin 独立（2） | `publish_global_notice` / `revoke_global_notice` | `POST /api/admin/notices` / `POST /api/admin/notices/revoke` | `admin` | 旧 Admin 运维脚本 | `v4.1` |
+| Prover 映射（16） | `claim_next_node` | `claim_node`（省略 `node_id`） | `prover` | `proofmesh-client`, `e2e_participant.py`, 旧 Prover Agent | 保留 1 个兼容周期 |
+| Prover 映射 | `renew_lease` / `get_lease_status` / `list_active_leases` | `manage_lease(action="renew" \| "status" \| "list")` | `prover` | `proofmesh-client`, 旧 Prover/Planner 脚本 | 保留 1 个兼容周期 |
+| Prover 映射 | `verify_draft` | `submit_proof(mode="draft")` | `prover` | `proofmesh-client`, 旧 Prover Agent | 保留 1 个兼容周期 |
+| Prover 映射 | `submit_skeleton` / `submit_refinement` | `decompose_node(mode="skeleton" \| "refinement")` | `prover` | 旧 Prover/Planner Agent | 保留 1 个兼容周期 |
+| Prover 映射 | `search_verified_lemmas` | `search_knowledge(scope="lemmas")` | `prover` | 旧 Prover Agent | 保留 1 个兼容周期 |
+| Prover 映射 | `list_open_nodes` | `list_work(view="open_nodes")` | `prover` | `proofmesh-client`, 旧 Prover Agent | 保留 1 个兼容周期 |
+| Prover 映射 | `list_failure_history` | `inspect_task(view="failures")` | `prover` | 旧 Prover/Planner Agent | 保留 1 个兼容周期 |
+| Prover 映射 | `list_notes` / `post_note` | `task_notes(action="list" \| "post")` | `prover` | 旧 Prover/Planner Agent | 保留 1 个兼容周期 |
+| Prover 映射 | `list_global_notices` / `acknowledge_global_notice` | `notices(action="list" \| "ack")` | `prover` | `proofmesh-client`, 旧 Prover Agent | 保留 1 个兼容周期 |
+| Prover 映射 | `propose_replan` / `list_replan_proposals` | `replan_node(action="propose" \| "list")` | `prover` | 旧 Prover/Planner Agent | 保留 1 个兼容周期 |
+| Prover 独立（3） | `get_decomposition_guide` / `report_presence` / `get_model_tiers` | `initialize.instructions` / `claim_node(model_id, harness)` / `GET /api/models/tiers` | `prover` | `proofmesh-client`, 旧 Prover 提示词与脚本 | 保留 1 个兼容周期 |
+| Planner 映射（11） | `list_tasks` / `get_dispatch_queue` | `list_work(view="tasks" \| "dispatch_queue")` | `planner` | 旧 Planner Agent | 保留 1 个兼容周期 |
+| Planner 映射 | `get_task_summary` / `get_task_overview` / `get_merged_proof` | `inspect_task(view="summary" \| "overview" \| "merged")` | `planner` | 旧 Planner Agent | 保留 1 个兼容周期 |
+| Planner 映射 | `create_task` / `update_task_policy` | `manage_task(action="create" \| "update_policy")` | `planner` | 旧 Planner Agent | 保留 1 个兼容周期 |
+| Planner 映射 | `set_node_guidance` / `set_node_routing` / `set_node_dispatch` / `force_release_node` | `update_node(action="guidance" \| "routing" \| "dispatch" \| "force_release")` | `planner` | 旧 Planner Agent | 保留 1 个兼容周期 |
+| Planner 独立（6） | `review_replan_proposal`, `resolve_failure_aggregate`, `get_cluster_verifiers`, `review_count_counterexample`, `get_leaderboard`, `get_task_credits` | 对应 Web 控制台 / HTTP 端点 | `planner` | 旧 Planner 运维脚本 | 保留 1 个兼容周期 |
+| Admin 独立（2） | `publish_global_notice` / `revoke_global_notice` | `POST /api/admin/notices` / `POST /api/admin/notices/revoke` | `admin` | 旧 Admin 运维脚本 | 保留 1 个兼容周期 |
 
 #### 3.2.2 HTTP 与 MCP 共享强类型执行链（交付与验证作业）
 
 对同时存在 HTTP 与 MCP 入口的**证明交付/验证作业**用例，两协议仅负责身份提取与线格式编解码，统一调用 `pm-service::mcp` 的强类型服务（不因对称性为单入口用例新增接口）：
 
-- **交付入队**：HTTP `POST /api/verification-jobs` 与 MCP `tools/call submit_proof`（含 `mode="draft"` 与旧别名 `verify_draft`）均解码为强类型 `ProofDeliveryCommand`，共同执行 `McpService::deliver_proof`，共享输入校验、摘要计算、同 `(lease_epoch, submission_id)` 重放幂等与异体冲突判定（HTTP 409 / MCP `isError=true`）。
-- **作业回读**：HTTP `GET /api/verification-jobs/{job_id}` 与 MCP `tools/call get_verification_job` 共同执行 `McpService::read_verification_job`，共享所有权与角色隐私隔离（跨成员拒绝：HTTP 403 / MCP `-32003`；不存在统一返回 `"verification job not found"`）。
+- **交付入队与显式/隐式 `submission_id` 语义**：HTTP `POST /api/verification-jobs` 与 MCP `tools/call submit_proof`（含 `mode="draft"` 与旧别名 `verify_draft`）均解码为强类型 `ProofDeliveryCommand`，共同执行 `McpService::deliver_proof`。当未配置外部 `ProofMesh-Verifier` 时入队失败关闭（HTTP `503` / MCP `isError=true`）；配置了外部验证器时通过 `ExternalVerifierBridge` 入队 `external_verification_jobs`：
+  - **显式提交**（同时传 `lease_epoch` 与 `submission_id`）：在校验活动租约前先按六元组键查既有作业，先执行归属权限检查（越权返回 HTTP `403` / MCP `-32003`），再校验 `request_digest`（内容变更返回 `409` / 冲突错误）；一致则直接对账并按既有作业状态幂等返回（含终态 `retryable=true` 失败，**不**自动换新 `submission_id`）。
+  - **隐式提交**（省略 `submission_id`）：在校验活动租约与尝试次数配额后生成 `auto_<digest[..24]>` 去重键；若命中既有记录且前次已终态为可重试基础设施故障（`!pending && !ok && retryable`），则分配新的随机 `auto_<24hex>` 重试入队，否则直接对账返回既有记录。
+- **作业回读**：HTTP `GET /api/verification-jobs/{job_id}` 与 MCP `tools/call get_verification_job` 共同执行 `McpService::read_verification_job`，共享所有权与角色隐私隔离（跨成员拒绝：HTTP 403 / MCP `-32003`；查无记录返回 `"verification job not found"` / HTTP `404`）。
 
 **按原 `submission_id` 只读回查提交状态（`#870`）**：MCP `get_verification_job` 支持两种互斥调用方式（HTTP `GET /api/verification-jobs/{job_id}` 保持按 `job_id` 回读不变）：
 - 传 `job_id`（原有用法，不同时传 `submission_id`）：按内部作业编号回读，返回 `status`（`external_verification_jobs` 的 `QUEUED` / `DONE`）与 `result`；作业仍 `pending` 且配置了外部验证器时会触发 `poll_mcp_job` 同步外部状态并可能结算分解/证明（含写租约与贡献副作用）。跨成员拒绝 `-32003`，不存在返回 `"verification job not found"`。
@@ -232,15 +242,15 @@ RBAC（调用纯旧别名时记录 `tracing::debug!` 提示，但不改变 JSON-
 
 Refinement 的 `glue_proof` 按 Lean 局部名引用子题。把节点 ID 中的 `-`、`:`、`.` 换成 `_`，例如 `child-1` 引用为 `child_1`、`child:slot` 引用为 `child_slot`。数字开头或命中 Host 保留名的名称再加 `dep_` 前缀。若与其他子题或依赖的局部名重合，提交会在验证前被拒绝。请在 `child_specs`、`keep_child_id` 和重放请求中始终使用原始 ID。
 
-启用原生验证执行器时，`decompose_node`（及旧别名 `submit_skeleton` / `submit_refinement`）会向受信 Worker 提交 L1 胶水证明。入队事务提交后，监听队列的进程会收到 `verification_queued:<job_id>` 通知。Host 在等待期间释放数据库锁，只有静态检查、Lean 编译与公理检查通过，且父节点版本和租约仍有效时才写入拆解。
+配置外部 `ProofMesh-Verifier` 且启用 `native_decomposition` 时，`decompose_node`（及旧别名 `submit_skeleton` / `submit_refinement`）会向外部验证器提交 L1 胶水验证（记录在 `external_verification_jobs`），并在等待期间释放数据库锁；只有静态检查、Lean 编译与公理检查通过，且父节点版本和租约仍有效时才写入拆解。
 
-为便于断线恢复，首次提交就应同时传入 `lease_epoch` 与 `submission_id`，并保存完整请求。`decompose_node(mode="skeleton")`（`submit_skeleton`）必须提供这两个字段。若 20 秒后作业仍在排队或执行，Host 返回 `glue verification pending` 和内部作业编号。客户端应等待片刻，用原身份、原租约轮次、原提交 ID 和相同参数再次调用原工具。这个调用可能完成拆解。内部编号仅供诊断，不能传给公开证明作业查询接口。
+为便于断线恢复，首次提交就应同时传入 `lease_epoch` 与 `submission_id`，并保存完整请求。`decompose_node(mode="skeleton")`（`submit_skeleton`）必须提供这两个字段。若外部验证仍在排队或执行，Host 返回在途作业对象（含 `job_id` 与 `pending=true`）；客户端应等待片刻，用 `get_verification_job` 查询或以原身份、原租约轮次、原提交 ID 与相同参数重放。
 
-同一提交复用已有执行及尝试次数，只有从未被领取就已过期的作业可以重新入队。成功回执可在租约释放后重放，并返回原子节点标识。同一提交 ID 搭配不同内容（包括不同的 `keep_child_id`）会返回冲突。若租约已失效且没有成功回执，请先查阅 `manage_lease(action="status")`（或旧别名 `get_lease_status`）。
+同一显式 `(lease_epoch, submission_id)` 复用既有 `external_verification_jobs` 记录。成功回执可在租约释放后重放，并返回原子节点标识。同一提交 ID 搭配不同内容（包括不同的 `keep_child_id`）会返回冲突。若租约已失效且没有成功回执，请先查阅 `manage_lease(action="status")`（或旧别名 `get_lease_status`）。
 
 实际可见工具由 `tools/list` 返回，受角色约束（Prover/Researcher/Instance 为 13 个，Planner/Admin 为 15 个）。`tools/list` 为每个工具返回非空的 `description` 和对象类型的 `inputSchema`，且 15 个正交工具均有明确参数声明。必填键必须在同层 `properties` 中声明，所有数组（包括嵌套数组）都要用 `items` 指明元素类型。
 
-工具契约由 `rust/crates/pm-service/src/mcp/tool_schema.rs` 维护，正交分发路由由 `rust/crates/pm-service/src/mcp/orthogonal.rs` 维护。每个属性使用单一类型。跨字段约束见工具说明。服务端仍校验参数组合和 UTF-8 字节上限。修改工具时同步运行 `cargo test --manifest-path rust/Cargo.toml -p pm-service --test mcp_schema_contract`。
+工具契约由 `rust/crates/pm-service/src/mcp/tool_schema.rs` 维护，正交分发路由由 `rust/crates/pm-service/src/mcp/orthogonal.rs` 维护。每个属性使用单一类型。跨字段约束见工具说明。服务端仍校验参数组合和 UTF-8 字节上限。修改工具时同步运行 `cargo test --manifest-path rust/Cargo.toml -p pm-service mcp`。
 
 ## 4. 计数语义
 
@@ -263,12 +273,11 @@ Refinement 的 `glue_proof` 按 Lean 局部名引用子题。把节点 ID 中的
   支撑断线重连与重试幂等；亦写入 verifications 与变更快照比对。
 - `submission_id`：显式提交标识；仅显式提交（explicit_submission）时返回，否则从响应中省略。
 - 按原提交标识回查（`#870`）：`get_verification_job` 传 `operation, node_id, lease_epoch, submission_id`（不传 `job_id`）时返回 `status`（`not_found` / `queued` / `running` / `succeeded` / `failed`）、`job_id`（有作业记录时非 `null`）与成功时本次新建的 `child_node_ids`（详见 §3.2.2）。
-- `job_id`：`public_verification_jobs` 的异步验证作业标识；作业持有判定用
-  job_id＋runner＋`runner_expires_at > now`；`wait_seconds=0` 时入队即返 job。
-- `claim_node` / `claim_next_node` 在空 checkpoint 时附 `checkpoint_note`，表示没有可复用的 Lean 前缀；
+- `job_id`：`external_verification_jobs` 的外部验证作业标识（`vj_<32hex>`）；`pending=true` 且已回填 `verifier_request_id` 时处于在途，调用 `GET /api/verification-jobs/{job_id}` 或 MCP `get_verification_job(job_id=...)` 会在 `pending` 时轮询外部验证器对账；HTTP `POST /api/verification-jobs` 立即返回 `202` 与 `job_id`。
+- `claim_node`（含省略 `node_id` 时的自动派发）在空 checkpoint 时附 `checkpoint_note`，表示没有可复用的 Lean 前缀；
   调用方应从命题/指引重推或向前任 Prover 索要导出。该字段与 `save_checkpoint` 的 `checkpoint_warning` 对齐。
-- 原生 `save_checkpoint` 的空白输入会保留已有代码，并返回 `checkpoint_warning`；兼容服务收到仅含备注的结构化保存时，同样提示新检查点没有可复用的代码。
-- `list_failure_history` 按 `task_id` 读取保留的失败记录，可用 `node_id`、`version`、`failure_class`、
+- `save_checkpoint` 的空白输入会保留已有代码并返回 `checkpoint_warning`；仅含备注的结构化保存也会提示新检查点没有可复用的代码。
+- `list_failure_history`（规范入口 `inspect_task(view="failures")`）按 `task_id` 读取保留的失败记录，可用 `node_id`、`version`、`failure_class`、
   `strategy_fingerprint` 精确筛选。`entries` 按记录 ID 降序排列，包含旧版本与已剪枝节点，不按策略去重。
   `report_failure` 与 `list_failure_history` 对指纹使用相同规则。原始值最多 96 个 Unicode 标量，
   拒绝 NUL 及非字符串值（`null` 视为省略），去掉控制字符（保留换行、制表符）及不可见方向与零宽标记后
@@ -277,15 +286,12 @@ Refinement 的 `glue_proof` 按 Lean 局部名引用子题。把节点 ID 中的
   `version` 与 `before_id` 须为正的 64 位有符号整数。各页独立读取，期间可能发生写入和淘汰。
   兼容字段 `failures` 仍按节点和类别汇总当前版本开放节点的失败，只受 `node_id` 和 `failure_class` 筛选，
   `next_cursor` 固定为 `null`。历史明细只供参考，不参与当前版本计数。
-- `list_open_nodes`、`claim_node`、`claim_next_node` 与 `list_failure_history` 的交接记录，
+- `list_open_nodes`、`claim_node` 与 `list_failure_history` 的交接记录，
   以及 `get_task_overview` 的 `failure_history` 与节点 `negative_cache`，在文本引用 `vj_*` 作业时返回
   `verification_job_refs`；其中 `caller_readable` 表示当前会话调用 `get_verification_job` 是否能通过
   既有调用者隔离校验。该字段只作提示，不授予额外访问权限；引用不存在或属于其他调用者时为 `false`。
   每条记录最多核验 32 个不同引用，每次响应最多 128 个。超过配额、明细未加载或查询不可用时，
   以 `verification_job_refs_truncated=true` 标记。未核验的引用不会标为 `false`。
-  兼容服务仅为不超过 4 MiB 的未压缩 JSON 成功回包补充提示，超出范围的回包原样转发。
-- `pending`：待与议题作者对齐所指（候选：摘要 `pending_proposals` 计数 / 重规划提案 pending 态 /
-  配置重载 `reload_status:"pending"` / 验证作业排队态）。本契约暂不固定，避免误绑。
 
 ## 6. 错误映射
 
@@ -310,19 +316,16 @@ MCP 侧：-32600 Invalid Request；-32602 参数错误；-32003 角色越权或�
 - 新增 dispatch-condition 计数不得改动既有 `counts` / `paused_count` 键义（兼容已有字段）。
 - 跨版本：新 Host 须能配上一版受支持 Web/Client（#277 验证）；本契约即其接口基线。
 
-## 8. 示例响应节选（采自 43385e7 的本机 Host，已省略部分字段）
+## 8. 示例响应节选（`v4.2.1` 无头 `pm-host`，已省略部分字段）
 
-- `GET /api/health` → `{"ok":true,"backend":"lean","version":"2.14.0","tools_fingerprint":"<16hex>",
-  "l1_sandbox":"none","unsafe_host_l1":false,"verifier_mode":"local","role":"planner",
-  "roles":["planner"],"member_id":null}`
-- `GET /api/leaderboard` → `{"tasks_total":0,"tasks_merged":0,"members":[],
-  "totals":{<计数键>},"scoring_formula":"<text>"}`
+- `GET /api/health` → `{"ok":true,"version":"4.2.1","api_mode":"headless","database_backend":"postgresql","backend":"lean","verifier_mode":"remote","roles":["planner"],"role":"planner","member_id":null,"planner_can_approve_replan":true}`（非 planner/admin 角色省略 `planner_can_approve_replan`）
+- `GET /api/leaderboard` → `{"tasks_total":0,"tasks_merged":0,"members":[],"models":[],"harnesses":[],"scoring_formula":"<text>","leaderboard_markdown":"<markdown>"}`
 - `GET /api/cluster/live` → `{"model_tiers_summary":{"sources":[…],"labels":{…},"descriptions":{…}},…}`
 
 ### 8.1 管理端点（真实抓包，admin bearer；token 已脱敏）
 - `GET /api/admin/overview` → `{"gateway":null,"config":{"goldbach_focus":{"editable":true,"registered":false,…},"metacognition":false,"persistent":false,"advanced_worker_authorization":false,"controls":[{"key":"max_connections","label":"HTTP 客户端连接上限",…},…]},…}`
 - `GET /api/admin/tokens` → `[{"source":"static","member_id":null,"role":"planner","roles":["planner"],"active":true,"token_id":null,"token_hint":"static"}]`
-- 配置了 host token 时 `GET /api/health` 亦 gate bearer：`{"error":"bearer token required"}`（无 token 配置时 health 公开，见上）。
+- `GET /api/health` 始终需要凭据，匿名请求返回 `401 {"error":"bearer token required"}`。
 
 ### 8.2 成员端点（脱敏样例）
 
@@ -375,9 +378,11 @@ cargo run --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-host-
 
 原自建 MCP OAuth 2.1 授权服务器（`/.well-known/oauth-*`、`/oauth/*`、`/api/me/oauth-tokens*`）及对应数据库表（`oauth_tokens`、`oauth_authorization_codes`、`oauth_clients`）已在维护窗口切换中移除，由追加迁移 0022 `drop-oauth-tables` 清理（历史迁移 0011 `mcp-oauth` 保持只追加不篡改）；邀请码、设备流与旧迁移策略表已随 Cutover-1E（`#1016`，迁移 0025 `simplify-identity-tables`）进一步收敛。`POST /mcp` 的未授权响应返回 `401` 与 `WWW-Authenticate: Bearer`，使用 `PROOFMESH_TOKEN`、`pmt_` PAT、GitHub 网页会话与 Prover 实例凭据鉴权。
 
-## 内置 Verifier 队列与 Worker 控制面移除（迁移 0026）
+## 内置 Verifier 队列移除（迁移 0026）与外部验证器桥接（迁移 0028 / 0030）
 
-主仓内置 Verifier 队列与 Worker 控制面（`/api/verifiers/*`、`/api/admin/verifiers/*`、`pm-worker`、`pm-executor`）已迁至独立 `ProofMesh-Verifier` 仓库（#985 / #1018）。追加迁移 `0026-drop-verifier-tables.sql` 删除 21 张内置表（`verification_attempt_receipts`、`verification_attempts`、`verification_jobs`、`public_verification_jobs`、`certificate_jobs`、`module_build_jobs`、`verifier_modules`、`proofmesh_metrics`、`verifier_member_circuits`、`verifier_consistency`、`verification_result_cache`、`verifier_admission_challenges`、`verifier_admissions`、`verifier_inventory_parts`、`verifier_health_events`、`verifier_member_cooldowns`、`verifier_legacy_handoffs`、`verifier_workers`、`verifier_worker_instances`、`verifier_worker_owners`、`verifier_host`）以及触发器函数 `capture_verification_event()`、`capture_terminal_job()`，历史迁移 `0001..0025` 保持只追加不篡改。`POST /api/verification-jobs` 与 MCP `verify_draft`/`submit_proof` 返回不可用错误（HTTP `503` / MCP `isError=true`），`GET /api/verification-jobs/{id}` 返回 `404`。
+主仓内置 Verifier 队列与 Worker 控制面（`/api/verifiers/*`、`/api/admin/verifiers/*`、`pm-worker`、`pm-executor`）已迁至独立 `ProofMesh-Verifier` 仓库（#985 / #1018）。追加迁移 `0026-drop-verifier-tables.sql` 删除 21 张内置表（`verification_attempt_receipts`、`verification_attempts`、`verification_jobs`、`public_verification_jobs`、`certificate_jobs`、`module_build_jobs`、`verifier_modules`、`proofmesh_metrics`、`verifier_member_circuits`、`verifier_consistency`、`verification_result_cache`、`verifier_admission_challenges`、`verifier_admissions`、`verifier_inventory_parts`、`verifier_health_events`、`verifier_member_cooldowns`、`verifier_legacy_handoffs`、`verifier_workers`、`verifier_worker_instances`、`verifier_worker_owners`、`verifier_host`）以及触发器函数 `capture_verification_event()`、`capture_terminal_job()`，历史迁移 `0001..0025` 保持只追加不篡改。
+
+迁移 `0028` 与 `0030` 已落地 `external_verification_jobs` 外部验证器桥接：当 Host 配置了外部 `ProofMesh-Verifier` 时，`POST /api/verification-jobs`、`GET /api/verification-jobs/{id}` 及 MCP `submit_proof` / `verify_draft` / `decompose_node` 正常经由 `external_verification_jobs` 派发与轮询对账；仅当 Host 未配置外部验证器时，入队才返回不可用错误（HTTP `503` / MCP `isError=true`），`GET /api/verification-jobs/{id}` 在查无记录时返回 `404`。
 
 ## Prover 在线心跳与 Working / Connected 状态（#1093）
 

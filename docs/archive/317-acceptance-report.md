@@ -1,3 +1,5 @@
+> **归档文档（历史留痕，不再维护）**：适用版本/基线 `#317 / #384 / #387（c98a810、d5cd8cf6）`；现役替代入口见 [无 Python 原生 PG16 测试](../NATIVE_PG_TESTS.md)。
+
 # Phase 1 Rust Host vs Python Host 契约对拍与读热面压测报告（#317 DoD 1）
 
 在 `c98a810` 完成了本地双跑和 release 口径压测。当时对拍记录了 9 处

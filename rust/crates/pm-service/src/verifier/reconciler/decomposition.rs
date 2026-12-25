@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 #[derive(serde::Serialize, serde::Deserialize)]
 struct InlinePlan {
     original: CommitDecompositionRequest,
+    #[serde(default)]
     auto_close: Vec<String>,
 }
 
@@ -67,8 +68,25 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         worker: Option<&str>,
         now: f64,
     ) -> Result<PublicVerificationJobRecord, DomainError> {
-        let plan: InlinePlan = serde_json::from_str(&job.payload_json)
-            .map_err(|_| DomainError::Internal("corrupt stored auto-close selection".into()))?;
+        let plan: InlinePlan = match serde_json::from_str(&job.payload_json) {
+            Ok(plan) => plan,
+            Err(err) => {
+                tracing::error!(
+                    job_id = %job.job_id,
+                    operation = %job.operation,
+                    node_id = %job.node_id,
+                    error = %err,
+                    "corrupt stored auto-close selection; completing job as terminal fault"
+                );
+                return self
+                    .complete_corrupt_payload_fault(
+                        job.clone(),
+                        "corrupt stored auto-close selection",
+                        now,
+                    )
+                    .await;
+            }
+        };
         let req = &plan.original;
         let ctx = match self
             .repo
@@ -257,7 +275,10 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             "node_id": public.node_id,
             "lease_epoch": public.lease_epoch,
             "execution_class": exec_class,
-            "error_code": "COMPILE_ERROR",
+            "error_code": val
+                .get("error_code")
+                .and_then(Value::as_str)
+                .unwrap_or("COMPILE_ERROR"),
             "retryable": false,
             "error": "glue verification failed",
             "errors": errors,

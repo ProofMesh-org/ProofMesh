@@ -1,8 +1,8 @@
 # ProofMesh Rust Host Control Plane (`rust/`)
 
-Incremental Rust rewrite of the ProofMesh Host control plane (tracking issue `#312`, Phase 0 `#313`).
-Built to talk directly to the existing PostgreSQL 16 schema and adopt routes from `proofmesh/server.py`
-and `proofmesh/service.py` using the Strangler Fig pattern without disturbing ongoing Python tracks.
+Pure Rust implementation of the ProofMesh Host control plane (`pm-host`, tracking `#312`).
+Python's `server.py` / `service.py` control plane has been retired (`#387`), leaving `pm-host`
+as the single control plane talking directly to the PostgreSQL 16 schema.
 
 ## Physical 3-Layer Architecture
 
@@ -63,7 +63,7 @@ Run `cargo test --locked --manifest-path rust/Cargo.toml -p pm-tools --test laye
 The one-off Rust SQLite offline import tool has been retired (#1015); historical code and recovery docs are archived at tag `v3.3.0` and branch `725-dev`.
 
 The ordered manifest is `proofmesh/schema/sql/manifest.json`. Its UTF-8 SQL
-resources supply both the embedded Rust bundle and the legacy Python readers.
+resources supply the embedded Rust schema bundle.
 `base_schema` lists the helper functions, table/index fragments, broadcasts and
 triggers in execution order. Each published migration has a version, name, SQL
 path and SHA-256 fingerprint over `name + NUL + sql`. Preserve its bytes,
@@ -81,15 +81,13 @@ cargo run --quiet --manifest-path rust/Cargo.toml --locked -p pm-schema-bundle >
 
 CI compares two independent invocations byte-for-byte with each other and the
 committed result. `pm-host` embeds that artifact at compile time; a deployed
-binary needs only its PostgreSQL connection to migrate. Python's `ProofMeshDB`
-continues to own its transaction, pool, adapters and submission recovery. Its
-bootstrap and the SQLite importer read the same packaged SQL. Goldbach and
-broadcast business logic, including their data queries, retain their existing
-entry points. The Python migration executor still verifies recorded checksums
-and handles legacy adoption. The Rust migration executor remains in `pm-data`.
+binary needs only its PostgreSQL connection to migrate via `pm-data`'s
+embedded SQL migration executor.
 
-The [PostgreSQL 16 compatibility matrix](../docs/pg-migration-evidence.md) records the
-release checks, cancellation, concurrent startup and schema backup restore.
+See [NATIVE_PG_TESTS.md](../docs/NATIVE_PG_TESTS.md) for the active PostgreSQL 16
+native regression suite (`scripts/run_native_pg_tests.sh`), including schema
+migrations, idempotency, drift detection, concurrency lock, and append-only score
+trigger checks.
 
 Normal `pm-host` startup **does not** run migrations. Apply them explicitly
 before switching a deployment to the new binary:
@@ -102,9 +100,8 @@ The migration command reads `PROOFMESH_DATABASE_URL` (falling back to
 `DATABASE_URL`) plus the PostgreSQL pool variables below. It bootstraps an
 empty schema directly to the current shape, applies missing ordered migrations,
 adopts legacy rows that predate checksums, and is a no-op when everything is
-already recorded. The whole run is one transaction under the same
-`schema_migrations` advisory lock as the Python Host, so concurrent migrators
-serialize.
+already recorded. The whole run is one transaction under the `schema_migrations`
+advisory lock, so concurrent migrators serialize.
 
 | Exit code | Meaning |
 |---|---|
@@ -123,7 +120,7 @@ cargo run --manifest-path rust/Cargo.toml -p pm-host
 
 The host serves the capability route groups listed in `PROOFMESH_CAPABILITIES`
 (default when unset: `core-read`, the six read-only core routes; `deploy/pm-host.env.example`
-sets `PROOFMESH_CAPABILITIES=core` for the standard 10-group control plane).
+sets `PROOFMESH_CAPABILITIES=core` for the standard 9-group `RouteGroup::STANDARD_CORE` control plane).
 Unmatched or disabled requests return `404 route_not_taken_over` (or
 `404 project_route_not_found` under `/api/v4/projects`). Legacy
 `PROOFMESH_RUST_ROUTES` and `PROOFMESH_RUST_TAKEOVER` remain accepted during
@@ -154,14 +151,13 @@ When disabled, they return `404 project_route_not_found` locally.
 | `PROOFMESH_RUST_MEMBER_TIER_OVERRIDES` | — | `member:pattern=tier\|pattern=tier;...` with exact model names |
 | `PROOFMESH_RUST_PUBLIC_DASHBOARD` | `true` | Public dashboard; `false` makes `/api/runtime`, `/api/cluster/live`, `/api/models/tiers` and `/api/site-notices` require credentials. `/api/health` always requires credentials |
 | `PROOFMESH_RUST_GITHUB_LOGIN` | `false` | Reported by `/api/runtime`; enables GitHub sign-in and makes static tokens optional |
-| `PROOFMESH_RUST_GITHUB_ENFORCED` | `false` | Enforce the legacy-login allow-list for static and database tokens; GitHub sessions are exempt |
 | `PROOFMESH_RUST_RECLAIM_INTERVAL_SECS` | `5` | Sweep expired node leases on a timer |
 | `PROOFMESH_RUST_PG_SCHEMA` / `PROOFMESH_RUST_PG_MAX_CONNECTIONS` / `PROOFMESH_RUST_PG_STATEMENT_TIMEOUT_MS` | — / `8` / — | PostgreSQL pool tuning; `0` keeps the server default statement timeout |
-| `PROOFMESH_RUST_METACOGNITION` / `PROOFMESH_RUST_CLIENT_ARTIFACTS` | `false` | Reported by `/api/runtime` |
+| `PROOFMESH_RUST_METACOGNITION` / `PROOFMESH_RUST_CLIENT_ARTIFACTS` | `false` | Reported by `/api/runtime` (`PROOFMESH_RUST_CLIENT_ARTIFACTS` is a boolean flag) |
 
 A deployment whose `PROOFMESH_DATABASE_URL` is set needs no static credential: member tokens and GitHub sessions enrolled in PostgreSQL authenticate normally. `PROOFMESH_RUST_ALLOW_UNWIRED=1` without a database still requires one static source.
 
-For the full 74-variable inventory (core startup, operations/traffic/archive, Goldbach topic adapter keys, and legacy compatibility aliases), see [docs/HOST_CONFIG_REFERENCE.md](../docs/HOST_CONFIG_REFERENCE.md).
+For the full 64-variable inventory (core startup, operations/traffic/archive, and legacy compatibility aliases), see [docs/HOST_CONFIG_REFERENCE.md](../docs/HOST_CONFIG_REFERENCE.md).
 
 If the Host shares an environment file with a Worker, keep the Worker's `PROOFMESH_TOKEN` out of the Host's environment: the Host reads that variable as a planner host token.
 
@@ -169,34 +165,31 @@ If the Host shares an environment file with a Worker, keep the Worker's `PROOFME
 
 Run `cargo run --locked --manifest-path rust/Cargo.toml -p pm-tools --bin image-manifest -- --help` from the repository root. Pass `--out-dir`, `--lean-toolchain`, `--lake-manifest-sha256`, `--project-revision`, `--l1` and at least one `--probe name=Module`. The legacy `--goldbach-commit` spelling remains accepted. Only immutable image references are accepted. The output directory receives `runtime.json`, `admission-policy.json` and `summary.md`.
 
-`cargo test --locked --manifest-path rust/Cargo.toml -p pm-tools --test image_manifest` exercises the CLI twice against the three files generated by `scripts/image_manifest.py` at `f239ef34` using `tools/pm-tools/tests/fixtures/manifest/args.json`. Both runs must match those bytes with LF line endings. Standard output is compact JSON with the same paths, digests and baseline ID. Validation errors use exit status 2 and a single diagnostic on stderr. The test covers mutable references, repeated probes, short sessions, invalid architectures and short revisions. No registry credentials are needed.
-
 ### Verify the image recipe
 
-From the repository root run `cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-verifier-image -- deploy/Dockerfile.verifier --json`. The ten checks use the Dockerfile text and need no Docker daemon. Exit codes are 0 for a passing recipe, 1 for failed checks and 2 for unreadable input or invalid arguments. The default path is relative to the repository root. The JSON output uses compact formatting. Human-readable output and parsed JSON match the Python reference on the current recipe and fixtures with a missing checksum command or wrong user. Run `cargo test --locked --manifest-path rust/Cargo.toml -p pm-tools` to exercise all ten negative cases and the layer checks.
+From the repository root run `cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-verifier-image -- deploy/Dockerfile.verifier --json`. The ten checks use the Dockerfile text and need no Docker daemon. Exit codes are 0 for a passing recipe, 1 for failed checks and 2 for unreadable input or invalid arguments. The default path is relative to the repository root. The JSON output uses compact formatting. Run `cargo test --locked --manifest-path rust/Cargo.toml -p pm-tools --test verifier_recipe_cli` (or `cargo test --locked --manifest-path rust/Cargo.toml -p pm-tools`) to exercise the recipe CLI, layer checks, and negative cases.
 
 ### Host contract check
 
 Run `cargo run --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-host-contract -- --base-url http://127.0.0.1:8000` with `PROOFMESH_CONTRACT_MEMBER_TOKEN` and `PROOFMESH_CONTRACT_VERIFIER_TOKEN` set to distinct fixture credentials. The synchronous library API is `pm_tools::host_contract::check_host_contract(base, member, verifier)`. Invalid URLs or missing credentials fail before network access.
 
-Use `--task-id ID` (or `PROOFMESH_CONTRACT_TASK_ID`) to require the fixture task on both public and member views. Success writes `PASS ProofMesh Host contract (6 endpoints)` to stdout and exits 0. Contract failures write `FAIL` and the failing check to stderr and exit 1. CLI usage errors exit 2. Run `cargo test --locked --manifest-path rust/Cargo.toml -p pm-tools --test host_contract` to exercise the loopback fixture. Set `PM_REFERENCE_ROOT` to the pinned historical checkout above and `PM_HOST_REFERENCE_PYTHON` to a Python executable to check the same requests and expected results against the Python reference.
+Use `--task-id ID` (or `PROOFMESH_CONTRACT_TASK_ID`) to require the fixture task on both public and member views. Success writes `PASS ProofMesh Host contract (6 endpoints)` to stdout and exits 0. Contract failures write `FAIL` and the failing check to stderr and exit 1. CLI usage errors exit 2.
 
 ### Deployment parity (#499)
 
-From the repository root run `CADDY_BIN=/absolute/path/to/caddy cargo test --locked --manifest-path rust/Cargo.toml -p pm-tools --test deployment -- --include-ignored`. Linux CI verifies the pinned Caddy 2.11.9 archive checksum before running this command. The eight static checks run without a binary. Two adaptation checks and the Linux metrics HTTP test require Caddy and are ignored unless explicitly selected. Missing Caddy causes the explicit run to fail.
+From the repository root run `CADDY_BIN=/absolute/path/to/caddy cargo test --locked --manifest-path rust/Cargo.toml -p pm-tools --test deployment -- --include-ignored`. Linux CI verifies the pinned Caddy 2.11.9 archive checksum before running this command. The static checks run without a binary. Three adaptation checks and two Linux HTTP tests require Caddy and are ignored unless explicitly selected. Missing Caddy causes the explicit run to fail.
 
-At `0aeed03`, running `python -m pytest -q tests/test_deploy_topology.py tests/test_deploy_templates.py` with the same `CADDY_BIN` produced 11 passes, exit 0. The Rust replacement produced 11 passes, exit 0. The topology file maps to seven static listener, service, route and documentation checks plus the default and overridden Caddy dial checks. The template file maps to `templates_are_sqlite_free` and `public_metrics_denied`. The HTTP test requires a 403 or 404 when both upstream sockets are absent, so proxying the request and returning 502 fails. Only the child Caddy process is stopped at teardown.
+### Active `pm-tools` & Native PG16 Suites
 
-### Offline Worker and Host protocol check (#499, #502)
+Key integration and gate test suites in `pm-tools` and `pm-data`:
 
-On Linux with Bash, jq, rootless Podman, cached Cargo dependencies and a local PostgreSQL 16 image compatible with the build machine's libc, run from the repository root
-
-```sh
-rust/tools/verify-worker-offline.sh docker.io/library/postgres:16
+```bash
+cargo test --locked --manifest-path rust/Cargo.toml -p pm-tools --test deployment
+cargo test --locked --manifest-path rust/Cargo.toml -p pm-tools --test layers
+cargo test --locked --manifest-path rust/Cargo.toml -p pm-tools --test verifier_recipe_cli
+cargo test --locked --manifest-path rust/Cargo.toml -p pm-tools --test release_smoke
+cargo test --locked --manifest-path rust/Cargo.toml -p pm-tools --test python_residual
 ```
 
-The script prints the local image digest and architecture. It builds the test executable offline and copies it into a disposable container with a read-only root filesystem, no external network and a fresh PostgreSQL cluster in tmpfs. It rejects `python` or `python3` on the container PATH and requires both named tests to pass. No host database configuration or source checkout is mounted.
+To run the Python-free PostgreSQL 16 regression suite inside a disposable container, see [NATIVE_PG_TESTS.md](../docs/NATIVE_PG_TESTS.md) and run `bash scripts/run_native_pg_tests.sh`.
 
-The paginated inventory test covers 16,385 modules and self-check recovery. The receipt test uses the Rust Worker state machines and the Host's in-process HTTP router. It checks that a personal claim leaves another member's job queued, that a simulated Lean diagnostic is stored as `FAILED`, and that acknowledging the same response twice does not permit a second completion. The fixture supplies synthetic check results. It does not launch Lean or a standalone Worker daemon.
-
-For the separate TCP transport test, configure an isolated test PostgreSQL 16 database and run `PROOFMESH_REQUIRE_PG_TEST=1 cargo test --locked --manifest-path rust/Cargo.toml -p pm-host --bin pm-host rust_worker_http_roundtrip`. This check requires loopback HTTP connectivity in the test environment.
