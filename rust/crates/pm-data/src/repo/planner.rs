@@ -11,7 +11,7 @@ mod runtime_settings;
 
 use helpers::{
     authorize_locked_targets, canonical_node_lock_order, decode_str_list, decode_task_metadata,
-    force_release_node_session_tx, map_sqlx,
+    force_release_node_session_tx, locked_release_epoch, map_sqlx,
 };
 pub use runtime_settings::RuntimeSettingsRepository;
 
@@ -75,6 +75,7 @@ pub trait PlannerWriteRepository: Send + Sync {
         actor: &PlannerActor,
         node_id: &str,
         reason: &str,
+        expected_lease_epoch: Option<i32>,
         now: f64,
     ) -> Result<ForceReleaseNodeResult, DomainError>;
 
@@ -424,8 +425,15 @@ impl PlannerWriteRepository for PgRepositories {
         let mut sorted_ids = params.node_ids.clone();
         sorted_ids.sort();
         sorted_ids.dedup();
+        if params.expected_lease_epoch.is_some()
+            && (!params.paused || !params.force_release || sorted_ids.len() != 1)
+        {
+            return Err(DomainError::BadRequest(
+                "expected_lease_epoch requires a single-node pause with force_release".into(),
+            ));
+        }
         let rows = sqlx::query(
-            "SELECT n.node_id, n.status, n.lease_epoch, n.task_id \
+            "SELECT n.node_id, n.status, n.lease_epoch, n.lease_expires_at, n.task_id \
              FROM nodes n \
              WHERE n.node_id = ANY($1) ORDER BY n.node_id ASC FOR UPDATE OF n",
         )
@@ -457,11 +465,13 @@ impl PlannerWriteRepository for PgRepositories {
 
         for r in &rows {
             let nid: String = r.try_get("node_id").map_err(map_sqlx)?;
-            let status: String = r.try_get("status").map_err(map_sqlx)?;
-            let lease_epoch: i32 = r.try_get("lease_epoch").map_err(map_sqlx)?;
-            if params.paused && params.force_release && status == "LEASED" {
-                force_release_node_session_tx(&mut tx, &nid, lease_epoch, params.now).await?;
-                released.push(nid.clone());
+            if params.paused && params.force_release {
+                if let Some(epoch) =
+                    locked_release_epoch(r, params.expected_lease_epoch, params.now)?
+                {
+                    force_release_node_session_tx(&mut tx, &nid, epoch, params.now).await?;
+                    released.push(nid.clone());
+                }
             }
             sqlx::query(
                 "UPDATE nodes \
@@ -505,6 +515,7 @@ impl PlannerWriteRepository for PgRepositories {
         actor: &PlannerActor,
         node_id: &str,
         reason: &str,
+        expected_lease_epoch: Option<i32>,
         now: f64,
     ) -> Result<ForceReleaseNodeResult, DomainError> {
         let mut tx = self
@@ -513,7 +524,7 @@ impl PlannerWriteRepository for PgRepositories {
             .await
             .map_err(DataError::into_domain)?;
         let row = sqlx::query(
-            "SELECT n.status, n.lease_epoch, n.task_id \
+            "SELECT n.status, n.lease_epoch, n.lease_expires_at, n.task_id \
              FROM nodes n \
              WHERE n.node_id = $1 FOR UPDATE OF n",
         )
@@ -526,11 +537,8 @@ impl PlannerWriteRepository for PgRepositories {
         };
         authorize_locked_targets(&mut tx, actor, std::slice::from_ref(&row)).await?;
 
-        let status: String = row.try_get("status").map_err(map_sqlx)?;
-        if status != "LEASED" {
-            return Err(DomainError::BadRequest("node is not leased".into()));
-        }
-        let lease_epoch: i32 = row.try_get("lease_epoch").map_err(map_sqlx)?;
+        let lease_epoch = locked_release_epoch(&row, expected_lease_epoch, now)?
+            .ok_or_else(|| DomainError::BadRequest("node is not leased".into()))?;
         force_release_node_session_tx(&mut tx, node_id, lease_epoch, now).await?;
         tx.commit().await.map_err(map_sqlx)?;
         Ok(ForceReleaseNodeResult {

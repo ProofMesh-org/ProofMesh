@@ -225,6 +225,8 @@ pub struct SetNodeDispatchInput {
     pub reason: String,
     pub category: String,
     pub force_release: bool,
+    /// Guard a single-node pause and release against a replacement lease.
+    pub expected_lease_epoch: Option<i32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -235,6 +237,8 @@ pub struct SetNodeDispatchDbParams {
     pub reason: String,
     pub category: String,
     pub force_release: bool,
+    /// Guard a single-node pause and release against a replacement lease.
+    pub expected_lease_epoch: Option<i32>,
     pub actor_label: String,
     pub now: f64,
 }

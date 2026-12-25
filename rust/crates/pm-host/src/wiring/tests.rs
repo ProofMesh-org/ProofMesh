@@ -225,6 +225,7 @@ mod planner_permission_wiring_tests {
             _: &PlannerActor,
             _: &str,
             _: &str,
+            _: Option<i32>,
             _: f64,
         ) -> Result<ForceReleaseNodeResult, DomainError> {
             unused_domain()

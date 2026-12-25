@@ -171,6 +171,7 @@ impl PlannerControlService for AcceptingPolicyPlanner {
         _: &pm_domain::PlannerActor,
         _: &str,
         _: &str,
+        _: Option<i32>,
         _: f64,
     ) -> Result<pm_domain::ForceReleaseNodeResult, DomainError> {
         Err(DomainError::ServiceUnavailable("stub".into()))

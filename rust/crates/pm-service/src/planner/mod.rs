@@ -119,6 +119,28 @@ pub fn generate_entity_id(prefix: &str) -> Result<String, DomainError> {
     Ok(format!("{prefix}_{}", hex::encode(bytes)))
 }
 
+/// Shared by HTTP and MCP. An omitted precondition remains available to legacy
+/// non-browser callers. An explicit invalid value must never disable the guard.
+pub fn expected_release_epoch(
+    value: Option<&Value>,
+    required: bool,
+) -> Result<Option<i32>, DomainError> {
+    match value {
+        Some(value) => value
+            .as_i64()
+            .and_then(|n| i32::try_from(n).ok())
+            .filter(|n| *n > 0)
+            .map(Some)
+            .ok_or_else(|| {
+                DomainError::BadRequest("expected_lease_epoch must be a positive integer".into())
+            }),
+        None if required => Err(DomainError::Conflict(
+            "expected_lease_epoch required, refresh the workbench and confirm again".into(),
+        )),
+        None => Ok(None),
+    }
+}
+
 #[derive(Clone)]
 pub struct PlannerWriteService<R> {
     repo: R,
@@ -428,6 +450,7 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
                 reason,
                 category,
                 force_release: input.force_release,
+                expected_lease_epoch: input.expected_lease_epoch,
                 actor_label,
                 now,
             })
@@ -439,6 +462,7 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
         actor: &PlannerActor,
         node_id: &str,
         reason: &str,
+        expected_lease_epoch: Option<i32>,
         now: f64,
     ) -> Result<ForceReleaseNodeResult, DomainError> {
         if reason.len() > 4096 {
@@ -447,7 +471,7 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
             ));
         }
         self.repo
-            .force_release_node(actor, node_id, reason, now)
+            .force_release_node(actor, node_id, reason, expected_lease_epoch, now)
             .await
     }
 

@@ -171,6 +171,26 @@ fn optional_string_list(args: &Value, key: &str) -> Result<Vec<String>, DomainEr
     }
 }
 
+fn parse_dispatch_input(
+    args: &Value,
+    require_release_epoch: bool,
+) -> Result<SetNodeDispatchInput, DomainError> {
+    let paused = optional_bool(args, "paused")?
+        .ok_or_else(|| DomainError::BadRequest("paused must be a boolean".into()))?;
+    let force_release = optional_bool(args, "force_release")?.unwrap_or(false);
+    Ok(SetNodeDispatchInput {
+        node_ids: optional_string_list(args, "node_ids")?,
+        paused,
+        reason: optional_string(args, "reason")?.unwrap_or_default(),
+        category: optional_string(args, "category")?.unwrap_or_else(|| "MANUAL".into()),
+        force_release,
+        expected_lease_epoch: crate::planner::expected_release_epoch(
+            args.get("expected_lease_epoch"),
+            require_release_epoch && paused && force_release,
+        )?,
+    })
+}
+
 /// The wire format also accepts JSON numbers and booleans from native clients.
 fn dispatch_query(args: &Value) -> Result<crate::dispatch::DispatchQuery, DomainError> {
     let limit = match args.get("limit") {
@@ -520,15 +540,7 @@ where
                 ))
             }
             "set_node_dispatch" => {
-                let input = SetNodeDispatchInput {
-                    node_ids: optional_string_list(args, "node_ids")?,
-                    paused: optional_bool(args, "paused")?.ok_or_else(|| {
-                        DomainError::BadRequest("paused must be a boolean".into())
-                    })?,
-                    reason: optional_string(args, "reason")?.unwrap_or_default(),
-                    category: optional_string(args, "category")?.unwrap_or_else(|| "MANUAL".into()),
-                    force_release: optional_bool(args, "force_release")?.unwrap_or(false),
-                };
+                let input = parse_dispatch_input(args, session.require_release_epoch)?;
                 Ok(json!(
                     crate::planner::PlannerWriteService::new(self.repo.clone())
                         .set_node_dispatch(&actor(session), input, now)
@@ -543,6 +555,10 @@ where
                         optional_string(args, "reason")?
                             .unwrap_or_default()
                             .as_str(),
+                        crate::planner::expected_release_epoch(
+                            args.get("expected_lease_epoch"),
+                            session.require_release_epoch,
+                        )?,
                         now
                     )
                     .await?
@@ -771,6 +787,40 @@ fn parse_review_count_counterexample_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_pause_only_requires_epoch_when_releasing() {
+        let mut args = json!({"node_ids":["n"], "paused":true});
+        assert_eq!(
+            parse_dispatch_input(&args, true)
+                .unwrap()
+                .expected_lease_epoch,
+            None
+        );
+        args["force_release"] = json!(true);
+        assert!(matches!(
+            parse_dispatch_input(&args, true),
+            Err(DomainError::Conflict(_))
+        ));
+        assert_eq!(
+            parse_dispatch_input(&args, false)
+                .unwrap()
+                .expected_lease_epoch,
+            None
+        );
+        args["expected_lease_epoch"] = Value::Null;
+        assert!(matches!(
+            parse_dispatch_input(&args, false),
+            Err(DomainError::BadRequest(_))
+        ));
+        args["expected_lease_epoch"] = json!(7);
+        assert_eq!(
+            parse_dispatch_input(&args, true)
+                .unwrap()
+                .expected_lease_epoch,
+            Some(7)
+        );
+    }
 
     #[test]
     fn parse_reset_replan_enforces_typed_guards_before_storage() {

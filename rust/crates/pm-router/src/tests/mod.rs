@@ -477,6 +477,7 @@ impl PlannerControlService for StubPlanner {
         _actor: &pm_domain::PlannerActor,
         _node_id: &str,
         _reason: &str,
+        _expected_lease_epoch: Option<i32>,
         _now: f64,
     ) -> Result<pm_domain::ForceReleaseNodeResult, DomainError> {
         Err(DomainError::ServiceUnavailable("stub".into()))
@@ -731,10 +732,11 @@ impl PlannerControlService for ProposalTestPlanner {
         actor: &pm_domain::PlannerActor,
         node_id: &str,
         reason: &str,
+        expected_lease_epoch: Option<i32>,
         now: f64,
     ) -> Result<pm_domain::ForceReleaseNodeResult, DomainError> {
         StubPlanner
-            .force_release_node(actor, node_id, reason, now)
+            .force_release_node(actor, node_id, reason, expected_lease_epoch, now)
             .await
     }
     async fn review_count_counterexample(
