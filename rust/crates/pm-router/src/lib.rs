@@ -102,8 +102,8 @@ pub enum RouteGroup {
 }
 
 impl RouteGroup {
-    /// Safe read-only core route groups enabled by default when neither
-    /// `PROOFMESH_CAPABILITIES` nor legacy `PROOFMESH_RUST_ROUTES` is set.
+    /// Safe read-only core route groups enabled by default when
+    /// `PROOFMESH_CAPABILITIES` is unset.
     /// Write, admin, and optional business routes stay explicit opt-in so a
     /// bare startup never exposes write surfaces unintentionally.
     pub const CORE_READ: [Self; 6] = [

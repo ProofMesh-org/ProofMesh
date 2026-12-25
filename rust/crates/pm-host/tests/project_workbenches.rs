@@ -68,7 +68,7 @@ impl Host {
         let secret = generate_entity_id("http").unwrap();
         let child = command(dsn, schema)
             .env("PROOFMESH_RUST_BIND", addr.to_string())
-            .env("PROOFMESH_RUST_ROUTES", routes)
+            .env("PROOFMESH_CAPABILITIES", routes)
             .env("PROOFMESH_RUST_PLANNER_CAN_CREATE_TASKS", allow_planner_create.to_string())
             .env("PROOFMESH_RUST_GITHUB_LOGIN", "1")
             .env("PROOFMESH_RUST_BACKGROUND_TASKS", "0")

@@ -107,6 +107,13 @@ echo "==> Pre-switch check: PostgreSQL schema migrations (--check-migrations)...
   # shellcheck disable=SC1090
   source "$DB_ENV"
   set +a
+  # PROOFMESH_DB_SCHEMA is whitelisted only so the candidate's negative retired-key
+  # check can reject it; its value is never consumed as a schema setting. Non-login
+  # `runuser -u` already inherits the environment exported after sourcing $DB_ENV
+  # (plus the caller's exported environment), and -w applies to --login env clearing
+  # rather than full isolation — do not treat -w as complete environment isolation
+  # or the sole variable-passing guarantee. This check covers only this loaded and
+  # inherited environment, not additional systemd Host EnvironmentFile/drop-ins.
   runuser -u "$SERVICE_USER" \
     -w PROOFMESH_DATABASE_URL,PROOFMESH_DB_SCHEMA,PROOFMESH_RUST_PG_SCHEMA -- \
     "${stage}/bin/pm-host" --check-migrations 9>&-

@@ -15,7 +15,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use pm_data::{load_schema_bundle, MigrationError, PgPoolConfig, PgPoolHandle};
 use pm_domain::MigrationApplyReport;
 
-use crate::config::DEFAULT_PG_MAX_CONNECTIONS;
+use crate::config::{
+    env_value, resolve_capabilities, resolve_pg_schema, DEFAULT_PG_MAX_CONNECTIONS,
+};
 
 /// Command selected by the process arguments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,10 +67,14 @@ pub(crate) struct MigrationConfig {
 
 impl MigrationConfig {
     pub(crate) fn from_env() -> Result<Self, String> {
-        Self::from_lookup(|key| std::env::var(key).ok())
+        Self::from_lookup(env_value)
     }
 
     pub(crate) fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+        // Pre-switch deploy checks run --check-migrations / --migrate with the
+        // Host environment loaded; reject retired or invalid route settings
+        // before any DDL or ledger connection attempt.
+        let _ = resolve_capabilities(&lookup)?;
         let lock_timeout_ms = match lookup("PROOFMESH_MIGRATION_LOCK_TIMEOUT_MS") {
             None => DEFAULT_MIGRATION_LOCK_TIMEOUT_MS,
             Some(raw) => parse_migration_lock_timeout_ms(&raw)?,
@@ -92,20 +98,7 @@ impl MigrationConfig {
             })?;
 
         let mut pool = PgPoolConfig::new(&dsn);
-        let rust_schema = lookup("PROOFMESH_RUST_PG_SCHEMA")
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty());
-        let legacy_schema = lookup("PROOFMESH_DB_SCHEMA")
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty());
-        if let (Some(rust), Some(legacy)) = (&rust_schema, &legacy_schema) {
-            if rust != legacy {
-                return Err(format!(
-                    "conflicting PostgreSQL schemas: PROOFMESH_RUST_PG_SCHEMA={rust:?} and PROOFMESH_DB_SCHEMA={legacy:?}"
-                ));
-            }
-        }
-        if let Some(schema) = rust_schema.or(legacy_schema) {
+        if let Some(schema) = resolve_pg_schema(&lookup)? {
             pool = pool.with_schema(schema);
         }
         if let Some(raw) = lookup("PROOFMESH_RUST_PG_MAX_CONNECTIONS")
@@ -312,25 +305,75 @@ mod tests {
     }
 
     #[test]
-    fn migration_schema_matches_host_and_accepts_legacy_environment() {
-        let config = MigrationConfig::from_lookup(|key| match key {
+    fn migration_schema_uses_current_key_and_rejects_legacy_keys() {
+        let default_config = MigrationConfig::from_lookup(|key| match key {
             "PROOFMESH_DATABASE_URL" => Some("postgresql:///proofmesh".into()),
-            "PROOFMESH_DB_SCHEMA" => Some("tenant_legacy".into()),
             _ => None,
         })
-        .expect("legacy schema config");
-        assert_eq!(config.pool.schema.as_deref(), Some("tenant_legacy"));
+        .expect("default schema config");
+        assert_eq!(default_config.pool.schema, None);
 
-        let error = match MigrationConfig::from_lookup(|key| match key {
+        let current = MigrationConfig::from_lookup(|key| match key {
             "PROOFMESH_DATABASE_URL" => Some("postgresql:///proofmesh".into()),
-            "PROOFMESH_RUST_PG_SCHEMA" => Some("tenant_rust".into()),
-            "PROOFMESH_DB_SCHEMA" => Some("tenant_legacy".into()),
+            "PROOFMESH_RUST_PG_SCHEMA" => Some(" tenant_rust ".into()),
             _ => None,
-        }) {
-            Ok(_) => panic!("conflicting schemas must fail"),
-            Err(error) => error,
-        };
-        assert!(error.contains("conflicting PostgreSQL schemas"));
+        })
+        .expect("current schema config");
+        assert_eq!(current.pool.schema.as_deref(), Some("tenant_rust"));
+
+        for (key, value) in [
+            ("PROOFMESH_DB_SCHEMA", "tenant_legacy"),
+            ("PROOFMESH_DB_SCHEMA", ""),
+        ] {
+            let error = MigrationConfig::pool_config(|name| match name {
+                "PROOFMESH_DATABASE_URL" => Some("postgresql:///proofmesh".into()),
+                name if name == key => Some(value.into()),
+                _ => None,
+            })
+            .expect_err("legacy PROOFMESH_DB_SCHEMA must fail even when alone or empty");
+            assert!(error.contains("PROOFMESH_DB_SCHEMA"));
+            assert!(error.contains("PROOFMESH_RUST_PG_SCHEMA"));
+        }
+
+        for legacy_value in ["tenant_legacy", "tenant_rust", ""] {
+            let error = MigrationConfig::pool_config(|key| match key {
+                "PROOFMESH_DATABASE_URL" => Some("postgresql:///proofmesh".into()),
+                "PROOFMESH_RUST_PG_SCHEMA" => Some("tenant_rust".into()),
+                "PROOFMESH_DB_SCHEMA" => Some(legacy_value.into()),
+                _ => None,
+            })
+            .expect_err("PROOFMESH_DB_SCHEMA must fail even alongside the current key");
+            assert!(error.contains("PROOFMESH_DB_SCHEMA"));
+        }
+    }
+
+    #[test]
+    fn migration_preflight_rejects_legacy_and_invalid_route_settings() {
+        for (key, value) in [
+            ("PROOFMESH_RUST_ROUTES", "health,runtime"),
+            ("PROOFMESH_RUST_ROUTES", ""),
+            ("PROOFMESH_RUST_TAKEOVER", "mcp"),
+            ("PROOFMESH_RUST_TAKEOVER", ""),
+        ] {
+            for capabilities in [None, Some("core,projects")] {
+                let error = MigrationConfig::from_lookup(|name| match name {
+                    "PROOFMESH_DATABASE_URL" => Some("postgresql:///proofmesh".into()),
+                    "PROOFMESH_CAPABILITIES" => capabilities.map(str::to_string),
+                    name if name == key => Some(value.into()),
+                    _ => None,
+                })
+                .err()
+                .expect("legacy route variable must fail migration preflight");
+                assert!(error.contains(key), "{error}");
+                assert!(error.contains("PROOFMESH_CAPABILITIES"), "{error}");
+            }
+        }
+        assert!(MigrationConfig::from_lookup(|key| match key {
+            "PROOFMESH_DATABASE_URL" => Some("postgresql:///proofmesh".into()),
+            "PROOFMESH_CAPABILITIES" => Some("core,not-a-route".into()),
+            _ => None,
+        })
+        .is_err());
     }
 
     #[test]
@@ -375,10 +418,10 @@ mod tests {
 
         let config = MigrationConfig::from_lookup(|key| match key {
             "PROOFMESH_DATABASE_URL" => Some(dsn.clone()),
-            "PROOFMESH_DB_SCHEMA" => Some(schema.clone()),
+            "PROOFMESH_RUST_PG_SCHEMA" => Some(schema.clone()),
             _ => None,
         })
-        .expect("legacy non-public schema config");
+        .expect("non-public schema config");
         let bundle = load_schema_bundle().expect("embedded migration bundle");
         let latest_version = bundle
             .migrations

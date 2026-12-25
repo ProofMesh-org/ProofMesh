@@ -12,6 +12,18 @@ use serde_json::Value;
 
 use super::{HostConfig, StaticMemberToken};
 
+/// Looks up a real process environment variable without treating invalid UTF-8
+/// as unset. `NotUnicode` maps to `Some("")` so retired keys still fail their
+/// presence check and `PROOFMESH_CAPABILITIES` fails empty instead of defaulting
+/// to `core-read`.
+pub(crate) fn env_value(key: &str) -> Option<String> {
+    match std::env::var(key) {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => Some(String::new()),
+    }
+}
+
 pub(super) fn traffic_config(
     lookup: &impl Fn(&str) -> Option<String>,
 ) -> Result<TrafficConfig, String> {
@@ -66,60 +78,57 @@ pub(crate) fn flag(lookup: &impl Fn(&str) -> Option<String>, key: &str) -> bool 
     })
 }
 
-/// Resolves enabled route capabilities with precedence:
-/// `PROOFMESH_CAPABILITIES > PROOFMESH_RUST_ROUTES > PROOFMESH_RUST_TAKEOVER`.
+/// Resolves enabled route capabilities from `PROOFMESH_CAPABILITIES` only.
 ///
 /// Unset defaults to [`RouteGroup::CORE_READ`] (6 read-only core endpoints) so
 /// a bare startup never exposes write, admin, or optional business surfaces
-/// accidentally.
-pub(super) fn resolve_capabilities(
+/// accidentally. Retired transition keys (`PROOFMESH_RUST_ROUTES` /
+/// `PROOFMESH_RUST_TAKEOVER`) fail closed with an upgrade error instead of
+/// silently degrading to the default or ignoring a configured route set.
+pub(crate) fn resolve_capabilities(
     lookup: &impl Fn(&str) -> Option<String>,
 ) -> Result<BTreeSet<RouteGroup>, String> {
-    let caps = lookup("PROOFMESH_CAPABILITIES");
-    let legacy_routes = lookup("PROOFMESH_RUST_ROUTES");
-    let legacy_takeover = lookup("PROOFMESH_RUST_TAKEOVER");
-
-    if let Some(raw) = caps {
-        if legacy_routes.is_some() {
-            tracing::warn!(
-                "PROOFMESH_RUST_ROUTES is deprecated and ignored because PROOFMESH_CAPABILITIES \
-                 is set; remove PROOFMESH_RUST_ROUTES (see docs/HOST_CONFIG_REFERENCE.md)"
-            );
-        }
-        if legacy_takeover.is_some() {
-            tracing::warn!(
-                "PROOFMESH_RUST_TAKEOVER is deprecated and ignored because PROOFMESH_CAPABILITIES \
-                 is set; remove PROOFMESH_RUST_TAKEOVER (see docs/HOST_CONFIG_REFERENCE.md)"
-            );
-        }
-        return parse_capabilities(&raw, "PROOFMESH_CAPABILITIES");
+    reject_legacy_route_vars(lookup)?;
+    match lookup("PROOFMESH_CAPABILITIES") {
+        Some(raw) => parse_capabilities(&raw),
+        None => Ok(RouteGroup::CORE_READ.into_iter().collect()),
     }
+}
 
-    match (legacy_routes, legacy_takeover) {
-        (Some(raw), Some(_)) => {
-            tracing::warn!(
-                "PROOFMESH_RUST_ROUTES and PROOFMESH_RUST_TAKEOVER are deprecated; \
-                 PROOFMESH_RUST_ROUTES takes precedence — migrate to PROOFMESH_CAPABILITIES \
-                 (for example PROOFMESH_CAPABILITIES=core; see docs/HOST_CONFIG_REFERENCE.md)"
-            );
-            parse_routes(&raw, "PROOFMESH_RUST_ROUTES", false)
+/// Rejects retired route-takeover variables whenever present, even empty or
+/// set alongside `PROOFMESH_CAPABILITIES`.
+fn reject_legacy_route_vars(lookup: &impl Fn(&str) -> Option<String>) -> Result<(), String> {
+    for legacy in ["PROOFMESH_RUST_ROUTES", "PROOFMESH_RUST_TAKEOVER"] {
+        if lookup(legacy).is_some() {
+            return Err(format!(
+                "{legacy} is no longer supported; migrate its route list to \
+                 PROOFMESH_CAPABILITIES (use `none` for an empty route set) and remove \
+                 {legacy} (see docs/HOST_CONFIG_REFERENCE.md)"
+            ));
         }
-        (Some(raw), None) => {
-            tracing::warn!(
-                "PROOFMESH_RUST_ROUTES is deprecated; migrate to PROOFMESH_CAPABILITIES \
-                 (for example PROOFMESH_CAPABILITIES=core; see docs/HOST_CONFIG_REFERENCE.md)"
-            );
-            parse_routes(&raw, "PROOFMESH_RUST_ROUTES", false)
-        }
-        (None, Some(raw)) => {
-            tracing::warn!(
-                "PROOFMESH_RUST_TAKEOVER is deprecated; migrate to PROOFMESH_CAPABILITIES \
-                 (for example PROOFMESH_CAPABILITIES=core; see docs/HOST_CONFIG_REFERENCE.md)"
-            );
-            parse_routes(&raw, "PROOFMESH_RUST_TAKEOVER", true)
-        }
-        (None, None) => Ok(RouteGroup::CORE_READ.into_iter().collect()),
     }
+    Ok(())
+}
+
+/// Selects the PostgreSQL schema from `PROOFMESH_RUST_PG_SCHEMA` only, shared by
+/// Host startup and `--migrate` / `--check-migrations` / `--replay-events`.
+///
+/// `PROOFMESH_DB_SCHEMA` is rejected whenever present (including empty or equal
+/// to the current key) so neither Host nor migrations can silently fall back to
+/// another schema.
+pub(crate) fn resolve_pg_schema(
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<Option<String>, String> {
+    if lookup("PROOFMESH_DB_SCHEMA").is_some() {
+        return Err(
+            "PROOFMESH_DB_SCHEMA is no longer supported; migrate to PROOFMESH_RUST_PG_SCHEMA \
+             and remove PROOFMESH_DB_SCHEMA (see docs/HOST_CONFIG_REFERENCE.md)"
+                .into(),
+        );
+    }
+    Ok(lookup("PROOFMESH_RUST_PG_SCHEMA")
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty()))
 }
 
 fn is_retired_route_token(token: &str) -> bool {
@@ -143,56 +152,15 @@ fn is_retired_route_token(token: &str) -> bool {
     )
 }
 
-pub(crate) fn parse_capabilities(raw: &str, source: &str) -> Result<BTreeSet<RouteGroup>, String> {
+fn parse_capabilities(raw: &str) -> Result<BTreeSet<RouteGroup>, String> {
+    const SOURCE: &str = "PROOFMESH_CAPABILITIES";
     let raw = raw.trim();
     if raw.eq_ignore_ascii_case("none") {
         return Ok(BTreeSet::new());
     }
     if raw.is_empty() {
         return Err(format!(
-            "{source} is empty; set `none` to disable all selectable route groups or `core` for the standard host surface"
-        ));
-    }
-    let parts: Vec<&str> = raw.split(',').collect();
-    let mut routes = BTreeSet::new();
-    for (index, part) in parts.iter().enumerate() {
-        let part = part.trim();
-        if part.is_empty() {
-            if index + 1 == parts.len() {
-                continue;
-            }
-            return Err(format!("invalid {source} {raw:?}; empty capability name"));
-        }
-        if is_retired_route_token(part) {
-            tracing::warn!(
-                source,
-                capability = part,
-                "ignoring retired route group; remove it from the Host environment"
-            );
-            continue;
-        }
-        for group in RouteGroup::expand_capability_token(part)? {
-            routes.insert(group);
-        }
-    }
-    Ok(routes)
-}
-
-pub(crate) fn parse_routes(
-    raw: &str,
-    source: &str,
-    allow_empty: bool,
-) -> Result<BTreeSet<RouteGroup>, String> {
-    let raw = raw.trim();
-    if raw.eq_ignore_ascii_case("none") {
-        return Ok(BTreeSet::new());
-    }
-    if raw.is_empty() {
-        if allow_empty {
-            return Ok(BTreeSet::new());
-        }
-        return Err(format!(
-            "{source} is empty; set `none` to disable all optional route groups"
+            "{SOURCE} is empty; set `none` to disable all selectable route groups or `core` for the standard host surface"
         ));
     }
     let parts: Vec<&str> = raw.split(',').collect();
@@ -205,19 +173,21 @@ pub(crate) fn parse_routes(
             if index + 1 == parts.len() {
                 continue;
             }
-            return Err(format!("invalid {source} {raw:?}; empty route name"));
+            return Err(format!("invalid {SOURCE} {raw:?}; empty capability name"));
         }
-        // A staging host can still have a former opt-in setting during rolling
-        // upgrades. Drop only those exact spellings, never enable defaults.
+        // Retired tokens are only dropped with a migration hint; they never
+        // enable a replacement group or pull in the default bundle.
         if is_retired_route_token(part) {
             tracing::warn!(
-                source,
-                route = part,
+                source = SOURCE,
+                capability = part,
                 "ignoring retired route group; remove it from the Host environment"
             );
             continue;
         }
-        routes.insert(RouteGroup::parse(part)?);
+        for group in RouteGroup::expand_capability_token(part)? {
+            routes.insert(group);
+        }
     }
     Ok(routes)
 }

@@ -11,6 +11,11 @@ Host 构建还会按同一 Verifier 锁定产出独立的[五档受信验证服�
 3. 核对预发站的设备登录和草稿回执。发布 PR 在两个原生架构上检查稳定版 Client 安装包、Compose、真实 Lean、Mathlib 和 PostgreSQL。amd64 使用待上线的静态 Host，arm64 使用同一提交的原生 Host。CI 里的 GitHub 会话由夹具创建。
 4. 合并后重新检查最终 main 提交。Production 调用核心和 Rust CI，发布任务串行执行。生产接收器先备份数据库，切换 Host，检查运行进程、回环、公网和候选 Client 的只读 MCP 握手。随后用 GitHub App 快进 Client v3-dist，逐个比对五个公开下载，再切换 /client/v3/ 镜像和 Web，并从公网比对实际内容。最后创建同名 Engine tag 和 Latest Release，附带 release.json、Host 归档和 Worker。v2 的 GitHub Release 和 Client 自身版本标签由 Client 仓管理。
 
+`#1194` 起，Host 启动配置与 `--check-migrations` 会拒绝已退役的 `PROOFMESH_RUST_ROUTES`、`PROOFMESH_RUST_TAKEOVER`、`PROOFMESH_DB_SCHEMA`（含空串或与新键同设）以及非法的 `PROOFMESH_CAPABILITIES`。**上线前必须人工核对并清理所有实际 env 源**（以生产 unit 实际加载的 `EnvironmentFile`、drop-in、启动脚本及 `/etc/proofmesh/v3-db.env` 等为准），把路由配置迁入 `PROOFMESH_CAPABILITIES`（旧空 `PROOFMESH_RUST_TAKEOVER` 对应 `PROOFMESH_CAPABILITIES=none`）、schema 配置迁入 `PROOFMESH_RUST_PG_SCHEMA` 并删除旧键：
+
+- 正式 `production.yml` → `publish.sh` → `deploy/production/receive.py` 发布流只做 SQL 账本核对与备份，**不运行候选 Host 配置预检**。若实际 Host env 残留旧键，会在重启及健康检查阶段被候选 Host 拒绝，并进入 `receive.py` 既有回滚（回切链接并重启旧版）。
+- `proofmesh-prod-host-deploy.sh` 的 host-only 路径只 source `/etc/proofmesh/v3-db.env`（以及继承的调用进程环境）运行 `--check-migrations`；该预检只保证其显式加载/继承的环境范围，不能覆盖 systemd unit 的 Host env 或 drop-in 中未出现在该范围里的旧键。
+
 ## 首次启用前
 
 以下配置独立于合并到 dev 的操作。先在隔离环境演练成功、失败和重跑。生产环境使用下文独立的 `/opt/proofmesh/production` 目录布局与 `receive.py`，勿原地套用预发部署脚本。

@@ -68,11 +68,16 @@ fn service_inherits_host_environment() {
 #[test]
 fn forwarded_groups_present() {
     let env = template("pm-host.env.example");
-    assert!(
-        !env.lines()
-            .any(|l| l.trim().starts_with("PROOFMESH_RUST_ROUTES=")),
-        "deploy/pm-host.env.example should configure PROOFMESH_CAPABILITIES instead of legacy PROOFMESH_RUST_ROUTES"
-    );
+    for retired in [
+        "PROOFMESH_RUST_ROUTES=",
+        "PROOFMESH_RUST_TAKEOVER=",
+        "PROOFMESH_DB_SCHEMA=",
+    ] {
+        assert!(
+            !env.lines().any(|l| l.trim().starts_with(retired)),
+            "deploy/pm-host.env.example must not configure retired {retired}; use PROOFMESH_CAPABILITIES / PROOFMESH_RUST_PG_SCHEMA"
+        );
+    }
     let mut routes: Vec<&str> = Vec::new();
     for token in env
         .lines()

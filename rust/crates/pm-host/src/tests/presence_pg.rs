@@ -226,7 +226,7 @@ async fn run_http_presence_assertions(dsn: String, schema: String) {
         HostConfig::from_lookup(lookup(&[
             ("PROOFMESH_DATABASE_URL", &dsn),
             ("PROOFMESH_RUST_PG_SCHEMA", &schema),
-            ("PROOFMESH_RUST_ROUTES", "live,mcp"),
+            ("PROOFMESH_CAPABILITIES", "live,mcp"),
             ("PROOFMESH_RUST_BACKGROUND_TASKS", "false"),
             ("PROOFMESH_RUST_PUBLIC_LIVE_CACHE_SECS", cache_secs),
             ("PROOFMESH_TOKEN", HOST_SECRET),

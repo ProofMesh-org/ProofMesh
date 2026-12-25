@@ -66,7 +66,7 @@ async fn verifiers_and_admin_overview_pg_contract_and_redaction() {
     let config = HostConfig::from_lookup(lookup(&[
         ("PROOFMESH_DATABASE_URL", &dsn),
         ("PROOFMESH_RUST_PG_SCHEMA", &schema),
-        ("PROOFMESH_RUST_ROUTES", "live,admin-control"),
+        ("PROOFMESH_CAPABILITIES", "live,admin-control"),
         ("PROOFMESH_TOKEN", HOST_SECRET),
         ("PROOFMESH_RUST_MEMBER_TOKENS", &member_tokens),
         ("PROOFMESH_RUST_METACOGNITION", "1"),

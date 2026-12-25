@@ -108,46 +108,41 @@ fn verifier_delivery_lanes_are_explicit_project_scoped_and_isolated() {
 }
 
 #[test]
-fn retired_routes_do_not_change_the_configured_takeover_set() {
-    for source in [
-        "PROOFMESH_CAPABILITIES",
-        "PROOFMESH_RUST_ROUTES",
-        "PROOFMESH_RUST_TAKEOVER",
+fn retired_capability_tokens_keep_the_configured_routes() {
+    let config = |routes: &str| {
+        HostConfig::from_lookup(|key| match key {
+            "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+            "PROOFMESH_CAPABILITIES" => Some(routes.into()),
+            _ => None,
+        })
+    };
+    for old in [
+        "research-closeout",
+        "closeout",
+        "verifiers",
+        "patrol",
+        "invites",
+        "github-device",
+        "auth-device",
+        "device",
+        "goldbach-ops",
+        "sync-health",
+        "goldbach-sync",
+        "reflux-congestion",
+        "goldbach-reflux",
+        "task-breaker",
+        "goldbach-breaker",
     ] {
-        let config = |routes: &str| {
-            HostConfig::from_lookup(|key| match key {
-                "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
-                name if name == source => Some(routes.into()),
-                _ => None,
-            })
-        };
-        for old in [
-            "research-closeout",
-            "closeout",
-            "verifiers",
-            "invites",
-            "github-device",
-            "auth-device",
-            "device",
-            "goldbach-ops",
-            "sync-health",
-            "goldbach-sync",
-            "reflux-congestion",
-            "goldbach-reflux",
-            "task-breaker",
-            "goldbach-breaker",
-        ] {
-            let routes = format!("health, {old}, runtime,live, {old},");
-            assert_eq!(
-                config(&routes).unwrap().routes,
-                config("health,runtime,live").unwrap().routes
-            );
-            assert!(config(old).unwrap().routes.is_empty());
-        }
-        assert!(config("health,closeout,typo").is_err());
-        assert!(config("research-closeout-extra").is_err());
-        assert!(config("health,,closeout").is_err());
+        let routes = format!("health, {old}, runtime,live, {old},");
+        assert_eq!(
+            config(&routes).unwrap().routes,
+            config("health,runtime,live").unwrap().routes
+        );
+        assert!(config(old).unwrap().routes.is_empty());
     }
+    assert!(config("health,closeout,typo").is_err());
+    assert!(config("research-closeout-extra").is_err());
+    assert!(config("health,,closeout").is_err());
 }
 
 #[test]
@@ -188,23 +183,29 @@ fn traffic_defaults_to_observe_and_rejects_invalid_settings() {
 }
 
 #[test]
-fn retired_env_vars_are_ignored_for_rolling_upgrade() {
-    let cfg = HostConfig::from_lookup(|key| match key {
-        "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".to_owned()),
-        "PROOFMESH_CAPABILITIES" => Some("core-read,patrol,verifiers".to_owned()),
-        "PROOFMESH_RUST_PATROL_INTERVAL_SECS" => Some("60".to_owned()),
-        "PROOFMESH_IMPORT_SIGNATURE_INDEX" => Some("/nonexistent/signatures.json".to_owned()),
-        "PROOFMESH_TOOLKIT_CATALOG" => Some("/nonexistent/toolkit.json".to_owned()),
-        "PROOFMESH_VERIFIER_BASELINE_POLICY" => Some("/nonexistent/baseline.json".to_owned()),
-        "PROOFMESH_RUST_QUEUE_POLL_MS" => Some("1000".to_owned()),
-        "PROOFMESH_RUST_WORKER_STALE_SECS" => Some("90".to_owned()),
-        "PROOFMESH_RUST_JOB_LEASE_TTL_SECS" => Some("60".to_owned()),
-        "PROOFMESH_RUST_NATIVE_VERIFICATION" => Some("1".to_owned()),
-        _ => None,
+fn retired_env_vars_are_never_read() {
+    let retired = [
+        "PROOFMESH_RUST_PATROL_INTERVAL_SECS",
+        "PROOFMESH_IMPORT_SIGNATURE_INDEX",
+        "PROOFMESH_TOOLKIT_CATALOG",
+        "PROOFMESH_VERIFIER_BASELINE_POLICY",
+        "PROOFMESH_RUST_QUEUE_POLL_MS",
+        "PROOFMESH_RUST_WORKER_STALE_SECS",
+        "PROOFMESH_RUST_JOB_LEASE_TTL_SECS",
+        "PROOFMESH_RUST_NATIVE_VERIFICATION",
+        "PM_DRAFT_URL",
+        "PM_DRAFT_SUBMIT_TOKEN",
+        "PM_VERIFIER_POOL_URL",
+        "PM_VERIFIER_POOL_TOKEN",
+    ];
+    let cfg = HostConfig::from_lookup(|key| {
+        assert!(
+            !retired.contains(&key),
+            "retired env var {key} must not be read"
+        );
+        (key == "PROOFMESH_DATABASE_URL").then(|| "postgres://localhost/unused".into())
     })
-    .expect(
-        "retired patrol, catalog, and built-in verifier env vars must be ignored with a warning",
-    );
+    .expect("retired env vars are simply not read by Host configuration");
     assert_eq!(
         cfg.routes,
         RouteGroup::CORE_READ.into_iter().collect::<BTreeSet<_>>()
@@ -226,7 +227,7 @@ fn optional_origin_omits_blank_values_and_trims_nonblank_input() {
     let load = |val: &str| {
         HostConfig::from_lookup(|name| match name {
             "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
-            "PROOFMESH_RUST_ROUTES" => Some("health".into()),
+            "PROOFMESH_CAPABILITIES" => Some("health".into()),
             "PROOFMESH_ORIGIN" => Some(val.into()),
             _ => None,
         })
@@ -317,43 +318,69 @@ fn capabilities_bundles_and_opt_in_composition() {
 }
 
 #[test]
-fn capabilities_take_precedence_over_legacy_route_variables() {
-    // PROOFMESH_CAPABILITIES overrides both legacy variables.
-    let cfg = HostConfig::from_lookup(|key| match key {
-        "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
-        "PROOFMESH_CAPABILITIES" => Some("core-read,projects".into()),
-        "PROOFMESH_RUST_ROUTES" => Some("admin-control".into()),
-        "PROOFMESH_RUST_TAKEOVER" => Some("agents".into()),
-        _ => None,
-    })
-    .unwrap();
-    assert!(cfg.routes.contains(&RouteGroup::Projects));
-    assert!(!cfg.routes.contains(&RouteGroup::AdminControl));
-    assert!(!cfg.routes.contains(&RouteGroup::ProverAgents));
+fn legacy_route_keys_fail_closed_instead_of_fallback_or_precedence() {
+    for (legacy_key, legacy_value) in [
+        ("PROOFMESH_RUST_ROUTES", "health,runtime"),
+        ("PROOFMESH_RUST_ROUTES", ""),
+        ("PROOFMESH_RUST_TAKEOVER", "tiers"),
+        ("PROOFMESH_RUST_TAKEOVER", ""),
+    ] {
+        // Legacy-only configuration must fail with an upgrade error rather than
+        // silently degrading to `core-read` (including an empty TAKEOVER value).
+        for capabilities in [None, Some("core,projects"), Some("core-read")] {
+            let error = HostConfig::from_lookup(|key| match key {
+                "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+                "PROOFMESH_CAPABILITIES" => capabilities.map(str::to_string),
+                name if name == legacy_key => Some(legacy_value.into()),
+                _ => None,
+            })
+            .expect_err("legacy route key must be rejected");
+            assert!(error.contains(legacy_key), "{error}");
+            assert!(error.contains("PROOFMESH_CAPABILITIES"), "{error}");
+        }
+    }
 
-    // Legacy PROOFMESH_RUST_ROUTES still works and beats PROOFMESH_RUST_TAKEOVER.
-    let legacy_routes = HostConfig::from_lookup(|key| match key {
+    let both_legacy = HostConfig::from_lookup(|key| match key {
         "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
-        "PROOFMESH_RUST_ROUTES" => Some("health,runtime".into()),
+        "PROOFMESH_RUST_ROUTES" => Some("health".into()),
         "PROOFMESH_RUST_TAKEOVER" => Some("tiers".into()),
         _ => None,
-    })
-    .unwrap();
-    assert_eq!(
-        legacy_routes.routes,
-        [RouteGroup::Health, RouteGroup::Runtime]
-            .into_iter()
-            .collect()
-    );
+    });
+    assert!(both_legacy.is_err());
+}
 
-    // Legacy PROOFMESH_RUST_TAKEOVER alone still parses cleanly (empty allowed).
-    let legacy_takeover = HostConfig::from_lookup(|key| match key {
-        "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
-        "PROOFMESH_RUST_TAKEOVER" => Some("".into()),
-        _ => None,
-    })
-    .unwrap();
-    assert!(legacy_takeover.routes.is_empty());
+#[test]
+fn pg_schema_uses_current_key_and_rejects_legacy_db_schema() {
+    let load = |legacy: Option<&str>, current: Option<&str>| {
+        HostConfig::from_lookup(|key| match key {
+            "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+            "PROOFMESH_DB_SCHEMA" => legacy.map(str::to_string),
+            "PROOFMESH_RUST_PG_SCHEMA" => current.map(str::to_string),
+            _ => None,
+        })
+    };
+
+    assert_eq!(load(None, None).unwrap().pg_schema, None);
+    assert_eq!(
+        load(None, Some(" tenant_rust "))
+            .unwrap()
+            .pg_schema
+            .as_deref(),
+        Some("tenant_rust")
+    );
+    assert_eq!(load(None, Some("   ")).unwrap().pg_schema, None);
+
+    for (legacy, current) in [
+        (Some("tenant_legacy"), None),
+        (Some("tenant_legacy"), Some("tenant_rust")),
+        (Some("tenant_rust"), Some("tenant_rust")),
+        (Some(""), None),
+        (Some(""), Some("tenant_rust")),
+    ] {
+        let error = load(legacy, current).expect_err("PROOFMESH_DB_SCHEMA must be rejected");
+        assert!(error.contains("PROOFMESH_DB_SCHEMA"), "{error}");
+        assert!(error.contains("PROOFMESH_RUST_PG_SCHEMA"), "{error}");
+    }
 }
 
 #[test]

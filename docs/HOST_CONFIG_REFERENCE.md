@@ -34,21 +34,36 @@
 
 ---
 
-## 二、从历史路由灰度配置迁移与回滚
+## 二、路由能力配置与旧键升级迁移
 
-### 优先级规则
+### 单一配置键与默认值
 
-```text
-PROOFMESH_CAPABILITIES  >  PROOFMESH_RUST_ROUTES  >  PROOFMESH_RUST_TAKEOVER  >  默认 core-read
-```
+`pm-host` 只读取 `PROOFMESH_CAPABILITIES`，不再有旧键优先级：
 
+- **未设置时默认开放 6 组 `core-read` 只读核心路由**（最小权限默认值，不会因旧键存在而静默回退到它）。
 - **推荐写法**：
   - 最小只读验证：不设置 `PROOFMESH_CAPABILITIES`（仅 6 组只读）或显式设置 `PROOFMESH_CAPABILITIES=core-read`。
   - 标准生产控制面（对齐 `deploy/pm-host.env.example`）：`PROOFMESH_CAPABILITIES=core`。
   - 按需叠加可选能力：`PROOFMESH_CAPABILITIES=core,projects,admin-control,agents`。
-  - 禁用全部可选路由组：`PROOFMESH_CAPABILITIES=none`。
-- **兼容与告警**：仍设置 `PROOFMESH_RUST_ROUTES` 或 `PROOFMESH_RUST_TAKEOVER` 时，Host 会继续按旧语义解析并在启动日志输出 `WARN` 迁移提示；若同时设置了 `PROOFMESH_CAPABILITIES`，旧变量将被忽略并输出告警。已退役的 `research-closeout` / `closeout` / `verifiers` / `patrol` / `invites` / `github-device` / `auth-device` / `device` / `goldbach-ops` / `sync-health` / `goldbach-sync` / `reflux-congestion` / `goldbach-reflux` / `task-breaker` / `goldbach-breaker` 仍以告警方式忽略，不会放开其他默认路由。
-- **回滚方式**：如部署脚本暂未切换，可将 `PROOFMESH_CAPABILITIES` 删去并恢复原 `PROOFMESH_RUST_ROUTES=...` 重启 `pm-host`，行为与旧版完全等价。
+  - 禁用全部路由组（空路由集合）：`PROOFMESH_CAPABILITIES=none`。
+
+### 旧键退役与升级错误（#1194）
+
+过渡期的 `PROOFMESH_CAPABILITIES > PROOFMESH_RUST_ROUTES > PROOFMESH_RUST_TAKEOVER` 优先级与 `PROOFMESH_DB_SCHEMA` 兜底已删除：
+
+| 已退役旧键 | 唯一现行键 | 当前行为与迁移对照 |
+| --- | --- | --- |
+| `PROOFMESH_RUST_ROUTES` | `PROOFMESH_CAPABILITIES` | 只要环境变量存在（包括空串、或与 `PROOFMESH_CAPABILITIES` 同时设置）即拒绝配置并报迁移错误；把原路由列表写入 `PROOFMESH_CAPABILITIES` 并删除旧键 |
+| `PROOFMESH_RUST_TAKEOVER` | `PROOFMESH_CAPABILITIES` | 同上；旧空串表示空路由集合，须改写为 `PROOFMESH_CAPABILITIES=none`（`PROOFMESH_CAPABILITIES` 空串会报错，`none` 才表示空路由集合，二者均不会变成 `core-read`） |
+| `PROOFMESH_DB_SCHEMA` | `PROOFMESH_RUST_PG_SCHEMA` | 只要环境变量存在（包括空串、与新键同值或不同值）即拒绝配置并报迁移错误；仅保留 `PROOFMESH_RUST_PG_SCHEMA` |
+
+- 上述检查同时覆盖 `pm-host` 正常启动以及 `pm-host --migrate` / `pm-host --check-migrations`（其中 `PROOFMESH_DB_SCHEMA` 的拒绝也适用于 `--replay-events` 的池配置）。普通上传的 `--check-migrations` 是预发停服前预检；迁移窗口模式下 `--migrate` 内的配置拒绝发生在 `systemctl stop`、备份与 `.host-migration-pending` 生成之后、连接数据库与 DDL 之前，会保持停服并进入既有 pending 人工恢复流程（见[运维与部署手册](OPERATIONS_AND_DEPLOYMENT.md)与[回滚手册](host-rollback.md)）。触发拒绝时进程直接报错退出，不会带着旧键静默降级启动，也不会因 schema 回退连错数据库。
+- 部署前请先修改 `/etc/proofmesh/server.env`、`/etc/proofmesh/pm-host.env`、systemd drop-in 或启动脚本，删除旧键后再上线包含本变更的二进制。
+- **回滚方式**：禁止通过“删去 `PROOFMESH_CAPABILITIES`、恢复 `PROOFMESH_RUST_ROUTES`”回滚。回退到支持 `PROOFMESH_CAPABILITIES` 的 Host 版本时继续沿用 `PROOFMESH_CAPABILITIES` 与 `PROOFMESH_RUST_PG_SCHEMA`；更早不支持这些现行键的版本不能安全回退到本环境。
+
+### 已退役路由 token 的迁移提示
+
+`PROOFMESH_CAPABILITIES` 中若仍含已退役 token（`research-closeout` / `closeout` / `verifiers` / `patrol` / `invites` / `github-device` / `auth-device` / `device` / `goldbach-ops` / `sync-health` / `goldbach-sync` / `reflux-congestion` / `goldbach-reflux` / `task-breaker` / `goldbach-breaker`），Host 仍输出 `WARN` 迁移提示并仅忽略这些 token 本身：不会开启替代路由，也不会拉入 `core-read` 或 `core` 默认包。其他未识别的 token 仍会导致配置报错。运维应尽快把这些 token 从 `PROOFMESH_CAPABILITIES` 中清理。
 
 ---
 
@@ -59,7 +74,7 @@ PROOFMESH_CAPABILITIES  >  PROOFMESH_RUST_ROUTES  >  PROOFMESH_RUST_TAKEOVER  > 
 | 环境变量 | 默认值 | 敏感值 | 真实消费点 (`pm-host/src`) | 说明 |
 | --- | --- | --- | --- | --- |
 | `PROOFMESH_DATABASE_URL` | 无（必填，除非 `ALLOW_UNWIRED=1`） | 是（已脱敏） | `config.rs`, `migrate_cli.rs` | PostgreSQL 16 连接串 |
-| `PROOFMESH_RUST_PG_SCHEMA` | 无（使用库默认） | 否 | `config.rs`, `migrate_cli.rs` | 独立 PG schema 隔离 |
+| `PROOFMESH_RUST_PG_SCHEMA` | 无（使用库默认 search_path） | 否 | `config.rs`, `migrate_cli.rs` | 独立 PG schema 隔离（Host、`--migrate`、`--check-migrations` 共用；旧键 `PROOFMESH_DB_SCHEMA` 已退役，设置即报错） |
 | `PROOFMESH_RUST_BIND` | `127.0.0.1:8787`（模板 `8788`） | 否 | `config.rs` | Host 监听地址 |
 | `PROOFMESH_RUST_ALLOW_PUBLIC_BIND` | `false` | 否 | `config.rs` | 允许监听非回环网卡的安全确认开关 |
 | `PROOFMESH_CAPABILITIES` | 未设=`core-read`（模板=`core`） | 否 | `config/parsing.rs` | 统一路由能力配置（支持 `core`/`core-read`/`none` 及单项；已退役的 `goldbach-ops` 等令牌告警忽略） |
@@ -172,33 +187,29 @@ PROOFMESH_CAPABILITIES  >  PROOFMESH_RUST_ROUTES  >  PROOFMESH_RUST_TAKEOVER  > 
 
 ### 3.4 历史兼容与迁移过渡项
 
-以下旧键在未配置对应新键时仍可作为兜底读取（通常伴随 `WARN` 提示），待线上环境清理完成后移除：
+以下 3 个配置别名已退役，**不再兜底或告警忽略**，只要存在于环境中即返回升级错误（详见第二节）：
 
-| 环境变量 | 替代配置 | 兼容行为与告警 |
+| 已退役环境变量 | 现行替代配置 | 拒绝与迁移行为 |
 | --- | --- | --- |
-| `PROOFMESH_RUST_ROUTES` | `PROOFMESH_CAPABILITIES` | 继续支持，启动输出 `WARN` 提示迁移；同时设置 `PROOFMESH_CAPABILITIES` 时被忽略 |
-| `PROOFMESH_RUST_TAKEOVER` | `PROOFMESH_CAPABILITIES` | 继续支持（允许空串），启动输出 `WARN` 提示迁移 |
-| `PROOFMESH_DB_SCHEMA` | `PROOFMESH_RUST_PG_SCHEMA` | 未设新键时兜底并输出 `WARN`；两键冲突直接拒绝启动 |
-| `PROOFMESH_TOKEN` | `PROOFMESH_RUST_HOST_TOKEN` | 未设新键时作为 Host 令牌兜底 |
-| `PROOFMESH_TOKENS` | `PROOFMESH_RUST_MEMBER_TOKENS` | JSON 名册兜底（当 `PROOFMESH_RUST_MEMBER_TOKENS` 未设） |
-| `PROOFMESH_TOKENS_FILE` | `PROOFMESH_RUST_MEMBER_TOKENS` 或数据库成员表 | 0600 JSON 名册文件兜底 |
-| `DATABASE_URL` | `PROOFMESH_DATABASE_URL` | 仅 `pm-host --migrate` / `--check-migrations` / `--replay-events` 兜底 |
+| `PROOFMESH_RUST_ROUTES` | `PROOFMESH_CAPABILITIES` | 单独设置、为空或与新键同设均拒绝启动，并拒绝 `--migrate` / `--check-migrations` |
+| `PROOFMESH_RUST_TAKEOVER` | `PROOFMESH_CAPABILITIES` | 同上；旧空串（空路由集合）须迁移为 `PROOFMESH_CAPABILITIES=none` |
+| `PROOFMESH_DB_SCHEMA` | `PROOFMESH_RUST_PG_SCHEMA` | 同上；Host 与迁移/预检查工具都只读取 `PROOFMESH_RUST_PG_SCHEMA` |
 
-### 3.5 已退役 / 启动告警忽略变量
+以下凭证与 DSN 输入仍保留兼容回退：
 
-以下变量已随内置验证队列、巡检、签名索引、独立草稿/池服务退役（见 `pm-host/src/config.rs:401-414`）。若非空存在于环境中，Host 会在启动日志输出 `WARN` 并直接忽略，以保证滚动升级兼容；运维应在确认新配置生效后从 `/etc/proofmesh/pm-host.env` 清理：
+| 环境变量 | 首选配置 | 回退行为 |
+| --- | --- | --- |
+| `PROOFMESH_TOKEN` | `PROOFMESH_RUST_HOST_TOKEN` | `PROOFMESH_RUST_HOST_TOKEN` 未设置或去除空白后为空时，作为 Host 令牌兜底 |
+| `PROOFMESH_TOKENS` | `PROOFMESH_RUST_MEMBER_TOKENS` | 仅当 `PROOFMESH_RUST_MEMBER_TOKENS` 未设置时读取 JSON 名册 |
+| `PROOFMESH_TOKENS_FILE` | `PROOFMESH_RUST_MEMBER_TOKENS` 或数据库成员表 | 仅当 `PROOFMESH_RUST_MEMBER_TOKENS` 与 `PROOFMESH_TOKENS` 均未设置时读取 0600 JSON 名册文件 |
+| `DATABASE_URL` | `PROOFMESH_DATABASE_URL` | 仅当 `PROOFMESH_DATABASE_URL` 未设置时由 `pm-host --migrate` / `--check-migrations` / `--replay-events` 兜底 |
 
-| 已退役环境变量 | 退役说明与替代方式 |
-| --- | --- |
-| `PROOFMESH_RUST_PATROL_INTERVAL_SECS` | 巡检已退役（`#1019`，迁移 `0027` 删除巡检表） |
-| `PROOFMESH_IMPORT_SIGNATURE_INDEX` | 已退役（`#1019`），改用 `/api/v4/projects/{project}/knowledge` |
-| `PROOFMESH_TOOLKIT_CATALOG` | 已退役（`#1019`），改用 `/api/v4/projects/{project}/knowledge` |
-| `PROOFMESH_VERIFIER_BASELINE_POLICY` | 已退役（`#1018` / `#1051`，内置 Verifier 迁出） |
-| `PROOFMESH_RUST_QUEUE_POLL_MS` | 已退役（`#1018` / `#1051`，内置队列 LISTEN 摘除） |
-| `PROOFMESH_RUST_WORKER_STALE_SECS` | 已退役（`#1018` / `#1051`，内置 Worker 池摘除） |
-| `PROOFMESH_RUST_JOB_LEASE_TTL_SECS` | 已退役（`#1018` / `#1051`，内置验证作业队列摘除） |
-| `PROOFMESH_RUST_NATIVE_VERIFICATION` | 已退役（`#1018` / `#1051`，避免与已退役 `verifiers` 路由冲突） |
-| `PM_DRAFT_URL` | 已退役；草稿与正式 L1 统一经 `PM_VERIFY_URL` 对接 `pm-verifier-server` |
-| `PM_DRAFT_SUBMIT_TOKEN` | 已退役；统一使用 `PM_VERIFY_SUBMIT_TOKEN` |
-| `PM_VERIFIER_POOL_URL` | 已退役；统一从 `PM_VERIFY_URL/v1/stats` 获取池遥测 |
-| `PM_VERIFIER_POOL_TOKEN` | 已退役；不再单独配置池查询令牌 |
+### 3.5 其他已退役环境变量（不再读取）
+
+以下变量已随内置验证队列、巡检、签名索引、独立草稿/池服务退役。`pm-host` 现在**完全不读取也不解析这些变量**（不再输出 `WARN`，也不存在对应配置逻辑），请从 `/etc/proofmesh/pm-host.env` 与部署环境中直接删除：
+
+- `PROOFMESH_RUST_PATROL_INTERVAL_SECS`（巡检退役，`#1019`）
+- `PROOFMESH_IMPORT_SIGNATURE_INDEX`、`PROOFMESH_TOOLKIT_CATALOG`（改用 `/api/v4/projects/{project}/knowledge`，`#1019`）
+- `PROOFMESH_VERIFIER_BASELINE_POLICY`、`PROOFMESH_RUST_QUEUE_POLL_MS`、`PROOFMESH_RUST_WORKER_STALE_SECS`、`PROOFMESH_RUST_JOB_LEASE_TTL_SECS`、`PROOFMESH_RUST_NATIVE_VERIFICATION`（内置验证队列与 Worker 池迁出，`#1018` / `#1051`）
+- `PM_DRAFT_URL`、`PM_DRAFT_SUBMIT_TOKEN`（草稿与正式 L1 统一经 `PM_VERIFY_URL` 对接 `pm-verifier-server`）
+- `PM_VERIFIER_POOL_URL`、`PM_VERIFIER_POOL_TOKEN`（池遥测统一从 `PM_VERIFY_URL/v1/stats` 读取）

@@ -18,11 +18,11 @@ mod release;
 mod tests;
 mod verifier;
 
+use parsing::traffic_config;
 pub(crate) use parsing::{
-    flag, load_python_member_tokens, parse_member_tier_rules, parse_member_tokens,
-    parse_tier_rules, runtime_info, token_config,
+    env_value, flag, load_python_member_tokens, parse_member_tier_rules, parse_member_tokens,
+    parse_tier_rules, resolve_capabilities, resolve_pg_schema, runtime_info, token_config,
 };
-use parsing::{resolve_capabilities, traffic_config};
 
 pub(crate) const DEFAULT_BIND_ADDR: &str = "127.0.0.1:8787";
 pub(crate) const DEFAULT_TIMEOUT_SECS: u64 = 30;
@@ -115,7 +115,7 @@ impl HostConfig {
     /// `build_commit` / `deployed_at` from compile-time and adjacent release
     /// metadata next to the running binary.
     pub fn from_env() -> Result<Self, String> {
-        let mut config = Self::from_lookup(|key| std::env::var(key).ok())?;
+        let mut config = Self::from_lookup(env_value)?;
         let compiled = release::compiled_commit();
         let exe_path = std::env::current_exe().ok();
         let (commit, deployed_at) = release::resolve_process_release_metadata(
@@ -343,26 +343,7 @@ impl HostConfig {
                 );
             }
         }
-        let rust_pg_schema = lookup("PROOFMESH_RUST_PG_SCHEMA")
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty());
-        let legacy_pg_schema = lookup("PROOFMESH_DB_SCHEMA")
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty());
-        if let (Some(rust), Some(legacy)) = (&rust_pg_schema, &legacy_pg_schema) {
-            if rust != legacy {
-                return Err(format!(
-                    "conflicting PostgreSQL schemas: PROOFMESH_RUST_PG_SCHEMA={rust:?} and PROOFMESH_DB_SCHEMA={legacy:?}"
-                ));
-            }
-        }
-        if rust_pg_schema.is_none() && legacy_pg_schema.is_some() {
-            tracing::warn!(
-                "PROOFMESH_DB_SCHEMA is deprecated; migrate to PROOFMESH_RUST_PG_SCHEMA \
-                 (see docs/HOST_CONFIG_REFERENCE.md)"
-            );
-        }
-        let pg_schema = rust_pg_schema.or(legacy_pg_schema);
+        let pg_schema = resolve_pg_schema(&lookup)?;
         let pg_max_connections = match lookup("PROOFMESH_RUST_PG_MAX_CONNECTIONS") {
             Some(raw) => raw.trim().parse::<u32>().map_err(|error| {
                 format!("invalid PROOFMESH_RUST_PG_MAX_CONNECTIONS {raw:?}: {error}")
@@ -409,27 +390,6 @@ impl HostConfig {
             }
             None => DEFAULT_RECLAIM_INTERVAL_SECS,
         };
-        for retired_var in [
-            "PROOFMESH_RUST_PATROL_INTERVAL_SECS",
-            "PROOFMESH_IMPORT_SIGNATURE_INDEX",
-            "PROOFMESH_TOOLKIT_CATALOG",
-            "PROOFMESH_VERIFIER_BASELINE_POLICY",
-            "PROOFMESH_RUST_QUEUE_POLL_MS",
-            "PROOFMESH_RUST_WORKER_STALE_SECS",
-            "PROOFMESH_RUST_JOB_LEASE_TTL_SECS",
-            "PROOFMESH_RUST_NATIVE_VERIFICATION",
-            "PM_DRAFT_URL",
-            "PM_DRAFT_SUBMIT_TOKEN",
-            "PM_VERIFIER_POOL_URL",
-            "PM_VERIFIER_POOL_TOKEN",
-        ] {
-            if lookup(retired_var).is_some_and(|raw| !raw.trim().is_empty()) {
-                tracing::warn!(
-                    env_var = retired_var,
-                    "ignoring retired Host environment variable; remove it from the Host environment"
-                );
-            }
-        }
         let mcp_lease_ttl_secs = match lookup("PROOFMESH_RUST_MCP_LEASE_TTL_SECS") {
             Some(raw) => {
                 let value = raw.trim().parse::<u64>().map_err(|error| {

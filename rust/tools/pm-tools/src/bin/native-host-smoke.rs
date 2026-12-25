@@ -27,7 +27,7 @@ async fn smoke(binary: &Path, dsn: &str, schema: &str) -> Result<()> {
     let base = format!("http://{addr}");
     let mut host = command()
         .env("PROOFMESH_RUST_BIND", addr.to_string())
-        .env("PROOFMESH_RUST_ROUTES", "runtime,health,mcp")
+        .env("PROOFMESH_CAPABILITIES", "runtime,health,mcp")
         .env("PROOFMESH_RUST_PUBLIC_DASHBOARD", "1")
         .env("PROOFMESH_RUST_BACKGROUND_TASKS", "0")
         .env("PROOFMESH_RUST_BACKEND", "mock")

@@ -52,7 +52,7 @@ impl Host {
         let secret = generate_entity_id("drill").unwrap();
         let child = command(dsn, schema)
             .env("PROOFMESH_RUST_BIND", addr.to_string())
-            .env("PROOFMESH_RUST_ROUTES", "health,projects")
+            .env("PROOFMESH_CAPABILITIES", "health,projects")
             .env("PROOFMESH_RUST_PLANNER_CAN_CREATE_TASKS", "true")
             .env("PROOFMESH_RUST_BACKGROUND_TASKS", "0")
             .env("PROOFMESH_RUST_BACKEND", "mock")
