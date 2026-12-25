@@ -71,6 +71,7 @@ async fn fixture() -> Option<(PgPoolHandle, Cleanup)> {
 struct MockTrustedApi {
     status: Mutex<TrustedJobStatus>,
     captured_sources: Mutex<Vec<String>>,
+    requests: Mutex<Vec<VerifierRequestEnvelope>>,
 }
 
 impl MockTrustedApi {
@@ -84,6 +85,7 @@ impl MockTrustedApi {
                 receipt_json: json!({"verified": true}),
             }),
             captured_sources: Mutex::new(Vec::new()),
+            requests: Mutex::new(Vec::new()),
         }
     }
 
@@ -115,6 +117,7 @@ impl ExternalVerifierApi for MockTrustedApi {
         &self,
         payload: &VerifierLeanPayload,
     ) -> Result<String, DomainError> {
+        self.requests.lock().unwrap().push(payload.request.clone());
         self.captured_sources
             .lock()
             .unwrap()
@@ -131,8 +134,11 @@ impl ExternalVerifierApi for MockTrustedApi {
 
     async fn poll_trusted_status(
         &self,
-        _request: &VerifierRequestEnvelope,
+        request: &VerifierRequestEnvelope,
     ) -> Result<TrustedJobStatus, DomainError> {
+        if !self.requests.lock().unwrap().contains(request) {
+            return Err(DomainError::NotFound(request.request_id.clone()));
+        }
         Ok(self.status.lock().unwrap().clone())
     }
 }
@@ -332,7 +338,7 @@ async fn full_native_replan_proposal_and_child_preserving_execution_lifecycle() 
             "node_id": "n_root",
             "keep_children": ["n_keep"],
             "child_specs": [{"node_id": "n_new_1", "statement": "True", "difficulty": "hard"}],
-            "glue_proof": "exact n_keep",
+            "glue_proof": "by exact n_keep",
             "glue_helpers": "lemma aux_glue : True := trivial",
             "rationale": "preserve verified n_keep and replace n_drop",
             "model_id": "gemini-4-neon",
@@ -363,7 +369,7 @@ async fn full_native_replan_proposal_and_child_preserving_execution_lifecycle() 
             "target_node_id": "n_root",
             "keep_children": ["n_keep"],
             "child_specs": [{"node_id": "n_alt_1", "statement": "True"}],
-            "glue_proof": "exact n_keep",
+            "glue_proof": "by exact n_keep",
             "rationale": "competing proposal"
         }),
         106.0,
@@ -394,7 +400,7 @@ async fn full_native_replan_proposal_and_child_preserving_execution_lifecycle() 
         .expect("p1 listed");
     assert_eq!(p1_row["keep_children"], json!(["n_keep"]));
     assert_eq!(p1_row["child_specs"][0]["node_id"], "n_new_1");
-    assert_eq!(p1_row["glue_proof"], "exact n_keep");
+    assert_eq!(p1_row["glue_proof"], "by exact n_keep");
     assert_eq!(p1_row["glue_helpers"], "lemma aux_glue : True := trivial");
     assert_eq!(p1_row["proposer_model_id"], "gemini-4-neon");
     assert_eq!(p1_row["proposer_tier"], "S");
@@ -428,6 +434,66 @@ async fn full_native_replan_proposal_and_child_preserving_execution_lifecycle() 
 
     let mut approve_planner_session = planner_session.clone();
     approve_planner_session.allow_agent_approve_replan = true;
+    // Simulate a slow worker and a retry from an independent Host. Keep the
+    // original proposal, lease, verified sibling and version until a signed pass.
+    let before = api.enqueue_count();
+    api.set_status(TrustedJobStatus::Pending {
+        state: "queued".into(),
+    });
+    let queued = call_tool(
+        &service,
+        &approve_planner_session,
+        "review_replan_proposal",
+        json!({"proposal_id": p1_id, "decision": "approve"}),
+        109.1,
+    )
+    .await;
+    assert_eq!(queued["result"]["isError"], true, "{queued}");
+    let pending = decode_tool_json(&queued);
+    assert_eq!(pending["error_code"], "REPLAN_VERIFICATION_PENDING");
+    assert_eq!(pending["proposal_id"], p1_id);
+    assert_eq!(pending["proposal_status"], "PENDING");
+    assert_eq!(pending["retryable"], true);
+    assert_eq!(api.enqueue_count(), before + 1);
+    let req = api.requests.lock().unwrap().last().unwrap().clone();
+    assert_eq!(pending["request_id"], req.request_id);
+    assert_eq!(req.delivery_id, req.request_id);
+
+    api.set_status(TrustedJobStatus::Pending {
+        state: "leased".into(),
+    });
+    let restarted = PlannerWriteService::new(repo.clone()).with_external_verifier(Arc::new(
+        ExternalVerifierBridge::new(repo.clone(), api.clone()),
+    ));
+    let second = restarted
+        .approve_replan_proposal(&planner_actor, Some("t-replan"), &p1_id, "new note", 109.2)
+        .await
+        .unwrap();
+    assert_eq!(pending, second);
+    assert_eq!(api.enqueue_count(), before + 1);
+    let state: (String, i32, String, String) = sqlx::query_as(
+        "SELECT p.status, n.version, k.status, d.status FROM replan_proposals p
+         JOIN nodes n ON n.node_id = p.target_node_id
+         JOIN nodes k ON k.node_id = 'n_keep'
+         JOIN nodes d ON d.node_id = 'n_drop'
+         WHERE p.proposal_id = $1",
+    )
+    .bind(&p1_id)
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        state,
+        ("PENDING".into(), 1, "VERIFIED".into(), "LEASED".into())
+    );
+
+    api.set_status(TrustedJobStatus::Completed {
+        outcome: "passed".into(),
+        trusted: true,
+        failure_class: None,
+        verified: true,
+        receipt_json: json!({"verified": true}),
+    });
     let approve_resp = call_tool(
         &service,
         &approve_planner_session,
@@ -441,6 +507,7 @@ async fn full_native_replan_proposal_and_child_preserving_execution_lifecycle() 
     )
     .await;
     assert_eq!(approve_resp["result"]["isError"], false, "{approve_resp}");
+    assert_eq!(api.enqueue_count(), before + 1);
     let approved = decode_tool_json(&approve_resp);
     assert_eq!(approved["status"], "DECOMPOSED");
     assert_eq!(approved["version"], 2);

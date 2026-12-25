@@ -56,6 +56,14 @@ curl "$BASE/api/models/tiers?model_id=gpt-6.2-sol"           # 查询单个模�
 
 Prover 可通过 `replan_node(action="propose")`（兼容别名 `propose_replan`）提交经外部验证器核验的替换胶水、保留的直属子节点（`keep_children`）以及新增子命题。默认由人类 Admin 或任务 Planner 在工作台、HTTP（`POST /api/tasks/{task_id}/proposals/{proposal_id}/review`）或 CLI 审批（`review_replan_proposal` 为仅在配置开启时可用的兼容别名）。已保留子树的证明与署名继续计入贡献榜；单节点最多重拆 5 次。
 
+审批已有提案时，Host 会先检查权限、目标版本和依赖图，再按提案、目标版本、组装后的 Lean 内容及验证环境查询可信队列。只有查无记录时才入队。每次审批只查询当前进度，不在 HTTP 或 MCP 请求内等待 Worker 编译完成。单次审批访问验证器共用 5 秒通信预算。
+
+- 排队或编译中时，HTTP 返回 `503` 和 `Retry-After: 3`。MCP 返回 `isError: true`。两者的业务结果都有 `ok: false`、`error_code: "REPLAN_VERIFICATION_PENDING"`、`proposal_status: "PENDING"`、`request_id`、`retryable: true` 及 `retry_after_seconds`。保留原树和租约，稍后对**原提案**重试同一审批。这个 ID 属于验证器，不能用作 Host 的 `get_verification_job` 编号。
+- 验证器完成编译后仍需重试审批才能提交。每次重试都重新鉴权、预检并检查绑定本次输入的签名结果。HTTP `200` 且 `proposal_status: "APPROVED"` 表示已提交。若提交响应丢失或遇到 `409`，用 `GET /api/tasks/{task_id}/proposals` 查回该提案状态。目标过期、已驳回或已替代时停止重试。
+- Lean 拒绝返回 `422` 和编译诊断。相同输入复用拒绝结果。仅当上一次验证已因基础设施故障终止或耗尽重试时，下一次审批才会用新编号重新派发。最多依次检查 8 个尝试编号，每次审批最多新建 1 个验证任务。网络超时或丢失响应时，继续使用原编号查询。
+
+以上行为只适用于已有提案的批准。新建提案、直接重拆和驳回流程保持原有语义。
+
 ```sh
 proofmesh-client planner-watch --url "$BASE" --once --json
 proofmesh-client proposals list --url "$BASE" --task-id "$TASK_ID" --status PENDING --json

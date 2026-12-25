@@ -478,6 +478,7 @@ async fn http_client_same_host_plan_mode_writes_atomic_plan_and_calls_v1_enqueue
             json!({"status": "enqueued", "request_id": req.request_id}).to_string(),
         ),
         (404, json!({"error": "unknown_request"}).to_string()),
+        (404, json!({"error": "unknown_request"}).to_string()),
     ]);
 
     let lean_bin = dir.join("lean");
@@ -535,6 +536,12 @@ async fn http_client_same_host_plan_mode_writes_atomic_plan_and_calls_v1_enqueue
             0o640
         );
     }
+    // A pre-dispatch probe can race another caller staging the same plan.
+    assert!(matches!(
+        client.probe_trusted_status(&req).await,
+        Err(DomainError::NotFound(_))
+    ));
+    assert!(plan_file.is_file());
     let plan: Value = serde_json::from_str(&fs::read_to_string(&plan_file).unwrap()).unwrap();
     assert_eq!(plan["request"], serde_json::to_value(&req).unwrap());
     assert_eq!(plan["source"], payload.source);
@@ -601,7 +608,7 @@ async fn http_client_same_host_plan_mode_writes_atomic_plan_and_calls_v1_enqueue
 
     // Must hit `/v1/enqueue` (NOT `/v1/enqueue-lean`) with the 11-field request.
     let t_reqs = trusted_reqs.lock().unwrap();
-    assert_eq!(t_reqs.len(), 2);
+    assert_eq!(t_reqs.len(), 3);
     assert_eq!(t_reqs[0].path, "/v1/enqueue");
     let sent_req: VerifierRequestEnvelope = serde_json::from_str(&t_reqs[0].body).unwrap();
     assert_eq!(sent_req, req);

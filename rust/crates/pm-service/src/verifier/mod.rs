@@ -86,6 +86,8 @@ pub enum McpDecompositionOutcome {
 #[derive(Debug, Clone)]
 pub struct ReplanGlueVerifyInput {
     pub operation: String,
+    /// Only approvals have a persisted proposal to retry across requests.
+    pub proposal_id: Option<String>,
     pub target_node_id: String,
     pub expected_version: Option<i32>,
     pub keep_children: Vec<String>,
@@ -103,6 +105,8 @@ pub enum ReplanGlueVerifyOutcome {
         task_id: String,
         target_version: i32,
     },
+    /// Verification is still running. No approval or graph mutation has committed.
+    Pending(Value),
     /// Target node moved past `expected_version` or was pruned before Lean check.
     Stale {
         target_status: String,
