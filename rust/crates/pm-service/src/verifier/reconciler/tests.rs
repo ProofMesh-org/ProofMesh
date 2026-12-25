@@ -250,6 +250,7 @@ impl ExternalVerifierRepository for MemRepo {
         job_id: &str,
         expected_request_json: &str,
         result_json: &str,
+        refund_verify_attempt: bool,
         now: f64,
     ) -> Result<Option<ExternalVerificationJobRecord>, DataError> {
         let mut state = self.0.lock().unwrap();
@@ -263,7 +264,17 @@ impl ExternalVerifierRepository for MemRepo {
         job.pending = false;
         job.result_json = Some(result_json.to_owned());
         job.updated_at = now;
-        Ok(Some(job.clone()))
+        let settled = job.clone();
+        if refund_verify_attempt && settled.operation == "verify_draft" {
+            if let Some(leaf) = state
+                .leaf
+                .as_mut()
+                .filter(|l| l.node_id == settled.node_id && l.lease_epoch == settled.lease_epoch)
+            {
+                leaf.verify_attempts_used = (leaf.verify_attempts_used - 1).max(0);
+            }
+        }
+        Ok(Some(settled))
     }
 
     async fn commit_verified_proof_and_complete_job(
@@ -1930,4 +1941,209 @@ fn commit_decomposition_request_deserializes_with_defaulted_optional_fields() {
     // Truly corrupt / missing required identity fields still fail deserialization.
     assert!(serde_json::from_str::<CommitDecompositionRequest>("{}").is_err());
     assert!(serde_json::from_str::<CommitDecompositionRequest>("{broken").is_err());
+}
+
+#[tokio::test]
+async fn verify_draft_infra_fault_and_permanent_fault_refund_attempts_while_compiler_checked_and_submit_proof_do_not(
+) {
+    let cases: [(&str, Result<TrustedJobStatus, DomainError>, i32); 9] = [
+        (
+            "draft_env_fault",
+            Ok(TrustedJobStatus::DraftCompleted {
+                outcome: "infra_fault".into(),
+                failure_class: Some("environment".into()),
+                detail: Some("failed to create thread".into()),
+                worker_id: Some("w-1".into()),
+            }),
+            0,
+        ),
+        (
+            "draft_resource_limit",
+            Ok(TrustedJobStatus::DraftCompleted {
+                outcome: "infra_fault".into(),
+                failure_class: Some("resource_limit".into()),
+                detail: Some("oom".into()),
+                worker_id: Some("w-1".into()),
+            }),
+            0,
+        ),
+        (
+            "draft_timeout",
+            Ok(TrustedJobStatus::DraftCompleted {
+                outcome: "infra_fault".into(),
+                failure_class: Some("timeout".into()),
+                detail: Some("timed out".into()),
+                worker_id: Some("w-1".into()),
+            }),
+            0,
+        ),
+        (
+            "completed_infra_fault",
+            Ok(TrustedJobStatus::Completed {
+                outcome: "infra_fault".into(),
+                trusted: false,
+                failure_class: Some("environment".into()),
+                verified: false,
+                receipt_json: json!({"detail": "worker env fault"}),
+            }),
+            0,
+        ),
+        ("exhausted", Ok(TrustedJobStatus::Exhausted), 0),
+        (
+            "not_found_404",
+            Err(DomainError::NotFound("expired".into())),
+            0,
+        ),
+        (
+            "receipt_invalid",
+            Err(DomainError::Internal("bad signature".into())),
+            0,
+        ),
+        (
+            "draft_failed_compiler_checked",
+            Ok(TrustedJobStatus::DraftCompleted {
+                outcome: "failed".into(),
+                failure_class: None,
+                detail: Some("type mismatch".into()),
+                worker_id: Some("w-1".into()),
+            }),
+            1,
+        ),
+        (
+            "draft_passed_compiler_checked",
+            Ok(TrustedJobStatus::DraftCompleted {
+                outcome: "passed".into(),
+                failure_class: None,
+                detail: None,
+                worker_id: Some("w-1".into()),
+            }),
+            1,
+        ),
+    ];
+
+    for (label, status, expected_used) in cases {
+        let repo = MemRepo::default();
+        let mut leaf = sample_leaf();
+        leaf.max_verify_attempts = Some(1);
+        leaf.verify_attempts_used = 1;
+        repo.0.lock().unwrap().leaf = Some(leaf);
+        let job_id = format!("vj_{:032x}", 0x7630);
+        repo.0.lock().unwrap().jobs.insert(
+            job_id.clone(),
+            sample_pending_job(&job_id, "verify_draft", "pmjob-763", "{}", 100.0),
+        );
+        let api = FakeApi::new(true, status);
+        let bridge = ExternalVerifierBridge::new(repo.clone(), api);
+        let settled = bridge.poll_mcp_job(&job_id, 110.0).await.unwrap().unwrap();
+        assert!(!settled.pending, "{label}");
+        let used = repo
+            .0
+            .lock()
+            .unwrap()
+            .leaf
+            .as_ref()
+            .unwrap()
+            .verify_attempts_used;
+        assert_eq!(used, expected_used, "{label}");
+
+        // Replay must never double-refund even if a subsequent draft consumed an attempt.
+        repo.0
+            .lock()
+            .unwrap()
+            .leaf
+            .as_mut()
+            .unwrap()
+            .verify_attempts_used = 1;
+        let replayed = bridge.poll_mcp_job(&job_id, 111.0).await.unwrap().unwrap();
+        assert!(!replayed.pending, "{label} replay");
+        assert_eq!(
+            repo.0
+                .lock()
+                .unwrap()
+                .leaf
+                .as_ref()
+                .unwrap()
+                .verify_attempts_used,
+            1,
+            "{label} replay must not decrement"
+        );
+    }
+
+    // `submit_proof` infra fault must never decrement `verify_attempts_used` spent on prior drafts.
+    let repo = MemRepo::default();
+    let mut leaf = sample_leaf();
+    leaf.verify_attempts_used = 1;
+    repo.0.lock().unwrap().leaf = Some(leaf);
+    let job_id = format!("vj_{:032x}", 0x7631);
+    repo.0.lock().unwrap().jobs.insert(
+        job_id.clone(),
+        sample_pending_job(&job_id, "submit_proof", "pmjob-763-submit", "{}", 100.0),
+    );
+    let api = FakeApi::new(
+        true,
+        Ok(TrustedJobStatus::Completed {
+            outcome: "infra_fault".into(),
+            trusted: false,
+            failure_class: Some("environment".into()),
+            verified: false,
+            receipt_json: json!({"detail": "worker env fault"}),
+        }),
+    );
+    let bridge = ExternalVerifierBridge::new(repo.clone(), api);
+    let settled = bridge.poll_mcp_job(&job_id, 110.0).await.unwrap().unwrap();
+    assert!(!settled.pending);
+    assert_eq!(
+        repo.0
+            .lock()
+            .unwrap()
+            .leaf
+            .as_ref()
+            .unwrap()
+            .verify_attempts_used,
+        1
+    );
+
+    // Stale `verify_draft` infra fault from an older lease_epoch must not decrement the new lease.
+    let stale_repo = MemRepo::default();
+    let mut new_leaf = sample_leaf();
+    new_leaf.lease_epoch = 3;
+    new_leaf.verify_attempts_used = 1;
+    stale_repo.0.lock().unwrap().leaf = Some(new_leaf);
+    let stale_job_id = format!("vj_{:032x}", 0x7632);
+    let mut stale_job =
+        sample_pending_job(&stale_job_id, "verify_draft", "pmjob-stale", "{}", 100.0);
+    stale_job.lease_epoch = 2;
+    stale_repo
+        .0
+        .lock()
+        .unwrap()
+        .jobs
+        .insert(stale_job_id.clone(), stale_job);
+    let stale_api = FakeApi::new(
+        true,
+        Ok(TrustedJobStatus::DraftCompleted {
+            outcome: "infra_fault".into(),
+            failure_class: Some("environment".into()),
+            detail: Some("old epoch env fault".into()),
+            worker_id: None,
+        }),
+    );
+    let stale_bridge = ExternalVerifierBridge::new(stale_repo.clone(), stale_api);
+    let settled_stale = stale_bridge
+        .poll_mcp_job(&stale_job_id, 110.0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!settled_stale.pending);
+    assert_eq!(
+        stale_repo
+            .0
+            .lock()
+            .unwrap()
+            .leaf
+            .as_ref()
+            .unwrap()
+            .verify_attempts_used,
+        1
+    );
 }

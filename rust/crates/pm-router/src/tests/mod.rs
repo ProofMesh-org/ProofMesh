@@ -919,3 +919,16 @@ async fn dispatch_queue_collects_only_repeated_tag_keys() {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{query}");
     }
 }
+
+#[tokio::test]
+async fn verifier_only_token_is_forbidden_on_agent_notices_but_allowed_on_site_notices() {
+    let app = build_router(state_with(&[RouteGroup::SiteNotices]));
+    let (status, _, _) = call(app.clone(), request_with_token("/api/notices", "verifier")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, _, _) = call(app.clone(), request_with_token("/api/notices", "member")).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _, _) = call(app, request_with_token("/api/site-notices", "verifier")).await;
+    assert_eq!(status, StatusCode::OK);
+}
