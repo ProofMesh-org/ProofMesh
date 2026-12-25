@@ -1,6 +1,6 @@
 //! Task catalogue response semantics through the PostgreSQL repository.
 use pm_data::{PgPoolConfig, PgPoolHandle, PgRepositories, TaskRepository};
-use pm_domain::TaskQuery;
+use pm_domain::{DomainError, TaskQuery};
 use pm_service::auth::AuthContext;
 use pm_service::live::tiers::TierConfig;
 use pm_service::workbench::WorkbenchService;
@@ -145,5 +145,86 @@ async fn list_tasks_keeps_catalogue_order_and_ready_filter_after_bulk_details() 
         .await
         .unwrap();
     assert_eq!(managed, all[..1]);
+    cleanup.finish().await;
+}
+
+#[tokio::test]
+async fn workbench_reports_only_current_node_failure_flags_for_participants() {
+    let Some((pool, cleanup)) = fixture().await else {
+        return;
+    };
+    sqlx::raw_sql(
+        r#"INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend)
+           VALUES ('sample','Demo','True','[]','lean'), ('other','Other','True','[]','lean');
+           INSERT INTO nodes(task_id,node_id,status,statement,imports,version)
+           VALUES ('sample','current','OPEN','True','[]',2),
+                  ('sample','stale','OPEN','True','[]',2),
+                  ('sample','clean','OPEN','True','[]',1),
+                  ('sample','review','NEEDS_REPLAN','True','[]',1),
+                  ('other','elsewhere','OPEN','True','[]',1);
+           INSERT INTO negative_cache(node_id,version,failure_class,strategy_fingerprint,
+               tried_approach,lean_error_digest,verifiable_fact,recommended_action,
+               model_family,compiler_fact,compiler_digest)
+           SELECT node_id, version, 'syntax', 'private-fp', 'private-attempt', '', '', '', '', '', ''
+           FROM (VALUES ('current',2), ('stale',1), ('review',1), ('review',1), ('elsewhere',1))
+               AS failures(node_id,version);"#,
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    let repo = PgRepositories::new(pool);
+    let now = 1_700_000_001.;
+    let withheld = repo
+        .list_workbench_nodes("sample", now, false)
+        .await
+        .unwrap();
+    assert_eq!(withheld.len(), 4);
+    assert!(withheld.iter().all(|(_, flag)| flag.is_none()));
+
+    let service = WorkbenchService::new(repo, TierConfig::default());
+    let member = |role: &str| AuthContext {
+        member_id: Some("member".into()),
+        primary_role: Some(role.into()),
+        roles: BTreeSet::from([role.to_string()]),
+        ..Default::default()
+    };
+    for role in ["prover", "planner", "admin"] {
+        let view = service
+            .get_task_overview(&member(role), now, "sample")
+            .await
+            .unwrap();
+        let nodes = view["nodes"].as_array().unwrap();
+        assert_eq!(nodes.len(), 4);
+        for (node, (id, expected)) in nodes.iter().zip([
+            ("current", true),
+            ("stale", false),
+            ("clean", false),
+            ("review", true),
+        ]) {
+            assert_eq!(node["node_id"], id);
+            assert_eq!(node["has_failure_history"], expected);
+            assert!(node.get("negative_cache").is_none());
+            assert!(node.get("count_counterexamples").is_none());
+        }
+        assert!(!view.to_string().contains("private-"));
+    }
+    assert!(matches!(
+        service
+            .get_task_overview(&AuthContext::default(), now, "sample")
+            .await,
+        Err(DomainError::Unauthorized(_))
+    ));
+    for auth in [
+        member("trusted_verifier"),
+        AuthContext {
+            instance_enabled: Some(true),
+            ..member("prover")
+        },
+    ] {
+        assert!(matches!(
+            service.get_task_overview(&auth, now, "sample").await,
+            Err(DomainError::Forbidden(_))
+        ));
+    }
     cleanup.finish().await;
 }
