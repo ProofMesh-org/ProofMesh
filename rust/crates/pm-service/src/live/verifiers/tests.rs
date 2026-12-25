@@ -297,7 +297,13 @@ async fn concurrent_pool_reads_share_a_sample_and_outage_drops_import_evidence()
         loop {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut buf = [0u8; 4096];
-            socket.read(&mut buf).await.unwrap();
+            let mut used = 0;
+            while !buf[..used].ends_with(b"\r\n\r\n") {
+                assert!(used < buf.len(), "oversized mock request");
+                let n = socket.read(&mut buf[used..]).await.unwrap();
+                assert!(n > 0, "incomplete mock request");
+                used += n;
+            }
             let (status, body) = match observed.fetch_add(1, Ordering::SeqCst) {
                 1 => ("503 Unavailable", "{}"),
                 _ => (

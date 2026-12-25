@@ -76,6 +76,11 @@ pub struct ImportReadiness {
 
 pub trait ImportEvidence: Send + Sync {
     fn check(&self, task: &TaskSummaryRecord, imports: &BTreeSet<&str>) -> ImportReadiness;
+    /// Pool-backed evidence can pin one dashboard response to its own worker sample.
+    /// Other evidence providers keep their existing task-specific coverage.
+    fn for_pool_sample(&self, _workers: Option<&[Value]>) -> Option<Box<dyn ImportEvidence>> {
+        None
+    }
     /// An absent inventory cannot establish that a module is unavailable.
     fn has_inventory(&self, _task: &TaskSummaryRecord) -> bool {
         true
