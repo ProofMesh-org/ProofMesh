@@ -32,7 +32,7 @@ use pm_domain::*;
 pub use projects::ProjectRepository;
 use rows::DecodeRow;
 use sqlx::{postgres::PgArguments, query::Query, PgConnection, Postgres};
-pub use tasks::TaskRepository;
+pub use tasks::{TaskCreditRow, TaskRepository};
 
 #[derive(Debug, Clone)]
 pub struct PgRepositories {

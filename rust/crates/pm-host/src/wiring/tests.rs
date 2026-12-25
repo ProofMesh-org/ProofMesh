@@ -195,6 +195,7 @@ mod planner_permission_wiring_tests {
                 priority: params.priority,
                 tags: params.tags.clone(),
                 dispatch_enabled: params.dispatch_enabled,
+                pause_reason: None,
             })
         }
         async fn update_task_policy(
@@ -435,6 +436,68 @@ mod planner_permission_wiring_tests {
     }
 
     impl McpProverRepository for InMemoryHostRepo {}
+
+    #[async_trait]
+    impl TaskRepository for InMemoryHostRepo {
+        async fn task_summaries(
+            &self,
+            _: f64,
+            _: &TaskListFilter,
+        ) -> Result<Vec<TaskSummaryRecord>, DataError> {
+            unused_data()
+        }
+        async fn get_task(&self, _: &str) -> Result<Option<TaskRecord>, DataError> {
+            unused_data()
+        }
+        async fn task_failure_history(
+            &self,
+            _: &str,
+            _: f64,
+        ) -> Result<Vec<TaskFailureClassRecord>, DataError> {
+            unused_data()
+        }
+        async fn task_catalogue(
+            &self,
+            _: f64,
+            _: &TaskListFilter,
+        ) -> Result<
+            (
+                Vec<TaskSummaryRecord>,
+                BTreeMap<String, Vec<NodeSummaryRecord>>,
+                BTreeMap<String, Vec<TaskFailureClassRecord>>,
+            ),
+            DataError,
+        > {
+            unused_data()
+        }
+        async fn list_task_nodes(
+            &self,
+            _: &str,
+            _: f64,
+        ) -> Result<Vec<NodeSummaryRecord>, DataError> {
+            unused_data()
+        }
+        async fn node_detail(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<Option<NodeDetailRecord>, DataError> {
+            unused_data()
+        }
+        async fn list_task_notes(
+            &self,
+            _: &str,
+            _: i64,
+            _: Option<i64>,
+            _: Option<&str>,
+            _: Option<&str>,
+        ) -> Result<(Vec<TaskNote>, i64), DataError> {
+            unused_data()
+        }
+        async fn note_node_task(&self, _: &str) -> Result<Option<String>, DataError> {
+            unused_data()
+        }
+    }
 
     struct StubGateway;
 

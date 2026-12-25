@@ -219,7 +219,7 @@ impl PlannerWriteRepository for PgRepositories {
               allowed_imports, shared_prelude, owner_planner, co_planners, priority, tags, dispatch_enabled) \
              VALUES ($1, $2, $3, $4, $5, 'ACTIVE', $6, $7, $8, $9, $10, $11, $12) \
              RETURNING task_id, module_name, status, backend, owner_planner, \
-                       co_planners, priority, tags, dispatch_enabled",
+                       co_planners, priority, tags, dispatch_enabled, pause_reason",
         )
         .bind(&params.task_id)
         .bind(&params.module_name)
@@ -272,7 +272,7 @@ impl PlannerWriteRepository for PgRepositories {
             .map_err(DataError::into_domain)?;
         let existing = sqlx::query(
             "SELECT task_id, module_name, status, backend, owner_planner, \
-                    co_planners, priority, tags, dispatch_enabled \
+                    co_planners, priority, tags, dispatch_enabled, pause_reason \
              FROM tasks WHERE task_id = $1 FOR UPDATE",
         )
         .bind(&params.task_id)
@@ -347,10 +347,11 @@ impl PlannerWriteRepository for PgRepositories {
 
         let updated = sqlx::query(
             "UPDATE tasks \
-             SET priority = $1, tags = $2, co_planners = $3, dispatch_enabled = $4, owner_planner = $5 \
+             SET priority = $1, tags = $2, co_planners = $3, dispatch_enabled = $4, owner_planner = $5, \
+                 pause_reason = CASE WHEN $4 = 1 THEN NULL ELSE pause_reason END \
              WHERE task_id = $6 \
              RETURNING task_id, module_name, status, backend, owner_planner, \
-                       co_planners, priority, tags, dispatch_enabled",
+                       co_planners, priority, tags, dispatch_enabled, pause_reason",
         )
         .bind(current.priority)
         .bind(&tags_json)

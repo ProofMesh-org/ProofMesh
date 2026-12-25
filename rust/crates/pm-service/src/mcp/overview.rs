@@ -261,6 +261,7 @@ pub(super) fn build_task_overview_payload(
         priority: t.priority,
         tags: t.tags.clone(),
         dispatch_enabled: t.dispatch_enabled,
+        pause_reason: t.pause_reason.clone(),
         open_nodes: open_leaf_count,
         leased_nodes: leased_count,
         verified_leaves,

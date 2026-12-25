@@ -125,6 +125,7 @@ impl PlannerWriteRepository for InMemoryPlannerRepo {
             priority: params.priority,
             tags: params.tags.clone(),
             dispatch_enabled: params.dispatch_enabled,
+            pause_reason: None,
         })
     }
 
@@ -142,6 +143,7 @@ impl PlannerWriteRepository for InMemoryPlannerRepo {
             priority: params.priority.unwrap_or(10),
             tags: params.tags.clone().unwrap_or_default(),
             dispatch_enabled: params.dispatch_enabled.unwrap_or(true),
+            pause_reason: None,
         })
     }
 

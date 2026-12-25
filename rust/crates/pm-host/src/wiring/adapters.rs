@@ -144,7 +144,7 @@ impl<A, P> HostPlannerService<A, P> {
 impl<A, P> PlannerControlService for HostPlannerService<A, P>
 where
     A: AuthRepository + Send + Sync + 'static,
-    P: PlannerWriteRepository + RuntimeSettingsRepository + Send + Sync + 'static,
+    P: PlannerWriteRepository + RuntimeSettingsRepository + TaskRepository + Send + Sync + 'static,
 {
     fn default_backend(&self) -> &str {
         &self.backend
@@ -190,7 +190,7 @@ where
     }
 
     async fn goldbach_credits(&self, task_id: &str) -> Result<Value, DomainError> {
-        self.gateway.goldbach_credits(task_id).await
+        self.planner.task_credits(task_id).await
     }
 
     async fn create_task(

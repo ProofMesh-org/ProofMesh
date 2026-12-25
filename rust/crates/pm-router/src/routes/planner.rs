@@ -14,10 +14,10 @@ mod tasks;
 
 pub use goldbach_legacy::{
     catalogue_create, catalogue_get, catalogue_policy, gateway_gap, gateway_plan, gateway_report,
-    task_certificate, task_credits,
+    task_certificate,
 };
 pub use nodes::{force_release_node, set_node_guidance, set_node_routing};
-pub use tasks::{create_task, update_task_policy};
+pub use tasks::{create_task, task_credits, update_task_policy};
 
 use axum::extract::Request;
 use axum::http::{header, HeaderMap, StatusCode};

@@ -287,31 +287,6 @@ pub async fn gateway_report(State(state): State<AppState>, request: Request) -> 
     }
 }
 
-/// `GET /api/tasks/{task_id}/credits` -> `200 OK` (any authenticated role; #416 A).
-///
-/// Submission-gateway credits view: the retired route admitted every
-/// authenticated role, so anonymous is the only rejection at this layer.
-pub async fn task_credits(
-    State(state): State<AppState>,
-    Path(task_id): Path<String>,
-    request: Request,
-) -> Response {
-    let planner = match require_planner_service(&state) {
-        Ok(svc) => svc,
-        Err(err) => return err.into_response(),
-    };
-    if let Err(err) = planner
-        .authenticate(credentials(request.headers()), now_seconds())
-        .await
-    {
-        return ApiError::from(err).into_response();
-    }
-    match planner.goldbach_credits(&task_id).await {
-        Ok(payload) => json_response(&payload),
-        Err(err) => ApiError::from(err).into_response(),
-    }
-}
-
 /// `GET /api/tasks/{task_id}/certificate` -> `200 OK` (admin or planner; #416 A).
 ///
 /// Certificate queue view. Query parity with the retired route: no query at

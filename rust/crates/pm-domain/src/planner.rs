@@ -164,6 +164,7 @@ pub struct TaskPolicyMetadata {
     pub priority: i32,
     pub tags: Vec<String>,
     pub dispatch_enabled: bool,
+    pub pause_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

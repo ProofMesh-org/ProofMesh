@@ -14,7 +14,7 @@ use pm_data::{
     queue_channel_for_schema, AccountAdminRepository, AuthRepository, ClusterRepository,
     McpProverRepository, NodeWriteRepository, PgPoolConfig, PgPoolHandle, PgRepositories,
     PgSystemRepository, PlannerWriteRepository, RuntimeSettingsRepository,
-    SchemaMigrationRepository,
+    SchemaMigrationRepository, TaskRepository,
 };
 use pm_domain::{
     AdminMemberTokenRecord, AdminSetting, CreatePatInput, CreateTaskInput, CreatedPat, DomainError,

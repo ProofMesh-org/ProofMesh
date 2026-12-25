@@ -382,14 +382,7 @@ where
             }
             "get_task_credits" => {
                 let task_id = required(args, "task_id")?;
-                use crate::goldbach::GoldbachGatewaySurface;
-                Ok(crate::goldbach::GoldbachGatewayService::new(
-                    self.repo.clone(),
-                    self.repo.clone(),
-                    false,
-                )
-                .goldbach_credits(task_id)
-                .await?)
+                crate::planner::task_credits(&self.repo, task_id).await
             }
             "get_leaderboard" => crate::live::leaderboard_for_repo(&self.repo, now).await,
             "get_dispatch_queue" => {
