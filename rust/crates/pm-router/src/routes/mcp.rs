@@ -222,6 +222,9 @@ pub async fn mcp_handler(State(state): State<AppState>, request: Request) -> Res
 
 /// `POST /api/verification-jobs` -> `202 Accepted` + `Location: /api/verification-jobs/{job_id}`.
 pub async fn enqueue_verification_job(State(state): State<AppState>, request: Request) -> Response {
+    if let Err(err) = super::github::same_origin(&state, &request) {
+        return err.into_response();
+    }
     let now = now_seconds();
     let mcp = match require_mcp_service(&state) {
         Ok(svc) => svc,

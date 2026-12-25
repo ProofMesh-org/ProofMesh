@@ -853,6 +853,9 @@ pub async fn gateway_gap(
 /// `goldbach_host.gateway_report` contract and keeps the normalized report,
 /// mirroring the retired Host's `admin_settings.gateway_report` slot.
 pub async fn gateway_report(State(state): State<AppState>, request: Request) -> Response {
+    if let Err(err) = super::github::same_origin(&state, &request) {
+        return err.into_response();
+    }
     let planner = match require_planner_service(&state) {
         Ok(svc) => svc,
         Err(err) => return err.into_response(),

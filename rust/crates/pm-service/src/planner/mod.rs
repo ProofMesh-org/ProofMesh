@@ -204,7 +204,6 @@ pub fn generate_entity_id(prefix: &str) -> Result<String, DomainError> {
 #[derive(Clone)]
 pub struct PlannerWriteService<R> {
     repo: R,
-    #[allow(dead_code)]
     planner_can_create_tasks: bool,
     external_verifier: Option<Arc<dyn crate::verifier::ExternalVerifierRuntime>>,
 }
@@ -253,6 +252,16 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
     {
         if !matches!(actor.role.as_str(), "planner" | "admin") {
             return Err(DomainError::Forbidden("planner role required".into()));
+        }
+        if actor.role == "planner"
+            && actor.member_id.is_some()
+            && !planner_permission(&self.repo, self.planner_can_create_tasks)
+                .await?
+                .value
+        {
+            return Err(DomainError::Forbidden(
+                "planner task creation disabled by host".into(),
+            ));
         }
         let mut owner_planner = input.owner_planner.clone();
         if actor.role == "planner" && owner_planner.is_none() {
@@ -902,3 +911,6 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
             .await
     }
 }
+
+#[cfg(test)]
+mod tests;

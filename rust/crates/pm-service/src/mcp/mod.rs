@@ -60,10 +60,11 @@ impl McpSession {
         self.auth.primary_role.as_deref().unwrap_or("prover")
     }
 
-    fn can_create_tasks(&self) -> bool {
-        matches!(self.discovery_role(), "planner" | "admin")
-            || self.auth.member_id.is_none()
-            || self.planner_can_create_tasks
+    pub fn can_create_tasks(&self) -> bool {
+        !self.is_instance()
+            && (self.auth.is_host_admin()
+                || (self.auth.primary_role.as_deref() == Some("planner")
+                    && self.planner_can_create_tasks))
     }
 
     pub fn is_verifier_role(&self) -> bool {
