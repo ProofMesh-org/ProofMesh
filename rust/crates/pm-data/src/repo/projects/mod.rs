@@ -155,21 +155,18 @@ async fn execute(
     }
     let result = if read_only {
         if matches!(action, Roster) {
-            // `GET /roster` exposes member GitHub IDs/logins: require
-            // authenticated project membership even on `public` projects,
-            // using case-insensitive `LOWER(member_id)` matching (`SEAM-05`).
-            let member = actor.ok_or_else(|| forbidden("named_member_required"))?;
+            // `GET /roster` exposes member GitHub IDs/logins and is gated to
+            // host admins in `pm-service` / `pm-router`. Host admins (including
+            // unnamed service tokens mapped to `"host_admin"`) may inspect any
+            // existing project's roster even when not listed as a member; still
+            // require a non-empty actor and verify the target project exists.
+            let _actor = actor
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| forbidden("named_member_required"))?;
             sqlx::query_scalar::<_, String>(
-                "SELECT project_id FROM pm_projects
-                 WHERE project_id=$1
-                   AND (LOWER(owner_id)=LOWER($2)
-                        OR EXISTS (
-                            SELECT 1 FROM unnest(members) AS m
-                            WHERE LOWER(m)=LOWER($2)
-                        ))",
+                "SELECT project_id FROM pm_projects WHERE project_id=$1",
             )
             .bind(project)
-            .bind(member)
             .fetch_one(&mut *tx)
             .await?;
             settlement::roster(&mut tx, project).await?
@@ -218,9 +215,16 @@ async fn execute(
             }
         }
     } else {
-        let actor = actor.ok_or_else(|| forbidden("named_member_required"))?;
-        if matches!(action, ForceReleaseDispatchGuard { .. }) {
-            // Host admins may break a wedged dispatch guard even when not a
+        let actor = actor
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| forbidden("named_member_required"))?;
+        if matches!(
+            action,
+            ForceReleaseDispatchGuard { .. } | RecordSettlement(..)
+        ) {
+            // Host admins (gated in `pm-service` / `pm-router`, including
+            // unnamed host tokens mapped to `"host_admin"`) may force-release
+            // dispatch guards or settle a project's members even when not a
             // project member; still verify the target project exists.
             sqlx::query_scalar::<_, String>(
                 "SELECT project_id FROM pm_projects WHERE project_id=$1",
@@ -241,7 +245,7 @@ async fn execute(
             .await?;
             if matches!(
                 action,
-                Bind(..) | DispatchGuard(..) | ReleaseDispatchGuard(..) | RecordSettlement(..)
+                Bind(..) | DispatchGuard(..) | ReleaseDispatchGuard(..)
             ) && !owner.eq_ignore_ascii_case(actor)
             {
                 return Err(forbidden("project_owner_required"));

@@ -76,10 +76,9 @@ struct AdminCaller(Caller);
 
 struct Reader(Caller);
 
-/// Authenticated named-member GET extractor (used by `GET /{project}/roster`
-/// so anonymous callers never observe linked member GitHub IDs/logins even on
-/// `visibility='public'` projects; `SEAM-05`).
-struct MemberReader(Caller);
+/// Host-admin-only GET extractor (used by `GET /{project}/roster` so only host
+/// admins can resolve project member GitHub IDs/logins; `SEAM-05`).
+struct AdminReader(Caller);
 
 fn public_error(error: DomainError) -> ApiError {
     match error {
@@ -135,12 +134,12 @@ impl FromRequestParts<AppState> for Reader {
     }
 }
 
-impl FromRequestParts<AppState> for MemberReader {
+impl FromRequestParts<AppState> for AdminReader {
     type Rejection = ApiError;
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
         let caller = Caller::authenticated(parts, state, ReadRoute::Tasks).await?;
-        if caller.auth.member_id.as_deref().is_none_or(str::is_empty) {
-            return Err(ApiError::forbidden("named_member_required"));
+        if caller.auth.instance_enabled.is_some() || !caller.auth.is_host_admin() {
+            return Err(ApiError::forbidden("admin_required"));
         }
         if parts.uri.query().is_some() {
             return Err(ApiError::bad_request("unexpected_query"));
@@ -495,12 +494,12 @@ async fn record_knowledge(
     c.run(&p, ProjectAction::RecordKnowledge(input)).await
 }
 
-async fn roster(MemberReader(c): MemberReader, Path(p): Path<String>) -> Reply {
+async fn roster(AdminReader(c): AdminReader, Path(p): Path<String>) -> Reply {
     c.run(&p, ProjectAction::Roster).await
 }
 
 async fn record_settlement(
-    c: Caller,
+    AdminCaller(c): AdminCaller,
     Path(p): Path<String>,
     Input(input): Input<SettlementEvent>,
 ) -> Reply {
