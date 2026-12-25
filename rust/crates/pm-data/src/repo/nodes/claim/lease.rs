@@ -208,6 +208,7 @@ pub(crate) async fn list_open_nodes(
             let deps_raw: String = r.try_get("depends_on")?;
             Ok(OpenNodeItem {
                 node_id: r.try_get("node_id")?,
+                has_checkpoint: r.try_get("has_checkpoint")?,
                 task_id: r.try_get("task_id")?,
                 version: r.try_get("version")?,
                 statement: r.try_get("statement")?,

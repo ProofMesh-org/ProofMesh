@@ -211,7 +211,8 @@ LIMIT 1";
 
 pub(super) const SELECT_OPEN_NODES_BY_TASK: &str = "
 SELECT n.node_id, n.task_id, n.version, n.statement, n.difficulty,
-       n.min_tier, n.preferred_tier, n.depends_on, n.planner_guidance
+       n.min_tier, n.preferred_tier, n.depends_on, n.planner_guidance,
+       n.draft_checkpoint IS NOT NULL AS has_checkpoint
 FROM nodes n
 WHERE n.task_id = $1
   AND ($3::text IS NULL OR (n.seq, n.node_id) > (

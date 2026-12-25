@@ -236,6 +236,9 @@ pub enum SubmissionReceiptOutcome {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct OpenNodeItem {
     pub node_id: String,
+    /// Only presence is public here. The claimant can read the saved draft.
+    #[serde(default)]
+    pub has_checkpoint: bool,
     pub task_id: String,
     pub version: i32,
     pub statement: String,

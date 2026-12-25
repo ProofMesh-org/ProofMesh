@@ -120,6 +120,8 @@ JSON-RPC `-32003`，绝不放宽权限）。
 
 - **Prover 核心（8，Prover+）**：
   - `claim_node`：传 `node_id` 认领指定节点；省略 `node_id` 自动认领下一可派发节点（原 `claim_next_node`）。
+    指定认领前可查看 `list_work(view="open_nodes")` 的 `has_checkpoint`。它与派单队列一样标记是否存有断点，
+    包括只有备注的情况。开放列表不带断点正文，实际交接内容以领取回包的 `draft_checkpoint` 为准。
   - `manage_lease`：`action` 为 `renew` / `status` / `list`（对应 `renew_lease` / `get_lease_status` / `list_active_leases`）。
   - `submit_proof`：`mode` 为 `final`（默认，兼容旧调用）或 `draft`（原 `verify_draft`；`draft` 禁止传 token 计数）。
   - `get_verification_job`：按 `job_id` 轮询异步验证作业状态与结果，或按 `submission_id` + 六元组键纯只读回查提交状态（见 §3.2.2）。
