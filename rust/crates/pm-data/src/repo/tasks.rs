@@ -436,6 +436,8 @@ WHERE task_id = ANY($2::text[])
 ORDER BY task_id, seq";
 
 // A leaf has no active children through either the primary parent or a shared edge.
+// Filter tasks once, then reduce each history to one row per listed task. Joining
+// histories after the node counts keeps repeated events from multiplying leaves.
 const SUMMARIES: &str = "
 WITH active AS (
     SELECT task_id, node_id, parent_node_id, dispatch_paused,
@@ -446,30 +448,54 @@ WITH active AS (
     UNION
     SELECT edge.task_id, edge.parent_id FROM node_edges edge
     JOIN active child ON child.task_id = edge.task_id AND child.node_id = edge.child_id
+), listed AS (
+    SELECT t.task_id, t.module_name, t.status, t.backend, t.owner_planner, t.co_planners,
+        t.priority, t.tags, t.dispatch_enabled, t.pause_reason,
+        count(*) FILTER (WHERE n.status = 'OPEN' AND n.dispatch_paused = 0 AND t.status = 'ACTIVE' AND t.dispatch_enabled = 1
+            AND p.parent_node_id IS NULL) AS open_nodes,
+        count(*) FILTER (WHERE n.status = 'LEASED') AS leased_nodes,
+        count(*) FILTER (WHERE n.status = 'VERIFIED' AND p.parent_node_id IS NULL) AS verified_leaves,
+        count(n.node_id) FILTER (WHERE p.parent_node_id IS NULL) AS total_leaves,
+        count(*) FILTER (WHERE n.status = 'NEEDS_REPLAN') AS needs_replan_nodes,
+        count(*) FILTER (WHERE n.dispatch_paused = 1 AND n.status IN ('OPEN','LEASED','NEEDS_REPLAN')) AS paused_count
+    FROM tasks t LEFT JOIN active n USING(task_id)
+    LEFT JOIN parents p ON p.task_id = n.task_id AND p.parent_node_id = n.node_id
+    WHERE $2::text IS NULL OR t.owner_planner = $2 OR EXISTS (
+        SELECT 1 FROM jsonb_array_elements_text(
+            CASE WHEN jsonb_typeof(pm_json_extract_jsonb(t.co_planners, '$')) = 'array'
+                 THEN pm_json_extract_jsonb(t.co_planners, '$')
+                 ELSE '[]'::jsonb END
+        ) AS planner WHERE planner = $2)
+    GROUP BY t.task_id
+), notes AS (
+    SELECT task_id, max(created_at) AS latest
+    FROM task_notes JOIN listed USING(task_id) GROUP BY task_id
+), sessions AS (
+    -- Keep the indexed task_id predicate separate from the full scan so even
+    -- a generic prepared plan can use contrib_task_member for managed lists.
+    SELECT task_id, max(last_activity_at) AS latest
+    FROM contribution_sessions WHERE $2::text IS NULL GROUP BY task_id
+    UNION ALL
+    SELECT task_id, max(last_activity_at) AS latest
+    FROM contribution_sessions
+    WHERE $2::text IS NOT NULL AND task_id = ANY(ARRAY(SELECT task_id FROM listed))
+    GROUP BY task_id
+), dispatches AS (
+    SELECT task_id, max(d.created_at) AS latest
+    FROM dispatch_events d JOIN nodes USING(node_id) JOIN listed USING(task_id) GROUP BY task_id
+), proposals AS (
+    SELECT task_id, max(rp.created_at) AS latest, count(*) FILTER (WHERE rp.status = 'PENDING') AS pending
+    FROM replan_proposals rp JOIN listed USING(task_id) GROUP BY task_id
+), jobs AS (
+    SELECT task_id, max(updated_at) AS latest
+    FROM external_verification_jobs JOIN listed USING(task_id) GROUP BY task_id
 )
-SELECT t.task_id, t.module_name, t.status, t.backend, t.owner_planner, t.co_planners, t.priority, t.tags, t.dispatch_enabled, t.pause_reason,
-    count(*) FILTER (WHERE n.status = 'OPEN' AND n.dispatch_paused = 0 AND t.status = 'ACTIVE' AND t.dispatch_enabled = 1
-        AND p.parent_node_id IS NULL) AS open_nodes,
-    count(*) FILTER (WHERE n.status = 'LEASED') AS leased_nodes,
-    count(*) FILTER (WHERE n.status = 'VERIFIED' AND p.parent_node_id IS NULL) AS verified_leaves,
-    count(n.node_id) FILTER (WHERE p.parent_node_id IS NULL) AS total_leaves,
-    count(*) FILTER (WHERE n.status = 'NEEDS_REPLAN') AS needs_replan_nodes,
-    count(*) FILTER (WHERE n.dispatch_paused = 1 AND n.status IN ('OPEN','LEASED','NEEDS_REPLAN')) AS paused_count,
-    (SELECT count(*) FROM replan_proposals rp
-        WHERE rp.task_id = t.task_id AND rp.status = 'PENDING') AS pending_replan_proposals,
-    (SELECT max(activity_at) FROM (
-        SELECT created_at AS activity_at FROM task_notes WHERE task_id = t.task_id
-        UNION ALL SELECT last_activity_at FROM contribution_sessions WHERE task_id = t.task_id
-        UNION ALL SELECT d.created_at FROM dispatch_events d JOIN nodes dn USING(node_id) WHERE dn.task_id = t.task_id
-        UNION ALL SELECT created_at FROM replan_proposals WHERE task_id = t.task_id
-        UNION ALL SELECT j.updated_at FROM external_verification_jobs j WHERE j.task_id = t.task_id
-    ) recent) AS recent_activity_at
-FROM tasks t LEFT JOIN active n USING(task_id)
-LEFT JOIN parents p ON p.task_id = n.task_id AND p.parent_node_id = n.node_id
-WHERE $2::text IS NULL OR t.owner_planner = $2 OR EXISTS (
-    SELECT 1 FROM jsonb_array_elements_text(
-        CASE WHEN jsonb_typeof(pm_json_extract_jsonb(t.co_planners, '$')) = 'array'
-             THEN pm_json_extract_jsonb(t.co_planners, '$')
-             ELSE '[]'::jsonb END
-    ) AS planner WHERE planner = $2)
-GROUP BY t.task_id ORDER BY t.task_id";
+SELECT listed.*, coalesce(proposals.pending, 0) AS pending_replan_proposals,
+    greatest(notes.latest, sessions.latest, dispatches.latest, proposals.latest, jobs.latest) AS recent_activity_at
+FROM listed
+LEFT JOIN notes USING(task_id)
+LEFT JOIN sessions USING(task_id)
+LEFT JOIN dispatches USING(task_id)
+LEFT JOIN proposals USING(task_id)
+LEFT JOIN jobs USING(task_id)
+ORDER BY listed.task_id";

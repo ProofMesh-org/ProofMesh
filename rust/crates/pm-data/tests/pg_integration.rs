@@ -283,6 +283,7 @@ async fn exercise(config: PgPoolConfig) {
     assert!(matches!(DataError::from(e), DataError::Conflict(_)));
     tx.rollback().await.unwrap();
 
+    check_summary_activity(&pool, &repo).await;
     let mut tx = pool.begin_read_write().await.unwrap();
     sqlx::query("UPDATE tasks SET imports=$1 WHERE task_id=$2")
         .bind("bad json")
@@ -814,6 +815,81 @@ async fn check_note_pages(pool: &PgPoolHandle, repo: &PgRepositories) {
         Some("t")
     );
     assert_eq!(repo.note_node_task("absent").await.unwrap(), None);
+}
+
+async fn check_summary_activity(pool: &PgPoolHandle, repo: &PgRepositories) {
+    let all = TaskListFilter::default();
+    let before = repo.task_summaries(100., &all).await.unwrap();
+    let mut writer = pool.begin_read_write().await.unwrap();
+    for statement in [
+        r#"INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,owner_planner,co_planners)
+            VALUES ('notes','N','True','[]','lean','other','[]'),
+                   ('plans','P','True','[]','lean','other','[]'),
+                   ('jobs','J','True','[]','lean','other','["co"]'),
+                   ('empty','E','True','[]','lean','co','[]'),
+                   ('dispatch','D','True','[]','lean','other','[]')"#,
+        "INSERT INTO nodes(task_id,node_id,status,statement,imports)
+            VALUES ('dispatch','removed','PRUNED','True','[]'),
+                   ('plans','target','OPEN','True','[]'),
+                   ('jobs','parent','VERIFIED','True','[]'),
+                   ('jobs','child','OPEN','True','[]')",
+        "INSERT INTO node_edges(task_id,parent_id,child_id) VALUES ('jobs','parent','child')",
+        "INSERT INTO dispatch_events(node_id,actor,paused,category,reason,created_at)
+            VALUES ('removed','member',1,'normal','',94)",
+        "INSERT INTO task_notes(task_id,author_member,author_role,kind,authority,content,created_at)
+            VALUES ('notes','a','prover','question','peer','first',96),
+                   ('notes','a','prover','question','peer','second',95),
+                   ('jobs','a','prover','question','peer','older',97),
+                   ('t','a','prover','question','peer','tie',92)",
+        "INSERT INTO replan_proposals(proposal_id,task_id,target_node_id,proposer_member,status,
+                child_specs,glue_proof,rationale,target_version,created_at)
+            VALUES ('plan1','plans','target','a','PENDING','[]','trivial','split',1,93),
+                   ('plan2','plans','target','b','PENDING','[]','trivial','split',1,97),
+                   ('plan3','plans','target','c','REJECTED','[]','trivial','split',1,99)",
+        "INSERT INTO external_verification_jobs(job_id,operation,node_id,task_id,node_version,
+                lease_epoch,agent_id,member_id,submission_id,request_digest,payload_json,verifier_target,
+                verifier_request_id,verifier_request_json,status,pending,created_at,updated_at)
+            VALUES ('vj_'||repeat('a',32),'submit_proof','child','jobs',1,1,'a','m','s1','d','{}',
+                    'trusted','r1','{}','DONE',false,10,98),
+                   ('vj_'||repeat('b',32),'submit_proof','child','jobs',1,1,'a','m','s2','d','{}',
+                    'trusted','r2','{}','QUEUED',true,20,93)",
+    ] {
+        sqlx::query(statement).execute(&mut *writer).await.unwrap();
+    }
+    assert_eq!(repo.task_summaries(100., &all).await.unwrap(), before);
+    writer.commit().await.unwrap();
+
+    let rows = repo.task_summaries(100., &all).await.unwrap();
+    let actual: Vec<_> = rows
+        .iter()
+        .map(|r| {
+            (
+                r.task_id.as_str(),
+                r.recent_activity_at,
+                r.pending_replan_proposals,
+                r.total_leaves,
+            )
+        })
+        .collect();
+    assert_eq!(
+        actual,
+        [
+            ("dispatch", Some(94.), 0, 0),
+            ("empty", None, 0, 0),
+            ("jobs", Some(98.), 0, 1),
+            ("notes", Some(96.), 0, 0),
+            ("plans", Some(99.), 2, 1),
+            ("t", Some(92.), 1, 4),
+        ]
+    );
+    assert_eq!(rows[5], before[0]);
+    let managed = TaskListFilter {
+        managed_member: Some("co".into()),
+    };
+    assert_eq!(
+        repo.task_summaries(100., &managed).await.unwrap(),
+        [rows[1].clone(), rows[2].clone(), rows[5].clone()]
+    );
 }
 
 async fn check_failure_pages(pool: &PgPoolHandle, repo: &PgRepositories) {
