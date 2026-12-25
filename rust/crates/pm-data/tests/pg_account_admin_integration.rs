@@ -5,6 +5,8 @@
 mod bootstrap;
 #[path = "pg_account_admin_integration/lock_order.rs"]
 mod lock_order;
+#[path = "pg_account_admin_integration/notice_generation.rs"]
+mod notice_generation;
 use pm_data::{
     AccountAdminRepository, ClusterRepository, DataError, PgPoolConfig, PgPoolHandle,
     PgRepositories, SchemaMigrationRepository,
