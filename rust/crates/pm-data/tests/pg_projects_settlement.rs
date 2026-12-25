@@ -101,20 +101,23 @@ async fn project_roster_enforces_authenticated_membership_and_case_insensitive_j
     .unwrap();
 
     // Public project allows anonymous Inspect, but Roster MUST reject anonymous
-    // and non-member callers even when `visibility = 'public'` (`SEAM-05`).
+    // callers even when `visibility = 'public'` (`SEAM-05`), and return 404 for
+    // unknown projects.
     assert!(f.run_as("pub-roster", None, Action::Inspect).await.is_ok());
     assert!(matches!(
         f.run_as("pub-roster", None, Action::Roster).await,
         Err(DomainError::Forbidden(ref code)) if code == "named_member_required"
     ));
     assert!(matches!(
-        f.run_as("pub-roster", Some("Outsider"), Action::Roster).await,
+        f.run_as("no-such-project", Some("host_admin"), Action::Roster)
+            .await,
         Err(DomainError::NotFound(ref code)) if code == "project_resource_not_found"
     ));
 
-    // Member and owner lookups match case-insensitively (`LOWER(member_id)`)
-    // and return linked GitHub rows ordered by `github_id ASC`, omitting
-    // non-members (`Outsider`) and unlinked members (`bob`).
+    // Host-admin actors (both unnamed service tokens mapped to `"host_admin"`
+    // and named admins not listed on the project) resolve linked GitHub rows
+    // matched case-insensitively (`LOWER(member_id)`) ordered by `github_id ASC`,
+    // omitting non-members (`Outsider`) and unlinked members (`bob`).
     let expected = json!({
         "project_id": "pub-roster",
         "members": [
@@ -123,13 +126,13 @@ async fn project_roster_enforces_authenticated_membership_and_case_insensitive_j
         ]
     });
     assert_eq!(
-        f.run_as("pub-roster", Some("ada"), Action::Roster)
+        f.run_as("pub-roster", Some("host_admin"), Action::Roster)
             .await
             .unwrap(),
         expected
     );
     assert_eq!(
-        f.run_as("pub-roster", Some("OWNER"), Action::Roster)
+        f.run_as("pub-roster", Some("ops-admin"), Action::Roster)
             .await
             .unwrap(),
         expected
@@ -147,7 +150,7 @@ async fn project_settlements_idempotent_replay_conflicts_and_reversals() {
         "owner",
         Action::Create {
             title: "Demo".into(),
-            members: vec!["a".into(), "b".into()],
+            members: vec!["ada".into(), "b".into()],
             visibility: ProjectVisibility::Private,
         },
     )
@@ -166,26 +169,40 @@ async fn project_settlements_idempotent_replay_conflicts_and_reversals() {
         created_at: 1_700_000_000.0,
     };
 
-    // Anonymous, outsider, and non-owner project member callers are rejected.
+    // Anonymous callers and unknown projects are rejected.
     assert!(matches!(
         f.run_as("demo", None, Action::RecordSettlement(pass_event.clone()))
             .await,
         Err(DomainError::Forbidden(ref code)) if code == "named_member_required"
     ));
     assert!(matches!(
-        f.run("outsider", Action::RecordSettlement(pass_event.clone()))
-            .await,
+        f.run_as(
+            "no-such-project",
+            Some("host_admin"),
+            Action::RecordSettlement(pass_event.clone()),
+        )
+        .await,
         Err(DomainError::NotFound(ref code)) if code == "project_resource_not_found"
     ));
+
+    // Non-project `ev.member_id` is rejected even for a host-admin actor.
+    let outsider_event = SettlementEvent {
+        event_id: "evt-outsider-1".into(),
+        member_id: "Outsider".into(),
+        idempotency_key: "goldbach:sub-1:settle:Outsider".into(),
+        ..pass_event.clone()
+    };
     assert!(matches!(
-        f.run("a", Action::RecordSettlement(pass_event.clone()))
+        f.run("host_admin", Action::RecordSettlement(outsider_event))
             .await,
-        Err(DomainError::Forbidden(ref code)) if code == "project_owner_required"
+        Err(DomainError::Forbidden(ref code)) if code == "settlement_member_not_in_project"
     ));
 
-    // Initial insert succeeds with `deduplicated: false`.
+    // Initial insert by host-admin service token (`"host_admin"`, not a project
+    // member/owner) succeeds for project member `"Ada"` (matched case-insensitively
+    // against `"ada"`) with `deduplicated: false`.
     let inserted = f
-        .run("owner", Action::RecordSettlement(pass_event.clone()))
+        .run("host_admin", Action::RecordSettlement(pass_event.clone()))
         .await
         .unwrap();
     assert_eq!(
@@ -197,10 +214,29 @@ async fn project_settlements_idempotent_replay_conflicts_and_reversals() {
         })
     );
 
-    // Identical replay (same `event_id` + `idempotency_key`) must NOT fail on
-    // `internal_score_events_pkey`; it returns `200 OK` with `deduplicated: true`.
+    // Project owner (`owner_id = "owner"`) can also be settled case-insensitively
+    // by a host-admin service token (`"host_admin"`).
+    let owner_event = SettlementEvent {
+        event_id: "evt-owner-1".into(),
+        source: "problem_pass".into(),
+        member_id: "OWNER".into(),
+        subject: "goldbach:L-owner".into(),
+        points: 5.0,
+        ratio_snapshot: None,
+        reversal_of: None,
+        idempotency_key: "goldbach:sub-owner:settle:OWNER".into(),
+        created_at: 1_700_000_001.0,
+    };
+    let owner_inserted = f
+        .run("host_admin", Action::RecordSettlement(owner_event))
+        .await
+        .unwrap();
+    assert_eq!(owner_inserted["deduplicated"], false);
+
+    // Identical replay by a named host admin (`"ops-admin"`) returns
+    // `deduplicated: true` without hitting `internal_score_events_pkey`.
     let replayed = f
-        .run("owner", Action::RecordSettlement(pass_event.clone()))
+        .run("ops-admin", Action::RecordSettlement(pass_event.clone()))
         .await
         .unwrap();
     assert_eq!(
@@ -310,6 +346,90 @@ async fn project_settlements_idempotent_replay_conflicts_and_reversals() {
     .unwrap();
     assert_eq!(row_count, 2);
     assert_eq!(net_points, 0.0);
+
+    // Cross-project reversal targeting a non-project member's score event is rejected.
+    f.run_as(
+        "other-proj",
+        Some("other-owner"),
+        Action::Create {
+            title: "Other".into(),
+            members: vec!["charlie".into()],
+            visibility: ProjectVisibility::Private,
+        },
+    )
+    .await
+    .unwrap();
+    let charlie_pass = SettlementEvent {
+        event_id: "evt-charlie-1".into(),
+        source: "problem_pass".into(),
+        member_id: "Charlie".into(),
+        subject: "other:L-1".into(),
+        points: 20.0,
+        ratio_snapshot: None,
+        reversal_of: None,
+        idempotency_key: "other:sub-1:settle:Charlie".into(),
+        created_at: 1_700_000_020.0,
+    };
+    f.run_as(
+        "other-proj",
+        Some("host_admin"),
+        Action::RecordSettlement(charlie_pass),
+    )
+    .await
+    .unwrap();
+
+    // Reversing Charlie's event under `demo` with `member_id = "Charlie"` fails
+    // project membership scoping (`settlement_member_not_in_project`).
+    let cross_rev_outsider = SettlementEvent {
+        event_id: "evt-cross-rev-1".into(),
+        source: "reversal".into(),
+        member_id: "Charlie".into(),
+        subject: "other:L-1".into(),
+        points: -20.0,
+        ratio_snapshot: None,
+        reversal_of: Some("evt-charlie-1".into()),
+        idempotency_key: "demo:cross-rev:Charlie".into(),
+        created_at: 1_700_000_025.0,
+    };
+    assert!(matches!(
+        f.run("host_admin", Action::RecordSettlement(cross_rev_outsider))
+            .await,
+        Err(DomainError::Forbidden(ref code)) if code == "settlement_member_not_in_project"
+    ));
+
+    // Reversing Charlie's event under `demo` with `demo` member `"Ada"` fails
+    // reversal member matching (`invalid_settlement_reversal`).
+    let cross_rev_member_mismatch = SettlementEvent {
+        event_id: "evt-cross-rev-2".into(),
+        source: "reversal".into(),
+        member_id: "Ada".into(),
+        subject: "other:L-1".into(),
+        points: -20.0,
+        ratio_snapshot: None,
+        reversal_of: Some("evt-charlie-1".into()),
+        idempotency_key: "demo:cross-rev:Ada".into(),
+        created_at: 1_700_000_026.0,
+    };
+    assert!(matches!(
+        f.run(
+            "host_admin",
+            Action::RecordSettlement(cross_rev_member_mismatch)
+        )
+        .await,
+        Err(DomainError::Conflict(ref code)) if code == "invalid_settlement_reversal"
+    ));
+
+    // Charlie's score event remains untouched.
+    let (charlie_rows, charlie_net): (i64, f64) = sqlx::query_as(
+        "SELECT COUNT(*), COALESCE(SUM(points), 0.0)
+         FROM internal_score_events
+         WHERE member_id = 'Charlie'",
+    )
+    .fetch_one(f.pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(charlie_rows, 1);
+    assert_eq!(charlie_net, 20.0);
 
     f.finish().await;
 }

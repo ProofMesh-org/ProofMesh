@@ -69,6 +69,21 @@ fn member(auth: &AuthContext) -> Result<&str, DomainError> {
         .ok_or_else(|| DomainError::Forbidden("named_member_required".into()))
 }
 
+fn host_admin(auth: &AuthContext) -> Result<&str, DomainError> {
+    if !auth.authenticated() {
+        auth.authorize(ReadRoute::Tasks)?;
+    }
+    if auth.instance_enabled.is_some() || !auth.is_host_admin() {
+        return Err(DomainError::Forbidden("admin_required".into()));
+    }
+    auth.authorize(ReadRoute::Tasks)?;
+    Ok(auth
+        .member_id
+        .as_deref()
+        .filter(|id| !id.is_empty())
+        .unwrap_or("host_admin"))
+}
+
 fn reader(auth: &AuthContext) -> Result<Option<&str>, DomainError> {
     auth.authorize(ReadRoute::ProjectsRead)?;
     if !auth.authenticated() {
@@ -98,23 +113,13 @@ impl<R: ProjectRepository + RuntimeSettingsRepository> ProjectApi for ProjectSer
         action: ProjectAction,
     ) -> Result<Value, DomainError> {
         use ProjectAction::*;
-        let actor = if matches!(action, Roster) {
-            // Roster exposes linked GitHub identities: always require an
-            // authenticated named member (project membership checked in repo, `SEAM-05`).
-            Some(member(auth)?)
+        let actor = if matches!(
+            action,
+            Roster | ForceReleaseDispatchGuard { .. } | RecordSettlement(..)
+        ) {
+            Some(host_admin(auth)?)
         } else if action.is_read() {
             reader(auth)?
-        } else if matches!(action, ForceReleaseDispatchGuard { .. }) {
-            auth.authorize(ReadRoute::Tasks)?;
-            if auth.instance_enabled.is_some() || !auth.is_host_admin() {
-                return Err(DomainError::Forbidden("admin_required".into()));
-            }
-            Some(
-                auth.member_id
-                    .as_deref()
-                    .filter(|id| !id.is_empty())
-                    .unwrap_or("host_admin"),
-            )
         } else {
             let actor = member(auth)?;
             if matches!(
@@ -171,12 +176,12 @@ mod tests {
         async fn project_action(
             &self,
             project: &str,
-            _actor: Option<&str>,
+            actor: Option<&str>,
             _action: &ProjectAction,
             _lease_ttl: Duration,
             _guard_ttl: Option<Duration>,
         ) -> Result<Value, DomainError> {
-            Ok(json!({ "ok": true, "project": project }))
+            Ok(json!({ "ok": true, "project": project, "actor": actor }))
         }
     }
 
@@ -251,5 +256,128 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(*woken.lock().unwrap(), vec!["beta_lane".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn roster_and_settlement_require_non_instance_host_admin() {
+        use pm_domain::projects::SettlementEvent;
+
+        let settings = Arc::new(AdminSettingsService::new(StubProjectRepo, true));
+        let svc = ProjectService::new(StubProjectRepo, settings, Duration::from_secs(60), None);
+        let sample_event = || SettlementEvent {
+            event_id: "evt-1".into(),
+            source: "problem_pass".into(),
+            member_id: "owner".into(),
+            subject: "goldbach:L-demo".into(),
+            points: 10.0,
+            ratio_snapshot: None,
+            reversal_of: None,
+            idempotency_key: "goldbach:sub-1:settle:owner".into(),
+            created_at: 100.0,
+        };
+
+        // Anonymous callers get Unauthorized on both actions.
+        let anon = AuthContext::default();
+        assert!(matches!(
+            svc.execute(&anon, "demo", ProjectAction::Roster).await,
+            Err(DomainError::Unauthorized(_))
+        ));
+        assert!(matches!(
+            svc.execute(
+                &anon,
+                "demo",
+                ProjectAction::RecordSettlement(sample_event())
+            )
+            .await,
+            Err(DomainError::Unauthorized(_))
+        ));
+
+        // Non-admin member, non-admin named planner (even if project owner),
+        // verifier-only, and instance-scoped admin are all rejected with
+        // `Forbidden("admin_required")`.
+        let forbidden_callers = [
+            AuthContext {
+                member_id: Some("owner".into()),
+                roles: BTreeSet::from(["prover".into()]),
+                primary_role: Some("prover".into()),
+                ..Default::default()
+            },
+            AuthContext {
+                member_id: Some("owner".into()),
+                roles: BTreeSet::from(["planner".into()]),
+                primary_role: Some("planner".into()),
+                ..Default::default()
+            },
+            AuthContext {
+                member_id: Some("verifier".into()),
+                roles: BTreeSet::from(["verifier".into()]),
+                primary_role: Some("verifier".into()),
+                ..Default::default()
+            },
+            AuthContext {
+                member_id: Some("Ops".into()),
+                roles: BTreeSet::from(["admin".into()]),
+                primary_role: Some("admin".into()),
+                instance_enabled: Some(true),
+                ..Default::default()
+            },
+        ];
+        for auth in &forbidden_callers {
+            assert!(matches!(
+                svc.execute(auth, "demo", ProjectAction::Roster).await,
+                Err(DomainError::Forbidden(ref code)) if code == "admin_required"
+            ));
+            assert!(matches!(
+                svc.execute(auth, "demo", ProjectAction::RecordSettlement(sample_event()))
+                    .await,
+                Err(DomainError::Forbidden(ref code)) if code == "admin_required"
+            ));
+        }
+
+        // Named host admin and unnamed host-admin service token both succeed.
+        let named_admin = AuthContext {
+            member_id: Some("Ops".into()),
+            roles: BTreeSet::from(["admin".into()]),
+            primary_role: Some("admin".into()),
+            ..Default::default()
+        };
+        let unnamed_host_token = AuthContext {
+            member_id: None,
+            roles: BTreeSet::from(["planner".into()]),
+            primary_role: Some("planner".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            svc.execute(&named_admin, "demo", ProjectAction::Roster)
+                .await
+                .unwrap()["actor"],
+            "Ops"
+        );
+        assert_eq!(
+            svc.execute(
+                &named_admin,
+                "demo",
+                ProjectAction::RecordSettlement(sample_event())
+            )
+            .await
+            .unwrap()["actor"],
+            "Ops"
+        );
+        assert_eq!(
+            svc.execute(&unnamed_host_token, "demo", ProjectAction::Roster)
+                .await
+                .unwrap()["actor"],
+            "host_admin"
+        );
+        assert_eq!(
+            svc.execute(
+                &unnamed_host_token,
+                "demo",
+                ProjectAction::RecordSettlement(sample_event())
+            )
+            .await
+            .unwrap()["actor"],
+            "host_admin"
+        );
     }
 }
