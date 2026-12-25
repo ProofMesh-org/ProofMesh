@@ -262,7 +262,10 @@ Refinement 的 `glue_proof` 按 Lean 局部名引用子题。把节点 ID 中的
   job_id＋runner＋`runner_expires_at > now`；`wait_seconds=0` 时入队即返 job。
 - `claim_node` / `claim_next_node` 在空 checkpoint 时附 `checkpoint_note`，表示没有可复用的 Lean 前缀；
   调用方应从命题/指引重推或向前任 Prover 索要导出。该字段与 `save_checkpoint` 的 `checkpoint_warning` 对齐。
-- 原生 `save_checkpoint` 的空白输入会保留已有代码，并返回 `checkpoint_warning`；兼容服务收到仅含备注的结构化保存时，同样提示新检查点没有可复用的代码。
+- 原生 `save_checkpoint` 每次非空保存都会替换整个断点，包括只提交 `note`（最多 512 个 UTF-8 字节）的情况。
+  需要继续使用上次的代码时，请把它和新进展一起写入 `partial_code`、`helpers` 或纯文本 `checkpoint`。
+  只想释放租约并保留断点时，传 `release=true` 并省略所有内容字段。空白输入会保留已有断点，并返回
+  `checkpoint_warning`。仅保存备注时，原生和兼容服务都会提示新断点没有可复用的代码。
 - `list_failure_history` 按 `task_id` 读取保留的失败记录，可用 `node_id`、`version`、`failure_class`、
   `strategy_fingerprint` 精确筛选。`entries` 按记录 ID 降序排列，包含旧版本与已剪枝节点，不按策略去重。
   `report_failure` 与 `list_failure_history` 对指纹使用相同规则。原始值最多 96 个 Unicode 标量，

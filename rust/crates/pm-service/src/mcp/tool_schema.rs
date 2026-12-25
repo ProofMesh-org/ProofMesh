@@ -207,14 +207,14 @@ fn contract(name: &str, is_planner: bool) -> Contract {
             )
         }
         "save_checkpoint" => (
-            "Save work on a leased node (plain checkpoint/code or structured partial_code, helpers and note) and optionally release it.",
+            "Save work on a leased node and optionally release it. Any nonblank save, even a note alone, replaces the entire previous checkpoint. Include code you want to keep (checkpoint/code or partial_code and helpers). To release without changing the checkpoint, set release=true and omit all content fields.",
             &["node_id"],
             json!({
                 "node_id":nonempty(), "agent_id":nonempty(),
                 "checkpoint":{"type":"string","maxLength":32768},
                 "code":{"type":"string","maxLength":32768,"description":"Alias for checkpoint."},
                 "partial_code":{"type":"string","maxLength":32768},
-                "helpers":{"type":"string","maxLength":32768}, "note":{"type":"string","maxLength":512},
+                "helpers":{"type":"string","maxLength":32768}, "note":{"type":"string","maxLength":512,"description":"Up to 512 UTF-8 bytes. Saving a note alone replaces any saved code."},
                 "release":{"type":"boolean","default":false}, "version":epoch(),
                 "lease_epoch":epoch(), "submission_id":submission_id(),
             }),
