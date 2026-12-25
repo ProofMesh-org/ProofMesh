@@ -5,7 +5,9 @@ import fcntl
 import gzip
 import hashlib
 import http.client
+from html.parser import HTMLParser
 import json
+import mimetypes
 import os
 import re
 import shutil
@@ -28,6 +30,9 @@ RESERVE_BYTES = 4 * 1024**3
 CLIENT_FILES = ("client-bundle.json", "client.pyz", "client.pyz.sha256", "install.sh", "install.ps1")
 HOSTED_CHECKSUMS = ("client-bundle.json.sha256", "install.sh.sha256", "install.ps1.sha256")
 HOSTED_CLIENT_FILES = CLIENT_FILES + HOSTED_CHECKSUMS
+WEB_ASSET = re.compile(r"assets/(?:[\w-][\w.-]*/)*[\w-][\w.-]*", re.ASCII)
+WEB_MANIFEST = "web-manifest.json"
+WEB_CHECKSUMS = "web-sha256.txt"
 
 
 def require_space(directory, additional=0):
@@ -63,7 +68,8 @@ def unpack(stream, dest):
             if remaining < 0:
                 raise ValueError("invalid release entry or size")
             if name.parts[0] not in {"web", "client", "worker"} and str(name) not in {
-                "bin/pm-host", "bin/pm-host.sha256", "release.json", "manifest.json"
+                "bin/pm-host", "bin/pm-host.sha256", "release.json", "manifest.json",
+                WEB_MANIFEST, WEB_CHECKSUMS,
             }:
                 raise ValueError("unexpected release entry")
             require_space(dest_resolved, item.size)
@@ -104,6 +110,86 @@ def _verify_sha256(asset, digest_file):
         raise ValueError(f"digest mismatch: {asset.name}")
 
 
+class WebEntry(HTMLParser):
+    """Check the browser's entry points against Vite's output, ignoring runtime /bootstrap.js."""
+
+    def __init__(self):
+        super().__init__()
+        self.modules = set()
+        self.styles = set()
+        self.preloads = set()
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "script" and attrs.get("type") == "module":
+            self.modules.add(attrs.get("src"))
+        elif tag == "link" and attrs.get("rel") == "stylesheet":
+            self.styles.add(attrs.get("href"))
+        elif tag == "link" and attrs.get("rel") == "modulepreload":
+            self.preloads.add(attrs.get("href"))
+
+
+def check_web_manifest(web, manifest, digests):
+    if not isinstance(manifest, dict) or not all(isinstance(c, dict) for c in manifest.values()):
+        raise ValueError("invalid Web manifest")
+    entry = manifest.get("index.html", {})
+    if (entry.get("isEntry") is not True or not entry.get("css")
+            or not entry.get("dynamicImports")):
+        raise ValueError("missing Web entry, stylesheet or lazy import")
+    for chunk in manifest.values():
+        for key in ("imports", "dynamicImports", "css", "assets"):
+            refs = chunk.get(key, [])
+            if not isinstance(refs, list) or not all(isinstance(ref, str) for ref in refs):
+                raise ValueError(f"invalid Web manifest {key}")
+        for key in (*chunk.get("imports", []), *chunk.get("dynamicImports", [])):
+            dependency = manifest.get(key, {}).get("file")
+            if not isinstance(dependency, str) or not dependency.endswith((".js", ".mjs")):
+                raise ValueError(f"missing Web module: {key}")
+        for name in (chunk.get("file"), *chunk.get("css", []), *chunk.get("assets", [])):
+            if not isinstance(name, str) or not WEB_ASSET.fullmatch(name) or name not in digests:
+                raise ValueError(f"missing Web digest: {name}")
+
+    html = WebEntry()
+    html.feed((web / "index.html").read_text(encoding="utf-8"))
+    html.close()
+    scripts = {"/" + name for name in digests if name.endswith((".js", ".mjs"))}
+    styles = {"/" + name for name in digests if name.endswith(".css")}
+    if ("/" + entry["file"] not in html.modules or not (html.modules | html.preloads) <= scripts
+            or not {"/" + name for name in entry["css"]} <= html.styles <= styles):
+        raise ValueError("Web entry does not match index.html")
+
+
+def check_web_build(target, *, allow_legacy=False):
+    """New uploads require a build receipt. Older installed trees remain restorable."""
+    info = read(target / "release.json")
+    checksums = target / WEB_CHECKSUMS
+    manifest = target / WEB_MANIFEST
+    if (allow_legacy and "web_sha256" not in info
+            and not checksums.exists() and not manifest.exists()):
+        return {}
+    raw = checksums.read_bytes() if checksums.is_file() else b""
+    if not raw or hashlib.sha256(raw).hexdigest() != info.get("web_sha256"):
+        raise ValueError("missing or invalid Web build checksums")
+    digests = {}
+    for line in raw.decode("utf-8").splitlines():
+        digest, _, name = line.partition("  ")
+        if (not DIGEST.fullmatch(digest) or name in digests
+                or (name not in ("index.html", WEB_MANIFEST) and not WEB_ASSET.fullmatch(name))):
+            raise ValueError("invalid Web checksum entry")
+        asset = manifest if name == WEB_MANIFEST else target / "web" / name
+        if not asset.is_file() or not asset.stat().st_size:
+            raise ValueError(f"missing or empty Web asset: {name}")
+        with asset.open("rb") as handle:
+            if hashlib.file_digest(handle, "sha256").hexdigest() != digest:
+                raise ValueError(f"Web digest mismatch: {name}")
+        digests[name] = digest
+    if "index.html" not in digests or WEB_MANIFEST not in digests:
+        raise ValueError("incomplete Web build checksums")
+    del digests[WEB_MANIFEST]
+    check_web_manifest(target / "web", read(manifest), digests)
+    return digests
+
+
 def check_release(path, sha):
     info = read(path / "release.json")
     worker = read(path / "worker/worker-bundle.json")
@@ -112,7 +198,8 @@ def check_release(path, sha):
     client = read(path / "client/client-bundle.json")
     if client["client_version"] != info["client_version"] or "channel" in client:
         raise ValueError("unexpected client bundle")
-    for file in ("web/index.html", "client/install.sh", "client/install.ps1", "client/client.pyz",
+    check_web_build(path)
+    for file in ("client/install.sh", "client/install.ps1", "client/client.pyz",
                  "client/client.pyz.sha256", "bin/pm-host"):
         if not (path / file).stat().st_size:
             raise ValueError(f"empty asset: {file}")
@@ -246,6 +333,38 @@ def check_client_files(prefix, directory, files=CLIENT_FILES):
             raise RuntimeError(f"production content mismatch at {route}")
 
 
+def verify_web(target):
+    digests = check_web_build(target, allow_legacy=True)
+    if not digests:
+        if fetch(PUBLIC + "/") != (target / "web/index.html").read_bytes():
+            raise RuntimeError("production content mismatch at /")
+        return
+
+    # Reuse one connection across chunks. Never follow redirects or accept SPA fallback HTML.
+    host = urlsplit(PUBLIC)
+    connection = http.client.HTTPSConnection if host.scheme == "https" else http.client.HTTPConnection
+    client = connection(host.netloc, timeout=5)
+    try:
+        for name in sorted(digests, key=lambda name: name != "index.html"):
+            route = "/" if name == "index.html" else "/" + name
+            if name.endswith((".js", ".mjs")):
+                allowed = ("text/javascript", "application/javascript")
+            else:
+                allowed = (mimetypes.guess_type(name)[0] or "application/octet-stream",)
+            client.request("GET", route, headers={"Accept-Encoding": "gzip"})
+            with client.getresponse() as response:
+                media = response.getheader("Content-Type", "").partition(";")[0].strip().lower()
+                if response.status != 200 or media not in allowed:
+                    raise RuntimeError(f"unexpected Web response at {route}: {response.status} {media!r}")
+                body = response.read()
+                if response.getheader("Content-Encoding", "").lower() == "gzip":
+                    body = gzip.decompress(body)
+                if hashlib.sha256(body).hexdigest() != digests[name]:
+                    raise RuntimeError(f"production content mismatch at {route}")
+    finally:
+        client.close()
+
+
 def check_root_installer_redirects(origin):
     # Pure-Rust Host redirects root installer entrypoints to the hosted /client/v3/ channel.
     host = urlsplit(origin)
@@ -327,8 +446,7 @@ def verify(component, target):
         check_mcp(target)
         check_github(PUBLIC)
     else:
-        if fetch(PUBLIC + "/") != (target / "web/index.html").read_bytes():
-            raise RuntimeError("production content mismatch at /")
+        verify_web(target)
         hosted = target / "web/client/v3"
         if hosted.is_dir():
             check_client_files("/client/v3", hosted, HOSTED_CLIENT_FILES)
@@ -458,6 +576,8 @@ def receive(command, stream):
             if live_current != sha or host.resolve() != target:
                 raise RuntimeError("refusing assets for an inactive host")
             verify("host", target)
+        # Host upload and assets cutover are separate commands. Check again before switching.
+        check_web_build(target, allow_legacy=True)
         activate("assets", target)
         return
     if action != "host" or previous != current:

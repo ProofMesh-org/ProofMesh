@@ -47,6 +47,7 @@ fi
 tar -xOf "$kit" ./bin/pm-worker | cmp - "$stage/worker/pm-worker"
 cp proofmesh/schema/sql/manifest.json "$stage/"
 cp -R candidate/production-web "$stage/web"
+mv "$stage/web/web-manifest.json" "$stage/web/web-sha256.txt" "$stage/"
 mkdir "$stage/client"
 cp candidate/production-client/{client.pyz,client.pyz.sha256,client-bundle.json,install.sh,install.ps1} "$stage/client/"
 mkdir -p "$stage/web/client/v3"
@@ -119,7 +120,8 @@ digest=$(DOCKER_CONFIG="$work/anonymous" docker buildx imagetools inspect "$IMAG
 [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
 jq --arg engine "$GITHUB_SHA" --arg version "$VERSION" --arg image "$IMAGE" --arg digest "$digest" \
   --arg client_version "$(jq -er .client_version "$stage/client/client-bundle.json")" \
-  --arg channel "$client_commit" '. + {$engine,$version,$image,$digest,$client_version,$channel}' \
+  --arg web_sha256 "$(sha256sum "$stage/web-sha256.txt" | cut -d' ' -f1)" \
+  --arg channel "$client_commit" '. + {$engine,$version,$image,$digest,$client_version,$web_sha256,$channel}' \
   deploy/production/release.json > "$stage/release.json"
 
 require_tip

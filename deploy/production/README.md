@@ -11,6 +11,12 @@ Host 构建还会按同一 Verifier 锁定产出独立的[五档受信验证服�
 3. 核对预发站的设备登录和草稿回执。发布 PR 在两个原生架构上检查稳定版 Client 安装包、Compose、真实 Lean、Mathlib 和 PostgreSQL。amd64 使用待上线的静态 Host，arm64 使用同一提交的原生 Host。CI 里的 GitHub 会话由夹具创建。
 4. 合并后重新检查最终 main 提交。Production 调用核心和 Rust CI，发布任务串行执行。生产接收器先备份数据库，切换 Host，检查运行进程、回环、公网和候选 Client 的只读 MCP 握手。随后用 GitHub App 快进 Client v3-dist，逐个比对五个公开下载，再切换 /client/v3/ 镜像和 Web，并从公网比对实际内容。最后创建同名 Engine tag 和 Latest Release，附带 release.json、Host 归档和 Worker。v2 的 GitHub Release 和 Client 自身版本标签由 Client 仓管理。
 
+## Web 构建与验收
+
+首次使用新格式前，先独立评审并更新固定安装的接收器。Web 作业让 Vite 将模块清单写到 `dist/web-manifest.json`，避免上传时遗漏隐藏目录。`web-sha256.txt` 记录该清单、首页和 `assets/` 下所有文件的构建摘要。打包时把两份清单移到站点目录之外，与 `release.json` 同级，并将摘要清单的 SHA-256 写入回执的 `web_sha256` 字段。
+
+接收新包和切换站点前均校验本地摘要，交叉核对 HTML 入口、样式、静态依赖和懒加载模块。切换后逐项核对首页和构建资源的 HTTP 200、媒体类型及解压后的字节摘要。重定向、替代脚本的 HTML 或过期内容都会使验收失败，沿用现有重试与恢复流程。验收覆盖 Vite 构建产物，保留独立注入的 `/bootstrap.js`。没有 Web 清单和回执字段的历史安装目录仍可按原有首页及安装器检查恢复，新上传的包必须带齐清单。
+
 ## 首次启用前
 
 以下配置独立于合并到 dev 的操作。先在隔离环境演练成功、失败和重跑。生产环境使用下文独立的 `/opt/proofmesh/production` 目录布局与 `receive.py`，勿原地套用预发部署脚本。
