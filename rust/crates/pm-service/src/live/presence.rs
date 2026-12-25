@@ -53,6 +53,26 @@ impl<R, S> LiveService<R, S> {
     }
 }
 
+/// `admin` is a strict superset of `planner` everywhere in ProofMesh, so
+/// `admin`-only online presence belongs in the planner/operator online bucket
+/// rather than being silently omitted from `online.total_nodes` and leaderboards.
+pub(super) fn is_planner_presence(p: &MemberPresenceRecord) -> bool {
+    p.roles.iter().any(|r| r == "planner" || r == "admin")
+        || (p.roles.is_empty() && matches!(p.role.as_str(), "planner" | "admin"))
+}
+
+/// Canonicalize exploration operators to member keys (matching `contribution.rs`
+/// and active lease aggregation) so slotted/whitespace operators do not double-
+/// count against `planners`/`provers` or miss leaderboard `online` lookups.
+pub(super) fn canonical_researchers(raw: &ClusterLiveRaw) -> BTreeSet<String> {
+    raw.researchers
+        .iter()
+        .map(|r| pm_domain::canonical_member(r))
+        .filter(|r| !r.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
 /// Online member union consistent with full snapshot `online.total_nodes` and
 /// `online.provers` (`planners ∪ provers ∪ researchers`).
 pub(super) fn online_member_union(
@@ -61,12 +81,12 @@ pub(super) fn online_member_union(
 ) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for p in &raw.presence {
-        if p.roles.iter().any(|r| r == "planner") {
+        if is_planner_presence(p) {
             out.insert(p.member_key.clone());
         }
     }
     out.extend(prover_keys.iter().cloned());
-    out.extend(raw.researchers.iter().cloned());
+    out.extend(canonical_researchers(raw));
     out
 }
 
@@ -75,19 +95,22 @@ pub(super) fn online_member_union(
 pub(super) fn legacy_online_members(raw: &ClusterLiveRaw) -> BTreeSet<String> {
     let mut members: BTreeSet<String> = BTreeSet::new();
     for p in &raw.presence {
-        if p.roles
-            .iter()
-            .any(|role| role == "planner" || role == "prover")
+        if is_planner_presence(p)
+            || p.roles.iter().any(|role| role == "prover")
+            || (p.roles.is_empty() && p.role == "prover")
         {
             members.insert(p.member_key.clone());
         }
     }
     for lease in &raw.active_leases {
         if let Some(owner) = lease.claimed_by.as_deref().or(lease.member_key.as_deref()) {
-            members.insert(owner.split(':').next().unwrap_or(owner).trim().to_string());
+            let member = pm_domain::canonical_member(owner);
+            if !member.is_empty() {
+                members.insert(member.to_string());
+            }
         }
     }
-    members.extend(raw.researchers.iter().cloned());
+    members.extend(canonical_researchers(raw));
     members
 }
 
