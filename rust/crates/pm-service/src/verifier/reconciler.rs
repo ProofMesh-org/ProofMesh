@@ -196,9 +196,16 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             payload["error_code"] = json!(code);
         }
         let result_json = payload.to_string();
+        let refund_verify_attempt = job.operation == "verify_draft";
         let updated = self
             .repo
-            .complete_external_job(&job.job_id, &job.verifier_request_json, &result_json, now)
+            .complete_external_job(
+                &job.job_id,
+                &job.verifier_request_json,
+                &result_json,
+                refund_verify_attempt,
+                now,
+            )
             .await
             .map_err(DataError::into_domain)?
             .unwrap_or(job);
@@ -357,12 +364,15 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 if let Some(wid) = worker_id {
                     payload["verifier_worker_id"] = json!(wid);
                 }
+                let refund_verify_attempt =
+                    job.operation == "verify_draft" && !compiler_checked && retryable;
                 let updated = self
                     .repo
                     .complete_external_job(
                         &job.job_id,
                         &job.verifier_request_json,
                         &payload.to_string(),
+                        refund_verify_attempt,
                         now,
                     )
                     .await
@@ -545,12 +555,14 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     result_val["verifier_worker_id"] = json!(wid);
                 }
                 let result_json = result_val.to_string();
+                let refund_verify_attempt = is_draft && !compiler_checked && retryable;
                 let updated = self
                     .repo
                     .complete_external_job(
                         &job.job_id,
                         &job.verifier_request_json,
                         &result_json,
+                        refund_verify_attempt,
                         now,
                     )
                     .await

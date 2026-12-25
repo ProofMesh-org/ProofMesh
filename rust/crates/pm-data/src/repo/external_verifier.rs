@@ -94,11 +94,16 @@ pub trait ExternalVerifierRepository: Send + Sync {
 
     async fn touch_external_job(&self, job_id: &str, now: f64) -> Result<(), DataError>;
 
+    /// Atomically settles a pending `external_verification_jobs` row (`pending: TRUE -> FALSE`)
+    /// when `verifier_request_json` matches `expected_request_json`, records the audit run, and
+    /// when `refund_verify_attempt` is `true` on a `verify_draft` job that actually transitioned
+    /// from pending, decrements `nodes.verify_attempts_used` fenced to `(node_id, lease_epoch)`.
     async fn complete_external_job(
         &self,
         job_id: &str,
         expected_request_json: &str,
         result_json: &str,
+        refund_verify_attempt: bool,
         now: f64,
     ) -> Result<Option<ExternalVerificationJobRecord>, DataError>;
 
@@ -292,9 +297,18 @@ impl ExternalVerifierRepository for PgRepositories {
         job_id: &str,
         expected_request_json: &str,
         result_json: &str,
+        refund_verify_attempt: bool,
         now: f64,
     ) -> Result<Option<ExternalVerificationJobRecord>, DataError> {
-        mcp_jobs::complete_external_job(self, job_id, expected_request_json, result_json, now).await
+        mcp_jobs::complete_external_job(
+            self,
+            job_id,
+            expected_request_json,
+            result_json,
+            refund_verify_attempt,
+            now,
+        )
+        .await
     }
 
     async fn commit_verified_proof_and_complete_job(

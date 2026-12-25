@@ -639,7 +639,7 @@ async fn distinguishes_not_found_queued_running_succeeded_failed() {
         "errors": ["type mismatch in glue"]
     })
     .to_string();
-    repo.complete_external_job(&f_job, "{}", &fail_json, NOW + 20.0)
+    repo.complete_external_job(&f_job, "{}", &fail_json, false, NOW + 20.0)
         .await
         .unwrap()
         .expect("failed job settled");
@@ -842,6 +842,7 @@ async fn cross_member_agent_and_operation_key_isolation() {
         "{}",
         &json!({"ok": false, "execution_class": "PROOF_REJECTED", "error": "bob failed"})
             .to_string(),
+        false,
         NOW + 20.0,
     )
     .await
@@ -1218,6 +1219,7 @@ async fn later_submissions_and_new_epochs_never_overwrite_prior_results() {
     repo.complete_external_job(
         &a_job, "{}",
         &json!({"ok": false, "execution_class": "PROOF_REJECTED", "retryable": false, "error": "first attempt rejected"}).to_string(),
+        false,
         NOW + 15.0,
     )
     .await
@@ -1315,6 +1317,7 @@ async fn later_submissions_and_new_epochs_never_overwrite_prior_results() {
     repo.complete_external_job(
         &old_epoch_job, "{}",
         &json!({"ok": false, "execution_class": "TRANSPORT", "retryable": true, "error": "epoch 3 timeout"}).to_string(),
+        false,
         NOW + 15.0,
     )
     .await
@@ -1490,6 +1493,7 @@ async fn receipt_priority_and_receipt_only_and_same_sub_id_across_nodes() {
     repo.complete_external_job(
         &pri_job, "{}",
         &json!({"ok": false, "execution_class": "PROOF_REJECTED", "retryable": false, "error": "stale failure after commit"}).to_string(),
+        false,
         NOW + 30.0,
     )
     .await
@@ -1638,6 +1642,7 @@ async fn receipt_priority_and_receipt_only_and_same_sub_id_across_nodes() {
         "{}",
         &json!({"ok": false, "execution_class": "PROOF_REJECTED", "error": "node y failed"})
             .to_string(),
+        false,
         NOW + 20.0,
     )
     .await
@@ -1748,6 +1753,7 @@ async fn query_is_strictly_read_only_and_never_polls_or_writes() {
     repo.complete_external_job(
         &f_job, "{}",
         &json!({"ok": false, "execution_class": "ENV_FAULT", "retryable": true, "error": "env fault"}).to_string(),
+        false,
         NOW + 20.0,
     )
     .await
@@ -2011,6 +2017,7 @@ async fn auto_close_settles_only_the_current_plan_and_keeps_the_original_receipt
                 &id,
                 &job.verifier_request_json,
                 r#"{"ok":false,"execution_class":"ENV_FAULT"}"#,
+                false,
                 NOW + 3.,
             )
             .await

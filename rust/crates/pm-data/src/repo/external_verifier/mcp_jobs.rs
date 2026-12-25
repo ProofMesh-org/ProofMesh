@@ -360,6 +360,7 @@ pub(super) async fn complete_external_job(
     job_id: &str,
     expected_request_json: &str,
     result_json: &str,
+    refund_verify_attempt: bool,
     now: f64,
 ) -> Result<Option<ExternalVerificationJobRecord>, DataError> {
     let mut tx = repo.pool.begin_read_write().await?;
@@ -381,6 +382,17 @@ pub(super) async fn complete_external_job(
         .await?
     {
         let settled = decode_external_job(&row)?;
+        if refund_verify_attempt && settled.operation == "verify_draft" {
+            sqlx::query(
+                "UPDATE nodes
+                 SET verify_attempts_used = GREATEST(0, verify_attempts_used - 1)
+                 WHERE node_id = $1 AND lease_epoch = $2",
+            )
+            .bind(&settled.node_id)
+            .bind(settled.lease_epoch)
+            .execute(&mut *tx)
+            .await?;
+        }
         record_external_verification_run(
             &mut tx,
             &settled,

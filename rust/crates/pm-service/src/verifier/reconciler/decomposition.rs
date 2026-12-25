@@ -111,6 +111,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     &job.job_id,
                     &job.verifier_request_json,
                     &result.to_string(),
+                    false,
                     now,
                 )
                 .await

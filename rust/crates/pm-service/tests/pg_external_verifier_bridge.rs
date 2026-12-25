@@ -119,6 +119,15 @@ impl RecordingTrustedApi {
             receipt_json: json!({"worker_id": "w-test-1", "detail": "recorded verdict"}),
         };
     }
+
+    fn set_draft_completed(&self, outcome: &str, failure_class: Option<&str>, detail: &str) {
+        *self.poll_result.lock().unwrap() = TrustedJobStatus::DraftCompleted {
+            outcome: outcome.into(),
+            failure_class: failure_class.map(str::to_string),
+            detail: Some(detail.into()),
+            worker_id: Some("w-draft-1".into()),
+        };
+    }
 }
 
 #[async_trait]
@@ -250,7 +259,7 @@ impl BridgeRig {
         let job = self.repo.get_external_job(job_id).await.unwrap().unwrap();
         let settled = self
             .repo
-            .complete_external_job(job_id, &job.verifier_request_json, result, now)
+            .complete_external_job(job_id, &job.verifier_request_json, result, false, now)
             .await
             .unwrap()
             .unwrap();
@@ -548,6 +557,7 @@ async fn stale_epoch_bridge_receipt_settles_lease_conflict_without_overwriting_n
             &stored_old.job_id,
             &stored_old.verifier_request_json,
             "{\"ok\":true}",
+            false,
             T0 + 51.0,
         )
         .await
@@ -1025,6 +1035,162 @@ async fn mcp_implicit_submission_dedup_retryable_resubmission_budget_and_abort()
         r.verify_attempts_used("n-abort").await,
         0,
         "abort_reserved_external_job rolls back verify_attempts_used"
+    );
+
+    r.finish().await;
+}
+
+#[tokio::test]
+async fn verify_draft_infra_fault_refunds_budget_end_to_end_with_replay_and_epoch_fence() {
+    let Some(r) = rig().await else {
+        return;
+    };
+    r.task("t-763").await;
+    r.open_node("t-763", "n-763").await;
+    let l1 = r.claim("n-763", "Ada:1", "Ada", T0, 600.0).await;
+    sqlx::query("UPDATE nodes SET max_verify_attempts = 1 WHERE node_id = 'n-763'")
+        .execute(r.pool.pool())
+        .await
+        .unwrap();
+    let service = r.mcp_service();
+    let ada = prover_session("Ada", "1");
+
+    // 1. Dispatch verify_draft (via submit_proof mode=draft) -> consumes the sole attempt (1/1).
+    let mut draft_args = mcp_submit_args("n-763", "Ada:1", "by decide", None, None);
+    draft_args["mode"] = json!("draft");
+    let first = assert_tool_ok_json(
+        &mcp_call_tool(&service, &ada, "submit_proof", draft_args.clone(), T0 + 1.0).await,
+    );
+    let first_job_id = first["job_id"].as_str().unwrap().to_string();
+    assert_eq!(r.verify_attempts_used("n-763").await, 1);
+
+    // 2. Reconcile non-compiler-checked infra_fault -> refunds verify_attempts_used back to 0.
+    r.api.set_draft_completed(
+        "infra_fault",
+        Some("environment"),
+        "lean::exception: failed to create thread",
+    );
+    let settled1 = r
+        .bridge
+        .poll_mcp_job(&first_job_id, T0 + 5.0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!settled1.pending);
+    let res1: Value = serde_json::from_str(settled1.result_json.as_deref().unwrap()).unwrap();
+    assert_eq!(res1["compiler_checked"], false);
+    assert_eq!(res1["retryable"], true);
+    assert_eq!(res1["execution_class"], "ENV_FAULT");
+    assert_eq!(
+        r.verify_attempts_used("n-763").await,
+        0,
+        "infra_fault must refund verify_attempts_used so max_verify_attempts=1 can retry"
+    );
+
+    // 3. Prover retries the exact same draft under max_verify_attempts=1 -> succeeds and uses 1/1.
+    let second = assert_tool_ok_json(
+        &mcp_call_tool(&service, &ada, "submit_proof", draft_args.clone(), T0 + 6.0).await,
+    );
+    let second_job_id = second["job_id"].as_str().unwrap().to_string();
+    assert_ne!(second_job_id, first_job_id);
+    assert_eq!(r.verify_attempts_used("n-763").await, 1);
+
+    // 4. Replaying the already-settled first infra_fault job (both via bridge and directly via repo)
+    //    must NOT double-refund the second draft's attempt.
+    let _ = r
+        .bridge
+        .poll_mcp_job(&first_job_id, T0 + 7.0)
+        .await
+        .unwrap()
+        .unwrap();
+    let stored_first = r
+        .repo
+        .get_external_job(&first_job_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let _ = r
+        .repo
+        .complete_external_job(
+            &stored_first.job_id,
+            &stored_first.verifier_request_json,
+            r#"{"ok":false,"compiler_checked":false,"retryable":true}"#,
+            true,
+            T0 + 8.0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        r.verify_attempts_used("n-763").await,
+        1,
+        "idempotent replay of settled infra_fault must not double-refund"
+    );
+
+    // 5. Compiler-checked PROOF_REJECTED on second draft consumes the attempt (no refund),
+    //    so a third draft is blocked by max_verify_attempts=1.
+    r.api
+        .set_draft_completed("failed", None, "type mismatch in tactic");
+    let settled2 = r
+        .bridge
+        .poll_mcp_job(&second_job_id, T0 + 9.0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!settled2.pending);
+    let res2: Value = serde_json::from_str(settled2.result_json.as_deref().unwrap()).unwrap();
+    assert_eq!(res2["compiler_checked"], true);
+    assert_eq!(res2["execution_class"], "PROOF_REJECTED");
+    assert_eq!(r.verify_attempts_used("n-763").await, 1);
+
+    let mut third_args = mcp_submit_args("n-763", "Ada:1", "by simp", None, None);
+    third_args["mode"] = json!("draft");
+    let budget_err = assert_tool_error_text(
+        &mcp_call_tool(&service, &ada, "submit_proof", third_args, T0 + 10.0).await,
+    );
+    assert!(budget_err.contains("max_verify_attempts"), "{budget_err}");
+
+    // 6. Stale lease_epoch infra_fault receipt must NOT decrement a new claimant's verify_attempts_used.
+    r.open_node("t-763", "n-763-epoch").await;
+    let old_lease = r.claim("n-763-epoch", "Ada:1", "Ada", T0, 60.0).await;
+    let mut old_draft = mcp_submit_args("n-763-epoch", "Ada:1", "by decide", None, None);
+    old_draft["mode"] = json!("draft");
+    let old_job = assert_tool_ok_json(
+        &mcp_call_tool(&service, &ada, "submit_proof", old_draft, T0 + 1.0).await,
+    );
+    let old_job_id = old_job["job_id"].as_str().unwrap().to_string();
+    assert_eq!(r.verify_attempts_used("n-763-epoch").await, 1);
+
+    // Expire Ada's lease, Bob claims a new lease_epoch and spends 1 draft attempt.
+    let new_lease = r
+        .claim("n-763-epoch", "Bob:1", "Bob", T0 + 20_000.0, 600.0)
+        .await;
+    assert_eq!(new_lease.lease_epoch, old_lease.lease_epoch + 1);
+    assert_eq!(l1.lease_epoch, 1);
+    let bob = prover_session("Bob", "1");
+    let mut bob_draft = mcp_submit_args("n-763-epoch", "Bob:1", "by rfl", None, None);
+    bob_draft["mode"] = json!("draft");
+    let _bob_job = assert_tool_ok_json(
+        &mcp_call_tool(&service, &bob, "submit_proof", bob_draft, T0 + 20_001.0).await,
+    );
+    assert_eq!(r.verify_attempts_used("n-763-epoch").await, 1);
+
+    // Now Ada's stale epoch-1 draft settles with infra_fault -> Bob's epoch-2 count stays 1!
+    r.api.set_draft_completed(
+        "infra_fault",
+        Some("environment"),
+        "stale epoch worker fault",
+    );
+    let stale_settled = r
+        .bridge
+        .poll_mcp_job(&old_job_id, T0 + 20_002.0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!stale_settled.pending);
+    assert_eq!(
+        r.verify_attempts_used("n-763-epoch").await,
+        1,
+        "stale infra_fault from old lease_epoch must not decrement new lease's verify_attempts_used"
     );
 
     r.finish().await;
