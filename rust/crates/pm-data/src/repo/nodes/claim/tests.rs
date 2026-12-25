@@ -155,3 +155,143 @@ fn checkpoint_keep_lease_extends_without_shrinking_and_respects_deadlines() {
     );
     assert_eq!(blank_bounded, t0 + 600.0);
 }
+
+#[test]
+fn failure_transition_records_first_false_corroborates_second_family_and_respects_versions() {
+    use handoff::{compute_failure_transition, normalize_model_family};
+
+    assert_eq!(normalize_model_family(""), None);
+    assert_eq!(normalize_model_family("  "), None);
+    assert_eq!(normalize_model_family("unknown"), None);
+    assert_eq!(normalize_model_family(" UNKNOWN "), None);
+    assert_eq!(
+        normalize_model_family(" Claude "),
+        Some("claude".to_string())
+    );
+
+    // First STATEMENT_FALSE records normalized family & version, releases to OPEN, closes FAILED_FALSE.
+    let (fam, first) =
+        compute_failure_transition("STATEMENT_FALSE", true, 1, " Claude ", None, None, None);
+    assert_eq!(fam.as_deref(), Some("claude"));
+    assert_eq!(first.next_status, "OPEN");
+    assert_eq!(first.next_first_false_family.as_deref(), Some("claude"));
+    assert_eq!(first.next_first_false_version, Some(1));
+    assert_eq!(first.session_outcome, "FAILED_FALSE");
+    assert!(!first.corroborated_false);
+
+    // Same family on same version does NOT trigger NEEDS_REPLAN.
+    let (_, same) = compute_failure_transition(
+        "STATEMENT_FALSE",
+        true,
+        1,
+        "CLAUDE",
+        None,
+        Some("claude"),
+        Some(1),
+    );
+    assert_eq!(same.next_status, "OPEN");
+    assert_eq!(same.next_first_false_family.as_deref(), Some("claude"));
+    assert_eq!(same.next_first_false_version, Some(1));
+    assert_eq!(same.session_outcome, "FAILED_FALSE");
+    assert!(!same.corroborated_false);
+
+    // Unknown family does NOT corroborate and preserves prior first_false_family.
+    let (unk_fam, unk) = compute_failure_transition(
+        "STATEMENT_FALSE",
+        true,
+        1,
+        "unknown",
+        Some("unknown"),
+        Some("claude"),
+        Some(1),
+    );
+    assert_eq!(unk_fam, None);
+    assert_eq!(unk.next_status, "OPEN");
+    assert_eq!(unk.next_first_false_family.as_deref(), Some("claude"));
+    assert_eq!(unk.next_first_false_version, Some(1));
+    assert_eq!(unk.session_outcome, "FAILED_FALSE");
+    assert!(!unk.corroborated_false);
+
+    // Different family (including fallback from node.model_family) corroborates -> NEEDS_REPLAN.
+    let (fb_fam, second) = compute_failure_transition(
+        "STATEMENT_FALSE",
+        true,
+        1,
+        "unknown",
+        Some("GPT"),
+        Some("claude"),
+        Some(1),
+    );
+    assert_eq!(fb_fam.as_deref(), Some("gpt"));
+    assert_eq!(second.next_status, "NEEDS_REPLAN");
+    assert_eq!(second.next_first_false_family.as_deref(), Some("claude"));
+    assert_eq!(second.next_first_false_version, Some(1));
+    assert_eq!(second.session_outcome, "FAILED_FALSE");
+    assert!(second.corroborated_false);
+
+    // Stale first_false_version from prior version starts fresh instead of triggering NEEDS_REPLAN.
+    let (_, stale) = compute_failure_transition(
+        "STATEMENT_FALSE",
+        true,
+        2,
+        "gpt",
+        None,
+        Some("claude"),
+        Some(1),
+    );
+    assert_eq!(stale.next_status, "OPEN");
+    assert_eq!(stale.next_first_false_family.as_deref(), Some("gpt"));
+    assert_eq!(stale.next_first_false_version, Some(2));
+    assert_eq!(stale.session_outcome, "FAILED_FALSE");
+    assert!(!stale.corroborated_false);
+
+    // release=false records first_false_family on first claim while keeping LEASED;
+    // second family with release=false keeps LEASED and preserves original first_false_family.
+    let (_, keep_first) =
+        compute_failure_transition("STATEMENT_FALSE", false, 1, "claude", None, None, None);
+    assert_eq!(keep_first.next_status, "LEASED");
+    assert_eq!(
+        keep_first.next_first_false_family.as_deref(),
+        Some("claude")
+    );
+    assert_eq!(keep_first.next_first_false_version, Some(1));
+    assert!(keep_first.update_false_claim_on_keep_lease);
+
+    let (_, keep_second) = compute_failure_transition(
+        "STATEMENT_FALSE",
+        false,
+        1,
+        "gpt",
+        None,
+        Some("claude"),
+        Some(1),
+    );
+    assert_eq!(keep_second.next_status, "LEASED");
+    assert_eq!(
+        keep_second.next_first_false_family.as_deref(),
+        Some("claude")
+    );
+    assert!(!keep_second.update_false_claim_on_keep_lease);
+
+    // Non-falsification failure classes keep outcome='FAILED' and never touch first_false_* or NEEDS_REPLAN.
+    for class in [
+        "LOCAL_STUCK",
+        "TACTIC_TIMEOUT",
+        "HYPOTHESIS_WEAK",
+        "MISSING_HYPOTHESIS",
+        "MISSING_MATHLIB_LEMMA",
+        "OOM_BLOWUP",
+    ] {
+        let (_, non_false) =
+            compute_failure_transition(class, true, 1, "gpt", None, Some("claude"), Some(1));
+        assert_eq!(non_false.next_status, "OPEN", "{class}");
+        assert_eq!(
+            non_false.next_first_false_family.as_deref(),
+            Some("claude"),
+            "{class}"
+        );
+        assert_eq!(non_false.next_first_false_version, Some(1), "{class}");
+        assert_eq!(non_false.session_outcome, "FAILED", "{class}");
+        assert!(!non_false.corroborated_false, "{class}");
+    }
+}
