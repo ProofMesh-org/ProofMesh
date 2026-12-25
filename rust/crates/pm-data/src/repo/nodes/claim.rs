@@ -12,9 +12,9 @@ pub(super) use handoff::{record_or_replay_submission_receipt, report_failure, sa
 pub(super) use lease::{get_lease_status, list_active_leases, list_open_nodes, renew_lease};
 pub(super) use notes::{list_notes, lock_nodes_ascending, post_note, report_presence};
 use sql::{
-    apply_claim_budgets, claim_next_node_batch, COUNT_UNSATISFIED_DEPS,
-    EXPIRE_ACTIVE_SESSION_FOR_NODE, FORCE_RELEASE_ACTIVE_SESSION_FOR_NODE, HAS_ACTIVE_CHILD,
-    LOCK_NODE_WITH_TASK,
+    apply_claim_budgets, select_next_claim_candidate_batch, update_claimed_next_node,
+    COUNT_UNSATISFIED_DEPS, EXPIRE_ACTIVE_SESSION_FOR_NODE, FORCE_RELEASE_ACTIVE_SESSION_FOR_NODE,
+    HAS_ACTIVE_CHILD, LOCK_NODE_FOR_CLAIM, LOCK_TASK_FOR_CLAIM_SHARE,
 };
 
 use super::{
@@ -103,6 +103,24 @@ pub(super) fn compute_checkpoint_keep_lease_expiry(
     next_expiry
 }
 
+pub(super) fn task_matches_claim_policy(
+    task_status: &str,
+    dispatch_enabled: i32,
+    tags_raw: &str,
+    required_tags: &[String],
+) -> Result<bool, DataError> {
+    if task_status != "ACTIVE" || dispatch_enabled == 0 {
+        return Ok(false);
+    }
+    if required_tags.is_empty() {
+        return Ok(true);
+    }
+    let tags = decode_json_vec(tags_raw)?;
+    Ok(required_tags
+        .iter()
+        .all(|required| tags.iter().any(|tag| tag == required)))
+}
+
 pub(super) async fn claim_node(
     repo: &PgRepositories,
     req: &ClaimNodeRequest,
@@ -125,8 +143,10 @@ pub(super) async fn claim_node(
         )
         .await?;
     }
-    // Lock ONLY the target node row (no global schema advisory lock).
-    let row = sqlx::query(LOCK_NODE_WITH_TASK)
+    // Lock the target `nodes` row first, then `tasks` FOR SHARE in canonical
+    // `prover_instances -> nodes -> tasks` order so concurrent pause/archive
+    // writes serialize cleanly without AB-BA deadlock.
+    let row = sqlx::query(LOCK_NODE_FOR_CLAIM)
         .bind(&req.node_id)
         .fetch_optional(&mut *tx)
         .await?;
@@ -135,8 +155,13 @@ pub(super) async fn claim_node(
     };
 
     let task_id: String = row.try_get("task_id")?;
-    let task_status: String = row.try_get("task_status")?;
-    let dispatch_enabled: i32 = row.try_get("dispatch_enabled")?;
+    let task_row = sqlx::query(LOCK_TASK_FOR_CLAIM_SHARE)
+        .bind(&task_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| DataError::NotFound(format!("task {task_id}")))?;
+    let task_status: String = task_row.try_get("status")?;
+    let dispatch_enabled: i32 = task_row.try_get("dispatch_enabled")?;
     let node_status: String = row.try_get("status")?;
     let dispatch_paused: i32 = row.try_get("dispatch_paused")?;
     let version: i32 = row.try_get("version")?;
@@ -328,32 +353,8 @@ pub(super) async fn claim_next_node(
     req: &ClaimNextNodeRequest,
 ) -> Result<Option<ClaimedNodeLease>, DataError> {
     let started = Instant::now();
-    let mut tx = repo.pool.begin_read_write().await?;
-    if crate::repo::account::member_removed(&mut tx, &req.member_key).await? {
-        return Err(DataError::Conflict("member removed".into()));
-    }
-    let policy = current_schedule_policy(&mut tx, req.now).await?;
-    if policy.mode == "pause" {
-        tx.commit().await?;
-        return Ok(None);
-    }
-    super::member_quota::enforce_claim_gates(
-        &mut tx,
-        &req.member_key,
-        &req.agent_id,
-        req.max_active_leases_per_member,
-        req.now,
-    )
-    .await?;
-    let mut task_ids = req.task_ids.as_deref();
-    if let ("focus", Some(focused)) = (policy.mode.as_str(), policy.task_id.as_ref()) {
-        if task_ids.is_some_and(|ids| !ids.contains(focused)) {
-            tx.commit().await?;
-            return Ok(None);
-        }
-        task_ids = Some(std::slice::from_ref(focused));
-    }
-
+    let mut exclude_task_ids = req.exclude_task_ids.clone();
+    let skeleton_only = req.allowed_tiers.as_slice() == ["C"];
     let next_expiry = req.now + req.lease_ttl_seconds;
     let (lease_expiry, init_deadline) = initial_claim_expiries(
         req.now,
@@ -362,90 +363,161 @@ pub(super) async fn claim_next_node(
         false,
     );
 
-    let skeleton_only = req.allowed_tiers.as_slice() == ["C"];
-    let mut row = None;
-    for batch in req.candidates.chunks(CLAIM_CANDIDATE_BATCH_SIZE) {
-        row = claim_next_node_batch(
+    loop {
+        let mut tx = repo.pool.begin_read_write().await?;
+        if crate::repo::account::member_removed(&mut tx, &req.member_key).await? {
+            return Err(DataError::Conflict("member removed".into()));
+        }
+        let policy = current_schedule_policy(&mut tx, req.now).await?;
+        if policy.mode == "pause" {
+            tx.commit().await?;
+            return Ok(None);
+        }
+        super::member_quota::enforce_claim_gates(
             &mut tx,
-            batch,
+            &req.member_key,
+            &req.agent_id,
+            req.max_active_leases_per_member,
+            req.now,
+        )
+        .await?;
+        let mut task_ids = req.task_ids.as_deref();
+        if let ("focus", Some(focused)) = (policy.mode.as_str(), policy.task_id.as_ref()) {
+            if task_ids.is_some_and(|ids| !ids.contains(focused))
+                || exclude_task_ids.iter().any(|id| id == focused)
+            {
+                tx.commit().await?;
+                return Ok(None);
+            }
+            task_ids = Some(std::slice::from_ref(focused));
+        }
+
+        let mut candidate = None;
+        for batch in req.candidates.chunks(CLAIM_CANDIDATE_BATCH_SIZE) {
+            candidate = select_next_claim_candidate_batch(
+                &mut tx,
+                batch,
+                req,
+                task_ids,
+                &exclude_task_ids,
+                skeleton_only,
+            )
+            .await?;
+            if candidate.is_some() {
+                break;
+            }
+        }
+        let Some(candidate) = candidate else {
+            tx.commit().await?;
+            return Ok(None);
+        };
+
+        let node_id: String = candidate.try_get("node_id")?;
+        let task_id: String = candidate.try_get("task_id")?;
+        let version: i32 = candidate.try_get("version")?;
+        let lease_epoch: i32 = candidate.try_get("lease_epoch")?;
+
+        // Lock `tasks` FOR SHARE strictly AFTER locking `nodes` (`nodes -> tasks`)
+        // to fence against concurrent task pause, archive, or tag changes before
+        // mutating `nodes`. If the task became ineligible, roll back to release
+        // all locks cleanly and retry excluding `task_id`.
+        let task_row = sqlx::query(LOCK_TASK_FOR_CLAIM_SHARE)
+            .bind(&task_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let task_eligible = match task_row {
+            Some(row) => {
+                let status: String = row.try_get("status")?;
+                let dispatch_enabled: i32 = row.try_get("dispatch_enabled")?;
+                let tags_raw: String = row.try_get("tags")?;
+                task_matches_claim_policy(&status, dispatch_enabled, &tags_raw, &req.required_tags)?
+            }
+            None => false,
+        };
+        if !task_eligible {
+            tx.rollback().await?;
+            if exclude_task_ids.iter().any(|id| id == &task_id) {
+                return Ok(None);
+            }
+            exclude_task_ids.push(task_id);
+            continue;
+        }
+
+        let row = update_claimed_next_node(
+            &mut tx,
+            &node_id,
+            version,
+            lease_epoch,
             req,
-            task_ids,
-            skeleton_only,
             lease_expiry,
             init_deadline,
         )
+        .await?
+        .ok_or_else(|| DataError::Conflict("concurrent modification on target node".into()))?;
+        let row = apply_claim_budgets(
+            &mut tx,
+            row,
+            req.now,
+            req.available_minutes,
+            req.max_verify_attempts,
+        )
         .await?;
-        if row.is_some() {
-            break;
-        }
-    }
-    let Some(row) = row else {
+        let lease = decode_claimed_lease(&row)?;
+        // The preview treats expired leases as OPEN. End the previous contribution
+        // epoch before inserting the newly claimed active session.
+        sqlx::query(EXPIRE_ACTIVE_SESSION_FOR_NODE)
+            .bind(req.now)
+            .bind(&lease.node_id)
+            .bind(lease.lease_epoch - 1)
+            .execute(&mut *tx)
+            .await?;
+        crate::summary_changes::touch_node_summary_change(&mut tx, &lease.node_id, &lease.task_id)
+            .await?;
+
+        sqlx::query(INSERT_CONTRIBUTION_SESSION)
+            .bind(&lease.task_id)
+            .bind(&lease.node_id)
+            .bind(lease.version)
+            .bind(lease.lease_epoch)
+            .bind(&req.agent_id)
+            .bind(&req.member_key)
+            .bind(&req.model_id)
+            .bind(&req.model_family)
+            .bind(&req.harness)
+            .bind(&req.harness_version)
+            .bind(req.now)
+            .execute(&mut *tx)
+            .await?;
+
+        emit_notify(
+            &mut tx,
+            &repo.notify_channel,
+            &format!("node_claimed:{}", lease.node_id),
+        )
+        .await?;
         tx.commit().await?;
-        return Ok(None);
-    };
-    let row = apply_claim_budgets(
-        &mut tx,
-        row,
-        req.now,
-        req.available_minutes,
-        req.max_verify_attempts,
-    )
-    .await?;
-    let lease = decode_claimed_lease(&row)?;
-    // The preview treats expired leases as OPEN. End the previous contribution
-    // epoch before inserting the newly claimed active session.
-    sqlx::query(EXPIRE_ACTIVE_SESSION_FOR_NODE)
-        .bind(req.now)
-        .bind(&lease.node_id)
-        .bind(lease.lease_epoch - 1)
-        .execute(&mut *tx)
-        .await?;
-    crate::summary_changes::touch_node_summary_change(&mut tx, &lease.node_id, &lease.task_id)
-        .await?;
-
-    sqlx::query(INSERT_CONTRIBUTION_SESSION)
-        .bind(&lease.task_id)
-        .bind(&lease.node_id)
-        .bind(lease.version)
-        .bind(lease.lease_epoch)
-        .bind(&req.agent_id)
-        .bind(&req.member_key)
-        .bind(&req.model_id)
-        .bind(&req.model_family)
-        .bind(&req.harness)
-        .bind(&req.harness_version)
-        .bind(req.now)
-        .execute(&mut *tx)
-        .await?;
-
-    emit_notify(
-        &mut tx,
-        &repo.notify_channel,
-        &format!("node_claimed:{}", lease.node_id),
-    )
-    .await?;
-    tx.commit().await?;
-    if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
-        let ev = CheckpointEvent::new("data", "prover_mcp", "mcp.claim.done")
-            .outcome(CheckpointOutcome::Ok)
-            .elapsed_ms(started.elapsed().as_secs_f64() * 1000.0)
-            .task_id(Some(lease.task_id.as_str()))
-            .node_id(Some(lease.node_id.as_str()))
-            .lease_epoch(Some(lease.lease_epoch))
-            .member_id(Some(req.member_key.as_str()))
-            .transition(Some("OPEN"), Some("LEASED"))
-            .anomaly_if(
-                init_deadline.is_some_and(|dl| lease.lease_expires_at > dl + 1.0),
-                "init_deadline_uncapped",
-            )
-            .detail_kv("mode", json!("claim_next_node"))
-            .detail_kv("schedule_mode", json!(policy.mode))
-            .detail_kv("next_expiry", json!(lease_expiry))
-            .detail_kv("init_deadline", json!(init_deadline));
-        tracing::info!(
-            target: CHECKPOINT_TARGET,
-            checkpoint_json = %ev.to_json_line()
-        );
+        if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
+            let ev = CheckpointEvent::new("data", "prover_mcp", "mcp.claim.done")
+                .outcome(CheckpointOutcome::Ok)
+                .elapsed_ms(started.elapsed().as_secs_f64() * 1000.0)
+                .task_id(Some(lease.task_id.as_str()))
+                .node_id(Some(lease.node_id.as_str()))
+                .lease_epoch(Some(lease.lease_epoch))
+                .member_id(Some(req.member_key.as_str()))
+                .transition(Some("OPEN"), Some("LEASED"))
+                .anomaly_if(
+                    init_deadline.is_some_and(|dl| lease.lease_expires_at > dl + 1.0),
+                    "init_deadline_uncapped",
+                )
+                .detail_kv("mode", json!("claim_next_node"))
+                .detail_kv("schedule_mode", json!(policy.mode))
+                .detail_kv("next_expiry", json!(lease_expiry))
+                .detail_kv("init_deadline", json!(init_deadline));
+            tracing::info!(
+                target: CHECKPOINT_TARGET,
+                checkpoint_json = %ev.to_json_line()
+            );
+        }
+        return Ok(Some(lease));
     }
-    Ok(Some(lease))
 }

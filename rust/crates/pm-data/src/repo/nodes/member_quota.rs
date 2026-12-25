@@ -3,7 +3,8 @@ use crate::DataError;
 // Direct and SKIP LOCKED claims compete for both member quota and single-slot
 // prover-instance exclusivity. Lock order is strictly:
 //   github_members (S) -> pm_member_lease advisory lock (when limit is set)
-//   -> prover_instances row (FOR UPDATE) -> nodes -> contribution_sessions.
+//   -> prover_instances row (FOR UPDATE) -> nodes -> tasks (FOR SHARE)
+//   -> contribution_sessions.
 pub(super) async fn enforce_claim_gates(
     db: &mut sqlx::PgConnection,
     member: &str,

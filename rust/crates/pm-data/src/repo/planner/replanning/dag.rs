@@ -222,6 +222,11 @@ pub(crate) async fn preflight_replan_structure(
     if replan_count >= 5 {
         return Err(DataError::Conflict("node replan limit reached".into()));
     }
+    // Runs inside `begin_read_only()` (`REPEATABLE READ READ ONLY`): PostgreSQL
+    // forbids `FOR SHARE` in read-only transactions (`25006`), and this pre-Lean
+    // preflight already observes a consistent snapshot; the mutating commit paths
+    // (`proposals.rs` / `apply.rs`) re-verify `tasks` under `FOR SHARE`/`FOR UPDATE`
+    // in canonical `nodes -> tasks` order.
     let task_status: String = sqlx::query_scalar("SELECT status FROM tasks WHERE task_id = $1")
         .bind(&task_id)
         .fetch_optional(&mut *tx)

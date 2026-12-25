@@ -9,9 +9,11 @@
 //! 1. **`nodes` rows first — always in strictly ascending `node_id` order**
 //!    (`ORDER BY node_id ASC FOR UPDATE`, or `FOR UPDATE OF n SKIP LOCKED` for
 //!    `claim_next_node`).
-//! 2. **Single `tasks` row second (`SELECT ... FROM tasks WHERE task_id = $1 FOR UPDATE`)**
+//! 2. **Single `tasks` row second (`SELECT ... FROM tasks WHERE task_id = $1 FOR UPDATE` or `FOR SHARE`)**
 //!    — acquired ONLY after the required `nodes` row locks when serializing
 //!    task-scoped invariants:
+//!    - `claim_node` / `claim_next_node`: `tasks FOR SHARE` re-verification of
+//!      `status`, `dispatch_enabled`, and `tags` against concurrent pause/archive;
 //!    - `commit_verified_proof`: terminal readiness & `tasks.merge_version` bump;
 //!    - `commit_decomposition`: live dependency and child graph validation.
 //!
