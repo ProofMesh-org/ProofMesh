@@ -10,8 +10,8 @@ pub(crate) mod replanning;
 mod runtime_settings;
 
 use helpers::{
-    authorize_locked_targets, decode_str_list, decode_task_metadata, force_release_node_session_tx,
-    map_sqlx,
+    authorize_locked_targets, canonical_node_lock_order, decode_str_list, decode_task_metadata,
+    force_release_node_session_tx, map_sqlx,
 };
 pub use runtime_settings::RuntimeSettingsRepository;
 
@@ -663,6 +663,9 @@ impl PlannerWriteRepository for PgRepositories {
                 .as_str(),
         )
         .map_err(|_| DomainError::Internal("invalid stored paused_node_ids".into()))?;
+        // Lock nodes in strictly ascending `node_id` order (`ORDER BY node_id ASC FOR UPDATE`)
+        // to match `set_node_dispatch` and other multi-node writers and prevent AB-BA deadlocks.
+        let paused = canonical_node_lock_order(paused);
         let origin = format!("AUTO_FAILURE_AGGREGATE_{aggregate_id}");
         let mut resumed = Vec::new();
         let mut skipped = Vec::new();
@@ -850,3 +853,6 @@ impl PlannerWriteRepository for PgRepositories {
         replanning::dag::supersede_stale_replan_proposal(self, actor, proposal_id).await
     }
 }
+
+#[cfg(test)]
+mod tests;

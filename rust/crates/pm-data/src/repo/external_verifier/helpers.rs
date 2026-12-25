@@ -337,6 +337,49 @@ pub(super) async fn settle_decomposition(
     Ok(outcome)
 }
 
+pub(super) async fn find_external_job_by_key_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    operation: &str,
+    member_id: &str,
+    agent_id: &str,
+    node_id: &str,
+    lease_epoch: i32,
+    submission_id: &str,
+) -> Result<Option<ExternalVerificationJobRecord>, DataError> {
+    let sql = format!(
+        "SELECT {SELECT_EXTERNAL_JOB_COLUMNS}
+         FROM external_verification_jobs
+         WHERE operation = $1 AND member_id = $2 AND agent_id = $3
+           AND node_id = $4 AND lease_epoch = $5 AND submission_id = $6"
+    );
+    let row = sqlx::query(&sql)
+        .bind(operation)
+        .bind(member_id)
+        .bind(agent_id)
+        .bind(node_id)
+        .bind(lease_epoch)
+        .bind(submission_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+    row.as_ref().map(decode_external_job).transpose()
+}
+
+pub(super) async fn find_external_job_for_req_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    req: &pm_domain::CreateExternalVerificationJobRequest,
+) -> Result<Option<ExternalVerificationJobRecord>, DataError> {
+    find_external_job_by_key_in_tx(
+        tx,
+        &req.operation,
+        &req.member_id,
+        &req.agent_id,
+        &req.node_id,
+        req.lease_epoch,
+        &req.submission_id,
+    )
+    .await
+}
+
 pub(super) async fn lock_job(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     job_id: &str,
