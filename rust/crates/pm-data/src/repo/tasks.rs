@@ -195,12 +195,14 @@ impl TaskRepository for PgRepositories {
         now: f64,
         include_failure_history: bool,
     ) -> Result<Vec<(NodeSummaryRecord, Option<bool>)>, DataError> {
-        // Keep the node version and the indexed existence check in one snapshot.
-        // The catalogue, live and MCP projections keep their original query.
+        // Read the flag in the same snapshot as the version. A bare EXISTS can
+        // become a hash of the entire cache under a generic prepared plan.
+        // Bound the lookup by (node_id, version) and stop at the first hit.
         let sql = format!(
-            "SELECT n.*, CASE WHEN $4 THEN EXISTS (
-                 SELECT 1 FROM negative_cache c WHERE c.node_id = n.node_id AND c.version = n.version
-             ) END AS has_failure_history
+            "SELECT n.*, CASE WHEN $4 THEN COALESCE((
+                 SELECT TRUE FROM negative_cache c
+                 WHERE c.node_id = n.node_id AND c.version = n.version LIMIT 1
+             ), FALSE) END AS has_failure_history
              FROM ({NODES}) n ORDER BY n.task_id, n.seq"
         );
         let mut tx = self.pool.begin_read_only().await?;
