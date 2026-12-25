@@ -256,7 +256,8 @@ fn contract(name: &str, is_planner: bool) -> Contract {
                 "ready_only":{"type":"boolean","default":false},
                 "managed_only":{"type":"boolean","default":false},
                 "model_family":model_id(), "model_id":model_id(),
-                "limit":{"type":"integer","minimum":1,"default":50},
+                "limit":{"type":"integer","minimum":1,"description":"For open_nodes, request 1–200 nodes per page. Omit for all open nodes. Dispatch queue defaults to 50."},
+                "after_node_id":open_nodes_cursor(),
                 "required_tags":{"type":"array","items":nonempty()},
             }),
         ),
@@ -266,6 +267,8 @@ fn contract(name: &str, is_planner: bool) -> Contract {
             json!({
                 "view":{"type":"string","enum":["open_nodes"]},
                 "task_id":nonempty(),
+                "limit":{"type":"integer","minimum":1,"maximum":200,"description":"Request a page of open nodes. Omit for all open nodes."},
+                "after_node_id":open_nodes_cursor(),
             }),
         ),
         "inspect_task" if is_planner => (
@@ -396,6 +399,11 @@ fn contract(name: &str, is_planner: bool) -> Contract {
         }
         _ => unreachable!("missing MCP tool contract for {name}"),
     }
+}
+
+fn open_nodes_cursor() -> Value {
+    json!({"type":"string","minLength":1,"pattern":r"\S",
+           "description":"For open_nodes with limit, pass the previous next_after_node_id. Stop when it is null."})
 }
 
 fn lease_duration() -> Value {

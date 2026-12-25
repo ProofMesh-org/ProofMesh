@@ -226,14 +226,34 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         now: f64,
     ) -> Result<Value, NativeToolError> {
         let task_id = required_str(args, "task_id")?;
-        let items = self
+        let after = optional_nonempty_str(args, "after_node_id")?;
+        let limit = optional_i64(args, "limit")?;
+        if limit.is_some_and(|n| !(1..=200).contains(&n)) {
+            return Err(DomainError::BadRequest("limit must be between 1 and 200".into()).into());
+        }
+        if after.is_some() && limit.is_none() {
+            return Err(DomainError::BadRequest("after_node_id requires limit".into()).into());
+        }
+        // Fetch one extra row to detect another page without counting the whole task.
+        let mut items = self
             .repo
-            .list_open_nodes(task_id, now)
+            .list_open_nodes_page(task_id, now, after, limit.map(|n| n + 1))
             .await
             .map_err(DataError::into_domain)?;
+        let mut reply = json!({"task_id": task_id});
+        if let Some(limit) = limit {
+            let more = items.len() > limit as usize;
+            items.truncate(limit as usize);
+            reply["next_after_node_id"] = if more {
+                json!(items.last().map(|item| &item.node_id))
+            } else {
+                Value::Null
+            };
+        }
         let mut nodes: Vec<_> = items.into_iter().map(|item| json!(item)).collect();
         self.annotate_handoffs(session, &mut nodes).await;
-        Ok(json!({"task_id": task_id, "nodes": nodes}))
+        reply["nodes"] = Value::Array(nodes);
+        Ok(reply)
     }
 
     pub(super) async fn handle_list_active_leases(

@@ -605,3 +605,74 @@ async fn skeleton_scope_agrees_for_direct_and_automatic_claims() {
     pool.close().await;
     cleanup.finish().await;
 }
+
+#[tokio::test]
+async fn open_nodes_pages_survive_claiming_the_cursor_node() {
+    let Some((pool, cleanup)) = fixture().await else {
+        return;
+    };
+    sqlx::raw_sql(
+        "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend)
+         VALUES ('toy','Demo.Toy','True','[]','lean'), ('other','Demo.Other','True','[]','lean');
+         INSERT INTO nodes(task_id,node_id,status,statement,imports) VALUES
+         ('toy','z','OPEN','True','[]'), ('other','x','OPEN','True','[]'),
+         ('toy','pruned','PRUNED','True','[]'), ('toy','a','OPEN','True','[]')",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    let service = McpService::new(PgRepositories::new(pool.clone()), McpConfig::default());
+    let session = McpSession::from_auth(AuthContext {
+        member_id: Some("Ada".into()),
+        primary_role: Some("prover".into()),
+        roles: BTreeSet::from(["prover".into()]),
+        ..Default::default()
+    });
+    let list = async |mut args: Value| {
+        args["view"] = json!("open_nodes");
+        args["task_id"] = json!("toy");
+        let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"list_work","arguments":args}});
+        let McpOutcome::Reply(reply) = service.dispatch(&session, &request, 100.).await else {
+            panic!("expected MCP reply");
+        };
+        let result = &reply["result"];
+        let text = result["content"][0]["text"].as_str().unwrap();
+        if result["isError"] == true {
+            return Err(text.to_owned());
+        }
+        Ok(serde_json::from_str::<Value>(text).unwrap())
+    };
+
+    let all = list(json!({})).await.unwrap();
+    assert_eq!(all["nodes"].as_array().unwrap().len(), 2);
+    assert!(all.get("next_after_node_id").is_none());
+    let first = list(json!({"limit":1})).await.unwrap();
+    assert_eq!(first["nodes"], json!([all["nodes"][0]]));
+    assert_eq!(first["next_after_node_id"], "z");
+    sqlx::query("UPDATE nodes SET status='LEASED', claimed_by='Bob', lease_expires_at=300 WHERE node_id='z'")
+        .execute(pool.pool()).await.unwrap();
+    let last = list(json!({"limit":1,"after_node_id":first["next_after_node_id"]}))
+        .await
+        .unwrap();
+    assert_eq!(last["nodes"], json!([all["nodes"][1]]));
+    assert_eq!(last["next_after_node_id"], Value::Null);
+    let other = list(json!({"limit":1,"after_node_id":"x"})).await.unwrap();
+    assert_eq!(other["nodes"], json!([]));
+    assert!(list(json!({"after_node_id":"z"}))
+        .await
+        .unwrap_err()
+        .contains("requires limit"));
+    assert!(list(json!({"limit":1,"after_node_id":"  "}))
+        .await
+        .unwrap_err()
+        .contains("after_node_id"));
+    for bad in [json!(0), json!(-1), json!(201), json!(1.5)] {
+        assert!(list(json!({"limit":bad}))
+            .await
+            .unwrap_err()
+            .contains("limit"));
+    }
+    pool.close().await;
+    cleanup.finish().await;
+}

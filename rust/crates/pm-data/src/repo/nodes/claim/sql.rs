@@ -214,6 +214,9 @@ SELECT n.node_id, n.task_id, n.version, n.statement, n.difficulty,
        n.min_tier, n.preferred_tier, n.depends_on, n.planner_guidance
 FROM nodes n
 WHERE n.task_id = $1
+  AND ($3::text IS NULL OR (n.seq, n.node_id) > (
+      SELECT seq, node_id FROM nodes WHERE task_id = $1 AND node_id = $3
+  ))
   AND n.dispatch_paused = 0
   AND (n.status = 'OPEN' OR (n.status = 'LEASED' AND n.lease_expires_at <= $2))
   AND NOT EXISTS (
@@ -227,7 +230,8 @@ WHERE n.task_id = $1
         ON c.task_id = edge.task_id AND c.node_id = edge.child_id
       WHERE edge.task_id = n.task_id AND edge.parent_id = n.node_id AND c.status <> 'PRUNED'
   )
-ORDER BY n.seq ASC";
+ORDER BY n.seq, n.node_id
+LIMIT $4";
 
 pub(super) const SELECT_MEMBER_ACTIVE_LEASES: &str = "
 SELECT node_id, task_id, lease_epoch, claimed_by, lease_expires_at

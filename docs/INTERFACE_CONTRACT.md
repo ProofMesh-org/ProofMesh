@@ -137,6 +137,11 @@ JSON-RPC `-32003`，绝不放宽权限）。
   - `manage_task`：`action` 为 `create` / `update_policy`（对应 `create_task` / `update_task_policy`）。
   - `update_node`：`action` 为 `guidance` / `routing` / `dispatch` / `force_release`（对应 `set_node_guidance` / `set_node_routing` / `set_node_dispatch` / `force_release_node`）。
 
+列出某个任务的开放节点时，`list_work(view="open_nodes", task_id=...)` 默认仍返回全部节点。
+可选传入 `limit`（整数 1–200）分页。将返回的 `next_after_node_id` 作为下一次的
+`after_node_id`，同时指定 `limit`，直到游标为 `null`。每页读取当时符合开放列表条件的节点，
+按创建顺序排列。翻页期间上一页末尾的节点被领取，仍可继续向后读取。
+
 ### 3.2 一周期旧工具名兼容别名（仅 `tools/call`）
 
 为保证现有 Prover/Planner 客户端、`ProofMesh-client` 与 `scripts/e2e_participant.py`
