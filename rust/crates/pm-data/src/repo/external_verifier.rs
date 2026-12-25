@@ -7,10 +7,7 @@ use self::helpers::{
     SELECT_EXTERNAL_JOB_COLUMNS,
 };
 use super::{
-    nodes::{
-        execute_commit_decomposition_in_tx, execute_commit_verified_proof_in_tx,
-        NodeWriteRepository,
-    },
+    nodes::{execute_commit_verified_proof_in_tx, NodeWriteRepository},
     PgRepositories,
 };
 use crate::DataError;
@@ -69,6 +66,17 @@ pub trait ExternalVerifierRepository: Send + Sync {
         req: &CreateExternalVerificationJobRequest,
     ) -> Result<ReserveExternalJobOutcome, DataError>;
 
+    /// Keep the selected holes and the formal request binding atomic. Concurrent
+    /// reconcilers may both see the same rejection, but only one can switch plans.
+    async fn replace_decomposition_plan(
+        &self,
+        job: &ExternalVerificationJobRecord,
+        request_id: &str,
+        request_json: &str,
+        payload_json: &str,
+        now: f64,
+    ) -> Result<Option<ExternalVerificationJobRecord>, DataError>;
+
     /// Attaches the external `verifier_request_id` / `verifier_request_json`
     /// returned by an external server (e.g. `pm-draft-server`) to a reserved row.
     async fn attach_external_job_request(
@@ -103,6 +111,7 @@ pub trait ExternalVerifierRepository: Send + Sync {
     async fn complete_external_job(
         &self,
         job_id: &str,
+        expected_request_json: &str,
         result_json: &str,
         now: f64,
     ) -> Result<Option<ExternalVerificationJobRecord>, DataError>;
@@ -126,6 +135,7 @@ pub trait ExternalVerifierRepository: Send + Sync {
         &self,
         commit_req: &CommitDecompositionRequest,
         job_id: &str,
+        expected_request_json: &str,
         verifier_worker_id: Option<&str>,
         now: f64,
     ) -> Result<ExternalVerificationJobRecord, DataError>;
@@ -360,14 +370,11 @@ impl ExternalVerifierRepository for PgRepositories {
                 req.operation
             )));
         }
-        if let Some(max_attempts) = max_verify_attempts {
-            if verify_attempts_used >= max_attempts {
-                return Err(DataError::Conflict(
-                    "max_verify_attempts budget exhausted for this lease".into(),
-                ));
-            }
+        if session_deadline_at.is_some_and(|deadline| deadline <= req.now) {
+            return Err(DataError::Conflict(
+                "lease session deadline has passed".into(),
+            ));
         }
-
         let insert_sql = format!(
             "INSERT INTO external_verification_jobs (
                 job_id, operation, node_id, task_id, node_version, lease_epoch,
@@ -409,22 +416,30 @@ impl ExternalVerifierRepository for PgRepositories {
             .await?;
 
         let outcome = if let Some(row) = inserted {
+            if req.operation == "verify_draft"
+                && max_verify_attempts.is_some_and(|max| verify_attempts_used >= max)
+            {
+                return Err(DataError::Conflict(
+                    "max_verify_attempts budget exhausted for this lease".into(),
+                ));
+            }
             let proposed_expiry = req.now + req.lease_ttl_seconds.max(60.0);
-            let bounded_expiry = match session_deadline_at {
-                Some(deadline) => proposed_expiry.min(deadline),
-                None => proposed_expiry,
-            };
-            let next_expiry = lease_expires_at.unwrap_or(req.now).max(bounded_expiry);
+            let next_expiry = lease_expires_at
+                .unwrap_or(req.now)
+                .max(proposed_expiry)
+                .min(session_deadline_at.unwrap_or(f64::INFINITY));
             sqlx::query(
                 "UPDATE nodes
                  SET initial_activity_deadline_at = NULL,
                      lease_expires_at = $1,
-                     verify_attempts_used = verify_attempts_used + 1
+                     verify_attempts_used = verify_attempts_used
+                         + CASE WHEN $4 = 'verify_draft' THEN 1 ELSE 0 END
                  WHERE node_id = $2 AND lease_epoch = $3",
             )
             .bind(next_expiry)
             .bind(&req.node_id)
             .bind(current_epoch)
+            .bind(&req.operation)
             .execute(&mut *tx)
             .await?;
 
@@ -463,6 +478,35 @@ impl ExternalVerifierRepository for PgRepositories {
         Ok(outcome)
     }
 
+    async fn replace_decomposition_plan(
+        &self,
+        job: &ExternalVerificationJobRecord,
+        request_id: &str,
+        request_json: &str,
+        payload_json: &str,
+        now: f64,
+    ) -> Result<Option<ExternalVerificationJobRecord>, DataError> {
+        let sql = format!(
+            "UPDATE external_verification_jobs
+             SET verifier_request_id = $3, verifier_request_json = $4,
+                 payload_json = $5, updated_at = $6
+             WHERE job_id = $1 AND verifier_request_json = $2 AND pending
+             RETURNING {SELECT_EXTERNAL_JOB_COLUMNS}"
+        );
+        let mut tx = self.pool.begin_read_write().await?;
+        let row = sqlx::query(&sql)
+            .bind(&job.job_id)
+            .bind(&job.verifier_request_json)
+            .bind(request_id)
+            .bind(request_json)
+            .bind(payload_json)
+            .bind(now)
+            .fetch_optional(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        row.as_ref().map(decode_external_job).transpose()
+    }
+
     async fn attach_external_job_request(
         &self,
         job_id: &str,
@@ -477,6 +521,7 @@ impl ExternalVerifierRepository for PgRepositories {
                  verifier_request_json = $3,
                  updated_at = $4
              WHERE job_id = $1 AND pending = TRUE
+               AND verifier_request_id LIKE 'pending-%' AND verifier_request_json = $3
              RETURNING {SELECT_EXTERNAL_JOB_COLUMNS}"
         );
         let row = sqlx::query(&sql)
@@ -497,14 +542,15 @@ impl ExternalVerifierRepository for PgRepositories {
         lease_epoch: i32,
     ) -> Result<(), DataError> {
         let mut tx = self.pool.begin_read_write().await?;
-        let deleted = sqlx::query(
+        let operation = sqlx::query_scalar::<_, String>(
             "DELETE FROM external_verification_jobs
-             WHERE job_id = $1 AND pending = TRUE",
+             WHERE job_id = $1 AND pending = TRUE
+             RETURNING operation",
         )
         .bind(job_id)
-        .execute(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await?;
-        if deleted.rows_affected() == 1 {
+        if operation.as_deref() == Some("verify_draft") {
             sqlx::query(
                 "UPDATE nodes
                  SET verify_attempts_used = GREATEST(0, verify_attempts_used - 1)
@@ -575,6 +621,7 @@ impl ExternalVerifierRepository for PgRepositories {
     async fn complete_external_job(
         &self,
         job_id: &str,
+        expected_request_json: &str,
         result_json: &str,
         now: f64,
     ) -> Result<Option<ExternalVerificationJobRecord>, DataError> {
@@ -585,13 +632,14 @@ impl ExternalVerifierRepository for PgRepositories {
                  pending = FALSE,
                  result_json = COALESCE(result_json, $2),
                  updated_at = $3
-             WHERE job_id = $1 AND pending = TRUE
+             WHERE job_id = $1 AND pending = TRUE AND verifier_request_json = $4
              RETURNING {SELECT_EXTERNAL_JOB_COLUMNS}"
         );
         if let Some(row) = sqlx::query(&update_sql)
             .bind(job_id)
             .bind(result_json)
             .bind(now)
+            .bind(expected_request_json)
             .fetch_optional(&mut *tx)
             .await?
         {
@@ -632,18 +680,7 @@ impl ExternalVerifierRepository for PgRepositories {
         // if another reconciler already settled it, run `commit_verified_proof`
         // inside a savepoint, and mark `DONE` in the exact same outer commit.
         let mut tx = self.pool.begin_read_write().await?;
-        let lock_sql = format!(
-            "SELECT {SELECT_EXTERNAL_JOB_COLUMNS}
-             FROM external_verification_jobs
-             WHERE job_id = $1
-             FOR UPDATE"
-        );
-        let existing_row = sqlx::query(&lock_sql)
-            .bind(job_id)
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or_else(|| DataError::NotFound(format!("external verification job {job_id}")))?;
-        let existing = decode_external_job(&existing_row)?;
+        let existing = helpers::lock_job(&mut tx, job_id).await?;
         if !existing.pending {
             tx.commit().await?;
             return Ok(existing);
@@ -683,31 +720,14 @@ impl ExternalVerifierRepository for PgRepositories {
             }
         };
 
-        let update_sql = format!(
-            "UPDATE external_verification_jobs
-             SET status = 'DONE',
-                 pending = FALSE,
-                 result_json = $2,
-                 updated_at = $3
-             WHERE job_id = $1
-             RETURNING {SELECT_EXTERNAL_JOB_COLUMNS}"
-        );
-        let settled_row = sqlx::query(&update_sql)
-            .bind(job_id)
-            .bind(&result_json)
-            .bind(now)
-            .fetch_one(&mut *tx)
-            .await?;
-        let settled = decode_external_job(&settled_row)?;
-        record_external_verification_run(&mut tx, &settled, &result_json, now).await?;
-        tx.commit().await?;
-        Ok(settled)
+        helpers::finish_locked_job(tx, job_id, &result_json, now).await
     }
 
     async fn commit_decomposition_and_complete_job(
         &self,
         commit_req: &CommitDecompositionRequest,
         job_id: &str,
+        expected_request_json: &str,
         verifier_worker_id: Option<&str>,
         now: f64,
     ) -> Result<ExternalVerificationJobRecord, DataError> {
@@ -717,25 +737,14 @@ impl ExternalVerifierRepository for PgRepositories {
         // `execute_commit_decomposition_in_tx` inside a savepoint, and mark `DONE`
         // in the exact same outer commit.
         let mut tx = self.pool.begin_read_write().await?;
-        let lock_sql = format!(
-            "SELECT {SELECT_EXTERNAL_JOB_COLUMNS}
-             FROM external_verification_jobs
-             WHERE job_id = $1
-             FOR UPDATE"
-        );
-        let existing_row = sqlx::query(&lock_sql)
-            .bind(job_id)
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or_else(|| DataError::NotFound(format!("external verification job {job_id}")))?;
-        let existing = decode_external_job(&existing_row)?;
-        if !existing.pending {
+        let existing = helpers::lock_job(&mut tx, job_id).await?;
+        if !existing.pending || existing.verifier_request_json != expected_request_json {
             tx.commit().await?;
             return Ok(existing);
         }
 
         let mut sp = tx.begin().await?;
-        let commit_res = execute_commit_decomposition_in_tx(self, commit_req, &mut sp).await;
+        let commit_res = helpers::settle_decomposition(self, commit_req, &existing, &mut sp).await;
         let result_json = match commit_res {
             Ok(outcome) => {
                 sp.commit().await?;
@@ -763,25 +772,7 @@ impl ExternalVerifierRepository for PgRepositories {
             }
         };
 
-        let update_sql = format!(
-            "UPDATE external_verification_jobs
-             SET status = 'DONE',
-                 pending = FALSE,
-                 result_json = $2,
-                 updated_at = $3
-             WHERE job_id = $1
-             RETURNING {SELECT_EXTERNAL_JOB_COLUMNS}"
-        );
-        let settled_row = sqlx::query(&update_sql)
-            .bind(job_id)
-            .bind(&result_json)
-            .bind(now)
-            .fetch_one(&mut *tx)
-            .await?;
-        let settled = decode_external_job(&settled_row)?;
-        record_external_verification_run(&mut tx, &settled, &result_json, now).await?;
-        tx.commit().await?;
-        Ok(settled)
+        helpers::finish_locked_job(tx, job_id, &result_json, now).await
     }
 
     async fn commit_mock_decomposition(

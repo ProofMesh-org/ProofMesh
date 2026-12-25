@@ -134,16 +134,20 @@ pub(super) fn definition(name: &str, session: &McpSession) -> Value {
 fn contract(name: &str, is_planner: bool) -> Contract {
     match name {
         "claim_node" => (
-            "Lease a specific node (when node_id is provided) or auto-claim the next eligible open node (when node_id is omitted; task_id/task_ids intersect if both are given). Only planners can force a takeover or override lease duration.",
+            "Lease a specific node (when node_id is provided) or auto-claim the next eligible open node (when node_id is omitted). Auto-claim intersects task_id and task_ids, requires every required_tags entry, skips exclude_task_ids, and optionally filters by ready_only. preferred_task_id is a soft preference. If model_id is omitted, the claim uses U tier. C/U claims require a version-1, non-hard hole from a higher-tier skeleton receipt. Only planners can force a takeover or override lease duration.",
             &[],
             json!({
                 "node_id":nonempty(), "task_ids":strings(), "task_id":nonempty(),
+                "required_tags":strings(), "exclude_task_ids":strings(),
+                "preferred_task_id":nonempty(), "ready_only":{"type":"boolean","default":false},
                 "agent_id":nonempty(), "model_id":model_id(),
                 "model_family":{"type":"string","maxLength":96},
                 "harness":{"type":"string","maxLength":64},
                 "harness_version":{"type":"string","maxLength":64},
                 "force_takeover":{"type":"boolean","default":false},
                 "lease_ttl_seconds":lease_duration(),
+                "available_minutes":{"type":"integer","minimum":1,"maximum":10080,"description":"Hard session duration in minutes, including renewals."},
+                "max_verify_attempts":{"type":"integer","minimum":1,"maximum":10000,"description":"Maximum draft checks for this lease. Final submissions do not use this quota."},
             }),
         ),
         "manage_lease" => (

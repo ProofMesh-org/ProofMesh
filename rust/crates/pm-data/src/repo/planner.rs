@@ -61,6 +61,7 @@ pub trait PlannerWriteRepository: Send + Sync {
         actor: &PlannerActor,
         node_id: &str,
         guidance: &str,
+        expected: Option<&pm_domain::GuidanceBaseline>,
     ) -> Result<SetNodeGuidanceResult, DomainError>;
 
     async fn set_node_routing(
@@ -371,6 +372,7 @@ impl PlannerWriteRepository for PgRepositories {
         actor: &PlannerActor,
         node_id: &str,
         guidance: &str,
+        expected: Option<&pm_domain::GuidanceBaseline>,
     ) -> Result<SetNodeGuidanceResult, DomainError> {
         let mut tx = self
             .pool
@@ -378,9 +380,7 @@ impl PlannerWriteRepository for PgRepositories {
             .await
             .map_err(DataError::into_domain)?;
         let row = sqlx::query(
-            "SELECT n.task_id \
-             FROM nodes n \
-             WHERE n.node_id = $1 FOR UPDATE OF n",
+            "SELECT n.task_id, n.version, n.planner_guidance FROM nodes n WHERE n.node_id = $1 FOR UPDATE OF n",
         )
         .bind(node_id)
         .fetch_optional(&mut *tx)
@@ -391,6 +391,17 @@ impl PlannerWriteRepository for PgRepositories {
         };
         authorize_locked_targets(&mut tx, actor, std::slice::from_ref(&row)).await?;
 
+        // Guidance edits do not increment the proof version. Check both under the node lock.
+        if let Some(base) = expected {
+            if row.try_get::<i32, _>("version").map_err(map_sqlx)? != base.version
+                || row
+                    .try_get::<String, _>("planner_guidance")
+                    .map_err(map_sqlx)?
+                    != base.planner_guidance
+            {
+                return Err(DomainError::Conflict("node guidance changed".into()));
+            }
+        }
         sqlx::query("UPDATE nodes SET planner_guidance = $1 WHERE node_id = $2")
             .bind(guidance)
             .bind(node_id)

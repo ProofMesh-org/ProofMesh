@@ -109,12 +109,16 @@ impl ExternalVerifierRepository for MemRepo {
             });
         }
         if let Some(leaf) = state.leaf.as_mut().filter(|l| l.node_id == req.node_id) {
-            if let Some(max) = leaf.max_verify_attempts {
-                if leaf.verify_attempts_used >= max {
-                    return Err(DataError::Conflict("max_verify_attempts exhausted".into()));
+            if req.operation == "verify_draft" {
+                if let Some(max) = leaf.max_verify_attempts {
+                    if leaf.verify_attempts_used >= max {
+                        return Err(DataError::Conflict("max_verify_attempts exhausted".into()));
+                    }
                 }
             }
-            leaf.verify_attempts_used += 1;
+            if req.operation == "verify_draft" {
+                leaf.verify_attempts_used += 1;
+            }
         }
         let rec = ExternalVerificationJobRecord {
             job_id: req.job_id.clone(),
@@ -147,6 +151,26 @@ impl ExternalVerifierRepository for MemRepo {
         })
     }
 
+    async fn replace_decomposition_plan(
+        &self,
+        job: &ExternalVerificationJobRecord,
+        request_id: &str,
+        request_json: &str,
+        payload_json: &str,
+        now: f64,
+    ) -> Result<Option<ExternalVerificationJobRecord>, DataError> {
+        let mut state = self.0.lock().unwrap();
+        let stored = state.jobs.get_mut(&job.job_id).unwrap();
+        if !stored.pending || stored.verifier_request_json != job.verifier_request_json {
+            return Ok(None);
+        }
+        stored.verifier_request_id = request_id.into();
+        stored.verifier_request_json = request_json.into();
+        stored.payload_json = payload_json.into();
+        stored.updated_at = now;
+        Ok(Some(stored.clone()))
+    }
+
     async fn attach_external_job_request(
         &self,
         job_id: &str,
@@ -171,10 +195,12 @@ impl ExternalVerifierRepository for MemRepo {
         _lease_epoch: i32,
     ) -> Result<(), DataError> {
         let mut state = self.0.lock().unwrap();
-        if state.jobs.remove(job_id).is_some() {
+        if let Some(job) = state.jobs.remove(job_id) {
             state.aborted_jobs.push(job_id.to_owned());
             if let Some(leaf) = state.leaf.as_mut().filter(|l| l.node_id == node_id) {
-                leaf.verify_attempts_used = (leaf.verify_attempts_used - 1).max(0);
+                if job.operation == "verify_draft" {
+                    leaf.verify_attempts_used = (leaf.verify_attempts_used - 1).max(0);
+                }
             }
         }
         Ok(())
@@ -214,6 +240,7 @@ impl ExternalVerifierRepository for MemRepo {
     async fn complete_external_job(
         &self,
         job_id: &str,
+        expected_request_json: &str,
         result_json: &str,
         now: f64,
     ) -> Result<Option<ExternalVerificationJobRecord>, DataError> {
@@ -221,6 +248,9 @@ impl ExternalVerifierRepository for MemRepo {
         let Some(job) = state.jobs.get_mut(job_id) else {
             return Ok(None);
         };
+        if !job.pending || job.verifier_request_json != expected_request_json {
+            return Ok(Some(job.clone()));
+        }
         job.status = "DONE".into();
         job.pending = false;
         job.result_json = Some(result_json.to_owned());
@@ -275,12 +305,13 @@ impl ExternalVerifierRepository for MemRepo {
         &self,
         commit_req: &CommitDecompositionRequest,
         job_id: &str,
+        expected_request_json: &str,
         _verifier_worker_id: Option<&str>,
         now: f64,
     ) -> Result<ExternalVerificationJobRecord, DataError> {
         let mut state = self.0.lock().unwrap();
         if let Some(existing) = state.jobs.get(job_id) {
-            if !existing.pending {
+            if !existing.pending || existing.verifier_request_json != expected_request_json {
                 return Ok(existing.clone());
             }
         }
@@ -488,6 +519,7 @@ impl ExternalVerifierRepository for MemRepo {
 }
 
 struct FakeApi {
+    draft: Option<TrustedJobStatus>,
     trusted_enabled: bool,
     trusted_status: Mutex<Result<TrustedJobStatus, DomainError>>,
     trusted_enqueues: Mutex<Vec<String>>,
@@ -502,6 +534,7 @@ impl FakeApi {
         trusted_status: Result<TrustedJobStatus, DomainError>,
     ) -> Arc<Self> {
         Arc::new(Self {
+            draft: None,
             trusted_enabled,
             trusted_status: Mutex::new(trusted_status),
             trusted_enqueues: Mutex::new(vec![]),
@@ -514,6 +547,10 @@ impl FakeApi {
 
 #[async_trait]
 impl ExternalVerifierApi for FakeApi {
+    fn supports_draft(&self) -> bool {
+        self.draft.is_some()
+    }
+
     fn trusted_scope(&self) -> Option<(&str, &str)> {
         self.trusted_enabled.then_some(("lean4:l1", "lean436"))
     }
@@ -551,6 +588,11 @@ impl ExternalVerifierApi for FakeApi {
         &self,
         _request: &VerifierRequestEnvelope,
     ) -> Result<TrustedJobStatus, DomainError> {
+        if _request.capability == "lean4:l1-draft" {
+            if let Some(status) = &self.draft {
+                return Ok(status.clone());
+            }
+        }
         self.trusted_status.lock().unwrap().clone()
     }
 }
@@ -904,6 +946,7 @@ async fn v4_delivery_reconciler_anchors_work_spec_skips_stale_and_defers_with_ro
 
     // When verifier is down, stale is skipped, forged is rejected/skipped, and valid rotates/defers.
     let down_api = Arc::new(FakeApi {
+        draft: None,
         trusted_enabled: true,
         trusted_status: Mutex::new(Ok(TrustedJobStatus::Pending {
             state: "queued".into(),
@@ -965,6 +1008,7 @@ async fn trusted_reservation_waits_for_ack_and_recovers_if_ack_was_lost() {
     let repo = MemRepo::default();
     repo.0.lock().unwrap().leaf = Some(sample_leaf());
     let api = Arc::new(FakeApi {
+        draft: None,
         trusted_enabled: true,
         trusted_status: Mutex::new(Err(DomainError::NotFound("not yet enqueued".into()))),
         trusted_enqueues: Mutex::new(vec![]),
@@ -1067,6 +1111,196 @@ fn sample_decomp_input(
         auth: crate::auth::AuthContext::default(),
         model_tiers: crate::live::ModelTierCatalog::default(),
     }
+}
+
+fn selected_api() -> Arc<FakeApi> {
+    let mut api = FakeApi::new(
+        true,
+        Ok(TrustedJobStatus::Pending {
+            state: "queued".into(),
+        }),
+    );
+    Arc::get_mut(&mut api).unwrap().draft = Some(TrustedJobStatus::DraftCompleted {
+        outcome: "passed".into(),
+        failure_class: None,
+        detail: None,
+        worker_id: None,
+    });
+    api
+}
+
+fn formal_result(pass: bool) -> TrustedJobStatus {
+    TrustedJobStatus::Completed {
+        outcome: if pass { "passed" } else { "failed" }.into(),
+        verified: pass,
+        trusted: true,
+        failure_class: None,
+        receipt_json: json!({}),
+    }
+}
+
+#[tokio::test]
+async fn auto_close_replays_selection_after_restart_and_checks_version() {
+    for changed in [false, true] {
+        let repo = MemRepo::default();
+        repo.0.lock().unwrap().leaf = Some(sample_leaf());
+        let api = selected_api();
+        let input = sample_decomp_input("submit_skeleton", Some("sk-auto"), &"c".repeat(64));
+        let bridge = ExternalVerifierBridge::new(repo.clone(), api.clone())
+            .with_glue_inline_wait(Duration::ZERO);
+        assert!(matches!(
+            bridge.dispatch_mcp_decomposition(input.clone()).await,
+            Err(DomainError::ServiceUnavailable(_))
+        ));
+        {
+            let state = repo.0.lock().unwrap();
+            assert!(state.committed_decomps.is_empty());
+            let job = state.jobs.values().next().unwrap();
+            assert_eq!(job.request_digest, input.request_digest);
+            let selection: Value = serde_json::from_str(&job.payload_json).unwrap();
+            assert_eq!(
+                selection["original"]["glue_proof"],
+                input.commit_req.glue_proof
+            );
+            assert_eq!(
+                selection["auto_close"][0],
+                input.commit_req.children[0].node_id
+            );
+        }
+        let sent = api.enqueued_payloads.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].request.capability, "lean4:l1-draft");
+        assert!(!sent[0].allow_sorry);
+        assert_eq!(sent[1].request.bench_id, "lean4-proof");
+        assert!(!sent[1].signatures[0].contains("micro_"));
+        if changed {
+            repo.0.lock().unwrap().leaf.as_mut().unwrap().node_version += 1;
+        }
+        let restarted = FakeApi::new(true, Ok(formal_result(true)));
+        let bridge = ExternalVerifierBridge::new(repo.clone(), restarted.clone());
+        let result = bridge.dispatch_mcp_decomposition(input.clone()).await;
+        if changed {
+            assert!(matches!(result, Err(DomainError::Conflict(_))));
+            assert!(repo.0.lock().unwrap().committed_decomps.is_empty());
+        } else {
+            assert!(matches!(result, Ok(McpDecompositionOutcome::Committed(_))));
+            let replay = bridge.dispatch_mcp_decomposition(input).await.unwrap();
+            assert!(matches!(replay, McpDecompositionOutcome::Committed(o) if o.replayed));
+            let state = repo.0.lock().unwrap();
+            assert_eq!(state.committed_decomps.len(), 1);
+            let committed = &state.committed_decomps[0];
+            assert!(committed.children.is_empty());
+            let rebuilt = assemble_leaf_obligation(
+                &sample_leaf(),
+                &committed.glue_proof,
+                &committed.glue_helpers,
+                Some(&committed.parent_imports),
+            )
+            .unwrap();
+            assert_eq!(rebuilt.source, sent[1].source);
+        }
+        assert!(restarted.trusted_enqueues.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn auto_close_draft_false_positive_requires_fresh_original_verdict() {
+    let repo = MemRepo::default();
+    repo.0.lock().unwrap().leaf = Some(sample_leaf());
+    let api = selected_api();
+    *api.trusted_status.lock().unwrap() = Ok(formal_result(false));
+    let bridge = ExternalVerifierBridge::new(repo.clone(), api.clone())
+        .with_glue_inline_wait(Duration::ZERO);
+    let input = sample_decomp_input("submit_skeleton", Some("sk-false"), &"d".repeat(64));
+    assert!(matches!(
+        bridge.dispatch_mcp_decomposition(input.clone()).await,
+        Err(DomainError::ServiceUnavailable(_))
+    ));
+    assert!(repo.0.lock().unwrap().committed_decomps.is_empty());
+    let sent = api.enqueued_payloads.lock().unwrap().clone();
+    assert_eq!(sent.len(), 3);
+    assert_ne!(sent[1].request.request_id, sent[2].request.request_id);
+    assert!(sent[2].signatures[0].contains("micro_"));
+    *api.trusted_status.lock().unwrap() = Ok(formal_result(true));
+    bridge
+        .dispatch_mcp_decomposition(input.clone())
+        .await
+        .unwrap();
+    let state = repo.0.lock().unwrap();
+    let committed = &state.committed_decomps[0];
+    assert_eq!(committed.children.len(), 1);
+    assert_eq!(committed.glue_proof, input.commit_req.glue_proof);
+    assert!(committed.glue_helpers.is_empty());
+}
+
+#[tokio::test]
+async fn auto_close_keeps_shared_and_parent_hypotheses_out_of_drafts() {
+    let repo = MemRepo::default();
+    let mut leaf = sample_leaf();
+    leaf.deps.push(LeafDependencyStatement {
+        node_id: "parentDep".into(),
+        statement: "1 ≤ 2".into(),
+        imports: vec![],
+    });
+    repo.0.lock().unwrap().leaf = Some(leaf);
+    repo.0
+        .lock()
+        .unwrap()
+        .shared_children
+        .push(LeafDependencyStatement {
+            node_id: "shared".into(),
+            statement: "3 < 5".into(),
+            imports: vec![],
+        });
+    let api = selected_api();
+    let bridge = ExternalVerifierBridge::new(repo.clone(), api.clone())
+        .with_glue_inline_wait(Duration::ZERO);
+    let mut input = sample_decomp_input("submit_refinement", Some("ref-shared"), &"f".repeat(64));
+    input.commit_req.shared_child_ids = vec!["shared".into()];
+    input.commit_req.glue_helpers = "theorem inGlue : True := trivial".into();
+    assert!(matches!(
+        bridge.dispatch_mcp_decomposition(input.clone()).await,
+        Err(DomainError::ServiceUnavailable(_))
+    ));
+    let sent = api.enqueued_payloads.lock().unwrap().clone();
+    assert_eq!(sent.len(), 2);
+    for name in ["inGlue", "shared", "parentDep"] {
+        assert!(!sent[0].source.contains(name));
+        assert!(sent[1].source.contains(name));
+    }
+    assert_eq!(sent[1].request.bench_id, "lean4-glue");
+    repo.0.lock().unwrap().shared_children.clear();
+    *api.trusted_status.lock().unwrap() = Ok(formal_result(true));
+    assert!(matches!(
+        bridge.dispatch_mcp_decomposition(input).await,
+        Err(DomainError::Conflict(_))
+    ));
+    let state = repo.0.lock().unwrap();
+    assert!(state.committed_decomps.is_empty());
+    assert!(!state.jobs.values().next().unwrap().pending);
+}
+
+#[tokio::test]
+async fn auto_close_draft_timeout_preserves_original_obligation() {
+    let repo = MemRepo::default();
+    repo.0.lock().unwrap().leaf = Some(sample_leaf());
+    let mut api = FakeApi::new(true, Ok(formal_result(true)));
+    Arc::get_mut(&mut api).unwrap().draft = Some(TrustedJobStatus::Pending {
+        state: "queued".into(),
+    });
+    let bridge = ExternalVerifierBridge::new(repo.clone(), api.clone());
+    let input = sample_decomp_input("submit_skeleton", Some("sk-slow"), &"e".repeat(64));
+    bridge
+        .dispatch_mcp_decomposition(input.clone())
+        .await
+        .unwrap();
+    let state = repo.0.lock().unwrap();
+    assert_eq!(
+        state.committed_decomps[0].glue_proof,
+        input.commit_req.glue_proof
+    );
+    assert_eq!(state.committed_decomps[0].children.len(), 1);
+    assert_eq!(api.enqueued_payloads.lock().unwrap().len(), 2);
 }
 
 #[tokio::test]
@@ -1351,6 +1585,7 @@ async fn decomposition_inline_wait_caps_total_budget_and_preserves_job_id() {
     let repo = MemRepo::default();
     repo.0.lock().unwrap().leaf = Some(sample_leaf());
     let api = Arc::new(FakeApi {
+        draft: None,
         trusted_enabled: true,
         trusted_status: Mutex::new(Ok(TrustedJobStatus::Pending {
             state: "queued".into(),

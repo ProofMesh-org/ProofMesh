@@ -1,8 +1,90 @@
 //! SQL statements for `pm-data::repo::nodes::claim`.
 
+use super::PAUSED_TAG;
+use crate::DataError;
+use pm_domain::{ClaimCandidate, ClaimNextNodeRequest};
+use sqlx::{postgres::PgRow, PgConnection, Row};
+
+pub(super) async fn claim_next_node_batch(
+    db: &mut PgConnection,
+    candidates: &[ClaimCandidate],
+    req: &ClaimNextNodeRequest,
+    task_ids: Option<&[String]>,
+    skeleton_only: bool,
+    lease_expiry: f64,
+    init_deadline: Option<f64>,
+) -> Result<Option<PgRow>, sqlx::Error> {
+    let (ids, versions): (Vec<_>, Vec<_>) = candidates
+        .iter()
+        .map(|c| (c.node_id.as_str(), c.version))
+        .unzip();
+    sqlx::query(CLAIM_NEXT_NODE_SKIP_LOCKED)
+        .bind(&ids)
+        .bind(&versions)
+        .bind(PAUSED_TAG)
+        .bind(task_ids)
+        .bind(&req.exclude_task_ids)
+        .bind(&req.required_tags)
+        .bind(req.allowed_tiers.as_slice())
+        .bind(skeleton_only)
+        .bind(&req.agent_id)
+        .bind(&req.model_id)
+        .bind(&req.model_family)
+        .bind(&req.harness)
+        .bind(&req.harness_version)
+        .bind(lease_expiry)
+        .bind(init_deadline)
+        .bind(req.now)
+        .fetch_optional(db)
+        .await
+}
+
+pub(super) async fn apply_claim_budgets(
+    db: &mut PgConnection,
+    row: PgRow,
+    now: f64,
+    available_minutes: Option<i32>,
+    max_verify_attempts: Option<i32>,
+) -> Result<PgRow, DataError> {
+    let existing_deadline: Option<f64> = row.try_get("session_deadline_at")?;
+    let deadline = available_minutes.map(|minutes| now + f64::from(minutes) * 60.0);
+    if existing_deadline.is_some_and(|end| end <= now) {
+        return Err(DataError::Conflict(
+            "lease session deadline has passed".into(),
+        ));
+    }
+    if deadline.is_none() && existing_deadline.is_none() && max_verify_attempts.is_none() {
+        return Ok(row);
+    }
+    let node_id: String = row.try_get("node_id")?;
+    let lease_epoch: i32 = row.try_get("lease_epoch")?;
+    Ok(sqlx::query(
+        "UPDATE nodes
+         SET session_deadline_at = LEAST(session_deadline_at, $2::double precision),
+             lease_expires_at = LEAST(lease_expires_at, session_deadline_at, $2::double precision),
+             initial_activity_deadline_at = CASE
+                 WHEN initial_activity_deadline_at IS NULL THEN NULL
+                 ELSE LEAST(initial_activity_deadline_at, session_deadline_at, $2::double precision)
+             END,
+             max_verify_attempts = LEAST(max_verify_attempts, $3::int)
+         WHERE node_id = $1 AND lease_epoch = $4
+         RETURNING node_id, task_id, version, lease_epoch, status, claimed_by,
+                   lease_expires_at, initial_activity_deadline_at, session_deadline_at,
+                   max_verify_attempts, verify_attempts_used, statement, imports,
+                   depends_on, draft_checkpoint, planner_guidance, difficulty,
+                   min_tier, preferred_tier",
+    )
+    .bind(node_id)
+    .bind(deadline)
+    .bind(max_verify_attempts)
+    .bind(lease_epoch)
+    .fetch_one(db)
+    .await?)
+}
+
 pub(super) const LOCK_NODE_WITH_TASK: &str = "
 SELECT n.node_id, n.task_id, n.status, n.dispatch_paused, n.version, n.lease_epoch,
-       n.lease_expires_at, n.depends_on, n.min_tier,
+       n.lease_expires_at, n.depends_on, n.min_tier, n.difficulty,
        t.status AS task_status, t.dispatch_enabled, t.tags AS task_tags
 FROM nodes n
 JOIN tasks t USING(task_id)
@@ -42,21 +124,33 @@ SET outcome = 'FORCE_RELEASED',
 WHERE node_id = $2 AND lease_epoch = $3 AND outcome = 'ACTIVE'";
 
 pub(super) const CLAIM_NEXT_NODE_SKIP_LOCKED: &str = "
-WITH candidate AS (
+WITH selected AS (
+    SELECT candidate.node_id, candidate.version, candidate.ordinality
+    FROM unnest($1::text[], $2::int[]) WITH ORDINALITY
+         AS candidate(node_id, version, ordinality)
+), candidate AS (
     SELECT n.node_id
     FROM nodes n
     JOIN tasks t USING(task_id)
+    JOIN selected s ON s.node_id=n.node_id AND s.version=n.version
     WHERE t.status = 'ACTIVE'
       AND t.dispatch_enabled = 1
-      AND NOT (t.tags::jsonb ? $2)
-      AND ($1::text[] IS NULL OR n.task_id = ANY($1))
-      AND n.status = 'OPEN'
+      AND NOT (t.tags::jsonb ? $3)
+      AND ($4::text[] IS NULL OR n.task_id = ANY($4))
+      AND NOT (n.task_id = ANY($5::text[]))
+      AND NOT EXISTS (
+          SELECT 1 FROM unnest($6::text[]) required(tag)
+          WHERE NOT (t.tags::jsonb ? required.tag)
+      )
+      AND ((n.status = 'OPEN' AND (n.session_deadline_at IS NULL OR n.session_deadline_at > $16))
+           OR (n.status = 'LEASED' AND n.lease_expires_at <= $16))
       AND n.dispatch_paused = 0
       AND (
-          cardinality($3::text[]) = 0
+          cardinality($7::text[]) = 0
           OR n.min_tier IS NULL
-          OR n.min_tier = ANY($3)
+          OR n.min_tier = ANY($7)
       )
+      AND (NOT $8::boolean OR (n.version = 1 AND n.difficulty <> 'hard'))
       AND NOT EXISTS (
           SELECT 1 FROM nodes c
           WHERE c.parent_node_id = n.node_id AND c.status <> 'PRUNED'
@@ -74,24 +168,29 @@ WITH candidate AS (
           LEFT JOIN nodes dn ON dn.node_id = dep.dep_id
           WHERE dn.node_id IS NULL OR dn.status NOT IN ('VERIFIED', 'DECOMPOSED')
       )
-    ORDER BY t.priority DESC, n.seq ASC
+    ORDER BY s.ordinality
     FOR UPDATE OF n SKIP LOCKED
     LIMIT 1
 )
 UPDATE nodes n
 SET status = 'LEASED',
-    claimed_by = $4,
-    model_id = $5,
-    model_family = $6,
-    harness = $7,
-    harness_version = $8,
-    lease_expires_at = $9,
-    initial_activity_deadline_at = $10,
+    claimed_by = $9,
+    model_id = $10,
+    model_family = $11,
+    harness = $12,
+    harness_version = $13,
+    lease_expires_at = $14,
+    initial_activity_deadline_at = $15,
+    session_deadline_at = CASE WHEN n.status = 'LEASED' THEN NULL ELSE n.session_deadline_at END,
+    max_verify_attempts = CASE WHEN n.status = 'LEASED' THEN NULL ELSE n.max_verify_attempts END,
+    token_budget = CASE WHEN n.status = 'LEASED' THEN NULL ELSE n.token_budget END,
+    verify_attempts_used = CASE WHEN n.status = 'LEASED' THEN 0 ELSE n.verify_attempts_used END,
     lease_epoch = n.lease_epoch + 1
 FROM candidate
 WHERE n.node_id = candidate.node_id
 RETURNING n.node_id, n.task_id, n.version, n.lease_epoch, n.status, n.claimed_by,
           n.lease_expires_at, n.initial_activity_deadline_at, n.statement, n.imports,
+          n.session_deadline_at, n.max_verify_attempts, n.verify_attempts_used,
           n.depends_on, n.draft_checkpoint, n.planner_guidance, n.difficulty,
           n.min_tier, n.preferred_tier";
 
@@ -102,6 +201,7 @@ WHERE node_id = $2
   AND status = 'LEASED'
   AND claimed_by = $3
   AND lease_expires_at > $4
+  AND (session_deadline_at IS NULL OR session_deadline_at > $4)
   AND ($5::int IS NULL OR lease_epoch = $5)
 RETURNING version, lease_epoch, lease_expires_at, initial_activity_deadline_at";
 

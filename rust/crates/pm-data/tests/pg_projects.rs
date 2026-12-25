@@ -351,7 +351,10 @@ async fn dispatch_guard_pins_accepted_work_until_owner_releases_and_tombstones_i
             content_sha256: sha.clone(),
         },
     );
-    assert!(f.run("owner", delayed).await.is_err());
+    assert!(matches!(
+        f.run("owner", delayed).await,
+        Err(DomainError::Conflict(ref code)) if code == "dispatch_guard_id_released"
+    ));
     sqlx::query("UPDATE pm_work_items SET spec='{}'::jsonb WHERE project_id='demo' AND work_id='experiment'")
         .execute(f.pool.pool()).await.unwrap();
     let null_spec_guard = Action::DispatchGuard(
@@ -388,7 +391,10 @@ async fn dispatch_guard_pins_accepted_work_until_owner_releases_and_tombstones_i
         .await,
         Err(DomainError::Conflict(_))
     ));
-    assert!(f.run("owner", claim(1, 1)).await.is_err());
+    assert!(matches!(
+        f.run("owner", claim(1, 1)).await,
+        Err(DomainError::Conflict(ref code)) if code == "work_not_claimable"
+    ));
     let release = || Action::ReleaseDispatchGuard("experiment".into(), guard_id.into());
     let (release_result, bind_result) = tokio::join!(
         f.run("owner", release()),
@@ -410,7 +416,10 @@ async fn dispatch_guard_pins_accepted_work_until_owner_releases_and_tombstones_i
         f.run("owner", release()).await.unwrap(),
         json!({"guard_id":guard_id,"active":false})
     );
-    assert!(f.run("owner", guard()).await.is_err());
+    assert!(matches!(
+        f.run("owner", guard()).await,
+        Err(DomainError::Conflict(ref code)) if code == "dispatch_target_not_current"
+    ));
     let stale_manifest = Action::DispatchGuard(
         "experiment".into(),
         DispatchGuard {
@@ -424,7 +433,10 @@ async fn dispatch_guard_pins_accepted_work_until_owner_releases_and_tombstones_i
             content_sha256: sha.clone(),
         },
     );
-    assert!(f.run("owner", stale_manifest).await.is_err());
+    assert!(matches!(
+        f.run("owner", stale_manifest).await,
+        Err(DomainError::Conflict(ref code)) if code == "dispatch_target_not_current"
+    ));
     f.run("owner", binding("input", 2, "v2", false))
         .await
         .unwrap();

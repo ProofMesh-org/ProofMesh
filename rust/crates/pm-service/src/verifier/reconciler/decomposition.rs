@@ -1,22 +1,184 @@
 use super::{
-    caller_identity_can_read_job, contract_identifier, job_is_retryable_failure, random_job_id,
-    random_retry_submission_id, ExternalVerifierBridge,
+    auto_close::inline_candidates, caller_identity_can_read_job, contract_identifier,
+    job_is_retryable_failure, random_job_id, random_retry_submission_id, ExternalVerifierBridge,
 };
 use crate::verifier::{
-    assembly::assemble_glue_obligation,
+    assembly::{
+        assemble_glue_obligation, assemble_leaf_obligation, specialize_glue, AssembledLeanLeaf,
+    },
     client::{VerifierLeanPayload, VerifierRequestEnvelope},
     is_lean_l1_capability, McpDecompositionDispatchInput, McpDecompositionOutcome,
 };
 use pm_data::{DataError, ExternalVerifierRepository};
 use pm_domain::{
-    CommitDecompositionOutcome, CreateExternalVerificationJobRequest, DomainError,
-    ExternalVerificationJobRecord, PublicVerificationJobRecord,
+    CommitDecompositionOutcome, CommitDecompositionRequest, CreateExternalVerificationJobRequest,
+    DecompositionVerificationContext, DomainError, ExternalVerificationJobRecord,
+    PublicVerificationJobRecord,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
+// A pending job stores the original submission and a selection, never an
+// unverified replacement proof. Old jobs still contain a bare commit request.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct InlinePlan {
+    original: CommitDecompositionRequest,
+    auto_close: Vec<String>,
+}
+
+impl InlinePlan {
+    fn assemble(
+        &self,
+        ctx: &DecompositionVerificationContext,
+    ) -> Result<(CommitDecompositionRequest, AssembledLeanLeaf), DomainError> {
+        let mut req = self.original.clone();
+        inline_candidates(&mut req, &self.auto_close)?;
+        // Retain the validated imports used by the inlined proofs, including
+        // modules that entered the original obligation through removed holes.
+        let assembled = if req.children.is_empty() && req.shared_child_ids.is_empty() {
+            specialize_glue(&ctx.leaf, &mut req.glue_proof)?;
+            assemble_leaf_obligation(
+                &ctx.leaf,
+                &req.glue_proof,
+                &req.glue_helpers,
+                Some(&req.parent_imports),
+            )?
+        } else {
+            assemble_glue_obligation(
+                ctx,
+                &req.children,
+                &req.glue_proof,
+                &req.glue_helpers,
+                Some(&req.parent_imports),
+            )?
+        };
+        req.parent_imports = assembled.effective_imports.iter().cloned().collect();
+        Ok((req, assembled))
+    }
+}
+
 impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
+    pub(super) async fn settle_inline_plan(
+        &self,
+        job: &ExternalVerificationJobRecord,
+        request: &VerifierRequestEnvelope,
+        verified: bool,
+        worker: Option<&str>,
+        now: f64,
+    ) -> Result<PublicVerificationJobRecord, DomainError> {
+        let plan: InlinePlan = serde_json::from_str(&job.payload_json)
+            .map_err(|_| DomainError::Internal("corrupt stored auto-close selection".into()))?;
+        let req = &plan.original;
+        let ctx = match self
+            .repo
+            .load_decomposition_verification_context(&req.parent_node_id, &req.shared_child_ids)
+            .await
+        {
+            Ok(ctx) => ctx,
+            Err(DataError::NotFound(_) | DataError::Conflict(_)) => None,
+            Err(err) => return Err(err.into_domain()),
+        };
+        let Some(ctx) = ctx.filter(|c| {
+            c.leaf.node_version == job.node_version
+                && c.leaf.lease_epoch == job.lease_epoch
+                && c.leaf.status == "LEASED"
+                && c.leaf.claimed_by.as_deref() == Some(&job.agent_id)
+                && c.leaf.lease_expires_at.is_some_and(|expiry| expiry > now)
+        }) else {
+            let result = json!({"ok":false,"execution_class":"LEASE_CONFLICT","error":"decomposition context or lease changed during auto-close"});
+            return Ok(self
+                .repo
+                .complete_external_job(
+                    &job.job_id,
+                    &job.verifier_request_json,
+                    &result.to_string(),
+                    now,
+                )
+                .await
+                .map_err(DataError::into_domain)?
+                .as_ref()
+                .unwrap_or(job)
+                .to_public());
+        };
+        if verified {
+            if let Ok((mut rewritten, assembled)) = plan.assemble(&ctx) {
+                if assembled.content_sha256 == request.content_sha256 {
+                    rewritten.now = now;
+                    let record = self
+                        .repo
+                        .commit_decomposition_and_complete_job(
+                            &rewritten,
+                            &job.job_id,
+                            &job.verifier_request_json,
+                            worker,
+                            now,
+                        )
+                        .await
+                        .map_err(DataError::into_domain)?;
+                    return Ok(record.to_public());
+                }
+            }
+        }
+        // A draft false positive or an assembly change across a restart must
+        // never authorize a rewrite. Verify the original once under a distinct,
+        // deterministic request ID so racing pollers cannot create extra jobs.
+        let Ok(original) = assemble_glue_obligation(
+            &ctx,
+            &req.children,
+            &req.glue_proof,
+            &req.glue_helpers,
+            Some(&req.parent_imports),
+        ) else {
+            return self
+                .complete_permanent_mcp_fault(
+                    job.clone(),
+                    "original decomposition no longer assembles",
+                    now,
+                )
+                .await;
+        };
+        let mut fallback = request.clone();
+        fallback.bench_id = "lean4-glue".into();
+        fallback.request_id = format!("pmjob-{}", &job.job_id[3..]);
+        fallback.content_sha256 = original.content_sha256;
+        let payload = VerifierLeanPayload {
+            request: fallback,
+            source: original.source,
+            signatures: vec![original.signature],
+            allowed_imports: original.allowed_imports,
+            target_module: None,
+            allow_sorry: false,
+            submitter_member_id: Some(req.member_key.clone()),
+        };
+        match self.api.enqueue_trusted_lean(&payload).await {
+            Ok(_) => {}
+            Err(DomainError::BadRequest(_) | DomainError::Conflict(_)) => {
+                return self
+                    .complete_permanent_mcp_fault(
+                        job.clone(),
+                        "verifier rejected original decomposition request",
+                        now,
+                    )
+                    .await;
+            }
+            Err(err) => return Err(err),
+        }
+        let record = self
+            .repo
+            .replace_decomposition_plan(
+                job,
+                &payload.request.request_id,
+                &json!(payload.request).to_string(),
+                &json!(req).to_string(),
+                now,
+            )
+            .await
+            .map_err(DataError::into_domain)?;
+        tracing::info!(job_id = %job.job_id, extra_formal_checks = 1, "verifying original decomposition after auto-close");
+        Ok(record.as_ref().unwrap_or(job).to_public())
+    }
+
     pub(super) fn project_settled_decomposition(
         public: PublicVerificationJobRecord,
         replayed: bool,
@@ -326,13 +488,6 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 ));
             }
         }
-        if let Some(max_attempts) = ctx.leaf.max_verify_attempts {
-            if ctx.leaf.verify_attempts_used >= max_attempts {
-                return Err(DomainError::Conflict(
-                    "max_verify_attempts budget exhausted for this lease".into(),
-                ));
-            }
-        }
         if req.operation == "submit_skeleton" {
             let allowed_deps: BTreeSet<&str> =
                 ctx.leaf.deps.iter().map(|d| d.node_id.as_str()).collect();
@@ -420,9 +575,9 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             environment_id: trusted_env.to_owned(),
             content_sha256: assembled.content_sha256,
         };
-        let req_json = serde_json::to_string(&verifier_req)
+        let mut req_json = serde_json::to_string(&verifier_req)
             .map_err(|err| DomainError::Internal(format!("serialize request: {err}")))?;
-        let lean_payload = VerifierLeanPayload {
+        let mut lean_payload = VerifierLeanPayload {
             request: verifier_req,
             source: assembled.source,
             signatures: vec![assembled.signature],
@@ -433,7 +588,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         };
 
         // 6. Reserve DB row before sending outbound request to trusted verifier.
-        let reserved = self
+        let mut reserved = self
             .repo
             .reserve_external_job(&CreateExternalVerificationJobRequest {
                 job_id: job_id.clone(),
@@ -481,6 +636,42 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 .await;
         }
 
+        // Only the reservation winner spends draft capacity. Freeze the chosen
+        // IDs and formal hash together before any formal request can escape.
+        let ids = self.auto_close_candidates(&ctx, &input.commit_req).await;
+        if !ids.is_empty() {
+            let plan = InlinePlan {
+                original: input.commit_req,
+                auto_close: ids,
+            };
+            if let Ok((rewritten, candidate)) = plan.assemble(&ctx) {
+                let request = &mut lean_payload.request;
+                request.request_id = format!("pminline-{}", &job_id[3..]);
+                if rewritten.children.is_empty() && rewritten.shared_child_ids.is_empty() {
+                    request.bench_id = "lean4-proof".into();
+                }
+                request.content_sha256 = candidate.content_sha256;
+                lean_payload.source = candidate.source;
+                lean_payload.signatures = vec![candidate.signature];
+                lean_payload.allowed_imports = candidate.allowed_imports;
+                req_json = json!(request).to_string();
+                reserved.record = self
+                    .repo
+                    .replace_decomposition_plan(
+                        &reserved.record,
+                        &reserved.record.verifier_request_id,
+                        &req_json,
+                        &json!(plan).to_string(),
+                        now + dispatch_started.elapsed().as_secs_f64(),
+                    )
+                    .await
+                    .map_err(DataError::into_domain)?
+                    .ok_or_else(|| {
+                        DomainError::Conflict("decomposition reservation changed".into())
+                    })?;
+            }
+        }
+
         // 7. Enqueue on trusted verifier, attach request ID, and inline-poll.
         match self.api.enqueue_trusted_lean(&lean_payload).await {
             Ok(_) => {
@@ -490,12 +681,34 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                         &job_id,
                         &lean_payload.request.request_id,
                         &req_json,
-                        now,
+                        now + dispatch_started.elapsed().as_secs_f64(),
                     )
                     .await
                     .map_err(DataError::into_domain)?
                     .unwrap_or(reserved.record);
                 self.wait_and_settle_decomposition(updated, now, false, dispatch_started)
+                    .await
+            }
+            Err(_) if lean_payload.request.request_id.starts_with("pminline-") => {
+                let public = self
+                    .settle_inline_plan(
+                        &reserved.record,
+                        &lean_payload.request,
+                        false,
+                        None,
+                        now + dispatch_started.elapsed().as_secs_f64(),
+                    )
+                    .await?;
+                if !public.pending {
+                    return Self::project_settled_decomposition(public, false);
+                }
+                let current = self
+                    .repo
+                    .get_external_job(&job_id)
+                    .await
+                    .map_err(DataError::into_domain)?
+                    .ok_or_else(|| DomainError::NotFound(format!("verification job {job_id}")))?;
+                self.wait_and_settle_decomposition(current, now, false, dispatch_started)
                     .await
             }
             Err(err) => {

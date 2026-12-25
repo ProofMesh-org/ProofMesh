@@ -625,7 +625,7 @@ pub async fn set_node_guidance(
         Ok(map) => map,
         Err(err) => return err.into_response(),
     };
-    if let Err(err) = reject_unknown_keys(&map, &["guidance"]) {
+    if let Err(err) = reject_unknown_keys(&map, &["guidance", "expected"]) {
         return err.into_response();
     }
     let guidance = match required_string(&map, "guidance") {
@@ -635,7 +635,19 @@ pub async fn set_node_guidance(
     if let Err(err) = planner.verify_node_in_task(&task_id, &node_id).await {
         return ApiError::from(err).into_response();
     }
-    match planner.set_node_guidance(&actor, &node_id, &guidance).await {
+    let expected = match map
+        .get("expected")
+        .cloned()
+        .map(serde_json::from_value::<pm_domain::GuidanceBaseline>)
+        .transpose()
+    {
+        Ok(value) => value,
+        Err(_) => return ApiError::bad_request("invalid guidance baseline").into_response(),
+    };
+    match planner
+        .set_node_guidance(&actor, &node_id, &guidance, expected.as_ref())
+        .await
+    {
         Ok(res) => json_response(&json!(res)),
         Err(err) => ApiError::from(err).into_response(),
     }

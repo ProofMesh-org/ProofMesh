@@ -241,9 +241,31 @@ fn assembles_glue_obligation_with_deps_shared_children_and_holes() {
         "theorem goal (dep_a : (True)) (shared_b : (∀ n : Nat, n + 0 = n)) (micro_1234567890abcdef_1 : (∀ n : Nat, n = n)) : (∀ (n : Nat), (n + 0 = n))"
     );
 
-    // Reject invalid Lean identifier in child_specs.
+    // New children, existing dependencies and inlined hypotheses share
+    // the same binder namespace. Never silently reassign a glue reference.
+    let mut punctuated = children.clone();
+    punctuated[0].node_id = "child-1:slot".into();
+    let glue =
+        assemble_glue_obligation(&ctx, &punctuated, "by exact child_1_slot", "", None).unwrap();
+    assert!(glue.signature.contains("(child_1_slot :"));
+    for id in ["dep-a", "shared:b", "child_1_slot"] {
+        let mut collision = punctuated.clone();
+        collision.push(ChildNodeSpec {
+            node_id: id.into(),
+            statement: "True".into(),
+            ..Default::default()
+        });
+        assert!(
+            assemble_glue_obligation(&ctx, &collision, "by trivial", "", None)
+                .unwrap_err()
+                .to_string()
+                .contains("binder collision")
+        );
+    }
+
+    // Reject invalid public IDs before interpolating any names.
     let bad_id = vec![ChildNodeSpec {
-        node_id: "bad-child".into(),
+        node_id: "bad child".into(),
         statement: "True".into(),
         ..Default::default()
     }];

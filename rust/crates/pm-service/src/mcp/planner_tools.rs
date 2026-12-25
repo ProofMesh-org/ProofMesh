@@ -27,6 +27,17 @@ pub trait PlannerToolsBackend: Send + Sync {
         args: &Value,
         now: f64,
     ) -> Result<Value, DomainError>;
+    async fn claim_candidates(
+        &self,
+        session: &McpSession,
+        query: &crate::dispatch::DispatchQuery,
+        now: f64,
+    ) -> Result<Vec<pm_domain::ClaimCandidate>, DomainError> {
+        let _ = (session, query, now);
+        Err(DomainError::ServiceUnavailable(
+            "claim candidate preview is not configured".into(),
+        ))
+    }
 }
 
 // Keep this helper module independent from MCP dispatch internals.  The public
@@ -150,7 +161,6 @@ fn optional_string_list(args: &Value, key: &str) -> Result<Vec<String>, DomainEr
 }
 
 /// The wire format also accepts JSON numbers and booleans from native clients.
-/// The legacy HTTP query parser still handles scalar text, never an array.
 fn dispatch_query(args: &Value) -> Result<crate::dispatch::DispatchQuery, DomainError> {
     let limit = match args.get("limit") {
         None | Some(Value::Null) => None,
@@ -173,21 +183,32 @@ fn dispatch_query(args: &Value) -> Result<crate::dispatch::DispatchQuery, Domain
             ))
         }
     };
-    let mut query = crate::dispatch::DispatchQuery::parse(
+    crate::dispatch::DispatchQuery::parse(
         args.get("model_family").and_then(Value::as_str),
-        None,
+        optional_string_list(args, "required_tags")?,
         limit.as_deref(),
         args.get("model_id").and_then(Value::as_str),
         ready,
-    )?;
-    for tag in optional_string_list(args, "required_tags")? {
-        let tag = tag.trim();
-        if tag.is_empty() {
-            return Err(DomainError::BadRequest(
-                "required_tags must contain non-empty strings".into(),
-            ));
+    )
+}
+
+pub(super) fn claim_query(args: &Value) -> Result<crate::dispatch::DispatchQuery, DomainError> {
+    let mut query = dispatch_query(args)?;
+    query.exclude_task_ids = optional_string_list(args, "exclude_task_ids")?;
+    let id = |key| match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        _ => required(args, key).map(|value| Some(value.to_owned())),
+    };
+    query.preferred_task_id = id("preferred_task_id")?;
+    query.task_ids = match args.get("task_ids") {
+        None | Some(Value::Null) => None,
+        _ => Some(optional_string_list(args, "task_ids")?),
+    };
+    if let Some(task_id) = id("task_id")? {
+        match &mut query.task_ids {
+            Some(ids) => ids.retain(|id| id == &task_id),
+            None => query.task_ids = Some(vec![task_id]),
         }
-        query.required_tags.push(tag.to_owned());
     }
     Ok(query)
 }
@@ -372,7 +393,7 @@ where
             }
             "get_leaderboard" => crate::live::leaderboard_for_repo(&self.repo, now).await,
             "get_dispatch_queue" => {
-                let query = dispatch_query(args)?;
+                let query = claim_query(args)?;
                 self.workbench
                     .dispatch_queue(&session.auth, now, &query, &self.backend)
                     .await
@@ -467,7 +488,8 @@ where
                         required(args, "node_id")?,
                         optional_string(args, "guidance")?
                             .unwrap_or_default()
-                            .as_str()
+                            .as_str(),
+                        None,
                     )
                     .await?
             )),
@@ -643,5 +665,45 @@ where
             }
             _ => Err(DomainError::BadRequest("unknown planner tool".into())),
         }
+    }
+
+    async fn claim_candidates(
+        &self,
+        session: &McpSession,
+        query: &crate::dispatch::DispatchQuery,
+        now: f64,
+    ) -> Result<Vec<pm_domain::ClaimCandidate>, DomainError> {
+        self.workbench
+            .dispatch_candidates(&session.auth, now, query, &self.backend)
+            .await
+    }
+}
+
+#[cfg(test)]
+mod claim_query_tests {
+    use super::claim_query;
+    use serde_json::json;
+
+    #[test]
+    fn claim_query_intersects_tasks_and_preserves_empty_filter() {
+        let query = claim_query(&json!({"task_id":"t2", "task_ids":["t1","t2"]})).unwrap();
+        assert_eq!(query.task_ids, Some(vec!["t2".into()]));
+        let empty = claim_query(&json!({"task_id":"t2", "task_ids":["t1"]})).unwrap();
+        assert_eq!(empty.task_ids, Some(Vec::new()));
+        let null = claim_query(&json!({"task_ids":null})).unwrap();
+        assert_eq!(null.task_ids, None);
+    }
+
+    #[test]
+    fn claim_query_keeps_tags_exclusions_preferences_and_readiness() {
+        let query = claim_query(&json!({
+            "required_tags":[" a ","b"], "exclude_task_ids":["t3"],
+            "preferred_task_id":"t2", "ready_only":true
+        }))
+        .unwrap();
+        assert_eq!(query.required_tags, vec!["a", "b"]);
+        assert_eq!(query.exclude_task_ids, vec!["t3"]);
+        assert_eq!(query.preferred_task_id.as_deref(), Some("t2"));
+        assert!(query.ready_only);
     }
 }
