@@ -209,6 +209,10 @@ pub fn build_router(state: AppState) -> Router {
                 post_route_with_pair!(routes::planner::force_release_node),
             )
             .route(
+                "/api/tasks/{task_id}/nodes/{node_id}/review-count-counterexample",
+                post_route_with_pair!(routes::planner::review_count_counterexample),
+            )
+            .route(
                 "/api/tasks/{task_id}/proposals",
                 read_route_with_path!(routes::proposals::list),
             )

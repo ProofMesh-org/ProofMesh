@@ -908,6 +908,38 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
             )
             .await
     }
+
+    /// Review a count counterexample attached to the active node version (`C-012` / `C-064`).
+    pub async fn review_count_counterexample(
+        &self,
+        actor: &PlannerActor,
+        req: &ReviewCountCounterexampleRequest,
+    ) -> Result<ReviewCountCounterexampleResult, DomainError> {
+        if !matches!(actor.role.as_str(), "planner" | "admin") {
+            return Err(DomainError::Forbidden("planner role required".into()));
+        }
+        let node_id = req.node_id.trim();
+        if node_id.is_empty() {
+            return Err(DomainError::BadRequest("node_id is required".into()));
+        }
+        if req.failure_id <= 0 {
+            return Err(DomainError::BadRequest("failure_id must be a positive integer".into()));
+        }
+        let trimmed = req.review_note.trim();
+        if trimmed.is_empty() || trimmed.len() > 2048 {
+            return Err(DomainError::BadRequest(
+                "review_note must be non-empty and at most 2048 bytes".into(),
+            ));
+        }
+        let normalized = ReviewCountCounterexampleRequest {
+            node_id: node_id.to_string(),
+            failure_id: req.failure_id,
+            confirm: req.confirm,
+            review_note: trimmed.to_string(),
+            now: req.now,
+        };
+        self.repo.review_count_counterexample(actor, &normalized).await
+    }
 }
 
 #[cfg(test)]

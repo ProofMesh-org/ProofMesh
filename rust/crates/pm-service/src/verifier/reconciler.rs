@@ -84,6 +84,36 @@ fn caller_can_read_job(input: &McpProofDispatchInput, job: &ExternalVerification
     )
 }
 
+/// Resolve the effective lease holder for `dispatch_mcp_proof` (`BLIND-J1A-02` / `DEC-17`).
+///
+/// Final `submit_proof` commits and scoped Prover instance credentials strictly require
+/// exact `claimed_by == input.agent_id`. Non-instance human `verify_draft` sessions that
+/// omit `agent_id` (so `input.agent_id == input.member_id`) may also compile drafts
+/// against their own `<member>:<suffix>` CLI/Prover lease, passing the exact holder into
+/// `reserve_external_job` so DB-level `FOR UPDATE` fencing stays unchanged.
+fn resolve_effective_lease_agent_id(
+    claimed_by: Option<&str>,
+    input: &McpProofDispatchInput,
+) -> Option<String> {
+    let holder = claimed_by?;
+    if holder == input.agent_id {
+        return Some(input.agent_id.clone());
+    }
+    let allow_member_prefix = input.operation == "verify_draft"
+        && input.instance_session.is_none()
+        && !input.explicit_submission
+        && input.authenticated_member.as_deref() == Some(input.member_id.as_str())
+        && input.agent_id == input.member_id;
+    if allow_member_prefix
+        && holder
+            .strip_prefix(input.member_id.as_str())
+            .is_some_and(|rest| rest.starts_with(':'))
+    {
+        return Some(holder.to_owned());
+    }
+    None
+}
+
 fn is_decomposition_operation(op: &str) -> bool {
     matches!(op, "submit_skeleton" | "submit_refinement")
 }
@@ -569,10 +599,15 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
                 ctx.backend
             )));
         }
-        if ctx.status != "LEASED"
-            || ctx.claimed_by.as_deref() != Some(input.agent_id.as_str())
-            || !ctx.lease_expires_at.is_some_and(|exp| exp > input.now)
-        {
+        let Some(effective_agent_id) =
+            resolve_effective_lease_agent_id(ctx.claimed_by.as_deref(), &input)
+        else {
+            return Err(DomainError::Conflict(format!(
+                "stale or inactive lease for {}",
+                input.operation
+            )));
+        };
+        if ctx.status != "LEASED" || !ctx.lease_expires_at.is_some_and(|exp| exp > input.now) {
             return Err(DomainError::Conflict(format!(
                 "stale or inactive lease for {}",
                 input.operation
@@ -605,7 +640,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
                 .find_external_job_by_key(
                     &input.operation,
                     &input.member_id,
-                    &input.agent_id,
+                    &effective_agent_id,
                     &input.node_id,
                     ctx.lease_epoch,
                     &base_id,
@@ -704,7 +739,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
                 task_id: ctx.task_id.clone(),
                 node_version: ctx.node_version,
                 lease_epoch: ctx.lease_epoch,
-                agent_id: input.agent_id.clone(),
+                agent_id: effective_agent_id,
                 member_id: input.member_id.clone(),
                 authenticated_member: input.authenticated_member.clone(),
                 instance_session: input.instance_session.clone(),
@@ -813,6 +848,8 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
 
 #[cfg(test)]
 mod delivery_runner_tests;
+#[cfg(test)]
+mod draft_lease_tests;
 #[cfg(test)]
 mod race_tests;
 #[cfg(test)]

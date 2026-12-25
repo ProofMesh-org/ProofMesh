@@ -391,7 +391,11 @@ impl<R: ClusterRepository, S: SystemRepository> LiveService<R, S> {
         let r = self.runtime()?;
         let mut payload = json!({"ok":true, "version":r.version, "api_mode":r.api_mode, "database_backend":r.database_backend, "backend":r.backend,"verifier_mode":r.verifier_mode,"roles":auth.roles,"role":auth.primary_role,"member_id":auth.member_id});
         if auth.planner() {
+            // Fixed human-in-the-loop replan approval policy (DEC-33 / C-020):
+            // HTTP Web Console planners can approve replan proposals, while MCP
+            // agent sessions never approve replans (`allow_agent_approve_replan = false`).
             payload["planner_can_approve_replan"] = json!(true);
+            payload["allow_agent_approve_replan"] = json!(false);
         }
         Ok(payload)
     }
@@ -834,7 +838,12 @@ mod live_tests {
         assert!(admin_workers[0].get("hardware").is_none());
 
         let pool = svc.cluster_verifiers(&admin, 1700000120.0).await.unwrap();
+        assert_eq!(pool.payload["online_workers"], 1);
+        assert_eq!(pool.payload["total_workers"], 1);
         assert_eq!(pool.payload["jobs"]["QUEUED"], 2);
+        let health = svc.health_for(&admin).await.unwrap();
+        assert_eq!(health["planner_can_approve_replan"], true);
+        assert_eq!(health["allow_agent_approve_replan"], false);
         let workers = pool.payload["workers"].as_array().unwrap();
         assert_eq!(workers.len(), 1);
         assert_eq!(workers[0]["worker_id"], "draft-abc123");

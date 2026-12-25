@@ -38,6 +38,15 @@ pub trait TaskRepository: Send + Sync {
     /// The task a node belongs to (retired `validate_note_scope`); None when
     /// the node id is unknown.
     async fn note_node_task(&self, node_id: &str) -> Result<Option<String>, DataError>;
+
+    /// Pending replan proposals attached to a task for `GET /api/tasks/{task_id}` (`C-019`).
+    async fn list_pending_replan_proposals(
+        &self,
+        task_id: &str,
+    ) -> Result<Vec<pm_domain::ReplanProposalDetail>, DataError> {
+        let _ = task_id;
+        Ok(Vec::new())
+    }
 }
 
 #[async_trait]
@@ -172,6 +181,26 @@ impl TaskRepository for PgRepositories {
             .await?;
         tx.commit().await?;
         Ok(value)
+    }
+
+    async fn list_pending_replan_proposals(
+        &self,
+        task_id: &str,
+    ) -> Result<Vec<pm_domain::ReplanProposalDetail>, DataError> {
+        super::planner::replanning::proposals::list_replan_proposals_detail(
+            self,
+            task_id,
+            Some("PENDING"),
+        )
+        .await
+        .map_err(|e| match e {
+            pm_domain::DomainError::BadRequest(m) => DataError::InvalidInput(m),
+            pm_domain::DomainError::Forbidden(m) => DataError::Forbidden(m),
+            pm_domain::DomainError::NotFound(m) => DataError::NotFound(m),
+            pm_domain::DomainError::Conflict(m) => DataError::Conflict(m),
+            pm_domain::DomainError::ServiceUnavailable(m) => DataError::Unavailable(m),
+            other => DataError::Query(other.to_string()),
+        })
     }
 }
 

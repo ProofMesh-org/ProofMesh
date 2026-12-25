@@ -478,6 +478,14 @@ impl<R: TaskRepository> WorkbenchService<R> {
             "shared_prelude":t.shared_prelude,"imports":t.imports,"nodes":nodes,"paused_count":paused_count,
             "server_time":now,
         });
+        if auth.planner() || auth.roles.contains("prover") {
+            let pending = self
+                .repo
+                .list_pending_replan_proposals(task_id)
+                .await
+                .map_err(DataError::into_domain)?;
+            view["pending_proposals"] = json!(pending);
+        }
         if auth.planner() {
             view["merged_source"] = json!(t.merged_source);
             view["merge_error"] = json!(t.merge_error);
@@ -649,6 +657,9 @@ impl<R: TaskRepository + ClusterRepository> WorkbenchService<R> {
         ))
     }
 }
+
+#[cfg(test)]
+mod overview_tests;
 
 #[cfg(test)]
 mod tests {

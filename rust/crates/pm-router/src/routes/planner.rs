@@ -1,18 +1,21 @@
 //! Planner control-plane routes:
 //! - `POST /api/tasks` (`201 Created`)
 //! - `POST /api/tasks/{task_id}/policy` (`200 OK`)
-//! - `POST /api/tasks/{task_id}/nodes/{node_id}/{guidance,routing,release}` (`200 OK`)
+//! - `POST /api/tasks/{task_id}/nodes/{node_id}/{guidance,routing,release,review-count-counterexample}` (`200 OK`)
 //! - `GET /api/admin/goldbach/catalogue` (`200 OK`)
 //! - `POST /api/admin/goldbach/catalogue` (`201 Created`)
 //! - `POST /api/admin/goldbach/catalogue/{task_id}` (`200 OK`)
+
+mod counterexample;
+pub use counterexample::review_count_counterexample;
 
 use axum::extract::{Path, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use pm_domain::{
     is_goldbach_gap_id, CheckpointEvent, CheckpointOutcome, CreateTaskInput, DomainError,
-    SetNodeRoutingInput, TaskPolicyMetadata, UpdateTaskPolicyInput, CATALOGUE_PAUSE_TAG,
-    CHECKPOINT_TARGET,
+    ReviewCountCounterexampleRequest, SetNodeRoutingInput, TaskPolicyMetadata,
+    UpdateTaskPolicyInput, CATALOGUE_PAUSE_TAG, CHECKPOINT_TARGET,
 };
 use pm_service::auth::AuthContext;
 use pm_service::planner::generate_entity_id;

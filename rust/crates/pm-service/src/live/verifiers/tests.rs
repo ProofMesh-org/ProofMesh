@@ -230,3 +230,55 @@ async fn pool_client_merges_trusted_and_draft_summary_and_degrades_on_404() {
     assert_eq!(lanes["L1"]["free_slots"], 3);
     assert_eq!(lanes["L2"]["free_slots"], 1);
 }
+
+#[test]
+fn project_verifier_pool_emits_online_and_total_workers() {
+    use crate::auth::StaticTokenConfig;
+    use crate::live::tiers::TierConfig;
+    use crate::live::LiveService;
+
+    let info = pm_domain::RuntimeInfo {
+        service: pm_domain::SERVICE_NAME.to_string(),
+        version: pm_domain::HOST_VERSION.to_string(),
+        api_mode: "headless".to_string(),
+        database_backend: "postgresql".to_string(),
+        backend: "lean".to_string(),
+        verifier_mode: "remote".to_string(),
+        public_dashboard: true,
+        auth_required: true,
+        github_login: false,
+        endpoints: pm_domain::RuntimeEndpoints::default(),
+    };
+    let svc = LiveService::new(
+        (),
+        pm_data::MockSystemRepository::new(info),
+        &StaticTokenConfig::default(),
+        TierConfig::default(),
+    );
+
+    let empty = project_verifier_pool(&svc, None).unwrap();
+    assert_eq!(empty.payload["online_workers"], 0);
+    assert_eq!(empty.payload["total_workers"], 0);
+    assert_eq!(empty.payload["workers"], json!([]));
+
+    let snap = ExternalVerifierPoolSnapshot {
+        online_workers: 3,
+        total_workers: 2, // max(total_workers, online_workers) -> 3
+        workers: vec![json!({"worker_id": "w1", "status": "ONLINE"})],
+        queued_draft_jobs: 4,
+        ..Default::default()
+    };
+    let populated = project_verifier_pool(&svc, Some(&snap)).unwrap();
+    assert_eq!(populated.payload["online_workers"], 3);
+    assert_eq!(populated.payload["total_workers"], 3);
+    assert_eq!(populated.payload["jobs"]["QUEUED"], 4);
+
+    let larger_total = ExternalVerifierPoolSnapshot {
+        online_workers: 2,
+        total_workers: 5,
+        ..Default::default()
+    };
+    let with_offline = project_verifier_pool(&svc, Some(&larger_total)).unwrap();
+    assert_eq!(with_offline.payload["online_workers"], 2);
+    assert_eq!(with_offline.payload["total_workers"], 5);
+}

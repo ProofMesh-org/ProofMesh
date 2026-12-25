@@ -402,6 +402,7 @@ pub enum GitHubManagement {
     Membership {
         uid: i64,
         roles: Option<Vec<String>>,
+        expected_roles: Option<Vec<String>>,
     },
 }
 

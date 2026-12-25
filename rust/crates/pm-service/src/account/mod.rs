@@ -769,14 +769,45 @@ impl<R: AccountAdminRepository> GitHubAccountService<R> {
                 .as_i64()
                 .filter(|i| *i > 0)
                 .ok_or_else(|| DomainError::BadRequest("invalid GitHub ID".into()))?;
+            let expected_roles = match body.get("expected_roles") {
+                None | Some(Value::Null) => None,
+                Some(val) => {
+                    let parsed: Vec<String> = serde_json::from_value(val.clone())
+                        .map_err(|_| DomainError::BadRequest("invalid expected_roles".into()))?;
+                    let mut normalized = Vec::with_capacity(parsed.len());
+                    for raw in &parsed {
+                        let token = normalize_role_token(raw.as_str());
+                        if !matches!(
+                            token,
+                            "prover"
+                                | "planner"
+                                | "admin"
+                                | "verifier"
+                                | "trusted_verifier"
+                                | "draft_verifier"
+                        ) {
+                            return Err(DomainError::BadRequest("invalid expected_roles".into()));
+                        }
+                        normalized.push(token.to_string());
+                    }
+                    normalized.sort();
+                    normalized.dedup();
+                    Some(normalized)
+                }
+            };
             match body["action"].as_str() {
-                Some("remove") => GitHubManagement::Membership { uid, roles: None },
+                Some("remove") => GitHubManagement::Membership {
+                    uid,
+                    roles: None,
+                    expected_roles,
+                },
                 Some("roles") => {
                     let roles: Vec<String> = serde_json::from_value(body["roles"].clone())
                         .map_err(|_| DomainError::BadRequest("invalid member roles".into()))?;
                     GitHubManagement::Membership {
                         uid,
                         roles: Some(validate_member_roles(&roles, None)?.1),
+                        expected_roles,
                     }
                 }
                 _ => return Err(DomainError::BadRequest("unknown github action".into())),
@@ -805,14 +836,14 @@ impl<R: AccountAdminRepository + AuthRepository> GitHubAccountService<R> {
             ));
         }
         if bearer.is_empty() {
-            return Err(DomainError::Forbidden("GitHub session expired".into()));
+            return Err(DomainError::Unauthorized("GitHub session expired".into()));
         }
         let session = self
             .repo
             .github_session(&sha256_hex(bearer), now)
             .await
             .map_err(DataError::into_domain)?
-            .ok_or_else(|| DomainError::Forbidden("GitHub session expired".into()))?;
+            .ok_or_else(|| DomainError::Unauthorized("GitHub session expired".into()))?;
         let (member_id, roles, tier) = match &session.member {
             None => (None, Vec::new(), None),
             Some(member) if member.roles.is_empty() => {
@@ -856,6 +887,9 @@ impl<R: AccountAdminRepository + AuthRepository> GitHubAccountService<R> {
         })
     }
 }
+
+#[cfg(test)]
+mod w3_tests;
 
 #[cfg(test)]
 mod credits_tests {

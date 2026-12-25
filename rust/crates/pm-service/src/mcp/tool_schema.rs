@@ -405,9 +405,8 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
                     "node_id":nonempty(), "target_node_id":nonempty(),
                     "task_id":nonempty(),
                     "status":{"type":"string","enum":["PENDING","APPROVED","REJECTED","SUPERSEDED"]},
-                    "new_statement":nonempty(),
                     "child_specs":{"type":"array","maxItems":8,"items":child},
-                    "glue_proof":proof(), "proof_body":proof(), "rationale":bounded(1024),
+                    "glue_proof":proof(), "rationale":bounded(1024),
                     "keep_children":retained_ids(), "shared_child_ids":retained_ids(),
                     "glue_helpers":helpers(), "model_id":{"type":"string"},
                     "model_family":{"type":"string"}, "harness":{"type":"string"},
@@ -570,6 +569,25 @@ mod tests {
             s.allow_agent_approve_replan = approve_replan;
             let h = s.tools_hash();
             assert_eq!(h.len(), 16);
+        }
+    }
+
+    #[test]
+    fn replan_node_schema_omits_unsupported_statement_and_proof_body_modes() {
+        for role in ["planner", "admin", "prover"] {
+            let s = session(role, Some("Ada"), false, true);
+            let props = &definition("replan_node", &s)["inputSchema"]["properties"];
+            assert!(
+                props.get("new_statement").is_none(),
+                "replan_node for {role} must not advertise unsupported 503 new_statement"
+            );
+            assert!(
+                props.get("proof_body").is_none(),
+                "replan_node for {role} must not advertise unsupported 503 proof_body"
+            );
+            assert!(props.get("child_specs").is_some());
+            assert!(props.get("glue_proof").is_some());
+            assert!(props.get("glue_helpers").is_some());
         }
     }
 }

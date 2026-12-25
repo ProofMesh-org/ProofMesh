@@ -892,6 +892,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 Ok(build_task_overview_payload(
                     &bundle,
                     self.config.import_evidence.as_ref(),
+                    self.config.observed_verifier_ready,
                     &verification_job_access,
                     now,
                 ))

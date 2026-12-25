@@ -592,3 +592,82 @@ async fn admin_notices_maintenance_and_runtime_settings_cas() {
     ));
     cleanup.finish().await;
 }
+
+#[tokio::test]
+async fn account_read_unauthorized_and_manage_github_cas_last_admin_guard() {
+    let Some((pool, repo, cleanup)) = fixture().await else {
+        return;
+    };
+    let svc = GitHubAccountService::new(repo).with_secrets(FixedSecrets::new());
+
+    // C-005: empty and expired/missing bearers return Unauthorized (401).
+    assert!(matches!(
+        svc.account_read("", json!({}), 600.0).await.unwrap_err(),
+        DomainError::Unauthorized(_)
+    ));
+    assert!(matches!(
+        svc.account_read("pm_web_expired", json!({}), 600.0)
+            .await
+            .unwrap_err(),
+        DomainError::Unauthorized(_)
+    ));
+
+    // C-007: seed sole active admin, verify CAS mismatch & last-admin lockout -> 409,
+    // and verify roles are emitted as a JSON array.
+    seed_member(&pool, 801, "admin-one", "admin-one", &["admin"], 500.0).await;
+    let listed = svc.manage_github(json!({}), 601.0).await.unwrap();
+    let row = listed["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["github_id"] == 801)
+        .unwrap();
+    assert_eq!(row["roles"], json!(["admin"]));
+
+    assert!(matches!(
+        svc.manage_github(
+            json!({
+                "action": "roles",
+                "github_id": 801,
+                "roles": ["member"],
+                "expected_roles": ["member"],
+            }),
+            602.0,
+        )
+        .await
+        .unwrap_err(),
+        DomainError::Conflict(_)
+    ));
+    assert!(matches!(
+        svc.manage_github(
+            json!({
+                "action": "remove",
+                "github_id": 801,
+                "expected_roles": ["admin"],
+            }),
+            603.0,
+        )
+        .await
+        .unwrap_err(),
+        DomainError::Conflict(_)
+    ));
+
+    // Adding a second admin unlocks demoting the first.
+    seed_member(&pool, 802, "admin-two", "admin-two", &["admin"], 501.0).await;
+    svc.manage_github(
+        json!({
+            "action": "roles",
+            "github_id": 801,
+            "roles": ["maintainer"],
+            "expected_roles": ["admin"],
+        }),
+        604.0,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        fetch_member_roles(&pool, 801).await,
+        Some(vec!["planner".to_string()])
+    );
+    cleanup.finish().await;
+}

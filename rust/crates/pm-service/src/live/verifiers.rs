@@ -531,17 +531,24 @@ pub(super) fn project_verifier_pool<R, S: SystemRepository>(
 ) -> Result<LiveSnapshot, DomainError> {
     let runtime = svc.runtime()?;
     let mut jobs = zero_jobs();
-    let (workers, queued_count) = match pool {
+    let (workers, online_workers, total_workers, queued_count) = match pool {
         Some(p) => {
             jobs = project_jobs(p);
             let queued = jobs["QUEUED"];
-            (p.workers.clone(), queued)
+            (
+                p.workers.clone(),
+                p.online_workers,
+                p.total_workers.max(p.online_workers),
+                queued,
+            )
         }
-        None => (Vec::new(), 0),
+        None => (Vec::new(), 0, 0, 0),
     };
     let mut payload = json!({
         "verifier_mode": runtime.verifier_mode,
         "backend": runtime.backend,
+        "online_workers": online_workers,
+        "total_workers": total_workers,
         "jobs": jobs,
         "workers": workers,
         "capacity": capacity::project(pool),

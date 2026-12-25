@@ -1,6 +1,7 @@
 mod route_matrix;
 mod runtime_bootstrap;
 mod w2_contracts;
+mod w3_contracts;
 use super::*;
 use axum::body::Body;
 use axum::http::{header, HeaderMap, Request, StatusCode};
@@ -506,6 +507,23 @@ impl PlannerControlService for StubPlanner {
         Err(DomainError::ServiceUnavailable("stub".into()))
     }
 
+    async fn review_count_counterexample(
+        &self,
+        _actor: &pm_domain::PlannerActor,
+        req: &pm_domain::ReviewCountCounterexampleRequest,
+    ) -> Result<pm_domain::ReviewCountCounterexampleResult, DomainError> {
+        if req.failure_id <= 0 {
+            return Err(DomainError::BadRequest("failure_id must be a positive integer".into()));
+        }
+        Ok(pm_domain::ReviewCountCounterexampleResult {
+            node_id: req.node_id.clone(),
+            version: 1,
+            failure_id: req.failure_id,
+            disposition: if req.confirm { "CONFIRMED" } else { "DISMISSED" }.into(),
+            status: if req.confirm { "NEEDS_REPLAN" } else { "OPEN" }.into(),
+        })
+    }
+
     async fn list_replan_proposals(
         &self,
         _task_id: &str,
@@ -751,6 +769,13 @@ impl PlannerControlService for ProposalTestPlanner {
         StubPlanner
             .force_release_node(actor, node_id, reason, now)
             .await
+    }
+    async fn review_count_counterexample(
+        &self,
+        actor: &pm_domain::PlannerActor,
+        req: &pm_domain::ReviewCountCounterexampleRequest,
+    ) -> Result<pm_domain::ReviewCountCounterexampleResult, DomainError> {
+        StubPlanner.review_count_counterexample(actor, req).await
     }
     async fn list_replan_proposals(
         &self,

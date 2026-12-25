@@ -12,9 +12,9 @@ use pm_domain::{
     ForceReleaseNodeResult, GitHubAccountRead, GoldbachCatalogue, MaintenanceState,
     MemberPatRecord, PlannerActor, ProverAttachResult, ProverConfigureCommand,
     ProverInstancesSnapshot, ProverPulseResult, PublishNoticeInput, RejectReplanProposalInput,
-    RejectReplanProposalResult, ReplanProposalDetail, RuntimeInfo, SetNodeGuidanceResult,
-    SetNodeRoutingInput, SetNodeRoutingResult, SiteNoticeRecord, TaskPolicyMetadata, TaskQuery,
-    UpdateTaskPolicyInput,
+    RejectReplanProposalResult, ReplanProposalDetail, ReviewCountCounterexampleRequest,
+    ReviewCountCounterexampleResult, RuntimeInfo, SetNodeGuidanceResult, SetNodeRoutingInput,
+    SetNodeRoutingResult, SiteNoticeRecord, TaskPolicyMetadata, TaskQuery, UpdateTaskPolicyInput,
 };
 use pm_service::auth::{AuthContext, Credentials, ReadRoute};
 use pm_service::mcp::{McpOutcome, McpSession};
@@ -280,6 +280,12 @@ pub trait PlannerControlService: Send + Sync {
         reason: &str,
         now: f64,
     ) -> Result<ForceReleaseNodeResult, DomainError>;
+
+    async fn review_count_counterexample(
+        &self,
+        actor: &PlannerActor,
+        req: &ReviewCountCounterexampleRequest,
+    ) -> Result<ReviewCountCounterexampleResult, DomainError>;
 
     async fn list_replan_proposals(
         &self,

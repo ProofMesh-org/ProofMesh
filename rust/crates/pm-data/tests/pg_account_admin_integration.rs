@@ -3,6 +3,8 @@
 
 #[path = "common/bootstrap.rs"]
 mod bootstrap;
+#[path = "pg_account_admin_integration/github_cas.rs"]
+mod github_cas;
 #[path = "pg_account_admin_integration/lock_order.rs"]
 mod lock_order;
 use pm_data::{
@@ -308,6 +310,7 @@ async fn exercise_account_admin(config: PgPoolConfig) {
     check_auto_provision_edge_cases(&pool, &repo).await;
     check_quarantine_multi_pat_and_member_hint(&pool, &repo).await;
     lock_order::check_membership_lock_order(&pool, &repo).await;
+    github_cas::check_github_cas_and_last_admin(&pool, &repo).await;
     check_github_admin_view(&pool, &repo).await;
     pool.close().await;
 }
@@ -449,6 +452,7 @@ async fn check_github_admin_view(pool: &PgPoolHandle, repo: &PgRepositories) {
     }
     let row = members.iter().find(|m| m["github_id"] == 1031).unwrap();
     assert_eq!(row["member_id"], "ViewMember");
+    assert_eq!(row["roles"], serde_json::json!(["prover"]));
     sqlx::query("ALTER TABLE github_members DROP COLUMN internal_note")
         .execute(pool.pool())
         .await

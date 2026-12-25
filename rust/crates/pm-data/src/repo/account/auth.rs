@@ -108,7 +108,11 @@ pub(super) async fn manage_github(
     let mut tx = repo.pool.begin_read_write().await?;
     match action {
         GitHubManagement::List => {}
-        GitHubManagement::Membership { uid, roles } => {
+        GitHubManagement::Membership {
+            uid,
+            roles,
+            expected_roles,
+        } => {
             let removed = roles.as_deref().is_none_or(<[_]>::is_empty);
             // Canonical lock order (`SEAM-02`, `BLIND-J5-07`):
             // pm_github_members_admin -> github_members -> pm_member_pat ->
@@ -121,17 +125,67 @@ pub(super) async fn manage_github(
             )
             .execute(&mut *tx)
             .await?;
-            let member: String = sqlx::query_scalar(
-                "UPDATE github_members
-                 SET roles=$1
-                 WHERE github_id=$2
-                 RETURNING member_id",
+            let (member, current_roles_json): (String, String) = sqlx::query_as(
+                "SELECT member_id, roles FROM github_members WHERE github_id = $1 FOR UPDATE",
             )
-            .bind(json!(roles.as_deref().unwrap_or_default()).to_string())
             .bind(uid)
             .fetch_optional(&mut *tx)
             .await?
             .ok_or_else(|| DataError::NotFound("not found".into()))?;
+            let mut current_roles: Vec<String> = decode_roles_json(&current_roles_json)?
+                .into_iter()
+                .map(|r| pm_domain::normalize_role_token(&r).to_string())
+                .collect();
+            current_roles.sort();
+            current_roles.dedup();
+            if let Some(mut expected) = expected_roles {
+                for r in &mut expected {
+                    *r = pm_domain::normalize_role_token(r).to_string();
+                }
+                expected.sort();
+                expected.dedup();
+                if current_roles != expected {
+                    return Err(DataError::Conflict(
+                        "github member roles changed concurrently; reload and retry".into(),
+                    ));
+                }
+            }
+            // Protect the last active GitHub admin from removal or demotion so OAuth web
+            // operators cannot lock themselves out of /admin (static Host env tokens stay
+            // independent break-glass credentials outside github_members).
+            let was_admin = current_roles.iter().any(|r| r == "admin");
+            let will_be_admin = roles
+                .as_deref()
+                .is_some_and(|rs| rs.iter().any(|r| r == "admin"));
+            if was_admin && !will_be_admin {
+                let other_admins: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM github_members
+                     WHERE github_id <> $1
+                       AND EXISTS (
+                           SELECT 1 FROM jsonb_array_elements_text(
+                               CASE WHEN jsonb_typeof(pm_json_extract_jsonb(roles, '$')) = 'array'
+                                    THEN pm_json_extract_jsonb(roles, '$')
+                                    ELSE '[]'::jsonb
+                               END
+                           ) AS r WHERE r = 'admin'
+                       )",
+                )
+                .bind(uid)
+                .fetch_one(&mut *tx)
+                .await?;
+                if other_admins == 0 {
+                    return Err(DataError::Conflict(
+                        "cannot remove or demote the last active admin".into(),
+                    ));
+                }
+            }
+            sqlx::query("UPDATE github_members SET roles=$1 WHERE github_id=$2")
+                .bind(json!(roles.as_deref().unwrap_or_default()).to_string())
+                .bind(uid)
+                .execute(&mut *tx)
+                .await?;
+            // Invalidate sessions strictly AFTER CAS and last-admin validation so
+            // a 409 Conflict never revokes an active session (`SEAM-02`).
             if removed {
                 sqlx::query("DELETE FROM github_sessions WHERE github_id=$1")
                     .bind(uid)
@@ -254,7 +308,12 @@ pub(super) async fn manage_github(
         "SELECT jsonb_build_object(
              'deadline', NULL,
              'members', ARRAY(SELECT to_jsonb(m) FROM (
-                 SELECT github_id, login, member_id, roles, joined_at
+                 SELECT github_id, login, member_id,
+                        CASE WHEN jsonb_typeof(pm_json_extract_jsonb(roles, '$')) = 'array'
+                             THEN pm_json_extract_jsonb(roles, '$')
+                             ELSE '[]'::jsonb
+                        END AS roles,
+                        joined_at
                  FROM github_members ORDER BY github_id LIMIT 1000
              ) m),
              'requests', '[]'::jsonb,

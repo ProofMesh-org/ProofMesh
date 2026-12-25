@@ -132,7 +132,10 @@ pub(super) fn single_node_solvability(
     }
 }
 
-pub(super) fn build_grh_support(allowed_imports: &[String]) -> Option<Value> {
+pub(super) fn build_grh_support(
+    allowed_imports: &[String],
+    verifier_ready_observed: Option<bool>,
+) -> Option<Value> {
     let mut modules_ready: Vec<&str> = Vec::new();
     for &mod_name in GRH_BASE_MODULES {
         if allowed_imports.iter().any(|a| a == mod_name) {
@@ -154,14 +157,14 @@ pub(super) fn build_grh_support(allowed_imports: &[String]) -> Option<Value> {
     let first = modules_ready[0];
     Some(json!({
         "available": true,
-        "verifier_ready_observed": false,
+        "verifier_ready_observed": verifier_ready_observed,
         "modules": modules_ready,
         "prefix_namespaces": prefix_namespaces,
         "theorems": GRH_PROVED_THEOREMS,
         "usage": format!(
             "RH/GRH is formally proved in Lean using standard axioms only. \
-             Pass imports=[\"{first}\"] to verify_draft, submit_proof, submit_refinement, \
-             submit_skeleton, check_exploration, or replan_node instead of re-proving RH/GRH."
+             Pass imports=[\"{first}\"] to submit_proof, decompose_node, or replan_node \
+             instead of re-proving RH/GRH."
         ),
     }))
 }
@@ -169,6 +172,7 @@ pub(super) fn build_grh_support(allowed_imports: &[String]) -> Option<Value> {
 pub(super) fn build_task_overview_payload(
     bundle: &TaskOverviewBundle,
     evidence: &dyn ImportEvidence,
+    observed_verifier_ready: bool,
     verification_job_access: &BTreeMap<String, bool>,
     now: f64,
 ) -> Value {
@@ -608,7 +612,7 @@ pub(super) fn build_task_overview_payload(
                 "keep_children": p.keep_children,
                 "shared_child_ids": p.shared_child_ids,
                 "child_specs": specs,
-                "glue_check": "LEAN_CHECKED",
+                "glue_check": check_label,
                 "glue_proof": spotlight_untrusted(&p.glue_proof, &nonce),
                 "glue_helpers": spotlight_untrusted(&p.glue_helpers, &nonce),
                 "rationale": spotlight_untrusted(&p.rationale, &nonce),
@@ -706,8 +710,109 @@ pub(super) fn build_task_overview_payload(
         "untrusted_data_delimiter": delimiter,
         "peer_policy": PEER_POLICY,
     });
-    if let Some(grh) = build_grh_support(&t.allowed_imports) {
+    let grh_verifier_ready = observed_verifier_ready.then(|| {
+        let mut grh_imports = BTreeSet::new();
+        for &mod_name in GRH_BASE_MODULES {
+            if t.allowed_imports.iter().any(|a| a == mod_name) {
+                grh_imports.insert(mod_name);
+            }
+        }
+        if t.allowed_imports.iter().any(|a| a == "ResearchSupport.GRH") {
+            grh_imports.insert("ResearchSupport.GRH");
+        }
+        !grh_imports.is_empty()
+            && grh_imports
+                .iter()
+                .any(|&m| evidence.check(&summary_record, &BTreeSet::from([m])).environment_ready)
+    });
+    if let Some(grh) = build_grh_support(&t.allowed_imports, grh_verifier_ready) {
         overview["grh_support"] = grh;
     }
     overview
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workbench::ImportReadiness;
+    use pm_domain::{OverviewProposalRecord, TaskRecord};
+
+    struct StaticEvidence(bool);
+
+    impl ImportEvidence for StaticEvidence {
+        fn check(&self, _task: &TaskSummaryRecord, _imports: &BTreeSet<&str>) -> ImportReadiness {
+            ImportReadiness {
+                environment_ready: self.0,
+                signature_index_ready: self.0,
+            }
+        }
+    }
+
+    fn sample_bundle(backend: &str) -> TaskOverviewBundle {
+        TaskOverviewBundle {
+            task: TaskRecord {
+                task_id: "T-mock".into(),
+                module_name: "Demo.Mod".into(),
+                status: "ACTIVE".into(),
+                backend: backend.into(),
+                allowed_imports: vec!["ResearchSupport.GRH".into()],
+                dispatch_enabled: true,
+                ..Default::default()
+            },
+            pending_proposals: vec![OverviewProposalRecord {
+                proposal_id: "rp-1".into(),
+                task_id: "T-mock".into(),
+                target_node_id: "n-1".into(),
+                status: "PENDING".into(),
+                child_specs: "[]".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn overview_uses_backend_check_label_and_clean_grh_support() {
+        let access = BTreeMap::new();
+        let mock_unobserved = build_task_overview_payload(
+            &sample_bundle("mock"),
+            &BaseImportsOnly,
+            false,
+            &access,
+            100.0,
+        );
+        assert_eq!(mock_unobserved["pending_proposals"][0]["glue_check"], "MOCK_CHECKED");
+        assert!(mock_unobserved["grh_support"]["verifier_ready_observed"].is_null());
+        let usage = mock_unobserved["grh_support"]["usage"].as_str().unwrap();
+        assert!(!usage.contains("check_exploration"));
+        assert!(!usage.contains("verify_draft"));
+        assert!(!usage.contains("submit_skeleton"));
+        assert!(!usage.contains("submit_refinement"));
+        assert!(usage.contains("submit_proof, decompose_node, or replan_node"));
+
+        let lean_observed_ready = build_task_overview_payload(
+            &sample_bundle("lean"),
+            &StaticEvidence(true),
+            true,
+            &access,
+            100.0,
+        );
+        assert_eq!(lean_observed_ready["pending_proposals"][0]["glue_check"], "LEAN_CHECKED");
+        assert_eq!(
+            lean_observed_ready["grh_support"]["verifier_ready_observed"],
+            json!(true)
+        );
+
+        let lean_observed_not_ready = build_task_overview_payload(
+            &sample_bundle("lean"),
+            &StaticEvidence(false),
+            true,
+            &access,
+            100.0,
+        );
+        assert_eq!(
+            lean_observed_not_ready["grh_support"]["verifier_ready_observed"],
+            json!(false)
+        );
+    }
 }

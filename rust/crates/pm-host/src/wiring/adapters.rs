@@ -233,6 +233,14 @@ where
             .await
     }
 
+    async fn review_count_counterexample(
+        &self,
+        actor: &PlannerActor,
+        req: &ReviewCountCounterexampleRequest,
+    ) -> Result<ReviewCountCounterexampleResult, DomainError> {
+        self.planner.review_count_counterexample(actor, req).await
+    }
+
     async fn list_replan_proposals(
         &self,
         task_id: &str,

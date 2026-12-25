@@ -21,7 +21,8 @@ use pm_domain::{
     ForceReleaseNodeResult, GitHubAccountRead, GoldbachCatalogue, MaintenanceState,
     MemberPatRecord, MigrationCheckReport, MigrationDefinition, PlannerActor, ProverAttachResult,
     ProverConfigureCommand, ProverInstancesSnapshot, ProverPulseResult, PublishNoticeInput,
-    RejectReplanProposalInput, RejectReplanProposalResult, ReplanProposalDetail, RuntimeInfo,
+    RejectReplanProposalInput, RejectReplanProposalResult, ReplanProposalDetail,
+    ReviewCountCounterexampleRequest, ReviewCountCounterexampleResult, RuntimeInfo,
     SetNodeGuidanceResult, SetNodeRoutingInput, SetNodeRoutingResult, SiteNoticeRecord,
     TaskPolicyMetadata, TaskQuery, UpdateTaskPolicyInput,
 };
