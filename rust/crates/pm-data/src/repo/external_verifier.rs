@@ -148,8 +148,8 @@ pub trait ExternalVerifierRepository: Send + Sync {
 
     /// Lists active v4 delivery verification rows matching `capability` that are
     /// ready to poll (`dispatched`) or eligible to dispatch (`pending_dispatch`
-    /// with enabled bench, pending review, current work version, and active
-    /// submitted/accepted work status).
+    /// with an enabled bench, current work version and matching review/work
+    /// states of `pending/SUBMITTED` or `accepted/ACCEPTED`).
     async fn list_active_delivery_verifications(
         &self,
         capability: &str,

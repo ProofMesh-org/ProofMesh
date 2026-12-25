@@ -477,9 +477,11 @@ impl ExternalVerifierRepository for MemRepo {
                         || (d.dispatch_state == "pending_dispatch"
                             && build_tier.is_none_or(|tier| d.work_spec["build_tier"] == tier)
                             && d.bench_enabled
-                            && d.review_status == "pending"
                             && d.work_version == d.current_work_version
-                            && matches!(d.work_status.as_str(), "SUBMITTED" | "ACCEPTED")))
+                            && matches!(
+                                (d.review_status.as_str(), d.work_status.as_str()),
+                                ("pending", "SUBMITTED") | ("accepted", "ACCEPTED")
+                            )))
             })
             .cloned()
             .collect())
@@ -922,6 +924,15 @@ async fn verify_draft_routes_through_unified_l1_draft_and_never_commits() {
 
 #[tokio::test]
 async fn v4_delivery_reconciler_anchors_work_spec_skips_stale_and_defers_with_rotation() {
+    reconcile_delivery_after_outage(false).await;
+}
+
+#[tokio::test]
+async fn v4_delivery_accepted_during_outage_dispatches_once_after_recovery() {
+    reconcile_delivery_after_outage(true).await;
+}
+
+async fn reconcile_delivery_after_outage(accept_during_outage: bool) {
     let spec = json!({
         "frozen_statement": "theorem demo : 2 + 2 = 4",
         "imports": ["Init"],
@@ -1008,6 +1019,19 @@ async fn v4_delivery_reconciler_anchors_work_spec_skips_stale_and_defers_with_ro
         vec![("alpha".into(), "del-1".into())]
     );
 
+    // Manual review finishes during the outage, before the first successful enqueue.
+    if accept_during_outage {
+        let mut state = repo.0.lock().unwrap();
+        let delivery = state
+            .deliveries
+            .iter_mut()
+            .find(|d| d.delivery_id == "del-1")
+            .unwrap();
+        assert_eq!(delivery.dispatch_state, "pending_dispatch");
+        delivery.review_status = "accepted".into();
+        delivery.work_status = "ACCEPTED".into();
+    }
+
     // Once verifier recovers, pass 1 dispatches valid delivery, pass 2 marks verified.
     let up_api = FakeApi::new(
         true,
@@ -1019,9 +1043,11 @@ async fn v4_delivery_reconciler_anchors_work_spec_skips_stale_and_defers_with_ro
             receipt_json: json!({"outcome":"passed","trusted":true}),
         }),
     );
-    let bridge_up = ExternalVerifierBridge::new(repo.clone(), up_api);
+    let bridge_up = ExternalVerifierBridge::new(repo.clone(), up_api.clone());
     assert_eq!(bridge_up.reconcile_delivery_verifications().await, 1);
     assert_eq!(bridge_up.reconcile_delivery_verifications().await, 1);
+    assert_eq!(bridge_up.reconcile_delivery_verifications().await, 0);
+    assert_eq!(up_api.trusted_enqueues.lock().unwrap().len(), 1);
     assert_eq!(
         repo.0
             .lock()
