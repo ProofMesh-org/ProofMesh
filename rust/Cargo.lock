@@ -1073,7 +1073,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "pm-bench"
-version = "4.3.0"
+version = "4.3.1"
 dependencies = [
  "reqwest",
  "serde_json",
@@ -1082,7 +1082,7 @@ dependencies = [
 
 [[package]]
 name = "pm-data"
-version = "4.3.0"
+version = "4.3.1"
 dependencies = [
  "async-trait",
  "log",
@@ -1098,7 +1098,7 @@ dependencies = [
 
 [[package]]
 name = "pm-domain"
-version = "4.3.0"
+version = "4.3.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -1108,7 +1108,7 @@ dependencies = [
 
 [[package]]
 name = "pm-host"
-version = "4.3.0"
+version = "4.3.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -1131,7 +1131,7 @@ dependencies = [
 
 [[package]]
 name = "pm-router"
-version = "4.3.0"
+version = "4.3.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -1147,7 +1147,7 @@ dependencies = [
 
 [[package]]
 name = "pm-schema-bundle"
-version = "4.3.0"
+version = "4.3.1"
 dependencies = [
  "pm-domain",
  "serde",
@@ -1157,7 +1157,7 @@ dependencies = [
 
 [[package]]
 name = "pm-service"
-version = "4.3.0"
+version = "4.3.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1178,7 +1178,7 @@ dependencies = [
 
 [[package]]
 name = "pm-tools"
-version = "4.3.0"
+version = "4.3.1"
 dependencies = [
  "getrandom 0.2.17",
  "hex",
