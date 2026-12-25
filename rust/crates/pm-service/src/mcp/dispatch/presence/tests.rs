@@ -348,7 +348,12 @@ async fn failed_renew_and_nonexistent_node_are_connected_only_success_is_working
 
     // Legacy renew_lease alias on nonexistent node -> also connected only.
     let out = ctx
-        .tool(&ada, "renew_lease", json!({"node_id":"n-missing-2"}), 120.0)
+        .tool(
+            &ada,
+            "manage_lease",
+            json!({"action":"renew", "node_id":"n-missing-2"}),
+            120.0,
+        )
         .await;
     assert_eq!(out["result"]["isError"], true);
     ctx.assert_connected_not_working("Ada", 120.0);
@@ -369,7 +374,12 @@ async fn failed_renew_and_nonexistent_node_are_connected_only_success_is_working
 
     let bob = Ctx::session("Bob", "prover");
     let ok = ctx
-        .tool(&bob, "renew_lease", json!({"node_id":"n-bob"}), 160.0)
+        .tool(
+            &bob,
+            "manage_lease",
+            json!({"action":"renew", "node_id":"n-bob"}),
+            160.0,
+        )
         .await;
     assert_eq!(ok["result"]["isError"], false);
     ctx.assert_working("Bob", 160.0);
@@ -382,7 +392,7 @@ async fn claim_next_empty_poll_is_connected_and_success_is_working() {
     let bob = Ctx::session("Bob", "prover");
 
     // Empty claim_next_node returns isError:false with claimed:false -> connected only.
-    let empty = ctx.tool(&ada, "claim_next_node", json!({}), 100.0).await;
+    let empty = ctx.tool(&ada, "claim_node", json!({}), 100.0).await;
     assert_eq!(empty["result"]["isError"], false);
     ctx.assert_connected_not_working("Ada", 100.0);
 
@@ -398,7 +408,7 @@ async fn claim_next_empty_poll_is_connected_and_success_is_working() {
     ctx.assert_working("Ada", 120.0);
 
     *ctx.repo.claim_next_lease.lock().unwrap() = Some(sample_lease("n-bob", 130.0));
-    let ok = ctx.tool(&bob, "claim_next_node", json!({}), 130.0).await;
+    let ok = ctx.tool(&bob, "claim_node", json!({}), 130.0).await;
     assert_eq!(ok["result"]["isError"], false);
     ctx.assert_working("Bob", 130.0);
 
@@ -609,10 +619,10 @@ async fn rbac_unknown_resolve_and_non_object_params_never_touch_presence() {
         .tool(&prover, "list_work", json!({"view":"tasks"}), 11.0)
         .await;
     assert_eq!(r2["error"]["code"], -32003, "{r2}");
-    // Legacy planner tool RBAC rejection.
+    // Retired planner alias is rejected as an unknown public tool.
     let r3 = ctx.tool(&prover, "create_task", json!({}), 12.0).await;
-    assert_eq!(r3["error"]["code"], -32003);
-    // Admin tool RBAC rejection.
+    assert_eq!(r3["error"]["code"], -32602);
+    // Retired admin alias is rejected as an unknown public tool.
     let r4 = ctx
         .tool(
             &prover,
@@ -621,11 +631,13 @@ async fn rbac_unknown_resolve_and_non_object_params_never_touch_presence() {
             13.0,
         )
         .await;
-    assert_eq!(r4["error"]["code"], -32003);
+    assert_eq!(r4["error"]["code"], -32602);
 
     // Unknown tool, missing tool name, non-object arguments.
     let u1 = ctx.tool(&prover, "no_such_tool_xyz", json!({}), 14.0).await;
     assert_eq!(u1["error"]["code"], -32602);
+    let retired = ctx.tool(&prover, "verify_draft", json!({}), 14.5).await;
+    assert_eq!(retired["error"]["code"], -32602);
     let u2 = ctx
         .rpc(
             &prover,

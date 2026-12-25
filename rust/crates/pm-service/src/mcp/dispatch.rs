@@ -90,7 +90,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             Some(_) => return rpc_error(rpc_id, -32602, "Unknown tool or invalid arguments"),
         };
         if !is_known_tool(tool_name) {
-            return rpc_error(rpc_id, -32602, "Unknown tool or invalid arguments");
+            return rpc_error(rpc_id, -32602, "Unknown or retired MCP tool");
         }
 
         let primary_role = session.auth.primary_role.as_deref().unwrap_or("");
@@ -108,14 +108,6 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             if !matches!(primary_role, "planner" | "admin") {
                 return rpc_error(rpc_id, -32003, "planner role required");
             }
-        }
-
-        if is_legacy_alias(tool_name) {
-            tracing::debug!(
-                target: "proofmesh.mcp",
-                legacy_tool = tool_name,
-                "deprecated legacy MCP tool alias invoked"
-            );
         }
 
         // Stage 2: resolve canonical orthogonal tools to underlying native handlers.

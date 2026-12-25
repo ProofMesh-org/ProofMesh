@@ -363,9 +363,10 @@ async fn substantive_target_whitelist_and_tools_list_does_not_clear_working() {
         Some("working")
     );
 
-    // Legacy alias verify_draft -> target verify_draft: failure -> connected, success -> working.
+    // Canonical draft submission: failure -> connected, success -> working.
     let draft = Fixture::session("Draft", "prover");
-    fx.tool(&draft, "verify_draft", json!({}), t0).await;
+    fx.tool(&draft, "submit_proof", json!({"mode": "draft"}), t0)
+        .await;
     assert_eq!(
         prover_state(&fx.snap(t0 + 5.0, false).await, "Draft"),
         Some("connected")
@@ -373,8 +374,8 @@ async fn substantive_target_whitelist_and_tools_list_does_not_clear_working() {
     let draft_ok = fx
         .tool(
             &draft,
-            "verify_draft",
-            json!({"node_id": "n-d", "proof_body": "by trivial"}),
+            "submit_proof",
+            json!({"mode": "draft", "node_id": "n-d", "proof_body": "by trivial"}),
             t0 + 2.0,
         )
         .await;

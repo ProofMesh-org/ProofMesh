@@ -707,12 +707,6 @@ async fn mcp_dispatch_create_task_and_manage_task_respect_planner_permission() {
         }
     };
 
-    let create_args = json!({
-        "task_id": "t_mcp_1",
-        "root_node_id": "root_mcp_1",
-        "module_name": "Demo.Mcp",
-        "frozen_statement": "theorem goal : True",
-    });
     let manage_create_args = json!({
         "action": "create",
         "task_id": "t_mcp_2",
@@ -723,10 +717,7 @@ async fn mcp_dispatch_create_task_and_manage_task_respect_planner_permission() {
 
     // 1. Named planner with planner_can_create_tasks = false -> rejected at MCP gate.
     let disabled_planner = session_with(Some("PlanA"), Some("planner"), false);
-    for (tool, args) in [
-        ("create_task", create_args.clone()),
-        ("manage_task", manage_create_args.clone()),
-    ] {
+    for (tool, args) in [("manage_task", manage_create_args.clone())] {
         let reply = call(&disabled_planner, tool, args).await;
         assert_eq!(reply["error"]["code"], -32003, "{tool}: {reply}");
         assert_eq!(
@@ -746,10 +737,7 @@ async fn mcp_dispatch_create_task_and_manage_task_respect_planner_permission() {
     // 2. Runtime setting = false rejects even if session flag was not refreshed.
     repo.set_setting(PLANNER_CAN_CREATE_TASKS, "false", 1);
     let stale_planner = session_with(Some("PlanA"), Some("planner"), true);
-    for (tool, args) in [
-        ("create_task", create_args.clone()),
-        ("manage_task", manage_create_args.clone()),
-    ] {
+    for (tool, args) in [("manage_task", manage_create_args.clone())] {
         let reply = call(&stale_planner, tool, args).await;
         assert_eq!(reply["result"]["isError"], true, "{tool}: {reply}");
         assert_eq!(
@@ -762,10 +750,7 @@ async fn mcp_dispatch_create_task_and_manage_task_respect_planner_permission() {
     let admin = session_with(Some("Ops"), Some("admin"), false);
     let host = session_with(None, Some("planner"), false);
     for session in [&admin, &host] {
-        for (tool, args) in [
-            ("create_task", create_args.clone()),
-            ("manage_task", manage_create_args.clone()),
-        ] {
+        for (tool, args) in [("manage_task", manage_create_args.clone())] {
             let reply = call(session, tool, args).await;
             assert_eq!(reply["result"]["isError"], false, "{tool}: {reply}");
         }
@@ -773,10 +758,7 @@ async fn mcp_dispatch_create_task_and_manage_task_respect_planner_permission() {
 
     // 4. Prover is rejected regardless of flag.
     let prover = session_with(Some("Ada"), Some("prover"), true);
-    for (tool, args) in [
-        ("create_task", create_args.clone()),
-        ("manage_task", manage_create_args.clone()),
-    ] {
+    for (tool, args) in [("manage_task", manage_create_args.clone())] {
         let reply = call(&prover, tool, args).await;
         assert_eq!(reply["error"]["code"], -32003, "{tool}: {reply}");
     }
@@ -784,12 +766,9 @@ async fn mcp_dispatch_create_task_and_manage_task_respect_planner_permission() {
     // 5. Runtime setting cleared / enabled + session flag true -> named planner succeeds.
     repo.clear_setting(PLANNER_CAN_CREATE_TASKS);
     let enabled_planner = session_with(Some("PlanA"), Some("planner"), true);
-    for (tool, args) in [
-        ("create_task", create_args),
-        ("manage_task", manage_create_args),
-    ] {
+    for (tool, args) in [("manage_task", manage_create_args)] {
         let reply = call(&enabled_planner, tool, args).await;
         assert_eq!(reply["result"]["isError"], false, "{tool}: {reply}");
     }
-    assert_eq!(repo.created_count(), 6);
+    assert_eq!(repo.created_count(), 3);
 }

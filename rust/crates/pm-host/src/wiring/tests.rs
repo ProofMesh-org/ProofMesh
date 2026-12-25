@@ -641,8 +641,14 @@ mod planner_permission_wiring_tests {
                 "id": 1,
                 "method": "tools/call",
                 "params": {
-                    "name": "create_task",
-                    "arguments": http_body(id),
+                    "name": "manage_task",
+                    "arguments": {
+                        "action": "create",
+                        "task_id": id,
+                        "root_node_id": format!("root_{id}"),
+                        "module_name": "Demo.Wiring",
+                        "frozen_statement": "theorem goal : True",
+                    },
                 }
             })
         };
