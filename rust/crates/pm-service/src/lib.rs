@@ -11,6 +11,7 @@ pub mod live;
 pub mod mcp;
 pub mod metrics;
 pub mod planner;
+pub mod planning;
 pub mod presence;
 #[cfg(test)]
 mod presence_tests;

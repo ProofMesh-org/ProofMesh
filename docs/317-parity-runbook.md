@@ -1,4 +1,4 @@
-> 历史记录。双 Host 对拍程序已于 #880 清理，旧命令仅适用于 v3.3.0。当前单机压测使用 pm-bench 的 read_load。
+> **历史归档记录（已退役）**：Phase 1 的 Python Host 与 `PROOFMESH_FALLBACK_UPSTREAM` 双跑转发路径已随 #387 退役，双 Host 对拍程序已于 #880 清理，旧命令仅适用于历史快照 `v3.3.0`。当前单机读压测使用 `pm-bench` 的 `read_load`。
 
 # #317 Phase 1 读热面切流验收 runbook（Go/No-Go 门禁）
 

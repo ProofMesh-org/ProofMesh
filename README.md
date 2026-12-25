@@ -58,7 +58,7 @@ independent-verifier/target/release/pm-worker --version
 
 本地健康检查为 `GET http://127.0.0.1:8787/api/health`（`cargo run -p pm-host` 的默认监听；部署模板 `deploy/pm-host.env.example` 用 8788）。裸跑默认只启用 Phase 1 六组（`health,runtime,live,tiers,notices,tasks`），`/mcp` 与 `metrics`、`verifiers`、`planner` 组需要显式设置 `PROOFMESH_RUST_ROUTES`；`pm-host` 没有匿名模式，启动前需提供 `PROOFMESH_RUST_HOST_TOKEN`（或 `PROOFMESH_TOKENS` / `PROOFMESH_TOKENS_FILE`）。成员接入与授权见[接入指南](docs/MEMBER_ONBOARDING.md)。运行 `pytest -q` 与 `cargo test --manifest-path rust/Cargo.toml --workspace` 可校验核心契约与 PostgreSQL 16 迁移。
 
-同域部署时，将 `PROOFMESH_WEB_UPSTREAM` 指向独立 Web 服务。GitHub 登录与客户端安装制品尚未迁到 `pm-host`：需要这些能力时按 [pm-host.env.example](deploy/pm-host.env.example) 的说明配置回环 fallback 上游，否则相应路径返回 `route_not_taken_over`。参见 [Caddy 配置](deploy/Caddyfile.example) 与 [Host 接口契约](docs/INTERFACE_CONTRACT.md)。
+同域部署时，将 `PROOFMESH_WEB_UPSTREAM` 指向独立 Web 静态服务。GitHub 登录（`PROOFMESH_RUST_GITHUB_LOGIN=1`）与根路径安装重定向（`/install.sh`、`/install.ps1` → `/client/v3/*`）均由原生 `pm-host` 直接提供，客户端打包产物由 Web 静态目录托管；未挂载的能力组或已退役路径返回 HTTP 404（`route_not_taken_over` / `route_retired`），不再存在外部 Python fallback 上游。参见 [Caddy 配置](deploy/Caddyfile.example)、[pm-host.env.example](deploy/pm-host.env.example) 与 [Host 接口契约](docs/INTERFACE_CONTRACT.md)。
 
 ## 核心架构
 

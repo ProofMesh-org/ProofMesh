@@ -71,7 +71,8 @@ pub struct ExpandedSkeleton {
     pub glue: String,
 }
 
-struct Scanned {
+struct Scanned<'a> {
+    quoted_names: Vec<&'a str>,
     visible: String,
     code: String,
 }
@@ -178,6 +179,11 @@ fn literal_len(source: &str, pos: usize) -> Result<usize, DomainError> {
 
     match bytes[0] {
         b'\'' if boundary => return Ok(char_literal_len(text)),
+        b'"' if previous == Some('!') => {
+            return Err(DomainError::BadRequest(
+                "interpolated strings are unsupported in offline plans".into(),
+            ));
+        }
         b'"' => {
             let mut idx = 1usize;
             while idx < text.len() {
@@ -211,8 +217,9 @@ fn literal_len(source: &str, pos: usize) -> Result<usize, DomainError> {
 /// `visible` masks comments to ASCII spaces while preserving literals;
 /// `code` additionally masks string/raw-string/char/guillemet literals to `'@'`.
 /// Both outputs preserve exact UTF-8 byte offsets and newline positions.
-fn scan(source: &str) -> Result<Scanned, DomainError> {
+fn scan(source: &str) -> Result<Scanned<'_>, DomainError> {
     let bytes = source.as_bytes();
+    let mut quoted_names = Vec::new();
     let mut visible = Vec::with_capacity(bytes.len());
     let mut code = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -255,6 +262,9 @@ fn scan(source: &str) -> Result<Scanned, DomainError> {
         }
         let lit = literal_len(source, i)?;
         if lit > 0 {
+            if source[i..].starts_with('«') {
+                quoted_names.push(&source[i + '«'.len_utf8()..i + lit - '»'.len_utf8()]);
+            }
             let slice = &bytes[i..i + lit];
             visible.extend_from_slice(slice);
             for &b in slice {
@@ -313,7 +323,11 @@ fn scan(source: &str) -> Result<Scanned, DomainError> {
         .map_err(|_| DomainError::BadRequest("invalid UTF-8 in skeleton".into()))?;
     let code = String::from_utf8(code)
         .map_err(|_| DomainError::BadRequest("invalid UTF-8 in skeleton".into()))?;
-    Ok(Scanned { visible, code })
+    Ok(Scanned {
+        quoted_names,
+        visible,
+        code,
+    })
 }
 
 /// Mask Lean `-- ...` line comments and nested `/- ... -/` block comments with ASCII spaces,
@@ -322,7 +336,19 @@ pub fn visible_lean_source(source: &str) -> Result<String, DomainError> {
     scan(source).map(|s| s.visible)
 }
 
-fn contains_placeholder_token(text: &str, token: &str) -> bool {
+/// Detect unregistered placeholder tokens (`sorry`, `admit`, `sorryAx`) outside
+/// Lean comments and string/char literals, while also checking guillemet-quoted
+/// identifiers (`«sorry»`, `«admit»`, `«sorryAx»`).
+pub fn contains_placeholder_token(source: &str) -> Result<bool, DomainError> {
+    let scanned = scan(source)?;
+    Ok(scanned
+        .code
+        .split(|c: char| !is_ident_continue(c))
+        .chain(scanned.quoted_names.iter().copied())
+        .any(|tok| matches!(tok, "sorry" | "admit" | "sorryAx")))
+}
+
+fn contains_ident_token(text: &str, token: &str) -> bool {
     let mut pos = 0;
     while let Some(rel) = text[pos..].find(token) {
         let abs = pos + rel;
@@ -579,16 +605,24 @@ pub fn expand_skeleton(
             ));
         }
 
+        let raw_statement = &skeleton_proof[after_colon..assign_start];
         let statement = scanned.visible[after_colon..assign_start].trim();
         if statement.is_empty() {
             return Err(DomainError::BadRequest(
                 "empty skeleton hole proposition".into(),
             ));
         }
+        check_child_statement_attributes(raw_statement, "child statement")?;
         let node_id = format!("{id_prefix}_{}", children.len() + 1);
-        if contains_placeholder_token(&scanned.code, &node_id) {
+        if contains_ident_token(&scanned.code, &node_id)
+            || scanned.quoted_names.iter().any(|&q| q == node_id)
+            || imports
+                .iter()
+                .flat_map(|imp| imp.split('.'))
+                .any(|seg| seg == node_id)
+        {
             return Err(DomainError::BadRequest(format!(
-                "generated skeleton child id {node_id} collides with skeleton text"
+                "generated skeleton child id {node_id} collides with skeleton text or imports"
             )));
         }
         children.push(ChildNodeSpec {
@@ -633,7 +667,7 @@ pub fn expand_skeleton(
         ));
     }
     let glue_scanned = scan(&glue)?;
-    if contains_placeholder_token(&glue_scanned.code, "admit") {
+    if contains_ident_token(&glue_scanned.code, "admit") {
         return Err(DomainError::BadRequest(
             "unexpected admit outside a skeleton hole".into(),
         ));
@@ -724,6 +758,14 @@ pub fn check_scoped_fragment(code: &str, name: &str, allow_empty: bool) -> Resul
     {
         return Err(DomainError::BadRequest(format!(
             "{name}: reserved ProofMesh identifier in fragment"
+        )));
+    }
+    if scanned.quoted_names.iter().any(|word| {
+        word.split('.')
+            .any(|seg| seg.starts_with("proofMeshExecutorExpectedType"))
+    }) {
+        return Err(DomainError::BadRequest(format!(
+            "{name}: reserved executor identifier in fragment"
         )));
     }
 

@@ -20,11 +20,9 @@ ProofMesh Host = rust/crates/pm-host（唯一装配点）
         └──► goldbach_gateway.py（出站提交网关，Python 运行时）→ 官方平台
 ```
 
-`proofmesh/server.py`、`service.py` 等 Python 控制面已随 #387 删除，控制面只有 `pm-host` 一套实现，
-不存在与 Python Host 并行的第二条写入路径。`pm-host` 仍保留可选的上游代理：设置
-`PROOFMESH_FALLBACK_UPSTREAM`（仅回环地址）时把未接管路由转发给该上游，未配置时返回
-404 `route_not_taken_over`；冷域与 GitHub OAuth 允许托管在本仓之外（见 `deploy/pm-host.env.example`）。
-对外 HTTP/MCP 契约不因迁移改变，验收以 `check-host-contract` 黑盒对拍为准（#326）。
+`proofmesh/server.py`、`service.py` 等 Python 控制面及旧版上游 fallback 代理均已随 #387 退役，控制面只有 `pm-host` 一套原生实现，
+不存在与 Python Host 并行的第二条写入路径。所有在线 HTTP/MCP 与 GitHub OAuth 路由均由 `pm-host` 按 `PROOFMESH_CAPABILITIES` 原生承接，未挂载的能力组返回 HTTP 404 `route_not_taken_over`，已退役的旧入口返回 HTTP 404 `route_retired`（见 `deploy/pm-host.env.example`）。
+对外 HTTP/MCP 契约由 `check-host-contract` 黑盒对拍与工作区 PG16 契约测试保障（#326）。
 
 ## 2. 四仓职责
 
@@ -49,15 +47,13 @@ Rust `pm-host` 提供 HTTP 和 MCP 控制面。#387 删除了本仓的 Python HT
 | Phase 3 | MCP 核心状态机：`/mcp` 按工具粒度路由/Fallback、`lease_epoch` 乐观锁 CAS、升序行锁 | #348 |
 | Phase 4 | GitHub Web、设备授权、账号管理、邀请和管理员接口均有原生实现。Schema 迁移由 `pm-host --migrate` 执行 | #349 / #387 |
 
-### 判断兼容服务的实际职责
+### 原生路由与独立组件职责
 
-- HTTP 路由按组挂载。GitHub 登录、账号、邀请和管理员接口的配置见[部署指南](OPERATIONS_AND_DEPLOYMENT.md#github-登录与旧-token-迁移)。
-- MCP 先按角色和权限列出工具，再按 [Host 路由配置](../rust/crates/pm-host/src/wiring.rs) 和[调用参数](../rust/crates/pm-service/src/mcp/mod.rs)分派。
-  `get_task_overview` 由上游提供。签名查询依赖任务匹配的索引。包含 `partial_code`、`helpers`、`note` 或 `tokens_used` 的 `save_checkpoint` 会转发。
-  [冷域工具清单](../rust/crates/pm-service/src/mcp/catalog.rs)中的探索、反思和审计工具也依赖上游。需要转发却未配置上游时，代理返回 HTTP 404 `route_not_taken_over`。
-- 发布工作流的 [Participant 集成脚本](../scripts/e2e_participant.py) 会启动历史 Python Host 并配置上游。
-  [原生 PG 测试](../scripts/run_native_pg_tests.sh)在无 Python 容器中运行，覆盖范围与成员集成脚本不同。
-- 独立 Worker 负责 Lean 编译和公理检查。Worker 是静态 Rust 二进制 `pm-worker`，源码与独立验证服务同在 [ProofMesh-Verifier](https://github.com/ProofMesh-org/ProofMesh-Verifier)（本仓按 `tests/cross_repo/workbenches-v1.json` 的 `verifier.commit` 锁定版本），随 `build-host.yml` 发布包和参与者镜像分发，与兼容 HTTP 服务分开部署；Python Worker 已随 #1014 退役，内置验证队列已随 #1037 摘除。
+- HTTP 路由按 `PROOFMESH_CAPABILITIES`（兼容旧 `PROOFMESH_RUST_ROUTES`）分能力组在 `pm-router` 原生挂载，GitHub 登录、账号与管理员接口配置见[部署指南](OPERATIONS_AND_DEPLOYMENT.md#github-登录与旧-token-迁移)；未挂载的能力组返回 HTTP 404 `route_not_taken_over`，已退役路由返回 `404 route_retired`。
+- MCP 先按角色和权限列出 15 个规范正交工具（`pm-service/src/mcp/catalog.rs`），再按 [Host 路由配置](../rust/crates/pm-host/src/wiring.rs) 和[分派器](../rust/crates/pm-service/src/mcp/mod.rs)原生执行（`inspect_task` / `get_task_overview`、`save_checkpoint`、`decompose_node` 等均由 Rust 原生处理）；已退役的探索、反思、红队与离线工具库工具不再提供。
+- 发布工作流的 [Participant 集成脚本](../scripts/e2e_participant.py) 直接运行原生 `pm-host --migrate` 与独立 `pm-verifier-server` + `pm-worker` 完成端到端验收，不再依赖任何历史 Python Host。
+  [原生 PG 测试](../scripts/run_native_pg_tests.sh)在无 Python 容器中运行，覆盖 Rust 工作区 PG16 契约。
+- 独立 Worker 负责 Lean 编译和公理检查。Worker 是静态 Rust 二进制 `pm-worker`，源码与独立验证服务同在 [ProofMesh-Verifier](https://github.com/ProofMesh-org/ProofMesh-Verifier)（本仓按 `tests/cross_repo/workbenches-v1.json` 的 `verifier.commit` 锁定版本），随 `build-host.yml` 发布包和参与者镜像分发；Python Worker 已随 #1014 退役，内置验证队列已随 #1037 摘除。
 
 ## 4. 单一 PostgreSQL 16 Schema 真相源
 
@@ -99,7 +95,7 @@ pm-bench：独立黑盒压测/对拍 crate，只走 HTTP，不依赖任何内部
 | `ci.yml` | Python 3.11/3.13（另跑 Windows 3.12）+ PostgreSQL 16 服务：`pytest -q`、`check-verifier-image`、`check-rust-layers`（含 `--self-test`）、`python -m proofmesh.cli --version` | pytest、Verifier 镜像契约或分层检查失败 |
 | `ci-rust.yml` | `check-rust-layers`（含 `--self-test`）、`cargo fmt --check`、`clippy -D warnings`、`cargo test --workspace`（含 PG 16 契约）、按 workspace `rust-version` 用 `cargo +<msrv> check --locked` 校验 MSRV（#368） | 分层越界、格式、lint、PG 契约或 MSRV 任一失败 |
 | `deploy-staging.yml` | `dev` push / PR / 手动：先在 PostgreSQL 16 上跑 `pytest` 与分层、镜像检查，再经 `build-host.yml` 构建静态 `pm-host` 与 `pm-worker`（musl）发布包；仅非 PR 的 `dev` push 用 SSH 部署预发，最后对 `/api/runtime`、`/api/cluster/live` 做外部健康检查 | 契约、分层、构建或部署后健康检查失败 |
-| `participant-image.yml` | 推 `verifier-image-v1-*` tag 时用原生 amd64/arm64 runner 构建参与者镜像（`--target participant`），仅发布 `verifier-image-v1-*` 候选。人工触发提升并核验实测索引摘要后才更新 `participant-v1`；`verify-anonymous` 匿名读镜像索引，`linux` 架构集合必须恰好是 `amd64` + `arm64` | 双架构缺失、索引平台不符或包不可匿名访问 |
+| `participant-image.yml` | 推 `verifier-image-v1-*` tag 时用原生 amd64/arm64 runner 构建 Lean 4.36 + Mathlib 基础层镜像（`deploy/Dockerfile.verifier --target participant`），仅发布不可变 `verifier-image-v1-*` 标签与索引 digest 供 `deploy/verifier/Dockerfile` 复用；旧 `:participant-v1` 提升别名已退役（DEC-29），唯一参与者发布通道为 `participant-v3.yml`（`participant-v3.x.y` / `:participant-v3`）；`verify-anonymous` 匿名核验 `linux` 双架构集合为 `amd64` + `arm64` | 双架构缺失、索引平台不符或包不可匿名访问 |
 
 `basic`/`heavy` 两档没有 CI 流水线：构建、推送与 digest 记录都是人工动作，命令见
 [Verifier 镜像发布](IMAGE_RELEASE.md#两档镜像basic-与-heavy手动构建)。`participant-image.yml`

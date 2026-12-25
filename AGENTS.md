@@ -15,6 +15,6 @@
 
 1. 在同一发布提交统一 Engine 版本 `X.Y.Z`：更新 `proofmesh/__init__.py` 的 `__version__`、`pyproject.toml` 的 `version`、`rust/Cargo.toml` 的 workspace 版本及 `rust/crates/pm-domain/src/lib.rs` 的 `HOST_VERSION`，同步 `rust/Cargo.lock` 中的工作区包版本。逐处核对 README/docs 中手写的本次安装、升级示例。
 2. 从待发版的 `main` 提交构建 Rust Host 和独立 Worker。核对 `worker-bundle.json` 的 `engine_version` 与 `engine_commit`，并记录该制品独立的 `worker_version`。Web 与成员客户端分别在 `proofmesh-web` 和 `ProofMesh-client` 发版，记录本次搭配的版本或提交。
-3. 停服切换时先部署本次选定的兼容服务，记录其可复现的版本、监听地址和承接的路由。兼容服务连接本次生产 PostgreSQL 数据和成员身份配置；将 `PROOFMESH_FALLBACK_UPSTREAM` 直接指向其监听地址。配置正式域名的 GitHub OAuth 回调与登录开关，再启动 Rust Host 并接入正式域名。配置项见 [Host 环境样例](deploy/pm-host.env.example)。
-4. 从正式域名完成一次 GitHub 登录，用普通成员身份调用本次交给兼容服务的 `submit_skeleton` 和 `submit_refinement`，在专用验收任务上确认结果能从新 Host 读回。核对 `/api/runtime` 的 `version` 为 `X.Y.Z`。
+3. 停服切换时直接部署本次构建的原生 Rust `pm-host`，连接本次生产 PostgreSQL 16 数据库与成员身份配置，显式配置正式域名的 GitHub OAuth 回调、`PROOFMESH_RUST_GITHUB_LOGIN=1`、`PROOFMESH_ORIGIN` 及 `PROOFMESH_CAPABILITIES`，再启动服务并接入正式域名（旧版外部兼容 fallback 代理已随 #387 退役）。配置项见 [Host 环境样例](deploy/pm-host.env.example)。
+4. 从正式域名完成一次 GitHub 登录，用普通成员身份在专用验收任务上验证原生 MCP `decompose_node`（及旧别名 `submit_skeleton` / `submit_refinement`）与读回链路。核对 `/api/runtime` 的 `version` 为 `X.Y.Z`。
 5. 将 `vX.Y.Z` 打在上述构建和部署所用的 `main` 提交上，创建同名 GitHub Release 并置为 Latest。

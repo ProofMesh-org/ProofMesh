@@ -63,8 +63,6 @@ HTTP 守护线程每 `min(30, max(1, min(lease_ttl, initial_activity_ttl) // 3))
 | `post_note` | 输入 `task_id, content`，可选 `kind, node_id, agent_id`。返回已写入的公告。 |
 | `list_notes` | 输入 `task_id`，可按 `kind, node_id` 过滤，用 `since_id` 增量读取。 |
 | `list_failure_history` | 显式只读检索任务内保留的失败经验，可按 `node_id, version, failure_class, strategy_fingerprint` 精确过滤；`limit` 为 1–50，`before_id` 向旧记录翻页。 |
-| `get_allowed_import_signatures` | 输入 `task_id`，可选 `module_name, offset`。返回该题已登记扩展库的公开声明名和类型，按模块和声明名排序。 |
-| `search_task_imports` | 输入 `task_id, query`，可选 `limit`（1–20，默认 5）、`module_prefix` 和 `offset`。`query` 最长 256 个 UTF-8 字节。在本题已登记导入中检索并排除题目自身模块，返回模块、声明名、类型和索引提供的可选元数据。依次优先匹配完整名称或点分后缀、名称片段、类型片段、全部查询词；同档按模块名和声明名排序。 |
 | `list_open_nodes` | 输入 `task_id`。返回可认领节点列表，含标识、父节点、命题及状态。 |
 | `propose_replan` | 提交经 Lean L1 检查的替换胶水与 1–8 个保留/新增子节点，交给 Planner 审批。 |
 | `list_replan_proposals` | 列出任务的重新拆分提案，可按审批状态过滤。 |
@@ -98,9 +96,8 @@ Planner 可直接用 MCP 完成整个任务：
 | `get_merged_proof` | 读取合并状态、单文件 Lean 证明或拼装诊断。 |
 | `get_leaderboard` | 跨任务成员排名、模型和客户端汇总、总分及公式。 |
 | `get_task_credits` | 读取当前树的贡献计数和 Markdown 鸣谢。 |
-| `run_red_team_audit` | 确定性红队审计：冻结陈述一致性、重复/自相似拆分、缺失或未使用的胶水、依赖环与已存证明卫生；可审计拟议拆解而不写树，只读。 |
-| `get_metacognition_report` | 读取确定性元认知监控器（需 Host 以 `PROOFMESH_RUST_METACOGNITION` 开启，默认关闭；关闭时返回 `enabled:false`）（`detail=summary` 只返回汇总与建议动作，`full` 附带逐节点证据）：`[meta]` 预测、同族重复、跨家族卡死、过期租约、重拆次数；只含枚举与计数，不含同伴原文。 |
-| `reflect_route` | 面向 Planner 的只读确定性路线 Reflector v2（按需调用，不改证明树与派发）：在单次原子只读事务内覆盖四项能力——(1) **路线预评估**（`pre_assessment`：纯 Mathlib 静态导入闭包预扫、跨任务同构克隆指纹聚类、人类导师劝退警示）；(2) **执行期 Prover 反馈观察与总结**（`prover_feedback`：当前/历史失败聚合、Prover 建议动作统计、`verifications` 验证池基础设施故障解耦 `INFRA_VERIFIER_DEGRADED`）；(3) **路线与拆题风险分级**（`risk_level` / `feasibility`：含反双层洗白祖先风险继承与 S 档隔离分数封顶、单次 `MISSING_HYPOTHESIS` 提权、MML 跨族熔断及叶热点已验证资产向上回溯）；(4) **路线切换与人/Agent 裁决反馈**（`route_decision`：明确是否切换路线及切换粒度，有人类时由 `human_lead` 裁决、无人类时由 `autonomous_planner_agent` 自主裁决）。严守隐私边界，不含同伴原文。 |
+
+> **已退役的离线/探索工具（Cutover-4C）**：`get_allowed_import_signatures`、`search_task_imports`、`search_toolkit_catalog`、`run_red_team_audit`、`get_metacognition_report`、`reflect_route` 以及所有 `*_exploration*` 工具已随 Cutover-4C 退役并从 `pm-host` 移除；项目知识检索请改用 `/api/v4/projects/{project}/knowledge` 与规范 MCP 工具 `search_knowledge(scope="lemmas")`。
 
 `proof_body` 和 `glue_proof` 接受 `by ...` 等 Lean 证明项。服务构造定理声明。`statement` 是可跨行的闭合命题，需要参数时应写显式量词。子目标继承父节点导入。MCP 结果在 `result.content[0].text` 中，成功返回 JSON 文本，工具拒绝时 `isError=true`。验证结果的 `ok, guard_ok, errors, lean_error_digest, verifiable_fact, duration_ms, peak_rss_mb, backend, compiler_checked` 区分静态、编译和运行环境结果。
 
@@ -369,7 +366,7 @@ Host 启用远程 L2 后（原 `--remote-l2` 开关未随 `pm-host` 保留），
 
 ### 自助邀请与动态身份
 
-邀请与令牌的文本 CLI（`proofmesh invite` / `proofmesh tokens`）已随 [#387](https://github.com/ProofMesh-org/ProofMesh/pull/387) 退役。当前 Rust Host 将 `/api/admin/invites`、`/api/admin/tokens`、`POST /api/invites/redeem` 转发给 `PROOFMESH_FALLBACK_UPSTREAM` 指定的兼容服务；默认没有上游时返回 HTTP 404（`route_not_taken_over`）。兼容服务的管理入口接受已认证的 Admin 和无成员名的兼容单令牌 Planner。HTTP 令牌列表同时包含该服务加载的静态身份与数据库中的动态身份。纯 Rust 部署可使用静态名册配置成员，操作见[邀请与令牌运维说明](OPERATIONS_AND_DEPLOYMENT.md#两档自由组合邀请与令牌治理)。Web 加入页面通过片段 `/join#invite?code=…` 预填邀请码，随后从地址栏移除该片段参数。
+邀请与令牌的文本 CLI（`proofmesh invite` / `proofmesh tokens`）已随 [#387](https://github.com/ProofMesh-org/ProofMesh/pull/387) 退役，自助邀请表与接口（`/api/admin/invites`、`POST /api/invites/redeem`）已随迁移 `0025` 退役并返回 `404 route_retired` / `404 route_not_taken_over`；`/api/admin/tokens` 与成员 PAT 生命周期由原生 `pm-router` 直接提供（不再存在外部兼容 fallback 代理）。HTTP 令牌列表同时包含静态身份与数据库中的动态 PAT。纯 Rust 部署可使用 GitHub OAuth 或静态名册配置成员，操作见[邀请与令牌运维说明](OPERATIONS_AND_DEPLOYMENT.md#两档自由组合邀请与令牌治理)。
 
 兼容服务的 `POST /api/invites/redeem` 接受同源浏览器 JSON 请求，也允许无 Origin 的客户端。兑换请求上限 4096 字节，每个来源 IP 每 60 秒最多尝试 20 次。回环反代可用 `--trust-proxy-hops 1` 选择转发链最右地址，默认使用直连地址。Host 最多并发 128 个连接，套接字超时 30 秒。PostgreSQL 在同一写事务内检查邀请有效期、次数和成员名占用，扣减额度并签发个人令牌。数据库保存 SHA-256 摘要和掩码提示。明文邀请码只随创建响应返回，个人令牌只随兑换响应返回。
 
@@ -413,11 +410,9 @@ MCP 工具指纹取角色可见工具按名称排序后的规范 JSON，以 SHA-
 - 超过 4 KiB 的 Worker 能力清单单独读取，保留模块数量、覆盖层总数与前 8 项等看板需要的数据。仅心跳时间或槽位变化时，数据库把已存清单的 SHA-256 与 Host 上一次读取的内容摘要比对。原文相同时只返回当前元数据。摘要和数量均由服务端从已存内容得到。执行派发仍读取完整库存。
 - 每次先从数据库读取当前版本。元组位置和创建事务号仅在本仓库实例内作短期比对，不写入业务标识。旧条目超过 10 分钟会重新检查。单份快照最多保留 32,768 项行数和 2,048 项压缩后的清单，单份清单的 JSON 上限为 8 KiB。未命中或无法精简时回到原文读取。重启会清空进程内缓存，不涉及数据库迁移。
 
-## 协同探索的接入与审批
+## 协同探索的接入与审批（历史归档 · 已退役）
 
-> **状态（#387）**：协同探索的实现（`proofmesh/exploration.py` 与 `examples/replay_exploration.py`）
-> 已随 Python 控制面删除，`pm-host` 对这些 MCP 工具只保留 fallback 路由。本节工具表是接口契约
-> 描述，运行时是否可用取决于部署侧。
+> **状态（Cutover-4C / 迁移 `0038`）**：协同探索后端实现（`proofmesh/exploration.py`、`examples/replay_exploration.py`）、5 张 `exploration_*` 数据表及下表全部 `*_exploration*` MCP 工具均已退役并从 `pm-host` 移除（无 fallback 代理）。新协作研究流请统一使用 `/api/v4/projects` 研究台与规范 15 个 MCP 工具。以下章节仅作历史设计备查，不可调用。
 
 默认部署按课题开启协同探索。原 Host 的 `--exploration-by-default` 与 `PROOFMESH_EXPLORATION_BY_DEFAULT` 未随 `pm-host` 保留。具名管理员建题时可指定负责人，省略时由该管理员负责。该设置仅在建题时生效。具名 Admin 通过工作台或 `update_task_policy` 设置 `exploration_enabled`、`exploration_active_limit` 和 `exploration_draft_limit`。首次开启未具名课题时，在同一请求中指定已有 Planner 为 `owner_planner`。普通邀请及其成员令牌同时支持证明和探索，无需创建 Researcher 账号。课题的方向、候选、报告和裁决保存在正式树之外。
 
@@ -443,7 +438,9 @@ HTTP 工作台通过 `GET /api/tasks/<task_id>/explorations` 查询相同的列�
 
 HTTP 认领返回工单专用 bearer，供原生子助手或 MCP stdio 代理通过 `PROOFMESH_TOKEN` 接入。凭据绑定源成员令牌、工单、执行实例及租约轮次，仅接受 `POST /mcp`。关闭课题、失去租约或目标失效后，持有人在交接窗口内可提交一次本轮交接，并可通过 `list_exploration(work_id=...)` 读取本轮上报障碍的裁决结果。Host 按工单和轮次保存交接截止时间，个人令牌、工单令牌和本地调用共用这一期限。租约到期后保留五分钟交接时间；关闭探索、换人或以 `blocked`、`complete` 结案时，剩余窗口最多五分钟。吊销源令牌会立即结束该轮交接，静态源身份调整为纯 Verifier 后，派生凭据也随之失效。所有课题关闭后，尚有障碍待决的课题负责人和具名 Admin 仍可发现查询与裁决工具，共同 Planner 可发现查询工具。清空待办后恢复原工具目录。工具目录变化沿用 MCP 响应指纹与 stdio 的 `notifications/tools/list_changed`。看板待决计数随原有任务刷新更新，工单与证据在点击后读取。服务器不启动模型。
 
-### Scoped signature retrieval
+### Scoped signature retrieval（历史归档 · 已退役）
+
+> **状态（#1019 Cutover-4C Slice 1）**：离线签名索引（`PROOFMESH_IMPORT_SIGNATURE_INDEX`、`get_allowed_import_signatures`、`search_task_imports`）已退役，请改用 `/api/v4/projects/{project}/knowledge` 与 `search_knowledge(scope="lemmas")`。以下段落仅作历史备查。
 
 The optional offline catalog can include `Mathlib` and `Mathlib.*` modules. An
 allowed `Mathlib` import covers that namespace only; extension modules still

@@ -46,8 +46,7 @@ do
 done
 ```
 
-`--bundle-info` 只描述正在运行的二进制，不能认证下载来源；部署时以可信发布记录中的摘要为准，
-需要按记录选型时用 `pm-tools` 的 `select-personal-worker`。#1037 起 `pm-worker` 源码在
+`--bundle-info` 只描述正在运行的二进制，不能认证下载来源；部署时须以可信发布记录中的 `sha256sum -c pm-worker.sha256` 摘要及 `worker-bundle.json` 为准（旧版 `--personal` 模式及 `select-personal-worker` / `deploy/Dockerfile.worker-rust` 已退役）。#1037 起 `pm-worker` 源码在
 [ProofMesh-Verifier](https://github.com/ProofMesh-org/ProofMesh-Verifier)，回滚 Worker 时同时记录发布所用的 `verifier.commit`（见 `tests/cross_repo/workbenches-v1.json`）。
 
 ### 再验证隔离环境中的互通

@@ -44,10 +44,20 @@ fn visible_lean_source_matches_basic_lean_depth_zero_third_char_rules() {
     }
 
     // Multi-byte UTF-8 3rd character preserves exact byte offsets.
-    let utf8 = "/-α/- -/\nimport X\n-- -/";
+    let utf8 = "/-α-/\nimport X";
     let vis = visible_lean_source(utf8).unwrap();
     assert_eq!(vis.len(), utf8.len());
-    assert!(vis.contains("import X"));
+    assert_eq!(vis, "      \nimport X");
+
+    // Nested comment after multi-byte UTF-8 3rd char stays at depth 2 until inner `-/` closes.
+    let utf8_nested = "by /-α/- -/ -/ trivial";
+    let vis_nested = visible_lean_source(utf8_nested).unwrap();
+    assert_eq!(vis_nested.len(), utf8_nested.len());
+    assert!(vis_nested.starts_with("by "));
+    assert!(vis_nested.ends_with(" trivial"));
+    assert!(vis_nested[3..vis_nested.len() - " trivial".len()]
+        .bytes()
+        .all(|b| b == b' '));
 }
 
 #[test]

@@ -456,7 +456,7 @@ proofmesh goldbach-gateway run --url "$PROOFMESH_URL" --repo "$GOLDBACH_CHECKOUT
 
 暂停新增题目期间，给 `sync` 和常驻的 `run` 都加上 `--existing-only`，继续对账 Host 已有任务。常驻网关首次启动时同步目录，之后默认每天刷新。使用 `--sync-interval 0` 可在初次同步后改为手动刷新。高频轻量同步由 `--priority-sync-interval` 单独开启，默认 `0`（关闭）；上例设置为 15 秒，并将处理循环的 `--interval` 从默认 60 秒改为 15 秒，才能按该频率检查。手动执行一轮轻量同步可用 `sync-priority`，携带与 `run` 相同的连接和目录参数。`delist-all`、显式 `sync` 与网关处理周期共享同一把文件锁。下次同步会重新启用入选题，部署时应同步更新常驻服务的筛选参数。
 
-常驻部署可使用 [systemd 服务示例](../deploy/proofmesh-goldbach-gateway.service.example)，保持同一网关用户、GitHub CLI 配置目录和状态目录。示例单元通过 `/etc/proofmesh/server.env` 读取 `PROOFMESH_DATABASE_URL`。在 Host 管理员面板填写 **Goldbach 提交账号**，再选择 **Goldbach 自动认领与提交**。
+常驻部署已迁往独立适配器仓库 [ProofMesh-Adapter-Goldbach](https://github.com/ProofMesh-org/ProofMesh-Adapter-Goldbach)（`pm-goldbach-adapter daemon`，原 Python `proofmesh-goldbach-gateway.service.example` 已退役）。保持同一网关用户、GitHub CLI 配置目录和状态目录，并通过独立适配器环境文件配置 Host 地址、令牌与仓库路径。在 Host 管理员面板填写 **Goldbach 提交账号**，再选择 **Goldbach 自动认领与提交**。
 
 - **关闭**（默认）暂停新的认领和上传，继续查询已发起提交的回执。导入题库与认领独立。
 - **提交前再认领租约** 在当前合并版本通过 L2 整题预检或已取得该版本的 KProof 后，由网关按指定题号申请官方租约。L2 预检失败时，同一合并版本的就绪证书仍可放行该版本的源码。
@@ -579,11 +579,9 @@ jq -s 'group_by([.pm_route,.pm_encoding]) | map({
 - **志愿草稿通道（`PM_DRAFT_*`）**：配置 `PM_DRAFT_URL=http://127.0.0.1:8792` 与非 `pmt_` 前缀的 `PM_DRAFT_SUBMIT_TOKEN` 后，MCP `verify_draft` 与 `submit_proof(mode="draft")` 对接 `pm-draft-server` 的 `POST /internal/drafts` 与 `GET /internal/drafts/{id}`，供外部参与者容器领取验证；草稿回执恒为 `trusted: false`，绝不写入正式证明。
 - **回滚**：从 `/etc/proofmesh/pm-host.env` 移除 `PM_VERIFY_*` / `PM_DRAFT_*` 并重启 `pm-host`，即可立即恢复 fail-closed 默认态，无需回退数据库迁移。
 
-`pm-host` 裸启动默认监听 `127.0.0.1:8787`。已有部署采用其他监听地址时，在 **Caddy 的配置环境**中将 `PROOFMESH_ENGINE_UPSTREAM` 设为实际的 `host:port`。该变量同时切换表中所有 Engine 请求；Web 路由保持独立。
+`pm-host` 裸启动默认监听 `127.0.0.1:8787`。已有部署采用其他监听地址时，在 **Caddy 的配置环境**中将 `PROOFMESH_ENGINE_UPSTREAM` 设为实际的 `host:port`。该变量同时切换表中所有 Engine 请求；Web 路由保持独立。当前 `pm-host` 原生承接所有在线路由（含 `submit_proof`、`decompose_node` / `submit_skeleton` / `submit_refinement` 与 GitHub OAuth），不再存在外部 Python fallback 上游；未挂载的能力组返回 HTTP 404（`route_not_taken_over`）。
 
-**需要外部上游的功能。** 当前 `dev` 的 `pm-host` 原生处理 `submit_proof`，默认将 `submit_skeleton`、`submit_refinement` 和未接管的 GitHub OAuth 路径转发给兼容上游。需要这些功能时，先运行确实实现对应协议的可信服务，再在 **pm-host 的环境**中设置 `PROOFMESH_FALLBACK_UPSTREAM`，例如 `http://127.0.0.1:8765`。这里填写上游的直接地址；指回 Caddy 公网入口或 pm-host 本身会产生转发循环。未配置上游时，需转发的请求返回 404。当前仓库不再提供旧 Python HTTP Host 启动命令。
-
-**切换和回滚。** 已有 Caddy 配置从旧模板升级时，先将 `PROOFMESH_ENGINE_UPSTREAM` 显式设为当前健康入口，避免加载模板即切流。在隔离的预发域名指向候选 `pm-host`，用测试账户从 Caddy 外侧完成登录、一次原生证明提交和一次受控骨架提交，核对回执及实际处理服务，再切生产入口；单独的健康检查无法验证 fallback。已退役的旧实例须先验证版本与当前库兼容，才可用作回滚目标。
+**切换和回滚。** 已有 Caddy 配置从旧模板升级时，先将 `PROOFMESH_ENGINE_UPSTREAM` 显式设为当前健康入口，避免加载模板即切流。在隔离的预发域名指向候选 `pm-host`，用测试账户从 Caddy 外侧完成登录、一次原生证明提交和一次受控骨架提交，核对回执及实际处理服务，再切生产入口。已退役的旧实例须先验证版本与当前库兼容，才可用作回滚目标。
 
 在能读取站点配置并重载 Caddy 的账户下执行以下命令。先导出实际站点的 `PROOFMESH_DOMAIN` 和自定义的 `PROOFMESH_WEB_UPSTREAM`。Caddy 在适配 Caddyfile 时展开变量，所以下面的目标地址也要保存到 Caddy 的服务环境，以便重启后继续生效。
 
@@ -700,7 +698,7 @@ proofmesh-goldbach-sync --db "$PROOFMESH_DATABASE_URL" \
 
 若 Host 在认领网关创建的课题时拒绝根模板，该题会在下一轮选题时进入待命。修复 Host 端依赖后，课题 Planner 或管理员可对处于 `NEEDS_REPLAN` 的根节点调用 `replan_node(node_id)`，按原冻结题面重新校验。校验通过后根节点开放，课题仍待命，直到网关按当前策略重新选中才恢复派工。
 
-已入选的新题开放根节点，并为每个可研究的叶节点提供两个方向，分别研究中间引理和直接证明。相同节点版本只生成一次。使用 `claim_next_node` 和 `claim_next_exploration` 的成员优先领取符合条件的 Planner 任务，随后领取集中攻关队列的工作。排序依据是已有任务，Planner 离线后其已派工单仍有效。已领任务继续执行。保留成员档位、指定受派人和计算配额。没有合格工作时返回 `dispatched=false`，客户端可以结束本次模型调用。
+已入选的新题开放根节点。使用规范工具 `claim_node`（省略 `node_id` 时等价于旧别名 `claim_next_node`）的成员优先领取符合条件的 Planner 任务，随后领取集中攻关队列的工作（旧版探索队列已于 Cutover-4C 退役）。排序依据是已有任务，Planner 离线后其已派工单仍有效。已领任务继续执行。保留成员档位、指定受派人和计算配额。没有合格工作时返回 `dispatched=false`，客户端可以结束本次模型调用。
 
 主站目录报告 `proved=true` 后，网关用公开详情核对题号、模块名和冻结命题，将匹配的本地课题移出活动队列，状态记为 `GOLDBACH_PROVED`。这也覆盖相同题号和命题的历史手工导入任务。停止已有证明、探索租约与待处理证书工作，并保留草稿和贡献历史。在途编译返回时再次检查租约或课题状态。失去攻关名额或关闭自动攻关后，网关创建的课题进入可恢复的 `GOLDBACH_STANDBY`。停止新的证明派发，已领证明仍可用原租约续租和提交。待审重拆提案仍可由有权限的 Planner 审批，新节点随课题保持待命。即使在途证明完成合并，随后重拆出的节点也须等到重新入选才能领取。持有者提交带自留孔的骨架时，`keep_fallback="open"` 会保存拆解和回执，子节点留待恢复派发后领取。默认的 `rollback` 会保留父节点租约，调用方可调整参数重试。网关探索工单暂停，Planner 已发的探索工单仍可领取、续租和提交候选。若主站在本地证明入库后、自动 L2 预检写回前确认已证，提交方仍收到原提交回执，课题保留主站已证状态。正式证明提交沿用现有官方网关流程。
 
@@ -747,7 +745,7 @@ Host 在建题时写入来源公告，在派发探索工单时写入来源事件
 先在 goldbach-web 配置受信的集体 GitHub UID 与独立服务密钥，确认两端时钟同步。引擎复用 PostgreSQL runtime_settings，网关与积分进程必须连接同一个 Host 库和 schema。
 
 1. 使用 `cargo build --locked --release --manifest-path rust/Cargo.toml -p pm-service --bin pm-contribution` 构建计分工具。将生成的二进制安装到积分服务示例指定的路径。使用与网关相同的 Python 包版本。
-2. 仅在积分服务的私有环境文件中配置 `GOLDBACH_PROOFMESH_SECRET` 与 `PROOFMESH_POINTS_URL`（HTTPS 站点根地址，默认 www.goldbach.tech）。不要给提交 checkout、成员或 Worker 传递密钥。按 deploy/proofmesh-goldbach-points.service.example 运行单个同步进程。
+2. 仅在独立适配器 [ProofMesh-Adapter-Goldbach](https://github.com/ProofMesh-org/ProofMesh-Adapter-Goldbach)（`pm-goldbach-adapter daemon`）的私有环境文件中配置 `GOLDBACH_PROOFMESH_SECRET` 与 `PROOFMESH_POINTS_URL`（HTTPS 站点根地址，默认 www.goldbach.tech），通过 `/api/v4/projects/{project}/settlements` 完成结算（原 Python `proofmesh-goldbach-points.service.example` 已退役）。不要给提交 checkout、成员或 Worker 传递密钥。
 3. 在提交网关专用环境中启用 `PROOFMESH_POINTS_ENABLED=1`。仅对启用后首次确认的官方通过记录建账。核对主站总榜、小时榜与个人回执。原题切换重计，同题子节点切换继续，个人报备优先。没有新鲜实例心跳或无有效原题节点的连接不代报。
 4. 查询 runtime_settings 中 goldbach_points:batch: 前缀的记录时只读取 state、next 和 failures。排查 no_weight、连续失败或长期 pending。原始快照仅供计分进程处理，禁止将库内容复制到日志或 PR。提交成功后的补绑每小时复核一次，已完成批次每日对账。单独暂停积分服务可停止全部跨站写入，网关继续排队。关闭网关开关会停止为新通过任务建账。
 

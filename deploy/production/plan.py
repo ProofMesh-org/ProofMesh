@@ -51,6 +51,24 @@ def check_bom(root):
     pimg = (root / ".github/workflows/participant-image.yml").read_text(encoding="utf-8")
     if "refs/heads/main" in pimg and "goldbach-proofs" in pimg:
         raise ValueError("participant-image.yml must not fetch floating goldbach-proofs refs/heads/main")
+    if any(
+        ":participant-v1" in line
+        for line in pimg.splitlines()
+        if not line.lstrip().startswith("#")
+    ):
+        raise ValueError("participant-image.yml must not reference retired :participant-v1 alias (DEC-29)")
+    orphan_shas = ("7a5f0137", "35a56586", "ff7e0eb2", "595b83ec", "120c92f0")
+    for rel_path in (
+        "deploy/production/release.json",
+        "tests/cross_repo/workbenches-v1.json",
+        ".github/workflows/participant-v3.yml",
+        ".github/workflows/participant-image.yml",
+        ".github/workflows/workbench-cross-repo.yml",
+    ):
+        raw_text = (root / rel_path).read_text(encoding="utf-8")
+        for orphan in orphan_shas:
+            if orphan in raw_text:
+                raise ValueError(f"{rel_path} references orphan commit prefix {orphan}")
     wcr = (root / ".github/workflows/workbench-cross-repo.yml").read_text(encoding="utf-8")
     if (
         re.search(

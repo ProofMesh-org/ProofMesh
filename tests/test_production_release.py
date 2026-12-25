@@ -153,6 +153,21 @@ def test_plan_check_bom_rejects_drift(tmp_path):
         plan.check_bom(tmp_path)
     rel_path.write_text(orig_rel, encoding="utf-8")
 
+    # 5. Re-introducing retired :participant-v1 alias in participant-image.yml (DEC-29).
+    pimg_path.write_text(
+        orig_pimg + '\n          docker buildx imagetools create -t "$IMAGE:participant-v1" "$IMAGE@sha256:0"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="retired :participant-v1 alias"):
+        plan.check_bom(tmp_path)
+    pimg_path.write_text(orig_pimg, encoding="utf-8")
+
+    # 6. Orphan SHA prefix in workflow or BOM (PR-W4-04).
+    pimg_path.write_text(orig_pimg + "\n# ref: 120c92f0\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="orphan commit prefix"):
+        plan.check_bom(tmp_path)
+    pimg_path.write_text(orig_pimg, encoding="utf-8")
+
 
 def test_delivery_release_uses_a_separate_kit_and_explicit_smoke():
     def job(file, name):
