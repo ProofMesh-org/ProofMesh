@@ -36,8 +36,7 @@ pub use prover_rpc::McpProverRepository;
 use receipts::{
     capped_expiry, check_receipt_replay, current_schedule_policy, decode_claimed_lease,
     decode_json_vec, effective_total_tokens, insert_receipt_with_kept, schedule_permits_task,
-    CAS_CLAIM_NODE, CLOSE_SESSION_ON_TERMINAL, INSERT_CONTRIBUTION_SESSION, PAUSED_TAG,
-    TOUCH_SESSION_ACTIVITY,
+    CAS_CLAIM_NODE, CLOSE_SESSION_ON_TERMINAL, INSERT_CONTRIBUTION_SESSION, TOUCH_SESSION_ACTIVITY,
 };
 pub(super) use receipts::{insert_receipt, ReceiptKey};
 pub(super) use verification::execute_commit_verified_proof_in_tx;

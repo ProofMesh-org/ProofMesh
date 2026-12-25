@@ -128,7 +128,6 @@ fn tier_blocks_follow_the_retired_scopes() {
 
 fn parts(override_with: impl FnOnce(&mut RankParts)) -> RankParts {
     let mut parts = RankParts {
-        gateway_created: false,
         preferred_match: false,
         solvability_ready: false,
         deps_ready: false,
@@ -146,10 +145,6 @@ fn parts(override_with: impl FnOnce(&mut RankParts)) -> RankParts {
 
 #[test]
 fn ranking_order_matches_the_retired_tuple() {
-    // gateway_created ascending: non-gateway tasks sort first.
-    let a = parts(|p| p.gateway_created = false);
-    let b = parts(|p| p.gateway_created = true);
-    assert_eq!(rank_less(&a, &b), Ordering::Less);
     // preferred match sorts first.
     let a = parts(|p| p.preferred_match = true);
     let b = parts(|_| {});
@@ -255,13 +250,12 @@ fn deep_dependencies_and_shared_children_are_checked() {
     assert!(assemblable_set(&nodes).is_empty());
 }
 
-fn bundle(task_id: &str, nodes: Vec<DispatchNodeRow>, gateway: bool) -> DispatchTaskBundle {
+fn bundle(task_id: &str, nodes: Vec<DispatchNodeRow>) -> DispatchTaskBundle {
     DispatchTaskBundle {
         task: DispatchTaskRow {
             task_id: task_id.into(),
             module_name: "Main".into(),
             priority: 10,
-            gateway_created: gateway,
             ..Default::default()
         },
         nodes,
@@ -280,7 +274,6 @@ fn queue_carries_the_retired_envelope_and_ranks_by_seq() {
     let bundles = [bundle(
         "T-1",
         vec![node("n-2", "OPEN", 2), node("n-1", "OPEN", 1)],
-        false,
     )];
     let evidence = FakeEvidence {
         environment_ready: true,
@@ -314,31 +307,8 @@ fn queue_carries_the_retired_envelope_and_ranks_by_seq() {
 }
 
 #[test]
-fn gateway_tasks_sort_after_ordinary_ones() {
-    let bundles = [
-        bundle("T-gw", vec![node("g", "OPEN", 1)], true),
-        bundle("T-plain", vec![node("p", "OPEN", 1)], false),
-    ];
-    let evidence = FakeEvidence {
-        environment_ready: true,
-    };
-    let tiers = TierConfig::default();
-    let payload = build_dispatch_queue(
-        &bundles,
-        "B",
-        &query("50", "false"),
-        &evidence,
-        &tiers,
-        "lean",
-    );
-    let queue = payload["queue"].as_array().expect("queue array");
-    assert_eq!(queue[0]["task_id"], "T-plain");
-    assert_eq!(queue[1]["task_id"], "T-gw");
-}
-
-#[test]
 fn unavailable_nodes_capture_environment_gaps() {
-    let bundles = [bundle("T-1", vec![node("n", "OPEN", 1)], false)];
+    let bundles = [bundle("T-1", vec![node("n", "OPEN", 1)])];
     let evidence = FakeEvidence {
         environment_ready: false,
     };
@@ -362,11 +332,7 @@ fn unavailable_nodes_capture_environment_gaps() {
 fn shared_children_exclude_the_parent_from_ready_dispatch() {
     let mut parent = node("parent", "OPEN", 1);
     parent.shared_children.push("child".into());
-    let bundles = [bundle(
-        "shared",
-        vec![parent, node("child", "OPEN", 2)],
-        false,
-    )];
+    let bundles = [bundle("shared", vec![parent, node("child", "OPEN", 2)])];
     let evidence = FakeEvidence {
         environment_ready: true,
     };
@@ -403,7 +369,6 @@ fn ready_only_filters_unready_nodes() {
                 ..Default::default()
             },
         ],
-        false,
     )];
     let evidence = FakeEvidence {
         environment_ready: true,
@@ -439,7 +404,6 @@ fn min_tier_blocks_are_counted_not_queued() {
             min_tier: Some("S".into()),
             ..node("n", "OPEN", 1)
         }],
-        false,
     )];
     let evidence = FakeEvidence {
         environment_ready: true,
@@ -461,7 +425,7 @@ fn min_tier_blocks_are_counted_not_queued() {
 fn absent_inventory_keeps_extensions_unconfirmed_but_available_for_default_claims() {
     let mut leaf = node("extension", "OPEN", 1);
     leaf.imports = vec!["Custom.Lemmas".into()];
-    let bundles = [bundle("demo", vec![leaf], false)];
+    let bundles = [bundle("demo", vec![leaf])];
     let tiers = TierConfig::default();
     let evidence = crate::workbench::BaseImportsOnly;
     let default = query("50", "false");

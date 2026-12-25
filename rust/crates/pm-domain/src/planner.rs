@@ -1,59 +1,11 @@
 //! Phase 4 Slice 2 domain models and contract validators for PG 16 `runtime_settings`
 //! and Planner control-plane write operations.
 //!
-//! Strictly I/O-free and framework-free; every rule mirrors `proofmesh/goldbach_policy.py`
-//! (#336) and `proofmesh/service.py`.
+//! Strictly I/O-free and framework-free.
 
 use crate::DomainError;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
-
-pub const CATALOGUE_PAUSE_TAG: &str = "goldbach:catalogue-paused";
-
-/// Task-scoped viewer for the certificate queue read
-/// (`GET /api/tasks/<id>/certificate`, #416 A), mirroring the retired
-/// `certificates.py::_task` authorization: only `admin`/`planner` primary
-/// roles pass, and a named planner must own or co-plan the task.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CertificateViewer {
-    /// True when the primary role may read certificates at all.
-    pub role_allowed: bool,
-    /// True for the `admin` primary role: the membership check is skipped.
-    pub is_admin: bool,
-    /// Named planner identity for the owner/co-planner membership check.
-    pub member_id: Option<String>,
-}
-
-/// Gateway catalogue keyed by the Host task ID.
-pub type GoldbachCatalogue = BTreeMap<String, GoldbachCatalogueEntry>;
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct GoldbachCatalogueEntry {
-    pub root: String,
-    pub dispatch_enabled: bool,
-    pub priority: i32,
-    pub catalogue_paused: bool,
-    pub tags: Vec<String>,
-}
-
-impl GoldbachCatalogueEntry {
-    pub fn from_task(
-        root: String,
-        dispatch_enabled: bool,
-        priority: i32,
-        mut tags: Vec<String>,
-    ) -> Self {
-        let catalogue_paused = tags.iter().any(|tag| tag == CATALOGUE_PAUSE_TAG);
-        tags.retain(|tag| tag != CATALOGUE_PAUSE_TAG);
-        Self {
-            root,
-            dispatch_enabled,
-            priority,
-            catalogue_paused,
-            tags,
-        }
-    }
-}
+use std::collections::BTreeSet;
 
 pub const DISPATCH_PAUSE_CATEGORIES: &[&str] = &[
     "MANUAL",
@@ -84,26 +36,6 @@ pub struct AdminSetting {
     pub startup: bool,
     pub overridden: bool,
     pub version: i64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GoldbachPolicyValue {
-    pub enabled: bool,
-    pub focus_limit: i32,
-    pub mode: String,
-    pub task_ids: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GoldbachPolicySnapshot {
-    pub editable: bool,
-    pub version: i64,
-    pub pool_version: i64,
-    pub registered: bool,
-    pub candidates: Vec<String>,
-    pub default: GoldbachPolicyValue,
-    pub value: GoldbachPolicyValue,
-    pub overridden: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -164,6 +96,7 @@ pub struct TaskPolicyMetadata {
     pub priority: i32,
     pub tags: Vec<String>,
     pub dispatch_enabled: bool,
+    pub pause_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -181,7 +114,6 @@ pub struct CreateTaskInput {
     pub priority: i32,
     pub tags: Vec<String>,
     pub dispatch_enabled: bool,
-    pub catalogue_paused: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -207,7 +139,6 @@ pub struct UpdateTaskPolicyInput {
     pub priority: Option<i32>,
     pub tags: Option<Vec<String>>,
     pub expected_tags: Option<Vec<String>>,
-    pub catalogue_paused: Option<bool>,
     pub co_planners: Option<Vec<String>>,
     pub dispatch_enabled: Option<bool>,
     /// `None` = unchanged, `Some(None)` = clear owner, `Some(Some(id))` = set owner.
@@ -221,7 +152,6 @@ pub struct UpdateTaskPolicyDbParams {
     pub priority: Option<i32>,
     pub tags: Option<Vec<String>>,
     pub expected_tags: Option<Vec<String>>,
-    pub catalogue_paused: Option<bool>,
     pub co_planners: Option<Vec<String>>,
     pub dispatch_enabled: Option<bool>,
     pub owner_planner: Option<Option<String>>,
@@ -527,48 +457,17 @@ pub fn clean_planner_text(value: &str) -> String {
         .collect()
 }
 
-/// Validate Goldbach gap task ID (`L-<slug>`), matching `GOLDBACH_GAP_ID` in `service.py`.
-pub fn is_goldbach_gap_id(task_id: &str) -> bool {
-    let Some(rest) = task_id.strip_prefix("L-") else {
-        return false;
-    };
-    !rest.is_empty()
-        && rest.split('-').all(|seg| {
-            !seg.is_empty()
-                && seg
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-        })
-}
-
-/// Deduplicate and normalize task tags, applying optional planner/admin `catalogue_paused`.
+/// Deduplicate and normalize task tags (`<= 16` tags, `<= 64` bytes each).
 pub fn compute_updated_task_tags(
-    actor_role: &str,
-    task_id: &str,
     current_tags: &[String],
     new_tags: Option<&[String]>,
-    catalogue_paused: Option<bool>,
 ) -> Result<Vec<String>, DomainError> {
-    let mut paused = current_tags.iter().any(|t| t == CATALOGUE_PAUSE_TAG);
-    if let Some(flag) = catalogue_paused {
-        if !matches!(actor_role, "planner" | "admin") {
-            return Err(DomainError::Forbidden(
-                "catalogue policy requires a planner or admin".into(),
-            ));
-        }
-        if !is_goldbach_gap_id(task_id) {
-            return Err(DomainError::BadRequest(
-                "catalogue_paused only applies to Goldbach gap tasks".into(),
-            ));
-        }
-        paused = flag;
-    }
     let source = new_tags.unwrap_or(current_tags);
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
     for raw in source {
         let tag = raw.trim();
-        if tag.is_empty() || tag == CATALOGUE_PAUSE_TAG {
+        if tag.is_empty() {
             continue;
         }
         if tag.len() > 64 {
@@ -582,9 +481,6 @@ pub fn compute_updated_task_tags(
     }
     if out.len() > 16 {
         return Err(DomainError::BadRequest("at most 16 tags allowed".into()));
-    }
-    if paused {
-        out.push(CATALOGUE_PAUSE_TAG.to_string());
     }
     Ok(out)
 }
@@ -640,17 +536,16 @@ mod tests {
         assert_eq!(validate_model_tier("min_tier", Some("")).unwrap(), None);
         assert!(validate_model_tier("min_tier", Some("U")).is_err());
 
-        assert!(is_goldbach_gap_id("L-goldbach-gap-1"));
-        assert!(!is_goldbach_gap_id("task_123"));
-
         let tags = compute_updated_task_tags(
-            "admin",
-            "L-goldbach-1",
             &[],
-            Some(&["number-theory".into()]),
-            Some(true),
+            Some(&[
+                " number-theory ".into(),
+                "number-theory".into(),
+                "".into(),
+                "algebra".into(),
+            ]),
         )
         .unwrap();
-        assert_eq!(tags, vec!["number-theory", CATALOGUE_PAUSE_TAG]);
+        assert_eq!(tags, vec!["number-theory", "algebra"]);
     }
 }

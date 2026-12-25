@@ -99,10 +99,10 @@ impl McpControlService for AcceptingMcp {
     }
 }
 
-struct AcceptingReportPlanner;
+struct AcceptingPolicyPlanner;
 
 #[async_trait::async_trait]
-impl PlannerControlService for AcceptingReportPlanner {
+impl PlannerControlService for AcceptingPolicyPlanner {
     fn default_backend(&self) -> &str {
         "lean"
     }
@@ -119,27 +119,7 @@ impl PlannerControlService for AcceptingReportPlanner {
             _ => Err(DomainError::Unauthorized("bearer token required".into())),
         }
     }
-    async fn goldbach_catalogue(&self) -> Result<pm_domain::GoldbachCatalogue, DomainError> {
-        Ok(Default::default())
-    }
-    async fn goldbach_plan(&self) -> Result<Value, DomainError> {
-        Ok(json!({}))
-    }
-    async fn goldbach_gap(&self, _: &str, _: Option<&str>) -> Result<Value, DomainError> {
-        Err(DomainError::ServiceUnavailable("stub".into()))
-    }
-    async fn goldbach_report(&self, body: Value) -> Result<Value, DomainError> {
-        Ok(json!({"ok": true, "received": body}))
-    }
-    async fn goldbach_certificate(
-        &self,
-        _: &str,
-        _: bool,
-        _: &pm_domain::CertificateViewer,
-    ) -> Result<Value, DomainError> {
-        Err(DomainError::ServiceUnavailable("stub".into()))
-    }
-    async fn goldbach_credits(&self, _: &str) -> Result<Value, DomainError> {
+    async fn task_credits(&self, _: &str) -> Result<Value, DomainError> {
         Err(DomainError::ServiceUnavailable("stub".into()))
     }
     async fn create_task(
@@ -152,9 +132,20 @@ impl PlannerControlService for AcceptingReportPlanner {
     async fn update_task_policy(
         &self,
         _: &pm_domain::PlannerActor,
-        _: pm_domain::UpdateTaskPolicyInput,
+        input: pm_domain::UpdateTaskPolicyInput,
     ) -> Result<pm_domain::TaskPolicyMetadata, DomainError> {
-        Err(DomainError::ServiceUnavailable("stub".into()))
+        Ok(pm_domain::TaskPolicyMetadata {
+            task_id: input.task_id,
+            module_name: "Demo.Task".into(),
+            status: "ACTIVE".into(),
+            backend: "lean".into(),
+            owner_planner: None,
+            co_planners: Vec::new(),
+            priority: input.priority.unwrap_or(10),
+            tags: input.tags.unwrap_or_default(),
+            dispatch_enabled: input.dispatch_enabled.unwrap_or(true),
+            pause_reason: None,
+        })
     }
     async fn verify_node_in_task(&self, _: &str, _: &str) -> Result<(), DomainError> {
         Err(DomainError::ServiceUnavailable("stub".into()))
@@ -302,13 +293,13 @@ fn allow_attempt_recovers_from_poisoned_mutex() {
 }
 
 #[tokio::test]
-async fn verification_jobs_and_goldbach_report_enforce_same_origin_for_cookies_and_allow_bearer() {
+async fn verification_jobs_and_task_policy_enforce_same_origin_for_cookies_and_allow_bearer() {
     let origin = "https://proofmesh.atan2.cc";
     let app = build_router(
         state_with(&[RouteGroup::Mcp, RouteGroup::Planner])
             .with_github_web(Some(Arc::new(CsrfWebFlow(origin))))
             .with_mcp_service(Some(Arc::new(AcceptingMcp)))
-            .with_planner_service(Some(Arc::new(AcceptingReportPlanner))),
+            .with_planner_service(Some(Arc::new(AcceptingPolicyPlanner))),
     );
 
     let member_cookie = format!(
@@ -361,44 +352,50 @@ async fn verification_jobs_and_goldbach_report_enforce_same_origin_for_cookies_a
     let (status, _, _) = call(app.clone(), bearer_job).await;
     assert_eq!(status, StatusCode::ACCEPTED);
 
-    // 2. POST /api/admin/goldbach/report
-    let cross_origin_report = Request::builder()
+    // 2. POST /api/tasks/t1/policy
+    let cross_origin_policy = Request::builder()
         .method(axum::http::Method::POST)
-        .uri("/api/admin/goldbach/report")
+        .uri("/api/tasks/t1/policy")
         .header(header::COOKIE, &admin_cookie)
         .header(header::ORIGIN, "https://evil.example")
         .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from("{}"))
+        .body(Body::from(r#"{"priority":20}"#))
         .unwrap();
-    let (status, _, body) = call(app.clone(), cross_origin_report).await;
+    let (status, _, body) = call(app.clone(), cross_origin_policy).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(json(&body)["error"], "same-origin request required");
 
-    let missing_origin_report = Request::builder()
+    let missing_origin_policy = Request::builder()
         .method(axum::http::Method::POST)
-        .uri("/api/admin/goldbach/report")
+        .uri("/api/tasks/t1/policy")
         .header(header::COOKIE, &admin_cookie)
         .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from("{}"))
+        .body(Body::from(r#"{"priority":20}"#))
         .unwrap();
-    let (status, _, body) = call(app.clone(), missing_origin_report).await;
+    let (status, _, body) = call(app.clone(), missing_origin_policy).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(json(&body)["error"], "same-origin request required");
 
-    let same_origin_report = Request::builder()
+    let same_origin_policy = Request::builder()
         .method(axum::http::Method::POST)
-        .uri("/api/admin/goldbach/report")
+        .uri("/api/tasks/t1/policy")
         .header(header::COOKIE, &admin_cookie)
         .header(header::ORIGIN, origin)
         .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from("{}"))
+        .body(Body::from(r#"{"priority":20}"#))
         .unwrap();
-    let (status, _, body) = call(app.clone(), same_origin_report).await;
+    let (status, _, body) = call(app.clone(), same_origin_policy).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(json(&body)["ok"], true);
+    assert_eq!(json(&body)["task_id"], "t1");
+    assert_eq!(json(&body)["priority"], 20);
 
-    let bearer_report = post_json("/api/admin/goldbach/report", Some("admin"), json!({}));
-    let (status, _, body) = call(app, bearer_report).await;
+    let bearer_policy = post_json(
+        "/api/tasks/t1/policy",
+        Some("admin"),
+        json!({"priority": 25}),
+    );
+    let (status, _, body) = call(app, bearer_policy).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(json(&body)["ok"], true);
+    assert_eq!(json(&body)["task_id"], "t1");
+    assert_eq!(json(&body)["priority"], 25);
 }

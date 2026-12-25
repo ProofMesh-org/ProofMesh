@@ -245,6 +245,12 @@
       "name": "node-contributor-changes",
       "sql": "migrations/0032-node-contributor-changes.sql",
       "checksum": "cb54589b6ab7d42317a989b443111911340a0df6d0166c472cdddc773c968a6a"
+    },
+    {
+      "version": 33,
+      "name": "task-pause-reason",
+      "sql": "migrations/0033-task-pause-reason.sql",
+      "checksum": "adc2db62d15c425a3fcee93580ec4db1e755147e55885a2e1facee37aea95852"
     }
   ]
 }

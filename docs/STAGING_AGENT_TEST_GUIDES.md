@@ -1,6 +1,6 @@
 # ProofMesh v4 全角色 Agent 测试说明手册（预发站验收版）
 
-> **适用目标站**：`https://proofmesh.atan2.cc/`（基于 `ProofMesh/dev` migration `0027+`、15 个核心路由组与配套 `proofmesh-web`）
+> **适用目标站**：`https://proofmesh.atan2.cc/`（基于 `ProofMesh/dev` migration `0033+`、12 个核心路由组与配套 `proofmesh-web`）
 > **架构基线**：GitHub Web Session + `pmt_` PAT + 三级角色（`member` / `maintainer` / `admin`）+ 统一研究台 `/api/v4/projects` + 独立 `ProofMesh-Verifier` + 独立外部适配器/研究台。
 
 ---
@@ -77,6 +77,7 @@ A4. 未知路径与退役接口防回退验证（全部必须 404，绝不能被
   - POST /api/invites/redeem -> 404（Cutover-1E 已退役）
   - GET /.well-known/oauth-authorization-server -> 404（Cutover-1B 已退役）
   - GET /api/patrol/candidates -> 404（Cutover-4C 已退役）
+  - GET /api/goldbach/sync-health、GET /api/admin/goldbach、GET /api/tasks/demo/certificate -> 404 JSON (error=="route_retired"，Cutover-2B 已退役)
   （注：`POST /auth/github/device/start` 在启用 `PROOFMESH_RUST_GITHUB_LOGIN` 时仍正常挂载，退役的是旧 `github-device` 路由组开关名。）
 
 A5. 前端 SPA 入口与浏览器体验（如有浏览器工具则实际打开验证）：

@@ -4,21 +4,20 @@
 
 > [!IMPORTANT]
 > - 敏感值（`PROOFMESH_DATABASE_URL`、`PROOFMESH_RUST_HOST_TOKEN`、`PROOFMESH_RUST_MEMBER_TOKENS`、`PROOFMESH_GITHUB_CLIENT_SECRET`、`PM_VERIFY_*SUBMIT_TOKEN`、`PM_VERIFY_*RECEIPT_*KEY*`、`PM_VERIFY_QUARANTINE_TOKEN` 等）已在 `HostConfig` 与 `StaticMemberToken` 的 `Debug` 实现中统一脱敏为 `[REDACTED]`，不得写入启动日志或错误回显。
-> - Goldbach 外联配置由独立适配器管理。Host 不再启动抓题、导入、状态轮询和上报任务。切换前须确认适配器已接管，避免漏报或重复提交，并在切流时从 `/etc/proofmesh/pm-host.env` 清理已退役的 `*GOLDBACH*` 与 `PROOFMESH_REPORT_SECRET` 环境变量（其中 `planner` 能力下仍暂留 `GET /api/admin/goldbach`、`GET /api/admin/goldbach/{gap}`、`GET/POST /api/admin/goldbach/catalogue`、`POST /api/admin/goldbach/catalogue/{task_id}` 与 `POST /api/admin/goldbach/report` 至 Cutover-2B Slice 2）。
+> - Goldbach 外联适配与课题路由已随 Cutover-2B（`#1017`）完全从 `pm-host` 移出至独立适配器 `ProofMesh-Adapter-Goldbach`。Host 不再运行抓题、导入、状态轮询、上报、回流拥堵或任务熔断循环；已退役的 `/api/goldbach/*`、`/api/admin/goldbach*` 与 `/api/tasks/{task_id}/certificate` 统一返回 `404 route_retired` 并指引使用独立适配器（通用贡献署名路由 `GET /api/tasks/{task_id}/credits` 保留于 `planner` 组）。请从 `/etc/proofmesh/pm-host.env` 清理已退役的 `*GOLDBACH*` / `PROOFMESH_REPORT_SECRET` 环境变量与 `goldbach-ops` / `sync-health` / `reflux-congestion` / `task-breaker` 能力名。
 
 ---
 
-## 一、15 组路由能力分类与安全边界
+## 一、12 组路由能力分类与安全边界
 
-`pm-router` 将全部 15 个 `RouteGroup`（`pm-router/src/lib.rs` `RouteGroup::ALL`）划分为 5 个架构类别（`RouteCategory`），以 `PROOFMESH_CAPABILITIES` 统一配置。**未设置任何能力变量时，Host 默认仅开放 6 组只读核心路由（`core-read`），不会意外暴露写入口、管理台或课题路由。**
+`pm-router` 将全部 12 个 `RouteGroup`（`pm-router/src/lib.rs` `RouteGroup::ALL`）划分为 4 个架构类别（`RouteCategory`），以 `PROOFMESH_CAPABILITIES` 统一配置。**未设置任何能力变量时，Host 默认仅开放 6 组只读核心路由（`core-read`），不会意外暴露写入口或管理台。**
 
-| 能力类别 (`RouteCategory`) | 包含的 `RouteGroup`（共 15 组） | 预设包 / 开启方式 | 默认与访问控制说明 |
+| 能力类别 (`RouteCategory`) | 包含的 `RouteGroup`（共 12 组） | 预设包 / 开启方式 | 默认与访问控制说明 |
 | --- | --- | --- | --- |
 | **CoreRead（核心只读，6 组）** | `health`, `runtime`, `live`, `tiers`, `notices`, `tasks` | `core-read`（未配置时默认） | 公开大屏开启时 `runtime`/`live?public=1`/`tiers`/`notices` 支持匿名只读；`runtime` 同时挂载匿名只读的 `GET /api/web/bootstrap`（`no-store`）以及 `307` 重定向至 `/client/v3/*` 的 `/install.sh` 与 `/install.ps1`；`health` 与 `tasks` 始终要求已认证身份；Verifier 角色受限。 |
-| **CoreControl（核心控制面，3 组）** | `metrics`, `mcp`, `planner` | 随 `core` 预设包一起启用（`core` = 6 CoreRead + 3 CoreControl = 9 组） | `metrics` 仅限 Admin；`mcp` 拒绝匿名和纯 Verifier；`planner` 写接口要求 Planner/Admin，并暂留 Goldbach 侧 `GET /api/admin/goldbach`、`GET /api/admin/goldbach/{gap}`、`GET/POST /api/admin/goldbach/catalogue`、`POST /api/admin/goldbach/catalogue/{task_id}` 与 `POST /api/admin/goldbach/report` 至 Cutover-2B Slice 2。已退役的 `verifiers` 在配置中将被告警忽略。 |
+| **CoreControl（核心控制面，3 组）** | `metrics`, `mcp`, `planner` | 随 `core` 预设包一起启用（`core` = 6 CoreRead + 3 CoreControl = 9 组） | `metrics` 仅限 Admin；`mcp` 拒绝匿名和纯 Verifier；`planner` 写接口要求 Planner/Admin，并挂载通用的 `GET /api/tasks/{task_id}/credits`（任意已认证身份可读）。已退役的 `verifiers`、`goldbach-ops`、`sync-health`、`goldbach-sync`、`reflux-congestion`、`goldbach-reflux`、`task-breaker`、`goldbach-breaker` 在配置中将被告警忽略。 |
 | **AccountAdminOptIn（账号与管理，2 组）** | `agents`, `admin-control` | **必须显式逐项 opt-in**，永不随 `core` 开启 | `admin-control` 挂载 `/api/admin/{tokens*,github,nodes/*,notices*,maintenance,settings,overview}`，仅限 Admin 或 Host 令牌（具名普通 Planner 403）；`agents` 要求登录成员（启用 GitHub 网页登录 `state.web` 时 `/api/me/tokens*` 也自动开放给已登录成员）。已退役的 `invites`、`github-device`、`auth-device`、`device` 在配置中将被告警忽略。 |
 | **OptionalBusiness（可选业务模块，1 组）** | `projects` | **必须显式 opt-in** | `projects` 关闭时本地返回 `404 project_route_not_found`，开启后写接口需认证。已退役的 `patrol` 在配置中将被告警忽略。 |
-| **TopicAdapter（课题适配器，3 组）** | `sync-health`, `reflux-congestion`, `task-breaker` | `goldbach-ops` 预设包或逐项 opt-in | 只读运营快照，要求已认证非 Verifier 身份；待 `#877` 外移至独立适配器后退役。 |
 
 ### 不受 `PROOFMESH_CAPABILITIES` 控制的条件与常驻路由
 
@@ -31,7 +30,7 @@
 ### 维护模式（`host_maintenance`）边界
 
 - 开启维护模式后，**仅 `POST /api/admin/maintenance` 保持豁免**（且仍校验 Admin 权限，非 Admin 返回 `403`）。
-- 其余所有路由——包括 `GET /api/health`、`GET /api/runtime`、`GET /api/cluster/live`、`POST /mcp`、`/api/v4/projects`、`/api/goldbach/*`、`/api/admin/*`（含非 `POST` 访问 `/api/admin/maintenance`）——全部返回 `503 host_maintenance`。
+- 其余所有路由——包括 `GET /api/health`、`GET /api/runtime`、`GET /api/cluster/live`、`POST /mcp`、`/api/v4/projects`、`/api/tasks/{task_id}/credits`、`/api/admin/*`（含非 `POST` 访问 `/api/admin/maintenance`）——全部返回 `503 host_maintenance`。
 
 ---
 
@@ -48,7 +47,7 @@ PROOFMESH_CAPABILITIES  >  PROOFMESH_RUST_ROUTES  >  PROOFMESH_RUST_TAKEOVER  > 
   - 标准生产控制面（对齐 `deploy/pm-host.env.example`）：`PROOFMESH_CAPABILITIES=core`。
   - 按需叠加可选能力：`PROOFMESH_CAPABILITIES=core,projects,admin-control,agents`。
   - 禁用全部可选路由组：`PROOFMESH_CAPABILITIES=none`。
-- **兼容与告警**：仍设置 `PROOFMESH_RUST_ROUTES` 或 `PROOFMESH_RUST_TAKEOVER` 时，Host 会继续按旧语义解析并在启动日志输出 `WARN` 迁移提示；若同时设置了 `PROOFMESH_CAPABILITIES`，旧变量将被忽略并输出告警。已退役的 `research-closeout` / `closeout` / `verifiers` / `patrol` / `invites` / `github-device` / `auth-device` / `device` 仍以告警方式忽略，不会放开其他默认路由。
+- **兼容与告警**：仍设置 `PROOFMESH_RUST_ROUTES` 或 `PROOFMESH_RUST_TAKEOVER` 时，Host 会继续按旧语义解析并在启动日志输出 `WARN` 迁移提示；若同时设置了 `PROOFMESH_CAPABILITIES`，旧变量将被忽略并输出告警。已退役的 `research-closeout` / `closeout` / `verifiers` / `patrol` / `invites` / `github-device` / `auth-device` / `device` / `goldbach-ops` / `sync-health` / `goldbach-sync` / `reflux-congestion` / `goldbach-reflux` / `task-breaker` / `goldbach-breaker` 仍以告警方式忽略，不会放开其他默认路由。
 - **回滚方式**：如部署脚本暂未切换，可将 `PROOFMESH_CAPABILITIES` 删去并恢复原 `PROOFMESH_RUST_ROUTES=...` 重启 `pm-host`，行为与旧版完全等价。
 
 ---
@@ -63,17 +62,17 @@ PROOFMESH_CAPABILITIES  >  PROOFMESH_RUST_ROUTES  >  PROOFMESH_RUST_TAKEOVER  > 
 | `PROOFMESH_RUST_PG_SCHEMA` | 无（使用库默认） | 否 | `config.rs`, `migrate_cli.rs` | 独立 PG schema 隔离 |
 | `PROOFMESH_RUST_BIND` | `127.0.0.1:8787`（模板 `8788`） | 否 | `config.rs` | Host 监听地址 |
 | `PROOFMESH_RUST_ALLOW_PUBLIC_BIND` | `false` | 否 | `config.rs` | 允许监听非回环网卡的安全确认开关 |
-| `PROOFMESH_CAPABILITIES` | 未设=`core-read`（模板=`core`） | 否 | `config/parsing.rs` | 统一路由能力配置（支持 `core`/`core-read`/`goldbach-ops`/`none` 及单项） |
+| `PROOFMESH_CAPABILITIES` | 未设=`core-read`（模板=`core`） | 否 | `config/parsing.rs` | 统一路由能力配置（支持 `core`/`core-read`/`none` 及单项；已退役的 `goldbach-ops` 等令牌告警忽略） |
 | `PROOFMESH_RUST_HOST_TOKEN` | 无 | 是（已脱敏） | `config.rs` | Host 级静态管理/Planner 令牌 |
 | `PROOFMESH_RUST_MEMBER_TOKENS` | 无 | 是（已脱敏） | `config.rs`, `config/parsing.rs` | 静态成员令牌 `member_id:token:role[,role];...` |
 | `PROOFMESH_ORIGIN` | 无 | 否 | `config.rs` | 浏览器访问来源（OAuth 回调与 Cookie CSRF 校验） |
 | `PROOFMESH_RUST_GITHUB_LOGIN` | `false` | 否 | `config.rs` | 启用 GitHub 登录与会话读取 |
 | `PROOFMESH_GITHUB_CLIENT_ID` | 无 | 否 | `config.rs` | GitHub App Client ID（须与 Secret 成对配置） |
 | `PROOFMESH_GITHUB_CLIENT_SECRET` | 无 | 是（已脱敏） | `config.rs` | GitHub App Client Secret（成对配置） |
-| `PROOFMESH_OPEN_REGISTRATION` | 除官方双域名外默认 `false` | 否 | `config.rs` | 是否开放 GitHub 自助注册（`proofmesh.atan2.cc` 与 `proofmesh.goldbach.tech` 默认 `true`） |
+| `PROOFMESH_OPEN_REGISTRATION` | 除历史官方域名回退外默认 `false` | 否 | `config.rs` | 是否开放 GitHub 自助注册；未显式设置时仅对 `proofmesh.atan2.cc` 与 `proofmesh.goldbach.tech` 触发兼容回退并输出 `WARN`（运维应显式设置 `PROOFMESH_OPEN_REGISTRATION=1`） |
 | `PROOFMESH_TRUST_PROXY_HOPS` | `0`（模板 `1`） | 否 | `config.rs` | 反向代理可信跳数（限流与来源 IP 解析） |
 | `PROOFMESH_RUST_BACKEND` | `lean` | 否 | `config.rs` | 验证后端标识（`lean` 或 `mock`） |
-| `PROOFMESH_RUST_BACKGROUND_TASKS` | 见右侧公式 | 否 | `config.rs` | 默认值为 `database_url.is_some() && (routes.contains(Mcp) \|\| (routes.contains(Projects) && (external_verifier.is_some() \|\| !delivery_verifiers.is_empty())))`；启停后台租约回收、外部 Verifier 对账（MCP 与 v4 交付）及按路由启用的课题快照循环 |
+| `PROOFMESH_RUST_BACKGROUND_TASKS` | 见右侧公式 | 否 | `config.rs` | 默认值为 `database_url.is_some() && (routes.contains(Mcp) \|\| (routes.contains(Projects) && (external_verifier.is_some() \|\| !delivery_verifiers.is_empty())))`；启停后台租约回收与外部 Verifier 对账（MCP、整题预检与 v4 交付） |
 | `PROOFMESH_RUST_PUBLIC_DASHBOARD` | `true` | 否 | `config.rs` | 是否允许匿名访问公开大屏只读接口 |
 | `PROOFMESH_RUST_PLANNER_CAN_CREATE_TASKS` | `true` | 否 | `config.rs` | 具名 Planner 建题启动默认值（支持在线覆盖） |
 

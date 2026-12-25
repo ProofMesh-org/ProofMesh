@@ -74,6 +74,7 @@ pub(super) fn decode_task_metadata(
         priority: r.try_get("priority").map_err(map_sqlx)?,
         tags: decode_str_list(&tags_raw)?,
         dispatch_enabled: r.try_get::<i32, _>("dispatch_enabled").map_err(map_sqlx)? != 0,
+        pause_reason: r.try_get("pause_reason").map_err(map_sqlx)?,
     })
 }
 

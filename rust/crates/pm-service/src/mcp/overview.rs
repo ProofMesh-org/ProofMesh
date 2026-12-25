@@ -132,40 +132,6 @@ pub(super) fn single_node_solvability(
     }
 }
 
-pub(super) fn build_grh_support(allowed_imports: &[String]) -> Option<Value> {
-    let mut modules_ready: Vec<&str> = Vec::new();
-    for &mod_name in GRH_BASE_MODULES {
-        if allowed_imports.iter().any(|a| a == mod_name) {
-            modules_ready.push(mod_name);
-        }
-    }
-    let mut prefix_namespaces: Vec<&str> = if !modules_ready.is_empty() {
-        GRH_BASE_PREFIXES.to_vec()
-    } else {
-        Vec::new()
-    };
-    if allowed_imports.iter().any(|a| a == "ResearchSupport.GRH") {
-        modules_ready.push("ResearchSupport.GRH");
-        prefix_namespaces.push("ResearchSupport.GRHSource.");
-    }
-    if modules_ready.is_empty() {
-        return None;
-    }
-    let first = modules_ready[0];
-    Some(json!({
-        "available": true,
-        "verifier_ready_observed": false,
-        "modules": modules_ready,
-        "prefix_namespaces": prefix_namespaces,
-        "theorems": GRH_PROVED_THEOREMS,
-        "usage": format!(
-            "RH/GRH is formally proved in Lean using standard axioms only. \
-             Pass imports=[\"{first}\"] to verify_draft, submit_proof, submit_refinement, \
-             submit_skeleton, check_exploration, or replan_node instead of re-proving RH/GRH."
-        ),
-    }))
-}
-
 pub(super) fn build_task_overview_payload(
     bundle: &TaskOverviewBundle,
     evidence: &dyn ImportEvidence,
@@ -213,9 +179,8 @@ pub(super) fn build_task_overview_payload(
         .map(|n| n.node_id.as_str())
         .collect();
 
-    let (clean_tags, catalogue_paused) = split_paused_tags(&t.tags);
-    let task_eligible =
-        t.status == "ACTIVE" && t.dispatch_enabled && !catalogue_paused && !bundle.focus_paused;
+    let catalogue_paused = !t.dispatch_enabled && t.pause_reason.is_some();
+    let task_eligible = t.status == "ACTIVE" && t.dispatch_enabled;
 
     let open_leaf_count = bundle
         .nodes
@@ -261,6 +226,7 @@ pub(super) fn build_task_overview_payload(
         priority: t.priority,
         tags: t.tags.clone(),
         dispatch_enabled: t.dispatch_enabled,
+        pause_reason: t.pause_reason.clone(),
         open_nodes: open_leaf_count,
         leased_nodes: leased_count,
         verified_leaves,
@@ -675,7 +641,7 @@ pub(super) fn build_task_overview_payload(
         })
         .collect();
 
-    let mut overview = json!({
+    json!({
         "task_id": t.task_id,
         "module_name": t.module_name,
         "frozen_statement": t.frozen_statement,
@@ -686,12 +652,11 @@ pub(super) fn build_task_overview_payload(
         "owner_planner": t.owner_planner,
         "co_planners": t.co_planners,
         "priority": t.priority,
-        "tags": clean_tags,
+        "tags": t.tags,
         "catalogue_paused": catalogue_paused,
         "dispatch_enabled": t.dispatch_enabled,
         "imports": t.imports,
         "allowed_imports": t.allowed_imports,
-        "focus_paused": bundle.focus_paused,
         "paused_count": paused_count,
         "attribution_policy": ATTRIBUTION_POLICY,
         "solvability": task_solvability,
@@ -704,9 +669,5 @@ pub(super) fn build_task_overview_payload(
         "exploration": exploration,
         "untrusted_data_delimiter": delimiter,
         "peer_policy": PEER_POLICY,
-    });
-    if let Some(grh) = build_grh_support(&t.allowed_imports) {
-        overview["grh_support"] = grh;
-    }
-    overview
+    })
 }

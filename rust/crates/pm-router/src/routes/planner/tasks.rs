@@ -1,6 +1,7 @@
-//! Planner task creation and policy routes:
+//! Planner task creation, policy, and credits routes:
 //! - `POST /api/tasks` (`201 Created`)
 //! - `POST /api/tasks/{task_id}/policy` (`200 OK`)
+//! - `GET /api/tasks/{task_id}/credits` (`200 OK`)
 
 use std::time::Instant;
 
@@ -42,7 +43,6 @@ const CREATE_TASK_ALLOWED_KEYS: &[&str] = &[
     "tags",
     "dispatch_enabled",
     "glue_helpers",
-    "catalogue_paused",
     "overlay_pins",
     "shared_child_ids",
 ];
@@ -56,7 +56,6 @@ const UPDATE_POLICY_ALLOWED_KEYS: &[&str] = &[
     "exploration_enabled",
     "exploration_active_limit",
     "exploration_draft_limit",
-    "catalogue_paused",
     "expected_tags",
 ];
 
@@ -195,7 +194,6 @@ fn parse_create_task_input(
         priority,
         tags: optional_string_list(map, "tags")?.unwrap_or_default(),
         dispatch_enabled,
-        catalogue_paused: optional_bool(map, "catalogue_paused")?,
     })
 }
 
@@ -284,7 +282,6 @@ pub async fn update_task_policy(
             priority: optional_i32(&map, "priority")?,
             tags: optional_string_list(&map, "tags")?,
             expected_tags,
-            catalogue_paused: optional_bool(&map, "catalogue_paused")?,
             co_planners: optional_string_list(&map, "co_planners")?,
             dispatch_enabled: optional_bool(&map, "dispatch_enabled")?,
             owner_planner,
@@ -316,6 +313,28 @@ pub async fn update_task_policy(
             }
             json_response(&task_metadata_json(&updated))
         }
+        Err(err) => ApiError::from(err).into_response(),
+    }
+}
+
+/// `GET /api/tasks/{task_id}/credits` -> `200 OK` (any authenticated role).
+pub async fn task_credits(
+    State(state): State<AppState>,
+    Path(task_id): Path<String>,
+    request: Request,
+) -> Response {
+    let planner = match require_planner_service(&state) {
+        Ok(svc) => svc,
+        Err(err) => return err.into_response(),
+    };
+    if let Err(err) = planner
+        .authenticate(credentials(request.headers()), now_seconds())
+        .await
+    {
+        return ApiError::from(err).into_response();
+    }
+    match planner.task_credits(&task_id).await {
+        Ok(payload) => json_response(&payload),
         Err(err) => ApiError::from(err).into_response(),
     }
 }

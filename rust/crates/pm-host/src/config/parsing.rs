@@ -70,8 +70,8 @@ pub(crate) fn flag(lookup: &impl Fn(&str) -> Option<String>, key: &str) -> bool 
 /// `PROOFMESH_CAPABILITIES > PROOFMESH_RUST_ROUTES > PROOFMESH_RUST_TAKEOVER`.
 ///
 /// Unset defaults to [`RouteGroup::CORE_READ`] (6 read-only core endpoints) so
-/// a bare startup never exposes write, admin, optional business, or topic
-/// adapter surfaces accidentally.
+/// a bare startup never exposes write, admin, or optional business surfaces
+/// accidentally.
 pub(super) fn resolve_capabilities(
     lookup: &impl Fn(&str) -> Option<String>,
 ) -> Result<BTreeSet<RouteGroup>, String> {
@@ -122,6 +122,27 @@ pub(super) fn resolve_capabilities(
     }
 }
 
+fn is_retired_route_token(token: &str) -> bool {
+    matches!(
+        token,
+        "research-closeout"
+            | "closeout"
+            | "verifiers"
+            | "patrol"
+            | "invites"
+            | "github-device"
+            | "auth-device"
+            | "device"
+            | "goldbach-ops"
+            | "sync-health"
+            | "goldbach-sync"
+            | "reflux-congestion"
+            | "goldbach-reflux"
+            | "task-breaker"
+            | "goldbach-breaker"
+    )
+}
+
 pub(crate) fn parse_capabilities(raw: &str, source: &str) -> Result<BTreeSet<RouteGroup>, String> {
     let raw = raw.trim();
     if raw.eq_ignore_ascii_case("none") {
@@ -142,17 +163,7 @@ pub(crate) fn parse_capabilities(raw: &str, source: &str) -> Result<BTreeSet<Rou
             }
             return Err(format!("invalid {source} {raw:?}; empty capability name"));
         }
-        if matches!(
-            part,
-            "research-closeout"
-                | "closeout"
-                | "verifiers"
-                | "patrol"
-                | "invites"
-                | "github-device"
-                | "auth-device"
-                | "device"
-        ) {
+        if is_retired_route_token(part) {
             tracing::warn!(
                 source,
                 capability = part,
@@ -196,19 +207,9 @@ pub(crate) fn parse_routes(
             }
             return Err(format!("invalid {source} {raw:?}; empty route name"));
         }
-        // A staging host can still have the former research branch's opt-in
-        // setting. Drop only those exact spellings, never enable defaults.
-        if matches!(
-            part,
-            "research-closeout"
-                | "closeout"
-                | "verifiers"
-                | "patrol"
-                | "invites"
-                | "github-device"
-                | "auth-device"
-                | "device"
-        ) {
+        // A staging host can still have a former opt-in setting during rolling
+        // upgrades. Drop only those exact spellings, never enable defaults.
+        if is_retired_route_token(part) {
             tracing::warn!(
                 source,
                 route = part,

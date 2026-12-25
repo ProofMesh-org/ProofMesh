@@ -642,6 +642,104 @@ async fn run_legacy_repair_contract(
     pool.close().await;
 }
 
+async fn run_task_pause_reason_contract(
+    dsn: &str,
+    bundle: &pm_domain::SchemaMigrationBundle,
+    schema: &str,
+) {
+    let admin = PgPoolHandle::connect(&PgPoolConfig::new(dsn))
+        .await
+        .unwrap();
+    sqlx::query(&format!("CREATE SCHEMA \"{schema}\""))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+    admin.close().await;
+
+    let pool = PgPoolHandle::connect(&PgPoolConfig::new(dsn).with_schema(schema))
+        .await
+        .unwrap();
+    let mut pre_0033 = bundle.clone();
+    pre_0033.migrations.retain(|m| m.version <= 32);
+    apply_schema_migrations(&pool, &pre_0033, 100.0)
+        .await
+        .expect("apply migrations <= 32");
+
+    sqlx::query(
+        "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,tags,dispatch_enabled) \
+         VALUES('paused_task','Demo.Paused','True','[]','lean','[\"number-theory\", \"goldbach:catalogue-paused\"]',1), \
+               ('active_task','Demo.Active','True','[]','lean','[\"number-theory\"]',1)",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+
+    let upgraded = apply_schema_migrations(&pool, bundle, 101.0)
+        .await
+        .expect("upgrade through migration 0033");
+    assert_eq!(upgraded.applied_versions, versions_after(bundle, 32));
+
+    let paused: (i32, Option<String>, String) = sqlx::query_as(
+        "SELECT dispatch_enabled, pause_reason, tags FROM tasks WHERE task_id = 'paused_task'",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(paused.0, 0);
+    assert_eq!(paused.1.as_deref(), Some("catalogue_paused"));
+    assert_eq!(
+        serde_json::from_str::<Vec<String>>(&paused.2).unwrap(),
+        vec!["number-theory"]
+    );
+
+    let active: (i32, Option<String>, String) = sqlx::query_as(
+        "SELECT dispatch_enabled, pause_reason, tags FROM tasks WHERE task_id = 'active_task'",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(active.0, 1);
+    assert_eq!(active.1, None);
+    assert_eq!(
+        serde_json::from_str::<Vec<String>>(&active.2).unwrap(),
+        vec!["number-theory"]
+    );
+
+    // Re-running migration application and the 0033 SQL directly must both be idempotent.
+    let rerun = apply_schema_migrations(&pool, bundle, 102.0)
+        .await
+        .expect("idempotent second migrate");
+    assert!(rerun.applied_versions.is_empty());
+    let sql_0033 = bundle
+        .migrations
+        .iter()
+        .find(|m| m.version == 33)
+        .expect("migration 33 present")
+        .sql
+        .as_str();
+    sqlx::raw_sql(sql_0033)
+        .execute(pool.pool())
+        .await
+        .expect("migration 0033 SQL is idempotent");
+
+    let paused_after: (i32, Option<String>, String) = sqlx::query_as(
+        "SELECT dispatch_enabled, pause_reason, tags FROM tasks WHERE task_id = 'paused_task'",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(paused_after, paused);
+    let active_after: (i32, Option<String>, String) = sqlx::query_as(
+        "SELECT dispatch_enabled, pause_reason, tags FROM tasks WHERE task_id = 'active_task'",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(active_after, active);
+
+    pool.close().await;
+}
+
 #[test]
 fn postgres_schema_migrations_contract() {
     let Some(dsn) = dsn_or_skip() else {
@@ -652,6 +750,7 @@ fn postgres_schema_migrations_contract() {
     let bootstrap_schema = unique_schema("pm_migrate_bootstrap");
     let race_schema = unique_schema("pm_migrate_race");
     let repair_schema = unique_schema("pm_migrate_repair");
+    let pause_reason_schema = unique_schema("pm_migrate_pause_reason");
     let restricted = match (
         env::var("PROOFMESH_PG_RESTRICTED_DATABASE_URL"),
         env::var("PROOFMESH_PG_RESTRICTED_SCHEMA"),
@@ -674,6 +773,7 @@ fn postgres_schema_migrations_contract() {
             run_contract(&dsn, &bundle, &schema, &race_schema).await;
             run_schema_bootstrap_contract(&dsn, &bundle, &bootstrap_schema).await;
             run_legacy_repair_contract(&dsn, &bundle, &repair_schema).await;
+            run_task_pause_reason_contract(&dsn, &bundle, &pause_reason_schema).await;
             if let Some((restricted_dsn, restricted_schema)) = &restricted {
                 run_restricted_role_contract(restricted_dsn, restricted_schema).await;
             }
@@ -684,6 +784,7 @@ fn postgres_schema_migrations_contract() {
         cleanup_schema(&dsn, &schema).await;
         cleanup_schema(&dsn, &bootstrap_schema).await;
         cleanup_schema(&dsn, &repair_schema).await;
+        cleanup_schema(&dsn, &pause_reason_schema).await;
     });
     if let Err(payload) = result {
         std::panic::resume_unwind(payload);

@@ -677,7 +677,6 @@ pub struct TaskOverviewBundle {
     pub failure_aggregates: Vec<OverviewFailureAggregateRecord>,
     pub pending_proposals: Vec<OverviewProposalRecord>,
     pub negative_cache: Vec<OverviewNegativeCacheRecord>,
-    pub focus_paused: bool,
     pub exploration: Option<OverviewExplorationSettings>,
 }
 

@@ -178,9 +178,6 @@ mod planner_permission_wiring_tests {
         ) -> Result<Value, DomainError> {
             unused_domain()
         }
-        async fn goldbach_catalogue(&self) -> Result<GoldbachCatalogue, DomainError> {
-            Ok(GoldbachCatalogue::default())
-        }
         async fn create_root_task(
             &self,
             params: &CreateTaskDbParams,
@@ -195,6 +192,7 @@ mod planner_permission_wiring_tests {
                 priority: params.priority,
                 tags: params.tags.clone(),
                 dispatch_enabled: params.dispatch_enabled,
+                pause_reason: None,
             })
         }
         async fn update_task_policy(
@@ -436,29 +434,65 @@ mod planner_permission_wiring_tests {
 
     impl McpProverRepository for InMemoryHostRepo {}
 
-    struct StubGateway;
-
     #[async_trait]
-    impl GoldbachGatewaySurface for StubGateway {
-        async fn goldbach_plan(&self) -> Result<Value, DomainError> {
-            unused_domain()
+    impl TaskRepository for InMemoryHostRepo {
+        async fn task_summaries(
+            &self,
+            _: f64,
+            _: &TaskListFilter,
+        ) -> Result<Vec<TaskSummaryRecord>, DataError> {
+            unused_data()
         }
-        async fn goldbach_gap(&self, _: &str, _: Option<&str>) -> Result<Value, DomainError> {
-            unused_domain()
+        async fn get_task(&self, _: &str) -> Result<Option<TaskRecord>, DataError> {
+            unused_data()
         }
-        async fn goldbach_report(&self, _: Value) -> Result<Value, DomainError> {
-            unused_domain()
-        }
-        async fn goldbach_certificate(
+        async fn task_failure_history(
             &self,
             _: &str,
-            _: bool,
-            _: &CertificateViewer,
-        ) -> Result<Value, DomainError> {
-            unused_domain()
+            _: f64,
+        ) -> Result<Vec<TaskFailureClassRecord>, DataError> {
+            unused_data()
         }
-        async fn goldbach_credits(&self, _: &str) -> Result<Value, DomainError> {
-            unused_domain()
+        async fn task_catalogue(
+            &self,
+            _: f64,
+            _: &TaskListFilter,
+        ) -> Result<
+            (
+                Vec<TaskSummaryRecord>,
+                BTreeMap<String, Vec<NodeSummaryRecord>>,
+                BTreeMap<String, Vec<TaskFailureClassRecord>>,
+            ),
+            DataError,
+        > {
+            unused_data()
+        }
+        async fn list_task_nodes(
+            &self,
+            _: &str,
+            _: f64,
+        ) -> Result<Vec<NodeSummaryRecord>, DataError> {
+            unused_data()
+        }
+        async fn node_detail(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<Option<NodeDetailRecord>, DataError> {
+            unused_data()
+        }
+        async fn list_task_notes(
+            &self,
+            _: &str,
+            _: i64,
+            _: Option<i64>,
+            _: Option<&str>,
+            _: Option<&str>,
+        ) -> Result<(Vec<TaskNote>, i64), DataError> {
+            unused_data()
+        }
+        async fn note_node_task(&self, _: &str) -> Result<Option<String>, DataError> {
+            unused_data()
         }
     }
 
@@ -503,7 +537,6 @@ mod planner_permission_wiring_tests {
                 priority: 10,
                 tags: Vec::new(),
                 dispatch_enabled: true,
-                catalogue_paused: None,
             };
             Ok(json!(
                 PlannerWriteService::new(self.repo.clone())
@@ -557,7 +590,6 @@ mod planner_permission_wiring_tests {
         let planner: Arc<dyn PlannerControlService> = Arc::new(adapters::HostPlannerService::new(
             auth.clone(),
             planner_svc,
-            Arc::new(StubGateway),
             "lean",
         ));
         let mcp_svc = Arc::new(McpService::new(
@@ -631,7 +663,7 @@ mod planner_permission_wiring_tests {
         let repo = InMemoryHostRepo::default();
         let app_disabled = build_test_app(repo.clone(), false);
 
-        for uri in ["/api/tasks", "/api/admin/goldbach/catalogue"] {
+        for uri in ["/api/tasks"] {
             let (status, body) =
                 post_json(&app_disabled, uri, "planner-secret", http_body("t_a1")).await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{uri}: {body}");
@@ -668,7 +700,7 @@ mod planner_permission_wiring_tests {
 
         // Case B: runtime_settings override = true flips startup = false on live requests.
         repo.set_setting("planner_can_create_tasks", "true", 1);
-        for uri in ["/api/tasks", "/api/admin/goldbach/catalogue"] {
+        for uri in ["/api/tasks"] {
             let (status, body) =
                 post_json(&app_disabled, uri, "planner-secret", http_body("t_b1")).await;
             assert_eq!(status, StatusCode::CREATED, "{uri}: {body}");
@@ -684,7 +716,7 @@ mod planner_permission_wiring_tests {
         repo_enabled.set_setting("planner_can_create_tasks", "false", 1);
         let app_enabled = build_test_app(repo_enabled.clone(), true);
 
-        for uri in ["/api/tasks", "/api/admin/goldbach/catalogue"] {
+        for uri in ["/api/tasks"] {
             let (status, body) =
                 post_json(&app_enabled, uri, "planner-secret", http_body("t_c1")).await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{uri}: {body}");
@@ -714,7 +746,7 @@ mod planner_permission_wiring_tests {
 
         // Case D: runtime override reset to null restores static startup = true.
         repo_enabled.set_setting("planner_can_create_tasks", "null", 2);
-        for uri in ["/api/tasks", "/api/admin/goldbach/catalogue"] {
+        for uri in ["/api/tasks"] {
             let (status, body) =
                 post_json(&app_enabled, uri, "planner-secret", http_body("t_d1")).await;
             assert_eq!(status, StatusCode::CREATED, "{uri}: {body}");

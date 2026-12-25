@@ -147,11 +147,11 @@ SSH_TARGET=proofmesh-staging bash scripts/manual_deploy_staging.sh \
 
 ## 独立 Goldbach 适配器对接与只读接口
 
-自 Cutover-2B（`#1017`）起，`pm-host` 与本仓不再运行内置 Goldbach 抓题、目录同步、提交网关或积分同步 Python 进程；相关外联适配由独立适配器承担（状态键、同步恢复与历史对账见 [Goldbach 同步进度与恢复](archive/GOLDBACH_SYNC_RECOVERY.md)）：
+自 Cutover-2B（`#1017`）起，`pm-host` 与本仓不再运行内置 Goldbach 抓题、目录同步、提交网关、回流拥堵、任务熔断或积分同步逻辑；相关外联适配完全由独立 `ProofMesh-Adapter-Goldbach` 服务承担（历史状态键、同步恢复与对账见 [Goldbach 同步进度与恢复](archive/GOLDBACH_SYNC_RECOVERY.md)）：
 
-- 切换至独立适配器时，须从 `/etc/proofmesh/pm-host.env` 清理已退役的 `*GOLDBACH*` 与 `PROOFMESH_REPORT_SECRET` 环境变量。
-- `pm-host` 按 `goldbach-ops` 能力包暴露只读运营快照接口：`GET /api/goldbach/sync-health`、`GET /api/goldbach/reflux-congestion`、`GET /api/goldbach/task-breaker`（要求已认证非 Verifier 身份），并在 `planner` 能力下暂留 Goldbach 侧 `GET/POST` 接口至 Slice 2（完整路径列表见[Host 配置参考](HOST_CONFIG_REFERENCE.md)）。
-- **纯 Rust Host 整题预检**：启用 Host 后台任务与可信外部 Lean Verifier 后，Host 自动对处于 `ACTIVE`、`merge_version > 0` 且节点全部已验证/已拆分/已剪枝的 Lean 任务（单文件上限 2 MiB）执行整文件预检。成功通过的回执在同一事务写入 `merged_source` 并置位 `PREFLIGHT_PASSED`；`proof_rejected` 记为 `MERGE_FAILED`；`infra_fault` / `not_run` / 通信中断则保留 `ACTIVE` 并按任务版本退避重试。适配器通过 `GET /api/admin/goldbach` 的 `preflight_candidates` 读取候选题号，并在提交前自行回读详情复核主站目录与可用源码。
+- 切换至独立适配器时，须从 `/etc/proofmesh/pm-host.env` 清理已退役的 `*GOLDBACH*` 与 `PROOFMESH_REPORT_SECRET` 环境变量，并移除 `goldbach-ops` / `sync-health` / `reflux-congestion` / `task-breaker` 能力名（滚动升级期间 Host 会告警忽略）。
+- 已退役的 `/api/goldbach/{sync-health,reflux-congestion,task-breaker}`、`/api/admin/goldbach*` 与 `/api/tasks/{task_id}/certificate` 均由 `pm-host` 返回 `404 route_retired` 并指引使用独立 `ProofMesh-Adapter-Goldbach`；通用贡献署名接口 `GET /api/tasks/{task_id}/credits` 保留于 `planner` 能力组（详见[Host 配置参考](HOST_CONFIG_REFERENCE.md)）。
+- **纯 Rust Host 整题预检**：启用 Host 后台任务与可信外部 Lean Verifier 后，Host 自动对处于 `ACTIVE`、`merge_version > 0` 且节点全部已验证/已拆分/已剪枝的 Lean 任务（单文件上限 2 MiB）执行整文件预检。成功通过的回执在同一事务写入 `merged_source` 并置位 `PREFLIGHT_PASSED`；`proof_rejected` 记为 `MERGE_FAILED`；`infra_fault` / `not_run` / 通信中断则保留 `ACTIVE` 并按任务版本退避重试。外部适配器按公开任务与交付契约回读预检结果并在提交前复核可用源码。
 - **内部分数账本的角色隔离（`#507`，DBA 手动执行）**：迁移后由 DBA 以 owner/超级用户执行 [507-internal-score-ledger-roles.sql](sql/507-internal-score-ledger-roles.sql)（替换 `schema`、`runtime`、`owner` 变量），将运行角色对 `internal_score_events` 收紧为 `SELECT, INSERT` 并回收对 `schema_migrations` 的写权限。`pm-service` 内置的 `pm-contribution` 计分工具仍可通过 `cargo build --locked --release --manifest-path rust/Cargo.toml -p pm-service --bin pm-contribution` 构建。
 - **节点事件离线归档**：`pm-host` 本地持久化检查点归档（`PROOFMESH_ARCHIVE_DIR`）与只读回放（`--replay-events` / `--archive-capacity`）见[节点事件归档](NODE_EVENT_ARCHIVE.md)与[离线档案排查](OFFLINE_ARCHIVE_INVESTIGATION.md)。
 

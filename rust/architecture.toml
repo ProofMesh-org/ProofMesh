@@ -16,3 +16,18 @@
 [mock]
 
 [topic]
+# Historical event-stream/outbox service names retained for read compatibility (#1017).
+"crates/pm-domain/src/event_stream.rs" = 3
+"crates/pm-data/src/event_outbox.rs" = 1
+# Historical task status read compatibility (`GOLDBACH_PROVED` / `GOLDBACH_STANDBY`, #1017).
+"crates/pm-data/src/repo/nodes/decomposition.rs" = 2
+"crates/pm-data/src/repo/nodes/overview.rs" = 2
+"crates/pm-data/src/repo/planner/replanning/apply.rs" = 1
+"crates/pm-service/src/mcp/knowledge.rs" = 2
+"crates/pm-service/src/workbench/mod.rs" = 1
+# Retired route guidance (`404 route_retired` -> `ProofMesh-Adapter-Goldbach`, #1017).
+"crates/pm-router/src/registration.rs" = 9
+# Production-safe `PROOFMESH_OPEN_REGISTRATION` origin fallback with deprecation warning (#1017).
+"crates/pm-host/src/config.rs" = 1
+# Retired capability/route tokens WARN-ignored during rolling upgrades (#1017).
+"crates/pm-host/src/config/parsing.rs" = 6

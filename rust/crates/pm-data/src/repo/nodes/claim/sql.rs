@@ -1,6 +1,5 @@
 //! SQL statements for `pm-data::repo::nodes::claim`.
 
-use super::PAUSED_TAG;
 use crate::DataError;
 use pm_domain::{ClaimCandidate, ClaimNextNodeRequest};
 use sqlx::{postgres::PgRow, PgConnection, Row};
@@ -21,7 +20,6 @@ pub(super) async fn claim_next_node_batch(
     sqlx::query(CLAIM_NEXT_NODE_SKIP_LOCKED)
         .bind(&ids)
         .bind(&versions)
-        .bind(PAUSED_TAG)
         .bind(task_ids)
         .bind(&req.exclude_task_ids)
         .bind(&req.required_tags)
@@ -85,7 +83,7 @@ pub(super) async fn apply_claim_budgets(
 pub(super) const LOCK_NODE_WITH_TASK: &str = "
 SELECT n.node_id, n.task_id, n.status, n.dispatch_paused, n.version, n.lease_epoch,
        n.lease_expires_at, n.depends_on, n.min_tier, n.difficulty,
-       t.status AS task_status, t.dispatch_enabled, t.tags AS task_tags
+       t.status AS task_status, t.dispatch_enabled
 FROM nodes n
 JOIN tasks t USING(task_id)
 WHERE n.node_id = $1
@@ -135,22 +133,21 @@ WITH selected AS (
     JOIN selected s ON s.node_id=n.node_id AND s.version=n.version
     WHERE t.status = 'ACTIVE'
       AND t.dispatch_enabled = 1
-      AND NOT (t.tags::jsonb ? $3)
-      AND ($4::text[] IS NULL OR n.task_id = ANY($4))
-      AND NOT (n.task_id = ANY($5::text[]))
+      AND ($3::text[] IS NULL OR n.task_id = ANY($3))
+      AND NOT (n.task_id = ANY($4::text[]))
       AND NOT EXISTS (
-          SELECT 1 FROM unnest($6::text[]) required(tag)
+          SELECT 1 FROM unnest($5::text[]) required(tag)
           WHERE NOT (t.tags::jsonb ? required.tag)
       )
-      AND ((n.status = 'OPEN' AND (n.session_deadline_at IS NULL OR n.session_deadline_at > $16))
-           OR (n.status = 'LEASED' AND n.lease_expires_at <= $16))
+      AND ((n.status = 'OPEN' AND (n.session_deadline_at IS NULL OR n.session_deadline_at > $15))
+           OR (n.status = 'LEASED' AND n.lease_expires_at <= $15))
       AND n.dispatch_paused = 0
       AND (
-          cardinality($7::text[]) = 0
+          cardinality($6::text[]) = 0
           OR n.min_tier IS NULL
-          OR n.min_tier = ANY($7)
+          OR n.min_tier = ANY($6)
       )
-      AND (NOT $8::boolean OR (n.version = 1 AND n.difficulty <> 'hard'))
+      AND (NOT $7::boolean OR (n.version = 1 AND n.difficulty <> 'hard'))
       AND NOT EXISTS (
           SELECT 1 FROM nodes c
           WHERE c.parent_node_id = n.node_id AND c.status <> 'PRUNED'
@@ -174,13 +171,13 @@ WITH selected AS (
 )
 UPDATE nodes n
 SET status = 'LEASED',
-    claimed_by = $9,
-    model_id = $10,
-    model_family = $11,
-    harness = $12,
-    harness_version = $13,
-    lease_expires_at = $14,
-    initial_activity_deadline_at = $15,
+    claimed_by = $8,
+    model_id = $9,
+    model_family = $10,
+    harness = $11,
+    harness_version = $12,
+    lease_expires_at = $13,
+    initial_activity_deadline_at = $14,
     session_deadline_at = CASE WHEN n.status = 'LEASED' THEN NULL ELSE n.session_deadline_at END,
     max_verify_attempts = CASE WHEN n.status = 'LEASED' THEN NULL ELSE n.max_verify_attempts END,
     token_budget = CASE WHEN n.status = 'LEASED' THEN NULL ELSE n.token_budget END,

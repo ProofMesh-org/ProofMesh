@@ -3,6 +3,32 @@ use async_trait::async_trait;
 use sqlx::Row;
 use std::collections::BTreeMap;
 
+/// One credits aggregation row of `GET /api/tasks/<id>/credits` and MCP `get_task_credits`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskCreditRow {
+    pub contributor: String,
+    pub model_id: String,
+    pub model_family: String,
+    pub harness: String,
+    pub harness_version: Option<String>,
+    pub verified_leaves: i64,
+    pub decompositions: i64,
+}
+
+impl DecodeRow for TaskCreditRow {
+    fn decode(row: &sqlx::postgres::PgRow) -> Result<Self, DataError> {
+        Ok(Self {
+            contributor: row.try_get("contributor")?,
+            model_id: row.try_get("model_id")?,
+            model_family: row.try_get("model_family")?,
+            harness: row.try_get("harness")?,
+            harness_version: row.try_get("harness_version")?,
+            verified_leaves: row.try_get("verified_leaves")?,
+            decompositions: row.try_get("decompositions")?,
+        })
+    }
+}
+
 #[async_trait]
 pub trait TaskRepository: Send + Sync {
     async fn task_summaries(
@@ -57,6 +83,16 @@ pub trait TaskRepository: Send + Sync {
     /// The task a node belongs to (retired `validate_note_scope`); None when
     /// the node id is unknown.
     async fn note_node_task(&self, node_id: &str) -> Result<Option<String>, DataError>;
+
+    /// True when the `tasks` table contains `task_id`.
+    async fn task_exists(&self, task_id: &str) -> Result<bool, DataError> {
+        Ok(self.get_task(task_id).await?.is_some())
+    }
+
+    /// Credits aggregation rows for one task (empty when uncredited).
+    async fn task_credit_rows(&self, _task_id: &str) -> Result<Vec<TaskCreditRow>, DataError> {
+        Ok(Vec::new())
+    }
 }
 
 #[async_trait]
@@ -229,7 +265,36 @@ impl TaskRepository for PgRepositories {
         tx.commit().await?;
         Ok(value)
     }
+
+    async fn task_exists(&self, task_id: &str) -> Result<bool, DataError> {
+        let mut tx = self.pool.begin_read_only().await?;
+        let exists = sqlx::query("SELECT 1 FROM tasks WHERE task_id=$1")
+            .bind(task_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .is_some();
+        tx.commit().await?;
+        Ok(exists)
+    }
+
+    async fn task_credit_rows(&self, task_id: &str) -> Result<Vec<TaskCreditRow>, DataError> {
+        let mut tx = self.pool.begin_read_only().await?;
+        let value = list(&mut tx, sqlx::query(CREDIT_ROWS).bind(task_id)).await?;
+        tx.commit().await?;
+        Ok(value)
+    }
 }
+
+const CREDIT_ROWS: &str = "
+SELECT contributor, model_id, COALESCE(model_family, 'unknown') AS model_family,
+       COALESCE(harness, 'unknown') AS harness, harness_version,
+       COUNT(*) FILTER (WHERE status = 'VERIFIED') AS verified_leaves,
+       COUNT(*) FILTER (WHERE status = 'DECOMPOSED') AS decompositions
+FROM nodes
+WHERE task_id = $1 AND status IN ('VERIFIED', 'DECOMPOSED') AND contributor IS NOT NULL
+GROUP BY contributor, model_id, COALESCE(model_family, 'unknown'),
+         COALESCE(harness, 'unknown'), harness_version
+ORDER BY contributor, model_id, model_family, harness, harness_version";
 
 pub(super) async fn summaries(
     db: &mut PgConnection,
@@ -312,8 +377,8 @@ pub(super) async fn task_details(
 
 pub(super) const TASK: &str = "
 SELECT task_id, module_name, status, backend, owner_planner, co_planners, priority, tags,
-    dispatch_enabled, frozen_statement, imports, merged_source, merge_error, merge_version,
-    allowed_imports, trusted_module_versions, shared_prelude, overlay_pins
+    dispatch_enabled, pause_reason, frozen_statement, imports, merged_source, merge_error,
+    merge_version, allowed_imports, trusted_module_versions, shared_prelude, overlay_pins
 FROM tasks
 WHERE task_id = $1";
 
@@ -353,9 +418,9 @@ WITH active AS (
     SELECT edge.task_id, edge.parent_id FROM node_edges edge
     JOIN active child ON child.task_id = edge.task_id AND child.node_id = edge.child_id
 )
-SELECT t.task_id, t.module_name, t.status, t.backend, t.owner_planner, t.co_planners, t.priority, t.tags, t.dispatch_enabled,
+SELECT t.task_id, t.module_name, t.status, t.backend, t.owner_planner, t.co_planners, t.priority, t.tags, t.dispatch_enabled, t.pause_reason,
     count(*) FILTER (WHERE n.status = 'OPEN' AND n.dispatch_paused = 0 AND t.status = 'ACTIVE' AND t.dispatch_enabled = 1
-        AND NOT (t.tags::jsonb ? 'goldbach:catalogue-paused') AND p.parent_node_id IS NULL) AS open_nodes,
+        AND p.parent_node_id IS NULL) AS open_nodes,
     count(*) FILTER (WHERE n.status = 'LEASED') AS leased_nodes,
     count(*) FILTER (WHERE n.status = 'VERIFIED' AND p.parent_node_id IS NULL) AS verified_leaves,
     count(n.node_id) FILTER (WHERE p.parent_node_id IS NULL) AS total_leaves,

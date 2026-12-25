@@ -57,10 +57,10 @@ async fn list_tasks_keeps_catalogue_order_and_ready_filter_after_bulk_details() 
         return;
     };
     sqlx::raw_sql(
-        r#"INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,owner_planner,tags)
-           VALUES ('t-c','Demo','True','[]','lean','other','[]'),
-                  ('t-b','Demo','True','[]','lean','other','["goldbach:catalogue-paused"]'),
-                  ('t-a','Demo','True','[]','lean','owner','[]');
+        r#"INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,owner_planner,tags,dispatch_enabled,pause_reason)
+           VALUES ('t-c','Demo','True','[]','lean','other','[]',1,NULL),
+                  ('t-b','Demo','True','[]','lean','other','[]',0,'catalogue_paused'),
+                  ('t-a','Demo','True','[]','lean','owner','[]',1,NULL);
            INSERT INTO nodes(task_id,node_id,status,statement,imports)
            VALUES ('t-a','root-a','OPEN','True','[]'),
                   ('t-b','root-b','OPEN','True','[]'),
@@ -118,11 +118,9 @@ async fn list_tasks_keeps_catalogue_order_and_ready_filter_after_bulk_details() 
         .unwrap()
         .is_empty());
     assert_eq!(all[1]["catalogue_paused"], true);
-    assert!(!all[1]["tags"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|tag| tag == "goldbach:catalogue-paused"));
+    assert_eq!(all[1]["dispatch_enabled"], false);
+    assert_eq!(all[1]["pause_reason"], "catalogue_paused");
+    assert!(all[1]["tags"].as_array().unwrap().is_empty());
     let ready = service
         .list_tasks(
             &auth,

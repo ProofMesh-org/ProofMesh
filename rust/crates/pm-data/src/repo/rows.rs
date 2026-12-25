@@ -156,6 +156,7 @@ impl DecodeRow for TaskSummaryRecord {
             priority: row.try_get("priority")?,
             tags: strings(row, "tags")?,
             dispatch_enabled: row.try_get::<i32, _>("dispatch_enabled")? != 0,
+            pause_reason: row.try_get("pause_reason")?,
             open_nodes: row.try_get("open_nodes")?,
             leased_nodes: row.try_get("leased_nodes")?,
             verified_leaves: row.try_get("verified_leaves")?,
@@ -179,6 +180,7 @@ impl DecodeRow for TaskRecord {
             priority: row.try_get("priority")?,
             tags: strings(row, "tags")?,
             dispatch_enabled: row.try_get::<i32, _>("dispatch_enabled")? != 0,
+            pause_reason: row.try_get("pause_reason")?,
             frozen_statement: row.try_get("frozen_statement")?,
             imports: strings(row, "imports")?,
             merged_source: row.try_get("merged_source")?,
@@ -241,7 +243,6 @@ impl DecodeRow for DispatchTaskRow {
             owner_planner: row.try_get("owner_planner")?,
             priority: row.try_get("priority")?,
             tags: strings(row, "tags")?,
-            gateway_created: row.try_get("gateway_created")?,
         })
     }
 }

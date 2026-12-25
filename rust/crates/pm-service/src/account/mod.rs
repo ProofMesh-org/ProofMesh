@@ -297,7 +297,6 @@ impl<R: AccountAdminRepository> ProverInstanceService<R> {
         }
 
         Ok(ProverInstancesSnapshot {
-            goldbach_points: raw.goldbach_points,
             desired_count,
             max_instances: PROVER_MAX_INSTANCES,
             lease_limit: self.lease_limit,

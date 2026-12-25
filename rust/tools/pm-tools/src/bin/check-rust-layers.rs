@@ -571,7 +571,8 @@ fn is_test_module(path: &str) -> bool {
 
 fn architecture(root: &Path, errors: &mut Vec<String>) -> Result<(), String> {
     let pattern = concat!(
-        "(?i:parity|vaughan|liouville|goldbach[_-]barrier",
+        "(?i:parity|vaughan|liouville|goldbach|grh[_-]|riemann",
+        "|task[_-]breaker|reflux[_-]congestion|catalogue-paused",
         "|pm[_-](?:success[_-]miner|barrier[_-]ledger))",
     );
     let topic = Regex::new(pattern).unwrap();
@@ -676,7 +677,7 @@ fn architecture(root: &Path, errors: &mut Vec<String>) -> Result<(), String> {
                 {
                     errors.push(format!("{path}: new or expanded mock repository"));
                 }
-                if core {
+                if core && !is_test_module(&path) {
                     let stripped = strip_cfg_test_items(&strip_comments(&text));
                     let count = topic.find_iter(&stripped).count();
                     if count > cap("topic", &path) || topic.is_match(&path) {
