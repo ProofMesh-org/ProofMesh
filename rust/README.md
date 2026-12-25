@@ -177,7 +177,7 @@ Use `--task-id ID` (or `PROOFMESH_CONTRACT_TASK_ID`) to require the fixture task
 
 ### Deployment parity (#499)
 
-From the repository root run `CADDY_BIN=/absolute/path/to/caddy cargo test --locked --manifest-path rust/Cargo.toml -p pm-tools --test deployment -- --include-ignored`. Linux CI verifies the pinned Caddy 2.11.9 archive checksum before running this command. The static checks run without a binary. Three adaptation checks and two Linux HTTP tests require Caddy and are ignored unless explicitly selected. Missing Caddy causes the explicit run to fail.
+From the repository root run `CADDY_BIN=/absolute/path/to/caddy cargo test --locked --manifest-path rust/Cargo.toml -p pm-tools --test deployment -- --include-ignored`. Linux CI verifies the pinned Caddy 2.11.9 archive checksum before running this command. The static checks run without a binary. Three adaptation checks and three Linux HTTP tests require Caddy and are ignored unless explicitly selected. Missing Caddy causes the explicit run to fail.
 
 ### Active `pm-tools` & Native PG16 Suites
 

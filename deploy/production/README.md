@@ -22,6 +22,14 @@ Host 构建还会按同一 Verifier 锁定产出独立的[五档受信验证服�
 - 配置 root 的 libpq service proofmesh-production，与运行中 Host 的数据库及 search_path 保持一致。为无登录权限的 proofmesh-smoke 建立独立目录 /etc/proofmesh-smoke（root:proofmesh-smoke，0750）。专用 Prover 验收凭据存放在该目录的 prover.token（proofmesh-smoke，0400），无需授予它访问 /etc/proofmesh 的权限。接收器仅调用 initialize 和 tools/list，不领取或提交任务。确认备份空间、备份留存和恢复演练。pg_restore --list 只能检查备份目录可读。
 - 核对实际 schema_migrations 与提交清单（包括版本 0）。自动发布不执行 DDL。涉及删表或删列时，按[停服与恢复操作单](../../docs/host-rollback.md)另行审批，须在迁移前停写并备份。接收器校验清单后生成的备份可能已经包含新结构。出现待迁移或记录漂移时停止，按[回退演练](../../docs/host-rollback.md)验证目标版本组合并另行批准迁移后重跑。同一轮重构中已经通过的旧迁移演练不能替代本次演练。
 
+## 切换后保留上一版的懒加载资源
+
+正式站点使用 Caddy 直读静态目录。首次启用及既有站点升级时，将 [web-assets.caddy](web-assets.caddy) 作为独立评审、由管理员维护的配置片段安装到 Caddyfile 同目录。在站点已有的 `route` 内、所有 SPA 的 `try_files` 或首页重写之前加入 `import web-assets.caddy`，保留原有 Host、安装器和 Worker 路由。若原先在站点顶层使用 `try_files`，将它和首页的 `file_server` 一并移入该 `route` 末尾的兜底 `handle`。合并代码或上传发布包不会更新 Caddy 配置。
+
+片段默认使用 `/opt/proofmesh/production`，隔离演练可用 `PROOFMESH_PRODUCTION_ROOT` 指定临时根目录。`/assets/` 先查 `web`，仅对缺失的 Vite 八位哈希脚本、样式、字体和 PNG 查 `web-previous`。两处均缺失时返回禁止缓存的 404。接收器在切换 `web` 前准备好 `web-previous`，无需复制文件或修改版本目录。兼容窗口为上一次 Web 切换到下一次 Web 切换，连续发布时更早的标签页可能需要刷新。
+
+在隔离站点先打开旧首页，确保工作台未预取，再切换发布目录。分别用旧标签页和新窗口首次进入工作台及证明树，核对模块和样式的响应类型及内容摘要。验证未知脚本返回 404、普通前端路由仍加载新首页。Linux 上的 [Caddy 回归](../../rust/README.md#deployment-parity-499)使用临时目录和 Unix 套接字演练两次切换。
+
 ## 同源安装器与分发通道
 
 - 正式 Web 构建使用 `VITE_PROOFMESH_INSTALLER_CHANNEL=v3-dist`。`production.yml` 同时产出 GitHub Raw 通道包（`client/`，推往 `proofmesh-client` 的 `v3-dist`）与同源托管包（`web/client/v3/`，内嵌正式站 origin）。发布任务先比对 `v3-dist` 公开下载，随后原子切换 `assets` 与 `web` 链接，并从公网比对 `/`、`/client/v3/*` 以及 `/install.sh`、`/install.ps1` 的 307 重定向。
