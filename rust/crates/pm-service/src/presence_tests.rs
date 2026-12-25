@@ -179,10 +179,12 @@ impl NodeWriteRepository for StubRepo {
         self.bump();
         unused()
     }
-    async fn list_open_nodes(
+    async fn list_open_nodes_page(
         &self,
         _task_id: &str,
         _now: f64,
+        _after_node_id: Option<&str>,
+        _limit: Option<i64>,
     ) -> Result<Vec<OpenNodeItem>, DataError> {
         self.bump();
         unused()

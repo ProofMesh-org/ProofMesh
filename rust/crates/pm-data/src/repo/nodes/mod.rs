@@ -459,6 +459,16 @@ pub trait NodeWriteRepository: McpReadRepository + Send + Sync {
         &self,
         task_id: &str,
         now: f64,
+    ) -> Result<Vec<OpenNodeItem>, DataError> {
+        self.list_open_nodes_page(task_id, now, None, None).await
+    }
+
+    async fn list_open_nodes_page(
+        &self,
+        task_id: &str,
+        now: f64,
+        after_node_id: Option<&str>,
+        limit: Option<i64>,
     ) -> Result<Vec<OpenNodeItem>, DataError>;
 
     async fn list_active_leases(
@@ -605,12 +615,14 @@ impl NodeWriteRepository for PgRepositories {
         claim::get_lease_status(self, node_id, agent_id, now).await
     }
 
-    async fn list_open_nodes(
+    async fn list_open_nodes_page(
         &self,
         task_id: &str,
         now: f64,
+        after_node_id: Option<&str>,
+        limit: Option<i64>,
     ) -> Result<Vec<OpenNodeItem>, DataError> {
-        claim::list_open_nodes(self, task_id, now).await
+        claim::list_open_nodes(self, task_id, now, after_node_id, limit).await
     }
 
     async fn list_active_leases(

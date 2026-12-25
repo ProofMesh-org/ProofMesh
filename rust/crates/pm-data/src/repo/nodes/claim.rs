@@ -592,11 +592,15 @@ pub(super) async fn list_open_nodes(
     repo: &PgRepositories,
     task_id: &str,
     now: f64,
+    after_node_id: Option<&str>,
+    limit: Option<i64>,
 ) -> Result<Vec<OpenNodeItem>, DataError> {
     let mut tx = repo.pool.begin_read_only().await?;
     let rows = sqlx::query(SELECT_OPEN_NODES_BY_TASK)
         .bind(task_id)
         .bind(now)
+        .bind(after_node_id)
+        .bind(limit)
         .fetch_all(&mut *tx)
         .await?;
     tx.commit().await?;
