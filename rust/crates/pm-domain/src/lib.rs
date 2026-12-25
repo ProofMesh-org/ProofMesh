@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// ProofMesh Host compatibility version.
-pub const HOST_VERSION: &str = "4.2.2";
+pub const HOST_VERSION: &str = "4.3.0";
 
 /// Service identifier exposed by `/api/health` and `/api/runtime`.
 pub const SERVICE_NAME: &str = "ProofMesh";
@@ -124,7 +124,6 @@ pub mod checkpoint;
 pub mod error_boundary;
 pub mod event_stream;
 mod external_verifier;
-pub mod goldbach_policy;
 mod metrics;
 mod planner;
 pub mod projects;

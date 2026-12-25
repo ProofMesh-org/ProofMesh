@@ -19,24 +19,8 @@ impl PlannerControlService for CounterexampleTestPlanner {
     ) -> Result<AuthContext, DomainError> {
         StubPlanner.authenticate(credentials, now).await
     }
-    async fn goldbach_catalogue(&self) -> Result<pm_domain::GoldbachCatalogue, DomainError> {
-        StubPlanner.goldbach_catalogue().await
-    }
-    async fn goldbach_plan(&self) -> Result<Value, DomainError> {
-        StubPlanner.goldbach_plan().await
-    }
-    async fn goldbach_gap(
-        &self,
-        gap: &str,
-        submit_format: Option<&str>,
-    ) -> Result<Value, DomainError> {
-        StubPlanner.goldbach_gap(gap, submit_format).await
-    }
-    async fn goldbach_report(&self, body: Value) -> Result<Value, DomainError> {
-        StubPlanner.goldbach_report(body).await
-    }
-    async fn goldbach_credits(&self, task_id: &str) -> Result<Value, DomainError> {
-        StubPlanner.goldbach_credits(task_id).await
+    async fn task_credits(&self, task_id: &str) -> Result<Value, DomainError> {
+        StubPlanner.task_credits(task_id).await
     }
     async fn create_task(
         &self,
@@ -64,9 +48,10 @@ impl PlannerControlService for CounterexampleTestPlanner {
         actor: &pm_domain::PlannerActor,
         node_id: &str,
         guidance: &str,
+        expected: Option<&pm_domain::GuidanceBaseline>,
     ) -> Result<pm_domain::SetNodeGuidanceResult, DomainError> {
         StubPlanner
-            .set_node_guidance(actor, node_id, guidance)
+            .set_node_guidance(actor, node_id, guidance, expected)
             .await
     }
     async fn set_node_routing(

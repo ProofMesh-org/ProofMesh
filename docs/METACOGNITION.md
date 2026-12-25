@@ -2,25 +2,19 @@
 
 > **状态（Cutover-4C）**：原 MCP 工具 `get_metacognition_report` 与 `reflect_route`（以及对应 Python 监控器 `proofmesh/metacognition.py` 与 REST `/reflect` 接口）均已随 Cutover-4C 退役并从 `pm-host` 移除，无 fallback 代理。本文仅保留为历史方法论与设计档案；日常巡检请使用规范 MCP 工具 `inspect_task(view="overview"|"failures")`、`task_notes(action="list")` 与 `list_work(view="dispatch_queue")`。
 
+> [!WARNING]
+> **服务端接口状态（#387，已退役）**：原 Python 侧服务端监控器与路线反射接口（MCP `get_metacognition_report`、`reflect_route`；REST `GET /api/tasks/<task_id>/metacognition`、`GET /api/tasks/<task_id>/reflect`；CLI `proofmesh metacognition`、`proofmesh reflect`）已随 Python 控制面退役，**当前 `pm-host` 中无对应实现**（调用上述 MCP 工具返回 JSON-RPC `-32602`，REST 返回 `404`）。`PROOFMESH_RUST_METACOGNITION` 目前仅作为元数据标志透出给 `/api/health`、`/api/runtime`、`/api/web/bootstrap` 与 `/api/admin/overview`。本文保留信号框架、四环纪律与子代理复盘模板，作为客户端人工复盘与后续设计参考。
+
 > 元认知（metacognition）不是"多想一步"，而是**把自己的判断当作对象来监测和调节**：我知道什么、我不知道什么、我凭什么相信当前判断、什么证据会推翻它。Flavell（1979）把元认知拆成三块：元认知知识（关于自己、任务与策略的知识）、元认知体验（对"卡住/顺畅"的觉察）、元认知调节（计划、监测、评估）。Brown 的说法更直白：元认知就是"确认自己处于无知还是已知状态"的能力。
 
-## 开关：默认关闭
+## 开关状态
 
-元认知层是**可选功能，默认关闭**。Host 侧用 `PROOFMESH_RUST_METACOGNITION` 开启（原 `--metacognition` 与 `PROOFMESH_METACOGNITION` 已随 #387 退役）。本地示例使用 `pm-host` 默认监听地址 `127.0.0.1:8787`，数据库 DSN 从 `PROOFMESH_DATABASE_URL` 读取。
+Host 侧配置变量 `PROOFMESH_RUST_METACOGNITION` 默认关闭（原 `--metacognition` 与 `PROOFMESH_METACOGNITION` 已随 #387 退役）。开启后仅在 `/api/health`、`/api/runtime`、`/api/web/bootstrap` 与 `/api/admin/overview` 中透出 `metacognition: true` 元数据标志；当前 `pm-host` 不执行服务端元认知报告或路线反射计算。
 
 ```sh
 PROOFMESH_RUST_METACOGNITION=1 \
   cargo run --manifest-path rust/Cargo.toml -p pm-host
 ```
-
-> **历史状态（Cutover-4C）**：Python 侧监控器 `proofmesh/metacognition.py` 及 MCP `get_metacognition_report` 已退役移除（`pm-host` 无 fallback 路由）。下文信号、字段与阈值仅作历史设计记录。
-
-| 状态 | 行为 |
-| :--- | :--- |
-| 默认（关闭） | 不执行任何监控 SQL；`get_metacognition_report` 返回 `enabled:false` 的一行降级载荷；邀请页生成的 Planner 提示词不含元认知段 |
-| 开启 | 工具按 `detail` 返回真实报告；提示词包含 A–F 元认知层；MCP 与 REST 正常工作 |
-
-关闭时工具仍保留在目录里（客户端工具列表保持稳定），但调用不会产生任何数据库开销。原显式运维命令 `proofmesh metacognition --db` 已随 #387 退役。
 
 ## 它是不是"一个盯着主 Agent 和子 Agent 的子代理"？
 
@@ -115,7 +109,7 @@ Planner 回应：<逐项支持或反驳的证据、尚需的检查>
 复盘：<整理输入用时、核查意见用时、误报、哪项检查实际改变派单、保留的已验证子树>
 ```
 
-导出既有报表、运行本地复核材料生成器，以及比较手工新会话和自动整理材料的具体步骤见[单次复核试点](REFLECTOR_PILOT.md)。Planner 也可直接按需调用只读工具 `reflect_route(task_id, node_id=None, max_findings=3, has_human_lead=None)`（以及 `GET /api/tasks/<task_id>/reflect`；CLI 形式 `proofmesh reflect` 已随 #387 退役），在单次原子只读快照中完成路线预评估、Prover 执行反馈总结（解耦验证池环境噪声）、防双层洗白的路线/拆题风险分级以及区分人类负责人（`human_lead`）与自主 Planner Agent（`autonomous_planner_agent`）的路线切换裁决；同时 `[meta]` 解析现已原生兼容中文冒号格式与英文 `expected_tier=` / `falsification=` / `exit_condition=` 格式。该工具严格只读，不修改证明树。
+现役 Rust Host 中仅保留自动拆分门禁 `pm_domain::reflector`（在 `decompose_node` 时运行，见 [REFLECTOR_PILOT.md](REFLECTOR_PILOT.md)）。历史试点中的只读工具 `reflect_route`、`GET /api/tasks/<task_id>/reflect` 及脚本均已随 Python 控制面退役，当前 `pm-host` 无对应接口。
 
 ## 调用成本与干扰
 
@@ -146,13 +140,13 @@ Planner 回应：<逐项支持或反驳的证据、尚需的检查>
 | 报告计算抛错（SQL/字段/分类器） | 捕获并记 warning，返回降级载荷；认领、验证、提交、合并照常 |
 | 任务不存在 | 仍按普通错误返回 404/KeyError，不伪装成降级 |
 | CLI 调用 | `proofmesh metacognition` 已随 #387 退役，没有 CLI 路径 |
-| REST 调用 | 返回 200 + `available: false`；前端/子代理看到后跳过即可 |
+| REST / MCP 调用（当前 `pm-host`） | `GET /api/tasks/<task_id>/metacognition` 返回 `404`；`get_metacognition_report` 返回 `-32602` |
 
-降级载荷保持与正常报告相同的键（`summary`/`nodes`/`global_signals`/`recommended_actions` 为空），并带 `degraded: true`。Planner 提示词也写明了回退路径：监控器不可用时直接回到 `get_task_overview` + `list_failure_history`，元认知层在任何情况下都不能阻塞正常调度。
+历史设计中降级载荷保持与正常报告相同的键，并带 `degraded: true`。当前无服务端监控器时，客户端直接通过现役正交 MCP 工具 `inspect_task(view="overview")` 与 `inspect_task(view="failures")` 巡检，元认知层在任何情况下都不阻塞正常调度。
 
 ## 与 Host 自动化的分工
 
-- Host：**被动兜底**。Host 按当前版本的成员报告执行第一阶段提档，遇到满足重拆条件且有编译证据的失败才标 `NEEDS_REPLAN`。具体阈值见[派发指南](WORKFLOW_AND_DISPATCH.md#卡住的节点与自适应重规划)。
+- Host：**现役边界**。纯 Rust `pm-host` 当前不执行旧版第一/二阶段自动提档与自动标 `NEEDS_REPLAN`，需由 Planner 巡检后手动执行或审批重规划。具体边界与重规划流程见[派发指南](WORKFLOW_AND_DISPATCH.md#卡住的节点与重规划)。
 - 监控器：**主动前移**。在兜底触发前把证据聚合成信号，提示 Planner 换路线、缩子目标或回收租约。
 - 两者不冲突：Planner 的干预改变节点状态与指导，Host 的计数仍按当前版本累计。
 

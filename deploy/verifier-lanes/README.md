@@ -72,7 +72,7 @@ bin/verifier-deploy binding http://127.0.0.1:8788 alpha lean4-delivery.example.j
 
 所有者审核差异后用规划身份 `PUT /api/v4/projects/alpha/benches/lean4-proof`，请求体为 `proposed.json`，包含刚读取的 `expected_revision`。若 409，重新读取并复核。CI 不发 PUT，也不创建工单。回退清单同样先读取最新 revision。项目启用新清单后，已创建工单仍绑定旧版本。
 
-新工单明确指定新版本。证明类用 `theorem_node`，冻结 `spec.frozen_statement`、导入及允许的依赖，交付为含 `proof_body` 的 JSON 文本。L2 和证书用 `theorem Conjectures.Demo.Test : True` 这样的具名声明。构建类用 `module`，指定 `target_module`、`build_tier` 和 `module_source_sha256`，交付为完全匹配的源码。只提交 `leaf_proof` 不会产生五个新任务。一个交付只派一个自动能力。对现有交付的只读对拍和证据边界见 [Host 手册](https://github.com/ProofMesh-org/ProofMesh/pull/1106)。
+新工单明确指定新版本。证明类用 `theorem_node`，冻结 `spec.frozen_statement`、导入及允许的依赖，交付为含 `proof_body` 的 JSON 文本。L2 和证书用 `theorem Conjectures.Demo.Test : True` 这样的具名声明。构建类用 `module`，指定 `target_module`、`build_tier` 和 `module_source_sha256`，交付为完全匹配的源码。只提交 `leaf_proof` 不会产生五个新任务。一个交付只派一个自动能力。对现有交付的只读对拍和证据边界见 [Host 手册](../../docs/VERIFIER_DELIVERY.md)。
 
 ## 灰度和回滚
 

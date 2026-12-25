@@ -60,11 +60,8 @@ pub(super) async fn prover_snapshot_raw(
             solved_last_hour.insert(agent_id, cnt);
         }
     }
-    // Legacy `goldbach_points:user:*` runtime_settings rows have no writer post-#1014 (`C-045`).
-    let goldbach_points = None;
     tx.commit().await?;
     Ok(ProverSnapshotRaw {
-        goldbach_points,
         instances,
         active_leases,
         solved_last_hour,

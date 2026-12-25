@@ -457,6 +457,30 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
         }
     }
 
+    // `graph::validate` already holds `tasks FOR UPDATE` in canonical
+    // `nodes (asc) -> tasks` lock order. When this decomposition creates no new
+    // open children (e.g., pure shared-child decomposition referencing terminal
+    // children) and leaves zero non-terminal nodes in the task, bump
+    // `tasks.merge_version` so the merge reconciler picks up the task.
+    let task_ready_for_merge = req.children.is_empty()
+        && !sqlx::query_scalar::<_, bool>(super::verification::HAS_NON_TERMINAL_TASK_NODE)
+            .bind(&parent.task_id)
+            .fetch_one(&mut **tx)
+            .await?;
+    let merge_version: Option<i32> = if task_ready_for_merge {
+        Some(
+            sqlx::query_scalar(
+                "UPDATE tasks SET merge_version = merge_version + 1
+                 WHERE task_id = $1 RETURNING merge_version",
+            )
+            .bind(&parent.task_id)
+            .fetch_one(&mut **tx)
+            .await?,
+        )
+    } else {
+        None
+    };
+
     let outcome = CommitDecompositionOutcome {
         node_id: req.parent_node_id.clone(),
         task_id: parent.task_id.clone(),
@@ -511,7 +535,9 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
             .detail_kv("shared_count", json!(outcome.shared_child_ids.len()))
             .detail_kv("kept_node_id", json!(kept_node_id))
             .detail_kv("keep_status", json!(outcome.keep_status))
-            .detail_kv("keep_reason", json!(outcome.keep_reason));
+            .detail_kv("keep_reason", json!(outcome.keep_reason))
+            .detail_kv("task_ready_for_merge", json!(task_ready_for_merge))
+            .detail_kv("merge_version", json!(merge_version));
         tracing::info!(
             target: CHECKPOINT_TARGET,
             checkpoint_json = %ev.to_json_line()

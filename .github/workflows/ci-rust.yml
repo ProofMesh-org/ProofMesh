@@ -3,7 +3,6 @@ on:
   pull_request:
     paths:
       - 'rust/**'
-      - 'docs/499-baseline.tsv'
       - 'docs/505-python-residual.tsv'
       - '**/*.py'
       - 'deploy/pm-host*'

@@ -1,10 +1,7 @@
 //! Background single-active lease reclaimer and lock-free host runtime telemetry for `/metrics`.
 
-mod task_health;
 #[cfg(test)]
 mod tests;
-
-pub use task_health::{spawn_reflux_congestion_loop, spawn_task_breaker_loop};
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;

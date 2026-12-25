@@ -14,6 +14,7 @@ pub async fn check(repo: &(impl AuthRepository + ClusterRepository + TaskReposit
         priority: 10,
         tags: vec!["demo".into()],
         dispatch_enabled: true,
+        pause_reason: None,
         open_nodes: 1,
         leased_nodes: 1,
         verified_leaves: 1,

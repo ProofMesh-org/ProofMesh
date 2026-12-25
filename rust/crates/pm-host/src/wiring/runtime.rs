@@ -15,11 +15,12 @@ async fn build_with_github(
     let wired = match &config.database_url {
         Some(dsn) => {
             let mcp_config = load_mcp_config(config)?;
-            let pool_cfg = pool_config(config, dsn);
+            let mut pg_pool_config = pool_config(config, dsn);
+            pg_pool_config.read_max_connections = config.pg_read_max_connections;
             let pool = if config.pg_schema.is_some() {
-                PgPoolHandle::connect_isolated(&pool_cfg).await
+                PgPoolHandle::connect_isolated(&pg_pool_config).await
             } else {
-                PgPoolHandle::connect(&pool_cfg).await
+                PgPoolHandle::connect(&pg_pool_config).await
             }
             .map_err(|error| format!("failed to connect to PostgreSQL: {error}"))?;
             let channel = queue_channel_for_schema(config.pg_schema.as_deref());
@@ -43,37 +44,27 @@ async fn build_with_github(
             // Shared in-memory MCP presence TTL tracker (#1093): MCP heartbeats
             // and live dashboard snapshots observe the same map without PG writes.
             let presence_tracker = Arc::new(pm_service::presence::PresenceTracker::default());
-            let sync_health_svc = config
-                .routes
-                .contains(&pm_router::RouteGroup::SyncHealth)
-                .then(|| Arc::new(SyncHealthService::new(Arc::new(repositories.clone()))));
-            let reflux_congestion_svc = config
-                .routes
-                .contains(&pm_router::RouteGroup::RefluxCongestion)
-                .then(|| Arc::new(RefluxCongestionService::new(Arc::new(repositories.clone()))));
-            let task_breaker_svc = config
-                .routes
-                .contains(&pm_router::RouteGroup::TaskBreaker)
-                .then(|| Arc::new(TaskBreakerService::new(Arc::new(repositories.clone()))));
-            let mut registry = ServiceRegistry::new(
-                repositories.clone(),
-                system,
-                tokens.clone(),
-                TierConfig {
-                    tier_overrides: config.tier_overrides.clone(),
-                    member_tier_overrides: config.member_tier_overrides.clone(),
-                },
-            )
-            .with_presence_tracker(presence_tracker.clone());
-            if let Some(svc) = sync_health_svc {
-                registry = registry.with_sync_health(svc);
-            }
-            if let Some(svc) = reflux_congestion_svc.clone() {
-                registry = registry.with_reflux_congestion(svc);
-            }
-            if let Some(svc) = task_breaker_svc.clone() {
-                registry = registry.with_task_breaker(svc);
-            }
+            let base_tier_config = TierConfig {
+                tier_overrides: config.tier_overrides.clone(),
+                member_tier_overrides: config.member_tier_overrides.clone(),
+            };
+            let (tiers, tier_reload) = match config.tier_overrides_file.clone() {
+                Some(path) => {
+                    let tiers = tier_file::load(&path, &base_tier_config)?;
+                    let reload = Arc::new(ModelTierReload {
+                        base: base_tier_config,
+                        path,
+                        lock: tokio::sync::Mutex::new(()),
+                    });
+                    (tiers, Some(reload))
+                }
+                None => (base_tier_config, None),
+            };
+            let override_members: BTreeSet<String> =
+                tiers.member_tier_overrides.keys().cloned().collect();
+            let mut registry =
+                ServiceRegistry::new(repositories.clone(), system, tokens.clone(), tiers)
+                    .with_presence_tracker(presence_tracker.clone());
             if let Some(trusted) = config
                 .external_verifier
                 .as_ref()
@@ -106,6 +97,10 @@ async fn build_with_github(
             ));
             let host_settings: Arc<dyn SettingsControlService> =
                 Arc::new(HostSettingsService::new(operator_settings.clone()));
+            let member_overrides = Arc::new(MemberOverrideIndex::new(
+                registry.live.tier_snapshot().digest.clone(),
+                override_members,
+            ));
             let read = Arc::new(
                 RegistryService::new(
                     registry.clone(),
@@ -116,7 +111,8 @@ async fn build_with_github(
                         metacognition: config.metacognition,
                     },
                 )
-                .with_settings(host_settings.clone()),
+                .with_settings(host_settings.clone())
+                .with_member_overrides(member_overrides),
             );
 
             let verifier_bridge = match config.external_verifier.clone() {
@@ -167,24 +163,6 @@ async fn build_with_github(
                     shutdown_rx.clone(),
                 );
                 handles.push(reclaimer_handle);
-                // #726 slice 2: reflux congestion pass; gated on RouteGroup::RefluxCongestion
-                // and runtime_settings `reflux_congestion_enabled` switch (`C-068`).
-                if let Some(svc) = reflux_congestion_svc {
-                    handles.push(spawn_reflux_congestion_loop(
-                        svc,
-                        Duration::from_secs(300),
-                        shutdown_rx.clone(),
-                    ));
-                }
-                // #726 slice 3: task-breaker pass; gated on RouteGroup::TaskBreaker
-                // and runtime_settings `task_breaker_enabled` switch (`C-068`).
-                if let Some(svc) = task_breaker_svc {
-                    handles.push(spawn_task_breaker_loop(
-                        svc,
-                        Duration::from_secs(300),
-                        shutdown_rx.clone(),
-                    ));
-                }
                 if let Some((ref bridge, interval, ref wake)) = verifier_bridge {
                     // Full-file checks must not delay leaf or delivery reconciliation.
                     let merger = bridge.clone();
@@ -315,10 +293,6 @@ async fn build_with_github(
                     }
                 }
             }
-            let gateway_svc =
-                GoldbachGatewayService::new(repositories.clone(), repositories.clone(), false);
-            let _ = gateway_svc.load_latest_gateway_report().await;
-            let gateway: Arc<dyn GoldbachGatewaySurface> = Arc::new(gateway_svc);
             let account = Arc::new(RegistryAccountService::new(
                 repositories.clone(),
                 config.max_active_leases_per_member.unwrap_or(4),
@@ -326,12 +300,13 @@ async fn build_with_github(
                 registry,
                 AdminOverviewDeps {
                     summary: AdminOverviewSummary::from_config(config),
-                    runtime_settings: pm_service::RuntimeSettingsService::new(repositories.clone()),
                     operator_settings: operator_settings.clone(),
                     github: GitHubAccountService::new(repositories.clone()),
-                    gateway: gateway.clone(),
                 },
                 read.public_live_cache.clone(),
+                read.live_coalescer.clone(),
+                read.member_overrides.clone(),
+                tier_reload,
             ));
             let mut projects_svc = pm_service::projects::ProjectService::new(
                 repositories.clone(),
@@ -367,7 +342,6 @@ async fn build_with_github(
             let planner: Arc<dyn PlannerControlService> = Arc::new(HostPlannerService::new(
                 auth_svc,
                 planner_svc,
-                gateway,
                 config.backend.clone(),
             ));
 

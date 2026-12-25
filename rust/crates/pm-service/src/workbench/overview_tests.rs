@@ -18,6 +18,27 @@ impl TaskRepository for OverviewStubRepo {
     ) -> Result<Vec<TaskSummaryRecord>, DataError> {
         Ok(Vec::new())
     }
+    async fn task_catalogue(
+        &self,
+        _: f64,
+        _: &TaskListFilter,
+    ) -> Result<
+        (
+            Vec<TaskSummaryRecord>,
+            BTreeMap<String, Vec<NodeSummaryRecord>>,
+            BTreeMap<String, Vec<TaskFailureClassRecord>>,
+        ),
+        DataError,
+    > {
+        Ok((Vec::new(), BTreeMap::new(), BTreeMap::new()))
+    }
+    async fn node_detail(
+        &self,
+        _: &str,
+        _: &str,
+    ) -> Result<Option<pm_domain::NodeDetailRecord>, DataError> {
+        Ok(None)
+    }
     async fn get_task(&self, task_id: &str) -> Result<Option<TaskRecord>, DataError> {
         Ok((self.task.task_id == task_id).then(|| self.task.clone()))
     }

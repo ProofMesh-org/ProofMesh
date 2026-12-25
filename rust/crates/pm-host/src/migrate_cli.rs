@@ -251,6 +251,7 @@ pub(crate) async fn run_migration_from_env(check_only: bool) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| (*value).to_string()).collect()
@@ -315,6 +316,28 @@ mod tests {
                 "unexpectedly accepted {raw:?}"
             );
         }
+    }
+
+    #[test]
+    fn migration_statement_timeout_zero_inherits_server_default() {
+        let zero = MigrationConfig::from_lookup(|key| match key {
+            "PROOFMESH_DATABASE_URL" => Some("postgresql:///proofmesh".into()),
+            "PROOFMESH_RUST_PG_STATEMENT_TIMEOUT_MS" => Some("0".into()),
+            _ => None,
+        })
+        .expect("zero statement timeout should map to None");
+        assert_eq!(zero.pool.statement_timeout, None);
+
+        let positive = MigrationConfig::from_lookup(|key| match key {
+            "PROOFMESH_DATABASE_URL" => Some("postgresql:///proofmesh".into()),
+            "PROOFMESH_RUST_PG_STATEMENT_TIMEOUT_MS" => Some("5000".into()),
+            _ => None,
+        })
+        .expect("positive statement timeout should parse");
+        assert_eq!(
+            positive.pool.statement_timeout,
+            Some(Duration::from_millis(5000))
+        );
     }
 
     #[tokio::test]

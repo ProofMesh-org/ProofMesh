@@ -15,6 +15,10 @@ pub struct ClaimedNodeLease {
     pub claimed_by: String,
     pub lease_expires_at: f64,
     pub initial_activity_deadline_at: Option<f64>,
+    pub session_deadline_at: Option<f64>,
+    pub max_verify_attempts: Option<i32>,
+    #[serde(default)]
+    pub verify_attempts_used: i32,
     pub statement: String,
     pub imports: Vec<String>,
     pub depends_on: Vec<String>,
@@ -52,6 +56,12 @@ pub struct ClaimNodeRequest {
     /// Optional per-member active lease cap enforced atomically on claim.
     #[serde(default)]
     pub max_active_leases_per_member: Option<i64>,
+    /// Optional work-time budget for this lease, in minutes.
+    #[serde(default)]
+    pub available_minutes: Option<i32>,
+    /// Optional cap on draft verifications for this lease.
+    #[serde(default)]
+    pub max_verify_attempts: Option<i32>,
 }
 
 impl ClaimNodeRequest {
@@ -67,6 +77,15 @@ impl ClaimNodeRequest {
 pub struct ClaimNextNodeRequest {
     /// When present, only these tasks are eligible. An empty list matches no tasks.
     pub task_ids: Option<Vec<String>>,
+    /// Additional task exclusions applied to the preview and rechecked in SQL.
+    #[serde(default)]
+    pub exclude_task_ids: Vec<String>,
+    /// Every listed tag must be present on the task.
+    #[serde(default)]
+    pub required_tags: Vec<String>,
+    /// Preview-ranked node IDs with observed versions. SQL revalidates every row.
+    #[serde(default)]
+    pub candidates: Vec<ClaimCandidate>,
     pub agent_id: String,
     pub member_key: String,
     pub model_id: String,
@@ -80,6 +99,19 @@ pub struct ClaimNextNodeRequest {
     /// Optional per-member active lease cap enforced atomically on claim.
     #[serde(default)]
     pub max_active_leases_per_member: Option<i64>,
+    /// Optional work-time budget for this lease, in minutes.
+    #[serde(default)]
+    pub available_minutes: Option<i32>,
+    /// Optional cap on draft verifications for this lease.
+    #[serde(default)]
+    pub max_verify_attempts: Option<i32>,
+}
+
+/// Preview-ranked candidate pinned to the version observed before transactional claim.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimCandidate {
+    pub node_id: String,
+    pub version: i32,
 }
 
 /// Request to renew an active node lease with optimistic epoch fencing.
@@ -125,6 +157,8 @@ pub struct SaveCheckpointRequest {
     pub output_tokens: i64,
     #[serde(default)]
     pub total_tokens: i64,
+    #[serde(default)]
+    pub lease_ttl_seconds: Option<f64>,
     pub submission_id: Option<String>,
     pub request_digest: Option<String>,
     pub now: f64,
@@ -205,6 +239,9 @@ pub enum SubmissionReceiptOutcome {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct OpenNodeItem {
     pub node_id: String,
+    /// Only presence is public here. The claimant can read the saved draft.
+    #[serde(default)]
+    pub has_checkpoint: bool,
     pub task_id: String,
     pub version: i32,
     pub statement: String,
@@ -403,25 +440,40 @@ pub struct CommitDecompositionRequest {
     pub parent_node_id: String,
     pub agent_id: String,
     pub member_key: String,
+    #[serde(default)]
     pub lease_epoch: Option<i32>,
+    #[serde(default)]
     pub expected_version: Option<i32>,
     pub glue_proof: String,
+    #[serde(default)]
     pub glue_helpers: String,
+    #[serde(default)]
     pub parent_imports: Vec<String>,
+    #[serde(default)]
     pub children: Vec<ChildNodeSpec>,
+    #[serde(default)]
     pub shared_child_ids: Vec<String>,
+    #[serde(default)]
     pub keep_child_id: Option<String>,
+    #[serde(default)]
     pub keep_fallback: String,
+    #[serde(default)]
     pub allowed_tiers: Vec<String>,
+    #[serde(default)]
     pub max_active_leases_per_member: Option<i64>,
     pub lease_ttl_seconds: f64,
     pub initial_activity_ttl_seconds: f64,
+    #[serde(default)]
     pub input_tokens: i64,
+    #[serde(default)]
     pub output_tokens: i64,
     #[serde(default)]
     pub total_tokens: i64,
+    #[serde(default)]
     pub submission_id: Option<String>,
+    #[serde(default)]
     pub request_digest: Option<String>,
+    #[serde(default)]
     pub now: f64,
 }
 
@@ -738,7 +790,6 @@ pub struct TaskOverviewBundle {
     pub failure_aggregates: Vec<OverviewFailureAggregateRecord>,
     pub pending_proposals: Vec<OverviewProposalRecord>,
     pub negative_cache: Vec<OverviewNegativeCacheRecord>,
-    pub focus_paused: bool,
     pub exploration: Option<OverviewExplorationSettings>,
 }
 

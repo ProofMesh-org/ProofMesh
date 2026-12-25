@@ -104,6 +104,42 @@ fn rejects_unapproved_submitted_imports_and_executor_unsafe_helper_modifiers() {
         None,
     )
     .is_ok());
+
+    // Dotted namespace scope escapes are rejected before assembly, while
+    // balanced dotted namespaces are permitted.
+    for bad_scope in [
+        "namespace A.B\nlemma aux : True := trivial\nend B",
+        "namespace A\nend A.B",
+        "def s := \"\nnamespace Node_n_1\n\"\nend Node_n_1",
+        "def s := r#\"\nnamespace Foo\n\"#\nend Foo",
+        "def s := \"/-\"\nprivate lemma hidden : True := trivial",
+    ] {
+        assert!(
+            assemble_leaf_obligation(&ctx, "by trivial", bad_scope, None).is_err(),
+            "expected scope rejection for helper: {bad_scope}"
+        );
+    }
+    for good_scope in [
+        "namespace A.B\nlemma aux : True := trivial\nend B\nend A",
+        "namespace A.B\nlemma aux : True := trivial\nend A.B",
+        "def msg : String := \"private export instance namespace Fake\"",
+    ] {
+        assert!(
+            assemble_leaf_obligation(&ctx, "by trivial", good_scope, None).is_ok(),
+            "expected scope acceptance for helper: {good_scope}"
+        );
+    }
+
+    // String literals in theorem statements (including `--`) remain verbatim.
+    let str_ctx = LeafVerificationContext {
+        statement: "theorem str_len : \"--\".length = 2".into(),
+        ..ctx.clone()
+    };
+    let str_assembled = assemble_leaf_obligation(&str_ctx, "by decide", "", None).unwrap();
+    assert_eq!(
+        str_assembled.signature,
+        "theorem str_len : \"--\".length = 2"
+    );
 }
 
 #[test]
@@ -241,9 +277,31 @@ fn assembles_glue_obligation_with_deps_shared_children_and_holes() {
         "theorem goal (dep_a : (True)) (shared_b : (∀ n : Nat, n + 0 = n)) (micro_1234567890abcdef_1 : (∀ n : Nat, n = n)) : (∀ (n : Nat), (n + 0 = n))"
     );
 
-    // Reject invalid Lean identifier in child_specs.
+    // New children, existing dependencies and inlined hypotheses share
+    // the same binder namespace. Never silently reassign a glue reference.
+    let mut punctuated = children.clone();
+    punctuated[0].node_id = "child-1:slot".into();
+    let glue =
+        assemble_glue_obligation(&ctx, &punctuated, "by exact child_1_slot", "", None).unwrap();
+    assert!(glue.signature.contains("(child_1_slot :"));
+    for id in ["dep-a", "shared:b", "child_1_slot"] {
+        let mut collision = punctuated.clone();
+        collision.push(ChildNodeSpec {
+            node_id: id.into(),
+            statement: "True".into(),
+            ..Default::default()
+        });
+        assert!(
+            assemble_glue_obligation(&ctx, &collision, "by trivial", "", None)
+                .unwrap_err()
+                .to_string()
+                .contains("binder collision")
+        );
+    }
+
+    // Reject invalid public IDs before interpolating any names.
     let bad_id = vec![ChildNodeSpec {
-        node_id: "bad-child".into(),
+        node_id: "bad child".into(),
         statement: "True".into(),
         ..Default::default()
     }];

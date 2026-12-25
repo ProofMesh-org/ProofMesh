@@ -2,7 +2,10 @@
 
 > **状态（Cutover-4C）**：旧版 `run_red_team_audit`（MCP）、`GET /api/tasks/<task_id>/red-team`（REST）与 `proofmesh red-team`（CLI）均已随 Cutover-4C 退役并从 `pm-host` 移除。拆题与证明卫生硬守卫现已内建于原生 `pm_domain::reflector`、`pm_service::mcp::skeleton` 与独立 `ProofMesh-Verifier` 流水线。本文仅保留为历史设计档案。
 
-红队审计是一个**确定性的、只读的**审查层：它不重新证明任何东西——Lean 仍然是证明正确性的唯一权威——它审的是 Lean 看不到的东西：
+> [!WARNING]
+> **接口状态（#387，已退役）**：原 `run_red_team_audit`（MCP）、`GET /api/tasks/<task_id>/red-team`（REST）与 `proofmesh red-team`（CLI）已随 Python 控制面退役，**当前 `pm-host` 中无对应实现**（调用 MCP 返回 `-32602`，REST 返回 `404`）。本文仅保留 16 项结构审计规则作为参考设计清单；现役 Rust 拆分门禁见 [REFLECTOR_PILOT.md](REFLECTOR_PILOT.md)。
+
+红队审计的设计目标是作为一个**确定性的、只读的**审查层：它不重新证明任何东西——Lean 仍然是证明正确性的唯一权威——它审的是 Lean 看不到的东西：
 
 - 冻结原题与根节点陈述是否一致（有没有偷换命题）；
 - 拆题形状是否合理：重复子引理、子引理等于父命题、单子节点拆分、缺胶水、胶水没用到某个子节点；
@@ -11,13 +14,13 @@
 
 报告只读，不改变证明树。`high` 是硬性不变式，其余是给 Planner / 审查者的建议。
 
-## 入口
+## 原入口（已退役）
 
-- MCP：`run_red_team_audit(task_id, node_id=None, child_specs=None, keep_children=None, glue_proof="")`（Planner/Admin）。
-  - 只传 `task_id`：审计已存证明树；
-  - 传 `node_id` + `child_specs` + `glue_proof`：在**不写树**的前提下审计一个拟议拆解；`keep_children` 按正式重拆语义保留现有活动子节点。
-- CLI：`proofmesh red-team --db "$PROOFMESH_DATABASE_URL" <task_id> [--json]`（远端查询请用 `proofmesh-client red-team --url "$BASE" <task_id>`）。
-- REST：`GET /api/tasks/<task_id>/red-team`（Planner/Admin）。
+以下入口在 Python 控制面退役前使用，当前 `pm-host` 均已移除：
+
+- MCP（已退役）：`run_red_team_audit(task_id, node_id=None, child_specs=None, keep_children=None, glue_proof="")`
+- CLI（已退役）：`proofmesh red-team --db "$PROOFMESH_DATABASE_URL" <task_id> [--json]`
+- REST（已退役）：`GET /api/tasks/<task_id>/red-team`
 
 ## 报告
 

@@ -293,7 +293,9 @@ async fn manage_github_normalizes_and_validates_expected_roles_cas() {
                 Some(vec!["draft_verifier".to_string(), "prover".to_string()])
             );
         }
-        GitHubManagement::List => panic!("expected Membership"),
+        GitHubManagement::List | GitHubManagement::Search { .. } => {
+            panic!("expected Membership")
+        }
     }
 
     // Empty expected_roles (e.g. re-activating a removed member) is valid.
@@ -312,7 +314,9 @@ async fn manage_github_normalizes_and_validates_expected_roles_cas() {
         GitHubManagement::Membership { expected_roles, .. } => {
             assert_eq!(expected_roles, Some(Vec::new()));
         }
-        GitHubManagement::List => panic!("expected Membership"),
+        GitHubManagement::List | GitHubManagement::Search { .. } => {
+            panic!("expected Membership")
+        }
     }
 
     // Invalid expected_roles type or unknown role token -> 400 BadRequest.

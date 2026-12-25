@@ -11,7 +11,7 @@ Host 负责接收交付、冻结工单和研究台清单、派发以及核对回
 | `pm_delivery_verifications` | 迁移 0028 建立的 v4 交付台账。保存当前交付的原文摘要、实际执行输入摘要、绑定请求和对账结果。 |
 | 独立 Verifier | 按请求 ID 保证幂等，管理执行租约、超时换租、故障重排和签名。 |
 
-本次无需新增迁移。切换前先核对目标环境已经具备上述表。发布程序从 [跨仓清单](../tests/cross_repo/workbenches-v1.json) 读取 Worker 版本。CI 为联测单独固定配套 [Verifier #27](https://github.com/ProofMesh-org/ProofMesh-Verifier/pull/27) 的提交，发布前应将审核通过的版本纳入发布清单并重建配套服务。旧版 `9522483` 不能执行以下五个专用档位。
+本次无需新增迁移。切换前先核对目标环境已经具备上述表。发布程序与 `cross-repo-e2e` 作业从 [跨仓清单](../tests/cross_repo/workbenches-v1.json) 读取当前锁定的 `ProofMesh-Verifier` 提交（`ea2fc018aa3a49880d9c68542e27e755e89423bd`）；而 [联测工作流](../.github/workflows/workbench-cross-repo.yml) 的 `trusted-lean-lanes` 作业单独固定 [Verifier #27](https://github.com/ProofMesh-org/ProofMesh-Verifier/pull/27) 的提交（`35a5658651c3c3fe3991e3e410a39fc730867005`）验证五档协议。发布五档专用服务前须确认纳入发布清单的 `ProofMesh-Verifier` 版本包含以下五个专用档位并重建配套服务。
 
 ## 准备队列
 
@@ -59,7 +59,7 @@ rust/target/debug/verifier-shadow receipt scope.json "$DELIVERY_ID"
 ```
 
 3. 用同一输入重跑 `dispatch` 应返回 `replayed`。从独立参考执行取得 `passed` 或 `failed`，在 scope 的 `reference` 内填写该 `outcome` 和上一步返回的完整 `request`。再次调用 `receipt` 会给出 `agrees`、`differs` 或 `inconclusive`。不提供参考时仅展示签名状态和 PM 的 `primary_status`。参考值不能替代签名，也不会写入 PM。任一绑定字段不同会拒绝比较。
-4. 对拍一致后，从单个项目的一个档位开始。配置示例见 [Host 环境样例](../deploy/pm-host.env.example)。Host 需要 PG16、项目路由和后台任务。每个档的变量前缀为 `PM_VERIFY_<档位>_`，必填 `PROJECT_ID`、`ENVIRONMENT`、`URL`、`WORKER_ID`、`SUBMIT_TOKEN` 和 `RECEIPT_KEY`。可另设 `RECEIPT_FALLBACK_KEYS` 与 `RECONCILE_INTERVAL_MS`。URL 使用 HTTPS 或回环 HTTP。密钥、队列地址及 Worker ID 不得跨档复用，Host 不持有 Worker 令牌。
+4. 对拍一致后，从单个项目的一个档位开始。配置示例见 [Host 环境样例](../deploy/pm-host.env.example)，完整变量定义与约束见 [Host 配置参考](HOST_CONFIG_REFERENCE.md#33-外部-verifier-与多档派发)。Host 需要 PG16、`projects` 路由和后台任务。每个档位以 `PM_VERIFY_<档位>_` 为前缀独立配置，URL 使用 HTTPS 或回环 HTTP，密钥、队列地址及 Worker ID 不得跨档复用，Host 不持有 Worker 令牌。
 5. 设置 `PM_VERIFY_DELIVERY_LANES=AXIOMS` 并滚动重启 Host。开关会覆盖该项目内所有匹配的待派发交付，启用前先核查积压。核对派发记录、`/api/verifiers` 的在线 Worker 和对应的签名状态，再按需扩为 `AXIOMS,L2,BUILD_L1,BUILD_L2,CERTIFICATE`。保留既有全局 L1 时无需在列表中写 L1。项目限定的 L1 与全局 L1 互斥。
 
 ## 故障与回滚

@@ -63,7 +63,8 @@ fn proof() -> Value {
 }
 
 fn helpers() -> Value {
-    json!({"type":"string","maxLength":MAX_PROOF_BYTES})
+    json!({"type":"string","maxLength":MAX_PROOF_BYTES,
+           "description":"Node-local Lean declarations. Use plain theorem or lemma names. External verification rejects private, protected, mutual, export, standalone scoped and global instances. Use open scoped or local instance where needed."})
 }
 
 fn epoch() -> Value {
@@ -168,16 +169,20 @@ pub(super) fn tools_hash_for_session(session: &McpSession) -> &'static str {
 fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
     match name {
         "claim_node" => (
-            "Lease a specific node (when node_id is provided) or auto-claim the next eligible open node (when node_id is omitted; task_id/task_ids intersect if both are given). Only planners can force a takeover or override lease duration.",
+            "Lease a specific node (when node_id is provided) or auto-claim the next eligible open node (when node_id is omitted). To check for an existing draft or note before claiming, see has_checkpoint in list_work(view='open_nodes'). Auto-claim intersects task_id and task_ids, requires every required_tags entry, skips exclude_task_ids, and optionally filters by ready_only. preferred_task_id is a soft preference. If model_id is omitted, the claim uses U tier. C/U claims require a version-1, non-hard hole from a higher-tier skeleton receipt. Only planners can force a takeover or override lease duration.",
             &[],
             json!({
                 "node_id":nonempty(), "task_ids":strings(), "task_id":nonempty(),
+                "required_tags":strings(), "exclude_task_ids":strings(),
+                "preferred_task_id":nonempty(), "ready_only":{"type":"boolean","default":false},
                 "agent_id":nonempty(), "model_id":model_id(),
                 "model_family":{"type":"string","maxLength":96},
                 "harness":{"type":"string","maxLength":64},
                 "harness_version":{"type":"string","maxLength":64},
                 "force_takeover":{"type":"boolean","default":false},
                 "lease_ttl_seconds":lease_duration(),
+                "available_minutes":{"type":"integer","minimum":1,"maximum":10080,"description":"Hard session duration in minutes, including renewals."},
+                "max_verify_attempts":{"type":"integer","minimum":1,"maximum":10000,"description":"Maximum draft checks for this lease. Final submissions do not use this quota."},
             }),
         ),
         "manage_lease" => (
@@ -236,14 +241,14 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
             )
         }
         "save_checkpoint" => (
-            "Save work on a leased node (plain checkpoint/code or structured partial_code, helpers and note) and optionally release it.",
+            "Save work on a leased node and optionally release it. Any nonblank save, even a note alone, replaces the entire previous checkpoint. Include code you want to keep (checkpoint/code or partial_code and helpers). To release without changing the checkpoint, set release=true and omit all content fields.",
             &["node_id"],
             json!({
                 "node_id":nonempty(), "agent_id":nonempty(),
                 "checkpoint":{"type":"string","maxLength":32768},
                 "code":{"type":"string","maxLength":32768,"description":"Alias for checkpoint."},
                 "partial_code":{"type":"string","maxLength":32768},
-                "helpers":{"type":"string","maxLength":32768}, "note":{"type":"string","maxLength":512},
+                "helpers":{"type":"string","maxLength":32768}, "note":{"type":"string","maxLength":512,"description":"Up to 512 UTF-8 bytes. Saving a note alone replaces any saved code."},
                 "release":{"type":"boolean","default":false}, "version":epoch(),
                 "lease_epoch":epoch(), "submission_id":submission_id(),
             }),
@@ -267,7 +272,7 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
         ),
         "search_knowledge" => (
             "Search cluster-verified lemmas (scope='lemmas', requires query; limit 1–20). Legacy toolkit and signature catalogs have moved to GET /api/v4/projects/{project}/knowledge.",
-            &["scope"],
+            &["scope","query"],
             json!({
                 "scope":{"type":"string","enum":["lemmas"]},
                 "task_id":bounded(512), "query":bounded(MAX_QUERY_BYTES),
@@ -285,16 +290,19 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
                 "ready_only":{"type":"boolean","default":false},
                 "managed_only":{"type":"boolean","default":false},
                 "model_family":model_id(), "model_id":model_id(),
-                "limit":{"type":"integer","minimum":1,"default":50},
+                "limit":{"type":"integer","minimum":1,"description":"For open_nodes, request 1–200 nodes per page. Omit for all open nodes. Dispatch queue defaults to 50."},
+                "after_node_id":open_nodes_cursor(),
                 "required_tags":{"type":"array","items":nonempty()},
             }),
         ),
         "list_work" => (
-            "List open proof nodes and handoff information for a task (view='open_nodes', requires task_id).",
-            &["view"],
+            "List open proof nodes and handoff information for a known task. Without a task ID, use claim_node with model_id and harness and omit node_id to auto-claim.",
+            &["view","task_id"],
             json!({
                 "view":{"type":"string","enum":["open_nodes"]},
                 "task_id":nonempty(),
+                "limit":{"type":"integer","minimum":1,"maximum":200,"description":"Request a page of open nodes. Omit for all open nodes."},
+                "after_node_id":open_nodes_cursor(),
             }),
         ),
         "inspect_task" if is_planner => (
@@ -355,7 +363,7 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
                 "owner_planner":member_id(), "co_planners":co_planners(),
                 "priority":{"type":"integer","minimum":1,"maximum":100},
                 "tags":tags(), "expected_tags":strings(),
-                "dispatch_enabled":{"type":"boolean"}, "catalogue_paused":{"type":"boolean"},
+                "dispatch_enabled":{"type":"boolean"},
             }),
         ),
         "manage_task" => (
@@ -374,7 +382,7 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
                 "owner_planner":member_id(), "co_planners":co_planners(),
                 "priority":{"type":"integer","minimum":1,"maximum":100},
                 "tags":tags(), "expected_tags":strings(),
-                "dispatch_enabled":{"type":"boolean"}, "catalogue_paused":{"type":"boolean"},
+                "dispatch_enabled":{"type":"boolean"},
             }),
         ),
         "update_node" => (
@@ -436,6 +444,11 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
         }
         _ => unreachable!("missing MCP tool contract for {name}"),
     }
+}
+
+fn open_nodes_cursor() -> Value {
+    json!({"type":"string","minLength":1,"pattern":r"\S",
+           "description":"For open_nodes with limit, pass the previous next_after_node_id. Stop when it is null."})
 }
 
 fn lease_duration() -> Value {
@@ -591,6 +604,27 @@ mod tests {
             assert!(props.get("child_specs").is_some());
             assert!(props.get("glue_proof").is_some());
             assert!(props.get("glue_helpers").is_some());
+        }
+    }
+
+    #[test]
+    fn discovery_requires_inputs_for_every_available_view() {
+        let mut session = McpSession::default();
+        for role in ["prover", "planner"] {
+            session.auth.primary_role = Some(role.into());
+            let knowledge = definition("search_knowledge", &session);
+            assert_eq!(
+                knowledge["inputSchema"]["required"],
+                json!(["scope", "query"])
+            );
+            let work = definition("list_work", &session);
+            let required = &work["inputSchema"]["required"];
+            if role == "prover" {
+                assert_eq!(required, &json!(["view", "task_id"]));
+            } else {
+                // A planner can list tasks or the dispatch queue without a task ID.
+                assert_eq!(required, &json!(["view"]));
+            }
         }
     }
 }

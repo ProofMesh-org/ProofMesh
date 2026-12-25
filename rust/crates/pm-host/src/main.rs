@@ -78,6 +78,7 @@ async fn run_server() -> Result<(), Box<dyn Error>> {
     if let Ok(directive) = format!("{}=off", pm_domain::CHECKPOINT_TARGET).parse() {
         env_filter = env_filter.add_directive(directive);
     }
+    env_filter = env_filter.add_directive("proofmesh.audit=info".parse()?);
     let obs_cfg = config::observability::ObservabilityConfig::from_env()
         .map_err(|error| format!("observability configuration error: {error}"))?;
     let checkpoint_cfg = CheckpointSinkConfig::from_observability(&obs_cfg);

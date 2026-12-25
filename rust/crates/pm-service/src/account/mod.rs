@@ -297,7 +297,6 @@ impl<R: AccountAdminRepository> ProverInstanceService<R> {
         }
 
         Ok(ProverInstancesSnapshot {
-            goldbach_points: raw.goldbach_points,
             desired_count,
             max_instances: PROVER_MAX_INSTANCES,
             lease_limit: self.lease_limit,
@@ -763,6 +762,28 @@ impl<R: AccountAdminRepository> GitHubAccountService<R> {
             .ok_or_else(|| DomainError::BadRequest("expected JSON object".into()))?;
         let action = if data.is_empty() {
             GitHubManagement::List
+        } else if body["action"] == "search" {
+            let query = body["query"]
+                .as_str()
+                .filter(|q| q.len() <= 512 && !q.contains('\0'))
+                .ok_or_else(|| DomainError::BadRequest("invalid member query".into()))?;
+            let offset = body["offset"]
+                .as_i64()
+                .filter(|n| *n >= 0)
+                .ok_or_else(|| DomainError::BadRequest("invalid member offset".into()))?;
+            let uid = data
+                .get("github_id")
+                .map(|id| {
+                    id.as_i64()
+                        .filter(|i| *i > 0)
+                        .ok_or_else(|| DomainError::BadRequest("invalid GitHub ID".into()))
+                })
+                .transpose()?;
+            GitHubManagement::Search {
+                query: query.trim().to_owned(),
+                offset,
+                uid,
+            }
         } else {
             let uid = body["github_id"]
                 .as_i64()

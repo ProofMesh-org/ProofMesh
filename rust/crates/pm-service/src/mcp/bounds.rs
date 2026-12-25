@@ -1,8 +1,8 @@
 //! Input bounds and sanitization for MCP claim attribution, checkpoint aliases,
 //! and failure evidence fields (#803, #805).
 use super::{
-    check_scoped_fragment, clean_peer_text, clean_planner_text, optional_present_str, optional_str,
-    required_str,
+    check_scoped_fragment, clean_peer_text, clean_planner_text, optional_i32, optional_present_str,
+    optional_str, required_str,
 };
 use crate::live::ModelTierCatalog;
 use pm_domain::DomainError;
@@ -19,6 +19,22 @@ const MAX_FAILURE_VERIFIABLE_FACT_CHARS: usize = 180;
 const MAX_FAILURE_RECOMMENDED_ACTION_CHARS: usize = 180;
 pub(super) const MAX_CHECKPOINT_CODE_BYTES: usize = 32_768;
 pub(super) const MAX_CHECKPOINT_NOTE_BYTES: usize = 512;
+
+pub(super) fn claim_budgets(args: &Value) -> Result<(Option<i32>, Option<i32>), DomainError> {
+    let minutes = optional_i32(args, "available_minutes")?;
+    if minutes.is_some_and(|value| !(1..=10_080).contains(&value)) {
+        return Err(DomainError::BadRequest(
+            "available_minutes must be an integer from 1 to 10080".into(),
+        ));
+    }
+    let attempts = optional_i32(args, "max_verify_attempts")?;
+    if attempts.is_some_and(|value| !(1..=10_000).contains(&value)) {
+        return Err(DomainError::BadRequest(
+            "max_verify_attempts must be an integer from 1 to 10000".into(),
+        ));
+    }
+    Ok((minutes, attempts))
+}
 
 fn claim_attribution_charset_ok(raw: &str) -> bool {
     raw.as_bytes()
@@ -299,6 +315,7 @@ pub(super) fn post_note_fields(
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use serde_json::json;
 
     #[test]

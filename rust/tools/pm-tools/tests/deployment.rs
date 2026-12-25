@@ -625,6 +625,7 @@ fn draft_routes_and_internal_isolation() {
         "/v1/status",
         "/v1/stats",
         "/v1/workers/unquarantine",
+        "/v1/capacity/extra",
         "/v1/draft/enroll/extra",
     ] {
         let req = format!(
@@ -720,10 +721,7 @@ fn docs_do_not_instruct_retired_worker_packaging() {
     ];
     for entry in fs::read_dir(root().join("docs")).unwrap() {
         let path = entry.unwrap().path();
-        let historical = path
-            .file_name()
-            .is_some_and(|n| n == "493-python-inventory.md");
-        if path.extension().is_some_and(|e| e == "md") && !historical {
+        if path.extension().is_some_and(|e| e == "md") {
             files.push(path);
         }
     }

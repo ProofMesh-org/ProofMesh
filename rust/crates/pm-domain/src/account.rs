@@ -116,8 +116,6 @@ pub struct ProverLeaseEntry {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ProverSnapshotRaw {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub goldbach_points: Option<serde_json::Value>,
     pub instances: Vec<ProverInstanceRow>,
     pub active_leases: Vec<ProverLeaseEntry>,
     pub solved_last_hour: std::collections::BTreeMap<String, i64>,
@@ -139,8 +137,6 @@ pub struct ProverAgentView {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProverInstancesSnapshot {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub goldbach_points: Option<serde_json::Value>,
     pub desired_count: usize,
     pub max_instances: i32,
     pub lease_limit: i64,
@@ -399,6 +395,11 @@ pub fn empty_github_work() -> serde_json::Value {
 
 pub enum GitHubManagement {
     List,
+    Search {
+        query: String,
+        offset: i64,
+        uid: Option<i64>,
+    },
     Membership {
         uid: i64,
         roles: Option<Vec<String>>,

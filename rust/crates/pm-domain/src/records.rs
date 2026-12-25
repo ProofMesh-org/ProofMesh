@@ -142,6 +142,7 @@ pub struct TaskSummaryRecord {
     pub priority: i32,
     pub tags: Vec<String>,
     pub dispatch_enabled: bool,
+    pub pause_reason: Option<String>,
     pub open_nodes: i64,
     pub leased_nodes: i64,
     pub verified_leaves: i64,
@@ -163,6 +164,7 @@ pub struct TaskRecord {
     pub priority: i32,
     pub tags: Vec<String>,
     pub dispatch_enabled: bool,
+    pub pause_reason: Option<String>,
     pub frozen_statement: String,
     pub imports: Vec<String>,
     pub merged_source: Option<String>,
@@ -172,6 +174,20 @@ pub struct TaskRecord {
     pub trusted_module_versions: String,
     pub shared_prelude: String,
     pub overlay_pins: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct NodeDetailRecord {
+    pub task_id: String,
+    pub node_id: String,
+    pub version: i32,
+    pub status: String,
+    pub planner_guidance: String,
+    pub pause_reason: String,
+    pub pause_category: String,
+    pub imports: Vec<String>,
+    pub verified_body: Option<String>,
+    pub verified_helpers: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -200,9 +216,7 @@ pub struct NodeSummaryRecord {
     pub seq: i64,
 }
 
-/// One dispatch-eligible task for the queue projection (#416 E dispatch):
-/// the retired `_dispatch_candidates` task row, with the gateway markers the
-/// old loop read from task_notes carried as EXISTS flags.
+/// One dispatch-eligible task for the queue projection (#416 E dispatch).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DispatchTaskRow {
     pub task_id: String,
@@ -210,9 +224,6 @@ pub struct DispatchTaskRow {
     pub owner_planner: Option<String>,
     pub priority: i32,
     pub tags: Vec<String>,
-    pub overlay_pins: String,
-    pub trusted_module_versions: String,
-    pub gateway_created: bool,
 }
 
 /// One node of a dispatch task, with queue-preview status semantics (an
@@ -248,6 +259,15 @@ pub struct SkeletonHoleReceipt {
     pub model_id: String,
     pub member_key: String,
     pub holes: serde_json::Value,
+}
+
+/// Batched narrow rows used to build dispatch candidates without per-task transactions.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DispatchReadBatch {
+    pub nodes: std::collections::BTreeMap<String, Vec<DispatchNodeRow>>,
+    pub failures: std::collections::BTreeMap<String, Vec<TaskFailureClassRecord>>,
+    pub cache_families: std::collections::BTreeMap<String, Vec<(String, String)>>,
+    pub holes: std::collections::BTreeMap<String, Vec<SkeletonHoleReceipt>>,
 }
 
 /// Current-version failure evidence for one class on one open node.

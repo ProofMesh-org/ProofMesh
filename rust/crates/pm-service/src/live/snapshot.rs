@@ -53,7 +53,9 @@ pub(super) fn project<R, S: SystemRepository>(
     window: Window,
     verifier_pool: Option<&verifiers::ExternalVerifierPoolSnapshot>,
 ) -> Result<Value, DomainError> {
-    let (provers_value, prover_keys) = super::presence::provers_summary(svc, &raw, &window);
+    let tier_snapshot = svc.tier_snapshot();
+    let (provers_value, prover_keys) =
+        super::presence::provers_with_tiers(svc, &raw, &window, &tier_snapshot.config);
     let Window {
         now,
         started,
@@ -67,12 +69,12 @@ pub(super) fn project<R, S: SystemRepository>(
     let mut planners = vec![];
     let mut planner_ids = BTreeSet::new();
     for p in &raw.presence {
-        if p.roles.iter().any(|r| r == "planner") {
+        if super::presence::is_planner_presence(p) {
             planner_ids.insert(p.member_key.clone());
             planners.push(json!({"member":p.member_key,"roles":p.roles,"last_seen_at":p.last_seen_at,"last_action":clip_snapshot_text(&p.last_action, SNAPSHOT_LAST_ACTION_BYTES, svc.secrets.as_ref())}));
         }
     }
-    let researchers: BTreeSet<_> = raw.researchers.iter().cloned().collect();
+    let researchers = super::presence::canonical_researchers(&raw);
     let planner_count = planner_ids.difference(&researchers).count();
     let prover_count = prover_keys
         .iter()
@@ -93,7 +95,7 @@ pub(super) fn project<R, S: SystemRepository>(
     let report = super::contribution::aggregate(
         &raw.contributions,
         &online_members,
-        &svc.tiers.tier_overrides,
+        &tier_snapshot.config.tier_overrides,
         boards,
     )?;
     let verifiers = super::verifiers::live_verifiers_summary(
@@ -192,7 +194,7 @@ pub(super) fn project<R, S: SystemRepository>(
         "verifiers":verifiers,
     });
     let mut payload = json!({
-        "model_tiers_summary":svc.tier_summary,"maintenance":raw.maintenance.enabled,"schedule":policy,
+        "model_tiers_summary":tier_snapshot.summary,"maintenance":raw.maintenance.enabled,"schedule":policy,
         "runtime":runtime, "online":online, "outcomes":outcomes, "alerts":alerts,
         "tokens":report.tokens,
         "recent_activity":{
@@ -283,12 +285,16 @@ pub(super) fn python_json(v: &Value, out: &mut String) {
             }
             out.push(']');
         }
-        Value::Number(n) if n.is_f64() => {
-            let repr = format!("{:?}", n.as_f64().unwrap());
-            if let Some((m, e)) = repr.split_once('e') {
-                out.push_str(&format!("{m}e{:+03}", e.parse::<i32>().unwrap()));
+        Value::Number(n) if n.as_str().contains(['.', 'e', 'E']) => {
+            if let Some(f) = n.as_f64() {
+                let repr = format!("{f:?}");
+                if let Some((m, e)) = repr.split_once('e') {
+                    out.push_str(&format!("{m}e{:+03}", e.parse::<i32>().unwrap()));
+                } else {
+                    out.push_str(&repr);
+                }
             } else {
-                out.push_str(&repr)
+                out.push_str(n.as_str());
             }
         }
         _ => out.push_str(&v.to_string()),
@@ -349,5 +355,156 @@ mod tests {
             super::super::verifiers_etag(&verifiers_a),
             super::super::verifiers_etag(&verifiers_b),
         );
+    }
+
+    #[test]
+    fn python_json_and_etag_preserve_exact_wide_integers() {
+        let a = (1u128 << 64) + 7;
+        let b = (1u128 << 64) + 8;
+        let mut encoded_a = String::new();
+        python_json(
+            &json!({"tokens": a, "float": 100.0, "sci": 1e-5, "big_sci": 1e20, "neg": -42}),
+            &mut encoded_a,
+        );
+        assert_eq!(
+            encoded_a,
+            r#"{"big_sci": 1e+20, "float": 100.0, "neg": -42, "sci": 1e-05, "tokens": 18446744073709551623}"#,
+        );
+        let snap_a = json!({"tokens": {"self_reported_total": a}});
+        let snap_b = json!({"tokens": {"self_reported_total": b}});
+        assert_ne!(snapshot_etag(&snap_a, false), snapshot_etag(&snap_b, false));
+    }
+
+    #[test]
+    fn admin_presence_is_counted_and_researchers_are_canonicalized() {
+        use pm_domain::{
+            ActiveLeaseRecord, ContributionEvent, ContributionNode, MemberPresenceRecord,
+        };
+
+        let info = RuntimeInfo {
+            service: pm_domain::SERVICE_NAME.to_string(),
+            version: pm_domain::HOST_VERSION.to_string(),
+            api_mode: "headless".to_string(),
+            database_backend: "postgresql".to_string(),
+            backend: "lean".to_string(),
+            verifier_mode: "remote".to_string(),
+            public_dashboard: true,
+            auth_required: true,
+            github_login: false,
+            endpoints: pm_domain::RuntimeEndpoints::default(),
+        };
+        let svc = LiveService::new(
+            (),
+            pm_data::MockSystemRepository::new(info),
+            &crate::auth::StaticTokenConfig::default(),
+            crate::live::tiers::TierConfig::default(),
+        );
+        let now = 1_000.0;
+        let mut raw = ClusterLiveRaw {
+            presence: vec![
+                MemberPresenceRecord {
+                    member_key: "OpsAdmin".into(),
+                    role: "admin".into(),
+                    roles: vec!["admin".into()],
+                    harness: "cli".into(),
+                    model_id: "m".into(),
+                    last_seen_at: now - 5.0,
+                    last_action: "manage_task".into(),
+                },
+                MemberPresenceRecord {
+                    member_key: "Ada".into(),
+                    role: "prover".into(),
+                    roles: vec!["prover".into()],
+                    harness: "cli".into(),
+                    model_id: "m".into(),
+                    last_seen_at: now - 5.0,
+                    last_action: "claim_node".into(),
+                },
+            ],
+            active_leases: vec![ActiveLeaseRecord {
+                node_id: "n1".into(),
+                task_id: "t1".into(),
+                claimed_by: Some("Ada:prover-1".into()),
+                model_id: "m".into(),
+                model_family: Some("f".into()),
+                harness: Some("cli".into()),
+                lease_expires_at: now + 600.0,
+                lease_epoch: 1,
+                member_key: Some("Ada".into()),
+                last_seen_at: Some(now - 5.0),
+                last_action: "claim_node".into(),
+            }],
+            researchers: vec![
+                "Ada:research-1".into(),
+                " Ada ".into(),
+                "Carl:slot-2".into(),
+                "   ".into(),
+            ],
+            ..Default::default()
+        };
+        raw.contributions.nodes.push(ContributionNode {
+            node_id: "n-admin".into(),
+            contributor: Some("OpsAdmin".into()),
+            difficulty: "normal".into(),
+            status: "VERIFIED".into(),
+            ..Default::default()
+        });
+        raw.contributions.events.push(ContributionEvent {
+            operator: "Carl:slot-2".into(),
+            kind: "claimed".into(),
+            tokens_used: 10,
+            ..Default::default()
+        });
+
+        let window = Window {
+            now,
+            started: 0.0,
+            seconds: 300.0,
+            public: false,
+            tasks_summary: false,
+            leaderboards: true,
+            viewer_member: Some("OpsAdmin".into()),
+            admin: true,
+        };
+        let (_, prover_keys) = super::super::presence::provers_with_tiers(
+            &svc,
+            &raw,
+            &window,
+            &svc.tier_snapshot().config,
+        );
+        let union = super::super::presence::online_member_union(&raw, &prover_keys);
+        let legacy = super::super::presence::legacy_online_members(&raw);
+        let expected: BTreeSet<String> = ["Ada", "Carl", "OpsAdmin"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(union, expected);
+        assert_eq!(legacy, expected);
+
+        let snap = project(&svc, raw, vec![], window, None).unwrap();
+        assert_eq!(snap["online"]["planners"]["count"], 1);
+        assert_eq!(
+            snap["online"]["planners"]["members"][0]["member"],
+            "OpsAdmin"
+        );
+        assert_eq!(snap["online"]["provers"]["count"], 1);
+        assert_eq!(snap["online"]["provers"]["members"][0]["member"], "Ada");
+        // Ada is counted once (in researcher bucket, not double-counted in prover).
+        assert_eq!(snap["online"]["role_counts"]["planner"], 1);
+        assert_eq!(snap["online"]["role_counts"]["prover"], 0);
+        assert_eq!(snap["online"]["role_counts"]["researcher"], 2);
+        assert_eq!(snap["online"]["total_nodes"], 3);
+
+        let board = snap["leaderboards"]["members"].as_array().unwrap();
+        let is_online = |name: &str| {
+            board
+                .iter()
+                .find(|r| r["member"] == name)
+                .unwrap_or_else(|| panic!("missing leaderboard row for {name}"))["online"]
+                .as_bool()
+                .unwrap()
+        };
+        assert!(is_online("OpsAdmin"));
+        assert!(is_online("Carl"));
     }
 }

@@ -70,8 +70,8 @@ pub(crate) fn flag(lookup: &impl Fn(&str) -> Option<String>, key: &str) -> bool 
 /// `PROOFMESH_CAPABILITIES > PROOFMESH_RUST_ROUTES > PROOFMESH_RUST_TAKEOVER`.
 ///
 /// Unset defaults to [`RouteGroup::CORE_READ`] (6 read-only core endpoints) so
-/// a bare startup never exposes write, admin, optional business, or topic
-/// adapter surfaces accidentally.
+/// a bare startup never exposes write, admin, or optional business surfaces
+/// accidentally.
 pub(super) fn resolve_capabilities(
     lookup: &impl Fn(&str) -> Option<String>,
 ) -> Result<BTreeSet<RouteGroup>, String> {
@@ -122,6 +122,27 @@ pub(super) fn resolve_capabilities(
     }
 }
 
+fn is_retired_route_token(token: &str) -> bool {
+    matches!(
+        token,
+        "research-closeout"
+            | "closeout"
+            | "verifiers"
+            | "patrol"
+            | "invites"
+            | "github-device"
+            | "auth-device"
+            | "device"
+            | "goldbach-ops"
+            | "sync-health"
+            | "goldbach-sync"
+            | "reflux-congestion"
+            | "goldbach-reflux"
+            | "task-breaker"
+            | "goldbach-breaker"
+    )
+}
+
 pub(crate) fn parse_capabilities(raw: &str, source: &str) -> Result<BTreeSet<RouteGroup>, String> {
     let raw = raw.trim();
     if raw.eq_ignore_ascii_case("none") {
@@ -142,17 +163,7 @@ pub(crate) fn parse_capabilities(raw: &str, source: &str) -> Result<BTreeSet<Rou
             }
             return Err(format!("invalid {source} {raw:?}; empty capability name"));
         }
-        if matches!(
-            part,
-            "research-closeout"
-                | "closeout"
-                | "verifiers"
-                | "patrol"
-                | "invites"
-                | "github-device"
-                | "auth-device"
-                | "device"
-        ) {
+        if is_retired_route_token(part) {
             tracing::warn!(
                 source,
                 capability = part,
@@ -196,19 +207,9 @@ pub(crate) fn parse_routes(
             }
             return Err(format!("invalid {source} {raw:?}; empty route name"));
         }
-        // A staging host can still have the former research branch's opt-in
-        // setting. Drop only those exact spellings, never enable defaults.
-        if matches!(
-            part,
-            "research-closeout"
-                | "closeout"
-                | "verifiers"
-                | "patrol"
-                | "invites"
-                | "github-device"
-                | "auth-device"
-                | "device"
-        ) {
+        // A staging host can still have a former opt-in setting during rolling
+        // upgrades. Drop only those exact spellings, never enable defaults.
+        if is_retired_route_token(part) {
             tracing::warn!(
                 source,
                 route = part,
@@ -412,6 +413,21 @@ pub(crate) fn valid_member_id(value: &str) -> bool {
     chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
 }
 
+pub(super) fn validate_rule(pattern: &str, tier: &str) -> Result<(String, String), &'static str> {
+    let pattern = override_pattern(pattern.trim());
+    let tier = tier.trim();
+    if !matches!(tier, "S" | "A" | "B" | "C") {
+        return Err("tier must be S, A, B or C");
+    }
+    if !valid_override_pattern(&pattern) {
+        return Err("invalid model pattern");
+    }
+    if !pattern.contains(['*', '?']) && canonical_model_name(&pattern) != pattern {
+        return Err("not a canonical model name; drop the effort suffix");
+    }
+    Ok((pattern, tier.to_owned()))
+}
+
 /// `PROOFMESH_RUST_TIER_OVERRIDES` format: `pattern=tier;pattern=tier`.
 ///
 /// Mirrors `model_tiers.validate_tier_overrides`: canonical keys, `S/A/B/C`
@@ -434,31 +450,14 @@ pub(crate) fn parse_tier_rules(
         let (pattern, tier) = entry
             .split_once('=')
             .ok_or_else(|| format!("invalid {source} entry {entry:?}; expected pattern=tier"))?;
-        let pattern = override_pattern(pattern.trim());
-        let tier = tier.trim();
-        if !matches!(tier, "S" | "A" | "B" | "C") {
-            return Err(format!(
-                "invalid {source} entry {entry:?}; tier must be S, A, B or C"
-            ));
-        }
-        if !valid_override_pattern(&pattern) {
-            return Err(format!(
-                "invalid {source} entry {entry:?}; invalid model pattern {pattern:?}"
-            ));
-        }
+        let (pattern, tier) = validate_rule(pattern, tier)
+            .map_err(|error| format!("invalid {source} entry {entry:?}; {error}"))?;
         if rules.iter().any(|(existing, _)| existing == &pattern) {
             return Err(format!(
                 "invalid {source} entry {entry:?}; duplicate model pattern {pattern:?}"
             ));
         }
-        let has_glob = pattern.contains(['*', '?']);
-        if !has_glob && canonical_model_name(&pattern) != pattern {
-            return Err(format!(
-                "invalid {source} entry {entry:?}; {pattern:?} is not a canonical model \
-                 name and would never match; drop the effort suffix"
-            ));
-        }
-        rules.push((pattern, tier.to_string()));
+        rules.push((pattern, tier));
     }
     if rules.is_empty() {
         return Err(format!(
@@ -582,6 +581,7 @@ impl fmt::Debug for HostConfig {
             .field("unsafe_host_l1", &self.unsafe_host_l1)
             .field("tier_overrides", &self.tier_overrides)
             .field("member_tier_overrides", &self.member_tier_overrides)
+            .field("tier_file_configured", &self.tier_overrides_file.is_some())
             .field("allow_unwired", &self.allow_unwired)
             .field("metacognition", &self.metacognition)
             .field("client_artifacts_hosted", &self.client_artifacts_hosted)
@@ -604,6 +604,7 @@ impl fmt::Debug for HostConfig {
             .field("member_tokens", &self.member_tokens)
             .field("pg_schema", &self.pg_schema)
             .field("pg_max_connections", &self.pg_max_connections)
+            .field("pg_read_max_connections", &self.pg_read_max_connections)
             .field("pg_statement_timeout", &self.pg_statement_timeout)
             .field("backend", &self.backend)
             .field("reclaim_interval", &self.reclaim_interval)

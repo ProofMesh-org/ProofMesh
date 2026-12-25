@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "proofmesh"
-version = "4.2.2"
+version = "4.3.0"
 description = "ProofMesh Rust Host control plane, verifier worker, PG schema bootstrap, and Goldbach sync"
 readme = "README.md"
 requires-python = ">=3.11"

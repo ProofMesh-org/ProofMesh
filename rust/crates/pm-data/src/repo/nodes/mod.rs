@@ -9,9 +9,11 @@
 //! 1. **`nodes` rows first — always in strictly ascending `node_id` order**
 //!    (`ORDER BY node_id ASC FOR UPDATE`, or `FOR UPDATE OF n SKIP LOCKED` for
 //!    `claim_next_node`).
-//! 2. **Single `tasks` row second (`SELECT ... FROM tasks WHERE task_id = $1 FOR UPDATE`)**
+//! 2. **Single `tasks` row second (`SELECT ... FROM tasks WHERE task_id = $1 FOR UPDATE` or `FOR SHARE`)**
 //!    — acquired ONLY after the required `nodes` row locks when serializing
 //!    task-scoped invariants:
+//!    - `claim_node` / `claim_next_node`: `tasks FOR SHARE` re-verification of
+//!      `status`, `dispatch_enabled`, and `tags` against concurrent pause/archive;
 //!    - `commit_verified_proof`: terminal readiness & `tasks.merge_version` bump;
 //!    - `commit_decomposition`: live dependency and child graph validation.
 //!
@@ -25,192 +27,32 @@ mod claim;
 mod decomposition;
 mod member_quota;
 mod overview;
+mod prover_rpc;
+mod receipts;
 mod verification;
 
 pub(super) use decomposition::{
     effective_child_routing, execute_commit_decomposition_in_tx, has_single_unresolved_new_child,
 };
+pub use prover_rpc::McpProverRepository;
+use receipts::{
+    capped_expiry, check_receipt_replay, current_schedule_policy, decode_claimed_lease,
+    decode_json_vec, effective_total_tokens, insert_receipt_with_kept, schedule_permits_task,
+    CAS_CLAIM_NODE, CLOSE_SESSION_ON_TERMINAL, INSERT_CONTRIBUTION_SESSION, TOUCH_SESSION_ACTIVITY,
+};
+pub(super) use receipts::{insert_receipt, ReceiptKey};
 pub(super) use verification::execute_commit_verified_proof_in_tx;
 
 use super::*;
 use async_trait::async_trait;
-use sqlx::{postgres::PgRow, Row};
-
-pub(super) fn effective_total_tokens(
-    input_tokens: i64,
-    output_tokens: i64,
-    total_tokens: i64,
-) -> i64 {
-    let subtotal = input_tokens.max(0).saturating_add(output_tokens.max(0));
-    total_tokens.max(0).max(subtotal)
-}
-
-/// Storage boundary for the Prover-facing MCP control-plane slice (`C-064`).
-///
-/// The service layer owns JSON decoding, validation, secret screening, wire
-/// formatting, and RBAC. The repository owns only typed SQL transactions.
-#[async_trait]
-pub trait McpProverRepository: Send + Sync {
-    async fn publish_global_notice(
-        &self,
-        params: &PublishNoticeDbParams,
-    ) -> Result<SiteNoticeRecord, DataError> {
-        let _ = params;
-        Err(DataError::Unavailable(
-            "MCP prover repository is not wired".into(),
-        ))
-    }
-
-    async fn revoke_global_notice(
-        &self,
-        notice_id: i64,
-        publisher: &str,
-        now: f64,
-    ) -> Result<i64, DataError> {
-        let _ = (notice_id, publisher, now);
-        Err(DataError::Unavailable(
-            "MCP prover repository is not wired".into(),
-        ))
-    }
-
-    async fn list_agent_notices(
-        &self,
-        query: &NoticeFeedQuery,
-        now: f64,
-    ) -> Result<(Vec<SiteNoticeRecord>, SchedulePolicyRecord), DataError> {
-        let _ = (query, now);
-        Err(DataError::Unavailable(
-            "MCP prover repository is not wired".into(),
-        ))
-    }
-
-    async fn acknowledge_global_notice(
-        &self,
-        notice_id: i64,
-        member: &str,
-        now: f64,
-    ) -> Result<(), DataError> {
-        let _ = (notice_id, member, now);
-        Err(DataError::Unavailable(
-            "MCP prover repository is not wired".into(),
-        ))
-    }
-
-    async fn list_replan_proposals(
-        &self,
-        task_id: &str,
-        status: Option<&str>,
-    ) -> Result<Vec<ReplanProposalDetail>, DataError> {
-        let _ = (task_id, status);
-        Err(DataError::Unavailable(
-            "MCP replan repository is not wired".into(),
-        ))
-    }
-
-    async fn insert_replan_proposal(
-        &self,
-        req: &pm_domain::ProposeReplanRequest,
-    ) -> Result<serde_json::Value, pm_domain::DomainError> {
-        let _ = req;
-        Err(pm_domain::DomainError::ServiceUnavailable(
-            "MCP replan repository is not wired".into(),
-        ))
-    }
-}
-
-#[async_trait]
-impl McpProverRepository for PgRepositories {
-    async fn publish_global_notice(
-        &self,
-        params: &PublishNoticeDbParams,
-    ) -> Result<SiteNoticeRecord, DataError> {
-        <Self as AccountAdminRepository>::publish_global_notice(self, params).await
-    }
-
-    async fn revoke_global_notice(
-        &self,
-        notice_id: i64,
-        publisher: &str,
-        now: f64,
-    ) -> Result<i64, DataError> {
-        <Self as AccountAdminRepository>::revoke_global_notice(self, notice_id, publisher, now)
-            .await
-    }
-
-    async fn list_agent_notices(
-        &self,
-        query: &NoticeFeedQuery,
-        now: f64,
-    ) -> Result<(Vec<SiteNoticeRecord>, SchedulePolicyRecord), DataError> {
-        let mut tx = if query.record_delivery
-            && query.audience == "agent"
-            && query.member.as_deref().is_some_and(|id| !id.is_empty())
-        {
-            self.pool.begin_read_write().await?
-        } else {
-            self.pool.begin_read_only().await?
-        };
-        let result = cluster::notice_page(&mut tx, now, query).await?;
-        tx.commit().await?;
-        Ok(result)
-    }
-
-    async fn acknowledge_global_notice(
-        &self,
-        notice_id: i64,
-        member: &str,
-        now: f64,
-    ) -> Result<(), DataError> {
-        let mut tx = self.pool.begin_read_write().await?;
-        let result = sqlx::query(
-            "UPDATE global_receipts
-             SET acknowledged_at = COALESCE(acknowledged_at, $1)
-             WHERE notice_id = $2 AND member = $3",
-        )
-        .bind(now)
-        .bind(notice_id)
-        .bind(member)
-        .execute(&mut *tx)
-        .await?;
-        if result.rows_affected() == 0 {
-            return Err(DataError::Conflict(
-                "notice has not been delivered to this member".into(),
-            ));
-        }
-        tx.commit().await?;
-        Ok(())
-    }
-
-    async fn list_replan_proposals(
-        &self,
-        task_id: &str,
-        status: Option<&str>,
-    ) -> Result<Vec<ReplanProposalDetail>, DataError> {
-        super::planner::replanning::proposals::list_replan_proposals_detail(self, task_id, status)
-            .await
-            .map_err(|e| match e {
-                DomainError::BadRequest(m) => DataError::InvalidInput(m),
-                DomainError::Forbidden(m) => DataError::Forbidden(m),
-                DomainError::NotFound(m) => DataError::NotFound(m),
-                DomainError::Conflict(m) => DataError::Conflict(m),
-                DomainError::ServiceUnavailable(m) => DataError::Unavailable(m),
-                other => DataError::Query(other.to_string()),
-            })
-    }
-
-    async fn insert_replan_proposal(
-        &self,
-        req: &pm_domain::ProposeReplanRequest,
-    ) -> Result<serde_json::Value, pm_domain::DomainError> {
-        crate::repo::planner::replanning::proposals::insert_replan_proposal(self, req).await
-    }
-}
-
-pub(super) const PAUSED_TAG: &str = "goldbach:catalogue-paused";
 
 #[async_trait]
 pub trait NodeWriteRepository: McpReadRepository + Send + Sync {
-    async fn claim_node(&self, req: &ClaimNodeRequest) -> Result<ClaimedNodeLease, DataError>;
+    async fn claim_node(
+        &self,
+        req: &ClaimNodeRequest,
+        eligible: &SkeletonEligibility<'_>,
+    ) -> Result<ClaimedNodeLease, DataError>;
 
     async fn claim_next_node(
         &self,
@@ -234,6 +76,16 @@ pub trait NodeWriteRepository: McpReadRepository + Send + Sync {
         &self,
         task_id: &str,
         now: f64,
+    ) -> Result<Vec<OpenNodeItem>, DataError> {
+        self.list_open_nodes_page(task_id, now, None, None).await
+    }
+
+    async fn list_open_nodes_page(
+        &self,
+        task_id: &str,
+        now: f64,
+        after_node_id: Option<&str>,
+        limit: Option<i64>,
     ) -> Result<Vec<OpenNodeItem>, DataError>;
 
     async fn list_active_leases(
@@ -345,8 +197,12 @@ pub trait McpReadRepository: Send + Sync {
 
 #[async_trait]
 impl NodeWriteRepository for PgRepositories {
-    async fn claim_node(&self, req: &ClaimNodeRequest) -> Result<ClaimedNodeLease, DataError> {
-        claim::claim_node(self, req).await
+    async fn claim_node(
+        &self,
+        req: &ClaimNodeRequest,
+        eligible: &SkeletonEligibility<'_>,
+    ) -> Result<ClaimedNodeLease, DataError> {
+        claim::claim_node(self, req, eligible).await
     }
 
     async fn claim_next_node(
@@ -376,12 +232,14 @@ impl NodeWriteRepository for PgRepositories {
         claim::get_lease_status(self, node_id, agent_id, now).await
     }
 
-    async fn list_open_nodes(
+    async fn list_open_nodes_page(
         &self,
         task_id: &str,
         now: f64,
+        after_node_id: Option<&str>,
+        limit: Option<i64>,
     ) -> Result<Vec<OpenNodeItem>, DataError> {
-        claim::list_open_nodes(self, task_id, now).await
+        claim::list_open_nodes(self, task_id, now, after_node_id, limit).await
     }
 
     async fn list_active_leases(
@@ -507,215 +365,3 @@ impl McpReadRepository for PgRepositories {
         verification::lookup_submission_status(self, key).await
     }
 }
-
-pub(super) fn decode_json_vec(raw: &str) -> Result<Vec<String>, DataError> {
-    if raw.trim().is_empty() {
-        return Ok(Vec::new());
-    }
-    serde_json::from_str(raw)
-        .map_err(|e| DataError::Decode(format!("invalid JSON string list: {e}")))
-}
-
-pub(super) fn decode_claimed_lease(row: &PgRow) -> Result<ClaimedNodeLease, DataError> {
-    let imports_raw: String = row.try_get("imports")?;
-    let depends_raw: String = row.try_get("depends_on")?;
-    Ok(ClaimedNodeLease {
-        node_id: row.try_get("node_id")?,
-        task_id: row.try_get("task_id")?,
-        version: row.try_get("version")?,
-        lease_epoch: row.try_get("lease_epoch")?,
-        status: row.try_get("status")?,
-        claimed_by: row.try_get("claimed_by")?,
-        lease_expires_at: row.try_get("lease_expires_at")?,
-        initial_activity_deadline_at: row.try_get("initial_activity_deadline_at")?,
-        statement: row.try_get("statement")?,
-        imports: decode_json_vec(&imports_raw)?,
-        depends_on: decode_json_vec(&depends_raw)?,
-        draft_checkpoint: row.try_get("draft_checkpoint")?,
-        planner_guidance: row.try_get("planner_guidance")?,
-        difficulty: row.try_get("difficulty")?,
-        min_tier: row.try_get("min_tier")?,
-        preferred_tier: row.try_get("preferred_tier")?,
-    })
-}
-
-pub(super) async fn current_schedule_policy(
-    db: &mut PgConnection,
-    now: f64,
-) -> Result<SchedulePolicyRecord, DataError> {
-    let row = sqlx::query(SELECT_SCHEDULE_NOTICE)
-        .bind(now)
-        .fetch_optional(db)
-        .await?;
-    let latest = match row {
-        Some(r) => Some(SiteNoticeRecord {
-            id: r.try_get("id")?,
-            action: r.try_get("action")?,
-            task_id: r.try_get("task_id")?,
-            deadline: r.try_get("deadline")?,
-            expires_at: r.try_get("expires_at")?,
-            body: r.try_get("body")?,
-            starts_at: r.try_get("starts_at")?,
-            ..Default::default()
-        }),
-        None => None,
-    };
-    Ok(schedule(latest.as_ref(), now))
-}
-
-pub(super) fn schedule_permits_task(policy: &SchedulePolicyRecord, task_id: &str) -> bool {
-    policy.mode == "normal"
-        || (policy.mode == "focus" && policy.task_id.as_deref() == Some(task_id))
-}
-
-pub(super) fn capped_expiry(policy: &SchedulePolicyRecord, task_id: &str, raw_expiry: f64) -> f64 {
-    match policy.deadline {
-        Some(deadline) if !schedule_permits_task(policy, task_id) => raw_expiry.min(deadline),
-        _ => raw_expiry,
-    }
-}
-
-pub(super) struct ReceiptKey<'a> {
-    pub operation: &'a str,
-    pub member_id: &'a str,
-    pub agent_id: &'a str,
-    pub node_id: &'a str,
-    pub lease_epoch: i32,
-    pub submission_id: &'a str,
-}
-
-pub(super) async fn check_receipt_replay(
-    db: &mut PgConnection,
-    key: &ReceiptKey<'_>,
-    request_digest: &str,
-) -> Result<Option<String>, DataError> {
-    let row = sqlx::query(SELECT_SUBMISSION_RECEIPT)
-        .bind(key.operation)
-        .bind(key.member_id)
-        .bind(key.agent_id)
-        .bind(key.node_id)
-        .bind(key.lease_epoch)
-        .bind(key.submission_id)
-        .fetch_optional(db)
-        .await?;
-    let Some(row) = row else {
-        return Ok(None);
-    };
-    let stored_digest: String = row.try_get("request_digest")?;
-    if stored_digest != request_digest {
-        return Err(DataError::Conflict(
-            "submission_id already used with a different request digest".into(),
-        ));
-    }
-    let result_json: String = row.try_get("result_json")?;
-    Ok(Some(result_json))
-}
-
-pub(super) async fn insert_receipt(
-    db: &mut PgConnection,
-    key: &ReceiptKey<'_>,
-    request_digest: &str,
-    result_json: &str,
-) -> Result<(), DataError> {
-    insert_receipt_with_kept(db, key, request_digest, result_json, None).await
-}
-
-pub(super) async fn insert_receipt_with_kept(
-    db: &mut PgConnection,
-    key: &ReceiptKey<'_>,
-    request_digest: &str,
-    result_json: &str,
-    kept: Option<(&str, i32)>,
-) -> Result<(), DataError> {
-    let (kept_node_id, kept_epoch) = match kept {
-        Some((nid, ep)) => (Some(nid), Some(ep)),
-        None => (None, None),
-    };
-    sqlx::query(INSERT_SUBMISSION_RECEIPT_WITH_KEPT)
-        .bind(key.operation)
-        .bind(key.member_id)
-        .bind(key.agent_id)
-        .bind(key.node_id)
-        .bind(key.lease_epoch)
-        .bind(key.submission_id)
-        .bind(request_digest)
-        .bind(result_json)
-        .bind(kept_node_id)
-        .bind(kept_epoch)
-        .execute(db)
-        .await?;
-    Ok(())
-}
-
-/// Shared SQL constants used across claim, verification, and decomposition submodules.
-const SELECT_SCHEDULE_NOTICE: &str = "
-SELECT id, action, task_id, deadline, expires_at, body, starts_at
-FROM global_notices
-WHERE action <> 'inform' AND revoked_at IS NULL AND starts_at <= $1
-ORDER BY id DESC
-LIMIT 1";
-
-const SELECT_SUBMISSION_RECEIPT: &str = "
-SELECT request_digest, result_json
-FROM submission_receipts
-WHERE operation = $1
-  AND member_id = $2
-  AND agent_id = $3
-  AND node_id = $4
-  AND lease_epoch = $5
-  AND submission_id = $6";
-
-const INSERT_SUBMISSION_RECEIPT_WITH_KEPT: &str = "
-INSERT INTO submission_receipts(
-    operation, member_id, agent_id, node_id, lease_epoch, submission_id,
-    request_digest, result_json, kept_node_id, kept_epoch
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-ON CONFLICT (operation, member_id, agent_id, node_id, lease_epoch, submission_id) DO NOTHING";
-
-// SET expressions see the previous row. A LEASED -> LEASED takeover skips
-// clear_participant_budget, while an OPEN node (including a kept child)
-// must retain any preconfigured budget. Renewal uses a separate UPDATE.
-pub(super) const CAS_CLAIM_NODE: &str = "
-UPDATE nodes
-SET status = 'LEASED',
-    claimed_by = $1,
-    model_id = $2,
-    model_family = $3,
-    harness = $4,
-    harness_version = $5,
-    lease_expires_at = $6,
-    initial_activity_deadline_at = $7,
-    session_deadline_at = CASE WHEN status = 'LEASED' THEN NULL ELSE session_deadline_at END,
-    max_verify_attempts = CASE WHEN status = 'LEASED' THEN NULL ELSE max_verify_attempts END,
-    token_budget = CASE WHEN status = 'LEASED' THEN NULL ELSE token_budget END,
-    verify_attempts_used = CASE WHEN status = 'LEASED' THEN 0 ELSE verify_attempts_used END,
-    lease_epoch = lease_epoch + 1
-WHERE node_id = $8
-  AND version = $9
-  AND lease_epoch = $10
-RETURNING node_id, task_id, version, lease_epoch, status, claimed_by,
-          lease_expires_at, initial_activity_deadline_at, statement, imports,
-          depends_on, draft_checkpoint, planner_guidance, difficulty,
-          min_tier, preferred_tier";
-
-pub(super) const INSERT_CONTRIBUTION_SESSION: &str = "
-INSERT INTO contribution_sessions(
-    task_id, node_id, node_version, lease_epoch, agent_id, member_key,
-    model_id, model_family, harness, harness_version, started_at, last_activity_at, outcome
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11, 'ACTIVE')";
-
-pub(super) const TOUCH_SESSION_ACTIVITY: &str = "
-UPDATE contribution_sessions
-SET last_activity_at = GREATEST(last_activity_at, $1)
-WHERE node_id = $2 AND lease_epoch = $3 AND outcome = 'ACTIVE'";
-
-pub(super) const CLOSE_SESSION_ON_TERMINAL: &str = "
-UPDATE contribution_sessions
-SET outcome = $1,
-    last_activity_at = GREATEST(last_activity_at, $2),
-    ended_at = $2,
-    active_seconds = GREATEST(0.0, GREATEST(last_activity_at, $2) - started_at),
-    reported_input_tokens = reported_input_tokens + $3::bigint,
-    reported_output_tokens = reported_output_tokens + $4::bigint,
-    reported_total_tokens = reported_total_tokens + $5::bigint
-WHERE node_id = $6 AND lease_epoch = $7 AND outcome = 'ACTIVE'";

@@ -77,7 +77,12 @@ impl PgFixture {
         let tracker = Arc::new(PresenceTracker::default());
         let mcp = McpService::new(
             repo.clone(),
-            McpConfig::default().with_presence_tracker(tracker.clone()),
+            McpConfig::default()
+                .with_presence_tracker(tracker.clone())
+                .with_planner_tools(Arc::new(pm_service::mcp::RepositoryPlannerTools::new(
+                    repo.clone(),
+                    "lean",
+                ))),
         );
         let system = PgSystemRepository::new(pool.clone(), runtime_info());
         let live = LiveService::new(
@@ -251,7 +256,7 @@ async fn pg_pure_ping_never_writes_member_presence_or_extends_leases() {
     fx.call_tool(
         "Ada",
         "claim_node",
-        json!({"node_id": "n-ping", "agent_id": "Ada:1"}),
+        json!({"node_id": "n-ping", "agent_id": "Ada:1", "model_id": "gpt-6.2-astra"}),
         T0,
     )
     .await;
@@ -326,7 +331,7 @@ async fn pg_lease_idle_over_300s_handshake_ttl_and_work_window_lifecycle() {
     fx.call_tool(
         "Ada",
         "claim_node",
-        json!({"node_id": "n-lease", "agent_id": "Ada:1"}),
+        json!({"node_id": "n-lease", "agent_id": "Ada:1", "model_id": "gpt-6.2-astra"}),
         T0,
     )
     .await;
@@ -680,7 +685,7 @@ async fn pg_failed_renew_empty_claim_poll_and_rejections_do_not_mark_working() {
         .rpc(
             "Poller",
             "tools/call",
-            json!({"name":"claim_node","arguments":{}}),
+            json!({"name":"claim_node","arguments":{"model_id":"gpt-6-luna"}}),
             T0 + 40.0,
         )
         .await;

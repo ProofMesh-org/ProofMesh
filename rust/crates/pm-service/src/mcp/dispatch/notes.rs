@@ -176,7 +176,11 @@ mod tests {
 
     #[async_trait::async_trait]
     impl NodeWriteRepository for NoteTestRepo {
-        async fn claim_node(&self, _: &ClaimNodeRequest) -> Result<ClaimedNodeLease, DataError> {
+        async fn claim_node(
+            &self,
+            _: &ClaimNodeRequest,
+            _: &pm_data::SkeletonEligibility<'_>,
+        ) -> Result<ClaimedNodeLease, DataError> {
             unused()
         }
         async fn claim_next_node(
@@ -196,7 +200,13 @@ mod tests {
         ) -> Result<Option<LeaseStatusRecord>, DataError> {
             unused()
         }
-        async fn list_open_nodes(&self, _: &str, _: f64) -> Result<Vec<OpenNodeItem>, DataError> {
+        async fn list_open_nodes_page(
+            &self,
+            _: &str,
+            _: f64,
+            _: Option<&str>,
+            _: Option<i64>,
+        ) -> Result<Vec<OpenNodeItem>, DataError> {
             unused()
         }
         async fn list_active_leases(

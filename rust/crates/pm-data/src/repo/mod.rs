@@ -4,7 +4,6 @@ mod auth;
 mod cluster;
 mod contribution;
 mod external_verifier;
-mod goldbach;
 mod live_cache;
 mod merge;
 pub use merge::{MergeLockGuard, MergeNode, MergeRetryRecord, MergeTask, MergeTaskRepository};
@@ -19,17 +18,16 @@ pub use account::{AccountAdminRepository, SchemaMigrationRepository};
 pub use auth::AuthRepository;
 pub use cluster::ClusterRepository;
 pub use external_verifier::ExternalVerifierRepository;
-pub use goldbach::{
-    GoldbachCandidate, GoldbachCreditRow, GoldbachEvidenceRepository, GoldbachReadRepository,
-    GoldbachTaskSnapshot,
-};
+/// Service policy evaluated against the locked node's task receipts for C/U claims.
+pub type SkeletonEligibility<'a> = dyn Fn(&SkeletonHoleReceipt) -> bool + Send + Sync + 'a;
+
 pub use nodes::{McpProverRepository, McpReadRepository, NodeWriteRepository};
 pub use planner::{PlannerWriteRepository, RuntimeSettingsRepository};
 use pm_domain::*;
 pub use projects::ProjectRepository;
 use rows::DecodeRow;
 use sqlx::{postgres::PgArguments, query::Query, PgConnection, Postgres};
-pub use tasks::TaskRepository;
+pub use tasks::{TaskCreditRow, TaskRepository};
 
 #[derive(Debug, Clone)]
 pub struct PgRepositories {

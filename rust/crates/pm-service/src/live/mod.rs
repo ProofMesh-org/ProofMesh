@@ -1,27 +1,38 @@
 //! Dashboard snapshots, model catalogue and broadcast feeds.
 mod contribution;
-pub use contribution::settlement_weights;
 mod import_evidence;
-pub use import_evidence::{LivePoolImportEvidence, WorkerImportState};
 mod leaderboard;
-pub(crate) use leaderboard::leaderboard_with_context;
-pub use leaderboard::LeaderboardContext;
+mod notices;
 mod presence;
+mod redact;
 mod snapshot;
+mod tier_catalog;
+mod tier_resolver;
 pub mod tiers;
 mod verifiers;
+
+pub use contribution::settlement_weights;
+pub use import_evidence::{LivePoolImportEvidence, WorkerImportState};
+pub(crate) use leaderboard::leaderboard_with_context;
+pub use leaderboard::LeaderboardContext;
+pub(crate) use redact::scrub;
+pub use snapshot::{snapshot_etag, LiveSnapshot};
+pub use tier_catalog::ModelTierCatalog;
+pub use tier_resolver::{ModelTierResolver, TierSnapshot};
+pub use verifiers::{verifiers_etag, ExternalVerifierPoolClient, ExternalVerifierPoolConfig};
+
 use crate::{
     auth::{AuthContext, ReadRoute, StaticTokenConfig},
     DefaultHostService, HostService,
 };
+use notices::schedule;
 use pm_data::{ClusterRepository, DataError, SystemRepository};
-use pm_domain::{ClusterLiveRaw, DomainError, RuntimeInfo, SchedulePolicyRecord};
+use pm_domain::{ClusterLiveRaw, DomainError, RuntimeInfo};
+use redact::{decimal_round, redact};
 use serde_json::{json, Value};
-pub use snapshot::{snapshot_etag, LiveSnapshot};
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use tiers::{tier_catalog_payload, TierConfig};
-pub use verifiers::{verifiers_etag, ExternalVerifierPoolClient, ExternalVerifierPoolConfig};
+use tiers::TierConfig;
 
 /// Optional sections of the live dashboard. The default wire view includes both.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,33 +44,13 @@ pub enum LiveSections {
     },
 }
 
-/// The HTTP and MCP readers share the host's rules and redaction inputs.
-#[derive(Clone, Default)]
-pub struct ModelTierCatalog {
-    tiers: Arc<TierConfig>,
-    secrets: Arc<[String]>,
-}
-
-impl std::fmt::Debug for ModelTierCatalog {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ModelTierCatalog")
-            .field("tier_overrides_len", &self.tiers.tier_overrides.len())
-            .field(
-                "member_tier_overrides_len",
-                &self.tiers.member_tier_overrides.len(),
-            )
-            .finish()
-    }
-}
-
 pub struct LiveService<R, S> {
     pub(crate) evidence: std::sync::Arc<dyn crate::workbench::ImportEvidence>,
     repo: R,
     system: DefaultHostService<S>,
-    tiers: Arc<TierConfig>,
+    tier_resolver: Arc<ModelTierResolver>,
     secrets: Arc<[String]>,
     public_dashboard: bool,
-    tier_summary: Value,
     verifier_pool_summary: Option<ExternalVerifierPoolConfig>,
     verifier_pool_trusted: Vec<(String, String)>,
     verifier_pool: Option<Arc<verifiers::ExternalVerifierPoolClient>>,
@@ -67,6 +58,20 @@ pub struct LiveService<R, S> {
 }
 impl<R, S> LiveService<R, S> {
     pub fn new(repo: R, system: S, config: &StaticTokenConfig, tiers: TierConfig) -> Self {
+        Self::new_with_resolver(
+            repo,
+            system,
+            config,
+            Arc::new(ModelTierResolver::new(tiers)),
+        )
+    }
+
+    pub(crate) fn new_with_resolver(
+        repo: R,
+        system: S,
+        config: &StaticTokenConfig,
+        tier_resolver: Arc<ModelTierResolver>,
+    ) -> Self {
         let mut secrets: Vec<_> = config
             .members
             .keys()
@@ -79,8 +84,7 @@ impl<R, S> LiveService<R, S> {
             evidence: std::sync::Arc::new(crate::workbench::BaseImportsOnly),
             repo,
             system: DefaultHostService::new(system),
-            tier_summary: tiers::summary(&tiers.tier_overrides),
-            tiers: Arc::new(tiers),
+            tier_resolver,
             secrets: secrets.into(),
             public_dashboard: config.public_dashboard,
             verifier_pool_summary: None,
@@ -170,63 +174,16 @@ impl<R, S> LiveService<R, S> {
 
     pub fn model_tier_catalog(&self) -> ModelTierCatalog {
         ModelTierCatalog {
-            tiers: self.tiers.clone(),
+            resolver: self.tier_resolver.clone(),
             secrets: self.secrets.clone(),
         }
     }
-}
 
-impl ModelTierCatalog {
-    /// A nonempty list is essential: the repository interprets an empty
-    /// list as unrestricted. U and C share the minimum rank.
-    pub(crate) fn eligible_minima(
-        &self,
-        auth: &AuthContext,
-        model_id: &str,
-    ) -> Result<Vec<String>, DomainError> {
-        let model = self.checked_model(model_id)?;
-        let tier = self.tiers.tier_for(
-            &model,
-            auth.member_id.as_deref().filter(|_| auth.authenticated()),
-        );
-        Ok(["C", "B", "A", "S"]
-            .into_iter()
-            .filter(|minimum| tiers::tier_rank(minimum) <= tiers::tier_rank(&tier))
-            .map(str::to_owned)
-            .collect())
-    }
-
-    fn checked_model(&self, id: &str) -> Result<String, DomainError> {
-        let normalized = tiers::normalize_model_id(id)?;
-        if self.contains_credential(id) {
-            return Err(DomainError::BadRequest("invalid model_id".into()));
-        }
-        Ok(normalized)
-    }
-
-    pub(crate) fn contains_credential(&self, text: &str) -> bool {
-        scrub(text, &self.secrets) != text
-    }
-
-    // Each transport authorizes the caller separately. Prover instances may
-    // use the MCP tool even though they cannot access dashboard routes.
-    pub(crate) fn query(
-        &self,
-        auth: &AuthContext,
-        model_id: Option<&str>,
-    ) -> Result<Value, DomainError> {
-        let rules = self
-            .tiers
-            .rules(auth.member_id.as_deref().filter(|_| auth.authenticated()));
-        let mut value = tier_catalog_payload(&rules);
-        if let Some(id) = model_id {
-            let normalized = self.checked_model(id)?;
-            value["classification"] = tiers::classify_model(&normalized, &rules);
-        }
-        redact(&mut value, &self.secrets);
-        Ok(value)
+    pub fn tier_snapshot(&self) -> Arc<TierSnapshot> {
+        self.tier_resolver.snapshot()
     }
 }
+
 impl<R, S: SystemRepository> LiveService<R, S> {
     pub fn runtime(&self) -> Result<RuntimeInfo, DomainError> {
         self.system.runtime()
@@ -246,137 +203,6 @@ impl<R: ClusterRepository, S> LiveService<R, S> {
             .maintenance()
             .await
             .map_err(DataError::into_domain)
-    }
-
-    pub async fn broadcasts_overview(&self, now: f64) -> Result<Value, DomainError> {
-        let raw = self
-            .repo
-            .broadcasts_overview(now)
-            .await
-            .map_err(DataError::into_domain)?;
-        Ok(verifiers::project_broadcasts_overview(raw, &self.secrets))
-    }
-
-    pub async fn site_notices(
-        &self,
-        auth: &AuthContext,
-        now: f64,
-        site_only: bool,
-        audience_filter: Option<&str>,
-    ) -> Result<Value, DomainError> {
-        self.authorize(
-            auth,
-            if site_only {
-                ReadRoute::SiteNotices
-            } else {
-                ReadRoute::Notices
-            },
-        )?;
-        let audience = if site_only { "human" } else { "agent" };
-        if audience_filter.is_some_and(|a| a != audience) {
-            return Err(DomainError::BadRequest(
-                "invalid audience for notice feed".into(),
-            ));
-        }
-        self.notice_page(auth, now, site_only, None, None).await
-    }
-
-    pub async fn notice_page(
-        &self,
-        auth: &AuthContext,
-        now: f64,
-        site_only: bool,
-        after_id: Option<&str>,
-        unread: Option<&str>,
-    ) -> Result<Value, DomainError> {
-        self.authorize(
-            auth,
-            if site_only {
-                ReadRoute::SiteNotices
-            } else {
-                ReadRoute::Notices
-            },
-        )?;
-        let unread_only = match unread.unwrap_or("0") {
-            "1" => true,
-            "0" => false,
-            _ => return Err(DomainError::BadRequest("unread must be 0 or 1".into())),
-        };
-        let cursor = after_id
-            .unwrap_or("0")
-            .parse::<i64>()
-            .ok()
-            .filter(|v| *v >= 0)
-            .ok_or_else(|| DomainError::BadRequest("invalid cursor".into()))?;
-        let audience = if site_only { "human" } else { "agent" };
-        self.notice_feed(
-            now,
-            pm_domain::NoticeFeedQuery {
-                audience: audience.into(),
-                public_only: !auth.authenticated(),
-                latest: site_only && after_id.is_none(),
-                after_id: cursor,
-                unread_only,
-                member: auth.member_id.clone(),
-                record_delivery: false,
-            },
-        )
-        .await
-    }
-
-    pub async fn prover_broadcasts(&self, agent_id: &str, now: f64) -> Result<Value, DomainError> {
-        self.notice_feed(
-            now,
-            pm_domain::NoticeFeedQuery {
-                audience: "agent".into(),
-                public_only: false,
-                latest: true,
-                after_id: 0,
-                unread_only: true,
-                member: Some(agent_id.into()),
-                record_delivery: true,
-            },
-        )
-        .await
-    }
-
-    async fn notice_feed(
-        &self,
-        now: f64,
-        query: pm_domain::NoticeFeedQuery,
-    ) -> Result<Value, DomainError> {
-        let site_only = query.audience == "human";
-        let mut entries = self
-            .repo
-            .notice_feed(now, &query)
-            .await
-            .map_err(DataError::into_domain)?;
-        let cursor = entries.iter().map(|n| n.id).max().unwrap_or(query.after_id);
-        if !site_only {
-            entries.sort_by_key(|n| n.id)
-        }
-        let notices: Vec<_> = entries
-            .into_iter()
-            .map(|n| {
-                json!({
-                    "id": n.id, "body": n.body, "level": n.level, "action": n.action,
-                    "task_id": n.task_id, "starts_at": n.starts_at, "expires_at": n.expires_at,
-                    "deadline": n.deadline,
-                })
-            })
-            .collect();
-        let mut result = json!({"notices":notices,"next_cursor":cursor});
-        if !site_only {
-            result["schedule"] = schedule(
-                &self
-                    .repo
-                    .schedule_policy(now)
-                    .await
-                    .map_err(DataError::into_domain)?,
-            );
-        }
-        redact(&mut result, &self.secrets);
-        Ok(result)
     }
 }
 
@@ -511,25 +337,6 @@ impl<R: ClusterRepository, S: SystemRepository> LiveService<R, S> {
         })
     }
 
-    /// Cross-task leaderboard for `GET /api/leaderboard` (#416 E).
-    ///
-    /// The retired readable surface of `service.get_leaderboard`: task counts,
-    /// the live member/model/harness breakdowns and the acknowledgment Markdown,
-    /// built from the same contribution projection the dashboard uses. The
-    /// route layer gates authentication; the payload itself is role-independent.
-    pub async fn leaderboard(
-        &self,
-        now: f64,
-        online_window_seconds: f64,
-    ) -> Result<Value, DomainError> {
-        leaderboard_with_context(
-            &self.repo,
-            &self.leaderboard_context(online_window_seconds),
-            now,
-        )
-        .await
-    }
-
     /// Bounded verifier pool health summary for `GET /api/verifiers` (#1003).
     pub async fn cluster_verifiers(
         &self,
@@ -575,287 +382,5 @@ impl<R: ClusterRepository, S: SystemRepository> LiveService<R, S> {
     }
 }
 
-fn schedule(policy: &SchedulePolicyRecord) -> Value {
-    if policy.generation == 0 {
-        json!({"generation":0,"mode":"normal","task_id":null,"deadline":null})
-    } else {
-        json!(policy)
-    }
-}
-
-pub(crate) fn scrub(text: &str, secrets: &[String]) -> String {
-    let mut rest = text;
-    let mut out = String::new();
-    while !rest.is_empty() {
-        let matched = secrets
-            .iter()
-            .find(|key| rest.starts_with(key.as_str()))
-            .map(String::len)
-            .or_else(|| {
-                [
-                    "pmi_",
-                    "pm_device_",
-                    "pm_dev_",
-                    "pm_setup_",
-                    "pm_recovery_",
-                    "pm_web_",
-                    "pm_inst_",
-                    "pm_agent_",
-                    "pmt_",
-                    "pmx_",
-                    "pm_",
-                ]
-                .iter()
-                .find_map(|prefix| {
-                    let len = if *prefix == "pmi_" { 24 } else { 43 };
-                    let suffix = rest.strip_prefix(prefix)?.as_bytes().get(..len)?;
-                    suffix
-                        .iter()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-                        .then_some(prefix.len() + len)
-                })
-            });
-        if let Some(len) = matched {
-            out.push_str("[redacted]");
-            rest = &rest[len..]
-        } else {
-            let c = rest.chars().next().expect("nonempty remainder");
-            out.push(c);
-            rest = &rest[c.len_utf8()..];
-        }
-    }
-    out
-}
-pub(super) fn redact(value: &mut Value, secrets: &[String]) {
-    match value {
-        Value::String(s) => *s = scrub(s, secrets),
-        Value::Array(a) => a.iter_mut().for_each(|v| redact(v, secrets)),
-        Value::Object(o) => o.values_mut().for_each(|v| redact(v, secrets)),
-        _ => (),
-    }
-}
-
-// Decimal formatting rounds the original binary float, matching Python round(x, n).
-fn decimal_round(value: f64, places: usize) -> f64 {
-    format!("{value:.places$}")
-        .parse()
-        .expect("formatted float")
-}
-
 #[cfg(test)]
-mod live_tests {
-    use super::*;
-
-    struct StubClusterRepo;
-
-    #[async_trait::async_trait]
-    impl ClusterRepository for StubClusterRepo {
-        async fn health_check(&self) -> Result<(), DataError> {
-            Ok(())
-        }
-        async fn maintenance(&self) -> Result<pm_domain::MaintenanceState, DataError> {
-            Ok(pm_domain::MaintenanceState::default())
-        }
-        async fn schedule_policy(&self, _now: f64) -> Result<SchedulePolicyRecord, DataError> {
-            Ok(SchedulePolicyRecord::default())
-        }
-        async fn notice_feed(
-            &self,
-            _now: f64,
-            _query: &pm_domain::NoticeFeedQuery,
-        ) -> Result<Vec<pm_domain::SiteNoticeRecord>, DataError> {
-            Ok(Vec::new())
-        }
-        async fn cluster_live_snapshot(
-            &self,
-            _now: f64,
-            _online_window_seconds: f64,
-        ) -> Result<ClusterLiveRaw, DataError> {
-            Ok(ClusterLiveRaw::default())
-        }
-        async fn live_projection_with_details(
-            &self,
-            _now: f64,
-            _online_window_seconds: f64,
-            _private: bool,
-            _task_details: bool,
-        ) -> Result<ClusterLiveRaw, DataError> {
-            let mut raw = ClusterLiveRaw::default();
-            raw.contributions.nodes.push(pm_domain::ContributionNode {
-                node_id: "leaf".into(),
-                contributor: Some("PrivateHandle".into()),
-                difficulty: "hard".into(),
-                status: "VERIFIED".into(),
-                ..Default::default()
-            });
-            Ok(raw)
-        }
-        async fn dispatch_tasks(
-            &self,
-            _backend: &str,
-        ) -> Result<Vec<pm_domain::DispatchTaskRow>, DataError> {
-            Ok(Vec::new())
-        }
-        async fn dispatch_nodes(
-            &self,
-            _task_id: &str,
-            _now: f64,
-        ) -> Result<Vec<pm_domain::DispatchNodeRow>, DataError> {
-            Ok(Vec::new())
-        }
-        async fn negative_cache_families(
-            &self,
-            _task_id: &str,
-        ) -> Result<Vec<(String, String)>, DataError> {
-            Ok(Vec::new())
-        }
-        async fn skeleton_holes(
-            &self,
-            _task_id: &str,
-        ) -> Result<Vec<pm_domain::SkeletonHoleReceipt>, DataError> {
-            Ok(Vec::new())
-        }
-        async fn broadcasts_overview(
-            &self,
-            _now: f64,
-        ) -> Result<pm_domain::BroadcastOverviewRaw, DataError> {
-            Ok(pm_domain::BroadcastOverviewRaw {
-                schedule: SchedulePolicyRecord::default(),
-                notices: Vec::new(),
-                leases: Vec::new(),
-            })
-        }
-    }
-
-    #[tokio::test]
-    async fn live_service_surfaces_external_verifiers_with_privacy_boundary() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let body = r#"{"online_workers":1,"ready_workers":1,"busy_workers":0,"queued_jobs":2,"workers":[{"worker_id":"draft-abc123","display_name":"home-lean-01","member_id":"Crescent12138","ready":true,"busy":false,"jobs_completed":4,"last_seen":1700000110}]}"#;
-        tokio::spawn(async move {
-            loop {
-                let Ok((mut sock, _)) = listener.accept().await else {
-                    break;
-                };
-                let mut buf = [0u8; 4096];
-                let _ = sock.read(&mut buf).await;
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = sock.write_all(resp.as_bytes()).await;
-            }
-        });
-
-        let info = RuntimeInfo {
-            service: pm_domain::SERVICE_NAME.to_string(),
-            version: pm_domain::HOST_VERSION.to_string(),
-            api_mode: "headless".to_string(),
-            database_backend: "postgresql".to_string(),
-            backend: "lean".to_string(),
-            verifier_mode: "remote".to_string(),
-            public_dashboard: true,
-            auth_required: true,
-            github_login: false,
-            endpoints: pm_domain::RuntimeEndpoints::default(),
-        };
-        let cfg = StaticTokenConfig {
-            public_dashboard: true,
-            ..Default::default()
-        };
-        let svc = LiveService::new(
-            StubClusterRepo,
-            pm_data::MockSystemRepository::new(info),
-            &cfg,
-            TierConfig::default(),
-        )
-        .with_verifier_pool(ExternalVerifierPoolConfig {
-            url: format!("http://{addr}"),
-            token: Some("draft-pool-secret-0123456789abcdef".into()),
-        });
-
-        let anon = AuthContext::default();
-        let admin = AuthContext {
-            member_id: Some("Ops".into()),
-            roles: BTreeSet::from(["admin".into()]),
-            primary_role: Some("admin".into()),
-            ..Default::default()
-        };
-
-        let online_only = svc
-            .cluster_live_sections(
-                &anon,
-                1700000120.0,
-                true,
-                Some(1700000000.0),
-                300.0,
-                LiveSections::Online,
-            )
-            .await
-            .unwrap();
-        assert_eq!(online_only.payload["online"]["total_nodes"], 1);
-
-        let public_snap = svc
-            .cluster_live(&anon, 1700000120.0, true, Some(1700000000.0), 300.0)
-            .await
-            .unwrap();
-        assert_eq!(public_snap.payload["online"]["total_nodes"], 1);
-        assert_eq!(public_snap.payload["online"]["role_counts"]["verifier"], 1);
-        assert_eq!(
-            public_snap.payload["online"]["verifiers"]["online_workers"],
-            1
-        );
-        assert_eq!(
-            public_snap.payload["online"]["verifiers"]["jobs"]["QUEUED"],
-            2
-        );
-        assert_eq!(public_snap.payload["leaderboards"]["verifiers"], json!([]));
-        assert_eq!(public_snap.payload["leaderboards"]["members"], json!([]));
-        let private = svc
-            .cluster_live(&admin, 1700000120.0, false, None, 300.0)
-            .await
-            .unwrap();
-        let rows = &private.payload["leaderboards"]["members"];
-        assert_eq!(rows[0]["member"], "PrivateHandle");
-        assert_ne!(public_snap.etag, private.etag);
-        let public_json = public_snap.payload.to_string();
-        assert!(!public_json.contains("draft-abc123"));
-        assert!(!public_json.contains("home-lean-01"));
-        assert!(!public_json.contains("Crescent12138"));
-
-        let admin_live = svc
-            .admin_live_summary(&admin, 1700000120.0, Some(1700000000.0), 300.0)
-            .await
-            .unwrap();
-        let admin_workers = admin_live["workers"].as_array().unwrap();
-        assert_eq!(admin_workers.len(), 1);
-        assert_eq!(admin_workers[0]["worker_id"], "draft-abc123");
-        assert_eq!(admin_workers[0]["display_name"], "home-lean-01");
-        assert_eq!(admin_workers[0]["member_id"], "Crescent12138");
-        assert!(admin_workers[0].get("hardware").is_none());
-
-        let pool = svc.cluster_verifiers(&admin, 1700000120.0).await.unwrap();
-        assert_eq!(pool.payload["online_workers"], 1);
-        assert_eq!(pool.payload["total_workers"], 1);
-        assert_eq!(pool.payload["jobs"]["QUEUED"], 2);
-        let health = svc.health_for(&admin).await.unwrap();
-        assert_eq!(health["planner_can_approve_replan"], true);
-        assert_eq!(health["allow_agent_approve_replan"], false);
-        let workers = pool.payload["workers"].as_array().unwrap();
-        assert_eq!(workers.len(), 1);
-        assert_eq!(workers[0]["worker_id"], "draft-abc123");
-        assert_eq!(workers[0]["display_name"], "home-lean-01");
-        assert_eq!(workers[0]["member_id"], "Crescent12138");
-        assert_eq!(workers[0]["jobs_completed"], 4);
-
-        let own = svc.member_verifiers("crescent12138").await;
-        assert_eq!(own.len(), 1);
-        assert_eq!(own[0]["worker_id"], "draft-abc123");
-        assert_eq!(own[0]["display_name"], "home-lean-01");
-        assert!(own[0].get("hardware").is_none());
-        assert!(svc.member_verifiers("someone-else").await.is_empty());
-    }
-}
+mod tests;

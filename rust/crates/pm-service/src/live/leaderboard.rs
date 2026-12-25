@@ -2,19 +2,22 @@
 
 use super::contribution::{aggregate, Boards};
 use super::presence::online_member_keys_for_presence;
+use super::redact::redact;
+use super::tier_resolver::ModelTierResolver;
 use super::tiers::TierConfig;
-use super::{redact, LiveService};
-use pm_data::{ClusterRepository, DataError};
+use super::LiveService;
+use pm_data::{ClusterRepository, DataError, SystemRepository};
 use pm_domain::DomainError;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-/// Shared leaderboard configuration, redaction secrets, and live presence tracker
-/// so HTTP `GET /api/leaderboard` and MCP `get_leaderboard` produce identical,
-/// redacted projections without coupling MCP to `SystemRepository`.
+/// Shared leaderboard configuration, hot-reloaded tier resolver, redaction
+/// secrets, and live presence tracker so HTTP `GET /api/leaderboard` and MCP
+/// `get_leaderboard` produce identical, redacted projections without coupling
+/// MCP to `SystemRepository`.
 #[derive(Clone)]
 pub struct LeaderboardContext {
-    tiers: Arc<TierConfig>,
+    tier_resolver: Arc<ModelTierResolver>,
     secrets: Arc<[String]>,
     presence: Arc<crate::presence::PresenceTracker>,
     online_window_seconds: f64,
@@ -23,7 +26,7 @@ pub struct LeaderboardContext {
 impl Default for LeaderboardContext {
     fn default() -> Self {
         Self {
-            tiers: Arc::new(TierConfig::default()),
+            tier_resolver: Arc::new(ModelTierResolver::new(TierConfig::default())),
             secrets: Arc::from([]),
             presence: Arc::new(crate::presence::PresenceTracker::default()),
             online_window_seconds: 300.0,
@@ -33,8 +36,9 @@ impl Default for LeaderboardContext {
 
 impl std::fmt::Debug for LeaderboardContext {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let tier_overrides_len = self.tier_resolver.snapshot().config.tier_overrides.len();
         f.debug_struct("LeaderboardContext")
-            .field("tier_overrides_len", &self.tiers.tier_overrides.len())
+            .field("tier_overrides_len", &tier_overrides_len)
             .field("secrets_len", &self.secrets.len())
             .field("online_window_seconds", &self.online_window_seconds)
             .finish()
@@ -44,11 +48,32 @@ impl std::fmt::Debug for LeaderboardContext {
 impl<R, S> LiveService<R, S> {
     pub fn leaderboard_context(&self, online_window_seconds: f64) -> LeaderboardContext {
         LeaderboardContext {
-            tiers: self.tiers.clone(),
+            tier_resolver: self.tier_resolver.clone(),
             secrets: self.secrets.clone(),
             presence: self.presence.clone(),
             online_window_seconds,
         }
+    }
+}
+
+impl<R: ClusterRepository, S: SystemRepository> LiveService<R, S> {
+    /// Cross-task leaderboard for `GET /api/leaderboard` (#416 E).
+    ///
+    /// The retired readable surface of `service.get_leaderboard`: task counts,
+    /// the live member/model/harness breakdowns and the acknowledgment Markdown,
+    /// built from the same contribution projection the dashboard uses. The
+    /// route layer gates authentication; the payload itself is role-independent.
+    pub async fn leaderboard(
+        &self,
+        now: f64,
+        online_window_seconds: f64,
+    ) -> Result<Value, DomainError> {
+        leaderboard_with_context(
+            &self.repo,
+            &self.leaderboard_context(online_window_seconds),
+            now,
+        )
+        .await
     }
 }
 
@@ -64,10 +89,11 @@ pub(crate) async fn leaderboard_with_context<R: ClusterRepository>(
         .await
         .map_err(DataError::into_domain)?;
     let online_keys = online_member_keys_for_presence(&ctx.presence, &raw, now);
+    let tier_snapshot = ctx.tier_resolver.snapshot();
     let report = aggregate(
         &raw.contributions,
         &online_keys,
-        &ctx.tiers.tier_overrides,
+        &tier_snapshot.config.tier_overrides,
         Boards::Full,
     )?;
     let leaderboards = report.leaderboards;
@@ -90,7 +116,7 @@ pub(crate) async fn leaderboard_with_context<R: ClusterRepository>(
 
 /// Retired `service.member_markdown` + `get_leaderboard` assembly, verbatim:
 /// the board header plus one indented line per member, or the empty-board line.
-fn leaderboard_markdown(members: &Value) -> String {
+pub(super) fn leaderboard_markdown(members: &Value) -> String {
     let mut lines: Vec<String> = Vec::new();
     if let Some(rows) = members.as_array() {
         for row in rows {
@@ -138,62 +164,10 @@ mod tests {
     use super::*;
     use crate::auth::StaticTokenConfig;
     use pm_domain::{
-        BroadcastOverviewRaw, ClusterLiveRaw, ContributionNode, DispatchNodeRow, DispatchTaskRow,
+        BroadcastOverviewRaw, ClusterLiveRaw, ContributionNode, DispatchReadBatch, DispatchTaskRow,
         MaintenanceState, NoticeFeedQuery, RuntimeEndpoints, RuntimeInfo, SchedulePolicyRecord,
-        SiteNoticeRecord, SkeletonHoleReceipt,
+        SiteNoticeRecord,
     };
-
-    fn member_row(member: &str, total: f64, share: f64) -> Value {
-        json!({
-            "member": member,
-            "total_score": total,
-            "share_pct": share,
-            "verified_leaves": 3,
-            "accepted_decompositions": 1,
-            "assisted_handoffs": 2,
-            "useful_replan_triggers": 0,
-            "research_events": 4,
-            "research_self_reported_tokens": 1000,
-            "active_minutes": 12.5,
-            "self_reported_tokens": 20000,
-        })
-    }
-
-    #[test]
-    fn board_renders_the_retired_member_line() {
-        let members = json!([member_row("Ada", 14.0, 87.5)]);
-        let board = leaderboard_markdown(&members);
-        assert!(board.starts_with("### ProofMesh leaderboard\n\n"));
-        assert!(board.contains(
-            "    Ada | 14.00 pts (87.5%) | 3 leaves, 1 decompositions, 2 handoffs, 0 replan triggers | 4 exploration events (1000 exploration tokens) | 12.50 active min [SERVER-MEASURED] | 20000 tokens [SELF-REPORTED]"
-        ));
-    }
-
-    #[test]
-    fn markdown_matches_wide_json_counts() {
-        let amount = (1u128 << 64) + 7;
-        let mut member = member_row("Ada", 14., 100.);
-        member["self_reported_tokens"] = json!(amount);
-        member["research_self_reported_tokens"] = json!(amount - 1);
-        let board = leaderboard_markdown(&json!([member]));
-        assert!(board.contains(&format!("{amount} tokens [SELF-REPORTED]")));
-        assert!(board.contains(&format!("{} exploration tokens", amount - 1)));
-    }
-
-    #[test]
-    fn empty_board_says_so() {
-        assert_eq!(
-            leaderboard_markdown(&json!([])),
-            "### ProofMesh leaderboard\n\nNo contributions yet."
-        );
-        assert!(leaderboard_markdown(&Value::Null).contains("No contributions yet."));
-    }
-
-    #[test]
-    fn member_names_get_the_legacy_whitespace_treatment() {
-        let members = json!([member_row("  Ada   Lovelace ", 1.0, 1.0)]);
-        assert!(leaderboard_markdown(&members).contains("    Ada Lovelace |"));
-    }
 
     struct SecretLeaderboardRepo {
         secret: String,
@@ -246,24 +220,14 @@ mod tests {
         async fn dispatch_tasks(&self, _backend: &str) -> Result<Vec<DispatchTaskRow>, DataError> {
             Ok(Vec::new())
         }
-        async fn dispatch_nodes(
+        async fn dispatch_read_batch(
             &self,
-            _task_id: &str,
+            _task_ids: &[String],
             _now: f64,
-        ) -> Result<Vec<DispatchNodeRow>, DataError> {
-            Ok(Vec::new())
-        }
-        async fn negative_cache_families(
-            &self,
-            _task_id: &str,
-        ) -> Result<Vec<(String, String)>, DataError> {
-            Ok(Vec::new())
-        }
-        async fn skeleton_holes(
-            &self,
-            _task_id: &str,
-        ) -> Result<Vec<SkeletonHoleReceipt>, DataError> {
-            Ok(Vec::new())
+            _include_failures: bool,
+            _include_holes: bool,
+        ) -> Result<DispatchReadBatch, DataError> {
+            Ok(DispatchReadBatch::default())
         }
         async fn broadcasts_overview(&self, _now: f64) -> Result<BroadcastOverviewRaw, DataError> {
             Ok(BroadcastOverviewRaw {
