@@ -64,7 +64,10 @@ DEV 通道默认只验收。维护者确认预发发布窗口后，可将仓库 
 
 #### Watchtower 可选自动升级安全边界
 
-- 默认关闭；仅在用户显式传入 `--auto-upgrade` 或交互确认 `y`（默认 `N`）时生成 `participant.auto-upgrade.yml`。`.dev` 构建禁止启用自动升级。
+- **正式渠道的 Client 安装器新装 Verifier 时默认启用自动升级**。启用时生成 `participant.auto-upgrade.yml`，覆盖基础模板中的固定镜像，跟踪 `participant-v3` 并启动 Watchtower。单独使用基础模板仍为固定版本。
+- 若要固定版本，安装时传入 `--no-auto-upgrade`（PowerShell 安装脚本用 `-NoAutoUpgrade`）。显式开启用 `--auto-upgrade`（PowerShell 用 `-AutoUpgrade`）。两种开关均跳过询问。DEV 客户端或 `participant-v3-dev-*` 镜像只支持固定版本，拒绝开启自动升级。
+- 正式渠道未指定开关时，交互提示为 `[Y/n]`。回车或 EOF 会启用自动升级，即使之前使用固定版本。输入 `n` 或 `no` 可关闭。
+- 正式渠道无终端且未指定开关时按凭据目录判断。有 `participant.auto-upgrade.yml` 则保持开启，只有 `participant.json` 而无该文件则保持关闭。两者均不存在时按新装处理，默认开启。
 - Watchtower 需挂载 `/var/run/docker.sock`（具备等同宿主机 root 级别的 Docker 容器管理权限），因此安装器在开启前必须显式提示该权限风险。
 - 仅监听唯一项目作用域（`WATCHTOWER_SCOPE=<project>` 与同名 label），启用 `WATCHTOWER_LABEL_ENABLE=true`，仅对 `verifier` 设置 `enable=true`，对 Watchtower 自身设置 `enable=false`，不暴露 HTTP API 或任何端口；配置 `WATCHTOWER_POLL_INTERVAL=3600`、`WATCHTOWER_TIMEOUT=780s`、`WATCHTOWER_CLEANUP=true`。
 
