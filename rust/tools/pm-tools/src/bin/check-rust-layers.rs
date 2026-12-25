@@ -128,142 +128,156 @@ fn import_patterns(forbidden: &[&str]) -> Vec<(String, Regex)> {
         .collect()
 }
 
+fn skip_comment(bytes: &[u8], i: usize) -> Option<usize> {
+    let len = bytes.len();
+    if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+        let mut j = i + 2;
+        while j < len && bytes[j] != b'\n' {
+            j += 1;
+        }
+        return Some(j);
+    }
+    if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+        let mut j = i + 2;
+        let mut depth = 1usize;
+        while j < len && depth > 0 {
+            if bytes[j] == b'/' && bytes.get(j + 1) == Some(&b'*') {
+                depth += 1;
+                j += 2;
+            } else if bytes[j] == b'*' && bytes.get(j + 1) == Some(&b'/') {
+                depth -= 1;
+                j += 2;
+            } else {
+                j += 1;
+            }
+        }
+        return Some(j);
+    }
+    None
+}
+
+fn skip_literal(source: &str, i: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let prev_ident = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+
+    // Raw string literal: r#"..."#, br#"..."#, cr#"..."#
+    let raw_start = if bytes[i] == b'r' && !prev_ident {
+        Some(i + 1)
+    } else if matches!(bytes[i], b'b' | b'c') && bytes.get(i + 1) == Some(&b'r') && !prev_ident {
+        Some(i + 2)
+    } else {
+        None
+    };
+    if let Some(mut j) = raw_start {
+        let mut hashes = 0usize;
+        while j < len && bytes[j] == b'#' {
+            hashes += 1;
+            j += 1;
+        }
+        if j < len && bytes[j] == b'"' {
+            j += 1;
+            while j < len {
+                if bytes[j] == b'"' {
+                    let mut close = 0usize;
+                    while close < hashes && bytes.get(j + 1 + close) == Some(&b'#') {
+                        close += 1;
+                    }
+                    if close == hashes {
+                        return Some(j + 1 + hashes);
+                    }
+                }
+                j += 1;
+            }
+            return Some(len);
+        }
+    }
+
+    // Normal / byte / c string literal: "...", b"...", c"..."
+    let str_start = if bytes[i] == b'"' {
+        Some(i + 1)
+    } else if matches!(bytes[i], b'b' | b'c') && bytes.get(i + 1) == Some(&b'"') && !prev_ident {
+        Some(i + 2)
+    } else {
+        None
+    };
+    if let Some(mut j) = str_start {
+        while j < len {
+            if bytes[j] == b'\\' {
+                j += 1;
+                if j < len {
+                    j += source[j..].chars().next().unwrap().len_utf8();
+                }
+                continue;
+            }
+            if bytes[j] == b'"' {
+                return Some(j + 1);
+            }
+            j += 1;
+        }
+        return Some(len);
+    }
+
+    // Char / byte literal (avoid consuming Rust lifetimes like 'a)
+    let char_quote = if bytes[i] == b'\'' {
+        Some(i)
+    } else if bytes[i] == b'b' && bytes.get(i + 1) == Some(&b'\'') && !prev_ident {
+        Some(i + 1)
+    } else {
+        None
+    };
+    if let Some(q) = char_quote {
+        if bytes.get(q + 1) == Some(&b'\\') {
+            let mut j = q + 2;
+            if j < len {
+                j += source[j..].chars().next().unwrap().len_utf8();
+            }
+            while j < len && bytes[j] != b'\'' && bytes[j] != b'\n' {
+                j += 1;
+            }
+            if j < len && bytes[j] == b'\'' {
+                return Some(j + 1);
+            }
+        } else if let Some(ch) = source[q + 1..].chars().next() {
+            let end = q + 1 + ch.len_utf8();
+            if ch != '\'' && ch != '\n' && bytes.get(end) == Some(&b'\'') {
+                return Some(end + 1);
+            }
+        }
+    }
+
+    None
+}
+
 fn strip_comments_and_literals(source: &str) -> String {
     let bytes = source.as_bytes();
     let len = bytes.len();
     let mut out = String::with_capacity(len);
     let mut i = 0;
     while i < len {
-        // Line comment
-        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
-            i += 2;
-            while i < len && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        // Nested block comment
-        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            i += 2;
-            let mut depth = 1usize;
-            while i < len && depth > 0 {
-                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
-                    depth += 1;
-                    i += 2;
-                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    if bytes[i] == b'\n' {
-                        out.push('\n');
-                    }
-                    i += 1;
-                }
-            }
-            out.push(' ');
-            continue;
-        }
-        // Raw string literal: r#"..."# or br#"..."# or cr#"..."#
-        let raw_start = if bytes[i] == b'r' {
-            Some(i + 1)
-        } else if matches!(bytes[i], b'b' | b'c') && bytes.get(i + 1) == Some(&b'r') {
-            Some(i + 2)
-        } else {
-            None
-        };
-        if let Some(mut j) = raw_start {
-            let prev_ident =
-                i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
-            if !prev_ident {
-                let mut hashes = 0usize;
-                while j < len && bytes[j] == b'#' {
-                    hashes += 1;
-                    j += 1;
-                }
-                if j < len && bytes[j] == b'"' {
-                    j += 1;
-                    out.push_str("\"\"");
-                    while j < len {
-                        if bytes[j] == b'"' {
-                            let mut close = 0usize;
-                            while close < hashes && bytes.get(j + 1 + close) == Some(&b'#') {
-                                close += 1;
-                            }
-                            if close == hashes {
-                                j += 1 + hashes;
-                                break;
-                            }
-                        }
-                        if bytes[j] == b'\n' {
-                            out.push('\n');
-                        }
-                        j += 1;
-                    }
-                    i = j;
-                    continue;
-                }
-            }
-        }
-        // Normal / byte / c string literal
-        let str_start = if bytes[i] == b'"' {
-            Some(i + 1)
-        } else if matches!(bytes[i], b'b' | b'c')
-            && bytes.get(i + 1) == Some(&b'"')
-            && !(i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
-        {
-            Some(i + 2)
-        } else {
-            None
-        };
-        if let Some(mut j) = str_start {
-            out.push_str("\"\"");
-            while j < len {
-                if bytes[j] == b'\\' {
-                    j = (j + 2).min(len);
-                    continue;
-                }
-                if bytes[j] == b'"' {
-                    j += 1;
-                    break;
-                }
-                if bytes[j] == b'\n' {
+        if let Some(end) = skip_comment(bytes, i) {
+            for &b in &bytes[i..end] {
+                if b == b'\n' {
                     out.push('\n');
                 }
-                j += 1;
             }
-            i = j;
+            if bytes.get(i + 1) == Some(&b'*') {
+                out.push(' ');
+            }
+            i = end;
             continue;
         }
-        // Char / byte literal (avoid consuming Rust lifetimes like 'a)
-        let char_quote = if bytes[i] == b'\'' {
-            Some(i)
-        } else if bytes[i] == b'b'
-            && bytes.get(i + 1) == Some(&b'\'')
-            && !(i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
-        {
-            Some(i + 1)
-        } else {
-            None
-        };
-        if let Some(q) = char_quote {
-            if bytes.get(q + 1) == Some(&b'\\') {
-                let mut j = q + 3;
-                while j < len && bytes[j] != b'\'' && bytes[j] != b'\n' {
-                    j += 1;
-                }
-                if j < len && bytes[j] == b'\'' {
-                    out.push_str("''");
-                    i = j + 1;
-                    continue;
-                }
-            } else if let Some(ch) = source[q + 1..].chars().next() {
-                let end = q + 1 + ch.len_utf8();
-                if ch != '\'' && ch != '\n' && bytes.get(end) == Some(&b'\'') {
-                    out.push_str("''");
-                    i = end + 1;
-                    continue;
+        if let Some(end) = skip_literal(source, i) {
+            let is_char =
+                bytes[i] == b'\'' || (bytes[i] == b'b' && bytes.get(i + 1) == Some(&b'\''));
+            out.push_str(if is_char { "''" } else { "\"\"" });
+            for &b in &bytes[i..end] {
+                if b == b'\n' {
+                    out.push('\n');
                 }
             }
+            i = end;
+            continue;
         }
         let ch = source[i..].chars().next().unwrap();
         out.push(ch);
@@ -272,27 +286,66 @@ fn strip_comments_and_literals(source: &str) -> String {
     out
 }
 
+fn is_cfg_test_attr(attr_inner: &str) -> bool {
+    let compact: String = attr_inner.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact == "cfg(test)" {
+        return true;
+    }
+    let Some(all_args) = compact
+        .strip_prefix("cfg(all(")
+        .and_then(|s| s.strip_suffix("))"))
+    else {
+        return false;
+    };
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in all_args.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+            }
+            ',' if depth == 0 => {
+                if &all_args[start..idx] == "test" {
+                    return true;
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    depth == 0 && &all_args[start..] == "test"
+}
+
 fn strip_cfg_test_items(code: &str) -> String {
     let bytes = code.as_bytes();
     let len = bytes.len();
     let mut out = String::with_capacity(len);
     let mut i = 0;
     while i < len {
+        if let Some(end) = skip_comment(bytes, i).or_else(|| skip_literal(code, i)) {
+            out.push_str(&code[i..end]);
+            i = end;
+            continue;
+        }
         if bytes[i] == b'#' && bytes.get(i + 1) == Some(&b'[') {
-            if let Some(attr_end) = skip_balanced(bytes, i + 1, b'[', b']') {
-                let inner: String = code[i + 2..attr_end - 1]
-                    .chars()
-                    .filter(|c| !c.is_whitespace())
-                    .collect();
-                if inner == "cfg(test)" {
+            if let Some(attr_end) = skip_balanced(code, i + 1, b'[', b']') {
+                if is_cfg_test_attr(&code[i + 2..attr_end - 1]) {
                     let mut j = attr_end;
-                    // Skip any additional attributes attached to the same item.
+                    // Skip whitespace, comments, and additional attributes on the same item.
                     loop {
                         while j < len && bytes[j].is_ascii_whitespace() {
                             j += 1;
                         }
+                        if let Some(end) = skip_comment(bytes, j) {
+                            j = end;
+                            continue;
+                        }
                         if bytes.get(j) == Some(&b'#') && bytes.get(j + 1) == Some(&b'[') {
-                            if let Some(next_end) = skip_balanced(bytes, j + 1, b'[', b']') {
+                            if let Some(next_end) = skip_balanced(code, j + 1, b'[', b']') {
                                 j = next_end;
                                 continue;
                             }
@@ -305,17 +358,28 @@ fn strip_cfg_test_items(code: &str) -> String {
                     let mut paren_depth = 0usize;
                     let mut saw_brace = false;
                     while j < len {
+                        if let Some(end) = skip_comment(bytes, j).or_else(|| skip_literal(code, j))
+                        {
+                            j = end;
+                            continue;
+                        }
                         match bytes[j] {
                             b'{' => {
+                                if bracket_depth == 0 && paren_depth == 0 {
+                                    saw_brace = true;
+                                }
                                 depth += 1;
-                                saw_brace = true;
                                 j += 1;
                             }
                             b'}' => {
                                 j += 1;
                                 if depth > 0 {
                                     depth -= 1;
-                                    if depth == 0 && saw_brace {
+                                    if depth == 0
+                                        && bracket_depth == 0
+                                        && paren_depth == 0
+                                        && saw_brace
+                                    {
                                         break;
                                     }
                                 }
@@ -347,8 +411,26 @@ fn strip_cfg_test_items(code: &str) -> String {
                             _ => j += 1,
                         }
                     }
-                    out.push('\n');
-                    i = j;
+                    // Avoid inflating production line counts when removing a whole-line test item.
+                    let line_start = out.rfind('\n').map_or(0, |pos| pos + 1);
+                    let at_line_start = out[line_start..].bytes().all(|b| b == b' ' || b == b'\t');
+                    let mut tail = j;
+                    while tail < len && matches!(bytes[tail], b' ' | b'\t') {
+                        tail += 1;
+                    }
+                    let at_line_end = tail == len
+                        || bytes[tail] == b'\n'
+                        || (bytes[tail] == b'\r' && bytes.get(tail + 1) == Some(&b'\n'));
+                    if at_line_start && at_line_end {
+                        out.truncate(line_start);
+                        if tail < len {
+                            tail += if bytes[tail] == b'\r' { 2 } else { 1 };
+                        }
+                        i = tail;
+                    } else {
+                        out.push(' ');
+                        i = j;
+                    }
                     continue;
                 }
             }
@@ -360,13 +442,18 @@ fn strip_cfg_test_items(code: &str) -> String {
     out
 }
 
-fn skip_balanced(bytes: &[u8], start: usize, open: u8, close: u8) -> Option<usize> {
+fn skip_balanced(source: &str, start: usize, open: u8, close: u8) -> Option<usize> {
+    let bytes = source.as_bytes();
     if bytes.get(start) != Some(&open) {
         return None;
     }
     let mut depth = 0usize;
     let mut i = start;
     while i < bytes.len() {
+        if let Some(end) = skip_comment(bytes, i).or_else(|| skip_literal(source, i)) {
+            i = end;
+            continue;
+        }
         if bytes[i] == open {
             depth += 1;
         } else if bytes[i] == close {
@@ -535,104 +622,41 @@ fn check(root: &Path) -> Result<Vec<String>, String> {
 fn strip_comments(source: &str) -> String {
     let bytes = source.as_bytes();
     let len = bytes.len();
-    let mut out = Vec::with_capacity(len);
+    let mut out = String::with_capacity(len);
     let mut i = 0;
     while i < len {
-        let ch = bytes[i];
-        if ch == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
-            while i < len && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if ch == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
-            let mut depth = 1usize;
-            i += 2;
-            while i < len && depth > 0 {
-                if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
-                    depth += 1;
-                    i += 2;
-                } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    if bytes[i] == b'\n' {
-                        out.push(b'\n');
-                    }
-                    i += 1;
+        if let Some(end) = skip_comment(bytes, i) {
+            for &b in &bytes[i..end] {
+                if b == b'\n' {
+                    out.push('\n');
                 }
             }
+            i = end;
             continue;
         }
-        let prev_id = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
-        let is_raw = ch == b'r' || (ch == b'b' && i + 1 < len && bytes[i + 1] == b'r');
-        if !prev_id && is_raw {
-            let mut j = i + if ch == b'b' { 2 } else { 1 };
-            let mut hashes = 0usize;
-            while j < len && bytes[j] == b'#' {
-                hashes += 1;
-                j += 1;
-            }
-            if j < len && bytes[j] == b'"' {
-                out.extend_from_slice(&bytes[i..=j]);
-                i = j + 1;
-                while i < len {
-                    if bytes[i] == b'"' {
-                        let mut k = i + 1;
-                        let mut seen = 0usize;
-                        while seen < hashes && k < len && bytes[k] == b'#' {
-                            seen += 1;
-                            k += 1;
-                        }
-                        if seen == hashes {
-                            out.extend_from_slice(&bytes[i..k]);
-                            i = k;
-                            break;
-                        }
-                    }
-                    out.push(bytes[i]);
-                    i += 1;
-                }
-                continue;
-            }
-        }
-        if ch == b'\'' {
-            if i + 3 < len && bytes[i + 1] == b'\\' && bytes[i + 3] == b'\'' {
-                out.extend_from_slice(&bytes[i..i + 4]);
-                i += 4;
-                continue;
-            }
-            if i + 2 < len && bytes[i + 2] == b'\'' && bytes[i + 1] != b'\'' {
-                out.extend_from_slice(&bytes[i..i + 3]);
-                i += 3;
-                continue;
-            }
-        }
-        if ch == b'"' {
-            out.push(ch);
-            i += 1;
-            while i < len {
-                let c = bytes[i];
-                out.push(c);
-                i += 1;
-                if c == b'\\' && i < len {
-                    out.push(bytes[i]);
-                    i += 1;
-                } else if c == b'"' {
-                    break;
-                }
-            }
+        if let Some(end) = skip_literal(source, i) {
+            out.push_str(&source[i..end]);
+            i = end;
             continue;
         }
+        let ch = source[i..].chars().next().unwrap();
         out.push(ch);
-        i += 1;
+        i += ch.len_utf8();
     }
-    String::from_utf8(out).expect("ASCII comment stripping preserves UTF-8")
+    out
+}
+
+fn is_test_module(path: &str) -> bool {
+    path.contains("/tests/")
+        || path.ends_with("/tests.rs")
+        || path.ends_with("_tests.rs")
+        || path.contains("_tests/")
 }
 
 fn architecture(root: &Path, errors: &mut Vec<String>) -> Result<(), String> {
     let pattern = concat!(
-        "(?i:parity|vaughan|liouville|goldbach[_-]barrier",
+        "(?i:parity|vaughan|liouville|goldbach|grh[_-]|riemann",
+        "|task[_-]breaker|reflux[_-]congestion|catalogue-paused",
         "|pm[_-](?:success[_-]miner|barrier[_-]ledger))",
     );
     let topic = Regex::new(pattern).unwrap();
@@ -723,21 +747,22 @@ fn architecture(root: &Path, errors: &mut Vec<String>) -> Result<(), String> {
                     .unwrap()
                     .to_string_lossy()
                     .replace('\\', "/");
-                let is_test_module = path.contains("/tests/") || path.ends_with("/tests.rs");
                 let text = fs::read_to_string(&file).map_err(|e| e.to_string())?;
-                let n = text.lines().count();
-                if !is_test_module {
+                let total_lines = text.lines().count();
+                if !is_test_module(&path) {
+                    let prod_lines = strip_cfg_test_items(&text).lines().count();
                     let limit = cap("lines", &path).max(1000);
-                    if n > limit {
-                        errors.push(format!("{path}: {n} lines exceeds {limit} (#880)"));
+                    if prod_lines > limit {
+                        errors.push(format!("{path}: {prod_lines} lines exceeds {limit} (#880)"));
                     }
                 }
-                if (path.contains("/mock/") || path.ends_with("/mock.rs")) && n > cap("mock", &path)
+                if (path.contains("/mock/") || path.ends_with("/mock.rs"))
+                    && total_lines > cap("mock", &path)
                 {
                     errors.push(format!("{path}: new or expanded mock repository"));
                 }
-                if core {
-                    let stripped = strip_comments(&text);
+                if core && !is_test_module(&path) {
+                    let stripped = strip_cfg_test_items(&strip_comments(&text));
                     let count = topic.find_iter(&stripped).count();
                     if count > cap("topic", &path) || topic.is_match(&path) {
                         errors.push(format!("{path}: research logic belongs in an external lab"));
@@ -804,7 +829,7 @@ fn self_test() -> Result<(), Box<dyn std::error::Error>> {
     if check(root)?.is_empty() {
         return Err("escaped single-quote char literal hid forbidden import".into());
     }
-    fs::write(root.join(source), "")?;
+    fs::write(root.join(source), "pub fn ok() {}\n")?;
     // C-055 / DEC-35 Option A: pm-service forbids concrete PG handles/repositories in prod code.
     let service_src = root.join("crates/pm-service/src/lib.rs");
     fs::write(&service_src, "use pm_data::PgRepositories;\n")?;
@@ -850,6 +875,42 @@ fn self_test() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     if !check(root)?.is_empty() {
         return Err("false positive for composition-root pm-data wiring in pm-host".into());
+    }
+    // Verify *_tests.rs and *_tests/foo.rs are exempt from the line-count limit.
+    let suffix_test = root.join("crates/pm-service/src/presence_tests.rs");
+    let subdir_test = root.join("crates/pm-service/src/presence_tests/helpers.rs");
+    fs::create_dir_all(subdir_test.parent().unwrap())?;
+    let oversized = "fn t() {}\n".repeat(1050);
+    fs::write(&suffix_test, &oversized)?;
+    fs::write(&subdir_test, &oversized)?;
+    if !check(root)?.is_empty() {
+        return Err("*_tests.rs or *_tests/ failed test-module exemption".into());
+    }
+    fs::remove_file(&suffix_test)?;
+    fs::remove_file(&subdir_test)?;
+    // Verify inline #[cfg(test)] lines & topic terms are excluded from production checks,
+    // while oversized production code is still blocked.
+    let inline_tests = format!(
+        "{}\n#[cfg(test)]\nmod tests {{\n    const B: &str = \"}}}} Vaughan goldbach_barrier\";\n{}}}\n",
+        "pub fn prod() {}\n".repeat(100),
+        "    fn t() {}\n".repeat(1050),
+    );
+    fs::write(&service_src, inline_tests)?;
+    if !check(root)?.is_empty() {
+        return Err("inline #[cfg(test)] block inflated production lines or topic scan".into());
+    }
+    fs::write(
+        &service_src,
+        format!(
+            "{}\n#[cfg(test)]\nmod tests {{}}\n",
+            "pub fn prod() {}\n".repeat(1001)
+        ),
+    )?;
+    if !check(root)?
+        .iter()
+        .any(|e| e.contains("lines exceeds 1000 (#880)"))
+    {
+        return Err("oversized production file with #[cfg(test)] was not blocked".into());
     }
     println!(
         "check_rust_layers.py --self-test: OK (3 positive + 10 negative boundary checks passed)"

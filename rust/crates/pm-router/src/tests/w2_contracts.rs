@@ -61,10 +61,10 @@ fn app_with_all_w2_surfaces() -> Router {
 }
 
 #[tokio::test]
-async fn retired_certificate_route_returns_404_and_kproof_gap_query_returns_400_after_auth() {
+async fn retired_certificate_and_goldbach_admin_routes_return_404_route_retired() {
     let app = app_with_all_w2_surfaces();
 
-    // GET /api/tasks/{id}/certificate -> 404 route_retired
+    // GET /api/tasks/{id}/certificate -> 404 route_retired (Cutover-2B)
     let (status, _, bytes) = call(
         app.clone(),
         Request::builder()
@@ -80,33 +80,29 @@ async fn retired_certificate_route_returns_404_and_kproof_gap_query_returns_400_
     assert!(body["message"]
         .as_str()
         .unwrap_or_default()
-        .contains("migration 0026"));
+        .contains("ProofMesh-Adapter-Goldbach"));
 
-    // Anonymous kproof query must still return 401 (no pre-auth 400 oracle).
-    let anon = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/api/admin/goldbach/L-demo?submit_format=kproof")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(anon.status(), StatusCode::UNAUTHORIZED);
-
-    // Authenticated admin kproof query returns 400 retired format error.
-    let admin = app
-        .oneshot(
-            Request::builder()
-                .uri("/api/admin/goldbach/L-demo?submit_format=kproof")
-                .header(header::AUTHORIZATION, "Bearer admin")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(admin.status(), StatusCode::BAD_REQUEST);
+    // Legacy /api/admin/goldbach/* routes are also retired in Cutover-2B without inspecting credentials/queries.
+    for req in [
+        Request::builder()
+            .uri("/api/admin/goldbach/L-demo?submit_format=kproof")
+            .body(Body::empty())
+            .unwrap(),
+        Request::builder()
+            .uri("/api/admin/goldbach/L-demo?submit_format=kproof")
+            .header(header::AUTHORIZATION, "Bearer admin")
+            .body(Body::empty())
+            .unwrap(),
+    ] {
+        let (status, _, bytes) = call(app.clone(), req).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let body = json(&bytes);
+        assert_eq!(body["error"], "route_retired");
+        assert!(body["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("ProofMesh-Adapter-Goldbach"));
+    }
 }
 
 #[tokio::test]

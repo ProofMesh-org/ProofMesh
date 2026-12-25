@@ -30,7 +30,7 @@ SET status = 'VERIFIED',
     contributor = $4
 WHERE node_id = $5 AND lease_epoch = $6 AND version = $7";
 
-const HAS_NON_TERMINAL_TASK_NODE: &str = "
+pub(super) const HAS_NON_TERMINAL_TASK_NODE: &str = "
 SELECT EXISTS(
     SELECT 1 FROM nodes
     WHERE task_id = $1 AND status NOT IN ('DECOMPOSED', 'VERIFIED', 'PRUNED')

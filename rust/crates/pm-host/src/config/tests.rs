@@ -129,6 +129,13 @@ fn retired_routes_do_not_change_the_configured_takeover_set() {
             "github-device",
             "auth-device",
             "device",
+            "goldbach-ops",
+            "sync-health",
+            "goldbach-sync",
+            "reflux-congestion",
+            "goldbach-reflux",
+            "task-breaker",
+            "goldbach-breaker",
         ] {
             let routes = format!("health, {old}, runtime,live, {old},");
             assert_eq!(
@@ -250,13 +257,34 @@ fn minimal_startup_defaults_to_core_read_without_exposing_write_routes() {
         RouteGroup::ProverAgents,
         RouteGroup::AdminControl,
         RouteGroup::Projects,
-        RouteGroup::SyncHealth,
-        RouteGroup::RefluxCongestion,
-        RouteGroup::TaskBreaker,
     ] {
         assert!(
             !cfg.routes.contains(&restricted),
             "minimal startup must not enable {restricted}"
+        );
+    }
+}
+
+#[test]
+fn postgres_read_pool_configuration_parses_shared_and_isolated_modes() {
+    let load = |read_max: Option<&str>| {
+        HostConfig::from_lookup(|key| match key {
+            "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+            "PROOFMESH_RUST_PG_READ_MAX_CONNECTIONS" => read_max.map(str::to_owned),
+            _ => None,
+        })
+    };
+
+    assert_eq!(load(None).unwrap().pg_read_max_connections, None);
+    assert_eq!(load(Some("")).unwrap().pg_read_max_connections, None);
+    assert_eq!(load(Some("0")).unwrap().pg_read_max_connections, None);
+    assert_eq!(load(Some("8")).unwrap().pg_read_max_connections, Some(8));
+    assert_eq!(load(Some("64")).unwrap().pg_read_max_connections, Some(64));
+
+    for value in ["-1", "65", "abc"] {
+        assert!(
+            load(Some(value)).is_err(),
+            "invalid read pool size {value:?} must fail startup"
         );
     }
 }
@@ -296,10 +324,11 @@ fn capabilities_bundles_and_opt_in_composition() {
     expected_projects.insert(RouteGroup::Projects);
     assert_eq!(with_projects.routes, expected_projects);
 
-    let with_goldbach_ops = load("core-read,goldbach-ops").unwrap();
-    let mut expected_ops: BTreeSet<RouteGroup> = RouteGroup::CORE_READ.into_iter().collect();
-    expected_ops.extend(RouteGroup::GOLDBACH_OPS);
-    assert_eq!(with_goldbach_ops.routes, expected_ops);
+    let with_retired_goldbach_ops = load("core-read,goldbach-ops").unwrap();
+    assert_eq!(
+        with_retired_goldbach_ops.routes,
+        RouteGroup::CORE_READ.into_iter().collect::<BTreeSet<_>>()
+    );
 
     let none = load("none").unwrap();
     assert!(none.routes.is_empty());

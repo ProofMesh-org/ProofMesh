@@ -57,25 +57,15 @@ pub trait ClusterRepository: Send + Sync {
     /// `_dispatch_candidates` loop read from task_notes.
     async fn dispatch_tasks(&self, backend: &str) -> Result<Vec<DispatchTaskRow>, DataError>;
 
-    /// One task's nodes for the queue preview: expired, unreclaimed leases
-    /// read as OPEN (retired READ_NODE_STATUS semantics).
-    async fn dispatch_nodes(
+    /// Queue inputs for the selected tasks, read in a single snapshot.
+    /// Failure history is preview-only. Only skeleton callers need receipts.
+    async fn dispatch_read_batch(
         &self,
-        task_id: &str,
+        task_ids: &[String],
         now: f64,
-    ) -> Result<Vec<DispatchNodeRow>, DataError>;
-
-    /// Counterexample families on open nodes (retired `failed` map): the
-    /// negative-cache families that make a node less attractive to re-claim.
-    async fn negative_cache_families(
-        &self,
-        task_id: &str,
-    ) -> Result<Vec<(String, String)>, DataError>;
-
-    /// Retired `_higher_tier_skeleton_holes`: the submit_skeleton receipts of
-    /// the earliest decomposing session per node, carrying the hole list and
-    /// the author tier snapshot (NULL on legacy receipts).
-    async fn skeleton_holes(&self, task_id: &str) -> Result<Vec<SkeletonHoleReceipt>, DataError>;
+        include_failures: bool,
+        include_holes: bool,
+    ) -> Result<DispatchReadBatch, DataError>;
 
     /// Bounded broadcast/schedule/lease overview backing `GET /api/admin/overview` (#1003).
     async fn broadcasts_overview(&self, now: f64) -> Result<BroadcastOverviewRaw, DataError>;
@@ -162,8 +152,13 @@ impl ClusterRepository for PgRepositories {
         }
         value.contributions = super::contribution::load(&mut tx, &self.live_cache).await?;
         if task_details {
-            (value.task_nodes, value.task_failures) =
-                tasks::live_details(&mut tx, now, &value.tasks, private).await?;
+            (value.task_nodes, value.task_failures) = tasks::task_details(
+                &mut tx,
+                now,
+                &value.tasks,
+                tasks::TaskDetails::Live { private },
+            )
+            .await?;
         }
         tx.commit().await?;
         Ok(value)
@@ -177,40 +172,71 @@ impl ClusterRepository for PgRepositories {
         Ok(rows)
     }
 
-    async fn dispatch_nodes(
+    async fn dispatch_read_batch(
         &self,
-        task_id: &str,
+        task_ids: &[String],
         now: f64,
-    ) -> Result<Vec<DispatchNodeRow>, DataError> {
+        include_failures: bool,
+        include_holes: bool,
+    ) -> Result<DispatchReadBatch, DataError> {
+        if task_ids.is_empty() {
+            return Ok(DispatchReadBatch::default());
+        }
         let mut tx = self.pool.begin_read_only().await?;
-        let rows =
-            list::<DispatchNodeRow>(&mut tx, sqlx::query(DISPATCH_NODES).bind(now).bind(task_id))
-                .await?;
-        tx.commit().await?;
-        Ok(rows)
-    }
-
-    async fn negative_cache_families(
-        &self,
-        task_id: &str,
-    ) -> Result<Vec<(String, String)>, DataError> {
-        let mut tx = self.pool.begin_read_only().await?;
-        let rows = sqlx::query(CACHE_FAMILIES)
-            .bind(task_id)
+        let mut batch = DispatchReadBatch::default();
+        for row in sqlx::query(DISPATCH_NODES)
+            .bind(now)
+            .bind(task_ids)
             .fetch_all(&mut *tx)
-            .await?;
+            .await?
+        {
+            let task_id: String = row.try_get("task_id")?;
+            batch
+                .nodes
+                .entry(task_id)
+                .or_default()
+                .push(DispatchNodeRow::decode(&row)?);
+        }
+        for row in sqlx::query(CACHE_FAMILIES)
+            .bind(task_ids)
+            .fetch_all(&mut *tx)
+            .await?
+        {
+            let task_id: String = row.try_get("task_id")?;
+            let item = (row.try_get("node_id")?, row.try_get("model_family")?);
+            batch.cache_families.entry(task_id).or_default().push(item);
+        }
+        if include_failures {
+            for row in sqlx::query(super::tasks::FAILURE_HISTORY)
+                .bind(task_ids)
+                .bind(now)
+                .fetch_all(&mut *tx)
+                .await?
+            {
+                let task_id: String = row.try_get("task_id")?;
+                batch
+                    .failures
+                    .entry(task_id)
+                    .or_default()
+                    .push(TaskFailureClassRecord::decode(&row)?);
+            }
+        }
+        if include_holes {
+            for row in sqlx::query(SKELETON_HOLES)
+                .bind(task_ids)
+                .fetch_all(&mut *tx)
+                .await?
+            {
+                let task_id: String = row.try_get("task_id")?;
+                batch
+                    .holes
+                    .entry(task_id)
+                    .or_default()
+                    .push(SkeletonHoleReceipt::decode(&row)?);
+            }
+        }
         tx.commit().await?;
-        rows.iter()
-            .map(|row| Ok((row.try_get("node_id")?, row.try_get("model_family")?)))
-            .collect()
-    }
-
-    async fn skeleton_holes(&self, task_id: &str) -> Result<Vec<SkeletonHoleReceipt>, DataError> {
-        let mut tx = self.pool.begin_read_only().await?;
-        let rows =
-            list::<SkeletonHoleReceipt>(&mut tx, sqlx::query(SKELETON_HOLES).bind(task_id)).await?;
-        tx.commit().await?;
-        Ok(rows)
+        Ok(batch)
     }
 
     async fn broadcasts_overview(&self, now: f64) -> Result<BroadcastOverviewRaw, DataError> {
@@ -476,27 +502,21 @@ SELECT (SELECT count(merged_source) FROM tasks) AS tasks_merged,
        (SELECT coalesce(sum(active_seconds), 0) FROM contribution_sessions) AS active_seconds_total
 FROM verifications";
 
-// Dispatch queue projection (#416 E): the retired `_dispatch_candidates`
-// task loop — ACTIVE, dispatch-enabled, one backend, gateway-focus pause and
-// catalogue state handled by the caller via tags. The gateway markers are the
-// retired exploration.GATEWAY_TASK / GATEWAY_PAUSED task_notes EXISTS checks.
+// Dispatch queue projection (#416 E): ACTIVE, dispatch-enabled tasks for one backend.
 const DISPATCH_TASKS: &str = "
-SELECT t.task_id, t.module_name, t.owner_planner, t.priority, t.tags,
-    t.overlay_pins, t.trusted_module_versions,
-    EXISTS (SELECT 1 FROM task_notes origin WHERE origin.task_id = t.task_id
-            AND origin.author_role = 'host' AND origin.kind = 'goldbach_created') AS gateway_created
+SELECT t.task_id, t.module_name, t.owner_planner, t.priority, t.tags
 FROM tasks t
 WHERE t.status = 'ACTIVE' AND t.dispatch_enabled = 1 AND t.backend = $1
-  AND NOT EXISTS (SELECT 1 FROM task_notes pause WHERE pause.task_id = t.task_id
-                  AND pause.author_role = 'host' AND pause.kind = 'goldbach_focus_paused')
 ORDER BY t.task_id";
 
 // Queue-preview node rows: an expired, unreclaimed lease reads as OPEN
 // (retired READ_NODE_STATUS), and has_assembly_body mirrors the retired
 // ASSEMBLY_BODY CASE (verified body / glue proof presence).
 const DISPATCH_NODES: &str = "
-SELECT n.seq, n.node_id, n.parent_node_id,
-    CASE WHEN n.status = 'LEASED' AND n.lease_expires_at <= $1 THEN 'OPEN' ELSE n.status END AS status,
+SELECT n.task_id, n.seq, n.node_id, n.parent_node_id,
+    CASE WHEN n.status = 'LEASED' AND n.lease_expires_at <= $1 THEN 'OPEN'
+         WHEN n.status = 'OPEN' AND n.session_deadline_at <= $1 THEN 'EXPIRED'
+         ELSE n.status END AS status,
     n.imports, n.lease_expires_at, n.depends_on,
     CASE n.status WHEN 'VERIFIED' THEN CASE WHEN length(n.verified_body) > 0 THEN 1 ELSE 0 END
          WHEN 'DECOMPOSED' THEN CASE WHEN length(n.glue_proof) > 0 THEN 1 ELSE 0 END
@@ -508,24 +528,29 @@ SELECT n.seq, n.node_id, n.parent_node_id,
           WHERE e.task_id=n.task_id AND e.parent_id=n.node_id AND c.status!='PRUNED'
           ORDER BY e.seq) AS shared_children
 FROM nodes n
-WHERE n.task_id = $2 AND n.status != 'PRUNED'
-ORDER BY n.seq";
+WHERE n.task_id = ANY($2::text[]) AND n.status != 'PRUNED'
+ORDER BY n.task_id, n.seq";
 
 // Retired `failed` map: counterexample families recorded against the node's
 // current version, without a counterexample receipt (count_counterexample IS
 // NULL), on open nodes only.
 const CACHE_FAMILIES: &str = "
-SELECT n.node_id, c.model_family
+SELECT n.task_id, n.node_id, c.model_family
 FROM negative_cache c JOIN nodes n ON n.node_id = c.node_id AND n.version = c.version
-WHERE n.task_id = $1 AND n.status = 'OPEN' AND c.count_counterexample IS NULL";
+WHERE n.task_id = ANY($1::text[]) AND n.status = 'OPEN' AND c.count_counterexample IS NULL";
 
 // Retired `_higher_tier_skeleton_holes`: one receipt per (node, lease epoch)
 // — the submit_skeleton receipt of the earliest decomposing session — with
 // the hole list and author tier read out of the receipt JSON.
-const SKELETON_HOLES: &str = "
-SELECT CASE WHEN jsonb_typeof(pm_json_extract_jsonb(r.result_json, '$.holes')) = 'array'
-            THEN pm_json_extract_jsonb(r.result_json, '$.holes')
-            ELSE '[]'::jsonb END AS holes,
+pub(super) const SKELETON_HOLES: &str = "
+SELECT s.task_id,
+       coalesce(
+           CASE WHEN jsonb_typeof(pm_json_extract_jsonb(r.result_json, '$.holes')) = 'array'
+                THEN pm_json_extract_jsonb(r.result_json, '$.holes') END,
+           CASE WHEN jsonb_typeof(pm_json_extract_jsonb(r.result_json, '$.children')) = 'array'
+                THEN pm_json_extract_jsonb(r.result_json, '$.children') END,
+           '[]'::jsonb
+       ) AS holes,
        pm_json_text(r.result_json, '$.author_tier') AS author_tier,
        s.model_id, s.member_key
 FROM contribution_sessions s
@@ -533,7 +558,7 @@ JOIN submission_receipts r
   ON r.operation = 'submit_skeleton' AND r.member_id = s.member_key
  AND r.agent_id = s.agent_id AND r.node_id = s.node_id
  AND r.lease_epoch = s.lease_epoch
-WHERE s.task_id = $1 AND s.outcome = 'DECOMPOSED' AND s.session_id = (
+WHERE s.task_id = ANY($1::text[]) AND s.outcome = 'DECOMPOSED' AND s.session_id = (
     SELECT min(original.session_id) FROM contribution_sessions original
     WHERE original.node_id = s.node_id AND original.lease_epoch = s.lease_epoch)";
 

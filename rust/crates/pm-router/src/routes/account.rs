@@ -27,48 +27,85 @@ const ACCOUNT_JSON_LIMIT: usize = 4096;
 const ADMIN_JSON_LIMIT: usize = 64 * 1024;
 
 /// Anonymous invite/join/device attempts per peer IP in a 60 s window.
-const PEER_ATTEMPTS: usize = 20;
+pub(crate) const PEER_ATTEMPTS: usize = 20;
 /// Requests without `ConnectInfo` (an embedding that skipped
 /// `into_make_service_with_connect_info`) cannot be told apart, so they share
 /// one looser bucket instead of throttling every such caller at the per-peer
 /// limit (#1031). A warning is logged once when this happens.
-const UNKNOWN_PEER_ATTEMPTS: usize = 120;
+pub(crate) const UNKNOWN_PEER_ATTEMPTS: usize = 120;
+/// Hard cap on distinct peer IPs tracked concurrently in a 60 s window.
+/// Unseen peers arriving while the table is full share an overflow bucket so
+/// spoofed or IPv6 floods cannot grow memory unboundedly.
+pub(crate) const MAX_TRACKED_PEERS: usize = 4096;
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum AttemptKey {
+    Peer(IpAddr),
+    Unknown,
+    Overflow,
+}
 
 #[derive(Default)]
 pub(crate) struct InviteAttempts {
-    attempts: VecDeque<(Instant, Option<IpAddr>)>,
-    counts: HashMap<Option<IpAddr>, usize>,
+    attempts: VecDeque<(Instant, AttemptKey)>,
+    counts: HashMap<AttemptKey, usize>,
+    tracked_peers: usize,
 }
 
 impl InviteAttempts {
-    fn allow(&mut self, ip: Option<IpAddr>, now: Instant) -> bool {
+    pub(crate) fn allow(&mut self, ip: Option<IpAddr>, now: Instant) -> bool {
         while self
             .attempts
             .front()
-            .is_some_and(|(at, _)| now.duration_since(*at) >= Duration::from_secs(60))
+            .is_some_and(|(at, _)| now.saturating_duration_since(*at) >= Duration::from_secs(60))
         {
-            let (_, expired) = self.attempts.pop_front().expect("expired attempt");
-            let count = self
-                .counts
-                .get_mut(&expired)
-                .expect("count for expired attempt");
-            *count -= 1;
-            if *count == 0 {
-                self.counts.remove(&expired);
+            if let Some((_, expired)) = self.attempts.pop_front() {
+                if let Some(count) = self.counts.get_mut(&expired) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        self.counts.remove(&expired);
+                        if matches!(expired, AttemptKey::Peer(_)) {
+                            self.tracked_peers = self.tracked_peers.saturating_sub(1);
+                        }
+                    }
+                }
             }
         }
-        let limit = if ip.is_some() {
-            PEER_ATTEMPTS
-        } else {
-            UNKNOWN_PEER_ATTEMPTS
+        let key = match ip {
+            None => AttemptKey::Unknown,
+            Some(addr) => {
+                let peer = AttemptKey::Peer(addr);
+                if self.counts.contains_key(&peer) || self.tracked_peers < MAX_TRACKED_PEERS {
+                    peer
+                } else {
+                    AttemptKey::Overflow
+                }
+            }
         };
-        let count = self.counts.entry(ip).or_default();
-        if *count >= limit {
+        let limit = match key {
+            AttemptKey::Peer(_) | AttemptKey::Overflow => PEER_ATTEMPTS,
+            AttemptKey::Unknown => UNKNOWN_PEER_ATTEMPTS,
+        };
+        let current = self.counts.get(&key).copied().unwrap_or(0);
+        if current >= limit {
             return false;
         }
-        *count += 1;
-        self.attempts.push_back((now, ip));
+        if current == 0 && matches!(key, AttemptKey::Peer(_)) {
+            self.tracked_peers += 1;
+        }
+        self.counts.insert(key, current + 1);
+        self.attempts.push_back((now, key));
         true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tracked_peer_count(&self) -> usize {
+        self.tracked_peers
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bucket_count(&self) -> usize {
+        self.counts.len()
     }
 }
 
@@ -199,7 +236,7 @@ pub(crate) fn allow_attempt(state: &AppState, request: &Request) -> bool {
     state
         .invite_attempts
         .lock()
-        .expect("invite attempt limiter")
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
         .allow(ip, Instant::now())
 }
 
@@ -784,6 +821,25 @@ pub async fn admin_overview(State(state): State<AppState>, request: Request) -> 
         .await
     {
         Ok(payload) => json_response(&payload),
+        Err(err) => ApiError::from(err).into_response(),
+    }
+}
+
+/// `POST /api/admin/model-tiers/reload` — reload only model-tier overrides.
+pub async fn admin_model_tiers_reload(State(state): State<AppState>, request: Request) -> Response {
+    if request.method() != Method::POST {
+        return crate::route_not_taken_over();
+    }
+    if let Err(err) = super::github::same_origin(&state, &request) {
+        return err.into_response();
+    }
+    let now = now_seconds();
+    let auth = match authorize_admin(&state, request.headers(), now).await {
+        Ok(auth) => auth,
+        Err(err) => return err.into_response(),
+    };
+    match state.account_service().reload_model_tiers(&auth).await {
+        Ok(payload) => no_store_json(StatusCode::OK, &payload),
         Err(err) => ApiError::from(err).into_response(),
     }
 }

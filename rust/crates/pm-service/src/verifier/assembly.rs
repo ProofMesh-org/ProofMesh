@@ -15,8 +15,8 @@
 mod merge;
 mod v4_glue;
 use crate::mcp::skeleton::{
-    check_child_statement_attributes, check_scoped_fragment, validate_module_names,
-    visible_lean_source,
+    check_child_statement_attributes, check_scoped_fragment, mask_lean_comments_and_strings,
+    validate_module_names, visible_lean_source,
 };
 pub use merge::assemble_task;
 use pm_domain::{
@@ -123,7 +123,7 @@ fn is_lean_reserved_binder(name: &str) -> bool {
     )
 }
 
-fn normalize_lean_binder_base(raw: &str) -> String {
+pub(super) fn normalize_lean_binder_base(raw: &str) -> String {
     let mut candidate = String::with_capacity(raw.len() + 4);
     for ch in raw.chars() {
         if ch.is_ascii_alphanumeric() || ch == '_' {
@@ -220,6 +220,39 @@ impl ParsedTheorem<'_> {
     }
 }
 
+/// Converts a frozen child statement to the proposition type used by both a
+/// standalone helper theorem and an inline `have` binding.
+pub(super) fn glue_child_proposition_type(statement: &str) -> Result<String, DomainError> {
+    let normalized = normalize_statement(statement, "child statement")?;
+    if normalized.starts_with("theorem ") {
+        let parsed = parse_theorem_statement(&normalized)
+            .ok_or_else(|| DomainError::BadRequest("invalid theorem statement syntax".into()))?;
+        Ok(parsed.type_expr())
+    } else {
+        Ok(proposition_term(&normalized))
+    }
+}
+
+// Glue with hypotheses proves the entire forall. A standalone named leaf
+// already has the theorem binders in scope, so specialize that same proof.
+pub(super) fn specialize_glue(
+    ctx: &LeafVerificationContext,
+    body: &mut String,
+) -> Result<(), DomainError> {
+    if ctx.deps.is_empty() {
+        let statement = normalize_statement(&ctx.statement, "node statement")?;
+        if let Some(parsed) = parse_theorem_statement(&statement).filter(|p| !p.binders.is_empty())
+        {
+            *body = format!(
+                "by\n  apply (show {} from\n{}\n  ) <;> assumption",
+                parsed.type_expr(),
+                indent_lines(body, "    ")
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Masks Lean comments to spaces and normalizes CRLF so the emitted signature
 /// matches `pm-executor::guard::mask_comments` verbatim.
 pub(super) fn normalize_statement(raw: &str, label: &str) -> Result<String, DomainError> {
@@ -249,7 +282,7 @@ fn has_wildcard_sort(visible: &str) -> bool {
 }
 
 fn frozen_contract(name: &str, expression: &str) -> String {
-    let visible = visible_lean_source(expression).unwrap_or_default();
+    let visible = mask_lean_comments_and_strings(expression).unwrap_or_default();
     if has_wildcard_sort(&visible) {
         format!(
             "private abbrev {name} (witness : (\n{}\n) → True := fun _ => True.intro) : Prop :=\n  (fun {{p : Prop}} (_ : p → True) => p) witness\n",
@@ -396,16 +429,7 @@ pub fn assemble_leaf_obligation(
                 "duplicate dependency hypothesis name".into(),
             ));
         }
-        let dep_stmt = normalize_statement(&dep.statement, "dependency statement")?;
-        let dep_type = if dep_stmt.starts_with("theorem ") {
-            parse_theorem_statement(&dep_stmt)
-                .ok_or_else(|| {
-                    DomainError::BadRequest("invalid dependency theorem statement".into())
-                })?
-                .type_expr()
-        } else {
-            proposition_term(&dep_stmt)
-        };
+        let dep_type = glue_child_proposition_type(&dep.statement)?;
         let binder = sanitize_lean_binder(&dep.node_id, &mut used_binders);
         source.push_str("example : Prop := ");
         source.push_str(&dep_type);
@@ -516,17 +540,6 @@ pub fn assemble_leaf_obligation(
     })
 }
 
-fn is_valid_glue_child_binder(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 128
-        && name
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        && !is_lean_reserved_binder(name)
-}
-
 /// Assembles a standalone Lean 4 decomposition glue verification file for an
 /// MCP `submit_skeleton` / `submit_refinement` (`decompose_node`) request.
 ///
@@ -619,11 +632,8 @@ pub fn assemble_glue_obligation(
 
     let mut seen_children = BTreeSet::new();
     for child in children {
-        if !is_valid_glue_child_binder(&child.node_id) {
-            return Err(DomainError::BadRequest(format!(
-                "child node_id {:?} must be a non-reserved Lean identifier (ASCII letters, digits, underscore)",
-                child.node_id
-            )));
+        if pm_domain::validate_entity_id("child node_id", &child.node_id)? != child.node_id {
+            return Err(DomainError::BadRequest("invalid child node_id".into()));
         }
         if child.node_id == ctx.leaf.node_id
             || seen_existing.contains(&child.node_id)

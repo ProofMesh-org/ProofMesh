@@ -283,6 +283,12 @@
       "name": "drop-archived-outbox-and-exploration-tables",
       "sql": "migrations/0038-drop-archived-outbox-and-exploration-tables.sql",
       "checksum": "bbc8c145acb145fc37133fd19e4a4f6adf1b8a3f4c31993b0d8ed4e0b8bdfe7f"
+    },
+    {
+      "version": 39,
+      "name": "task-pause-reason",
+      "sql": "migrations/0039-task-pause-reason.sql",
+      "checksum": "847fcbfbbef26a7332f8c65318de3f6ab72a37aad099789d00dce02626e80622"
     }
   ]
 }

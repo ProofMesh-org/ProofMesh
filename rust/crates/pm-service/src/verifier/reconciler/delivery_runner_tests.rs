@@ -78,10 +78,22 @@ impl ExternalVerifierRepository for DeliveryMemRepo {
     async fn touch_external_job(&self, _: &str, _: f64) -> Result<(), DataError> {
         Ok(())
     }
+    async fn replace_decomposition_plan(
+        &self,
+        _: &ExternalVerificationJobRecord,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: f64,
+    ) -> Result<Option<ExternalVerificationJobRecord>, DataError> {
+        Ok(None)
+    }
     async fn complete_external_job(
         &self,
         _: &str,
         _: &str,
+        _: &str,
+        _: bool,
         _: f64,
     ) -> Result<Option<ExternalVerificationJobRecord>, DataError> {
         Ok(None)
@@ -99,6 +111,7 @@ impl ExternalVerifierRepository for DeliveryMemRepo {
     async fn commit_decomposition_and_complete_job(
         &self,
         _: &CommitDecompositionRequest,
+        _: &str,
         _: &str,
         _: Option<&str>,
         _: f64,

@@ -1,13 +1,117 @@
 //! SQL statements for `pm-data::repo::nodes::claim`.
 
-pub(super) const LOCK_NODE_WITH_TASK: &str = "
-SELECT n.node_id, n.task_id, n.status, n.dispatch_paused, n.version, n.lease_epoch,
-       n.lease_expires_at, n.depends_on, n.min_tier,
-       t.status AS task_status, t.dispatch_enabled, t.tags AS task_tags
-FROM nodes n
-JOIN tasks t USING(task_id)
-WHERE n.node_id = $1
-FOR UPDATE OF n";
+use crate::DataError;
+use pm_domain::{ClaimCandidate, ClaimNextNodeRequest};
+use sqlx::{postgres::PgRow, PgConnection, Row};
+
+pub(super) async fn select_next_claim_candidate_batch(
+    db: &mut PgConnection,
+    candidates: &[ClaimCandidate],
+    req: &ClaimNextNodeRequest,
+    task_ids: Option<&[String]>,
+    exclude_task_ids: &[String],
+    skeleton_only: bool,
+) -> Result<Option<PgRow>, sqlx::Error> {
+    let (ids, versions): (Vec<_>, Vec<_>) = candidates
+        .iter()
+        .map(|c| (c.node_id.as_str(), c.version))
+        .unzip();
+    sqlx::query(SELECT_NEXT_CLAIM_CANDIDATE_SKIP_LOCKED)
+        .bind(&ids)
+        .bind(&versions)
+        .bind(task_ids)
+        .bind(exclude_task_ids)
+        .bind(&req.required_tags)
+        .bind(req.allowed_tiers.as_slice())
+        .bind(skeleton_only)
+        .bind(req.now)
+        .fetch_optional(db)
+        .await
+}
+
+pub(super) async fn update_claimed_next_node(
+    db: &mut PgConnection,
+    node_id: &str,
+    version: i32,
+    lease_epoch: i32,
+    req: &ClaimNextNodeRequest,
+    lease_expiry: f64,
+    init_deadline: Option<f64>,
+) -> Result<Option<PgRow>, sqlx::Error> {
+    sqlx::query(UPDATE_CLAIMED_NEXT_NODE)
+        .bind(node_id)
+        .bind(&req.agent_id)
+        .bind(&req.model_id)
+        .bind(&req.model_family)
+        .bind(&req.harness)
+        .bind(&req.harness_version)
+        .bind(lease_expiry)
+        .bind(init_deadline)
+        .bind(version)
+        .bind(lease_epoch)
+        .fetch_optional(db)
+        .await
+}
+
+pub(super) async fn apply_claim_budgets(
+    db: &mut PgConnection,
+    row: PgRow,
+    now: f64,
+    available_minutes: Option<i32>,
+    max_verify_attempts: Option<i32>,
+) -> Result<PgRow, DataError> {
+    let existing_deadline: Option<f64> = row.try_get("session_deadline_at")?;
+    let deadline = available_minutes.map(|minutes| now + f64::from(minutes) * 60.0);
+    if existing_deadline.is_some_and(|end| end <= now) {
+        return Err(DataError::Conflict(
+            "lease session deadline has passed".into(),
+        ));
+    }
+    if deadline.is_none() && existing_deadline.is_none() && max_verify_attempts.is_none() {
+        return Ok(row);
+    }
+    let node_id: String = row.try_get("node_id")?;
+    let lease_epoch: i32 = row.try_get("lease_epoch")?;
+    Ok(sqlx::query(
+        "UPDATE nodes
+         SET session_deadline_at = LEAST(session_deadline_at, $2::double precision),
+             lease_expires_at = LEAST(lease_expires_at, session_deadline_at, $2::double precision),
+             initial_activity_deadline_at = CASE
+                 WHEN initial_activity_deadline_at IS NULL THEN NULL
+                 ELSE LEAST(initial_activity_deadline_at, session_deadline_at, $2::double precision)
+             END,
+             max_verify_attempts = LEAST(max_verify_attempts, $3::int)
+         WHERE node_id = $1 AND lease_epoch = $4
+         RETURNING node_id, task_id, version, lease_epoch, status, claimed_by,
+                   lease_expires_at, initial_activity_deadline_at, session_deadline_at,
+                   max_verify_attempts, verify_attempts_used, statement, imports,
+                   depends_on, draft_checkpoint, planner_guidance, difficulty,
+                   min_tier, preferred_tier",
+    )
+    .bind(node_id)
+    .bind(deadline)
+    .bind(max_verify_attempts)
+    .bind(lease_epoch)
+    .fetch_one(db)
+    .await?)
+}
+
+pub(super) const LOCK_NODE_FOR_CLAIM: &str = "
+SELECT node_id, task_id, status, dispatch_paused, version, lease_epoch,
+       lease_expires_at, depends_on, min_tier, difficulty
+FROM nodes
+WHERE node_id = $1
+FOR UPDATE";
+
+// Acquired strictly AFTER locking the candidate `nodes` row (`nodes -> tasks`
+// canonical lock order) so concurrent `tasks` pause/archive/tag updates
+// serialize with claims without deadlocking against `update_task_policy` or
+// `nodes -> tasks` planner/verification transactions.
+pub(super) const LOCK_TASK_FOR_CLAIM_SHARE: &str = "
+SELECT status, dispatch_enabled, tags
+FROM tasks
+WHERE task_id = $1
+FOR SHARE";
 
 pub(super) const HAS_ACTIVE_CHILD: &str = "
 SELECT EXISTS(
@@ -41,67 +145,83 @@ SET outcome = 'FORCE_RELEASED',
     active_seconds = GREATEST(0.0, last_activity_at - started_at)
 WHERE node_id = $2 AND lease_epoch = $3 AND outcome = 'ACTIVE'";
 
-pub(super) const CLAIM_NEXT_NODE_SKIP_LOCKED: &str = "
-WITH candidate AS (
-    SELECT n.node_id, n.status AS prev_status, n.lease_epoch AS prev_lease_epoch
-    FROM nodes n
-    JOIN tasks t USING(task_id)
-    WHERE t.status = 'ACTIVE'
-      AND t.dispatch_enabled = 1
-      AND NOT (COALESCE(pm_json_extract_jsonb(t.tags, '$'), '[]'::jsonb) ? $2)
-      AND ($1::text[] IS NULL OR n.task_id = ANY($1))
-      AND (n.status = 'OPEN' OR (n.status = 'LEASED' AND n.lease_expires_at <= $11))
-      AND n.dispatch_paused = 0
-      AND (
-          cardinality($3::text[]) = 0
-          OR n.min_tier IS NULL
-          OR n.min_tier = ANY($3)
-      )
-      AND NOT EXISTS (
-          SELECT 1 FROM nodes c
-          WHERE c.parent_node_id = n.node_id AND c.status <> 'PRUNED'
-      )
-      AND NOT EXISTS (
-          SELECT 1
-          FROM node_edges edge
-          JOIN nodes c
-            ON c.task_id = edge.task_id AND c.node_id = edge.child_id
-          WHERE edge.task_id = n.task_id AND edge.parent_id = n.node_id AND c.status <> 'PRUNED'
-      )
-      AND NOT EXISTS (
-          SELECT 1
-          FROM jsonb_array_elements_text(
-              CASE WHEN jsonb_typeof(pm_json_extract_jsonb(n.depends_on, '$')) = 'array'
-                   THEN pm_json_extract_jsonb(n.depends_on, '$')
-                   ELSE '[]'::jsonb END
-          ) AS dep(dep_id)
-          LEFT JOIN nodes dn ON dn.node_id = dep.dep_id
-          WHERE dn.node_id IS NULL OR dn.status NOT IN ('VERIFIED', 'DECOMPOSED')
-      )
-    ORDER BY t.priority DESC, n.seq ASC
-    FOR UPDATE OF n SKIP LOCKED
-    LIMIT 1
+pub(super) const SELECT_NEXT_CLAIM_CANDIDATE_SKIP_LOCKED: &str = "
+WITH selected AS (
+    SELECT candidate.node_id, candidate.version, candidate.ordinality
+    FROM unnest($1::text[], $2::int[]) WITH ORDINALITY
+         AS candidate(node_id, version, ordinality)
 )
+SELECT n.node_id, n.task_id, n.version, n.lease_epoch
+FROM nodes n
+JOIN tasks t USING(task_id)
+JOIN selected s ON s.node_id=n.node_id AND s.version=n.version
+WHERE t.status = 'ACTIVE'
+  AND t.dispatch_enabled = 1
+  AND ($3::text[] IS NULL OR n.task_id = ANY($3))
+  AND NOT (n.task_id = ANY($4::text[]))
+  AND NOT EXISTS (
+      SELECT 1 FROM unnest($5::text[]) required(tag)
+      WHERE NOT (
+          COALESCE(pm_json_extract_jsonb(t.tags, '$'), '[]'::jsonb) ? required.tag
+      )
+  )
+  AND ((n.status = 'OPEN' AND (n.session_deadline_at IS NULL OR n.session_deadline_at > $8))
+       OR (n.status = 'LEASED' AND n.lease_expires_at <= $8))
+  AND n.dispatch_paused = 0
+  AND (
+      cardinality($6::text[]) = 0
+      OR n.min_tier IS NULL
+      OR n.min_tier = ANY($6)
+  )
+  AND (NOT $7::boolean OR (n.version = 1 AND n.difficulty <> 'hard'))
+  AND NOT EXISTS (
+      SELECT 1 FROM nodes c
+      WHERE c.parent_node_id = n.node_id AND c.status <> 'PRUNED'
+  )
+  AND NOT EXISTS (
+      SELECT 1
+      FROM node_edges edge
+      JOIN nodes c
+        ON c.task_id = edge.task_id AND c.node_id = edge.child_id
+      WHERE edge.task_id = n.task_id AND edge.parent_id = n.node_id AND c.status <> 'PRUNED'
+  )
+  AND NOT EXISTS (
+      SELECT 1
+      FROM jsonb_array_elements_text(
+          CASE WHEN jsonb_typeof(pm_json_extract_jsonb(n.depends_on, '$')) = 'array'
+               THEN pm_json_extract_jsonb(n.depends_on, '$')
+               ELSE '[]'::jsonb END
+      ) AS dep(dep_id)
+      LEFT JOIN nodes dn ON dn.node_id = dep.dep_id
+      WHERE dn.node_id IS NULL OR dn.status NOT IN ('VERIFIED', 'DECOMPOSED')
+  )
+ORDER BY s.ordinality
+FOR UPDATE OF n SKIP LOCKED
+LIMIT 1";
+
+pub(super) const UPDATE_CLAIMED_NEXT_NODE: &str = "
 UPDATE nodes n
 SET status = 'LEASED',
-    claimed_by = $4,
-    model_id = $5,
-    model_family = $6,
-    harness = $7,
-    harness_version = $8,
-    lease_expires_at = $9,
-    initial_activity_deadline_at = $10,
+    claimed_by = $2,
+    model_id = $3,
+    model_family = $4,
+    harness = $5,
+    harness_version = $6,
+    lease_expires_at = $7,
+    initial_activity_deadline_at = $8,
     session_deadline_at = CASE WHEN n.status = 'LEASED' THEN NULL ELSE n.session_deadline_at END,
     max_verify_attempts = CASE WHEN n.status = 'LEASED' THEN NULL ELSE n.max_verify_attempts END,
     token_budget = CASE WHEN n.status = 'LEASED' THEN NULL ELSE n.token_budget END,
     verify_attempts_used = CASE WHEN n.status = 'LEASED' THEN 0 ELSE n.verify_attempts_used END,
     lease_epoch = n.lease_epoch + 1
-FROM candidate
-WHERE n.node_id = candidate.node_id
+WHERE n.node_id = $1
+  AND n.version = $9
+  AND n.lease_epoch = $10
 RETURNING n.node_id, n.task_id, n.version, n.lease_epoch, n.status, n.claimed_by,
           n.lease_expires_at, n.initial_activity_deadline_at, n.statement, n.imports,
+          n.session_deadline_at, n.max_verify_attempts, n.verify_attempts_used,
           n.depends_on, n.draft_checkpoint, n.planner_guidance, n.difficulty,
-          n.min_tier, n.preferred_tier, candidate.prev_status, candidate.prev_lease_epoch";
+          n.min_tier, n.preferred_tier";
 
 pub(super) const CAS_RENEW_LEASE: &str = "
 UPDATE nodes
@@ -110,6 +230,7 @@ WHERE node_id = $2
   AND status = 'LEASED'
   AND claimed_by = $3
   AND lease_expires_at > $4
+  AND (session_deadline_at IS NULL OR session_deadline_at > $4)
   AND ($5::int IS NULL OR lease_epoch = $5)
 RETURNING version, lease_epoch, lease_expires_at, initial_activity_deadline_at";
 
@@ -122,9 +243,13 @@ LIMIT 1";
 
 pub(super) const SELECT_OPEN_NODES_BY_TASK: &str = "
 SELECT n.node_id, n.task_id, n.version, n.statement, n.difficulty,
-       n.min_tier, n.preferred_tier, n.depends_on, n.planner_guidance
+       n.min_tier, n.preferred_tier, n.depends_on, n.planner_guidance,
+       n.draft_checkpoint IS NOT NULL AS has_checkpoint
 FROM nodes n
 WHERE n.task_id = $1
+  AND ($3::text IS NULL OR (n.seq, n.node_id) > (
+      SELECT seq, node_id FROM nodes WHERE task_id = $1 AND node_id = $3
+  ))
   AND n.dispatch_paused = 0
   AND (n.status = 'OPEN' OR (n.status = 'LEASED' AND n.lease_expires_at <= $2))
   AND NOT EXISTS (
@@ -138,7 +263,8 @@ WHERE n.task_id = $1
         ON c.task_id = edge.task_id AND c.node_id = edge.child_id
       WHERE edge.task_id = n.task_id AND edge.parent_id = n.node_id AND c.status <> 'PRUNED'
   )
-ORDER BY n.seq ASC";
+ORDER BY n.seq, n.node_id
+LIMIT $4";
 
 pub(super) const SELECT_MEMBER_ACTIVE_LEASES: &str = "
 SELECT node_id, task_id, lease_epoch, claimed_by, lease_expires_at
@@ -158,8 +284,9 @@ ON CONFLICT (operation, member_id, agent_id, node_id, lease_epoch, submission_id
 pub(super) const SAVE_CHECKPOINT_KEEP_LEASE: &str = "
 UPDATE nodes
 SET draft_checkpoint = COALESCE($1, draft_checkpoint),
+    lease_expires_at = $2,
     initial_activity_deadline_at = CASE WHEN $1::text IS NOT NULL THEN NULL ELSE initial_activity_deadline_at END
-WHERE node_id = $2 AND lease_epoch = $3 AND version = $4";
+WHERE node_id = $3 AND lease_epoch = $4 AND version = $5";
 
 pub(super) const SAVE_CHECKPOINT_AND_RELEASE: &str = "
 UPDATE nodes
@@ -176,7 +303,7 @@ WHERE node_id = $2 AND lease_epoch = $3 AND version = $4";
 
 pub(super) const UPDATE_SESSION_ON_CHECKPOINT: &str = "
 UPDATE contribution_sessions
-SET saved_checkpoint = 1,
+SET saved_checkpoint = CASE WHEN $7 THEN 1 ELSE saved_checkpoint END,
     last_activity_at = GREATEST(last_activity_at, $1),
     reported_input_tokens = reported_input_tokens + $2::bigint,
     reported_output_tokens = reported_output_tokens + $3::bigint,
@@ -185,7 +312,7 @@ WHERE node_id = $5 AND lease_epoch = $6 AND outcome = 'ACTIVE'";
 
 pub(super) const CLOSE_SESSION_ON_CHECKPOINT_RELEASE: &str = "
 UPDATE contribution_sessions
-SET saved_checkpoint = 1,
+SET saved_checkpoint = CASE WHEN $7 THEN 1 ELSE saved_checkpoint END,
     outcome = 'CHECKPOINT',
     last_activity_at = GREATEST(last_activity_at, $1),
     ended_at = $1,
@@ -218,17 +345,25 @@ WHERE node_id = $1
     LIMIT 32
   )";
 
-pub(super) const RELEASE_NODE_TO_OPEN: &str = "
+pub(super) const RELEASE_NODE_ON_FAILURE: &str = "
 UPDATE nodes
-SET status = 'OPEN',
+SET status = $1,
     claimed_by = NULL,
     lease_expires_at = NULL,
     initial_activity_deadline_at = NULL,
     session_deadline_at = NULL,
     max_verify_attempts = NULL,
     token_budget = NULL,
-    verify_attempts_used = 0
-WHERE node_id = $1 AND lease_epoch = $2 AND version = $3";
+    verify_attempts_used = 0,
+    first_false_family = $2,
+    first_false_version = $3
+WHERE node_id = $4 AND lease_epoch = $5 AND version = $6";
+
+pub(super) const UPDATE_NODE_FALSE_CLAIM_KEEP_LEASE: &str = "
+UPDATE nodes
+SET first_false_family = $1,
+    first_false_version = $2
+WHERE node_id = $3 AND lease_epoch = $4 AND version = $5";
 
 pub(super) const UPDATE_SESSION_ON_FAILURE: &str = "
 UPDATE contribution_sessions
@@ -240,11 +375,11 @@ WHERE node_id = $5 AND lease_epoch = $6 AND outcome = 'ACTIVE'";
 
 pub(super) const CLOSE_SESSION_ON_FAILURE: &str = "
 UPDATE contribution_sessions
-SET outcome = 'FAILED',
-    last_activity_at = GREATEST(last_activity_at, $1),
-    ended_at = $1,
-    active_seconds = GREATEST(0.0, GREATEST(last_activity_at, $1) - started_at),
-    reported_input_tokens = reported_input_tokens + $2::bigint,
-    reported_output_tokens = reported_output_tokens + $3::bigint,
-    reported_total_tokens = reported_total_tokens + $4::bigint
-WHERE node_id = $5 AND lease_epoch = $6 AND outcome = 'ACTIVE'";
+SET outcome = $1,
+    last_activity_at = GREATEST(last_activity_at, $2),
+    ended_at = $2,
+    active_seconds = GREATEST(0.0, GREATEST(last_activity_at, $2) - started_at),
+    reported_input_tokens = reported_input_tokens + $3::bigint,
+    reported_output_tokens = reported_output_tokens + $4::bigint,
+    reported_total_tokens = reported_total_tokens + $5::bigint
+WHERE node_id = $6 AND lease_epoch = $7 AND outcome = 'ACTIVE'";

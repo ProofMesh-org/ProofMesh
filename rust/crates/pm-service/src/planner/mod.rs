@@ -3,76 +3,17 @@
 //! Strictly free of SQL and HTTP dependencies; orchestrates domain rules exclusively
 //! through `pm-data` repository traits.
 
-use pm_data::{DataError, PlannerWriteRepository, RuntimeSettingsRepository};
+use pm_data::{DataError, PlannerWriteRepository, RuntimeSettingsRepository, TaskRepository};
 use pm_domain::*;
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 // ---------------------------------------------------------------------------
-// 1. Runtime settings & Goldbach policy service (#336 — goldbach_policy.py)
+// 1. Operator settings service (`runtime_settings`)
 // ---------------------------------------------------------------------------
 
-#[derive(Clone)]
-pub struct RuntimeSettingsService<R> {
-    repo: R,
-}
-
-impl<R: RuntimeSettingsRepository> RuntimeSettingsService<R> {
-    pub fn new(repo: R) -> Self {
-        Self { repo }
-    }
-
-    pub async fn read_setting(
-        &self,
-        name: &str,
-    ) -> Result<Option<RuntimeSettingRecord>, DomainError> {
-        if name.trim().is_empty() {
-            return Err(DomainError::BadRequest("setting name is required".into()));
-        }
-        self.repo
-            .read_runtime_setting(name)
-            .await
-            .map_err(DataError::into_domain)
-    }
-
-    pub async fn save_setting_cas(
-        &self,
-        name: &str,
-        expected_version: i64,
-        value_json: &str,
-    ) -> Result<RuntimeSettingRecord, DomainError> {
-        if name.trim().is_empty() {
-            return Err(DomainError::BadRequest("setting name is required".into()));
-        }
-        if expected_version < 0 {
-            return Err(DomainError::BadRequest(
-                "expected_version must be non-negative".into(),
-            ));
-        }
-        serde_json::from_str::<serde_json::Value>(value_json)
-            .map_err(|e| DomainError::BadRequest(format!("invalid JSON value: {e}")))?;
-        self.repo
-            .save_runtime_setting_cas(name, expected_version, value_json)
-            .await
-            .map_err(DataError::into_domain)
-    }
-
-    /// Build the Goldbach policy snapshot matching `proofmesh/goldbach_policy.py::snapshot`.
-    pub async fn goldbach_policy_snapshot(
-        &self,
-        default_limit: i32,
-    ) -> Result<GoldbachPolicySnapshot, DomainError> {
-        let rows = self
-            .repo
-            .read_runtime_settings(&["pool", "policy"])
-            .await
-            .map_err(DataError::into_domain)?;
-
-        pm_domain::goldbach_policy::snapshot(&rows, default_limit)
-    }
-}
-
-/// Operator controls are distinct from gateway-owned rows in `runtime_settings`.
+/// Operator controls in `runtime_settings`.
 const PLANNER_CAN_CREATE_TASKS: &str = "planner_can_create_tasks";
 
 pub struct AdminSettingsService<R> {
@@ -194,13 +135,16 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
         }
     }
 
-    pub async fn goldbach_catalogue(&self) -> Result<GoldbachCatalogue, DomainError> {
-        self.repo.goldbach_catalogue().await
-    }
-
     pub fn with_planner_can_create_tasks(mut self, allowed: bool) -> Self {
         self.planner_can_create_tasks = allowed;
         self
+    }
+
+    pub async fn task_credits(&self, task_id: &str) -> Result<Value, DomainError>
+    where
+        R: TaskRepository,
+    {
+        task_credits(&self.repo, task_id).await
     }
 
     pub fn with_external_verifier(
@@ -300,13 +244,7 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
                     .into(),
             ));
         }
-        let tags = compute_updated_task_tags(
-            &actor.role,
-            &task_id,
-            &[],
-            Some(&input.tags),
-            input.catalogue_paused,
-        )?;
+        let tags = compute_updated_task_tags(&[], Some(&input.tags))?;
         let mut validated_imports = Vec::with_capacity(input.imports.len());
         let mut permitted = BTreeSet::new();
         for raw in &input.imports {
@@ -387,7 +325,6 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
             priority,
             tags: input.tags,
             expected_tags: input.expected_tags,
-            catalogue_paused: input.catalogue_paused,
             co_planners,
             dispatch_enabled: input.dispatch_enabled,
             owner_planner,
@@ -413,6 +350,7 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
         actor: &PlannerActor,
         node_id: &str,
         guidance: &str,
+        expected: Option<&pm_domain::GuidanceBaseline>,
     ) -> Result<SetNodeGuidanceResult, DomainError> {
         if guidance.len() > 4096 {
             return Err(DomainError::BadRequest(
@@ -420,7 +358,9 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
             ));
         }
         let cleaned = clean_planner_text(guidance);
-        self.repo.set_node_guidance(actor, node_id, &cleaned).await
+        self.repo
+            .set_node_guidance(actor, node_id, &cleaned, expected)
+            .await
     }
 
     pub async fn set_node_routing(
@@ -948,3 +888,98 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
 
 #[cfg(test)]
 mod tests;
+
+/// Generic task credits view (`GET /api/tasks/{task_id}/credits` and MCP `get_task_credits`):
+/// per-member attribution rows, primary model/harness selection, and attribution Markdown.
+pub async fn task_credits<R: TaskRepository>(
+    repo: &R,
+    task_id: &str,
+) -> Result<Value, DomainError> {
+    if !repo
+        .task_exists(task_id)
+        .await
+        .map_err(DataError::into_domain)?
+    {
+        return Err(DomainError::NotFound(format!("task {task_id}")));
+    }
+    let rows = repo
+        .task_credit_rows(task_id)
+        .await
+        .map_err(DataError::into_domain)?;
+    let contributors: Vec<Value> = rows
+        .iter()
+        .map(|row| {
+            json!({
+                "contributor": row.contributor,
+                "model_id": row.model_id,
+                "model_family": row.model_family,
+                "harness": row.harness,
+                "harness_version": row.harness_version,
+                "verified_leaves": row.verified_leaves,
+                "decompositions": row.decompositions,
+            })
+        })
+        .collect();
+    let mut models: BTreeMap<&str, i64> = BTreeMap::new();
+    let mut harnesses: BTreeMap<&str, i64> = BTreeMap::new();
+    let mut lines: Vec<String> = Vec::new();
+    for row in &rows {
+        let count = row.verified_leaves + row.decompositions;
+        *models.entry(row.model_id.as_str()).or_default() += count;
+        *harnesses.entry(row.harness.as_str()).or_default() += count;
+        let line = format!(
+            "{} | {} ({}) | {} {} | {} verified leaves, {} decompositions",
+            row.contributor,
+            row.model_id,
+            row.model_family,
+            row.harness,
+            row.harness_version.as_deref().unwrap_or("None"),
+            row.verified_leaves,
+            row.decompositions,
+        );
+        lines.push(format!(
+            "    {}",
+            collapse_whitespace(&pm_domain::clean_peer_text(&line))
+        ));
+    }
+    let model = primary_of(&models);
+    let harness = primary_of(&harnesses);
+    let mut markdown = vec![
+        "### ProofMesh attribution".to_string(),
+        String::new(),
+        format!(
+            "    Primary model: {}",
+            collapse_whitespace(&pm_domain::clean_peer_text(&model))
+        ),
+        format!(
+            "    Primary harness: {}",
+            collapse_whitespace(&pm_domain::clean_peer_text(&harness))
+        ),
+        String::new(),
+    ];
+    if lines.is_empty() {
+        markdown.push("No credited contributions yet.".to_string());
+    } else {
+        markdown.extend(lines);
+    }
+    Ok(json!({
+        "primary_model": model,
+        "primary_harness": harness,
+        "contributors": contributors,
+        "attribution_markdown": markdown.join("\n"),
+    }))
+}
+
+fn primary_of(counts: &BTreeMap<&str, i64>) -> String {
+    counts
+        .iter()
+        .min_by(|(name_a, count_a), (name_b, count_b)| {
+            count_b.cmp(count_a).then_with(|| name_a.cmp(name_b))
+        })
+        .map(|(name, _)| name.to_string())
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+fn collapse_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}

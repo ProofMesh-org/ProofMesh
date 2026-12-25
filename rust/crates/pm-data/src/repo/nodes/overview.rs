@@ -240,16 +240,6 @@ pub(super) async fn get_task_overview_bundle(
     };
     let task = TaskRecord::decode(&task_row)?;
 
-    let focus_paused: bool = sqlx::query_scalar(
-        "SELECT EXISTS (
-            SELECT 1 FROM task_notes
-            WHERE task_id = $1 AND author_role = 'host' AND kind = 'goldbach_focus_paused'
-        )",
-    )
-    .bind(task_id)
-    .fetch_one(&mut *tx)
-    .await?;
-
     // Legacy `exploration_*` tables were dropped in migration 0038 (DEC-22 Option A).
     let exploration = None;
 
@@ -457,7 +447,6 @@ pub(super) async fn get_task_overview_bundle(
         failure_aggregates,
         pending_proposals,
         negative_cache,
-        focus_paused,
         exploration,
     }))
 }

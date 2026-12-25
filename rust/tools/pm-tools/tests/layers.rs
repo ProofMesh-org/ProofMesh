@@ -180,6 +180,15 @@ fn architecture_gate_enforces_budgets_and_topics() {
         "pub fn run_Vaughan() {}\n",
         "pub fn check_Liouville() {}\n",
         "pub const X: &str = \"https://example.com/Goldbach_Barrier\";\n",
+        "pub const G: &str = \"goldbach\";\n",
+        "pub const GRH_U: &str = \"grh_support\";\n",
+        "pub const GRH_D: &str = \"GRH-mode\";\n",
+        "pub const R: &str = \"RiemannHypothesis\";\n",
+        "pub const TB_U: &str = \"task_breaker\";\n",
+        "pub const TB_D: &str = \"task-breaker\";\n",
+        "pub const RC_U: &str = \"reflux_congestion\";\n",
+        "pub const RC_D: &str = \"reflux-congestion\";\n",
+        "pub const CP: &str = \"catalogue-paused\";\n",
         "pub const Y: &str = \"PM_SUCCESS_MINER\";\n",
     ] {
         fs::write(root.join("crates/pm-service/src/lib.rs"), sample).unwrap();
@@ -190,6 +199,17 @@ fn architecture_gate_enforces_budgets_and_topics() {
             "{stderr}"
         );
     }
+    // Generic Lean module import `ResearchSupport.GRH` has no separator after `GRH` and stays allowed.
+    fs::write(
+        root.join("crates/pm-service/src/lib.rs"),
+        "pub const MOD: &str = \"ResearchSupport.GRH\";\n",
+    )
+    .unwrap();
+    let (code, _, stderr) = run_native(tmp.path(), &["--rust-root", "ws"]);
+    assert_eq!(
+        code, 0,
+        "ResearchSupport.GRH must not trigger topic gate: {stderr}"
+    );
     fs::write(
         root.join("crates/pm-service/src/lib.rs"),
         "pub fn ok() {}\n",
@@ -368,4 +388,180 @@ fn service_concrete_types_and_host_grouped_data_modules_are_blocked() {
     .unwrap();
     let (code, _, err) = run();
     assert_eq!(code, 0, "{err}");
+}
+
+#[test]
+fn architecture_exempts_suffix_and_subdir_test_modules() {
+    let tmp = architecture_fixture();
+    let root = tmp.path().join("ws");
+    fs::write(root.join("architecture.toml"), APPROVED_MEMBERS).unwrap();
+    let run = || run_native(tmp.path(), &["--rust-root", "ws"]);
+
+    let large = "fn case() {}\n".repeat(1200);
+    let suffix = root.join("crates/pm-service/src/presence_tests.rs");
+    let subdir = root.join("crates/pm-service/src/presence_tests/fixtures.rs");
+    fs::create_dir_all(subdir.parent().unwrap()).unwrap();
+    fs::write(&suffix, &large).unwrap();
+    fs::write(&subdir, &large).unwrap();
+    let (exit, _, err) = run();
+    assert_eq!(exit, 0, "expected *_tests.rs and *_tests/ exemption: {err}");
+
+    // Non-test file containing `_tests_` in the stem must still be enforced.
+    let helper = root.join("crates/pm-service/src/presence_tests_helper.rs");
+    fs::write(&helper, "pub fn prod() {}\n".repeat(1001)).unwrap();
+    let (exit, _, err) = run();
+    assert_eq!(exit, 1);
+    assert!(
+        err.contains("presence_tests_helper.rs: 1001 lines exceeds 1000 (#880)"),
+        "{err}"
+    );
+}
+
+#[test]
+fn architecture_counts_production_lines_excluding_inline_cfg_test() {
+    let tmp = architecture_fixture();
+    let root = tmp.path().join("ws");
+    fs::write(root.join("architecture.toml"), APPROVED_MEMBERS).unwrap();
+    let run = || run_native(tmp.path(), &["--rust-root", "ws"]);
+    let target = root.join("crates/pm-service/src/presence.rs");
+
+    // 200 production lines + >1000 lines inside #[cfg(test)] and #[cfg(all(test, ...))],
+    // including unbalanced braces inside string, raw-string, char, and comment literals.
+    let prod_with_large_tests = format!(
+        "{}\n\
+        #[cfg(test)]\n\
+        // doc comment; with semicolon\n\
+        #[allow(dead_code)]\n\
+        mod tests {{\n\
+            const STR_BRACE: &str = \"}}}}}}\";\n\
+            const RAW_BRACE: &str = r#\"}}}}\"#;\n\
+            const CHAR_BRACE: char = '}}';\n\
+            // unbalanced }} in comment\n\
+        {}}}\n\
+        #[cfg(all(test, target_os = \"linux\"))]\n\
+        mod linux_tests {{\n\
+        {}}}\n",
+        "pub fn prod() {}\n".repeat(200),
+        "    fn t() {}\n".repeat(950),
+        "    fn u() {}\n".repeat(200),
+    );
+    fs::write(&target, prod_with_large_tests).unwrap();
+    let (exit, _, err) = run();
+    assert_eq!(
+        exit, 0,
+        "inline #[cfg(test)] should not count toward prod lines: {err}"
+    );
+
+    // Exactly 1000 production lines plus a trailing #[cfg(test)] block must pass cleanly.
+    let exact_boundary = format!(
+        "{}#[cfg(test)]\nmod tests {{\n    fn t() {{}}\n}}\n",
+        "pub fn prod() {}\n".repeat(1000),
+    );
+    fs::write(&target, exact_boundary).unwrap();
+    let (exit, _, err) = run();
+    assert_eq!(
+        exit, 0,
+        "exact 1000 prod lines + #[cfg(test)] should pass: {err}"
+    );
+
+    // >1000 production lines must still be rejected even with #[cfg(test)] present.
+    let oversized_prod = format!(
+        "{}#[cfg(test)]\nmod tests {{\n    fn t() {{}}\n}}\n",
+        "pub fn prod() {}\n".repeat(1001),
+    );
+    fs::write(&target, oversized_prod).unwrap();
+    let (exit, _, err) = run();
+    assert_eq!(exit, 1);
+    assert!(
+        err.contains("presence.rs: 1001 lines exceeds 1000 (#880)"),
+        "{err}"
+    );
+
+    // A comment or string literal mentioning #[cfg(test)] must not hide subsequent prod lines.
+    let spoofed = format!(
+        "// #[cfg(test)]\npub const S: &str = \"#[cfg(test)]\";\n{}",
+        "pub fn prod() {}\n".repeat(1000),
+    );
+    fs::write(&target, spoofed).unwrap();
+    let (exit, _, err) = run();
+    assert_eq!(exit, 1);
+    assert!(err.contains("lines exceeds 1000 (#880)"), "{err}");
+}
+
+#[test]
+fn architecture_isolates_topic_scan_from_inline_cfg_test() {
+    let tmp = architecture_fixture();
+    let root = tmp.path().join("ws");
+    fs::write(root.join("architecture.toml"), APPROVED_MEMBERS).unwrap();
+    let run = || run_native(tmp.path(), &["--rust-root", "ws"]);
+    let target = root.join("crates/pm-service/src/lib.rs");
+
+    // Retired research terms inside inline #[cfg(test)] regression tests must not false-positive.
+    let regression_only = concat!(
+        "pub fn ok() {}\n",
+        "#[cfg(test)]\n",
+        "mod tests {\n",
+        "    const BRACE: &str = \"}} Vaughan\";\n",
+        "    const BARRIER: &str = \"goldbach_barrier\";\n",
+        "    const MINER: &str = \"pm_success_miner\";\n",
+        "}\n",
+    );
+    fs::write(&target, regression_only).unwrap();
+    let (exit, _, err) = run();
+    assert_eq!(
+        exit, 0,
+        "inline #[cfg(test)] topic mention should pass: {err}"
+    );
+
+    // Topic mentions in production code after #[cfg(test)] must still be blocked.
+    let leaked_prod = concat!(
+        "#[cfg(test)]\n",
+        "mod tests {\n",
+        "    const OK: &str = \"Vaughan\";\n",
+        "}\n",
+        "pub const LEAK: &str = \"Liouville\";\n",
+    );
+    fs::write(&target, leaked_prod).unwrap();
+    let (exit, _, err) = run();
+    assert_eq!(exit, 1);
+    assert!(
+        err.contains("research logic belongs in an external lab"),
+        "{err}"
+    );
+
+    // Putting #[cfg(test)] inside a production string literal must not bypass the topic gate.
+    let smuggled =
+        "pub const S: &str = \"#[cfg(test)] mod t { const X: &str = \\\"Vaughan\\\"; }\";\n";
+    fs::write(&target, smuggled).unwrap();
+    let (exit, _, err) = run();
+    assert_eq!(exit, 1);
+    assert!(
+        err.contains("research logic belongs in an external lab"),
+        "{err}"
+    );
+    fs::write(&target, "pub fn ok() {}\n").unwrap();
+
+    // Dedicated test modules (`*_tests.rs`, `*_tests/`, `/tests/`, `/tests.rs`) are exempt
+    // from the topic scan just like inline `#[cfg(test)]` blocks.
+    let test_payload = concat!(
+        "const G: &str = \"goldbach\";\n",
+        "const R: &str = \"riemann\";\n",
+        "const T: &str = \"task_breaker reflux-congestion catalogue-paused grh_support\";\n",
+    );
+    let test_paths = [
+        "crates/pm-service/src/retired_tests.rs",
+        "crates/pm-service/src/retired_tests/goldbach_compat.rs",
+        "crates/pm-router/src/tests/route_matrix.rs",
+        "crates/pm-host/src/tests.rs",
+    ];
+    for rel in test_paths {
+        let full = root.join(rel);
+        fs::create_dir_all(full.parent().unwrap()).unwrap();
+        fs::write(&full, test_payload).unwrap();
+    }
+    let (exit, _, err) = run();
+    assert_eq!(
+        exit, 0,
+        "test modules must be exempt from topic scan: {err}"
+    );
 }

@@ -16,6 +16,7 @@ pub(crate) struct PgEnvConfig {
     pub database_url: Option<String>,
     pub schema: Option<String>,
     pub max_connections: u32,
+    pub read_max_connections: Option<u32>,
     pub statement_timeout: Option<Duration>,
 }
 
@@ -72,6 +73,25 @@ impl PgEnvConfig {
             return Err("PROOFMESH_RUST_PG_MAX_CONNECTIONS must be positive".into());
         }
 
+        let read_max_connections = match nonempty(&lookup, "PROOFMESH_RUST_PG_READ_MAX_CONNECTIONS")
+        {
+            Some(raw) => {
+                let value = raw.parse::<u32>().map_err(|error| {
+                    format!("invalid PROOFMESH_RUST_PG_READ_MAX_CONNECTIONS {raw:?}: {error}")
+                })?;
+                if value == 0 {
+                    None
+                } else if !(1..=64).contains(&value) {
+                    return Err(format!(
+                        "PROOFMESH_RUST_PG_READ_MAX_CONNECTIONS {raw:?} must be between 1 and 64, or 0 to share the primary pool"
+                    ));
+                } else {
+                    Some(value)
+                }
+            }
+            None => None,
+        };
+
         let statement_timeout = match nonempty(&lookup, "PROOFMESH_RUST_PG_STATEMENT_TIMEOUT_MS") {
             Some(raw) => {
                 let millis = raw.parse::<u64>().map_err(|error| {
@@ -97,6 +117,7 @@ impl PgEnvConfig {
             database_url,
             schema,
             max_connections,
+            read_max_connections,
             statement_timeout,
         })
     }

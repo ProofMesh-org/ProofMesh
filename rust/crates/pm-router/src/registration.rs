@@ -1,6 +1,8 @@
 use super::*;
 use axum::http::{Method, Uri};
 
+const RETIRED_ADAPTER_ROUTE_MESSAGE: &str = "This route has retired from pm-host. Use the standalone ProofMesh-Adapter-Goldbach service instead.";
+
 /// Keep 404 for clients that use it to stop legacy setup. Match only retired
 /// method/path pairs. Do not inspect credentials, query parameters or bodies.
 async fn missing_route(method: Method, uri: Uri) -> ApiError {
@@ -13,13 +15,22 @@ async fn missing_route(method: Method, uri: Uri) -> ApiError {
         | (Method::GET | Method::POST, "/api/verifiers/admission") => {
             "The built-in verifier has retired. Use the v4 installer for volunteer drafts or configure the independent ProofMesh-Verifier service for trusted workers."
         }
-        (Method::GET, path)
+        (
+            Method::GET | Method::HEAD,
+            "/api/goldbach/sync-health"
+            | "/api/goldbach/reflux-congestion"
+            | "/api/goldbach/task-breaker",
+        ) => RETIRED_ADAPTER_ROUTE_MESSAGE,
+        (_, path) if path == "/api/admin/goldbach" || path.starts_with("/api/admin/goldbach/") => {
+            RETIRED_ADAPTER_ROUTE_MESSAGE
+        }
+        (Method::GET | Method::HEAD, path)
             if path
                 .strip_prefix("/api/tasks/")
                 .and_then(|rest| rest.strip_suffix("/certificate"))
-                .is_some_and(|id| !id.is_empty() && !id.contains('/')) =>
+                .is_some_and(|task_id| !task_id.is_empty() && !task_id.contains('/')) =>
         {
-            "The built-in certificate queue retired in migration 0026; use source submission format."
+            "Task certificate routes have retired from pm-host. Use the standalone ProofMesh-Adapter-Goldbach service instead."
         }
         _ => return ApiError::not_found("route_not_taken_over"),
     };
@@ -105,24 +116,6 @@ pub fn build_router(state: AppState) -> Router {
             .route("/api/verifiers", read_route!(routes::live::verifiers_pool))
             .route("/api/dispatch/queue", read_route!(routes::dispatch::queue));
     }
-    if routes.contains(&RouteGroup::SyncHealth) {
-        app = app.route(
-            "/api/goldbach/sync-health",
-            read_route!(routes::sync::health),
-        );
-    }
-    if routes.contains(&RouteGroup::RefluxCongestion) {
-        app = app.route(
-            "/api/goldbach/reflux-congestion",
-            read_route!(routes::reflux::congestion),
-        );
-    }
-    if routes.contains(&RouteGroup::TaskBreaker) {
-        app = app.route(
-            "/api/goldbach/task-breaker",
-            read_route!(routes::task_breaker::snapshot),
-        );
-    }
     if routes.contains(&RouteGroup::ModelsTiers) {
         app = app.route(
             RouteGroup::ModelsTiers.path(),
@@ -166,6 +159,10 @@ pub fn build_router(state: AppState) -> Router {
             .route(
                 "/api/tasks/{task_id}",
                 read_route_with_path!(routes::tasks::overview),
+            )
+            .route(
+                "/api/tasks/{task_id}/nodes/{node_id}",
+                axum::routing::get(routes::tasks::node_detail),
             )
             .route(
                 "/api/tasks/{task_id}/notes",
@@ -289,33 +286,11 @@ pub fn build_router(state: AppState) -> Router {
                 "/api/admin/overview",
                 read_route!(routes::account::admin_overview),
             )
-            .route("/api/admin/settings", any(routes::account::admin_settings))
             .route(
-                "/api/admin/goldbach/catalogue",
-                any(|state: axum::extract::State<AppState>, request: axum::extract::Request| async move {
-                    match *request.method() {
-                        axum::http::Method::GET => routes::planner::catalogue_get(state, request).await,
-                        axum::http::Method::POST => routes::planner::catalogue_create(state, request).await,
-                        _ => crate::route_not_taken_over(),
-                    }
-                }),
+                "/api/admin/model-tiers/reload",
+                axum::routing::post(routes::account::admin_model_tiers_reload),
             )
-            .route(
-                "/api/admin/goldbach/catalogue/{task_id}",
-                post_route_with_path!(routes::planner::catalogue_policy),
-            )
-            .route(
-                "/api/admin/goldbach",
-                read_route!(routes::planner::gateway_plan),
-            )
-            .route(
-                "/api/admin/goldbach/{gap}",
-                read_route_with_path!(routes::planner::gateway_gap),
-            )
-            .route(
-                "/api/admin/goldbach/report",
-                post_route!(routes::planner::gateway_report),
-            );
+            .route("/api/admin/settings", any(routes::account::admin_settings));
     }
     if state.verifier_quarantine_token().is_some() {
         app = app.route(

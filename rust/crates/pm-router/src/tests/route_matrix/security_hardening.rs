@@ -178,93 +178,35 @@ async fn internal_verifier_quarantine_enforces_loopback_proxy_headers_maintenanc
 }
 
 #[tokio::test]
-async fn goldbach_admin_routes_require_admin_control_and_admin_rbac_without_preauth_oracle() {
-    // 1. STANDARD_CORE must not mount any /api/admin/goldbach* route (all 404).
-    let core_app = build_router(full_wired_state(&RouteGroup::STANDARD_CORE));
-    for req in [
-        request_with_token("/api/admin/goldbach", "admin"),
-        request_with_token("/api/admin/goldbach/L-test", "admin"),
-        request_with_token("/api/admin/goldbach/catalogue", "admin"),
-        post_json("/api/admin/goldbach/catalogue", Some("admin"), json!({})),
-        post_json(
-            "/api/admin/goldbach/catalogue/L-test",
-            Some("admin"),
-            json!({"catalogue_paused": true}),
-        ),
-        post_json("/api/admin/goldbach/report", Some("admin"), json!({})),
+async fn retired_goldbach_admin_routes_return_404_route_retired_under_all_route_sets() {
+    // Cutover-2B retired all /api/admin/goldbach* routes from pm-host regardless of route group.
+    for app in [
+        build_router(full_wired_state(&RouteGroup::STANDARD_CORE)),
+        build_router(full_wired_state(&[RouteGroup::AdminControl])),
     ] {
-        assert_eq!(call(core_app.clone(), req).await.0, StatusCode::NOT_FOUND);
+        for req in [
+            request("/api/admin/goldbach/not-a-gap?bogus=1"),
+            request_with_token("/api/admin/goldbach", "admin"),
+            request_with_token("/api/admin/goldbach/L-test", "admin"),
+            request_with_token("/api/admin/goldbach/catalogue", "admin"),
+            post_json("/api/admin/goldbach/catalogue", Some("admin"), json!({})),
+            post_json(
+                "/api/admin/goldbach/catalogue/L-test",
+                Some("admin"),
+                json!({"catalogue_paused": true}),
+            ),
+            post_json("/api/admin/goldbach/report", Some("admin"), json!({})),
+        ] {
+            let (status, _, body) = call(app.clone(), req).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            let payload = json(&body);
+            assert_eq!(payload["error"], "route_retired");
+            assert!(payload["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("ProofMesh-Adapter-Goldbach"));
+        }
     }
-
-    // 2. AdminControl mounts all 5 routes, rejects named planners with 403, and
-    //    authenticates before parsing gap/query on GET /api/admin/goldbach/{gap}.
-    let admin_app = build_router(full_wired_state(&[RouteGroup::AdminControl]));
-    assert_eq!(
-        call(
-            admin_app.clone(),
-            request("/api/admin/goldbach/not-a-gap?bogus=1")
-        )
-        .await
-        .0,
-        StatusCode::UNAUTHORIZED,
-        "anonymous malformed gateway_gap must return 401, not 400"
-    );
-    assert_eq!(
-        call(
-            admin_app.clone(),
-            request_with_token("/api/admin/goldbach/not-a-gap?bogus=1", "named-planner")
-        )
-        .await
-        .0,
-        StatusCode::FORBIDDEN,
-        "named planner on malformed gateway_gap must return 403, not 400"
-    );
-    for req in [
-        request_with_token("/api/admin/goldbach", "named-planner"),
-        request_with_token("/api/admin/goldbach/L-test", "named-planner"),
-        request_with_token("/api/admin/goldbach/catalogue", "named-planner"),
-        post_json(
-            "/api/admin/goldbach/catalogue",
-            Some("named-planner"),
-            json!({}),
-        ),
-        post_json(
-            "/api/admin/goldbach/catalogue/L-test",
-            Some("named-planner"),
-            json!({"catalogue_paused": true}),
-        ),
-        post_json(
-            "/api/admin/goldbach/report",
-            Some("named-planner"),
-            json!({}),
-        ),
-    ] {
-        assert_eq!(
-            call(admin_app.clone(), req).await.0,
-            StatusCode::FORBIDDEN,
-            "named planner must be forbidden on /api/admin/goldbach*"
-        );
-    }
-
-    // Host token ("planner", member_id=None) and named admin remain authorized.
-    assert_eq!(
-        call(
-            admin_app.clone(),
-            request_with_token("/api/admin/goldbach", "planner")
-        )
-        .await
-        .0,
-        StatusCode::OK
-    );
-    assert_eq!(
-        call(
-            admin_app.clone(),
-            request_with_token("/api/admin/goldbach/catalogue", "admin")
-        )
-        .await
-        .0,
-        StatusCode::OK
-    );
 }
 
 #[tokio::test]
@@ -272,10 +214,10 @@ async fn csrf_same_origin_and_no_store_and_server_time_etag_hardening() {
     let account = Arc::new(MaintenanceAccount::default());
     let app = build_router(full_wired_state(&RouteGroup::ALL).with_account_service(account));
 
-    // Cross-origin POSTs on /api/verification-jobs and /api/admin/goldbach/report are blocked.
+    // Cross-origin POSTs on /api/verification-jobs and /api/tasks/T-1/policy are blocked.
     for (path, token) in [
         ("/api/verification-jobs", "member"),
-        ("/api/admin/goldbach/report", "admin"),
+        ("/api/tasks/T-1/policy", "admin"),
     ] {
         let mut req = post_json(path, Some(token), json!({}));
         req.headers_mut()

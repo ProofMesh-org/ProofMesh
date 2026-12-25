@@ -15,7 +15,7 @@
 `pm-host` 是装配入口，负责配置、连接池、服务和路由注册。`pm-bench` 从外部通过 HTTP 对拍，不链接内部层或数据库驱动。其余成员见 [Cargo 工作区](../rust/Cargo.toml)。
 
 - 新功能和单一课题优先复用现有模块。新增 crate 先经架构 RFC 评审，说明依赖方向和无法复用的原因，获批后同步成员清单、适用的边界规则和正反测试。
-- 生产文件到 600 行时评估拆分。默认硬上限为 1,000 行。按职责拆分，集成测试放各 crate 的 `tests/`。不新增模拟数据库。现存超长文件、模拟仓储和课题元数据的额度仅限原路径，拆除后删除对应条目。
+- 生产文件到 600 行时评估拆分。默认硬上限为 1,000 行。按职责拆分，集成测试放各 crate 的 `tests/`。不新增模拟数据库。[现存例外](../rust/architecture.toml) 中的超长文件、模拟仓储与课题元数据历史额度已全部清零。
 - 研究台算法和专属存储留在独立仓库。研究台通过[项目 HTTP 契约](PROJECT_WORKBENCHES.md)读写工作和交付，不直连平台数据库。平台记录作者声明、复核与来源。人工接受不产生验证通过结论。
 - HTTP 与 MCP 表达同一操作时共用服务、领域类型和授权逻辑。新增工具先对照 [MCP 目录](../rust/crates/pm-service/src/mcp/catalog.rs)说明复用限制。新增请求与回执优先采用强类型，兼容旧接口时用契约测试锁定 JSON 字段。
 
@@ -29,11 +29,11 @@
 
 ### PostgreSQL 与兼容性
 
-迁移以 [版本化 SQL](../proofmesh/schema/sql/migrations/) 为准，用 [pm-schema-bundle](../rust/tools/pm-schema-bundle/) 重建内嵌制品。用约束保护唯一性，在 Rust 事务中显式更新状态、计数和事件，不新增业务触发器。耗时外部工作放在事务外，写回前再次核对版本与租约。
+迁移以 [版本化 SQL](../proofmesh/schema/sql/migrations/) 为准，用 [pm-schema-bundle](../rust/tools/pm-schema-bundle/) 重建内嵌制品。用约束保护唯一性，在 Rust 事务中显式更新状态、计数和事件，不新增业务副作用触发器；仅允许防篡改与并发不变式守卫触发器（如迁移 `0012`、`0031`），且须同步登记至 [TRIGGER_AND_TX_CONVERGENCE.md](TRIGGER_AND_TX_CONVERGENCE.md)。耗时外部工作放在事务外，写回前再次核对版本与租约。
 
 每个写操作写明锁序、重复请求的结果和回滚范围。现有项目模块在绑定时先锁项目再锁绑定，认领时[先共享锁定绑定，再锁工作](../rust/crates/pm-data/src/repo/projects/work.rs)，复核时[先锁工作，再锁交付](../rust/crates/pm-data/src/repo/projects/delivery.rs)。提交的重放规则见下文。仓储与端到端测试使用真实 PostgreSQL 16，每个测试创建并清理独立 schema。
 
-保持 v3 的读写与兼容路由契约。项目试点由 `PROOFMESH_RUST_ROUTES` 中的 `projects` 控制。关闭时项目请求返回 404 `project_route_not_found`，不转发给 v3。回退时保留迁移、事件和回执，按[试点回滚步骤](PROJECT_WORKBENCHES.md)复测。
+保持契约兼容性。项目试点由 `PROOFMESH_CAPABILITIES` 中的 `projects` 控制（例如 `PROOFMESH_CAPABILITIES=core,projects`）。关闭时项目请求返回 404 `project_route_not_found`。回退时保留迁移、事件和回执，按[试点回滚步骤](PROJECT_WORKBENCHES.md)复测。
 
 ## 最小模块样板 · 在已有工作上提交一次交付
 
@@ -88,6 +88,6 @@ cargo test --locked --manifest-path rust/Cargo.toml -p pm-tools --test layers
 
 检查器读取生产和构建依赖、指定层的源码引用、工作区成员、文件行数、模拟仓储路径及课题词。它按路径核对例外，无法证明事务顺序或两种协议的行为一致。[Rust CI](../.github/workflows/ci-rust.yml) 还会检查 schema 制品、格式、Clippy、工作区测试、PG16 和最低 Rust 版本。定向检查不能代替这些步骤。
 
-## 仍待评审的 v4 目标
+## 架构演进与现状（#881）
 
-[#881](https://github.com/ProofMesh-org/ProofMesh/issues/881) 提议收敛到 `pm-core`、`pm-store`、`pm-server` 和可选的 `pm-runner`，统一为 `AppError`，支持配置文件，并将 MCP 工具数量目标设为 15 个以内、上限 20 个。这些项目仍需评审和迁移方案。当前检查器没有强制该拓扑、错误类型或工具数。新模块继续使用上文的现行分层。
+[#881](https://github.com/ProofMesh-org/ProofMesh/issues/881) 提出的 15 个以内正交 MCP 工具目标已完成（`tools/list` 当前对外暴露 13/15 个规范正交工具，详见 [INTERFACE_CONTRACT.md](INTERFACE_CONTRACT.md#3-mcp-工具登记)），[现存例外](../rust/architecture.toml) 中的超长文件、模拟仓储与课题元数据历史额度亦已清零。其余结构提案（如收敛到 `pm-core`/`pm-store`/`pm-server`、统一 `AppError` 与配置文件支持）仍属后续重构候选，当前检查器继续按上文的现行三层拓扑执行门禁。

@@ -1,6 +1,8 @@
 mod admin_node_pg;
 mod github_account_pg;
+mod live_singleflight;
 mod presence_pg;
+mod tier_reload_pg;
 mod verifiers_admin_pg;
 
 use std::collections::BTreeMap;
@@ -81,6 +83,7 @@ fn unwired_config() -> HostConfig {
         unsafe_host_l1: false,
         tier_overrides: Vec::new(),
         member_tier_overrides: BTreeMap::new(),
+        tier_overrides_file: None,
         allow_unwired: true,
         metacognition: false,
         client_artifacts_hosted: false,
@@ -97,6 +100,7 @@ fn unwired_config() -> HostConfig {
         member_tokens: Vec::new(),
         pg_schema: None,
         pg_max_connections: 8,
+        pg_read_max_connections: None,
         pg_statement_timeout: None,
         backend: "lean".to_string(),
         reclaim_interval: Duration::from_secs(5),

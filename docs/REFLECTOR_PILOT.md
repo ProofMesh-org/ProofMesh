@@ -2,25 +2,24 @@
 
 ## Rust Host 的自动检查
 
-部署包含此变更的 Host 后，Lean 任务的 `submit_skeleton` 和 `submit_refinement` 自动调用 `pm_domain::reflector`。不需要 Agent 手动调用工具、设置开关或提交自检结果。新建子节点与复用的共享子节点均受检查。完整证明提交不经过拆分检查。
+部署包含此变更的 Host 后，Lean 任务的 `decompose_node`（及旧别名 `submit_skeleton`、`submit_refinement`）自动调用 `pm_domain::reflector`。不需要 Agent 手动调用工具、设置开关或提交自检结果。新建子节点与复用的共享子节点均受检查。完整证明提交不经过拆分检查。
 
 | 错误码 | 判定 | Agent 应如何处理 |
 | --- | --- | --- |
 | `REFLECTOR_PARENT_COPY` | 分词后与父命题相同。忽略空白、注释、外层括号与声明名 | 能闭合就直接交证明，否则提出不同的中间义务 |
 | `REFLECTOR_EMPTY_GOAL` | 空陈述、裸 True、False、⊤ 或 ⊥ | 将平凡步骤放在胶水证明中。保留有实际条件的否定命题 |
+| `REFLECTOR_RESIDUAL_GOAL` | 某子节点在补入同次拆分中其他子节点已提供的全部前提后仍可推出父命题（`Q₁ → … → P`），未实质化简目标 | 单独提交独立引理或修改拆分结构（条件分案如 `Q → P` 与 `¬Q → P` 不在此限） |
 | `REFLECTOR_SHAPE_LIMIT` | 新边造成连续同形节点超过 3 个，含起点和共享子树 | 停止重复换名，说明障碍并请求 Planner 调整路线 |
 
-前两项在提交新验证任务前检查。落库时在原事务中重新检查三项，按任务锁内的存活父子边和共享边计算，不把 depends_on 计为拆分层。旧回执的幂等读回不做新的拆分。拒绝时不会新增子节点或自动删除旧树。
+前两项（`REFLECTOR_PARENT_COPY`、`REFLECTOR_EMPTY_GOAL`）在提交新验证任务前由 `check_child` 检查；落库时在原事务中通过 `check_split` 检查全部四项（含 `REFLECTOR_RESIDUAL_GOAL` 与 `REFLECTOR_SHAPE_LIMIT`），按任务锁内的存活父子边和共享边计算，不把 `depends_on` 计为拆分层。旧回执的幂等读回不做新的拆分。拒绝时不会新增子节点或自动删除旧树。
 
 同形按简单绑定名和单字母小写变量的一致换名近似判断，保留数值和运算符。此检查不能判定任意 Lean 表达式语义等价，也可能要求合法的重复结构改写拆分方式。它不调用模型，不恢复下述旧接口。
 
 ## 历史试点（已退役）
 
-对应 [#66](https://github.com/zhu-chen/ProofMesh/issues/66)。数学负责人选择一条牵动多个分支的未证引理，独立会话找可检查的风险，Planner 回应，负责人决定是否调整。现有[单次引理复核模板](METACOGNITION.md#单次引理复核负责人按需使用)可直接用于手工基线。
+对应 [#66](https://github.com/ProofMesh-org/ProofMesh/issues/66)。数学负责人选择一条牵动多个分支的未证引理，独立会话找可检查的风险，Planner 回应，负责人决定是否调整。现有[单次引理复核模板](METACOGNITION.md#单次引理复核负责人按需使用)可直接用于手工基线。
 
-> **历史模块（Reflector v2，已于 Cutover-4C 退役）**：旧版 `reflect_route`（MCP）与 `GET /api/tasks/<task_id>/reflect`（REST）已随 Cutover-4C 退役并从 `pm-host` 移除，现不再提供可调用入口；拆题形状与父题复制守卫已由上方 Rust Host 自动检查（`pm_domain::reflector`）内建承接。
->
-> **状态（#387 / Cutover-4C）**：原 Python 实现、材料脚本、CLI 及 `reflect_route` / `get_metacognition_report` 接口均已退役。下方步骤**当前不可执行**，仅保留为历史设计记录。
+> **状态（#387 / Cutover-4C，已退役）**：原 Python 侧 `reflect_route(task_id, node_id=None, max_findings=3, has_human_lead=None)`（MCP）与 `GET /api/tasks/<task_id>/reflect`（REST）只读模块（回应 #66 与 #166）以及材料脚本、CLI 均已随 Python 控制面与 Cutover-4C 退役，**当前 `pm-host` 无对应接口**，仅上文 §1 的 `pm_domain::reflector` 拆分门禁在 Rust Host 实时运行。下方历史演练步骤**当前不可执行**，仅保留为设计记录。
 
 ## 35 分钟走一遍
 

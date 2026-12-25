@@ -219,6 +219,12 @@
       "name": "drop-archived-outbox-and-exploration-tables",
       "sql": "-- Migration 0038 (C-052 Phase 3 / DEC-07 Option A / DEC-22 Option A):\n-- Drop the retired node_event_outbox table (and remaining disabled\n-- capture_verification_result trigger/function from migration 0009) and the 5\n-- zero-INSERT pre-#1014 exploration_* tables after archival and Rust removal.\n-- STRICTLY RETAINS internal_score_events and its append-only triggers (migration\n-- 0012) for Goldbach settlement (DEC-07 Option A). Historical base DDL and\n-- migrations 0001-0037 remain immutable (DEC-38 Option A).\nDO $retire_outbox$\nBEGIN\n    EXECUTE pg_catalog.format(\n        'DROP TRIGGER IF EXISTS capture_verification_result ON %I.verifications',\n        current_schema()\n    );\n    EXECUTE pg_catalog.format(\n        'DROP FUNCTION IF EXISTS %I.capture_verification_result()',\n        current_schema()\n    );\nEND;\n$retire_outbox$;\n\nDROP TABLE IF EXISTS node_event_outbox CASCADE;\nDROP TABLE IF EXISTS exploration_events CASCADE;\nDROP TABLE IF EXISTS exploration_grants CASCADE;\nDROP TABLE IF EXISTS exploration_decisions CASCADE;\nDROP TABLE IF EXISTS explorations CASCADE;\nDROP TABLE IF EXISTS exploration_settings CASCADE;\n",
       "checksum": "bbc8c145acb145fc37133fd19e4a4f6adf1b8a3f4c31993b0d8ed4e0b8bdfe7f"
+    },
+    {
+      "version": 39,
+      "name": "task-pause-reason",
+      "sql": "-- Migration 0039 (#1017 / #1124): Replace legacy goldbach:catalogue-paused task tag\n-- with generic tasks.pause_reason and explicit dispatch_enabled = 0.\nALTER TABLE tasks ADD COLUMN IF NOT EXISTS pause_reason TEXT;\n\nUPDATE tasks\nSET dispatch_enabled = 0,\n    pause_reason = COALESCE(NULLIF(pause_reason, ''), 'catalogue_paused'),\n    tags = (pm_json_extract_jsonb(tags, '$') - 'goldbach:catalogue-paused')::text\nWHERE jsonb_typeof(pm_json_extract_jsonb(tags, '$')) = 'array'\n  AND pm_json_extract_jsonb(tags, '$') ? 'goldbach:catalogue-paused';\n",
+      "checksum": "847fcbfbbef26a7332f8c65318de3f6ab72a37aad099789d00dce02626e80622"
     }
   ]
 }

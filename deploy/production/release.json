@@ -1,8 +1,8 @@
 {
   "schema_version": 2,
-  "client": "bb5e74f08a3db0406605a552dd22446e10428b02",
-  "web": "401d8548785bb82e4d72d267e96f4c1e99315d08",
-  "verifier": "7f850e442b0786e39deb678f8c51d3d31b409af3",
+  "client": "cea6fa625bcad1f217411df69b0a3b7d43483328",
+  "web": "ee28827e585b01d7344244b5f9c963615e06040d",
+  "verifier": "c35b04bc077524420e16ba2a573d31c2e1317766",
   "goldbach_baseline": {
     "repo": "CGandGameEngineLearner/goldbach-proofs",
     "commit": "1598e3408e397d4d6598fda18ad796b9ff5eec5b",

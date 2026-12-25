@@ -1,11 +1,19 @@
-//! Recover a completed proof tree after restart, through the real gateway projection.
+//! Recover a completed proof tree after restart and verify merge reconciliation.
 use async_trait::async_trait;
-use pm_data::{GoldbachReadRepository, PgPoolConfig, PgPoolHandle, PgRepositories};
+use pm_data::{PgPoolConfig, PgPoolHandle, PgRepositories};
 use pm_domain::DomainError;
 use pm_service::verifier::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+async fn task_merge_state(pool: &PgPoolHandle, task_id: &str) -> (String, Option<String>) {
+    sqlx::query_as("SELECT status, merged_source FROM tasks WHERE task_id = $1")
+        .bind(task_id)
+        .fetch_one(pool.pool())
+        .await
+        .unwrap()
+}
 
 #[derive(Default)]
 struct Verifier(
@@ -72,23 +80,12 @@ async fn preflight_pending_keeps_active_and_retries_same_request() {
     let bridge = ExternalVerifierBridge::new(repo.clone(), verifier.clone());
     bridge.reconcile_merge(&mut String::new()).await.unwrap();
     assert_eq!(verifier.2.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        repo.goldbach_task_snapshot("L-test")
-            .await
-            .unwrap()
-            .unwrap()
-            .status,
-        "ACTIVE"
-    );
+    assert_eq!(task_merge_state(&pool, "L-test").await.0, "ACTIVE");
     tokio::time::sleep(Duration::from_secs(1)).await;
     bridge.reconcile_merge(&mut String::new()).await.unwrap();
     assert_eq!(verifier.2.load(Ordering::SeqCst), 2);
     assert_eq!(
-        repo.goldbach_task_snapshot("L-test")
-            .await
-            .unwrap()
-            .unwrap()
-            .status,
+        task_merge_state(&pool, "L-test").await.0,
         "PREFLIGHT_PASSED"
     );
     pool.close().await;
@@ -108,23 +105,12 @@ async fn preflight_not_found_enqueues_then_retries_after_backoff() {
     let bridge = ExternalVerifierBridge::new(repo.clone(), verifier.clone());
     bridge.reconcile_merge(&mut String::new()).await.unwrap();
     assert_eq!(verifier.2.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        repo.goldbach_task_snapshot("L-test")
-            .await
-            .unwrap()
-            .unwrap()
-            .status,
-        "ACTIVE"
-    );
+    assert_eq!(task_merge_state(&pool, "L-test").await.0, "ACTIVE");
     tokio::time::sleep(Duration::from_secs(1)).await;
     bridge.reconcile_merge(&mut String::new()).await.unwrap();
     assert_eq!(verifier.2.load(Ordering::SeqCst), 2);
     assert_eq!(
-        repo.goldbach_task_snapshot("L-test")
-            .await
-            .unwrap()
-            .unwrap()
-            .status,
+        task_merge_state(&pool, "L-test").await.0,
         "PREFLIGHT_PASSED"
     );
     pool.close().await;
@@ -202,13 +188,9 @@ async fn preflight_infra_fault_not_run_and_untrusted_rejection_retry_past_three_
     for attempt in 1..=3 {
         bridge.reconcile_merge(&mut String::new()).await.unwrap();
         assert_eq!(verifier.2.load(Ordering::SeqCst), attempt);
-        let snapshot = repo
-            .goldbach_task_snapshot("L-test")
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(snapshot.status, "ACTIVE");
-        assert!(snapshot.source.is_none());
+        let (status, source) = task_merge_state(&pool, "L-test").await;
+        assert_eq!(status, "ACTIVE");
+        assert!(source.is_none());
         assert!(repo.next_merge_task("").await.unwrap().is_some());
         bridge.reconcile_merge(&mut String::new()).await.unwrap();
         assert_eq!(
@@ -220,15 +202,9 @@ async fn preflight_infra_fault_not_run_and_untrusted_rejection_retry_past_three_
     }
     bridge.reconcile_merge(&mut String::new()).await.unwrap();
     assert_eq!(verifier.2.load(Ordering::SeqCst), 4);
-    assert_eq!(
-        repo.goldbach_task_snapshot("L-test")
-            .await
-            .unwrap()
-            .unwrap()
-            .status,
-        "PREFLIGHT_PASSED"
-    );
-    assert!(repo.goldbach_candidates().await.unwrap()[0].preflight_passed);
+    let (status, source) = task_merge_state(&pool, "L-test").await;
+    assert_eq!(status, "PREFLIGHT_PASSED");
+    assert!(source.is_some());
     pool.close().await;
     sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
         .execute(admin.pool())
@@ -251,14 +227,7 @@ async fn preflight_trusted_proof_rejected_is_terminal() {
         .reconcile_merge(&mut String::new())
         .await
         .unwrap();
-    assert_eq!(
-        repo.goldbach_task_snapshot("L-test")
-            .await
-            .unwrap()
-            .unwrap()
-            .status,
-        "MERGE_FAILED"
-    );
+    assert_eq!(task_merge_state(&pool, "L-test").await.0, "MERGE_FAILED");
     assert!(repo.next_merge_task("").await.unwrap().is_none());
     pool.close().await;
     sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
@@ -280,14 +249,7 @@ async fn preflight_exhausted_retry_resets_on_new_generation() {
     ));
     let bridge = ExternalVerifierBridge::new(repo.clone(), verifier.clone());
     bridge.reconcile_merge(&mut String::new()).await.unwrap();
-    assert_eq!(
-        repo.goldbach_task_snapshot("L-test")
-            .await
-            .unwrap()
-            .unwrap()
-            .status,
-        "ACTIVE"
-    );
+    assert_eq!(task_merge_state(&pool, "L-test").await.0, "ACTIVE");
     sqlx::query("UPDATE tasks SET merge_version=2 WHERE task_id='L-test'")
         .execute(pool.pool())
         .await
@@ -347,13 +309,7 @@ async fn preflight_recovers_terminal_dag_and_fences_stale_results() {
     let verifier = Arc::new(Verifier::default());
     let bridge = || ExternalVerifierBridge::new(repo.clone(), verifier.clone());
     bridge().reconcile_merge(&mut String::new()).await.unwrap();
-    assert!(repo
-        .goldbach_task_snapshot("L-test")
-        .await
-        .unwrap()
-        .unwrap()
-        .source
-        .is_none());
+    assert!(task_merge_state(&pool, "L-test").await.1.is_none());
     let payload = verifier.0.lock().unwrap().clone().unwrap();
     assert_eq!(
         payload.signatures,
@@ -385,15 +341,9 @@ async fn preflight_recovers_terminal_dag_and_fences_stale_results() {
     bridge().reconcile_merge(&mut String::new()).await.unwrap();
     assert!(!repo.finish_merge(&current, Err("late")).await.unwrap());
     assert!(repo.next_merge_task("").await.unwrap().is_none());
-    assert!(repo.goldbach_candidates().await.unwrap()[0].preflight_passed);
-    let snapshot = repo
-        .goldbach_task_snapshot("L-test")
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(snapshot.status, "PREFLIGHT_PASSED");
-    assert_eq!(snapshot.source.as_ref(), Some(&payload.source));
-    assert!(snapshot.source_for_format("kproof", false).is_none());
+    let (status, source) = task_merge_state(&pool, "L-test").await;
+    assert_eq!(status, "PREFLIGHT_PASSED");
+    assert_eq!(source.as_ref(), Some(&payload.source));
     pool.close().await;
     sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
         .execute(admin.pool())
@@ -461,11 +411,7 @@ async fn preflight_pending_after_transient_faults_does_not_sleep_exponential_bac
     bridge.reconcile_merge(&mut String::new()).await.unwrap();
     assert_eq!(verifier.2.load(Ordering::SeqCst), 4);
     assert_eq!(
-        repo.goldbach_task_snapshot("L-test")
-            .await
-            .unwrap()
-            .unwrap()
-            .status,
+        task_merge_state(&pool, "L-test").await.0,
         "PREFLIGHT_PASSED"
     );
     pool.close().await;
@@ -487,7 +433,7 @@ async fn preflight_recovers_historical_merged_task_into_preflight_passed() {
     .await
     .unwrap();
     let repo = PgRepositories::new(pool.clone());
-    assert!(!repo.goldbach_candidates().await.unwrap()[0].preflight_passed);
+    assert_eq!(task_merge_state(&pool, "L-test").await.0, "MERGED");
     let task = repo
         .next_merge_task("")
         .await
@@ -505,14 +451,9 @@ async fn preflight_recovers_historical_merged_task_into_preflight_passed() {
         .unwrap();
     assert_eq!(verifier.2.load(Ordering::SeqCst), 1);
     assert!(repo.next_merge_task("").await.unwrap().is_none());
-    assert!(repo.goldbach_candidates().await.unwrap()[0].preflight_passed);
-    let snapshot = repo
-        .goldbach_task_snapshot("L-test")
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(snapshot.status, "PREFLIGHT_PASSED");
-    assert_eq!(snapshot.source.as_deref(), Some(expected.source.as_str()));
+    let (status, source) = task_merge_state(&pool, "L-test").await;
+    assert_eq!(status, "PREFLIGHT_PASSED");
+    assert_eq!(source.as_deref(), Some(expected.source.as_str()));
     pool.close().await;
     sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
         .execute(admin.pool())

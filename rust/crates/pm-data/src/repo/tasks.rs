@@ -3,6 +3,32 @@ use async_trait::async_trait;
 use sqlx::Row;
 use std::collections::BTreeMap;
 
+/// One credits aggregation row of `GET /api/tasks/<id>/credits` and MCP `get_task_credits`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskCreditRow {
+    pub contributor: String,
+    pub model_id: String,
+    pub model_family: String,
+    pub harness: String,
+    pub harness_version: Option<String>,
+    pub verified_leaves: i64,
+    pub decompositions: i64,
+}
+
+impl DecodeRow for TaskCreditRow {
+    fn decode(row: &sqlx::postgres::PgRow) -> Result<Self, DataError> {
+        Ok(Self {
+            contributor: row.try_get("contributor")?,
+            model_id: row.try_get("model_id")?,
+            model_family: row.try_get("model_family")?,
+            harness: row.try_get("harness")?,
+            harness_version: row.try_get("harness_version")?,
+            verified_leaves: row.try_get("verified_leaves")?,
+            decompositions: row.try_get("decompositions")?,
+        })
+    }
+}
+
 #[async_trait]
 pub trait TaskRepository: Send + Sync {
     async fn task_summaries(
@@ -17,11 +43,30 @@ pub trait TaskRepository: Send + Sync {
         now: f64,
     ) -> Result<Vec<TaskFailureClassRecord>, DataError>;
 
+    async fn task_catalogue(
+        &self,
+        now: f64,
+        filter: &TaskListFilter,
+    ) -> Result<
+        (
+            Vec<TaskSummaryRecord>,
+            BTreeMap<String, Vec<NodeSummaryRecord>>,
+            BTreeMap<String, Vec<TaskFailureClassRecord>>,
+        ),
+        DataError,
+    >;
+
     async fn list_task_nodes(
         &self,
         task_id: &str,
         now: f64,
     ) -> Result<Vec<NodeSummaryRecord>, DataError>;
+
+    async fn node_detail(
+        &self,
+        task_id: &str,
+        node_id: &str,
+    ) -> Result<Option<NodeDetailRecord>, DataError>;
 
     /// Retired `task_notes()` listing, ascending by note id: the newest
     /// `limit` notes when `since_id` is None, otherwise the next `limit`
@@ -47,6 +92,16 @@ pub trait TaskRepository: Send + Sync {
         let _ = task_id;
         Ok(Vec::new())
     }
+
+    /// True when the `tasks` table contains `task_id`.
+    async fn task_exists(&self, task_id: &str) -> Result<bool, DataError> {
+        Ok(self.get_task(task_id).await?.is_some())
+    }
+
+    /// Credits aggregation rows for one task (empty when uncredited).
+    async fn task_credit_rows(&self, _task_id: &str) -> Result<Vec<TaskCreditRow>, DataError> {
+        Ok(Vec::new())
+    }
 }
 
 #[async_trait]
@@ -60,6 +115,24 @@ impl TaskRepository for PgRepositories {
         let value = summaries(&mut tx, now, filter).await?;
         tx.commit().await?;
         Ok(value)
+    }
+    async fn task_catalogue(
+        &self,
+        now: f64,
+        filter: &TaskListFilter,
+    ) -> Result<
+        (
+            Vec<TaskSummaryRecord>,
+            BTreeMap<String, Vec<NodeSummaryRecord>>,
+            BTreeMap<String, Vec<TaskFailureClassRecord>>,
+        ),
+        DataError,
+    > {
+        let mut tx = self.pool.begin_read_only().await?;
+        let tasks = summaries(&mut tx, now, filter).await?;
+        let (nodes, failures) = task_details(&mut tx, now, &tasks, TaskDetails::Catalogue).await?;
+        tx.commit().await?;
+        Ok((tasks, nodes, failures))
     }
     async fn task_failure_history(
         &self,
@@ -91,9 +164,28 @@ impl TaskRepository for PgRepositories {
         let mut tx = self.pool.begin_read_only().await?;
         let value = list(
             &mut tx,
-            sqlx::query(NODES).bind(now).bind([task_id].as_slice()),
+            sqlx::query(NODES)
+                .bind(now)
+                .bind([task_id].as_slice())
+                .bind(true),
         )
         .await?;
+        tx.commit().await?;
+        Ok(value)
+    }
+
+    async fn node_detail(
+        &self,
+        task_id: &str,
+        node_id: &str,
+    ) -> Result<Option<NodeDetailRecord>, DataError> {
+        let mut tx = self.pool.begin_read_only().await?;
+        let value = optional(&mut tx, sqlx::query(
+            "SELECT task_id, node_id, version, status, planner_guidance, pause_reason, pause_category, imports,
+                CASE WHEN status = 'VERIFIED' THEN verified_body END AS verified_body,
+                CASE WHEN status = 'VERIFIED' AND verified_body IS NOT NULL THEN verified_helpers END AS verified_helpers
+             FROM nodes WHERE task_id = $1 AND node_id = $2"
+        ).bind(task_id).bind(node_id)).await?;
         tx.commit().await?;
         Ok(value)
     }
@@ -202,7 +294,36 @@ impl TaskRepository for PgRepositories {
             other => DataError::Query(other.to_string()),
         })
     }
+
+    async fn task_exists(&self, task_id: &str) -> Result<bool, DataError> {
+        let mut tx = self.pool.begin_read_only().await?;
+        let exists = sqlx::query("SELECT 1 FROM tasks WHERE task_id=$1")
+            .bind(task_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .is_some();
+        tx.commit().await?;
+        Ok(exists)
+    }
+
+    async fn task_credit_rows(&self, task_id: &str) -> Result<Vec<TaskCreditRow>, DataError> {
+        let mut tx = self.pool.begin_read_only().await?;
+        let value = list(&mut tx, sqlx::query(CREDIT_ROWS).bind(task_id)).await?;
+        tx.commit().await?;
+        Ok(value)
+    }
 }
+
+const CREDIT_ROWS: &str = "
+SELECT contributor, model_id, COALESCE(model_family, 'unknown') AS model_family,
+       COALESCE(harness, 'unknown') AS harness, harness_version,
+       COUNT(*) FILTER (WHERE status = 'VERIFIED') AS verified_leaves,
+       COUNT(*) FILTER (WHERE status = 'DECOMPOSED') AS decompositions
+FROM nodes
+WHERE task_id = $1 AND status IN ('VERIFIED', 'DECOMPOSED') AND contributor IS NOT NULL
+GROUP BY contributor, model_id, COALESCE(model_family, 'unknown'),
+         COALESCE(harness, 'unknown'), harness_version
+ORDER BY contributor, model_id, model_family, harness, harness_version";
 
 pub(super) async fn summaries(
     db: &mut PgConnection,
@@ -226,11 +347,16 @@ pub(super) async fn summaries(
     rows.iter().map(TaskSummaryRecord::decode).collect()
 }
 
-pub(super) async fn live_details(
+pub(super) enum TaskDetails {
+    Catalogue,
+    Live { private: bool },
+}
+
+pub(super) async fn task_details(
     db: &mut PgConnection,
     now: f64,
     tasks: &[TaskSummaryRecord],
-    private: bool,
+    view: TaskDetails,
 ) -> Result<
     (
         BTreeMap<String, Vec<NodeSummaryRecord>>,
@@ -246,8 +372,14 @@ pub(super) async fn live_details(
         .map(|t| t.task_id.as_str())
         .collect();
     if !open_tasks.is_empty() {
-        for node in
-            list::<NodeSummaryRecord>(db, sqlx::query(NODES).bind(now).bind(open_tasks)).await?
+        for node in list::<NodeSummaryRecord>(
+            db,
+            sqlx::query(NODES)
+                .bind(now)
+                .bind(open_tasks)
+                .bind(matches!(view, TaskDetails::Live { .. })),
+        )
+        .await?
         {
             nodes
                 .entry(node.task_id.clone())
@@ -255,7 +387,7 @@ pub(super) async fn live_details(
                 .push(node);
         }
     }
-    if private && !tasks.is_empty() {
+    if !matches!(view, TaskDetails::Live { private: false }) && !tasks.is_empty() {
         let task_ids: Vec<_> = tasks.iter().map(|t| t.task_id.as_str()).collect();
         for row in sqlx::query(FAILURE_HISTORY)
             .bind(task_ids)
@@ -274,8 +406,8 @@ pub(super) async fn live_details(
 
 pub(super) const TASK: &str = "
 SELECT task_id, module_name, status, backend, owner_planner, co_planners, priority, tags,
-    dispatch_enabled, frozen_statement, imports, merged_source, merge_error, merge_version,
-    allowed_imports, trusted_module_versions, shared_prelude, overlay_pins
+    dispatch_enabled, pause_reason, frozen_statement, imports, merged_source, merge_error,
+    merge_version, allowed_imports, trusted_module_versions, shared_prelude, overlay_pins
 FROM tasks
 WHERE task_id = $1";
 
@@ -287,8 +419,11 @@ FROM negative_cache c JOIN nodes n ON n.node_id=c.node_id AND n.version=c.versio
 WHERE n.task_id=ANY($1::text[]) AND (n.status='OPEN' OR (n.status='LEASED' AND n.lease_expires_at <= $2))
 GROUP BY n.task_id,n.node_id,c.failure_class ORDER BY n.task_id, n.node_id COLLATE \"C\", c.failure_class COLLATE \"C\"";
 
+// Catalogue solvability uses imports and dependencies, never statement text.
+// Keep the shared row shape without transferring large statements for the batch.
 const NODES: &str = "
-SELECT task_id, node_id, parent_node_id, statement, imports, depends_on, version,
+SELECT task_id, node_id, parent_node_id, CASE WHEN $3 THEN statement ELSE '' END AS statement,
+    imports, depends_on, version,
     CASE WHEN status = 'LEASED' AND lease_expires_at <= $1 THEN 'OPEN' ELSE status END AS status, dispatch_paused,
     difficulty, min_tier, preferred_tier, claimed_by, model_id, model_family, harness,
     lease_expires_at, lease_epoch, seq,
@@ -312,9 +447,9 @@ WITH active AS (
     SELECT edge.task_id, edge.parent_id FROM node_edges edge
     JOIN active child ON child.task_id = edge.task_id AND child.node_id = edge.child_id
 )
-SELECT t.task_id, t.module_name, t.status, t.backend, t.owner_planner, t.co_planners, t.priority, t.tags, t.dispatch_enabled,
+SELECT t.task_id, t.module_name, t.status, t.backend, t.owner_planner, t.co_planners, t.priority, t.tags, t.dispatch_enabled, t.pause_reason,
     count(*) FILTER (WHERE n.status = 'OPEN' AND n.dispatch_paused = 0 AND t.status = 'ACTIVE' AND t.dispatch_enabled = 1
-        AND NOT (COALESCE(pm_json_extract_jsonb(t.tags, '$'), '[]'::jsonb) ? 'goldbach:catalogue-paused') AND p.parent_node_id IS NULL) AS open_nodes,
+        AND p.parent_node_id IS NULL) AS open_nodes,
     count(*) FILTER (WHERE n.status = 'LEASED') AS leased_nodes,
     count(*) FILTER (WHERE n.status = 'VERIFIED' AND p.parent_node_id IS NULL) AS verified_leaves,
     count(n.node_id) FILTER (WHERE p.parent_node_id IS NULL) AS total_leaves,

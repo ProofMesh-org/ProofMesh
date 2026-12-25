@@ -56,12 +56,6 @@ pub enum ReadRoute {
     Leaderboard,
     /// Cross-task dispatch queue (`GET /api/dispatch/queue`, #416 E).
     DispatchQueue,
-    /// Goldbach sync health (`GET /api/goldbach/sync-health`, #726).
-    SyncHealth,
-    /// Goldbach reflux congestion takeover list (`GET /api/goldbach/reflux-congestion`, #726).
-    RefluxCongestion,
-    /// Goldbach task breaker snapshot and paused population (`GET /api/goldbach/task-breaker`, #726).
-    TaskBreaker,
     /// Verifier pool health summary (`GET /api/verifiers`, #1003).
     Verifiers,
     Metrics,
@@ -152,9 +146,7 @@ impl AuthContext {
                 ReadRoute::Tasks
                     | ReadRoute::ProjectsRead
                     | ReadRoute::Runtime
-                    | ReadRoute::SyncHealth
-                    | ReadRoute::RefluxCongestion
-                    | ReadRoute::TaskBreaker
+                    | ReadRoute::Notices
             )
         {
             return Err(DomainError::Forbidden(
@@ -717,5 +709,49 @@ mod instance_role_tests {
             },
         );
         assert!(enabled.instance("sess", 100.0).await.unwrap().is_some());
+    }
+
+    #[test]
+    fn verifier_only_credentials_are_forbidden_on_notices_but_allowed_on_site_notices() {
+        for roles in [
+            vec!["verifier".to_string()],
+            vec!["draft_verifier".to_string()],
+            vec!["trusted_verifier".to_string()],
+        ] {
+            let ctx = identity(Some("v1".into()), &roles).unwrap();
+            assert!(ctx.verifier_only(), "{roles:?}");
+            assert!(
+                matches!(
+                    ctx.authorize(ReadRoute::Notices),
+                    Err(DomainError::Forbidden(_))
+                ),
+                "{roles:?} must be forbidden on ReadRoute::Notices"
+            );
+            assert!(
+                ctx.authorize(ReadRoute::SiteNotices).is_ok(),
+                "{roles:?} should remain allowed on ReadRoute::SiteNotices"
+            );
+        }
+
+        for roles in [
+            vec!["prover".to_string()],
+            vec!["planner".to_string()],
+            vec!["admin".to_string()],
+            vec!["prover".to_string(), "verifier".to_string()],
+        ] {
+            let ctx = identity(Some("m1".into()), &roles).unwrap();
+            assert!(!ctx.verifier_only(), "{roles:?}");
+            assert!(
+                ctx.authorize(ReadRoute::Notices).is_ok(),
+                "{roles:?} should be allowed on ReadRoute::Notices"
+            );
+        }
+
+        let anon = AuthContext::default();
+        assert!(matches!(
+            anon.authorize(ReadRoute::Notices),
+            Err(DomainError::Unauthorized(_))
+        ));
+        assert!(anon.authorize(ReadRoute::SiteNotices).is_ok());
     }
 }

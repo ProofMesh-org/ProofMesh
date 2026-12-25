@@ -1,0 +1,149 @@
+//! Task catalogue response semantics through the PostgreSQL repository.
+use pm_data::{PgPoolConfig, PgPoolHandle, PgRepositories, TaskRepository};
+use pm_domain::TaskQuery;
+use pm_service::auth::AuthContext;
+use pm_service::live::tiers::TierConfig;
+use pm_service::workbench::WorkbenchService;
+use std::collections::BTreeSet;
+
+struct Cleanup {
+    admin: PgPoolHandle,
+    schema: String,
+}
+impl Cleanup {
+    async fn finish(self) {
+        sqlx::query(&format!("DROP SCHEMA {} CASCADE", self.schema))
+            .execute(self.admin.pool())
+            .await
+            .unwrap();
+        self.admin.close().await;
+    }
+}
+async fn fixture() -> Option<(PgPoolHandle, Cleanup)> {
+    let Ok(dsn) = std::env::var("PROOFMESH_DATABASE_URL") else {
+        assert_ne!(
+            std::env::var("PROOFMESH_REQUIRE_PG_TEST").as_deref(),
+            Ok("1"),
+            "PROOFMESH_REQUIRE_PG_TEST=1 requires PROOFMESH_DATABASE_URL"
+        );
+        return None;
+    };
+    let mut nonce = [0u8; 8];
+    getrandom::getrandom(&mut nonce).unwrap();
+    let schema = format!("pm_task_catalogue_{}", hex::encode(nonce));
+    let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
+        .await
+        .unwrap();
+    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+    let pool = PgPoolHandle::connect(&PgPoolConfig::new(&dsn).with_schema(&schema))
+        .await
+        .unwrap();
+    pm_data::apply_schema_migrations(
+        &pool,
+        &pm_data::load_schema_bundle().unwrap(),
+        1_700_000_000.,
+    )
+    .await
+    .unwrap();
+    Some((pool, Cleanup { admin, schema }))
+}
+
+#[tokio::test]
+async fn list_tasks_keeps_catalogue_order_and_ready_filter_after_bulk_details() {
+    let Some((pool, cleanup)) = fixture().await else {
+        return;
+    };
+    sqlx::raw_sql(
+        r#"INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,owner_planner,tags,dispatch_enabled,pause_reason)
+           VALUES ('t-c','Demo','True','[]','lean','other','[]',1,NULL),
+                  ('t-b','Demo','True','[]','lean','other','[]',0,'catalogue_paused'),
+                  ('t-a','Demo','True','[]','lean','owner','[]',1,NULL);
+           INSERT INTO nodes(task_id,node_id,status,statement,imports)
+           VALUES ('t-a','root-a','OPEN','True','[]'),
+                  ('t-b','root-b','OPEN','True','[]'),
+                  ('t-c','root-c','VERIFIED','True','[]');
+           INSERT INTO negative_cache(node_id,version,failure_class,strategy_fingerprint,
+               tried_approach,lean_error_digest,verifiable_fact,recommended_action,
+               model_family,compiler_fact,compiler_digest)
+           VALUES ('root-a',1,'syntax','fp','attempt','digest','fact','action','model','compiler','digest'),
+                  ('root-b',1,'timeout','fp','attempt','digest','fact','action','model','compiler','digest');"#,
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    let repo = PgRepositories::new(pool);
+    let (_, nodes, _) = repo
+        .task_catalogue(1_700_000_001., &Default::default())
+        .await
+        .unwrap();
+    assert!(nodes["t-a"][0].statement.is_empty());
+    assert!(!nodes.contains_key("t-b"));
+    let service = WorkbenchService::new(repo, TierConfig::default());
+    let auth = AuthContext {
+        member_id: Some("owner".into()),
+        primary_role: Some("planner".into()),
+        roles: BTreeSet::from(["planner".to_string()]),
+        ..Default::default()
+    };
+    let overview = service
+        .get_task_overview(&auth, 1_700_000_001., "t-a")
+        .await
+        .unwrap();
+    assert_eq!(overview["nodes"][0]["statement"], "True");
+    let all = service
+        .list_tasks(&auth, 1_700_000_001., TaskQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(all.len(), 3);
+    assert_eq!(all[0]["task_id"], "t-a");
+    assert_eq!(all[1]["task_id"], "t-b");
+    assert_eq!(all[2]["task_id"], "t-c");
+    assert_eq!(all[0]["solvability"]["failure_history"]["total"], 1);
+    assert_eq!(
+        all[0]["solvability"]["failure_history"]["latest_failure_class"],
+        "syntax"
+    );
+    // Catalogue pause suppresses node readiness, but retains failure history.
+    assert_eq!(all[1]["open_nodes"], 0);
+    assert_eq!(
+        all[1]["solvability"]["failure_history"]["latest_failure_class"],
+        "timeout"
+    );
+    assert_eq!(all[2]["solvability"]["failure_history"]["total"], 0);
+    assert!(all[2]["solvability"]["failure_history"]["by_class"]
+        .as_object()
+        .unwrap()
+        .is_empty());
+    assert_eq!(all[1]["catalogue_paused"], true);
+    assert_eq!(all[1]["dispatch_enabled"], false);
+    assert_eq!(all[1]["pause_reason"], "catalogue_paused");
+    assert!(all[1]["tags"].as_array().unwrap().is_empty());
+    let ready = service
+        .list_tasks(
+            &auth,
+            1_700_000_001.,
+            TaskQuery {
+                ready_only: true,
+                managed_only: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(ready, all[..1]);
+    let managed = service
+        .list_tasks(
+            &auth,
+            1_700_000_001.,
+            TaskQuery {
+                ready_only: false,
+                managed_only: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(managed, all[..1]);
+    cleanup.finish().await;
+}

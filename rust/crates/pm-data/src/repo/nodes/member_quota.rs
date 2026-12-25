@@ -1,15 +1,56 @@
 use crate::DataError;
 
-// Direct and SKIP LOCKED claims compete for the same final slot.
-pub(super) async fn enforce_member_limit(
+// Direct and SKIP LOCKED claims compete for both member quota and single-slot
+// prover-instance exclusivity. Lock order is strictly:
+//   github_members (S) -> pm_member_lease advisory lock (when limit is set)
+//   -> prover_instances row (FOR UPDATE) -> nodes -> tasks (FOR SHARE)
+//   -> contribution_sessions.
+pub(super) async fn enforce_claim_gates(
     db: &mut sqlx::PgConnection,
     member: &str,
+    agent_id: &str,
     limit: Option<i64>,
     now: f64,
 ) -> Result<(), DataError> {
-    if let Some(limit) = limit {
+    if limit.is_some() {
         lock_member(db, member).await?;
+    }
+    enforce_prover_instance_gate(db, agent_id, now).await?;
+    if let Some(limit) = limit {
         check_locked_limit(db, member, limit, now).await?;
+    }
+    Ok(())
+}
+
+// Lock the single `prover_instances` row for `agent_id` before any `nodes` row
+// lock so concurrent claims, revocations, and slot disables serialize strictly
+// in the canonical `prover_instances -> nodes -> contribution_sessions` order.
+pub(super) async fn enforce_prover_instance_gate(
+    db: &mut sqlx::PgConnection,
+    agent_id: &str,
+    now: f64,
+) -> Result<(), DataError> {
+    let inst_enabled: Option<i32> = sqlx::query_scalar(LOCK_PROVER_INSTANCE)
+        .bind(agent_id)
+        .fetch_optional(&mut *db)
+        .await?;
+    let Some(enabled) = inst_enabled else {
+        return Ok(());
+    };
+    if enabled == 0 {
+        return Err(DataError::Conflict(
+            "INSTANCE_STOPPING: Prover instance is stopping".into(),
+        ));
+    }
+    let busy: bool = sqlx::query_scalar(INSTANCE_HAS_ACTIVE_LEASE)
+        .bind(agent_id)
+        .bind(now)
+        .fetch_one(&mut *db)
+        .await?;
+    if busy {
+        return Err(DataError::Conflict(
+            "INSTANCE_BUSY: Prover instance already has a task".into(),
+        ));
     }
     Ok(())
 }
@@ -50,6 +91,15 @@ pub(super) async fn check_locked_limit(
     }
     Ok(())
 }
+
+const LOCK_PROVER_INSTANCE: &str =
+    "SELECT enabled FROM prover_instances WHERE agent_id = $1 FOR UPDATE";
+
+const INSTANCE_HAS_ACTIVE_LEASE: &str = "
+SELECT EXISTS(
+    SELECT 1 FROM nodes
+    WHERE claimed_by = $1 AND status = 'LEASED' AND lease_expires_at > $2
+)";
 
 const COUNT_MEMBER_ACTIVE_LEASES: &str = "
 SELECT COUNT(*)
