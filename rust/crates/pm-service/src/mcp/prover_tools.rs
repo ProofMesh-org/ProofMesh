@@ -4,8 +4,8 @@
 //! assembly.  SQL and transaction boundaries stay in pm-data.
 
 use super::{
-    optional_str_list, parse_optional_child_specs, reject_embedded_credentials, McpService,
-    McpSession, NativeToolError,
+    optional_i64, optional_nonempty_str, optional_str_list, parse_optional_child_specs,
+    reject_embedded_credentials, required_str, McpService, McpSession, NativeToolError,
 };
 use crate::live::tiers::{normalize_harness, normalize_model_id};
 use crate::mcp::skeleton::check_scoped_fragment;
@@ -145,6 +145,39 @@ pub(crate) async fn execute<R: NodeWriteRepository + McpProverRepository>(
                 })
                 .transpose()?;
             Some(service.config.model_tiers.query(&session.auth, model_id)?)
+        }
+        "list_open_nodes" => {
+            let task_id = required_str(args, "task_id")?;
+            let after = optional_nonempty_str(args, "after_node_id")?;
+            let limit = optional_i64(args, "limit")?;
+            if limit.is_some_and(|n| !(1..=200).contains(&n)) {
+                return Err(
+                    DomainError::BadRequest("limit must be between 1 and 200".into()).into(),
+                );
+            }
+            if after.is_some() && limit.is_none() {
+                return Err(DomainError::BadRequest("after_node_id requires limit".into()).into());
+            }
+            // Fetch one extra row to detect another page without counting the whole task.
+            let mut items = service
+                .repo
+                .list_open_nodes_page(task_id, now, after, limit.map(|n| n + 1))
+                .await
+                .map_err(DataError::into_domain)?;
+            let mut reply = json!({"task_id": task_id});
+            if let Some(limit) = limit {
+                let more = items.len() > limit as usize;
+                items.truncate(limit as usize);
+                reply["next_after_node_id"] = if more {
+                    json!(items.last().map(|item| &item.node_id))
+                } else {
+                    Value::Null
+                };
+            }
+            let mut nodes: Vec<_> = items.into_iter().map(|item| json!(item)).collect();
+            service.annotate_handoffs(session, &mut nodes).await;
+            reply["nodes"] = Value::Array(nodes);
+            Some(reply)
         }
         "list_failure_history" => Some(history::list(service, session, args, now).await?),
         "list_global_notices" | "acknowledge_global_notice" => {
