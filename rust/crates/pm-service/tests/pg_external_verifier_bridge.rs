@@ -1050,6 +1050,93 @@ async fn mcp_implicit_submission_dedup_retryable_resubmission_budget_and_abort()
 }
 
 #[tokio::test]
+async fn implicit_draft_retries_share_one_job_and_charge_after_each_environment_fault() {
+    let Some(r) = rig().await else {
+        return;
+    };
+    r.task("t-retry").await;
+    r.open_node("t-retry", "n-retry").await;
+    let lease = r.claim("n-retry", "Ada:1", "Ada", T0, 600.0).await;
+    sqlx::query("UPDATE nodes SET max_verify_attempts = 2 WHERE node_id = 'n-retry'")
+        .execute(r.pool.pool())
+        .await
+        .unwrap();
+
+    let service = r.mcp_service();
+    let ada = prover_session("Ada", "1");
+    let mut args = mcp_submit_args("n-retry", "Ada:1", "by decide", None, None);
+    args["mode"] = json!("draft");
+    // The same clock value for all attempts rules out timestamp-based ordering.
+    let submit = || mcp_call_tool(&service, &ada, "submit_proof", args.clone(), T0 + 1.0);
+    let mut current = assert_tool_ok_json(&submit().await);
+    for round in 1..=2 {
+        r.api
+            .set_draft_completed("infra_fault", Some("environment"), "offline");
+        let settled = r
+            .bridge
+            .poll_mcp_job(current["job_id"].as_str().unwrap(), T0 + 1.0)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!settled.pending);
+        assert_eq!(r.verify_attempts_used("n-retry").await, 0);
+        *r.api.poll_result.lock().unwrap() = TrustedJobStatus::Pending {
+            state: "queued".into(),
+        };
+        let (a, b, c) = tokio::join!(submit(), submit(), submit());
+        let retry = assert_tool_ok_json(&a);
+        assert_ne!(retry["job_id"], current["job_id"]);
+        assert_ne!(retry["submission_id"], current["submission_id"]);
+        for reply in [b, c, submit().await] {
+            let replay = assert_tool_ok_json(&reply);
+            assert_eq!(replay["job_id"], retry["job_id"]);
+            assert_eq!(replay["submission_id"], retry["submission_id"]);
+            assert_eq!(replay["pending"], true);
+        }
+        assert_eq!(r.api.enqueue_count(), round + 1);
+        assert_eq!(r.job_count_for_node("n-retry").await, (round + 1) as i64);
+        assert_eq!(r.verify_attempts_used("n-retry").await, 1);
+        current = retry;
+        if round == 1 {
+            // Emulate an in-flight random retry ID issued by a pre-upgrade Host.
+            sqlx::query(
+                "UPDATE external_verification_jobs SET submission_id = 'auto_000000000000000000000001'
+                 WHERE job_id = $1",
+            )
+            .bind(current["job_id"].as_str().unwrap())
+            .execute(r.pool.pool())
+            .await
+            .unwrap();
+            let legacy = assert_tool_ok_json(&submit().await);
+            assert_eq!(legacy["job_id"], current["job_id"]);
+            assert_eq!(r.api.enqueue_count(), 2);
+            current = legacy;
+        }
+    }
+
+    // The same payload with a distinct explicit key remains a separate request.
+    let mut explicit = args.clone();
+    explicit["lease_epoch"] = json!(lease.lease_epoch);
+    explicit["submission_id"] = json!("caller-selected");
+    let independent = assert_tool_ok_json(
+        &mcp_call_tool(&service, &ada, "submit_proof", explicit, T0 + 2.0).await,
+    );
+    assert_ne!(independent["job_id"], current["job_id"]);
+    assert_eq!(r.verify_attempts_used("n-retry").await, 2);
+    r.api.set_draft_completed("failed", None, "type mismatch");
+    for _ in 0..2 {
+        let rejected = assert_tool_ok_json(&submit().await);
+        assert_eq!(rejected["job_id"], current["job_id"]);
+        assert_eq!(rejected["pending"], false);
+        assert_eq!(rejected["result"]["retryable"], false);
+    }
+    assert_eq!(r.api.enqueue_count(), 4);
+    assert_eq!(r.job_count_for_node("n-retry").await, 4);
+    assert_eq!(r.verify_attempts_used("n-retry").await, 2);
+    r.finish().await;
+}
+
+#[tokio::test]
 async fn verify_draft_infra_fault_refunds_budget_end_to_end_with_replay_and_epoch_fence() {
     let Some(r) = rig().await else {
         return;

@@ -1,7 +1,7 @@
 use crate::{DataError, PgRepositories};
 use pm_domain::{
-    DecompositionVerificationContext, ExternalVerificationJobRecord, LeafDependencyStatement,
-    LeafVerificationContext,
+    retryable_external_result, DecompositionVerificationContext, ExternalVerificationJobRecord,
+    ImplicitSubmission, LeafDependencyStatement, LeafVerificationContext,
 };
 use serde_json::Value;
 use sqlx::{postgres::PgRow, Row};
@@ -413,6 +413,56 @@ pub(super) async fn find_external_job_by_key_in_tx(
         .fetch_optional(&mut **tx)
         .await?;
     row.as_ref().map(decode_external_job).transpose()
+}
+
+pub(super) async fn resolve_implicit_retry(
+    repo: &PgRepositories,
+    base: &ExternalVerificationJobRecord,
+) -> Result<ImplicitSubmission, DataError> {
+    // Read only retry metadata, including random submission IDs from older
+    // hosts. Pending or definitive results take precedence over old faults even
+    // when attempts share a timestamp. Explicit requests stay independent.
+    let mut tx = repo.pool.begin_read_only().await?;
+    let retries = sqlx::query_as::<_, (String, bool, Option<String>)>(
+        "SELECT submission_id, pending, result_json
+         FROM external_verification_jobs
+         WHERE operation = $1 AND member_id = $2 AND agent_id = $3
+           AND node_id = $4 AND lease_epoch = $5 AND request_digest = $6
+           AND NOT explicit_submission AND job_id <> $7
+         ORDER BY pending DESC, created_at DESC, job_id DESC",
+    )
+    .bind(&base.operation)
+    .bind(&base.member_id)
+    .bind(&base.agent_id)
+    .bind(&base.node_id)
+    .bind(base.lease_epoch)
+    .bind(&base.request_digest)
+    .bind(&base.job_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let outcome = if let Some((key, _, _)) = retries
+        .iter()
+        .find(|(_, pending, result)| *pending || !retryable_external_result(result.as_deref()))
+    {
+        let job = find_external_job_by_key_in_tx(
+            &mut tx,
+            &base.operation,
+            &base.member_id,
+            &base.agent_id,
+            &base.node_id,
+            base.lease_epoch,
+            key,
+        )
+        .await?
+        .ok_or_else(|| DataError::Conflict("concurrent verification retry was aborted".into()))?;
+        ImplicitSubmission::Replay(Box::new(job))
+    } else {
+        // Settled attempts are immutable. Only an unaccepted pending dispatch
+        // can be deleted, in which case its key and budget are free to reuse.
+        ImplicitSubmission::Reserve(base.retry_submission_id(retries.len() + 1))
+    };
+    tx.commit().await?;
+    Ok(outcome)
 }
 
 pub(super) async fn find_external_job_for_req_in_tx(
