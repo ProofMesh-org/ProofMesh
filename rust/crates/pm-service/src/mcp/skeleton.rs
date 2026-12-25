@@ -7,10 +7,12 @@
 use pm_domain::{ChildNodeSpec, DomainError};
 use std::collections::BTreeSet;
 
+mod lexer;
 mod scope;
 #[cfg(test)]
 mod tests;
 
+pub use lexer::{mask_lean_comments_and_strings, visible_lean_source};
 pub use scope::check_scoped_fragment;
 
 pub(super) const MAX_SKELETON_BYTES: usize = 256 * 1024;
@@ -56,72 +58,6 @@ fn is_ident_continue(ch: char) -> bool {
 
 fn is_ident_boundary_char(ch: char) -> bool {
     is_ident_continue(ch) || ch == '.'
-}
-
-/// Mask Lean `-- ...` line comments and nested `/- ... -/` block comments with ASCII spaces,
-/// preserving exact byte offsets and newlines.
-pub fn visible_lean_source(source: &str) -> Result<String, DomainError> {
-    let bytes = source.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    let mut block_depth: usize = 0;
-    let mut in_line_comment = false;
-
-    while i < bytes.len() {
-        if in_line_comment {
-            if bytes[i] == b'\n' {
-                in_line_comment = false;
-                out.push(b'\n');
-            } else {
-                out.push(b' ');
-            }
-            i += 1;
-            continue;
-        }
-        if block_depth > 0 {
-            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'-' {
-                block_depth += 1;
-                out.extend_from_slice(b"  ");
-                i += 2;
-                continue;
-            }
-            if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'/' {
-                block_depth -= 1;
-                out.extend_from_slice(b"  ");
-                i += 2;
-                continue;
-            }
-            out.push(if bytes[i] == b'\n' { b'\n' } else { b' ' });
-            i += 1;
-            continue;
-        }
-        if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'-' {
-            in_line_comment = true;
-            out.extend_from_slice(b"  ");
-            i += 2;
-            continue;
-        }
-        if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'/' {
-            return Err(DomainError::BadRequest(
-                "unbalanced comment in skeleton".into(),
-            ));
-        }
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'-' {
-            block_depth = 1;
-            out.extend_from_slice(b"  ");
-            i += 2;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-
-    if block_depth > 0 {
-        return Err(DomainError::BadRequest(
-            "unbalanced comment in skeleton".into(),
-        ));
-    }
-    String::from_utf8(out).map_err(|_| DomainError::BadRequest("invalid UTF-8 in skeleton".into()))
 }
 
 fn match_keyword_at(text: &str, pos: usize, kw: &str) -> bool {

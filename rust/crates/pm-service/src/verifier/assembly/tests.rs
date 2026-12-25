@@ -110,6 +110,9 @@ fn rejects_unapproved_submitted_imports_and_executor_unsafe_helper_modifiers() {
     for bad_scope in [
         "namespace A.B\nlemma aux : True := trivial\nend B",
         "namespace A\nend A.B",
+        "def s := \"\nnamespace Node_n_1\n\"\nend Node_n_1",
+        "def s := r#\"\nnamespace Foo\n\"#\nend Foo",
+        "def s := \"/-\"\nprivate lemma hidden : True := trivial",
     ] {
         assert!(
             assemble_leaf_obligation(&ctx, "by trivial", bad_scope, None).is_err(),
@@ -119,12 +122,24 @@ fn rejects_unapproved_submitted_imports_and_executor_unsafe_helper_modifiers() {
     for good_scope in [
         "namespace A.B\nlemma aux : True := trivial\nend B\nend A",
         "namespace A.B\nlemma aux : True := trivial\nend A.B",
+        "def msg : String := \"private export instance namespace Fake\"",
     ] {
         assert!(
             assemble_leaf_obligation(&ctx, "by trivial", good_scope, None).is_ok(),
             "expected scope acceptance for helper: {good_scope}"
         );
     }
+
+    // String literals in theorem statements (including `--`) remain verbatim.
+    let str_ctx = LeafVerificationContext {
+        statement: "theorem str_len : \"--\".length = 2".into(),
+        ..ctx.clone()
+    };
+    let str_assembled = assemble_leaf_obligation(&str_ctx, "by decide", "", None).unwrap();
+    assert_eq!(
+        str_assembled.signature,
+        "theorem str_len : \"--\".length = 2"
+    );
 }
 
 #[test]
