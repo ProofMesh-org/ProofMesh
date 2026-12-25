@@ -6,12 +6,6 @@ use sha2::{Digest, Sha256};
 
 pub const EVENT_SCHEMA: &str = "pm.event.v2";
 
-/// Half-open range inside one PostgreSQL repeatable-read snapshot.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReplayRange {
-    Cursor(i64, i64),
-    SourceMs(i64, i64),
-}
 const CORRELATION_FIELDS: [&str; 9] = [
     "trace_id",
     "request_id",

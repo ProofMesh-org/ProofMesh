@@ -250,37 +250,8 @@ pub(super) async fn get_task_overview_bundle(
     .fetch_one(&mut *tx)
     .await?;
 
-    let exp_row = sqlx::query(
-        "SELECT enabled, max_active, draft_limit, drafts_used
-         FROM exploration_settings WHERE task_id = $1",
-    )
-    .bind(task_id)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let exploration = match exp_row {
-        Some(r) => {
-            let unresolved_decisions: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM exploration_decisions
-                 WHERE task_id = $1 AND resolved_by IS NULL",
-            )
-            .bind(task_id)
-            .fetch_one(&mut *tx)
-            .await?;
-            let pending_candidates: i64 = sqlx::query_scalar(PENDING_CANDIDATES_COUNT)
-                .bind(task_id)
-                .bind(now)
-                .fetch_one(&mut *tx)
-                .await?;
-            Some(OverviewExplorationSettings {
-                enabled: r.try_get::<i32, _>("enabled")? != 0,
-                max_active: r.try_get("max_active")?,
-                draft_limit: r.try_get("draft_limit")?,
-                drafts_used: r.try_get("drafts_used")?,
-                pending_decisions: unresolved_decisions + pending_candidates,
-            })
-        }
-        None => None,
-    };
+    // Legacy `exploration_*` tables were dropped in migration 0038 (DEC-22 Option A).
+    let exploration = None;
 
     let node_rows = sqlx::query(
         "SELECT node_id, parent_node_id,
@@ -490,62 +461,3 @@ pub(super) async fn get_task_overview_bundle(
         exploration,
     }))
 }
-
-const PENDING_CANDIDATES_COUNT: &str = r"
-SELECT count(*)
-FROM explorations w
-JOIN exploration_events e USING(work_id)
-JOIN nodes n ON n.node_id = w.node_id
-JOIN tasks t ON t.task_id = w.task_id
-JOIN exploration_settings s ON s.task_id = w.task_id
-WHERE w.task_id = $1
-  AND (
-      w.status IN ('CANDIDATE', 'OPEN', 'BUDGET_EXHAUSTED')
-      OR (
-          w.status = 'LEASED'
-          AND (
-              CASE WHEN w.expires_at IS NULL THEN NULL
-                   ELSE LEAST(w.expires_at, COALESCE(CASE WHEN w.operations <> '[]' THEN w.created_at + 60.0 * w.minutes END, w.expires_at))
-              END
-          ) <= $2
-      )
-  )
-  AND e.epoch = w.epoch
-  AND s.enabled <> 0
-  AND (
-      t.status = 'ACTIVE'
-      OR (
-          t.status = 'GOLDBACH_STANDBY'
-          AND NOT (
-              EXISTS (SELECT 1 FROM exploration_events origin WHERE origin.work_id = w.work_id AND origin.kind = 'goldbach_issued')
-              OR (w.planner_agent = 'goldbach-gateway:auto' AND w.delegated_by <> 'goldbach-gateway')
-          )
-      )
-  )
-  AND n.version = w.version
-  AND n.status NOT IN ('VERIFIED', 'PRUNED')
-  AND e.kind = 'candidate'
-  AND e.event_id = (
-      SELECT MAX(v.event_id) FROM exploration_events v WHERE v.work_id = e.work_id AND v.kind = 'candidate'
-  )
-  AND NOT EXISTS (
-      SELECT 1 FROM exploration_events r
-      WHERE r.work_id = e.work_id AND r.source_event = e.event_id
-        AND r.kind IN ('candidate_returned', 'candidate_rejected', 'adopted')
-  )
-  AND NOT EXISTS (
-      SELECT 1
-      FROM pm_json_each(e.candidate, '$.ancestor_versions') frozen
-      LEFT JOIN nodes actual ON actual.node_id = frozen.key
-      WHERE actual.version::text IS DISTINCT FROM frozen.value
-         OR actual.status IN ('VERIFIED', 'PRUNED')
-  )
-  AND NOT EXISTS (
-      SELECT 1 FROM nodes child
-      WHERE child.parent_node_id = pm_json_text(e.candidate, '$.target_node_id')
-        AND child.status <> 'PRUNED'
-        AND child.node_id NOT IN (
-            SELECT value FROM pm_json_each(e.candidate, '$.keep_children')
-            WHERE value IS NOT NULL
-        )
-  )";

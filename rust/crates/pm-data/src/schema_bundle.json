@@ -201,6 +201,24 @@
       "name": "task-merge-retries",
       "sql": "-- Persist whole-task Lean merge preflight retry/backoff state across replicas and restarts.\nCREATE TABLE IF NOT EXISTS task_merge_retries (\n    task_id TEXT PRIMARY KEY REFERENCES tasks(task_id) ON DELETE CASCADE,\n    generation TEXT NOT NULL,\n    attempt BIGINT NOT NULL CHECK (attempt >= 1),\n    retry_at DOUBLE PRECISION NOT NULL,\n    updated_at DOUBLE PRECISION NOT NULL\n);\nCREATE INDEX IF NOT EXISTS task_merge_retries_retry_at_idx\n    ON task_merge_retries (retry_at);\n",
       "checksum": "a0ecc76918ca2738b65f684d00cf9bbe6c68444bdd6887809da4a94742c16f27"
+    },
+    {
+      "version": 36,
+      "name": "drop-node-summary-changes",
+      "sql": "-- Migration 0036 (C-052 Phase 2a): drop write-only node_summary_changes table\n-- after all Rust touch_node_summary_change* writers were removed (Wave 2).\n-- Historical base DDL and migrations 0001-0035 remain immutable (DEC-38 Option A).\nDROP TABLE IF EXISTS node_summary_changes CASCADE;\n",
+      "checksum": "ee0ce97946778dd144d43e11a887a9ef088df0474d1971ac1511e6d049b744f4"
+    },
+    {
+      "version": 37,
+      "name": "drop-retired-legacy-tables",
+      "sql": "-- Migration 0037 (C-052 Phase 2b / C-042): drop retired legacy collaboration tables\n-- (failure_evidence, proposal_attempts, submission_attempts) that have zero active\n-- Rust readers or writers. failure_aggregates is retained while planner.rs and\n-- nodes/overview.rs still query it. Historical base DDL and migrations 0001-0036\n-- remain immutable (DEC-38 Option A).\nDROP TABLE IF EXISTS failure_evidence CASCADE;\nDROP TABLE IF EXISTS proposal_attempts CASCADE;\nDROP TABLE IF EXISTS submission_attempts CASCADE;\n",
+      "checksum": "cf14bb687514a6c26c15da3606cec689c2acbbb44f1eff1ee654f518a736d105"
+    },
+    {
+      "version": 38,
+      "name": "drop-archived-outbox-and-exploration-tables",
+      "sql": "-- Migration 0038 (C-052 Phase 3 / DEC-07 Option A / DEC-22 Option A):\n-- Drop the retired node_event_outbox table (and remaining disabled\n-- capture_verification_result trigger/function from migration 0009) and the 5\n-- zero-INSERT pre-#1014 exploration_* tables after archival and Rust removal.\n-- STRICTLY RETAINS internal_score_events and its append-only triggers (migration\n-- 0012) for Goldbach settlement (DEC-07 Option A). Historical base DDL and\n-- migrations 0001-0037 remain immutable (DEC-38 Option A).\nDO $retire_outbox$\nBEGIN\n    EXECUTE pg_catalog.format(\n        'DROP TRIGGER IF EXISTS capture_verification_result ON %I.verifications',\n        current_schema()\n    );\n    EXECUTE pg_catalog.format(\n        'DROP FUNCTION IF EXISTS %I.capture_verification_result()',\n        current_schema()\n    );\nEND;\n$retire_outbox$;\n\nDROP TABLE IF EXISTS node_event_outbox CASCADE;\nDROP TABLE IF EXISTS exploration_events CASCADE;\nDROP TABLE IF EXISTS exploration_grants CASCADE;\nDROP TABLE IF EXISTS exploration_decisions CASCADE;\nDROP TABLE IF EXISTS explorations CASCADE;\nDROP TABLE IF EXISTS exploration_settings CASCADE;\n",
+      "checksum": "bbc8c145acb145fc37133fd19e4a4f6adf1b8a3f4c31993b0d8ed4e0b8bdfe7f"
     }
   ]
 }

@@ -168,26 +168,7 @@ fn pg_statement_timeout_zero_and_blank_map_to_none_and_overflow_errors() {
 }
 
 #[test]
-fn observability_config_validates_event_consumer_archive_and_budget() {
-    // Event consumer without archive dir fails closed.
-    let missing_dir = BTreeMap::from([("PROOFMESH_EVENT_CONSUMER", "1")]);
-    assert!(
-        ObservabilityConfig::from_lookup(|k| missing_dir.get(k).map(|v| (*v).to_owned()))
-            .unwrap_err()
-            .contains("PROOFMESH_ARCHIVE_DIR")
-    );
-
-    // Non-0/1 event consumer fails closed.
-    let bad_consumer = BTreeMap::from([
-        ("PROOFMESH_EVENT_CONSUMER", "true"),
-        ("PROOFMESH_ARCHIVE_DIR", "/tmp/pm-archive"),
-    ]);
-    assert!(
-        ObservabilityConfig::from_lookup(|k| bad_consumer.get(k).map(|v| (*v).to_owned()))
-            .unwrap_err()
-            .contains("PROOFMESH_EVENT_CONSUMER")
-    );
-
+fn observability_config_validates_archive_and_budget() {
     // Non-numeric archive budget fails closed.
     let bad_budget = BTreeMap::from([("PROOFMESH_ARCHIVE_BUDGET_BYTES", "not-a-number")]);
     assert!(
@@ -196,7 +177,9 @@ fn observability_config_validates_event_consumer_archive_and_budget() {
             .contains("PROOFMESH_ARCHIVE_BUDGET_BYTES")
     );
 
-    // Valid full configuration flows cleanly into CheckpointSinkConfig.
+    // Valid full configuration flows cleanly into CheckpointSinkConfig, and
+    // retired PROOFMESH_EVENT_CONSUMER (dropped with node_event_outbox in
+    // migration 0038) is ignored without failing startup.
     let ok_map = BTreeMap::from([
         ("PROOFMESH_CHECKPOINT_LOG", "1"),
         ("PROOFMESH_CHECKPOINT_LOG_PATH", "/tmp/pm-ckpt.jsonl"),
@@ -212,7 +195,6 @@ fn observability_config_validates_event_consumer_archive_and_budget() {
     assert_eq!(obs.checkpoint_slow_ms, 350.0);
     assert_eq!(obs.archive_dir, Some(PathBuf::from("/tmp/pm-archive")));
     assert_eq!(obs.archive_budget_bytes, Some(8192));
-    assert!(obs.event_consumer_enabled);
 
     let sink = CheckpointSinkConfig::from_observability(&obs);
     assert!(sink.enabled);

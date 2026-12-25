@@ -393,6 +393,7 @@ impl HostConfig {
             "PM_DRAFT_SUBMIT_TOKEN",
             "PM_VERIFIER_POOL_URL",
             "PM_VERIFIER_POOL_TOKEN",
+            "PROOFMESH_EVENT_CONSUMER",
         ] {
             if lookup(retired_var).is_some_and(|raw| !raw.trim().is_empty()) {
                 tracing::warn!(

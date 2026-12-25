@@ -139,20 +139,6 @@ pub(super) async fn publish_global_notice(
         if let Some(dl) = deadline {
             let active = params.expires_at.is_none_or(|exp| params.now < exp);
             if active && start <= params.now {
-                let cutoff = dl + HANDOFF_GRACE_SECONDS;
-                sqlx::query(
-                    "UPDATE exploration_grants SET handoff_until = $1 \
-                         WHERE handoff_until > $1 AND (work_id, epoch) IN ( \
-                             SELECT work_id, epoch FROM explorations \
-                             WHERE status = 'LEASED' AND expires_at >= $2 \
-                               AND ($3::text IS NULL OR task_id != $3) \
-                         )",
-                )
-                .bind(cutoff)
-                .bind(dl)
-                .bind(&params.task_id)
-                .execute(&mut *tx)
-                .await?;
                 // Lock affected nodes in ascending node_id order to stay deadlock-free
                 // with Phase 3's ORDER BY node_id ASC FOR UPDATE locking discipline.
                 let locked_node_ids: Vec<String> = sqlx::query(
@@ -176,15 +162,6 @@ pub(super) async fn publish_global_notice(
                         .execute(&mut *tx)
                         .await?;
                 }
-                sqlx::query(
-                    "UPDATE explorations SET expires_at = $1 \
-                         WHERE status = 'LEASED' AND expires_at > $1 \
-                           AND ($2::text IS NULL OR task_id != $2)",
-                )
-                .bind(dl)
-                .bind(&params.task_id)
-                .execute(&mut *tx)
-                .await?;
             }
         }
     }

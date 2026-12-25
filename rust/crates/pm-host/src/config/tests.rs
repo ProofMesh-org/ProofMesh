@@ -193,6 +193,7 @@ fn retired_env_vars_are_ignored_for_rolling_upgrade() {
         "PROOFMESH_RUST_WORKER_STALE_SECS" => Some("90".to_owned()),
         "PROOFMESH_RUST_JOB_LEASE_TTL_SECS" => Some("60".to_owned()),
         "PROOFMESH_RUST_NATIVE_VERIFICATION" => Some("1".to_owned()),
+        "PROOFMESH_EVENT_CONSUMER" => Some("1".to_owned()),
         _ => None,
     })
     .expect(

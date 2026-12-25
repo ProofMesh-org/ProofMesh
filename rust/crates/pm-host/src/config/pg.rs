@@ -1,7 +1,7 @@
 //! Consolidated PostgreSQL environment parsing for `pm-host` (`C-050`).
 //!
-//! Shared across server startup (`HostConfig`), `--migrate` / `--check-migrations`
-//! (`MigrationConfig`), and `--replay-events` so all entrypoints enforce the
+//! Shared across server startup (`HostConfig`) and `--migrate` / `--check-migrations`
+//! (`MigrationConfig`) so all entrypoints enforce the
 //! same DSN fallback, schema conflict, pool-size, and `statement_timeout` rules.
 
 use std::time::Duration;
@@ -26,11 +26,6 @@ fn nonempty(lookup: &impl Fn(&str) -> Option<String>, key: &str) -> Option<Strin
 }
 
 impl PgEnvConfig {
-    #[cfg_attr(not(unix), allow(dead_code))]
-    pub(crate) fn from_env() -> Result<Self, String> {
-        Self::from_lookup(|key| std::env::var(key).ok())
-    }
-
     pub(crate) fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
         let primary_dsn = nonempty(&lookup, "PROOFMESH_DATABASE_URL");
         let legacy_dsn = nonempty(&lookup, "DATABASE_URL");

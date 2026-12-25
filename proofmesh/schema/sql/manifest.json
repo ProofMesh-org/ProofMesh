@@ -265,6 +265,24 @@
       "name": "task-merge-retries",
       "sql": "migrations/0035-task-merge-retries.sql",
       "checksum": "a0ecc76918ca2738b65f684d00cf9bbe6c68444bdd6887809da4a94742c16f27"
+    },
+    {
+      "version": 36,
+      "name": "drop-node-summary-changes",
+      "sql": "migrations/0036-drop-node-summary-changes.sql",
+      "checksum": "ee0ce97946778dd144d43e11a887a9ef088df0474d1971ac1511e6d049b744f4"
+    },
+    {
+      "version": 37,
+      "name": "drop-retired-legacy-tables",
+      "sql": "migrations/0037-drop-retired-legacy-tables.sql",
+      "checksum": "cf14bb687514a6c26c15da3606cec689c2acbbb44f1eff1ee654f518a736d105"
+    },
+    {
+      "version": 38,
+      "name": "drop-archived-outbox-and-exploration-tables",
+      "sql": "migrations/0038-drop-archived-outbox-and-exploration-tables.sql",
+      "checksum": "bbc8c145acb145fc37133fd19e4a4f6adf1b8a3f4c31993b0d8ed4e0b8bdfe7f"
     }
   ]
 }

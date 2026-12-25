@@ -4,7 +4,6 @@
 //! Orchestrates domain logic solely through repository traits exposed by `pm-data`.
 
 pub mod account;
-pub mod archive;
 pub mod auth;
 pub mod dispatch;
 pub mod goldbach;
@@ -25,7 +24,6 @@ pub use account::{
     AdminControlService, GitHubAccountService, PatTokenService, ProverInstanceService,
     SchemaMigrationService,
 };
-pub use archive::EventOutboxService;
 pub use auth::AuthService;
 pub use goldbach::{RefluxCongestionService, SyncHealthService, TaskBreakerService};
 pub use live::LiveService;

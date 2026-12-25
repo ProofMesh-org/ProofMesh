@@ -114,14 +114,18 @@ async fn run_contract(
     );
     assert_eq!(recorded[0], (0, "base-ddl".to_string(), String::new()));
 
-    // Base DDL + migrations 0001..0026 leave core tables present and all 21
-    // retired Verifier tables dropped (including after a second migrate run).
+    // Base DDL + migrations 0001..0038 leave core tables (including
+    // internal_score_events per DEC-07 Option A and active failure_aggregates)
+    // present and all retired legacy/verifier/patrol/outbox/exploration tables
+    // dropped (including after a second migrate run).
     for relation in [
         "nodes",
         "tasks",
         "schema_migrations",
         "runtime_settings",
         "global_notices",
+        "internal_score_events",
+        "failure_aggregates",
         "external_verification_jobs",
         "pm_delivery_verifications",
         "github_device_flows",
@@ -166,6 +170,16 @@ async fn run_contract(
         "module_build_jobs",
         "verifier_host",
         "patrol_candidates",
+        "node_summary_changes",
+        "failure_evidence",
+        "proposal_attempts",
+        "submission_attempts",
+        "node_event_outbox",
+        "exploration_settings",
+        "exploration_decisions",
+        "explorations",
+        "exploration_grants",
+        "exploration_events",
     ] {
         let found: Option<String> = sqlx::query_scalar("SELECT to_regclass($1)::text")
             .bind(retired)
@@ -213,7 +227,7 @@ async fn run_contract(
         audit_trigger_count, 1,
         "append-only audit trigger was not installed"
     );
-    assert_gateway_capture_retired(&pool, "D").await;
+    assert_gateway_capture_retired(&pool, None).await;
     let retired_summary_trigger_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) \
            FROM pg_trigger t \
@@ -240,7 +254,14 @@ async fn run_contract(
     assert!(second.adopted_versions.is_empty());
     assert_eq!(second.highest_version, latest);
     assert!(second.baseline_recorded);
-    for retired in ["verification_jobs", "patrol_candidates"] {
+    for retired in [
+        "verification_jobs",
+        "patrol_candidates",
+        "node_summary_changes",
+        "submission_attempts",
+        "node_event_outbox",
+        "explorations",
+    ] {
         let resurrected: Option<String> = sqlx::query_scalar("SELECT to_regclass($1)::text")
             .bind(retired)
             .fetch_one(pool.pool())
@@ -465,9 +486,15 @@ async fn run_schema_bootstrap_contract(
         .await
         .unwrap();
 
-    let report = apply_schema_migrations(&pool, bundle, 1236.).await.unwrap();
-    assert_eq!(report.applied_versions, versions_after(bundle, 28));
-    assert_gateway_capture_retired(&pool, "O").await;
+    // First upgrade through 0029 to verify migration 0029 retired gateway
+    // capture while preserving historical outbox rows and verification capture.
+    let mut cutover_29 = bundle.clone();
+    cutover_29.migrations.retain(|m| m.version <= 29);
+    let report = apply_schema_migrations(&pool, &cutover_29, 1236.)
+        .await
+        .unwrap();
+    assert_eq!(report.applied_versions, versions_after(&cutover_29, 28));
+    assert_gateway_capture_retired(&pool, Some("O")).await;
     assert_eq!(
         sqlx::query_as::<_, (String, i64)>(setting)
             .fetch_one(pool.pool())
@@ -493,16 +520,48 @@ async fn run_schema_bootstrap_contract(
         history,
         "retirement must preserve historical events and stop new gateway receipts"
     );
+
+    // Then upgrade through latest (0038) to verify node_event_outbox,
+    // capture_verification_result, and exploration_* are dropped while
+    // runtime_settings and internal_score_events remain intact.
+    let report = apply_schema_migrations(&pool, bundle, 1237.).await.unwrap();
+    assert_eq!(report.applied_versions, versions_after(bundle, 29));
+    assert_gateway_capture_retired(&pool, None).await;
+    assert_eq!(
+        sqlx::query_as::<_, (String, i64)>(setting)
+            .fetch_one(pool.pool())
+            .await
+            .unwrap(),
+        updated
+    );
+    let score_table: Option<String> =
+        sqlx::query_scalar("SELECT to_regclass('internal_score_events')::text")
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+    assert!(
+        score_table.is_some(),
+        "internal_score_events must be retained (DEC-07 Option A)"
+    );
     pool.close().await;
 }
 
-async fn assert_gateway_capture_retired(pool: &PgPoolHandle, expected_verification_mode: &str) {
-    let (trigger_exists, function_exists, verification_mode): (bool, bool, String) = sqlx::query_as(
+async fn assert_gateway_capture_retired(
+    pool: &PgPoolHandle,
+    expected_verification_mode: Option<&str>,
+) {
+    let (trigger_exists, function_exists, verification_mode, verification_fn_exists): (
+        bool,
+        bool,
+        Option<String>,
+        bool,
+    ) = sqlx::query_as(
         "SELECT EXISTS (SELECT FROM pg_trigger WHERE tgrelid='runtime_settings'::regclass
                         AND tgname='capture_gateway_receipt'),
                 to_regprocedure(format('%I.capture_gateway_receipt()',current_schema())) IS NOT NULL,
                 (SELECT tgenabled::text FROM pg_trigger WHERE tgrelid='verifications'::regclass
-                        AND tgname='capture_verification_result')",
+                        AND tgname='capture_verification_result'),
+                to_regprocedure(format('%I.capture_verification_result()',current_schema())) IS NOT NULL",
     )
     .fetch_one(pool.pool())
     .await
@@ -512,9 +571,16 @@ async fn assert_gateway_capture_retired(pool: &PgPoolHandle, expected_verificati
         "gateway capture still installed"
     );
     assert_eq!(
-        verification_mode, expected_verification_mode,
+        verification_mode.as_deref(),
+        expected_verification_mode,
         "unexpected verification trigger mode"
     );
+    if expected_verification_mode.is_none() {
+        assert!(
+            !verification_fn_exists,
+            "capture_verification_result() function must be dropped by migration 0038"
+        );
+    }
 }
 
 async fn run_restricted_role_contract(dsn: &str, schema: &str) {

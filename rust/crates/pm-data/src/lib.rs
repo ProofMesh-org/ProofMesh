@@ -6,7 +6,6 @@ use pm_domain::RuntimeInfo;
 
 pub mod bench;
 pub mod error;
-pub mod event_outbox;
 pub mod goldbach_sync;
 pub mod migrate;
 pub mod notify;
@@ -27,7 +26,6 @@ pub use repo::*;
 
 pub mod reflux_congestion;
 pub mod task_breaker;
-pub use event_outbox::{EventOutboxRepository, OutboxReplayCursor};
 pub use goldbach_sync::GoldbachSyncHealthRepository;
 pub use reflux_congestion::RefluxCongestionRepository;
 pub use task_breaker::TaskBreakerRepository;

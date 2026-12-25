@@ -2,28 +2,14 @@ use super::*;
 
 /// Builds the full service graph, router, and optional Phase 2 background tasks
 /// (single-active `LeaseReclaimer` and opt-in loops).
-pub async fn build_host_runtime(
-    config: &HostConfig,
-    #[cfg(unix)] event_archive: Option<Arc<std::sync::Mutex<pm_host::archive::Archive>>>,
-) -> Result<HostRuntime, String> {
-    build_with_github(
-        config,
-        #[cfg(unix)]
-        event_archive,
-        None,
-    )
-    .await
+pub async fn build_host_runtime(config: &HostConfig) -> Result<HostRuntime, String> {
+    build_with_github(config, None).await
 }
 
 async fn build_with_github(
     config: &HostConfig,
-    #[cfg(unix)] event_archive: Option<Arc<std::sync::Mutex<pm_host::archive::Archive>>>,
     github: Option<Arc<dyn GitHubWebApi>>,
 ) -> Result<HostRuntime, String> {
-    #[cfg(unix)]
-    if event_archive.is_some() && (!config.background_tasks || config.database_url.is_none()) {
-        return Err("event consumer requires PostgreSQL and background tasks".into());
-    }
     let router_telemetry = Arc::new(RouterTelemetry::new());
 
     let wired = match &config.database_url {
@@ -173,25 +159,6 @@ async fn build_with_github(
             let background = if config.background_tasks {
                 let (shutdown_tx, shutdown_rx) = watch::channel(false);
                 let mut handles = Vec::new();
-                #[cfg(unix)]
-                let consumer = event_archive.map(|sink| {
-                    let outbox = pm_service::EventOutboxService::new(Arc::new(repositories.clone()));
-                    let mut stop = shutdown_rx.clone();
-                    tokio::spawn(async move {
-                        loop {
-                            tokio::select! {
-                                _ = stop.changed() => break,
-                                _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
-                            }
-                            if pm_host::archive::delivery::drain_batch(&outbox, sink.clone(), 32)
-                                .await
-                                .is_err()
-                            {
-                                tracing::warn!("event outbox batch failed");
-                            }
-                        }
-                    })
-                });
                 let reclaimer_handle = spawn_reclaimer_loop(
                     repositories.clone(),
                     config.reclaim_interval,
@@ -272,8 +239,6 @@ async fn build_with_github(
                         }
                     }));
                 }
-                #[cfg(unix)]
-                let handles = handles.into_iter().chain(consumer).collect();
                 BackgroundTasks::new(shutdown_tx, handles)
             } else {
                 if verifier_bridge.is_some() || !delivery_bridges.is_empty() {
@@ -483,13 +448,9 @@ async fn build_with_github(
 
 #[cfg(test)]
 pub async fn build_host_router(config: &HostConfig) -> Result<Router, String> {
-    build_host_runtime(
-        config,
-        #[cfg(unix)]
-        None,
-    )
-    .await
-    .map(|runtime| runtime.router)
+    build_host_runtime(config)
+        .await
+        .map(|runtime| runtime.router)
 }
 
 #[cfg(test)]
@@ -497,12 +458,7 @@ pub async fn build_host_router_with_github(
     config: &HostConfig,
     github: Arc<dyn GitHubWebApi>,
 ) -> Result<Router, String> {
-    build_with_github(
-        config,
-        #[cfg(unix)]
-        None,
-        Some(github),
-    )
-    .await
-    .map(|runtime| runtime.router)
+    build_with_github(config, Some(github))
+        .await
+        .map(|runtime| runtime.router)
 }

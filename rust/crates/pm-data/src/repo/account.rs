@@ -11,8 +11,6 @@ use sqlx::{PgConnection, Row};
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-const HANDOFF_GRACE_SECONDS: f64 = 300.0;
-
 // ---------------------------------------------------------------------------
 // Repository traits
 // ---------------------------------------------------------------------------

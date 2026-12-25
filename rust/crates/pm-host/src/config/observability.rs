@@ -1,4 +1,4 @@
-//! Consolidated checkpoint, archive, and outbox-consumer environment parsing (`C-050`).
+//! Consolidated checkpoint and local archive environment parsing (`C-050`).
 
 use std::path::PathBuf;
 
@@ -15,7 +15,6 @@ pub(crate) struct ObservabilityConfig {
     pub checkpoint_slow_ms: f64,
     pub archive_dir: Option<PathBuf>,
     pub archive_budget_bytes: Option<u64>,
-    pub event_consumer_enabled: bool,
 }
 
 fn nonempty(lookup: &impl Fn(&str) -> Option<String>, key: &str) -> Option<String> {
@@ -50,26 +49,12 @@ impl ObservabilityConfig {
             })?),
             None => None,
         };
-        let event_consumer_enabled = match lookup("PROOFMESH_EVENT_CONSUMER") {
-            None => false,
-            Some(raw) => match raw.trim() {
-                "" | "0" => false,
-                "1" => {
-                    if archive_dir.is_none() {
-                        return Err("event consumer requires PROOFMESH_ARCHIVE_DIR".into());
-                    }
-                    true
-                }
-                _ => return Err("PROOFMESH_EVENT_CONSUMER must be 0 or 1".into()),
-            },
-        };
         Ok(Self {
             checkpoint_enabled,
             checkpoint_path,
             checkpoint_slow_ms,
             archive_dir,
             archive_budget_bytes,
-            event_consumer_enabled,
         })
     }
 }
