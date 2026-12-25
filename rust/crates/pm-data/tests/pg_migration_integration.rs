@@ -117,6 +117,8 @@ async fn run_contract(
     );
     assert_eq!(recorded[0], (0, "base-ddl".to_string(), String::new()));
 
+    assert_claim_parent_indexes(&pool).await;
+
     // Base DDL + all migrations leave core tables (including
     // internal_score_events per DEC-07 Option A and active failure_aggregates)
     // present and all retired legacy/verifier/patrol/outbox/exploration tables
@@ -525,11 +527,12 @@ async fn run_schema_bootstrap_contract(
         "retirement must preserve historical events and stop new gateway receipts"
     );
 
-    // Then upgrade through latest (0038) to verify node_event_outbox,
+    // Then upgrade through latest to verify node_event_outbox,
     // capture_verification_result, and exploration_* are dropped while
     // runtime_settings and internal_score_events remain intact.
     let report = apply_schema_migrations(&pool, bundle, 1237.).await.unwrap();
     assert_eq!(report.applied_versions, versions_after(bundle, 29));
+    assert_claim_parent_indexes(&pool).await;
     assert_gateway_capture_retired(&pool, None).await;
     assert_eq!(
         sqlx::query_as::<_, (String, i64)>(setting)
@@ -548,6 +551,33 @@ async fn run_schema_bootstrap_contract(
         "internal_score_events must be retained (DEC-07 Option A)"
     );
     pool.close().await;
+}
+
+async fn assert_claim_parent_indexes(pool: &PgPoolHandle) {
+    for (table, index, key, predicate) in [
+        (
+            "nodes",
+            "nodes_by_parent",
+            "parent_node_id",
+            Some("parent_node_id IS NOT NULL"),
+        ),
+        ("node_edges", "node_edges_by_parent", "parent_id", None),
+    ] {
+        let (first_key, filter): (String, Option<String>) = sqlx::query_as(
+            "SELECT pg_get_indexdef(indexrelid, 1, true),
+                    btrim(pg_get_expr(indpred, indrelid), '()')
+             FROM pg_index
+             WHERE indrelid = to_regclass($1) AND indexrelid = to_regclass($2)
+               AND indisready AND indisvalid AND indnkeyatts = 1",
+        )
+        .bind(table)
+        .bind(index)
+        .fetch_one(pool.pool())
+        .await
+        .unwrap_or_else(|err| panic!("missing or invalid index {index} on {table}: {err}"));
+        assert_eq!(first_key, key, "{index}");
+        assert_eq!(filter.as_deref(), predicate, "{index}");
+    }
 }
 
 async fn assert_gateway_capture_retired(

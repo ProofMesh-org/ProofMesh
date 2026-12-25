@@ -237,6 +237,12 @@
       "name": "leased-nodes-index",
       "sql": "-- Gate checks need only leased nodes. Use the reclaimer's node_id order and\n-- leave lease_expires_at unindexed so expiry-only renewals remain HOT-eligible.\nCREATE INDEX IF NOT EXISTS nodes_leased_by_id\n    ON nodes(node_id) WHERE status = 'LEASED';\n",
       "checksum": "555b272ece19f45428b336e64cbe12bdb76fecc32d3a3b560b48c4015e4d0eb8"
+    },
+    {
+      "version": 42,
+      "name": "claim-parent-indexes",
+      "sql": "-- Direct claims must also detect older cross-task references. Keep the\n-- task-leading indexes for task scans, edge uniqueness and reverse lookups.\n-- Exclude roots without indexing frequently updated lease status.\nCREATE INDEX IF NOT EXISTS nodes_by_parent\n    ON nodes(parent_node_id) WHERE parent_node_id IS NOT NULL;\nCREATE INDEX IF NOT EXISTS node_edges_by_parent\n    ON node_edges(parent_id);\n",
+      "checksum": "10af622e889a00b5a7f475b92c858e4e7459a6e74d644cbf20773475b66fc7a4"
     }
   ]
 }
