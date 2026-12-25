@@ -49,7 +49,7 @@ async fn cancelled_begin_does_not_leave_the_next_borrower_read_only() {
         }
     };
     tokio::select! {
-        result = pool.begin_transaction(Some(BLOCKED_READ)) =>
+        result = pool.begin_transaction(&pool.pool, Some(BLOCKED_READ)) =>
             panic!("transaction finished before the lock was released: {result:?}"),
         result = timeout(Duration::from_secs(8), wait) =>
             result.expect("the read never reached the PostgreSQL lock"),
@@ -137,4 +137,21 @@ fn statement_timeout_rejects_zero_and_overflow() {
 
     cfg.statement_timeout = Some(Duration::from_millis(i32::MAX as u64 + 1));
     assert!(cfg.validate().is_err());
+}
+
+#[test]
+fn read_pool_size_defaults_to_shared_and_rejects_zero() {
+    let mut cfg = PgPoolConfig::default();
+    assert_eq!(cfg.read_max_connections, None);
+    assert!(cfg.validate().is_ok());
+
+    cfg.read_max_connections = Some(2);
+    assert!(cfg.validate().is_ok());
+
+    cfg.read_max_connections = Some(0);
+    let error = cfg
+        .validate()
+        .expect_err("zero read pool size must be rejected");
+    assert!(error.to_string().contains("invalid read pool size"));
+    assert!(PgPoolHandle::connect_lazy(&cfg).is_err());
 }

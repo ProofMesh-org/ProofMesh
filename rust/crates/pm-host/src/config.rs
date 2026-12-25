@@ -103,6 +103,7 @@ pub struct HostConfig {
     pub member_tokens: Vec<StaticMemberToken>,
     pub pg_schema: Option<String>,
     pub pg_max_connections: u32,
+    pub pg_read_max_connections: Option<u32>,
     pub pg_statement_timeout: Option<Duration>,
     pub backend: String,
     pub reclaim_interval: Duration,
@@ -383,6 +384,26 @@ impl HostConfig {
         if pg_max_connections == 0 {
             return Err("PROOFMESH_RUST_PG_MAX_CONNECTIONS must be positive".into());
         }
+        let pg_read_max_connections = match lookup("PROOFMESH_RUST_PG_READ_MAX_CONNECTIONS")
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+        {
+            Some(raw) => {
+                let value = raw.parse::<u32>().map_err(|error| {
+                    format!("invalid PROOFMESH_RUST_PG_READ_MAX_CONNECTIONS {raw:?}: {error}")
+                })?;
+                if value == 0 {
+                    None
+                } else if !(1..=64).contains(&value) {
+                    return Err(format!(
+                        "PROOFMESH_RUST_PG_READ_MAX_CONNECTIONS {raw:?} must be between 1 and 64, or 0 to share the primary pool"
+                    ));
+                } else {
+                    Some(value)
+                }
+            }
+            None => None,
+        };
         let pg_statement_timeout = match lookup("PROOFMESH_RUST_PG_STATEMENT_TIMEOUT_MS") {
             Some(raw) => {
                 let millis = raw.trim().parse::<u64>().map_err(|error| {
@@ -579,6 +600,7 @@ impl HostConfig {
             member_tokens,
             pg_schema,
             pg_max_connections,
+            pg_read_max_connections,
             pg_statement_timeout,
             backend,
             reclaim_interval: Duration::from_secs(reclaim_interval_secs),

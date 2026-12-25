@@ -81,6 +81,7 @@ PROOFMESH_CAPABILITIES  >  PROOFMESH_RUST_ROUTES  >  PROOFMESH_RUST_TAKEOVER  > 
 | 环境变量 | 默认值 | 真实消费点 (`pm-host/src`) | 用途 |
 | --- | --- | --- | --- |
 | `PROOFMESH_RUST_PG_MAX_CONNECTIONS` | `8`（模板 `16`） | `config.rs`, `migrate_cli.rs` | PG 连接池上限 |
+| `PROOFMESH_RUST_PG_READ_MAX_CONNECTIONS` | 无（或 `0`） | `config.rs`, `wiring/runtime.rs` | 可选只读 PG 连接池上限，`1..=64` 启用独立读池，未设、空串或 `0` 与主池共享 |
 | `PROOFMESH_RUST_PG_STATEMENT_TIMEOUT_MS` | 无（库默认） | `config.rs`, `migrate_cli.rs` | PG 语句超时毫秒数（`0` 禁用） |
 | `PROOFMESH_MIGRATION_LOCK_TIMEOUT_MS` | `5000` | `migrate_cli.rs` | 仅迁移和只读清单检查，每次等待锁的上限为 1–2147483647 毫秒，见[停服窗口](host-rollback.md) |
 | `PROOFMESH_RUST_TIMEOUT_SECS` | `30` | `config.rs` | HTTP 请求硬超时秒数 |

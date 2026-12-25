@@ -265,6 +265,30 @@ fn minimal_startup_defaults_to_core_read_without_exposing_write_routes() {
 }
 
 #[test]
+fn postgres_read_pool_configuration_parses_shared_and_isolated_modes() {
+    let load = |read_max: Option<&str>| {
+        HostConfig::from_lookup(|key| match key {
+            "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+            "PROOFMESH_RUST_PG_READ_MAX_CONNECTIONS" => read_max.map(str::to_owned),
+            _ => None,
+        })
+    };
+
+    assert_eq!(load(None).unwrap().pg_read_max_connections, None);
+    assert_eq!(load(Some("")).unwrap().pg_read_max_connections, None);
+    assert_eq!(load(Some("0")).unwrap().pg_read_max_connections, None);
+    assert_eq!(load(Some("8")).unwrap().pg_read_max_connections, Some(8));
+    assert_eq!(load(Some("64")).unwrap().pg_read_max_connections, Some(64));
+
+    for value in ["-1", "65", "abc"] {
+        assert!(
+            load(Some(value)).is_err(),
+            "invalid read pool size {value:?} must fail startup"
+        );
+    }
+}
+
+#[test]
 fn capabilities_bundles_and_opt_in_composition() {
     let load = |caps: &str| {
         HostConfig::from_lookup(|key| match key {
