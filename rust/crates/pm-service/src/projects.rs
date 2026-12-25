@@ -98,7 +98,11 @@ impl<R: ProjectRepository + RuntimeSettingsRepository> ProjectApi for ProjectSer
         action: ProjectAction,
     ) -> Result<Value, DomainError> {
         use ProjectAction::*;
-        let actor = if action.is_read() {
+        let actor = if matches!(action, Roster) {
+            // Roster exposes linked GitHub identities: always require an
+            // authenticated named member (project membership checked in repo, `SEAM-05`).
+            Some(member(auth)?)
+        } else if action.is_read() {
             reader(auth)?
         } else if matches!(action, ForceReleaseDispatchGuard { .. }) {
             auth.authorize(ReadRoute::Tasks)?;

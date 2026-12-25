@@ -24,15 +24,19 @@ import psycopg
 
 from e2e_project_workbenches import docker_postgres, free_port, http_call, start_pm_host, stop_proc
 
-LANES = {
-    "L1": ("lean4:l1", "leaf_proof"),
-    "AXIOMS": ("lean4:axioms", "audit"),
-    "L2": ("lean4:l2", "preflight"),
-    "CERTIFICATE": ("lean4:certificate", "certificate"),
-    "BUILD_L1": ("lean4:module-build", "module_build"),
-    "BUILD_L2": ("lean4:module-build", "module_build"),
-}
 REPO = Path(__file__).resolve().parents[1]
+_LANE_CONTRACT = json.loads(
+    (REPO / "contracts/verifier-lanes-v1.json").read_text(encoding="utf-8")
+)
+ALL_DELIVERY_LANES = {
+    entry["lane"]: (entry["capability"], entry["delivery_kind"])
+    for entry in _LANE_CONTRACT["lean_lanes"]
+    if entry.get("delivery_kind") is not None
+}
+LANES = {
+    lane: ALL_DELIVERY_LANES[lane]
+    for lane in ("L1", "AXIOMS", "L2", "CERTIFICATE", "BUILD_L1", "BUILD_L2")
+}
 MANIFEST = json.loads((REPO / "deploy/lean4-delivery.example.json").read_text(encoding="utf-8"))
 TARGET = "Conjectures.Demo.Test"
 DEMO = "theorem exampleGoal : True := by trivial\n"

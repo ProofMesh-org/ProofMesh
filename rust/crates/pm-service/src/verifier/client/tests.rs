@@ -9,7 +9,7 @@ use std::{
     thread,
 };
 
-fn sample_request() -> VerifierRequestEnvelope {
+pub(super) fn sample_request() -> VerifierRequestEnvelope {
     VerifierRequestEnvelope {
         schema_version: 1,
         request_id: "pmjob-0123456789abcdef0123456789abcdef".into(),
@@ -25,7 +25,7 @@ fn sample_request() -> VerifierRequestEnvelope {
     }
 }
 
-fn sign_view(req: &VerifierRequestEnvelope, receipt: &Value, key: &str) -> Value {
+pub(super) fn sign_view(req: &VerifierRequestEnvelope, receipt: &Value, key: &str) -> Value {
     let payload = receipt.to_string();
     let mut mac = Hmac::<Sha256>::new_from_slice(key.as_bytes()).unwrap();
     mac.update(SIGNING_DOMAIN);
@@ -42,14 +42,14 @@ fn sign_view(req: &VerifierRequestEnvelope, receipt: &Value, key: &str) -> Value
 }
 
 #[derive(Debug, Clone)]
-struct RecordedHttpRequest {
-    method: String,
-    path: String,
-    auth: Option<String>,
-    body: String,
+pub(super) struct RecordedHttpRequest {
+    pub(super) method: String,
+    pub(super) path: String,
+    pub(super) auth: Option<String>,
+    pub(super) body: String,
 }
 
-fn spawn_scripted_http_server(
+pub(super) fn spawn_scripted_http_server(
     responses: Vec<(u16, String)>,
 ) -> (
     String,

@@ -3,6 +3,7 @@ on:
   pull_request:
     branches: [dev, main]
     paths:
+      - 'contracts/verifier-lanes-v1.json'
       - 'scripts/e2e_project_workbenches.py'
       - 'scripts/e2e_verifier_lanes.py'
       - 'deploy/lean4-delivery.example.json'
@@ -26,6 +27,7 @@ on:
     paths:
       - 'tests/test_cross_repo_pin.py'
       - 'rust/crates/pm-host/tests/fixtures/bench-*.json'
+      - 'contracts/verifier-lanes-v1.json'
       - 'scripts/e2e_project_workbenches.py'
       - 'scripts/e2e_verifier_lanes.py'
       - 'deploy/lean4-delivery.example.json'
@@ -71,6 +73,10 @@ jobs:
           ref: ${{ steps.verifier.outputs.sha }}
           path: _benches/verifier-lanes
           persist-credentials: false
+      - name: Verify verifier-lanes-v1.json parity with ProofMesh-Verifier
+        run: |
+          set -euo pipefail
+          diff -u contracts/verifier-lanes-v1.json _benches/verifier-lanes/contracts/verifier-lanes-v1.json
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable (2026-12-10)
         with:
           toolchain: stable
@@ -155,6 +161,35 @@ jobs:
           ref: ${{ steps.pins.outputs.verifier_commit }}
           path: _benches/ProofMesh-Verifier
           persist-credentials: false
+
+      - name: Verify verifier-lanes-v1.json cross-repo contract and bench capabilities
+        run: |
+          set -euo pipefail
+          diff -u contracts/verifier-lanes-v1.json _benches/ProofMesh-Verifier/contracts/verifier-lanes-v1.json
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          contract = json.loads(Path("contracts/verifier-lanes-v1.json").read_text(encoding="utf-8"))
+          parity = set(contract["parity_capabilities"])
+          manifests = [
+              Path("deploy/lean4-delivery.example.json"),
+              Path("_benches/ProofMesh-Bench-Lean4/bench.json"),
+              Path("_benches/ProofMesh-Bench-725/bench.json"),
+          ]
+          missing = []
+          for manifest_path in manifests:
+              doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+              for kind, meta in doc.get("delivery_kinds", {}).items():
+                  cap = meta.get("auto_verify_capability")
+                  if cap and cap not in parity:
+                      missing.append(f"{manifest_path}: delivery_kinds.{kind}.auto_verify_capability={cap!r}")
+                  for extra in meta.get("capabilities", []):
+                      if extra not in parity:
+                          missing.append(f"{manifest_path}: delivery_kinds.{kind}.capabilities contains {extra!r}")
+          if missing:
+              raise SystemExit("Unregistered bench capabilities:\n  " + "\n  ".join(missing))
+          print("OK: verifier-lanes-v1.json byte-identical and covers all bench capabilities")
+          PY
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable (2026-12-10)

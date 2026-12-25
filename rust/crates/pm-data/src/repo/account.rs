@@ -167,6 +167,15 @@ pub trait AccountAdminRepository: Send + Sync {
         member: &str,
         now: f64,
     ) -> Result<(serde_json::Value, Vec<serde_json::Value>), DataError>;
+    /// Aggregate internal contribution credits from `internal_score_events`
+    /// (`DEC-07` Option A, `C-045`, `SEAM-04`).
+    async fn member_internal_credits(
+        &self,
+        member: &str,
+    ) -> Result<Option<serde_json::Value>, DataError> {
+        let _ = member;
+        Ok(None)
+    }
     async fn create_github_flow(
         &self,
         state_hash: &str,
@@ -806,6 +815,13 @@ impl AccountAdminRepository for PgRepositories {
         now: f64,
     ) -> Result<(serde_json::Value, Vec<serde_json::Value>), DataError> {
         auth::github_activity(self, member, now).await
+    }
+
+    async fn member_internal_credits(
+        &self,
+        member: &str,
+    ) -> Result<Option<serde_json::Value>, DataError> {
+        auth::member_internal_credits(self, member).await
     }
 
     async fn manage_github(

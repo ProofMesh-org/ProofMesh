@@ -221,3 +221,122 @@ fn observability_config_validates_event_consumer_archive_and_budget() {
     assert_eq!(sink.archive_dir, Some(PathBuf::from("/tmp/pm-archive")));
     assert_eq!(sink.archive_budget, Some(8192));
 }
+
+#[test]
+fn runner_lanes_and_l1_glue_enforce_unified_conflict_and_scope_checks() {
+    let mut values = BTreeMap::from([
+        ("PROOFMESH_DATABASE_URL", "postgres://localhost/unused"),
+        ("PROOFMESH_CAPABILITIES", "projects"),
+        ("PM_VERIFY_DELIVERY_LANES", "L1_GLUE"),
+        ("PM_VERIFY_L1_GLUE_PROJECT_ID", "alpha"),
+        ("PM_VERIFY_L1_GLUE_ENVIRONMENT", "lean436:l1-glue"),
+        ("PM_VERIFY_L1_GLUE_URL", "http://127.0.0.1:8911"),
+        ("PM_VERIFY_L1_GLUE_WORKER_ID", "glue-worker-1"),
+        (
+            "PM_VERIFY_L1_GLUE_SUBMIT_TOKEN",
+            "submit-glue-0123456789012345678901",
+        ),
+        (
+            "PM_VERIFY_L1_GLUE_RECEIPT_KEY",
+            "receipt-glue-012345678901234567890",
+        ),
+        ("PM_VERIFY_RUNNER_LANES", "LAB_A"),
+        ("PM_VERIFY_LAB_A_CAPABILITY", "sample:holdout-check"),
+        ("PM_VERIFY_LAB_A_PROJECT_ID", "alpha"),
+        ("PM_VERIFY_LAB_A_ENVIRONMENT", "sample-env-1"),
+        ("PM_VERIFY_LAB_A_URL", "http://127.0.0.1:8912"),
+        ("PM_VERIFY_LAB_A_WORKER_ID", "runner-worker-1"),
+        (
+            "PM_VERIFY_LAB_A_SUBMIT_TOKEN",
+            "submit-runner-01234567890123456789",
+        ),
+        (
+            "PM_VERIFY_LAB_A_RECEIPT_KEY",
+            "receipt-runner-0123456789012345678",
+        ),
+    ]);
+
+    let ok = parse_host(&values).expect("L1_GLUE + runner lane should parse");
+    assert_eq!(ok.delivery_verifiers.len(), 2);
+    assert_eq!(
+        ok.delivery_verifiers[0]
+            .1
+            .trusted
+            .as_ref()
+            .unwrap()
+            .capability,
+        "lean4:l1-glue"
+    );
+    assert_eq!(
+        ok.delivery_verifiers[1]
+            .1
+            .trusted
+            .as_ref()
+            .unwrap()
+            .capability,
+        "sample:holdout-check"
+    );
+
+    // Reject lean4:* capability in PM_VERIFY_RUNNER_LANES.
+    let mut lean_in_runner = values.clone();
+    lean_in_runner.insert("PM_VERIFY_LAB_A_CAPABILITY", "lean4:l2");
+    assert!(parse_host(&lean_in_runner).is_err());
+
+    // Reject wildcard worker in runner lane.
+    let mut wildcard_runner = values.clone();
+    wildcard_runner.insert("PM_VERIFY_LAB_A_WORKER_ID", "*");
+    assert!(parse_host(&wildcard_runner).is_err());
+
+    // Reject URL / worker / secret reuse between Lean delivery lane and runner lane.
+    for key in ["URL", "WORKER_ID", "SUBMIT_TOKEN", "RECEIPT_KEY"] {
+        let mut dup = values.clone();
+        let reused = values[format!("PM_VERIFY_L1_GLUE_{key}").as_str()];
+        dup.insert(
+            match key {
+                "URL" => "PM_VERIFY_LAB_A_URL",
+                "WORKER_ID" => "PM_VERIFY_LAB_A_WORKER_ID",
+                "SUBMIT_TOKEN" => "PM_VERIFY_LAB_A_SUBMIT_TOKEN",
+                _ => "PM_VERIFY_LAB_A_RECEIPT_KEY",
+            },
+            reused,
+        );
+        assert!(parse_host(&dup).is_err(), "expected collision on {key}");
+    }
+
+    // Reject duplicate (project, capability) across two runner lanes.
+    let mut dup_cap = values.clone();
+    dup_cap.insert("PM_VERIFY_RUNNER_LANES", "LAB_A,LAB_B");
+    dup_cap.extend([
+        ("PM_VERIFY_LAB_B_CAPABILITY", "sample:holdout-check"),
+        ("PM_VERIFY_LAB_B_PROJECT_ID", "alpha"),
+        ("PM_VERIFY_LAB_B_ENVIRONMENT", "sample-env-2"),
+        ("PM_VERIFY_LAB_B_URL", "http://127.0.0.1:8913"),
+        ("PM_VERIFY_LAB_B_WORKER_ID", "runner-worker-2"),
+        (
+            "PM_VERIFY_LAB_B_SUBMIT_TOKEN",
+            "submit-runner2-0123456789012345678",
+        ),
+        (
+            "PM_VERIFY_LAB_B_RECEIPT_KEY",
+            "receipt-runner2-012345678901234567",
+        ),
+    ]);
+    assert!(parse_host(&dup_cap).is_err());
+
+    // Reject runner lane overlapping primary verifier capability.
+    values.extend([
+        ("PM_VERIFY_URL", "http://127.0.0.1:8914"),
+        ("PM_VERIFY_CAPABILITY", "sample:holdout-check"),
+        ("PM_VERIFY_ENVIRONMENT", "sample-env-global"),
+        ("PM_VERIFY_WORKER_ID", "global-runner"),
+        (
+            "PM_VERIFY_SUBMIT_TOKEN",
+            "submit-global-01234567890123456789",
+        ),
+        (
+            "PM_VERIFY_RECEIPT_KEY",
+            "receipt-global-0123456789012345678",
+        ),
+    ]);
+    assert!(parse_host(&values).is_err());
+}

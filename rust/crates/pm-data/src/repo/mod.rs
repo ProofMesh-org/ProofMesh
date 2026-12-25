@@ -22,8 +22,8 @@ pub use auth::AuthRepository;
 pub use cluster::ClusterRepository;
 pub use external_verifier::ExternalVerifierRepository;
 pub use goldbach::{
-    GoldbachCandidate, GoldbachCertificateRow, GoldbachCreditRow, GoldbachEvidenceRepository,
-    GoldbachModuleManifest, GoldbachReadRepository, GoldbachTaskSnapshot,
+    GoldbachCandidate, GoldbachCreditRow, GoldbachEvidenceRepository, GoldbachReadRepository,
+    GoldbachTaskSnapshot,
 };
 pub use nodes::{McpProverRepository, McpReadRepository, NodeWriteRepository};
 pub use planner::{PlannerWriteRepository, RuntimeSettingsRepository};

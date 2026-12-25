@@ -60,19 +60,8 @@ pub(super) async fn prover_snapshot_raw(
             solved_last_hour.insert(agent_id, cnt);
         }
     }
-    let goldbach_points = if activity {
-        let receipt: Option<String> = sqlx::query_scalar(
-            "SELECT value FROM runtime_settings r JOIN github_members g
-                 ON r.name = 'goldbach_points:user:' || g.github_id::text
-                 WHERE LOWER(g.member_id) = LOWER($1)",
-        )
-        .bind(member_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        receipt.and_then(|value| serde_json::from_str(&value).ok())
-    } else {
-        None
-    };
+    // Legacy `goldbach_points:user:*` runtime_settings rows have no writer post-#1014 (`C-045`).
+    let goldbach_points = None;
     tx.commit().await?;
     Ok(ProverSnapshotRaw {
         goldbach_points,

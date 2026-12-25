@@ -1,17 +1,8 @@
 //! Per-lane telemetry from the already deduplicated worker snapshot.
 //! This projection grants no permissions and does not select workers for jobs.
 use super::ExternalVerifierPoolSnapshot;
+use crate::verifier::lanes::{capacity_lane_for_capability, CAPACITY_LANES as LANES};
 use serde_json::{json, Map, Value};
-
-const LANES: [&str; 7] = [
-    "L1",
-    "L2",
-    "AXIOMS",
-    "L1_MATHLIB",
-    "BUILD_L1",
-    "BUILD_L2",
-    "CERTIFICATE",
-];
 
 fn supports(worker: &Value, lane: &str) -> bool {
     let draft_lane = matches!(lane, "L1" | "L1_MATHLIB");
@@ -28,14 +19,10 @@ fn supports(worker: &Value, lane: &str) -> bool {
             .is_some_and(|kinds| kinds.iter().any(|kind| kind == lane));
     }
     if let Some(capability) = worker.get("capability") {
-        return match capability.as_str() {
-            Some("lean4:l1" | "lean4:l1-glue") => lane == "L1",
-            Some("lean4:l2") => lane == "L2",
-            Some("lean4:axioms") => lane == "AXIOMS",
-            Some("lean4:certificate") => lane == "CERTIFICATE",
-            // lean4:module-build does not distinguish BUILD_L1 from BUILD_L2.
-            _ => false,
-        };
+        return capability
+            .as_str()
+            .and_then(capacity_lane_for_capability)
+            == Some(lane);
     }
     draft_lane && worker["participant_shared_drafts"] == true
 }

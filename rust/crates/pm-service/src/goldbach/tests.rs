@@ -35,25 +35,6 @@ impl GoldbachReadRepository for MemGoldbachRepo {
 
 #[async_trait]
 impl GoldbachEvidenceRepository for MemGoldbachRepo {
-    async fn goldbach_certificate_row(
-        &self,
-        _task_id: &str,
-    ) -> Result<Option<GoldbachCertificateRow>, DataError> {
-        Ok(None)
-    }
-    async fn goldbach_certificate_artifact(
-        &self,
-        _row: &GoldbachCertificateRow,
-    ) -> Result<Option<Vec<u8>>, DataError> {
-        Ok(None)
-    }
-    async fn goldbach_module_manifest(
-        &self,
-        _module_name: &str,
-        _version_sha256: &str,
-    ) -> Result<Option<GoldbachModuleManifest>, DataError> {
-        Ok(None)
-    }
     async fn goldbach_task_exists(&self, _task_id: &str) -> Result<bool, DataError> {
         Ok(false)
     }
@@ -197,17 +178,6 @@ fn primary_picks_largest_count_then_name() {
     assert_eq!(primary_of(&counts), "alpha");
     let empty: BTreeMap<&str, i64> = BTreeMap::new();
     assert_eq!(primary_of(&empty), "unknown");
-}
-
-#[test]
-fn module_ref_shape() {
-    let sha = "a".repeat(64);
-    assert_eq!(
-        split_module_ref(&format!("Mod@{sha}")),
-        Some(("Mod", sha.as_str()))
-    );
-    assert_eq!(split_module_ref("Mod"), None);
-    assert_eq!(split_module_ref(&format!("Mod@{}", "A".repeat(64))), None);
 }
 
 #[test]

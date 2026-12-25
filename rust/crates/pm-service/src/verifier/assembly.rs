@@ -13,11 +13,13 @@
 //!   in helpers and normalizes `@[simp]` -> `@[local simp]` across all fragments.
 
 mod merge;
+mod v4_glue;
 use crate::mcp::skeleton::{
     check_child_statement_attributes, check_scoped_fragment, validate_module_names,
     visible_lean_source,
 };
 pub use merge::assemble_task;
+pub use v4_glue::assemble_v4_glue_delivery;
 use pm_domain::{
     ChildNodeSpec, DecompositionVerificationContext, DomainError, LeafDependencyStatement,
     LeafVerificationContext,
@@ -220,7 +222,7 @@ impl ParsedTheorem<'_> {
 
 /// Masks Lean comments to spaces and normalizes CRLF so the emitted signature
 /// matches `pm-executor::guard::mask_comments` verbatim.
-fn normalize_statement(raw: &str, label: &str) -> Result<String, DomainError> {
+pub(super) fn normalize_statement(raw: &str, label: &str) -> Result<String, DomainError> {
     let lf = raw.replace("\r\n", "\n");
     let visible = visible_lean_source(&lf)
         .map_err(|_| DomainError::BadRequest(format!("{label} has unbalanced Lean comments")))?;
@@ -655,7 +657,7 @@ pub fn assemble_glue_obligation(
     assemble_leaf_obligation(&glue_ctx, glue_proof, glue_helpers, Some(&effective_list))
 }
 
-fn spec_string_array(spec: &Value, key: &str) -> Vec<String> {
+pub(super) fn spec_string_array(spec: &Value, key: &str) -> Vec<String> {
     spec.get(key)
         .and_then(Value::as_array)
         .map(|items| {

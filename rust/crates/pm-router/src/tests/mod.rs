@@ -1,5 +1,6 @@
 mod route_matrix;
 mod runtime_bootstrap;
+mod w2_contracts;
 use super::*;
 use axum::body::Body;
 use axum::http::{header, HeaderMap, Request, StatusCode};
@@ -450,15 +451,6 @@ impl PlannerControlService for StubPlanner {
         Err(DomainError::ServiceUnavailable("stub".into()))
     }
 
-    async fn goldbach_certificate(
-        &self,
-        _task_id: &str,
-        _download: bool,
-        _viewer: &pm_domain::CertificateViewer,
-    ) -> Result<Value, DomainError> {
-        Err(DomainError::ServiceUnavailable("stub".into()))
-    }
-
     async fn goldbach_credits(&self, _task_id: &str) -> Result<Value, DomainError> {
         Err(DomainError::ServiceUnavailable("stub".into()))
     }
@@ -711,16 +703,6 @@ impl PlannerControlService for ProposalTestPlanner {
     }
     async fn goldbach_report(&self, body: Value) -> Result<Value, DomainError> {
         StubPlanner.goldbach_report(body).await
-    }
-    async fn goldbach_certificate(
-        &self,
-        task_id: &str,
-        download: bool,
-        viewer: &pm_domain::CertificateViewer,
-    ) -> Result<Value, DomainError> {
-        StubPlanner
-            .goldbach_certificate(task_id, download, viewer)
-            .await
     }
     async fn goldbach_credits(&self, task_id: &str) -> Result<Value, DomainError> {
         StubPlanner.goldbach_credits(task_id).await

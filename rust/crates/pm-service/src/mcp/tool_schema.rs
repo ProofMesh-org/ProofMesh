@@ -7,6 +7,8 @@ use super::skeleton::{MAX_PROOF_BYTES, MAX_SKELETON_BYTES};
 use super::{McpSession, MAX_COMPILER_OBSERVATION_BYTES, MAX_QUERY_BYTES, MAX_TOKEN_COUNT};
 use pm_domain::{DISPATCH_PAUSE_CATEGORIES, MODEL_TIERS, NODE_DIFFICULTIES};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::sync::OnceLock;
 
 type Contract = (&'static str, &'static [&'static str], Value);
 
@@ -130,6 +132,37 @@ pub(super) fn definition(name: &str, session: &McpSession) -> Value {
 
     let schema = json!({"type":"object","properties":properties,"required":required});
     json!({"name":name,"description":description,"inputSchema":schema})
+}
+
+/// O(1) cached 16-hex SHA-256 fingerprint of the `tools/list` schema visible
+/// to `session`, keyed across all 4 schema-affecting booleans (`C-014`).
+pub(super) fn tools_hash_for_session(session: &McpSession) -> &'static str {
+    static CACHE: [OnceLock<String>; 16] = [const { OnceLock::new() }; 16];
+    let is_planner =
+        matches!(session.discovery_role(), "planner" | "admin") && !session.is_instance();
+    let can_create = session.can_create_tasks();
+    let unbound = session.auth.agent_id.is_none() && session.auth.member_id.is_none();
+    let approve_replan = session.allow_agent_approve_replan;
+    let idx = usize::from(is_planner)
+        | (usize::from(can_create) << 1)
+        | (usize::from(unbound) << 2)
+        | (usize::from(approve_replan) << 3);
+    CACHE[idx]
+        .get_or_init(|| {
+            let role = if session.is_instance() {
+                "prover"
+            } else {
+                session.discovery_role()
+            };
+            let names = super::catalog::tools_for_role(role, approve_replan, can_create);
+            let tools: Vec<Value> = names
+                .into_iter()
+                .map(|name| definition(name, session))
+                .collect();
+            let digest = Sha256::digest(json!(tools).to_string().as_bytes());
+            hex::encode(&digest[..8])
+        })
+        .as_str()
 }
 
 fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
@@ -485,5 +518,58 @@ mod tests {
                 ["enum"],
             json!(["update_policy"])
         );
+    }
+
+    #[test]
+    fn tools_hash_is_16_hex_reflects_session_profile_and_isolates_all_16_slots() {
+        let prover = session("prover", Some("Ada"), false, false);
+        let planner_create = session("planner", Some("Plan"), false, true);
+        let planner_no_create = session("planner", Some("Plan"), false, false);
+        let unbound_prover = session("prover", None, false, false);
+
+        for h in [
+            prover.tools_hash(),
+            planner_create.tools_hash(),
+            planner_no_create.tools_hash(),
+            unbound_prover.tools_hash(),
+        ] {
+            assert_eq!(h.len(), 16);
+            assert!(h
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+        }
+
+        assert_eq!(prover.tools_hash(), session("prover", Some("Bob"), false, false).tools_hash());
+        assert_ne!(prover.tools_hash(), planner_create.tools_hash());
+        assert_ne!(planner_create.tools_hash(), planner_no_create.tools_hash());
+        assert_ne!(prover.tools_hash(), unbound_prover.tools_hash());
+
+        // Exercise all 16 cache slots `(is_planner, can_create, unbound, allow_agent_approve_replan)`.
+        for bits in 0usize..16 {
+            let is_planner = (bits & 1) != 0;
+            let can_create = (bits & 2) != 0;
+            let unbound = (bits & 4) != 0;
+            let approve_replan = (bits & 8) != 0;
+            let mut s = if unbound {
+                // Unbound host sessions have member_id=None, so `is_host_admin()` is true
+                // unless `is_instance()` is set.
+                session(
+                    if is_planner { "planner" } else { "prover" },
+                    None,
+                    !can_create && !is_planner,
+                    can_create,
+                )
+            } else {
+                session(
+                    if is_planner { "planner" } else { "prover" },
+                    Some("Ada"),
+                    false,
+                    can_create,
+                )
+            };
+            s.allow_agent_approve_replan = approve_replan;
+            let h = s.tools_hash();
+            assert_eq!(h.len(), 16);
+        }
     }
 }

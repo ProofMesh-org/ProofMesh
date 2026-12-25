@@ -2,6 +2,9 @@
 //! external unified `ProofMesh-Verifier` (`pm-verifier-server`).
 
 mod plans;
+mod runner;
+
+pub use runner::VerifierRunnerPayload;
 
 use async_trait::async_trait;
 use hmac::{Hmac, Mac};
@@ -188,6 +191,16 @@ pub trait ExternalVerifierApi: Send + Sync {
         payload: &VerifierLeanPayload,
     ) -> Result<String, DomainError>;
 
+    async fn enqueue_trusted_runner(
+        &self,
+        payload: &VerifierRunnerPayload,
+    ) -> Result<String, DomainError> {
+        let _ = payload;
+        Err(DomainError::ServiceUnavailable(
+            "trusted runner enqueue is not supported by this verifier client".into(),
+        ))
+    }
+
     async fn enqueue_trusted_request(
         &self,
         request: &VerifierRequestEnvelope,
@@ -222,11 +235,7 @@ pub fn validate_origin(raw: &str) -> Result<String, String> {
 }
 
 pub fn is_valid_verifier_identifier(value: &str) -> bool {
-    (1..=128).contains(&value.len())
-        && !matches!(value, "." | "..")
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':' | b'.'))
+    pm_domain::is_valid_protocol_identifier(value)
 }
 
 pub fn is_valid_verifier_secret(value: &str) -> bool {
@@ -407,7 +416,11 @@ pub fn verify_signed_status(
         ("passed", true, None) => super::is_lean_l1_capability(&expected_request.capability),
         ("failed", true, Some("proof_rejected")) => false,
         ("not_run", false, None)
-        | ("infra_fault", _, Some("resource_limit" | "timeout" | "environment")) => false,
+        | (
+            "infra_fault",
+            _,
+            Some("resource_limit" | "timeout" | "environment" | "invalid_input"),
+        ) => false,
         _ => {
             return Err(DomainError::Internal(
                 "external verifier receipt has invalid outcome/trust combination".into(),
@@ -648,6 +661,13 @@ impl ExternalVerifierApi for HttpExternalVerifier {
         let body = lean_enqueue_body(cfg, payload)?;
         self.post_enqueue("enqueue-lean", &payload.request, &body)
             .await
+    }
+
+    async fn enqueue_trusted_runner(
+        &self,
+        payload: &VerifierRunnerPayload,
+    ) -> Result<String, DomainError> {
+        runner::enqueue_trusted_runner(self, payload).await
     }
 
     async fn enqueue_trusted_request(

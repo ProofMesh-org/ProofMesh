@@ -833,6 +833,14 @@ impl<R: AccountAdminRepository + AuthRepository> GitHubAccountService<R> {
                 .map_err(DataError::into_domain)?,
             None => (empty_github_work(), vec![]),
         };
+        let credits = match &member_id {
+            Some(member) => self
+                .repo
+                .member_internal_credits(member)
+                .await
+                .map_err(DataError::into_domain)?,
+            None => None,
+        };
         Ok(GitHubAccountRead {
             work,
             verifier_history,
@@ -844,6 +852,48 @@ impl<R: AccountAdminRepository + AuthRepository> GitHubAccountService<R> {
             roles,
             pending: None,
             devices: Vec::new(),
+            credits,
         })
+    }
+}
+
+#[cfg(test)]
+mod credits_tests {
+    use super::*;
+    use pm_domain::GitHubAccountRead;
+    use serde_json::json;
+
+    #[test]
+    fn github_account_read_serializes_credits_only_when_present() {
+        let without = GitHubAccountRead {
+            work: empty_github_work(),
+            verifier_history: vec![],
+            verifier_mode: "remote".into(),
+            github_id: 1,
+            login: "ada".into(),
+            member_id: Some("Ada".into()),
+            tier: Some(CanonicalRole::Member),
+            roles: vec!["prover".into()],
+            pending: None,
+            devices: vec![],
+            credits: None,
+        };
+        let without_json = serde_json::to_value(&without).unwrap();
+        assert!(without_json.get("credits").is_none());
+
+        let with = GitHubAccountRead {
+            credits: Some(json!({
+                "internal": {
+                    "score": 42.5,
+                    "share_pct": 60.0,
+                    "rank": 1
+                }
+            })),
+            ..without
+        };
+        let with_json = serde_json::to_value(&with).unwrap();
+        assert_eq!(with_json["credits"]["internal"]["score"], 42.5);
+        assert_eq!(with_json["credits"]["internal"]["share_pct"], 60.0);
+        assert_eq!(with_json["credits"]["internal"]["rank"], 1);
     }
 }

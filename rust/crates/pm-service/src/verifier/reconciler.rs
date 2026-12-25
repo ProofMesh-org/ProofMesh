@@ -663,7 +663,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
             schema_version: 1,
             request_id: format!("pmjob-{}", &job_id[3..]),
             project_id: contract_identifier("task", &ctx.task_id),
-            bench_id: "lean4-proof".into(),
+            bench_id: crate::verifier::LEAN4_BENCH_ID.into(),
             manifest_version: "1".into(),
             work_id: contract_identifier("node", &ctx.node_id),
             work_version: u64::try_from(ctx.node_version.max(1)).unwrap_or(1),
@@ -811,6 +811,8 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
     }
 }
 
+#[cfg(test)]
+mod delivery_runner_tests;
 #[cfg(test)]
 mod race_tests;
 #[cfg(test)]

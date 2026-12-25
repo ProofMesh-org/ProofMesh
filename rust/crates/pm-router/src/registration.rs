@@ -13,6 +13,14 @@ async fn missing_route(method: Method, uri: Uri) -> ApiError {
         | (Method::GET | Method::POST, "/api/verifiers/admission") => {
             "The built-in verifier has retired. Use the v4 installer for volunteer drafts or configure the independent ProofMesh-Verifier service for trusted workers."
         }
+        (Method::GET, path)
+            if path
+                .strip_prefix("/api/tasks/")
+                .and_then(|rest| rest.strip_suffix("/certificate"))
+                .is_some_and(|id| !id.is_empty() && !id.contains('/')) =>
+        {
+            "The built-in certificate queue retired in migration 0026; use source submission format."
+        }
         _ => return ApiError::not_found("route_not_taken_over"),
     };
     ApiError::not_found("route_retired").with_message(message)
@@ -211,10 +219,6 @@ pub fn build_router(state: AppState) -> Router {
             .route(
                 "/api/tasks/{task_id}/credits",
                 read_route_with_path!(routes::planner::task_credits),
-            )
-            .route(
-                "/api/tasks/{task_id}/certificate",
-                read_route_with_path!(routes::planner::task_certificate),
             );
     }
     if routes.contains(&RouteGroup::ProverAgents) || state.web.is_some() {

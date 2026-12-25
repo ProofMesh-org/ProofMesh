@@ -3,7 +3,7 @@
 mod remote;
 use pm_domain::projects::BenchManifest;
 use pm_service::verifier::{
-    lanes::{assemble_delivery_lean, specialized},
+    lanes::{assemble_delivery_lean, is_specialized_lean},
     VerifierRequestEnvelope,
 };
 use reqwest::blocking::Client;
@@ -53,11 +53,7 @@ fn compare(result: &mut Value, expected: &str) {
 }
 
 fn id(value: &str) -> bool {
-    (1..=128).contains(&value.len())
-        && !matches!(value, "." | "..")
-        && value
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"-_:.".contains(&c))
+    pm_domain::is_valid_protocol_identifier(value)
 }
 
 fn get(client: &Client, url: &str, token: &str) -> Result<Value> {
@@ -286,7 +282,7 @@ fn run() -> Result<Value> {
     if !remote && (scope.send_lean_payload || scope.reference.is_some()) {
         return Err("payload comparison requires dispatch or receipt");
     }
-    if remote && specialized(&scope.capability) && !scope.send_lean_payload {
+    if remote && is_specialized_lean(&scope.capability) && !scope.send_lean_payload {
         return Err("explicit send_lean_payload opt-in required for this lane");
     }
     let token = std::env::var("PM_SHADOW_TOKEN")

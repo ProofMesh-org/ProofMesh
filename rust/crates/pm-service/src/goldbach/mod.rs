@@ -16,13 +16,10 @@ pub mod ops;
 pub use ops::{RefluxCongestionService, SyncHealthService, TaskBreakerService};
 
 use async_trait::async_trait;
-use base64::engine::general_purpose::STANDARD;
-use base64::Engine as _;
 use pm_data::{
-    DataError, GoldbachCertificateRow, GoldbachEvidenceRepository, GoldbachModuleManifest,
-    GoldbachReadRepository, RuntimeSettingsRepository,
+    DataError, GoldbachEvidenceRepository, GoldbachReadRepository, RuntimeSettingsRepository,
 };
-use pm_domain::{CertificateViewer, DomainError, RuntimeSettingRecord};
+use pm_domain::{DomainError, RuntimeSettingRecord};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -59,7 +56,6 @@ const MAX_SUMMARY_KEYS: usize = 32;
 const MAX_SUMMARY_NESTED_KEYS: usize = 16;
 const MAX_SUMMARY_TEXT_LEN: usize = 256;
 const MAX_GITHUB_LOGIN_LEN: usize = 39;
-const CERTIFICATE_AUTH_MESSAGE: &str = "certificate access requires task planner authorization";
 
 /// Router-facing boundary for the gateway read surface.
 #[async_trait]
@@ -77,17 +73,6 @@ pub trait GoldbachGatewaySurface: Send + Sync {
     /// contract and keeps the normalized report, mirroring the retired Host's
     /// in-memory `admin_settings.gateway_report` slot.
     async fn goldbach_report(&self, body: Value) -> Result<Value, DomainError>;
-
-    /// Task certificate view (`GET /api/tasks/<id>/certificate`, #416 A):
-    /// queue status, READY extras and the `download=1` bundle, mirroring the
-    /// retired `CertificateQueue.fetch`. `viewer` carries the `_task`
-    /// authorization (admin or named-planner membership).
-    async fn goldbach_certificate(
-        &self,
-        task_id: &str,
-        download: bool,
-        viewer: &CertificateViewer,
-    ) -> Result<Value, DomainError>;
 
     /// Task credits view (`GET /api/tasks/<id>/credits`, #416 A): per-member
     /// attribution rows, the primary model/harness selection and the
@@ -288,99 +273,6 @@ where
         }
     }
 
-    async fn goldbach_certificate(
-        &self,
-        task_id: &str,
-        download: bool,
-        viewer: &CertificateViewer,
-    ) -> Result<Value, DomainError> {
-        // Retired `_task`: only admin/planner roles; a named planner must own
-        // or co-plan the task. Role check first, so an unauthorized role gets
-        // 403 even for an unknown task.
-        if !viewer.role_allowed {
-            return Err(DomainError::Forbidden(CERTIFICATE_AUTH_MESSAGE.into()));
-        }
-        let row = self
-            .repo
-            .goldbach_certificate_row(task_id)
-            .await
-            .map_err(DataError::into_domain)?;
-        let Some(row) = row else {
-            return Err(DomainError::NotFound(format!("task {task_id}")));
-        };
-        if !viewer.is_admin && !task_membership_covers(&row, viewer.member_id.as_deref()) {
-            return Err(DomainError::Forbidden(CERTIFICATE_AUTH_MESSAGE.into()));
-        }
-        // Retired fetch: no job, a stale merge version or no merged source all
-        // collapse to NOT_QUEUED.
-        let not_queued = match (row.job_merge_version, row.merged_source.as_deref()) {
-            (None, _) => true,
-            (Some(job_version), source) => {
-                job_version != row.task_merge_version || source.unwrap_or("").is_empty()
-            }
-        };
-        if not_queued {
-            return Ok(json!({
-                "task_id": task_id,
-                "task_status": row.task_status,
-                "status": "NOT_QUEUED",
-            }));
-        }
-        // A CLAIMED lease past its deadline reads as FAILED (attempts spent)
-        // or QUEUED (retryable); the adjustment is display-only.
-        let mut status = row.job_status.clone().unwrap_or_default();
-        if status == "CLAIMED"
-            && row
-                .job_lease_expires_at
-                .is_some_and(|lease| lease <= now_epoch_seconds())
-        {
-            status = if row.job_attempts.unwrap_or(0) >= 3 {
-                "FAILED".to_string()
-            } else {
-                "QUEUED".to_string()
-            };
-        }
-        let mut result = json!({
-            "task_id": task_id,
-            "task_status": row.task_status,
-            "status": status,
-            "module": row.module_name,
-            "merge_version": row.job_merge_version,
-            "source_sha256": row.job_source_sha256,
-            "baseline": parse_json_field(row.job_baseline_json.as_deref())?,
-            "attempts": row.job_attempts,
-            "diagnostic": row.job_diagnostic,
-        });
-        if result["status"] == "READY" {
-            result["kproof_sha256"] = row
-                .job_artifact_sha256
-                .clone()
-                .map_or(Value::Null, Value::from);
-            result["dependencies"] = parse_json_field(row.job_dependency_json.as_deref())?;
-            result["worker_image"] = row.job_image.clone().map_or(Value::Null, Value::from);
-            if download {
-                result["overlays"] = json!(
-                    self.overlay_manifests(row.job_overlay_modules.as_deref())
-                        .await?
-                );
-                result["lean"] = json!(row.merged_source);
-                result["statement"] = json!(row.frozen_statement);
-                let artifact = self
-                    .repo
-                    .goldbach_certificate_artifact(&row)
-                    .await
-                    .map_err(DataError::into_domain)?;
-                let Some(artifact) = artifact else {
-                    return Err(DomainError::Conflict(
-                        "certificate changed or unavailable".into(),
-                    ));
-                };
-                result["kproof"] = json!(STANDARD.encode(artifact));
-            }
-        }
-        Ok(result)
-    }
-
     async fn goldbach_credits(&self, task_id: &str) -> Result<Value, DomainError> {
         // Retired `required()` gate: an unknown task is 404 before aggregation.
         if !self
@@ -466,108 +358,11 @@ where
     }
 }
 
-impl<R, S> GoldbachGatewayService<R, S>
-where
-    R: GoldbachReadRepository + GoldbachEvidenceRepository + 'static,
-    S: RuntimeSettingsRepository + 'static,
-{
-    /// Overlay module manifests for the download bundle: every `name@sha256`
-    /// reference must resolve in `verifier_modules` (retired `module_manifest`).
-    async fn overlay_manifests(
-        &self,
-        overlay_modules: Option<&str>,
-    ) -> Result<Vec<Value>, DomainError> {
-        let references: Vec<String> = match parse_json_field(overlay_modules)? {
-            Value::Array(items) => items
-                .into_iter()
-                .map(|item| {
-                    item.as_str().map(str::to_string).ok_or_else(|| {
-                        DomainError::Internal("invalid overlay module reference".into())
-                    })
-                })
-                .collect::<Result<_, _>>()?,
-            _ => return Err(DomainError::Internal("invalid overlay module list".into())),
-        };
-        let mut manifests = Vec::with_capacity(references.len());
-        for reference in references {
-            let Some((name, version)) = split_module_ref(&reference) else {
-                return Err(DomainError::Internal(format!(
-                    "invalid overlay module reference {reference}"
-                )));
-            };
-            let manifest = self
-                .repo
-                .goldbach_module_manifest(name, version)
-                .await
-                .map_err(DataError::into_domain)?;
-            let Some(manifest) = manifest else {
-                return Err(DomainError::NotFound(format!("module {reference}")));
-            };
-            manifests.push(module_manifest_json(&manifest));
-        }
-        Ok(manifests)
-    }
-}
-
-/// Retired `certificates._task` membership: owner or co-planner covers the
-/// named planner; an unnamed Host token (`member_id == None`) always passes.
-fn task_membership_covers(row: &GoldbachCertificateRow, member: Option<&str>) -> bool {
-    let Some(member) = member else {
-        return true;
-    };
-    if row.owner_planner.as_deref() == Some(member) {
-        return true;
-    }
-    serde_json::from_str::<Value>(&row.co_planners)
-        .ok()
-        .and_then(|value| value.as_array().cloned())
-        .into_iter()
-        .flatten()
-        .filter_map(|item| item.as_str().map(str::to_string))
-        .any(|owner| owner == member)
-}
-
 fn now_epoch_seconds() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs_f64())
         .unwrap_or_default()
-}
-
-fn parse_json_field(text: Option<&str>) -> Result<Value, DomainError> {
-    match text {
-        None => Ok(Value::Null),
-        Some(text) => serde_json::from_str(text)
-            .map_err(|err| DomainError::Internal(format!("invalid stored JSON: {err}"))),
-    }
-}
-
-/// `overlays.MODULE_REF`: `<module_name>@<64 lowercase hex>`.
-fn split_module_ref(reference: &str) -> Option<(&str, &str)> {
-    let (name, version) = reference.split_once('@')?;
-    if name.is_empty()
-        || version.len() != 64
-        || !version
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-    {
-        return None;
-    }
-    Some((name, version))
-}
-
-fn module_manifest_json(manifest: &GoldbachModuleManifest) -> Value {
-    json!({
-        "module_name": manifest.module_name,
-        "version_sha256": manifest.version_sha256,
-        "source": manifest.source,
-        "toolchain": manifest.toolchain,
-        "mathlib_rev": manifest.mathlib_rev,
-        "dependencies": serde_json::from_str::<Value>(&manifest.dependencies).unwrap_or(Value::Null),
-        "static_imports": serde_json::from_str::<Value>(&manifest.static_imports).unwrap_or(Value::Null),
-        "seq": manifest.seq,
-        "content_sha256": manifest.content_sha256,
-    })
 }
 
 /// Retired `primary(counts)`: largest total first, name ascending on ties.

@@ -418,6 +418,8 @@ pub struct GitHubAccountRead {
     pub roles: Vec<String>,
     pub pending: Option<String>,
     pub devices: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credits: Option<serde_json::Value>,
 }
 
 // ---------------------------------------------------------------------------

@@ -15,7 +15,7 @@ use axum::{
 use pm_domain::{
     projects::{
         Binding, Claim, DispatchGuard, NewKnowledgeEntry, NewWork, ProjectAction, ProjectPage,
-        ProjectVisibility, Review, Submission,
+        ProjectVisibility, Review, SettlementEvent, Submission,
     },
     DomainError,
 };
@@ -58,6 +58,8 @@ pub(crate) fn router(enabled: bool) -> Router<AppState> {
             get(list_knowledge).post(record_knowledge),
         )
         .route("/{project}/knowledge/{entry}", get(knowledge_entry))
+        .route("/{project}/roster", get(roster))
+        .route("/{project}/settlements", post(record_settlement))
         .layer(DefaultBodyLimit::max(128 * 1024))
 }
 
@@ -73,6 +75,11 @@ struct PlannerCaller(Caller);
 struct AdminCaller(Caller);
 
 struct Reader(Caller);
+
+/// Authenticated named-member GET extractor (used by `GET /{project}/roster`
+/// so anonymous callers never observe linked member GitHub IDs/logins even on
+/// `visibility='public'` projects; `SEAM-05`).
+struct MemberReader(Caller);
 
 fn public_error(error: DomainError) -> ApiError {
     match error {
@@ -121,6 +128,20 @@ impl FromRequestParts<AppState> for Reader {
     type Rejection = ApiError;
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
         let caller = Caller::authenticated(parts, state, ReadRoute::ProjectsRead).await?;
+        if parts.uri.query().is_some() {
+            return Err(ApiError::bad_request("unexpected_query"));
+        }
+        Ok(Self(caller))
+    }
+}
+
+impl FromRequestParts<AppState> for MemberReader {
+    type Rejection = ApiError;
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+        let caller = Caller::authenticated(parts, state, ReadRoute::Tasks).await?;
+        if caller.auth.member_id.as_deref().is_none_or(str::is_empty) {
+            return Err(ApiError::forbidden("named_member_required"));
+        }
         if parts.uri.query().is_some() {
             return Err(ApiError::bad_request("unexpected_query"));
         }
@@ -461,4 +482,16 @@ async fn record_knowledge(
     Input(input): Input<NewKnowledgeEntry>,
 ) -> Reply {
     c.run(&p, ProjectAction::RecordKnowledge(input)).await
+}
+
+async fn roster(MemberReader(c): MemberReader, Path(p): Path<String>) -> Reply {
+    c.run(&p, ProjectAction::Roster).await
+}
+
+async fn record_settlement(
+    c: Caller,
+    Path(p): Path<String>,
+    Input(input): Input<SettlementEvent>,
+) -> Reply {
+    c.run(&p, ProjectAction::RecordSettlement(input)).await
 }

@@ -92,6 +92,12 @@ impl McpSession {
     pub fn is_instance(&self) -> bool {
         self.auth.instance_enabled.is_some()
     }
+
+    /// Deterministic 16-hex SHA-256 fingerprint of the `tools/list` schema
+    /// visible to this session, emitted in `X-ProofMesh-Tools-Hash` (`C-014`).
+    pub fn tools_hash(&self) -> &'static str {
+        tool_schema::tools_hash_for_session(self)
+    }
 }
 
 /// Dispatch result returned by `McpService::dispatch` to the transport adapter (`pm-router`).

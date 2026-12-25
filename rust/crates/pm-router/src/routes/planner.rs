@@ -834,6 +834,12 @@ pub async fn gateway_gap(
                 return ApiError::bad_request("invalid Goldbach submission format query")
                     .into_response();
             }
+            if formats[0] == "kproof" {
+                return ApiError::bad_request(
+                    "kproof submission format retired in migration 0026; use source",
+                )
+                .into_response();
+            }
             Some(formats.into_iter().next().expect("single format"))
         }
         Err(err) => return err.into_response(),
@@ -897,53 +903,6 @@ pub async fn task_credits(
         return ApiError::from(err).into_response();
     }
     match planner.goldbach_credits(&task_id).await {
-        Ok(payload) => json_response(&payload),
-        Err(err) => ApiError::from(err).into_response(),
-    }
-}
-
-/// `GET /api/tasks/{task_id}/certificate` -> `200 OK` (admin or planner; #416 A).
-///
-/// Certificate queue view. Query parity with the retired route: no query at
-/// all, or exactly one `download=1`; anything else is 400. Role and named
-/// planner membership are enforced inside the service (retired `_task`).
-pub async fn task_certificate(
-    State(state): State<AppState>,
-    Path(task_id): Path<String>,
-    request: Request,
-) -> Response {
-    let planner = match require_planner_service(&state) {
-        Ok(svc) => svc,
-        Err(err) => return err.into_response(),
-    };
-    let auth = match planner
-        .authenticate(credentials(request.headers()), now_seconds())
-        .await
-    {
-        Ok(auth) => auth,
-        Err(err) => return ApiError::from(err).into_response(),
-    };
-    if auth.instance_enabled.is_some() {
-        return ApiError::forbidden("planner role required").into_response();
-    }
-    let download = match parse_pairs(request.uri()) {
-        Ok(pairs) if pairs.is_empty() => false,
-        Ok(pairs) if pairs.len() == 1 && pairs[0].0 == "download" && pairs[0].1 == "1" => true,
-        Ok(_) => return ApiError::bad_request("invalid certificate query").into_response(),
-        Err(err) => return err.into_response(),
-    };
-    let viewer = pm_domain::CertificateViewer {
-        role_allowed: matches!(
-            auth.primary_role.as_deref(),
-            Some("admin") | Some("planner")
-        ),
-        is_admin: auth.primary_role.as_deref() == Some("admin"),
-        member_id: auth.member_id.clone(),
-    };
-    match planner
-        .goldbach_certificate(&task_id, download, &viewer)
-        .await
-    {
         Ok(payload) => json_response(&payload),
         Err(err) => ApiError::from(err).into_response(),
     }

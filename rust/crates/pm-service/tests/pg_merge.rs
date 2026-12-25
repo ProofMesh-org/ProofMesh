@@ -393,7 +393,7 @@ async fn preflight_recovers_terminal_dag_and_fences_stale_results() {
         .unwrap();
     assert_eq!(snapshot.status, "PREFLIGHT_PASSED");
     assert_eq!(snapshot.source.as_ref(), Some(&payload.source));
-    assert!(snapshot.source_for_format("kproof", true).is_none());
+    assert!(snapshot.source_for_format("kproof", false).is_none());
     pool.close().await;
     sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
         .execute(admin.pool())

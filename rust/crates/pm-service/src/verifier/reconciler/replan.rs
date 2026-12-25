@@ -156,7 +156,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             schema_version: 1,
             request_id: req_id.clone(),
             project_id: contract_identifier("task", &ctx.leaf.task_id),
-            bench_id: "lean4-glue".into(),
+            bench_id: crate::verifier::LEAN4_BENCH_ID.into(),
             manifest_version: "1".into(),
             work_id: contract_identifier("node", &ctx.leaf.node_id),
             work_version: u64::try_from(ctx.leaf.node_version.max(1)).unwrap_or(1),

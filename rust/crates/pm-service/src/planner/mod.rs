@@ -70,29 +70,6 @@ impl<R: RuntimeSettingsRepository> RuntimeSettingsService<R> {
 
         pm_domain::goldbach_policy::snapshot(&rows, default_limit)
     }
-
-    /// Update Goldbach policy with optimistic version CAS, mirroring `goldbach_policy.py::update`.
-    pub async fn update_goldbach_policy(
-        &self,
-        expected: &GoldbachPolicyValue,
-        expected_version: Option<i64>,
-        new_value: Option<&GoldbachPolicyValue>,
-    ) -> Result<GoldbachPolicySnapshot, DomainError> {
-        use pm_domain::goldbach_policy::{validate_update, DEFAULT_FOCUS_LIMIT};
-        let current = self.goldbach_policy_snapshot(DEFAULT_FOCUS_LIMIT).await?;
-        let update = validate_update(
-            &current,
-            expected,
-            expected_version,
-            &serde_json::json!(new_value),
-        )?;
-        let payload = update.changes.to_string();
-        self.repo
-            .save_runtime_setting_cas("policy", current.version, &payload)
-            .await
-            .map_err(DataError::into_domain)?;
-        self.goldbach_policy_snapshot(DEFAULT_FOCUS_LIMIT).await
-    }
 }
 
 /// Operator controls are distinct from gateway-owned rows in `runtime_settings`.

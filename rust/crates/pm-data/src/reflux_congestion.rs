@@ -461,16 +461,14 @@ pub async fn run_reflux_congestion_pass(
     let mut congested: Vec<String> = Vec::new();
     let mut inputs: Vec<(String, TaskCongestionInput)> = Vec::new();
     for (task_id, task_status, leaves_total, leaves_verified) in &rows {
-        let is_goldbach_gap = pm_domain::is_goldbach_gap_id(task_id);
-        let (pushback_started, received) = evaluate_pushback_state(task_id, &jobs, &outbox);
-        let input = TaskCongestionInput {
-            task_status: task_status.clone(),
-            leaves_total: *leaves_total,
-            leaves_verified: *leaves_verified,
-            is_goldbach_gap,
-            pushback_started,
-            received,
-        };
+        let input = build_task_congestion_input(
+            task_id,
+            task_status,
+            *leaves_total,
+            *leaves_verified,
+            &jobs,
+            &outbox,
+        );
         if input.is_congested_condition() {
             congested.push(task_id.clone());
             inputs.push((task_id.clone(), input));
@@ -494,6 +492,35 @@ pub async fn run_reflux_congestion_pass(
     };
     save_reflux_snapshot_cas(pool, expected_version, &snapshot).await?;
     Ok(snapshot)
+}
+
+/// Build per-task congestion facts. Post-#1014 hosts no longer write
+/// `goldbach_gateway_jobs` or `goldbach_outbox`, so when both legacy documents
+/// are absent (`Value::Null`), suppress `AwaitingPushback` (`is_goldbach_gap =
+/// false`) so only live `AwaitingMerge` over `tasks`/`nodes` fires (`C-045`).
+pub fn build_task_congestion_input(
+    task_id: &str,
+    task_status: &str,
+    leaves_total: i64,
+    leaves_verified: i64,
+    jobs: &Value,
+    outbox: &Value,
+) -> TaskCongestionInput {
+    let has_legacy_pushback_state = !jobs.is_null() || !outbox.is_null();
+    let is_goldbach_gap = has_legacy_pushback_state && pm_domain::is_goldbach_gap_id(task_id);
+    let (pushback_started, received) = if is_goldbach_gap {
+        evaluate_pushback_state(task_id, jobs, outbox)
+    } else {
+        (false, false)
+    };
+    TaskCongestionInput {
+        task_status: task_status.to_string(),
+        leaves_total,
+        leaves_verified,
+        is_goldbach_gap,
+        pushback_started,
+        received,
+    }
 }
 
 #[cfg(test)]
@@ -666,5 +693,29 @@ mod tests {
         assert_eq!(back.scanned_at, 10.);
         assert_eq!(back.records.len(), 1);
         assert_eq!(back.first_seen.get("t").copied(), Some(5.));
+    }
+
+    #[test]
+    fn post_1014_null_jobs_and_outbox_suppresses_false_awaiting_pushback() {
+        let merged =
+            build_task_congestion_input("L-demo-1", "MERGED", 4, 4, &Value::Null, &Value::Null);
+        assert!(!merged.is_goldbach_gap);
+        assert!(!merged.is_congested_condition());
+
+        // Live `AwaitingMerge` over `tasks`/`nodes` still fires when legacy docs are null.
+        let active =
+            build_task_congestion_input("L-demo-1", "ACTIVE", 4, 4, &Value::Null, &Value::Null);
+        assert!(active.is_congested_condition());
+        assert_eq!(
+            congestion_record("L-demo-1", &active, 300.).stage,
+            CongestionStage::AwaitingMerge
+        );
+
+        // If legacy pushback docs ARE present, `AwaitingPushback` still functions.
+        let legacy_jobs = serde_json::json!({"jobs": {}});
+        let legacy_merged =
+            build_task_congestion_input("L-demo-1", "MERGED", 4, 4, &legacy_jobs, &Value::Null);
+        assert!(legacy_merged.is_goldbach_gap);
+        assert!(legacy_merged.is_congested_condition());
     }
 }

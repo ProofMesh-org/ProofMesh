@@ -152,54 +152,10 @@ pub struct GoldbachCreditRow {
     pub decompositions: i64,
 }
 
-/// One `tasks ⟕ certificate_jobs` row of `GET /api/tasks/<id>/certificate`.
-///
-/// `job_status == None` means the task holds no queue job; the retired fetch
-/// then answers `NOT_QUEUED`. All `job_*` fields are nullable exactly when
-/// `job_status` is `None` (LEFT JOIN).
-#[derive(Debug, Clone, PartialEq)]
-pub struct GoldbachCertificateRow {
-    pub task_id: String,
-    pub task_status: String,
-    pub task_merge_version: i32,
-    pub module_name: String,
-    pub frozen_statement: String,
-    pub merged_source: Option<String>,
-    pub owner_planner: Option<String>,
-    pub co_planners: String,
-    pub job_merge_version: Option<i32>,
-    pub job_source_sha256: Option<String>,
-    pub job_baseline_json: Option<String>,
-    pub job_status: Option<String>,
-    pub job_lease_expires_at: Option<f64>,
-    pub job_attempts: Option<i32>,
-    pub job_diagnostic: Option<String>,
-    pub job_artifact_sha256: Option<String>,
-    pub job_dependency_json: Option<String>,
-    pub job_image: Option<String>,
-    pub job_overlay_modules: Option<String>,
-}
-
-/// One `verifier_modules` manifest row for certificate download overlays.
-/// `content_sha256` is the SQL-side SHA-256 of `source`, mirroring the retired
-/// `overlays.py::module_manifest`.
-#[derive(Debug, Clone, PartialEq)]
-pub struct GoldbachModuleManifest {
-    pub module_name: String,
-    pub version_sha256: String,
-    pub source: String,
-    pub toolchain: String,
-    pub mathlib_rev: Option<String>,
-    pub dependencies: String,
-    pub static_imports: String,
-    pub seq: i64,
-    pub content_sha256: String,
-}
-
-/// Read-side evidence surface of the Goldbach submission gateway (#416 A second
-/// cut): credits aggregation and the certificate queue view the gateway CLI
-/// consumes. SQL is a verbatim port of the retired `server.py` / `service.py` /
-/// `certificates.py` / `overlays.py` queries.
+/// Read-side evidence surface of the Goldbach submission gateway (#416 A):
+/// credits aggregation consumed by `GET /api/tasks/<id>/credits`.
+/// (The built-in certificate queue and `verifier_modules` were retired in
+/// migration 0026; dead certificate stubs removed in `BLIND-J1B-03`.)
 #[async_trait]
 pub trait GoldbachEvidenceRepository: Send + Sync {
     /// Credits aggregation rows for one task (empty result when uncredited).
@@ -210,25 +166,6 @@ pub trait GoldbachEvidenceRepository: Send + Sync {
 
     /// True when the tasks table holds the id (the retired `required()` 404 gate).
     async fn goldbach_task_exists(&self, task_id: &str) -> Result<bool, DataError>;
-
-    /// `tasks ⟕ certificate_jobs` row for one task, or `None` when unknown.
-    async fn goldbach_certificate_row(
-        &self,
-        task_id: &str,
-    ) -> Result<Option<GoldbachCertificateRow>, DataError>;
-
-    /// Raw KProof artifact of one task's certificate job (download only).
-    async fn goldbach_certificate_artifact(
-        &self,
-        snapshot: &GoldbachCertificateRow,
-    ) -> Result<Option<Vec<u8>>, DataError>;
-
-    /// One `verifier_modules` manifest row, or `None` when the reference is unknown.
-    async fn goldbach_module_manifest(
-        &self,
-        module_name: &str,
-        version_sha256: &str,
-    ) -> Result<Option<GoldbachModuleManifest>, DataError>;
 }
 
 const CREDIT_ROWS: &str =
@@ -244,17 +181,6 @@ const CREDIT_ROWS: &str =
 
 const TASK_EXISTS: &str = "SELECT 1 FROM tasks WHERE task_id=$1";
 
-const CERTIFICATE_ROW: &str = "SELECT t.task_id,t.status AS task_status,t.merge_version AS task_merge_version,
-                       t.module_name,t.frozen_statement,t.merged_source,t.owner_planner,t.co_planners,
-                       NULL::integer AS job_merge_version,NULL::text AS job_source_sha256,
-                       NULL::text AS job_baseline_json,NULL::text AS job_status,
-                       NULL::double precision AS job_lease_expires_at,NULL::integer AS job_attempts,
-                       NULL::text AS job_diagnostic,NULL::text AS job_artifact_sha256,
-                       NULL::text AS job_dependency_json,NULL::text AS job_image,
-                       NULL::text AS job_overlay_modules
-               FROM tasks t
-               WHERE t.task_id=$1";
-
 impl DecodeRow for GoldbachCreditRow {
     fn decode(row: &PgRow) -> Result<Self, DataError> {
         Ok(Self {
@@ -265,48 +191,6 @@ impl DecodeRow for GoldbachCreditRow {
             harness_version: row.try_get("harness_version")?,
             verified_leaves: row.try_get("verified_leaves")?,
             decompositions: row.try_get("decompositions")?,
-        })
-    }
-}
-
-impl DecodeRow for GoldbachCertificateRow {
-    fn decode(row: &PgRow) -> Result<Self, DataError> {
-        Ok(Self {
-            task_id: row.try_get("task_id")?,
-            task_status: row.try_get("task_status")?,
-            task_merge_version: row.try_get("task_merge_version")?,
-            module_name: row.try_get("module_name")?,
-            frozen_statement: row.try_get("frozen_statement")?,
-            merged_source: row.try_get("merged_source")?,
-            owner_planner: row.try_get("owner_planner")?,
-            co_planners: row.try_get("co_planners")?,
-            job_merge_version: row.try_get("job_merge_version")?,
-            job_source_sha256: row.try_get("job_source_sha256")?,
-            job_baseline_json: row.try_get("job_baseline_json")?,
-            job_status: row.try_get("job_status")?,
-            job_lease_expires_at: row.try_get("job_lease_expires_at")?,
-            job_attempts: row.try_get("job_attempts")?,
-            job_diagnostic: row.try_get("job_diagnostic")?,
-            job_artifact_sha256: row.try_get("job_artifact_sha256")?,
-            job_dependency_json: row.try_get("job_dependency_json")?,
-            job_image: row.try_get("job_image")?,
-            job_overlay_modules: row.try_get("job_overlay_modules")?,
-        })
-    }
-}
-
-impl DecodeRow for GoldbachModuleManifest {
-    fn decode(row: &PgRow) -> Result<Self, DataError> {
-        Ok(Self {
-            module_name: row.try_get("module_name")?,
-            version_sha256: row.try_get("version_sha256")?,
-            source: row.try_get("source")?,
-            toolchain: row.try_get("toolchain")?,
-            mathlib_rev: row.try_get("mathlib_rev")?,
-            dependencies: row.try_get("dependencies")?,
-            static_imports: row.try_get("static_imports")?,
-            seq: row.try_get("seq")?,
-            content_sha256: row.try_get("content_sha256")?,
         })
     }
 }
@@ -332,32 +216,5 @@ impl GoldbachEvidenceRepository for PgRepositories {
             .is_some();
         tx.commit().await?;
         Ok(value)
-    }
-
-    async fn goldbach_certificate_row(
-        &self,
-        task_id: &str,
-    ) -> Result<Option<GoldbachCertificateRow>, DataError> {
-        let mut tx = self.pool.begin_read_only().await?;
-        let value = optional(&mut tx, sqlx::query(CERTIFICATE_ROW).bind(task_id)).await?;
-        tx.commit().await?;
-        Ok(value)
-    }
-
-    async fn goldbach_certificate_artifact(
-        &self,
-        _snapshot: &GoldbachCertificateRow,
-    ) -> Result<Option<Vec<u8>>, DataError> {
-        // Built-in certificate queue retired in migration 0026 (#985 / #1018).
-        Ok(None)
-    }
-
-    async fn goldbach_module_manifest(
-        &self,
-        _module_name: &str,
-        _version_sha256: &str,
-    ) -> Result<Option<GoldbachModuleManifest>, DataError> {
-        // Built-in verifier_modules table retired in migration 0026 (#985 / #1018).
-        Ok(None)
     }
 }

@@ -118,7 +118,7 @@ impl<R: MergeTaskRepository> ExternalVerifierBridge<R> {
             schema_version: 1,
             request_id: id.clone(),
             project_id: contract_identifier("task", &task.task_id),
-            bench_id: "lean4-proof".into(),
+            bench_id: crate::verifier::LEAN4_BENCH_ID.into(),
             manifest_version: "1".into(),
             work_id: contract_identifier("node", &root.id),
             work_version: task.merge_version as u64,

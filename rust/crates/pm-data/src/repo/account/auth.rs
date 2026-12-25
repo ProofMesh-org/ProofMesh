@@ -57,6 +57,49 @@ pub(super) async fn github_activity(
     Ok((work, workers))
 }
 
+pub(super) async fn member_internal_credits(
+    repo: &PgRepositories,
+    member: &str,
+) -> Result<Option<serde_json::Value>, DataError> {
+    let mut tx = repo.pool.begin_read_only().await?;
+    let row: Option<(f64, f64, i64)> = sqlx::query_as(
+        "WITH totals AS (
+             SELECT LOWER(member_id) AS member_key,
+                    SUM(points) AS score
+             FROM internal_score_events
+             GROUP BY LOWER(member_id)
+         ),
+         ranked AS (
+             SELECT member_key,
+                    score,
+                    SUM(GREATEST(score, 0.0)) OVER () AS positive_total,
+                    DENSE_RANK() OVER (ORDER BY score DESC) AS rank
+             FROM totals
+         )
+         SELECT score,
+                CASE WHEN positive_total > 0.0 AND score > 0.0
+                     THEN (score * 100.0) / positive_total
+                     ELSE 0.0
+                END AS share_pct,
+                rank
+         FROM ranked
+         WHERE member_key = LOWER($1)",
+    )
+    .bind(member)
+    .fetch_optional(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(row.map(|(score, share_pct, rank)| {
+        json!({
+            "internal": {
+                "score": score,
+                "share_pct": share_pct,
+                "rank": rank,
+            }
+        })
+    }))
+}
+
 pub(super) async fn manage_github(
     repo: &PgRepositories,
     action: GitHubManagement,
