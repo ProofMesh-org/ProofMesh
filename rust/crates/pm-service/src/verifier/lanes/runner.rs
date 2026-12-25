@@ -1,4 +1,4 @@
-//! `runner-v1` delivery assembly (`C-024`, `DEC-08` Option A).
+//! Domain-agnostic `runner-v1` delivery assembly (`C-024`, `DEC-08` Option A).
 //!
 //! Anchors `runner_kind`, `timeout_secs`, `resource_limits`, and locked
 //! `params` strictly to authoritative `pm_work_items.spec["runner_v1"]`.
@@ -17,8 +17,6 @@ const MAX_RUNNER_PAYLOAD_BYTES: usize = 1_048_576;
 const MIN_MEMORY_MB: u64 = 16;
 const MAX_MEMORY_MB: u64 = 1_048_576;
 const MAX_TIMEOUT_SECS: u64 = 86_400;
-// pm-parity-lab run rejects longer timeouts before executing a job.
-const PARITY_LAB_MAX_TIMEOUT_SECS: u64 = 600;
 const MIN_OUTPUT_BYTES: u64 = 1_024;
 const MAX_OUTPUT_BYTES: u64 = 1_073_741_824;
 
@@ -28,6 +26,30 @@ fn is_valid_runner_kind(value: &str) -> bool {
         && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
         && b.iter()
             .all(|&c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_' || c == b'-')
+}
+
+/// The external contract declares stricter limits for individual runners.
+/// Load it once from the binary. Admission never reads a job-supplied profile.
+fn runner_timeout_cap(kind: &str) -> Result<Option<u64>, DomainError> {
+    use std::collections::BTreeMap;
+    use std::sync::LazyLock;
+
+    static LIMITS: LazyLock<Option<BTreeMap<String, u64>>> = LazyLock::new(|| {
+        let entries: BTreeMap<String, u64> = serde_json::from_str(include_str!(
+            "../../../../../../contracts/runner-v1/timeout-limits.json"
+        ))
+        .ok()?;
+        entries
+            .iter()
+            .all(|(name, bound)| {
+                is_valid_runner_kind(name) && (1..=MAX_TIMEOUT_SECS).contains(bound)
+            })
+            .then_some(entries)
+    });
+    let limits = LIMITS
+        .as_ref()
+        .ok_or_else(|| DomainError::Internal("invalid bundled Runner timeout limits".into()))?;
+    Ok(limits.get(kind).copied())
 }
 
 fn is_valid_param_key(value: &str) -> bool {
@@ -136,10 +158,7 @@ fn frozen_runner(work_spec: &Value) -> Result<Option<FrozenRunner<'_>>, DomainEr
             "invalid work_spec.runner_v1.runner_kind".into(),
         ));
     };
-    let timeout_cap = match runner_kind {
-        "parity_725" => Some(PARITY_LAB_MAX_TIMEOUT_SECS),
-        _ => None,
-    };
+    let timeout_cap = runner_timeout_cap(runner_kind)?;
     let max_timeout_secs = timeout_cap.unwrap_or(MAX_TIMEOUT_SECS);
     let Some(timeout_secs) = runner
         .get("timeout_secs")

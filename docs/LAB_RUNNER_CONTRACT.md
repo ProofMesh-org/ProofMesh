@@ -4,6 +4,8 @@
 
 规范化 Schema、黄金夹具与最小参考实现位于 [contracts/runner-v1/](../contracts/runner-v1/README.md)。
 
+[执行器超时上限表](../contracts/runner-v1/timeout-limits.json) 按精确的 `runner_kind` 记录比通用范围更窄的上限，单位为秒。主服务在编译时嵌入该表，创建自动验证工作、提交交付和组装任务时使用相同的限制。未列出的执行器仍按通用范围处理。更新条目时应与对应适配器的预检及本地程序保持一致，并在重新构建前验证上下界。
+
 ## 1. 设计目标与职责边界
 
 按照 [#885](https://github.com/ProofMesh-org/ProofMesh/issues/885) 的分仓边界，ProofMesh 体系将「协作控制面」「执行调度/验证回执」「具体学科计算」严格拆分为四类独立组件：
