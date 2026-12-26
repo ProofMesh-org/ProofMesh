@@ -50,7 +50,7 @@ DEV 通道默认只验收。维护者确认预发发布窗口后，可将仓库 
 发布与提升操作顺序：
 
 1. 发版 PR 合入 `main` → `production.yml` 自动完成双架构 E2E 并发布不可变镜像 `participant-v3.x.y` 与新版 Client。
-2. 人工确认 `participant-v3.x.y` 节点健康（观察窗口）。
+2. 按[生产发布流程](../deploy/production/README.md#verifier-服务端和在线节点升级)核对独立 Verifier Server。需要更新时在 Verifier 仓单独运行 `deploy-production.yml`，确认服务端和固定镜像节点健康后再提升稳定通道。
 3. 维护者在 `main` 手动触发 `participant-v3.yml`（`workflow_dispatch`，输入 `version_tag=participant-v3.x.y`）→ `publish` 只读校验复用 `production.yml` 已发布的同源双架构不可变镜像 → `promote-stable` 按精确 digest 提升 `:participant-v3` 并上传 `participant-v3-promotion-audit.json`。
 4. 如需回滚：先取消排队中的 `participant-v3` 运行，在 `main` 手动触发 `participant-v3-rollback.yml`（输入上一良好版本的 `target_tag` 与 `expected_digest`），留存 `participant-v3-rollback-audit.json`；若需持久回退，同步回退 `main` 上的 `deploy/verifier/release-tag`。
 

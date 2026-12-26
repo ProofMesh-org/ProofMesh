@@ -62,6 +62,42 @@ sudo deploy/production/upgrade-caddy.sh --rollback \
 2. 需要更新用户侧 Worker 时，同步更新 deploy/verifier/release-tag、Engine 和 Client 两份 Compose。计划阶段匿名读取 Latest Release 的 `release.json` 和目标镜像索引。已有镜像按同一索引摘要在两个架构上测试。确认新标签缺失时，两个架构用本次 release Worker 构建并验收，即使引入标签的上一次推送已被跳过。确认健康后再通过 `participant-v3.yml` 提升唯一稳定别名 `:participant-v3`（旧 `:participant-v1` 别名已退役）。Web 或 Client 没有改动时保留对应提交。
 3. 核对预发站的设备登录和草稿回执。发布 PR 在两个原生架构上检查稳定版 Client 安装包、Compose、真实 Lean、Mathlib 和 PostgreSQL。amd64 使用待上线的静态 Host，arm64 使用同一提交的原生 Host。CI 里的 GitHub 会话由夹具创建。
 4. 合并后重新检查最终 main 提交。Production 调用核心和 Rust CI，发布任务串行执行。生产接收器先备份数据库，切换 Host，检查运行进程、回环、公网和候选 Client 的只读 MCP 握手。随后用 GitHub App 快进 Client v3-dist，逐个比对五个公开下载，再切换 /client/v3/ 镜像和 Web，并从公网比对实际内容。最后创建同名 Engine tag 和 Latest Release，附带 release.json、Host 归档和 Worker。v2 的 GitHub Release 和 Client 自身版本标签由 Client 仓管理。
+5. 执行下方 [Verifier 服务端和在线节点升级](#verifier-服务端和在线节点升级)，在发布记录中分别填写两个结果。公网 Production Health 不覆盖这两项。
+
+## Verifier 服务端和在线节点升级
+
+每次主站发布后，核对正式 Release 附件 `release.json` 中的 `verifier`、`image`、`digest`。Production 负责发布或复用固定镜像。**独立服务端和自动更新通道各有一个手动触发的 Action。** 若线上已经匹配，记录依据，跳过对应变更。先检查是否已有相同任务在运行或等待审批，避免重复触发。
+
+### 1. 部署独立 Verifier Server
+
+1. 比对 [Verifier 仓库](https://github.com/ProofMesh-org/ProofMesh-Verifier) 的 `main` 与回执中的 `verifier`。如果提交不同，用 `gh api repos/ProofMesh-org/ProofMesh-Verifier/commits/<提交> --jq .commit.tree.sha` 分别取两者的 Git 树。树不同就停止，树相同则记录两份提交和树摘要。只允许部署已核对的源码。
+2. 需要更新时，在 [Deploy Production Unified Verifier Server](https://github.com/ProofMesh-org/ProofMesh-Verifier/actions/workflows/deploy-production.yml) 选择 `main` 运行。也可执行下方命令。确认本次运行的 `head_sha` 匹配已核对的提交。
+
+   ```bash
+   gh workflow run deploy-production.yml -R ProofMesh-org/ProofMesh-Verifier --ref main
+   ```
+
+3. `build` 通过后，先协调暂停 Host、桥接和其他来源向该服务提交新验证，允许在途任务继续续租、完成和回写回执。确认各入口已停派，保持到第 5 步验收完成。草稿验证只存在内存中，SSH 接收器在重启前不会复查队列。若无法维持停派，暂缓审批。
+4. 通过受信的内部监控检查 `/v1/stats`，等待 `queued_jobs`、`queued_draft_jobs` 和 `leased_jobs` 归零。核对 Host 无未结验证，备份并校验 `PM_VERIFY_STATE` 目录，保留上一版程序和部署记录。再次确认停派和排空后才批准 `prod-deploy`。从审批到 SSH 切换期间持续观察有无新任务。
+5. 确认 `deploy` 作业成功，核对运行程序和 `pm-verifier-server.release` 中的提交，防止误判自动回退。内部 `/healthz` 应健康，公网匿名 `POST /v1/claim` 返回 401、`GET /v1/stats` 返回 404。受信节点、草稿节点恢复就绪后，仅放行受控验收任务。核对验证回执和 Host 入账结果，再恢复各入口的新验证提交。异常时保持停派，暂停通道提升，按[服务端说明](https://github.com/ProofMesh-org/ProofMesh-Verifier/blob/main/deploy/README.md)核对快照兼容性后再回退。
+
+### 2. 单独触发在线节点自动更新
+
+1. 核对正式镜像双架构测试、固定版本的健康情况和上一个稳定版的标签及摘要。确认 Engine `main` 的 [release-tag](../verifier/release-tag) 和 [Compose](../verifier/compose.yml) 与回执一致。进入 [Participant v3](https://github.com/ProofMesh-org/ProofMesh/actions/workflows/participant-v3.yml)，选择 `main`，将 `version_tag` 设为回执中镜像的固定标签。以下命令从当前已核对的发布提交读取标签。
+
+   ```bash
+   tag=$(cat deploy/verifier/release-tag)
+   gh workflow run participant-v3.yml -R ProofMesh-org/ProofMesh --ref main -f version_tag="$tag"
+   ```
+
+2. 确认两个架构的测试、`release-request` 和 `publish` 均通过，再批准 `release-ghcr`。核对 `promote-stable` 实际执行成功。下载 `participant-v3-promotion-audit`，保存其中的 `participant-v3-promotion-audit.json`。审计文件在提升之前生成，必须另行匿名回读 GHCR。确认 `participant-v3` 和固定标签的索引摘要均等于回执的 `digest`，两个索引均含 `linux/amd64` 和 `linux/arm64`。不匹配时停止发布，按[稳定别名回滚流程](../../docs/IMAGE_RELEASE.md)操作。
+3. 分开记录通道已更新和实际节点覆盖情况。启用自动升级的节点默认每 3600 秒轮询一次，优雅停止上限 780 秒。固定版或已停止的节点不跟随。对于有管理权限的节点，核对运行容器的镜像 ID 和目标平台的配置摘要。仅凭在线数量或 `worker_version` 无法确认节点版本，不可观测的节点记为未知。
+
+### 发布记录
+
+- [ ] 服务端已核对。填写目标提交、实际部署提交、部署运行链接、队列与健康结果。
+- [ ] 自动更新通道已核对。填写运行链接、审计文件、旧标签及摘要、目标标签及回读摘要。
+- [ ] 节点观察已记录。填写观察时间、在线和就绪数量、已核实升级数量、未知范围及异常。仅在证据充分时报告全量完成。
 
 ## Web 构建与验收
 
