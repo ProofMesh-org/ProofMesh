@@ -37,8 +37,8 @@ Host 构建还会按同一 Verifier 锁定产出独立的[五档受信验证服�
   1. 将备槽符号链接 `host-<standby>` 指向新版本并重启 `pm-host@<standby>.service`（`blue` 绑定 `127.0.0.1:8788`，`green` 绑定 `127.0.0.1:8789`）；
   2. 仅通过回环验收备槽进程 `/proc/<pid>/exe`、`/api/runtime`（版本、提交、`github_login`）和 `/api/cluster/live?public=1`——此阶段失败完全不影响主槽线上流量；
   3. 备槽就绪后，原子写入 `/opt/proofmesh/production/host-upstream.caddy`（`reverse_proxy 127.0.0.1:<port>`）并执行 `systemctl reload caddy.service` 优雅切流，再原子更新 `host-slot` 与 `host` 软链；
-  4. 通过公网完成 `/api/runtime`、`/api/cluster/live?public=1`、安装器重定向、只读 MCP 握手与 GitHub OAuth 验收；若失败则立即切回仍在运行的主槽并 `reload caddy`，再停止备槽，回滚同样零停机；
-  5. 验收通过后提交 `host-previous`，最后执行 `systemctl stop pm-host@<old>.service`，由旧进程 `with_graceful_shutdown`（`TimeoutStopSec=45`）自然排空剩余在途请求。
+  4. 通过公网完成 `/api/runtime`、`/api/cluster/live?public=1`、安装器重定向、只读 MCP 握手与 GitHub OAuth 验收；若失败则**先确认旧槽健康，再切回旧槽并确认公网流量已恢复**，最后才停止备槽并还原软链。若回切过程本身无法确认（例如旧槽异常或第二次 `caddy reload` 失败），则**保留新槽进程与 `host-<standby>` 软链并输出告警**，防止 Caddy 指向已停服务而 502；
+  5. 公网验收通过后，同步执行 `systemctl enable pm-host@<standby>.service` 与 `systemctl disable pm-host@<old>.service`（保证主机重启后自启槽位与已提交的 `host-slot`、`host-upstream.caddy` 一致），提交 `host-previous`，最后执行 `systemctl stop pm-host@<old>.service`，由旧进程 `with_graceful_shutdown`（`TimeoutStopSec=45`）自然排空剩余在途请求。
 
 ### 首次启用蓝绿双槽
 
@@ -51,7 +51,7 @@ Host 构建还会按同一 Verifier 锁定产出独立的[五档受信验证服�
    - `printf 'blue\n' > /opt/proofmesh/production/host-slot`
    - 将 [host-upstream.caddy](host-upstream.caddy) 复制到 `/opt/proofmesh/production/host-upstream.caddy`（权限 `0644`）。
 3. 在正式站 Caddyfile 中，将原本转发给 Host 的 `reverse_proxy 127.0.0.1:8788`（`@engine`、`/auth/github/account` 与 `@client`）替换为 `import {$PROOFMESH_PRODUCTION_ROOT:/opt/proofmesh/production}/host-upstream.caddy`，校验后 `systemctl reload caddy.service`。
-4. 停止旧的 `pm-host.service`（并 `disable`），执行 `systemctl daemon-reload && systemctl enable --now pm-host@blue.service` 完成首次切换；此后所有 `main` 发布自动在 `blue` 与 `green` 间零停机交替切换。`receive.py --retention-report` 同时保护 `host-blue` 与 `host-green` 所指版本目录。
+4. 停止旧的 `pm-host.service`（并 `disable`），执行 `systemctl daemon-reload && systemctl enable --now pm-host@blue.service` 完成首次切换；此后所有 `main` 发布自动在 `blue` 与 `green` 间零停机交替切换，并同步维护开机自启槽位与 `host-slot` 一致。`receive.py --retention-report` 同时保护 `host-blue` 与 `host-green` 所指版本目录。
 
 ## 切换后保留上一版的懒加载资源
 

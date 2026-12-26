@@ -2301,13 +2301,18 @@ def _setup_blue_green(tmp_path, monkeypatch, active_slot="blue"):
 
 
 @linux
-def test_blue_green_host_cutover_alternates_slots_zero_downtime(tmp_path, monkeypatch):
+def test_blue_green_host_cutover_alternates_slots_and_boot_units_zero_downtime(tmp_path, monkeypatch):
     dirs = _setup_blue_green(tmp_path, monkeypatch, active_slot="blue")
     events = []
+    enabled_units = {"pm-host@blue.service"}
 
     def run(cmd, check=False, **_kw):
         assert cmd[0] == "systemctl"
         events.append((cmd[1], cmd[2]))
+        if cmd[1] == "enable":
+            enabled_units.add(cmd[2])
+        elif cmd[1] == "disable":
+            enabled_units.discard(cmd[2])
         return subprocess.CompletedProcess(cmd, 0)
 
     def verify_slot(target, slot):
@@ -2324,23 +2329,29 @@ def test_blue_green_host_cutover_alternates_slots_zero_downtime(tmp_path, monkey
         assert (tmp_path / "host").resolve() == target
         assert (tmp_path / receive.HOST_UPSTREAM_FILE).read_text() == receive._upstream_snippet(active)
 
+    def assert_reboot_matches_committed_slot(expected_slot, expected_dir):
+        assert (tmp_path / receive.HOST_SLOT_FILE).read_text() == f"{expected_slot}\n"
+        assert (tmp_path / receive.HOST_UPSTREAM_FILE).read_text() == receive._upstream_snippet(expected_slot)
+        assert enabled_units == {f"pm-host@{expected_slot}.service"}
+        assert (tmp_path / f"host-{expected_slot}").resolve() == expected_dir
+
     monkeypatch.setattr(subprocess, "run", run)
     monkeypatch.setattr(receive, "verify_host_slot", verify_slot)
     monkeypatch.setattr(receive, "verify_host_public", verify_public)
 
-    # First cutover: blue (old) -> green (new).
+    # First cutover: blue (old) -> green (new). Reboot starts green matching 127.0.0.1:8789.
     receive.activate("host", dirs["new"], expected_current=dirs["old"].name)
     assert events == [
         ("restart", "pm-host@green.service"),
         ("verify_slot", "green", dirs["new"].name),
         ("reload", "caddy.service"),
         ("verify_public", "green", dirs["new"].name),
+        ("enable", "pm-host@green.service"),
+        ("disable", "pm-host@blue.service"),
         ("stop", "pm-host@blue.service"),
     ]
-    assert (tmp_path / receive.HOST_SLOT_FILE).read_text() == "green\n"
-    assert (tmp_path / receive.HOST_UPSTREAM_FILE).read_text() == "reverse_proxy 127.0.0.1:8789\n"
+    assert_reboot_matches_committed_slot("green", dirs["new"])
     assert (tmp_path / "host").resolve() == dirs["new"]
-    assert (tmp_path / "host-green").resolve() == dirs["new"]
     assert (tmp_path / "host-previous").resolve() == dirs["old"]
 
     # Same-release retry verifies in place without restarting or reloading Caddy.
@@ -2350,8 +2361,9 @@ def test_blue_green_host_cutover_alternates_slots_zero_downtime(tmp_path, monkey
         ("verify_slot", "green", dirs["new"].name),
         ("verify_public", "green", dirs["new"].name),
     ]
+    assert_reboot_matches_committed_slot("green", dirs["new"])
 
-    # Second cutover: green (new) -> blue (next).
+    # Second cutover: green (new) -> blue (next). Reboot starts blue matching 127.0.0.1:8788.
     events.clear()
     receive.activate("host", dirs["next"], expected_current=dirs["new"].name)
     assert events == [
@@ -2359,12 +2371,12 @@ def test_blue_green_host_cutover_alternates_slots_zero_downtime(tmp_path, monkey
         ("verify_slot", "blue", dirs["next"].name),
         ("reload", "caddy.service"),
         ("verify_public", "blue", dirs["next"].name),
+        ("enable", "pm-host@blue.service"),
+        ("disable", "pm-host@green.service"),
         ("stop", "pm-host@green.service"),
     ]
-    assert (tmp_path / receive.HOST_SLOT_FILE).read_text() == "blue\n"
-    assert (tmp_path / receive.HOST_UPSTREAM_FILE).read_text() == "reverse_proxy 127.0.0.1:8788\n"
+    assert_reboot_matches_committed_slot("blue", dirs["next"])
     assert (tmp_path / "host").resolve() == dirs["next"]
-    assert (tmp_path / "host-blue").resolve() == dirs["next"]
     assert (tmp_path / "host-previous").resolve() == dirs["new"]
 
 
@@ -2400,12 +2412,13 @@ def test_blue_green_standby_loopback_failure_never_touches_live_traffic(tmp_path
 
 
 @linux
-@pytest.mark.parametrize("failure_mode", ["reload", "public", "mcp_timeout"])
-def test_blue_green_post_cutover_failure_rolls_back_proxy_before_stopping_standby(
+@pytest.mark.parametrize("failure_mode", ["reload", "public", "mcp_timeout", "disable_old_boot"])
+def test_blue_green_post_cutover_failure_verifies_old_and_traffic_before_stopping_standby(
     tmp_path, monkeypatch, failure_mode
 ):
     dirs = _setup_blue_green(tmp_path, monkeypatch, active_slot="blue")
     events = []
+    enabled_units = {"pm-host@blue.service"}
     reload_count = 0
 
     def run(cmd, check=False, **_kw):
@@ -2415,38 +2428,113 @@ def test_blue_green_post_cutover_failure_rolls_back_proxy_before_stopping_standb
             reload_count += 1
             if reload_count == 1:
                 raise subprocess.CalledProcessError(1, cmd)
+        elif cmd[1] == "enable":
+            enabled_units.add(cmd[2])
+        elif cmd[1] == "disable":
+            if failure_mode == "disable_old_boot" and cmd[2] == "pm-host@blue.service":
+                raise subprocess.CalledProcessError(1, cmd)
+            enabled_units.discard(cmd[2])
         return subprocess.CompletedProcess(cmd, 0)
 
-    def verify_public(_target):
+    def verify_slot(target, slot):
+        events.append(("verify_slot", slot, target.name))
+
+    def verify_public(target):
+        if failure_mode == "disable_old_boot":
+            events.append(("verify_public", target.name))
+            return
         if failure_mode == "mcp_timeout":
             raise subprocess.TimeoutExpired(["mcp"], 30)
         raise RuntimeError("public gate failed")
 
+    def verify_public_runtime(target):
+        events.append(("verify_public_runtime", target.name))
+
     monkeypatch.setattr(subprocess, "run", run)
-    monkeypatch.setattr(receive, "verify_host_slot", lambda *_a: None)
+    monkeypatch.setattr(receive, "verify_host_slot", verify_slot)
     monkeypatch.setattr(receive, "verify_host_public", verify_public)
+    monkeypatch.setattr(receive, "verify_host_public_runtime", verify_public_runtime)
 
     expected_exc = (
         subprocess.CalledProcessError
-        if failure_mode == "reload"
+        if failure_mode in ("reload", "disable_old_boot")
         else (subprocess.TimeoutExpired if failure_mode == "mcp_timeout" else RuntimeError)
     )
     with pytest.raises(expected_exc):
         receive.activate("host", dirs["new"], expected_current=dirs["old"].name)
 
-    # Active slot (blue) was never stopped; Caddy reloaded back to blue before green stopped.
+    # Active slot (blue) was never stopped; rollback verified old slot health, reloaded Caddy,
+    # and confirmed public traffic returned to old BEFORE stopping green.
     assert ("stop", "pm-host@blue.service") not in events
-    assert events.index(("reload", "caddy.service")) < events.index(("stop", "pm-host@green.service"))
-    assert events[-3:] == [
-        ("reload", "caddy.service"),
-        ("is-active", "--quiet", "pm-host@blue.service"),
-        ("stop", "pm-host@green.service"),
-    ]
+    idx_active_check = events.index(("is-active", "--quiet", "pm-host@blue.service"))
+    idx_old_loopback = events.index(("verify_slot", "blue", dirs["old"].name))
+    idx_rollback_reload = len(events) - 1 - events[::-1].index(("reload", "caddy.service"))
+    idx_public_restored = events.index(("verify_public_runtime", dirs["old"].name))
+    idx_stop_green = events.index(("stop", "pm-host@green.service"))
+    assert idx_active_check < idx_old_loopback < idx_rollback_reload < idx_public_restored < idx_stop_green
+
+    # Reboot state matches restored blue slot (even when failure happened after enabling green).
+    assert enabled_units == {"pm-host@blue.service"}
     assert (tmp_path / receive.HOST_SLOT_FILE).read_text() == "blue\n"
     assert (tmp_path / receive.HOST_UPSTREAM_FILE).read_text() == "reverse_proxy 127.0.0.1:8788\n"
     assert (tmp_path / "host").resolve() == dirs["old"]
     assert (tmp_path / "host-previous").resolve() == dirs["history"]
     assert not (tmp_path / "host-green").exists()
+
+
+@linux
+@pytest.mark.parametrize("rollback_failure", ["second_reload_fails", "old_slot_unhealthy", "public_not_restored"])
+def test_blue_green_unconfirmed_rollback_keeps_standby_alive_and_linked(
+    tmp_path, monkeypatch, capsys, rollback_failure
+):
+    """If rollback cannot confirm traffic returned to the old slot, keep standby running to avoid 502."""
+    dirs = _setup_blue_green(tmp_path, monkeypatch, active_slot="blue")
+    events = []
+    reload_count = 0
+
+    def run(cmd, check=False, **_kw):
+        nonlocal reload_count
+        events.append(tuple(cmd[1:]))
+        if cmd[1] == "reload":
+            reload_count += 1
+            if rollback_failure == "second_reload_fails" and reload_count == 2:
+                raise subprocess.CalledProcessError(1, cmd)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    def verify_slot(target, slot):
+        events.append(("verify_slot", slot, target.name))
+        if rollback_failure == "old_slot_unhealthy" and slot == "blue":
+            raise RuntimeError("old blue slot unhealthy")
+
+    def verify_public_runtime(_target):
+        if rollback_failure == "public_not_restored":
+            raise RuntimeError("public still serving green")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(receive, "verify_host_slot", verify_slot)
+    monkeypatch.setattr(
+        receive,
+        "verify_host_public",
+        lambda _t: (_ for _ in ()).throw(subprocess.TimeoutExpired(["mcp"], 30)),
+    )
+    monkeypatch.setattr(receive, "verify_host_public_runtime", verify_public_runtime)
+
+    with pytest.raises(subprocess.TimeoutExpired):
+        receive.activate("host", dirs["new"], expected_current=dirs["old"].name)
+
+    # Standby (green) MUST stay running and host-green MUST stay linked to target.
+    assert ("stop", "pm-host@green.service") not in events
+    assert ("stop", "pm-host@blue.service") not in events
+    assert (tmp_path / "host-green").resolve() == dirs["new"]
+    assert (tmp_path / receive.HOST_UPSTREAM_FILE).read_text() == "reverse_proxy 127.0.0.1:8789\n"
+    if rollback_failure == "old_slot_unhealthy":
+        # Never even attempted second reload when old slot was unhealthy.
+        assert reload_count == 1
+    else:
+        assert reload_count == 2
+    err = capsys.readouterr().err
+    assert "CRITICAL: blue/green rollback to pm-host@blue.service could not be confirmed" in err
+    assert "keeping pm-host@green.service running" in err
 
 
 @linux

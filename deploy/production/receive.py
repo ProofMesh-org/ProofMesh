@@ -518,8 +518,12 @@ def verify_host_slot(target, slot=None):
     _verify_runtime_origin(_host_origin(slot), read(target / "release.json"))
 
 
-def verify_host_public(target):
+def verify_host_public_runtime(target):
     _verify_runtime_origin(PUBLIC, read(target / "release.json"))
+
+
+def verify_host_public(target):
+    verify_host_public_runtime(target)
     check_root_installer_redirects(PUBLIC)
     check_mcp(target)
     check_github(PUBLIC)
@@ -552,66 +556,65 @@ def component_lock(component):
             fcntl.flock(lock, fcntl.LOCK_UN)
 
 
-def _preserve_link(rollback, link, *, restart_host=True):
-    """Remember the link itself, including relative targets and absent history."""
+def _snapshot_link(link):
     if link.is_symlink():
-        saved = link.readlink()
-    elif link.is_dir():
+        return link.readlink()
+    if link.is_dir():
         raise IsADirectoryError(link)
-    elif link.exists():
+    if link.exists():
         raise FileExistsError(link)
-    else:
-        saved = None
-
-    def restore():
-        if saved is None:
-            if link.is_symlink():
-                link.unlink()
-        elif not link.is_symlink() or link.readlink() != saved:
-            switch(link, saved)
-            if restart_host and link == BASE / "host":
-                subprocess.run(["systemctl", "restart", "pm-host.service"], check=True)
-                subprocess.run(["systemctl", "is-active", "--quiet", "pm-host.service"], check=True)
-
-    rollback.callback(restore)
+    return None
 
 
-def _preserve_file(rollback, path, *, on_restore=None):
-    """Remember a regular file's exact bytes and mode (or absence) for atomic rollback."""
+def _restore_link(link, saved):
+    if saved is None:
+        if link.is_symlink():
+            link.unlink()
+    elif not link.is_symlink() or link.readlink() != saved:
+        switch(link, saved)
+
+
+def _snapshot_file(path):
     if path.is_symlink():
         raise RuntimeError(f"expected regular file, got symlink: {path}")
     if path.is_dir():
         raise IsADirectoryError(path)
     if path.exists():
-        saved = path.read_bytes()
-        mode = path.stat().st_mode & 0o777
+        return path.read_bytes(), path.stat().st_mode & 0o777
+    return None, 0o644
+
+
+def _restore_file(path, saved, mode):
+    if saved is None:
+        if path.exists() or path.is_symlink():
+            path.unlink()
     else:
-        saved = None
-        mode = 0o644
+        current = path.read_bytes() if path.is_file() and not path.is_symlink() else None
+        if current != saved:
+            _write_file_atomic(path, saved, mode=mode)
+
+
+def _preserve_link(rollback, link, *, restart_host=True):
+    """Remember the link itself, including relative targets and absent history."""
+    saved = _snapshot_link(link)
 
     def restore():
-        if saved is None:
-            if path.exists() or path.is_symlink():
-                path.unlink()
-                if on_restore is not None:
-                    on_restore()
-        else:
-            current = path.read_bytes() if path.is_file() and not path.is_symlink() else None
-            if current != saved:
-                _write_file_atomic(path, saved, mode=mode)
-                if on_restore is not None:
-                    on_restore()
+        changed = (saved is not None) and (not link.is_symlink() or link.readlink() != saved)
+        _restore_link(link, saved)
+        if changed and restart_host and link == BASE / "host":
+            subprocess.run(["systemctl", "restart", "pm-host.service"], check=True)
+            subprocess.run(["systemctl", "is-active", "--quiet", "pm-host.service"], check=True)
 
     rollback.callback(restore)
 
 
-def _retry_verify(check):
-    for attempt in range(10):
+def _retry_verify(check, *, attempts=10):
+    for attempt in range(attempts):
         try:
             check()
             return
         except (OSError, RuntimeError, ValueError, http.client.HTTPException, subprocess.CalledProcessError):
-            if attempt == 9:
+            if attempt == attempts - 1:
                 raise
             time.sleep(2)
 
@@ -631,36 +634,87 @@ def _activate_host_blue_green(target, old, active_slot):
         verify("host", target)
         return
 
-    with ExitStack() as rollback:
-        # Phase 1: Boot and loopback-verify the standby slot without touching live traffic.
-        _preserve_link(rollback, previous, restart_host=False)
-        _preserve_link(rollback, standby_link, restart_host=False)
-        rollback.callback(lambda: subprocess.run(["systemctl", "stop", standby_unit], check=False))
+    # Phase 1: Boot and loopback-verify the standby slot without touching live traffic.
+    saved_standby_link = _snapshot_link(standby_link)
+    try:
         switch(standby_link, target)
         subprocess.run(["systemctl", "restart", standby_unit], check=True)
         _retry_verify(lambda: verify_host_slot(target, standby_slot))
+    except BaseException:
+        subprocess.run(["systemctl", "stop", standby_unit], check=False)
+        _restore_link(standby_link, saved_standby_link)
+        raise
 
-        # Phase 2: Switch Caddy upstream gracefully to the verified standby slot.
-        # Keep active_unit running until public verification succeeds so rollback is also zero-downtime.
-        def restore_upstream():
-            subprocess.run(["systemctl", "reload", PROXY_SERVICE], check=True)
-            subprocess.run(["systemctl", "is-active", "--quiet", active_unit], check=True)
+    # Phase 2: Switch Caddy upstream gracefully to the verified standby slot, verify on
+    # PUBLIC, and align boot-time enablement with the committed host-slot.
+    saved_upstream, upstream_mode = _snapshot_file(upstream_file)
+    saved_slot, slot_mode = _snapshot_file(slot_file)
+    saved_host_link = _snapshot_link(link)
+    saved_previous_link = _snapshot_link(previous)
+    caddy_reloaded = False
+    boot_changed = False
 
-        _preserve_file(rollback, upstream_file, on_restore=restore_upstream)
-        _preserve_file(rollback, slot_file)
-        _preserve_link(rollback, link, restart_host=False)
-
+    try:
         _write_file_atomic(upstream_file, _upstream_snippet(standby_slot))
         subprocess.run(["systemctl", "reload", PROXY_SERVICE], check=True)
+        caddy_reloaded = True
         _write_file_atomic(slot_file, standby_slot + "\n")
         switch(link, target)
-
         _retry_verify(lambda: verify_host_public(target))
 
-        switch(previous, old)
-        rollback.pop_all()
+        # Keep boot-time auto-start aligned with the newly committed host-slot so a host
+        # reboot starts the slot Caddy routes to rather than the drained slot.
+        boot_changed = True
+        subprocess.run(["systemctl", "enable", standby_unit], check=True)
+        subprocess.run(["systemctl", "disable", active_unit], check=True)
 
-    # Phase 3: New slot is live and verified. Gracefully drain and stop the old slot.
+        switch(previous, old)
+    except BaseException as exc:
+        # Rollback: verify old slot health first, restore Caddy and confirm public traffic
+        # is back on old BEFORE stopping standby or removing host-<standby>. If rollback
+        # cannot be confirmed, keep standby alive and linked so live Caddy does not 502.
+        traffic_restored = False
+        try:
+            subprocess.run(["systemctl", "is-active", "--quiet", active_unit], check=True)
+            verify_host_slot(old, active_slot)
+            _restore_file(upstream_file, saved_upstream, upstream_mode)
+            subprocess.run(["systemctl", "reload", PROXY_SERVICE], check=True)
+            _retry_verify(lambda: verify_host_public_runtime(old), attempts=3)
+            traffic_restored = True
+            _restore_file(slot_file, saved_slot, slot_mode)
+            _restore_link(link, saved_host_link)
+            _restore_link(previous, saved_previous_link)
+            if boot_changed:
+                subprocess.run(["systemctl", "enable", active_unit], check=True)
+                subprocess.run(["systemctl", "disable", standby_unit], check=True)
+        except BaseException as rollback_exc:
+            if caddy_reloaded and not traffic_restored:
+                # Caddy may still hold the standby upstream; keep host-upstream.caddy aligned
+                # with the live standby slot and never stop or unlink standby.
+                try:
+                    _write_file_atomic(upstream_file, _upstream_snippet(standby_slot), mode=upstream_mode)
+                except OSError:
+                    pass
+            if not traffic_restored:
+                print(
+                    f"CRITICAL: blue/green rollback to {active_unit} could not be confirmed "
+                    f"({type(rollback_exc).__name__}: {rollback_exc}); keeping {standby_unit} "
+                    f"running and {standby_link} intact to avoid 502 (trigger: {type(exc).__name__})",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    f"CRITICAL: public traffic restored to {active_unit}, but rollback cleanup "
+                    f"failed ({type(rollback_exc).__name__}: {rollback_exc}); check boot unit "
+                    f"enablement and {standby_unit} manually",
+                    file=sys.stderr,
+                )
+            raise exc
+        subprocess.run(["systemctl", "stop", standby_unit], check=False)
+        _restore_link(standby_link, saved_standby_link)
+        raise
+
+    # Phase 3: New slot is live, verified, and enabled for reboot. Gracefully drain old slot.
     stop = subprocess.run(["systemctl", "stop", active_unit], check=False)
     if stop.returncode != 0:
         print(
