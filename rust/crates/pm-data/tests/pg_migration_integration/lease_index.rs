@@ -7,6 +7,69 @@ use pm_data::{
 };
 use std::time::Duration;
 
+// A concurrent index validation can wait on the virtual transaction of
+// either lock waiter. Observe the actual connections while the lock is busy.
+async fn assert_waiters_outside_transactions(
+    check: &PgPoolHandle,
+    writers: &PgPoolHandle,
+    config: &PgPoolConfig,
+    schema: &str,
+    bundle: &pm_domain::SchemaMigrationBundle,
+) {
+    let bootstrap = PgPoolHandle::connect(&PgPoolConfig {
+        max_connections: 1,
+        ..config.clone()
+    })
+    .await
+    .unwrap();
+    let mut holder = writers.begin_read_write().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        .bind(schema)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let mut pids = Vec::new();
+    for handle in [check, &bootstrap] {
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(handle.pool())
+            .await
+            .unwrap();
+        pids.push(pid);
+    }
+    let observer = async {
+        for pid in pids {
+            loop {
+                let idle: Option<bool> = sqlx::query_scalar(
+                    "SELECT xact_start IS NULL FROM pg_stat_activity
+                     WHERE pid=$1 AND state LIKE 'idle%' AND query LIKE '%pg_try_advisory%'",
+                )
+                .bind(pid)
+                .fetch_optional(writers.pool())
+                .await
+                .unwrap();
+                if let Some(outside_tx) = idle {
+                    assert!(
+                        outside_tx,
+                        "lock waiter retained a transaction between probes"
+                    );
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        holder.rollback().await.unwrap();
+    };
+    let (checked, created, observed) = tokio::join!(
+        check_schema_migrations(check, bundle, 5000),
+        pm_data::ensure_migration_schema_with_lock_timeout(&bootstrap, schema, Some(5000)),
+        tokio::time::timeout(Duration::from_secs(4), observer),
+    );
+    observed.expect("did not observe the two schema lock waiters");
+    checked.unwrap();
+    created.unwrap();
+    bootstrap.close().await;
+}
+
 async fn contract(dsn: &str, schema: &str) {
     let config = PgPoolConfig::new(dsn).with_schema(schema);
     let pool = PgPoolHandle::connect(&PgPoolConfig {
@@ -125,6 +188,8 @@ async fn contract(dsn: &str, schema: &str) {
     blocker.rollback().await.unwrap();
     assert_eq!(oid().await.unwrap(), built);
     check_schema_migrations(&pool, &bundle, 1000).await.unwrap();
+
+    assert_waiters_outside_transactions(&pool, &writers, &config, schema, &bundle).await;
 
     // Simulate physical drift, then reset this disposable schema to 0042.
     sqlx::query("DROP INDEX nodes_leased_by_owner")

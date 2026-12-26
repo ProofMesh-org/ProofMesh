@@ -5,29 +5,25 @@ use super::{execute_error, MigrationError, PgPoolHandle};
 use sqlx::PgConnection;
 use tokio::time::{sleep, Duration, Instant};
 
-pub(super) enum SchemaLock {
-    Bootstrap,
+pub(super) enum SchemaLock<'a> {
+    Bootstrap(&'a str),
     Check,
     Migrate,
 }
 
-// Never block on an advisory lock while holding a statement snapshot.
-// CREATE INDEX CONCURRENTLY must wait for old snapshots, including the
-// snapshot of a second migrator (or preflight) waiting for this same lock.
-// Run each try in its own statement and wait on the client between tries.
-pub(super) async fn schema_lock(
+// Wait in autocommit mode. During index validation PostgreSQL may select
+// a waiter's virtual transaction ID while the probe statement is active.
+// Releasing its snapshot between statements at READ COMMITTED is insufficient:
+// the builder can then wait for the whole transaction to end.
+async fn schema_lock(
     conn: &mut PgConnection,
-    mode: SchemaLock,
     schema: &str,
+    shared: bool,
 ) -> Result<(), MigrationError> {
-    let sql = match mode {
-        SchemaLock::Bootstrap => {
-            "SELECT pg_catalog.pg_try_advisory_xact_lock(pg_catalog.hashtext($1))"
-        }
-        SchemaLock::Check => {
-            "SELECT pg_catalog.pg_try_advisory_xact_lock_shared(pg_catalog.hashtext($1))"
-        }
-        SchemaLock::Migrate => "SELECT pg_catalog.pg_try_advisory_lock(pg_catalog.hashtext($1))",
+    let sql = if shared {
+        "SELECT pg_catalog.pg_try_advisory_lock_shared(pg_catalog.hashtext($1))"
+    } else {
+        "SELECT pg_catalog.pg_try_advisory_lock(pg_catalog.hashtext($1))"
     };
     // Honor both limits that a single blocking lock statement would have
     // seen. pg_settings reports milliseconds, including inherited settings.
@@ -65,12 +61,16 @@ pub(super) async fn schema_lock(
 // advisory-lock key as the bootstrap and read-only check, but hold it until
 // this single-use session ends. Never return session settings or a lock to
 // the pool, including on cancellation, timeout or a failed BEGIN.
-pub(super) async fn migration_session(
+pub(super) async fn locked_session(
     pool: &PgPoolHandle,
+    mode: SchemaLock<'_>,
     lock_timeout_ms: Option<u32>,
 ) -> Result<sqlx::pool::PoolConnection<sqlx::Postgres>, MigrationError> {
-    let mut conn = pool
-        .pool()
+    let source = match mode {
+        SchemaLock::Check => pool.read_pool().unwrap_or_else(|| pool.pool()),
+        _ => pool.pool(),
+    };
+    let mut conn = source
         .acquire()
         .await
         .map_err(|error| MigrationError::Connect(error.to_string()))?;
@@ -82,17 +82,20 @@ pub(super) async fn migration_session(
             .await
             .map_err(execute_error)?;
     }
-    let schema = scope_schema(&mut conn, false).await?;
-    schema_lock(&mut conn, SchemaLock::Migrate, &schema).await?;
+    match mode {
+        // Bootstrap may need to create a schema that is not on the search path yet.
+        SchemaLock::Bootstrap(schema) => schema_lock(&mut conn, schema, false).await?,
+        SchemaLock::Check | SchemaLock::Migrate => {
+            let schema = scope_schema(&mut conn).await?;
+            schema_lock(&mut conn, &schema, matches!(mode, SchemaLock::Check)).await?;
+        }
+    }
     Ok(conn)
 }
 
 // Never borrow a public ledger or index through a tenant's fallback path.
 // The index verifier compares PostgreSQL 16's canonical, minimally quoted DDL.
-pub(super) async fn scope_schema(
-    conn: &mut PgConnection,
-    local: bool,
-) -> Result<String, MigrationError> {
+async fn scope_schema(conn: &mut PgConnection) -> Result<String, MigrationError> {
     let schema: Option<String> = sqlx::query_scalar("SELECT pg_catalog.current_schema()::text")
         .fetch_one(&mut *conn)
         .await
@@ -101,11 +104,10 @@ pub(super) async fn scope_schema(
         MigrationError::Execute("PostgreSQL session has no active current_schema()".into())
     })?;
     sqlx::query(
-        "SELECT pg_catalog.set_config('search_path', pg_catalog.quote_ident($1), $2),
-                        pg_catalog.set_config('quote_all_identifiers', 'off', $2)",
+        "SELECT pg_catalog.set_config('search_path', pg_catalog.quote_ident($1), false),
+                        pg_catalog.set_config('quote_all_identifiers', 'off', false)",
     )
     .bind(&schema)
-    .bind(local)
     .execute(conn)
     .await
     .map_err(execute_error)?;

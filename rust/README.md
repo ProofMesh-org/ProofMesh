@@ -101,7 +101,11 @@ The migration command reads `PROOFMESH_DATABASE_URL` (falling back to
 empty schema directly to the current shape, applies missing ordered migrations,
 adopts legacy rows that predate checksums, and is a no-op when everything is
 already recorded. A schema-scoped advisory lock serializes the full operation.
-Use a direct or session-pooled connection. All ledger writes and ordinary DDL
+Use a direct or session-pooled connection. Bootstrap, preflight, and migration
+retry the session lock outside a transaction. This lets index validation finish
+even when it must wait for a competing lock probe's virtual transaction.
+Preflight starts its read-only transaction after obtaining the shared lock.
+All ledger writes and ordinary DDL
 share a transaction. An online index build can survive a failed transaction.
 
 [Migration 0043](../proofmesh/schema/sql/migrations/0043-leased-owner-index.sql)

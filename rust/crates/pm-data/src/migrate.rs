@@ -23,7 +23,7 @@ use pm_domain::{
     SCHEMA_MIGRATION_BASELINE_CHECKSUM, SCHEMA_MIGRATION_BASELINE_NAME,
     SCHEMA_MIGRATION_BASELINE_VERSION,
 };
-use session::{migration_session, schema_lock, scope_schema, SchemaLock};
+use session::{locked_session, SchemaLock};
 use sha2::{Digest, Sha256};
 use sqlx::{Connection, Row};
 use thiserror::Error;
@@ -89,16 +89,8 @@ pub async fn ensure_migration_schema_with_lock_timeout(
         .validate()
         .map_err(|error| MigrationError::InvalidBundle(error.to_string()))?;
 
-    let mut tx = admin.pool().begin().await.map_err(execute_error)?;
-    // Do not pin a transaction snapshot while waiting for an online build.
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-        .execute(&mut *tx)
-        .await
-        .map_err(execute_error)?;
-    if let Some(timeout_ms) = lock_timeout_ms {
-        set_local_lock_timeout(&mut tx, timeout_ms).await?;
-    }
-    schema_lock(&mut tx, SchemaLock::Bootstrap, schema).await?;
+    let mut conn = locked_session(admin, SchemaLock::Bootstrap(schema), lock_timeout_ms).await?;
+    let mut tx = conn.begin().await.map_err(execute_error)?;
     let exists: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = $1)",
     )
@@ -115,18 +107,6 @@ pub async fn ensure_migration_schema_with_lock_timeout(
             .map_err(execute_error)?;
     }
     tx.commit().await.map_err(execute_error)
-}
-
-async fn set_local_lock_timeout(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    timeout_ms: u32,
-) -> Result<(), MigrationError> {
-    sqlx::query("SELECT pg_catalog.set_config('lock_timeout', $1, true)")
-        .bind(format!("{timeout_ms}ms"))
-        .execute(&mut **tx)
-        .await
-        .map_err(execute_error)?;
-    Ok(())
 }
 
 /// Python-compatible migration fingerprint: `sha256(name + "\0" + sql)`.
@@ -274,19 +254,11 @@ pub async fn check_schema_migrations(
     lock_timeout_ms: u32,
 ) -> Result<(), MigrationError> {
     validate_schema_bundle(bundle)?;
-    let mut tx = pool
-        .begin_read_only()
-        .await
-        .map_err(|error| MigrationError::Connect(error.to_string()))?;
-    // Normal read transactions use REPEATABLE READ. A preflight needs a new
-    // snapshot for the ledger SELECT after waiting for any active migrator.
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-        .execute(&mut *tx)
+    let mut conn = locked_session(pool, SchemaLock::Check, Some(lock_timeout_ms)).await?;
+    let mut tx = conn
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .await
         .map_err(execute_error)?;
-    set_local_lock_timeout(&mut tx, lock_timeout_ms).await?;
-    let schema = scope_schema(&mut tx, true).await?;
-    schema_lock(&mut tx, SchemaLock::Check, &schema).await?;
     verify_ledger(&mut tx, bundle).await?;
     if lease_index::definition(bundle).is_some() {
         lease_index::verify(&mut tx).await?;
@@ -341,7 +313,7 @@ pub async fn prepare_lease_index(
     lock_timeout_ms: u32,
 ) -> Result<(), MigrationError> {
     validate_schema_bundle(bundle)?;
-    let mut conn = migration_session(pool, Some(lock_timeout_ms)).await?;
+    let mut conn = locked_session(pool, SchemaLock::Migrate, Some(lock_timeout_ms)).await?;
     lease_index::prepare(&mut conn, bundle, true).await?;
     Ok(())
 }
@@ -371,7 +343,7 @@ pub async fn apply_schema_migrations_with_lock_timeout(
 ) -> Result<MigrationApplyReport, MigrationError> {
     validate_schema_bundle(bundle)?;
 
-    let mut conn = migration_session(pool, lock_timeout_ms).await?;
+    let mut conn = locked_session(pool, SchemaLock::Migrate, lock_timeout_ms).await?;
     let prepared = lease_index::prepare(&mut conn, bundle, false).await?;
     let mut tx = conn.begin().await.map_err(execute_error)?;
 
