@@ -1228,6 +1228,7 @@ async fn tasks_and_dispatch_queue_coalesce_concurrent_bursts_with_zero_staleness
     let tiers = TierConfig {
         tier_overrides: Vec::new(),
         member_tier_overrides: member_overrides,
+        ..Default::default()
     };
     let TestHarness { service, .. } = build_service(repo.clone(), tiers, true, true);
 
