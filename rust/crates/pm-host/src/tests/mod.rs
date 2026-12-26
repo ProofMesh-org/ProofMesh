@@ -91,6 +91,7 @@ fn unwired_config() -> HostConfig {
         metacognition: false,
         client_artifacts_hosted: false,
         installer_origin: None,
+        installer_channel: None,
         build_commit: None,
         deployed_at: None,
         github_login: false,
