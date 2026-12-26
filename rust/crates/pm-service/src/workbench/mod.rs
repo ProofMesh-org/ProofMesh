@@ -460,22 +460,27 @@ impl<R: TaskRepository> WorkbenchService<R> {
             .await
             .map_err(DataError::into_domain)?
             .ok_or_else(|| DomainError::NotFound(task_id.into()))?;
+        // Match the participant boundary of MCP list_failure_history.
+        let include_failure_history = matches!(
+            auth.primary_role.as_deref(),
+            Some("prover" | "planner" | "admin")
+        );
         let nodes = self
             .repo
-            .list_task_nodes(task_id, now)
+            .list_workbench_nodes(task_id, now, include_failure_history)
             .await
             .map_err(DataError::into_domain)?;
         let paused_count = nodes
             .iter()
-            .filter(|n| {
+            .filter(|(n, _)| {
                 n.dispatch_paused && matches!(n.status.as_str(), "OPEN" | "LEASED" | "NEEDS_REPLAN")
             })
             .count();
         // Match the implicit MCP caller when the browser sends no agent_id.
         let draft_agent = auth.agent_id.as_ref().or(auth.member_id.as_ref());
-        let nodes: Vec<_>=nodes.iter().map(|n|{
-            let leased=n.status=="LEASED";
-            json!({
+        let nodes: Vec<_> = nodes.iter().map(|(n, history)| {
+            let leased = n.status == "LEASED";
+            let mut node = json!({
                 "draft_lease_matches":leased && draft_agent.is_some() && n.claimed_by.as_ref() == draft_agent,
                 "has_active_shared_children":n.has_active_shared_children,
                 "node_id":n.node_id,"parent_node_id":n.parent_node_id,"status":n.status,
@@ -486,7 +491,11 @@ impl<R: TaskRepository> WorkbenchService<R> {
                 "lease_epoch":leased.then_some(n.lease_epoch),
                 "lease_expires_at":n.lease_expires_at.filter(|_|leased),
                 "model_id":n.model_id,"model_family":n.model_family,"harness":n.harness,
-            })
+            });
+            if let Some(has_failures) = history.filter(|_| include_failure_history) {
+                node["has_failure_history"] = json!(has_failures);
+            }
+            node
         }).collect();
         let catalogue_paused = !t.dispatch_enabled && t.pause_reason.is_some();
         let mut view = json!({

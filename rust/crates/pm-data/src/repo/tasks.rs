@@ -62,6 +62,21 @@ pub trait TaskRepository: Send + Sync {
         now: f64,
     ) -> Result<Vec<NodeSummaryRecord>, DataError>;
 
+    /// The second field is absent when current-version failures were not read.
+    async fn list_workbench_nodes(
+        &self,
+        task_id: &str,
+        now: f64,
+        _include_failure_history: bool,
+    ) -> Result<Vec<(NodeSummaryRecord, Option<bool>)>, DataError> {
+        Ok(self
+            .list_task_nodes(task_id, now)
+            .await?
+            .into_iter()
+            .map(|node| (node, None))
+            .collect())
+    }
+
     async fn node_detail(
         &self,
         task_id: &str,
@@ -172,6 +187,41 @@ impl TaskRepository for PgRepositories {
         .await?;
         tx.commit().await?;
         Ok(value)
+    }
+
+    async fn list_workbench_nodes(
+        &self,
+        task_id: &str,
+        now: f64,
+        include_failure_history: bool,
+    ) -> Result<Vec<(NodeSummaryRecord, Option<bool>)>, DataError> {
+        // Read the flag in the same snapshot as the version. A bare EXISTS can
+        // become a hash of the entire cache under a generic prepared plan.
+        // Bound the lookup by (node_id, version) and stop at the first hit.
+        let sql = format!(
+            "SELECT n.*, CASE WHEN $4 THEN COALESCE((
+                 SELECT TRUE FROM negative_cache c
+                 WHERE c.node_id = n.node_id AND c.version = n.version LIMIT 1
+             ), FALSE) END AS has_failure_history
+             FROM ({NODES}) n ORDER BY n.task_id, n.seq"
+        );
+        let mut tx = self.pool.begin_read_only().await?;
+        let rows = sqlx::query(&sql)
+            .bind(now)
+            .bind([task_id].as_slice())
+            .bind(true)
+            .bind(include_failure_history)
+            .fetch_all(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        rows.iter()
+            .map(|row| {
+                Ok((
+                    NodeSummaryRecord::decode(row)?,
+                    row.try_get("has_failure_history")?,
+                ))
+            })
+            .collect()
     }
 
     async fn node_detail(
