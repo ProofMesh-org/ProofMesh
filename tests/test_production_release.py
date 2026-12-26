@@ -772,6 +772,92 @@ def test_host_migration_commits_previous_after_verification(tmp_path, monkeypatc
 
 
 @linux
+@pytest.mark.parametrize("failure", ["transient", "persistent", "nonzero"])
+def test_host_mcp_activation_retry(tmp_path, monkeypatch, activation_tree, capsys, failure):
+    from types import SimpleNamespace
+
+    target, _, history, old = activation_tree
+    before = _activation_links(tmp_path)
+    started = now = 100.0
+    calls = []
+    timeouts = []
+
+    def sleep(delay):
+        nonlocal now
+        calls.append(("sleep", delay))
+        now += delay
+
+    def run(command, **kwargs):
+        nonlocal now
+        if command[0] == "systemctl":
+            calls.append((command[1], (tmp_path / "host").resolve()))
+            return subprocess.CompletedProcess(command, 0)
+        assert command[:3] == ["runuser", "-u", "proofmesh-smoke"]
+        assert (tmp_path / "host-previous").resolve() == history
+        methods = [json.loads(line)["method"] for line in kwargs["input"].splitlines()]
+        assert methods == ["initialize", "tools/list"]
+        calls.append(("MCP", (tmp_path / "host").resolve()))
+        timeouts.append(kwargs["timeout"])
+        if failure == "nonzero" and len(timeouts) == 1:
+            raise subprocess.CalledProcessError(1, command)
+        if failure == "persistent" or len(timeouts) == 1:
+            now += kwargs["timeout"]
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"], output=b"private output")
+        tools = [{"name": name} for name in ("claim_node", "submit_proof", "get_verification_job")]
+        reply = '{"id":1,"result":{}}\n' + json.dumps({"id": 2, "result": {"tools": tools}})
+        return subprocess.CompletedProcess(command, 0, reply)
+
+    # Preserve the MCP response parser and activation transaction. No live probes or restarts.
+    monkeypatch.setattr(receive, "time", SimpleNamespace(monotonic=lambda: now, sleep=sleep))
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(receive, "verify", lambda component, path: receive.check_mcp(path))
+    expected = [("restart", target), ("MCP", target), ("sleep", 2), ("MCP", target)]
+    if failure == "persistent":
+        with pytest.raises(subprocess.TimeoutExpired):
+            receive.activate("host", target)
+        expected += [("restart", old), ("is-active", old)]
+        assert _activation_links(tmp_path) == before
+        assert now - started == 60
+    else:
+        receive.activate("host", target)
+        assert (tmp_path / "host").resolve() == target
+        assert (tmp_path / "host-previous").resolve() == old
+    assert calls == expected
+    assert timeouts == ([30, 30] if failure == "nonzero" else [30, 28])
+    diagnostics = capsys.readouterr().err
+    if failure != "nonzero":
+        assert "MCP" in diagnostics and "30.0s remaining" in diagnostics
+        assert "private output" not in diagnostics and str(receive.SMOKE_TOKEN) not in diagnostics
+
+
+@linux
+@pytest.mark.parametrize("elapsed, expected", [(30, ["MCP", 2]), (58, ["MCP"])])
+def test_mcp_timeout_skips_retry_without_time(tmp_path, monkeypatch, elapsed, expected):
+    from types import SimpleNamespace
+
+    now = 0
+    calls = []
+
+    def run(command, **kwargs):
+        nonlocal now
+        calls.append("MCP")
+        # Process cleanup can return control after the subprocess timeout.
+        now += elapsed
+        raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+    def sleep(delay):
+        nonlocal now
+        calls.append(delay)
+        now += 31  # The scheduler woke us after the deadline.
+
+    monkeypatch.setattr(receive, "time", SimpleNamespace(monotonic=lambda: now, sleep=sleep))
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(subprocess.TimeoutExpired):
+        receive.check_mcp(tmp_path)
+    assert calls == expected
+
+
+@linux
 def test_host_verify_checks_pure_rust_runtime_without_retired_compat_service(tmp_path, monkeypatch):
     sha = "a" * 40
     target = tmp_path / "releases" / sha

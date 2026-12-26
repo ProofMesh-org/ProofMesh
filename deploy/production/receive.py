@@ -25,6 +25,9 @@ SHA = re.compile("[a-f0-9]{40}")
 DIGEST = re.compile("[a-f0-9]{64}")
 MAX_RELEASE_BYTES = 512 * 1024**2
 RESERVE_BYTES = 4 * 1024**3
+MCP_TIMEOUT_SECONDS = 30
+MCP_BUDGET_SECONDS = 60
+MCP_RETRY_DELAY_SECONDS = 2
 CLIENT_FILES = ("client-bundle.json", "client.pyz", "client.pyz.sha256", "install.sh", "install.ps1")
 HOSTED_CHECKSUMS = ("client-bundle.json.sha256", "install.sh.sha256", "install.ps1.sha256")
 HOSTED_CLIENT_FILES = CLIENT_FILES + HOSTED_CHECKSUMS
@@ -276,6 +279,27 @@ def check_smoke_identity():
 
 
 def check_mcp(target):
+    # Retry only this read-only subprocess. Let a second timeout escape the
+    # general activation retry loop so it cannot incur ten full timeouts.
+    deadline = time.monotonic() + MCP_BUDGET_SECONDS
+    timeout = MCP_TIMEOUT_SECONDS
+    for attempt in (1, 2):
+        try:
+            _check_mcp_once(target, timeout=timeout)
+            break
+        except subprocess.TimeoutExpired:
+            remaining = deadline - time.monotonic()
+            print(f"public MCP handshake {attempt} timed out, {max(0, remaining):.1f}s remaining",
+                  file=sys.stderr)
+            if attempt == 2 or remaining <= MCP_RETRY_DELAY_SECONDS:
+                raise
+            time.sleep(MCP_RETRY_DELAY_SECONDS)
+            timeout = min(MCP_TIMEOUT_SECONDS, deadline - time.monotonic())
+            if timeout <= 0:
+                raise
+
+
+def _check_mcp_once(target, *, timeout):
     messages = [
         {"jsonrpc": "2.0", "id": i, "method": method, "params": {}}
         for i, method in enumerate(("initialize", "tools/list"), 1)
@@ -285,7 +309,7 @@ def check_mcp(target):
          target / "client/client.pyz", "mcp", "--url", PUBLIC + "/mcp",
          "--token-file", SMOKE_TOKEN],
         cwd="/", env={"PATH": "/usr/bin:/usr/sbin"}, text=True, capture_output=True,
-        input="".join(json.dumps(message) + "\n" for message in messages), timeout=30, check=True,
+        input="".join(json.dumps(message) + "\n" for message in messages), timeout=timeout, check=True,
     )
     responses = [json.loads(line) for line in proxy.stdout.splitlines()]
     results = {r["id"]: r["result"] for r in responses if "result" in r}
