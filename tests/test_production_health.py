@@ -2,6 +2,8 @@
 import hashlib
 import io
 import json
+from pathlib import Path
+import shutil
 import subprocess
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -12,6 +14,48 @@ from scripts import check_production_health as health
 
 def encoded(obj):
     return json.dumps(obj).encode()
+
+
+@unittest.skipUnless(shutil.which("jq"), "jq is required for the offline traffic report")
+class TrafficReportTests(unittest.TestCase):
+    def report(self, *rows):
+        script = Path(__file__).resolve().parents[1] / "deploy" / "mcp-traffic.jq"
+        lines = "\n".join(row if isinstance(row, str) else json.dumps(row) for row in rows)
+        result = subprocess.run(
+            ["jq", "-Rn", "-f", str(script)], input=lines, text=True,
+            capture_output=True, check=True, timeout=10,
+        )
+        self.assertNotIn("private-marker", result.stdout + result.stderr)
+        return json.loads(result.stdout)
+
+    def test_count_only_successful_post_bodies_for_compression_ratios(self):
+        row = dict(pm_route="mcp", pm_method="POST", pm_accept="gzip",
+                   pm_encoding="", status=200, size=80)
+        report = self.report(
+            row, dict(row, pm_encoding="gzip", size=20),
+            dict(row, pm_accept="identity", size=100),
+            dict(row, pm_encoding="private-marker", pm_accept="private-marker", size=50),
+            dict(row, status=429), dict(row, status=304, size=0), dict(row, size=0),
+            dict(row, pm_method="other"), dict(row, pm_route="tasks"),
+            {"pm_route": "mcp", "pm_encoding": "", "size": 90, "status": 200},
+            dict(row, size=-1), dict(row, status="private-marker"), '{"private-marker":',
+        )
+        self.assertEqual(report["post"], {"requests": 7, "bytes": 330})
+        self.assertEqual(report["success_body"], {"requests": 4, "bytes": 250})
+        self.assertEqual(report["unencoded_request_pct"], 50)
+        self.assertEqual(report["unencoded_byte_pct"], 72)
+        self.assertEqual(report["unknown_encoding"], {"requests": 1, "bytes": 50})
+        self.assertEqual(report["by_accept"]["gzip"]["unencoded"]["bytes"], 80)
+        self.assertEqual(report["by_accept"]["identity"]["success_body"]["requests"], 1)
+        self.assertEqual(report["by_accept"]["unknown"]["success_body"]["bytes"], 50)
+        self.assertEqual(report["invalid_lines"], 3)
+        for key in ("unknown_method", "other_method", "not_modified", "rate_limited"):
+            self.assertEqual(report[key], 1, key)
+
+    def test_no_samples_does_not_claim_zero_unencoded_traffic(self):
+        report = self.report()
+        self.assertIsNone(report["unencoded_request_pct"])
+        self.assertIsNone(report["unencoded_byte_pct"])
 
 
 class HealthTests(unittest.TestCase):

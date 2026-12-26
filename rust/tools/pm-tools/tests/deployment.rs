@@ -308,6 +308,10 @@ fn caddy_overrides_only_draft() {
 struct CaddyServer(std::process::Child);
 
 #[cfg(target_os = "linux")]
+#[path = "deployment/mcp_traffic.rs"]
+mod mcp_traffic;
+
+#[cfg(target_os = "linux")]
 impl Drop for CaddyServer {
     fn drop(&mut self) {
         let _ = self.0.kill();
