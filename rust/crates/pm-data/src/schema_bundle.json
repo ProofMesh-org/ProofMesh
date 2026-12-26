@@ -231,6 +231,18 @@
       "name": "replan-verification-jobs",
       "sql": "-- Migration 0040 (#1233): lease-free replan glue checks share the durable\n-- external queue. They only verify, never apply a proposal or mutate a lease.\nALTER TABLE external_verification_jobs\n    DROP CONSTRAINT IF EXISTS external_verification_jobs_operation_check;\nALTER TABLE external_verification_jobs\n    ADD CONSTRAINT external_verification_jobs_operation_check\n    CHECK (operation IN (\n        'submit_proof', 'verify_draft', 'submit_skeleton', 'submit_refinement',\n        'propose_replan', 'replan_node'\n    ));\n\n-- Polling moves updated_at independently of a dispatch. Keep the recovery\n-- claim separate so concurrent hosts cannot both resend a missing request.\nALTER TABLE external_verification_jobs\n    ADD COLUMN IF NOT EXISTS replan_resend_at DOUBLE PRECISION;\n",
       "checksum": "c1edcef965e0debd1bdf08f5393dbe1a2e233b018a33e5c134114079db8ed51a"
+    },
+    {
+      "version": 41,
+      "name": "leased-nodes-index",
+      "sql": "-- Gate checks need only leased nodes. Use the reclaimer's node_id order and\n-- leave lease_expires_at unindexed so expiry-only renewals remain HOT-eligible.\nCREATE INDEX IF NOT EXISTS nodes_leased_by_id\n    ON nodes(node_id) WHERE status = 'LEASED';\n",
+      "checksum": "555b272ece19f45428b336e64cbe12bdb76fecc32d3a3b560b48c4015e4d0eb8"
+    },
+    {
+      "version": 42,
+      "name": "claim-parent-indexes",
+      "sql": "-- Direct claims must also detect older cross-task references. Keep the\n-- task-leading indexes for task scans, edge uniqueness and reverse lookups.\n-- Exclude roots without indexing frequently updated lease status.\nCREATE INDEX IF NOT EXISTS nodes_by_parent\n    ON nodes(parent_node_id) WHERE parent_node_id IS NOT NULL;\nCREATE INDEX IF NOT EXISTS node_edges_by_parent\n    ON node_edges(parent_id);\n",
+      "checksum": "10af622e889a00b5a7f475b92c858e4e7459a6e74d644cbf20773475b66fc7a4"
     }
   ]
 }

@@ -103,6 +103,15 @@ adopts legacy rows that predate checksums, and is a no-op when everything is
 already recorded. The whole run is one transaction under the `schema_migrations`
 advisory lock, so concurrent migrators serialize.
 
+[Migration 0042](../proofmesh/schema/sql/migrations/0042-claim-parent-indexes.sql)
+builds parent lookup indexes on `nodes` and `node_edges` to check direct claims
+across legacy task boundaries. Each regular `CREATE INDEX` holds a `SHARE` lock
+on its table until the migration transaction commits or rolls back. Plan a
+[write pause](../docs/host-rollback.md) for both tables, including lease renewals,
+and measure build time, extra disk space and WAL on a representative copy.
+The existing task-first indexes still support task scans, edge uniqueness and
+reverse lookups.
+
 | Exit code | Meaning |
 |---|---|
 | `0` | Migrations applied or already up to date (no-op) |

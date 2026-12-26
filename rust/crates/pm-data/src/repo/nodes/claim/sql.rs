@@ -113,6 +113,8 @@ FROM tasks
 WHERE task_id = $1
 FOR SHARE";
 
+// Older links can point across tasks. Probe both parent indexes (0042)
+// without restricting children or edges to the locked parent's task.
 pub(super) const HAS_ACTIVE_CHILD: &str = "
 SELECT EXISTS(
     SELECT 1 FROM nodes

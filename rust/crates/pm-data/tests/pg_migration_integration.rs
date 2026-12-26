@@ -149,12 +149,15 @@ async fn run_contract(
     );
     assert_eq!(recorded[0], (0, "base-ddl".to_string(), String::new()));
 
-    // Base DDL + migrations 0001..0038 leave core tables (including
+    assert_claim_parent_indexes(&pool).await;
+
+    // Base DDL + all migrations leave core tables (including
     // internal_score_events per DEC-07 Option A and active failure_aggregates)
     // present and all retired legacy/verifier/patrol/outbox/exploration tables
     // dropped (including after a second migrate run).
     for relation in [
         "nodes",
+        "nodes_leased_by_id",
         "tasks",
         "schema_migrations",
         "runtime_settings",
@@ -595,11 +598,12 @@ async fn run_schema_bootstrap_contract(
         "retirement must preserve historical events and stop new gateway receipts"
     );
 
-    // Then upgrade through latest (0038) to verify node_event_outbox,
+    // Then upgrade through latest to verify node_event_outbox,
     // capture_verification_result, and exploration_* are dropped while
     // runtime_settings and internal_score_events remain intact.
     let report = apply_schema_migrations(&pool, bundle, 1237.).await.unwrap();
     assert_eq!(report.applied_versions, versions_after(bundle, 29));
+    assert_claim_parent_indexes(&pool).await;
     assert_gateway_capture_retired(&pool, None).await;
     assert_eq!(
         sqlx::query_as::<_, (String, i64)>(setting)
@@ -618,6 +622,33 @@ async fn run_schema_bootstrap_contract(
         "internal_score_events must be retained (DEC-07 Option A)"
     );
     pool.close().await;
+}
+
+async fn assert_claim_parent_indexes(pool: &PgPoolHandle) {
+    for (table, index, key, predicate) in [
+        (
+            "nodes",
+            "nodes_by_parent",
+            "parent_node_id",
+            Some("parent_node_id IS NOT NULL"),
+        ),
+        ("node_edges", "node_edges_by_parent", "parent_id", None),
+    ] {
+        let (first_key, filter): (String, Option<String>) = sqlx::query_as(
+            "SELECT pg_get_indexdef(indexrelid, 1, true),
+                    btrim(pg_get_expr(indpred, indrelid), '()')
+             FROM pg_index
+             WHERE indrelid = to_regclass($1) AND indexrelid = to_regclass($2)
+               AND indisready AND indisvalid AND indnkeyatts = 1",
+        )
+        .bind(table)
+        .bind(index)
+        .fetch_one(pool.pool())
+        .await
+        .unwrap_or_else(|err| panic!("missing or invalid index {index} on {table}: {err}"));
+        assert_eq!(first_key, key, "{index}");
+        assert_eq!(filter.as_deref(), predicate, "{index}");
+    }
 }
 
 async fn assert_gateway_capture_retired(
@@ -743,6 +774,17 @@ async fn run_legacy_repair_contract(
         .execute(pool.pool()).await.unwrap();
     sqlx::query("INSERT INTO nodes(node_id,task_id,statement,imports,status,version,claimed_by,lease_epoch,lease_expires_at,model_id,model_family,harness,harness_version) VALUES('repair_node','repair_task','True','[]','LEASED',3,'agent :session',7,9999999999,'model-x','family-x','codex','v1')")
         .execute(pool.pool()).await.unwrap();
+    // Historical agent suffixes can exceed a B-tree entry. Migration 0041
+    // must index this lease without imposing a new limit on claimed_by.
+    sqlx::query(
+        "INSERT INTO nodes(node_id,task_id,statement,imports,status,claimed_by,lease_epoch,lease_expires_at)
+         SELECT 'long_agent','repair_task','True','[]','LEASED',
+                'member:' || string_agg(md5(i::text), '' ORDER BY i), 1, 1234.5
+         FROM generate_series(1,256) AS ids(i)",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
     sqlx::query("INSERT INTO replan_proposals(proposal_id,task_id,target_node_id,proposer_member,child_specs,glue_proof,rationale,target_version,created_at) VALUES('repair_proposal','repair_task','repair_node','member','[]','by trivial','old version',2,1.0)")
         .execute(pool.pool()).await.unwrap();
     sqlx::query("INSERT INTO verifier_workers(worker_id,member_id,backend,last_heartbeat_at) VALUES('repair_worker','worker-owner','lean',1.0)")
@@ -781,7 +823,40 @@ async fn run_legacy_repair_contract(
     let session_count: i64 = sqlx::query_scalar("SELECT count(*) FROM contribution_sessions WHERE node_id='repair_node' AND lease_epoch=7 AND outcome='ACTIVE'")
         .fetch_one(pool.pool()).await.unwrap();
     assert_eq!(session_count, 1, "repair migration must be idempotent");
+    assert_leased_nodes_index(&pool, schema).await;
     pool.close().await;
+}
+
+async fn assert_leased_nodes_index(pool: &PgPoolHandle, schema: &str) {
+    use pm_data::{queue_channel_for_schema, LeaseReclaimer, PgRepositories};
+
+    // Check the physical key, predicate and absence of INCLUDE columns
+    // independently of the planner's cost estimates on this tiny fixture.
+    let valid: bool = sqlx::query_scalar(
+        "SELECT indisvalid AND indisready AND indnatts = 1
+             AND pg_get_indexdef(indexrelid, 1, false) = 'node_id'
+             AND pg_get_expr(indpred, indrelid) = '(status = ''LEASED''::text)'
+         FROM pg_index
+         WHERE indexrelid = 'nodes_leased_by_id'::regclass AND indrelid = 'nodes'::regclass",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert!(valid, "expected a partial index on leased node IDs only");
+
+    let repo = PgRepositories::new(pool.clone())
+        .with_notify_channel(queue_channel_for_schema(Some(schema)));
+    for (now, expected) in [(1234.0, 0), (1234.5, 1), (1235.0, 0)] {
+        let report = repo.reclaim_if_leader(now).await.unwrap();
+        assert!(report.acquired_lock);
+        assert_eq!(report.expired_nodes, expected);
+    }
+    let leased: Vec<String> =
+        sqlx::query_scalar("SELECT node_id FROM nodes WHERE status = 'LEASED'")
+            .fetch_all(pool.pool())
+            .await
+            .unwrap();
+    assert_eq!(leased, ["repair_node"]);
 }
 
 async fn run_task_pause_reason_contract(
