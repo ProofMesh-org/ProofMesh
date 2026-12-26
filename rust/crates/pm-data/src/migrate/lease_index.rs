@@ -27,10 +27,10 @@ pub(super) fn validate(bundle: &SchemaMigrationBundle) -> Result<(), MigrationEr
     Ok(())
 }
 
-#[derive(PartialEq)]
+#[derive(Debug, PartialEq)]
 enum State {
     Missing,
-    Invalid,
+    Invalid(i64),
     Ready,
 }
 
@@ -38,8 +38,8 @@ async fn state(conn: &mut PgConnection) -> Result<State, MigrationError> {
     // Compare the complete PG16 definition, including the relation, access
     // method, ordering, key, predicate and absence of INCLUDE/UNIQUE. A name
     // collision must never authorize a DROP, even on an invalid index.
-    let row: Option<(bool, bool)> = sqlx::query_as(
-        r#"SELECT COALESCE(i.indrelid = to_regclass('nodes')
+    let row: Option<(i64, bool, bool)> = sqlx::query_as(
+        r#"SELECT c.oid::bigint, COALESCE(i.indrelid = to_regclass('nodes')
                      AND pg_get_indexdef(i.indexrelid) = format(
                          'CREATE INDEX nodes_leased_by_owner ON %I.nodes USING btree ("left"(split_part(claimed_by, '':''::text, 1), 64)) WHERE (status = ''LEASED''::text)',
                          current_schema()), false),
@@ -54,12 +54,49 @@ async fn state(conn: &mut PgConnection) -> Result<State, MigrationError> {
     .map_err(execute_error)?;
     match row {
         None => Ok(State::Missing),
-        Some((true, true)) => Ok(State::Ready),
-        Some((true, false)) => Ok(State::Invalid),
-        Some((false, _)) => Err(MigrationError::Drift(
+        Some((_, true, true)) => Ok(State::Ready),
+        Some((oid, true, false)) => Ok(State::Invalid(oid)),
+        Some((_, false, _)) => Err(MigrationError::Drift(
             "0043: unexpected definition of nodes_leased_by_owner; inspect the existing object"
                 .into(),
         )),
+    }
+}
+
+async fn build_state(conn: &mut PgConnection) -> Result<State, MigrationError> {
+    let initial = state(conn).await?;
+    let State::Invalid(oid) = initial else {
+        return Ok(initial);
+    };
+    // An independent DBA build may expose an INVALID entry while
+    // it is still working. Never queue a DROP behind such a build.
+    let busy: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM pg_catalog.pg_locks
+         WHERE database=(SELECT oid FROM pg_catalog.pg_database WHERE datname=current_database())
+           AND relation='nodes'::regclass AND mode='ShareUpdateExclusiveLock'
+           AND granted AND pid IS DISTINCT FROM pg_backend_pid())",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(execute_error)?;
+    if busy {
+        return Err(MigrationError::Execute(
+            "0043: nodes is undergoing maintenance; retry after it finishes".into(),
+        ));
+    }
+
+    // The builder could have completed and released its lock between the
+    // catalog and lock probes. Use a new snapshot, reusing a finished index.
+    // An invalid replacement is not the object we inspected. Never drop it.
+    after_lock_probe(oid, state(conn).await?)
+}
+
+fn after_lock_probe(oid: i64, refreshed: State) -> Result<State, MigrationError> {
+    match refreshed {
+        State::Invalid(current) if current != oid => Err(MigrationError::Drift(
+            "0043: nodes_leased_by_owner changed during inspection; recheck maintenance".into(),
+        )),
+        current => Ok(current),
     }
 }
 
@@ -145,25 +182,9 @@ pub(super) async fn prepare(
         return Ok(false);
     }
 
-    match state(conn).await? {
+    match build_state(conn).await? {
         State::Ready => return Ok(true),
-        State::Invalid => {
-            // An independent DBA build may expose an INVALID entry while
-            // it is still working. Never queue a DROP behind such a build.
-            let busy: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT FROM pg_catalog.pg_locks
-                 WHERE database=(SELECT oid FROM pg_catalog.pg_database WHERE datname=current_database())
-                   AND relation='nodes'::regclass AND mode='ShareUpdateExclusiveLock'
-                   AND granted AND pid IS DISTINCT FROM pg_backend_pid())",
-            )
-            .fetch_one(&mut *conn)
-            .await
-            .map_err(execute_error)?;
-            if busy {
-                return Err(MigrationError::Execute(
-                    "0043: nodes is undergoing maintenance; retry after it finishes".into(),
-                ));
-            }
+        State::Invalid(_) => {
             sqlx::query("DROP INDEX CONCURRENTLY nodes_leased_by_owner")
                 .execute(&mut *conn)
                 .await
@@ -182,4 +203,18 @@ pub(super) async fn prepare(
         .map_err(execute_error)?;
     verify(conn).await?;
     Ok(true)
+}
+
+#[test]
+fn retry_respects_changes_during_the_lock_probe() {
+    assert_eq!(after_lock_probe(101, State::Ready), Ok(State::Ready));
+    assert_eq!(after_lock_probe(101, State::Missing), Ok(State::Missing));
+    assert_eq!(
+        after_lock_probe(101, State::Invalid(101)),
+        Ok(State::Invalid(101))
+    );
+    assert!(matches!(
+        after_lock_probe(101, State::Invalid(102)),
+        Err(MigrationError::Drift(_))
+    ));
 }
