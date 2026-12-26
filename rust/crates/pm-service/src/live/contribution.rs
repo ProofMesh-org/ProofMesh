@@ -496,6 +496,30 @@ mod tests {
     }
 
     #[test]
+    fn rollups_discount_splits_across_two_legacy_members_of_one_github_account() {
+        let raw = ContributionInputs {
+            nodes: vec![
+                node("r", None, "Ada:plan", "DECOMPOSED", "root"),
+                node("a", Some("r"), "Bo:slot", "VERIFIED", "P"),
+                node("b", Some("r"), "gh-1:slot", "VERIFIED", "Q"),
+            ],
+            ..Default::default()
+        };
+        let weights =
+            BTreeMap::from([("Ada", 5_600_000), ("Bo", 14_000_000), ("gh-1", 14_000_000)]);
+        assert_eq!(settlement_weights(&raw.nodes).unwrap(), weights);
+        let rollups = BTreeMap::from([("Ada".into(), "gh-1".into()), ("Bo".into(), "gh-1".into())]);
+        let full = aggregate(&raw, &rollups, &BTreeSet::new(), &[], Boards::Full).unwrap();
+        let rows = full.leaderboards["members"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["member"], "gh-1");
+        assert_eq!(rows[0]["verified_leaves"], 2);
+        assert_eq!(rows[0]["accepted_decompositions"], 1);
+        assert_eq!(rows[0]["total_score"], 29.4);
+        assert_eq!(settlement_weights(&raw.nodes).unwrap(), weights);
+    }
+
+    #[test]
     fn rollups_match_exact_member_keys_after_removing_agent_suffixes() {
         let raw = ContributionInputs {
             nodes: vec![

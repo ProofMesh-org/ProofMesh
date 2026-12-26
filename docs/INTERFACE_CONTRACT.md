@@ -324,7 +324,7 @@ MCP 侧：-32600 Invalid Request；-32602 参数错误；-32003 角色越权或�
 
 - `GET /api/health` → `{"ok":true,"version":"4.2.1","api_mode":"headless","database_backend":"postgresql","backend":"lean","verifier_mode":"remote","roles":["planner"],"role":"planner","member_id":null,"planner_can_approve_replan":true}`（非 planner/admin 角色省略 `planner_can_approve_replan`）
 - `GET /api/leaderboard` → `{"tasks_total":0,"tasks_merged":0,"members":[],"models":[],"harnesses":[],"scoring_formula":"<text>","leaderboard_markdown":"<markdown>"}`
-  - 仅当运维启用[历史贡献归并](CONTRIBUTION_ROLLUPS.md)且复核快照仍匹配时，HTTP、MCP 与实时看板按复核后的身份重算贡献。响应不含归并清单。登录、在线身份、任务署名和结算仍取原记录。
+  - 仅当运维启用[历史贡献归并](CONTRIBUTION_ROLLUPS.md)且复核快照仍匹配时，HTTP、MCP 与实时看板按复核后的身份重算贡献。多个旧成员可逐项审核后归到同一 GitHub 成员。响应不含归并清单。登录、在线身份、任务署名和结算仍取原记录。
 - `GET /api/cluster/live` → `{"model_tiers_summary":{"sources":[…],"labels":{…},"descriptions":{…}},…}`
 
 ### 8.1 管理端点（真实抓包，admin bearer；token 已脱敏）

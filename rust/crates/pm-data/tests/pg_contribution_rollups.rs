@@ -120,6 +120,123 @@ async fn exact_history_is_display_only_and_new_contributions_need_fresh_review()
 }
 
 #[tokio::test]
+async fn revoked_legacy_sources_share_a_target_but_expire_independently() {
+    let Some((dsn, schema, pool, repo)) = fixture().await else {
+        return;
+    };
+    sqlx::raw_sql(
+        "UPDATE nodes SET contributor='old-' || node_id || ':agent' WHERE node_id IN ('leaf','other');
+         UPDATE contribution_sessions SET member_key='old-' || node_id, agent_id='old-' || node_id || ':agent';
+         INSERT INTO member_tokens(token_id,token_hash,token_hint,member_id,role,created_at,revoked_at)
+             VALUES ('tok_012345abcdef','one','unused','old-leaf','prover',50,90),
+                    ('tok_abcdef012345','two','unused','old-other','prover',50,95);
+         CREATE FUNCTION reject_auth_write() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN RAISE EXCEPTION 'unexpected write to %', TG_TABLE_NAME; END; $$;
+         CREATE TRIGGER no_writes BEFORE INSERT OR UPDATE OR DELETE ON github_members
+             FOR EACH STATEMENT EXECUTE FUNCTION reject_auth_write();
+         CREATE TRIGGER no_writes BEFORE INSERT OR UPDATE OR DELETE ON member_tokens
+             FOR EACH STATEMENT EXECUTE FUNCTION reject_auth_write();",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    let mut approvals = Vec::new();
+    let mut expected = BTreeMap::new();
+    for (source, ticket) in [("old-leaf", "OPS-124"), ("old-other", "OPS-125")] {
+        let same_name = repo.preview_contribution_rollup(source, 42, ticket).await;
+        assert!(same_name.is_err());
+        let preview = repo
+            .preview_legacy_token_rollup(source, 42, "gh-42", ticket)
+            .await
+            .unwrap();
+        assert_eq!(preview["node_count"], 1);
+        assert_eq!(preview["session_count"], 1);
+        assert_eq!(preview["approval"]["review_ref"], ticket);
+        approvals.push(preview["approval"].clone());
+        expected.insert(source.to_owned(), "gh-42".to_owned());
+    }
+    let rollups = ContributionRollups::parse(&json!(approvals).to_string()).unwrap();
+    let approved = repo.clone().with_contribution_rollups(rollups);
+    let original = projections(&repo).await;
+    for (before, after) in original.into_iter().zip(projections(&approved).await) {
+        assert_eq!(after.contribution_rollups.by_member, expected);
+        assert_eq!(before.contributions, after.contributions);
+    }
+    sqlx::query("UPDATE contribution_sessions SET active_seconds=5 WHERE node_id='leaf'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    expected.remove("old-leaf");
+    for raw in projections(&approved).await {
+        assert_eq!(raw.contribution_rollups.by_member, expected);
+    }
+    pool.close().await;
+    test_schema::drop(&dsn, &schema).await;
+}
+
+#[tokio::test]
+async fn token_rollup_requires_exact_revoked_legacy_id_and_unambiguous_github_target() {
+    let Some((dsn, schema, pool, repo)) = fixture().await else {
+        return;
+    };
+    let preview = || repo.preview_legacy_token_rollup("Ada", 42, "Main", "OPS-126");
+    sqlx::query("UPDATE github_members SET login='Main',member_id='Main' WHERE github_id=42")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    assert!(preview().await.is_err());
+    sqlx::raw_sql(
+        "INSERT INTO member_tokens(token_id,token_hash,token_hint,member_id,role,created_at,revoked_at,expires_at)
+             VALUES ('pat_012345abcdef','pat','tok_012345abcdef','Ada','prover',50,90,NULL),
+                    ('tok_012345ABCDEf','case','hint','Ada','prover',50,90,NULL),
+                    ('tok_012345abcde','short','hint','Ada','prover',50,90,NULL),
+                    ('tok_012345abcdef','other','hint','ada','prover',50,90,NULL),
+                    ('tok_123456abcdef','expired','hint','Ada','prover',50,NULL,90);",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    assert!(preview().await.is_err());
+    sqlx::query("UPDATE member_tokens SET revoked_at=95 WHERE token_id='tok_123456abcdef'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    let approval = preview().await.unwrap()["approval"].clone();
+    assert_eq!(approval["legacy_token_target"], "Main");
+    assert!(!approval.to_string().contains("tok_123456abcdef"));
+    let rollups = ContributionRollups::parse(&json!([approval]).to_string()).unwrap();
+    let approved = repo.clone().with_contribution_rollups(rollups);
+    let raw = approved.leaderboard_projection(100., 10.).await.unwrap();
+    assert_eq!(raw.contribution_rollups.by_member["Ada"], "Main");
+    sqlx::query("UPDATE member_tokens SET revoked_at=96 WHERE token_id='tok_123456abcdef'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    assert_ne!(preview().await.unwrap()["approval"], approval);
+    for raw in projections(&approved).await {
+        assert!(raw.contribution_rollups.by_member.is_empty());
+    }
+    sqlx::query("UPDATE member_tokens SET revoked_at=95 WHERE token_id='tok_123456abcdef'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    for block in [
+        "UPDATE github_members SET login='Other' WHERE github_id=42",
+        r#"UPDATE github_members SET login='Main' WHERE github_id=42;
+           INSERT INTO github_members(github_id,login,member_id,roles,joined_at)
+           VALUES (43,'mAIN','gh-43','["prover"]',45)"#,
+    ] {
+        sqlx::raw_sql(block).execute(pool.pool()).await.unwrap();
+        assert!(preview().await.is_err(), "{block}");
+        for raw in projections(&approved).await {
+            assert!(raw.contribution_rollups.by_member.is_empty(), "{block}");
+        }
+    }
+    pool.close().await;
+    test_schema::drop(&dsn, &schema).await;
+}
+
+#[tokio::test]
 async fn conflicting_accounts_and_active_sources_block_preview_and_existing_approval() {
     let Some((dsn, schema, pool, repo)) = fixture().await else {
         return;
