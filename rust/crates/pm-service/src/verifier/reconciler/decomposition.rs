@@ -4,7 +4,8 @@ use super::{
 };
 use crate::verifier::{
     assembly::{
-        assemble_glue_obligation, assemble_leaf_obligation, specialize_glue, AssembledLeanLeaf,
+        assemble_glue_obligation, assemble_leaf_obligation, check_projected_task_bytes,
+        specialize_glue, AssembledLeanLeaf,
     },
     client::{VerifierLeanPayload, VerifierRequestEnvelope},
     is_lean_l1_capability, McpDecompositionDispatchInput, McpDecompositionOutcome,
@@ -548,6 +549,22 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             &req.glue_proof,
             &req.glue_helpers,
             input.submitted_imports.as_deref(),
+        )?;
+        let other_bytes = self
+            .repo
+            .task_other_fragment_bytes(&ctx.leaf.task_id, std::slice::from_ref(&ctx.leaf.node_id))
+            .await
+            .map_err(DataError::into_domain)?;
+        let new_children_bytes: usize = req
+            .children
+            .iter()
+            .fold(0usize, |acc, c| acc.saturating_add(c.statement.len()));
+        check_projected_task_bytes(
+            &ctx.leaf.task_id,
+            other_bytes,
+            ctx.leaf.statement.len().saturating_add(new_children_bytes),
+            req.glue_proof.len(),
+            req.glue_helpers.len(),
         )?;
         let effective_imports: Vec<String> = assembled.effective_imports.iter().cloned().collect();
 

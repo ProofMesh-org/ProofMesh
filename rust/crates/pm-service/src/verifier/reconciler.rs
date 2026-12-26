@@ -797,7 +797,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
         )?;
         let other_bytes = self
             .repo
-            .task_other_fragment_bytes(&ctx.task_id, &ctx.node_id)
+            .task_other_fragment_bytes(&ctx.task_id, std::slice::from_ref(&ctx.node_id))
             .await
             .map_err(DataError::into_domain)?;
         check_projected_task_bytes(

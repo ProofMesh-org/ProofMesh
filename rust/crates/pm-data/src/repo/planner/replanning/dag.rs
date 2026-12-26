@@ -160,7 +160,7 @@ fn domain_to_data(err: DomainError) -> DataError {
 pub(crate) async fn preflight_replan_structure(
     repo: &PgRepositories,
     req: &ReplanPreflightRequest,
-) -> Result<(), DataError> {
+) -> Result<Vec<String>, DataError> {
     reject_duplicate_ids("keep_children", &req.keep_children).map_err(domain_to_data)?;
     reject_duplicate_ids("shared_child_ids", &req.shared_child_ids).map_err(domain_to_data)?;
     let children = dedup_children(&req.children);
@@ -347,7 +347,7 @@ pub(crate) async fn preflight_replan_structure(
     .map_err(domain_to_data)?;
 
     tx.commit().await?;
-    Ok(())
+    Ok(prune_ids)
 }
 
 /// Marks a `PENDING` proposal `SUPERSEDED` if its target node is `PRUNED` /

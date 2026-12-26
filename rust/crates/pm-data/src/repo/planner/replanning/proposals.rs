@@ -181,9 +181,10 @@ pub(crate) async fn insert_replan_proposal(
         ));
     }
 
-    // Lock task row `FOR SHARE` after node locks (`nodes -> tasks` hierarchy).
+    // Lock task row `FOR UPDATE` after node locks (`nodes -> tasks` hierarchy)
+    // to serialize same-proposer deduplication and pending-proposal cap checks.
     let task_status: String =
-        sqlx::query_scalar("SELECT status FROM tasks WHERE task_id = $1 FOR SHARE")
+        sqlx::query_scalar("SELECT status FROM tasks WHERE task_id = $1 FOR UPDATE")
             .bind(&task_id)
             .fetch_optional(&mut *tx)
             .await

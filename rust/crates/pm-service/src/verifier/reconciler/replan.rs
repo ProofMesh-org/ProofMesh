@@ -3,7 +3,7 @@
 mod jobs;
 use super::{contract_identifier, ExternalVerifierBridge};
 use crate::verifier::{
-    assembly::assemble_glue_obligation,
+    assembly::{assemble_glue_obligation, check_projected_task_bytes},
     client::{TrustedJobStatus, VerifierLeanPayload, VerifierRequestEnvelope},
     is_lean_l1_capability, ReplanGlueVerifyInput, ReplanGlueVerifyOutcome,
 };
@@ -122,7 +122,8 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         }
 
         // Read-only structural & DAG preflight before spending external Lean compute.
-        self.repo
+        let prune_ids = self
+            .repo
             .preflight_replan(&ReplanPreflightRequest {
                 target_node_id: input.target_node_id.clone(),
                 keep_children: input.keep_children.clone(),
@@ -201,6 +202,25 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             &input.glue_proof,
             &input.glue_helpers,
             None,
+        )?;
+        let mut excluded_ids = Vec::with_capacity(1 + prune_ids.len());
+        excluded_ids.push(ctx.leaf.node_id.clone());
+        excluded_ids.extend(prune_ids);
+        let other_bytes = self
+            .repo
+            .task_other_fragment_bytes(&ctx.leaf.task_id, &excluded_ids)
+            .await
+            .map_err(DataError::into_domain)?;
+        let new_children_bytes: usize = input
+            .children
+            .iter()
+            .fold(0usize, |acc, c| acc.saturating_add(c.statement.len()));
+        check_projected_task_bytes(
+            &ctx.leaf.task_id,
+            other_bytes,
+            ctx.leaf.statement.len().saturating_add(new_children_bytes),
+            input.glue_proof.len(),
+            input.glue_helpers.len(),
         )?;
         let effective_imports: Vec<String> = assembled.effective_imports.iter().cloned().collect();
         let context_digest = ctx.replan_context_digest()?;

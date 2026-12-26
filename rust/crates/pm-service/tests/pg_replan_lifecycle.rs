@@ -553,6 +553,12 @@ async fn full_native_replan_proposal_and_child_preserving_execution_lifecycle() 
         .unwrap()
         .to_string();
 
+    // Background reclaim running between propose and approve MUST keep
+    // version-matching PENDING proposals targeting DECOMPOSED nodes.
+    pm_data::LeaseReclaimer::reclaim_if_leader(&repo, 106.5)
+        .await
+        .unwrap();
+
     // `replan_node(action="list")` returns full proposal details.
     let list_resp = call_tool(
         &service,
@@ -1471,12 +1477,11 @@ async fn proposal_dedup_caps_and_stale_reclaim_bound_backlog() {
     let planner_tools = Arc::new(
         RepositoryPlannerTools::new(repo.clone(), "lean").with_external_verifier(bridge.clone()),
     );
-    let service = McpService::new(
-        repo.clone(),
-        McpConfig::default()
-            .with_planner_tools(planner_tools)
-            .with_external_verifier(bridge),
-    );
+    let mut cfg = McpConfig::default()
+        .with_planner_tools(planner_tools)
+        .with_external_verifier(bridge);
+    cfg.native_decomposition = true;
+    let service = McpService::new(repo.clone(), cfg);
     let prover_for = |member: &str| {
         McpSession::from_auth(AuthContext {
             member_id: Some(member.into()),
@@ -1556,6 +1561,294 @@ async fn proposal_dedup_caps_and_stale_reclaim_bound_backlog() {
             .await
             .unwrap();
     assert_eq!(stale_status, "SUPERSEDED");
+
+    pool.close().await;
+    cleanup.finish().await;
+}
+
+#[tokio::test]
+async fn concurrent_proposals_respect_per_node_cap_and_same_proposer_dedup() {
+    let Some((pool, cleanup)) = fixture().await else {
+        return;
+    };
+    let repo = PgRepositories::new(pool.clone());
+    sqlx::raw_sql(
+        r#"INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,owner_planner)
+           VALUES ('t-race','Demo.Race','True','[]','lean','Lead');
+           INSERT INTO nodes(task_id,node_id,version,status,statement,imports)
+           VALUES ('t-race','n_cap',1,'NEEDS_REPLAN','True','[]'),
+                  ('t-race','n_same',1,'NEEDS_REPLAN','True','[]');"#,
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+
+    let api = Arc::new(MockTrustedApi::passing());
+    let bridge = Arc::new(ExternalVerifierBridge::new(repo.clone(), api));
+    let planner_tools = Arc::new(
+        RepositoryPlannerTools::new(repo.clone(), "lean").with_external_verifier(bridge.clone()),
+    );
+    let service = Arc::new(McpService::new(
+        repo.clone(),
+        McpConfig::default()
+            .with_planner_tools(planner_tools)
+            .with_external_verifier(bridge),
+    ));
+
+    let make_session = |member: &str| {
+        McpSession::from_auth(AuthContext {
+            member_id: Some(member.into()),
+            primary_role: Some("prover".into()),
+            roles: BTreeSet::from(["prover".to_string()]),
+            ..Default::default()
+        })
+    };
+
+    // Seed 4 pending proposals on `n_cap` (limit is 5).
+    for (idx, member) in [(1, "m1"), (2, "m2"), (3, "m3"), (4, "m4")] {
+        let sess = make_session(member);
+        let resp = call_tool(
+            &service,
+            &sess,
+            "replan_node",
+            json!({
+                "action": "propose",
+                "node_id": "n_cap",
+                "child_specs": [{"node_id": format!("c_seed_{idx}"), "statement": "True"}],
+                "glue_proof": format!("exact c_seed_{idx}"),
+                "rationale": "seed"
+            }),
+            100.0 + idx as f64,
+        )
+        .await;
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+    }
+
+    // Two distinct proposers race for the 5th and final slot concurrently.
+    let s5 = make_session("m5");
+    let s6 = make_session("m6");
+    let svc_a = service.clone();
+    let svc_b = service.clone();
+    let (r5, r6) = tokio::join!(
+        call_tool(
+            &svc_a,
+            &s5,
+            "replan_node",
+            json!({
+                "action": "propose",
+                "node_id": "n_cap",
+                "child_specs": [{"node_id": "c_race_5", "statement": "True"}],
+                "glue_proof": "exact c_race_5",
+                "rationale": "race 5"
+            }),
+            110.0,
+        ),
+        call_tool(
+            &svc_b,
+            &s6,
+            "replan_node",
+            json!({
+                "action": "propose",
+                "node_id": "n_cap",
+                "child_specs": [{"node_id": "c_race_6", "statement": "True"}],
+                "glue_proof": "exact c_race_6",
+                "rationale": "race 6"
+            }),
+            110.0,
+        )
+    );
+    let ok_count = [r5, r6]
+        .iter()
+        .filter(|r| r["result"]["isError"] == false)
+        .count();
+    assert_eq!(
+        ok_count, 1,
+        "exactly one concurrent 5th proposal must succeed"
+    );
+    let cap_pending: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM replan_proposals WHERE target_node_id = 'n_cap' AND status = 'PENDING'",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(cap_pending, 5);
+
+    // Two concurrent proposals from the same proposer on `n_same` must leave strictly 1 PENDING.
+    let sa1 = make_session("alice");
+    let sa2 = make_session("alice");
+    let svc_c = service.clone();
+    let svc_d = service.clone();
+    let (ra1, ra2) = tokio::join!(
+        call_tool(
+            &svc_c,
+            &sa1,
+            "replan_node",
+            json!({
+                "action": "propose",
+                "node_id": "n_same",
+                "child_specs": [{"node_id": "c_alice_1", "statement": "True"}],
+                "glue_proof": "exact c_alice_1",
+                "rationale": "rev 1"
+            }),
+            120.0,
+        ),
+        call_tool(
+            &svc_d,
+            &sa2,
+            "replan_node",
+            json!({
+                "action": "propose",
+                "node_id": "n_same",
+                "child_specs": [{"node_id": "c_alice_2", "statement": "True"}],
+                "glue_proof": "exact c_alice_2",
+                "rationale": "rev 2"
+            }),
+            120.0,
+        )
+    );
+    assert_eq!(ra1["result"]["isError"], false, "{ra1}");
+    assert_eq!(ra2["result"]["isError"], false, "{ra2}");
+    let same_pending: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM replan_proposals WHERE target_node_id = 'n_same' AND status = 'PENDING'",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(same_pending, 1);
+
+    pool.close().await;
+    cleanup.finish().await;
+}
+
+#[tokio::test]
+async fn glue_decomposition_and_replan_enforce_2mib_limit_and_deduct_pruned_nodes() {
+    let Some((pool, cleanup)) = fixture().await else {
+        return;
+    };
+    let repo = PgRepositories::new(pool.clone());
+    let big_body = format!("by\n  -- {}\n  trivial", "a".repeat(1_900_000));
+    sqlx::query(
+        "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,owner_planner)
+         VALUES ('t-size','Demo.Size','True','[]','lean','Lead'),
+                ('t-shrink','Demo.Shrink','True','[]','lean','Lead')",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO nodes(task_id,node_id,parent_node_id,version,status,statement,imports,verified_body,claimed_by,lease_expires_at,lease_epoch)
+         VALUES ('t-size','sz_root',NULL,1,'DECOMPOSED','True','[]',NULL,NULL,NULL,0),
+                ('t-size','sz_big','sz_root',1,'VERIFIED','True','[]',$1,NULL,NULL,0),
+                ('t-size','sz_leaf','sz_root',1,'LEASED','1 + 1 = 2','[]',NULL,'Ada:1',500.0,1),
+                ('t-shrink','sh_root',NULL,1,'DECOMPOSED','True','[]',NULL,NULL,NULL,0),
+                ('t-shrink','sh_old_big','sh_root',1,'VERIFIED','True','[]',$1,NULL,NULL,0)",
+    )
+    .bind(&big_body)
+    .execute(pool.pool())
+    .await
+    .unwrap();
+
+    let api = Arc::new(MockTrustedApi::passing());
+    let bridge = Arc::new(ExternalVerifierBridge::new(repo.clone(), api.clone()));
+    let planner_tools = Arc::new(
+        RepositoryPlannerTools::new(repo.clone(), "lean").with_external_verifier(bridge.clone()),
+    );
+    let mut cfg = McpConfig::default()
+        .with_planner_tools(planner_tools)
+        .with_external_verifier(bridge);
+    cfg.native_decomposition = true;
+    let service = McpService::new(repo.clone(), cfg);
+    let prover = McpSession::from_auth(AuthContext {
+        member_id: Some("Ada".into()),
+        primary_role: Some("prover".into()),
+        roles: BTreeSet::from(["prover".to_string()]),
+        ..Default::default()
+    });
+
+    let heavy_glue = format!("by\n  -- {}\n  exact c_over", "b".repeat(250_000));
+    let before_enqueues = api.enqueue_count();
+
+    // 1. Decomposition glue pushing task over 2 MiB fails before enqueueing.
+    let decomp_over = call_tool(
+        &service,
+        &prover,
+        "decompose_node",
+        json!({
+            "mode": "refinement",
+            "node_id": "sz_leaf",
+            "agent_id": "Ada:1",
+            "lease_epoch": 1,
+            "submission_id": "sub_decomp_over",
+            "child_specs": [
+                {"node_id": "c_over", "statement": "0 + 2 = 2"},
+                {"node_id": "c_over_2", "statement": "2 = 2"}
+            ],
+            "glue_proof": heavy_glue
+        }),
+        100.0,
+    )
+    .await;
+    assert_eq!(decomp_over["result"]["isError"], true, "{decomp_over}");
+    assert!(
+        decomp_over["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("2 MiB"),
+        "{decomp_over}"
+    );
+    assert_eq!(
+        api.enqueue_count(),
+        before_enqueues,
+        "oversized decomposition glue must never enqueue to external verifier"
+    );
+
+    // 2. Replan glue pushing task over 2 MiB (where `sz_big` survives) fails before enqueueing.
+    let replan_over = call_tool(
+        &service,
+        &prover,
+        "replan_node",
+        json!({
+            "action": "propose",
+            "node_id": "sz_leaf",
+            "child_specs": [{"node_id": "c_over", "statement": "True"}],
+            "glue_proof": heavy_glue,
+            "rationale": "oversized replan"
+        }),
+        101.0,
+    )
+    .await;
+    assert_eq!(replan_over["result"]["isError"], true, "{replan_over}");
+    assert!(
+        replan_over["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("2 MiB"),
+        "{replan_over}"
+    );
+    assert_eq!(
+        api.enqueue_count(),
+        before_enqueues,
+        "oversized replan glue must never enqueue to external verifier"
+    );
+
+    // 3. Replan pruning the 1.9 MiB child (`sh_old_big`) deducts its bytes so shrinking succeeds.
+    let shrink_ok = call_tool(
+        &service,
+        &prover,
+        "replan_node",
+        json!({
+            "action": "propose",
+            "node_id": "sh_root",
+            "keep_children": [],
+            "child_specs": [{"node_id": "sh_small", "statement": "True"}],
+            "glue_proof": "by exact sh_small",
+            "rationale": "replace oversized child with compact split"
+        }),
+        102.0,
+    )
+    .await;
+    assert_eq!(shrink_ok["result"]["isError"], false, "{shrink_ok}");
+    assert_eq!(api.enqueue_count(), before_enqueues + 1);
 
     pool.close().await;
     cleanup.finish().await;

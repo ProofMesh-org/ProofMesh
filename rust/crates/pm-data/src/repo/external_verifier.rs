@@ -31,14 +31,17 @@ pub trait ExternalVerifierRepository: Send + Sync {
         shared_child_ids: &[String],
     ) -> Result<Option<DecompositionVerificationContext>, DataError>;
 
-    async fn preflight_replan(&self, _req: &ReplanPreflightRequest) -> Result<(), DataError> {
-        Ok(())
+    async fn preflight_replan(
+        &self,
+        _req: &ReplanPreflightRequest,
+    ) -> Result<Vec<String>, DataError> {
+        Ok(Vec::new())
     }
 
     async fn task_other_fragment_bytes(
         &self,
         _task_id: &str,
-        _exclude_node_id: &str,
+        _exclude_node_ids: &[String],
     ) -> Result<usize, DataError> {
         Ok(0)
     }
@@ -260,7 +263,7 @@ impl ExternalVerifierRepository for PgRepositories {
     async fn task_other_fragment_bytes(
         &self,
         task_id: &str,
-        exclude_node_id: &str,
+        exclude_node_ids: &[String],
     ) -> Result<usize, DataError> {
         let mut tx = self.pool.begin_read_only().await?;
         let bytes: i64 = sqlx::query_scalar(
@@ -276,14 +279,14 @@ impl ExternalVerifierRepository for PgRepositories {
                      FROM nodes n
                      WHERE n.task_id = t.task_id
                        AND n.status IN ('VERIFIED', 'DECOMPOSED')
-                       AND n.node_id <> $2
+                       AND NOT (n.node_id = ANY($2))
                  ), 0)
              )::bigint
              FROM tasks t
              WHERE t.task_id = $1",
         )
         .bind(task_id)
-        .bind(exclude_node_id)
+        .bind(exclude_node_ids)
         .fetch_optional(&mut *tx)
         .await?
         .unwrap_or(0);
@@ -291,7 +294,10 @@ impl ExternalVerifierRepository for PgRepositories {
         Ok(bytes.max(0) as usize)
     }
 
-    async fn preflight_replan(&self, req: &ReplanPreflightRequest) -> Result<(), DataError> {
+    async fn preflight_replan(
+        &self,
+        req: &ReplanPreflightRequest,
+    ) -> Result<Vec<String>, DataError> {
         super::planner::replanning::dag::preflight_replan_structure(self, req).await
     }
 

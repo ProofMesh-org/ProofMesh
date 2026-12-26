@@ -138,7 +138,7 @@ WITH stale AS (
     WHERE rp.status = 'PENDING'
       AND (
           n.node_id IS NULL
-          OR n.status IN ('VERIFIED', 'DECOMPOSED', 'PRUNED')
+          OR n.status IN ('VERIFIED', 'PRUNED')
           OR n.version <> rp.target_version
       )
     ORDER BY rp.proposal_id
