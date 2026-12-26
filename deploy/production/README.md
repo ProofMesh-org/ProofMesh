@@ -7,7 +7,7 @@ Host 构建还会按同一 Verifier 锁定产出独立的[五档受信验证服�
 ## 准备一次发布
 
 1. 订好 Engine 版本，核对 `pyproject.toml`、`rust/Cargo.toml`、`Cargo.lock` 和 `rust/crates/pm-domain/src/lib.rs` 的 `HOST_VERSION`（与 `plan.py` 校验一致）。使用新的稳定版本。发布 PR 会拒绝版本分歧、倒退和指向其他提交的标签。
-2. 需要更新用户侧 Worker 时，同步更新 deploy/verifier/release-tag、Engine 和 Client 两份 Compose。未换标签时两个架构都拉取既有镜像测试。换标签时用同一份 release Worker 构建并验收不可变 `participant-v3.x.y` 镜像，确认健康后再通过 `participant-v3.yml` 提升唯一稳定别名 `:participant-v3`（旧 `:participant-v1` 别名已退役）。Web 或 Client 没有改动时保留对应提交。
+2. 需要更新用户侧 Worker 时，同步更新 deploy/verifier/release-tag、Engine 和 Client 两份 Compose。计划阶段匿名读取 Latest Release 的 `release.json` 和目标镜像索引。已有镜像按同一索引摘要在两个架构上测试。确认新标签缺失时，两个架构用本次 release Worker 构建并验收，即使引入标签的上一次推送已被跳过。确认健康后再通过 `participant-v3.yml` 提升唯一稳定别名 `:participant-v3`（旧 `:participant-v1` 别名已退役）。Web 或 Client 没有改动时保留对应提交。
 3. 核对预发站的设备登录和草稿回执。发布 PR 在两个原生架构上检查稳定版 Client 安装包、Compose、真实 Lean、Mathlib 和 PostgreSQL。amd64 使用待上线的静态 Host，arm64 使用同一提交的原生 Host。CI 里的 GitHub 会话由夹具创建。
 4. 合并后重新检查最终 main 提交。Production 调用核心和 Rust CI，发布任务串行执行。生产接收器先备份数据库，切换 Host，检查运行进程、回环、公网和候选 Client 的只读 MCP 握手。随后用 GitHub App 快进 Client v3-dist，逐个比对五个公开下载，再切换 /client/v3/ 镜像和 Web，并从公网比对实际内容。最后创建同名 Engine tag 和 Latest Release，附带 release.json、Host 归档和 Worker。v2 的 GitHub Release 和 Client 自身版本标签由 Client 仓管理。
 
@@ -28,6 +28,8 @@ Host 构建还会按同一 Verifier 锁定产出独立的[五档受信验证服�
 - 发布前实测 GitHub 网页授权及设备授权。接收器只验证匿名会话、缺少 state 的回调拒绝、GitHub 授权跳转、正式回调地址及 PKCE 参数，不使用真人身份换取凭据。
 
 ## 中断与回退
+
+若上次回执中的镜像消失或摘要改变、双架构来源标签不一致，或回执与镜像查询失败，发布会停止。先核对回执和镜像仓库，再重跑。上次推送若只发布了新镜像，尚未生成回执，后续提交可复用来源提交可追溯且镜像输入未变的双架构镜像。计划后才出现的标签只接受本次提交的镜像，禁止覆盖。
 
 集群快照的回环和公网读取各允许等待 30 秒。单次超时后，接收器在正式机上对同一地址再读一次。连续超时、非法 JSON 和其他错误仍会中断验收。静态文件和其他接口保持原有时限。
 
