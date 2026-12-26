@@ -37,6 +37,9 @@ fn test_dsn() -> Option<String> {
     }
 }
 
+#[path = "pg_queue_integration/reclaim.rs"]
+mod reclaim;
+
 #[tokio::test]
 async fn reclaimer_reopens_expired_node_leases_and_enforces_single_leader() {
     let Some(dsn) = test_dsn() else {
