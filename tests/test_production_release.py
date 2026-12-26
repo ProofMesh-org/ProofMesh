@@ -99,6 +99,62 @@ def test_production_contract():
     assert 'IMAGE="${IMAGE%:*}@$IMAGE_DIGEST"' in integration["run"]
 
 
+def test_release_pr_runs_one_rust_workflow_only_after_a_valid_plan():
+    root = ROOT / ".github/workflows"
+    production = yaml.load((root / "production.yml").read_text(), Loader=yaml.BaseLoader)
+    rust = yaml.load((root / "ci-rust.yml").read_text(), Loader=yaml.BaseLoader)
+    assert production["on"]["pull_request"]["branches"] == ["main"]
+    assert "paths" not in production["on"]["pull_request"]
+    assert rust["on"]["pull_request"]["branches-ignore"] == ["main"]
+    assert "workflow_call" in rust["on"] and "workflow_dispatch" in rust["on"]
+    jobs = production["jobs"]
+    assert jobs["rust"]["uses"] == "./.github/workflows/ci-rust.yml"
+    for name in ("rust", "host"):
+        assert jobs[name]["needs"] == "plan"
+        assert "if" not in jobs[name]
+    steps = jobs["plan"]["steps"]
+    version = next(s for s in steps if s.get("name") == "Refuse version reuse or downgrade")
+    assert steps.index(version) < next(i for i, s in enumerate(steps) if s.get("id") == "image")
+
+    workspace, native = (rust["jobs"][key] for key in ("rust", "native"))
+    for job in (workspace, native):
+        assert not {"if", "needs", "continue-on-error"} & job.keys()
+        assert job["services"]["postgres"]["image"] == "postgres:16"
+        assert job["env"]["PROOFMESH_REQUIRE_PG_TEST"] == "1"
+    assert any("cargo test" in s.get("run", "") and "--workspace" in s["run"] for s in workspace["steps"])
+    suite, = (s for s in native["steps"] if "run_native_pg_tests.sh" in s.get("run", ""))
+    assert suite["env"]["PG_CONTAINER_ID"] == "${{ job.services.postgres.id }}"
+    assert any('cargo "+$msrv" check' in s.get("run", "") for s in native["steps"])
+
+
+@linux
+def test_release_version_guard_accepts_only_forward_versions_or_an_exact_retry(tmp_path):
+    workflow = yaml.load((ROOT / ".github/workflows/production.yml").read_text(), Loader=yaml.BaseLoader)
+    steps = workflow["jobs"]["plan"]["steps"]
+    guard = next(s["run"] for s in steps if s.get("name") == "Refuse version reuse or downgrade")
+
+    def git(*args):
+        return subprocess.check_output(
+            ["git", "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", *args],
+            cwd=tmp_path, text=True,
+        ).strip()
+
+    git("init", "-q")
+    git("commit", "--allow-empty", "-qm", "released")
+    released = git("rev-parse", "HEAD")
+    git("tag", "v4.9.0")
+    git("commit", "--allow-empty", "-qm", "candidate")
+    head = git("rev-parse", "HEAD")
+    for version, sha, allowed in (
+        ("4.8.9", head, False), ("4.9.0", head, False), ("4.9.0", released, True), ("4.10.0", head, True),
+    ):
+        result = subprocess.run(
+            ["bash", "-c", guard], cwd=tmp_path,
+            env={**os.environ, "GITHUB_SHA": sha, "VERSION": version}, capture_output=True, text=True,
+        )
+        assert (result.returncode == 0) == allowed, (version, sha, result.stderr)
+
+
 @pytest.fixture
 def participant_image(tmp_path):
     """A bumps the image, B changes only README. No network or Docker daemon."""
@@ -1861,7 +1917,7 @@ def test_staging_deploy_workflows_contract():
         "cancel-in-progress": "false",
     }
     assert "always()" in deploy_job["if"]
-    assert "needs.rust.result == 'skipped'" in deploy_job["if"]
+    assert "github.event_name == 'workflow_dispatch' && inputs.skip_rust_ci && needs.rust.result == 'skipped'" in deploy_job["if"]
     assert any(
         str(step.get("uses", "")).startswith("actions/checkout@")
         for step in deploy_job["steps"]
