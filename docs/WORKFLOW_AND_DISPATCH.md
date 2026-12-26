@@ -69,7 +69,8 @@ Prover 可通过 `replan_node(action="propose")` 提交经外部验证器核验�
 - 重规划检查不占用草稿额度，不延长租约。直接重开、审批已有提案和驳回沿用各自的流程。
 
 ```sh
-proofmesh-client planner-watch --url "$BASE" --once --json
+python -I client.pyz api "/api/tasks/$TASK_ID?include_proofs=1" --url "$BASE" --token-file "$PROOFMESH_TOKEN_FILE"
+# 旧版客户端命令示例：
 proofmesh-client proposals list --url "$BASE" --task-id "$TASK_ID" --status PENDING --json
 proofmesh-client proposals approve "$PROPOSAL_ID" --url "$BASE" --task-id "$TASK_ID" \
   --small-case "$CHECK_INPUT_AND_RESULT" --review-note "$DISPOSITION"
@@ -83,7 +84,7 @@ proofmesh-client proposals approve "$PROPOSAL_ID" --url "$BASE" --task-id "$TASK
 
 应用重拆时，Host 临时保留目标节点及将剪除的子树。如有成员正在处理这些节点，等其交接或租约到期后再重试。`keep_children` 保留的兄弟子树可继续认领、验证和提交。编译失败释放占用，Host 异常退出后占用按限时自动失效。
 
-- `planner-watch` 默认每 15 秒检查一次，可用 `--on-event-cmd` 触发本地程序（事件 JSON 经环境变量 `PROOFMESH_WATCH_EVENT_JSON` 传入）。默认每轮提醒当前阻塞。加 `--changes-only` 时，首次轮询报告全部阻塞，之后只报告新出现的节点版本或待审提案 ID。解除后再次出现的阻塞会重新提醒，重启监听器会重新读取当前状态。
+- v2.15.0 的旧版 `planner-watch` 不传 `include_proofs`，并依赖响应中的 `pending_proposals`。在切换默认值前，必须先迁移轮询方或发布兼容修复；因此 Host 当前保留完整响应默认值。迁移到 v4 client 时，用上面的单次 `api` 命令读取指定任务；`include_proofs=0` 可请求摘要。待审提案对 Planner、Admin、Prover 可见，合并源码仅 Planner、Admin 可见。该请求只读取一次，不等同于轮询或事件监听。
 - 离线 `--db` CLI（如 `proofmesh proposals approve --db`）已随 #387 退役，全部审批均通过运行中的 Host HTTP API 完成。
 
 ## 任务公告与共享经验板

@@ -201,11 +201,26 @@ impl ReadService for StubService {
 
     async fn task_overview(
         &self,
-        _auth: &AuthContext,
+        auth: &AuthContext,
         _now: f64,
         task_id: &str,
     ) -> Result<Value, DomainError> {
-        Ok(json!({"task_id": task_id, "nodes": []}))
+        if task_id != "T-proof" {
+            return Ok(json!({"task_id": task_id, "nodes": []}));
+        }
+        let mut payload = json!({
+            "task_id": task_id,
+            "pending_proposals": [{"proposal_id":"rp-1"}],
+            "pruned_nodes_count": 1,
+            "nodes": [
+                {"node_id":"live","status":"OPEN"},
+                {"node_id":"pruned","status":"PRUNED"}
+            ]
+        });
+        if auth.planner() {
+            payload["merged_source"] = json!("theorem full : True := by trivial");
+        }
+        Ok(payload)
     }
 
     async fn task_notes(
@@ -826,6 +841,54 @@ impl PlannerControlService for ProposalTestPlanner {
             reviewed_at: now,
         })
     }
+}
+
+#[tokio::test]
+async fn task_overview_include_proofs_http_contract() {
+    let app = build_router(state_with(&[RouteGroup::Tasks]));
+    let (status, _, _) = call(app.clone(), request("/api/tasks/T-proof")).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _, _) = call(
+        app.clone(),
+        request_with_token("/api/tasks/T-proof?include_proofs=bad", "member"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    for path in ["/api/tasks/T-proof", "/api/tasks/T-proof?include_proofs=1"] {
+        let (status, _, body) = call(app.clone(), request_with_token(path, "planner")).await;
+        assert_eq!(status, StatusCode::OK);
+        let payload = json(&body);
+        assert_eq!(payload["pending_proposals"][0]["proposal_id"], "rp-1");
+        assert_eq!(
+            payload["merged_source"],
+            "theorem full : True := by trivial"
+        );
+        assert_eq!(payload["nodes"].as_array().unwrap().len(), 2);
+        assert_eq!(payload["pruned_nodes_count"], 1);
+    }
+    let (status, _, body) = call(
+        app,
+        request_with_token("/api/tasks/T-proof?include_proofs=0", "planner"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let payload = json(&body);
+    assert!(payload.get("pending_proposals").is_none());
+    assert!(payload.get("merged_source").is_none());
+    assert_eq!(payload["nodes"].as_array().unwrap().len(), 1);
+    assert_eq!(payload["nodes"][0]["node_id"], "live");
+    assert_eq!(payload["pruned_nodes_count"], 1);
+
+    let (status, _, body) = call(
+        build_router(state_with(&[RouteGroup::Tasks])),
+        request_with_token("/api/tasks/T-proof?include_proofs=1", "member"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let payload = json(&body);
+    assert_eq!(payload["pending_proposals"][0]["proposal_id"], "rp-1");
+    assert!(payload.get("merged_source").is_none());
 }
 
 #[tokio::test]
