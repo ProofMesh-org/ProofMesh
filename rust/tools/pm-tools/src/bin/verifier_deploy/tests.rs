@@ -1,5 +1,5 @@
 use super::*;
-use crate::profile::{self, LANES};
+use crate::profile::{self, deployable_lane_names};
 use hmac::{Hmac, Mac};
 use std::os::unix::fs::{symlink, PermissionsExt};
 
@@ -51,7 +51,7 @@ fn one_set_of_keys_split_across_three_roles_without_rotation() {
     assert!(render(d, &plan(), "one").is_err());
     render(d, &plan(), "two").unwrap();
     let mut secrets = BTreeSet::new();
-    for lane in LANES {
+    for lane in deployable_lane_names() {
         let q = load(&host(d), lane).unwrap();
         let read = |role: &str| {
             let file = format!("{role}/{}.env", slug(lane));
@@ -177,7 +177,7 @@ fn check_real_bench_delivery_kinds_and_compare_and_swap() {
     let mut altered = m.clone();
     altered["display_name"] = json!("modified");
     assert!(proposal(Some(&current), altered).is_err());
-    for name in LANES {
+    for name in deployable_lane_names() {
         eligible(&current, name).unwrap();
         assert!(eligible(&prior, name).is_err());
         let mut bad = current.clone();
@@ -195,7 +195,7 @@ fn online_identity_and_kind_matter_even_when_busy() {
     let temp = workspace();
     let d = temp.path();
     render(d, &plan(), "one").unwrap();
-    for name in LANES {
+    for name in deployable_lane_names() {
         let q = load(&host(d), name).unwrap();
         let w = json!({"worker_id":q.worker,"environment_id":q.environment,"trusted":true,
             "capability":route(name).unwrap().0,"effective_kinds":[name],"status":"ONLINE",

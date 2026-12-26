@@ -1,16 +1,18 @@
 //! External verifier dispatch and reconciliation bridge for both MCP leaf proof
 //! submissions (`submit_proof` / `verify_draft`) and v4 project deliveries.
 
+mod auto_close;
 mod decomposition;
 mod delivery;
+mod implicit;
 mod merge;
 mod replan;
 
 use super::{
-    assembly::assemble_leaf_obligation,
+    assembly::{assemble_leaf_obligation, check_projected_task_bytes},
     client::{
-        is_valid_verifier_identifier, ExternalVerifierApi, TrustedJobStatus, VerifierLeanPayload,
-        VerifierRequestEnvelope,
+        extract_peak_rss_mb, is_same_host_plan_size_rejection, is_valid_verifier_identifier,
+        ExternalVerifierApi, TrustedJobStatus, VerifierLeanPayload, VerifierRequestEnvelope,
     },
     is_lean_l1_capability, ExternalVerifierRuntime, McpDecompositionDispatchInput,
     McpDecompositionOutcome, McpProofDispatchInput, ReplanGlueVerifyInput, ReplanGlueVerifyOutcome,
@@ -19,7 +21,8 @@ use async_trait::async_trait;
 use pm_data::{DataError, ExternalVerifierRepository};
 use pm_domain::{
     CommitDecompositionRequest, CommitVerifiedProofRequest, CreateExternalVerificationJobRequest,
-    DomainError, ExternalVerificationJobRecord, PublicVerificationJobRecord,
+    DomainError, ExternalVerificationJobRecord, ImplicitSubmission, PublicVerificationJobRecord,
+    SubmissionReceiptKey,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -39,13 +42,6 @@ fn random_job_id() -> Result<String, DomainError> {
     getrandom::getrandom(&mut bytes)
         .map_err(|_| DomainError::Internal("OS randomness unavailable".into()))?;
     Ok(format!("vj_{}", hex::encode(bytes)))
-}
-
-fn random_retry_submission_id() -> Result<String, DomainError> {
-    let mut bytes = [0u8; 12];
-    getrandom::getrandom(&mut bytes)
-        .map_err(|_| DomainError::Internal("OS randomness unavailable".into()))?;
-    Ok(format!("auto_{}", hex::encode(bytes)))
 }
 
 /// Normalizes ProofMesh `task_id` / `node_id` values to valid
@@ -82,6 +78,36 @@ fn caller_can_read_job(input: &McpProofDispatchInput, job: &ExternalVerification
         input.primary_role.as_deref(),
         job,
     )
+}
+
+/// Resolve the effective lease holder for `dispatch_mcp_proof` (`BLIND-J1A-02` / `DEC-17`).
+///
+/// Final `submit_proof` commits and scoped Prover instance credentials strictly require
+/// exact `claimed_by == input.agent_id`. Non-instance human `verify_draft` sessions that
+/// omit `agent_id` (so `input.agent_id == input.member_id`) may also compile drafts
+/// against their own `<member>:<suffix>` CLI/Prover lease, passing the exact holder into
+/// `reserve_external_job` so DB-level `FOR UPDATE` fencing stays unchanged.
+fn resolve_effective_lease_agent_id(
+    claimed_by: Option<&str>,
+    input: &McpProofDispatchInput,
+) -> Option<String> {
+    let holder = claimed_by?;
+    if holder == input.agent_id {
+        return Some(input.agent_id.clone());
+    }
+    let allow_member_prefix = input.operation == "verify_draft"
+        && input.instance_session.is_none()
+        && !input.explicit_submission
+        && input.authenticated_member.as_deref() == Some(input.member_id.as_str())
+        && input.agent_id == input.member_id;
+    if allow_member_prefix
+        && holder
+            .strip_prefix(input.member_id.as_str())
+            .is_some_and(|rest| rest.starts_with(':'))
+    {
+        return Some(holder.to_owned());
+    }
+    None
 }
 
 fn is_decomposition_operation(op: &str) -> bool {
@@ -126,16 +152,7 @@ fn build_diagnostic_fields(
 }
 
 fn job_is_retryable_failure(job: &ExternalVerificationJobRecord) -> bool {
-    if job.pending {
-        return false;
-    }
-    job.result_json
-        .as_deref()
-        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-        .is_some_and(|val| {
-            val.get("ok").and_then(Value::as_bool) == Some(false)
-                && val.get("retryable").and_then(Value::as_bool) == Some(true)
-        })
+    job.is_retryable_failure()
 }
 
 /// Bridges `ExternalVerifierRepository` (PG16) and `ExternalVerifierApi`
@@ -145,7 +162,6 @@ pub struct ExternalVerifierBridge<R> {
     api: Arc<dyn ExternalVerifierApi>,
     glue_inline_wait: Duration,
     delivery_project: Option<String>,
-    merge_retries: std::sync::Mutex<std::collections::HashMap<String, merge::MergeRetry>>,
 }
 
 impl<R> ExternalVerifierBridge<R> {
@@ -155,7 +171,6 @@ impl<R> ExternalVerifierBridge<R> {
             api,
             glue_inline_wait: DEFAULT_GLUE_INLINE_WAIT,
             delivery_project: None,
-            merge_retries: Default::default(),
         }
     }
 
@@ -169,33 +184,78 @@ impl<R> ExternalVerifierBridge<R> {
         self.glue_inline_wait = wait;
         self
     }
+
+    /// Sweep stale `PM_VERIFY_PLANS` files verified against the external verifier (`C-048`).
+    pub async fn sweep_stale_same_host_plans(&self, max_age: Duration) -> usize {
+        self.api.sweep_stale_same_host_plans(max_age).await
+    }
 }
 
 impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
+    async fn complete_mcp_fault(
+        &self,
+        job: ExternalVerificationJobRecord,
+        execution_class: &str,
+        error_code: Option<&str>,
+        retryable: bool,
+        message: &str,
+        now: f64,
+    ) -> Result<PublicVerificationJobRecord, DomainError> {
+        let mut payload = json!({
+            "ok": false,
+            "verified": false,
+            "trusted": false,
+            "draft_only": job.operation == "verify_draft",
+            "compiler_checked": false,
+            "execution_class": execution_class,
+            "retryable": retryable,
+            "error": message,
+        });
+        if let Some(code) = error_code {
+            payload["error_code"] = json!(code);
+        }
+        let result_json = payload.to_string();
+        let refund_verify_attempt = job.operation == "verify_draft";
+        let updated = self
+            .repo
+            .complete_external_job(
+                &job.job_id,
+                &job.verifier_request_json,
+                &result_json,
+                refund_verify_attempt,
+                now,
+            )
+            .await
+            .map_err(DataError::into_domain)?
+            .unwrap_or(job);
+        Ok(updated.to_public())
+    }
+
     async fn complete_permanent_mcp_fault(
         &self,
         job: ExternalVerificationJobRecord,
         message: &str,
         now: f64,
     ) -> Result<PublicVerificationJobRecord, DomainError> {
-        let result_json = json!({
-            "ok": false,
-            "verified": false,
-            "trusted": false,
-            "draft_only": job.operation == "verify_draft",
-            "compiler_checked": false,
-            "execution_class": "ENV_FAULT",
-            "retryable": true,
-            "error": message,
-        })
-        .to_string();
-        let updated = self
-            .repo
-            .complete_external_job(&job.job_id, &result_json, now)
+        self.complete_mcp_fault(job, "ENV_FAULT", None, true, message, now)
             .await
-            .map_err(DataError::into_domain)?
-            .unwrap_or(job);
-        Ok(updated.to_public())
+    }
+
+    pub(super) async fn complete_corrupt_payload_fault(
+        &self,
+        job: ExternalVerificationJobRecord,
+        message: &str,
+        now: f64,
+    ) -> Result<PublicVerificationJobRecord, DomainError> {
+        self.complete_mcp_fault(
+            job,
+            "CORRUPT_PAYLOAD",
+            Some("CORRUPT_PAYLOAD"),
+            false,
+            message,
+            now,
+        )
+        .await
     }
 
     async fn reconcile_mcp_record(
@@ -205,6 +265,9 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
     ) -> Result<PublicVerificationJobRecord, DomainError> {
         if !job.pending {
             return Ok(job.to_public());
+        }
+        if pm_domain::is_replan_verification_job(&job.operation) {
+            return self.reconcile_replan_job(job, now).await;
         }
         // The sweeper, job reads and submission replays can all see a reservation
         // before enqueue returns. A status lookup here would race the enqueue.
@@ -233,6 +296,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         job: ExternalVerificationJobRecord,
         now: f64,
     ) -> Result<PublicVerificationJobRecord, DomainError> {
+        let reconcile_started = std::time::Instant::now();
         if self.api.trusted_scope().is_none() {
             return self
                 .complete_permanent_mcp_fault(
@@ -255,6 +319,19 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 let _ = self.repo.touch_external_job(&job.job_id, now).await;
                 Ok(job.to_public())
             }
+            Ok(TrustedJobStatus::Exhausted) | Err(DomainError::NotFound(_))
+                if is_decomposition_operation(&job.operation)
+                    && request.request_id.starts_with("pminline-") =>
+            {
+                self.settle_inline_plan(
+                    &job,
+                    &request,
+                    false,
+                    None,
+                    now + reconcile_started.elapsed().as_secs_f64(),
+                )
+                .await
+            }
             Ok(TrustedJobStatus::Exhausted) => {
                 self.complete_permanent_mcp_fault(
                     job,
@@ -268,6 +345,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 failure_class,
                 detail,
                 worker_id,
+                peak_rss_mb,
             }) => {
                 // Draft results are unsigned and NEVER commit proofs.
                 let (ok, compiler_checked, execution_class, retryable) = match outcome.as_str() {
@@ -309,9 +387,20 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 if let Some(wid) = worker_id {
                     payload["verifier_worker_id"] = json!(wid);
                 }
+                if let Some(rss) = peak_rss_mb {
+                    payload["peak_rss_mb"] = json!(rss);
+                }
+                let refund_verify_attempt =
+                    job.operation == "verify_draft" && !compiler_checked && retryable;
                 let updated = self
                     .repo
-                    .complete_external_job(&job.job_id, &payload.to_string(), now)
+                    .complete_external_job(
+                        &job.job_id,
+                        &job.verifier_request_json,
+                        &payload.to_string(),
+                        refund_verify_attempt,
+                        now,
+                    )
                     .await
                     .map_err(DataError::into_domain)?
                     .unwrap_or(job);
@@ -329,9 +418,25 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     && verified
                     && request.capability != "lean4:l1-draft"
                 {
-                    let payload: Value = serde_json::from_str(&job.payload_json).map_err(|_| {
-                        DomainError::Internal("corrupt stored proof payload".into())
-                    })?;
+                    let payload: Value = match serde_json::from_str(&job.payload_json) {
+                        Ok(payload) => payload,
+                        Err(err) => {
+                            tracing::error!(
+                                job_id = %job.job_id,
+                                operation = %job.operation,
+                                node_id = %job.node_id,
+                                error = %err,
+                                "corrupt stored proof payload; completing job as terminal fault"
+                            );
+                            return self
+                                .complete_corrupt_payload_fault(
+                                    job,
+                                    "corrupt stored proof payload",
+                                    now,
+                                )
+                                .await;
+                        }
+                    };
                     let proof_body = payload["proof_body"]
                         .as_str()
                         .unwrap_or_default()
@@ -357,6 +462,9 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                             )
                         })
                         .unwrap_or((0, 0, 0));
+                    // Advance the caller's logical clock through the verifier RPC.
+                    // The repository accounts for its own waits under the node lock.
+                    let now = now + reconcile_started.elapsed().as_secs_f64();
                     let commit_req = CommitVerifiedProofRequest {
                         node_id: job.node_id.clone(),
                         agent_id: job.agent_id.clone(),
@@ -386,20 +494,50 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                         .map_err(DataError::into_domain)?;
                     return Ok(settled.to_public());
                 }
+                let now = now + reconcile_started.elapsed().as_secs_f64();
+                if is_decomposition_operation(&job.operation)
+                    && request.request_id.starts_with("pminline-")
+                {
+                    let passed = verified
+                        && trusted
+                        && outcome == "passed"
+                        && is_lean_l1_capability(&request.capability);
+                    return self
+                        .settle_inline_plan(&job, &request, passed, verifier_worker_id, now)
+                        .await;
+                }
                 if is_decomposition_operation(&job.operation)
                     && verified
                     && request.capability != "lean4:l1-draft"
                 {
-                    let mut commit_req: CommitDecompositionRequest =
-                        serde_json::from_str(&job.payload_json).map_err(|_| {
-                            DomainError::Internal("corrupt stored decomposition payload".into())
-                        })?;
+                    let mut commit_req: CommitDecompositionRequest = match serde_json::from_str(
+                        &job.payload_json,
+                    ) {
+                        Ok(req) => req,
+                        Err(err) => {
+                            tracing::error!(
+                                job_id = %job.job_id,
+                                operation = %job.operation,
+                                node_id = %job.node_id,
+                                error = %err,
+                                "corrupt stored decomposition payload; completing job as terminal fault"
+                            );
+                            return self
+                                .complete_corrupt_payload_fault(
+                                    job,
+                                    "corrupt stored decomposition payload",
+                                    now,
+                                )
+                                .await;
+                        }
+                    };
                     commit_req.now = now;
                     let settled = self
                         .repo
                         .commit_decomposition_and_complete_job(
                             &commit_req,
                             &job.job_id,
+                            &job.verifier_request_json,
                             verifier_worker_id,
                             now,
                         )
@@ -445,10 +583,20 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 if let Some(wid) = verifier_worker_id {
                     result_val["verifier_worker_id"] = json!(wid);
                 }
+                if let Some(rss) = extract_peak_rss_mb(&receipt_json) {
+                    result_val["peak_rss_mb"] = json!(rss);
+                }
                 let result_json = result_val.to_string();
+                let refund_verify_attempt = is_draft && !compiler_checked && retryable;
                 let updated = self
                     .repo
-                    .complete_external_job(&job.job_id, &result_json, now)
+                    .complete_external_job(
+                        &job.job_id,
+                        &job.verifier_request_json,
+                        &result_json,
+                        refund_verify_attempt,
+                        now,
+                    )
                     .await
                     .map_err(DataError::into_domain)?
                     .unwrap_or(job);
@@ -494,6 +642,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         if self.delivery_project.is_some() {
             return 0;
         }
+        let sweep_started = std::time::Instant::now();
         let Ok(jobs) = self.repo.list_pending_external_jobs(64).await else {
             tracing::warn!("failed to list pending external verification jobs");
             return 0;
@@ -503,10 +652,28 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             if should_stop() {
                 break;
             }
-            match self.reconcile_mcp_record(job, now).await {
+            let job_id = job.job_id.clone();
+            let prev_updated_at = job.updated_at;
+            let iter_now = now + sweep_started.elapsed().as_secs_f64();
+            match self.reconcile_mcp_record(job, iter_now).await {
                 Ok(public) if !public.pending => settled += 1,
                 Ok(_) => {}
-                Err(err) => tracing::warn!(error = %err, "reconcile MCP verification job failed"),
+                Err(err) => {
+                    tracing::warn!(
+                        job_id = %job_id,
+                        error = %err,
+                        "reconcile MCP verification job failed"
+                    );
+                    let touch_at =
+                        (now + sweep_started.elapsed().as_secs_f64()).max(prev_updated_at + 1.0);
+                    if let Err(touch_err) = self.repo.touch_external_job(&job_id, touch_at).await {
+                        tracing::warn!(
+                            job_id = %job_id,
+                            error = %touch_err,
+                            "failed to rotate failing MCP verification job"
+                        );
+                    }
+                }
             }
         }
         settled
@@ -519,6 +686,8 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
         &self,
         input: McpProofDispatchInput,
     ) -> Result<PublicVerificationJobRecord, DomainError> {
+        let started = std::time::Instant::now();
+        let replay_time = || input.now + started.elapsed().as_secs_f64();
         // Explicit `(lease_epoch, submission_id)` replay runs BEFORE active-lease
         // validation so post-commit disconnect retries return the settled job,
         // and enforces caller authorization BEFORE digest comparison or polling.
@@ -548,7 +717,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
                             "submission_id already used with different payload".into(),
                         ));
                     }
-                    return self.reconcile_mcp_record(existing, input.now).await;
+                    return self.reconcile_mcp_record(existing, replay_time()).await;
                 }
             }
         }
@@ -566,14 +735,27 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
                 ctx.backend
             )));
         }
-        if ctx.status != "LEASED"
-            || ctx.claimed_by.as_deref() != Some(input.agent_id.as_str())
-            || !ctx.lease_expires_at.is_some_and(|exp| exp > input.now)
-        {
+        let Some(effective_agent_id) =
+            resolve_effective_lease_agent_id(ctx.claimed_by.as_deref(), &input)
+        else {
             return Err(DomainError::Conflict(format!(
                 "stale or inactive lease for {}",
                 input.operation
             )));
+        };
+        if ctx.status != "LEASED" || !ctx.lease_expires_at.is_some_and(|exp| exp > input.now) {
+            return Err(DomainError::Conflict(format!(
+                "stale or inactive lease for {}",
+                input.operation
+            )));
+        }
+        if ctx
+            .session_deadline_at
+            .is_some_and(|deadline| deadline <= input.now)
+        {
+            return Err(DomainError::Conflict(
+                "lease session deadline has passed".into(),
+            ));
         }
         if let Some(expected_epoch) = input.lease_epoch {
             if expected_epoch != ctx.lease_epoch {
@@ -582,50 +764,28 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
                 ));
             }
         }
-        if let Some(max_attempts) = ctx.max_verify_attempts {
-            if ctx.verify_attempts_used >= max_attempts {
-                return Err(DomainError::Conflict(
-                    "max_verify_attempts budget exhausted for this lease".into(),
-                ));
-            }
-        }
-
-        // For implicit submissions, dedupe in-flight or terminal non-retryable
-        // attempts, but allocate a fresh submission_id if the prior attempt ended
-        // with a retryable infrastructure fault so retries are never poisoned.
         let submission_id = if let Some(explicit) = input.submission_id.clone() {
             explicit
         } else {
-            let base_id = format!("auto_{}", &input.request_digest[..24]);
-            if let Some(existing) = self
-                .repo
-                .find_external_job_by_key(
-                    &input.operation,
-                    &input.member_id,
-                    &input.agent_id,
-                    &input.node_id,
-                    ctx.lease_epoch,
-                    &base_id,
+            match self
+                .implicit_submission(
+                    SubmissionReceiptKey {
+                        operation: input.operation.clone(),
+                        member_id: input.member_id.clone(),
+                        agent_id: effective_agent_id.clone(),
+                        node_id: input.node_id.clone(),
+                        lease_epoch: ctx.lease_epoch,
+                        submission_id: format!("auto_{}", &input.request_digest[..24]),
+                    },
+                    &input.request_digest,
+                    |job| caller_can_read_job(&input, job),
                 )
-                .await
-                .map_err(DataError::into_domain)?
+                .await?
             {
-                if !caller_can_read_job(&input, &existing) {
-                    return Err(DomainError::Forbidden(
-                        "verification job belongs to another member or session".into(),
-                    ));
+                ImplicitSubmission::Reserve(key) => key,
+                ImplicitSubmission::Replay(existing) => {
+                    return self.reconcile_mcp_record(*existing, replay_time()).await;
                 }
-                if existing.request_digest != input.request_digest {
-                    return Err(DomainError::Conflict(
-                        "submission_id already used with different payload".into(),
-                    ));
-                }
-                if !job_is_retryable_failure(&existing) {
-                    return self.reconcile_mcp_record(existing, input.now).await;
-                }
-                random_retry_submission_id()?
-            } else {
-                base_id
             }
         };
 
@@ -634,6 +794,18 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
             &input.proof_body,
             &input.helpers,
             input.imports.as_deref(),
+        )?;
+        let other_bytes = self
+            .repo
+            .task_other_fragment_bytes(&ctx.task_id, std::slice::from_ref(&ctx.node_id))
+            .await
+            .map_err(DataError::into_domain)?;
+        check_projected_task_bytes(
+            &ctx.task_id,
+            other_bytes,
+            ctx.statement.len(),
+            input.proof_body.len(),
+            input.helpers.len(),
         )?;
         let job_id = random_job_id()?;
         let effective_imports: Vec<String> = assembled.effective_imports.iter().cloned().collect();
@@ -660,7 +832,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
             schema_version: 1,
             request_id: format!("pmjob-{}", &job_id[3..]),
             project_id: contract_identifier("task", &ctx.task_id),
-            bench_id: "lean4-proof".into(),
+            bench_id: crate::verifier::LEAN4_BENCH_ID.into(),
             manifest_version: "1".into(),
             work_id: contract_identifier("node", &ctx.node_id),
             work_version: u64::try_from(ctx.node_version.max(1)).unwrap_or(1),
@@ -701,7 +873,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
                 task_id: ctx.task_id.clone(),
                 node_version: ctx.node_version,
                 lease_epoch: ctx.lease_epoch,
-                agent_id: input.agent_id.clone(),
+                agent_id: effective_agent_id,
                 member_id: input.member_id.clone(),
                 authenticated_member: input.authenticated_member.clone(),
                 instance_session: input.instance_session.clone(),
@@ -729,38 +901,54 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
                     "submission_id already used with different payload".into(),
                 ));
             }
-            return self.reconcile_mcp_record(reserved.record, input.now).await;
+            return self
+                .reconcile_mcp_record(reserved.record, replay_time())
+                .await;
         }
 
-        let dispatch_res = self
-            .api
-            .enqueue_trusted_lean(&lean_payload)
-            .await
-            .map(|_| lean_payload.request.request_id);
-
-        match dispatch_res {
-            Ok(request_id) => {
-                let updated = self
-                    .repo
-                    .attach_external_job_request(
-                        &job_id,
-                        &request_id,
-                        &reserved.record.verifier_request_json,
-                        input.now,
-                    )
-                    .await
-                    .map_err(DataError::into_domain)?
-                    .unwrap_or(reserved.record);
-                Ok(updated.to_public())
-            }
+        match self.api.enqueue_trusted_lean(&lean_payload).await {
+            Ok(_) => {}
             Err(err) => {
-                let _ = self
-                    .repo
-                    .abort_reserved_external_job(&job_id, &ctx.node_id, ctx.lease_epoch)
-                    .await;
-                Err(err)
+                if matches!(err, DomainError::BadRequest(_) | DomainError::Conflict(_)) {
+                    let _ = self
+                        .repo
+                        .abort_reserved_external_job(&job_id, &ctx.node_id, ctx.lease_epoch)
+                        .await;
+                    return Err(err);
+                }
+                match self.api.poll_trusted_status(&lean_payload.request).await {
+                    Ok(_) => {}
+                    Err(DomainError::NotFound(_)) => {
+                        let _ = self
+                            .repo
+                            .abort_reserved_external_job(&job_id, &ctx.node_id, ctx.lease_epoch)
+                            .await;
+                        return Err(err);
+                    }
+                    Err(probe_err) => {
+                        tracing::warn!(
+                            job_id = %job_id,
+                            enqueue_err = %err,
+                            probe_err = %probe_err,
+                            "enqueue failed with ambiguous status; retaining pending reservation for reconciliation"
+                        );
+                        return Err(err);
+                    }
+                }
             }
         }
+        let updated = self
+            .repo
+            .attach_external_job_request(
+                &job_id,
+                &lean_payload.request.request_id,
+                &reserved.record.verifier_request_json,
+                input.now,
+            )
+            .await
+            .map_err(DataError::into_domain)?
+            .unwrap_or(reserved.record);
+        Ok(updated.to_public())
     }
 
     async fn dispatch_mcp_decomposition(
@@ -782,6 +970,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
         job_id: &str,
         now: f64,
     ) -> Result<Option<PublicVerificationJobRecord>, DomainError> {
+        let started = std::time::Instant::now();
         let Some(job) = self
             .repo
             .get_external_job(job_id)
@@ -790,9 +979,16 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
         else {
             return Ok(None);
         };
+        let now = now + started.elapsed().as_secs_f64();
         Ok(Some(self.reconcile_mcp_record(job, now).await?))
     }
 }
 
+#[cfg(test)]
+mod delivery_runner_tests;
+#[cfg(test)]
+mod draft_lease_tests;
+#[cfg(test)]
+mod race_tests;
 #[cfg(test)]
 mod tests;

@@ -75,10 +75,6 @@ impl PgFixture {
             .unwrap();
         let repo = PgRepositories::new(pool.clone());
         let tracker = Arc::new(PresenceTracker::default());
-        let mcp = McpService::new(
-            repo.clone(),
-            McpConfig::default().with_presence_tracker(tracker.clone()),
-        );
         let system = PgSystemRepository::new(pool.clone(), runtime_info());
         let live = LiveService::new(
             repo.clone(),
@@ -88,9 +84,24 @@ impl PgFixture {
                 host_token: Some(SECRET_TOKEN.into()),
                 ..Default::default()
             },
-            TierConfig::default(),
+            TierConfig::new(
+                repo.init_model_tiers(&[], &Default::default())
+                    .await
+                    .unwrap(),
+            ),
         )
-        .with_presence_tracker(tracker);
+        .with_presence_tracker(tracker.clone());
+        let mcp = McpService::new(
+            repo.clone(),
+            McpConfig {
+                model_tiers: live.model_tier_catalog(),
+                ..Default::default()
+            }
+            .with_presence_tracker(tracker.clone())
+            .with_planner_tools(Arc::new(
+                pm_service::mcp::RepositoryPlannerTools::new(repo.clone(), "lean"),
+            )),
+        );
         Self {
             pool,
             mcp,
@@ -251,7 +262,7 @@ async fn pg_pure_ping_never_writes_member_presence_or_extends_leases() {
     fx.call_tool(
         "Ada",
         "claim_node",
-        json!({"node_id": "n-ping", "agent_id": "Ada:1"}),
+        json!({"node_id": "n-ping", "agent_id": "Ada:1", "model_id": "gpt-6.2-astra"}),
         T0,
     )
     .await;
@@ -326,7 +337,7 @@ async fn pg_lease_idle_over_300s_handshake_ttl_and_work_window_lifecycle() {
     fx.call_tool(
         "Ada",
         "claim_node",
-        json!({"node_id": "n-lease", "agent_id": "Ada:1"}),
+        json!({"node_id": "n-lease", "agent_id": "Ada:1", "model_id": "gpt-6.2-astra"}),
         T0,
     )
     .await;
@@ -627,7 +638,7 @@ async fn pg_failed_renew_empty_claim_poll_and_rejections_do_not_mark_working() {
         .rpc(
             "RenewFree",
             "tools/call",
-            json!({"name":"renew_lease","arguments":{"node_id":"n-free"}}),
+            json!({"name":"manage_lease","arguments":{"action":"renew","node_id":"n-free"}}),
             T0 + 1.0,
         )
         .await;
@@ -648,7 +659,7 @@ async fn pg_failed_renew_empty_claim_poll_and_rejections_do_not_mark_working() {
         .any(|r| r.0 == "RenewMiss" && r.1 == "manage_lease"));
     assert!(mp
         .iter()
-        .any(|r| r.0 == "RenewFree" && r.1 == "renew_lease"));
+        .any(|r| r.0 == "RenewFree" && r.1 == "manage_lease"));
 
     // 2. `claim_node` without node_id resolves to `claim_next_node`: empty poll on a
     //    nonexistent task filter returns `claimed:false` with `isError:false` -> connected.
@@ -680,7 +691,7 @@ async fn pg_failed_renew_empty_claim_poll_and_rejections_do_not_mark_working() {
         .rpc(
             "Poller",
             "tools/call",
-            json!({"name":"claim_node","arguments":{}}),
+            json!({"name":"claim_node","arguments":{"model_id":"gpt-6-luna"}}),
             T0 + 40.0,
         )
         .await;

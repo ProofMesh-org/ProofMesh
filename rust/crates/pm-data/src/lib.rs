@@ -6,8 +6,6 @@ use pm_domain::RuntimeInfo;
 
 pub mod bench;
 pub mod error;
-pub mod event_outbox;
-pub mod goldbach_sync;
 pub mod migrate;
 mod model_tiers;
 pub use model_tiers::{ModelTierRow, TierSnapshot};
@@ -15,7 +13,6 @@ pub mod notify;
 pub mod pool;
 pub mod reclaim;
 pub mod repo;
-pub mod summary_changes;
 pub use bench::{validate_bench_schema_name, DbLoadConfig, DbLoadWorkload};
 pub use error::DataError;
 pub use migrate::{
@@ -27,12 +24,6 @@ pub use notify::{queue_channel_for_schema, QUEUE_NOTIFY_CHANNEL};
 pub use pool::{PgPoolConfig, PgPoolHandle};
 pub use reclaim::LeaseReclaimer;
 pub use repo::*;
-
-pub mod reflux_congestion;
-pub mod task_breaker;
-pub use goldbach_sync::GoldbachSyncHealthRepository;
-pub use reflux_congestion::RefluxCongestionRepository;
-pub use task_breaker::TaskBreakerRepository;
 
 /// Synchronous host wiring and runtime metadata used by the service layer.
 pub trait SystemRepository: Send + Sync {

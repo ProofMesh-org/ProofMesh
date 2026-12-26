@@ -9,12 +9,14 @@ pub mod web;
 
 pub use admin::AdminControlService;
 
+use crate::auth::{AuthCacheKind, NegativeAuthCache};
 use pm_data::{AccountAdminRepository, AuthRepository, DataError, SchemaMigrationRepository};
 use pm_domain::*;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 // ---------------------------------------------------------------------------
 // Hashing, base64url, and pluggable secret generation
@@ -205,6 +207,7 @@ pub struct ProverInstanceService<R> {
     repo: R,
     lease_limit: i64,
     secrets: Arc<dyn SecretGenerator>,
+    expired_pulse_cache: Arc<NegativeAuthCache>,
 }
 
 impl<R: AccountAdminRepository> ProverInstanceService<R> {
@@ -213,6 +216,7 @@ impl<R: AccountAdminRepository> ProverInstanceService<R> {
             repo,
             lease_limit,
             secrets: Arc::new(SystemSecretGenerator),
+            expired_pulse_cache: Arc::new(NegativeAuthCache::default()),
         }
     }
 
@@ -221,7 +225,22 @@ impl<R: AccountAdminRepository> ProverInstanceService<R> {
         self
     }
 
+    /// Override the bounded negative cache used to drop repeated expired
+    /// `prover_pulse` heartbeats before opening a read-write DB transaction.
+    pub fn with_negative_cache(mut self, capacity: usize, ttl: Duration) -> Self {
+        self.expired_pulse_cache = Arc::new(NegativeAuthCache::new(capacity, ttl));
+        self
+    }
+
+    fn default_slot_one_agent_id(member_id: &str) -> String {
+        let tag = sha256_hex(&format!("prover-slot-1:{}", member_id.to_ascii_lowercase()));
+        format!("{member_id}:prover-1-{}", &tag[..8])
+    }
+
     fn make_agent_id(&self, member_id: &str, slot: i32) -> Result<String, DomainError> {
+        if slot == 1 {
+            return Ok(Self::default_slot_one_agent_id(member_id));
+        }
         Ok(format!(
             "{member_id}:prover-{slot}-{}",
             self.secrets.token_hex(4)?
@@ -234,7 +253,7 @@ impl<R: AccountAdminRepository> ProverInstanceService<R> {
         activity: bool,
         now: f64,
     ) -> Result<ProverInstancesSnapshot, DomainError> {
-        let default_agent = self.make_agent_id(member_id, 1)?;
+        let default_agent = Self::default_slot_one_agent_id(member_id);
         let raw = self
             .repo
             .prover_snapshot_raw(member_id, &default_agent, activity, now)
@@ -297,7 +316,6 @@ impl<R: AccountAdminRepository> ProverInstanceService<R> {
         }
 
         Ok(ProverInstancesSnapshot {
-            goldbach_points: raw.goldbach_points,
             desired_count,
             max_instances: PROVER_MAX_INSTANCES,
             lease_limit: self.lease_limit,
@@ -322,7 +340,7 @@ impl<R: AccountAdminRepository> ProverInstanceService<R> {
                         "count must be an integer from 0 to {PROVER_MAX_INSTANCES}"
                     )));
                 }
-                for slot in 1..=(*count) {
+                for slot in 2..=(*count) {
                     pre_generated.push(self.make_agent_id(member_id, slot)?);
                 }
             }
@@ -337,7 +355,7 @@ impl<R: AccountAdminRepository> ProverInstanceService<R> {
                 }
             }
         }
-        let default_agent = self.make_agent_id(member_id, 1)?;
+        let default_agent = Self::default_slot_one_agent_id(member_id);
         self.repo
             .prover_configure(member_id, &cmd, &default_agent, &pre_generated)
             .await
@@ -358,7 +376,7 @@ impl<R: AccountAdminRepository> ProverInstanceService<R> {
         let slot = validate_prover_slot(slot)?;
         let token = format!("{PROVER_SESSION_PREFIX}{}", self.secrets.token_urlsafe(32)?);
         let session_hash = sha256_hex(&token);
-        let default_agent = self.make_agent_id(member_id, 1)?;
+        let default_agent = Self::default_slot_one_agent_id(member_id);
         let agent_id = self
             .repo
             .prover_attach(
@@ -371,6 +389,8 @@ impl<R: AccountAdminRepository> ProverInstanceService<R> {
             )
             .await
             .map_err(DataError::into_domain)?;
+        self.expired_pulse_cache
+            .remove(AuthCacheKind::ProverPulse, &session_hash);
         Ok(ProverAttachResult { agent_id, token })
     }
 
@@ -412,13 +432,29 @@ impl<R: AccountAdminRepository> ProverInstanceService<R> {
         disconnect: bool,
         now: f64,
     ) -> Result<ProverPulseResult, DomainError> {
-        self.repo
-            .prover_pulse(session_hash, disconnect, now)
-            .await
-            .map_err(|e| match e {
-                DataError::NotFound(msg) => DomainError::Forbidden(msg),
-                other => other.into_domain(),
-            })
+        if self
+            .expired_pulse_cache
+            .contains(AuthCacheKind::ProverPulse, session_hash, now)
+        {
+            return Err(DomainError::Forbidden("Prover session expired".into()));
+        }
+        match self.repo.prover_pulse(session_hash, disconnect, now).await {
+            Ok(result) => {
+                if result.stop {
+                    // `prover_pulse` cleared `session_hash = NULL` in PG; cache
+                    // immediately so straggler heartbeats skip RW transactions.
+                    self.expired_pulse_cache
+                        .insert(AuthCacheKind::ProverPulse, session_hash, now);
+                }
+                Ok(result)
+            }
+            Err(DataError::NotFound(msg)) => {
+                self.expired_pulse_cache
+                    .insert(AuthCacheKind::ProverPulse, session_hash, now);
+                Err(DomainError::Forbidden(msg))
+            }
+            Err(other) => Err(other.into_domain()),
+        }
     }
 }
 
@@ -612,10 +648,11 @@ impl<R: AccountAdminRepository> PatTokenService<R> {
     pub async fn demote_quarantined_worker(
         &self,
         worker_id: &str,
+        member_id_hint: Option<&str>,
         now: f64,
     ) -> Result<usize, DomainError> {
         self.repo
-            .demote_tokens_by_participant_worker_id(worker_id, now)
+            .demote_tokens_for_quarantined_worker(worker_id, member_id_hint, now)
             .await
             .map_err(DataError::into_domain)
     }
@@ -637,7 +674,7 @@ pub struct GitHubAccountService<R> {
     secrets: Arc<dyn SecretGenerator>,
 }
 
-impl<R: AccountAdminRepository> GitHubAccountService<R> {
+impl<R> GitHubAccountService<R> {
     pub fn new(repo: R) -> Self {
         Self {
             repo,
@@ -649,7 +686,9 @@ impl<R: AccountAdminRepository> GitHubAccountService<R> {
         self.secrets = secrets;
         self
     }
+}
 
+impl<R: AccountAdminRepository> GitHubAccountService<R> {
     pub async fn begin_oauth_flow(
         &self,
         next: &str,
@@ -696,7 +735,9 @@ impl<R: AccountAdminRepository> GitHubAccountService<R> {
             .map_err(DataError::into_domain)?;
         let record = verifier
             .ok_or_else(|| DomainError::Forbidden("GitHub login expired or already used".into()))?;
-        let (verifier, next) = record.split_once('\n').unwrap_or((&record, "/"));
+        let (verifier, next) = record
+            .split_once('\n')
+            .unwrap_or((&record, "/auth/github/account#welcome"));
         web::validate_next(next)?;
         Ok((verifier.into(), next.into()))
     }
@@ -758,19 +799,72 @@ impl<R: AccountAdminRepository> GitHubAccountService<R> {
             .ok_or_else(|| DomainError::BadRequest("expected JSON object".into()))?;
         let action = if data.is_empty() {
             GitHubManagement::List
+        } else if body["action"] == "search" {
+            let query = body["query"]
+                .as_str()
+                .filter(|q| q.len() <= 512 && !q.contains('\0'))
+                .ok_or_else(|| DomainError::BadRequest("invalid member query".into()))?;
+            let offset = body["offset"]
+                .as_i64()
+                .filter(|n| *n >= 0)
+                .ok_or_else(|| DomainError::BadRequest("invalid member offset".into()))?;
+            let uid = data
+                .get("github_id")
+                .map(|id| {
+                    id.as_i64()
+                        .filter(|i| *i > 0)
+                        .ok_or_else(|| DomainError::BadRequest("invalid GitHub ID".into()))
+                })
+                .transpose()?;
+            GitHubManagement::Search {
+                query: query.trim().to_owned(),
+                offset,
+                uid,
+            }
         } else {
             let uid = body["github_id"]
                 .as_i64()
                 .filter(|i| *i > 0)
                 .ok_or_else(|| DomainError::BadRequest("invalid GitHub ID".into()))?;
+            let expected_roles = match body.get("expected_roles") {
+                None | Some(Value::Null) => None,
+                Some(val) => {
+                    let parsed: Vec<String> = serde_json::from_value(val.clone())
+                        .map_err(|_| DomainError::BadRequest("invalid expected_roles".into()))?;
+                    let mut normalized = Vec::with_capacity(parsed.len());
+                    for raw in &parsed {
+                        let token = normalize_role_token(raw.as_str());
+                        if !matches!(
+                            token,
+                            "prover"
+                                | "planner"
+                                | "admin"
+                                | "verifier"
+                                | "trusted_verifier"
+                                | "draft_verifier"
+                        ) {
+                            return Err(DomainError::BadRequest("invalid expected_roles".into()));
+                        }
+                        normalized.push(token.to_string());
+                    }
+                    normalized.sort();
+                    normalized.dedup();
+                    Some(normalized)
+                }
+            };
             match body["action"].as_str() {
-                Some("remove") => GitHubManagement::Membership { uid, roles: None },
+                Some("remove") => GitHubManagement::Membership {
+                    uid,
+                    roles: None,
+                    expected_roles,
+                },
                 Some("roles") => {
                     let roles: Vec<String> = serde_json::from_value(body["roles"].clone())
                         .map_err(|_| DomainError::BadRequest("invalid member roles".into()))?;
                     GitHubManagement::Membership {
                         uid,
                         roles: Some(validate_member_roles(&roles, None)?.1),
+                        expected_roles,
                     }
                 }
                 _ => return Err(DomainError::BadRequest("unknown github action".into())),
@@ -799,14 +893,14 @@ impl<R: AccountAdminRepository + AuthRepository> GitHubAccountService<R> {
             ));
         }
         if bearer.is_empty() {
-            return Err(DomainError::Forbidden("GitHub session expired".into()));
+            return Err(DomainError::Unauthorized("GitHub session expired".into()));
         }
         let session = self
             .repo
             .github_session(&sha256_hex(bearer), now)
             .await
             .map_err(DataError::into_domain)?
-            .ok_or_else(|| DomainError::Forbidden("GitHub session expired".into()))?;
+            .ok_or_else(|| DomainError::Unauthorized("GitHub session expired".into()))?;
         let (member_id, roles, tier) = match &session.member {
             None => (None, Vec::new(), None),
             Some(member) if member.roles.is_empty() => {
@@ -827,6 +921,14 @@ impl<R: AccountAdminRepository + AuthRepository> GitHubAccountService<R> {
                 .map_err(DataError::into_domain)?,
             None => (empty_github_work(), vec![]),
         };
+        let credits = match &member_id {
+            Some(member) => self
+                .repo
+                .member_internal_credits(member)
+                .await
+                .map_err(DataError::into_domain)?,
+            None => None,
+        };
         Ok(GitHubAccountRead {
             work,
             verifier_history,
@@ -838,6 +940,51 @@ impl<R: AccountAdminRepository + AuthRepository> GitHubAccountService<R> {
             roles,
             pending: None,
             devices: Vec::new(),
+            credits,
         })
+    }
+}
+
+#[cfg(test)]
+mod w3_tests;
+
+#[cfg(test)]
+mod credits_tests {
+    use super::*;
+    use pm_domain::GitHubAccountRead;
+    use serde_json::json;
+
+    #[test]
+    fn github_account_read_serializes_credits_only_when_present() {
+        let without = GitHubAccountRead {
+            work: empty_github_work(),
+            verifier_history: vec![],
+            verifier_mode: "remote".into(),
+            github_id: 1,
+            login: "ada".into(),
+            member_id: Some("Ada".into()),
+            tier: Some(CanonicalRole::Member),
+            roles: vec!["prover".into()],
+            pending: None,
+            devices: vec![],
+            credits: None,
+        };
+        let without_json = serde_json::to_value(&without).unwrap();
+        assert!(without_json.get("credits").is_none());
+
+        let with = GitHubAccountRead {
+            credits: Some(json!({
+                "internal": {
+                    "score": 42.5,
+                    "share_pct": 60.0,
+                    "rank": 1
+                }
+            })),
+            ..without
+        };
+        let with_json = serde_json::to_value(&with).unwrap();
+        assert_eq!(with_json["credits"]["internal"]["score"], 42.5);
+        assert_eq!(with_json["credits"]["internal"]["share_pct"], 60.0);
+        assert_eq!(with_json["credits"]["internal"]["rank"], 1);
     }
 }

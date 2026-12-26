@@ -20,10 +20,15 @@ use serde_json::Value;
 pub use client::{
     ExternalVerifierApi, ExternalVerifierConfig, HttpExternalVerifier, SameHostPlanConfig,
     TrustedJobStatus, TrustedVerifierConfig, VerifierLeanPayload, VerifierRequestEnvelope,
+    VerifierRunnerPayload,
 };
 pub use reconciler::ExternalVerifierBridge;
 
-fn is_lean_l1_capability(capability: &str) -> bool {
+/// Canonical Lean 4 workbench identifier (`C-032`), matching
+/// `ProofMesh-Bench-Lean4/bench.json` and `deploy/lean4-delivery.example.json`.
+pub(crate) const LEAN4_BENCH_ID: &str = "lean4-proof";
+
+pub(crate) fn is_lean_l1_capability(capability: &str) -> bool {
     matches!(capability, "lean4:l1" | "lean4:l1-glue")
 }
 
@@ -78,9 +83,20 @@ pub enum McpDecompositionOutcome {
 
 /// Lease-free Lean glue verification input for replan workflows
 /// (`propose_replan`, `approve_replan_proposal`, and `replan_node`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct ReplanGlueVerifyInput {
     pub operation: String,
+    /// Bound to the reservation separately. Never accept identity from tool arguments.
+    #[serde(skip)]
+    pub actor: pm_domain::PlannerActor,
+    #[serde(skip)]
+    pub agent_id: Option<String>,
+    #[serde(skip)]
+    pub instance_session: Option<String>,
+    #[serde(skip)]
+    pub now: f64,
+    /// Only approvals have a persisted proposal to retry across requests.
+    pub proposal_id: Option<String>,
     pub target_node_id: String,
     pub expected_version: Option<i32>,
     pub keep_children: Vec<String>,
@@ -97,7 +113,11 @@ pub enum ReplanGlueVerifyOutcome {
         effective_imports: Vec<String>,
         task_id: String,
         target_version: i32,
+        context_digest: String,
+        job_id: Option<String>,
     },
+    /// Verification is still running. No approval or graph mutation has committed.
+    Pending(Value),
     /// Target node moved past `expected_version` or was pruned before Lean check.
     Stale {
         target_status: String,

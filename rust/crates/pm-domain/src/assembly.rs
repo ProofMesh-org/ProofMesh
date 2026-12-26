@@ -44,7 +44,10 @@ fn evaluate(nodes: &[AssemblyNode<'_>]) -> Result<BTreeSet<String>, String> {
         let mut deps = BTreeSet::new();
         for dep in node.depends_on {
             let Some(&index) = ids.get(dep.as_str()) else {
-                return Err(format!("dependency {dep} is not a live node in this task"));
+                return Err(format!(
+                    "dependency {dep} is not a live node in this task (referenced by {})",
+                    node.node_id
+                ));
             };
             if !deps.insert(index) {
                 return Err(format!("duplicate dependency {dep}"));
@@ -60,10 +63,14 @@ fn evaluate(nodes: &[AssemblyNode<'_>]) -> Result<BTreeSet<String>, String> {
             pending[index] += 1;
             has_children[index] = true;
         }
+        let mut shared = BTreeSet::new();
         for child in &node.shared_children {
             let Some(&index) = ids.get(child) else {
                 return Err(format!("missing live shared child {child}"));
             };
+            if !shared.insert(index) {
+                return Err(format!("duplicate shared child {child}"));
+            }
             if nodes[index].parent_node_id != Some(node.node_id) {
                 parents[index].push(i);
                 pending[i] += 1;
@@ -97,4 +104,34 @@ fn evaluate(nodes: &[AssemblyNode<'_>]) -> Result<BTreeSet<String>, String> {
         return Err("decomposition would introduce a DAG cycle".into());
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_duplicate_shared_children() {
+        let nodes = vec![
+            AssemblyNode {
+                node_id: "root",
+                status: "DECOMPOSED",
+                parent_node_id: None,
+                depends_on: &[],
+                shared_children: vec!["shared", "shared"],
+                has_assembly_body: true,
+            },
+            AssemblyNode {
+                node_id: "shared",
+                status: "VERIFIED",
+                parent_node_id: None,
+                depends_on: &[],
+                shared_children: vec![],
+                has_assembly_body: true,
+            },
+        ];
+        let err = validate_assembly_graph(&nodes).unwrap_err();
+        assert!(err.contains("duplicate shared child shared"), "{err}");
+        assert!(assemblable_set(&nodes).is_empty());
+    }
 }

@@ -7,6 +7,9 @@
 
 mod capacity;
 
+use super::import_evidence::{
+    extract_worker_import_states, LivePoolImportEvidence, WorkerImportState,
+};
 use super::{redact, schedule, LiveService, LiveSnapshot};
 use pm_data::SystemRepository;
 use pm_domain::{BroadcastOverviewRaw, DomainError};
@@ -15,8 +18,9 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OnceCell};
 
 /// Loopback configuration for reading live external verifier pool counts from
 /// `pm-legacy-verifier-bridge` (or directly from `pm-draft-server` when no
@@ -54,6 +58,20 @@ pub(crate) struct ExternalVerifierPoolSnapshot {
     pub job_counts: BTreeMap<String, i64>,
     #[serde(default)]
     pub workers: Vec<Value>,
+    #[serde(default)]
+    pub attempt_classes: BTreeMap<String, i64>,
+    #[serde(default)]
+    pub queue_metrics_by_worker: BTreeMap<String, BTreeMap<String, i64>>,
+    #[serde(default)]
+    pub queue_metrics_by_member: BTreeMap<String, BTreeMap<String, i64>>,
+    #[serde(default)]
+    pub queued_max_wait_ms: Option<i64>,
+    #[serde(default)]
+    pub queue_wait_ms: Option<Value>,
+    #[serde(default)]
+    pub worker_attempt_ms: Option<Value>,
+    #[serde(default)]
+    pub peak_rss_mb: Option<Value>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -86,17 +104,35 @@ struct UpstreamPoolReply {
     jobs: BTreeMap<String, i64>,
     #[serde(default)]
     workers: Vec<Value>,
+    #[serde(default)]
+    attempt_classes: BTreeMap<String, i64>,
+    #[serde(default)]
+    queue_metrics: Option<Value>,
+    #[serde(default)]
+    queued: Option<Value>,
+    #[serde(default)]
+    queue_wait_ms: Option<Value>,
+    #[serde(default)]
+    worker_attempt_ms: Option<Value>,
+    #[serde(default)]
+    peak_rss_mb: Option<Value>,
 }
 
 const POOL_CACHE_TTL: Duration = Duration::from_secs(2);
 const POOL_FETCH_TIMEOUT: Duration = Duration::from_millis(500);
-const MAX_POOL_RESPONSE_BYTES: usize = 262_144;
+const MAX_POOL_RESPONSE_BYTES: usize = 1_048_576;
+
+struct PoolSample {
+    completed: Instant,
+    snapshot: Option<ExternalVerifierPoolSnapshot>,
+}
 
 pub struct ExternalVerifierPoolClient {
     http: reqwest::Client,
     summary: Option<(String, Option<String>)>,
     trusted: Vec<(String, String)>,
-    cache: Mutex<Option<(Instant, ExternalVerifierPoolSnapshot)>>,
+    cache: Mutex<Arc<OnceCell<PoolSample>>>,
+    latest_import_snapshot: Arc<RwLock<Option<Vec<WorkerImportState>>>>,
 }
 
 fn normalize_worker_row(raw: &Value, default_trusted: bool) -> Value {
@@ -148,6 +184,42 @@ fn normalize_worker_row(raw: &Value, default_trusted: bool) -> Value {
             .into(),
         )
     });
+    // Defense-in-depth: never surface a non-static worker with chronic
+    // environment faults (e.g. 0 passes with >=10 env faults or >=50% fault rate)
+    // as HEALTHY / ready=true even when talking to an unpatched upstream server.
+    let is_static = obj.get("auth_kind").and_then(Value::as_str) == Some("static");
+    let env_faults = obj
+        .get("environment_faults")
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        .max(0);
+    let completed = obj
+        .get("jobs_completed")
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        .max(0);
+    let failed = obj
+        .get("jobs_failed")
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        .max(0);
+    let total_attempts = completed.saturating_add(failed);
+    let chronic_env_faults = !is_static
+        && env_faults >= 10
+        && (completed == 0 || env_faults.saturating_mul(2) >= total_attempts);
+    if chronic_env_faults && obj.get("health_status").and_then(Value::as_str) == Some("HEALTHY") {
+        obj.insert("health_status".into(), Value::String("DEGRADED".into()));
+        obj.insert("ready".into(), Value::Bool(false));
+        obj.insert("trusted_dispatch".into(), Value::Bool(false));
+        obj.insert("available_slots".into(), json!(0));
+        obj.insert("available_trusted_slots".into(), json!(0));
+        obj.insert("available_draft_slots".into(), json!(0));
+        obj.insert(
+            "degraded_reason".into(),
+            Value::String("CHRONIC_ENV_FAULTS".into()),
+        );
+        obj.remove("effective_kinds");
+    }
     obj.entry("probe_pending".to_string())
         .or_insert(Value::Bool(status == "PROBING"));
     if !obj.contains_key("last_heartbeat_at") {
@@ -202,8 +274,20 @@ impl ExternalVerifierPoolClient {
             http,
             summary,
             trusted,
-            cache: Mutex::new(None),
+            cache: Mutex::default(),
+            latest_import_snapshot: Arc::new(RwLock::new(None)),
         })
+    }
+
+    pub fn import_evidence(&self) -> LivePoolImportEvidence {
+        LivePoolImportEvidence::new(Arc::clone(&self.latest_import_snapshot))
+    }
+
+    /// Refresh the cached external verifier pool telemetry and synchronously
+    /// update the `LivePoolImportEvidence` snapshot (safe to call from
+    /// background tasks without blocking request handlers).
+    pub async fn refresh_import_evidence(&self) {
+        let _ = self.fetch().await;
     }
 
     async fn fetch_one(
@@ -230,14 +314,40 @@ impl ExternalVerifierPoolClient {
     }
 
     pub(crate) async fn fetch(&self) -> Option<ExternalVerifierPoolSnapshot> {
-        {
-            let guard = self.cache.lock().await;
-            if let Some((fetched_at, snap)) = guard.as_ref() {
-                if fetched_at.elapsed() < POOL_CACHE_TTL {
-                    return Some(snap.clone());
-                }
+        // A cache generation has one initializer, shared across dashboard,
+        // direct pool and background requests. A cancelled read leaves the
+        // cell available to a waiter. Never hold the generation lock over I/O.
+        let cell = {
+            let mut guard = self.cache.lock().await;
+            if guard.get().is_some_and(|sample| {
+                sample.snapshot.is_none() || sample.completed.elapsed() >= POOL_CACHE_TTL
+            }) {
+                *guard = Arc::default();
             }
-        }
+            Arc::clone(&guard)
+        };
+        cell.get_or_init(|| async {
+            let snapshot = self.read_upstreams().await;
+            // A complete telemetry outage is unknown, not positive evidence
+            // that the previous worker inventory is still available.
+            let states = snapshot
+                .as_ref()
+                .map(|sample| extract_worker_import_states(&sample.workers));
+            *self
+                .latest_import_snapshot
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = states;
+            PoolSample {
+                completed: Instant::now(),
+                snapshot,
+            }
+        })
+        .await
+        .snapshot
+        .clone()
+    }
+
+    async fn read_upstreams(&self) -> Option<ExternalVerifierPoolSnapshot> {
         // Keep one timeout window for the draft pool and all trusted queues.
         // Preserve configured priority when duplicate workers are reported.
         let mut reads = tokio::task::JoinSet::new();
@@ -291,6 +401,7 @@ impl ExternalVerifierPoolClient {
             let mut added_slots = 0i64;
             let mut added_done = 0i64;
             let mut added_failed = 0i64;
+            let mut added_env_faults = 0i64;
             let mut deduped_any = false;
             for raw_worker in &r.workers {
                 let normalized = normalize_worker_row(raw_worker, default_trusted);
@@ -311,6 +422,13 @@ impl ExternalVerifierPoolClient {
                 added_failed = added_failed.saturating_add(
                     normalized
                         .get("jobs_failed")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0)
+                        .max(0),
+                );
+                added_env_faults = added_env_faults.saturating_add(
+                    normalized
+                        .get("environment_faults")
                         .and_then(Value::as_i64)
                         .unwrap_or(0)
                         .max(0),
@@ -371,25 +489,93 @@ impl ExternalVerifierPoolClient {
                 .unwrap_or(added_done)
                 .max(added_done)
                 .max(0);
+            let upstream_failed_env = r.jobs.get("FAILED_ENV").copied().unwrap_or(0).max(0);
+            let failed_env = upstream_failed_env.max(added_env_faults);
+            let non_env_worker_failed = added_failed.saturating_sub(added_env_faults).max(0);
             let failed = r
                 .failed_jobs
                 .or_else(|| r.jobs.get("FAILED").copied())
-                .unwrap_or(added_failed)
-                .max(added_failed)
+                .unwrap_or(non_env_worker_failed)
+                .max(non_env_worker_failed)
                 .max(0);
             for (status, count) in &r.jobs {
-                if !matches!(status.as_str(), "QUEUED" | "CLAIMED" | "DONE" | "FAILED") {
+                if !matches!(
+                    status.as_str(),
+                    "QUEUED" | "CLAIMED" | "DONE" | "FAILED" | "FAILED_ENV"
+                ) {
                     let entry = snap.job_counts.entry(status.clone()).or_insert(0);
                     *entry = entry.saturating_add((*count).max(0));
                 }
             }
-            for (status, count) in [("DONE", done), ("FAILED", failed)] {
+            for (status, count) in [
+                ("DONE", done),
+                ("FAILED", failed),
+                ("FAILED_ENV", failed_env),
+            ] {
                 let entry = snap.job_counts.entry(status.to_string()).or_insert(0);
                 *entry = entry.saturating_add(count);
             }
+            for (class, count) in &r.attempt_classes {
+                let entry = snap.attempt_classes.entry(class.clone()).or_insert(0);
+                *entry = entry.saturating_add((*count).max(0));
+            }
+            if let Some(qm) = r.queue_metrics.as_ref().and_then(Value::as_object) {
+                for (field, target) in [
+                    ("by_worker", &mut snap.queue_metrics_by_worker),
+                    ("by_member", &mut snap.queue_metrics_by_member),
+                ] {
+                    if let Some(map) = qm.get(field).and_then(Value::as_object) {
+                        for (entity, classes) in map {
+                            if let Some(cls_map) = classes.as_object() {
+                                let dst = target.entry(entity.clone()).or_default();
+                                for (cls, v) in cls_map {
+                                    if let Some(n) = v.as_i64() {
+                                        *dst.entry(cls.clone()).or_insert(0) += n.max(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(wait) = r
+                .queued
+                .as_ref()
+                .and_then(|q| q.get("max_wait_ms"))
+                .and_then(Value::as_i64)
+            {
+                snap.queued_max_wait_ms =
+                    Some(snap.queued_max_wait_ms.map_or(wait, |w| w.max(wait)));
+            }
+            if snap.queue_wait_ms.is_none()
+                && r.queue_wait_ms
+                    .as_ref()
+                    .and_then(|v| v.get("max"))
+                    .is_some_and(|v| !v.is_null())
+            {
+                snap.queue_wait_ms = r.queue_wait_ms.clone();
+            }
+            if snap.worker_attempt_ms.is_none()
+                && r.worker_attempt_ms
+                    .as_ref()
+                    .and_then(|v| v.get("samples"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    > 0
+            {
+                snap.worker_attempt_ms = r.worker_attempt_ms.clone();
+            }
+            if snap.peak_rss_mb.is_none()
+                && r.peak_rss_mb
+                    .as_ref()
+                    .and_then(|v| v.get("samples"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    > 0
+            {
+                snap.peak_rss_mb = r.peak_rss_mb.clone();
+            }
         }
-        let mut guard = self.cache.lock().await;
-        *guard = Some((Instant::now(), snap.clone()));
         Some(snap)
     }
 }
@@ -408,7 +594,7 @@ const JOB_STATUSES: [&str; 8] = [
 /// Fields exposed per worker inside `GET /api/admin/overview` (`live.workers`).
 /// Hardware fields (`hardware`, `hardware_at`) are intentionally excluded to
 /// match `proofmesh-web`'s `AdminWorker` contract.
-const ADMIN_WORKER_FIELDS: [&str; 23] = [
+const ADMIN_WORKER_FIELDS: [&str; 24] = [
     "trusted_dispatch",
     "verification_checks",
     "environment_faults",
@@ -417,6 +603,7 @@ const ADMIN_WORKER_FIELDS: [&str; 23] = [
     "quarantined",
     "quarantine_reason",
     "worker_id",
+    "display_name",
     "member_id",
     "status",
     "trusted",
@@ -445,6 +632,17 @@ fn project_jobs(pool: &ExternalVerifierPoolSnapshot) -> BTreeMap<&'static str, i
             jobs.insert(status, count.max(0));
         }
     }
+    if jobs.get("FAILED_ENV").copied().unwrap_or(0) == 0 {
+        let worker_env_faults: i64 = pool
+            .workers
+            .iter()
+            .filter_map(|w| w.get("environment_faults").and_then(Value::as_i64))
+            .filter(|&v| v > 0)
+            .sum();
+        if worker_env_faults > 0 {
+            jobs.insert("FAILED_ENV", worker_env_faults);
+        }
+    }
     jobs.insert("QUEUED", pool.queued_draft_jobs.max(0));
     jobs.insert("CLAIMED", pool.leased_jobs.max(pool.busy_slots).max(0));
     jobs
@@ -455,7 +653,7 @@ fn project_jobs(pool: &ExternalVerifierPoolSnapshot) -> BTreeMap<&'static str, i
 pub(super) fn live_verifiers_summary(
     mode: &str,
     backend: &str,
-    include_build_details: bool,
+    include_private_details: bool,
     pool: Option<&ExternalVerifierPoolSnapshot>,
 ) -> Value {
     let mut jobs = zero_jobs();
@@ -473,6 +671,49 @@ pub(super) fn live_verifiers_summary(
         }
         None => (0, 0, 0, 0, 0),
     };
+    let (
+        attempt_classes,
+        queue_metrics,
+        max_wait_ms,
+        queue_wait_ms,
+        worker_attempt_ms,
+        peak_rss_mb,
+    ) = match pool {
+        Some(p) => (
+            json!(p.attempt_classes),
+            if include_private_details {
+                json!({
+                    "by_class": p.attempt_classes,
+                    "by_worker": p.queue_metrics_by_worker,
+                    "by_member": p.queue_metrics_by_member,
+                })
+            } else {
+                json!({
+                    "by_class": p.attempt_classes,
+                    "by_worker": {},
+                    "by_member": {},
+                })
+            },
+            json!(p.queued_max_wait_ms),
+            p.queue_wait_ms
+                .clone()
+                .unwrap_or_else(|| json!({"p50": null, "p95": null, "max": null})),
+            p.worker_attempt_ms
+                .clone()
+                .unwrap_or_else(|| json!({"samples": 0, "p50": null, "p95": null})),
+            p.peak_rss_mb
+                .clone()
+                .unwrap_or_else(|| json!({"samples": 0, "p50": null, "p95": null, "max": null})),
+        ),
+        None => (
+            json!({}),
+            json!({"by_class": {}, "by_worker": {}, "by_member": {}}),
+            Value::Null,
+            json!({"p50": null, "p95": null, "max": null}),
+            json!({"samples": 0, "p50": null, "p95": null}),
+            json!({"samples": 0, "p50": null, "p95": null, "max": null}),
+        ),
+    };
     let mut summary = json!({
         "online_workers": online_workers,
         "total_workers": total_workers,
@@ -483,15 +724,16 @@ pub(super) fn live_verifiers_summary(
         "jobs": jobs,
         "capacity": capacity::project(pool),
         "capacity_alerts": [],
-        "attempt_classes": {},
+        "attempt_classes": attempt_classes,
         "module_builds": {},
         "quorum_conflicts": 0,
-        "queue_metrics": {"by_class": {}, "by_worker": {}, "by_member": {}},
-        "queued": {"count": queued_count, "max_wait_ms": null},
-        "queue_wait_ms": {"p50": null, "p95": null, "max": null},
-        "worker_attempt_ms": {"samples": 0, "p50": null, "p95": null},
+        "queue_metrics": queue_metrics,
+        "queued": {"count": queued_count, "max_wait_ms": max_wait_ms},
+        "queue_wait_ms": queue_wait_ms,
+        "worker_attempt_ms": worker_attempt_ms,
+        "peak_rss_mb": peak_rss_mb,
     });
-    if include_build_details {
+    if include_private_details {
         summary["build_details"] = json!([]);
     }
     summary
@@ -505,28 +747,71 @@ pub(super) fn project_verifier_pool<R, S: SystemRepository>(
 ) -> Result<LiveSnapshot, DomainError> {
     let runtime = svc.runtime()?;
     let mut jobs = zero_jobs();
-    let (workers, queued_count) = match pool {
+    let (workers, online_workers, total_workers, queued_count) = match pool {
         Some(p) => {
             jobs = project_jobs(p);
             let queued = jobs["QUEUED"];
-            (p.workers.clone(), queued)
+            (
+                p.workers.clone(),
+                p.online_workers,
+                p.total_workers.max(p.online_workers),
+                queued,
+            )
         }
-        None => (Vec::new(), 0),
+        None => (Vec::new(), 0, 0, 0),
+    };
+    let (
+        attempt_classes,
+        queue_metrics,
+        max_wait_ms,
+        queue_wait_ms,
+        worker_attempt_ms,
+        peak_rss_mb,
+    ) = match pool {
+        Some(p) => (
+            json!(p.attempt_classes),
+            json!({
+                "by_class": p.attempt_classes,
+                "by_worker": p.queue_metrics_by_worker,
+                "by_member": p.queue_metrics_by_member,
+            }),
+            json!(p.queued_max_wait_ms),
+            p.queue_wait_ms
+                .clone()
+                .unwrap_or_else(|| json!({"p50": null, "p95": null, "max": null})),
+            p.worker_attempt_ms
+                .clone()
+                .unwrap_or_else(|| json!({"samples": 0, "p50": null, "p95": null})),
+            p.peak_rss_mb
+                .clone()
+                .unwrap_or_else(|| json!({"samples": 0, "p50": null, "p95": null, "max": null})),
+        ),
+        None => (
+            json!({}),
+            json!({"by_class": {}, "by_worker": {}, "by_member": {}}),
+            Value::Null,
+            json!({"p50": null, "p95": null, "max": null}),
+            json!({"samples": 0, "p50": null, "p95": null}),
+            json!({"samples": 0, "p50": null, "p95": null, "max": null}),
+        ),
     };
     let mut payload = json!({
         "verifier_mode": runtime.verifier_mode,
         "backend": runtime.backend,
+        "online_workers": online_workers,
+        "total_workers": total_workers,
         "jobs": jobs,
         "workers": workers,
         "capacity": capacity::project(pool),
         "capacity_alerts": [],
-        "attempt_classes": {},
+        "attempt_classes": attempt_classes,
         "module_builds": {},
         "quorum_conflicts": 0,
-        "queue_metrics": {"by_class": {}, "by_worker": {}, "by_member": {}},
-        "queued": {"count": queued_count, "max_wait_ms": null},
-        "queue_wait_ms": {"p50": null, "p95": null, "max": null},
-        "worker_attempt_ms": {"samples": 0, "p50": null, "p95": null},
+        "queue_metrics": queue_metrics,
+        "queued": {"count": queued_count, "max_wait_ms": max_wait_ms},
+        "queue_wait_ms": queue_wait_ms,
+        "worker_attempt_ms": worker_attempt_ms,
+        "peak_rss_mb": peak_rss_mb,
     });
     redact(&mut payload, &svc.secrets);
     let etag = verifiers_etag(&payload);
@@ -539,8 +824,17 @@ pub fn verifiers_etag(payload: &Value) -> String {
     let mut state = payload.clone();
     if let Some(workers) = state.get_mut("workers").and_then(Value::as_array_mut) {
         for worker in workers.iter_mut().filter_map(Value::as_object_mut) {
-            worker.remove("last_heartbeat_at");
-            worker.remove("last_seen");
+            for volatile in [
+                "last_heartbeat_at",
+                "last_seen",
+                "capacity_expires_at",
+                "hardware_at",
+                "last_selfcheck",
+                "selfcheck_due_at",
+                "cooldown_until",
+            ] {
+                worker.remove(volatile);
+            }
         }
     }
     if let Some(queued) = state.get_mut("queued") {
@@ -669,218 +963,4 @@ pub(super) fn project_broadcasts_overview(raw: BroadcastOverviewRaw, secrets: &[
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn verifiers_etag_ignores_heartbeat_timestamp_and_wait_age() {
-        let a = json!({
-            "verifier_mode": "remote",
-            "jobs": {"QUEUED": 1},
-            "queued": {"count": 1, "max_wait_ms": 120.5},
-            "workers": [{"worker_id": "w1", "status": "ONLINE", "last_heartbeat_at": 100.0}],
-        });
-        let b = json!({
-            "verifier_mode": "remote",
-            "jobs": {"QUEUED": 1},
-            "queued": {"count": 1, "max_wait_ms": 999.9},
-            "workers": [{"worker_id": "w1", "status": "ONLINE", "last_heartbeat_at": 150.0}],
-        });
-        let c = json!({
-            "verifier_mode": "remote",
-            "jobs": {"QUEUED": 2},
-            "queued": {"count": 2, "max_wait_ms": 999.9},
-            "workers": [{"worker_id": "w1", "status": "ONLINE", "last_heartbeat_at": 150.0}],
-        });
-        assert_eq!(verifiers_etag(&a), verifiers_etag(&b));
-        assert_ne!(verifiers_etag(&a), verifiers_etag(&c));
-    }
-
-    #[test]
-    fn project_admin_live_excludes_hardware_fields_from_workers() {
-        let live = json!({
-            "runtime": {"version": "3.3.0"},
-            "outcomes": {"tasks_total": 1},
-            "alerts": [],
-            "online": {
-                "total_nodes": 2,
-                "role_counts": {"planner": 0, "prover": 1, "verifier": 1, "researcher": 0},
-                "planners": {"count": 0, "members": []},
-                "provers": {"count": 1, "members": []},
-                "verifiers": {"online_workers": 1},
-            },
-            "leaderboards": {
-                "verifiers": [{
-                    "worker_id": "w1",
-                    "member_id": "Ada",
-                    "status": "ONLINE",
-                    "trusted": true,
-                    "participant_shared_drafts": false,
-                    "active_jobs": 1,
-                    "max_concurrency": 4,
-                    "worker_version": "3.3.0",
-                    "health_status": "HEALTHY",
-                    "probe_pending": false,
-                    "hardware": {"cpu": {"logical_cores": 32}},
-                    "hardware_at": 1700000000.0,
-                }]
-            }
-        });
-        let admin_live = project_admin_live(&live, "remote");
-        let workers = admin_live["workers"].as_array().unwrap();
-        assert_eq!(workers.len(), 1);
-        assert_eq!(workers[0]["worker_id"], "w1");
-        assert_eq!(workers[0]["member_id"], "Ada");
-        assert!(workers[0].get("hardware").is_none());
-        assert!(workers[0].get("hardware_at").is_none());
-        assert_eq!(admin_live["online"]["provers"], 1);
-    }
-
-    #[tokio::test]
-    async fn pool_client_merges_trusted_and_draft_summary_and_degrades_on_404() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
-
-        async fn spawn_mock(status: &'static str, body: &'static str) -> String {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            tokio::spawn(async move {
-                loop {
-                    let Ok((mut sock, _)) = listener.accept().await else {
-                        break;
-                    };
-                    let mut buf = [0u8; 4096];
-                    let _ = sock.read(&mut buf).await;
-                    let resp = format!(
-                        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                    let _ = sock.write_all(resp.as_bytes()).await;
-                }
-            });
-            format!("http://{addr}")
-        }
-
-        let draft_url = spawn_mock(
-            "200 OK",
-            r#"{"online_workers":1,"ready_workers":1,"busy_workers":0,"queued_jobs":2,"workers":[{"worker_id":"draft-abc123","member_id":"Crescent12138","ready":true,"busy":false,"jobs_completed":3,"last_seen":1700000010}]}"#,
-        )
-        .await;
-        let trusted_url = spawn_mock(
-            "200 OK",
-            r#"{"online_workers":1,"total_workers":1,"busy_slots":1,"total_slots":1,"queued_jobs":1,"leased_jobs":1,"workers":[{"worker_id":"trusted-1","status":"ONLINE","trusted":true,"active_jobs":1,"max_concurrency":1,"jobs_completed":5,"last_seen":1700000020}]}"#,
-        )
-        .await;
-
-        let client = ExternalVerifierPoolClient::new(
-            Some(ExternalVerifierPoolConfig {
-                url: draft_url.clone(),
-                token: Some("draft-submit-secret-0123456789abcdef".into()),
-            }),
-            Some((trusted_url, "trusted-submit-secret-0123456789abcdef".into())),
-        )
-        .unwrap();
-        let snap = client.fetch().await.unwrap();
-        assert_eq!(snap.online_workers, 2);
-        assert_eq!(snap.total_workers, 2);
-        assert_eq!(snap.busy_slots, 1);
-        assert_eq!(snap.total_slots, 2);
-        assert_eq!(snap.queued_draft_jobs, 3);
-        assert_eq!(snap.leased_jobs, 1);
-        assert_eq!(snap.workers.len(), 2);
-        assert_eq!(snap.workers[0]["worker_id"], "trusted-1");
-        assert_eq!(snap.workers[0]["trusted"], true);
-        assert_eq!(snap.workers[1]["worker_id"], "draft-abc123");
-        assert_eq!(snap.workers[1]["member_id"], "Crescent12138");
-        assert_eq!(snap.workers[1]["participant_shared_drafts"], true);
-        assert_eq!(snap.workers[1]["health_status"], "HEALTHY");
-
-        // Graceful 404 degradation when trusted server lacks /v1/stats
-        let old_trusted = spawn_mock("404 Not Found", r#"{"error":"not_found"}"#).await;
-        let mixed_client = ExternalVerifierPoolClient::new(
-            Some(ExternalVerifierPoolConfig {
-                url: draft_url.clone(),
-                token: Some("draft-submit-secret-0123456789abcdef".into()),
-            }),
-            [
-                (old_trusted.clone(), "trusted-submit-secret-0123456789abcdef".into()),
-                (spawn_mock("200 OK", r#"{"online_workers":1,"total_workers":1,"total_slots":1,"workers":[{"worker_id":"axioms","effective_kinds":["AXIOMS"]}]}"#).await, "a".repeat(32)),
-                (spawn_mock("200 OK", r#"{"online_workers":1,"total_workers":1,"total_slots":1,"workers":[{"worker_id":"l2","effective_kinds":["L2"]}]}"#).await, "b".repeat(32)),
-            ],
-        )
-        .unwrap();
-        let mixed = mixed_client.fetch().await.unwrap();
-        assert_eq!(mixed.online_workers, 3);
-        assert_eq!(mixed.workers.len(), 3);
-        assert_eq!(mixed.workers[0]["effective_kinds"], json!(["AXIOMS"]));
-        assert_eq!(mixed.workers[1]["effective_kinds"], json!(["L2"]));
-        assert_eq!(mixed.workers[2]["participant_shared_drafts"], true);
-
-        let partial_client = ExternalVerifierPoolClient::new(
-            Some(ExternalVerifierPoolConfig {
-                url: draft_url,
-                token: Some("draft-submit-secret-0123456789abcdef".into()),
-            }),
-            Some((old_trusted, "trusted-submit-secret-0123456789abcdef".into())),
-        )
-        .unwrap();
-        let partial = partial_client.fetch().await.unwrap();
-        assert_eq!(partial.online_workers, 1);
-        assert_eq!(partial.workers.len(), 1);
-        assert_eq!(partial.job_counts.get("DONE").copied(), Some(3));
-
-        // When an upstream draft bridge omits `leased_jobs` but reports busy workers
-        // and completed jobs, `live_verifiers_summary` must surface matching CLAIMED/DONE counts.
-        let busy_draft_url = spawn_mock(
-            "200 OK",
-            r#"{"online_workers":2,"ready_workers":2,"busy_workers":2,"queued_jobs":1,"workers":[{"worker_id":"d1","ready":true,"busy":true,"jobs_completed":7,"jobs_failed":1,"last_seen":1700000010},{"worker_id":"d2","ready":true,"busy":true,"jobs_completed":2,"last_seen":1700000011}]}"#,
-        )
-        .await;
-        let busy_client = ExternalVerifierPoolClient::new(
-            Some(ExternalVerifierPoolConfig {
-                url: busy_draft_url,
-                token: None,
-            }),
-            None,
-        )
-        .unwrap();
-        let busy_snap = busy_client.fetch().await.unwrap();
-        assert_eq!(busy_snap.busy_slots, 2);
-        assert_eq!(busy_snap.leased_jobs, 2);
-        let summary = live_verifiers_summary("remote", "lean", false, Some(&busy_snap));
-        assert_eq!(summary["busy_slots"], 2);
-        assert_eq!(summary["jobs"]["CLAIMED"], 2);
-        assert_eq!(summary["jobs"]["QUEUED"], 1);
-        assert_eq!(summary["jobs"]["DONE"], 9);
-        assert_eq!(summary["jobs"]["FAILED"], 1);
-        assert_eq!(capacity::project(Some(&partial))["L1"]["workers"], 1);
-
-        // A legacy bridge can include a row already returned by /v1/stats.
-        // Preserve the trusted row and do not count its slots a second time.
-        let bridge = spawn_mock(
-            "200 OK",
-            r#"{"online_workers":2,"workers":[{"worker_id":"shared","participant_shared_drafts":true},{"worker_id":"draft","participant_shared_drafts":true,"max_concurrency":4,"active_jobs":1}]}"#,
-        ).await;
-        let trusted = spawn_mock(
-            "200 OK",
-            r#"{"online_workers":1,"workers":[{"worker_id":"shared","capability":"lean4:l2","status":"ONLINE"}]}"#,
-        ).await;
-        let mixed = ExternalVerifierPoolClient::new(
-            Some(ExternalVerifierPoolConfig {
-                url: bridge,
-                token: None,
-            }),
-            Some((trusted, "trusted-submit-secret-0123456789abcdef".into())),
-        )
-        .unwrap()
-        .fetch()
-        .await
-        .unwrap();
-        let lanes = capacity::project(Some(&mixed));
-        assert_eq!(mixed.online_workers, 2);
-        assert_eq!(mixed.total_slots, 5);
-        assert_eq!(lanes["L1"]["workers"], 1);
-        assert_eq!(lanes["L1"]["free_slots"], 3);
-        assert_eq!(lanes["L2"]["free_slots"], 1);
-    }
-}
+mod tests;

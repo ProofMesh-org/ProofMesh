@@ -11,8 +11,6 @@ use sqlx::{PgConnection, Row};
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-const HANDOFF_GRACE_SECONDS: f64 = 300.0;
-
 // ---------------------------------------------------------------------------
 // Repository traits
 // ---------------------------------------------------------------------------
@@ -29,6 +27,14 @@ pub trait SchemaMigrationRepository: Send + Sync {
 
 #[async_trait]
 pub trait AccountAdminRepository: Send + Sync {
+    async fn admin_node(&self, node_id: &str) -> Result<AdminNodeDetail, DataError>;
+    async fn correct_contributor(
+        &self,
+        node_id: &str,
+        actor: &str,
+        input: ContributorCorrection,
+    ) -> Result<ContributorCorrectionResult, DataError>;
+
     // Maintenance (/api/admin/settings / host_drain)
     async fn set_maintenance(&self, enabled: bool, now: f64)
         -> Result<MaintenanceState, DataError>;
@@ -130,13 +136,22 @@ pub trait AccountAdminRepository: Send + Sync {
         trusted: bool,
         now: f64,
     ) -> Result<AdminMemberTokenRecord, DataError>;
+    async fn demote_tokens_for_quarantined_worker(
+        &self,
+        worker_id: &str,
+        member_id_hint: Option<&str>,
+        now: f64,
+    ) -> Result<usize, DataError> {
+        let _ = (worker_id, member_id_hint, now);
+        Ok(0)
+    }
     async fn demote_tokens_by_participant_worker_id(
         &self,
         worker_id: &str,
         now: f64,
     ) -> Result<usize, DataError> {
-        let _ = (worker_id, now);
-        Ok(0)
+        self.demote_tokens_for_quarantined_worker(worker_id, None, now)
+            .await
     }
 
     // GitHub Web OAuth flows, sessions & membership (/auth/github/*, /api/admin/github)
@@ -150,6 +165,15 @@ pub trait AccountAdminRepository: Send + Sync {
         member: &str,
         now: f64,
     ) -> Result<(serde_json::Value, Vec<serde_json::Value>), DataError>;
+    /// Aggregate internal contribution credits from `internal_score_events`
+    /// (`DEC-07` Option A, `C-045`, `SEAM-04`).
+    async fn member_internal_credits(
+        &self,
+        member: &str,
+    ) -> Result<Option<serde_json::Value>, DataError> {
+        let _ = member;
+        Ok(None)
+    }
     async fn create_github_flow(
         &self,
         state_hash: &str,
@@ -162,6 +186,22 @@ pub trait AccountAdminRepository: Send + Sync {
         state_hash: &str,
         now: f64,
     ) -> Result<Option<String>, DataError>;
+    async fn create_github_device_flow(
+        &self,
+        handle_hash: &str,
+        record: &PendingDeviceFlowRecord,
+        now: f64,
+    ) -> Result<(), DataError>;
+    async fn take_github_device_flow(
+        &self,
+        handle_hash: &str,
+        now: f64,
+    ) -> Result<Option<PendingDeviceFlowRecord>, DataError>;
+    async fn restore_github_device_flow(
+        &self,
+        handle_hash: &str,
+        record: &PendingDeviceFlowRecord,
+    ) -> Result<(), DataError>;
     #[allow(clippy::too_many_arguments)]
     async fn create_github_session(
         &self,
@@ -192,10 +232,27 @@ pub trait AccountAdminRepository: Send + Sync {
 // SchemaMigrationRepository for PgRepositories
 // ---------------------------------------------------------------------------
 
+async fn isolate_tx_search_path(tx: &mut PgConnection) -> Result<(), DataError> {
+    let active_schema: Option<String> = sqlx::query_scalar("SELECT current_schema()::text")
+        .fetch_one(&mut *tx)
+        .await?;
+    let Some(active_schema) = active_schema else {
+        return Err(DataError::Query(
+            "PostgreSQL session has no active current_schema()".into(),
+        ));
+    };
+    sqlx::query("SELECT pg_catalog.set_config('search_path', pg_catalog.quote_ident($1), true)")
+        .bind(&active_schema)
+        .execute(&mut *tx)
+        .await?;
+    Ok(())
+}
+
 #[async_trait]
 impl SchemaMigrationRepository for PgRepositories {
     async fn list_recorded_migrations(&self) -> Result<Vec<RecordedMigrationRecord>, DataError> {
         let mut tx = self.pool.begin_read_only().await?;
+        isolate_tx_search_path(&mut tx).await?;
         let rows = sqlx::query(
             "SELECT version, name, applied_at, COALESCE(checksum, '') AS checksum \
              FROM schema_migrations ORDER BY version",
@@ -221,6 +278,7 @@ impl SchemaMigrationRepository for PgRepositories {
         checksum: &str,
     ) -> Result<bool, DataError> {
         let mut tx = self.pool.begin_read_write().await?;
+        isolate_tx_search_path(&mut tx).await?;
         let res = sqlx::query(
             "UPDATE schema_migrations SET checksum = $1 WHERE version = $2 AND checksum = ''",
         )
@@ -237,6 +295,25 @@ impl SchemaMigrationRepository for PgRepositories {
 // Helpers for PG transactions
 // ---------------------------------------------------------------------------
 
+/// Canonical schema-scoped, case-insensitive advisory lock serializing all
+/// member PAT creations, revocations, trust updates, GitHub role changes, and
+/// quarantine demotions (`SEAM-02`, `C-046`, `BLIND-J1B-01`).
+pub(super) async fn lock_member_pat(
+    tx: &mut PgConnection,
+    member_id: &str,
+) -> Result<(), DataError> {
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(
+             hashtext('pm_member_pat'),
+             hashtext(current_schema() || ':' || lower($1))
+         )",
+    )
+    .bind(member_id)
+    .execute(tx)
+    .await?;
+    Ok(())
+}
+
 async fn ensure_prover_slots(
     tx: &mut PgConnection,
     member_id: &str,
@@ -245,7 +322,10 @@ async fn ensure_prover_slots(
 ) -> Result<Vec<ProverInstanceRow>, DataError> {
     if for_update {
         sqlx::query(
-            "SELECT pg_advisory_xact_lock(hashtext('pm_prover_slots'), hashtext(lower($1)))",
+            "SELECT pg_advisory_xact_lock(
+                 hashtext('pm_prover_slots'),
+                 hashtext(current_schema() || ':' || lower($1))
+             )",
         )
         .bind(member_id)
         .execute(&mut *tx)
@@ -273,10 +353,10 @@ async fn fetch_prover_slots(
 ) -> Result<Vec<ProverInstanceRow>, DataError> {
     let sql = if for_update {
         "SELECT member_id, slot, agent_id, enabled, session_hash, issuer_hash, last_seen_at \
-         FROM prover_instances WHERE member_id = $1 ORDER BY slot FOR UPDATE"
+         FROM prover_instances WHERE LOWER(member_id) = LOWER($1) ORDER BY slot FOR UPDATE"
     } else {
         "SELECT member_id, slot, agent_id, enabled, session_hash, issuer_hash, last_seen_at \
-         FROM prover_instances WHERE member_id = $1 ORDER BY slot"
+         FROM prover_instances WHERE LOWER(member_id) = LOWER($1) ORDER BY slot"
     };
     let rows = sqlx::query(sql).bind(member_id).fetch_all(&mut *tx).await?;
     rows.iter()
@@ -319,7 +399,6 @@ async fn release_agents_nodes_then_sessions(
     .bind(agent_ids)
     .fetch_all(&mut *tx)
     .await?;
-    crate::summary_changes::touch_node_summary_changes(tx, &released_node_ids).await?;
     let sessions_res = sqlx::query(
         "WITH locked AS MATERIALIZED (
              SELECT session_id FROM contribution_sessions
@@ -374,16 +453,25 @@ async fn is_member_id_available(
     {
         return Ok(false);
     }
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('pm_member_id'), hashtext(lower($1)))")
-        .bind(member)
-        .execute(&mut *conn)
-        .await?;
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(
+             hashtext('pm_member_id'),
+             hashtext(current_schema() || ':' || lower($1))
+         )",
+    )
+    .bind(member)
+    .execute(&mut *conn)
+    .await?;
     let taken = sqlx::query(
         "SELECT 1 FROM member_tokens WHERE LOWER(member_id) = LOWER($1) \
          UNION ALL SELECT 1 FROM github_members WHERE LOWER(member_id) = LOWER($1) \
          UNION ALL SELECT 1 FROM tasks WHERE LOWER(owner_planner) = LOWER($1) \
          UNION ALL SELECT 1 FROM tasks, \
-             jsonb_array_elements_text(COALESCE(NULLIF(tasks.co_planners, ''), '[]')::jsonb) AS co(val) \
+             jsonb_array_elements_text(\
+                 CASE WHEN jsonb_typeof(pm_json_extract_jsonb(tasks.co_planners, '$')) = 'array' \
+                      THEN pm_json_extract_jsonb(tasks.co_planners, '$') \
+                      ELSE '[]'::jsonb END\
+             ) AS co(val) \
              WHERE LOWER(co.val) = LOWER($1) \
          UNION ALL SELECT 1 FROM pm_projects WHERE LOWER(owner_id) = LOWER($1) \
          UNION ALL SELECT 1 FROM pm_projects, unnest(pm_projects.members) AS pm_m(val) \
@@ -486,6 +574,19 @@ async fn lock_github_uid(tx: &mut PgConnection, uid: i64) -> Result<(), DataErro
 
 #[async_trait]
 impl AccountAdminRepository for PgRepositories {
+    async fn admin_node(&self, node_id: &str) -> Result<AdminNodeDetail, DataError> {
+        attribution::detail(self, node_id).await
+    }
+
+    async fn correct_contributor(
+        &self,
+        node_id: &str,
+        actor: &str,
+        input: ContributorCorrection,
+    ) -> Result<ContributorCorrectionResult, DataError> {
+        attribution::correct(self, node_id, actor, input).await
+    }
+
     async fn set_maintenance(
         &self,
         enabled: bool,
@@ -689,12 +790,21 @@ impl AccountAdminRepository for PgRepositories {
         members::set_member_token_trusted(self, token_id, trusted, now).await
     }
 
+    async fn demote_tokens_for_quarantined_worker(
+        &self,
+        worker_id: &str,
+        member_id_hint: Option<&str>,
+        now: f64,
+    ) -> Result<usize, DataError> {
+        members::demote_tokens_for_quarantined_worker(self, worker_id, member_id_hint, now).await
+    }
+
     async fn demote_tokens_by_participant_worker_id(
         &self,
         worker_id: &str,
         now: f64,
     ) -> Result<usize, DataError> {
-        members::demote_tokens_by_participant_worker_id(self, worker_id, now).await
+        members::demote_tokens_for_quarantined_worker(self, worker_id, None, now).await
     }
 
     async fn github_activity(
@@ -703,6 +813,13 @@ impl AccountAdminRepository for PgRepositories {
         now: f64,
     ) -> Result<(serde_json::Value, Vec<serde_json::Value>), DataError> {
         auth::github_activity(self, member, now).await
+    }
+
+    async fn member_internal_credits(
+        &self,
+        member: &str,
+    ) -> Result<Option<serde_json::Value>, DataError> {
+        auth::member_internal_credits(self, member).await
     }
 
     async fn manage_github(
@@ -729,6 +846,31 @@ impl AccountAdminRepository for PgRepositories {
         now: f64,
     ) -> Result<Option<String>, DataError> {
         auth::consume_github_flow(self, state_hash, now).await
+    }
+
+    async fn create_github_device_flow(
+        &self,
+        handle_hash: &str,
+        record: &PendingDeviceFlowRecord,
+        now: f64,
+    ) -> Result<(), DataError> {
+        auth::create_github_device_flow(self, handle_hash, record, now).await
+    }
+
+    async fn take_github_device_flow(
+        &self,
+        handle_hash: &str,
+        now: f64,
+    ) -> Result<Option<PendingDeviceFlowRecord>, DataError> {
+        auth::take_github_device_flow(self, handle_hash, now).await
+    }
+
+    async fn restore_github_device_flow(
+        &self,
+        handle_hash: &str,
+        record: &PendingDeviceFlowRecord,
+    ) -> Result<(), DataError> {
+        auth::restore_github_device_flow(self, handle_hash, record).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -778,6 +920,7 @@ impl AccountAdminRepository for PgRepositories {
 
 pub(crate) use auth::member_removed;
 
+mod attribution;
 mod auth;
 mod members;
 mod notices;

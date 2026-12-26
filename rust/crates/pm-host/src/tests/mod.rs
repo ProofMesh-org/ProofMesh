@@ -1,6 +1,9 @@
+mod admin_node_pg;
 mod github_account_pg;
+mod live_singleflight;
 mod model_tiers_pg;
 mod presence_pg;
+mod tier_reload_pg;
 mod verifiers_admin_pg;
 
 use std::collections::BTreeMap;
@@ -77,10 +80,12 @@ fn unwired_config() -> HostConfig {
         timeout: Duration::from_secs(5),
         traffic: Default::default(),
         public_live_cache: Duration::from_secs(2),
+        private_live_cache: Duration::from_secs(2),
         l1_sandbox: "remote".to_string(),
         unsafe_host_l1: false,
         tier_overrides: Vec::new(),
         member_tier_overrides: BTreeMap::new(),
+        tier_overrides_file: None,
         allow_unwired: true,
         metacognition: false,
         client_artifacts_hosted: false,
@@ -97,11 +102,15 @@ fn unwired_config() -> HostConfig {
         member_tokens: Vec::new(),
         pg_schema: None,
         pg_max_connections: 8,
+        pg_read_max_connections: None,
         pg_statement_timeout: None,
         backend: "lean".to_string(),
         reclaim_interval: Duration::from_secs(5),
         background_tasks: false,
         mcp_lease_ttl: Duration::from_secs(1800),
+        dispatch_guard_ttl: Some(Duration::from_secs(
+            pm_domain::projects::DEFAULT_DISPATCH_GUARD_TTL_SECS,
+        )),
         max_active_leases_per_member: None,
         planner_can_create_tasks: true,
         external_verifier: None,
@@ -231,10 +240,15 @@ async fn anonymous_live_snapshot_cache_honours_ttl() {
     assert!(hit);
     assert_eq!(second.etag, first.etag);
 
+    cache.invalidate();
+    let (updated, hit) = cache.get_or_load(async { Ok(snapshot(2)) }).await.unwrap();
+    assert!(!hit);
+    assert_eq!(updated.etag, snapshot(2).etag);
+
     let disabled = SnapshotCache::new(Duration::ZERO);
     for n in 1..=2 {
         let (fresh, hit) = disabled
-            .get_or_load(async { Ok(snapshot(n)) })
+            .get_or_load(async move { Ok(snapshot(n)) })
             .await
             .unwrap();
         assert!(!hit);
@@ -301,6 +315,7 @@ fn configuration_defaults_apply_when_nothing_is_set() {
     assert!(!config.open_registration);
     assert_eq!(config.l1_sandbox, "remote");
     assert_eq!(config.public_live_cache, Duration::from_secs(2));
+    assert_eq!(config.private_live_cache, Duration::from_secs(2));
     assert!(!config.unsafe_host_l1);
     assert!(config.tier_overrides.is_empty());
     assert!(config.member_tier_overrides.is_empty());

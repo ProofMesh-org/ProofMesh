@@ -3,8 +3,9 @@
 //! Only this module wires the layers together; `pm-router` never sees a
 //! database or an HTTP client.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,14 +15,15 @@ use pm_data::{
     queue_channel_for_schema, AccountAdminRepository, AuthRepository, ClusterRepository,
     McpProverRepository, NodeWriteRepository, PgPoolConfig, PgPoolHandle, PgRepositories,
     PgSystemRepository, PlannerWriteRepository, RuntimeSettingsRepository,
-    SchemaMigrationRepository,
+    SchemaMigrationRepository, SystemRepository, TaskRepository,
 };
 use pm_domain::{
     AdminMemberTokenRecord, AdminSetting, CreatePatInput, CreateTaskInput, CreatedPat, DomainError,
-    ForceReleaseNodeResult, GitHubAccountRead, GoldbachCatalogue, MaintenanceState,
-    MemberPatRecord, MigrationCheckReport, MigrationDefinition, PlannerActor, ProverAttachResult,
+    ForceReleaseNodeResult, GitHubAccountRead, MaintenanceState, MemberPatRecord,
+    MigrationCheckReport, MigrationDefinition, PlannerActor, ProverAttachResult,
     ProverConfigureCommand, ProverInstancesSnapshot, ProverPulseResult, PublishNoticeInput,
-    RejectReplanProposalInput, RejectReplanProposalResult, ReplanProposalDetail, RuntimeInfo,
+    RejectReplanProposalInput, RejectReplanProposalResult, ReplanProposalDetail,
+    ReviewCountCounterexampleRequest, ReviewCountCounterexampleResult, RuntimeInfo,
     SetNodeGuidanceResult, SetNodeRoutingInput, SetNodeRoutingResult, SiteNoticeRecord,
     TaskPolicyMetadata, TaskQuery, UpdateTaskPolicyInput,
 };
@@ -33,9 +35,8 @@ use pm_router::{
 use pm_service::account::sha256_hex;
 use pm_service::account::web::{GitHubOAuthClient, GitHubWebApi, GitHubWebService, WebFlow};
 use pm_service::auth::{sha256_bearer, AuthContext, AuthService, Credentials, ReadRoute};
-use pm_service::goldbach::{GoldbachGatewayService, GoldbachGatewaySurface};
 use pm_service::live::tiers::TierConfig;
-use pm_service::live::LiveSnapshot;
+use pm_service::live::TierSnapshot;
 use pm_service::mcp::{McpConfig, McpOutcome, McpSession, RepositoryPlannerTools};
 use pm_service::{
     AdminControlService, AdminSettingsService, GitHubAccountService, McpService,
@@ -46,10 +47,9 @@ use serde_json::Value;
 use tokio::sync::watch;
 
 use crate::background::{
-    spawn_reclaimer_loop, spawn_reflux_congestion_loop, spawn_task_breaker_loop,
-    spawn_verifier_reconciler_loop, BackgroundTasks, HostTelemetry,
+    spawn_reclaimer_loop, spawn_verifier_reconciler_loop, BackgroundTasks, HostTelemetry,
 };
-use crate::config::{runtime_info, token_config, HealthExtras, HostConfig};
+use crate::config::{runtime_info, tier_file, token_config, HealthExtras, HostConfig};
 
 /// Adapter from the composition root's `ServiceRegistry` to the router's
 /// [`ReadService`] boundary.
@@ -57,61 +57,20 @@ pub struct RegistryService<R, S> {
     registry: Arc<ServiceRegistry<R, S>>,
     /// Short-lived cache for the anonymous public snapshot; the Python host
     /// serves the same snapshot for `public_live_cache_seconds`.
-    public_live_cache: [SnapshotCache; 5],
+    public_live_cache: Arc<[SnapshotCache; 5]>,
+    /// Short-lived TTL + SWR + singleflight cache for role-independent `/api/leaderboard`.
+    leaderboard_cache: Arc<LeaderboardCache>,
+    /// Singleflight coalescer with configurable short TTL + bounded SWR for
+    /// authenticated live requests (#890).
+    live_coalescer: Arc<InFlightLiveCoalescer>,
+    /// Zero-TTL in-flight singleflight coalescer for `/api/tasks`.
+    tasks_coalescer: Arc<InFlightCoalescer<TasksCoalesceKey, Vec<Value>>>,
+    /// Zero-TTL in-flight singleflight coalescer for `/api/dispatch/queue`.
+    dispatch_coalescer: Arc<InFlightCoalescer<DispatchCoalesceKey, Value>>,
+    /// Digest-keyed index of members carrying personal model-tier overrides.
+    member_overrides: Arc<MemberOverrideIndex>,
     health_extras: HealthExtras,
-}
-
-/// One anonymous public view. Concurrent readers share a single in-progress load.
-pub(crate) struct SnapshotCache {
-    ttl: Duration,
-    slot: std::sync::Mutex<Arc<tokio::sync::OnceCell<SnapshotLoad>>>,
-}
-
-struct SnapshotLoad {
-    completed: std::time::Instant,
-    value: Result<LiveResponse, DomainError>,
-}
-
-impl SnapshotCache {
-    pub(crate) fn new(ttl: Duration) -> Self {
-        Self {
-            ttl,
-            slot: Default::default(),
-        }
-    }
-
-    /// The generation pointer is only held while picking the cell. An old
-    /// reader cannot publish into a newer generation, even if it resumes late.
-    /// A cancelled initializer leaves the cell available for another waiter.
-    pub(crate) async fn get_or_load(
-        &self,
-        load: impl std::future::Future<Output = Result<LiveSnapshot, DomainError>>,
-    ) -> Result<(LiveResponse, bool), DomainError> {
-        if self.ttl.is_zero() {
-            return load.await.map(|snapshot| (snapshot.into(), false));
-        }
-        let cell = {
-            let mut slot = self.slot.lock().expect("live cache");
-            if slot.get().is_some_and(|cached| {
-                cached.value.is_err() || cached.completed.elapsed() >= self.ttl
-            }) {
-                *slot = Arc::default();
-            }
-            Arc::clone(&slot)
-        };
-        let mut hit = true;
-        let cached = cell
-            .get_or_init(|| async {
-                hit = false;
-                let value = load.await.and_then(LiveResponse::shared);
-                SnapshotLoad {
-                    completed: std::time::Instant::now(),
-                    value,
-                }
-            })
-            .await;
-        cached.value.clone().map(|snapshot| (snapshot, hit))
-    }
+    settings: Option<Arc<dyn SettingsControlService>>,
 }
 
 impl<R, S> RegistryService<R, S> {
@@ -122,59 +81,74 @@ impl<R, S> RegistryService<R, S> {
     ) -> Self {
         Self {
             registry,
-            public_live_cache: std::array::from_fn(|_| SnapshotCache::new(public_live_cache_ttl)),
+            public_live_cache: Arc::new(std::array::from_fn(|_| {
+                SnapshotCache::new(public_live_cache_ttl)
+            })),
+            leaderboard_cache: Arc::new(LeaderboardCache::new(public_live_cache_ttl)),
+            live_coalescer: Arc::new(InFlightLiveCoalescer::default()),
+            tasks_coalescer: Arc::new(InFlightCoalescer::default()),
+            dispatch_coalescer: Arc::new(InFlightCoalescer::default()),
+            member_overrides: Arc::new(MemberOverrideIndex::default()),
             health_extras,
+            settings: None,
         }
     }
 
-    /// #726 sync-health slice; fail-closed when the host did not wire a
-    /// sync-health repository (mock registries without a Goldbach pool).
-    fn sync_health_service(
-        &self,
-    ) -> Result<&dyn pm_data::GoldbachSyncHealthRepository, DomainError> {
-        self.registry
-            .sync_health
-            .as_ref()
-            .ok_or_else(|| {
-                DomainError::ServiceUnavailable("goldbach sync health service is not wired".into())
-            })
-            .map(std::sync::Arc::as_ref)
+    pub fn with_settings(mut self, settings: Arc<dyn SettingsControlService>) -> Self {
+        self.settings = Some(settings);
+        self
     }
 
-    /// #726 reflux congestion slice; fail-closed when the host did not wire a
-    /// reflux repository (mock registries without a Goldbach pool).
-    fn reflux_congestion_service(
-        &self,
-    ) -> Result<&dyn pm_data::RefluxCongestionRepository, DomainError> {
-        self.registry
-            .reflux_congestion
-            .as_ref()
-            .ok_or_else(|| {
-                DomainError::ServiceUnavailable(
-                    "goldbach reflux congestion service is not wired".into(),
-                )
-            })
-            .map(std::sync::Arc::as_ref)
+    pub(crate) fn with_member_overrides(
+        mut self,
+        member_overrides: Arc<MemberOverrideIndex>,
+    ) -> Self {
+        self.member_overrides = member_overrides;
+        self
     }
 
-    /// #726 task-breaker slice; fail-closed when the host did not wire a
-    /// breaker repository (mock registries without a Goldbach pool).
-    fn task_breaker_service(&self) -> Result<&dyn pm_data::TaskBreakerRepository, DomainError> {
-        self.registry
-            .task_breaker
-            .as_ref()
-            .ok_or_else(|| {
-                DomainError::ServiceUnavailable("goldbach task breaker service is not wired".into())
-            })
-            .map(std::sync::Arc::as_ref)
+    pub(crate) fn with_private_live_cache_ttl(mut self, ttl: Duration) -> Self {
+        self.live_coalescer = Arc::new(InFlightLiveCoalescer::with_ttl(ttl));
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn live_in_flight_len(&self) -> usize {
+        self.live_coalescer.in_flight_len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn invalidate_live_coalescer(&self) {
+        self.live_coalescer.invalidate();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn invalidate_leaderboard_cache(&self) {
+        self.leaderboard_cache.invalidate();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tasks_in_flight_len(&self) -> usize {
+        self.tasks_coalescer.in_flight_len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dispatch_in_flight_len(&self) -> usize {
+        self.dispatch_coalescer.in_flight_len()
     }
 }
 
 mod adapters;
 mod admin;
+mod live_cache;
 mod read;
 pub use adapters::*;
 pub(crate) use admin::{AdminOverviewDeps, AdminOverviewSummary};
+pub(crate) use live_cache::{
+    live_sections_index, DispatchCoalesceKey, InFlightCoalescer, InFlightLiveCoalescer,
+    LeaderboardCache, LiveCoalesceKey, MemberOverrideIndex, PrivateScope, SnapshotCache,
+    TasksCoalesceKey,
+};
 
 /// Fail-closed service used when the host is started without PostgreSQL.
 pub struct UnwiredReadService;
@@ -286,16 +260,27 @@ impl ReadService for UnwiredReadService {
     ) -> Result<Value, DomainError> {
         Err(unwired())
     }
-
-    async fn sync_health(&self, _auth: &AuthContext) -> Result<Value, DomainError> {
-        Err(unwired())
-    }
 }
 
 /// Assembled HTTP router plus spawned background tasks for graceful shutdown.
 pub struct HostRuntime {
     pub router: Router,
     pub background: BackgroundTasks,
+}
+
+struct ModelTierReload {
+    catalog: Arc<CatalogWriter>,
+    path: PathBuf,
+}
+
+fn tier_metadata(snapshot: &TierSnapshot) -> Value {
+    serde_json::json!({
+        "version": snapshot.version,
+        "digest": snapshot.digest,
+        "global_rule_count": snapshot.global_rule_count,
+        "member_rule_count": snapshot.member_rule_count,
+        "member_count": snapshot.member_count,
+    })
 }
 
 /// Builds the PostgreSQL pool configuration from the environment overrides.
@@ -315,27 +300,40 @@ pub struct RegistryAccountService<R, S> {
     pats: PatTokenService<R>,
     github: GitHubAccountService<R>,
     admin: AdminControlService<R>,
+    public_live_cache: Arc<[SnapshotCache; 5]>,
+    leaderboard_cache: Arc<LeaderboardCache>,
+    live_coalescer: Arc<InFlightLiveCoalescer>,
     static_identities: Vec<(String, Vec<String>, String)>,
     registry: Arc<ServiceRegistry<R, S>>,
     overview: AdminOverviewDeps<R>,
+    tier_reload: Option<Arc<ModelTierReload>>,
 }
 
 impl<R: Clone + AccountAdminRepository, S> RegistryAccountService<R, S> {
-    pub(crate) fn new(
+    #[allow(clippy::too_many_arguments)]
+    fn new(
         repo: R,
         lease_limit: i64,
         static_identities: Vec<(String, Vec<String>, String)>,
         registry: Arc<ServiceRegistry<R, S>>,
         overview: AdminOverviewDeps<R>,
+        public_live_cache: Arc<[SnapshotCache; 5]>,
+        leaderboard_cache: Arc<LeaderboardCache>,
+        live_coalescer: Arc<InFlightLiveCoalescer>,
+        tier_reload: Option<Arc<ModelTierReload>>,
     ) -> Self {
         Self {
             provers: ProverInstanceService::new(repo.clone(), lease_limit),
             pats: PatTokenService::new(repo.clone()),
             github: GitHubAccountService::new(repo.clone()),
             admin: AdminControlService::new(repo),
+            public_live_cache,
+            leaderboard_cache,
+            live_coalescer,
             static_identities,
             registry,
             overview,
+            tier_reload,
         }
     }
 }
@@ -578,10 +576,13 @@ where
     async fn quarantine_verifier_worker(
         &self,
         worker_id: &str,
+        member_id: Option<&str>,
         _reason: &str,
         now: f64,
     ) -> Result<usize, DomainError> {
-        self.pats.demote_quarantined_worker(worker_id, now).await
+        self.pats
+            .demote_quarantined_worker(worker_id, member_id, now)
+            .await
     }
 
     async fn publish_notice(
@@ -629,6 +630,45 @@ where
         self.admin.maintenance_enabled().await
     }
 
+    async fn admin_node(
+        &self,
+        auth: &AuthContext,
+        node_id: &str,
+    ) -> Result<pm_domain::AdminNodeDetail, DomainError> {
+        require_admin_role(auth)?;
+        self.admin.admin_node(node_id).await
+    }
+
+    async fn correct_contributor(
+        &self,
+        auth: &AuthContext,
+        node_id: &str,
+        input: pm_domain::ContributorCorrection,
+    ) -> Result<pm_domain::ContributorCorrectionResult, DomainError> {
+        require_admin_role(auth)?;
+        if [&input.contributor, &input.reason]
+            .into_iter()
+            .any(|s| self.registry.live.contains_configured_credential(s))
+        {
+            return Err(DomainError::BadRequest(
+                "submitted data contains a ProofMesh credential".into(),
+            ));
+        }
+        let actor = auth.member_id.as_deref().unwrap_or("host");
+        let result = self
+            .admin
+            .correct_contributor(node_id, actor, input)
+            .await?;
+        if result.changed {
+            for cache in self.public_live_cache.iter() {
+                cache.invalidate();
+            }
+            self.leaderboard_cache.invalidate();
+            self.live_coalescer.invalidate();
+        }
+        Ok(result)
+    }
+
     async fn admin_overview(
         &self,
         auth: &AuthContext,
@@ -646,6 +686,32 @@ where
             online_window_seconds,
         )
         .await
+    }
+
+    async fn reload_model_tiers(&self, auth: &AuthContext) -> Result<Value, DomainError> {
+        require_admin_role(auth)?;
+        let actor = auth.member_id.as_deref().unwrap_or("host");
+        let Some(reload) = &self.tier_reload else {
+            tracing::warn!(target: "proofmesh.audit", action = "reload_model_tiers", actor,
+                "tier file not configured");
+            return Err(DomainError::ServiceUnavailable(
+                "model tier reload is not configured; set PROOFMESH_RUST_MODEL_TIER_OVERRIDES_FILE or PROOFMESH_MODEL_TIERS_FILE"
+                    .into(),
+            ));
+        };
+        let reload = reload.clone();
+        // Keep the transaction and publication together if the request disconnects.
+        let snapshot = tokio::spawn(async move {
+            reload.catalog.reload(reload.path.clone()).await
+        }).await.map_err(|_| DomainError::Internal("tier reload interrupted".into()))?
+        .inspect_err(|error| {
+            tracing::warn!(target: "proofmesh.audit", action = "reload_model_tiers", actor,
+                version = self.registry.live.tier_snapshot().version, %error, "model tier reload failed");
+        })?;
+        let metadata = tier_metadata(&snapshot);
+        tracing::info!(target: "proofmesh.audit", action = "reload_model_tiers", actor,
+            result = %metadata, "model tiers reloaded");
+        Ok(metadata)
     }
 }
 

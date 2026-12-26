@@ -30,13 +30,17 @@ pub async fn queue(State(state): State<AppState>, request: Request) -> Response 
         Ok(pairs) => pairs,
         Err(error) => return error.into_response(),
     };
-    // Retired whitelist: any other key is a 400.
+    let mut required_tags = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
-    for (key, _) in &pairs {
+    for (key, value) in &pairs {
+        if key == "required_tags" {
+            required_tags.push(value.clone());
+            continue;
+        }
         if !seen.insert(key)
             || !matches!(
                 key.as_str(),
-                "model_family" | "required_tags" | "limit" | "model_id" | "ready_only"
+                "model_family" | "limit" | "model_id" | "ready_only"
             )
         {
             return ApiError::from(DomainError::BadRequest(
@@ -48,7 +52,7 @@ pub async fn queue(State(state): State<AppState>, request: Request) -> Response 
     let value = |key: &str| query_value(&pairs, key);
     let query = match pm_service::dispatch::DispatchQuery::parse(
         value("model_family"),
-        value("required_tags"),
+        required_tags,
         value("limit"),
         value("model_id"),
         value("ready_only"),
@@ -56,6 +60,12 @@ pub async fn queue(State(state): State<AppState>, request: Request) -> Response 
         Ok(query) => query,
         Err(error) => return ApiError::from(error).into_response(),
     };
+    if let Some(response) = state
+        .traffic
+        .preflight(request.method(), &auth, Query::QUEUE)
+    {
+        return response;
+    }
     match state.service().dispatch_queue(&auth, now, &query).await {
         Ok(payload) => state.traffic.apply(
             request.method(),

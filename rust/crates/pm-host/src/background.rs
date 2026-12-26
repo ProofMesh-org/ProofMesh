@@ -1,10 +1,7 @@
 //! Background single-active lease reclaimer and lock-free host runtime telemetry for `/metrics`.
 
-mod task_health;
 #[cfg(test)]
 mod tests;
-
-pub use task_health::{spawn_reflux_congestion_loop, spawn_task_breaker_loop};
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -115,9 +112,9 @@ impl BackgroundTasks {
 /// Spawns the single-active background lease & queue reclaimer coroutine.
 ///
 /// Multiple `pm-host` replicas may run this loop concurrently; PostgreSQL's
-/// non-blocking `pg_try_advisory_xact_lock(hashtext(current_schema()))` inside
-/// [`LeaseReclaimer::reclaim_if_leader`] ensures only one leader mutates expired
-/// leases per sweep.
+/// non-blocking `pg_try_advisory_xact_lock(hashtext('pm_lease_reclaim'), hashtext(current_schema()))`
+/// inside [`LeaseReclaimer::reclaim_if_leader`] ensures a single writer at a time.
+/// Leadership can pass to another replica between committed batches of a sweep.
 pub fn spawn_reclaimer_loop<R>(
     repo: R,
     interval: Duration,
@@ -152,6 +149,7 @@ where
                     if report.total_reclaimed() > 0 {
                         tracing::info!(
                             expired_nodes = report.expired_nodes,
+                            expired_dispatch_guards = report.expired_dispatch_guards,
                             "reclaimed expired leases"
                         );
                     }
@@ -161,7 +159,11 @@ where
                             .elapsed_ms(elapsed_ms)
                             .detail_kv("trigger", serde_json::json!("timer"))
                             .detail_kv("acquired_lock", serde_json::json!(report.acquired_lock))
-                            .detail_kv("expired_nodes", serde_json::json!(report.expired_nodes));
+                            .detail_kv("expired_nodes", serde_json::json!(report.expired_nodes))
+                            .detail_kv(
+                                "expired_dispatch_guards",
+                                serde_json::json!(report.expired_dispatch_guards),
+                            );
                         tracing::info!(target: CHECKPOINT_TARGET, checkpoint_json = %ev.to_json_line());
                     }
                 }
@@ -183,6 +185,9 @@ where
     })
 }
 
+const SAME_HOST_PLAN_SWEEP_INTERVAL: Duration = Duration::from_secs(600);
+const SAME_HOST_PLAN_MAX_AGE: Duration = Duration::from_secs(300);
+
 /// Spawns the external `ProofMesh-Verifier` reconciliation loop for pending MCP
 /// verification jobs and v4 project deliveries.
 pub fn spawn_verifier_reconciler_loop<R>(
@@ -195,6 +200,20 @@ where
     R: ExternalVerifierRepository + Send + Sync + 'static,
 {
     tokio::spawn(async move {
+        if !*shutdown_rx.borrow() {
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    tracing::info!("background external verifier reconciler stopped");
+                    return;
+                }
+                swept = bridge.sweep_stale_same_host_plans(SAME_HOST_PLAN_MAX_AGE) => {
+                    if swept > 0 {
+                        tracing::info!(swept, "swept stale same-host verifier plans at startup");
+                    }
+                }
+            }
+        }
+        let mut last_plan_sweep = Instant::now();
         let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
@@ -226,6 +245,16 @@ where
                     v4_progressed,
                     "reconciled external verification dispatches"
                 );
+            }
+            if !*shutdown_rx.borrow() && last_plan_sweep.elapsed() >= SAME_HOST_PLAN_SWEEP_INTERVAL
+            {
+                let swept = bridge
+                    .sweep_stale_same_host_plans(SAME_HOST_PLAN_MAX_AGE)
+                    .await;
+                last_plan_sweep = Instant::now();
+                if swept > 0 {
+                    tracing::info!(swept, "swept stale same-host verifier plans");
+                }
             }
         }
         tracing::info!("background external verifier reconciler stopped");

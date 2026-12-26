@@ -69,6 +69,88 @@ async fn seed(pool: &PgPoolHandle) {
     tx.commit().await.unwrap();
 }
 
+async fn node_detail_and_guidance(pool: &PgPoolHandle, repo: &PgRepositories) {
+    use pm_data::PlannerWriteRepository;
+    use pm_domain::{DomainError, GuidanceBaseline, PlannerActor};
+    let mut tx = pool.begin_read_write().await.unwrap();
+    sqlx::query("UPDATE nodes SET verified_body='by trivial', verified_helpers='lemma h : True := by trivial', draft_checkpoint='private' WHERE node_id IN ('done','paused')")
+        .execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    assert!(repo.node_detail("wrong", "done").await.unwrap().is_none());
+    let solved = repo.node_detail("t", "done").await.unwrap().unwrap();
+    assert_eq!(solved.verified_body.as_deref(), Some("by trivial"));
+    assert_eq!(
+        solved.verified_helpers.as_deref(),
+        Some("lemma h : True := by trivial")
+    );
+    let paused = repo.node_detail("t", "paused").await.unwrap().unwrap();
+    assert!(paused.verified_body.is_none() && paused.verified_helpers.is_none());
+    let base = GuidanceBaseline {
+        version: paused.version,
+        planner_guidance: paused.planner_guidance,
+    };
+    let actor = PlannerActor {
+        role: "planner".into(),
+        member_id: Some("owner".into()),
+    };
+    repo.set_node_guidance(&actor, "paused", "first", Some(&base))
+        .await
+        .unwrap();
+    assert!(matches!(
+        repo.set_node_guidance(&actor, "paused", "stale", Some(&base))
+            .await,
+        Err(DomainError::Conflict(_))
+    ));
+    let latest = repo.node_detail("t", "paused").await.unwrap().unwrap();
+    assert_eq!(latest.planner_guidance, "first");
+    let old_version = GuidanceBaseline {
+        version: latest.version - 1,
+        planner_guidance: latest.planner_guidance,
+    };
+    assert!(matches!(
+        repo.set_node_guidance(&actor, "paused", "", Some(&old_version))
+            .await,
+        Err(DomainError::Conflict(_))
+    ));
+}
+
+async fn check_overview_fragment_bytes(pool: &PgPoolHandle, repo: &PgRepositories) {
+    for statement in [
+        "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend)
+         VALUES ('capacity','Capacity','True','[]','lean')",
+        "INSERT INTO nodes(task_id,node_id,parent_node_id,status,statement,imports,
+                           verified_body,verified_helpers,glue_proof,glue_helpers)
+         VALUES ('capacity','cap-root',NULL,'DECOMPOSED','True','[]','old','old','∀','α'),
+                ('capacity','cap-child','cap-root','VERIFIED','True','[]','λ','β','old','old'),
+                ('capacity','cap-old','cap-root','PRUNED','True','[]','old','old','old','old')",
+    ] {
+        sqlx::query(statement).execute(pool.pool()).await.unwrap();
+    }
+    let sizes = |bundle: pm_domain::TaskOverviewBundle| {
+        bundle
+            .nodes
+            .iter()
+            .map(|n| n.assembly_fragment_bytes)
+            .collect::<Vec<_>>()
+    };
+    let before = repo
+        .get_task_overview_bundle("capacity", 100.)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(sizes(before), [5, 4, 0]);
+    sqlx::query("UPDATE nodes SET version=version+1, status='OPEN' WHERE node_id='cap-child'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    let after = repo
+        .get_task_overview_bundle("capacity", 101.)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(sizes(after), [5, 0, 0]);
+}
+
 async fn exercise(config: PgPoolConfig) {
     let pool = PgPoolHandle::connect(&config).await.unwrap();
     pool.health_check().await.unwrap();
@@ -89,10 +171,32 @@ async fn exercise(config: PgPoolConfig) {
     seed(&pool).await;
     let repo = PgRepositories::new(pool.clone());
     common::check(&repo).await;
+    node_detail_and_guidance(&pool, &repo).await;
+    let open = repo.list_open_nodes("t", 100.).await.unwrap();
+    assert_eq!(open[0].node_id, "expired");
+    assert!(!open[0].has_checkpoint);
+    for draft in [
+        "by trivial",
+        r#"{"note":"handoff","partial_code":"","helpers":""}"#,
+    ] {
+        sqlx::query("UPDATE nodes SET draft_checkpoint=$1 WHERE node_id='expired'")
+            .bind(draft)
+            .execute(pool.pool())
+            .await
+            .unwrap();
+        let listed = repo.list_open_nodes("t", 100.).await.unwrap();
+        let entry = serde_json::to_value(&listed[0]).unwrap();
+        assert_eq!(entry["has_checkpoint"], true);
+        assert!(entry.get("draft_checkpoint").is_none());
+    }
     let tasks = repo.dispatch_tasks("lean").await.unwrap();
     assert_eq!(tasks.len(), 1);
     assert_eq!(tasks[0].task_id, "t");
-    let nodes = repo.dispatch_nodes("t", 100.).await.unwrap();
+    let batch = repo
+        .dispatch_read_batch(&["t".into()], 100., true, true)
+        .await
+        .unwrap();
+    let nodes = &batch.nodes["t"];
     assert_eq!(nodes.len(), 5);
     assert_eq!(
         nodes
@@ -106,8 +210,8 @@ async fn exercise(config: PgPoolConfig) {
         nodes.iter().find(|n| n.node_id == "live").unwrap().status,
         "LEASED"
     );
-    assert!(repo.negative_cache_families("t").await.unwrap().is_empty());
-    assert!(repo.skeleton_holes("t").await.unwrap().is_empty());
+    assert!(batch.cache_families.is_empty());
+    assert!(batch.holes.is_empty());
     check_note_pages(&pool, &repo).await;
     live_snapshot::consistent_across_write(&pool).await;
 
@@ -216,6 +320,7 @@ async fn exercise(config: PgPoolConfig) {
     assert!(matches!(DataError::from(e), DataError::Conflict(_)));
     tx.rollback().await.unwrap();
 
+    check_summary_activity(&pool, &repo).await;
     let mut tx = pool.begin_read_write().await.unwrap();
     sqlx::query("UPDATE tasks SET imports=$1 WHERE task_id=$2")
         .bind("bad json")
@@ -229,6 +334,7 @@ async fn exercise(config: PgPoolConfig) {
         Err(DataError::Decode(_))
     ));
     check_failure_pages(&pool, &repo).await;
+    check_overview_fragment_bytes(&pool, &repo).await;
     pool.close().await;
 
     // Opening the connection shares the 100 ms acquire budget, which a loaded host can exceed.
@@ -381,7 +487,14 @@ async fn read_every_hot_path(repo: &PgRepositories) {
     assert!(public.task_failures.is_empty());
     assert!(!private.task_failures["t"].is_empty());
     assert_eq!(public.task_nodes, private.task_nodes);
-    assert_eq!(private.task_nodes["t"], nodes);
+    assert!(private.task_nodes["t"]
+        .iter()
+        .all(|n| n.statement.is_empty()));
+    let mut expected_live_nodes = nodes.clone();
+    for node in &mut expected_live_nodes {
+        node.statement.clear();
+    }
+    assert_eq!(private.task_nodes["t"], expected_live_nodes);
     assert_eq!(
         repo.cluster_live_snapshot(100., 10.)
             .await
@@ -747,6 +860,81 @@ async fn check_note_pages(pool: &PgPoolHandle, repo: &PgRepositories) {
         Some("t")
     );
     assert_eq!(repo.note_node_task("absent").await.unwrap(), None);
+}
+
+async fn check_summary_activity(pool: &PgPoolHandle, repo: &PgRepositories) {
+    let all = TaskListFilter::default();
+    let before = repo.task_summaries(100., &all).await.unwrap();
+    let mut writer = pool.begin_read_write().await.unwrap();
+    for statement in [
+        r#"INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,owner_planner,co_planners)
+            VALUES ('notes','N','True','[]','lean','other','[]'),
+                   ('plans','P','True','[]','lean','other','[]'),
+                   ('jobs','J','True','[]','lean','other','["co"]'),
+                   ('empty','E','True','[]','lean','co','[]'),
+                   ('dispatch','D','True','[]','lean','other','[]')"#,
+        "INSERT INTO nodes(task_id,node_id,status,statement,imports)
+            VALUES ('dispatch','removed','PRUNED','True','[]'),
+                   ('plans','target','OPEN','True','[]'),
+                   ('jobs','parent','VERIFIED','True','[]'),
+                   ('jobs','child','OPEN','True','[]')",
+        "INSERT INTO node_edges(task_id,parent_id,child_id) VALUES ('jobs','parent','child')",
+        "INSERT INTO dispatch_events(node_id,actor,paused,category,reason,created_at)
+            VALUES ('removed','member',1,'normal','',94)",
+        "INSERT INTO task_notes(task_id,author_member,author_role,kind,authority,content,created_at)
+            VALUES ('notes','a','prover','question','peer','first',96),
+                   ('notes','a','prover','question','peer','second',95),
+                   ('jobs','a','prover','question','peer','older',97),
+                   ('t','a','prover','question','peer','tie',92)",
+        "INSERT INTO replan_proposals(proposal_id,task_id,target_node_id,proposer_member,status,
+                child_specs,glue_proof,rationale,target_version,created_at)
+            VALUES ('plan1','plans','target','a','PENDING','[]','trivial','split',1,93),
+                   ('plan2','plans','target','b','PENDING','[]','trivial','split',1,97),
+                   ('plan3','plans','target','c','REJECTED','[]','trivial','split',1,99)",
+        "INSERT INTO external_verification_jobs(job_id,operation,node_id,task_id,node_version,
+                lease_epoch,agent_id,member_id,submission_id,request_digest,payload_json,verifier_target,
+                verifier_request_id,verifier_request_json,status,pending,created_at,updated_at)
+            VALUES ('vj_'||repeat('a',32),'submit_proof','child','jobs',1,1,'a','m','s1','d','{}',
+                    'trusted','r1','{}','DONE',false,10,98),
+                   ('vj_'||repeat('b',32),'submit_proof','child','jobs',1,1,'a','m','s2','d','{}',
+                    'trusted','r2','{}','QUEUED',true,20,93)",
+    ] {
+        sqlx::query(statement).execute(&mut *writer).await.unwrap();
+    }
+    assert_eq!(repo.task_summaries(100., &all).await.unwrap(), before);
+    writer.commit().await.unwrap();
+
+    let rows = repo.task_summaries(100., &all).await.unwrap();
+    let actual: Vec<_> = rows
+        .iter()
+        .map(|r| {
+            (
+                r.task_id.as_str(),
+                r.recent_activity_at,
+                r.pending_replan_proposals,
+                r.total_leaves,
+            )
+        })
+        .collect();
+    assert_eq!(
+        actual,
+        [
+            ("dispatch", Some(94.), 0, 0),
+            ("empty", None, 0, 0),
+            ("jobs", Some(98.), 0, 1),
+            ("notes", Some(96.), 0, 0),
+            ("plans", Some(99.), 2, 1),
+            ("t", Some(92.), 1, 4),
+        ]
+    );
+    assert_eq!(rows[5], before[0]);
+    let managed = TaskListFilter {
+        managed_member: Some("co".into()),
+    };
+    assert_eq!(
+        repo.task_summaries(100., &managed).await.unwrap(),
+        [rows[1].clone(), rows[2].clone(), rows[5].clone()]
+    );
 }
 
 async fn check_failure_pages(pool: &PgPoolHandle, repo: &PgRepositories) {

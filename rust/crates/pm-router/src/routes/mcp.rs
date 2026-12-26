@@ -41,21 +41,32 @@ fn check_json_content_type(headers: &HeaderMap) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn attach_mcp_headers(response: &mut Response) {
+fn attach_mcp_headers(response: &mut Response, tools_hash: Option<&str>) {
     response.headers_mut().insert(
         HeaderName::from_static("x-proofmesh-version"),
         HeaderValue::from_static(HOST_VERSION),
     );
+    response.headers_mut().insert(
+        HeaderName::from_static("x-proofmesh-client-version"),
+        HeaderValue::from_static(pm_domain::RECOMMENDED_CLIENT_VERSION),
+    );
+    if let Some(hash) = tools_hash {
+        if let Ok(value) = HeaderValue::from_str(hash) {
+            response
+                .headers_mut()
+                .insert(HeaderName::from_static("x-proofmesh-tools-hash"), value);
+        }
+    }
 }
 
-fn mcp_json_response(status: StatusCode, payload: &Value) -> Response {
+fn mcp_json_response(status: StatusCode, payload: &Value, tools_hash: Option<&str>) -> Response {
     let mut response = json_response(payload);
     *response.status_mut() = status;
-    attach_mcp_headers(&mut response);
+    attach_mcp_headers(&mut response, tools_hash);
     response
 }
 
-fn mcp_parse_error_response() -> Response {
+fn mcp_parse_error_response(tools_hash: Option<&str>) -> Response {
     let payload = json!({
         "jsonrpc": "2.0",
         "id": Value::Null,
@@ -64,7 +75,39 @@ fn mcp_parse_error_response() -> Response {
             "message": "Parse error",
         }
     });
-    mcp_json_response(StatusCode::BAD_REQUEST, &payload)
+    mcp_json_response(StatusCode::BAD_REQUEST, &payload, tools_hash)
+}
+
+fn mcp_preflight_authorized(message: &Value, session: &pm_service::mcp::McpSession) -> bool {
+    // Query::mcp recognizes only views that require Planner access. The dispatcher
+    // validates this JSON-RPC envelope before it performs tool RBAC.
+    let Some(object) = message.as_object() else {
+        return false;
+    };
+    if object.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return false;
+    }
+    let Some(id) = object.get("id") else {
+        return false;
+    };
+    let valid_id = match id {
+        Value::String(_) => true,
+        Value::Number(number) => number.is_i64() || number.is_u64(),
+        _ => false,
+    };
+    if !valid_id {
+        return false;
+    }
+    if session.is_verifier_role() || session.is_instance() || !session.auth.planner() {
+        return false;
+    }
+    let Some(params) = message.get("params").and_then(Value::as_object) else {
+        return false;
+    };
+    match params.get("arguments") {
+        None => true,
+        Some(arguments) => arguments.is_object(),
+    }
 }
 
 /// Validates `vj_[0-9a-f]{32}` matching `proofmesh/server.py:719`.
@@ -104,13 +147,15 @@ pub async fn mcp_handler(State(state): State<AppState>, request: Request) -> Res
         Ok(svc) => svc,
         Err(err) => return err.into_response(),
     };
-    let session = match mcp
+    let mut session = match mcp
         .authenticate_mcp(credentials(request.headers()), now)
         .await
     {
         Ok(session) => session,
         Err(err) => return ApiError::from(err).into_response(),
     };
+    session.require_release_epoch |= request.headers().contains_key(header::ORIGIN);
+    let tools_hash = session.tools_hash();
 
     if let Err(err) = check_json_content_type(request.headers()) {
         return err.into_response();
@@ -122,7 +167,7 @@ pub async fn mcp_handler(State(state): State<AppState>, request: Request) -> Res
     };
     let message: Value = match serde_json::from_slice(&bytes) {
         Ok(value) => value,
-        Err(_) => return mcp_parse_error_response(),
+        Err(_) => return mcp_parse_error_response(Some(tools_hash)),
     };
 
     let rpc_method = message
@@ -143,6 +188,13 @@ pub async fn mcp_handler(State(state): State<AppState>, request: Request) -> Res
         .and_then(Value::as_str);
 
     let query = Query::mcp(&rpc_method, tool_name.as_deref(), tool_view);
+    let charge_query = query.filter(|_| mcp_preflight_authorized(&message, &session));
+    if let Some(query) = charge_query {
+        if let Some(mut response) = state.traffic.preflight(&Method::POST, &session.auth, query) {
+            attach_mcp_headers(&mut response, Some(tools_hash));
+            return response;
+        }
+    }
     let response = match mcp.dispatch_mcp(&session, &message, now).await {
         McpOutcome::NotificationAccepted => {
             if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
@@ -162,7 +214,7 @@ pub async fn mcp_handler(State(state): State<AppState>, request: Request) -> Res
             response
                 .headers_mut()
                 .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-            attach_mcp_headers(&mut response);
+            attach_mcp_headers(&mut response, Some(tools_hash));
             response
         }
         McpOutcome::Reply(mut payload) => {
@@ -203,16 +255,16 @@ pub async fn mcp_handler(State(state): State<AppState>, request: Request) -> Res
                     checkpoint_json = %ev.to_json_line()
                 );
             }
-            mcp_json_response(StatusCode::OK, &payload)
+            mcp_json_response(StatusCode::OK, &payload, Some(tools_hash))
         }
     };
-    if let Some(query) = query {
+    if let Some(query) = charge_query {
         let upstream_status = response.status();
         let mut response = state
             .traffic
             .apply(&Method::POST, &session.auth, query, response);
         if upstream_status != response.status() {
-            attach_mcp_headers(&mut response);
+            attach_mcp_headers(&mut response, Some(tools_hash));
         }
         response
     } else {
@@ -222,6 +274,9 @@ pub async fn mcp_handler(State(state): State<AppState>, request: Request) -> Res
 
 /// `POST /api/verification-jobs` -> `202 Accepted` + `Location: /api/verification-jobs/{job_id}`.
 pub async fn enqueue_verification_job(State(state): State<AppState>, request: Request) -> Response {
+    if let Err(err) = super::github::same_origin(&state, &request) {
+        return err.into_response();
+    }
     let now = now_seconds();
     let mcp = match require_mcp_service(&state) {
         Ok(svc) => svc,

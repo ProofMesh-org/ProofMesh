@@ -6,14 +6,12 @@
 pub mod account;
 pub mod auth;
 pub mod dispatch;
-pub mod goldbach;
 pub mod live;
 pub mod mcp;
 pub mod metrics;
 pub mod planner;
+pub mod planning;
 pub mod presence;
-#[cfg(test)]
-mod presence_tests;
 pub mod projects;
 pub mod verifier;
 pub mod workbench;
@@ -28,7 +26,7 @@ pub use auth::AuthService;
 pub use live::LiveService;
 pub use mcp::McpService;
 pub use metrics::MetricsExportService;
-pub use planner::{AdminSettingsService, PlannerWriteService, RuntimeSettingsService};
+pub use planner::{AdminSettingsService, PlannerWriteService};
 pub use workbench::WorkbenchService;
 
 /// Composition for the Phase 1 read services. Production uses separate system metadata.
@@ -36,15 +34,7 @@ pub struct ServiceRegistry<R, S> {
     pub auth: AuthService<R>,
     pub live: LiveService<R, S>,
     pub workbench: WorkbenchService<R>,
-    /// #726 Goldbach sync-health slice. `None` when the host did not wire a
-    /// sync-health repository (mock registries); the router answers 503 then.
-    pub sync_health: Option<std::sync::Arc<dyn pm_data::GoldbachSyncHealthRepository>>,
-    /// #726 Goldbach reflux congestion slice. `None` when the host did not
-    /// wire a reflux repository (mock registries); the router answers 503 then.
-    pub reflux_congestion: Option<std::sync::Arc<dyn pm_data::RefluxCongestionRepository>>,
-    /// #726 Goldbach task-breaker slice. `None` when the host did not wire
-    /// a breaker repository (mock registries); the router answers 503 then.
-    pub task_breaker: Option<std::sync::Arc<dyn pm_data::TaskBreakerRepository>>,
+    pub tier_resolver: std::sync::Arc<live::ModelTierResolver>,
 }
 impl<R: Clone + pm_data::AuthRepository + pm_data::TaskRepository, S> ServiceRegistry<R, S> {
     pub fn with_import_evidence(
@@ -53,39 +43,6 @@ impl<R: Clone + pm_data::AuthRepository + pm_data::TaskRepository, S> ServiceReg
     ) -> Self {
         self.workbench.evidence = evidence.clone();
         self.live.evidence = evidence;
-        self
-    }
-
-    /// Wires the #726 Goldbach sync-health slice. Kept separate from
-    /// [`Self::new`] because `GoldbachSyncHealthRepository` is an independent
-    /// trait from the registry's base repository bounds.
-    pub fn with_sync_health(
-        mut self,
-        repo: std::sync::Arc<dyn pm_data::GoldbachSyncHealthRepository>,
-    ) -> Self {
-        self.sync_health = Some(repo);
-        self
-    }
-
-    /// Wires the #726 Goldbach reflux congestion slice. Kept separate from
-    /// [`Self::new`] because `RefluxCongestionRepository` is an independent
-    /// trait from the registry's base repository bounds.
-    pub fn with_reflux_congestion(
-        mut self,
-        repo: std::sync::Arc<dyn pm_data::RefluxCongestionRepository>,
-    ) -> Self {
-        self.reflux_congestion = Some(repo);
-        self
-    }
-
-    /// Wires the #726 Goldbach task-breaker slice. Kept separate from
-    /// [`Self::new`] because `TaskBreakerRepository` is an independent trait
-    /// from the registry's base repository bounds.
-    pub fn with_task_breaker(
-        mut self,
-        repo: std::sync::Arc<dyn pm_data::TaskBreakerRepository>,
-    ) -> Self {
-        self.task_breaker = Some(repo);
         self
     }
 
@@ -114,23 +71,27 @@ impl<R: Clone + pm_data::AuthRepository + pm_data::TaskRepository, S> ServiceReg
         credentials: auth::StaticTokenConfig,
         tiers: live::tiers::TierConfig,
     ) -> Self {
-        let live = LiveService::new(repo.clone(), system, &credentials, tiers.clone());
+        let tier_resolver = std::sync::Arc::new(live::ModelTierResolver::new(tiers));
+        let live = LiveService::new_with_resolver(
+            repo.clone(),
+            system,
+            &credentials,
+            tier_resolver.clone(),
+        );
         Self {
             auth: AuthService::new(repo.clone(), credentials),
             live,
-            workbench: WorkbenchService::new(repo, tiers),
-            sync_health: None,
-            reflux_congestion: None,
-            task_breaker: None,
+            workbench: WorkbenchService::new_with_resolver(repo, tier_resolver.clone()),
+            tier_resolver,
         }
     }
 }
 use pm_data::SystemRepository;
-use pm_domain::{DomainError, HealthStatus, RuntimeInfo};
+use pm_domain::{DomainError, RuntimeInfo};
 
 /// Control-plane service boundary consumed by `pm-router`.
 pub trait HostService: Send + Sync {
-    fn health(&self) -> HealthStatus;
+    fn is_wired(&self) -> bool;
     fn runtime(&self) -> Result<RuntimeInfo, DomainError>;
 }
 
@@ -147,10 +108,8 @@ impl<R> DefaultHostService<R> {
 }
 
 impl<R: SystemRepository> HostService for DefaultHostService<R> {
-    fn health(&self) -> HealthStatus {
-        let mut status = HealthStatus::skeleton();
-        status.db_wired = self.repo.is_wired();
-        status
+    fn is_wired(&self) -> bool {
+        self.repo.is_wired()
     }
 
     fn runtime(&self) -> Result<RuntimeInfo, DomainError> {
@@ -167,9 +126,7 @@ mod tests {
     #[test]
     fn unwired_service_reports_unwired_health_and_503_runtime() {
         let service = DefaultHostService::new(UnwiredRepository);
-        let health = service.health();
-        assert!(health.ok);
-        assert!(!health.db_wired);
+        assert!(!service.is_wired());
         assert!(matches!(
             service.runtime(),
             Err(DomainError::ServiceUnavailable(_))
@@ -191,7 +148,7 @@ mod tests {
             endpoints: RuntimeEndpoints::default(),
         };
         let service = DefaultHostService::new(MockSystemRepository::new(expected.clone()));
-        assert!(service.health().db_wired);
+        assert!(service.is_wired());
         assert_eq!(service.runtime().expect("runtime"), expected);
     }
 }

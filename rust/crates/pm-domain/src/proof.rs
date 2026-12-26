@@ -2,6 +2,7 @@
 //! collaboration domain models (pure, I/O-free).
 
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 
 /// Active node lease returned by `claim_node` / `claim_next_node`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -14,6 +15,10 @@ pub struct ClaimedNodeLease {
     pub claimed_by: String,
     pub lease_expires_at: f64,
     pub initial_activity_deadline_at: Option<f64>,
+    pub session_deadline_at: Option<f64>,
+    pub max_verify_attempts: Option<i32>,
+    #[serde(default)]
+    pub verify_attempts_used: i32,
     pub statement: String,
     pub imports: Vec<String>,
     pub depends_on: Vec<String>,
@@ -51,6 +56,12 @@ pub struct ClaimNodeRequest {
     /// Optional per-member active lease cap enforced atomically on claim.
     #[serde(default)]
     pub max_active_leases_per_member: Option<i64>,
+    /// Optional work-time budget for this lease, in minutes.
+    #[serde(default)]
+    pub available_minutes: Option<i32>,
+    /// Optional cap on draft verifications for this lease.
+    #[serde(default)]
+    pub max_verify_attempts: Option<i32>,
 }
 
 impl ClaimNodeRequest {
@@ -66,6 +77,15 @@ impl ClaimNodeRequest {
 pub struct ClaimNextNodeRequest {
     /// When present, only these tasks are eligible. An empty list matches no tasks.
     pub task_ids: Option<Vec<String>>,
+    /// Additional task exclusions applied to the preview and rechecked in SQL.
+    #[serde(default)]
+    pub exclude_task_ids: Vec<String>,
+    /// Every listed tag must be present on the task.
+    #[serde(default)]
+    pub required_tags: Vec<String>,
+    /// Preview-ranked node IDs with observed versions. SQL revalidates every row.
+    #[serde(default)]
+    pub candidates: Vec<ClaimCandidate>,
     pub agent_id: String,
     pub member_key: String,
     pub model_id: String,
@@ -79,6 +99,19 @@ pub struct ClaimNextNodeRequest {
     /// Optional per-member active lease cap enforced atomically on claim.
     #[serde(default)]
     pub max_active_leases_per_member: Option<i64>,
+    /// Optional work-time budget for this lease, in minutes.
+    #[serde(default)]
+    pub available_minutes: Option<i32>,
+    /// Optional cap on draft verifications for this lease.
+    #[serde(default)]
+    pub max_verify_attempts: Option<i32>,
+}
+
+/// Preview-ranked candidate pinned to the version observed before transactional claim.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimCandidate {
+    pub node_id: String,
+    pub version: i32,
 }
 
 /// Request to renew an active node lease with optimistic epoch fencing.
@@ -124,6 +157,8 @@ pub struct SaveCheckpointRequest {
     pub output_tokens: i64,
     #[serde(default)]
     pub total_tokens: i64,
+    #[serde(default)]
+    pub lease_ttl_seconds: Option<f64>,
     pub submission_id: Option<String>,
     pub request_digest: Option<String>,
     pub now: f64,
@@ -204,6 +239,9 @@ pub enum SubmissionReceiptOutcome {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct OpenNodeItem {
     pub node_id: String,
+    /// Only presence is public here. The claimant can read the saved draft.
+    #[serde(default)]
+    pub has_checkpoint: bool,
     pub task_id: String,
     pub version: i32,
     pub statement: String,
@@ -232,6 +270,8 @@ pub struct PostNoteRequest {
     pub node_id: Option<String>,
     pub author_member: String,
     pub author_role: String,
+    #[serde(default)]
+    pub actor_member_id: Option<String>,
     pub kind: String,
     pub authority: String,
     pub content: String,
@@ -365,18 +405,30 @@ pub struct CommitVerifiedProofOutcome {
     pub replayed: bool,
 }
 
+fn default_child_difficulty() -> String {
+    "normal".to_string()
+}
+
 /// Child node specification emitted by `submit_skeleton` or `submit_refinement`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChildNodeSpec {
     pub node_id: String,
+    #[serde(default)]
     pub hole_name: Option<String>,
     pub statement: String,
+    #[serde(default)]
     pub imports: Vec<String>,
+    #[serde(default)]
     pub depends_on: Vec<String>,
+    #[serde(default = "default_child_difficulty")]
     pub difficulty: String,
+    #[serde(default)]
     pub min_tier: Option<String>,
+    #[serde(default)]
     pub preferred_tier: Option<String>,
+    #[serde(default)]
     pub hypothesis_changes: Vec<String>,
+    #[serde(default)]
     pub planner_guidance: String,
 }
 
@@ -388,25 +440,40 @@ pub struct CommitDecompositionRequest {
     pub parent_node_id: String,
     pub agent_id: String,
     pub member_key: String,
+    #[serde(default)]
     pub lease_epoch: Option<i32>,
+    #[serde(default)]
     pub expected_version: Option<i32>,
     pub glue_proof: String,
+    #[serde(default)]
     pub glue_helpers: String,
+    #[serde(default)]
     pub parent_imports: Vec<String>,
+    #[serde(default)]
     pub children: Vec<ChildNodeSpec>,
+    #[serde(default)]
     pub shared_child_ids: Vec<String>,
+    #[serde(default)]
     pub keep_child_id: Option<String>,
+    #[serde(default)]
     pub keep_fallback: String,
+    #[serde(default)]
     pub allowed_tiers: Vec<String>,
+    #[serde(default)]
     pub max_active_leases_per_member: Option<i64>,
     pub lease_ttl_seconds: f64,
     pub initial_activity_ttl_seconds: f64,
+    #[serde(default)]
     pub input_tokens: i64,
+    #[serde(default)]
     pub output_tokens: i64,
     #[serde(default)]
     pub total_tokens: i64,
+    #[serde(default)]
     pub submission_id: Option<String>,
+    #[serde(default)]
     pub request_digest: Option<String>,
+    #[serde(default)]
     pub now: f64,
 }
 
@@ -434,6 +501,75 @@ pub struct CommitDecompositionOutcome {
     pub replayed: bool,
 }
 
+fn attach_verifier_worker_id(mut payload: Value, worker_id: Option<&str>) -> String {
+    if let Some(wid) = worker_id {
+        payload["verifier_worker_id"] = json!(wid);
+    }
+    payload.to_string()
+}
+
+/// Pure wire-envelope formatter for settled leaf-proof external verification jobs (`C-062`).
+pub fn format_verified_proof_job_result(
+    outcome: Result<&CommitVerifiedProofOutcome, &str>,
+    submission_id: &str,
+    verifier_worker_id: Option<&str>,
+) -> String {
+    let payload = match outcome {
+        Ok(outcome) => json!({
+            "ok": true,
+            "verified": true,
+            "trusted": true,
+            "compiler_checked": true,
+            "node_id": outcome.node_id,
+            "task_id": outcome.task_id,
+            "version": outcome.version,
+            "lease_epoch": outcome.lease_epoch,
+            "status": outcome.status,
+            "task_ready_for_merge": outcome.task_ready_for_merge,
+            "merge_version": outcome.merge_version,
+            "replayed": outcome.replayed,
+            "submission_id": submission_id,
+        }),
+        Err(msg) => json!({
+            "ok": false,
+            "verified": false,
+            "trusted": true,
+            "compiler_checked": true,
+            "execution_class": "LEASE_CONFLICT",
+            "retryable": false,
+            "error": msg,
+            "submission_id": submission_id,
+        }),
+    };
+    attach_verifier_worker_id(payload, verifier_worker_id)
+}
+
+/// Pure wire-envelope formatter for settled decomposition external verification jobs (`C-062`).
+pub fn format_decomposition_job_result(
+    outcome: Result<&CommitDecompositionOutcome, &str>,
+    verifier_worker_id: Option<&str>,
+) -> String {
+    let payload = match outcome {
+        Ok(outcome) => json!({
+            "ok": true,
+            "verified": true,
+            "trusted": true,
+            "compiler_checked": true,
+            "decomposition": outcome,
+        }),
+        Err(msg) => json!({
+            "ok": false,
+            "verified": false,
+            "trusted": true,
+            "compiler_checked": true,
+            "execution_class": "LEASE_CONFLICT",
+            "retryable": false,
+            "error": msg,
+        }),
+    };
+    attach_verifier_worker_id(payload, verifier_worker_id)
+}
+
 /// Frozen import scope for a single task (`get_allowed_import_signatures`, `search_task_imports`, `search_toolkit_catalog`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskScopeRecord {
@@ -457,7 +593,43 @@ pub struct SearchVerifiedLemmasQuery {
     pub tag: Option<String>,
     pub only_merged: bool,
     pub include_proof: bool,
-    pub limit: usize,
+    pub candidate_limit: i64,
+}
+
+/// Typed request for bare version-fenced node reset (`replan_node`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResetNodeReplanRequest {
+    pub node_id: String,
+    pub now: f64,
+}
+
+/// Typed result returned by `PlannerWriteRepository::replan_node`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResetNodeReplanResult {
+    pub node_id: String,
+    pub version: i32,
+    pub status: String,
+    pub replanned_at: f64,
+}
+
+/// Typed request for reviewing a count counterexample attached to the active node version.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReviewCountCounterexampleRequest {
+    pub node_id: String,
+    pub failure_id: i64,
+    pub confirm: bool,
+    pub review_note: String,
+    pub now: f64,
+}
+
+/// Typed result returned by `PlannerWriteRepository::review_count_counterexample`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewCountCounterexampleResult {
+    pub node_id: String,
+    pub version: i32,
+    pub failure_id: i64,
+    pub disposition: String,
+    pub status: String,
 }
 
 /// Cluster-verified Lean lemma projection returned by `search_verified_lemmas`.
@@ -503,6 +675,10 @@ pub struct OverviewNodeRecord {
     pub planner_guidance: String,
     pub hypothesis_changes: Option<String>,
     pub has_assembly_body: bool,
+    /// Raw proof and helper bytes selected by this node's current status.
+    /// Only the task-wide estimate is exposed in the planner overview.
+    #[serde(skip)]
+    pub assembly_fragment_bytes: i64,
 }
 
 /// Exploration settings & pending decision count for `get_task_overview`.
@@ -618,6 +794,26 @@ pub struct TaskOverviewBundle {
     pub failure_aggregates: Vec<OverviewFailureAggregateRecord>,
     pub pending_proposals: Vec<OverviewProposalRecord>,
     pub negative_cache: Vec<OverviewNegativeCacheRecord>,
-    pub focus_paused: bool,
     pub exploration: Option<OverviewExplorationSettings>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn child_node_spec_deserializes_with_legacy_defaults() {
+        let spec: ChildNodeSpec = serde_json::from_str(r#"{"node_id":"c_1","statement":"True"}"#)
+            .expect("minimal ChildNodeSpec should deserialize");
+        assert_eq!(spec.node_id, "c_1");
+        assert_eq!(spec.statement, "True");
+        assert_eq!(spec.hole_name, None);
+        assert!(spec.imports.is_empty());
+        assert!(spec.depends_on.is_empty());
+        assert_eq!(spec.difficulty, "normal");
+        assert_eq!(spec.min_tier, None);
+        assert_eq!(spec.preferred_tier, None);
+        assert!(spec.hypothesis_changes.is_empty());
+        assert_eq!(spec.planner_guidance, "");
+    }
 }

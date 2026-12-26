@@ -18,25 +18,20 @@ jobs:
     outputs:
       client: ${{ steps.plan.outputs.client }}
       web: ${{ steps.plan.outputs.web }}
+      verifier: ${{ steps.plan.outputs.verifier }}
       image: ${{ steps.plan.outputs.image }}
       version: ${{ steps.plan.outputs.version }}
-      new_image: ${{ steps.plan.outputs.new_image }}
+      new_image: ${{ steps.image.outputs.new_image }}
+      image_digest: ${{ steps.image.outputs.image_digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
       - id: plan
-        env:
-          BEFORE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
           set -euo pipefail
           python3 deploy/production/plan.py >> "$GITHUB_OUTPUT"
-          if git diff --quiet "$BEFORE" HEAD -- deploy/verifier/release-tag; then
-            echo 'new_image=false' >> "$GITHUB_OUTPUT"
-          else
-            echo 'new_image=true' >> "$GITHUB_OUTPUT"
-          fi
       - name: Refuse version reuse or downgrade
         env:
           VERSION: ${{ steps.plan.outputs.version }}
@@ -47,14 +42,26 @@ jobs:
             test "$(git rev-list -1 "refs/tags/v$VERSION")" = "$GITHUB_SHA"
           fi
           test "$(printf '%s\n' "$latest" "v$VERSION" | sort -V | tail -1)" = "v$VERSION"
+      - id: image
+        name: Check the last release and the reviewed participant image
+        env:
+          IMAGE: ${{ steps.plan.outputs.image }}
+        run: |
+          set -euo pipefail
+          source deploy/production/image.sh
+          export DOCKER_CONFIG="$RUNNER_TEMP/production-anonymous"
+          mkdir "$DOCKER_CONFIG"
+          plan_image "$IMAGE" >> "$GITHUB_OUTPUT"
 
   # PRs already run ci.yml. Recheck the final merge commit on push.
   core:
     if: github.event_name == 'push'
     uses: ./.github/workflows/ci.yml
   rust:
+    needs: plan
     uses: ./.github/workflows/ci-rust.yml
   host:
+    needs: plan
     uses: ./.github/workflows/build-host.yml
     with:
       artifact: production-host
@@ -77,6 +84,8 @@ jobs:
           python scripts/check_scope.py
           python -m proofmesh_client.bundle dist
           python scripts/check_bundle.py dist
+          python -m scripts.build_hosted dist/hosted
+          python scripts/check_bundle.py dist/hosted
           cp proofmesh_client/installers/compose.yml dist/compose.yml
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -98,11 +107,17 @@ jobs:
           node-version: '22'
           cache: npm
       - run: |
+          set -euo pipefail
           npm ci
-          VITE_PROOFMESH_INSTALLER_CHANNEL=v3-dist npm run build
+          VITE_PROOFMESH_INSTALLER_CHANNEL=v3-dist npm run build -- --manifest web-manifest.json
           npm test
           npm run test:api
-          test -s dist/index.html
+          cd dist
+          test -s index.html
+          test -s web-manifest.json
+          # Keep both files visible to upload-artifact. Hash before any packaging or transfer.
+          find index.html web-manifest.json assets -type f -print0 |
+            LC_ALL=C sort -z | xargs -0 sha256sum > web-sha256.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: production-web
@@ -122,19 +137,8 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: ProofMesh-org/ProofMesh
-          ref: ff7e0eb2e5faaddbc4e914e8f45969ddd1ecc3f5
-          path: fallback
-          persist-credentials: false
-      - name: Resolve pinned independent ProofMesh-Verifier revision
-        id: verifier
-        run: |
-          sha=$(jq -er '.verifier.commit | select(test("^[0-9a-f]{40}$"))' tests/cross_repo/workbenches-v1.json)
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
           repository: ProofMesh-org/ProofMesh-Verifier
-          ref: ${{ steps.verifier.outputs.sha }}
+          ref: ${{ needs.plan.outputs.verifier }}
           path: independent-verifier
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -153,10 +157,19 @@ jobs:
         with:
           toolchain: stable
           targets: ${{ runner.arch == 'ARM64' && 'aarch64-unknown-linux-musl' || '' }}
+      - name: Cache integration dependencies for this architecture
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            rust -> target
+            independent-verifier -> target
+          key: production-integration-${{ runner.arch }}
+          save-if: ${{ github.event_name == 'push' }}
       - name: Run the stable installer with the release Worker and real Lean
         env:
           IMAGE: ${{ needs.plan.outputs.image }}
           NEW_IMAGE: ${{ needs.plan.outputs.new_image }}
+          IMAGE_DIGEST: ${{ needs.plan.outputs.image_digest }}
           CC_aarch64_unknown_linux_musl: musl-gcc
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
         run: |
@@ -165,7 +178,6 @@ jobs:
           cmp deploy/verifier/compose.yml candidate/production-client/compose.yml
           tar -xzf candidate/production-host/pm-host-release.tar.gz -C candidate
           jq -e --arg sha "$GITHUB_SHA" '.engine_commit == $sha' candidate/worker/worker-bundle.json
-          cargo build --locked --manifest-path independent-verifier/Cargo.toml --bin pm-verifier-server
           if [[ "$RUNNER_ARCH" == ARM64 ]]; then
             cargo build --release --locked --manifest-path independent-verifier/Cargo.toml \
               --target aarch64-unknown-linux-musl -p pm-worker --bin pm-worker
@@ -185,20 +197,39 @@ jobs:
           fi
           install -m 0555 deploy/verifier/participant-entrypoint.sh \
             candidate/docker-worker/participant-entrypoint.sh
+          # Start Docker only after the Worker is staged. The remaining builds
+          # write to Cargo targets outside the Docker context.
           if [[ "$NEW_IMAGE" == true ]]; then
+            project_rev=$(jq -er '.goldbach_baseline.commit | select(test("^[0-9a-f]{40}$"))' deploy/production/release.json)
             docker build --network=none --build-arg "TARGETARCH=$arch" \
-              -t "$IMAGE" -f deploy/verifier/Dockerfile candidate/docker-worker
+              --build-arg "PROJECT_REVISION=$project_rev" \
+              -t "$IMAGE" -f deploy/verifier/Dockerfile candidate/docker-worker &
           else
-            docker pull "$IMAGE"
+            [[ "$NEW_IMAGE" == false && "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+            IMAGE="${IMAGE%:*}@$IMAGE_DIGEST"
+            docker pull "$IMAGE" &
           fi
+          image_pid=$!
+          trap 'kill "$image_pid" 2>/dev/null || true' EXIT
+          cargo build --locked --manifest-path independent-verifier/Cargo.toml --bin pm-verifier-server
           host=candidate/bin/pm-host
           if [[ "$RUNNER_ARCH" == ARM64 ]]; then
             cargo build --locked --manifest-path rust/Cargo.toml -p pm-host --bin pm-host
             host=rust/target/debug/pm-host
           fi
-          python scripts/e2e_participant.py --host "$host" --fallback fallback \
+          # Stage the native test before the harness creates its disposable PG16 and verifier credentials.
+          auto_close_test=$(cargo test --locked --manifest-path rust/Cargo.toml -p pm-service \
+            --test pg_refinement_keep_child --no-run --message-format=json-render-diagnostics |
+            jq -ers '[.[] | select(.reason == "compiler-artifact" and .profile.test and
+              .target.name == "pg_refinement_keep_child") | .executable] |
+              if length == 1 then .[0] else error("expected one pg_refinement_keep_child test executable") end')
+          test -x "$auto_close_test"
+          wait "$image_pid"
+          trap - EXIT
+          python scripts/e2e_participant.py --host "$host" \
             --client candidate/production-client/client.pyz \
             --verifier-server independent-verifier/target/debug/pm-verifier-server \
+            --auto-close-test "$auto_close_test" \
             --image "$IMAGE"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: runner.arch == 'ARM64'
@@ -235,6 +266,7 @@ jobs:
       VERSION: ${{ needs.plan.outputs.version }}
       IMAGE: ${{ needs.plan.outputs.image }}
       NEW_IMAGE: ${{ needs.plan.outputs.new_image }}
+      IMAGE_DIGEST: ${{ needs.plan.outputs.image_digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

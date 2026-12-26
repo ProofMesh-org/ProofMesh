@@ -1,30 +1,103 @@
 //! Lease-free trusted Lean 4 glue verification for replan proposals,
 //! proposal approvals, and child-preserving planner replans.
+mod jobs;
 use super::{contract_identifier, ExternalVerifierBridge};
 use crate::verifier::{
-    assembly::assemble_glue_obligation,
+    assembly::{assemble_glue_obligation, check_projected_task_bytes},
     client::{TrustedJobStatus, VerifierLeanPayload, VerifierRequestEnvelope},
     is_lean_l1_capability, ReplanGlueVerifyInput, ReplanGlueVerifyOutcome,
 };
 use pm_data::{DataError, ExternalVerifierRepository};
 use pm_domain::{DomainError, ReplanPreflightRequest};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
-fn random_replan_request_id() -> Result<String, DomainError> {
-    let mut bytes = [0u8; 16];
-    getrandom::getrandom(&mut bytes)
-        .map_err(|_| DomainError::Internal("OS randomness unavailable".into()))?;
-    Ok(format!("pmreplan-{}", hex::encode(bytes)))
+// Approval is asynchronous: this budget covers transport only, never a wait
+// for a worker to finish. Keep it below the router's default 30s deadline.
+const APPROVAL_RPC_BUDGET: Duration = Duration::from_secs(5);
+const MAX_APPROVAL_ATTEMPTS: usize = 8;
+
+fn retryable_terminal(status: &TrustedJobStatus) -> bool {
+    match status {
+        TrustedJobStatus::Exhausted => true,
+        TrustedJobStatus::Completed {
+            outcome,
+            trusted,
+            verified: false,
+            ..
+        } => outcome == "infra_fault" || !trusted,
+        _ => false,
+    }
 }
 
 impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
+    // The queue is durable and replays equal envelopes. Concurrent first
+    // callers can both see 404, but only one gets a new queue entry. Always
+    // let the client verify the full request binding and signed receipt.
+    async fn approval_status(
+        &self,
+        proposal_id: &str,
+        payload: &mut VerifierLeanPayload,
+    ) -> Result<TrustedJobStatus, DomainError> {
+        // Both IDs are empty here. The payload binds the assembled source,
+        // frozen signature, allowed imports, target version and verifier lane.
+        let key = serde_json::to_vec(&(
+            "pm-replan-approval-v1",
+            proposal_id,
+            self.api.lean_replay_scope(),
+            &*payload,
+        ))
+        .map_err(|e| DomainError::Internal(format!("serialize approval key: {e}")))?;
+        let base = hex::encode(Sha256::digest(key));
+        // Walk only previously *terminal* infrastructure failures. A timeout,
+        // transport error, or rejected proof must never mint a new attempt.
+        // Bound work per review and dispatch at most one fresh job.
+        for attempt in 0..MAX_APPROVAL_ATTEMPTS {
+            let id = format!("pmreplan-{base}-{attempt}");
+            payload.request.request_id = id.clone();
+            payload.request.delivery_id = id;
+            match self.api.probe_trusted_status(&payload.request).await {
+                Ok(status) if retryable_terminal(&status) => continue,
+                Ok(status) => return Ok(status),
+                Err(DomainError::NotFound(_)) => {
+                    self.api.enqueue_trusted_lean(payload).await?;
+                    return match self.api.poll_trusted_status(&payload.request).await {
+                        Err(DomainError::NotFound(_)) => Err(DomainError::ServiceUnavailable(
+                            "verifier lost the approval request; retry the same proposal".into(),
+                        )),
+                        result => result,
+                    };
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(DomainError::ServiceUnavailable(format!(
+            "approval verification exhausted {MAX_APPROVAL_ATTEMPTS} infrastructure attempts (request_id={})",
+            payload.request.request_id
+        )))
+    }
+
     pub(super) async fn verify_replan_glue_impl(
         &self,
         input: ReplanGlueVerifyInput,
     ) -> Result<ReplanGlueVerifyOutcome, DomainError> {
         let started = Instant::now();
+        let approval = input.operation == "approve_replan_proposal";
+        if !approval && !pm_domain::is_replan_verification_job(&input.operation) {
+            return Err(DomainError::BadRequest("unknown replan operation".into()));
+        }
+        let planner = matches!(input.actor.role.as_str(), "admin" | "planner");
+        let proposer = input.operation == "propose_replan" && input.actor.role == "prover";
+        if !(planner || proposer) {
+            return Err(DomainError::Forbidden("replan role required".into()));
+        }
+        if input.instance_session.is_some() && input.operation != "propose_replan" {
+            return Err(DomainError::Forbidden(
+                "planner credentials required".into(),
+            ));
+        }
 
         // Check staleness BEFORE loading kept/shared children so an approval
         // targeting a node whose version moved (or became VERIFIED/PRUNED)
@@ -49,7 +122,8 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         }
 
         // Read-only structural & DAG preflight before spending external Lean compute.
-        self.repo
+        let prune_ids = self
+            .repo
             .preflight_replan(&ReplanPreflightRequest {
                 target_node_id: input.target_node_id.clone(),
                 keep_children: input.keep_children.clone(),
@@ -129,13 +203,35 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             &input.glue_helpers,
             None,
         )?;
+        let mut excluded_ids = Vec::with_capacity(1 + prune_ids.len());
+        excluded_ids.push(ctx.leaf.node_id.clone());
+        excluded_ids.extend(prune_ids);
+        let other_bytes = self
+            .repo
+            .task_other_fragment_bytes(&ctx.leaf.task_id, &excluded_ids)
+            .await
+            .map_err(DataError::into_domain)?;
+        let new_children_bytes: usize = input
+            .children
+            .iter()
+            .fold(0usize, |acc, c| acc.saturating_add(c.statement.len()));
+        check_projected_task_bytes(
+            &ctx.leaf.task_id,
+            other_bytes,
+            ctx.leaf.statement.len().saturating_add(new_children_bytes),
+            input.glue_proof.len(),
+            input.glue_helpers.len(),
+        )?;
         let effective_imports: Vec<String> = assembled.effective_imports.iter().cloned().collect();
+        let context_digest = ctx.replan_context_digest()?;
 
         if ctx.leaf.backend == "mock" {
             return Ok(ReplanGlueVerifyOutcome::Passed {
                 effective_imports,
                 task_id: ctx.leaf.task_id,
                 target_version: ctx.leaf.node_version,
+                context_digest,
+                job_id: None,
             });
         }
 
@@ -151,22 +247,21 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             )));
         }
 
-        let req_id = random_replan_request_id()?;
         let verifier_req = VerifierRequestEnvelope {
             schema_version: 1,
-            request_id: req_id.clone(),
+            request_id: String::new(),
             project_id: contract_identifier("task", &ctx.leaf.task_id),
-            bench_id: "lean4-glue".into(),
+            bench_id: crate::verifier::LEAN4_BENCH_ID.into(),
             manifest_version: "1".into(),
             work_id: contract_identifier("node", &ctx.leaf.node_id),
             work_version: u64::try_from(ctx.leaf.node_version.max(1)).unwrap_or(1),
-            delivery_id: req_id,
+            delivery_id: String::new(),
             capability: trusted_cap.to_owned(),
             environment_id: trusted_env.to_owned(),
             content_sha256: assembled.content_sha256,
         };
-        let lean_payload = VerifierLeanPayload {
-            request: verifier_req.clone(),
+        let mut lean_payload = VerifierLeanPayload {
+            request: verifier_req,
             source: assembled.source,
             signatures: vec![assembled.signature],
             allowed_imports: assembled.allowed_imports,
@@ -175,106 +270,120 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             submitter_member_id: None,
         };
 
-        self.api.enqueue_trusted_lean(&lean_payload).await?;
-
-        let deadline = started + self.glue_inline_wait;
-        let mut delay = Duration::from_millis(250);
-        let mut first_attempt = true;
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            let status = if first_attempt && self.glue_inline_wait.is_zero() {
-                self.api.poll_trusted_status(&verifier_req).await?
-            } else if remaining.is_zero() {
-                return Err(DomainError::ServiceUnavailable(format!(
-                    "replan glue verification timed out for {} (request_id={}); retry shortly",
-                    input.operation, verifier_req.request_id
-                )));
-            } else {
-                match tokio::time::timeout(remaining, self.api.poll_trusted_status(&verifier_req))
-                    .await
-                {
-                    Ok(res) => res?,
-                    Err(_) => {
-                        return Err(DomainError::ServiceUnavailable(format!(
-                            "replan glue verification timed out for {} (request_id={}); retry shortly",
-                            input.operation, verifier_req.request_id
-                        )));
-                    }
-                }
-            };
-            first_attempt = false;
-
-            match status {
-                TrustedJobStatus::Completed { verified: true, .. } => {
-                    return Ok(ReplanGlueVerifyOutcome::Passed {
-                        effective_imports,
-                        task_id: ctx.leaf.task_id,
-                        target_version: ctx.leaf.node_version,
-                    });
-                }
-                TrustedJobStatus::Completed {
-                    outcome,
-                    trusted,
-                    failure_class,
-                    verified: false,
-                    receipt_json,
-                } => {
-                    let detail = receipt_json
-                        .get("detail")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    if outcome == "infra_fault" || !trusted {
-                        let fc = failure_class.unwrap_or_else(|| "environment".into());
-                        return Err(DomainError::ServiceUnavailable(format!(
-                            "replan glue verification infrastructure failure ({fc}): {detail}"
-                        )));
-                    }
-                    let errors = if detail.is_empty() {
-                        json!(["glue verification failed"])
-                    } else {
-                        json!([detail])
-                    };
-                    return Ok(ReplanGlueVerifyOutcome::Rejected(json!({
-                        "ok": false,
-                        "verified": false,
-                        "trusted": true,
-                        "compiler_checked": true,
-                        "operation": input.operation,
-                        "node_id": ctx.leaf.node_id,
-                        "execution_class": "PROOF_REJECTED",
-                        "error_code": "COMPILE_ERROR",
-                        "retryable": false,
-                        "error": "glue verification failed",
-                        "errors": errors,
-                        "diagnostic": detail,
-                        "verifiable_fact": "Lean rejected the replan glue proof",
-                    })));
-                }
-                TrustedJobStatus::DraftCompleted { .. } => {
+        if !approval {
+            return self
+                .verify_replan_job(
+                    input,
+                    &ctx.leaf,
+                    context_digest,
+                    effective_imports,
+                    lean_payload,
+                    started,
+                )
+                .await;
+        }
+        let status = {
+            let proposal_id = input
+                .proposal_id
+                .as_deref()
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| DomainError::Internal("missing approval proposal ID".into()))?;
+            match tokio::time::timeout(
+                APPROVAL_RPC_BUDGET,
+                self.approval_status(proposal_id, &mut lean_payload),
+            )
+            .await
+            {
+                Ok(result) => result?,
+                Err(_) => {
                     return Err(DomainError::ServiceUnavailable(format!(
-                        "unexpected untrusted draft receipt for trusted replan glue check (request_id={})",
-                        verifier_req.request_id
+                        "approval verification status unknown (request_id={}); retry the same proposal",
+                        lean_payload.request.request_id
                     )));
-                }
-                TrustedJobStatus::Exhausted => {
-                    return Err(DomainError::ServiceUnavailable(format!(
-                        "replan glue verification exhausted retries (request_id={})",
-                        verifier_req.request_id
-                    )));
-                }
-                TrustedJobStatus::Pending { .. } => {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
-                        return Err(DomainError::ServiceUnavailable(format!(
-                            "replan glue verification timed out for {} (request_id={}); retry shortly",
-                            input.operation, verifier_req.request_id
-                        )));
-                    }
-                    tokio::time::sleep(delay.min(remaining)).await;
-                    delay = (delay * 2).min(Duration::from_secs(2));
                 }
             }
+        };
+        let verifier_req = lean_payload.request;
+        match status {
+            TrustedJobStatus::Completed {
+                verified: true,
+                trusted: true,
+                ..
+            } => Ok(ReplanGlueVerifyOutcome::Passed {
+                effective_imports,
+                task_id: ctx.leaf.task_id,
+                target_version: ctx.leaf.node_version,
+                context_digest,
+                job_id: None,
+            }),
+            TrustedJobStatus::Completed {
+                outcome,
+                trusted,
+                failure_class,
+                verified: false,
+                receipt_json,
+            } => {
+                let detail = receipt_json
+                    .get("detail")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if outcome == "infra_fault" || !trusted {
+                    let fc = failure_class.unwrap_or_else(|| "environment".into());
+                    return Err(DomainError::ServiceUnavailable(format!(
+                        "replan glue verification infrastructure failure ({fc}): {detail}"
+                    )));
+                }
+                let errors = if detail.is_empty() {
+                    json!(["glue verification failed"])
+                } else {
+                    json!([detail])
+                };
+                Ok(ReplanGlueVerifyOutcome::Rejected(json!({
+                    "ok": false,
+                    "verified": false,
+                    "trusted": true,
+                    "compiler_checked": true,
+                    "operation": input.operation,
+                    "node_id": ctx.leaf.node_id,
+                    "execution_class": "PROOF_REJECTED",
+                    "error_code": "COMPILE_ERROR",
+                    "retryable": false,
+                    "error": "glue verification failed",
+                    "errors": errors,
+                    "diagnostic": detail,
+                    "verifiable_fact": "Lean rejected the replan glue proof",
+                })))
+            }
+            TrustedJobStatus::Completed {
+                verified: true,
+                trusted: false,
+                ..
+            }
+            | TrustedJobStatus::DraftCompleted { .. } => {
+                Err(DomainError::ServiceUnavailable(format!(
+                    "unexpected untrusted receipt for trusted replan glue check (request_id={})",
+                    verifier_req.request_id
+                )))
+            }
+            TrustedJobStatus::Exhausted => Err(DomainError::ServiceUnavailable(format!(
+                "replan glue verification exhausted retries (request_id={})",
+                verifier_req.request_id
+            ))),
+            TrustedJobStatus::Pending { .. } => Ok(ReplanGlueVerifyOutcome::Pending(json!({
+                "ok": false,
+                "verified": false,
+                "pending": true,
+                "retryable": true,
+                "error_code": "REPLAN_VERIFICATION_PENDING",
+                "error": "Replan verification pending. Retry approval of the same proposal.",
+                "proposal_status": "PENDING",
+                "proposal_id": input.proposal_id,
+                "node_id": ctx.leaf.node_id,
+                "target_version": ctx.leaf.node_version,
+                "request_id": verifier_req.request_id,
+                "retry_after_seconds": 3,
+            }))),
         }
     }
 }

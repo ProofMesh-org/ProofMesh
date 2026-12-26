@@ -1,6 +1,7 @@
 //! `pm-host --migrate` (alias `pm-host migrate`): one-shot PostgreSQL schema
 //! migration entrypoint. `--check-migrations` verifies the release ledger read-only.
 //!
+//! `--prepare-lease-index` builds only the 0043 index before a migration window.
 //! Normal `pm-host` startup never runs migrations; the deploy script invokes
 //! this mode as an explicit pre-switch step. Exit codes are part of the
 //! deploy contract:
@@ -10,12 +11,12 @@
 //! * `3` — database connection failure;
 //! * `1` — any other SQL or configuration error.
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use pm_data::{load_schema_bundle, MigrationError, PgPoolConfig, PgPoolHandle};
 use pm_domain::MigrationApplyReport;
 
-use crate::config::DEFAULT_PG_MAX_CONNECTIONS;
+use crate::config::pg::PgEnvConfig;
 
 /// Command selected by the process arguments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,9 +24,11 @@ pub(crate) enum CliCommand {
     Serve,
     Migrate,
     CheckMigrations,
+    PrepareLeaseIndex,
 }
 
-pub(crate) const USAGE: &str = "usage: pm-host [--migrate|migrate|--check-migrations]";
+pub(crate) const USAGE: &str =
+    "usage: pm-host [--migrate|migrate|--check-migrations|--prepare-lease-index]";
 const DEFAULT_MIGRATION_LOCK_TIMEOUT_MS: u32 = 5_000;
 const MAX_MIGRATION_LOCK_TIMEOUT_MS: u32 = i32::MAX as u32;
 
@@ -44,6 +47,9 @@ where
             }
             "--check-migrations" if command == CliCommand::Serve => {
                 command = CliCommand::CheckMigrations;
+            }
+            "--prepare-lease-index" if command == CliCommand::Serve => {
+                command = CliCommand::PrepareLeaseIndex;
             }
             _ => {
                 return Err(format!("unknown argument {argument:?}"));
@@ -65,7 +71,7 @@ pub(crate) struct MigrationConfig {
 
 impl MigrationConfig {
     pub(crate) fn from_env() -> Result<Self, String> {
-        Self::from_lookup(|key| std::env::var(key).ok())
+        Self::from_lookup(crate::config::env_var)
     }
 
     pub(crate) fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
@@ -83,53 +89,7 @@ impl MigrationConfig {
     pub(crate) fn pool_config(
         lookup: impl Fn(&str) -> Option<String>,
     ) -> Result<PgPoolConfig, String> {
-        let dsn = lookup("PROOFMESH_DATABASE_URL")
-            .or_else(|| lookup("DATABASE_URL"))
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| {
-                "PROOFMESH_DATABASE_URL (or DATABASE_URL) is required for --migrate".to_string()
-            })?;
-
-        let mut pool = PgPoolConfig::new(&dsn);
-        let rust_schema = lookup("PROOFMESH_RUST_PG_SCHEMA")
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty());
-        let legacy_schema = lookup("PROOFMESH_DB_SCHEMA")
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty());
-        if let (Some(rust), Some(legacy)) = (&rust_schema, &legacy_schema) {
-            if rust != legacy {
-                return Err(format!(
-                    "conflicting PostgreSQL schemas: PROOFMESH_RUST_PG_SCHEMA={rust:?} and PROOFMESH_DB_SCHEMA={legacy:?}"
-                ));
-            }
-        }
-        if let Some(schema) = rust_schema.or(legacy_schema) {
-            pool = pool.with_schema(schema);
-        }
-        if let Some(raw) = lookup("PROOFMESH_RUST_PG_MAX_CONNECTIONS")
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-        {
-            let value = raw.parse::<u32>().map_err(|error| {
-                format!("invalid PROOFMESH_RUST_PG_MAX_CONNECTIONS {raw:?}: {error}")
-            })?;
-            pool.max_connections = value;
-        } else {
-            pool.max_connections = DEFAULT_PG_MAX_CONNECTIONS;
-        }
-        if let Some(raw) = lookup("PROOFMESH_RUST_PG_STATEMENT_TIMEOUT_MS")
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-        {
-            let millis = raw.parse::<u64>().map_err(|error| {
-                format!("invalid PROOFMESH_RUST_PG_STATEMENT_TIMEOUT_MS {raw:?}: {error}")
-            })?;
-            pool.statement_timeout = Some(Duration::from_millis(millis));
-        }
-        pool.validate().map_err(|error| error.to_string())?;
-        Ok(pool)
+        PgEnvConfig::from_lookup(lookup)?.into_pool_config("--migrate")
     }
 }
 
@@ -156,12 +116,16 @@ impl MigrationFailure {
 }
 
 async fn connect_migration_pool(config: &PgPoolConfig) -> Result<PgPoolHandle, MigrationFailure> {
-    match PgPoolHandle::connect(config).await {
+    let connect = if config.schema.is_some() {
+        PgPoolHandle::connect_isolated(config).await
+    } else {
+        PgPoolHandle::connect(config).await
+    };
+    match connect {
         Ok(pool) => Ok(pool),
-        Err(pm_data::DataError::Query(message)) => Err(MigrationFailure::new(
-            1,
-            format!("migration configuration error: {message}"),
-        )),
+        Err(pm_data::DataError::Query(message) | pm_data::DataError::InvalidInput(message)) => Err(
+            MigrationFailure::new(1, format!("migration configuration error: {message}")),
+        ),
         Err(error) => Err(MigrationFailure::new(
             3,
             format!("database connection failed: {error}"),
@@ -186,12 +150,26 @@ fn failure_from_error(error: MigrationError) -> MigrationFailure {
     MigrationFailure::new(exit_code, error.to_string())
 }
 
-async fn check_migrations(config: &MigrationConfig) -> Result<(), MigrationFailure> {
+async fn check_or_prepare(
+    config: &MigrationConfig,
+    command: CliCommand,
+) -> Result<String, MigrationFailure> {
     let bundle = load_schema_bundle().map_err(failure_from_error)?;
-    // Never bootstrap a missing tenant or adopt a checksum during a live preflight.
+    // Neither command can bootstrap a missing tenant or edit the ledger.
     let pool = connect_migration_pool(&config.pool).await?;
-    let result =
-        pm_data::migrate::check_schema_migrations(&pool, &bundle, config.lock_timeout_ms).await;
+    let result = match command {
+        CliCommand::CheckMigrations => {
+            pm_data::migrate::check_schema_migrations(&pool, &bundle, config.lock_timeout_ms)
+                .await
+                .map(|()| "schema migrations: exact match".into())
+        }
+        CliCommand::PrepareLeaseIndex => {
+            pm_data::migrate::prepare_lease_index(&pool, &bundle, config.lock_timeout_ms)
+                .await
+                .map(|()| "0043: nodes_leased_by_owner ready, migration ledger unchanged".into())
+        }
+        _ => unreachable!(),
+    };
     pool.close().await;
     result.map_err(failure_from_error)
 }
@@ -258,7 +236,7 @@ pub(crate) fn format_report(report: &MigrationApplyReport) -> String {
 
 /// Environment-driven entrypoint used by `main`; prints the summary/error and
 /// returns the process exit code.
-pub(crate) async fn run_migration_from_env(check_only: bool) -> i32 {
+pub(crate) async fn run_migration_from_env(command: CliCommand) -> i32 {
     let config = match MigrationConfig::from_env() {
         Ok(config) => config,
         Err(message) => {
@@ -266,21 +244,18 @@ pub(crate) async fn run_migration_from_env(check_only: bool) -> i32 {
             return 1;
         }
     };
-    if check_only {
-        return match check_migrations(&config).await {
-            Ok(()) => {
-                println!("schema migrations: exact match");
-                0
-            }
-            Err(failure) => {
-                eprintln!("{}", failure.message);
-                failure.exit_code
-            }
-        };
-    }
-    match run_migration(&config).await {
-        Ok(report) => {
-            println!("{}", format_report(&report));
+    let result = match command {
+        CliCommand::CheckMigrations | CliCommand::PrepareLeaseIndex => {
+            check_or_prepare(&config, command).await
+        }
+        CliCommand::Migrate => run_migration(&config)
+            .await
+            .map(|report| format_report(&report)),
+        CliCommand::Serve => unreachable!(),
+    };
+    match result {
+        Ok(message) => {
+            println!("{message}");
             0
         }
         Err(failure) => {
@@ -293,6 +268,7 @@ pub(crate) async fn run_migration_from_env(check_only: bool) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| (*value).to_string()).collect()
@@ -307,6 +283,12 @@ mod tests {
             parse_args(args(&["--check-migrations"])),
             Ok(CliCommand::CheckMigrations)
         );
+        assert_eq!(
+            parse_args(args(&["--prepare-lease-index"])),
+            Ok(CliCommand::PrepareLeaseIndex)
+        );
+        assert!(parse_args(args(&["--prepare-lease-index", "--migrate"])).is_err());
+        assert!(parse_args(args(&["--check-migrations", "--prepare-lease-index"])).is_err());
         assert!(parse_args(args(&["--check-migrations", "--migrate"])).is_err());
         assert!(parse_args(args(&["--migrate", "--check-migrations"])).is_err());
     }
@@ -357,6 +339,28 @@ mod tests {
                 "unexpectedly accepted {raw:?}"
             );
         }
+    }
+
+    #[test]
+    fn migration_statement_timeout_zero_inherits_server_default() {
+        let zero = MigrationConfig::from_lookup(|key| match key {
+            "PROOFMESH_DATABASE_URL" => Some("postgresql:///proofmesh".into()),
+            "PROOFMESH_RUST_PG_STATEMENT_TIMEOUT_MS" => Some("0".into()),
+            _ => None,
+        })
+        .expect("zero statement timeout should map to None");
+        assert_eq!(zero.pool.statement_timeout, None);
+
+        let positive = MigrationConfig::from_lookup(|key| match key {
+            "PROOFMESH_DATABASE_URL" => Some("postgresql:///proofmesh".into()),
+            "PROOFMESH_RUST_PG_STATEMENT_TIMEOUT_MS" => Some("5000".into()),
+            _ => None,
+        })
+        .expect("positive statement timeout should parse");
+        assert_eq!(
+            positive.pool.statement_timeout,
+            Some(Duration::from_millis(5000))
+        );
     }
 
     #[tokio::test]

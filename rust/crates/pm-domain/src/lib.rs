@@ -6,7 +6,10 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// ProofMesh Host compatibility version.
-pub const HOST_VERSION: &str = "4.1.1";
+pub const HOST_VERSION: &str = "4.3.1";
+
+/// Recommended minimum `proofmesh-client` version for upgrade reminders.
+pub const RECOMMENDED_CLIENT_VERSION: &str = "4.2.0";
 
 /// Service identifier exposed by `/api/health` and `/api/runtime`.
 pub const SERVICE_NAME: &str = "ProofMesh";
@@ -28,28 +31,6 @@ pub enum DomainError {
     ServiceUnavailable(String),
     #[error("{0}")]
     Internal(String),
-}
-
-/// Honest liveness/readiness payload for `GET /api/health`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HealthStatus {
-    pub ok: bool,
-    pub service: String,
-    pub version: String,
-    pub component: String,
-    pub db_wired: bool,
-}
-
-impl HealthStatus {
-    pub fn skeleton() -> Self {
-        Self {
-            ok: true,
-            service: SERVICE_NAME.to_string(),
-            version: HOST_VERSION.to_string(),
-            component: "pm-host".to_string(),
-            db_wired: false,
-        }
-    }
 }
 
 /// Public endpoint directory returned inside `GET /api/runtime`.
@@ -117,16 +98,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn skeleton_health_serializes_expected_fields() {
-        let value = serde_json::to_value(HealthStatus::skeleton()).expect("serialize health");
-        assert_eq!(value["ok"], true);
-        assert_eq!(value["service"], "ProofMesh");
-        assert_eq!(value["version"], HOST_VERSION);
-        assert_eq!(value["component"], "pm-host");
-        assert_eq!(value["db_wired"], false);
-    }
-
-    #[test]
     fn domain_error_displays_inner_message() {
         let err = DomainError::Conflict("lease epoch mismatch".to_string());
         assert_eq!(err.to_string(), "lease epoch mismatch");
@@ -156,8 +127,6 @@ pub mod checkpoint;
 pub mod error_boundary;
 pub mod event_stream;
 mod external_verifier;
-pub mod goldbach_gap;
-pub mod goldbach_policy;
 mod metrics;
 mod planner;
 pub mod projects;
@@ -172,6 +141,7 @@ pub use error_boundary::*;
 pub use external_verifier::*;
 pub use metrics::*;
 pub use planner::*;
+pub use projects::is_valid_protocol_identifier;
 pub use proof::*;
 pub use queue::*;
 pub use records::*;

@@ -64,7 +64,8 @@ pub(crate) async fn compute_kept_and_pruned(
 }
 
 /// Validates the full post-replan live task DAG with `validate_assembly_graph`:
-/// excludes `prune_ids`, replaces `target_node_id`'s outgoing `node_edges` with
+/// sets the target to OPEN (reset) or DECOMPOSED (replacement), excludes
+/// `prune_ids`, replaces `target_node_id`'s outgoing `node_edges` with
 /// `unique_shared`, appends new `children`, and rejects cycles (via `parent_node_id`,
 /// `shared_child_ids`, or `depends_on`), duplicate `depends_on`, and dangling
 /// `depends_on` from kept/external live nodes into `prune_ids`.
@@ -72,6 +73,7 @@ pub(crate) async fn validate_replan_graph(
     db: &mut PgConnection,
     task_id: &str,
     target_node_id: &str,
+    target_status: &str,
     prune_ids: &[String],
     unique_shared: &[String],
     children: &[ChildNodeSpec],
@@ -116,7 +118,7 @@ pub(crate) async fn validate_replan_graph(
                 .collect()
         };
         let status: &str = if node_id == target_node_id {
-            "DECOMPOSED"
+            target_status
         } else {
             row.try_get("status").map_err(map_sqlx)?
         };
@@ -144,7 +146,8 @@ pub(crate) async fn validate_replan_graph(
 
 fn domain_to_data(err: DomainError) -> DataError {
     match err {
-        DomainError::BadRequest(m) => DataError::Query(m),
+        DomainError::BadRequest(m) => DataError::InvalidInput(m),
+        DomainError::Forbidden(m) => DataError::Forbidden(m),
         DomainError::NotFound(m) => DataError::NotFound(m),
         DomainError::Conflict(m) => DataError::Conflict(m),
         DomainError::ServiceUnavailable(m) => DataError::Unavailable(m),
@@ -157,7 +160,7 @@ fn domain_to_data(err: DomainError) -> DataError {
 pub(crate) async fn preflight_replan_structure(
     repo: &PgRepositories,
     req: &ReplanPreflightRequest,
-) -> Result<(), DataError> {
+) -> Result<Vec<String>, DataError> {
     reject_duplicate_ids("keep_children", &req.keep_children).map_err(domain_to_data)?;
     reject_duplicate_ids("shared_child_ids", &req.shared_child_ids).map_err(domain_to_data)?;
     let children = dedup_children(&req.children);
@@ -222,6 +225,11 @@ pub(crate) async fn preflight_replan_structure(
     if replan_count >= 5 {
         return Err(DataError::Conflict("node replan limit reached".into()));
     }
+    // Runs inside `begin_read_only()` (`REPEATABLE READ READ ONLY`): PostgreSQL
+    // forbids `FOR SHARE` in read-only transactions (`25006`), and this pre-Lean
+    // preflight already observes a consistent snapshot; the mutating commit paths
+    // (`proposals.rs` / `apply.rs`) re-verify `tasks` under `FOR SHARE`/`FOR UPDATE`
+    // in canonical `nodes -> tasks` order.
     let task_status: String = sqlx::query_scalar("SELECT status FROM tasks WHERE task_id = $1")
         .bind(&task_id)
         .fetch_optional(&mut *tx)
@@ -246,7 +254,7 @@ pub(crate) async fn preflight_replan_structure(
             )));
         }
         if kparent.as_deref() != Some(req.target_node_id.as_str()) {
-            return Err(DataError::Query(format!(
+            return Err(DataError::InvalidInput(format!(
                 "keep_children entry {keep_id} is not a direct child of {}",
                 req.target_node_id
             )));
@@ -278,7 +286,7 @@ pub(crate) async fn preflight_replan_structure(
     let mut seen_new = BTreeSet::new();
     for child in &children {
         if !seen_new.insert(child.node_id.as_str()) {
-            return Err(DataError::Query(format!(
+            return Err(DataError::InvalidInput(format!(
                 "duplicate child_spec node_id {}",
                 child.node_id
             )));
@@ -330,6 +338,7 @@ pub(crate) async fn preflight_replan_structure(
         &mut tx,
         &task_id,
         &req.target_node_id,
+        "DECOMPOSED",
         &prune_ids,
         &req.shared_child_ids,
         &children,
@@ -338,7 +347,7 @@ pub(crate) async fn preflight_replan_structure(
     .map_err(domain_to_data)?;
 
     tx.commit().await?;
-    Ok(())
+    Ok(prune_ids)
 }
 
 /// Marks a `PENDING` proposal `SUPERSEDED` if its target node is `PRUNED` /

@@ -8,10 +8,10 @@ ARG TARGETARCH
 # v4.36.0 release asset; pass --build-arg LEAN_SHA256=<digest> whenever LEAN_VERSION changes.
 ARG LEAN_SHA256=2b7ab1ed8b92d2e6abfaf41344823b510064dbc9c0260cac73eb496ab2dea6eb
 ARG LEAN_ARM64_SHA256=35471998152191ef809418ce5bf61f8fc5f209e5e3be05b48bdc4949fdb3e726
-ARG GOLDBACH_COMMIT
-ARG GOLDBACH_MANIFEST_SHA256
-ARG COMMUNITY_TARGETS
-ARG PROJECT_REVISION=$GOLDBACH_COMMIT
+ARG PROJECT_REVISION=""
+ARG LAKE_MANIFEST_SHA256=""
+ARG GOLDBACH_MANIFEST_SHA256=""
+ARG LAKE_PREBUILD_TARGETS=""
 LABEL org.opencontainers.image.revision="${PROJECT_REVISION}" org.proofmesh.verifier.profile="basic"
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git zstd build-essential \
     && rm -rf /var/lib/apt/lists/*
@@ -43,24 +43,37 @@ FROM runtime AS participant
 # basic-profile image; override the profile label inherited from runtime.
 LABEL org.proofmesh.verifier.profile="participant"
 COPY --chown=1000:1000 lean-toolchain lakefile.toml lake-manifest.json ./
-RUN /opt/proofmesh/pm-worker --version && test "$(cat lean-toolchain)" = "leanprover/lean4:v${LEAN_VERSION}"
+RUN manifest_sha="${LAKE_MANIFEST_SHA256:-$GOLDBACH_MANIFEST_SHA256}" \
+    && /opt/proofmesh/pm-worker --version && test "$(cat lean-toolchain)" = "leanprover/lean4:v${LEAN_VERSION}" \
+    && [ "${#PROJECT_REVISION}" -eq 40 ] \
+    && printf '%s\n' "${PROJECT_REVISION}" | grep -Eq '^[a-f0-9]{40}$' \
+    && test -n "${manifest_sha}" \
+    && printf '%s  lake-manifest.json\n' "${manifest_sha}" | sha256sum -c - \
+    && rm -f /project/.proofmesh-revision \
+    && printf '%s\n' "${PROJECT_REVISION}" > /project/.proofmesh-revision \
+    && chmod 0444 /project/.proofmesh-revision
 RUN --mount=type=cache,target=/tmp/mathlib-downloads,uid=1000,gid=1000 MATHLIB_CACHE_DIR=/tmp/mathlib-downloads LAKE_ARTIFACT_CACHE=false lake exe cache get Mathlib
 RUN --network=none printf 'import Mathlib\nexample : Nat.Prime 2 := Nat.prime_two\n' | lake env lean --stdin
 
 FROM runtime AS basic
 COPY --chown=1000:1000 . .
-RUN /opt/proofmesh/pm-worker --version && test "$(cat lean-toolchain)" = "leanprover/lean4:v${LEAN_VERSION}" \
-    && if [ -n "${GOLDBACH_COMMIT}" ]; then \
-        printf '%s\n' "${GOLDBACH_COMMIT}" | grep -Eq '^[a-f0-9]{40}$' && \
-        printf '%s  lake-manifest.json\n' "${GOLDBACH_MANIFEST_SHA256}" | sha256sum -c - && \
-        mkdir -p Conjectures/Demo && \
-        test ! -e Conjectures/Demo/ProofMeshBaseline.lean && \
-        printf 'import Mathlib\n\ntheorem Conjectures.Demo.ProofMeshBaseline : True := by trivial\n' \
-            > Conjectures/Demo/ProofMeshBaseline.lean && \
+RUN manifest_sha="${LAKE_MANIFEST_SHA256:-$GOLDBACH_MANIFEST_SHA256}" \
+    && /opt/proofmesh/pm-worker --version && test "$(cat lean-toolchain)" = "leanprover/lean4:v${LEAN_VERSION}" \
+    && if [ -n "${PROJECT_REVISION}" ]; then \
+        [ "${#PROJECT_REVISION}" -eq 40 ] && \
+        printf '%s\n' "${PROJECT_REVISION}" | grep -Eq '^[a-f0-9]{40}$' && \
+        rm -f /project/.proofmesh-revision && \
+        printf '%s\n' "${PROJECT_REVISION}" > /project/.proofmesh-revision && \
+        chmod 0444 /project/.proofmesh-revision; \
+    fi \
+    && if [ -n "${manifest_sha}" ]; then \
+        printf '%s  lake-manifest.json\n' "${manifest_sha}" | sha256sum -c -; \
+    fi \
+    && if [ -n "${LAKE_PREBUILD_TARGETS}" ]; then \
         lake exe cache get && \
-        set -- ${COMMUNITY_TARGETS} && \
-        for target do printf '%s\n' "$target" | grep -Eq '^Conjectures(\.[A-Za-z][A-Za-z0-9_]*)+$' || exit 1; done && \
-        lake build ResearchSupport.Defs GRH checklemma Conjectures.Demo.ProofMeshBaseline "$@"; \
+        set -- ${LAKE_PREBUILD_TARGETS} && \
+        for target do printf '%s\n' "$target" | grep -Eq '^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)*$' || exit 1; done && \
+        lake build "$@"; \
     else lake build; fi
 
 # Supply the audited artifact tree as --build-context prewarmed=DIR with --target heavy.

@@ -64,8 +64,8 @@ pub struct RuntimeFlags {
 }
 
 /// Architectural classification of a [`RouteGroup`], separating core host
-/// surfaces from security-restricted account/admin controls, optional
-/// platform modules, and topic adapters.
+/// surfaces from security-restricted account/admin controls and optional
+/// platform modules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RouteCategory {
     /// Safe read-only core endpoints enabled by default when no capability
@@ -79,10 +79,6 @@ pub enum RouteCategory {
     AccountAdminOptIn,
     /// Optional platform business modules (`projects`); explicit opt-in.
     OptionalBusiness,
-    /// Topic-specific read-only status adapters (`sync-health`,
-    /// `reflux-congestion`, `task-breaker`); explicit opt-in via
-    /// `goldbach-ops` or individual tokens until externalized.
-    TopicAdapter,
 }
 
 /// Selectable capability route groups mounted by the ProofMesh Rust Host.
@@ -96,19 +92,8 @@ pub enum RouteGroup {
     Tasks,
     /// Opt-in account route: `/api/me/agents` and `/api/me/tokens`.
     ProverAgents,
-    /// Opt-in admin control plane: `/api/admin/{tokens,github,notices,maintenance,settings,overview}`.
+    /// Opt-in admin control plane: `/api/admin/{tokens,github,notices,maintenance,settings,overview,goldbach*}`.
     AdminControl,
-    /// Goldbach sync-health slice (#726): `GET /api/goldbach/sync-health`,
-    /// the read-only discovery snapshot written by the background loop.
-    SyncHealth,
-    /// Goldbach reflux congestion slice (#726):
-    /// `GET /api/goldbach/reflux-congestion`, the read-only takeover list
-    /// written by the background congestion loop.
-    RefluxCongestion,
-    /// Goldbach task-breaker slice (#726):
-    /// `GET /api/goldbach/task-breaker`, the read-only breaker snapshot and
-    /// paused-population view.
-    TaskBreaker,
     Metrics,
     Mcp,
     Planner,
@@ -119,8 +104,8 @@ pub enum RouteGroup {
 impl RouteGroup {
     /// Safe read-only core route groups enabled by default when neither
     /// `PROOFMESH_CAPABILITIES` nor legacy `PROOFMESH_RUST_ROUTES` is set.
-    /// Write, admin, optional business, and topic-adapter routes stay explicit
-    /// opt-in so a bare startup never exposes write surfaces unintentionally.
+    /// Write, admin, and optional business routes stay explicit opt-in so a
+    /// bare startup never exposes write surfaces unintentionally.
     pub const CORE_READ: [Self; 6] = [
         Self::Health,
         Self::Runtime,
@@ -137,8 +122,7 @@ impl RouteGroup {
     /// Standard host capability bundle (`PROOFMESH_CAPABILITIES=core`):
     /// core read routes plus the three core control-plane groups
     /// (`metrics`, `mcp`, `planner`). Excludes security-restricted
-    /// account/admin groups, optional modules (`projects`), and
-    /// topic adapters.
+    /// account/admin groups and optional modules (`projects`).
     pub const STANDARD_CORE: [Self; 9] = [
         Self::Health,
         Self::Runtime,
@@ -158,13 +142,8 @@ impl RouteGroup {
     /// Optional platform business modules; always explicit opt-in.
     pub const OPTIONAL_BUSINESS: [Self; 1] = [Self::Projects];
 
-    /// Topic-specific Goldbach operational read routes (`goldbach-ops` bundle);
-    /// explicit opt-in until externalized by the adapter boundary (#877).
-    pub const GOLDBACH_OPS: [Self; 3] =
-        [Self::SyncHealth, Self::RefluxCongestion, Self::TaskBreaker];
-
     /// Every route group wired in this build.
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 12] = [
         Self::Health,
         Self::Runtime,
         Self::ClusterLive,
@@ -176,9 +155,6 @@ impl RouteGroup {
         Self::Planner,
         Self::ProverAgents,
         Self::AdminControl,
-        Self::SyncHealth,
-        Self::RefluxCongestion,
-        Self::TaskBreaker,
         Self::Projects,
     ];
 
@@ -196,9 +172,6 @@ impl RouteGroup {
             Self::Metrics | Self::Mcp | Self::Planner => RouteCategory::CoreControl,
             Self::ProverAgents | Self::AdminControl => RouteCategory::AccountAdminOptIn,
             Self::Projects => RouteCategory::OptionalBusiness,
-            Self::SyncHealth | Self::RefluxCongestion | Self::TaskBreaker => {
-                RouteCategory::TopicAdapter
-            }
         }
     }
 
@@ -213,9 +186,6 @@ impl RouteGroup {
             Self::Tasks => "/api/tasks",
             Self::ProverAgents => "/api/me/agents",
             Self::AdminControl => "/api/admin/tokens",
-            Self::SyncHealth => "/api/goldbach/sync-health",
-            Self::RefluxCongestion => "/api/goldbach/reflux-congestion",
-            Self::TaskBreaker => "/api/goldbach/task-breaker",
             Self::Metrics => "/metrics",
             Self::Mcp => "/mcp",
             Self::Planner => "/api/tasks",
@@ -234,9 +204,6 @@ impl RouteGroup {
             Self::Tasks => "tasks",
             Self::ProverAgents => "agents",
             Self::AdminControl => "admin-control",
-            Self::SyncHealth => "sync-health",
-            Self::RefluxCongestion => "reflux-congestion",
-            Self::TaskBreaker => "task-breaker",
             Self::Metrics => "metrics",
             Self::Mcp => "mcp",
             Self::Planner => "planner",
@@ -255,9 +222,6 @@ impl RouteGroup {
             "tasks" => Ok(Self::Tasks),
             "agents" | "me-agents" => Ok(Self::ProverAgents),
             "admin-control" | "admin" => Ok(Self::AdminControl),
-            "sync-health" | "goldbach-sync" => Ok(Self::SyncHealth),
-            "reflux-congestion" | "goldbach-reflux" => Ok(Self::RefluxCongestion),
-            "task-breaker" | "goldbach-breaker" => Ok(Self::TaskBreaker),
             "metrics" => Ok(Self::Metrics),
             "mcp" => Ok(Self::Mcp),
             "planner" => Ok(Self::Planner),
@@ -267,13 +231,12 @@ impl RouteGroup {
     }
 
     /// Expands a `PROOFMESH_CAPABILITIES` token (either a named capability
-    /// bundle such as `core`, `core-read`, or `goldbach-ops`, or an individual
+    /// bundle such as `core` or `core-read`, or an individual
     /// [`RouteGroup`] token) into its constituent route groups.
     pub fn expand_capability_token(value: &str) -> Result<Vec<Self>, String> {
         match value.trim() {
             "core" => Ok(Self::STANDARD_CORE.to_vec()),
             "core-read" => Ok(Self::CORE_READ.to_vec()),
-            "goldbach-ops" => Ok(Self::GOLDBACH_OPS.to_vec()),
             other => Self::parse(other)
                 .map(|group| vec![group])
                 .map_err(|_| format!("unknown capability or route group {other:?}")),
@@ -299,7 +262,7 @@ impl std::fmt::Display for RouteGroup {
 ///
 /// Single source of truth shared by `build_router` and the `pm-host`
 /// configuration check, so a group cannot be "declared but unwired".
-pub const WIRED_GROUPS: [RouteGroup; 15] = RouteGroup::ALL;
+pub const WIRED_GROUPS: [RouteGroup; 12] = RouteGroup::ALL;
 
 mod state;
 pub use state::AppState;

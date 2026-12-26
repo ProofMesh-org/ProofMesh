@@ -15,7 +15,7 @@
   },
   "bench_725": {
     "repo": "ProofMesh-org/ProofMesh-Bench-725",
-    "commit": "707c3d8a5f79c2745348ef0d74fe6ad96c7258f3",
+    "commit": "9587e52432dc75e4ddee1aa32511c02b02acdc8c",
     "bench_id": "parity-725",
     "manifest_version": "0.1.0",
     "manifest_path": "bench.json",
@@ -60,7 +60,7 @@
   },
   "bench_lean4": {
     "repo": "ProofMesh-org/ProofMesh-Bench-Lean4",
-    "commit": "ebd5b6e48c6f78073a837970307c1ba8239c713d",
+    "commit": "6a6e1b223d5a76075b9449c208bc21cdd647629f",
     "bench_id": "lean4-proof",
     "manifest_version": "0.1.0",
     "manifest_path": "bench.json",
@@ -77,7 +77,7 @@
   },
   "verifier": {
     "repo": "ProofMesh-org/ProofMesh-Verifier",
-    "commit": "267630a2dde09b717ae39d04c3ad4fcf7771b135",
+    "commit": "c35b04bc077524420e16ba2a573d31c2e1317766",
     "example_725": "examples/parity-725.json",
     "example_lean4": "examples/lean4-proof.json"
   }

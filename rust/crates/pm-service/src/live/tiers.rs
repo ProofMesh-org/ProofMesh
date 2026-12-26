@@ -3,7 +3,6 @@ use pm_data::TierSnapshot;
 use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::sync::{Arc, RwLock};
 const SOURCES: &[&str] = &[
     "FrontierMath v2 Tiers 1-3 (Epoch AI, 2026-11-27)",
     "MathArena expected performance (ETH Zurich, 2026-12-01)",
@@ -27,39 +26,21 @@ const LABELS: &[(&str, &str)] = &[
 /// Preserve configuration order because the first matching glob wins.
 pub type TierRules = Vec<(String, String)>;
 
-/// Readers pin one immutable generation for the entire projection. Publication
-/// swaps the prepared index, catalog data and global summary together.
 #[derive(Clone, Default)]
-pub struct TierConfig(Arc<RwLock<Arc<Resolver>>>);
+pub struct TierConfig {
+    pub tier_overrides: TierRules,
+    pub member_tier_overrides: BTreeMap<String, TierRules>,
+    pub directory: Directory,
+}
+
+#[derive(Clone, Default)]
+pub struct Directory {
+    pub(super) models: Vec<pm_data::ModelTierRow>,
+    names: BTreeMap<String, usize>,
+}
 
 impl TierConfig {
     pub fn new(snapshot: TierSnapshot) -> Self {
-        Self(Arc::new(RwLock::new(Arc::new(Resolver::new(snapshot)))))
-    }
-
-    pub(crate) fn read(&self) -> Arc<Resolver> {
-        self.0.read().expect("tier snapshot lock").clone()
-    }
-
-    pub fn snapshot(&self) -> Arc<TierSnapshot> {
-        self.read().data.clone()
-    }
-
-    pub fn publish(&self, snapshot: TierSnapshot) {
-        let next = Arc::new(Resolver::new(snapshot));
-        *self.0.write().expect("tier snapshot lock") = next;
-    }
-}
-
-#[derive(Default)]
-pub(crate) struct Resolver {
-    data: Arc<TierSnapshot>,
-    names: BTreeMap<String, usize>,
-    summary: std::sync::OnceLock<Value>,
-}
-
-impl Resolver {
-    pub(crate) fn new(snapshot: TierSnapshot) -> Self {
         let mut names = BTreeMap::new();
         for (index, row) in snapshot.models.iter().enumerate() {
             for name in std::iter::once(&row.model_id).chain(&row.aliases) {
@@ -67,21 +48,25 @@ impl Resolver {
             }
         }
         Self {
-            data: Arc::new(snapshot),
-            names,
-            summary: Default::default(),
+            directory: Directory {
+                names,
+                models: snapshot.models,
+            },
+            tier_overrides: snapshot.tier_overrides,
+            member_tier_overrides: snapshot.member_tier_overrides,
         }
     }
 
-    pub(super) fn summary(&self) -> &Value {
-        self.summary.get_or_init(|| summary(self))
-    }
-
-    pub(crate) fn canonical(&self, model: &str) -> String {
+    pub(crate) fn canonical(&self, model: &str, rules: &TierRules) -> String {
         let mut id = normalize_model_form(model);
         loop {
-            if let Some(index) = self.names.get(&id) {
-                return self.data.models[*index].model_id.clone();
+            if let Some(index) = self.directory.names.get(&id) {
+                return self.directory.models[*index].model_id.clone();
+            }
+            // A member exception can outlive its global row. Preserve the
+            // exact spelling only for the caller whose rules contain it.
+            if rules.iter().any(|(key, _)| key == &id) {
+                return id;
             }
             match id.rsplit_once('-') {
                 Some((base, "low" | "medium" | "high" | "xhigh" | "max")) => {
@@ -93,10 +78,10 @@ impl Resolver {
     }
 
     fn rules(&self, member: Option<&str>) -> Cow<'_, TierRules> {
-        let Some(personal) = member.and_then(|m| self.data.member_tier_overrides.get(m)) else {
-            return Cow::Borrowed(&self.data.tier_overrides);
+        let Some(personal) = member.and_then(|m| self.member_tier_overrides.get(m)) else {
+            return Cow::Borrowed(&self.tier_overrides);
         };
-        let mut rules = self.data.tier_overrides.clone();
+        let mut rules = self.tier_overrides.clone();
         for (key, value) in personal {
             if let Some((_, v)) = rules.iter_mut().find(|(k, _)| k == key) {
                 v.clone_from(value)
@@ -107,8 +92,9 @@ impl Resolver {
         Cow::Owned(rules)
     }
 
-    pub(crate) fn tier_for(&self, model: &str, member: Option<&str>) -> String {
-        self.classification(&self.canonical(model), &self.rules(member))
+    pub fn tier_for(&self, model: &str, member: Option<&str>) -> String {
+        let rules = self.rules(member);
+        self.classification(&self.canonical(model, &rules), &rules)
             .0
             .to_owned()
     }
@@ -119,7 +105,11 @@ impl Resolver {
         if let Some((_, tier)) = rules.iter().find(|(k, _)| k == name) {
             return (tier, "override");
         }
-        let row = self.names.get(name).map(|i| &self.data.models[*i]);
+        let row = self
+            .directory
+            .names
+            .get(name)
+            .map(|i| &self.directory.models[*i]);
         if let Some(r) =
             row.filter(|r| matches!(r.source.as_str(), "override" | "routing_override"))
         {
@@ -141,11 +131,11 @@ impl Resolver {
         let rules = self.rules(member);
         let mut payload = self.catalog(&rules);
         if let Some(model) = model {
-            let name = self.canonical(model);
+            let name = self.canonical(model, &rules);
             let (tier, matched) = self.classification(&name, &rules);
-            let routing = self.names.get(&name).is_some_and(|i| {
+            let routing = self.directory.names.get(&name).is_some_and(|i| {
                 matches!(
-                    self.data.models[*i].source.as_str(),
+                    self.directory.models[*i].source.as_str(),
                     "routing_default" | "routing_override"
                 )
             });
@@ -162,7 +152,7 @@ impl Resolver {
         }
         let mut seen = std::collections::HashSet::new();
         for name in self
-            .data
+            .directory
             .models
             .iter()
             .filter(|r| !matches!(r.source.as_str(), "pattern" | "reserved"))
@@ -174,7 +164,7 @@ impl Resolver {
                     .map(|(k, _)| k),
             )
         {
-            let canonical = self.canonical(name);
+            let canonical = self.canonical(name, rules);
             if seen.insert(canonical.clone()) {
                 let tier = self.classification(&canonical, rules).0;
                 if let Some(models) = tiers.get_mut(tier).and_then(|t| t["models"].as_array_mut()) {
@@ -275,8 +265,8 @@ pub fn tier_rank(t: &str) -> u8 {
     rank(t)
 }
 
-fn summary(resolver: &Resolver) -> Value {
-    let catalog = resolver.catalog(&resolver.data.tier_overrides);
+pub(super) fn summary(resolver: &TierConfig) -> Value {
+    let catalog = resolver.catalog(&resolver.tier_overrides);
     let mut examples = BTreeMap::new();
     for (tier, _) in LABELS {
         let models = &catalog["tiers"][tier]["models"];
@@ -396,6 +386,7 @@ pub(crate) fn test_snapshot() -> TierSnapshot {
     .into_iter()
     .map(|(model_id, tier, source, alias)| pm_data::ModelTierRow {
         model_id: model_id.into(),
+        version: "1".into(),
         tier: tier.into(),
         source: source.into(),
         aliases: alias.into_iter().map(String::from).collect(),
@@ -410,7 +401,7 @@ pub(crate) fn test_snapshot() -> TierSnapshot {
 #[test]
 fn model_spelling_preserves_versions_and_classification_sources() {
     // The fixture override does not assign a built-in tier to a new version.
-    let resolver = Resolver::new(TierSnapshot {
+    let resolver = TierConfig::new(TierSnapshot {
         tier_overrides: vec![("gpt-6.3-astra".into(), "B".into())],
         ..test_snapshot()
     });
@@ -438,36 +429,6 @@ fn model_spelling_preserves_versions_and_classification_sources() {
 }
 
 #[test]
-fn publication_replaces_aliases_summary_and_claim_permissions_together() {
-    use crate::auth::AuthContext;
-    let tiers = TierConfig::default();
-    let catalog = super::ModelTierCatalog {
-        tiers: tiers.clone(),
-        ..Default::default()
-    };
-    let auth = AuthContext::default();
-    let old = tiers.read();
-    assert_eq!(old.summary()["examples"]["S"], json!([]));
-    let mut snapshot = test_snapshot();
-    snapshot.models[1].aliases.push("demo-max".into());
-    tiers.publish(snapshot);
-    let active = tiers.read();
-    assert_eq!(active.summary()["examples"]["S"], json!(["gpt-6.2-astra"]));
-    assert_eq!(old.tier_for("demo-max", None), "U");
-    assert_eq!(
-        catalog.eligible_minima(&auth, "demo-max-high").unwrap(),
-        ["C", "B", "A", "S"]
-    );
-    tiers.publish(TierSnapshot::default());
-    assert_eq!(
-        catalog.eligible_minima(&auth, "demo-max-high").unwrap(),
-        ["C"]
-    );
-    assert_eq!(tiers.read().summary()["examples"]["S"], json!([]));
-    assert_eq!(active.tier_for("demo-max", None), "S");
-}
-
-#[test]
 fn exact_rules_and_glob_order_survive_import() {
     let mut snapshot = test_snapshot();
     snapshot.models[4].source = "routing_override".into();
@@ -476,7 +437,7 @@ fn exact_rules_and_glob_order_survive_import() {
         "Ada".into(),
         vec![("*".into(), "B".into()), ("minimax-m4".into(), "S".into())],
     );
-    let resolver = Resolver::new(snapshot);
+    let resolver = TierConfig::new(snapshot);
     assert_eq!(resolver.tier_for("gpt-5.4", None), "C");
     assert_eq!(resolver.tier_for("gpt-5.4", Some("Ada")), "B");
     assert_eq!(resolver.tier_for("minimax-m4", Some("Ada")), "S");
@@ -501,4 +462,20 @@ fn catalog_names_must_be_canonical_and_queryable() {
         assert!(validate_catalog_name(name).is_err(), "{name}");
     }
     assert!(validate_catalog_name("demo-4.1-max").is_ok());
+}
+
+#[test]
+fn retained_member_keys_survive_suffix_normalization() {
+    let mut config = TierConfig::default();
+    config
+        .member_tier_overrides
+        .insert("Ada".into(), vec![("qwen4-max".into(), "S".into())]);
+    for raw in ["qwen4-max", "qwen4-max-high"] {
+        assert_eq!(config.tier_for(raw, Some("Ada")), "S");
+        assert_eq!(config.tier_for(raw, Some("Bob")), "U");
+    }
+    assert_eq!(
+        config.query(Some("Ada"), None)["tiers"]["S"]["models"],
+        json!(["qwen4-max"])
+    );
 }

@@ -14,10 +14,7 @@ pub mod model_tiers;
 pub mod planner;
 pub mod projects;
 pub mod proposals;
-pub mod reflux;
 pub mod runtime;
-pub mod sync;
-pub mod task_breaker;
 pub mod tasks;
 
 use std::sync::OnceLock;
@@ -74,9 +71,6 @@ pub fn endpoint_directory() -> &'static Value {
             "leaderboard": "/api/leaderboard",
             "tasks": "/api/tasks",
             "dispatch_queue": "/api/dispatch/queue",
-            "sync_health": "/api/goldbach/sync-health",
-            "reflux_congestion": "/api/goldbach/reflux-congestion",
-            "task_breaker": "/api/goldbach/task-breaker",
             "models_tiers": "/api/models/tiers",
             "site_notices": "/api/site-notices",
             "notices": "/api/notices",
@@ -87,8 +81,10 @@ pub fn endpoint_directory() -> &'static Value {
             "admin_overview": "/api/admin/overview",
             "admin_settings": "/api/admin/settings",
             "admin_model_tiers": "/api/admin/model-tiers",
+            "admin_model_tiers_reload": "/api/admin/model-tiers/reload",
+            "admin_node": "/api/admin/nodes/{node_id}",
+            "admin_node_contributor": "/api/admin/nodes/{node_id}/contributor",
             "mcp": "/mcp",
-            "metrics": "/metrics",
             "auth_github_session": "/auth/github/session",
             "auth_github_device_start": "/auth/github/device/start",
             "auth_github_device_poll": "/auth/github/device/poll",
@@ -150,6 +146,48 @@ fn conditional_body(
 /// Compute the validator over the exact bytes that will go on the wire.
 /// Called only after authorization and view selection.
 fn validated_json_response(payload: &Value, headers: &HeaderMap) -> Response {
+    validated_json_response_ignoring_fields(payload, &[], headers)
+}
+
+/// Like [`validated_json_response`], but excludes specified volatile top-level
+/// fields (such as `server_time`) from weak ETag computation so `304 Not
+/// Modified` caching stays intact while the response body still includes them.
+pub(crate) fn validated_json_response_ignoring_fields(
+    payload: &Value,
+    ignored_top_keys: &[&str],
+    headers: &HeaderMap,
+) -> Response {
+    if !ignored_top_keys.is_empty() {
+        if let Value::Object(map) = payload {
+            let mut filtered = map.clone();
+            for key in ignored_top_keys {
+                filtered.remove(*key);
+            }
+            let etag_bytes = match serde_json::to_vec(&Value::Object(filtered)) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    return crate::error::ApiError::internal("serialize_payload")
+                        .with_message(error.to_string())
+                        .into_response()
+                }
+            };
+            let etag = crate::weak_etag(&etag_bytes);
+            if etag_matches_headers(headers, &etag) {
+                return not_modified(&etag);
+            }
+            let body_bytes = match serde_json::to_vec(payload) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    return crate::error::ApiError::internal("serialize_payload")
+                        .with_message(error.to_string())
+                        .into_response()
+                }
+            };
+            let mut response = json_bytes(body_bytes);
+            insert_validator_headers(&mut response, &etag);
+            return response;
+        }
+    }
     let bytes = match serde_json::to_vec(payload) {
         Ok(bytes) => bytes,
         Err(error) => {

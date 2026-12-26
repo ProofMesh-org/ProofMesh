@@ -3,99 +3,20 @@
 //! Strictly free of SQL and HTTP dependencies; orchestrates domain rules exclusively
 //! through `pm-data` repository traits.
 
-use pm_data::{DataError, PlannerWriteRepository, RuntimeSettingsRepository};
+use pm_data::{DataError, PlannerWriteRepository, RuntimeSettingsRepository, TaskRepository};
 use pm_domain::*;
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+mod release;
+pub use release::expected_release_epoch;
+
 // ---------------------------------------------------------------------------
-// 1. Runtime settings & Goldbach policy service (#336 — goldbach_policy.py)
+// 1. Operator settings service (`runtime_settings`)
 // ---------------------------------------------------------------------------
 
-#[derive(Clone)]
-pub struct RuntimeSettingsService<R> {
-    repo: R,
-}
-
-impl<R: RuntimeSettingsRepository> RuntimeSettingsService<R> {
-    pub fn new(repo: R) -> Self {
-        Self { repo }
-    }
-
-    pub async fn read_setting(
-        &self,
-        name: &str,
-    ) -> Result<Option<RuntimeSettingRecord>, DomainError> {
-        if name.trim().is_empty() {
-            return Err(DomainError::BadRequest("setting name is required".into()));
-        }
-        self.repo
-            .read_runtime_setting(name)
-            .await
-            .map_err(DataError::into_domain)
-    }
-
-    pub async fn save_setting_cas(
-        &self,
-        name: &str,
-        expected_version: i64,
-        value_json: &str,
-    ) -> Result<RuntimeSettingRecord, DomainError> {
-        if name.trim().is_empty() {
-            return Err(DomainError::BadRequest("setting name is required".into()));
-        }
-        if expected_version < 0 {
-            return Err(DomainError::BadRequest(
-                "expected_version must be non-negative".into(),
-            ));
-        }
-        serde_json::from_str::<serde_json::Value>(value_json)
-            .map_err(|e| DomainError::BadRequest(format!("invalid JSON value: {e}")))?;
-        self.repo
-            .save_runtime_setting_cas(name, expected_version, value_json)
-            .await
-            .map_err(DataError::into_domain)
-    }
-
-    /// Build the Goldbach policy snapshot matching `proofmesh/goldbach_policy.py::snapshot`.
-    pub async fn goldbach_policy_snapshot(
-        &self,
-        default_limit: i32,
-    ) -> Result<GoldbachPolicySnapshot, DomainError> {
-        let rows = self
-            .repo
-            .read_runtime_settings(&["pool", "policy"])
-            .await
-            .map_err(DataError::into_domain)?;
-
-        pm_domain::goldbach_policy::snapshot(&rows, default_limit)
-    }
-
-    /// Update Goldbach policy with optimistic version CAS, mirroring `goldbach_policy.py::update`.
-    pub async fn update_goldbach_policy(
-        &self,
-        expected: &GoldbachPolicyValue,
-        expected_version: Option<i64>,
-        new_value: Option<&GoldbachPolicyValue>,
-    ) -> Result<GoldbachPolicySnapshot, DomainError> {
-        use pm_domain::goldbach_policy::{validate_update, DEFAULT_FOCUS_LIMIT};
-        let current = self.goldbach_policy_snapshot(DEFAULT_FOCUS_LIMIT).await?;
-        let update = validate_update(
-            &current,
-            expected,
-            expected_version,
-            &serde_json::json!(new_value),
-        )?;
-        let payload = update.changes.to_string();
-        self.repo
-            .save_runtime_setting_cas("policy", current.version, &payload)
-            .await
-            .map_err(DataError::into_domain)?;
-        self.goldbach_policy_snapshot(DEFAULT_FOCUS_LIMIT).await
-    }
-}
-
-/// Operator controls are distinct from gateway-owned rows in `runtime_settings`.
+/// Operator controls in `runtime_settings`.
 const PLANNER_CAN_CREATE_TASKS: &str = "planner_can_create_tasks";
 
 pub struct AdminSettingsService<R> {
@@ -204,9 +125,25 @@ pub fn generate_entity_id(prefix: &str) -> Result<String, DomainError> {
 #[derive(Clone)]
 pub struct PlannerWriteService<R> {
     repo: R,
-    #[allow(dead_code)]
     planner_can_create_tasks: bool,
     external_verifier: Option<Arc<dyn crate::verifier::ExternalVerifierRuntime>>,
+}
+
+fn normalize_co_planners(list: &[String]) -> Result<Vec<String>, DomainError> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for raw in list {
+        let id = validate_planner_member_id(raw)?;
+        if seen.insert(id.clone()) {
+            out.push(id);
+        }
+    }
+    if out.len() > 32 {
+        return Err(DomainError::BadRequest(
+            "at most 32 co_planners allowed".into(),
+        ));
+    }
+    Ok(out)
 }
 
 impl<R: PlannerWriteRepository> PlannerWriteService<R> {
@@ -218,13 +155,16 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
         }
     }
 
-    pub async fn goldbach_catalogue(&self) -> Result<GoldbachCatalogue, DomainError> {
-        self.repo.goldbach_catalogue().await
-    }
-
     pub fn with_planner_can_create_tasks(mut self, allowed: bool) -> Self {
         self.planner_can_create_tasks = allowed;
         self
+    }
+
+    pub async fn task_credits(&self, task_id: &str) -> Result<Value, DomainError>
+    where
+        R: TaskRepository,
+    {
+        task_credits(&self.repo, task_id).await
     }
 
     pub fn with_external_verifier(
@@ -254,29 +194,43 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
         if !matches!(actor.role.as_str(), "planner" | "admin") {
             return Err(DomainError::Forbidden("planner role required".into()));
         }
-        let mut owner_planner = input.owner_planner.clone();
-        if actor.role == "planner" && owner_planner.is_none() {
-            if let Some(member) = actor.member_id.as_deref() {
-                owner_planner = Some(member.to_string());
-            }
-        }
-        let owner_planner = match owner_planner {
-            Some(o) => Some(validate_planner_member_id(&o)?),
-            None => None,
-        };
-        let mut co_planners = Vec::new();
-        let mut co_seen = BTreeSet::new();
-        for raw in &input.co_planners {
-            let id = validate_planner_member_id(raw)?;
-            if co_seen.insert(id.clone()) {
-                co_planners.push(id);
-            }
-        }
-        if co_planners.len() > 32 {
-            return Err(DomainError::BadRequest(
-                "at most 32 co_planners allowed".into(),
+        if actor.role == "planner"
+            && actor.member_id.is_some()
+            && !planner_permission(&self.repo, self.planner_can_create_tasks)
+                .await?
+                .value
+        {
+            return Err(DomainError::Forbidden(
+                "planner task creation disabled by host".into(),
             ));
         }
+        let owner_planner = if actor.role == "planner" {
+            if let Some(member) = actor.member_id.as_deref() {
+                let canonical_member = validate_planner_member_id(member)?;
+                if let Some(requested) = input.owner_planner.as_deref() {
+                    let validated = validate_planner_member_id(requested)?;
+                    if !validated.eq_ignore_ascii_case(&canonical_member) {
+                        return Err(DomainError::Forbidden(
+                            "named planner cannot assign owner_planner to another member".into(),
+                        ));
+                    }
+                }
+                Some(canonical_member)
+            } else {
+                input
+                    .owner_planner
+                    .as_deref()
+                    .map(validate_planner_member_id)
+                    .transpose()?
+            }
+        } else {
+            input
+                .owner_planner
+                .as_deref()
+                .map(validate_planner_member_id)
+                .transpose()?
+        };
+        let co_planners = normalize_co_planners(&input.co_planners)?;
 
         let task_id = validate_entity_id("task_id", &input.task_id)?;
         let root_node_id = validate_entity_id("root_node_id", &input.root_node_id)?;
@@ -298,13 +252,7 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
                     .into(),
             ));
         }
-        let tags = compute_updated_task_tags(
-            &actor.role,
-            &task_id,
-            &[],
-            Some(&input.tags),
-            input.catalogue_paused,
-        )?;
+        let tags = compute_updated_task_tags(&[], Some(&input.tags))?;
         let mut validated_imports = Vec::with_capacity(input.imports.len());
         let mut permitted = BTreeSet::new();
         for raw in &input.imports {
@@ -350,29 +298,25 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
                 "expected_tags requires a tag update".into(),
             ));
         }
+        if input.expected_co_planners.is_some() && input.co_planners.is_none() {
+            return Err(DomainError::BadRequest(
+                "expected_co_planners requires a co_planners update".into(),
+            ));
+        }
         let priority = match input.priority {
             Some(p) => Some(validate_task_priority(p)?),
             None => None,
         };
-        let co_planners = match &input.co_planners {
-            Some(list) => {
-                let mut out = Vec::new();
-                let mut seen = BTreeSet::new();
-                for raw in list {
-                    let id = validate_planner_member_id(raw)?;
-                    if seen.insert(id.clone()) {
-                        out.push(id);
-                    }
-                }
-                if out.len() > 32 {
-                    return Err(DomainError::BadRequest(
-                        "at most 32 co_planners allowed".into(),
-                    ));
-                }
-                Some(out)
-            }
-            None => None,
-        };
+        let co_planners = input
+            .co_planners
+            .as_deref()
+            .map(normalize_co_planners)
+            .transpose()?;
+        let expected_co_planners = input
+            .expected_co_planners
+            .as_deref()
+            .map(normalize_co_planners)
+            .transpose()?;
         let owner_planner = match &input.owner_planner {
             None => None,
             Some(None) => Some(None),
@@ -385,8 +329,8 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
             priority,
             tags: input.tags,
             expected_tags: input.expected_tags,
-            catalogue_paused: input.catalogue_paused,
             co_planners,
+            expected_co_planners,
             dispatch_enabled: input.dispatch_enabled,
             owner_planner,
         };
@@ -411,6 +355,7 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
         actor: &PlannerActor,
         node_id: &str,
         guidance: &str,
+        expected: Option<&pm_domain::GuidanceBaseline>,
     ) -> Result<SetNodeGuidanceResult, DomainError> {
         if guidance.len() > 4096 {
             return Err(DomainError::BadRequest(
@@ -418,7 +363,9 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
             ));
         }
         let cleaned = clean_planner_text(guidance);
-        self.repo.set_node_guidance(actor, node_id, &cleaned).await
+        self.repo
+            .set_node_guidance(actor, node_id, &cleaned, expected)
+            .await
     }
 
     pub async fn set_node_routing(
@@ -486,6 +433,7 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
                 reason,
                 category,
                 force_release: input.force_release,
+                expected_lease_epoch: input.expected_lease_epoch,
                 actor_label,
                 now,
             })
@@ -497,6 +445,7 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
         actor: &PlannerActor,
         node_id: &str,
         reason: &str,
+        expected_lease_epoch: Option<i32>,
         now: f64,
     ) -> Result<ForceReleaseNodeResult, DomainError> {
         if reason.len() > 4096 {
@@ -505,7 +454,7 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
             ));
         }
         self.repo
-            .force_release_node(actor, node_id, reason, now)
+            .force_release_node(actor, node_id, reason, expected_lease_epoch, now)
             .await
     }
 
@@ -690,10 +639,39 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
         crate::mcp::skeleton::check_scoped_fragment(&proposal.glue_proof, "glue_proof", false)?;
         crate::mcp::skeleton::check_scoped_fragment(&proposal.glue_helpers, "glue_helpers", true)?;
         for child in &proposal.child_specs {
+            validate_entity_id("child_spec.node_id", &child.node_id)?;
+            if child.statement.trim().is_empty() {
+                return Err(DomainError::BadRequest(
+                    "child_spec.statement is required".into(),
+                ));
+            }
+            if !matches!(child.difficulty.as_str(), "hard" | "normal" | "chore") {
+                return Err(DomainError::BadRequest(
+                    "child_spec.difficulty must be hard, normal, or chore".into(),
+                ));
+            }
+            if let Some(tier) = child.min_tier.as_deref() {
+                if !matches!(tier, "S" | "A" | "B" | "C") {
+                    return Err(DomainError::BadRequest(
+                        "child_spec.min_tier must be S, A, B, or C".into(),
+                    ));
+                }
+            }
+            if let Some(tier) = child.preferred_tier.as_deref() {
+                if !matches!(tier, "S" | "A" | "B" | "C") {
+                    return Err(DomainError::BadRequest(
+                        "child_spec.preferred_tier must be S, A, B, or C".into(),
+                    ));
+                }
+            }
             crate::mcp::skeleton::check_scoped_fragment(
                 &child.statement,
                 "child_spec.statement",
                 false,
+            )?;
+            crate::mcp::skeleton::check_child_statement_attributes(
+                &child.statement,
+                "child_spec.statement",
             )?;
         }
 
@@ -702,9 +680,14 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
                 "trusted external verifier is not configured for approve_replan_proposal".into(),
             ));
         };
-        let effective_imports = match verifier
+        let (effective_imports, context_digest) = match verifier
             .verify_replan_glue(crate::verifier::ReplanGlueVerifyInput {
                 operation: "approve_replan_proposal".into(),
+                actor: actor.clone(),
+                agent_id: None,
+                instance_session: None,
+                now,
+                proposal_id: Some(proposal.proposal_id.clone()),
                 target_node_id: proposal.target_node_id.clone(),
                 expected_version: Some(proposal.target_version),
                 keep_children: proposal.keep_children.clone(),
@@ -716,8 +699,10 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
             .await?
         {
             crate::verifier::ReplanGlueVerifyOutcome::Passed {
-                effective_imports, ..
-            } => effective_imports,
+                effective_imports,
+                context_digest,
+                ..
+            } => (effective_imports, context_digest),
             crate::verifier::ReplanGlueVerifyOutcome::Stale {
                 target_status,
                 current_version,
@@ -736,7 +721,8 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
                     suffix
                 )));
             }
-            crate::verifier::ReplanGlueVerifyOutcome::Rejected(payload) => return Ok(payload),
+            crate::verifier::ReplanGlueVerifyOutcome::Pending(payload)
+            | crate::verifier::ReplanGlueVerifyOutcome::Rejected(payload) => return Ok(payload),
         };
 
         let reviewer = actor
@@ -750,6 +736,7 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
                 &ApplyReplanDecompositionRequest {
                     target_node_id: proposal.target_node_id,
                     expected_version: Some(proposal.target_version),
+                    expected_context_digest: context_digest,
                     keep_children: proposal.keep_children,
                     shared_child_ids: proposal.shared_child_ids,
                     children: proposal.child_specs,
@@ -787,20 +774,17 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
             .ok_or_else(|| DomainError::NotFound(target_node_id.to_string()))?;
         self.repo.authorize_task_management(actor, &task_id).await?;
 
-        let mut seen_keep = BTreeSet::new();
-        for id in &keep_children {
-            if !seen_keep.insert(id.as_str()) {
-                return Err(DomainError::BadRequest(format!(
-                    "duplicate entry {id:?} in keep_children"
-                )));
-            }
-        }
-        let mut seen_shared = BTreeSet::new();
-        for id in &shared_child_ids {
-            if !seen_shared.insert(id.as_str()) {
-                return Err(DomainError::BadRequest(format!(
-                    "duplicate entry {id:?} in shared_child_ids"
-                )));
+        for (name, ids) in [
+            ("keep_children", &keep_children),
+            ("shared_child_ids", &shared_child_ids),
+        ] {
+            let mut seen = BTreeSet::new();
+            for id in ids {
+                if !seen.insert(id.as_str()) {
+                    return Err(DomainError::BadRequest(format!(
+                        "duplicate entry {id:?} in {name}"
+                    )));
+                }
             }
         }
         let total = keep_children.len() + children.len() + shared_child_ids.len();
@@ -817,6 +801,10 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
                 "child_spec.statement",
                 false,
             )?;
+            crate::mcp::skeleton::check_child_statement_attributes(
+                &child.statement,
+                "child_spec.statement",
+            )?;
         }
 
         let Some(verifier) = &self.external_verifier else {
@@ -824,9 +812,14 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
                 "trusted external verifier is not configured for replan_node".into(),
             ));
         };
-        let (effective_imports, target_version) = match verifier
+        let (effective_imports, target_version, context_digest) = match verifier
             .verify_replan_glue(crate::verifier::ReplanGlueVerifyInput {
                 operation: "replan_node".into(),
+                actor: actor.clone(),
+                agent_id: None,
+                instance_session: None,
+                now,
+                proposal_id: None,
                 target_node_id: target_node_id.to_string(),
                 expected_version: None,
                 keep_children: keep_children.clone(),
@@ -840,8 +833,9 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
             crate::verifier::ReplanGlueVerifyOutcome::Passed {
                 effective_imports,
                 target_version,
+                context_digest,
                 ..
-            } => (effective_imports, target_version),
+            } => (effective_imports, target_version, context_digest),
             crate::verifier::ReplanGlueVerifyOutcome::Stale {
                 target_status,
                 current_version,
@@ -850,7 +844,8 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
                     "node {target_node_id} is {target_status} v{current_version}"
                 )));
             }
-            crate::verifier::ReplanGlueVerifyOutcome::Rejected(payload) => return Ok(payload),
+            crate::verifier::ReplanGlueVerifyOutcome::Pending(payload)
+            | crate::verifier::ReplanGlueVerifyOutcome::Rejected(payload) => return Ok(payload),
         };
 
         self.repo
@@ -859,6 +854,7 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
                 &ApplyReplanDecompositionRequest {
                     target_node_id: target_node_id.to_string(),
                     expected_version: Some(target_version),
+                    expected_context_digest: context_digest,
                     keep_children,
                     shared_child_ids,
                     children,
@@ -873,4 +869,52 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
             )
             .await
     }
+
+    /// Review a count counterexample attached to the active node version (`C-012` / `C-064`).
+    pub async fn review_count_counterexample(
+        &self,
+        actor: &PlannerActor,
+        req: &ReviewCountCounterexampleRequest,
+    ) -> Result<ReviewCountCounterexampleResult, DomainError> {
+        if !matches!(actor.role.as_str(), "planner" | "admin") {
+            return Err(DomainError::Forbidden("planner role required".into()));
+        }
+        let node_id = req.node_id.trim();
+        if node_id.is_empty() {
+            return Err(DomainError::BadRequest("node_id is required".into()));
+        }
+        if req.failure_id <= 0 {
+            return Err(DomainError::BadRequest(
+                "failure_id must be a positive integer".into(),
+            ));
+        }
+        let cleaned = clean_planner_text(&req.review_note);
+        let trimmed = cleaned.trim();
+        if trimmed.is_empty() || trimmed.len() > 2048 {
+            return Err(DomainError::BadRequest(
+                "review_note must be non-empty and at most 2048 bytes".into(),
+            ));
+        }
+        if contains_proofmesh_secret(trimmed) {
+            return Err(DomainError::BadRequest(
+                "submitted text contains a ProofMesh credential".into(),
+            ));
+        }
+        let normalized = ReviewCountCounterexampleRequest {
+            node_id: node_id.to_string(),
+            failure_id: req.failure_id,
+            confirm: req.confirm,
+            review_note: trimmed.to_string(),
+            now: req.now,
+        };
+        self.repo
+            .review_count_counterexample(actor, &normalized)
+            .await
+    }
 }
+
+mod credits;
+pub use credits::task_credits;
+
+#[cfg(test)]
+mod tests;

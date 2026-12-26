@@ -231,3 +231,36 @@ fn top_level_unknown_fields_still_fail_deserialization() {
     let error = serde_json::from_value::<BenchManifest>(value).unwrap_err();
     assert!(error.to_string().contains("unknown field"), "{error}");
 }
+
+#[test]
+fn validates_dispatch_policy_fields_even_when_capabilities_omitted() {
+    let mut value = base();
+    // `probe_report` omits `capabilities` — validation MUST still run on new fields.
+    value["delivery_kinds"]["probe_report"]["dispatch_evidence_levels"] = json!(["numerical"]);
+    value["delivery_kinds"]["probe_report"]["require_spec_task_id_match"] = json!(false);
+    assert_eq!(check(&value, "config-demo"), Ok(()));
+
+    for bad_levels in [
+        json!("numerical"),
+        json!([]),
+        json!(["numerical", "numerical"]),
+        json!(["bad level"]),
+        json!((0..17).map(|i| format!("lvl_{i}")).collect::<Vec<_>>()),
+    ] {
+        let mut bad = base();
+        bad["delivery_kinds"]["probe_report"]["dispatch_evidence_levels"] = bad_levels;
+        let err = check(&bad, "config-demo").unwrap_err();
+        assert!(
+            err.contains("delivery_kinds.probe_report.dispatch_evidence_levels"),
+            "{err}"
+        );
+    }
+
+    let mut bad_bool = base();
+    bad_bool["delivery_kinds"]["probe_report"]["require_spec_task_id_match"] = json!("false");
+    let err = check(&bad_bool, "config-demo").unwrap_err();
+    assert!(
+        err.contains("delivery_kinds.probe_report.require_spec_task_id_match"),
+        "{err}"
+    );
+}

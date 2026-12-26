@@ -1,23 +1,17 @@
-name: Publish participant verifier
+name: Publish participant base-layer image
 
-# A `verifier-image-v1-*` tag push builds the participant image on both
-# architectures and publishes only that immutable version tag. It deliberately
-# does NOT move the stable `participant-v1` alias: an image reaches the alias only
-# through an explicit workflow_dispatch promotion, which first runs the `smoke`
-# job — authenticated Host `/api/health`, pinned candidate image `--version` /
-# `--bundle-info` / `--healthcheck`, and optional independent Verifier `/healthz`
-# via the Rust release-smoke driver. See docs/IMAGE_RELEASE.md.
+# A `verifier-image-v1-*` tag push builds the Lean 4.36 + Mathlib base-layer
+# image (`deploy/Dockerfile.verifier --target participant`) on native amd64 and
+# arm64 runners and publishes ONLY that immutable version tag and index digest.
+#
+# Per DEC-29 Option A, the competing `:participant-v1` promotion alias is
+# retired: immutable digests published here are consumed by
+# `deploy/verifier/Dockerfile` (`FROM ...@sha256:...`), while
+# `participant-v3.x.y` / `:participant-v3` (`.github/workflows/participant-v3.yml`)
+# is the sole participant distribution channel. See docs/IMAGE_RELEASE.md.
 on:
   push:
     tags: ['verifier-image-v1-*']
-  workflow_dispatch:
-    inputs:
-      promote_version_tag:
-        description: 'Existing version tag to publish as participant-v1 (verifier-image-v1-YYYYMMDD.N)'
-        required: true
-      expected_digest:
-        description: 'Required index digest the smoke test ran against; promotion fails when it differs'
-        required: true
 
 permissions:
   contents: read
@@ -46,12 +40,13 @@ concurrency:
 
 jobs:
   baseline:
-    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     outputs:
+      repo: ${{ steps.project.outputs.repo }}
       revision: ${{ steps.project.outputs.revision }}
+      manifest_sha256: ${{ steps.project.outputs.manifest_sha256 }}
     steps:
-      - name: Require the promotion workflow on the default branch first
+      - name: Require the matching workflow on the default branch first
         env:
           GH_TOKEN: ${{ github.token }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
@@ -61,17 +56,23 @@ jobs:
           default_blob=$(gh api "$workflow?ref=$DEFAULT_BRANCH" --jq .sha)
           candidate_blob=$(gh api "$workflow?ref=$GITHUB_SHA" --jq .sha)
           test -n "$default_blob" && test "$default_blob" = "$candidate_blob" || {
-            echo '::error::Release the matching promotion workflow on the default branch before tagging'; exit 1; }
-      - name: Pin the public Goldbach project for both architectures
+            echo '::error::Release the matching workflow on the default branch before tagging'; exit 1; }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Resolve pinned Goldbach baseline from release.json
         id: project
         run: |
-          revision=$(git ls-remote --exit-code https://github.com/CGandGameEngineLearner/goldbach-proofs.git refs/heads/main | cut -f1)
-          [[ "$revision" =~ ^[0-9a-f]{40}$ ]]
+          set -euo pipefail
+          repo=$(jq -er '.goldbach_baseline.repo | select(. == "ProofMesh-org/goldbach-proofs" or . == "CGandGameEngineLearner/goldbach-proofs")' deploy/production/release.json)
+          revision=$(jq -er '.goldbach_baseline.commit | select(test("^[0-9a-f]{40}$"))' deploy/production/release.json)
+          manifest_sha256=$(jq -er '.goldbach_baseline.lake_manifest_sha256 | select(test("^[0-9a-f]{64}$"))' deploy/production/release.json)
+          echo "repo=$repo" >> "$GITHUB_OUTPUT"
           echo "revision=$revision" >> "$GITHUB_OUTPUT"
+          echo "manifest_sha256=$manifest_sha256" >> "$GITHUB_OUTPUT"
 
   build:
     needs: baseline
-    if: github.event_name == 'push'
     strategy:
       fail-fast: false
       matrix:
@@ -89,10 +90,17 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: CGandGameEngineLearner/goldbach-proofs
+          repository: ${{ needs.baseline.outputs.repo }}
           ref: ${{ needs.baseline.outputs.revision }}
           path: baseline
           persist-credentials: false
+      - name: Verify pinned Goldbach lake-manifest.json digest
+        env:
+          MANIFEST_SHA256: ${{ needs.baseline.outputs.manifest_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$MANIFEST_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          printf '%s  baseline/lean/lake-manifest.json\n' "$MANIFEST_SHA256" | sha256sum -c -
       - name: Install musl toolchain for static Linux pm-worker
         run: |
           sudo apt-get update -qq
@@ -136,7 +144,7 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build the native Worker and publish by digest
+      - name: Build the Lean 4.36 + Mathlib base-layer image and publish by digest
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         id: build
         with:
@@ -145,7 +153,9 @@ jobs:
           target: participant
           platforms: linux/${{ matrix.arch }}
           build-contexts: worker_bundle=${{ runner.temp }}/worker
-          build-args: PROJECT_REVISION=${{ needs.baseline.outputs.revision }}
+          build-args: |
+            PROJECT_REVISION=${{ needs.baseline.outputs.revision }}
+            GOLDBACH_MANIFEST_SHA256=${{ needs.baseline.outputs.manifest_sha256 }}
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
           labels: org.opencontainers.image.source=https://github.com/ProofMesh-org/ProofMesh
       - name: Record native digest
@@ -159,7 +169,6 @@ jobs:
 
   publish:
     needs: build
-    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -176,11 +185,11 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Publish only the immutable version tag
+      - name: Publish immutable base-layer version tag
         run: |
           docker buildx imagetools create -t "$IMAGE:$GITHUB_REF_NAME" \
             "$IMAGE@$(cat digest-amd64/digest)" "$IMAGE@$(cat digest-arm64/digest)"
-      - name: Report the candidate digest and the promotion command
+      - name: Report immutable base-layer digest for deploy/verifier/Dockerfile
         id: candidate
         run: |
           set -euo pipefail
@@ -190,7 +199,7 @@ jobs:
           platform_rows=$(docker buildx imagetools inspect "$IMAGE@$digest" --raw \
             | jq -er "$PLATFORM_DIGEST_ROWS")
           {
-            echo "### Participant image candidate"
+            echo "### Participant base-layer image published"
             echo ""
             echo "| field | value |"
             echo "| :--- | :--- |"
@@ -198,141 +207,14 @@ jobs:
             echo "| index digest | \`$digest\` |"
             echo "$platform_rows"
             echo ""
-            echo "The stable alias \`participant-v1\` was **not** moved. The promotion dispatch"
-            echo "runs the \`smoke\` job first (Host /api/health, pinned image contract checks,"
-            echo "and optional independent Verifier /healthz; repository secrets SMOKE_HOST_URL"
-            echo "and SMOKE_VERIFIER_TOKEN must be set), then promotes:"
-            echo ""
-            echo '```'
-            echo "gh workflow run participant-image.yml --ref <默认分支> \\"
-            echo "  -f promote_version_tag=$GITHUB_REF_NAME -f expected_digest=$digest"
-            echo '```'
+            echo "Pin this immutable digest in \`deploy/verifier/Dockerfile\` (\`FROM $IMAGE@$digest\`)."
+            echo "Participant channel promotion runs exclusively through \`.github/workflows/participant-v3.yml\` (\`:participant-v3\`)."
           } >> "$GITHUB_STEP_SUMMARY"
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
-
-  smoke:
-    if: github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    permissions:
-      contents: read
-      packages: read
-    outputs:
-      tested_digest: ${{ steps.resolve.outputs.digest }}
-    steps:
-      - name: Require the default branch and a pinned candidate
-        env:
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-          VERSION_TAG: ${{ inputs.promote_version_tag }}
-          EXPECTED_DIGEST: ${{ inputs.expected_digest }}
-        run: |
-          set -euo pipefail
-          test "$GITHUB_REF" = "refs/heads/$DEFAULT_BRANCH"
-          [[ "$VERSION_TAG" =~ ^verifier-image-v1-[0-9]{8}\.[0-9]+$ ]]
-          [[ "$EXPECTED_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Resolve the version tag index digest
-        id: resolve
-        env:
-          EXPECTED_DIGEST: ${{ inputs.expected_digest }}
-          VERSION_TAG: ${{ inputs.promote_version_tag }}
-        run: |
-          set -euo pipefail
-          digest=$(docker buildx imagetools inspect "$IMAGE:$VERSION_TAG" \
-            --format '{{json .Manifest}}' | jq -r .digest)
-          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]] || {
-            echo "::error::$VERSION_TAG is not a published image index"; exit 1; }
-          test "$digest" = "$EXPECTED_DIGEST" || {
-            echo "::error::Candidate digest changed before smoke"; exit 1; }
-          echo "digest=$digest" >> "$GITHUB_OUTPUT"
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable (2026-12-10)
-        with:
-          toolchain: stable
-      - name: Build the smoke driver before loading verifier credentials
-        run: cargo build --locked --manifest-path rust/Cargo.toml -p pm-tools --bin release-smoke
-      - name: Run the host and verifier image smoke against the pinned digest
-        env:
-          SMOKE_HOST_URL: ${{ secrets.SMOKE_HOST_URL }}
-          SMOKE_TOKEN: ${{ secrets.SMOKE_VERIFIER_TOKEN }}
-          SMOKE_VERIFIER_URL: ${{ secrets.SMOKE_VERIFIER_URL }}
-          DIGEST: ${{ steps.resolve.outputs.digest }}
-        run: |
-          set -euo pipefail
-          : "${SMOKE_HOST_URL:?missing repository secret SMOKE_HOST_URL (target Host base URL)}"
-          : "${SMOKE_TOKEN:?missing repository secret SMOKE_VERIFIER_TOKEN (dedicated verifier member token)}"
-          args=(--token-env SMOKE_TOKEN --image "$IMAGE" --digest "$DIGEST" --url "$SMOKE_HOST_URL")
-          if [[ -n "${SMOKE_VERIFIER_URL:-}" ]]; then
-            args+=(--verifier-url "$SMOKE_VERIFIER_URL")
-          fi
-          rust/target/debug/release-smoke "${args[@]}"
-
-  promote:
-    needs: smoke
-    if: github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
-    steps:
-      - name: Validate the requested version tag and tested index digest
-        env:
-          EXPECTED_DIGEST: ${{ inputs.expected_digest }}
-          VERSION_TAG: ${{ inputs.promote_version_tag }}
-        run: |
-          set -euo pipefail
-          [[ "$EXPECTED_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]] || { echo "::error::Invalid expected_digest"; exit 1; }
-          if ! [[ "$VERSION_TAG" =~ ^verifier-image-v1-[0-9]{8}\.[0-9]+$ ]]; then
-            echo "::error::promote_version_tag must look like verifier-image-v1-YYYYMMDD.N, got '$VERSION_TAG'"
-            exit 1
-          fi
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Promote the version tag to the stable alias
-        env:
-          TESTED_DIGEST: ${{ needs.smoke.outputs.tested_digest }}
-          VERSION_TAG: ${{ inputs.promote_version_tag }}
-          EXPECTED_DIGEST: ${{ inputs.expected_digest }}
-        run: |
-          set -euo pipefail
-          test "$TESTED_DIGEST" = "$EXPECTED_DIGEST"
-          version_digest=$(docker buildx imagetools inspect "$IMAGE:$VERSION_TAG" \
-            --format '{{json .Manifest}}' | jq -r .digest)
-          [[ "$version_digest" =~ ^sha256:[a-f0-9]{64}$ ]] || {
-            echo "::error::$VERSION_TAG is not a published image index"; exit 1; }
-          if [ "$EXPECTED_DIGEST" != "$version_digest" ]; then
-            echo "::error::$VERSION_TAG is $version_digest but promotion expected $EXPECTED_DIGEST"; exit 1
-          fi
-          platform_rows=$(docker buildx imagetools inspect "$IMAGE@$EXPECTED_DIGEST" --raw \
-            | jq -er "$PLATFORM_DIGEST_ROWS")
-          docker buildx imagetools create -t "$IMAGE:participant-v1" "$IMAGE@$EXPECTED_DIGEST"
-          promoted=$(docker buildx imagetools inspect "$IMAGE:participant-v1" \
-            --format '{{json .Manifest}}' | jq -r .digest)
-          test "$promoted" = "$version_digest"
-          {
-            echo "### participant-v1 promoted"
-            echo ""
-            echo "| field | value |"
-            echo "| :--- | :--- |"
-            echo "| promoted from | \`$VERSION_TAG\` |"
-            echo "| index digest | \`$promoted\` |"
-            echo "$platform_rows"
-          } >> "$GITHUB_STEP_SUMMARY"
 
   verify-anonymous:
-    needs: [publish, promote]
-    if: always() && (needs.publish.result == 'success' || needs.promote.result == 'success')
+    needs: [publish]
+    if: needs.publish.result == 'success'
     runs-on: ubuntu-latest
     permissions: {}
     steps:
@@ -340,11 +222,7 @@ jobs:
         run: |
           set -euo pipefail
           export DOCKER_CONFIG=$(mktemp -d)
-          if [ "${{ github.event_name }}" = "push" ]; then
-            ref="$IMAGE:$GITHUB_REF_NAME"
-          else
-            ref="$IMAGE:participant-v1"
-          fi
+          ref="$IMAGE:$GITHUB_REF_NAME"
           if ! manifest=$(docker manifest inspect "$ref"); then
             echo "::error::Anonymous manifest inspection failed for $ref. On unauthorized or denied, ask a package admin to verify that the GHCR package is Public, then re-run this job."
             exit 1

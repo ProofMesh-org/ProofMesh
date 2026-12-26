@@ -1,8 +1,11 @@
 //! Comprehensive route classification, disabled-module, role-access, and
-//! maintenance-mode matrix tests covering all 15 [`RouteGroup`] entries (#880, #1016, #1018, #1019).
+//! maintenance-mode matrix tests covering all 12 [`RouteGroup`] entries (#880, #1016, #1017, #1018, #1019).
 
 use super::*;
 use std::sync::atomic::Ordering;
+
+mod node_attribution;
+mod security_hardening;
 
 fn full_wired_state(routes: &[RouteGroup]) -> AppState {
     state_with(routes)
@@ -14,6 +17,7 @@ fn full_wired_state(routes: &[RouteGroup]) -> AppState {
 #[derive(Default)]
 struct MaintenanceAccount {
     enabled: std::sync::atomic::AtomicBool,
+    last_quarantined_member: std::sync::Mutex<Option<String>>,
 }
 
 #[async_trait::async_trait]
@@ -130,9 +134,14 @@ impl AccountControlService for MaintenanceAccount {
     async fn quarantine_verifier_worker(
         &self,
         _worker_id: &str,
+        member_id: Option<&str>,
         _reason: &str,
         _now: f64,
     ) -> Result<usize, DomainError> {
+        *self
+            .last_quarantined_member
+            .lock()
+            .expect("quarantine test lock") = member_id.map(str::to_string);
         Ok(1)
     }
 }
@@ -151,18 +160,13 @@ fn probe_request(group: RouteGroup) -> Request<Body> {
         RouteGroup::ProverAgents => request_with_token("/api/me/agents", "member"),
         RouteGroup::AdminControl => request_with_token("/api/admin/tokens", "admin"),
         RouteGroup::Projects => request_with_token("/api/v4/projects", "member"),
-        RouteGroup::SyncHealth => request_with_token("/api/goldbach/sync-health", "member"),
-        RouteGroup::RefluxCongestion => {
-            request_with_token("/api/goldbach/reflux-congestion", "member")
-        }
-        RouteGroup::TaskBreaker => request_with_token("/api/goldbach/task-breaker", "member"),
     }
 }
 
 #[test]
-fn route_group_categories_and_bundles_partition_all_15_groups() {
+fn route_group_categories_and_bundles_partition_all_12_groups() {
     let all: BTreeSet<RouteGroup> = RouteGroup::ALL.into_iter().collect();
-    assert_eq!(all.len(), 15, "RouteGroup::ALL must list 15 unique groups");
+    assert_eq!(all.len(), 12, "RouteGroup::ALL must list 12 unique groups");
     assert_eq!(WIRED_GROUPS.len(), all.len());
 
     let core_read: BTreeSet<RouteGroup> = RouteGroup::CORE_READ.into_iter().collect();
@@ -170,7 +174,6 @@ fn route_group_categories_and_bundles_partition_all_15_groups() {
     let account_admin: BTreeSet<RouteGroup> =
         RouteGroup::ACCOUNT_ADMIN_OPT_IN.into_iter().collect();
     let optional_biz: BTreeSet<RouteGroup> = RouteGroup::OPTIONAL_BUSINESS.into_iter().collect();
-    let goldbach_ops: BTreeSet<RouteGroup> = RouteGroup::GOLDBACH_OPS.into_iter().collect();
 
     assert_eq!(core_read, RouteGroup::PHASE_ONE.into_iter().collect());
     assert!(core_read.is_subset(&standard_core));
@@ -178,22 +181,17 @@ fn route_group_categories_and_bundles_partition_all_15_groups() {
     assert_eq!(standard_core.len(), 9);
     assert_eq!(account_admin.len(), 2);
     assert_eq!(optional_biz.len(), 1);
-    assert_eq!(goldbach_ops.len(), 3);
 
     // Bundles outside STANDARD_CORE must be pairwise disjoint and never
     // accidentally included in the `core` capability preset.
     assert!(standard_core.is_disjoint(&account_admin));
     assert!(standard_core.is_disjoint(&optional_biz));
-    assert!(standard_core.is_disjoint(&goldbach_ops));
     assert!(account_admin.is_disjoint(&optional_biz));
-    assert!(account_admin.is_disjoint(&goldbach_ops));
-    assert!(optional_biz.is_disjoint(&goldbach_ops));
 
     let union: BTreeSet<RouteGroup> = standard_core
         .iter()
         .chain(account_admin.iter())
         .chain(optional_biz.iter())
-        .chain(goldbach_ops.iter())
         .copied()
         .collect();
     assert_eq!(union, all);
@@ -210,7 +208,6 @@ fn route_group_categories_and_bundles_partition_all_15_groups() {
             }
             RouteCategory::AccountAdminOptIn => assert!(account_admin.contains(&group), "{group}"),
             RouteCategory::OptionalBusiness => assert!(optional_biz.contains(&group), "{group}"),
-            RouteCategory::TopicAdapter => assert!(goldbach_ops.contains(&group), "{group}"),
         }
         assert_eq!(
             RouteGroup::expand_capability_token(group.as_str()).unwrap(),
@@ -232,19 +229,13 @@ fn route_group_categories_and_bundles_partition_all_15_groups() {
             .collect::<BTreeSet<_>>(),
         core_read
     );
-    assert_eq!(
-        RouteGroup::expand_capability_token("goldbach-ops")
-            .unwrap()
-            .into_iter()
-            .collect::<BTreeSet<_>>(),
-        goldbach_ops
-    );
+    assert!(RouteGroup::expand_capability_token("goldbach-ops").is_err());
     assert!(RouteGroup::expand_capability_token("unknown-capability").is_err());
 }
 
 #[tokio::test]
 async fn disabled_module_matrix_keeps_opt_in_and_write_routes_closed() {
-    // 1. `none` disables all 16 selectable route groups.
+    // 1. `none` disables all 12 selectable route groups.
     let none_app = build_router(full_wired_state(&[]));
     for group in RouteGroup::ALL {
         let (status, _, body) = call(none_app.clone(), probe_request(group)).await;
@@ -266,7 +257,7 @@ async fn disabled_module_matrix_keeps_opt_in_and_write_routes_closed() {
     assert_eq!(json(&body)["error"], "route_not_taken_over");
 
     // 2. Default `AppState::new` enables only `CORE_READ` (6 read-only groups);
-    //    all 10 write, control-plane, admin, optional, and topic routes stay 404.
+    //    all 6 write, control-plane, admin, and optional routes stay 404.
     let default_state = state()
         .with_metrics_service(Some(Arc::new(StubMetrics)))
         .with_mcp_service(Some(Arc::new(StubMcp)))
@@ -290,8 +281,8 @@ async fn disabled_module_matrix_keeps_opt_in_and_write_routes_closed() {
     }
 
     // 3. `STANDARD_CORE` (`core` bundle = 9 groups) exposes core read + core
-    //    control routes, while keeping account/admin, optional business, and
-    //    topic adapter routes closed (404).
+    //    control routes, while keeping account/admin and optional business
+    //    routes closed (404).
     let core_app = build_router(full_wired_state(&RouteGroup::STANDARD_CORE));
     for group in RouteGroup::ALL {
         let (status, _, _) = call(core_app.clone(), probe_request(group)).await;
@@ -299,9 +290,7 @@ async fn disabled_module_matrix_keeps_opt_in_and_write_routes_closed() {
             RouteCategory::CoreRead | RouteCategory::CoreControl => {
                 assert_ne!(status, StatusCode::NOT_FOUND, "core must wire {group}");
             }
-            RouteCategory::AccountAdminOptIn
-            | RouteCategory::OptionalBusiness
-            | RouteCategory::TopicAdapter => {
+            RouteCategory::AccountAdminOptIn | RouteCategory::OptionalBusiness => {
                 assert_eq!(
                     status,
                     StatusCode::NOT_FOUND,
@@ -338,13 +327,7 @@ async fn role_access_matrix_across_anonymous_member_planner_and_admin() {
         );
     }
 
-    for auth_read_path in [
-        "/api/health",
-        "/api/tasks",
-        "/api/goldbach/sync-health",
-        "/api/goldbach/reflux-congestion",
-        "/api/goldbach/task-breaker",
-    ] {
+    for auth_read_path in ["/api/health", "/api/tasks", "/api/tasks/demo/credits"] {
         assert_eq!(
             call(app.clone(), request(auth_read_path)).await.0,
             StatusCode::UNAUTHORIZED,
@@ -414,15 +397,17 @@ async fn role_access_matrix_across_anonymous_member_planner_and_admin() {
         StatusCode::FORBIDDEN
     );
 
-    // CoreControl: Planner writes & gateway reads (planner/admin only).
+    // CoreControl: Planner writes (planner/admin only).
     assert_eq!(
-        call(app.clone(), request("/api/admin/goldbach")).await.0,
+        call(app.clone(), post_json("/api/tasks", None, json!({})))
+            .await
+            .0,
         StatusCode::UNAUTHORIZED
     );
     assert_eq!(
         call(
             app.clone(),
-            request_with_token("/api/admin/goldbach", "member")
+            post_json("/api/tasks", Some("member"), json!({}))
         )
         .await
         .0,
@@ -431,20 +416,20 @@ async fn role_access_matrix_across_anonymous_member_planner_and_admin() {
     assert_eq!(
         call(
             app.clone(),
-            request_with_token("/api/admin/goldbach", "named-planner")
+            post_json("/api/tasks", Some("named-planner"), json!({}))
         )
         .await
         .0,
-        StatusCode::OK
+        StatusCode::BAD_REQUEST
     );
     assert_eq!(
         call(
             app.clone(),
-            request_with_token("/api/admin/goldbach", "admin")
+            post_json("/api/tasks", Some("admin"), json!({}))
         )
         .await
         .0,
-        StatusCode::OK
+        StatusCode::BAD_REQUEST
     );
 
     // OptionalBusiness: Projects write requires auth (anonymous 401; unwired
@@ -621,8 +606,8 @@ async fn maintenance_mode_matrix_blocks_every_group_except_admin_toggle() {
             request_with_token("/api/v4/projects", "member"),
         ),
         (
-            "GET /api/goldbach/sync-health",
-            request_with_token("/api/goldbach/sync-health", "member"),
+            "GET /api/tasks/demo/credits",
+            request_with_token("/api/tasks/demo/credits", "member"),
         ),
         (
             "GET /api/admin/tokens",
@@ -631,6 +616,14 @@ async fn maintenance_mode_matrix_blocks_every_group_except_admin_toggle() {
         (
             "GET /api/admin/overview",
             request_with_token("/api/admin/overview", "admin"),
+        ),
+        (
+            "GET /api/admin/nodes/n",
+            request_with_token("/api/admin/nodes/n", "admin"),
+        ),
+        (
+            "POST /api/admin/nodes/n/contributor",
+            post_json("/api/admin/nodes/n/contributor", Some("admin"), json!({})),
         ),
         (
             "GET /api/admin/maintenance",
@@ -699,6 +692,46 @@ async fn retired_endpoints_give_static_migration_guidance_without_accepting_writ
             post_json("/api/verifiers/heartbeat", Some("test-marker"), json!({})),
             "ProofMesh-Verifier",
         ),
+        (
+            request_with_token("/api/goldbach/sync-health", "member"),
+            "ProofMesh-Adapter-Goldbach",
+        ),
+        (
+            request_with_token("/api/goldbach/reflux-congestion", "member"),
+            "ProofMesh-Adapter-Goldbach",
+        ),
+        (
+            request_with_token("/api/goldbach/task-breaker", "member"),
+            "ProofMesh-Adapter-Goldbach",
+        ),
+        (
+            request_with_token("/api/admin/goldbach", "admin"),
+            "ProofMesh-Adapter-Goldbach",
+        ),
+        (
+            request_with_token("/api/admin/goldbach/catalogue", "admin"),
+            "ProofMesh-Adapter-Goldbach",
+        ),
+        (
+            post_json("/api/admin/goldbach/catalogue", Some("admin"), json!({})),
+            "ProofMesh-Adapter-Goldbach",
+        ),
+        (
+            post_json("/api/admin/goldbach/catalogue/t1", Some("admin"), json!({})),
+            "ProofMesh-Adapter-Goldbach",
+        ),
+        (
+            request_with_token("/api/admin/goldbach/G-1", "admin"),
+            "ProofMesh-Adapter-Goldbach",
+        ),
+        (
+            post_json("/api/admin/goldbach/report", Some("admin"), json!({})),
+            "ProofMesh-Adapter-Goldbach",
+        ),
+        (
+            request_with_token("/api/tasks/t1/certificate", "member"),
+            "ProofMesh-Adapter-Goldbach",
+        ),
     ] {
         let (status, _, body) = call(app.clone(), req).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
@@ -708,12 +741,16 @@ async fn retired_endpoints_give_static_migration_guidance_without_accepting_writ
         assert!(!payload.to_string().contains("test-marker"));
     }
 
-    for path in [
-        "/api/verifiers/heartbeat",
-        "/api/invites/redeem",
-        "/api/github/join/other",
+    for req in [
+        request("/api/verifiers/heartbeat"),
+        request("/api/invites/redeem"),
+        request("/api/github/join/other"),
+        post_json("/api/goldbach/sync-health", Some("member"), json!({})),
+        post_json("/api/tasks/t1/certificate", Some("member"), json!({})),
+        request("/api/tasks/a/b/certificate"),
+        request("/api/tasks//certificate"),
     ] {
-        let (status, _, body) = call(app.clone(), request(path)).await;
+        let (status, _, body) = call(app.clone(), req).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(json(&body)["error"], "route_not_taken_over");
     }
@@ -918,70 +955,35 @@ async fn verifiers_and_admin_overview_route_matrix_covers_switches_roles_and_eta
 }
 
 #[tokio::test]
-async fn internal_verifier_quarantine_requires_configured_token_and_demotes() {
-    let secret = "quarantine-secret-0123456789abcdef01";
-    let unwired = build_router(state_with(&RouteGroup::CORE_READ));
-    let req = Request::builder()
-        .method("POST")
-        .uri("/internal/verifiers/quarantine")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(r#"{"worker_id":"draft-1234567890ab"}"#))
-        .unwrap();
-    assert_eq!(call(unwired, req).await.0, StatusCode::NOT_FOUND);
+async fn retired_workbench_routes_and_runtime_metadata_match_v4_contract() {
+    let app = build_router(full_wired_state(&RouteGroup::ALL));
 
-    let app = build_router(
-        state_with(&RouteGroup::CORE_READ)
-            .with_account_service(Arc::new(MaintenanceAccount::default()))
-            .with_verifier_quarantine_token(Some(secret.to_string())),
-    );
-    let post = |auth: Option<&str>, body: &'static str| {
-        let mut b = Request::builder()
-            .method("POST")
-            .uri("/internal/verifiers/quarantine")
-            .header(header::CONTENT_TYPE, "application/json");
-        if let Some(tok) = auth {
-            b = b.header(header::AUTHORIZATION, format!("Bearer {tok}"));
-        }
-        b.body(Body::from(body)).unwrap()
-    };
-    assert_eq!(
-        call(
-            app.clone(),
-            post(None, r#"{"worker_id":"draft-1234567890ab"}"#)
-        )
-        .await
-        .0,
-        StatusCode::UNAUTHORIZED
-    );
-    assert_eq!(
-        call(
-            app.clone(),
-            post(Some("wrong-token"), r#"{"worker_id":"draft-1234567890ab"}"#)
-        )
-        .await
-        .0,
-        StatusCode::UNAUTHORIZED
-    );
-    assert_eq!(
-        call(
-            app.clone(),
-            post(Some(secret), r#"{"worker_id":"../escape"}"#)
-        )
-        .await
-        .0,
-        StatusCode::BAD_REQUEST
-    );
-    let (status, _, body) = call(
-        app,
-        post(
-            Some(secret),
-            r#"{"worker_id":"draft-1234567890ab","reason":"CANARY_FALSE_PASS"}"#,
-        ),
-    )
-    .await;
+    for path in [
+        "/api/tasks/L-test/merged",
+        "/api/tasks/L-test/verifications",
+        "/api/tasks/L-test/explorations",
+        "/api/admin/explorations",
+        "/api/admin/explorations/exp-1",
+    ] {
+        let (status, _, body) = call(app.clone(), request_with_token(path, "admin")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+        let payload = json(&body);
+        assert_eq!(payload["error"], "route_retired", "{path}");
+        assert!(
+            !payload["message"].as_str().unwrap_or("").is_empty(),
+            "retired route {path} must explain migration replacement"
+        );
+    }
+
+    let (status, _, body) = call(app, request("/api/runtime")).await;
     assert_eq!(status, StatusCode::OK);
-    let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(parsed["ok"], true);
-    assert_eq!(parsed["demoted"], 1);
-    assert_eq!(parsed["worker_id"], "draft-1234567890ab");
+    let payload = json(&body);
+    assert!(
+        payload["endpoints"].get("metrics").is_none(),
+        "/api/runtime must not advertise internal-only /metrics in public endpoints"
+    );
+    assert_eq!(
+        payload["recommended_client_version"],
+        pm_domain::RECOMMENDED_CLIENT_VERSION
+    );
 }

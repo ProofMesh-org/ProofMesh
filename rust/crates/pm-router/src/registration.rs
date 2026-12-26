@@ -1,6 +1,8 @@
 use super::*;
 use axum::http::{Method, Uri};
 
+const RETIRED_ADAPTER_ROUTE_MESSAGE: &str = "This route has retired from pm-host. Use the standalone ProofMesh-Adapter-Goldbach service instead.";
+
 /// Keep 404 for clients that use it to stop legacy setup. Match only retired
 /// method/path pairs. Do not inspect credentials, query parameters or bodies.
 async fn missing_route(method: Method, uri: Uri) -> ApiError {
@@ -12,6 +14,49 @@ async fn missing_route(method: Method, uri: Uri) -> ApiError {
         (Method::POST, "/api/verifiers/heartbeat")
         | (Method::GET | Method::POST, "/api/verifiers/admission") => {
             "The built-in verifier has retired. Use the v4 installer for volunteer drafts or configure the independent ProofMesh-Verifier service for trusted workers."
+        }
+        (
+            Method::GET | Method::HEAD,
+            "/api/goldbach/sync-health"
+            | "/api/goldbach/reflux-congestion"
+            | "/api/goldbach/task-breaker",
+        ) => RETIRED_ADAPTER_ROUTE_MESSAGE,
+        (_, path) if path == "/api/admin/goldbach" || path.starts_with("/api/admin/goldbach/") => {
+            RETIRED_ADAPTER_ROUTE_MESSAGE
+        }
+        (Method::GET | Method::HEAD, path)
+            if path
+                .strip_prefix("/api/tasks/")
+                .and_then(|rest| rest.strip_suffix("/certificate"))
+                .is_some_and(|task_id| !task_id.is_empty() && !task_id.contains('/')) =>
+        {
+            "Task certificate routes have retired from pm-host. Use the standalone ProofMesh-Adapter-Goldbach service instead."
+        }
+        (Method::GET | Method::HEAD, path)
+            if path
+                .strip_prefix("/api/tasks/")
+                .and_then(|rest| rest.strip_suffix("/merged"))
+                .is_some_and(|task_id| !task_id.is_empty() && !task_id.contains('/')) =>
+        {
+            "Task /merged route has retired. Use GET /api/tasks/{task_id}?include_proofs=1 (planner/admin) or MCP inspect_task(view='merged')."
+        }
+        (Method::GET | Method::HEAD, path)
+            if path
+                .strip_prefix("/api/tasks/")
+                .and_then(|rest| rest.strip_suffix("/verifications"))
+                .is_some_and(|task_id| !task_id.is_empty() && !task_id.contains('/')) =>
+        {
+            "Task /verifications route has retired. Use GET /api/tasks/{task_id}/credits or GET /api/cluster/live instead."
+        }
+        (Method::GET | Method::HEAD | Method::POST, path)
+            if path
+                .strip_prefix("/api/tasks/")
+                .and_then(|rest| rest.strip_suffix("/explorations"))
+                .is_some_and(|task_id| !task_id.is_empty() && !task_id.contains('/'))
+                || path == "/api/admin/explorations"
+                || path.starts_with("/api/admin/explorations/") =>
+        {
+            "Exploration routes have retired in v4. Use /api/projects research workbenches instead."
         }
         _ => return ApiError::not_found("route_not_taken_over"),
     };
@@ -44,7 +89,7 @@ pub fn build_router(state: AppState) -> Router {
         );
     app = app.route(
         "/auth/github/account",
-        axum::routing::get(routes::github::session).post(routes::github::account),
+        axum::routing::get(routes::github::account_get).post(routes::github::account),
     );
     if state.web.is_some() {
         app = app
@@ -97,24 +142,6 @@ pub fn build_router(state: AppState) -> Router {
             .route("/api/verifiers", read_route!(routes::live::verifiers_pool))
             .route("/api/dispatch/queue", read_route!(routes::dispatch::queue));
     }
-    if routes.contains(&RouteGroup::SyncHealth) {
-        app = app.route(
-            "/api/goldbach/sync-health",
-            read_route!(routes::sync::health),
-        );
-    }
-    if routes.contains(&RouteGroup::RefluxCongestion) {
-        app = app.route(
-            "/api/goldbach/reflux-congestion",
-            read_route!(routes::reflux::congestion),
-        );
-    }
-    if routes.contains(&RouteGroup::TaskBreaker) {
-        app = app.route(
-            "/api/goldbach/task-breaker",
-            read_route!(routes::task_breaker::snapshot),
-        );
-    }
     if routes.contains(&RouteGroup::ModelsTiers) {
         app = app.route(
             RouteGroup::ModelsTiers.path(),
@@ -160,6 +187,10 @@ pub fn build_router(state: AppState) -> Router {
                 read_route_with_path!(routes::tasks::overview),
             )
             .route(
+                "/api/tasks/{task_id}/nodes/{node_id}",
+                axum::routing::get(routes::tasks::node_detail),
+            )
+            .route(
                 "/api/tasks/{task_id}/notes",
                 read_route_with_path!(routes::tasks::notes),
             );
@@ -189,6 +220,10 @@ pub fn build_router(state: AppState) -> Router {
                 post_route_with_path!(routes::planner::update_task_policy),
             )
             .route(
+                "/api/v4/tasks/{task_id}/policy",
+                post_route_with_path!(routes::planner::update_task_policy),
+            )
+            .route(
                 "/api/tasks/{task_id}/nodes/{node_id}/guidance",
                 post_route_with_pair!(routes::planner::set_node_guidance),
             )
@@ -201,6 +236,10 @@ pub fn build_router(state: AppState) -> Router {
                 post_route_with_pair!(routes::planner::force_release_node),
             )
             .route(
+                "/api/tasks/{task_id}/nodes/{node_id}/review-count-counterexample",
+                post_route_with_pair!(routes::planner::review_count_counterexample),
+            )
+            .route(
                 "/api/tasks/{task_id}/proposals",
                 read_route_with_path!(routes::proposals::list),
             )
@@ -209,38 +248,8 @@ pub fn build_router(state: AppState) -> Router {
                 post_route_with_pair!(routes::proposals::review),
             )
             .route(
-                "/api/admin/goldbach/catalogue",
-                any(|state: axum::extract::State<AppState>, request: axum::extract::Request| async move {
-                    match *request.method() {
-                        axum::http::Method::GET => routes::planner::catalogue_get(state, request).await,
-                        axum::http::Method::POST => routes::planner::catalogue_create(state, request).await,
-                        _ => crate::route_not_taken_over(),
-                    }
-                }),
-            )
-            .route(
-                "/api/admin/goldbach/catalogue/{task_id}",
-                post_route_with_path!(routes::planner::catalogue_policy),
-            )
-            .route(
-                "/api/admin/goldbach",
-                read_route!(routes::planner::gateway_plan),
-            )
-            .route(
-                "/api/admin/goldbach/{gap}",
-                read_route_with_path!(routes::planner::gateway_gap),
-            )
-            .route(
-                "/api/admin/goldbach/report",
-                post_route!(routes::planner::gateway_report),
-            )
-            .route(
                 "/api/tasks/{task_id}/credits",
                 read_route_with_path!(routes::planner::task_credits),
-            )
-            .route(
-                "/api/tasks/{task_id}/certificate",
-                read_route_with_path!(routes::planner::task_certificate),
             );
     }
     if routes.contains(&RouteGroup::ProverAgents) || state.web.is_some() {
@@ -278,6 +287,14 @@ pub fn build_router(state: AppState) -> Router {
                 axum::routing::post(routes::github::manage),
             )
             .route("/api/admin/tokens", any(routes::account::admin_tokens))
+            .route(
+                "/api/admin/nodes/{node_id}",
+                any(routes::account::admin_node),
+            )
+            .route(
+                "/api/admin/nodes/{node_id}/contributor",
+                any(routes::account::admin_node_contributor),
+            )
             .route(
                 "/api/admin/tokens/{token_id}/revoke",
                 any(routes::account::admin_token_revoke),

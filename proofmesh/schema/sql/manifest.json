@@ -15,10 +15,13 @@
     "base/identity/09-github_audit.sql",
     "base/identity/10-invite_codes.sql",
     "base/identity/11-member_tokens.sql",
+    "base/identity/12-github_device_flows.sql",
     "base/tasks/01-tasks.sql",
     "base/tasks/02-task_notes.sql",
     "base/tasks/03-nodes.sql",
     "base/tasks/04-node_edges.sql",
+    "base/tasks/05-node_contributor_changes.sql",
+    "base/tasks/06-task_merge_retries.sql",
     "base/exploration/01-exploration_settings.sql",
     "base/exploration/02-explorations.sql",
     "base/exploration/03-exploration_grants.sql",
@@ -241,9 +244,87 @@
     },
     {
       "version": 32,
+      "name": "node-contributor-changes",
+      "sql": "migrations/0032-node-contributor-changes.sql",
+      "checksum": "cb54589b6ab7d42317a989b443111911340a0df6d0166c472cdddc773c968a6a"
+    },
+    {
+      "version": 33,
+      "name": "dispatch-guard-ttl",
+      "sql": "migrations/0033-dispatch-guard-ttl.sql",
+      "checksum": "50a0dc4d6039cce271056d28f443d62a4f16952ed30098ba5316779b784e5488"
+    },
+    {
+      "version": 34,
+      "name": "github-device-flows",
+      "sql": "migrations/0034-github-device-flows.sql",
+      "checksum": "662c212abbd2a1fcdad56344169c82a5d9882556df897523bd7ecbd9057e7c10"
+    },
+    {
+      "version": 35,
+      "name": "task-merge-retries",
+      "sql": "migrations/0035-task-merge-retries.sql",
+      "checksum": "a0ecc76918ca2738b65f684d00cf9bbe6c68444bdd6887809da4a94742c16f27"
+    },
+    {
+      "version": 36,
+      "name": "drop-node-summary-changes",
+      "sql": "migrations/0036-drop-node-summary-changes.sql",
+      "checksum": "ee0ce97946778dd144d43e11a887a9ef088df0474d1971ac1511e6d049b744f4"
+    },
+    {
+      "version": 37,
+      "name": "drop-retired-legacy-tables",
+      "sql": "migrations/0037-drop-retired-legacy-tables.sql",
+      "checksum": "cf14bb687514a6c26c15da3606cec689c2acbbb44f1eff1ee654f518a736d105"
+    },
+    {
+      "version": 38,
+      "name": "drop-archived-outbox-and-exploration-tables",
+      "sql": "migrations/0038-drop-archived-outbox-and-exploration-tables.sql",
+      "checksum": "bbc8c145acb145fc37133fd19e4a4f6adf1b8a3f4c31993b0d8ed4e0b8bdfe7f"
+    },
+    {
+      "version": 39,
+      "name": "task-pause-reason",
+      "sql": "migrations/0039-task-pause-reason.sql",
+      "checksum": "847fcbfbbef26a7332f8c65318de3f6ab72a37aad099789d00dce02626e80622"
+    },
+    {
+      "version": 40,
+      "name": "replan-verification-jobs",
+      "sql": "migrations/0040-replan-verification-jobs.sql",
+      "checksum": "c1edcef965e0debd1bdf08f5393dbe1a2e233b018a33e5c134114079db8ed51a"
+    },
+    {
+      "version": 41,
+      "name": "leased-nodes-index",
+      "sql": "migrations/0041-leased-nodes-index.sql",
+      "checksum": "555b272ece19f45428b336e64cbe12bdb76fecc32d3a3b560b48c4015e4d0eb8"
+    },
+    {
+      "version": 42,
+      "name": "claim-parent-indexes",
+      "sql": "migrations/0042-claim-parent-indexes.sql",
+      "checksum": "10af622e889a00b5a7f475b92c858e4e7459a6e74d644cbf20773475b66fc7a4"
+    },
+    {
+      "version": 43,
+      "name": "leased-owner-index",
+      "sql": "migrations/0043-leased-owner-index.sql",
+      "checksum": "7ee883c89716d6db5f2c72086c73fd62538658bd2f9c8c5da0417577efb1e74e"
+    },
+    {
+      "version": 44,
+      "name": "hot-read-summary-indexes",
+      "sql": "migrations/0044-hot-read-summary-indexes.sql",
+      "checksum": "eb08d020905199db9e9c490d1a68dc3011b69295aee4156f0c324f41e4b79d21"
+    },
+    {
+      "version": 45,
       "name": "model-tiers",
-      "sql": "migrations/0032-model-tiers.sql",
-      "checksum": "032bed3bf31b8a13aba889dd4e2d6a0ff39f0362cfddce38b0c3df08db2c4acb"
+      "sql": "migrations/0045-model-tiers.sql",
+      "checksum": "631e6193b27da68f0b7c01d5db208755728b4823febb7f7af9211752bfbbcb83"
     }
   ]
 }

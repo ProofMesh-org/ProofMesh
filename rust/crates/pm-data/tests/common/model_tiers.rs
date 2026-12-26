@@ -26,7 +26,7 @@ pub async fn check(pool: &PgPoolHandle, bundle: &SchemaMigrationBundle) {
         vec![rule("k3.1-pro", "S"), rule("private-model", "C")],
     )]);
     let first = repo.init_model_tiers(&global, &members).await.unwrap();
-    assert_eq!(first.models.len(), 56);
+    assert_eq!(first.models.len(), 60);
     assert_eq!(
         first.models.iter().map(|m| m.aliases.len()).sum::<usize>(),
         7
@@ -37,6 +37,10 @@ pub async fn check(pool: &PgPoolHandle, bundle: &SchemaMigrationBundle) {
         [rule("kimi-k3.1-pro", "S"), rule("private-model", "C")]
     );
     for (id, tier, source) in [
+        ("claude-opus-5-6", "S", "catalog"),
+        ("claude-sonnet-5-6", "A", "catalog"),
+        ("deepseek-v4.1-flash-1214", "B", "catalog"),
+        ("kimi-k3.2-flash", "C", "catalog"),
         ("gemini-4-neon", "A", "override"),
         ("minimax-m4", "B", "routing_override"),
         ("minimax-m3", "U", "routing_default"),
@@ -50,11 +54,14 @@ pub async fn check(pool: &PgPoolHandle, bundle: &SchemaMigrationBundle) {
     }
     let row = ModelTierRow {
         model_id: "example".into(),
+        version: "new".into(),
         tier: "B".into(),
         aliases: vec!["example-alias".into()],
         source: "override".into(),
     };
     let added = repo.put_model_tier("admin", &row).await.unwrap();
+    let mut row = row;
+    row.version = added.models.last().unwrap().version.clone();
     assert_eq!(added.models.last(), Some(&row));
     // Cross-model alias/ID conflicts must leave both tier and aliases intact.
     for bad in [
@@ -87,7 +94,10 @@ pub async fn check(pool: &PgPoolHandle, bundle: &SchemaMigrationBundle) {
         .execute(pool.pool())
         .await
         .unwrap();
-    assert!(repo.delete_model_tier("owner", "example").await.is_err());
+    assert!(repo
+        .delete_model_tier("owner", "example", &row.version)
+        .await
+        .is_err());
     sqlx::query("ALTER TABLE hidden_rules RENAME TO pm_model_rules")
         .execute(pool.pool())
         .await
@@ -101,12 +111,17 @@ pub async fn check(pool: &PgPoolHandle, bundle: &SchemaMigrationBundle) {
         added
     );
     assert_eq!(
-        restart.delete_model_tier("owner", "example").await.unwrap(),
+        restart
+            .delete_model_tier("owner", "example", &row.version)
+            .await
+            .unwrap(),
         first
     );
     assert!(matches!(
-        restart.delete_model_tier("owner", "example").await,
-        Err(DataError::NotFound(_))
+        restart
+            .delete_model_tier("owner", "example", &row.version)
+            .await,
+        Err(DataError::Conflict(_))
     ));
     let audit: Vec<(String, String)> = sqlx::query_as(
         "SELECT actor,action FROM pm_model_audit

@@ -5,8 +5,6 @@
 //! or serialized into the overview payload.
 
 use super::*;
-use pm_domain::goldbach_policy::DEFAULT_FOCUS_LIMIT;
-use pm_service::RuntimeSettingsService;
 use serde_json::json;
 
 /// Sanitized, secret-free deployment summary extracted from [`HostConfig`] at startup.
@@ -18,10 +16,12 @@ pub(crate) struct AdminOverviewSummary {
     pub static_identity_count: usize,
     pub public_dashboard: bool,
     pub public_live_cache_secs: f64,
+    pub private_live_cache_secs: f64,
     pub github_login: bool,
     pub github_app_configured: bool,
     pub open_registration: bool,
     pub metacognition: bool,
+    pub tier_override_file_configured: bool,
     pub mcp_lease_ttl_secs: u64,
     pub backend: String,
     pub background_tasks: bool,
@@ -38,11 +38,13 @@ impl AdminOverviewSummary {
                 + usize::from(config.host_token.is_some()),
             public_dashboard: config.public_dashboard,
             public_live_cache_secs: config.public_live_cache.as_secs_f64(),
+            private_live_cache_secs: config.private_live_cache.as_secs_f64(),
             github_login: config.github_login,
             github_app_configured: config.github_client_id.is_some()
                 && config.github_client_secret.is_some(),
             open_registration: config.open_registration,
             metacognition: config.metacognition,
+            tier_override_file_configured: config.tier_overrides_file.is_some(),
             mcp_lease_ttl_secs: config.mcp_lease_ttl.as_secs(),
             backend: config.backend.clone(),
             background_tasks: config.background_tasks,
@@ -75,6 +77,11 @@ impl AdminOverviewSummary {
                 "PROOFMESH_RUST_PUBLIC_LIVE_CACHE_SECS"
             ]),
             json!([
+                "登录态大屏缓存（秒）",
+                self.private_live_cache_secs,
+                "PROOFMESH_RUST_PRIVATE_LIVE_CACHE_SECS"
+            ]),
+            json!([
                 "GitHub 登录",
                 self.github_login,
                 "PROOFMESH_RUST_GITHUB_LOGIN"
@@ -90,6 +97,11 @@ impl AdminOverviewSummary {
                 "PROOFMESH_RUST_METACOGNITION"
             ]),
             json!(["全局模型目录条数", model_count, "PostgreSQL"]),
+            json!([
+                "模型分级运行时文件",
+                self.tier_override_file_configured,
+                "PROOFMESH_RUST_MODEL_TIER_OVERRIDES_FILE"
+            ]),
             json!([
                 "节点租约（秒）",
                 self.mcp_lease_ttl_secs,
@@ -115,10 +127,8 @@ impl AdminOverviewSummary {
 /// Dependencies needed by [`RegistryAccountService`] to assemble `GET /api/admin/overview`.
 pub(crate) struct AdminOverviewDeps<R> {
     pub summary: AdminOverviewSummary,
-    pub runtime_settings: RuntimeSettingsService<R>,
     pub operator_settings: Arc<AdminSettingsService<R>>,
     pub github: GitHubAccountService<R>,
-    pub gateway: Arc<dyn GoldbachGatewaySurface>,
 }
 
 pub(crate) async fn assemble_admin_overview<R, S>(
@@ -139,11 +149,6 @@ where
     S: pm_data::SystemRepository + Send + Sync + 'static,
 {
     let planner_perm = deps.operator_settings.planner_permission().await?;
-    let goldbach_focus = goldbach_focus_view(
-        deps.runtime_settings
-            .goldbach_policy_snapshot(DEFAULT_FOCUS_LIMIT)
-            .await,
-    );
     let controls = json!([{
         "key": "planner_can_create_tasks",
         "label": "Planner 建题权限",
@@ -159,15 +164,19 @@ where
         "choices": Value::Null,
         "disabled_choices": [],
     }]);
+    let tiers = registry.live.tier_snapshot();
     let config = json!({
         "metacognition": deps.summary.metacognition,
         "reload_supported": false,
         "reload_status": "unsupported",
+        "tier_reload_supported": deps.summary.tier_override_file_configured,
+        "tier_reload_status": if deps.summary.tier_override_file_configured { "ready" } else { "unconfigured" },
         "persistent": true,
-        "goldbach_focus": goldbach_focus,
         "controls": controls,
-        "deployment": deps.summary.deployment_rows(registry.live.global_model_count()),
+        "deployment": deps.summary.deployment_rows(tiers.models().len()),
     });
+
+    let tier_reload = tier_metadata(&tiers);
 
     let live = registry
         .live
@@ -175,7 +184,6 @@ where
         .await?;
     let broadcasts = registry.live.broadcasts_overview(now).await?;
     let maintenance = registry.live.maintenance_state().await?;
-    let gateway = deps.gateway.latest_gateway_report();
 
     let github = if deps.summary.github_login && deps.summary.github_app_configured {
         match deps.github.manage_github(json!({}), now).await {
@@ -189,8 +197,9 @@ where
 
     let mut payload = json!({
         "config": config,
+        "tier_reload": tier_reload,
         "live": live,
-        "gateway": gateway,
+        "gateway": Value::Null,
         "broadcasts": broadcasts,
         "github": github,
         "maintenance": {
@@ -200,66 +209,4 @@ where
     });
     registry.live.redact_value(&mut payload);
     Ok(payload)
-}
-
-/// Admin overview Goldbach card. A read failure degrades to a read-only card
-/// but is logged (#1031); repository errors carry the query failure only,
-/// never the DSN or credentials.
-fn goldbach_focus_view(
-    snapshot: Result<pm_domain::GoldbachPolicySnapshot, pm_domain::DomainError>,
-) -> serde_json::Value {
-    match snapshot {
-        Ok(snapshot) => json!(snapshot),
-        Err(error) => {
-            tracing::warn!(%error, "admin overview could not read the Goldbach policy snapshot");
-            json!({
-                "editable": false,
-                "registered": false,
-                "candidates": [],
-                "overridden": false,
-                "error": "无法读取攻关配置。请检查数据库状态及读取权限。",
-                "value": pm_domain::GoldbachPolicyValue::default(),
-            })
-        }
-    }
-}
-
-#[cfg(test)]
-mod goldbach_focus_tests {
-    use super::goldbach_focus_view;
-    use std::sync::{Arc, Mutex};
-
-    #[derive(Clone, Default)]
-    struct Capture(Arc<Mutex<Vec<u8>>>);
-
-    impl std::io::Write for Capture {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn goldbach_snapshot_failure_is_logged_and_degrades() {
-        let capture = Capture::default();
-        let writer = capture.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(move || writer.clone())
-            .with_ansi(false)
-            .finish();
-        let view = tracing::subscriber::with_default(subscriber, || {
-            goldbach_focus_view(Err(pm_domain::DomainError::Internal(
-                "relation \"runtime_settings\" does not exist".into(),
-            )))
-        });
-        assert_eq!(view["editable"], false);
-        assert_eq!(view["registered"], false);
-        let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
-        assert!(log.contains("WARN"), "{log}");
-        assert!(log.contains("Goldbach policy snapshot"), "{log}");
-        assert!(log.contains("runtime_settings"), "{log}");
-    }
 }

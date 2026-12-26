@@ -60,10 +60,84 @@ fn separate_draft_service() {
         .contains(&"{$PROOFMESH_DRAFT_UPSTREAM:127.0.0.1:8792}"));
 }
 #[test]
+fn caddy_template_worker_account_and_client_contracts() {
+    let caddy = template("Caddyfile.example");
+    let worker_routes = [
+        "/v1/capacity",
+        "/v1/resource-claim",
+        "/v1/start",
+        "/v1/decline",
+        "/v1/claim",
+        "/v1/payload",
+        "/v1/runner-payload",
+        "/v1/renew",
+        "/v1/complete",
+        "/v1/enroll",
+        "/v1/draft/enroll",
+        "/v1/draft/plan",
+    ];
+    let expected_path_line = format!("path {}", worker_routes.join(" "));
+    assert_eq!(
+        caddy
+            .lines()
+            .filter(|line| line.trim() == expected_path_line)
+            .count(),
+        2,
+        "expected identical 12-route path allowlist in @workerPost and @workerNotPost"
+    );
+    assert!(caddy.contains("max_size 65536"));
+    assert!(!caddy.contains("max_size 32768"));
+    assert!(caddy.contains("header Accept *text/html*"));
+    assert!(caddy.contains("header Cache-Control \"no-store\""));
+    assert_eq!(
+        caddy
+            .lines()
+            .filter(|line| line.trim() == "header +Vary \"Accept\"")
+            .count(),
+        2
+    );
+    let client_line = caddy
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("@client path "))
+        .expect("missing @client matcher");
+    assert_eq!(client_line, "@client path /install.sh /install.ps1");
+    for retired in [
+        "/client.pyz",
+        "/client.pyz.sha256",
+        "/client-bundle.json",
+        "/.well-known/",
+        "/api/verifiers/heartbeat",
+    ] {
+        assert!(
+            !caddy
+                .lines()
+                .filter(|line| !line.trim_start().starts_with('#'))
+                .any(|line| line.contains(retired)),
+            "retired Host proxy path still active in Caddyfile.example: {retired}"
+        );
+    }
+}
+#[test]
 fn service_inherits_host_environment() {
     let unit = template("pm-host.service.example");
     assert!(unit.contains("EnvironmentFile=/etc/proofmesh/pm-host.env"));
     assert!(!unit.contains("Environment=PROOFMESH_RUST_BIND"));
+}
+#[test]
+fn blue_green_production_templates_match_slot_contract() {
+    let unit = template("production/pm-host@.service");
+    assert!(unit.contains("EnvironmentFile=/etc/proofmesh/server.env"));
+    assert!(unit.contains("EnvironmentFile=/etc/proofmesh/pm-host.env"));
+    assert!(unit.contains("EnvironmentFile=/etc/proofmesh/pm-host-%i.env"));
+    assert!(unit.contains("EnvironmentFile=-/opt/proofmesh/production/host-%i/host.env"));
+    assert!(unit.contains("ExecStart=/opt/proofmesh/production/host-%i/bin/pm-host"));
+    assert!(unit.contains("KillMode=mixed"));
+    assert!(unit.contains("TimeoutStopSec=45"));
+    assert!(!unit.contains("Environment=PROOFMESH_RUST_BIND"));
+
+    let upstream = template("production/host-upstream.caddy");
+    assert_eq!(proxies(&upstream), vec!["127.0.0.1:8788"]);
 }
 #[test]
 fn forwarded_groups_present() {
@@ -231,28 +305,169 @@ fn caddy_overrides_only_draft() {
 }
 
 #[cfg(target_os = "linux")]
+struct CaddyServer(std::process::Child);
+
+#[cfg(target_os = "linux")]
+impl Drop for CaddyServer {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires Caddy; CI runs the ignored deployment tests explicitly"]
+fn production_web_assets_survive_one_cutover() {
+    use std::{
+        os::unix::{fs::symlink, net::UnixStream},
+        time::{Duration, Instant},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    let socket = base.join("http.sock");
+    for release in ["a", "b", "c"] {
+        fs::create_dir_all(base.join(release).join("assets")).unwrap();
+        fs::write(base.join(release).join("index.html"), release).unwrap();
+    }
+    const JS: &str = "text/javascript";
+    let assets = [
+        (
+            "a",
+            "Workbench-A_b-cd12.js",
+            JS,
+            "import('./Tree-aabbccdd.js')",
+        ),
+        ("a", "Tree-aabbccdd.js", JS, "export default 'a'"),
+        (
+            "a",
+            "Workbench-aaaabbbb.css",
+            "text/css",
+            ".tree{color:red}",
+        ),
+        ("a", "Math-Bold-abcdefgh.woff2", "font/woff2", "font"),
+        ("b", "Shared-12345678.js", JS, "export default 'current'"),
+        ("b", "Workbench-bbbbbbbb.js", JS, "export default 'b'"),
+        ("b", "plain.css", "text/css", "body{}"),
+    ];
+    for (release, file, _, content) in assets {
+        fs::write(base.join(release).join("assets").join(file), content).unwrap();
+    }
+    fs::write(base.join("a/assets/Shared-12345678.js"), "old").unwrap();
+    let previous_only = ["plain.js", "page-12345678.html", "script-12345678.js.map"];
+    for name in previous_only {
+        fs::write(base.join("a/assets").join(name), "old").unwrap();
+    }
+    let switch = |name: &str, release: &str| {
+        symlink(base.join(release), base.join("next")).unwrap();
+        fs::rename(base.join("next"), base.join(name)).unwrap();
+    };
+    switch("web", "a");
+    fs::write(
+        base.join("web-assets.caddy"),
+        template("production/web-assets.caddy"),
+    )
+    .unwrap();
+    let config = base.join("Caddyfile");
+    fs::write(
+        &config,
+        r#"{
+    admin off
+}
+http://:8080 {
+    bind unix/{$PROOFMESH_PRODUCTION_ROOT}/http.sock
+    route {
+        import web-assets.caddy
+        handle {
+            root * {$PROOFMESH_PRODUCTION_ROOT}/web
+            try_files {path} /index.html
+            file_server
+        }
+    }
+}
+"#,
+    )
+    .unwrap();
+    let mut server = CaddyServer(
+        caddy()
+            .args(["run", "--adapter", "caddyfile", "--config"])
+            .arg(config)
+            .env("PROOFMESH_PRODUCTION_ROOT", base)
+            .env("XDG_CONFIG_HOME", base.join("config"))
+            .env("XDG_DATA_HOME", base.join("data"))
+            .spawn()
+            .unwrap(),
+    );
+    let started = Instant::now();
+    while UnixStream::connect(&socket).is_err() {
+        assert!(server.0.try_wait().unwrap().is_none(), "Caddy exited");
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "Caddy startup timeout"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .unix_socket(socket)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let get = |path: &str| {
+        client
+            .get(format!("http://localhost{path}"))
+            .send()
+            .unwrap()
+    };
+    let check = |path: &str, mime: &str, body: &str| {
+        let response = get(path);
+        assert_eq!(response.status(), 200, "{path}");
+        let content_type = response.headers()["content-type"].to_str().unwrap();
+        let actual = content_type.split(';').next().unwrap();
+        assert!(
+            actual == mime || (mime == JS && actual == "application/javascript"),
+            "{path}: {actual}"
+        );
+        assert_eq!(response.bytes().unwrap(), body, "{path}");
+    };
+
+    // Load the old page, but request its lazy modules only after switching.
+    check("/", "text/html", "a");
+    switch("web-previous", "a");
+    switch("web", "b");
+    check("/workbench", "text/html", "b");
+    for (_, name, mime, content) in assets {
+        check(&format!("/assets/{name}"), mime, content);
+    }
+    for name in previous_only.into_iter().chain(["Unknown-12345678.js"]) {
+        let path = format!("/assets/{name}");
+        let response = get(&path);
+        assert_eq!(response.status(), 404, "{path}");
+        assert_eq!(response.headers()["cache-control"], "no-store", "{path}");
+    }
+    switch("web-previous", "b");
+    switch("web", "c");
+    assert_eq!(get("/assets/Workbench-A_b-cd12.js").status(), 404);
+    check("/assets/Workbench-bbbbbbbb.js", JS, "export default 'b'");
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires Caddy; CI runs the ignored deployment tests explicitly"]
 fn public_metrics_denied() {
     use std::{
         io::{BufRead, BufReader, Write},
         net::{TcpListener, TcpStream},
-        process::Child,
         time::{Duration, Instant},
     };
-    struct Server(Child);
-    impl Drop for Server {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
     let dir = tempfile::tempdir().unwrap();
     let addr = TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
         .unwrap();
-    let mut server = Server(
+    let mut server = CaddyServer(
         caddy()
             .args(["run", "--adapter", "caddyfile", "--config"])
             .arg(root().join("deploy/Caddyfile.example"))
@@ -312,20 +527,12 @@ fn draft_routes_and_internal_isolation() {
     use std::{
         io::{BufRead, BufReader, Read, Write},
         net::{SocketAddr, TcpListener, TcpStream},
-        process::Child,
         sync::{
             atomic::{AtomicBool, Ordering},
             Arc,
         },
         time::{Duration, Instant},
     };
-    struct Server(Child);
-    impl Drop for Server {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
     struct MockUpstream {
         addr: SocketAddr,
         stop: Arc<AtomicBool>,
@@ -444,7 +651,7 @@ fn draft_routes_and_internal_isolation() {
         .unwrap()
         .local_addr()
         .unwrap();
-    let mut server = Server(
+    let mut server = CaddyServer(
         caddy()
             .args(["run", "--adapter", "caddyfile", "--config"])
             .arg(root().join("deploy/Caddyfile.example"))
@@ -491,12 +698,18 @@ fn draft_routes_and_internal_isolation() {
         assert_eq!(status, 404, "{method} {path}: {head}\n{body}");
     }
 
-    // 2. The six unified worker routes proxy POST with Authorization and Host intact.
+    // 2. All 12 unified worker routes proxy POST with Authorization and Host intact.
     for path in [
+        "/v1/capacity",
+        "/v1/resource-claim",
+        "/v1/start",
+        "/v1/decline",
         "/v1/claim",
         "/v1/payload",
+        "/v1/runner-payload",
         "/v1/renew",
         "/v1/complete",
+        "/v1/enroll",
         "/v1/draft/enroll",
         "/v1/draft/plan",
     ] {
@@ -511,8 +724,14 @@ fn draft_routes_and_internal_isolation() {
         );
     }
 
-    // 3. Non-POST methods on the five draft routes are denied with 405 and Allow: POST.
+    // 3. Non-POST methods on worker routes are denied with 405 and Allow: POST.
     for (method, path) in [
+        ("GET", "/v1/capacity"),
+        ("GET", "/v1/resource-claim"),
+        ("PUT", "/v1/start"),
+        ("DELETE", "/v1/decline"),
+        ("GET", "/v1/runner-payload"),
+        ("GET", "/v1/enroll"),
         ("GET", "/v1/draft/enroll"),
         ("HEAD", "/v1/draft/plan"),
         ("PUT", "/v1/claim"),
@@ -527,23 +746,23 @@ fn draft_routes_and_internal_isolation() {
         );
     }
 
-    // 4. Request body limit on draft routes is 32768 bytes (32 KiB).
-    let ok_payload = "x".repeat(32_768);
+    // 4. Request body limit on worker routes is 65536 bytes (64 KiB, MAX_BODY_BYTES).
+    let ok_payload = "x".repeat(65_536);
     let req_ok = format!(
         "POST /v1/draft/enroll HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok_payload}",
         ok_payload.len()
     );
     let (status, head, body) = send(addr, &req_ok);
-    assert_eq!(status, 200, "32768B draft body: {head}\n{body}");
-    assert_eq!(body, format!("draft:POST:/v1/draft/enroll::{addr}:32768"));
+    assert_eq!(status, 200, "65536B worker body: {head}\n{body}");
+    assert_eq!(body, format!("draft:POST:/v1/draft/enroll::{addr}:65536"));
 
-    let too_big = "x".repeat(32_769);
+    let too_big = "x".repeat(65_537);
     let req_big = format!(
         "POST /v1/draft/enroll HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{too_big}",
         too_big.len()
     );
     let (status, head, _) = send(addr, &req_big);
-    assert_eq!(status, 413, "32769B draft body must fail with 413: {head}");
+    assert_eq!(status, 413, "65537B worker body must fail with 413: {head}");
 
     // 5. Non-allowlisted /v1/* paths (internal Host queue/stats/admin endpoints) return 404.
     for path in [
@@ -551,9 +770,11 @@ fn draft_routes_and_internal_isolation() {
         "/v1/other",
         "/v1/enqueue",
         "/v1/enqueue-lean",
+        "/v1/enqueue-runner",
         "/v1/status",
         "/v1/stats",
         "/v1/workers/unquarantine",
+        "/v1/capacity/extra",
         "/v1/draft/enroll/extra",
     ] {
         let req = format!(
@@ -566,6 +787,270 @@ fn draft_routes_and_internal_isolation() {
             "non-allowlisted {path} leaked to upstream: {body}"
         );
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires Caddy; CI runs the ignored deployment tests explicitly"]
+fn caddy_http2_early_response_with_timeouts_does_not_panic() {
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::{TcpListener, TcpStream},
+        process::{Child, Stdio},
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        },
+        thread,
+        time::{Duration, Instant},
+    };
+    use wait_timeout::ChildExt;
+
+    struct EarlyResponseBackend {
+        addr: std::net::SocketAddr,
+        stop: Arc<AtomicBool>,
+        handle: Option<thread::JoinHandle<()>>,
+    }
+
+    impl Drop for EarlyResponseBackend {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            let _ = TcpStream::connect(self.addr);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn spawn_early_response_backend() -> EarlyResponseBackend {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            while !stop_flag.load(Ordering::Acquire) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(10));
+                    continue;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).unwrap_or(0) == 0 || header == "\r\n" {
+                        break;
+                    }
+                }
+                let path = request_line.split_whitespace().nth(1).unwrap_or("/");
+                let (status, reason) = if path == "/health" {
+                    ("200", "OK")
+                } else {
+                    ("401", "Unauthorized")
+                };
+                let response = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        EarlyResponseBackend {
+            addr,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn curl_request(url: &str, protocol: &str) -> (String, std::process::Output) {
+        let output = Command::new("curl")
+            .args([
+                "--silent",
+                "--show-error",
+                "--insecure",
+                "--noproxy",
+                "*",
+                protocol,
+                "--connect-timeout",
+                "3",
+                "--max-time",
+                "10",
+                "--output",
+                "/dev/null",
+                "--write-out",
+                "%{http_code}:%{http_version}",
+                url,
+            ])
+            .output()
+            .unwrap();
+        (String::from_utf8_lossy(&output.stdout).into_owned(), output)
+    }
+
+    fn wait_for_health(url: &str, protocol: &str, expected_version: &str) {
+        let started = Instant::now();
+        loop {
+            let (result, output) = curl_request(url, protocol);
+            if output.status.success() && result == format!("200:{expected_version}") {
+                return;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "Caddy did not serve {protocol} health successfully: {result}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn wait_for_child(child: &mut Child) {
+        match child.wait_timeout(Duration::from_secs(15)).unwrap() {
+            Some(status) => {
+                assert!(status.success(), "streaming curl request failed: {status}");
+                let mut output = String::new();
+                child
+                    .stdout
+                    .take()
+                    .unwrap()
+                    .read_to_string(&mut output)
+                    .unwrap();
+                // Caddy can surface 502 when it cancels the upstream body copy after
+                // receiving this early 400/401 response. The process-liveness check
+                // below is the regression assertion for the HTTP/2 panic path.
+                assert!(
+                    matches!(output.as_str(), "400" | "401" | "502"),
+                    "early response status was {output:?}"
+                );
+            }
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("streaming HTTP/2 curl request did not finish");
+            }
+        }
+    }
+
+    let backend = spawn_early_response_backend();
+    let dir = tempfile::tempdir().unwrap();
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    drop(proxy_listener);
+    let certificate = dir.path().join("localhost.crt");
+    let private_key = dir.path().join("localhost.key");
+    let certificate_status = Command::new("openssl")
+        .args([
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-days",
+            "1",
+            "-subj",
+            "/CN=localhost",
+            "-addext",
+            "subjectAltName=DNS:localhost,IP:127.0.0.1",
+            "-keyout",
+            private_key.to_str().unwrap(),
+            "-out",
+            certificate.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        certificate_status.status.success(),
+        "openssl could not generate the test certificate: {}",
+        String::from_utf8_lossy(&certificate_status.stderr)
+    );
+    let caddyfile = dir.path().join("Caddyfile");
+    fs::write(
+        &caddyfile,
+        format!(
+            "{{\n    admin off\n    auto_https off\n    servers :{} {{\n        timeouts {{\n            read_header 10s\n            read_body 3s\n            idle 10s\n        }}\n    }}\n}}\nhttps://localhost:{} {{\n    tls {} {}\n    reverse_proxy {}\n}}\n",
+            proxy_addr.port(),
+            proxy_addr.port(),
+            certificate.display(),
+            private_key.display(),
+            backend.addr
+        ),
+    )
+    .unwrap();
+    let mut caddy_process = caddy()
+        .args(["run", "--adapter", "caddyfile", "--config"])
+        .arg(&caddyfile)
+        .env("XDG_CONFIG_HOME", dir.path().join("config"))
+        .env("XDG_DATA_HOME", dir.path().join("data"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let caddy_pid = caddy_process.id();
+    let base_url = format!("https://localhost:{}", proxy_addr.port());
+    wait_for_health(&format!("{base_url}/health"), "--http2", "2");
+
+    let mut children = Vec::new();
+    let mut writers = Vec::new();
+    for _ in 0..24 {
+        let mut child = Command::new("curl")
+            .args([
+                "--silent",
+                "--show-error",
+                "--insecure",
+                "--noproxy",
+                "*",
+                "--http2",
+                "--request",
+                "POST",
+                "--header",
+                "Content-Type: application/octet-stream",
+                "--data-binary",
+                "@-",
+                "--max-time",
+                "10",
+                "--output",
+                "/dev/null",
+                "--write-out",
+                "%{http_code}",
+                &format!("{base_url}/early"),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        writers.push(thread::spawn(move || {
+            let chunk = vec![b'x'; 16 * 1024];
+            for _ in 0..64 {
+                if input.write_all(&chunk).is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        }));
+        children.push(child);
+    }
+    for child in &mut children {
+        wait_for_child(child);
+    }
+    for writer in writers {
+        writer.join().unwrap();
+    }
+
+    assert!(
+        caddy_process.try_wait().unwrap().is_none(),
+        "Caddy exited after concurrent early HTTP/2 responses"
+    );
+    assert_eq!(
+        caddy_process.id(),
+        caddy_pid,
+        "Caddy PID changed unexpectedly"
+    );
+    wait_for_health(&format!("{base_url}/health"), "--http2", "2");
+    wait_for_health(&format!("{base_url}/health"), "--http1.1", "1.1");
 }
 
 /// #1032: every third-party Action is pinned to a full commit SHA with a version comment.
@@ -649,10 +1134,7 @@ fn docs_do_not_instruct_retired_worker_packaging() {
     ];
     for entry in fs::read_dir(root().join("docs")).unwrap() {
         let path = entry.unwrap().path();
-        let historical = path
-            .file_name()
-            .is_some_and(|n| n == "493-python-inventory.md");
-        if path.extension().is_some_and(|e| e == "md") && !historical {
+        if path.extension().is_some_and(|e| e == "md") {
             files.push(path);
         }
     }
@@ -671,6 +1153,172 @@ fn docs_do_not_instruct_retired_worker_packaging() {
     assert!(
         errors.is_empty(),
         "retired Worker packaging still documented:\n{}",
+        errors.join("\n")
+    );
+}
+
+/// C-017: active docs must not instruct the retired PROOFMESH_FALLBACK_UPSTREAM proxy.
+#[test]
+fn no_ghost_fallback_upstream_in_active_docs() {
+    let mut files = vec![root().join("README.md"), root().join("AGENTS.md")];
+    for entry in fs::read_dir(root().join("docs")).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if path.extension().is_some_and(|e| e == "md")
+            && !name.starts_with("317-")
+            && name != "493-python-inventory.md"
+        {
+            files.push(path);
+        }
+    }
+    let mut hits = Vec::new();
+    for path in files.iter().filter(|p| p.exists()) {
+        let text = fs::read_to_string(path).unwrap();
+        for (i, line) in text.lines().enumerate() {
+            if line.contains("PROOFMESH_FALLBACK_UPSTREAM") {
+                hits.push(format!("{}:{}: {}", path.display(), i + 1, line.trim()));
+            }
+        }
+    }
+    assert!(
+        hits.is_empty(),
+        "ghost PROOFMESH_FALLBACK_UPSTREAM still present in active docs:\n{}",
+        hits.join("\n")
+    );
+}
+
+/// C-022: active operator and agent guides must not instruct retired MCP tools.
+#[test]
+fn no_retired_mcp_tools_in_active_guides() {
+    let retired_tools = [
+        "validate_parity_promotion",
+        "search_success_cases",
+        "check_exploration",
+        "search_toolkit_catalog",
+        "get_allowed_import_signatures",
+        "search_task_imports",
+        "claim_next_exploration",
+        "claim_exploration",
+        "delegate_exploration",
+        "list_exploration",
+        "publish_exploration",
+        "resume_exploration",
+        "close_exploration",
+        "read_exploration_context",
+        "submit_exploration_candidate",
+        "apply_exploration_candidate",
+        "review_exploration_candidate",
+        "guide_exploration_node",
+        "resolve_exploration",
+        "run_red_team_audit",
+        "get_metacognition_report",
+        "reflect_route",
+    ];
+    let active_guides = [
+        root().join("docs/ROLE_GUIDES.md"),
+        root().join("docs/STAGING_AGENT_TEST_GUIDES.md"),
+        root().join("docs/OPERATIONS_AND_DEPLOYMENT.md"),
+    ];
+    let mut hits = Vec::new();
+    for path in active_guides {
+        let text = fs::read_to_string(&path).unwrap();
+        for (i, line) in text.lines().enumerate() {
+            for tool in retired_tools {
+                if line.contains(tool) {
+                    hits.push(format!(
+                        "{}:{} mentions retired tool `{tool}`: {}",
+                        path.display(),
+                        i + 1,
+                        line.trim()
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        hits.is_empty(),
+        "retired MCP tools still instructed in active guides:\n{}",
+        hits.join("\n")
+    );
+}
+
+/// PR-W4-04 & DEC-29: zero orphan SHAs, zero floating @main/@dev refs, cargo --locked
+/// across all workflows, and retired :participant-v1 promotion stays absent.
+#[test]
+fn workflows_and_bom_have_no_orphan_shas_floating_refs_or_unlocked_cargo() {
+    let orphan_shas = ["7a5f0137", "35a56586", "ff7e0eb2", "595b83ec", "120c92f0"];
+    let mut errors = Vec::new();
+
+    for rel in [
+        "deploy/production/release.json",
+        "tests/cross_repo/workbenches-v1.json",
+    ] {
+        let text = fs::read_to_string(root().join(rel)).unwrap();
+        for sha in orphan_shas {
+            if text.contains(sha) {
+                errors.push(format!("{rel}: contains orphan SHA prefix {sha}"));
+            }
+        }
+    }
+
+    let wf_dir = root().join(".github/workflows");
+    for entry in fs::read_dir(&wf_dir).unwrap() {
+        let path = entry.unwrap().path();
+        if !matches!(
+            path.extension().and_then(|e| e.to_str()),
+            Some("yml" | "yaml")
+        ) {
+            continue;
+        }
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let text = fs::read_to_string(&path).unwrap();
+        for sha in orphan_shas {
+            if text.contains(sha) {
+                errors.push(format!("{name}: contains orphan SHA prefix {sha}"));
+            }
+        }
+        for (idx, line) in text.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('#') {
+                continue;
+            }
+            if trimmed.contains("@main")
+                || trimmed.contains("@dev")
+                || trimmed == "ref: main"
+                || trimmed == "ref: dev"
+            {
+                errors.push(format!(
+                    "{name}:{}: floating branch ref: {trimmed}",
+                    idx + 1
+                ));
+            }
+            for subcmd in [
+                "cargo build ",
+                "cargo test ",
+                "cargo check ",
+                "cargo clippy ",
+                "cargo run ",
+                "cargo metadata ",
+            ] {
+                if trimmed.contains(subcmd) && !trimmed.contains("--locked") {
+                    errors.push(format!(
+                        "{name}:{}: cargo invocation missing --locked: {trimmed}",
+                        idx + 1
+                    ));
+                }
+            }
+            if name == "participant-image.yml" && trimmed.contains(":participant-v1") {
+                errors.push(format!(
+                    "{name}:{}: retired :participant-v1 alias promotion must stay removed (DEC-29)",
+                    idx + 1
+                ));
+            }
+        }
+    }
+
+    assert!(
+        errors.is_empty(),
+        "workflow/BOM hygiene violations:\n{}",
         errors.join("\n")
     );
 }

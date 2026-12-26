@@ -120,7 +120,6 @@ where
 pub struct HostPlannerService<A, P> {
     auth: Arc<AuthService<A>>,
     planner: Arc<PlannerWriteService<P>>,
-    gateway: Arc<dyn GoldbachGatewaySurface>,
     backend: String,
 }
 
@@ -128,13 +127,11 @@ impl<A, P> HostPlannerService<A, P> {
     pub fn new(
         auth: Arc<AuthService<A>>,
         planner: Arc<PlannerWriteService<P>>,
-        gateway: Arc<dyn GoldbachGatewaySurface>,
         backend: impl Into<String>,
     ) -> Self {
         Self {
             auth,
             planner,
-            gateway,
             backend: backend.into(),
         }
     }
@@ -144,7 +141,7 @@ impl<A, P> HostPlannerService<A, P> {
 impl<A, P> PlannerControlService for HostPlannerService<A, P>
 where
     A: AuthRepository + Send + Sync + 'static,
-    P: PlannerWriteRepository + RuntimeSettingsRepository + Send + Sync + 'static,
+    P: PlannerWriteRepository + RuntimeSettingsRepository + TaskRepository + Send + Sync + 'static,
 {
     fn default_backend(&self) -> &str {
         &self.backend
@@ -158,39 +155,8 @@ where
         self.auth.authenticate_strict(credentials, now).await
     }
 
-    async fn goldbach_catalogue(&self) -> Result<GoldbachCatalogue, DomainError> {
-        self.planner.goldbach_catalogue().await
-    }
-
-    async fn goldbach_plan(&self) -> Result<Value, DomainError> {
-        self.gateway.goldbach_plan().await
-    }
-
-    async fn goldbach_gap(
-        &self,
-        gap: &str,
-        submit_format: Option<&str>,
-    ) -> Result<Value, DomainError> {
-        self.gateway.goldbach_gap(gap, submit_format).await
-    }
-
-    async fn goldbach_report(&self, body: Value) -> Result<Value, DomainError> {
-        self.gateway.goldbach_report(body).await
-    }
-
-    async fn goldbach_certificate(
-        &self,
-        task_id: &str,
-        download: bool,
-        viewer: &pm_domain::CertificateViewer,
-    ) -> Result<Value, DomainError> {
-        self.gateway
-            .goldbach_certificate(task_id, download, viewer)
-            .await
-    }
-
-    async fn goldbach_credits(&self, task_id: &str) -> Result<Value, DomainError> {
-        self.gateway.goldbach_credits(task_id).await
+    async fn task_credits(&self, task_id: &str) -> Result<Value, DomainError> {
+        self.planner.task_credits(task_id).await
     }
 
     async fn create_task(
@@ -218,9 +184,10 @@ where
         actor: &PlannerActor,
         node_id: &str,
         guidance: &str,
+        expected: Option<&pm_domain::GuidanceBaseline>,
     ) -> Result<SetNodeGuidanceResult, DomainError> {
         self.planner
-            .set_node_guidance(actor, node_id, guidance)
+            .set_node_guidance(actor, node_id, guidance, expected)
             .await
     }
 
@@ -237,11 +204,20 @@ where
         actor: &PlannerActor,
         node_id: &str,
         reason: &str,
+        expected_lease_epoch: Option<i32>,
         now: f64,
     ) -> Result<ForceReleaseNodeResult, DomainError> {
         self.planner
-            .force_release_node(actor, node_id, reason, now)
+            .force_release_node(actor, node_id, reason, expected_lease_epoch, now)
             .await
+    }
+
+    async fn review_count_counterexample(
+        &self,
+        actor: &PlannerActor,
+        req: &ReviewCountCounterexampleRequest,
+    ) -> Result<ReviewCountCounterexampleResult, DomainError> {
+        self.planner.review_count_counterexample(actor, req).await
     }
 
     async fn list_replan_proposals(
@@ -285,45 +261,86 @@ pub(super) struct HostSettingsService {
     catalog: Arc<CatalogWriter>,
 }
 
-struct CatalogWriter {
+pub(super) struct CatalogWriter {
     repo: PgRepositories,
-    tiers: TierConfig,
-    read: Arc<RegistryService<PgRepositories, PgSystemRepository>>,
+    registry: Arc<ServiceRegistry<PgRepositories, PgSystemRepository>>,
+    public_live_cache: Arc<[SnapshotCache; 5]>,
+    live_coalescer: Arc<InFlightLiveCoalescer>,
+    member_overrides: Arc<MemberOverrideIndex>,
+    leaderboard_cache: Arc<LeaderboardCache>,
+    dispatch_coalescer: Arc<InFlightCoalescer<DispatchCoalesceKey, Value>>,
     writes: tokio::sync::Mutex<()>,
 }
 
+impl CatalogWriter {
+    pub(super) fn new(
+        repo: PgRepositories,
+        read: &RegistryService<PgRepositories, PgSystemRepository>,
+    ) -> Self {
+        Self {
+            repo,
+            registry: read.registry.clone(),
+            public_live_cache: read.public_live_cache.clone(),
+            live_coalescer: read.live_coalescer.clone(),
+            member_overrides: read.member_overrides.clone(),
+            leaderboard_cache: read.leaderboard_cache.clone(),
+            dispatch_coalescer: read.dispatch_coalescer.clone(),
+            writes: Default::default(),
+        }
+    }
+
+    pub(super) async fn reload(&self, path: PathBuf) -> Result<Arc<TierSnapshot>, DomainError> {
+        let _guard = self.writes.lock().await;
+        let file =
+            tokio::task::spawn_blocking(move || tier_file::load(&path, &TierConfig::default()))
+                .await
+                .map_err(|_| DomainError::Internal("tier file reader failed".into()))?
+                .map_err(DomainError::BadRequest)?;
+        let data = self
+            .repo
+            .reload_model_rules(&file.tier_overrides, &file.member_tier_overrides)
+            .await
+            .map_err(pm_data::DataError::into_domain)?;
+        Ok(self.publish(data))
+    }
+
+    fn publish(&self, data: pm_data::TierSnapshot) -> Arc<TierSnapshot> {
+        let members = data.member_tier_overrides.keys().cloned().collect();
+        let next = TierSnapshot::prepare(TierConfig::new(data));
+        self.member_overrides.record(next.digest.clone(), members);
+        let snapshot = self.registry.tier_resolver.publish(next);
+        for cache in self.public_live_cache.iter() {
+            cache.invalidate();
+        }
+        self.live_coalescer.invalidate();
+        self.leaderboard_cache.invalidate();
+        self.dispatch_coalescer.invalidate();
+        snapshot
+    }
+}
+
 fn admin_row(row: &pm_data::ModelTierRow) -> Value {
-    serde_json::json!({"model_id":row.model_id, "tier":row.tier, "aliases":row.aliases})
+    serde_json::json!({"model_id":row.model_id, "tier":row.tier, "aliases":row.aliases, "version":row.version})
 }
 
 impl HostSettingsService {
     pub(super) fn new(
         settings: Arc<AdminSettingsService<PgRepositories>>,
-        repo: PgRepositories,
-        tiers: TierConfig,
-        read: Arc<RegistryService<PgRepositories, PgSystemRepository>>,
+        catalog: Arc<CatalogWriter>,
     ) -> Self {
-        Self {
-            settings,
-            catalog: Arc::new(CatalogWriter {
-                repo,
-                tiers,
-                read,
-                writes: Default::default(),
-            }),
-        }
+        Self { settings, catalog }
     }
 
     async fn change(
         &self,
         actor: &str,
         id: String,
+        version: String,
         update: Option<pm_data::ModelTierRow>,
     ) -> Result<Value, DomainError> {
         let validate_catalog_name = |name: &str| {
             if self
                 .catalog
-                .read
                 .registry
                 .live
                 .contains_configured_credential(name)
@@ -359,7 +376,7 @@ impl HostSettingsService {
             let _guard = writer.writes.lock().await;
             let snapshot = match &update {
                 Some(row) => writer.repo.put_model_tier(&actor, row).await,
-                None => writer.repo.delete_model_tier(&actor, &id).await,
+                None => writer.repo.delete_model_tier(&actor, &id, &version).await,
             }
             .map_err(pm_data::DataError::into_domain)?;
             let saved = snapshot
@@ -367,10 +384,7 @@ impl HostSettingsService {
                 .iter()
                 .find(|row| row.model_id == id)
                 .map(admin_row);
-            writer.tiers.publish(snapshot);
-            for cache in &writer.read.public_live_cache {
-                *cache.slot.lock().expect("live cache") = Arc::default();
-            }
+            writer.publish(snapshot);
             match (update, saved) {
                 (Some(_), Some(row)) => Ok(row),
                 (None, None) => Ok(Value::Null),
@@ -387,8 +401,8 @@ impl HostSettingsService {
 #[async_trait]
 impl SettingsControlService for HostSettingsService {
     fn admin_model_tiers(&self) -> Value {
-        let snapshot = self.catalog.tiers.snapshot();
-        serde_json::json!({"models":snapshot.models.iter().map(admin_row).collect::<Vec<_>>()})
+        let snapshot = self.catalog.registry.live.tier_snapshot();
+        serde_json::json!({"models":snapshot.models().iter().map(admin_row).collect::<Vec<_>>()})
     }
 
     async fn put_model_tier(
@@ -397,18 +411,27 @@ impl SettingsControlService for HostSettingsService {
         model_id: String,
         tier: String,
         aliases: Vec<String>,
+        version: String,
     ) -> Result<Value, DomainError> {
         let row = pm_data::ModelTierRow {
             model_id: model_id.clone(),
             tier,
             aliases,
             source: "override".into(),
+            version: version.clone(),
         };
-        self.change(actor, model_id, Some(row)).await
+        self.change(actor, model_id, version, Some(row)).await
     }
 
-    async fn delete_model_tier(&self, actor: &str, model_id: String) -> Result<(), DomainError> {
-        self.change(actor, model_id, None).await.map(|_| ())
+    async fn delete_model_tier(
+        &self,
+        actor: &str,
+        model_id: String,
+        version: String,
+    ) -> Result<(), DomainError> {
+        self.change(actor, model_id, version, None)
+            .await
+            .map(|_| ())
     }
 
     async fn list_settings(&self) -> Result<BTreeMap<String, AdminSetting>, DomainError> {

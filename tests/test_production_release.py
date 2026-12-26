@@ -4,6 +4,7 @@ import io
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -77,16 +78,318 @@ def test_cluster_gate_retries_only_one_timeout(monkeypatch):
 
 def test_production_contract():
     pins = plan.plan(ROOT)
+    wb = json.loads((ROOT / "tests/cross_repo/workbenches-v1.json").read_text(encoding="utf-8"))
+    assert pins["verifier"] == wb["verifier"]["commit"]
     assert pins["image"].endswith((ROOT / "deploy/verifier/release-tag").read_text().strip())
     workflow = yaml.load((ROOT / ".github/workflows/production.yml").read_text(), Loader=yaml.BaseLoader)
     assert workflow["on"]["push"]["branches"] == ["main"]
     assert workflow["permissions"] == {"contents": "read"}
     jobs = workflow["jobs"]
+    assert jobs["plan"]["outputs"]["verifier"] == "${{ steps.plan.outputs.verifier }}"
     assert jobs["publish"]["environment"] == "production"
     assert "github.event_name == 'push'" in jobs["publish"]["if"]
     assert "release-gate" in jobs["publish"]["needs"]
     assert set(jobs["release-gate"]["needs"]) == {"core", "rust", "integration", "web"}
     assert set(jobs["integration"]["needs"]) == {"plan", "host", "client"}
+    assert jobs["plan"]["outputs"]["image_digest"] == "${{ steps.image.outputs.image_digest }}"
+    integration = next(s for s in jobs["integration"]["steps"] if "NEW_IMAGE" in s.get("env", {}))
+    for env in (integration["env"], jobs["publish"]["env"]):
+        assert env["NEW_IMAGE"] == "${{ needs.plan.outputs.new_image }}"
+        assert env["IMAGE_DIGEST"] == "${{ needs.plan.outputs.image_digest }}"
+    assert 'IMAGE="${IMAGE%:*}@$IMAGE_DIGEST"' in integration["run"]
+
+
+def test_release_pr_runs_one_rust_workflow_only_after_a_valid_plan():
+    root = ROOT / ".github/workflows"
+    production = yaml.load((root / "production.yml").read_text(), Loader=yaml.BaseLoader)
+    rust = yaml.load((root / "ci-rust.yml").read_text(), Loader=yaml.BaseLoader)
+    assert production["on"]["pull_request"]["branches"] == ["main"]
+    assert "paths" not in production["on"]["pull_request"]
+    assert rust["on"]["pull_request"]["branches-ignore"] == ["main"]
+    assert "workflow_call" in rust["on"] and "workflow_dispatch" in rust["on"]
+    jobs = production["jobs"]
+    assert jobs["rust"]["uses"] == "./.github/workflows/ci-rust.yml"
+    for name in ("rust", "host"):
+        assert jobs[name]["needs"] == "plan"
+        assert "if" not in jobs[name]
+    steps = jobs["plan"]["steps"]
+    version = next(s for s in steps if s.get("name") == "Refuse version reuse or downgrade")
+    assert steps.index(version) < next(i for i, s in enumerate(steps) if s.get("id") == "image")
+
+    workspace, native = (rust["jobs"][key] for key in ("rust", "native"))
+    for job in (workspace, native):
+        assert not {"if", "needs", "continue-on-error"} & job.keys()
+        assert job["services"]["postgres"]["image"] == "postgres:16"
+        assert job["env"]["PROOFMESH_REQUIRE_PG_TEST"] == "1"
+    assert any("cargo test" in s.get("run", "") and "--workspace" in s["run"] for s in workspace["steps"])
+    suite, = (s for s in native["steps"] if "run_native_pg_tests.sh" in s.get("run", ""))
+    assert suite["env"]["PG_CONTAINER_ID"] == "${{ job.services.postgres.id }}"
+    assert any('cargo "+$msrv" check' in s.get("run", "") for s in native["steps"])
+
+
+@linux
+def test_release_version_guard_accepts_only_forward_versions_or_an_exact_retry(tmp_path):
+    workflow = yaml.load((ROOT / ".github/workflows/production.yml").read_text(), Loader=yaml.BaseLoader)
+    steps = workflow["jobs"]["plan"]["steps"]
+    guard = next(s["run"] for s in steps if s.get("name") == "Refuse version reuse or downgrade")
+
+    def git(*args):
+        return subprocess.check_output(
+            ["git", "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", *args],
+            cwd=tmp_path, text=True,
+        ).strip()
+
+    git("init", "-q")
+    git("commit", "--allow-empty", "-qm", "released")
+    released = git("rev-parse", "HEAD")
+    git("tag", "v4.9.0")
+    git("commit", "--allow-empty", "-qm", "candidate")
+    head = git("rev-parse", "HEAD")
+    for version, sha, allowed in (
+        ("4.8.9", head, False), ("4.9.0", head, False), ("4.9.0", released, True), ("4.10.0", head, True),
+    ):
+        result = subprocess.run(
+            ["bash", "-c", guard], cwd=tmp_path,
+            env={**os.environ, "GITHUB_SHA": sha, "VERSION": version}, capture_output=True, text=True,
+        )
+        assert (result.returncode == 0) == allowed, (version, sha, result.stderr)
+
+
+@pytest.fixture
+def participant_image(tmp_path):
+    """A bumps the image, B changes only README. No network or Docker daemon."""
+    if not shutil.which("jq"):
+        pytest.skip("jq is required on production runners")
+    env = {
+        "HOME": str(tmp_path), "PATH": os.environ["PATH"], "RUNNER_TEMP": str(tmp_path),
+        "GITHUB_OUTPUT": "/dev/stdout", "DIGEST": "sha256:" + "a" * 64,
+    }
+    registry = "ghcr.io/proofmesh-org/proofmesh-verifier:"
+    old, new = "participant-v3.99.1", "participant-v3.99.2"
+    env["IMAGE"] = registry + new
+
+    def git(*args):
+        return subprocess.check_output(
+            ["git", "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", *args],
+            cwd=tmp_path, env=env, text=True,
+        ).strip()
+
+    def commit(name):
+        git("add", ".")
+        git("commit", "-qm", name)
+        return git("rev-parse", "HEAD")
+
+    git("init", "-q")
+    deploy = tmp_path / "deploy"
+    (deploy / "production").mkdir(parents=True)
+    (deploy / "verifier").mkdir()
+    shutil.copy(ROOT / "deploy/production/image.sh", deploy / "production/image.sh")
+    (deploy / "production/release.json").write_text(json.dumps({
+        "verifier": "b" * 40, "goldbach_baseline": {"commit": "c" * 40},
+    }))
+    tag = deploy / "verifier/release-tag"
+    tag.write_text(old)
+    before = commit("released")
+    tag.write_text(new)
+    a = commit("A")
+    (tmp_path / "README").write_text("unrelated")
+    b = commit("B")
+    env.update(GITHUB_SHA=b, PREVIOUS=before, REVISION=a, IMAGE_DIGEST=env["DIGEST"])
+
+    def run(script, *, published=False, drift=None, own=False, **overrides):
+        if drift:
+            (deploy / drift).write_text('{"verifier":"different"}')
+            env["GITHUB_SHA"] = commit("C")
+        if own:
+            overrides["REVISION"] = env["GITHUB_SHA"]
+        receipt = json.dumps({
+            "engine": a if published else before, "image": registry + (new if published else old),
+            "digest": env["DIGEST"],
+        })
+        return subprocess.run(
+            ["bash", "-c", r'''
+                set -euo pipefail
+                curl() {
+                  [[ "$*" == *"/releases/latest/download/release.json" ]] || exit 20
+                  echo "$RECEIPT"
+                  return "${CURL_RC:-0}"
+                }
+                require_tip() { echo checked > tip-check; }
+                docker() {
+                  if [[ "$1 $2" == "buildx build" ]]; then
+                    echo "$*" >> push-attempt
+                    while [[ "$1" != --metadata-file ]]; do shift; done
+                    jq -n --arg d "${BUILT_DIGEST:-$DIGEST}" '{"containerimage.digest": $d}' > "$2"
+                    return
+                  fi
+                  [[ "$1 $2 $3" == "buildx imagetools inspect" ]] || exit 21
+                  if [[ "$4" == "$IMAGE" ]]; then
+                    if [[ -n "${ERROR:-}" && ! -f push-attempt ]]; then echo "$ERROR" >&2; return 1; fi
+                    echo "$DIGEST"
+                  elif [[ "$4" != "${IMAGE%:*}@$DIGEST" ]]; then
+                    exit 22
+                  elif [[ "$5" == --raw ]]; then
+                    jq -n --arg arch "${ARM:-arm64}" '{manifests: (["amd64",$arch] | map({platform:{os:"linux",architecture:.}}))}'
+                  else
+                    jq -n --arg x "$REVISION" --arg y "${ARM_REV-$REVISION}" '
+                      def config($rev): {config:{Labels:{"org.opencontainers.image.revision":$rev}}};
+                      {"linux/amd64": config($x), "linux/arm64": config($y)}'
+                  fi
+                }
+            ''' + script],
+            cwd=tmp_path, env=dict(env, RECEIPT=receipt, **overrides), text=True, capture_output=True,
+        )
+
+    return run, env
+
+
+@linux
+@pytest.mark.parametrize(("inputs", "decision"), [
+    ({"ERROR": "ERROR: manifest unknown: manifest unknown"}, "build"),
+    ({"ERROR": "ERROR: ghcr.io/proofmesh-org/proofmesh-verifier:participant-v3.99.2: not found"}, "build"),
+    ({"published": True}, "reuse"),
+    ({}, "reuse"),  # A pushed, but did not finish publishing its receipt.
+    ({"drift": "verifier/Dockerfile"}, "stop"),
+    ({"drift": "production/release.json"}, "stop"),
+    ({"published": True, "ERROR": "MANIFEST_UNKNOWN"}, "stop"),
+    ({"published": True, "DIGEST": "sha256:" + "f" * 64}, "stop"),
+    ({"ERROR": "ERROR: lookup ghcr.io: host not found"}, "stop"),
+    ({"ERROR": "ERROR: denied: not found"}, "stop"),
+    ({"ERROR": "ERROR: context deadline exceeded"}, "stop"),
+    ({"CURL_RC": "28"}, "stop"),
+    ({"DIGEST": "bad"}, "stop"),
+    ({"ARM": "amd64"}, "stop"),
+    ({"ARM_REV": "f" * 40}, "stop"),
+    ({"ARM_REV": ""}, "stop"),
+    ({"REVISION": "0" * 40}, "stop"),
+])
+def test_production_image_plan(participant_image, inputs, decision):
+    run, env = participant_image
+    workflow = yaml.load((ROOT / ".github/workflows/production.yml").read_text(), Loader=yaml.BaseLoader)
+    step = next(s for s in workflow["jobs"]["plan"]["steps"] if s.get("id") == "image")
+    assert step["env"] == {"IMAGE": "${{ steps.plan.outputs.image }}"}
+    result = run(step["run"], **inputs)
+    if decision == "stop":
+        assert result.returncode != 0 and not result.stdout, result
+    else:
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.splitlines() == (
+            ["new_image=true"] if decision == "build" else ["new_image=false", "image_digest=" + env["DIGEST"]]
+        )
+
+
+@linux
+@pytest.mark.parametrize(("inputs", "built", "ok"), [
+    ({"NEW_IMAGE": "false"}, False, True),
+    ({"NEW_IMAGE": "false", "IMAGE_DIGEST": "sha256:" + "f" * 64}, False, False),
+    ({"NEW_IMAGE": "true", "ERROR": "timeout: not found"}, False, False),
+    ({"NEW_IMAGE": "true"}, False, False),  # Tag appeared after planning, from another revision.
+    ({"NEW_IMAGE": "true", "own": True}, False, True),
+    ({"NEW_IMAGE": "true", "own": True, "ARM_REV": "d" * 40}, False, False),
+    ({"NEW_IMAGE": "true", "own": True, "ERROR": "MANIFEST_UNKNOWN"}, True, True),
+    ({"NEW_IMAGE": "true", "own": True, "ERROR": "MANIFEST_UNKNOWN", "BUILT_DIGEST": "sha256:" + "e" * 64},
+     True, False),
+])
+def test_production_image_publish_recheck(participant_image, tmp_path, inputs, built, ok):
+    run, env = participant_image
+    publish = (ROOT / "deploy/production/publish.sh").read_text()
+    check = publish[publish.index("source deploy/production/image.sh"):publish.index("jq --arg engine")]
+    for rel in ("worker/pm-worker", "candidate/production-worker-arm64/pm-worker", "deploy/verifier/participant-entrypoint.sh"):
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("fixture")
+    result = run('work="$RUNNER_TEMP"\nstage="$RUNNER_TEMP"\nprevious="$PREVIOUS"\n' + check, **inputs)
+    assert (result.returncode == 0) == ok, result
+    push = tmp_path / "push-attempt"
+    assert push.exists() == built
+    if built:
+        assert (tmp_path / "tip-check").exists()
+        assert "--platform linux/amd64,linux/arm64" in push.read_text()
+        assert f"-t {env['IMAGE']} --push" in push.read_text()
+
+
+def test_plan_check_bom_rejects_drift(tmp_path):
+    for rel in (
+        "deploy/production/release.json",
+        "deploy/verifier/release-tag",
+        "deploy/verifier/compose.yml",
+        "tests/cross_repo/workbenches-v1.json",
+        ".github/workflows/participant-v3.yml",
+        ".github/workflows/participant-image.yml",
+        ".github/workflows/workbench-cross-repo.yml",
+    ):
+        dst = tmp_path / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes((ROOT / rel).read_bytes())
+
+    assert plan.check_bom(tmp_path)["verifier"] == plan.plan(tmp_path)["verifier"]
+
+    # 1. Verifier commit mismatch between release.json and workbenches-v1.json.
+    wb_path = tmp_path / "tests/cross_repo/workbenches-v1.json"
+    orig_wb = wb_path.read_text(encoding="utf-8")
+    wb = json.loads(orig_wb)
+    wb["verifier"]["commit"] = "0" * 40
+    wb_path.write_text(json.dumps(wb), encoding="utf-8")
+    with pytest.raises(ValueError, match="workbenches-v1.json verifier.commit"):
+        plan.check_bom(tmp_path)
+    wb_path.write_text(orig_wb, encoding="utf-8")
+
+    # 2. Floating goldbach-proofs refs/heads/main in participant-image.yml.
+    pimg_path = tmp_path / ".github/workflows/participant-image.yml"
+    orig_pimg = pimg_path.read_text(encoding="utf-8")
+    pimg_path.write_text(
+        orig_pimg + "\n# git ls-remote https://github.com/ProofMesh-org/goldbach-proofs.git refs/heads/main\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="floating goldbach-proofs"):
+        plan.check_bom(tmp_path)
+    pimg_path.write_text(orig_pimg, encoding="utf-8")
+
+    # 3. Hardcoded ProofMesh-Verifier 40-hex ref in workbench-cross-repo.yml (fetch or checkout).
+    wcr_path = tmp_path / ".github/workflows/workbench-cross-repo.yml"
+    orig_wcr = wcr_path.read_text(encoding="utf-8")
+    assert 'ProofMesh-Verifier.git "$sha"' in orig_wcr
+    wcr_path.write_text(
+        orig_wcr.replace(
+            'ProofMesh-Verifier.git "$sha"',
+            "ProofMesh-Verifier.git " + "3" * 40,
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="resolve ProofMesh-Verifier from workbenches-v1.json"):
+        plan.check_bom(tmp_path)
+    wcr_path.write_text(
+        orig_wcr + "\n# repository: ProofMesh-org/ProofMesh-Verifier\n# comment\n# ref: " + "3" * 40 + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="resolve ProofMesh-Verifier from workbenches-v1.json"):
+        plan.check_bom(tmp_path)
+    wcr_path.write_text(orig_wcr, encoding="utf-8")
+
+    # 4. Invalid goldbach_baseline repo in release.json.
+    rel_path = tmp_path / "deploy/production/release.json"
+    orig_rel = rel_path.read_text(encoding="utf-8")
+    rel = json.loads(orig_rel)
+    rel["goldbach_baseline"]["repo"] = "evil-org/goldbach-proofs"
+    rel_path.write_text(json.dumps(rel), encoding="utf-8")
+    with pytest.raises(ValueError, match="invalid goldbach_baseline pin"):
+        plan.check_bom(tmp_path)
+    rel_path.write_text(orig_rel, encoding="utf-8")
+
+    # 5. Re-introducing retired :participant-v1 alias in participant-image.yml (DEC-29).
+    pimg_path.write_text(
+        orig_pimg + '\n          docker buildx imagetools create -t "$IMAGE:participant-v1" "$IMAGE@sha256:0"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="retired :participant-v1 alias"):
+        plan.check_bom(tmp_path)
+    pimg_path.write_text(orig_pimg, encoding="utf-8")
+
+    # 6. Orphan SHA prefix in workflow or BOM (PR-W4-04).
+    pimg_path.write_text(orig_pimg + "\n# ref: 120c92f0\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="orphan commit prefix"):
+        plan.check_bom(tmp_path)
+    pimg_path.write_text(orig_pimg, encoding="utf-8")
 
 
 def test_delivery_release_uses_a_separate_kit_and_explicit_smoke():
@@ -102,9 +405,7 @@ def test_delivery_release_uses_a_separate_kit_and_explicit_smoke():
     package = next(s["run"] for s in build["steps"] if "verifier-lanes/package.sh" in s.get("run", ""))
     assert 'release-stage/worker/pm-worker' in package and 'independent-verifier/target/' in package
     assert "pm-verifier-server" in package
-    single = job("deploy-production-host", "deploy")
-    assert single["env"]["EXPECTED_VERIFY_LANES"] == "${{ vars.PRODUCTION_VERIFY_LANES }}"
-    assert "check_verifier_lanes.sh" in single["steps"][-1]["run"]
+    assert not (ROOT / ".github/workflows/deploy-production-host.yml").exists()
     publish = job("production", "publish")
     assert publish["steps"][-1]["env"]["EXPECTED_VERIFY_LANES"] == "${{ vars.PRODUCTION_VERIFY_LANES }}"
     commands = (ROOT / "deploy/production/publish.sh").read_text(encoding="utf-8")
@@ -408,34 +709,442 @@ def test_preflight_failure_leaves_no_release_or_switched_links(tmp_path, monkeyp
 
 
 @linux
-def test_old_profile_and_v3_artifacts_cannot_cross_channels(tmp_path, monkeypatch):
+def test_assets_verify_uses_hosted_v3_client_and_root_redirects(tmp_path, monkeypatch):
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from threading import Thread
+
     monkeypatch.setattr(receive, "BASE", tmp_path)
-    legacy = tmp_path / "legacy-client"
     candidate = tmp_path / "candidate"
     client = candidate / "client"
-    legacy.mkdir()
+    hosted = candidate / "web/client/v3"
     client.mkdir(parents=True)
-    (candidate / "web").mkdir()
+    hosted.mkdir(parents=True)
+    # Installed before Web build receipts were introduced.
+    (candidate / "release.json").write_text(json.dumps({"engine": "a" * 40}))
     (candidate / "web/index.html").write_bytes(b"home")
     served = {"/": b"home"}
     for name in receive.CLIENT_FILES:
-        old = f"v2-{name}".encode()
-        if name == "client-bundle.json":
-            old = b'{"client_version":"2.15.0"}'
-        if name.startswith("install."):
-            old = b"__ORIGIN__/client.pyz"
-        (legacy / name).write_bytes(old)
-        served["/" + name] = old.replace(b"__ORIGIN__", receive.PUBLIC.encode())
-        served["/client/v3/" + name] = f"v3-{name}".encode()
-        (client / name).write_bytes(served["/client/v3/" + name])
+        (client / name).write_bytes(f"raw-{name}".encode())
+        hosted_bytes = f"hosted-{name}".encode()
+        (hosted / name).write_bytes(hosted_bytes)
+        served["/client/v3/" + name] = hosted_bytes
+    for checksum_name in receive.HOSTED_CHECKSUMS:
+        asset_name = checksum_name.removesuffix(".sha256")
+        digest_bytes = (hashlib.sha256((hosted / asset_name).read_bytes()).hexdigest() + "\n").encode("ascii")
+        (hosted / checksum_name).write_bytes(digest_bytes)
+        served["/client/v3/" + checksum_name] = digest_bytes
 
-    monkeypatch.setattr(receive, "fetch", lambda url: served[url.removeprefix(receive.PUBLIC)])
-    receive.verify("assets", candidate)
-    for name in receive.CLIENT_FILES:
-        with monkeypatch.context() as changed:
-            changed.setitem(served, "/" + name, served["/client/v3/" + name])
-            with pytest.raises(RuntimeError, match="production content mismatch"):
-                receive.verify("assets", candidate)
+    redirects = {
+        "/install.sh": (307, "/client/v3/install.sh"),
+        "/install.ps1": (307, "/client/v3/install.ps1"),
+    }
+
+    class RedirectServer(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_GET(self):
+            code, loc = redirects.get(self.path, (404, ""))
+            self.send_response(code)
+            if loc:
+                self.send_header("Location", loc)
+            self.end_headers()
+
+    with HTTPServer(("127.0.0.1", 0), RedirectServer) as server:
+        origin = f"http://127.0.0.1:{server.server_port}"
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            monkeypatch.setattr(receive, "PUBLIC", origin)
+            monkeypatch.setattr(receive, "fetch", lambda url: served[url.removeprefix(origin)])
+            receive.verify("assets", candidate)
+
+            # Serving raw channel bytes instead of hosted bytes at /client/v3/ must fail.
+            with monkeypatch.context() as changed:
+                changed.setitem(served, "/client/v3/install.sh", b"raw-install.sh")
+                with pytest.raises(RuntimeError, match="production content mismatch"):
+                    receive.verify("assets", candidate)
+
+            # Drifting hosted checksum sidecar on public /client/v3/ must fail.
+            with monkeypatch.context() as changed:
+                changed.setitem(served, "/client/v3/install.sh.sha256", b"0" * 64 + b"\n")
+                with pytest.raises(RuntimeError, match="production content mismatch"):
+                    receive.verify("assets", candidate)
+
+            # Missing or misdirected root /install.sh redirect must fail.
+            with monkeypatch.context() as changed:
+                changed.setitem(redirects, "/install.sh", (404, ""))
+                with pytest.raises(RuntimeError, match="unexpected installer redirect"):
+                    receive.verify("assets", candidate)
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+@linux
+def test_assets_switch_atomically_updates_and_rolls_back_web_symlink(tmp_path, monkeypatch):
+    import fcntl
+
+    monkeypatch.setattr(receive, "BASE", tmp_path)
+    old_release = tmp_path / "releases" / ("a" * 40)
+    new_release = tmp_path / "releases" / ("b" * 40)
+    old_web = tmp_path / "web-releases" / "old-web"
+    (old_release / "web").mkdir(parents=True)
+    (new_release / "web").mkdir(parents=True)
+    old_web.mkdir(parents=True)
+    (tmp_path / "assets").symlink_to(old_release)
+    (tmp_path / "web").symlink_to(old_web)
+    monkeypatch.setattr(receive.time, "sleep", lambda _: None)
+
+    def assert_web_lock_held():
+        with (tmp_path / ".deploy-web.lock").open("a") as probe:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def assert_web_lock_free():
+        with (tmp_path / ".deploy-web.lock").open("a") as probe:
+            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(probe, fcntl.LOCK_UN)
+
+    # Second-stage switch failure (e.g., web-previous is an existing directory) rolls back assets.
+    (tmp_path / "web-previous").mkdir()
+    with pytest.raises(IsADirectoryError):
+        receive.activate("assets", new_release)
+    assert (tmp_path / "assets").resolve() == old_release
+    assert (tmp_path / "web").resolve() == old_web
+    assert_web_lock_free()
+    (tmp_path / "web-previous").rmdir()
+
+    # Failure during verify holds .deploy-web.lock across verify & rollback, restoring both links.
+    orig_switch = receive.switch
+    rollback_lock_checked = []
+
+    def tracking_switch(link, target):
+        if link == tmp_path / "assets" and target == old_release:
+            assert_web_lock_held()
+            rollback_lock_checked.append(True)
+        return orig_switch(link, target)
+
+    def failing_verify(*_args):
+        assert_web_lock_held()
+        raise RuntimeError("bad web")
+
+    monkeypatch.setattr(receive, "switch", tracking_switch)
+    monkeypatch.setattr(receive, "verify", failing_verify)
+    with pytest.raises(RuntimeError, match="bad web"):
+        receive.activate("assets", new_release)
+    assert rollback_lock_checked == [True]
+    assert (tmp_path / "assets").resolve() == old_release
+    assert (tmp_path / "web").resolve() == old_web
+    assert_web_lock_free()
+
+    # Success holds .deploy-web.lock during verify, switches both links, and releases lock afterwards.
+    verify_lock_checked = []
+
+    def passing_verify(*_args):
+        assert_web_lock_held()
+        verify_lock_checked.append(True)
+
+    monkeypatch.setattr(receive, "switch", orig_switch)
+    monkeypatch.setattr(receive, "verify", passing_verify)
+    receive.activate("assets", new_release)
+    assert verify_lock_checked == [True]
+    assert (tmp_path / "assets").resolve() == new_release
+    assert (tmp_path / "assets-previous").resolve() == old_release
+    assert (tmp_path / "web").resolve() == new_release / "web"
+    assert (tmp_path / "web-previous").resolve() == old_web
+    assert_web_lock_free()
+
+
+@pytest.fixture
+def activation_tree(tmp_path, monkeypatch):
+    monkeypatch.setattr(receive, "BASE", tmp_path)
+    monkeypatch.setattr(receive.time, "sleep", lambda _: None)
+    a, b, c, d = [tmp_path / "releases" / (letter * 40) for letter in "abcd"]
+    for index, release in enumerate((a, b, c, d), 1):
+        (release / "web").mkdir(parents=True)
+        os.utime(release, (index, index))
+    for name, release in {"host": d, "host-previous": c, "assets": b, "web": b / "web"}.items():
+        (tmp_path / name).symlink_to(release.relative_to(tmp_path))
+    return a, b, c, d
+
+
+def _activation_links(root):
+    return {p.name: p.readlink() for p in root.iterdir() if p.is_symlink()}
+
+
+@linux
+@pytest.mark.parametrize("history", [False, True])
+def test_failed_assets_retries_preserve_links_and_retention(tmp_path, monkeypatch, activation_tree, history):
+    a, b, _, d = activation_tree
+    if history:
+        (tmp_path / "assets-previous").symlink_to(a.relative_to(tmp_path))
+        (tmp_path / "web-previous").symlink_to((a / "web").relative_to(tmp_path))
+    before = _activation_links(tmp_path)
+    review = receive.retention_report()["review_releases"]
+    assert review == ([] if history else [a.name])
+    attempts = []
+
+    def verify(component, target):
+        attempts.append(component)
+        assert target == d == (tmp_path / "assets").resolve()
+        assert (tmp_path / "web").resolve() == d / "web"
+        assert (tmp_path / "web-previous").resolve() == b / "web"
+        assert _activation_links(tmp_path).get("assets-previous") == before.get("assets-previous")
+        raise RuntimeError("bad candidate")
+
+    monkeypatch.setattr(receive, "verify", verify)
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="bad candidate"):
+            receive.activate("assets", d)
+        assert _activation_links(tmp_path) == before
+        assert receive.retention_report()["review_releases"] == review
+    assert attempts == ["assets"] * 20
+
+
+@linux
+@pytest.mark.parametrize("failed_link", ["web-previous", "assets", "web", "assets-previous"])
+@pytest.mark.parametrize("after_rename", [False, True])
+def test_partial_assets_switch_restores_links(tmp_path, monkeypatch, activation_tree, failed_link, after_rename):
+    a, b, _, d = activation_tree
+    receive.switch(tmp_path / "web", "assets/web")
+    if after_rename:
+        (tmp_path / "assets-previous").symlink_to(a)
+        (tmp_path / "web-previous").symlink_to(a / "web")
+    before = _activation_links(tmp_path)
+    verified = []
+    monkeypatch.setattr(receive, "verify", lambda *_: verified.append(True))
+    original_replace = os.replace
+
+    def replace(src, dst):
+        # The web link can follow assets, so old sessions need B even before this rename.
+        if dst.name == "assets":
+            assert (tmp_path / "web-previous").resolve() == b / "web"
+        if dst.name == failed_link:
+            monkeypatch.setattr(os, "replace", original_replace)
+            if after_rename:
+                original_replace(src, dst)
+            raise OSError("injected switch failure")
+        original_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", replace)
+    with pytest.raises(OSError, match="injected switch failure"):
+        receive.activate("assets", d)
+    assert verified == ([True] if failed_link == "assets-previous" else [])
+    assert _activation_links(tmp_path) == before
+
+
+@linux
+def test_web_only_migration_preserves_assets_history(tmp_path, monkeypatch, activation_tree):
+    a, _, _, d = activation_tree
+    old_web = tmp_path / "web-releases/old"
+    old_web.mkdir(parents=True)
+    receive.switch(tmp_path / "assets", d)
+    receive.switch(tmp_path / "web", old_web)
+    (tmp_path / "assets-previous").symlink_to(a)
+    before = _activation_links(tmp_path)
+
+    def fail(*_):
+        raise RuntimeError("bad web")
+
+    monkeypatch.setattr(receive, "verify", fail)
+    with pytest.raises(RuntimeError, match="bad web"):
+        receive.activate("assets", d)
+    assert _activation_links(tmp_path) == before
+    monkeypatch.setattr(receive, "verify", lambda *_: None)
+    receive.activate("assets", d)
+    receive.activate("assets", d)
+    assert (tmp_path / "web").readlink() == d / "web"
+    assert (tmp_path / "web-previous").readlink() == old_web
+    assert (tmp_path / "assets-previous").readlink() == a
+
+
+@linux
+def test_host_migration_commits_previous_after_verification(tmp_path, monkeypatch, activation_tree):
+    _, _, c, d = activation_tree
+    old = tmp_path / "host-releases/old"
+    old.mkdir(parents=True)
+    for release in (old, d):
+        (release / "release.json").write_text(json.dumps({"engine": d.name}))
+    receive.switch(tmp_path / "host", old.relative_to(tmp_path))
+    before = _activation_links(tmp_path)
+    calls = []
+
+    def run(args, check):
+        calls.append((args[1], (tmp_path / "host").resolve()))
+
+    def verify(*_):
+        assert (tmp_path / "host-previous").resolve() == c
+        if len(calls) == 1:
+            raise RuntimeError("bad host")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(receive, "verify", verify)
+    with pytest.raises(RuntimeError, match="bad host"):
+        receive.activate("host", d, expected_current=d.name)
+    assert calls == [("restart", d), ("restart", old), ("is-active", old)]
+    assert _activation_links(tmp_path) == before
+    receive.activate("host", d, expected_current=d.name)
+    assert calls[-1] == ("restart", d)
+    assert (tmp_path / "host-previous").readlink() == old
+
+
+@linux
+@pytest.mark.parametrize("failure", ["transient", "persistent", "nonzero"])
+def test_host_mcp_activation_retry(tmp_path, monkeypatch, activation_tree, capsys, failure):
+    from types import SimpleNamespace
+
+    target, _, history, old = activation_tree
+    before = _activation_links(tmp_path)
+    started = now = 100.0
+    calls = []
+    timeouts = []
+
+    def sleep(delay):
+        nonlocal now
+        calls.append(("sleep", delay))
+        now += delay
+
+    def run(command, **kwargs):
+        nonlocal now
+        if command[0] == "systemctl":
+            calls.append((command[1], (tmp_path / "host").resolve()))
+            return subprocess.CompletedProcess(command, 0)
+        assert command[:3] == ["runuser", "-u", "proofmesh-smoke"]
+        assert (tmp_path / "host-previous").resolve() == history
+        methods = [json.loads(line)["method"] for line in kwargs["input"].splitlines()]
+        assert methods == ["initialize", "tools/list"]
+        calls.append(("MCP", (tmp_path / "host").resolve()))
+        timeouts.append(kwargs["timeout"])
+        if failure == "nonzero" and len(timeouts) == 1:
+            raise subprocess.CalledProcessError(1, command)
+        if failure == "persistent" or len(timeouts) == 1:
+            now += kwargs["timeout"]
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"], output=b"private output")
+        tools = [{"name": name} for name in ("claim_node", "submit_proof", "get_verification_job")]
+        reply = '{"id":1,"result":{}}\n' + json.dumps({"id": 2, "result": {"tools": tools}})
+        return subprocess.CompletedProcess(command, 0, reply)
+
+    # Preserve the MCP response parser and activation transaction. No live probes or restarts.
+    monkeypatch.setattr(receive, "time", SimpleNamespace(monotonic=lambda: now, sleep=sleep))
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(receive, "verify", lambda component, path: receive.check_mcp(path))
+    expected = [("restart", target), ("MCP", target), ("sleep", 2), ("MCP", target)]
+    if failure == "persistent":
+        with pytest.raises(subprocess.TimeoutExpired):
+            receive.activate("host", target)
+        expected += [("restart", old), ("is-active", old)]
+        assert _activation_links(tmp_path) == before
+        assert now - started == 60
+    else:
+        receive.activate("host", target)
+        assert (tmp_path / "host").resolve() == target
+        assert (tmp_path / "host-previous").resolve() == old
+    assert calls == expected
+    assert timeouts == ([30, 30] if failure == "nonzero" else [30, 28])
+    diagnostics = capsys.readouterr().err
+    if failure != "nonzero":
+        assert "MCP" in diagnostics and "30.0s remaining" in diagnostics
+        assert "private output" not in diagnostics and str(receive.SMOKE_TOKEN) not in diagnostics
+
+
+@linux
+@pytest.mark.parametrize("elapsed, expected", [(30, ["MCP", 2]), (58, ["MCP"])])
+def test_mcp_timeout_skips_retry_without_time(tmp_path, monkeypatch, elapsed, expected):
+    from types import SimpleNamespace
+
+    now = 0
+    calls = []
+
+    def run(command, **kwargs):
+        nonlocal now
+        calls.append("MCP")
+        # Process cleanup can return control after the subprocess timeout.
+        now += elapsed
+        raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+    def sleep(delay):
+        nonlocal now
+        calls.append(delay)
+        now += 31  # The scheduler woke us after the deadline.
+
+    monkeypatch.setattr(receive, "time", SimpleNamespace(monotonic=lambda: now, sleep=sleep))
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(subprocess.TimeoutExpired):
+        receive.check_mcp(tmp_path)
+    assert calls == expected
+
+
+@linux
+def test_host_verify_checks_pure_rust_runtime_without_retired_compat_service(tmp_path, monkeypatch):
+    sha = "a" * 40
+    target = tmp_path / "releases" / sha
+    (target / "bin").mkdir(parents=True)
+    exe = target / "bin/pm-host"
+    exe.write_bytes(b"host")
+    (target / "release.json").write_text(json.dumps({"engine": sha, "version": "4.2.0"}))
+
+    monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: "12345\n")
+    monkeypatch.setattr(Path, "samefile", lambda self, other: self == exe and other == "/proc/12345/exe")
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda args, **kw: pytest.fail(f"unexpected subprocess call: {args}"),
+    )
+    runtime_payload = {"version": "4.2.0", "commit": sha, "github_login": True}
+    monkeypatch.setattr(
+        receive,
+        "fetch",
+        lambda url, **kw: json.dumps(runtime_payload).encode() if url.endswith("/api/runtime") else b"{}",
+    )
+    monkeypatch.setattr(receive, "check_cluster", lambda origin: None)
+    monkeypatch.setattr(receive, "check_root_installer_redirects", lambda origin: None)
+    monkeypatch.setattr(receive, "check_mcp", lambda path: None)
+    monkeypatch.setattr(receive, "check_github", lambda origin: None)
+
+    receive.verify("host", target)
+
+    runtime_payload["commit"] = "b" * 40
+    with pytest.raises(RuntimeError, match="wrong runtime commit"):
+        receive.verify("host", target)
+
+
+@linux
+def test_receive_writes_host_env_and_retention_protects_web_release(tmp_path, monkeypatch):
+    monkeypatch.setattr(receive, "BASE", tmp_path)
+    old = "a" * 40
+    new = "b" * 40
+    releases = tmp_path / "releases"
+    releases.mkdir()
+    old_dir = releases / old
+    old_dir.mkdir()
+    (old_dir / "release.json").write_text(json.dumps({"engine": old}))
+    (tmp_path / "host").symlink_to(old_dir)
+    (tmp_path / "assets").symlink_to(old_dir)
+
+    monkeypatch.setattr(receive, "unpack", lambda _s, stage: None)
+    monkeypatch.setattr(receive, "check_release", lambda _stage, _sha: None)
+    monkeypatch.setattr(receive, "check_smoke_identity", lambda: None)
+    monkeypatch.setattr(receive, "preflight", lambda _stage: None)
+    monkeypatch.setattr(receive, "require_space", lambda *_a: None)
+    monkeypatch.setattr(receive, "activate", lambda _comp, _target, **_kw: None)
+
+    receive.receive(f"host {old} {new}", io.BytesIO())
+    host_env = releases / new / "host.env"
+    assert host_env.read_text(encoding="utf-8") == f"PROOFMESH_BUILD_COMMIT={new}\n"
+    assert host_env.stat().st_mode & 0o777 == 0o644
+
+    # Retention report protects a release referenced via web -> releases/<sha>/web.
+    (releases / new / "web").mkdir()
+    (tmp_path / "web").symlink_to(releases / new / "web")
+    (tmp_path / "backups").mkdir()
+    for idx in range(4):
+        d = releases / f"{idx:040x}"
+        d.mkdir()
+        os.utime(d, (1000 + idx, 1000 + idx))
+    os.utime(releases / new, (1, 1))
+    report = receive.retention_report()
+    assert new not in report["review_releases"]
 
 
 @linux
@@ -890,15 +1599,42 @@ def test_receive_unpack_chmods_native_pm_worker_only(tmp_path, monkeypatch):
     assert not os.access(tmp_path / "worker/worker-bundle.json", os.X_OK)
 
 
-@linux
-def test_receive_check_release_verifies_pm_worker_digest_and_rejects_legacy(tmp_path):
+def _web_receipt(stage):
+    names = ["index.html", *sorted(p.relative_to(stage / "web").as_posix()
+                                  for p in (stage / "web/assets").iterdir())]
+    files = {name: stage / "web" / name for name in names}
+    files["web-manifest.json"] = stage / "web-manifest.json"
+    checksums = "".join(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {name}\n"
+                        for name, p in files.items()).encode()
+    (stage / "web-sha256.txt").write_bytes(checksums)
+    info = receive.read(stage / "release.json")
+    info["web_sha256"] = hashlib.sha256(checksums).hexdigest()
+    (stage / "release.json").write_text(json.dumps(info))
+
+
+@pytest.fixture
+def web_release(tmp_path):
     sha = "a" * 40
-    stage = tmp_path / "release"
+    stage = tmp_path / "releases" / sha
+    manifest = {
+        "index.html": {"file": "assets/main.js", "isEntry": True, "css": ["assets/main.css"],
+                       "imports": ["shared"], "dynamicImports": ["workbench"]},
+        "shared": {"file": "assets/shared.js"},
+        "workbench": {"file": "assets/workbench.js", "isDynamicEntry": True,
+                      "imports": ["shared"], "css": ["assets/lazy.css"]},
+    }
     for rel, body in (
         ("release.json", json.dumps({"engine": sha, "version": "3.0.0", "client_version": "3.0.0"}).encode()),
         ("worker/worker-bundle.json", json.dumps({"engine_commit": sha, "engine_version": "3.0.0"}).encode()),
         ("client/client-bundle.json", json.dumps({"client_version": "3.0.0"}).encode()),
-        ("web/index.html", b"ok"),
+        ("web-manifest.json", json.dumps(manifest).encode()),
+        ("web/index.html", b'<script type="module" crossorigin src="/assets/main.js"></script>'
+                           b'<link href="/assets/main.css" rel="stylesheet">'),
+        ("web/assets/main.js", b'import "./shared.js"; import("./workbench.js")'),
+        ("web/assets/shared.js", b"export const enabled = true"),
+        ("web/assets/workbench.js", b'import "./shared.js"; export default "loaded"'),
+        ("web/assets/main.css", b"body {color: blue}"),
+        ("web/assets/lazy.css", b"main {color: black}"),
         ("client/install.sh", b"ok"),
         ("client/install.ps1", b"ok"),
         ("client/client.pyz", b"ok"),
@@ -913,6 +1649,15 @@ def test_receive_check_release_verifies_pm_worker_digest_and_rejects_legacy(tmp_
     digest = f"{hashlib.sha256(payload).hexdigest()}  pm-worker\n".encode()
     (stage / "worker" / "pm-worker").write_bytes(payload)
     (stage / "worker" / "pm-worker.sha256").write_bytes(digest)
+    _web_receipt(stage)
+    return stage
+
+
+@linux
+def test_receive_check_release_verifies_pm_worker_digest_and_rejects_legacy(web_release):
+    stage = web_release
+    sha = stage.name
+    digest = (stage / "worker/pm-worker.sha256").read_bytes()
 
     receive.check_release(stage, sha)
 
@@ -932,6 +1677,200 @@ def test_receive_check_release_verifies_pm_worker_digest_and_rejects_legacy(tmp_
     (stage / "worker" / "pm-worker.sha256").unlink()
     with pytest.raises(ValueError, match="missing digest"):
         receive.check_release(stage, sha)
+    (stage / "worker" / "pm-worker.sha256").write_bytes(digest)
+
+    # Validate hosted same-origin web/client/v3 bundle and pure-hex checksum sidecars when present.
+    hosted = stage / "web" / "client" / "v3"
+    hosted.mkdir(parents=True)
+    for name in receive.CLIENT_FILES:
+        (hosted / name).write_bytes((stage / "client" / name).read_bytes())
+    for checksum_name in receive.HOSTED_CHECKSUMS:
+        asset_name = checksum_name.removesuffix(".sha256")
+        digest_hex = hashlib.sha256((hosted / asset_name).read_bytes()).hexdigest()
+        (hosted / checksum_name).write_text(f"{digest_hex}\n", encoding="utf-8")
+    receive.check_release(stage, sha)
+    # Reject sha256sum output with trailing filename.
+    install_hex = hashlib.sha256((hosted / "install.sh").read_bytes()).hexdigest()
+    (hosted / "install.sh.sha256").write_text(f"{install_hex}  install.sh\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="invalid hosted checksum format"):
+        receive.check_release(stage, sha)
+    (hosted / "install.sh.sha256").write_text(f"{install_hex}\n", encoding="utf-8")
+    # Reject client.pyz drift between hosted and raw channel.
+    (hosted / "client.pyz").write_bytes(b"drifted")
+    with pytest.raises(ValueError, match="hosted and channel client.pyz mismatch"):
+        receive.check_release(stage, sha)
+
+
+@linux
+@pytest.mark.skipif(not shutil.which("jq"), reason="jq is required on the deploy runner")
+def test_web_build_receipt_survives_artifact_packaging_and_unpack(web_release, tmp_path, monkeypatch):
+    # Run only the offline parts of the workflow and publish script with synthetic Vite output.
+    jobs = yaml.safe_load((ROOT / ".github/workflows/production.yml").read_text())["jobs"]
+    build = next(step["run"] for step in jobs["web"]["steps"] if "run" in step)
+    assert "npm run build -- --manifest web-manifest.json" in build
+    dist = tmp_path / "dist"
+    shutil.copytree(web_release / "web", dist)
+    shutil.copy(web_release / "web-manifest.json", dist)
+    subprocess.run(["bash", "-euo", "pipefail", "-c", build[build.index("cd dist"):]],
+                   cwd=tmp_path, check=True)
+    (tmp_path / "candidate").mkdir()
+    dist.rename(tmp_path / "candidate/production-web")
+    stage = tmp_path / "stage"
+    for folder in ("bin", "worker", "client"):
+        shutil.copytree(web_release / folder, stage / folder)
+    (tmp_path / "deploy/production").mkdir(parents=True)
+    (tmp_path / "deploy/production/release.json").write_text("{}")
+    publish = (ROOT / "deploy/production/publish.sh").read_text()
+    package = publish[publish.index("cp -R candidate/production-web"):publish.index('mkdir "$stage/client"')]
+    receipt = publish[publish.index('jq --arg engine "$GITHUB_SHA" --arg version'):
+                      publish.index("require_tip\ntar -czf")]
+    subprocess.run(["bash", "-euo", "pipefail", "-c", package + receipt], cwd=tmp_path, check=True,
+                   env={"PATH": os.environ["PATH"], "stage": str(stage), "GITHUB_SHA": web_release.name,
+                        "VERSION": "3.0.0", "IMAGE": "fixture", "digest": "fixture", "client_commit": "fixture"})
+    assert not (stage / "web/web-manifest.json").exists()
+    assert not (stage / "web/web-sha256.txt").exists()
+    stream = io.BytesIO()
+    with tarfile.open(fileobj=stream, mode="w:gz") as archive:
+        archive.add(stage, arcname=".")
+    stream.seek(0)
+    dest = tmp_path / "unpacked"
+    dest.mkdir()
+    monkeypatch.setattr(receive, "require_space", lambda *_: None)
+    receive.unpack(stream, dest)
+    receive.check_release(dest, web_release.name)
+
+
+@linux
+@pytest.mark.parametrize("name", ["main.js", "main.css", "shared.js", "workbench.js", "lazy.css"])
+def test_missing_web_asset_blocks_upload_and_later_cutover(web_release, tmp_path, monkeypatch, name):
+    stage = web_release
+    (tmp_path / "host").symlink_to(stage)
+    monkeypatch.setattr(receive, "BASE", tmp_path)
+    monkeypatch.setattr(receive, "verify", lambda *_: None)
+    monkeypatch.setattr(receive, "activate", lambda *_: pytest.fail("broken build reached cutover"))
+    (stage / "web/assets" / name).unlink()
+    with pytest.raises(ValueError, match="missing or empty Web asset"):
+        receive.check_release(stage, stage.name)
+    with pytest.raises(ValueError, match="missing or empty Web asset"):
+        receive.receive(f"assets {stage.name} {stage.name}", io.BytesIO())
+    # Even a freshly computed checksum list cannot omit a Vite dependency.
+    _web_receipt(stage)
+    with pytest.raises(ValueError, match="missing Web digest"):
+        receive.check_release(stage, stage.name)
+
+
+@linux
+@pytest.mark.parametrize("name", ["assets/../index.html", "/assets/main.js", "assets/main.js"])
+def test_web_checksums_reject_invalid_or_duplicate_names(web_release, name):
+    checksums = web_release / "web-sha256.txt"
+    raw = checksums.read_bytes() + f"{'0' * 64}  {name}\n".encode()
+    checksums.write_bytes(raw)
+    info = receive.read(web_release / "release.json")
+    info["web_sha256"] = hashlib.sha256(raw).hexdigest()
+    (web_release / "release.json").write_text(json.dumps(info))
+    with pytest.raises(ValueError, match="invalid Web checksum entry"):
+        receive.check_release(web_release, web_release.name)
+
+
+@linux
+def test_web_build_rejects_stale_assets_and_inconsistent_or_missing_manifest(web_release):
+    stage = web_release
+    (stage / "web/assets/workbench.js").write_bytes(b"old build")
+    with pytest.raises(ValueError, match="Web digest mismatch"):
+        receive.check_release(stage, stage.name)
+    html = stage / "web/index.html"
+    html.write_bytes(html.read_bytes().replace(b"main.js", b"shared.js"))
+    _web_receipt(stage)
+    with pytest.raises(ValueError, match="Web entry does not match"):
+        receive.check_release(stage, stage.name)
+    manifest = stage / "web-manifest.json"
+    data = receive.read(manifest)
+    del data["workbench"]
+    manifest.write_text(json.dumps(data))
+    _web_receipt(stage)
+    with pytest.raises(ValueError, match="missing Web module"):
+        receive.check_release(stage, stage.name)
+    manifest.unlink()
+    (stage / "web-sha256.txt").unlink()
+    with pytest.raises(ValueError, match="Web build checksums"):
+        receive.verify_web(stage)
+    info = receive.read(stage / "release.json")
+    del info["web_sha256"]
+    (stage / "release.json").write_text(json.dumps(info))
+    with pytest.raises(ValueError, match="Web build checksums"):
+        receive.check_release(stage, stage.name)
+
+
+@linux
+def test_web_cutover_verifies_gzip_mime_and_digest_and_rolls_back_on_spa_fallback(
+    web_release, tmp_path, monkeypatch
+):
+    import gzip
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from threading import Thread
+
+    stage = web_release
+    served = {"/": ("text/html", (stage / "web/index.html").read_bytes())}
+    for asset in (stage / "web/assets").iterdir():
+        media = "text/css" if asset.suffix == ".css" else "text/javascript"
+        served["/assets/" + asset.name] = (media, asset.read_bytes())
+    for name in receive.CLIENT_FILES:
+        served["/client/v3/" + name] = ("application/octet-stream", (stage / "client" / name).read_bytes())
+    hits = set()
+
+    class Site(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_GET(self):
+            hits.add(self.path)
+            if self.path in ("/install.sh", "/install.ps1"):
+                self.send_response(307)
+                self.send_header("Location", "/client/v3" + self.path)
+                self.end_headers()
+                return
+            media, body = served[self.path]
+            self.send_response(200)
+            self.send_header("Content-Type", media + "; charset=utf-8")
+            self.send_header("Content-Encoding", "gzip")
+            self.end_headers()
+            self.wfile.write(gzip.compress(body))
+
+    monkeypatch.setattr(receive, "BASE", tmp_path)
+    monkeypatch.setattr(receive.time, "sleep", lambda _: None)
+    old = tmp_path / "old"
+    (old / "web").mkdir(parents=True)
+    (tmp_path / "assets").symlink_to(old)
+    (tmp_path / "web").symlink_to(old / "web")
+    with HTTPServer(("127.0.0.1", 0), Site) as server:
+        monkeypatch.setattr(receive, "PUBLIC", f"http://127.0.0.1:{server.server_port}")
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        thread.start()
+        try:
+            entry, lazy, css = "/assets/main.js", "/assets/workbench.js", "/assets/main.css"
+            with monkeypatch.context() as changed:
+                changed.setitem(served, lazy, served["/"])
+                with pytest.raises(RuntimeError, match="unexpected Web response at " + lazy):
+                    receive.activate("assets", stage)
+                assert (tmp_path / "assets").resolve() == old
+                assert (tmp_path / "web").resolve() == old / "web"
+            for path, media, body, reason in (
+                (entry, "application/javascript", b"old script", "production content mismatch"),
+                (entry, "text/html", served[entry][1], "unexpected Web response"),
+                (css, "text/plain", served[css][1], "unexpected Web response"),
+                ("/", "text/html", b"old homepage", "production content mismatch"),
+            ):
+                with monkeypatch.context() as changed:
+                    changed.setitem(served, path, (media, body))
+                    with pytest.raises(RuntimeError, match=reason + " at " + path):
+                        receive.verify("assets", stage)
+            hits.clear()
+            receive.activate("assets", stage)
+            assert set(served) <= hits
+            assert (tmp_path / "web").resolve() == stage / "web"
+        finally:
+            server.shutdown()
+            thread.join()
 
 
 def test_staging_deploy_workflows_contract():
@@ -978,7 +1917,7 @@ def test_staging_deploy_workflows_contract():
         "cancel-in-progress": "false",
     }
     assert "always()" in deploy_job["if"]
-    assert "needs.rust.result == 'skipped'" in deploy_job["if"]
+    assert "github.event_name == 'workflow_dispatch' && inputs.skip_rust_ci && needs.rust.result == 'skipped'" in deploy_job["if"]
     assert any(
         str(step.get("uses", "")).startswith("actions/checkout@")
         for step in deploy_job["steps"]
@@ -1224,3 +2163,1131 @@ def test_receive_fetch_sends_gzip_and_decompresses_response():
         finally:
             server.shutdown()
             thread.join()
+
+
+@linux
+def test_staging_deploy_rejects_symlinks_hardlinks_traversal_and_unexpected_paths(tmp_path):
+    """BLIND-J5-05: staging receiver rejects symlink chmod escalation & unsafe tar entries."""
+    victim = tmp_path / "victim.txt"
+    victim.write_text("secret")
+    victim.chmod(0o600)
+
+    script_text = (ROOT / "deploy" / "proofmesh-host-deploy.sh").read_text(encoding="utf-8")
+    base_dir = tmp_path / "proofmesh"
+    server_env = tmp_path / "server.env"
+    host_env = tmp_path / "pm-host.env"
+    server_env.write_text("DATABASE_URL=unused\n")
+    host_env.write_text("")
+    for old, new in {
+        'BASE_DIR="/opt/proofmesh"': f'BASE_DIR={base_dir.as_posix()!r}',
+        'SERVER_ENV="/etc/proofmesh/server.env"': f'SERVER_ENV={server_env.as_posix()!r}',
+        'HOST_ENV="/etc/proofmesh/pm-host.env"': f'HOST_ENV={host_env.as_posix()!r}',
+    }.items():
+        script_text = script_text.replace(old, new)
+    deployed_script = tmp_path / "proofmesh-host-deploy.sh"
+    _write_deploy_stub(deployed_script, script_text)
+
+    def run_tar(build_fn):
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as ar:
+            build_fn(ar)
+        return subprocess.run(
+            [str(deployed_script), "abcdef123456"],
+            input=buf.getvalue(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env={**os.environ, "PM_DEPLOY_MIN_FREE_KB": "1"},
+            check=False,
+        )
+
+    # 1. Symlink inside worker/ attempting chmod escalation on external file.
+    def add_symlink(ar):
+        info = tarfile.TarInfo("worker/pwn")
+        info.type = tarfile.SYMTYPE
+        info.linkname = str(victim)
+        ar.addfile(info)
+
+    res = run_tar(add_symlink)
+    assert res.returncode != 0
+    assert b"non-regular entry" in res.stderr
+    assert victim.stat().st_mode & 0o777 == 0o600
+
+    # 2. Hardlink entry.
+    def add_hardlink(ar):
+        info = tarfile.TarInfo("worker/hl")
+        info.type = tarfile.LNKTYPE
+        info.linkname = "bin/pm-host"
+        ar.addfile(info)
+
+    res = run_tar(add_hardlink)
+    assert res.returncode != 0
+    assert b"non-regular entry" in res.stderr
+
+    # 3. Path traversal entry.
+    def add_traversal(ar):
+        data = b"oops"
+        info = tarfile.TarInfo("../escape")
+        info.size = len(data)
+        ar.addfile(info, io.BytesIO(data))
+
+    res = run_tar(add_traversal)
+    assert res.returncode != 0
+    assert b"unsafe path" in res.stderr
+
+    # 4. Unexpected top-level entry outside allowlist.
+    def add_unexpected(ar):
+        data = b"oops"
+        info = tarfile.TarInfo("etc/evil")
+        info.size = len(data)
+        ar.addfile(info, io.BytesIO(data))
+
+    res = run_tar(add_unexpected)
+    assert res.returncode != 0
+    assert b"unexpected entry" in res.stderr
+
+
+@linux
+def test_receive_concurrent_advance_same_sha_transition_and_legacy_retention(tmp_path, monkeypatch):
+    """C-049: activate refuses concurrent host advance, same-SHA host-releases transition runs preflight, retention reports host-releases."""
+    monkeypatch.setattr(receive, "BASE", tmp_path)
+    sha_a = "a" * 40
+    sha_b = "b" * 40
+    releases = tmp_path / "releases"
+    legacy_dir = tmp_path / "host-releases"
+    backups = tmp_path / "backups"
+    releases.mkdir()
+    legacy_dir.mkdir()
+    backups.mkdir()
+
+    # Legacy host-releases/<sha_a>-ts currently backing `host` symlink.
+    legacy_active = legacy_dir / f"{sha_a[:12]}-20261220T000000Z"
+    legacy_stale = legacy_dir / f"{sha_b[:12]}-20261219T000000Z"
+    legacy_active.mkdir()
+    legacy_stale.mkdir()
+    (legacy_active / "release.json").write_text(json.dumps({"engine": sha_a}))
+    (legacy_stale / "release.json").write_text(json.dumps({"engine": sha_b}))
+    (tmp_path / "host").symlink_to(legacy_active)
+    (tmp_path / "assets").symlink_to(legacy_active)
+
+    # Retention report surfaces unprotected legacy host-releases only.
+    report = receive.retention_report()
+    assert report["review_legacy_host_releases"] == [legacy_stale.name]
+
+    # activate() refuses if live host advanced concurrently past expected_current.
+    target_b = releases / sha_b
+    target_b.mkdir()
+    (target_b / "release.json").write_text(json.dumps({"engine": sha_b}))
+    with pytest.raises(RuntimeError, match="advanced concurrently"):
+        receive.activate("host", target_b, expected_current="c" * 40)
+
+    # Same-SHA transition from host-releases/ -> releases/<sha_a> still runs preflight & activates.
+    preflight_calls = []
+    activated = []
+    monkeypatch.setattr(receive, "unpack", lambda _s, _stage: None)
+    monkeypatch.setattr(receive, "check_release", lambda _stage, _sha: None)
+    monkeypatch.setattr(receive, "check_smoke_identity", lambda: None)
+    monkeypatch.setattr(receive, "preflight", lambda stage: preflight_calls.append(stage.name))
+    monkeypatch.setattr(receive, "require_space", lambda *_a: None)
+    monkeypatch.setattr(
+        receive,
+        "activate",
+        lambda comp, target, expected_current=None: activated.append((comp, target, expected_current)),
+    )
+    receive.receive(f"host {sha_a} {sha_a}", io.BytesIO())
+    assert preflight_calls == [sha_a]
+    assert activated == [("host", releases / sha_a, sha_a)]
+
+
+@linux
+def test_retired_prod_host_deploy_stub_fails_closed_and_forwards_receive_commands(tmp_path):
+    """DEC-14 Option A: legacy bare-SHA fails closed (exit 2); valid receive.py commands forward cleanly."""
+    script = ROOT / "deploy" / "proofmesh-prod-host-deploy.sh"
+    fake_receive = tmp_path / "fake-receive"
+    _write_deploy_stub(fake_receive, '#!/bin/sh\nprintf "FORWARDED:%s\\n" "$SSH_ORIGINAL_COMMAND"\n')
+
+    # Legacy bare-SHA fails closed with exit 2.
+    legacy = subprocess.run(
+        ["bash", str(script), "a" * 40],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env={**os.environ, "PM_PRODUCTION_RECEIVE_BIN": str(fake_receive)},
+        check=False,
+    )
+    assert legacy.returncode == 2
+    assert b"Retired deploy receiver" in legacy.stderr
+
+    # Valid receive.py protocol commands forward cleanly to canonical receiver.
+    for cmd in ("status", f"host {'a' * 40} {'b' * 40}", f"assets {'b' * 40} {'b' * 40}"):
+        ok = subprocess.run(
+            ["bash", str(script)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env={
+                **os.environ,
+                "SSH_ORIGINAL_COMMAND": cmd,
+                "PM_PRODUCTION_RECEIVE_BIN": str(fake_receive),
+            },
+            check=False,
+        )
+        assert ok.returncode == 0, ok.stderr.decode()
+        assert ok.stdout.decode().strip() == f"FORWARDED:{cmd}"
+
+
+def _setup_blue_green(tmp_path, monkeypatch, active_slot="blue"):
+    monkeypatch.setattr(receive, "BASE", tmp_path)
+    monkeypatch.setattr(receive.time, "sleep", lambda _delay: None)
+    releases = tmp_path / "releases"
+    releases.mkdir()
+    dirs = {}
+    for label, ch in (("history", "1"), ("old", "a"), ("new", "b"), ("next", "c")):
+        sha = ch * 40
+        d = releases / sha
+        (d / "bin").mkdir(parents=True)
+        (d / "bin/pm-host").write_bytes(f"bin-{label}".encode())
+        (d / "release.json").write_text(json.dumps({"engine": sha, "version": f"4.4.{label}"}))
+        dirs[label] = d
+    (tmp_path / "host").symlink_to(dirs["old"])
+    (tmp_path / "host-previous").symlink_to(dirs["history"])
+    (tmp_path / "assets").symlink_to(dirs["old"])
+    (tmp_path / f"host-{active_slot}").symlink_to(dirs["old"])
+    (tmp_path / receive.HOST_SLOT_FILE).write_text(f"{active_slot}\n", encoding="utf-8")
+    (tmp_path / receive.HOST_UPSTREAM_FILE).write_text(
+        receive._upstream_snippet(active_slot), encoding="utf-8"
+    )
+    return dirs
+
+
+@linux
+def test_blue_green_host_cutover_alternates_slots_and_boot_units_zero_downtime(tmp_path, monkeypatch):
+    dirs = _setup_blue_green(tmp_path, monkeypatch, active_slot="blue")
+    events = []
+    enabled_units = {"pm-host@blue.service"}
+
+    original_write_file_atomic = receive._write_file_atomic
+
+    def write_file_atomic(path, content, **kwargs):
+        events.append(("write", path.name))
+        return original_write_file_atomic(path, content, **kwargs)
+
+    def run(cmd, check=False, **_kw):
+        assert cmd[0] == "systemctl"
+        events.append((cmd[1], cmd[2]))
+        if cmd[1] == "enable":
+            enabled_units.add(cmd[2])
+        elif cmd[1] == "disable":
+            enabled_units.discard(cmd[2])
+        return subprocess.CompletedProcess(cmd, 0)
+
+    def verify_slot(target, slot):
+        events.append(("verify_slot", slot, target.name))
+        assert (tmp_path / f"host-{slot}").resolve() == target
+        active = (tmp_path / receive.HOST_SLOT_FILE).read_text().strip()
+        if slot != active:
+            # Upstream must not have flipped to the candidate before loopback passes.
+            assert receive.HOST_SLOTS[slot] not in (tmp_path / receive.HOST_UPSTREAM_FILE).read_text()
+
+    def verify_public(target):
+        active = (tmp_path / receive.HOST_SLOT_FILE).read_text().strip()
+        events.append(("verify_public", active, target.name))
+        assert (tmp_path / "host").resolve() == target
+        assert (tmp_path / receive.HOST_UPSTREAM_FILE).read_text() == receive._upstream_snippet(active)
+
+    def assert_reboot_matches_committed_slot(expected_slot, expected_dir):
+        assert (tmp_path / receive.HOST_SLOT_FILE).read_text() == f"{expected_slot}\n"
+        assert (tmp_path / receive.HOST_UPSTREAM_FILE).read_text() == receive._upstream_snippet(expected_slot)
+        assert enabled_units == {f"pm-host@{expected_slot}.service"}
+        assert (tmp_path / f"host-{expected_slot}").resolve() == expected_dir
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(receive, "_write_file_atomic", write_file_atomic)
+    monkeypatch.setattr(receive, "verify_host_slot", verify_slot)
+    monkeypatch.setattr(receive, "verify_host_public", verify_public)
+
+    # First cutover: blue (old) -> green (new). Reboot starts green matching 127.0.0.1:8789.
+    receive.activate("host", dirs["new"], expected_current=dirs["old"].name)
+    assert events == [
+        ("restart", "pm-host@green.service"),
+        ("verify_slot", "green", dirs["new"].name),
+        ("enable", "pm-host@green.service"),
+        ("write", "host-upstream.caddy"),
+        ("reload", "caddy.service"),
+        ("write", "host-slot"),
+        ("verify_public", "green", dirs["new"].name),
+        ("disable", "pm-host@blue.service"),
+        ("stop", "pm-host@blue.service"),
+    ]
+    assert_reboot_matches_committed_slot("green", dirs["new"])
+    assert (tmp_path / "host").resolve() == dirs["new"]
+    assert (tmp_path / "host-previous").resolve() == dirs["old"]
+
+    # Same-release retry verifies in place without restarting or reloading Caddy.
+    events.clear()
+    receive.activate("host", dirs["new"], expected_current=dirs["new"].name)
+    assert events == [
+        ("verify_slot", "green", dirs["new"].name),
+        ("verify_public", "green", dirs["new"].name),
+    ]
+    assert_reboot_matches_committed_slot("green", dirs["new"])
+
+    # Second cutover: green (new) -> blue (next). Reboot starts blue matching 127.0.0.1:8788.
+    events.clear()
+    receive.activate("host", dirs["next"], expected_current=dirs["new"].name)
+    assert events == [
+        ("restart", "pm-host@blue.service"),
+        ("verify_slot", "blue", dirs["next"].name),
+        ("enable", "pm-host@blue.service"),
+        ("write", "host-upstream.caddy"),
+        ("reload", "caddy.service"),
+        ("write", "host-slot"),
+        ("verify_public", "blue", dirs["next"].name),
+        ("disable", "pm-host@green.service"),
+        ("stop", "pm-host@green.service"),
+    ]
+    assert_reboot_matches_committed_slot("blue", dirs["next"])
+    assert (tmp_path / "host").resolve() == dirs["next"]
+    assert (tmp_path / "host-previous").resolve() == dirs["new"]
+
+
+@linux
+def test_blue_green_standby_loopback_failure_never_touches_live_traffic(tmp_path, monkeypatch):
+    dirs = _setup_blue_green(tmp_path, monkeypatch, active_slot="blue")
+    events = []
+
+    def run(cmd, check=False, **_kw):
+        events.append((cmd[1], cmd[2]))
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(
+        receive, "verify_host_slot", lambda *_a: (_ for _ in ()).throw(RuntimeError("boot failed"))
+    )
+    monkeypatch.setattr(
+        receive, "verify_host_public", lambda *_a: pytest.fail("public verify must not run")
+    )
+
+    with pytest.raises(RuntimeError, match="boot failed"):
+        receive.activate("host", dirs["new"], expected_current=dirs["old"].name)
+
+    assert events == [
+        ("restart", "pm-host@green.service"),
+        ("stop", "pm-host@green.service"),
+    ]
+    assert (tmp_path / receive.HOST_SLOT_FILE).read_text() == "blue\n"
+    assert (tmp_path / receive.HOST_UPSTREAM_FILE).read_text() == "reverse_proxy 127.0.0.1:8788\n"
+    assert (tmp_path / "host").resolve() == dirs["old"]
+    assert (tmp_path / "host-previous").resolve() == dirs["history"]
+    assert not (tmp_path / "host-green").exists()
+
+
+@linux
+def test_blue_green_interrupted_cutover_state_is_rejected_before_restart(tmp_path, monkeypatch):
+    dirs = _setup_blue_green(tmp_path, monkeypatch, active_slot="blue")
+    events = []
+
+    def run(cmd, check=False, **_kw):
+        events.append(tuple(cmd[1:]))
+        return subprocess.CompletedProcess(cmd, 0)
+
+    (tmp_path / receive.HOST_UPSTREAM_FILE).write_text(
+        receive._upstream_snippet("green"), encoding="utf-8"
+    )
+    monkeypatch.setattr(subprocess, "run", run)
+
+    with pytest.raises(RuntimeError, match=r"host-upstream\.caddy.*host-slot=blue"):
+        receive.activate("host", dirs["new"], expected_current=dirs["old"].name)
+
+    assert events == []
+    assert (tmp_path / "host").resolve() == dirs["old"]
+    assert not (tmp_path / "host-green").exists()
+
+    for upstream in (
+        receive._upstream_snippet("blue") + receive._upstream_snippet("green"),
+        receive._upstream_snippet("blue") + "header /extra",
+    ):
+        (tmp_path / receive.HOST_UPSTREAM_FILE).write_text(upstream, encoding="utf-8")
+        with pytest.raises(RuntimeError, match="inconsistent blue/green state"):
+            receive._check_host_upstream_consistency(
+                "blue", tmp_path / receive.HOST_UPSTREAM_FILE
+            )
+
+
+@linux
+def test_blue_green_first_cutover_accepts_seed_upstream_comments(tmp_path, monkeypatch):
+    dirs = _setup_blue_green(tmp_path, monkeypatch, active_slot="blue")
+    seed = ROOT / "deploy/production/host-upstream.caddy"
+    (tmp_path / receive.HOST_UPSTREAM_FILE).write_bytes(seed.read_bytes())
+    events = []
+    enabled_units = {"pm-host@blue.service"}
+
+    def run(cmd, check=False, **_kw):
+        events.append(tuple(cmd[1:]))
+        if cmd[1] == "enable":
+            enabled_units.add(cmd[2])
+        elif cmd[1] == "disable":
+            enabled_units.discard(cmd[2])
+        return subprocess.CompletedProcess(cmd, 0)
+
+    def verify_slot(target, slot):
+        events.append(("verify_slot", slot, target.name))
+
+    def verify_public(target):
+        events.append(("verify_public", target.name))
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(receive, "verify_host_slot", verify_slot)
+    monkeypatch.setattr(receive, "verify_host_public", verify_public)
+
+    receive.activate("host", dirs["new"], expected_current=dirs["old"].name)
+
+    assert enabled_units == {"pm-host@green.service"}
+    assert (tmp_path / receive.HOST_SLOT_FILE).read_text() == "green\n"
+    assert (tmp_path / receive.HOST_UPSTREAM_FILE).read_text() == receive._upstream_snippet("green")
+    assert (tmp_path / "host").resolve() == dirs["new"]
+    assert events == [
+        ("restart", "pm-host@green.service"),
+        ("verify_slot", "green", dirs["new"].name),
+        ("enable", "pm-host@green.service"),
+        ("reload", "caddy.service"),
+        ("verify_public", dirs["new"].name),
+        ("disable", "pm-host@blue.service"),
+        ("stop", "pm-host@blue.service"),
+    ]
+
+
+@linux
+@pytest.mark.parametrize("failure_mode", ["reload", "public", "mcp_timeout", "disable_old_boot"])
+def test_blue_green_post_cutover_failure_verifies_old_and_traffic_before_stopping_standby(
+    tmp_path, monkeypatch, failure_mode
+):
+    dirs = _setup_blue_green(tmp_path, monkeypatch, active_slot="blue")
+    events = []
+    enabled_units = {"pm-host@blue.service"}
+    reload_count = 0
+
+    def run(cmd, check=False, **_kw):
+        nonlocal reload_count
+        events.append(tuple(cmd[1:]))
+        if cmd[1] == "reload" and failure_mode == "reload":
+            reload_count += 1
+            if reload_count == 1:
+                raise subprocess.CalledProcessError(1, cmd)
+        elif cmd[1] == "enable":
+            enabled_units.add(cmd[2])
+        elif cmd[1] == "disable":
+            if failure_mode == "disable_old_boot" and cmd[2] == "pm-host@blue.service":
+                raise subprocess.CalledProcessError(1, cmd)
+            enabled_units.discard(cmd[2])
+        return subprocess.CompletedProcess(cmd, 0)
+
+    def verify_slot(target, slot):
+        events.append(("verify_slot", slot, target.name))
+
+    def verify_public(target):
+        if failure_mode == "disable_old_boot":
+            events.append(("verify_public", target.name))
+            return
+        if failure_mode == "mcp_timeout":
+            raise subprocess.TimeoutExpired(["mcp"], 30)
+        raise RuntimeError("public gate failed")
+
+    def verify_public_runtime(target):
+        events.append(("verify_public_runtime", target.name))
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(receive, "verify_host_slot", verify_slot)
+    monkeypatch.setattr(receive, "verify_host_public", verify_public)
+    monkeypatch.setattr(receive, "verify_host_public_runtime", verify_public_runtime)
+
+    expected_exc = (
+        subprocess.CalledProcessError
+        if failure_mode in ("reload", "disable_old_boot")
+        else (subprocess.TimeoutExpired if failure_mode == "mcp_timeout" else RuntimeError)
+    )
+    with pytest.raises(expected_exc):
+        receive.activate("host", dirs["new"], expected_current=dirs["old"].name)
+
+    # Active slot (blue) was never stopped; rollback verified old slot health, reloaded Caddy,
+    # and confirmed public traffic returned to old BEFORE stopping green.
+    assert ("stop", "pm-host@blue.service") not in events
+    idx_active_check = events.index(("is-active", "--quiet", "pm-host@blue.service"))
+    idx_old_loopback = events.index(("verify_slot", "blue", dirs["old"].name))
+    idx_rollback_reload = len(events) - 1 - events[::-1].index(("reload", "caddy.service"))
+    idx_public_restored = events.index(("verify_public_runtime", dirs["old"].name))
+    idx_disable_green = events.index(("disable", "pm-host@green.service"))
+    idx_stop_green = events.index(("stop", "pm-host@green.service"))
+    assert idx_active_check < idx_old_loopback < idx_rollback_reload < idx_public_restored < idx_stop_green
+    assert idx_public_restored < idx_disable_green < idx_stop_green
+
+    # Reboot state matches restored blue slot (even when failure happened after enabling green).
+    assert enabled_units == {"pm-host@blue.service"}
+    assert (tmp_path / receive.HOST_SLOT_FILE).read_text() == "blue\n"
+    assert (tmp_path / receive.HOST_UPSTREAM_FILE).read_text() == "reverse_proxy 127.0.0.1:8788\n"
+    assert (tmp_path / "host").resolve() == dirs["old"]
+    assert (tmp_path / "host-previous").resolve() == dirs["history"]
+    assert not (tmp_path / "host-green").exists()
+
+
+@linux
+@pytest.mark.parametrize("rollback_failure", ["second_reload_fails", "old_slot_unhealthy", "public_not_restored"])
+def test_blue_green_unconfirmed_rollback_keeps_standby_alive_and_linked(
+    tmp_path, monkeypatch, capsys, rollback_failure
+):
+    """If rollback cannot confirm traffic returned to the old slot, keep standby running to avoid 502."""
+    dirs = _setup_blue_green(tmp_path, monkeypatch, active_slot="blue")
+    events = []
+    enabled_units = {"pm-host@blue.service"}
+    reload_count = 0
+
+    def run(cmd, check=False, **_kw):
+        nonlocal reload_count
+        events.append(tuple(cmd[1:]))
+        if cmd[1] == "reload":
+            reload_count += 1
+            if rollback_failure == "second_reload_fails" and reload_count == 2:
+                raise subprocess.CalledProcessError(1, cmd)
+        elif cmd[1] == "enable":
+            enabled_units.add(cmd[2])
+        elif cmd[1] == "disable":
+            enabled_units.discard(cmd[2])
+        return subprocess.CompletedProcess(cmd, 0)
+
+    def verify_slot(target, slot):
+        events.append(("verify_slot", slot, target.name))
+        if rollback_failure == "old_slot_unhealthy" and slot == "blue":
+            raise RuntimeError("old blue slot unhealthy")
+
+    def verify_public_runtime(_target):
+        if rollback_failure == "public_not_restored":
+            raise RuntimeError("public still serving green")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(receive, "verify_host_slot", verify_slot)
+    monkeypatch.setattr(
+        receive,
+        "verify_host_public",
+        lambda _t: (_ for _ in ()).throw(subprocess.TimeoutExpired(["mcp"], 30)),
+    )
+    monkeypatch.setattr(receive, "verify_host_public_runtime", verify_public_runtime)
+
+    with pytest.raises(subprocess.TimeoutExpired):
+        receive.activate("host", dirs["new"], expected_current=dirs["old"].name)
+
+    # Standby (green) MUST stay running and host-green MUST stay linked to target.
+    assert ("stop", "pm-host@green.service") not in events
+    assert ("stop", "pm-host@blue.service") not in events
+    assert (tmp_path / "host-green").resolve() == dirs["new"]
+    assert (tmp_path / receive.HOST_UPSTREAM_FILE).read_text() == "reverse_proxy 127.0.0.1:8789\n"
+    assert "pm-host@green.service" in enabled_units
+    if rollback_failure == "old_slot_unhealthy":
+        # Never even attempted second reload when old slot was unhealthy.
+        assert reload_count == 1
+    else:
+        assert reload_count == 2
+    err = capsys.readouterr().err
+    assert "CRITICAL: blue/green rollback to pm-host@blue.service could not be confirmed" in err
+    assert "keeping pm-host@green.service running" in err
+
+
+@linux
+def test_blue_green_verify_and_retention_and_invalid_slot_guards(tmp_path, monkeypatch, capsys):
+    dirs = _setup_blue_green(tmp_path, monkeypatch, active_slot="green")
+    (tmp_path / "host-blue").symlink_to(dirs["history"])
+    (tmp_path / "backups").mkdir()
+
+    # verify("host", ...) targets pm-host@green.service and 127.0.0.1:8789.
+    seen_units = []
+    seen_origins = []
+    monkeypatch.setattr(
+        subprocess,
+        "check_output",
+        lambda cmd, **kw: (seen_units.append(cmd[2]), "43210\n")[1],
+    )
+    monkeypatch.setattr(
+        Path,
+        "samefile",
+        lambda self, other: self == dirs["old"] / "bin/pm-host" and other == "/proc/43210/exe",
+    )
+    payload = {"version": "4.4.old", "commit": dirs["old"].name, "github_login": True}
+    monkeypatch.setattr(
+        receive,
+        "fetch",
+        lambda url, **kw: (seen_origins.append(url), json.dumps(payload).encode())[1],
+    )
+    monkeypatch.setattr(receive, "check_cluster", lambda _o: None)
+    monkeypatch.setattr(receive, "check_root_installer_redirects", lambda _o: None)
+    monkeypatch.setattr(receive, "check_mcp", lambda _t: None)
+    monkeypatch.setattr(receive, "check_github", lambda _o: None)
+
+    receive.verify("host", dirs["old"])
+    assert seen_units == ["pm-host@green.service"]
+    assert seen_origins == ["http://127.0.0.1:8789/api/runtime", receive.PUBLIC + "/api/runtime"]
+
+    # retention_report protects both host-blue and host-green targets even when older than top 3.
+    for idx in range(4):
+        extra = tmp_path / "releases" / f"{idx + 10:040x}"
+        extra.mkdir()
+        os.utime(extra, (5000 + idx, 5000 + idx))
+    os.utime(dirs["history"], (1, 1))
+    os.utime(dirs["old"], (2, 2))
+    report = receive.retention_report()
+    assert dirs["history"].name not in report["review_releases"]
+    assert dirs["old"].name not in report["review_releases"]
+
+    # Non-zero stop of drained old slot logs warning without rolling back live cutover.
+    def run_warn(cmd, check=False, **_kw):
+        rc = 1 if cmd[1] == "stop" else 0
+        return subprocess.CompletedProcess(cmd, rc)
+
+    monkeypatch.setattr(subprocess, "run", run_warn)
+    monkeypatch.setattr(receive, "verify_host_slot", lambda *_a: None)
+    monkeypatch.setattr(receive, "verify_host_public", lambda *_a: None)
+    receive.activate("host", dirs["new"], expected_current=dirs["old"].name)
+    assert (tmp_path / receive.HOST_SLOT_FILE).read_text() == "blue\n"
+    assert "warning: failed to stop drained slot pm-host@green.service" in capsys.readouterr().err
+
+    # Invalid or symlinked host-slot fails closed.
+    (tmp_path / receive.HOST_SLOT_FILE).write_text("yellow\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="invalid host-slot"):
+        receive._active_host_slot()
+    (tmp_path / receive.HOST_SLOT_FILE).unlink()
+    (tmp_path / receive.HOST_SLOT_FILE).symlink_to(dirs["old"])
+    with pytest.raises(RuntimeError, match="symbolic link not allowed"):
+        receive._active_host_slot()
+
+
+# Caddy upgrade coverage is kept in this registered residual test module so the
+# Python residual manifest continues to describe every tracked Python file.
+def _make_fake_caddy(path: Path, version: str) -> None:
+    path.write_text(
+        """#!/bin/sh
+set -eu
+case "${1:-}" in
+  version)
+    printf '%s\\n' "__VERSION__"
+    ;;
+  validate)
+    config=''
+    while [ "$#" -gt 0 ]; do
+      if [ "$1" = "--config" ]; then
+        config=$2
+        shift 2
+      else
+        shift
+      fi
+    done
+    grep -q INVALID "$config" && exit 1
+    printf 'Valid configuration\\n'
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+""".replace("__VERSION__", version)
+    )
+    path.chmod(0o754)
+
+
+def _make_caddy_archive(tmp_path: Path, version: str = "v2.11.9") -> Path:
+    source = tmp_path / f"caddy-{version}"
+    _make_fake_caddy(source, version)
+    archive = tmp_path / f"caddy_2.11.9_linux_amd64_{version}.tar.gz"
+    with tarfile.open(archive, "w:gz") as bundle:
+        bundle.add(source, arcname="caddy")
+    return archive
+
+
+def _caddy_digest_environment(archive: Path) -> dict[str, str]:
+    contents = archive.read_bytes()
+    return {
+        "CADDY_UPGRADE_TEST_DIGESTS": "1",
+        "CADDY_UPGRADE_SHA256": hashlib.sha256(contents).hexdigest(),
+        "CADDY_UPGRADE_SHA512": hashlib.sha512(contents).hexdigest(),
+    }
+
+
+def _run_caddy_upgrade_tool(
+    args: list[str],
+    *,
+    caddy_bin: Path,
+    caddyfile: Path,
+    backup_dir: Path,
+    restart_cmd: Path | str,
+    archive: Path | None = None,
+    extra_env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    command = [
+        "bash",
+        str(ROOT / "deploy/production/upgrade-caddy.sh"),
+        *args,
+        "--caddy-bin",
+        str(caddy_bin),
+        "--caddyfile",
+        str(caddyfile),
+        "--backup-dir",
+        str(backup_dir),
+        "--restart-cmd",
+        str(restart_cmd),
+        "--no-setcap",
+    ]
+    if archive is not None:
+        command.extend(["--archive", str(archive), "--arch", "amd64"])
+    environment = os.environ.copy()
+    if archive is not None:
+        environment.update(_caddy_digest_environment(archive))
+    if extra_env:
+        environment.update(extra_env)
+    return subprocess.run(command, cwd=ROOT, text=True, capture_output=True, env=environment)
+
+
+def _write_fake_curl(path: Path) -> None:
+    path.write_text(
+        """#!/bin/sh
+set -eu
+output=/dev/null
+version=1.1
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --output)
+            output=$2
+            shift 2
+            ;;
+        --http2)
+            version=${FAKE_CURL_HTTP2_VERSION:-2}
+            shift
+            ;;
+        --write-out)
+            shift 2
+            ;;
+        *)
+            shift
+            ;;
+    esac
+done
+if [ "$output" != /dev/null ]; then
+    printf '<html></html>\\n' > "$output"
+fi
+status=${FAKE_CURL_STATUS:-200}
+if [ -n "${FAKE_CURL_STATE_FILE:-}" ]; then
+    if [ -e "$FAKE_CURL_STATE_FILE" ]; then
+        status=${FAKE_CURL_STATUS_AFTER_FIRST:-200}
+    else
+        : > "$FAKE_CURL_STATE_FILE"
+    fi
+fi
+printf '%s %s' "$status" "$version"
+"""
+    )
+    path.chmod(0o755)
+
+
+def _caddy_upgrade_fixture(tmp_path: Path) -> tuple[Path, Path, Path, Path, Path]:
+    caddy_bin = tmp_path / "bin/caddy"
+    caddy_bin.parent.mkdir()
+    _make_fake_caddy(caddy_bin, "v2.11.6")
+    caddyfile = tmp_path / "Caddyfile"
+    caddyfile.write_text("example.test { respond 200 }\n")
+    backup_dir = tmp_path / "backups"
+    restart_log = tmp_path / "restart.log"
+    restart_cmd = tmp_path / "restart.sh"
+    restart_cmd.write_text(f"#!/bin/sh\nprintf 'restart\\n' >> {restart_log!s}\n")
+    restart_cmd.chmod(0o755)
+    return caddy_bin, caddyfile, backup_dir, restart_cmd, restart_log
+
+
+@pytest.mark.skipif(sys.platform == "win32" or shutil.which("bash") is None, reason="POSIX bash script test")
+def test_caddy_upgrade_check_flags_8101_vulnerability(tmp_path: Path) -> None:
+    caddy_bin, caddyfile, backup_dir, restart_cmd, _ = _caddy_upgrade_fixture(tmp_path)
+
+    result = _run_caddy_upgrade_tool(
+        ["--check"],
+        caddy_bin=caddy_bin,
+        caddyfile=caddyfile,
+        backup_dir=backup_dir,
+        restart_cmd=restart_cmd,
+    )
+
+    assert result.returncode != 0
+    assert "#8101" in result.stdout
+    assert "Caddyfile validation: passed" in result.stdout
+
+
+@pytest.mark.skipif(sys.platform == "win32" or shutil.which("bash") is None, reason="POSIX bash script test")
+def test_caddy_upgrade_verifies_archive_backups_mode_and_restart(tmp_path: Path) -> None:
+    caddy_bin, caddyfile, backup_dir, restart_cmd, restart_log = _caddy_upgrade_fixture(tmp_path)
+    archive = _make_caddy_archive(tmp_path)
+    original = caddy_bin.read_bytes()
+    original_mode = stat.S_IMODE(caddy_bin.stat().st_mode)
+
+    result = _run_caddy_upgrade_tool(
+        ["--upgrade"],
+        caddy_bin=caddy_bin,
+        caddyfile=caddyfile,
+        backup_dir=backup_dir,
+        restart_cmd=restart_cmd,
+        archive=archive,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert caddy_bin.read_text().startswith("#!/bin/sh")
+    assert "v2.11.9" in subprocess.check_output([str(caddy_bin), "version"], text=True)
+    assert stat.S_IMODE(caddy_bin.stat().st_mode) == original_mode
+    previous = (backup_dir / "previous").resolve()
+    assert previous.joinpath("caddy").read_bytes() == original
+    assert stat.S_IMODE(previous.joinpath("caddy").stat().st_mode) == original_mode
+    assert restart_log.read_text() == "restart\n"
+
+
+@pytest.mark.skipif(sys.platform == "win32" or shutil.which("bash") is None, reason="POSIX bash script test")
+def test_caddy_upgrade_rejects_tampered_archive_without_restart_or_change(tmp_path: Path) -> None:
+    caddy_bin, caddyfile, backup_dir, restart_cmd, restart_log = _caddy_upgrade_fixture(tmp_path)
+    archive = _make_caddy_archive(tmp_path)
+    tampered = tmp_path / "tampered.tar.gz"
+    contents = bytearray(archive.read_bytes())
+    contents[-1] ^= 0x01
+    tampered.write_bytes(contents)
+    original = caddy_bin.read_bytes()
+
+    result = _run_caddy_upgrade_tool(
+        ["--upgrade"],
+        caddy_bin=caddy_bin,
+        caddyfile=caddyfile,
+        backup_dir=backup_dir,
+        restart_cmd=restart_cmd,
+        archive=tampered,
+        extra_env=_caddy_digest_environment(archive),
+    )
+
+    assert result.returncode != 0
+    assert "SHA-256 mismatch" in result.stderr
+    assert caddy_bin.read_bytes() == original
+    assert not backup_dir.exists()
+    assert not restart_log.exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32" or shutil.which("bash") is None, reason="POSIX bash script test")
+def test_caddy_upgrade_invalid_caddyfile_aborts_before_live_binary_change(tmp_path: Path) -> None:
+    caddy_bin, caddyfile, backup_dir, restart_cmd, restart_log = _caddy_upgrade_fixture(tmp_path)
+    archive = _make_caddy_archive(tmp_path)
+    caddyfile.write_text("INVALID\n")
+    original = caddy_bin.read_bytes()
+
+    result = _run_caddy_upgrade_tool(
+        ["--upgrade"],
+        caddy_bin=caddy_bin,
+        caddyfile=caddyfile,
+        backup_dir=backup_dir,
+        restart_cmd=restart_cmd,
+        archive=archive,
+    )
+
+    assert result.returncode != 0
+    assert "candidate Caddyfile validation failed" in result.stderr
+    assert caddy_bin.read_bytes() == original
+    assert not backup_dir.exists()
+    assert not restart_log.exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32" or shutil.which("bash") is None, reason="POSIX bash script test")
+def test_caddy_upgrade_failed_post_check_auto_rolls_back(tmp_path: Path) -> None:
+    caddy_bin, caddyfile, backup_dir, restart_cmd, restart_log = _caddy_upgrade_fixture(tmp_path)
+    archive = _make_caddy_archive(tmp_path)
+    check_state = tmp_path / "check-state"
+    post_check = tmp_path / "post-check.sh"
+    post_check.write_text(
+        f"""#!/bin/sh
+count=0
+if [ -f {check_state!s} ]; then count=$(cat {check_state!s}); fi
+count=$((count + 1))
+printf '%s' "$count" > {check_state!s}
+[ "$count" -gt 1 ]
+"""
+    )
+    post_check.chmod(0o755)
+
+    result = _run_caddy_upgrade_tool(
+        ["--upgrade", "--auto-rollback", "--post-check-cmd", str(post_check)],
+        caddy_bin=caddy_bin,
+        caddyfile=caddyfile,
+        backup_dir=backup_dir,
+        restart_cmd=restart_cmd,
+        archive=archive,
+    )
+
+    assert result.returncode != 0
+    assert "Automatic rollback completed" in result.stdout
+    assert "v2.11.6" in subprocess.check_output([str(caddy_bin), "version"], text=True)
+    assert restart_log.read_text() == "restart\nrestart\n"
+    assert check_state.read_text() == "2"
+
+
+@pytest.mark.skipif(sys.platform == "win32" or shutil.which("bash") is None, reason="POSIX bash script test")
+def test_caddy_upgrade_explicit_rollback_restores_exact_previous_binary(tmp_path: Path) -> None:
+    caddy_bin, caddyfile, backup_dir, restart_cmd, restart_log = _caddy_upgrade_fixture(tmp_path)
+    archive = _make_caddy_archive(tmp_path)
+    original = caddy_bin.read_bytes()
+    original_mode = stat.S_IMODE(caddy_bin.stat().st_mode)
+
+    upgrade = _run_caddy_upgrade_tool(
+        ["--upgrade"],
+        caddy_bin=caddy_bin,
+        caddyfile=caddyfile,
+        backup_dir=backup_dir,
+        restart_cmd=restart_cmd,
+        archive=archive,
+    )
+    assert upgrade.returncode == 0, upgrade.stdout + upgrade.stderr
+
+    rollback = _run_caddy_upgrade_tool(
+        ["--rollback"],
+        caddy_bin=caddy_bin,
+        caddyfile=caddyfile,
+        backup_dir=backup_dir,
+        restart_cmd=restart_cmd,
+        extra_env={"CADDY_UPGRADE_TEST_DIGESTS": "0"},
+    )
+
+    assert rollback.returncode == 0, rollback.stdout + rollback.stderr
+    assert caddy_bin.read_bytes() == original
+    assert stat.S_IMODE(caddy_bin.stat().st_mode) == original_mode
+    assert restart_log.read_text() == "restart\nrestart\n"
+
+
+@pytest.mark.skipif(sys.platform == "win32" or shutil.which("bash") is None, reason="POSIX bash script test")
+def test_caddy_upgrade_rollback_rejects_mismatched_target_before_restart(tmp_path: Path) -> None:
+    caddy_bin, caddyfile, backup_dir, restart_cmd, restart_log = _caddy_upgrade_fixture(tmp_path)
+    archive = _make_caddy_archive(tmp_path)
+    upgrade = _run_caddy_upgrade_tool(
+        ["--upgrade"],
+        caddy_bin=caddy_bin,
+        caddyfile=caddyfile,
+        backup_dir=backup_dir,
+        restart_cmd=restart_cmd,
+        archive=archive,
+    )
+    assert upgrade.returncode == 0, upgrade.stdout + upgrade.stderr
+    previous = (backup_dir / "previous").resolve()
+    assert previous.joinpath("caddy-bin.path").read_text().strip() == str(caddy_bin.resolve())
+
+    mismatched = tmp_path / "other-bin/caddy"
+    mismatched.parent.mkdir()
+    _make_fake_caddy(mismatched, "v2.11.6")
+    mismatched_before = mismatched.read_bytes()
+    rollback = _run_caddy_upgrade_tool(
+        ["--rollback"],
+        caddy_bin=mismatched,
+        caddyfile=caddyfile,
+        backup_dir=backup_dir,
+        restart_cmd=restart_cmd,
+    )
+    assert rollback.returncode != 0
+    assert "Caddy rollback target mismatch" in rollback.stderr
+    assert mismatched.read_bytes() == mismatched_before
+    assert restart_log.read_text() == "restart\n"
+    assert "v2.11.9" in subprocess.check_output([str(caddy_bin), "version"], text=True)
+
+    matching = _run_caddy_upgrade_tool(
+        ["--rollback"],
+        caddy_bin=caddy_bin,
+        caddyfile=caddyfile,
+        backup_dir=backup_dir,
+        restart_cmd=restart_cmd,
+    )
+    assert matching.returncode == 0, matching.stdout + matching.stderr
+    assert "v2.11.6" in subprocess.check_output([str(caddy_bin), "version"], text=True)
+    assert restart_log.read_text() == "restart\nrestart\n"
+
+
+@pytest.mark.skipif(sys.platform == "win32" or shutil.which("bash") is None, reason="POSIX bash script test")
+def test_caddy_upgrade_preserves_symlink_target_across_upgrade_and_rollback(tmp_path: Path) -> None:
+    real_bin = tmp_path / "bin/caddy-real"
+    real_bin.parent.mkdir()
+    _make_fake_caddy(real_bin, "v2.11.6")
+    caddy_link = tmp_path / "bin/caddy"
+    caddy_link.symlink_to(real_bin)
+    caddyfile = tmp_path / "Caddyfile"
+    caddyfile.write_text("example.test { respond 200 }\n")
+    backup_dir = tmp_path / "backups"
+    restart_log = tmp_path / "restart.log"
+    restart_cmd = tmp_path / "restart.sh"
+    restart_cmd.write_text(f"#!/bin/sh\nprintf 'restart\\n' >> {restart_log!s}\n")
+    restart_cmd.chmod(0o755)
+    archive = _make_caddy_archive(tmp_path)
+
+    upgrade = _run_caddy_upgrade_tool(
+        ["--upgrade"],
+        caddy_bin=caddy_link,
+        caddyfile=caddyfile,
+        backup_dir=backup_dir,
+        restart_cmd=restart_cmd,
+        archive=archive,
+    )
+    assert upgrade.returncode == 0, upgrade.stdout + upgrade.stderr
+    assert caddy_link.is_symlink()
+    assert caddy_link.resolve() == real_bin.resolve()
+    assert "v2.11.9" in subprocess.check_output([str(real_bin), "version"], text=True)
+
+    rollback = _run_caddy_upgrade_tool(
+        ["--rollback"],
+        caddy_bin=caddy_link,
+        caddyfile=caddyfile,
+        backup_dir=backup_dir,
+        restart_cmd=restart_cmd,
+    )
+    assert rollback.returncode == 0, rollback.stdout + rollback.stderr
+    assert caddy_link.is_symlink()
+    assert caddy_link.resolve() == real_bin.resolve()
+    assert "v2.11.6" in subprocess.check_output([str(real_bin), "version"], text=True)
+    assert restart_log.read_text() == "restart\nrestart\n"
+
+
+@pytest.mark.skipif(sys.platform == "win32" or shutil.which("bash") is None, reason="POSIX bash script test")
+def test_caddy_upgrade_verify_url_5xx_fails_and_auto_rolls_back(tmp_path: Path) -> None:
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    _write_fake_curl(fake_bin / "curl")
+    path = f"{fake_bin}:{os.environ['PATH']}"
+
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    caddy_bin, caddyfile, backup_dir, restart_cmd, restart_log = _caddy_upgrade_fixture(plain)
+    archive = _make_caddy_archive(plain)
+    result = _run_caddy_upgrade_tool(
+        ["--upgrade", "--verify-url", "https://example.test"],
+        caddy_bin=caddy_bin,
+        caddyfile=caddyfile,
+        backup_dir=backup_dir,
+        restart_cmd=restart_cmd,
+        archive=archive,
+        extra_env={"PATH": path, "FAKE_CURL_STATUS": "500"},
+    )
+    assert result.returncode != 0
+    assert "v2.11.9" in subprocess.check_output([str(caddy_bin), "version"], text=True)
+    assert restart_log.read_text() == "restart\n"
+
+    automatic = tmp_path / "automatic"
+    automatic.mkdir()
+    caddy_bin, caddyfile, backup_dir, restart_cmd, restart_log = _caddy_upgrade_fixture(automatic)
+    archive = _make_caddy_archive(automatic)
+    state_file = automatic / "curl-state"
+    result = _run_caddy_upgrade_tool(
+        ["--upgrade", "--auto-rollback", "--verify-url", "https://example.test"],
+        caddy_bin=caddy_bin,
+        caddyfile=caddyfile,
+        backup_dir=backup_dir,
+        restart_cmd=restart_cmd,
+        archive=archive,
+        extra_env={
+            "PATH": path,
+            "FAKE_CURL_STATE_FILE": str(state_file),
+            "FAKE_CURL_STATUS": "500",
+            "FAKE_CURL_STATUS_AFTER_FIRST": "200",
+        },
+    )
+    assert result.returncode != 0
+    assert "Automatic rollback completed" in result.stdout
+    assert "v2.11.6" in subprocess.check_output([str(caddy_bin), "version"], text=True)
+    assert restart_log.read_text() == "restart\nrestart\n"
+
+
+@pytest.mark.skipif(sys.platform == "win32" or shutil.which("bash") is None, reason="POSIX bash script test")
+def test_caddy_upgrade_verify_url_rejects_http2_downgrade(tmp_path: Path) -> None:
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    _write_fake_curl(fake_bin / "curl")
+    caddy_bin, caddyfile, backup_dir, restart_cmd, _ = _caddy_upgrade_fixture(tmp_path)
+    archive = _make_caddy_archive(tmp_path)
+
+    result = _run_caddy_upgrade_tool(
+        ["--upgrade", "--verify-url", "https://example.test"],
+        caddy_bin=caddy_bin,
+        caddyfile=caddyfile,
+        backup_dir=backup_dir,
+        restart_cmd=restart_cmd,
+        archive=archive,
+        extra_env={
+            "PATH": f"{fake_bin}:{os.environ['PATH']}",
+            "FAKE_CURL_HTTP2_VERSION": "1.1",
+        },
+    )
+
+    assert result.returncode != 0
+    assert "negotiated HTTP/1.1, expected HTTP/2" in result.stderr
+
+
+@pytest.mark.skipif(sys.platform == "win32" or shutil.which("bash") is None, reason="POSIX bash script test")
+def test_caddy_upgrade_systemd_mainpid_executable_mismatch_fails(tmp_path: Path) -> None:
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    systemctl = fake_bin / "systemctl"
+    systemctl.write_text(
+        """#!/bin/sh
+set -eu
+if [ "$1" = show ]; then
+    printf '%s\\n' "$FAKE_MAINPID"
+fi
+"""
+    )
+    systemctl.chmod(0o755)
+    sleeper = subprocess.Popen(["sleep", "30"])
+    try:
+        caddy_bin, caddyfile, backup_dir, _, _ = _caddy_upgrade_fixture(tmp_path)
+        archive = _make_caddy_archive(tmp_path)
+        result = _run_caddy_upgrade_tool(
+            ["--upgrade"],
+            caddy_bin=caddy_bin,
+            caddyfile=caddyfile,
+            backup_dir=backup_dir,
+            restart_cmd="systemctl restart caddy.service",
+            archive=archive,
+            extra_env={
+                "PATH": f"{fake_bin}:{os.environ['PATH']}",
+                "FAKE_MAINPID": str(sleeper.pid),
+            },
+        )
+    finally:
+        sleeper.terminate()
+        sleeper.wait(timeout=5)
+
+    assert result.returncode != 0
+    assert "executable mismatch" in result.stderr
+
+
+@pytest.mark.skipif(sys.platform == "win32" or shutil.which("bash") is None, reason="POSIX bash script test")
+def test_caddy_upgrade_auto_rollback_stops_when_restore_mv_fails(tmp_path: Path) -> None:
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    fake_mv = fake_bin / "mv"
+    fake_mv.write_text(
+        """#!/bin/sh
+set -eu
+for argument in "$@"; do
+    case "$argument" in
+        *.rollback.*)
+            exit 1
+            ;;
+    esac
+done
+exec /usr/bin/mv "$@"
+"""
+    )
+    fake_mv.chmod(0o755)
+    caddy_bin, caddyfile, backup_dir, restart_cmd, restart_log = _caddy_upgrade_fixture(tmp_path)
+    archive = _make_caddy_archive(tmp_path)
+    post_check = tmp_path / "post-check.sh"
+    post_check.write_text("#!/bin/sh\nexit 1\n")
+    post_check.chmod(0o755)
+
+    result = _run_caddy_upgrade_tool(
+        ["--upgrade", "--auto-rollback", "--post-check-cmd", str(post_check)],
+        caddy_bin=caddy_bin,
+        caddyfile=caddyfile,
+        backup_dir=backup_dir,
+        restart_cmd=restart_cmd,
+        archive=archive,
+        extra_env={"PATH": f"{fake_bin}:{os.environ['PATH']}"},
+    )
+
+    assert result.returncode != 0
+    assert restart_log.read_text() == "restart\n"
+    assert "Automatic rollback completed" not in result.stdout + result.stderr
+    assert "v2.11.9" in subprocess.check_output([str(caddy_bin), "version"], text=True)

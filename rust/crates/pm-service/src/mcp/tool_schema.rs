@@ -7,6 +7,8 @@ use super::skeleton::{MAX_PROOF_BYTES, MAX_SKELETON_BYTES};
 use super::{McpSession, MAX_COMPILER_OBSERVATION_BYTES, MAX_QUERY_BYTES, MAX_TOKEN_COUNT};
 use pm_domain::{DISPATCH_PAUSE_CATEGORIES, MODEL_TIERS, NODE_DIFFICULTIES};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::sync::OnceLock;
 
 type Contract = (&'static str, &'static [&'static str], Value);
 
@@ -61,7 +63,8 @@ fn proof() -> Value {
 }
 
 fn helpers() -> Value {
-    json!({"type":"string","maxLength":MAX_PROOF_BYTES})
+    json!({"type":"string","maxLength":MAX_PROOF_BYTES,
+           "description":"Node-local Lean declarations. Use plain theorem or lemma names. External verification rejects private, protected, mutual, export, standalone scoped and global instances. Use open scoped or local instance where needed."})
 }
 
 fn epoch() -> Value {
@@ -102,7 +105,8 @@ fn retained_ids() -> Value {
 pub(super) fn definition(name: &str, session: &McpSession) -> Value {
     let is_planner =
         matches!(session.discovery_role(), "planner" | "admin") && !session.is_instance();
-    let (description, required, mut properties) = contract(name, is_planner);
+    let can_create_tasks = session.can_create_tasks();
+    let (description, required, mut properties) = contract(name, is_planner, can_create_tasks);
     let mut required = required.to_vec();
 
     // resolve_agent_id supplies the authenticated identity. An unbound host
@@ -131,19 +135,54 @@ pub(super) fn definition(name: &str, session: &McpSession) -> Value {
     json!({"name":name,"description":description,"inputSchema":schema})
 }
 
-fn contract(name: &str, is_planner: bool) -> Contract {
+/// O(1) cached 16-hex SHA-256 fingerprint of the `tools/list` schema visible
+/// to `session`, keyed across all 4 schema-affecting booleans (`C-014`).
+pub(super) fn tools_hash_for_session(session: &McpSession) -> &'static str {
+    static CACHE: [OnceLock<String>; 16] = [const { OnceLock::new() }; 16];
+    let is_planner =
+        matches!(session.discovery_role(), "planner" | "admin") && !session.is_instance();
+    let can_create = session.can_create_tasks();
+    let unbound = session.auth.agent_id.is_none() && session.auth.member_id.is_none();
+    let approve_replan = session.allow_agent_approve_replan;
+    let idx = usize::from(is_planner)
+        | (usize::from(can_create) << 1)
+        | (usize::from(unbound) << 2)
+        | (usize::from(approve_replan) << 3);
+    CACHE[idx]
+        .get_or_init(|| {
+            let role = if session.is_instance() {
+                "prover"
+            } else {
+                session.discovery_role()
+            };
+            let names = super::catalog::tools_for_role(role, approve_replan, can_create);
+            let tools: Vec<Value> = names
+                .into_iter()
+                .map(|name| definition(name, session))
+                .collect();
+            let digest = Sha256::digest(json!(tools).to_string().as_bytes());
+            hex::encode(&digest[..8])
+        })
+        .as_str()
+}
+
+fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
     match name {
         "claim_node" => (
-            "Lease a specific node (when node_id is provided) or auto-claim the next eligible open node (when node_id is omitted; task_id/task_ids intersect if both are given). Only planners can force a takeover or override lease duration.",
+            "Lease a specific node (when node_id is provided) or auto-claim the next eligible open node (when node_id is omitted). To check for an existing draft or note before claiming, see has_checkpoint in list_work(view='open_nodes'). Auto-claim intersects task_id and task_ids, requires every required_tags entry, skips exclude_task_ids, and optionally filters by ready_only. preferred_task_id is a soft preference. If model_id is omitted, the claim uses U tier. C/U claims require a version-1, non-hard hole from a higher-tier skeleton receipt. Only planners can force a takeover or override lease duration.",
             &[],
             json!({
                 "node_id":nonempty(), "task_ids":strings(), "task_id":nonempty(),
+                "required_tags":strings(), "exclude_task_ids":strings(),
+                "preferred_task_id":nonempty(), "ready_only":{"type":"boolean","default":false},
                 "agent_id":nonempty(), "model_id":model_id(),
                 "model_family":{"type":"string","maxLength":96},
                 "harness":{"type":"string","maxLength":64},
                 "harness_version":{"type":"string","maxLength":64},
                 "force_takeover":{"type":"boolean","default":false},
                 "lease_ttl_seconds":lease_duration(),
+                "available_minutes":{"type":"integer","minimum":1,"maximum":10080,"description":"Hard session duration in minutes, including renewals."},
+                "max_verify_attempts":{"type":"integer","minimum":1,"maximum":10000,"description":"Maximum draft checks for this lease. Final submissions do not use this quota."},
             }),
         ),
         "manage_lease" => (
@@ -166,14 +205,14 @@ fn contract(name: &str, is_planner: bool) -> Contract {
             }),
         ),
         "get_verification_job" => (
-            "Read verification status. Pass job_id alone to read a job by ID (pending jobs may be polled and settled), or pass operation, node_id, lease_epoch and submission_id (optional agent_id matching the original submission, never with job_id) for a strictly read-only query by original submission key without resending the proof. operation is the internal stored operation name, not the tool/mode label: submit_proof(mode='final' or omitted/default) -> submit_proof; submit_proof(mode='draft') or legacy alias verify_draft -> verify_draft; decompose_node(mode='refinement') or legacy submit_refinement -> submit_refinement; decompose_node(mode='skeleton') or legacy submit_skeleton -> submit_skeleton. Lookup status is one of not_found, queued, running, succeeded, failed; succeeded returns child_node_ids created by that request and job_id when a job row exists. queued only means Host has not recorded an external request ID yet (external execution may already have started; aborted reservations can later read not_found). Judge outcome by top-level status and child_node_ids; result is only the matching receipt or job evidence payload.",
+            "Read verification status. Pass job_id alone to read a job by ID (pending jobs may be polled and settled), or pass operation, node_id, lease_epoch and submission_id (optional agent_id matching the original submission, never with job_id) for a strictly read-only query by original submission key without resending the proof. operation is the internal stored operation name, not the tool/mode label: submit_proof(mode='final' or omitted/default) -> submit_proof; submit_proof(mode='draft') -> verify_draft; decompose_node(mode='refinement') -> submit_refinement; decompose_node(mode='skeleton') -> submit_skeleton. Lookup status is one of not_found, queued, running, succeeded, failed; succeeded returns child_node_ids created by that request and job_id when a job row exists. queued only means Host has not recorded an external request ID yet (external execution may already have started; aborted reservations can later read not_found). Judge outcome by top-level status and child_node_ids; result is only the matching receipt or job evidence payload.",
             &[],
             json!({
                 "job_id":nonempty(),
                 "operation":{
                     "type":"string",
                     "enum":["submit_refinement","submit_skeleton","submit_proof","verify_draft"],
-                    "description":"Internal stored operation name, not the canonical tool name. Mapping from the original submission: submit_proof with mode omitted/null/'final' (default) -> 'submit_proof'; submit_proof(mode='draft') or legacy tool alias verify_draft -> 'verify_draft'; decompose_node(mode='refinement') or legacy tool alias submit_refinement -> 'submit_refinement'; decompose_node(mode='skeleton') or legacy tool alias submit_skeleton -> 'submit_skeleton'. A draft check must be queried with 'verify_draft' (querying it as 'submit_proof' is a valid enum value but returns not_found)."
+                    "description":"Internal stored operation name, not the canonical tool name. Mapping from the original submission: submit_proof with mode omitted/null/'final' (default) -> 'submit_proof'; submit_proof(mode='draft') -> 'verify_draft'; decompose_node(mode='refinement') -> 'submit_refinement'; decompose_node(mode='skeleton') -> 'submit_skeleton'. A draft check must be queried with 'verify_draft' (querying it as 'submit_proof' is a valid enum value but returns not_found)."
                 },
                 "node_id":nonempty(), "lease_epoch":epoch(), "submission_id":submission_id(), "agent_id":nonempty(),
             }),
@@ -192,7 +231,7 @@ fn contract(name: &str, is_planner: bool) -> Contract {
                     "child_specs":{"type":"array","maxItems":4,"items":child},
                     "shared_child_ids":{"type":"array","maxItems":4,"items":nonempty()},
                     "helpers":helpers(), "imports":modules(),
-                    "default_difficulty":{"type":"string","enum":["chore","normal"],"default":"chore"},
+                    "default_difficulty":{"type":"string","enum":["hard","normal","chore"],"default":"chore"},
                     "keep_fallback":{"type":"string","enum":["rollback","open"],"default":"rollback"},
                     "keep_hole":nonempty(),
                     "keep_child_id":nonempty(),
@@ -202,14 +241,14 @@ fn contract(name: &str, is_planner: bool) -> Contract {
             )
         }
         "save_checkpoint" => (
-            "Save work on a leased node (plain checkpoint/code or structured partial_code, helpers and note) and optionally release it.",
+            "Save work on a leased node and optionally release it. Any nonblank save, even a note alone, replaces the entire previous checkpoint. Include code you want to keep (checkpoint/code or partial_code and helpers). To release without changing the checkpoint, set release=true and omit all content fields.",
             &["node_id"],
             json!({
                 "node_id":nonempty(), "agent_id":nonempty(),
                 "checkpoint":{"type":"string","maxLength":32768},
                 "code":{"type":"string","maxLength":32768,"description":"Alias for checkpoint."},
                 "partial_code":{"type":"string","maxLength":32768},
-                "helpers":{"type":"string","maxLength":32768}, "note":{"type":"string","maxLength":512},
+                "helpers":{"type":"string","maxLength":32768}, "note":{"type":"string","maxLength":512,"description":"Up to 512 UTF-8 bytes. Saving a note alone replaces any saved code."},
                 "release":{"type":"boolean","default":false}, "version":epoch(),
                 "lease_epoch":epoch(), "submission_id":submission_id(),
             }),
@@ -233,7 +272,7 @@ fn contract(name: &str, is_planner: bool) -> Contract {
         ),
         "search_knowledge" => (
             "Search cluster-verified lemmas (scope='lemmas', requires query; limit 1–20). Legacy toolkit and signature catalogs have moved to GET /api/v4/projects/{project}/knowledge.",
-            &["scope"],
+            &["scope","query"],
             json!({
                 "scope":{"type":"string","enum":["lemmas"]},
                 "task_id":bounded(512), "query":bounded(MAX_QUERY_BYTES),
@@ -251,26 +290,30 @@ fn contract(name: &str, is_planner: bool) -> Contract {
                 "ready_only":{"type":"boolean","default":false},
                 "managed_only":{"type":"boolean","default":false},
                 "model_family":model_id(), "model_id":model_id(),
-                "limit":{"type":"integer","minimum":1,"default":50},
+                "limit":{"type":"integer","minimum":1,"description":"For open_nodes, request 1–200 nodes per page. Omit for all open nodes. Dispatch queue defaults to 50."},
+                "after_node_id":open_nodes_cursor(),
                 "required_tags":{"type":"array","items":nonempty()},
             }),
         ),
         "list_work" => (
-            "List open proof nodes and handoff information for a task (view='open_nodes', requires task_id).",
-            &["view"],
+            "List open proof nodes and handoff information for a known task. Without a task ID, use claim_node with model_id and harness and omit node_id to auto-claim.",
+            &["view","task_id"],
             json!({
                 "view":{"type":"string","enum":["open_nodes"]},
                 "task_id":nonempty(),
+                "limit":{"type":"integer","minimum":1,"maximum":200,"description":"Request a page of open nodes. Omit for all open nodes."},
+                "after_node_id":open_nodes_cursor(),
             }),
         ),
         "inspect_task" if is_planner => (
-            "Inspect a task: counts and node page or single node (view='summary'), graph/progress/failures/replans overview (view='overview'), merge status and merged source (view='merged'), or retained failure evidence (view='failures'; limit 1–50).",
+            "Inspect a task: counts and node page or single node (view='summary'), graph/progress/failures/replans and advisory Lean merge_capacity before splitting or dispatch (view='overview'), merge status and merged source (view='merged'), or retained failure evidence (view='failures'; limit 1–50).",
             &["view","task_id"],
             json!({
                 "view":{"type":"string","enum":["summary","overview","merged","failures"]},
                 "task_id":bounded(512), "node_id":entity_id(),
                 "limit":{"type":"integer","minimum":1,"maximum":200,"default":50},
                 "offset":{"type":"integer","minimum":0,"default":0},
+                "include_pruned":{"type":"boolean","default":false},
                 "since_change":{"type":"integer","minimum":0},
                 "version":positive_id(),
                 "failure_class":{"type":"string","enum":FAILURE_CLASSES},
@@ -312,8 +355,20 @@ fn contract(name: &str, is_planner: bool) -> Contract {
                 "notice_id":positive_id(),
             }),
         ),
+        "manage_task" if !can_create_tasks => (
+            "Update task priority, tags, planners or dispatch policy (action='update_policy'; requires task_id; use expected_tags only with tags and expected_co_planners only with co_planners). Task creation for named planners is currently disabled by host policy.",
+            &["action"],
+            json!({
+                "action":{"type":"string","enum":["update_policy"]},
+                "task_id":nonempty(),
+                "owner_planner":member_id(), "co_planners":co_planners(),
+                "priority":{"type":"integer","minimum":1,"maximum":100},
+                "tags":tags(), "expected_tags":strings(), "expected_co_planners":co_planners(),
+                "dispatch_enabled":{"type":"boolean"},
+            }),
+        ),
         "manage_task" => (
-            "Create a proof task with a frozen root statement and dispatch policy (action='create'; requires module_name, frozen_statement) or update task priority, tags, planners or dispatch policy (action='update_policy'; requires task_id; use expected_tags only with tags).",
+            "Create a proof task with a frozen root statement and dispatch policy (action='create'; requires module_name, frozen_statement) or update task priority, tags, planners or dispatch policy (action='update_policy'; requires task_id; use expected_tags only with tags and expected_co_planners only with co_planners).",
             &["action"],
             json!({
                 "action":{"type":"string","enum":["create","update_policy"]},
@@ -327,12 +382,12 @@ fn contract(name: &str, is_planner: bool) -> Contract {
                     "description":"Leave blank for native task creation. Non-empty shared declarations require an upstream with the task's verification backend."},
                 "owner_planner":member_id(), "co_planners":co_planners(),
                 "priority":{"type":"integer","minimum":1,"maximum":100},
-                "tags":tags(), "expected_tags":strings(),
-                "dispatch_enabled":{"type":"boolean"}, "catalogue_paused":{"type":"boolean"},
+                "tags":tags(), "expected_tags":strings(), "expected_co_planners":co_planners(),
+                "dispatch_enabled":{"type":"boolean"},
             }),
         ),
         "update_node" => (
-            "Planner node control: replace/clear guidance (action='guidance', requires node_id), set difficulty/model tiers (action='routing', requires node_id; empty tier clears override), pause/resume dispatch for 1–50 nodes (action='dispatch', requires node_ids and paused), or force-release a lease preserving checkpoint (action='force_release', requires node_id).",
+            "Planner node control: replace/clear guidance (action='guidance', requires node_id), set difficulty/model tiers (action='routing', requires node_id; empty tier clears override), pause/resume dispatch for 1–50 nodes (action='dispatch', requires node_ids and paused), or force-release a lease preserving checkpoint (action='force_release', requires node_id). Supply expected_lease_epoch to guard a release or single-node pause with force_release=true. Required from browsers.",
             &["action"],
             json!({
                 "action":{"type":"string","enum":["guidance","routing","dispatch","force_release"]},
@@ -345,6 +400,7 @@ fn contract(name: &str, is_planner: bool) -> Contract {
                 "reason":{"type":"string","maxLength":4096},
                 "category":{"type":"string","enum":DISPATCH_PAUSE_CATEGORIES,"default":"MANUAL"},
                 "force_release":{"type":"boolean","default":false},
+                "expected_lease_epoch":epoch(),
             }),
         ),
         "replan_node" if is_planner => {
@@ -352,16 +408,16 @@ fn contract(name: &str, is_planner: bool) -> Contract {
             child["properties"]["hypothesis_changes"] = strings();
             child["properties"]["planner_guidance"] = json!({"type":"string","maxLength":4096});
             (
-                "Replan workflow: propose replacement glue and rationale (action='propose'), list a task's replan proposals (action='list'), or execute a planner replan to reopen a node and prune descendants (action='execute', default when action is omitted; requires node_id). Before execution, apply the Reflector self-check and identify the new mathematical step. Do not prune to bypass a rejection.",
+                "Replan workflow: propose replacement glue and rationale (action='propose'), list a task's replan proposals (action='list'), or execute a planner replan to reopen a node and prune descendants (action='execute', default when action is omitted; requires node_id). For a bare reset only, supply operation_id and expected_version. Reuse the same ID and arguments on retry. Before execution, apply the Reflector self-check and identify the new mathematical step. Do not prune to bypass a rejection.",
                 &[],
                 json!({
                     "action":{"type":"string","enum":["propose","list","execute"],"default":"execute"},
                     "node_id":nonempty(), "target_node_id":nonempty(),
+                    "operation_id":entity_id(), "expected_version":epoch(),
                     "task_id":nonempty(),
                     "status":{"type":"string","enum":["PENDING","APPROVED","REJECTED","SUPERSEDED"]},
-                    "new_statement":nonempty(),
                     "child_specs":{"type":"array","maxItems":8,"items":child},
-                    "glue_proof":proof(), "proof_body":proof(), "rationale":bounded(1024),
+                    "glue_proof":proof(), "rationale":bounded(1024),
                     "keep_children":retained_ids(), "shared_child_ids":retained_ids(),
                     "glue_helpers":helpers(), "model_id":{"type":"string"},
                     "model_family":{"type":"string"}, "harness":{"type":"string"},
@@ -393,6 +449,11 @@ fn contract(name: &str, is_planner: bool) -> Contract {
     }
 }
 
+fn open_nodes_cursor() -> Value {
+    json!({"type":"string","minLength":1,"pattern":r"\S",
+           "description":"For open_nodes with limit, pass the previous next_after_node_id. Stop when it is null."})
+}
+
 fn lease_duration() -> Value {
     // The smallest positive f64 represents the handler's > 0 check without
     // exclusiveMinimum, which is unsupported by some function declaration APIs.
@@ -413,4 +474,168 @@ fn hole_map(description: &str, values: Value) -> Value {
     // that only inspect properties, with the same contract for every other key.
     json!({"type":"object","description":description,"maxProperties":8,
            "properties":{"h1":values},"additionalProperties":values})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::AuthContext;
+    use std::collections::BTreeSet;
+
+    fn session(
+        role: &str,
+        member_id: Option<&str>,
+        instance: bool,
+        planner_can_create_tasks: bool,
+    ) -> McpSession {
+        let mut s = McpSession::from_auth(AuthContext {
+            member_id: member_id.map(str::to_string),
+            roles: BTreeSet::from([role.to_string()]),
+            primary_role: Some(role.to_string()),
+            instance_enabled: instance.then_some(true),
+            ..Default::default()
+        });
+        s.planner_can_create_tasks = planner_can_create_tasks;
+        s
+    }
+
+    #[test]
+    fn manage_task_schema_narrows_action_when_planner_task_creation_disabled() {
+        let disabled_planner = session("planner", Some("Alice"), false, false);
+        let narrowed = definition("manage_task", &disabled_planner);
+        assert_eq!(
+            narrowed["inputSchema"]["properties"]["action"]["enum"],
+            json!(["update_policy"])
+        );
+        assert!(narrowed["inputSchema"]["properties"]
+            .get("frozen_statement")
+            .is_none());
+
+        let enabled_planner = session("planner", Some("Alice"), false, true);
+        let full = definition("manage_task", &enabled_planner);
+        assert_eq!(
+            full["inputSchema"]["properties"]["action"]["enum"],
+            json!(["create", "update_policy"])
+        );
+        assert!(full["inputSchema"]["properties"]
+            .get("frozen_statement")
+            .is_some());
+
+        for schema in [&full, &narrowed] {
+            let props = &schema["inputSchema"]["properties"];
+            assert_eq!(props["expected_co_planners"], props["co_planners"]);
+        }
+
+        let admin = session("admin", Some("Ops"), false, false);
+        assert_eq!(
+            definition("manage_task", &admin)["inputSchema"]["properties"]["action"]["enum"],
+            json!(["create", "update_policy"])
+        );
+
+        let instance_admin = session("admin", Some("Ops"), true, true);
+        assert_eq!(
+            definition("manage_task", &instance_admin)["inputSchema"]["properties"]["action"]
+                ["enum"],
+            json!(["update_policy"])
+        );
+    }
+
+    #[test]
+    fn tools_hash_is_16_hex_reflects_session_profile_and_isolates_all_16_slots() {
+        let prover = session("prover", Some("Ada"), false, false);
+        let planner_create = session("planner", Some("Plan"), false, true);
+        let planner_no_create = session("planner", Some("Plan"), false, false);
+        let unbound_prover = session("prover", None, false, false);
+
+        for h in [
+            prover.tools_hash(),
+            planner_create.tools_hash(),
+            planner_no_create.tools_hash(),
+            unbound_prover.tools_hash(),
+        ] {
+            assert_eq!(h.len(), 16);
+            assert!(h
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+        }
+
+        assert_eq!(
+            prover.tools_hash(),
+            session("prover", Some("Bob"), false, false).tools_hash()
+        );
+        assert_ne!(prover.tools_hash(), planner_create.tools_hash());
+        assert_ne!(planner_create.tools_hash(), planner_no_create.tools_hash());
+        assert_ne!(prover.tools_hash(), unbound_prover.tools_hash());
+
+        // Exercise all 16 cache slots `(is_planner, can_create, unbound, allow_agent_approve_replan)`.
+        for bits in 0usize..16 {
+            let is_planner = (bits & 1) != 0;
+            let can_create = (bits & 2) != 0;
+            let unbound = (bits & 4) != 0;
+            let approve_replan = (bits & 8) != 0;
+            let mut s = if unbound {
+                // Unbound host sessions have member_id=None, so `is_host_admin()` is true
+                // unless `is_instance()` is set.
+                session(
+                    if is_planner { "planner" } else { "prover" },
+                    None,
+                    !can_create && !is_planner,
+                    can_create,
+                )
+            } else {
+                session(
+                    if is_planner { "planner" } else { "prover" },
+                    Some("Ada"),
+                    false,
+                    can_create,
+                )
+            };
+            s.allow_agent_approve_replan = approve_replan;
+            let h = s.tools_hash();
+            assert_eq!(h.len(), 16);
+        }
+    }
+
+    #[test]
+    fn replan_node_schema_omits_unsupported_statement_and_proof_body_modes() {
+        for role in ["planner", "admin", "prover"] {
+            let s = session(role, Some("Ada"), false, true);
+            let props = &definition("replan_node", &s)["inputSchema"]["properties"];
+            assert!(
+                props.get("new_statement").is_none(),
+                "replan_node for {role} must not advertise unsupported 503 new_statement"
+            );
+            assert!(
+                props.get("proof_body").is_none(),
+                "replan_node for {role} must not advertise unsupported 503 proof_body"
+            );
+            assert!(props.get("child_specs").is_some());
+            assert!(props.get("glue_proof").is_some());
+            assert!(props.get("glue_helpers").is_some());
+            for key in ["operation_id", "expected_version"] {
+                assert_eq!(props.get(key).is_some(), role != "prover", "{role}/{key}");
+            }
+        }
+    }
+
+    #[test]
+    fn discovery_requires_inputs_for_every_available_view() {
+        let mut session = McpSession::default();
+        for role in ["prover", "planner"] {
+            session.auth.primary_role = Some(role.into());
+            let knowledge = definition("search_knowledge", &session);
+            assert_eq!(
+                knowledge["inputSchema"]["required"],
+                json!(["scope", "query"])
+            );
+            let work = definition("list_work", &session);
+            let required = &work["inputSchema"]["required"];
+            if role == "prover" {
+                assert_eq!(required, &json!(["view", "task_id"]));
+            } else {
+                // A planner can list tasks or the dispatch queue without a task ID.
+                assert_eq!(required, &json!(["view"]));
+            }
+        }
+    }
 }

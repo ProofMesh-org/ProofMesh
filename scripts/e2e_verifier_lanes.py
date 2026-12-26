@@ -11,6 +11,7 @@ import argparse
 from contextlib import ExitStack
 import hashlib
 import json
+import os
 from pathlib import Path
 import secrets
 import shutil
@@ -24,15 +25,19 @@ import psycopg
 
 from e2e_project_workbenches import docker_postgres, free_port, http_call, start_pm_host, stop_proc
 
-LANES = {
-    "L1": ("lean4:l1", "leaf_proof"),
-    "AXIOMS": ("lean4:axioms", "audit"),
-    "L2": ("lean4:l2", "preflight"),
-    "CERTIFICATE": ("lean4:certificate", "certificate"),
-    "BUILD_L1": ("lean4:module-build", "module_build"),
-    "BUILD_L2": ("lean4:module-build", "module_build"),
-}
 REPO = Path(__file__).resolve().parents[1]
+_LANE_CONTRACT = json.loads(
+    (REPO / "contracts/verifier-lanes-v1.json").read_text(encoding="utf-8")
+)
+ALL_DELIVERY_LANES = {
+    entry["lane"]: (entry["capability"], entry["delivery_kind"])
+    for entry in _LANE_CONTRACT["lean_lanes"]
+    if entry.get("delivery_kind") is not None
+}
+LANES = {
+    lane: ALL_DELIVERY_LANES[lane]
+    for lane in ("L1", "AXIOMS", "L2", "CERTIFICATE", "BUILD_L1", "BUILD_L2")
+}
 MANIFEST = json.loads((REPO / "deploy/lean4-delivery.example.json").read_text(encoding="utf-8"))
 TARGET = "Conjectures.Demo.Test"
 DEMO = "theorem exampleGoal : True := by trivial\n"
@@ -43,13 +48,41 @@ def sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def wait_until(probe, what: str):
+def wait_until(probe, what: str, *, detail=None):
     deadline = time.monotonic() + 25
     while time.monotonic() < deadline:
         if value := probe():
             return value
         time.sleep(0.08)
-    raise AssertionError(f"timeout waiting for {what}")
+    suffix = f", last observation: {detail()}" if detail else ""
+    raise AssertionError(f"timeout waiting for {what}{suffix}")
+
+
+def wait_for_pool(read_snapshot, *, check_capacity: bool):
+    # A stats refresh may still include a lease that just finished. Never
+    # combine the worker roster from one sample with capacity from another.
+    pending = {}
+
+    def ready():
+        snapshot = read_snapshot()
+        active = {
+            w["worker_id"]: w.get("effective_kinds")
+            for w in snapshot["workers"]
+            if w["status"] == "ONLINE" and w["trusted"]
+        }
+        pending.clear()
+        for lane in LANES:
+            kinds = active.get("demo-" + lane)
+            if kinds != [lane] and not (lane == "L1" and kinds == ["L1", "L1_MATHLIB"]):
+                pending[lane] = "missing or mismatched trusted worker"
+            elif check_capacity:
+                capacity = snapshot["capacity"][lane]
+                observed = (capacity["workers"], capacity["free_slots"])
+                if observed != (1, 1):
+                    pending[lane] = observed
+        return not pending
+
+    wait_until(ready, "trusted worker statistics", detail=lambda: pending)
 
 
 class Queue:
@@ -80,6 +113,7 @@ class Queue:
             PM_VERIFY_HEARTBEAT_FILE=str(self.state / "heartbeat"),
             PM_VERIFY_LEAN_TOOLCHAIN=PIN, PM_VERIFY_PROJECT_REVISION="a" * 40,
             PM_VERIFY_LAKE_MANIFEST_SHA256=sha((project / "lake-manifest.json").read_bytes()),
+            PM_VERIFY_SANDBOX=os.environ.get("PM_VERIFY_SANDBOX", "unsafe-none"),
         )
         fixtures = args.verifier / "rust/crates/pm-executor/tests/fixtures"
         if lane.startswith("BUILD"):
@@ -278,19 +312,29 @@ def main(args):
             delivery = deliveries[name]
             if name == "L2":
                 assert record(delivery)[0] == "pending_dispatch"
-                assert record(manual)[1] == "unverified"
+                assert record(manual)[:2] == ("pending_dispatch", "unverified")
                 q.start(stack)
-            wait_until(lambda: record(delivery)[0] != "pending_dispatch", name + " dispatch")
-            assert record(delivery)[0] == "dispatched", (name, record(delivery))
-            q.once()
-            wait_until(lambda: record(delivery)[0] != "dispatched", name + " reconciliation")
-            state, verification, outcome, receipt, request_id = record(delivery)
-            assert (state, outcome) == ("completed", "passed"), (name, state, outcome)
-            assert receipt["request_id"] == request_id and receipt["environment_id"] == q.environment
-            assert receipt["worker_id"] == q.base["PM_VERIFY_WORKER_ID"] and receipt["trusted"]
-            assert verification == ("verified" if name == "L1" else "unverified")
-            assert api("Plan", "GET", "/alpha/deliveries/" + delivery)["review_status"] == "pending"
-            print(name, "automatic receipt", outcome, verification, flush=True)
+            # Both L2 deliveries must be dispatched once the lane recovers.
+            # Either can be claimed first. Check each receipt against its own
+            # request and preserve the independent manual review decision.
+            expected = {delivery: "pending"}
+            if name == "L2":
+                expected[manual] = "accepted"
+            for item in expected:
+                wait_until(lambda: record(item)[0] != "pending_dispatch", name + " dispatch")
+                assert record(item)[0] == "dispatched", (name, record(item))
+            assert len({record(item)[4] for item in expected}) == len(expected)
+            for _ in expected:
+                q.once()
+            for item, review in expected.items():
+                wait_until(lambda: record(item)[0] != "dispatched", name + " reconciliation")
+                state, verification, outcome, receipt, request_id = record(item)
+                assert (state, outcome) == ("completed", "passed"), (name, state, outcome)
+                assert receipt["request_id"] == request_id and receipt["environment_id"] == q.environment
+                assert receipt["worker_id"] == q.base["PM_VERIFY_WORKER_ID"] and receipt["trusted"]
+                assert verification == ("verified" if name == "L1" else "unverified")
+                assert api("Plan", "GET", "/alpha/deliveries/" + item)["review_status"] == review
+                print(name, "automatic receipt", outcome, verification, review, flush=True)
         for name, q in queues.items():
             q.compare(args.host.with_name("verifier-shadow"), base, secret, deliveries[name], api)
         # Use the original L1 delivery as a second, independent shadow input.
@@ -302,23 +346,17 @@ def main(args):
         assert all(record(item)[:3] == ("pending_dispatch", "unverified", None) for item in foreign)
         origin = base.removesuffix("/api/v4/projects")
 
-        def pool_ready():
+        def read_pool():
             query = Request(origin + "/api/verifiers", headers={"Authorization": "Bearer Ada-" + secret})
             with urlopen(query, timeout=10) as response:
                 assert response.headers.get("Cache-Control") == "private, no-cache"
-                snapshot = json.load(response)
-            active = {w["worker_id"]: w for w in snapshot["workers"] if w["status"] == "ONLINE" and w["trusted"]}
-            return snapshot if all(active.get("demo-" + lane, {}).get("effective_kinds") == [lane]
-                                   for lane in LANES) else None
+                return json.load(response)
 
         # A real certificate check can outlast the online window of idle --service-once workers.
         for q in queues.values():
             q.once()
-        snapshot = wait_until(pool_ready, "trusted worker statistics")
+        wait_for_pool(read_pool, check_capacity=args.check_capacity)
         if args.check_capacity:
-            for lane in LANES:
-                capacity = snapshot["capacity"][lane]
-                assert (capacity["workers"], capacity["free_slots"]) == (1, 1), (lane, capacity)
             print("OK: all six capacities report one independent free slot")
         assert api("Plan", "GET", f"/alpha/deliveries/{manual}")["review_status"] == "accepted"
         print("OK: six queues, project isolation, host collaboration during outage, independent review")

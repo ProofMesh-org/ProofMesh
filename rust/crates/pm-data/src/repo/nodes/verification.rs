@@ -6,6 +6,7 @@
 //! proof commits remain intact under strict lease CAS fencing.
 
 use super::{check_receipt_replay, insert_receipt, ReceiptKey, CLOSE_SESSION_ON_TERMINAL};
+use crate::repo::external_verifier::check_task_fragment_budget_in_tx;
 use crate::{notify::emit_notify, DataError, PgRepositories};
 use pm_domain::*;
 use serde_json::json;
@@ -30,7 +31,7 @@ SET status = 'VERIFIED',
     contributor = $4
 WHERE node_id = $5 AND lease_epoch = $6 AND version = $7";
 
-const HAS_NON_TERMINAL_TASK_NODE: &str = "
+pub(super) const HAS_NON_TERMINAL_TASK_NODE: &str = "
 SELECT EXISTS(
     SELECT 1 FROM nodes
     WHERE task_id = $1 AND status NOT IN ('DECOMPOSED', 'VERIFIED', 'PRUNED')
@@ -197,23 +198,25 @@ pub(super) async fn commit_in_transaction(
     req: &CommitVerifiedProofRequest,
     mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
 ) -> Result<CommitVerifiedProofOutcome, DataError> {
-    let outcome = execute_commit_verified_proof_in_tx(repo, req, &mut tx).await?;
+    let outcome = execute_commit_verified_proof_in_tx(repo, req, &mut tx, || req.now).await?;
     tx.commit().await?;
     Ok(outcome)
 }
 
 /// Executes the leaf-proof commit inside the caller's open PostgreSQL
 /// transaction (or savepoint) without committing the outer transaction.
-/// Global lock order: callers locking `external_verification_jobs` must do so
-/// before acquiring `nodes` -> `tasks` here.
+/// Global lock order: `github_members -> member_quota -> nodes (asc) -> tasks -> external_verification_jobs`.
+/// Callers settling `external_verification_jobs` must update it AFTER acquiring
+/// `nodes` -> `tasks` here (via savepoint-fenced settlement).
 pub(crate) async fn execute_commit_verified_proof_in_tx(
     repo: &PgRepositories,
     req: &CommitVerifiedProofRequest,
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    settlement_time: impl FnOnce() -> f64,
 ) -> Result<CommitVerifiedProofOutcome, DataError> {
     let started = Instant::now();
     let row = sqlx::query(
-        "SELECT task_id, status, version, lease_epoch, claimed_by, lease_expires_at
+        "SELECT task_id, status, version, lease_epoch, claimed_by, lease_expires_at, statement
          FROM nodes WHERE node_id = $1 FOR UPDATE",
     )
     .bind(&req.node_id)
@@ -229,8 +232,9 @@ pub(crate) async fn execute_commit_verified_proof_in_tx(
     let current_epoch: i32 = row.try_get("lease_epoch")?;
     let claimed_by: Option<String> = row.try_get("claimed_by")?;
     let lease_expires_at: Option<f64> = row.try_get("lease_expires_at")?;
+    let statement: String = row.try_get("statement")?;
 
-    if let (Some(sub_id), Some(digest)) = (&req.submission_id, &req.request_digest) {
+    let cached = if let (Some(sub_id), Some(digest)) = (&req.submission_id, &req.request_digest) {
         let receipt_key = ReceiptKey {
             operation: "submit_proof",
             member_id: &req.member_key,
@@ -239,17 +243,21 @@ pub(crate) async fn execute_commit_verified_proof_in_tx(
             lease_epoch: req.lease_epoch,
             submission_id: sub_id,
         };
-        if let Some(cached_json) = check_receipt_replay(tx, &receipt_key, digest).await? {
-            let mut replayed: CommitVerifiedProofOutcome = serde_json::from_str(&cached_json)
-                .map_err(|e| DataError::Decode(format!("corrupt proof receipt: {e}")))?;
-            replayed.replayed = true;
-            return Ok(replayed);
-        }
+        check_receipt_replay(tx, &receipt_key, digest).await
+    } else {
+        Ok(None)
+    };
+    let now = settlement_time();
+    if let Some(cached_json) = cached? {
+        let mut replayed: CommitVerifiedProofOutcome = serde_json::from_str(&cached_json)
+            .map_err(|e| DataError::Decode(format!("corrupt proof receipt: {e}")))?;
+        replayed.replayed = true;
+        return Ok(replayed);
     }
 
     if status != "LEASED"
         || claimed_by.as_deref() != Some(req.agent_id.as_str())
-        || !lease_expires_at.is_some_and(|exp| exp > req.now)
+        || !lease_expires_at.is_some_and(|exp| exp > now)
         || current_epoch != req.lease_epoch
         || version != req.expected_version
     {
@@ -275,13 +283,12 @@ pub(crate) async fn execute_commit_verified_proof_in_tx(
             "concurrent node mutation during commit_verified_proof".into(),
         ));
     }
-    crate::summary_changes::touch_node_summary_change(tx, &req.node_id, &task_id).await?;
 
     let total_tokens =
         super::effective_total_tokens(req.input_tokens, req.output_tokens, req.total_tokens);
     sqlx::query(CLOSE_SESSION_ON_TERMINAL)
         .bind("VERIFIED")
-        .bind(req.now)
+        .bind(now)
         .bind(req.input_tokens.max(0))
         .bind(req.output_tokens.max(0))
         .bind(total_tokens)
@@ -298,6 +305,16 @@ pub(crate) async fn execute_commit_verified_proof_in_tx(
             .bind(&task_id)
             .fetch_one(&mut **tx)
             .await?;
+
+    check_task_fragment_budget_in_tx(
+        tx,
+        &task_id,
+        std::slice::from_ref(&req.node_id),
+        statement.len(),
+        req.proof_body.len(),
+        req.helpers.len(),
+    )
+    .await?;
 
     // Supersede any pending replan proposals targeting the now-VERIFIED node
     // (`nodes -> tasks -> replan_proposals` lock order).

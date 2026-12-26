@@ -19,6 +19,12 @@ mod model_tiers;
 #[path = "common/test_schema.rs"]
 mod test_schema;
 
+#[path = "pg_migration_integration/dev_0033.rs"]
+mod dev_0033;
+
+#[path = "pg_migration_integration/lease_index.rs"]
+mod lease_index;
+
 fn dsn_or_skip() -> Option<String> {
     match env::var("PROOFMESH_DATABASE_URL") {
         Ok(dsn) => Some(dsn),
@@ -73,6 +79,38 @@ fn versions_after(bundle: &pm_domain::SchemaMigrationBundle, version: i32) -> Ve
         .collect()
 }
 
+async fn migration_snapshot(pool: &PgPoolHandle) -> (Vec<(String, String)>, Vec<String>) {
+    let objects: Vec<(String, String)> = sqlx::query_as(
+        "SELECT c.relname::text, c.oid::text FROM pg_catalog.pg_class c
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = current_schema() ORDER BY c.relname",
+    )
+    .fetch_all(pool.pool())
+    .await
+    .unwrap();
+    let ledger = if objects.iter().any(|(name, _)| name == "schema_migrations") {
+        sqlx::query_scalar("SELECT to_jsonb(m)::text FROM schema_migrations m ORDER BY version")
+            .fetch_all(pool.pool())
+            .await
+            .unwrap()
+    } else {
+        Vec::new()
+    };
+    (objects, ledger)
+}
+
+async fn assert_missing_baseline(pool: &PgPoolHandle, bundle: &pm_domain::SchemaMigrationBundle) {
+    let before = migration_snapshot(pool).await;
+    let error = apply_schema_migrations(pool, bundle, 6000.)
+        .await
+        .expect_err("non-empty schema without baseline must reject base replay");
+    assert!(
+        matches!(&error, MigrationError::Drift(message) if message.contains("baseline version 0")),
+        "{error}"
+    );
+    assert_eq!(migration_snapshot(pool).await, before);
+}
+
 async fn run_contract(
     dsn: &str,
     bundle: &pm_domain::SchemaMigrationBundle,
@@ -116,16 +154,25 @@ async fn run_contract(
     );
     assert_eq!(recorded[0], (0, "base-ddl".to_string(), String::new()));
 
-    // Base DDL + migrations 0001..0026 leave core tables present and all 21
-    // retired Verifier tables dropped (including after a second migrate run).
+    assert_claim_indexes(&pool).await;
+
+    // Base DDL + all migrations leave core tables (including
+    // internal_score_events per DEC-07 Option A and active failure_aggregates)
+    // present and all retired legacy/verifier/patrol/outbox/exploration tables
+    // dropped (including after a second migrate run).
     for relation in [
         "nodes",
+        "nodes_leased_by_id",
         "tasks",
         "schema_migrations",
         "runtime_settings",
         "global_notices",
+        "internal_score_events",
+        "failure_aggregates",
         "external_verification_jobs",
         "pm_delivery_verifications",
+        "github_device_flows",
+        "task_merge_retries",
     ] {
         let found: Option<String> = sqlx::query_scalar("SELECT to_regclass($1)::text")
             .bind(relation)
@@ -166,6 +213,16 @@ async fn run_contract(
         "module_build_jobs",
         "verifier_host",
         "patrol_candidates",
+        "node_summary_changes",
+        "failure_evidence",
+        "proposal_attempts",
+        "submission_attempts",
+        "node_event_outbox",
+        "exploration_settings",
+        "exploration_decisions",
+        "explorations",
+        "exploration_grants",
+        "exploration_events",
     ] {
         let found: Option<String> = sqlx::query_scalar("SELECT to_regclass($1)::text")
             .bind(retired)
@@ -213,7 +270,7 @@ async fn run_contract(
         audit_trigger_count, 1,
         "append-only audit trigger was not installed"
     );
-    assert_gateway_capture_retired(&pool, "D").await;
+    assert_gateway_capture_retired(&pool, None).await;
     let retired_summary_trigger_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) \
            FROM pg_trigger t \
@@ -241,7 +298,14 @@ async fn run_contract(
     assert_eq!(second.highest_version, latest);
     assert!(second.baseline_recorded);
     model_tiers::check(&pool, bundle).await;
-    for retired in ["verification_jobs", "patrol_candidates"] {
+    for retired in [
+        "verification_jobs",
+        "patrol_candidates",
+        "node_summary_changes",
+        "submission_attempts",
+        "node_event_outbox",
+        "explorations",
+    ] {
         let resurrected: Option<String> = sqlx::query_scalar("SELECT to_regclass($1)::text")
             .bind(retired)
             .fetch_one(pool.pool())
@@ -363,8 +427,29 @@ async fn run_contract(
     assert_eq!(second.highest_version, latest);
     let race_rows = recorded_versions(&first_pool).await;
     assert_eq!(race_rows, recorded, "concurrent and fresh ledgers differ");
-    first_pool.close().await;
     second_pool.close().await;
+
+    // Restore simulations on the disposable, fully migrated schema. Losing
+    // just version 0 used to recreate retired tables and report a no-op.
+    sqlx::query("DELETE FROM schema_migrations WHERE version = 0")
+        .execute(first_pool.pool())
+        .await
+        .unwrap();
+    assert_missing_baseline(&first_pool, bundle).await;
+
+    // A missing ledger or a newly created empty one cannot authorize base
+    // replay in a schema that still contains application tables.
+    sqlx::query("ALTER TABLE schema_migrations RENAME TO saved_migrations")
+        .execute(first_pool.pool())
+        .await
+        .unwrap();
+    assert_missing_baseline(&first_pool, bundle).await;
+    sqlx::raw_sql(&bundle.migration_table_sql)
+        .execute(first_pool.pool())
+        .await
+        .unwrap();
+    assert_missing_baseline(&first_pool, bundle).await;
+    first_pool.close().await;
     admin.close().await;
 }
 
@@ -402,9 +487,27 @@ async fn run_schema_bootstrap_contract(
     assert_eq!(current_schema, schema);
     let mut previous = bundle.clone();
     previous.migrations.retain(|m| m.version <= 9);
+
+    // A pre-checksum ledger alone is enough to detect lost history. With
+    // no rows it is safe to upgrade the ledger and bootstrap the schema.
+    sqlx::raw_sql(
+        "CREATE TABLE schema_migrations (
+             version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at DOUBLE PRECISION NOT NULL
+         );
+         INSERT INTO schema_migrations VALUES (1, 'fixture', 1.0);",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    assert_missing_baseline(&pool, &previous).await;
+    sqlx::query("DELETE FROM schema_migrations WHERE version = 1")
+        .execute(pool.pool())
+        .await
+        .unwrap();
     let report = apply_schema_migrations(&pool, &previous, 1234.5)
         .await
         .unwrap();
+    assert!(!report.baseline_recorded);
     assert_eq!(report.applied_versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
     sqlx::raw_sql(
         "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend) VALUES('fixture','Demo','True','[]','lean');
@@ -466,9 +569,15 @@ async fn run_schema_bootstrap_contract(
         .await
         .unwrap();
 
-    let report = apply_schema_migrations(&pool, bundle, 1236.).await.unwrap();
-    assert_eq!(report.applied_versions, versions_after(bundle, 28));
-    assert_gateway_capture_retired(&pool, "O").await;
+    // First upgrade through 0029 to verify migration 0029 retired gateway
+    // capture while preserving historical outbox rows and verification capture.
+    let mut cutover_29 = bundle.clone();
+    cutover_29.migrations.retain(|m| m.version <= 29);
+    let report = apply_schema_migrations(&pool, &cutover_29, 1236.)
+        .await
+        .unwrap();
+    assert_eq!(report.applied_versions, versions_after(&cutover_29, 28));
+    assert_gateway_capture_retired(&pool, Some("O")).await;
     assert_eq!(
         sqlx::query_as::<_, (String, i64)>(setting)
             .fetch_one(pool.pool())
@@ -494,16 +603,119 @@ async fn run_schema_bootstrap_contract(
         history,
         "retirement must preserve historical events and stop new gateway receipts"
     );
+
+    // Then upgrade through latest to verify node_event_outbox,
+    // capture_verification_result, and exploration_* are dropped while
+    // runtime_settings and internal_score_events remain intact.
+    let report = apply_schema_migrations(&pool, bundle, 1237.).await.unwrap();
+    assert_eq!(report.applied_versions, versions_after(bundle, 29));
+    assert_claim_indexes(&pool).await;
+    assert_gateway_capture_retired(&pool, None).await;
+    assert_eq!(
+        sqlx::query_as::<_, (String, i64)>(setting)
+            .fetch_one(pool.pool())
+            .await
+            .unwrap(),
+        updated
+    );
+    let score_table: Option<String> =
+        sqlx::query_scalar("SELECT to_regclass('internal_score_events')::text")
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+    assert!(
+        score_table.is_some(),
+        "internal_score_events must be retained (DEC-07 Option A)"
+    );
     pool.close().await;
 }
 
-async fn assert_gateway_capture_retired(pool: &PgPoolHandle, expected_verification_mode: &str) {
-    let (trigger_exists, function_exists, verification_mode): (bool, bool, String) = sqlx::query_as(
+async fn assert_claim_indexes(pool: &PgPoolHandle) {
+    for (table, index, key, predicate) in [
+        (
+            "nodes",
+            "nodes_by_parent",
+            "parent_node_id",
+            Some("parent_node_id IS NOT NULL"),
+        ),
+        ("node_edges", "node_edges_by_parent", "parent_id", None),
+        (
+            "nodes",
+            "nodes_leased_by_owner",
+            r#""left"(split_part(claimed_by, ':'::text, 1), 64)"#,
+            Some("status = 'LEASED'::text"),
+        ),
+    ] {
+        let (first_key, filter): (String, Option<String>) = sqlx::query_as(
+            "SELECT pg_get_indexdef(indexrelid, 1, true),
+                    btrim(pg_get_expr(indpred, indrelid), '()')
+             FROM pg_index
+             WHERE indrelid = to_regclass($1) AND indexrelid = to_regclass($2)
+               AND indisready AND indisvalid AND indnkeyatts = 1",
+        )
+        .bind(table)
+        .bind(index)
+        .fetch_one(pool.pool())
+        .await
+        .unwrap_or_else(|err| panic!("missing or invalid index {index} on {table}: {err}"));
+        assert_eq!(first_key, key, "{index}");
+        assert_eq!(filter.as_deref(), predicate, "{index}");
+    }
+    // Migration 0044: covering summary & history indexes must be ready and valid,
+    // and no index on `nodes` may reference `lease_expires_at` (preserving HOT renewals).
+    for (table, index) in [
+        ("nodes", "nodes_active_summary"),
+        ("nodes", "nodes_open_by_task"),
+        ("nodes", "nodes_id_task"),
+        ("task_notes", "task_notes_task_created"),
+        ("contribution_sessions", "contrib_task_activity"),
+        ("dispatch_events", "dispatch_events_node_created"),
+        ("external_verification_jobs", "ext_verif_jobs_task_updated"),
+    ] {
+        let valid: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM pg_index
+                 WHERE indrelid = to_regclass($1) AND indexrelid = to_regclass($2)
+                   AND indisready AND indisvalid
+             )",
+        )
+        .bind(table)
+        .bind(index)
+        .fetch_one(pool.pool())
+        .await
+        .unwrap();
+        assert!(valid, "missing or invalid 0044 index {index} on {table}");
+    }
+    let lease_expiry_indexed: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pg_index i
+         WHERE i.indrelid = to_regclass('nodes')
+           AND pg_get_indexdef(i.indexrelid) LIKE '%lease_expires_at%'",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        lease_expiry_indexed, 0,
+        "nodes indexes must never include lease_expires_at (HOT invariant)"
+    );
+}
+
+async fn assert_gateway_capture_retired(
+    pool: &PgPoolHandle,
+    expected_verification_mode: Option<&str>,
+) {
+    let (trigger_exists, function_exists, verification_mode, verification_fn_exists): (
+        bool,
+        bool,
+        Option<String>,
+        bool,
+    ) = sqlx::query_as(
         "SELECT EXISTS (SELECT FROM pg_trigger WHERE tgrelid='runtime_settings'::regclass
                         AND tgname='capture_gateway_receipt'),
                 to_regprocedure(format('%I.capture_gateway_receipt()',current_schema())) IS NOT NULL,
                 (SELECT tgenabled::text FROM pg_trigger WHERE tgrelid='verifications'::regclass
-                        AND tgname='capture_verification_result')",
+                        AND tgname='capture_verification_result'),
+                to_regprocedure(format('%I.capture_verification_result()',current_schema())) IS NOT NULL",
     )
     .fetch_one(pool.pool())
     .await
@@ -513,9 +725,16 @@ async fn assert_gateway_capture_retired(pool: &PgPoolHandle, expected_verificati
         "gateway capture still installed"
     );
     assert_eq!(
-        verification_mode, expected_verification_mode,
+        verification_mode.as_deref(),
+        expected_verification_mode,
         "unexpected verification trigger mode"
     );
+    if expected_verification_mode.is_none() {
+        assert!(
+            !verification_fn_exists,
+            "capture_verification_result() function must be dropped by migration 0038"
+        );
+    }
 }
 
 async fn run_restricted_role_contract(dsn: &str, schema: &str) {
@@ -604,6 +823,17 @@ async fn run_legacy_repair_contract(
         .execute(pool.pool()).await.unwrap();
     sqlx::query("INSERT INTO nodes(node_id,task_id,statement,imports,status,version,claimed_by,lease_epoch,lease_expires_at,model_id,model_family,harness,harness_version) VALUES('repair_node','repair_task','True','[]','LEASED',3,'agent :session',7,9999999999,'model-x','family-x','codex','v1')")
         .execute(pool.pool()).await.unwrap();
+    // Historical agent suffixes can exceed a B-tree entry. Migration 0041
+    // must index this lease without imposing a new limit on claimed_by.
+    sqlx::query(
+        "INSERT INTO nodes(node_id,task_id,statement,imports,status,claimed_by,lease_epoch,lease_expires_at)
+         SELECT 'long_agent','repair_task','True','[]','LEASED',
+                'member:' || string_agg(md5(i::text), '' ORDER BY i), 1, 1234.5
+         FROM generate_series(1,256) AS ids(i)",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
     sqlx::query("INSERT INTO replan_proposals(proposal_id,task_id,target_node_id,proposer_member,child_specs,glue_proof,rationale,target_version,created_at) VALUES('repair_proposal','repair_task','repair_node','member','[]','by trivial','old version',2,1.0)")
         .execute(pool.pool()).await.unwrap();
     sqlx::query("INSERT INTO verifier_workers(worker_id,member_id,backend,last_heartbeat_at) VALUES('repair_worker','worker-owner','lean',1.0)")
@@ -642,6 +872,137 @@ async fn run_legacy_repair_contract(
     let session_count: i64 = sqlx::query_scalar("SELECT count(*) FROM contribution_sessions WHERE node_id='repair_node' AND lease_epoch=7 AND outcome='ACTIVE'")
         .fetch_one(pool.pool()).await.unwrap();
     assert_eq!(session_count, 1, "repair migration must be idempotent");
+    assert_leased_nodes_index(&pool, schema).await;
+    pool.close().await;
+}
+
+async fn assert_leased_nodes_index(pool: &PgPoolHandle, schema: &str) {
+    use pm_data::{queue_channel_for_schema, LeaseReclaimer, PgRepositories};
+
+    // Check the physical key, predicate and absence of INCLUDE columns
+    // independently of the planner's cost estimates on this tiny fixture.
+    let valid: bool = sqlx::query_scalar(
+        "SELECT indisvalid AND indisready AND indnatts = 1
+             AND pg_get_indexdef(indexrelid, 1, false) = 'node_id'
+             AND pg_get_expr(indpred, indrelid) = '(status = ''LEASED''::text)'
+         FROM pg_index
+         WHERE indexrelid = 'nodes_leased_by_id'::regclass AND indrelid = 'nodes'::regclass",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert!(valid, "expected a partial index on leased node IDs only");
+
+    let repo = PgRepositories::new(pool.clone())
+        .with_notify_channel(queue_channel_for_schema(Some(schema)));
+    for (now, expected) in [(1234.0, 0), (1234.5, 1), (1235.0, 0)] {
+        let report = repo.reclaim_if_leader(now).await.unwrap();
+        assert!(report.acquired_lock);
+        assert_eq!(report.expired_nodes, expected);
+    }
+    let leased: Vec<String> =
+        sqlx::query_scalar("SELECT node_id FROM nodes WHERE status = 'LEASED'")
+            .fetch_all(pool.pool())
+            .await
+            .unwrap();
+    assert_eq!(leased, ["repair_node"]);
+}
+
+async fn run_task_pause_reason_contract(
+    dsn: &str,
+    bundle: &pm_domain::SchemaMigrationBundle,
+    schema: &str,
+) {
+    let admin = PgPoolHandle::connect(&PgPoolConfig::new(dsn))
+        .await
+        .unwrap();
+    sqlx::query(&format!("CREATE SCHEMA \"{schema}\""))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+    admin.close().await;
+
+    let pool = PgPoolHandle::connect(&PgPoolConfig::new(dsn).with_schema(schema))
+        .await
+        .unwrap();
+    let mut pre_0039 = bundle.clone();
+    pre_0039.migrations.retain(|m| m.version <= 38);
+    apply_schema_migrations(&pool, &pre_0039, 100.0)
+        .await
+        .expect("apply migrations <= 38");
+
+    sqlx::query(
+        "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,tags,dispatch_enabled) \
+         VALUES('paused_task','Demo.Paused','True','[]','lean','[\"number-theory\", \"goldbach:catalogue-paused\"]',1), \
+               ('active_task','Demo.Active','True','[]','lean','[\"number-theory\"]',1)",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+
+    let upgraded = apply_schema_migrations(&pool, bundle, 101.0)
+        .await
+        .expect("upgrade through migration 0039");
+    assert_eq!(upgraded.applied_versions, versions_after(bundle, 38));
+
+    let paused: (i32, Option<String>, String) = sqlx::query_as(
+        "SELECT dispatch_enabled, pause_reason, tags FROM tasks WHERE task_id = 'paused_task'",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(paused.0, 0);
+    assert_eq!(paused.1.as_deref(), Some("catalogue_paused"));
+    assert_eq!(
+        serde_json::from_str::<Vec<String>>(&paused.2).unwrap(),
+        vec!["number-theory"]
+    );
+
+    let active: (i32, Option<String>, String) = sqlx::query_as(
+        "SELECT dispatch_enabled, pause_reason, tags FROM tasks WHERE task_id = 'active_task'",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(active.0, 1);
+    assert_eq!(active.1, None);
+    assert_eq!(
+        serde_json::from_str::<Vec<String>>(&active.2).unwrap(),
+        vec!["number-theory"]
+    );
+
+    // Re-running migration application and the 0039 SQL directly must both be idempotent.
+    let rerun = apply_schema_migrations(&pool, bundle, 102.0)
+        .await
+        .expect("idempotent second migrate");
+    assert!(rerun.applied_versions.is_empty());
+    let sql_0039 = bundle
+        .migrations
+        .iter()
+        .find(|m| m.version == 39)
+        .expect("migration 39 present")
+        .sql
+        .as_str();
+    sqlx::raw_sql(sql_0039)
+        .execute(pool.pool())
+        .await
+        .expect("migration 0039 SQL is idempotent");
+
+    let paused_after: (i32, Option<String>, String) = sqlx::query_as(
+        "SELECT dispatch_enabled, pause_reason, tags FROM tasks WHERE task_id = 'paused_task'",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(paused_after, paused);
+    let active_after: (i32, Option<String>, String) = sqlx::query_as(
+        "SELECT dispatch_enabled, pause_reason, tags FROM tasks WHERE task_id = 'active_task'",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(active_after, active);
+
     pool.close().await;
 }
 
@@ -655,6 +1016,9 @@ fn postgres_schema_migrations_contract() {
     let bootstrap_schema = unique_schema("pm_migrate_bootstrap");
     let race_schema = unique_schema("pm_migrate_race");
     let repair_schema = unique_schema("pm_migrate_repair");
+    let pause_reason_schema = unique_schema("pm_migrate_pause_reason");
+    let dev_33_schema = unique_schema("pm_migrate_dev_33");
+    let research_schema = unique_schema("pm_migrate_research_dev_33");
     let restricted = match (
         env::var("PROOFMESH_PG_RESTRICTED_DATABASE_URL"),
         env::var("PROOFMESH_PG_RESTRICTED_SCHEMA"),
@@ -677,6 +1041,9 @@ fn postgres_schema_migrations_contract() {
             run_contract(&dsn, &bundle, &schema, &race_schema).await;
             run_schema_bootstrap_contract(&dsn, &bundle, &bootstrap_schema).await;
             run_legacy_repair_contract(&dsn, &bundle, &repair_schema).await;
+            run_task_pause_reason_contract(&dsn, &bundle, &pause_reason_schema).await;
+            dev_0033::run(&dsn, &bundle, &dev_33_schema, false).await;
+            dev_0033::run(&dsn, &bundle, &research_schema, true).await;
             if let Some((restricted_dsn, restricted_schema)) = &restricted {
                 run_restricted_role_contract(restricted_dsn, restricted_schema).await;
             }
@@ -687,6 +1054,9 @@ fn postgres_schema_migrations_contract() {
         cleanup_schema(&dsn, &schema).await;
         cleanup_schema(&dsn, &bootstrap_schema).await;
         cleanup_schema(&dsn, &repair_schema).await;
+        cleanup_schema(&dsn, &pause_reason_schema).await;
+        cleanup_schema(&dsn, &dev_33_schema).await;
+        cleanup_schema(&dsn, &research_schema).await;
     });
     if let Err(payload) = result {
         std::panic::resume_unwind(payload);

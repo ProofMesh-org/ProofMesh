@@ -8,12 +8,12 @@ use super::{
 };
 use async_trait::async_trait;
 use pm_data::{
-    ClusterRepository, GoldbachEvidenceRepository, GoldbachReadRepository, PlannerWriteRepository,
-    RuntimeSettingsRepository, TaskRepository,
+    ClusterRepository, PlannerWriteRepository, RuntimeSettingsRepository, TaskRepository,
 };
 use pm_domain::{
-    CreateTaskInput, DomainError, PlannerActor, RejectReplanProposalInput, SetNodeDispatchInput,
-    SetNodeRoutingInput, TaskQuery, UpdateTaskPolicyInput,
+    CreateTaskInput, DomainError, PlannerActor, RejectReplanProposalInput, ResetNodeReplanRequest,
+    ReviewCountCounterexampleRequest, SetNodeDispatchInput, SetNodeRoutingInput, TaskQuery,
+    UpdateTaskPolicyInput,
 };
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -27,6 +27,18 @@ pub trait PlannerToolsBackend: Send + Sync {
         args: &Value,
         now: f64,
     ) -> Result<Value, DomainError>;
+    async fn claim_candidates(
+        &self,
+        session: &McpSession,
+        query: &crate::dispatch::DispatchQuery,
+        now: f64,
+        snapshot: &crate::live::TierSnapshot,
+    ) -> Result<Vec<pm_domain::ClaimCandidate>, DomainError> {
+        let _ = (session, query, now, snapshot);
+        Err(DomainError::ServiceUnavailable(
+            "claim candidate preview is not configured".into(),
+        ))
+    }
 }
 
 // Keep this helper module independent from MCP dispatch internals.  The public
@@ -36,6 +48,7 @@ pub struct RepositoryPlannerTools<R> {
     repo: R,
     backend: String,
     workbench: crate::workbench::WorkbenchService<R>,
+    leaderboard: crate::live::LeaderboardContext,
     verifier_pool: Option<Arc<crate::live::ExternalVerifierPoolClient>>,
     external_verifier: Option<Arc<dyn crate::verifier::ExternalVerifierRuntime>>,
 }
@@ -46,6 +59,7 @@ impl<R: TaskRepository + Clone> RepositoryPlannerTools<R> {
             workbench: crate::workbench::WorkbenchService::new(repo.clone(), Default::default()),
             repo,
             backend: backend.into(),
+            leaderboard: crate::live::LeaderboardContext::default(),
             verifier_pool: None,
             external_verifier: None,
         }
@@ -53,6 +67,14 @@ impl<R: TaskRepository + Clone> RepositoryPlannerTools<R> {
 
     pub fn with_workbench(mut self, workbench: crate::workbench::WorkbenchService<R>) -> Self {
         self.workbench = workbench;
+        self
+    }
+
+    pub fn with_leaderboard_context(
+        mut self,
+        leaderboard: crate::live::LeaderboardContext,
+    ) -> Self {
+        self.leaderboard = leaderboard;
         self
     }
 
@@ -149,8 +171,27 @@ fn optional_string_list(args: &Value, key: &str) -> Result<Vec<String>, DomainEr
     }
 }
 
+fn parse_dispatch_input(
+    args: &Value,
+    require_release_epoch: bool,
+) -> Result<SetNodeDispatchInput, DomainError> {
+    let paused = optional_bool(args, "paused")?
+        .ok_or_else(|| DomainError::BadRequest("paused must be a boolean".into()))?;
+    let force_release = optional_bool(args, "force_release")?.unwrap_or(false);
+    Ok(SetNodeDispatchInput {
+        node_ids: optional_string_list(args, "node_ids")?,
+        paused,
+        reason: optional_string(args, "reason")?.unwrap_or_default(),
+        category: optional_string(args, "category")?.unwrap_or_else(|| "MANUAL".into()),
+        force_release,
+        expected_lease_epoch: crate::planner::expected_release_epoch(
+            args.get("expected_lease_epoch"),
+            require_release_epoch && paused && force_release,
+        )?,
+    })
+}
+
 /// The wire format also accepts JSON numbers and booleans from native clients.
-/// The legacy HTTP query parser still handles scalar text, never an array.
 fn dispatch_query(args: &Value) -> Result<crate::dispatch::DispatchQuery, DomainError> {
     let limit = match args.get("limit") {
         None | Some(Value::Null) => None,
@@ -173,21 +214,32 @@ fn dispatch_query(args: &Value) -> Result<crate::dispatch::DispatchQuery, Domain
             ))
         }
     };
-    let mut query = crate::dispatch::DispatchQuery::parse(
+    crate::dispatch::DispatchQuery::parse(
         args.get("model_family").and_then(Value::as_str),
-        None,
+        optional_string_list(args, "required_tags")?,
         limit.as_deref(),
         args.get("model_id").and_then(Value::as_str),
         ready,
-    )?;
-    for tag in optional_string_list(args, "required_tags")? {
-        let tag = tag.trim();
-        if tag.is_empty() {
-            return Err(DomainError::BadRequest(
-                "required_tags must contain non-empty strings".into(),
-            ));
+    )
+}
+
+pub(super) fn claim_query(args: &Value) -> Result<crate::dispatch::DispatchQuery, DomainError> {
+    let mut query = dispatch_query(args)?;
+    query.exclude_task_ids = optional_string_list(args, "exclude_task_ids")?;
+    let id = |key| match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        _ => required(args, key).map(|value| Some(value.to_owned())),
+    };
+    query.preferred_task_id = id("preferred_task_id")?;
+    query.task_ids = match args.get("task_ids") {
+        None | Some(Value::Null) => None,
+        _ => Some(optional_string_list(args, "task_ids")?),
+    };
+    if let Some(task_id) = id("task_id")? {
+        match &mut query.task_ids {
+            Some(ids) => ids.retain(|id| id == &task_id),
+            None => query.task_ids = Some(vec![task_id]),
         }
-        query.required_tags.push(tag.to_owned());
     }
     Ok(query)
 }
@@ -210,8 +262,6 @@ where
         + Clone
         + TaskRepository
         + ClusterRepository
-        + GoldbachEvidenceRepository
-        + GoldbachReadRepository
         + PlannerWriteRepository
         + RuntimeSettingsRepository,
 {
@@ -296,7 +346,7 @@ where
                         }
                     }
                 }
-                let catalogue_paused = task.tags.iter().any(|t| t == "goldbach:catalogue-paused");
+                let catalogue_paused = !task.dispatch_enabled && task.pause_reason.is_some();
                 let open_dispatchable =
                     if task.status == "ACTIVE" && task.dispatch_enabled && !catalogue_paused {
                         all_nodes
@@ -361,20 +411,13 @@ where
             }
             "get_task_credits" => {
                 let task_id = required(args, "task_id")?;
-                use crate::goldbach::GoldbachGatewaySurface;
-                Ok(crate::goldbach::GoldbachGatewayService::new(
-                    self.repo.clone(),
-                    self.repo.clone(),
-                    false,
-                )
-                .goldbach_credits(task_id)
-                .await?)
+                crate::planner::task_credits(&self.repo, task_id).await
             }
             "get_leaderboard" => {
-                crate::live::leaderboard_for_repo(&self.repo, &self.workbench.tiers, now).await
+                crate::live::leaderboard_with_context(&self.repo, &self.leaderboard, now).await
             }
             "get_dispatch_queue" => {
-                let query = dispatch_query(args)?;
+                let query = claim_query(args)?;
                 self.workbench
                     .dispatch_queue(&session.auth, now, &query, &self.backend)
                     .await
@@ -420,7 +463,6 @@ where
                     priority: optional_i32(args, "priority")?.unwrap_or(10),
                     tags: optional_string_list(args, "tags")?,
                     dispatch_enabled: optional_bool(args, "dispatch_enabled")?.unwrap_or(true),
-                    catalogue_paused: optional_bool(args, "catalogue_paused")?,
                 };
                 Ok(json!(
                     crate::planner::PlannerWriteService::new(self.repo.clone())
@@ -430,6 +472,18 @@ where
                 ))
             }
             "update_task_policy" => {
+                if args.get("expected_co_planners").is_some_and(Value::is_null) {
+                    return Err(DomainError::BadRequest(
+                        "expected_co_planners must be a list".into(),
+                    ));
+                }
+                if args.get("expected_co_planners").is_some()
+                    && args.get("co_planners").is_some_and(Value::is_null)
+                {
+                    return Err(DomainError::BadRequest(
+                        "expected_co_planners requires a co_planners update".into(),
+                    ));
+                }
                 let input = UpdateTaskPolicyInput {
                     task_id: required(args, "task_id")?.into(),
                     priority: optional_i32(args, "priority")?,
@@ -441,7 +495,10 @@ where
                         .get("expected_tags")
                         .map(|_| optional_string_list(args, "expected_tags"))
                         .transpose()?,
-                    catalogue_paused: optional_bool(args, "catalogue_paused")?,
+                    expected_co_planners: args
+                        .get("expected_co_planners")
+                        .map(|_| optional_string_list(args, "expected_co_planners"))
+                        .transpose()?,
                     co_planners: args
                         .get("co_planners")
                         .map(|_| optional_string_list(args, "co_planners"))
@@ -469,7 +526,8 @@ where
                         required(args, "node_id")?,
                         optional_string(args, "guidance")?
                             .unwrap_or_default()
-                            .as_str()
+                            .as_str(),
+                        None,
                     )
                     .await?
             )),
@@ -498,15 +556,7 @@ where
                 ))
             }
             "set_node_dispatch" => {
-                let input = SetNodeDispatchInput {
-                    node_ids: optional_string_list(args, "node_ids")?,
-                    paused: optional_bool(args, "paused")?.ok_or_else(|| {
-                        DomainError::BadRequest("paused must be a boolean".into())
-                    })?,
-                    reason: optional_string(args, "reason")?.unwrap_or_default(),
-                    category: optional_string(args, "category")?.unwrap_or_else(|| "MANUAL".into()),
-                    force_release: optional_bool(args, "force_release")?.unwrap_or(false),
-                };
+                let input = parse_dispatch_input(args, session.require_release_epoch)?;
                 Ok(json!(
                     crate::planner::PlannerWriteService::new(self.repo.clone())
                         .set_node_dispatch(&actor(session), input, now)
@@ -521,6 +571,10 @@ where
                         optional_string(args, "reason")?
                             .unwrap_or_default()
                             .as_str(),
+                        crate::planner::expected_release_epoch(
+                            args.get("expected_lease_epoch"),
+                            session.require_release_epoch,
+                        )?,
                         now
                     )
                     .await?
@@ -563,6 +617,13 @@ where
                         || has_non_empty_list("keep_children")
                         || has_non_empty_list("shared_child_ids"));
                 if has_decomp_payload {
+                    if args.get("operation_id").is_some() || args.get("expected_version").is_some()
+                    {
+                        return Err(DomainError::BadRequest(
+                            "operation_id and expected_version only apply to bare replan resets"
+                                .into(),
+                        ));
+                    }
                     let keep_children = optional_str_list(args, "keep_children")?;
                     let shared_child_ids = optional_str_list(args, "shared_child_ids")?;
                     let children = parse_optional_child_specs(args)?;
@@ -582,29 +643,27 @@ where
                         )
                         .await?)
                 } else {
-                    Ok(self.repo.replan_node(&actor(session), args, now).await?)
+                    let req = parse_reset_replan_request(node_id, args, now)?;
+                    let (operation_id, expected_version) = parse_reset_options(args)?;
+                    Ok(json!(
+                        self.repo
+                            .replan_node_with_options(
+                                &actor(session),
+                                &req,
+                                operation_id,
+                                expected_version,
+                            )
+                            .await?
+                    ))
                 }
             }
             "review_count_counterexample" => {
-                let _ = required(args, "node_id")?;
-                if required_i64(args, "failure_id")? <= 0 {
-                    return Err(DomainError::BadRequest(
-                        "failure_id must be positive".into(),
-                    ));
-                }
-                let decision = required(args, "decision")?;
-                if !matches!(decision, "confirm" | "dismiss") {
-                    return Err(DomainError::BadRequest(
-                        "decision must be confirm or dismiss".into(),
-                    ));
-                }
-                if required(args, "review_note")?.len() > 2048 {
-                    return Err(DomainError::BadRequest("review_note is too long".into()));
-                }
-                Ok(self
-                    .repo
-                    .review_count_counterexample(&actor(session), args, now)
-                    .await?)
+                let req = parse_review_count_counterexample_request(args, now)?;
+                Ok(json!(
+                    self.repo
+                        .review_count_counterexample(&actor(session), &req)
+                        .await?
+                ))
             }
             "review_replan_proposal" => {
                 reject_embedded_credentials(args)?;
@@ -644,6 +703,273 @@ where
                 }
             }
             _ => Err(DomainError::BadRequest("unknown planner tool".into())),
+        }
+    }
+
+    async fn claim_candidates(
+        &self,
+        session: &McpSession,
+        query: &crate::dispatch::DispatchQuery,
+        now: f64,
+        snapshot: &crate::live::TierSnapshot,
+    ) -> Result<Vec<pm_domain::ClaimCandidate>, DomainError> {
+        self.workbench
+            .dispatch_candidates(&session.auth, now, query, &self.backend, snapshot)
+            .await
+    }
+}
+
+#[cfg(test)]
+mod claim_query_tests {
+    use super::claim_query;
+    use serde_json::json;
+
+    #[test]
+    fn claim_query_intersects_tasks_and_preserves_empty_filter() {
+        let query = claim_query(&json!({"task_id":"t2", "task_ids":["t1","t2"]})).unwrap();
+        assert_eq!(query.task_ids, Some(vec!["t2".into()]));
+        let empty = claim_query(&json!({"task_id":"t2", "task_ids":["t1"]})).unwrap();
+        assert_eq!(empty.task_ids, Some(Vec::new()));
+        let null = claim_query(&json!({"task_ids":null})).unwrap();
+        assert_eq!(null.task_ids, None);
+    }
+
+    #[test]
+    fn claim_query_keeps_tags_exclusions_preferences_and_readiness() {
+        let query = claim_query(&json!({
+            "required_tags":[" a ","b"], "exclude_task_ids":["t3"],
+            "preferred_task_id":"t2", "ready_only":true
+        }))
+        .unwrap();
+        assert_eq!(query.required_tags, vec!["a", "b"]);
+        assert_eq!(query.exclude_task_ids, vec!["t3"]);
+        assert_eq!(query.preferred_task_id.as_deref(), Some("t2"));
+        assert!(query.ready_only);
+    }
+}
+
+fn parse_reset_options(args: &Value) -> Result<(Option<&str>, Option<i32>), DomainError> {
+    // Explicit null must not silently downgrade a guarded reset to a legacy one.
+    let operation_id = args
+        .get("operation_id")
+        .map(|_| required(args, "operation_id"))
+        .transpose()?;
+    let expected_version = args
+        .get("expected_version")
+        .map(|v| {
+            v.as_i64()
+                .and_then(|n| i32::try_from(n).ok())
+                .filter(|n| *n > 0)
+                .ok_or_else(|| {
+                    DomainError::BadRequest("expected_version must be a positive integer".into())
+                })
+        })
+        .transpose()?;
+    Ok((operation_id, expected_version))
+}
+
+fn parse_reset_replan_request(
+    node_id: &str,
+    args: &Value,
+    now: f64,
+) -> Result<ResetNodeReplanRequest, DomainError> {
+    let has_keep_children = match args.get("keep_children") {
+        None | Some(Value::Null) => false,
+        Some(Value::Array(items)) => !items.is_empty(),
+        Some(_) => {
+            return Err(DomainError::BadRequest(
+                "keep_children must be an array".into(),
+            ));
+        }
+    };
+    let has_unsupported_payload = has_keep_children
+        || args.get("proof_body").is_some_and(|v| !v.is_null())
+        || args.get("child_specs").is_some_and(|v| !v.is_null())
+        || args.get("glue_proof").is_some_and(|v| !v.is_null());
+    if has_unsupported_payload {
+        return Err(DomainError::ServiceUnavailable(
+            "native replan proof and decomposition verification requires the upstream Lean verifier"
+                .into(),
+        ));
+    }
+    if let Some(new_stmt) = args.get("new_statement").filter(|v| !v.is_null()) {
+        if !new_stmt.is_string() {
+            return Err(DomainError::BadRequest(
+                "new_statement must be a string".into(),
+            ));
+        }
+        return Err(DomainError::ServiceUnavailable(
+            "native statement changes require upstream Lean revalidation".into(),
+        ));
+    }
+    Ok(ResetNodeReplanRequest {
+        node_id: node_id.trim().to_string(),
+        now,
+    })
+}
+
+fn parse_review_count_counterexample_request(
+    args: &Value,
+    now: f64,
+) -> Result<ReviewCountCounterexampleRequest, DomainError> {
+    let node_id = required(args, "node_id")?.trim().to_string();
+    let failure_id = required_i64(args, "failure_id")?;
+    let decision = required(args, "decision")?;
+    let confirm = match decision {
+        "confirm" => true,
+        "dismiss" => false,
+        _ => {
+            return Err(DomainError::BadRequest(
+                "decision must be confirm or dismiss".into(),
+            ));
+        }
+    };
+    let review_note = required(args, "review_note")?.trim().to_string();
+    if review_note.len() > 2048 {
+        return Err(DomainError::BadRequest("review_note is too long".into()));
+    }
+    Ok(ReviewCountCounterexampleRequest {
+        node_id,
+        failure_id,
+        confirm,
+        review_note,
+        now,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn browser_pause_only_requires_epoch_when_releasing() {
+        let mut args = json!({"node_ids":["n"], "paused":true});
+        assert_eq!(
+            parse_dispatch_input(&args, true)
+                .unwrap()
+                .expected_lease_epoch,
+            None
+        );
+        args["force_release"] = json!(true);
+        assert!(matches!(
+            parse_dispatch_input(&args, true),
+            Err(DomainError::Conflict(_))
+        ));
+        assert_eq!(
+            parse_dispatch_input(&args, false)
+                .unwrap()
+                .expected_lease_epoch,
+            None
+        );
+        args["expected_lease_epoch"] = Value::Null;
+        assert!(matches!(
+            parse_dispatch_input(&args, false),
+            Err(DomainError::BadRequest(_))
+        ));
+        args["expected_lease_epoch"] = json!(7);
+        assert_eq!(
+            parse_dispatch_input(&args, true)
+                .unwrap()
+                .expected_lease_epoch,
+            Some(7)
+        );
+    }
+
+    #[test]
+    fn parse_reset_replan_enforces_typed_guards_before_storage() {
+        let ok = parse_reset_replan_request(" n1 ", &json!({ "node_id": " n1 " }), 50.0).unwrap();
+        assert_eq!(ok.node_id, "n1");
+        assert_eq!(ok.now, 50.0);
+
+        assert!(matches!(
+            parse_reset_replan_request("n1", &json!({ "keep_children": "bad" }), 50.0),
+            Err(DomainError::BadRequest(_))
+        ));
+        assert!(matches!(
+            parse_reset_replan_request("n1", &json!({ "keep_children": ["c1"] }), 50.0),
+            Err(DomainError::ServiceUnavailable(_))
+        ));
+        assert!(matches!(
+            parse_reset_replan_request("n1", &json!({ "proof_body": "by trivial" }), 50.0),
+            Err(DomainError::ServiceUnavailable(_))
+        ));
+        assert!(matches!(
+            parse_reset_replan_request("n1", &json!({ "new_statement": 123 }), 50.0),
+            Err(DomainError::BadRequest(_))
+        ));
+        assert!(matches!(
+            parse_reset_replan_request("n1", &json!({ "new_statement": "theorem x : True" }), 50.0),
+            Err(DomainError::ServiceUnavailable(_))
+        ));
+    }
+
+    #[test]
+    fn reset_options_reject_malformed_guards_without_falling_back_to_legacy() {
+        assert_eq!(parse_reset_options(&json!({})).unwrap(), (None, None));
+        assert_eq!(
+            parse_reset_options(&json!({"operation_id":"r-1","expected_version":1})).unwrap(),
+            (Some("r-1"), Some(1))
+        );
+        for invalid in [
+            json!({"operation_id":null}),
+            json!({"operation_id":4}),
+            json!({"operation_id":" "}),
+            json!({"expected_version":null}),
+            json!({"expected_version":0}),
+            json!({"expected_version":"1"}),
+            json!({"expected_version":1.5}),
+            json!({"expected_version":2147483648_i64}),
+        ] {
+            assert!(matches!(
+                parse_reset_options(&invalid),
+                Err(DomainError::BadRequest(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn parse_review_count_counterexample_validates_fields_into_typed_dto() {
+        let req = parse_review_count_counterexample_request(
+            &json!({
+                "node_id": " n2 ",
+                "failure_id": 7,
+                "decision": "confirm",
+                "review_note": " confirmed counterexample ",
+            }),
+            99.0,
+        )
+        .unwrap();
+        assert_eq!(req.node_id, "n2");
+        assert_eq!(req.failure_id, 7);
+        assert!(req.confirm);
+        assert_eq!(req.review_note, "confirmed counterexample");
+        assert_eq!(req.now, 99.0);
+
+        let dismiss = parse_review_count_counterexample_request(
+            &json!({
+                "node_id": "n2",
+                "failure_id": 7,
+                "decision": "dismiss",
+                "review_note": "false positive",
+            }),
+            99.0,
+        )
+        .unwrap();
+        assert!(!dismiss.confirm);
+
+        for invalid in [
+            json!({ "node_id": "n2", "failure_id": 0, "decision": "confirm", "review_note": "ok" }),
+            json!({ "node_id": "n2", "failure_id": -3, "decision": "confirm", "review_note": "ok" }),
+            json!({ "node_id": "n2", "failure_id": 7, "decision": "maybe", "review_note": "ok" }),
+            json!({ "node_id": "n2", "failure_id": 7, "decision": "confirm", "review_note": "x".repeat(2049) }),
+        ] {
+            assert!(
+                matches!(
+                    parse_review_count_counterexample_request(&invalid, 99.0),
+                    Err(DomainError::BadRequest(_))
+                ),
+                "expected BadRequest for {invalid}"
+            );
         }
     }
 }

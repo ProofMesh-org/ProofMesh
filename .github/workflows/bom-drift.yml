@@ -1,0 +1,92 @@
+name: BOM Drift & Compose Parity
+on:
+  pull_request:
+    paths:
+      - 'deploy/production/release.json'
+      - 'deploy/production/plan.py'
+      - 'deploy/verifier/**'
+      - 'tests/cross_repo/workbenches-v1.json'
+      - '.github/workflows/participant-v3.yml'
+      - '.github/workflows/participant-image.yml'
+      - '.github/workflows/workbench-cross-repo.yml'
+      - '.github/workflows/production.yml'
+      - '.github/workflows/bom-drift.yml'
+  push:
+    branches: [main, dev]
+    paths:
+      - 'deploy/production/release.json'
+      - 'deploy/production/plan.py'
+      - 'deploy/verifier/**'
+      - 'tests/cross_repo/workbenches-v1.json'
+      - '.github/workflows/participant-v3.yml'
+      - '.github/workflows/participant-image.yml'
+      - '.github/workflows/workbench-cross-repo.yml'
+      - '.github/workflows/production.yml'
+      - '.github/workflows/bom-drift.yml'
+  schedule:
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bom-drift-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  bom-drift:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Validate cross-repo BOM & workflow pin invariants
+        id: bom
+        run: |
+          set -euo pipefail
+          python3 deploy/production/plan.py --check-bom
+          client=$(jq -er '.client | select(test("^[0-9a-f]{40}$"))' deploy/production/release.json)
+          echo "client=$client" >> "$GITHUB_OUTPUT"
+      - name: Checkout pinned proofmesh-client for compose byte-parity
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ProofMesh-org/proofmesh-client
+          ref: ${{ steps.bom.outputs.client }}
+          path: _bom_client
+          persist-credentials: false
+      - name: Verify participant compose.yml byte-parity
+        run: |
+          set -euo pipefail
+          cmp deploy/verifier/compose.yml _bom_client/proofmesh_client/installers/compose.yml
+      - name: Verify all pinned commits are ancestors of main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          check_main_pin() {
+            local repo="$1"
+            local sha="$2"
+            local status
+            status=$(gh api "repos/${repo}/compare/main...${sha}" --jq .status)
+            if [[ "$status" != "identical" && "$status" != "behind" ]]; then
+              echo "::error::Pinned commit ${repo}@${sha} is not on main (status=${status})"
+              exit 1
+            fi
+            echo "OK: ${repo}@${sha} (${status})"
+          }
+          check_main_pin "ProofMesh-org/proofmesh-client" "$(jq -er '.client' deploy/production/release.json)"
+          check_main_pin "ProofMesh-org/proofmesh-web" "$(jq -er '.web' deploy/production/release.json)"
+          check_main_pin "ProofMesh-org/ProofMesh-Verifier" "$(jq -er '.verifier' deploy/production/release.json)"
+          check_main_pin \
+            "$(jq -er '.goldbach_baseline.repo' deploy/production/release.json)" \
+            "$(jq -er '.goldbach_baseline.commit' deploy/production/release.json)"
+          for key in bench_725 bench_lean4 verifier; do
+            repo=$(jq -er --arg k "$key" '.[$k].repo' tests/cross_repo/workbenches-v1.json)
+            sha=$(jq -er --arg k "$key" '.[$k].commit' tests/cross_repo/workbenches-v1.json)
+            check_main_pin "$repo" "$sha"
+          done

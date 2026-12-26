@@ -1,7 +1,7 @@
 //! HTTP route handlers for Personal Access Tokens (`/api/me/tokens*`),
 //! Prover instances (`/api/me/agents/*`), and admin control endpoints
 //! (`/api/admin/tokens*`, `/api/admin/notices*`, `/api/admin/maintenance`,
-//! `/api/admin/settings`, `/api/admin/overview`).
+//! `/api/admin/settings`, `/api/admin/overview`, `/api/admin/nodes/*`).
 //!
 //! Strictly free of storage drivers and HTTP clients; delegates exclusively through
 //! [`crate::AccountControlService`] and [`crate::ReadService`].
@@ -27,48 +27,85 @@ const ACCOUNT_JSON_LIMIT: usize = 4096;
 pub(super) const ADMIN_JSON_LIMIT: usize = 64 * 1024;
 
 /// Anonymous invite/join/device attempts per peer IP in a 60 s window.
-const PEER_ATTEMPTS: usize = 20;
+pub(crate) const PEER_ATTEMPTS: usize = 20;
 /// Requests without `ConnectInfo` (an embedding that skipped
 /// `into_make_service_with_connect_info`) cannot be told apart, so they share
 /// one looser bucket instead of throttling every such caller at the per-peer
 /// limit (#1031). A warning is logged once when this happens.
-const UNKNOWN_PEER_ATTEMPTS: usize = 120;
+pub(crate) const UNKNOWN_PEER_ATTEMPTS: usize = 120;
+/// Hard cap on distinct peer IPs tracked concurrently in a 60 s window.
+/// Unseen peers arriving while the table is full share an overflow bucket so
+/// spoofed or IPv6 floods cannot grow memory unboundedly.
+pub(crate) const MAX_TRACKED_PEERS: usize = 4096;
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum AttemptKey {
+    Peer(IpAddr),
+    Unknown,
+    Overflow,
+}
 
 #[derive(Default)]
 pub(crate) struct InviteAttempts {
-    attempts: VecDeque<(Instant, Option<IpAddr>)>,
-    counts: HashMap<Option<IpAddr>, usize>,
+    attempts: VecDeque<(Instant, AttemptKey)>,
+    counts: HashMap<AttemptKey, usize>,
+    tracked_peers: usize,
 }
 
 impl InviteAttempts {
-    fn allow(&mut self, ip: Option<IpAddr>, now: Instant) -> bool {
+    pub(crate) fn allow(&mut self, ip: Option<IpAddr>, now: Instant) -> bool {
         while self
             .attempts
             .front()
-            .is_some_and(|(at, _)| now.duration_since(*at) >= Duration::from_secs(60))
+            .is_some_and(|(at, _)| now.saturating_duration_since(*at) >= Duration::from_secs(60))
         {
-            let (_, expired) = self.attempts.pop_front().expect("expired attempt");
-            let count = self
-                .counts
-                .get_mut(&expired)
-                .expect("count for expired attempt");
-            *count -= 1;
-            if *count == 0 {
-                self.counts.remove(&expired);
+            if let Some((_, expired)) = self.attempts.pop_front() {
+                if let Some(count) = self.counts.get_mut(&expired) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        self.counts.remove(&expired);
+                        if matches!(expired, AttemptKey::Peer(_)) {
+                            self.tracked_peers = self.tracked_peers.saturating_sub(1);
+                        }
+                    }
+                }
             }
         }
-        let limit = if ip.is_some() {
-            PEER_ATTEMPTS
-        } else {
-            UNKNOWN_PEER_ATTEMPTS
+        let key = match ip {
+            None => AttemptKey::Unknown,
+            Some(addr) => {
+                let peer = AttemptKey::Peer(addr);
+                if self.counts.contains_key(&peer) || self.tracked_peers < MAX_TRACKED_PEERS {
+                    peer
+                } else {
+                    AttemptKey::Overflow
+                }
+            }
         };
-        let count = self.counts.entry(ip).or_default();
-        if *count >= limit {
+        let limit = match key {
+            AttemptKey::Peer(_) | AttemptKey::Overflow => PEER_ATTEMPTS,
+            AttemptKey::Unknown => UNKNOWN_PEER_ATTEMPTS,
+        };
+        let current = self.counts.get(&key).copied().unwrap_or(0);
+        if current >= limit {
             return false;
         }
-        *count += 1;
-        self.attempts.push_back((now, ip));
+        if current == 0 && matches!(key, AttemptKey::Peer(_)) {
+            self.tracked_peers += 1;
+        }
+        self.counts.insert(key, current + 1);
+        self.attempts.push_back((now, key));
         true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tracked_peer_count(&self) -> usize {
+        self.tracked_peers
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bucket_count(&self) -> usize {
+        self.counts.len()
     }
 }
 
@@ -151,17 +188,8 @@ pub(super) async fn authorize_admin(
     Ok(auth)
 }
 
-fn status_json<T: serde::Serialize>(status: StatusCode, value: &T) -> Response {
-    match serde_json::to_value(value) {
-        Ok(v) => (status, axum::Json(v)).into_response(),
-        Err(e) => ApiError::internal("serialize_payload")
-            .with_message(e.to_string())
-            .into_response(),
-    }
-}
-
 fn ok_json<T: serde::Serialize>(value: &T) -> Response {
-    status_json(StatusCode::OK, value)
+    no_store_json(StatusCode::OK, value)
 }
 
 fn no_store_json<T: serde::Serialize>(status: StatusCode, value: &T) -> Response {
@@ -208,7 +236,7 @@ pub(crate) fn allow_attempt(state: &AppState, request: &Request) -> bool {
     state
         .invite_attempts
         .lock()
-        .expect("invite attempt limiter")
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
         .allow(ip, Instant::now())
 }
 
@@ -464,6 +492,37 @@ async fn prover_pulse_handler(state: AppState, request: Request, disconnect: boo
 // ---------------------------------------------------------------------------
 // Admin control routes (/api/admin/tokens*, notices, maintenance, settings)
 // ---------------------------------------------------------------------------
+
+pub async fn admin_node(
+    State(state): State<AppState>,
+    Path(node_id): Path<String>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    if !matches!(*request.method(), Method::GET | Method::HEAD) || node_id.is_empty() {
+        return Ok(crate::route_not_taken_over());
+    }
+    let auth = authorize_admin(&state, request.headers(), now_seconds()).await?;
+    let detail = state.account_service().admin_node(&auth, &node_id).await?;
+    Ok(no_store_json(StatusCode::OK, &detail))
+}
+
+pub async fn admin_node_contributor(
+    State(state): State<AppState>,
+    Path(node_id): Path<String>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    if request.method() != Method::POST || node_id.is_empty() {
+        return Ok(crate::route_not_taken_over());
+    }
+    super::github::same_origin(&state, &request)?;
+    let auth = authorize_admin(&state, request.headers(), now_seconds()).await?;
+    let input = read_json_body(request, ADMIN_JSON_LIMIT).await?;
+    let result = state
+        .account_service()
+        .correct_contributor(&auth, &node_id, input)
+        .await?;
+    Ok(no_store_json(StatusCode::OK, &result))
+}
 
 pub async fn admin_tokens(State(state): State<AppState>, request: Request) -> Response {
     if request.method() != Method::GET {
@@ -768,6 +827,25 @@ pub async fn admin_overview(State(state): State<AppState>, request: Request) -> 
     }
 }
 
+/// `POST /api/admin/model-tiers/reload` — reload only model-tier overrides.
+pub async fn admin_model_tiers_reload(State(state): State<AppState>, request: Request) -> Response {
+    if request.method() != Method::POST {
+        return crate::route_not_taken_over();
+    }
+    if let Err(err) = super::github::same_origin(&state, &request) {
+        return err.into_response();
+    }
+    let now = now_seconds();
+    let auth = match authorize_admin(&state, request.headers(), now).await {
+        Ok(auth) => auth,
+        Err(err) => return err.into_response(),
+    };
+    match state.account_service().reload_model_tiers(&auth).await {
+        Ok(payload) => no_store_json(StatusCode::OK, &payload),
+        Err(err) => ApiError::from(err).into_response(),
+    }
+}
+
 #[derive(Deserialize)]
 struct InternalQuarantinePayload {
     worker_id: String,
@@ -788,6 +866,16 @@ pub async fn internal_verifier_quarantine(
     let Some(expected) = state.verifier_quarantine_token() else {
         return crate::route_not_taken_over();
     };
+    let is_loopback = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .is_some_and(|info| info.0.ip().to_canonical().is_loopback());
+    let has_proxy_header = ["x-forwarded-for", "forwarded", "x-real-ip"]
+        .iter()
+        .any(|name| request.headers().contains_key(*name));
+    if !is_loopback || has_proxy_header {
+        return ApiError::forbidden("direct loopback peer required").into_response();
+    }
     let Some(token) = crate::bearer_token(request.headers()) else {
         return ApiError::unauthorized("missing_bearer_token").into_response();
     };
@@ -801,6 +889,15 @@ pub async fn internal_verifier_quarantine(
     if !pm_service::verifier::client::is_valid_verifier_identifier(&body.worker_id) {
         return ApiError::bad_request("invalid_worker_id").into_response();
     }
+    let member_id = match body.member_id.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(id) => {
+            if id.len() > 64 || !id.bytes().all(|b| b.is_ascii_graphic()) {
+                return ApiError::bad_request("invalid_member_id").into_response();
+            }
+            Some(id)
+        }
+    };
     let reason = if body.reason.trim().is_empty() {
         "CANARY_FALSE_PASS"
     } else {
@@ -809,14 +906,14 @@ pub async fn internal_verifier_quarantine(
     let now = now_seconds();
     match state
         .account_service()
-        .quarantine_verifier_worker(&body.worker_id, reason, now)
+        .quarantine_verifier_worker(&body.worker_id, member_id, reason, now)
         .await
     {
         Ok(demoted) => {
             tracing::warn!(
                 target: "proofmesh.verifier",
                 worker_id = %body.worker_id,
-                member_id = ?body.member_id,
+                member_id = ?member_id,
                 reason,
                 sample_request_id = ?body.sample_request_id,
                 demoted,

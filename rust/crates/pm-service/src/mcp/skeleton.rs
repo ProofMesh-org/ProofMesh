@@ -7,6 +7,14 @@
 use pm_domain::{ChildNodeSpec, DomainError};
 use std::collections::BTreeSet;
 
+mod lexer;
+mod scope;
+#[cfg(test)]
+mod tests;
+
+pub use lexer::{contains_placeholder_token, mask_lean_comments_and_strings, visible_lean_source};
+pub use scope::check_scoped_fragment;
+
 pub(super) const MAX_SKELETON_BYTES: usize = 256 * 1024;
 pub(super) const MAX_PROOF_BYTES: usize = 2 * 1024 * 1024;
 
@@ -38,6 +46,33 @@ const LEAN_KEYWORDS: &[&str] = &[
     "admit",
 ];
 
+pub(super) const DECL_KEYWORDS: &[&str] = &[
+    "def",
+    "abbrev",
+    "theorem",
+    "lemma",
+    "instance",
+    "structure",
+    "inductive",
+    "class",
+    "open",
+    "export",
+    "protected",
+    "mutual",
+    "private",
+    "scoped",
+    "local",
+    "noncomputable",
+    "namespace",
+    "section",
+    "end",
+    "example",
+    "deriving",
+    "universe",
+];
+
+pub(super) const MAX_SCOPE_FRAMES: usize = 120;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExpandedSkeleton {
     pub children: Vec<ChildNodeSpec>,
@@ -52,72 +87,17 @@ fn is_ident_boundary_char(ch: char) -> bool {
     is_ident_continue(ch) || ch == '.'
 }
 
-/// Mask Lean `-- ...` line comments and nested `/- ... -/` block comments with ASCII spaces,
-/// preserving exact byte offsets and newlines.
-pub fn visible_lean_source(source: &str) -> Result<String, DomainError> {
-    let bytes = source.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    let mut block_depth: usize = 0;
-    let mut in_line_comment = false;
-
-    while i < bytes.len() {
-        if in_line_comment {
-            if bytes[i] == b'\n' {
-                in_line_comment = false;
-                out.push(b'\n');
-            } else {
-                out.push(b' ');
-            }
-            i += 1;
-            continue;
+fn contains_ident_token(text: &str, token: &str) -> bool {
+    let mut pos = 0;
+    while let Some(rel) = text[pos..].find(token) {
+        let abs = pos + rel;
+        if match_keyword_at(text, abs, token) {
+            return true;
         }
-        if block_depth > 0 {
-            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'-' {
-                block_depth += 1;
-                out.extend_from_slice(b"  ");
-                i += 2;
-                continue;
-            }
-            if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'/' {
-                block_depth -= 1;
-                out.extend_from_slice(b"  ");
-                i += 2;
-                continue;
-            }
-            out.push(if bytes[i] == b'\n' { b'\n' } else { b' ' });
-            i += 1;
-            continue;
-        }
-        if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'-' {
-            in_line_comment = true;
-            out.extend_from_slice(b"  ");
-            i += 2;
-            continue;
-        }
-        if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'/' {
-            return Err(DomainError::BadRequest(
-                "unbalanced comment in skeleton".into(),
-            ));
-        }
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'-' {
-            block_depth = 1;
-            out.extend_from_slice(b"  ");
-            i += 2;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
+        pos = abs + token.len();
     }
-
-    if block_depth > 0 {
-        return Err(DomainError::BadRequest(
-            "unbalanced comment in skeleton".into(),
-        ));
-    }
-    String::from_utf8(out).map_err(|_| DomainError::BadRequest("invalid UTF-8 in skeleton".into()))
+    false
 }
-
 fn match_keyword_at(text: &str, pos: usize, kw: &str) -> bool {
     if !text[pos..].starts_with(kw) {
         return false;
@@ -270,9 +250,9 @@ pub fn expand_skeleton(
     imports: &[String],
     id_prefix: &str,
 ) -> Result<ExpandedSkeleton, DomainError> {
-    if !matches!(default_difficulty, "chore" | "normal") {
+    if !matches!(default_difficulty, "hard" | "chore" | "normal") {
         return Err(DomainError::BadRequest(
-            "default_difficulty must be chore or normal".into(),
+            "default_difficulty must be hard, normal, or chore".into(),
         ));
     }
     if skeleton_proof.trim().is_empty() || skeleton_proof.len() > MAX_SKELETON_BYTES {
@@ -287,7 +267,9 @@ pub fn expand_skeleton(
         ));
     }
 
-    let visible = visible_lean_source(skeleton_proof)?;
+    let visible_src = visible_lean_source(skeleton_proof)?;
+    let masked_code = lexer::mask_lean_comments_and_strings_bytes(skeleton_proof)?;
+    let visible = &masked_code;
     let mut children = Vec::new();
     let mut seen_names = BTreeSet::new();
     let mut replacements: Vec<(usize, usize, String)> = Vec::new();
@@ -299,7 +281,7 @@ pub fn expand_skeleton(
         };
         let have_pos = pos + rel;
         pos = have_pos + 4;
-        if !match_keyword_at(&visible, have_pos, "have") {
+        if !match_keyword_at(visible, have_pos, "have") {
             continue;
         }
         // Expect whitespace + identifier + optional whitespace + ':' (not ':=').
@@ -343,11 +325,11 @@ pub fn expand_skeleton(
         }
         let after_colon = cursor + 1;
         let Some((assign_start, assign_end)) =
-            find_outer_assignment(&visible, have_pos, after_colon)
+            find_outer_assignment(visible, have_pos, after_colon)
         else {
             continue;
         };
-        let Some((had_by, sorry_start, sorry_end)) = match_sorry_rhs(&visible, assign_end) else {
+        let Some((had_by, sorry_start, sorry_end)) = match_sorry_rhs(visible, assign_end) else {
             continue;
         };
 
@@ -362,13 +344,25 @@ pub fn expand_skeleton(
             ));
         }
 
-        let statement = visible[after_colon..assign_start].trim();
+        let raw_statement = &skeleton_proof[after_colon..assign_start];
+        let statement = visible_src[after_colon..assign_start].trim();
         if statement.is_empty() {
             return Err(DomainError::BadRequest(
                 "empty skeleton hole proposition".into(),
             ));
         }
+        check_child_statement_attributes(raw_statement, "child statement")?;
         let node_id = format!("{id_prefix}_{}", children.len() + 1);
+        if contains_ident_token(&masked_code, &node_id)
+            || imports
+                .iter()
+                .flat_map(|imp| imp.split('.'))
+                .any(|seg| seg == node_id)
+        {
+            return Err(DomainError::BadRequest(format!(
+                "generated skeleton child id {node_id} collides with skeleton text or imports"
+            )));
+        }
         children.push(ChildNodeSpec {
             node_id: node_id.clone(),
             hole_name: Some(name.to_string()),
@@ -410,144 +404,23 @@ pub fn expand_skeleton(
             "unexpected sorry outside a skeleton hole (including comments)".into(),
         ));
     }
+    let glue_code = lexer::mask_lean_comments_and_strings_bytes(&glue)?;
+    if contains_ident_token(&glue_code, "admit") {
+        return Err(DomainError::BadRequest(
+            "unexpected admit outside a skeleton hole".into(),
+        ));
+    }
 
     Ok(ExpandedSkeleton { children, glue })
 }
 
-/// `local` anywhere in the current command prefix scopes the instance
-/// (`local instance`, `local noncomputable instance`, ...), mirroring
-/// `proofmesh/guard.py::_instance_is_local_scoped`.
-fn instance_is_local_scoped(visible: &str, token_start: usize) -> bool {
-    let cut = visible[..token_start]
-        .rfind([';', '\n'])
-        .map(|idx| idx + 1)
-        .unwrap_or(0);
-    let prefix = &visible[cut..token_start];
-    let mut start = 0;
-    while let Some(rel) = prefix[start..].find("local") {
-        let lo = start + rel;
-        let hi = lo + "local".len();
-        let before_ok = lo == 0
-            || !prefix[..lo]
-                .chars()
-                .next_back()
-                .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '\'');
-        let after_ok = hi == prefix.len()
-            || !prefix[hi..]
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '\'');
-        if before_ok && after_ok {
-            return true;
-        }
-        start = hi;
-    }
-    false
-}
-
-/// Validate a member-supplied Lean fragment (`proof_body`, `helpers`, `glue_proof`)
-/// for size, comment balance, reserved ProofMesh identifiers, block scoping, and
-/// forbidden global `export` / non-`local` `instance` declarations, matching
-/// `proofmesh/guard.py::check_scoped_fragment` and `proofmesh/service.py::scoped_fragment`.
-pub fn check_scoped_fragment(code: &str, name: &str, allow_empty: bool) -> Result<(), DomainError> {
-    if code.len() > MAX_PROOF_BYTES {
+/// Reject Lean attributes (such as `@[simp]` or `@[inline]`) on newly submitted
+/// child propositions without mutating stored `ctx.statement`/`dep.statement`
+/// (`NB-J2-01`).
+pub fn check_child_statement_attributes(stmt: &str, label: &str) -> Result<(), DomainError> {
+    if stmt.contains("@[") {
         return Err(DomainError::BadRequest(format!(
-            "{name} exceeds maximum size of {MAX_PROOF_BYTES} bytes"
-        )));
-    }
-    if !allow_empty && code.trim().is_empty() {
-        return Err(DomainError::BadRequest(format!(
-            "{name} must be a non-empty string"
-        )));
-    }
-    if code.is_empty() {
-        return Ok(());
-    }
-
-    let visible = visible_lean_source(code)
-        .map_err(|_| DomainError::BadRequest(format!("{name}: unbalanced comment in fragment")))?;
-    if [
-        "ProofMeshHelpers",
-        "ProofMesh.Node_",
-        "proofMeshRootFrozenContract",
-    ]
-    .iter()
-    .any(|reserved| visible.contains(reserved))
-    {
-        return Err(DomainError::BadRequest(format!(
-            "{name}: reserved ProofMesh identifier in fragment"
-        )));
-    }
-
-    let mut depth: i32 = 0;
-    let mut previous: Option<&str> = None;
-    let mut previous_end: usize = 0;
-    let mut pos: usize = 0;
-
-    while pos < visible.len() {
-        let Some(ch) = visible[pos..].chars().next() else {
-            break;
-        };
-        if ch.is_whitespace() {
-            pos += ch.len_utf8();
-            continue;
-        }
-        let token_start = pos;
-        if ch.is_alphanumeric() || matches!(ch, '_' | '.' | '\'') {
-            pos += ch.len_utf8();
-            while let Some(next_ch) = visible[pos..].chars().next() {
-                if next_ch.is_alphanumeric() || matches!(next_ch, '_' | '.' | '\'') {
-                    pos += next_ch.len_utf8();
-                } else {
-                    break;
-                }
-            }
-        } else {
-            pos += ch.len_utf8();
-        }
-        let word = &visible[token_start..pos];
-
-        if matches!(previous, Some("namespace") | Some("end"))
-            && (word == "ProofMesh" || word.starts_with("ProofMesh."))
-        {
-            return Err(DomainError::BadRequest(format!(
-                "{name}: reserved ProofMesh identifier in fragment"
-            )));
-        }
-
-        if matches!(word, "namespace" | "section" | "mutual") {
-            let allowed_prev = matches!(
-                previous,
-                None | Some(";") | Some("noncomputable") | Some("public")
-            );
-            if !allowed_prev && !visible[previous_end..token_start].contains('\n') {
-                return Err(DomainError::BadRequest(format!(
-                    "{name}: block opener must start a command in fragment"
-                )));
-            }
-            depth += 1;
-        } else if word == "end" {
-            depth -= 1;
-            if depth < 0 {
-                return Err(DomainError::BadRequest(format!(
-                    "{name}: unbalanced 'end' escapes enclosing scope"
-                )));
-            }
-        } else if word == "export"
-            || (word == "instance" && !instance_is_local_scoped(&visible, token_start))
-        {
-            return Err(DomainError::BadRequest(format!(
-                "{name}: global instance or export in fragment"
-            )));
-        }
-
-        previous = Some(word);
-        previous_end = pos;
-    }
-
-    if depth != 0 {
-        return Err(DomainError::BadRequest(format!(
-            "{name}: unclosed section/namespace/mutual block in fragment"
+            "{label} cannot contain Lean attributes (`@[...]`); move attributes into helpers or proof body"
         )));
     }
     Ok(())

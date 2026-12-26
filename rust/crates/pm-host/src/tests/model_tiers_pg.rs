@@ -6,6 +6,7 @@ use reqwest::{Client, RequestBuilder, StatusCode};
 use serde_json::{json, Value};
 
 const ADMIN: &str = "pm_admin_model_tiers_1151_secret_abcdef";
+const ADA_PLANNER: &str = "pm_plan_model_tiers_1151_secret_abcdef";
 const ADA: &str = "pm_ada_model_tiers_1151_secret_abcdef";
 
 fn dsn() -> Option<String> {
@@ -26,7 +27,7 @@ async fn model_tiers_pg_admin_contract_persistence_and_authorization() {
         .unwrap();
     let schema = super::create_test_schema(&admin_pool, "pm_model_tiers").await;
     let db = PgPoolConfig::new(dsn.clone()).with_schema(&schema);
-    let pool = PgPoolHandle::connect(&db).await.unwrap();
+    let pool = PgPoolHandle::connect_isolated(&db).await.unwrap();
     pm_data::apply_schema_migrations(
         &pool,
         &pm_data::load_schema_bundle().unwrap(),
@@ -35,18 +36,26 @@ async fn model_tiers_pg_admin_contract_persistence_and_authorization() {
     .await
     .unwrap();
 
-    let members = format!("Ops:{ADMIN}:admin;Ada:{ADA}:prover");
+    let members = format!("Ops:{ADMIN}:admin;Ada:{ADA}:prover;Ada:{ADA_PLANNER}:planner");
     let config = HostConfig::from_lookup(lookup(&[
         ("PROOFMESH_DATABASE_URL", &dsn),
         ("PROOFMESH_RUST_PG_SCHEMA", &schema),
-        ("PROOFMESH_CAPABILITIES", "core,admin-control"),
+        ("PROOFMESH_RUST_ROUTES", "live,tiers,mcp,admin-control"),
+        ("PROOFMESH_RUST_BACKGROUND_TASKS", "false"),
+        (
+            "PROOFMESH_TOKEN",
+            "pm_host_1151_test_0123456789abcdef0123456789abcdef",
+        ),
         ("PROOFMESH_RUST_PUBLIC_DASHBOARD", "true"),
         ("PROOFMESH_RUST_PUBLIC_LIVE_CACHE_SECS", "300"),
         ("PROOFMESH_RUST_MEMBER_TOKENS", &members),
-        ("PROOFMESH_RUST_TIER_OVERRIDES", "model-tier-probe=C"),
+        (
+            "PROOFMESH_RUST_TIER_OVERRIDES",
+            "model-tier-probe=C;gpt-*=C",
+        ),
         (
             "PROOFMESH_RUST_MEMBER_TIER_OVERRIDES",
-            "Ada:model-tier-probe=B",
+            "Ada:model-tier-probe=B|qwen4-max=S",
         ),
     ]))
     .unwrap();
@@ -55,9 +64,10 @@ async fn model_tiers_pg_admin_contract_persistence_and_authorization() {
     let catalog = format!("{base}/api/admin/model-tiers");
     let model = format!("{catalog}/tier-probe-1151");
     let tier_query = "/api/models/tiers?model_id=tier-probe-1151-alias";
-    let put = |tier: &str| {
+    let put = |tier: &str, version: &str| {
         client
             .put(&model)
+            .query(&[("version", version)])
             .bearer_auth(ADMIN)
             .json(&json!({"tier":tier,"aliases":["tier-probe-1151-alias"]}))
     };
@@ -65,7 +75,12 @@ async fn model_tiers_pg_admin_contract_persistence_and_authorization() {
     let mcp = |name: &str, args: Value| {
         client
             .post(format!("{base}/mcp"))
-            .bearer_auth(ADA)
+            // Same member, planner-only list_work and ordinary prover claims.
+            .bearer_auth(if name == "list_work" {
+                ADA_PLANNER
+            } else {
+                ADA
+            })
             .json(&json!({
                 "jsonrpc":"2.0","id":1,"method":"tools/call",
                 "params":{"name":name,"arguments":args}
@@ -88,6 +103,50 @@ async fn model_tiers_pg_admin_contract_persistence_and_authorization() {
         .await,
         StatusCode::FORBIDDEN
     );
+    let initial = body(admin_list()).await;
+    let version = |id: &str| {
+        initial["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["model_id"] == id)
+            .unwrap()["version"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    body(
+        client
+            .put(format!(
+                "{catalog}/gpt-6.2-astra?version={}",
+                version("gpt-6.2-astra")
+            ))
+            .bearer_auth(ADMIN)
+            .json(&json!({"tier":"S","aliases":["astra-demo"]})),
+    )
+    .await;
+    assert_eq!(
+        body(read("/api/models/tiers?model_id=astra-demo")).await["classification"]["tier"],
+        "C"
+    );
+    assert_eq!(
+        status(
+            client
+                .delete(format!(
+                    "{catalog}/qwen4-max?version={}",
+                    version("qwen4-max")
+                ))
+                .bearer_auth(ADMIN)
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    let suffix = "/api/models/tiers?model_id=qwen4-max-high";
+    assert_eq!(body(read(suffix)).await["classification"]["tier"], "S");
+    assert_eq!(
+        body(client.get(format!("{base}{suffix}"))).await["classification"]["tier"],
+        "U"
+    );
     let live = || client.get(format!("{base}/api/cluster/live?public=1"));
     let before = body(live()).await;
     let first = before["model_tiers_summary"]["examples"]["S"][0]
@@ -95,7 +154,7 @@ async fn model_tiers_pg_admin_contract_persistence_and_authorization() {
         .unwrap();
     body(
         client
-            .put(format!("{catalog}/{first}"))
+            .put(format!("{catalog}/{first}?version={}", version(first)))
             .bearer_auth(ADMIN)
             .json(&json!({"tier":"C","aliases":[]})),
     )
@@ -103,10 +162,10 @@ async fn model_tiers_pg_admin_contract_persistence_and_authorization() {
     let after = body(live()).await;
     assert_ne!(before["model_tiers_summary"], after["model_tiers_summary"]);
 
-    let created = body(put("A")).await;
+    let created = body(put("A", "new")).await;
     assert_eq!(
         created,
-        json!({"model_id":"tier-probe-1151","tier":"A","aliases":["tier-probe-1151-alias"]})
+        json!({"version":created["version"],"model_id":"tier-probe-1151","tier":"A","aliases":["tier-probe-1151-alias"]})
     );
     let alias = body(read(tier_query)).await;
     assert_eq!(
@@ -115,13 +174,13 @@ async fn model_tiers_pg_admin_contract_persistence_and_authorization() {
     );
     assert_eq!(alias["classification"]["tier"], "A");
     let lookup = body(mcp(
-        "get_model_tiers",
-        json!({"model_id":"tier-probe-1151-alias"}),
+        "list_work",
+        json!({"view":"dispatch_queue","model_id":"tier-probe-1151-alias"}),
     ))
     .await;
     assert_eq!(
-        tool_result(&lookup)["classification"],
-        alias["classification"]
+        tool_result(&lookup)["caller_tier"],
+        alias["classification"]["tier"]
     );
 
     let global = body(admin_list()).await;
@@ -132,17 +191,38 @@ async fn model_tiers_pg_admin_contract_persistence_and_authorization() {
         .any(|row| row["model_id"] == "model-tier-probe" && row["tier"] == "C"));
     let personal = body(read("/api/models/tiers?model_id=model-tier-probe")).await;
     assert_eq!(personal["classification"]["tier"], "B");
-    assert_eq!(status(put("Z")).await, StatusCode::BAD_REQUEST);
+    assert_eq!(status(put("Z", "new")).await, StatusCode::BAD_REQUEST);
     let conflict = client
-        .put(format!("{catalog}/other-tier-1151"))
+        .put(format!("{catalog}/other-tier-1151?version=new"))
         .bearer_auth(ADMIN)
         .json(&json!({"tier":"B","aliases":["tier-probe-1151-alias"]}));
     assert_eq!(status(conflict).await, StatusCode::CONFLICT);
     assert_eq!(body(read(tier_query)).await, alias);
 
-    // Either order is legal. The last committed row must match all readers.
-    let (a, b) = tokio::join!(body(put("A")), body(put("B")));
-    assert_ne!(a["tier"], b["tier"]);
+    let old = created["version"].as_str().unwrap();
+    let (a, b) = tokio::join!(status(put("A", old)), status(put("B", old)));
+    assert!(matches!(
+        (a, b),
+        (StatusCode::OK, StatusCode::CONFLICT) | (StatusCode::CONFLICT, StatusCode::OK)
+    ));
+    assert_eq!(
+        status(
+            client
+                .delete(format!("{model}?version={old}"))
+                .bearer_auth(ADMIN)
+        )
+        .await,
+        StatusCode::CONFLICT
+    );
+    let active = body(admin_list()).await;
+    let current = active["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["model_id"] == "tier-probe-1151")
+        .unwrap()["version"]
+        .as_str()
+        .unwrap();
     let persisted_tier: String =
         sqlx::query_scalar("SELECT tier FROM pm_model_names WHERE name='tier-probe-1151'")
             .fetch_one(pool.pool())
@@ -166,14 +246,14 @@ async fn model_tiers_pg_admin_contract_persistence_and_authorization() {
     ))
     .await;
     let epoch = tool_result(&claim)["lease_epoch"].as_i64().unwrap();
-    body(put("C")).await;
+    let changed = body(put("C", current)).await;
     let checkpoint = body(mcp("save_checkpoint",json!({
         "node_id":"old-lease","lease_epoch":epoch,"submission_id":"tier-probe-checkpoint","checkpoint":"by trivial"
     }))).await;
     assert_eq!(checkpoint["result"]["isError"], false, "{checkpoint}");
     let renew = body(mcp(
-        "renew_lease",
-        json!({"node_id":"old-lease","lease_epoch":epoch}),
+        "manage_lease",
+        json!({"action":"renew","node_id":"old-lease","lease_epoch":epoch}),
     ))
     .await;
     assert_eq!(renew["result"]["isError"], false, "{renew}");
@@ -197,11 +277,31 @@ async fn model_tiers_pg_admin_contract_persistence_and_authorization() {
             .bearer_auth(ADA)
     };
     assert_eq!(body(lookup()).await["classification"]["tier"], "C");
+    assert_eq!(
+        body(client.get(format!("{restarted}{suffix}")).bearer_auth(ADA)).await["classification"]
+            ["tier"],
+        "S"
+    );
+    assert_eq!(
+        body(client.get(format!("{restarted}{suffix}"))).await["classification"]["tier"],
+        "U"
+    );
     let remove = client
-        .delete(format!("{restarted}/api/admin/model-tiers/tier-probe-1151"))
+        .delete(format!(
+            "{restarted}/api/admin/model-tiers/tier-probe-1151?version={}",
+            changed["version"].as_str().unwrap()
+        ))
         .bearer_auth(ADMIN);
     assert_eq!(status(remove).await, StatusCode::NO_CONTENT);
     assert_eq!(body(lookup()).await["classification"]["tier"], "U");
+    let stale = client
+        .put(format!(
+            "{restarted}/api/admin/model-tiers/tier-probe-1151?version={}",
+            changed["version"].as_str().unwrap()
+        ))
+        .bearer_auth(ADMIN)
+        .json(&json!({"tier":"S","aliases":[]}));
+    assert_eq!(status(stale).await, StatusCode::CONFLICT);
     pool.close().await;
     sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
         .execute(admin_pool.pool())

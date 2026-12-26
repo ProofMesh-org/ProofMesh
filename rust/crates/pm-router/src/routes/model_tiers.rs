@@ -30,6 +30,12 @@ pub async fn admin_model_tiers(State(state): State<AppState>, request: Request) 
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WriteCondition {
+    version: String,
+}
+
 /// Whole-row replacement and deletion share the admin and origin checks.
 pub async fn admin_model_tier(
     State(state): State<AppState>,
@@ -37,6 +43,10 @@ pub async fn admin_model_tier(
     request: Request,
 ) -> Result<Response, ApiError> {
     let delete = match *request.method() {
+        // A literal /reload route would shadow the model named "reload".
+        Method::POST if model_id == "reload" => {
+            return Ok(super::account::admin_model_tiers_reload(State(state), request).await);
+        }
         Method::PUT => false,
         Method::DELETE => true,
         _ => return Ok(crate::route_not_taken_over()),
@@ -45,14 +55,18 @@ pub async fn admin_model_tier(
     let auth = super::account::authorize_admin(&state, request.headers(), now_seconds()).await?;
     let service = super::account::require_settings_service(&state)?;
     let actor = auth.member_id.as_deref().unwrap_or("host");
+    let version = axum::extract::Query::<WriteCondition>::try_from_uri(request.uri())
+        .map_err(|_| ApiError::bad_request("version_required"))?
+        .0
+        .version;
     if delete {
-        service.delete_model_tier(actor, model_id).await?;
+        service.delete_model_tier(actor, model_id, version).await?;
         return Ok(StatusCode::NO_CONTENT.into_response());
     }
     let body: ModelTierPayload =
         super::account::read_json_body(request, super::account::ADMIN_JSON_LIMIT).await?;
     let saved = service
-        .put_model_tier(actor, model_id, body.tier, body.aliases)
+        .put_model_tier(actor, model_id, body.tier, body.aliases, version)
         .await?;
     Ok(json_response(&saved))
 }

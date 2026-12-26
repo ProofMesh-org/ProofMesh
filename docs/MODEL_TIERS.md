@@ -20,15 +20,15 @@
 | **C** workhorse | ~60–70% | ~40–50% | 30–45% |
 | **U** unknown | 低于下限或三榜均未收录 | | |
 
-S、A 档模型认领后可以用 `submit_refinement` 或 `submit_skeleton` 拆题。B 档模型可以正常认领并提交完整证明。C 档模型（如 DeepSeek V4.1 Flash）和 U 档模型只能认领 S、A 档的骨架孔以及过去由 B 档拆出的骨架孔，用 `submit_proof` 补全。自动派发和按 ID 认领都检查骨架来源与最低档位。骨架孔被单独重规划后，旧回执停止授予认领资格。普通子命题即使标为 `chore`，也只按其原始来源派发。
+S、A 档模型认领后可以用 `decompose_node`（`mode="skeleton"` 或 `mode="refinement"`）拆题。B 档模型可以正常认领并提交完整证明。C 档模型（如 DeepSeek V4.1 Flash）和 U 档模型只能认领 S、A 档的骨架孔以及过去由 B 档拆出的骨架孔，用 `submit_proof` 补全。自动派发和按 ID 认领都检查骨架来源与最低档位。骨架孔被单独重规划后，旧回执停止授予认领资格。普通子命题即使标为 `chore`，也只按其原始来源派发。
 
 ## MiniMax 模型选择与派单
 
 邀请页和调度队列预览可选择 `minimax-m4`、`minimax-m3.1-flash` 和 `minimax-m3`，也可手填其他模型 ID。三个选项对应 [MiniMax 官方文本 API 的支持列表](https://platform.minimax.io/docs/api-reference/text-anthropic-api)。
 
-ProofMesh 沿用 2026-12-03 Host 实测时的派单配置，M4 默认为 A 档。M3.1 Flash 和 M3 默认为 U 档。这些路由默认值独立于下方评测快照；运行时全局目录及别名由 PostgreSQL 管理，不再通过 `--model-tiers-file` 加载。
+ProofMesh 沿用 2026-12-03 Host 实测时的派单配置，`minimax-m4` 默认为 A 档，`minimax-m3.1-flash` 和 `minimax-m3` 默认为 U 档。这些路由种子独立于下方评测快照，首次导入时可通过 `PROOFMESH_RUST_TIER_OVERRIDES`（及按成员覆盖 `PROOFMESH_RUST_MEMBER_TIER_OVERRIDES`）覆盖。
 
-## 评测目录（45 个模型）
+## 评测目录（49 个模型）
 
 | 档位 | 模型 | FrontierMath v2 T1-3 | MathArena | AA HLE-Diamond | 备注 |
 | :--- | :--- | ---: | ---: | ---: | :--- |
@@ -41,6 +41,7 @@ ProofMesh 沿用 2026-12-03 Host 实测时的派单配置，M4 默认为 A 档�
 | S | `gemini-4-carbon` | 90.526 | 85.4 | 69.1 | MathArena 过 85，按「或」规则进 S |
 | S | `gpt-6.2-sol` | — | 91.2 | 64.0 | MathArena 第三；FM 尚未收录 |
 | S | `claude-mythos-5-2` | 同 Fable 5.2 | 同 Fable 5.2 | — | AWS 模型卡：与 Fable 5.2 同一底层模型，仅保障策略不同 |
+| S | `claude-opus-5-6` | — | — | 75.9 | AA HLE-Diamond 75.9%（max，2026-12-21）；FM / MathArena 尚未收录 |
 | A | `gpt-6.1-terra` | 90.877 | — | — | FM 90.9，差 0.1 进 S |
 | A | `claude-fable-5-1` | 90.175 | 73.8 | — |  |
 | A | `gpt-6-sol` | 89.825 | 76.4 | — |  |
@@ -52,6 +53,7 @@ ProofMesh 沿用 2026-12-03 Host 实测时的派单配置，M4 默认为 A 档�
 | A | `gemini-4-argon` | 85.965 | 62.1 | — |  |
 | A | `claude-opus-5` | 85.614 | 64.3 | — |  |
 | A | `gpt-5.5` | 85.263 | 55.0 | — |  |
+| A | `claude-sonnet-5-6` | — | — | 65.7 | AA HLE-Diamond 65.7%（max，2026-12-21）；落在 A 区间，未过 70 的 S 线 |
 | B | `gpt-5.4-pro` | 82.456 | — | — |  |
 | B | `claude-opus-4-8` | 80.000 | 35.3 | — | FM 仍进 B，但 MathArena 已明显落后 |
 | B | `gpt-6-luna` | 78.947 | — | 22.2 |  |
@@ -65,6 +67,7 @@ ProofMesh 沿用 2026-12-03 Host 实测时的派单配置，M4 默认为 A 档�
 | B | `kimi-k3.1-pro` | — | 54.3 | 37.3 | FM 未收录，按 MathArena 54.3 进 B |
 | B | `muse-wonder` | — | 51.9 | 39.0 | 同上，MathArena 51.9 |
 | B | `gpt-5.6-terra` | 84.900 | — | — | FM 84.9，压线在 B 上沿 |
+| B | `deepseek-v4.1-flash-1214` | ~67 | 50.70 | 43.7 | MathArena 50.70 压线过 50 进 B；FM ~67 与 AA 43.7 都在 C 区间 |
 | C | `glm-5.3` | 68.772 | — | — |  |
 | C | `gemini-3.8-flash` | 68.421 | — | — |  |
 | C | `deepseek-v4.1-flash` | 67.368 | 46.8 | 25.3 | C 档基准线（原 deepseek-flash 别名指向它） |
@@ -77,6 +80,7 @@ ProofMesh 沿用 2026-12-03 Host 实测时的派单配置，M4 默认为 A 档�
 | C | `gemini-3.5-flash` | 62.807 | — | — |  |
 | C | `kimi-k3` | — | 43.1 | — | FM 未收录，MathArena 43.1 |
 | C | `hy4` | — | — | 32.7 | Tencent Hy4；AA 32.7 进 C。原 hy4-preview 为别名 |
+| C | `kimi-k3.2-flash` | — | — | 39.3 | AA HLE-Diamond 39.3%（2026-12-22）；FM / MathArena 尚未收录 |
 
 ## 说明
 
@@ -84,7 +88,8 @@ ProofMesh 沿用 2026-12-03 Host 实测时的派单配置，M4 默认为 A 档�
 - **压线模型**：`gemini-4-carbon` FM 90.526（A 区间）但 MathArena 85.4 过 S 线，按「或」规则进 S；`gpt-6.2-sol` 只有 MathArena 数据（91.2）同样进 S。若只看 FrontierMath，这两个会是 A，但 MathArena 是更新鲜的竞赛题，规则本就允许任一榜达标即算。
 - **U 是硬边界**：`gpt-6-astra-pro`、`deepseek-v4.1-flash-free` 虽然名字命中模型族前缀，但三榜没有任何结果，显式走 U（只有 Host override 能给它们指定档位）；`gemini-3.1-pro` 的 FM 为 59.649%，落在 C 档 60% 下限之下，因此归 U；`deepseek-v4-flash`（MathArena 24.2）、`gpt-5.4-mini`（51.2）、`o3`（33.3）同理。
 - **推理档位**：`deepseek-v4-pro-max`、`qwen3.8-max-high`、`gpt-6.2-astra-xhigh` 这类名字会先归一化（去 provider 前缀、去 `-low/-medium/-high/-xhigh/-max` 后缀）再匹配，所以 `deepseek-v4-pro-max` 就是 `deepseek-v4-pro`（C 档），不会因为写了 max 而虚高。
-- **运行时来源**：规范模型 ID 和别名由 PostgreSQL 中的全局模型目录提供。种子数据只用于首次初始化；管理员后续新增、修改或删除的记录在重启后保留。先按成员精确规则、全局精确覆盖、按声明顺序匹配的全局通配符、基础目录依次判定。未命中时回落 U。
+- **2026-12-24 补入 4 个新模型**：`claude-opus-5-6`（S，AA HLE-Diamond 75.9% ≥ 70）、`claude-sonnet-5-6`（A，AA 65.7% 落在 60–70 区间，未过 S 线）、`deepseek-v4.1-flash-1214`（B，MathArena 50.70% 压线过 50，FM ~67 与 AA 43.7 在 C 区间）、`kimi-k3.2-flash`（C，AA 39.3% 落在 30–45 区间）。两条 Claude 的 `.6` 写法会归一化为 `-5-6`，`-max` 等 effort 后缀先剥离再匹配。
+- **运行时目录**由 PostgreSQL 提供。迁移 0045 保留评测目录、路由默认、待评估模型、4 个历史拼写与保留名。评测表只记录发布时的依据。当前生效分级请用下方接口试查。
 
 ## 复现查询
 
@@ -97,27 +102,44 @@ curl "$BASE/api/models/tiers?model_id=gemini-4-carbon"   # 单个模型的分级
 
 ### 核对当前模型的派单档位
 
-用领题时的同一身份和完整 `model_id` 调用 `get_model_tiers`，查看 `classification.tier` 与 `classification.matched_by`。HTTP 的 `GET /api/models/tiers?model_id=…` 使用同一套规则。派单预览的 `caller_tier` 也按请求者的成员身份计算。全局规则与本人的覆盖合并后精确匹配优先，同名规则以个人设置为准。
+用领题时的同一身份调用 `GET /api/models/tiers?model_id=…`，查看 `classification.tier` 与 `classification.matched_by`。派单预览的 `caller_tier` 也按请求者的成员身份计算。全局规则与本人的覆盖合并后精确匹配优先，同名规则以个人设置为准。
 
-普通 Prover 的 `claim_next_node` 会跳过最低档位超出当前模型的节点。`claim_node` 在持有目标行锁时做同一项检查，拒绝时不建立租约。未申报模型按 `unknown` 处理，U 和 C 的最低档位比较值相同。Planner 和管理员按 ID 接管任务仍沿用原有权限。实际能否领到任务还取决于任务状态、调度策略与节点依赖。
+普通 Prover 的自动派发（省略 `node_id` 调用 `claim_node`）会跳过最低档位超出当前模型的节点。指定 `node_id` 调用 `claim_node` 在持有目标行锁时做同一项检查，拒绝时不建立租约。未申报模型按 `unknown` 处理，U 和 C 的最低档位比较值相同。Planner 和管理员按 ID 接管任务仍沿用原有权限。实际能否领到任务还取决于任务状态、调度策略与节点依赖。
 
 私有大屏中，本人和管理员看到该成员的有效档位。公开快照、其他成员看到的记录及按模型汇总的历史榜单使用全局口径，以免泄露成员特例。不要用公开汇总判断个人的领题资格。
 
-## Web 管理 API
+### 待评估模型与成员覆盖配置
 
-管理员可在 Web 管理后台的“模型目录”页维护全局目录。普通模型试查仍使用 `GET /api/models/tiers?model_id=...`，返回当前请求身份的实际判定；管理列表只返回全局模型和别名，不混入成员个性化规则。
+`step-5`、`step-5-preview` 与 `glm-5.4` 在初始目录列为待评估并归为 `U`（列出名称不代表评测背书）；`gpt-6.2astra` 为指向 `gpt-6.2-astra` 的精确拼写别名，而非前缀规则。Agent 必须先核对 `GET /api/models/tiers` 并如实上报自身实际 `model_id`，不得冒用目录中的高档模型名。
 
-- `GET /api/admin/model-tiers`：返回 `{ "models": [{ "model_id": "example-model", "tier": "B", "aliases": ["example-alias"] }] }`。
-- `PUT /api/admin/model-tiers/{model_id}`：用 `{ "tier": "B", "aliases": ["example-alias"] }` 新建或整体替换该目录项，返回保存后的对象。
-- `DELETE /api/admin/model-tiers/{model_id}`：删除该模型及其别名，成功返回空 `204`。没有其他匹配规则时模型回落 U。
+## 管理全局目录
 
-写入需管理员身份并通过 cookie 会话的同源校验。路径 ID 是固定的规范 ID；别名与规范 ID 共用唯一命名空间。路径段需进行 URL 编码。档位接受 S/A/B/C/U，名称长度上限为 96 字节，使用小写规范拼写。非法输入返回 400，名称冲突返回 409，删除不存在的模型返回 404。旧 Host 未实现管理接口时，Web 将 404/405 显示为功能不可用，既有只读试查继续工作。
+启用 `admin-control`，使用管理员身份访问。管理列表展示存储档，成员例外和通配符对实际分级的影响请用领题身份试查。
 
-### Pending models and member exceptions
+| 方法与路径 | 请求及结果 |
+| --- | --- |
+| `GET /api/admin/model-tiers` | 返回 `{"models":[{"model_id":"lab-prover","tier":"B","aliases":["lab"],"version":"72"}]}`。 |
+| `PUT /api/admin/model-tiers/{model_id}?version=new` | 创建。请求 `{"tier":"B","aliases":["lab"]}`，返回含版本的单条记录。 |
+| `PUT /api/admin/model-tiers/{model_id}?version=72` | 用开始编辑时的版本整体替换档位和别名，返回新版本。 |
+| `DELETE /api/admin/model-tiers/{model_id}?version=72` | 同时删除全局记录和别名，成功返回 204。 |
 
-`step-5`, `step-5-preview`, and `glm-5.4` are listed as U pending Host evaluation;
-listing a model is not a benchmark endorsement. `gpt-6.2astra` is an exact spelling
-alias, not a prefix rule. Agents must read `get_model_tiers` and report their actual
-model rather than substituting a stronger catalog name.
+路径中的规范 ID 按单个 URL 段编码。档位限 S/A/B/C/U。ID 与别名共享名称空间，别名直接指向规范 ID。缺少版本返回 400，过期版本、重复创建和名称冲突返回 409。保留草稿并重新读取，核对差异后再编辑。重建同名模型也会生成新版本。
 
-成员精确规则和有序通配符在首次启动时从旧环境变量导入 PostgreSQL，与模型目录一起加载。成员规则按已认证成员 ID 生效，不改写历史贡献归属。管理 API 只修改全局目录，拒绝将成员规则引用的规范 ID 重新分配为别名。详见[迁移与回滚](OPERATIONS_AND_DEPLOYMENT.md#模型目录迁移与回滚)。
+仅改别名或按原档重存会保留来源。新增或显式改档产生全局精确覆盖，改回旧档仍属精确覆盖。删除不会清除成员例外、通配符或独立的文件规则。成员精确名称在移除推理后缀前匹配，即使全局项已删除。未匹配时回落 U。
+
+## 运行时更新模型分级
+
+首次启动导入环境基线。全局用 `PROOFMESH_RUST_TIER_OVERRIDES=lab-prover=A;lab-flash-*=C`，成员用 `PROOFMESH_RUST_MEMBER_TIER_OVERRIDES=alice:lab-new=A|lab-fast=B`。配置 `PROOFMESH_RUST_MODEL_TIER_OVERRIDES_FILE` 后，Rust Host 启动和管理重载时读取同一个 UTF-8 JSON 文件（普通文件，最多 1 MiB）。例如：
+
+```json
+{
+  "global": {"lab-new": "B", "lab-fast-*": "B", "lab-*": "C"},
+  "members": {"alice": {"lab-new": "A"}}
+}
+```
+
+- 两节均可省略，也可使用旧版扁平全局映射 `{"lab-*":"B"}`。档位限 S/A/B/C，沿用环境变量的规范化与别名。拒绝重复键、规范化后重复的模型和目录中不存在且带 effort 后缀的精确键。成员 ID 区分大小写，匹配 `[A-Za-z0-9][A-Za-z0-9._-]{0,31}`，最多 1024 名成员，仅接受精确模型。
+- 重载仅替换数据库中的文件层。同一作用域同键以文件为准。先查本人精确规则，再查全局精确规则，最后按文件、环境的顺序查全局通配符（`*`、`?`），各自按声明顺序取首个命中。其后回退到数据库基础目录和未知档 U。示例中 alice 得到 A，其他成员和匿名查询得到 B。
+- 删除文件中的条目并重载即可撤销该条覆盖。`{}` 撤销全部文件覆盖。空白、缺失或非法文件会使重载失败并保留旧版。HTTP、MCP、预览和领取各自在一次操作中使用同一快照。已发租约和历史署名保持原值。
+
+触发方式见[运维步骤](OPERATIONS_AND_DEPLOYMENT.md#模型分级热重载)。旧 Host 的 SIGHUP 和通用 reload 已退役。

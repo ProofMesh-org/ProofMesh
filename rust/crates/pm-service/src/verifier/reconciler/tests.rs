@@ -4,17 +4,20 @@ use pm_domain::{
     DecompositionVerificationContext, DeliveryVerificationCandidate, LeafDependencyStatement,
     LeafVerificationContext, ReserveExternalJobOutcome,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 #[derive(Default)]
 struct MemState {
+    other_fragment_bytes: usize,
     leaf: Option<LeafVerificationContext>,
     shared_children: Vec<LeafDependencyStatement>,
     jobs: HashMap<String, ExternalVerificationJobRecord>,
+    fail_commit_job_ids: HashSet<String>,
     committed_nodes: Vec<String>,
     committed_decomps: Vec<CommitDecompositionRequest>,
     touched_jobs: Vec<String>,
+    replan_resends: HashMap<String, f64>,
     aborted_jobs: Vec<String>,
     deliveries: Vec<DeliveryVerificationCandidate>,
     delivery_outcomes: HashMap<(String, String), (String, String)>,
@@ -26,6 +29,10 @@ struct MemRepo(Arc<Mutex<MemState>>);
 
 #[async_trait]
 impl ExternalVerifierRepository for MemRepo {
+    async fn task_other_fragment_bytes(&self, _: &str, _: &[String]) -> Result<usize, DataError> {
+        Ok(self.0.lock().unwrap().other_fragment_bytes)
+    }
+
     async fn load_leaf_verification_context(
         &self,
         node_id: &str,
@@ -109,12 +116,16 @@ impl ExternalVerifierRepository for MemRepo {
             });
         }
         if let Some(leaf) = state.leaf.as_mut().filter(|l| l.node_id == req.node_id) {
-            if let Some(max) = leaf.max_verify_attempts {
-                if leaf.verify_attempts_used >= max {
-                    return Err(DataError::Conflict("max_verify_attempts exhausted".into()));
+            if req.operation == "verify_draft" {
+                if let Some(max) = leaf.max_verify_attempts {
+                    if leaf.verify_attempts_used >= max {
+                        return Err(DataError::Conflict("max_verify_attempts exhausted".into()));
+                    }
                 }
             }
-            leaf.verify_attempts_used += 1;
+            if req.operation == "verify_draft" {
+                leaf.verify_attempts_used += 1;
+            }
         }
         let rec = ExternalVerificationJobRecord {
             job_id: req.job_id.clone(),
@@ -147,6 +158,26 @@ impl ExternalVerifierRepository for MemRepo {
         })
     }
 
+    async fn replace_decomposition_plan(
+        &self,
+        job: &ExternalVerificationJobRecord,
+        request_id: &str,
+        request_json: &str,
+        payload_json: &str,
+        now: f64,
+    ) -> Result<Option<ExternalVerificationJobRecord>, DataError> {
+        let mut state = self.0.lock().unwrap();
+        let stored = state.jobs.get_mut(&job.job_id).unwrap();
+        if !stored.pending || stored.verifier_request_json != job.verifier_request_json {
+            return Ok(None);
+        }
+        stored.verifier_request_id = request_id.into();
+        stored.verifier_request_json = request_json.into();
+        stored.payload_json = payload_json.into();
+        stored.updated_at = now;
+        Ok(Some(stored.clone()))
+    }
+
     async fn attach_external_job_request(
         &self,
         job_id: &str,
@@ -171,10 +202,12 @@ impl ExternalVerifierRepository for MemRepo {
         _lease_epoch: i32,
     ) -> Result<(), DataError> {
         let mut state = self.0.lock().unwrap();
-        if state.jobs.remove(job_id).is_some() {
+        if let Some(job) = state.jobs.remove(job_id) {
             state.aborted_jobs.push(job_id.to_owned());
             if let Some(leaf) = state.leaf.as_mut().filter(|l| l.node_id == node_id) {
-                leaf.verify_attempts_used = (leaf.verify_attempts_used - 1).max(0);
+                if job.operation == "verify_draft" {
+                    leaf.verify_attempts_used = (leaf.verify_attempts_used - 1).max(0);
+                }
             }
         }
         Ok(())
@@ -189,9 +222,9 @@ impl ExternalVerifierRepository for MemRepo {
 
     async fn list_pending_external_jobs(
         &self,
-        _limit: i64,
+        limit: i64,
     ) -> Result<Vec<ExternalVerificationJobRecord>, DataError> {
-        Ok(self
+        let mut pending: Vec<ExternalVerificationJobRecord> = self
             .0
             .lock()
             .unwrap()
@@ -199,7 +232,14 @@ impl ExternalVerifierRepository for MemRepo {
             .values()
             .filter(|j| j.pending)
             .cloned()
-            .collect())
+            .collect();
+        pending.sort_by(|a, b| {
+            a.updated_at
+                .total_cmp(&b.updated_at)
+                .then_with(|| a.job_id.cmp(&b.job_id))
+        });
+        pending.truncate(limit.clamp(1, 256) as usize);
+        Ok(pending)
     }
 
     async fn touch_external_job(&self, job_id: &str, now: f64) -> Result<(), DataError> {
@@ -211,21 +251,85 @@ impl ExternalVerifierRepository for MemRepo {
         Ok(())
     }
 
+    async fn claim_replan_resend(
+        &self,
+        job: &ExternalVerificationJobRecord,
+        now: f64,
+        cutoff: f64,
+    ) -> Result<bool, DataError> {
+        let mut state = self.0.lock().unwrap();
+        let current = &state.jobs[&job.job_id];
+        if !current.pending || !current.verifier_request_id.starts_with("pending-") {
+            return Ok(false);
+        }
+        let last = state
+            .replan_resends
+            .entry(job.job_id.clone())
+            .or_insert(job.created_at);
+        if *last >= cutoff {
+            return Ok(false);
+        }
+        *last = now;
+        Ok(true)
+    }
+
+    async fn expire_missing_replan_job(
+        &self,
+        job: &ExternalVerificationJobRecord,
+        cutoff: f64,
+        result_json: &str,
+        now: f64,
+    ) -> Result<Option<ExternalVerificationJobRecord>, DataError> {
+        let mut state = self.0.lock().unwrap();
+        let last = state
+            .replan_resends
+            .get(&job.job_id)
+            .copied()
+            .unwrap_or(job.created_at);
+        let current = state.jobs.get_mut(&job.job_id).unwrap();
+        if current.pending
+            && current.verifier_request_id.starts_with("pending-")
+            && current.verifier_request_json == job.verifier_request_json
+            && last < cutoff
+        {
+            current.status = "DONE".into();
+            current.pending = false;
+            current.result_json = Some(result_json.into());
+            current.updated_at = now;
+        }
+        Ok(Some(current.clone()))
+    }
+
     async fn complete_external_job(
         &self,
         job_id: &str,
+        expected_request_json: &str,
         result_json: &str,
+        refund_verify_attempt: bool,
         now: f64,
     ) -> Result<Option<ExternalVerificationJobRecord>, DataError> {
         let mut state = self.0.lock().unwrap();
         let Some(job) = state.jobs.get_mut(job_id) else {
             return Ok(None);
         };
+        if !job.pending || job.verifier_request_json != expected_request_json {
+            return Ok(Some(job.clone()));
+        }
         job.status = "DONE".into();
         job.pending = false;
         job.result_json = Some(result_json.to_owned());
         job.updated_at = now;
-        Ok(Some(job.clone()))
+        let settled = job.clone();
+        if refund_verify_attempt && settled.operation == "verify_draft" {
+            if let Some(leaf) = state
+                .leaf
+                .as_mut()
+                .filter(|l| l.node_id == settled.node_id && l.lease_epoch == settled.lease_epoch)
+            {
+                leaf.verify_attempts_used = (leaf.verify_attempts_used - 1).max(0);
+            }
+        }
+        Ok(Some(settled))
     }
 
     async fn commit_verified_proof_and_complete_job(
@@ -237,6 +341,11 @@ impl ExternalVerifierRepository for MemRepo {
         now: f64,
     ) -> Result<ExternalVerificationJobRecord, DataError> {
         let mut state = self.0.lock().unwrap();
+        if state.fail_commit_job_ids.contains(job_id) {
+            return Err(DataError::Query(format!(
+                "injected commit failure for {job_id}"
+            )));
+        }
         if let Some(existing) = state.jobs.get(job_id) {
             if !existing.pending {
                 return Ok(existing.clone());
@@ -275,12 +384,18 @@ impl ExternalVerifierRepository for MemRepo {
         &self,
         commit_req: &CommitDecompositionRequest,
         job_id: &str,
+        expected_request_json: &str,
         _verifier_worker_id: Option<&str>,
         now: f64,
     ) -> Result<ExternalVerificationJobRecord, DataError> {
         let mut state = self.0.lock().unwrap();
+        if state.fail_commit_job_ids.contains(job_id) {
+            return Err(DataError::Query(format!(
+                "injected commit failure for {job_id}"
+            )));
+        }
         if let Some(existing) = state.jobs.get(job_id) {
-            if !existing.pending {
+            if !existing.pending || existing.verifier_request_json != expected_request_json {
                 return Ok(existing.clone());
             }
         }
@@ -417,9 +532,11 @@ impl ExternalVerifierRepository for MemRepo {
                         || (d.dispatch_state == "pending_dispatch"
                             && build_tier.is_none_or(|tier| d.work_spec["build_tier"] == tier)
                             && d.bench_enabled
-                            && d.review_status == "pending"
                             && d.work_version == d.current_work_version
-                            && matches!(d.work_status.as_str(), "SUBMITTED" | "ACCEPTED")))
+                            && matches!(
+                                (d.review_status.as_str(), d.work_status.as_str()),
+                                ("pending", "SUBMITTED") | ("accepted", "ACCEPTED")
+                            )))
             })
             .cloned()
             .collect())
@@ -487,7 +604,10 @@ impl ExternalVerifierRepository for MemRepo {
     }
 }
 
+mod replan;
+
 struct FakeApi {
+    draft: Option<TrustedJobStatus>,
     trusted_enabled: bool,
     trusted_status: Mutex<Result<TrustedJobStatus, DomainError>>,
     trusted_enqueues: Mutex<Vec<String>>,
@@ -502,6 +622,7 @@ impl FakeApi {
         trusted_status: Result<TrustedJobStatus, DomainError>,
     ) -> Arc<Self> {
         Arc::new(Self {
+            draft: None,
             trusted_enabled,
             trusted_status: Mutex::new(trusted_status),
             trusted_enqueues: Mutex::new(vec![]),
@@ -514,6 +635,10 @@ impl FakeApi {
 
 #[async_trait]
 impl ExternalVerifierApi for FakeApi {
+    fn supports_draft(&self) -> bool {
+        self.draft.is_some()
+    }
+
     fn trusted_scope(&self) -> Option<(&str, &str)> {
         self.trusted_enabled.then_some(("lean4:l1", "lean436"))
     }
@@ -551,6 +676,11 @@ impl ExternalVerifierApi for FakeApi {
         &self,
         _request: &VerifierRequestEnvelope,
     ) -> Result<TrustedJobStatus, DomainError> {
+        if _request.capability == "lean4:l1-draft" {
+            if let Some(status) = &self.draft {
+                return Ok(status.clone());
+            }
+        }
         self.trusted_status.lock().unwrap().clone()
     }
 }
@@ -723,7 +853,60 @@ async fn implicit_retryable_failure_allows_clean_resubmission_and_404_terminates
         .unwrap();
     assert_ne!(retry.job_id, first.job_id);
     assert!(retry.pending);
+    let replay = bridge
+        .dispatch_mcp_proof(sample_dispatch("submit_proof", None, &"d".repeat(64)))
+        .await
+        .unwrap();
+    assert_eq!(replay.job_id, retry.job_id);
     assert_eq!(api.trusted_enqueues.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn implicit_draft_reuses_the_latest_retry_across_restarts_and_rechecks_access() {
+    let repo = MemRepo::default();
+    repo.0.lock().unwrap().leaf = Some(LeafVerificationContext {
+        max_verify_attempts: Some(1),
+        ..sample_leaf()
+    });
+    let api = FakeApi::new(true, Ok(TrustedJobStatus::Exhausted));
+    let bridge = ExternalVerifierBridge::new(repo.clone(), api.clone());
+    let input = sample_dispatch("verify_draft", None, &"e".repeat(64));
+    let mut current = bridge.dispatch_mcp_proof(input.clone()).await.unwrap();
+    for _ in 0..2 {
+        let failed = bridge
+            .poll_mcp_job(&current.job_id, 100.0)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!failed.pending);
+        let retry = bridge.dispatch_mcp_proof(input.clone()).await.unwrap();
+        assert_ne!(retry.job_id, current.job_id);
+        current = retry;
+    }
+    *api.trusted_status.lock().unwrap() = Ok(TrustedJobStatus::Pending {
+        state: "queued".into(),
+    });
+    let restarted = ExternalVerifierBridge::new(repo.clone(), api.clone());
+    let replay = restarted.dispatch_mcp_proof(input.clone()).await.unwrap();
+    assert_eq!(replay.job_id, current.job_id);
+    assert_eq!(replay.submission_id, current.submission_id);
+    assert_eq!(api.trusted_enqueues.lock().unwrap().len(), 3);
+
+    // Passing the first job's visibility check does not authorize a later one.
+    repo.0
+        .lock()
+        .unwrap()
+        .jobs
+        .get_mut(&current.job_id)
+        .unwrap()
+        .authenticated_member = Some("other".into());
+    assert!(matches!(
+        restarted.dispatch_mcp_proof(input).await,
+        Err(DomainError::Forbidden(_))
+    ));
+    let state = repo.0.lock().unwrap();
+    assert_eq!(state.jobs.len(), 3);
+    assert_eq!(state.leaf.as_ref().unwrap().verify_attempts_used, 1);
 }
 
 #[tokio::test]
@@ -759,6 +942,7 @@ async fn verify_draft_routes_through_unified_l1_draft_and_never_commits() {
             failure_class: None,
             detail: None,
             worker_id: Some("draft-112233445566".into()),
+            peak_rss_mb: None,
         }),
     );
     let bridge = ExternalVerifierBridge::new(repo.clone(), api.clone());
@@ -804,6 +988,7 @@ async fn verify_draft_routes_through_unified_l1_draft_and_never_commits() {
         failure_class: Some("proof_rejected".into()),
         detail: Some("/tmp/proof.lean:8:4: error: type mismatch\n  expected Nat".into()),
         worker_id: Some("draft-112233445566".into()),
+        peak_rss_mb: None,
     });
     let rejected_job = bridge
         .dispatch_mcp_proof(sample_dispatch(
@@ -851,6 +1036,15 @@ async fn verify_draft_routes_through_unified_l1_draft_and_never_commits() {
 
 #[tokio::test]
 async fn v4_delivery_reconciler_anchors_work_spec_skips_stale_and_defers_with_rotation() {
+    reconcile_delivery_after_outage(false).await;
+}
+
+#[tokio::test]
+async fn v4_delivery_accepted_during_outage_dispatches_once_after_recovery() {
+    reconcile_delivery_after_outage(true).await;
+}
+
+async fn reconcile_delivery_after_outage(accept_during_outage: bool) {
     let spec = json!({
         "frozen_statement": "theorem demo : 2 + 2 = 4",
         "imports": ["Init"],
@@ -904,6 +1098,7 @@ async fn v4_delivery_reconciler_anchors_work_spec_skips_stale_and_defers_with_ro
 
     // When verifier is down, stale is skipped, forged is rejected/skipped, and valid rotates/defers.
     let down_api = Arc::new(FakeApi {
+        draft: None,
         trusted_enabled: true,
         trusted_status: Mutex::new(Ok(TrustedJobStatus::Pending {
             state: "queued".into(),
@@ -936,6 +1131,19 @@ async fn v4_delivery_reconciler_anchors_work_spec_skips_stale_and_defers_with_ro
         vec![("alpha".into(), "del-1".into())]
     );
 
+    // Manual review finishes during the outage, before the first successful enqueue.
+    if accept_during_outage {
+        let mut state = repo.0.lock().unwrap();
+        let delivery = state
+            .deliveries
+            .iter_mut()
+            .find(|d| d.delivery_id == "del-1")
+            .unwrap();
+        assert_eq!(delivery.dispatch_state, "pending_dispatch");
+        delivery.review_status = "accepted".into();
+        delivery.work_status = "ACCEPTED".into();
+    }
+
     // Once verifier recovers, pass 1 dispatches valid delivery, pass 2 marks verified.
     let up_api = FakeApi::new(
         true,
@@ -947,9 +1155,11 @@ async fn v4_delivery_reconciler_anchors_work_spec_skips_stale_and_defers_with_ro
             receipt_json: json!({"outcome":"passed","trusted":true}),
         }),
     );
-    let bridge_up = ExternalVerifierBridge::new(repo.clone(), up_api);
+    let bridge_up = ExternalVerifierBridge::new(repo.clone(), up_api.clone());
     assert_eq!(bridge_up.reconcile_delivery_verifications().await, 1);
     assert_eq!(bridge_up.reconcile_delivery_verifications().await, 1);
+    assert_eq!(bridge_up.reconcile_delivery_verifications().await, 0);
+    assert_eq!(up_api.trusted_enqueues.lock().unwrap().len(), 1);
     assert_eq!(
         repo.0
             .lock()
@@ -965,6 +1175,7 @@ async fn trusted_reservation_waits_for_ack_and_recovers_if_ack_was_lost() {
     let repo = MemRepo::default();
     repo.0.lock().unwrap().leaf = Some(sample_leaf());
     let api = Arc::new(FakeApi {
+        draft: None,
         trusted_enabled: true,
         trusted_status: Mutex::new(Err(DomainError::NotFound("not yet enqueued".into()))),
         trusted_enqueues: Mutex::new(vec![]),
@@ -1069,6 +1280,197 @@ fn sample_decomp_input(
     }
 }
 
+fn selected_api() -> Arc<FakeApi> {
+    let mut api = FakeApi::new(
+        true,
+        Ok(TrustedJobStatus::Pending {
+            state: "queued".into(),
+        }),
+    );
+    Arc::get_mut(&mut api).unwrap().draft = Some(TrustedJobStatus::DraftCompleted {
+        outcome: "passed".into(),
+        failure_class: None,
+        detail: None,
+        worker_id: None,
+        peak_rss_mb: None,
+    });
+    api
+}
+
+fn formal_result(pass: bool) -> TrustedJobStatus {
+    TrustedJobStatus::Completed {
+        outcome: if pass { "passed" } else { "failed" }.into(),
+        verified: pass,
+        trusted: true,
+        failure_class: None,
+        receipt_json: json!({}),
+    }
+}
+
+#[tokio::test]
+async fn auto_close_replays_selection_after_restart_and_checks_version() {
+    for changed in [false, true] {
+        let repo = MemRepo::default();
+        repo.0.lock().unwrap().leaf = Some(sample_leaf());
+        let api = selected_api();
+        let input = sample_decomp_input("submit_skeleton", Some("sk-auto"), &"c".repeat(64));
+        let bridge = ExternalVerifierBridge::new(repo.clone(), api.clone())
+            .with_glue_inline_wait(Duration::ZERO);
+        assert!(matches!(
+            bridge.dispatch_mcp_decomposition(input.clone()).await,
+            Err(DomainError::ServiceUnavailable(_))
+        ));
+        {
+            let state = repo.0.lock().unwrap();
+            assert!(state.committed_decomps.is_empty());
+            let job = state.jobs.values().next().unwrap();
+            assert_eq!(job.request_digest, input.request_digest);
+            let selection: Value = serde_json::from_str(&job.payload_json).unwrap();
+            assert_eq!(
+                selection["original"]["glue_proof"],
+                input.commit_req.glue_proof
+            );
+            assert_eq!(
+                selection["auto_close"][0],
+                input.commit_req.children[0].node_id
+            );
+        }
+        let sent = api.enqueued_payloads.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].request.capability, "lean4:l1-draft");
+        assert!(!sent[0].allow_sorry);
+        assert_eq!(sent[1].request.bench_id, "lean4-proof");
+        assert!(!sent[1].signatures[0].contains("micro_"));
+        if changed {
+            repo.0.lock().unwrap().leaf.as_mut().unwrap().node_version += 1;
+        }
+        let restarted = FakeApi::new(true, Ok(formal_result(true)));
+        let bridge = ExternalVerifierBridge::new(repo.clone(), restarted.clone());
+        let result = bridge.dispatch_mcp_decomposition(input.clone()).await;
+        if changed {
+            assert!(matches!(result, Err(DomainError::Conflict(_))));
+            assert!(repo.0.lock().unwrap().committed_decomps.is_empty());
+        } else {
+            assert!(matches!(result, Ok(McpDecompositionOutcome::Committed(_))));
+            let replay = bridge.dispatch_mcp_decomposition(input).await.unwrap();
+            assert!(matches!(replay, McpDecompositionOutcome::Committed(o) if o.replayed));
+            let state = repo.0.lock().unwrap();
+            assert_eq!(state.committed_decomps.len(), 1);
+            let committed = &state.committed_decomps[0];
+            assert!(committed.children.is_empty());
+            let rebuilt = assemble_leaf_obligation(
+                &sample_leaf(),
+                &committed.glue_proof,
+                &committed.glue_helpers,
+                Some(&committed.parent_imports),
+            )
+            .unwrap();
+            assert_eq!(rebuilt.source, sent[1].source);
+        }
+        assert!(restarted.trusted_enqueues.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn auto_close_draft_false_positive_requires_fresh_original_verdict() {
+    let repo = MemRepo::default();
+    repo.0.lock().unwrap().leaf = Some(sample_leaf());
+    let api = selected_api();
+    *api.trusted_status.lock().unwrap() = Ok(formal_result(false));
+    let bridge = ExternalVerifierBridge::new(repo.clone(), api.clone())
+        .with_glue_inline_wait(Duration::ZERO);
+    let input = sample_decomp_input("submit_skeleton", Some("sk-false"), &"d".repeat(64));
+    assert!(matches!(
+        bridge.dispatch_mcp_decomposition(input.clone()).await,
+        Err(DomainError::ServiceUnavailable(_))
+    ));
+    assert!(repo.0.lock().unwrap().committed_decomps.is_empty());
+    let sent = api.enqueued_payloads.lock().unwrap().clone();
+    assert_eq!(sent.len(), 3);
+    assert_ne!(sent[1].request.request_id, sent[2].request.request_id);
+    assert!(sent[2].signatures[0].contains("micro_"));
+    *api.trusted_status.lock().unwrap() = Ok(formal_result(true));
+    bridge
+        .dispatch_mcp_decomposition(input.clone())
+        .await
+        .unwrap();
+    let state = repo.0.lock().unwrap();
+    let committed = &state.committed_decomps[0];
+    assert_eq!(committed.children.len(), 1);
+    assert_eq!(committed.glue_proof, input.commit_req.glue_proof);
+    assert!(committed.glue_helpers.is_empty());
+}
+
+#[tokio::test]
+async fn auto_close_keeps_shared_and_parent_hypotheses_out_of_drafts() {
+    let repo = MemRepo::default();
+    let mut leaf = sample_leaf();
+    leaf.deps.push(LeafDependencyStatement {
+        node_id: "parentDep".into(),
+        statement: "1 ≤ 2".into(),
+        imports: vec![],
+    });
+    repo.0.lock().unwrap().leaf = Some(leaf);
+    repo.0
+        .lock()
+        .unwrap()
+        .shared_children
+        .push(LeafDependencyStatement {
+            node_id: "shared".into(),
+            statement: "3 < 5".into(),
+            imports: vec![],
+        });
+    let api = selected_api();
+    let bridge = ExternalVerifierBridge::new(repo.clone(), api.clone())
+        .with_glue_inline_wait(Duration::ZERO);
+    let mut input = sample_decomp_input("submit_refinement", Some("ref-shared"), &"f".repeat(64));
+    input.commit_req.shared_child_ids = vec!["shared".into()];
+    input.commit_req.glue_helpers = "theorem inGlue : True := trivial".into();
+    assert!(matches!(
+        bridge.dispatch_mcp_decomposition(input.clone()).await,
+        Err(DomainError::ServiceUnavailable(_))
+    ));
+    let sent = api.enqueued_payloads.lock().unwrap().clone();
+    assert_eq!(sent.len(), 2);
+    for name in ["inGlue", "shared", "parentDep"] {
+        assert!(!sent[0].source.contains(name));
+        assert!(sent[1].source.contains(name));
+    }
+    assert_eq!(sent[1].request.bench_id, "lean4-proof");
+    repo.0.lock().unwrap().shared_children.clear();
+    *api.trusted_status.lock().unwrap() = Ok(formal_result(true));
+    assert!(matches!(
+        bridge.dispatch_mcp_decomposition(input).await,
+        Err(DomainError::Conflict(_))
+    ));
+    let state = repo.0.lock().unwrap();
+    assert!(state.committed_decomps.is_empty());
+    assert!(!state.jobs.values().next().unwrap().pending);
+}
+
+#[tokio::test]
+async fn auto_close_draft_timeout_preserves_original_obligation() {
+    let repo = MemRepo::default();
+    repo.0.lock().unwrap().leaf = Some(sample_leaf());
+    let mut api = FakeApi::new(true, Ok(formal_result(true)));
+    Arc::get_mut(&mut api).unwrap().draft = Some(TrustedJobStatus::Pending {
+        state: "queued".into(),
+    });
+    let bridge = ExternalVerifierBridge::new(repo.clone(), api.clone());
+    let input = sample_decomp_input("submit_skeleton", Some("sk-slow"), &"e".repeat(64));
+    bridge
+        .dispatch_mcp_decomposition(input.clone())
+        .await
+        .unwrap();
+    let state = repo.0.lock().unwrap();
+    assert_eq!(
+        state.committed_decomps[0].glue_proof,
+        input.commit_req.glue_proof
+    );
+    assert_eq!(state.committed_decomps[0].children.len(), 1);
+    assert_eq!(api.enqueued_payloads.lock().unwrap().len(), 2);
+}
+
 #[tokio::test]
 async fn decomposition_commits_on_trusted_pass_and_replays_after_decomposed() {
     let repo = MemRepo::default();
@@ -1165,6 +1567,40 @@ async fn decomposition_rejects_broken_glue_with_diagnostics_without_committing()
         repo.0.lock().unwrap().leaf.as_ref().unwrap().status,
         "LEASED"
     );
+}
+
+#[tokio::test]
+async fn implicit_refinement_replays_the_successful_retry_after_parent_settlement() {
+    let repo = MemRepo::default();
+    repo.0.lock().unwrap().leaf = Some(sample_leaf());
+    let api = FakeApi::new(true, Ok(TrustedJobStatus::Exhausted));
+    let bridge = ExternalVerifierBridge::new(repo.clone(), api.clone())
+        .with_glue_inline_wait(Duration::ZERO);
+    let input = sample_decomp_input("submit_refinement", None, &"f".repeat(64));
+    let err = bridge
+        .dispatch_mcp_decomposition(input.clone())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, DomainError::ServiceUnavailable(ref m) if m.contains("infrastructure")));
+    *api.trusted_status.lock().unwrap() = Ok(TrustedJobStatus::Completed {
+        outcome: "passed".into(),
+        trusted: true,
+        failure_class: None,
+        verified: true,
+        receipt_json: json!({"outcome": "passed", "trusted": true}),
+    });
+    for replayed in [false, true] {
+        let result = bridge
+            .dispatch_mcp_decomposition(input.clone())
+            .await
+            .unwrap();
+        let McpDecompositionOutcome::Committed(outcome) = result else {
+            panic!("expected committed outcome, got {result:?}");
+        };
+        assert_eq!(outcome.replayed, replayed);
+    }
+    assert_eq!(api.trusted_enqueues.lock().unwrap().len(), 2);
+    assert_eq!(repo.0.lock().unwrap().committed_decomps.len(), 1);
 }
 
 #[tokio::test]
@@ -1351,6 +1787,7 @@ async fn decomposition_inline_wait_caps_total_budget_and_preserves_job_id() {
     let repo = MemRepo::default();
     repo.0.lock().unwrap().leaf = Some(sample_leaf());
     let api = Arc::new(FakeApi {
+        draft: None,
         trusted_enabled: true,
         trusted_status: Mutex::new(Ok(TrustedJobStatus::Pending {
             state: "queued".into(),
@@ -1385,4 +1822,556 @@ async fn decomposition_inline_wait_caps_total_budget_and_preserves_job_id() {
         }
         other => panic!("expected ServiceUnavailable with job_id, got {other:?}"),
     }
+}
+
+fn sample_pending_job(
+    job_id: &str,
+    operation: &str,
+    request_id: &str,
+    payload_json: &str,
+    updated_at: f64,
+) -> ExternalVerificationJobRecord {
+    let req = VerifierRequestEnvelope {
+        schema_version: 1,
+        request_id: request_id.into(),
+        project_id: "t-1".into(),
+        bench_id: if operation == "submit_proof" {
+            "lean4-proof".into()
+        } else {
+            "lean4-glue".into()
+        },
+        manifest_version: "1".into(),
+        work_id: "n-1".into(),
+        work_version: 1,
+        delivery_id: job_id.into(),
+        capability: "lean4:l1".into(),
+        environment_id: "lean436".into(),
+        content_sha256: "a".repeat(64),
+    };
+    ExternalVerificationJobRecord {
+        job_id: job_id.into(),
+        operation: operation.into(),
+        node_id: "n-1".into(),
+        task_id: "t-1".into(),
+        node_version: 1,
+        lease_epoch: 2,
+        agent_id: "Ada:1".into(),
+        member_id: "Ada".into(),
+        authenticated_member: Some("Ada".into()),
+        instance_session: None,
+        submission_id: format!("sub-{job_id}"),
+        explicit_submission: true,
+        request_digest: "b".repeat(64),
+        payload_json: payload_json.into(),
+        verifier_target: "trusted".into(),
+        verifier_request_id: request_id.into(),
+        verifier_request_json: serde_json::to_string(&req).unwrap(),
+        status: "QUEUED".into(),
+        pending: true,
+        result_json: None,
+        created_at: 100.0,
+        updated_at,
+    }
+}
+
+#[tokio::test]
+async fn corrupt_payload_json_completes_as_terminal_non_retryable_fault() {
+    let repo = MemRepo::default();
+    repo.0.lock().unwrap().leaf = Some(sample_leaf());
+
+    let jobs = [
+        sample_pending_job(
+            "vj_00000000000000000000000000000001",
+            "submit_proof",
+            "pmjob-proof-corrupt",
+            "{not valid json",
+            100.0,
+        ),
+        sample_pending_job(
+            "vj_00000000000000000000000000000002",
+            "submit_refinement",
+            "pmjob-ref-corrupt",
+            "{}",
+            101.0,
+        ),
+        sample_pending_job(
+            "vj_00000000000000000000000000000003",
+            "submit_skeleton",
+            "pmjob-skel-corrupt",
+            "not-json-at-all",
+            102.0,
+        ),
+        sample_pending_job(
+            "vj_00000000000000000000000000000004",
+            "submit_skeleton",
+            "pminline-corrupt-pass",
+            "{corrupt inline plan",
+            103.0,
+        ),
+    ];
+    {
+        let mut state = repo.0.lock().unwrap();
+        for job in &jobs {
+            state.jobs.insert(job.job_id.clone(), job.clone());
+        }
+    }
+
+    let api = FakeApi::new(true, Ok(formal_result(true)));
+    let bridge = ExternalVerifierBridge::new(repo.clone(), api.clone());
+
+    let settled = bridge.reconcile_pending_mcp_jobs(110.0).await;
+    assert_eq!(settled, 4);
+    assert!(repo
+        .list_pending_external_jobs(64)
+        .await
+        .unwrap()
+        .is_empty());
+
+    // Also cover `settle_inline_plan` entered via `TrustedJobStatus::Exhausted`.
+    let exhausted_inline = sample_pending_job(
+        "vj_00000000000000000000000000000005",
+        "submit_refinement",
+        "pminline-corrupt-exhausted",
+        "{\"unexpected\":true}",
+        104.0,
+    );
+    repo.0
+        .lock()
+        .unwrap()
+        .jobs
+        .insert(exhausted_inline.job_id.clone(), exhausted_inline.clone());
+    *api.trusted_status.lock().unwrap() = Ok(TrustedJobStatus::Exhausted);
+    assert_eq!(bridge.reconcile_pending_mcp_jobs(112.0).await, 1);
+    assert!(repo
+        .list_pending_external_jobs(64)
+        .await
+        .unwrap()
+        .is_empty());
+
+    let state = repo.0.lock().unwrap();
+    assert!(state.committed_nodes.is_empty());
+    assert!(state.committed_decomps.is_empty());
+    for job_id in jobs
+        .iter()
+        .map(|j| j.job_id.as_str())
+        .chain(std::iter::once(exhausted_inline.job_id.as_str()))
+    {
+        let stored = state.jobs.get(job_id).unwrap();
+        assert!(!stored.pending, "job {job_id} must leave pending queue");
+        assert_eq!(stored.status, "DONE");
+        let result: Value = serde_json::from_str(stored.result_json.as_deref().unwrap()).unwrap();
+        assert_eq!(result["ok"], false);
+        assert_eq!(result["execution_class"], "CORRUPT_PAYLOAD");
+        assert_eq!(result["error_code"], "CORRUPT_PAYLOAD");
+        assert_eq!(result["retryable"], false);
+    }
+}
+
+#[tokio::test]
+async fn reconcile_pending_mcp_jobs_rotates_failing_jobs_to_prevent_head_of_line_starvation() {
+    let repo = MemRepo::default();
+    repo.0.lock().unwrap().leaf = Some(sample_leaf());
+
+    let valid_payload =
+        json!({"proof_body":"by decide","helpers":"","imports":["Mathlib"],"tokens":[1,2,3]})
+            .to_string();
+    {
+        let mut state = repo.0.lock().unwrap();
+        // Fill the entire LIMIT 64 window with older failing jobs (`updated_at = 100.0`).
+        for idx in 0..64 {
+            let job_id = format!("vj_{idx:032x}");
+            state.fail_commit_job_ids.insert(job_id.clone());
+            state.jobs.insert(
+                job_id.clone(),
+                sample_pending_job(
+                    &job_id,
+                    "submit_proof",
+                    &format!("pmjob-fail-{idx}"),
+                    &valid_payload,
+                    100.0,
+                ),
+            );
+        }
+        // Place two healthy jobs behind the 64 failing jobs (`updated_at = 105.0`).
+        for idx in 64..66 {
+            let job_id = format!("vj_{idx:032x}");
+            state.jobs.insert(
+                job_id.clone(),
+                sample_pending_job(
+                    &job_id,
+                    "submit_proof",
+                    &format!("pmjob-ok-{idx}"),
+                    &valid_payload,
+                    105.0,
+                ),
+            );
+        }
+    }
+
+    let api = FakeApi::new(true, Ok(formal_result(true)));
+    let bridge = ExternalVerifierBridge::new(repo.clone(), api);
+
+    // Sweep 1 hits the 64 failing jobs, touches every one past 105.0, and settles 0.
+    assert_eq!(bridge.reconcile_pending_mcp_jobs(110.0).await, 0);
+    {
+        let state = repo.0.lock().unwrap();
+        assert_eq!(state.touched_jobs.len(), 64);
+        for idx in 0..64 {
+            let job_id = format!("vj_{idx:032x}");
+            assert!(
+                state.jobs[&job_id].updated_at >= 110.0,
+                "failing job {job_id} must rotate past healthy jobs"
+            );
+        }
+    }
+
+    // Sweep 2 picks the two healthy jobs first (updated_at = 105.0 < 110.0) and settles both.
+    assert_eq!(bridge.reconcile_pending_mcp_jobs(111.0).await, 2);
+    {
+        let state = repo.0.lock().unwrap();
+        for idx in 64..66 {
+            let job_id = format!("vj_{idx:032x}");
+            assert!(
+                !state.jobs[&job_id].pending,
+                "healthy job {job_id} must not be starved"
+            );
+            assert_eq!(state.jobs[&job_id].status, "DONE");
+        }
+    }
+
+    // Even when the caller's clock does not advance (`now <= prev_updated_at`),
+    // failing jobs still strictly advance `updated_at` so healthy ties are never starved.
+    let same_ts_repo = MemRepo::default();
+    same_ts_repo.0.lock().unwrap().leaf = Some(sample_leaf());
+    {
+        let mut state = same_ts_repo.0.lock().unwrap();
+        for idx in 0..64 {
+            let job_id = format!("vj_{idx:032x}");
+            state.fail_commit_job_ids.insert(job_id.clone());
+            state.jobs.insert(
+                job_id.clone(),
+                sample_pending_job(
+                    &job_id,
+                    "submit_proof",
+                    &format!("pmjob-same-{idx}"),
+                    &valid_payload,
+                    200.0,
+                ),
+            );
+        }
+        let healthy_id = format!("vj_{:032x}", 0xff);
+        state.jobs.insert(
+            healthy_id.clone(),
+            sample_pending_job(
+                &healthy_id,
+                "submit_proof",
+                "pmjob-same-ok",
+                &valid_payload,
+                200.0,
+            ),
+        );
+    }
+    let same_ts_bridge = ExternalVerifierBridge::new(
+        same_ts_repo.clone(),
+        FakeApi::new(true, Ok(formal_result(true))),
+    );
+    assert_eq!(same_ts_bridge.reconcile_pending_mcp_jobs(200.0).await, 0);
+    assert_eq!(same_ts_bridge.reconcile_pending_mcp_jobs(200.0).await, 1);
+    assert!(!same_ts_repo.0.lock().unwrap().jobs[&format!("vj_{:032x}", 0xff)].pending);
+}
+
+#[test]
+fn commit_decomposition_request_deserializes_with_defaulted_optional_fields() {
+    let minimal_legacy_json = json!({
+        "operation": "submit_skeleton",
+        "parent_node_id": "n-1",
+        "agent_id": "Ada:1",
+        "member_key": "Ada",
+        "glue_proof": "by exact h1",
+        "lease_ttl_seconds": 1800.0,
+        "initial_activity_ttl_seconds": 600.0
+    })
+    .to_string();
+    let parsed: CommitDecompositionRequest = serde_json::from_str(&minimal_legacy_json).unwrap();
+    assert_eq!(parsed.operation, "submit_skeleton");
+    assert_eq!(parsed.parent_node_id, "n-1");
+    assert!(parsed.lease_epoch.is_none());
+    assert!(parsed.expected_version.is_none());
+    assert!(parsed.glue_helpers.is_empty());
+    assert!(parsed.parent_imports.is_empty());
+    assert!(parsed.children.is_empty());
+    assert!(parsed.shared_child_ids.is_empty());
+    assert!(parsed.keep_child_id.is_none());
+    assert!(parsed.keep_fallback.is_empty());
+    assert!(parsed.allowed_tiers.is_empty());
+    assert!(parsed.max_active_leases_per_member.is_none());
+    assert_eq!(parsed.input_tokens, 0);
+    assert_eq!(parsed.output_tokens, 0);
+    assert_eq!(parsed.total_tokens, 0);
+    assert!(parsed.submission_id.is_none());
+    assert!(parsed.request_digest.is_none());
+
+    // Truly corrupt / missing required identity fields still fail deserialization.
+    assert!(serde_json::from_str::<CommitDecompositionRequest>("{}").is_err());
+    assert!(serde_json::from_str::<CommitDecompositionRequest>("{broken").is_err());
+}
+
+#[tokio::test]
+async fn verify_draft_infra_fault_and_permanent_fault_refund_attempts_while_compiler_checked_and_submit_proof_do_not(
+) {
+    let cases: [(&str, Result<TrustedJobStatus, DomainError>, i32); 9] = [
+        (
+            "draft_env_fault",
+            Ok(TrustedJobStatus::DraftCompleted {
+                outcome: "infra_fault".into(),
+                failure_class: Some("environment".into()),
+                detail: Some("failed to create thread".into()),
+                worker_id: Some("w-1".into()),
+                peak_rss_mb: None,
+            }),
+            0,
+        ),
+        (
+            "draft_resource_limit",
+            Ok(TrustedJobStatus::DraftCompleted {
+                outcome: "infra_fault".into(),
+                failure_class: Some("resource_limit".into()),
+                detail: Some("oom".into()),
+                worker_id: Some("w-1".into()),
+                peak_rss_mb: None,
+            }),
+            0,
+        ),
+        (
+            "draft_timeout",
+            Ok(TrustedJobStatus::DraftCompleted {
+                outcome: "infra_fault".into(),
+                failure_class: Some("timeout".into()),
+                detail: Some("timed out".into()),
+                worker_id: Some("w-1".into()),
+                peak_rss_mb: None,
+            }),
+            0,
+        ),
+        (
+            "completed_infra_fault",
+            Ok(TrustedJobStatus::Completed {
+                outcome: "infra_fault".into(),
+                trusted: false,
+                failure_class: Some("environment".into()),
+                verified: false,
+                receipt_json: json!({"detail": "worker env fault"}),
+            }),
+            0,
+        ),
+        ("exhausted", Ok(TrustedJobStatus::Exhausted), 0),
+        (
+            "not_found_404",
+            Err(DomainError::NotFound("expired".into())),
+            0,
+        ),
+        (
+            "receipt_invalid",
+            Err(DomainError::Internal("bad signature".into())),
+            0,
+        ),
+        (
+            "draft_failed_compiler_checked",
+            Ok(TrustedJobStatus::DraftCompleted {
+                outcome: "failed".into(),
+                failure_class: None,
+                detail: Some("type mismatch".into()),
+                worker_id: Some("w-1".into()),
+                peak_rss_mb: None,
+            }),
+            1,
+        ),
+        (
+            "draft_passed_compiler_checked",
+            Ok(TrustedJobStatus::DraftCompleted {
+                outcome: "passed".into(),
+                failure_class: None,
+                detail: None,
+                worker_id: Some("w-1".into()),
+                peak_rss_mb: None,
+            }),
+            1,
+        ),
+    ];
+
+    for (label, status, expected_used) in cases {
+        let repo = MemRepo::default();
+        let mut leaf = sample_leaf();
+        leaf.max_verify_attempts = Some(1);
+        leaf.verify_attempts_used = 1;
+        repo.0.lock().unwrap().leaf = Some(leaf);
+        let job_id = format!("vj_{:032x}", 0x7630);
+        repo.0.lock().unwrap().jobs.insert(
+            job_id.clone(),
+            sample_pending_job(&job_id, "verify_draft", "pmjob-763", "{}", 100.0),
+        );
+        let api = FakeApi::new(true, status);
+        let bridge = ExternalVerifierBridge::new(repo.clone(), api);
+        let settled = bridge.poll_mcp_job(&job_id, 110.0).await.unwrap().unwrap();
+        assert!(!settled.pending, "{label}");
+        let used = repo
+            .0
+            .lock()
+            .unwrap()
+            .leaf
+            .as_ref()
+            .unwrap()
+            .verify_attempts_used;
+        assert_eq!(used, expected_used, "{label}");
+
+        // Replay must never double-refund even if a subsequent draft consumed an attempt.
+        repo.0
+            .lock()
+            .unwrap()
+            .leaf
+            .as_mut()
+            .unwrap()
+            .verify_attempts_used = 1;
+        let replayed = bridge.poll_mcp_job(&job_id, 111.0).await.unwrap().unwrap();
+        assert!(!replayed.pending, "{label} replay");
+        assert_eq!(
+            repo.0
+                .lock()
+                .unwrap()
+                .leaf
+                .as_ref()
+                .unwrap()
+                .verify_attempts_used,
+            1,
+            "{label} replay must not decrement"
+        );
+    }
+
+    // `submit_proof` infra fault must never decrement `verify_attempts_used` spent on prior drafts.
+    let repo = MemRepo::default();
+    let mut leaf = sample_leaf();
+    leaf.verify_attempts_used = 1;
+    repo.0.lock().unwrap().leaf = Some(leaf);
+    let job_id = format!("vj_{:032x}", 0x7631);
+    repo.0.lock().unwrap().jobs.insert(
+        job_id.clone(),
+        sample_pending_job(&job_id, "submit_proof", "pmjob-763-submit", "{}", 100.0),
+    );
+    let api = FakeApi::new(
+        true,
+        Ok(TrustedJobStatus::Completed {
+            outcome: "infra_fault".into(),
+            trusted: false,
+            failure_class: Some("environment".into()),
+            verified: false,
+            receipt_json: json!({"detail": "worker env fault"}),
+        }),
+    );
+    let bridge = ExternalVerifierBridge::new(repo.clone(), api);
+    let settled = bridge.poll_mcp_job(&job_id, 110.0).await.unwrap().unwrap();
+    assert!(!settled.pending);
+    assert_eq!(
+        repo.0
+            .lock()
+            .unwrap()
+            .leaf
+            .as_ref()
+            .unwrap()
+            .verify_attempts_used,
+        1
+    );
+
+    // Stale `verify_draft` infra fault from an older lease_epoch must not decrement the new lease.
+    let stale_repo = MemRepo::default();
+    let mut new_leaf = sample_leaf();
+    new_leaf.lease_epoch = 3;
+    new_leaf.verify_attempts_used = 1;
+    stale_repo.0.lock().unwrap().leaf = Some(new_leaf);
+    let stale_job_id = format!("vj_{:032x}", 0x7632);
+    let mut stale_job =
+        sample_pending_job(&stale_job_id, "verify_draft", "pmjob-stale", "{}", 100.0);
+    stale_job.lease_epoch = 2;
+    stale_repo
+        .0
+        .lock()
+        .unwrap()
+        .jobs
+        .insert(stale_job_id.clone(), stale_job);
+    let stale_api = FakeApi::new(
+        true,
+        Ok(TrustedJobStatus::DraftCompleted {
+            outcome: "infra_fault".into(),
+            failure_class: Some("environment".into()),
+            detail: Some("old epoch env fault".into()),
+            worker_id: None,
+            peak_rss_mb: None,
+        }),
+    );
+    let stale_bridge = ExternalVerifierBridge::new(stale_repo.clone(), stale_api);
+    let settled_stale = stale_bridge
+        .poll_mcp_job(&stale_job_id, 110.0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!settled_stale.pending);
+    assert_eq!(
+        stale_repo
+            .0
+            .lock()
+            .unwrap()
+            .leaf
+            .as_ref()
+            .unwrap()
+            .verify_attempts_used,
+        1
+    );
+}
+
+#[tokio::test]
+async fn auto_close_falls_back_when_rewritten_proof_exceeds_task_budget() {
+    let repo = MemRepo::default();
+    let leaf = sample_leaf();
+    let api = selected_api();
+    let input = sample_decomp_input("submit_skeleton", Some("sk-auto"), &"c".repeat(64));
+    let req = &input.commit_req;
+    let original = leaf.statement.len()
+        + req.glue_proof.len()
+        + req.glue_helpers.len()
+        + req
+            .children
+            .iter()
+            .map(|c| c.statement.len())
+            .sum::<usize>();
+    // The original fits by 100 bytes. Adding the inline helper and bindings
+    // consumes more than this slack even after removing the closed child.
+    {
+        let mut state = repo.0.lock().unwrap();
+        state.other_fragment_bytes = 2 * 1024 * 1024 - original - 100;
+        state.leaf = Some(leaf);
+    }
+    let bridge = ExternalVerifierBridge::new(repo.clone(), api.clone())
+        .with_glue_inline_wait(Duration::ZERO);
+    assert!(matches!(
+        bridge.dispatch_mcp_decomposition(input.clone()).await,
+        Err(DomainError::ServiceUnavailable(_))
+    ));
+    {
+        let sent = api.enqueued_payloads.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].request.capability, "lean4:l1-draft");
+        assert!(sent[1].request.request_id.starts_with("pmjob-"));
+        assert_eq!(sent[1].request.bench_id, crate::verifier::LEAN4_BENCH_ID);
+    }
+    let restarted = FakeApi::new(true, Ok(formal_result(true)));
+    let bridge = ExternalVerifierBridge::new(repo.clone(), restarted.clone());
+    let result = bridge.dispatch_mcp_decomposition(input.clone()).await;
+    assert!(matches!(result, Ok(McpDecompositionOutcome::Committed(_))));
+    let state = repo.0.lock().unwrap();
+    assert_eq!(state.committed_decomps.len(), 1);
+    let committed = &state.committed_decomps[0];
+    assert_eq!(committed.children.len(), 1);
+    assert_eq!(committed.children[0].node_id, req.children[0].node_id);
+    assert_eq!(committed.glue_proof, req.glue_proof);
+    assert_eq!(committed.glue_helpers, req.glue_helpers);
+    assert!(restarted.trusted_enqueues.lock().unwrap().is_empty());
 }

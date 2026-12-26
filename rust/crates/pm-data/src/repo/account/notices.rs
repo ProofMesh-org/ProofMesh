@@ -1,5 +1,16 @@
 use super::*;
 
+/// Two-argument advisory lock class ID serializing schedule-changing (`action != 'inform'`)
+/// `global_notices` generations per schema (#411 §3.1d).
+///
+/// Acquired strictly at the top of the transaction lock hierarchy (before the per-key
+/// idempotency lock and before any table locks) so concurrent schedule notices cannot apply
+/// lease caps out of generation order or deadlock with `explorations`/`nodes` writers.
+/// Uses the `(int4, int4)` namespace paired with `hashtext(current_schema())` so it cannot
+/// collide with the single-argument `hashtextextended(...)` request-key lock, the schema
+/// migration lock, or parallel test schemas.
+const SCHEDULE_NOTICE_LOCK_KEY: i32 = 0x504D_4E47; // "PMNG"
+
 /// Transaction-scoped lock key for one `(publisher, request_key)` idempotency pair. The length
 /// prefix keeps distinct pairs from colliding in the advisory-lock hash.
 fn notice_lock_key(publisher: &str, request_key: &str) -> String {
@@ -50,14 +61,28 @@ pub(super) async fn publish_global_notice(
 ) -> Result<SiteNoticeRecord, DataError> {
     let started = Instant::now();
     let mut tx = repo.pool.begin_read_write().await?;
+    if params.action != "inform" {
+        // Serialize schedule-changing generations (#411 §3.1d) at the very top of the lock
+        // hierarchy so an older generation cannot truncate leases after a newer generation
+        // commits.
+        sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext(current_schema()))")
+            .bind(SCHEDULE_NOTICE_LOCK_KEY)
+            .execute(&mut *tx)
+            .await?;
+    }
     // Serialize publishes that share an idempotency key. A retry must observe the committed
     // notice of an in-flight publisher instead of racing it: without this lock the retry's
     // lookup cannot see the uncommitted row, and it would either hit the unique violation or
     // fail the time-window validation below before ever reaching the replay.
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-        .bind(notice_lock_key(&params.publisher, &params.request_key))
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(
+             hashtext('pm_global_notice'),
+             hashtext(current_schema() || ':' || $1)
+         )",
+    )
+    .bind(notice_lock_key(&params.publisher, &params.request_key))
+    .execute(&mut *tx)
+    .await?;
     // `request_key` is the publisher's idempotency key, so both the pre-check and the
     // post-conflict lookup read the same row.
     let by_request_key = "SELECT id, publisher, request_key, audience, body, level, public, \
@@ -130,56 +155,49 @@ pub(super) async fn publish_global_notice(
     let notice = decode_notice_row(&inserted)?;
 
     let mut capped_nodes_count: usize = 0;
+    let mut stale_generation_skipped = false;
     if params.action != "inform" {
         if let Some(dl) = deadline {
             let active = params.expires_at.is_none_or(|exp| params.now < exp);
             if active && start <= params.now {
-                let cutoff = dl + HANDOFF_GRACE_SECONDS;
-                sqlx::query(
-                    "UPDATE exploration_grants SET handoff_until = $1 \
-                         WHERE handoff_until > $1 AND (work_id, epoch) IN ( \
-                             SELECT work_id, epoch FROM explorations \
-                             WHERE status = 'LEASED' AND expires_at >= $2 \
-                               AND ($3::text IS NULL OR task_id != $3) \
-                         )",
+                // Re-check the latest published schedule generation inside the same
+                // transaction before truncating any active leases (#411 §3.1d): a stale
+                // generation must never cap leases under a newer one.
+                let latest_schedule_id: Option<i64> = sqlx::query_scalar(
+                    "SELECT MAX(id) FROM global_notices \
+                     WHERE action != 'inform' AND revoked_at IS NULL",
                 )
-                .bind(cutoff)
-                .bind(dl)
-                .bind(&params.task_id)
-                .execute(&mut *tx)
+                .fetch_one(&mut *tx)
                 .await?;
-                // Lock affected nodes in ascending node_id order to stay deadlock-free
-                // with Phase 3's ORDER BY node_id ASC FOR UPDATE locking discipline.
-                let locked_node_ids: Vec<String> = sqlx::query(
-                    "SELECT node_id FROM nodes \
-                         WHERE status = 'LEASED' AND lease_expires_at > $1 \
-                           AND ($2::text IS NULL OR task_id != $2) \
-                         ORDER BY node_id ASC FOR UPDATE",
-                )
-                .bind(dl)
-                .bind(&params.task_id)
-                .fetch_all(&mut *tx)
-                .await?
-                .iter()
-                .map(|r| r.try_get("node_id"))
-                .collect::<Result<Vec<_>, _>>()?;
-                capped_nodes_count = locked_node_ids.len();
-                if !locked_node_ids.is_empty() {
-                    sqlx::query("UPDATE nodes SET lease_expires_at = $1 WHERE node_id = ANY($2)")
+                if latest_schedule_id != Some(notice.id) {
+                    stale_generation_skipped = true;
+                } else {
+                    // Lock affected nodes in ascending node_id order to stay deadlock-free
+                    // with Phase 3's ORDER BY node_id ASC FOR UPDATE locking discipline.
+                    let locked_node_ids: Vec<String> = sqlx::query(
+                        "SELECT node_id FROM nodes \
+                             WHERE status = 'LEASED' AND lease_expires_at > $1 \
+                               AND ($2::text IS NULL OR task_id != $2) \
+                             ORDER BY node_id ASC FOR UPDATE",
+                    )
+                    .bind(dl)
+                    .bind(&params.task_id)
+                    .fetch_all(&mut *tx)
+                    .await?
+                    .iter()
+                    .map(|r| r.try_get("node_id"))
+                    .collect::<Result<Vec<_>, _>>()?;
+                    capped_nodes_count = locked_node_ids.len();
+                    if !locked_node_ids.is_empty() {
+                        sqlx::query(
+                            "UPDATE nodes SET lease_expires_at = $1 WHERE node_id = ANY($2)",
+                        )
                         .bind(dl)
                         .bind(&locked_node_ids)
                         .execute(&mut *tx)
                         .await?;
+                    }
                 }
-                sqlx::query(
-                    "UPDATE explorations SET expires_at = $1 \
-                         WHERE status = 'LEASED' AND expires_at > $1 \
-                           AND ($2::text IS NULL OR task_id != $2)",
-                )
-                .bind(dl)
-                .bind(&params.task_id)
-                .execute(&mut *tx)
-                .await?;
             }
         }
     }
@@ -192,7 +210,8 @@ pub(super) async fn publish_global_notice(
             .member_id(Some(params.publisher.as_str()))
             .detail_kv("action", json!(params.action))
             .detail_kv("notice_id", json!(notice.id))
-            .detail_kv("capped_nodes_count", json!(capped_nodes_count));
+            .detail_kv("capped_nodes_count", json!(capped_nodes_count))
+            .detail_kv("stale_generation_skipped", json!(stale_generation_skipped));
         tracing::info!(
             target: CHECKPOINT_TARGET,
             checkpoint_json = %ev.to_json_line()

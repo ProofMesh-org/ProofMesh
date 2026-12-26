@@ -29,11 +29,15 @@
 | 未知 schema | 不投递 | `unsupported` 加一，隔离该行后继续 |
 | 无版本、超长、缺必要字段或无效 JSON | 不投递 | `malformed` 加一，继续处理下一行 |
 
-隔离只保留分类计数，排障时使用源文件偏移，不复制原文。v1 旧阶段归为 `legacy.checkpoint`，有限枚举保留 outcome；相同内容的旧事件可能具有相同指纹。输出仅允许 schema 所列字段。`detail` 限定为四个无符号整数和两个枚举，紧凑编码小于 256 字节；任意文本、路径、证明、嵌套对象和凭据均丢弃。新必需字段必须升级版本。保持旧写入器用于回退，双读先部署。此处只提供格式与离线读写库，实际卷归档与恢复见[节点档案操作说明](../../docs/NODE_EVENT_ARCHIVE.md)（#494），业务事务 outbox 见 #501。
+隔离只保留分类计数，排障时使用源文件偏移，不复制原文。v1 未识别阶段归为 `legacy.checkpoint`，有限枚举保留 outcome；相同内容的旧事件可能具有相同指纹。输出仅允许 schema 所列字段。`detail` 限定为四个无符号整数和两个枚举，紧凑编码小于 256 字节；任意文本、路径、证明、嵌套对象和凭据均丢弃。新必需字段必须升级版本。保持旧写入器用于回退，双读先部署。此处只提供格式与离线读写库，实际卷归档与恢复见[节点档案操作说明](../../docs/NODE_EVENT_ARCHIVE.md)（#494），业务事务 outbox 见 #501。
+
+在 `pm-host` 的 `diagnostic` 流中，Reader 保留两个阶段。`http.request.done` 表示一次已记录的请求结束，`detail.duration_ms` 为取整的请求耗时，`detail.outcome` 区分正常返回（`ok`）、409（`conflict`）、超时（`timeout`）和其他 5xx（`error`）。`mcp.commit_proof.done` 只表示内部提交步骤。统计请求时排除内部步骤和已归为 `legacy.checkpoint` 的历史行，未观测到请求时错误率和耗时未知。
+
+先更新读取器及采集端的阶段白名单，再启用新写入器。旧版 Reader 无法识别含新阶段的 v2 行，回退时须保留兼容的读取器，尤其是重新打开活动段时。
 
 ## 复现
 
-在仓库根目录运行 `cargo test --locked --manifest-path rust/Cargo.toml -p pm-domain --test event_stream`。监控端用支持 Draft 2020-12 的校验器逐行验证输出。以下命令使用已安装 `jsonschema` 的 Python 环境。
+在仓库根目录运行 `cargo test --locked --manifest-path rust/Cargo.toml -p pm-host --bin pm-host checkpoint_sink` 验证 `pm.event.v2` 清洗与本地归档写入（PG outbox 与触发器兼容性见 `pm-data` 的 `pg_migration_integration`；原独立夹具测试 `--test event_stream` 已随 `#1043` 清理）。监控端用支持 Draft 2020-12 的校验器逐行验证输出。以下命令使用已安装 `jsonschema` 的 Python 环境。
 
 ```sh
 python - <<'PY'
@@ -51,6 +55,6 @@ for row in rows:
 PY
 ```
 
-## 兼容扩展（迁移 9）
+## 兼容扩展（迁移 9）与历史事件保留
 
-`pm.event.v2` 新增两个可选生产阶段。`job.completed` 使用 DONE、FAILED、EXPIRED，并按作业关联。`verification.result` 使用 VERIFIED、REJECTED、INCONCLUSIVE，并按节点关联。原七行夹具与 ID 算法未变。旧读者只接受原枚举，需先升级读者再开启新触发器。具体判定与回退步骤见[节点档案说明](../../docs/NODE_EVENT_ARCHIVE.md)。
+`pm.event.v2` 新增可选生产阶段：`job.completed` 使用 `DONE`、`FAILED`、`EXPIRED` 并按作业关联；`verification.result` 使用 `VERIFIED`、`REJECTED`、`INCONCLUSIVE` 并按节点关联。原七行夹具与 ID 算法未变。触发器演进方面：`job.completed`（随迁移 `0026` 删除 `verification_jobs` 及 `capture_terminal_job`）与 `gateway.receipt`（随迁移 `0029` 移除 `capture_gateway_receipt`）采集触发器均已退役；`pm_domain::event_stream` 与 `pm_data::event_outbox` 继续保留对应阶段枚举，用于解码和回放历史归档与 outbox 记录。具体判定与回退步骤见[节点档案说明](../../docs/NODE_EVENT_ARCHIVE.md)。

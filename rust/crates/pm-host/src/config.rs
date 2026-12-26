@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use pm_domain::{sanitize_build_commit, sanitize_deployed_at, sanitize_origin};
@@ -12,11 +13,20 @@ use pm_router::{RouteGroup, TrafficConfig};
 use pm_service::live::tiers::TierRules;
 use pm_service::verifier::ExternalVerifierConfig;
 
+pub(crate) mod observability;
 mod parsing;
+pub(crate) mod pg;
 mod release;
 #[cfg(test)]
 mod tests;
+pub(crate) mod tier_file;
 mod verifier;
+#[cfg(test)]
+mod w2_tests;
+
+pub(crate) fn env_var(key: &str) -> Option<String> {
+    std::env::var(key).ok()
+}
 
 pub(crate) use parsing::{
     flag, load_python_member_tokens, parse_member_tier_rules, parse_member_tokens,
@@ -69,10 +79,14 @@ pub struct HostConfig {
     pub timeout: Duration,
     pub traffic: TrafficConfig,
     pub public_live_cache: Duration,
+    pub private_live_cache: Duration,
     pub l1_sandbox: String,
     pub unsafe_host_l1: bool,
     pub tier_overrides: TierRules,
     pub member_tier_overrides: BTreeMap<String, TierRules>,
+    /// Optional complete runtime override file. Environment rules remain the
+    /// base when a file section is absent or the file contains {}.
+    pub tier_overrides_file: Option<PathBuf>,
     pub allow_unwired: bool,
     pub metacognition: bool,
     pub client_artifacts_hosted: bool,
@@ -98,11 +112,13 @@ pub struct HostConfig {
     pub member_tokens: Vec<StaticMemberToken>,
     pub pg_schema: Option<String>,
     pub pg_max_connections: u32,
+    pub pg_read_max_connections: Option<u32>,
     pub pg_statement_timeout: Option<Duration>,
     pub backend: String,
     pub reclaim_interval: Duration,
     pub background_tasks: bool,
     pub mcp_lease_ttl: Duration,
+    pub dispatch_guard_ttl: Option<Duration>,
     pub max_active_leases_per_member: Option<i64>,
     pub planner_can_create_tasks: bool,
     pub external_verifier: Option<ExternalVerifierConfig>,
@@ -146,8 +162,9 @@ impl HostConfig {
             ));
         }
 
-        let database_url =
-            lookup("PROOFMESH_DATABASE_URL").filter(|value| !value.trim().is_empty());
+        let pg_cfg = pg::PgEnvConfig::from_lookup(&lookup)?;
+        let _observability = observability::ObservabilityConfig::from_lookup(&lookup)?;
+        let database_url = pg_cfg.database_url;
 
         let trust_proxy_hops = lookup("PROOFMESH_TRUST_PROXY_HOPS")
             .map(|raw| {
@@ -183,6 +200,24 @@ impl HostConfig {
             }
             None => DEFAULT_PUBLIC_LIVE_CACHE_SECS as f64,
         };
+        let public_live_cache = Duration::from_secs_f64(public_live_cache_secs);
+        let private_live_cache = match lookup("PROOFMESH_RUST_PRIVATE_LIVE_CACHE_SECS")
+            .map(|raw| raw.trim().to_string())
+            .filter(|raw| !raw.is_empty())
+        {
+            Some(raw) => {
+                let value = raw.parse::<f64>().map_err(|error| {
+                    format!("invalid PROOFMESH_RUST_PRIVATE_LIVE_CACHE_SECS {raw:?}: {error}")
+                })?;
+                if !value.is_finite() || !(0.0..=3600.0).contains(&value) {
+                    return Err(format!(
+                        "PROOFMESH_RUST_PRIVATE_LIVE_CACHE_SECS {raw:?} must be between 0 and 3600"
+                    ));
+                }
+                Duration::from_secs_f64(value)
+            }
+            None => public_live_cache.min(Duration::from_secs(2)),
+        };
 
         let l1_sandbox = match lookup("PROOFMESH_RUST_L1_SANDBOX")
             .map(|value| value.trim().to_string())
@@ -210,6 +245,12 @@ impl HostConfig {
             Some(raw) => parse_member_tier_rules(&raw)?,
             None => BTreeMap::new(),
         };
+        let tier_overrides_file = lookup("PROOFMESH_RUST_MODEL_TIER_OVERRIDES_FILE")
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| lookup("PROOFMESH_MODEL_TIERS_FILE"))
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from);
 
         let routes = resolve_capabilities(&lookup)?;
 
@@ -307,14 +348,21 @@ impl HostConfig {
         let github_origin = lookup("PROOFMESH_ORIGIN")
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty());
-        let open_registration = match lookup("PROOFMESH_OPEN_REGISTRATION") {
-            Some(_) => flag(&lookup, "PROOFMESH_OPEN_REGISTRATION"),
-            None => github_origin.as_deref().is_some_and(|origin| {
-                matches!(
-                    origin.trim_end_matches('/'),
-                    "https://proofmesh.dwknowledge.cloud" | "https://proofmesh.goldbach.tech"
-                )
-            }),
+        let open_registration = match lookup("PROOFMESH_OPEN_REGISTRATION")
+            .map(|value| value.trim().to_lowercase())
+            .filter(|value| !value.is_empty())
+        {
+            None => false,
+            Some(value) => match value.as_str() {
+                "1" | "true" | "yes" | "on" => true,
+                "0" | "false" | "no" | "off" => false,
+                _ => {
+                    return Err(format!(
+                        "invalid PROOFMESH_OPEN_REGISTRATION {value:?}; \
+                         expected 1/0, true/false, yes/no or on/off"
+                    ))
+                }
+            },
         };
         let github_client_id = lookup("PROOFMESH_GITHUB_CLIENT_ID")
             .map(|value| value.trim().to_string())
@@ -332,44 +380,10 @@ impl HostConfig {
                 );
             }
         }
-        let rust_pg_schema = lookup("PROOFMESH_RUST_PG_SCHEMA")
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty());
-        let legacy_pg_schema = lookup("PROOFMESH_DB_SCHEMA")
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty());
-        if let (Some(rust), Some(legacy)) = (&rust_pg_schema, &legacy_pg_schema) {
-            if rust != legacy {
-                return Err(format!(
-                    "conflicting PostgreSQL schemas: PROOFMESH_RUST_PG_SCHEMA={rust:?} and PROOFMESH_DB_SCHEMA={legacy:?}"
-                ));
-            }
-        }
-        if rust_pg_schema.is_none() && legacy_pg_schema.is_some() {
-            tracing::warn!(
-                "PROOFMESH_DB_SCHEMA is deprecated; migrate to PROOFMESH_RUST_PG_SCHEMA \
-                 (see docs/HOST_CONFIG_REFERENCE.md)"
-            );
-        }
-        let pg_schema = rust_pg_schema.or(legacy_pg_schema);
-        let pg_max_connections = match lookup("PROOFMESH_RUST_PG_MAX_CONNECTIONS") {
-            Some(raw) => raw.trim().parse::<u32>().map_err(|error| {
-                format!("invalid PROOFMESH_RUST_PG_MAX_CONNECTIONS {raw:?}: {error}")
-            })?,
-            None => DEFAULT_PG_MAX_CONNECTIONS,
-        };
-        if pg_max_connections == 0 {
-            return Err("PROOFMESH_RUST_PG_MAX_CONNECTIONS must be positive".into());
-        }
-        let pg_statement_timeout = match lookup("PROOFMESH_RUST_PG_STATEMENT_TIMEOUT_MS") {
-            Some(raw) => {
-                let millis = raw.trim().parse::<u64>().map_err(|error| {
-                    format!("invalid PROOFMESH_RUST_PG_STATEMENT_TIMEOUT_MS {raw:?}: {error}")
-                })?;
-                (millis > 0).then(|| Duration::from_millis(millis))
-            }
-            None => None,
-        };
+        let pg_schema = pg_cfg.schema;
+        let pg_max_connections = pg_cfg.max_connections;
+        let pg_read_max_connections = pg_cfg.read_max_connections;
+        let pg_statement_timeout = pg_cfg.statement_timeout;
         let backend = match lookup("PROOFMESH_RUST_BACKEND")
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty())
@@ -411,6 +425,8 @@ impl HostConfig {
             "PM_DRAFT_SUBMIT_TOKEN",
             "PM_VERIFIER_POOL_URL",
             "PM_VERIFIER_POOL_TOKEN",
+            "PROOFMESH_EVENT_CONSUMER",
+            "PROOFMESH_FALLBACK_UPSTREAM",
         ] {
             if lookup(retired_var).is_some_and(|raw| !raw.trim().is_empty()) {
                 tracing::warn!(
@@ -432,6 +448,33 @@ impl HostConfig {
                 value
             }
             None => DEFAULT_MCP_LEASE_TTL_SECS,
+        };
+        let dispatch_guard_ttl = match lookup("PROOFMESH_RUST_DISPATCH_GUARD_TTL_SECS")
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+        {
+            Some(raw) => {
+                let value = raw.parse::<u64>().map_err(|error| {
+                    format!("invalid PROOFMESH_RUST_DISPATCH_GUARD_TTL_SECS {raw:?}: {error}")
+                })?;
+                if value == 0 {
+                    None
+                } else if (pm_domain::projects::MIN_DISPATCH_GUARD_TTL_SECS
+                    ..=pm_domain::projects::MAX_DISPATCH_GUARD_TTL_SECS)
+                    .contains(&value)
+                {
+                    Some(Duration::from_secs(value))
+                } else {
+                    return Err(format!(
+                        "PROOFMESH_RUST_DISPATCH_GUARD_TTL_SECS {raw:?} must be 0 or between {} and {}",
+                        pm_domain::projects::MIN_DISPATCH_GUARD_TTL_SECS,
+                        pm_domain::projects::MAX_DISPATCH_GUARD_TTL_SECS,
+                    ));
+                }
+            }
+            None => Some(Duration::from_secs(
+                pm_domain::projects::DEFAULT_DISPATCH_GUARD_TTL_SECS,
+            )),
         };
         let max_active_leases_per_member =
             match lookup("PROOFMESH_RUST_MAX_ACTIVE_LEASES_PER_MEMBER")
@@ -521,11 +564,13 @@ impl HostConfig {
             routes,
             timeout: Duration::from_secs(timeout_secs),
             traffic: traffic_config(&lookup)?,
-            public_live_cache: Duration::from_secs_f64(public_live_cache_secs),
+            public_live_cache,
+            private_live_cache,
             l1_sandbox,
             unsafe_host_l1: flag(&lookup, "PROOFMESH_RUST_UNSAFE_HOST_L1"),
             tier_overrides,
             member_tier_overrides,
+            tier_overrides_file,
             allow_unwired,
             metacognition: flag(&lookup, "PROOFMESH_RUST_METACOGNITION"),
             client_artifacts_hosted: flag(&lookup, "PROOFMESH_RUST_CLIENT_ARTIFACTS"),
@@ -556,11 +601,13 @@ impl HostConfig {
             member_tokens,
             pg_schema,
             pg_max_connections,
+            pg_read_max_connections,
             pg_statement_timeout,
             backend,
             reclaim_interval: Duration::from_secs(reclaim_interval_secs),
             background_tasks,
             mcp_lease_ttl: Duration::from_secs(mcp_lease_ttl_secs),
+            dispatch_guard_ttl,
             max_active_leases_per_member,
             planner_can_create_tasks,
             external_verifier,

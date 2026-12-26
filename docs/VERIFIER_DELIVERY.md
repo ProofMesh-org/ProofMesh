@@ -11,15 +11,16 @@ Host 负责接收交付、冻结工单和研究台清单、派发以及核对回
 | `pm_delivery_verifications` | 迁移 0028 建立的 v4 交付台账。保存当前交付的原文摘要、实际执行输入摘要、绑定请求和对账结果。 |
 | 独立 Verifier | 按请求 ID 保证幂等，管理执行租约、超时换租、故障重排和签名。 |
 
-本次无需新增迁移。切换前先核对目标环境已经具备上述表。发布程序从 [跨仓清单](../tests/cross_repo/workbenches-v1.json) 读取 Worker 版本。CI 为联测单独固定配套 [Verifier #27](https://github.com/ProofMesh-org/ProofMesh-Verifier/pull/27) 的提交，发布前应将审核通过的版本纳入发布清单并重建配套服务。旧版 `9522483` 不能执行以下五个专用档位。
+本次无需新增迁移。切换前先核对目标环境已经具备上述表。发布程序与 `cross-repo-e2e` 作业从 [跨仓清单](../tests/cross_repo/workbenches-v1.json) 读取当前锁定的 `ProofMesh-Verifier` 提交（`ea2fc018aa3a49880d9c68542e27e755e89423bd`）；而 [联测工作流](../.github/workflows/workbench-cross-repo.yml) 的 `trusted-lean-lanes` 作业单独固定 [Verifier #27](https://github.com/ProofMesh-org/ProofMesh-Verifier/pull/27) 的提交（`35a5658651c3c3fe3991e3e410a39fc730867005`）验证五档协议。发布五档专用服务前须确认纳入发布清单的 `ProofMesh-Verifier` 版本包含以下五个专用档位并重建配套服务。
 
 ## 准备队列
 
-每档单独部署受信 `pm-verifier-server` 和 `pm-worker --service`。按 [执行端要求](https://github.com/ProofMesh-org/ProofMesh-Verifier/blob/35a5658651c3c3fe3991e3e410a39fc730867005/docs/TRUSTED_LEAN_LANES.md) 固定环境、工具和数据目录。先用合成样例验证成功、失败及错误基线的行为，再允许项目交付进入队列。草稿池的在线人数不能用作专用档位的容量证明。
+每档单独部署受信 `pm-verifier-server` 和 `pm-worker --service`。按 [执行端要求](https://github.com/ProofMesh-org/ProofMesh-Verifier/blob/8326f0fa2203b42ac2ff0449cdf1d2b36f32a991/docs/TRUSTED_LEAN_LANES.md) 固定环境、工具和数据目录。先用合成样例验证成功、失败及错误基线的行为，再允许项目交付进入队列。草稿池的在线人数不能用作专用档位的容量证明。
 
 | 档位 | 清单中的 `auto_verify_capability` | 交付和环境 |
 | --- | --- | --- |
 | L1 | `lean4:l1` | `leaf_proof`，使用已冻结的叶子命题。 |
+| L1_GLUE | `lean4:l1-glue` | `decomposition`，检查以子命题为假设的父命题证明。 |
 | AXIOMS | `lean4:axioms` | 如 `audit`，对冻结命题的具名声明检查传递公理。 |
 | L2 | `lean4:l2` | 如 `preflight`，预装 toolkit、官方 CLI 守卫及所需依赖。 |
 | BUILD_L1 | `lean4:module-build` | `module_build`，环境后缀 `:build-l1`。 |
@@ -32,9 +33,15 @@ Host 负责接收交付、冻结工单和研究台清单、派发以及核对回
 
 项目的研究台清单须在对应 `delivery_kinds` 下显式声明能力，例如 `"audit": {"auto_verify_capability":"lean4:axioms","auto_accept_on_verify_pass":false}`。没有声明的交付不会自动增加验证工作。每条交付只有一个自动验证能力，多项检查使用不同交付或独立对拍。项目灰度暂支持每档一个项目。
 
-- 证明类的 `spec.frozen_statement`、`imports`、`allowed_imports` 和可选 `target_module` 来自工单。交付正文为包含 `proof_body` 的 JSON 文本。L2 和证书使用形如 `theorem Conjectures.Demo.Test : True` 的声明，证书的量词写进命题。Host 先核对原文摘要，随后对实际组装的 Lean 文件取摘要。
+- 叶子证明及其专用检查的 `spec.frozen_statement`、`imports`、`allowed_imports` 和可选 `target_module` 来自工单。交付正文为包含 `proof_body` 的 JSON 文本。L2 和证书使用形如 `theorem Conjectures.Demo.Test : True` 的声明，证书的量词写进命题。Host 先核对原文摘要，随后对实际组装的 Lean 文件取摘要。
 - 构建工单的 `spec` 须包含 `target_module`、`build_tier`（`BUILD_L1` 或 `BUILD_L2`）和 `module_source_sha256`。交付正文为与准入工作区同一模块完全一致的 UTF-8 源码。Worker 还会核对本地模块白名单。构建成功不表示证明通过。
 - 五个专用档位保留签名 `outcome`，`verification_status` 仍为 `unverified`。只有受信 L1 主验证通过才可令该交付变为 `verified`。所有档位均不改变 `review_status`。
+
+### 从规划草稿提交分解
+
+1. `build_decomposition_draft` 生成的 `content` 使用 `glue`。人工接续保留草稿原文、摘要、来源证据和 `planning_draft` 等级。生成草稿本身不派发验证。
+2. 需要自动检查时，在声明了 `lean4:l1-glue` 的 `decomposition` 交付中原样提交 `content`。Host 核对原文摘要后，在组装时将 `glue` 读作 `glue_proof`。直接构造交付可用 `glue_proof`。两者同时出现时，解码后的字符串必须完全一致，空白差异也会导致组装失败。
+3. 工单须提供 `frozen_statement` 或 `statement`，导入白名单由工单决定。正文须包含非空证明和 1 至 64 个 `children`，每项含 `node_id` 和 `statement`。缺少必要输入或字段冲突时不派发。即使胶水检查通过，交付仍为 `unverified`，人工复核状态不变。
 
 ## 先对拍，再逐档开放
 
@@ -59,7 +66,7 @@ rust/target/debug/verifier-shadow receipt scope.json "$DELIVERY_ID"
 ```
 
 3. 用同一输入重跑 `dispatch` 应返回 `replayed`。从独立参考执行取得 `passed` 或 `failed`，在 scope 的 `reference` 内填写该 `outcome` 和上一步返回的完整 `request`。再次调用 `receipt` 会给出 `agrees`、`differs` 或 `inconclusive`。不提供参考时仅展示签名状态和 PM 的 `primary_status`。参考值不能替代签名，也不会写入 PM。任一绑定字段不同会拒绝比较。
-4. 对拍一致后，从单个项目的一个档位开始。配置示例见 [Host 环境样例](../deploy/pm-host.env.example)。Host 需要 PG16、项目路由和后台任务。每个档的变量前缀为 `PM_VERIFY_<档位>_`，必填 `PROJECT_ID`、`ENVIRONMENT`、`URL`、`WORKER_ID`、`SUBMIT_TOKEN` 和 `RECEIPT_KEY`。可另设 `RECEIPT_FALLBACK_KEYS` 与 `RECONCILE_INTERVAL_MS`。URL 使用 HTTPS 或回环 HTTP。密钥、队列地址及 Worker ID 不得跨档复用，Host 不持有 Worker 令牌。
+4. 对拍一致后，从单个项目的一个档位开始。配置示例见 [Host 环境样例](../deploy/pm-host.env.example)，完整变量定义与约束见 [Host 配置参考](HOST_CONFIG_REFERENCE.md#33-外部-verifier-与多档派发)。Host 需要 PG16、`projects` 路由和后台任务。每个档位以 `PM_VERIFY_<档位>_` 为前缀独立配置，URL 使用 HTTPS 或回环 HTTP，密钥、队列地址及 Worker ID 不得跨档复用，Host 不持有 Worker 令牌。
 5. 设置 `PM_VERIFY_DELIVERY_LANES=AXIOMS` 并滚动重启 Host。开关会覆盖该项目内所有匹配的待派发交付，启用前先核查积压。核对派发记录、`/api/verifiers` 的在线 Worker 和对应的签名状态，再按需扩为 `AXIOMS,L2,BUILD_L1,BUILD_L2,CERTIFICATE`。保留既有全局 L1 时无需在列表中写 L1。项目限定的 L1 与全局 L1 互斥。
 
 ## 故障与回滚

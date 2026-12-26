@@ -12,7 +12,7 @@ BRANCH="${STAGING_BRANCH:-dev}"
 WORKFLOW="${STAGING_WORKFLOW:-deploy-staging.yml}"
 ARTIFACT_NAME="${STAGING_ARTIFACT_NAME:-pm-host-staging-release}"
 SSH_TARGET="${SSH_TARGET:-proofmesh-staging}"
-STAGING_HEALTH_BASE="${STAGING_HEALTH_BASE:-https://proofmesh.dwknowledge.cloud}"
+STAGING_HEALTH_BASE="${STAGING_HEALTH_BASE:-https://proofmesh.atan2.cc}"
 STAGING_SMOKE_RETRIES="${STAGING_SMOKE_RETRIES:-4}"
 
 RUN_ID=""
@@ -42,7 +42,7 @@ Options:
   --branch <branch>              Branch for auto-pick (default: dev)
   --artifact <name>              Artifact name (default: pm-host-staging-release)
   --base-url <url>               Staging base URL for smoke check
-                                 (default: https://proofmesh.dwknowledge.cloud)
+                                 (default: https://proofmesh.atan2.cc)
   --skip-smoke                   Skip post-deploy scripts/staging_smoke.sh
   --dry-run                      Resolve artifact/SHA and print planned command without SSH
   -h, --help                     Show this help message

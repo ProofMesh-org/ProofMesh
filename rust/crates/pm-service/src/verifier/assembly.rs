@@ -13,7 +13,11 @@
 //!   in helpers and normalizes `@[simp]` -> `@[local simp]` across all fragments.
 
 mod merge;
-use crate::mcp::skeleton::{check_scoped_fragment, validate_module_names, visible_lean_source};
+mod v4_glue;
+use crate::mcp::skeleton::{
+    check_child_statement_attributes, check_scoped_fragment, mask_lean_comments_and_strings,
+    validate_module_names, visible_lean_source,
+};
 pub use merge::assemble_task;
 use pm_domain::{
     ChildNodeSpec, DecompositionVerificationContext, DomainError, LeafDependencyStatement,
@@ -22,6 +26,29 @@ use pm_domain::{
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
+pub use v4_glue::assemble_v4_glue_delivery;
+
+/// Only the emitted UTF-8 source is subject to this whole-task limit.
+pub(crate) const MAX_MERGED_SOURCE_BYTES: usize = 2 * 1024 * 1024;
+
+pub(crate) fn check_projected_task_bytes(
+    task_id: &str,
+    other_bytes: usize,
+    statement_len: usize,
+    proof_body_len: usize,
+    helpers_len: usize,
+) -> Result<(), DomainError> {
+    let submission_bytes = proof_body_len.saturating_add(helpers_len);
+    let projected = other_bytes
+        .saturating_add(statement_len)
+        .saturating_add(submission_bytes);
+    if projected > MAX_MERGED_SOURCE_BYTES {
+        return Err(DomainError::BadRequest(format!(
+            "submission would push task {task_id} assembled proof size to ~{projected} bytes (existing other fragments: {other_bytes} bytes, submission: {submission_bytes} bytes), exceeding the 2 MiB ({MAX_MERGED_SOURCE_BYTES} bytes) whole-task merge limit; shorten the proof/helpers or replan oversized nodes"
+        )));
+    }
+    Ok(())
+}
 
 /// Assembled Lean 4 source file, frozen theorem signature, effective imports,
 /// server-authorized allowed imports, and SHA-256 digest bound to
@@ -118,7 +145,7 @@ fn is_lean_reserved_binder(name: &str) -> bool {
     )
 }
 
-fn normalize_lean_binder_base(raw: &str) -> String {
+pub(super) fn normalize_lean_binder_base(raw: &str) -> String {
     let mut candidate = String::with_capacity(raw.len() + 4);
     for ch in raw.chars() {
         if ch.is_ascii_alphanumeric() || ch == '_' {
@@ -215,9 +242,42 @@ impl ParsedTheorem<'_> {
     }
 }
 
+/// Converts a frozen child statement to the proposition type used by both a
+/// standalone helper theorem and an inline `have` binding.
+pub(super) fn glue_child_proposition_type(statement: &str) -> Result<String, DomainError> {
+    let normalized = normalize_statement(statement, "child statement")?;
+    if normalized.starts_with("theorem ") {
+        let parsed = parse_theorem_statement(&normalized)
+            .ok_or_else(|| DomainError::BadRequest("invalid theorem statement syntax".into()))?;
+        Ok(parsed.type_expr())
+    } else {
+        Ok(proposition_term(&normalized))
+    }
+}
+
+// Glue with hypotheses proves the entire forall. A standalone named leaf
+// already has the theorem binders in scope, so specialize that same proof.
+pub(super) fn specialize_glue(
+    ctx: &LeafVerificationContext,
+    body: &mut String,
+) -> Result<(), DomainError> {
+    if ctx.deps.is_empty() {
+        let statement = normalize_statement(&ctx.statement, "node statement")?;
+        if let Some(parsed) = parse_theorem_statement(&statement).filter(|p| !p.binders.is_empty())
+        {
+            *body = format!(
+                "by\n  apply (show {} from\n{}\n  ) <;> assumption",
+                parsed.type_expr(),
+                indent_lines(body, "    ")
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Masks Lean comments to spaces and normalizes CRLF so the emitted signature
 /// matches `pm-executor::guard::mask_comments` verbatim.
-fn normalize_statement(raw: &str, label: &str) -> Result<String, DomainError> {
+pub(super) fn normalize_statement(raw: &str, label: &str) -> Result<String, DomainError> {
     let lf = raw.replace("\r\n", "\n");
     let visible = visible_lean_source(&lf)
         .map_err(|_| DomainError::BadRequest(format!("{label} has unbalanced Lean comments")))?;
@@ -236,65 +296,6 @@ pub fn normalize_sublemma_hygiene(code: &str) -> String {
     code.replace("@[simp]", "@[local simp]")
 }
 
-/// Mirrors `pm-executor/src/scope.rs` fragment restrictions up front so
-/// unsupported helper modifiers return `400 BadRequest` instead of causing
-/// repeated `EnvFault`/`InfraFault` retries on the external worker.
-fn check_executor_safe_fragment(code: &str, label: &str) -> Result<(), DomainError> {
-    if code.trim().is_empty() {
-        return Ok(());
-    }
-    let visible = visible_lean_source(code)
-        .map_err(|_| DomainError::BadRequest(format!("{label} has unbalanced Lean comments")))?;
-    for line in visible.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let tokens: Vec<&str> = trimmed
-            .split(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '\'' | '.'))
-            .filter(|s| !s.is_empty())
-            .collect();
-        let allowed_instance_head =
-            if tokens.first() == Some(&"local") && tokens.get(1) == Some(&"instance") {
-                Some(1)
-            } else if matches!(
-                (tokens.first(), tokens.get(1), tokens.get(2)),
-                (Some(&"local"), Some(&"noncomputable"), Some(&"instance"))
-                    | (Some(&"noncomputable"), Some(&"local"), Some(&"instance"))
-            ) {
-                Some(2)
-            } else {
-                None
-            };
-        for (idx, &word) in tokens.iter().enumerate() {
-            match word {
-                "private" | "mutual" | "protected" | "export" => {
-                    return Err(DomainError::BadRequest(format!(
-                        "{label} cannot use `{word}` under external Lean verification"
-                    )));
-                }
-                "scoped" if !(idx > 0 && tokens[idx - 1] == "open") => {
-                    return Err(DomainError::BadRequest(format!(
-                        "{label} only allows `open scoped`, not standalone `scoped`"
-                    )));
-                }
-                "instance" if allowed_instance_head != Some(idx) => {
-                    return Err(DomainError::BadRequest(format!(
-                        "{label} only allows `local instance`, not global `instance`"
-                    )));
-                }
-                w if w.starts_with("proofMeshExecutorExpectedType") => {
-                    return Err(DomainError::BadRequest(format!(
-                        "{label} uses reserved executor identifier `{w}`"
-                    )));
-                }
-                _ => {}
-            }
-        }
-    }
-    Ok(())
-}
-
 fn has_wildcard_sort(visible: &str) -> bool {
     visible.contains("Type*")
         || visible.contains("Sort*")
@@ -303,7 +304,7 @@ fn has_wildcard_sort(visible: &str) -> bool {
 }
 
 fn frozen_contract(name: &str, expression: &str) -> String {
-    let visible = visible_lean_source(expression).unwrap_or_default();
+    let visible = mask_lean_comments_and_strings(expression).unwrap_or_default();
     if has_wildcard_sort(&visible) {
         format!(
             "private abbrev {name} (witness : (\n{}\n) → True := fun _ => True.intro) : Prop :=\n  (fun {{p : Prop}} (_ : p → True) => p) witness\n",
@@ -327,12 +328,16 @@ fn import_header(imports: &BTreeSet<String>) -> String {
     out
 }
 
-/// Matches `pm-executor::guard::base_import`.
-fn is_executor_base_import(name: &str) -> bool {
-    matches!(name, "Mathlib" | "Main" | "Statements")
-        || ["Mathlib.", "Lib.", "New."]
-            .iter()
-            .any(|prefix| name.starts_with(prefix))
+/// Strict explicit import allowlist matching `pm-executor::guard::import_permitted`
+/// (`DEC-05` Option A: zero unconditional `Mathlib`/`Main`/`Statements`/`Lib.*`/`New.*`
+/// exemptions when omitted from `allowed`).
+fn import_permitted(name: &str, allowed: &BTreeSet<String>) -> bool {
+    allowed.contains(name)
+        || (allowed.contains("Mathlib") && name.starts_with("Mathlib."))
+        || ((allowed.contains("Main") || allowed.contains("Statements"))
+            && (name.starts_with("Lib.") || name.starts_with("New.")))
+        || (allowed.contains("ResearchSupport.GRH")
+            && name.starts_with("ResearchSupport.GRHSource."))
 }
 
 fn validate_imports_against_allowlist(
@@ -340,10 +345,7 @@ fn validate_imports_against_allowlist(
     allowed_imports: &BTreeSet<String>,
 ) -> Result<(), DomainError> {
     for module in effective_imports {
-        let listed = allowed_imports.contains(module)
-            || (allowed_imports.contains("ResearchSupport.GRH")
-                && module.starts_with("ResearchSupport.GRHSource."));
-        if !is_executor_base_import(module) && !listed {
+        if !import_permitted(module, allowed_imports) {
             return Err(DomainError::BadRequest(format!(
                 "import {module} is not allowed"
             )));
@@ -372,10 +374,8 @@ pub fn assemble_leaf_obligation(
 ) -> Result<AssembledLeanLeaf, DomainError> {
     check_scoped_fragment(proof_body, "proof_body", false)?;
     check_scoped_fragment(helpers, "helpers", true)?;
-    check_executor_safe_fragment(helpers, "helpers")?;
     if !ctx.shared_prelude.trim().is_empty() {
         check_scoped_fragment(&ctx.shared_prelude, "shared_prelude", true)?;
-        check_executor_safe_fragment(&ctx.shared_prelude, "shared_prelude")?;
     }
 
     // Build authoritative server-side allowlist strictly from DB state
@@ -451,16 +451,7 @@ pub fn assemble_leaf_obligation(
                 "duplicate dependency hypothesis name".into(),
             ));
         }
-        let dep_stmt = normalize_statement(&dep.statement, "dependency statement")?;
-        let dep_type = if dep_stmt.starts_with("theorem ") {
-            parse_theorem_statement(&dep_stmt)
-                .ok_or_else(|| {
-                    DomainError::BadRequest("invalid dependency theorem statement".into())
-                })?
-                .type_expr()
-        } else {
-            proposition_term(&dep_stmt)
-        };
+        let dep_type = glue_child_proposition_type(&dep.statement)?;
         let binder = sanitize_lean_binder(&dep.node_id, &mut used_binders);
         source.push_str("example : Prop := ");
         source.push_str(&dep_type);
@@ -525,6 +516,11 @@ pub fn assemble_leaf_obligation(
         "proofMeshFrozenType"
     };
     if has_helpers {
+        if use_root_section && helper_declares_goal(helpers) {
+            return Err(DomainError::BadRequest(
+                "helpers must not declare `goal` on a root leaf because whole-task merge reserves `theorem goal` inside the node namespace".into(),
+            ));
+        }
         let mut contract_parts: Vec<String> = dep_entries.into_iter().map(|(_, ty)| ty).collect();
         contract_parts.push(explicit_prop_type);
         let contract = contract_parts.join(" → ");
@@ -561,6 +557,12 @@ pub fn assemble_leaf_obligation(
         source.push_str("\nend\n");
     }
 
+    if source.len() > MAX_MERGED_SOURCE_BYTES {
+        return Err(DomainError::BadRequest(format!(
+            "assembled Lean obligation ({} bytes) exceeds 2 MiB merge limit ({MAX_MERGED_SOURCE_BYTES} bytes); shorten proof_body/helpers or decompose further",
+            source.len()
+        )));
+    }
     let content_sha256 = hex::encode(Sha256::digest(source.as_bytes()));
     Ok(AssembledLeanLeaf {
         source,
@@ -571,15 +573,20 @@ pub fn assemble_leaf_obligation(
     })
 }
 
-fn is_valid_glue_child_binder(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 128
-        && name
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        && !is_lean_reserved_binder(name)
+fn helper_declares_goal(helpers: &str) -> bool {
+    let Ok(visible) = visible_lean_source(helpers) else {
+        return false;
+    };
+    let mut words = visible
+        .split(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '.' | '\''))
+        .filter(|w| !w.is_empty())
+        .peekable();
+    while let Some(word) = words.next() {
+        if matches!(word, "theorem" | "lemma" | "def" | "abbrev") && words.peek() == Some(&"goal") {
+            return true;
+        }
+    }
+    false
 }
 
 /// Assembles a standalone Lean 4 decomposition glue verification file for an
@@ -674,11 +681,8 @@ pub fn assemble_glue_obligation(
 
     let mut seen_children = BTreeSet::new();
     for child in children {
-        if !is_valid_glue_child_binder(&child.node_id) {
-            return Err(DomainError::BadRequest(format!(
-                "child node_id {:?} must be a non-reserved Lean identifier (ASCII letters, digits, underscore)",
-                child.node_id
-            )));
+        if pm_domain::validate_entity_id("child node_id", &child.node_id)? != child.node_id {
+            return Err(DomainError::BadRequest("invalid child node_id".into()));
         }
         if child.node_id == ctx.leaf.node_id
             || seen_existing.contains(&child.node_id)
@@ -688,6 +692,7 @@ pub fn assemble_glue_obligation(
         }
         register_binder(&child.node_id)?;
         check_scoped_fragment(&child.statement, "child statement", false)?;
+        check_child_statement_attributes(&child.statement, "child statement")?;
         let child_imports: BTreeSet<String> =
             validate_module_names(&child.imports)?.into_iter().collect();
         validate_imports_against_allowlist(&child_imports, &allowed_imports)?;
@@ -711,7 +716,7 @@ pub fn assemble_glue_obligation(
     assemble_leaf_obligation(&glue_ctx, glue_proof, glue_helpers, Some(&effective_list))
 }
 
-fn spec_string_array(spec: &Value, key: &str) -> Vec<String> {
+pub(super) fn spec_string_array(spec: &Value, key: &str) -> Vec<String> {
     spec.get(key)
         .and_then(Value::as_array)
         .map(|items| {

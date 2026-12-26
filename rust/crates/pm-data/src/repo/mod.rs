@@ -4,10 +4,9 @@ mod auth;
 mod cluster;
 mod contribution;
 mod external_verifier;
-mod goldbach;
 mod live_cache;
 mod merge;
-pub use merge::{MergeNode, MergeTask};
+pub use merge::{MergeLockGuard, MergeNode, MergeRetryRecord, MergeTask, MergeTaskRepository};
 mod nodes;
 mod planner;
 mod projects;
@@ -16,26 +15,26 @@ mod tasks;
 mod telemetry;
 use crate::{notify::QUEUE_NOTIFY_CHANNEL, DataError, PgPoolHandle, SystemRepository};
 pub use account::{AccountAdminRepository, SchemaMigrationRepository};
-pub use auth::AuthRepository;
+pub use auth::{AuthRepository, MemberTokenLookup};
 pub use cluster::ClusterRepository;
 pub use external_verifier::ExternalVerifierRepository;
-pub use goldbach::{
-    GoldbachCandidate, GoldbachCertificateRow, GoldbachCreditRow, GoldbachEvidenceRepository,
-    GoldbachModuleManifest, GoldbachReadRepository, GoldbachTaskSnapshot,
-};
+/// Service policy evaluated against the locked node's task receipts for C/U claims.
+pub type SkeletonEligibility<'a> = dyn Fn(&SkeletonHoleReceipt) -> bool + Send + Sync + 'a;
+
 pub use nodes::{McpProverRepository, McpReadRepository, NodeWriteRepository};
 pub use planner::{PlannerWriteRepository, RuntimeSettingsRepository};
 use pm_domain::*;
-pub use projects::ProjectRepository;
+pub use projects::{ProjectRepository, ProjectRunnerPreflight};
 use rows::DecodeRow;
 use sqlx::{postgres::PgArguments, query::Query, PgConnection, Postgres};
-pub use tasks::TaskRepository;
+pub use tasks::{TaskCreditRow, TaskRepository};
 
 #[derive(Debug, Clone)]
 pub struct PgRepositories {
     pub(crate) pool: PgPoolHandle,
     pub(crate) notify_channel: String,
     live_cache: std::sync::Arc<live_cache::LiveCache>,
+    runner_preflight: Option<std::sync::Arc<dyn ProjectRunnerPreflight>>,
 }
 impl PgRepositories {
     pub fn new(pool: PgPoolHandle) -> Self {
@@ -43,10 +42,16 @@ impl PgRepositories {
             pool,
             notify_channel: QUEUE_NOTIFY_CHANNEL.to_string(),
             live_cache: Default::default(),
+            runner_preflight: None,
         }
     }
     pub fn with_notify_channel(mut self, channel: impl Into<String>) -> Self {
         self.notify_channel = channel.into();
+        self
+    }
+
+    pub fn with_runner_preflight(mut self, policy: impl ProjectRunnerPreflight + 'static) -> Self {
+        self.runner_preflight = Some(std::sync::Arc::new(policy));
         self
     }
 }

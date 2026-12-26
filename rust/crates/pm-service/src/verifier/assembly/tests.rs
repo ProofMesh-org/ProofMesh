@@ -104,6 +104,42 @@ fn rejects_unapproved_submitted_imports_and_executor_unsafe_helper_modifiers() {
         None,
     )
     .is_ok());
+
+    // Dotted namespace scope escapes are rejected before assembly, while
+    // balanced dotted namespaces are permitted.
+    for bad_scope in [
+        "namespace A.B\nlemma aux : True := trivial\nend B",
+        "namespace A\nend A.B",
+        "def s := \"\nnamespace Node_n_1\n\"\nend Node_n_1",
+        "def s := r#\"\nnamespace Foo\n\"#\nend Foo",
+        "def s := \"/-\"\nprivate lemma hidden : True := trivial",
+    ] {
+        assert!(
+            assemble_leaf_obligation(&ctx, "by trivial", bad_scope, None).is_err(),
+            "expected scope rejection for helper: {bad_scope}"
+        );
+    }
+    for good_scope in [
+        "namespace A.B\nlemma aux : True := trivial\nend B\nend A",
+        "namespace A.B\nlemma aux : True := trivial\nend A.B",
+        "def msg : String := \"private export instance namespace Fake\"",
+    ] {
+        assert!(
+            assemble_leaf_obligation(&ctx, "by trivial", good_scope, None).is_ok(),
+            "expected scope acceptance for helper: {good_scope}"
+        );
+    }
+
+    // String literals in theorem statements (including `--`) remain verbatim.
+    let str_ctx = LeafVerificationContext {
+        statement: "theorem str_len : \"--\".length = 2".into(),
+        ..ctx.clone()
+    };
+    let str_assembled = assemble_leaf_obligation(&str_ctx, "by decide", "", None).unwrap();
+    assert_eq!(
+        str_assembled.signature,
+        "theorem str_len : \"--\".length = 2"
+    );
 }
 
 #[test]
@@ -241,9 +277,31 @@ fn assembles_glue_obligation_with_deps_shared_children_and_holes() {
         "theorem goal (dep_a : (True)) (shared_b : (∀ n : Nat, n + 0 = n)) (micro_1234567890abcdef_1 : (∀ n : Nat, n = n)) : (∀ (n : Nat), (n + 0 = n))"
     );
 
-    // Reject invalid Lean identifier in child_specs.
+    // New children, existing dependencies and inlined hypotheses share
+    // the same binder namespace. Never silently reassign a glue reference.
+    let mut punctuated = children.clone();
+    punctuated[0].node_id = "child-1:slot".into();
+    let glue =
+        assemble_glue_obligation(&ctx, &punctuated, "by exact child_1_slot", "", None).unwrap();
+    assert!(glue.signature.contains("(child_1_slot :"));
+    for id in ["dep-a", "shared:b", "child_1_slot"] {
+        let mut collision = punctuated.clone();
+        collision.push(ChildNodeSpec {
+            node_id: id.into(),
+            statement: "True".into(),
+            ..Default::default()
+        });
+        assert!(
+            assemble_glue_obligation(&ctx, &collision, "by trivial", "", None)
+                .unwrap_err()
+                .to_string()
+                .contains("binder collision")
+        );
+    }
+
+    // Reject invalid public IDs before interpolating any names.
     let bad_id = vec![ChildNodeSpec {
-        node_id: "bad-child".into(),
+        node_id: "bad child".into(),
         statement: "True".into(),
         ..Default::default()
     }];
@@ -265,4 +323,113 @@ fn assembles_glue_obligation_with_deps_shared_children_and_holes() {
         ..Default::default()
     }];
     assert!(assemble_glue_obligation(&ctx, &evil_child, "by trivial", "", None).is_err());
+
+    // Reject @[simp] and other attributes on child.statement without mutating ctx.statement.
+    for attr_stmt in ["@[simp] True", "@[inline] 1 = 1"] {
+        let attr_child = vec![ChildNodeSpec {
+            node_id: "child_attr".into(),
+            statement: attr_stmt.into(),
+            ..Default::default()
+        }];
+        assert!(
+            assemble_glue_obligation(&ctx, &attr_child, "by trivial", "", None).is_err(),
+            "expected attribute rejection for child statement `{attr_stmt}`"
+        );
+    }
+}
+
+#[test]
+fn strict_import_allowlist_and_unified_proof_body_frame_guards() {
+    // DEC-05 Option A: empty allowlist rejects Mathlib/Main/Statements/Lib.*/New.*/Init/Std.
+    let empty = BTreeSet::new();
+    for module in [
+        "Mathlib",
+        "Mathlib.Data.Nat.Basic",
+        "Main",
+        "Statements",
+        "Lib.Helper",
+        "New.Lemma",
+        "Init",
+        "Std",
+    ] {
+        assert!(
+            validate_imports_against_allowlist(&BTreeSet::from([module.into()]), &empty).is_err(),
+            "empty allowlist must reject {module}"
+        );
+    }
+
+    // Explicit `Init` allowlist rejects implicit Mathlib/Main/Statements/Lib.*/New.*.
+    let init_only = BTreeSet::from(["Init".to_owned()]);
+    assert!(
+        validate_imports_against_allowlist(&BTreeSet::from(["Init".into()]), &init_only).is_ok()
+    );
+    for module in ["Mathlib", "Main", "Statements", "Lib.A", "New.B", "Std"] {
+        assert!(
+            validate_imports_against_allowlist(&BTreeSet::from([module.into()]), &init_only)
+                .is_err(),
+            "Init-only allowlist must reject {module}"
+        );
+    }
+
+    // Explicit `Main` allows Lib.* and New.* but not Mathlib; explicit `ResearchSupport.GRH` allows GRHSource.*.
+    let main_only = BTreeSet::from(["Main".to_owned()]);
+    assert!(validate_imports_against_allowlist(
+        &BTreeSet::from(["Lib.X".into(), "New.Y".into()]),
+        &main_only
+    )
+    .is_ok());
+    assert!(
+        validate_imports_against_allowlist(&BTreeSet::from(["Mathlib".into()]), &main_only)
+            .is_err()
+    );
+
+    // C-026: proof_body itself enforces unified frame-stack & scope.rs guards (not only helpers).
+    let ctx = LeafVerificationContext {
+        node_id: "n-scope".into(),
+        task_id: "t-scope".into(),
+        statement: "True".into(),
+        node_imports: vec!["Mathlib".into()],
+        task_imports: vec!["Mathlib".into()],
+        allowed_imports: vec!["Mathlib".into()],
+        backend: "lean".into(),
+        ..Default::default()
+    };
+    for bad_body in [
+        "by trivial; section",
+        "section A\nend B",
+        "private lemma x : True := trivial",
+        "protected lemma x : True := trivial",
+        "scoped simp",
+        "by exact proofMeshExecutorExpectedType_0",
+    ] {
+        assert!(
+            assemble_leaf_obligation(&ctx, bad_body, "", None).is_err(),
+            "expected proof_body rejection for `{bad_body}`"
+        );
+    }
+}
+
+#[test]
+fn rejects_root_leaf_goal_helper_and_oversized_projected_task() {
+    let ctx = LeafVerificationContext {
+        node_id: "root".into(),
+        task_id: "t-root".into(),
+        statement: "theorem demo_root : True".into(),
+        node_imports: vec!["Init".into()],
+        task_imports: vec!["Init".into()],
+        allowed_imports: vec!["Init".into()],
+        backend: "lean".into(),
+        ..Default::default()
+    };
+    let err = assemble_leaf_obligation(&ctx, "by exact goal", "lemma goal : True := trivial", None)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("goal"),
+        "expected collision error, got: {err}"
+    );
+
+    assert!(check_projected_task_bytes("t-root", 1_000_000, 100, 500_000, 0).is_ok());
+    let over = check_projected_task_bytes("t-root", 1_800_000, 100, 400_000, 0).unwrap_err();
+    assert!(matches!(over, DomainError::BadRequest(_)));
+    assert!(over.to_string().contains("2 MiB"));
 }
