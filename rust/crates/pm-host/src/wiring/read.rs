@@ -404,7 +404,7 @@ where
     }
 }
 
-fn emit_live_cache_checkpoint(
+pub(super) fn emit_live_cache_checkpoint(
     started: std::time::Instant,
     hit: bool,
     ttl_secs: f64,

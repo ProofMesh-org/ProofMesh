@@ -46,6 +46,14 @@ pub(super) fn clip_snapshot_text(raw: &str, max_bytes: usize, secrets: &[String]
     }
 }
 
+pub(super) struct ProjectContext {
+    pub tier_snapshot: Arc<TierSnapshot>,
+    pub runtime: RuntimeInfo,
+    pub secrets: Arc<[String]>,
+    pub presence: Arc<crate::presence::PresenceTracker>,
+}
+
+#[cfg(test)]
 pub(super) fn project<R, S: SystemRepository>(
     svc: &LiveService<R, S>,
     raw: ClusterLiveRaw,
@@ -53,9 +61,31 @@ pub(super) fn project<R, S: SystemRepository>(
     window: Window,
     verifier_pool: Option<&verifiers::ExternalVerifierPoolSnapshot>,
 ) -> Result<Value, DomainError> {
-    let tier_snapshot = svc.tier_snapshot();
-    let (provers_value, prover_keys) =
-        super::presence::provers_with_tiers(svc, &raw, &window, &tier_snapshot.config);
+    let ctx = ProjectContext {
+        tier_snapshot: svc.tier_snapshot(),
+        runtime: svc.runtime()?,
+        secrets: Arc::clone(&svc.secrets),
+        presence: Arc::clone(&svc.presence),
+    };
+    project_with_context(&ctx, raw, tasks, window, verifier_pool)
+}
+
+pub(super) fn project_with_context(
+    ctx: &ProjectContext,
+    raw: ClusterLiveRaw,
+    tasks: Vec<Value>,
+    window: Window,
+    verifier_pool: Option<&verifiers::ExternalVerifierPoolSnapshot>,
+) -> Result<Value, DomainError> {
+    let tier_snapshot = &ctx.tier_snapshot;
+    let secrets = ctx.secrets.as_ref();
+    let (provers_value, prover_keys) = super::presence::provers_with_context(
+        &ctx.presence,
+        secrets,
+        &raw,
+        &window,
+        &tier_snapshot.config,
+    );
     let Window {
         now,
         started,
@@ -65,13 +95,13 @@ pub(super) fn project<R, S: SystemRepository>(
         leaderboards,
         ..
     } = window;
-    let runtime = svc.runtime()?;
+    let runtime = &ctx.runtime;
     let mut planners = vec![];
     let mut planner_ids = BTreeSet::new();
     for p in &raw.presence {
         if super::presence::is_planner_presence(p) {
             planner_ids.insert(p.member_key.clone());
-            planners.push(json!({"member":p.member_key,"roles":p.roles,"last_seen_at":p.last_seen_at,"last_action":clip_snapshot_text(&p.last_action, SNAPSHOT_LAST_ACTION_BYTES, svc.secrets.as_ref())}));
+            planners.push(json!({"member":p.member_key,"roles":p.roles,"last_seen_at":p.last_seen_at,"last_action":clip_snapshot_text(&p.last_action, SNAPSHOT_LAST_ACTION_BYTES, secrets)}));
         }
     }
     let researchers = super::presence::canonical_researchers(&raw);
@@ -123,8 +153,8 @@ pub(super) fn project<R, S: SystemRepository>(
         .map(|c| {
             let mut row = json!({
                 "node_id":c.node_id, "task_id":c.task_id, "outcome":c.outcome,
-                "model_id":clip_snapshot_text(&c.model_id, super::tiers::MAX_MODEL_ID_BYTES, svc.secrets.as_ref()),
-                "harness":clip_snapshot_text(&c.harness, super::tiers::MAX_HARNESS_BYTES, svc.secrets.as_ref()),
+                "model_id":clip_snapshot_text(&c.model_id, super::tiers::MAX_MODEL_ID_BYTES, secrets),
+                "harness":clip_snapshot_text(&c.harness, super::tiers::MAX_HARNESS_BYTES, secrets),
                 "ended_at":c.ended_at,
                 "reported_total_tokens":c.reported_total_tokens,
             });

@@ -4,8 +4,86 @@
 //! credentials, or GitHub OAuth secrets are ever stored in [`AdminOverviewSummary`]
 //! or serialized into the overview payload.
 
+use super::live_cache::{swr_window_for, TtlCache};
+use super::read::emit_live_cache_checkpoint;
 use super::*;
 use serde_json::json;
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+const MAX_ADMIN_LIVE_SLOTS: usize = 8;
+
+/// Cache key for the `live` block inside `GET /api/admin/overview`.
+/// Admin views are caller-independent once `require_admin_role` succeeds.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct AdminLiveKey {
+    pub(crate) tier_digest: String,
+    pub(crate) online_window_bits: u64,
+    pub(crate) host_started_bits: Option<u64>,
+}
+
+/// Short-TTL + bounded SWR + singleflight cache for `AdminOverview.live`.
+/// When `ttl == Duration::ZERO`, falls back to zero-staleness in-flight
+/// singleflight coalescing so concurrent admin polls never run parallel loads.
+pub(crate) struct AdminLiveCache {
+    pub(crate) ttl: Duration,
+    swr_window: Duration,
+    slots: Mutex<HashMap<AdminLiveKey, Arc<TtlCache<Value>>>>,
+    zero_ttl_flights: InFlightCoalescer<AdminLiveKey, Value>,
+}
+
+impl AdminLiveCache {
+    pub(crate) fn new(ttl: Duration) -> Self {
+        Self {
+            ttl,
+            swr_window: swr_window_for(ttl),
+            slots: Mutex::new(HashMap::new()),
+            zero_ttl_flights: InFlightCoalescer::default(),
+        }
+    }
+
+    pub(crate) fn invalidate(&self) {
+        let mut slots = self
+            .slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for cache in slots.values() {
+            cache.invalidate();
+        }
+        slots.clear();
+        self.zero_ttl_flights.invalidate();
+    }
+
+    pub(crate) async fn get_or_load(
+        &self,
+        key: AdminLiveKey,
+        load: impl Future<Output = Result<Value, DomainError>> + Send + 'static,
+    ) -> Result<(Value, bool), DomainError> {
+        if self.ttl.is_zero() {
+            return self.zero_ttl_flights.get_or_load(key, load).await;
+        }
+        let slot = {
+            let mut slots = self
+                .slots
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(existing) = slots.get(&key) {
+                Arc::clone(existing)
+            } else {
+                if slots.len() >= MAX_ADMIN_LIVE_SLOTS {
+                    for cache in slots.values() {
+                        cache.invalidate();
+                    }
+                    slots.clear();
+                }
+                let fresh = Arc::new(TtlCache::with_swr_window(self.ttl, self.swr_window));
+                slots.insert(key, Arc::clone(&fresh));
+                fresh
+            }
+        };
+        slot.get_or_load(load).await
+    }
+}
 
 /// Sanitized, secret-free deployment summary extracted from [`HostConfig`] at startup.
 #[derive(Debug, Clone)]
@@ -135,11 +213,12 @@ pub(crate) struct AdminOverviewDeps<R> {
     pub summary: AdminOverviewSummary,
     pub operator_settings: Arc<AdminSettingsService<R>>,
     pub github: GitHubAccountService<R>,
+    pub admin_live_cache: Arc<AdminLiveCache>,
 }
 
 pub(crate) async fn assemble_admin_overview<R, S>(
     deps: &AdminOverviewDeps<R>,
-    registry: &ServiceRegistry<R, S>,
+    registry: &Arc<ServiceRegistry<R, S>>,
     auth: &AuthContext,
     now: f64,
     host_started_at: Option<f64>,
@@ -154,6 +233,9 @@ where
         + 'static,
     S: pm_data::SystemRepository + Send + Sync + 'static,
 {
+    if !auth.is_host_admin() {
+        return Err(DomainError::Forbidden("admin role required".into()));
+    }
     let planner_perm = deps.operator_settings.planner_permission().await?;
     let controls = json!([{
         "key": "planner_can_create_tasks",
@@ -181,12 +263,46 @@ where
         "deployment": deps.summary.deployment_rows(),
     });
 
-    let tier_reload = tier_metadata(&registry.live.tier_snapshot());
+    let tier_snapshot = registry.live.tier_snapshot();
+    let tier_reload = tier_metadata(&tier_snapshot);
 
-    let live = registry
-        .live
-        .admin_live_summary(auth, now, host_started_at, online_window_seconds)
+    // Coalesce and short-cache `AdminOverview.live` across concurrent admin polls
+    // while keeping `config`, `tier_reload`, `broadcasts`, `github`, and
+    // `maintenance` strictly fresh on every request.
+    let live_started = std::time::Instant::now();
+    let live_key = AdminLiveKey {
+        tier_digest: tier_snapshot.digest.clone(),
+        online_window_bits: online_window_seconds.to_bits(),
+        host_started_bits: host_started_at.map(f64::to_bits),
+    };
+    let live_registry = Arc::clone(registry);
+    let canonical_admin = AuthContext {
+        member_id: None,
+        roles: BTreeSet::from(["admin".to_string()]),
+        primary_role: Some("admin".to_string()),
+        ..Default::default()
+    };
+    let (live, live_hit) = deps
+        .admin_live_cache
+        .get_or_load(live_key, async move {
+            live_registry
+                .live
+                .admin_live_summary(
+                    &canonical_admin,
+                    now,
+                    host_started_at,
+                    online_window_seconds,
+                )
+                .await
+        })
         .await?;
+    let live_ttl_secs = deps.admin_live_cache.ttl.as_secs_f64();
+    let live_mode = if live_ttl_secs > 0.0 {
+        "admin_live_cache"
+    } else {
+        "admin_live_singleflight"
+    };
+    emit_live_cache_checkpoint(live_started, live_hit, live_ttl_secs, live_mode);
     let broadcasts = registry.live.broadcasts_overview(now).await?;
     let maintenance = registry.live.maintenance_state().await?;
 

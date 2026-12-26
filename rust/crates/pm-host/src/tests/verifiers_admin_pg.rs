@@ -114,6 +114,24 @@ async fn run_contract_checks(config: HostConfig, fixture_config: PgPoolConfig, d
     .execute(pool.pool())
     .await
     .unwrap();
+    sqlx::query(
+        "INSERT INTO nodes (node_id, task_id, statement, imports, version, status, difficulty, contributor, model_id, verified_body, verified_helpers)
+         VALUES ('n-done', 'L-demo', 'theorem done : True', '[]', 2, 'VERIFIED', 'hard', 'Ada:slot1', 'model-x', E'by\\n  trivial', '')",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO contribution_sessions (task_id, node_id, node_version, lease_epoch, agent_id, member_key, model_id, harness, started_at, last_activity_at, ended_at, active_seconds, saved_checkpoint, reported_total_tokens, outcome)
+         VALUES
+           ('L-demo', 'n-done', 2, 1, 'Bob:1', 'Bob', 'model-x', 'codex', $1 - 120, $1 - 60, $1 - 60, 60.0, 1, 500, 'CHECKPOINT'),
+           ('L-demo', 'n-done', 1, 2, 'Bob:1', 'Bob', 'model-x', 'codex', $1 - 240, $1 - 180, $1 - 180, 30.0, 0, 200, 'FAILED_FALSE'),
+           ('L-demo', 'n-done', 2, 3, 'Ada:1', 'Ada', 'model-x', 'codex', $1 - 50, $1 - 10, $1 - 10, 30.0, 0, 300, 'VERIFIED')",
+    )
+    .bind(now)
+    .execute(pool.pool())
+    .await
+    .unwrap();
 
     // Seed global_notices + global_receipts (delivered=2, acknowledged=1).
     let notice_id: i64 = sqlx::query_scalar(
@@ -291,8 +309,56 @@ async fn run_contract_checks(config: HostConfig, fixture_config: PgPoolConfig, d
     assert!(overview["live"]["runtime"]["version"].is_string());
     assert_eq!(overview["live"]["online"]["verifiers"]["jobs"]["QUEUED"], 0);
     assert_eq!(overview["live"]["outcomes"]["tasks_total"], 1);
+    assert_eq!(overview["live"]["outcomes"]["verified_leaves"], 1);
+    assert_eq!(overview["live"]["outcomes"]["verified_lines"], 2);
+    assert_eq!(overview["live"]["outcomes"]["assisted_handoffs"], 1);
+    assert_eq!(overview["live"]["outcomes"]["useful_replan_triggers"], 1);
+    assert_eq!(overview["live"]["runtime"]["total_active_minutes"], 2.0);
     assert!(overview["live"]["alerts"].is_array());
     assert!(overview["live"]["workers"].as_array().unwrap().is_empty());
+
+    // AdminOverview.live outcomes and active minutes must exactly match GET /api/cluster/live.
+    let cluster_live: Value = serde_json::from_str(
+        &client
+            .get(format!("{base}/api/cluster/live?public=0"))
+            .bearer_auth(ADMIN_SECRET)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(overview["live"]["outcomes"], cluster_live["outcomes"]);
+    assert_eq!(
+        overview["live"]["runtime"]["total_active_minutes"],
+        cluster_live["runtime"]["total_active_minutes"]
+    );
+
+    // Mutating maintenance must appear immediately on GET /api/admin/overview even while
+    // AdminOverview.live stays served from the short private live cache.
+    sqlx::query("UPDATE host_maintenance SET enabled = 1 WHERE singleton = 1")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    let overview_after_maint: Value = serde_json::from_str(
+        &client
+            .get(&overview_url)
+            .bearer_auth(ADMIN_SECRET)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(overview_after_maint["maintenance"]["enabled"], true);
+    assert_eq!(
+        overview_after_maint["live"]["outcomes"],
+        overview["live"]["outcomes"]
+    );
 
     // broadcasts section
     assert_eq!(overview["broadcasts"]["schedule"]["mode"], "normal");

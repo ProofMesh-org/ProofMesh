@@ -278,72 +278,86 @@ impl<R: ClusterRepository, S: SystemRepository> LiveService<R, S> {
         // pool HTTP telemetry fetch concurrently; short-circuit immediately on
         // repository error while preserving identical response semantics.
         let (raw, verifier_pool) = tokio::try_join!(
-            self.repo.live_projection_with_details(
-                now,
-                online_window_seconds,
-                !public,
-                tasks_summary
-            ),
+            self.repo
+                .live_projection_compact(now, online_window_seconds, !public, tasks_summary),
             async { Ok::<_, DataError>(self.fetch_verifier_pool().await) },
         )
         .map_err(DataError::into_domain)?;
-        let mut tasks = Vec::new();
-        if tasks_summary {
-            // A different reader may already be retrying a failed sample. Keep
-            // every row on the same observation as this response's pool totals.
-            let sample = self.verifier_pool.as_ref().and_then(|_| {
-                self.evidence
-                    .for_pool_sample(verifier_pool.as_ref().map(|pool| pool.workers.as_slice()))
-            });
-            let evidence = sample.as_deref().unwrap_or(self.evidence.as_ref());
-            for task in &raw.tasks {
-                let nodes = raw
-                    .task_nodes
-                    .get(&task.task_id)
-                    .map(Vec::as_slice)
-                    .unwrap_or_default();
-                let failures = (!public).then(|| {
-                    raw.task_failures
+        let ctx = snapshot::ProjectContext {
+            tier_snapshot: self.tier_snapshot(),
+            runtime: self.runtime()?,
+            secrets: Arc::clone(&self.secrets),
+            presence: Arc::clone(&self.presence),
+        };
+        let evidence = Arc::clone(&self.evidence);
+        let has_verifier_pool = self.verifier_pool.is_some();
+        let window = snapshot::Window {
+            now,
+            started: host_started_at.unwrap_or(now),
+            seconds: online_window_seconds,
+            public,
+            tasks_summary,
+            leaderboards,
+            viewer_member: auth.member_id.clone(),
+            admin: auth.is_host_admin(),
+        };
+        // Offload synchronous contribution folding, task solvability projection,
+        // recursive redaction, ETag hashing, and raw buffer drops off Tokio's
+        // async worker threads so concurrent `/api/health`, `/mcp`, and heartbeats
+        // never stall.
+        tokio::task::spawn_blocking(move || {
+            let mut tasks = Vec::new();
+            if tasks_summary {
+                // A different reader may already be retrying a failed sample. Keep
+                // every row on the same observation as this response's pool totals.
+                let sample = has_verifier_pool.then(|| {
+                    evidence.for_pool_sample(
+                        verifier_pool.as_ref().map(|pool| pool.workers.as_slice()),
+                    )
+                });
+                let evidence_ref = sample
+                    .as_ref()
+                    .and_then(|s| s.as_deref())
+                    .unwrap_or(evidence.as_ref());
+                for task in &raw.tasks {
+                    let nodes = raw
+                        .task_nodes
                         .get(&task.task_id)
                         .map(Vec::as_slice)
-                        .unwrap_or_default()
-                });
-                let entry = crate::workbench::summary(task.clone(), nodes, evidence, failures);
-                let t = &entry.task;
-                let row = json!({
-                    "task_id":t.task_id, "module_name":t.module_name, "status":t.status,
-                    "owner_planner":t.owner_planner, "priority":t.priority,
-                    "tags":if public { &[][..] } else { &t.tags[..] },
-                    "dispatch_enabled":t.dispatch_enabled, "catalogue_paused":entry.catalogue_paused,
-                    "open_nodes":t.open_nodes, "leased_nodes":t.leased_nodes,
-                    "verified_leaves":t.verified_leaves, "total_leaves":t.total_leaves,
-                    "needs_replan_nodes":t.needs_replan_nodes, "paused_count":t.paused_count,
-                    "solvability": entry.solvability, "solvability_tags":entry.solvability_tags,
-                });
-                tasks.push(row);
+                        .unwrap_or_default();
+                    let failures = (!public).then(|| {
+                        raw.task_failures
+                            .get(&task.task_id)
+                            .map(Vec::as_slice)
+                            .unwrap_or_default()
+                    });
+                    let entry =
+                        crate::workbench::summary(task.clone(), nodes, evidence_ref, failures);
+                    let t = &entry.task;
+                    let row = json!({
+                        "task_id":t.task_id, "module_name":t.module_name, "status":t.status,
+                        "owner_planner":t.owner_planner, "priority":t.priority,
+                        "tags":if public { &[][..] } else { &t.tags[..] },
+                        "dispatch_enabled":t.dispatch_enabled, "catalogue_paused":entry.catalogue_paused,
+                        "open_nodes":t.open_nodes, "leased_nodes":t.leased_nodes,
+                        "verified_leaves":t.verified_leaves, "total_leaves":t.total_leaves,
+                        "needs_replan_nodes":t.needs_replan_nodes, "paused_count":t.paused_count,
+                        "solvability": entry.solvability, "solvability_tags":entry.solvability_tags,
+                    });
+                    tasks.push(row);
+                }
             }
-        }
-        let mut value = snapshot::project(
-            self,
-            raw,
-            tasks,
-            snapshot::Window {
-                now,
-                started: host_started_at.unwrap_or(now),
-                seconds: online_window_seconds,
-                public,
-                tasks_summary,
-                leaderboards,
-                viewer_member: auth.member_id.clone(),
-                admin: auth.is_host_admin(),
-            },
-            verifier_pool.as_ref(),
-        )?;
-        redact(&mut value, &self.secrets);
-        Ok(LiveSnapshot {
-            etag: snapshot_etag(&value, public),
-            payload: value,
+            let mut value =
+                snapshot::project_with_context(&ctx, raw, tasks, window, verifier_pool.as_ref())?;
+            redact(&mut value, &ctx.secrets);
+            let etag = snapshot_etag(&value, public);
+            Ok(LiveSnapshot {
+                etag,
+                payload: value,
+            })
         })
+        .await
+        .map_err(|_| DomainError::Internal("live snapshot projection interrupted".into()))?
     }
 
     /// Bounded verifier pool health summary for `GET /api/verifiers` (#1003).
@@ -359,6 +373,9 @@ impl<R: ClusterRepository, S: SystemRepository> LiveService<R, S> {
 
     /// Admin overview live summary (`AdminOverview.live`, #1003).
     /// Intentionally excludes worker hardware fields from `live.workers`.
+    /// Skips leaderboard ranking (`proof_impact`), `recent_notes`, and ETag
+    /// hashing because `AdminOverview.live` only exposes runtime, outcomes,
+    /// alerts, online counts, and verifier worker metadata.
     pub async fn admin_live_summary(
         &self,
         auth: &AuthContext,
@@ -369,25 +386,49 @@ impl<R: ClusterRepository, S: SystemRepository> LiveService<R, S> {
         if !auth.is_host_admin() {
             return Err(DomainError::Forbidden("admin role required".into()));
         }
-        let snapshot = self
-            .cluster_live_sections(
-                auth,
-                now,
-                false,
-                host_started_at,
-                online_window_seconds,
-                LiveSections::Dashboard {
-                    tasks_summary: false,
-                    leaderboards: true,
-                },
-            )
-            .await?;
-        let verifier_mode = snapshot.payload["online"]["verifiers"]["verifier_mode"]
-            .as_str()
-            .unwrap_or("remote");
-        let mut summary = verifiers::project_admin_live(&snapshot.payload, verifier_mode);
-        redact(&mut summary, &self.secrets);
-        Ok(summary)
+        let (raw, verifier_pool) = tokio::try_join!(
+            self.repo
+                .live_projection_compact(now, online_window_seconds, false, false),
+            async { Ok::<_, DataError>(self.fetch_verifier_pool().await) },
+        )
+        .map_err(DataError::into_domain)?;
+        let ctx = snapshot::ProjectContext {
+            tier_snapshot: self.tier_snapshot(),
+            runtime: self.runtime()?,
+            secrets: Arc::clone(&self.secrets),
+            presence: Arc::clone(&self.presence),
+        };
+        let window = snapshot::Window {
+            now,
+            started: host_started_at.unwrap_or(now),
+            seconds: online_window_seconds,
+            public: false,
+            tasks_summary: false,
+            leaderboards: false,
+            viewer_member: auth.member_id.clone(),
+            admin: true,
+        };
+        tokio::task::spawn_blocking(move || {
+            let payload = snapshot::project_with_context(
+                &ctx,
+                raw,
+                Vec::new(),
+                window,
+                verifier_pool.as_ref(),
+            )?;
+            let verifier_mode = payload["online"]["verifiers"]["verifier_mode"]
+                .as_str()
+                .unwrap_or("remote");
+            let mut summary = verifiers::project_admin_live_with_workers(
+                &payload,
+                verifier_mode,
+                verifier_pool.as_ref().map(|p| p.workers.as_slice()),
+            );
+            redact(&mut summary, &ctx.secrets);
+            Ok(summary)
+        })
+        .await
+        .map_err(|_| DomainError::Internal("admin live projection interrupted".into()))?
     }
 }
 

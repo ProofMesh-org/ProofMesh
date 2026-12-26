@@ -17,12 +17,18 @@ use serde_json::Value;
 /// Upper bound for the stale-while-revalidate grace window when TTL > 0.
 const MAX_SWR_WINDOW: Duration = Duration::from_secs(30);
 
-fn swr_window_for(ttl: Duration) -> Duration {
+pub(super) fn swr_window_for(ttl: Duration) -> Duration {
     if ttl.is_zero() {
         Duration::ZERO
     } else {
         ttl.saturating_mul(3).min(MAX_SWR_WINDOW)
     }
+}
+
+async fn encode_shared_live(snapshot: LiveSnapshot) -> Result<LiveResponse, DomainError> {
+    tokio::task::spawn_blocking(move || LiveResponse::shared(snapshot))
+        .await
+        .map_err(|_| DomainError::Internal("live response encode interrupted".into()))?
 }
 
 /// Maps the 5 distinct `/api/cluster/live` section combinations to `0..=4`.
@@ -281,7 +287,10 @@ impl SnapshotCache {
             return load.await.map(|snapshot| (snapshot.into(), false));
         }
         self.inner
-            .get_or_load(async move { load.await.and_then(LiveResponse::shared) })
+            .get_or_load(async move {
+                let snapshot = load.await?;
+                encode_shared_live(snapshot).await
+            })
             .await
     }
 }
@@ -632,7 +641,10 @@ impl InFlightLiveCoalescer {
                                 key: key_clone.clone(),
                                 completed: false,
                             };
-                            let value = load.await.and_then(LiveResponse::shared);
+                            let value = match load.await {
+                                Ok(snapshot) => encode_shared_live(snapshot).await,
+                                Err(err) => Err(err),
+                            };
                             let mut state = state_arc
                                 .lock()
                                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -684,7 +696,10 @@ impl InFlightLiveCoalescer {
             .cell
             .get_or_init(|| async {
                 hit = false;
-                let value = load.await.and_then(LiveResponse::shared);
+                let value = match load.await {
+                    Ok(snapshot) => encode_shared_live(snapshot).await,
+                    Err(err) => Err(err),
+                };
                 if !self.ttl.is_zero() {
                     if let Ok(ref response) = value {
                         let mut state = self
