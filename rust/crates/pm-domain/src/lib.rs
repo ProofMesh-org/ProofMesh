@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// ProofMesh Host compatibility version.
-pub const HOST_VERSION: &str = "4.4.1";
+pub const HOST_VERSION: &str = "4.5.0";
 
 /// Recommended minimum `proofmesh-client` version for upgrade reminders.
 pub const RECOMMENDED_CLIENT_VERSION: &str = "4.2.1";
@@ -128,6 +128,7 @@ pub mod error_boundary;
 pub mod event_stream;
 mod external_verifier;
 mod metrics;
+pub mod multi_merge;
 mod planner;
 pub mod projects;
 mod proof;
@@ -140,6 +141,7 @@ pub use checkpoint::*;
 pub use error_boundary::*;
 pub use external_verifier::*;
 pub use metrics::*;
+pub use multi_merge::*;
 pub use planner::*;
 pub use projects::is_valid_protocol_identifier;
 pub use proof::*;

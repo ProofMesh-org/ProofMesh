@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 async-trait.workspace = true
 axum.workspace = true
+http-body.workspace = true
 http-body-util.workspace = true
 pm-domain.workspace = true
 pm-service.workspace = true

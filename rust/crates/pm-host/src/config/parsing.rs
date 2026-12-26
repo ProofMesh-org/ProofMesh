@@ -626,6 +626,7 @@ impl fmt::Debug for HostConfig {
                     .as_ref()
                     .map(|_| "[REDACTED]"),
             )
+            .field("multi_merge", &self.multi_merge)
             .finish()
     }
 }

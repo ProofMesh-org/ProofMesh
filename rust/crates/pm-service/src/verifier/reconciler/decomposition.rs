@@ -4,8 +4,7 @@ use super::{
 };
 use crate::verifier::{
     assembly::{
-        assemble_glue_obligation, assemble_leaf_obligation, check_projected_task_bytes,
-        specialize_glue, AssembledLeanLeaf,
+        assemble_glue_obligation, assemble_leaf_obligation, specialize_glue, AssembledLeanLeaf,
     },
     client::{VerifierLeanPayload, VerifierRequestEnvelope},
     is_lean_l1_capability, McpDecompositionDispatchInput, McpDecompositionOutcome,
@@ -27,26 +26,6 @@ struct InlinePlan {
     original: CommitDecompositionRequest,
     #[serde(default)]
     auto_close: Vec<String>,
-}
-
-fn check_decomposition_size(
-    ctx: &DecompositionVerificationContext,
-    req: &CommitDecompositionRequest,
-    other_bytes: usize,
-) -> Result<(), DomainError> {
-    let statements = req
-        .children
-        .iter()
-        .fold(ctx.leaf.statement.len(), |n, child| {
-            n.saturating_add(child.statement.len())
-        });
-    check_projected_task_bytes(
-        &ctx.leaf.task_id,
-        other_bytes,
-        statements,
-        req.glue_proof.len(),
-        req.glue_helpers.len(),
-    )
 }
 
 impl InlinePlan {
@@ -572,12 +551,6 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             &req.glue_helpers,
             input.submitted_imports.as_deref(),
         )?;
-        let other_bytes = self
-            .repo
-            .task_other_fragment_bytes(&ctx.leaf.task_id, std::slice::from_ref(&ctx.leaf.node_id))
-            .await
-            .map_err(DataError::into_domain)?;
-        check_decomposition_size(&ctx, req, other_bytes)?;
         let effective_imports: Vec<String> = assembled.effective_imports.iter().cloned().collect();
 
         let Some((trusted_cap, trusted_env)) = self.api.trusted_scope() else {
@@ -692,12 +665,8 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 auto_close: ids,
             };
             // Inlining adds helpers and bindings. Keep the already reserved
-            // original plan if the optional rewrite exceeds the task budget.
-            let candidate = plan.assemble(&ctx).and_then(|(rewritten, candidate)| {
-                check_decomposition_size(&ctx, &rewritten, other_bytes)?;
-                Ok((rewritten, candidate))
-            });
-            if let Ok((rewritten, candidate)) = candidate {
+            // original plan if the optional rewrite exceeds the 2 MiB single-node limit.
+            if let Ok((rewritten, candidate)) = plan.assemble(&ctx) {
                 let request = &mut lean_payload.request;
                 request.request_id = format!("pminline-{}", &job_id[3..]);
                 if rewritten.children.is_empty() && rewritten.shared_child_ids.is_empty() {

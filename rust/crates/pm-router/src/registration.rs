@@ -328,6 +328,21 @@ pub fn build_router(state: AppState) -> Router {
             post_route!(routes::account::internal_verifier_quarantine),
         );
     }
+    if state.multi_merge().is_some() {
+        app = app
+            .route(
+                "/internal/multi-merge/tasks",
+                read_route!(routes::multi_merge::list_tasks),
+            )
+            .route(
+                "/internal/multi-merge/tasks/{task_id}/export",
+                read_route_with_path!(routes::multi_merge::export_task),
+            )
+            .route(
+                "/internal/multi-merge/tasks/{task_id}/settle",
+                post_route_with_path!(routes::multi_merge::settle_task),
+            );
+    }
 
     let middleware_state = state.clone();
     app.fallback(missing_route)

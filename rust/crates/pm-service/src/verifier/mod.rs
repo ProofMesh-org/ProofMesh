@@ -8,6 +8,7 @@
 pub mod assembly;
 pub mod client;
 pub mod lanes;
+pub mod multi_merge;
 pub mod reconciler;
 
 use async_trait::async_trait;
@@ -21,6 +22,9 @@ pub use client::{
     ExternalVerifierApi, ExternalVerifierConfig, HttpExternalVerifier, SameHostPlanConfig,
     TrustedJobStatus, TrustedVerifierConfig, VerifierLeanPayload, VerifierRequestEnvelope,
     VerifierRunnerPayload,
+};
+pub use multi_merge::{
+    sign_multi_merge_receipt, verify_multi_merge_receipt, MultiMergeConfig, MultiMergeService,
 };
 pub use reconciler::ExternalVerifierBridge;
 
