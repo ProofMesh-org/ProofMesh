@@ -284,19 +284,29 @@ def main(args):
             delivery = deliveries[name]
             if name == "L2":
                 assert record(delivery)[0] == "pending_dispatch"
-                assert record(manual)[1] == "unverified"
+                assert record(manual)[:2] == ("pending_dispatch", "unverified")
                 q.start(stack)
-            wait_until(lambda: record(delivery)[0] != "pending_dispatch", name + " dispatch")
-            assert record(delivery)[0] == "dispatched", (name, record(delivery))
-            q.once()
-            wait_until(lambda: record(delivery)[0] != "dispatched", name + " reconciliation")
-            state, verification, outcome, receipt, request_id = record(delivery)
-            assert (state, outcome) == ("completed", "passed"), (name, state, outcome)
-            assert receipt["request_id"] == request_id and receipt["environment_id"] == q.environment
-            assert receipt["worker_id"] == q.base["PM_VERIFY_WORKER_ID"] and receipt["trusted"]
-            assert verification == ("verified" if name == "L1" else "unverified")
-            assert api("Plan", "GET", "/alpha/deliveries/" + delivery)["review_status"] == "pending"
-            print(name, "automatic receipt", outcome, verification, flush=True)
+            # Both L2 deliveries must be dispatched once the lane recovers.
+            # Either can be claimed first. Check each receipt against its own
+            # request and preserve the independent manual review decision.
+            expected = {delivery: "pending"}
+            if name == "L2":
+                expected[manual] = "accepted"
+            for item in expected:
+                wait_until(lambda: record(item)[0] != "pending_dispatch", name + " dispatch")
+                assert record(item)[0] == "dispatched", (name, record(item))
+            assert len({record(item)[4] for item in expected}) == len(expected)
+            for _ in expected:
+                q.once()
+            for item, review in expected.items():
+                wait_until(lambda: record(item)[0] != "dispatched", name + " reconciliation")
+                state, verification, outcome, receipt, request_id = record(item)
+                assert (state, outcome) == ("completed", "passed"), (name, state, outcome)
+                assert receipt["request_id"] == request_id and receipt["environment_id"] == q.environment
+                assert receipt["worker_id"] == q.base["PM_VERIFY_WORKER_ID"] and receipt["trusted"]
+                assert verification == ("verified" if name == "L1" else "unverified")
+                assert api("Plan", "GET", "/alpha/deliveries/" + item)["review_status"] == review
+                print(name, "automatic receipt", outcome, verification, review, flush=True)
         for name, q in queues.items():
             q.compare(args.host.with_name("verifier-shadow"), base, secret, deliveries[name], api)
         # Use the original L1 delivery as a second, independent shadow input.

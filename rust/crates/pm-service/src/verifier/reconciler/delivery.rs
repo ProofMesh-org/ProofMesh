@@ -191,9 +191,13 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     )
                     .await;
             }
+            // Manual acceptance can precede the first verifier sweep. Match
+            // the same review/work pairs as list_active_delivery_verifications.
             if !cand.bench_enabled
-                || cand.review_status != "pending"
-                || !matches!(cand.work_status.as_str(), "SUBMITTED" | "ACCEPTED")
+                || !matches!(
+                    (cand.review_status.as_str(), cand.work_status.as_str()),
+                    ("pending", "SUBMITTED") | ("accepted", "ACCEPTED")
+                )
             {
                 return false;
             }
