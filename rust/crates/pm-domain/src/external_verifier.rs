@@ -111,6 +111,18 @@ pub struct ExternalVerificationJobRecord {
 }
 
 impl ExternalVerificationJobRecord {
+    /// Only a settled, explicitly retryable failure can advance an implicit request.
+    pub fn is_retryable_failure(&self) -> bool {
+        !self.pending && retryable_external_result(self.result_json.as_deref())
+    }
+
+    /// Keep the public `auto_<24hex>` shape. The random first job ID namespaces
+    /// each logical request, while the ordinal lets racing callers agree on a key.
+    pub fn retry_submission_id(&self, ordinal: usize) -> String {
+        let digest = format!("{:x}", Sha256::digest(format!("{}:{ordinal}", self.job_id)));
+        format!("auto_{}", &digest[..24])
+    }
+
     pub fn to_public(&self) -> PublicVerificationJobRecord {
         PublicVerificationJobRecord {
             job_id: self.job_id.clone(),
@@ -128,6 +140,21 @@ impl ExternalVerificationJobRecord {
             exception_type: None,
         }
     }
+}
+
+pub fn retryable_external_result(raw: Option<&str>) -> bool {
+    raw.and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .is_some_and(|val| {
+            val.get("ok").and_then(Value::as_bool) == Some(false)
+                && val.get("retryable").and_then(Value::as_bool) == Some(true)
+        })
+}
+
+/// The next action for one caller-authorized logical submission.
+#[derive(Debug, PartialEq)]
+pub enum ImplicitSubmission {
+    Reserve(String),
+    Replay(Box<ExternalVerificationJobRecord>),
 }
 
 /// Lightweight external job projection for read-only submission-key status

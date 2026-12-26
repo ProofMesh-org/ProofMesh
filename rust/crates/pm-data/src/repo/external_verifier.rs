@@ -13,8 +13,8 @@ use async_trait::async_trait;
 use pm_domain::{
     CommitDecompositionOutcome, CommitDecompositionRequest, CommitVerifiedProofRequest,
     CreateExternalVerificationJobRequest, DecompositionVerificationContext,
-    DeliveryVerificationCandidate, ExternalVerificationJobRecord, LeafVerificationContext,
-    ReplanPreflightRequest, ReserveExternalJobOutcome,
+    DeliveryVerificationCandidate, ExternalVerificationJobRecord, ImplicitSubmission,
+    LeafVerificationContext, ReplanPreflightRequest, ReserveExternalJobOutcome,
 };
 use serde_json::Value;
 
@@ -33,6 +33,38 @@ pub trait ExternalVerifierRepository: Send + Sync {
 
     async fn preflight_replan(&self, _req: &ReplanPreflightRequest) -> Result<(), DataError> {
         Ok(())
+    }
+
+    /// Resolve the current attempt after the original implicit job has failed
+    /// retryably. Stores with historical random retry keys override this lookup.
+    async fn resolve_implicit_retry(
+        &self,
+        base: &ExternalVerificationJobRecord,
+    ) -> Result<ImplicitSubmission, DataError> {
+        let mut ordinal = 1;
+        loop {
+            let key = base.retry_submission_id(ordinal);
+            let Some(job) = self
+                .find_external_job_by_key(
+                    &base.operation,
+                    &base.member_id,
+                    &base.agent_id,
+                    &base.node_id,
+                    base.lease_epoch,
+                    &key,
+                )
+                .await?
+            else {
+                return Ok(ImplicitSubmission::Reserve(key));
+            };
+            if job.explicit_submission
+                || job.request_digest != base.request_digest
+                || !job.is_retryable_failure()
+            {
+                return Ok(ImplicitSubmission::Replay(Box::new(job)));
+            }
+            ordinal += 1;
+        }
     }
 
     async fn find_external_job_by_key(
@@ -240,6 +272,13 @@ impl ExternalVerifierRepository for PgRepositories {
             submission_id,
         )
         .await
+    }
+
+    async fn resolve_implicit_retry(
+        &self,
+        base: &ExternalVerificationJobRecord,
+    ) -> Result<ImplicitSubmission, DataError> {
+        helpers::resolve_implicit_retry(self, base).await
     }
 
     async fn reserve_external_job(
