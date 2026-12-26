@@ -185,6 +185,33 @@ mod tests {
     }
 
     #[test]
+    fn spdx_notice_survives_leaf_and_merged_assembly_without_changing_signatures() {
+        const NOTICE: &str = "-- SPDX-License-Identifier: Apache-2.0";
+        let mut task = fixture();
+        let ctx = LeafVerificationContext {
+            node_id: task.nodes[0].id.clone(),
+            task_id: task.task_id.clone(),
+            statement: task.frozen_statement.clone(),
+            module_name: task.module_name.clone(),
+            backend: "lean".into(),
+            ..Default::default()
+        };
+        let body = format!("{NOTICE}\nby rfl");
+        let plain_leaf = assemble_leaf_obligation(&ctx, "by rfl", "", None).unwrap();
+        let marked_leaf = assemble_leaf_obligation(&ctx, &body, "", None).unwrap();
+        let plain_task = assemble_task(&task).unwrap();
+        task.nodes[0].body = Some(body);
+        let marked_task = assemble_task(&task).unwrap();
+
+        for (plain, marked) in [(plain_leaf, marked_leaf), (plain_task, marked_task)] {
+            assert_eq!(marked.signature, plain.signature);
+            assert_eq!(marked.source.matches(NOTICE).count(), 1);
+            assert!(marked.source.contains(&format!("  {NOTICE}\n  by rfl")));
+            assert_ne!(marked.content_sha256, plain.content_sha256);
+        }
+    }
+
+    #[test]
     fn merged_source_limit_accepts_exact_utf8_size_and_rejects_one_more_byte() {
         let mut task = fixture();
         let available = MAX_MERGED_SOURCE_BYTES - assemble_task(&task).unwrap().source.len();
