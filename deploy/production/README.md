@@ -4,6 +4,58 @@ Host 构建还会按同一 Verifier 锁定产出独立的[五档受信验证服�
 
 日常改动先合入各仓 dev。发布 PR 将 Engine dev 合入 main。合并前在 [release.json](release.json) 固定已评审的 Client 和 Web 完整提交。更新 Client 时同步调整 participant-v3.yml 中固定的 Client checkout 提交，CI 会检查两处一致。Engine 取最终合并提交。Client 可以来自 dev，无须等它先进入 main。Web 从该提交在隔离 runner 上构建静态目录。两个仓库都不需要生产 SSH 权限。独立 Daemon 与独立 Goldbach 服务沿用各自线上版本。
 
+## HTTPS 代理（Caddy）独立升级与回退
+
+针对 #1300，生产 Caddy 固定升级到 v2.11.9，并要求版本至少为 v2.11.7。该修复只替换 HTTPS 代理二进制，和 PostgreSQL 迁移、pm-host Engine 版本切换保持独立，因此可以单独演练、验收和回退。脚本 [upgrade-caddy.sh](upgrade-caddy.sh) 会校验官方 v2.11.9 tarball 的 SHA-256 与 SHA-512，候选二进制会先执行 Caddyfile 校验，之后才备份当前二进制并原子替换。
+
+先记录当前基线，再执行只读预检。记录 Caddy 进程启动时间、HTTP/2 panic 计数、HTTP 5xx 计数和请求延迟，时间窗口至少覆盖最近 24 小时。
+
+```bash
+sudo deploy/production/upgrade-caddy.sh --check \
+  --caddy-bin /usr/bin/caddy \
+  --caddyfile /etc/caddy/Caddyfile
+```
+
+执行升级时保留默认的 `/opt/proofmesh/production/caddy-backups`，也可以按隔离环境传入 `--backup-dir`。`systemctl reload caddy.service` 只重新加载配置，不会替换已经运行的 Caddy 进程。升级必须原子替换二进制并执行 `systemctl restart caddy.service`，同时保留 `cap_net_bind_service` 和当前文件权限。
+
+```bash
+sudo deploy/production/upgrade-caddy.sh --upgrade \
+  --caddy-bin /usr/bin/caddy \
+  --caddyfile /etc/caddy/Caddyfile \
+  --verify-url https://proofmesh.example.com
+```
+
+正式环境使用 `proofmesh-proxy.service` 时，服务单元通过 `AmbientCapabilities=CAP_NET_BIND_SERVICE` 提供低端口绑定能力。对应的升级参数如下，脚本不需要再次调用 `setcap`。
+
+```bash
+sudo deploy/production/upgrade-caddy.sh --upgrade \
+  --caddy-bin /usr/local/bin/proofmesh-caddy \
+  --caddyfile /etc/proofmesh-proxy/Caddyfile \
+  --restart-cmd "systemctl restart proofmesh-proxy.service" \
+  --no-setcap
+```
+
+配套回退必须继续使用同一份目标路径、Caddyfile 和 service。每次升级备份会记录 canonical target path，回退前会核对 `--caddy-bin`，路径不一致时不会修改二进制或重启服务。
+
+```bash
+sudo deploy/production/upgrade-caddy.sh --rollback \
+  --caddy-bin /usr/local/bin/proofmesh-caddy \
+  --caddyfile /etc/proofmesh-proxy/Caddyfile \
+  --restart-cmd "systemctl restart proofmesh-proxy.service" \
+  --no-setcap
+```
+
+升级后再次记录进程启动时间、panic 计数、5xx 计数和延迟，并核对 HTTP/1.1、HTTP/2、TLS、首页、`/api/runtime`、`/api/cluster/live?public=1`、只读 `/mcp` initialize 以及首页引用的静态资源。若验收失败，先查看脚本输出的回退命令。需要立即恢复上一份二进制时执行以下命令。
+
+```bash
+sudo deploy/production/upgrade-caddy.sh --rollback \
+  --caddy-bin /usr/bin/caddy \
+  --caddyfile /etc/caddy/Caddyfile \
+  --verify-url https://proofmesh.example.com
+```
+
+升级完成后保持 24 小时观察窗口。只有在 panic 计数保持为零、5xx 没有异常回升、HTTP/2 与 HTTP/1.1 验收持续通过且延迟处于基线可接受范围内，才关闭 #1300。此过程不包含数据库迁移和 Engine cutover。
+
 ## 准备一次发布
 
 1. 订好 Engine 版本，核对 `pyproject.toml`、`rust/Cargo.toml`、`Cargo.lock` 和 `rust/crates/pm-domain/src/lib.rs` 的 `HOST_VERSION`（与 `plan.py` 校验一致）。使用新的稳定版本。发布 PR 会拒绝版本分歧、倒退和指向其他提交的标签。
