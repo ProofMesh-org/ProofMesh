@@ -58,6 +58,8 @@ sudo deploy/production/upgrade-caddy.sh --rollback \
 
 ## 准备一次发布
 
+> **一键准备工具**：可直接在 Actions 手动触发 [Prepare Release](../../.github/workflows/release-prep.yml)（默认 `dry_run=true` 预演，确认后改 `false` 自动创建 `release/vX.Y.Z -> main` PR），或在本地运行 `python3 scripts/release_prep.py --bump patch --verify-main-ancestry --check-compose-parity --dry-run` 同步下方全部版本、锁文件与 BOM 声明并完成自检。
+
 1. 订好 Engine 版本，核对 `pyproject.toml`、`rust/Cargo.toml`、`Cargo.lock` 和 `rust/crates/pm-domain/src/lib.rs` 的 `HOST_VERSION`（与 `plan.py` 校验一致）。使用新的稳定版本。发布 PR 会拒绝版本分歧、倒退和指向其他提交的标签。
 2. 需要更新用户侧 Worker 时，同步更新 deploy/verifier/release-tag、Engine 和 Client 两份 Compose。计划阶段匿名读取 Latest Release 的 `release.json` 和目标镜像索引。已有镜像按同一索引摘要在两个架构上测试。确认新标签缺失时，两个架构用本次 release Worker 构建并验收，即使引入标签的上一次推送已被跳过。确认健康后再通过 `participant-v3.yml` 提升唯一稳定别名 `:participant-v3`（旧 `:participant-v1` 别名已退役）。Web 或 Client 没有改动时保留对应提交。
 3. 核对预发站的设备登录和草稿回执。发布 PR 在两个原生架构上检查稳定版 Client 安装包、Compose、真实 Lean、Mathlib 和 PostgreSQL。amd64 使用待上线的静态 Host，arm64 使用同一提交的原生 Host。CI 里的 GitHub 会话由夹具创建。
