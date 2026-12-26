@@ -203,9 +203,17 @@ jobs:
             cargo build --locked --manifest-path rust/Cargo.toml -p pm-host --bin pm-host
             host=rust/target/debug/pm-host
           fi
+          # Stage the native test before the harness creates its disposable PG16 and verifier credentials.
+          auto_close_test=$(cargo test --locked --manifest-path rust/Cargo.toml -p pm-service \
+            --test pg_refinement_keep_child --no-run --message-format=json-render-diagnostics |
+            jq -ers '[.[] | select(.reason == "compiler-artifact" and .profile.test and
+              .target.name == "pg_refinement_keep_child") | .executable] |
+              if length == 1 then .[0] else error("expected one pg_refinement_keep_child test executable") end')
+          test -x "$auto_close_test"
           python scripts/e2e_participant.py --host "$host" \
             --client candidate/production-client/client.pyz \
             --verifier-server independent-verifier/target/debug/pm-verifier-server \
+            --auto-close-test "$auto_close_test" \
             --image "$IMAGE"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: runner.arch == 'ARM64'
