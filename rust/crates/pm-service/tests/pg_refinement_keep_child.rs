@@ -637,6 +637,78 @@ fn data_request(
 }
 
 #[tokio::test]
+async fn production_drain_fences_retained_children_after_receipt_replay() {
+    #[derive(Debug)]
+    struct Draining;
+    impl pm_domain::ClaimDrain for Draining {
+        fn active(&self) -> bool {
+            true
+        }
+    }
+    for mode in ["open", "no_keep", "replay"] {
+        let Some((pool, cleanup)) = fixture().await else {
+            return;
+        };
+        insert_task(&pool, "t").await;
+        insert_leased(&pool, "t", "root", "Ada:1", 2).await;
+        insert_leased(&pool, "t", "sh", "Bob:1", 5).await;
+        let repo = PgRepositories::new(pool.clone());
+        let draining = repo.clone().with_claim_drain(Some(Arc::new(Draining)));
+        let mut req = data_request("root", "sh", &[]);
+        if mode == "replay" {
+            let before = repo.commit_decomposition(&req).await.unwrap();
+            assert!(before.kept_claim.is_some());
+            let replay = draining.commit_decomposition(&req).await.unwrap();
+            assert!(replay.replayed);
+            // JSON receipt round-tripping may round an epoch by one f64 ULP.
+            // Require the original identity and all other metadata unchanged.
+            let original = before.kept_claim.unwrap();
+            let mut kept = replay.kept_claim.unwrap();
+            assert!((kept.lease_expires_at - original.lease_expires_at).abs() < 1e-6);
+            let old_deadline = original.initial_activity_deadline_at.unwrap();
+            assert!((kept.initial_activity_deadline_at.unwrap() - old_deadline).abs() < 1e-6);
+            kept.lease_expires_at = original.lease_expires_at;
+            kept.initial_activity_deadline_at = original.initial_activity_deadline_at;
+            assert_eq!(kept, original);
+        } else {
+            let error = draining.commit_decomposition(&req).await.unwrap_err();
+            assert!(error.to_string().contains("HOST_DRAINING"), "{error}");
+            let parent: (String, i32, f64) = sqlx::query_as(
+                "SELECT status,lease_epoch,lease_expires_at FROM nodes WHERE node_id='root'",
+            )
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+            assert_eq!(parent, ("LEASED".into(), 2, EXPIRY));
+            if mode == "open" {
+                req.operation = "submit_skeleton".into();
+                req.shared_child_ids.clear();
+                req.keep_fallback = "open".into();
+            } else {
+                req.keep_child_id = None;
+            }
+            let outcome = draining.commit_decomposition(&req).await.unwrap();
+            assert!(outcome.kept_claim.is_none());
+            if mode == "open" {
+                assert_eq!(outcome.keep_status.as_deref(), Some("OPEN"));
+                assert_eq!(outcome.keep_reason.as_deref(), Some("HOST_DRAINING"));
+            }
+            let idle: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM nodes WHERE node_id IN ('c1','c2')
+                 AND status='OPEN' AND lease_epoch=0 AND claimed_by IS NULL",
+            )
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+            assert_eq!(idle, 2);
+            assert!(draining.commit_decomposition(&req).await.unwrap().replayed);
+        }
+        pool.close().await;
+        cleanup.finish().await;
+    }
+}
+
+#[tokio::test]
 async fn data_layer_refinement_keep_child_tier_rollback_and_receipt_replay() {
     let Some((pool, cleanup)) = fixture().await else {
         return;

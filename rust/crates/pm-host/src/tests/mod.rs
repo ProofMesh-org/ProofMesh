@@ -1,4 +1,5 @@
 mod admin_node_pg;
+mod drain_pg;
 mod github_account_pg;
 mod live_singleflight;
 mod presence_pg;
@@ -84,6 +85,7 @@ fn unwired_config() -> HostConfig {
         tier_overrides: Vec::new(),
         member_tier_overrides: BTreeMap::new(),
         tier_overrides_file: None,
+        drain_file: None,
         allow_unwired: true,
         metacognition: false,
         client_artifacts_hosted: false,

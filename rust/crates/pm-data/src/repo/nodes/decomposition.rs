@@ -400,7 +400,11 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
                 .bind(&parent.task_id)
                 .fetch_one(&mut **tx)
                 .await?;
-        let soft_blocker = if task_status == "GOLDBACH_STANDBY" {
+        // A verifier can settle work queued before the drain. Keep receipt
+        // replay above intact and honour the requested rollback/open policy.
+        let soft_blocker = if repo.draining() {
+            Some("HOST_DRAINING")
+        } else if task_status == "GOLDBACH_STANDBY" {
             Some("GOLDBACH_STANDBY")
         } else if !schedule_permits_task(&policy, &parent.task_id) {
             Some("GLOBAL_SCHEDULE")

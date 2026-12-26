@@ -46,9 +46,10 @@ pub(super) async fn work(
     project: &str,
     query: &ProjectPage,
     claimable_only: bool,
+    draining: bool,
 ) -> DbResult<Value> {
     // Advisory only. The write path checks the policy after locking the work.
-    let dispatch = dispatch_allowed(db).await?;
+    let dispatch = !draining && dispatch_allowed(db).await?;
     let rows = sqlx::query_scalar(
         "SELECT to_jsonb(item) FROM (
             SELECT w.project_id,w.work_id,w.title,w.kind,w.bench_id,w.manifest_version,

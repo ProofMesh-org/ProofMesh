@@ -14,6 +14,12 @@ pub const RECOMMENDED_CLIENT_VERSION: &str = "4.2.0";
 /// Service identifier exposed by `/api/health` and `/api/runtime`.
 pub const SERVICE_NAME: &str = "ProofMesh";
 
+/// Host-local admission policy for new leases only. Never changes an
+/// existing lease or the persisted scheduler policy.
+pub trait ClaimDrain: Send + Sync + std::fmt::Debug {
+    fn active(&self) -> bool;
+}
+
 /// Domain-level error taxonomy shared across data, service, and router layers.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum DomainError {

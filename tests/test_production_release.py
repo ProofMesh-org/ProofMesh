@@ -1665,8 +1665,8 @@ def test_web_build_receipt_survives_artifact_packaging_and_unpack(web_release, t
     (tmp_path / "deploy/production/release.json").write_text("{}")
     publish = (ROOT / "deploy/production/publish.sh").read_text()
     package = publish[publish.index("cp -R candidate/production-web"):publish.index('mkdir "$stage/client"')]
-    receipt = publish[publish.index('jq --arg engine "$GITHUB_SHA" --arg version'):
-                      publish.index("require_tip\ntar -czf")]
+    start = publish.index('jq --arg engine "$GITHUB_SHA" --arg version')
+    receipt = publish[start:publish.index("\nrequire_tip\n", start)]
     subprocess.run(["bash", "-euo", "pipefail", "-c", package + receipt], cwd=tmp_path, check=True,
                    env={"PATH": os.environ["PATH"], "stage": str(stage), "GITHUB_SHA": web_release.name,
                         "VERSION": "3.0.0", "IMAGE": "fixture", "digest": "fixture", "client_commit": "fixture"})
@@ -2696,3 +2696,85 @@ def test_blue_green_verify_and_retention_and_invalid_slot_guards(tmp_path, monke
     (tmp_path / receive.HOST_SLOT_FILE).symlink_to(dirs["old"])
     with pytest.raises(RuntimeError, match="symbolic link not allowed"):
         receive._active_host_slot()
+
+
+@linux
+def test_production_drain_readonly():
+    """Exercise psql on a disposable PG16 with no TCP listener or inherited DSN."""
+    import tempfile
+
+    binaries = Path("/usr/lib/postgresql/16/bin")
+    if not all((binaries / name).is_file() for name in ("initdb", "pg_ctl", "psql")):
+        pytest.skip("needs local PostgreSQL 16 server and psql")
+    with tempfile.TemporaryDirectory(dir="/tmp") as socket:
+        identity = {}
+        if os.getuid() == 0:
+            import pwd
+            account = pwd.getpwnam("postgres")
+            os.chown(socket, account.pw_uid, account.pw_gid)
+            identity = dict(user=account.pw_uid, group=account.pw_gid, extra_groups=[])
+
+        def pg(tool, *args, check=True):
+            return subprocess.run(
+                [binaries / tool, *args], cwd=socket, env={"PATH": os.defpath, "LC_ALL": "C"},
+                capture_output=True, text=True, timeout=30, check=check, **identity,
+            )
+
+        psql = ("psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-h", socket, "-U", "fixture", "-d", "postgres")
+
+        def sample(sql, *, error=False):
+            result = pg(*psql, "-c", sql, "-f", "sample.sql", check=not error)
+            if error:
+                assert result.returncode != 0 and not result.stdout
+                return
+            assert len(result.stdout.splitlines()) == 1 and "private-value" not in result.stdout
+            return json.loads(result.stdout)["decision"]
+
+        (Path(socket) / "sample.sql").write_bytes((ROOT / "deploy/production/drain-readonly.sql").read_bytes())
+        pg("initdb", "--no-sync", "-D", "data", "-U", "fixture", "--auth-local=trust", "--auth-host=reject")
+        pg("pg_ctl", "-D", "data", "-w", "-l", "server.log", "-o",
+           f"-h '' -k {socket} -c autovacuum=off -c max_prepared_transactions=1", "start")
+        try:
+            # Omit constraints to exercise inconsistent old data.
+            assert sample("""
+                CREATE SCHEMA pilot;
+                ALTER ROLE fixture SET search_path = pilot, public;
+                SET search_path = pilot, public;
+                CREATE TABLE schema_migrations (version int);
+                CREATE TABLE nodes (status text, lease_expires_at float8, claimed_by text);
+                CREATE TABLE pm_work_items (status text, expires_at timestamptz, holder_id text);
+                CREATE TABLE external_verification_jobs (pending bool, status text, result_json text);
+                CREATE TABLE pm_delivery_verifications (dispatch_state text, verifier_request_id text, verifier_request_json text);
+                CREATE TABLE pm_project_dispatch_guards (active bool);
+                CREATE TABLE task_merge_retries (attempt int);
+                CREATE TABLE contribution_sessions (outcome text, ended_at float8);
+                CREATE TABLE tasks (status text, dispatch_enabled int);
+                CREATE TABLE pm_project_benches (enabled bool);
+                INSERT INTO tasks VALUES ('ACTIVE', 1);
+                INSERT INTO pm_project_benches VALUES (true);
+                INSERT INTO schema_migrations VALUES (0), (42);
+            """) == "QUIET_SAMPLE_ONLY"
+            for table, values, decision in [
+                ("nodes", "'LEASED', 0, 'private-value'", "REVIEW_EXPIRED"),
+                ("nodes", "'LEASED', NULL, 'private-value'", "STOP_INCONSISTENT"),
+                ("nodes", "'LEASED', extract(epoch FROM now())+60, 'private-value'", "STOP_IN_FLIGHT"),
+                ("pm_work_items", "'LEASED', now()+interval '1 hour', 'private-value'", "STOP_IN_FLIGHT"),
+                ("external_verification_jobs", "true, 'QUEUED', NULL", "STOP_IN_FLIGHT"),
+                ("external_verification_jobs", "false, 'QUEUED', NULL", "STOP_INCONSISTENT"),
+                ("pm_delivery_verifications", "'pending_dispatch', '', NULL", "STOP_IN_FLIGHT"),
+                ("pm_delivery_verifications", "'dispatched', 'private-value', NULL", "STOP_IN_FLIGHT"),
+                ("pm_project_dispatch_guards", "true", "STOP_IN_FLIGHT"),
+                ("task_merge_retries", "1", "STOP_IN_FLIGHT"),
+                ("contribution_sessions", "'ACTIVE', NULL", "STOP_IN_FLIGHT"),
+            ]:
+                assert sample(f"INSERT INTO {table} VALUES ({values})") == decision, table
+                pg(*psql, "-c", f"DELETE FROM {table}")
+            assert sample("BEGIN; PREPARE TRANSACTION 'private-value'") == "REVIEW_SESSIONS"
+            assert sample("ROLLBACK PREPARED 'private-value'") == "QUIET_SAMPLE_ONLY"
+            pg(*psql, "-c", "BEGIN; LOCK TABLE nodes IN ACCESS EXCLUSIVE MODE; PREPARE TRANSACTION 'busy'")
+            sample("SELECT 1 WHERE false", error=True)
+            assert sample("ROLLBACK PREPARED 'busy'") == "QUIET_SAMPLE_ONLY"
+            assert sample("DELETE FROM schema_migrations WHERE version=0") == "STOP_TARGET"
+            sample("ALTER TABLE nodes SET SCHEMA public", error=True)
+        finally:
+            pg("pg_ctl", "-D", "data", "-w", "-m", "immediate", "stop")

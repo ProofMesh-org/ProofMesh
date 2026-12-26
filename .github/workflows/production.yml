@@ -242,7 +242,7 @@ jobs:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'ProofMesh-org/ProofMesh'
     runs-on: ubuntu-24.04
     environment: production
-    timeout-minutes: 45
+    timeout-minutes: 90
     permissions:
       contents: write
       packages: write
@@ -275,7 +275,8 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
-      - name: Deploy the verified combination and publish its receipt
+      - name: Deploy the verified combination
+        id: deploy
         env:
           GH_TOKEN: ${{ github.token }}
           CLIENT_TOKEN: ${{ steps.app.outputs.token }}
@@ -285,4 +286,33 @@ jobs:
           DEPLOY_KEY: ${{ secrets.PRODUCTION_SSH_KEY }}
           KNOWN_HOSTS: ${{ secrets.PRODUCTION_SSH_KNOWN_HOSTS }}
           EXPECTED_VERIFY_LANES: ${{ vars.PRODUCTION_VERIFY_LANES }}
+          MIGRATION_SHA: ${{ vars.PRODUCTION_MIGRATION_SHA }}
+          WINDOW_KEY: ${{ secrets.PRODUCTION_WINDOW_KEY }}
+        run: bash deploy/production/publish.sh
+      # The drain and restore can outlast the original App token. Never put an
+      # App private key or the first token in the window helper.
+      - if: steps.deploy.outputs.window_previous != ''
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        id: promote-app
+        with:
+          app-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          owner: ProofMesh-org
+          repositories: proofmesh-client
+          permission-contents: write
+      - name: Complete the same migration with a fresh Client token
+        if: steps.deploy.outputs.window_previous != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CLIENT_TOKEN: ${{ steps.promote-app.outputs.token }}
+          DEPLOY_HOST: ${{ secrets.PRODUCTION_HOST }}
+          DEPLOY_PORT: ${{ secrets.PRODUCTION_PORT }}
+          DEPLOY_USER: ${{ secrets.PRODUCTION_USER }}
+          DEPLOY_KEY: ${{ secrets.PRODUCTION_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.PRODUCTION_SSH_KNOWN_HOSTS }}
+          EXPECTED_VERIFY_LANES: ${{ vars.PRODUCTION_VERIFY_LANES }}
+          MIGRATION_SHA: ${{ vars.PRODUCTION_MIGRATION_SHA }}
+          WINDOW_KEY: ${{ secrets.PRODUCTION_WINDOW_KEY }}
+          WINDOW_PREVIOUS: ${{ steps.deploy.outputs.window_previous }}
+          WINDOW_RECEIPT: ${{ steps.deploy.outputs.window_receipt }}
         run: bash deploy/production/publish.sh

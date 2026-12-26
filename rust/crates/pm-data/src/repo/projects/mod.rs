@@ -191,7 +191,7 @@ async fn execute(
                 ListWork {
                     page,
                     claimable_only,
-                } => list::work(&mut tx, project, page, *claimable_only).await?,
+                } => list::work(&mut tx, project, page, *claimable_only, repo.draining()).await?,
                 Work(id) => work::get(&mut tx, project, id).await?,
                 ListDeliveries { page, pending_only } => {
                     list::deliveries(&mut tx, project, page, *pending_only).await?
@@ -288,7 +288,7 @@ async fn execute(
                 )
                 .await?
             }
-            Claim(id, c) => work::claim(&mut tx, project, id, actor, c, ttl).await?,
+            Claim(id, c) => work::claim(repo, &mut tx, project, id, actor, c, ttl).await?,
             Submit(id, s) => {
                 delivery::submit(
                     &mut tx,

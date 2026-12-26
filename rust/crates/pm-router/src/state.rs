@@ -17,6 +17,7 @@ pub struct AppState {
     pub(super) routes: BTreeSet<RouteGroup>,
     pub(super) timeout: Duration,
     pub(super) flags: RuntimeFlags,
+    pub(super) claim_drain: Option<Arc<dyn pm_domain::ClaimDrain>>,
     pub(super) host_started_at: Option<f64>,
     pub(super) online_window_seconds: f64,
     pub(super) web: Option<Arc<dyn pm_service::account::web::WebFlow>>,
@@ -61,6 +62,7 @@ impl AppState {
             routes: RouteGroup::PHASE_ONE.into_iter().collect(),
             timeout: DEFAULT_REQUEST_TIMEOUT,
             flags: RuntimeFlags::default(),
+            claim_drain: None,
             host_started_at: None,
             online_window_seconds: DEFAULT_ONLINE_WINDOW_SECONDS,
             web: None,
@@ -72,6 +74,11 @@ impl AppState {
 
     pub fn with_verifier_quarantine_token(mut self, token: Option<String>) -> Self {
         self.verifier_quarantine_token = token;
+        self
+    }
+
+    pub fn with_claim_drain(mut self, drain: Option<Arc<dyn pm_domain::ClaimDrain>>) -> Self {
+        self.claim_drain = drain;
         self
     }
 

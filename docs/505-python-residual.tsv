@@ -2,6 +2,7 @@ path	category	owner	retirement_precondition
 contracts/runner-v1/reference_runner.py	cli_retained	#954/#877	Keep minimal stdlib Lab Runner Contract v1 reference CLI until native Rust reference runner reaches parity
 deploy/production/plan.py	maintenance_script	#691/#505	Move release pin and version checks to native pm-tools with equivalent failure gates
 deploy/production/receive.py	maintenance_script	#691/#505	Retire after a native forced-command receiver passes production cutover and rollback drills
+deploy/production/window.py	maintenance_script	#691/#505	Replace with a native window coordinator after database and dispatch drills reach parity
 scripts/check_image_pull.py	maintenance_script	#498/#505	Rust maintenance/checking command replacement and CI parity acceptance
 scripts/check_production_health.py	maintenance_script	#1300/#505	Replace when native pm-tools validates public release receipts, Client hashes and Web routing
 scripts/e2e_participant.py	participant_e2e	#499/#505	Pure Rust participant end-to-end replacement and rollback evidence
@@ -12,5 +13,6 @@ tests/test_image_pull_preflight.py	legacy_test	#499	Equivalent Rust contract cov
 tests/test_participant_compose.py	legacy_test	#499	Equivalent Rust contract coverage and pytest retirement review
 tests/test_production_health.py	legacy_test	#1300/#505	Port once native health checks cover drift, MIME, compression and error handling
 tests/test_production_release.py	legacy_test	#691/#505	Replace with native deployment tests covering failed promotion, archive isolation and MCP verification
+tests/test_production_window.py	legacy_test	#691/#505	Replace with native tests for production drain, verified restore and migration recovery
 tests/test_runner_contract.py	legacy_test	#954/#877	Port Lab Runner Contract v1 schema and CLI regression tests to native pm-tools once Rust reference runner ships
 tests/closure_proto/per_node.py	participant_e2e	#1137	Retire once the native overlay benchmark covers the standalone multi-layer Lean prototype

@@ -119,4 +119,5 @@ jobs:
         with:
           name: ${{ inputs.artifact }}
           path: ${{ runner.temp }}/pm-host-release.tar.gz
-          retention-days: 1
+          # Keep the exact tested binary across an overnight production window.
+          retention-days: 7

@@ -1,7 +1,7 @@
 use super::{
     cluster, conflict, event,
     runner::{verification, RunnerVerification},
-    DbResult, Failure, ProjectRunnerPreflight,
+    DbResult, Failure, PgRepositories, ProjectRunnerPreflight,
 };
 use pm_domain::projects::{Claim, NewWork, Source};
 use serde_json::{json, Value};
@@ -171,6 +171,7 @@ pub(super) async fn dispatch_allowed(db: &mut PgConnection) -> DbResult<bool> {
 }
 
 pub(super) async fn claim(
+    repo: &PgRepositories,
     db: &mut PgConnection,
     p: &str,
     w: &str,
@@ -199,6 +200,9 @@ pub(super) async fn claim(
         .await?;
     if !dispatch_allowed(db).await? {
         return Err(conflict("dispatch_restricted"));
+    }
+    if repo.draining() {
+        return Err(conflict("host_draining"));
     }
     let result: Value = sqlx::query_scalar(
         "UPDATE pm_work_items SET status='LEASED', holder_id=$3,
