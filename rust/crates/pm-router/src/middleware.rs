@@ -212,6 +212,10 @@ static REQUEST_COUNTER: AtomicU64 = AtomicU64::new(1);
 const REQUEST_ID: &str = "x-request-id";
 const REQUEST_ID_MAX_LEN: usize = 64;
 
+/// Distinguish a caller's correlation ID from one generated at the origin.
+#[derive(Clone, Copy)]
+pub(crate) struct ClientRequestId;
+
 /// Lock-free atomic HTTP request counter and duration accumulator for `/metrics`.
 #[derive(Debug, Default)]
 pub struct RouterTelemetry {
@@ -250,6 +254,9 @@ pub async fn request_context(
 ) -> Response {
     let method = request.method().as_str().to_owned();
     let path = request.uri().path().to_owned();
+    if request.headers().contains_key(REQUEST_ID) {
+        request.extensions_mut().insert(ClientRequestId);
+    }
     let request_id = request
         .headers()
         .get(REQUEST_ID)

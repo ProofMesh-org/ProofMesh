@@ -610,6 +610,17 @@ async fn cluster_live_serves_public_snapshots_with_etag_and_hides_private_ones()
     let app = build_router(state_with(&[RouteGroup::ClusterLive]));
     let (status, headers, body) = call(app.clone(), request("/api/cluster/live?public=1")).await;
     assert_eq!(status, StatusCode::OK);
+    let assert_shared = |headers: &HeaderMap| {
+        assert_eq!(
+            header_text(headers, "cache-control"),
+            "public, max-age=3, stale-while-revalidate=10"
+        );
+        assert_eq!(
+            header_text(headers, "vary"),
+            "Authorization, Cookie, X-Request-Id"
+        );
+    };
+    assert_shared(&headers);
     let payload = json(&body);
     assert_eq!(payload["online"]["total_nodes"], 0);
     assert_eq!(payload["outcomes"]["tasks_total"], 0);
@@ -632,9 +643,45 @@ async fn cluster_live_serves_public_snapshots_with_etag_and_hides_private_ones()
     assert_eq!(status, StatusCode::NOT_MODIFIED);
     assert!(body.is_empty());
     assert_eq!(header_text(&headers, "etag"), etag);
+    assert_shared(&headers);
 
-    let (status, _, _) = call(app, request("/api/cluster/live?public=0")).await;
+    let (status, headers, _) = call(app, request("/api/cluster/live?public=0")).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(header_text(&headers, "cache-control"), "no-store");
+}
+
+#[tokio::test]
+async fn live_cache_excludes_credentials_and_caller_ids_even_on_a_public_view() {
+    let app = build_router(state_with(&[RouteGroup::ClusterLive]));
+    let uri = "/api/cluster/live?public=1&view=online";
+    for (name, value, public_view) in [
+        ("authorization", "Bearer member".to_owned(), false),
+        ("authorization", "Bearer verifier".to_owned(), true),
+        ("authorization", "Basic ignored".to_owned(), true),
+        (
+            "cookie",
+            format!("__Host-proofmesh_session={}", session_cookie_for("member")),
+            false,
+        ),
+        ("cookie", "other=value".to_owned(), true),
+        ("x-request-id", "client-123".to_owned(), true),
+    ] {
+        let build = || Request::builder().uri(uri).header(name, &value);
+        let (status, headers, body) = call(app.clone(), build().body(Body::empty()).unwrap()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["public"], public_view);
+        assert_eq!(header_text(&headers, "cache-control"), "private, no-cache");
+        let etag = header_text(&headers, "etag");
+        let conditional = build()
+            .header(header::IF_NONE_MATCH, &etag)
+            .body(Body::empty())
+            .unwrap();
+        let (status, headers, body) = call(app.clone(), conditional).await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED);
+        assert!(body.is_empty());
+        assert_eq!(header_text(&headers, "cache-control"), "private, no-cache");
+        assert_eq!(header_text(&headers, "etag"), etag);
+    }
 }
 
 #[tokio::test]
@@ -646,8 +693,9 @@ async fn cluster_live_maps_service_errors() {
     let app = build_router(
         AppState::new(service).with_routes([RouteGroup::ClusterLive].into_iter().collect()),
     );
-    let (status, _, body) = call(app, request("/api/cluster/live?public=1")).await;
+    let (status, headers, body) = call(app, request("/api/cluster/live?public=1")).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(header_text(&headers, "cache-control"), "no-store");
     assert_eq!(json(&body)["error"], "dead pool");
 }
 
