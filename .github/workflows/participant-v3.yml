@@ -50,7 +50,7 @@ jobs:
           repository: ProofMesh-org/proofmesh-client
           # Do not dispatch a privileged workflow with a computed checkout ref.
           # test_participant_publish_channel_and_permissions checks release.json.
-          ref: 6d9f075241578ed7e820151d8349610019c1e31e
+          ref: a1988799c9936e9c02b8c3295499e79f0f06a3cf
           path: client
           persist-credentials: false
       - name: Resolve pinned independent ProofMesh-Verifier revision
@@ -120,11 +120,20 @@ jobs:
             --verifier-server independent-verifier/target/debug/pm-verifier-server --image "$image"
       - name: Exercise the DEV installer against the same candidate
         if: github.event_name == 'pull_request' || github.ref == 'refs/heads/dev'
+        env:
+          PROOFMESH_STAGING_ORIGIN: ${{ vars.PROOFMESH_STAGING_ORIGIN }}
+          PUBLISH_DEV: ${{ github.event_name == 'push' && github.ref == 'refs/heads/dev' && vars.ENABLE_PARTICIPANT_V3_DEV == 'true' }}
         run: |
           set -euo pipefail
+          if [ "$PUBLISH_DEV" = true ]; then
+            bash scripts/validate_staging_origin.sh
+          else
+            # Ordinary CI deliberately uses a test-only origin, never production.
+            PROOFMESH_STAGING_ORIGIN=https://staging.example.invalid
+          fi
           # deploy/verifier/compose.yml cut over to independent ProofMesh-Verifier (--service / PM_VERIFY_*);
           # proofmesh-client adopts the matching template before dev->main promotion (enforced by production.yml cmp).
-          (cd client && python -m proofmesh_client.bundle dist --dev-revision "$GITHUB_SHA")
+          (cd client && python -m proofmesh_client.bundle dist --dev-revision "$GITHUB_SHA" --staging-origin "$PROOFMESH_STAGING_ORIGIN")
           python client/scripts/check_bundle.py client/dist --dev-revision "$GITHUB_SHA"
           dev_image="ghcr.io/proofmesh-org/proofmesh-verifier:participant-v3-dev-$GITHUB_SHA"
           docker tag "$(awk '$1=="image:" {print $2}' deploy/verifier/compose.yml)" "$dev_image"

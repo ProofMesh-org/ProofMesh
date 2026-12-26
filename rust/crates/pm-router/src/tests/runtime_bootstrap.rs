@@ -59,6 +59,7 @@ async fn runtime_exposes_verifiable_commit_deployed_at_and_sorted_capabilities()
                 client_artifacts_hosted: true,
                 open_registration: Some(true),
                 installer_origin: Some("https://proofmesh.atan2.cc/".into()),
+                installer_channel: Some("dev".into()),
                 build_commit: Some(commit.into()),
                 deployed_at: Some("20261220T082735Z".into()),
                 verifier_pool_enabled: false,
@@ -75,6 +76,8 @@ async fn runtime_exposes_verifiable_commit_deployed_at_and_sorted_capabilities()
         payload["capabilities"],
         json!(["health", "runtime", "tasks"])
     );
+    assert_eq!(payload["installer_channel"], "dev");
+    assert_eq!(payload["installer_origin"], "https://proofmesh.atan2.cc");
     assert_eq!(payload["endpoints"]["web_bootstrap"], "/api/web/bootstrap");
 }
 
@@ -85,6 +88,7 @@ async fn runtime_sanitizes_invalid_metadata_and_never_leaks_secrets() {
             build_commit: Some("postgresql://user:secret@db/proofmesh".into()),
             deployed_at: Some("Bearer pm_super_secret_token".into()),
             installer_origin: Some("https://user:pass@evil.example/path?k=secret".into()),
+            installer_channel: Some("secret".into()),
             ..Default::default()
         }),
     );
@@ -109,6 +113,7 @@ async fn runtime_sanitizes_invalid_metadata_and_never_leaks_secrets() {
     assert_eq!(payload["commit"], Value::Null);
     assert_eq!(payload["deployed_at"], Value::Null);
     assert_eq!(payload["installer_origin"], Value::Null);
+    assert_eq!(payload["installer_channel"], Value::Null);
 }
 
 #[tokio::test]
@@ -119,6 +124,7 @@ async fn web_bootstrap_anonymous_shape_headers_and_project_api_modes() {
         client_artifacts_hosted: true,
         open_registration: Some(true),
         installer_origin: Some("https://proofmesh.atan2.cc/".into()),
+        installer_channel: Some("dev".into()),
         build_commit: Some(commit.into()),
         deployed_at: Some("2026-12-20T08:27:35Z".into()),
         verifier_pool_enabled: false,
@@ -144,6 +150,7 @@ async fn web_bootstrap_anonymous_shape_headers_and_project_api_modes() {
     assert_eq!(payload["github_username"], Value::Null);
     assert_eq!(payload["github_bound"], false);
     assert_eq!(payload["installer_origin"], "https://proofmesh.atan2.cc");
+    assert_eq!(payload["installer_channel"], "dev");
     assert_eq!(payload["version"], HOST_VERSION);
     assert_eq!(payload["commit"], commit);
     assert_eq!(payload["deployed_at"], "2026-12-20T08:27:35Z");

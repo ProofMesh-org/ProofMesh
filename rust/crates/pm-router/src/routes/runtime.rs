@@ -70,6 +70,8 @@ pub fn runtime_payload(
         "auth_required": runtime.auth_required,
         "github_login": runtime.github_login,
         "client_artifacts_hosted": flags.client_artifacts_hosted,
+        "installer_origin": flags.installer_origin.as_deref().and_then(sanitize_origin),
+        "installer_channel": flags.installer_channel.as_deref().filter(|v| matches!(*v, "dev" | "stable")),
         "endpoints": endpoint_directory(),
     })
 }
@@ -100,6 +102,7 @@ pub fn bootstrap_payload(
         "github_username": github_username,
         "github_bound": github_bound,
         "installer_origin": installer_origin,
+        "installer_channel": flags.installer_channel.as_deref().filter(|v| matches!(*v, "dev" | "stable")),
         "version": runtime.version,
         "commit": commit,
         "deployed_at": deployed_at,

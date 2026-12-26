@@ -420,6 +420,7 @@ async fn build_with_github(
             client_artifacts_hosted: config.client_artifacts_hosted,
             open_registration: config.github_login.then_some(config.open_registration),
             installer_origin,
+            installer_channel: config.installer_channel.clone(),
             build_commit: config.build_commit.clone(),
             deployed_at: config.deployed_at.clone(),
             verifier_pool_enabled: !config.delivery_verifiers.is_empty()

@@ -1962,6 +1962,12 @@ def test_staging_deploy_workflows_contract():
     assert "scripts/staging_smoke.sh" in smoke_step["run"]
     assert "EXPECTED_SHA" in smoke_step["env"]
     assert smoke_step["env"]["STAGING_SMOKE_RETRIES"] == "4"
+    assert smoke_step["env"]["STAGING_HEALTH_BASE"] == "${{ vars.PROOFMESH_STAGING_ORIGIN }}"
+    assert smoke_step["env"]["EXPECTED_INSTALLER_CHANNEL"] == "dev"
+    guard = next(
+        step for step in deploy_job["steps"] if step.get("name") == "Validate staging origin"
+    )
+    assert deploy_job["steps"].index(guard) < deploy_job["steps"].index(ssh_step)
 
 
 @linux
@@ -1984,6 +1990,8 @@ def test_staging_scripts_bash_syntax_and_dry_run(tmp_path):
             "--sha",
             sha,
             "--dry-run",
+            "--base-url",
+            "https://staging.example.invalid",
         ],
         capture_output=True,
         text=True,
@@ -3477,3 +3485,22 @@ def test_lake_merge_shell_scripts_syntax_and_entrypoint(tmp_path: Path):
         )
         assert "Usage: up.sh" in help_res.stdout
 
+
+@linux
+@pytest.mark.parametrize(("origin", "valid"), [
+    ("", False), ("http://staging.example.invalid", False),
+    ("https://staging.example.invalid/path", False),
+    ("https://staging.example.invalid/", False),
+    ("https://staging.example.invalid:0", False),
+    ("https://staging.example.invalid:65536", False),
+    ("https://staging.example.invalid", True),
+    ("https://staging.example.invalid:8443", True),
+])
+def test_staging_origin_validation(origin, valid):
+    result = subprocess.run(
+        ["bash", str(ROOT / "scripts/validate_staging_origin.sh")],
+        env={**os.environ, "PROOFMESH_STAGING_ORIGIN": origin},
+        capture_output=True,
+        text=True,
+    )
+    assert (result.returncode == 0) == valid

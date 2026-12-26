@@ -1058,3 +1058,46 @@ fn multi_merge_env_vars_parse_validate_and_reject_weak_or_reused_secrets() {
     });
     assert!(cross_reused.is_err());
 }
+
+#[test]
+fn installer_metadata_uses_explicit_channel_and_staging_build_origin() {
+    let staging = Some("https://staging.example.invalid");
+    assert_eq!(
+        resolve_installer_metadata(None, None, staging).unwrap(),
+        (
+            Some("https://staging.example.invalid".into()),
+            Some("dev".into())
+        )
+    );
+    assert!(
+        resolve_installer_metadata(Some("https://old.example.invalid".into()), None, staging)
+            .is_err()
+    );
+    assert!(resolve_installer_metadata(None, Some("stable".into()), staging).is_err());
+    assert_eq!(
+        resolve_installer_metadata(
+            Some("https://staging.example.invalid/".into()),
+            Some("dev".into()),
+            staging
+        )
+        .unwrap(),
+        resolve_installer_metadata(None, None, staging).unwrap()
+    );
+    assert_eq!(
+        resolve_installer_metadata(
+            Some("http://local.example:8787".into()),
+            Some("stable".into()),
+            None
+        )
+        .unwrap(),
+        (
+            Some("http://local.example:8787".into()),
+            Some("stable".into())
+        )
+    );
+    assert_eq!(
+        resolve_installer_metadata(None, None, None).unwrap(),
+        (None, None)
+    );
+    assert!(resolve_installer_metadata(None, Some("unknown".into()), None).is_err());
+}

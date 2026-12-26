@@ -587,6 +587,7 @@ impl fmt::Debug for HostConfig {
             .field("metacognition", &self.metacognition)
             .field("client_artifacts_hosted", &self.client_artifacts_hosted)
             .field("installer_origin", &self.installer_origin)
+            .field("installer_channel", &self.installer_channel)
             .field("build_commit", &self.build_commit)
             .field("deployed_at", &self.deployed_at)
             .field("github_login", &self.github_login)

@@ -55,6 +55,7 @@ pub struct RuntimeFlags {
     pub open_registration: Option<bool>,
     /// Origin serving `/install.sh`, `/install.ps1` and `/client.pyz`, if any.
     pub installer_origin: Option<String>,
+    pub installer_channel: Option<String>,
     /// Non-sensitive build/release git commit SHA exposed by `/api/runtime`.
     pub build_commit: Option<String>,
     /// Non-sensitive UTC deployment timestamp exposed by `/api/runtime`.
