@@ -1746,10 +1746,51 @@ async fn glue_decomposition_and_replan_enforce_2mib_limit_and_deduct_pruned_node
     });
 
     let heavy_glue = format!("by\n  -- {}\n  exact c_over", "b".repeat(250_000));
+    let oversized_single_node_glue =
+        format!("by\n  -- {}\n  exact c_over", "b".repeat(2 * 1024 * 1024));
     let before_enqueues = api.enqueue_count();
 
-    // 1. Decomposition glue pushing task over 2 MiB fails before enqueueing.
-    let decomp_over = call_tool(
+    // 1. Single-node decomposition glue exceeding 2 MiB is still rejected before enqueueing.
+    let decomp_node_over = call_tool(
+        &service,
+        &prover,
+        "decompose_node",
+        json!({
+            "mode": "refinement",
+            "node_id": "sz_leaf",
+            "agent_id": "Ada:1",
+            "lease_epoch": 1,
+            "submission_id": "sub_decomp_node_over",
+            "child_specs": [
+                {"node_id": "c_over", "statement": "0 + 2 = 2"},
+                {"node_id": "c_over_2", "statement": "2 = 2"}
+            ],
+            "glue_proof": oversized_single_node_glue
+        }),
+        99.0,
+    )
+    .await;
+    assert_eq!(
+        decomp_node_over["result"]["isError"], true,
+        "{decomp_node_over}"
+    );
+    let err_text = decomp_node_over["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(
+        err_text.contains("2097152") || err_text.contains("2 MiB"),
+        "{decomp_node_over}"
+    );
+    assert_eq!(
+        api.enqueue_count(),
+        before_enqueues,
+        "oversized single-node glue must never enqueue to external verifier"
+    );
+
+    // 2. Decomposition glue pushing whole task above 2 MiB (while the node itself
+    //    is <= 2 MiB) is now accepted because oversized tasks auto-promote to
+    //    multi-file Lake verification at merge time.
+    let decomp_ok = call_tool(
         &service,
         &prover,
         "decompose_node",
@@ -1768,51 +1809,35 @@ async fn glue_decomposition_and_replan_enforce_2mib_limit_and_deduct_pruned_node
         100.0,
     )
     .await;
-    assert_eq!(decomp_over["result"]["isError"], true, "{decomp_over}");
+    assert_eq!(decomp_ok["result"]["isError"], false, "{decomp_ok}");
+    let after_decomp = api.enqueue_count();
     assert!(
-        decomp_over["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("2 MiB"),
-        "{decomp_over}"
-    );
-    assert_eq!(
-        api.enqueue_count(),
-        before_enqueues,
-        "oversized decomposition glue must never enqueue to external verifier"
+        after_decomp > before_enqueues,
+        "decomposition above whole-task 2 MiB must enqueue to verifier"
     );
 
-    // 2. Replan glue pushing task over 2 MiB (where `sz_big` survives) fails before enqueueing.
-    let replan_over = call_tool(
+    // 3. Replan glue pushing whole task above 2 MiB (where `sz_big` survives)
+    //    also enqueues cleanly.
+    let heavy_replan_glue = format!("by\n  -- {}\n  exact c_over_replan", "b".repeat(250_000));
+    let replan_ok = call_tool(
         &service,
         &prover,
         "replan_node",
         json!({
             "action": "propose",
             "node_id": "sz_leaf",
-            "child_specs": [{"node_id": "c_over", "statement": "True"}],
-            "glue_proof": heavy_glue,
-            "rationale": "oversized replan"
+            "child_specs": [{"node_id": "c_over_replan", "statement": "True"}],
+            "glue_proof": heavy_replan_glue,
+            "rationale": "multi-file task replan"
         }),
         101.0,
     )
     .await;
-    assert_eq!(replan_over["result"]["isError"], true, "{replan_over}");
-    assert!(
-        replan_over["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("2 MiB"),
-        "{replan_over}"
-    );
-    assert_eq!(
-        api.enqueue_count(),
-        before_enqueues,
-        "oversized replan glue must never enqueue to external verifier"
-    );
+    assert_eq!(replan_ok["result"]["isError"], false, "{replan_ok}");
+    let after_replan = api.enqueue_count();
+    assert_eq!(after_replan, after_decomp + 1);
 
-    // 3. Replan pruning the 1.9 MiB child (`sh_old_big`) deducts its bytes so a
-    //    250 KB replacement glue (1.9M + 250K > 2 MiB if not deducted) still succeeds.
+    // 4. Replan pruning the 1.9 MiB child (`sh_old_big`) also succeeds.
     let padded_shrink_glue = format!("by\n  -- {}\n  exact sh_small", "c".repeat(250_000));
     let shrink_ok = call_tool(
         &service,
@@ -1830,7 +1855,7 @@ async fn glue_decomposition_and_replan_enforce_2mib_limit_and_deduct_pruned_node
     )
     .await;
     assert_eq!(shrink_ok["result"]["isError"], false, "{shrink_ok}");
-    assert_eq!(api.enqueue_count(), before_enqueues + 1);
+    assert_eq!(api.enqueue_count(), after_replan + 1);
 
     pool.close().await;
     cleanup.finish().await;

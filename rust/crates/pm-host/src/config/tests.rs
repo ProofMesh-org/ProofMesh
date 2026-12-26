@@ -392,6 +392,9 @@ fn host_config_debug_redacts_all_sensitive_values() {
     let verify_receipt_secret = "pm-verify-receipt-secret-fedcba9876543210";
     let verify_fallback_secret = "pm-verify-fallback-secret-1122334455667788";
     let quarantine_secret = "pm-quarantine-secret-99887766554433221100";
+    let multi_merge_token = "pm-multi-merge-token-1234567890abcdef1234";
+    let multi_merge_receipt_key = "pm-multi-merge-receipt-key-abcdef0123456789";
+    let multi_merge_fallback_key = "pm-multi-merge-fallback-key-9876543210fedcba";
 
     let cfg = HostConfig::from_lookup(|key| match key {
         "PROOFMESH_DATABASE_URL" => Some(format!(
@@ -410,6 +413,9 @@ fn host_config_debug_redacts_all_sensitive_values() {
         "PM_VERIFY_RECEIPT_FALLBACK_KEYS" => Some(verify_fallback_secret.into()),
         "PM_VERIFY_WORKER_ID" => Some("*".into()),
         "PM_VERIFY_QUARANTINE_TOKEN" => Some(quarantine_secret.into()),
+        "PM_MULTI_MERGE_TOKEN" => Some(multi_merge_token.into()),
+        "PM_MULTI_MERGE_RECEIPT_KEY" => Some(multi_merge_receipt_key.into()),
+        "PM_MULTI_MERGE_FALLBACK_RECEIPT_KEYS" => Some(multi_merge_fallback_key.into()),
         _ => None,
     })
     .unwrap();
@@ -430,6 +436,9 @@ fn host_config_debug_redacts_all_sensitive_values() {
             verify_receipt_secret,
             verify_fallback_secret,
             quarantine_secret,
+            multi_merge_token,
+            multi_merge_receipt_key,
+            multi_merge_fallback_key,
         ] {
             assert!(
                 !rendered.contains(secret),
@@ -980,4 +989,72 @@ fn private_live_cache_env_var_defaults_parses_and_validates() {
             "unexpected error for {invalid:?}: {err}"
         );
     }
+}
+
+#[test]
+fn multi_merge_env_vars_parse_validate_and_reject_weak_or_reused_secrets() {
+    let valid_token = "mm-bearer-token-0123456789abcdef0123";
+    let valid_key = "mm-receipt-key-fedcba98765432109876";
+    let valid_fallback = "mm-fallback-key-11223344556677889900";
+
+    // Unset leaves multi_merge disabled (None).
+    let none = HostConfig::from_lookup(|key| match key {
+        "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+        _ => None,
+    })
+    .unwrap();
+    assert!(none.multi_merge.is_none());
+
+    // Valid pair + fallback parses cleanly.
+    let ok = HostConfig::from_lookup(|key| match key {
+        "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+        "PM_MULTI_MERGE_TOKEN" => Some(valid_token.into()),
+        "PM_MULTI_MERGE_RECEIPT_KEY" => Some(valid_key.into()),
+        "PM_MULTI_MERGE_FALLBACK_RECEIPT_KEYS" => Some(format!(" {valid_fallback} , ")),
+        _ => None,
+    })
+    .unwrap();
+    let mm = ok.multi_merge.expect("multi_merge config");
+    assert_eq!(mm.auth_token, valid_token);
+    assert_eq!(mm.receipt_key, valid_key);
+    assert_eq!(mm.fallback_receipt_keys, vec![valid_fallback.to_owned()]);
+
+    // Partial configuration must fail closed.
+    let partial = HostConfig::from_lookup(|key| match key {
+        "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+        "PM_MULTI_MERGE_TOKEN" => Some(valid_token.into()),
+        _ => None,
+    });
+    assert!(partial.is_err());
+
+    // Short (< 32 chars) secrets must be rejected.
+    let weak = HostConfig::from_lookup(|key| match key {
+        "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+        "PM_MULTI_MERGE_TOKEN" => Some("too-short-token".into()),
+        "PM_MULTI_MERGE_RECEIPT_KEY" => Some(valid_key.into()),
+        _ => None,
+    });
+    assert!(weak.is_err());
+
+    // Reusing token as receipt key must be rejected.
+    let same = HostConfig::from_lookup(|key| match key {
+        "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+        "PM_MULTI_MERGE_TOKEN" => Some(valid_token.into()),
+        "PM_MULTI_MERGE_RECEIPT_KEY" => Some(valid_token.into()),
+        _ => None,
+    });
+    assert!(same.is_err());
+
+    // Reusing PM_VERIFY_RECEIPT_KEY as PM_MULTI_MERGE_RECEIPT_KEY must be rejected.
+    let cross_reused = HostConfig::from_lookup(|key| match key {
+        "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+        "PM_VERIFY_URL" => Some("http://127.0.0.1:8791".into()),
+        "PM_VERIFY_SUBMIT_TOKEN" => Some("verify-submit-0123456789abcdef012345".into()),
+        "PM_VERIFY_RECEIPT_KEY" => Some(valid_key.into()),
+        "PM_VERIFY_WORKER_ID" => Some("trusted-worker-1".into()),
+        "PM_MULTI_MERGE_TOKEN" => Some(valid_token.into()),
+        "PM_MULTI_MERGE_RECEIPT_KEY" => Some(valid_key.into()),
+        _ => None,
+    });
+    assert!(cross_reused.is_err());
 }

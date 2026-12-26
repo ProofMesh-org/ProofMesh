@@ -341,6 +341,9 @@ async fn build_with_github(
                         }
                     }));
             }
+            let multi_merge = config.multi_merge.clone().map(|cfg| {
+                pm_service::verifier::MultiMergeService::new(Arc::new(repositories.clone()), cfg)
+            });
             let projects = Arc::new(projects_svc);
             let planner_svc = Arc::new(
                 PlannerWriteService::new(repositories)
@@ -362,6 +365,7 @@ async fn build_with_github(
                 mcp: Some(mcp),
                 planner: Some(planner),
                 settings: Some(host_settings),
+                multi_merge,
                 background,
             }
         }
@@ -374,6 +378,7 @@ async fn build_with_github(
             mcp: None,
             planner: None,
             settings: None,
+            multi_merge: None,
             background: BackgroundTasks::empty(),
         },
         None => {
@@ -405,6 +410,7 @@ async fn build_with_github(
         .with_planner_service(wired.planner)
         .with_settings_service(wired.settings)
         .with_verifier_quarantine_token(config.verifier_quarantine_token.clone())
+        .with_multi_merge(wired.multi_merge)
         .with_telemetry(router_telemetry)
         .with_routes(config.routes.clone())
         .with_timeout(config.timeout)

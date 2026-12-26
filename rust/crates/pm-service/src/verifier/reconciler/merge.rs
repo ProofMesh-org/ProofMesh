@@ -1,5 +1,5 @@
 use super::*;
-use crate::verifier::assembly::assemble_task;
+use crate::verifier::assembly::{assemble_task, MERGED_PROOF_TOO_LARGE};
 use pm_data::MergeTaskRepository;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -80,6 +80,20 @@ impl<R: MergeTaskRepository> ExternalVerifierBridge<R> {
         };
         let module = match assemble_task(&task) {
             Ok(module) => module,
+            Err(error) if error.to_string() == MERGED_PROOF_TOO_LARGE => {
+                let promoted = self
+                    .repo
+                    .promote_task_to_multi_file(&task.task_id, task.merge_version)
+                    .await
+                    .map_err(DataError::into_domain)?;
+                tracing::info!(
+                    task_id = %task.task_id,
+                    merge_version = task.merge_version,
+                    promoted,
+                    "whole-task assembled source exceeded 2 MiB; promoted to multi_file merge mode"
+                );
+                return Ok(());
+            }
             Err(error) => {
                 self.repo
                     .finish_merge(&task, Err(&error.to_string()))
@@ -147,11 +161,18 @@ impl<R: MergeTaskRepository> ExternalVerifierBridge<R> {
                         return Ok(());
                     }
                     Err(error) if is_same_host_plan_size_rejection(&error) => {
-                        let reason = error.to_string();
-                        self.repo
-                            .finish_merge(&task, Err(&reason))
+                        let promoted = self
+                            .repo
+                            .promote_task_to_multi_file(&task.task_id, task.merge_version)
                             .await
                             .map_err(DataError::into_domain)?;
+                        tracing::info!(
+                            task_id = %task.task_id,
+                            merge_version = task.merge_version,
+                            promoted,
+                            %error,
+                            "same-host merge plan exceeded 2 MiB; promoted to multi_file merge mode"
+                        );
                         return Ok(());
                     }
                     Err(error) => {
@@ -273,6 +294,7 @@ mod tests {
         retries: Arc<Mutex<HashMap<String, MergeRetryRecord>>>,
         finished: Arc<Mutex<Vec<(String, bool)>>>,
         finished_reasons: Arc<Mutex<Vec<Option<String>>>>,
+        promoted: Arc<Mutex<Vec<(String, i32)>>>,
     }
 
     #[async_trait]
@@ -354,6 +376,20 @@ mod tests {
         async fn clear_merge_retry(&self, task_id: &str) -> Result<(), DataError> {
             self.retries.lock().unwrap().remove(task_id);
             Ok(())
+        }
+
+        async fn promote_task_to_multi_file(
+            &self,
+            task_id: &str,
+            merge_version: i32,
+        ) -> Result<bool, DataError> {
+            self.promoted
+                .lock()
+                .unwrap()
+                .push((task_id.to_owned(), merge_version));
+            self.retries.lock().unwrap().remove(task_id);
+            self.task.lock().unwrap().take();
+            Ok(true)
         }
     }
 
@@ -494,7 +530,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deterministic_oversized_same_host_enqueue_finishes_merge() {
+    async fn deterministic_oversized_same_host_enqueue_promotes_to_multi_file() {
         let repo = MemMergeRepo::default();
         *repo.task.lock().unwrap() = Some(sample_merge_task(1));
         let api = Arc::new(ScriptedMergeApi {
@@ -514,15 +550,8 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(
-            *repo.finished.lock().unwrap(),
-            vec![("L-ha-1".into(), false)]
-        );
-        let reason = repo.finished_reasons.lock().unwrap()[0]
-            .clone()
-            .expect("terminal merge failure should record a reason");
-        assert!(reason.contains("2097153 bytes"));
-        assert!(reason.contains("exceeds 2097152 bytes"));
+        assert!(repo.finished.lock().unwrap().is_empty());
+        assert_eq!(*repo.promoted.lock().unwrap(), vec![("L-ha-1".into(), 1)]);
         assert!(repo.retries.lock().unwrap().is_empty());
         assert!(repo.task.lock().unwrap().is_none());
     }

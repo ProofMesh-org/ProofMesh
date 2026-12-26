@@ -470,8 +470,9 @@ pub(super) async fn task_details(
 
 pub(super) const TASK: &str = "
 SELECT task_id, module_name, status, backend, owner_planner, co_planners, priority, tags,
-    dispatch_enabled, pause_reason, frozen_statement, imports, merged_source, merge_error,
-    merge_version, allowed_imports, trusted_module_versions, shared_prelude, overlay_pins
+    dispatch_enabled, pause_reason, frozen_statement, imports, merged_source, merge_mode,
+    merged_manifest_json, merge_error, merge_version, allowed_imports, trusted_module_versions,
+    shared_prelude, overlay_pins
 FROM tasks
 WHERE task_id = $1";
 
