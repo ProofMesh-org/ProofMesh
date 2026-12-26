@@ -20,6 +20,9 @@ mod test_schema;
 #[path = "pg_migration_integration/dev_0033.rs"]
 mod dev_0033;
 
+#[path = "pg_migration_integration/lease_index.rs"]
+mod lease_index;
+
 fn dsn_or_skip() -> Option<String> {
     match env::var("PROOFMESH_DATABASE_URL") {
         Ok(dsn) => Some(dsn),
@@ -149,7 +152,7 @@ async fn run_contract(
     );
     assert_eq!(recorded[0], (0, "base-ddl".to_string(), String::new()));
 
-    assert_claim_parent_indexes(&pool).await;
+    assert_claim_indexes(&pool).await;
 
     // Base DDL + all migrations leave core tables (including
     // internal_score_events per DEC-07 Option A and active failure_aggregates)
@@ -603,7 +606,7 @@ async fn run_schema_bootstrap_contract(
     // runtime_settings and internal_score_events remain intact.
     let report = apply_schema_migrations(&pool, bundle, 1237.).await.unwrap();
     assert_eq!(report.applied_versions, versions_after(bundle, 29));
-    assert_claim_parent_indexes(&pool).await;
+    assert_claim_indexes(&pool).await;
     assert_gateway_capture_retired(&pool, None).await;
     assert_eq!(
         sqlx::query_as::<_, (String, i64)>(setting)
@@ -624,7 +627,7 @@ async fn run_schema_bootstrap_contract(
     pool.close().await;
 }
 
-async fn assert_claim_parent_indexes(pool: &PgPoolHandle) {
+async fn assert_claim_indexes(pool: &PgPoolHandle) {
     for (table, index, key, predicate) in [
         (
             "nodes",
@@ -633,6 +636,12 @@ async fn assert_claim_parent_indexes(pool: &PgPoolHandle) {
             Some("parent_node_id IS NOT NULL"),
         ),
         ("node_edges", "node_edges_by_parent", "parent_id", None),
+        (
+            "nodes",
+            "nodes_leased_by_owner",
+            r#""left"(split_part(claimed_by, ':'::text, 1), 64)"#,
+            Some("status = 'LEASED'::text"),
+        ),
     ] {
         let (first_key, filter): (String, Option<String>) = sqlx::query_as(
             "SELECT pg_get_indexdef(indexrelid, 1, true),

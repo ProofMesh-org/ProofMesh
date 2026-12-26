@@ -243,6 +243,12 @@
       "name": "claim-parent-indexes",
       "sql": "-- Direct claims must also detect older cross-task references. Keep the\n-- task-leading indexes for task scans, edge uniqueness and reverse lookups.\n-- Exclude roots without indexing frequently updated lease status.\nCREATE INDEX IF NOT EXISTS nodes_by_parent\n    ON nodes(parent_node_id) WHERE parent_node_id IS NOT NULL;\nCREATE INDEX IF NOT EXISTS node_edges_by_parent\n    ON node_edges(parent_id);\n",
       "checksum": "10af622e889a00b5a7f475b92c858e4e7459a6e74d644cbf20773475b66fc7a4"
+    },
+    {
+      "version": 43,
+      "name": "leased-owner-index",
+      "sql": "-- Bound the key size for legacy agent IDs. Multiple members can share a\n-- key, so queries must also keep the full agent or literal prefix check.\n-- Exclude the expiry field to keep expiry-only renewals eligible for HOT.\nCREATE INDEX IF NOT EXISTS nodes_leased_by_owner\n    ON nodes (left(split_part(claimed_by, ':', 1), 64))\n    WHERE status = 'LEASED';\n",
+      "checksum": "7ee883c89716d6db5f2c72086c73fd62538658bd2f9c8c5da0417577efb1e74e"
     }
   ]
 }

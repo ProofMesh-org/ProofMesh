@@ -1,6 +1,6 @@
 //! PostgreSQL regression coverage for bounded `pm-host --migrate` lock waits.
 
-use pm_data::{PgPoolConfig, PgPoolHandle};
+use pm_data::{MigrationError, PgPoolConfig, PgPoolHandle};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -14,6 +14,7 @@ fn migration_process(
         .env_clear()
         .env("PROOFMESH_DATABASE_URL", dsn)
         .env("PROOFMESH_RUST_PG_SCHEMA", schema)
+        .env("PGAPPNAME", schema)
         .env("PROOFMESH_MIGRATION_LOCK_TIMEOUT_MS", lock_timeout_ms)
         .arg(mode)
         .stdout(Stdio::piped())
@@ -146,20 +147,78 @@ async fn migration_lock_timeout_fails_without_partial_ledger_then_retry_succeeds
     let mut config = PgPoolConfig::new(&dsn).with_schema(&empty_schema);
     config.max_connections = 1;
     let fallback = PgPoolHandle::connect(&config).await.unwrap();
-    sqlx::query("SELECT set_config('search_path', $1, false)")
-        .bind(format!("{empty_schema}, {schema}"))
-        .execute(fallback.pool())
+    // Each operation discards its session. Set up and prove the fallback on
+    // the sole connection again before exercising the other entry point.
+    let expose_ledger = || async {
+        let mut conn = fallback.pool().acquire().await.unwrap();
+        sqlx::query("SELECT set_config('search_path', $1, false)")
+            .bind(format!("{empty_schema}, {schema}"))
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        let (current, visible): (String, i32) =
+            sqlx::query_as("SELECT current_schema()::text, max(version) FROM schema_migrations")
+                .fetch_one(&mut *conn)
+                .await
+                .unwrap();
+        assert_eq!(current, empty_schema);
+        assert_eq!(visible, latest);
+    };
+    expose_ledger().await;
+    let error = pm_data::migrate::check_schema_migrations(&fallback, &bundle, 1000)
         .await
-        .unwrap();
-    let visible: i32 = sqlx::query_scalar("SELECT max(version) FROM schema_migrations")
-        .fetch_one(fallback.pool())
+        .unwrap_err();
+    assert!(
+        matches!(&error, MigrationError::Execute(message) if message.contains("schema_migrations")),
+        "expected the tenant ledger to be absent: {error}"
+    );
+    expose_ledger().await;
+    let error = pm_data::migrate::prepare_lease_index(&fallback, &bundle, 1000)
         .await
-        .unwrap();
-    assert_eq!(visible, latest);
-    let result = pm_data::migrate::check_schema_migrations(&fallback, &bundle, 1000).await;
-    assert!(result.is_err(), "preflight accepted a fallback ledger");
+        .unwrap_err();
+    assert!(
+        matches!(&error, MigrationError::Drift(message) if message.contains("verified 0042 ledger")),
+        "expected a missing 0042 ledger before the build: {error}"
+    );
     fallback.close().await;
-    sqlx::query(&format!("DROP SCHEMA {empty_schema}"))
+    // Reuse the empty tenant for the CLI path. Preparation must neither
+    // bootstrap it nor claim completion of the subsequent migration.
+    let prepare = || {
+        wait_bounded(migration_process(
+            &dsn,
+            &empty_schema,
+            "--prepare-lease-index",
+            "5000",
+        ))
+    };
+    assert_eq!(prepare().await.status.code(), Some(2));
+    let upgrade = PgPoolHandle::connect_isolated(&config).await.unwrap();
+    let mut previous = bundle.clone();
+    previous.migrations.retain(|m| m.version <= 42);
+    pm_data::apply_schema_migrations(&upgrade, &previous, 1.)
+        .await
+        .unwrap();
+    let ready = prepare().await;
+    assert!(
+        ready.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ready.stderr)
+    );
+    let untouched: bool = sqlx::query_scalar(
+        "SELECT max(version)=42 AND to_regclass('nodes_leased_by_owner') IS NOT NULL FROM schema_migrations",
+    ).fetch_one(upgrade.pool()).await.unwrap();
+    assert!(untouched, "standalone build must leave the ledger at 0042");
+    let done = wait_bounded(migration_process(&dsn, &empty_schema, "--migrate", "5000")).await;
+    assert!(
+        done.status.success(),
+        "{}",
+        String::from_utf8_lossy(&done.stderr)
+    );
+    pm_data::migrate::check_schema_migrations(&upgrade, &bundle, 1000)
+        .await
+        .unwrap();
+    upgrade.close().await;
+    sqlx::query(&format!("DROP SCHEMA {empty_schema} CASCADE"))
         .execute(admin.pool())
         .await
         .unwrap();
@@ -180,10 +239,13 @@ async fn migration_lock_timeout_fails_without_partial_ledger_then_retry_succeeds
     let deadline = Instant::now() + Duration::from_secs(4);
     let blocked = loop {
         if sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted
-             AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+            "SELECT EXISTS (SELECT FROM pg_stat_activity
+             WHERE application_name=$1 AND datname=current_database()
+             AND state='idle' AND xact_start IS NULL
+             AND query LIKE '%pg_try_advisory_lock_shared%')",
         )
-        .fetch_one(&mut *writer)
+        .bind(&schema)
+        .fetch_one(admin.pool())
         .await
         .unwrap()
         {

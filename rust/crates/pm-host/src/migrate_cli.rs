@@ -1,6 +1,7 @@
 //! `pm-host --migrate` (alias `pm-host migrate`): one-shot PostgreSQL schema
 //! migration entrypoint. `--check-migrations` verifies the release ledger read-only.
 //!
+//! `--prepare-lease-index` builds only the 0043 index before a migration window.
 //! Normal `pm-host` startup never runs migrations; the deploy script invokes
 //! this mode as an explicit pre-switch step. Exit codes are part of the
 //! deploy contract:
@@ -23,9 +24,11 @@ pub(crate) enum CliCommand {
     Serve,
     Migrate,
     CheckMigrations,
+    PrepareLeaseIndex,
 }
 
-pub(crate) const USAGE: &str = "usage: pm-host [--migrate|migrate|--check-migrations]";
+pub(crate) const USAGE: &str =
+    "usage: pm-host [--migrate|migrate|--check-migrations|--prepare-lease-index]";
 const DEFAULT_MIGRATION_LOCK_TIMEOUT_MS: u32 = 5_000;
 const MAX_MIGRATION_LOCK_TIMEOUT_MS: u32 = i32::MAX as u32;
 
@@ -44,6 +47,9 @@ where
             }
             "--check-migrations" if command == CliCommand::Serve => {
                 command = CliCommand::CheckMigrations;
+            }
+            "--prepare-lease-index" if command == CliCommand::Serve => {
+                command = CliCommand::PrepareLeaseIndex;
             }
             _ => {
                 return Err(format!("unknown argument {argument:?}"));
@@ -144,12 +150,26 @@ fn failure_from_error(error: MigrationError) -> MigrationFailure {
     MigrationFailure::new(exit_code, error.to_string())
 }
 
-async fn check_migrations(config: &MigrationConfig) -> Result<(), MigrationFailure> {
+async fn check_or_prepare(
+    config: &MigrationConfig,
+    command: CliCommand,
+) -> Result<String, MigrationFailure> {
     let bundle = load_schema_bundle().map_err(failure_from_error)?;
-    // Never bootstrap a missing tenant or adopt a checksum during a live preflight.
+    // Neither command can bootstrap a missing tenant or edit the ledger.
     let pool = connect_migration_pool(&config.pool).await?;
-    let result =
-        pm_data::migrate::check_schema_migrations(&pool, &bundle, config.lock_timeout_ms).await;
+    let result = match command {
+        CliCommand::CheckMigrations => {
+            pm_data::migrate::check_schema_migrations(&pool, &bundle, config.lock_timeout_ms)
+                .await
+                .map(|()| "schema migrations: exact match".into())
+        }
+        CliCommand::PrepareLeaseIndex => {
+            pm_data::migrate::prepare_lease_index(&pool, &bundle, config.lock_timeout_ms)
+                .await
+                .map(|()| "0043: nodes_leased_by_owner ready, migration ledger unchanged".into())
+        }
+        _ => unreachable!(),
+    };
     pool.close().await;
     result.map_err(failure_from_error)
 }
@@ -216,7 +236,7 @@ pub(crate) fn format_report(report: &MigrationApplyReport) -> String {
 
 /// Environment-driven entrypoint used by `main`; prints the summary/error and
 /// returns the process exit code.
-pub(crate) async fn run_migration_from_env(check_only: bool) -> i32 {
+pub(crate) async fn run_migration_from_env(command: CliCommand) -> i32 {
     let config = match MigrationConfig::from_env() {
         Ok(config) => config,
         Err(message) => {
@@ -224,21 +244,18 @@ pub(crate) async fn run_migration_from_env(check_only: bool) -> i32 {
             return 1;
         }
     };
-    if check_only {
-        return match check_migrations(&config).await {
-            Ok(()) => {
-                println!("schema migrations: exact match");
-                0
-            }
-            Err(failure) => {
-                eprintln!("{}", failure.message);
-                failure.exit_code
-            }
-        };
-    }
-    match run_migration(&config).await {
-        Ok(report) => {
-            println!("{}", format_report(&report));
+    let result = match command {
+        CliCommand::CheckMigrations | CliCommand::PrepareLeaseIndex => {
+            check_or_prepare(&config, command).await
+        }
+        CliCommand::Migrate => run_migration(&config)
+            .await
+            .map(|report| format_report(&report)),
+        CliCommand::Serve => unreachable!(),
+    };
+    match result {
+        Ok(message) => {
+            println!("{message}");
             0
         }
         Err(failure) => {
@@ -266,6 +283,12 @@ mod tests {
             parse_args(args(&["--check-migrations"])),
             Ok(CliCommand::CheckMigrations)
         );
+        assert_eq!(
+            parse_args(args(&["--prepare-lease-index"])),
+            Ok(CliCommand::PrepareLeaseIndex)
+        );
+        assert!(parse_args(args(&["--prepare-lease-index", "--migrate"])).is_err());
+        assert!(parse_args(args(&["--check-migrations", "--prepare-lease-index"])).is_err());
         assert!(parse_args(args(&["--check-migrations", "--migrate"])).is_err());
         assert!(parse_args(args(&["--migrate", "--check-migrations"])).is_err());
     }
