@@ -10,8 +10,15 @@ fn migration_process(
     mode: &str,
     lock_timeout_ms: &str,
 ) -> std::process::Child {
-    Command::new(env!("CARGO_BIN_EXE_pm-host"))
-        .env_clear()
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pm-host"));
+    command.env_clear();
+    // Winsock needs SystemRoot to load its providers. Without it the child
+    // exits on connection failure before it can exercise the migration lock.
+    #[cfg(windows)]
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        command.env("SystemRoot", root);
+    }
+    command
         .env("PROOFMESH_DATABASE_URL", dsn)
         .env("PROOFMESH_RUST_PG_SCHEMA", schema)
         .env("PGAPPNAME", schema)
