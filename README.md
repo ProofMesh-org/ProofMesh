@@ -59,6 +59,7 @@ ProofMesh 是为 [goldbach-proofs](https://github.com/CGandGameEngineLearner/gol
 | 文档 | 内容 |
 | :--- | :--- |
 | [系统架构真相源](docs/SYSTEM_ARCHITECTURE.md) | 四仓职责边界、Rust/Python 冷热分界、单一 PostgreSQL 16 Schema、物理分层与 CI 门禁 |
+| [跨仓服务地图](docs/service-map/README.md) | 服务拓扑、配置图、离线检索、版本锁定与恢复路径 |
 | [Host 接口契约](docs/INTERFACE_CONTRACT.md) | REST 端点清单、15 个正交 MCP 工具契约、在线统计口径、状态码与错误处理 |
 | [黑板与验证契约](docs/ARCHITECTURE.md) | 证明树状态机、合并器、失败缓存与验证池协议 |
 | [Rust 架构规范](docs/RUST_ARCHITECTURE_STANDARD.md) | Rust 三层边界（`pm-domain` / `pm-data` / `pm-service` / `pm-router` / `pm-host`）与模块拆分原则 |
