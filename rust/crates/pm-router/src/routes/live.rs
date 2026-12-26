@@ -5,11 +5,13 @@
 
 use crate::LiveResponse;
 use axum::extract::{Request, State};
+use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use pm_service::auth::ReadRoute;
 
 use crate::error::ApiError;
 use crate::extract::{credentials, now_seconds, parse_pairs, query_value, query_value_first};
+use crate::middleware::ClientRequestId;
 use crate::routes::{conditional_body, json_bytes, json_response};
 use crate::traffic::Query;
 use crate::AppState;
@@ -77,14 +79,39 @@ pub async fn cluster_live(State(state): State<AppState>, request: Request) -> Re
         )
         .await
     {
-        Ok(snapshot) => state.traffic.apply(
-            request.method(),
-            &auth,
-            Query::LIVE,
-            snapshot_response(&snapshot, request.headers()),
-        ),
+        Ok(snapshot) => {
+            let mut response = snapshot_response(&snapshot, request.headers());
+            // Verifier-only readers also get a redacted view, but it stays private.
+            if public_query && public && !auth.authenticated() {
+                cache_anonymous_live(&request, &mut response);
+            }
+            state
+                .traffic
+                .apply(request.method(), &auth, Query::LIVE, response)
+        }
         Err(error) => ApiError::from(error).into_response(),
     }
+}
+
+fn cache_anonymous_live(request: &Request, response: &mut Response) {
+    // Raw credentials can fall back to anonymous access. Never share those
+    // requests, error responses, or a correlation ID supplied by a caller.
+    if request.headers().contains_key(header::AUTHORIZATION)
+        || request.headers().contains_key(header::COOKIE)
+        || request.extensions().get::<ClientRequestId>().is_some()
+        || response.headers().contains_key(header::SET_COOKIE)
+        || !matches!(response.status(), StatusCode::OK | StatusCode::NOT_MODIFIED)
+    {
+        return;
+    }
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=3, stale-while-revalidate=10"),
+    );
+    response.headers_mut().insert(
+        header::VARY,
+        HeaderValue::from_static("Authorization, Cookie, X-Request-Id"),
+    );
 }
 
 /// `GET /api/models/tiers`

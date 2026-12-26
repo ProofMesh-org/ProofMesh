@@ -266,6 +266,9 @@ async fn enforce_preflight_blocks_targeted_reads_before_service() {
             "second request {uri}"
         );
         assert!(headers.contains_key(header::RETRY_AFTER));
+        assert!(!headers
+            .get(header::CACHE_CONTROL)
+            .is_some_and(|value| value.as_bytes().starts_with(b"public")));
         assert_eq!(
             calls.load(Ordering::SeqCst),
             1,
