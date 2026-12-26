@@ -2443,6 +2443,59 @@ def test_blue_green_interrupted_cutover_state_is_rejected_before_restart(tmp_pat
     assert (tmp_path / "host").resolve() == dirs["old"]
     assert not (tmp_path / "host-green").exists()
 
+    for upstream in (
+        receive._upstream_snippet("blue") + receive._upstream_snippet("green"),
+        receive._upstream_snippet("blue") + "header /extra",
+    ):
+        (tmp_path / receive.HOST_UPSTREAM_FILE).write_text(upstream, encoding="utf-8")
+        with pytest.raises(RuntimeError, match="inconsistent blue/green state"):
+            receive._check_host_upstream_consistency(
+                "blue", tmp_path / receive.HOST_UPSTREAM_FILE
+            )
+
+
+@linux
+def test_blue_green_first_cutover_accepts_seed_upstream_comments(tmp_path, monkeypatch):
+    dirs = _setup_blue_green(tmp_path, monkeypatch, active_slot="blue")
+    seed = ROOT / "deploy/production/host-upstream.caddy"
+    (tmp_path / receive.HOST_UPSTREAM_FILE).write_bytes(seed.read_bytes())
+    events = []
+    enabled_units = {"pm-host@blue.service"}
+
+    def run(cmd, check=False, **_kw):
+        events.append(tuple(cmd[1:]))
+        if cmd[1] == "enable":
+            enabled_units.add(cmd[2])
+        elif cmd[1] == "disable":
+            enabled_units.discard(cmd[2])
+        return subprocess.CompletedProcess(cmd, 0)
+
+    def verify_slot(target, slot):
+        events.append(("verify_slot", slot, target.name))
+
+    def verify_public(target):
+        events.append(("verify_public", target.name))
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(receive, "verify_host_slot", verify_slot)
+    monkeypatch.setattr(receive, "verify_host_public", verify_public)
+
+    receive.activate("host", dirs["new"], expected_current=dirs["old"].name)
+
+    assert enabled_units == {"pm-host@green.service"}
+    assert (tmp_path / receive.HOST_SLOT_FILE).read_text() == "green\n"
+    assert (tmp_path / receive.HOST_UPSTREAM_FILE).read_text() == receive._upstream_snippet("green")
+    assert (tmp_path / "host").resolve() == dirs["new"]
+    assert events == [
+        ("restart", "pm-host@green.service"),
+        ("verify_slot", "green", dirs["new"].name),
+        ("enable", "pm-host@green.service"),
+        ("reload", "caddy.service"),
+        ("verify_public", dirs["new"].name),
+        ("disable", "pm-host@blue.service"),
+        ("stop", "pm-host@blue.service"),
+    ]
+
 
 @linux
 @pytest.mark.parametrize("failure_mode", ["reload", "public", "mcp_timeout", "disable_old_boot"])

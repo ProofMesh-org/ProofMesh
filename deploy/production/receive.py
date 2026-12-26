@@ -503,15 +503,19 @@ def _upstream_snippet(slot):
 
 
 def _check_host_upstream_consistency(active_slot, upstream_file):
-    expected = _upstream_snippet(active_slot)
     try:
-        actual = upstream_file.read_text(encoding="utf-8")
+        text = upstream_file.read_text(encoding="utf-8")
     except (OSError, UnicodeError) as exc:
         raise RuntimeError(
             f"inconsistent blue/green state: cannot read {upstream_file} while "
             f"{HOST_SLOT_FILE} selects {active_slot}; repair the upstream file before retrying"
         ) from exc
-    if actual != expected:
+    directives = [
+        line.strip()
+        for line in text.splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    if directives != [_upstream_snippet(active_slot).strip()]:
         raise RuntimeError(
             f"inconsistent blue/green state: {upstream_file.name} does not match "
             f"{HOST_SLOT_FILE}={active_slot}; repair the upstream file before retrying"
