@@ -1,4 +1,5 @@
 use super::*;
+use base64::{engine::general_purpose::STANDARD, Engine};
 
 const BODY: &str = "by\n  intro h\n  exact Nat.not_succ_le_zero 0 (h 0)";
 
@@ -40,6 +41,35 @@ async fn poll(r: &BridgeRig, job: &Value) -> Value {
         .unwrap()
 }
 
+async fn evidence(r: &BridgeRig, caller: &McpSession, job: &Value) -> Value {
+    mcp_call_tool(
+        &r.mcp_service(),
+        caller,
+        "get_verification_job",
+        json!({"job_id": job["job_id"], "include_refutation_source": true}),
+        T0 + 5.0,
+    )
+    .await
+}
+
+fn assert_source(reply: &Value, done: &Value, source: &str) {
+    assert!(!reply.to_string().contains("not_succ_le_zero"));
+    let mut response = assert_tool_ok_json(reply);
+    let artifact = response
+        .as_object_mut()
+        .unwrap()
+        .remove("refutation_source")
+        .unwrap();
+    assert_eq!(artifact["untrusted"], true);
+    assert_eq!(
+        STANDARD
+            .decode(artifact["lean_utf8_base64"].as_str().unwrap())
+            .unwrap(),
+        source.as_bytes()
+    );
+    assert_eq!(response, *done);
+}
+
 #[tokio::test]
 async fn refutation_is_strict_replayable_private_evidence_without_proof_credit() {
     let Some(r) = rig().await else { return };
@@ -59,6 +89,10 @@ async fn refutation_is_strict_replayable_private_evidence_without_proof_credit()
     assert!(sent.source.contains("exact Nat.not_succ_le_zero 0 (h 0)"));
     let service = r.mcp_service();
     let bob = prover_session("Bob", "1");
+    let ada = prover_session("Ada", "1");
+    assert!(
+        assert_tool_error_text(&evidence(&r, &ada, &job).await).contains("no verified refutation")
+    );
     assert!(service
         .get_verification_job_http(&bob, id, T0 + 2.0)
         .await
@@ -93,6 +127,18 @@ async fn refutation_is_strict_replayable_private_evidence_without_proof_credit()
         done
     );
     assert_eq!(submit(&r, args.clone()).await, done);
+    assert!(done.get("refutation_source").is_none());
+    let before = r.api.poll_calls.load(Ordering::SeqCst);
+    assert_source(&evidence(&r, &admin, &job).await, &done, &sent.source);
+    assert_source(&evidence(&r, &ada, &job).await, &done, &sent.source);
+    let mut other_instance = ada.clone();
+    other_instance.instance_session = Some("different".into());
+    for caller in [&bob, &other_instance] {
+        let denied = evidence(&r, caller, &job).await;
+        assert_eq!(denied["error"]["code"], -32003, "{denied}");
+        assert!(!denied.to_string().contains("lean_utf8_base64"));
+    }
+    assert_eq!(r.api.poll_calls.load(Ordering::SeqCst), before);
     let mut key = args;
     let obj = key.as_object_mut().unwrap();
     obj.remove("mode");
@@ -103,7 +149,7 @@ async fn refutation_is_strict_replayable_private_evidence_without_proof_credit()
             &service,
             &prover_session("Ada", "1"),
             "get_verification_job",
-            key,
+            key.clone(),
             T0 + 6.0,
         )
         .await,
@@ -111,6 +157,11 @@ async fn refutation_is_strict_replayable_private_evidence_without_proof_credit()
     assert_eq!(lookup["status"], "succeeded");
     assert_eq!(lookup["job_id"], id);
     assert_eq!(lookup["result"]["refutation"], result["refutation"]);
+    assert!(!lookup.to_string().contains("not_succ_le_zero"));
+    assert!(lookup.get("refutation_source").is_none());
+    key["include_refutation_source"] = json!(true);
+    let denied = mcp_call_tool(&service, &ada, "get_verification_job", key, T0 + 7.0).await;
+    assert!(assert_tool_error_text(&denied).contains("job_id"));
     assert_eq!(r.api.enqueue_count(), 1);
     assert_eq!(r.verify_attempts_used("n").await, 1);
     let intact: bool = sqlx::query_scalar(
@@ -125,6 +176,41 @@ async fn refutation_is_strict_replayable_private_evidence_without_proof_credit()
     .await
     .unwrap();
     assert!(intact);
+    sqlx::query("UPDATE nodes SET statement = 'True', version = 2 WHERE node_id = 'n'")
+        .execute(r.pool.pool())
+        .await
+        .unwrap();
+    assert_source(&evidence(&r, &admin, &job).await, &done, &sent.source);
+    // A later edit to a stored payload cannot substitute evidence for the signed bytes.
+    sqlx::query(r#"UPDATE external_verification_jobs SET payload_json = '{"lean_source":"tampered"}' WHERE job_id = $1"#)
+        .bind(id).execute(r.pool.pool()).await.unwrap();
+    assert!(assert_tool_error_text(&evidence(&r, &admin, &job).await)
+        .contains("no verified refutation"));
+    assert_eq!(poll(&r, &job).await, done);
+    r.finish().await;
+}
+
+#[tokio::test]
+async fn refutation_rejects_source_mismatch_before_settling_even_with_a_trusted_pass() {
+    let Some(r) = rig().await else { return };
+    let job = submit(&r, setup(&r).await).await;
+    sqlx::query(
+        "UPDATE external_verification_jobs SET payload_json = jsonb_set(
+                  payload_json::jsonb, '{lean_source}', to_jsonb('different'::text))::text
+                  WHERE job_id = $1",
+    )
+    .bind(job["job_id"].as_str().unwrap())
+    .execute(r.pool.pool())
+    .await
+    .unwrap();
+    r.api.set_completed("passed", true, None);
+    let done = poll(&r, &job).await;
+    assert_eq!(done["result"]["ok"], false);
+    assert!(done["result"]["refutation"].is_null());
+    assert!(
+        assert_tool_error_text(&evidence(&r, &prover_session("Ada", "1"), &job).await)
+            .contains("no verified refutation")
+    );
     r.finish().await;
 }
 
@@ -203,12 +289,12 @@ async fn refutation_pins_version_and_hypotheses_even_if_a_positive_proof_wins() 
         sqlx::query(update).execute(r.pool.pool()).await.unwrap();
         r.api.set_completed("passed", true, None);
         let done = poll(&r, &job).await;
-        let evidence = &done["result"]["refutation"];
-        assert_eq!(evidence["assessment"], expected, "{case}");
-        assert_eq!(evidence["manual_review_required"], true);
-        assert_eq!(evidence["node_version"], 1);
+        let record = &done["result"]["refutation"];
+        assert_eq!(record["assessment"], expected, "{case}");
+        assert_eq!(record["manual_review_required"], true);
+        assert_eq!(record["node_version"], 1);
         if case.starts_with("prior") {
-            assert_eq!(evidence["scope"]["dependency_ids"], json!(["d"]));
+            assert_eq!(record["scope"]["dependency_ids"], json!(["d"]));
         }
         if case == "proof" {
             let body: String =
@@ -219,6 +305,9 @@ async fn refutation_pins_version_and_hypotheses_even_if_a_positive_proof_wins() 
             assert_eq!(body, "retained");
         }
         assert_eq!(submit(&r, args).await, done);
+        let sent = r.api.enqueued.lock().unwrap()[0].clone();
+        let reply = evidence(&r, &prover_session("Ada", "1"), &job).await;
+        assert_source(&reply, &done, &sent.source);
         r.finish().await;
     }
 }
@@ -277,6 +366,8 @@ async fn refutation_rejects_overrides_and_never_accepts_unsigned_or_untrusted_re
         assert_eq!(done["result"]["ok"], false);
         assert_eq!(done["result"]["verified"], false);
         assert!(done["result"]["refutation"].is_null());
+        assert!(assert_tool_error_text(&evidence(&r, &ada, &job).await)
+            .contains("no verified refutation"));
         assert_eq!(
             r.verify_attempts_used("n").await,
             i32::from(*kind == "failed")

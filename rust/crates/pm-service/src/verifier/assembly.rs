@@ -31,6 +31,12 @@ pub use v4_glue::assemble_v4_glue_delivery;
 /// Only the emitted UTF-8 source is subject to this whole-task limit.
 pub(crate) const MAX_MERGED_SOURCE_BYTES: usize = 2 * 1024 * 1024;
 
+/// Check the exact UTF-8 bytes sent to the verifier, including imports and dependencies.
+pub(crate) fn matches_frozen_source(source: &str, digest: &str) -> bool {
+    source.len() <= MAX_MERGED_SOURCE_BYTES
+        && hex::encode(Sha256::digest(source.as_bytes())) == digest
+}
+
 pub(crate) fn check_projected_task_bytes(
     task_id: &str,
     other_bytes: usize,

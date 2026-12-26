@@ -240,7 +240,10 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             }
             "get_verification_job" => {
                 let job_id = required_str(args, "job_id")?;
-                self.read_verification_job(session, job_id, now).await
+                let include_source =
+                    optional_bool(args, "include_refutation_source")?.unwrap_or(false);
+                self.read_verification_job(session, job_id, now, include_source)
+                    .await
             }
             "submit_skeleton" => self.handle_submit_skeleton(session, args, now).await,
             "submit_refinement" => self.handle_submit_refinement(session, args, now).await,

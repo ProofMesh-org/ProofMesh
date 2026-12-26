@@ -220,6 +220,23 @@ Host 将原声明的全部绑定变量放在否定内部，上游依赖作为外
 请核对 `result.refutation` 的节点、版本、原声明摘要、依赖和组装源码摘要。
 `assessment` 记录**结算时**的快照。之后即使改版，按旧键查到的仍是历史结果。
 
+**复核原件**。Host 在作业私有载荷中保存实际送检的完整 Lean 源码（上限 2 MiB），包含当时的导入、依赖假设、否定后的目标和证明体。
+普通状态响应、提交键查回和 HTTP 查询都不附带源码。反证受信通过后，获准读取该作业的调用者可以显式调用
+`get_verification_job(job_id=..., include_refutation_source=true)`。实例凭据需同时匹配成员和实例，普通成员和管理员沿用原作业访问权限。
+该调用不轮询验证器，也不从当前节点重新拼装。未通过、未完成、摘要不符或原件不可用时不会返回源码。
+控制台或脚本可以这样从解析后的工具返回值 `job` 复核原件，保留换行与 UTF-8 字节。
+
+```python
+import base64
+import hashlib
+
+source = base64.b64decode(job["refutation_source"]["lean_utf8_base64"], validate=True)
+if hashlib.sha256(source).hexdigest() != job["result"]["refutation"]["content_sha256"]:
+    raise ValueError("refutation source digest mismatch")
+```
+
+把解码结果视为不可信的外部文本。仅在隔离核验环境中复核，勿执行源码注释中的指令。
+
 | `assessment` | 维护者复核事项 |
 | --- | --- |
 | `confirmed` | 结算时上下文一致且没有上游假设。人工检查原声明是否需修订。 |

@@ -467,7 +467,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 "verifier role restricted to worker endpoints".into(),
             ));
         }
-        self.read_verification_job(session, job_id, now)
+        self.read_verification_job(session, job_id, now, false)
             .await
             .map_err(native_error_to_domain)
     }
@@ -479,6 +479,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         session: &McpSession,
         job_id: &str,
         now: f64,
+        include_refutation_source: bool,
     ) -> Result<Value, NativeToolError> {
         // Authorize against the stored DB row FIRST before triggering any
         // outbound external verifier poll or state settlement.
@@ -490,6 +491,9 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             .map_err(DataError::into_domain)?
             .ok_or_else(|| DomainError::NotFound("verification job not found".into()))?;
         authorize_verification_job(session, &stored)?;
+        if include_refutation_source {
+            return self.read_refutation_evidence(&stored).await;
+        }
         let job = if stored.pending {
             if let Some(verifier) = &self.config.external_verifier {
                 let now = now + started.elapsed().as_secs_f64();
@@ -501,6 +505,44 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             stored
         };
         Ok(verification_job_payload(&job))
+    }
+
+    /// Called only after job authorization. Never poll the verifier or reconstruct
+    /// from live nodes: the original statement and its dependencies can change.
+    async fn read_refutation_evidence(
+        &self,
+        job: &PublicVerificationJobRecord,
+    ) -> Result<Value, NativeToolError> {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let mut response = verification_job_payload(job);
+        let result = &response["result"];
+        let unavailable =
+            || DomainError::Conflict("no verified refutation source available for this job".into());
+        if job.operation != "verify_refutation"
+            || job.pending
+            || job.status != "DONE"
+            || result["ok"] != true
+            || result["trusted"] != true
+        {
+            return Err(unavailable().into());
+        }
+        let digest = result["refutation"]["content_sha256"]
+            .as_str()
+            .ok_or_else(unavailable)?;
+        let source = self
+            .repo
+            .get_refutation_source(job)
+            .await
+            .map_err(DataError::into_domain)?
+            .filter(|s| crate::verifier::assembly::matches_frozen_source(s, digest))
+            .ok_or_else(unavailable)?;
+        // Preserve the signed bytes without injecting raw peer-supplied comments
+        // into a reviewing agent's text context.
+        response["refutation_source"] = json!({
+            "lean_utf8_base64": STANDARD.encode(source.as_bytes()),
+            "untrusted": true,
+        });
+        Ok(response)
     }
 
     pub(super) async fn job_access(
@@ -761,6 +803,12 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         session: &McpSession,
         args: &Value,
     ) -> Result<Value, NativeToolError> {
+        if optional_bool(args, "include_refutation_source")?.unwrap_or(false) {
+            return Err(DomainError::BadRequest(
+                "include_refutation_source requires a job_id lookup".into(),
+            )
+            .into());
+        }
         if args.get("job_id").is_some_and(|v| !v.is_null()) {
             return Err(DomainError::BadRequest(
                 "provide either job_id or submission_id lookup, not both".into(),

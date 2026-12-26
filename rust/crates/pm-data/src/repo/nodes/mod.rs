@@ -144,6 +144,14 @@ pub trait NodeWriteRepository: McpReadRepository + Send + Sync {
         now: f64,
     ) -> Result<Option<PublicVerificationJobRecord>, DataError>;
 
+    /// Only for explicit evidence reads after the caller was authorized against this job.
+    async fn get_refutation_source(
+        &self,
+        _job: &PublicVerificationJobRecord,
+    ) -> Result<Option<String>, DataError> {
+        Ok(None)
+    }
+
     /// Atomically commit a verified leaf proof under row-level CAS fencing.
     async fn commit_verified_proof(
         &self,
@@ -312,6 +320,13 @@ impl NodeWriteRepository for PgRepositories {
         now: f64,
     ) -> Result<Option<PublicVerificationJobRecord>, DataError> {
         verification::get_verification_job(self, job_id, now).await
+    }
+
+    async fn get_refutation_source(
+        &self,
+        job: &PublicVerificationJobRecord,
+    ) -> Result<Option<String>, DataError> {
+        verification::get_refutation_source(self, job).await
     }
 
     async fn commit_verified_proof(

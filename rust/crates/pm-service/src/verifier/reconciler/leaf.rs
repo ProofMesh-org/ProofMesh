@@ -1,7 +1,7 @@
 //! Bind each leaf check to the Host's frozen statement. Signed evidence about
 //! ¬P goes only to the original job, never to the positive proof commit path.
 use super::*;
-use crate::verifier::assembly::AssembledLeanLeaf;
+use crate::verifier::assembly::{matches_frozen_source, AssembledLeanLeaf};
 use pm_domain::{LeafVerificationContext, RefutationScope};
 
 pub(super) fn matches_refutation_job(
@@ -59,7 +59,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         )?;
         let stored_payload = if is_refutation {
             json!({
-                "proof_body": input.proof_body,
+                "lean_source": assembled.source,
                 "scope": pm_domain::RefutationScope::from_leaf(ctx)?,
             })
         } else {
@@ -84,12 +84,18 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         #[derive(serde::Deserialize)]
         struct Payload {
             scope: RefutationScope,
+            lean_source: String,
         }
-        let Ok(Payload { scope }) = serde_json::from_str(&job.payload_json) else {
+        let Ok(Payload { scope, lean_source }) = serde_json::from_str(&job.payload_json) else {
             return self
                 .complete_corrupt_payload_fault(job, "missing frozen refutation context", now)
                 .await;
         };
+        if !matches_frozen_source(&lean_source, &request.content_sha256) {
+            return self
+                .complete_corrupt_payload_fault(job, "refutation source digest mismatch", now)
+                .await;
+        }
         // `ok` concerns this operation only. `verified` always refers to P.
         let result = json!({
             "ok": true, "verified": false, "trusted": true, "draft_only": false,
