@@ -2997,6 +2997,51 @@ def test_caddy_upgrade_explicit_rollback_restores_exact_previous_binary(tmp_path
 
 
 @pytest.mark.skipif(sys.platform == "win32" or shutil.which("bash") is None, reason="POSIX bash script test")
+def test_caddy_upgrade_rollback_rejects_mismatched_target_before_restart(tmp_path: Path) -> None:
+    caddy_bin, caddyfile, backup_dir, restart_cmd, restart_log = _caddy_upgrade_fixture(tmp_path)
+    archive = _make_caddy_archive(tmp_path)
+    upgrade = _run_caddy_upgrade_tool(
+        ["--upgrade"],
+        caddy_bin=caddy_bin,
+        caddyfile=caddyfile,
+        backup_dir=backup_dir,
+        restart_cmd=restart_cmd,
+        archive=archive,
+    )
+    assert upgrade.returncode == 0, upgrade.stdout + upgrade.stderr
+    previous = (backup_dir / "previous").resolve()
+    assert previous.joinpath("caddy-bin.path").read_text().strip() == str(caddy_bin.resolve())
+
+    mismatched = tmp_path / "other-bin/caddy"
+    mismatched.parent.mkdir()
+    _make_fake_caddy(mismatched, "v2.11.6")
+    mismatched_before = mismatched.read_bytes()
+    rollback = _run_caddy_upgrade_tool(
+        ["--rollback"],
+        caddy_bin=mismatched,
+        caddyfile=caddyfile,
+        backup_dir=backup_dir,
+        restart_cmd=restart_cmd,
+    )
+    assert rollback.returncode != 0
+    assert "Caddy rollback target mismatch" in rollback.stderr
+    assert mismatched.read_bytes() == mismatched_before
+    assert restart_log.read_text() == "restart\n"
+    assert "v2.11.9" in subprocess.check_output([str(caddy_bin), "version"], text=True)
+
+    matching = _run_caddy_upgrade_tool(
+        ["--rollback"],
+        caddy_bin=caddy_bin,
+        caddyfile=caddyfile,
+        backup_dir=backup_dir,
+        restart_cmd=restart_cmd,
+    )
+    assert matching.returncode == 0, matching.stdout + matching.stderr
+    assert "v2.11.6" in subprocess.check_output([str(caddy_bin), "version"], text=True)
+    assert restart_log.read_text() == "restart\nrestart\n"
+
+
+@pytest.mark.skipif(sys.platform == "win32" or shutil.which("bash") is None, reason="POSIX bash script test")
 def test_caddy_upgrade_verify_url_5xx_fails_and_auto_rolls_back(tmp_path: Path) -> None:
     fake_bin = tmp_path / "fake-bin"
     fake_bin.mkdir()

@@ -334,6 +334,9 @@ make_backup() {
     cp -p -- "$CADDY_BIN" "$backup/caddy"
     chmod --reference="$CADDY_BIN" "$backup/caddy"
     chown --reference="$CADDY_BIN" "$backup/caddy"
+    local target_path
+    target_path="$(readlink -f "$CADDY_BIN")" || die "could not resolve Caddy target path: $CADDY_BIN"
+    printf '%s\n' "$target_path" > "$backup/caddy-bin.path"
     backup_capabilities "$CADDY_BIN" > "$backup/capabilities"
     ln -sfn "$(basename "$backup")" "$BACKUP_DIR/previous"
     PREVIOUS_BACKUP="$backup"
@@ -468,6 +471,15 @@ restore_previous_atomically() {
     previous_dir="$(readlink -f "$BACKUP_DIR/previous")"
     [[ -d "$previous_dir" ]] || die "backup target does not exist: $previous_dir"
     [[ -f "$previous_dir/caddy" ]] || die "backup is missing caddy binary: $previous_dir/caddy"
+    if [[ -f "$previous_dir/caddy-bin.path" ]]; then
+        local recorded_target requested_target
+        recorded_target="$(cat "$previous_dir/caddy-bin.path")" || die "could not read backed-up Caddy target path"
+        requested_target="$(readlink -f "$CADDY_BIN")" || die "could not resolve requested Caddy target path: $CADDY_BIN"
+        [[ -n "$recorded_target" ]] || die "backed-up Caddy target path is empty: $previous_dir/caddy-bin.path"
+        if [[ "$requested_target" != "$recorded_target" ]]; then
+            die "Caddy rollback target mismatch: backup records $recorded_target, requested $requested_target"
+        fi
+    fi
     local stage
     stage="$(mktemp "${CADDY_BIN}.rollback.XXXXXX")"
     cp -- "$previous_dir/caddy" "$stage"

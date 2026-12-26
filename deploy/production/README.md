@@ -35,6 +35,16 @@ sudo deploy/production/upgrade-caddy.sh --upgrade \
   --no-setcap
 ```
 
+配套回退必须继续使用同一份目标路径、Caddyfile 和 service。每次升级备份会记录 canonical target path，回退前会核对 `--caddy-bin`，路径不一致时不会修改二进制或重启服务。
+
+```bash
+sudo deploy/production/upgrade-caddy.sh --rollback \
+  --caddy-bin /usr/local/bin/proofmesh-caddy \
+  --caddyfile /etc/proofmesh-proxy/Caddyfile \
+  --restart-cmd "systemctl restart proofmesh-proxy.service" \
+  --no-setcap
+```
+
 升级后再次记录进程启动时间、panic 计数、5xx 计数和延迟，并核对 HTTP/1.1、HTTP/2、TLS、首页、`/api/runtime`、`/api/cluster/live?public=1`、只读 `/mcp` initialize 以及首页引用的静态资源。若验收失败，先查看脚本输出的回退命令。需要立即恢复上一份二进制时执行以下命令。
 
 ```bash
