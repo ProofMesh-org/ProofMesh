@@ -25,6 +25,8 @@
 
 由运维人员单独更新固定的 [SSH 接收器](../deploy/proofmesh-host-deploy.sh)。普通上传只运行 `--check-migrations`，不执行 DDL。旧版二进制若不支持此命令会被拒绝。首次部署在确认空库及目标 schema 后，先以服务用户在已经加载 Host 环境的会话运行候选 `pm-host --migrate`，再核对清单。
 
+更新接收器前先暂停新上传，等待已有接收器进程全部退出，包括仍在等锁的进程。替换脚本并核对摘要后再恢复上传。部署锁只串行化部署，不能约束独立的安装操作。并发替换可能让已打开旧脚本的 Bash 按路径读到新文件的摘要。
+
 每次发布先核对两条日志，记录作业链接、文件摘要和发布 SHA 即可。请勿粘贴环境文件、密钥、数据库内容或备份。
 
 - `STAGING_RECEIVER sha256=… release=…` 分别记录锁内读取的接收器文件摘要和上传的发布 SHA。运维人员应核对 SSH 强制命令实际调用的文件，默认用 `sha256sum /usr/local/libexec/proofmesh-host-deploy`。把安装接收器时的提交号设为 `RECEIVER_REV`，在仓库中用 `git show "${RECEIVER_REV:?}:deploy/proofmesh-host-deploy.sh" | sha256sum` 比对原始字节。发布 SHA 不能代替接收器版本。
