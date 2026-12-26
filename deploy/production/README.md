@@ -77,8 +77,9 @@ sudo deploy/production/upgrade-caddy.sh --rollback \
    gh workflow run deploy-production.yml -R ProofMesh-org/ProofMesh-Verifier --ref main
    ```
 
-3. 在批准 `prod-deploy` 前确认 `build` 通过。通过受信的内部监控检查 `/v1/stats`，确认 `queued_jobs`、`queued_draft_jobs` 和 `leased_jobs` 归零，核对 Host 没有未结验证，备份并校验 `PM_VERIFY_STATE` 目录。草稿验证只存在内存中。若持续来单，先协调暂停新提交，勿强制重启。保留上一版程序和部署记录。
-4. 确认 `deploy` 作业成功，检查运行程序和 `pm-verifier-server.release` 的 SHA，避免把自动回退当成升级成功。内部 `/healthz` 应健康，公网匿名 `POST /v1/claim` 返回 401、`GET /v1/stats` 返回 404。观察受信节点、草稿节点恢复就绪及实际验证回执。异常时暂停通道提升，按 [服务端说明](https://github.com/ProofMesh-org/ProofMesh-Verifier/blob/main/deploy/README.md) 核对快照兼容性后再回退。
+3. `build` 通过后，先协调暂停 Host、桥接和其他来源向该服务提交新验证，允许在途任务继续续租、完成和回写回执。确认各入口已停派，保持到第 5 步验收完成。草稿验证只存在内存中，SSH 接收器在重启前不会复查队列。若无法维持停派，暂缓审批。
+4. 通过受信的内部监控检查 `/v1/stats`，等待 `queued_jobs`、`queued_draft_jobs` 和 `leased_jobs` 归零。核对 Host 无未结验证，备份并校验 `PM_VERIFY_STATE` 目录，保留上一版程序和部署记录。再次确认停派和排空后才批准 `prod-deploy`。从审批到 SSH 切换期间持续观察有无新任务。
+5. 确认 `deploy` 作业成功，核对运行程序和 `pm-verifier-server.release` 中的提交，防止误判自动回退。内部 `/healthz` 应健康，公网匿名 `POST /v1/claim` 返回 401、`GET /v1/stats` 返回 404。受信节点、草稿节点恢复就绪后，仅放行受控验收任务。核对验证回执和 Host 入账结果，再恢复各入口的新验证提交。异常时保持停派，暂停通道提升，按[服务端说明](https://github.com/ProofMesh-org/ProofMesh-Verifier/blob/main/deploy/README.md)核对快照兼容性后再回退。
 
 ### 2. 单独触发在线节点自动更新
 
