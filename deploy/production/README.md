@@ -25,6 +25,16 @@ sudo deploy/production/upgrade-caddy.sh --upgrade \
   --verify-url https://proofmesh.example.com
 ```
 
+正式环境使用 `proofmesh-proxy.service` 时，服务单元通过 `AmbientCapabilities=CAP_NET_BIND_SERVICE` 提供低端口绑定能力。对应的升级参数如下，脚本不需要再次调用 `setcap`。
+
+```bash
+sudo deploy/production/upgrade-caddy.sh --upgrade \
+  --caddy-bin /usr/local/bin/proofmesh-caddy \
+  --caddyfile /etc/proofmesh-proxy/Caddyfile \
+  --restart-cmd "systemctl restart proofmesh-proxy.service" \
+  --no-setcap
+```
+
 升级后再次记录进程启动时间、panic 计数、5xx 计数和延迟，并核对 HTTP/1.1、HTTP/2、TLS、首页、`/api/runtime`、`/api/cluster/live?public=1`、只读 `/mcp` initialize 以及首页引用的静态资源。若验收失败，先查看脚本输出的回退命令。需要立即恢复上一份二进制时执行以下命令。
 
 ```bash
