@@ -253,20 +253,49 @@ jobs:
             (.core.result == "success" or ($event == "pull_request" and .core.result == "skipped"))
           ' <<< "$RESULTS"
 
-  publish:
+  publish-verifier:
     needs: [plan, release-gate]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'ProofMesh-org/ProofMesh'
     runs-on: ubuntu-24.04
     environment: production
-    timeout-minutes: 45
+    timeout-minutes: 15
     permissions:
-      contents: write
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: production-host-verifier-lanes
+          path: candidate/production-host-verifier-lanes
+      - name: Force-upgrade online unified Verifier Server from verified lanes kit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERIFIER_DEPLOY_HOST: ${{ secrets.VERIFIER_PRODUCTION_HOST || secrets.PRODUCTION_HOST }}
+          VERIFIER_DEPLOY_PORT: ${{ secrets.VERIFIER_PRODUCTION_PORT || secrets.PRODUCTION_PORT }}
+          VERIFIER_DEPLOY_USER: ${{ secrets.VERIFIER_PRODUCTION_USER }}
+          VERIFIER_DEPLOY_KEY: ${{ secrets.VERIFIER_PRODUCTION_SSH_KEY }}
+          VERIFIER_KNOWN_HOSTS: ${{ secrets.VERIFIER_PRODUCTION_SSH_KNOWN_HOSTS || secrets.PRODUCTION_SSH_KNOWN_HOSTS }}
+          PRODUCTION_HEALTH_BASE: ${{ vars.PRODUCTION_HEALTH_BASE || 'https://proofmesh.goldbach.tech' }}
+        run: bash deploy/production/publish-verifier.sh
+
+  publish-host:
+    needs: [plan, release-gate, publish-verifier]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'ProofMesh-org/ProofMesh'
+    runs-on: ubuntu-24.04
+    environment: production
+    timeout-minutes: 25
+    permissions:
+      contents: read
       packages: write
     env:
       VERSION: ${{ needs.plan.outputs.version }}
       IMAGE: ${{ needs.plan.outputs.image }}
       NEW_IMAGE: ${{ needs.plan.outputs.new_image }}
       IMAGE_DIGEST: ${{ needs.plan.outputs.image_digest }}
+      PUBLISH_RECEIPT_DIR: ${{ runner.temp }}/publish-receipt
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -284,14 +313,14 @@ jobs:
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
           owner: ProofMesh-org
           repositories: proofmesh-client
-          permission-contents: write
+          permission-contents: read
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         if: needs.plan.outputs.new_image == 'true'
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
-      - name: Deploy the verified combination and publish its receipt
+      - name: Deploy Host blue-green slot and verify lanes
         env:
           GH_TOKEN: ${{ github.token }}
           CLIENT_TOKEN: ${{ steps.app.outputs.token }}
@@ -301,4 +330,160 @@ jobs:
           DEPLOY_KEY: ${{ secrets.PRODUCTION_SSH_KEY }}
           KNOWN_HOSTS: ${{ secrets.PRODUCTION_SSH_KNOWN_HOSTS }}
           EXPECTED_VERIFY_LANES: ${{ vars.PRODUCTION_VERIFY_LANES }}
-        run: bash deploy/production/publish.sh
+        run: bash deploy/production/publish.sh host
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: production-publish-receipt
+          path: ${{ runner.temp }}/publish-receipt/
+          if-no-files-found: error
+
+  publish-channels:
+    needs: [plan, publish-host]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'ProofMesh-org/ProofMesh'
+    runs-on: ubuntu-24.04
+    environment: production
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: production-client
+          path: candidate/production-client
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: production-publish-receipt
+          path: candidate/production-publish-receipt
+      - uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        id: app
+        with:
+          app-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          owner: ProofMesh-org
+          repositories: proofmesh-client
+          permission-contents: write
+      - name: Publish Client v3-dist channel, verify CDN, and cut over Web assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CLIENT_TOKEN: ${{ steps.app.outputs.token }}
+          DEPLOY_HOST: ${{ secrets.PRODUCTION_HOST }}
+          DEPLOY_PORT: ${{ secrets.PRODUCTION_PORT }}
+          DEPLOY_USER: ${{ secrets.PRODUCTION_USER }}
+          DEPLOY_KEY: ${{ secrets.PRODUCTION_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.PRODUCTION_SSH_KNOWN_HOSTS }}
+        run: bash deploy/production/publish.sh channels
+
+  publish-release:
+    needs: [plan, publish-channels]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'ProofMesh-org/ProofMesh'
+    runs-on: ubuntu-24.04
+    environment: production
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: production-host
+          path: candidate/production-host
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: production-host-verifier-lanes
+          path: candidate/production-host-verifier-lanes
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: production-publish-receipt
+          path: candidate/production-publish-receipt
+      - name: Publish GitHub Release and verify immutable receipt downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash deploy/production/publish.sh release
+
+  sync-daemon-pins:
+    needs: [plan, publish-release]
+    if: >-
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/main' &&
+      github.repository == 'ProofMesh-org/ProofMesh' &&
+      vars.DAEMON_SYNC_APP_ID != ''
+    continue-on-error: true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: production-publish-receipt
+          path: candidate/production-publish-receipt
+      - uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        id: daemon_app
+        with:
+          app-id: ${{ vars.DAEMON_SYNC_APP_ID }}
+          private-key: ${{ secrets.DAEMON_SYNC_APP_PRIVATE_KEY }}
+          owner: ProofMesh-org
+          repositories: proofmesh-daemon
+          permission-contents: write
+          permission-pull-requests: write
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ProofMesh-org/proofmesh-daemon
+          ref: dev
+          path: daemon
+          token: ${{ steps.daemon_app.outputs.token }}
+          persist-credentials: false
+      - name: Open or update release-pins.json sync PR on proofmesh-daemon
+        env:
+          GH_TOKEN: ${{ steps.daemon_app.outputs.token }}
+        run: |
+          set -euo pipefail
+          receipt="candidate/production-publish-receipt/release.json"
+          jq '{
+            schema_version: 1,
+            engine_commit: .engine,
+            web_commit: .web,
+            verifier_commit: .verifier,
+            client_commit: .client
+          }' "$receipt" > daemon/release-pins.json
+          cd daemon
+          if git diff --quiet release-pins.json; then
+            echo "proofmesh-daemon/release-pins.json already matches v$VERSION"
+            exit 0
+          fi
+          branch="chore/sync-pins-v$VERSION"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$branch"
+          git add release-pins.json
+          git commit -m "chore(pins): sync release-pins.json to ProofMesh v$VERSION"
+          askpass="$RUNNER_TEMP/daemon-askpass.sh"
+          cat > "$askpass" <<'EOF'
+          #!/bin/sh
+          printf '%s\n' "$GH_TOKEN"
+          EOF
+          chmod 700 "$askpass"
+          trap 'rm -f "$askpass"' EXIT
+          GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0 \
+            git -c credential.username=x-access-token -c credential.helper= \
+            push --force origin "HEAD:refs/heads/$branch"
+          existing=$(gh pr list -R ProofMesh-org/proofmesh-daemon --base dev --head "$branch" --state open --json number --jq '.[0].number // empty')
+          body="Automated sync of \`release-pins.json\` from ProofMesh production release \`v$VERSION\` (\`$GITHUB_SHA\`)."
+          if [[ -n "$existing" ]]; then
+            gh pr edit -R ProofMesh-org/proofmesh-daemon "$existing" --title "chore(pins): sync release-pins.json to v$VERSION" --body "$body"
+          else
+            gh pr create -R ProofMesh-org/proofmesh-daemon --base dev --head "$branch" --title "chore(pins): sync release-pins.json to v$VERSION" --body "$body"
+          fi
