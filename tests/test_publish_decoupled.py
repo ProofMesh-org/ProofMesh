@@ -96,6 +96,8 @@ def test_publish_verifier_script_dispatches_zero_ssh_mandatory_force_upgrade():
     assert "repos/${verifier_repo}/actions/workflows/${verifier_workflow}/dispatches" in script
     assert "inputs[target_sha]=${verifier_sha}" in script
     assert "inputs[correlation_id]=${correlation_id}" in script
+    assert "--jq --arg" not in script, "gh api --jq does not accept jq --arg; pipe to jq -r instead"
+    assert "| jq -r --arg cid" in script
     assert 'if [[ "$conclusion" != "success" ]]' in script
     # Must verify public worker /v1/claim=401 and /v1/stats=404 smoke boundary.
     assert "/v1/claim" in script and '"401"' in script
@@ -151,3 +153,135 @@ def test_publish_scripts_bash_syntax_and_fail_closed_guards(tmp_path):
     )
     assert missing_token.returncode != 0
     assert "VERIFIER_DISPATCH_TOKEN" in missing_token.stderr
+
+
+@linux
+def test_publish_verifier_end_to_end_mocked_dispatch_and_poll(tmp_path):
+    """Exercise publish-verifier.sh end-to-end with stubbed gh/curl/tar to catch CLI argument regressions."""
+    import json
+    import shutil
+    import tarfile
+
+    if not shutil.which("jq"):
+        pytest.skip("jq is required")
+
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    rel_data = json.loads((ROOT / "deploy/production/release.json").read_text(encoding="utf-8"))
+    verifier_sha = rel_data["verifier"]
+
+    # Build a valid synthetic lanes kit matching HEAD and pinned verifier_sha.
+    work_repo = tmp_path / "repo"
+    work_repo.mkdir()
+    for rel in (
+        "deploy/production/publish-verifier.sh",
+        "deploy/production/release.json",
+        "tests/cross_repo/workbenches-v1.json",
+    ):
+        dst = work_repo / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / rel, dst)
+
+    kit_dir = work_repo / "candidate/production-host-verifier-lanes"
+    kit_dir.mkdir(parents=True)
+    bundle_file = tmp_path / "bundle.json"
+    bundle_file.write_text(json.dumps({"engine": head, "verifier": verifier_sha}), encoding="utf-8")
+    kit_path = kit_dir / "pm-verifier-lanes-linux-amd64.tar.gz"
+    with tarfile.open(kit_path, "w:gz") as tf:
+        tf.add(bundle_file, arcname="./bundle.json")
+    sha256_out = subprocess.check_output(["sha256sum", kit_path.name], cwd=kit_dir, text=True)
+    (kit_dir / f"{kit_path.name}.sha256").write_text(sha256_out, encoding="utf-8")
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    poll_state = tmp_path / "poll_count"
+    poll_state.write_text("0", encoding="utf-8")
+    dispatched = tmp_path / "dispatched.txt"
+    summary = tmp_path / "summary.md"
+
+    git_stub = bin_dir / "git"
+    git_stub.write_text(f"#!/usr/bin/env bash\necho '{head}'\n", encoding="utf-8")
+    git_stub.chmod(0o755)
+
+    gh_stub = bin_dir / "gh"
+    gh_stub.write_text(
+        f"""#!/usr/bin/env bash
+set -euo pipefail
+# Reject invalid gh api --jq --arg usage just like real gh CLI.
+for a in "$@"; do
+  if [[ "$a" == "--arg" ]]; then
+    echo "accepts 1 arg(s), received extra --arg" >&2
+    exit 1
+  fi
+done
+case "$*" in
+  *"/commits/main --jq .sha"*)
+    echo "{head}"
+    ;;
+  *"/compare/main..."*)
+    echo "identical"
+    ;;
+  *"/dispatches"*)
+    printf '%s\\n' "$*" > "{dispatched}"
+    ;;
+  *"/runs?event=workflow_dispatch"*)
+    cid="engine-999-1-{head[:12]}"
+    printf '{{"workflow_runs":[{{"id":777888,"display_title":"Deploy Production Unified Verifier Server [%s]","html_url":"https://github.com/ProofMesh-org/ProofMesh-Verifier/actions/runs/777888"}}]}}' "$cid"
+    ;;
+  *"/actions/runs/777888"*)
+    n=$(cat "{poll_state}")
+    n=$((n + 1))
+    echo "$n" > "{poll_state}"
+    if [[ "$n" -eq 1 ]]; then
+      echo '{{"status":"waiting","conclusion":null}}'
+    else
+      echo '{{"status":"completed","conclusion":"success"}}'
+    fi
+    ;;
+  *)
+    echo "Unexpected gh call: $*" >&2
+    exit 1
+    ;;
+esac
+""",
+        encoding="utf-8",
+    )
+    gh_stub.chmod(0o755)
+
+    curl_stub = bin_dir / "curl"
+    curl_stub.write_text(
+        """#!/usr/bin/env bash
+case "$*" in
+  *"/v1/claim"*) printf '401' ;;
+  *"/v1/stats"*) printf '404' ;;
+  *) exit 1 ;;
+esac
+""",
+        encoding="utf-8",
+    )
+    curl_stub.chmod(0o755)
+
+    env = {
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "RUNNER_TEMP": str(tmp_path),
+        "GITHUB_REPOSITORY": "ProofMesh-org/ProofMesh",
+        "GITHUB_REF": "refs/heads/main",
+        "GITHUB_EVENT_NAME": "push",
+        "GITHUB_SHA": head,
+        "GITHUB_RUN_ID": "999",
+        "GITHUB_RUN_ATTEMPT": "1",
+        "GITHUB_STEP_SUMMARY": str(summary),
+        "VERIFIER_APP_TOKEN": "stub-token",
+        "VERIFIER_DISCOVER_INTERVAL": "0",
+        "VERIFIER_POLL_INTERVAL": "0",
+    }
+    res = subprocess.run(
+        ["bash", "deploy/production/publish-verifier.sh"],
+        cwd=work_repo,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0, res.stderr + res.stdout
+    assert "777888" in summary.read_text(encoding="utf-8")
+    assert f"inputs[target_sha]={verifier_sha}" in dispatched.read_text(encoding="utf-8")
+
