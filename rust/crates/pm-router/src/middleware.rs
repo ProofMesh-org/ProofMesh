@@ -264,7 +264,14 @@ pub async fn request_context(
     }
     let started = Instant::now();
 
-    let limit = state.timeout();
+    let limit = if method == "POST"
+        && path.starts_with("/internal/multi-merge/tasks/")
+        && path.ends_with("/settle")
+    {
+        state.timeout().max(Duration::from_secs(300))
+    } else {
+        state.timeout()
+    };
     // #806 review: the maintenance probe is charged against the request
     // deadline AND clamped to PROBE_LIMIT so long route deadlines cannot hold
     // the refresh lock and head-of-line block the host.

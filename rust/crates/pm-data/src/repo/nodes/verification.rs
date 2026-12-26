@@ -6,7 +6,6 @@
 //! proof commits remain intact under strict lease CAS fencing.
 
 use super::{check_receipt_replay, insert_receipt, ReceiptKey, CLOSE_SESSION_ON_TERMINAL};
-use crate::repo::external_verifier::check_task_fragment_budget_in_tx;
 use crate::{notify::emit_notify, DataError, PgRepositories};
 use pm_domain::*;
 use serde_json::json;
@@ -216,7 +215,7 @@ pub(crate) async fn execute_commit_verified_proof_in_tx(
 ) -> Result<CommitVerifiedProofOutcome, DataError> {
     let started = Instant::now();
     let row = sqlx::query(
-        "SELECT task_id, status, version, lease_epoch, claimed_by, lease_expires_at, statement
+        "SELECT task_id, status, version, lease_epoch, claimed_by, lease_expires_at
          FROM nodes WHERE node_id = $1 FOR UPDATE",
     )
     .bind(&req.node_id)
@@ -232,7 +231,6 @@ pub(crate) async fn execute_commit_verified_proof_in_tx(
     let current_epoch: i32 = row.try_get("lease_epoch")?;
     let claimed_by: Option<String> = row.try_get("claimed_by")?;
     let lease_expires_at: Option<f64> = row.try_get("lease_expires_at")?;
-    let statement: String = row.try_get("statement")?;
 
     let cached = if let (Some(sub_id), Some(digest)) = (&req.submission_id, &req.request_digest) {
         let receipt_key = ReceiptKey {
@@ -305,16 +303,6 @@ pub(crate) async fn execute_commit_verified_proof_in_tx(
             .bind(&task_id)
             .fetch_one(&mut **tx)
             .await?;
-
-    check_task_fragment_budget_in_tx(
-        tx,
-        &task_id,
-        std::slice::from_ref(&req.node_id),
-        statement.len(),
-        req.proof_body.len(),
-        req.helpers.len(),
-    )
-    .await?;
 
     // Supersede any pending replan proposals targeting the now-VERIFIED node
     // (`nodes -> tasks -> replan_proposals` lock order).

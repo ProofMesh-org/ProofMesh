@@ -4,6 +4,8 @@ use super::*;
 use pm_data::{MergeNode, MergeTask};
 use std::collections::BTreeMap;
 
+pub const MERGED_PROOF_TOO_LARGE: &str = "merged proof exceeds 2 MiB";
+
 fn invalid(message: &str) -> DomainError {
     DomainError::BadRequest(message.into())
 }
@@ -146,7 +148,7 @@ pub fn assemble_task(task: &MergeTask) -> Result<AssembledLeanLeaf, DomainError>
         }
         names.insert(&node.id, result);
         if source.len() > MAX_MERGED_SOURCE_BYTES {
-            return Err(invalid("merged proof exceeds 2 MiB"));
+            return Err(invalid(MERGED_PROOF_TOO_LARGE));
         }
     }
     let content_sha256 = hex::encode(Sha256::digest(source.as_bytes()));

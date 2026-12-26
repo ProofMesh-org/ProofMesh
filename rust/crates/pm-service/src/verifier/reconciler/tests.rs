@@ -9,7 +9,6 @@ use std::sync::Mutex;
 
 #[derive(Default)]
 struct MemState {
-    other_fragment_bytes: usize,
     leaf: Option<LeafVerificationContext>,
     shared_children: Vec<LeafDependencyStatement>,
     jobs: HashMap<String, ExternalVerificationJobRecord>,
@@ -29,10 +28,6 @@ struct MemRepo(Arc<Mutex<MemState>>);
 
 #[async_trait]
 impl ExternalVerifierRepository for MemRepo {
-    async fn task_other_fragment_bytes(&self, _: &str, _: &[String]) -> Result<usize, DataError> {
-        Ok(self.0.lock().unwrap().other_fragment_bytes)
-    }
-
     async fn load_leaf_verification_context(
         &self,
         node_id: &str,
@@ -2328,25 +2323,33 @@ async fn verify_draft_infra_fault_and_permanent_fault_refund_attempts_while_comp
 }
 
 #[tokio::test]
-async fn auto_close_falls_back_when_rewritten_proof_exceeds_task_budget() {
+async fn auto_close_falls_back_when_rewritten_proof_exceeds_single_node_limit() {
     let repo = MemRepo::default();
     let leaf = sample_leaf();
     let api = selected_api();
-    let input = sample_decomp_input("submit_skeleton", Some("sk-auto"), &"c".repeat(64));
-    let req = &input.commit_req;
-    let original = leaf.statement.len()
-        + req.glue_proof.len()
-        + req.glue_helpers.len()
-        + req
-            .children
-            .iter()
-            .map(|c| c.statement.len())
-            .sum::<usize>();
-    // The original fits by 100 bytes. Adding the inline helper and bindings
-    // consumes more than this slack even after removing the closed child.
+    let mut input = sample_decomp_input("submit_skeleton", Some("sk-auto"), &"c".repeat(64));
+    let ctx = DecompositionVerificationContext {
+        leaf: leaf.clone(),
+        shared_children: vec![],
+    };
+    input.commit_req.glue_helpers = "-- x".into();
+    let base_len = crate::verifier::assembly::assemble_glue_obligation(
+        &ctx,
+        &input.commit_req.children,
+        &input.commit_req.glue_proof,
+        &input.commit_req.glue_helpers,
+        None,
+    )
+    .unwrap()
+    .source
+    .len();
+    // Pad glue_helpers so the original obligation fits within 2 MiB by 16 bytes,
+    // while inlining the auto-closed child adds helpers/bindings that exceed 2 MiB.
+    let pad = 2 * 1024 * 1024 - base_len - 16;
+    input.commit_req.glue_helpers = format!("-- x{}", "x".repeat(pad));
+    let req = input.commit_req.clone();
     {
         let mut state = repo.0.lock().unwrap();
-        state.other_fragment_bytes = 2 * 1024 * 1024 - original - 100;
         state.leaf = Some(leaf);
     }
     let bridge = ExternalVerifierBridge::new(repo.clone(), api.clone())

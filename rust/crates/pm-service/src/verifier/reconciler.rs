@@ -9,7 +9,7 @@ mod merge;
 mod replan;
 
 use super::{
-    assembly::{assemble_leaf_obligation, check_projected_task_bytes},
+    assembly::assemble_leaf_obligation,
     client::{
         extract_peak_rss_mb, is_same_host_plan_size_rejection, is_valid_verifier_identifier,
         ExternalVerifierApi, TrustedJobStatus, VerifierLeanPayload, VerifierRequestEnvelope,
@@ -794,18 +794,6 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
             &input.proof_body,
             &input.helpers,
             input.imports.as_deref(),
-        )?;
-        let other_bytes = self
-            .repo
-            .task_other_fragment_bytes(&ctx.task_id, std::slice::from_ref(&ctx.node_id))
-            .await
-            .map_err(DataError::into_domain)?;
-        check_projected_task_bytes(
-            &ctx.task_id,
-            other_bytes,
-            ctx.statement.len(),
-            input.proof_body.len(),
-            input.helpers.len(),
         )?;
         let job_id = random_job_id()?;
         let effective_imports: Vec<String> = assembled.effective_imports.iter().cloned().collect();

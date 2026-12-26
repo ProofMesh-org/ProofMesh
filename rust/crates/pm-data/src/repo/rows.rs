@@ -173,6 +173,8 @@ impl DecodeRow for TaskRecord {
             frozen_statement: row.try_get("frozen_statement")?,
             imports: strings(row, "imports")?,
             merged_source: row.try_get("merged_source")?,
+            merge_mode: row.try_get("merge_mode")?,
+            merged_manifest_json: row.try_get("merged_manifest_json")?,
             merge_error: row.try_get("merge_error")?,
             merge_version: row.try_get("merge_version")?,
             allowed_imports: strings(row, "allowed_imports")?,
