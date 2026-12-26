@@ -524,7 +524,27 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn optional_archive_accepts_enriched_checkpoints_without_legacy_file() {
+        use pm_domain::event_stream::Reader;
+        use serde_json::json;
         use std::os::unix::fs::DirBuilderExt;
+
+        let events = [
+            CheckpointEvent::new("host", "synthetic", "sample"),
+            CheckpointEvent::new("router", "http", "http.request.done")
+                .elapsed_ms(4.6)
+                .detail_kv("path", json!("/synthetic-path")),
+            CheckpointEvent::new("router", "http", "http.request.done")
+                .outcome(CheckpointOutcome::Conflict)
+                .detail_kv("status", json!(409)),
+            CheckpointEvent::new("router", "http", "http.request.done")
+                .outcome(CheckpointOutcome::Timeout)
+                .elapsed_ms(5000.0),
+            CheckpointEvent::new("router", "http", "http.request.done")
+                .outcome(CheckpointOutcome::Error)
+                .elapsed_ms(12.0)
+                .detail_kv("status", json!(502)),
+            CheckpointEvent::new("data", "prover_mcp", "mcp.commit_proof.done").elapsed_ms(1.0),
+        ];
         let directory = std::env::temp_dir().join(format!(
             "pm-archive-layer-{}-{}",
             std::process::id(),
@@ -548,23 +568,51 @@ mod tests {
         tracing::dispatcher::with_default(&dispatch, || {
             let span = tracing::info_span!("pm_req", request_id = "synthetic-request");
             let _entered = span.enter();
-            let event = CheckpointEvent::new("host", "synthetic", "sample");
-            tracing::info!(target: CHECKPOINT_TARGET, checkpoint_json = %event.to_json_line());
+            for event in &events {
+                tracing::info!(target: CHECKPOINT_TARGET, checkpoint_json = %event.to_json_line());
+            }
         });
         stop.send(true).unwrap();
         maintenance.await.unwrap();
         // Keep the subscriber alive, as in the process-wide tracing registry.
-        let path = std::fs::read_dir(&directory)
+        // The writer can cross an hourly rotation boundary between events.
+        let mut segments: Vec<_> = std::fs::read_dir(&directory)
             .unwrap()
             .map(|e| e.unwrap().path())
-            .find(|p| p.extension().is_some_and(|ext| ext == "open"))
-            .unwrap();
-        let raw = std::fs::read_to_string(path).unwrap();
-        let row: Value = serde_json::from_str(&raw).unwrap();
-        assert_eq!(row["schema"], "pm.event.v2");
-        assert!(row["stored_ms"].is_u64());
-        assert_eq!(row["request_id"].as_str().unwrap().len(), 64);
+            .filter(|p| {
+                p.extension()
+                    .is_some_and(|ext| ext == "open" || ext == "jsonl")
+            })
+            .collect();
+        segments.sort();
+        assert!(segments
+            .iter()
+            .any(|p| p.extension().is_some_and(|ext| ext == "open")));
+        let raw: String = segments
+            .into_iter()
+            .map(|path| std::fs::read_to_string(path).unwrap())
+            .collect();
+        let mut reader = Reader::default();
+        assert_eq!(raw.lines().count(), events.len());
+        for (line, event) in raw.lines().zip(&events) {
+            let row: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(row["schema"], "pm.event.v2");
+            assert!(row["stored_ms"].is_u64());
+            assert_eq!(row["request_id"].as_str().unwrap().len(), 64);
+            assert_eq!(row["stream"], "diagnostic");
+            let stage = match event.stage.as_str() {
+                "sample" => "legacy.checkpoint",
+                stage => stage,
+            };
+            assert_eq!(row["stage"], stage);
+            assert_eq!(
+                row["detail"],
+                json!({"outcome": event.outcome, "duration_ms": event.elapsed_ms.round() as u64})
+            );
+            assert_eq!(reader.read(line.as_bytes(), None).unwrap().fields(), &row);
+        }
         assert!(!raw.contains("synthetic-request"));
+        assert!(!raw.contains("synthetic-path"));
         std::fs::remove_dir_all(directory).unwrap();
     }
 
