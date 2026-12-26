@@ -1,0 +1,42 @@
+# One-click Docker Compose for ProofMesh multi-file Lean 4 Lake whole-task merge
+# (multi-arch linux/amd64 + linux/arm64, Lean v4.36.0 + prewarmed Mathlib baked in).
+#
+# Quickstart:
+#   cp .env.example .env    # paste PM_MULTI_MERGE_HOST_URL, TOKEN, RECEIPT_KEY
+#   chmod 600 .env
+#   docker compose up -d
+services:
+  lake-merge:
+    image: ${PM_LAKE_MERGE_IMAGE:-ghcr.io/proofmesh-org/proofmesh-lake-merge:latest}
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 120s
+    # Default host network so an SSH tunnel on 127.0.0.1:18788 or a VPC private IP
+    # works out of the box on Linux without exposing /internal/multi-merge/* publicly.
+    network_mode: ${PM_MULTI_MERGE_NETWORK_MODE:-host}
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777
+    volumes:
+      - lake-merge-work:/work
+    environment:
+      PM_MULTI_MERGE_HOST_URL: ${PM_MULTI_MERGE_HOST_URL:?missing PM_MULTI_MERGE_HOST_URL}
+      PM_MULTI_MERGE_TOKEN: ${PM_MULTI_MERGE_TOKEN:?missing PM_MULTI_MERGE_TOKEN}
+      PM_MULTI_MERGE_RECEIPT_KEY: ${PM_MULTI_MERGE_RECEIPT_KEY:?missing PM_MULTI_MERGE_RECEIPT_KEY}
+      PM_MULTI_MERGE_WORKER_ID: ${PM_MULTI_MERGE_WORKER_ID:-lake-merge-docker}
+      # Outer container enforces read_only rootfs, cap_drop ALL, no-new-privileges,
+      # and non-root UID 1000; pm-lake-merge scrubs PM_MULTI_MERGE_* env vars before
+      # spawning any thread or Lean child process.
+      PM_MULTI_MERGE_SANDBOX: ${PM_MULTI_MERGE_SANDBOX:-direct-unsafe}
+      PM_MULTI_MERGE_JOBS: ${PM_MULTI_MERGE_JOBS:-2}
+      PM_MULTI_MERGE_LEAN_THREADS: ${PM_MULTI_MERGE_LEAN_THREADS:-2}
+      PM_MULTI_MERGE_MEMORY_MB: ${PM_MULTI_MERGE_MEMORY_MB:-8192}
+      PM_MULTI_MERGE_MODULE_TIMEOUT_SECS: ${PM_MULTI_MERGE_MODULE_TIMEOUT_SECS:-600}
+      PM_MULTI_MERGE_POLL_SECS: ${PM_MULTI_MERGE_POLL_SECS:-30}
+      HOME: /tmp
+    command: [daemon]
+    cap_drop: [ALL]
+    security_opt: ['no-new-privileges:true']
+
+volumes:
+  lake-merge-work:

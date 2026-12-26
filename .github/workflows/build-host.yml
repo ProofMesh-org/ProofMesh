@@ -52,12 +52,13 @@ jobs:
         run: |
           cargo build --manifest-path rust/Cargo.toml --release --locked \
             --target x86_64-unknown-linux-musl -p pm-host --bin pm-host \
-            -p pm-tools --bin verifier-deploy --bin verifier-shadow
+            -p pm-tools --bin verifier-deploy --bin verifier-shadow --bin pm-lake-merge
           cargo build --manifest-path independent-verifier/Cargo.toml --release --locked \
             --target x86_64-unknown-linux-musl -p pm-worker --bin pm-worker \
             -p pm-verifier-server --bin pm-verifier-server
           for target in \
             rust/target/x86_64-unknown-linux-musl/release/pm-host \
+            rust/target/x86_64-unknown-linux-musl/release/pm-lake-merge \
             independent-verifier/target/x86_64-unknown-linux-musl/release/pm-worker; do
             file "$target"
             if ldd "$target" 2>&1 | grep -q 'libc\.so'; then
