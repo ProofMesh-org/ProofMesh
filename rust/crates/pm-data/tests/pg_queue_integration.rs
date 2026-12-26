@@ -1068,6 +1068,118 @@ async fn commit_verified_proof_is_atomic_idempotent_and_cas_safe() {
 }
 
 #[tokio::test]
+async fn concurrent_leaf_commits_recheck_the_whole_task_byte_budget_under_task_lock() {
+    let Some(f) = queue_cas_fixture("pm_merge_budget_race", 8).await else {
+        return;
+    };
+    let task_id = "t-budget-race";
+    let base_body = "x".repeat(1_900_000);
+    f.insert_task(task_id).await;
+    sqlx::query(
+        "INSERT INTO nodes(node_id, task_id, status, statement, imports, verified_body)
+         VALUES ('budget-base', $1, 'VERIFIED', 'theorem t : True', '[\"Mathlib\"]', $2)",
+    )
+    .bind(task_id)
+    .bind(&base_body)
+    .execute(f.pool.pool())
+    .await
+    .unwrap();
+    f.insert_open_node(task_id, "budget-a").await;
+    f.insert_open_node(task_id, "budget-b").await;
+
+    let ca = f.claim("budget-a", "Ada:1", "Ada", 1_700_000_000.0).await;
+    let cb = f.claim("budget-b", "Bob:2", "Bob", 1_700_000_000.0).await;
+    let proof_body = "p".repeat(120_000);
+    for node_id in ["budget-a", "budget-b"] {
+        let other = f
+            .repo
+            .task_other_fragment_bytes(task_id, &[node_id.to_owned()])
+            .await
+            .unwrap();
+        assert!(
+            other + "theorem t : True".len() + proof_body.len() <= 2 * 1024 * 1024,
+            "the fast preflight must accept each leaf independently"
+        );
+    }
+
+    let barrier = Arc::new(Barrier::new(2));
+    let request_a = verified_req(
+        "budget-a",
+        "Ada:1",
+        "Ada",
+        ca.lease_epoch,
+        ca.version,
+        "budget-sub-a",
+        "a".repeat(64).as_str(),
+        1_700_000_001.0,
+    );
+    let request_b = verified_req(
+        "budget-b",
+        "Bob:2",
+        "Bob",
+        cb.lease_epoch,
+        cb.version,
+        "budget-sub-b",
+        "b".repeat(64).as_str(),
+        1_700_000_001.0,
+    );
+    let h1 = tokio::spawn({
+        let repo = f.repo.clone();
+        let barrier = barrier.clone();
+        let mut request = request_a;
+        request.proof_body = proof_body.clone();
+        async move {
+            barrier.wait().await;
+            repo.commit_verified_proof(&request).await
+        }
+    });
+    let h2 = tokio::spawn({
+        let repo = f.repo.clone();
+        let mut request = request_b;
+        request.proof_body = proof_body;
+        async move {
+            barrier.wait().await;
+            repo.commit_verified_proof(&request).await
+        }
+    });
+    let (result_a, result_b) = tokio::join!(h1, h2);
+    let results = [result_a.unwrap(), result_b.unwrap()];
+    assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+    let rejected = results
+        .iter()
+        .find_map(|result| match result {
+            Err(DataError::InvalidInput(message)) => Some(message),
+            _ => None,
+        })
+        .expect("the second leaf must be rejected by the locked recheck");
+    assert!(rejected.contains("exceeding the 2 MiB"));
+
+    let statuses: Vec<(String, String)> = sqlx::query_as(
+        "SELECT node_id, status FROM nodes
+         WHERE node_id IN ('budget-a', 'budget-b') ORDER BY node_id",
+    )
+    .fetch_all(f.pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        statuses
+            .iter()
+            .filter(|(_, status)| status == "VERIFIED")
+            .count(),
+        1
+    );
+    assert_eq!(
+        statuses
+            .iter()
+            .filter(|(_, status)| status == "LEASED")
+            .count(),
+        1
+    );
+
+    f.cleanup().await;
+}
+
+#[tokio::test]
 async fn reserve_external_job_guards_budget_and_abort_compensate() {
     let Some(f) = queue_cas_fixture("pm_ext_res", 4).await else {
         return;

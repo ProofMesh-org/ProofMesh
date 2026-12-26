@@ -133,17 +133,40 @@ impl<R: MergeTaskRepository> ExternalVerifierBridge<R> {
                     allow_sorry: false,
                     submitter_member_id: None,
                 };
-                self.api.enqueue_trusted_lean(&payload).await?;
-                self.schedule_merge_retry(
-                    &task.task_id,
-                    &generation,
-                    attempt,
-                    false,
-                    Some(PENDING_POLL_MIN_INTERVAL),
-                    fixed_now.unwrap_or_else(now_epoch_seconds),
-                )
-                .await?;
-                return Ok(());
+                match self.api.enqueue_trusted_lean(&payload).await {
+                    Ok(_) => {
+                        self.schedule_merge_retry(
+                            &task.task_id,
+                            &generation,
+                            attempt,
+                            false,
+                            Some(PENDING_POLL_MIN_INTERVAL),
+                            fixed_now.unwrap_or_else(now_epoch_seconds),
+                        )
+                        .await?;
+                        return Ok(());
+                    }
+                    Err(error) if is_same_host_plan_size_rejection(&error) => {
+                        let reason = error.to_string();
+                        self.repo
+                            .finish_merge(&task, Err(&reason))
+                            .await
+                            .map_err(DataError::into_domain)?;
+                        return Ok(());
+                    }
+                    Err(error) => {
+                        self.schedule_merge_retry(
+                            &task.task_id,
+                            &generation,
+                            attempt,
+                            false,
+                            None,
+                            fixed_now.unwrap_or_else(now_epoch_seconds),
+                        )
+                        .await?;
+                        return Err(error);
+                    }
+                }
             }
             Err(err) => {
                 self.schedule_merge_retry(
@@ -249,6 +272,7 @@ mod tests {
         task: Arc<Mutex<Option<MergeTask>>>,
         retries: Arc<Mutex<HashMap<String, MergeRetryRecord>>>,
         finished: Arc<Mutex<Vec<(String, bool)>>>,
+        finished_reasons: Arc<Mutex<Vec<Option<String>>>>,
     }
 
     #[async_trait]
@@ -270,6 +294,10 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((task.task_id.clone(), result.is_ok()));
+            self.finished_reasons
+                .lock()
+                .unwrap()
+                .push(result.err().map(str::to_owned));
             self.task.lock().unwrap().take();
             self.retries.lock().unwrap().remove(&task.task_id);
             Ok(true)
@@ -333,6 +361,7 @@ mod tests {
         polls: Mutex<VecDeque<Result<TrustedJobStatus, DomainError>>>,
         enqueued: Mutex<Vec<String>>,
         polled: Mutex<Vec<String>>,
+        enqueue_error: Mutex<Option<DomainError>>,
     }
 
     #[async_trait]
@@ -344,6 +373,9 @@ mod tests {
             &self,
             payload: &VerifierLeanPayload,
         ) -> Result<String, DomainError> {
+            if let Some(error) = self.enqueue_error.lock().unwrap().take() {
+                return Err(error);
+            }
             self.enqueued
                 .lock()
                 .unwrap()
@@ -411,6 +443,7 @@ mod tests {
             ])),
             enqueued: Mutex::new(vec![]),
             polled: Mutex::new(vec![]),
+            enqueue_error: Mutex::new(None),
         });
 
         let replica_a = ExternalVerifierBridge::new(repo.clone(), api.clone());
@@ -458,5 +491,39 @@ mod tests {
             vec![("L-ha-1".into(), true)]
         );
         assert!(repo.retries.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn deterministic_oversized_same_host_enqueue_finishes_merge() {
+        let repo = MemMergeRepo::default();
+        *repo.task.lock().unwrap() = Some(sample_merge_task(1));
+        let api = Arc::new(ScriptedMergeApi {
+            polls: Mutex::new(VecDeque::from([Err(DomainError::NotFound(
+                "absent".into(),
+            ))])),
+            enqueued: Mutex::new(vec![]),
+            polled: Mutex::new(vec![]),
+            enqueue_error: Mutex::new(Some(DomainError::BadRequest(
+                "assembled same-host Lean plan is 2097153 bytes, exceeds 2097152 bytes".into(),
+            ))),
+        });
+        let bridge = ExternalVerifierBridge::new(repo.clone(), api);
+
+        bridge
+            .reconcile_merge_locked(&mut String::new(), "lean4:l1", "lean436", Some(100.0))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            *repo.finished.lock().unwrap(),
+            vec![("L-ha-1".into(), false)]
+        );
+        let reason = repo.finished_reasons.lock().unwrap()[0]
+            .clone()
+            .expect("terminal merge failure should record a reason");
+        assert!(reason.contains("2097153 bytes"));
+        assert!(reason.contains("exceeds 2097152 bytes"));
+        assert!(repo.retries.lock().unwrap().is_empty());
+        assert!(repo.task.lock().unwrap().is_none());
     }
 }
