@@ -29,6 +29,26 @@ struct InlinePlan {
     auto_close: Vec<String>,
 }
 
+fn check_decomposition_size(
+    ctx: &DecompositionVerificationContext,
+    req: &CommitDecompositionRequest,
+    other_bytes: usize,
+) -> Result<(), DomainError> {
+    let statements = req
+        .children
+        .iter()
+        .fold(ctx.leaf.statement.len(), |n, child| {
+            n.saturating_add(child.statement.len())
+        });
+    check_projected_task_bytes(
+        &ctx.leaf.task_id,
+        other_bytes,
+        statements,
+        req.glue_proof.len(),
+        req.glue_helpers.len(),
+    )
+}
+
 impl InlinePlan {
     fn assemble(
         &self,
@@ -555,17 +575,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             .task_other_fragment_bytes(&ctx.leaf.task_id, std::slice::from_ref(&ctx.leaf.node_id))
             .await
             .map_err(DataError::into_domain)?;
-        let new_children_bytes: usize = req
-            .children
-            .iter()
-            .fold(0usize, |acc, c| acc.saturating_add(c.statement.len()));
-        check_projected_task_bytes(
-            &ctx.leaf.task_id,
-            other_bytes,
-            ctx.leaf.statement.len().saturating_add(new_children_bytes),
-            req.glue_proof.len(),
-            req.glue_helpers.len(),
-        )?;
+        check_decomposition_size(&ctx, req, other_bytes)?;
         let effective_imports: Vec<String> = assembled.effective_imports.iter().cloned().collect();
 
         let Some((trusted_cap, trusted_env)) = self.api.trusted_scope() else {
@@ -679,7 +689,13 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 original: input.commit_req,
                 auto_close: ids,
             };
-            if let Ok((rewritten, candidate)) = plan.assemble(&ctx) {
+            // Inlining adds helpers and bindings. Keep the already reserved
+            // original plan if the optional rewrite exceeds the task budget.
+            let candidate = plan.assemble(&ctx).and_then(|(rewritten, candidate)| {
+                check_decomposition_size(&ctx, &rewritten, other_bytes)?;
+                Ok((rewritten, candidate))
+            });
+            if let Ok((rewritten, candidate)) = candidate {
                 let request = &mut lean_payload.request;
                 request.request_id = format!("pminline-{}", &job_id[3..]);
                 if rewritten.children.is_empty() && rewritten.shared_child_ids.is_empty() {

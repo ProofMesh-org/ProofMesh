@@ -9,6 +9,7 @@ use std::sync::Mutex;
 
 #[derive(Default)]
 struct MemState {
+    other_fragment_bytes: usize,
     leaf: Option<LeafVerificationContext>,
     shared_children: Vec<LeafDependencyStatement>,
     jobs: HashMap<String, ExternalVerificationJobRecord>,
@@ -28,6 +29,10 @@ struct MemRepo(Arc<Mutex<MemState>>);
 
 #[async_trait]
 impl ExternalVerifierRepository for MemRepo {
+    async fn task_other_fragment_bytes(&self, _: &str, _: &[String]) -> Result<usize, DataError> {
+        Ok(self.0.lock().unwrap().other_fragment_bytes)
+    }
+
     async fn load_leaf_verification_context(
         &self,
         node_id: &str,
@@ -2293,4 +2298,53 @@ async fn verify_draft_infra_fault_and_permanent_fault_refund_attempts_while_comp
             .verify_attempts_used,
         1
     );
+}
+
+#[tokio::test]
+async fn auto_close_falls_back_when_rewritten_proof_exceeds_task_budget() {
+    let repo = MemRepo::default();
+    let leaf = sample_leaf();
+    let api = selected_api();
+    let input = sample_decomp_input("submit_skeleton", Some("sk-auto"), &"c".repeat(64));
+    let req = &input.commit_req;
+    let original = leaf.statement.len()
+        + req.glue_proof.len()
+        + req.glue_helpers.len()
+        + req
+            .children
+            .iter()
+            .map(|c| c.statement.len())
+            .sum::<usize>();
+    // The original fits by 100 bytes. Adding the inline helper and bindings
+    // consumes more than this slack even after removing the closed child.
+    {
+        let mut state = repo.0.lock().unwrap();
+        state.other_fragment_bytes = 2 * 1024 * 1024 - original - 100;
+        state.leaf = Some(leaf);
+    }
+    let bridge = ExternalVerifierBridge::new(repo.clone(), api.clone())
+        .with_glue_inline_wait(Duration::ZERO);
+    assert!(matches!(
+        bridge.dispatch_mcp_decomposition(input.clone()).await,
+        Err(DomainError::ServiceUnavailable(_))
+    ));
+    {
+        let sent = api.enqueued_payloads.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].request.capability, "lean4:l1-draft");
+        assert!(sent[1].request.request_id.starts_with("pmjob-"));
+        assert_eq!(sent[1].request.bench_id, crate::verifier::LEAN4_BENCH_ID);
+    }
+    let restarted = FakeApi::new(true, Ok(formal_result(true)));
+    let bridge = ExternalVerifierBridge::new(repo.clone(), restarted.clone());
+    let result = bridge.dispatch_mcp_decomposition(input.clone()).await;
+    assert!(matches!(result, Ok(McpDecompositionOutcome::Committed(_))));
+    let state = repo.0.lock().unwrap();
+    assert_eq!(state.committed_decomps.len(), 1);
+    let committed = &state.committed_decomps[0];
+    assert_eq!(committed.children.len(), 1);
+    assert_eq!(committed.children[0].node_id, req.children[0].node_id);
+    assert_eq!(committed.glue_proof, req.glue_proof);
+    assert_eq!(committed.glue_helpers, req.glue_helpers);
+    assert!(restarted.trusted_enqueues.lock().unwrap().is_empty());
 }
