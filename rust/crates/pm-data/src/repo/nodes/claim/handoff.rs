@@ -296,6 +296,11 @@ pub(crate) async fn report_failure(
             .map_err(|err| DataError::InvalidInput(err.to_string()))?;
         let mut evidence = json!(normalized);
         evidence["disposition"] = json!("PENDING");
+        // Link only the session actually closed by this report. The epoch is
+        // checked against the locked lease before the evidence is inserted.
+        if req.release {
+            evidence["released_lease_epoch"] = json!(req.lease_epoch);
+        }
         Some(evidence.to_string())
     } else {
         None
@@ -381,7 +386,8 @@ pub(crate) async fn report_failure(
                 next_status: if req.release { "OPEN" } else { "LEASED" },
                 next_first_false_family: existing_first_false_family,
                 next_first_false_version: existing_first_false_version,
-                session_outcome: "FAILED_FALSE",
+                // An unrelated version bump must not credit unreviewed evidence.
+                session_outcome: "FAILED",
                 corroborated_false: false,
                 update_false_claim_on_keep_lease: false,
             },
@@ -506,6 +512,7 @@ pub(crate) async fn report_failure(
             .transition(Some(status.as_str()), Some(outcome.status.as_str()))
             .anomaly_if(
                 req.failure_class == "STATEMENT_FALSE"
+                    && req.count_counterexample.is_none()
                     && req.release
                     && transition.session_outcome != "FAILED_FALSE",
                 "failed_false_missing",

@@ -531,6 +531,7 @@ async fn check_count_evidence(pool: &PgPoolHandle, repo: &PgRepositories) {
             .unwrap();
     let evidence: serde_json::Value = serde_json::from_str(&stored).unwrap();
     assert_eq!(evidence["disposition"], "PENDING");
+    assert!(evidence.get("released_lease_epoch").is_none());
     assert_eq!(evidence["instance"], "{0, 1}");
     assert_eq!(evidence["lhs_lower_bound"], MAX_COUNT_BOUND);
     assert_eq!(evidence["rhs_upper_bound"], MAX_COUNT_BOUND - 1);
@@ -552,7 +553,7 @@ async fn check_count_evidence(pool: &PgPoolHandle, repo: &PgRepositories) {
     );
     assert_eq!(
         session_outcome(pool, "counts", next.lease_epoch).await,
-        "FAILED_FALSE"
+        "FAILED"
     );
     assert_eq!(neg_cache_count(pool, "counts").await, 65);
 }

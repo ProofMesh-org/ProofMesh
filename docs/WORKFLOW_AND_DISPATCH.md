@@ -94,6 +94,8 @@ proofmesh-client proposals approve "$PROPOSAL_ID" --url "$BASE" --task-id "$TASK
 
 成功后，回执的 `counterexample_disposition` 为 `PENDING`。每个节点版本最多保留 32 条计数反例，独立于普通失败记录的淘汰规则。反例不计入跨模型家族的自动佐证。Planner 复算后可通过 `POST /api/tasks/{task_id}/nodes/{node_id}/review-count-counterexample` 确认或驳回。确认会立即收回该版本的租约并设为 `NEEDS_REPLAN`，处置结果连同原始计数留在同一条 `inspect_task(view="failures")` 记录中。待审反例会暂缓同版本的拆分提交，原节点仍可认领和提交完整证明。
 
+计数反例随报告释放租约时，该次会话先记为普通失败。只有 Planner 确认后，对应会话才有资格在节点升版时计入「促成重规划」。待审、驳回或保留租约的报告本身不产生这项统计。
+
 应用重拆时，Host 临时保留目标节点及将剪除的子树。如有成员正在处理这些节点，等其交接或租约到期后再重试。`keep_children` 保留的兄弟子树可继续认领、验证和提交。编译失败释放占用，Host 异常退出后占用按限时自动失效。
 
 - `planner-watch` 默认每 15 秒检查一次，可用 `--on-event-cmd` 触发本地程序（事件 JSON 经环境变量 `PROOFMESH_WATCH_EVENT_JSON` 传入）。默认每轮提醒当前阻塞。加 `--changes-only` 时，首次轮询报告全部阻塞，之后只报告新出现的节点版本或待审提案 ID。解除后再次出现的阻塞会重新提醒，重启监听器会重新读取当前状态。
