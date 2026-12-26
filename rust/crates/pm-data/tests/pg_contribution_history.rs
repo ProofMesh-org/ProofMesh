@@ -197,4 +197,57 @@ async fn check_scan_budget(pool: PgPoolHandle) {
     // `live_projection_with_details` uses `summaries_for_live` (0 session reads)
     // plus one single scan of `contribution_sessions` for history.
     assert_eq!(total, 100_000);
+
+    // Warm compact hit must return exact totals/usage/recent completions with
+    // zero scans whenever the cluster snapshot did not advance from an unrelated
+    // parallel test (and at most one single delta scan if it did).
+    let snap_before: String = sqlx::query_scalar("SELECT pg_current_snapshot()::text")
+        .fetch_one(pool.pool())
+        .await
+        .unwrap();
+    let before_warm = session_reads(&pool).await;
+    let warm_timer = Instant::now();
+    let warm = repo
+        .live_projection_compact(100., 10., false, false)
+        .await
+        .unwrap();
+    let warm_elapsed = warm_timer.elapsed();
+    let warm_reads = session_reads(&pool).await - before_warm;
+    let snap_after: String = sqlx::query_scalar("SELECT pg_current_snapshot()::text")
+        .fetch_one(pool.pool())
+        .await
+        .unwrap();
+    eprintln!("warm compact hit {warm_elapsed:?}, session tuple visits {warm_reads}");
+    if snap_before == snap_after {
+        assert_eq!(warm_reads, 0, "warm unchanged compact hit must read 0 rows");
+    } else {
+        assert!(
+            warm_reads <= 100_000,
+            "warm compact delta must scan at most once (got {warm_reads})"
+        );
+    }
+    assert_eq!(warm.usage, view.usage);
+    assert_eq!(warm.totals, view.totals);
+    assert_eq!(warm.recent_completions, view.recent_completions);
+    assert!(warm.contributions.sessions.is_empty());
+    assert!(warm.contributions.session_rollup.is_some());
+
+    // Update 3 historical rows: compact delta path must reflect the exact new
+    // active_seconds and tokens while staying on the incremental path.
+    sqlx::query(
+        "UPDATE contribution_sessions
+         SET active_seconds = active_seconds + 10, reported_total_tokens = reported_total_tokens + 100
+         WHERE session_id IN (1, 50000, 100000)",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    let delta_timer = Instant::now();
+    let after_delta = repo
+        .live_projection_compact(100., 10., false, false)
+        .await
+        .unwrap();
+    eprintln!("3-row delta compact refresh {:?}", delta_timer.elapsed());
+    assert_eq!(after_delta.usage.proof_tokens, 500_000_300);
+    assert_eq!(after_delta.totals.active_seconds_total, 3_000_030.);
 }

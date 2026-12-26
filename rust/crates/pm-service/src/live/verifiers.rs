@@ -877,7 +877,19 @@ pub(super) fn project_member_workers(
 
 /// Extract `AdminOverview.live` from a private cluster live snapshot,
 /// preserving only non-hardware admin worker metadata.
+#[cfg(test)]
 pub(super) fn project_admin_live(live: &Value, verifier_mode: &str) -> Value {
+    let workers = live["leaderboards"]["verifiers"]
+        .as_array()
+        .map(Vec::as_slice);
+    project_admin_live_with_workers(live, verifier_mode, workers)
+}
+
+pub(super) fn project_admin_live_with_workers(
+    live: &Value,
+    verifier_mode: &str,
+    pool_workers: Option<&[Value]>,
+) -> Value {
     let online = &live["online"];
     let mut metrics = json!({
         "runtime": live["runtime"],
@@ -892,8 +904,7 @@ pub(super) fn project_admin_live(live: &Value, verifier_mode: &str) -> Value {
         },
     });
     if verifier_mode == "remote" {
-        let workers: Vec<Value> = live["leaderboards"]["verifiers"]
-            .as_array()
+        let workers: Vec<Value> = pool_workers
             .map(|items| {
                 items
                     .iter()

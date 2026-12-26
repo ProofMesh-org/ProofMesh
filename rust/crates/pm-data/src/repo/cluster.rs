@@ -27,6 +27,16 @@ pub trait ClusterRepository: Send + Sync {
         self.live_projection_with_details(now, online_window_seconds, false, false)
             .await
     }
+    /// Compact variant of [`Self::leaderboard_projection`] that may return a
+    /// pre-aggregated `session_rollup` instead of cloning every raw session row.
+    async fn leaderboard_projection_compact(
+        &self,
+        now: f64,
+        online_window_seconds: f64,
+    ) -> Result<ClusterLiveRaw, DataError> {
+        self.leaderboard_projection(now, online_window_seconds)
+            .await
+    }
     async fn online_projection(
         &self,
         now: f64,
@@ -51,6 +61,18 @@ pub trait ClusterRepository: Send + Sync {
         private: bool,
         task_details: bool,
     ) -> Result<ClusterLiveRaw, DataError>;
+    /// Compact variant of [`Self::live_projection_with_details`] that may return
+    /// a pre-aggregated `session_rollup` instead of cloning every raw session row.
+    async fn live_projection_compact(
+        &self,
+        now: f64,
+        online_window_seconds: f64,
+        private: bool,
+        task_details: bool,
+    ) -> Result<ClusterLiveRaw, DataError> {
+        self.live_projection_with_details(now, online_window_seconds, private, task_details)
+            .await
+    }
 
     /// Dispatch queue projection (#416 E): tasks eligible for dispatch under
     /// one verifier backend, with the gateway markers the retired
@@ -83,6 +105,57 @@ pub trait ClusterRepository: Send + Sync {
 
     /// Bounded broadcast/schedule/lease overview backing `GET /api/admin/overview` (#1003).
     async fn broadcasts_overview(&self, now: f64) -> Result<BroadcastOverviewRaw, DataError>;
+}
+
+impl PgRepositories {
+    async fn leaderboard_projection_inner(
+        &self,
+        now: f64,
+        online_window_seconds: f64,
+        include_raw_sessions: bool,
+    ) -> Result<ClusterLiveRaw, DataError> {
+        let mut tx = self.pool.begin_read_only().await?;
+        let mut raw = member_presence(&mut tx, now, online_window_seconds).await?;
+        let history =
+            contribution::load(&mut tx, &self.live_cache, false, include_raw_sessions).await?;
+        raw.totals = totals(&mut tx, history.active_seconds).await?;
+        raw.contributions = history.inputs;
+        tx.commit().await?;
+        Ok(raw)
+    }
+
+    async fn live_projection_inner(
+        &self,
+        now: f64,
+        online_window_seconds: f64,
+        private: bool,
+        task_details: bool,
+        include_raw_sessions: bool,
+    ) -> Result<ClusterLiveRaw, DataError> {
+        let mut tx = self.pool.begin_read_only().await?;
+        let mut value = snapshot(
+            &mut tx,
+            now,
+            online_window_seconds,
+            Some(&self.live_cache),
+            include_raw_sessions,
+        )
+        .await?;
+        if private {
+            value.recent_notes = super::telemetry::notes(&mut tx).await?;
+        }
+        if task_details {
+            (value.task_nodes, value.task_failures) = tasks::task_details(
+                &mut tx,
+                now,
+                &value.tasks,
+                tasks::TaskDetails::Live { private },
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(value)
+    }
 }
 
 #[async_trait]
@@ -125,7 +198,7 @@ impl ClusterRepository for PgRepositories {
         online_window_seconds: f64,
     ) -> Result<ClusterLiveRaw, DataError> {
         let mut tx = self.pool.begin_read_only().await?;
-        let value = snapshot(&mut tx, now, online_window_seconds, None).await?;
+        let value = snapshot(&mut tx, now, online_window_seconds, None, false).await?;
         tx.commit().await?;
         Ok(value)
     }
@@ -134,13 +207,16 @@ impl ClusterRepository for PgRepositories {
         now: f64,
         online_window_seconds: f64,
     ) -> Result<ClusterLiveRaw, DataError> {
-        let mut tx = self.pool.begin_read_only().await?;
-        let mut raw = member_presence(&mut tx, now, online_window_seconds).await?;
-        let history = contribution::load(&mut tx, &self.live_cache, false).await?;
-        raw.totals = totals(&mut tx, history.active_seconds).await?;
-        raw.contributions = history.inputs;
-        tx.commit().await?;
-        Ok(raw)
+        self.leaderboard_projection_inner(now, online_window_seconds, true)
+            .await
+    }
+    async fn leaderboard_projection_compact(
+        &self,
+        now: f64,
+        online_window_seconds: f64,
+    ) -> Result<ClusterLiveRaw, DataError> {
+        self.leaderboard_projection_inner(now, online_window_seconds, false)
+            .await
     }
     async fn online_projection(
         &self,
@@ -159,23 +235,18 @@ impl ClusterRepository for PgRepositories {
         private: bool,
         task_details: bool,
     ) -> Result<ClusterLiveRaw, DataError> {
-        let mut tx = self.pool.begin_read_only().await?;
-        let mut value =
-            snapshot(&mut tx, now, online_window_seconds, Some(&self.live_cache)).await?;
-        if private {
-            value.recent_notes = super::telemetry::notes(&mut tx).await?;
-        }
-        if task_details {
-            (value.task_nodes, value.task_failures) = tasks::task_details(
-                &mut tx,
-                now,
-                &value.tasks,
-                tasks::TaskDetails::Live { private },
-            )
-            .await?;
-        }
-        tx.commit().await?;
-        Ok(value)
+        self.live_projection_inner(now, online_window_seconds, private, task_details, true)
+            .await
+    }
+    async fn live_projection_compact(
+        &self,
+        now: f64,
+        online_window_seconds: f64,
+        private: bool,
+        task_details: bool,
+    ) -> Result<ClusterLiveRaw, DataError> {
+        self.live_projection_inner(now, online_window_seconds, private, task_details, false)
+            .await
     }
 
     async fn dispatch_tasks(&self, backend: &str) -> Result<Vec<DispatchTaskRow>, DataError> {
@@ -391,13 +462,14 @@ async fn snapshot(
     now: f64,
     window: f64,
     contributions: Option<&live_cache::LiveCache>,
+    include_raw_sessions: bool,
 ) -> Result<ClusterLiveRaw, DataError> {
     let notes_count = sqlx::query_scalar("SELECT count(*) FROM task_notes")
         .fetch_one(&mut *db)
         .await?;
     let tasks = tasks::summaries_for_live(db, now).await?;
     let mut history = match contributions {
-        Some(cache) => contribution::load(db, cache, true).await?,
+        Some(cache) => contribution::load(db, cache, true, include_raw_sessions).await?,
         None => summary_only(db).await?,
     };
     history.usage.notes_count = notes_count;

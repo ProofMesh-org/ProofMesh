@@ -85,33 +85,39 @@ pub(crate) async fn leaderboard_with_context<R: ClusterRepository>(
     now: f64,
 ) -> Result<Value, DomainError> {
     let raw = repo
-        .leaderboard_projection(now, ctx.online_window_seconds)
+        .leaderboard_projection_compact(now, ctx.online_window_seconds)
         .await
         .map_err(DataError::into_domain)?;
-    let online_keys = online_member_keys_for_presence(&ctx.presence, &raw, now);
+    let presence = Arc::clone(&ctx.presence);
     let tier_snapshot = ctx.tier_resolver.snapshot();
-    let report = aggregate(
-        &raw.contributions,
-        &online_keys,
-        &tier_snapshot.config.tier_overrides,
-        Boards::Full,
-    )?;
-    let leaderboards = report.leaderboards;
-    let members = leaderboards
-        .get("members")
-        .cloned()
-        .unwrap_or_else(|| json!([]));
-    let mut value = json!({
-        "tasks_total": raw.tasks_total(),
-        "tasks_merged": raw.totals.tasks_merged,
-        "members": members,
-        "models": leaderboards.get("models").cloned().unwrap_or_else(|| json!([])),
-        "harnesses": leaderboards.get("harnesses").cloned().unwrap_or_else(|| json!([])),
-        "scoring_formula": leaderboards.get("scoring_formula").cloned().unwrap_or(Value::Null),
-        "leaderboard_markdown": leaderboard_markdown(&members),
-    });
-    redact(&mut value, &ctx.secrets);
-    Ok(value)
+    let secrets = Arc::clone(&ctx.secrets);
+    tokio::task::spawn_blocking(move || {
+        let online_keys = online_member_keys_for_presence(&presence, &raw, now);
+        let report = aggregate(
+            &raw.contributions,
+            &online_keys,
+            &tier_snapshot.config.tier_overrides,
+            Boards::Full,
+        )?;
+        let leaderboards = report.leaderboards;
+        let members = leaderboards
+            .get("members")
+            .cloned()
+            .unwrap_or_else(|| json!([]));
+        let mut value = json!({
+            "tasks_total": raw.tasks_total(),
+            "tasks_merged": raw.totals.tasks_merged,
+            "members": members,
+            "models": leaderboards.get("models").cloned().unwrap_or_else(|| json!([])),
+            "harnesses": leaderboards.get("harnesses").cloned().unwrap_or_else(|| json!([])),
+            "scoring_formula": leaderboards.get("scoring_formula").cloned().unwrap_or(Value::Null),
+            "leaderboard_markdown": leaderboard_markdown(&members),
+        });
+        redact(&mut value, &secrets);
+        Ok(value)
+    })
+    .await
+    .map_err(|_| DomainError::Internal("leaderboard projection interrupted".into()))?
 }
 
 /// Retired `service.member_markdown` + `get_leaderboard` assembly, verbatim:

@@ -303,6 +303,7 @@ async fn build_with_github(
                     summary: AdminOverviewSummary::from_config(config),
                     operator_settings: operator_settings.clone(),
                     github: GitHubAccountService::new(repositories.clone()),
+                    admin_live_cache: Arc::new(AdminLiveCache::new(config.private_live_cache)),
                 },
                 read.public_live_cache.clone(),
                 read.leaderboard_cache.clone(),

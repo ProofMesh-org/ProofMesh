@@ -8,10 +8,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 mod nodes;
+pub(super) mod sessions;
 
 #[derive(Debug, Default)]
 pub(super) struct LiveCache {
     lines: Mutex<Arc<Snapshot>>,
+    sessions: sessions::SessionsCache,
 }
 
 #[derive(Debug, Default)]

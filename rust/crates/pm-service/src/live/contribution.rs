@@ -214,32 +214,81 @@ pub(super) fn aggregate(
             }
         }
     }
-    for s in &input.sessions {
-        let Some(n) = nodes.get(s.node_id.as_str()) else {
-            continue;
-        };
-        let (person, model, harness) = groups.record(&s.member_key, &s.model_id, &s.harness);
-        for group in [&mut person.counts, model, harness] {
-            group.sessions += 1;
-            group.active_seconds += s.active_seconds;
-            add_tokens(&mut group.tokens, s.reported_total_tokens)?;
+    if let Some(rollup) = &input.session_rollup {
+        if rollup.token_overflow {
+            return Err(DomainError::Internal("token total out of range".into()));
         }
-        person.verify_calls += i64::from(s.verify_calls);
-        person.compile_ms += i128::from(s.compile_ms);
-        add_tokens(&mut person.input_tokens, s.reported_input_tokens)?;
-        add_tokens(&mut person.output_tokens, s.reported_output_tokens)?;
-        let version = (s.task_id.as_str(), s.node_id.as_str(), s.node_version);
-        if s.saved_checkpoint
-            && s.node_version == n.version
-            && matches!(n.status.as_str(), "VERIFIED" | "DECOMPOSED")
-            && n.contributor
-                .as_deref()
-                .is_some_and(|c| canonical_member(c) != s.member_key)
-        {
-            person.handoffs.insert(version);
+        for b in &rollup.buckets {
+            let (person, model, harness) = groups.record(&b.member_key, &b.model_id, &b.harness);
+            for group in [&mut person.counts, model, harness] {
+                group.sessions += b.sessions;
+                group.active_seconds += b.active_seconds;
+                add_tokens(&mut group.tokens, b.reported_total_tokens)?;
+            }
+            person.verify_calls += b.verify_calls;
+            person.compile_ms += b.compile_ms;
+            add_tokens(&mut person.input_tokens, b.reported_input_tokens)?;
+            add_tokens(&mut person.output_tokens, b.reported_output_tokens)?;
         }
-        if s.outcome == "FAILED_FALSE" && n.status != "PRUNED" && n.version > s.node_version {
-            person.triggers.insert(version);
+        for r in &rollup.checkpoint_refs {
+            let Some(n) = nodes.get(r.node_id.as_str()) else {
+                continue;
+            };
+            if r.node_version == n.version
+                && matches!(n.status.as_str(), "VERIFIED" | "DECOMPOSED")
+                && n.contributor
+                    .as_deref()
+                    .is_some_and(|c| canonical_member(c) != r.member_key)
+            {
+                groups
+                    .members
+                    .entry(r.member_key.as_str())
+                    .or_default()
+                    .handoffs
+                    .insert((r.task_id.as_str(), r.node_id.as_str(), r.node_version));
+            }
+        }
+        for r in &rollup.failed_false_refs {
+            let Some(n) = nodes.get(r.node_id.as_str()) else {
+                continue;
+            };
+            if n.status != "PRUNED" && n.version > r.node_version {
+                groups
+                    .members
+                    .entry(r.member_key.as_str())
+                    .or_default()
+                    .triggers
+                    .insert((r.task_id.as_str(), r.node_id.as_str(), r.node_version));
+            }
+        }
+    } else {
+        for s in &input.sessions {
+            let Some(n) = nodes.get(s.node_id.as_str()) else {
+                continue;
+            };
+            let (person, model, harness) = groups.record(&s.member_key, &s.model_id, &s.harness);
+            for group in [&mut person.counts, model, harness] {
+                group.sessions += 1;
+                group.active_seconds += s.active_seconds;
+                add_tokens(&mut group.tokens, s.reported_total_tokens)?;
+            }
+            person.verify_calls += i64::from(s.verify_calls);
+            person.compile_ms += i128::from(s.compile_ms);
+            add_tokens(&mut person.input_tokens, s.reported_input_tokens)?;
+            add_tokens(&mut person.output_tokens, s.reported_output_tokens)?;
+            let version = (s.task_id.as_str(), s.node_id.as_str(), s.node_version);
+            if s.saved_checkpoint
+                && s.node_version == n.version
+                && matches!(n.status.as_str(), "VERIFIED" | "DECOMPOSED")
+                && n.contributor
+                    .as_deref()
+                    .is_some_and(|c| canonical_member(c) != s.member_key)
+            {
+                person.handoffs.insert(version);
+            }
+            if s.outcome == "FAILED_FALSE" && n.status != "PRUNED" && n.version > s.node_version {
+                person.triggers.insert(version);
+            }
         }
     }
     for e in input.events.iter().filter(|e| research_kind(&e.kind)) {
@@ -490,6 +539,7 @@ mod tests {
             nodes: vec![solved],
             sessions: vec![s.clone(), s, old.clone(), old],
             events: vec![event, ignored],
+            ..Default::default()
         };
         let r = report(&raw);
         assert_eq!(
@@ -585,6 +635,7 @@ mod tests {
                 tokens_used: 2,
                 ..Default::default()
             }],
+            ..Default::default()
         };
         let r = report(&raw);
         assert_eq!(
@@ -703,5 +754,103 @@ mod tests {
         assert_eq!(from_counts.outcomes["verified_lines"], 21);
         assert_eq!(from_counts.outcomes, raw.outcomes);
         assert_eq!(from_counts.leaderboards, raw.leaderboards);
+    }
+
+    #[test]
+    fn session_rollup_matches_raw_sessions_across_boards_and_edge_cases() {
+        use pm_domain::{SessionBucketRollup, SessionNodeRef, SessionRollup};
+        use std::sync::Arc;
+
+        let solved = node("solved", None, "Ada:slot", "VERIFIED", "P");
+        let s1 = ContributionSession {
+            task_id: "demo".into(),
+            node_id: "solved".into(),
+            member_key: "Bo".into(),
+            node_version: 2,
+            saved_checkpoint: true,
+            model_id: "Model".into(),
+            harness: "codex".into(),
+            active_seconds: 1800.,
+            verify_calls: 2,
+            compile_ms: 1234,
+            reported_input_tokens: 30_000,
+            reported_output_tokens: 20_000,
+            reported_total_tokens: 50_000,
+            outcome: "CHECKPOINT".into(),
+        };
+        let s2 = ContributionSession {
+            node_version: 1,
+            saved_checkpoint: false,
+            outcome: "FAILED_FALSE".into(),
+            model_id: "bad\u{200B}model".into(),
+            harness: "unknown".into(),
+            active_seconds: 60.5,
+            verify_calls: 1,
+            compile_ms: 500,
+            reported_input_tokens: 100,
+            reported_output_tokens: 200,
+            reported_total_tokens: 300,
+            ..s1.clone()
+        };
+        let raw = ContributionInputs {
+            nodes: vec![solved.clone()],
+            sessions: vec![s1.clone(), s1.clone(), s2.clone()],
+            ..Default::default()
+        };
+        let rollup = SessionRollup {
+            buckets: vec![
+                SessionBucketRollup {
+                    member_key: "Bo".into(),
+                    model_id: "Model".into(),
+                    harness: "codex".into(),
+                    sessions: 2,
+                    active_seconds: 3600.,
+                    verify_calls: 4,
+                    compile_ms: 2468,
+                    reported_input_tokens: 60_000,
+                    reported_output_tokens: 40_000,
+                    reported_total_tokens: 100_000,
+                },
+                SessionBucketRollup {
+                    member_key: "Bo".into(),
+                    model_id: "bad\u{200B}model".into(),
+                    harness: "unknown".into(),
+                    sessions: 1,
+                    active_seconds: 60.5,
+                    verify_calls: 1,
+                    compile_ms: 500,
+                    reported_input_tokens: 100,
+                    reported_output_tokens: 200,
+                    reported_total_tokens: 300,
+                },
+            ],
+            checkpoint_refs: vec![SessionNodeRef {
+                member_key: "Bo".into(),
+                task_id: "demo".into(),
+                node_id: "solved".into(),
+                node_version: 2,
+            }],
+            failed_false_refs: vec![SessionNodeRef {
+                member_key: "Bo".into(),
+                task_id: "demo".into(),
+                node_id: "solved".into(),
+                node_version: 1,
+            }],
+            token_overflow: false,
+        };
+        let compact = ContributionInputs {
+            nodes: vec![solved],
+            session_rollup: Some(Arc::new(rollup)),
+            ..Default::default()
+        };
+        let online = BTreeSet::from(["Bo".to_owned()]);
+        let tiers = vec![("model".into(), "S".into())];
+        for boards in [Boards::Full, Boards::Public, Boards::Omit] {
+            let a = aggregate(&raw, &online, &tiers, boards).unwrap();
+            let b = aggregate(&compact, &online, &tiers, boards).unwrap();
+            assert_eq!(a.outcomes, b.outcomes);
+            assert_eq!(a.tokens, b.tokens);
+            assert_eq!(a.leaderboards, b.leaderboards);
+        }
     }
 }
