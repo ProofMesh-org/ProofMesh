@@ -439,10 +439,18 @@ jobs:
           repositories: proofmesh-daemon
           permission-contents: write
           permission-pull-requests: write
+      - name: Resolve proofmesh-daemon dev commit SHA
+        id: daemon_tip
+        env:
+          GH_TOKEN: ${{ steps.daemon_app.outputs.token }}
+        run: |
+          set -euo pipefail
+          sha=$(gh api repos/ProofMesh-org/proofmesh-daemon/commits/dev --jq '.sha | select(test("^[0-9a-f]{40}$"))')
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ProofMesh-org/proofmesh-daemon
-          ref: dev
+          ref: ${{ steps.daemon_tip.outputs.sha }}
           path: daemon
           token: ${{ steps.daemon_app.outputs.token }}
           persist-credentials: false
