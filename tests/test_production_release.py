@@ -2274,3 +2274,243 @@ def test_retired_prod_host_deploy_stub_fails_closed_and_forwards_receive_command
         )
         assert ok.returncode == 0, ok.stderr.decode()
         assert ok.stdout.decode().strip() == f"FORWARDED:{cmd}"
+
+
+def _setup_blue_green(tmp_path, monkeypatch, active_slot="blue"):
+    monkeypatch.setattr(receive, "BASE", tmp_path)
+    monkeypatch.setattr(receive.time, "sleep", lambda _delay: None)
+    releases = tmp_path / "releases"
+    releases.mkdir()
+    dirs = {}
+    for label, ch in (("history", "1"), ("old", "a"), ("new", "b"), ("next", "c")):
+        sha = ch * 40
+        d = releases / sha
+        (d / "bin").mkdir(parents=True)
+        (d / "bin/pm-host").write_bytes(f"bin-{label}".encode())
+        (d / "release.json").write_text(json.dumps({"engine": sha, "version": f"4.4.{label}"}))
+        dirs[label] = d
+    (tmp_path / "host").symlink_to(dirs["old"])
+    (tmp_path / "host-previous").symlink_to(dirs["history"])
+    (tmp_path / "assets").symlink_to(dirs["old"])
+    (tmp_path / f"host-{active_slot}").symlink_to(dirs["old"])
+    (tmp_path / receive.HOST_SLOT_FILE).write_text(f"{active_slot}\n", encoding="utf-8")
+    (tmp_path / receive.HOST_UPSTREAM_FILE).write_text(
+        receive._upstream_snippet(active_slot), encoding="utf-8"
+    )
+    return dirs
+
+
+@linux
+def test_blue_green_host_cutover_alternates_slots_zero_downtime(tmp_path, monkeypatch):
+    dirs = _setup_blue_green(tmp_path, monkeypatch, active_slot="blue")
+    events = []
+
+    def run(cmd, check=False, **_kw):
+        assert cmd[0] == "systemctl"
+        events.append((cmd[1], cmd[2]))
+        return subprocess.CompletedProcess(cmd, 0)
+
+    def verify_slot(target, slot):
+        events.append(("verify_slot", slot, target.name))
+        assert (tmp_path / f"host-{slot}").resolve() == target
+        active = (tmp_path / receive.HOST_SLOT_FILE).read_text().strip()
+        if slot != active:
+            # Upstream must not have flipped to the candidate before loopback passes.
+            assert receive.HOST_SLOTS[slot] not in (tmp_path / receive.HOST_UPSTREAM_FILE).read_text()
+
+    def verify_public(target):
+        active = (tmp_path / receive.HOST_SLOT_FILE).read_text().strip()
+        events.append(("verify_public", active, target.name))
+        assert (tmp_path / "host").resolve() == target
+        assert (tmp_path / receive.HOST_UPSTREAM_FILE).read_text() == receive._upstream_snippet(active)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(receive, "verify_host_slot", verify_slot)
+    monkeypatch.setattr(receive, "verify_host_public", verify_public)
+
+    # First cutover: blue (old) -> green (new).
+    receive.activate("host", dirs["new"], expected_current=dirs["old"].name)
+    assert events == [
+        ("restart", "pm-host@green.service"),
+        ("verify_slot", "green", dirs["new"].name),
+        ("reload", "caddy.service"),
+        ("verify_public", "green", dirs["new"].name),
+        ("stop", "pm-host@blue.service"),
+    ]
+    assert (tmp_path / receive.HOST_SLOT_FILE).read_text() == "green\n"
+    assert (tmp_path / receive.HOST_UPSTREAM_FILE).read_text() == "reverse_proxy 127.0.0.1:8789\n"
+    assert (tmp_path / "host").resolve() == dirs["new"]
+    assert (tmp_path / "host-green").resolve() == dirs["new"]
+    assert (tmp_path / "host-previous").resolve() == dirs["old"]
+
+    # Same-release retry verifies in place without restarting or reloading Caddy.
+    events.clear()
+    receive.activate("host", dirs["new"], expected_current=dirs["new"].name)
+    assert events == [
+        ("verify_slot", "green", dirs["new"].name),
+        ("verify_public", "green", dirs["new"].name),
+    ]
+
+    # Second cutover: green (new) -> blue (next).
+    events.clear()
+    receive.activate("host", dirs["next"], expected_current=dirs["new"].name)
+    assert events == [
+        ("restart", "pm-host@blue.service"),
+        ("verify_slot", "blue", dirs["next"].name),
+        ("reload", "caddy.service"),
+        ("verify_public", "blue", dirs["next"].name),
+        ("stop", "pm-host@green.service"),
+    ]
+    assert (tmp_path / receive.HOST_SLOT_FILE).read_text() == "blue\n"
+    assert (tmp_path / receive.HOST_UPSTREAM_FILE).read_text() == "reverse_proxy 127.0.0.1:8788\n"
+    assert (tmp_path / "host").resolve() == dirs["next"]
+    assert (tmp_path / "host-blue").resolve() == dirs["next"]
+    assert (tmp_path / "host-previous").resolve() == dirs["new"]
+
+
+@linux
+def test_blue_green_standby_loopback_failure_never_touches_live_traffic(tmp_path, monkeypatch):
+    dirs = _setup_blue_green(tmp_path, monkeypatch, active_slot="blue")
+    events = []
+
+    def run(cmd, check=False, **_kw):
+        events.append((cmd[1], cmd[2]))
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(
+        receive, "verify_host_slot", lambda *_a: (_ for _ in ()).throw(RuntimeError("boot failed"))
+    )
+    monkeypatch.setattr(
+        receive, "verify_host_public", lambda *_a: pytest.fail("public verify must not run")
+    )
+
+    with pytest.raises(RuntimeError, match="boot failed"):
+        receive.activate("host", dirs["new"], expected_current=dirs["old"].name)
+
+    assert events == [
+        ("restart", "pm-host@green.service"),
+        ("stop", "pm-host@green.service"),
+    ]
+    assert (tmp_path / receive.HOST_SLOT_FILE).read_text() == "blue\n"
+    assert (tmp_path / receive.HOST_UPSTREAM_FILE).read_text() == "reverse_proxy 127.0.0.1:8788\n"
+    assert (tmp_path / "host").resolve() == dirs["old"]
+    assert (tmp_path / "host-previous").resolve() == dirs["history"]
+    assert not (tmp_path / "host-green").exists()
+
+
+@linux
+@pytest.mark.parametrize("failure_mode", ["reload", "public", "mcp_timeout"])
+def test_blue_green_post_cutover_failure_rolls_back_proxy_before_stopping_standby(
+    tmp_path, monkeypatch, failure_mode
+):
+    dirs = _setup_blue_green(tmp_path, monkeypatch, active_slot="blue")
+    events = []
+    reload_count = 0
+
+    def run(cmd, check=False, **_kw):
+        nonlocal reload_count
+        events.append(tuple(cmd[1:]))
+        if cmd[1] == "reload" and failure_mode == "reload":
+            reload_count += 1
+            if reload_count == 1:
+                raise subprocess.CalledProcessError(1, cmd)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    def verify_public(_target):
+        if failure_mode == "mcp_timeout":
+            raise subprocess.TimeoutExpired(["mcp"], 30)
+        raise RuntimeError("public gate failed")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(receive, "verify_host_slot", lambda *_a: None)
+    monkeypatch.setattr(receive, "verify_host_public", verify_public)
+
+    expected_exc = (
+        subprocess.CalledProcessError
+        if failure_mode == "reload"
+        else (subprocess.TimeoutExpired if failure_mode == "mcp_timeout" else RuntimeError)
+    )
+    with pytest.raises(expected_exc):
+        receive.activate("host", dirs["new"], expected_current=dirs["old"].name)
+
+    # Active slot (blue) was never stopped; Caddy reloaded back to blue before green stopped.
+    assert ("stop", "pm-host@blue.service") not in events
+    assert events.index(("reload", "caddy.service")) < events.index(("stop", "pm-host@green.service"))
+    assert events[-3:] == [
+        ("reload", "caddy.service"),
+        ("is-active", "--quiet", "pm-host@blue.service"),
+        ("stop", "pm-host@green.service"),
+    ]
+    assert (tmp_path / receive.HOST_SLOT_FILE).read_text() == "blue\n"
+    assert (tmp_path / receive.HOST_UPSTREAM_FILE).read_text() == "reverse_proxy 127.0.0.1:8788\n"
+    assert (tmp_path / "host").resolve() == dirs["old"]
+    assert (tmp_path / "host-previous").resolve() == dirs["history"]
+    assert not (tmp_path / "host-green").exists()
+
+
+@linux
+def test_blue_green_verify_and_retention_and_invalid_slot_guards(tmp_path, monkeypatch, capsys):
+    dirs = _setup_blue_green(tmp_path, monkeypatch, active_slot="green")
+    (tmp_path / "host-blue").symlink_to(dirs["history"])
+    (tmp_path / "backups").mkdir()
+
+    # verify("host", ...) targets pm-host@green.service and 127.0.0.1:8789.
+    seen_units = []
+    seen_origins = []
+    monkeypatch.setattr(
+        subprocess,
+        "check_output",
+        lambda cmd, **kw: (seen_units.append(cmd[2]), "43210\n")[1],
+    )
+    monkeypatch.setattr(
+        Path,
+        "samefile",
+        lambda self, other: self == dirs["old"] / "bin/pm-host" and other == "/proc/43210/exe",
+    )
+    payload = {"version": "4.4.old", "commit": dirs["old"].name, "github_login": True}
+    monkeypatch.setattr(
+        receive,
+        "fetch",
+        lambda url, **kw: (seen_origins.append(url), json.dumps(payload).encode())[1],
+    )
+    monkeypatch.setattr(receive, "check_cluster", lambda _o: None)
+    monkeypatch.setattr(receive, "check_root_installer_redirects", lambda _o: None)
+    monkeypatch.setattr(receive, "check_mcp", lambda _t: None)
+    monkeypatch.setattr(receive, "check_github", lambda _o: None)
+
+    receive.verify("host", dirs["old"])
+    assert seen_units == ["pm-host@green.service"]
+    assert seen_origins == ["http://127.0.0.1:8789/api/runtime", receive.PUBLIC + "/api/runtime"]
+
+    # retention_report protects both host-blue and host-green targets even when older than top 3.
+    for idx in range(4):
+        extra = tmp_path / "releases" / f"{idx + 10:040x}"
+        extra.mkdir()
+        os.utime(extra, (5000 + idx, 5000 + idx))
+    os.utime(dirs["history"], (1, 1))
+    os.utime(dirs["old"], (2, 2))
+    report = receive.retention_report()
+    assert dirs["history"].name not in report["review_releases"]
+    assert dirs["old"].name not in report["review_releases"]
+
+    # Non-zero stop of drained old slot logs warning without rolling back live cutover.
+    def run_warn(cmd, check=False, **_kw):
+        rc = 1 if cmd[1] == "stop" else 0
+        return subprocess.CompletedProcess(cmd, rc)
+
+    monkeypatch.setattr(subprocess, "run", run_warn)
+    monkeypatch.setattr(receive, "verify_host_slot", lambda *_a: None)
+    monkeypatch.setattr(receive, "verify_host_public", lambda *_a: None)
+    receive.activate("host", dirs["new"], expected_current=dirs["old"].name)
+    assert (tmp_path / receive.HOST_SLOT_FILE).read_text() == "blue\n"
+    assert "warning: failed to stop drained slot pm-host@green.service" in capsys.readouterr().err
+
+    # Invalid or symlinked host-slot fails closed.
+    (tmp_path / receive.HOST_SLOT_FILE).write_text("yellow\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="invalid host-slot"):
+        receive._active_host_slot()
+    (tmp_path / receive.HOST_SLOT_FILE).unlink()
+    (tmp_path / receive.HOST_SLOT_FILE).symlink_to(dirs["old"])
+    with pytest.raises(RuntimeError, match="symbolic link not allowed"):
+        receive._active_host_slot()

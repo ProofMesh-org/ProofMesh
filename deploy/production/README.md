@@ -28,6 +28,31 @@ Host 构建还会按同一 Verifier 锁定产出独立的[五档受信验证服�
 - 配置 root 的 libpq service proofmesh-production，与运行中 Host 的数据库及 search_path 保持一致。为无登录权限的 proofmesh-smoke 建立独立目录 /etc/proofmesh-smoke（root:proofmesh-smoke，0750）。专用 Prover 验收凭据存放在该目录的 prover.token（proofmesh-smoke，0400），无需授予它访问 /etc/proofmesh 的权限。接收器仅调用 initialize 和 tools/list，不领取或提交任务。确认备份空间、备份留存和恢复演练。pg_restore --list 只能检查备份目录可读。
 - 核对实际 schema_migrations 与提交清单（包括版本 0）。自动发布不执行 DDL。涉及删表或删列时，按[停服与恢复操作单](../../docs/host-rollback.md)另行审批，须在迁移前停写并备份。接收器校验清单后生成的备份可能已经包含新结构。出现待迁移或记录漂移时停止，按[回退演练](../../docs/host-rollback.md)验证目标版本组合并另行批准迁移后重跑。同一轮重构中已经通过的旧迁移演练不能替代本次演练。
 
+## 蓝绿双槽零停机切换（`pm-host@blue` / `pm-host@green`）
+
+单实例 `pm-host.service` 每次发布都会执行 `systemctl restart`，在旧进程退出与新进程重新绑定 `127.0.0.1:8788` 之间存在短暂端口空窗，容易触发反代 502 和在线 MCP/HTTP 连接断开。`receive.py` 原生兼容两种模式：
+
+- **默认单槽兼容模式**：未创建 `/opt/proofmesh/production/host-slot` 时，沿用原有 `pm-host.service` 原地重启逻辑，可先单独升级 `receive.py` 再切换主机布局。
+- **蓝绿双槽模式**：当 `/opt/proofmesh/production/host-slot`（普通文件，内容为 `blue` 或 `green`）存在时，`receive.py` 自动执行零停机蓝绿切流：
+  1. 将备槽符号链接 `host-<standby>` 指向新版本并重启 `pm-host@<standby>.service`（`blue` 绑定 `127.0.0.1:8788`，`green` 绑定 `127.0.0.1:8789`）；
+  2. 仅通过回环验收备槽进程 `/proc/<pid>/exe`、`/api/runtime`（版本、提交、`github_login`）和 `/api/cluster/live?public=1`——此阶段失败完全不影响主槽线上流量；
+  3. 备槽就绪后，原子写入 `/opt/proofmesh/production/host-upstream.caddy`（`reverse_proxy 127.0.0.1:<port>`）并执行 `systemctl reload caddy.service` 优雅切流，再原子更新 `host-slot` 与 `host` 软链；
+  4. 通过公网完成 `/api/runtime`、`/api/cluster/live?public=1`、安装器重定向、只读 MCP 握手与 GitHub OAuth 验收；若失败则立即切回仍在运行的主槽并 `reload caddy`，再停止备槽，回滚同样零停机；
+  5. 验收通过后提交 `host-previous`，最后执行 `systemctl stop pm-host@<old>.service`，由旧进程 `with_graceful_shutdown`（`TimeoutStopSec=45`）自然排空剩余在途请求。
+
+### 首次启用蓝绿双槽
+
+1. 安装模板单元 [pm-host@.service](pm-host@.service) 到 `/etc/systemd/system/pm-host@.service`，并创建两个槽位环境文件：
+   - `/etc/proofmesh/pm-host-blue.env`：`PROOFMESH_RUST_BIND=127.0.0.1:8788`
+   - `/etc/proofmesh/pm-host-green.env`：`PROOFMESH_RUST_BIND=127.0.0.1:8789`
+   - 注意：若 `/etc/proofmesh/pm-host.env` 开启了 `PROOFMESH_ARCHIVE_DIR`（单写者独占锁 `writer.lock`），须在两个槽位环境文件中分别覆盖为独立目录（如 `/var/lib/proofmesh/archive/blue` 与 `/var/lib/proofmesh/archive/green`），避免切换重叠期锁冲突。
+2. 初始化状态文件与软链（假设当前已在线版本由 `host` 指向）：
+   - `ln -sfn "$(readlink -f /opt/proofmesh/production/host)" /opt/proofmesh/production/host-blue`
+   - `printf 'blue\n' > /opt/proofmesh/production/host-slot`
+   - 将 [host-upstream.caddy](host-upstream.caddy) 复制到 `/opt/proofmesh/production/host-upstream.caddy`（权限 `0644`）。
+3. 在正式站 Caddyfile 中，将原本转发给 Host 的 `reverse_proxy 127.0.0.1:8788`（`@engine`、`/auth/github/account` 与 `@client`）替换为 `import {$PROOFMESH_PRODUCTION_ROOT:/opt/proofmesh/production}/host-upstream.caddy`，校验后 `systemctl reload caddy.service`。
+4. 停止旧的 `pm-host.service`（并 `disable`），执行 `systemctl daemon-reload && systemctl enable --now pm-host@blue.service` 完成首次切换；此后所有 `main` 发布自动在 `blue` 与 `green` 间零停机交替切换。`receive.py --retention-report` 同时保护 `host-blue` 与 `host-green` 所指版本目录。
+
 ## 切换后保留上一版的懒加载资源
 
 正式站点使用 Caddy 直读静态目录。首次启用及既有站点升级时，将 [web-assets.caddy](web-assets.caddy) 作为独立评审、由管理员维护的配置片段安装到 Caddyfile 同目录。在站点已有的 `route` 内、所有 SPA 的 `try_files` 或首页重写之前加入 `import web-assets.caddy`，保留原有 Host、安装器和 Worker 路由。若原先在站点顶层使用 `try_files`，将它和首页的 `file_server` 一并移入该 `route` 末尾的兜底 `handle`。合并代码或上传发布包不会更新 Caddy 配置。

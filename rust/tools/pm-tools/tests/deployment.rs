@@ -124,6 +124,21 @@ fn service_inherits_host_environment() {
     assert!(!unit.contains("Environment=PROOFMESH_RUST_BIND"));
 }
 #[test]
+fn blue_green_production_templates_match_slot_contract() {
+    let unit = template("production/pm-host@.service");
+    assert!(unit.contains("EnvironmentFile=/etc/proofmesh/server.env"));
+    assert!(unit.contains("EnvironmentFile=/etc/proofmesh/pm-host.env"));
+    assert!(unit.contains("EnvironmentFile=/etc/proofmesh/pm-host-%i.env"));
+    assert!(unit.contains("EnvironmentFile=-/opt/proofmesh/production/host-%i/host.env"));
+    assert!(unit.contains("ExecStart=/opt/proofmesh/production/host-%i/bin/pm-host"));
+    assert!(unit.contains("KillMode=mixed"));
+    assert!(unit.contains("TimeoutStopSec=45"));
+    assert!(!unit.contains("Environment=PROOFMESH_RUST_BIND"));
+
+    let upstream = template("production/host-upstream.caddy");
+    assert_eq!(proxies(&upstream), vec!["127.0.0.1:8788"]);
+}
+#[test]
 fn forwarded_groups_present() {
     let env = template("pm-host.env.example");
     assert!(
