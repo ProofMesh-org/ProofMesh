@@ -5,6 +5,82 @@ use pm_domain::SubmissionReceiptKey;
 use sqlx::Row;
 
 const REPORT: &str = include_str!("../../../../../docs/sql/external-verification-storage.sql");
+const RECOVERY: &str = include_str!("../../../../../docs/sql/external-verification-recovery.sql");
+
+async fn recovery_summary(db: &mut sqlx::PgConnection, counts: [i64; 2]) -> [String; 2] {
+    let rows = sqlx::query(RECOVERY).fetch_all(db).await.unwrap();
+    assert_eq!(rows.len(), 2);
+    let names = ["external_verification_jobs", "submission_receipts"];
+    std::array::from_fn(|i| {
+        let row = &rows[i];
+        assert_eq!(row.len(), 3);
+        assert_eq!(row.get::<&str, _>("table_name"), names[i]);
+        assert_eq!(row.get::<i64, _>("row_count"), counts[i]);
+        let hash = row.get::<String, _>("content_sha256");
+        assert_eq!(hash.len(), 64);
+        assert!(hash.bytes().all(|c| c.is_ascii_hexdigit()));
+        hash
+    })
+}
+
+async fn check_recovery(f: &QueueCasFixture) {
+    let mut tx = f.pool.begin_read_only().await.unwrap();
+    let baseline = recovery_summary(&mut tx, [4, 2]).await;
+    tx.commit().await.unwrap();
+
+    // Rewriting rows and changing float display precision must not affect the comparison.
+    let mut tx = f.pool.begin_read_write().await.unwrap();
+    sqlx::query(
+        "UPDATE external_verification_jobs SET payload_json = payload_json
+         WHERE submission_id = 'sub-0'",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("SET LOCAL extra_float_digits = -1")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(recovery_summary(&mut tx, [4, 2]).await, baseline);
+    tx.rollback().await.unwrap();
+
+    // Same number of rows and same submission keys in every case. Even swapping
+    // two inputs without changing the multiset of proof texts must be visible.
+    for (table, mutation) in [
+        (
+            0,
+            "UPDATE external_verification_jobs a SET payload_json = b.payload_json
+             FROM external_verification_jobs b WHERE (a.submission_id, b.submission_id)
+             IN (('sub-0','sub-1'), ('sub-1','sub-0'))",
+        ),
+        (
+            0,
+            "UPDATE external_verification_jobs SET verifier_request_json = '[]'
+             WHERE submission_id = 'sub-2'",
+        ),
+        (
+            0,
+            "UPDATE external_verification_jobs SET instance_session = ''
+             WHERE submission_id = 'sub-0'",
+        ),
+        (
+            0,
+            "UPDATE external_verification_jobs SET result_json = '{}'
+             WHERE submission_id = 'sub-3'",
+        ),
+        (
+            1,
+            "UPDATE submission_receipts SET result_json = '[]' WHERE submission_id = 'sub-0'",
+        ),
+    ] {
+        let mut tx = f.pool.begin_read_write().await.unwrap();
+        sqlx::query(mutation).execute(&mut *tx).await.unwrap();
+        let after = recovery_summary(&mut tx, [4, 2]).await;
+        assert_ne!(after[table], baseline[table], "{mutation}");
+        assert_eq!(after[1 - table], baseline[1 - table]);
+        tx.rollback().await.unwrap();
+    }
+}
 
 async fn check_report(f: &QueueCasFixture, pending: bool) {
     let mut tx = f.pool.begin_read_only().await.unwrap();
@@ -100,6 +176,9 @@ async fn external_job_storage_preserves_inputs_receipts_and_late_replays() {
     let Some(f) = queue_cas_fixture("pm_ext_storage", 2).await else {
         return;
     };
+    let mut tx = f.pool.begin_read_only().await.unwrap();
+    let empty = recovery_summary(&mut tx, [0, 0]).await;
+    tx.commit().await.unwrap();
     let now: f64 = sqlx::query_scalar("SELECT extract(epoch FROM CURRENT_TIMESTAMP)::float8")
         .fetch_one(f.pool.pool())
         .await
@@ -149,6 +228,11 @@ async fn external_job_storage_preserves_inputs_receipts_and_late_replays() {
         }
     }
     check_report(&f, true).await;
+    let mut tx = f.pool.begin_read_only().await.unwrap();
+    let pending = recovery_summary(&mut tx, [4, 0]).await;
+    assert_ne!(pending[0], empty[0]);
+    assert_eq!(pending[1], empty[1]);
+    tx.commit().await.unwrap();
     for (req, proof) in cases {
         let draft = req.operation == "verify_draft";
         let settled = if draft {
@@ -220,6 +304,7 @@ async fn external_job_storage_preserves_inputs_receipts_and_late_replays() {
         assert_eq!(snapshot.job.unwrap().result_json, public.result_json);
     }
     check_report(&f, false).await;
+    check_recovery(&f).await;
     let runs: i64 = sqlx::query_scalar("SELECT count(*) FROM verifications")
         .fetch_one(f.pool.pool())
         .await
