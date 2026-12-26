@@ -41,8 +41,13 @@
    ```sh
    pg_restore --exit-on-error --single-transaction --dbname=service=proofmesh-restore "$DUMP"
    psql -X -v ON_ERROR_STOP=1 --dbname=service=proofmesh-restore \
-     -c 'SELECT version, name, checksum FROM schema_migrations ORDER BY version'
+     -c 'SELECT version, name, checksum FROM schema_migrations ORDER BY version' \
+     -c 'SELECT n.nspname, c.relkind, c.relname FROM pg_catalog.pg_class c
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = current_schema() ORDER BY c.relkind, c.relname'
    ```
+
+   确认恢复连接的当前 schema 与 Host 目标一致，将上述账本和对象清单与窗口前的同版本清单逐项比对。`--check-migrations` 只核对账本，即使通过也要检查是否多出已退役表。仅当账本不存在或为空，且目标 schema 没有其他表、视图或序列时，`--migrate` 才能执行初装。其余情况下缺少基线 0 会触发漂移错误（退出码 2）。请保留现场并复查备份，避免直接补行或删除对象来绕过检查。
 
 3. 比对窗口前清单和业务样本，逐笔核实增量与对外回执，保留原库。切换旧 Host 配置到已恢复库，恢复记录的二进制、发布标记及配套组件，验证本机健康和项目读写。确认恢复完成后归档待恢复标记，再逐一启用写入者、恢复流量。数据库还原无法撤销已发出的外部提交。
 
