@@ -2403,6 +2403,8 @@ def test_blue_green_host_cutover_alternates_slots_and_boot_units_zero_downtime(t
 def test_blue_green_retry_refuses_uncertain_boot_or_upstream(tmp_path, monkeypatch):
     dirs = _setup_blue_green(tmp_path, monkeypatch)
     monkeypatch.setattr(receive, "verify", lambda *_: None)
+    seed = Path(receive.__file__).with_name(receive.HOST_UPSTREAM_FILE)
+    (tmp_path / receive.HOST_UPSTREAM_FILE).write_bytes(seed.read_bytes())
     commands = []
 
     def run(cmd, **_kwargs):

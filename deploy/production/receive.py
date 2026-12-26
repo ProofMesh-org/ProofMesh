@@ -646,7 +646,10 @@ def _activate_host_blue_green(target, old, active_slot):
         verify("host", target)
         # A previous run may have died after committing the links but before
         # aligning boot units. Repair only verified traffic, without restarting it.
-        if _snapshot_file(upstream_file)[0] != _upstream_snippet(active_slot).encode():
+        # The initial blue configuration ships with full-line comments.
+        upstream = (_snapshot_file(upstream_file)[0] or b"").decode("utf-8")
+        directives = [s.strip() for s in upstream.splitlines() if s.strip() and not s.lstrip().startswith("#")]
+        if directives != [_upstream_snippet(active_slot).strip()]:
             raise RuntimeError("host upstream does not match the committed slot")
         active_enabled = _boot_enabled(active_unit)
         standby_enabled = _boot_enabled(standby_unit)
