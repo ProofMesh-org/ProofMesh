@@ -2,7 +2,7 @@
 //! (`BLIND-J5-07`, `C-062`).
 //!
 //! Global lock order:
-//! `github_members -> member_quota -> nodes (asc) -> tasks -> external_verification_jobs`.
+//! `github_members -> member_quota -> prover_instances -> nodes (asc) -> tasks -> external_verification_jobs`.
 
 use super::helpers::{
     decode_external_job, record_external_verification_run, settle_decomposition,
@@ -177,6 +177,44 @@ pub(super) async fn complete_external_job(
     Ok(existing)
 }
 
+pub(super) async fn expire_missing_replan_job(
+    repo: &PgRepositories,
+    job: &ExternalVerificationJobRecord,
+    cutoff: f64,
+    result_json: &str,
+    now: f64,
+) -> Result<Option<ExternalVerificationJobRecord>, DataError> {
+    let mut tx = repo.pool.begin_read_write().await?;
+    // Polls rotate updated_at independently of dispatch. Recheck the resend
+    // clock and acknowledgement on the row that actually wins the update.
+    let sql = format!(
+        "UPDATE external_verification_jobs
+         SET status = 'DONE', pending = FALSE, result_json = $4, updated_at = $5
+         WHERE job_id = $1 AND pending AND verifier_request_id LIKE 'pending-%'
+           AND operation IN ('propose_replan', 'replan_node')
+           AND verifier_request_json = $2
+           AND COALESCE(replan_resend_at, created_at) < $3
+         RETURNING {SELECT_EXTERNAL_JOB_COLUMNS}"
+    );
+    let row = sqlx::query(&sql)
+        .bind(&job.job_id)
+        .bind(&job.verifier_request_json)
+        .bind(cutoff)
+        .bind(result_json)
+        .bind(now)
+        .fetch_optional(&mut *tx)
+        .await?;
+    let record = if let Some(row) = row {
+        let settled = decode_external_job(&row)?;
+        record_external_verification_run(&mut tx, &settled, result_json, now).await?;
+        Some(settled)
+    } else {
+        fetch_job_unlocked_opt(&mut tx, &job.job_id).await?
+    };
+    tx.commit().await?;
+    Ok(record)
+}
+
 /// Savepoint-fenced leaf-proof settlement following the strictly acyclic lock
 /// order `nodes (asc) -> tasks -> external_verification_jobs`.
 pub(super) async fn commit_verified_proof_and_complete_job(
@@ -243,15 +281,16 @@ pub(super) async fn commit_verified_proof_and_complete_job(
 }
 
 /// Savepoint-fenced decomposition settlement following the strictly acyclic
-/// lock order `github_members -> member_quota -> nodes (asc) -> tasks -> external_verification_jobs`.
+/// lock order `github_members -> member_quota -> prover_instances -> nodes (asc) -> tasks -> external_verification_jobs`.
 pub(super) async fn commit_decomposition_and_complete_job(
     repo: &PgRepositories,
     commit_req: &CommitDecompositionRequest,
     job_id: &str,
     expected_request_json: &str,
     verifier_worker_id: Option<&str>,
-    now: f64,
+    mut now: f64,
 ) -> Result<ExternalVerificationJobRecord, DataError> {
+    let started = std::time::Instant::now();
     let mut tx = repo.pool.begin_read_write().await?;
     let existing = fetch_job_unlocked(&mut tx, job_id).await?;
     if !existing.pending || existing.verifier_request_json != expected_request_json {
@@ -260,7 +299,11 @@ pub(super) async fn commit_decomposition_and_complete_job(
     }
 
     let mut sp = tx.begin().await?;
-    let commit_res = settle_decomposition(repo, commit_req, &existing, &mut sp).await;
+    let commit_res = settle_decomposition(repo, commit_req, &existing, &mut sp, || {
+        now += started.elapsed().as_secs_f64();
+        now
+    })
+    .await;
     match commit_res {
         Ok(outcome) => {
             let result_json = format_decomposition_job_result(Ok(&outcome), verifier_worker_id);

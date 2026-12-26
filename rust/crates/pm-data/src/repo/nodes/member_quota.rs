@@ -12,28 +12,37 @@ pub(super) async fn enforce_claim_gates(
     limit: Option<i64>,
     now: f64,
 ) -> Result<(), DataError> {
-    if limit.is_some() {
-        lock_member(db, member).await?;
-    }
-    enforce_prover_instance_gate(db, agent_id, now).await?;
+    let enabled = lock_claim_gates(db, member, agent_id, limit).await?;
+    check_locked_instance(db, agent_id, enabled, now).await?;
     if let Some(limit) = limit {
         check_locked_limit(db, member, limit, now).await?;
     }
     Ok(())
 }
 
-// Lock the single `prover_instances` row for `agent_id` before any `nodes` row
-// lock so concurrent claims, revocations, and slot disables serialize strictly
-// in the canonical `prover_instances -> nodes -> contribution_sessions` order.
-pub(super) async fn enforce_prover_instance_gate(
+// Retained-child transfers need the same locks before touching nodes, but
+// can only check capacity after releasing the parent lease.
+pub(super) async fn lock_claim_gates(
+    db: &mut sqlx::PgConnection,
+    member: &str,
+    agent_id: &str,
+    limit: Option<i64>,
+) -> Result<Option<i32>, DataError> {
+    if limit.is_some() {
+        lock_member(db, member).await?;
+    }
+    Ok(sqlx::query_scalar(LOCK_PROVER_INSTANCE)
+        .bind(agent_id)
+        .fetch_optional(db)
+        .await?)
+}
+
+pub(super) async fn check_locked_instance(
     db: &mut sqlx::PgConnection,
     agent_id: &str,
+    inst_enabled: Option<i32>,
     now: f64,
 ) -> Result<(), DataError> {
-    let inst_enabled: Option<i32> = sqlx::query_scalar(LOCK_PROVER_INSTANCE)
-        .bind(agent_id)
-        .fetch_optional(&mut *db)
-        .await?;
     let Some(enabled) = inst_enabled else {
         return Ok(());
     };
@@ -57,10 +66,7 @@ pub(super) async fn enforce_prover_instance_gate(
 
 // Take the same member lock before node rows, including for a retained child.
 // Check capacity only after its parent has released its lease in this transaction.
-pub(super) async fn lock_member(
-    db: &mut sqlx::PgConnection,
-    member: &str,
-) -> Result<(), DataError> {
+async fn lock_member(db: &mut sqlx::PgConnection, member: &str) -> Result<(), DataError> {
     sqlx::query(
         "SELECT pg_advisory_xact_lock(\
          hashtext('pm_member_lease'), hashtext(current_schema() || ':' || lower($1)))",

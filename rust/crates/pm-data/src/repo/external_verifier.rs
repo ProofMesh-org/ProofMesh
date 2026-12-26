@@ -152,6 +152,18 @@ pub trait ExternalVerifierRepository: Send + Sync {
         Ok(false)
     }
 
+    /// Settle a definitive 404 only if the reservation is still unacknowledged
+    /// and no dispatch has been claimed since the probe's safety cutoff.
+    async fn expire_missing_replan_job(
+        &self,
+        _job: &ExternalVerificationJobRecord,
+        _cutoff: f64,
+        _result_json: &str,
+        _now: f64,
+    ) -> Result<Option<ExternalVerificationJobRecord>, DataError> {
+        Ok(None)
+    }
+
     /// Atomically settles a pending `external_verification_jobs` row (`pending: TRUE -> FALSE`)
     /// when `verifier_request_json` matches `expected_request_json`, records the audit run, and
     /// when `refund_verify_attempt` is `true` on a `verify_draft` job that actually transitioned
@@ -177,7 +189,7 @@ pub trait ExternalVerifierRepository: Send + Sync {
     ) -> Result<ExternalVerificationJobRecord, DataError>;
 
     /// Savepoint-fenced atomic settlement following the strictly acyclic lock
-    /// order `github_members -> member_quota -> nodes (asc) -> tasks -> external_verification_jobs`.
+    /// order `github_members -> member_quota -> prover_instances -> nodes (asc) -> tasks -> external_verification_jobs`.
     async fn commit_decomposition_and_complete_job(
         &self,
         commit_req: &CommitDecompositionRequest,
@@ -399,6 +411,16 @@ impl ExternalVerifierRepository for PgRepositories {
         cutoff: f64,
     ) -> Result<bool, DataError> {
         mcp_jobs::claim_replan_resend(self, job, now, cutoff).await
+    }
+
+    async fn expire_missing_replan_job(
+        &self,
+        job: &ExternalVerificationJobRecord,
+        cutoff: f64,
+        result_json: &str,
+        now: f64,
+    ) -> Result<Option<ExternalVerificationJobRecord>, DataError> {
+        settle::expire_missing_replan_job(self, job, cutoff, result_json, now).await
     }
 
     async fn complete_external_job(
