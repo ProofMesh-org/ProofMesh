@@ -16,3 +16,4 @@
 3. 停服切换时按 [生产发布指南](deploy/production/README.md) 备份数据库并校验待执行迁移：先运行 `pm-host --migrate`（或 `--check-migrations` 检查），配置 [Host 环境样例](deploy/pm-host.env.example) 中的正式域名、`PROOFMESH_RUST_GITHUB_LOGIN=1`、`PROOFMESH_ORIGIN`、`PROOFMESH_CAPABILITIES`、GitHub OAuth 凭据与可选 `PM_VERIFY_*` 桥接参数后启动纯 Rust `pm-host` 并切流（旧版外部兼容 fallback 代理已随 #387 退役）。
 4. 通过正式域名完成一次 GitHub 登录与只读 MCP 握手，核对 `/api/runtime` 的 `version`（`X.Y.Z`）、`commit` 与 `capabilities`，并在专用验收任务上验证原生 MCP `decompose_node`（`mode="skeleton"` 或 `mode="refinement"`）与独立 `ProofMesh-Verifier`（`pm-verifier-server` + `pm-worker --service`）联调链路。
 5. 将 `vX.Y.Z` 打在上述构建和部署所用的 `main` 提交上，创建同名 GitHub Release 并置为 Latest。
+6. 按[Verifier 服务端和在线节点升级](deploy/production/README.md#verifier-服务端和在线节点升级)核对独立服务端和稳定镜像通道。需要升级时先运行 Verifier 仓的 `deploy-production.yml`，验收后单独运行 Engine 仓的 `participant-v3.yml`。分别记录服务端提交、稳定别名摘要和节点实际覆盖情况，再报告发布结果。
