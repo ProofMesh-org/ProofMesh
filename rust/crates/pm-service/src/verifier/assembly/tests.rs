@@ -408,3 +408,28 @@ fn strict_import_allowlist_and_unified_proof_body_frame_guards() {
         );
     }
 }
+
+#[test]
+fn rejects_root_leaf_goal_helper_and_oversized_projected_task() {
+    let ctx = LeafVerificationContext {
+        node_id: "root".into(),
+        task_id: "t-root".into(),
+        statement: "theorem demo_root : True".into(),
+        node_imports: vec!["Init".into()],
+        task_imports: vec!["Init".into()],
+        allowed_imports: vec!["Init".into()],
+        backend: "lean".into(),
+        ..Default::default()
+    };
+    let err = assemble_leaf_obligation(&ctx, "by exact goal", "lemma goal : True := trivial", None)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("goal"),
+        "expected collision error, got: {err}"
+    );
+
+    assert!(check_projected_task_bytes("t-root", 1_000_000, 100, 500_000, 0).is_ok());
+    let over = check_projected_task_bytes("t-root", 1_800_000, 100, 400_000, 0).unwrap_err();
+    assert!(matches!(over, DomainError::BadRequest(_)));
+    assert!(over.to_string().contains("2 MiB"));
+}

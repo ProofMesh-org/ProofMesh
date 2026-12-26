@@ -72,22 +72,17 @@ impl<R: MergeTaskRepository> ExternalVerifierBridge<R> {
     ) -> Result<(), DomainError> {
         let Some(task) = self
             .repo
-            .next_merge_task(cursor)
+            .advance_merge_task(cursor)
             .await
             .map_err(DataError::into_domain)?
         else {
             return Ok(());
         };
-        cursor.clone_from(&task.task_id);
         let module = match assemble_task(&task) {
             Ok(module) => module,
             Err(error) => {
                 self.repo
                     .finish_merge(&task, Err(&error.to_string()))
-                    .await
-                    .map_err(DataError::into_domain)?;
-                self.repo
-                    .clear_merge_retry(&task.task_id)
                     .await
                     .map_err(DataError::into_domain)?;
                 return Ok(());
@@ -186,9 +181,20 @@ impl<R: MergeTaskRepository> ExternalVerifierBridge<R> {
                 verified: false,
                 ref outcome,
                 failure_class: Some(ref class),
+                ref receipt_json,
                 ..
             }) if outcome == "failed" && class == "proof_rejected" => {
-                Err("trusted verifier rejected the merged Lean module")
+                let detail = receipt_json
+                    .get("detail")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.chars().take(2000).collect::<String>());
+                let err_msg = match detail {
+                    Some(d) => format!("trusted verifier rejected the merged Lean module: {d}"),
+                    None => "trusted verifier rejected the merged Lean module".to_string(),
+                };
+                Err(err_msg)
             }
             Ok(status) => {
                 let (outcome, failure_class) = match status {
@@ -217,16 +223,16 @@ impl<R: MergeTaskRepository> ExternalVerifierBridge<R> {
                 return Ok(());
             }
         };
+        let merge_outcome = match &result {
+            Ok((src, id)) => Ok((*src, *id)),
+            Err(msg) => Err(msg.as_str()),
+        };
         let applied = self
             .repo
-            .finish_merge(&task, result)
+            .finish_merge(&task, merge_outcome)
             .await
             .map_err(DataError::into_domain)?;
         tracing::info!(task_id=%task.task_id,request_id=%id,applied,passed=result.is_ok(),"whole-task Lean preflight");
-        self.repo
-            .clear_merge_retry(&task.task_id)
-            .await
-            .map_err(DataError::into_domain)?;
         Ok(())
     }
 }

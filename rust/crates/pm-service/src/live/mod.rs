@@ -279,8 +279,17 @@ impl<R: ClusterRepository, S: SystemRepository> LiveService<R, S> {
             .live_projection_with_details(now, online_window_seconds, !public, tasks_summary)
             .await
             .map_err(DataError::into_domain)?;
+        // Refresh per-worker import evidence before projecting readiness.
+        let verifier_pool = self.fetch_verifier_pool().await;
         let mut tasks = Vec::new();
         if tasks_summary {
+            // A different reader may already be retrying a failed sample. Keep
+            // every row on the same observation as this response's pool totals.
+            let sample = self.verifier_pool.as_ref().and_then(|_| {
+                self.evidence
+                    .for_pool_sample(verifier_pool.as_ref().map(|pool| pool.workers.as_slice()))
+            });
+            let evidence = sample.as_deref().unwrap_or(self.evidence.as_ref());
             for task in &raw.tasks {
                 let nodes = raw
                     .task_nodes
@@ -293,12 +302,7 @@ impl<R: ClusterRepository, S: SystemRepository> LiveService<R, S> {
                         .map(Vec::as_slice)
                         .unwrap_or_default()
                 });
-                let entry = crate::workbench::summary(
-                    task.clone(),
-                    nodes,
-                    self.evidence.as_ref(),
-                    failures,
-                );
+                let entry = crate::workbench::summary(task.clone(), nodes, evidence, failures);
                 let t = &entry.task;
                 let row = json!({
                     "task_id":t.task_id, "module_name":t.module_name, "status":t.status,
@@ -313,7 +317,6 @@ impl<R: ClusterRepository, S: SystemRepository> LiveService<R, S> {
                 tasks.push(row);
             }
         }
-        let verifier_pool = self.fetch_verifier_pool().await;
         let mut value = snapshot::project(
             self,
             raw,

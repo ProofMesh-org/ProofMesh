@@ -44,7 +44,10 @@ fn evaluate(nodes: &[AssemblyNode<'_>]) -> Result<BTreeSet<String>, String> {
         let mut deps = BTreeSet::new();
         for dep in node.depends_on {
             let Some(&index) = ids.get(dep.as_str()) else {
-                return Err(format!("dependency {dep} is not a live node in this task"));
+                return Err(format!(
+                    "dependency {dep} is not a live node in this task (referenced by {})",
+                    node.node_id
+                ));
             };
             if !deps.insert(index) {
                 return Err(format!("duplicate dependency {dep}"));

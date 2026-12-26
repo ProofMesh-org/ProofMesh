@@ -7,7 +7,8 @@
 use async_trait::async_trait;
 use pm_data::{DataError, NodeWriteRepository, PgPoolConfig, PgPoolHandle, PgRepositories};
 use pm_domain::{
-    ChildNodeSpec, CommitDecompositionRequest, DomainError, PublicVerificationJobRecord,
+    ChildNodeSpec, ClaimNodeRequest, CommitDecompositionRequest, DomainError,
+    PublicVerificationJobRecord,
 };
 use pm_service::auth::AuthContext;
 use pm_service::mcp::{McpConfig, McpOutcome, McpService, McpSession};
@@ -352,11 +353,9 @@ async fn refinement_keep_child_commits_leases_and_replays_without_duplicates() {
     );
     let first_digest = calls[0].request_digest.clone();
 
-    // Replay the same request through the legacy alias (same arguments, no
-    // `mode` key): canonical digest, outcome, and kept lease are unchanged.
-    let mut legacy_args = args.clone();
-    legacy_args.as_object_mut().unwrap().remove("mode");
-    let replay = call(&service, &session, "submit_refinement", legacy_args).await;
+    // Replay the same request through the canonical mode: digest, outcome, and
+    // kept lease are unchanged.
+    let replay = call(&service, &session, "decompose_node", args.clone()).await;
     let replay_payload = ok_payload(&replay);
     assert_eq!(replay_payload["replayed"], true, "{replay_payload}");
     assert_eq!(replay_payload["kept_claim"]["node_id"], "c1");
@@ -744,6 +743,156 @@ async fn data_layer_refinement_keep_child_tier_rollback_and_receipt_replay() {
 
     pool.close().await;
     cleanup.finish().await;
+}
+
+fn ordinary_claim(node_id: &str) -> ClaimNodeRequest {
+    ClaimNodeRequest {
+        node_id: node_id.into(),
+        agent_id: "Ada:1".into(),
+        member_key: "Ada".into(),
+        lease_ttl_seconds: 600.0,
+        now: NOW,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn data_layer_refinement_keep_rechecks_task_and_new_sibling_before_leasing() {
+    let Some((pool, cleanup)) = fixture().await else {
+        return;
+    };
+    insert_task(&pool, "t").await;
+    sqlx::query(
+        "INSERT INTO nodes(node_id,task_id,statement,imports,status,parent_node_id) VALUES
+         ('root','t','2 + 2 = 4','[]','OPEN',NULL),
+         ('sh','t','2 < 3','[]','DECOMPOSED',NULL),
+         ('leaf','t','3 < 4','[]','VERIFIED','sh')",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    let repo = PgRepositories::new(pool.clone());
+    let lease = repo
+        .claim_node(&ordinary_claim("root"), &|_| false)
+        .await
+        .unwrap();
+    let mut req = data_request("root", "sh", &[]);
+    req.lease_epoch = Some(lease.lease_epoch);
+    req.keep_child_id = Some("c2".into());
+
+    for (status, enabled, dependency, reason) in [
+        ("ACTIVE", 0, "leaf", "TASK_DISPATCH_DISABLED"),
+        ("ARCHIVED", 1, "leaf", "TASK_DISPATCH_DISABLED"),
+        ("ACTIVE", 1, "c1", "DEPENDENCIES_NOT_READY"),
+    ] {
+        sqlx::query("UPDATE tasks SET status=$1, dispatch_enabled=$2 WHERE task_id='t'")
+            .bind(status)
+            .bind(enabled)
+            .execute(pool.pool())
+            .await
+            .unwrap();
+        req.children[1].depends_on = vec![dependency.into()];
+        let err = repo.commit_decomposition(&req).await.unwrap_err();
+        assert!(err.to_string().contains(reason), "{err}");
+        let unchanged: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM nodes n JOIN contribution_sessions s USING(node_id,lease_epoch)
+                    WHERE n.node_id='root' AND n.status='LEASED' AND n.claimed_by='Ada:1'
+                    AND n.lease_epoch=$1 AND s.outcome='ACTIVE' AND s.ended_at IS NULL)
+             AND NOT EXISTS(SELECT 1 FROM nodes WHERE node_id IN ('c1','c2'))
+             AND NOT EXISTS(SELECT 1 FROM node_edges)
+             AND NOT EXISTS(SELECT 1 FROM submission_receipts)",
+        )
+        .bind(lease.lease_epoch)
+        .fetch_one(pool.pool())
+        .await
+        .unwrap();
+        assert!(unchanged, "partial commit on {reason}");
+    }
+
+    req.children[1].depends_on = vec!["leaf".into(), "sh".into()];
+    let kept = repo
+        .commit_decomposition(&req)
+        .await
+        .unwrap()
+        .kept_claim
+        .unwrap();
+    assert_eq!(kept.node_id, "c2");
+    assert_eq!(kept.status, "LEASED");
+    assert_eq!(kept.depends_on, req.children[1].depends_on);
+    pool.close().await;
+    cleanup.finish().await;
+}
+
+#[tokio::test]
+async fn data_layer_skeleton_open_fallback_leaves_no_lease_until_ordinary_claim_is_eligible() {
+    for (paused, reason, ordinary_reason) in [
+        (true, "TASK_DISPATCH_DISABLED", "task dispatch is disabled"),
+        (
+            false,
+            "DEPENDENCIES_NOT_READY",
+            "node dependencies are not yet",
+        ),
+    ] {
+        let Some((pool, cleanup)) = fixture().await else {
+            return;
+        };
+        insert_task(&pool, "t").await;
+        insert_leased(&pool, "t", "root", "Ada:1", 2).await;
+        insert_leased(&pool, "t", "sh", "Bob:1", 5).await;
+        let repo = PgRepositories::new(pool.clone());
+        let mut req = data_request("root", "sh", &[]);
+        req.operation = "submit_skeleton".into();
+        req.shared_child_ids.clear();
+        if paused {
+            sqlx::query("UPDATE tasks SET dispatch_enabled=0 WHERE task_id='t'")
+                .execute(pool.pool())
+                .await
+                .unwrap();
+        } else {
+            // A skeleton hole may select only the parent's declared dependencies.
+            sqlx::query(r#"UPDATE nodes SET depends_on='["sh"]' WHERE node_id='root'"#)
+                .execute(pool.pool())
+                .await
+                .unwrap();
+            req.children[0].depends_on.push("sh".into());
+        }
+        let err = repo.commit_decomposition(&req).await.unwrap_err();
+        assert!(err.to_string().contains(reason), "{err}");
+        req.keep_fallback = "open".into();
+        let outcome = repo.commit_decomposition(&req).await.unwrap();
+        assert!(outcome.kept_claim.is_none());
+        assert_eq!(outcome.keep_status.as_deref(), Some("OPEN"));
+        assert_eq!(outcome.keep_reason.as_deref(), Some(reason));
+        let open: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM nodes WHERE node_id='c1' AND status='OPEN'
+                    AND claimed_by IS NULL AND lease_epoch=0 AND lease_expires_at IS NULL)
+             AND NOT EXISTS(SELECT 1 FROM contribution_sessions WHERE node_id='c1')
+             AND EXISTS(SELECT 1 FROM submission_receipts WHERE kept_node_id IS NULL AND kept_epoch IS NULL)",
+        )
+        .fetch_one(pool.pool())
+        .await
+        .unwrap();
+        assert!(open, "unexpected retained lease on {reason}");
+        let claim = ordinary_claim("c1");
+        let err = repo.claim_node(&claim, &|_| false).await.unwrap_err();
+        assert!(err.to_string().contains(ordinary_reason), "{err}");
+
+        sqlx::query(if paused {
+            "UPDATE tasks SET dispatch_enabled=1 WHERE task_id='t'"
+        } else {
+            "UPDATE nodes SET status='VERIFIED',claimed_by=NULL,lease_expires_at=NULL WHERE node_id='sh'"
+        })
+        .execute(pool.pool())
+        .await
+        .unwrap();
+        let replay = repo.commit_decomposition(&req).await.unwrap();
+        assert!(replay.replayed && replay.kept_claim.is_none());
+        assert_eq!(replay.keep_reason.as_deref(), Some(reason));
+        let lease = repo.claim_node(&claim, &|_| false).await.unwrap();
+        assert_eq!(lease.lease_epoch, 1);
+        pool.close().await;
+        cleanup.finish().await;
+    }
 }
 
 #[tokio::test]

@@ -155,6 +155,11 @@ fn normalize(raw: &Value, legacy: bool, archived_ms: Option<u64>) -> Option<Reco
         )
     };
     let stage = match raw["stage"].as_str()? {
+        stage @ ("http.request.done" | "mcp.commit_proof.done")
+            if service == "pm-host" && stream == Stream::Diagnostic =>
+        {
+            stage
+        }
         stage @ ("host.accept"
         | "job.queued"
         | "worker.claim"

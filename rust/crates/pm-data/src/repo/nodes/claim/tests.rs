@@ -297,6 +297,14 @@ fn failure_transition_records_first_false_corroborates_second_family_and_respect
 }
 
 #[test]
+fn planner_override_bypasses_dispatch_pause_only_for_active_tasks() {
+    assert!(!task_permits_claim("ACTIVE", 0, false));
+    assert!(task_permits_claim("ACTIVE", 0, true));
+    assert!(!task_permits_claim("ARCHIVED", 1, true));
+    assert!(!task_permits_claim("MERGED", 0, true));
+}
+
+#[test]
 fn task_matches_claim_policy_checks_status_dispatch_and_required_tags() {
     assert!(task_matches_claim_policy("ACTIVE", 1, "[]", &[]).unwrap());
     assert!(!task_matches_claim_policy("ACTIVE", 0, "[]", &[]).unwrap());

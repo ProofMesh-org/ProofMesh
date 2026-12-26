@@ -953,3 +953,37 @@ async fn verifiers_and_admin_overview_route_matrix_covers_switches_roles_and_eta
         );
     }
 }
+
+#[tokio::test]
+async fn retired_workbench_routes_and_runtime_metadata_match_v4_contract() {
+    let app = build_router(full_wired_state(&RouteGroup::ALL));
+
+    for path in [
+        "/api/tasks/L-test/merged",
+        "/api/tasks/L-test/verifications",
+        "/api/tasks/L-test/explorations",
+        "/api/admin/explorations",
+        "/api/admin/explorations/exp-1",
+    ] {
+        let (status, _, body) = call(app.clone(), request_with_token(path, "admin")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+        let payload = json(&body);
+        assert_eq!(payload["error"], "route_retired", "{path}");
+        assert!(
+            !payload["message"].as_str().unwrap_or("").is_empty(),
+            "retired route {path} must explain migration replacement"
+        );
+    }
+
+    let (status, _, body) = call(app, request("/api/runtime")).await;
+    assert_eq!(status, StatusCode::OK);
+    let payload = json(&body);
+    assert!(
+        payload["endpoints"].get("metrics").is_none(),
+        "/api/runtime must not advertise internal-only /metrics in public endpoints"
+    );
+    assert_eq!(
+        payload["recommended_client_version"],
+        pm_domain::RECOMMENDED_CLIENT_VERSION
+    );
+}

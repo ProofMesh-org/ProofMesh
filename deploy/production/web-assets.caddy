@@ -1,0 +1,17 @@
+# Import in the production site's route before the SPA fallback.
+handle /assets/* {
+	route {
+		file_server {
+			root {$PROOFMESH_PRODUCTION_ROOT:/opt/proofmesh/production}/web
+			pass_thru
+		}
+		# Only flat, fingerprinted Vite assets may outlive their HTML.
+		@previousVite path_regexp previousVite ^/assets/[A-Za-z0-9_][A-Za-z0-9_.-]*-[A-Za-z0-9_-]{8}\.(js|css|woff2?|ttf|png)$
+		file_server @previousVite {
+			root {$PROOFMESH_PRODUCTION_ROOT:/opt/proofmesh/production}/web-previous
+			pass_thru
+		}
+		header Cache-Control "no-store"
+		respond 404
+	}
+}

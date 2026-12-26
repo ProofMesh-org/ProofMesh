@@ -508,7 +508,7 @@ fn rank_dispatch<'a>(
             })
             .count() as i64;
         let is_leaf = |n: &DispatchNodeRow| {
-            n.shared_children.is_empty() && !parents.contains(n.node_id.as_str())
+            !n.has_active_shared_children() && !parents.contains(n.node_id.as_str())
         };
         let open_nodes = nodes
             .iter()
@@ -533,7 +533,7 @@ fn rank_dispatch<'a>(
                     task_id: task.task_id.clone(),
                     node_id: n.node_id.clone(),
                     parent_node_id: n.parent_node_id.clone(),
-                    has_active_shared_children: !n.shared_children.is_empty(),
+                    has_active_shared_children: n.has_active_shared_children(),
                     status: n.status.clone(),
                     imports: n.imports.clone(),
                     depends_on: n.depends_on.clone(),

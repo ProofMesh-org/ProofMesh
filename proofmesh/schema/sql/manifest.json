@@ -289,6 +289,24 @@
       "name": "task-pause-reason",
       "sql": "migrations/0039-task-pause-reason.sql",
       "checksum": "847fcbfbbef26a7332f8c65318de3f6ab72a37aad099789d00dce02626e80622"
+    },
+    {
+      "version": 40,
+      "name": "replan-verification-jobs",
+      "sql": "migrations/0040-replan-verification-jobs.sql",
+      "checksum": "c1edcef965e0debd1bdf08f5393dbe1a2e233b018a33e5c134114079db8ed51a"
+    },
+    {
+      "version": 41,
+      "name": "leased-nodes-index",
+      "sql": "migrations/0041-leased-nodes-index.sql",
+      "checksum": "555b272ece19f45428b336e64cbe12bdb76fecc32d3a3b560b48c4015e4d0eb8"
+    },
+    {
+      "version": 42,
+      "name": "claim-parent-indexes",
+      "sql": "migrations/0042-claim-parent-indexes.sql",
+      "checksum": "10af622e889a00b5a7f475b92c858e4e7459a6e74d644cbf20773475b66fc7a4"
     }
   ]
 }

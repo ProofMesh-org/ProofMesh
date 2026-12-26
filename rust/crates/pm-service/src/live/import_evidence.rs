@@ -90,6 +90,13 @@ impl LivePoolImportEvidence {
 }
 
 impl ImportEvidence for LivePoolImportEvidence {
+    fn for_pool_sample(&self, workers: Option<&[Value]>) -> Option<Box<dyn ImportEvidence>> {
+        Some(Box::new(Self {
+            snapshot: Arc::new(RwLock::new(workers.map(extract_worker_import_states))),
+            indexed_modules: self.indexed_modules.clone(),
+        }))
+    }
+
     fn check(&self, _task: &TaskSummaryRecord, imports: &BTreeSet<&str>) -> ImportReadiness {
         let guard = self.snapshot.read().unwrap_or_else(|e| e.into_inner());
         let environment_ready = match guard.as_ref() {
@@ -125,6 +132,34 @@ impl ImportEvidence for LivePoolImportEvidence {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn dashboard_evidence_stays_on_its_sample_across_outage_and_recovery() {
+        let rows = [json!({
+            "trusted": true, "status": "ONLINE", "mathlib": true,
+            "verified_modules": ["ResearchSupport.Other"],
+        })];
+        let shared = Arc::new(RwLock::new(Some(extract_worker_import_states(&rows))));
+        let evidence =
+            LivePoolImportEvidence::new(shared.clone()).with_indexed_modules(BTreeSet::new());
+        let task = TaskSummaryRecord::default();
+        let imports = BTreeSet::from(["Mathlib"]);
+        let online = evidence.for_pool_sample(Some(&rows)).unwrap();
+        *shared.write().unwrap() = None;
+        assert!(online.check(&task, &imports).environment_ready);
+        assert!(!evidence.check(&task, &imports).environment_ready);
+        let extended = online.check(&task, &BTreeSet::from(["ResearchSupport.Other"]));
+        assert!(extended.environment_ready);
+        assert!(!extended.signature_index_ready);
+
+        let unavailable = evidence.for_pool_sample(None).unwrap();
+        *shared.write().unwrap() = Some(extract_worker_import_states(&rows));
+        assert!(evidence.check(&task, &imports).environment_ready);
+        assert!(!unavailable.check(&task, &imports).environment_ready);
+        assert!(crate::workbench::BaseImportsOnly
+            .for_pool_sample(None)
+            .is_none());
+    }
 
     #[test]
     fn live_pool_import_evidence_does_not_union_separate_workers() {

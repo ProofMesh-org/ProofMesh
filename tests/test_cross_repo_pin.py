@@ -250,3 +250,56 @@ def test_repeat_requires_clean_verifier_and_distinct_outputs(tmp_path, monkeypat
             e2e.main(args + extra)
         assert exc.value.code == 2
     assert json.loads(prior.read_text(encoding="utf-8")) == _summary()
+
+
+@pytest.fixture
+def lanes(monkeypatch):
+    # Drive the real deadline without sleeping or starting external services.
+    from types import SimpleNamespace
+
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    spec = importlib.util.spec_from_file_location("e2e_verifier_lanes", ROOT / "scripts/e2e_verifier_lanes.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    ticks = iter(range(100))
+    module.time = SimpleNamespace(monotonic=lambda: next(ticks), sleep=lambda _: None)
+    return module
+
+
+def _pool_sample(lanes):
+    return {
+        "workers": [
+            {"worker_id": "demo-" + lane, "status": "ONLINE", "trusted": True, "effective_kinds": [lane]}
+            for lane in lanes.LANES
+        ],
+        "capacity": {lane: {"workers": 1, "free_slots": 1} for lane in lanes.LANES},
+    }
+
+
+def test_verifier_pool_needs_roster_and_capacity_in_one_sample(lanes):
+    busy, offline, wrong_kind, ready = [_pool_sample(lanes) for _ in range(4)]
+    busy["capacity"]["L2"]["free_slots"] = 0
+    offline["workers"][0]["status"] = "OFFLINE"
+    wrong_kind["workers"][-1]["effective_kinds"] = ["L1"]
+    ready["workers"][0]["effective_kinds"] = ["L1", "L1_MATHLIB"]
+    pending = [busy, offline, wrong_kind, ready]
+    lanes.wait_for_pool(lambda: pending.pop(0), check_capacity=True)
+    assert not pending
+
+
+@pytest.mark.parametrize("workers,free", [(1, 0), (2, 1), (1, 2)])
+def test_verifier_pool_rejects_persistent_capacity_mismatch(lanes, workers, free):
+    sample = _pool_sample(lanes)
+    sample["capacity"]["CERTIFICATE"] = {"workers": workers, "free_slots": free}
+    with pytest.raises(AssertionError, match="timeout.*CERTIFICATE") as error:
+        lanes.wait_for_pool(lambda: sample, check_capacity=True)
+    assert str((workers, free)) in str(error.value)
+
+
+def test_verifier_pool_can_check_only_the_trusted_roster(lanes):
+    sample = _pool_sample(lanes)
+    del sample["capacity"]
+    lanes.wait_for_pool(lambda: sample, check_capacity=False)
+    sample["workers"][0]["trusted"] = False
+    with pytest.raises(AssertionError, match="timeout.*L1"):
+        lanes.wait_for_pool(lambda: sample, check_capacity=False)

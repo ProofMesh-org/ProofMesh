@@ -28,7 +28,7 @@ DEV 通道默认只验收。维护者确认预发发布窗口后，可将仓库 
 
 ### 正式通道
 
-发布版本随 `deploy/verifier/release-tag` 一同审查。`production.yml` 仅在该文件变更进入 `main` 时自动构建并推送新的不可变标签；未变更时复用已有镜像。手动 `workflow_dispatch` 限定在默认分支，`version_tag` 必须与 `deploy/verifier/release-tag` 及 `deploy/verifier/compose.yml` 一致，绝不覆盖已存在的不可变标签（旧 `:participant-v1` 渠道已按 DEC-29 退役，`:participant-v3` 为唯一参与者通道）。
+发布版本随 `deploy/verifier/release-tag` 一同审查。`production.yml` 核对最近一次正式发布的回执和目标标签，确认新标签缺失才安排构建。复用镜像时按索引摘要验收双架构，发布前再次核对。查询异常或回执摘要不符时停止。手动 `workflow_dispatch` 限定在默认分支，`version_tag` 必须与 `deploy/verifier/release-tag` 及 `deploy/verifier/compose.yml` 一致，绝不覆盖已存在的不可变标签（旧 `:participant-v1` 渠道已按 DEC-29 退役，`:participant-v3` 为唯一参与者通道）。
 
 若 `production.yml` 已先一步推送同源不可变标签，在 `main` 上手动触发 `participant-v3.yml` 会以只读方式核验双架构索引、一致的 40 位 `org.opencontainers.image.revision`（须为当前 `main` 祖先且 4 个镜像输入文件无差异），通过后直接回读 digest 交给 `promote-stable` 提升稳定别名。更换镜像时同步更新 Client 安装资源中的 Compose 版本。
 
@@ -64,7 +64,10 @@ DEV 通道默认只验收。维护者确认预发发布窗口后，可将仓库 
 
 #### Watchtower 可选自动升级安全边界
 
-- 默认关闭；仅在用户显式传入 `--auto-upgrade` 或交互确认 `y`（默认 `N`）时生成 `participant.auto-upgrade.yml`。`.dev` 构建禁止启用自动升级。
+- **正式渠道的 Client 安装器新装 Verifier 时默认启用自动升级**。启用时生成 `participant.auto-upgrade.yml`，覆盖基础模板中的固定镜像，跟踪 `participant-v3` 并启动 Watchtower。单独使用基础模板仍为固定版本。
+- 若要固定版本，安装时传入 `--no-auto-upgrade`（PowerShell 安装脚本用 `-NoAutoUpgrade`）。显式开启用 `--auto-upgrade`（PowerShell 用 `-AutoUpgrade`）。两种开关均跳过询问。DEV 客户端或 `participant-v3-dev-*` 镜像只支持固定版本，拒绝开启自动升级。
+- 正式渠道未指定开关时，交互提示为 `[Y/n]`。回车或 EOF 会启用自动升级，即使之前使用固定版本。输入 `n` 或 `no` 可关闭。
+- 正式渠道无终端且未指定开关时按凭据目录判断。有 `participant.auto-upgrade.yml` 则保持开启，只有 `participant.json` 而无该文件则保持关闭。两者均不存在时按新装处理，默认开启。
 - Watchtower 需挂载 `/var/run/docker.sock`（具备等同宿主机 root 级别的 Docker 容器管理权限），因此安装器在开启前必须显式提示该权限风险。
 - 仅监听唯一项目作用域（`WATCHTOWER_SCOPE=<project>` 与同名 label），启用 `WATCHTOWER_LABEL_ENABLE=true`，仅对 `verifier` 设置 `enable=true`，对 Watchtower 自身设置 `enable=false`，不暴露 HTTP API 或任何端口；配置 `WATCHTOWER_POLL_INTERVAL=3600`、`WATCHTOWER_TIMEOUT=780s`、`WATCHTOWER_CLEANUP=true`。
 
@@ -181,6 +184,8 @@ rust/target/debug/release-smoke --token-env SMOKE_TOKEN \
 ```
 
 注意：`release-smoke` 不再执行已退役的 `--probe-host`，也不连接真实 Lean 执行任务；完整的真实 Lean + Compose 端到端验收由 `participant-v3.yml` 与 `production.yml` 中的 `scripts/e2e_participant.py` 承担。
+
+`production.yml` 的双架构集成还会在隔离的 PG16、独立验证器和候选镜像中运行 Rust 用例 `pg_refinement_keep_child::auto_close_through_mcp_and_lean`。该用例检查全部闭合、部分保留、回退和重放。每个架构都须核对镜像内的 Lean 版本与 `release.json` 一致，并确认目标用例恰好 1 项通过、0 项失败、0 项忽略。筛选未命中或验证器不可用都会阻止发布。
 
 GHCR 首次创建包时默认为 Private。若 `verify-anonymous` 报 `unauthorized` 或 `denied`，由包管理员在 [proofmesh-verifier 包设置](https://github.com/orgs/ProofMesh-org/packages/container/proofmesh-verifier/settings) 设为 Public 后重跑该作业。
 

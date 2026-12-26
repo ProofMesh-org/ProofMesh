@@ -42,15 +42,6 @@ async fn tool(app: &Router, token: &str, name: &str, args: Value, error: bool) -
 async fn check(app: &Router, token: &str, tier: &str) {
     let http = get(app, QUERY, Some(token)).await;
     assert_eq!(http["classification"]["tier"], tier);
-    let mcp = tool(
-        app,
-        token,
-        "get_model_tiers",
-        json!({"model_id":"lab-new"}),
-        false,
-    )
-    .await;
-    assert_eq!(mcp["classification"], http["classification"]);
     let queue = get(app, "/api/dispatch/queue?model_id=lab-new", Some(token)).await;
     assert_eq!(queue["caller_tier"], tier);
 }
@@ -118,6 +109,25 @@ async fn run(dsn: String, schema: String) {
     let ops = Some(ADMIN);
     eprintln!("tier reload PID {}", std::process::id());
     check(app, ADA, "U").await;
+    // Retired legacy `get_model_tiers` MCP alias stays rejected (`GET /api/models/tiers` replaces it).
+    let (status, retired) = mcp(
+        app,
+        ADA,
+        "tools/call",
+        json!({"name":"get_model_tiers","arguments":{"model_id":"lab-new"}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{retired}");
+    assert_eq!(retired["error"]["code"], -32602, "{retired}");
+    let mcp_queue = tool(
+        app,
+        ADMIN,
+        "list_work",
+        json!({"view":"dispatch_queue","model_id":"lab-new"}),
+        false,
+    )
+    .await;
+    assert_eq!(mcp_queue["caller_tier"], "U");
     let overview = get(app, OVERVIEW, ops).await;
     assert_eq!(overview["config"]["reload_supported"], false);
     assert_eq!(overview["config"]["tier_reload_supported"], true);
@@ -127,6 +137,15 @@ async fn run(dsn: String, schema: String) {
     let global = reload(app, ops, StatusCode::OK).await;
     assert_eq!(global["version"], 2);
     check(app, ADA, "B").await;
+    let mcp_queue = tool(
+        app,
+        ADMIN,
+        "list_work",
+        json!({"view":"dispatch_queue","model_id":"lab-new"}),
+        false,
+    )
+    .await;
+    assert_eq!(mcp_queue["caller_tier"], "B");
     let claim = json!({"node_id":"first","model_id":"lab-new"});
     let denied = tool(app, ADA, "claim_node", claim.clone(), true).await;
     assert!(denied.to_string().contains("minimum tier"), "{denied}");
@@ -196,6 +215,15 @@ async fn run(dsn: String, schema: String) {
     let reset = reload(app, ops, StatusCode::OK).await;
     assert_eq!(reset["digest"], overview["tier_reload"]["digest"]);
     check(app, ADA, "U").await;
+    let mcp_queue = tool(
+        app,
+        ADMIN,
+        "list_work",
+        json!({"view":"dispatch_queue","model_id":"lab-new"}),
+        false,
+    )
+    .await;
+    assert_eq!(mcp_queue["caller_tier"], "U");
     assert_eq!(lease().await.unwrap(), old);
     fs::write(&path, r#"{"lab-new":"A"}"#).unwrap();
     reload(app, ops, StatusCode::OK).await;

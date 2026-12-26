@@ -282,3 +282,142 @@ fn project_verifier_pool_emits_online_and_total_workers() {
     assert_eq!(with_offline.payload["online_workers"], 2);
     assert_eq!(with_offline.payload["total_workers"], 5);
 }
+
+#[tokio::test]
+async fn concurrent_pool_reads_share_a_sample_and_outage_drops_import_evidence() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&calls);
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let mut used = 0;
+            while !buf[..used].ends_with(b"\r\n\r\n") {
+                assert!(used < buf.len(), "oversized mock request");
+                let n = socket.read(&mut buf[used..]).await.unwrap();
+                assert!(n > 0, "incomplete mock request");
+                used += n;
+            }
+            let (status, body) = match observed.fetch_add(1, Ordering::SeqCst) {
+                1 => ("503 Unavailable", "{}"),
+                _ => (
+                    "200 OK",
+                    r#"{"online_workers":1,"workers":[{"worker_id":"w","status":"ONLINE","ready":true,"mathlib":true}]}"#,
+                ),
+            };
+            let reply = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(reply.as_bytes()).await.unwrap();
+        }
+    });
+    let client = ExternalVerifierPoolClient::new(None, [(url, "test".into())]).unwrap();
+    // Both futures start before the mock can respond on the single-threaded runtime.
+    let (a, b) = tokio::join!(client.fetch(), client.fetch());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(a.unwrap().online_workers, 1);
+    assert_eq!(b.unwrap().online_workers, 1);
+    assert!(client.fetch().await.is_some());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let has_imports = || {
+        client
+            .latest_import_snapshot
+            .read()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|workers| !workers.is_empty())
+    };
+    assert!(has_imports());
+    // Invalidate the successful generation without waiting for the wall-clock TTL.
+    *client.cache.lock().await = Default::default();
+    let (a, b) = tokio::join!(client.fetch(), client.fetch());
+    assert!(a.is_none() && b.is_none());
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(!has_imports());
+    assert_eq!(client.fetch().await.unwrap().online_workers, 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert!(has_imports());
+    server.abort();
+}
+
+#[test]
+fn chronic_env_faults_worker_is_downgraded_and_telemetry_propagates() {
+    use crate::auth::StaticTokenConfig;
+    use crate::live::tiers::TierConfig;
+    use crate::live::LiveService;
+
+    let raw_worker = json!({
+        "worker_id": "compat-bad-1",
+        "status": "ONLINE",
+        "ready": true,
+        "trusted_dispatch": true,
+        "health_status": "HEALTHY",
+        "max_concurrency": 4,
+        "active_jobs": 0,
+        "available_slots": 4,
+        "effective_kinds": ["draft", "trusted"],
+        "jobs_completed": 0,
+        "jobs_failed": 194,
+        "environment_faults": 100,
+        "capacity_expires_at": 1_700_000_090.0,
+    });
+    let raw_worker = normalize_worker_row(&raw_worker, false);
+    assert_eq!(raw_worker["health_status"], "DEGRADED");
+    assert_eq!(raw_worker["ready"], false);
+    assert_eq!(raw_worker["trusted_dispatch"], false);
+    assert_eq!(raw_worker["available_slots"], 0);
+    assert_eq!(raw_worker["degraded_reason"], "CHRONIC_ENV_FAULTS");
+    assert!(raw_worker.get("effective_kinds").is_none());
+
+    let info = pm_domain::RuntimeInfo {
+        service: pm_domain::SERVICE_NAME.to_string(),
+        version: pm_domain::HOST_VERSION.to_string(),
+        api_mode: "headless".to_string(),
+        database_backend: "postgresql".to_string(),
+        backend: "lean".to_string(),
+        verifier_mode: "remote".to_string(),
+        public_dashboard: true,
+        auth_required: true,
+        github_login: false,
+        endpoints: pm_domain::RuntimeEndpoints::default(),
+    };
+    let svc = LiveService::new(
+        (),
+        pm_data::MockSystemRepository::new(info),
+        &StaticTokenConfig::default(),
+        TierConfig::default(),
+    );
+    let snap = ExternalVerifierPoolSnapshot {
+        online_workers: 1,
+        total_workers: 1,
+        workers: vec![raw_worker],
+        job_counts: BTreeMap::from([("DONE".into(), 5), ("FAILED".into(), 94)]),
+        attempt_classes: BTreeMap::from([("ENV_FAULT".into(), 100), ("PROOF_REJECTED".into(), 94)]),
+        queued_max_wait_ms: Some(450),
+        queue_wait_ms: Some(json!({"count": 10, "p50_ms": 120.0, "p95_ms": 400.0})),
+        worker_attempt_ms: Some(json!({"count": 10, "p50_ms": 2500.0, "p95_ms": 9100.0})),
+        peak_rss_mb: Some(json!({"count": 10, "p50_mb": 1024.0, "max_mb": 2048.0})),
+        ..Default::default()
+    };
+    let projected = project_verifier_pool(&svc, Some(&snap)).unwrap();
+    assert_eq!(projected.payload["jobs"]["FAILED_ENV"], 100);
+    assert_eq!(projected.payload["jobs"]["FAILED"], 94);
+    assert_eq!(projected.payload["attempt_classes"]["ENV_FAULT"], 100);
+    assert_eq!(projected.payload["queued"]["max_wait_ms"], 450);
+    assert_eq!(projected.payload["queue_wait_ms"]["p50_ms"], 120.0);
+    assert_eq!(projected.payload["worker_attempt_ms"]["p95_ms"], 9100.0);
+    assert_eq!(projected.payload["peak_rss_mb"]["max_mb"], 2048.0);
+
+    let mut mutated = projected.payload.clone();
+    mutated["workers"][0]["capacity_expires_at"] = json!(1_700_000_999.0);
+    mutated["workers"][0]["hardware_at"] = json!(1_700_000_888.0);
+    mutated["workers"][0]["last_selfcheck"] = json!(1_700_000_777.0);
+    assert_eq!(verifiers_etag(&projected.payload), verifiers_etag(&mutated));
+}

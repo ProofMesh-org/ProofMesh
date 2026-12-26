@@ -82,42 +82,7 @@ async fn lock_task_merge_retry(
     Ok(())
 }
 
-// One statement so a concurrent replan cannot splice two generations together.
-// The cursor wraps even if the oldest task has a long-running verifier job.
-const NEXT: &str = r#"
-WITH candidate AS (
- SELECT t.* FROM tasks t
- WHERE t.backend='lean' AND t.status IN ('ACTIVE','MERGED') AND t.merge_version>0
- AND EXISTS (SELECT 1 FROM nodes n WHERE n.task_id=t.task_id
-             AND n.parent_node_id IS NULL AND n.status IN ('VERIFIED','DECOMPOSED'))
- AND NOT EXISTS (SELECT 1 FROM nodes n WHERE n.task_id=t.task_id
-                 AND n.status NOT IN ('VERIFIED','DECOMPOSED','PRUNED'))
- ORDER BY (t.task_id <= $1), t.task_id LIMIT 1
-)
-SELECT jsonb_build_object(
- 'task_id',t.task_id,'module_name',t.module_name,'merge_version',t.merge_version,'frozen_statement',t.frozen_statement,
- 'imports',CASE WHEN jsonb_typeof(pm_json_extract_jsonb(t.imports, '$')) = 'array' THEN pm_json_extract_jsonb(t.imports, '$') ELSE '[]'::jsonb END,
- 'allowed_imports',CASE WHEN jsonb_typeof(pm_json_extract_jsonb(t.allowed_imports, '$')) = 'array' THEN pm_json_extract_jsonb(t.allowed_imports, '$') ELSE '[]'::jsonb END,
- 'shared_prelude',t.shared_prelude,'nodes',(
- SELECT coalesce(jsonb_agg(jsonb_build_object(
-    'id',n.node_id,'seq',n.seq,'root',n.parent_node_id IS NULL,
-    'statement',n.statement,
-    'imports',CASE WHEN jsonb_typeof(pm_json_extract_jsonb(n.imports, '$')) = 'array' THEN pm_json_extract_jsonb(n.imports, '$') ELSE '[]'::jsonb END,
-    'deps',CASE WHEN jsonb_typeof(pm_json_extract_jsonb(n.depends_on, '$')) = 'array' THEN pm_json_extract_jsonb(n.depends_on, '$') ELSE '[]'::jsonb END,
-    'decomposed',n.status='DECOMPOSED',
-    'body',CASE WHEN n.status='VERIFIED' THEN n.verified_body ELSE n.glue_proof END,
-    'helpers',CASE WHEN n.status='VERIFIED' THEN n.verified_helpers ELSE n.glue_helpers END,
-    'children',ARRAY(SELECT c.node_id FROM (
-        SELECT child.node_id,child.seq FROM nodes child WHERE child.task_id=t.task_id
-             AND child.parent_node_id=n.node_id AND child.status<>'PRUNED'
-        UNION
-        SELECT child.node_id,child.seq FROM node_edges e JOIN nodes child
-             ON e.child_id=child.node_id AND e.task_id=child.task_id
-             WHERE e.task_id=t.task_id AND e.parent_id=n.node_id AND child.status<>'PRUNED'
-    ) c ORDER BY c.seq)
- ) ORDER BY n.seq),'[]'::jsonb) FROM nodes n WHERE n.task_id=t.task_id AND n.status<>'PRUNED'
-)) AS doc FROM candidate t
-"#;
+mod load;
 
 // Global lock order `nodes -> tasks`: acquire `FOR KEY SHARE` on the root node
 // before `UPDATE tasks` (`FOR NO KEY UPDATE`) so the subsequent `verifications`
@@ -148,18 +113,10 @@ impl PgRepositories {
         }
     }
 
+    /// Inspect the next eligible task without recording a retry on failure.
     pub async fn next_merge_task(&self, after: &str) -> Result<Option<MergeTask>, DataError> {
-        let mut tx = self.pool.begin_read_only().await?;
-        let row = sqlx::query(NEXT)
-            .bind(after)
-            .fetch_optional(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        row.map(|row| {
-            let doc: serde_json::Value = row.try_get("doc")?;
-            serde_json::from_value(doc).map_err(|e| DataError::Decode(e.to_string()))
-        })
-        .transpose()
+        self.read_next_merge_task(&mut after.to_owned(), false)
+            .await
     }
 
     /// Only the first completion of a still-terminal generation can publish source.
@@ -246,14 +203,27 @@ impl PgRepositories {
             let stored_gen: String = row.try_get("generation")?;
             let attempt_i64: i64 = row.try_get("attempt")?;
             let retry_at: f64 = row.try_get("retry_at")?;
-            if stored_gen == generation {
+            // A load deferral preserves the verifier generation and attempt.
+            // Restore the original key so schedule_merge_retry can match it.
+            let verifier_gen = stored_gen
+                .split_once(":load:")
+                .map_or(stored_gen.as_str(), |(id, _)| id);
+            if verifier_gen == generation {
                 let attempt = u64::try_from(attempt_i64).map_err(|_| {
                     DataError::Decode(format!("invalid merge retry attempt: {attempt_i64}"))
                 })?;
-                tx.commit().await?;
                 if now < retry_at {
+                    tx.commit().await?;
                     return Ok(None);
                 }
+                if stored_gen != generation {
+                    sqlx::query("UPDATE task_merge_retries SET generation=$2 WHERE task_id=$1")
+                        .bind(task_id)
+                        .bind(generation)
+                        .execute(&mut *tx)
+                        .await?;
+                }
+                tx.commit().await?;
                 return Ok(Some(attempt));
             }
         }
@@ -330,6 +300,18 @@ impl PgRepositories {
 pub trait MergeTaskRepository: Send + Sync {
     async fn try_acquire_merge_lock(&self) -> Result<Option<MergeLockGuard>, DataError>;
     async fn next_merge_task(&self, after: &str) -> Result<Option<MergeTask>, DataError>;
+    /// Advance as soon as the candidate is known, including on load failures.
+    async fn advance_merge_task(
+        &self,
+        cursor: &mut String,
+    ) -> Result<Option<MergeTask>, DataError> {
+        let task = self.next_merge_task(cursor).await?;
+        if let Some(task) = &task {
+            cursor.clone_from(&task.task_id);
+        }
+        Ok(task)
+    }
+    /// Clear retry state atomically only when the generation is still current.
     async fn finish_merge(
         &self,
         task: &MergeTask,
@@ -361,6 +343,13 @@ impl MergeTaskRepository for PgRepositories {
 
     async fn next_merge_task(&self, after: &str) -> Result<Option<MergeTask>, DataError> {
         PgRepositories::next_merge_task(self, after).await
+    }
+
+    async fn advance_merge_task(
+        &self,
+        cursor: &mut String,
+    ) -> Result<Option<MergeTask>, DataError> {
+        self.read_next_merge_task(cursor, true).await
     }
 
     async fn finish_merge(

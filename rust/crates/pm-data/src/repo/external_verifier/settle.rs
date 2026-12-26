@@ -185,8 +185,9 @@ pub(super) async fn commit_verified_proof_and_complete_job(
     job_id: &str,
     submission_id: &str,
     verifier_worker_id: Option<&str>,
-    now: f64,
+    mut now: f64,
 ) -> Result<ExternalVerificationJobRecord, DataError> {
+    let started = std::time::Instant::now();
     let mut tx = repo.pool.begin_read_write().await?;
     let existing = fetch_job_unlocked(&mut tx, job_id).await?;
     if !existing.pending {
@@ -195,7 +196,13 @@ pub(super) async fn commit_verified_proof_and_complete_job(
     }
 
     let mut sp = tx.begin().await?;
-    let commit_res = execute_commit_verified_proof_in_tx(repo, commit_req, &mut sp).await;
+    // Count pool, savepoint and row-lock waits once. Keep the lease decision,
+    // contribution session, job and audit on the same logical timestamp.
+    let commit_res = execute_commit_verified_proof_in_tx(repo, commit_req, &mut sp, || {
+        now += started.elapsed().as_secs_f64();
+        now
+    })
+    .await;
     match commit_res {
         Ok(outcome) => {
             let result_json =

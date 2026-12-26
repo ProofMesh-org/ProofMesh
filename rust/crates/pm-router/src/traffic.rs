@@ -68,18 +68,10 @@ impl Query {
             return None;
         }
         Some(match (name?, view) {
-            ("get_task_overview", _) | ("inspect_task", Some("overview")) => {
-                Self::new("mcp_get_task_overview", 8)
-            }
-            ("get_cluster_verifiers", _) => Self::new("mcp_get_cluster_verifiers", 4),
-            ("get_leaderboard", _) => Self::new("mcp_get_leaderboard", 4),
-            ("get_dispatch_queue", _) | ("list_work", Some("dispatch_queue")) => {
-                Self::new("mcp_get_dispatch_queue", 2)
-            }
-            ("list_tasks", _) | ("list_work", Some("tasks")) => Self::new("mcp_list_tasks", 2),
-            ("get_task_summary", _) | ("inspect_task", Some("summary")) => {
-                Self::new("mcp_get_task_summary", 1)
-            }
+            ("inspect_task", Some("overview")) => Self::new("mcp_get_task_overview", 8),
+            ("list_work", Some("dispatch_queue")) => Self::new("mcp_get_dispatch_queue", 2),
+            ("list_work", Some("tasks")) => Self::new("mcp_list_tasks", 2),
+            ("inspect_task", Some("summary")) => Self::new("mcp_get_task_summary", 1),
             _ => return None,
         })
     }

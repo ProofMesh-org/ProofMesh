@@ -136,7 +136,7 @@ async fn streamed_fallback_counts_frames_and_preserves_the_body() {
         daily_bytes: 7,
         ..Default::default()
     }));
-    let query = Query::mcp("tools/call", Some("get_task_summary"), None).unwrap();
+    let query = Query::mcp("tools/call", Some("inspect_task"), Some("summary")).unwrap();
     assert_eq!(
         Query::mcp("tools/call", Some("inspect_task"), Some("overview"))
             .unwrap()
@@ -150,6 +150,7 @@ async fn streamed_fallback_counts_frames_and_preserves_the_body() {
         "mcp_get_dispatch_queue"
     );
     assert!(Query::mcp("tools/call", Some("list_work"), Some("open_nodes")).is_none());
+    assert!(Query::mcp("tools/call", Some("list_tasks"), None).is_none());
     let stream = || Response::new(Body::from_stream(Body::from("payload").into_data_stream()));
     let response = traffic.apply(&Method::POST, &AuthContext::default(), query, stream());
     assert_eq!(

@@ -25,6 +25,9 @@ use tokio::sync::Barrier;
 #[path = "common/test_schema.rs"]
 mod test_schema;
 
+#[path = "pg_claim_task_lock/release.rs"]
+mod release;
+
 async fn setup_fixture(prefix: &str) -> Option<(String, String, PgPoolHandle, PgRepositories)> {
     let Ok(dsn) = std::env::var("PROOFMESH_DATABASE_URL") else {
         assert_ne!(
@@ -162,6 +165,62 @@ async fn assert_node_is_locked(db: &sqlx::PgPool, node_id: &str) {
         "expected lock_not_available (55P03) for locked node {node_id}, got {err:?}"
     );
     probe.rollback().await.unwrap();
+}
+
+#[tokio::test]
+async fn claim_node_checks_both_parent_links_even_across_tasks() {
+    let Some((dsn, schema, pool, repo)) = setup_fixture("pm_claim_parents").await else {
+        return;
+    };
+
+    // Historical foreign keys allow a parent in another task. Shared links
+    // still have to agree with the child's task, even for those old records.
+    sqlx::raw_sql(
+        "INSERT INTO tasks(task_id, module_name, frozen_statement, imports, backend)
+         VALUES ('a', 'Demo.A', 'True', '[]', 'lean'), ('b', 'Demo.B', 'True', '[]', 'lean');
+         INSERT INTO nodes(task_id, node_id, parent_node_id, statement, imports)
+         VALUES ('a', 'direct', NULL, 'True', '[]'),
+                ('a', 'shared', NULL, 'True', '[]'),
+                ('a', 'cross_direct', NULL, 'True', '[]'),
+                ('a', 'cross_shared', NULL, 'True', '[]'),
+                ('a', 'wrong_edge_task', NULL, 'True', '[]'),
+                ('a', 'leaf', NULL, 'True', '[]'),
+                ('a', 'child_a', 'direct', 'True', '[]'),
+                ('b', 'child_b', 'cross_direct', 'True', '[]');
+         INSERT INTO node_edges(task_id, parent_id, child_id)
+         VALUES ('a', 'shared', 'child_a'),
+                ('b', 'cross_shared', 'child_b'),
+                ('a', 'wrong_edge_task', 'child_b');",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+
+    let request = |id: &str| claim_node_req(id, "Ada", &format!("Ada:{id}"), 1000.0, false);
+    let parents = ["direct", "shared", "cross_direct", "cross_shared"];
+    for id in parents {
+        let result = repo.claim_node(&request(id), &|_| false).await;
+        assert!(
+            matches!(&result, Err(DataError::Conflict(msg)) if msg.contains("active children")),
+            "{id}: expected active child conflict, got {result:?}"
+        );
+    }
+    for id in ["leaf", "wrong_edge_task"] {
+        let lease = repo.claim_node(&request(id), &|_| false).await.unwrap();
+        assert_eq!(lease.node_id, id);
+    }
+
+    sqlx::query("UPDATE nodes SET status = 'PRUNED' WHERE node_id IN ('child_a', 'child_b')")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    for id in parents {
+        let lease = repo.claim_node(&request(id), &|_| false).await.unwrap();
+        assert_eq!(lease.node_id, id);
+    }
+
+    pool.close().await;
+    test_schema::drop(&dsn, &schema).await;
 }
 
 #[tokio::test]
@@ -795,6 +854,7 @@ async fn resolve_failure_aggregate_locks_nodes_before_tasks_for_share_and_serial
                         reason: "manual pause".into(),
                         category: "MANUAL".into(),
                         force_release: false,
+                        expected_lease_epoch: None,
                         actor_label: "owner".into(),
                         now: now + 1.0,
                     })

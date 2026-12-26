@@ -1,4 +1,87 @@
 use super::*;
+use crate::verifier::assembly::MAX_MERGED_SOURCE_BYTES;
+use std::collections::HashSet;
+
+/// Estimate the current graph without loading proof text or running assembly.
+/// Rounded allowances cover the frozen contract + root alias, each namespace +
+/// theorem and each distinct let binding, including space for long sequence IDs.
+/// They are planning margins, not upper bounds on normalization or future work.
+fn merge_capacity(
+    bundle: &TaskOverviewBundle,
+    nodes: &HashMap<&str, &OverviewNodeRecord>,
+    active_shared: &BTreeMap<&str, Vec<&str>>,
+) -> Value {
+    const LIMIT: u64 = MAX_MERGED_SOURCE_BYTES as u64;
+    const WARN_AT: u64 = (LIMIT * 9).div_ceil(10);
+    const ROOT_BYTES: u64 = 512;
+    const NODE_BYTES: u64 = 160;
+    const BINDING_BYTES: u64 = 80;
+
+    let t = &bundle.task;
+    let mut imports: HashSet<&str> = t.imports.iter().map(String::as_str).collect();
+    let mut overhead = ROOT_BYTES
+        + 2 * (t.frozen_statement.len() + t.module_name.len()) as u64
+        + t.shared_prelude.len() as u64;
+    let mut fragments = 0_u64;
+    let mut unfinished = 0_usize;
+    for n in bundle.nodes.iter().filter(|n| n.status != "PRUNED") {
+        imports.extend(n.imports.iter().map(String::as_str));
+        overhead += NODE_BYTES + n.statement.len() as u64;
+        let terminal = matches!(n.status.as_str(), "VERIFIED" | "DECOMPOSED");
+        if terminal {
+            fragments += n.assembly_fragment_bytes as u64;
+        }
+        if !terminal || !n.has_assembly_body {
+            unfinished += 1;
+        }
+
+        // Charge the ordinary parent edge here. Other references to the same
+        // child add a binding per distinct parent, never a second proof body.
+        if n.parent_node_id
+            .as_deref()
+            .and_then(|id| nodes.get(id))
+            .is_some_and(|p| p.status != "PRUNED")
+        {
+            overhead += BINDING_BYTES + n.node_id.len() as u64;
+        }
+        let shared = active_shared.get(n.node_id.as_str()).into_iter().flatten();
+        let mut seen = HashSet::new();
+        for id in n
+            .depends_on
+            .iter()
+            .map(String::as_str)
+            .chain(shared.copied())
+        {
+            if nodes.get(id).is_some_and(|child| {
+                child.status != "PRUNED"
+                    && child.parent_node_id.as_deref() != Some(n.node_id.as_str())
+            }) && seen.insert(id)
+            {
+                overhead += BINDING_BYTES + id.len() as u64;
+            }
+        }
+    }
+    for name in imports {
+        overhead += "import \n".len() as u64 + name.len() as u64;
+    }
+    let estimated = fragments + overhead;
+    let warning = match estimated {
+        n if n > LIMIT => Some("over_limit"),
+        LIMIT => Some("at_limit"),
+        WARN_AT.. => Some("near_limit"),
+        _ => None,
+    };
+    json!({
+        "limit_bytes": LIMIT,
+        "warn_at_bytes": WARN_AT,
+        "stored_fragment_bytes": fragments,
+        "estimated_source_bytes": estimated,
+        "unfinished_nodes": unfinished,
+        "warning": warning,
+        "estimate_only": true,
+        "uncertainty": "Future proofs are excluded. Formatting, normalization and replanning can change the size. Only final assembly enforces the limit."
+    })
+}
 
 pub(super) fn compute_assemblable_nodes(
     bundle: &TaskOverviewBundle,
@@ -132,12 +215,64 @@ pub(super) fn single_node_solvability(
     }
 }
 
+pub(super) struct OverviewOptions {
+    pub limit: usize,
+    pub offset: usize,
+    pub node_id: Option<String>,
+    pub include_pruned: bool,
+}
+
+impl Default for OverviewOptions {
+    fn default() -> Self {
+        Self {
+            limit: 50,
+            offset: 0,
+            node_id: None,
+            include_pruned: true,
+        }
+    }
+}
+
+const OVERVIEW_COMPILER_SNIPPET_CHARS: usize = 300;
+const OVERVIEW_MAX_COUNTEREXAMPLES_PER_NODE: usize = 5;
+const OVERVIEW_MAX_PROPOSALS: usize = 20;
+const OVERVIEW_PROPOSAL_BODY_PREVIEW_CHARS: usize = 1024;
+
+fn clip_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        text.to_string()
+    } else {
+        let mut out: String = text.chars().take(max_chars).collect();
+        out.push_str("...[truncated]");
+        out
+    }
+}
+
+#[allow(dead_code)]
 pub(super) fn build_task_overview_payload(
+    bundle: &TaskOverviewBundle,
+    evidence: &dyn ImportEvidence,
+    observed_verifier_ready: bool,
+    verification_job_access: &BTreeMap<String, bool>,
+    now: f64,
+) -> Value {
+    build_task_overview_payload_with_options(
+        bundle,
+        evidence,
+        observed_verifier_ready,
+        verification_job_access,
+        now,
+        &OverviewOptions::default(),
+    )
+}
+
+pub(super) fn build_task_overview_payload_with_options(
     bundle: &TaskOverviewBundle,
     evidence: &dyn ImportEvidence,
     _observed_verifier_ready: bool,
     verification_job_access: &BTreeMap<String, bool>,
     now: f64,
+    options: &OverviewOptions,
 ) -> Value {
     let nonce = generate_untrusted_nonce();
     let delimiter = format!("PM_UNTRUSTED_{nonce}");
@@ -292,9 +427,36 @@ pub(super) fn build_task_overview_payload(
         .map(|n| (n.node_id.as_str(), n))
         .collect();
 
-    let nodes_json: Vec<Value> = bundle
+    let nodes_total = bundle.nodes.len();
+    let pruned_nodes_total = pruned.len();
+    let active_nodes_total = nodes_total.saturating_sub(pruned_nodes_total);
+    let filtered_nodes: Vec<&OverviewNodeRecord> = bundle
         .nodes
         .iter()
+        .filter(|n| {
+            if let Some(ref target) = options.node_id {
+                n.node_id == *target
+            } else {
+                options.include_pruned || n.status != "PRUNED"
+            }
+        })
+        .collect();
+    let filtered_nodes_total = filtered_nodes.len();
+    let page_slice = if options.offset >= filtered_nodes_total {
+        &[][..]
+    } else {
+        let end = options
+            .offset
+            .saturating_add(options.limit.max(1))
+            .min(filtered_nodes_total);
+        &filtered_nodes[options.offset..end]
+    };
+    let has_more_nodes = options.offset.saturating_add(page_slice.len()) < filtered_nodes_total;
+    let next_offset = has_more_nodes.then_some(options.offset + page_slice.len());
+
+    let nodes_json: Vec<Value> = page_slice
+        .iter()
+        .copied()
         .map(|n| {
             let leased = n.status == "LEASED";
             let replan_expires_at = if !leased {
@@ -313,15 +475,20 @@ pub(super) fn build_task_overview_payload(
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
             let mut count_counterexamples = Vec::new();
+            let mut count_counterexamples_truncated = false;
             let mut dispositions = BTreeSet::new();
             for row in raw_entries {
                 if let Some(ev) = spotlight_evidence_json(row.count_counterexample.as_deref(), &nonce) {
                     if let Some(disp) = ev.get("disposition").and_then(Value::as_str) {
                         dispositions.insert(disp.to_string());
                     }
-                    if let Some(mut obj) = ev.as_object().cloned() {
-                        obj.insert("failure_id".into(), json!(row.id));
-                        count_counterexamples.push(Value::Object(obj));
+                    if count_counterexamples.len() < OVERVIEW_MAX_COUNTEREXAMPLES_PER_NODE {
+                        if let Some(mut obj) = ev.as_object().cloned() {
+                            obj.insert("failure_id".into(), json!(row.id));
+                            count_counterexamples.push(Value::Object(obj));
+                        }
+                    } else {
+                        count_counterexamples_truncated = true;
                     }
                 }
             }
@@ -332,6 +499,9 @@ pub(super) fn build_task_overview_payload(
                 let ev = spotlight_evidence_json(row.count_counterexample.as_deref(), &nonce);
                 let (job_refs, job_refs_truncated) =
                     verification_job_refs(row, verification_job_access);
+                let compiler_fact = clip_chars(&row.compiler_fact, OVERVIEW_COMPILER_SNIPPET_CHARS);
+                let compiler_digest =
+                    clip_chars(&row.compiler_digest, OVERVIEW_COMPILER_SNIPPET_CHARS);
                 neg_entries.push(json!({
                     "id": row.id,
                     "node_id": row.node_id,
@@ -353,8 +523,8 @@ pub(super) fn build_task_overview_payload(
                         "lean_error_digest": spotlight_untrusted(&row.lean_error_digest, &nonce),
                         "verifiable_fact": spotlight_untrusted(&row.verifiable_fact, &nonce),
                         "recommended_action": spotlight_untrusted(&row.recommended_action, &nonce),
-                        "compiler_fact": spotlight_untrusted(&row.compiler_fact, &nonce),
-                        "compiler_digest": spotlight_untrusted(&row.compiler_digest, &nonce),
+                        "compiler_fact": spotlight_untrusted(&compiler_fact, &nonce),
+                        "compiler_digest": spotlight_untrusted(&compiler_digest, &nonce),
                     },
                 }));
             }
@@ -469,6 +639,9 @@ pub(super) fn build_task_overview_payload(
                 "solvability": node_solvability_json,
                 "solvability_tags": node_solvability.tags,
             });
+            if count_counterexamples_truncated {
+                obj["count_counterexamples_truncated"] = json!(true);
+            }
             if let Some(exp) = replan_expires_at {
                 obj["replan_expires_at"] = json!(exp);
             }
@@ -501,9 +674,12 @@ pub(super) fn build_task_overview_payload(
         })
         .collect();
 
+    let pending_proposals_total = bundle.pending_proposals.len();
+    let pending_proposals_truncated = pending_proposals_total > OVERVIEW_MAX_PROPOSALS;
     let proposals_json: Vec<Value> = bundle
         .pending_proposals
         .iter()
+        .take(OVERVIEW_MAX_PROPOSALS)
         .map(|p| {
             let specs_val = serde_json::from_str::<Value>(&p.child_specs)
                 .unwrap_or_else(|_| Value::Array(Vec::new()));
@@ -543,9 +719,14 @@ pub(super) fn build_task_overview_payload(
                                     Some(s) => s.to_string(),
                                     None => v.to_string(),
                                 };
+                                let bounded = if matches!(key, "glue_proof" | "glue_helpers") {
+                                    clip_chars(&text, OVERVIEW_PROPOSAL_BODY_PREVIEW_CHARS)
+                                } else {
+                                    text
+                                };
                                 child.insert(
                                     key.into(),
-                                    Value::String(spotlight_untrusted(&text, &nonce)),
+                                    Value::String(spotlight_untrusted(&bounded, &nonce)),
                                 );
                             }
                         }
@@ -562,6 +743,10 @@ pub(super) fn build_task_overview_payload(
                 }
             }
             let specs = Value::Array(filtered_specs);
+            let glue_proof_preview =
+                clip_chars(&p.glue_proof, OVERVIEW_PROPOSAL_BODY_PREVIEW_CHARS);
+            let glue_helpers_preview =
+                clip_chars(&p.glue_helpers, OVERVIEW_PROPOSAL_BODY_PREVIEW_CHARS);
             json!({
                 "proposal_id": p.proposal_id,
                 "task_id": p.task_id,
@@ -576,8 +761,10 @@ pub(super) fn build_task_overview_payload(
                 "shared_child_ids": p.shared_child_ids,
                 "child_specs": specs,
                 "glue_check": check_label,
-                "glue_proof": spotlight_untrusted(&p.glue_proof, &nonce),
-                "glue_helpers": spotlight_untrusted(&p.glue_helpers, &nonce),
+                "glue_proof": spotlight_untrusted(&glue_proof_preview, &nonce),
+                "glue_proof_bytes": p.glue_proof.len(),
+                "glue_helpers": spotlight_untrusted(&glue_helpers_preview, &nonce),
+                "glue_helpers_bytes": p.glue_helpers.len(),
                 "rationale": spotlight_untrusted(&p.rationale, &nonce),
                 "target_version": p.target_version,
                 "reviewed_by": p.reviewed_by,
@@ -643,7 +830,7 @@ pub(super) fn build_task_overview_payload(
         })
         .collect();
 
-    json!({
+    let mut overview = json!({
         "task_id": t.task_id,
         "module_name": t.module_name,
         "frozen_statement": t.frozen_statement,
@@ -664,14 +851,28 @@ pub(super) fn build_task_overview_payload(
         "solvability": task_solvability,
         "solvability_tags": task_solvability.tags,
         "nodes": nodes_json,
+        "nodes_total": nodes_total,
+        "active_nodes_total": active_nodes_total,
+        "pruned_nodes_total": pruned_nodes_total,
+        "returned_nodes": page_slice.len(),
+        "offset": options.offset,
+        "limit": options.limit,
+        "has_more": has_more_nodes,
+        "next_offset": next_offset,
         "failure_aggregates": aggregates_json,
         "pending_proposals": proposals_json,
+        "pending_proposals_total": pending_proposals_total,
+        "pending_proposals_truncated": pending_proposals_truncated,
         "recent_notes": notes_json,
         "failure_history": failure_history_json,
         "exploration": exploration,
         "untrusted_data_delimiter": delimiter,
         "peer_policy": PEER_POLICY,
-    })
+    });
+    if t.backend == "lean" {
+        overview["merge_capacity"] = merge_capacity(bundle, &overview_nodes_by_id, &active_shared);
+    }
+    overview
 }
 
 #[cfg(test)]
@@ -701,6 +902,119 @@ mod tests {
         }
     }
 
+    fn node(id: &str, parent: Option<&str>, status: &str, bytes: i64) -> OverviewNodeRecord {
+        OverviewNodeRecord {
+            node_id: id.into(),
+            parent_node_id: parent.map(String::from),
+            status: status.into(),
+            statement: "True".into(),
+            has_assembly_body: matches!(status, "VERIFIED" | "DECOMPOSED"),
+            assembly_fragment_bytes: bytes,
+            ..Default::default()
+        }
+    }
+
+    fn overview(bundle: &TaskOverviewBundle) -> Value {
+        build_task_overview_payload(bundle, &BaseImportsOnly, true, &BTreeMap::new(), 100.0)
+    }
+
+    #[test]
+    fn merge_capacity_warns_without_changing_dispatch_or_readiness() {
+        let mut bundle = sample_bundle("lean");
+        bundle.nodes = vec![
+            node("root", None, "DECOMPOSED", 0),
+            node("open", Some("root"), "OPEN", 0),
+        ];
+        let initial = overview(&bundle);
+        let capacity = &initial["merge_capacity"];
+        let overhead = capacity["estimated_source_bytes"].as_i64().unwrap();
+        let limit = 2 * 1024 * 1024;
+        let warn_at = 1_887_437; // First whole byte at or above 90% of 2 MiB.
+        assert_eq!(capacity["limit_bytes"], limit);
+        assert_eq!(capacity["warn_at_bytes"], warn_at);
+        for (estimated, warning) in [
+            (warn_at - 1, None),
+            (warn_at, Some("near_limit")),
+            (limit - 1, Some("near_limit")),
+            (limit, Some("at_limit")),
+            (limit + 1, Some("over_limit")),
+        ] {
+            bundle.nodes[0].assembly_fragment_bytes = estimated - overhead;
+            let view = overview(&bundle);
+            let c = &view["merge_capacity"];
+            assert_eq!(c["estimated_source_bytes"], estimated);
+            assert_eq!(c["warning"], json!(warning));
+            assert_eq!(c["unfinished_nodes"], 1);
+            assert_eq!(c["estimate_only"], true);
+            assert_eq!(view["dispatch_enabled"], true);
+            assert_eq!(view["solvability"], initial["solvability"]);
+            assert!(view["nodes"][0].get("assembly_fragment_bytes").is_none());
+        }
+    }
+
+    #[test]
+    fn merge_capacity_flags_large_helper_sets_before_the_last_leaf_is_complete() {
+        // #1224: 625 small declarations total 21,140 bytes per completed leaf.
+        let mut bundle = sample_bundle("lean");
+        bundle.nodes = vec![
+            node("root", None, "DECOMPOSED", 10),
+            node("pending", Some("root"), "OPEN", 0),
+        ];
+        for i in 1..=104 {
+            bundle.nodes.push(node(
+                &format!("n{i}"),
+                Some("root"),
+                "VERIFIED",
+                21_140 + 10,
+            ));
+            if i == 96 || i == 104 {
+                let view = overview(&bundle);
+                let c = &view["merge_capacity"];
+                assert_eq!(c["unfinished_nodes"], 1);
+                assert_eq!(
+                    c["warning"],
+                    if i == 96 { "near_limit" } else { "over_limit" }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn merge_capacity_counts_shared_proofs_once_and_tracks_replanning() {
+        let mut bundle = sample_bundle("lean");
+        bundle.nodes = vec![
+            node("root", None, "DECOMPOSED", 10),
+            node("left", Some("root"), "DECOMPOSED", 20),
+            node("right", Some("root"), "DECOMPOSED", 30),
+            node("child", Some("left"), "VERIFIED", 2_100_000),
+        ];
+        bundle.shared_edges.push(("right".into(), "child".into()));
+        let before = overview(&bundle);
+        assert_eq!(before["merge_capacity"]["stored_fragment_bytes"], 2_100_060);
+        assert_eq!(before["merge_capacity"]["warning"], "over_limit");
+
+        // A dependency and a child with the same id emit a single let binding.
+        bundle.nodes[2].depends_on.push("child".into());
+        bundle
+            .nodes
+            .push(node("old", Some("root"), "PRUNED", 9_000_000));
+        bundle.shared_edges.push(("right".into(), "old".into()));
+        assert_eq!(
+            overview(&bundle)["merge_capacity"],
+            before["merge_capacity"]
+        );
+
+        bundle.nodes[3].status = "NEEDS_REPLAN".into();
+        let replanning = overview(&bundle);
+        assert_eq!(replanning["merge_capacity"]["stored_fragment_bytes"], 60);
+        assert_eq!(replanning["merge_capacity"]["unfinished_nodes"], 1);
+        assert!(replanning["merge_capacity"]["warning"].is_null());
+        bundle.nodes[3] = node("child", Some("left"), "VERIFIED", 40);
+        let after = overview(&bundle);
+        assert_eq!(after["merge_capacity"]["stored_fragment_bytes"], 100);
+        assert_eq!(after["merge_capacity"]["unfinished_nodes"], 0);
+    }
+
     #[test]
     fn overview_uses_backend_check_label() {
         let access = BTreeMap::new();
@@ -716,6 +1030,7 @@ mod tests {
             "MOCK_CHECKED"
         );
         assert!(mock_overview.get("grh_support").is_none());
+        assert!(mock_overview.get("merge_capacity").is_none());
 
         let lean_overview = build_task_overview_payload(
             &sample_bundle("lean"),
@@ -729,5 +1044,72 @@ mod tests {
             "LEAN_CHECKED"
         );
         assert!(lean_overview.get("grh_support").is_none());
+    }
+
+    #[test]
+    fn overview_pagination_clips_negative_cache_proposals_and_pruned_nodes() {
+        let mut bundle = sample_bundle("lean");
+        bundle.nodes = vec![
+            node("root", None, "DECOMPOSED", 10),
+            node("n1", Some("root"), "OPEN", 0),
+            node("n2", Some("root"), "OPEN", 0),
+            node("old-pruned", Some("root"), "PRUNED", 0),
+        ];
+        bundle.negative_cache.push(OverviewNegativeCacheRecord {
+            id: 1,
+            node_id: "n1".into(),
+            version: 1,
+            failure_class: "syntax".into(),
+            strategy_fingerprint: "fp".into(),
+            tried_approach: "try".into(),
+            lean_error_digest: "d".into(),
+            verifiable_fact: "f".into(),
+            recommended_action: "a".into(),
+            model_family: "m".into(),
+            member_key: "ada".into(),
+            compiler_fact: "x".repeat(600),
+            compiler_digest: "y".repeat(600),
+            count_counterexample: None,
+        });
+        bundle.pending_proposals[0].glue_proof = "p".repeat(2048);
+        bundle.pending_proposals[0].glue_helpers = "h".repeat(2048);
+
+        let access = BTreeMap::new();
+        let view = build_task_overview_payload_with_options(
+            &bundle,
+            &BaseImportsOnly,
+            true,
+            &access,
+            100.0,
+            &OverviewOptions {
+                limit: 2,
+                offset: 0,
+                node_id: None,
+                include_pruned: false,
+            },
+        );
+        assert_eq!(view["nodes"].as_array().unwrap().len(), 2);
+        assert_eq!(view["active_nodes_total"], 3);
+        assert_eq!(view["pruned_nodes_total"], 1);
+        assert_eq!(view["has_more"], true);
+        let nc = &view["nodes"][1]["negative_cache"][0]["[AGENT-HYPOTHESIS]"];
+        assert!(nc["compiler_fact"]
+            .as_str()
+            .unwrap()
+            .contains("...[truncated]"));
+        assert!(nc["compiler_digest"]
+            .as_str()
+            .unwrap()
+            .contains("...[truncated]"));
+        let prop = &view["pending_proposals"][0];
+        assert!(prop["glue_proof"]
+            .as_str()
+            .unwrap()
+            .contains("...[truncated]"));
+        assert_eq!(prop["glue_proof_bytes"], 2048);
+        assert!(prop["glue_helpers"]
+            .as_str()
+            .unwrap()
+            .contains("...[truncated]"));
     }
 }

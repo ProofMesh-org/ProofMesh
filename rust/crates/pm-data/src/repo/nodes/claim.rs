@@ -103,13 +103,35 @@ pub(super) fn compute_checkpoint_keep_lease_expiry(
     next_expiry
 }
 
+pub(super) fn task_permits_claim(
+    status: &str,
+    dispatch_enabled: i32,
+    planner_override: bool,
+) -> bool {
+    status == "ACTIVE" && (planner_override || dispatch_enabled != 0)
+}
+
+pub(super) async fn dependencies_ready(
+    db: &mut sqlx::PgConnection,
+    depends_on: &[String],
+) -> Result<bool, DataError> {
+    if depends_on.is_empty() {
+        return Ok(true);
+    }
+    let unsatisfied: i64 = sqlx::query_scalar(COUNT_UNSATISFIED_DEPS)
+        .bind(depends_on)
+        .fetch_one(db)
+        .await?;
+    Ok(unsatisfied == 0)
+}
+
 pub(super) fn task_matches_claim_policy(
     task_status: &str,
     dispatch_enabled: i32,
     tags_raw: &str,
     required_tags: &[String],
 ) -> Result<bool, DataError> {
-    if task_status != "ACTIVE" || dispatch_enabled == 0 {
+    if !task_permits_claim(task_status, dispatch_enabled, false) {
         return Ok(false);
     }
     if required_tags.is_empty() {
@@ -176,7 +198,7 @@ pub(super) async fn claim_node(
             policy.mode
         )));
     }
-    if task_status != "ACTIVE" || (!req.planner_override && dispatch_enabled == 0) {
+    if !task_permits_claim(&task_status, dispatch_enabled, req.planner_override) {
         return Err(DataError::Conflict(
             "task dispatch is disabled or paused".into(),
         ));
@@ -231,16 +253,10 @@ pub(super) async fn claim_node(
         ));
     }
 
-    if !depends_on.is_empty() {
-        let unverified_deps: i64 = sqlx::query_scalar(COUNT_UNSATISFIED_DEPS)
-            .bind(&depends_on)
-            .fetch_one(&mut *tx)
-            .await?;
-        if unverified_deps > 0 {
-            return Err(DataError::Conflict(
-                "node dependencies are not yet verified or decomposed".into(),
-            ));
-        }
+    if !dependencies_ready(&mut tx, &depends_on).await? {
+        return Err(DataError::Conflict(
+            "node dependencies are not yet verified or decomposed".into(),
+        ));
     }
 
     if expired_lease {

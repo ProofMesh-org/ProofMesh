@@ -97,6 +97,11 @@ impl<R, S> RegistryService<R, S> {
         self
     }
 
+    pub(crate) fn with_private_live_cache_ttl(mut self, ttl: Duration) -> Self {
+        self.live_coalescer = Arc::new(InFlightLiveCoalescer::with_ttl(ttl));
+        self
+    }
+
     #[cfg(test)]
     pub(crate) fn live_in_flight_len(&self) -> usize {
         self.live_coalescer.in_flight_len()

@@ -21,6 +21,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Barrier;
 
+#[path = "pg_queue_integration/external_job_storage.rs"]
+mod external_job_storage;
 #[path = "common/test_schema.rs"]
 mod test_schema;
 
@@ -34,6 +36,9 @@ fn test_dsn() -> Option<String> {
         _ => None,
     }
 }
+
+#[path = "pg_queue_integration/reclaim.rs"]
+mod reclaim;
 
 #[tokio::test]
 async fn reclaimer_reopens_expired_node_leases_and_enforces_single_leader() {

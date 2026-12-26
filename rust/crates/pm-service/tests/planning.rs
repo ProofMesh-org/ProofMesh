@@ -94,6 +94,9 @@ by
     assert_eq!(draft.kind, "decomposition");
     assert_eq!(draft.evidence_level, "planning_draft");
     assert_eq!(draft.verification_status, "unverified");
+    let content: serde_json::Value = serde_json::from_str(&draft.content).unwrap();
+    assert_eq!(content["glue"].as_str(), draft.glue.as_deref());
+    assert!(content.get("glue_proof").is_none());
     assert_eq!(draft.children.len(), 2);
     assert_eq!(draft.children[0].node_id, "sample_gap_1");
     assert_eq!(draft.children[1].node_id, "sample_gap_2");

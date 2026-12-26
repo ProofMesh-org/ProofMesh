@@ -113,6 +113,8 @@ FROM tasks
 WHERE task_id = $1
 FOR SHARE";
 
+// Older links can point across tasks. Probe both parent indexes (0042)
+// without restricting children or edges to the locked parent's task.
 pub(super) const HAS_ACTIVE_CHILD: &str = "
 SELECT EXISTS(
     SELECT 1 FROM nodes
@@ -238,6 +240,7 @@ pub(super) const SELECT_LATEST_SUBMISSION_ATTEMPT: &str = "
 SELECT status AS state, COALESCE(pm_json_text(result_json, '$.error'), '') AS error
 FROM external_verification_jobs
 WHERE node_id = $1 AND agent_id = $2
+  AND operation NOT IN ('propose_replan', 'replan_node')
 ORDER BY updated_at DESC
 LIMIT 1";
 

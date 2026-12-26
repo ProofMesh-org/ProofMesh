@@ -10,6 +10,9 @@ use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+#[path = "pg_mcp_list_tasks/dispatch_claim.rs"]
+mod dispatch_claim;
+
 struct Cleanup {
     admin: PgPoolHandle,
     schema: String,
@@ -82,7 +85,7 @@ async fn corrupt_task_json_from_postgres_reaches_native_list_tasks_as_internal_e
     let outcome = service
         .dispatch(
             &session,
-            &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_tasks","arguments":{}}}),
+            &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_work","arguments":{"view":"tasks"}}}),
             1_700_000_000.0,
         )
         .await;
@@ -122,8 +125,9 @@ async fn native_create_rejects_unchecked_preludes_and_stores_blanks_as_empty() {
             "id": 1,
             "method": "tools/call",
             "params": {
-                "name": "create_task",
+                "name": "manage_task",
                 "arguments": {
+                    "action": "create",
                     "task_id": "L-share",
                     "root_node_id": "root_share",
                     "module_name": "Demo.Prelude",
@@ -237,8 +241,6 @@ async fn member_model_tier_controls_both_claim_paths() {
             }
             Ok(serde_json::from_str::<Value>(text).unwrap())
         };
-        let lookup = call("get_model_tiers", json!({})).await.unwrap();
-        assert_eq!(lookup["classification"], expected);
         let direct = call(
             "claim_node",
             json!({"node_id":"direct","available_minutes":60,"max_verify_attempts":4}),
@@ -307,8 +309,10 @@ async fn dispatch_queue_honours_typed_limits_text_clients_and_task_tags() {
     });
     let call = async |mut args: serde_json::Value| {
         args["model_id"] = json!("gpt-6.2-astra");
+        let mut arguments = args;
+        arguments["view"] = json!("dispatch_queue");
         let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
-            "params":{"name":"get_dispatch_queue","arguments":args}});
+            "params":{"name":"list_work","arguments":arguments}});
         let McpOutcome::Reply(response) =
             service.dispatch(&session, &request, 1_700_000_000.).await
         else {
@@ -430,10 +434,8 @@ async fn replan_requires_checked_glue_and_rejects_repeated_reviews() {
     sqlx::query("INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend) VALUES ('r','Demo.Plan','True','[]','lean')").execute(pool.pool()).await.unwrap();
     sqlx::query("INSERT INTO nodes(task_id,node_id,status,statement,imports) VALUES ('r','n','OPEN','True','[]')").execute(pool.pool()).await.unwrap();
 
-    // MCP-level regression checks: validation errors never mask as "internal_error",
-    // propose_replan requires a configured external verifier, publish_global_notice
-    // enforces scheduling/secret invariants, and replan_node rejects keep_children
-    // & externally shared descendants.
+    // Proposals require an external verifier. Retired tools return JSON-RPC errors,
+    // while canonical replan requests expose validation failures as tool errors.
     let planner = Arc::new(RepositoryPlannerTools::new(repo.clone(), "lean"));
     let service = McpService::new(
         repo.clone(),
@@ -455,8 +457,9 @@ async fn replan_requires_checked_glue_and_rejects_repeated_reviews() {
     };
 
     let propose_err = call_mcp(
-        "propose_replan",
+        "replan_node",
         json!({
+            "action": "propose",
             "target_node_id": "n",
             "child_specs": [{"node_id": "n_c1", "statement": "True"}],
             "glue_proof": "exact n_c1",
@@ -518,23 +521,29 @@ async fn replan_requires_checked_glue_and_rejects_repeated_reviews() {
             .unwrap();
     assert_eq!(row.0, "REJECTED");
     assert_eq!(winner.reviewed_by, row.1);
+    let retired_call = async |name: &str, args: serde_json::Value| {
+        let req = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":name,"arguments":args}});
+        let McpOutcome::Reply(resp) = service.dispatch(&admin, &req, 100.).await else {
+            panic!("expected native MCP reply")
+        };
+        resp
+    };
     let secret = format!("pmi_{}", "a".repeat(24));
     for bad in [
         json!({"request_key":"k1","body":"pause","audience":"human","action":"pause"}),
         json!({"request_key":"k2","body":"pause","audience":"agent","action":"pause","task_id":"r"}),
         json!({"request_key":"k3","body":secret,"audience":"agent"}),
     ] {
-        let res = call_mcp("publish_global_notice", bad.clone()).await;
-        assert_eq!(res["isError"], true, "{bad} => {res}");
-        assert_ne!(res["content"][0]["text"], "internal_error", "{res}");
+        let res = retired_call("publish_global_notice", bad.clone()).await;
+        assert_eq!(res["error"]["code"], -32602, "{bad} => {res}");
     }
-    let bad_rev = call_mcp(
+    let bad_rev = retired_call(
         "review_replan_proposal",
         json!({"proposal_id":"p","decision":"maybe"}),
     )
     .await;
-    assert_eq!(bad_rev["isError"], true, "{bad_rev}");
-    assert_ne!(bad_rev["content"][0]["text"], "internal_error", "{bad_rev}");
+    assert_eq!(bad_rev["error"]["code"], -32602, "{bad_rev}");
 
     sqlx::query(
         "INSERT INTO nodes(task_id,node_id,parent_node_id,status,statement,imports) VALUES
