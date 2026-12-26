@@ -21,23 +21,27 @@ jobs:
       verifier: ${{ steps.plan.outputs.verifier }}
       image: ${{ steps.plan.outputs.image }}
       version: ${{ steps.plan.outputs.version }}
-      new_image: ${{ steps.plan.outputs.new_image }}
+      new_image: ${{ steps.image.outputs.new_image }}
+      image_digest: ${{ steps.image.outputs.image_digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
       - id: plan
-        env:
-          BEFORE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
           set -euo pipefail
           python3 deploy/production/plan.py >> "$GITHUB_OUTPUT"
-          if git diff --quiet "$BEFORE" HEAD -- deploy/verifier/release-tag; then
-            echo 'new_image=false' >> "$GITHUB_OUTPUT"
-          else
-            echo 'new_image=true' >> "$GITHUB_OUTPUT"
-          fi
+      - id: image
+        name: Check the last release and the reviewed participant image
+        env:
+          IMAGE: ${{ steps.plan.outputs.image }}
+        run: |
+          set -euo pipefail
+          source deploy/production/image.sh
+          export DOCKER_CONFIG="$RUNNER_TEMP/production-anonymous"
+          mkdir "$DOCKER_CONFIG"
+          plan_image "$IMAGE" >> "$GITHUB_OUTPUT"
       - name: Refuse version reuse or downgrade
         env:
           VERSION: ${{ steps.plan.outputs.version }}
@@ -155,6 +159,7 @@ jobs:
         env:
           IMAGE: ${{ needs.plan.outputs.image }}
           NEW_IMAGE: ${{ needs.plan.outputs.new_image }}
+          IMAGE_DIGEST: ${{ needs.plan.outputs.image_digest }}
           CC_aarch64_unknown_linux_musl: musl-gcc
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
         run: |
@@ -189,6 +194,8 @@ jobs:
               --build-arg "PROJECT_REVISION=$project_rev" \
               -t "$IMAGE" -f deploy/verifier/Dockerfile candidate/docker-worker
           else
+            [[ "$NEW_IMAGE" == false && "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+            IMAGE="${IMAGE%:*}@$IMAGE_DIGEST"
             docker pull "$IMAGE"
           fi
           host=candidate/bin/pm-host
@@ -235,6 +242,7 @@ jobs:
       VERSION: ${{ needs.plan.outputs.version }}
       IMAGE: ${{ needs.plan.outputs.image }}
       NEW_IMAGE: ${{ needs.plan.outputs.new_image }}
+      IMAGE_DIGEST: ${{ needs.plan.outputs.image_digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

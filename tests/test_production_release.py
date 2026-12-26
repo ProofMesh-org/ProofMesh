@@ -90,6 +90,165 @@ def test_production_contract():
     assert "release-gate" in jobs["publish"]["needs"]
     assert set(jobs["release-gate"]["needs"]) == {"core", "rust", "integration", "web"}
     assert set(jobs["integration"]["needs"]) == {"plan", "host", "client"}
+    assert jobs["plan"]["outputs"]["image_digest"] == "${{ steps.image.outputs.image_digest }}"
+    integration = next(s for s in jobs["integration"]["steps"] if "NEW_IMAGE" in s.get("env", {}))
+    for env in (integration["env"], jobs["publish"]["env"]):
+        assert env["NEW_IMAGE"] == "${{ needs.plan.outputs.new_image }}"
+        assert env["IMAGE_DIGEST"] == "${{ needs.plan.outputs.image_digest }}"
+    assert 'IMAGE="${IMAGE%:*}@$IMAGE_DIGEST"' in integration["run"]
+
+
+@pytest.fixture
+def participant_image(tmp_path):
+    """A bumps the image, B changes only README. No network or Docker daemon."""
+    if not shutil.which("jq"):
+        pytest.skip("jq is required on production runners")
+    env = {
+        "HOME": str(tmp_path), "PATH": os.environ["PATH"], "RUNNER_TEMP": str(tmp_path),
+        "GITHUB_OUTPUT": "/dev/stdout", "DIGEST": "sha256:" + "a" * 64,
+    }
+    registry = "ghcr.io/proofmesh-org/proofmesh-verifier:"
+    old, new = "participant-v3.99.1", "participant-v3.99.2"
+    env["IMAGE"] = registry + new
+
+    def git(*args):
+        return subprocess.check_output(
+            ["git", "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", *args],
+            cwd=tmp_path, env=env, text=True,
+        ).strip()
+
+    def commit(name):
+        git("add", ".")
+        git("commit", "-qm", name)
+        return git("rev-parse", "HEAD")
+
+    git("init", "-q")
+    deploy = tmp_path / "deploy"
+    (deploy / "production").mkdir(parents=True)
+    (deploy / "verifier").mkdir()
+    shutil.copy(ROOT / "deploy/production/image.sh", deploy / "production/image.sh")
+    (deploy / "production/release.json").write_text(json.dumps({
+        "verifier": "b" * 40, "goldbach_baseline": {"commit": "c" * 40},
+    }))
+    tag = deploy / "verifier/release-tag"
+    tag.write_text(old)
+    before = commit("released")
+    tag.write_text(new)
+    a = commit("A")
+    (tmp_path / "README").write_text("unrelated")
+    b = commit("B")
+    env.update(GITHUB_SHA=b, PREVIOUS=before, REVISION=a, IMAGE_DIGEST=env["DIGEST"])
+
+    def run(script, *, published=False, drift=None, own=False, **overrides):
+        if drift:
+            (deploy / drift).write_text('{"verifier":"different"}')
+            env["GITHUB_SHA"] = commit("C")
+        if own:
+            overrides["REVISION"] = env["GITHUB_SHA"]
+        receipt = json.dumps({
+            "engine": a if published else before, "image": registry + (new if published else old),
+            "digest": env["DIGEST"],
+        })
+        return subprocess.run(
+            ["bash", "-c", r'''
+                set -euo pipefail
+                curl() {
+                  [[ "$*" == *"/releases/latest/download/release.json" ]] || exit 20
+                  echo "$RECEIPT"
+                  return "${CURL_RC:-0}"
+                }
+                require_tip() { echo checked > tip-check; }
+                docker() {
+                  if [[ "$1 $2" == "buildx build" ]]; then
+                    echo "$*" >> push-attempt
+                    while [[ "$1" != --metadata-file ]]; do shift; done
+                    jq -n --arg d "${BUILT_DIGEST:-$DIGEST}" '{"containerimage.digest": $d}' > "$2"
+                    return
+                  fi
+                  [[ "$1 $2 $3" == "buildx imagetools inspect" ]] || exit 21
+                  if [[ "$4" == "$IMAGE" ]]; then
+                    if [[ -n "${ERROR:-}" && ! -f push-attempt ]]; then echo "$ERROR" >&2; return 1; fi
+                    echo "$DIGEST"
+                  elif [[ "$4" != "${IMAGE%:*}@$DIGEST" ]]; then
+                    exit 22
+                  elif [[ "$5" == --raw ]]; then
+                    jq -n --arg arch "${ARM:-arm64}" '{manifests: (["amd64",$arch] | map({platform:{os:"linux",architecture:.}}))}'
+                  else
+                    jq -n --arg x "$REVISION" --arg y "${ARM_REV-$REVISION}" '
+                      def config($rev): {config:{Labels:{"org.opencontainers.image.revision":$rev}}};
+                      {"linux/amd64": config($x), "linux/arm64": config($y)}'
+                  fi
+                }
+            ''' + script],
+            cwd=tmp_path, env=dict(env, RECEIPT=receipt, **overrides), text=True, capture_output=True,
+        )
+
+    return run, env
+
+
+@linux
+@pytest.mark.parametrize(("inputs", "decision"), [
+    ({"ERROR": "ERROR: manifest unknown: manifest unknown"}, "build"),
+    ({"ERROR": "ERROR: ghcr.io/proofmesh-org/proofmesh-verifier:participant-v3.99.2: not found"}, "build"),
+    ({"published": True}, "reuse"),
+    ({}, "reuse"),  # A pushed, but did not finish publishing its receipt.
+    ({"drift": "verifier/Dockerfile"}, "stop"),
+    ({"drift": "production/release.json"}, "stop"),
+    ({"published": True, "ERROR": "MANIFEST_UNKNOWN"}, "stop"),
+    ({"published": True, "DIGEST": "sha256:" + "f" * 64}, "stop"),
+    ({"ERROR": "ERROR: lookup ghcr.io: host not found"}, "stop"),
+    ({"ERROR": "ERROR: denied: not found"}, "stop"),
+    ({"ERROR": "ERROR: context deadline exceeded"}, "stop"),
+    ({"CURL_RC": "28"}, "stop"),
+    ({"DIGEST": "bad"}, "stop"),
+    ({"ARM": "amd64"}, "stop"),
+    ({"ARM_REV": "f" * 40}, "stop"),
+    ({"ARM_REV": ""}, "stop"),
+    ({"REVISION": "0" * 40}, "stop"),
+])
+def test_production_image_plan(participant_image, inputs, decision):
+    run, env = participant_image
+    workflow = yaml.load((ROOT / ".github/workflows/production.yml").read_text(), Loader=yaml.BaseLoader)
+    step = next(s for s in workflow["jobs"]["plan"]["steps"] if s.get("id") == "image")
+    assert step["env"] == {"IMAGE": "${{ steps.plan.outputs.image }}"}
+    result = run(step["run"], **inputs)
+    if decision == "stop":
+        assert result.returncode != 0 and not result.stdout, result
+    else:
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.splitlines() == (
+            ["new_image=true"] if decision == "build" else ["new_image=false", "image_digest=" + env["DIGEST"]]
+        )
+
+
+@linux
+@pytest.mark.parametrize(("inputs", "built", "ok"), [
+    ({"NEW_IMAGE": "false"}, False, True),
+    ({"NEW_IMAGE": "false", "IMAGE_DIGEST": "sha256:" + "f" * 64}, False, False),
+    ({"NEW_IMAGE": "true", "ERROR": "timeout: not found"}, False, False),
+    ({"NEW_IMAGE": "true"}, False, False),  # Tag appeared after planning, from another revision.
+    ({"NEW_IMAGE": "true", "own": True}, False, True),
+    ({"NEW_IMAGE": "true", "own": True, "ARM_REV": "d" * 40}, False, False),
+    ({"NEW_IMAGE": "true", "own": True, "ERROR": "MANIFEST_UNKNOWN"}, True, True),
+    ({"NEW_IMAGE": "true", "own": True, "ERROR": "MANIFEST_UNKNOWN", "BUILT_DIGEST": "sha256:" + "e" * 64},
+     True, False),
+])
+def test_production_image_publish_recheck(participant_image, tmp_path, inputs, built, ok):
+    run, env = participant_image
+    publish = (ROOT / "deploy/production/publish.sh").read_text()
+    check = publish[publish.index("source deploy/production/image.sh"):publish.index("jq --arg engine")]
+    for rel in ("worker/pm-worker", "candidate/production-worker-arm64/pm-worker", "deploy/verifier/participant-entrypoint.sh"):
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("fixture")
+    result = run('work="$RUNNER_TEMP"\nstage="$RUNNER_TEMP"\nprevious="$PREVIOUS"\n' + check, **inputs)
+    assert (result.returncode == 0) == ok, result
+    push = tmp_path / "push-attempt"
+    assert push.exists() == built
+    if built:
+        assert (tmp_path / "tip-check").exists()
+        assert "--platform linux/amd64,linux/arm64" in push.read_text()
+        assert f"-t {env['IMAGE']} --push" in push.read_text()
 
 
 def test_plan_check_bom_rejects_drift(tmp_path):

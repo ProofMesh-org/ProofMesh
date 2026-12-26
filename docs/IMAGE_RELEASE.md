@@ -28,7 +28,7 @@ DEV 通道默认只验收。维护者确认预发发布窗口后，可将仓库 
 
 ### 正式通道
 
-发布版本随 `deploy/verifier/release-tag` 一同审查。`production.yml` 仅在该文件变更进入 `main` 时自动构建并推送新的不可变标签；未变更时复用已有镜像。手动 `workflow_dispatch` 限定在默认分支，`version_tag` 必须与 `deploy/verifier/release-tag` 及 `deploy/verifier/compose.yml` 一致，绝不覆盖已存在的不可变标签（旧 `:participant-v1` 渠道已按 DEC-29 退役，`:participant-v3` 为唯一参与者通道）。
+发布版本随 `deploy/verifier/release-tag` 一同审查。`production.yml` 核对最近一次正式发布的回执和目标标签，确认新标签缺失才安排构建。复用镜像时按索引摘要验收双架构，发布前再次核对。查询异常或回执摘要不符时停止。手动 `workflow_dispatch` 限定在默认分支，`version_tag` 必须与 `deploy/verifier/release-tag` 及 `deploy/verifier/compose.yml` 一致，绝不覆盖已存在的不可变标签（旧 `:participant-v1` 渠道已按 DEC-29 退役，`:participant-v3` 为唯一参与者通道）。
 
 若 `production.yml` 已先一步推送同源不可变标签，在 `main` 上手动触发 `participant-v3.yml` 会以只读方式核验双架构索引、一致的 40 位 `org.opencontainers.image.revision`（须为当前 `main` 祖先且 4 个镜像输入文件无差异），通过后直接回读 digest 交给 `promote-stable` 提升稳定别名。更换镜像时同步更新 Client 安装资源中的 Compose 版本。
 
