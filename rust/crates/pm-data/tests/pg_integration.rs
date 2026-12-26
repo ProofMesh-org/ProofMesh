@@ -487,7 +487,14 @@ async fn read_every_hot_path(repo: &PgRepositories) {
     assert!(public.task_failures.is_empty());
     assert!(!private.task_failures["t"].is_empty());
     assert_eq!(public.task_nodes, private.task_nodes);
-    assert_eq!(private.task_nodes["t"], nodes);
+    assert!(private.task_nodes["t"]
+        .iter()
+        .all(|n| n.statement.is_empty()));
+    let mut expected_live_nodes = nodes.clone();
+    for node in &mut expected_live_nodes {
+        node.statement.clear();
+    }
+    assert_eq!(private.task_nodes["t"], expected_live_nodes);
     assert_eq!(
         repo.cluster_live_snapshot(100., 10.)
             .await

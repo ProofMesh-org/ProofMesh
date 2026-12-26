@@ -31,8 +31,19 @@ pub trait ExternalVerifierRepository: Send + Sync {
         shared_child_ids: &[String],
     ) -> Result<Option<DecompositionVerificationContext>, DataError>;
 
-    async fn preflight_replan(&self, _req: &ReplanPreflightRequest) -> Result<(), DataError> {
-        Ok(())
+    async fn preflight_replan(
+        &self,
+        _req: &ReplanPreflightRequest,
+    ) -> Result<Vec<String>, DataError> {
+        Ok(Vec::new())
+    }
+
+    async fn task_other_fragment_bytes(
+        &self,
+        _task_id: &str,
+        _exclude_node_ids: &[String],
+    ) -> Result<usize, DataError> {
+        Ok(0)
     }
 
     /// Resolve the current attempt after the original implicit job has failed
@@ -249,7 +260,44 @@ impl ExternalVerifierRepository for PgRepositories {
         helpers::load_decomposition_verification_context(self, node_id, shared_child_ids).await
     }
 
-    async fn preflight_replan(&self, req: &ReplanPreflightRequest) -> Result<(), DataError> {
+    async fn task_other_fragment_bytes(
+        &self,
+        task_id: &str,
+        exclude_node_ids: &[String],
+    ) -> Result<usize, DataError> {
+        let mut tx = self.pool.begin_read_only().await?;
+        let bytes: i64 = sqlx::query_scalar(
+            "SELECT (
+                 octet_length(t.shared_prelude)::bigint
+                 + octet_length(t.frozen_statement)::bigint
+                 + COALESCE((
+                     SELECT SUM(
+                         octet_length(n.statement)::bigint
+                         + COALESCE(octet_length(CASE WHEN n.status = 'VERIFIED' THEN n.verified_body ELSE n.glue_proof END), 0)
+                         + octet_length(CASE WHEN n.status = 'VERIFIED' THEN n.verified_helpers ELSE n.glue_helpers END)
+                     )
+                     FROM nodes n
+                     WHERE n.task_id = t.task_id
+                       AND n.status IN ('VERIFIED', 'DECOMPOSED')
+                       AND NOT (n.node_id = ANY($2))
+                 ), 0)
+             )::bigint
+             FROM tasks t
+             WHERE t.task_id = $1",
+        )
+        .bind(task_id)
+        .bind(exclude_node_ids)
+        .fetch_optional(&mut *tx)
+        .await?
+        .unwrap_or(0);
+        tx.commit().await?;
+        Ok(bytes.max(0) as usize)
+    }
+
+    async fn preflight_replan(
+        &self,
+        req: &ReplanPreflightRequest,
+    ) -> Result<Vec<String>, DataError> {
         super::planner::replanning::dag::preflight_replan_structure(self, req).await
     }
 

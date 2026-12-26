@@ -313,6 +313,7 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
                 "task_id":bounded(512), "node_id":entity_id(),
                 "limit":{"type":"integer","minimum":1,"maximum":200,"default":50},
                 "offset":{"type":"integer","minimum":0,"default":0},
+                "include_pruned":{"type":"boolean","default":false},
                 "since_change":{"type":"integer","minimum":0},
                 "version":positive_id(),
                 "failure_class":{"type":"string","enum":FAILURE_CLASSES},

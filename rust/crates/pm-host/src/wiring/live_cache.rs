@@ -206,20 +206,29 @@ impl Drop for FlightGuard<'_> {
     }
 }
 
-/// Zero-TTL in-flight singleflight coalescer for authenticated `/api/cluster/live`.
-///
-/// Concurrent callers sharing the exact [`LiveCoalesceKey`] share a single
-/// database projection and a single JSON serialization (`LiveResponse::shared`).
-/// The key is detached from the map immediately upon completion (zero post-load
-/// staleness) and automatically cleaned up if all waiters cancel or drop.
+const MAX_PRIVATE_LIVE_CACHE_ENTRIES: usize = 64;
+
+/// Singleflight coalescer with optional short TTL caching for authenticated
+/// `/api/cluster/live`, strictly partitioned by [`LiveCoalesceKey`].
 #[derive(Default)]
 pub(crate) struct InFlightLiveCoalescer {
+    ttl: Duration,
     flights: Mutex<HashMap<LiveCoalesceKey, Weak<Flight>>>,
+    cached: Mutex<HashMap<LiveCoalesceKey, (Instant, LiveResponse)>>,
 }
 
 impl InFlightLiveCoalescer {
+    pub(crate) fn with_ttl(ttl: Duration) -> Self {
+        Self {
+            ttl,
+            flights: Mutex::new(HashMap::new()),
+            cached: Mutex::new(HashMap::new()),
+        }
+    }
+
     pub(crate) fn invalidate(&self) {
         self.flights.lock().expect("live singleflight").clear();
+        self.cached.lock().expect("live private cache").clear();
     }
 
     fn detach_if_same(&self, key: &LiveCoalesceKey, flight: &Arc<Flight>) {
@@ -241,6 +250,18 @@ impl InFlightLiveCoalescer {
         key: LiveCoalesceKey,
         load: impl Future<Output = Result<LiveSnapshot, DomainError>>,
     ) -> Result<(LiveResponse, bool), DomainError> {
+        if !self.ttl.is_zero() {
+            let mut cached = self
+                .cached
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some((completed, response)) = cached.get(&key) {
+                if completed.elapsed() < self.ttl {
+                    return Ok((response.clone(), true));
+                }
+                cached.remove(&key);
+            }
+        }
         let flight = {
             let mut flights = self
                 .flights
@@ -266,9 +287,30 @@ impl InFlightLiveCoalescer {
             .get_or_init(|| async {
                 hit = false;
                 let value = load.await.and_then(LiveResponse::shared);
-                // Detach synchronously right before OnceCell stores the value so
-                // any request arriving after completion starts a fresh load, while
-                // all waiters already attached to `guard.flight` receive `value`.
+                if !self.ttl.is_zero() {
+                    if let Ok(ref response) = value {
+                        let mut cached = self
+                            .cached
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if cached.len() >= MAX_PRIVATE_LIVE_CACHE_ENTRIES
+                            && !cached.contains_key(&guard.key)
+                        {
+                            let ttl = self.ttl;
+                            cached.retain(|_, (ts, _)| ts.elapsed() < ttl);
+                            if cached.len() >= MAX_PRIVATE_LIVE_CACHE_ENTRIES {
+                                if let Some(oldest) = cached
+                                    .iter()
+                                    .min_by_key(|(_, (ts, _))| *ts)
+                                    .map(|(k, _)| k.clone())
+                                {
+                                    cached.remove(&oldest);
+                                }
+                            }
+                        }
+                        cached.insert(guard.key.clone(), (Instant::now(), response.clone()));
+                    }
+                }
                 self.detach_if_same(&guard.key, &guard.flight);
                 value
             })

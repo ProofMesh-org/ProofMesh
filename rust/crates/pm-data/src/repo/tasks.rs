@@ -380,9 +380,26 @@ pub(super) async fn summaries(
     now: f64,
     filter: &TaskListFilter,
 ) -> Result<Vec<TaskSummaryRecord>, DataError> {
-    let query = sqlx::query(SUMMARIES)
-        .bind(now)
-        .bind(&filter.managed_member);
+    run_summaries(db, now, filter, SUMMARIES).await
+}
+
+/// Fast summary query for `/api/cluster/live` which does not expose
+/// `recent_activity_at` and therefore avoids scanning `task_notes`,
+/// `contribution_sessions`, `dispatch_events`, and `external_verification_jobs`.
+pub(super) async fn summaries_for_live(
+    db: &mut PgConnection,
+    now: f64,
+) -> Result<Vec<TaskSummaryRecord>, DataError> {
+    run_summaries(db, now, &TaskListFilter::default(), SUMMARIES_LIVE).await
+}
+
+async fn run_summaries(
+    db: &mut PgConnection,
+    now: f64,
+    filter: &TaskListFilter,
+    sql: &str,
+) -> Result<Vec<TaskSummaryRecord>, DataError> {
+    let query = sqlx::query(sql).bind(now).bind(&filter.managed_member);
     let rows = query.fetch_all(db).await.map_err(|e| match &e {
         sqlx::Error::Database(db) if matches!(db.code().as_deref(), Some("22P02" | "22023")) => {
             // Corrupt task JSON (tags / co_planners) reaches workbench and the
@@ -424,10 +441,7 @@ pub(super) async fn task_details(
     if !open_tasks.is_empty() {
         for node in list::<NodeSummaryRecord>(
             db,
-            sqlx::query(NODES)
-                .bind(now)
-                .bind(open_tasks)
-                .bind(matches!(view, TaskDetails::Live { .. })),
+            sqlx::query(NODES).bind(now).bind(open_tasks).bind(false),
         )
         .await?
         {
@@ -510,7 +524,7 @@ WITH active AS (
         count(*) FILTER (WHERE n.dispatch_paused = 1 AND n.status IN ('OPEN','LEASED','NEEDS_REPLAN')) AS paused_count
     FROM tasks t LEFT JOIN active n USING(task_id)
     LEFT JOIN parents p ON p.task_id = n.task_id AND p.parent_node_id = n.node_id
-    WHERE $2::text IS NULL OR t.owner_planner = $2 OR EXISTS (
+    WHERE $2::text IS NULL OR t.owner_planner IS NULL OR t.owner_planner = $2 OR EXISTS (
         SELECT 1 FROM jsonb_array_elements_text(
             CASE WHEN jsonb_typeof(pm_json_extract_jsonb(t.co_planners, '$')) = 'array'
                  THEN pm_json_extract_jsonb(t.co_planners, '$')
@@ -548,4 +562,38 @@ LEFT JOIN sessions USING(task_id)
 LEFT JOIN dispatches USING(task_id)
 LEFT JOIN proposals USING(task_id)
 LEFT JOIN jobs USING(task_id)
+ORDER BY listed.task_id";
+
+const SUMMARIES_LIVE: &str = "
+WITH active AS (
+    SELECT task_id, node_id, parent_node_id, dispatch_paused,
+        CASE WHEN status = 'LEASED' AND lease_expires_at <= $1 THEN 'OPEN' ELSE status END AS status
+    FROM nodes WHERE status != 'PRUNED'
+), parents AS (
+    SELECT task_id, parent_node_id FROM active WHERE parent_node_id IS NOT NULL
+    UNION
+    SELECT edge.task_id, edge.parent_id FROM node_edges edge
+    JOIN active child ON child.task_id = edge.task_id AND child.node_id = edge.child_id
+), listed AS (
+    SELECT t.task_id, t.module_name, t.status, t.backend, t.owner_planner, t.co_planners,
+        t.priority, t.tags, t.dispatch_enabled, t.pause_reason,
+        count(*) FILTER (WHERE n.status = 'OPEN' AND n.dispatch_paused = 0 AND t.status = 'ACTIVE' AND t.dispatch_enabled = 1
+            AND p.parent_node_id IS NULL) AS open_nodes,
+        count(*) FILTER (WHERE n.status = 'LEASED') AS leased_nodes,
+        count(*) FILTER (WHERE n.status = 'VERIFIED' AND p.parent_node_id IS NULL) AS verified_leaves,
+        count(n.node_id) FILTER (WHERE p.parent_node_id IS NULL) AS total_leaves,
+        count(*) FILTER (WHERE n.status = 'NEEDS_REPLAN') AS needs_replan_nodes,
+        count(*) FILTER (WHERE n.dispatch_paused = 1 AND n.status IN ('OPEN','LEASED','NEEDS_REPLAN')) AS paused_count
+    FROM tasks t LEFT JOIN active n USING(task_id)
+    LEFT JOIN parents p ON p.task_id = n.task_id AND p.parent_node_id = n.node_id
+    WHERE $2::text IS NULL OR t.owner_planner IS NULL OR t.owner_planner = $2
+    GROUP BY t.task_id
+), proposals AS (
+    SELECT task_id, count(*) FILTER (WHERE rp.status = 'PENDING') AS pending
+    FROM replan_proposals rp JOIN listed USING(task_id) GROUP BY task_id
+)
+SELECT listed.*, coalesce(proposals.pending, 0) AS pending_replan_proposals,
+    NULL::double precision AS recent_activity_at
+FROM listed
+LEFT JOIN proposals USING(task_id)
 ORDER BY listed.task_id";

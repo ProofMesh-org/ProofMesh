@@ -9,10 +9,10 @@ mod merge;
 mod replan;
 
 use super::{
-    assembly::assemble_leaf_obligation,
+    assembly::{assemble_leaf_obligation, check_projected_task_bytes},
     client::{
-        is_valid_verifier_identifier, ExternalVerifierApi, TrustedJobStatus, VerifierLeanPayload,
-        VerifierRequestEnvelope,
+        extract_peak_rss_mb, is_valid_verifier_identifier, ExternalVerifierApi, TrustedJobStatus,
+        VerifierLeanPayload, VerifierRequestEnvelope,
     },
     is_lean_l1_capability, ExternalVerifierRuntime, McpDecompositionDispatchInput,
     McpDecompositionOutcome, McpProofDispatchInput, ReplanGlueVerifyInput, ReplanGlueVerifyOutcome,
@@ -345,6 +345,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 failure_class,
                 detail,
                 worker_id,
+                peak_rss_mb,
             }) => {
                 // Draft results are unsigned and NEVER commit proofs.
                 let (ok, compiler_checked, execution_class, retryable) = match outcome.as_str() {
@@ -385,6 +386,9 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 });
                 if let Some(wid) = worker_id {
                     payload["verifier_worker_id"] = json!(wid);
+                }
+                if let Some(rss) = peak_rss_mb {
+                    payload["peak_rss_mb"] = json!(rss);
                 }
                 let refund_verify_attempt =
                     job.operation == "verify_draft" && !compiler_checked && retryable;
@@ -578,6 +582,9 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 });
                 if let Some(wid) = verifier_worker_id {
                     result_val["verifier_worker_id"] = json!(wid);
+                }
+                if let Some(rss) = extract_peak_rss_mb(&receipt_json) {
+                    result_val["peak_rss_mb"] = json!(rss);
                 }
                 let result_json = result_val.to_string();
                 let refund_verify_attempt = is_draft && !compiler_checked && retryable;
@@ -787,6 +794,18 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
             &input.proof_body,
             &input.helpers,
             input.imports.as_deref(),
+        )?;
+        let other_bytes = self
+            .repo
+            .task_other_fragment_bytes(&ctx.task_id, std::slice::from_ref(&ctx.node_id))
+            .await
+            .map_err(DataError::into_domain)?;
+        check_projected_task_bytes(
+            &ctx.task_id,
+            other_bytes,
+            ctx.statement.len(),
+            input.proof_body.len(),
+            input.helpers.len(),
         )?;
         let job_id = random_job_id()?;
         let effective_imports: Vec<String> = assembled.effective_imports.iter().cloned().collect();

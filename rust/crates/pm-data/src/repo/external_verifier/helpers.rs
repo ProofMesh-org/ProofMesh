@@ -123,13 +123,18 @@ pub(super) async fn record_external_verification_run(
             ""
         });
 
+    let peak_rss_mb = val
+        .get("peak_rss_mb")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v > 0.0);
+
     sqlx::query(
         "INSERT INTO verifications(
              node_id, lease_epoch, tier, backend, ok, guard_ok, duration_ms,
              peak_rss_mb, lean_error_digest, verifiable_fact, compiler_checked,
              execution_class, counts_toward_job_outcome
          )
-         SELECT $1, $2, $3, 'lean', $4, $5, $6, NULL, $7, $8, $9, $10, $11
+         SELECT $1, $2, $3, 'lean', $4, $5, $6, $7, $8, $9, $10, $11, $12
          WHERE EXISTS (SELECT 1 FROM nodes WHERE node_id = $1)",
     )
     .bind(&job.node_id)
@@ -138,6 +143,7 @@ pub(super) async fn record_external_verification_run(
     .bind(i32::from(ok))
     .bind(guard_ok)
     .bind(duration_ms)
+    .bind(peak_rss_mb)
     .bind(&lean_error_digest)
     .bind(verifiable_fact)
     .bind(i32::from(compiler_checked))

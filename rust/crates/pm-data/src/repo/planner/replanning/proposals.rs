@@ -181,9 +181,10 @@ pub(crate) async fn insert_replan_proposal(
         ));
     }
 
-    // Lock task row `FOR SHARE` after node locks (`nodes -> tasks` hierarchy).
+    // Lock task row `FOR UPDATE` after node locks (`nodes -> tasks` hierarchy)
+    // to serialize same-proposer deduplication and pending-proposal cap checks.
     let task_status: String =
-        sqlx::query_scalar("SELECT status FROM tasks WHERE task_id = $1 FOR SHARE")
+        sqlx::query_scalar("SELECT status FROM tasks WHERE task_id = $1 FOR UPDATE")
             .bind(&task_id)
             .fetch_optional(&mut *tx)
             .await
@@ -250,6 +251,65 @@ pub(crate) async fn insert_replan_proposal(
         .map_err(|e| DomainError::Internal(format!("serialize shared_child_ids: {e}")))?;
     let specs_json = serde_json::to_string(&deduped_specs)
         .map_err(|e| DomainError::Internal(format!("serialize child_specs: {e}")))?;
+
+    const MAX_PENDING_PROPOSALS_PER_NODE: i64 = 5;
+    const MAX_PENDING_PROPOSALS_PER_TASK: i64 = 20;
+
+    let already_exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM replan_proposals WHERE proposal_id = $1)")
+            .bind(&req.proposal_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_sqlx)?;
+
+    if !already_exists {
+        // Supersede prior PENDING proposals from the same member targeting the
+        // same node version so retries/revisions replace instead of piling up.
+        sqlx::query(
+            "UPDATE replan_proposals
+             SET status = 'SUPERSEDED',
+                 review_note = CASE WHEN review_note = '' THEN 'superseded by newer proposal from same proposer' ELSE review_note END,
+                 reviewed_at = $5
+             WHERE task_id = $1
+               AND target_node_id = $2
+               AND target_version = $3
+               AND LOWER(proposer_member) = LOWER($4)
+               AND status = 'PENDING'",
+        )
+        .bind(&task_id)
+        .bind(&req.target_node_id)
+        .bind(target_version)
+        .bind(&req.proposer_member)
+        .bind(req.now)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+
+        let (node_pending, task_pending): (i64, i64) = sqlx::query_as(
+            "SELECT
+                 count(*) FILTER (WHERE target_node_id = $2),
+                 count(*)
+             FROM replan_proposals
+             WHERE task_id = $1 AND status = 'PENDING'",
+        )
+        .bind(&task_id)
+        .bind(&req.target_node_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_sqlx)?;
+
+        if node_pending >= MAX_PENDING_PROPOSALS_PER_NODE {
+            return Err(DomainError::Conflict(format!(
+                "node {} already has {node_pending} pending replan proposals (limit {MAX_PENDING_PROPOSALS_PER_NODE}); wait for planner review before proposing more",
+                req.target_node_id
+            )));
+        }
+        if task_pending >= MAX_PENDING_PROPOSALS_PER_TASK {
+            return Err(DomainError::Conflict(format!(
+                "task {task_id} already has {task_pending} pending replan proposals (limit {MAX_PENDING_PROPOSALS_PER_TASK}); wait for planner review before proposing more"
+            )));
+        }
+    }
 
     let inserted = sqlx::query(
         "INSERT INTO replan_proposals(

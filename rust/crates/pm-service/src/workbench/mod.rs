@@ -453,6 +453,17 @@ impl<R: TaskRepository> WorkbenchService<R> {
         now: f64,
         task_id: &str,
     ) -> Result<Value, DomainError> {
+        self.get_task_overview_with_options(auth, now, task_id, true)
+            .await
+    }
+
+    pub async fn get_task_overview_with_options(
+        &self,
+        auth: &AuthContext,
+        now: f64,
+        task_id: &str,
+        include_proofs: bool,
+    ) -> Result<Value, DomainError> {
         auth.authorize(ReadRoute::Tasks)?;
         let t = self
             .repo
@@ -465,20 +476,24 @@ impl<R: TaskRepository> WorkbenchService<R> {
             auth.primary_role.as_deref(),
             Some("prover" | "planner" | "admin")
         );
-        let nodes = self
+        let raw_nodes = self
             .repo
             .list_workbench_nodes(task_id, now, include_failure_history)
             .await
             .map_err(DataError::into_domain)?;
-        let paused_count = nodes
+        let paused_count = raw_nodes
             .iter()
             .filter(|(n, _)| {
                 n.dispatch_paused && matches!(n.status.as_str(), "OPEN" | "LEASED" | "NEEDS_REPLAN")
             })
             .count();
+        let pruned_nodes_count = raw_nodes
+            .iter()
+            .filter(|(n, _)| n.status == "PRUNED")
+            .count();
         // Match the implicit MCP caller when the browser sends no agent_id.
         let draft_agent = auth.agent_id.as_ref().or(auth.member_id.as_ref());
-        let nodes: Vec<_> = nodes.iter().map(|(n, history)| {
+        let nodes: Vec<_> = raw_nodes.iter().filter(|(n, _)| include_proofs || n.status != "PRUNED").map(|(n, history)| {
             let leased = n.status == "LEASED";
             let mut node = json!({
                 "draft_lease_matches":leased && draft_agent.is_some() && n.claimed_by.as_ref() == draft_agent,
@@ -503,9 +518,10 @@ impl<R: TaskRepository> WorkbenchService<R> {
             "owner_planner":t.owner_planner,"co_planners":t.co_planners,"priority":t.priority,"tags":t.tags,
             "catalogue_paused":catalogue_paused,"dispatch_enabled":t.dispatch_enabled,"frozen_statement":t.frozen_statement,
             "shared_prelude":t.shared_prelude,"imports":t.imports,"nodes":nodes,"paused_count":paused_count,
+            "pruned_nodes_count":pruned_nodes_count,
             "server_time":now,
         });
-        if auth.planner() || auth.roles.contains("prover") {
+        if include_proofs && (auth.planner() || auth.roles.contains("prover")) {
             let pending = self
                 .repo
                 .list_pending_replan_proposals(task_id)
@@ -514,7 +530,9 @@ impl<R: TaskRepository> WorkbenchService<R> {
             view["pending_proposals"] = json!(pending);
         }
         if auth.planner() {
-            view["merged_source"] = json!(t.merged_source);
+            if include_proofs {
+                view["merged_source"] = json!(t.merged_source);
+            }
             view["merge_error"] = json!(t.merge_error);
         }
         Ok(view)

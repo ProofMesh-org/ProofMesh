@@ -9,6 +9,14 @@ pub trait AuthRepository: Send + Sync {
         token_hash: &str,
         now: f64,
     ) -> Result<Option<MemberTokenRecord>, DataError>;
+    async fn touch_member_token_last_used(
+        &self,
+        _token_hash: &str,
+        _now: f64,
+        _min_interval_secs: f64,
+    ) -> Result<(), DataError> {
+        Ok(())
+    }
     async fn github_member(&self, member_id: &str)
         -> Result<Option<GitHubMemberRecord>, DataError>;
     async fn github_session(
@@ -57,6 +65,29 @@ impl AuthRepository for PgRepositories {
             record.roles = intersected;
         }
         Ok(Some(record))
+    }
+    async fn touch_member_token_last_used(
+        &self,
+        token_hash: &str,
+        now: f64,
+        min_interval_secs: f64,
+    ) -> Result<(), DataError> {
+        let threshold = now - min_interval_secs;
+        let mut tx = self.pool.begin_read_write().await?;
+        sqlx::query(
+            "UPDATE member_tokens
+             SET last_used_at = $2
+             WHERE token_hash = $1
+               AND revoked_at IS NULL
+               AND (last_used_at IS NULL OR last_used_at < $3)",
+        )
+        .bind(token_hash)
+        .bind(now)
+        .bind(threshold)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
     }
     async fn github_member(
         &self,

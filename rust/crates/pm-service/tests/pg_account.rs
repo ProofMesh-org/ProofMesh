@@ -859,3 +859,53 @@ async fn pat_dynamic_role_intersection_and_revocation_expire_demotion_invalidate
 
     cleanup.finish().await;
 }
+
+#[tokio::test]
+async fn pat_auth_touches_last_used_at_and_default_slot_agent_id_is_deterministic() {
+    let Some((pool, repo, cleanup)) = fixture().await else {
+        return;
+    };
+    let now = 1_700_001_000.0;
+    seed_member(&pool, 909, "ada", "Ada", &["prover"], now - 100.0).await;
+
+    let pat_svc = PatTokenService::new(repo.clone()).with_secrets(FixedSecrets::new());
+    let caller_roles = BTreeSet::from(["prover".to_string()]);
+    let issued = pat_svc
+        .create_pat(
+            "Ada",
+            &caller_roles,
+            CreatePatInput {
+                label: "cli-test".into(),
+                roles: Some(vec!["prover".into()]),
+                expires_hours: None,
+            },
+            now,
+        )
+        .await
+        .unwrap();
+    assert!(issued.pat.last_used_at.is_none());
+
+    let auth_svc = pm_service::auth::AuthService::new(
+        repo.clone(),
+        pm_service::auth::StaticTokenConfig::default(),
+    );
+    let _ctx = auth_svc
+        .resolve_identity(
+            pm_service::auth::Credentials::Bearer(&issued.token),
+            now + 10.0,
+        )
+        .await
+        .unwrap();
+    let listed = pat_svc.list_own_pats("Ada", now + 10.0).await.unwrap();
+    assert_eq!(listed[0].last_used_at, Some(now + 10.0));
+
+    // Repeated read-only snapshots for a member without persisted slot rows must
+    // return a stable deterministic slot-1 agent_id (never random per GET).
+    let prover_svc = ProverInstanceService::new(repo, 4);
+    let snap_a = prover_svc.snapshot("Ada", false, now + 20.0).await.unwrap();
+    let snap_b = prover_svc.snapshot("Ada", false, now + 21.0).await.unwrap();
+    assert_eq!(snap_a.agents[0].agent_id, snap_b.agents[0].agent_id);
+    assert!(snap_a.agents[0].agent_id.starts_with("Ada:prover-"));
+
+    cleanup.finish().await;
+}

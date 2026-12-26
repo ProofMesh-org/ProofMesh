@@ -57,6 +57,7 @@ pub fn runtime_payload(
     json!({
         "service": runtime.service,
         "version": runtime.version,
+        "recommended_client_version": pm_domain::RECOMMENDED_CLIENT_VERSION,
         "commit": commit,
         "deployed_at": deployed_at,
         "capabilities": enabled_capabilities(routes, flags),

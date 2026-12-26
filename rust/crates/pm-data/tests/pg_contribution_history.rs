@@ -185,14 +185,16 @@ async fn check_scan_budget(pool: PgPoolHandle) {
         .unwrap();
     let elapsed = timer.elapsed();
     let total = session_reads(&pool).await - baseline;
-    let history = total - (baseline - start);
+    let task_and_online = baseline - start;
     eprintln!(
-        "dashboard {:?}, session tuple visits {total}, history {history}",
+        "dashboard {:?}, session tuple visits {total} (baseline task+online {task_and_online})",
         elapsed
     );
     assert_eq!(view.contributions.sessions.len(), 100_000);
     assert_eq!(view.usage.proof_tokens, 500_000_000);
     assert_eq!(view.totals.active_seconds_total, 3_000_000.);
     assert_eq!(view.recent_completions.len(), 10);
-    assert_eq!(history, 100_000);
+    // `live_projection_with_details` uses `summaries_for_live` (0 session reads)
+    // plus one single scan of `contribution_sessions` for history.
+    assert_eq!(total, 100_000);
 }

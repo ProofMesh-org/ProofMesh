@@ -228,3 +228,74 @@ async fn workbench_reports_only_current_node_failure_flags_for_participants() {
     }
     cleanup.finish().await;
 }
+
+#[tokio::test]
+async fn managed_only_includes_unowned_tasks_and_include_proofs_zero_drops_heavy_fields() {
+    let Some((pool, cleanup)) = fixture().await else {
+        return;
+    };
+    let now = 1_700_000_050.0;
+    sqlx::raw_sql(
+        r#"INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,owner_planner,tags,dispatch_enabled,merged_source)
+           VALUES ('t-unowned','Demo.Unowned','True','[]','lean',NULL,'[]',1,'-- big merged source'),
+                  ('t-other','Demo.Other','True','[]','lean','someone-else','[]',1,'-- other source');
+           INSERT INTO nodes(task_id,node_id,status,statement,imports)
+           VALUES ('t-unowned','n-live','OPEN','True','[]'),
+                  ('t-unowned','n-pruned','PRUNED','True','[]');
+           INSERT INTO replan_proposals(proposal_id,task_id,target_node_id,target_version,proposer_member,proposer_tier,keep_children,child_specs,glue_proof,glue_helpers,rationale,status,created_at)
+           VALUES ('rp-1','t-unowned','n-live',1,'prover1','A','[]','[]','trivial','','r','PENDING',10.0);"#,
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    let repo = PgRepositories::new(pool);
+    let service = WorkbenchService::new(repo, TierConfig::default());
+    let planner = AuthContext {
+        member_id: Some("ada".into()),
+        primary_role: Some("planner".into()),
+        roles: BTreeSet::from(["planner".to_string()]),
+        ..Default::default()
+    };
+
+    let managed = service
+        .list_tasks(
+            &planner,
+            now,
+            TaskQuery {
+                managed_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let ids: Vec<&str> = managed
+        .iter()
+        .filter_map(|row| row["task_id"].as_str())
+        .collect();
+    assert_eq!(ids, vec!["t-unowned"]);
+
+    let slim = service
+        .get_task_overview_with_options(&planner, now, "t-unowned", false)
+        .await
+        .unwrap();
+    assert!(slim.get("merged_source").is_none());
+    assert!(slim.get("pending_proposals").is_none());
+    assert_eq!(slim["pruned_nodes_count"], 1);
+    let node_ids: Vec<&str> = slim["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|n| n["node_id"].as_str())
+        .collect();
+    assert_eq!(node_ids, vec!["n-live"]);
+
+    let full = service
+        .get_task_overview_with_options(&planner, now, "t-unowned", true)
+        .await
+        .unwrap();
+    assert_eq!(full["merged_source"], "-- big merged source");
+    assert_eq!(full["pending_proposals"].as_array().unwrap().len(), 1);
+    assert_eq!(full["nodes"].as_array().unwrap().len(), 2);
+
+    cleanup.finish().await;
+}

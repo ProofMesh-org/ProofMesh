@@ -136,7 +136,7 @@ impl ClusterRepository for PgRepositories {
     ) -> Result<ClusterLiveRaw, DataError> {
         let mut tx = self.pool.begin_read_only().await?;
         let mut raw = member_presence(&mut tx, now, online_window_seconds).await?;
-        raw.tasks = tasks::summaries(&mut tx, now, &TaskListFilter::default()).await?;
+        raw.tasks = tasks::summaries_for_live(&mut tx, now).await?;
         let history = contribution::load(&mut tx, &self.live_cache, false).await?;
         raw.totals = totals(&mut tx, history.active_seconds).await?;
         raw.contributions = history.inputs;
@@ -396,7 +396,7 @@ async fn snapshot(
     let notes_count = sqlx::query_scalar("SELECT count(*) FROM task_notes")
         .fetch_one(&mut *db)
         .await?;
-    let tasks = tasks::summaries(db, now, &TaskListFilter::default()).await?;
+    let tasks = tasks::summaries_for_live(db, now).await?;
     let mut history = match contributions {
         Some(cache) => contribution::load(db, cache, true).await?,
         None => summary_only(db).await?,

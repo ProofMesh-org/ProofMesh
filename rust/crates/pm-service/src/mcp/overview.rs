@@ -215,12 +215,64 @@ pub(super) fn single_node_solvability(
     }
 }
 
+pub(super) struct OverviewOptions {
+    pub limit: usize,
+    pub offset: usize,
+    pub node_id: Option<String>,
+    pub include_pruned: bool,
+}
+
+impl Default for OverviewOptions {
+    fn default() -> Self {
+        Self {
+            limit: 50,
+            offset: 0,
+            node_id: None,
+            include_pruned: true,
+        }
+    }
+}
+
+const OVERVIEW_COMPILER_SNIPPET_CHARS: usize = 300;
+const OVERVIEW_MAX_COUNTEREXAMPLES_PER_NODE: usize = 5;
+const OVERVIEW_MAX_PROPOSALS: usize = 20;
+const OVERVIEW_PROPOSAL_BODY_PREVIEW_CHARS: usize = 1024;
+
+fn clip_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        text.to_string()
+    } else {
+        let mut out: String = text.chars().take(max_chars).collect();
+        out.push_str("...[truncated]");
+        out
+    }
+}
+
+#[allow(dead_code)]
 pub(super) fn build_task_overview_payload(
+    bundle: &TaskOverviewBundle,
+    evidence: &dyn ImportEvidence,
+    observed_verifier_ready: bool,
+    verification_job_access: &BTreeMap<String, bool>,
+    now: f64,
+) -> Value {
+    build_task_overview_payload_with_options(
+        bundle,
+        evidence,
+        observed_verifier_ready,
+        verification_job_access,
+        now,
+        &OverviewOptions::default(),
+    )
+}
+
+pub(super) fn build_task_overview_payload_with_options(
     bundle: &TaskOverviewBundle,
     evidence: &dyn ImportEvidence,
     _observed_verifier_ready: bool,
     verification_job_access: &BTreeMap<String, bool>,
     now: f64,
+    options: &OverviewOptions,
 ) -> Value {
     let nonce = generate_untrusted_nonce();
     let delimiter = format!("PM_UNTRUSTED_{nonce}");
@@ -375,9 +427,36 @@ pub(super) fn build_task_overview_payload(
         .map(|n| (n.node_id.as_str(), n))
         .collect();
 
-    let nodes_json: Vec<Value> = bundle
+    let nodes_total = bundle.nodes.len();
+    let pruned_nodes_total = pruned.len();
+    let active_nodes_total = nodes_total.saturating_sub(pruned_nodes_total);
+    let filtered_nodes: Vec<&OverviewNodeRecord> = bundle
         .nodes
         .iter()
+        .filter(|n| {
+            if let Some(ref target) = options.node_id {
+                n.node_id == *target
+            } else {
+                options.include_pruned || n.status != "PRUNED"
+            }
+        })
+        .collect();
+    let filtered_nodes_total = filtered_nodes.len();
+    let page_slice = if options.offset >= filtered_nodes_total {
+        &[][..]
+    } else {
+        let end = options
+            .offset
+            .saturating_add(options.limit.max(1))
+            .min(filtered_nodes_total);
+        &filtered_nodes[options.offset..end]
+    };
+    let has_more_nodes = options.offset.saturating_add(page_slice.len()) < filtered_nodes_total;
+    let next_offset = has_more_nodes.then_some(options.offset + page_slice.len());
+
+    let nodes_json: Vec<Value> = page_slice
+        .iter()
+        .copied()
         .map(|n| {
             let leased = n.status == "LEASED";
             let replan_expires_at = if !leased {
@@ -396,15 +475,20 @@ pub(super) fn build_task_overview_payload(
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
             let mut count_counterexamples = Vec::new();
+            let mut count_counterexamples_truncated = false;
             let mut dispositions = BTreeSet::new();
             for row in raw_entries {
                 if let Some(ev) = spotlight_evidence_json(row.count_counterexample.as_deref(), &nonce) {
                     if let Some(disp) = ev.get("disposition").and_then(Value::as_str) {
                         dispositions.insert(disp.to_string());
                     }
-                    if let Some(mut obj) = ev.as_object().cloned() {
-                        obj.insert("failure_id".into(), json!(row.id));
-                        count_counterexamples.push(Value::Object(obj));
+                    if count_counterexamples.len() < OVERVIEW_MAX_COUNTEREXAMPLES_PER_NODE {
+                        if let Some(mut obj) = ev.as_object().cloned() {
+                            obj.insert("failure_id".into(), json!(row.id));
+                            count_counterexamples.push(Value::Object(obj));
+                        }
+                    } else {
+                        count_counterexamples_truncated = true;
                     }
                 }
             }
@@ -415,6 +499,9 @@ pub(super) fn build_task_overview_payload(
                 let ev = spotlight_evidence_json(row.count_counterexample.as_deref(), &nonce);
                 let (job_refs, job_refs_truncated) =
                     verification_job_refs(row, verification_job_access);
+                let compiler_fact = clip_chars(&row.compiler_fact, OVERVIEW_COMPILER_SNIPPET_CHARS);
+                let compiler_digest =
+                    clip_chars(&row.compiler_digest, OVERVIEW_COMPILER_SNIPPET_CHARS);
                 neg_entries.push(json!({
                     "id": row.id,
                     "node_id": row.node_id,
@@ -436,8 +523,8 @@ pub(super) fn build_task_overview_payload(
                         "lean_error_digest": spotlight_untrusted(&row.lean_error_digest, &nonce),
                         "verifiable_fact": spotlight_untrusted(&row.verifiable_fact, &nonce),
                         "recommended_action": spotlight_untrusted(&row.recommended_action, &nonce),
-                        "compiler_fact": spotlight_untrusted(&row.compiler_fact, &nonce),
-                        "compiler_digest": spotlight_untrusted(&row.compiler_digest, &nonce),
+                        "compiler_fact": spotlight_untrusted(&compiler_fact, &nonce),
+                        "compiler_digest": spotlight_untrusted(&compiler_digest, &nonce),
                     },
                 }));
             }
@@ -552,6 +639,9 @@ pub(super) fn build_task_overview_payload(
                 "solvability": node_solvability_json,
                 "solvability_tags": node_solvability.tags,
             });
+            if count_counterexamples_truncated {
+                obj["count_counterexamples_truncated"] = json!(true);
+            }
             if let Some(exp) = replan_expires_at {
                 obj["replan_expires_at"] = json!(exp);
             }
@@ -584,9 +674,12 @@ pub(super) fn build_task_overview_payload(
         })
         .collect();
 
+    let pending_proposals_total = bundle.pending_proposals.len();
+    let pending_proposals_truncated = pending_proposals_total > OVERVIEW_MAX_PROPOSALS;
     let proposals_json: Vec<Value> = bundle
         .pending_proposals
         .iter()
+        .take(OVERVIEW_MAX_PROPOSALS)
         .map(|p| {
             let specs_val = serde_json::from_str::<Value>(&p.child_specs)
                 .unwrap_or_else(|_| Value::Array(Vec::new()));
@@ -626,9 +719,14 @@ pub(super) fn build_task_overview_payload(
                                     Some(s) => s.to_string(),
                                     None => v.to_string(),
                                 };
+                                let bounded = if matches!(key, "glue_proof" | "glue_helpers") {
+                                    clip_chars(&text, OVERVIEW_PROPOSAL_BODY_PREVIEW_CHARS)
+                                } else {
+                                    text
+                                };
                                 child.insert(
                                     key.into(),
-                                    Value::String(spotlight_untrusted(&text, &nonce)),
+                                    Value::String(spotlight_untrusted(&bounded, &nonce)),
                                 );
                             }
                         }
@@ -645,6 +743,10 @@ pub(super) fn build_task_overview_payload(
                 }
             }
             let specs = Value::Array(filtered_specs);
+            let glue_proof_preview =
+                clip_chars(&p.glue_proof, OVERVIEW_PROPOSAL_BODY_PREVIEW_CHARS);
+            let glue_helpers_preview =
+                clip_chars(&p.glue_helpers, OVERVIEW_PROPOSAL_BODY_PREVIEW_CHARS);
             json!({
                 "proposal_id": p.proposal_id,
                 "task_id": p.task_id,
@@ -659,8 +761,10 @@ pub(super) fn build_task_overview_payload(
                 "shared_child_ids": p.shared_child_ids,
                 "child_specs": specs,
                 "glue_check": check_label,
-                "glue_proof": spotlight_untrusted(&p.glue_proof, &nonce),
-                "glue_helpers": spotlight_untrusted(&p.glue_helpers, &nonce),
+                "glue_proof": spotlight_untrusted(&glue_proof_preview, &nonce),
+                "glue_proof_bytes": p.glue_proof.len(),
+                "glue_helpers": spotlight_untrusted(&glue_helpers_preview, &nonce),
+                "glue_helpers_bytes": p.glue_helpers.len(),
                 "rationale": spotlight_untrusted(&p.rationale, &nonce),
                 "target_version": p.target_version,
                 "reviewed_by": p.reviewed_by,
@@ -747,8 +851,18 @@ pub(super) fn build_task_overview_payload(
         "solvability": task_solvability,
         "solvability_tags": task_solvability.tags,
         "nodes": nodes_json,
+        "nodes_total": nodes_total,
+        "active_nodes_total": active_nodes_total,
+        "pruned_nodes_total": pruned_nodes_total,
+        "returned_nodes": page_slice.len(),
+        "offset": options.offset,
+        "limit": options.limit,
+        "has_more": has_more_nodes,
+        "next_offset": next_offset,
         "failure_aggregates": aggregates_json,
         "pending_proposals": proposals_json,
+        "pending_proposals_total": pending_proposals_total,
+        "pending_proposals_truncated": pending_proposals_truncated,
         "recent_notes": notes_json,
         "failure_history": failure_history_json,
         "exploration": exploration,
@@ -930,5 +1044,72 @@ mod tests {
             "LEAN_CHECKED"
         );
         assert!(lean_overview.get("grh_support").is_none());
+    }
+
+    #[test]
+    fn overview_pagination_clips_negative_cache_proposals_and_pruned_nodes() {
+        let mut bundle = sample_bundle("lean");
+        bundle.nodes = vec![
+            node("root", None, "DECOMPOSED", 10),
+            node("n1", Some("root"), "OPEN", 0),
+            node("n2", Some("root"), "OPEN", 0),
+            node("old-pruned", Some("root"), "PRUNED", 0),
+        ];
+        bundle.negative_cache.push(OverviewNegativeCacheRecord {
+            id: 1,
+            node_id: "n1".into(),
+            version: 1,
+            failure_class: "syntax".into(),
+            strategy_fingerprint: "fp".into(),
+            tried_approach: "try".into(),
+            lean_error_digest: "d".into(),
+            verifiable_fact: "f".into(),
+            recommended_action: "a".into(),
+            model_family: "m".into(),
+            member_key: "ada".into(),
+            compiler_fact: "x".repeat(600),
+            compiler_digest: "y".repeat(600),
+            count_counterexample: None,
+        });
+        bundle.pending_proposals[0].glue_proof = "p".repeat(2048);
+        bundle.pending_proposals[0].glue_helpers = "h".repeat(2048);
+
+        let access = BTreeMap::new();
+        let view = build_task_overview_payload_with_options(
+            &bundle,
+            &BaseImportsOnly,
+            true,
+            &access,
+            100.0,
+            &OverviewOptions {
+                limit: 2,
+                offset: 0,
+                node_id: None,
+                include_pruned: false,
+            },
+        );
+        assert_eq!(view["nodes"].as_array().unwrap().len(), 2);
+        assert_eq!(view["active_nodes_total"], 3);
+        assert_eq!(view["pruned_nodes_total"], 1);
+        assert_eq!(view["has_more"], true);
+        let nc = &view["nodes"][1]["negative_cache"][0]["[AGENT-HYPOTHESIS]"];
+        assert!(nc["compiler_fact"]
+            .as_str()
+            .unwrap()
+            .contains("...[truncated]"));
+        assert!(nc["compiler_digest"]
+            .as_str()
+            .unwrap()
+            .contains("...[truncated]"));
+        let prop = &view["pending_proposals"][0];
+        assert!(prop["glue_proof"]
+            .as_str()
+            .unwrap()
+            .contains("...[truncated]"));
+        assert_eq!(prop["glue_proof_bytes"], 2048);
+        assert!(prop["glue_helpers"]
+            .as_str()
+            .unwrap()
+            .contains("...[truncated]"));
     }
 }
