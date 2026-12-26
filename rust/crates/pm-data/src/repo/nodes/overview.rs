@@ -7,12 +7,12 @@ use sqlx::Row;
 
 /// One aggregate for the visible task, never one query per open node. Use
 /// octet_length on stored columns so no proof bodies cross the DB boundary.
-pub(super) async fn lean_preflight_bytes(
+pub(super) async fn lean_fragment_usage(
     repo: &PgRepositories,
     task_id: &str,
-) -> Result<Option<usize>, DataError> {
+) -> Result<Option<(usize, String)>, DataError> {
     let mut tx = repo.pool.begin_read_only().await?;
-    let total: Option<i64> = sqlx::query_scalar(
+    let total: Option<(i64, String)> = sqlx::query_as(
         "SELECT octet_length(t.frozen_statement)::bigint + octet_length(t.shared_prelude)::bigint
               + COALESCE((
                     SELECT SUM(octet_length(n.statement)::bigint +
@@ -23,14 +23,14 @@ pub(super) async fn lean_preflight_bytes(
                                + COALESCE(octet_length(n.glue_helpers),0)
                         END)
                     FROM nodes n WHERE n.task_id=t.task_id AND n.status IN ('VERIFIED','DECOMPOSED')
-                ),0)::bigint
+                ),0)::bigint, t.merge_mode
          FROM tasks t WHERE t.task_id=$1 AND t.backend='lean'",
     )
     .bind(task_id)
     .fetch_optional(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(total.map(|n| n as usize))
+    Ok(total.map(|(n, mode)| (n as usize, mode)))
 }
 
 pub(super) async fn get_task_scope(

@@ -316,7 +316,7 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
             }),
         ),
         "list_work" => (
-            "List open proof nodes, handoffs and Lean submission_capacity for a known task. Check for a capacity warning before claiming. Without a task ID, use claim_node with model_id and harness and omit node_id to auto-claim.",
+            "List open proof nodes, handoffs and advisory Lean submission_capacity for a known task. The single-file threshold does not block node submissions. Without a task ID, use claim_node with model_id and harness and omit node_id to auto-claim.",
             &["view","task_id"],
             json!({
                 "view":{"type":"string","enum":["open_nodes"]},

@@ -15,15 +15,15 @@ async fn seed_budget(pool: &PgPoolHandle) {
          UPDATE nodes SET glue_helpers = '-- ' || repeat('字',19999) WHERE node_id IN ('a','b');"
     ).execute(pool.pool()).await.unwrap();
     let repo = PgRepositories::new(pool.clone());
-    let base = repo.lean_preflight_bytes("t").await.unwrap().unwrap();
+    let (base, _) = repo.lean_fragment_usage("t").await.unwrap().unwrap();
     sqlx::query("UPDATE nodes SET glue_helpers = '-- ' || repeat('p',$1) WHERE node_id='root'")
         .bind((2_200_000 - base - 3) as i32)
         .execute(pool.pool())
         .await
         .unwrap();
     assert_eq!(
-        repo.lean_preflight_bytes("t").await.unwrap(),
-        Some(2_200_000)
+        repo.lean_fragment_usage("t").await.unwrap(),
+        Some((2_200_000, "single_file".into()))
     );
 }
 
@@ -54,7 +54,9 @@ async fn capacity_warns_before_work_and_distinguishes_the_single_file_limit() {
     assert_eq!(capacity["used_bytes"], 2_200_000);
     assert_eq!(capacity["over_by_bytes"], 102_848);
     assert_eq!(capacity["limit_bytes"], 2_097_152);
-    assert!(capacity["warning"].is_string());
+    assert_eq!(capacity["merge_mode"], "single_file");
+    assert_eq!(capacity["advisory_only"], true);
+    assert!(capacity["warning"].as_str().unwrap().contains("multi_file"));
     let claim = ok(&call_tool(
         &service,
         &prover,
@@ -69,6 +71,7 @@ async fn capacity_warns_before_work_and_distinguishes_the_single_file_limit() {
     let denied = call_tool(&service, &prover, "inspect_task", args.clone(), 103.0).await;
     assert_eq!(denied["error"]["code"], -32003, "{denied}");
     let preview = ok(&call_tool(&service, &planner, "inspect_task", args, 104.0).await);
+    assert_eq!(&preview["submission_capacity"], capacity);
     let row = &preview["nodes"][0];
     assert_eq!(row["body_bytes"], 13);
     assert_eq!(row["helper_bytes"], 60_000);
@@ -104,6 +107,18 @@ async fn capacity_warns_before_work_and_distinguishes_the_single_file_limit() {
     .await
     .unwrap();
     assert!(unchanged);
+    // At exactly 2 MiB of stored fragments this small leaf must still enqueue.
+    let queued = ok(&call_tool(
+        &service,
+        &prover,
+        "submit_proof",
+        json!({"node_id":"open_leaf","agent_id":"Ada:1","lease_epoch":claim["lease_epoch"],
+               "submission_id":"capacity-check","proof_body":"by trivial"}),
+        106.0,
+    )
+    .await);
+    assert_eq!(queued["status"], "QUEUED");
+    assert_eq!(api.enqueue_count(), 1);
     pool.close().await;
     cleanup.finish().await;
 }
@@ -115,6 +130,7 @@ async fn capacity_preview_protects_shared_branches_and_transitive_keeps() {
     };
     seed_budget(&pool).await;
     sqlx::raw_sql(r#"
+        UPDATE tasks SET merge_mode='multi_file' WHERE task_id='t';
         INSERT INTO nodes(task_id,node_id,parent_node_id,status,statement,imports,verified_body,verified_helpers)
         VALUES ('t','c','a','VERIFIED','True','[]','by trivial','-- 字'),
                ('t','gone','a','PRUNED','True','[]','by trivial',repeat('p',50000));
@@ -131,12 +147,13 @@ async fn capacity_preview_protects_shared_branches_and_transitive_keeps() {
     assert_eq!(page["nodes"].as_array().unwrap().len(), 2);
     assert_eq!(page["active_nodes"], 7);
     assert_eq!(page["submission_capacity"]["used_bytes"], 2_200_020);
+    assert_eq!(page["submission_capacity"]["merge_mode"], "multi_file");
     assert_eq!(
         PgRepositories::new(pool.clone())
-            .lean_preflight_bytes("t")
+            .lean_fragment_usage("t")
             .await
             .unwrap(),
-        Some(2_200_020)
+        Some((2_200_020, "multi_file".into()))
     );
     args["node_id"] = json!("a");
     args["capacity_preview"] = json!({"glue_proof_bytes":13});

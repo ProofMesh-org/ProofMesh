@@ -16,10 +16,11 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             self.annotate_handoffs(session, rows),
             tokio::time::timeout(
                 std::time::Duration::from_millis(250),
-                self.repo.lean_preflight_bytes(task_id)
+                self.repo.lean_fragment_usage(task_id)
             ),
         );
-        usage.ok()?.ok()?.map(capacity::submission_capacity)
+        let (bytes, mode) = usage.ok()?.ok()??;
+        Some(capacity::submission_capacity(bytes, &mode))
     }
 
     async fn annotate_claim(&self, session: &McpSession, task_id: &str, reply: &mut Value) {

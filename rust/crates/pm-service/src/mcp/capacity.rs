@@ -5,16 +5,18 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
 
-pub(super) fn submission_capacity(used: usize) -> Value {
+pub(super) fn submission_capacity(used: usize, merge_mode: &str) -> Value {
     let mut summary = json!({
         "used_bytes": used,
         "limit_bytes": TASK_FRAGMENT_LIMIT,
         "over_by_bytes": used.saturating_sub(TASK_FRAGMENT_LIMIT),
         "remaining_bytes": TASK_FRAGMENT_LIMIT.saturating_sub(used),
         "scope": "single_file_stored_fragments",
+        "merge_mode": merge_mode,
+        "advisory_only": true,
     });
     if used >= TASK_FRAGMENT_LIMIT {
-        summary["warning"] = json!("No room for another proof or split under the single-file preflight. Ask the Planner to inspect_task(view='overview', capacity_preview={}) and check the available merge route before working.");
+        summary["warning"] = json!("Stored fragments have reached the single-file merge threshold. Node submissions remain eligible under their own 2 MiB limit. Large tasks can use multi_file at final merge. Planners can inspect_task(view='overview', capacity_preview={}).");
     }
     summary
 }
@@ -121,7 +123,8 @@ pub(super) fn preview(
             .collect::<Result<Vec<_>, _>>()?
     };
     Ok(json!({
-        "task_id":bundle.task.task_id, "preview_only":true, "submission_capacity":submission_capacity(used),
+        "task_id":bundle.task.task_id, "preview_only":true,
+        "submission_capacity":submission_capacity(used, &bundle.task.merge_mode),
         "base_bytes":base, "active_nodes":graph.nodes.len(), "nodes":page,
         "note":"Byte projection only. Subtrees overlap. Recheck dependencies, version, glue and final rendered size before delivery."
     }))

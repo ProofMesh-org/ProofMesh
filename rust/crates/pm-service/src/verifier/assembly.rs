@@ -13,12 +13,13 @@
 //!   in helpers and normalizes `@[simp]` -> `@[local simp]` across all fragments.
 
 mod merge;
+pub mod multi_file;
 mod v4_glue;
 use crate::mcp::skeleton::{
-    check_child_statement_attributes, check_scoped_fragment, mask_lean_comments_and_strings,
-    validate_module_names, visible_lean_source,
+    check_child_statement_attributes, check_multi_file_fragment, check_scoped_fragment,
+    mask_lean_comments_and_strings, validate_module_names, visible_lean_source,
 };
-pub use merge::assemble_task;
+pub use merge::{assemble_task, MERGED_PROOF_TOO_LARGE};
 use pm_domain::{
     ChildNodeSpec, DecompositionVerificationContext, DomainError, LeafDependencyStatement,
     LeafVerificationContext,
@@ -28,27 +29,10 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 pub use v4_glue::assemble_v4_glue_delivery;
 
-/// Only the emitted UTF-8 source is subject to this whole-task limit.
+/// Maximum single-file UTF-8 Lean source size accepted by the L1/single-file verifier.
+/// Tasks whose combined fragments exceed this threshold automatically route to
+/// multi-file Lake verification (`multi_file` mode).
 pub(crate) const MAX_MERGED_SOURCE_BYTES: usize = 2 * 1024 * 1024;
-
-pub(crate) fn check_projected_task_bytes(
-    task_id: &str,
-    other_bytes: usize,
-    statement_len: usize,
-    proof_body_len: usize,
-    helpers_len: usize,
-) -> Result<(), DomainError> {
-    let submission_bytes = proof_body_len.saturating_add(helpers_len);
-    let projected = other_bytes
-        .saturating_add(statement_len)
-        .saturating_add(submission_bytes);
-    if projected > MAX_MERGED_SOURCE_BYTES {
-        return Err(DomainError::BadRequest(format!(
-            "submission would push task {task_id} assembled proof size to ~{projected} bytes (existing other fragments: {other_bytes} bytes, submission: {submission_bytes} bytes), exceeding the 2 MiB ({MAX_MERGED_SOURCE_BYTES} bytes) whole-task merge limit; shorten the proof/helpers or replan oversized nodes"
-        )));
-    }
-    Ok(())
-}
 
 /// Assembled Lean 4 source file, frozen theorem signature, effective imports,
 /// server-authorized allowed imports, and SHA-256 digest bound to

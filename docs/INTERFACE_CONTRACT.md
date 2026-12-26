@@ -164,8 +164,10 @@ JSON-RPC `-32003`，绝不放宽权限）。
 `VERIFIED` / `DECOMPOSED` 节点的声明、正文（或拼接）、辅助代码的 UTF-8 字节总和。
 另有 `limit_bytes`、`remaining_bytes`、`over_by_bytes`。这些数字只对应单文件片段预算，
 不含本次输入或最终格式开销。它们与普通概览中含预留量的 `merge_capacity.estimated_source_bytes` 不同。
-现有片段已经用尽单文件预算时会给出 `warning`，不修改派单策略。快照可能滞后，读取失败或超过 250 ms 时省略此字段，
-不影响已发出的租约。没有提示不保证一定能通过预检。
+`advisory_only=true`。达到单文件阈值时会给出 `warning`，整题累计量不会拦截单节点提交。每份组装后的单节点请求
+仍受 2 MiB 限制。`merge_mode` 是当前任务的合并模式，终局时可能从 `single_file` 提升为
+[`multi_file`](../deploy/multi-file-merge.md)。预览不会触发切换，也不推断多文件 Worker 是否在线。
+快照可能滞后，列表或领取时读取失败或超过 250 ms 会省略此字段，不影响已发出的租约。
 
 Planner 和管理员可用下面两组 `inspect_task` 参数查询容量。指定 `capacity_preview` 时仅返回容量视图，
 不含源码、注释或失败历史。省略它可取回原来的完整概览。

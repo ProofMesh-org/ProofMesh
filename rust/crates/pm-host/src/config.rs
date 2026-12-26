@@ -11,7 +11,7 @@ use std::time::Duration;
 use pm_domain::{sanitize_build_commit, sanitize_deployed_at, sanitize_origin};
 use pm_router::{RouteGroup, TrafficConfig};
 use pm_service::live::tiers::TierRules;
-use pm_service::verifier::ExternalVerifierConfig;
+use pm_service::verifier::{ExternalVerifierConfig, MultiMergeConfig};
 
 pub(crate) mod observability;
 mod parsing;
@@ -124,6 +124,7 @@ pub struct HostConfig {
     pub external_verifier: Option<ExternalVerifierConfig>,
     pub delivery_verifiers: Vec<(String, ExternalVerifierConfig)>,
     pub verifier_quarantine_token: Option<String>,
+    pub multi_merge: Option<MultiMergeConfig>,
 }
 
 impl HostConfig {
@@ -515,6 +516,11 @@ impl HostConfig {
         let external_verifier = verifier::parse_external_verifier(&lookup)?;
         let verifier_quarantine_token =
             verifier::parse_verifier_quarantine_token(&lookup, external_verifier.as_ref())?;
+        let multi_merge = verifier::parse_multi_merge_config(
+            &lookup,
+            external_verifier.as_ref(),
+            verifier_quarantine_token.as_deref(),
+        )?;
         let delivery_verifiers = verifier::parse_delivery_verifiers(
             &lookup,
             external_verifier.as_ref(),
@@ -613,6 +619,7 @@ impl HostConfig {
             external_verifier,
             delivery_verifiers,
             verifier_quarantine_token,
+            multi_merge,
         })
     }
 }
