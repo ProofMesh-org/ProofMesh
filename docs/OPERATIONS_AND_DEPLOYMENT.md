@@ -134,6 +134,26 @@ psql -X -v ON_ERROR_STOP=1 --dbname=service=proofmesh-restore \
 2. 模拟未决请求重启、拆解计划替换和晚到结果。旧请求不能覆盖新计划，重复完成不能改写结果、重复扣退预算或增加验证记录。核对有回执的正式提交和无回执的草稿。
 3. [队列回归](../rust/crates/pm-data/tests/pg_queue_integration/external_job_storage.rs)覆盖大小输入、窗口边界、提交回执和迟到重放。仅在一次性 PG16 测试库设置 `PROOFMESH_DATABASE_URL` 和 `PROOFMESH_REQUIRE_PG_TEST=1`，运行 `cargo test --locked --manifest-path rust/Cargo.toml -p pm-data --test pg_queue_integration external_job_storage`。
 
+**同快照内容比对**。如需验证迁移存储或归档取回前后的数据，在任何重放、补派或其他写入之前执行[恢复比对](sql/external-verification-recovery.sql)。准备两份无写入的隔离库，将 `proofmesh-reference` 指向可信基线，将 `proofmesh-restore` 指向同一快照的待验副本。两边使用 PG16、UTF-8、相同的迁移版本、列顺序、类型和 Host schema，并确保只读角色能读取两张表的全部行。不要拿当前在线库和旧备份比较。示例从仓库根目录执行：
+
+```sh
+(
+  set -eu
+  recovery_summary() {
+    PGCLIENTENCODING=UTF8 psql -X -qAt -v ON_ERROR_STOP=1 --dbname="service=$1" \
+      -c 'BEGIN READ ONLY' -c 'SET LOCAL statement_timeout = 30000' \
+      -f docs/sql/external-verification-recovery.sql -c 'ROLLBACK'
+  }
+  baseline=$(recovery_summary proofmesh-reference)
+  restored=$(recovery_summary proofmesh-restore)
+  test "$(printf '%s\n' "$baseline" | wc -l)" -eq 2
+  test "$baseline" = "$restored"
+  echo 'External jobs and submission receipts match.'
+)
+```
+
+每张表只输出表名、行数和整表内容摘要，空表也有一行。按行对键和所有字段的 PG16 二进制表示一起计算摘要，再分桶排序汇总。两份输入对调、空字符串替换 NULL 或回执内容变化都能检出，物理顺序与列压缩无关。查询会读取全部大字段并可能用到排序临时空间，只在隔离环境按需执行。超时、缺行或不一致时停止验收，先核对快照来源、schema 和读取权限。摘要仅限内部比对，仍需独立核对备份来源、文件校验值、其余关联表和上面的重放行为。
+
 另行评估冷热分层前，按操作和年龄测量实际回读，明确申诉与保留期限，演练冷存校验、取回、失败回退及删除联动。作业表对节点和任务有级联外键，其他关联表可能阻止删除。应在合成库验证合法删除后无孤立副本，拒绝删除时仍可回查。未通过这些检查时保留现有数据。
 
 ### Caddy 切流与回滚
