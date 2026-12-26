@@ -410,7 +410,7 @@ fn strict_import_allowlist_and_unified_proof_body_frame_guards() {
 }
 
 #[test]
-fn rejects_root_leaf_goal_helper_and_oversized_projected_task() {
+fn rejects_root_leaf_goal_helper_and_oversized_single_node() {
     let ctx = LeafVerificationContext {
         node_id: "root".into(),
         task_id: "t-root".into(),
@@ -428,8 +428,10 @@ fn rejects_root_leaf_goal_helper_and_oversized_projected_task() {
         "expected collision error, got: {err}"
     );
 
-    assert!(check_projected_task_bytes("t-root", 1_000_000, 100, 500_000, 0).is_ok());
-    let over = check_projected_task_bytes("t-root", 1_800_000, 100, 400_000, 0).unwrap_err();
+    let near_limit_body = format!("by\n  -- {}\n  trivial", "a".repeat(2 * 1024 * 1024 - 1024));
+    let helpers_push_over = format!("-- {}", "b".repeat(2048));
+    let over =
+        assemble_leaf_obligation(&ctx, &near_limit_body, &helpers_push_over, None).unwrap_err();
     assert!(matches!(over, DomainError::BadRequest(_)));
-    assert!(over.to_string().contains("2 MiB"));
+    assert!(over.to_string().contains("2 MiB"), "got: {over}");
 }

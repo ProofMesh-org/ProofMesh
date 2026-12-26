@@ -1068,7 +1068,7 @@ async fn commit_verified_proof_is_atomic_idempotent_and_cas_safe() {
 }
 
 #[tokio::test]
-async fn concurrent_leaf_commits_recheck_the_whole_task_byte_budget_under_task_lock() {
+async fn concurrent_leaf_commits_succeed_above_single_file_merge_threshold() {
     let Some(f) = queue_cas_fixture("pm_merge_budget_race", 8).await else {
         return;
     };
@@ -1090,17 +1090,6 @@ async fn concurrent_leaf_commits_recheck_the_whole_task_byte_budget_under_task_l
     let ca = f.claim("budget-a", "Ada:1", "Ada", 1_700_000_000.0).await;
     let cb = f.claim("budget-b", "Bob:2", "Bob", 1_700_000_000.0).await;
     let proof_body = "p".repeat(120_000);
-    for node_id in ["budget-a", "budget-b"] {
-        let other = f
-            .repo
-            .task_other_fragment_bytes(task_id, &[node_id.to_owned()])
-            .await
-            .unwrap();
-        assert!(
-            other + "theorem t : True".len() + proof_body.len() <= 2 * 1024 * 1024,
-            "the fast preflight must accept each leaf independently"
-        );
-    }
 
     let barrier = Arc::new(Barrier::new(2));
     let request_a = verified_req(
@@ -1143,16 +1132,8 @@ async fn concurrent_leaf_commits_recheck_the_whole_task_byte_budget_under_task_l
         }
     });
     let (result_a, result_b) = tokio::join!(h1, h2);
-    let results = [result_a.unwrap(), result_b.unwrap()];
-    assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
-    let rejected = results
-        .iter()
-        .find_map(|result| match result {
-            Err(DataError::InvalidInput(message)) => Some(message),
-            _ => None,
-        })
-        .expect("the second leaf must be rejected by the locked recheck");
-    assert!(rejected.contains("exceeding the 2 MiB"));
+    assert!(result_a.unwrap().is_ok());
+    assert!(result_b.unwrap().is_ok());
 
     let statuses: Vec<(String, String)> = sqlx::query_as(
         "SELECT node_id, status FROM nodes
@@ -1166,14 +1147,7 @@ async fn concurrent_leaf_commits_recheck_the_whole_task_byte_budget_under_task_l
             .iter()
             .filter(|(_, status)| status == "VERIFIED")
             .count(),
-        1
-    );
-    assert_eq!(
-        statuses
-            .iter()
-            .filter(|(_, status)| status == "LEASED")
-            .count(),
-        1
+        2
     );
 
     f.cleanup().await;

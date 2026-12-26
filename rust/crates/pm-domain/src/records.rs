@@ -155,6 +155,10 @@ pub struct TaskSummaryRecord {
     pub recent_activity_at: Option<f64>,
 }
 
+fn default_merge_mode() -> String {
+    crate::MERGE_MODE_SINGLE_FILE.to_owned()
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TaskRecord {
     pub task_id: String,
@@ -170,6 +174,10 @@ pub struct TaskRecord {
     pub frozen_statement: String,
     pub imports: Vec<String>,
     pub merged_source: Option<String>,
+    #[serde(default = "default_merge_mode")]
+    pub merge_mode: String,
+    #[serde(default)]
+    pub merged_manifest_json: Option<String>,
     pub merge_error: Option<String>,
     pub merge_version: i32,
     pub allowed_imports: Vec<String>,

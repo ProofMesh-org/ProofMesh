@@ -1135,6 +1135,7 @@ version = "4.3.1"
 dependencies = [
  "async-trait",
  "axum",
+ "http-body",
  "http-body-util",
  "pm-domain",
  "pm-service",

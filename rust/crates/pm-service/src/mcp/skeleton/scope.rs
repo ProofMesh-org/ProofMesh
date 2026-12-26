@@ -360,6 +360,14 @@ fn classify_optional_scope_arg(token: Token<'_>) -> OptionalScopeArg {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScopeMode {
+    SingleFile,
+    MultiFile,
+}
+
+const MAX_MULTI_FILE_FRAGMENT_BYTES: usize = 4 * 1024 * 1024;
+
 /// Validate a member-supplied Lean fragment (`proof_body`, `helpers`, `glue_proof`,
 /// `shared_prelude`, `child.statement`) for size, comment/literal balance,
 /// comment-only emptiness, reserved ProofMesh/executor identifiers, dotted/guillemet
@@ -367,9 +375,35 @@ fn classify_optional_scope_arg(token: Token<'_>) -> OptionalScopeArg {
 /// modifiers (`private`, `protected`, `mutual`, `export`, standalone `scoped`,
 /// non-standalone global `instance`).
 pub fn check_scoped_fragment(code: &str, name: &str, allow_empty: bool) -> Result<(), DomainError> {
-    if code.len() > MAX_PROOF_BYTES {
+    check_fragment_with_mode(code, name, allow_empty, ScopeMode::SingleFile)
+}
+
+/// Validate a stored Lean fragment rendered into its own isolated multi-file
+/// Lake module (`ProofMeshTask/Node_n<seq>.lean`). Preserves balanced
+/// comment/string/scope framing, reserved identifier isolation, and meta-exec
+/// / FFI guards while allowing file-local `private` / `protected` / `mutual` /
+/// `scoped` / `instance` constructs present in historical verified nodes.
+pub fn check_multi_file_fragment(
+    code: &str,
+    name: &str,
+    allow_empty: bool,
+) -> Result<(), DomainError> {
+    check_fragment_with_mode(code, name, allow_empty, ScopeMode::MultiFile)
+}
+
+fn check_fragment_with_mode(
+    code: &str,
+    name: &str,
+    allow_empty: bool,
+    mode: ScopeMode,
+) -> Result<(), DomainError> {
+    let max_bytes = match mode {
+        ScopeMode::SingleFile => MAX_PROOF_BYTES,
+        ScopeMode::MultiFile => MAX_MULTI_FILE_FRAGMENT_BYTES,
+    };
+    if code.len() > max_bytes {
         return Err(DomainError::BadRequest(format!(
-            "{name} exceeds maximum size of {MAX_PROOF_BYTES} bytes"
+            "{name} exceeds maximum size of {max_bytes} bytes"
         )));
     }
     if !allow_empty && code.trim().is_empty() {
@@ -392,6 +426,7 @@ pub fn check_scoped_fragment(code: &str, name: &str, allow_empty: bool) -> Resul
         "ProofMeshHelpers",
         "ProofMesh.Node_",
         "proofMeshRootFrozenContract",
+        "proofMeshAuditFrozenContract",
     ]
     .iter()
     .any(|reserved| visible.contains(reserved))
@@ -418,22 +453,44 @@ pub fn check_scoped_fragment(code: &str, name: &str, allow_empty: bool) -> Resul
             )));
         }
 
-        if matches!(word, "private" | "protected" | "mutual" | "export") {
-            return Err(DomainError::BadRequest(format!(
-                "{name}: `{word}` is forbidden under external Lean verification"
-            )));
-        }
-        if word == "scoped"
-            && !(same_line_after_prev && previous.is_some_and(|prev| prev.text == "open"))
-        {
-            return Err(DomainError::BadRequest(format!(
-                "{name}: only `open scoped` is allowed, not standalone `scoped`"
-            )));
-        }
-        if word == "instance" && !is_allowed_local_instance(&visible, &tokens, i) {
-            return Err(DomainError::BadRequest(format!(
-                "{name}: only standalone `local instance` is allowed, not global `instance`"
-            )));
+        match mode {
+            ScopeMode::SingleFile => {
+                if matches!(word, "private" | "protected" | "mutual" | "export") {
+                    return Err(DomainError::BadRequest(format!(
+                        "{name}: `{word}` is forbidden under external Lean verification"
+                    )));
+                }
+                if word == "scoped"
+                    && !(same_line_after_prev && previous.is_some_and(|prev| prev.text == "open"))
+                {
+                    return Err(DomainError::BadRequest(format!(
+                        "{name}: only `open scoped` is allowed, not standalone `scoped`"
+                    )));
+                }
+                if word == "instance" && !is_allowed_local_instance(&visible, &tokens, i) {
+                    return Err(DomainError::BadRequest(format!(
+                        "{name}: only standalone `local instance` is allowed, not global `instance`"
+                    )));
+                }
+            }
+            ScopeMode::MultiFile => {
+                if matches!(
+                    word,
+                    "export"
+                        | "builtin_initialize"
+                        | "initialize"
+                        | "run_cmd"
+                        | "run_meta"
+                        | "elab_rules"
+                        | "implemented_by"
+                        | "extern"
+                        | "unsafe"
+                ) {
+                    return Err(DomainError::BadRequest(format!(
+                        "{name}: `{word}` is forbidden in multi-file Lake modules"
+                    )));
+                }
+            }
         }
 
         if matches!(word, "namespace" | "section") {

@@ -529,9 +529,15 @@ impl<R: TaskRepository> WorkbenchService<R> {
                 .map_err(DataError::into_domain)?;
             view["pending_proposals"] = json!(pending);
         }
+        view["merge_mode"] = json!(t.merge_mode);
         if auth.planner() {
             if include_proofs {
                 view["merged_source"] = json!(t.merged_source);
+                view["merged_manifest"] = t
+                    .merged_manifest_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                    .unwrap_or(Value::Null);
             }
             view["merge_error"] = json!(t.merge_error);
         }

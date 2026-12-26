@@ -12,7 +12,8 @@ const LOAD_RETRY_SECONDS: f64 = 60.0;
 // verifier retries are checked later, against the hash of the assembled module.
 const NEXT: &str = r#"
  SELECT t.task_id, t.merge_version FROM tasks t
- WHERE t.backend='lean' AND t.status IN ('ACTIVE','MERGED') AND t.merge_version>0
+ WHERE t.backend='lean' AND t.merge_mode='single_file'
+ AND t.status IN ('ACTIVE','MERGED') AND t.merge_version>0
  AND EXISTS (SELECT 1 FROM nodes n WHERE n.task_id=t.task_id
              AND n.parent_node_id IS NULL AND n.status IN ('VERIFIED','DECOMPOSED'))
  AND NOT EXISTS (SELECT 1 FROM nodes n WHERE n.task_id=t.task_id
@@ -147,8 +148,15 @@ impl PgRepositories {
             }
             Err(error) if defer_failures => {
                 drop(tx);
+                if matches!(error, DataError::InvalidInput(_)) {
+                    let promoted = self.promote_task_to_multi_file(cursor, version).await?;
+                    tracing::info!(
+                        task_id = %cursor, merge_version = version, promoted, %error,
+                        "task exceeded single-file read budget; promoted to multi_file merge mode"
+                    );
+                    return Ok(None);
+                }
                 let reason = match &error {
-                    DataError::InvalidInput(_) => "budget",
                     DataError::Decode(_) => "decode",
                     _ => "read",
                 };
@@ -158,9 +166,6 @@ impl PgRepositories {
                     "whole-task merge input deferred"
                 );
                 self.defer_merge_load(cursor, version, reason).await?;
-                if matches!(error, DataError::InvalidInput(_)) {
-                    return Ok(None);
-                }
                 Err(error)
             }
             Err(error) => Err(error),
