@@ -125,7 +125,7 @@ impl ClusterRepository for PgRepositories {
         online_window_seconds: f64,
     ) -> Result<ClusterLiveRaw, DataError> {
         let mut tx = self.pool.begin_read_only().await?;
-        let value = snapshot(&mut tx, now, online_window_seconds, &self.live_cache).await?;
+        let value = snapshot(&mut tx, now, online_window_seconds, None).await?;
         tx.commit().await?;
         Ok(value)
     }
@@ -137,8 +137,9 @@ impl ClusterRepository for PgRepositories {
         let mut tx = self.pool.begin_read_only().await?;
         let mut raw = member_presence(&mut tx, now, online_window_seconds).await?;
         raw.tasks = tasks::summaries(&mut tx, now, &TaskListFilter::default()).await?;
-        raw.totals = ClusterTotalsRecord::decode(&sqlx::query(TOTALS).fetch_one(&mut *tx).await?)?;
-        raw.contributions = super::contribution::load(&mut tx, &self.live_cache).await?;
+        let history = contribution::load(&mut tx, &self.live_cache, false).await?;
+        raw.totals = totals(&mut tx, history.active_seconds).await?;
+        raw.contributions = history.inputs;
         tx.commit().await?;
         Ok(raw)
     }
@@ -148,7 +149,7 @@ impl ClusterRepository for PgRepositories {
         online_window_seconds: f64,
     ) -> Result<ClusterLiveRaw, DataError> {
         let mut tx = self.pool.begin_read_only().await?;
-        let raw = presence(&mut tx, now, online_window_seconds, &self.live_cache).await?;
+        let raw = member_presence(&mut tx, now, online_window_seconds).await?;
         tx.commit().await?;
         Ok(raw)
     }
@@ -160,11 +161,11 @@ impl ClusterRepository for PgRepositories {
         task_details: bool,
     ) -> Result<ClusterLiveRaw, DataError> {
         let mut tx = self.pool.begin_read_only().await?;
-        let mut value = snapshot(&mut tx, now, online_window_seconds, &self.live_cache).await?;
+        let mut value =
+            snapshot(&mut tx, now, online_window_seconds, Some(&self.live_cache)).await?;
         if private {
             value.recent_notes = super::telemetry::notes(&mut tx).await?;
         }
-        value.contributions = super::contribution::load(&mut tx, &self.live_cache).await?;
         if task_details {
             (value.task_nodes, value.task_failures) = tasks::task_details(
                 &mut tx,
@@ -390,27 +391,42 @@ async fn snapshot(
     db: &mut PgConnection,
     now: f64,
     window: f64,
-    cache: &live_cache::LiveCache,
+    contributions: Option<&live_cache::LiveCache>,
 ) -> Result<ClusterLiveRaw, DataError> {
+    let notes_count = sqlx::query_scalar("SELECT count(*) FROM task_notes")
+        .fetch_one(&mut *db)
+        .await?;
+    let tasks = tasks::summaries(db, now, &TaskListFilter::default()).await?;
+    let mut history = match contributions {
+        Some(cache) => contribution::load(db, cache, true).await?,
+        None => summary_only(db).await?,
+    };
+    history.usage.notes_count = notes_count;
     Ok(ClusterLiveRaw {
-        usage: usage(db, now).await?,
+        usage: history.usage,
+        contributions: history.inputs,
         maintenance: maintenance(db).await?,
         schedule: policy(db, now).await?,
-        tasks: tasks::summaries(db, now, &TaskListFilter::default()).await?,
-        totals: ClusterTotalsRecord::decode(&sqlx::query(TOTALS).fetch_one(&mut *db).await?)?,
+        tasks,
+        totals: totals(db, history.active_seconds).await?,
         recent_verifications: list(db, sqlx::query(RECENT_VERIFICATIONS)).await?,
-        recent_completions: list(db, sqlx::query(RECENT_COMPLETIONS)).await?,
-        ..presence(db, now, window, cache).await?
+        recent_completions: history.recent,
+        ..member_presence(db, now, window).await?
     })
 }
 
-async fn presence(
+async fn totals(
     db: &mut PgConnection,
-    now: f64,
-    window: f64,
-    _cache: &live_cache::LiveCache,
-) -> Result<ClusterLiveRaw, DataError> {
-    member_presence(db, now, window).await
+    active_seconds_total: f64,
+) -> Result<ClusterTotalsRecord, DataError> {
+    let row = sqlx::query(TOTALS).fetch_one(db).await?;
+    Ok(ClusterTotalsRecord {
+        tasks_merged: row.try_get("tasks_merged")?,
+        verification_runs: row.try_get("verification_runs")?,
+        verification_runs_passed: row.try_get("verification_runs_passed")?,
+        verification_ms_total: row.try_get("verification_ms_total")?,
+        active_seconds_total,
+    })
 }
 
 async fn member_presence(
@@ -426,21 +442,27 @@ async fn member_presence(
     })
 }
 
-async fn usage(db: &mut PgConnection, _now: f64) -> Result<LiveUsage, DataError> {
+// The legacy snapshot does not request scoring inputs. Keep the aggregation
+// in PostgreSQL and return only the totals and the ten most recent rows.
+async fn summary_only(db: &mut PgConnection) -> Result<contribution::History, DataError> {
     let tokens = sqlx::query(
         "SELECT COALESCE(sum(reported_total_tokens),0)::text AS proof,
         COALESCE(sum(reported_input_tokens),0)::text AS input,
         COALESCE(sum(reported_output_tokens),0)::text AS output,
-        (SELECT count(*) FROM task_notes) AS notes FROM contribution_sessions",
+        COALESCE(sum(active_seconds),0) AS active_seconds FROM contribution_sessions",
     )
     .fetch_one(&mut *db)
     .await?;
-    Ok(LiveUsage {
-        proof_tokens: rows::token_count(&tokens, "proof")?,
-        exploration_tokens: 0,
-        input_tokens: rows::token_count(&tokens, "input")?,
-        output_tokens: rows::token_count(&tokens, "output")?,
-        notes_count: tokens.try_get("notes")?,
+    Ok(contribution::History {
+        usage: LiveUsage {
+            proof_tokens: rows::token_count(&tokens, "proof")?,
+            input_tokens: rows::token_count(&tokens, "input")?,
+            output_tokens: rows::token_count(&tokens, "output")?,
+            ..Default::default()
+        },
+        active_seconds: tokens.try_get("active_seconds")?,
+        recent: list(db, sqlx::query(RECENT_COMPLETIONS)).await?,
+        ..Default::default()
     })
 }
 
@@ -528,8 +550,7 @@ const TOTALS: &str = "
 SELECT (SELECT count(merged_source) FROM tasks) AS tasks_merged,
        count(*) AS verification_runs,
        coalesce(sum(ok), 0)::bigint AS verification_runs_passed,
-       coalesce(sum(duration_ms::float8), 0) AS verification_ms_total,
-       (SELECT coalesce(sum(active_seconds), 0) FROM contribution_sessions) AS active_seconds_total
+       coalesce(sum(duration_ms::float8), 0) AS verification_ms_total
 FROM verifications";
 
 // Dispatch queue projection (#416 E): ACTIVE, dispatch-enabled tasks for one backend.
