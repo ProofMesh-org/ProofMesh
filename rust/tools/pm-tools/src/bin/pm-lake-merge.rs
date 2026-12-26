@@ -234,15 +234,11 @@ fn cmd_verify(flags: &BTreeMap<String, String>) -> Result<(), String> {
     scrub_secret_env_vars();
     let project_dir = PathBuf::from(req_flag(flags, "--project-dir")?);
     let opts = build_verify_opts(flags, Vec::new())?;
-    probe_sandbox(&opts.sandbox)?;
-    if opts.sandbox.mode == SandboxMode::DirectUnsafe {
-        eprintln!(
-            "[pm-lake-merge] WARNING: running Lean with --sandbox direct-unsafe (env cleared + no_new_privs; ensure outer container/VM isolation)"
-        );
-    }
 
     let (_tmp_build, build_dir) = if let Some(dir) = flags.get("--build-dir") {
-        (None, PathBuf::from(dir))
+        let p = PathBuf::from(dir);
+        fs::create_dir_all(&p).map_err(|e| format!("mkdir {}: {e}", p.display()))?;
+        (None, p)
     } else {
         let tmp = tempfile::Builder::new()
             .prefix("pm-lake-build-")
@@ -251,6 +247,18 @@ fn cmd_verify(flags: &BTreeMap<String, String>) -> Result<(), String> {
         let p = tmp.path().to_path_buf();
         (Some(tmp), p)
     };
+
+    probe_sandbox(
+        &opts.sandbox,
+        &opts.lean_bin,
+        &opts.base_lean_path,
+        &build_dir,
+    )?;
+    if opts.sandbox.mode == SandboxMode::DirectUnsafe {
+        eprintln!(
+            "[pm-lake-merge] WARNING: running Lean with --sandbox direct-unsafe (env cleared + no_new_privs; ensure outer container/VM isolation)"
+        );
+    }
 
     let outcome = verify_exported_project(&project_dir, &build_dir, &opts)?;
     if let Some(out_path) = flags.get("--outcome-out") {
@@ -359,7 +367,12 @@ fn init_coordinator(flags: &BTreeMap<String, String>) -> Result<CoordinatorRunti
     }
 
     let verify_opts = build_verify_opts(flags, masked_secrets)?;
-    probe_sandbox(&verify_opts.sandbox)?;
+    probe_sandbox(
+        &verify_opts.sandbox,
+        &verify_opts.lean_bin,
+        &verify_opts.base_lean_path,
+        &work_dir,
+    )?;
     if verify_opts.sandbox.mode == SandboxMode::DirectUnsafe {
         eprintln!(
             "[pm-lake-merge] WARNING: running coordinator with --sandbox direct-unsafe; prefer --sandbox bwrap or split `verify` + `sign`/`settle` across separate OS users"
@@ -413,7 +426,7 @@ fn main() -> ExitCode {
                 receipt_key: &rt.receipt_key,
             };
             let mut backoff = BackoffTracker::default();
-            run_cycle(&rt.client, &verifier, &cfg, &mut backoff, Instant::now())
+            run_cycle(&rt.client, &verifier, &cfg, &mut backoff, &Instant::now)
                 .map(|_| ())
                 .map_err(|e| e.to_string())
         }),
@@ -439,7 +452,7 @@ fn main() -> ExitCode {
                     let mut backoff = BackoffTracker::default();
                     loop {
                         if let Err(e) =
-                            run_cycle(&rt.client, &verifier, &cfg, &mut backoff, Instant::now())
+                            run_cycle(&rt.client, &verifier, &cfg, &mut backoff, &Instant::now)
                         {
                             eprintln!("[pm-lake-merge] list_pending cycle error: {e}");
                         }

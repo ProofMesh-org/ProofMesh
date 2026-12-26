@@ -253,13 +253,14 @@ pub struct CycleConfig<'a> {
 }
 
 /// Processes every pending `multi_file` task with strict per-task error
-/// isolation: a failing task records backoff and NEVER blocks subsequent tasks.
+/// isolation: a failing task records backoff measured from the monotonic clock
+/// at failure time (`now_fn()`) and NEVER blocks subsequent tasks.
 pub fn run_cycle(
     host: &dyn MultiMergeHostApi,
     verifier: &dyn ProjectVerifier,
     cfg: &CycleConfig<'_>,
     backoff: &mut BackoffTracker,
-    now: Instant,
+    now_fn: &dyn Fn() -> Instant,
 ) -> Result<CycleReport, HostError> {
     let pending = host.list_pending_tasks()?;
     backoff.prune_absent(&pending);
@@ -275,7 +276,7 @@ pub fn run_cycle(
 
     for task in &pending {
         if let Some((remaining, last_err)) =
-            backoff.cooldown_remaining(&task.task_id, task.merge_version, now)
+            backoff.cooldown_remaining(&task.task_id, task.merge_version, now_fn())
         {
             let secs = remaining.as_secs().max(1);
             eprintln!(
@@ -291,7 +292,7 @@ pub fn run_cycle(
             continue;
         }
 
-        let record = process_one_task(host, verifier, cfg, task, backoff, now);
+        let record = process_one_task(host, verifier, cfg, task, backoff, now_fn);
         match &record {
             TaskRunRecord::Settled { .. } => report.settled += 1,
             TaskRunRecord::SkippedBackoff { .. } => report.skipped_backoff += 1,
@@ -325,7 +326,7 @@ fn process_one_task(
     cfg: &CycleConfig<'_>,
     task: &MultiMergePendingTask,
     backoff: &mut BackoffTracker,
-    now: Instant,
+    now_fn: &dyn Fn() -> Instant,
 ) -> TaskRunRecord {
     let scratch = match tempfile::Builder::new()
         .prefix(&format!("mm-{}-v{}-", task.task_id, task.merge_version))
@@ -337,7 +338,7 @@ fn process_one_task(
             let delay = backoff.record_retryable(
                 &task.task_id,
                 task.merge_version,
-                now,
+                now_fn(),
                 false,
                 msg.clone(),
             );
@@ -370,7 +371,7 @@ fn process_one_task(
         let delay = backoff.record_retryable(
             &task.task_id,
             task.merge_version,
-            now,
+            now_fn(),
             is_conflict,
             err.message.clone(),
         );
@@ -392,7 +393,7 @@ fn process_one_task(
 
     if let Err(err) = export_ndjson_to_project(&ndjson_path, &project_dir, cfg.export_opts) {
         let delay =
-            backoff.record_deterministic(&task.task_id, task.merge_version, now, err.clone());
+            backoff.record_deterministic(&task.task_id, task.merge_version, now_fn(), err.clone());
         eprintln!(
             "[pm-lake-merge] deterministic export/assembly error for {} v{} (cooldown {}s): {err}",
             task.task_id,
@@ -414,7 +415,7 @@ fn process_one_task(
             let delay = backoff.record_retryable(
                 &task.task_id,
                 task.merge_version,
-                now,
+                now_fn(),
                 false,
                 err.clone(),
             );
@@ -441,7 +442,7 @@ fn process_one_task(
             let delay = backoff.record_retryable(
                 &task.task_id,
                 task.merge_version,
-                now,
+                now_fn(),
                 false,
                 msg.clone(),
             );
@@ -466,7 +467,7 @@ fn process_one_task(
             let delay = backoff.record_retryable(
                 &task.task_id,
                 task.merge_version,
-                now,
+                now_fn(),
                 is_conflict,
                 err.message.clone(),
             );
@@ -496,7 +497,7 @@ fn process_one_task(
         let delay = backoff.record_retryable(
             &task.task_id,
             task.merge_version,
-            now,
+            now_fn(),
             false,
             detail.clone(),
         );
@@ -710,7 +711,7 @@ mod tests {
         let t0 = Instant::now();
 
         // Cycle 1: L-bad fails assembly deterministically, L-good STILL settles in the same cycle!
-        let r1 = run_cycle(&host, &PassThroughVerifier, &cfg, &mut backoff, t0).unwrap();
+        let r1 = run_cycle(&host, &PassThroughVerifier, &cfg, &mut backoff, &|| t0).unwrap();
         assert_eq!(r1.deterministic_errors, 1);
         assert_eq!(r1.settled, 1);
         assert_eq!(
@@ -722,27 +723,15 @@ mod tests {
         // Cycle 2 (+10s, inside cooldown): L-bad v1 is skipped without re-downloading.
         *host.pending.lock().unwrap() = vec![pending_task("L-bad", 1)];
         let downloads_before = host.downloads.lock().unwrap().len();
-        let r2 = run_cycle(
-            &host,
-            &PassThroughVerifier,
-            &cfg,
-            &mut backoff,
-            t0 + Duration::from_secs(10),
-        )
-        .unwrap();
+        let t2 = t0 + Duration::from_secs(10);
+        let r2 = run_cycle(&host, &PassThroughVerifier, &cfg, &mut backoff, &|| t2).unwrap();
         assert_eq!(r2.skipped_backoff, 1);
         assert_eq!(host.downloads.lock().unwrap().len(), downloads_before);
 
         // Cycle 3 (+11s, after replan bumps L-bad to v2): cooldown resets immediately and settles!
         *host.pending.lock().unwrap() = vec![pending_task("L-bad", 2)];
-        let r3 = run_cycle(
-            &host,
-            &PassThroughVerifier,
-            &cfg,
-            &mut backoff,
-            t0 + Duration::from_secs(11),
-        )
-        .unwrap();
+        let t3 = t0 + Duration::from_secs(11);
+        let r3 = run_cycle(&host, &PassThroughVerifier, &cfg, &mut backoff, &|| t3).unwrap();
         assert_eq!(r3.settled, 1);
         assert_eq!(r3.deterministic_errors, 0);
         assert_eq!(
@@ -794,12 +783,84 @@ mod tests {
         let mut backoff = BackoffTracker::default();
         let t0 = Instant::now();
 
-        let report = run_cycle(&host, &PassThroughVerifier, &cfg, &mut backoff, t0).unwrap();
+        let report = run_cycle(&host, &PassThroughVerifier, &cfg, &mut backoff, &|| t0).unwrap();
         assert_eq!(report.retryable_errors, 2);
         assert_eq!(report.settled, 1);
         assert_eq!(
             *host.settled.lock().unwrap(),
             vec![("L-ok".into(), 1, "passed".into())]
         );
+    }
+
+    #[test]
+    fn cooldown_uses_monotonic_clock_at_failure_time_not_cycle_start() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct SlowVerifier<'a> {
+            elapsed_secs: &'a AtomicU64,
+        }
+        impl ProjectVerifier for SlowVerifier<'_> {
+            fn verify_project(
+                &self,
+                project_dir: &Path,
+                build_dir: &Path,
+            ) -> Result<VerifyOutcome, String> {
+                // Simulate a 120s compile on the first task before the second task fails.
+                self.elapsed_secs.fetch_add(120, Ordering::SeqCst);
+                PassThroughVerifier.verify_project(project_dir, build_dir)
+            }
+        }
+
+        let work = tempfile::tempdir().unwrap();
+        let mut exports = BTreeMap::new();
+        exports.insert(("L-slow".into(), 1), Ok(ndjson_for("L-slow", 1, "")));
+        exports.insert(
+            ("L-fail-after".into(), 1),
+            Err(HostError::new(HostErrorKind::Transient, "503 unavailable")),
+        );
+        let host = FakeHost {
+            pending: Mutex::new(vec![
+                pending_task("L-slow", 1),
+                pending_task("L-fail-after", 1),
+            ]),
+            exports: Mutex::new(exports),
+            downloads: Mutex::new(Vec::new()),
+            settled: Mutex::new(Vec::new()),
+        };
+        let export_opts = ExportOptions {
+            toolchain: "leanprover/lean4:v4.36.0".into(),
+            mathlib_rev: None,
+        };
+        let cfg = CycleConfig {
+            work_dir: work.path(),
+            archive_dir: None,
+            export_opts: &export_opts,
+            receipt_key: "synthetic-test-receipt-key-0123456789abcdef",
+        };
+        let mut backoff = BackoffTracker::default();
+        let base = Instant::now();
+        let elapsed_secs = AtomicU64::new(0);
+        let now_fn = || base + Duration::from_secs(elapsed_secs.load(Ordering::SeqCst));
+
+        let r1 = run_cycle(
+            &host,
+            &SlowVerifier {
+                elapsed_secs: &elapsed_secs,
+            },
+            &cfg,
+            &mut backoff,
+            &now_fn,
+        )
+        .unwrap();
+        assert_eq!(r1.settled, 1);
+        assert_eq!(r1.retryable_errors, 1);
+
+        // At t0 + 140s (20s after L-fail-after failed at t0 + 120s), its 30s
+        // cooldown MUST still have ~10s remaining (would have expired at t0+30s
+        // if computed from cycle start t0!).
+        let rem = backoff
+            .cooldown_remaining("L-fail-after", 1, base + Duration::from_secs(140))
+            .expect("cooldown must be measured from failure time t0+120s");
+        assert_eq!(rem.0.as_secs(), 10);
     }
 }

@@ -101,48 +101,46 @@ pub fn parse_sandbox_config(
     })
 }
 
-/// Fail-closed startup probe verifying `bwrap` works in the current kernel /
-/// AppArmor environment (mirrors `pm-executor/src/linux.rs::probe_bwrap`).
-pub fn probe_sandbox(config: &SandboxConfig) -> Result<(), String> {
+/// Fail-closed startup probe verifying `bwrap` works with the actual Lean
+/// binary, `LEAN_PATH`, work directory mounts, and secret-file masks
+/// (mirrors `pm-executor/src/linux.rs::probe_bwrap` while also exercising the
+/// real runtime mounts and executable).
+pub fn probe_sandbox(
+    config: &SandboxConfig,
+    lean_bin: &Path,
+    lean_path: &str,
+    work_probe_root: &Path,
+) -> Result<(), String> {
     let SandboxMode::Bwrap { bwrap_bin } = &config.mode else {
         return Ok(());
     };
     if !bwrap_bin.is_absolute() {
         return Err("bwrap path must be absolute".into());
     }
-    let true_bin = if Path::new("/bin/true").is_file() {
-        "/bin/true"
-    } else if Path::new("/usr/bin/true").is_file() {
-        "/usr/bin/true"
-    } else {
-        return Err("missing /bin/true or /usr/bin/true for bwrap probe".into());
-    };
-    let mut cmd = Command::new(bwrap_bin);
-    cmd.env_clear()
-        .args([
-            "--unshare-user",
-            "--unshare-net",
-            "--unshare-pid",
-            "--unshare-ipc",
-            "--unshare-uts",
-            "--new-session",
-            "--die-with-parent",
-            "--cap-drop",
-            "ALL",
-            "--ro-bind",
-            "/",
-            "/",
-            "--dev",
-            "/dev",
-            "--proc",
-            "/proc",
-            "--tmpfs",
-            "/tmp",
-            "--clearenv",
-            "--",
-            true_bin,
-        ])
-        .stdin(Stdio::null());
+    let probe_tmp = tempfile::Builder::new()
+        .prefix("pm-bwrap-probe-")
+        .tempdir_in(work_probe_root)
+        .map_err(|e| {
+            format!(
+                "create bwrap probe dir in {}: {e}",
+                work_probe_root.display()
+            )
+        })?;
+    let ro_dir = probe_tmp.path().join("ro");
+    let rw_dir = probe_tmp.path().join("rw");
+    std::fs::create_dir_all(&ro_dir).map_err(|e| format!("create bwrap probe ro dir: {e}"))?;
+    std::fs::create_dir_all(&rw_dir).map_err(|e| format!("create bwrap probe rw dir: {e}"))?;
+    let ro_canon = std::fs::canonicalize(&ro_dir).unwrap_or(ro_dir);
+    let rw_canon = std::fs::canonicalize(&rw_dir).unwrap_or(rw_dir);
+
+    let mut cmd = build_lean_command(
+        config,
+        lean_bin,
+        &[OsString::from("--version")],
+        &ro_canon,
+        &rw_canon,
+        lean_path,
+    );
     let out = cmd
         .output()
         .map_err(|e| format!("failed to spawn {}: {e}", bwrap_bin.display()))?;
