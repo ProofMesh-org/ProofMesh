@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Forced SSH command. Install outside the checkout, owned by root (see README)."""
 from contextlib import ExitStack, contextmanager
+import errno
 import fcntl
 import gzip
 import hashlib
@@ -282,9 +283,31 @@ def switch(link, target):
     pending.symlink_to(target)
     try:
         os.replace(pending, link)
+        _fsync_dir(link.parent)
     except BaseException:
         pending.unlink(missing_ok=True)
         raise
+
+
+def _fsync_dir(path):
+    flags = os.O_RDONLY
+    if hasattr(os, "O_DIRECTORY"):
+        flags |= os.O_DIRECTORY
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno in (errno.EBADF, errno.EINVAL):
+            return
+        raise
+    try:
+        try:
+            os.fsync(fd)
+        except OSError as exc:
+            if exc.errno in (errno.EBADF, errno.EINVAL):
+                return
+            raise
+    finally:
+        os.close(fd)
 
 
 def fetch(url, *, timeout=5):
@@ -479,6 +502,22 @@ def _upstream_snippet(slot):
     return f"reverse_proxy {HOST_SLOTS[slot]}\n"
 
 
+def _check_host_upstream_consistency(active_slot, upstream_file):
+    expected = _upstream_snippet(active_slot)
+    try:
+        actual = upstream_file.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        raise RuntimeError(
+            f"inconsistent blue/green state: cannot read {upstream_file} while "
+            f"{HOST_SLOT_FILE} selects {active_slot}; repair the upstream file before retrying"
+        ) from exc
+    if actual != expected:
+        raise RuntimeError(
+            f"inconsistent blue/green state: {upstream_file.name} does not match "
+            f"{HOST_SLOT_FILE}={active_slot}; repair the upstream file before retrying"
+        )
+
+
 def _write_file_atomic(path, content, *, mode=0o644):
     data = content.encode("utf-8") if isinstance(content, str) else content
     fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".next")
@@ -490,6 +529,7 @@ def _write_file_atomic(path, content, *, mode=0o644):
             os.fsync(handle.fileno())
             os.fchmod(handle.fileno(), mode)
         os.replace(tmp, path)
+        _fsync_dir(path.parent)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
@@ -630,6 +670,8 @@ def _activate_host_blue_green(target, old, active_slot):
     active_unit = _host_unit(active_slot)
     standby_unit = _host_unit(standby_slot)
 
+    _check_host_upstream_consistency(active_slot, upstream_file)
+
     if old == target and active_link.is_symlink() and active_link.resolve(strict=True) == target:
         verify("host", target)
         return
@@ -645,27 +687,32 @@ def _activate_host_blue_green(target, old, active_slot):
         _restore_link(standby_link, saved_standby_link)
         raise
 
-    # Phase 2: Switch Caddy upstream gracefully to the verified standby slot, verify on
-    # PUBLIC, and align boot-time enablement with the committed host-slot.
+    # Phase 2: Enable the standby for reboot safety, switch Caddy upstream gracefully to
+    # it, commit the slot state, and verify on PUBLIC. The active unit stays enabled until
+    # the public verification has passed.
     saved_upstream, upstream_mode = _snapshot_file(upstream_file)
     saved_slot, slot_mode = _snapshot_file(slot_file)
     saved_host_link = _snapshot_link(link)
     saved_previous_link = _snapshot_link(previous)
-    caddy_reloaded = False
-    boot_changed = False
+    caddy_switch_attempted = False
+    standby_enable_attempted = False
+    standby_enabled = False
+    active_disable_attempted = False
 
     try:
+        standby_enable_attempted = True
+        subprocess.run(["systemctl", "enable", standby_unit], check=True)
+        standby_enabled = True
         _write_file_atomic(upstream_file, _upstream_snippet(standby_slot))
+        caddy_switch_attempted = True
         subprocess.run(["systemctl", "reload", PROXY_SERVICE], check=True)
-        caddy_reloaded = True
         _write_file_atomic(slot_file, standby_slot + "\n")
         switch(link, target)
         _retry_verify(lambda: verify_host_public(target))
 
-        # Keep boot-time auto-start aligned with the newly committed host-slot so a host
-        # reboot starts the slot Caddy routes to rather than the drained slot.
-        boot_changed = True
-        subprocess.run(["systemctl", "enable", standby_unit], check=True)
+        # The old unit remains enabled through public verification. Disable it only after
+        # the new slot has passed every public gate.
+        active_disable_attempted = True
         subprocess.run(["systemctl", "disable", active_unit], check=True)
 
         switch(previous, old)
@@ -684,17 +731,18 @@ def _activate_host_blue_green(target, old, active_slot):
             _restore_file(slot_file, saved_slot, slot_mode)
             _restore_link(link, saved_host_link)
             _restore_link(previous, saved_previous_link)
-            if boot_changed:
+            if standby_enable_attempted or active_disable_attempted:
                 subprocess.run(["systemctl", "enable", active_unit], check=True)
-                subprocess.run(["systemctl", "disable", standby_unit], check=True)
         except BaseException as rollback_exc:
-            if caddy_reloaded and not traffic_restored:
+            if caddy_switch_attempted and not traffic_restored:
                 # Caddy may still hold the standby upstream; keep host-upstream.caddy aligned
                 # with the live standby slot and never stop or unlink standby.
                 try:
                     _write_file_atomic(upstream_file, _upstream_snippet(standby_slot), mode=upstream_mode)
                 except OSError:
                     pass
+                if not standby_enabled:
+                    subprocess.run(["systemctl", "enable", standby_unit], check=False)
             if not traffic_restored:
                 print(
                     f"CRITICAL: blue/green rollback to {active_unit} could not be confirmed "
@@ -710,6 +758,15 @@ def _activate_host_blue_green(target, old, active_slot):
                     file=sys.stderr,
                 )
             raise exc
+        if standby_enable_attempted:
+            disable = subprocess.run(["systemctl", "disable", standby_unit], check=False)
+            if disable.returncode != 0:
+                print(
+                    f"CRITICAL: failed to disable rolled-back slot {standby_unit} "
+                    f"(rc={disable.returncode}); keeping it running and linked",
+                    file=sys.stderr,
+                )
+                raise exc
         subprocess.run(["systemctl", "stop", standby_unit], check=False)
         _restore_link(standby_link, saved_standby_link)
         raise
