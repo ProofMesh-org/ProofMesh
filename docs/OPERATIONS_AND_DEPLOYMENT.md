@@ -61,7 +61,7 @@ Web 与直接调用 HTTP API 的脚本应启用自动解压（例如 `curl --com
 
 ### 可选的代理流量计量
 
-随附的 [traffic.caddy](../deploy/traffic.caddy) 在 Caddy 2.11.6 验证过。将该文件放到 Caddyfile 同目录，在 Caddy 服务环境中将 `PROOFMESH_TRAFFIC_LOG` 设为私有目录中的可写绝对文件路径，再在站点块里加入 `import traffic.caddy`。日志按 8 MiB 轮转，最多保留三份归档，保留期 48 小时；仅使用固定路径分类，不含凭据和用户标识。按路径与编码汇总：
+随附的 [traffic.caddy](../deploy/traffic.caddy) 已用 Caddy 2.11.9 验证。将该文件放到 Caddyfile 同目录，在 Caddy 服务环境中将 `PROOFMESH_TRAFFIC_LOG` 设为私有目录中的可写绝对文件路径，再在站点块里加入 `import traffic.caddy`。日志按 8 MiB 轮转，最多保留三份归档，保留期 48 小时。路径、方法、请求接受编码和响应编码均用固定分类，不记录原始路径、请求头或用户标识。按路径与编码汇总：
 
 ```sh
 jq -s 'group_by([.pm_route,.pm_encoding]) | map({
@@ -70,6 +70,19 @@ jq -s 'group_by([.pm_route,.pm_encoding]) | map({
   unchanged: (map(select(.status == 304)) | length)
 })' "$PROOFMESH_TRAFFIC_LOG"
 ```
+
+#### POST /mcp 压缩观察（#791）
+
+从仓库根目录用 jq 1.6+ 逐行读取同一观测窗口的 JSON 日志，轮转文件先解压并避免重复计入。保留原始日志在受控机器上，只分享汇总。
+
+```sh
+jq -Rn -f deploy/mcp-traffic.jq "$PROOFMESH_TRAFFIC_LOG"
+```
+
+- `post` 只统计有明确 POST 标签的 MCP 响应，`not_modified`、`rate_limited` 分列 304 和 429。历史日志没有方法标签，记入 `unknown_method`，不能反推为 POST。其他方法、坏行见 `other_method`、`invalid_lines`。
+- `success_body` 只计有正文的 2xx 响应。`unencoded` 只计其中响应编码为空或为 identity 的部分，按请求数和响应字节分别计算百分比，分母为零时返回 null。未知编码计入分母并单列 `unknown_encoding`。字节取 Caddy 的 `size`，不含请求、响应头、TLS 或 CDN 开销。
+- `by_accept` 按请求的 `Accept-Encoding` 分组。单值 `identity`、单值 `gzip`、缺失或空值 `empty` 各自计数，列表、权重和其他值归 `other`，无分类记为 `unknown`。每组分别汇总成功正文和其中的未压缩部分。
+- 对照 `by_accept.identity` 和 `by_accept.gzip.unencoded` 可区分明确只请求原文的流量和请求 gzip 但仍收到原文的流量。后者还应检查压缩路由、响应大小及类型。示例站点的 `encode @polling` 未包含 `/mcp`。缺少请求头或出现 `gzip;q=0` 都不能作为客户端支持 gzip 的证据。先核对样本覆盖与错误率，统计本身不会开启压缩或限流。
 
 ## Caddy 与 `pm-host` 的同域部署
 
