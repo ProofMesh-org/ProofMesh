@@ -63,8 +63,7 @@ async fn run_async() -> Result<(), Box<dyn Error>> {
     match migrate_cli::parse_args(args) {
         Ok(migrate_cli::CliCommand::Serve) => run_server().await,
         Ok(command) => {
-            let check_only = command == migrate_cli::CliCommand::CheckMigrations;
-            std::process::exit(migrate_cli::run_migration_from_env(check_only).await);
+            std::process::exit(migrate_cli::run_migration_from_env(command).await);
         }
         Err(error) => {
             eprintln!("{error}\n{}", migrate_cli::USAGE);
@@ -113,7 +112,8 @@ async fn run_server() -> Result<(), Box<dyn Error>> {
         client_artifacts_hosted = config.client_artifacts_hosted,
         build_commit = config.build_commit.as_deref(),
         deployed_at = config.deployed_at.as_deref(),
-        public_live_cache_secs = config.public_live_cache.as_secs(),
+        public_live_cache_secs = config.public_live_cache.as_secs_f64(),
+        private_live_cache_secs = config.private_live_cache.as_secs_f64(),
         checkpoint_log_enabled = checkpoint_cfg.enabled,
         checkpoint_log_file = checkpoint_cfg.path.is_some(),
         "pm-host listening"

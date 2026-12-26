@@ -324,6 +324,7 @@ pub(super) async fn settle_decomposition(
     commit_req: &pm_domain::CommitDecompositionRequest,
     existing: &ExternalVerificationJobRecord,
     sp: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    settlement_time: impl FnOnce() -> f64,
 ) -> Result<pm_domain::CommitDecompositionOutcome, DataError> {
     use super::super::nodes::{
         execute_commit_decomposition_in_tx, execute_commit_verified_proof_in_tx, insert_receipt,
@@ -339,7 +340,7 @@ pub(super) async fn settle_decomposition(
     let Selection { auto_close } = serde_json::from_str(&existing.payload_json)
         .map_err(|e| DataError::Decode(format!("invalid decomposition payload: {e}")))?;
     if auto_close.is_empty() {
-        return execute_commit_decomposition_in_tx(repo, commit_req, sp).await;
+        return execute_commit_decomposition_in_tx(repo, commit_req, sp, settlement_time).await;
     }
     // Removing a child must not bypass the normal new-node uniqueness check.
     if let Some(id) =
@@ -353,7 +354,7 @@ pub(super) async fn settle_decomposition(
         )));
     }
     if !commit_req.children.is_empty() || !commit_req.shared_child_ids.is_empty() {
-        return execute_commit_decomposition_in_tx(repo, commit_req, sp).await;
+        return execute_commit_decomposition_in_tx(repo, commit_req, sp, settlement_time).await;
     }
 
     // Attribute the parent leaf to the original submitter, with one proof
@@ -374,7 +375,7 @@ pub(super) async fn settle_decomposition(
         request_digest: None,
         now: commit_req.now,
     };
-    let proof = execute_commit_verified_proof_in_tx(repo, &proof_req, sp, || proof_req.now).await?;
+    let proof = execute_commit_verified_proof_in_tx(repo, &proof_req, sp, settlement_time).await?;
     let outcome = CommitDecompositionOutcome {
         node_id: proof.node_id,
         task_id: proof.task_id,

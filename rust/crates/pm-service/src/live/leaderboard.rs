@@ -102,7 +102,7 @@ pub(crate) async fn leaderboard_with_context<R: ClusterRepository>(
         .cloned()
         .unwrap_or_else(|| json!([]));
     let mut value = json!({
-        "tasks_total": raw.tasks.len(),
+        "tasks_total": raw.tasks_total(),
         "tasks_merged": raw.totals.tasks_merged,
         "members": members,
         "models": leaderboards.get("models").cloned().unwrap_or_else(|| json!([])),

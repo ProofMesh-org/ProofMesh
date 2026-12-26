@@ -307,6 +307,18 @@
       "name": "claim-parent-indexes",
       "sql": "migrations/0042-claim-parent-indexes.sql",
       "checksum": "10af622e889a00b5a7f475b92c858e4e7459a6e74d644cbf20773475b66fc7a4"
+    },
+    {
+      "version": 43,
+      "name": "leased-owner-index",
+      "sql": "migrations/0043-leased-owner-index.sql",
+      "checksum": "7ee883c89716d6db5f2c72086c73fd62538658bd2f9c8c5da0417577efb1e74e"
+    },
+    {
+      "version": 44,
+      "name": "hot-read-summary-indexes",
+      "sql": "migrations/0044-hot-read-summary-indexes.sql",
+      "checksum": "eb08d020905199db9e9c490d1a68dc3011b69295aee4156f0c324f41e4b79d21"
     }
   ]
 }

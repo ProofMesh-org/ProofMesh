@@ -274,13 +274,19 @@ impl<R: ClusterRepository, S: SystemRepository> LiveService<R, S> {
                 .online_section(now, online_window_seconds, public, auth)
                 .await;
         };
-        let raw = self
-            .repo
-            .live_projection_with_details(now, online_window_seconds, !public, tasks_summary)
-            .await
-            .map_err(DataError::into_domain)?;
-        // Refresh per-worker import evidence before projecting readiness.
-        let verifier_pool = self.fetch_verifier_pool().await;
+        // Run the PostgreSQL live snapshot transaction and external verifier
+        // pool HTTP telemetry fetch concurrently; short-circuit immediately on
+        // repository error while preserving identical response semantics.
+        let (raw, verifier_pool) = tokio::try_join!(
+            self.repo.live_projection_with_details(
+                now,
+                online_window_seconds,
+                !public,
+                tasks_summary
+            ),
+            async { Ok::<_, DataError>(self.fetch_verifier_pool().await) },
+        )
+        .map_err(DataError::into_domain)?;
         let mut tasks = Vec::new();
         if tasks_summary {
             // A different reader may already be retrying a failed sample. Keep

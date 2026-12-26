@@ -1,12 +1,20 @@
 //! Read-only credential resolution. Transport adapters select the route before authorization.
+mod negative_cache;
+
+pub use negative_cache::{
+    AuthCacheKind, NegativeAuthCache, DEFAULT_INSTANCE_NEGATIVE_CACHE_TTL,
+    DEFAULT_NEGATIVE_CACHE_CAPACITY, DEFAULT_NEGATIVE_CACHE_TTL,
+};
+
 use crate::account::constant_time_eq;
-use pm_data::{AuthRepository, DataError};
+use pm_data::{AuthRepository, DataError, MemberTokenLookup};
 use pm_domain::{
     normalize_role_token, CheckpointEvent, CheckpointOutcome, DomainError, CHECKPOINT_TARGET,
 };
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 pub const VERIFIER_ROLES: &[&str] = &["verifier", "draft_verifier", "trusted_verifier"];
 
@@ -213,6 +221,8 @@ pub struct AuthService<R> {
     github_login: bool,
     host_hash: Option<String>,
     members: BTreeMap<String, StaticMember>,
+    negative_cache: NegativeAuthCache,
+    instance_negative_ttl: Duration,
 }
 
 impl<R: AuthRepository> AuthService<R> {
@@ -240,6 +250,45 @@ impl<R: AuthRepository> AuthService<R> {
                 .filter(|(s, _)| !s.is_empty())
                 .map(|(s, m)| (digest(&s), m))
                 .collect(),
+            negative_cache: NegativeAuthCache::default(),
+            instance_negative_ttl: DEFAULT_INSTANCE_NEGATIVE_CACHE_TTL,
+        }
+    }
+
+    /// Override the negative-cache capacity and default TTL (primarily for tests
+    /// and tuning). Missing `prover_instances` rows use `min(ttl, 15s)`.
+    pub fn with_negative_cache(mut self, capacity: usize, ttl: Duration) -> Self {
+        self.negative_cache = NegativeAuthCache::new(capacity, ttl);
+        self.instance_negative_ttl = ttl.min(DEFAULT_INSTANCE_NEGATIVE_CACHE_TTL);
+        self
+    }
+
+    async fn lookup_member_token(
+        &self,
+        hash: &str,
+        now: f64,
+    ) -> Result<Option<pm_domain::MemberTokenRecord>, DomainError> {
+        if self
+            .negative_cache
+            .contains(AuthCacheKind::MemberToken, hash, now)
+        {
+            return Ok(None);
+        }
+        match self
+            .repo
+            .member_token_lookup(hash, now)
+            .await
+            .map_err(DataError::into_domain)?
+        {
+            MemberTokenLookup::Active(record) => Ok(Some(record)),
+            MemberTokenLookup::PermanentlyInvalid => {
+                self.negative_cache
+                    .insert(AuthCacheKind::MemberToken, hash, now);
+                Ok(None)
+            }
+            // Temporarily disabled members may be re-enabled by an admin at any
+            // time; never negative-cache so role restoration takes effect at 0ms.
+            MemberTokenLookup::MemberDisabled => Ok(None),
         }
     }
 
@@ -278,15 +327,24 @@ impl<R: AuthRepository> AuthService<R> {
         hash: &str,
         now: f64,
     ) -> Result<Option<Option<AuthContext>>, DomainError> {
+        if self
+            .negative_cache
+            .contains(AuthCacheKind::WebSession, hash, now)
+        {
+            return Ok(None);
+        }
         let Some(session) = self
             .repo
             .github_session(hash, now)
             .await
             .map_err(DataError::into_domain)?
         else {
+            self.negative_cache
+                .insert(AuthCacheKind::WebSession, hash, now);
             return Ok(None);
         };
         let bound = match session.member {
+            // Disabled member may be re-enabled immediately; never negative-cache.
             Some(m) if m.roles.is_empty() => return Ok(None),
             Some(m) => {
                 let mut ctx = identity(Some(m.member_id), &m.roles)?;
@@ -303,12 +361,24 @@ impl<R: AuthRepository> AuthService<R> {
     }
 
     async fn instance(&self, hash: &str, now: f64) -> Result<Option<AuthContext>, DomainError> {
+        if self
+            .negative_cache
+            .contains(AuthCacheKind::ProverInstance, hash, now)
+        {
+            return Ok(None);
+        }
         let Some(slot) = self
             .repo
             .prover_instance(hash)
             .await
             .map_err(DataError::into_domain)?
         else {
+            self.negative_cache.insert_with_ttl(
+                AuthCacheKind::ProverInstance,
+                hash,
+                now,
+                self.instance_negative_ttl,
+            );
             return Ok(None);
         };
         let Some(parent) = slot
@@ -333,11 +403,7 @@ impl<R: AuthRepository> AuthService<R> {
                 .as_ref()
                 .is_some_and(participant)
         {
-            let issuer = self
-                .repo
-                .member_token(&parent, now)
-                .await
-                .map_err(DataError::into_domain)?;
+            let issuer = self.lookup_member_token(&parent, now).await?;
             if issuer.as_ref().map(|m| &m.member_id) != Some(&slot.member_id) {
                 return Ok(None);
             }
@@ -490,12 +556,7 @@ impl<R: AuthRepository> AuthService<R> {
         if secret.starts_with("pm_inst_") || secret.starts_with("pm_agent_") {
             return self.instance(&hash, now).await?.ok_or_else(unauthorized);
         }
-        if let Some(m) = self
-            .repo
-            .member_token(&hash, now)
-            .await
-            .map_err(DataError::into_domain)?
-        {
+        if let Some(m) = self.lookup_member_token(&hash, now).await? {
             if m.last_used_at.is_none_or(|prev| now - prev >= 60.0) {
                 let _ = self
                     .repo
@@ -510,6 +571,9 @@ impl<R: AuthRepository> AuthService<R> {
         Err(unauthorized())
     }
 }
+
+#[cfg(test)]
+mod negative_cache_tests;
 
 #[cfg(test)]
 mod instance_role_tests {

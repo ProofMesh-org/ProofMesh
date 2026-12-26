@@ -108,6 +108,10 @@ Rust `pm-host` 原生处理 GitHub 网页登录与账号路由。启用需 Postg
 - `GET /api/tasks/{task_id}/credits`
 - `POST /api/tasks/{task_id}/nodes/{node_id}/(guidance|routing|release|review-count-counterexample)`
 
+`POST /api/tasks/{task_id}/policy`（也可用 `POST /api/v4/tasks/{task_id}/policy`）和 MCP `manage_task(action="update_policy")` 支持可选的并发检查。更新 `tags` 时可传 `expected_tags`，全量替换 `co_planners` 时可传上次读取的 `expected_co_planners`（字符串数组，`[]` 表示预期无人）。省略预期值时直接更新。只传预期值而未传对应更新字段时返回 HTTP 400。
+
+协作成员 ID 去除首尾空白、区分大小写，比较时忽略重复和顺序。Host 在任务行锁内先鉴权（无权修改成员时返回 HTTP 403），再检查预期值。成员有增减时返回 HTTP 409，整次更新均不写入。请重新读取成员列表，核对变更后再提交。
+
 `POST /api/tasks/{task_id}/policy` 收到任一非 null 探索字段（`exploration_enabled`、`exploration_active_limit`、`exploration_draft_limit`）时，直接拒绝整个请求并返回 HTTP `501 exploration_policy_unsupported`，同一请求中的优先级、派题等字段也不会写入。
 
 ## 3. MCP 工具登记

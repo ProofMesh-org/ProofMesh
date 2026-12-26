@@ -28,6 +28,9 @@ mod test_schema;
 #[path = "pg_claim_task_lock/release.rs"]
 mod release;
 
+#[path = "pg_claim_task_lock/policy.rs"]
+mod policy;
+
 async fn setup_fixture(prefix: &str) -> Option<(String, String, PgPoolHandle, PgRepositories)> {
     let Ok(dsn) = std::env::var("PROOFMESH_DATABASE_URL") else {
         assert_ne!(
@@ -365,6 +368,7 @@ async fn claim_node_waits_on_task_for_share_and_rejects_pause_or_archive_without
                         tags: None,
                         expected_tags: None,
                         co_planners: None,
+                        expected_co_planners: None,
                         dispatch_enabled: Some(false),
                         owner_planner: None,
                     })
@@ -623,6 +627,7 @@ async fn claim_next_node_never_leases_paused_or_archived_task_and_falls_through_
                         tags: None,
                         expected_tags: None,
                         co_planners: None,
+                        expected_co_planners: None,
                         dispatch_enabled: Some(false),
                         owner_planner: None,
                     })
@@ -873,6 +878,7 @@ async fn resolve_failure_aggregate_locks_nodes_before_tasks_for_share_and_serial
                         tags: None,
                         expected_tags: None,
                         co_planners: Some(vec![]),
+                        expected_co_planners: None,
                         dispatch_enabled: None,
                         owner_planner: None,
                     })

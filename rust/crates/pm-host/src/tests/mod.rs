@@ -1,4 +1,5 @@
 mod admin_node_pg;
+mod count_counterexample_pg;
 mod github_account_pg;
 mod live_singleflight;
 mod presence_pg;
@@ -79,6 +80,7 @@ fn unwired_config() -> HostConfig {
         timeout: Duration::from_secs(5),
         traffic: Default::default(),
         public_live_cache: Duration::from_secs(2),
+        private_live_cache: Duration::from_secs(2),
         l1_sandbox: "remote".to_string(),
         unsafe_host_l1: false,
         tier_overrides: Vec::new(),
@@ -246,7 +248,7 @@ async fn anonymous_live_snapshot_cache_honours_ttl() {
     let disabled = SnapshotCache::new(Duration::ZERO);
     for n in 1..=2 {
         let (fresh, hit) = disabled
-            .get_or_load(async { Ok(snapshot(n)) })
+            .get_or_load(async move { Ok(snapshot(n)) })
             .await
             .unwrap();
         assert!(!hit);
@@ -313,6 +315,7 @@ fn configuration_defaults_apply_when_nothing_is_set() {
     assert!(!config.open_registration);
     assert_eq!(config.l1_sandbox, "remote");
     assert_eq!(config.public_live_cache, Duration::from_secs(2));
+    assert_eq!(config.private_live_cache, Duration::from_secs(2));
     assert!(!config.unsafe_host_l1);
     assert!(config.tier_overrides.is_empty());
     assert!(config.member_tier_overrides.is_empty());

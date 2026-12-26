@@ -85,7 +85,8 @@ PROOFMESH_CAPABILITIES  >  PROOFMESH_RUST_ROUTES  >  PROOFMESH_RUST_TAKEOVER  > 
 | `PROOFMESH_RUST_PG_STATEMENT_TIMEOUT_MS` | 无（库默认） | `config/pg.rs` | PG 语句超时毫秒数（`0` 或空串保持库默认不覆盖，有效范围 `1..=2147483647` ms，超限报错） |
 | `PROOFMESH_MIGRATION_LOCK_TIMEOUT_MS` | `5000` | `migrate_cli.rs` | 仅迁移和只读清单检查，每次等待锁的上限为 1–2147483647 毫秒，见[停服窗口](host-rollback.md) |
 | `PROOFMESH_RUST_TIMEOUT_SECS` | `30` | `config.rs` | HTTP 请求硬超时秒数 |
-| `PROOFMESH_RUST_PUBLIC_LIVE_CACHE_SECS` | `2` | `config.rs` | 匿名大屏快照缓存秒数（`0..=3600`） |
+| `PROOFMESH_RUST_PUBLIC_LIVE_CACHE_SECS` | `2` | `config.rs` | 匿名大屏与 `/api/leaderboard` 快照缓存秒数（`0..=3600`，`> 0` 时启用有界 SWR；线上推荐 `5`–`10`） |
+| `PROOFMESH_RUST_PRIVATE_LIVE_CACHE_SECS` | `min(public_live_cache, 2)` | `config.rs` | 登录态 `/api/cluster/live` 分区缓存秒数（`0..=3600`，`0` 退化为零延迟 singleflight；`> 0` 时启用有界 SWR；线上推荐 `5`–`10`） |
 | `PROOFMESH_RUST_ALLOW_UNWIRED` | `false` | `config.rs` | 无数据库演示/只读启动开关（须配合静态凭据或 GitHub 登录） |
 | `PROOFMESH_RUST_L1_SANDBOX` | `remote` | `config.rs` | `/api/health` 上报的 L1 沙箱模式（`auto`/`docker`/`bwrap`/`none`/`remote`） |
 | `PROOFMESH_RUST_UNSAFE_HOST_L1` | `false` | `config.rs` | `/api/health` 上报的非安全本机 L1 标志 |

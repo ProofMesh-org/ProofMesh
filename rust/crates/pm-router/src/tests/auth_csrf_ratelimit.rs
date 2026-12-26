@@ -112,6 +112,7 @@ impl PlannerControlService for AcceptingPolicyPlanner {
         _now: f64,
     ) -> Result<AuthContext, DomainError> {
         match credentials {
+            Credentials::Bearer("named-planner") => Ok(context(Some("PlanA"), "planner")),
             Credentials::Bearer("admin") => Ok(context(Some("Ops"), "admin")),
             Credentials::Bearer(raw) if raw == session_cookie_for("admin") => {
                 Ok(context(Some("Ops"), "admin"))
@@ -131,16 +132,25 @@ impl PlannerControlService for AcceptingPolicyPlanner {
     }
     async fn update_task_policy(
         &self,
-        _: &pm_domain::PlannerActor,
+        actor: &pm_domain::PlannerActor,
         input: pm_domain::UpdateTaskPolicyInput,
     ) -> Result<pm_domain::TaskPolicyMetadata, DomainError> {
+        pm_domain::check_can_manage_task(actor, Some("owner"), &[], input.co_planners.is_some())?;
+        if input
+            .expected_co_planners
+            .is_some_and(|ids| !ids.is_empty())
+        {
+            return Err(DomainError::Conflict(
+                "task co_planners changed during policy update".into(),
+            ));
+        }
         Ok(pm_domain::TaskPolicyMetadata {
             task_id: input.task_id,
             module_name: "Demo.Task".into(),
             status: "ACTIVE".into(),
             backend: "lean".into(),
             owner_planner: None,
-            co_planners: Vec::new(),
+            co_planners: input.co_planners.unwrap_or_default(),
             priority: input.priority.unwrap_or(10),
             tags: input.tags.unwrap_or_default(),
             dispatch_enabled: input.dispatch_enabled.unwrap_or(true),
@@ -406,4 +416,40 @@ async fn verification_jobs_and_task_policy_enforce_same_origin_for_cookies_and_a
     assert_eq!(status, StatusCode::OK);
     assert_eq!(json(&body)["task_id"], "t1");
     assert_eq!(json(&body)["priority"], 25);
+}
+
+#[tokio::test]
+async fn task_policy_validates_and_forwards_expected_co_planners() {
+    let app = build_router(
+        state_with(&[RouteGroup::Planner])
+            .with_planner_service(Some(Arc::new(AcceptingPolicyPlanner))),
+    );
+    for path in ["/api/tasks/t1/policy", "/api/v4/tasks/t1/policy"] {
+        let post = |token, expected| {
+            post_json(
+                path,
+                Some(token),
+                json!({"co_planners":["bob"], "expected_co_planners":expected}),
+            )
+        };
+        for bad in [json!(null), json!("lin"), json!(["lin", 1])] {
+            assert_eq!(
+                call(app.clone(), post("admin", bad)).await.0,
+                StatusCode::BAD_REQUEST
+            );
+        }
+        let (status, _, body) = call(app.clone(), post("admin", json!([]))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json(&body)["co_planners"], json!(["bob"]));
+        assert_eq!(
+            call(app.clone(), post("admin", json!(["lin"]))).await.0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            call(app.clone(), post("named-planner", json!(["lin"])))
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+    }
 }

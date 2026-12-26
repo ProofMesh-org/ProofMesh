@@ -29,6 +29,7 @@ use tokio::sync::{Barrier, Notify};
 use crate::config::HealthExtras;
 use crate::wiring::{
     InFlightLiveCoalescer, LiveCoalesceKey, MemberOverrideIndex, PrivateScope, RegistryService,
+    SnapshotCache,
 };
 
 const NOW: f64 = 1_700_000_500.0;
@@ -127,7 +128,7 @@ impl TaskRepository for ControlledLiveRepo {
     async fn task_catalogue(
         &self,
         _: f64,
-        _: &TaskListFilter,
+        filter: &TaskListFilter,
     ) -> Result<
         (
             Vec<TaskSummaryRecord>,
@@ -136,7 +137,28 @@ impl TaskRepository for ControlledLiveRepo {
         ),
         DataError,
     > {
-        unused()
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let gate = self.gate.lock().unwrap().clone();
+        if let Some(release) = gate {
+            release.notified().await;
+        }
+        let task_id = match filter.managed_member.as_deref() {
+            Some(member) => format!("managed-{member}"),
+            None => "shared-task".to_string(),
+        };
+        Ok((
+            vec![TaskSummaryRecord {
+                task_id,
+                module_name: "Demo".into(),
+                status: "ACTIVE".into(),
+                backend: "lean".into(),
+                owner_planner: filter.managed_member.clone(),
+                dispatch_enabled: true,
+                ..Default::default()
+            }],
+            BTreeMap::new(),
+            BTreeMap::new(),
+        ))
     }
     async fn list_task_nodes(&self, _: &str, _: f64) -> Result<Vec<NodeSummaryRecord>, DataError> {
         unused()
@@ -203,7 +225,18 @@ impl ClusterRepository for ControlledLiveRepo {
         Ok(self.raw.lock().unwrap().clone())
     }
     async fn dispatch_tasks(&self, _: &str) -> Result<Vec<DispatchTaskRow>, DataError> {
-        unused()
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let gate = self.gate.lock().unwrap().clone();
+        if let Some(release) = gate {
+            release.notified().await;
+        }
+        Ok(vec![DispatchTaskRow {
+            task_id: "t-dispatch".into(),
+            module_name: "Demo".into(),
+            owner_planner: Some("Ops".into()),
+            priority: 10,
+            tags: Vec::new(),
+        }])
     }
     async fn dispatch_read_batch(
         &self,
@@ -212,7 +245,7 @@ impl ClusterRepository for ControlledLiveRepo {
         _: bool,
         _: bool,
     ) -> Result<DispatchReadBatch, DataError> {
-        unused()
+        Ok(DispatchReadBatch::default())
     }
     async fn broadcasts_overview(&self, _: f64) -> Result<BroadcastOverviewRaw, DataError> {
         unused()
@@ -894,4 +927,416 @@ async fn private_live_ttl_cache_coalesces_sequential_authenticated_reads() {
         2,
         "invalidation must flush private TTL cache"
     );
+}
+
+#[tokio::test]
+async fn snapshot_cache_swr_serves_stale_refreshes_once_and_fences_invalidation() {
+    let cache =
+        SnapshotCache::with_swr_window(Duration::from_millis(25), Duration::from_millis(120));
+    let snap = |tag: &str| LiveSnapshot {
+        payload: serde_json::json!({"tag": tag}),
+        etag: format!("W/\"{tag}\""),
+    };
+
+    // 1. Cold load populates cache.
+    let (v1, hit) = cache
+        .get_or_load(async move { Ok(snap("v1")) })
+        .await
+        .unwrap();
+    assert!(!hit);
+    assert_eq!(v1.etag, "W/\"v1\"");
+
+    // 2. Enter SWR window: loader is paused behind Notify, yet callers get v1
+    //    immediately and concurrent callers trigger at most ONE background refresh.
+    tokio::time::sleep(Duration::from_millis(35)).await;
+    let started = Arc::new(AtomicUsize::new(0));
+    let release = Arc::new(Notify::new());
+    let s1 = started.clone();
+    let r1 = release.clone();
+    let (stale_a, hit_a) = tokio::time::timeout(
+        Duration::from_millis(200),
+        cache.get_or_load(async move {
+            s1.fetch_add(1, Ordering::SeqCst);
+            r1.notified().await;
+            Ok(snap("v2"))
+        }),
+    )
+    .await
+    .expect("SWR hit must not block on background refresh")
+    .unwrap();
+    assert!(hit_a);
+    assert_eq!(stale_a.etag, "W/\"v1\"");
+
+    let s2 = started.clone();
+    let (stale_b, hit_b) = cache
+        .get_or_load(async move {
+            s2.fetch_add(1, Ordering::SeqCst);
+            Ok(snap("duplicate"))
+        })
+        .await
+        .unwrap();
+    assert!(hit_b);
+    assert_eq!(stale_b.etag, "W/\"v1\"");
+
+    // Wait for the single background refresh task to start and verify no duplicate ran.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    while started.load(Ordering::SeqCst) == 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(started.load(Ordering::SeqCst), 1);
+
+    // Release background refresh -> cache transitions to fresh v2.
+    release.notify_waiters();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    loop {
+        let (cur, hit) = cache
+            .get_or_load(async move { Ok(snap("unexpected")) })
+            .await
+            .unwrap();
+        if cur.etag == "W/\"v2\"" {
+            assert!(hit);
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "SWR background refresh never published v2"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // 3. Invalidate while an SWR refresh is in-flight: the stale pre-invalidation
+    //    refresh MUST be discarded and never overwrite post-invalidation state.
+    tokio::time::sleep(Duration::from_millis(35)).await;
+    let inv_started = Arc::new(Notify::new());
+    let inv_release = Arc::new(Notify::new());
+    let is1 = inv_started.clone();
+    let ir1 = inv_release.clone();
+    let (stale_c, _) = cache
+        .get_or_load(async move {
+            is1.notify_one();
+            ir1.notified().await;
+            Ok(snap("stale-pre-invalidate"))
+        })
+        .await
+        .unwrap();
+    assert_eq!(stale_c.etag, "W/\"v2\"");
+    inv_started.notified().await;
+
+    cache.invalidate();
+    inv_release.notify_waiters();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let (post_inv, hit) = cache
+        .get_or_load(async move { Ok(snap("v3-fresh")) })
+        .await
+        .unwrap();
+    assert!(!hit, "invalidation must force a fresh foreground load");
+    assert_eq!(post_inv.etag, "W/\"v3-fresh\"");
+
+    // 4. Hard expiry (> ttl + swr_window) blocks synchronously for a fresh load.
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    let (expired_fresh, hit) = cache
+        .get_or_load(async move { Ok(snap("v4-after-hard-expiry")) })
+        .await
+        .unwrap();
+    assert!(!hit, "hard-expired entry must not be served stale");
+    assert_eq!(expired_fresh.etag, "W/\"v4-after-hard-expiry\"");
+}
+
+#[tokio::test]
+async fn private_live_coalescer_swr_serves_stale_refreshes_and_fences_invalidation() {
+    let coalescer = InFlightLiveCoalescer::with_ttl_and_swr(
+        Duration::from_millis(25),
+        Duration::from_millis(120),
+    );
+    let key = LiveCoalesceKey {
+        sections_index: 3,
+        tier_digest: "digest-swr".into(),
+        scope: PrivateScope::SharedMember,
+        online_window_bits: WINDOW_SECS.to_bits(),
+        host_started_bits: HOST_STARTED.map(f64::to_bits),
+    };
+    let snap = |tag: &str| LiveSnapshot {
+        payload: serde_json::json!({"tag": tag}),
+        etag: format!("W/\"{tag}\""),
+    };
+
+    let (v1, hit) = coalescer
+        .get_or_load(key.clone(), async move { Ok(snap("p1")) })
+        .await
+        .unwrap();
+    assert!(!hit);
+    assert_eq!(v1.etag, "W/\"p1\"");
+
+    // Enter SWR window: serve p1 immediately while p2 loads in background.
+    tokio::time::sleep(Duration::from_millis(35)).await;
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let s1 = started.clone();
+    let r1 = release.clone();
+    let (stale, hit) = coalescer
+        .get_or_load(key.clone(), async move {
+            s1.notify_one();
+            r1.notified().await;
+            Ok(snap("p2"))
+        })
+        .await
+        .unwrap();
+    assert!(hit);
+    assert_eq!(stale.etag, "W/\"p1\"");
+    started.notified().await;
+
+    release.notify_waiters();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    loop {
+        let (cur, hit) = coalescer
+            .get_or_load(key.clone(), async move { Ok(snap("unexpected")) })
+            .await
+            .unwrap();
+        if cur.etag == "W/\"p2\"" {
+            assert!(hit);
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // Invalidate during in-flight SWR refresh: old refresh must not poison cache.
+    tokio::time::sleep(Duration::from_millis(35)).await;
+    let started2 = Arc::new(Notify::new());
+    let release2 = Arc::new(Notify::new());
+    let s2 = started2.clone();
+    let r2 = release2.clone();
+    let _ = coalescer
+        .get_or_load(key.clone(), async move {
+            s2.notify_one();
+            r2.notified().await;
+            Ok(snap("stale-pre-inv"))
+        })
+        .await
+        .unwrap();
+    started2.notified().await;
+    coalescer.invalidate();
+    release2.notify_waiters();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let (fresh, hit) = coalescer
+        .get_or_load(key.clone(), async move { Ok(snap("p3")) })
+        .await
+        .unwrap();
+    assert!(!hit);
+    assert_eq!(fresh.etag, "W/\"p3\"");
+
+    // Hard expiry forces synchronous reload.
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    let (after_expiry, hit) = coalescer
+        .get_or_load(key, async move { Ok(snap("p4")) })
+        .await
+        .unwrap();
+    assert!(!hit);
+    assert_eq!(after_expiry.etag, "W/\"p4\"");
+}
+
+#[tokio::test]
+async fn leaderboard_cache_coalesces_caches_invalidates_and_respects_zero_ttl() {
+    let mut raw = ClusterLiveRaw::default();
+    raw.totals.tasks_total = 42;
+    raw.totals.tasks_merged = 7;
+    let repo = ControlledLiveRepo::new(raw);
+    let release = repo.pause_next_loads();
+    let TestHarness { service, .. } =
+        build_service(repo.clone(), TierConfig::default(), true, true);
+
+    // Concurrent calls coalesce into 1 repo load.
+    let handles: Vec<_> = (0..6)
+        .map(|_| {
+            let svc = service.clone();
+            tokio::spawn(async move { svc.leaderboard(NOW, WINDOW_SECS).await })
+        })
+        .collect();
+    repo.wait_for_calls(1).await;
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert_eq!(repo.call_count(), 1);
+    release.notify_waiters();
+    for h in handles {
+        let board = h.await.unwrap().unwrap();
+        assert_eq!(board["tasks_total"], 42);
+        assert_eq!(board["tasks_merged"], 7);
+    }
+
+    // Sequential call within TTL hits cache without touching repo.
+    repo.clear_gate();
+    let mut updated = ClusterLiveRaw::default();
+    updated.totals.tasks_total = 99;
+    repo.set_raw(updated);
+    let cached = service.leaderboard(NOW, WINDOW_SECS).await.unwrap();
+    assert_eq!(repo.call_count(), 1);
+    assert_eq!(cached["tasks_total"], 42);
+
+    // Invalidation immediately forces a fresh load.
+    service.invalidate_leaderboard_cache();
+    let refreshed = service.leaderboard(NOW, WINDOW_SECS).await.unwrap();
+    assert_eq!(repo.call_count(), 2);
+    assert_eq!(refreshed["tasks_total"], 99);
+
+    // Zero TTL passes through on every call without caching.
+    let info = RuntimeInfo {
+        service: SERVICE_NAME.to_string(),
+        version: HOST_VERSION.to_string(),
+        api_mode: "headless".to_string(),
+        database_backend: "postgresql".to_string(),
+        backend: "lean".to_string(),
+        verifier_mode: "remote".to_string(),
+        public_dashboard: true,
+        auth_required: true,
+        github_login: false,
+        endpoints: RuntimeEndpoints::default(),
+    };
+    let zero_registry = Arc::new(ServiceRegistry::new(
+        repo.clone(),
+        MockSystemRepository::new(info),
+        StaticTokenConfig::default(),
+        TierConfig::default(),
+    ));
+    let zero_svc = RegistryService::new(
+        zero_registry,
+        Duration::ZERO,
+        HealthExtras {
+            l1_sandbox: "remote".to_string(),
+            unsafe_host_l1: false,
+            metacognition: false,
+        },
+    );
+    let _ = zero_svc.leaderboard(NOW, WINDOW_SECS).await.unwrap();
+    let _ = zero_svc.leaderboard(NOW, WINDOW_SECS).await.unwrap();
+    assert_eq!(
+        repo.call_count(),
+        4,
+        "Duration::ZERO leaderboard cache must pass through synchronously"
+    );
+}
+
+#[tokio::test]
+async fn tasks_and_dispatch_queue_coalesce_concurrent_bursts_with_zero_staleness_and_isolation() {
+    let repo = ControlledLiveRepo::new(ClusterLiveRaw::default());
+    let mut member_overrides = BTreeMap::new();
+    member_overrides.insert("Carol".to_string(), vec![("lab-x".into(), "S".into())]);
+    let tiers = TierConfig {
+        tier_overrides: Vec::new(),
+        member_tier_overrides: member_overrides,
+    };
+    let TestHarness { service, .. } = build_service(repo.clone(), tiers, true, true);
+
+    // 1. /api/tasks: Alice + Bob coalesce on shared list; Plan1 + Plan2 managed_only stay isolated.
+    let release = repo.pause_next_loads();
+    let q_all = pm_domain::TaskQuery::default();
+    let q_managed = pm_domain::TaskQuery {
+        managed_only: true,
+        ready_only: false,
+    };
+    let t_alice = {
+        let s = service.clone();
+        tokio::spawn(async move {
+            s.list_tasks(&member_auth("Alice", "prover"), NOW, q_all)
+                .await
+        })
+    };
+    let t_bob = {
+        let s = service.clone();
+        tokio::spawn(async move {
+            s.list_tasks(&member_auth("Bob", "prover"), NOW, q_all)
+                .await
+        })
+    };
+    let t_plan1 = {
+        let s = service.clone();
+        tokio::spawn(async move {
+            s.list_tasks(&member_auth("Plan1", "planner"), NOW, q_managed)
+                .await
+        })
+    };
+    let t_plan2 = {
+        let s = service.clone();
+        tokio::spawn(async move {
+            s.list_tasks(&member_auth("Plan2", "planner"), NOW, q_managed)
+                .await
+        })
+    };
+
+    repo.wait_for_calls(3).await;
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert_eq!(
+        repo.call_count(),
+        3,
+        "Alice+Bob must coalesce while Plan1 and Plan2 stay partitioned"
+    );
+    assert_eq!(service.tasks_in_flight_len(), 3);
+    release.notify_waiters();
+    assert_eq!(t_alice.await.unwrap().unwrap()[0]["task_id"], "shared-task");
+    assert_eq!(t_bob.await.unwrap().unwrap()[0]["task_id"], "shared-task");
+    assert_eq!(
+        t_plan1.await.unwrap().unwrap()[0]["task_id"],
+        "managed-Plan1"
+    );
+    assert_eq!(
+        t_plan2.await.unwrap().unwrap()[0]["task_id"],
+        "managed-Plan2"
+    );
+    assert_eq!(service.tasks_in_flight_len(), 0);
+
+    // Sequential list_tasks is zero-staleness (always hits repo fresh).
+    repo.clear_gate();
+    let _ = service
+        .list_tasks(&member_auth("Alice", "prover"), NOW, q_all)
+        .await
+        .unwrap();
+    assert_eq!(repo.call_count(), 4);
+
+    // 2. /api/dispatch/queue: Alice+Bob coalesce; Carol (personal tier override) stays isolated.
+    let release2 = repo.pause_next_loads();
+    let dq = pm_service::dispatch::DispatchQuery::parse(
+        None,
+        Vec::new(),
+        Some("10"),
+        Some("lab-x"),
+        Some("false"),
+    )
+    .unwrap();
+    let d_alice = {
+        let s = service.clone();
+        let q = dq.clone();
+        tokio::spawn(async move {
+            s.dispatch_queue(&member_auth("Alice", "prover"), NOW, &q)
+                .await
+        })
+    };
+    let d_bob = {
+        let s = service.clone();
+        let q = dq.clone();
+        tokio::spawn(async move {
+            s.dispatch_queue(&member_auth("Bob", "prover"), NOW, &q)
+                .await
+        })
+    };
+    let d_carol = {
+        let s = service.clone();
+        let q = dq.clone();
+        tokio::spawn(async move {
+            s.dispatch_queue(&member_auth("Carol", "prover"), NOW, &q)
+                .await
+        })
+    };
+    repo.wait_for_calls(6).await;
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert_eq!(
+        repo.call_count(),
+        6,
+        "Alice+Bob must share 1 dispatch flight while Carol gets her personal flight"
+    );
+    assert_eq!(service.dispatch_in_flight_len(), 2);
+    release2.notify_waiters();
+    assert_eq!(d_alice.await.unwrap().unwrap()["caller_tier"], "U");
+    assert_eq!(d_bob.await.unwrap().unwrap()["caller_tier"], "U");
+    assert_eq!(d_carol.await.unwrap().unwrap()["caller_tier"], "S");
+    assert_eq!(service.dispatch_in_flight_len(), 0);
 }

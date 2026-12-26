@@ -100,8 +100,28 @@ The migration command reads `PROOFMESH_DATABASE_URL` (falling back to
 `DATABASE_URL`) plus the PostgreSQL pool variables below. It bootstraps an
 empty schema directly to the current shape, applies missing ordered migrations,
 adopts legacy rows that predate checksums, and is a no-op when everything is
-already recorded. The whole run is one transaction under the `schema_migrations`
-advisory lock, so concurrent migrators serialize.
+already recorded. A schema-scoped advisory lock serializes the full operation.
+Use a direct or session-pooled connection. Bootstrap, preflight, and migration
+retry the session lock outside a transaction. This lets index validation finish
+even when it must wait for a competing lock probe's virtual transaction.
+Preflight starts its read-only transaction after obtaining the shared lock.
+All ledger writes and ordinary DDL
+share a transaction. An online index build can survive a failed transaction.
+
+[Migration 0043](../proofmesh/schema/sql/migrations/0043-leased-owner-index.sql)
+narrows instance, member quota and active lease reads to a candidate owner key
+within leased nodes. Exact ID and literal prefix checks still decide ownership.
+The separate node ID index keeps the reclaimer's order. The new index omits
+expiry timestamps so a renewal can still use HOT when page space permits.
+On a verified 0042 schema, the candidate `pm-host --prepare-lease-index`
+can run before the [approved migration window](../docs/host-rollback.md).
+It uses `CREATE INDEX CONCURRENTLY` and leaves the ledger at 0042. Run
+`--migrate` in the window to reuse the index and record 0043. Without
+preparation the 0042 upgrade builds it concurrently during that window.
+A retry can recover an interrupted matching build. A conflicting definition
+is drift. The candidate `--check-migrations` verifies the ledger and index.
+After 0043 is recorded an older 0042 checker will return exit code 2.
+Fresh installs and older upgrades still use transactional DDL.
 
 [Migration 0042](../proofmesh/schema/sql/migrations/0042-claim-parent-indexes.sql)
 builds parent lookup indexes on `nodes` and `node_edges` to check direct claims
@@ -153,7 +173,8 @@ When disabled, they return `404 project_route_not_found` locally.
 | `PROOFMESH_RUST_HOST_TOKEN` / `PROOFMESH_TOKEN` | — | Host token (planner); `PROOFMESH_TOKEN` is the Python Host's `--token` default |
 | `PROOFMESH_RUST_MEMBER_TOKENS` | — | Member credentials: `member_id:token:role[,role];...` (a token may contain `:`) |
 | `PROOFMESH_TOKENS` / `PROOFMESH_TOKENS_FILE` | — | Python-shaped JSON roster (`{"secret": {"member_id": .., "role": ..}}`), read when `PROOFMESH_RUST_MEMBER_TOKENS` is unset |
-| `PROOFMESH_RUST_PUBLIC_LIVE_CACHE_SECS` | `2` | Anonymous `/api/cluster/live` snapshot cache in seconds, `0` disables it (max 3600) |
+| `PROOFMESH_RUST_PUBLIC_LIVE_CACHE_SECS` | `2` | Anonymous `/api/cluster/live` and `/api/leaderboard` snapshot cache in seconds, `0` disables it (max 3600; uses bounded SWR when `> 0`) |
+| `PROOFMESH_RUST_PRIVATE_LIVE_CACHE_SECS` | `min(public, 2)` | Authenticated `/api/cluster/live` privacy-partitioned cache in seconds, `0` uses zero-staleness singleflight only (max 3600; uses bounded SWR when `> 0`) |
 | `PROOFMESH_RUST_L1_SANDBOX` | `remote` | Reported by `/api/health`: `auto`, `docker`, `bwrap`, `none` or `remote` |
 | `PROOFMESH_RUST_UNSAFE_HOST_L1` | `false` | Reported by `/api/health` |
 | `PROOFMESH_RUST_TIER_OVERRIDES` | — | `pattern=tier;...` with canonical keys and tiers `S/A/B/C` |

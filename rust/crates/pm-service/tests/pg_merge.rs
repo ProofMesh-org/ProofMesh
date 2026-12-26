@@ -624,6 +624,72 @@ async fn merge_decode_failure_advances_cursor_and_preserves_the_verifier_attempt
 }
 
 #[tokio::test]
+async fn stale_merge_failure_waiting_on_planner_reset_keeps_task_active() {
+    let Some((admin, pool, schema)) = merge_fixture().await else {
+        return;
+    };
+    let repo = PgRepositories::new(pool.clone());
+    sqlx::query("UPDATE nodes SET status='DECOMPOSED', verified_body=NULL WHERE node_id='root'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO nodes(task_id,node_id,parent_node_id,status,statement,imports,verified_body)
+         VALUES ('L-test','leaf','root','VERIFIED','True','[]','by trivial')",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    let task = repo.next_merge_task("").await.unwrap().unwrap();
+    let mut planner = pool.begin_read_write().await.unwrap();
+    sqlx::query("SELECT 1 FROM tasks WHERE task_id='L-test' FOR UPDATE")
+        .fetch_one(&mut *planner)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE nodes SET status='OPEN', verified_body=NULL WHERE node_id='leaf'")
+        .execute(&mut *planner)
+        .await
+        .unwrap();
+
+    // Commit only once finish_merge is waiting on this transaction's task lock.
+    let reset = async {
+        loop {
+            let blocked: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT FROM pg_locks
+                 WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+            )
+            .fetch_one(&mut *planner)
+            .await
+            .unwrap();
+            if blocked {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        planner.commit().await.unwrap();
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::join!(repo.finish_merge(&task, Err("oversized plan")), reset)
+    })
+    .await
+    .expect("finish_merge did not reach the planner lock");
+    assert!(!result.unwrap());
+    let state: (String, i32, String) = sqlx::query_as(
+        "SELECT t.status, t.merge_version, n.status FROM tasks t
+         JOIN nodes n USING (task_id) WHERE n.node_id='leaf'",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(state, ("ACTIVE".into(), task.merge_version, "OPEN".into()));
+    pool.close().await;
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(admin.pool())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn replan_during_merge_read_cannot_splice_graphs_or_defer_the_new_version() {
     let Some((admin, pool, schema)) = merge_fixture().await else {
         return;

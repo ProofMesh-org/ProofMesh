@@ -58,8 +58,15 @@ pub struct RegistryService<R, S> {
     /// Short-lived cache for the anonymous public snapshot; the Python host
     /// serves the same snapshot for `public_live_cache_seconds`.
     public_live_cache: Arc<[SnapshotCache; 5]>,
-    /// Zero-TTL in-flight singleflight coalescer for authenticated live requests (#890).
+    /// Short-lived TTL + SWR + singleflight cache for role-independent `/api/leaderboard`.
+    leaderboard_cache: Arc<LeaderboardCache>,
+    /// Singleflight coalescer with configurable short TTL + bounded SWR for
+    /// authenticated live requests (#890).
     live_coalescer: Arc<InFlightLiveCoalescer>,
+    /// Zero-TTL in-flight singleflight coalescer for `/api/tasks`.
+    tasks_coalescer: Arc<InFlightCoalescer<TasksCoalesceKey, Vec<Value>>>,
+    /// Zero-TTL in-flight singleflight coalescer for `/api/dispatch/queue`.
+    dispatch_coalescer: Arc<InFlightCoalescer<DispatchCoalesceKey, Value>>,
     /// Digest-keyed index of members carrying personal model-tier overrides.
     member_overrides: Arc<MemberOverrideIndex>,
     health_extras: HealthExtras,
@@ -77,7 +84,10 @@ impl<R, S> RegistryService<R, S> {
             public_live_cache: Arc::new(std::array::from_fn(|_| {
                 SnapshotCache::new(public_live_cache_ttl)
             })),
+            leaderboard_cache: Arc::new(LeaderboardCache::new(public_live_cache_ttl)),
             live_coalescer: Arc::new(InFlightLiveCoalescer::default()),
+            tasks_coalescer: Arc::new(InFlightCoalescer::default()),
+            dispatch_coalescer: Arc::new(InFlightCoalescer::default()),
             member_overrides: Arc::new(MemberOverrideIndex::default()),
             health_extras,
             settings: None,
@@ -111,6 +121,21 @@ impl<R, S> RegistryService<R, S> {
     pub(crate) fn invalidate_live_coalescer(&self) {
         self.live_coalescer.invalidate();
     }
+
+    #[cfg(test)]
+    pub(crate) fn invalidate_leaderboard_cache(&self) {
+        self.leaderboard_cache.invalidate();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tasks_in_flight_len(&self) -> usize {
+        self.tasks_coalescer.in_flight_len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dispatch_in_flight_len(&self) -> usize {
+        self.dispatch_coalescer.in_flight_len()
+    }
 }
 
 mod adapters;
@@ -120,8 +145,9 @@ mod read;
 pub use adapters::*;
 pub(crate) use admin::{AdminOverviewDeps, AdminOverviewSummary};
 pub(crate) use live_cache::{
-    live_sections_index, InFlightLiveCoalescer, LiveCoalesceKey, MemberOverrideIndex, PrivateScope,
-    SnapshotCache,
+    live_sections_index, DispatchCoalesceKey, InFlightCoalescer, InFlightLiveCoalescer,
+    LeaderboardCache, LiveCoalesceKey, MemberOverrideIndex, PrivateScope, SnapshotCache,
+    TasksCoalesceKey,
 };
 
 /// Fail-closed service used when the host is started without PostgreSQL.
@@ -290,7 +316,9 @@ pub struct RegistryAccountService<R, S> {
     github: GitHubAccountService<R>,
     admin: AdminControlService<R>,
     public_live_cache: Arc<[SnapshotCache; 5]>,
+    leaderboard_cache: Arc<LeaderboardCache>,
     live_coalescer: Arc<InFlightLiveCoalescer>,
+    dispatch_coalescer: Arc<InFlightCoalescer<DispatchCoalesceKey, Value>>,
     member_overrides: Arc<MemberOverrideIndex>,
     static_identities: Vec<(String, Vec<String>, String)>,
     registry: Arc<ServiceRegistry<R, S>>,
@@ -307,7 +335,9 @@ impl<R: Clone + AccountAdminRepository, S> RegistryAccountService<R, S> {
         registry: Arc<ServiceRegistry<R, S>>,
         overview: AdminOverviewDeps<R>,
         public_live_cache: Arc<[SnapshotCache; 5]>,
+        leaderboard_cache: Arc<LeaderboardCache>,
         live_coalescer: Arc<InFlightLiveCoalescer>,
+        dispatch_coalescer: Arc<InFlightCoalescer<DispatchCoalesceKey, Value>>,
         member_overrides: Arc<MemberOverrideIndex>,
         tier_reload: Option<Arc<ModelTierReload>>,
     ) -> Self {
@@ -317,7 +347,9 @@ impl<R: Clone + AccountAdminRepository, S> RegistryAccountService<R, S> {
             github: GitHubAccountService::new(repo.clone()),
             admin: AdminControlService::new(repo),
             public_live_cache,
+            leaderboard_cache,
             live_coalescer,
+            dispatch_coalescer,
             member_overrides,
             static_identities,
             registry,
@@ -652,6 +684,7 @@ where
             for cache in self.public_live_cache.iter() {
                 cache.invalidate();
             }
+            self.leaderboard_cache.invalidate();
             self.live_coalescer.invalidate();
         }
         Ok(result)
@@ -703,7 +736,9 @@ where
         for cache in self.public_live_cache.iter() {
             cache.invalidate();
         }
+        self.leaderboard_cache.invalidate();
         self.live_coalescer.invalidate();
+        self.dispatch_coalescer.invalidate();
         let metadata = tier_metadata(&snapshot);
         tracing::info!(target: "proofmesh.audit", action = "reload_model_tiers", actor,
             result = %metadata, "model tiers reloaded");

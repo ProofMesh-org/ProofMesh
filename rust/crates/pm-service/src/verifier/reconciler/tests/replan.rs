@@ -215,6 +215,35 @@ async fn replan_lost_ack_and_missing_dispatch_keep_both_ids() {
 }
 
 #[tokio::test]
+async fn replan_expiry_requires_a_late_404_and_allows_a_new_attempt() {
+    let repo = MemRepo::default();
+    repo.0.lock().unwrap().leaf = Some(sample_leaf());
+    let queue = Arc::new(Queue::default());
+    queue.block_send.store(true, Ordering::Relaxed);
+    let bridge = ExternalVerifierBridge::new(repo.clone(), queue.clone())
+        .with_glue_inline_wait(Duration::from_millis(50));
+    let first = queued(bridge.verify_replan_glue(execute(100.0)).await.unwrap());
+    let id = first["job_id"].as_str().unwrap();
+    assert_eq!(bridge.reconcile_pending_mcp_jobs(159.0).await, 0);
+    *queue.probe_error.lock().unwrap() = Some(DomainError::ServiceUnavailable("offline".into()));
+    assert_eq!(bridge.reconcile_pending_mcp_jobs(170.0).await, 0);
+    assert_eq!(bridge.reconcile_pending_mcp_jobs(171.0).await, 1);
+    assert_eq!(bridge.reconcile_pending_mcp_jobs(172.0).await, 0);
+    assert!(repo
+        .get_external_job(id)
+        .await
+        .unwrap()
+        .unwrap()
+        .is_retryable_failure());
+    assert_eq!(queue.enqueues.load(Ordering::Relaxed), 1);
+
+    let next = queued(bridge.verify_replan_glue(execute(173.0)).await.unwrap());
+    assert_ne!(first["job_id"], next["job_id"]);
+    assert_ne!(first["request_id"], next["request_id"]);
+    assert_eq!(queue.enqueues.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
 async fn replan_reuses_only_the_current_authorized_attempt_and_scope() {
     let repo = MemRepo::default();
     repo.0.lock().unwrap().leaf = Some(sample_leaf());

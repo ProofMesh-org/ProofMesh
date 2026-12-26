@@ -11,8 +11,8 @@ mod replan;
 use super::{
     assembly::{assemble_leaf_obligation, check_projected_task_bytes},
     client::{
-        extract_peak_rss_mb, is_valid_verifier_identifier, ExternalVerifierApi, TrustedJobStatus,
-        VerifierLeanPayload, VerifierRequestEnvelope,
+        extract_peak_rss_mb, is_same_host_plan_size_rejection, is_valid_verifier_identifier,
+        ExternalVerifierApi, TrustedJobStatus, VerifierLeanPayload, VerifierRequestEnvelope,
     },
     is_lean_l1_capability, ExternalVerifierRuntime, McpDecompositionDispatchInput,
     McpDecompositionOutcome, McpProofDispatchInput, ReplanGlueVerifyInput, ReplanGlueVerifyOutcome,

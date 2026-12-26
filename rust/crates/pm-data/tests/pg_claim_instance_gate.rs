@@ -129,6 +129,66 @@ async fn wait_until_blocked_by(db: &sqlx::PgPool, holder_pid: i32) {
 }
 
 #[tokio::test]
+async fn owner_index_collisions_keep_exact_lease_ownership_and_quota() {
+    let Some((dsn, schema, pool, repo)) = setup_fixture("pm_claim_owner").await else {
+        return;
+    };
+    // Same first 64 characters, including an embedded delimiter and LIKE metacharacters.
+    let prefix = "甲".repeat(64);
+    let member = format!("{prefix}A:team%_");
+    let agent = format!("{member}:prover-1");
+    let sibling = format!("{prefix}B:team%_:prover-1");
+    sqlx::raw_sql(
+        "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend)
+         VALUES ('t','Demo','True','[]','lean');
+         INSERT INTO nodes(task_id,node_id,status,statement,imports)
+         VALUES ('t','new','OPEN','True','[]'),('t','other','OPEN','True','[]');",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO prover_instances(member_id,slot,agent_id,enabled,session_hash,issuer_hash,last_seen_at)
+         VALUES ($1,1,$2,1,'session','issuer',1000)",
+    )
+    .bind(&member)
+    .bind(&agent)
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO nodes(task_id,node_id,status,statement,imports,claimed_by,lease_expires_at)
+         VALUES ('t','bare','LEASED','True','[]',$1,1050),
+                ('t','sibling','LEASED','True','[]',$2,1200),
+                ('t','expired','LEASED','True','[]',$3,1000)",
+    )
+    .bind(&member)
+    .bind(&sibling)
+    .bind(&agent)
+    .execute(pool.pool())
+    .await
+    .unwrap();
+
+    let req = |node, limit| claim_node_req(node, &member, &agent, 1000., limit, false);
+    assert_conflict_contains(
+        repo.claim_node(&req("new", Some(1)), &|_| false).await,
+        "LEASE_LIMIT_REACHED",
+    );
+    repo.claim_node(&req("new", Some(2)), &|_| false)
+        .await
+        .unwrap();
+    assert_conflict_contains(
+        repo.claim_node(&req("other", None), &|_| false).await,
+        "INSTANCE_BUSY",
+    );
+    let active = repo.list_active_leases(&member, 1000.).await.unwrap();
+    let ids: Vec<_> = active.iter().map(|lease| lease.node_id.as_str()).collect();
+    assert_eq!(ids, ["bare", "new"]);
+    pool.close().await;
+    test_schema::drop(&dsn, &schema).await;
+}
+
+#[tokio::test]
 async fn disabled_instance_blocks_claims_while_non_instance_and_planner_override_pass() {
     let Some((dsn, schema, pool, repo)) = setup_fixture("pm_claim_inst_stop").await else {
         return;

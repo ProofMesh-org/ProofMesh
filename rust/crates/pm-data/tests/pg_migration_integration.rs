@@ -20,6 +20,9 @@ mod test_schema;
 #[path = "pg_migration_integration/dev_0033.rs"]
 mod dev_0033;
 
+#[path = "pg_migration_integration/lease_index.rs"]
+mod lease_index;
+
 fn dsn_or_skip() -> Option<String> {
     match env::var("PROOFMESH_DATABASE_URL") {
         Ok(dsn) => Some(dsn),
@@ -149,7 +152,7 @@ async fn run_contract(
     );
     assert_eq!(recorded[0], (0, "base-ddl".to_string(), String::new()));
 
-    assert_claim_parent_indexes(&pool).await;
+    assert_claim_indexes(&pool).await;
 
     // Base DDL + all migrations leave core tables (including
     // internal_score_events per DEC-07 Option A and active failure_aggregates)
@@ -603,7 +606,7 @@ async fn run_schema_bootstrap_contract(
     // runtime_settings and internal_score_events remain intact.
     let report = apply_schema_migrations(&pool, bundle, 1237.).await.unwrap();
     assert_eq!(report.applied_versions, versions_after(bundle, 29));
-    assert_claim_parent_indexes(&pool).await;
+    assert_claim_indexes(&pool).await;
     assert_gateway_capture_retired(&pool, None).await;
     assert_eq!(
         sqlx::query_as::<_, (String, i64)>(setting)
@@ -624,7 +627,7 @@ async fn run_schema_bootstrap_contract(
     pool.close().await;
 }
 
-async fn assert_claim_parent_indexes(pool: &PgPoolHandle) {
+async fn assert_claim_indexes(pool: &PgPoolHandle) {
     for (table, index, key, predicate) in [
         (
             "nodes",
@@ -633,6 +636,12 @@ async fn assert_claim_parent_indexes(pool: &PgPoolHandle) {
             Some("parent_node_id IS NOT NULL"),
         ),
         ("node_edges", "node_edges_by_parent", "parent_id", None),
+        (
+            "nodes",
+            "nodes_leased_by_owner",
+            r#""left"(split_part(claimed_by, ':'::text, 1), 64)"#,
+            Some("status = 'LEASED'::text"),
+        ),
     ] {
         let (first_key, filter): (String, Option<String>) = sqlx::query_as(
             "SELECT pg_get_indexdef(indexrelid, 1, true),
@@ -649,6 +658,43 @@ async fn assert_claim_parent_indexes(pool: &PgPoolHandle) {
         assert_eq!(first_key, key, "{index}");
         assert_eq!(filter.as_deref(), predicate, "{index}");
     }
+    // Migration 0044: covering summary & history indexes must be ready and valid,
+    // and no index on `nodes` may reference `lease_expires_at` (preserving HOT renewals).
+    for (table, index) in [
+        ("nodes", "nodes_active_summary"),
+        ("nodes", "nodes_open_by_task"),
+        ("nodes", "nodes_id_task"),
+        ("task_notes", "task_notes_task_created"),
+        ("contribution_sessions", "contrib_task_activity"),
+        ("dispatch_events", "dispatch_events_node_created"),
+        ("external_verification_jobs", "ext_verif_jobs_task_updated"),
+    ] {
+        let valid: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM pg_index
+                 WHERE indrelid = to_regclass($1) AND indexrelid = to_regclass($2)
+                   AND indisready AND indisvalid
+             )",
+        )
+        .bind(table)
+        .bind(index)
+        .fetch_one(pool.pool())
+        .await
+        .unwrap();
+        assert!(valid, "missing or invalid 0044 index {index} on {table}");
+    }
+    let lease_expiry_indexed: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pg_index i
+         WHERE i.indrelid = to_regclass('nodes')
+           AND pg_get_indexdef(i.indexrelid) LIKE '%lease_expires_at%'",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        lease_expiry_indexed, 0,
+        "nodes indexes must never include lease_expires_at (HOT invariant)"
+    );
 }
 
 async fn assert_gateway_capture_retired(

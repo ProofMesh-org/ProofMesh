@@ -17,6 +17,62 @@ use pm_domain::{
     LeafVerificationContext, ReplanPreflightRequest, ReserveExternalJobOutcome,
 };
 use serde_json::Value;
+use sqlx::PgConnection;
+
+pub(super) const MAX_TASK_FRAGMENT_BYTES: usize = 2 * 1024 * 1024;
+
+pub(super) async fn task_other_fragment_bytes_in_tx(
+    tx: &mut PgConnection,
+    task_id: &str,
+    exclude_node_ids: &[String],
+) -> Result<usize, DataError> {
+    let bytes: i64 = sqlx::query_scalar(
+        "SELECT (
+             octet_length(t.shared_prelude)::bigint
+             + octet_length(t.frozen_statement)::bigint
+             + COALESCE((
+                 SELECT SUM(
+                     octet_length(n.statement)::bigint
+                     + COALESCE(octet_length(CASE WHEN n.status = 'VERIFIED' THEN n.verified_body ELSE n.glue_proof END), 0)
+                     + octet_length(CASE WHEN n.status = 'VERIFIED' THEN n.verified_helpers ELSE n.glue_helpers END)
+                 )
+                 FROM nodes n
+                 WHERE n.task_id = t.task_id
+                   AND n.status IN ('VERIFIED', 'DECOMPOSED')
+                   AND NOT (n.node_id = ANY($2))
+             ), 0)
+         )::bigint
+         FROM tasks t
+         WHERE t.task_id = $1",
+    )
+    .bind(task_id)
+    .bind(exclude_node_ids)
+    .fetch_optional(&mut *tx)
+    .await?
+    .unwrap_or(0);
+    Ok(bytes.max(0) as usize)
+}
+
+pub(super) async fn check_task_fragment_budget_in_tx(
+    tx: &mut PgConnection,
+    task_id: &str,
+    exclude_node_ids: &[String],
+    statement_bytes: usize,
+    proof_body_bytes: usize,
+    helpers_bytes: usize,
+) -> Result<(), DataError> {
+    let other_bytes = task_other_fragment_bytes_in_tx(tx, task_id, exclude_node_ids).await?;
+    let submission_bytes = proof_body_bytes.saturating_add(helpers_bytes);
+    let projected = other_bytes
+        .saturating_add(statement_bytes)
+        .saturating_add(submission_bytes);
+    if projected > MAX_TASK_FRAGMENT_BYTES {
+        return Err(DataError::InvalidInput(format!(
+            "submission would push task {task_id} assembled proof size to ~{projected} bytes (existing other fragments: {other_bytes} bytes, submission: {submission_bytes} bytes), exceeding the 2 MiB ({MAX_TASK_FRAGMENT_BYTES} bytes) whole-task merge limit; shorten the proof/helpers or replan oversized nodes"
+        )));
+    }
+    Ok(())
+}
 
 #[async_trait]
 pub trait ExternalVerifierRepository: Send + Sync {
@@ -152,6 +208,18 @@ pub trait ExternalVerifierRepository: Send + Sync {
         Ok(false)
     }
 
+    /// Settle a definitive 404 only if the reservation is still unacknowledged
+    /// and no dispatch has been claimed since the probe's safety cutoff.
+    async fn expire_missing_replan_job(
+        &self,
+        _job: &ExternalVerificationJobRecord,
+        _cutoff: f64,
+        _result_json: &str,
+        _now: f64,
+    ) -> Result<Option<ExternalVerificationJobRecord>, DataError> {
+        Ok(None)
+    }
+
     /// Atomically settles a pending `external_verification_jobs` row (`pending: TRUE -> FALSE`)
     /// when `verifier_request_json` matches `expected_request_json`, records the audit run, and
     /// when `refund_verify_attempt` is `true` on a `verify_draft` job that actually transitioned
@@ -177,7 +245,7 @@ pub trait ExternalVerifierRepository: Send + Sync {
     ) -> Result<ExternalVerificationJobRecord, DataError>;
 
     /// Savepoint-fenced atomic settlement following the strictly acyclic lock
-    /// order `github_members -> member_quota -> nodes (asc) -> tasks -> external_verification_jobs`.
+    /// order `github_members -> member_quota -> prover_instances -> nodes (asc) -> tasks -> external_verification_jobs`.
     async fn commit_decomposition_and_complete_job(
         &self,
         commit_req: &CommitDecompositionRequest,
@@ -266,32 +334,9 @@ impl ExternalVerifierRepository for PgRepositories {
         exclude_node_ids: &[String],
     ) -> Result<usize, DataError> {
         let mut tx = self.pool.begin_read_only().await?;
-        let bytes: i64 = sqlx::query_scalar(
-            "SELECT (
-                 octet_length(t.shared_prelude)::bigint
-                 + octet_length(t.frozen_statement)::bigint
-                 + COALESCE((
-                     SELECT SUM(
-                         octet_length(n.statement)::bigint
-                         + COALESCE(octet_length(CASE WHEN n.status = 'VERIFIED' THEN n.verified_body ELSE n.glue_proof END), 0)
-                         + octet_length(CASE WHEN n.status = 'VERIFIED' THEN n.verified_helpers ELSE n.glue_helpers END)
-                     )
-                     FROM nodes n
-                     WHERE n.task_id = t.task_id
-                       AND n.status IN ('VERIFIED', 'DECOMPOSED')
-                       AND NOT (n.node_id = ANY($2))
-                 ), 0)
-             )::bigint
-             FROM tasks t
-             WHERE t.task_id = $1",
-        )
-        .bind(task_id)
-        .bind(exclude_node_ids)
-        .fetch_optional(&mut *tx)
-        .await?
-        .unwrap_or(0);
+        let bytes = task_other_fragment_bytes_in_tx(&mut tx, task_id, exclude_node_ids).await?;
         tx.commit().await?;
-        Ok(bytes.max(0) as usize)
+        Ok(bytes)
     }
 
     async fn preflight_replan(
@@ -399,6 +444,16 @@ impl ExternalVerifierRepository for PgRepositories {
         cutoff: f64,
     ) -> Result<bool, DataError> {
         mcp_jobs::claim_replan_resend(self, job, now, cutoff).await
+    }
+
+    async fn expire_missing_replan_job(
+        &self,
+        job: &ExternalVerificationJobRecord,
+        cutoff: f64,
+        result_json: &str,
+        now: f64,
+    ) -> Result<Option<ExternalVerificationJobRecord>, DataError> {
+        settle::expire_missing_replan_job(self, job, cutoff, result_json, now).await
     }
 
     async fn complete_external_job(

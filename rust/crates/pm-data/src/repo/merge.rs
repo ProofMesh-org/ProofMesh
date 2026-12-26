@@ -85,7 +85,7 @@ async fn lock_task_merge_retry(
 mod load;
 
 // Global lock order `nodes -> tasks`: acquire `FOR KEY SHARE` on the root node
-// before `UPDATE tasks` (`FOR NO KEY UPDATE`) so the subsequent `verifications`
+// before locking the task row so the subsequent `verifications`
 // FK check on `nodes(root.id)` cannot invert lock order against Planner
 // `nodes FOR UPDATE -> tasks` transactions (`40P01`).
 const LOCK_MERGE_ROOT_FOR_KEY_SHARE: &str = "SELECT 1 FROM nodes WHERE node_id = $1 FOR KEY SHARE";
@@ -134,6 +134,12 @@ impl PgRepositories {
                 .fetch_optional(&mut *tx)
                 .await?;
         }
+        // A planner can reopen a leaf without changing merge_version. Wait here
+        // so the UPDATE's node checks get a fresh READ COMMITTED snapshot.
+        sqlx::query("SELECT 1 FROM tasks WHERE task_id = $1 FOR UPDATE")
+            .bind(&task.task_id)
+            .fetch_optional(&mut *tx)
+            .await?;
         let (status, source, error) = match result {
             Ok((source, _)) => ("PREFLIGHT_PASSED", Some(source), None),
             Err(reason) => ("MERGE_FAILED", None, Some(reason)),

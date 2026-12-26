@@ -472,6 +472,18 @@ where
                 ))
             }
             "update_task_policy" => {
+                if args.get("expected_co_planners").is_some_and(Value::is_null) {
+                    return Err(DomainError::BadRequest(
+                        "expected_co_planners must be a list".into(),
+                    ));
+                }
+                if args.get("expected_co_planners").is_some()
+                    && args.get("co_planners").is_some_and(Value::is_null)
+                {
+                    return Err(DomainError::BadRequest(
+                        "expected_co_planners requires a co_planners update".into(),
+                    ));
+                }
                 let input = UpdateTaskPolicyInput {
                     task_id: required(args, "task_id")?.into(),
                     priority: optional_i32(args, "priority")?,
@@ -482,6 +494,10 @@ where
                     expected_tags: args
                         .get("expected_tags")
                         .map(|_| optional_string_list(args, "expected_tags"))
+                        .transpose()?,
+                    expected_co_planners: args
+                        .get("expected_co_planners")
+                        .map(|_| optional_string_list(args, "expected_co_planners"))
                         .transpose()?,
                     co_planners: args
                         .get("co_planners")

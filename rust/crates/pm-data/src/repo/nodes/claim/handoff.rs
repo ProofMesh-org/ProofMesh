@@ -6,10 +6,11 @@ use super::super::{
     insert_receipt, ReceiptKey,
 };
 use super::sql::{
-    CLOSE_SESSION_ON_CHECKPOINT_RELEASE, CLOSE_SESSION_ON_FAILURE, EVICT_NEGATIVE_CACHE_OVER_CAP,
-    INSERT_NEGATIVE_CACHE, INSERT_SUBMISSION_RECEIPT, RELEASE_NODE_ON_FAILURE,
-    SAVE_CHECKPOINT_AND_RELEASE, SAVE_CHECKPOINT_KEEP_LEASE, UPDATE_NODE_FALSE_CLAIM_KEEP_LEASE,
-    UPDATE_SESSION_ON_CHECKPOINT, UPDATE_SESSION_ON_FAILURE,
+    CLOSE_SESSION_ON_CHECKPOINT_RELEASE, CLOSE_SESSION_ON_FAILURE, COUNT_COUNTEREXAMPLES,
+    EVICT_NEGATIVE_CACHE_OVER_CAP, HAS_ACTIVE_CHILD, INSERT_NEGATIVE_CACHE,
+    INSERT_SUBMISSION_RECEIPT, RELEASE_NODE_ON_FAILURE, SAVE_CHECKPOINT_AND_RELEASE,
+    SAVE_CHECKPOINT_KEEP_LEASE, UPDATE_NODE_FALSE_CLAIM_KEEP_LEASE, UPDATE_SESSION_ON_CHECKPOINT,
+    UPDATE_SESSION_ON_FAILURE,
 };
 use super::{compute_checkpoint_keep_lease_expiry, effective_checkpoint_lease_ttl};
 use crate::{DataError, PgRepositories};
@@ -203,6 +204,10 @@ pub(super) fn normalize_model_family(raw: &str) -> Option<String> {
     }
 }
 
+fn effective_failure_family(requested: &str, node_family: Option<&str>) -> Option<String> {
+    normalize_model_family(requested).or_else(|| node_family.and_then(normalize_model_family))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct FailureTransition {
     pub next_status: &'static str,
@@ -222,8 +227,7 @@ pub(super) fn compute_failure_transition(
     existing_first_false_family: Option<&str>,
     existing_first_false_version: Option<i32>,
 ) -> (Option<String>, FailureTransition) {
-    let effective_family = normalize_model_family(req_model_family)
-        .or_else(|| node_model_family.and_then(normalize_model_family));
+    let effective_family = effective_failure_family(req_model_family, node_model_family);
 
     if failure_class != "STATEMENT_FALSE" {
         return (
@@ -285,6 +289,22 @@ pub(crate) async fn report_failure(
     req: &ReportFailureRequest,
 ) -> Result<ReportFailureOutcome, DataError> {
     let started = Instant::now();
+    let evidence = if let Some(input) = &req.count_counterexample {
+        let normalized = input
+            .clone()
+            .normalize(&req.failure_class, req.lease_epoch)
+            .map_err(|err| DataError::InvalidInput(err.to_string()))?;
+        let mut evidence = json!(normalized);
+        evidence["disposition"] = json!("PENDING");
+        // Link only the session actually closed by this report. The epoch is
+        // checked against the locked lease before the evidence is inserted.
+        if req.release {
+            evidence["released_lease_epoch"] = json!(req.lease_epoch);
+        }
+        Some(evidence.to_string())
+    } else {
+        None
+    };
     let mut tx = repo.pool.begin_read_write().await?;
 
     let row = sqlx::query(
@@ -337,15 +357,52 @@ pub(crate) async fn report_failure(
         ));
     }
 
-    let (effective_family, transition) = compute_failure_transition(
-        &req.failure_class,
-        req.release,
-        version,
-        &req.model_family,
-        node_model_family.as_deref(),
-        existing_first_false_family.as_deref(),
-        existing_first_false_version,
-    );
+    let (effective_family, transition) = if evidence.is_some() {
+        let has_active_child: bool = sqlx::query_scalar(HAS_ACTIVE_CHILD)
+            .bind(&req.node_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        if has_active_child {
+            return Err(DataError::Conflict(
+                "count counterexample requires a leaf node".into(),
+            ));
+        }
+        // Serialize the quota check with writes, after replay and lease checks.
+        let count: i64 = sqlx::query_scalar(COUNT_COUNTEREXAMPLES)
+            .bind(&req.node_id)
+            .bind(version)
+            .fetch_one(&mut *tx)
+            .await?;
+        if count >= 32 {
+            return Err(DataError::InvalidInput(
+                "count counterexample record limit reached for this version".into(),
+            ));
+        }
+        // Only the Planner may adjudicate this evidence. It cannot cast or
+        // corroborate a family vote, or erase an existing ordinary vote.
+        (
+            effective_failure_family(&req.model_family, node_model_family.as_deref()),
+            FailureTransition {
+                next_status: if req.release { "OPEN" } else { "LEASED" },
+                next_first_false_family: existing_first_false_family,
+                next_first_false_version: existing_first_false_version,
+                // An unrelated version bump must not credit unreviewed evidence.
+                session_outcome: "FAILED",
+                corroborated_false: false,
+                update_false_claim_on_keep_lease: false,
+            },
+        )
+    } else {
+        compute_failure_transition(
+            &req.failure_class,
+            req.release,
+            version,
+            &req.model_family,
+            node_model_family.as_deref(),
+            existing_first_false_family.as_deref(),
+            existing_first_false_version,
+        )
+    };
     let recorded_family = effective_family
         .as_deref()
         .unwrap_or(req.model_family.as_str());
@@ -363,13 +420,16 @@ pub(crate) async fn report_failure(
         .bind(recorded_family)
         .bind(&req.compiler_fact)
         .bind(&req.compiler_digest)
+        .bind(evidence.as_deref())
         .fetch_one(&mut *tx)
         .await?;
 
-    sqlx::query(EVICT_NEGATIVE_CACHE_OVER_CAP)
-        .bind(&req.node_id)
-        .execute(&mut *tx)
-        .await?;
+    if evidence.is_none() {
+        sqlx::query(EVICT_NEGATIVE_CACHE_OVER_CAP)
+            .bind(&req.node_id)
+            .execute(&mut *tx)
+            .await?;
+    }
 
     let total_tokens =
         effective_total_tokens(req.input_tokens, req.output_tokens, req.total_tokens);
@@ -423,6 +483,7 @@ pub(crate) async fn report_failure(
         status: transition.next_status.into(),
         released: req.release,
         replayed: false,
+        counterexample_disposition: evidence.map(|_| "PENDING".to_string()),
     };
 
     if let (Some(sub_id), Some(digest)) = (&req.submission_id, &req.request_digest) {
@@ -451,6 +512,7 @@ pub(crate) async fn report_failure(
             .transition(Some(status.as_str()), Some(outcome.status.as_str()))
             .anomaly_if(
                 req.failure_class == "STATEMENT_FALSE"
+                    && req.count_counterexample.is_none()
                     && req.release
                     && transition.session_outcome != "FAILED_FALSE",
                 "failed_false_missing",

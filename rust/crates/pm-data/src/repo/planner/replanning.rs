@@ -344,6 +344,25 @@ pub(super) async fn review_count_counterexample(
                 "confirmation requires an unresolved leaf".into(),
             ));
         }
+        // A retained lease or legacy report has no closed session to promote.
+        // Never infer one from the current claimant or the member alone.
+        if let Some(epoch) = evidence["released_lease_epoch"]
+            .as_i64()
+            .and_then(|v| i32::try_from(v).ok())
+            .filter(|&v| v > 0)
+        {
+            sqlx::query(
+                "UPDATE contribution_sessions s SET outcome='FAILED_FALSE'
+                 FROM negative_cache f
+                 WHERE f.id=$1 AND s.node_id=f.node_id AND s.node_version=f.version
+                   AND s.member_key=f.member_key AND s.lease_epoch=$2 AND s.outcome='FAILED'",
+            )
+            .bind(failure_id)
+            .bind(epoch)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx)?;
+        }
         if status == "LEASED" {
             sqlx::query(
                 "UPDATE contribution_sessions

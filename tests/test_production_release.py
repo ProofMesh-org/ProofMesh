@@ -4,6 +4,7 @@ import io
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -85,17 +86,77 @@ def test_production_contract():
     assert workflow["permissions"] == {"contents": "read"}
     jobs = workflow["jobs"]
     assert jobs["plan"]["outputs"]["verifier"] == "${{ steps.plan.outputs.verifier }}"
-    assert jobs["publish"]["environment"] == "production"
-    assert "github.event_name == 'push'" in jobs["publish"]["if"]
-    assert "release-gate" in jobs["publish"]["needs"]
+    for pub_job in ("publish-verifier", "publish-host", "publish-channels", "publish-release"):
+        assert jobs[pub_job]["environment"] == "production"
+        assert "github.event_name == 'push'" in jobs[pub_job]["if"]
+    assert "release-gate" in jobs["publish-verifier"]["needs"]
+    assert {"release-gate", "publish-verifier"}.issubset(set(jobs["publish-host"]["needs"]))
+    assert "publish-host" in jobs["publish-channels"]["needs"]
+    assert "publish-channels" in jobs["publish-release"]["needs"]
     assert set(jobs["release-gate"]["needs"]) == {"core", "rust", "integration", "web"}
     assert set(jobs["integration"]["needs"]) == {"plan", "host", "client"}
     assert jobs["plan"]["outputs"]["image_digest"] == "${{ steps.image.outputs.image_digest }}"
     integration = next(s for s in jobs["integration"]["steps"] if "NEW_IMAGE" in s.get("env", {}))
-    for env in (integration["env"], jobs["publish"]["env"]):
+    for env in (integration["env"], jobs["publish-host"]["env"]):
         assert env["NEW_IMAGE"] == "${{ needs.plan.outputs.new_image }}"
         assert env["IMAGE_DIGEST"] == "${{ needs.plan.outputs.image_digest }}"
     assert 'IMAGE="${IMAGE%:*}@$IMAGE_DIGEST"' in integration["run"]
+
+
+def test_release_pr_runs_one_rust_workflow_only_after_a_valid_plan():
+    root = ROOT / ".github/workflows"
+    production = yaml.load((root / "production.yml").read_text(), Loader=yaml.BaseLoader)
+    rust = yaml.load((root / "ci-rust.yml").read_text(), Loader=yaml.BaseLoader)
+    assert production["on"]["pull_request"]["branches"] == ["main"]
+    assert "paths" not in production["on"]["pull_request"]
+    assert rust["on"]["pull_request"]["branches-ignore"] == ["main"]
+    assert "workflow_call" in rust["on"] and "workflow_dispatch" in rust["on"]
+    jobs = production["jobs"]
+    assert jobs["rust"]["uses"] == "./.github/workflows/ci-rust.yml"
+    for name in ("rust", "host"):
+        assert jobs[name]["needs"] == "plan"
+        assert "if" not in jobs[name]
+    steps = jobs["plan"]["steps"]
+    version = next(s for s in steps if s.get("name") == "Refuse version reuse or downgrade")
+    assert steps.index(version) < next(i for i, s in enumerate(steps) if s.get("id") == "image")
+
+    workspace, native = (rust["jobs"][key] for key in ("rust", "native"))
+    for job in (workspace, native):
+        assert not {"if", "needs", "continue-on-error"} & job.keys()
+        assert job["services"]["postgres"]["image"] == "postgres:16"
+        assert job["env"]["PROOFMESH_REQUIRE_PG_TEST"] == "1"
+    assert any("cargo test" in s.get("run", "") and "--workspace" in s["run"] for s in workspace["steps"])
+    suite, = (s for s in native["steps"] if "run_native_pg_tests.sh" in s.get("run", ""))
+    assert suite["env"]["PG_CONTAINER_ID"] == "${{ job.services.postgres.id }}"
+    assert any('cargo "+$msrv" check' in s.get("run", "") for s in native["steps"])
+
+
+@linux
+def test_release_version_guard_accepts_only_forward_versions_or_an_exact_retry(tmp_path):
+    workflow = yaml.load((ROOT / ".github/workflows/production.yml").read_text(), Loader=yaml.BaseLoader)
+    steps = workflow["jobs"]["plan"]["steps"]
+    guard = next(s["run"] for s in steps if s.get("name") == "Refuse version reuse or downgrade")
+
+    def git(*args):
+        return subprocess.check_output(
+            ["git", "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", *args],
+            cwd=tmp_path, text=True,
+        ).strip()
+
+    git("init", "-q")
+    git("commit", "--allow-empty", "-qm", "released")
+    released = git("rev-parse", "HEAD")
+    git("tag", "v4.9.0")
+    git("commit", "--allow-empty", "-qm", "candidate")
+    head = git("rev-parse", "HEAD")
+    for version, sha, allowed in (
+        ("4.8.9", head, False), ("4.9.0", head, False), ("4.9.0", released, True), ("4.10.0", head, True),
+    ):
+        result = subprocess.run(
+            ["bash", "-c", guard], cwd=tmp_path,
+            env={**os.environ, "GITHUB_SHA": sha, "VERSION": version}, capture_output=True, text=True,
+        )
+        assert (result.returncode == 0) == allowed, (version, sha, result.stderr)
 
 
 @pytest.fixture
@@ -349,8 +410,9 @@ def test_delivery_release_uses_a_separate_kit_and_explicit_smoke():
     assert 'release-stage/worker/pm-worker' in package and 'independent-verifier/target/' in package
     assert "pm-verifier-server" in package
     assert not (ROOT / ".github/workflows/deploy-production-host.yml").exists()
-    publish = job("production", "publish")
-    assert publish["steps"][-1]["env"]["EXPECTED_VERIFY_LANES"] == "${{ vars.PRODUCTION_VERIFY_LANES }}"
+    publish = job("production", "publish-host")
+    host_step = next(s for s in publish["steps"] if "EXPECTED_VERIFY_LANES" in s.get("env", {}))
+    assert host_step["env"]["EXPECTED_VERIFY_LANES"] == "${{ vars.PRODUCTION_VERIFY_LANES }}"
     commands = (ROOT / "deploy/production/publish.sh").read_text(encoding="utf-8")
     before, after = commands.split('| remote host "$previous" "$GITHUB_SHA"')
     assert '--validate-only' in before and 'cmp - "$stage/worker/pm-worker"' in before
@@ -1386,6 +1448,15 @@ fi
     return base_dir, result
 
 
+def _assert_staging_receipts(directory, result, mode):
+    digest = hashlib.sha256((directory / "proofmesh-host-deploy.sh").read_bytes()).hexdigest()
+    receipts = [line for line in result.stdout.decode().splitlines() if line.startswith("STAGING_")]
+    expected = [f"STAGING_RECEIVER sha256={digest} release=abcdef123456"]
+    if mode is not None:
+        expected.append(f"STAGING_MIGRATION mode={mode}")
+    assert receipts == expected
+
+
 @linux
 def test_staging_deploy_accepts_pm_worker_binary(tmp_path):
     payload = b"#!/bin/sh\nprintf 'pm-worker 3.0.0\\n'\n"
@@ -1395,6 +1466,7 @@ def test_staging_deploy_accepts_pm_worker_binary(tmp_path):
         worker_files={"pm-worker": payload, "pm-worker.sha256": digest},
     )
     assert result.returncode == 0, result.stderr.decode()
+    _assert_staging_receipts(tmp_path, result, "check-only")
     assert b"DEPLOY_OK sha=abcdef123456" in result.stdout
     installed = (base_dir / "worker" / "current" / "pm-worker").resolve(strict=True)
     assert installed.read_bytes() == payload
@@ -1415,6 +1487,10 @@ def test_staging_migration_window_backs_up_before_ddl_and_verifies_before_restar
         migration_marker="abcdef123456",
     )
     assert result.returncode == 0, result.stderr.decode()
+    _assert_staging_receipts(tmp_path, result, "approved")
+    assert result.stdout.index(b"Verified pre-migration archive catalog") < result.stdout.index(
+        b"STAGING_MIGRATION mode=approved"
+    ) < result.stdout.index(b"DEPLOY_OK")
     events = (base / "deploy-events.log").read_text().splitlines()
     assert events[0] == "systemctl:is-active --quiet pm-host.service"
     dump = next(i for i, event in enumerate(events) if event.startswith("pg_dump:"))
@@ -1440,6 +1516,7 @@ def test_staging_migration_window_rejects_wrong_sha_before_commands(tmp_path):
         migration_marker="abcdef123456-other",
     )
     assert result.returncode != 0
+    _assert_staging_receipts(tmp_path, result, None)
     events = (base / "deploy-events.log").read_text()
     assert not events.strip()
     assert (base / ".host-migration-window").read_text() == "abcdef123456-other"
@@ -1451,17 +1528,21 @@ def test_staging_migration_window_failures_preserve_rollback_boundary(tmp_path):
     worker_files = {"pm-worker": payload, "pm-worker.sha256": f"{hashlib.sha256(payload).hexdigest()}  pm-worker\n".encode()}
     base, result = _run_staging_deploy_archive(tmp_path / "online-check", worker_files=worker_files, command_failure="check")
     assert result.returncode != 0
+    _assert_staging_receipts(tmp_path / "online-check", result, "check-only")
     events = (base / "deploy-events.log").read_text()
-    assert "--check-migrations" in events and "systemctl:stop" not in events and "--migrate" not in events
+    assert "--check-migrations" in events and "systemctl:" not in events and "--migrate" not in events
+    assert "pg_dump:" not in events and b"DEPLOY_OK" not in result.stdout
     base, result = _run_staging_deploy_archive(
         tmp_path / "pending", worker_files=worker_files, command_failure="pending"
     )
     assert result.returncode != 0 and "recovery pending" in result.stderr.decode()
+    _assert_staging_receipts(tmp_path / "pending", result, None)
     assert not (base / "deploy-events.log").read_text()
     for stage in ("stop", "dump", "restore-list"):
         base, result = _run_staging_deploy_archive(tmp_path / stage, worker_files=worker_files,
                                                    migration_marker="abcdef123456", command_failure=stage)
         assert result.returncode != 0
+        _assert_staging_receipts(tmp_path / stage, result, None)
         events = (base / "deploy-events.log").read_text()
         assert "--migrate" not in events and "systemctl:restart" not in events
         assert not list((base / "backups").glob("*.partial"))
@@ -1472,6 +1553,8 @@ def test_staging_migration_window_failures_preserve_rollback_boundary(tmp_path):
         base, result = _run_staging_deploy_archive(tmp_path / stage, worker_files=worker_files,
                                                    migration_marker="abcdef123456", command_failure=stage)
         assert result.returncode != 0
+        _assert_staging_receipts(tmp_path / stage, result, "approved")
+        assert b"DEPLOY_OK" not in result.stdout
         events = (base / "deploy-events.log").read_text()
         assert "systemctl:stop" in events
         assert events.splitlines().count("systemctl:restart pm-host.service") == int(stage in ("restart", "health"))
@@ -1860,7 +1943,7 @@ def test_staging_deploy_workflows_contract():
         "cancel-in-progress": "false",
     }
     assert "always()" in deploy_job["if"]
-    assert "needs.rust.result == 'skipped'" in deploy_job["if"]
+    assert "github.event_name == 'workflow_dispatch' && inputs.skip_rust_ci && needs.rust.result == 'skipped'" in deploy_job["if"]
     assert any(
         str(step.get("uses", "")).startswith("actions/checkout@")
         for step in deploy_job["steps"]
@@ -2306,6 +2389,12 @@ def test_blue_green_host_cutover_alternates_slots_and_boot_units_zero_downtime(t
     events = []
     enabled_units = {"pm-host@blue.service"}
 
+    original_write_file_atomic = receive._write_file_atomic
+
+    def write_file_atomic(path, content, **kwargs):
+        events.append(("write", path.name))
+        return original_write_file_atomic(path, content, **kwargs)
+
     def run(cmd, check=False, **_kw):
         assert cmd[0] == "systemctl"
         events.append((cmd[1], cmd[2]))
@@ -2340,6 +2429,7 @@ def test_blue_green_host_cutover_alternates_slots_and_boot_units_zero_downtime(t
         assert (tmp_path / f"host-{expected_slot}").resolve() == expected_dir
 
     monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(receive, "_write_file_atomic", write_file_atomic)
     monkeypatch.setattr(receive, "verify_host_slot", verify_slot)
     monkeypatch.setattr(receive, "verify_host_public", verify_public)
 
@@ -2348,9 +2438,11 @@ def test_blue_green_host_cutover_alternates_slots_and_boot_units_zero_downtime(t
     assert events == [
         ("restart", "pm-host@green.service"),
         ("verify_slot", "green", dirs["new"].name),
-        ("reload", "caddy.service"),
-        ("verify_public", "green", dirs["new"].name),
         ("enable", "pm-host@green.service"),
+        ("write", "host-upstream.caddy"),
+        ("reload", "caddy.service"),
+        ("write", "host-slot"),
+        ("verify_public", "green", dirs["new"].name),
         ("disable", "pm-host@blue.service"),
         ("stop", "pm-host@blue.service"),
     ]
@@ -2388,9 +2480,11 @@ def test_blue_green_host_cutover_alternates_slots_and_boot_units_zero_downtime(t
     assert events == [
         ("restart", "pm-host@blue.service"),
         ("verify_slot", "blue", dirs["next"].name),
-        ("reload", "caddy.service"),
-        ("verify_public", "blue", dirs["next"].name),
         ("enable", "pm-host@blue.service"),
+        ("write", "host-upstream.caddy"),
+        ("reload", "caddy.service"),
+        ("write", "host-slot"),
+        ("verify_public", "blue", dirs["next"].name),
         ("disable", "pm-host@green.service"),
         ("stop", "pm-host@green.service"),
     ]
@@ -2417,9 +2511,43 @@ def test_blue_green_retry_refuses_uncertain_boot_or_upstream(tmp_path, monkeypat
     assert commands == [["systemctl", "is-enabled", "pm-host@blue.service"]]
     commands.clear()
     (tmp_path / receive.HOST_UPSTREAM_FILE).write_text(receive._upstream_snippet("green"))
-    with pytest.raises(RuntimeError, match="upstream does not match"):
+    with pytest.raises(RuntimeError, match=r"host-upstream\.caddy does not match"):
         receive.activate("host", dirs["old"], expected_current=dirs["old"].name)
     assert not commands
+
+
+@linux
+@pytest.mark.parametrize(
+    "invalid, error", [("host-previous", FileExistsError), ("host-upstream.caddy", RuntimeError)]
+)
+def test_blue_green_snapshot_failure_leaves_standby_untouched(tmp_path, monkeypatch, invalid, error):
+    dirs = _setup_blue_green(tmp_path, monkeypatch)
+    (tmp_path / "host-green").symlink_to(dirs["history"])
+    path = tmp_path / invalid
+    if invalid == "host-previous":
+        path.unlink()
+        path.write_text("not a link")
+    else:
+        config = tmp_path / "upstream.caddy"
+        path.rename(config)
+        path.symlink_to(config)
+    links = _activation_links(tmp_path)
+    events = []
+
+    def run(cmd, **_kw):
+        events.append(tuple(cmd[1:]))
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(receive, "verify_host_slot", lambda _, slot: events.append(("loopback", slot)))
+    monkeypatch.setattr(receive, "verify_host_public", lambda _: pytest.fail("unexpected public check"))
+    with pytest.raises(error, match=invalid):
+        receive.activate("host", dirs["new"], expected_current=dirs["old"].name)
+
+    assert events == []
+    assert _activation_links(tmp_path) == links
+    assert (tmp_path / receive.HOST_SLOT_FILE).read_text() == "blue\n"
+    assert (tmp_path / receive.HOST_UPSTREAM_FILE).read_text() == receive._upstream_snippet("blue")
 
 
 @linux
@@ -2451,6 +2579,81 @@ def test_blue_green_standby_loopback_failure_never_touches_live_traffic(tmp_path
     assert (tmp_path / "host").resolve() == dirs["old"]
     assert (tmp_path / "host-previous").resolve() == dirs["history"]
     assert not (tmp_path / "host-green").exists()
+
+
+@linux
+def test_blue_green_interrupted_cutover_state_is_rejected_before_restart(tmp_path, monkeypatch):
+    dirs = _setup_blue_green(tmp_path, monkeypatch, active_slot="blue")
+    events = []
+
+    def run(cmd, check=False, **_kw):
+        events.append(tuple(cmd[1:]))
+        return subprocess.CompletedProcess(cmd, 0)
+
+    (tmp_path / receive.HOST_UPSTREAM_FILE).write_text(
+        receive._upstream_snippet("green"), encoding="utf-8"
+    )
+    monkeypatch.setattr(subprocess, "run", run)
+
+    with pytest.raises(RuntimeError, match=r"host-upstream\.caddy.*host-slot=blue"):
+        receive.activate("host", dirs["new"], expected_current=dirs["old"].name)
+
+    assert events == []
+    assert (tmp_path / "host").resolve() == dirs["old"]
+    assert not (tmp_path / "host-green").exists()
+
+    for upstream in (
+        receive._upstream_snippet("blue") + receive._upstream_snippet("green"),
+        receive._upstream_snippet("blue") + "header /extra",
+    ):
+        (tmp_path / receive.HOST_UPSTREAM_FILE).write_text(upstream, encoding="utf-8")
+        with pytest.raises(RuntimeError, match="inconsistent blue/green state"):
+            receive._check_host_upstream_consistency(
+                "blue", tmp_path / receive.HOST_UPSTREAM_FILE
+            )
+
+
+@linux
+def test_blue_green_first_cutover_accepts_seed_upstream_comments(tmp_path, monkeypatch):
+    dirs = _setup_blue_green(tmp_path, monkeypatch, active_slot="blue")
+    seed = ROOT / "deploy/production/host-upstream.caddy"
+    (tmp_path / receive.HOST_UPSTREAM_FILE).write_bytes(seed.read_bytes())
+    events = []
+    enabled_units = {"pm-host@blue.service"}
+
+    def run(cmd, check=False, **_kw):
+        events.append(tuple(cmd[1:]))
+        if cmd[1] == "enable":
+            enabled_units.add(cmd[2])
+        elif cmd[1] == "disable":
+            enabled_units.discard(cmd[2])
+        return subprocess.CompletedProcess(cmd, 0)
+
+    def verify_slot(target, slot):
+        events.append(("verify_slot", slot, target.name))
+
+    def verify_public(target):
+        events.append(("verify_public", target.name))
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(receive, "verify_host_slot", verify_slot)
+    monkeypatch.setattr(receive, "verify_host_public", verify_public)
+
+    receive.activate("host", dirs["new"], expected_current=dirs["old"].name)
+
+    assert enabled_units == {"pm-host@green.service"}
+    assert (tmp_path / receive.HOST_SLOT_FILE).read_text() == "green\n"
+    assert (tmp_path / receive.HOST_UPSTREAM_FILE).read_text() == receive._upstream_snippet("green")
+    assert (tmp_path / "host").resolve() == dirs["new"]
+    assert events == [
+        ("restart", "pm-host@green.service"),
+        ("verify_slot", "green", dirs["new"].name),
+        ("enable", "pm-host@green.service"),
+        ("reload", "caddy.service"),
+        ("verify_public", dirs["new"].name),
+        ("disable", "pm-host@blue.service"),
+        ("stop", "pm-host@blue.service"),
+    ]
 
 
 @linux
@@ -2512,8 +2715,10 @@ def test_blue_green_post_cutover_failure_verifies_old_and_traffic_before_stoppin
     idx_old_loopback = events.index(("verify_slot", "blue", dirs["old"].name))
     idx_rollback_reload = len(events) - 1 - events[::-1].index(("reload", "caddy.service"))
     idx_public_restored = events.index(("verify_public_runtime", dirs["old"].name))
+    idx_disable_green = events.index(("disable", "pm-host@green.service"))
     idx_stop_green = events.index(("stop", "pm-host@green.service"))
     assert idx_active_check < idx_old_loopback < idx_rollback_reload < idx_public_restored < idx_stop_green
+    assert idx_public_restored < idx_disable_green < idx_stop_green
 
     # Reboot state matches restored blue slot (even when failure happened after enabling green).
     assert enabled_units == {"pm-host@blue.service"}
@@ -2532,6 +2737,7 @@ def test_blue_green_unconfirmed_rollback_keeps_standby_alive_and_linked(
     """If rollback cannot confirm traffic returned to the old slot, keep standby running to avoid 502."""
     dirs = _setup_blue_green(tmp_path, monkeypatch, active_slot="blue")
     events = []
+    enabled_units = {"pm-host@blue.service"}
     reload_count = 0
 
     def run(cmd, check=False, **_kw):
@@ -2541,6 +2747,10 @@ def test_blue_green_unconfirmed_rollback_keeps_standby_alive_and_linked(
             reload_count += 1
             if rollback_failure == "second_reload_fails" and reload_count == 2:
                 raise subprocess.CalledProcessError(1, cmd)
+        elif cmd[1] == "enable":
+            enabled_units.add(cmd[2])
+        elif cmd[1] == "disable":
+            enabled_units.discard(cmd[2])
         return subprocess.CompletedProcess(cmd, 0)
 
     def verify_slot(target, slot):
@@ -2569,6 +2779,7 @@ def test_blue_green_unconfirmed_rollback_keeps_standby_alive_and_linked(
     assert ("stop", "pm-host@blue.service") not in events
     assert (tmp_path / "host-green").resolve() == dirs["new"]
     assert (tmp_path / receive.HOST_UPSTREAM_FILE).read_text() == "reverse_proxy 127.0.0.1:8789\n"
+    assert "pm-host@green.service" in enabled_units
     if rollback_failure == "old_slot_unhealthy":
         # Never even attempted second reload when old slot was unhealthy.
         assert reload_count == 1
@@ -2644,3 +2855,541 @@ def test_blue_green_verify_and_retention_and_invalid_slot_guards(tmp_path, monke
     (tmp_path / receive.HOST_SLOT_FILE).symlink_to(dirs["old"])
     with pytest.raises(RuntimeError, match="symbolic link not allowed"):
         receive._active_host_slot()
+
+
+# Caddy upgrade coverage is kept in this registered residual test module so the
+# Python residual manifest continues to describe every tracked Python file.
+def _make_fake_caddy(path: Path, version: str) -> None:
+    path.write_text(
+        """#!/bin/sh
+set -eu
+case "${1:-}" in
+  version)
+    printf '%s\\n' "__VERSION__"
+    ;;
+  validate)
+    config=''
+    while [ "$#" -gt 0 ]; do
+      if [ "$1" = "--config" ]; then
+        config=$2
+        shift 2
+      else
+        shift
+      fi
+    done
+    grep -q INVALID "$config" && exit 1
+    printf 'Valid configuration\\n'
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+""".replace("__VERSION__", version)
+    )
+    path.chmod(0o754)
+
+
+def _make_caddy_archive(tmp_path: Path, version: str = "v2.11.9") -> Path:
+    source = tmp_path / f"caddy-{version}"
+    _make_fake_caddy(source, version)
+    archive = tmp_path / f"caddy_2.11.9_linux_amd64_{version}.tar.gz"
+    with tarfile.open(archive, "w:gz") as bundle:
+        bundle.add(source, arcname="caddy")
+    return archive
+
+
+def _caddy_digest_environment(archive: Path) -> dict[str, str]:
+    contents = archive.read_bytes()
+    return {
+        "CADDY_UPGRADE_TEST_DIGESTS": "1",
+        "CADDY_UPGRADE_SHA256": hashlib.sha256(contents).hexdigest(),
+        "CADDY_UPGRADE_SHA512": hashlib.sha512(contents).hexdigest(),
+    }
+
+
+def _run_caddy_upgrade_tool(
+    args: list[str],
+    *,
+    caddy_bin: Path,
+    caddyfile: Path,
+    backup_dir: Path,
+    restart_cmd: Path | str,
+    archive: Path | None = None,
+    extra_env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    command = [
+        "bash",
+        str(ROOT / "deploy/production/upgrade-caddy.sh"),
+        *args,
+        "--caddy-bin",
+        str(caddy_bin),
+        "--caddyfile",
+        str(caddyfile),
+        "--backup-dir",
+        str(backup_dir),
+        "--restart-cmd",
+        str(restart_cmd),
+        "--no-setcap",
+    ]
+    if archive is not None:
+        command.extend(["--archive", str(archive), "--arch", "amd64"])
+    environment = os.environ.copy()
+    if archive is not None:
+        environment.update(_caddy_digest_environment(archive))
+    if extra_env:
+        environment.update(extra_env)
+    return subprocess.run(command, cwd=ROOT, text=True, capture_output=True, env=environment)
+
+
+def _write_fake_curl(path: Path) -> None:
+    path.write_text(
+        """#!/bin/sh
+set -eu
+output=/dev/null
+version=1.1
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --output)
+            output=$2
+            shift 2
+            ;;
+        --http2)
+            version=${FAKE_CURL_HTTP2_VERSION:-2}
+            shift
+            ;;
+        --write-out)
+            shift 2
+            ;;
+        *)
+            shift
+            ;;
+    esac
+done
+if [ "$output" != /dev/null ]; then
+    printf '<html></html>\\n' > "$output"
+fi
+status=${FAKE_CURL_STATUS:-200}
+if [ -n "${FAKE_CURL_STATE_FILE:-}" ]; then
+    if [ -e "$FAKE_CURL_STATE_FILE" ]; then
+        status=${FAKE_CURL_STATUS_AFTER_FIRST:-200}
+    else
+        : > "$FAKE_CURL_STATE_FILE"
+    fi
+fi
+printf '%s %s' "$status" "$version"
+"""
+    )
+    path.chmod(0o755)
+
+
+def _caddy_upgrade_fixture(tmp_path: Path) -> tuple[Path, Path, Path, Path, Path]:
+    caddy_bin = tmp_path / "bin/caddy"
+    caddy_bin.parent.mkdir()
+    _make_fake_caddy(caddy_bin, "v2.11.6")
+    caddyfile = tmp_path / "Caddyfile"
+    caddyfile.write_text("example.test { respond 200 }\n")
+    backup_dir = tmp_path / "backups"
+    restart_log = tmp_path / "restart.log"
+    restart_cmd = tmp_path / "restart.sh"
+    restart_cmd.write_text(f"#!/bin/sh\nprintf 'restart\\n' >> {restart_log!s}\n")
+    restart_cmd.chmod(0o755)
+    return caddy_bin, caddyfile, backup_dir, restart_cmd, restart_log
+
+
+@pytest.mark.skipif(sys.platform == "win32" or shutil.which("bash") is None, reason="POSIX bash script test")
+def test_caddy_upgrade_check_flags_8101_vulnerability(tmp_path: Path) -> None:
+    caddy_bin, caddyfile, backup_dir, restart_cmd, _ = _caddy_upgrade_fixture(tmp_path)
+
+    result = _run_caddy_upgrade_tool(
+        ["--check"],
+        caddy_bin=caddy_bin,
+        caddyfile=caddyfile,
+        backup_dir=backup_dir,
+        restart_cmd=restart_cmd,
+    )
+
+    assert result.returncode != 0
+    assert "#8101" in result.stdout
+    assert "Caddyfile validation: passed" in result.stdout
+
+
+@pytest.mark.skipif(sys.platform == "win32" or shutil.which("bash") is None, reason="POSIX bash script test")
+def test_caddy_upgrade_verifies_archive_backups_mode_and_restart(tmp_path: Path) -> None:
+    caddy_bin, caddyfile, backup_dir, restart_cmd, restart_log = _caddy_upgrade_fixture(tmp_path)
+    archive = _make_caddy_archive(tmp_path)
+    original = caddy_bin.read_bytes()
+    original_mode = stat.S_IMODE(caddy_bin.stat().st_mode)
+
+    result = _run_caddy_upgrade_tool(
+        ["--upgrade"],
+        caddy_bin=caddy_bin,
+        caddyfile=caddyfile,
+        backup_dir=backup_dir,
+        restart_cmd=restart_cmd,
+        archive=archive,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert caddy_bin.read_text().startswith("#!/bin/sh")
+    assert "v2.11.9" in subprocess.check_output([str(caddy_bin), "version"], text=True)
+    assert stat.S_IMODE(caddy_bin.stat().st_mode) == original_mode
+    previous = (backup_dir / "previous").resolve()
+    assert previous.joinpath("caddy").read_bytes() == original
+    assert stat.S_IMODE(previous.joinpath("caddy").stat().st_mode) == original_mode
+    assert restart_log.read_text() == "restart\n"
+
+
+@pytest.mark.skipif(sys.platform == "win32" or shutil.which("bash") is None, reason="POSIX bash script test")
+def test_caddy_upgrade_rejects_tampered_archive_without_restart_or_change(tmp_path: Path) -> None:
+    caddy_bin, caddyfile, backup_dir, restart_cmd, restart_log = _caddy_upgrade_fixture(tmp_path)
+    archive = _make_caddy_archive(tmp_path)
+    tampered = tmp_path / "tampered.tar.gz"
+    contents = bytearray(archive.read_bytes())
+    contents[-1] ^= 0x01
+    tampered.write_bytes(contents)
+    original = caddy_bin.read_bytes()
+
+    result = _run_caddy_upgrade_tool(
+        ["--upgrade"],
+        caddy_bin=caddy_bin,
+        caddyfile=caddyfile,
+        backup_dir=backup_dir,
+        restart_cmd=restart_cmd,
+        archive=tampered,
+        extra_env=_caddy_digest_environment(archive),
+    )
+
+    assert result.returncode != 0
+    assert "SHA-256 mismatch" in result.stderr
+    assert caddy_bin.read_bytes() == original
+    assert not backup_dir.exists()
+    assert not restart_log.exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32" or shutil.which("bash") is None, reason="POSIX bash script test")
+def test_caddy_upgrade_invalid_caddyfile_aborts_before_live_binary_change(tmp_path: Path) -> None:
+    caddy_bin, caddyfile, backup_dir, restart_cmd, restart_log = _caddy_upgrade_fixture(tmp_path)
+    archive = _make_caddy_archive(tmp_path)
+    caddyfile.write_text("INVALID\n")
+    original = caddy_bin.read_bytes()
+
+    result = _run_caddy_upgrade_tool(
+        ["--upgrade"],
+        caddy_bin=caddy_bin,
+        caddyfile=caddyfile,
+        backup_dir=backup_dir,
+        restart_cmd=restart_cmd,
+        archive=archive,
+    )
+
+    assert result.returncode != 0
+    assert "candidate Caddyfile validation failed" in result.stderr
+    assert caddy_bin.read_bytes() == original
+    assert not backup_dir.exists()
+    assert not restart_log.exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32" or shutil.which("bash") is None, reason="POSIX bash script test")
+def test_caddy_upgrade_failed_post_check_auto_rolls_back(tmp_path: Path) -> None:
+    caddy_bin, caddyfile, backup_dir, restart_cmd, restart_log = _caddy_upgrade_fixture(tmp_path)
+    archive = _make_caddy_archive(tmp_path)
+    check_state = tmp_path / "check-state"
+    post_check = tmp_path / "post-check.sh"
+    post_check.write_text(
+        f"""#!/bin/sh
+count=0
+if [ -f {check_state!s} ]; then count=$(cat {check_state!s}); fi
+count=$((count + 1))
+printf '%s' "$count" > {check_state!s}
+[ "$count" -gt 1 ]
+"""
+    )
+    post_check.chmod(0o755)
+
+    result = _run_caddy_upgrade_tool(
+        ["--upgrade", "--auto-rollback", "--post-check-cmd", str(post_check)],
+        caddy_bin=caddy_bin,
+        caddyfile=caddyfile,
+        backup_dir=backup_dir,
+        restart_cmd=restart_cmd,
+        archive=archive,
+    )
+
+    assert result.returncode != 0
+    assert "Automatic rollback completed" in result.stdout
+    assert "v2.11.6" in subprocess.check_output([str(caddy_bin), "version"], text=True)
+    assert restart_log.read_text() == "restart\nrestart\n"
+    assert check_state.read_text() == "2"
+
+
+@pytest.mark.skipif(sys.platform == "win32" or shutil.which("bash") is None, reason="POSIX bash script test")
+def test_caddy_upgrade_explicit_rollback_restores_exact_previous_binary(tmp_path: Path) -> None:
+    caddy_bin, caddyfile, backup_dir, restart_cmd, restart_log = _caddy_upgrade_fixture(tmp_path)
+    archive = _make_caddy_archive(tmp_path)
+    original = caddy_bin.read_bytes()
+    original_mode = stat.S_IMODE(caddy_bin.stat().st_mode)
+
+    upgrade = _run_caddy_upgrade_tool(
+        ["--upgrade"],
+        caddy_bin=caddy_bin,
+        caddyfile=caddyfile,
+        backup_dir=backup_dir,
+        restart_cmd=restart_cmd,
+        archive=archive,
+    )
+    assert upgrade.returncode == 0, upgrade.stdout + upgrade.stderr
+
+    rollback = _run_caddy_upgrade_tool(
+        ["--rollback"],
+        caddy_bin=caddy_bin,
+        caddyfile=caddyfile,
+        backup_dir=backup_dir,
+        restart_cmd=restart_cmd,
+        extra_env={"CADDY_UPGRADE_TEST_DIGESTS": "0"},
+    )
+
+    assert rollback.returncode == 0, rollback.stdout + rollback.stderr
+    assert caddy_bin.read_bytes() == original
+    assert stat.S_IMODE(caddy_bin.stat().st_mode) == original_mode
+    assert restart_log.read_text() == "restart\nrestart\n"
+
+
+@pytest.mark.skipif(sys.platform == "win32" or shutil.which("bash") is None, reason="POSIX bash script test")
+def test_caddy_upgrade_rollback_rejects_mismatched_target_before_restart(tmp_path: Path) -> None:
+    caddy_bin, caddyfile, backup_dir, restart_cmd, restart_log = _caddy_upgrade_fixture(tmp_path)
+    archive = _make_caddy_archive(tmp_path)
+    upgrade = _run_caddy_upgrade_tool(
+        ["--upgrade"],
+        caddy_bin=caddy_bin,
+        caddyfile=caddyfile,
+        backup_dir=backup_dir,
+        restart_cmd=restart_cmd,
+        archive=archive,
+    )
+    assert upgrade.returncode == 0, upgrade.stdout + upgrade.stderr
+    previous = (backup_dir / "previous").resolve()
+    assert previous.joinpath("caddy-bin.path").read_text().strip() == str(caddy_bin.resolve())
+
+    mismatched = tmp_path / "other-bin/caddy"
+    mismatched.parent.mkdir()
+    _make_fake_caddy(mismatched, "v2.11.6")
+    mismatched_before = mismatched.read_bytes()
+    rollback = _run_caddy_upgrade_tool(
+        ["--rollback"],
+        caddy_bin=mismatched,
+        caddyfile=caddyfile,
+        backup_dir=backup_dir,
+        restart_cmd=restart_cmd,
+    )
+    assert rollback.returncode != 0
+    assert "Caddy rollback target mismatch" in rollback.stderr
+    assert mismatched.read_bytes() == mismatched_before
+    assert restart_log.read_text() == "restart\n"
+    assert "v2.11.9" in subprocess.check_output([str(caddy_bin), "version"], text=True)
+
+    matching = _run_caddy_upgrade_tool(
+        ["--rollback"],
+        caddy_bin=caddy_bin,
+        caddyfile=caddyfile,
+        backup_dir=backup_dir,
+        restart_cmd=restart_cmd,
+    )
+    assert matching.returncode == 0, matching.stdout + matching.stderr
+    assert "v2.11.6" in subprocess.check_output([str(caddy_bin), "version"], text=True)
+    assert restart_log.read_text() == "restart\nrestart\n"
+
+
+@pytest.mark.skipif(sys.platform == "win32" or shutil.which("bash") is None, reason="POSIX bash script test")
+def test_caddy_upgrade_preserves_symlink_target_across_upgrade_and_rollback(tmp_path: Path) -> None:
+    real_bin = tmp_path / "bin/caddy-real"
+    real_bin.parent.mkdir()
+    _make_fake_caddy(real_bin, "v2.11.6")
+    caddy_link = tmp_path / "bin/caddy"
+    caddy_link.symlink_to(real_bin)
+    caddyfile = tmp_path / "Caddyfile"
+    caddyfile.write_text("example.test { respond 200 }\n")
+    backup_dir = tmp_path / "backups"
+    restart_log = tmp_path / "restart.log"
+    restart_cmd = tmp_path / "restart.sh"
+    restart_cmd.write_text(f"#!/bin/sh\nprintf 'restart\\n' >> {restart_log!s}\n")
+    restart_cmd.chmod(0o755)
+    archive = _make_caddy_archive(tmp_path)
+
+    upgrade = _run_caddy_upgrade_tool(
+        ["--upgrade"],
+        caddy_bin=caddy_link,
+        caddyfile=caddyfile,
+        backup_dir=backup_dir,
+        restart_cmd=restart_cmd,
+        archive=archive,
+    )
+    assert upgrade.returncode == 0, upgrade.stdout + upgrade.stderr
+    assert caddy_link.is_symlink()
+    assert caddy_link.resolve() == real_bin.resolve()
+    assert "v2.11.9" in subprocess.check_output([str(real_bin), "version"], text=True)
+
+    rollback = _run_caddy_upgrade_tool(
+        ["--rollback"],
+        caddy_bin=caddy_link,
+        caddyfile=caddyfile,
+        backup_dir=backup_dir,
+        restart_cmd=restart_cmd,
+    )
+    assert rollback.returncode == 0, rollback.stdout + rollback.stderr
+    assert caddy_link.is_symlink()
+    assert caddy_link.resolve() == real_bin.resolve()
+    assert "v2.11.6" in subprocess.check_output([str(real_bin), "version"], text=True)
+    assert restart_log.read_text() == "restart\nrestart\n"
+
+
+@pytest.mark.skipif(sys.platform == "win32" or shutil.which("bash") is None, reason="POSIX bash script test")
+def test_caddy_upgrade_verify_url_5xx_fails_and_auto_rolls_back(tmp_path: Path) -> None:
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    _write_fake_curl(fake_bin / "curl")
+    path = f"{fake_bin}:{os.environ['PATH']}"
+
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    caddy_bin, caddyfile, backup_dir, restart_cmd, restart_log = _caddy_upgrade_fixture(plain)
+    archive = _make_caddy_archive(plain)
+    result = _run_caddy_upgrade_tool(
+        ["--upgrade", "--verify-url", "https://example.test"],
+        caddy_bin=caddy_bin,
+        caddyfile=caddyfile,
+        backup_dir=backup_dir,
+        restart_cmd=restart_cmd,
+        archive=archive,
+        extra_env={"PATH": path, "FAKE_CURL_STATUS": "500"},
+    )
+    assert result.returncode != 0
+    assert "v2.11.9" in subprocess.check_output([str(caddy_bin), "version"], text=True)
+    assert restart_log.read_text() == "restart\n"
+
+    automatic = tmp_path / "automatic"
+    automatic.mkdir()
+    caddy_bin, caddyfile, backup_dir, restart_cmd, restart_log = _caddy_upgrade_fixture(automatic)
+    archive = _make_caddy_archive(automatic)
+    state_file = automatic / "curl-state"
+    result = _run_caddy_upgrade_tool(
+        ["--upgrade", "--auto-rollback", "--verify-url", "https://example.test"],
+        caddy_bin=caddy_bin,
+        caddyfile=caddyfile,
+        backup_dir=backup_dir,
+        restart_cmd=restart_cmd,
+        archive=archive,
+        extra_env={
+            "PATH": path,
+            "FAKE_CURL_STATE_FILE": str(state_file),
+            "FAKE_CURL_STATUS": "500",
+            "FAKE_CURL_STATUS_AFTER_FIRST": "200",
+        },
+    )
+    assert result.returncode != 0
+    assert "Automatic rollback completed" in result.stdout
+    assert "v2.11.6" in subprocess.check_output([str(caddy_bin), "version"], text=True)
+    assert restart_log.read_text() == "restart\nrestart\n"
+
+
+@pytest.mark.skipif(sys.platform == "win32" or shutil.which("bash") is None, reason="POSIX bash script test")
+def test_caddy_upgrade_verify_url_rejects_http2_downgrade(tmp_path: Path) -> None:
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    _write_fake_curl(fake_bin / "curl")
+    caddy_bin, caddyfile, backup_dir, restart_cmd, _ = _caddy_upgrade_fixture(tmp_path)
+    archive = _make_caddy_archive(tmp_path)
+
+    result = _run_caddy_upgrade_tool(
+        ["--upgrade", "--verify-url", "https://example.test"],
+        caddy_bin=caddy_bin,
+        caddyfile=caddyfile,
+        backup_dir=backup_dir,
+        restart_cmd=restart_cmd,
+        archive=archive,
+        extra_env={
+            "PATH": f"{fake_bin}:{os.environ['PATH']}",
+            "FAKE_CURL_HTTP2_VERSION": "1.1",
+        },
+    )
+
+    assert result.returncode != 0
+    assert "negotiated HTTP/1.1, expected HTTP/2" in result.stderr
+
+
+@pytest.mark.skipif(sys.platform == "win32" or shutil.which("bash") is None, reason="POSIX bash script test")
+def test_caddy_upgrade_systemd_mainpid_executable_mismatch_fails(tmp_path: Path) -> None:
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    systemctl = fake_bin / "systemctl"
+    systemctl.write_text(
+        """#!/bin/sh
+set -eu
+if [ "$1" = show ]; then
+    printf '%s\\n' "$FAKE_MAINPID"
+fi
+"""
+    )
+    systemctl.chmod(0o755)
+    sleeper = subprocess.Popen(["sleep", "30"])
+    try:
+        caddy_bin, caddyfile, backup_dir, _, _ = _caddy_upgrade_fixture(tmp_path)
+        archive = _make_caddy_archive(tmp_path)
+        result = _run_caddy_upgrade_tool(
+            ["--upgrade"],
+            caddy_bin=caddy_bin,
+            caddyfile=caddyfile,
+            backup_dir=backup_dir,
+            restart_cmd="systemctl restart caddy.service",
+            archive=archive,
+            extra_env={
+                "PATH": f"{fake_bin}:{os.environ['PATH']}",
+                "FAKE_MAINPID": str(sleeper.pid),
+            },
+        )
+    finally:
+        sleeper.terminate()
+        sleeper.wait(timeout=5)
+
+    assert result.returncode != 0
+    assert "executable mismatch" in result.stderr
+
+
+@pytest.mark.skipif(sys.platform == "win32" or shutil.which("bash") is None, reason="POSIX bash script test")
+def test_caddy_upgrade_auto_rollback_stops_when_restore_mv_fails(tmp_path: Path) -> None:
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    fake_mv = fake_bin / "mv"
+    fake_mv.write_text(
+        """#!/bin/sh
+set -eu
+for argument in "$@"; do
+    case "$argument" in
+        *.rollback.*)
+            exit 1
+            ;;
+    esac
+done
+exec /usr/bin/mv "$@"
+"""
+    )
+    fake_mv.chmod(0o755)
+    caddy_bin, caddyfile, backup_dir, restart_cmd, restart_log = _caddy_upgrade_fixture(tmp_path)
+    archive = _make_caddy_archive(tmp_path)
+    post_check = tmp_path / "post-check.sh"
+    post_check.write_text("#!/bin/sh\nexit 1\n")
+    post_check.chmod(0o755)
+
+    result = _run_caddy_upgrade_tool(
+        ["--upgrade", "--auto-rollback", "--post-check-cmd", str(post_check)],
+        caddy_bin=caddy_bin,
+        caddyfile=caddyfile,
+        backup_dir=backup_dir,
+        restart_cmd=restart_cmd,
+        archive=archive,
+        extra_env={"PATH": f"{fake_bin}:{os.environ['PATH']}"},
+    )
+
+    assert result.returncode != 0
+    assert restart_log.read_text() == "restart\n"
+    assert "Automatic rollback completed" not in result.stdout + result.stderr
+    assert "v2.11.9" in subprocess.check_output([str(caddy_bin), "version"], text=True)

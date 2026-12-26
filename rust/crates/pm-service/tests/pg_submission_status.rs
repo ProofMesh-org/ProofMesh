@@ -22,6 +22,9 @@ use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
+#[path = "pg_submission_status/decomposition.rs"]
+mod decomposition;
+
 const NOW: f64 = 1_700_000_100.0;
 const EXPIRY: f64 = 1_800_000_000.0;
 

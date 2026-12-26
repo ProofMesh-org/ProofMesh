@@ -2,6 +2,20 @@ use super::*;
 use async_trait::async_trait;
 use sqlx::Row;
 
+/// Outcome of resolving a dynamic `member_tokens` credential.
+///
+/// Distinguishes permanently invalid tokens (unknown hash, revoked, or expired —
+/// which can never become valid again and are safe to negative-cache briefly)
+/// from active tokens whose member currently lacks overlapping roles (which an
+/// administrator can restore at any time and therefore must never be
+/// negative-cached).
+#[derive(Debug, Clone, PartialEq)]
+pub enum MemberTokenLookup {
+    Active(MemberTokenRecord),
+    PermanentlyInvalid,
+    MemberDisabled,
+}
+
 #[async_trait]
 pub trait AuthRepository: Send + Sync {
     async fn member_token(
@@ -9,6 +23,16 @@ pub trait AuthRepository: Send + Sync {
         token_hash: &str,
         now: f64,
     ) -> Result<Option<MemberTokenRecord>, DataError>;
+    async fn member_token_lookup(
+        &self,
+        token_hash: &str,
+        now: f64,
+    ) -> Result<MemberTokenLookup, DataError> {
+        match self.member_token(token_hash, now).await? {
+            Some(record) => Ok(MemberTokenLookup::Active(record)),
+            None => Ok(MemberTokenLookup::PermanentlyInvalid),
+        }
+    }
     async fn touch_member_token_last_used(
         &self,
         _token_hash: &str,
@@ -37,6 +61,16 @@ impl AuthRepository for PgRepositories {
         token_hash: &str,
         now: f64,
     ) -> Result<Option<MemberTokenRecord>, DataError> {
+        match self.member_token_lookup(token_hash, now).await? {
+            MemberTokenLookup::Active(record) => Ok(Some(record)),
+            MemberTokenLookup::PermanentlyInvalid | MemberTokenLookup::MemberDisabled => Ok(None),
+        }
+    }
+    async fn member_token_lookup(
+        &self,
+        token_hash: &str,
+        now: f64,
+    ) -> Result<MemberTokenLookup, DataError> {
         let mut tx = self.pool.begin_read_only().await?;
         let row = sqlx::query(MEMBER_TOKEN)
             .bind(token_hash)
@@ -45,7 +79,7 @@ impl AuthRepository for PgRepositories {
             .await?;
         tx.commit().await?;
         let Some(row) = row else {
-            return Ok(None);
+            return Ok(MemberTokenLookup::PermanentlyInvalid);
         };
         let mut record = MemberTokenRecord::decode(&row)?;
         let member_roles_raw: Option<String> = row.try_get("member_roles")?;
@@ -54,7 +88,7 @@ impl AuthRepository for PgRepositories {
                 .map_err(|e| DataError::Decode(format!("member_roles: {e}")))?;
             let intersected = pm_domain::effective_token_roles(&record.roles, &member_roles);
             if intersected.is_empty() {
-                return Ok(None);
+                return Ok(MemberTokenLookup::MemberDisabled);
             }
             record.role = intersected
                 .iter()
@@ -64,7 +98,7 @@ impl AuthRepository for PgRepositories {
                 .unwrap_or_default();
             record.roles = intersected;
         }
-        Ok(Some(record))
+        Ok(MemberTokenLookup::Active(record))
     }
     async fn touch_member_token_last_used(
         &self,
@@ -130,8 +164,7 @@ FROM member_tokens t
 LEFT JOIN github_members m ON LOWER(m.member_id) = LOWER(t.member_id)
 WHERE t.token_hash = $1
   AND t.revoked_at IS NULL
-  AND (t.expires_at IS NULL OR t.expires_at > $2)
-  AND (m.github_id IS NULL OR m.roles <> '[]')";
+  AND (t.expires_at IS NULL OR t.expires_at > $2)";
 
 const GITHUB_MEMBER: &str = "
 SELECT github_id, login, member_id, roles, joined_at

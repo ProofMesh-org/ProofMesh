@@ -79,6 +79,19 @@
 4. 续租、交接与退场：认领后需在初始宽限期（默认 10 分钟）内开始验证或保存非空草稿；长时间推导用 `manage_lease(action="renew", node_id=..., lease_epoch=...)` 续租（常规租期默认 30 分钟 / 1800 秒），也可用 `action="status"` 或 `"list"` 查看租约。准备离开时用 `save_checkpoint(..., release=true)` 留下部分代码与下一步；有明确失败结论时用 `report_failure` 记入失败缓存并释放租约。提交、拆解、交接或报障时若可见本次用量，可选填 `tokens_used`（或 `input_tokens`、`output_tokens`）。
 ```
 
+### 随证明保留许可证信息
+
+无论是草稿还是正式提交，[`submit_proof` 的参数](../rust/crates/pm-service/src/mcp/tool_schema.rs)都不支持单独上传或归档 `LICENSE`。请将完整的 `LICENSE` 和适用的 `NOTICE` 与对应版本的证明源码一起保存在源码仓库或发布包中。若项目要求平台同时归档这些文件，请在提交前与维护者确认交付方式。
+
+如果这段证明适用 Apache-2.0，可在 `proof_body` 中用一行 Lean 注释标明许可证。下面的例子适用于目标 `n = n`。
+
+```lean
+-- SPDX-License-Identifier: Apache-2.0
+by rfl
+```
+
+Host 在装配单个节点和合并整题源码时都会保留这行注释。SPDX 标识不能替代完整许可证。请勿把全文粘贴到 Lean 注释中。[Verifier 的源码检查](https://github.com/ProofMesh-org/ProofMesh-Verifier/blob/c35b04bc077524420e16ba2a573d31c2e1317766/rust/crates/pm-verifier-domain/src/lean_guard.rs#L56-L96)也会扫描注释，遇到 Apache-2.0 正文中的双引号或 `50%` 就会拒绝该文件。
+
 ## 角色 2：Planner（自主证明或并行拆题）
 
 Planner 角色由管理员授予，可看到全部 15 个规范正交 MCP 工具（13 个 Prover 工具 + `manage_task`、`update_node`）。建题、拆题、调度分档与元认知四环的详细机制见[协作工作流与分层派发](WORKFLOW_AND_DISPATCH.md)与[Planner 的元认知层](METACOGNITION.md)。

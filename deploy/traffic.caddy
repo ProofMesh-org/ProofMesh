@@ -1,5 +1,8 @@
 # Optional site-level import. Set PROOFMESH_TRAFFIC_LOG to a private writable file.
 # Record only fixed route labels and response statistics, never URIs or headers.
+# Note: /api/verifiers/heartbeat retired in Cutover-3B (#1018) and must reach
+# pm-host via @engine for `404 route_retired` (never intercepted by stale Caddy
+# rules or legacy route matchers).
 map {path} {pm_route} {
     /api/cluster/live live
     /api/tasks tasks
