@@ -1387,6 +1387,15 @@ fi
     return base_dir, result
 
 
+def _assert_staging_receipts(directory, result, mode):
+    digest = hashlib.sha256((directory / "proofmesh-host-deploy.sh").read_bytes()).hexdigest()
+    receipts = [line for line in result.stdout.decode().splitlines() if line.startswith("STAGING_")]
+    expected = [f"STAGING_RECEIVER sha256={digest} release=abcdef123456"]
+    if mode is not None:
+        expected.append(f"STAGING_MIGRATION mode={mode}")
+    assert receipts == expected
+
+
 @linux
 def test_staging_deploy_accepts_pm_worker_binary(tmp_path):
     payload = b"#!/bin/sh\nprintf 'pm-worker 3.0.0\\n'\n"
@@ -1396,6 +1405,7 @@ def test_staging_deploy_accepts_pm_worker_binary(tmp_path):
         worker_files={"pm-worker": payload, "pm-worker.sha256": digest},
     )
     assert result.returncode == 0, result.stderr.decode()
+    _assert_staging_receipts(tmp_path, result, "check-only")
     assert b"DEPLOY_OK sha=abcdef123456" in result.stdout
     installed = (base_dir / "worker" / "current" / "pm-worker").resolve(strict=True)
     assert installed.read_bytes() == payload
@@ -1416,6 +1426,10 @@ def test_staging_migration_window_backs_up_before_ddl_and_verifies_before_restar
         migration_marker="abcdef123456",
     )
     assert result.returncode == 0, result.stderr.decode()
+    _assert_staging_receipts(tmp_path, result, "approved")
+    assert result.stdout.index(b"Verified pre-migration archive catalog") < result.stdout.index(
+        b"STAGING_MIGRATION mode=approved"
+    ) < result.stdout.index(b"DEPLOY_OK")
     events = (base / "deploy-events.log").read_text().splitlines()
     assert events[0] == "systemctl:is-active --quiet pm-host.service"
     dump = next(i for i, event in enumerate(events) if event.startswith("pg_dump:"))
@@ -1441,6 +1455,7 @@ def test_staging_migration_window_rejects_wrong_sha_before_commands(tmp_path):
         migration_marker="abcdef123456-other",
     )
     assert result.returncode != 0
+    _assert_staging_receipts(tmp_path, result, None)
     events = (base / "deploy-events.log").read_text()
     assert not events.strip()
     assert (base / ".host-migration-window").read_text() == "abcdef123456-other"
@@ -1452,17 +1467,21 @@ def test_staging_migration_window_failures_preserve_rollback_boundary(tmp_path):
     worker_files = {"pm-worker": payload, "pm-worker.sha256": f"{hashlib.sha256(payload).hexdigest()}  pm-worker\n".encode()}
     base, result = _run_staging_deploy_archive(tmp_path / "online-check", worker_files=worker_files, command_failure="check")
     assert result.returncode != 0
+    _assert_staging_receipts(tmp_path / "online-check", result, "check-only")
     events = (base / "deploy-events.log").read_text()
-    assert "--check-migrations" in events and "systemctl:stop" not in events and "--migrate" not in events
+    assert "--check-migrations" in events and "systemctl:" not in events and "--migrate" not in events
+    assert "pg_dump:" not in events and b"DEPLOY_OK" not in result.stdout
     base, result = _run_staging_deploy_archive(
         tmp_path / "pending", worker_files=worker_files, command_failure="pending"
     )
     assert result.returncode != 0 and "recovery pending" in result.stderr.decode()
+    _assert_staging_receipts(tmp_path / "pending", result, None)
     assert not (base / "deploy-events.log").read_text()
     for stage in ("stop", "dump", "restore-list"):
         base, result = _run_staging_deploy_archive(tmp_path / stage, worker_files=worker_files,
                                                    migration_marker="abcdef123456", command_failure=stage)
         assert result.returncode != 0
+        _assert_staging_receipts(tmp_path / stage, result, None)
         events = (base / "deploy-events.log").read_text()
         assert "--migrate" not in events and "systemctl:restart" not in events
         assert not list((base / "backups").glob("*.partial"))
@@ -1473,6 +1492,8 @@ def test_staging_migration_window_failures_preserve_rollback_boundary(tmp_path):
         base, result = _run_staging_deploy_archive(tmp_path / stage, worker_files=worker_files,
                                                    migration_marker="abcdef123456", command_failure=stage)
         assert result.returncode != 0
+        _assert_staging_receipts(tmp_path / stage, result, "approved")
+        assert b"DEPLOY_OK" not in result.stdout
         events = (base / "deploy-events.log").read_text()
         assert "systemctl:stop" in events
         assert events.splitlines().count("systemctl:restart pm-host.service") == int(stage in ("restart", "health"))
