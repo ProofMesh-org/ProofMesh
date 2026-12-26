@@ -16,6 +16,7 @@ pub(crate) struct AdminOverviewSummary {
     pub static_identity_count: usize,
     pub public_dashboard: bool,
     pub public_live_cache_secs: f64,
+    pub private_live_cache_secs: f64,
     pub github_login: bool,
     pub github_app_configured: bool,
     pub open_registration: bool,
@@ -38,6 +39,7 @@ impl AdminOverviewSummary {
                 + usize::from(config.host_token.is_some()),
             public_dashboard: config.public_dashboard,
             public_live_cache_secs: config.public_live_cache.as_secs_f64(),
+            private_live_cache_secs: config.private_live_cache.as_secs_f64(),
             github_login: config.github_login,
             github_app_configured: config.github_client_id.is_some()
                 && config.github_client_secret.is_some(),
@@ -75,6 +77,11 @@ impl AdminOverviewSummary {
                 "公开大屏缓存（秒）",
                 self.public_live_cache_secs,
                 "PROOFMESH_RUST_PUBLIC_LIVE_CACHE_SECS"
+            ]),
+            json!([
+                "登录态大屏缓存（秒）",
+                self.private_live_cache_secs,
+                "PROOFMESH_RUST_PRIVATE_LIVE_CACHE_SECS"
             ]),
             json!([
                 "GitHub 登录",

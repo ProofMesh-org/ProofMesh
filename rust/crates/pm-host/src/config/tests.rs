@@ -925,3 +925,59 @@ fn dispatch_guard_ttl_env_parsing_supports_default_manual_override_and_bounds() 
         );
     }
 }
+
+#[test]
+fn private_live_cache_env_var_defaults_parses_and_validates() {
+    let parse = |public: Option<&str>, private: Option<&str>| {
+        HostConfig::from_lookup(|key| match key {
+            "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+            "PROOFMESH_RUST_PUBLIC_LIVE_CACHE_SECS" => public.map(str::to_owned),
+            "PROOFMESH_RUST_PRIVATE_LIVE_CACHE_SECS" => private.map(str::to_owned),
+            _ => None,
+        })
+    };
+
+    // Unset inherits min(public_live_cache, 2s) for backward compatibility.
+    assert_eq!(
+        parse(None, None).unwrap().private_live_cache,
+        Duration::from_secs(2)
+    );
+    assert_eq!(
+        parse(Some("0"), None).unwrap().private_live_cache,
+        Duration::ZERO
+    );
+    assert_eq!(
+        parse(Some("1"), None).unwrap().private_live_cache,
+        Duration::from_secs(1)
+    );
+    assert_eq!(
+        parse(Some("10"), None).unwrap().private_live_cache,
+        Duration::from_secs(2)
+    );
+    assert_eq!(
+        parse(Some("10"), Some("   ")).unwrap().private_live_cache,
+        Duration::from_secs(2)
+    );
+
+    // Explicit value overrides the 2s cap independently of public_live_cache.
+    assert_eq!(
+        parse(Some("2"), Some("7.5")).unwrap().private_live_cache,
+        Duration::from_millis(7500)
+    );
+    assert_eq!(
+        parse(Some("10"), Some("0")).unwrap().private_live_cache,
+        Duration::ZERO
+    );
+    assert_eq!(
+        parse(Some("2"), Some("3600")).unwrap().private_live_cache,
+        Duration::from_secs(3600)
+    );
+
+    for invalid in ["-0.1", "3600.1", "NaN", "inf", "abc"] {
+        let err = parse(None, Some(invalid)).unwrap_err();
+        assert!(
+            err.contains("PROOFMESH_RUST_PRIVATE_LIVE_CACHE_SECS"),
+            "unexpected error for {invalid:?}: {err}"
+        );
+    }
+}

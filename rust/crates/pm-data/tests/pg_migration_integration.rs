@@ -658,6 +658,43 @@ async fn assert_claim_indexes(pool: &PgPoolHandle) {
         assert_eq!(first_key, key, "{index}");
         assert_eq!(filter.as_deref(), predicate, "{index}");
     }
+    // Migration 0044: covering summary & history indexes must be ready and valid,
+    // and no index on `nodes` may reference `lease_expires_at` (preserving HOT renewals).
+    for (table, index) in [
+        ("nodes", "nodes_active_summary"),
+        ("nodes", "nodes_open_by_task"),
+        ("nodes", "nodes_id_task"),
+        ("task_notes", "task_notes_task_created"),
+        ("contribution_sessions", "contrib_task_activity"),
+        ("dispatch_events", "dispatch_events_node_created"),
+        ("external_verification_jobs", "ext_verif_jobs_task_updated"),
+    ] {
+        let valid: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM pg_index
+                 WHERE indrelid = to_regclass($1) AND indexrelid = to_regclass($2)
+                   AND indisready AND indisvalid
+             )",
+        )
+        .bind(table)
+        .bind(index)
+        .fetch_one(pool.pool())
+        .await
+        .unwrap();
+        assert!(valid, "missing or invalid 0044 index {index} on {table}");
+    }
+    let lease_expiry_indexed: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pg_index i
+         WHERE i.indrelid = to_regclass('nodes')
+           AND pg_get_indexdef(i.indexrelid) LIKE '%lease_expires_at%'",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        lease_expiry_indexed, 0,
+        "nodes indexes must never include lease_expires_at (HOT invariant)"
+    );
 }
 
 async fn assert_gateway_capture_retired(
