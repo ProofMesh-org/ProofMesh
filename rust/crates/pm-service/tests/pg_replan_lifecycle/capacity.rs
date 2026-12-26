@@ -1,0 +1,181 @@
+//! Regression for #1323. Actual PostgreSQL locks, mock trusted Lean transport.
+use super::*;
+
+async fn seed_budget(pool: &PgPoolHandle) {
+    sqlx::raw_sql(
+        "INSERT INTO tasks(task_id, module_name, frozen_statement, imports, backend, owner_planner)
+         VALUES ('t', 'Demo.Capacity', 'True', '[]', 'lean', 'Planner');
+         INSERT INTO nodes(task_id, node_id, parent_node_id, status, statement, imports, glue_proof, verified_body) VALUES
+         ('t','root',NULL,'DECOMPOSED','True','[]','by trivial',NULL),
+         ('t','a','root','DECOMPOSED','True','[]','by exact a_ok',NULL),
+         ('t','b','root','DECOMPOSED','True','[]','by exact b_ok',NULL),
+         ('t','a_ok','a','VERIFIED','True','[]',NULL,'by trivial'),
+         ('t','b_ok','b','VERIFIED','True','[]',NULL,'by trivial'),
+         ('t','open_leaf','root','OPEN','True','[]',NULL,NULL);
+         UPDATE nodes SET glue_helpers = '-- ' || repeat('字',19999) WHERE node_id IN ('a','b');"
+    ).execute(pool.pool()).await.unwrap();
+    let repo = PgRepositories::new(pool.clone());
+    let base = repo.lean_preflight_bytes("t").await.unwrap().unwrap();
+    sqlx::query("UPDATE nodes SET glue_helpers = '-- ' || repeat('p',$1) WHERE node_id='root'")
+        .bind((2_200_000 - base - 3) as i32)
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.lean_preflight_bytes("t").await.unwrap(),
+        Some(2_200_000)
+    );
+}
+
+fn ok(resp: &Value) -> Value {
+    assert_eq!(resp["result"]["isError"], false, "{resp}");
+    decode_tool_json(resp)
+}
+
+#[tokio::test]
+async fn capacity_warns_before_work_and_distinguishes_the_single_file_limit() {
+    let Some((pool, cleanup)) = fixture().await else {
+        return;
+    };
+    seed_budget(&pool).await;
+    let api = Arc::new(MockTrustedApi::passing());
+    let (service, _) = host(&pool, &api);
+    let planner = session("planner", "Planner");
+    let prover = session("prover", "Ada");
+    let listing = ok(&call_tool(
+        &service,
+        &prover,
+        "list_work",
+        json!({"view":"open_nodes","task_id":"t"}),
+        100.0,
+    )
+    .await);
+    let capacity = &listing["submission_capacity"];
+    assert_eq!(capacity["used_bytes"], 2_200_000);
+    assert_eq!(capacity["over_by_bytes"], 102_848);
+    assert_eq!(capacity["limit_bytes"], 2_097_152);
+    assert!(capacity["warning"].is_string());
+    let claim = ok(&call_tool(
+        &service,
+        &prover,
+        "claim_node",
+        json!({"node_id":"open_leaf","agent_id":"Ada:1","model_id":"gpt-6.2-astra"}),
+        101.0,
+    )
+    .await);
+    assert_eq!(&claim["submission_capacity"], capacity);
+    let args = json!({"view":"overview","task_id":"t","node_id":"a",
+        "capacity_preview":{"keep_children":["a_ok"],"glue_proof_bytes":13}});
+    let denied = call_tool(&service, &prover, "inspect_task", args.clone(), 103.0).await;
+    assert_eq!(denied["error"]["code"], -32003, "{denied}");
+    let preview = ok(&call_tool(&service, &planner, "inspect_task", args, 104.0).await);
+    let row = &preview["nodes"][0];
+    assert_eq!(row["body_bytes"], 13);
+    assert_eq!(row["helper_bytes"], 60_000);
+    assert_eq!(row["kept_bytes"], 14);
+    assert_eq!(row["statement_bytes"], 4);
+    assert_eq!(row["projection"]["before_bytes"], 2_200_000);
+    assert_eq!(row["projection"]["projected_bytes"], 2_140_000);
+    assert_eq!(row["projection"]["fits_single_file_budget"], false);
+    assert!(!preview.to_string().contains("by exact"));
+    assert_eq!(api.enqueue_count(), 0);
+
+    // A capacity preview is advisory. Check both sides of the 2 MiB boundary,
+    // including the declarations supplied with a proposed replacement.
+    sqlx::query("UPDATE nodes SET glue_helpers=left(glue_helpers,-102848) WHERE node_id='root'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    for (n, fits) in [(60_000, true), (60_001, false)] {
+        let args = json!({"view":"overview","task_id":"t","node_id":"a",
+            "capacity_preview":{"keep_children":["a_ok"],"glue_proof_bytes":13,
+                "new_child_statement_bytes":n}});
+        let view = ok(&call_tool(&service, &planner, "inspect_task", args, 105.0).await);
+        let p = &view["nodes"][0]["projection"];
+        assert_eq!(p["fits_single_file_budget"], fits);
+        assert_eq!(p["projected_bytes"], 2_097_152 - 60_000 + n);
+    }
+    assert_eq!(api.enqueue_count(), 0);
+    let unchanged: bool = sqlx::query_scalar(
+        "SELECT version=1 AND replan_count=0
+        AND NOT EXISTS (SELECT 1 FROM external_verification_jobs) FROM nodes WHERE node_id='a'",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert!(unchanged);
+    pool.close().await;
+    cleanup.finish().await;
+}
+
+#[tokio::test]
+async fn capacity_preview_protects_shared_branches_and_transitive_keeps() {
+    let Some((pool, cleanup)) = fixture().await else {
+        return;
+    };
+    seed_budget(&pool).await;
+    sqlx::raw_sql(r#"
+        INSERT INTO nodes(task_id,node_id,parent_node_id,status,statement,imports,verified_body,verified_helpers)
+        VALUES ('t','c','a','VERIFIED','True','[]','by trivial','-- 字'),
+               ('t','gone','a','PRUNED','True','[]','by trivial',repeat('p',50000));
+        INSERT INTO node_edges(task_id,parent_id,child_id) VALUES ('t','b','a_ok');
+        UPDATE nodes SET depends_on='["c"]' WHERE node_id='a_ok';
+        UPDATE nodes SET depends_on='["a_ok"]' WHERE node_id='b';
+    "#).execute(pool.pool()).await.unwrap();
+    let api = Arc::new(MockTrustedApi::passing());
+    let (service, _) = host(&pool, &api);
+    let planner = session("planner", "Planner");
+    let inspect = |args: Value| call_tool(&service, &planner, "inspect_task", args, 110.0);
+    let mut args = json!({"view":"overview","task_id":"t","capacity_preview":{},"limit":2});
+    let page = ok(&inspect(args.clone()).await);
+    assert_eq!(page["nodes"].as_array().unwrap().len(), 2);
+    assert_eq!(page["active_nodes"], 7);
+    assert_eq!(page["submission_capacity"]["used_bytes"], 2_200_020);
+    assert_eq!(
+        PgRepositories::new(pool.clone())
+            .lean_preflight_bytes("t")
+            .await
+            .unwrap(),
+        Some(2_200_020)
+    );
+    args["node_id"] = json!("a");
+    args["capacity_preview"] = json!({"glue_proof_bytes":13});
+    let view = ok(&inspect(args.clone()).await);
+    let a = &view["nodes"][0];
+    assert_eq!(a["additional_keep_children"], json!(["a_ok", "c"]));
+    assert_eq!(a["pinned_branch_bytes"], 34);
+    assert_eq!(a["max_reclaimable_bytes"], 60_013);
+    assert_eq!(a["affected_verified_ids"], json!([]));
+    assert!(a.get("projection").is_none());
+    args["capacity_preview"]["keep_children"] = json!(["a_ok"]);
+    let partial = ok(&inspect(args.clone()).await);
+    assert_eq!(
+        partial["nodes"][0]["additional_keep_children"],
+        json!(["c"])
+    );
+    args["capacity_preview"]["keep_children"] = json!(["a_ok", "c"]);
+    let valid = ok(&inspect(args.clone()).await);
+    let kept = &valid["nodes"][0];
+    assert_eq!(kept["kept_bytes"], 34);
+    assert_eq!(kept["projection"]["projected_bytes"], 2_140_020);
+    args["node_id"] = json!("b");
+    args["capacity_preview"] = json!({});
+    let view = ok(&inspect(args.clone()).await);
+    let b = &view["nodes"][0];
+    assert_eq!(b["external_reference_bytes"], 14); // same child by both edge types
+    assert_eq!(b["affected_verified_ids"], json!(["b_ok"]));
+    assert_eq!(b["cross_link_count"], 2);
+    for invalid in [
+        json!({"keep_children":["a_ok"]}),
+        json!({"glue_proof_bytes":-1}),
+        json!({"glue_proof":"by trivial"}),
+        json!(true),
+    ] {
+        args["capacity_preview"] = invalid;
+        let err = inspect(args.clone()).await;
+        assert_eq!(err["result"]["isError"], true, "{err}");
+    }
+    assert_eq!(api.enqueue_count(), 0);
+    pool.close().await;
+    cleanup.finish().await;
+}

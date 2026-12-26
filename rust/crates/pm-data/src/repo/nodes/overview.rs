@@ -5,6 +5,34 @@ use crate::{repo::rows::DecodeRow, DataError, PgRepositories};
 use pm_domain::*;
 use sqlx::Row;
 
+/// One aggregate for the visible task, never one query per open node. Use
+/// octet_length on stored columns so no proof bodies cross the DB boundary.
+pub(super) async fn lean_preflight_bytes(
+    repo: &PgRepositories,
+    task_id: &str,
+) -> Result<Option<usize>, DataError> {
+    let mut tx = repo.pool.begin_read_only().await?;
+    let total: Option<i64> = sqlx::query_scalar(
+        "SELECT octet_length(t.frozen_statement)::bigint + octet_length(t.shared_prelude)::bigint
+              + COALESCE((
+                    SELECT SUM(octet_length(n.statement)::bigint +
+                        CASE n.status
+                            WHEN 'VERIFIED' THEN COALESCE(octet_length(n.verified_body),0)::bigint
+                                                  + COALESCE(octet_length(n.verified_helpers),0)
+                            ELSE COALESCE(octet_length(n.glue_proof),0)::bigint
+                               + COALESCE(octet_length(n.glue_helpers),0)
+                        END)
+                    FROM nodes n WHERE n.task_id=t.task_id AND n.status IN ('VERIFIED','DECOMPOSED')
+                ),0)::bigint
+         FROM tasks t WHERE t.task_id=$1 AND t.backend='lean'",
+    )
+    .bind(task_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(total.map(|n| n as usize))
+}
+
 pub(super) async fn get_task_scope(
     repo: &PgRepositories,
     task_id: &str,
@@ -255,11 +283,14 @@ pub(super) async fn get_task_overview_bundle(
                 END AS has_assembly_body,
                 CASE status
                     WHEN 'VERIFIED' THEN COALESCE(octet_length(verified_body), 0)::bigint
-                                       + COALESCE(octet_length(verified_helpers), 0)
                     WHEN 'DECOMPOSED' THEN COALESCE(octet_length(glue_proof), 0)::bigint
-                                         + COALESCE(octet_length(glue_helpers), 0)
                     ELSE 0
-                END AS assembly_fragment_bytes,
+                END AS body_bytes,
+                CASE status
+                    WHEN 'VERIFIED' THEN COALESCE(octet_length(verified_helpers), 0)::bigint
+                    WHEN 'DECOMPOSED' THEN COALESCE(octet_length(glue_helpers), 0)::bigint
+                    ELSE 0
+                END AS helper_bytes,
                 difficulty, min_tier, preferred_tier, claimed_by, lease_expires_at,
                 contributor, model_id, model_family, harness, harness_version, planner_guidance,
                 hypothesis_changes
@@ -288,7 +319,9 @@ pub(super) async fn get_task_overview_bundle(
             pause_category: row.try_get("pause_category")?,
             has_glue: row.try_get("has_glue")?,
             has_assembly_body: row.try_get("has_assembly_body")?,
-            assembly_fragment_bytes: row.try_get("assembly_fragment_bytes")?,
+            assembly_fragment_bytes: row.try_get::<i64, _>("body_bytes")?
+                + row.try_get::<i64, _>("helper_bytes")?,
+            assembly_helper_bytes: row.try_get("helper_bytes")?,
             difficulty: row.try_get("difficulty")?,
             min_tier: row.try_get("min_tier")?,
             preferred_tier: row.try_get("preferred_tier")?,

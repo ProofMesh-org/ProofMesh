@@ -2,6 +2,9 @@ use super::*;
 use pm_data::{ExternalVerifierRepository, NodeWriteRepository};
 use std::time::Duration;
 
+#[path = "capacity.rs"]
+mod capacity;
+
 fn session(role: &str, name: &str) -> McpSession {
     McpSession::from_auth(AuthContext {
         member_id: Some(name.into()),

@@ -88,6 +88,11 @@ pub trait NodeWriteRepository: McpReadRepository + Send + Sync {
         limit: Option<i64>,
     ) -> Result<Vec<OpenNodeItem>, DataError>;
 
+    /// Read-only hint for a task already visible to the caller.
+    async fn lean_preflight_bytes(&self, _task_id: &str) -> Result<Option<usize>, DataError> {
+        Ok(None)
+    }
+
     async fn list_active_leases(
         &self,
         member_key: &str,
@@ -240,6 +245,10 @@ impl NodeWriteRepository for PgRepositories {
         limit: Option<i64>,
     ) -> Result<Vec<OpenNodeItem>, DataError> {
         claim::list_open_nodes(self, task_id, now, after_node_id, limit).await
+    }
+
+    async fn lean_preflight_bytes(&self, task_id: &str) -> Result<Option<usize>, DataError> {
+        overview::lean_preflight_bytes(self, task_id).await
     }
 
     async fn list_active_leases(
