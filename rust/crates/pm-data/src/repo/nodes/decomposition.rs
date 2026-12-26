@@ -44,8 +44,12 @@ pub(super) async fn commit_decomposition(
     repo: &PgRepositories,
     req: &CommitDecompositionRequest,
 ) -> Result<CommitDecompositionOutcome, DataError> {
+    let started = Instant::now();
     let mut tx = repo.pool.begin_read_write().await?;
-    let outcome = execute_commit_decomposition_in_tx(repo, req, &mut tx).await?;
+    let outcome = execute_commit_decomposition_in_tx(repo, req, &mut tx, || {
+        req.now + started.elapsed().as_secs_f64()
+    })
+    .await?;
     tx.commit().await?;
     Ok(outcome)
 }
@@ -53,13 +57,14 @@ pub(super) async fn commit_decomposition(
 /// Executes the parent -> child decomposition commit inside the caller's open
 /// PostgreSQL transaction (or savepoint) without committing the outer
 /// transaction.
-/// Global lock order: `github_members -> member_quota -> nodes (asc) -> tasks -> external_verification_jobs`.
+/// Global lock order: `github_members -> member_quota -> prover_instances -> nodes (asc) -> tasks -> external_verification_jobs`.
 /// Callers settling `external_verification_jobs` must update it AFTER acquiring
-/// member quota -> `nodes` (asc) -> `tasks` here (via savepoint-fenced settlement).
+/// member quota -> instance -> `nodes` (asc) -> `tasks` here (via savepoint-fenced settlement).
 pub(crate) async fn execute_commit_decomposition_in_tx(
     repo: &PgRepositories,
     req: &CommitDecompositionRequest,
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    settlement_time: impl FnOnce() -> f64,
 ) -> Result<CommitDecompositionOutcome, DataError> {
     let mut request = req.clone();
     for child in &mut request.children {
@@ -77,9 +82,17 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
     let removed = req.keep_child_id.is_some()
         && crate::repo::account::member_removed(tx, &req.member_key).await?;
 
-    if req.keep_child_id.is_some() && req.max_active_leases_per_member.is_some() {
-        super::member_quota::lock_member(tx, &req.member_key).await?;
-    }
+    let instance_enabled = if req.keep_child_id.is_some() {
+        super::member_quota::lock_claim_gates(
+            tx,
+            &req.member_key,
+            &req.agent_id,
+            req.max_active_leases_per_member,
+        )
+        .await?
+    } else {
+        None
+    };
 
     // 1. Acquire ALL involved node row locks in strictly ascending `node_id` order.
     let mut lock_set = BTreeSet::new();
@@ -148,6 +161,7 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
         }
     }
 
+    let now = settlement_time();
     if removed {
         return Err(DataError::Conflict("member removed".into()));
     }
@@ -155,7 +169,7 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
     // 3. Enforce strict parent lease CAS & pending counterexample guard.
     if parent.status != "LEASED"
         || parent.claimed_by.as_deref() != Some(req.agent_id.as_str())
-        || !parent.lease_expires_at.is_some_and(|exp| exp > req.now)
+        || !parent.lease_expires_at.is_some_and(|exp| exp > now)
         || req.lease_epoch.is_some_and(|e| e != parent.lease_epoch)
         || req.expected_version.is_some_and(|v| v != parent.version)
     {
@@ -331,7 +345,7 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
          WHERE target_node_id = $1 AND status = 'PENDING'",
     )
     .bind(&req.parent_node_id)
-    .bind(req.now)
+    .bind(now)
     .execute(&mut **tx)
     .await?;
 
@@ -339,7 +353,7 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
         super::effective_total_tokens(req.input_tokens, req.output_tokens, req.total_tokens);
     sqlx::query(CLOSE_SESSION_ON_TERMINAL)
         .bind("DECOMPOSED")
-        .bind(req.now)
+        .bind(now)
         .bind(req.input_tokens.max(0))
         .bind(req.output_tokens.max(0))
         .bind(total_tokens)
@@ -359,7 +373,7 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
                 "keep_child_id {keep_id} is not among created children"
             )));
         };
-        let policy = current_schedule_policy(tx, req.now).await?;
+        let policy = current_schedule_policy(tx, now).await?;
         // The task and existing dependencies are locked. Check after all inserts
         // so a newly created sibling counts as an OPEN dependency too.
         let (task_status, dispatch_enabled): (String, i32) =
@@ -399,40 +413,17 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
             keep_status = Some("OPEN".into());
             keep_reason = Some(reason.into());
         } else {
-            // Hard lease governance checks aligned with `_lease_node` (`proofmesh/instances.py`
-            // and `proofmesh/service.py:3456-3469`): roll back atomically on violation.
-            let inst_enabled: Option<i32> =
-                sqlx::query_scalar("SELECT enabled FROM prover_instances WHERE agent_id = $1")
-                    .bind(&req.agent_id)
-                    .fetch_optional(&mut **tx)
-                    .await?;
-            if let Some(enabled) = inst_enabled {
-                if enabled == 0 {
-                    return Err(DataError::Conflict(
-                        "INSTANCE_STOPPING: Prover instance is stopping".into(),
-                    ));
-                }
-                let busy: bool = sqlx::query_scalar(INSTANCE_HAS_ACTIVE_LEASE)
-                    .bind(&req.agent_id)
-                    .bind(req.now)
-                    .fetch_one(&mut **tx)
-                    .await?;
-                if busy {
-                    return Err(DataError::Conflict(
-                        "INSTANCE_BUSY: Prover instance already has a task".into(),
-                    ));
-                }
-            }
-
+            // The instance is still locked. The parent no longer occupies a slot.
+            super::member_quota::check_locked_instance(tx, &req.agent_id, instance_enabled, now)
+                .await?;
             if let Some(limit) = req.max_active_leases_per_member {
-                super::member_quota::check_locked_limit(tx, &req.member_key, limit, req.now)
-                    .await?;
+                super::member_quota::check_locked_limit(tx, &req.member_key, limit, now).await?;
             }
 
-            let raw_expiry = req.now + req.lease_ttl_seconds.max(1.0);
+            let raw_expiry = now + req.lease_ttl_seconds.max(1.0);
             let lease_expires_at = capped_expiry(&policy, &parent.task_id, raw_expiry);
             let (initial_expiry, init_deadline) = claim::initial_claim_expiries(
-                req.now,
+                now,
                 lease_expires_at,
                 req.initial_activity_ttl_seconds,
                 false,
@@ -465,7 +456,7 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
                 .bind(&parent.model_family)
                 .bind(&parent.harness)
                 .bind(&parent.harness_version)
-                .bind(req.now)
+                .bind(now)
                 .execute(&mut **tx)
                 .await?;
             kept_claim = Some(lease);
@@ -608,12 +599,6 @@ SET status = 'DECOMPOSED',
     verify_attempts_used = 0,
     contributor = $4
 WHERE node_id = $5 AND lease_epoch = $6 AND version = $7";
-
-const INSTANCE_HAS_ACTIVE_LEASE: &str = "
-SELECT EXISTS(
-    SELECT 1 FROM nodes
-    WHERE claimed_by = $1 AND status = 'LEASED' AND lease_expires_at > $2
-)";
 
 // Fail closed on an unrecognized `keep_fallback` instead of treating every
 // non-`rollback` value as `open`; `open` is a skeleton-only fallback.

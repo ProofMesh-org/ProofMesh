@@ -1,5 +1,5 @@
 use super::*;
-use pm_data::NodeWriteRepository;
+use pm_data::{ExternalVerifierRepository, NodeWriteRepository};
 use std::time::Duration;
 
 fn session(role: &str, name: &str) -> McpSession {
@@ -218,6 +218,95 @@ async fn missing_dispatch_is_recovered_once_across_hosts_after_the_grace_period(
     .await
     .unwrap();
     assert_eq!(recovered, 1);
+    pool.close().await;
+    cleanup.finish().await;
+}
+
+#[tokio::test]
+async fn sweeper_expires_orphaned_replans_but_respects_resends_and_acknowledgements() {
+    let Some((pool, cleanup)) = fixture().await else {
+        return;
+    };
+    let api = seed(&pool).await;
+    let (service, bridge) = host(&pool, &api);
+    let repo = PgRepositories::new(pool.clone());
+    let planner = session("planner", "Planner");
+    let args = json!({
+        "action": "execute", "node_id": "root", "keep_children": ["kept"],
+        "child_specs": [{"node_id": "replacement", "statement": "True"}],
+        "glue_proof": "by trivial"
+    });
+    let mut reservations = Vec::new();
+    for _ in 0..2 {
+        let first = decode_tool_json(
+            &call_tool(&service, &planner, "replan_node", args.clone(), 100.0).await,
+        );
+        let id = first["job_id"].as_str().unwrap();
+        sqlx::query("UPDATE external_verification_jobs SET verifier_request_id = 'pending-' || job_id WHERE job_id=$1")
+            .bind(id).execute(pool.pool()).await.unwrap();
+        sqlx::query("UPDATE nodes SET version=version+1 WHERE node_id='root'")
+            .execute(pool.pool())
+            .await
+            .unwrap();
+        let job = repo.get_external_job(id).await.unwrap().unwrap();
+        reservations.push(job);
+    }
+    api.requests.lock().unwrap().clear();
+    let resent = &reservations[0];
+    let orphan = &reservations[1];
+    assert_eq!(bridge.reconcile_pending_mcp_jobs(140.0).await, 0);
+    assert!(repo
+        .claim_replan_resend(resent, 155.0, 125.0)
+        .await
+        .unwrap());
+    assert_eq!(bridge.reconcile_pending_mcp_jobs(165.0).await, 1);
+    assert!(
+        repo.get_external_job(&resent.job_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .pending
+    );
+    let expired = repo
+        .get_external_job(&orphan.job_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(expired.is_retryable_failure());
+    assert_eq!(expired.status, "DONE");
+    assert!(!repo
+        .claim_replan_resend(&expired, 200.0, 170.0)
+        .await
+        .unwrap());
+
+    // A positive probe can attach the request while another host holds a stale 404.
+    let request: VerifierRequestEnvelope =
+        serde_json::from_str(&resent.verifier_request_json).unwrap();
+    repo.attach_external_job_request(
+        &resent.job_id,
+        &request.request_id,
+        &resent.verifier_request_json,
+        166.0,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let current = repo
+        .expire_missing_replan_job(resent, 180.0, "{}", 210.0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(current.pending);
+    assert_eq!(current.verifier_request_id, request.request_id);
+    let runs: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM verifications WHERE tier='GLUE' AND execution_class='ENV_FAULT'
+         AND counts_toward_job_outcome=0",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(runs, 1);
+    assert_eq!(api.enqueue_count(), 2);
     pool.close().await;
     cleanup.finish().await;
 }

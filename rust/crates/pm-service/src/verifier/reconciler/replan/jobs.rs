@@ -11,6 +11,10 @@ use pm_domain::{
 };
 use serde_json::Value;
 
+// Allow one dispatch grace period for the initial POST and one for an
+// authorized replay. A resend near the deadline gets its own RPC grace.
+const REPLAN_RECOVERY_SECS: f64 = 2.0 * DISPATCH_TIMEOUT_SECS;
+
 impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
     fn replan_scope_digest(&self) -> String {
         hex::encode(Sha256::digest(self.api.lean_replay_scope().to_string()))
@@ -166,16 +170,22 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         // Recover a crash between reservation and dispatch only after the RPC
         // grace period, a fresh authorized call, and a definitive remote 404.
         // A lost acknowledgement reuses the original envelope in all cases.
+        let probe_at = now + started.elapsed().as_secs_f64();
         let recover = !reservation.inserted
             && job.verifier_request_id.starts_with("pending-")
-            && now - job.created_at > DISPATCH_TIMEOUT_SECS
+            && probe_at - job.created_at > DISPATCH_TIMEOUT_SECS
+            && probe_at - job.created_at <= REPLAN_RECOVERY_SECS
             && matches!(
                 self.api.probe_trusted_status(&payload.request).await,
                 Err(DomainError::NotFound(_))
             )
             && self
                 .repo
-                .claim_replan_resend(&job, now, now - DISPATCH_TIMEOUT_SECS)
+                .claim_replan_resend(
+                    &job,
+                    now + started.elapsed().as_secs_f64(),
+                    probe_at - DISPATCH_TIMEOUT_SECS,
+                )
                 .await
                 .map_err(DataError::into_domain)?;
         if reservation.inserted || recover {
@@ -249,6 +259,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 .await;
         }
         let started = Instant::now();
+        let probe_at = now;
         // A pre-ack probe must not remove a same-host plan on an early 404.
         let status = if unconfirmed {
             let status = self.api.probe_trusted_status(&req).await;
@@ -273,6 +284,32 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 return self
                     .complete_permanent_mcp_fault(job, "external replan request expired", now)
                     .await;
+            }
+            Err(DomainError::NotFound(_)) if probe_at - job.created_at > REPLAN_RECOVERY_SECS => {
+                let fault = json!({
+                    "ok": false, "verified": false, "trusted": false,
+                    "compiler_checked": false, "draft_only": false, "retryable": true,
+                    "execution_class": "ENV_FAULT",
+                    "error": "unacknowledged replan dispatch missing after recovery window",
+                });
+                let current = self
+                    .repo
+                    .expire_missing_replan_job(
+                        &job,
+                        probe_at - DISPATCH_TIMEOUT_SECS,
+                        &fault.to_string(),
+                        now,
+                    )
+                    .await
+                    .map_err(DataError::into_domain)?
+                    .unwrap_or(job);
+                if current.pending {
+                    self.repo
+                        .touch_external_job(&current.job_id, now)
+                        .await
+                        .map_err(DataError::into_domain)?;
+                }
+                return Ok(current.to_public());
             }
             Err(DomainError::Internal(_)) => {
                 return self
