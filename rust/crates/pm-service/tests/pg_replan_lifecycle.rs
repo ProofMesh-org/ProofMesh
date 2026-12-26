@@ -1,7 +1,7 @@
 //! End-to-end PostgreSQL 16 integration tests for the native replan lifecycle:
 //! - `replan_node(action="propose")` (`propose_replan`) with trusted Lean glue check
 //! - `replan_node(action="list")` (`list_replan_proposals`) returning full review fields
-//! - `review_replan_proposal(decision="approve")` & `PlannerWriteService::approve_replan_proposal`
+//! - Retired MCP review tool rejection and proposal review via `PlannerWriteService`
 //! - Stale proposal auto-superseding without wasting a Lean verifier call
 //! - Child-preserving `replan_node(action="execute")` (`keep_children` + `shared_child_ids` + `child_specs`)
 //! - Externally shared descendant protection & bare `replan_node` superseding pending proposals
@@ -590,44 +590,27 @@ async fn full_native_replan_proposal_and_child_preserving_execution_lifecycle() 
         .await;
     assert!(matches!(wrong_task, Err(DomainError::NotFound(_))));
 
-    // 5. Approve p1 via MCP `review_replan_proposal(decision="approve")`:
-    //    must fail closed (`-32003`) while `allow_agent_approve_replan == false`,
-    //    and succeed once explicitly enabled on the session.
-    let blocked_approve = call_tool(
+    // 5. Review is no longer a public MCP tool. Approve via the Web route's planner service.
+    let retired_review = call_tool(
         &service,
         &planner_session,
         "review_replan_proposal",
-        json!({
-            "proposal_id": p1_id,
-            "decision": "approve",
-            "review_note": "blocked when allow_agent_approve_replan is false"
-        }),
+        json!({"proposal_id": p1_id, "decision": "approve"}),
         109.0,
     )
     .await;
-    assert_eq!(
-        blocked_approve["error"]["code"], -32003,
-        "{blocked_approve}"
-    );
+    assert_eq!(retired_review["error"]["code"], -32602, "{retired_review}");
 
-    let mut approve_planner_session = planner_session.clone();
-    approve_planner_session.allow_agent_approve_replan = true;
     // Simulate a slow worker and a retry from an independent Host. Keep the
     // original proposal, lease, verified sibling and version until a signed pass.
     let before = api.enqueue_count();
     api.set_status(TrustedJobStatus::Pending {
         state: "queued".into(),
     });
-    let queued = call_tool(
-        &service,
-        &approve_planner_session,
-        "review_replan_proposal",
-        json!({"proposal_id": p1_id, "decision": "approve"}),
-        109.1,
-    )
-    .await;
-    assert_eq!(queued["result"]["isError"], true, "{queued}");
-    let pending = decode_tool_json(&queued);
+    let pending = planner_svc
+        .approve_replan_proposal(&planner_actor, Some("t-replan"), &p1_id, "", 109.1)
+        .await
+        .unwrap();
     assert_eq!(pending["error_code"], "REPLAN_VERIFICATION_PENDING");
     assert_eq!(pending["proposal_id"], p1_id);
     assert_eq!(pending["proposal_status"], "PENDING");
@@ -672,21 +655,17 @@ async fn full_native_replan_proposal_and_child_preserving_execution_lifecycle() 
         verified: true,
         receipt_json: json!({"verified": true}),
     });
-    let approve_resp = call_tool(
-        &service,
-        &approve_planner_session,
-        "review_replan_proposal",
-        json!({
-            "proposal_id": p1_id,
-            "decision": "approve",
-            "review_note": "clean decomposition"
-        }),
-        110.0,
-    )
-    .await;
-    assert_eq!(approve_resp["result"]["isError"], false, "{approve_resp}");
+    let approved = planner_svc
+        .approve_replan_proposal(
+            &planner_actor,
+            Some("t-replan"),
+            &p1_id,
+            "clean decomposition",
+            110.0,
+        )
+        .await
+        .expect("direct planner approval");
     assert_eq!(api.enqueue_count(), before + 1);
-    let approved = decode_tool_json(&approve_resp);
     assert_eq!(approved["status"], "DECOMPOSED");
     assert_eq!(approved["version"], 2);
     assert_eq!(approved["proposal_status"], "APPROVED");
@@ -1404,19 +1383,20 @@ async fn replan_audit_guards_dag_cycles_verified_staleness_deadlock_and_mock_bac
         "invalid legacy proposal must fail fast before verifier dispatch"
     );
 
-    let reject_bare = call_tool(
-        &service,
-        &planner_session,
-        "review_replan_proposal",
-        json!({
-            "proposal_id": "rp_legacy_bare",
-            "decision": "reject",
-            "review_note": "superseded legacy format"
-        }),
-        224.5,
-    )
-    .await;
-    assert_eq!(reject_bare["result"]["isError"], false, "{reject_bare}");
+    planner_svc
+        .reject_replan_proposal_for_task(
+            &planner_actor,
+            Some("t-mock"),
+            pm_domain::RejectReplanProposalInput {
+                proposal_id: "rp_legacy_bare".into(),
+                review_note: "superseded legacy format".into(),
+                small_case: String::new(),
+                counterexample: String::new(),
+            },
+            224.5,
+        )
+        .await
+        .expect("direct planner rejection");
     let bare_status: String = sqlx::query_scalar(
         "SELECT status FROM replan_proposals WHERE proposal_id = 'rp_legacy_bare'",
     )

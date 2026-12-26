@@ -8,7 +8,7 @@ use crate::routes::account::{
 use std::net::{IpAddr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
-struct CsrfWebFlow(&'static str);
+pub(super) struct CsrfWebFlow(pub(super) &'static str);
 
 #[async_trait::async_trait]
 impl pm_service::account::web::WebFlow for CsrfWebFlow {

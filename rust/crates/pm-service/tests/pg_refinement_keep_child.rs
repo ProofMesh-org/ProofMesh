@@ -353,11 +353,9 @@ async fn refinement_keep_child_commits_leases_and_replays_without_duplicates() {
     );
     let first_digest = calls[0].request_digest.clone();
 
-    // Replay the same request through the legacy alias (same arguments, no
-    // `mode` key): canonical digest, outcome, and kept lease are unchanged.
-    let mut legacy_args = args.clone();
-    legacy_args.as_object_mut().unwrap().remove("mode");
-    let replay = call(&service, &session, "submit_refinement", legacy_args).await;
+    // Replay the same request through the canonical mode: digest, outcome, and
+    // kept lease are unchanged.
+    let replay = call(&service, &session, "decompose_node", args.clone()).await;
     let replay_payload = ok_payload(&replay);
     assert_eq!(replay_payload["replayed"], true, "{replay_payload}");
     assert_eq!(replay_payload["kept_claim"]["node_id"], "c1");

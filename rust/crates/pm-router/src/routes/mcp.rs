@@ -79,8 +79,7 @@ fn mcp_parse_error_response(tools_hash: Option<&str>) -> Response {
 }
 
 fn mcp_preflight_authorized(message: &Value, session: &pm_service::mcp::McpSession) -> bool {
-    // Query::mcp currently recognizes only legacy Planner reads and shared
-    // views that resolve to Planner tools in the MCP dispatcher. The dispatcher
+    // Query::mcp recognizes only views that require Planner access. The dispatcher
     // validates this JSON-RPC envelope before it performs tool RBAC.
     let Some(object) = message.as_object() else {
         return false;

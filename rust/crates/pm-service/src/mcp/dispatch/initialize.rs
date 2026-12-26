@@ -16,11 +16,7 @@ pub(super) fn reply(session: &McpSession, rpc_id: Value, params: &Value) -> McpO
         instructions.push(catalog::PLANNER_REFLECTOR.to_string());
     }
     if session.is_instance() || session.auth.member_id.is_some() {
-        instructions.push(
-            "Pass actual model_id and harness on claim_node (or call legacy \
-             report_presence at session start and whenever the model changes)."
-                .to_string(),
-        );
+        instructions.push("Pass actual model_id and harness on every claim_node call.".to_string());
     }
     let mut result = json!({
         "protocolVersion": negotiated,

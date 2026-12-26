@@ -391,11 +391,8 @@ impl crate::McpControlService for CountingMcp {
                 "error": {"code": -32602, "message": "Unknown tool or invalid arguments"}
             }));
         }
-        if message
-            .get("params")
-            .and_then(|params| params.get("name"))
-            .and_then(Value::as_str)
-            == Some("get_leaderboard")
+        if message["params"]["name"] == "list_work"
+            && message["params"]["arguments"]["view"] == "tasks"
             && !session.auth.planner()
         {
             return McpOutcome::Reply(json!({
@@ -446,7 +443,7 @@ async fn enforce_preflight_blocks_read_only_mcp_before_dispatch() {
             .header(header::AUTHORIZATION, "Bearer planner")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
-                r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_tasks"}}"#,
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_work","arguments":{"view":"tasks"}}}"#,
             ))
             .unwrap()
     };
@@ -462,12 +459,9 @@ async fn call_mcp(
     app: &axum::Router,
     token: &str,
     tool: &str,
-    arguments: Option<Value>,
+    arguments: Value,
 ) -> (StatusCode, Value) {
-    let mut params = json!({"name": tool});
-    if let Some(arguments) = arguments {
-        params["arguments"] = arguments;
-    }
+    let params = json!({"name": tool, "arguments": arguments});
     let request = Request::builder()
         .method("POST")
         .uri("/mcp")
@@ -513,7 +507,8 @@ fn exhaust_member(traffic: &Arc<Traffic>, auth: &AuthContext) {
 async fn mcp_rbac_precedes_preflight_for_provers_but_planners_are_rate_limited() {
     let (prover_app, prover_calls, prover_traffic) = mcp_app();
     exhaust_member(&prover_traffic, &member_context("Ada", "prover"));
-    let (status, payload) = call_mcp(&prover_app, "member", "get_leaderboard", None).await;
+    let (status, payload) =
+        call_mcp(&prover_app, "member", "list_work", json!({"view": "tasks"})).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(payload["error"]["code"], -32003);
     assert_eq!(payload["error"]["message"], "planner role required");
@@ -526,17 +521,18 @@ async fn mcp_rbac_precedes_preflight_for_provers_but_planners_are_rate_limited()
 
     let (planner_app, planner_calls, planner_traffic) = mcp_app();
     exhaust_member(&planner_traffic, &member_context("PlanA", "planner"));
-    let (status, _) = call_mcp(&planner_app, "planner", "get_leaderboard", None).await;
+    let (status, _) = call_mcp(
+        &planner_app,
+        "planner",
+        "list_work",
+        json!({"view": "tasks"}),
+    )
+    .await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(planner_calls.load(Ordering::SeqCst), 0);
 
-    let (status, payload) = call_mcp(
-        &planner_app,
-        "planner",
-        "get_leaderboard",
-        Some(json!(["malformed"])),
-    )
-    .await;
+    let (status, payload) =
+        call_mcp(&planner_app, "planner", "list_work", json!(["malformed"])).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(payload["error"]["code"], -32602);
     assert_eq!(planner_calls.load(Ordering::SeqCst), 1);

@@ -129,27 +129,27 @@ def exercise(url, token, db, proxy, author):
         feed = rpc(method)["_meta"]["proofmesh/broadcasts"]
         assert [row["id"] for row in feed["notices"]] == [notice["id"]]
         assert "request_key" not in feed["notices"][0]
-    assert call("acknowledge_global_notice", notice_id=notice["id"]) == {"acknowledged": notice["id"]}
-    assert not call("list_global_notices", unread=True)["notices"]
-    history = call("list_global_notices", unread=False)
+    assert call("notices", action="ack", notice_id=notice["id"]) == {"acknowledged": notice["id"]}
+    assert not call("notices", action="list", unread=True)["notices"]
+    history = call("notices", action="list", unread=False)
     assert [row["id"] for row in history["notices"]] == [notice["id"]]
     catalog = rpc("tools/list")
     assert "proofmesh/broadcasts" not in catalog.get("_meta", {})
     tools = {tool["name"] for tool in catalog["tools"]}
     assert {"claim_node", "submit_proof", "get_verification_job", "save_checkpoint"} <= tools
     print("MCP initialized via", "client.pyz stdio" if proxy else "HTTP", flush=True)
-    claim = call("claim_next_node", agent_id=author, model_id="gpt-6.2-sol",
+    claim = call("claim_node", agent_id=author, model_id="gpt-6.2-sol",
                  harness="codex", task_ids=["even_sum_bound"])
     assert claim.get("node_id") == "demo_root", claim.get("reason")
     common = dict(node_id="demo_root", agent_id=author, lease_epoch=claim["lease_epoch"])
     retired_draft = rpc(
         "tools/call",
-        name="verify_draft",
-        arguments=dict(**common, proof_body="by decide", submission_id=secrets.token_hex(12)),
+        name="submit_proof",
+        arguments=dict(**common, mode="draft", proof_body="by decide", submission_id=secrets.token_hex(12)),
     )
     assert retired_draft.get("isError") is True, retired_draft
-    assert "retired" in retired_draft["content"][0]["text"], retired_draft
-    print("MCP verify_draft failed closed on retired built-in queue", flush=True)
+    assert "built-in verifier queue retired" in retired_draft["content"][0]["text"], retired_draft
+    print("MCP submit_proof(mode=draft) failed closed on the retired built-in queue", flush=True)
     call("save_checkpoint", **common, release=True, note="Integration test", submission_id=secrets.token_hex(12))
     with db.transaction(write=False) as conn:
         assert conn.execute("SELECT status FROM nodes WHERE node_id='demo_root'").fetchone()[0] == "OPEN"
