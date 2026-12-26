@@ -1,6 +1,38 @@
 use super::super::*;
 
 impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
+    /// A secondary read may be unavailable after a successful lease commit.
+    /// Never report the claim itself as failed or change dispatch eligibility.
+    async fn annotate_work(
+        &self,
+        session: &McpSession,
+        task_id: &str,
+        rows: &mut [Value],
+    ) -> Option<Value> {
+        if rows.is_empty() {
+            return None;
+        }
+        let (_, usage) = tokio::join!(
+            self.annotate_handoffs(session, rows),
+            tokio::time::timeout(
+                std::time::Duration::from_millis(250),
+                self.repo.lean_fragment_usage(task_id)
+            ),
+        );
+        let (bytes, mode) = usage.ok()?.ok()??;
+        Some(capacity::submission_capacity(bytes, &mode))
+    }
+
+    async fn annotate_claim(&self, session: &McpSession, task_id: &str, reply: &mut Value) {
+        annotate_empty_checkpoint(reply);
+        if let Some(hint) = self
+            .annotate_work(session, task_id, std::slice::from_mut(reply))
+            .await
+        {
+            reply["submission_capacity"] = hint;
+        }
+    }
+
     pub(super) async fn handle_claim_node(
         &self,
         session: &McpSession,
@@ -72,8 +104,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             .await
             .map_err(DataError::into_domain)?;
         let mut payload = json!(lease);
-        annotate_empty_checkpoint(&mut payload);
-        self.annotate_handoffs(session, std::slice::from_mut(&mut payload))
+        self.annotate_claim(session, &lease.task_id, &mut payload)
             .await;
         Ok(payload)
     }
@@ -143,8 +174,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         Ok(match lease {
             Some(lease) => {
                 let mut reply = json!(lease);
-                annotate_empty_checkpoint(&mut reply);
-                self.annotate_handoffs(session, std::slice::from_mut(&mut reply))
+                self.annotate_claim(session, &lease.task_id, &mut reply)
                     .await;
                 reply["dispatched"] = json!(true);
                 reply
@@ -259,7 +289,9 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             };
         }
         let mut nodes: Vec<_> = items.into_iter().map(|item| json!(item)).collect();
-        self.annotate_handoffs(session, &mut nodes).await;
+        if let Some(hint) = self.annotate_work(session, task_id, &mut nodes).await {
+            reply["submission_capacity"] = hint;
+        }
         reply["nodes"] = Value::Array(nodes);
         Ok(reply)
     }

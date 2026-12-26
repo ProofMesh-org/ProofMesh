@@ -316,7 +316,7 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
             }),
         ),
         "list_work" => (
-            "List open proof nodes and handoff information for a known task. Without a task ID, use claim_node with model_id and harness and omit node_id to auto-claim.",
+            "List open proof nodes, handoffs and advisory Lean submission_capacity for a known task. The single-file threshold does not block node submissions. Without a task ID, use claim_node with model_id and harness and omit node_id to auto-claim.",
             &["view","task_id"],
             json!({
                 "view":{"type":"string","enum":["open_nodes"]},
@@ -334,6 +334,16 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
                 "limit":{"type":"integer","minimum":1,"maximum":200,"default":50},
                 "offset":{"type":"integer","minimum":0,"default":0},
                 "include_pruned":{"type":"boolean","default":false},
+                "capacity_preview":{
+                    "type":"object","additionalProperties":false,
+                    "description":"Overview only. Pass {} for a page of active subtree costs without source. Supply node_id for dependencies and affected verified nodes. To project a replacement, include glue_proof_bytes and the UTF-8 lengths of helpers and all new child statements. Read-only, no verifier call.",
+                    "properties":{
+                        "keep_children":retained_ids(),
+                        "glue_proof_bytes":{"type":"integer","minimum":0,"maximum":u32::MAX},
+                        "glue_helpers_bytes":{"type":"integer","minimum":0,"maximum":u32::MAX},
+                        "new_child_statement_bytes":{"type":"integer","minimum":0,"maximum":u32::MAX}
+                    }
+                },
                 "since_change":{"type":"integer","minimum":0},
                 "version":positive_id(),
                 "failure_class":{"type":"string","enum":FAILURE_CLASSES},

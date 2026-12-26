@@ -88,6 +88,14 @@ pub trait NodeWriteRepository: McpReadRepository + Send + Sync {
         limit: Option<i64>,
     ) -> Result<Vec<OpenNodeItem>, DataError>;
 
+    /// Stored bytes and current merge mode for a task already visible to the caller.
+    async fn lean_fragment_usage(
+        &self,
+        _task_id: &str,
+    ) -> Result<Option<(usize, String)>, DataError> {
+        Ok(None)
+    }
+
     async fn list_active_leases(
         &self,
         member_key: &str,
@@ -240,6 +248,13 @@ impl NodeWriteRepository for PgRepositories {
         limit: Option<i64>,
     ) -> Result<Vec<OpenNodeItem>, DataError> {
         claim::list_open_nodes(self, task_id, now, after_node_id, limit).await
+    }
+
+    async fn lean_fragment_usage(
+        &self,
+        task_id: &str,
+    ) -> Result<Option<(usize, String)>, DataError> {
+        overview::lean_fragment_usage(self, task_id).await
     }
 
     async fn list_active_leases(

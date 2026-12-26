@@ -302,6 +302,15 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                     .await
                     .map_err(DataError::into_domain)?
                     .ok_or_else(|| DomainError::NotFound(format!("task {task_id}")))?;
+                if let Some(preview) = args.get("capacity_preview").filter(|v| !v.is_null()) {
+                    return Ok(capacity::preview(
+                        &bundle,
+                        preview,
+                        node_id.as_deref(),
+                        offset,
+                        limit,
+                    )?);
+                }
                 let verification_job_access = self
                     .verification_job_access_for_overview(session, &bundle)
                     .await;

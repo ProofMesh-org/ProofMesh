@@ -2,6 +2,7 @@
 //! (`pm-service::mcp`, strictly zero SQL / zero HTTP).
 
 mod bounds;
+mod capacity;
 pub mod catalog;
 mod dispatch;
 mod jobs;
