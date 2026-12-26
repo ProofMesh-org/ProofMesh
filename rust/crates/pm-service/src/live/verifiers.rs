@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OnceCell};
 
 /// Loopback configuration for reading live external verifier pool counts from
 /// `pm-legacy-verifier-bridge` (or directly from `pm-draft-server` when no
@@ -96,11 +96,16 @@ const POOL_CACHE_TTL: Duration = Duration::from_secs(2);
 const POOL_FETCH_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_POOL_RESPONSE_BYTES: usize = 1_048_576;
 
+struct PoolSample {
+    completed: Instant,
+    snapshot: Option<ExternalVerifierPoolSnapshot>,
+}
+
 pub struct ExternalVerifierPoolClient {
     http: reqwest::Client,
     summary: Option<(String, Option<String>)>,
     trusted: Vec<(String, String)>,
-    cache: Mutex<Option<(Instant, ExternalVerifierPoolSnapshot)>>,
+    cache: Mutex<Arc<OnceCell<PoolSample>>>,
     latest_import_snapshot: Arc<RwLock<Option<Vec<WorkerImportState>>>>,
 }
 
@@ -207,7 +212,7 @@ impl ExternalVerifierPoolClient {
             http,
             summary,
             trusted,
-            cache: Mutex::new(None),
+            cache: Mutex::default(),
             latest_import_snapshot: Arc::new(RwLock::new(None)),
         })
     }
@@ -247,14 +252,40 @@ impl ExternalVerifierPoolClient {
     }
 
     pub(crate) async fn fetch(&self) -> Option<ExternalVerifierPoolSnapshot> {
-        {
-            let guard = self.cache.lock().await;
-            if let Some((fetched_at, snap)) = guard.as_ref() {
-                if fetched_at.elapsed() < POOL_CACHE_TTL {
-                    return Some(snap.clone());
-                }
+        // A cache generation has one initializer, shared across dashboard,
+        // direct pool and background requests. A cancelled read leaves the
+        // cell available to a waiter. Never hold the generation lock over I/O.
+        let cell = {
+            let mut guard = self.cache.lock().await;
+            if guard.get().is_some_and(|sample| {
+                sample.snapshot.is_none() || sample.completed.elapsed() >= POOL_CACHE_TTL
+            }) {
+                *guard = Arc::default();
             }
-        }
+            Arc::clone(&guard)
+        };
+        cell.get_or_init(|| async {
+            let snapshot = self.read_upstreams().await;
+            // A complete telemetry outage is unknown, not positive evidence
+            // that the previous worker inventory is still available.
+            let states = snapshot
+                .as_ref()
+                .map(|sample| extract_worker_import_states(&sample.workers));
+            *self
+                .latest_import_snapshot
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = states;
+            PoolSample {
+                completed: Instant::now(),
+                snapshot,
+            }
+        })
+        .await
+        .snapshot
+        .clone()
+    }
+
+    async fn read_upstreams(&self) -> Option<ExternalVerifierPoolSnapshot> {
         // Keep one timeout window for the draft pool and all trusted queues.
         // Preserve configured priority when duplicate workers are reported.
         let mut reads = tokio::task::JoinSet::new();
@@ -405,16 +436,6 @@ impl ExternalVerifierPoolClient {
                 *entry = entry.saturating_add(count);
             }
         }
-        {
-            let states = extract_worker_import_states(&snap.workers);
-            let mut slot = self
-                .latest_import_snapshot
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
-            *slot = Some(states);
-        }
-        let mut guard = self.cache.lock().await;
-        *guard = Some((Instant::now(), snap.clone()));
         Some(snap)
     }
 }

@@ -28,6 +28,9 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 pub use v4_glue::assemble_v4_glue_delivery;
 
+/// Only the emitted UTF-8 source is subject to this whole-task limit.
+pub(crate) const MAX_MERGED_SOURCE_BYTES: usize = 2 * 1024 * 1024;
+
 /// Assembled Lean 4 source file, frozen theorem signature, effective imports,
 /// server-authorized allowed imports, and SHA-256 digest bound to
 /// `Request.content_sha256`.

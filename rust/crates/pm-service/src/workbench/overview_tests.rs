@@ -50,7 +50,26 @@ impl TaskRepository for OverviewStubRepo {
         Ok(Vec::new())
     }
     async fn list_task_nodes(&self, _: &str, _: f64) -> Result<Vec<NodeSummaryRecord>, DataError> {
-        Ok(Vec::new())
+        Ok(vec![
+            NodeSummaryRecord {
+                node_id: "n-1".into(),
+                status: "LEASED".into(),
+                claimed_by: Some("Ada:1".into()),
+                version: 1,
+                lease_epoch: 7,
+                lease_expires_at: Some(1400.0),
+                ..Default::default()
+            },
+            // Effective OPEN rows may still carry a previous lease in storage.
+            NodeSummaryRecord {
+                node_id: "n-2".into(),
+                status: "OPEN".into(),
+                claimed_by: Some("Bob:1".into()),
+                lease_epoch: 8,
+                lease_expires_at: Some(1100.0),
+                ..Default::default()
+            },
+        ])
     }
     async fn list_task_notes(
         &self,
@@ -143,6 +162,11 @@ async fn task_overview_includes_server_time_and_pending_proposals_for_prover_and
         .await
         .unwrap();
     assert_eq!(planner_view["server_time"], json!(1235.5));
+    assert_eq!(planner_view["nodes"][0]["claimed_by"], "Ada:1");
+    assert_eq!(planner_view["nodes"][0]["version"], 1);
+    assert_eq!(planner_view["nodes"][0]["lease_epoch"], 7);
+    assert!(planner_view["nodes"][1]["claimed_by"].is_null());
+    assert!(planner_view["nodes"][1]["lease_epoch"].is_null());
     assert_eq!(planner_view["pending_proposals"][0]["proposal_id"], "rp-1");
     assert_eq!(planner_view["merged_source"], "-- merged");
 }

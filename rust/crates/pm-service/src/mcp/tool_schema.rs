@@ -306,7 +306,7 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
             }),
         ),
         "inspect_task" if is_planner => (
-            "Inspect a task: counts and node page or single node (view='summary'), graph/progress/failures/replans overview (view='overview'), merge status and merged source (view='merged'), or retained failure evidence (view='failures'; limit 1–50).",
+            "Inspect a task: counts and node page or single node (view='summary'), graph/progress/failures/replans and advisory Lean merge_capacity before splitting or dispatch (view='overview'), merge status and merged source (view='merged'), or retained failure evidence (view='failures'; limit 1–50).",
             &["view","task_id"],
             json!({
                 "view":{"type":"string","enum":["summary","overview","merged","failures"]},
@@ -386,7 +386,7 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
             }),
         ),
         "update_node" => (
-            "Planner node control: replace/clear guidance (action='guidance', requires node_id), set difficulty/model tiers (action='routing', requires node_id; empty tier clears override), pause/resume dispatch for 1–50 nodes (action='dispatch', requires node_ids and paused), or force-release a lease preserving checkpoint (action='force_release', requires node_id).",
+            "Planner node control: replace/clear guidance (action='guidance', requires node_id), set difficulty/model tiers (action='routing', requires node_id; empty tier clears override), pause/resume dispatch for 1–50 nodes (action='dispatch', requires node_ids and paused), or force-release a lease preserving checkpoint (action='force_release', requires node_id). Supply expected_lease_epoch to guard a release or single-node pause with force_release=true. Required from browsers.",
             &["action"],
             json!({
                 "action":{"type":"string","enum":["guidance","routing","dispatch","force_release"]},
@@ -399,6 +399,7 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
                 "reason":{"type":"string","maxLength":4096},
                 "category":{"type":"string","enum":DISPATCH_PAUSE_CATEGORIES,"default":"MANUAL"},
                 "force_release":{"type":"boolean","default":false},
+                "expected_lease_epoch":epoch(),
             }),
         ),
         "replan_node" if is_planner => {
@@ -406,11 +407,12 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
             child["properties"]["hypothesis_changes"] = strings();
             child["properties"]["planner_guidance"] = json!({"type":"string","maxLength":4096});
             (
-                "Replan workflow: propose replacement glue and rationale (action='propose'), list a task's replan proposals (action='list'), or execute a planner replan to reopen a node and prune descendants (action='execute', default when action is omitted; requires node_id). Before execution, apply the Reflector self-check and identify the new mathematical step. Do not prune to bypass a rejection.",
+                "Replan workflow: propose replacement glue and rationale (action='propose'), list a task's replan proposals (action='list'), or execute a planner replan to reopen a node and prune descendants (action='execute', default when action is omitted; requires node_id). For a bare reset only, supply operation_id and expected_version. Reuse the same ID and arguments on retry. Before execution, apply the Reflector self-check and identify the new mathematical step. Do not prune to bypass a rejection.",
                 &[],
                 json!({
                     "action":{"type":"string","enum":["propose","list","execute"],"default":"execute"},
                     "node_id":nonempty(), "target_node_id":nonempty(),
+                    "operation_id":entity_id(), "expected_version":epoch(),
                     "task_id":nonempty(),
                     "status":{"type":"string","enum":["PENDING","APPROVED","REJECTED","SUPERSEDED"]},
                     "child_specs":{"type":"array","maxItems":8,"items":child},
@@ -604,6 +606,9 @@ mod tests {
             assert!(props.get("child_specs").is_some());
             assert!(props.get("glue_proof").is_some());
             assert!(props.get("glue_helpers").is_some());
+            for key in ["operation_id", "expected_version"] {
+                assert_eq!(props.get(key).is_some(), role != "prover", "{role}/{key}");
+            }
         }
     }
 

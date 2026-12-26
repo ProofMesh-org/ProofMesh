@@ -76,6 +76,11 @@ pub struct ImportReadiness {
 
 pub trait ImportEvidence: Send + Sync {
     fn check(&self, task: &TaskSummaryRecord, imports: &BTreeSet<&str>) -> ImportReadiness;
+    /// Pool-backed evidence can pin one dashboard response to its own worker sample.
+    /// Other evidence providers keep their existing task-specific coverage.
+    fn for_pool_sample(&self, _workers: Option<&[Value]>) -> Option<Box<dyn ImportEvidence>> {
+        None
+    }
     /// An absent inventory cannot establish that a module is unavailable.
     fn has_inventory(&self, _task: &TaskSummaryRecord) -> bool {
         true
@@ -455,22 +460,27 @@ impl<R: TaskRepository> WorkbenchService<R> {
             .await
             .map_err(DataError::into_domain)?
             .ok_or_else(|| DomainError::NotFound(task_id.into()))?;
+        // Match the participant boundary of MCP list_failure_history.
+        let include_failure_history = matches!(
+            auth.primary_role.as_deref(),
+            Some("prover" | "planner" | "admin")
+        );
         let nodes = self
             .repo
-            .list_task_nodes(task_id, now)
+            .list_workbench_nodes(task_id, now, include_failure_history)
             .await
             .map_err(DataError::into_domain)?;
         let paused_count = nodes
             .iter()
-            .filter(|n| {
+            .filter(|(n, _)| {
                 n.dispatch_paused && matches!(n.status.as_str(), "OPEN" | "LEASED" | "NEEDS_REPLAN")
             })
             .count();
         // Match the implicit MCP caller when the browser sends no agent_id.
         let draft_agent = auth.agent_id.as_ref().or(auth.member_id.as_ref());
-        let nodes: Vec<_>=nodes.iter().map(|n|{
-            let leased=n.status=="LEASED";
-            json!({
+        let nodes: Vec<_> = nodes.iter().map(|(n, history)| {
+            let leased = n.status == "LEASED";
+            let mut node = json!({
                 "draft_lease_matches":leased && draft_agent.is_some() && n.claimed_by.as_ref() == draft_agent,
                 "has_active_shared_children":n.has_active_shared_children,
                 "node_id":n.node_id,"parent_node_id":n.parent_node_id,"status":n.status,
@@ -478,9 +488,14 @@ impl<R: TaskRepository> WorkbenchService<R> {
                 "dispatch_paused":n.dispatch_paused,"difficulty":n.difficulty,
                 "min_tier":n.min_tier,"preferred_tier":n.preferred_tier,
                 "claimed_by":n.claimed_by.as_ref().filter(|_|leased),
+                "lease_epoch":leased.then_some(n.lease_epoch),
                 "lease_expires_at":n.lease_expires_at.filter(|_|leased),
                 "model_id":n.model_id,"model_family":n.model_family,"harness":n.harness,
-            })
+            });
+            if let Some(has_failures) = history.filter(|_| include_failure_history) {
+                node["has_failure_history"] = json!(has_failures);
+            }
+            node
         }).collect();
         let catalogue_paused = !t.dispatch_enabled && t.pause_reason.is_some();
         let mut view = json!({
@@ -639,7 +654,7 @@ impl<R: TaskRepository + ClusterRepository> WorkbenchService<R> {
         now: f64,
         query: &crate::dispatch::DispatchQuery,
         backend: &str,
-        include_failures: bool,
+        include_preview: bool,
         tier_snapshot: &TierSnapshot,
     ) -> Result<(String, Vec<crate::dispatch::DispatchTaskBundle>), DomainError> {
         let schedule = self
@@ -653,18 +668,11 @@ impl<R: TaskRepository + ClusterRepository> WorkbenchService<R> {
         let skeleton_caller = matches!(caller_tier.as_str(), "C" | "U");
         let tasks = self
             .repo
-            .dispatch_tasks(backend)
+            .dispatch_tasks_for(backend, query.task_ids.as_deref())
             .await
             .map_err(DataError::into_domain)?;
         let mut selected_tasks = Vec::new();
         for task in tasks {
-            if query
-                .task_ids
-                .as_ref()
-                .is_some_and(|ids| !ids.contains(&task.task_id))
-            {
-                continue;
-            }
             if query.exclude_task_ids.iter().any(|id| id == &task.task_id) {
                 continue;
             }
@@ -687,7 +695,7 @@ impl<R: TaskRepository + ClusterRepository> WorkbenchService<R> {
             .collect();
         let mut batch = self
             .repo
-            .dispatch_read_batch(&task_ids, now, include_failures, skeleton_caller)
+            .dispatch_read_batch(&task_ids, now, include_preview, skeleton_caller)
             .await
             .map_err(DataError::into_domain)?;
         let mut bundles = Vec::with_capacity(selected_tasks.len());

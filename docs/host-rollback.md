@@ -41,10 +41,22 @@
    ```sh
    pg_restore --exit-on-error --single-transaction --dbname=service=proofmesh-restore "$DUMP"
    psql -X -v ON_ERROR_STOP=1 --dbname=service=proofmesh-restore \
-     -c 'SELECT version, name, checksum FROM schema_migrations ORDER BY version'
+     -c 'SELECT version, name, checksum FROM schema_migrations ORDER BY version' \
+     -c 'SELECT n.nspname, c.relkind, c.relname FROM pg_catalog.pg_class c
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = current_schema() ORDER BY c.relkind, c.relname'
    ```
 
+   确认恢复连接的当前 schema 与 Host 目标一致，将上述账本和对象清单与窗口前的同版本清单逐项比对。`--check-migrations` 只核对账本，即使通过也要检查是否多出已退役表。仅当账本不存在或为空，且目标 schema 没有其他表、视图或序列时，`--migrate` 才能执行初装。其余情况下缺少基线 0 会触发漂移错误（退出码 2）。请保留现场并复查备份，避免直接补行或删除对象来绕过检查。
+
 3. 比对窗口前清单和业务样本，逐笔核实增量与对外回执，保留原库。切换旧 Host 配置到已恢复库，恢复记录的二进制、发布标记及配套组件，验证本机健康和项目读写。确认恢复完成后归档待恢复标记，再逐一启用写入者、恢复流量。数据库还原无法撤销已发出的外部提交。
+
+## 0041 租用节点索引的停写窗口
+
+[迁移 0041](../proofmesh/schema/sql/migrations/0041-leased-nodes-index.sql) 在 `nodes` 上为 `status = 'LEASED'` 的节点建立 `nodes_leased_by_id` 部分索引。键为 `node_id`，与回收加锁顺序一致。成员配额、实例占用和过期检查仍需过滤租用子集。仅续租时不会因修改到期时间而失去页内更新（HOT）的机会。
+
+- `pm-host --migrate` 在单一事务内执行普通 `CREATE INDEX`，需扫描整张 `nodes` 表。该语句取得的 `SHARE` 锁允许普通查询，阻塞认领、续租、回收等写入直到事务结束。按上文停写并排空事务，先在同规模隔离库估算建索引时长和磁盘余量。锁等待超时不限制建索引耗时。事务内不能使用 `CREATE INDEX CONCURRENTLY`。
+- `--check-migrations` 核对账本。另从目标 schema 的 `pg_indexes` 核对索引所属表、键和过滤条件，尤其注意升级前已有同名对象的情况。用有代表性的租用率检查查询计划和续租写入成本。租用率较高时 PostgreSQL 仍可能选择顺序扫描。
 
 ---
 

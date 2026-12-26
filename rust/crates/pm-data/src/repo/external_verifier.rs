@@ -5,14 +5,16 @@ mod helpers;
 mod mcp_jobs;
 mod settle;
 
+pub(super) use helpers::load_decomposition_context_in_tx;
+
 use super::PgRepositories;
 use crate::DataError;
 use async_trait::async_trait;
 use pm_domain::{
     CommitDecompositionOutcome, CommitDecompositionRequest, CommitVerifiedProofRequest,
     CreateExternalVerificationJobRequest, DecompositionVerificationContext,
-    DeliveryVerificationCandidate, ExternalVerificationJobRecord, LeafVerificationContext,
-    ReplanPreflightRequest, ReserveExternalJobOutcome,
+    DeliveryVerificationCandidate, ExternalVerificationJobRecord, ImplicitSubmission,
+    LeafVerificationContext, ReplanPreflightRequest, ReserveExternalJobOutcome,
 };
 use serde_json::Value;
 
@@ -33,6 +35,38 @@ pub trait ExternalVerifierRepository: Send + Sync {
         Ok(())
     }
 
+    /// Resolve the current attempt after the original implicit job has failed
+    /// retryably. Stores with historical random retry keys override this lookup.
+    async fn resolve_implicit_retry(
+        &self,
+        base: &ExternalVerificationJobRecord,
+    ) -> Result<ImplicitSubmission, DataError> {
+        let mut ordinal = 1;
+        loop {
+            let key = base.retry_submission_id(ordinal);
+            let Some(job) = self
+                .find_external_job_by_key(
+                    &base.operation,
+                    &base.member_id,
+                    &base.agent_id,
+                    &base.node_id,
+                    base.lease_epoch,
+                    &key,
+                )
+                .await?
+            else {
+                return Ok(ImplicitSubmission::Reserve(key));
+            };
+            if job.explicit_submission
+                || job.request_digest != base.request_digest
+                || !job.is_retryable_failure()
+            {
+                return Ok(ImplicitSubmission::Replay(Box::new(job)));
+            }
+            ordinal += 1;
+        }
+    }
+
     async fn find_external_job_by_key(
         &self,
         operation: &str,
@@ -43,7 +77,8 @@ pub trait ExternalVerifierRepository: Send + Sync {
         submission_id: &str,
     ) -> Result<Option<ExternalVerificationJobRecord>, DataError>;
 
-    /// Atomically verifies the active lease + attempt budget, inserts a pending
+    /// Replan glue jobs reserve only a target version, without changing a lease.
+    /// For other operations, atomically verifies the active lease + attempt budget, inserts a pending
     /// `external_verification_jobs` row (or returns the conflicting existing row
     /// with `inserted = false`), clears `initial_activity_deadline_at`, extends
     /// the active lease within `session_deadline_at`, increments
@@ -94,6 +129,17 @@ pub trait ExternalVerifierRepository: Send + Sync {
     ) -> Result<Vec<ExternalVerificationJobRecord>, DataError>;
 
     async fn touch_external_job(&self, job_id: &str, now: f64) -> Result<(), DataError>;
+
+    /// Claim one missing, unacknowledged replan dispatch. Repositories without
+    /// a durable compare-and-set cannot safely re-send an uncertain request.
+    async fn claim_replan_resend(
+        &self,
+        _job: &ExternalVerificationJobRecord,
+        _now: f64,
+        _cutoff: f64,
+    ) -> Result<bool, DataError> {
+        Ok(false)
+    }
 
     /// Atomically settles a pending `external_verification_jobs` row (`pending: TRUE -> FALSE`)
     /// when `verifier_request_json` matches `expected_request_json`, records the audit run, and
@@ -148,8 +194,8 @@ pub trait ExternalVerifierRepository: Send + Sync {
 
     /// Lists active v4 delivery verification rows matching `capability` that are
     /// ready to poll (`dispatched`) or eligible to dispatch (`pending_dispatch`
-    /// with enabled bench, pending review, current work version, and active
-    /// submitted/accepted work status).
+    /// with an enabled bench, current work version and matching review/work
+    /// states of `pending/SUBMITTED` or `accepted/ACCEPTED`).
     async fn list_active_delivery_verifications(
         &self,
         capability: &str,
@@ -228,6 +274,13 @@ impl ExternalVerifierRepository for PgRepositories {
         .await
     }
 
+    async fn resolve_implicit_retry(
+        &self,
+        base: &ExternalVerificationJobRecord,
+    ) -> Result<ImplicitSubmission, DataError> {
+        helpers::resolve_implicit_retry(self, base).await
+    }
+
     async fn reserve_external_job(
         &self,
         req: &CreateExternalVerificationJobRequest,
@@ -289,6 +342,15 @@ impl ExternalVerifierRepository for PgRepositories {
 
     async fn touch_external_job(&self, job_id: &str, now: f64) -> Result<(), DataError> {
         mcp_jobs::touch_external_job(self, job_id, now).await
+    }
+
+    async fn claim_replan_resend(
+        &self,
+        job: &ExternalVerificationJobRecord,
+        now: f64,
+        cutoff: f64,
+    ) -> Result<bool, DataError> {
+        mcp_jobs::claim_replan_resend(self, job, now, cutoff).await
     }
 
     async fn complete_external_job(

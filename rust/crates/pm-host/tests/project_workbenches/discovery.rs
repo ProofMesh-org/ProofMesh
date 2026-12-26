@@ -138,6 +138,7 @@ pub(super) async fn exercise(host: &Host, manifest: &Value) {
     assert_eq!(summary["delivery_id"], receipt["delivery_id"]);
     assert_eq!(summary["content_sha256"], CONTENT_SHA256);
     assert_eq!(summary["verification_status"], "unverified");
+    assert_eq!(summary.get("review_failure_class"), Some(&Value::Null));
     for field in ["content", "review_note", "request_id", "input_fingerprint"] {
         assert!(summary.get(field).is_none());
     }
@@ -153,4 +154,70 @@ pub(super) async fn exercise(host: &Host, manifest: &Value) {
     let history = host.get("Ada", &format!("/{p}/deliveries"), 200).await;
     assert_eq!(history["items"][0]["review_status"], "accepted");
     assert_eq!(history["items"][0]["verification_status"], "unverified");
+    assert_eq!(
+        history["items"][0].get("review_failure_class"),
+        Some(&Value::Null)
+    );
+    revision_classes(host, report).await;
+}
+
+async fn revision_classes(host: &Host, mut report: Value) {
+    host.call(
+        "Plan",
+        Method::PUT,
+        "/lab/benches/parity-725",
+        &json!({"expected_revision":2,"enabled":true}),
+        200,
+    )
+    .await;
+    let cases = [
+        ("STATEMENT_FALSE", true),
+        ("STATEMENT_FALSE: synthetic counterexample", true),
+        ("Please fix formatting", false),
+        ("Not STATEMENT_FALSE: inconclusive", false),
+        ("STATEMENT_FALSE_POSITIVE", false),
+        ("STATEMENTXFALSE: similar spelling", false),
+    ];
+    for (epoch, (note, _)) in cases.iter().enumerate() {
+        let version = epoch + 1;
+        let claim = json!({"work_version":version,"expected_epoch":epoch});
+        let lease = host
+            .post("Ada", "/lab/work/second/claim", &claim, 200)
+            .await;
+        report["request_id"] = json!(format!("revision-{version}"));
+        report["work_version"] = json!(version);
+        report["lease_epoch"] = lease["lease_epoch"].clone();
+        let receipt = host
+            .post("Ada", "/lab/work/second/deliveries", &report, 200)
+            .await;
+        let id = receipt["delivery_id"].as_str().unwrap();
+        let review = json!({"version":version,"decision":"needs_revision","note":note});
+        host.post(
+            "Plan",
+            &format!("/lab/deliveries/{id}/review"),
+            &review,
+            200,
+        )
+        .await;
+    }
+    let page = host.get("Ada", "/lab/deliveries?limit=50", 200).await;
+    let revisions = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["work_id"] == "second");
+    assert_eq!(revisions.clone().count(), cases.len());
+    for item in revisions {
+        let version = item["version"].as_u64().unwrap() as usize;
+        let expected = cases[version - 1].1.then_some("STATEMENT_FALSE");
+        assert_eq!(
+            item.get("review_failure_class"),
+            Some(&json!(expected)),
+            "{item}"
+        );
+        assert_eq!(item["review_status"], "needs_revision");
+        assert_eq!(item["verification_status"], "unverified");
+        assert_eq!(item["is_current"], false);
+        assert!(item.get("review_note").is_none());
+    }
 }

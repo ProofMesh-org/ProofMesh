@@ -197,7 +197,7 @@ pub(super) async fn commit_in_transaction(
     req: &CommitVerifiedProofRequest,
     mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
 ) -> Result<CommitVerifiedProofOutcome, DataError> {
-    let outcome = execute_commit_verified_proof_in_tx(repo, req, &mut tx).await?;
+    let outcome = execute_commit_verified_proof_in_tx(repo, req, &mut tx, || req.now).await?;
     tx.commit().await?;
     Ok(outcome)
 }
@@ -211,6 +211,7 @@ pub(crate) async fn execute_commit_verified_proof_in_tx(
     repo: &PgRepositories,
     req: &CommitVerifiedProofRequest,
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    settlement_time: impl FnOnce() -> f64,
 ) -> Result<CommitVerifiedProofOutcome, DataError> {
     let started = Instant::now();
     let row = sqlx::query(
@@ -231,7 +232,7 @@ pub(crate) async fn execute_commit_verified_proof_in_tx(
     let claimed_by: Option<String> = row.try_get("claimed_by")?;
     let lease_expires_at: Option<f64> = row.try_get("lease_expires_at")?;
 
-    if let (Some(sub_id), Some(digest)) = (&req.submission_id, &req.request_digest) {
+    let cached = if let (Some(sub_id), Some(digest)) = (&req.submission_id, &req.request_digest) {
         let receipt_key = ReceiptKey {
             operation: "submit_proof",
             member_id: &req.member_key,
@@ -240,17 +241,21 @@ pub(crate) async fn execute_commit_verified_proof_in_tx(
             lease_epoch: req.lease_epoch,
             submission_id: sub_id,
         };
-        if let Some(cached_json) = check_receipt_replay(tx, &receipt_key, digest).await? {
-            let mut replayed: CommitVerifiedProofOutcome = serde_json::from_str(&cached_json)
-                .map_err(|e| DataError::Decode(format!("corrupt proof receipt: {e}")))?;
-            replayed.replayed = true;
-            return Ok(replayed);
-        }
+        check_receipt_replay(tx, &receipt_key, digest).await
+    } else {
+        Ok(None)
+    };
+    let now = settlement_time();
+    if let Some(cached_json) = cached? {
+        let mut replayed: CommitVerifiedProofOutcome = serde_json::from_str(&cached_json)
+            .map_err(|e| DataError::Decode(format!("corrupt proof receipt: {e}")))?;
+        replayed.replayed = true;
+        return Ok(replayed);
     }
 
     if status != "LEASED"
         || claimed_by.as_deref() != Some(req.agent_id.as_str())
-        || !lease_expires_at.is_some_and(|exp| exp > req.now)
+        || !lease_expires_at.is_some_and(|exp| exp > now)
         || current_epoch != req.lease_epoch
         || version != req.expected_version
     {
@@ -281,7 +286,7 @@ pub(crate) async fn execute_commit_verified_proof_in_tx(
         super::effective_total_tokens(req.input_tokens, req.output_tokens, req.total_tokens);
     sqlx::query(CLOSE_SESSION_ON_TERMINAL)
         .bind("VERIFIED")
-        .bind(req.now)
+        .bind(now)
         .bind(req.input_tokens.max(0))
         .bind(req.output_tokens.max(0))
         .bind(total_tokens)

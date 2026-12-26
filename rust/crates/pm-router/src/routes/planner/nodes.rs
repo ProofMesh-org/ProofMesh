@@ -166,22 +166,30 @@ pub async fn force_release_node(
         Ok(actor) => actor,
         Err(err) => return ApiError::from(err).into_response(),
     };
+    let browser = request.headers().contains_key(axum::http::header::ORIGIN);
     let map = match read_buffered_object(request).await {
         Ok(map) => map,
         Err(err) => return err.into_response(),
     };
-    if let Err(err) = reject_unknown_keys(&map, &["reason"]) {
+    if let Err(err) = reject_unknown_keys(&map, &["reason", "expected_lease_epoch"]) {
         return err.into_response();
     }
     let reason = match optional_string(&map, "reason") {
         Ok(r) => r.unwrap_or_default(),
         Err(err) => return err.into_response(),
     };
+    let expected = match pm_service::planner::expected_release_epoch(
+        map.get("expected_lease_epoch"),
+        browser || reason == "workbench_force_release",
+    ) {
+        Ok(epoch) => epoch,
+        Err(err) => return ApiError::from(err).into_response(),
+    };
     if let Err(err) = planner.verify_node_in_task(&task_id, &node_id).await {
         return ApiError::from(err).into_response();
     }
     match planner
-        .force_release_node(&actor, &node_id, &reason, now)
+        .force_release_node(&actor, &node_id, &reason, expected, now)
         .await
     {
         Ok(res) => json_response(&json!(res)),

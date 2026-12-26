@@ -1,5 +1,6 @@
 //! Wave 3 (`PR-W3-01`) router contract tests:
 //! - `POST /api/tasks/{task_id}/nodes/{node_id}/review-count-counterexample` (`C-012`)
+//! - `POST /api/tasks/{task_id}/nodes/{node_id}/release`
 
 use super::*;
 use pm_domain::{ReviewCountCounterexampleRequest, ReviewCountCounterexampleResult};
@@ -63,14 +64,21 @@ impl PlannerControlService for CounterexampleTestPlanner {
     }
     async fn force_release_node(
         &self,
-        actor: &pm_domain::PlannerActor,
+        _actor: &pm_domain::PlannerActor,
         node_id: &str,
         reason: &str,
-        now: f64,
+        expected_lease_epoch: Option<i32>,
+        _now: f64,
     ) -> Result<pm_domain::ForceReleaseNodeResult, DomainError> {
-        StubPlanner
-            .force_release_node(actor, node_id, reason, now)
-            .await
+        if expected_lease_epoch.is_some_and(|epoch| epoch != 7) {
+            return Err(DomainError::Conflict("stale_lease".into()));
+        }
+        Ok(pm_domain::ForceReleaseNodeResult {
+            node_id: node_id.into(),
+            status: "OPEN".into(),
+            released: true,
+            reason: reason.into(),
+        })
     }
     async fn review_count_counterexample(
         &self,
@@ -146,6 +154,44 @@ fn post_review(path: &str, token: Option<&str>, body: Value) -> Request<Body> {
         b = b.header(header::AUTHORIZATION, format!("Bearer {tok}"));
     }
     b.body(Body::from(body.to_string())).expect("request")
+}
+
+#[tokio::test]
+async fn release_checks_epoch_and_rejects_unguarded_browser_writes() {
+    let app = counterexample_app();
+    let path = "/api/tasks/T-1/nodes/n-1/release";
+    let post = |body| post_review(path, Some("named-planner"), body);
+    for bad in [
+        json!(null),
+        json!(false),
+        json!(0),
+        json!(-1),
+        json!("7"),
+        json!(1.5),
+        json!(2147483648_i64),
+    ] {
+        let req = post(json!({"expected_lease_epoch":bad}));
+        assert_eq!(call(app.clone(), req).await.0, StatusCode::BAD_REQUEST);
+    }
+    let old_ui = post(json!({"reason":"workbench_force_release"}));
+    assert_eq!(call(app.clone(), old_ui).await.0, StatusCode::CONFLICT);
+    let mut browser = post(json!({}));
+    browser
+        .headers_mut()
+        .insert(header::HOST, "mesh.example".parse().unwrap());
+    browser
+        .headers_mut()
+        .insert(header::ORIGIN, "https://mesh.example".parse().unwrap());
+    assert_eq!(call(app.clone(), browser).await.0, StatusCode::CONFLICT);
+    let stale = post(json!({"expected_lease_epoch":6}));
+    assert_eq!(call(app.clone(), stale).await.0, StatusCode::CONFLICT);
+    let current = post(json!({"reason":"workbench_force_release","expected_lease_epoch":7}));
+    assert_eq!(call(app.clone(), current).await.0, StatusCode::OK);
+    // Retain the earlier contract for non-browser planner scripts.
+    assert_eq!(
+        call(app, post(json!({"reason":"maintenance"}))).await.0,
+        StatusCode::OK
+    );
 }
 
 #[tokio::test]

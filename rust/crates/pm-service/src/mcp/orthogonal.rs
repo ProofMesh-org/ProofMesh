@@ -253,6 +253,15 @@ pub(super) fn resolve<'a>(
                 target: "replan_node",
                 args: strip_key(args, "action"),
             }),
+            Some(Value::String(a))
+                if matches!(a.as_str(), "list" | "propose")
+                    && (args.get("operation_id").is_some()
+                        || args.get("expected_version").is_some()) =>
+            {
+                Err(DomainError::BadRequest(
+                    "operation_id and expected_version only apply to bare replan resets".into(),
+                ))
+            }
             Some(Value::String(a)) if a == "propose" => Ok(ResolvedTool {
                 target: "propose_replan",
                 args: Cow::Owned(normalize_propose_replan_args(args)),

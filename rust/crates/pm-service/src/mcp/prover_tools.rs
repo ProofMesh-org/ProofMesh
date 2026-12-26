@@ -390,6 +390,13 @@ pub(crate) async fn execute<R: NodeWriteRepository + McpProverRepository>(
             match verifier
                 .verify_replan_glue(crate::verifier::ReplanGlueVerifyInput {
                     operation: "propose_replan".into(),
+                    actor: pm_domain::PlannerActor {
+                        role: session.auth.primary_role.clone().unwrap_or_default(),
+                        member_id: session.auth.member_id.clone(),
+                    },
+                    agent_id: session.auth.agent_id.clone(),
+                    instance_session: session.instance_session.clone(),
+                    now,
                     proposal_id: None,
                     target_node_id: target_node_id.clone(),
                     expected_version: None,
@@ -401,8 +408,29 @@ pub(crate) async fn execute<R: NodeWriteRepository + McpProverRepository>(
                 })
                 .await?
             {
-                crate::verifier::ReplanGlueVerifyOutcome::Passed { target_version, .. } => {
-                    let proposal_id = crate::planner::generate_entity_id("rp")?;
+                crate::verifier::ReplanGlueVerifyOutcome::Passed {
+                    target_version,
+                    context_digest,
+                    job_id,
+                    ..
+                } => {
+                    // Two callers may observe the same pass. Bind the proposal
+                    // to both the verified job and the non-Lean proposal fields.
+                    let proposal_id = if let Some(id) = job_id {
+                        use sha2::{Digest, Sha256};
+                        let key = json!([
+                            id,
+                            actor,
+                            proposer_model_id,
+                            proposer_model_family,
+                            proposer_harness,
+                            proposer_tier,
+                            rationale
+                        ]);
+                        format!("rp_{}", &hex::encode(Sha256::digest(key.to_string()))[..32])
+                    } else {
+                        crate::planner::generate_entity_id("rp")?
+                    };
                     Some(
                         service
                             .repo
@@ -421,6 +449,7 @@ pub(crate) async fn execute<R: NodeWriteRepository + McpProverRepository>(
                                 glue_helpers,
                                 rationale,
                                 expected_version: target_version,
+                                expected_context_digest: context_digest,
                                 now,
                             })
                             .await?,

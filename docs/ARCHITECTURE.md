@@ -53,13 +53,14 @@
   - 认领后设 **600 秒** 初始活动截止时间（`initial_activity_deadline_at`），最终到期取 `min(初始截止, 常规租期, 全局调度上限)`。`renew_lease` 在初始截止解除前不会突破该窗口；首次提交非空 `save_checkpoint` 或发起验证/拆分入队（`reserve_external_job`）时清除 `initial_activity_deadline_at` 并按常规租期滚动续租。
   - Planner / Admin 使用非实例身份调用 `claim_node` 或 `renew_lease` 时默认使用 `PLANNER_DEFAULT_LEASE_TTL_SECONDS`（30 天，或显式 `lease_ttl_seconds`），且豁免短初始活动窗口、调度暂停/聚焦限制与成员租约上限。
   - **预算参数说明**：普通认领默认不设会话时限和草稿验证次数上限；定向与自动认领可指定 `available_minutes`（1–10080）和 `max_verify_attempts`（1–10000），认领回包直接给出 `session_deadline_at`、`max_verify_attempts` 和 `verify_attempts_used`（前两项为 `null` 表示未设上限）。短租约仍受活动窗口约束，认领、续租与验证均不能超过会话截止时间；首次认领保留更严格的节点预设，过期接管或 Planner 强制接管时清除前一轮的预算与已用次数。`max_verify_attempts` 仅限制 `verify_draft`（新草稿在提交验证前的写事务中预占一次额度，重复读取同一回执不重复计数，撤销未启动的草稿会退回额度；耗尽后仍可在有效租约内正式提交或进行拆题核验）。旧客户端传入的 `token_budget` 不生效。
-- **后台回收**：`pm-host` 后台协程默认每 **`5` 秒** 扫描一次（`PROOFMESH_RUST_RECLAIM_INTERVAL_SECS`，范围 `1..=300`，`pm-host/src/config.rs:36`），多副本通过 PostgreSQL 非阻塞 `pg_try_advisory_xact_lock(hashtext(current_schema()))` 选主单活执行。超时回收将节点恢复为 `OPEN`，若到期时 `lease_expires_at = initial_activity_deadline_at` 则会话结局记为 `EXPIRED_INITIAL_INACTIVITY`，否则记为 `EXPIRED`。开放节点查询与认领也会按 `lease_expires_at <= now` 实时过滤过期租约。
+- `pm-host` 默认每 **`5` 秒** 执行一次**后台回收**（`PROOFMESH_RUST_RECLAIM_INTERVAL_SECS`，范围 `1..=300`）。每批通过 PostgreSQL 非阻塞 `pg_try_advisory_xact_lock(hashtext('pm_lease_reclaim'), hashtext(current_schema()))` 选主，按编号升序处理至多 128 个节点和 128 条派发保护。批次提交即释放行锁和协调锁。若下一批已由其他副本接手，本轮返回已提交的数量。下一轮从头补扫被锁的记录和未提交的批次。
+  - 节点与同代次的活跃会话一起结算。若任一会话被锁，整条租约延后。节点恢复为 `OPEN` 时，若 `lease_expires_at = initial_activity_deadline_at` 则会话结局记为 `EXPIRED_INITIAL_INACTIVITY`，否则记为 `EXPIRED`。开放节点查询与认领也会按 `lease_expires_at <= now` 实时过滤过期租约。
 - **成员配额与 Prover 实例**：
   - 成员活跃租约上限由 `PROOFMESH_RUST_MAX_ACTIVE_LEASES_PER_MEMBER` 配置（默认无上限），按冒号前成员名跨所有客户端实例在认领事务内原子校验。
   - 成员通过 `/api/me/agents/*` 管理 Prover 实例槽位（`prover_instances`，每实例同时最多持有一个活跃租约；`enabled=0` 停用后禁止新领或自留子节点，在途结果仍可按原轮次结算）。
 - **模型档位资格与自留租约**：
   - 仅 S、A 档模型可执行 `decompose_node`（`skeleton` / `refinement`）；C、U 档仅可认领具备合格骨架来源（S/A 或历史 B 档回执）且非 `hard` 的初始版本骨架孔。模型分档目录、归一化与 `PROOFMESH_RUST_TIER_OVERRIDES` / `PROOFMESH_RUST_MEMBER_TIER_OVERRIDES` 覆盖规则见 [MODEL_TIERS.md](MODEL_TIERS.md)，分层派发排序见 [WORKFLOW_AND_DISPATCH.md](WORKFLOW_AND_DISPATCH.md#按模型能力分层派发)。
-  - `decompose_node` 支持在拆分事务内同批授予自留子租约（`skeleton` 的 `keep_hole` 或 `refinement` 的 `keep_child_id`）。若新子节点因继承父门槛等原因导致原提交者不再满足 `min_tier`（`KEEP_TIER_CHANGED`）、受全局调度/待命阻塞，默认回滚整个拆分；仅 `skeleton` 显式传 `keep_fallback="open"` 时可提交拆解并公开自留坑。
+  - `decompose_node` 支持在拆分事务内同批授予自留子租约（`skeleton` 的 `keep_hole` 或 `refinement` 的 `keep_child_id`）。自留与普通认领都要求任务为 `ACTIVE` 且启用派发，子节点的全部依赖为 `VERIFIED` 或 `DECOMPOSED`。任务停派（`TASK_DISPATCH_DISABLED`）、依赖未就绪（`DEPENDENCIES_NOT_READY`）、档位不符（`KEEP_TIER_CHANGED`）、全局调度或待命阻塞时，默认回滚整个拆分并保留父租约。仅 `skeleton` 显式传 `keep_fallback="open"` 时可提交拆解并让该子节点保持 `OPEN`，不授予租约。
 - **在线状态与计分口径**：
   - 心跳**绝不**续租。`member_presence` 持久化与纯内存 `PresenceTracker`（`working` / `connected`）的准确定义见 [INTERFACE_CONTRACT.md](INTERFACE_CONTRACT.md#prover-在线心跳与-working--connected-状态1093)。
   - 贡献榜总分严格为 `total_score = impact_score`、`effort_score = 0`，多窗口按冒号前成员名归并；计分明细见 [WORKFLOW_AND_DISPATCH.md](WORKFLOW_AND_DISPATCH.md#导出证明与贡献榜)。

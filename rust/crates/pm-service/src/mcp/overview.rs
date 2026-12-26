@@ -1,4 +1,87 @@
 use super::*;
+use crate::verifier::assembly::MAX_MERGED_SOURCE_BYTES;
+use std::collections::HashSet;
+
+/// Estimate the current graph without loading proof text or running assembly.
+/// Rounded allowances cover the frozen contract + root alias, each namespace +
+/// theorem and each distinct let binding, including space for long sequence IDs.
+/// They are planning margins, not upper bounds on normalization or future work.
+fn merge_capacity(
+    bundle: &TaskOverviewBundle,
+    nodes: &HashMap<&str, &OverviewNodeRecord>,
+    active_shared: &BTreeMap<&str, Vec<&str>>,
+) -> Value {
+    const LIMIT: u64 = MAX_MERGED_SOURCE_BYTES as u64;
+    const WARN_AT: u64 = (LIMIT * 9).div_ceil(10);
+    const ROOT_BYTES: u64 = 512;
+    const NODE_BYTES: u64 = 160;
+    const BINDING_BYTES: u64 = 80;
+
+    let t = &bundle.task;
+    let mut imports: HashSet<&str> = t.imports.iter().map(String::as_str).collect();
+    let mut overhead = ROOT_BYTES
+        + 2 * (t.frozen_statement.len() + t.module_name.len()) as u64
+        + t.shared_prelude.len() as u64;
+    let mut fragments = 0_u64;
+    let mut unfinished = 0_usize;
+    for n in bundle.nodes.iter().filter(|n| n.status != "PRUNED") {
+        imports.extend(n.imports.iter().map(String::as_str));
+        overhead += NODE_BYTES + n.statement.len() as u64;
+        let terminal = matches!(n.status.as_str(), "VERIFIED" | "DECOMPOSED");
+        if terminal {
+            fragments += n.assembly_fragment_bytes as u64;
+        }
+        if !terminal || !n.has_assembly_body {
+            unfinished += 1;
+        }
+
+        // Charge the ordinary parent edge here. Other references to the same
+        // child add a binding per distinct parent, never a second proof body.
+        if n.parent_node_id
+            .as_deref()
+            .and_then(|id| nodes.get(id))
+            .is_some_and(|p| p.status != "PRUNED")
+        {
+            overhead += BINDING_BYTES + n.node_id.len() as u64;
+        }
+        let shared = active_shared.get(n.node_id.as_str()).into_iter().flatten();
+        let mut seen = HashSet::new();
+        for id in n
+            .depends_on
+            .iter()
+            .map(String::as_str)
+            .chain(shared.copied())
+        {
+            if nodes.get(id).is_some_and(|child| {
+                child.status != "PRUNED"
+                    && child.parent_node_id.as_deref() != Some(n.node_id.as_str())
+            }) && seen.insert(id)
+            {
+                overhead += BINDING_BYTES + id.len() as u64;
+            }
+        }
+    }
+    for name in imports {
+        overhead += "import \n".len() as u64 + name.len() as u64;
+    }
+    let estimated = fragments + overhead;
+    let warning = match estimated {
+        n if n > LIMIT => Some("over_limit"),
+        LIMIT => Some("at_limit"),
+        WARN_AT.. => Some("near_limit"),
+        _ => None,
+    };
+    json!({
+        "limit_bytes": LIMIT,
+        "warn_at_bytes": WARN_AT,
+        "stored_fragment_bytes": fragments,
+        "estimated_source_bytes": estimated,
+        "unfinished_nodes": unfinished,
+        "warning": warning,
+        "estimate_only": true,
+        "uncertainty": "Future proofs are excluded. Formatting, normalization and replanning can change the size. Only final assembly enforces the limit."
+    })
+}
 
 pub(super) fn compute_assemblable_nodes(
     bundle: &TaskOverviewBundle,
@@ -643,7 +726,7 @@ pub(super) fn build_task_overview_payload(
         })
         .collect();
 
-    json!({
+    let mut overview = json!({
         "task_id": t.task_id,
         "module_name": t.module_name,
         "frozen_statement": t.frozen_statement,
@@ -671,7 +754,11 @@ pub(super) fn build_task_overview_payload(
         "exploration": exploration,
         "untrusted_data_delimiter": delimiter,
         "peer_policy": PEER_POLICY,
-    })
+    });
+    if t.backend == "lean" {
+        overview["merge_capacity"] = merge_capacity(bundle, &overview_nodes_by_id, &active_shared);
+    }
+    overview
 }
 
 #[cfg(test)]
@@ -701,6 +788,119 @@ mod tests {
         }
     }
 
+    fn node(id: &str, parent: Option<&str>, status: &str, bytes: i64) -> OverviewNodeRecord {
+        OverviewNodeRecord {
+            node_id: id.into(),
+            parent_node_id: parent.map(String::from),
+            status: status.into(),
+            statement: "True".into(),
+            has_assembly_body: matches!(status, "VERIFIED" | "DECOMPOSED"),
+            assembly_fragment_bytes: bytes,
+            ..Default::default()
+        }
+    }
+
+    fn overview(bundle: &TaskOverviewBundle) -> Value {
+        build_task_overview_payload(bundle, &BaseImportsOnly, true, &BTreeMap::new(), 100.0)
+    }
+
+    #[test]
+    fn merge_capacity_warns_without_changing_dispatch_or_readiness() {
+        let mut bundle = sample_bundle("lean");
+        bundle.nodes = vec![
+            node("root", None, "DECOMPOSED", 0),
+            node("open", Some("root"), "OPEN", 0),
+        ];
+        let initial = overview(&bundle);
+        let capacity = &initial["merge_capacity"];
+        let overhead = capacity["estimated_source_bytes"].as_i64().unwrap();
+        let limit = 2 * 1024 * 1024;
+        let warn_at = 1_887_437; // First whole byte at or above 90% of 2 MiB.
+        assert_eq!(capacity["limit_bytes"], limit);
+        assert_eq!(capacity["warn_at_bytes"], warn_at);
+        for (estimated, warning) in [
+            (warn_at - 1, None),
+            (warn_at, Some("near_limit")),
+            (limit - 1, Some("near_limit")),
+            (limit, Some("at_limit")),
+            (limit + 1, Some("over_limit")),
+        ] {
+            bundle.nodes[0].assembly_fragment_bytes = estimated - overhead;
+            let view = overview(&bundle);
+            let c = &view["merge_capacity"];
+            assert_eq!(c["estimated_source_bytes"], estimated);
+            assert_eq!(c["warning"], json!(warning));
+            assert_eq!(c["unfinished_nodes"], 1);
+            assert_eq!(c["estimate_only"], true);
+            assert_eq!(view["dispatch_enabled"], true);
+            assert_eq!(view["solvability"], initial["solvability"]);
+            assert!(view["nodes"][0].get("assembly_fragment_bytes").is_none());
+        }
+    }
+
+    #[test]
+    fn merge_capacity_flags_large_helper_sets_before_the_last_leaf_is_complete() {
+        // #1224: 625 small declarations total 21,140 bytes per completed leaf.
+        let mut bundle = sample_bundle("lean");
+        bundle.nodes = vec![
+            node("root", None, "DECOMPOSED", 10),
+            node("pending", Some("root"), "OPEN", 0),
+        ];
+        for i in 1..=104 {
+            bundle.nodes.push(node(
+                &format!("n{i}"),
+                Some("root"),
+                "VERIFIED",
+                21_140 + 10,
+            ));
+            if i == 96 || i == 104 {
+                let view = overview(&bundle);
+                let c = &view["merge_capacity"];
+                assert_eq!(c["unfinished_nodes"], 1);
+                assert_eq!(
+                    c["warning"],
+                    if i == 96 { "near_limit" } else { "over_limit" }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn merge_capacity_counts_shared_proofs_once_and_tracks_replanning() {
+        let mut bundle = sample_bundle("lean");
+        bundle.nodes = vec![
+            node("root", None, "DECOMPOSED", 10),
+            node("left", Some("root"), "DECOMPOSED", 20),
+            node("right", Some("root"), "DECOMPOSED", 30),
+            node("child", Some("left"), "VERIFIED", 2_100_000),
+        ];
+        bundle.shared_edges.push(("right".into(), "child".into()));
+        let before = overview(&bundle);
+        assert_eq!(before["merge_capacity"]["stored_fragment_bytes"], 2_100_060);
+        assert_eq!(before["merge_capacity"]["warning"], "over_limit");
+
+        // A dependency and a child with the same id emit a single let binding.
+        bundle.nodes[2].depends_on.push("child".into());
+        bundle
+            .nodes
+            .push(node("old", Some("root"), "PRUNED", 9_000_000));
+        bundle.shared_edges.push(("right".into(), "old".into()));
+        assert_eq!(
+            overview(&bundle)["merge_capacity"],
+            before["merge_capacity"]
+        );
+
+        bundle.nodes[3].status = "NEEDS_REPLAN".into();
+        let replanning = overview(&bundle);
+        assert_eq!(replanning["merge_capacity"]["stored_fragment_bytes"], 60);
+        assert_eq!(replanning["merge_capacity"]["unfinished_nodes"], 1);
+        assert!(replanning["merge_capacity"]["warning"].is_null());
+        bundle.nodes[3] = node("child", Some("left"), "VERIFIED", 40);
+        let after = overview(&bundle);
+        assert_eq!(after["merge_capacity"]["stored_fragment_bytes"], 100);
+        assert_eq!(after["merge_capacity"]["unfinished_nodes"], 0);
+    }
+
     #[test]
     fn overview_uses_backend_check_label() {
         let access = BTreeMap::new();
@@ -716,6 +916,7 @@ mod tests {
             "MOCK_CHECKED"
         );
         assert!(mock_overview.get("grh_support").is_none());
+        assert!(mock_overview.get("merge_capacity").is_none());
 
         let lean_overview = build_task_overview_payload(
             &sample_bundle("lean"),

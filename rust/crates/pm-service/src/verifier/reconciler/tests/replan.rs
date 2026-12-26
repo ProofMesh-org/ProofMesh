@@ -1,11 +1,14 @@
 use super::*;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// A durable queue shared by independent Host bridges. A duplicate enqueue
 /// must match the complete payload, not just the request ID.
 #[derive(Default)]
 struct Queue {
     jobs: Mutex<HashMap<String, (VerifierLeanPayload, TrustedJobStatus)>>,
-    lose_ack: std::sync::atomic::AtomicBool,
+    enqueues: AtomicUsize,
+    block_send: AtomicBool,
+    lose_ack: AtomicBool,
     replay_scope: Mutex<Value>,
     probe_error: Mutex<Option<DomainError>>,
 }
@@ -30,6 +33,10 @@ impl ExternalVerifierApi for Queue {
         &self,
         payload: &VerifierLeanPayload,
     ) -> Result<String, DomainError> {
+        self.enqueues.fetch_add(1, Ordering::Relaxed);
+        if self.block_send.swap(false, Ordering::Relaxed) {
+            std::future::pending::<()>().await;
+        }
         tokio::task::yield_now().await; // allow two probes to miss the same dispatch
         let mut jobs = self.jobs.lock().unwrap();
         let id = &payload.request.request_id;
@@ -48,10 +55,7 @@ impl ExternalVerifierApi for Queue {
                 },
             ),
         );
-        if self
-            .lose_ack
-            .swap(false, std::sync::atomic::Ordering::Relaxed)
-        {
+        if self.lose_ack.swap(false, Ordering::Relaxed) {
             return Err(DomainError::ServiceUnavailable("lost ACK".into()));
         }
         Ok("enqueued".into())
@@ -84,6 +88,13 @@ fn approval() -> ReplanGlueVerifyInput {
     let req = sample_decomp_input("submit_refinement", None, "").commit_req;
     ReplanGlueVerifyInput {
         operation: "approve_replan_proposal".into(),
+        actor: pm_domain::PlannerActor {
+            role: "planner".into(),
+            member_id: Some("Reviewer".into()),
+        },
+        agent_id: None,
+        instance_session: None,
+        now: 100.0,
         proposal_id: Some("rp-1".into()),
         target_node_id: req.parent_node_id,
         expected_version: Some(1),
@@ -100,6 +111,169 @@ fn pending(outcome: ReplanGlueVerifyOutcome) -> String {
         panic!("unexpected approval outcome: {outcome:?}");
     };
     payload["request_id"].as_str().unwrap().to_owned()
+}
+
+fn execute(now: f64) -> ReplanGlueVerifyInput {
+    ReplanGlueVerifyInput {
+        operation: "replan_node".into(),
+        proposal_id: None,
+        expected_version: None,
+        now,
+        ..approval()
+    }
+}
+
+fn queued(outcome: ReplanGlueVerifyOutcome) -> Value {
+    let ReplanGlueVerifyOutcome::Pending(payload) = outcome else {
+        panic!("expected a recoverable replan job: {outcome:?}");
+    };
+    assert_eq!(payload["pending"], true);
+    assert_eq!(payload["retryable"], true);
+    assert_eq!(payload["error_code"], "REPLAN_VERIFICATION_PENDING");
+    assert!(payload["job_id"].as_str().unwrap().starts_with("vj_"));
+    payload
+}
+
+#[tokio::test]
+async fn replan_timeout_and_restart_reuse_one_reservation_and_never_apply_in_background() {
+    let repo = MemRepo::default();
+    repo.0.lock().unwrap().leaf = Some(sample_leaf());
+    let queue = Arc::new(Queue::default());
+    let bridge = ExternalVerifierBridge::new(repo.clone(), queue.clone())
+        .with_glue_inline_wait(Duration::from_millis(50));
+    let (a, b) = tokio::join!(
+        bridge.verify_replan_glue(execute(100.0)),
+        bridge.verify_replan_glue(execute(100.0)),
+    );
+    let first = queued(a.unwrap());
+    assert_eq!(first, queued(b.unwrap()));
+    let id = first["job_id"].as_str().unwrap();
+    let request = first["request_id"].as_str().unwrap();
+    let job = repo.get_external_job(id).await.unwrap().unwrap();
+    assert!(job.pending);
+    assert_eq!(job.verifier_request_id, request);
+    assert_eq!(job.node_version, 1);
+    assert_eq!(job.lease_epoch, 0);
+    assert_eq!(repo.0.lock().unwrap().jobs.len(), 1);
+    drop(bridge);
+
+    let next = ExternalVerifierBridge::new(repo.clone(), queue.clone())
+        .with_glue_inline_wait(Duration::ZERO);
+    assert_eq!(
+        first,
+        queued(next.verify_replan_glue(execute(125.0)).await.unwrap())
+    );
+    queue.finish(request, formal_result(true));
+    assert_eq!(next.reconcile_pending_mcp_jobs(130.0).await, 1);
+    let done = next.poll_mcp_job(id, 131.0).await.unwrap().unwrap();
+    assert!(!done.pending);
+    let result: Value = serde_json::from_str(done.result_json.as_deref().unwrap()).unwrap();
+    assert_eq!(result["verification_only"], true);
+    assert_eq!(result["verified"], true);
+    assert!(matches!(
+        next.verify_replan_glue(execute(132.0)).await.unwrap(),
+        ReplanGlueVerifyOutcome::Passed { job_id: Some(replayed), .. } if replayed == id
+    ));
+    assert_eq!(queue.enqueues.load(Ordering::Relaxed), 1);
+    let state = repo.0.lock().unwrap();
+    assert!(state.committed_decomps.is_empty() && state.committed_nodes.is_empty());
+    assert_eq!(state.leaf, Some(sample_leaf()));
+}
+
+#[tokio::test]
+async fn replan_lost_ack_and_missing_dispatch_keep_both_ids() {
+    for missing in [false, true] {
+        let repo = MemRepo::default();
+        repo.0.lock().unwrap().leaf = Some(sample_leaf());
+        let queue = Arc::new(Queue::default());
+        queue.lose_ack.store(!missing, Ordering::Relaxed);
+        queue.block_send.store(missing, Ordering::Relaxed);
+        let bridge = ExternalVerifierBridge::new(repo.clone(), queue.clone())
+            .with_glue_inline_wait(Duration::from_millis(50));
+        let first = queued(bridge.verify_replan_glue(execute(100.0)).await.unwrap());
+        drop(bridge);
+        let next = ExternalVerifierBridge::new(repo.clone(), queue.clone())
+            .with_glue_inline_wait(Duration::ZERO);
+        // A read/sweep cannot re-send even after the dispatch grace period.
+        assert_eq!(next.reconcile_pending_mcp_jobs(140.0).await, 0);
+        assert_eq!(queue.enqueues.load(Ordering::Relaxed), 1);
+        let (a, b) = tokio::join!(
+            next.verify_replan_glue(execute(141.0)),
+            next.verify_replan_glue(execute(141.0)),
+        );
+        assert_eq!(first, queued(a.unwrap()));
+        assert_eq!(first, queued(b.unwrap()));
+        assert_eq!(
+            queue.enqueues.load(Ordering::Relaxed),
+            if missing { 2 } else { 1 }
+        );
+        assert_eq!(queue.jobs.lock().unwrap().len(), 1);
+        assert_eq!(repo.0.lock().unwrap().jobs.len(), 1);
+        queue.finish(first["request_id"].as_str().unwrap(), formal_result(true));
+        assert_eq!(next.reconcile_pending_mcp_jobs(142.0).await, 1);
+    }
+}
+
+#[tokio::test]
+async fn replan_reuses_only_the_current_authorized_attempt_and_scope() {
+    let repo = MemRepo::default();
+    repo.0.lock().unwrap().leaf = Some(sample_leaf());
+    let queue = Arc::new(Queue::default());
+    let bridge = ExternalVerifierBridge::new(repo.clone(), queue.clone())
+        .with_glue_inline_wait(Duration::ZERO);
+    let mut input = execute(100.0);
+    input.actor.role = "prover".into();
+    assert!(matches!(
+        bridge.verify_replan_glue(input.clone()).await,
+        Err(DomainError::Forbidden(_))
+    ));
+    input.operation = "propose_replan".into();
+    input.instance_session = Some("instance-a".into());
+    let first = queued(bridge.verify_replan_glue(input.clone()).await.unwrap());
+    queue.finish(
+        first["request_id"].as_str().unwrap(),
+        TrustedJobStatus::Exhausted,
+    );
+    assert_eq!(bridge.reconcile_pending_mcp_jobs(102.0).await, 1);
+    let (a, b) = tokio::join!(
+        bridge.verify_replan_glue(input.clone()),
+        bridge.verify_replan_glue(input.clone()),
+    );
+    let second = queued(a.unwrap());
+    assert_eq!(second, queued(b.unwrap()));
+    assert_ne!(second["request_id"], first["request_id"]);
+    queue.finish(second["request_id"].as_str().unwrap(), formal_result(false));
+    for _ in 0..2 {
+        assert!(matches!(
+            bridge.verify_replan_glue(input.clone()).await.unwrap(),
+            ReplanGlueVerifyOutcome::Rejected(value) if value["job_id"] == second["job_id"]
+        ));
+    }
+    assert_eq!(queue.enqueues.load(Ordering::Relaxed), 2);
+
+    input.instance_session = Some("instance-b".into());
+    let other = queued(bridge.verify_replan_glue(input.clone()).await.unwrap());
+    assert_ne!(other["job_id"], second["job_id"]);
+    repo.0.lock().unwrap().leaf.as_mut().unwrap().node_version = 2;
+    let next = queued(bridge.verify_replan_glue(input.clone()).await.unwrap());
+    assert_ne!(other["job_id"], next["job_id"]);
+    *queue.replay_scope.lock().unwrap() = json!(["another-worker"]);
+    let scoped = queued(bridge.verify_replan_glue(input.clone()).await.unwrap());
+    assert_ne!(next["job_id"], scoped["job_id"]);
+    queue.finish(
+        scoped["request_id"].as_str().unwrap(),
+        TrustedJobStatus::Completed {
+            outcome: "passed".into(),
+            verified: true,
+            trusted: false,
+            failure_class: None,
+            receipt_json: json!({}),
+        },
+    );
+    assert!(matches!(
+        bridge.verify_replan_glue(input).await,
+        Err(DomainError::ServiceUnavailable(_))
+    ));
 }
 
 #[tokio::test]
@@ -147,9 +321,7 @@ async fn replan_lost_ack_and_terminal_infrastructure_retries() {
     let repo = MemRepo::default();
     repo.0.lock().unwrap().leaf = Some(sample_leaf());
     let queue = Arc::new(Queue::default());
-    queue
-        .lose_ack
-        .store(true, std::sync::atomic::Ordering::Relaxed);
+    queue.lose_ack.store(true, Ordering::Relaxed);
     let bridge = ExternalVerifierBridge::new(repo, queue.clone());
     assert!(matches!(
         bridge.verify_replan_glue(approval()).await,

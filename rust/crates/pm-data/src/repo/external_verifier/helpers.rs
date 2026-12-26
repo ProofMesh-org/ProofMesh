@@ -1,7 +1,7 @@
 use crate::{DataError, PgRepositories};
 use pm_domain::{
-    DecompositionVerificationContext, ExternalVerificationJobRecord, LeafDependencyStatement,
-    LeafVerificationContext,
+    retryable_external_result, DecompositionVerificationContext, ExternalVerificationJobRecord,
+    ImplicitSubmission, LeafDependencyStatement, LeafVerificationContext,
 };
 use serde_json::Value;
 use sqlx::{postgres::PgRow, Row};
@@ -61,8 +61,10 @@ pub(super) async fn record_external_verification_run(
         .and_then(|decomposition| decomposition.get("status"))
         .and_then(Value::as_str)
         == Some("VERIFIED");
+    let replan = pm_domain::is_replan_verification_job(&job.operation);
     let tier = match job.operation.as_str() {
         "verify_draft" => "DRAFT",
+        _ if replan => "GLUE",
         "submit_skeleton" | "submit_refinement" if !auto_closed_proof => "GLUE",
         _ => "L1",
     };
@@ -82,7 +84,8 @@ pub(super) async fn record_external_verification_run(
     };
     let guard_ok =
         i32::from(ok || !matches!(raw_exec, Some("ENV_FAULT" | "RESOURCE_LIMIT" | "TRANSPORT")));
-    let counts_toward = i32::from(ok || matches!(raw_exec, Some("PROOF_REJECTED" | "LEAN_DIAG")));
+    let counts_toward =
+        i32::from(!replan && (ok || matches!(raw_exec, Some("PROOF_REJECTED" | "LEAN_DIAG"))));
     let duration_ms = ((now - job.created_at).max(0.0) * 1000.0).round() as i64;
     let lean_error_digest: String = val
         .get("lean_error_digest")
@@ -93,10 +96,11 @@ pub(super) async fn record_external_verification_run(
         .chars()
         .take(300)
         .collect();
-    let is_glue = matches!(
-        job.operation.as_str(),
-        "submit_skeleton" | "submit_refinement"
-    );
+    let is_glue = replan
+        || matches!(
+            job.operation.as_str(),
+            "submit_skeleton" | "submit_refinement"
+        );
     let verifiable_fact = val
         .get("verifiable_fact")
         .and_then(Value::as_str)
@@ -237,8 +241,17 @@ pub(super) async fn load_decomposition_verification_context(
     shared_child_ids: &[String],
 ) -> Result<Option<DecompositionVerificationContext>, DataError> {
     let mut tx = repo.pool.begin_read_only().await?;
-    let Some(leaf) = load_leaf_context_in_tx(&mut tx, node_id).await? else {
-        tx.commit().await?;
+    let context = load_decomposition_context_in_tx(&mut tx, node_id, shared_child_ids).await?;
+    tx.commit().await?;
+    Ok(context)
+}
+
+pub(in crate::repo) async fn load_decomposition_context_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    node_id: &str,
+    shared_child_ids: &[String],
+) -> Result<Option<DecompositionVerificationContext>, DataError> {
+    let Some(leaf) = load_leaf_context_in_tx(tx, node_id).await? else {
         return Ok(None);
     };
     let mut unique_shared = Vec::with_capacity(shared_child_ids.len());
@@ -262,7 +275,7 @@ pub(super) async fn load_decomposition_verification_context(
              WHERE node_id = ANY($1)",
         )
         .bind(&unique_shared)
-        .fetch_all(&mut *tx)
+        .fetch_all(&mut **tx)
         .await?;
         let mut by_id = HashMap::with_capacity(rows.len());
         for row in rows {
@@ -294,7 +307,6 @@ pub(super) async fn load_decomposition_verification_context(
             });
         }
     }
-    tx.commit().await?;
     Ok(Some(DecompositionVerificationContext {
         leaf,
         shared_children,
@@ -356,7 +368,7 @@ pub(super) async fn settle_decomposition(
         request_digest: None,
         now: commit_req.now,
     };
-    let proof = execute_commit_verified_proof_in_tx(repo, &proof_req, sp).await?;
+    let proof = execute_commit_verified_proof_in_tx(repo, &proof_req, sp, || proof_req.now).await?;
     let outcome = CommitDecompositionOutcome {
         node_id: proof.node_id,
         task_id: proof.task_id,
@@ -413,6 +425,56 @@ pub(super) async fn find_external_job_by_key_in_tx(
         .fetch_optional(&mut **tx)
         .await?;
     row.as_ref().map(decode_external_job).transpose()
+}
+
+pub(super) async fn resolve_implicit_retry(
+    repo: &PgRepositories,
+    base: &ExternalVerificationJobRecord,
+) -> Result<ImplicitSubmission, DataError> {
+    // Read only retry metadata, including random submission IDs from older
+    // hosts. Pending or definitive results take precedence over old faults even
+    // when attempts share a timestamp. Explicit requests stay independent.
+    let mut tx = repo.pool.begin_read_only().await?;
+    let retries = sqlx::query_as::<_, (String, bool, Option<String>)>(
+        "SELECT submission_id, pending, result_json
+         FROM external_verification_jobs
+         WHERE operation = $1 AND member_id = $2 AND agent_id = $3
+           AND node_id = $4 AND lease_epoch = $5 AND request_digest = $6
+           AND NOT explicit_submission AND job_id <> $7
+         ORDER BY pending DESC, created_at DESC, job_id DESC",
+    )
+    .bind(&base.operation)
+    .bind(&base.member_id)
+    .bind(&base.agent_id)
+    .bind(&base.node_id)
+    .bind(base.lease_epoch)
+    .bind(&base.request_digest)
+    .bind(&base.job_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let outcome = if let Some((key, _, _)) = retries
+        .iter()
+        .find(|(_, pending, result)| *pending || !retryable_external_result(result.as_deref()))
+    {
+        let job = find_external_job_by_key_in_tx(
+            &mut tx,
+            &base.operation,
+            &base.member_id,
+            &base.agent_id,
+            &base.node_id,
+            base.lease_epoch,
+            key,
+        )
+        .await?
+        .ok_or_else(|| DataError::Conflict("concurrent verification retry was aborted".into()))?;
+        ImplicitSubmission::Replay(Box::new(job))
+    } else {
+        // Settled attempts are immutable. Only an unaccepted pending dispatch
+        // can be deleted, in which case its key and budget are free to reuse.
+        ImplicitSubmission::Reserve(base.retry_submission_id(retries.len() + 1))
+    };
+    tx.commit().await?;
+    Ok(outcome)
 }
 
 pub(super) async fn find_external_job_for_req_in_tx(

@@ -1,6 +1,6 @@
 use super::{
     auto_close::inline_candidates, caller_identity_can_read_job, contract_identifier,
-    job_is_retryable_failure, random_job_id, random_retry_submission_id, ExternalVerifierBridge,
+    random_job_id, ExternalVerifierBridge, ImplicitSubmission,
 };
 use crate::verifier::{
     assembly::{
@@ -13,7 +13,7 @@ use pm_data::{DataError, ExternalVerifierRepository};
 use pm_domain::{
     CommitDecompositionOutcome, CommitDecompositionRequest, CreateExternalVerificationJobRequest,
     DecompositionVerificationContext, DomainError, ExternalVerificationJobRecord,
-    PublicVerificationJobRecord,
+    PublicVerificationJobRecord, SubmissionReceiptKey,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -297,14 +297,30 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
 
     pub(super) async fn wait_and_settle_decomposition(
         &self,
-        mut job: ExternalVerificationJobRecord,
+        job: ExternalVerificationJobRecord,
         base_now: f64,
         already_settled_before_call: bool,
         dispatch_started: Instant,
     ) -> Result<McpDecompositionOutcome, DomainError> {
-        let mut delay = Duration::from_millis(250);
         let job_id = job.job_id.clone();
         let lease_epoch = job.lease_epoch;
+        let public = self
+            .wait_for_glue_job(job, base_now, dispatch_started)
+            .await?
+            .ok_or_else(|| Self::pending_decomposition_error(&job_id, lease_epoch))?;
+        Self::project_settled_decomposition(public, already_settled_before_call)
+    }
+
+    /// Both decomposition and lease-free replan calls can resume a Host job.
+    /// The caller projects a deadline into its own pending response.
+    pub(super) async fn wait_for_glue_job(
+        &self,
+        mut job: ExternalVerificationJobRecord,
+        base_now: f64,
+        dispatch_started: Instant,
+    ) -> Result<Option<PublicVerificationJobRecord>, DomainError> {
+        let mut delay = Duration::from_millis(250);
+        let job_id = job.job_id.clone();
         let deadline = dispatch_started + self.glue_inline_wait;
         let mut first_attempt = true;
         loop {
@@ -313,23 +329,20 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             let public = if first_attempt && self.glue_inline_wait.is_zero() {
                 self.reconcile_mcp_record(job, now).await?
             } else if remaining.is_zero() {
-                return Err(Self::pending_decomposition_error(&job_id, lease_epoch));
+                return Ok(None);
             } else {
                 match tokio::time::timeout(remaining, self.reconcile_mcp_record(job, now)).await {
                     Ok(result) => result?,
-                    Err(_) => return Err(Self::pending_decomposition_error(&job_id, lease_epoch)),
+                    Err(_) => return Ok(None),
                 }
             };
             first_attempt = false;
             if !public.pending {
-                return Self::project_settled_decomposition(public, already_settled_before_call);
+                return Ok(Some(public));
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err(Self::pending_decomposition_error(
-                    &public.job_id,
-                    public.lease_epoch,
-                ));
+                return Ok(None);
             }
             tokio::time::sleep(delay.min(remaining)).await;
             delay = (delay * 2).min(Duration::from_secs(2));
@@ -436,53 +449,44 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         // 3. Dedupe implicit retries (`submit_refinement` without `submission_id`)
         //    BEFORE the active-lease check so a retry after background settlement
         //    at the same `lease_epoch` replays the committed outcome cleanly.
-        let mut implicit_retry_needed = false;
-        let implicit_base_id = if req.submission_id.is_none() {
-            let base_id = format!("auto_{}", &input.request_digest[..24]);
-            if let Some(existing) = self
-                .repo
-                .find_external_job_by_key(
-                    &req.operation,
-                    &req.member_key,
-                    &req.agent_id,
-                    &req.parent_node_id,
-                    ctx.leaf.lease_epoch,
-                    &base_id,
+        let submission_id = if let Some(explicit) = req.submission_id.clone() {
+            explicit
+        } else {
+            match self
+                .implicit_submission(
+                    SubmissionReceiptKey {
+                        operation: req.operation.clone(),
+                        member_id: req.member_key.clone(),
+                        agent_id: req.agent_id.clone(),
+                        node_id: req.parent_node_id.clone(),
+                        lease_epoch: ctx.leaf.lease_epoch,
+                        submission_id: format!("auto_{}", &input.request_digest[..24]),
+                    },
+                    &input.request_digest,
+                    |job| {
+                        caller_identity_can_read_job(
+                            input.authenticated_member.as_deref(),
+                            input.instance_session.as_deref(),
+                            input.primary_role.as_deref(),
+                            job,
+                        )
+                    },
                 )
-                .await
-                .map_err(DataError::into_domain)?
+                .await?
             {
-                if !caller_identity_can_read_job(
-                    input.authenticated_member.as_deref(),
-                    input.instance_session.as_deref(),
-                    input.primary_role.as_deref(),
-                    &existing,
-                ) {
-                    return Err(DomainError::Forbidden(
-                        "verification job belongs to another member or session".into(),
-                    ));
-                }
-                if existing.request_digest != input.request_digest {
-                    return Err(DomainError::Conflict(
-                        "submission_id already used with different payload".into(),
-                    ));
-                }
-                if !job_is_retryable_failure(&existing) {
+                ImplicitSubmission::Reserve(key) => key,
+                ImplicitSubmission::Replay(existing) => {
                     let already_done = !existing.pending;
                     return self
                         .wait_and_settle_decomposition(
-                            existing,
+                            *existing,
                             now,
                             already_done,
                             dispatch_started,
                         )
                         .await;
                 }
-                implicit_retry_needed = true;
             }
-            Some(base_id)
-        } else {
-            None
         };
 
         // 4. Enforce active lease, epoch/version match, attempt budget, and
@@ -536,14 +540,6 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             pm_domain::reflector::check_child(&ctx.leaf.statement, statement)
                 .map_err(DomainError::BadRequest)?;
         }
-
-        let submission_id = if let Some(explicit) = req.submission_id.clone() {
-            explicit
-        } else if implicit_retry_needed {
-            random_retry_submission_id()?
-        } else {
-            implicit_base_id.expect("computed for implicit submission")
-        };
 
         // 5. Assemble standalone Lean 4 glue obligation & require trusted verifier.
         let assembled = assemble_glue_obligation(

@@ -4,6 +4,7 @@
 mod auto_close;
 mod decomposition;
 mod delivery;
+mod implicit;
 mod merge;
 mod replan;
 
@@ -20,7 +21,8 @@ use async_trait::async_trait;
 use pm_data::{DataError, ExternalVerifierRepository};
 use pm_domain::{
     CommitDecompositionRequest, CommitVerifiedProofRequest, CreateExternalVerificationJobRequest,
-    DomainError, ExternalVerificationJobRecord, PublicVerificationJobRecord,
+    DomainError, ExternalVerificationJobRecord, ImplicitSubmission, PublicVerificationJobRecord,
+    SubmissionReceiptKey,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -40,13 +42,6 @@ fn random_job_id() -> Result<String, DomainError> {
     getrandom::getrandom(&mut bytes)
         .map_err(|_| DomainError::Internal("OS randomness unavailable".into()))?;
     Ok(format!("vj_{}", hex::encode(bytes)))
-}
-
-fn random_retry_submission_id() -> Result<String, DomainError> {
-    let mut bytes = [0u8; 12];
-    getrandom::getrandom(&mut bytes)
-        .map_err(|_| DomainError::Internal("OS randomness unavailable".into()))?;
-    Ok(format!("auto_{}", hex::encode(bytes)))
 }
 
 /// Normalizes ProofMesh `task_id` / `node_id` values to valid
@@ -157,16 +152,7 @@ fn build_diagnostic_fields(
 }
 
 fn job_is_retryable_failure(job: &ExternalVerificationJobRecord) -> bool {
-    if job.pending {
-        return false;
-    }
-    job.result_json
-        .as_deref()
-        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-        .is_some_and(|val| {
-            val.get("ok").and_then(Value::as_bool) == Some(false)
-                && val.get("retryable").and_then(Value::as_bool) == Some(true)
-        })
+    job.is_retryable_failure()
 }
 
 /// Bridges `ExternalVerifierRepository` (PG16) and `ExternalVerifierApi`
@@ -279,6 +265,9 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
     ) -> Result<PublicVerificationJobRecord, DomainError> {
         if !job.pending {
             return Ok(job.to_public());
+        }
+        if pm_domain::is_replan_verification_job(&job.operation) {
+            return self.reconcile_replan_job(job, now).await;
         }
         // The sweeper, job reads and submission replays can all see a reservation
         // before enqueue returns. A status lookup here would race the enqueue.
@@ -469,6 +458,9 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                             )
                         })
                         .unwrap_or((0, 0, 0));
+                    // Advance the caller's logical clock through the verifier RPC.
+                    // The repository accounts for its own waits under the node lock.
+                    let now = now + reconcile_started.elapsed().as_secs_f64();
                     let commit_req = CommitVerifiedProofRequest {
                         node_id: job.node_id.clone(),
                         agent_id: job.agent_id.clone(),
@@ -643,11 +635,11 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         if self.delivery_project.is_some() {
             return 0;
         }
+        let sweep_started = std::time::Instant::now();
         let Ok(jobs) = self.repo.list_pending_external_jobs(64).await else {
             tracing::warn!("failed to list pending external verification jobs");
             return 0;
         };
-        let sweep_started = std::time::Instant::now();
         let mut settled = 0;
         for job in jobs {
             if should_stop() {
@@ -687,6 +679,8 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
         &self,
         input: McpProofDispatchInput,
     ) -> Result<PublicVerificationJobRecord, DomainError> {
+        let started = std::time::Instant::now();
+        let replay_time = || input.now + started.elapsed().as_secs_f64();
         // Explicit `(lease_epoch, submission_id)` replay runs BEFORE active-lease
         // validation so post-commit disconnect retries return the settled job,
         // and enforces caller authorization BEFORE digest comparison or polling.
@@ -716,7 +710,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
                             "submission_id already used with different payload".into(),
                         ));
                     }
-                    return self.reconcile_mcp_record(existing, input.now).await;
+                    return self.reconcile_mcp_record(existing, replay_time()).await;
                 }
             }
         }
@@ -763,42 +757,28 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
                 ));
             }
         }
-        // For implicit submissions, dedupe in-flight or terminal non-retryable
-        // attempts, but allocate a fresh submission_id if the prior attempt ended
-        // with a retryable infrastructure fault so retries are never poisoned.
         let submission_id = if let Some(explicit) = input.submission_id.clone() {
             explicit
         } else {
-            let base_id = format!("auto_{}", &input.request_digest[..24]);
-            if let Some(existing) = self
-                .repo
-                .find_external_job_by_key(
-                    &input.operation,
-                    &input.member_id,
-                    &effective_agent_id,
-                    &input.node_id,
-                    ctx.lease_epoch,
-                    &base_id,
+            match self
+                .implicit_submission(
+                    SubmissionReceiptKey {
+                        operation: input.operation.clone(),
+                        member_id: input.member_id.clone(),
+                        agent_id: effective_agent_id.clone(),
+                        node_id: input.node_id.clone(),
+                        lease_epoch: ctx.lease_epoch,
+                        submission_id: format!("auto_{}", &input.request_digest[..24]),
+                    },
+                    &input.request_digest,
+                    |job| caller_can_read_job(&input, job),
                 )
-                .await
-                .map_err(DataError::into_domain)?
+                .await?
             {
-                if !caller_can_read_job(&input, &existing) {
-                    return Err(DomainError::Forbidden(
-                        "verification job belongs to another member or session".into(),
-                    ));
+                ImplicitSubmission::Reserve(key) => key,
+                ImplicitSubmission::Replay(existing) => {
+                    return self.reconcile_mcp_record(*existing, replay_time()).await;
                 }
-                if existing.request_digest != input.request_digest {
-                    return Err(DomainError::Conflict(
-                        "submission_id already used with different payload".into(),
-                    ));
-                }
-                if !job_is_retryable_failure(&existing) {
-                    return self.reconcile_mcp_record(existing, input.now).await;
-                }
-                random_retry_submission_id()?
-            } else {
-                base_id
             }
         };
 
@@ -902,7 +882,9 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
                     "submission_id already used with different payload".into(),
                 ));
             }
-            return self.reconcile_mcp_record(reserved.record, input.now).await;
+            return self
+                .reconcile_mcp_record(reserved.record, replay_time())
+                .await;
         }
 
         match self.api.enqueue_trusted_lean(&lean_payload).await {
@@ -969,6 +951,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
         job_id: &str,
         now: f64,
     ) -> Result<Option<PublicVerificationJobRecord>, DomainError> {
+        let started = std::time::Instant::now();
         let Some(job) = self
             .repo
             .get_external_job(job_id)
@@ -977,6 +960,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
         else {
             return Ok(None);
         };
+        let now = now + started.elapsed().as_secs_f64();
         Ok(Some(self.reconcile_mcp_record(job, now).await?))
     }
 }

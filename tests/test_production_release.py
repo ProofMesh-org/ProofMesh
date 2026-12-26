@@ -90,6 +90,165 @@ def test_production_contract():
     assert "release-gate" in jobs["publish"]["needs"]
     assert set(jobs["release-gate"]["needs"]) == {"core", "rust", "integration", "web"}
     assert set(jobs["integration"]["needs"]) == {"plan", "host", "client"}
+    assert jobs["plan"]["outputs"]["image_digest"] == "${{ steps.image.outputs.image_digest }}"
+    integration = next(s for s in jobs["integration"]["steps"] if "NEW_IMAGE" in s.get("env", {}))
+    for env in (integration["env"], jobs["publish"]["env"]):
+        assert env["NEW_IMAGE"] == "${{ needs.plan.outputs.new_image }}"
+        assert env["IMAGE_DIGEST"] == "${{ needs.plan.outputs.image_digest }}"
+    assert 'IMAGE="${IMAGE%:*}@$IMAGE_DIGEST"' in integration["run"]
+
+
+@pytest.fixture
+def participant_image(tmp_path):
+    """A bumps the image, B changes only README. No network or Docker daemon."""
+    if not shutil.which("jq"):
+        pytest.skip("jq is required on production runners")
+    env = {
+        "HOME": str(tmp_path), "PATH": os.environ["PATH"], "RUNNER_TEMP": str(tmp_path),
+        "GITHUB_OUTPUT": "/dev/stdout", "DIGEST": "sha256:" + "a" * 64,
+    }
+    registry = "ghcr.io/proofmesh-org/proofmesh-verifier:"
+    old, new = "participant-v3.99.1", "participant-v3.99.2"
+    env["IMAGE"] = registry + new
+
+    def git(*args):
+        return subprocess.check_output(
+            ["git", "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", *args],
+            cwd=tmp_path, env=env, text=True,
+        ).strip()
+
+    def commit(name):
+        git("add", ".")
+        git("commit", "-qm", name)
+        return git("rev-parse", "HEAD")
+
+    git("init", "-q")
+    deploy = tmp_path / "deploy"
+    (deploy / "production").mkdir(parents=True)
+    (deploy / "verifier").mkdir()
+    shutil.copy(ROOT / "deploy/production/image.sh", deploy / "production/image.sh")
+    (deploy / "production/release.json").write_text(json.dumps({
+        "verifier": "b" * 40, "goldbach_baseline": {"commit": "c" * 40},
+    }))
+    tag = deploy / "verifier/release-tag"
+    tag.write_text(old)
+    before = commit("released")
+    tag.write_text(new)
+    a = commit("A")
+    (tmp_path / "README").write_text("unrelated")
+    b = commit("B")
+    env.update(GITHUB_SHA=b, PREVIOUS=before, REVISION=a, IMAGE_DIGEST=env["DIGEST"])
+
+    def run(script, *, published=False, drift=None, own=False, **overrides):
+        if drift:
+            (deploy / drift).write_text('{"verifier":"different"}')
+            env["GITHUB_SHA"] = commit("C")
+        if own:
+            overrides["REVISION"] = env["GITHUB_SHA"]
+        receipt = json.dumps({
+            "engine": a if published else before, "image": registry + (new if published else old),
+            "digest": env["DIGEST"],
+        })
+        return subprocess.run(
+            ["bash", "-c", r'''
+                set -euo pipefail
+                curl() {
+                  [[ "$*" == *"/releases/latest/download/release.json" ]] || exit 20
+                  echo "$RECEIPT"
+                  return "${CURL_RC:-0}"
+                }
+                require_tip() { echo checked > tip-check; }
+                docker() {
+                  if [[ "$1 $2" == "buildx build" ]]; then
+                    echo "$*" >> push-attempt
+                    while [[ "$1" != --metadata-file ]]; do shift; done
+                    jq -n --arg d "${BUILT_DIGEST:-$DIGEST}" '{"containerimage.digest": $d}' > "$2"
+                    return
+                  fi
+                  [[ "$1 $2 $3" == "buildx imagetools inspect" ]] || exit 21
+                  if [[ "$4" == "$IMAGE" ]]; then
+                    if [[ -n "${ERROR:-}" && ! -f push-attempt ]]; then echo "$ERROR" >&2; return 1; fi
+                    echo "$DIGEST"
+                  elif [[ "$4" != "${IMAGE%:*}@$DIGEST" ]]; then
+                    exit 22
+                  elif [[ "$5" == --raw ]]; then
+                    jq -n --arg arch "${ARM:-arm64}" '{manifests: (["amd64",$arch] | map({platform:{os:"linux",architecture:.}}))}'
+                  else
+                    jq -n --arg x "$REVISION" --arg y "${ARM_REV-$REVISION}" '
+                      def config($rev): {config:{Labels:{"org.opencontainers.image.revision":$rev}}};
+                      {"linux/amd64": config($x), "linux/arm64": config($y)}'
+                  fi
+                }
+            ''' + script],
+            cwd=tmp_path, env=dict(env, RECEIPT=receipt, **overrides), text=True, capture_output=True,
+        )
+
+    return run, env
+
+
+@linux
+@pytest.mark.parametrize(("inputs", "decision"), [
+    ({"ERROR": "ERROR: manifest unknown: manifest unknown"}, "build"),
+    ({"ERROR": "ERROR: ghcr.io/proofmesh-org/proofmesh-verifier:participant-v3.99.2: not found"}, "build"),
+    ({"published": True}, "reuse"),
+    ({}, "reuse"),  # A pushed, but did not finish publishing its receipt.
+    ({"drift": "verifier/Dockerfile"}, "stop"),
+    ({"drift": "production/release.json"}, "stop"),
+    ({"published": True, "ERROR": "MANIFEST_UNKNOWN"}, "stop"),
+    ({"published": True, "DIGEST": "sha256:" + "f" * 64}, "stop"),
+    ({"ERROR": "ERROR: lookup ghcr.io: host not found"}, "stop"),
+    ({"ERROR": "ERROR: denied: not found"}, "stop"),
+    ({"ERROR": "ERROR: context deadline exceeded"}, "stop"),
+    ({"CURL_RC": "28"}, "stop"),
+    ({"DIGEST": "bad"}, "stop"),
+    ({"ARM": "amd64"}, "stop"),
+    ({"ARM_REV": "f" * 40}, "stop"),
+    ({"ARM_REV": ""}, "stop"),
+    ({"REVISION": "0" * 40}, "stop"),
+])
+def test_production_image_plan(participant_image, inputs, decision):
+    run, env = participant_image
+    workflow = yaml.load((ROOT / ".github/workflows/production.yml").read_text(), Loader=yaml.BaseLoader)
+    step = next(s for s in workflow["jobs"]["plan"]["steps"] if s.get("id") == "image")
+    assert step["env"] == {"IMAGE": "${{ steps.plan.outputs.image }}"}
+    result = run(step["run"], **inputs)
+    if decision == "stop":
+        assert result.returncode != 0 and not result.stdout, result
+    else:
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.splitlines() == (
+            ["new_image=true"] if decision == "build" else ["new_image=false", "image_digest=" + env["DIGEST"]]
+        )
+
+
+@linux
+@pytest.mark.parametrize(("inputs", "built", "ok"), [
+    ({"NEW_IMAGE": "false"}, False, True),
+    ({"NEW_IMAGE": "false", "IMAGE_DIGEST": "sha256:" + "f" * 64}, False, False),
+    ({"NEW_IMAGE": "true", "ERROR": "timeout: not found"}, False, False),
+    ({"NEW_IMAGE": "true"}, False, False),  # Tag appeared after planning, from another revision.
+    ({"NEW_IMAGE": "true", "own": True}, False, True),
+    ({"NEW_IMAGE": "true", "own": True, "ARM_REV": "d" * 40}, False, False),
+    ({"NEW_IMAGE": "true", "own": True, "ERROR": "MANIFEST_UNKNOWN"}, True, True),
+    ({"NEW_IMAGE": "true", "own": True, "ERROR": "MANIFEST_UNKNOWN", "BUILT_DIGEST": "sha256:" + "e" * 64},
+     True, False),
+])
+def test_production_image_publish_recheck(participant_image, tmp_path, inputs, built, ok):
+    run, env = participant_image
+    publish = (ROOT / "deploy/production/publish.sh").read_text()
+    check = publish[publish.index("source deploy/production/image.sh"):publish.index("jq --arg engine")]
+    for rel in ("worker/pm-worker", "candidate/production-worker-arm64/pm-worker", "deploy/verifier/participant-entrypoint.sh"):
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("fixture")
+    result = run('work="$RUNNER_TEMP"\nstage="$RUNNER_TEMP"\nprevious="$PREVIOUS"\n' + check, **inputs)
+    assert (result.returncode == 0) == ok, result
+    push = tmp_path / "push-attempt"
+    assert push.exists() == built
+    if built:
+        assert (tmp_path / "tip-check").exists()
+        assert "--platform linux/amd64,linux/arm64" in push.read_text()
+        assert f"-t {env['IMAGE']} --push" in push.read_text()
 
 
 def test_plan_check_bom_rejects_drift(tmp_path):
@@ -503,6 +662,8 @@ def test_assets_verify_uses_hosted_v3_client_and_root_redirects(tmp_path, monkey
     hosted = candidate / "web/client/v3"
     client.mkdir(parents=True)
     hosted.mkdir(parents=True)
+    # Installed before Web build receipts were introduced.
+    (candidate / "release.json").write_text(json.dumps({"engine": "a" * 40}))
     (candidate / "web/index.html").write_bytes(b"home")
     served = {"/": b"home"}
     for name in receive.CLIENT_FILES:
@@ -636,6 +797,225 @@ def test_assets_switch_atomically_updates_and_rolls_back_web_symlink(tmp_path, m
     assert (tmp_path / "web").resolve() == new_release / "web"
     assert (tmp_path / "web-previous").resolve() == old_web
     assert_web_lock_free()
+
+
+@pytest.fixture
+def activation_tree(tmp_path, monkeypatch):
+    monkeypatch.setattr(receive, "BASE", tmp_path)
+    monkeypatch.setattr(receive.time, "sleep", lambda _: None)
+    a, b, c, d = [tmp_path / "releases" / (letter * 40) for letter in "abcd"]
+    for index, release in enumerate((a, b, c, d), 1):
+        (release / "web").mkdir(parents=True)
+        os.utime(release, (index, index))
+    for name, release in {"host": d, "host-previous": c, "assets": b, "web": b / "web"}.items():
+        (tmp_path / name).symlink_to(release.relative_to(tmp_path))
+    return a, b, c, d
+
+
+def _activation_links(root):
+    return {p.name: p.readlink() for p in root.iterdir() if p.is_symlink()}
+
+
+@linux
+@pytest.mark.parametrize("history", [False, True])
+def test_failed_assets_retries_preserve_links_and_retention(tmp_path, monkeypatch, activation_tree, history):
+    a, b, _, d = activation_tree
+    if history:
+        (tmp_path / "assets-previous").symlink_to(a.relative_to(tmp_path))
+        (tmp_path / "web-previous").symlink_to((a / "web").relative_to(tmp_path))
+    before = _activation_links(tmp_path)
+    review = receive.retention_report()["review_releases"]
+    assert review == ([] if history else [a.name])
+    attempts = []
+
+    def verify(component, target):
+        attempts.append(component)
+        assert target == d == (tmp_path / "assets").resolve()
+        assert (tmp_path / "web").resolve() == d / "web"
+        assert (tmp_path / "web-previous").resolve() == b / "web"
+        assert _activation_links(tmp_path).get("assets-previous") == before.get("assets-previous")
+        raise RuntimeError("bad candidate")
+
+    monkeypatch.setattr(receive, "verify", verify)
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="bad candidate"):
+            receive.activate("assets", d)
+        assert _activation_links(tmp_path) == before
+        assert receive.retention_report()["review_releases"] == review
+    assert attempts == ["assets"] * 20
+
+
+@linux
+@pytest.mark.parametrize("failed_link", ["web-previous", "assets", "web", "assets-previous"])
+@pytest.mark.parametrize("after_rename", [False, True])
+def test_partial_assets_switch_restores_links(tmp_path, monkeypatch, activation_tree, failed_link, after_rename):
+    a, b, _, d = activation_tree
+    receive.switch(tmp_path / "web", "assets/web")
+    if after_rename:
+        (tmp_path / "assets-previous").symlink_to(a)
+        (tmp_path / "web-previous").symlink_to(a / "web")
+    before = _activation_links(tmp_path)
+    verified = []
+    monkeypatch.setattr(receive, "verify", lambda *_: verified.append(True))
+    original_replace = os.replace
+
+    def replace(src, dst):
+        # The web link can follow assets, so old sessions need B even before this rename.
+        if dst.name == "assets":
+            assert (tmp_path / "web-previous").resolve() == b / "web"
+        if dst.name == failed_link:
+            monkeypatch.setattr(os, "replace", original_replace)
+            if after_rename:
+                original_replace(src, dst)
+            raise OSError("injected switch failure")
+        original_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", replace)
+    with pytest.raises(OSError, match="injected switch failure"):
+        receive.activate("assets", d)
+    assert verified == ([True] if failed_link == "assets-previous" else [])
+    assert _activation_links(tmp_path) == before
+
+
+@linux
+def test_web_only_migration_preserves_assets_history(tmp_path, monkeypatch, activation_tree):
+    a, _, _, d = activation_tree
+    old_web = tmp_path / "web-releases/old"
+    old_web.mkdir(parents=True)
+    receive.switch(tmp_path / "assets", d)
+    receive.switch(tmp_path / "web", old_web)
+    (tmp_path / "assets-previous").symlink_to(a)
+    before = _activation_links(tmp_path)
+
+    def fail(*_):
+        raise RuntimeError("bad web")
+
+    monkeypatch.setattr(receive, "verify", fail)
+    with pytest.raises(RuntimeError, match="bad web"):
+        receive.activate("assets", d)
+    assert _activation_links(tmp_path) == before
+    monkeypatch.setattr(receive, "verify", lambda *_: None)
+    receive.activate("assets", d)
+    receive.activate("assets", d)
+    assert (tmp_path / "web").readlink() == d / "web"
+    assert (tmp_path / "web-previous").readlink() == old_web
+    assert (tmp_path / "assets-previous").readlink() == a
+
+
+@linux
+def test_host_migration_commits_previous_after_verification(tmp_path, monkeypatch, activation_tree):
+    _, _, c, d = activation_tree
+    old = tmp_path / "host-releases/old"
+    old.mkdir(parents=True)
+    for release in (old, d):
+        (release / "release.json").write_text(json.dumps({"engine": d.name}))
+    receive.switch(tmp_path / "host", old.relative_to(tmp_path))
+    before = _activation_links(tmp_path)
+    calls = []
+
+    def run(args, check):
+        calls.append((args[1], (tmp_path / "host").resolve()))
+
+    def verify(*_):
+        assert (tmp_path / "host-previous").resolve() == c
+        if len(calls) == 1:
+            raise RuntimeError("bad host")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(receive, "verify", verify)
+    with pytest.raises(RuntimeError, match="bad host"):
+        receive.activate("host", d, expected_current=d.name)
+    assert calls == [("restart", d), ("restart", old), ("is-active", old)]
+    assert _activation_links(tmp_path) == before
+    receive.activate("host", d, expected_current=d.name)
+    assert calls[-1] == ("restart", d)
+    assert (tmp_path / "host-previous").readlink() == old
+
+
+@linux
+@pytest.mark.parametrize("failure", ["transient", "persistent", "nonzero"])
+def test_host_mcp_activation_retry(tmp_path, monkeypatch, activation_tree, capsys, failure):
+    from types import SimpleNamespace
+
+    target, _, history, old = activation_tree
+    before = _activation_links(tmp_path)
+    started = now = 100.0
+    calls = []
+    timeouts = []
+
+    def sleep(delay):
+        nonlocal now
+        calls.append(("sleep", delay))
+        now += delay
+
+    def run(command, **kwargs):
+        nonlocal now
+        if command[0] == "systemctl":
+            calls.append((command[1], (tmp_path / "host").resolve()))
+            return subprocess.CompletedProcess(command, 0)
+        assert command[:3] == ["runuser", "-u", "proofmesh-smoke"]
+        assert (tmp_path / "host-previous").resolve() == history
+        methods = [json.loads(line)["method"] for line in kwargs["input"].splitlines()]
+        assert methods == ["initialize", "tools/list"]
+        calls.append(("MCP", (tmp_path / "host").resolve()))
+        timeouts.append(kwargs["timeout"])
+        if failure == "nonzero" and len(timeouts) == 1:
+            raise subprocess.CalledProcessError(1, command)
+        if failure == "persistent" or len(timeouts) == 1:
+            now += kwargs["timeout"]
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"], output=b"private output")
+        tools = [{"name": name} for name in ("claim_node", "submit_proof", "get_verification_job")]
+        reply = '{"id":1,"result":{}}\n' + json.dumps({"id": 2, "result": {"tools": tools}})
+        return subprocess.CompletedProcess(command, 0, reply)
+
+    # Preserve the MCP response parser and activation transaction. No live probes or restarts.
+    monkeypatch.setattr(receive, "time", SimpleNamespace(monotonic=lambda: now, sleep=sleep))
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(receive, "verify", lambda component, path: receive.check_mcp(path))
+    expected = [("restart", target), ("MCP", target), ("sleep", 2), ("MCP", target)]
+    if failure == "persistent":
+        with pytest.raises(subprocess.TimeoutExpired):
+            receive.activate("host", target)
+        expected += [("restart", old), ("is-active", old)]
+        assert _activation_links(tmp_path) == before
+        assert now - started == 60
+    else:
+        receive.activate("host", target)
+        assert (tmp_path / "host").resolve() == target
+        assert (tmp_path / "host-previous").resolve() == old
+    assert calls == expected
+    assert timeouts == ([30, 30] if failure == "nonzero" else [30, 28])
+    diagnostics = capsys.readouterr().err
+    if failure != "nonzero":
+        assert "MCP" in diagnostics and "30.0s remaining" in diagnostics
+        assert "private output" not in diagnostics and str(receive.SMOKE_TOKEN) not in diagnostics
+
+
+@linux
+@pytest.mark.parametrize("elapsed, expected", [(30, ["MCP", 2]), (58, ["MCP"])])
+def test_mcp_timeout_skips_retry_without_time(tmp_path, monkeypatch, elapsed, expected):
+    from types import SimpleNamespace
+
+    now = 0
+    calls = []
+
+    def run(command, **kwargs):
+        nonlocal now
+        calls.append("MCP")
+        # Process cleanup can return control after the subprocess timeout.
+        now += elapsed
+        raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+    def sleep(delay):
+        nonlocal now
+        calls.append(delay)
+        now += 31  # The scheduler woke us after the deadline.
+
+    monkeypatch.setattr(receive, "time", SimpleNamespace(monotonic=lambda: now, sleep=sleep))
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(subprocess.TimeoutExpired):
+        receive.check_mcp(tmp_path)
+    assert calls == expected
 
 
 @linux
@@ -1162,15 +1542,42 @@ def test_receive_unpack_chmods_native_pm_worker_only(tmp_path, monkeypatch):
     assert not os.access(tmp_path / "worker/worker-bundle.json", os.X_OK)
 
 
-@linux
-def test_receive_check_release_verifies_pm_worker_digest_and_rejects_legacy(tmp_path):
+def _web_receipt(stage):
+    names = ["index.html", *sorted(p.relative_to(stage / "web").as_posix()
+                                  for p in (stage / "web/assets").iterdir())]
+    files = {name: stage / "web" / name for name in names}
+    files["web-manifest.json"] = stage / "web-manifest.json"
+    checksums = "".join(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {name}\n"
+                        for name, p in files.items()).encode()
+    (stage / "web-sha256.txt").write_bytes(checksums)
+    info = receive.read(stage / "release.json")
+    info["web_sha256"] = hashlib.sha256(checksums).hexdigest()
+    (stage / "release.json").write_text(json.dumps(info))
+
+
+@pytest.fixture
+def web_release(tmp_path):
     sha = "a" * 40
-    stage = tmp_path / "release"
+    stage = tmp_path / "releases" / sha
+    manifest = {
+        "index.html": {"file": "assets/main.js", "isEntry": True, "css": ["assets/main.css"],
+                       "imports": ["shared"], "dynamicImports": ["workbench"]},
+        "shared": {"file": "assets/shared.js"},
+        "workbench": {"file": "assets/workbench.js", "isDynamicEntry": True,
+                      "imports": ["shared"], "css": ["assets/lazy.css"]},
+    }
     for rel, body in (
         ("release.json", json.dumps({"engine": sha, "version": "3.0.0", "client_version": "3.0.0"}).encode()),
         ("worker/worker-bundle.json", json.dumps({"engine_commit": sha, "engine_version": "3.0.0"}).encode()),
         ("client/client-bundle.json", json.dumps({"client_version": "3.0.0"}).encode()),
-        ("web/index.html", b"ok"),
+        ("web-manifest.json", json.dumps(manifest).encode()),
+        ("web/index.html", b'<script type="module" crossorigin src="/assets/main.js"></script>'
+                           b'<link href="/assets/main.css" rel="stylesheet">'),
+        ("web/assets/main.js", b'import "./shared.js"; import("./workbench.js")'),
+        ("web/assets/shared.js", b"export const enabled = true"),
+        ("web/assets/workbench.js", b'import "./shared.js"; export default "loaded"'),
+        ("web/assets/main.css", b"body {color: blue}"),
+        ("web/assets/lazy.css", b"main {color: black}"),
         ("client/install.sh", b"ok"),
         ("client/install.ps1", b"ok"),
         ("client/client.pyz", b"ok"),
@@ -1185,6 +1592,15 @@ def test_receive_check_release_verifies_pm_worker_digest_and_rejects_legacy(tmp_
     digest = f"{hashlib.sha256(payload).hexdigest()}  pm-worker\n".encode()
     (stage / "worker" / "pm-worker").write_bytes(payload)
     (stage / "worker" / "pm-worker.sha256").write_bytes(digest)
+    _web_receipt(stage)
+    return stage
+
+
+@linux
+def test_receive_check_release_verifies_pm_worker_digest_and_rejects_legacy(web_release):
+    stage = web_release
+    sha = stage.name
+    digest = (stage / "worker/pm-worker.sha256").read_bytes()
 
     receive.check_release(stage, sha)
 
@@ -1226,6 +1642,178 @@ def test_receive_check_release_verifies_pm_worker_digest_and_rejects_legacy(tmp_
     (hosted / "client.pyz").write_bytes(b"drifted")
     with pytest.raises(ValueError, match="hosted and channel client.pyz mismatch"):
         receive.check_release(stage, sha)
+
+
+@linux
+@pytest.mark.skipif(not shutil.which("jq"), reason="jq is required on the deploy runner")
+def test_web_build_receipt_survives_artifact_packaging_and_unpack(web_release, tmp_path, monkeypatch):
+    # Run only the offline parts of the workflow and publish script with synthetic Vite output.
+    jobs = yaml.safe_load((ROOT / ".github/workflows/production.yml").read_text())["jobs"]
+    build = next(step["run"] for step in jobs["web"]["steps"] if "run" in step)
+    assert "npm run build -- --manifest web-manifest.json" in build
+    dist = tmp_path / "dist"
+    shutil.copytree(web_release / "web", dist)
+    shutil.copy(web_release / "web-manifest.json", dist)
+    subprocess.run(["bash", "-euo", "pipefail", "-c", build[build.index("cd dist"):]],
+                   cwd=tmp_path, check=True)
+    (tmp_path / "candidate").mkdir()
+    dist.rename(tmp_path / "candidate/production-web")
+    stage = tmp_path / "stage"
+    for folder in ("bin", "worker", "client"):
+        shutil.copytree(web_release / folder, stage / folder)
+    (tmp_path / "deploy/production").mkdir(parents=True)
+    (tmp_path / "deploy/production/release.json").write_text("{}")
+    publish = (ROOT / "deploy/production/publish.sh").read_text()
+    package = publish[publish.index("cp -R candidate/production-web"):publish.index('mkdir "$stage/client"')]
+    receipt = publish[publish.index('jq --arg engine "$GITHUB_SHA" --arg version'):
+                      publish.index("require_tip\ntar -czf")]
+    subprocess.run(["bash", "-euo", "pipefail", "-c", package + receipt], cwd=tmp_path, check=True,
+                   env={"PATH": os.environ["PATH"], "stage": str(stage), "GITHUB_SHA": web_release.name,
+                        "VERSION": "3.0.0", "IMAGE": "fixture", "digest": "fixture", "client_commit": "fixture"})
+    assert not (stage / "web/web-manifest.json").exists()
+    assert not (stage / "web/web-sha256.txt").exists()
+    stream = io.BytesIO()
+    with tarfile.open(fileobj=stream, mode="w:gz") as archive:
+        archive.add(stage, arcname=".")
+    stream.seek(0)
+    dest = tmp_path / "unpacked"
+    dest.mkdir()
+    monkeypatch.setattr(receive, "require_space", lambda *_: None)
+    receive.unpack(stream, dest)
+    receive.check_release(dest, web_release.name)
+
+
+@linux
+@pytest.mark.parametrize("name", ["main.js", "main.css", "shared.js", "workbench.js", "lazy.css"])
+def test_missing_web_asset_blocks_upload_and_later_cutover(web_release, tmp_path, monkeypatch, name):
+    stage = web_release
+    (tmp_path / "host").symlink_to(stage)
+    monkeypatch.setattr(receive, "BASE", tmp_path)
+    monkeypatch.setattr(receive, "verify", lambda *_: None)
+    monkeypatch.setattr(receive, "activate", lambda *_: pytest.fail("broken build reached cutover"))
+    (stage / "web/assets" / name).unlink()
+    with pytest.raises(ValueError, match="missing or empty Web asset"):
+        receive.check_release(stage, stage.name)
+    with pytest.raises(ValueError, match="missing or empty Web asset"):
+        receive.receive(f"assets {stage.name} {stage.name}", io.BytesIO())
+    # Even a freshly computed checksum list cannot omit a Vite dependency.
+    _web_receipt(stage)
+    with pytest.raises(ValueError, match="missing Web digest"):
+        receive.check_release(stage, stage.name)
+
+
+@linux
+@pytest.mark.parametrize("name", ["assets/../index.html", "/assets/main.js", "assets/main.js"])
+def test_web_checksums_reject_invalid_or_duplicate_names(web_release, name):
+    checksums = web_release / "web-sha256.txt"
+    raw = checksums.read_bytes() + f"{'0' * 64}  {name}\n".encode()
+    checksums.write_bytes(raw)
+    info = receive.read(web_release / "release.json")
+    info["web_sha256"] = hashlib.sha256(raw).hexdigest()
+    (web_release / "release.json").write_text(json.dumps(info))
+    with pytest.raises(ValueError, match="invalid Web checksum entry"):
+        receive.check_release(web_release, web_release.name)
+
+
+@linux
+def test_web_build_rejects_stale_assets_and_inconsistent_or_missing_manifest(web_release):
+    stage = web_release
+    (stage / "web/assets/workbench.js").write_bytes(b"old build")
+    with pytest.raises(ValueError, match="Web digest mismatch"):
+        receive.check_release(stage, stage.name)
+    html = stage / "web/index.html"
+    html.write_bytes(html.read_bytes().replace(b"main.js", b"shared.js"))
+    _web_receipt(stage)
+    with pytest.raises(ValueError, match="Web entry does not match"):
+        receive.check_release(stage, stage.name)
+    manifest = stage / "web-manifest.json"
+    data = receive.read(manifest)
+    del data["workbench"]
+    manifest.write_text(json.dumps(data))
+    _web_receipt(stage)
+    with pytest.raises(ValueError, match="missing Web module"):
+        receive.check_release(stage, stage.name)
+    manifest.unlink()
+    (stage / "web-sha256.txt").unlink()
+    with pytest.raises(ValueError, match="Web build checksums"):
+        receive.verify_web(stage)
+    info = receive.read(stage / "release.json")
+    del info["web_sha256"]
+    (stage / "release.json").write_text(json.dumps(info))
+    with pytest.raises(ValueError, match="Web build checksums"):
+        receive.check_release(stage, stage.name)
+
+
+@linux
+def test_web_cutover_verifies_gzip_mime_and_digest_and_rolls_back_on_spa_fallback(
+    web_release, tmp_path, monkeypatch
+):
+    import gzip
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from threading import Thread
+
+    stage = web_release
+    served = {"/": ("text/html", (stage / "web/index.html").read_bytes())}
+    for asset in (stage / "web/assets").iterdir():
+        media = "text/css" if asset.suffix == ".css" else "text/javascript"
+        served["/assets/" + asset.name] = (media, asset.read_bytes())
+    for name in receive.CLIENT_FILES:
+        served["/client/v3/" + name] = ("application/octet-stream", (stage / "client" / name).read_bytes())
+    hits = set()
+
+    class Site(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_GET(self):
+            hits.add(self.path)
+            if self.path in ("/install.sh", "/install.ps1"):
+                self.send_response(307)
+                self.send_header("Location", "/client/v3" + self.path)
+                self.end_headers()
+                return
+            media, body = served[self.path]
+            self.send_response(200)
+            self.send_header("Content-Type", media + "; charset=utf-8")
+            self.send_header("Content-Encoding", "gzip")
+            self.end_headers()
+            self.wfile.write(gzip.compress(body))
+
+    monkeypatch.setattr(receive, "BASE", tmp_path)
+    monkeypatch.setattr(receive.time, "sleep", lambda _: None)
+    old = tmp_path / "old"
+    (old / "web").mkdir(parents=True)
+    (tmp_path / "assets").symlink_to(old)
+    (tmp_path / "web").symlink_to(old / "web")
+    with HTTPServer(("127.0.0.1", 0), Site) as server:
+        monkeypatch.setattr(receive, "PUBLIC", f"http://127.0.0.1:{server.server_port}")
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        thread.start()
+        try:
+            entry, lazy, css = "/assets/main.js", "/assets/workbench.js", "/assets/main.css"
+            with monkeypatch.context() as changed:
+                changed.setitem(served, lazy, served["/"])
+                with pytest.raises(RuntimeError, match="unexpected Web response at " + lazy):
+                    receive.activate("assets", stage)
+                assert (tmp_path / "assets").resolve() == old
+                assert (tmp_path / "web").resolve() == old / "web"
+            for path, media, body, reason in (
+                (entry, "application/javascript", b"old script", "production content mismatch"),
+                (entry, "text/html", served[entry][1], "unexpected Web response"),
+                (css, "text/plain", served[css][1], "unexpected Web response"),
+                ("/", "text/html", b"old homepage", "production content mismatch"),
+            ):
+                with monkeypatch.context() as changed:
+                    changed.setitem(served, path, (media, body))
+                    with pytest.raises(RuntimeError, match=reason + " at " + path):
+                        receive.verify("assets", stage)
+            hits.clear()
+            receive.activate("assets", stage)
+            assert set(served) <= hits
+            assert (tmp_path / "web").resolve() == stage / "web"
+        finally:
+            server.shutdown()
+            thread.join()
 
 
 def test_staging_deploy_workflows_contract():

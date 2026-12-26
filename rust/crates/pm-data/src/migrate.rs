@@ -7,8 +7,7 @@
 //!
 //! * one transaction;
 //! * a schema-scoped advisory lock (`pg_advisory_xact_lock(hashtext(current_schema()))`);
-//! * the idempotent historical base DDL first, followed by ordered migrations so a
-//!   fresh database converges to the exact same current shape as an upgraded one;
+//! * historical base DDL only for a fresh schema with no migration history;
 //! * an ordered pass over the migration list: missing versions run, recorded
 //!   versions are verified, and an empty recorded checksum is adopted in place;
 //! * all-or-nothing: any failure rolls the whole attempt back.
@@ -37,7 +36,7 @@ const SCHEMA_BUNDLE_JSON: &str = include_str!("schema_bundle.json");
 /// Errors surfaced by the schema migration path.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum MigrationError {
-    /// A recorded migration no longer matches this build's definition.
+    /// Migration history is incomplete or disagrees with this build.
     #[error("schema migration drift: {0}")]
     Drift(String),
     /// The database could not be reached.
@@ -296,6 +295,45 @@ pub async fn check_schema_migrations(
     tx.commit().await.map_err(execute_error)
 }
 
+/// Check the target before even creating or upgrading the ledger. Older ledgers
+/// may lack a checksum column, so only inspect versions under the migration lock.
+async fn check_bootstrap_state(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    baseline: i32,
+) -> Result<(), MigrationError> {
+    // Include partitioned and foreign tables, views, materialized views and
+    // sequences. An empty ledger's primary-key index is not a business object.
+    let (has_ledger, has_other_relations): (bool, bool) = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE c.relname = 'schema_migrations' AND c.relkind = 'r') > 0,
+                count(*) FILTER (WHERE c.relname <> 'schema_migrations' OR c.relkind <> 'r') > 0
+           FROM pg_catalog.pg_class c
+           JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+          WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'p', 'f', 'v', 'm', 'S')",
+    )
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(execute_error)?;
+    let (has_history, has_baseline): (bool, bool) = if has_ledger {
+        sqlx::query_as(
+            "SELECT EXISTS (SELECT 1 FROM schema_migrations),
+                    EXISTS (SELECT 1 FROM schema_migrations WHERE version = $1)",
+        )
+        .bind(baseline)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(execute_error)?
+    } else {
+        (false, false)
+    };
+    if !has_baseline && (has_history || has_other_relations) {
+        return Err(MigrationError::Drift(format!(
+            "schema_migrations baseline version {baseline} is missing in a non-empty schema. \
+             Verify the restored ledger and schema objects before retrying."
+        )));
+    }
+    Ok(())
+}
+
 /// Apply every migration this schema has not recorded yet.
 ///
 /// The caller supplies the connection pool and the bundle (normally
@@ -353,8 +391,7 @@ pub async fn apply_schema_migrations_with_lock_timeout(
         .await
         .map_err(execute_error)?;
 
-    // Bootstrap the migration ledger first so we can tell a fresh empty schema
-    // from an already-bootstrapped one before running base DDL.
+    check_bootstrap_state(&mut tx, bundle.baseline.version).await?;
     sqlx::raw_sql(&bundle.migration_table_sql)
         .execute(&mut *tx)
         .await

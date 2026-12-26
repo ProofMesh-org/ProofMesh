@@ -22,6 +22,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[path = "pg_external_verifier_bridge/runner.rs"]
+mod runner;
+
 const T0: f64 = 1_700_500_000.0;
 
 struct Cleanup {
@@ -92,6 +95,7 @@ struct RecordingTrustedApi {
     poll_result: Arc<Mutex<TrustedJobStatus>>,
     fail_enqueue: Arc<AtomicBool>,
     poll_calls: Arc<AtomicUsize>,
+    poll_delay: Duration,
 }
 
 impl RecordingTrustedApi {
@@ -103,6 +107,7 @@ impl RecordingTrustedApi {
             })),
             fail_enqueue: Arc::new(AtomicBool::new(false)),
             poll_calls: Arc::new(AtomicUsize::new(0)),
+            poll_delay: Duration::ZERO,
         }
     }
 
@@ -162,6 +167,9 @@ impl ExternalVerifierApi for RecordingTrustedApi {
         request: &VerifierRequestEnvelope,
     ) -> Result<TrustedJobStatus, DomainError> {
         self.poll_calls.fetch_add(1, Ordering::SeqCst);
+        if !self.poll_delay.is_zero() {
+            tokio::time::sleep(self.poll_delay).await;
+        }
         if !self
             .enqueued
             .lock()
@@ -590,6 +598,155 @@ async fn polled_via_bridge_is_still_lease_conflict(r: &BridgeRig, job_id: &str, 
     let v: Value =
         serde_json::from_str(p.result_json.as_deref().unwrap_or("{}")).unwrap_or(Value::Null);
     !p.pending && v["execution_class"] == "LEASE_CONFLICT"
+}
+
+// #1234. The original 1h lease outlasts the 30m dispatch extension.
+async fn queued_proof(r: &BridgeRig, node: &str) -> (String, f64) {
+    r.task(node).await;
+    r.open_node(node, node).await;
+    let lease = r.claim(node, "Ada:1", "Ada", T0, 3600.0).await;
+    let job = r
+        .bridge
+        .dispatch_mcp_proof(mcp_dispatch_input(
+            node,
+            "by trivial",
+            "Ada:1",
+            "Ada",
+            Some(lease.lease_epoch),
+            Some("final"),
+            true,
+            T0 + 1.0,
+        ))
+        .await
+        .unwrap();
+    assert!(job.pending);
+    r.api.set_completed("passed", true, None);
+    (job.job_id, lease.lease_expires_at)
+}
+
+async fn assert_expired_proof(r: &BridgeRig, job_id: &str, deadline: f64) {
+    let job = r.repo.get_external_job(job_id).await.unwrap().unwrap();
+    assert!(!job.pending);
+    assert!(job.updated_at >= deadline);
+    let result: Value = serde_json::from_str(job.result_json.as_deref().unwrap()).unwrap();
+    assert_eq!(result["execution_class"], "LEASE_CONFLICT");
+    assert_eq!(result["verified"], false);
+    let row: (String, Option<String>, String, Option<f64>, i64) = sqlx::query_as(
+        "SELECT n.status, n.verified_body, s.outcome, s.ended_at,
+                (SELECT count(*) FROM submission_receipts WHERE node_id = $1)
+         FROM nodes n JOIN contribution_sessions s USING (node_id, lease_epoch)
+         WHERE n.node_id = $1",
+    )
+    .bind(&job.node_id)
+    .fetch_one(r.pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(row, ("LEASED".into(), None, "ACTIVE".into(), None, 0));
+}
+
+#[tokio::test]
+async fn proof_lease_expires_while_waiting_for_verifier() {
+    let Some(r) = rig().await else { return };
+    let (job_id, deadline) = queued_proof(&r, "late-verdict").await;
+    let mut slow = r.api.clone();
+    slow.poll_delay = Duration::from_millis(120);
+    let bridge = ExternalVerifierBridge::new(r.repo.clone(), Arc::new(slow));
+    bridge
+        .poll_mcp_job(&job_id, deadline - 0.03)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_expired_proof(&r, &job_id, deadline).await;
+    r.finish().await;
+}
+
+#[tokio::test]
+async fn proof_settlement_checks_time_and_renewal_after_node_lock() {
+    let Some(r) = rig().await else { return };
+    for (node, renew) in [("late-lock", false), ("renewed", true)] {
+        let (job_id, deadline) = queued_proof(&r, node).await;
+        let pending = r.repo.get_external_job(&job_id).await.unwrap().unwrap();
+        let mut holder = r.pool.begin_read_write().await.unwrap();
+        sqlx::query("SELECT 1 FROM nodes WHERE node_id = $1 FOR UPDATE")
+            .bind(node)
+            .fetch_one(&mut *holder)
+            .await
+            .unwrap();
+        if renew {
+            // A same-epoch renewal is in flight before polling. It becomes
+            // visible to the blocked settlement only when the row unlocks.
+            sqlx::query("UPDATE nodes SET lease_expires_at = $2 WHERE node_id = $1")
+                .bind(node)
+                .bind(deadline + 600.0)
+                .execute(&mut *holder)
+                .await
+                .unwrap();
+        }
+        let release = async {
+            loop {
+                let waiting: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT FROM pg_locks
+                     WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+                )
+                .fetch_one(&mut *holder)
+                .await
+                .unwrap();
+                if waiting {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            holder.commit().await.unwrap();
+        };
+        // Start the repository clock directly to isolate the lock wait from
+        // the time spent fetching the job or contacting the verifier.
+        let now = deadline - 0.03;
+        let req = commit_req_for_job(&pending, now);
+        let settle = r.repo.commit_verified_proof_and_complete_job(
+            &req,
+            &job_id,
+            &pending.submission_id,
+            Some("w-test-1"),
+            now,
+        );
+        let (result, unlock) = tokio::join!(
+            settle,
+            tokio::time::timeout(Duration::from_secs(5), release)
+        );
+        unlock.expect("proof settlement did not wait for the node lock");
+        let job = result.unwrap();
+        if !renew {
+            assert_expired_proof(&r, &job_id, deadline).await;
+            continue;
+        }
+        assert!(!job.pending);
+        assert!((deadline..deadline + 600.0).contains(&job.updated_at));
+        let replay = r
+            .repo
+            .commit_verified_proof(&commit_req_for_job(&job, deadline + 700.0))
+            .await
+            .unwrap();
+        assert!(replay.replayed);
+        assert_eq!(replay.status, "VERIFIED");
+        let again = r
+            .bridge
+            .poll_mcp_job(&job_id, deadline + 700.0)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(again.result_json, job.result_json);
+        let row: (String, f64, i64) = sqlx::query_as(
+            "SELECT outcome, ended_at, (SELECT count(*) FROM submission_receipts WHERE node_id = $1)
+             FROM contribution_sessions WHERE node_id = $1",
+        )
+        .bind(node)
+        .fetch_one(r.pool.pool())
+        .await
+        .unwrap();
+        assert_eq!(row, ("VERIFIED".into(), job.updated_at, 1));
+    }
+    r.finish().await;
 }
 
 #[tokio::test]
@@ -1046,6 +1203,93 @@ async fn mcp_implicit_submission_dedup_retryable_resubmission_budget_and_abort()
         "abort_reserved_external_job rolls back verify_attempts_used"
     );
 
+    r.finish().await;
+}
+
+#[tokio::test]
+async fn implicit_draft_retries_share_one_job_and_charge_after_each_environment_fault() {
+    let Some(r) = rig().await else {
+        return;
+    };
+    r.task("t-retry").await;
+    r.open_node("t-retry", "n-retry").await;
+    let lease = r.claim("n-retry", "Ada:1", "Ada", T0, 600.0).await;
+    sqlx::query("UPDATE nodes SET max_verify_attempts = 2 WHERE node_id = 'n-retry'")
+        .execute(r.pool.pool())
+        .await
+        .unwrap();
+
+    let service = r.mcp_service();
+    let ada = prover_session("Ada", "1");
+    let mut args = mcp_submit_args("n-retry", "Ada:1", "by decide", None, None);
+    args["mode"] = json!("draft");
+    // The same clock value for all attempts rules out timestamp-based ordering.
+    let submit = || mcp_call_tool(&service, &ada, "submit_proof", args.clone(), T0 + 1.0);
+    let mut current = assert_tool_ok_json(&submit().await);
+    for round in 1..=2 {
+        r.api
+            .set_draft_completed("infra_fault", Some("environment"), "offline");
+        let settled = r
+            .bridge
+            .poll_mcp_job(current["job_id"].as_str().unwrap(), T0 + 1.0)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!settled.pending);
+        assert_eq!(r.verify_attempts_used("n-retry").await, 0);
+        *r.api.poll_result.lock().unwrap() = TrustedJobStatus::Pending {
+            state: "queued".into(),
+        };
+        let (a, b, c) = tokio::join!(submit(), submit(), submit());
+        let retry = assert_tool_ok_json(&a);
+        assert_ne!(retry["job_id"], current["job_id"]);
+        assert_ne!(retry["submission_id"], current["submission_id"]);
+        for reply in [b, c, submit().await] {
+            let replay = assert_tool_ok_json(&reply);
+            assert_eq!(replay["job_id"], retry["job_id"]);
+            assert_eq!(replay["submission_id"], retry["submission_id"]);
+            assert_eq!(replay["pending"], true);
+        }
+        assert_eq!(r.api.enqueue_count(), round + 1);
+        assert_eq!(r.job_count_for_node("n-retry").await, (round + 1) as i64);
+        assert_eq!(r.verify_attempts_used("n-retry").await, 1);
+        current = retry;
+        if round == 1 {
+            // Emulate an in-flight random retry ID issued by a pre-upgrade Host.
+            sqlx::query(
+                "UPDATE external_verification_jobs SET submission_id = 'auto_000000000000000000000001'
+                 WHERE job_id = $1",
+            )
+            .bind(current["job_id"].as_str().unwrap())
+            .execute(r.pool.pool())
+            .await
+            .unwrap();
+            let legacy = assert_tool_ok_json(&submit().await);
+            assert_eq!(legacy["job_id"], current["job_id"]);
+            assert_eq!(r.api.enqueue_count(), 2);
+            current = legacy;
+        }
+    }
+
+    // The same payload with a distinct explicit key remains a separate request.
+    let mut explicit = args.clone();
+    explicit["lease_epoch"] = json!(lease.lease_epoch);
+    explicit["submission_id"] = json!("caller-selected");
+    let independent = assert_tool_ok_json(
+        &mcp_call_tool(&service, &ada, "submit_proof", explicit, T0 + 2.0).await,
+    );
+    assert_ne!(independent["job_id"], current["job_id"]);
+    assert_eq!(r.verify_attempts_used("n-retry").await, 2);
+    r.api.set_draft_completed("failed", None, "type mismatch");
+    for _ in 0..2 {
+        let rejected = assert_tool_ok_json(&submit().await);
+        assert_eq!(rejected["job_id"], current["job_id"]);
+        assert_eq!(rejected["pending"], false);
+        assert_eq!(rejected["result"]["retryable"], false);
+    }
+    assert_eq!(r.api.enqueue_count(), 4);
+    assert_eq!(r.job_count_for_node("n-retry").await, 4);
+    assert_eq!(r.verify_attempts_used("n-retry").await, 2);
     r.finish().await;
 }
 

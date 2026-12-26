@@ -26,7 +26,7 @@ pub type SkeletonEligibility<'a> = dyn Fn(&SkeletonHoleReceipt) -> bool + Send +
 pub use nodes::{McpProverRepository, McpReadRepository, NodeWriteRepository};
 pub use planner::{PlannerWriteRepository, RuntimeSettingsRepository};
 use pm_domain::*;
-pub use projects::ProjectRepository;
+pub use projects::{ProjectRepository, ProjectRunnerPreflight};
 use rows::DecodeRow;
 use sqlx::{postgres::PgArguments, query::Query, PgConnection, Postgres};
 pub use tasks::{TaskCreditRow, TaskRepository};
@@ -37,6 +37,7 @@ pub struct PgRepositories {
     pub(crate) notify_channel: String,
     live_cache: std::sync::Arc<live_cache::LiveCache>,
     contribution_rollups: ContributionRollups,
+    runner_preflight: Option<std::sync::Arc<dyn ProjectRunnerPreflight>>,
 }
 impl PgRepositories {
     pub fn new(pool: PgPoolHandle) -> Self {
@@ -45,6 +46,7 @@ impl PgRepositories {
             notify_channel: QUEUE_NOTIFY_CHANNEL.to_string(),
             live_cache: Default::default(),
             contribution_rollups: Default::default(),
+            runner_preflight: None,
         }
     }
     pub fn with_notify_channel(mut self, channel: impl Into<String>) -> Self {
@@ -53,6 +55,11 @@ impl PgRepositories {
     }
     pub fn with_contribution_rollups(mut self, approvals: ContributionRollups) -> Self {
         self.contribution_rollups = approvals;
+        self
+    }
+
+    pub fn with_runner_preflight(mut self, policy: impl ProjectRunnerPreflight + 'static) -> Self {
+        self.runner_preflight = Some(std::sync::Arc::new(policy));
         self
     }
 }

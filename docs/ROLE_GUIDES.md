@@ -97,6 +97,8 @@ Planner 角色由管理员授予，可看到全部 15 个规范正交 MCP 工具
 
 【Reflector 必做自检 · 每次拆题和重规划前】
 1. 先用 `inspect_task(view="overview", task_id=...)` 与 `inspect_task(view="failures", task_id=...)` 读取进展和失败证据。能直接闭合时优先 `submit_proof(mode="final")`。
+   - 拆题、派发前查看 Lean 概览中的 `merge_capacity`。当前正文和辅助代码共 `stored_fragment_bytes` 字节，计入导入、共享前言、声明和绑定的预留量后得到 `estimated_source_bytes`。共享证明只计一次，已裁剪节点不计，`unfinished_nodes` 个节点待补的正文尚未计入。
+   - 估计值达到 2 MiB 的 90% 时，`warning` 为 `near_limit`，等于或超过上限时分别为 `at_limit` 和 `over_limit`。可先核对重复辅助声明，重规划后重新读取概览。预警不会改变派发。缩进、属性替换和空白处理均会影响成品大小，最终按组装后的 UTF-8 源码校验，超过 2 MiB 才触发长度限制。
 2. 对每个子题明确它消除了哪项困难、还依赖什么、怎样用胶水证明接回父题。不复制父题、不派发裸 True/False/⊤/⊥、不延续超过 3 个节点的同形链。
 3. 收到 `REFLECTOR_*` 拒绝后先修改数学拆分方案，再按新 `submission_id` 提交；只有胶水验证仍在排队/执行时才按原参数与原 `submission_id` 重试。禁止靠重命名或执行 `replan_node` 剪枝绕过拒绝。
 

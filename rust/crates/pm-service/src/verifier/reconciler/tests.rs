@@ -16,6 +16,7 @@ struct MemState {
     committed_nodes: Vec<String>,
     committed_decomps: Vec<CommitDecompositionRequest>,
     touched_jobs: Vec<String>,
+    replan_resends: HashMap<String, f64>,
     aborted_jobs: Vec<String>,
     deliveries: Vec<DeliveryVerificationCandidate>,
     delivery_outcomes: HashMap<(String, String), (String, String)>,
@@ -243,6 +244,28 @@ impl ExternalVerifierRepository for MemRepo {
         }
         state.touched_jobs.push(job_id.to_owned());
         Ok(())
+    }
+
+    async fn claim_replan_resend(
+        &self,
+        job: &ExternalVerificationJobRecord,
+        now: f64,
+        cutoff: f64,
+    ) -> Result<bool, DataError> {
+        let mut state = self.0.lock().unwrap();
+        let current = &state.jobs[&job.job_id];
+        if !current.pending || !current.verifier_request_id.starts_with("pending-") {
+            return Ok(false);
+        }
+        let last = state
+            .replan_resends
+            .entry(job.job_id.clone())
+            .or_insert(job.created_at);
+        if *last >= cutoff {
+            return Ok(false);
+        }
+        *last = now;
+        Ok(true)
     }
 
     async fn complete_external_job(
@@ -477,9 +500,11 @@ impl ExternalVerifierRepository for MemRepo {
                         || (d.dispatch_state == "pending_dispatch"
                             && build_tier.is_none_or(|tier| d.work_spec["build_tier"] == tier)
                             && d.bench_enabled
-                            && d.review_status == "pending"
                             && d.work_version == d.current_work_version
-                            && matches!(d.work_status.as_str(), "SUBMITTED" | "ACCEPTED")))
+                            && matches!(
+                                (d.review_status.as_str(), d.work_status.as_str()),
+                                ("pending", "SUBMITTED") | ("accepted", "ACCEPTED")
+                            )))
             })
             .cloned()
             .collect())
@@ -796,7 +821,60 @@ async fn implicit_retryable_failure_allows_clean_resubmission_and_404_terminates
         .unwrap();
     assert_ne!(retry.job_id, first.job_id);
     assert!(retry.pending);
+    let replay = bridge
+        .dispatch_mcp_proof(sample_dispatch("submit_proof", None, &"d".repeat(64)))
+        .await
+        .unwrap();
+    assert_eq!(replay.job_id, retry.job_id);
     assert_eq!(api.trusted_enqueues.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn implicit_draft_reuses_the_latest_retry_across_restarts_and_rechecks_access() {
+    let repo = MemRepo::default();
+    repo.0.lock().unwrap().leaf = Some(LeafVerificationContext {
+        max_verify_attempts: Some(1),
+        ..sample_leaf()
+    });
+    let api = FakeApi::new(true, Ok(TrustedJobStatus::Exhausted));
+    let bridge = ExternalVerifierBridge::new(repo.clone(), api.clone());
+    let input = sample_dispatch("verify_draft", None, &"e".repeat(64));
+    let mut current = bridge.dispatch_mcp_proof(input.clone()).await.unwrap();
+    for _ in 0..2 {
+        let failed = bridge
+            .poll_mcp_job(&current.job_id, 100.0)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!failed.pending);
+        let retry = bridge.dispatch_mcp_proof(input.clone()).await.unwrap();
+        assert_ne!(retry.job_id, current.job_id);
+        current = retry;
+    }
+    *api.trusted_status.lock().unwrap() = Ok(TrustedJobStatus::Pending {
+        state: "queued".into(),
+    });
+    let restarted = ExternalVerifierBridge::new(repo.clone(), api.clone());
+    let replay = restarted.dispatch_mcp_proof(input.clone()).await.unwrap();
+    assert_eq!(replay.job_id, current.job_id);
+    assert_eq!(replay.submission_id, current.submission_id);
+    assert_eq!(api.trusted_enqueues.lock().unwrap().len(), 3);
+
+    // Passing the first job's visibility check does not authorize a later one.
+    repo.0
+        .lock()
+        .unwrap()
+        .jobs
+        .get_mut(&current.job_id)
+        .unwrap()
+        .authenticated_member = Some("other".into());
+    assert!(matches!(
+        restarted.dispatch_mcp_proof(input).await,
+        Err(DomainError::Forbidden(_))
+    ));
+    let state = repo.0.lock().unwrap();
+    assert_eq!(state.jobs.len(), 3);
+    assert_eq!(state.leaf.as_ref().unwrap().verify_attempts_used, 1);
 }
 
 #[tokio::test]
@@ -924,6 +1002,15 @@ async fn verify_draft_routes_through_unified_l1_draft_and_never_commits() {
 
 #[tokio::test]
 async fn v4_delivery_reconciler_anchors_work_spec_skips_stale_and_defers_with_rotation() {
+    reconcile_delivery_after_outage(false).await;
+}
+
+#[tokio::test]
+async fn v4_delivery_accepted_during_outage_dispatches_once_after_recovery() {
+    reconcile_delivery_after_outage(true).await;
+}
+
+async fn reconcile_delivery_after_outage(accept_during_outage: bool) {
     let spec = json!({
         "frozen_statement": "theorem demo : 2 + 2 = 4",
         "imports": ["Init"],
@@ -1010,6 +1097,19 @@ async fn v4_delivery_reconciler_anchors_work_spec_skips_stale_and_defers_with_ro
         vec![("alpha".into(), "del-1".into())]
     );
 
+    // Manual review finishes during the outage, before the first successful enqueue.
+    if accept_during_outage {
+        let mut state = repo.0.lock().unwrap();
+        let delivery = state
+            .deliveries
+            .iter_mut()
+            .find(|d| d.delivery_id == "del-1")
+            .unwrap();
+        assert_eq!(delivery.dispatch_state, "pending_dispatch");
+        delivery.review_status = "accepted".into();
+        delivery.work_status = "ACCEPTED".into();
+    }
+
     // Once verifier recovers, pass 1 dispatches valid delivery, pass 2 marks verified.
     let up_api = FakeApi::new(
         true,
@@ -1021,9 +1121,11 @@ async fn v4_delivery_reconciler_anchors_work_spec_skips_stale_and_defers_with_ro
             receipt_json: json!({"outcome":"passed","trusted":true}),
         }),
     );
-    let bridge_up = ExternalVerifierBridge::new(repo.clone(), up_api);
+    let bridge_up = ExternalVerifierBridge::new(repo.clone(), up_api.clone());
     assert_eq!(bridge_up.reconcile_delivery_verifications().await, 1);
     assert_eq!(bridge_up.reconcile_delivery_verifications().await, 1);
+    assert_eq!(bridge_up.reconcile_delivery_verifications().await, 0);
+    assert_eq!(up_api.trusted_enqueues.lock().unwrap().len(), 1);
     assert_eq!(
         repo.0
             .lock()
@@ -1430,6 +1532,40 @@ async fn decomposition_rejects_broken_glue_with_diagnostics_without_committing()
         repo.0.lock().unwrap().leaf.as_ref().unwrap().status,
         "LEASED"
     );
+}
+
+#[tokio::test]
+async fn implicit_refinement_replays_the_successful_retry_after_parent_settlement() {
+    let repo = MemRepo::default();
+    repo.0.lock().unwrap().leaf = Some(sample_leaf());
+    let api = FakeApi::new(true, Ok(TrustedJobStatus::Exhausted));
+    let bridge = ExternalVerifierBridge::new(repo.clone(), api.clone())
+        .with_glue_inline_wait(Duration::ZERO);
+    let input = sample_decomp_input("submit_refinement", None, &"f".repeat(64));
+    let err = bridge
+        .dispatch_mcp_decomposition(input.clone())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, DomainError::ServiceUnavailable(ref m) if m.contains("infrastructure")));
+    *api.trusted_status.lock().unwrap() = Ok(TrustedJobStatus::Completed {
+        outcome: "passed".into(),
+        trusted: true,
+        failure_class: None,
+        verified: true,
+        receipt_json: json!({"outcome": "passed", "trusted": true}),
+    });
+    for replayed in [false, true] {
+        let result = bridge
+            .dispatch_mcp_decomposition(input.clone())
+            .await
+            .unwrap();
+        let McpDecompositionOutcome::Committed(outcome) = result else {
+            panic!("expected committed outcome, got {result:?}");
+        };
+        assert_eq!(outcome.replayed, replayed);
+    }
+    assert_eq!(api.trusted_enqueues.lock().unwrap().len(), 2);
+    assert_eq!(repo.0.lock().unwrap().committed_decomps.len(), 1);
 }
 
 #[tokio::test]

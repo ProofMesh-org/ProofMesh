@@ -247,7 +247,16 @@ pub struct DispatchNodeRow {
     pub version: i32,
     pub dispatch_paused: bool,
     pub has_checkpoint: bool,
+    /// Claims only test child presence. Previews carry the ordered IDs below.
+    #[serde(default)]
+    pub has_unlisted_shared_children: bool,
     pub shared_children: Vec<String>,
+}
+
+impl DispatchNodeRow {
+    pub fn has_active_shared_children(&self) -> bool {
+        self.has_unlisted_shared_children || !self.shared_children.is_empty()
+    }
 }
 
 /// One skeleton-hole receipt of a task (#416 E dispatch): the retired

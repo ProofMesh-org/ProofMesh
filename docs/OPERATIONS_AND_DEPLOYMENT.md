@@ -108,6 +108,34 @@ jq -s 'group_by([.pm_route,.pm_encoding]) | map({
   - **隐式 `submission_id`（调用方未传时）**：Host 按 `auto_<request_digest[..24]>` 去重在途或不可重试终态；若前一次尝试以可重试基础设施故障（`ok: false` 且 `retryable: true`）结束，只要当前租约与 `max_verify_attempts` 预算仍有效，再次同参数提交会自动分配新 ID 重新入队。
 - **断线恢复建议**：客户端应在首次提交时显式传入 `lease_epoch` 与 `submission_id`；连接中断后先用 `get_verification_job` 按 `(operation, node_id, lease_epoch, submission_id)` 做无副作用只读回查，确认状态后再决定是否换新 `submission_id` 重试。
 
+### MCP 外部验证作业的容量与恢复
+
+[作业容量查询](sql/external-verification-storage.sql)只读扫描 `external_verification_jobs` 全表。优先在隔离恢复库或只读副本按需运行，避免接入请求链和高频采集。以下示例从仓库根目录执行，假设 [PG16 恢复服务](host-rollback.md)已指向目标库及正确的 Host schema。
+
+```sh
+psql -X -v ON_ERROR_STOP=1 --dbname=service=proofmesh-restore \
+  -c 'BEGIN READ ONLY' -c 'SET LOCAL statement_timeout = 30000' \
+  -f docs/sql/external-verification-storage.sql -c 'ROLLBACK'
+```
+
+按 `operation`、`status`、`pending` 和创建年龄分别统计。以事务开始时间 `as_of` 为准，`created_days_ago` 为 0 表示不足 24 小时，1 表示满 24 小时且不足 48 小时，负值提示未来时间。每组的 `latest_update_days_ago` 取最近一次更新，轮询或结算均可改变它。两者都无法说明读取频率。`jobs_with_result` 仅计非空结果，不代表验证成功。输入、请求、结果分别汇总 `pg_column_size`，另列最大单份输入。结果全为 NULL 时结果字节为 0。列字节受存储压缩影响，无法直接推算表、索引、备份大小或可回收空间。
+
+**保留边界**。现行路径不按年龄淘汰作业，`DONE` 也保留完整记录。
+
+| 用途 | 需要保留的关联与内容 |
+| --- | --- |
+| 派发、重启和迟到回执 | 未决作业保留完整 `payload_json`、`verifier_target`、`verifier_request_id`、`verifier_request_json`、任务与节点标识、版本、租约代次和时间。拆解可能整体切换计划，须一并恢复当前请求与对应输入。 |
+| 归属、去重和历史查询 | 保留 `job_id`、六元组 `(operation, member_id, agent_id, node_id, lease_epoch, submission_id)`、`authenticated_member`、`instance_session`、`explicit_submission`、`request_digest`、状态、待决标志和 `result_json`。同时保留已有 `submission_receipts`。草稿没有独立提交回执，不能仅靠回执表恢复。 |
+| 申诉和重验 | 已结算输入与验证请求可作为后续分层评估对象。摘要不能还原正文或拆解计划。保留同一快照的任务、节点、作业、提交回执和 `verifications` 等关联记录。节点事件归档无法替代全库备份。 |
+
+**隔离恢复验收**。按[回滚手册](host-rollback.md)恢复到独立空库，隔离真实派发和后台写入。先核对迁移清单、按状态及操作汇总的条数和受控样本的原文、请求、摘要及结果。恢复时间会改变年龄分组，重写可能改变列字节。再用合成作业检查以下行为。
+
+1. 按原提交键只读回查，按编号核对已完成作业。原身份同键同内容重放返回相同结果，换内容冲突，跨成员或不匹配的实例无法读取。按编号查询未决作业可能触发对账，只在隔离验证器下测试。
+2. 模拟未决请求重启、拆解计划替换和晚到结果。旧请求不能覆盖新计划，重复完成不能改写结果、重复扣退预算或增加验证记录。核对有回执的正式提交和无回执的草稿。
+3. [队列回归](../rust/crates/pm-data/tests/pg_queue_integration/external_job_storage.rs)覆盖大小输入、窗口边界、提交回执和迟到重放。仅在一次性 PG16 测试库设置 `PROOFMESH_DATABASE_URL` 和 `PROOFMESH_REQUIRE_PG_TEST=1`，运行 `cargo test --locked --manifest-path rust/Cargo.toml -p pm-data --test pg_queue_integration external_job_storage`。
+
+另行评估冷热分层前，按操作和年龄测量实际回读，明确申诉与保留期限，演练冷存校验、取回、失败回退及删除联动。作业表对节点和任务有级联外键，其他关联表可能阻止删除。应在合成库验证合法删除后无孤立副本，拒绝删除时仍可回查。未通过这些检查时保留现有数据。
+
 ### Caddy 切流与回滚
 
 ```sh
@@ -165,6 +193,7 @@ SSH_TARGET=proofmesh-staging bash scripts/manual_deploy_staging.sh \
 - 切换至独立适配器时，须从 `/etc/proofmesh/pm-host.env` 清理已退役的 `*GOLDBACH*` 与 `PROOFMESH_REPORT_SECRET` 环境变量，并移除 `goldbach-ops` / `sync-health` / `reflux-congestion` / `task-breaker` 能力名（滚动升级期间 Host 会告警忽略）。
 - 已退役的 `/api/goldbach/{sync-health,reflux-congestion,task-breaker}`、`/api/admin/goldbach*` 与 `/api/tasks/{task_id}/certificate` 均由 `pm-host` 返回 `404 route_retired` 并指引使用独立 `ProofMesh-Adapter-Goldbach`；通用贡献署名接口 `GET /api/tasks/{task_id}/credits` 保留于 `planner` 能力组（详见[Host 配置参考](HOST_CONFIG_REFERENCE.md)）。
 - **纯 Rust Host 整题预检**：启用 Host 后台任务与可信外部 Lean Verifier 后，Host 自动对处于 `ACTIVE`、`merge_version > 0` 且节点全部已验证/已拆分/已剪枝的 Lean 任务（单文件上限 2 MiB）执行整文件预检。成功通过的回执在同一事务写入 `merged_source` 并置位 `PREFLIGHT_PASSED`；`proof_rejected` 记为 `MERGE_FAILED`；`infra_fault` / `not_run` / 通信中断则保留 `ACTIVE` 并按任务版本退避重试。外部适配器按公开任务与交付契约回读预检结果并在提交前复核可用源码。
+  - 合并读取预算为 **16 MiB**，估算任务文本、未裁剪节点所用的正文和辅助代码、导入、依赖及图结构开销。成品源码仍限 2 MiB。遇到 `whole-task merge input deferred` 时，Host 保留任务状态，游标继续前进。`task_merge_retries.generation` 的 `:load:<merge_version>:<原因>` 后缀区分超预算（`budget`）、解码失败（`decode`）和读取错误（`read`）。同代次按 `retry_at` 在 60 秒后可再次入选。超预算时应检查大段重复的辅助代码并重规划，升代后无需等待旧期限。
 - **内部分数账本的角色隔离（`#507`，DBA 手动执行）**：迁移后由 DBA 以 owner/超级用户执行 [507-internal-score-ledger-roles.sql](sql/507-internal-score-ledger-roles.sql)（替换 `schema`、`runtime`、`owner` 变量），将运行角色对 `internal_score_events` 收紧为 `SELECT, INSERT` 并回收对 `schema_migrations` 的写权限。`pm-service` 内置的 `pm-contribution` 计分工具仍可通过 `cargo build --locked --release --manifest-path rust/Cargo.toml -p pm-service --bin pm-contribution` 构建。
 - **节点事件离线归档**：`pm-host` 本地持久化检查点归档（`PROOFMESH_ARCHIVE_DIR`）与只读回放（`--replay-events` / `--archive-capacity`）见[节点事件归档](NODE_EVENT_ARCHIVE.md)与[离线档案排查](OFFLINE_ARCHIVE_INVESTIGATION.md)。
 

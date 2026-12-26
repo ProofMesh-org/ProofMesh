@@ -171,6 +171,26 @@ fn optional_string_list(args: &Value, key: &str) -> Result<Vec<String>, DomainEr
     }
 }
 
+fn parse_dispatch_input(
+    args: &Value,
+    require_release_epoch: bool,
+) -> Result<SetNodeDispatchInput, DomainError> {
+    let paused = optional_bool(args, "paused")?
+        .ok_or_else(|| DomainError::BadRequest("paused must be a boolean".into()))?;
+    let force_release = optional_bool(args, "force_release")?.unwrap_or(false);
+    Ok(SetNodeDispatchInput {
+        node_ids: optional_string_list(args, "node_ids")?,
+        paused,
+        reason: optional_string(args, "reason")?.unwrap_or_default(),
+        category: optional_string(args, "category")?.unwrap_or_else(|| "MANUAL".into()),
+        force_release,
+        expected_lease_epoch: crate::planner::expected_release_epoch(
+            args.get("expected_lease_epoch"),
+            require_release_epoch && paused && force_release,
+        )?,
+    })
+}
+
 /// The wire format also accepts JSON numbers and booleans from native clients.
 fn dispatch_query(args: &Value) -> Result<crate::dispatch::DispatchQuery, DomainError> {
     let limit = match args.get("limit") {
@@ -520,15 +540,7 @@ where
                 ))
             }
             "set_node_dispatch" => {
-                let input = SetNodeDispatchInput {
-                    node_ids: optional_string_list(args, "node_ids")?,
-                    paused: optional_bool(args, "paused")?.ok_or_else(|| {
-                        DomainError::BadRequest("paused must be a boolean".into())
-                    })?,
-                    reason: optional_string(args, "reason")?.unwrap_or_default(),
-                    category: optional_string(args, "category")?.unwrap_or_else(|| "MANUAL".into()),
-                    force_release: optional_bool(args, "force_release")?.unwrap_or(false),
-                };
+                let input = parse_dispatch_input(args, session.require_release_epoch)?;
                 Ok(json!(
                     crate::planner::PlannerWriteService::new(self.repo.clone())
                         .set_node_dispatch(&actor(session), input, now)
@@ -543,6 +555,10 @@ where
                         optional_string(args, "reason")?
                             .unwrap_or_default()
                             .as_str(),
+                        crate::planner::expected_release_epoch(
+                            args.get("expected_lease_epoch"),
+                            session.require_release_epoch,
+                        )?,
                         now
                     )
                     .await?
@@ -585,6 +601,13 @@ where
                         || has_non_empty_list("keep_children")
                         || has_non_empty_list("shared_child_ids"));
                 if has_decomp_payload {
+                    if args.get("operation_id").is_some() || args.get("expected_version").is_some()
+                    {
+                        return Err(DomainError::BadRequest(
+                            "operation_id and expected_version only apply to bare replan resets"
+                                .into(),
+                        ));
+                    }
                     let keep_children = optional_str_list(args, "keep_children")?;
                     let shared_child_ids = optional_str_list(args, "shared_child_ids")?;
                     let children = parse_optional_child_specs(args)?;
@@ -605,7 +628,17 @@ where
                         .await?)
                 } else {
                     let req = parse_reset_replan_request(node_id, args, now)?;
-                    Ok(json!(self.repo.replan_node(&actor(session), &req).await?))
+                    let (operation_id, expected_version) = parse_reset_options(args)?;
+                    Ok(json!(
+                        self.repo
+                            .replan_node_with_options(
+                                &actor(session),
+                                &req,
+                                operation_id,
+                                expected_version,
+                            )
+                            .await?
+                    ))
                 }
             }
             "review_count_counterexample" => {
@@ -699,6 +732,26 @@ mod claim_query_tests {
     }
 }
 
+fn parse_reset_options(args: &Value) -> Result<(Option<&str>, Option<i32>), DomainError> {
+    // Explicit null must not silently downgrade a guarded reset to a legacy one.
+    let operation_id = args
+        .get("operation_id")
+        .map(|_| required(args, "operation_id"))
+        .transpose()?;
+    let expected_version = args
+        .get("expected_version")
+        .map(|v| {
+            v.as_i64()
+                .and_then(|n| i32::try_from(n).ok())
+                .filter(|n| *n > 0)
+                .ok_or_else(|| {
+                    DomainError::BadRequest("expected_version must be a positive integer".into())
+                })
+        })
+        .transpose()?;
+    Ok((operation_id, expected_version))
+}
+
 fn parse_reset_replan_request(
     node_id: &str,
     args: &Value,
@@ -773,6 +826,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn browser_pause_only_requires_epoch_when_releasing() {
+        let mut args = json!({"node_ids":["n"], "paused":true});
+        assert_eq!(
+            parse_dispatch_input(&args, true)
+                .unwrap()
+                .expected_lease_epoch,
+            None
+        );
+        args["force_release"] = json!(true);
+        assert!(matches!(
+            parse_dispatch_input(&args, true),
+            Err(DomainError::Conflict(_))
+        ));
+        assert_eq!(
+            parse_dispatch_input(&args, false)
+                .unwrap()
+                .expected_lease_epoch,
+            None
+        );
+        args["expected_lease_epoch"] = Value::Null;
+        assert!(matches!(
+            parse_dispatch_input(&args, false),
+            Err(DomainError::BadRequest(_))
+        ));
+        args["expected_lease_epoch"] = json!(7);
+        assert_eq!(
+            parse_dispatch_input(&args, true)
+                .unwrap()
+                .expected_lease_epoch,
+            Some(7)
+        );
+    }
+
+    #[test]
     fn parse_reset_replan_enforces_typed_guards_before_storage() {
         let ok = parse_reset_replan_request(" n1 ", &json!({ "node_id": " n1 " }), 50.0).unwrap();
         assert_eq!(ok.node_id, "n1");
@@ -798,6 +885,30 @@ mod tests {
             parse_reset_replan_request("n1", &json!({ "new_statement": "theorem x : True" }), 50.0),
             Err(DomainError::ServiceUnavailable(_))
         ));
+    }
+
+    #[test]
+    fn reset_options_reject_malformed_guards_without_falling_back_to_legacy() {
+        assert_eq!(parse_reset_options(&json!({})).unwrap(), (None, None));
+        assert_eq!(
+            parse_reset_options(&json!({"operation_id":"r-1","expected_version":1})).unwrap(),
+            (Some("r-1"), Some(1))
+        );
+        for invalid in [
+            json!({"operation_id":null}),
+            json!({"operation_id":4}),
+            json!({"operation_id":" "}),
+            json!({"expected_version":null}),
+            json!({"expected_version":0}),
+            json!({"expected_version":"1"}),
+            json!({"expected_version":1.5}),
+            json!({"expected_version":2147483648_i64}),
+        ] {
+            assert!(matches!(
+                parse_reset_options(&invalid),
+                Err(DomainError::BadRequest(_))
+            ));
+        }
     }
 
     #[test]
