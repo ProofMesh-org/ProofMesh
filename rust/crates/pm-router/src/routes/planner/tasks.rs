@@ -57,6 +57,7 @@ const UPDATE_POLICY_ALLOWED_KEYS: &[&str] = &[
     "exploration_active_limit",
     "exploration_draft_limit",
     "expected_tags",
+    "expected_co_planners",
 ];
 
 pub(super) async fn handle_create_task_inner(state: AppState, request: Request) -> Response {
@@ -275,6 +276,9 @@ pub async fn update_task_policy(
             return ApiError::bad_request("expected_tags requires a tag update").into_response();
         }
     };
+    if map.get("expected_co_planners").is_some_and(Value::is_null) {
+        return ApiError::bad_request("expected_co_planners must be a list").into_response();
+    }
 
     let input = match (|| -> Result<UpdateTaskPolicyInput, ApiError> {
         Ok(UpdateTaskPolicyInput {
@@ -283,6 +287,7 @@ pub async fn update_task_policy(
             tags: optional_string_list(&map, "tags")?,
             expected_tags,
             co_planners: optional_string_list(&map, "co_planners")?,
+            expected_co_planners: optional_string_list(&map, "expected_co_planners")?,
             dispatch_enabled: optional_bool(&map, "dispatch_enabled")?,
             owner_planner,
         })

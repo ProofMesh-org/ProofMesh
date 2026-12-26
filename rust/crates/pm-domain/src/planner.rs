@@ -161,6 +161,7 @@ pub struct UpdateTaskPolicyInput {
     pub tags: Option<Vec<String>>,
     pub expected_tags: Option<Vec<String>>,
     pub co_planners: Option<Vec<String>>,
+    pub expected_co_planners: Option<Vec<String>>,
     pub dispatch_enabled: Option<bool>,
     /// `None` = unchanged, `Some(None)` = clear owner, `Some(Some(id))` = set owner.
     pub owner_planner: Option<Option<String>>,
@@ -174,6 +175,7 @@ pub struct UpdateTaskPolicyDbParams {
     pub tags: Option<Vec<String>>,
     pub expected_tags: Option<Vec<String>>,
     pub co_planners: Option<Vec<String>>,
+    pub expected_co_planners: Option<Vec<String>>,
     pub dispatch_enabled: Option<bool>,
     pub owner_planner: Option<Option<String>>,
 }
