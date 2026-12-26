@@ -358,17 +358,50 @@ install_binary_atomically() {
 verify_running_version() {
     local expected="${1:-}"
     local version
-    version="$(command_version "$CADDY_BIN")"
-    [[ -n "$version" ]] || die "could not read running Caddy version from $CADDY_BIN"
+    version="$(command_version "$CADDY_BIN")" || return 1
+    [[ -n "$version" ]] || {
+        info "ERROR: could not read running Caddy version from $CADDY_BIN" >&2
+        return 1
+    }
     info "Running Caddy version: $version"
     if [[ -n "$expected" ]]; then
-        [[ "$version" == "$expected"* ]] || die "running Caddy version is not $expected: $version"
+        [[ "$version" == "$expected"* ]] || {
+            info "ERROR: running Caddy version is not $expected: $version" >&2
+            return 1
+        }
     fi
+}
+
+verify_systemd_process() {
+    local unit pid live_exe expected_exe
+    if [[ ! "$RESTART_CMD" =~ ^[[:space:]]*systemctl[[:space:]]+restart[[:space:]]+([^[:space:]]+)[[:space:]]*$ ]]; then
+        return 0
+    fi
+    unit="${BASH_REMATCH[1]}"
+    command -v systemctl >/dev/null 2>&1 || return 0
+    [[ -d /proc ]] || return 0
+    pid="$(systemctl show -p MainPID --value "$unit")" || return 1
+    [[ "$pid" =~ ^[1-9][0-9]*$ ]] || {
+        info "ERROR: systemd unit $unit has no valid MainPID: ${pid:-empty}" >&2
+        return 1
+    }
+    live_exe="$(readlink -f "/proc/$pid/exe")" || return 1
+    [[ "$live_exe" != *" (deleted)" ]] || {
+        info "ERROR: systemd unit $unit MainPID $pid executable is deleted: $live_exe" >&2
+        return 1
+    }
+    expected_exe="$(readlink -f "$CADDY_BIN")" || return 1
+    [[ "$live_exe" == "$expected_exe" ]] || {
+        info "ERROR: systemd unit $unit MainPID $pid executable mismatch: expected $expected_exe, got $live_exe" >&2
+        return 1
+    }
+    info "systemd unit $unit MainPID $pid executable: $live_exe"
 }
 
 run_post_checks() {
     local expected_version="${1:-}"
-    verify_running_version "$expected_version"
+    verify_running_version "$expected_version" || return 1
+    verify_systemd_process || return 1
     if [[ -n "$POST_CHECK_CMD" ]]; then
         info "Running post-check command"
         if ! CADDY_BIN="$CADDY_BIN" VERIFY_URL="$VERIFY_URL" bash -c "$POST_CHECK_CMD"; then
@@ -376,35 +409,55 @@ run_post_checks() {
         fi
     fi
     [[ -n "$VERIFY_URL" ]] || return 0
-    command -v curl >/dev/null 2>&1 || die "curl is required for --verify-url"
+    command -v curl >/dev/null 2>&1 || return 1
     local base="$VERIFY_URL"
     base="${base%/}"
     local body="$TMP_DIR/verify-index.html"
     curl_request() {
         local protocol="$1"
         local path="$2"
-        shift 2
-        curl --fail --silent --show-error --max-time 20 "$protocol" "$@" "${base}${path}"
+        local expected_version="$3"
+        local expected_status="$4"
+        local output="$5"
+        local result status version
+        shift 5
+        result="$(curl --silent --show-error --max-time 20 "$protocol" "$@" --output "$output" --write-out '%{http_code} %{http_version}' "${base}${path}")" || return 1
+        status="${result%% *}"
+        version="${result#* }"
+        [[ "$status" == "$expected_status" ]] || {
+            info "ERROR: $protocol $path returned HTTP $status" >&2
+            return 1
+        }
+        [[ "$version" == "$expected_version" ]] || {
+            info "ERROR: $protocol $path negotiated HTTP/$version, expected HTTP/$expected_version" >&2
+            return 1
+        }
     }
     info "Verifying HTTPS HTTP/1.1 root"
-    curl_request --http1.1 / --output "$body"
+    curl_request --http1.1 / 1.1 200 "$body" || return 1
     info "Verifying HTTPS HTTP/2 root"
-    curl_request --http2 / --output /dev/null
+    curl_request --http2 / 2 200 /dev/null || return 1
     for path in /api/runtime '/api/cluster/live?public=1'; do
         info "Verifying HTTP/2 $path"
-        curl_request --http2 "$path" --output /dev/null
+        curl_request --http2 "$path" 2 200 /dev/null || return 1
     done
     info "Verifying read-only MCP initialize"
-    curl_request --http2 /mcp --header 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"proofmesh-caddy-check","version":"1"}}}' --output /dev/null
+    curl_request --http2 /mcp 2 200 /dev/null --header 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"proofmesh-caddy-check","version":"1"}}}' || return 1
     local assets asset
-    assets="$(grep -oE '(src|href)=\"(/assets/[^\"]+)' \"$body\" 2>/dev/null | sed -E 's/^[^=]+=\"//; s/\"$//' | sort -u || true)"
+    if assets="$(grep -oE '(src|href)=\"(/assets/[^\"]+)' "$body" 2>/dev/null | sed -E 's/^[^=]+=\"//; s/\"$//' | sort -u)"; then
+        :
+    else
+        local asset_status=$?
+        [[ "$asset_status" == "1" ]] || return 1
+        assets=""
+    fi
     while IFS= read -r asset; do
         [[ -n "$asset" ]] || continue
         case "$asset" in
             http://*|https://*) continue ;;
         esac
         info "Verifying static asset $asset"
-        curl_request --http2 "$asset" --output /dev/null
+        curl_request --http2 "$asset" 2 200 /dev/null || return 1
     done <<< "$assets"
     info "Post-upgrade HTTP/TLS verification passed"
 }
@@ -460,7 +513,7 @@ run_upgrade() {
         info "Post-upgrade verification failed. Roll back with: $0 --rollback --caddy-bin '$CADDY_BIN' --caddyfile '$CADDYFILE' --backup-dir '$BACKUP_DIR' --restart-cmd '$RESTART_CMD'"
         if ((AUTO_ROLLBACK)); then
             info "--auto-rollback is enabled, restoring the previous Caddy binary"
-            rollback_and_verify
+            rollback_and_verify || return 1
             info "Automatic rollback completed"
         fi
         return 1

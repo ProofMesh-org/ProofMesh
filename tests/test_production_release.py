@@ -2755,7 +2755,7 @@ def _run_caddy_upgrade_tool(
     caddy_bin: Path,
     caddyfile: Path,
     backup_dir: Path,
-    restart_cmd: Path,
+    restart_cmd: Path | str,
     archive: Path | None = None,
     extra_env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
@@ -2781,6 +2781,47 @@ def _run_caddy_upgrade_tool(
     if extra_env:
         environment.update(extra_env)
     return subprocess.run(command, cwd=ROOT, text=True, capture_output=True, env=environment)
+
+
+def _write_fake_curl(path: Path) -> None:
+    path.write_text(
+        """#!/bin/sh
+set -eu
+output=/dev/null
+version=1.1
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --output)
+            output=$2
+            shift 2
+            ;;
+        --http2)
+            version=${FAKE_CURL_HTTP2_VERSION:-2}
+            shift
+            ;;
+        --write-out)
+            shift 2
+            ;;
+        *)
+            shift
+            ;;
+    esac
+done
+if [ "$output" != /dev/null ]; then
+    printf '<html></html>\\n' > "$output"
+fi
+status=${FAKE_CURL_STATUS:-200}
+if [ -n "${FAKE_CURL_STATE_FILE:-}" ]; then
+    if [ -e "$FAKE_CURL_STATE_FILE" ]; then
+        status=${FAKE_CURL_STATUS_AFTER_FIRST:-200}
+    else
+        : > "$FAKE_CURL_STATE_FILE"
+    fi
+fi
+printf '%s %s' "$status" "$version"
+"""
+    )
+    path.chmod(0o755)
 
 
 def _caddy_upgrade_fixture(tmp_path: Path) -> tuple[Path, Path, Path, Path, Path]:
@@ -2953,3 +2994,115 @@ def test_caddy_upgrade_explicit_rollback_restores_exact_previous_binary(tmp_path
     assert caddy_bin.read_bytes() == original
     assert stat.S_IMODE(caddy_bin.stat().st_mode) == original_mode
     assert restart_log.read_text() == "restart\nrestart\n"
+
+
+@pytest.mark.skipif(sys.platform == "win32" or shutil.which("bash") is None, reason="POSIX bash script test")
+def test_caddy_upgrade_verify_url_5xx_fails_and_auto_rolls_back(tmp_path: Path) -> None:
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    _write_fake_curl(fake_bin / "curl")
+    path = f"{fake_bin}:{os.environ['PATH']}"
+
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    caddy_bin, caddyfile, backup_dir, restart_cmd, restart_log = _caddy_upgrade_fixture(plain)
+    archive = _make_caddy_archive(plain)
+    result = _run_caddy_upgrade_tool(
+        ["--upgrade", "--verify-url", "https://example.test"],
+        caddy_bin=caddy_bin,
+        caddyfile=caddyfile,
+        backup_dir=backup_dir,
+        restart_cmd=restart_cmd,
+        archive=archive,
+        extra_env={"PATH": path, "FAKE_CURL_STATUS": "500"},
+    )
+    assert result.returncode != 0
+    assert "v2.11.9" in subprocess.check_output([str(caddy_bin), "version"], text=True)
+    assert restart_log.read_text() == "restart\n"
+
+    automatic = tmp_path / "automatic"
+    automatic.mkdir()
+    caddy_bin, caddyfile, backup_dir, restart_cmd, restart_log = _caddy_upgrade_fixture(automatic)
+    archive = _make_caddy_archive(automatic)
+    state_file = automatic / "curl-state"
+    result = _run_caddy_upgrade_tool(
+        ["--upgrade", "--auto-rollback", "--verify-url", "https://example.test"],
+        caddy_bin=caddy_bin,
+        caddyfile=caddyfile,
+        backup_dir=backup_dir,
+        restart_cmd=restart_cmd,
+        archive=archive,
+        extra_env={
+            "PATH": path,
+            "FAKE_CURL_STATE_FILE": str(state_file),
+            "FAKE_CURL_STATUS": "500",
+            "FAKE_CURL_STATUS_AFTER_FIRST": "200",
+        },
+    )
+    assert result.returncode != 0
+    assert "Automatic rollback completed" in result.stdout
+    assert "v2.11.6" in subprocess.check_output([str(caddy_bin), "version"], text=True)
+    assert restart_log.read_text() == "restart\nrestart\n"
+
+
+@pytest.mark.skipif(sys.platform == "win32" or shutil.which("bash") is None, reason="POSIX bash script test")
+def test_caddy_upgrade_verify_url_rejects_http2_downgrade(tmp_path: Path) -> None:
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    _write_fake_curl(fake_bin / "curl")
+    caddy_bin, caddyfile, backup_dir, restart_cmd, _ = _caddy_upgrade_fixture(tmp_path)
+    archive = _make_caddy_archive(tmp_path)
+
+    result = _run_caddy_upgrade_tool(
+        ["--upgrade", "--verify-url", "https://example.test"],
+        caddy_bin=caddy_bin,
+        caddyfile=caddyfile,
+        backup_dir=backup_dir,
+        restart_cmd=restart_cmd,
+        archive=archive,
+        extra_env={
+            "PATH": f"{fake_bin}:{os.environ['PATH']}",
+            "FAKE_CURL_HTTP2_VERSION": "1.1",
+        },
+    )
+
+    assert result.returncode != 0
+    assert "negotiated HTTP/1.1, expected HTTP/2" in result.stderr
+
+
+@pytest.mark.skipif(sys.platform == "win32" or shutil.which("bash") is None, reason="POSIX bash script test")
+def test_caddy_upgrade_systemd_mainpid_executable_mismatch_fails(tmp_path: Path) -> None:
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    systemctl = fake_bin / "systemctl"
+    systemctl.write_text(
+        """#!/bin/sh
+set -eu
+if [ "$1" = show ]; then
+    printf '%s\\n' "$FAKE_MAINPID"
+fi
+"""
+    )
+    systemctl.chmod(0o755)
+    sleeper = subprocess.Popen(["sleep", "30"])
+    try:
+        caddy_bin, caddyfile, backup_dir, _, _ = _caddy_upgrade_fixture(tmp_path)
+        archive = _make_caddy_archive(tmp_path)
+        result = _run_caddy_upgrade_tool(
+            ["--upgrade"],
+            caddy_bin=caddy_bin,
+            caddyfile=caddyfile,
+            backup_dir=backup_dir,
+            restart_cmd="systemctl restart caddy.service",
+            archive=archive,
+            extra_env={
+                "PATH": f"{fake_bin}:{os.environ['PATH']}",
+                "FAKE_MAINPID": str(sleeper.pid),
+            },
+        )
+    finally:
+        sleeper.terminate()
+        sleeper.wait(timeout=5)
+
+    assert result.returncode != 0
+    assert "executable mismatch" in result.stderr
