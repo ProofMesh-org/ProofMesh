@@ -258,7 +258,7 @@ jobs:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'ProofMesh-org/ProofMesh'
     runs-on: ubuntu-24.04
     environment: production
-    timeout-minutes: 15
+    timeout-minutes: 35
     permissions:
       contents: read
     steps:
@@ -270,14 +270,21 @@ jobs:
         with:
           name: production-host-verifier-lanes
           path: candidate/production-host-verifier-lanes
-      - name: Force-upgrade online unified Verifier Server from verified lanes kit
+      - uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        id: verifier_app
+        continue-on-error: true
+        with:
+          app-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          owner: ProofMesh-org
+          repositories: ProofMesh-Verifier
+          permission-actions: write
+          permission-contents: read
+      - name: Dispatch and await mandatory online Verifier Server force-upgrade
         env:
           GH_TOKEN: ${{ github.token }}
-          VERIFIER_DEPLOY_HOST: ${{ secrets.VERIFIER_PRODUCTION_HOST || secrets.PRODUCTION_HOST }}
-          VERIFIER_DEPLOY_PORT: ${{ secrets.VERIFIER_PRODUCTION_PORT || secrets.PRODUCTION_PORT }}
-          VERIFIER_DEPLOY_USER: ${{ secrets.VERIFIER_PRODUCTION_USER }}
-          VERIFIER_DEPLOY_KEY: ${{ secrets.VERIFIER_PRODUCTION_SSH_KEY }}
-          VERIFIER_KNOWN_HOSTS: ${{ secrets.VERIFIER_PRODUCTION_SSH_KNOWN_HOSTS || secrets.PRODUCTION_SSH_KNOWN_HOSTS }}
+          VERIFIER_DISPATCH_TOKEN: ${{ secrets.VERIFIER_DISPATCH_TOKEN }}
+          VERIFIER_APP_TOKEN: ${{ steps.verifier_app.outputs.token }}
           PRODUCTION_HEALTH_BASE: ${{ vars.PRODUCTION_HEALTH_BASE || 'https://proofmesh.goldbach.tech' }}
         run: bash deploy/production/publish-verifier.sh
 

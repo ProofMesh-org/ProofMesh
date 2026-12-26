@@ -1,10 +1,9 @@
-"""Contract and offline behavioral tests for the decoupled publish pipeline and mandatory Verifier force-upgrade."""
+"""Contract and offline behavioral tests for the decoupled publish pipeline and zero-SSH mandatory Verifier force-upgrade."""
 
 from __future__ import annotations
 
 import os
 import re
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -13,7 +12,7 @@ import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
-linux = pytest.mark.skipif(sys.platform == "win32", reason="Linux bash & readelf runtime")
+linux = pytest.mark.skipif(sys.platform == "win32", reason="Linux bash runtime")
 
 
 def _load_production_workflow() -> dict:
@@ -41,9 +40,16 @@ def test_decoupled_publish_dag_and_least_privilege_isolation():
         assert "github.event_name == 'push'" in job["if"]
         assert "refs/heads/main" in job["if"]
 
-    # Mandatory force-upgrade: publish-verifier must never have continue-on-error or opt-out var.
+    # Mandatory force-upgrade: publish-verifier must never have job-level continue-on-error or opt-out var.
     assert "continue-on-error" not in jobs["publish-verifier"]
     assert "vars." not in jobs["publish-verifier"]["if"]
+
+    # Zero SSH keys in publish-verifier: delegates SSH deployment to ProofMesh-Verifier's own prod-deploy env.
+    verifier_dump = yaml.safe_dump(jobs["publish-verifier"])
+    for forbidden in ("PRODUCTION_SSH_KEY", "VERIFIER_PRODUCTION_SSH_KEY", "DEPLOY_KEY"):
+        assert forbidden not in verifier_dump, f"publish-verifier should not require SSH key {forbidden}"
+    assert "VERIFIER_DISPATCH_TOKEN" in verifier_dump
+    assert "ProofMesh-Verifier" in verifier_dump
 
     # Least privilege: publish-host reads proofmesh-client only; publish-channels writes v3-dist.
     host_app = next(s for s in jobs["publish-host"]["steps"] if s.get("id") == "app")
@@ -77,19 +83,20 @@ def test_decoupled_publish_dag_and_least_privilege_isolation():
                 assert re.fullmatch(r"[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40}", uses), (name, uses)
 
 
-def test_publish_verifier_script_enforces_mandatory_force_upgrade():
+def test_publish_verifier_script_dispatches_zero_ssh_mandatory_force_upgrade():
     script = (ROOT / "deploy/production/publish-verifier.sh").read_text(encoding="utf-8")
-    # Must verify bundle.json & release.json alignment against workbenches-v1.json.
+    # Must verify bundle.json & release.json alignment against workbenches-v1.json and main ancestry.
     assert "pm-verifier-lanes-linux-amd64.tar.gz.sha256" in script
     assert ".engine == $engine and .verifier == $verifier" in script
-    assert "Requesting program interpreter" in script
-    # Must fail closed on missing verifier SSH credentials (no silent skip).
-    assert "VERIFIER_DEPLOY_KEY:?" in script
-    assert "VERIFIER_DEPLOY_USER:?" in script
-    # Must unconditionally deploy (no skip when previous_sha == verifier_sha).
-    assert 'if [[ "$previous_sha" == "$verifier_sha" ]]' not in script
-    assert 'if [ "$previous_sha" = "$verifier_sha" ]' not in script
-    assert '"$verifier_sha" < "$archive"' in script
+    assert "compare/main..." in script
+    # Must fail closed on missing dispatch credential without requiring SSH keys.
+    assert "VERIFIER_DISPATCH_TOKEN" in script
+    assert "ssh " not in script
+    # Must dispatch ProofMesh-Verifier deploy-production.yml unconditionally with correlation_id and wait for success.
+    assert "repos/${verifier_repo}/actions/workflows/${verifier_workflow}/dispatches" in script
+    assert "inputs[target_sha]=${verifier_sha}" in script
+    assert "inputs[correlation_id]=${correlation_id}" in script
+    assert 'if [[ "$conclusion" != "success" ]]' in script
     # Must verify public worker /v1/claim=401 and /v1/stats=404 smoke boundary.
     assert "/v1/claim" in script and '"401"' in script
     assert "/v1/stats" in script and '"404"' in script
@@ -125,7 +132,7 @@ def test_publish_scripts_bash_syntax_and_fail_closed_guards(tmp_path):
     assert bad_phase.returncode == 2
     assert "Unsupported publish phase" in bad_phase.stderr
 
-    # publish-verifier.sh fails closed when VERIFIER_DEPLOY_KEY is unset.
+    # publish-verifier.sh fails closed when neither VERIFIER_DISPATCH_TOKEN nor VERIFIER_APP_TOKEN is set.
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     env = {
         "PATH": os.environ["PATH"],
@@ -134,16 +141,13 @@ def test_publish_scripts_bash_syntax_and_fail_closed_guards(tmp_path):
         "GITHUB_REF": "refs/heads/main",
         "GITHUB_EVENT_NAME": "push",
         "GITHUB_SHA": head,
-        "VERIFIER_DEPLOY_HOST": "proofmesh.goldbach.tech",
-        "VERIFIER_DEPLOY_USER": "verifier-deploy",
-        "VERIFIER_KNOWN_HOSTS": "proofmesh.goldbach.tech ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA",
     }
-    missing_key = subprocess.run(
+    missing_token = subprocess.run(
         ["bash", str(ROOT / "deploy/production/publish-verifier.sh")],
         cwd=ROOT,
         env=env,
         capture_output=True,
         text=True,
     )
-    assert missing_key.returncode != 0
-    assert "VERIFIER_PRODUCTION_SSH_KEY" in missing_key.stderr
+    assert missing_token.returncode != 0
+    assert "VERIFIER_DISPATCH_TOKEN" in missing_token.stderr
