@@ -758,6 +758,7 @@ def test_assets_verify_uses_hosted_v3_client_and_root_redirects(tmp_path, monkey
 
     with HTTPServer(("127.0.0.1", 0), RedirectServer) as server:
         origin = f"http://127.0.0.1:{server.server_port}"
+        state["installer_origin"] = origin
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
@@ -2012,6 +2013,7 @@ def test_staging_smoke_script_matrix():
         "projects": [{"project_id": "demo"}],
         "admin_overview": (401, "application/json", '{"error":"bearer token required"}'),
         "bootstrap_commit": expected_sha,
+        "installer_channel": "dev",
         "openapi": (404, "text/plain", "not found"),
         "mcp_www_auth": "Bearer",
     }
@@ -2054,6 +2056,8 @@ def test_staging_smoke_script_matrix():
                     json.dumps({
                         "capabilities": ["runtime", "admin-control"],
                         "commit": state["bootstrap_commit"],
+                        "installer_origin": state["installer_origin"],
+                        "installer_channel": state["installer_channel"],
                     }),
                 )
             elif self.path == "/api/cluster/live?public=1":
@@ -2113,6 +2117,7 @@ def test_staging_smoke_script_matrix():
                     "no_proxy": "127.0.0.1,localhost",
                     "STAGING_HEALTH_BASE": origin,
                     "EXPECTED_SHA": expected_sha,
+                    "EXPECTED_INSTALLER_CHANNEL": "dev",
                     "STAGING_SMOKE_RETRIES": "1",
                     "STAGING_SMOKE_RETRY_DELAY": "0",
                     **extra_env,
@@ -2128,6 +2133,13 @@ def test_staging_smoke_script_matrix():
             ok = run_smoke()
             assert ok.returncode == 0, ok.stdout + ok.stderr
             assert "::warning::" not in ok.stdout
+
+            state["installer_channel"] = "stable"
+            assert run_smoke().returncode != 0
+            state["installer_channel"] = "dev"
+            state["installer_origin"] = "https://wrong.example.invalid"
+            assert run_smoke().returncode != 0
+            state["installer_origin"] = origin
 
             # Empty public projects emits warning by default, fails when required.
             state["projects"] = []
