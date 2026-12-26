@@ -181,9 +181,20 @@ impl<R: MergeTaskRepository> ExternalVerifierBridge<R> {
                 verified: false,
                 ref outcome,
                 failure_class: Some(ref class),
+                ref receipt_json,
                 ..
             }) if outcome == "failed" && class == "proof_rejected" => {
-                Err("trusted verifier rejected the merged Lean module")
+                let detail = receipt_json
+                    .get("detail")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.chars().take(2000).collect::<String>());
+                let err_msg = match detail {
+                    Some(d) => format!("trusted verifier rejected the merged Lean module: {d}"),
+                    None => "trusted verifier rejected the merged Lean module".to_string(),
+                };
+                Err(err_msg)
             }
             Ok(status) => {
                 let (outcome, failure_class) = match status {
@@ -212,9 +223,13 @@ impl<R: MergeTaskRepository> ExternalVerifierBridge<R> {
                 return Ok(());
             }
         };
+        let merge_outcome = match &result {
+            Ok((src, id)) => Ok((*src, *id)),
+            Err(msg) => Err(msg.as_str()),
+        };
         let applied = self
             .repo
-            .finish_merge(&task, result)
+            .finish_merge(&task, merge_outcome)
             .await
             .map_err(DataError::into_domain)?;
         tracing::info!(task_id=%task.task_id,request_id=%id,applied,passed=result.is_ok(),"whole-task Lean preflight");

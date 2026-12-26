@@ -53,7 +53,12 @@ impl LeaseReclaimer for PgRepositories {
             } else {
                 0
             };
-            if expired_nodes > 0 || expired_dispatch_guards > 0 {
+            let superseded_proposals = if first {
+                reclaim_stale_proposals(&mut tx, now).await?
+            } else {
+                0
+            };
+            if expired_nodes > 0 || expired_dispatch_guards > 0 || superseded_proposals > 0 {
                 emit_notify(&mut tx, &self.notify_channel, "reclaimed").await?;
             }
             tx.commit().await?;
@@ -115,6 +120,43 @@ async fn reclaim_guards(
     };
     Ok(released as u64)
 }
+
+async fn reclaim_stale_proposals(tx: &mut PgConnection, now: f64) -> Result<u64, DataError> {
+    let superseded: i64 = sqlx::query_scalar(SUPERSEDE_STALE_PROPOSALS)
+        .bind(now)
+        .bind(BATCH_SIZE as i64)
+        .fetch_one(&mut *tx)
+        .await?;
+    Ok(superseded.max(0) as u64)
+}
+
+const SUPERSEDE_STALE_PROPOSALS: &str = "
+WITH stale AS (
+    SELECT rp.proposal_id
+    FROM replan_proposals rp
+    LEFT JOIN nodes n ON n.node_id = rp.target_node_id
+    WHERE rp.status = 'PENDING'
+      AND (
+          n.node_id IS NULL
+          OR n.status IN ('VERIFIED', 'DECOMPOSED', 'PRUNED')
+          OR n.version <> rp.target_version
+      )
+    ORDER BY rp.proposal_id
+    LIMIT $2
+    FOR UPDATE OF rp SKIP LOCKED
+), updated AS (
+    UPDATE replan_proposals rp
+    SET status = 'SUPERSEDED',
+        review_note = CASE
+            WHEN rp.review_note = '' THEN 'target node state or version changed'
+            ELSE rp.review_note
+        END,
+        reviewed_at = $1
+    FROM stale
+    WHERE rp.proposal_id = stale.proposal_id
+    RETURNING rp.proposal_id
+)
+SELECT count(*) FROM updated";
 
 const SELECT_EXPIRED_NODES: &str = "
 SELECT node_id

@@ -125,25 +125,21 @@ pub async fn overview(
     {
         return response;
     }
-    match state.service().task_overview(&auth, now, &task_id).await {
-        Ok(mut payload) => {
-            // The current node projection already excludes proof terms.
-            if !include_proofs {
-                if let Some(task) = payload.as_object_mut() {
-                    task.remove("merged_source");
-                }
-            }
-            state.traffic.apply(
-                request.method(),
-                &auth,
-                Query::TASK,
-                super::validated_json_response_ignoring_fields(
-                    &payload,
-                    &["server_time"],
-                    request.headers(),
-                ),
-            )
-        }
+    match state
+        .service()
+        .task_overview_with_options(&auth, now, &task_id, include_proofs)
+        .await
+    {
+        Ok(payload) => state.traffic.apply(
+            request.method(),
+            &auth,
+            Query::TASK,
+            super::validated_json_response_ignoring_fields(
+                &payload,
+                &["server_time"],
+                request.headers(),
+            ),
+        ),
         Err(error) => ApiError::from(error).into_response(),
     }
 }

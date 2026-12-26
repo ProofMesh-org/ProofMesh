@@ -525,10 +525,16 @@ async fn full_native_replan_proposal_and_child_preserving_execution_lifecycle() 
         "expected both kept and new children bound in Lean glue source:\n{assembled_src}"
     );
 
-    // Propose a competing PENDING proposal on the same node.
+    // Propose a competing PENDING proposal on the same node from a second prover.
+    let prover2_session = McpSession::from_auth(AuthContext {
+        member_id: Some("Grace".into()),
+        primary_role: Some("prover".into()),
+        roles: BTreeSet::from(["prover".to_string()]),
+        ..Default::default()
+    });
     let propose2_resp = call_tool(
         &service,
-        &prover_session,
+        &prover2_session,
         "replan_node",
         json!({
             "action": "propose",
@@ -1438,6 +1444,118 @@ async fn replan_audit_guards_dag_cycles_verified_staleness_deadlock_and_mock_bac
             ("m_legacy_2".to_string(), "normal".to_string()),
         ]
     );
+
+    pool.close().await;
+    cleanup.finish().await;
+}
+
+#[tokio::test]
+async fn proposal_dedup_caps_and_stale_reclaim_bound_backlog() {
+    let Some((pool, cleanup)) = fixture().await else {
+        return;
+    };
+    let repo = PgRepositories::new(pool.clone());
+    sqlx::raw_sql(
+        r#"INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,owner_planner)
+           VALUES ('t-cap','Demo.Cap','True','[]','lean','Lead');
+           INSERT INTO nodes(task_id,node_id,version,status,statement,imports)
+           VALUES ('t-cap','n1',1,'NEEDS_REPLAN','True','[]'),
+                  ('t-cap','n2',1,'VERIFIED','True','[]');"#,
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+
+    let api = Arc::new(MockTrustedApi::passing());
+    let bridge = Arc::new(ExternalVerifierBridge::new(repo.clone(), api));
+    let planner_tools = Arc::new(
+        RepositoryPlannerTools::new(repo.clone(), "lean").with_external_verifier(bridge.clone()),
+    );
+    let service = McpService::new(
+        repo.clone(),
+        McpConfig::default()
+            .with_planner_tools(planner_tools)
+            .with_external_verifier(bridge),
+    );
+    let prover_for = |member: &str| {
+        McpSession::from_auth(AuthContext {
+            member_id: Some(member.into()),
+            primary_role: Some("prover".into()),
+            roles: BTreeSet::from(["prover".to_string()]),
+            ..Default::default()
+        })
+    };
+    let propose = |member: &str, suffix: &str, now: f64| {
+        let sess = prover_for(member);
+        let svc = &service;
+        let suffix = suffix.to_string();
+        async move {
+            call_tool(
+                svc,
+                &sess,
+                "replan_node",
+                json!({
+                    "action": "propose",
+                    "node_id": "n1",
+                    "child_specs": [{"node_id": format!("c_{suffix}"), "statement": "True"}],
+                    "glue_proof": format!("exact c_{suffix}"),
+                    "rationale": format!("refine {suffix}")
+                }),
+                now,
+            )
+            .await
+        }
+    };
+
+    // Same proposer submitting twice supersedes their prior PENDING proposal.
+    let first = propose("alice", "1", 100.0).await;
+    assert_eq!(first["result"]["isError"], false, "{first}");
+    let p1 = decode_tool_json(&first)["proposal_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let second = propose("alice", "2", 101.0).await;
+    assert_eq!(second["result"]["isError"], false, "{second}");
+    let p1_status: String =
+        sqlx::query_scalar("SELECT status FROM replan_proposals WHERE proposal_id = $1")
+            .bind(&p1)
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+    assert_eq!(p1_status, "SUPERSEDED");
+
+    // 4 more distinct proposers reach the per-node cap of 5; the 6th is rejected.
+    for (idx, who) in [(3, "bob"), (4, "carol"), (5, "dave"), (6, "erin")] {
+        let res = propose(who, &idx.to_string(), 100.0 + idx as f64).await;
+        assert_eq!(res["result"]["isError"], false, "{res}");
+    }
+    let sixth = propose("frank", "7", 110.0).await;
+    assert_eq!(sixth["result"]["isError"], true, "{sixth}");
+    assert!(
+        sixth["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("limit 5"),
+        "{sixth}"
+    );
+
+    // Stale PENDING proposal targeting an already VERIFIED node is superseded by reclaim.
+    sqlx::query(
+        "INSERT INTO replan_proposals(proposal_id,task_id,target_node_id,target_version,proposer_member,proposer_tier,keep_children,child_specs,glue_proof,glue_helpers,rationale,status,created_at)
+         VALUES ('rp_stale','t-cap','n2',1,'zoe','A','[]','[]','trivial','','old','PENDING',10.0)",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    pm_data::LeaseReclaimer::reclaim_if_leader(&repo, 200.0)
+        .await
+        .unwrap();
+    let stale_status: String =
+        sqlx::query_scalar("SELECT status FROM replan_proposals WHERE proposal_id = 'rp_stale'")
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+    assert_eq!(stale_status, "SUPERSEDED");
 
     pool.close().await;
     cleanup.finish().await;

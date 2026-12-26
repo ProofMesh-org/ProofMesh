@@ -323,6 +323,17 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
             "concurrent parent mutation during commit_decomposition".into(),
         ));
     }
+    sqlx::query(
+        "UPDATE replan_proposals
+         SET status = 'SUPERSEDED',
+             review_note = CASE WHEN review_note = '' THEN 'target node was decomposed' ELSE review_note END,
+             reviewed_at = $2
+         WHERE target_node_id = $1 AND status = 'PENDING'",
+    )
+    .bind(&req.parent_node_id)
+    .bind(req.now)
+    .execute(&mut **tx)
+    .await?;
 
     let total_tokens =
         super::effective_total_tokens(req.input_tokens, req.output_tokens, req.total_tokens);

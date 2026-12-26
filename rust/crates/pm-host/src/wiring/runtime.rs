@@ -112,7 +112,8 @@ async fn build_with_github(
                     },
                 )
                 .with_settings(host_settings.clone())
-                .with_member_overrides(member_overrides),
+                .with_member_overrides(member_overrides)
+                .with_private_live_cache_ttl(config.public_live_cache.min(Duration::from_secs(2))),
             );
 
             let verifier_bridge = match config.external_verifier.clone() {

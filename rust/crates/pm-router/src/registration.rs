@@ -32,6 +32,32 @@ async fn missing_route(method: Method, uri: Uri) -> ApiError {
         {
             "Task certificate routes have retired from pm-host. Use the standalone ProofMesh-Adapter-Goldbach service instead."
         }
+        (Method::GET | Method::HEAD, path)
+            if path
+                .strip_prefix("/api/tasks/")
+                .and_then(|rest| rest.strip_suffix("/merged"))
+                .is_some_and(|task_id| !task_id.is_empty() && !task_id.contains('/')) =>
+        {
+            "Task /merged route has retired. Use GET /api/tasks/{task_id}?include_proofs=1 (planner/admin) or MCP inspect_task(view='merged')."
+        }
+        (Method::GET | Method::HEAD, path)
+            if path
+                .strip_prefix("/api/tasks/")
+                .and_then(|rest| rest.strip_suffix("/verifications"))
+                .is_some_and(|task_id| !task_id.is_empty() && !task_id.contains('/')) =>
+        {
+            "Task /verifications route has retired. Use GET /api/tasks/{task_id}/credits or GET /api/cluster/live instead."
+        }
+        (Method::GET | Method::HEAD | Method::POST, path)
+            if path
+                .strip_prefix("/api/tasks/")
+                .and_then(|rest| rest.strip_suffix("/explorations"))
+                .is_some_and(|task_id| !task_id.is_empty() && !task_id.contains('/'))
+                || path == "/api/admin/explorations"
+                || path.starts_with("/api/admin/explorations/") =>
+        {
+            "Exploration routes have retired in v4. Use /api/projects research workbenches instead."
+        }
         _ => return ApiError::not_found("route_not_taken_over"),
     };
     ApiError::not_found("route_retired").with_message(message)

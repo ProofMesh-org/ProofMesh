@@ -46,6 +46,10 @@ fn attach_mcp_headers(response: &mut Response, tools_hash: Option<&str>) {
         HeaderName::from_static("x-proofmesh-version"),
         HeaderValue::from_static(HOST_VERSION),
     );
+    response.headers_mut().insert(
+        HeaderName::from_static("x-proofmesh-client-version"),
+        HeaderValue::from_static(pm_domain::RECOMMENDED_CLIENT_VERSION),
+    );
     if let Some(hash) = tools_hash {
         if let Ok(value) = HeaderValue::from_str(hash) {
             response

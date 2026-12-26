@@ -910,6 +910,7 @@ async fn verify_draft_routes_through_unified_l1_draft_and_never_commits() {
             failure_class: None,
             detail: None,
             worker_id: Some("draft-112233445566".into()),
+            peak_rss_mb: None,
         }),
     );
     let bridge = ExternalVerifierBridge::new(repo.clone(), api.clone());
@@ -955,6 +956,7 @@ async fn verify_draft_routes_through_unified_l1_draft_and_never_commits() {
         failure_class: Some("proof_rejected".into()),
         detail: Some("/tmp/proof.lean:8:4: error: type mismatch\n  expected Nat".into()),
         worker_id: Some("draft-112233445566".into()),
+        peak_rss_mb: None,
     });
     let rejected_job = bridge
         .dispatch_mcp_proof(sample_dispatch(
@@ -1258,6 +1260,7 @@ fn selected_api() -> Arc<FakeApi> {
         failure_class: None,
         detail: None,
         worker_id: None,
+        peak_rss_mb: None,
     });
     api
 }
@@ -2092,6 +2095,7 @@ async fn verify_draft_infra_fault_and_permanent_fault_refund_attempts_while_comp
                 failure_class: Some("environment".into()),
                 detail: Some("failed to create thread".into()),
                 worker_id: Some("w-1".into()),
+                peak_rss_mb: None,
             }),
             0,
         ),
@@ -2102,6 +2106,7 @@ async fn verify_draft_infra_fault_and_permanent_fault_refund_attempts_while_comp
                 failure_class: Some("resource_limit".into()),
                 detail: Some("oom".into()),
                 worker_id: Some("w-1".into()),
+                peak_rss_mb: None,
             }),
             0,
         ),
@@ -2112,6 +2117,7 @@ async fn verify_draft_infra_fault_and_permanent_fault_refund_attempts_while_comp
                 failure_class: Some("timeout".into()),
                 detail: Some("timed out".into()),
                 worker_id: Some("w-1".into()),
+                peak_rss_mb: None,
             }),
             0,
         ),
@@ -2144,6 +2150,7 @@ async fn verify_draft_infra_fault_and_permanent_fault_refund_attempts_while_comp
                 failure_class: None,
                 detail: Some("type mismatch".into()),
                 worker_id: Some("w-1".into()),
+                peak_rss_mb: None,
             }),
             1,
         ),
@@ -2154,6 +2161,7 @@ async fn verify_draft_infra_fault_and_permanent_fault_refund_attempts_while_comp
                 failure_class: None,
                 detail: None,
                 worker_id: Some("w-1".into()),
+                peak_rss_mb: None,
             }),
             1,
         ),
@@ -2264,6 +2272,7 @@ async fn verify_draft_infra_fault_and_permanent_fault_refund_attempts_while_comp
             failure_class: Some("environment".into()),
             detail: Some("old epoch env fault".into()),
             worker_id: None,
+            peak_rss_mb: None,
         }),
     );
     let stale_bridge = ExternalVerifierBridge::new(stale_repo.clone(), stale_api);

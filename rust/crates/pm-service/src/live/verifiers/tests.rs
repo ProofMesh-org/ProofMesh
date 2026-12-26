@@ -346,3 +346,78 @@ async fn concurrent_pool_reads_share_a_sample_and_outage_drops_import_evidence()
     assert!(has_imports());
     server.abort();
 }
+
+#[test]
+fn chronic_env_faults_worker_is_downgraded_and_telemetry_propagates() {
+    use crate::auth::StaticTokenConfig;
+    use crate::live::tiers::TierConfig;
+    use crate::live::LiveService;
+
+    let raw_worker = json!({
+        "worker_id": "compat-bad-1",
+        "status": "ONLINE",
+        "ready": true,
+        "trusted_dispatch": true,
+        "health_status": "HEALTHY",
+        "max_concurrency": 4,
+        "active_jobs": 0,
+        "available_slots": 4,
+        "effective_kinds": ["draft", "trusted"],
+        "jobs_completed": 0,
+        "jobs_failed": 194,
+        "environment_faults": 100,
+        "capacity_expires_at": 1_700_000_090.0,
+    });
+    let raw_worker = normalize_worker_row(&raw_worker, false);
+    assert_eq!(raw_worker["health_status"], "DEGRADED");
+    assert_eq!(raw_worker["ready"], false);
+    assert_eq!(raw_worker["trusted_dispatch"], false);
+    assert_eq!(raw_worker["available_slots"], 0);
+    assert_eq!(raw_worker["degraded_reason"], "CHRONIC_ENV_FAULTS");
+    assert!(raw_worker.get("effective_kinds").is_none());
+
+    let info = pm_domain::RuntimeInfo {
+        service: pm_domain::SERVICE_NAME.to_string(),
+        version: pm_domain::HOST_VERSION.to_string(),
+        api_mode: "headless".to_string(),
+        database_backend: "postgresql".to_string(),
+        backend: "lean".to_string(),
+        verifier_mode: "remote".to_string(),
+        public_dashboard: true,
+        auth_required: true,
+        github_login: false,
+        endpoints: pm_domain::RuntimeEndpoints::default(),
+    };
+    let svc = LiveService::new(
+        (),
+        pm_data::MockSystemRepository::new(info),
+        &StaticTokenConfig::default(),
+        TierConfig::default(),
+    );
+    let snap = ExternalVerifierPoolSnapshot {
+        online_workers: 1,
+        total_workers: 1,
+        workers: vec![raw_worker],
+        job_counts: BTreeMap::from([("DONE".into(), 5), ("FAILED".into(), 94)]),
+        attempt_classes: BTreeMap::from([("ENV_FAULT".into(), 100), ("PROOF_REJECTED".into(), 94)]),
+        queued_max_wait_ms: Some(450),
+        queue_wait_ms: Some(json!({"count": 10, "p50_ms": 120.0, "p95_ms": 400.0})),
+        worker_attempt_ms: Some(json!({"count": 10, "p50_ms": 2500.0, "p95_ms": 9100.0})),
+        peak_rss_mb: Some(json!({"count": 10, "p50_mb": 1024.0, "max_mb": 2048.0})),
+        ..Default::default()
+    };
+    let projected = project_verifier_pool(&svc, Some(&snap)).unwrap();
+    assert_eq!(projected.payload["jobs"]["FAILED_ENV"], 100);
+    assert_eq!(projected.payload["jobs"]["FAILED"], 94);
+    assert_eq!(projected.payload["attempt_classes"]["ENV_FAULT"], 100);
+    assert_eq!(projected.payload["queued"]["max_wait_ms"], 450);
+    assert_eq!(projected.payload["queue_wait_ms"]["p50_ms"], 120.0);
+    assert_eq!(projected.payload["worker_attempt_ms"]["p95_ms"], 9100.0);
+    assert_eq!(projected.payload["peak_rss_mb"]["max_mb"], 2048.0);
+
+    let mut mutated = projected.payload.clone();
+    mutated["workers"][0]["capacity_expires_at"] = json!(1_700_000_999.0);
+    mutated["workers"][0]["hardware_at"] = json!(1_700_000_888.0);
+    mutated["workers"][0]["last_selfcheck"] = json!(1_700_000_777.0);
+    assert_eq!(verifiers_etag(&projected.payload), verifiers_etag(&mutated));
+}

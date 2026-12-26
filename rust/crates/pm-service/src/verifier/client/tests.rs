@@ -220,6 +220,7 @@ fn verifies_signed_receipt_key_rotation_and_rejects_tampering() {
             failure_class: None,
             detail: None,
             worker_id: Some("draft-402247418ddd".into()),
+            peak_rss_mb: None,
         }
     );
     let mut bad_signed_draft = draft_view;
@@ -437,6 +438,7 @@ async fn http_client_roundtrip_unified_trusted_and_draft_endpoints() {
             failure_class: Some("proof_rejected".into()),
             detail: Some("line 3: unknown tactic".into()),
             worker_id: Some("draft-112233445566".into()),
+            peak_rss_mb: None,
         }
     );
 

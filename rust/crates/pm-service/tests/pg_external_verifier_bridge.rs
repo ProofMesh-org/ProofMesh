@@ -131,6 +131,7 @@ impl RecordingTrustedApi {
             failure_class: failure_class.map(str::to_string),
             detail: Some(detail.into()),
             worker_id: Some("w-draft-1".into()),
+            peak_rss_mb: None,
         };
     }
 }

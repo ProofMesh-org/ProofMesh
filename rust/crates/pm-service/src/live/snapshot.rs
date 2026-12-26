@@ -160,7 +160,17 @@ pub(super) fn project<R, S: SystemRepository>(
     }
     let replan = outcomes["needs_replan_nodes"].as_i64().unwrap_or(0);
     if replan > 0 {
-        alerts.push(json!({"severity":"warn","code":"NEEDS_REPLAN","message":format!("请 Planner 复查 {replan} 个 NEEDS_REPLAN 节点")}));
+        let mut alert = json!({"severity":"warn","code":"NEEDS_REPLAN","message":format!("请 Planner 复查 {replan} 个 NEEDS_REPLAN 节点")});
+        if !public {
+            let replan_tasks: Vec<&str> = raw
+                .tasks
+                .iter()
+                .filter(|t| t.needs_replan_nodes > 0)
+                .map(|t| t.task_id.as_str())
+                .collect();
+            alert["task_ids"] = json!(replan_tasks);
+        }
+        alerts.push(alert);
     }
     let expiring: Vec<_> = raw
         .active_leases
@@ -223,6 +233,7 @@ pub fn snapshot_etag(snapshot: &Value, public: bool) -> String {
     if let Some(runtime) = state.get_mut("runtime").and_then(Value::as_object_mut) {
         runtime.remove("server_time");
         runtime.remove("uptime_seconds");
+        runtime.remove("host_started_at");
     }
     for role in ["planners", "provers"] {
         if let Some(members) = state
@@ -231,18 +242,28 @@ pub fn snapshot_etag(snapshot: &Value, public: bool) -> String {
         {
             for member in members.iter_mut().filter_map(Value::as_object_mut) {
                 member.remove("last_seen_at");
-                if role == "planners" {
-                    member.remove("last_action");
-                }
+                member.remove("last_action");
             }
         }
     }
+    let strip_volatile_worker_fields = |workers: &mut Vec<Value>| {
+        for w in workers.iter_mut().filter_map(Value::as_object_mut) {
+            for volatile in [
+                "last_heartbeat_at",
+                "last_seen",
+                "capacity_expires_at",
+                "hardware_at",
+                "last_selfcheck",
+                "selfcheck_due_at",
+                "cooldown_until",
+            ] {
+                w.remove(volatile);
+            }
+        }
+    };
     if let Some(pool) = state.pointer_mut("/online/verifiers") {
         if let Some(workers) = pool.get_mut("workers").and_then(Value::as_array_mut) {
-            for w in workers.iter_mut().filter_map(Value::as_object_mut) {
-                w.remove("last_heartbeat_at");
-                w.remove("last_seen");
-            }
+            strip_volatile_worker_fields(workers);
         }
         if let Some(queued) = pool.get_mut("queued") {
             *queued = json!({"count":queued["count"]});
@@ -252,10 +273,7 @@ pub fn snapshot_etag(snapshot: &Value, public: bool) -> String {
         .pointer_mut("/leaderboards/verifiers")
         .and_then(Value::as_array_mut)
     {
-        for w in workers.iter_mut().filter_map(Value::as_object_mut) {
-            w.remove("last_heartbeat_at");
-            w.remove("last_seen");
-        }
+        strip_volatile_worker_fields(workers);
     }
     let mut encoded = String::new();
     python_json(&json!([public, state]), &mut encoded);
@@ -506,5 +524,53 @@ mod tests {
         };
         assert!(is_online("OpsAdmin"));
         assert!(is_online("Carl"));
+    }
+
+    #[test]
+    fn snapshot_etag_ignores_volatile_verifier_and_presence_fields() {
+        let a = json!({
+            "runtime": {"version": "4.2.0", "host_started_at": 1000.0},
+            "online": {
+                "provers": {
+                    "count": 1,
+                    "members": [{"member": "Ada", "last_action": "claim_node"}]
+                }
+            },
+            "leaderboards": {
+                "verifiers": [{
+                    "worker_id": "w1",
+                    "status": "ONLINE",
+                    "last_heartbeat_at": 1001.0,
+                    "capacity_expires_at": 1091.0,
+                    "hardware_at": 1000.0,
+                    "last_selfcheck": 950.0,
+                    "selfcheck_due_at": 1550.0,
+                    "cooldown_until": 0.0,
+                }]
+            }
+        });
+        let b = json!({
+            "runtime": {"version": "4.2.0", "host_started_at": 2000.0},
+            "online": {
+                "provers": {
+                    "count": 1,
+                    "members": [{"member": "Ada", "last_action": "heartbeat"}]
+                }
+            },
+            "leaderboards": {
+                "verifiers": [{
+                    "worker_id": "w1",
+                    "status": "ONLINE",
+                    "last_heartbeat_at": 1030.0,
+                    "capacity_expires_at": 1120.0,
+                    "hardware_at": 1020.0,
+                    "last_selfcheck": 1010.0,
+                    "selfcheck_due_at": 1610.0,
+                    "cooldown_until": 5.0,
+                }]
+            }
+        });
+        assert_eq!(snapshot_etag(&a, false), snapshot_etag(&b, false));
+        assert_eq!(snapshot_etag(&a, true), snapshot_etag(&b, true));
     }
 }

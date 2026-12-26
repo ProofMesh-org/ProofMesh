@@ -35,6 +35,14 @@ pub trait ExternalVerifierRepository: Send + Sync {
         Ok(())
     }
 
+    async fn task_other_fragment_bytes(
+        &self,
+        _task_id: &str,
+        _exclude_node_id: &str,
+    ) -> Result<usize, DataError> {
+        Ok(0)
+    }
+
     /// Resolve the current attempt after the original implicit job has failed
     /// retryably. Stores with historical random retry keys override this lookup.
     async fn resolve_implicit_retry(
@@ -247,6 +255,40 @@ impl ExternalVerifierRepository for PgRepositories {
         shared_child_ids: &[String],
     ) -> Result<Option<DecompositionVerificationContext>, DataError> {
         helpers::load_decomposition_verification_context(self, node_id, shared_child_ids).await
+    }
+
+    async fn task_other_fragment_bytes(
+        &self,
+        task_id: &str,
+        exclude_node_id: &str,
+    ) -> Result<usize, DataError> {
+        let mut tx = self.pool.begin_read_only().await?;
+        let bytes: i64 = sqlx::query_scalar(
+            "SELECT (
+                 octet_length(t.shared_prelude)::bigint
+                 + octet_length(t.frozen_statement)::bigint
+                 + COALESCE((
+                     SELECT SUM(
+                         octet_length(n.statement)::bigint
+                         + COALESCE(octet_length(CASE WHEN n.status = 'VERIFIED' THEN n.verified_body ELSE n.glue_proof END), 0)
+                         + octet_length(CASE WHEN n.status = 'VERIFIED' THEN n.verified_helpers ELSE n.glue_helpers END)
+                     )
+                     FROM nodes n
+                     WHERE n.task_id = t.task_id
+                       AND n.status IN ('VERIFIED', 'DECOMPOSED')
+                       AND n.node_id <> $2
+                 ), 0)
+             )::bigint
+             FROM tasks t
+             WHERE t.task_id = $1",
+        )
+        .bind(task_id)
+        .bind(exclude_node_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .unwrap_or(0);
+        tx.commit().await?;
+        Ok(bytes.max(0) as usize)
     }
 
     async fn preflight_replan(&self, req: &ReplanPreflightRequest) -> Result<(), DataError> {

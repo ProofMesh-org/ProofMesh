@@ -221,7 +221,15 @@ impl<R: AccountAdminRepository> ProverInstanceService<R> {
         self
     }
 
+    fn default_slot_one_agent_id(member_id: &str) -> String {
+        let tag = sha256_hex(&format!("prover-slot-1:{}", member_id.to_ascii_lowercase()));
+        format!("{member_id}:prover-1-{}", &tag[..8])
+    }
+
     fn make_agent_id(&self, member_id: &str, slot: i32) -> Result<String, DomainError> {
+        if slot == 1 {
+            return Ok(Self::default_slot_one_agent_id(member_id));
+        }
         Ok(format!(
             "{member_id}:prover-{slot}-{}",
             self.secrets.token_hex(4)?
@@ -234,7 +242,7 @@ impl<R: AccountAdminRepository> ProverInstanceService<R> {
         activity: bool,
         now: f64,
     ) -> Result<ProverInstancesSnapshot, DomainError> {
-        let default_agent = self.make_agent_id(member_id, 1)?;
+        let default_agent = Self::default_slot_one_agent_id(member_id);
         let raw = self
             .repo
             .prover_snapshot_raw(member_id, &default_agent, activity, now)
@@ -321,7 +329,7 @@ impl<R: AccountAdminRepository> ProverInstanceService<R> {
                         "count must be an integer from 0 to {PROVER_MAX_INSTANCES}"
                     )));
                 }
-                for slot in 1..=(*count) {
+                for slot in 2..=(*count) {
                     pre_generated.push(self.make_agent_id(member_id, slot)?);
                 }
             }
@@ -336,7 +344,7 @@ impl<R: AccountAdminRepository> ProverInstanceService<R> {
                 }
             }
         }
-        let default_agent = self.make_agent_id(member_id, 1)?;
+        let default_agent = Self::default_slot_one_agent_id(member_id);
         self.repo
             .prover_configure(member_id, &cmd, &default_agent, &pre_generated)
             .await
@@ -357,7 +365,7 @@ impl<R: AccountAdminRepository> ProverInstanceService<R> {
         let slot = validate_prover_slot(slot)?;
         let token = format!("{PROVER_SESSION_PREFIX}{}", self.secrets.token_urlsafe(32)?);
         let session_hash = sha256_hex(&token);
-        let default_agent = self.make_agent_id(member_id, 1)?;
+        let default_agent = Self::default_slot_one_agent_id(member_id);
         let agent_id = self
             .repo
             .prover_attach(
