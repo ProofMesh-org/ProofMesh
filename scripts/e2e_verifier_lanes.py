@@ -48,13 +48,41 @@ def sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def wait_until(probe, what: str):
+def wait_until(probe, what: str, *, detail=None):
     deadline = time.monotonic() + 25
     while time.monotonic() < deadline:
         if value := probe():
             return value
         time.sleep(0.08)
-    raise AssertionError(f"timeout waiting for {what}")
+    suffix = f", last observation: {detail()}" if detail else ""
+    raise AssertionError(f"timeout waiting for {what}{suffix}")
+
+
+def wait_for_pool(read_snapshot, *, check_capacity: bool):
+    # A stats refresh may still include a lease that just finished. Never
+    # combine the worker roster from one sample with capacity from another.
+    pending = {}
+
+    def ready():
+        snapshot = read_snapshot()
+        active = {
+            w["worker_id"]: w.get("effective_kinds")
+            for w in snapshot["workers"]
+            if w["status"] == "ONLINE" and w["trusted"]
+        }
+        pending.clear()
+        for lane in LANES:
+            kinds = active.get("demo-" + lane)
+            if kinds != [lane] and not (lane == "L1" and kinds == ["L1", "L1_MATHLIB"]):
+                pending[lane] = "missing or mismatched trusted worker"
+            elif check_capacity:
+                capacity = snapshot["capacity"][lane]
+                observed = (capacity["workers"], capacity["free_slots"])
+                if observed != (1, 1):
+                    pending[lane] = observed
+        return not pending
+
+    wait_until(ready, "trusted worker statistics", detail=lambda: pending)
 
 
 class Queue:
@@ -318,29 +346,17 @@ def main(args):
         assert all(record(item)[:3] == ("pending_dispatch", "unverified", None) for item in foreign)
         origin = base.removesuffix("/api/v4/projects")
 
-        def pool_ready():
+        def read_pool():
             query = Request(origin + "/api/verifiers", headers={"Authorization": "Bearer Ada-" + secret})
             with urlopen(query, timeout=10) as response:
                 assert response.headers.get("Cache-Control") == "private, no-cache"
-                snapshot = json.load(response)
-            active = {w["worker_id"]: w for w in snapshot["workers"] if w["status"] == "ONLINE" and w["trusted"]}
-
-            def lane_ok(lane: str) -> bool:
-                kinds = active.get("demo-" + lane, {}).get("effective_kinds")
-                if lane == "L1":
-                    return kinds in (["L1"], ["L1", "L1_MATHLIB"])
-                return kinds == [lane]
-
-            return snapshot if all(lane_ok(lane) for lane in LANES) else None
+                return json.load(response)
 
         # A real certificate check can outlast the online window of idle --service-once workers.
         for q in queues.values():
             q.once()
-        snapshot = wait_until(pool_ready, "trusted worker statistics")
+        wait_for_pool(read_pool, check_capacity=args.check_capacity)
         if args.check_capacity:
-            for lane in LANES:
-                capacity = snapshot["capacity"][lane]
-                assert (capacity["workers"], capacity["free_slots"]) == (1, 1), (lane, capacity)
             print("OK: all six capacities report one independent free slot")
         assert api("Plan", "GET", f"/alpha/deliveries/{manual}")["review_status"] == "accepted"
         print("OK: six queues, project isolation, host collaboration during outage, independent review")
