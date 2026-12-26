@@ -157,6 +157,14 @@ jobs:
         with:
           toolchain: stable
           targets: ${{ runner.arch == 'ARM64' && 'aarch64-unknown-linux-musl' || '' }}
+      - name: Cache integration dependencies for this architecture
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            rust -> target
+            independent-verifier -> target
+          key: production-integration-${{ runner.arch }}
+          save-if: ${{ github.event_name == 'push' }}
       - name: Run the stable installer with the release Worker and real Lean
         env:
           IMAGE: ${{ needs.plan.outputs.image }}
@@ -170,7 +178,6 @@ jobs:
           cmp deploy/verifier/compose.yml candidate/production-client/compose.yml
           tar -xzf candidate/production-host/pm-host-release.tar.gz -C candidate
           jq -e --arg sha "$GITHUB_SHA" '.engine_commit == $sha' candidate/worker/worker-bundle.json
-          cargo build --locked --manifest-path independent-verifier/Cargo.toml --bin pm-verifier-server
           if [[ "$RUNNER_ARCH" == ARM64 ]]; then
             cargo build --release --locked --manifest-path independent-verifier/Cargo.toml \
               --target aarch64-unknown-linux-musl -p pm-worker --bin pm-worker
@@ -190,16 +197,21 @@ jobs:
           fi
           install -m 0555 deploy/verifier/participant-entrypoint.sh \
             candidate/docker-worker/participant-entrypoint.sh
+          # Start Docker only after the Worker is staged. The remaining builds
+          # write to Cargo targets outside the Docker context.
           if [[ "$NEW_IMAGE" == true ]]; then
             project_rev=$(jq -er '.goldbach_baseline.commit | select(test("^[0-9a-f]{40}$"))' deploy/production/release.json)
             docker build --network=none --build-arg "TARGETARCH=$arch" \
               --build-arg "PROJECT_REVISION=$project_rev" \
-              -t "$IMAGE" -f deploy/verifier/Dockerfile candidate/docker-worker
+              -t "$IMAGE" -f deploy/verifier/Dockerfile candidate/docker-worker &
           else
             [[ "$NEW_IMAGE" == false && "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
             IMAGE="${IMAGE%:*}@$IMAGE_DIGEST"
-            docker pull "$IMAGE"
+            docker pull "$IMAGE" &
           fi
+          image_pid=$!
+          trap 'kill "$image_pid" 2>/dev/null || true' EXIT
+          cargo build --locked --manifest-path independent-verifier/Cargo.toml --bin pm-verifier-server
           host=candidate/bin/pm-host
           if [[ "$RUNNER_ARCH" == ARM64 ]]; then
             cargo build --locked --manifest-path rust/Cargo.toml -p pm-host --bin pm-host
@@ -212,6 +224,8 @@ jobs:
               .target.name == "pg_refinement_keep_child") | .executable] |
               if length == 1 then .[0] else error("expected one pg_refinement_keep_child test executable") end')
           test -x "$auto_close_test"
+          wait "$image_pid"
+          trap - EXIT
           python scripts/e2e_participant.py --host "$host" \
             --client candidate/production-client/client.pyz \
             --verifier-server independent-verifier/target/debug/pm-verifier-server \

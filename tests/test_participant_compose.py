@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -28,6 +29,58 @@ def test_production_requires_auto_close():
     args = SimpleNamespace(auto_close_test=Path("test-binary"), verifier_server=None)
     with pytest.raises(ValueError, match="requires --verifier-server"):
         e2e_participant.run(args, None)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux Actions shell and FIFO")
+@pytest.mark.parametrize("new_image", ["true", "false"])
+@pytest.mark.parametrize(("runner", "arch"), [("X64", "amd64"), ("ARM64", "arm64")])
+@pytest.mark.parametrize(("docker_rc", "cargo_rc"), [(0, 0), (37, 0), (0, 41)])
+def test_production_integration_joins_image_before_lean(tmp_path, new_image, runner, arch, docker_rc, cargo_rc):
+    if not shutil.which("jq"):
+        pytest.skip("jq is required by the integration workflow")
+    root = Path(__file__).resolve().parents[1]
+    workflow = yaml.load((root / ".github/workflows/production.yml").read_text(), Loader=yaml.BaseLoader)
+    steps = workflow["jobs"]["integration"]["steps"]
+    script, = (step["run"] for step in steps if "NEW_IMAGE" in step.get("env", {}))
+    # Run the actual scheduling block after Worker staging. A FIFO requires Docker
+    # and the verifier build to overlap, without relying on any timing margin.
+    script = script[script.index('if [[ "$NEW_IMAGE"'):]
+    (tmp_path / "deploy/production").mkdir(parents=True)
+    (tmp_path / "deploy/production/release.json").write_text(json.dumps({
+        "goldbach_baseline": {"commit": "a" * 40},
+    }))
+    os.mkfifo(tmp_path / "join")
+    stubs = r"""
+set -euo pipefail
+docker() {
+    echo "$1" > operation
+    read -r _ < join
+    touch finished
+    return "$DOCKER_RC"
+}
+cargo() {
+    if [[ "$*" == *"--bin pm-verifier-server"* ]]; then
+        echo ready > join
+        return "$CARGO_RC"
+    elif [[ "$1" == test ]]; then
+        echo '{"reason":"compiler-artifact","target":{"name":"pg_refinement_keep_child"},"profile":{"test":true},"executable":"/bin/true"}'
+    fi
+}
+python() { test -f finished && echo "$*" > exercised; }
+"""
+    result = subprocess.run(
+        ["bash", "-c", stubs + script], cwd=tmp_path, capture_output=True, text=True, timeout=10,
+        env={"PATH": os.environ["PATH"], "RUNNER_ARCH": runner, "arch": arch, "IMAGE": "test:image",
+             "NEW_IMAGE": new_image, "IMAGE_DIGEST": "sha256:" + "f" * 64, "DOCKER_RC": str(docker_rc), "CARGO_RC": str(cargo_rc)},
+    )
+    assert result.returncode == (docker_rc or cargo_rc), result.stderr
+    assert (tmp_path / "operation").read_text().strip() == ("build" if new_image == "true" else "pull")
+    executed = tmp_path / "exercised"
+    if docker_rc or cargo_rc:
+        assert not executed.exists()
+    else:
+        image = "test:image" if new_image == "true" else "test@sha256:" + "f" * 64
+        assert f"--image {image}" in executed.read_text()
 
 
 def test_auto_close_checks_lean_binary_and_project(monkeypatch):
