@@ -14,6 +14,7 @@ readonly DEFAULT_CADDYFILE="/etc/caddy/Caddyfile"
 
 MODE=""
 CADDY_BIN="${CADDY_BIN:-}"
+TARGET_BIN=""
 CADDYFILE="${CADDYFILE:-$DEFAULT_CADDYFILE}"
 BACKUP_DIR="${CADDY_BACKUP_DIR:-$DEFAULT_BACKUP_DIR}"
 RESTART_CMD="${CADDY_RESTART_CMD:-systemctl restart caddy.service}"
@@ -147,6 +148,7 @@ if [[ -z "$CADDY_BIN" ]]; then
     CADDY_BIN="$(command -v caddy 2>/dev/null || true)"
     [[ -n "$CADDY_BIN" ]] || CADDY_BIN="/usr/bin/caddy"
 fi
+TARGET_BIN="$(readlink -f "$CADDY_BIN")" || die "could not resolve Caddy target path: $CADDY_BIN"
 
 case "${ARCH:-$(uname -m)}" in
     amd64|x86_64|linux_amd64)
@@ -181,8 +183,11 @@ if [[ "${CADDY_UPGRADE_TEST_DIGESTS:-0}" == "1" ]]; then
 fi
 
 run_restart() {
-    info "Restarting Caddy with: $RESTART_CMD"
-    bash -c "$RESTART_CMD"
+    info "Restarting Caddy with: $RESTART_CMD" || return 1
+    bash -c "$RESTART_CMD" || {
+        info "ERROR: restart command failed: $RESTART_CMD" >&2
+        return 1
+    }
 }
 
 command_version() {
@@ -228,11 +233,11 @@ show_systemd_state() {
 }
 
 check_installed() {
-    [[ -x "$CADDY_BIN" ]] || die "Caddy binary is not executable: $CADDY_BIN"
+    [[ -x "$TARGET_BIN" ]] || die "Caddy binary is not executable: $CADDY_BIN (target $TARGET_BIN)"
     info "Caddy binary: $CADDY_BIN"
     local version
-    version="$(command_version "$CADDY_BIN")"
-    [[ -n "$version" ]] || die "could not read Caddy version from $CADDY_BIN"
+    version="$(command_version "$TARGET_BIN")"
+    [[ -n "$version" ]] || die "could not read Caddy version from $TARGET_BIN"
     info "Caddy version: $version"
     if version_is_vulnerable "$version"; then
         info "VULNERABLE: $version is older than v2.11.7 and is affected by upstream Caddy #8101 (HTTP/2 IdleTimeoutReader panic)."
@@ -244,7 +249,7 @@ check_installed() {
 check_capabilities() {
     if command -v getcap >/dev/null 2>&1; then
         local caps
-        caps="$(getcap -n "$CADDY_BIN" 2>/dev/null || true)"
+        caps="$(getcap -n "$TARGET_BIN" 2>/dev/null || true)"
         info "Caddy capabilities: ${caps:-none}"
     else
         info "Caddy capabilities: getcap unavailable"
@@ -256,7 +261,7 @@ run_check() {
     check_installed || status=$?
     check_capabilities
     show_systemd_state
-    if ! validate_caddyfile "$CADDY_BIN"; then
+    if ! validate_caddyfile "$TARGET_BIN"; then
         info "Caddyfile validation: failed"
         status=1
     else
@@ -312,15 +317,20 @@ apply_capabilities() {
     local binary="$1"
     local capabilities="$2"
     if [[ -n "$capabilities" ]]; then
-        command -v setcap >/dev/null 2>&1 || die "setcap is required to restore Caddy capabilities"
-        setcap "$capabilities" "$binary"
-    elif command -v setcap >/dev/null 2>&1; then
-        setcap -r "$binary" 2>/dev/null || true
+        command -v setcap >/dev/null 2>&1 || {
+            info "ERROR: setcap is required to restore Caddy capabilities" >&2
+            return 1
+        }
+        setcap "$capabilities" "$binary" || {
+            info "ERROR: failed to restore Caddy capabilities on $binary" >&2
+            return 1
+        }
     fi
+    return 0
 }
 
 make_backup() {
-    [[ -f "$CADDY_BIN" ]] || die "cannot back up missing Caddy binary: $CADDY_BIN"
+    [[ -f "$TARGET_BIN" ]] || die "cannot back up missing Caddy binary: $CADDY_BIN (target $TARGET_BIN)"
     mkdir -p "$BACKUP_DIR"
     local stamp backup
     stamp="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -331,13 +341,11 @@ make_backup() {
         backup="$BACKUP_DIR/caddy-$stamp-$$"
     done
     mkdir "$backup"
-    cp -p -- "$CADDY_BIN" "$backup/caddy"
-    chmod --reference="$CADDY_BIN" "$backup/caddy"
-    chown --reference="$CADDY_BIN" "$backup/caddy"
-    local target_path
-    target_path="$(readlink -f "$CADDY_BIN")" || die "could not resolve Caddy target path: $CADDY_BIN"
-    printf '%s\n' "$target_path" > "$backup/caddy-bin.path"
-    backup_capabilities "$CADDY_BIN" > "$backup/capabilities"
+    cp -p -- "$TARGET_BIN" "$backup/caddy"
+    chmod --reference="$TARGET_BIN" "$backup/caddy"
+    chown --reference="$TARGET_BIN" "$backup/caddy"
+    printf '%s\n' "$TARGET_BIN" > "$backup/caddy-bin.path"
+    backup_capabilities "$TARGET_BIN" > "$backup/capabilities"
     ln -sfn "$(basename "$backup")" "$BACKUP_DIR/previous"
     PREVIOUS_BACKUP="$backup"
     info "Backed up current Caddy to $backup"
@@ -347,21 +355,21 @@ install_binary_atomically() {
     local source="$1"
     local reference="$2"
     local stage
-    stage="$(mktemp "${CADDY_BIN}.upgrade.XXXXXX")"
+    stage="$(mktemp "${TARGET_BIN}.upgrade.XXXXXX")"
     cp -- "$source" "$stage"
-    chmod --reference="$reference" "$stage"
-    chown --reference="$reference" "$stage"
+    chmod --reference="$TARGET_BIN" "$stage"
+    chown --reference="$TARGET_BIN" "$stage"
     if ((NO_SETCAP == 0)) && [[ "$(id -u)" == "0" ]]; then
         command -v setcap >/dev/null 2>&1 || die "setcap is required when running as root, or pass --no-setcap"
         setcap cap_net_bind_service=+ep "$stage"
     fi
-    mv -f -- "$stage" "$CADDY_BIN"
+    mv -f -- "$stage" "$TARGET_BIN"
 }
 
 verify_running_version() {
     local expected="${1:-}"
     local version
-    version="$(command_version "$CADDY_BIN")" || return 1
+    version="$(command_version "$TARGET_BIN")" || return 1
     [[ -n "$version" ]] || {
         info "ERROR: could not read running Caddy version from $CADDY_BIN" >&2
         return 1
@@ -393,7 +401,7 @@ verify_systemd_process() {
         info "ERROR: systemd unit $unit MainPID $pid executable is deleted: $live_exe" >&2
         return 1
     }
-    expected_exe="$(readlink -f "$CADDY_BIN")" || return 1
+    expected_exe="$TARGET_BIN"
     [[ "$live_exe" == "$expected_exe" ]] || {
         info "ERROR: systemd unit $unit MainPID $pid executable mismatch: expected $expected_exe, got $live_exe" >&2
         return 1
@@ -406,10 +414,11 @@ run_post_checks() {
     verify_running_version "$expected_version" || return 1
     verify_systemd_process || return 1
     if [[ -n "$POST_CHECK_CMD" ]]; then
-        info "Running post-check command"
-        if ! CADDY_BIN="$CADDY_BIN" VERIFY_URL="$VERIFY_URL" bash -c "$POST_CHECK_CMD"; then
+        info "Running post-check command" || return 1
+        CADDY_BIN="$CADDY_BIN" VERIFY_URL="$VERIFY_URL" bash -c "$POST_CHECK_CMD" || {
+            info "ERROR: post-check command failed" >&2
             return 1
-        fi
+        }
     fi
     [[ -n "$VERIFY_URL" ]] || return 0
     command -v curl >/dev/null 2>&1 || return 1
@@ -436,15 +445,15 @@ run_post_checks() {
             return 1
         }
     }
-    info "Verifying HTTPS HTTP/1.1 root"
+    info "Verifying HTTPS HTTP/1.1 root" || return 1
     curl_request --http1.1 / 1.1 200 "$body" || return 1
-    info "Verifying HTTPS HTTP/2 root"
+    info "Verifying HTTPS HTTP/2 root" || return 1
     curl_request --http2 / 2 200 /dev/null || return 1
     for path in /api/runtime '/api/cluster/live?public=1'; do
-        info "Verifying HTTP/2 $path"
+        info "Verifying HTTP/2 $path" || return 1
         curl_request --http2 "$path" 2 200 /dev/null || return 1
     done
-    info "Verifying read-only MCP initialize"
+    info "Verifying read-only MCP initialize" || return 1
     curl_request --http2 /mcp 2 200 /dev/null --header 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"proofmesh-caddy-check","version":"1"}}}' || return 1
     local assets asset
     if assets="$(grep -oE '(src|href)=\"(/assets/[^\"]+)' "$body" 2>/dev/null | sed -E 's/^[^=]+=\"//; s/\"$//' | sort -u)"; then
@@ -459,48 +468,85 @@ run_post_checks() {
         case "$asset" in
             http://*|https://*) continue ;;
         esac
-        info "Verifying static asset $asset"
+        info "Verifying static asset $asset" || return 1
         curl_request --http2 "$asset" 2 200 /dev/null || return 1
     done <<< "$assets"
-    info "Post-upgrade HTTP/TLS verification passed"
+    info "Post-upgrade HTTP/TLS verification passed" || return 1
 }
 
 restore_previous_atomically() {
-    [[ -L "$BACKUP_DIR/previous" ]] || die "missing backup symlink: $BACKUP_DIR/previous"
+    [[ -L "$BACKUP_DIR/previous" ]] || {
+        info "ERROR: missing backup symlink: $BACKUP_DIR/previous" >&2
+        return 1
+    }
     local previous_dir
-    previous_dir="$(readlink -f "$BACKUP_DIR/previous")"
-    [[ -d "$previous_dir" ]] || die "backup target does not exist: $previous_dir"
-    [[ -f "$previous_dir/caddy" ]] || die "backup is missing caddy binary: $previous_dir/caddy"
+    previous_dir="$(readlink -f "$BACKUP_DIR/previous")" || {
+        info "ERROR: could not resolve backup symlink: $BACKUP_DIR/previous" >&2
+        return 1
+    }
+    [[ -d "$previous_dir" ]] || {
+        info "ERROR: backup target does not exist: $previous_dir" >&2
+        return 1
+    }
+    [[ -f "$previous_dir/caddy" ]] || {
+        info "ERROR: backup is missing caddy binary: $previous_dir/caddy" >&2
+        return 1
+    }
     if [[ -f "$previous_dir/caddy-bin.path" ]]; then
         local recorded_target requested_target
-        recorded_target="$(cat "$previous_dir/caddy-bin.path")" || die "could not read backed-up Caddy target path"
-        requested_target="$(readlink -f "$CADDY_BIN")" || die "could not resolve requested Caddy target path: $CADDY_BIN"
-        [[ -n "$recorded_target" ]] || die "backed-up Caddy target path is empty: $previous_dir/caddy-bin.path"
+        recorded_target="$(cat "$previous_dir/caddy-bin.path")" || {
+            info "ERROR: could not read backed-up Caddy target path" >&2
+            return 1
+        }
+        requested_target="$TARGET_BIN"
+        [[ -n "$recorded_target" ]] || {
+            info "ERROR: backed-up Caddy target path is empty: $previous_dir/caddy-bin.path" >&2
+            return 1
+        }
         if [[ "$requested_target" != "$recorded_target" ]]; then
-            die "Caddy rollback target mismatch: backup records $recorded_target, requested $requested_target"
+            info "ERROR: Caddy rollback target mismatch: backup records $recorded_target, requested $requested_target" >&2
+            return 1
         fi
     fi
     local stage
-    stage="$(mktemp "${CADDY_BIN}.rollback.XXXXXX")"
-    cp -- "$previous_dir/caddy" "$stage"
-    chmod --reference="$previous_dir/caddy" "$stage"
-    chown --reference="$previous_dir/caddy" "$stage"
+    stage="$(mktemp "${TARGET_BIN}.rollback.XXXXXX")" || {
+        info "ERROR: could not create rollback staging file for $TARGET_BIN" >&2
+        return 1
+    }
+    cp -- "$previous_dir/caddy" "$stage" || {
+        info "ERROR: could not copy backed-up Caddy to $stage" >&2
+        return 1
+    }
+    chmod --reference="$previous_dir/caddy" "$stage" || {
+        info "ERROR: could not preserve Caddy mode on $stage" >&2
+        return 1
+    }
+    chown --reference="$previous_dir/caddy" "$stage" || {
+        info "ERROR: could not preserve Caddy owner on $stage" >&2
+        return 1
+    }
     local capabilities
-    capabilities="$(cat "$previous_dir/capabilities" 2>/dev/null || true)"
-    apply_capabilities "$stage" "$capabilities"
-    mv -f -- "$stage" "$CADDY_BIN"
+    capabilities="$(cat "$previous_dir/capabilities" 2>/dev/null)" || {
+        info "ERROR: could not read backed-up Caddy capabilities" >&2
+        return 1
+    }
+    apply_capabilities "$stage" "$capabilities" || return 1
+    mv -f -- "$stage" "$TARGET_BIN" || {
+        info "ERROR: could not atomically restore Caddy to $TARGET_BIN" >&2
+        return 1
+    }
     PREVIOUS_BACKUP="$previous_dir"
-    info "Restored Caddy from $previous_dir"
+    info "Restored Caddy from $previous_dir" || return 1
 }
 
 rollback_and_verify() {
-    restore_previous_atomically
-    run_restart
-    run_post_checks
+    restore_previous_atomically || return 1
+    run_restart || return 1
+    run_post_checks || return 1
 }
 
 run_upgrade() {
-    [[ -x "$CADDY_BIN" ]] || die "installed Caddy binary is not executable: $CADDY_BIN"
+    [[ -x "$TARGET_BIN" ]] || die "installed Caddy binary is not executable: $CADDY_BIN (target $TARGET_BIN)"
     [[ -f "$CADDYFILE" ]] || die "Caddyfile does not exist: $CADDYFILE"
     TMP_DIR="$(mktemp -d)"
     local archive="$ARCHIVE"
@@ -516,7 +562,7 @@ run_upgrade() {
     info "Candidate Caddy version: $candidate_version"
     validate_caddyfile "$candidate" || die "candidate Caddyfile validation failed. Live Caddy was not modified."
     make_backup
-    install_binary_atomically "$candidate" "$CADDY_BIN"
+    install_binary_atomically "$candidate" "$TARGET_BIN"
     run_restart || {
         info "Restart failed. Roll back with: $0 --rollback --caddy-bin '$CADDY_BIN' --caddyfile '$CADDYFILE' --backup-dir '$BACKUP_DIR' --restart-cmd '$RESTART_CMD'"
         return 1

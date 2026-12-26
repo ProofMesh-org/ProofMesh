@@ -3042,6 +3042,49 @@ def test_caddy_upgrade_rollback_rejects_mismatched_target_before_restart(tmp_pat
 
 
 @pytest.mark.skipif(sys.platform == "win32" or shutil.which("bash") is None, reason="POSIX bash script test")
+def test_caddy_upgrade_preserves_symlink_target_across_upgrade_and_rollback(tmp_path: Path) -> None:
+    real_bin = tmp_path / "bin/caddy-real"
+    real_bin.parent.mkdir()
+    _make_fake_caddy(real_bin, "v2.11.6")
+    caddy_link = tmp_path / "bin/caddy"
+    caddy_link.symlink_to(real_bin)
+    caddyfile = tmp_path / "Caddyfile"
+    caddyfile.write_text("example.test { respond 200 }\n")
+    backup_dir = tmp_path / "backups"
+    restart_log = tmp_path / "restart.log"
+    restart_cmd = tmp_path / "restart.sh"
+    restart_cmd.write_text(f"#!/bin/sh\nprintf 'restart\\n' >> {restart_log!s}\n")
+    restart_cmd.chmod(0o755)
+    archive = _make_caddy_archive(tmp_path)
+
+    upgrade = _run_caddy_upgrade_tool(
+        ["--upgrade"],
+        caddy_bin=caddy_link,
+        caddyfile=caddyfile,
+        backup_dir=backup_dir,
+        restart_cmd=restart_cmd,
+        archive=archive,
+    )
+    assert upgrade.returncode == 0, upgrade.stdout + upgrade.stderr
+    assert caddy_link.is_symlink()
+    assert caddy_link.resolve() == real_bin.resolve()
+    assert "v2.11.9" in subprocess.check_output([str(real_bin), "version"], text=True)
+
+    rollback = _run_caddy_upgrade_tool(
+        ["--rollback"],
+        caddy_bin=caddy_link,
+        caddyfile=caddyfile,
+        backup_dir=backup_dir,
+        restart_cmd=restart_cmd,
+    )
+    assert rollback.returncode == 0, rollback.stdout + rollback.stderr
+    assert caddy_link.is_symlink()
+    assert caddy_link.resolve() == real_bin.resolve()
+    assert "v2.11.6" in subprocess.check_output([str(real_bin), "version"], text=True)
+    assert restart_log.read_text() == "restart\nrestart\n"
+
+
+@pytest.mark.skipif(sys.platform == "win32" or shutil.which("bash") is None, reason="POSIX bash script test")
 def test_caddy_upgrade_verify_url_5xx_fails_and_auto_rolls_back(tmp_path: Path) -> None:
     fake_bin = tmp_path / "fake-bin"
     fake_bin.mkdir()
@@ -3151,3 +3194,44 @@ fi
 
     assert result.returncode != 0
     assert "executable mismatch" in result.stderr
+
+
+@pytest.mark.skipif(sys.platform == "win32" or shutil.which("bash") is None, reason="POSIX bash script test")
+def test_caddy_upgrade_auto_rollback_stops_when_restore_mv_fails(tmp_path: Path) -> None:
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    fake_mv = fake_bin / "mv"
+    fake_mv.write_text(
+        """#!/bin/sh
+set -eu
+for argument in "$@"; do
+    case "$argument" in
+        *.rollback.*)
+            exit 1
+            ;;
+    esac
+done
+exec /usr/bin/mv "$@"
+"""
+    )
+    fake_mv.chmod(0o755)
+    caddy_bin, caddyfile, backup_dir, restart_cmd, restart_log = _caddy_upgrade_fixture(tmp_path)
+    archive = _make_caddy_archive(tmp_path)
+    post_check = tmp_path / "post-check.sh"
+    post_check.write_text("#!/bin/sh\nexit 1\n")
+    post_check.chmod(0o755)
+
+    result = _run_caddy_upgrade_tool(
+        ["--upgrade", "--auto-rollback", "--post-check-cmd", str(post_check)],
+        caddy_bin=caddy_bin,
+        caddyfile=caddyfile,
+        backup_dir=backup_dir,
+        restart_cmd=restart_cmd,
+        archive=archive,
+        extra_env={"PATH": f"{fake_bin}:{os.environ['PATH']}"},
+    )
+
+    assert result.returncode != 0
+    assert restart_log.read_text() == "restart\n"
+    assert "Automatic rollback completed" not in result.stdout + result.stderr
+    assert "v2.11.9" in subprocess.check_output([str(caddy_bin), "version"], text=True)
