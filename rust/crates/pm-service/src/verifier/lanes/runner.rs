@@ -28,6 +28,30 @@ fn is_valid_runner_kind(value: &str) -> bool {
             .all(|&c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_' || c == b'-')
 }
 
+/// The external contract declares stricter limits for individual runners.
+/// Load it once from the binary. Admission never reads a job-supplied profile.
+fn runner_timeout_cap(kind: &str) -> Result<Option<u64>, DomainError> {
+    use std::collections::BTreeMap;
+    use std::sync::LazyLock;
+
+    static LIMITS: LazyLock<Option<BTreeMap<String, u64>>> = LazyLock::new(|| {
+        let entries: BTreeMap<String, u64> = serde_json::from_str(include_str!(
+            "../../../../../../contracts/runner-v1/timeout-limits.json"
+        ))
+        .ok()?;
+        entries
+            .iter()
+            .all(|(name, bound)| {
+                is_valid_runner_kind(name) && (1..=MAX_TIMEOUT_SECS).contains(bound)
+            })
+            .then_some(entries)
+    });
+    let limits = LIMITS
+        .as_ref()
+        .ok_or_else(|| DomainError::Internal("invalid bundled Runner timeout limits".into()))?;
+    Ok(limits.get(kind).copied())
+}
+
 fn is_valid_param_key(value: &str) -> bool {
     let b = value.as_bytes();
     (1..=64).contains(&b.len())
@@ -134,14 +158,19 @@ fn frozen_runner(work_spec: &Value) -> Result<Option<FrozenRunner<'_>>, DomainEr
             "invalid work_spec.runner_v1.runner_kind".into(),
         ));
     };
+    let timeout_cap = runner_timeout_cap(runner_kind)?;
+    let max_timeout_secs = timeout_cap.unwrap_or(MAX_TIMEOUT_SECS);
     let Some(timeout_secs) = runner
         .get("timeout_secs")
         .and_then(Value::as_u64)
-        .filter(|t| (1..=MAX_TIMEOUT_SECS).contains(t))
+        .filter(|t| (1..=max_timeout_secs).contains(t))
     else {
-        return Err(DomainError::BadRequest(
-            "invalid work_spec.runner_v1.timeout_secs".into(),
-        ));
+        return Err(DomainError::BadRequest(match timeout_cap {
+            Some(max) => format!(
+                "invalid work_spec.runner_v1.timeout_secs for {runner_kind}: expected integer in 1..={max}"
+            ),
+            None => "invalid work_spec.runner_v1.timeout_secs".into(),
+        }));
     };
     let limits = validate_resource_limits(runner.get("resource_limits").unwrap_or(&Value::Null))?;
     let Some(locked_params) = runner.get("params").and_then(Value::as_object) else {
@@ -261,6 +290,8 @@ pub fn assemble_delivery_runner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod timeout;
 
     fn sample_req(content: &str) -> VerifierRequestEnvelope {
         VerifierRequestEnvelope {
