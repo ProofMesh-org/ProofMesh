@@ -220,7 +220,7 @@ pub(super) async fn commit_verified_proof_and_complete_job(
             tx.commit().await?;
             Ok(settled)
         }
-        Err(DataError::Conflict(msg)) => {
+        Err(DataError::InvalidInput(msg) | DataError::Conflict(msg)) => {
             sp.rollback().await?;
             let result_json =
                 format_verified_proof_job_result(Err(&msg), submission_id, verifier_worker_id);
@@ -283,7 +283,7 @@ pub(super) async fn commit_decomposition_and_complete_job(
             tx.commit().await?;
             Ok(settled)
         }
-        Err(DataError::Conflict(msg) | DataError::NotFound(msg)) => {
+        Err(DataError::InvalidInput(msg) | DataError::Conflict(msg) | DataError::NotFound(msg)) => {
             sp.rollback().await?;
             let result_json = format_decomposition_job_result(Err(&msg), verifier_worker_id);
             if let Some(settled) = update_pending_job(

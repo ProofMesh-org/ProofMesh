@@ -16,6 +16,7 @@ use super::{
     decode_json_vec, insert_receipt_with_kept, schedule_permits_task, ReceiptKey, CAS_CLAIM_NODE,
     CLOSE_SESSION_ON_TERMINAL, INSERT_CONTRIBUTION_SESSION,
 };
+use crate::repo::external_verifier::check_task_fragment_budget_in_tx;
 use crate::{notify::emit_notify, DataError, PgRepositories};
 use pm_domain::*;
 use serde_json::json;
@@ -38,6 +39,7 @@ struct LockedDecompRow {
     model_family: String,
     harness: String,
     harness_version: String,
+    statement: String,
 }
 
 pub(super) async fn commit_decomposition(
@@ -121,6 +123,7 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
                     .try_get::<Option<String>, _>("harness")?
                     .unwrap_or_else(|| "unknown".into()),
                 harness_version: row.try_get("harness_version")?,
+                statement: row.try_get("statement")?,
             },
         );
     }
@@ -227,6 +230,22 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
     }
 
     graph::validate(tx, &parent.task_id, req, &unique_shared).await?;
+
+    let statement_bytes = parent.statement.len().saturating_add(
+        req.children
+            .iter()
+            .map(|child| child.statement.len())
+            .sum::<usize>(),
+    );
+    check_task_fragment_budget_in_tx(
+        tx,
+        &parent.task_id,
+        std::slice::from_ref(&req.parent_node_id),
+        statement_bytes,
+        req.glue_proof.len(),
+        req.glue_helpers.len(),
+    )
+    .await?;
 
     let parent_imports = req.parent_imports.clone();
 
@@ -562,7 +581,7 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
 }
 
 const LOCK_NODES_FOR_DECOMPOSITION: &str = "
-SELECT node_id, task_id, status, version, lease_epoch, claimed_by, lease_expires_at,
+SELECT node_id, task_id, status, version, lease_epoch, claimed_by, lease_expires_at, statement,
        depends_on, min_tier, difficulty, preferred_tier, model_id, model_family, harness, harness_version
 FROM nodes
 WHERE node_id = ANY($1)

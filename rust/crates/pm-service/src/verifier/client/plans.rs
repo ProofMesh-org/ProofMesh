@@ -102,7 +102,8 @@ pub(super) fn write_same_host_lean_plan_sync(
     bytes.push(b'\n');
     if bytes.len() > MAX_SAME_HOST_PLAN_BYTES {
         return Err(DomainError::BadRequest(format!(
-            "assembled same-host Lean plan exceeds {MAX_SAME_HOST_PLAN_BYTES} bytes"
+            "assembled same-host Lean plan is {} bytes, exceeds {MAX_SAME_HOST_PLAN_BYTES} bytes",
+            bytes.len()
         )));
     }
 
