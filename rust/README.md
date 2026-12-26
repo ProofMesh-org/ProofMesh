@@ -103,6 +103,13 @@ adopts legacy rows that predate checksums, and is a no-op when everything is
 already recorded. The whole run is one transaction under the `schema_migrations`
 advisory lock, so concurrent migrators serialize.
 
+[Migration 0043](../proofmesh/schema/sql/migrations/0043-leased-owner-index.sql)
+narrows instance, member quota and active lease reads to a candidate owner key
+within leased nodes. Exact ID and literal prefix checks still decide ownership.
+The separate node ID index keeps the reclaimer's order. The new index omits
+expiry timestamps so a renewal can still use HOT when page space permits.
+Allow for the same [write pause](../docs/host-rollback.md) on `nodes` as below.
+
 [Migration 0042](../proofmesh/schema/sql/migrations/0042-claim-parent-indexes.sql)
 builds parent lookup indexes on `nodes` and `node_edges` to check direct claims
 across legacy task boundaries. Each regular `CREATE INDEX` holds a `SHARE` lock

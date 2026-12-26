@@ -53,7 +53,9 @@
 
 ## 0041 租用节点索引的停写窗口
 
-[迁移 0041](../proofmesh/schema/sql/migrations/0041-leased-nodes-index.sql) 在 `nodes` 上为 `status = 'LEASED'` 的节点建立 `nodes_leased_by_id` 部分索引。键为 `node_id`，与回收加锁顺序一致。成员配额、实例占用和过期检查仍需过滤租用子集。仅续租时不会因修改到期时间而失去页内更新（HOT）的机会。
+[迁移 0043](../proofmesh/schema/sql/migrations/0043-leased-owner-index.sql) 在 `nodes` 上增加 `nodes_leased_by_owner` 部分索引。它只收录在租节点，键为 `claimed_by` 第一个冒号之前的前 64 个字符。配额、实例占用和成员租约列表仍核对完整 ID 或字面前缀。升级前请估算索引构建期间的停写时间、WAL 增量和空间占用。回退应用时可保留索引和迁移记录。
+
+[迁移 0041](../proofmesh/schema/sql/migrations/0041-leased-nodes-index.sql) 在 `nodes` 上为 `status = 'LEASED'` 的节点建立 `nodes_leased_by_id` 部分索引。键为 `node_id`，与回收加锁顺序一致。仅续租时不会因修改到期时间而失去页内更新（HOT）的机会。
 
 - `pm-host --migrate` 在单一事务内执行普通 `CREATE INDEX`，需扫描整张 `nodes` 表。该语句取得的 `SHARE` 锁允许普通查询，阻塞认领、续租、回收等写入直到事务结束。按上文停写并排空事务，先在同规模隔离库估算建索引时长和磁盘余量。锁等待超时不限制建索引耗时。事务内不能使用 `CREATE INDEX CONCURRENTLY`。
 - `--check-migrations` 核对账本。另从目标 schema 的 `pg_indexes` 核对索引所属表、键和过滤条件，尤其注意升级前已有同名对象的情况。用有代表性的租用率检查查询计划和续租写入成本。租用率较高时 PostgreSQL 仍可能选择顺序扫描。

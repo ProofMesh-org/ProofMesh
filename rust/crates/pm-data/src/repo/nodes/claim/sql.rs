@@ -269,11 +269,13 @@ WHERE n.task_id = $1
 ORDER BY n.seq, n.node_id
 LIMIT $4";
 
+// Use the same candidate key as member_quota.rs. Always recheck ownership.
 pub(super) const SELECT_MEMBER_ACTIVE_LEASES: &str = "
 SELECT node_id, task_id, lease_epoch, claimed_by, lease_expires_at
 FROM nodes
 WHERE status = 'LEASED'
   AND lease_expires_at > $3
+  AND left(split_part(claimed_by, ':', 1), 64) = left(split_part($1, ':', 1), 64)
   AND (claimed_by = $1 OR strpos(claimed_by, $2) = 1)
 ORDER BY lease_expires_at ASC, node_id ASC";
 

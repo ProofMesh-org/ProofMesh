@@ -95,10 +95,15 @@ pub(super) async fn check_locked_limit(
 const LOCK_PROVER_INSTANCE: &str =
     "SELECT enabled FROM prover_instances WHERE agent_id = $1 FOR UPDATE";
 
+// Match the partial expression index in migration 0043. Both the full agent ID
+// and every literal member prefix share this first component. Truncation or
+// embedded colons can cause collisions, so the original checks remain decisive.
 const INSTANCE_HAS_ACTIVE_LEASE: &str = "
 SELECT EXISTS(
     SELECT 1 FROM nodes
-    WHERE claimed_by = $1 AND status = 'LEASED' AND lease_expires_at > $2
+    WHERE status = 'LEASED' AND lease_expires_at > $2
+      AND left(split_part(claimed_by, ':', 1), 64) = left(split_part($1, ':', 1), 64)
+      AND claimed_by = $1
 )";
 
 const COUNT_MEMBER_ACTIVE_LEASES: &str = "
@@ -106,4 +111,5 @@ SELECT COUNT(*)
 FROM nodes
 WHERE status = 'LEASED'
   AND lease_expires_at > $3
+  AND left(split_part(claimed_by, ':', 1), 64) = left(split_part($1, ':', 1), 64)
   AND (claimed_by = $1 OR strpos(claimed_by, $2) = 1)";
