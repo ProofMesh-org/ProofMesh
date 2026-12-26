@@ -56,7 +56,7 @@ Web 与直接调用 HTTP API 的脚本应启用自动解压（例如 `curl --com
 
 - 首页使用 `GET /api/cluster/live?public=1&view=online`，只取 `online.total_nodes`、`online.window_seconds` 及同口径 `online.provers` 状态摘要（含 `working_count` / `connected_count`）。
 - 监控页通过 `omit=leaderboards`、`omit=tasks_summary` 或 `omit=tasks_summary,leaderboards` 省略未展示的片段。
-- 工作台通过 `GET /api/tasks/{id}?include_proofs=0` 省略合并源码。
+- `GET /api/tasks/{id}` 默认等同 `include_proofs=1`，保留完整节点（含 `PRUNED`）、待审提案，以及 Planner/Admin 可见的 `merged_source`。待审提案对 Planner/Admin/Prover 可见。传 `include_proofs=0` 返回摘要：隐藏 `PRUNED` 节点，保留 `pruned_nodes_count`，省略 `pending_proposals` 和 `merged_source`；节点状态、非 PRUNED 节点及任务概要字段仍按授权返回。认证后，只有 `0` 或 `1` 有效，其他值返回 400；任务详情需要 `Tasks` 读权限。v2.15.0 `planner-watch` 依赖 `pending_proposals` 且不传该参数，故轮询方迁移或兼容修复之前保留完整默认值。v4 client 单次调用示例见工作流文档。
 - 任务列表、详情、调度队列和排行榜支持 `If-None-Match` 条件请求，未变化时返回空体 `304`。
 
 ### 可选的代理流量计量
