@@ -24,6 +24,7 @@ fn unused_domain<T>() -> Result<T, DomainError> {
 struct InMemoryPlannerRepo {
     settings: Arc<Mutex<BTreeMap<String, RuntimeSettingRecord>>>,
     created_tasks: Arc<Mutex<Vec<String>>>,
+    policy_updates: Arc<Mutex<Vec<UpdateTaskPolicyDbParams>>>,
 }
 
 impl InMemoryPlannerRepo {
@@ -44,6 +45,10 @@ impl InMemoryPlannerRepo {
 
     fn created_count(&self) -> usize {
         self.created_tasks.lock().unwrap().len()
+    }
+
+    fn last_policy_update(&self) -> UpdateTaskPolicyDbParams {
+        self.policy_updates.lock().unwrap().last().cloned().unwrap()
     }
 }
 
@@ -144,6 +149,7 @@ impl PlannerWriteRepository for InMemoryPlannerRepo {
         &self,
         params: &UpdateTaskPolicyDbParams,
     ) -> Result<TaskPolicyMetadata, DomainError> {
+        self.policy_updates.lock().unwrap().push(params.clone());
         Ok(TaskPolicyMetadata {
             task_id: params.task_id.clone(),
             module_name: "Demo.Task".into(),
@@ -688,6 +694,49 @@ async fn create_task_prevents_named_planner_owner_spoofing() {
         .await
         .unwrap();
     assert_eq!(host_assigned.owner_planner.as_deref(), Some("Bob"));
+}
+
+#[tokio::test]
+async fn update_task_policy_normalizes_expected_co_planners_and_requires_update() {
+    let repo = InMemoryPlannerRepo::default();
+    let svc = PlannerWriteService::new(repo.clone());
+    let actor = PlannerActor {
+        role: "planner".into(),
+        member_id: Some("Alice".into()),
+    };
+
+    let updated = svc
+        .update_task_policy(
+            &actor,
+            UpdateTaskPolicyInput {
+                task_id: "task_1".into(),
+                co_planners: Some(vec![" bob ".into(), "bob".into()]),
+                expected_co_planners: Some(vec![" lin ".into(), "lin".into()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.task_id, "task_1");
+    let params = repo.last_policy_update();
+    assert_eq!(params.co_planners, Some(vec!["bob".into()]));
+    assert_eq!(params.expected_co_planners, Some(vec!["lin".into()]));
+
+    let err = svc
+        .update_task_policy(
+            &actor,
+            UpdateTaskPolicyInput {
+                task_id: "task_1".into(),
+                expected_co_planners: Some(vec!["lin".into()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        DomainError::BadRequest("expected_co_planners requires a co_planners update".into())
+    );
 }
 
 #[tokio::test]

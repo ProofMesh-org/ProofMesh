@@ -356,19 +356,19 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
             }),
         ),
         "manage_task" if !can_create_tasks => (
-            "Update task priority, tags, planners or dispatch policy (action='update_policy'; requires task_id; use expected_tags only with tags). Task creation for named planners is currently disabled by host policy.",
+            "Update task priority, tags, planners or dispatch policy (action='update_policy'; requires task_id; use expected_tags only with tags and expected_co_planners only with co_planners). Task creation for named planners is currently disabled by host policy.",
             &["action"],
             json!({
                 "action":{"type":"string","enum":["update_policy"]},
                 "task_id":nonempty(),
                 "owner_planner":member_id(), "co_planners":co_planners(),
                 "priority":{"type":"integer","minimum":1,"maximum":100},
-                "tags":tags(), "expected_tags":strings(),
+                "tags":tags(), "expected_tags":strings(), "expected_co_planners":co_planners(),
                 "dispatch_enabled":{"type":"boolean"},
             }),
         ),
         "manage_task" => (
-            "Create a proof task with a frozen root statement and dispatch policy (action='create'; requires module_name, frozen_statement) or update task priority, tags, planners or dispatch policy (action='update_policy'; requires task_id; use expected_tags only with tags).",
+            "Create a proof task with a frozen root statement and dispatch policy (action='create'; requires module_name, frozen_statement) or update task priority, tags, planners or dispatch policy (action='update_policy'; requires task_id; use expected_tags only with tags and expected_co_planners only with co_planners).",
             &["action"],
             json!({
                 "action":{"type":"string","enum":["create","update_policy"]},
@@ -382,7 +382,7 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
                     "description":"Leave blank for native task creation. Non-empty shared declarations require an upstream with the task's verification backend."},
                 "owner_planner":member_id(), "co_planners":co_planners(),
                 "priority":{"type":"integer","minimum":1,"maximum":100},
-                "tags":tags(), "expected_tags":strings(),
+                "tags":tags(), "expected_tags":strings(), "expected_co_planners":co_planners(),
                 "dispatch_enabled":{"type":"boolean"},
             }),
         ),
@@ -520,6 +520,11 @@ mod tests {
         assert!(full["inputSchema"]["properties"]
             .get("frozen_statement")
             .is_some());
+
+        for schema in [&full, &narrowed] {
+            let props = &schema["inputSchema"]["properties"];
+            assert_eq!(props["expected_co_planners"], props["co_planners"]);
+        }
 
         let admin = session("admin", Some("Ops"), false, false);
         assert_eq!(
