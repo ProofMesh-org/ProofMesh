@@ -1,5 +1,6 @@
 //! Wave 3 (`PR-W3-01`) router contract tests:
 //! - `POST /api/tasks/{task_id}/nodes/{node_id}/review-count-counterexample` (`C-012`)
+//! - `POST /api/tasks/{task_id}/nodes/{node_id}/release`
 
 use super::*;
 use pm_domain::{ReviewCountCounterexampleRequest, ReviewCountCounterexampleResult};
@@ -17,7 +18,12 @@ impl PlannerControlService for CounterexampleTestPlanner {
         credentials: Credentials<'_>,
         now: f64,
     ) -> Result<AuthContext, DomainError> {
-        StubPlanner.authenticate(credentials, now).await
+        match credentials {
+            Credentials::Bearer(raw) if raw == session_cookie_for("named-planner") => {
+                Ok(context(Some("PlanA"), "planner"))
+            }
+            _ => StubPlanner.authenticate(credentials, now).await,
+        }
     }
     async fn task_credits(&self, task_id: &str) -> Result<Value, DomainError> {
         StubPlanner.task_credits(task_id).await
@@ -63,14 +69,21 @@ impl PlannerControlService for CounterexampleTestPlanner {
     }
     async fn force_release_node(
         &self,
-        actor: &pm_domain::PlannerActor,
+        _actor: &pm_domain::PlannerActor,
         node_id: &str,
         reason: &str,
-        now: f64,
+        expected_lease_epoch: Option<i32>,
+        _now: f64,
     ) -> Result<pm_domain::ForceReleaseNodeResult, DomainError> {
-        StubPlanner
-            .force_release_node(actor, node_id, reason, now)
-            .await
+        if expected_lease_epoch.is_some_and(|epoch| epoch != 7) {
+            return Err(DomainError::Conflict("stale_lease".into()));
+        }
+        Ok(pm_domain::ForceReleaseNodeResult {
+            node_id: node_id.into(),
+            status: "OPEN".into(),
+            released: true,
+            reason: reason.into(),
+        })
     }
     async fn review_count_counterexample(
         &self,
@@ -146,6 +159,44 @@ fn post_review(path: &str, token: Option<&str>, body: Value) -> Request<Body> {
         b = b.header(header::AUTHORIZATION, format!("Bearer {tok}"));
     }
     b.body(Body::from(body.to_string())).expect("request")
+}
+
+#[tokio::test]
+async fn release_checks_epoch_and_rejects_unguarded_browser_writes() {
+    let app = counterexample_app();
+    let path = "/api/tasks/T-1/nodes/n-1/release";
+    let post = |body| post_review(path, Some("named-planner"), body);
+    for bad in [
+        json!(null),
+        json!(false),
+        json!(0),
+        json!(-1),
+        json!("7"),
+        json!(1.5),
+        json!(2147483648_i64),
+    ] {
+        let req = post(json!({"expected_lease_epoch":bad}));
+        assert_eq!(call(app.clone(), req).await.0, StatusCode::BAD_REQUEST);
+    }
+    let old_ui = post(json!({"reason":"workbench_force_release"}));
+    assert_eq!(call(app.clone(), old_ui).await.0, StatusCode::CONFLICT);
+    let mut browser = post(json!({}));
+    browser
+        .headers_mut()
+        .insert(header::HOST, "mesh.example".parse().unwrap());
+    browser
+        .headers_mut()
+        .insert(header::ORIGIN, "https://mesh.example".parse().unwrap());
+    assert_eq!(call(app.clone(), browser).await.0, StatusCode::CONFLICT);
+    let stale = post(json!({"expected_lease_epoch":6}));
+    assert_eq!(call(app.clone(), stale).await.0, StatusCode::CONFLICT);
+    let current = post(json!({"reason":"workbench_force_release","expected_lease_epoch":7}));
+    assert_eq!(call(app.clone(), current).await.0, StatusCode::OK);
+    // Retain the earlier contract for non-browser planner scripts.
+    assert_eq!(
+        call(app, post(json!({"reason":"maintenance"}))).await.0,
+        StatusCode::OK
+    );
 }
 
 #[tokio::test]
@@ -273,4 +324,51 @@ async fn review_count_counterexample_enforces_auth_validation_and_transitions() 
     assert_eq!(dismissed["failure_id"], 8);
     assert_eq!(dismissed["disposition"], "DISMISSED");
     assert_eq!(dismissed["status"], "OPEN");
+}
+
+#[tokio::test]
+async fn counterexample_review_requires_same_origin_for_planner_cookies() {
+    let origin = "https://mesh.example";
+    let path = "/api/tasks/T-1/nodes/n-1/review-count-counterexample";
+    let app = build_router(
+        state_with(&[RouteGroup::Planner])
+            .with_github_web(Some(Arc::new(auth_csrf_ratelimit::CsrfWebFlow(origin))))
+            .with_planner_service(Some(Arc::new(CounterexampleTestPlanner))),
+    );
+    let cookie = format!(
+        "{}={}",
+        crate::extract::SESSION_COOKIE,
+        session_cookie_for("named-planner")
+    );
+    for (source, expected) in [
+        (None, StatusCode::FORBIDDEN),
+        (Some("https://evil.example"), StatusCode::FORBIDDEN),
+        (Some(origin), StatusCode::OK),
+    ] {
+        let mut request = post_review(
+            path,
+            None,
+            json!({
+                "failure_id": 7, "decision": "confirm", "review_note": "verified"
+            }),
+        );
+        request
+            .headers_mut()
+            .insert(header::COOKIE, cookie.parse().unwrap());
+        if let Some(value) = source {
+            request
+                .headers_mut()
+                .insert(header::ORIGIN, value.parse().unwrap());
+        }
+        let (status, _, body) = call(app.clone(), request).await;
+        assert_eq!(status, expected);
+        if expected == StatusCode::OK {
+            assert_eq!(json(&body)["disposition"], "CONFIRMED");
+        } else {
+            assert_eq!(json(&body)["error"], "same-origin request required");
+        }
+    }
+    let (status, _, body) = call(app, request_with_token(path, "admin")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(json(&body)["error"], "route_not_taken_over");
 }

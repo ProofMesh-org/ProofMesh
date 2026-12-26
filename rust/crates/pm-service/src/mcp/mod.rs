@@ -25,9 +25,9 @@ use crate::auth::{AuthContext, VERIFIER_ROLES};
 use crate::live::tiers::{normalize_harness, normalize_model_id};
 use crate::live::ModelTierCatalog;
 use crate::mcp::catalog::{
-    can_call_tool, is_admin_tool, is_canonical_planner_tool, is_known_tool, is_legacy_alias,
-    is_planner_tool, is_prover_tool, tools_for_role, DECOMPOSITION_GUIDANCE, FAILURE_CLASSES,
-    MCP_PROTOCOL_VERSIONS, NOTE_KINDS,
+    can_call_tool, is_admin_tool, is_canonical_planner_tool, is_known_tool, is_planner_tool,
+    is_prover_tool, tools_for_role, DECOMPOSITION_GUIDANCE, FAILURE_CLASSES, MCP_PROTOCOL_VERSIONS,
+    NOTE_KINDS,
 };
 use crate::mcp::skeleton::{
     check_child_statement_attributes, check_scoped_fragment, expand_skeleton, validate_module_names,
@@ -69,6 +69,8 @@ use std::sync::Arc;
 #[derive(Debug, Clone, Default)]
 pub struct McpSession {
     pub auth: AuthContext,
+    /// Old browser builds must refresh before confirming a force release.
+    pub require_release_epoch: bool,
     pub allow_agent_approve_replan: bool,
     pub allow_planner_adopt: bool,
     pub planner_can_create_tasks: bool,

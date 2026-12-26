@@ -78,6 +78,25 @@ pub(super) fn decode_task_metadata(
     })
 }
 
+/// Check the same locked snapshot that will be used to end the session.
+/// A heartbeat may extend this lease without changing its epoch.
+pub(super) fn locked_release_epoch(
+    row: &sqlx::postgres::PgRow,
+    expected: Option<i32>,
+    now: f64,
+) -> Result<Option<i32>, DomainError> {
+    let status: &str = row.try_get("status").map_err(map_sqlx)?;
+    let epoch: i32 = row.try_get("lease_epoch").map_err(map_sqlx)?;
+    let leased = (status == "LEASED").then_some(epoch);
+    if let Some(expected) = expected {
+        let expires_at: Option<f64> = row.try_get("lease_expires_at").map_err(map_sqlx)?;
+        if leased != Some(expected) || !expires_at.is_some_and(|until| until > now) {
+            return Err(DomainError::Conflict("stale_lease".into()));
+        }
+    }
+    Ok(leased)
+}
+
 /// Mirror `proofmesh/service.py::release_session` (`outcome = 'FORCE_RELEASED'`).
 pub(super) async fn force_release_node_session_tx(
     tx: &mut PgConnection,

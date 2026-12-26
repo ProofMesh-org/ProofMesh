@@ -2,7 +2,7 @@
 
 ## Rust Host 的自动检查
 
-部署包含此变更的 Host 后，Lean 任务的 `decompose_node`（及旧别名 `submit_skeleton`、`submit_refinement`）自动调用 `pm_domain::reflector`。不需要 Agent 手动调用工具、设置开关或提交自检结果。新建子节点与复用的共享子节点均受检查。完整证明提交不经过拆分检查。
+部署包含此变更的 Host 后，Lean 任务的 `decompose_node`（`mode="skeleton"` 或 `mode="refinement"`）自动调用 `pm_domain::reflector`。不需要 Agent 手动调用工具、设置开关或提交自检结果。新建子节点与复用的共享子节点均受检查。完整证明提交不经过拆分检查。
 
 | 错误码 | 判定 | Agent 应如何处理 |
 | --- | --- | --- |
@@ -23,7 +23,7 @@
 
 ## 35 分钟走一遍
 
-1. **5 分钟，冻结输入。** 记下任务 ID、节点 ID、版本、原本准备怎样派单，以及本次要回答的一个问题。保存 `get_task_overview(task_id)` 返回的 JSON 对象为 `overview.json`。若监控已开启且可用，把 `get_metacognition_report(task_id, detail="full")` 的 JSON 对象另存为 `report.json`。监控返回 `available: false` 时省略 `--report`，沿用任务概览；从 MCP 回执中取工具结果本身。
+1. **5 分钟，冻结输入。** 记下任务 ID、节点 ID、版本、原本准备怎样派单，以及本次要回答的一个问题。保存 `inspect_task(view="overview", task_id=...)` 返回的 JSON 对象为 `overview.json`。若监控已开启且可用，把 `get_metacognition_report(task_id, detail="full")` 的 JSON 对象另存为 `report.json`。监控返回 `available: false` 时省略 `--report`，沿用任务概览；从 MCP 回执中取工具结果本身。
 2. **5 分钟，准备材料。** 汇总任务概览（可选再带监控报告）。把生成的 JSON 与负责人核对过的 Lean 签名、允许导入、必要的前置定义和经批准的公开路线依据交给独立会话。原始导出与记录放在仓库外。按需删除无关信息，尤其是在把材料传给外部模型前。
 
    原命令 `python examples/reflector_packet.py overview.json NODE_ID --report report.json > packet.json` 的脚本已随 #387 删除，这一步当前无替代入口。

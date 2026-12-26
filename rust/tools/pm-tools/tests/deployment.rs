@@ -124,6 +124,21 @@ fn service_inherits_host_environment() {
     assert!(!unit.contains("Environment=PROOFMESH_RUST_BIND"));
 }
 #[test]
+fn blue_green_production_templates_match_slot_contract() {
+    let unit = template("production/pm-host@.service");
+    assert!(unit.contains("EnvironmentFile=/etc/proofmesh/server.env"));
+    assert!(unit.contains("EnvironmentFile=/etc/proofmesh/pm-host.env"));
+    assert!(unit.contains("EnvironmentFile=/etc/proofmesh/pm-host-%i.env"));
+    assert!(unit.contains("EnvironmentFile=-/opt/proofmesh/production/host-%i/host.env"));
+    assert!(unit.contains("ExecStart=/opt/proofmesh/production/host-%i/bin/pm-host"));
+    assert!(unit.contains("KillMode=mixed"));
+    assert!(unit.contains("TimeoutStopSec=45"));
+    assert!(!unit.contains("Environment=PROOFMESH_RUST_BIND"));
+
+    let upstream = template("production/host-upstream.caddy");
+    assert_eq!(proxies(&upstream), vec!["127.0.0.1:8788"]);
+}
+#[test]
 fn forwarded_groups_present() {
     let env = template("pm-host.env.example");
     assert!(
@@ -289,28 +304,169 @@ fn caddy_overrides_only_draft() {
 }
 
 #[cfg(target_os = "linux")]
+struct CaddyServer(std::process::Child);
+
+#[cfg(target_os = "linux")]
+impl Drop for CaddyServer {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires Caddy; CI runs the ignored deployment tests explicitly"]
+fn production_web_assets_survive_one_cutover() {
+    use std::{
+        os::unix::{fs::symlink, net::UnixStream},
+        time::{Duration, Instant},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    let socket = base.join("http.sock");
+    for release in ["a", "b", "c"] {
+        fs::create_dir_all(base.join(release).join("assets")).unwrap();
+        fs::write(base.join(release).join("index.html"), release).unwrap();
+    }
+    const JS: &str = "text/javascript";
+    let assets = [
+        (
+            "a",
+            "Workbench-A_b-cd12.js",
+            JS,
+            "import('./Tree-aabbccdd.js')",
+        ),
+        ("a", "Tree-aabbccdd.js", JS, "export default 'a'"),
+        (
+            "a",
+            "Workbench-aaaabbbb.css",
+            "text/css",
+            ".tree{color:red}",
+        ),
+        ("a", "Math-Bold-abcdefgh.woff2", "font/woff2", "font"),
+        ("b", "Shared-12345678.js", JS, "export default 'current'"),
+        ("b", "Workbench-bbbbbbbb.js", JS, "export default 'b'"),
+        ("b", "plain.css", "text/css", "body{}"),
+    ];
+    for (release, file, _, content) in assets {
+        fs::write(base.join(release).join("assets").join(file), content).unwrap();
+    }
+    fs::write(base.join("a/assets/Shared-12345678.js"), "old").unwrap();
+    let previous_only = ["plain.js", "page-12345678.html", "script-12345678.js.map"];
+    for name in previous_only {
+        fs::write(base.join("a/assets").join(name), "old").unwrap();
+    }
+    let switch = |name: &str, release: &str| {
+        symlink(base.join(release), base.join("next")).unwrap();
+        fs::rename(base.join("next"), base.join(name)).unwrap();
+    };
+    switch("web", "a");
+    fs::write(
+        base.join("web-assets.caddy"),
+        template("production/web-assets.caddy"),
+    )
+    .unwrap();
+    let config = base.join("Caddyfile");
+    fs::write(
+        &config,
+        r#"{
+    admin off
+}
+http://:8080 {
+    bind unix/{$PROOFMESH_PRODUCTION_ROOT}/http.sock
+    route {
+        import web-assets.caddy
+        handle {
+            root * {$PROOFMESH_PRODUCTION_ROOT}/web
+            try_files {path} /index.html
+            file_server
+        }
+    }
+}
+"#,
+    )
+    .unwrap();
+    let mut server = CaddyServer(
+        caddy()
+            .args(["run", "--adapter", "caddyfile", "--config"])
+            .arg(config)
+            .env("PROOFMESH_PRODUCTION_ROOT", base)
+            .env("XDG_CONFIG_HOME", base.join("config"))
+            .env("XDG_DATA_HOME", base.join("data"))
+            .spawn()
+            .unwrap(),
+    );
+    let started = Instant::now();
+    while UnixStream::connect(&socket).is_err() {
+        assert!(server.0.try_wait().unwrap().is_none(), "Caddy exited");
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "Caddy startup timeout"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .unix_socket(socket)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let get = |path: &str| {
+        client
+            .get(format!("http://localhost{path}"))
+            .send()
+            .unwrap()
+    };
+    let check = |path: &str, mime: &str, body: &str| {
+        let response = get(path);
+        assert_eq!(response.status(), 200, "{path}");
+        let content_type = response.headers()["content-type"].to_str().unwrap();
+        let actual = content_type.split(';').next().unwrap();
+        assert!(
+            actual == mime || (mime == JS && actual == "application/javascript"),
+            "{path}: {actual}"
+        );
+        assert_eq!(response.bytes().unwrap(), body, "{path}");
+    };
+
+    // Load the old page, but request its lazy modules only after switching.
+    check("/", "text/html", "a");
+    switch("web-previous", "a");
+    switch("web", "b");
+    check("/workbench", "text/html", "b");
+    for (_, name, mime, content) in assets {
+        check(&format!("/assets/{name}"), mime, content);
+    }
+    for name in previous_only.into_iter().chain(["Unknown-12345678.js"]) {
+        let path = format!("/assets/{name}");
+        let response = get(&path);
+        assert_eq!(response.status(), 404, "{path}");
+        assert_eq!(response.headers()["cache-control"], "no-store", "{path}");
+    }
+    switch("web-previous", "b");
+    switch("web", "c");
+    assert_eq!(get("/assets/Workbench-A_b-cd12.js").status(), 404);
+    check("/assets/Workbench-bbbbbbbb.js", JS, "export default 'b'");
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires Caddy; CI runs the ignored deployment tests explicitly"]
 fn public_metrics_denied() {
     use std::{
         io::{BufRead, BufReader, Write},
         net::{TcpListener, TcpStream},
-        process::Child,
         time::{Duration, Instant},
     };
-    struct Server(Child);
-    impl Drop for Server {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
     let dir = tempfile::tempdir().unwrap();
     let addr = TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
         .unwrap();
-    let mut server = Server(
+    let mut server = CaddyServer(
         caddy()
             .args(["run", "--adapter", "caddyfile", "--config"])
             .arg(root().join("deploy/Caddyfile.example"))
@@ -370,20 +526,12 @@ fn draft_routes_and_internal_isolation() {
     use std::{
         io::{BufRead, BufReader, Read, Write},
         net::{SocketAddr, TcpListener, TcpStream},
-        process::Child,
         sync::{
             atomic::{AtomicBool, Ordering},
             Arc,
         },
         time::{Duration, Instant},
     };
-    struct Server(Child);
-    impl Drop for Server {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
     struct MockUpstream {
         addr: SocketAddr,
         stop: Arc<AtomicBool>,
@@ -502,7 +650,7 @@ fn draft_routes_and_internal_isolation() {
         .unwrap()
         .local_addr()
         .unwrap();
-    let mut server = Server(
+    let mut server = CaddyServer(
         caddy()
             .args(["run", "--adapter", "caddyfile", "--config"])
             .arg(root().join("deploy/Caddyfile.example"))

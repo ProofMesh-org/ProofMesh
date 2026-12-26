@@ -496,6 +496,12 @@ impl<R: AuthRepository> AuthService<R> {
             .await
             .map_err(DataError::into_domain)?
         {
+            if m.last_used_at.is_none_or(|prev| now - prev >= 60.0) {
+                let _ = self
+                    .repo
+                    .touch_member_token_last_used(&hash, now, 60.0)
+                    .await;
+            }
             let mut ctx = identity(Some(m.member_id), &m.roles)?;
             ctx.trusted_verifier |= ctx.roles.contains("admin");
             ctx.via_pat = secret.starts_with(pm_domain::PAT_PREFIX);

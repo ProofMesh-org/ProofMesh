@@ -253,6 +253,13 @@ pub(super) async fn get_task_overview_bundle(
                     WHEN 'DECOMPOSED' THEN COALESCE(glue_proof, '') ~ '[^[:space:]]'
                     ELSE false
                 END AS has_assembly_body,
+                CASE status
+                    WHEN 'VERIFIED' THEN COALESCE(octet_length(verified_body), 0)::bigint
+                                       + COALESCE(octet_length(verified_helpers), 0)
+                    WHEN 'DECOMPOSED' THEN COALESCE(octet_length(glue_proof), 0)::bigint
+                                         + COALESCE(octet_length(glue_helpers), 0)
+                    ELSE 0
+                END AS assembly_fragment_bytes,
                 difficulty, min_tier, preferred_tier, claimed_by, lease_expires_at,
                 contributor, model_id, model_family, harness, harness_version, planner_guidance,
                 hypothesis_changes
@@ -281,6 +288,7 @@ pub(super) async fn get_task_overview_bundle(
             pause_category: row.try_get("pause_category")?,
             has_glue: row.try_get("has_glue")?,
             has_assembly_body: row.try_get("has_assembly_body")?,
+            assembly_fragment_bytes: row.try_get("assembly_fragment_bytes")?,
             difficulty: row.try_get("difficulty")?,
             min_tier: row.try_get("min_tier")?,
             preferred_tier: row.try_get("preferred_tier")?,

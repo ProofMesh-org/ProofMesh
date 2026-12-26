@@ -6,16 +6,57 @@ pub(crate) mod proposals;
 pub(crate) mod validation;
 
 use super::*;
+use crate::repo::nodes::{check_receipt_replay, insert_receipt, ReceiptKey};
+use sha2::{Digest, Sha256};
+
+fn ensure_task_not_archived(status: &str) -> Result<(), DomainError> {
+    if status == "ARCHIVED" {
+        return Err(DomainError::Conflict(
+            "cannot replan an archived task".into(),
+        ));
+    }
+    Ok(())
+}
 
 pub(super) async fn replan_node(
     repo: &PgRepositories,
     actor: &PlannerActor,
     req: &ResetNodeReplanRequest,
+    operation_id: Option<&str>,
+    expected_version: Option<i32>,
 ) -> Result<ResetNodeReplanResult, DomainError> {
     let node_id = req.node_id.trim();
     if node_id.is_empty() {
         return Err(DomainError::BadRequest("node_id is required".into()));
     }
+    if expected_version.is_some_and(|version| version <= 0) {
+        return Err(DomainError::BadRequest(
+            "expected_version must be a positive integer".into(),
+        ));
+    }
+    let operation_id = operation_id
+        .map(|id| validate_entity_id("operation_id", id))
+        .transpose()?;
+    let receipt = operation_id.as_deref().map(|id| {
+        // A planner reset has no worker lease. Its key must stay stable when
+        // another worker claims the node or the planner reconnects.
+        let key = ReceiptKey {
+            operation: "replan_node",
+            member_id: actor.member_id.as_deref().unwrap_or_default(),
+            agent_id: if actor.member_id.is_some() {
+                "member"
+            } else {
+                "host"
+            },
+            node_id,
+            lease_epoch: 0,
+            submission_id: id,
+        };
+        // Only the normalized target and optional version are business inputs.
+        // The server timestamp is different on every retry.
+        let payload = serde_json::json!([node_id, expected_version]).to_string();
+        (key, format!("{:x}", Sha256::digest(payload.as_bytes())))
+    });
     let now = req.now;
     let mut tx = repo
         .pool
@@ -52,7 +93,7 @@ pub(super) async fn replan_node(
     .fetch_one(&mut *tx)
     .await
     .map_err(map_sqlx)?;
-    if grew || !subtree_ids.iter().any(|id| id == node_id) {
+    if !subtree_ids.iter().any(|id| id == node_id) {
         return Err(DomainError::Conflict(
             "replan subtree changed or missing".into(),
         ));
@@ -79,7 +120,7 @@ pub(super) async fn replan_node(
         .collect();
 
     let task_row = sqlx::query(
-        "SELECT owner_planner, co_planners FROM tasks WHERE task_id = $1 FOR NO KEY UPDATE",
+        "SELECT status, owner_planner, co_planners FROM tasks WHERE task_id = $1 FOR NO KEY UPDATE",
     )
     .bind(&task_id)
     .fetch_optional(&mut *tx)
@@ -89,6 +130,35 @@ pub(super) async fn replan_node(
     let owner: Option<String> = task_row.try_get("owner_planner").map_err(map_sqlx)?;
     let co_raw: String = task_row.try_get("co_planners").map_err(map_sqlx)?;
     check_can_manage_task(actor, owner.as_deref(), &decode_str_list(&co_raw)?, false)?;
+    // The node lock serializes identical operations. Recheck authorization
+    // before replay, but never apply current mutation preconditions to a receipt.
+    if let Some((key, digest)) = &receipt {
+        let cached = check_receipt_replay(&mut tx, key, digest)
+            .await
+            .map_err(|err| match err {
+                DataError::Conflict(_) => DomainError::Conflict(
+                    "operation_id already used with a different request digest".into(),
+                ),
+                other => other.into_domain(),
+            })?;
+        if let Some(raw) = cached {
+            let result = serde_json::from_str(&raw)
+                .map_err(|e| DomainError::Internal(format!("invalid replan receipt: {e}")))?;
+            tx.commit().await.map_err(map_sqlx)?;
+            return Ok(result);
+        }
+    }
+    if expected_version.is_some_and(|expected| expected != version) {
+        return Err(DomainError::Conflict(
+            "node version differs from expected_version".into(),
+        ));
+    }
+    if grew {
+        return Err(DomainError::Conflict(
+            "replan subtree changed or missing".into(),
+        ));
+    }
+    ensure_task_not_archived(task_row.try_get("status").map_err(map_sqlx)?)?;
     if status == "PRUNED" {
         return Err(DomainError::Conflict("cannot replan a pruned node".into()));
     }
@@ -118,6 +188,19 @@ pub(super) async fn replan_node(
             ));
         }
     }
+
+    // A live node outside the subtree may depend on a descendant without
+    // sharing it via node_edges. Validate the reopened leaf before any writes.
+    dag::validate_replan_graph(
+        &mut tx,
+        &task_id,
+        node_id,
+        "OPEN",
+        &descendant_ids,
+        &[],
+        &[],
+    )
+    .await?;
 
     // Close any active contribution sessions on the target node and all pruned descendants.
     sqlx::query(
@@ -176,19 +259,24 @@ pub(super) async fn replan_node(
     .execute(&mut *tx)
     .await
     .map_err(map_sqlx)?;
-    sqlx::query("UPDATE tasks SET merged_source=NULL,merge_error=NULL WHERE task_id=$1")
-        .bind(&task_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx)?;
+    // The reset target is OPEN, so the last leaf completion will advance the generation.
+    apply::reopen_task(&mut tx, &task_id, false).await?;
     let new_version: i32 = updated.try_get("version").map_err(map_sqlx)?;
-    tx.commit().await.map_err(map_sqlx)?;
-    Ok(ResetNodeReplanResult {
+    let result = ResetNodeReplanResult {
         node_id: node_id.to_string(),
         version: new_version,
         status: "OPEN".into(),
         replanned_at: now,
-    })
+    };
+    if let Some((key, digest)) = &receipt {
+        let encoded = serde_json::to_string(&result)
+            .map_err(|e| DomainError::Internal(format!("encode replan receipt: {e}")))?;
+        insert_receipt(&mut tx, key, digest, &encoded)
+            .await
+            .map_err(DataError::into_domain)?;
+    }
+    tx.commit().await.map_err(map_sqlx)?;
+    Ok(result)
 }
 
 pub(super) async fn review_count_counterexample(

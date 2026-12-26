@@ -1,0 +1,834 @@
+{
+  "schema_version": 1,
+  "snapshot": "2026-12-25T20:48:19Z",
+  "scope": "ProofMesh-org 的 10 个公开仓库。依据所列 main 提交核对源码、测试与部署模板，未核验线上部署。端口为默认值或示例，空数组表示未列固定监听。关系按调用、编排、迁移或测试方向记录。evidence 使用仓库 ID、仓内路径和行号，行号对应各仓 sha。pins.match 比较锁定提交与清单提交，仅表示两者是否相同。",
+  "status_labels": {
+    "implemented": "已有实现",
+    "retired": "独立入口弃用",
+    "fixture": "离线模板"
+  },
+  "edge_status_labels": {
+    "implemented": "已有实现",
+    "conditional": "按配置接入",
+    "retired": "退役或迁移",
+    "fixture": "离线夹具"
+  },
+  "repositories": [
+    {
+      "id": "host",
+      "name": "ProofMesh",
+      "visibility": "public",
+      "ref": "main",
+      "sha": "7dedcf8d998d9e9c5207f07263d48955cb9a361e",
+      "group": "控制与接入",
+      "label": "ProofMesh 主控",
+      "status": "implemented",
+      "role": "Rust pm-host 4.3.1 接受 REST 和 MCP 请求，管理身份、证明树、项目与租约，核对验证回执后写入业务库。",
+      "entrypoints": [
+        "pm-host",
+        "pm-host --migrate",
+        "/api 与 /mcp",
+        "/api/v4/projects"
+      ],
+      "config": [
+        "PROOFMESH_DATABASE_URL",
+        "PROOFMESH_RUST_BIND",
+        "PROOFMESH_CAPABILITIES",
+        "PROOFMESH_ORIGIN",
+        "PROOFMESH_RUST_GITHUB_LOGIN",
+        "PM_VERIFY_URL",
+        "PM_VERIFY_SUBMIT_TOKEN",
+        "PM_VERIFY_RECEIPT_KEY",
+        "PM_VERIFY_WORKER_ID",
+        "PM_VERIFY_QUARANTINE_TOKEN",
+        "PM_VERIFY_DELIVERY_LANES",
+        "PM_VERIFY_RUNNER_LANES",
+        "PROOFMESH_GITHUB_CLIENT_ID",
+        "PROOFMESH_GITHUB_CLIENT_SECRET"
+      ],
+      "ports": [
+        "8787 回环默认",
+        "8788 部署样例与 Daemon 内网"
+      ],
+      "dependencies": [
+        "PostgreSQL",
+        "独立 Verifier 按需接入",
+        "GitHub OAuth 可选"
+      ],
+      "boundary": "缺省只开六组只读能力。core 增加 metrics、mcp、planner。projects、admin-control 单独启用。项目交付的验证结果与评审状态分别维护。",
+      "evidence": [
+        "host/rust/crates/pm-domain/src/lib.rs:9",
+        "host/rust/crates/pm-host/src/main.rs:60-90",
+        "host/rust/crates/pm-host/src/config.rs:37-47",
+        "host/rust/crates/pm-host/src/config.rs:149-161",
+        "host/rust/crates/pm-host/src/config/parsing.rs:70-122",
+        "host/rust/crates/pm-router/src/lib.rs:105-146",
+        "host/deploy/pm-host.env.example:5-34",
+        "host/rust/crates/pm-host/src/config/verifier.rs:168-206",
+        "host/rust/crates/pm-host/src/config/verifier.rs:369-526",
+        "host/rust/crates/pm-service/src/verifier/reconciler/delivery.rs:367-399",
+        "host/rust/crates/pm-router/src/routes/account.rs:858-882",
+        "host/rust/crates/pm-host/src/config.rs:328-363",
+        "host/rust/crates/pm-host/src/config/pg.rs:29-113"
+      ]
+    },
+    {
+      "id": "web",
+      "name": "proofmesh-web",
+      "visibility": "public",
+      "ref": "main",
+      "sha": "c53113b47986385c651f0245ad5244266023d9db",
+      "group": "控制与接入",
+      "label": "浏览器工作台",
+      "status": "implemented",
+      "role": "React 静态站提供监控、任务、项目和管理页面。浏览器读取 Host 的会话与能力，再按授权显示功能。",
+      "entrypoints": [
+        "src/main.tsx",
+        "/monitor",
+        "/workbench",
+        "/projects",
+        "/admin"
+      ],
+      "config": [
+        "window.__PROOFMESH_CONFIG__",
+        "VITE_API_BASE",
+        "VITE_API_TARGET"
+      ],
+      "ports": [
+        "4173 Vite 开发首选",
+        "4174 Vite 预览首选",
+        "8799 仅默认开发代理目标"
+      ],
+      "dependencies": [
+        "React 19",
+        "TypeScript",
+        "Vite",
+        "Host REST 与 MCP"
+      ],
+      "boundary": "前端配置对访问者可见。权限由 Host 复核。当前 Host 对旧 Goldbach 管理路径返回 404。",
+      "evidence": [
+        "web/src/main.tsx:8-17",
+        "web/src/App.tsx:210-261",
+        "web/src/api/config.ts:11-71",
+        "web/src/api/endpoints.ts:144-203",
+        "web/src/pages/AdminPage.tsx:80-118",
+        "web/vite.config.ts:13-53",
+        "web/package.json:3-24",
+        "host/rust/crates/pm-router/src/registration.rs:4-37"
+      ]
+    },
+    {
+      "id": "client",
+      "name": "proofmesh-client",
+      "visibility": "public",
+      "ref": "main",
+      "sha": "6d9f075241578ed7e820151d8349610019c1e31e",
+      "group": "控制与接入",
+      "label": "成员客户端",
+      "status": "implemented",
+      "role": "Python CLI 负责设备授权、按角色保存凭据、转发 MCP 与 REST，并可安装参与者 Worker。",
+      "entrypoints": [
+        "proofmesh-client",
+        "proofmesh-mcp-stdio",
+        "client.pyz login / api / mcp"
+      ],
+      "config": [
+        "--url",
+        "--token-file",
+        "PROOFMESH_TOKEN",
+        "PROOFMESH_PROXY",
+        "--no-auto-upgrade"
+      ],
+      "ports": [],
+      "dependencies": [
+        "Python 3.11+ 标准库",
+        "Host",
+        "可选 Docker Compose"
+      ],
+      "boundary": "默认 MCP 通过标准输入输出，无本地 HTTP 监听。Worker 安装另需 Docker 权限。个人凭据与服务签名材料独立。",
+      "evidence": [
+        "client/pyproject.toml:5-21",
+        "client/README.md:48-63",
+        "client/README.md:67-92",
+        "client/README.md:100-110",
+        "client/proofmesh_client/installers/compose.yml:4-27"
+      ]
+    },
+    {
+      "id": "daemon",
+      "name": "proofmesh-daemon",
+      "visibility": "public",
+      "ref": "main",
+      "sha": "d77f753dc6b5e4eaa6cf3cebe0ddafe1aa26c9aa",
+      "group": "控制与接入",
+      "label": "自托管部署栈",
+      "status": "implemented",
+      "role": "Compose 编排 Caddy 静态站与反向代理、pm-host 和 PostgreSQL。Host 启动前迁移数据库并引导凭据。",
+      "entrypoints": [
+        "compose.yml",
+        "host/entrypoint.sh",
+        "web/Dockerfile"
+      ],
+      "config": [
+        ".env.example",
+        "release-pins.json",
+        "PROOFMESH_HOST_IMAGE",
+        "PROOFMESH_WEB_IMAGE",
+        "POSTGRES_PASSWORD",
+        "PROOFMESH_BIND",
+        "PROOFMESH_PORT",
+        "PROOFMESH_DATABASE_URL",
+        "PROOFMESH_CAPABILITIES",
+        "PROOFMESH_VERIFIER_UPSTREAM",
+        "PROOFMESH_UPSTREAM"
+      ],
+      "ports": [
+        "8080 默认仅发布到回环",
+        "8788 Host 容器内",
+        "5432 PostgreSQL 容器内"
+      ],
+      "dependencies": [
+        "Docker Compose",
+        "Caddy",
+        "PostgreSQL 16",
+        "Host 与 Web 镜像"
+      ],
+      "boundary": "默认不启动独立 Verifier、Worker 或 Goldbach 适配器。Web 探活只覆盖静态入口。release-pins.json 中四项提交均早于对应仓库的快照。",
+      "evidence": [
+        "daemon/compose.yml:8-85",
+        "daemon/host/entrypoint.sh:5-46",
+        "daemon/web/Dockerfile:88-121",
+        "daemon/web/Dockerfile:181-200",
+        "daemon/release-pins.json:1-7"
+      ]
+    },
+    {
+      "id": "verifier",
+      "name": "ProofMesh-Verifier",
+      "visibility": "public",
+      "ref": "main",
+      "sha": "c35b04bc077524420e16ba2a573d31c2e1317766",
+      "group": "验证",
+      "label": "独立验证服务",
+      "status": "implemented",
+      "role": "Server 管理作业和租约，Worker 调用执行器，服务签署正式回执。统一 L1 池处理草稿与正式任务，专项档位和实验 Runner 独立配置。",
+      "entrypoints": [
+        "pm-verifier-server",
+        "pm-worker --service",
+        "pm-verifier-contract 离线预检"
+      ],
+      "config": [
+        "PM_VERIFY_BIND",
+        "PM_VERIFY_WORKER_BIND",
+        "PM_VERIFY_STATE",
+        "PM_VERIFY_CAPABILITY",
+        "PM_VERIFY_ENVIRONMENT",
+        "PM_VERIFY_SUBMIT_TOKEN",
+        "PM_VERIFY_RECEIPT_KEY",
+        "PM_VERIFY_HOST_URL",
+        "PM_VERIFY_QUARANTINE_TOKEN",
+        "PM_VERIFY_RUNNER_BIN",
+        "PM_VERIFY_RUNNER_ALLOWLIST"
+      ],
+      "ports": [
+        "8791 默认回环，双端口时供内部提交与查询",
+        "8792 Worker 分口样例，需显式开启",
+        "专项队列按实例设端口"
+      ],
+      "dependencies": [
+        "Host",
+        "独立状态目录",
+        "Lean 与 Lake 或专用 Runner"
+      ],
+      "boundary": "双端口部署仅将指定 Worker POST 路径交给反向代理。草稿队列存于内存，不签发受信回执。项目交付的执行、核验、评审分开记录。",
+      "evidence": [
+        "verifier/README.md:3-16",
+        "verifier/deploy/README.md:9-39",
+        "verifier/deploy/README.md:43-53",
+        "verifier/rust/crates/pm-verifier-server/src/http.rs:2663-2719",
+        "verifier/rust/crates/pm-worker/src/service.rs:975-1059",
+        "verifier/docs/CUTOVER_AND_SWITCHOVER.md:34-56",
+        "verifier/rust/crates/pm-verifier-server/src/main.rs:459-471",
+        "host/rust/crates/pm-service/src/verifier/reconciler/delivery.rs:367-399"
+      ]
+    },
+    {
+      "id": "dashboard",
+      "name": "proofmesh-dashboard",
+      "visibility": "public",
+      "ref": "main",
+      "sha": "9f0044b82f3f57f11ef3cfd56cf922e6857b9afc",
+      "group": "退役入口",
+      "label": "旧管理面板",
+      "status": "retired",
+      "role": "上游主线入口仅向标准错误输出迁移提示并返回退出码 2。管理入口已迁到 Web 的 /admin。",
+      "entrypoints": [
+        "pm_admin_panel.py"
+      ],
+      "config": [],
+      "ports": [],
+      "dependencies": [
+        "Python 标准库"
+      ],
+      "boundary": "入口不启动 HTTP 服务、不发起外联、不读取凭据。管理权限由 Host 核对。",
+      "evidence": [
+        "dashboard/pm_admin_panel.py:2-19",
+        "dashboard/pm_admin_panel.py:22-28",
+        "dashboard/README.md:3-10"
+      ]
+    },
+    {
+      "id": "adapter",
+      "name": "ProofMesh-Adapter-Goldbach",
+      "visibility": "public",
+      "ref": "main",
+      "sha": "de7b55a2db6589bae3078f1acfb08a7d422ee502",
+      "group": "研究台与外联",
+      "label": "Goldbach 独立适配器",
+      "status": "implemented",
+      "role": "离线筛选与回放事件。在线运行时读取题面，跟踪项目交付、提交通道与结算，持久化到本机 SQLite。",
+      "entrypoints": [
+        "pm-goldbach-adapter preview / replay",
+        "pm-goldbach-adapter once / daemon",
+        "sync / ingest / reconcile / dispatch / settle"
+      ],
+      "config": [
+        "PROOFMESH_BASE_URL",
+        "PROOFMESH_PROJECT_ID",
+        "PROOFMESH_TOKEN",
+        "GOLDBACH_SITE",
+        "GOLDBACH_TOKEN",
+        "PROOFMESH_REPORT_SECRET",
+        "PROOFMESH_ADAPTER_DB_PATH",
+        "PROOFMESH_RUST_GOLDBACH_CLI",
+        "PROOFMESH_RUST_GOLDBACH_STATE_DIR",
+        "PROOFMESH_SETTLEMENT_SINK_URL",
+        "PROOFMESH_WRITER_EPOCH"
+      ],
+      "ports": [],
+      "dependencies": [
+        "SQLite",
+        "Host projects 能力",
+        "受控 Goldbach CLI",
+        "Goldbach 主站"
+      ],
+      "boundary": "在线命令可产生外部写入，凭据按来源隔离。项目派发前还会核对版本与证据等级。积分回流需配置与 Host 同源的接收端。",
+      "evidence": [
+        "adapter/README.md:3-14",
+        "adapter/contracts/interface.json:55-144",
+        "adapter/contracts/interface.json:157-256",
+        "adapter/docs/CUTOVER_AND_ROLLBACK.md:32-38",
+        "adapter/docs/CUTOVER_AND_ROLLBACK.md:62-86",
+        "adapter/src/runtime.rs:850-861",
+        "host/rust/crates/pm-domain/src/projects.rs:126-141",
+        "host/rust/crates/pm-router/src/routes/projects.rs:29-63",
+        "adapter/src/runtime/delivery.rs:19-151"
+      ]
+    },
+    {
+      "id": "bench725",
+      "name": "ProofMesh-Bench-725",
+      "visibility": "public",
+      "ref": "main",
+      "sha": "0be9d1f9c51ee7504c1713f189e3202ce5b214cd",
+      "group": "研究台与外联",
+      "label": "725 实验研究台",
+      "status": "implemented",
+      "role": "开展数值实验、障碍记录和断点恢复。runner-v1 将作业交给计算程序，pm-bridge 可把实验报告交给项目工作区。",
+      "entrypoints": [
+        "pm-parity-lab",
+        "pm-parity-daemon",
+        "pm-math-core",
+        "contracts/runner-v1/adapter.py",
+        "contracts/pm-bridge/e6_handoff.py"
+      ],
+      "config": [
+        "bench.json",
+        "--job",
+        "--out",
+        "--artifacts-dir",
+        "PM_PARITY_LAB_BIN",
+        "PM_MATH_CORE_BIN",
+        "PMBridgeClient.base_url",
+        "PMBridgeClient.dry_run"
+      ],
+      "ports": [],
+      "dependencies": [
+        "Rust 工作区",
+        "Python 适配层",
+        "Host projects 仅在线交付时需要"
+      ],
+      "boundary": "低层客户端默认可发请求。实验结果只提供数值证据。自动复核还需工单锁定 runner_v1、专用队列与获准的可执行包装程序。",
+      "evidence": [
+        "bench725/README.md:9-23",
+        "bench725/contracts/runner-v1/adapter.py:910-947",
+        "bench725/contracts/runner-v1/adapter.py:2352-2378",
+        "bench725/contracts/pm-bridge/client.py:173-224",
+        "bench725/contracts/pm-bridge/e6_handoff.py:201-275"
+      ]
+    },
+    {
+      "id": "config",
+      "name": "ProofMesh-Bench-Config",
+      "visibility": "public",
+      "ref": "main",
+      "sha": "211d7f2803fd1306ab289306626ae74cda0926d5",
+      "group": "研究台与外联",
+      "label": "离线配置模板",
+      "status": "fixture",
+      "role": "根据清单验证合成请求并预览工作、交付和能力匹配。可用脚本对比主仓的测试清单。",
+      "entrypoints": [
+        "pm-bench-config describe",
+        "pm-bench-config preview",
+        "scripts/check_fixture_parity.py"
+      ],
+      "config": [
+        "--manifest",
+        "examples/bench.json",
+        "examples/request.json",
+        "--workbenches-v1",
+        "--verifier-lanes"
+      ],
+      "ports": [],
+      "dependencies": [
+        "Rust 与 JSON",
+        "Python 仅用于对照检查"
+      ],
+      "boundary": "不执行任务、不联网、不写业务库。离线预检的字段规则与 Host 存在差异，不能代替主控校验。",
+      "evidence": [
+        "config/README.md:3-12",
+        "config/src/main.rs:10-24",
+        "config/src/lib.rs:128-162",
+        "config/scripts/check_fixture_parity.py:352-395",
+        "host/rust/crates/pm-domain/src/projects.rs:376-422"
+      ]
+    },
+    {
+      "id": "lean4",
+      "name": "ProofMesh-Bench-Lean4",
+      "visibility": "public",
+      "ref": "main",
+      "sha": "5b751891fc7ff255ab0bcaca44a8b1be98bbbb24",
+      "group": "研究台与外联",
+      "label": "Lean4 规划库",
+      "status": "retired",
+      "role": "已弃用的独立 Rust 库，保留规划草稿、骨架展开、装配检查及迁移用清单，便于固定版本的跨仓契约测试。",
+      "entrypoints": [
+        "src/lib.rs",
+        "src/planning.rs",
+        "src/skeleton.rs",
+        "src/assembly.rs"
+      ],
+      "config": [
+        "bench.json",
+        "examples/request.json"
+      ],
+      "ports": [],
+      "dependencies": [
+        "Rust 库",
+        "本地合成夹具"
+      ],
+      "boundary": "主仓 pm-service 已内置规划模块，独立仓只保留迁移与回归材料。规划稿不构成核验或注册。",
+      "evidence": [
+        "lean4/README.md:3-18",
+        "lean4/README.md:24-28",
+        "lean4/src/lib.rs:1-5",
+        "lean4/src/planning.rs:151-233",
+        "host/rust/crates/pm-service/src/planning.rs:1-19"
+      ]
+    }
+  ],
+  "external": [
+    {
+      "id": "pg",
+      "label": "PostgreSQL",
+      "role": "Host 业务状态、迁移与派发对账。"
+    },
+    {
+      "id": "github",
+      "label": "GitHub",
+      "role": "Host 可通过 GitHub OAuth 核验成员身份。"
+    },
+    {
+      "id": "goldbach",
+      "label": "Goldbach 主站",
+      "role": "独立的题目、网关与计分系统。"
+    },
+    {
+      "id": "cli",
+      "label": "受控 Goldbach CLI",
+      "role": "适配器启动的外部命令行工具。"
+    },
+    {
+      "id": "lean",
+      "label": "本地 Lean 环境",
+      "role": "Worker 按项目锁定的工具链和依赖执行 Lean 检查。"
+    },
+    {
+      "id": "worker",
+      "label": "验证 Worker",
+      "role": "由 Verifier 仓提供，在执行节点部署。参与者与专用 Worker 凭据及任务范围不同。"
+    }
+  ],
+  "edges": [
+    {
+      "from": "daemon",
+      "to": "web",
+      "label": "编排静态资源和反代入口",
+      "status": "implemented",
+      "evidence": [
+        "daemon/compose.yml:64-79",
+        "daemon/web/Dockerfile:25-37"
+      ]
+    },
+    {
+      "from": "daemon",
+      "to": "host",
+      "label": "启动、迁移并转发业务请求",
+      "status": "implemented",
+      "evidence": [
+        "daemon/host/entrypoint.sh:5-46",
+        "daemon/compose.yml:31-52",
+        "daemon/web/Dockerfile:181-216"
+      ]
+    },
+    {
+      "from": "daemon",
+      "to": "pg",
+      "label": "默认启动数据库，可改用外置库",
+      "status": "implemented",
+      "evidence": [
+        "daemon/compose.yml:8-38"
+      ]
+    },
+    {
+      "from": "host",
+      "to": "pg",
+      "label": "读写业务状态与派发对账",
+      "status": "implemented",
+      "evidence": [
+        "host/rust/crates/pm-host/src/config/pg.rs:29-113",
+        "host/proofmesh/schema/sql/migrations/0028-external-verifier-dispatches.sql:4-62"
+      ]
+    },
+    {
+      "from": "web",
+      "to": "host",
+      "label": "会话、业务快照、REST 与 MCP",
+      "status": "implemented",
+      "evidence": [
+        "web/src/core/session.tsx:191-229",
+        "web/src/api/endpoints.ts:144-203",
+        "host/rust/crates/pm-router/src/registration.rs:178-188"
+      ]
+    },
+    {
+      "from": "web",
+      "to": "host",
+      "label": "旧 Goldbach 管理路由返回 404",
+      "status": "retired",
+      "evidence": [
+        "web/src/api/endpoints.ts:199-203",
+        "host/rust/crates/pm-router/src/registration.rs:4-37",
+        "host/rust/crates/pm-router/src/tests/route_matrix.rs:696-741"
+      ]
+    },
+    {
+      "from": "client",
+      "to": "host",
+      "label": "设备授权、MCP 代理与 REST",
+      "status": "implemented",
+      "evidence": [
+        "client/README.md:48-50",
+        "client/README.md:67-78",
+        "client/README.md:100-110",
+        "host/rust/crates/pm-router/src/registration.rs:68-78"
+      ]
+    },
+    {
+      "from": "host",
+      "to": "github",
+      "label": "启用 OAuth 后核验身份",
+      "status": "conditional",
+      "evidence": [
+        "host/rust/crates/pm-host/src/config.rs:328-363",
+        "host/rust/crates/pm-host/src/wiring/runtime.rs:269-295"
+      ]
+    },
+    {
+      "from": "host",
+      "to": "verifier",
+      "label": "内部入队、查询状态并核对回执",
+      "status": "conditional",
+      "evidence": [
+        "host/rust/crates/pm-host/src/config/verifier.rs:168-206",
+        "verifier/deploy/README.md:49-53",
+        "host/rust/crates/pm-service/src/verifier/reconciler/delivery.rs:164-216"
+      ]
+    },
+    {
+      "from": "verifier",
+      "to": "host",
+      "label": "成员凭据复核，隔离回调仅限直接回环",
+      "status": "conditional",
+      "evidence": [
+        "verifier/deploy/README.md:17-25",
+        "verifier/deploy/README.md:51-52",
+        "host/rust/crates/pm-router/src/registration.rs:295-300",
+        "host/rust/crates/pm-router/src/routes/account.rs:858-882"
+      ]
+    },
+    {
+      "from": "daemon",
+      "to": "verifier",
+      "label": "按白名单转发 Worker POST",
+      "status": "conditional",
+      "evidence": [
+        "daemon/compose.yml:69-73",
+        "daemon/web/Dockerfile:88-121",
+        "verifier/deploy/README.md:43-49"
+      ]
+    },
+    {
+      "from": "client",
+      "to": "worker",
+      "label": "按需安装参与者容器",
+      "status": "conditional",
+      "evidence": [
+        "client/README.md:82-92",
+        "client/proofmesh_client/installers/compose.yml:4-27"
+      ]
+    },
+    {
+      "from": "worker",
+      "to": "verifier",
+      "label": "上报容量、申领租约、返回执行结果",
+      "status": "implemented",
+      "evidence": [
+        "verifier/deploy/README.md:43-60",
+        "verifier/rust/crates/pm-verifier-server/src/http.rs:2663-2719"
+      ]
+    },
+    {
+      "from": "worker",
+      "to": "lean",
+      "label": "编译锁定项目并检查公理",
+      "status": "conditional",
+      "evidence": [
+        "verifier/rust/crates/pm-executor/src/probe.rs:423-443",
+        "verifier/rust/crates/pm-executor/src/probe.rs:857-892"
+      ]
+    },
+    {
+      "from": "dashboard",
+      "to": "web",
+      "label": "退出并提示人工迁移至 /admin",
+      "status": "retired",
+      "evidence": [
+        "dashboard/pm_admin_panel.py:2-28",
+        "web/src/pages/AdminPage.tsx:80-118"
+      ]
+    },
+    {
+      "from": "adapter",
+      "to": "host",
+      "label": "项目工单、交付、派发保护与可选积分回流",
+      "status": "conditional",
+      "evidence": [
+        "adapter/contracts/interface.json:181-254",
+        "adapter/src/runtime/settle.rs:248-305",
+        "host/rust/crates/pm-router/src/routes/projects.rs:29-63"
+      ]
+    },
+    {
+      "from": "adapter",
+      "to": "goldbach",
+      "label": "查题与签名分配报告",
+      "status": "conditional",
+      "evidence": [
+        "adapter/contracts/interface.json:157-180",
+        "adapter/docs/CUTOVER_AND_ROLLBACK.md:82-83"
+      ]
+    },
+    {
+      "from": "adapter",
+      "to": "cli",
+      "label": "按题检查、对账与受控派发",
+      "status": "conditional",
+      "evidence": [
+        "adapter/src/runtime.rs:759-925",
+        "adapter/docs/CUTOVER_AND_ROLLBACK.md:84-86"
+      ]
+    },
+    {
+      "from": "cli",
+      "to": "goldbach",
+      "label": "查询网关状态或提交",
+      "status": "conditional",
+      "evidence": [
+        "adapter/docs/CUTOVER_AND_ROLLBACK.md:84-86"
+      ]
+    },
+    {
+      "from": "bench725",
+      "to": "host",
+      "label": "通过 pm-bridge 交付实验报告",
+      "status": "conditional",
+      "evidence": [
+        "bench725/contracts/pm-bridge/client.py:173-224",
+        "bench725/contracts/pm-bridge/e6_handoff.py:332-398",
+        "host/rust/crates/pm-router/src/routes/projects.rs:29-63"
+      ]
+    },
+    {
+      "from": "worker",
+      "to": "bench725",
+      "label": "需专用队列、作业输入和可执行包装程序",
+      "status": "conditional",
+      "evidence": [
+        "host/rust/crates/pm-service/src/verifier/lanes/runner.rs:158-217",
+        "verifier/rust/crates/pm-worker/src/service.rs:975-1059",
+        "bench725/contracts/runner-v1/adapter.py:2352-2378"
+      ]
+    },
+    {
+      "from": "host",
+      "to": "bench725",
+      "label": "跨仓测试固定实验清单和报告",
+      "status": "fixture",
+      "evidence": [
+        "host/tests/cross_repo/workbenches-v1.json:16-60"
+      ]
+    },
+    {
+      "from": "host",
+      "to": "lean4",
+      "label": "跨仓测试固定规划样例",
+      "status": "fixture",
+      "evidence": [
+        "host/tests/cross_repo/workbenches-v1.json:61-77"
+      ]
+    },
+    {
+      "from": "lean4",
+      "to": "host",
+      "label": "主仓已内置规划逻辑，独立库弃用",
+      "status": "retired",
+      "evidence": [
+        "lean4/README.md:3-12",
+        "host/rust/crates/pm-service/src/planning.rs:1-19"
+      ]
+    },
+    {
+      "from": "config",
+      "to": "host",
+      "label": "离线比较测试清单和能力集合",
+      "status": "fixture",
+      "evidence": [
+        "config/scripts/check_fixture_parity.py:352-395"
+      ]
+    }
+  ],
+  "pins": [
+    {
+      "from": "host",
+      "to": "client",
+      "sha": "6d9f075241578ed7e820151d8349610019c1e31e",
+      "kind": "release",
+      "match": true,
+      "evidence": [
+        "host/deploy/production/release.json:3"
+      ]
+    },
+    {
+      "from": "host",
+      "to": "web",
+      "sha": "c53113b47986385c651f0245ad5244266023d9db",
+      "kind": "release",
+      "match": true,
+      "evidence": [
+        "host/deploy/production/release.json:4"
+      ]
+    },
+    {
+      "from": "host",
+      "to": "verifier",
+      "sha": "c35b04bc077524420e16ba2a573d31c2e1317766",
+      "kind": "release",
+      "match": true,
+      "evidence": [
+        "host/deploy/production/release.json:5"
+      ]
+    },
+    {
+      "from": "host",
+      "to": "bench725",
+      "sha": "9587e52432dc75e4ddee1aa32511c02b02acdc8c",
+      "kind": "fixture",
+      "match": false,
+      "evidence": [
+        "host/tests/cross_repo/workbenches-v1.json:18"
+      ]
+    },
+    {
+      "from": "host",
+      "to": "lean4",
+      "sha": "6a6e1b223d5a76075b9449c208bc21cdd647629f",
+      "kind": "fixture",
+      "match": false,
+      "evidence": [
+        "host/tests/cross_repo/workbenches-v1.json:63"
+      ]
+    },
+    {
+      "from": "host",
+      "to": "verifier",
+      "sha": "c35b04bc077524420e16ba2a573d31c2e1317766",
+      "kind": "fixture",
+      "match": true,
+      "evidence": [
+        "host/tests/cross_repo/workbenches-v1.json:80"
+      ]
+    },
+    {
+      "from": "daemon",
+      "to": "host",
+      "sha": "42f7ba38ac8bab770290655664d4553bd2bb08de",
+      "kind": "compose",
+      "match": false,
+      "evidence": [
+        "daemon/release-pins.json:3"
+      ]
+    },
+    {
+      "from": "daemon",
+      "to": "web",
+      "sha": "0b148b2ee09fb49943c45d24f083edba29065155",
+      "kind": "compose",
+      "match": false,
+      "evidence": [
+        "daemon/release-pins.json:4"
+      ]
+    },
+    {
+      "from": "daemon",
+      "to": "verifier",
+      "sha": "06ec835e99b19d0627fbf63103cc543b70f5e35a",
+      "kind": "compose",
+      "match": false,
+      "evidence": [
+        "daemon/release-pins.json:5"
+      ]
+    },
+    {
+      "from": "daemon",
+      "to": "client",
+      "sha": "c3f8c4c2c7634311c18f29d0d3996044d4e67958",
+      "kind": "compose",
+      "match": false,
+      "evidence": [
+        "daemon/release-pins.json:6"
+      ]
+    }
+  ]
+}

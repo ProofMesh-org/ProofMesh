@@ -632,7 +632,7 @@ async fn pg_failed_renew_empty_claim_poll_and_rejections_do_not_mark_working() {
         .rpc(
             "RenewFree",
             "tools/call",
-            json!({"name":"renew_lease","arguments":{"node_id":"n-free"}}),
+            json!({"name":"manage_lease","arguments":{"action":"renew","node_id":"n-free"}}),
             T0 + 1.0,
         )
         .await;
@@ -653,7 +653,7 @@ async fn pg_failed_renew_empty_claim_poll_and_rejections_do_not_mark_working() {
         .any(|r| r.0 == "RenewMiss" && r.1 == "manage_lease"));
     assert!(mp
         .iter()
-        .any(|r| r.0 == "RenewFree" && r.1 == "renew_lease"));
+        .any(|r| r.0 == "RenewFree" && r.1 == "manage_lease"));
 
     // 2. `claim_node` without node_id resolves to `claim_next_node`: empty poll on a
     //    nonexistent task filter returns `claimed:false` with `isError:false` -> connected.

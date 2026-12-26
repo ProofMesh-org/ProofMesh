@@ -67,9 +67,10 @@ pub(super) async fn list_active_delivery_verifications(
                     v.dispatch_state = 'pending_dispatch'
                     AND ($5::text IS NULL OR w.spec->>'build_tier' = $5)
                     AND b.enabled = TRUE
-                    AND d.review_status = 'pending'
                     AND v.work_version = w.version
-                    AND w.status IN ('SUBMITTED', 'ACCEPTED')
+                    AND (d.review_status, w.status) IN (
+                        ('pending', 'SUBMITTED'), ('accepted', 'ACCEPTED')
+                    )
                 )
            )
          ORDER BY v.updated_at ASC

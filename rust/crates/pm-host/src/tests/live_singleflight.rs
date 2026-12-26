@@ -824,3 +824,74 @@ async fn shared_member_flight_never_leaks_leader_personal_override_added_mid_fli
     assert_eq!(repo.call_count(), 3);
     assert_eq!(service.live_in_flight_len(), 0);
 }
+
+#[tokio::test]
+async fn private_live_ttl_cache_coalesces_sequential_authenticated_reads() {
+    let repo = ControlledLiveRepo::new(lease_raw(&[("Alice", "lab-model")]));
+    let info = RuntimeInfo {
+        service: SERVICE_NAME.to_string(),
+        version: HOST_VERSION.to_string(),
+        api_mode: "headless".to_string(),
+        database_backend: "postgresql".to_string(),
+        backend: "lean".to_string(),
+        verifier_mode: "remote".to_string(),
+        public_dashboard: true,
+        auth_required: true,
+        github_login: false,
+        endpoints: RuntimeEndpoints::default(),
+    };
+    let registry = Arc::new(ServiceRegistry::new(
+        repo.clone(),
+        MockSystemRepository::new(info),
+        StaticTokenConfig::default(),
+        TierConfig::default(),
+    ));
+    let service = RegistryService::new(
+        registry,
+        Duration::from_secs(60),
+        HealthExtras {
+            l1_sandbox: "remote".to_string(),
+            unsafe_host_l1: false,
+            metacognition: false,
+        },
+    )
+    .with_private_live_cache_ttl(Duration::from_secs(2));
+
+    let first = fetch_live(
+        &service,
+        &member_auth("Alice", "prover"),
+        false,
+        FULL_DASHBOARD,
+    )
+    .await
+    .unwrap();
+    let second = fetch_live(
+        &service,
+        &member_auth("Bob", "prover"),
+        false,
+        FULL_DASHBOARD,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        repo.call_count(),
+        1,
+        "TTL cache should serve sequential shared member read"
+    );
+    assert_eq!(first.json_bytes().unwrap(), second.json_bytes().unwrap());
+
+    service.invalidate_live_coalescer();
+    let _third = fetch_live(
+        &service,
+        &member_auth("Alice", "prover"),
+        false,
+        FULL_DASHBOARD,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        repo.call_count(),
+        2,
+        "invalidation must flush private TTL cache"
+    );
+}

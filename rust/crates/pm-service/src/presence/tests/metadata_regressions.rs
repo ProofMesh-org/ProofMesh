@@ -3,15 +3,6 @@
 
 use super::*;
 
-fn tool_payload(reply: &Value) -> Value {
-    serde_json::from_str(
-        reply["result"]["content"][0]["text"]
-            .as_str()
-            .expect("tool result text"),
-    )
-    .expect("tool payload JSON")
-}
-
 fn tracker_entry(
     fx: &Fixture,
     member: &str,
@@ -21,154 +12,6 @@ fn tracker_entry(
         .active(now)
         .into_iter()
         .find(|e| e.member_key == member)
-}
-
-#[tokio::test]
-async fn failed_report_presence_after_empty_ping_keeps_unknown_identity_and_tier() {
-    let fx = Fixture::simple();
-    let ada = Fixture::session("Ada", "prover");
-    let t0 = 1_700_000_000.0;
-
-    // Empty ping alone: connected, no PG row, and no identity metadata.
-    let ping = fx.rpc(&ada, "ping", json!({}), t0).await;
-    assert!(matches!(&ping, McpOutcome::Reply(r) if r["result"] == json!({})));
-    assert_eq!(fx.repo.presence_writes.load(Ordering::SeqCst), 0);
-    assert!(fx.repo.presence.lock().unwrap().is_empty());
-
-    // Failed report_presence: model_id present, harness missing -> validation error
-    // before repo.report_presence. Must not leak model_id into display/tracker.
-    let out = fx
-        .tool(
-            &ada,
-            "report_presence",
-            json!({"model_id": "gpt-6.2-astra"}),
-            t0 + 1.0,
-        )
-        .await;
-    let McpOutcome::Reply(reply) = out else {
-        panic!("expected reply");
-    };
-    assert_eq!(reply["result"]["isError"], true, "{reply}");
-    assert_eq!(fx.repo.presence_writes.load(Ordering::SeqCst), 0);
-    assert!(fx.repo.presence.lock().unwrap().is_empty());
-
-    let snap = fx.snap(t0 + 2.0, false).await;
-    let row = member_row(&snap, "Ada").expect("still connected from liveness");
-    assert_eq!(row["harness"], "unknown", "{row}");
-    assert_eq!(row["model_id"], "unknown", "{row}");
-    assert_eq!(row["model_tier"], "U", "{row}");
-    // Activity timestamp still refreshed (pre-execute liveness is allowed).
-    assert_eq!(row["last_seen_at"], t0 + 1.0);
-
-    let tr = tracker_entry(&fx, "Ada", t0 + 2.0).expect("tracker entry");
-    assert_eq!(tr.harness, None);
-    assert_eq!(tr.model_id, None);
-}
-
-#[tokio::test]
-async fn report_presence_updates_identity_only_after_full_validation_and_repo_success() {
-    let fx = Fixture::simple();
-    let ada = Fixture::session("Ada", "prover");
-    let t0 = 1_700_000_000.0;
-
-    // Valid report_presence commits normalized identity + tier.
-    let ok = fx
-        .tool(
-            &ada,
-            "report_presence",
-            json!({"model_id": "claude-sonnet-5", "harness": "cli"}),
-            t0,
-        )
-        .await;
-    let McpOutcome::Reply(ok_reply) = ok else {
-        panic!("expected reply");
-    };
-    assert_eq!(ok_reply["result"]["isError"], false, "{ok_reply}");
-    assert_eq!(tool_payload(&ok_reply)["ok"], true);
-    let snap = fx.snap(t0 + 1.0, false).await;
-    let row = member_row(&snap, "Ada").expect("Ada");
-    assert_eq!(row["model_id"], "claude-sonnet-5");
-    assert_eq!(row["harness"], "cli");
-    assert_eq!(row["model_tier"], "C");
-    let tr = tracker_entry(&fx, "Ada", t0 + 1.0).unwrap();
-    assert_eq!(tr.model_id.as_deref(), Some("claude-sonnet-5"));
-    assert_eq!(tr.harness.as_deref(), Some("cli"));
-    let writes = fx.repo.presence_writes.load(Ordering::SeqCst);
-
-    // Missing harness -> validation failure; identity/tier unchanged, no PG write.
-    let missing = fx
-        .tool(
-            &ada,
-            "report_presence",
-            json!({"model_id": "gpt-6.2-astra"}),
-            t0 + 2.0,
-        )
-        .await;
-    let McpOutcome::Reply(missing) = missing else {
-        panic!("expected reply");
-    };
-    assert_eq!(missing["result"]["isError"], true, "{missing}");
-    // Invalid harness normalization failure too.
-    let bad = fx
-        .tool(
-            &ada,
-            "report_presence",
-            json!({"model_id": "gpt-6.2-astra", "harness": "bad\nharness"}),
-            t0 + 3.0,
-        )
-        .await;
-    let McpOutcome::Reply(bad) = bad else {
-        panic!("expected reply");
-    };
-    assert_eq!(bad["result"]["isError"], true, "{bad}");
-    // Repository write failure after validation/normalization must not update identity.
-    *fx.repo.presence_fail.lock().unwrap() = true;
-    let repo_fail = fx
-        .tool(
-            &ada,
-            "report_presence",
-            json!({"model_id": "gpt-6.2-astra", "harness": "codex"}),
-            t0 + 4.0,
-        )
-        .await;
-    let McpOutcome::Reply(repo_fail) = repo_fail else {
-        panic!("expected reply");
-    };
-    assert_eq!(repo_fail["result"]["isError"], true, "{repo_fail}");
-    *fx.repo.presence_fail.lock().unwrap() = false;
-    assert_eq!(fx.repo.presence_writes.load(Ordering::SeqCst), writes);
-
-    let unchanged = fx.snap(t0 + 5.0, false).await;
-    let row = member_row(&unchanged, "Ada").expect("Ada");
-    assert_eq!(row["model_id"], "claude-sonnet-5");
-    assert_eq!(row["harness"], "cli");
-    assert_eq!(row["model_tier"], "C");
-    let tr = tracker_entry(&fx, "Ada", t0 + 5.0).unwrap();
-    assert_eq!(tr.model_id.as_deref(), Some("claude-sonnet-5"));
-    assert_eq!(tr.harness.as_deref(), Some("cli"));
-
-    // Only a later valid report_presence updates model/harness/tier.
-    let ok2 = fx
-        .tool(
-            &ada,
-            "report_presence",
-            json!({"model_id": "gpt-6.2-astra", "harness": "codex"}),
-            t0 + 6.0,
-        )
-        .await;
-    let McpOutcome::Reply(ok2) = ok2 else {
-        panic!("expected reply");
-    };
-    assert_eq!(ok2["result"]["isError"], false, "{ok2}");
-    assert_eq!(tool_payload(&ok2)["ok"], true);
-    let updated = fx.snap(t0 + 7.0, false).await;
-    let row = member_row(&updated, "Ada").unwrap();
-    assert_eq!(row["model_id"], "gpt-6.2-astra");
-    assert_eq!(row["harness"], "codex");
-    assert_eq!(row["model_tier"], "S");
-    let tr = tracker_entry(&fx, "Ada", t0 + 7.0).unwrap();
-    assert_eq!(tr.model_id.as_deref(), Some("gpt-6.2-astra"));
-    assert_eq!(tr.harness.as_deref(), Some("codex"));
 }
 
 #[tokio::test]
@@ -187,8 +30,8 @@ async fn forged_ping_metadata_does_not_change_identity_tier_or_etag_but_refreshe
     let ok = fx
         .tool(
             &ada,
-            "report_presence",
-            json!({"model_id": "claude-sonnet-5", "harness": "cli"}),
+            "search_knowledge",
+            json!({"scope": "lemmas", "query": "ring", "model_id": "claude-sonnet-5", "harness": "cli"}),
             t0,
         )
         .await;
@@ -300,8 +143,8 @@ async fn failed_tool_with_attribution_args_does_not_touch_identity_metadata() {
     let ok = fx
         .tool(
             &ada,
-            "report_presence",
-            json!({"model_id": "claude-sonnet-5", "harness": "cli"}),
+            "search_knowledge",
+            json!({"scope": "lemmas", "query": "ring", "model_id": "claude-sonnet-5", "harness": "cli"}),
             t0 + 10.0,
         )
         .await;
@@ -361,26 +204,6 @@ async fn presence_writes_are_exactly_once_per_tool_call() {
     assert!(matches!(&ping, McpOutcome::Reply(r) if r["result"] == json!({})));
     assert_eq!(fx.repo.presence_writes.load(Ordering::SeqCst), 0);
     assert!(fx.repo.presence.lock().unwrap().is_empty());
-
-    // Successful non-substantive tool: exactly one pre-execute PG write.
-    let fx = Fixture::simple();
-    let guide = fx
-        .tool(
-            &ada,
-            "get_decomposition_guide",
-            json!({"model_id": "gpt-6.2-astra", "harness": "forged"}),
-            t0,
-        )
-        .await;
-    let McpOutcome::Reply(guide) = guide else {
-        panic!("expected reply");
-    };
-    assert_eq!(guide["result"]["isError"], false, "{guide}");
-    assert_eq!(fx.repo.presence_writes.load(Ordering::SeqCst), 1);
-    let snap = fx.snap(t0 + 1.0, false).await;
-    let row = member_row(&snap, "Ada").expect("Ada");
-    assert_eq!(row["model_id"], "unknown", "{row}");
-    assert_eq!(row["harness"], "unknown", "{row}");
 
     // Successful substantive tool: exactly one post-success PG write with attribution.
     let fx = Fixture::simple();
@@ -460,31 +283,4 @@ async fn presence_writes_are_exactly_once_per_tool_call() {
     let row = member_row(&snap, "Ada").expect("Ada");
     assert_eq!(row["model_id"], "unknown", "{row}");
     assert_eq!(row["harness"], "unknown", "{row}");
-
-    // Empty ping then valid report_presence: exactly one PG write via repo,
-    // and the pre-existing tracker entry receives the validated identity.
-    let fx = Fixture::simple();
-    fx.rpc(&ada, "ping", json!({}), t0).await;
-    assert_eq!(fx.repo.presence_writes.load(Ordering::SeqCst), 0);
-    let rp = fx
-        .tool(
-            &ada,
-            "report_presence",
-            json!({"model_id": "claude-sonnet-5", "harness": "cli"}),
-            t0 + 1.0,
-        )
-        .await;
-    let McpOutcome::Reply(rp) = rp else {
-        panic!("expected reply");
-    };
-    assert_eq!(rp["result"]["isError"], false, "{rp}");
-    assert_eq!(tool_payload(&rp)["ok"], true);
-    assert_eq!(fx.repo.presence_writes.load(Ordering::SeqCst), 1);
-    let snap = fx.snap(t0 + 2.0, false).await;
-    let row = member_row(&snap, "Ada").expect("Ada");
-    assert_eq!(row["model_id"], "claude-sonnet-5", "{row}");
-    assert_eq!(row["harness"], "cli", "{row}");
-    let tr = tracker_entry(&fx, "Ada", t0 + 2.0).expect("tracker entry");
-    assert_eq!(tr.model_id.as_deref(), Some("claude-sonnet-5"));
-    assert_eq!(tr.harness.as_deref(), Some("cli"));
 }

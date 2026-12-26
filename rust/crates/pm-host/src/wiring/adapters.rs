@@ -204,10 +204,11 @@ where
         actor: &PlannerActor,
         node_id: &str,
         reason: &str,
+        expected_lease_epoch: Option<i32>,
         now: f64,
     ) -> Result<ForceReleaseNodeResult, DomainError> {
         self.planner
-            .force_release_node(actor, node_id, reason, now)
+            .force_release_node(actor, node_id, reason, expected_lease_epoch, now)
             .await
     }
 

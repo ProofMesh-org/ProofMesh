@@ -90,7 +90,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             Some(_) => return rpc_error(rpc_id, -32602, "Unknown tool or invalid arguments"),
         };
         if !is_known_tool(tool_name) {
-            return rpc_error(rpc_id, -32602, "Unknown tool or invalid arguments");
+            return rpc_error(rpc_id, -32602, "Unknown or retired MCP tool");
         }
 
         let primary_role = session.auth.primary_role.as_deref().unwrap_or("");
@@ -108,14 +108,6 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             if !matches!(primary_role, "planner" | "admin") {
                 return rpc_error(rpc_id, -32003, "planner role required");
             }
-        }
-
-        if is_legacy_alias(tool_name) {
-            tracing::debug!(
-                target: "proofmesh.mcp",
-                legacy_tool = tool_name,
-                "deprecated legacy MCP tool alias invoked"
-            );
         }
 
         // Stage 2: resolve canonical orthogonal tools to underlying native handlers.
@@ -258,6 +250,52 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             "get_task_overview" => {
                 reject_embedded_credentials(args)?;
                 let task_id = validate_task_id(required_str(args, "task_id")?)?;
+                let limit = match args.get("limit") {
+                    None | Some(Value::Null) => 50usize,
+                    Some(v) => {
+                        let n = v.as_i64().ok_or_else(|| {
+                            DomainError::BadRequest(
+                                "limit must be an integer between 1 and 200".into(),
+                            )
+                        })?;
+                        if !(1..=200).contains(&n) {
+                            return Err(DomainError::BadRequest(
+                                "limit must be an integer between 1 and 200".into(),
+                            )
+                            .into());
+                        }
+                        n as usize
+                    }
+                };
+                let offset = match args.get("offset") {
+                    None | Some(Value::Null) => 0usize,
+                    Some(v) => {
+                        let n = v.as_i64().ok_or_else(|| {
+                            DomainError::BadRequest("offset must be a non-negative integer".into())
+                        })?;
+                        if n < 0 {
+                            return Err(DomainError::BadRequest(
+                                "offset must be a non-negative integer".into(),
+                            )
+                            .into());
+                        }
+                        n as usize
+                    }
+                };
+                let node_id = match args.get("node_id") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+                    Some(_) => {
+                        return Err(DomainError::BadRequest(
+                            "node_id must be a non-empty string".into(),
+                        )
+                        .into());
+                    }
+                };
+                let include_pruned = args
+                    .get("include_pruned")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 let bundle = self
                     .repo
                     .get_task_overview_bundle(task_id, now)
@@ -267,12 +305,19 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 let verification_job_access = self
                     .verification_job_access_for_overview(session, &bundle)
                     .await;
-                Ok(build_task_overview_payload(
+                let opts = super::overview::OverviewOptions {
+                    limit,
+                    offset,
+                    node_id,
+                    include_pruned,
+                };
+                Ok(build_task_overview_payload_with_options(
                     &bundle,
                     self.config.import_evidence.as_ref(),
                     self.config.observed_verifier_ready,
                     &verification_job_access,
                     now,
+                    &opts,
                 ))
             }
             "search_verified_lemmas" => self

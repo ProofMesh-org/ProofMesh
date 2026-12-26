@@ -1,11 +1,11 @@
 //! Run against PostgreSQL 16. Each test owns a private v3 -> v4 upgrade.
 use pm_data::{
-    apply_schema_migrations, load_schema_bundle, LeaseReclaimer, PgPoolConfig, PgPoolHandle,
-    PgRepositories, ProjectRepository,
+    apply_schema_migrations, load_schema_bundle, ExternalVerifierRepository, LeaseReclaimer,
+    PgPoolConfig, PgPoolHandle, PgRepositories, ProjectRepository,
 };
 use pm_domain::{
     projects::{
-        Claim, Decision, DispatchGuard, NewWork, ProjectAction as Action, ProjectPage,
+        Binding, Claim, Decision, DispatchGuard, NewWork, ProjectAction as Action, ProjectPage,
         ProjectVisibility, Review, Source, Submission,
     },
     DomainError,
@@ -322,6 +322,14 @@ async fn dispatch_guard_pins_accepted_work_until_owner_releases_and_tombstones_i
     f.run("owner", review(&delivery, 1, Decision::Accepted))
         .await
         .unwrap();
+    // The manifest has no auto-verify capability. Review alone remains sufficient.
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM pm_delivery_verifications")
+            .fetch_one(f.pool.pool())
+            .await
+            .unwrap(),
+        0
+    );
     let sha: String = sqlx::query_scalar(
         "SELECT content_sha256 FROM pm_deliveries WHERE project_id='demo' AND delivery_id=$1",
     )
@@ -1041,6 +1049,90 @@ async fn migration_0018_defaults_existing_projects_to_private_and_enforces_visib
 }
 
 #[tokio::test]
+async fn reclaimer_pages_guards_independently_of_a_locked_node_and_retries_busy_guards() {
+    let Some(f) = Fixture::setup("guard_batches").await else {
+        return;
+    };
+    f.init().await;
+    sqlx::query(
+        "WITH t AS (
+             INSERT INTO tasks(task_id, module_name, frozen_statement, imports, backend)
+             VALUES ('guard-test', 'Demo', 'True', '[]', 'lean') RETURNING task_id
+         )
+         INSERT INTO nodes(task_id, node_id, statement, imports, status, lease_expires_at)
+         SELECT task_id, 'busy', 'True', '[]', 'LEASED', 999 FROM t",
+    )
+    .execute(f.pool.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "WITH items AS (
+             INSERT INTO pm_work_items(
+                 project_id, work_id, bench_id, manifest_version, kind, title, spec, created_by,
+                 status, lease_epoch
+             )
+             SELECT 'demo', 'w' || i, 'input', 'v1', 'test', 'Test', '{}', 'owner', 'ACCEPTED', 1
+             FROM generate_series(1, 132) i RETURNING work_id
+         ), deliveries AS (
+             INSERT INTO pm_deliveries(
+                 project_id, work_id, version, author_id, lease_epoch, request_id, kind,
+                 input_fingerprint, config_sha256, evidence_level, content, content_sha256,
+                 review_status, reviewer_id, review_note
+             )
+             SELECT 'demo', work_id, 1, 'a', 1, work_id, 'report', 'fixture', repeat('a', 64),
+                    'observation', 'test', repeat('b', 64), 'accepted', 'owner', 'ok'
+             FROM items RETURNING delivery_id, work_id, content_sha256
+         )
+         INSERT INTO pm_project_dispatch_guards(
+             guard_id, project_id, work_id, delivery_id, work_version, lease_epoch,
+             manifest_version, bench_id, kind, content_sha256, active, acquired_at, expires_at
+         )
+         SELECT gen_random_uuid(), 'demo', work_id, delivery_id, 1, 1, 'v1', 'input', 'test',
+                content_sha256, TRUE, now() - interval '2 hours',
+                CASE work_id WHEN 'w131' THEN NULL WHEN 'w132' THEN now() + interval '1 hour'
+                     ELSE now() - interval '1 hour' END
+         FROM deliveries",
+    )
+    .execute(f.pool.pool())
+    .await
+    .unwrap();
+
+    let mut busy = f.pool.begin_read_write().await.unwrap();
+    sqlx::query("SELECT node_id FROM nodes WHERE node_id = 'busy' FOR UPDATE")
+        .fetch_one(&mut *busy)
+        .await
+        .unwrap();
+    sqlx::query(
+        "SELECT 1 FROM pm_project_dispatch_guards WHERE expires_at < now()
+         ORDER BY guard_id LIMIT 1 FOR UPDATE",
+    )
+    .fetch_one(&mut *busy)
+    .await
+    .unwrap();
+    let sweep = || tokio::time::timeout(Duration::from_secs(5), f.repo.reclaim_if_leader(1000.0));
+    let report = sweep().await.unwrap().unwrap();
+    assert!(report.acquired_lock);
+    assert_eq!(report.expired_nodes, 0);
+    assert_eq!(report.expired_dispatch_guards, 129);
+    assert_eq!(sweep().await.unwrap().unwrap().total_reclaimed(), 0);
+    busy.rollback().await.unwrap();
+    let retried = sweep().await.unwrap().unwrap();
+    assert_eq!(retried.expired_nodes, 1);
+    assert_eq!(retried.expired_dispatch_guards, 1);
+    let (expired, protected): (i64, i64) = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE NOT active AND release_reason = 'expired'
+                                 AND released_at IS NOT NULL),
+                count(*) FILTER (WHERE active AND work_id IN ('w131', 'w132'))
+         FROM pm_project_dispatch_guards",
+    )
+    .fetch_one(f.pool.pool())
+    .await
+    .unwrap();
+    assert_eq!((expired, protected), (130, 2));
+    f.finish().await;
+}
+
+#[tokio::test]
 async fn public_visibility_allows_read_only_browsing_without_write_access() {
     let Some(f) = Fixture::setup("visibility").await else {
         return;
@@ -1176,6 +1268,158 @@ async fn public_visibility_allows_read_only_browsing_without_write_access() {
             let res = f.run_as("open-lab", reader, op).await;
             assert_eq!(res, Err(expected.clone()));
         }
+    }
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn delivery_verification_and_acceptance_unlock_dispatch_in_either_order() {
+    let Some(f) = Fixture::setup("review_order").await else {
+        return;
+    };
+    let cap = "lean4:l1";
+    for (index, project) in ["review-first", "in-flight", "verify-first"]
+        .into_iter()
+        .enumerate()
+    {
+        let run = |actor, action| f.run_as(project, Some(actor), action);
+        run(
+            "owner",
+            Action::Create {
+                title: "Review order".into(),
+                members: vec!["a".into()],
+                visibility: ProjectVisibility::Private,
+            },
+        )
+        .await
+        .unwrap();
+        let Action::Bind(bench, mut binding) = binding("input", 0, "v1", true) else {
+            unreachable!()
+        };
+        binding
+            .manifest
+            .as_mut()
+            .unwrap()
+            .delivery_kinds
+            .insert("report".into(), json!({"auto_verify_capability": cap}));
+        run("owner", Action::Bind(bench, binding)).await.unwrap();
+        run("owner", new_work("experiment", None)).await.unwrap();
+
+        // A returned, superseded delivery must never be selected for this work.
+        run("a", claim(1, 0)).await.unwrap();
+        let old = run("a", submit(1, 1, "r1", "first")).await.unwrap();
+        run(
+            "owner",
+            review(
+                old["delivery_id"].as_str().unwrap(),
+                1,
+                Decision::NeedsRevision,
+            ),
+        )
+        .await
+        .unwrap();
+        run("a", claim(2, 1)).await.unwrap();
+        let current = run("a", submit(2, 2, "r2", "second")).await.unwrap();
+        let id = current["delivery_id"].as_str().unwrap();
+        let sha = current["content_sha256"].as_str().unwrap();
+        let accept = || run("owner", review(id, 2, Decision::Accepted));
+        let guard = || {
+            run(
+                "owner",
+                Action::DispatchGuard(
+                    "experiment".into(),
+                    DispatchGuard {
+                        guard_id: format!("00112233-4455-4677-8899-aabbccddee{index:02}"),
+                        delivery_id: id.into(),
+                        work_version: 2,
+                        lease_epoch: 2,
+                        manifest_version: "v1".into(),
+                        bench_id: "input".into(),
+                        kind: "test".into(),
+                        content_sha256: sha.into(),
+                        evidence_level: None,
+                        ttl_secs: None,
+                    },
+                ),
+            )
+        };
+        let blocked = Err(DomainError::Conflict("dispatch_target_not_current".into()));
+        if project == "review-first" {
+            accept().await.unwrap();
+            assert_eq!(guard().await, blocked);
+        }
+        let list = |env| {
+            f.repo
+                .list_active_delivery_verifications(cap, env, Some(project), None, 8)
+        };
+        assert_eq!(
+            f.repo
+                .skip_superseded_delivery_verifications(cap, Some(project), None)
+                .await
+                .unwrap(),
+            1
+        );
+        if project == "review-first" {
+            for (capability, scope, tier) in [
+                ("lean4:other", project, None),
+                (cap, "other-project", None),
+                (cap, project, Some("heavy")),
+            ] {
+                assert!(f
+                    .repo
+                    .list_active_delivery_verifications(capability, "env", Some(scope), tier, 8)
+                    .await
+                    .unwrap()
+                    .is_empty());
+            }
+            let toggle = |expected_revision, enabled| {
+                Action::Bind(
+                    "input".into(),
+                    Binding {
+                        expected_revision,
+                        enabled,
+                        manifest: None,
+                    },
+                )
+            };
+            run("owner", toggle(1, false)).await.unwrap();
+            assert!(list("env").await.unwrap().is_empty());
+            run("owner", toggle(2, true)).await.unwrap();
+        }
+        let candidates = list("env").await.unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].delivery_id, id);
+        assert_eq!(candidates[0].dispatch_state, "pending_dispatch");
+        f.repo
+            .mark_delivery_dispatched(project, id, "env", "req", "{}", sha)
+            .await
+            .unwrap();
+        if project == "in-flight" {
+            accept().await.unwrap();
+        }
+        assert_eq!(guard().await, blocked);
+        assert!(list("other-env").await.unwrap().is_empty());
+        let polling = list("env").await.unwrap();
+        assert_eq!(polling.len(), 1);
+        assert_eq!(polling[0].dispatch_state, "dispatched");
+        assert_eq!(polling[0].verifier_request_id, "req");
+        f.repo
+            .record_delivery_verification_outcome(
+                project,
+                id,
+                "completed",
+                "verified",
+                Some("passed"),
+                Some(&json!({"outcome": "passed"})),
+            )
+            .await
+            .unwrap();
+        if project == "verify-first" {
+            assert_eq!(guard().await, blocked);
+            accept().await.unwrap();
+        }
+        assert!(list("env").await.unwrap().is_empty());
+        assert_eq!(guard().await.unwrap()["active"], true);
     }
     f.finish().await;
 }

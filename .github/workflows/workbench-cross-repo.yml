@@ -86,7 +86,7 @@ jobs:
           python3 -m pip install 'psycopg[binary]>=3.2'
           cargo build --locked --manifest-path rust/Cargo.toml -p pm-host --bin pm-host -p pm-tools --bin verifier-shadow
           cargo build --locked --manifest-path _benches/verifier-lanes/Cargo.toml -p pm-worker --bin pm-worker -p pm-verifier-server --bin pm-verifier-server
-          python3 scripts/e2e_verifier_lanes.py \
+          python3 scripts/e2e_verifier_lanes.py --check-capacity \
             --host rust/target/debug/pm-host \
             --verifier _benches/verifier-lanes \
             --lean "$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"

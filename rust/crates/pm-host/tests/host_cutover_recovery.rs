@@ -391,8 +391,9 @@ async fn seed_task(host: &Host) -> (String, String) {
     let created = host
         .mcp(
             "Plan",
-            "create_task",
+            "manage_task",
             json!({
+                "action": "create",
                 "task_id": task_id,
                 "root_node_id": node_id,
                 "module_name": TASK_MODULE,
@@ -441,8 +442,8 @@ async fn checkpoint(host: &Host, node_id: &str, lease_epoch: i64) -> Value {
 async fn renew(host: &Host, node_id: &str, lease_epoch: i64) -> Value {
     host.mcp(
         MEMBER,
-        "renew_lease",
-        json!({"node_id": node_id, "agent_id": AGENT, "lease_epoch": lease_epoch}),
+        "manage_lease",
+        json!({"action": "renew", "node_id": node_id, "agent_id": AGENT, "lease_epoch": lease_epoch}),
     )
     .await
 }

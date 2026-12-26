@@ -145,7 +145,7 @@ pub fn assemble_task(task: &MergeTask) -> Result<AssembledLeanLeaf, DomainError>
             source.push_str(&format!("section\n{signature} :=\n  @{result}\nend\n\nexample : proofMeshRootFrozenContract := @{target}\n"));
         }
         names.insert(&node.id, result);
-        if source.len() > 2 * 1024 * 1024 {
+        if source.len() > MAX_MERGED_SOURCE_BYTES {
             return Err(invalid("merged proof exceeds 2 MiB"));
         }
     }
@@ -182,6 +182,22 @@ mod tests {
         assert!(assembled
             .source
             .contains("example : proofMeshRootFrozenContract := @demo"));
+    }
+
+    #[test]
+    fn merged_source_limit_accepts_exact_utf8_size_and_rejects_one_more_byte() {
+        let mut task = fixture();
+        let available = MAX_MERGED_SOURCE_BYTES - assemble_task(&task).unwrap().source.len();
+        // A helper adds its own newline. Pad a single comment to avoid changing the theorem.
+        let mut helpers = String::from("-- λ");
+        helpers.push_str(&"x".repeat(available - helpers.len() - 1));
+        task.nodes[0].helpers = helpers;
+        assert_eq!(assemble_task(&task).unwrap().source.len(), 2 * 1024 * 1024);
+        task.nodes[0].helpers.push('x');
+        assert!(assemble_task(&task)
+            .unwrap_err()
+            .to_string()
+            .contains("merged proof exceeds 2 MiB"));
     }
 
     #[test]

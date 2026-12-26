@@ -57,13 +57,27 @@ pub trait ClusterRepository: Send + Sync {
     /// `_dispatch_candidates` loop read from task_notes.
     async fn dispatch_tasks(&self, backend: &str) -> Result<Vec<DispatchTaskRow>, DataError>;
 
+    /// An explicit empty task selection matches nothing, unlike an absent filter.
+    async fn dispatch_tasks_for(
+        &self,
+        backend: &str,
+        task_ids: Option<&[String]>,
+    ) -> Result<Vec<DispatchTaskRow>, DataError> {
+        let mut tasks = self.dispatch_tasks(backend).await?;
+        if let Some(ids) = task_ids {
+            tasks.retain(|task| ids.contains(&task.task_id));
+        }
+        Ok(tasks)
+    }
+
     /// Queue inputs for the selected tasks, read in a single snapshot.
-    /// Failure history is preview-only. Only skeleton callers need receipts.
+    /// Previews need assembly details and failure history. Claims only need
+    /// shared child presence on candidate rows. Skeleton callers need receipts.
     async fn dispatch_read_batch(
         &self,
         task_ids: &[String],
         now: f64,
-        include_failures: bool,
+        include_preview: bool,
         include_holes: bool,
     ) -> Result<DispatchReadBatch, DataError>;
 
@@ -111,7 +125,7 @@ impl ClusterRepository for PgRepositories {
         online_window_seconds: f64,
     ) -> Result<ClusterLiveRaw, DataError> {
         let mut tx = self.pool.begin_read_only().await?;
-        let value = snapshot(&mut tx, now, online_window_seconds, &self.live_cache).await?;
+        let value = snapshot(&mut tx, now, online_window_seconds, None).await?;
         tx.commit().await?;
         Ok(value)
     }
@@ -122,9 +136,10 @@ impl ClusterRepository for PgRepositories {
     ) -> Result<ClusterLiveRaw, DataError> {
         let mut tx = self.pool.begin_read_only().await?;
         let mut raw = member_presence(&mut tx, now, online_window_seconds).await?;
-        raw.tasks = tasks::summaries(&mut tx, now, &TaskListFilter::default()).await?;
-        raw.totals = ClusterTotalsRecord::decode(&sqlx::query(TOTALS).fetch_one(&mut *tx).await?)?;
-        raw.contributions = super::contribution::load(&mut tx, &self.live_cache).await?;
+        raw.tasks = tasks::summaries_for_live(&mut tx, now).await?;
+        let history = contribution::load(&mut tx, &self.live_cache, false).await?;
+        raw.totals = totals(&mut tx, history.active_seconds).await?;
+        raw.contributions = history.inputs;
         tx.commit().await?;
         Ok(raw)
     }
@@ -134,7 +149,7 @@ impl ClusterRepository for PgRepositories {
         online_window_seconds: f64,
     ) -> Result<ClusterLiveRaw, DataError> {
         let mut tx = self.pool.begin_read_only().await?;
-        let raw = presence(&mut tx, now, online_window_seconds, &self.live_cache).await?;
+        let raw = member_presence(&mut tx, now, online_window_seconds).await?;
         tx.commit().await?;
         Ok(raw)
     }
@@ -146,11 +161,11 @@ impl ClusterRepository for PgRepositories {
         task_details: bool,
     ) -> Result<ClusterLiveRaw, DataError> {
         let mut tx = self.pool.begin_read_only().await?;
-        let mut value = snapshot(&mut tx, now, online_window_seconds, &self.live_cache).await?;
+        let mut value =
+            snapshot(&mut tx, now, online_window_seconds, Some(&self.live_cache)).await?;
         if private {
             value.recent_notes = super::telemetry::notes(&mut tx).await?;
         }
-        value.contributions = super::contribution::load(&mut tx, &self.live_cache).await?;
         if task_details {
             (value.task_nodes, value.task_failures) = tasks::task_details(
                 &mut tx,
@@ -165,9 +180,20 @@ impl ClusterRepository for PgRepositories {
     }
 
     async fn dispatch_tasks(&self, backend: &str) -> Result<Vec<DispatchTaskRow>, DataError> {
+        self.dispatch_tasks_for(backend, None).await
+    }
+
+    async fn dispatch_tasks_for(
+        &self,
+        backend: &str,
+        task_ids: Option<&[String]>,
+    ) -> Result<Vec<DispatchTaskRow>, DataError> {
         let mut tx = self.pool.begin_read_only().await?;
-        let rows =
-            list::<DispatchTaskRow>(&mut tx, sqlx::query(DISPATCH_TASKS).bind(backend)).await?;
+        let rows = list::<DispatchTaskRow>(
+            &mut tx,
+            sqlx::query(DISPATCH_TASKS).bind(backend).bind(task_ids),
+        )
+        .await?;
         tx.commit().await?;
         Ok(rows)
     }
@@ -176,7 +202,7 @@ impl ClusterRepository for PgRepositories {
         &self,
         task_ids: &[String],
         now: f64,
-        include_failures: bool,
+        include_preview: bool,
         include_holes: bool,
     ) -> Result<DispatchReadBatch, DataError> {
         if task_ids.is_empty() {
@@ -184,7 +210,12 @@ impl ClusterRepository for PgRepositories {
         }
         let mut tx = self.pool.begin_read_only().await?;
         let mut batch = DispatchReadBatch::default();
-        for row in sqlx::query(DISPATCH_NODES)
+        let nodes = if include_preview {
+            DISPATCH_NODES
+        } else {
+            CLAIM_NODES
+        };
+        for row in sqlx::query(nodes)
             .bind(now)
             .bind(task_ids)
             .fetch_all(&mut *tx)
@@ -195,7 +226,7 @@ impl ClusterRepository for PgRepositories {
                 .nodes
                 .entry(task_id)
                 .or_default()
-                .push(DispatchNodeRow::decode(&row)?);
+                .push(rows::dispatch_node(&row, include_preview)?);
         }
         for row in sqlx::query(CACHE_FAMILIES)
             .bind(task_ids)
@@ -206,7 +237,7 @@ impl ClusterRepository for PgRepositories {
             let item = (row.try_get("node_id")?, row.try_get("model_family")?);
             batch.cache_families.entry(task_id).or_default().push(item);
         }
-        if include_failures {
+        if include_preview {
             for row in sqlx::query(super::tasks::FAILURE_HISTORY)
                 .bind(task_ids)
                 .bind(now)
@@ -360,27 +391,42 @@ async fn snapshot(
     db: &mut PgConnection,
     now: f64,
     window: f64,
-    cache: &live_cache::LiveCache,
+    contributions: Option<&live_cache::LiveCache>,
 ) -> Result<ClusterLiveRaw, DataError> {
+    let notes_count = sqlx::query_scalar("SELECT count(*) FROM task_notes")
+        .fetch_one(&mut *db)
+        .await?;
+    let tasks = tasks::summaries_for_live(db, now).await?;
+    let mut history = match contributions {
+        Some(cache) => contribution::load(db, cache, true).await?,
+        None => summary_only(db).await?,
+    };
+    history.usage.notes_count = notes_count;
     Ok(ClusterLiveRaw {
-        usage: usage(db, now).await?,
+        usage: history.usage,
+        contributions: history.inputs,
         maintenance: maintenance(db).await?,
         schedule: policy(db, now).await?,
-        tasks: tasks::summaries(db, now, &TaskListFilter::default()).await?,
-        totals: ClusterTotalsRecord::decode(&sqlx::query(TOTALS).fetch_one(&mut *db).await?)?,
+        tasks,
+        totals: totals(db, history.active_seconds).await?,
         recent_verifications: list(db, sqlx::query(RECENT_VERIFICATIONS)).await?,
-        recent_completions: list(db, sqlx::query(RECENT_COMPLETIONS)).await?,
-        ..presence(db, now, window, cache).await?
+        recent_completions: history.recent,
+        ..member_presence(db, now, window).await?
     })
 }
 
-async fn presence(
+async fn totals(
     db: &mut PgConnection,
-    now: f64,
-    window: f64,
-    _cache: &live_cache::LiveCache,
-) -> Result<ClusterLiveRaw, DataError> {
-    member_presence(db, now, window).await
+    active_seconds_total: f64,
+) -> Result<ClusterTotalsRecord, DataError> {
+    let row = sqlx::query(TOTALS).fetch_one(db).await?;
+    Ok(ClusterTotalsRecord {
+        tasks_merged: row.try_get("tasks_merged")?,
+        verification_runs: row.try_get("verification_runs")?,
+        verification_runs_passed: row.try_get("verification_runs_passed")?,
+        verification_ms_total: row.try_get("verification_ms_total")?,
+        active_seconds_total,
+    })
 }
 
 async fn member_presence(
@@ -396,21 +442,27 @@ async fn member_presence(
     })
 }
 
-async fn usage(db: &mut PgConnection, _now: f64) -> Result<LiveUsage, DataError> {
+// The legacy snapshot does not request scoring inputs. Keep the aggregation
+// in PostgreSQL and return only the totals and the ten most recent rows.
+async fn summary_only(db: &mut PgConnection) -> Result<contribution::History, DataError> {
     let tokens = sqlx::query(
         "SELECT COALESCE(sum(reported_total_tokens),0)::text AS proof,
         COALESCE(sum(reported_input_tokens),0)::text AS input,
         COALESCE(sum(reported_output_tokens),0)::text AS output,
-        (SELECT count(*) FROM task_notes) AS notes FROM contribution_sessions",
+        COALESCE(sum(active_seconds),0) AS active_seconds FROM contribution_sessions",
     )
     .fetch_one(&mut *db)
     .await?;
-    Ok(LiveUsage {
-        proof_tokens: rows::token_count(&tokens, "proof")?,
-        exploration_tokens: 0,
-        input_tokens: rows::token_count(&tokens, "input")?,
-        output_tokens: rows::token_count(&tokens, "output")?,
-        notes_count: tokens.try_get("notes")?,
+    Ok(contribution::History {
+        usage: LiveUsage {
+            proof_tokens: rows::token_count(&tokens, "proof")?,
+            input_tokens: rows::token_count(&tokens, "input")?,
+            output_tokens: rows::token_count(&tokens, "output")?,
+            ..Default::default()
+        },
+        active_seconds: tokens.try_get("active_seconds")?,
+        recent: list(db, sqlx::query(RECENT_COMPLETIONS)).await?,
+        ..Default::default()
     })
 }
 
@@ -498,8 +550,7 @@ const TOTALS: &str = "
 SELECT (SELECT count(merged_source) FROM tasks) AS tasks_merged,
        count(*) AS verification_runs,
        coalesce(sum(ok), 0)::bigint AS verification_runs_passed,
-       coalesce(sum(duration_ms::float8), 0) AS verification_ms_total,
-       (SELECT coalesce(sum(active_seconds), 0) FROM contribution_sessions) AS active_seconds_total
+       coalesce(sum(duration_ms::float8), 0) AS verification_ms_total
 FROM verifications";
 
 // Dispatch queue projection (#416 E): ACTIVE, dispatch-enabled tasks for one backend.
@@ -507,6 +558,7 @@ const DISPATCH_TASKS: &str = "
 SELECT t.task_id, t.module_name, t.owner_planner, t.priority, t.tags
 FROM tasks t
 WHERE t.status = 'ACTIVE' AND t.dispatch_enabled = 1 AND t.backend = $1
+  AND ($2::text[] IS NULL OR t.task_id = ANY($2::text[]))
 ORDER BY t.task_id";
 
 // Queue-preview node rows: an expired, unreclaimed lease reads as OPEN
@@ -530,6 +582,31 @@ SELECT n.task_id, n.seq, n.node_id, n.parent_node_id,
 FROM nodes n
 WHERE n.task_id = ANY($2::text[]) AND n.status != 'PRUNED'
 ORDER BY n.task_id, n.seq";
+
+// All non-pruned rows contribute to load, parents, dependency imports or
+// unblock counts. Only an effective OPEN, unpaused node needs a leaf test.
+// Stop at the first live same-task edge without fetching child IDs or proofs.
+const CLAIM_NODES: &str = "
+SELECT ranked.*,
+    CASE WHEN ranked.status = 'OPEN' AND ranked.dispatch_paused = 0 THEN
+        coalesce((SELECT true FROM node_edges e
+                  JOIN nodes c ON c.task_id=e.task_id AND c.node_id=e.child_id
+                  WHERE e.task_id=ranked.task_id AND e.parent_id=ranked.node_id
+                    AND c.status!='PRUNED'
+                  LIMIT 1), false)
+        ELSE false END AS has_unlisted_shared_children
+FROM (
+    SELECT n.task_id, n.seq, n.node_id, n.parent_node_id,
+        CASE WHEN n.status = 'LEASED' AND n.lease_expires_at <= $1 THEN 'OPEN'
+             WHEN n.status = 'OPEN' AND n.session_deadline_at <= $1 THEN 'EXPIRED'
+             ELSE n.status END AS status,
+        n.imports, n.depends_on,
+        n.first_false_family, n.first_false_version, n.difficulty, n.min_tier, n.preferred_tier,
+        n.version, n.dispatch_paused, n.draft_checkpoint IS NOT NULL AS has_checkpoint
+    FROM nodes n
+    WHERE n.task_id = ANY($2::text[]) AND n.status != 'PRUNED'
+) ranked
+ORDER BY ranked.task_id, ranked.seq";
 
 // Retired `failed` map: counterexample families recorded against the node's
 // current version, without a counterexample receipt (count_counterexample IS

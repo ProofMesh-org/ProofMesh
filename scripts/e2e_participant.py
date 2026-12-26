@@ -129,34 +129,73 @@ def exercise(url, token, db, proxy, author):
         feed = rpc(method)["_meta"]["proofmesh/broadcasts"]
         assert [row["id"] for row in feed["notices"]] == [notice["id"]]
         assert "request_key" not in feed["notices"][0]
-    assert call("acknowledge_global_notice", notice_id=notice["id"]) == {"acknowledged": notice["id"]}
-    assert not call("list_global_notices", unread=True)["notices"]
-    history = call("list_global_notices", unread=False)
+    assert call("notices", action="ack", notice_id=notice["id"]) == {"acknowledged": notice["id"]}
+    assert not call("notices", action="list", unread=True)["notices"]
+    history = call("notices", action="list", unread=False)
     assert [row["id"] for row in history["notices"]] == [notice["id"]]
     catalog = rpc("tools/list")
     assert "proofmesh/broadcasts" not in catalog.get("_meta", {})
     tools = {tool["name"] for tool in catalog["tools"]}
     assert {"claim_node", "submit_proof", "get_verification_job", "save_checkpoint"} <= tools
     print("MCP initialized via", "client.pyz stdio" if proxy else "HTTP", flush=True)
-    claim = call("claim_next_node", agent_id=author, model_id="gpt-6.2-sol",
+    claim = call("claim_node", agent_id=author, model_id="gpt-6.2-sol",
                  harness="codex", task_ids=["even_sum_bound"])
     assert claim.get("node_id") == "demo_root", claim.get("reason")
     common = dict(node_id="demo_root", agent_id=author, lease_epoch=claim["lease_epoch"])
     retired_draft = rpc(
         "tools/call",
-        name="verify_draft",
-        arguments=dict(**common, proof_body="by decide", submission_id=secrets.token_hex(12)),
+        name="submit_proof",
+        arguments=dict(**common, mode="draft", proof_body="by decide", submission_id=secrets.token_hex(12)),
     )
     assert retired_draft.get("isError") is True, retired_draft
-    assert "retired" in retired_draft["content"][0]["text"], retired_draft
-    print("MCP verify_draft failed closed on retired built-in queue", flush=True)
+    assert "built-in verifier queue retired" in retired_draft["content"][0]["text"], retired_draft
+    print("MCP submit_proof(mode=draft) failed closed on the retired built-in queue", flush=True)
     call("save_checkpoint", **common, release=True, note="Integration test", submission_id=secrets.token_hex(12))
     with db.transaction(write=False) as conn:
         assert conn.execute("SELECT status FROM nodes WHERE node_id='demo_root'").fetchone()[0] == "OPEN"
     print(f"Lease released for {author}. Built-in verifier tables and routes remain retired.", flush=True)
 
 
-def exercise_independent_verifier(verifier_server, image, stack):
+def exercise_auto_close(test_binary, dsn, verifier_url, submit, receipt_key):
+    """Run the release candidate's ignored Rust regression in its own PG16 schema."""
+    name = "auto_close_through_mcp_and_lean"
+    result = subprocess.run(
+        [test_binary, "--ignored", "--exact", name, "--format=pretty", "--color=never"],
+        env=dict(
+            PROOFMESH_DATABASE_URL=dsn,
+            PROOFMESH_REQUIRE_PG_TEST="1",
+            PM_VERIFY_URL=verifier_url,
+            PM_VERIFY_SUBMIT_TOKEN=submit,
+            PM_VERIFY_RECEIPT_KEY=receipt_key,
+        ),
+        stdout=subprocess.PIPE, text=True, timeout=240,
+    )
+    print(result.stdout, end="", flush=True)
+    result.check_returncode()
+    # libtest also exits successfully when a stale filter matches no tests.
+    lines = [line for line in result.stdout.splitlines() if line]
+    if (
+        len(lines) != 3
+        or lines[:2] != ["running 1 test", f"test {name} ... ok"]
+        or not lines[2].startswith("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; ")
+    ):
+        raise RuntimeError(f"expected exactly one passing {name} and zero ignored tests")
+
+
+def check_release_lean(image, pin):
+    release = json.loads((ROOT / "deploy/production/release.json").read_text(encoding="utf-8"))
+    expected = release["goldbach_baseline"]["lean_toolchain"]
+    version = expected.removeprefix("leanprover/lean4:v")
+    lean = docker(
+        "run", "--rm", "--network=none", "--cap-drop=ALL",
+        "--security-opt=no-new-privileges:true", "--entrypoint", "/opt/lean/bin/lean",
+        image, "--version",
+    )
+    if pin != expected or not lean.startswith(f"Lean (version {version},"):
+        raise RuntimeError(f"expected {expected}, got project {pin} and binary {lean}")
+
+
+def exercise_independent_verifier(verifier_server, image, stack, *, dsn, auto_close_test):
     version = docker(
         "run", "--rm", "--network=none", "--cap-drop=ALL",
         "--security-opt=no-new-privileges:true", image, "--version",
@@ -193,6 +232,8 @@ def exercise_independent_verifier(verifier_server, image, stack):
         "run", "--rm", "--network=none", "--entrypoint", "/bin/cat", image, "/project/lean-toolchain",
     ).strip()
     assert pin.startswith("leanprover/lean4:v"), pin
+    if auto_close_test is not None:
+        check_release_lean(image, pin)
     print(f"Participant image {image} verified pm-worker={version} and Mathlib ({pin})", flush=True)
 
     submit, worker_tok, receipt_key = [secrets.token_hex(32) for _ in range(3)]
@@ -240,7 +281,8 @@ def exercise_independent_verifier(verifier_server, image, stack):
         PM_VERIFY_SUBMIT_TOKEN=submit,
         PM_VERIFY_WORKER_TOKEN=worker_tok,
         PM_VERIFY_RECEIPT_KEY=receipt_key,
-        PM_VERIFY_WORKER_ID="participant-worker",
+        # The auto-close fixture validates the signed receipt against this exact ID.
+        PM_VERIFY_WORKER_ID="worker" if auto_close_test is not None else "participant-worker",
         PM_VERIFY_CAPABILITY="lean4:l1",
         PM_VERIFY_ENVIRONMENT="lean436",
     )
@@ -300,7 +342,7 @@ def exercise_independent_verifier(verifier_server, image, stack):
         os.environ,
         PM_VERIFY_URL=f"http://{addr}",
         PM_VERIFY_WORKER_TOKEN=worker_tok,
-        PM_VERIFY_WORKER_ID="participant-worker",
+        PM_VERIFY_WORKER_ID=server_env["PM_VERIFY_WORKER_ID"],
         # Exercise the data-only remote payload path. The image entrypoint
         # derives the local Lean baseline and leaves executable/workspace
         # paths inside the container.
@@ -401,6 +443,8 @@ def exercise_independent_verifier(verifier_server, image, stack):
         print(f"Independent Verifier receipt {rid}: {receipt['outcome']}", flush=True)
         last_rid = rid
         last_result = result
+    if auto_close_test is not None:
+        exercise_auto_close(auto_close_test, dsn, compose_env["PM_VERIFY_URL"], submit, receipt_key)
     health_after = docker("inspect", "--format", "{{.State.Health.Status}}", cid)
     assert health_after == "healthy", f"verifier health degraded after jobs: {health_after!r}"
     stop_compose()
@@ -470,6 +514,8 @@ def exercise_pat_auth(origin, db):
 
 
 def run(args, stack):
+    if args.auto_close_test is not None and not args.verifier_server:
+        raise ValueError("--auto-close-test requires --verifier-server")
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         bind = f"127.0.0.1:{sock.getsockname()[1]}"
@@ -565,7 +611,9 @@ def run(args, stack):
                     image = parts[1]
                     break
         assert image, "missing participant image tag"
-        exercise_independent_verifier(args.verifier_server, image, stack)
+        exercise_independent_verifier(
+            args.verifier_server, image, stack, dsn=dsn, auto_close_test=args.auto_close_test,
+        )
 
 
 if __name__ == "__main__":
@@ -574,6 +622,7 @@ if __name__ == "__main__":
     parser.add_argument("--fallback", type=Path, required=False, help=argparse.SUPPRESS)
     parser.add_argument("--client", type=Path)
     parser.add_argument("--verifier-server", type=Path)
+    parser.add_argument("--auto-close-test", type=Path, help="require the pg_refinement_keep_child test binary")
     parser.add_argument("--image")
     with ExitStack() as resources:
         run(parser.parse_args(), resources)

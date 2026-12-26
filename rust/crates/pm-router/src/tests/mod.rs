@@ -477,6 +477,7 @@ impl PlannerControlService for StubPlanner {
         _actor: &pm_domain::PlannerActor,
         _node_id: &str,
         _reason: &str,
+        _expected_lease_epoch: Option<i32>,
         _now: f64,
     ) -> Result<pm_domain::ForceReleaseNodeResult, DomainError> {
         Err(DomainError::ServiceUnavailable("stub".into()))
@@ -731,10 +732,11 @@ impl PlannerControlService for ProposalTestPlanner {
         actor: &pm_domain::PlannerActor,
         node_id: &str,
         reason: &str,
+        expected_lease_epoch: Option<i32>,
         now: f64,
     ) -> Result<pm_domain::ForceReleaseNodeResult, DomainError> {
         StubPlanner
-            .force_release_node(actor, node_id, reason, now)
+            .force_release_node(actor, node_id, reason, expected_lease_epoch, now)
             .await
     }
     async fn review_count_counterexample(
@@ -780,6 +782,16 @@ impl PlannerControlService for ProposalTestPlanner {
         review_note: &str,
         _now: f64,
     ) -> Result<Value, DomainError> {
+        if proposal_id == "rp_pending" {
+            return Ok(json!({
+                "ok": false,
+                "pending": true,
+                "retryable": true,
+                "request_id": "pmreplan-test",
+                "error_code": "REPLAN_VERIFICATION_PENDING",
+                "retry_after_seconds": 3
+            }));
+        }
         if proposal_id == "rp_bad_glue" {
             return Ok(json!({
                 "ok": false,
@@ -875,6 +887,21 @@ async fn task_proposals_list_and_review_http_contract() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(json(&body)["proposal_status"], "APPROVED");
+
+    // Never report approval before commit, or mistake pending for rejection.
+    let (status, headers, body) = call(
+        app.clone(),
+        post_json(
+            "/api/tasks/T-1/proposals/rp_pending/review",
+            Some("named-planner"),
+            json!({"decision": "approve"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(headers["retry-after"], "3");
+    assert_eq!(json(&body)["request_id"], "pmreplan-test");
+    assert_eq!(json(&body)["retryable"], true);
 
     // Planner approve with Lean rejection (`ok: false`) -> 422
     let (status, _, body) = call(

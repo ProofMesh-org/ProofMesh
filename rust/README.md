@@ -103,10 +103,19 @@ adopts legacy rows that predate checksums, and is a no-op when everything is
 already recorded. The whole run is one transaction under the `schema_migrations`
 advisory lock, so concurrent migrators serialize.
 
+[Migration 0042](../proofmesh/schema/sql/migrations/0042-claim-parent-indexes.sql)
+builds parent lookup indexes on `nodes` and `node_edges` to check direct claims
+across legacy task boundaries. Each regular `CREATE INDEX` holds a `SHARE` lock
+on its table until the migration transaction commits or rolls back. Plan a
+[write pause](../docs/host-rollback.md) for both tables, including lease renewals,
+and measure build time, extra disk space and WAL on a representative copy.
+The existing task-first indexes still support task scans, edge uniqueness and
+reverse lookups.
+
 | Exit code | Meaning |
 |---|---|
 | `0` | Migrations applied or already up to date (no-op) |
-| `2` | Migration drift: an applied migration was edited or renamed |
+| `2` | Migration drift, including a missing baseline in a non-empty schema or an edited or renamed migration |
 | `3` | Database connection failure |
 | `1` | Any other SQL or configuration error |
 
@@ -177,7 +186,7 @@ Use `--task-id ID` (or `PROOFMESH_CONTRACT_TASK_ID`) to require the fixture task
 
 ### Deployment parity (#499)
 
-From the repository root run `CADDY_BIN=/absolute/path/to/caddy cargo test --locked --manifest-path rust/Cargo.toml -p pm-tools --test deployment -- --include-ignored`. Linux CI verifies the pinned Caddy 2.11.9 archive checksum before running this command. The static checks run without a binary. Three adaptation checks and two Linux HTTP tests require Caddy and are ignored unless explicitly selected. Missing Caddy causes the explicit run to fail.
+From the repository root run `CADDY_BIN=/absolute/path/to/caddy cargo test --locked --manifest-path rust/Cargo.toml -p pm-tools --test deployment -- --include-ignored`. Linux CI verifies the pinned Caddy 2.11.9 archive checksum before running this command. The static checks run without a binary. Three adaptation checks and three Linux HTTP tests require Caddy and are ignored unless explicitly selected. Missing Caddy causes the explicit run to fail.
 
 ### Active `pm-tools` & Native PG16 Suites
 

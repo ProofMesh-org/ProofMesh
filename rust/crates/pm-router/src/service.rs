@@ -130,6 +130,36 @@ pub trait ReadService: Send + Sync {
         ))
     }
 
+    /// Single task overview honoring `include_proofs` without serializing
+    /// heavy proof/proposal/pruned-node payloads when `include_proofs` is false.
+    async fn task_overview_with_options(
+        &self,
+        auth: &AuthContext,
+        now: f64,
+        task_id: &str,
+        include_proofs: bool,
+    ) -> Result<Value, DomainError> {
+        let mut payload = self.task_overview(auth, now, task_id).await?;
+        if !include_proofs {
+            if let Some(task) = payload.as_object_mut() {
+                task.remove("merged_source");
+                task.remove("pending_proposals");
+                let pruned =
+                    if let Some(nodes) = task.get_mut("nodes").and_then(Value::as_array_mut) {
+                        let before = nodes.len();
+                        nodes.retain(|n| n.get("status").and_then(Value::as_str) != Some("PRUNED"));
+                        Some(before - nodes.len())
+                    } else {
+                        None
+                    };
+                if let Some(count) = pruned {
+                    task.insert("pruned_nodes_count".into(), serde_json::json!(count));
+                }
+            }
+        }
+        Ok(payload)
+    }
+
     /// Task note feed for `GET /api/tasks/{task_id}/notes` (#416 E).
     async fn task_notes(
         &self,
@@ -245,6 +275,7 @@ pub trait PlannerControlService: Send + Sync {
         actor: &PlannerActor,
         node_id: &str,
         reason: &str,
+        expected_lease_epoch: Option<i32>,
         now: f64,
     ) -> Result<ForceReleaseNodeResult, DomainError>;
 

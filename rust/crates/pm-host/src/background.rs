@@ -113,8 +113,8 @@ impl BackgroundTasks {
 ///
 /// Multiple `pm-host` replicas may run this loop concurrently; PostgreSQL's
 /// non-blocking `pg_try_advisory_xact_lock(hashtext('pm_lease_reclaim'), hashtext(current_schema()))`
-/// inside [`LeaseReclaimer::reclaim_if_leader`] ensures only one leader mutates expired
-/// leases per sweep.
+/// inside [`LeaseReclaimer::reclaim_if_leader`] ensures a single writer at a time.
+/// Leadership can pass to another replica between committed batches of a sweep.
 pub fn spawn_reclaimer_loop<R>(
     repo: R,
     interval: Duration,

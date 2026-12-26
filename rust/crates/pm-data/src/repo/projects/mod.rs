@@ -4,8 +4,11 @@
 mod delivery;
 mod knowledge;
 mod list;
+mod runner;
 mod settlement;
 mod work;
+
+pub use runner::ProjectRunnerPreflight;
 
 use super::{cluster, PgRepositories};
 use crate::DataError;
@@ -275,9 +278,28 @@ async fn execute(
                 json!({"project_id":project,"owner_id":actor,"visibility":visibility})
             }
             Bind(bench, args) => bind(&mut tx, project, bench, args).await?,
-            CreateWork(input) => work::create(&mut tx, project, actor, input).await?,
+            CreateWork(input) => {
+                work::create(
+                    &mut tx,
+                    project,
+                    actor,
+                    input,
+                    repo.runner_preflight.as_deref(),
+                )
+                .await?
+            }
             Claim(id, c) => work::claim(&mut tx, project, id, actor, c, ttl).await?,
-            Submit(id, s) => delivery::submit(&mut tx, project, id, actor, s).await?,
+            Submit(id, s) => {
+                delivery::submit(
+                    &mut tx,
+                    project,
+                    id,
+                    actor,
+                    s,
+                    repo.runner_preflight.as_deref(),
+                )
+                .await?
+            }
             Review(id, r) => delivery::review(&mut tx, project, id, actor, r).await?,
             DispatchGuard(work_id, g) => {
                 dispatch_guard::acquire(&mut tx, project, work_id, g, guard_ttl).await?

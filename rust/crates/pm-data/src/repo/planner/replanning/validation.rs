@@ -3,7 +3,7 @@
 //!
 //! Global lock ordering: `nodes (node_id ASC)` -> `tasks` -> `replan_proposals`.
 
-use super::super::helpers::map_sqlx;
+use super::super::helpers::{decode_str_list, map_sqlx};
 use pm_domain::{ChildNodeSpec, DomainError};
 use sqlx::{PgConnection, Row};
 use std::collections::{BTreeMap, BTreeSet};
@@ -76,6 +76,15 @@ pub(super) async fn discover_and_lock_replan_nodes(
     }
 
     let mut lock_ids: BTreeSet<String> = subtree_ids.iter().cloned().collect();
+    // The target's existing prerequisite statements enter the verified glue
+    // even if the new children do not explicitly depend on them.
+    let deps: String = sqlx::query_scalar("SELECT depends_on FROM nodes WHERE node_id = $1")
+        .bind(target_node_id)
+        .fetch_optional(&mut *db)
+        .await
+        .map_err(map_sqlx)?
+        .ok_or_else(|| DomainError::NotFound(target_node_id.to_string()))?;
+    lock_ids.extend(decode_str_list(&deps)?);
     lock_ids.extend(keep_children.iter().cloned());
     lock_ids.extend(shared_child_ids.iter().cloned());
     for child in children {
@@ -134,6 +143,39 @@ pub(super) async fn discover_and_lock_replan_nodes(
         nodes,
         target,
     })
+}
+
+/// Re-read the verification inputs under the graph and task locks. This
+/// closes the gap between an inline poll (or a replay) and the graph write.
+pub(super) async fn check_verified_context(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    locked: &LockedReplanSubtree,
+    target_node_id: &str,
+    kept: &[String],
+    shared: &[String],
+    expected: &str,
+) -> Result<(), DomainError> {
+    let children: Vec<_> = kept.iter().chain(shared).cloned().collect();
+    let ctx = crate::repo::external_verifier::load_decomposition_context_in_tx(
+        tx,
+        target_node_id,
+        &children,
+    )
+    .await
+    .map_err(crate::DataError::into_domain)?
+    .ok_or_else(|| DomainError::NotFound(target_node_id.to_string()))?;
+    if ctx
+        .leaf
+        .deps
+        .iter()
+        .any(|dep| !locked.nodes.contains_key(&dep.node_id))
+        || ctx.replan_context_digest()? != expected
+    {
+        return Err(DomainError::Conflict(
+            "replan verification context changed during glue verification; retry".into(),
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn validate_keep_children(

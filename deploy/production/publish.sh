@@ -47,6 +47,7 @@ fi
 tar -xOf "$kit" ./bin/pm-worker | cmp - "$stage/worker/pm-worker"
 cp proofmesh/schema/sql/manifest.json "$stage/"
 cp -R candidate/production-web "$stage/web"
+mv "$stage/web/web-manifest.json" "$stage/web/web-sha256.txt" "$stage/"
 mkdir "$stage/client"
 cp candidate/production-client/{client.pyz,client.pyz.sha256,client-bundle.json,install.sh,install.ps1} "$stage/client/"
 mkdir -p "$stage/web/client/v3"
@@ -92,34 +93,42 @@ prepare_client() (
 )
 client_commit=$(prepare_client)
 
-# A released tag is immutable. Retries may only reuse our own image.
-# A live retry already has a verified image. Compare the public digest and all
-# staged files to that exact release below, without pulling the Lean layers again.
-if [[ "$NEW_IMAGE" == true && "$previous" != "$GITHUB_SHA" ]]; then
-  if docker buildx imagetools inspect "$IMAGE" >/dev/null 2>"$work/lookup"; then
-    docker pull "$IMAGE"
-    test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$IMAGE")" = "$GITHUB_SHA"
-  else
-    grep -Eiq 'manifest unknown|manifest_unknown|: not found$' "$work/lookup"
+# Recheck with the publisher's view before building. A concurrent publish or a
+# retry must never overwrite an existing tag, even when the plan saw it missing.
+source deploy/production/image.sh
+if [[ "$NEW_IMAGE" == true ]]; then
+  expected_digest=$(image_digest "$IMAGE")
+  if [[ "$expected_digest" == missing ]]; then
+    [[ "$previous" != "$GITHUB_SHA" ]]
     mkdir -p "$work/docker-worker/amd64" "$work/docker-worker/arm64"
     install -m 0755 "$stage/worker/pm-worker" "$work/docker-worker/amd64/pm-worker"
     install -m 0755 candidate/production-worker-arm64/pm-worker "$work/docker-worker/arm64/pm-worker"
     install -m 0555 deploy/verifier/participant-entrypoint.sh "$work/docker-worker/participant-entrypoint.sh"
     project_rev=$(jq -er '.goldbach_baseline.commit | select(test("^[0-9a-f]{40}$"))' deploy/production/release.json)
+    require_tip
     docker buildx build --network=none --platform linux/amd64,linux/arm64 \
       --build-arg "PROJECT_REVISION=$project_rev" \
       --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+      --metadata-file "$work/build.json" \
       -f deploy/verifier/Dockerfile -t "$IMAGE" --push "$work/docker-worker"
+    expected_digest=$(jq -er '."containerimage.digest"' "$work/build.json")
   fi
+else
+  [[ "$NEW_IMAGE" == false ]]
+  expected_digest=${IMAGE_DIGEST:?}
 fi
 mkdir "$work/anonymous"
-DOCKER_CONFIG="$work/anonymous" docker buildx imagetools inspect --raw "$IMAGE" |
-  jq -e '[.manifests[].platform | select(.os=="linux") | .architecture] | unique == ["amd64","arm64"]'
-digest=$(DOCKER_CONFIG="$work/anonymous" docker buildx imagetools inspect "$IMAGE" | awk '/^Digest:/ { print $2 }')
-[[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+digest=$(DOCKER_CONFIG="$work/anonymous" image_digest "$IMAGE")
+[[ "$digest" =~ ^sha256:[a-f0-9]{64}$ && "$digest" == "$expected_digest" ]] || {
+  echo "Public digest no longer matches the verified image for $IMAGE" >&2
+  exit 1
+}
+revision=$(DOCKER_CONFIG="$work/anonymous" image_revision "$IMAGE" "$digest")
+[[ "$NEW_IMAGE" == false || "$revision" == "$GITHUB_SHA" ]]
 jq --arg engine "$GITHUB_SHA" --arg version "$VERSION" --arg image "$IMAGE" --arg digest "$digest" \
   --arg client_version "$(jq -er .client_version "$stage/client/client-bundle.json")" \
-  --arg channel "$client_commit" '. + {$engine,$version,$image,$digest,$client_version,$channel}' \
+  --arg web_sha256 "$(sha256sum "$stage/web-sha256.txt" | cut -d' ' -f1)" \
+  --arg channel "$client_commit" '. + {$engine,$version,$image,$digest,$client_version,$web_sha256,$channel}' \
   deploy/production/release.json > "$stage/release.json"
 
 require_tip

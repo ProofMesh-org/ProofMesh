@@ -334,6 +334,55 @@ async fn single_slot_busy_allows_sibling_slot_and_ignores_expired_leases() {
 }
 
 #[tokio::test]
+async fn direct_and_next_claims_share_one_remaining_member_slot() {
+    let Some((dsn, schema, pool, repo)) = setup_fixture("pm_claim_member_race").await else {
+        return;
+    };
+    let repo = repo.with_notify_channel(pm_data::queue_channel_for_schema(Some(&schema)));
+    sqlx::raw_sql(
+        "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend)
+         VALUES ('t1','Demo','True','[]','lean');
+         INSERT INTO nodes(task_id,node_id,status,statement,imports,claimed_by,lease_expires_at)
+         VALUES ('t1','bare','LEASED','True','[]','Ada',1100),
+                ('t1','nested','LEASED','True','[]','Ada:manual:1',1100),
+                ('t1','other','LEASED','True','[]','Adam:1',1100),
+                ('t1','expired','LEASED','True','[]','Ada:prover-1',1000),
+                ('t1','n1','OPEN','True','[]',NULL,NULL),
+                ('t1','n2','OPEN','True','[]',NULL,NULL);
+         INSERT INTO prover_instances(member_id,slot,agent_id,enabled,session_hash,issuer_hash,last_seen_at)
+         VALUES ('Ada',1,'Ada:prover-1',1,'sess-1','pat-1',1000),
+                ('Ada',2,'Ada:prover-2',1,'sess-2','pat-1',1000);",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+
+    // Only bare and nested count. Both instances are idle at the exact
+    // expiry boundary, but only one of them can take the last member slot.
+    let direct = claim_node_req("n1", "Ada", "Ada:prover-1", 1000.0, Some(3), false);
+    let next = claim_next_req(&["n2"], "Ada", "Ada:prover-2", 1000.0, Some(3));
+    let results = tokio::join!(
+        repo.claim_node(&direct, &|_| false),
+        repo.claim_next_node(&next)
+    );
+    match results {
+        (Ok(_), Err(DataError::Conflict(msg))) | (Err(DataError::Conflict(msg)), Ok(Some(_))) => {
+            assert!(msg.contains("LEASE_LIMIT_REACHED"), "{msg}");
+        }
+        other => panic!("expected exactly one claim and one quota conflict, got {other:?}"),
+    }
+    let claimed: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM nodes WHERE node_id IN ('n1','n2') AND status = 'LEASED'",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(claimed, 1);
+    pool.close().await;
+    test_schema::drop(&dsn, &schema).await;
+}
+
+#[tokio::test]
 async fn concurrent_same_slot_claims_serialize_to_strictly_one_active_lease() {
     let Some((dsn, schema, pool, repo)) = setup_fixture("pm_claim_inst_race").await else {
         return;

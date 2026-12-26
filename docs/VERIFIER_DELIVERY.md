@@ -20,6 +20,7 @@ Host 负责接收交付、冻结工单和研究台清单、派发以及核对回
 | 档位 | 清单中的 `auto_verify_capability` | 交付和环境 |
 | --- | --- | --- |
 | L1 | `lean4:l1` | `leaf_proof`，使用已冻结的叶子命题。 |
+| L1_GLUE | `lean4:l1-glue` | `decomposition`，检查以子命题为假设的父命题证明。 |
 | AXIOMS | `lean4:axioms` | 如 `audit`，对冻结命题的具名声明检查传递公理。 |
 | L2 | `lean4:l2` | 如 `preflight`，预装 toolkit、官方 CLI 守卫及所需依赖。 |
 | BUILD_L1 | `lean4:module-build` | `module_build`，环境后缀 `:build-l1`。 |
@@ -32,9 +33,15 @@ Host 负责接收交付、冻结工单和研究台清单、派发以及核对回
 
 项目的研究台清单须在对应 `delivery_kinds` 下显式声明能力，例如 `"audit": {"auto_verify_capability":"lean4:axioms","auto_accept_on_verify_pass":false}`。没有声明的交付不会自动增加验证工作。每条交付只有一个自动验证能力，多项检查使用不同交付或独立对拍。项目灰度暂支持每档一个项目。
 
-- 证明类的 `spec.frozen_statement`、`imports`、`allowed_imports` 和可选 `target_module` 来自工单。交付正文为包含 `proof_body` 的 JSON 文本。L2 和证书使用形如 `theorem Conjectures.Demo.Test : True` 的声明，证书的量词写进命题。Host 先核对原文摘要，随后对实际组装的 Lean 文件取摘要。
+- 叶子证明及其专用检查的 `spec.frozen_statement`、`imports`、`allowed_imports` 和可选 `target_module` 来自工单。交付正文为包含 `proof_body` 的 JSON 文本。L2 和证书使用形如 `theorem Conjectures.Demo.Test : True` 的声明，证书的量词写进命题。Host 先核对原文摘要，随后对实际组装的 Lean 文件取摘要。
 - 构建工单的 `spec` 须包含 `target_module`、`build_tier`（`BUILD_L1` 或 `BUILD_L2`）和 `module_source_sha256`。交付正文为与准入工作区同一模块完全一致的 UTF-8 源码。Worker 还会核对本地模块白名单。构建成功不表示证明通过。
 - 五个专用档位保留签名 `outcome`，`verification_status` 仍为 `unverified`。只有受信 L1 主验证通过才可令该交付变为 `verified`。所有档位均不改变 `review_status`。
+
+### 从规划草稿提交分解
+
+1. `build_decomposition_draft` 生成的 `content` 使用 `glue`。人工接续保留草稿原文、摘要、来源证据和 `planning_draft` 等级。生成草稿本身不派发验证。
+2. 需要自动检查时，在声明了 `lean4:l1-glue` 的 `decomposition` 交付中原样提交 `content`。Host 核对原文摘要后，在组装时将 `glue` 读作 `glue_proof`。直接构造交付可用 `glue_proof`。两者同时出现时，解码后的字符串必须完全一致，空白差异也会导致组装失败。
+3. 工单须提供 `frozen_statement` 或 `statement`，导入白名单由工单决定。正文须包含非空证明和 1 至 64 个 `children`，每项含 `node_id` 和 `statement`。缺少必要输入或字段冲突时不派发。即使胶水检查通过，交付仍为 `unverified`，人工复核状态不变。
 
 ## 先对拍，再逐档开放
 

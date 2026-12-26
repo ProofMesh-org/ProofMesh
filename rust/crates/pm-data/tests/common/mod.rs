@@ -112,12 +112,18 @@ pub async fn check(repo: &(impl AuthRepository + ClusterRepository + TaskReposit
         repo.task_failure_history("t", 100.).await.unwrap()
     );
     assert_eq!(public.task_nodes, private.task_nodes);
-    assert_eq!(
-        private.task_nodes["t"],
-        repo.list_task_nodes("t", 100.).await.unwrap()
-    );
+    assert!(private.task_nodes["t"]
+        .iter()
+        .all(|n| n.statement.is_empty()));
+    let mut expected_live_nodes = repo.list_task_nodes("t", 100.).await.unwrap();
+    for node in &mut expected_live_nodes {
+        node.statement.clear();
+    }
+    assert_eq!(private.task_nodes["t"], expected_live_nodes);
     assert!(snapshot.task_nodes.is_empty() && snapshot.task_failures.is_empty());
-    assert_eq!(snapshot.tasks, vec![summary]);
+    let mut expected_live_summary = summary.clone();
+    expected_live_summary.recent_activity_at = None;
+    assert_eq!(snapshot.tasks, vec![expected_live_summary]);
     assert_eq!(
         snapshot.totals,
         ClusterTotalsRecord {

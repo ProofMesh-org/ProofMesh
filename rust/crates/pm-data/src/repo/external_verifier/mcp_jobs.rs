@@ -55,7 +55,7 @@ pub(super) async fn reserve_external_job(
     // Lock the node row to serialize lease checks, attempt budgets, and
     // activity/expiry updates before inserting the reservation row.
     let node = sqlx::query(
-        "SELECT status, version, lease_epoch, claimed_by, lease_expires_at,
+        "SELECT task_id, status, version, lease_epoch, claimed_by, lease_expires_at,
                 session_deadline_at, max_verify_attempts, verify_attempts_used
          FROM nodes WHERE node_id = $1 FOR UPDATE",
     )
@@ -88,7 +88,20 @@ pub(super) async fn reserve_external_job(
     let max_verify_attempts: Option<i32> = node.try_get("max_verify_attempts")?;
     let verify_attempts_used: i32 = node.try_get("verify_attempts_used")?;
 
-    if status != "LEASED"
+    let replan = pm_domain::is_replan_verification_job(&req.operation);
+    if replan {
+        if version != req.node_version
+            || node.try_get::<&str, _>("task_id")? != req.task_id
+            || status == "PRUNED"
+            || (req.operation == "propose_replan" && status == "VERIFIED")
+            || req.lease_epoch != 0
+            || req.verifier_target != "trusted"
+        {
+            return Err(DataError::Conflict(
+                "invalid or stale replan reservation".into(),
+            ));
+        }
+    } else if status != "LEASED"
         || claimed_by.as_deref() != Some(req.agent_id.as_str())
         || !lease_expires_at.is_some_and(|exp| exp > req.now)
         || current_epoch != req.lease_epoch
@@ -99,7 +112,7 @@ pub(super) async fn reserve_external_job(
             req.operation
         )));
     }
-    if session_deadline_at.is_some_and(|deadline| deadline <= req.now) {
+    if !replan && session_deadline_at.is_some_and(|deadline| deadline <= req.now) {
         return Err(DataError::Conflict(
             "lease session deadline has passed".into(),
         ));
@@ -145,6 +158,16 @@ pub(super) async fn reserve_external_job(
         .await?;
 
     let outcome = if let Some(row) = inserted {
+        // A planner or proposer may be verifying a node leased to someone else.
+        // Never extend, charge, or otherwise touch that Prover's session.
+        if replan {
+            let record = decode_external_job(&row)?;
+            tx.commit().await?;
+            return Ok(ReserveExternalJobOutcome {
+                record,
+                inserted: true,
+            });
+        }
         if req.operation == "verify_draft"
             && max_verify_attempts.is_some_and(|max| verify_attempts_used >= max)
         {
@@ -315,6 +338,30 @@ pub(super) async fn touch_external_job(
     .await?;
     tx.commit().await?;
     Ok(())
+}
+
+pub(super) async fn claim_replan_resend(
+    repo: &PgRepositories,
+    job: &ExternalVerificationJobRecord,
+    now: f64,
+    cutoff: f64,
+) -> Result<bool, DataError> {
+    let mut tx = repo.pool.begin_read_write().await?;
+    let claim = sqlx::query(
+        "UPDATE external_verification_jobs SET replan_resend_at = $2, updated_at = $2
+         WHERE job_id = $1 AND pending AND verifier_request_id LIKE 'pending-%'
+           AND operation IN ('propose_replan', 'replan_node')
+           AND verifier_request_json = $3
+           AND COALESCE(replan_resend_at, created_at) < $4",
+    )
+    .bind(&job.job_id)
+    .bind(now)
+    .bind(&job.verifier_request_json)
+    .bind(cutoff)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(claim.rows_affected() == 1)
 }
 
 pub(super) async fn commit_mock_decomposition(
