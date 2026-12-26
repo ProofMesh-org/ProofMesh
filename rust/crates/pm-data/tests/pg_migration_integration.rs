@@ -20,6 +20,9 @@ mod test_schema;
 #[path = "pg_migration_integration/dev_0033.rs"]
 mod dev_0033;
 
+#[path = "pg_migration_integration/lease_index.rs"]
+mod lease_index;
+
 fn dsn_or_skip() -> Option<String> {
     match env::var("PROOFMESH_DATABASE_URL") {
         Ok(dsn) => Some(dsn),

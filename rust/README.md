@@ -100,15 +100,24 @@ The migration command reads `PROOFMESH_DATABASE_URL` (falling back to
 `DATABASE_URL`) plus the PostgreSQL pool variables below. It bootstraps an
 empty schema directly to the current shape, applies missing ordered migrations,
 adopts legacy rows that predate checksums, and is a no-op when everything is
-already recorded. The whole run is one transaction under the `schema_migrations`
-advisory lock, so concurrent migrators serialize.
+already recorded. A schema-scoped advisory lock serializes the full operation.
+Use a direct or session-pooled connection. All ledger writes and ordinary DDL
+share a transaction. An online index build can survive a failed transaction.
 
 [Migration 0043](../proofmesh/schema/sql/migrations/0043-leased-owner-index.sql)
 narrows instance, member quota and active lease reads to a candidate owner key
 within leased nodes. Exact ID and literal prefix checks still decide ownership.
 The separate node ID index keeps the reclaimer's order. The new index omits
 expiry timestamps so a renewal can still use HOT when page space permits.
-Allow for the same [write pause](../docs/host-rollback.md) on `nodes` as below.
+On a verified 0042 schema, the candidate `pm-host --prepare-lease-index`
+can run before the [approved migration window](../docs/host-rollback.md).
+It uses `CREATE INDEX CONCURRENTLY` and leaves the ledger at 0042. Run
+`--migrate` in the window to reuse the index and record 0043. Without
+preparation the 0042 upgrade builds it concurrently during that window.
+A retry can recover an interrupted matching build. A conflicting definition
+is drift. The candidate `--check-migrations` verifies the ledger and index.
+After 0043 is recorded an older 0042 checker will return exit code 2.
+Fresh installs and older upgrades still use transactional DDL.
 
 [Migration 0042](../proofmesh/schema/sql/migrations/0042-claim-parent-indexes.sql)
 builds parent lookup indexes on `nodes` and `node_edges` to check direct claims

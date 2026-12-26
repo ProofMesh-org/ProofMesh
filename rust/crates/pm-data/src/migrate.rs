@@ -5,14 +5,16 @@
 //! `include_str!` and applies it with the same semantics as
 //! `proofmesh.migrations.apply_pending`:
 //!
-//! * one transaction;
-//! * a schema-scoped advisory lock (`pg_advisory_xact_lock(hashtext(current_schema()))`);
+//! * one transaction for ordinary DDL and all ledger writes;
+//! * a schema advisory lock held across online index preparation and that transaction;
 //! * historical base DDL only for a fresh schema with no migration history;
 //! * an ordered pass over the migration list: missing versions run, recorded
 //!   versions are verified, and an empty recorded checksum is adopted in place;
-//! * all-or-nothing: any failure rolls the whole attempt back.
+//! * an interrupted 0043 upgrade may leave an unrecorded index for the next retry.
 
 mod dev_0033;
+mod lease_index;
+mod session;
 
 use std::collections::BTreeMap;
 
@@ -21,8 +23,9 @@ use pm_domain::{
     SCHEMA_MIGRATION_BASELINE_CHECKSUM, SCHEMA_MIGRATION_BASELINE_NAME,
     SCHEMA_MIGRATION_BASELINE_VERSION,
 };
+use session::{migration_session, schema_lock, scope_schema, SchemaLock};
 use sha2::{Digest, Sha256};
-use sqlx::Row;
+use sqlx::{Connection, Row};
 use thiserror::Error;
 
 use crate::pool::{PgPoolConfig, PgPoolHandle};
@@ -87,14 +90,15 @@ pub async fn ensure_migration_schema_with_lock_timeout(
         .map_err(|error| MigrationError::InvalidBundle(error.to_string()))?;
 
     let mut tx = admin.pool().begin().await.map_err(execute_error)?;
-    if let Some(timeout_ms) = lock_timeout_ms {
-        set_local_lock_timeout(&mut tx, timeout_ms).await?;
-    }
-    sqlx::query("SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext($1))")
-        .bind(schema)
+    // Do not pin a transaction snapshot while waiting for an online build.
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
         .execute(&mut *tx)
         .await
         .map_err(execute_error)?;
+    if let Some(timeout_ms) = lock_timeout_ms {
+        set_local_lock_timeout(&mut tx, timeout_ms).await?;
+    }
+    schema_lock(&mut tx, SchemaLock::Bootstrap, schema).await?;
     let exists: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = $1)",
     )
@@ -194,7 +198,7 @@ fn validate_schema_bundle(bundle: &SchemaMigrationBundle) -> Result<(), Migratio
         }
         previous = migration.version;
     }
-    Ok(())
+    lease_index::validate(bundle)
 }
 
 /// One verified row from `schema_migrations`.
@@ -262,7 +266,7 @@ async fn verify_ledger(
     Ok(())
 }
 
-/// Check the release ledger without creating a schema, adopting checksums or running DDL.
+/// Check the release ledger and the 0043 index without adopting checksums or running DDL.
 /// Like the production receiver, require an exact match including baseline and future rows.
 pub async fn check_schema_migrations(
     pool: &PgPoolHandle,
@@ -281,17 +285,12 @@ pub async fn check_schema_migrations(
         .await
         .map_err(execute_error)?;
     set_local_lock_timeout(&mut tx, lock_timeout_ms).await?;
-    // Scope lookup to the schema being locked. An empty tenant must not
-    // borrow public.schema_migrations via a connection's fallback path.
-    sqlx::query("SELECT pg_catalog.set_config('search_path', pg_catalog.quote_ident(current_schema()), true)")
-        .execute(&mut *tx)
-        .await
-        .map_err(execute_error)?;
-    sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtext(current_schema()))")
-        .execute(&mut *tx)
-        .await
-        .map_err(execute_error)?;
+    let schema = scope_schema(&mut tx, true).await?;
+    schema_lock(&mut tx, SchemaLock::Check, &schema).await?;
     verify_ledger(&mut tx, bundle).await?;
+    if lease_index::definition(bundle).is_some() {
+        lease_index::verify(&mut tx).await?;
+    }
     tx.commit().await.map_err(execute_error)
 }
 
@@ -334,15 +333,27 @@ async fn check_bootstrap_state(
     Ok(())
 }
 
+/// Prepare only the 0043 index on a verified 0042 schema, without recording
+/// any migrations. The normal migration must still run before cutover.
+pub async fn prepare_lease_index(
+    pool: &PgPoolHandle,
+    bundle: &SchemaMigrationBundle,
+    lock_timeout_ms: u32,
+) -> Result<(), MigrationError> {
+    validate_schema_bundle(bundle)?;
+    let mut conn = migration_session(pool, Some(lock_timeout_ms)).await?;
+    lease_index::prepare(&mut conn, bundle, true).await?;
+    Ok(())
+}
+
 /// Apply every migration this schema has not recorded yet.
 ///
 /// The caller supplies the connection pool and the bundle (normally
 /// [`load_schema_bundle`]). `now` is the `applied_at` timestamp stamped on rows
 /// written by this run, mirroring the Python migrator's injectable clock.
 ///
-/// The whole attempt runs in one transaction under the same schema-scoped
-/// advisory lock as the Python Host, so two concurrent migrators serialize and
-/// the second one observes the first one's rows.
+/// All ledger writes are atomic. The same schema lock serializes migrators
+/// even across the optional, non-transactional index build.
 pub async fn apply_schema_migrations(
     pool: &PgPoolHandle,
     bundle: &SchemaMigrationBundle,
@@ -360,36 +371,9 @@ pub async fn apply_schema_migrations_with_lock_timeout(
 ) -> Result<MigrationApplyReport, MigrationError> {
     validate_schema_bundle(bundle)?;
 
-    let mut tx = pool
-        .begin_read_write()
-        .await
-        .map_err(|error| MigrationError::Connect(error.to_string()))?;
-
-    if let Some(timeout_ms) = lock_timeout_ms {
-        set_local_lock_timeout(&mut tx, timeout_ms).await?;
-    }
-
-    // Isolate `search_path` to the active schema for this transaction so an
-    // empty tenant schema can never fall back to `public.schema_migrations`.
-    let active_schema: Option<String> = sqlx::query_scalar("SELECT current_schema()::text")
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(execute_error)?;
-    let Some(active_schema) = active_schema else {
-        return Err(MigrationError::Execute(
-            "PostgreSQL session has no active current_schema()".into(),
-        ));
-    };
-    sqlx::query("SELECT pg_catalog.set_config('search_path', pg_catalog.quote_ident($1), true)")
-        .bind(&active_schema)
-        .execute(&mut *tx)
-        .await
-        .map_err(execute_error)?;
-
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtext(current_schema()))")
-        .execute(&mut *tx)
-        .await
-        .map_err(execute_error)?;
+    let mut conn = migration_session(pool, lock_timeout_ms).await?;
+    let prepared = lease_index::prepare(&mut conn, bundle, false).await?;
+    let mut tx = conn.begin().await.map_err(execute_error)?;
 
     check_bootstrap_state(&mut tx, bundle.baseline.version).await?;
     sqlx::raw_sql(&bundle.migration_table_sql)
@@ -478,10 +462,14 @@ pub async fn apply_schema_migrations_with_lock_timeout(
             continue;
         }
 
-        sqlx::raw_sql(&migration.sql)
-            .execute(&mut *tx)
-            .await
-            .map_err(execute_error)?;
+        // Even CREATE INDEX IF NOT EXISTS takes a SHARE lock. Never run
+        // that statement again on the prepared upgrade path.
+        if !(prepared && migration.version == lease_index::VERSION) {
+            sqlx::raw_sql(&migration.sql)
+                .execute(&mut *tx)
+                .await
+                .map_err(execute_error)?;
+        }
         sqlx::query(
             "INSERT INTO schema_migrations(version, name, applied_at, checksum) \
              VALUES($1, $2, $3, $4) ON CONFLICT(version) DO NOTHING",
@@ -510,6 +498,10 @@ pub async fn apply_schema_migrations_with_lock_timeout(
             .execute(&mut *tx)
             .await
             .map_err(execute_error)?;
+    }
+
+    if lease_index::definition(bundle).is_some() {
+        lease_index::verify(&mut tx).await?;
     }
 
     if rekeyed {

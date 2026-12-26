@@ -14,6 +14,7 @@ fn migration_process(
         .env_clear()
         .env("PROOFMESH_DATABASE_URL", dsn)
         .env("PROOFMESH_RUST_PG_SCHEMA", schema)
+        .env("PGAPPNAME", schema)
         .env("PROOFMESH_MIGRATION_LOCK_TIMEOUT_MS", lock_timeout_ms)
         .arg(mode)
         .stdout(Stdio::piped())
@@ -158,8 +159,47 @@ async fn migration_lock_timeout_fails_without_partial_ledger_then_retry_succeeds
     assert_eq!(visible, latest);
     let result = pm_data::migrate::check_schema_migrations(&fallback, &bundle, 1000).await;
     assert!(result.is_err(), "preflight accepted a fallback ledger");
+    let result = pm_data::migrate::prepare_lease_index(&fallback, &bundle, 1000).await;
+    assert!(result.is_err(), "online build accepted a fallback ledger");
     fallback.close().await;
-    sqlx::query(&format!("DROP SCHEMA {empty_schema}"))
+    // Reuse the empty tenant for the CLI path. Preparation must neither
+    // bootstrap it nor claim completion of the subsequent migration.
+    let prepare = || {
+        wait_bounded(migration_process(
+            &dsn,
+            &empty_schema,
+            "--prepare-lease-index",
+            "5000",
+        ))
+    };
+    assert_eq!(prepare().await.status.code(), Some(2));
+    let upgrade = PgPoolHandle::connect_isolated(&config).await.unwrap();
+    let mut previous = bundle.clone();
+    previous.migrations.retain(|m| m.version <= 42);
+    pm_data::apply_schema_migrations(&upgrade, &previous, 1.)
+        .await
+        .unwrap();
+    let ready = prepare().await;
+    assert!(
+        ready.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ready.stderr)
+    );
+    let untouched: bool = sqlx::query_scalar(
+        "SELECT max(version)=42 AND to_regclass('nodes_leased_by_owner') IS NOT NULL FROM schema_migrations",
+    ).fetch_one(upgrade.pool()).await.unwrap();
+    assert!(untouched, "standalone build must leave the ledger at 0042");
+    let done = wait_bounded(migration_process(&dsn, &empty_schema, "--migrate", "5000")).await;
+    assert!(
+        done.status.success(),
+        "{}",
+        String::from_utf8_lossy(&done.stderr)
+    );
+    pm_data::migrate::check_schema_migrations(&upgrade, &bundle, 1000)
+        .await
+        .unwrap();
+    upgrade.close().await;
+    sqlx::query(&format!("DROP SCHEMA {empty_schema} CASCADE"))
         .execute(admin.pool())
         .await
         .unwrap();
@@ -180,10 +220,12 @@ async fn migration_lock_timeout_fails_without_partial_ledger_then_retry_succeeds
     let deadline = Instant::now() + Duration::from_secs(4);
     let blocked = loop {
         if sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted
-             AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+            "SELECT EXISTS (SELECT FROM pg_stat_activity
+             WHERE application_name=$1 AND datname=current_database()
+             AND query LIKE '%pg_try_advisory_xact_lock_shared%')",
         )
-        .fetch_one(&mut *writer)
+        .bind(&schema)
+        .fetch_one(admin.pool())
         .await
         .unwrap()
         {

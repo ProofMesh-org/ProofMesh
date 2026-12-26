@@ -63,8 +63,7 @@ async fn run_async() -> Result<(), Box<dyn Error>> {
     match migrate_cli::parse_args(args) {
         Ok(migrate_cli::CliCommand::Serve) => run_server().await,
         Ok(command) => {
-            let check_only = command == migrate_cli::CliCommand::CheckMigrations;
-            std::process::exit(migrate_cli::run_migration_from_env(check_only).await);
+            std::process::exit(migrate_cli::run_migration_from_env(command).await);
         }
         Err(error) => {
             eprintln!("{error}\n{}", migrate_cli::USAGE);
