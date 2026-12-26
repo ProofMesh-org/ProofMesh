@@ -175,6 +175,7 @@ impl PlannerWriteRepository for InMemoryPlannerRepo {
         _: &PlannerActor,
         _: &str,
         _: &str,
+        _: Option<i32>,
         _: f64,
     ) -> Result<ForceReleaseNodeResult, DomainError> {
         unused_domain()

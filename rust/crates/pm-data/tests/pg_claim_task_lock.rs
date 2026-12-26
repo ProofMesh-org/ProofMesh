@@ -25,6 +25,9 @@ use tokio::sync::Barrier;
 #[path = "common/test_schema.rs"]
 mod test_schema;
 
+#[path = "pg_claim_task_lock/release.rs"]
+mod release;
+
 async fn setup_fixture(prefix: &str) -> Option<(String, String, PgPoolHandle, PgRepositories)> {
     let Ok(dsn) = std::env::var("PROOFMESH_DATABASE_URL") else {
         assert_ne!(
@@ -795,6 +798,7 @@ async fn resolve_failure_aggregate_locks_nodes_before_tasks_for_share_and_serial
                         reason: "manual pause".into(),
                         category: "MANUAL".into(),
                         force_release: false,
+                        expected_lease_epoch: None,
                         actor_label: "owner".into(),
                         now: now + 1.0,
                     })

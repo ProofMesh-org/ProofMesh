@@ -56,6 +56,8 @@ Rust Host 原生提供 `GET /api/health` 的身份、角色、版本与策略声
   - `POST /api/admin/github`、`POST /api/admin/notices`、`POST /api/admin/notices/revoke`、`POST /api/admin/maintenance`
 - `/api/tasks/*` 写与管理（`Planner` 组）：
   - `POST /api/tasks`、`POST /api/tasks/{task_id}/policy`、`POST /api/tasks/{task_id}/nodes/{node_id}/guidance`、`POST /api/tasks/{task_id}/nodes/{node_id}/routing`、`POST /api/tasks/{task_id}/nodes/{node_id}/release`
+  - 工作台从 `GET /api/tasks/{task_id}` 的同一节点记录读取 `claimed_by` 和 `lease_epoch`，仅活跃租约返回代次。打开确认框时保存该代次，调用 `release` 时传入正整数 `expected_lease_epoch`。租约已过期、结束或重新认领均返回 HTTP 409（`stale_lease`），应刷新后重新确认。同一代次续期仍可释放。
+  - 带 `Origin` 的请求及使用 `reason="workbench_force_release"` 的旧页面缺失代次时返回 HTTP 409。为兼容旧运维脚本，其他无 `Origin` 的调用仍可省略该字段，省略时会操作当前租约。显式传入 `null`、非整数或非正数均会被拒绝。
   - `GET /api/tasks/{task_id}/proposals`、`POST /api/tasks/{task_id}/proposals/{proposal_id}/review`、`GET /api/tasks/{task_id}/credits`（任意已认证身份可读）
 - **已退役 Goldbach 路由（Cutover-2B / `#1017`）**：`/api/admin/goldbach`、`/api/admin/goldbach/*`、`GET /api/goldbach/{sync-health,reflux-congestion,task-breaker}` 以及 `GET /api/tasks/{task_id}/certificate` 均已从 `pm-host` 移除，统一返回 `404 route_retired` 并提示使用独立 `ProofMesh-Adapter-Goldbach` 服务。
 
@@ -143,6 +145,7 @@ JSON-RPC `-32003`，绝不放宽权限）。
 - **Planner 控制（2，仅 Planner / Admin）**：
   - `manage_task`：`action` 为 `create` / `update_policy`（对应 `create_task` / `update_task_policy`）。
   - `update_node`：`action` 为 `guidance` / `routing` / `dispatch` / `force_release`（对应 `set_node_guidance` / `set_node_routing` / `set_node_dispatch` / `force_release_node`）。
+  - 单节点 `force_release` 和单节点 `dispatch`（`paused=true, force_release=true`）支持同样的 `expected_lease_epoch`。带 `Origin` 的释放请求必须提供该条件。冲突时工具返回 `isError=true` 与 `stale_lease`，暂停、会话和派发事件均不变。普通暂停与恢复无需代次。旧非浏览器客户端仍可省略该字段进行批量操作，单个代次不能用于多个节点。
 
 列出某个任务的开放节点时，`list_work(view="open_nodes", task_id=...)` 默认仍返回全部节点。
 可选传入 `limit`（整数 1–200）分页。将返回的 `next_after_node_id` 作为下一次的

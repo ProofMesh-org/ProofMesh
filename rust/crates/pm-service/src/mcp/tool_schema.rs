@@ -386,7 +386,7 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
             }),
         ),
         "update_node" => (
-            "Planner node control: replace/clear guidance (action='guidance', requires node_id), set difficulty/model tiers (action='routing', requires node_id; empty tier clears override), pause/resume dispatch for 1–50 nodes (action='dispatch', requires node_ids and paused), or force-release a lease preserving checkpoint (action='force_release', requires node_id).",
+            "Planner node control: replace/clear guidance (action='guidance', requires node_id), set difficulty/model tiers (action='routing', requires node_id; empty tier clears override), pause/resume dispatch for 1–50 nodes (action='dispatch', requires node_ids and paused), or force-release a lease preserving checkpoint (action='force_release', requires node_id). Supply expected_lease_epoch to guard a release or single-node pause with force_release=true. Required from browsers.",
             &["action"],
             json!({
                 "action":{"type":"string","enum":["guidance","routing","dispatch","force_release"]},
@@ -399,6 +399,7 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
                 "reason":{"type":"string","maxLength":4096},
                 "category":{"type":"string","enum":DISPATCH_PAUSE_CATEGORIES,"default":"MANUAL"},
                 "force_release":{"type":"boolean","default":false},
+                "expected_lease_epoch":epoch(),
             }),
         ),
         "replan_node" if is_planner => {

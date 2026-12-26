@@ -9,6 +9,9 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+mod release;
+pub use release::expected_release_epoch;
+
 // ---------------------------------------------------------------------------
 // 1. Operator settings service (`runtime_settings`)
 // ---------------------------------------------------------------------------
@@ -428,6 +431,7 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
                 reason,
                 category,
                 force_release: input.force_release,
+                expected_lease_epoch: input.expected_lease_epoch,
                 actor_label,
                 now,
             })
@@ -439,6 +443,7 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
         actor: &PlannerActor,
         node_id: &str,
         reason: &str,
+        expected_lease_epoch: Option<i32>,
         now: f64,
     ) -> Result<ForceReleaseNodeResult, DomainError> {
         if reason.len() > 4096 {
@@ -447,7 +452,7 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
             ));
         }
         self.repo
-            .force_release_node(actor, node_id, reason, now)
+            .force_release_node(actor, node_id, reason, expected_lease_epoch, now)
             .await
     }
 

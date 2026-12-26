@@ -483,6 +483,7 @@ impl<R: TaskRepository> WorkbenchService<R> {
                 "dispatch_paused":n.dispatch_paused,"difficulty":n.difficulty,
                 "min_tier":n.min_tier,"preferred_tier":n.preferred_tier,
                 "claimed_by":n.claimed_by.as_ref().filter(|_|leased),
+                "lease_epoch":leased.then_some(n.lease_epoch),
                 "lease_expires_at":n.lease_expires_at.filter(|_|leased),
                 "model_id":n.model_id,"model_family":n.model_family,"harness":n.harness,
             })

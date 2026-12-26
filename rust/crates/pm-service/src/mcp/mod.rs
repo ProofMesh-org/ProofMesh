@@ -69,6 +69,8 @@ use std::sync::Arc;
 #[derive(Debug, Clone, Default)]
 pub struct McpSession {
     pub auth: AuthContext,
+    /// Old browser builds must refresh before confirming a force release.
+    pub require_release_epoch: bool,
     pub allow_agent_approve_replan: bool,
     pub allow_planner_adopt: bool,
     pub planner_can_create_tasks: bool,

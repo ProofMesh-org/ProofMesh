@@ -245,6 +245,7 @@ pub trait PlannerControlService: Send + Sync {
         actor: &PlannerActor,
         node_id: &str,
         reason: &str,
+        expected_lease_epoch: Option<i32>,
         now: f64,
     ) -> Result<ForceReleaseNodeResult, DomainError>;
 

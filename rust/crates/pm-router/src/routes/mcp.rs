@@ -144,13 +144,14 @@ pub async fn mcp_handler(State(state): State<AppState>, request: Request) -> Res
         Ok(svc) => svc,
         Err(err) => return err.into_response(),
     };
-    let session = match mcp
+    let mut session = match mcp
         .authenticate_mcp(credentials(request.headers()), now)
         .await
     {
         Ok(session) => session,
         Err(err) => return ApiError::from(err).into_response(),
     };
+    session.require_release_epoch |= request.headers().contains_key(header::ORIGIN);
     let tools_hash = session.tools_hash();
 
     if let Err(err) = check_json_content_type(request.headers()) {
