@@ -11,7 +11,8 @@ def check_dev_compose(host_compose, bundle, revision):
     expected, count = re.subn(
         rb"(?m)(^ +image: ghcr.io/proofmesh-org/proofmesh-verifier:)participant-v3\.\d+\.\d+$",
         rb"\1participant-v3-dev-" + revision.encode("ascii"),
-        Path(host_compose).read_bytes(),
+        # Client installer_files() canonicalizes checkout CRLF to LF before bundling.
+        Path(host_compose).read_bytes().replace(b"\r\n", b"\n"),
     )
     if count != 1:
         raise ValueError("expected exactly one stable Host participant image")

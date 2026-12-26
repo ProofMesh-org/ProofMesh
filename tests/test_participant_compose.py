@@ -1061,13 +1061,15 @@ def test_participant_entrypoint_requires_valid_revision_and_exports_workspace_lo
         "lock": "/tmp/proofmesh-workspace.lock",
     }
 
-def test_dev_compose_checks_embedded_candidate(tmp_path):
+@pytest.mark.parametrize("checkout_crlf", [False, True])
+def test_dev_compose_checks_embedded_candidate(tmp_path, checkout_crlf):
     from zipfile import ZipFile
     from scripts.check_dev_compose import check_dev_compose
 
     root = Path(__file__).resolve().parents[1]
-    compose = root / "deploy/verifier/compose.yml"
-    stable = compose.read_bytes()
+    stable = (root / "deploy/verifier/compose.yml").read_bytes().replace(b"\r\n", b"\n")
+    compose = tmp_path / "compose.yml"
+    compose.write_bytes(stable.replace(b"\n", b"\r\n") if checkout_crlf else stable)
     revision = "a" * 40
     candidate = re.sub(
         rb"participant-v3\.\d+\.\d+",
@@ -1075,7 +1077,14 @@ def test_dev_compose_checks_embedded_candidate(tmp_path):
         stable,
     )
     bundle = tmp_path / "client.pyz"
-    for contents, valid in ((candidate, True), (stable, False), (candidate + b"\n", False)):
+    cases = (
+        (candidate, True),
+        (stable, False),
+        (candidate + b"\n", False),
+        (candidate.replace(b"\n", b"\r\n"), False),
+        (candidate.replace(b"    init:", b"   init:", 1), False),
+    )
+    for contents, valid in cases:
         with ZipFile(bundle, "w") as archive:
             archive.writestr("proofmesh_client/installers/compose.yml", contents)
         if valid:

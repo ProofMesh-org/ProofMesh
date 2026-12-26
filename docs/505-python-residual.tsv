@@ -2,6 +2,7 @@ path	category	owner	retirement_precondition
 contracts/runner-v1/reference_runner.py	cli_retained	#954/#877	Keep minimal stdlib Lab Runner Contract v1 reference CLI until native Rust reference runner reaches parity
 deploy/production/plan.py	maintenance_script	#691/#505	Move release pin and version checks to native pm-tools with equivalent failure gates
 deploy/production/receive.py	maintenance_script	#691/#505	Retire after a native forced-command receiver passes production cutover and rollback drills
+scripts/check_dev_compose.py	maintenance_script	#499/#505	Retire when native pm-tools verifies the DEV zipapp Compose against the Engine candidate image
 scripts/check_image_pull.py	maintenance_script	#498/#505	Rust maintenance/checking command replacement and CI parity acceptance
 scripts/check_production_health.py	maintenance_script	#1300/#505	Replace when native pm-tools validates public release receipts, Client hashes and Web routing
 scripts/e2e_participant.py	participant_e2e	#499/#505	Pure Rust participant end-to-end replacement and rollback evidence
