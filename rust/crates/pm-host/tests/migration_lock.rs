@@ -222,7 +222,8 @@ async fn migration_lock_timeout_fails_without_partial_ledger_then_retry_succeeds
         if sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS (SELECT FROM pg_stat_activity
              WHERE application_name=$1 AND datname=current_database()
-             AND query LIKE '%pg_try_advisory_xact_lock_shared%')",
+             AND state='idle' AND xact_start IS NULL
+             AND query LIKE '%pg_try_advisory_lock_shared%')",
         )
         .bind(&schema)
         .fetch_one(admin.pool())
