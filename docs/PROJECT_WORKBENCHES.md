@@ -61,13 +61,52 @@ GET /api/v4/projects/alpha/deliveries?pending=true
 4. **复核**决定 `accepted` 使工作进入 `ACCEPTED`。`needs_revision` 将工作版本加一并重新开放，保留旧交付，下一次提交须换请求 ID。相同复核者、版本、决定和说明可重放。
 5. **引用**可用单来源简写 `source={delivery_id,version}`，或用 `sources=[{delivery_id,version},…]` 引用多个来源；两者互斥，最多 64 项且不得重复，所有来源必须属于同项目且已接受并精确匹配版本。相同创建者以同一工作 ID 和相同字段重放只建一次；一个已接受交付可扇出创建多个不同 `work_id` 的子工作（如骨架拆解），一个工作也可引用多个已接受交付（如子证明合并）。读工作详情可从 `sources` 取得全部原项目、工作、交付版本、内容摘要、证据等级及复核者，`source` 保留首个来源以兼容旧调用方。
 
+### Runner 人工复核与自动验证
+
+规划者在创建工作时设置 `spec.runner_verification`，交付正文不能更改该选择。此设置只控制非 Lean 的 Runner 验证。
+
+| 工单设置 | 新交付的处理 |
+| --- | --- |
+| `"manual"` | 接收节选，供成员人工复核。保留 `unverified`，不创建 Runner 派发记录。 |
+| `"automatic"` | 建单时检查冻结规格、后台任务及清单中至少一个可路由的 Runner 主能力。提交时按实际交付种类复查主能力、项目通道、研究台启用状态和正文输入。 |
+| 省略 | 沿用原有清单行为。若有主能力，仍可创建待派发记录。缺通道时可能等待，组装缺项时可能跳过。 |
+
+以下合成工单的 `spec` 配合主能力为 `sample:holdout-check` 的交付种类。提交的 `content` 字符串应含 JSON 对象，例如 `{"candidate":{"n":2}}`。
+
+```json
+{
+  "runner_verification": "automatic",
+  "runner_v1": {
+    "runner_kind": "sample_probe",
+    "timeout_secs": 30,
+    "resource_limits": {"max_memory_mb": 256, "max_cpus": 1, "max_output_bytes": 65536},
+    "params": {},
+    "content_param_key": "candidate"
+  }
+}
+```
+
+若适配器支持已冻结的相对路径，可在建单时改用 `"params":{"candidate_path":"fixtures/sample.json"}` 并省略 `content_param_key`。这时可提交节选。Host 不读取执行端文件，路径可用性由执行端核对。正文只可提供所声明的参数，不会覆盖已冻结参数。
+
+| 错误 | 处理方法 |
+| --- | --- |
+| 400 `invalid_runner_verification` 或 `runner_v1_required` | 使用上表的模式值，为自动工作填写完整的 `runner_v1`。 |
+| 400 `runner_content_param_missing.candidate` | 按错误末尾的键名提供非空值。缺键和 JSON `null` 都会失败。 |
+| 409 `runner_auto_capability_missing` | 使用带非 Lean `auto_verify_capability` 的交付种类。附加 `capabilities` 不参与自动路由。 |
+| 409 `runner_background_tasks_disabled` 或 `runner_route_missing` | 请管理员检查后台任务，以及受信主通道或 `PM_VERIFY_RUNNER_LANES` 中与项目和主能力均匹配的通道。 |
+| 409 `bench_paused` | 研究台恢复后重试。 |
+
+预检只检查提交时的配置和输入，不探测在线容量。失败不消耗原租约，租约仍有效时可补齐内容重交。成功后用 `GET /api/v4/projects/{p}/deliveries/{delivery_id}` 查看显式选择的 `runner_verification`。自动交付还返回 `runner_dispatch_state` 和 `runner_outcome`。先等到 `completed` 并核对结果，再完成独立人工复核。Runner 返回 `passed` 时，`verification_status` 仍为 `unverified`。
+
+**历史交付**保留原回执。重发相同请求只返回原回执，已跳过的交付不会自动重跑。开启通道前先核对已有待派发项，它们仍可能被原协调器选中。若旧工单只缺正文输入，可由另一名复核者退回 `needs_revision`，再按新版本认领并用新 `request_id` 提交。若需变更冻结规格、模式或清单，请用新的 `work_id` 建单，明确选择自动验证后重新认领和提交。
+
 ### 清单字段与本地校验
 
 绑定请求按下列规则校验 `bench.json`，与 workbench-v1 契约一致：
 
 - 顶层只允许 `schema_version`、`bench_id`、`version`、`display_name`、`work_kinds`、`delivery_kinds`；出现其他字段时由 JSON 解析返回 400 `invalid_project_json`。`schema_version` 必须为 1；`bench_id` 与 `version` 须为合法标识符（1–128 个 ASCII 字母、数字或 `-_:.`，且不得为 `.` 或 `..`），其中 `bench_id` 须与绑定路径一致，`version` 不能是纯零版本（`0`、`0.0`、`0.0.0` 等仅含 `0` 与 `.` 的值均拒绝）；`display_name` 须为 1–128 个非控制字符（不可全为空白）。
 - `work_kinds` 与 `delivery_kinds` 各含 1–64 项，键为上述标识符，值为对象。`work_kinds.<kind>` 只允许可选的 `label`。`label` 若出现，须为 1–128 个非控制字符（不可全为空白）；省略 `label` 的旧清单（如 `{}`）仍可绑定。
-- `delivery_kinds.<kind>` 只允许可选的 `auto_verify_capability`（标识符）、可选的 `capabilities`（标识符数组，最多 64 项，不得重复，也不得重复 `auto_verify_capability`）与可选的 `auto_accept_on_verify_pass`（只能省略或为 `false`）。某个交付种类允许的能力集合为 `auto_verify_capability` ∪ `capabilities`；Host 只校验并保存这些元数据，不据此调度验证或自动接受。缺省能力字段的旧清单仍可绑定。
+- `delivery_kinds.<kind>` 可声明 `auto_verify_capability`（标识符）、`capabilities`（标识符数组，最多 64 项，不得重复，也不得重复 `auto_verify_capability`）与 `auto_accept_on_verify_pass`（只能省略或为 `false`）。允许的能力集合为 `auto_verify_capability` ∪ `capabilities`。只有主能力用于自动派发，验证不会自动接受交付。缺省能力字段的旧清单仍可绑定。
 - 种类条目内的其他字段或上述字段类型不符时返回 400 `invalid_project_request`。
 
 不启动 PostgreSQL 或 Host，也能用同一个校验器（`pm-domain` 的 `BenchManifest`）离线检查清单：

@@ -22,6 +22,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[path = "pg_external_verifier_bridge/runner.rs"]
+mod runner;
+
 const T0: f64 = 1_700_500_000.0;
 
 struct Cleanup {
