@@ -302,7 +302,6 @@ jobs:
       IMAGE: ${{ needs.plan.outputs.image }}
       NEW_IMAGE: ${{ needs.plan.outputs.new_image }}
       IMAGE_DIGEST: ${{ needs.plan.outputs.image_digest }}
-      PUBLISH_RECEIPT_DIR: ${{ runner.temp }}/publish-receipt
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -337,6 +336,7 @@ jobs:
           DEPLOY_KEY: ${{ secrets.PRODUCTION_SSH_KEY }}
           KNOWN_HOSTS: ${{ secrets.PRODUCTION_SSH_KNOWN_HOSTS }}
           EXPECTED_VERIFY_LANES: ${{ vars.PRODUCTION_VERIFY_LANES }}
+          PUBLISH_RECEIPT_DIR: ${{ runner.temp }}/publish-receipt
         run: bash deploy/production/publish.sh host
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

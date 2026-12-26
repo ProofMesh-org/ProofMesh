@@ -2511,7 +2511,7 @@ def test_blue_green_retry_refuses_uncertain_boot_or_upstream(tmp_path, monkeypat
     assert commands == [["systemctl", "is-enabled", "pm-host@blue.service"]]
     commands.clear()
     (tmp_path / receive.HOST_UPSTREAM_FILE).write_text(receive._upstream_snippet("green"))
-    with pytest.raises(RuntimeError, match="upstream does not match"):
+    with pytest.raises(RuntimeError, match=r"host-upstream\.caddy does not match"):
         receive.activate("host", dirs["old"], expected_current=dirs["old"].name)
     assert not commands
 
