@@ -36,6 +36,10 @@ HOSTED_CLIENT_FILES = CLIENT_FILES + HOSTED_CHECKSUMS
 WEB_ASSET = re.compile(r"assets/(?:[\w-][\w.-]*/)*[\w-][\w.-]*", re.ASCII)
 WEB_MANIFEST = "web-manifest.json"
 WEB_CHECKSUMS = "web-sha256.txt"
+HOST_SLOTS = {"blue": "127.0.0.1:8788", "green": "127.0.0.1:8789"}
+HOST_SLOT_FILE = "host-slot"
+HOST_UPSTREAM_FILE = "host-upstream.caddy"
+PROXY_SERVICE = "caddy.service"
 
 
 def require_space(directory, additional=0):
@@ -449,26 +453,86 @@ def check_cluster(origin):
     json.loads(body)
 
 
+def _active_host_slot():
+    slot_file = BASE / HOST_SLOT_FILE
+    if slot_file.is_symlink():
+        raise RuntimeError(f"invalid {HOST_SLOT_FILE}: symbolic link not allowed")
+    if not slot_file.exists():
+        return None
+    if not slot_file.is_file():
+        raise RuntimeError(f"invalid {HOST_SLOT_FILE}: expected regular file")
+    slot = slot_file.read_text(encoding="utf-8").strip()
+    if slot not in HOST_SLOTS:
+        raise RuntimeError(f"invalid {HOST_SLOT_FILE}: {slot!r}")
+    return slot
+
+
+def _host_unit(slot=None):
+    return f"pm-host@{slot}.service" if slot else "pm-host.service"
+
+
+def _host_origin(slot=None):
+    return f"http://{HOST_SLOTS[slot]}" if slot else "http://127.0.0.1:8788"
+
+
+def _upstream_snippet(slot):
+    return f"reverse_proxy {HOST_SLOTS[slot]}\n"
+
+
+def _write_file_atomic(path, content, *, mode=0o644):
+    data = content.encode("utf-8") if isinstance(content, str) else content
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".next")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+            os.fchmod(handle.fileno(), mode)
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _verify_runtime_origin(origin, expected_info):
+    runtime = json.loads(fetch(origin + "/api/runtime"))
+    if runtime["version"] != expected_info["version"]:
+        raise RuntimeError("wrong runtime version")
+    if runtime.get("commit") != expected_info["engine"]:
+        raise RuntimeError("wrong runtime commit")
+    check_cluster(origin)
+    if runtime.get("github_login") is not True:
+        raise RuntimeError("GitHub login not advertised")
+
+
+def verify_host_slot(target, slot=None):
+    unit = _host_unit(slot)
+    pid = subprocess.check_output(
+        ["systemctl", "show", unit, "-p", "MainPID", "--value"], text=True
+    ).strip()
+    if not pid.isdigit() or int(pid) <= 0:
+        raise RuntimeError(f"{unit} is not running")
+    if not (target / "bin/pm-host").samefile(f"/proc/{pid}/exe"):
+        raise RuntimeError(f"{unit} is not running the selected binary")
+    _verify_runtime_origin(_host_origin(slot), read(target / "release.json"))
+
+
+def verify_host_public_runtime(target):
+    _verify_runtime_origin(PUBLIC, read(target / "release.json"))
+
+
+def verify_host_public(target):
+    verify_host_public_runtime(target)
+    check_root_installer_redirects(PUBLIC)
+    check_mcp(target)
+    check_github(PUBLIC)
+
+
 def verify(component, target):
     if component == "host":
-        pid = subprocess.check_output(
-            ["systemctl", "show", "pm-host.service", "-p", "MainPID", "--value"], text=True
-        ).strip()
-        if not (target / "bin/pm-host").samefile(f"/proc/{pid}/exe"):
-            raise RuntimeError("pm-host.service is not running the selected binary")
-        expected_info = read(target / "release.json")
-        for origin in ("http://127.0.0.1:8788", PUBLIC):
-            runtime = json.loads(fetch(origin + "/api/runtime"))
-            if runtime["version"] != expected_info["version"]:
-                raise RuntimeError("wrong runtime version")
-            if runtime.get("commit") != expected_info["engine"]:
-                raise RuntimeError("wrong runtime commit")
-            check_cluster(origin)
-            if runtime.get("github_login") is not True:
-                raise RuntimeError("GitHub login not advertised")
-        check_root_installer_redirects(PUBLIC)
-        check_mcp(target)
-        check_github(PUBLIC)
+        verify_host_slot(target, _active_host_slot())
+        verify_host_public(target)
     else:
         verify_web(target)
         hosted = target / "web/client/v3"
@@ -492,28 +556,172 @@ def component_lock(component):
             fcntl.flock(lock, fcntl.LOCK_UN)
 
 
-def _preserve_link(rollback, link):
-    """Remember the link itself, including relative targets and absent history."""
+def _snapshot_link(link):
     if link.is_symlink():
-        saved = link.readlink()
-    elif link.is_dir():
+        return link.readlink()
+    if link.is_dir():
         raise IsADirectoryError(link)
-    elif link.exists():
+    if link.exists():
         raise FileExistsError(link)
+    return None
+
+
+def _restore_link(link, saved):
+    if saved is None:
+        if link.is_symlink():
+            link.unlink()
+    elif not link.is_symlink() or link.readlink() != saved:
+        switch(link, saved)
+
+
+def _snapshot_file(path):
+    if path.is_symlink():
+        raise RuntimeError(f"expected regular file, got symlink: {path}")
+    if path.is_dir():
+        raise IsADirectoryError(path)
+    if path.exists():
+        return path.read_bytes(), path.stat().st_mode & 0o777
+    return None, 0o644
+
+
+def _restore_file(path, saved, mode):
+    if saved is None:
+        if path.exists() or path.is_symlink():
+            path.unlink()
     else:
-        saved = None
+        current = path.read_bytes() if path.is_file() and not path.is_symlink() else None
+        if current != saved:
+            _write_file_atomic(path, saved, mode=mode)
+
+
+def _preserve_link(rollback, link, *, restart_host=True):
+    """Remember the link itself, including relative targets and absent history."""
+    saved = _snapshot_link(link)
 
     def restore():
-        if saved is None:
-            if link.is_symlink():
-                link.unlink()
-        elif not link.is_symlink() or link.readlink() != saved:
-            switch(link, saved)
-            if link == BASE / "host":
-                subprocess.run(["systemctl", "restart", "pm-host.service"], check=True)
-                subprocess.run(["systemctl", "is-active", "--quiet", "pm-host.service"], check=True)
+        changed = (saved is not None) and (not link.is_symlink() or link.readlink() != saved)
+        _restore_link(link, saved)
+        if changed and restart_host and link == BASE / "host":
+            subprocess.run(["systemctl", "restart", "pm-host.service"], check=True)
+            subprocess.run(["systemctl", "is-active", "--quiet", "pm-host.service"], check=True)
 
     rollback.callback(restore)
+
+
+def _retry_verify(check, *, attempts=10):
+    for attempt in range(attempts):
+        try:
+            check()
+            return
+        except (OSError, RuntimeError, ValueError, http.client.HTTPException, subprocess.CalledProcessError):
+            if attempt == attempts - 1:
+                raise
+            time.sleep(2)
+
+
+def _activate_host_blue_green(target, old, active_slot):
+    standby_slot = "green" if active_slot == "blue" else "blue"
+    link = BASE / "host"
+    previous = BASE / "host-previous"
+    active_link = BASE / f"host-{active_slot}"
+    standby_link = BASE / f"host-{standby_slot}"
+    slot_file = BASE / HOST_SLOT_FILE
+    upstream_file = BASE / HOST_UPSTREAM_FILE
+    active_unit = _host_unit(active_slot)
+    standby_unit = _host_unit(standby_slot)
+
+    if old == target and active_link.is_symlink() and active_link.resolve(strict=True) == target:
+        verify("host", target)
+        return
+
+    # Phase 1: Boot and loopback-verify the standby slot without touching live traffic.
+    saved_standby_link = _snapshot_link(standby_link)
+    try:
+        switch(standby_link, target)
+        subprocess.run(["systemctl", "restart", standby_unit], check=True)
+        _retry_verify(lambda: verify_host_slot(target, standby_slot))
+    except BaseException:
+        subprocess.run(["systemctl", "stop", standby_unit], check=False)
+        _restore_link(standby_link, saved_standby_link)
+        raise
+
+    # Phase 2: Switch Caddy upstream gracefully to the verified standby slot, verify on
+    # PUBLIC, and align boot-time enablement with the committed host-slot.
+    saved_upstream, upstream_mode = _snapshot_file(upstream_file)
+    saved_slot, slot_mode = _snapshot_file(slot_file)
+    saved_host_link = _snapshot_link(link)
+    saved_previous_link = _snapshot_link(previous)
+    caddy_reloaded = False
+    boot_changed = False
+
+    try:
+        _write_file_atomic(upstream_file, _upstream_snippet(standby_slot))
+        subprocess.run(["systemctl", "reload", PROXY_SERVICE], check=True)
+        caddy_reloaded = True
+        _write_file_atomic(slot_file, standby_slot + "\n")
+        switch(link, target)
+        _retry_verify(lambda: verify_host_public(target))
+
+        # Keep boot-time auto-start aligned with the newly committed host-slot so a host
+        # reboot starts the slot Caddy routes to rather than the drained slot.
+        boot_changed = True
+        subprocess.run(["systemctl", "enable", standby_unit], check=True)
+        subprocess.run(["systemctl", "disable", active_unit], check=True)
+
+        switch(previous, old)
+    except BaseException as exc:
+        # Rollback: verify old slot health first, restore Caddy and confirm public traffic
+        # is back on old BEFORE stopping standby or removing host-<standby>. If rollback
+        # cannot be confirmed, keep standby alive and linked so live Caddy does not 502.
+        traffic_restored = False
+        try:
+            subprocess.run(["systemctl", "is-active", "--quiet", active_unit], check=True)
+            verify_host_slot(old, active_slot)
+            _restore_file(upstream_file, saved_upstream, upstream_mode)
+            subprocess.run(["systemctl", "reload", PROXY_SERVICE], check=True)
+            _retry_verify(lambda: verify_host_public_runtime(old), attempts=3)
+            traffic_restored = True
+            _restore_file(slot_file, saved_slot, slot_mode)
+            _restore_link(link, saved_host_link)
+            _restore_link(previous, saved_previous_link)
+            if boot_changed:
+                subprocess.run(["systemctl", "enable", active_unit], check=True)
+                subprocess.run(["systemctl", "disable", standby_unit], check=True)
+        except BaseException as rollback_exc:
+            if caddy_reloaded and not traffic_restored:
+                # Caddy may still hold the standby upstream; keep host-upstream.caddy aligned
+                # with the live standby slot and never stop or unlink standby.
+                try:
+                    _write_file_atomic(upstream_file, _upstream_snippet(standby_slot), mode=upstream_mode)
+                except OSError:
+                    pass
+            if not traffic_restored:
+                print(
+                    f"CRITICAL: blue/green rollback to {active_unit} could not be confirmed "
+                    f"({type(rollback_exc).__name__}: {rollback_exc}); keeping {standby_unit} "
+                    f"running and {standby_link} intact to avoid 502 (trigger: {type(exc).__name__})",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    f"CRITICAL: public traffic restored to {active_unit}, but rollback cleanup "
+                    f"failed ({type(rollback_exc).__name__}: {rollback_exc}); check boot unit "
+                    f"enablement and {standby_unit} manually",
+                    file=sys.stderr,
+                )
+            raise exc
+        subprocess.run(["systemctl", "stop", standby_unit], check=False)
+        _restore_link(standby_link, saved_standby_link)
+        raise
+
+    # Phase 3: New slot is live, verified, and enabled for reboot. Gracefully drain old slot.
+    stop = subprocess.run(["systemctl", "stop", active_unit], check=False)
+    if stop.returncode != 0:
+        print(
+            f"warning: failed to stop drained slot {active_unit} (rc={stop.returncode}); "
+            f"{standby_unit} remains active",
+            file=sys.stderr,
+        )
 
 
 def activate(component, target, *, expected_current=None):
@@ -526,6 +734,11 @@ def activate(component, target, *, expected_current=None):
                 raise RuntimeError(
                     f"production host advanced concurrently ({expected_current} -> {live_current})"
                 )
+        if component == "host":
+            active_slot = _active_host_slot()
+            if active_slot is not None:
+                _activate_host_blue_green(target, old, active_slot)
+                return
         web_link = BASE / "web"
         manage_web = component == "assets" and web_link.is_symlink()
         old_web = web_link.resolve(strict=True) if manage_web else None
@@ -555,14 +768,7 @@ def activate(component, target, *, expected_current=None):
                 switch(path, destination)
             if component == "host":
                 subprocess.run(["systemctl", "restart", "pm-host.service"], check=True)
-            for attempt in range(10):
-                try:
-                    verify(component, target)
-                    break
-                except (OSError, RuntimeError, ValueError, http.client.HTTPException, subprocess.CalledProcessError):
-                    if attempt == 9:
-                        raise
-                    time.sleep(2)
+            _retry_verify(lambda: verify(component, target))
             if link in changes:
                 switch(previous, old)
             rollback.pop_all()
@@ -572,7 +778,16 @@ def retention_report():
     """Report only. Neither the SSH key nor the deployment job can request deletion."""
     protected = set()
     releases_root = (BASE / "releases").resolve()
-    for link in ("host", "assets", "host-previous", "assets-previous", "web", "web-previous"):
+    for link in (
+        "host",
+        "assets",
+        "host-previous",
+        "assets-previous",
+        "web",
+        "web-previous",
+        "host-blue",
+        "host-green",
+    ):
         path = BASE / link
         if path.is_symlink():
             resolved = path.resolve(strict=True)
