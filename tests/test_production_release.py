@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -253,6 +254,10 @@ def participant_image(tmp_path):
     ({"ERROR": "ERROR: ghcr.io/proofmesh-org/proofmesh-verifier:participant-v3.99.2: not found"}, "build"),
     ({"published": True}, "reuse"),
     ({}, "reuse"),  # A pushed, but did not finish publishing its receipt.
+    ({"published": True, "drift": "production/release.json"}, "stop"),
+    ({"published": True, "drift": "verifier/Dockerfile"}, "stop"),
+    ({"published": True, "drift": "verifier/participant-entrypoint.sh"}, "stop"),
+    ({"published": True, "REVISION": "0" * 40}, "stop"),
     ({"drift": "verifier/Dockerfile"}, "stop"),
     ({"drift": "production/release.json"}, "stop"),
     ({"published": True, "ERROR": "MANIFEST_UNKNOWN"}, "stop"),
@@ -3351,3 +3356,170 @@ exec /usr/bin/mv "$@"
     assert restart_log.read_text() == "restart\n"
     assert "Automatic rollback completed" not in result.stdout + result.stderr
     assert "v2.11.9" in subprocess.check_output([str(caddy_bin), "version"], text=True)
+
+
+def test_production_promote_participant_alias_contract_and_guards(tmp_path: Path) -> None:
+    workflow = yaml.load((ROOT / ".github/workflows/production.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+    job = workflow["jobs"]["promote-participant-alias"]
+    assert set(job["needs"]) == {"plan", "publish-release"}
+    for clause in (
+        "github.event_name == 'push'",
+        "github.ref == 'refs/heads/main'",
+        "github.repository == 'ProofMesh-org/ProofMesh'",
+        "github.event.repository.default_branch == 'main'",
+        "needs.plan.outputs.new_image == 'true'",
+    ):
+        assert clause in job["if"]
+    assert job["environment"] == "release-ghcr"
+    assert job["concurrency"] == {
+        "group": "participant-v3-stable-alias",
+        "cancel-in-progress": "false",
+    }
+    assert job["permissions"] == {"contents": "read", "packages": "write"}
+
+    job_dump = yaml.safe_dump(job)
+    for forbidden in ("PRODUCTION_SSH_KEY", "VERIFIER_PRODUCTION_SSH_KEY", "RELEASE_APP_PRIVATE_KEY", "CLIENT_TOKEN"):
+        assert forbidden not in job_dump, f"promote-participant-alias leaked {forbidden}"
+
+    steps = job["steps"]
+    for step in steps:
+        uses = step.get("uses")
+        if uses:
+            assert re.fullmatch(r"[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40}", uses), uses
+
+    guard_i = next(i for i, s in enumerate(steps) if s.get("id") == "guard")
+    record_i = next(i for i, s in enumerate(steps) if s.get("id") == "previous")
+    upload_i = next(i for i, s in enumerate(steps) if s.get("uses", "").startswith("actions/upload-artifact"))
+    login_i = next(i for i, s in enumerate(steps) if s.get("uses", "").startswith("docker/login-action"))
+    promo_i = next(i for i, s in enumerate(steps) if "Promote exact verified digest" in s.get("name", ""))
+    assert guard_i < record_i < upload_i < login_i < promo_i
+    assert steps[upload_i]["with"]["path"] == "participant-v3-promotion-audit.json"
+    assert "ghcr.io/proofmesh-org/proofmesh-verifier@$VERIFIED_DIGEST" in steps[promo_i]["run"]
+    assert "imagetools create" in steps[promo_i]["run"]
+
+    if sys.platform == "win32" or not shutil.which("jq"):
+        return
+
+    origin = tmp_path / "origin.git"
+    repo = tmp_path / "repo"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    calls_log = tmp_path / "docker-calls.jsonl"
+    docker_stub = bin_dir / "docker"
+    docker_stub.write_text(
+        """#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+with Path(os.environ["DOCKER_CALLS_LOG"]).open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({"args": args}) + "\\n")
+
+if args[:3] == ["buildx", "imagetools", "create"]:
+    Path(os.environ["ALIAS_STATE"]).write_text(args[-1].split("@", 1)[1], encoding="utf-8")
+    sys.exit(0)
+if args[:3] == ["buildx", "imagetools", "inspect"]:
+    target = args[3]
+    is_alias = target.endswith(":participant-v3")
+    if "--raw" in args:
+        arches = os.environ.get("STUB_ARCHES", "amd64,arm64").split(",")
+        print(json.dumps({"manifests": [{"platform": {"os": "linux", "architecture": a}} for a in arches]}))
+        sys.exit(0)
+    if is_alias:
+        val = Path(os.environ["ALIAS_STATE"]).read_text(encoding="utf-8").strip()
+        if val == "MISSING":
+            sys.stderr.write("ERROR: manifest unknown\\n")
+            sys.exit(1)
+        print(json.dumps(val))
+        sys.exit(0)
+    print(json.dumps(os.environ["RESOLVED_DIGEST"]))
+    sys.exit(0)
+sys.exit(2)
+""",
+        encoding="utf-8",
+    )
+    docker_stub.chmod(0o755)
+
+    stable_tag = "participant-v3.99.2"
+    image = f"ghcr.io/proofmesh-org/proofmesh-verifier:{stable_tag}"
+    verified_digest = "sha256:" + "ab" * 32
+    previous_digest = "sha256:" + "cd" * 32
+    alias_state = tmp_path / "alias.state"
+    alias_state.write_text(previous_digest, encoding="utf-8")
+
+    git_env = {**os.environ, "GIT_ALLOW_PROTOCOL": "file"}
+    subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True, env=git_env)
+    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True, env=git_env)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "test"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.invalid"], check=True)
+    subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", str(origin)], check=True)
+    (repo / "deploy/verifier").mkdir(parents=True)
+    (repo / "deploy/verifier/release-tag").write_text(stable_tag + "\n", encoding="utf-8")
+    (repo / "deploy/verifier/compose.yml").write_text(
+        f"services:\n  verifier:\n    image: {image}\n", encoding="utf-8"
+    )
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "release"], check=True)
+    subprocess.run(["git", "-C", str(repo), "push", "-q", "origin", "main"], check=True, env=git_env)
+    sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+
+    receipt_path = repo / "candidate/production-publish-receipt/release.json"
+    receipt_path.parent.mkdir(parents=True)
+    receipt_path.write_text(
+        json.dumps({"engine": sha, "image": image, "digest": verified_digest}),
+        encoding="utf-8",
+    )
+
+    out_file = tmp_path / "gh_output"
+    summary_file = tmp_path / "gh_summary"
+
+    def run_step(script: str, **extra: str) -> subprocess.CompletedProcess:
+        out_file.write_text("", encoding="utf-8")
+        env = {
+            **os.environ,
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "GIT_ALLOW_PROTOCOL": "file",
+            "GITHUB_REF": "refs/heads/main",
+            "GITHUB_SHA": sha,
+            "GITHUB_OUTPUT": str(out_file),
+            "GITHUB_STEP_SUMMARY": str(summary_file),
+            "RUNNER_TEMP": str(tmp_path),
+            "DOCKER_CALLS_LOG": str(calls_log),
+            "ALIAS_STATE": str(alias_state),
+            "RESOLVED_DIGEST": verified_digest,
+            "PLANNED_IMAGE": image,
+            "RECEIPT_PATH": str(receipt_path),
+            **extra,
+        }
+        return subprocess.run(["bash", "-c", script], cwd=repo, env=env, capture_output=True, text=True)
+
+    # 1. Fail closed on mismatched receipt engine SHA.
+    assert run_step(steps[guard_i]["run"], GITHUB_SHA="0" * 40).returncode != 0
+    # 2. Fail closed on single-arch index.
+    assert run_step(steps[guard_i]["run"], STUB_ARCHES="amd64").returncode != 0
+    # 3. Happy path: guard -> record -> promote.
+    res_g = run_step(steps[guard_i]["run"])
+    assert res_g.returncode == 0, res_g.stderr
+    assert f"requested_tag={stable_tag}" in out_file.read_text(encoding="utf-8")
+    assert f"verified_digest={verified_digest}" in out_file.read_text(encoding="utf-8")
+
+    res_r = run_step(steps[record_i]["run"], REQUESTED_TAG=stable_tag, VERIFIED_DIGEST=verified_digest)
+    assert res_r.returncode == 0, res_r.stderr
+    audit = json.loads((repo / "participant-v3-promotion-audit.json").read_text(encoding="utf-8"))
+    assert audit == {
+        "alias": "ghcr.io/proofmesh-org/proofmesh-verifier:participant-v3",
+        "previous_digest": previous_digest,
+        "requested_tag": stable_tag,
+        "verified_digest": verified_digest,
+        "github_sha": sha,
+    }
+
+    res_p = run_step(steps[promo_i]["run"], VERIFIED_DIGEST=verified_digest)
+    assert res_p.returncode == 0, res_p.stderr
+    assert alias_state.read_text(encoding="utf-8").strip() == verified_digest
+
+    # 4. Fail closed on stale release-tag after main moves forward.
+    (repo / "deploy/verifier/release-tag").write_text("participant-v3.99.3\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "commit", "-aqm", "advance"], check=True)
+    subprocess.run(["git", "-C", str(repo), "push", "-q", "origin", "main"], check=True, env=git_env)
+    assert run_step(steps[guard_i]["run"]).returncode != 0

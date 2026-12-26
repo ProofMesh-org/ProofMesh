@@ -61,7 +61,7 @@ sudo deploy/production/upgrade-caddy.sh --rollback \
 > **一键准备工具**：可直接在 Actions 手动触发 [Prepare Release](../../.github/workflows/release-prep.yml)（默认 `dry_run=true` 预演，确认后改 `false` 自动创建 `release/vX.Y.Z -> main` PR），或在本地运行 `python3 scripts/release_prep.py --bump patch --verify-main-ancestry --check-compose-parity --dry-run` 同步下方全部版本、锁文件与 BOM 声明并完成自检。
 
 1. 订好 Engine 版本，核对 `pyproject.toml`、`rust/Cargo.toml`、`Cargo.lock` 和 `rust/crates/pm-domain/src/lib.rs` 的 `HOST_VERSION`（与 `plan.py` 校验一致）。使用新的稳定版本。发布 PR 会拒绝版本分歧、倒退和指向其他提交的标签。
-2. 需要更新用户侧 Worker 时，同步更新 deploy/verifier/release-tag、Engine 和 Client 两份 Compose。计划阶段匿名读取 Latest Release 的 `release.json` 和目标镜像索引。已有镜像按同一索引摘要在两个架构上测试。确认新标签缺失时，两个架构用本次 release Worker 构建并验收，即使引入标签的上一次推送已被跳过。确认健康后再通过 `participant-v3.yml` 提升唯一稳定别名 `:participant-v3`（旧 `:participant-v1` 别名已退役）。Web 或 Client 没有改动时保留对应提交。
+2. 需要更新用户侧 Worker（或 `release.json` 中的 `verifier` / `goldbach_baseline`、镜像构建脚本发生变动）时，必须同步更新 `deploy/verifier/release-tag`、Engine 和 Client 两份 Compose；若输入已变更但未递增固定标签，计划阶段（`image.sh`）会直接拒绝复用旧镜像。已有镜像仅在输入完全一致时按同一索引摘要在两个架构上测试复用。确认新标签缺失时，两个架构用本次 release Worker 构建并验收，并在 `publish-release` 完成后由 `Production` 自动排队进入 `promote-participant-alias`（`release-ghcr` 环境审批）提升唯一稳定别名 `:participant-v3`（旧 `:participant-v1` 别名已退役）。Web 或 Client 没有改动时保留对应提交。
 3. 核对预发站的设备登录和草稿回执。发布 PR 在两个原生架构上检查稳定版 Client 安装包、Compose、真实 Lean、Mathlib 和 PostgreSQL。amd64 使用待上线的静态 Host，arm64 使用同一提交的原生 Host。CI 里的 GitHub 会话由夹具创建。
 4. 合并后重新检查最终 main 提交。Production 调用核心和 Rust CI，发布任务串行执行。生产接收器先备份数据库，切换 Host，检查运行进程、回环、公网和候选 Client 的只读 MCP 握手。随后用 GitHub App 快进 Client v3-dist，逐个比对五个公开下载，再切换 /client/v3/ 镜像和 Web，并从公网比对实际内容。最后创建同名 Engine tag 和 Latest Release，附带 release.json、Host 归档和 Worker。v2 的 GitHub Release 和 Client 自身版本标签由 Client 仓管理。
 5. 执行下方 [Verifier 服务端和在线节点升级](#verifier-服务端和在线节点升级)，在发布记录中分别填写两个结果。公网 Production Health 不覆盖这两项。
@@ -71,6 +71,7 @@ sudo deploy/production/upgrade-caddy.sh --rollback \
 每次主站 `main` 发布进入发布阶段时，`Production` 会按 **`publish-verifier -> publish-host -> publish-channels -> publish-release`** 顺序自动执行（各阶段可独立重跑且隔离密钥）：
 - **`publish-verifier`（强制升级，零 SSH 密钥复制）**：先校验 `release.json`、`workbenches-v1.json`、`pm-verifier-lanes` 与 `ProofMesh-Verifier` `main` 祖先关系，再通过 GitHub Actions `workflow_dispatch` 触发 `ProofMesh-Verifier` 自身的 `deploy-production.yml`（直接复用 `ProofMesh-Verifier` `prod-deploy` 环境里已有 SSH 密钥，**无需向主仓复制任何 SSH 私钥**），等待其强制部署重启完成并通过公网 `/v1/claim=401` 与 `/v1/stats=404` 验收；缺失跨仓触发凭据（`VERIFIER_DISPATCH_TOKEN` 或授予 `RELEASE_APP_ID` 对 `ProofMesh-Verifier` 的 `Actions: write` 权限）时直接失败阻断。
 - **`publish-host` / `publish-channels` / `publish-release`**：分别负责 Host 蓝绿切流、`v3-dist` 与 Web 资产切换、零 SSH 的 GitHub Release 发布；`Raw CDN` 或 Release API 抖动时只需重跑对应失败阶段，不重复触碰 Host 与 Verifier。
+- **`promote-participant-alias`（`new_image=true` 时自动排队）**：当本次发布引入了新的 `participant-v3.X.Y` 镜像时，在 `publish-release` 完成后自动进入 `release-ghcr` 环境审批，复核双架构索引与 `origin/main` 实时标签、上传 `participant-v3-promotion-audit.json` 后把 `:participant-v3` 推进到精确摘要，驱动全网 Watchtower 节点自动更新。
 - **`sync-daemon-pins`（可选异步）**：配置 `DAEMON_SYNC_APP_ID` / `DAEMON_SYNC_APP_PRIVATE_KEY` 后自动向 `proofmesh-daemon` 开 PR 更新 `release-pins.json`（`continue-on-error: true`，不阻塞发布）。
 
 如需独立热修或回退 Verifier，以及提升用户侧 `:participant-v3` 自动更新通道，仍可按下方操作执行并留档（公网 Production Health 不覆盖这两项）。
