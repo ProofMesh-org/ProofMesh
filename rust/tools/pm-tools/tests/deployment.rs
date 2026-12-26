@@ -107,6 +107,7 @@ fn caddy_template_worker_account_and_client_contracts() {
         "/client.pyz.sha256",
         "/client-bundle.json",
         "/.well-known/",
+        "/api/verifiers/heartbeat",
     ] {
         assert!(
             !caddy

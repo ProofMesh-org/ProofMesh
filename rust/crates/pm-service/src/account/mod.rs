@@ -9,12 +9,14 @@ pub mod web;
 
 pub use admin::AdminControlService;
 
+use crate::auth::{AuthCacheKind, NegativeAuthCache};
 use pm_data::{AccountAdminRepository, AuthRepository, DataError, SchemaMigrationRepository};
 use pm_domain::*;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 // ---------------------------------------------------------------------------
 // Hashing, base64url, and pluggable secret generation
@@ -205,6 +207,7 @@ pub struct ProverInstanceService<R> {
     repo: R,
     lease_limit: i64,
     secrets: Arc<dyn SecretGenerator>,
+    expired_pulse_cache: Arc<NegativeAuthCache>,
 }
 
 impl<R: AccountAdminRepository> ProverInstanceService<R> {
@@ -213,11 +216,19 @@ impl<R: AccountAdminRepository> ProverInstanceService<R> {
             repo,
             lease_limit,
             secrets: Arc::new(SystemSecretGenerator),
+            expired_pulse_cache: Arc::new(NegativeAuthCache::default()),
         }
     }
 
     pub fn with_secrets(mut self, secrets: Arc<dyn SecretGenerator>) -> Self {
         self.secrets = secrets;
+        self
+    }
+
+    /// Override the bounded negative cache used to drop repeated expired
+    /// `prover_pulse` heartbeats before opening a read-write DB transaction.
+    pub fn with_negative_cache(mut self, capacity: usize, ttl: Duration) -> Self {
+        self.expired_pulse_cache = Arc::new(NegativeAuthCache::new(capacity, ttl));
         self
     }
 
@@ -378,6 +389,8 @@ impl<R: AccountAdminRepository> ProverInstanceService<R> {
             )
             .await
             .map_err(DataError::into_domain)?;
+        self.expired_pulse_cache
+            .remove(AuthCacheKind::ProverPulse, &session_hash);
         Ok(ProverAttachResult { agent_id, token })
     }
 
@@ -419,13 +432,29 @@ impl<R: AccountAdminRepository> ProverInstanceService<R> {
         disconnect: bool,
         now: f64,
     ) -> Result<ProverPulseResult, DomainError> {
-        self.repo
-            .prover_pulse(session_hash, disconnect, now)
-            .await
-            .map_err(|e| match e {
-                DataError::NotFound(msg) => DomainError::Forbidden(msg),
-                other => other.into_domain(),
-            })
+        if self
+            .expired_pulse_cache
+            .contains(AuthCacheKind::ProverPulse, session_hash, now)
+        {
+            return Err(DomainError::Forbidden("Prover session expired".into()));
+        }
+        match self.repo.prover_pulse(session_hash, disconnect, now).await {
+            Ok(result) => {
+                if result.stop {
+                    // `prover_pulse` cleared `session_hash = NULL` in PG; cache
+                    // immediately so straggler heartbeats skip RW transactions.
+                    self.expired_pulse_cache
+                        .insert(AuthCacheKind::ProverPulse, session_hash, now);
+                }
+                Ok(result)
+            }
+            Err(DataError::NotFound(msg)) => {
+                self.expired_pulse_cache
+                    .insert(AuthCacheKind::ProverPulse, session_hash, now);
+                Err(DomainError::Forbidden(msg))
+            }
+            Err(other) => Err(other.into_domain()),
+        }
     }
 }
 

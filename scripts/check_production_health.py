@@ -14,6 +14,7 @@ from html.parser import HTMLParser
 REPO = "ProofMesh-org/ProofMesh"
 HOST = "proofmesh.goldbach.tech"
 MISSING = "/assets/proofmesh-health-probe-00000000.js"
+RETIRED_HEARTBEAT = "/api/verifiers/heartbeat"
 LIMIT = 16 * 1024 * 1024
 MAX_ENTRY_ASSETS = 32
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -99,6 +100,42 @@ def fetch(path):
     return retry(path, request)
 
 
+def post_json(path, payload=b"{}"):
+    # No redirects, cookies, proxy credentials or GitHub token on public requests.
+    def request():
+        connection = http.client.HTTPSConnection(HOST, timeout=20)
+        try:
+            connection.request(
+                "POST",
+                path,
+                body=payload,
+                headers={
+                    "Accept-Encoding": "gzip",
+                    "Content-Type": "application/json",
+                },
+            )
+            response = connection.getresponse()
+            if response.status in (408, 429) or response.status >= 500:
+                raise OSError("transient HTTP failure")
+            data = response.read(LIMIT + 1)
+            require(len(data) <= LIMIT, f"response too large at {path}")
+            encoding = response.headers.get("Content-Encoding", "identity").lower()
+            require(encoding in ("identity", "gzip"), f"unexpected encoding at {path}")
+            if encoding == "gzip":
+                try:
+                    with gzip.GzipFile(fileobj=io.BytesIO(data)) as stream:
+                        data = stream.read(LIMIT + 1)
+                except (OSError, EOFError, zlib.error):
+                    raise HealthError(f"invalid compressed data at {path}") from None
+                require(len(data) <= LIMIT, f"decoded response too large at {path}")
+            request_id = response.headers.get("X-Request-Id", "")
+            return response.status, response.headers.get_content_type(), request_id, data
+        finally:
+            connection.close()
+
+    return retry(path, request)
+
+
 def get(path, *allowed):
     status, mime, data = fetch(path)
     require(status == 200 and data.strip(), f"empty response or HTTP {status} at {path}")
@@ -174,6 +211,27 @@ def check_web(receipt):
     raise HealthError("missing hashed JS must return HTTP 404 without HTML")
 
 
+def check_retired_routes():
+    # Ensure retired verifier heartbeat reaches pm-host (404 route_retired with
+    # pm-host X-Request-Id) rather than being intercepted by stale Caddy rules
+    # (e.g. empty 401 without X-Request-Id, which causes legacy workers to retry
+    # in a tight loop).
+    status, _mime, request_id, data = post_json(RETIRED_HEARTBEAT, b"{}")
+    require(
+        status == 404,
+        f"retired {RETIRED_HEARTBEAT} returned HTTP {status} instead of 404 (check Caddy routing drift)",
+    )
+    require(
+        isinstance(request_id, str) and request_id.startswith("pm-"),
+        f"retired {RETIRED_HEARTBEAT} missing pm-host X-Request-Id header (check Caddy routing drift)",
+    )
+    payload = parse_json(data, RETIRED_HEARTBEAT)
+    require(
+        payload.get("error") == "route_retired",
+        f"retired {RETIRED_HEARTBEAT} must return error=route_retired",
+    )
+
+
 def check():
     receipt = latest()
     runtime = parse_json(get("/api/runtime"), "runtime")
@@ -184,9 +242,10 @@ def check():
     total = online.get("total_nodes") if isinstance(online, dict) else None
     require(type(total) is int and total >= 0 and isinstance(online.get("verifiers"), dict),
             "invalid public cluster snapshot")
+    check_retired_routes()
     check_client(receipt)
     check_web(receipt)
-    print("OK public cluster, Client bundle and Web assets")
+    print("OK public cluster, retired routes, Client bundle and Web assets")
 
 
 def main():

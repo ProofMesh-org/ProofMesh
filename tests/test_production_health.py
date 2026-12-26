@@ -41,6 +41,14 @@ class HealthTests(unittest.TestCase):
             "/assets/app-abcD1234.css": (200, "text/css", b"body{}"),
             health.MISSING: (404, "text/plain", b""),
         }
+        self.post_responses = {
+            health.RETIRED_HEARTBEAT: (
+                404,
+                "application/json",
+                "pm-test-1",
+                encoded({"error": "route_retired", "message": "The built-in verifier has retired."}),
+            ),
+        }
 
     def github(self, *args):
         if args[0] == "release":
@@ -58,6 +66,7 @@ class HealthTests(unittest.TestCase):
     def run_check(self, expected=1):
         output = io.StringIO()
         with patch.object(health, "gh", self.github), patch.object(health, "fetch", self.responses.__getitem__), \
+                patch.object(health, "post_json", lambda path, payload=b"{}": self.post_responses[path]), \
                 redirect_stdout(output), redirect_stderr(output):
             self.assertEqual(health.main(), expected, output.getvalue())
         return output.getvalue()
@@ -160,6 +169,44 @@ class HealthTests(unittest.TestCase):
                 response.read.return_value = data
                 with self.assertRaises(health.HealthError):
                     health.get("/")
+
+    def test_retired_heartbeat_detects_caddy_401_drift_and_missing_request_id(self):
+        cases = [
+            ((401, "text/plain", "", b""), "HTTP 401 instead of 404"),
+            ((404, "application/json", "", encoded({"error": "route_retired"})), "X-Request-Id"),
+            ((404, "application/json", "caddy-1", encoded({"error": "route_retired"})), "X-Request-Id"),
+            ((404, "application/json", "pm-1", encoded({"error": "route_not_taken_over"})), "route_retired"),
+            ((404, "text/plain", "pm-1", b"private-non-json"), "invalid JSON"),
+        ]
+        for response, expected in cases:
+            with self.subTest(response=response), patch.dict(
+                self.post_responses, {health.RETIRED_HEARTBEAT: response}
+            ):
+                out = self.run_check()
+                self.assertIn(expected, out)
+                self.assertNotIn("private-non-json", out)
+
+    def test_post_json_transport_is_bounded_and_unauthenticated(self):
+        with patch.object(health.http.client, "HTTPSConnection") as connect, patch.object(health.time, "sleep"):
+            conn = connect.return_value
+            response = conn.getresponse.return_value
+            response.headers.get.side_effect = lambda key, default="": {
+                "Content-Encoding": "gzip",
+                "X-Request-Id": "pm-abc-1",
+            }.get(key, default)
+            response.headers.get_content_type.return_value = "application/json"
+            response.status = 404
+            response.read.return_value = health.gzip.compress(encoded({"error": "route_retired"}))
+            status, mime, request_id, data = health.post_json(health.RETIRED_HEARTBEAT, b"{}")
+            self.assertEqual((status, mime, request_id), (404, "application/json", "pm-abc-1"))
+            self.assertEqual(json.loads(data), {"error": "route_retired"})
+            connect.assert_called_once_with("proofmesh.goldbach.tech", timeout=20)
+            conn.request.assert_called_once_with(
+                "POST",
+                health.RETIRED_HEARTBEAT,
+                body=b"{}",
+                headers={"Accept-Encoding": "gzip", "Content-Type": "application/json"},
+            )
 
     def test_github_timeout_redacts_output(self):
         error = subprocess.TimeoutExpired(["gh"], 25, output=b"private", stderr=b"private")
