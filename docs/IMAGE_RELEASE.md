@@ -182,6 +182,8 @@ rust/target/debug/release-smoke --token-env SMOKE_TOKEN \
 
 注意：`release-smoke` 不再执行已退役的 `--probe-host`，也不连接真实 Lean 执行任务；完整的真实 Lean + Compose 端到端验收由 `participant-v3.yml` 与 `production.yml` 中的 `scripts/e2e_participant.py` 承担。
 
+`production.yml` 的双架构集成还会在隔离的 PG16、独立验证器和候选镜像中运行 Rust 用例 `pg_refinement_keep_child::auto_close_through_mcp_and_lean`。该用例检查全部闭合、部分保留、回退和重放。每个架构都须核对镜像内的 Lean 版本与 `release.json` 一致，并确认目标用例恰好 1 项通过、0 项失败、0 项忽略。筛选未命中或验证器不可用都会阻止发布。
+
 GHCR 首次创建包时默认为 Private。若 `verify-anonymous` 报 `unauthorized` 或 `denied`，由包管理员在 [proofmesh-verifier 包设置](https://github.com/orgs/ProofMesh-org/packages/container/proofmesh-verifier/settings) 设为 Public 后重跑该作业。
 
 ## 参与者接入与容器契约（`participant-v3`）

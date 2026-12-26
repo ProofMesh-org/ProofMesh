@@ -5,10 +5,90 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 
 import pytest
 
 import yaml
+
+from scripts import e2e_participant
+
+
+def test_production_requires_auto_close():
+    root = Path(__file__).resolve().parents[1]
+    workflow = yaml.load((root / ".github/workflows/production.yml").read_text(), Loader=yaml.BaseLoader)
+    jobs = workflow["jobs"]
+    assert "integration" in jobs["release-gate"]["needs"]
+    step, = (s for s in jobs["integration"]["steps"] if "scripts/e2e_participant.py" in s.get("run", ""))
+    assert "if" not in step and "continue-on-error" not in step
+    script = step["run"]
+    assert "cargo test --locked --manifest-path rust/Cargo.toml -p pm-service" in script
+    assert "--test pg_refinement_keep_child --no-run" in script
+    assert '--auto-close-test "$auto_close_test"' in script and "--verifier-server" in script
+    args = SimpleNamespace(auto_close_test=Path("test-binary"), verifier_server=None)
+    with pytest.raises(ValueError, match="requires --verifier-server"):
+        e2e_participant.run(args, None)
+
+
+def test_auto_close_checks_lean_binary_and_project(monkeypatch):
+    release = json.loads((e2e_participant.ROOT / "deploy/production/release.json").read_text())
+    pin = release["goldbach_baseline"]["lean_toolchain"]
+    version = pin.removeprefix("leanprover/lean4:v")
+    monkeypatch.setattr(e2e_participant, "docker", lambda *args: f"Lean (version {version}, fixture)")
+    e2e_participant.check_release_lean("candidate", pin)
+    with pytest.raises(RuntimeError, match="expected"):
+        e2e_participant.check_release_lean("candidate", pin + "0")
+    monkeypatch.setattr(e2e_participant, "docker", lambda *args: f"Lean (version {version}0, fixture)")
+    with pytest.raises(RuntimeError, match="expected"):
+        e2e_participant.check_release_lean("candidate", pin)
+
+
+AUTO_CLOSE_OK = (
+    "\nrunning 1 test\ntest auto_close_through_mcp_and_lean ... ok\n\n"
+    "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 0.42s\n\n"
+)
+
+
+def test_auto_close_requires_exact_ignored_test_and_isolated_services(monkeypatch):
+    def run(command, *, env, **kwargs):
+        assert command[:4] == ["binary", "--ignored", "--exact", "auto_close_through_mcp_and_lean"]
+        assert env == {
+            "PROOFMESH_DATABASE_URL": "test-dsn", "PROOFMESH_REQUIRE_PG_TEST": "1",
+            "PM_VERIFY_URL": "test-url", "PM_VERIFY_SUBMIT_TOKEN": "submit", "PM_VERIFY_RECEIPT_KEY": "receipt",
+        }
+        return subprocess.CompletedProcess(command, 0, stdout=AUTO_CLOSE_OK)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    e2e_participant.exercise_auto_close("binary", "test-dsn", "test-url", "submit", "receipt")
+
+
+@pytest.mark.parametrize("output", [
+    "", AUTO_CLOSE_OK * 2,
+    "running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out\n",
+    AUTO_CLOSE_OK.replace("auto_close_through_mcp_and_lean", "another_test"),
+    AUTO_CLOSE_OK.replace("1 passed", "2 passed"),
+    AUTO_CLOSE_OK.replace("0 failed", "1 failed"),
+    AUTO_CLOSE_OK.replace("0 ignored", "1 ignored"),
+])
+def test_auto_close_rejects_misleading_zero_exit_status(monkeypatch, output):
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout=output))
+    with pytest.raises(RuntimeError, match="exactly one"):
+        e2e_participant.exercise_auto_close("binary", "dsn", "url", "submit", "receipt")
+
+
+def test_auto_close_propagates_test_failure(monkeypatch):
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 101, stdout=AUTO_CLOSE_OK))
+    with pytest.raises(subprocess.CalledProcessError):
+        e2e_participant.exercise_auto_close("binary", "dsn", "url", "submit", "receipt")
+
+
+def test_auto_close_stops_on_stalled_verifier(monkeypatch):
+    def stalled(command, *, timeout, **kwargs):
+        raise subprocess.TimeoutExpired(command, timeout)
+
+    monkeypatch.setattr(subprocess, "run", stalled)
+    with pytest.raises(subprocess.TimeoutExpired):
+        e2e_participant.exercise_auto_close("binary", "dsn", "url", "submit", "receipt")
 
 
 def test_participant_compose_matches_worker():
