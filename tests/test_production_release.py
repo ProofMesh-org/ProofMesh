@@ -640,6 +640,225 @@ def test_assets_switch_atomically_updates_and_rolls_back_web_symlink(tmp_path, m
     assert_web_lock_free()
 
 
+@pytest.fixture
+def activation_tree(tmp_path, monkeypatch):
+    monkeypatch.setattr(receive, "BASE", tmp_path)
+    monkeypatch.setattr(receive.time, "sleep", lambda _: None)
+    a, b, c, d = [tmp_path / "releases" / (letter * 40) for letter in "abcd"]
+    for index, release in enumerate((a, b, c, d), 1):
+        (release / "web").mkdir(parents=True)
+        os.utime(release, (index, index))
+    for name, release in {"host": d, "host-previous": c, "assets": b, "web": b / "web"}.items():
+        (tmp_path / name).symlink_to(release.relative_to(tmp_path))
+    return a, b, c, d
+
+
+def _activation_links(root):
+    return {p.name: p.readlink() for p in root.iterdir() if p.is_symlink()}
+
+
+@linux
+@pytest.mark.parametrize("history", [False, True])
+def test_failed_assets_retries_preserve_links_and_retention(tmp_path, monkeypatch, activation_tree, history):
+    a, b, _, d = activation_tree
+    if history:
+        (tmp_path / "assets-previous").symlink_to(a.relative_to(tmp_path))
+        (tmp_path / "web-previous").symlink_to((a / "web").relative_to(tmp_path))
+    before = _activation_links(tmp_path)
+    review = receive.retention_report()["review_releases"]
+    assert review == ([] if history else [a.name])
+    attempts = []
+
+    def verify(component, target):
+        attempts.append(component)
+        assert target == d == (tmp_path / "assets").resolve()
+        assert (tmp_path / "web").resolve() == d / "web"
+        assert (tmp_path / "web-previous").resolve() == b / "web"
+        assert _activation_links(tmp_path).get("assets-previous") == before.get("assets-previous")
+        raise RuntimeError("bad candidate")
+
+    monkeypatch.setattr(receive, "verify", verify)
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="bad candidate"):
+            receive.activate("assets", d)
+        assert _activation_links(tmp_path) == before
+        assert receive.retention_report()["review_releases"] == review
+    assert attempts == ["assets"] * 20
+
+
+@linux
+@pytest.mark.parametrize("failed_link", ["web-previous", "assets", "web", "assets-previous"])
+@pytest.mark.parametrize("after_rename", [False, True])
+def test_partial_assets_switch_restores_links(tmp_path, monkeypatch, activation_tree, failed_link, after_rename):
+    a, b, _, d = activation_tree
+    receive.switch(tmp_path / "web", "assets/web")
+    if after_rename:
+        (tmp_path / "assets-previous").symlink_to(a)
+        (tmp_path / "web-previous").symlink_to(a / "web")
+    before = _activation_links(tmp_path)
+    verified = []
+    monkeypatch.setattr(receive, "verify", lambda *_: verified.append(True))
+    original_replace = os.replace
+
+    def replace(src, dst):
+        # The web link can follow assets, so old sessions need B even before this rename.
+        if dst.name == "assets":
+            assert (tmp_path / "web-previous").resolve() == b / "web"
+        if dst.name == failed_link:
+            monkeypatch.setattr(os, "replace", original_replace)
+            if after_rename:
+                original_replace(src, dst)
+            raise OSError("injected switch failure")
+        original_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", replace)
+    with pytest.raises(OSError, match="injected switch failure"):
+        receive.activate("assets", d)
+    assert verified == ([True] if failed_link == "assets-previous" else [])
+    assert _activation_links(tmp_path) == before
+
+
+@linux
+def test_web_only_migration_preserves_assets_history(tmp_path, monkeypatch, activation_tree):
+    a, _, _, d = activation_tree
+    old_web = tmp_path / "web-releases/old"
+    old_web.mkdir(parents=True)
+    receive.switch(tmp_path / "assets", d)
+    receive.switch(tmp_path / "web", old_web)
+    (tmp_path / "assets-previous").symlink_to(a)
+    before = _activation_links(tmp_path)
+
+    def fail(*_):
+        raise RuntimeError("bad web")
+
+    monkeypatch.setattr(receive, "verify", fail)
+    with pytest.raises(RuntimeError, match="bad web"):
+        receive.activate("assets", d)
+    assert _activation_links(tmp_path) == before
+    monkeypatch.setattr(receive, "verify", lambda *_: None)
+    receive.activate("assets", d)
+    receive.activate("assets", d)
+    assert (tmp_path / "web").readlink() == d / "web"
+    assert (tmp_path / "web-previous").readlink() == old_web
+    assert (tmp_path / "assets-previous").readlink() == a
+
+
+@linux
+def test_host_migration_commits_previous_after_verification(tmp_path, monkeypatch, activation_tree):
+    _, _, c, d = activation_tree
+    old = tmp_path / "host-releases/old"
+    old.mkdir(parents=True)
+    for release in (old, d):
+        (release / "release.json").write_text(json.dumps({"engine": d.name}))
+    receive.switch(tmp_path / "host", old.relative_to(tmp_path))
+    before = _activation_links(tmp_path)
+    calls = []
+
+    def run(args, check):
+        calls.append((args[1], (tmp_path / "host").resolve()))
+
+    def verify(*_):
+        assert (tmp_path / "host-previous").resolve() == c
+        if len(calls) == 1:
+            raise RuntimeError("bad host")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(receive, "verify", verify)
+    with pytest.raises(RuntimeError, match="bad host"):
+        receive.activate("host", d, expected_current=d.name)
+    assert calls == [("restart", d), ("restart", old), ("is-active", old)]
+    assert _activation_links(tmp_path) == before
+    receive.activate("host", d, expected_current=d.name)
+    assert calls[-1] == ("restart", d)
+    assert (tmp_path / "host-previous").readlink() == old
+
+
+@linux
+@pytest.mark.parametrize("failure", ["transient", "persistent", "nonzero"])
+def test_host_mcp_activation_retry(tmp_path, monkeypatch, activation_tree, capsys, failure):
+    from types import SimpleNamespace
+
+    target, _, history, old = activation_tree
+    before = _activation_links(tmp_path)
+    started = now = 100.0
+    calls = []
+    timeouts = []
+
+    def sleep(delay):
+        nonlocal now
+        calls.append(("sleep", delay))
+        now += delay
+
+    def run(command, **kwargs):
+        nonlocal now
+        if command[0] == "systemctl":
+            calls.append((command[1], (tmp_path / "host").resolve()))
+            return subprocess.CompletedProcess(command, 0)
+        assert command[:3] == ["runuser", "-u", "proofmesh-smoke"]
+        assert (tmp_path / "host-previous").resolve() == history
+        methods = [json.loads(line)["method"] for line in kwargs["input"].splitlines()]
+        assert methods == ["initialize", "tools/list"]
+        calls.append(("MCP", (tmp_path / "host").resolve()))
+        timeouts.append(kwargs["timeout"])
+        if failure == "nonzero" and len(timeouts) == 1:
+            raise subprocess.CalledProcessError(1, command)
+        if failure == "persistent" or len(timeouts) == 1:
+            now += kwargs["timeout"]
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"], output=b"private output")
+        tools = [{"name": name} for name in ("claim_node", "submit_proof", "get_verification_job")]
+        reply = '{"id":1,"result":{}}\n' + json.dumps({"id": 2, "result": {"tools": tools}})
+        return subprocess.CompletedProcess(command, 0, reply)
+
+    # Preserve the MCP response parser and activation transaction. No live probes or restarts.
+    monkeypatch.setattr(receive, "time", SimpleNamespace(monotonic=lambda: now, sleep=sleep))
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(receive, "verify", lambda component, path: receive.check_mcp(path))
+    expected = [("restart", target), ("MCP", target), ("sleep", 2), ("MCP", target)]
+    if failure == "persistent":
+        with pytest.raises(subprocess.TimeoutExpired):
+            receive.activate("host", target)
+        expected += [("restart", old), ("is-active", old)]
+        assert _activation_links(tmp_path) == before
+        assert now - started == 60
+    else:
+        receive.activate("host", target)
+        assert (tmp_path / "host").resolve() == target
+        assert (tmp_path / "host-previous").resolve() == old
+    assert calls == expected
+    assert timeouts == ([30, 30] if failure == "nonzero" else [30, 28])
+    diagnostics = capsys.readouterr().err
+    if failure != "nonzero":
+        assert "MCP" in diagnostics and "30.0s remaining" in diagnostics
+        assert "private output" not in diagnostics and str(receive.SMOKE_TOKEN) not in diagnostics
+
+
+@linux
+@pytest.mark.parametrize("elapsed, expected", [(30, ["MCP", 2]), (58, ["MCP"])])
+def test_mcp_timeout_skips_retry_without_time(tmp_path, monkeypatch, elapsed, expected):
+    from types import SimpleNamespace
+
+    now = 0
+    calls = []
+
+    def run(command, **kwargs):
+        nonlocal now
+        calls.append("MCP")
+        # Process cleanup can return control after the subprocess timeout.
+        now += elapsed
+        raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+    def sleep(delay):
+        nonlocal now
+        calls.append(delay)
+        now += 31  # The scheduler woke us after the deadline.
+
+    monkeypatch.setattr(receive, "time", SimpleNamespace(monotonic=lambda: now, sleep=sleep))
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(subprocess.TimeoutExpired):
+        receive.check_mcp(tmp_path)
+    assert calls == expected
+
+
 @linux
 def test_host_verify_checks_pure_rust_runtime_without_retired_compat_service(tmp_path, monkeypatch):
     sha = "a" * 40

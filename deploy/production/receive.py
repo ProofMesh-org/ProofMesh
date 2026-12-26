@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Forced SSH command. Install outside the checkout, owned by root (see README)."""
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import fcntl
 import gzip
 import hashlib
@@ -27,6 +27,9 @@ SHA = re.compile("[a-f0-9]{40}")
 DIGEST = re.compile("[a-f0-9]{64}")
 MAX_RELEASE_BYTES = 512 * 1024**2
 RESERVE_BYTES = 4 * 1024**3
+MCP_TIMEOUT_SECONDS = 30
+MCP_BUDGET_SECONDS = 60
+MCP_RETRY_DELAY_SECONDS = 2
 CLIENT_FILES = ("client-bundle.json", "client.pyz", "client.pyz.sha256", "install.sh", "install.ps1")
 HOSTED_CHECKSUMS = ("client-bundle.json.sha256", "install.sh.sha256", "install.ps1.sha256")
 HOSTED_CLIENT_FILES = CLIENT_FILES + HOSTED_CHECKSUMS
@@ -395,6 +398,27 @@ def check_smoke_identity():
 
 
 def check_mcp(target):
+    # Retry only this read-only subprocess. Let a second timeout escape the
+    # general activation retry loop so it cannot incur ten full timeouts.
+    deadline = time.monotonic() + MCP_BUDGET_SECONDS
+    timeout = MCP_TIMEOUT_SECONDS
+    for attempt in (1, 2):
+        try:
+            _check_mcp_once(target, timeout=timeout)
+            break
+        except subprocess.TimeoutExpired:
+            remaining = deadline - time.monotonic()
+            print(f"public MCP handshake {attempt} timed out, {max(0, remaining):.1f}s remaining",
+                  file=sys.stderr)
+            if attempt == 2 or remaining <= MCP_RETRY_DELAY_SECONDS:
+                raise
+            time.sleep(MCP_RETRY_DELAY_SECONDS)
+            timeout = min(MCP_TIMEOUT_SECONDS, deadline - time.monotonic())
+            if timeout <= 0:
+                raise
+
+
+def _check_mcp_once(target, *, timeout):
     messages = [
         {"jsonrpc": "2.0", "id": i, "method": method, "params": {}}
         for i, method in enumerate(("initialize", "tools/list"), 1)
@@ -404,7 +428,7 @@ def check_mcp(target):
          target / "client/client.pyz", "mcp", "--url", PUBLIC + "/mcp",
          "--token-file", SMOKE_TOKEN],
         cwd="/", env={"PATH": "/usr/bin:/usr/sbin"}, text=True, capture_output=True,
-        input="".join(json.dumps(message) + "\n" for message in messages), timeout=30, check=True,
+        input="".join(json.dumps(message) + "\n" for message in messages), timeout=timeout, check=True,
     )
     responses = [json.loads(line) for line in proxy.stdout.splitlines()]
     results = {r["id"]: r["result"] for r in responses if "result" in r}
@@ -468,6 +492,30 @@ def component_lock(component):
             fcntl.flock(lock, fcntl.LOCK_UN)
 
 
+def _preserve_link(rollback, link):
+    """Remember the link itself, including relative targets and absent history."""
+    if link.is_symlink():
+        saved = link.readlink()
+    elif link.is_dir():
+        raise IsADirectoryError(link)
+    elif link.exists():
+        raise FileExistsError(link)
+    else:
+        saved = None
+
+    def restore():
+        if saved is None:
+            if link.is_symlink():
+                link.unlink()
+        elif not link.is_symlink() or link.readlink() != saved:
+            switch(link, saved)
+            if link == BASE / "host":
+                subprocess.run(["systemctl", "restart", "pm-host.service"], check=True)
+                subprocess.run(["systemctl", "is-active", "--quiet", "pm-host.service"], check=True)
+
+    rollback.callback(restore)
+
+
 def activate(component, target, *, expected_current=None):
     with component_lock(component):
         link = BASE / component
@@ -482,39 +530,42 @@ def activate(component, target, *, expected_current=None):
         manage_web = component == "assets" and web_link.is_symlink()
         old_web = web_link.resolve(strict=True) if manage_web else None
         web_target = target / "web"
-        if old == target and (not manage_web or old_web == web_target):
+        change_web = manage_web and old_web != web_target
+        # Stage the old web root before either public link moves. Some layouts
+        # point web through assets, and old sessions still need their hashed files.
+        changes = {}
+        if change_web:
+            changes[BASE / "web-previous"] = old_web
+        if old != target:
+            changes[link] = target
+        if change_web:
+            changes[web_link] = web_target
+        if not changes:
             verify(component, target)
             return
-        switched_main = False
-        switched_web = False
-        try:
-            if old != target:
-                switch(BASE / (component + "-previous"), old)
-                switch(link, target)
-                switched_main = True
-            if manage_web and old_web != web_target:
-                switch(BASE / "web-previous", old_web)
-                switch(web_link, web_target)
-                switched_web = True
+        previous = BASE / (component + "-previous")
+        with ExitStack() as rollback:
+            # Take all snapshots under the lock before the first rename. Restore
+            # in reverse order, even if one of the rollback operations fails.
+            if link in changes:
+                _preserve_link(rollback, previous)
+            for path in changes:
+                _preserve_link(rollback, path)
+            for path, destination in changes.items():
+                switch(path, destination)
             if component == "host":
                 subprocess.run(["systemctl", "restart", "pm-host.service"], check=True)
             for attempt in range(10):
                 try:
                     verify(component, target)
-                    return
+                    break
                 except (OSError, RuntimeError, ValueError, http.client.HTTPException, subprocess.CalledProcessError):
                     if attempt == 9:
                         raise
                     time.sleep(2)
-        except BaseException:
-            if switched_web:
-                switch(web_link, old_web)
-            if switched_main:
-                switch(link, old)
-            if component == "host" and switched_main:
-                subprocess.run(["systemctl", "restart", "pm-host.service"], check=True)
-                subprocess.run(["systemctl", "is-active", "--quiet", "pm-host.service"], check=True)
-            raise
+            if link in changes:
+                switch(previous, old)
+            rollback.pop_all()
 
 
 def retention_report():
