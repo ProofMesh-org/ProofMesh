@@ -101,11 +101,17 @@ jobs:
           node-version: '22'
           cache: npm
       - run: |
+          set -euo pipefail
           npm ci
-          VITE_PROOFMESH_INSTALLER_CHANNEL=v3-dist npm run build
+          VITE_PROOFMESH_INSTALLER_CHANNEL=v3-dist npm run build -- --manifest web-manifest.json
           npm test
           npm run test:api
-          test -s dist/index.html
+          cd dist
+          test -s index.html
+          test -s web-manifest.json
+          # Keep both files visible to upload-artifact. Hash before any packaging or transfer.
+          find index.html web-manifest.json assets -type f -print0 |
+            LC_ALL=C sort -z | xargs -0 sha256sum > web-sha256.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: production-web

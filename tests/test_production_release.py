@@ -503,6 +503,8 @@ def test_assets_verify_uses_hosted_v3_client_and_root_redirects(tmp_path, monkey
     hosted = candidate / "web/client/v3"
     client.mkdir(parents=True)
     hosted.mkdir(parents=True)
+    # Installed before Web build receipts were introduced.
+    (candidate / "release.json").write_text(json.dumps({"engine": "a" * 40}))
     (candidate / "web/index.html").write_bytes(b"home")
     served = {"/": b"home"}
     for name in receive.CLIENT_FILES:
@@ -1162,15 +1164,42 @@ def test_receive_unpack_chmods_native_pm_worker_only(tmp_path, monkeypatch):
     assert not os.access(tmp_path / "worker/worker-bundle.json", os.X_OK)
 
 
-@linux
-def test_receive_check_release_verifies_pm_worker_digest_and_rejects_legacy(tmp_path):
+def _web_receipt(stage):
+    names = ["index.html", *sorted(p.relative_to(stage / "web").as_posix()
+                                  for p in (stage / "web/assets").iterdir())]
+    files = {name: stage / "web" / name for name in names}
+    files["web-manifest.json"] = stage / "web-manifest.json"
+    checksums = "".join(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {name}\n"
+                        for name, p in files.items()).encode()
+    (stage / "web-sha256.txt").write_bytes(checksums)
+    info = receive.read(stage / "release.json")
+    info["web_sha256"] = hashlib.sha256(checksums).hexdigest()
+    (stage / "release.json").write_text(json.dumps(info))
+
+
+@pytest.fixture
+def web_release(tmp_path):
     sha = "a" * 40
-    stage = tmp_path / "release"
+    stage = tmp_path / "releases" / sha
+    manifest = {
+        "index.html": {"file": "assets/main.js", "isEntry": True, "css": ["assets/main.css"],
+                       "imports": ["shared"], "dynamicImports": ["workbench"]},
+        "shared": {"file": "assets/shared.js"},
+        "workbench": {"file": "assets/workbench.js", "isDynamicEntry": True,
+                      "imports": ["shared"], "css": ["assets/lazy.css"]},
+    }
     for rel, body in (
         ("release.json", json.dumps({"engine": sha, "version": "3.0.0", "client_version": "3.0.0"}).encode()),
         ("worker/worker-bundle.json", json.dumps({"engine_commit": sha, "engine_version": "3.0.0"}).encode()),
         ("client/client-bundle.json", json.dumps({"client_version": "3.0.0"}).encode()),
-        ("web/index.html", b"ok"),
+        ("web-manifest.json", json.dumps(manifest).encode()),
+        ("web/index.html", b'<script type="module" crossorigin src="/assets/main.js"></script>'
+                           b'<link href="/assets/main.css" rel="stylesheet">'),
+        ("web/assets/main.js", b'import "./shared.js"; import("./workbench.js")'),
+        ("web/assets/shared.js", b"export const enabled = true"),
+        ("web/assets/workbench.js", b'import "./shared.js"; export default "loaded"'),
+        ("web/assets/main.css", b"body {color: blue}"),
+        ("web/assets/lazy.css", b"main {color: black}"),
         ("client/install.sh", b"ok"),
         ("client/install.ps1", b"ok"),
         ("client/client.pyz", b"ok"),
@@ -1185,6 +1214,15 @@ def test_receive_check_release_verifies_pm_worker_digest_and_rejects_legacy(tmp_
     digest = f"{hashlib.sha256(payload).hexdigest()}  pm-worker\n".encode()
     (stage / "worker" / "pm-worker").write_bytes(payload)
     (stage / "worker" / "pm-worker.sha256").write_bytes(digest)
+    _web_receipt(stage)
+    return stage
+
+
+@linux
+def test_receive_check_release_verifies_pm_worker_digest_and_rejects_legacy(web_release):
+    stage = web_release
+    sha = stage.name
+    digest = (stage / "worker/pm-worker.sha256").read_bytes()
 
     receive.check_release(stage, sha)
 
@@ -1226,6 +1264,178 @@ def test_receive_check_release_verifies_pm_worker_digest_and_rejects_legacy(tmp_
     (hosted / "client.pyz").write_bytes(b"drifted")
     with pytest.raises(ValueError, match="hosted and channel client.pyz mismatch"):
         receive.check_release(stage, sha)
+
+
+@linux
+@pytest.mark.skipif(not shutil.which("jq"), reason="jq is required on the deploy runner")
+def test_web_build_receipt_survives_artifact_packaging_and_unpack(web_release, tmp_path, monkeypatch):
+    # Run only the offline parts of the workflow and publish script with synthetic Vite output.
+    jobs = yaml.safe_load((ROOT / ".github/workflows/production.yml").read_text())["jobs"]
+    build = next(step["run"] for step in jobs["web"]["steps"] if "run" in step)
+    assert "npm run build -- --manifest web-manifest.json" in build
+    dist = tmp_path / "dist"
+    shutil.copytree(web_release / "web", dist)
+    shutil.copy(web_release / "web-manifest.json", dist)
+    subprocess.run(["bash", "-euo", "pipefail", "-c", build[build.index("cd dist"):]],
+                   cwd=tmp_path, check=True)
+    (tmp_path / "candidate").mkdir()
+    dist.rename(tmp_path / "candidate/production-web")
+    stage = tmp_path / "stage"
+    for folder in ("bin", "worker", "client"):
+        shutil.copytree(web_release / folder, stage / folder)
+    (tmp_path / "deploy/production").mkdir(parents=True)
+    (tmp_path / "deploy/production/release.json").write_text("{}")
+    publish = (ROOT / "deploy/production/publish.sh").read_text()
+    package = publish[publish.index("cp -R candidate/production-web"):publish.index('mkdir "$stage/client"')]
+    receipt = publish[publish.index('jq --arg engine "$GITHUB_SHA" --arg version'):
+                      publish.index("require_tip\ntar -czf")]
+    subprocess.run(["bash", "-euo", "pipefail", "-c", package + receipt], cwd=tmp_path, check=True,
+                   env={"PATH": os.environ["PATH"], "stage": str(stage), "GITHUB_SHA": web_release.name,
+                        "VERSION": "3.0.0", "IMAGE": "fixture", "digest": "fixture", "client_commit": "fixture"})
+    assert not (stage / "web/web-manifest.json").exists()
+    assert not (stage / "web/web-sha256.txt").exists()
+    stream = io.BytesIO()
+    with tarfile.open(fileobj=stream, mode="w:gz") as archive:
+        archive.add(stage, arcname=".")
+    stream.seek(0)
+    dest = tmp_path / "unpacked"
+    dest.mkdir()
+    monkeypatch.setattr(receive, "require_space", lambda *_: None)
+    receive.unpack(stream, dest)
+    receive.check_release(dest, web_release.name)
+
+
+@linux
+@pytest.mark.parametrize("name", ["main.js", "main.css", "shared.js", "workbench.js", "lazy.css"])
+def test_missing_web_asset_blocks_upload_and_later_cutover(web_release, tmp_path, monkeypatch, name):
+    stage = web_release
+    (tmp_path / "host").symlink_to(stage)
+    monkeypatch.setattr(receive, "BASE", tmp_path)
+    monkeypatch.setattr(receive, "verify", lambda *_: None)
+    monkeypatch.setattr(receive, "activate", lambda *_: pytest.fail("broken build reached cutover"))
+    (stage / "web/assets" / name).unlink()
+    with pytest.raises(ValueError, match="missing or empty Web asset"):
+        receive.check_release(stage, stage.name)
+    with pytest.raises(ValueError, match="missing or empty Web asset"):
+        receive.receive(f"assets {stage.name} {stage.name}", io.BytesIO())
+    # Even a freshly computed checksum list cannot omit a Vite dependency.
+    _web_receipt(stage)
+    with pytest.raises(ValueError, match="missing Web digest"):
+        receive.check_release(stage, stage.name)
+
+
+@linux
+@pytest.mark.parametrize("name", ["assets/../index.html", "/assets/main.js", "assets/main.js"])
+def test_web_checksums_reject_invalid_or_duplicate_names(web_release, name):
+    checksums = web_release / "web-sha256.txt"
+    raw = checksums.read_bytes() + f"{'0' * 64}  {name}\n".encode()
+    checksums.write_bytes(raw)
+    info = receive.read(web_release / "release.json")
+    info["web_sha256"] = hashlib.sha256(raw).hexdigest()
+    (web_release / "release.json").write_text(json.dumps(info))
+    with pytest.raises(ValueError, match="invalid Web checksum entry"):
+        receive.check_release(web_release, web_release.name)
+
+
+@linux
+def test_web_build_rejects_stale_assets_and_inconsistent_or_missing_manifest(web_release):
+    stage = web_release
+    (stage / "web/assets/workbench.js").write_bytes(b"old build")
+    with pytest.raises(ValueError, match="Web digest mismatch"):
+        receive.check_release(stage, stage.name)
+    html = stage / "web/index.html"
+    html.write_bytes(html.read_bytes().replace(b"main.js", b"shared.js"))
+    _web_receipt(stage)
+    with pytest.raises(ValueError, match="Web entry does not match"):
+        receive.check_release(stage, stage.name)
+    manifest = stage / "web-manifest.json"
+    data = receive.read(manifest)
+    del data["workbench"]
+    manifest.write_text(json.dumps(data))
+    _web_receipt(stage)
+    with pytest.raises(ValueError, match="missing Web module"):
+        receive.check_release(stage, stage.name)
+    manifest.unlink()
+    (stage / "web-sha256.txt").unlink()
+    with pytest.raises(ValueError, match="Web build checksums"):
+        receive.verify_web(stage)
+    info = receive.read(stage / "release.json")
+    del info["web_sha256"]
+    (stage / "release.json").write_text(json.dumps(info))
+    with pytest.raises(ValueError, match="Web build checksums"):
+        receive.check_release(stage, stage.name)
+
+
+@linux
+def test_web_cutover_verifies_gzip_mime_and_digest_and_rolls_back_on_spa_fallback(
+    web_release, tmp_path, monkeypatch
+):
+    import gzip
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from threading import Thread
+
+    stage = web_release
+    served = {"/": ("text/html", (stage / "web/index.html").read_bytes())}
+    for asset in (stage / "web/assets").iterdir():
+        media = "text/css" if asset.suffix == ".css" else "text/javascript"
+        served["/assets/" + asset.name] = (media, asset.read_bytes())
+    for name in receive.CLIENT_FILES:
+        served["/client/v3/" + name] = ("application/octet-stream", (stage / "client" / name).read_bytes())
+    hits = set()
+
+    class Site(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_GET(self):
+            hits.add(self.path)
+            if self.path in ("/install.sh", "/install.ps1"):
+                self.send_response(307)
+                self.send_header("Location", "/client/v3" + self.path)
+                self.end_headers()
+                return
+            media, body = served[self.path]
+            self.send_response(200)
+            self.send_header("Content-Type", media + "; charset=utf-8")
+            self.send_header("Content-Encoding", "gzip")
+            self.end_headers()
+            self.wfile.write(gzip.compress(body))
+
+    monkeypatch.setattr(receive, "BASE", tmp_path)
+    monkeypatch.setattr(receive.time, "sleep", lambda _: None)
+    old = tmp_path / "old"
+    (old / "web").mkdir(parents=True)
+    (tmp_path / "assets").symlink_to(old)
+    (tmp_path / "web").symlink_to(old / "web")
+    with HTTPServer(("127.0.0.1", 0), Site) as server:
+        monkeypatch.setattr(receive, "PUBLIC", f"http://127.0.0.1:{server.server_port}")
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        thread.start()
+        try:
+            entry, lazy, css = "/assets/main.js", "/assets/workbench.js", "/assets/main.css"
+            with monkeypatch.context() as changed:
+                changed.setitem(served, lazy, served["/"])
+                with pytest.raises(RuntimeError, match="unexpected Web response at " + lazy):
+                    receive.activate("assets", stage)
+                assert (tmp_path / "assets").resolve() == old
+                assert (tmp_path / "web").resolve() == old / "web"
+            for path, media, body, reason in (
+                (entry, "application/javascript", b"old script", "production content mismatch"),
+                (entry, "text/html", served[entry][1], "unexpected Web response"),
+                (css, "text/plain", served[css][1], "unexpected Web response"),
+                ("/", "text/html", b"old homepage", "production content mismatch"),
+            ):
+                with monkeypatch.context() as changed:
+                    changed.setitem(served, path, (media, body))
+                    with pytest.raises(RuntimeError, match=reason + " at " + path):
+                        receive.verify("assets", stage)
+            hits.clear()
+            receive.activate("assets", stage)
+            assert set(served) <= hits
+            assert (tmp_path / "web").resolve() == stage / "web"
+        finally:
+            server.shutdown()
+            thread.join()
 
 
 def test_staging_deploy_workflows_contract():
