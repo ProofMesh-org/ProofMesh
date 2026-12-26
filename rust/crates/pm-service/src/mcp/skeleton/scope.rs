@@ -368,6 +368,147 @@ enum ScopeMode {
 
 const MAX_MULTI_FILE_FRAGMENT_BYTES: usize = 4 * 1024 * 1024;
 
+/// Reject control chars (other than `\t`, `\r`, `\n`), NUL bytes, and
+/// invisible / bidi-override Unicode characters aligned with
+/// `ProofMesh-Verifier`'s `pm-executor::guard`.
+fn check_multi_file_raw_chars(code: &str, name: &str) -> Result<(), DomainError> {
+    if code.contains('\0') {
+        return Err(DomainError::BadRequest(format!(
+            "{name}: NUL byte is forbidden in multi-file Lake modules"
+        )));
+    }
+    let mut chars = code.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\r' && chars.peek() == Some(&'\n') {
+            continue;
+        }
+        if matches!(c, '\0'..='\x08' | '\x0b'..='\x1f' | '\x7f') {
+            return Err(DomainError::BadRequest(format!(
+                "{name}: control character is forbidden in multi-file Lake modules"
+            )));
+        }
+        if matches!(
+            c,
+            '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{2069}'
+                | '\u{feff}'
+        ) {
+            return Err(DomainError::BadRequest(format!(
+                "{name}: invisible or direction-changing character is forbidden in multi-file Lake modules"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Check visible (comment- and string-stripped) multi-file Lean source against
+/// `ProofMesh-Verifier` (`lean_guard.rs`) compile-time execution, macro/elab,
+/// IO/system, `#cmd`, syntax-quotation, and unsoundness hooks while keeping
+/// file-local `private`/`protected`/`mutual`/`scoped`/`instance` compatible.
+fn check_multi_file_visible_patterns(visible: &str, name: &str) -> Result<(), DomainError> {
+    for pat in ["$(", "%["] {
+        if visible.contains(pat) {
+            return Err(DomainError::BadRequest(format!(
+                "{name}: `{pat}` is forbidden in multi-file Lake modules"
+            )));
+        }
+    }
+    for (i, ch) in visible.char_indices() {
+        let rest = &visible[i..];
+        if ch == '#' {
+            let cmd = &rest[1..];
+            let len = cmd
+                .bytes()
+                .take_while(|b| b.is_ascii_lowercase() || *b == b'_')
+                .count();
+            if len >= 3 {
+                return Err(DomainError::BadRequest(format!(
+                    "{name}: `#{}` command is forbidden in multi-file Lake modules",
+                    &cmd[..len]
+                )));
+            }
+        } else if let Some(after_quote) = rest.strip_prefix("`(") {
+            let len = after_quote
+                .bytes()
+                .take_while(|b| b.is_ascii_lowercase())
+                .count();
+            if len > 0 && after_quote[len..].starts_with('|') {
+                return Err(DomainError::BadRequest(format!(
+                    "{name}: syntax quotation `{}` is forbidden in multi-file Lake modules",
+                    &rest[..2 + len + 1]
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn forbidden_multi_file_segment(seg: &str) -> Option<&'static str> {
+    match seg {
+        "export" => Some("export"),
+        "import" => Some("import"),
+        "prelude" => Some("prelude"),
+        "builtin_initialize" => Some("builtin_initialize"),
+        "initialize" => Some("initialize"),
+        "run_cmd" => Some("run_cmd"),
+        "run_tac" => Some("run_tac"),
+        "run_elab" => Some("run_elab"),
+        "run_meta" => Some("run_meta"),
+        "by_elab" => Some("by_elab"),
+        "implemented_by" => Some("implemented_by"),
+        "extern" => Some("extern"),
+        "unsafe" => Some("unsafe"),
+        "syntax" => Some("syntax"),
+        "RealWorld" => Some("RealWorld"),
+        "BaseIO" => Some("BaseIO"),
+        "IO" => Some("IO"),
+        "EIO" => Some("EIO"),
+        "Lean" => Some("Lean"),
+        "System" => Some("System"),
+        "Process" => Some("Process"),
+        "FS" => Some("FS"),
+        "Lake" => Some("Lake"),
+        "Elab" => Some("Elab"),
+        "Meta" => Some("Meta"),
+        "include_str" => Some("include_str"),
+        "simproc" => Some("simproc"),
+        "polyrith" => Some("polyrith"),
+        "bv_decide" => Some("bv_decide"),
+        "ofReduce" => Some("ofReduce"),
+        "reduceNat" => Some("reduceNat"),
+        "reduceBool" => Some("reduceBool"),
+        "lcProof" => Some("lcProof"),
+        "lcUnreachable" => Some("lcUnreachable"),
+        "compile_inductive" => Some("compile_inductive"),
+        "unseal" => Some("unseal"),
+        "add_aesop_rules" => Some("add_aesop_rules"),
+        "add_decl_doc" => Some("add_decl_doc"),
+        "binder_predicate" => Some("binder_predicate"),
+        "unif_hint" => Some("unif_hint"),
+        _ => {
+            for prefix in ["elab", "macro", "builtin_", "register_", "declare_"] {
+                if seg.starts_with(prefix) {
+                    return Some(prefix);
+                }
+            }
+            None
+        }
+    }
+}
+
+fn check_multi_file_token(word: &str, name: &str) -> Result<(), DomainError> {
+    for raw_seg in word.split('.') {
+        let seg = raw_seg.trim_matches(['«', '»']);
+        if let Some(hit) = forbidden_multi_file_segment(seg) {
+            return Err(DomainError::BadRequest(format!(
+                "{name}: `{hit}` is forbidden in multi-file Lake modules"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Validate a member-supplied Lean fragment (`proof_body`, `helpers`, `glue_proof`,
 /// `shared_prelude`, `child.statement`) for size, comment/literal balance,
 /// comment-only emptiness, reserved ProofMesh/executor identifiers, dotted/guillemet
@@ -414,6 +555,9 @@ fn check_fragment_with_mode(
     if code.is_empty() {
         return Ok(());
     }
+    if mode == ScopeMode::MultiFile {
+        check_multi_file_raw_chars(code, name)?;
+    }
 
     let visible = scan_lean_source(code, true, true)
         .map_err(|err| LeanScanError::into_fragment_error(err, name))?;
@@ -421,6 +565,9 @@ fn check_fragment_with_mode(
         return Err(DomainError::BadRequest(format!(
             "{name}: fragment must not be comment-only"
         )));
+    }
+    if mode == ScopeMode::MultiFile {
+        check_multi_file_visible_patterns(&visible, name)?;
     }
     if [
         "ProofMeshHelpers",
@@ -474,22 +621,7 @@ fn check_fragment_with_mode(
                 }
             }
             ScopeMode::MultiFile => {
-                if matches!(
-                    word,
-                    "export"
-                        | "builtin_initialize"
-                        | "initialize"
-                        | "run_cmd"
-                        | "run_meta"
-                        | "elab_rules"
-                        | "implemented_by"
-                        | "extern"
-                        | "unsafe"
-                ) {
-                    return Err(DomainError::BadRequest(format!(
-                        "{name}: `{word}` is forbidden in multi-file Lake modules"
-                    )));
-                }
+                check_multi_file_token(word, name)?;
             }
         }
 

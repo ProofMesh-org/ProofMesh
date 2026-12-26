@@ -748,11 +748,31 @@ mod tests {
 
         for forbidden in [
             "run_cmd pure ()",
+            "run_tac pure ()",
+            "run_elab pure ()",
+            "def x := by_elab pure ()",
             "builtin_initialize pure ()",
+            "initialize pure ()",
+            "elab \"foo\" : term => pure ()",
+            "macro \"foo\" : term => `(0)",
+            "macro_rules | `(0) => `(0)",
+            "syntax \"foo\" : term",
+            "def x := IO.FS.readFile \"/etc/passwd\"",
+            "def x := System.FilePath.mk \"/tmp\"",
+            "def x := Lean.Meta.whnf",
+            "def x := BaseIO.toIO",
+            "def x := include_str \"/etc/hosts\"",
+            "#eval 1 + 1",
+            "#print axioms True",
+            "def x := `(term| 1)",
+            "def x := $(foo)",
+            "import Evil",
             "unsafe def bad : Nat := 0",
             "export Nat (succ)",
             "end",
             "def proofMeshAuditFrozenContract := True",
+            "lemma nul : True := trivial\0",
+            "lemma bidi\u{202e} : True := trivial",
         ] {
             let mut bad = private_ok.clone();
             bad.helpers = forbidden.into();

@@ -1,5 +1,7 @@
+use super::runner::{HostError, HostErrorKind, MultiMergeHostApi};
 use pm_domain::{MultiMergePendingTask, MultiMergeSettleResponse, SignedMultiMergeReceipt};
 use serde::Deserialize;
+use std::fmt;
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
@@ -12,9 +14,28 @@ pub struct HostClient {
     client: reqwest::blocking::Client,
 }
 
+impl fmt::Debug for HostClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HostClient")
+            .field("base_url", &self.base_url)
+            .field("token", &"[REDACTED]")
+            .finish()
+    }
+}
+
 #[derive(Deserialize)]
 struct PendingListResp {
     tasks: Vec<MultiMergePendingTask>,
+}
+
+fn classify_http_status(status: reqwest::StatusCode) -> HostErrorKind {
+    if status == reqwest::StatusCode::CONFLICT {
+        HostErrorKind::Conflict
+    } else if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        HostErrorKind::Transient
+    } else {
+        HostErrorKind::ClientError
+    }
 }
 
 impl HostClient {
@@ -31,33 +52,41 @@ impl HostClient {
             client,
         })
     }
+}
 
-    pub fn list_pending_tasks(&self) -> Result<Vec<MultiMergePendingTask>, String> {
+impl MultiMergeHostApi for HostClient {
+    fn list_pending_tasks(&self) -> Result<Vec<MultiMergePendingTask>, HostError> {
         let url = format!("{}/internal/multi-merge/tasks", self.base_url);
         let resp = self
             .client
             .get(&url)
             .bearer_auth(&self.token)
             .send()
-            .map_err(|e| format!("GET {url}: {e}"))?;
+            .map_err(|e| HostError::new(HostErrorKind::Transient, format!("GET {url}: {e}")))?;
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().unwrap_or_default();
-            return Err(format!("GET {url} returned {status}: {body}"));
+            return Err(HostError::new(
+                classify_http_status(status),
+                format!("GET {url} returned {status}: {body}"),
+            ));
         }
-        let parsed: PendingListResp = resp
-            .json()
-            .map_err(|e| format!("decode pending tasks: {e}"))?;
+        let parsed: PendingListResp = resp.json().map_err(|e| {
+            HostError::new(
+                HostErrorKind::Transient,
+                format!("decode pending tasks: {e}"),
+            )
+        })?;
         Ok(parsed.tasks)
     }
 
     /// Streams NDJSON directly from Host to `dest_path` on disk in O(1) RAM.
-    pub fn download_export_ndjson(
+    fn download_export_ndjson(
         &self,
         task_id: &str,
         merge_version: Option<i32>,
         dest_path: &Path,
-    ) -> Result<u64, String> {
+    ) -> Result<u64, HostError> {
         let mut url = format!(
             "{}/internal/multi-merge/tasks/{task_id}/export",
             self.base_url
@@ -70,28 +99,42 @@ impl HostClient {
             .get(&url)
             .bearer_auth(&self.token)
             .send()
-            .map_err(|e| format!("GET {url}: {e}"))?;
+            .map_err(|e| HostError::new(HostErrorKind::Transient, format!("GET {url}: {e}")))?;
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().unwrap_or_default();
-            return Err(format!("GET {url} returned {status}: {body}"));
+            return Err(HostError::new(
+                classify_http_status(status),
+                format!("GET {url} returned {status}: {body}"),
+            ));
         }
-        let file =
-            File::create(dest_path).map_err(|e| format!("create {}: {e}", dest_path.display()))?;
+        let file = File::create(dest_path).map_err(|e| {
+            HostError::new(
+                HostErrorKind::Transient,
+                format!("create {}: {e}", dest_path.display()),
+            )
+        })?;
         let mut writer = BufWriter::with_capacity(256 * 1024, file);
-        let copied = io::copy(&mut resp, &mut writer)
-            .map_err(|e| format!("stream export to {}: {e}", dest_path.display()))?;
-        writer
-            .flush()
-            .map_err(|e| format!("flush {}: {e}", dest_path.display()))?;
+        let copied = io::copy(&mut resp, &mut writer).map_err(|e| {
+            HostError::new(
+                HostErrorKind::Transient,
+                format!("stream export to {}: {e}", dest_path.display()),
+            )
+        })?;
+        writer.flush().map_err(|e| {
+            HostError::new(
+                HostErrorKind::Transient,
+                format!("flush {}: {e}", dest_path.display()),
+            )
+        })?;
         Ok(copied)
     }
 
-    pub fn settle_task(
+    fn settle_task(
         &self,
         task_id: &str,
         signed: &SignedMultiMergeReceipt,
-    ) -> Result<MultiMergeSettleResponse, String> {
+    ) -> Result<MultiMergeSettleResponse, HostError> {
         let url = format!(
             "{}/internal/multi-merge/tasks/{task_id}/settle",
             self.base_url
@@ -102,13 +145,20 @@ impl HostClient {
             .bearer_auth(&self.token)
             .json(signed)
             .send()
-            .map_err(|e| format!("POST {url}: {e}"))?;
+            .map_err(|e| HostError::new(HostErrorKind::Transient, format!("POST {url}: {e}")))?;
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().unwrap_or_default();
-            return Err(format!("POST {url} returned {status}: {body}"));
+            return Err(HostError::new(
+                classify_http_status(status),
+                format!("POST {url} returned {status}: {body}"),
+            ));
         }
-        resp.json()
-            .map_err(|e| format!("decode settle response: {e}"))
+        resp.json().map_err(|e| {
+            HostError::new(
+                HostErrorKind::Transient,
+                format!("decode settle response: {e}"),
+            )
+        })
     }
 }

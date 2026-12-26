@@ -1,35 +1,55 @@
 //! `pm-lake-merge` — multi-file Lean 4 Lake exporter and parallel DAG verifier.
 //!
-//! Supports both standalone offline verification (public reproducibility) and
-//! authenticated online settlement against `pm-host`'s `/internal/multi-merge/*`
-//! streaming endpoints.
+//! Security & privilege separation:
+//! - `verify` is strictly credential-free (never reads auth tokens or HMAC keys)
+//!   and emits an unsigned `VerifyOutcome` JSON (`--outcome-out`).
+//! - `sign` and `settle` handle credentials without ever invoking `lean`.
+//! - `run-once` / `daemon` read credentials once (preferring `--token-file` and
+//!   `--receipt-key-file`), immediately scrub `PM_MULTI_MERGE_*` from the
+//!   process environment before spawning any worker/child, enforce fail-closed
+//!   `bwrap` isolation on Linux (`--unshare-user --unshare-net --unshare-pid
+//!   --clearenv --cap-drop ALL`, read-only project dir, masked secret files),
+//!   and isolate per-task errors with backoff so one bad task never blocks the
+//!   queue.
 
 #[path = "pm_lake_merge/builder.rs"]
 mod builder;
 #[path = "pm_lake_merge/http.rs"]
 mod http;
+#[path = "pm_lake_merge/runner.rs"]
+mod runner;
+#[path = "pm_lake_merge/sandbox.rs"]
+mod sandbox;
 
 use builder::{
     export_ndjson_to_project, resolve_lean_path_from_lake, sign_outcome, verify_exported_project,
-    ExportOptions, VerifyOptions, DEFAULT_TOOLCHAIN,
+    ExportOptions, VerifyOptions, VerifyOutcome, DEFAULT_TOOLCHAIN,
 };
 use http::HostClient;
+use pm_domain::{MultiMergeReceiptPayload, SignedMultiMergeReceipt};
+use runner::{run_cycle, BackoffTracker, CycleConfig, MultiMergeHostApi, RealProjectVerifier};
+use sandbox::{
+    parse_sandbox_config, probe_sandbox, scrub_secret_env_vars, SandboxMode, ENV_AUTH_TOKEN,
+    ENV_RECEIPT_KEY,
+};
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn usage() -> &'static str {
     "Usage:\n\
-     \tpm-lake-merge export (--input <ndjson> | --host-url <url> --task-id <id> [--merge-version <n>]) --out-dir <dir> [--toolchain <tc>] [--mathlib-rev <rev>]\n\
-     \tpm-lake-merge verify --project-dir <dir> --lean-bin <path> (--lean-path <path> | --lake-bin <path> --lake-dir <dir>) [--jobs <n>] [--lean-threads <n>] [--memory-mb <mb>] [--module-timeout-secs <s>] [--worker-id <id>] [--toolchain <tc>] [--baseline-manifest-sha256 <hex>] [--sign-receipt-out <path>]\n\
-     \tpm-lake-merge run-once --host-url <url> --work-dir <dir> --lean-bin <path> (--lean-path <path> | --lake-bin <path> --lake-dir <dir>) [--archive-dir <dir>] [--jobs <n>] [--lean-threads <n>] [--memory-mb <mb>] [--module-timeout-secs <s>] [--worker-id <id>] [--toolchain <tc>] [--baseline-manifest-sha256 <hex>] [--mathlib-rev <rev>]\n\
+     \tpm-lake-merge export (--input <ndjson> | --host-url <url> --task-id <id> [--merge-version <n>] [--token-file <path>]) --out-dir <dir> [--toolchain <tc>] [--mathlib-rev <rev>]\n\
+     \tpm-lake-merge verify --project-dir <dir> [--build-dir <dir>] --lean-bin <path> (--lean-path <path> | --lake-bin <path> --lake-dir <dir>) [--sandbox bwrap|direct-unsafe] [--bwrap-bin <path>] [--jobs <n>] [--lean-threads <n>] [--memory-mb <mb>] [--module-timeout-secs <s>] [--worker-id <id>] [--toolchain <tc>] [--baseline-manifest-sha256 <hex>] [--outcome-out <path>]\n\
+     \tpm-lake-merge sign --outcome <path> --out <path> [--receipt-key-file <path>]\n\
+     \tpm-lake-merge settle --host-url <url> --receipt <path> [--token-file <path>]\n\
+     \tpm-lake-merge run-once --host-url <url> --work-dir <dir> --lean-bin <path> (--lean-path <path> | --lake-bin <path> --lake-dir <dir>) [--sandbox bwrap|direct-unsafe] [--bwrap-bin <path>] [--token-file <path>] [--receipt-key-file <path>] [--archive-dir <dir>] [--jobs <n>] [--lean-threads <n>] [--memory-mb <mb>] [--module-timeout-secs <s>] [--worker-id <id>] [--toolchain <tc>] [--baseline-manifest-sha256 <hex>] [--mathlib-rev <rev>]\n\
      \tpm-lake-merge daemon   (same flags as run-once plus [--poll-secs <n>])\n\
-     \nEnvironment:\n\
-     \tPM_MULTI_MERGE_TOKEN         Bearer token for /internal/multi-merge/*\n\
-     \tPM_MULTI_MERGE_RECEIPT_KEY   HMAC-SHA256 signing key for multi-file merge receipts\n"
+     \nEnvironment (fallback when --token-file / --receipt-key-file are omitted; scrubbed before spawning children):\n\
+     \tPM_MULTI_MERGE_TOKEN         Bearer token for /internal/multi-merge/* (export, settle, run-once, daemon)\n\
+     \tPM_MULTI_MERGE_RECEIPT_KEY   HMAC-SHA256 signing key for multi-file merge receipts (sign, run-once, daemon)\n"
 }
 
 fn parse_flags(args: &[String]) -> Result<BTreeMap<String, String>, String> {
@@ -74,7 +94,34 @@ fn opt_u64(flags: &BTreeMap<String, String>, key: &str, default: u64) -> Result<
     }
 }
 
-fn build_verify_opts(flags: &BTreeMap<String, String>) -> Result<VerifyOptions, String> {
+fn read_secret(
+    flags: &BTreeMap<String, String>,
+    file_flag: &str,
+    env_name: &str,
+) -> Result<(String, Option<PathBuf>), String> {
+    if let Some(path) = flags.get(file_flag) {
+        let p = PathBuf::from(path);
+        let raw =
+            fs::read_to_string(&p).map_err(|e| format!("read {file_flag} {}: {e}", p.display()))?;
+        let trimmed = raw.trim().to_owned();
+        if trimmed.is_empty() {
+            return Err(format!("{file_flag} {} is empty", p.display()));
+        }
+        return Ok((trimmed, Some(p)));
+    }
+    let val =
+        env::var(env_name).map_err(|_| format!("{env_name} env var or {file_flag} is required"))?;
+    let trimmed = val.trim().to_owned();
+    if trimmed.is_empty() {
+        return Err(format!("{env_name} is empty"));
+    }
+    Ok((trimmed, None))
+}
+
+fn build_verify_opts(
+    flags: &BTreeMap<String, String>,
+    masked_secret_paths: Vec<PathBuf>,
+) -> Result<VerifyOptions, String> {
     let lean_bin = PathBuf::from(req_flag(flags, "--lean-bin")?);
     let base_lean_path = if let Some(lp) = flags.get("--lean-path") {
         lp.clone()
@@ -104,6 +151,11 @@ fn build_verify_opts(flags: &BTreeMap<String, String>) -> Result<VerifyOptions, 
         .cloned()
         .unwrap_or_else(|| "0".repeat(64));
     let artifact_uri = flags.get("--artifact-uri").cloned();
+    let sandbox = parse_sandbox_config(
+        flags.get("--sandbox").map(String::as_str),
+        flags.get("--bwrap-bin").map(String::as_str),
+        masked_secret_paths,
+    )?;
     Ok(VerifyOptions {
         lean_bin,
         base_lean_path,
@@ -115,6 +167,7 @@ fn build_verify_opts(flags: &BTreeMap<String, String>) -> Result<VerifyOptions, 
         toolchain,
         baseline_manifest_sha256,
         artifact_uri,
+        sandbox,
     })
 }
 
@@ -133,8 +186,8 @@ fn cmd_export(flags: &BTreeMap<String, String>) -> Result<(), String> {
     } else {
         let host_url = req_flag(flags, "--host-url")?;
         let task_id = req_flag(flags, "--task-id")?;
-        let token = env::var("PM_MULTI_MERGE_TOKEN")
-            .map_err(|_| "PM_MULTI_MERGE_TOKEN env var is required".to_owned())?;
+        let (token, _) = read_secret(flags, "--token-file", ENV_AUTH_TOKEN)?;
+        scrub_secret_env_vars();
         let merge_version = match flags.get("--merge-version") {
             None => None,
             Some(raw) => Some(
@@ -145,7 +198,9 @@ fn cmd_export(flags: &BTreeMap<String, String>) -> Result<(), String> {
         let tmp = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
         let path = tmp.path().join("export.ndjson");
         let client = HostClient::new(host_url, token)?;
-        let bytes = client.download_export_ndjson(task_id, merge_version, &path)?;
+        let bytes = client
+            .download_export_ndjson(task_id, merge_version, &path)
+            .map_err(|e| e.to_string())?;
         eprintln!("[pm-lake-merge] downloaded {bytes} bytes of NDJSON for {task_id}");
         (Some(tmp), path)
     };
@@ -166,18 +221,42 @@ fn cmd_export(flags: &BTreeMap<String, String>) -> Result<(), String> {
     Ok(())
 }
 
+/// Strictly credential-free compilation & kernel audit. Never reads tokens or
+/// HMAC receipt keys; outputs an unsigned `VerifyOutcome` JSON for a separate
+/// trusted `pm-lake-merge sign` step.
 fn cmd_verify(flags: &BTreeMap<String, String>) -> Result<(), String> {
+    if flags.contains_key("--sign-receipt-out") || flags.contains_key("--receipt-key-file") {
+        return Err(
+            "`verify` is strictly credential-free and cannot sign receipts; pass --outcome-out <path> and run `pm-lake-merge sign` in a separate trusted process"
+                .into(),
+        );
+    }
+    scrub_secret_env_vars();
     let project_dir = PathBuf::from(req_flag(flags, "--project-dir")?);
-    let opts = build_verify_opts(flags)?;
-    let outcome = verify_exported_project(&project_dir, &opts)?;
-    if let Some(out_path) = flags.get("--sign-receipt-out") {
-        let key = env::var("PM_MULTI_MERGE_RECEIPT_KEY").map_err(|_| {
-            "PM_MULTI_MERGE_RECEIPT_KEY env var is required to sign receipt".to_owned()
-        })?;
-        let signed = sign_outcome(&outcome, &key).map_err(|e| e.to_string())?;
+    let opts = build_verify_opts(flags, Vec::new())?;
+    probe_sandbox(&opts.sandbox)?;
+    if opts.sandbox.mode == SandboxMode::DirectUnsafe {
+        eprintln!(
+            "[pm-lake-merge] WARNING: running Lean with --sandbox direct-unsafe (env cleared + no_new_privs; ensure outer container/VM isolation)"
+        );
+    }
+
+    let (_tmp_build, build_dir) = if let Some(dir) = flags.get("--build-dir") {
+        (None, PathBuf::from(dir))
+    } else {
+        let tmp = tempfile::Builder::new()
+            .prefix("pm-lake-build-")
+            .tempdir()
+            .map_err(|e| format!("create temp build dir: {e}"))?;
+        let p = tmp.path().to_path_buf();
+        (Some(tmp), p)
+    };
+
+    let outcome = verify_exported_project(&project_dir, &build_dir, &opts)?;
+    if let Some(out_path) = flags.get("--outcome-out") {
         fs::write(
             out_path,
-            serde_json::to_string_pretty(&signed).map_err(|e| e.to_string())? + "\n",
+            serde_json::to_string_pretty(&outcome).map_err(|e| e.to_string())? + "\n",
         )
         .map_err(|e| format!("write {out_path}: {e}"))?;
     }
@@ -195,15 +274,97 @@ fn cmd_verify(flags: &BTreeMap<String, String>) -> Result<(), String> {
     }
 }
 
-fn run_one_cycle(flags: &BTreeMap<String, String>) -> Result<usize, String> {
+/// Separate trusted signer process: reads an unsigned `VerifyOutcome` JSON,
+/// signs it with `PM_MULTI_MERGE_RECEIPT_KEY` (or `--receipt-key-file`), and
+/// never invokes `lean`.
+fn cmd_sign(flags: &BTreeMap<String, String>) -> Result<(), String> {
+    let outcome_path = PathBuf::from(req_flag(flags, "--outcome")?);
+    let out_path = PathBuf::from(req_flag(flags, "--out")?);
+    let (receipt_key, _) = read_secret(flags, "--receipt-key-file", ENV_RECEIPT_KEY)?;
+    scrub_secret_env_vars();
+    let outcome: VerifyOutcome = serde_json::from_slice(
+        &fs::read(&outcome_path).map_err(|e| format!("read {}: {e}", outcome_path.display()))?,
+    )
+    .map_err(|e| format!("parse {}: {e}", outcome_path.display()))?;
+    let signed = sign_outcome(&outcome, &receipt_key).map_err(|e| e.to_string())?;
+    fs::write(
+        &out_path,
+        serde_json::to_string_pretty(&signed).map_err(|e| e.to_string())? + "\n",
+    )
+    .map_err(|e| format!("write {}: {e}", out_path.display()))?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "task_id": outcome.receipt_payload.task_id,
+            "merge_version": outcome.receipt_payload.merge_version,
+            "outcome": outcome.receipt_payload.outcome,
+            "manifest_sha256": outcome.receipt_payload.manifest_sha256,
+            "signed_receipt_path": out_path.display().to_string(),
+        }))
+        .map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+/// Separate trusted settlement process: submits a pre-signed receipt JSON to
+/// `pm-host` without ever invoking `lean`.
+fn cmd_settle(flags: &BTreeMap<String, String>) -> Result<(), String> {
+    let host_url = req_flag(flags, "--host-url")?;
+    let receipt_path = PathBuf::from(req_flag(flags, "--receipt")?);
+    let (token, _) = read_secret(flags, "--token-file", ENV_AUTH_TOKEN)?;
+    scrub_secret_env_vars();
+    let signed: SignedMultiMergeReceipt = serde_json::from_slice(
+        &fs::read(&receipt_path).map_err(|e| format!("read {}: {e}", receipt_path.display()))?,
+    )
+    .map_err(|e| format!("parse {}: {e}", receipt_path.display()))?;
+    let payload: MultiMergeReceiptPayload =
+        serde_json::from_str(&signed.payload).map_err(|e| format!("parse receipt payload: {e}"))?;
+    let client = HostClient::new(host_url, token)?;
+    let settled = client
+        .settle_task(&payload.task_id, &signed)
+        .map_err(|e| e.to_string())?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&settled).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+struct CoordinatorRuntime {
+    client: HostClient,
+    receipt_key: String,
+    work_dir: PathBuf,
+    archive_dir: Option<PathBuf>,
+    verify_opts: VerifyOptions,
+    export_opts: ExportOptions,
+}
+
+fn init_coordinator(flags: &BTreeMap<String, String>) -> Result<CoordinatorRuntime, String> {
     let host_url = req_flag(flags, "--host-url")?;
     let work_dir = PathBuf::from(req_flag(flags, "--work-dir")?);
     fs::create_dir_all(&work_dir).map_err(|e| format!("mkdir {}: {e}", work_dir.display()))?;
-    let token = env::var("PM_MULTI_MERGE_TOKEN")
-        .map_err(|_| "PM_MULTI_MERGE_TOKEN env var is required".to_owned())?;
-    let receipt_key = env::var("PM_MULTI_MERGE_RECEIPT_KEY")
-        .map_err(|_| "PM_MULTI_MERGE_RECEIPT_KEY env var is required".to_owned())?;
-    let verify_opts = build_verify_opts(flags)?;
+
+    // Read secrets once and scrub env vars immediately before initializing
+    // sandbox/threads so no child can inherit them.
+    let (token, token_file) = read_secret(flags, "--token-file", ENV_AUTH_TOKEN)?;
+    let (receipt_key, key_file) = read_secret(flags, "--receipt-key-file", ENV_RECEIPT_KEY)?;
+    scrub_secret_env_vars();
+
+    let mut masked_secrets = Vec::new();
+    if let Some(p) = token_file {
+        masked_secrets.push(p);
+    }
+    if let Some(p) = key_file {
+        masked_secrets.push(p);
+    }
+
+    let verify_opts = build_verify_opts(flags, masked_secrets)?;
+    probe_sandbox(&verify_opts.sandbox)?;
+    if verify_opts.sandbox.mode == SandboxMode::DirectUnsafe {
+        eprintln!(
+            "[pm-lake-merge] WARNING: running coordinator with --sandbox direct-unsafe; prefer --sandbox bwrap or split `verify` + `sign`/`settle` across separate OS users"
+        );
+    }
     let export_opts = ExportOptions {
         toolchain: verify_opts.toolchain.clone(),
         mathlib_rev: flags.get("--mathlib-rev").cloned(),
@@ -212,54 +373,15 @@ fn run_one_cycle(flags: &BTreeMap<String, String>) -> Result<usize, String> {
     if let Some(dir) = &archive_dir {
         fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
     }
-
     let client = HostClient::new(host_url, token)?;
-    let pending = client.list_pending_tasks()?;
-    eprintln!(
-        "[pm-lake-merge] found {} pending multi_file task(s)",
-        pending.len()
-    );
-
-    for task in &pending {
-        let scratch = tempfile::Builder::new()
-            .prefix(&format!("mm-{}-v{}-", task.task_id, task.merge_version))
-            .tempdir_in(&work_dir)
-            .map_err(|e| format!("create scratch dir: {e}"))?;
-        let ndjson_path = scratch.path().join("export.ndjson");
-        let project_dir = scratch.path().join("project");
-
-        eprintln!(
-            "[pm-lake-merge] exporting {} v{} ({} nodes, ~{} bytes)",
-            task.task_id, task.merge_version, task.node_count, task.estimated_bytes
-        );
-        client.download_export_ndjson(&task.task_id, Some(task.merge_version), &ndjson_path)?;
-        export_ndjson_to_project(&ndjson_path, &project_dir, &export_opts)?;
-        let _ = fs::remove_file(&ndjson_path);
-
-        let outcome = verify_exported_project(&project_dir, &verify_opts)?;
-        let signed = sign_outcome(&outcome, &receipt_key).map_err(|e| e.to_string())?;
-        let settled = client.settle_task(&task.task_id, &signed)?;
-        println!(
-            "{}",
-            serde_json::to_string(&serde_json::json!({
-                "task_id": task.task_id,
-                "merge_version": task.merge_version,
-                "outcome": outcome.receipt_payload.outcome,
-                "elapsed_ms": outcome.receipt_payload.elapsed_ms,
-                "modules_compiled": outcome.modules_compiled,
-                "settled": settled,
-            }))
-            .map_err(|e| e.to_string())?
-        );
-
-        if let (Some(arch), true) = (&archive_dir, outcome.receipt_payload.outcome == "passed") {
-            let dest = arch.join(format!("{}-v{}", task.task_id, task.merge_version));
-            let _ = fs::remove_dir_all(&dest);
-            let _ = fs::remove_dir_all(project_dir.join(".pm-build"));
-            let _ = fs::rename(&project_dir, &dest);
-        }
-    }
-    Ok(pending.len())
+    Ok(CoordinatorRuntime {
+        client,
+        receipt_key,
+        work_dir,
+        archive_dir,
+        verify_opts,
+        export_opts,
+    })
 }
 
 fn main() -> ExitCode {
@@ -278,7 +400,23 @@ fn main() -> ExitCode {
     let res = match cmd {
         "export" => cmd_export(&flags),
         "verify" => cmd_verify(&flags),
-        "run-once" => run_one_cycle(&flags).map(|_| ()),
+        "sign" => cmd_sign(&flags),
+        "settle" => cmd_settle(&flags),
+        "run-once" => init_coordinator(&flags).and_then(|rt| {
+            let verifier = RealProjectVerifier {
+                opts: &rt.verify_opts,
+            };
+            let cfg = CycleConfig {
+                work_dir: &rt.work_dir,
+                archive_dir: rt.archive_dir.as_ref(),
+                export_opts: &rt.export_opts,
+                receipt_key: &rt.receipt_key,
+            };
+            let mut backoff = BackoffTracker::default();
+            run_cycle(&rt.client, &verifier, &cfg, &mut backoff, Instant::now())
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        }),
         "daemon" => {
             let poll_secs = match opt_u64(&flags, "--poll-secs", 30) {
                 Ok(s) => s.max(5),
@@ -287,11 +425,28 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
-            loop {
-                if let Err(e) = run_one_cycle(&flags) {
-                    eprintln!("[pm-lake-merge] cycle error: {e}");
+            match init_coordinator(&flags) {
+                Ok(rt) => {
+                    let verifier = RealProjectVerifier {
+                        opts: &rt.verify_opts,
+                    };
+                    let cfg = CycleConfig {
+                        work_dir: &rt.work_dir,
+                        archive_dir: rt.archive_dir.as_ref(),
+                        export_opts: &rt.export_opts,
+                        receipt_key: &rt.receipt_key,
+                    };
+                    let mut backoff = BackoffTracker::default();
+                    loop {
+                        if let Err(e) =
+                            run_cycle(&rt.client, &verifier, &cfg, &mut backoff, Instant::now())
+                        {
+                            eprintln!("[pm-lake-merge] list_pending cycle error: {e}");
+                        }
+                        std::thread::sleep(Duration::from_secs(poll_secs));
+                    }
                 }
-                std::thread::sleep(Duration::from_secs(poll_secs));
+                Err(e) => Err(e),
             }
         }
         _ => {

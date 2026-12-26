@@ -1,3 +1,4 @@
+use super::sandbox::{build_lean_command, SandboxConfig, ENV_AUTH_TOKEN, ENV_RECEIPT_KEY};
 use pm_domain::{
     are_standard_lean_axioms, DomainError, MultiMergeExportFrame, MultiMergeExportHeader,
     MultiMergeReceiptPayload, MultiMergeTopologyNode, SignedMultiMergeReceipt,
@@ -10,10 +11,11 @@ use pm_service::verifier::assembly::multi_file::{
 use pm_service::verifier::multi_merge::sign_multi_merge_receipt;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use wait_timeout::ChildExt;
@@ -57,9 +59,10 @@ pub struct VerifyOptions {
     pub toolchain: String,
     pub baseline_manifest_sha256: String,
     pub artifact_uri: Option<String>,
+    pub sandbox: SandboxConfig,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VerifyOutcome {
     pub receipt_payload: MultiMergeReceiptPayload,
     pub modules_compiled: usize,
@@ -274,25 +277,10 @@ fn write_file_checked(root: &Path, rel: &str, content: &str) -> Result<(), Strin
     Ok(())
 }
 
-/// Verifies every file on disk matches `manifest.json`, compiles the full
-/// module DAG in parallel topological order with `-DautoImplicit=false`, and
-/// parses the kernel audit verdict from `ProofMeshTask/Audit.lean`.
-pub fn verify_exported_project(
+fn verify_manifest_files_on_disk(
     project_dir: &Path,
-    opts: &VerifyOptions,
-) -> Result<VerifyOutcome, String> {
-    let started = Instant::now();
-    let manifest: MultiFileManifestSummary = serde_json::from_slice(
-        &fs::read(project_dir.join("manifest.json"))
-            .map_err(|e| format!("read manifest.json: {e}"))?,
-    )
-    .map_err(|e| format!("parse manifest.json: {e}"))?;
-    let dag: DagSpec = serde_json::from_slice(
-        &fs::read(project_dir.join("dag.json")).map_err(|e| format!("read dag.json: {e}"))?,
-    )
-    .map_err(|e| format!("parse dag.json: {e}"))?;
-
-    // Integrity check: verify every manifest file on disk matches its recorded SHA-256.
+    manifest: &MultiFileManifestSummary,
+) -> Result<(), String> {
     for entry in &manifest.files {
         let bytes = fs::read(project_dir.join(&entry.rel_path))
             .map_err(|e| format!("read {}: {e}", entry.rel_path))?;
@@ -303,6 +291,45 @@ pub fn verify_exported_project(
             ));
         }
     }
+    Ok(())
+}
+
+/// Verifies every file on disk matches `manifest.json`, compiles the full
+/// module DAG in parallel topological order with `-DautoImplicit=false` inside
+/// the configured sandbox (with `build_dir` strictly outside `project_dir` so
+/// `project_dir` stays read-only), and parses the kernel audit verdict from
+/// `ProofMeshTask/Audit.lean`.
+pub fn verify_exported_project(
+    project_dir: &Path,
+    build_dir: &Path,
+    opts: &VerifyOptions,
+) -> Result<VerifyOutcome, String> {
+    let started = Instant::now();
+    let project_canon = fs::canonicalize(project_dir)
+        .map_err(|e| format!("canonicalize project_dir {}: {e}", project_dir.display()))?;
+    fs::create_dir_all(build_dir.join(TASK_PACKAGE_NAME))
+        .map_err(|e| format!("create build dir {}: {e}", build_dir.display()))?;
+    let build_canon = fs::canonicalize(build_dir)
+        .map_err(|e| format!("canonicalize build_dir {}: {e}", build_dir.display()))?;
+    if build_canon.starts_with(&project_canon) || project_canon.starts_with(&build_canon) {
+        return Err(
+            "build_dir must be separate from project_dir so project sources remain strictly read-only"
+                .into(),
+        );
+    }
+
+    let manifest: MultiFileManifestSummary = serde_json::from_slice(
+        &fs::read(project_canon.join("manifest.json"))
+            .map_err(|e| format!("read manifest.json: {e}"))?,
+    )
+    .map_err(|e| format!("parse manifest.json: {e}"))?;
+    let dag: DagSpec = serde_json::from_slice(
+        &fs::read(project_canon.join("dag.json")).map_err(|e| format!("read dag.json: {e}"))?,
+    )
+    .map_err(|e| format!("parse dag.json: {e}"))?;
+
+    // Integrity check before compilation.
+    verify_manifest_files_on_disk(&project_canon, &manifest)?;
     // Re-verify canonical manifest_sha256 over manifest.json contents.
     let canonical = serde_json::json!({
         "allowed_imports": &manifest.allowed_imports,
@@ -328,13 +355,10 @@ pub fn verify_exported_project(
         ));
     }
 
-    let build_dir = project_dir.join(".pm-build");
-    fs::create_dir_all(build_dir.join(TASK_PACKAGE_NAME))
-        .map_err(|e| format!("create build dir: {e}"))?;
     let effective_lean_path = if opts.base_lean_path.trim().is_empty() {
-        build_dir.display().to_string()
+        build_canon.display().to_string()
     } else {
-        format!("{}:{}", build_dir.display(), opts.base_lean_path.trim())
+        format!("{}:{}", build_canon.display(), opts.base_lean_path.trim())
     };
 
     // Build Kahn DAG scheduler state.
@@ -387,9 +411,10 @@ pub fn verify_exported_project(
     let modules = Arc::new(dag.modules);
     let dependents = Arc::new(dependents);
     let target_name = Arc::new(manifest.target.clone());
-    let project_dir_arc = Arc::new(project_dir.to_path_buf());
-    let build_dir_arc = Arc::new(build_dir);
+    let project_dir_arc = Arc::new(project_canon.clone());
+    let build_dir_arc = Arc::new(build_canon);
     let lean_path_arc = Arc::new(effective_lean_path);
+    let sandbox_arc = Arc::new(opts.sandbox.clone());
 
     let mut handles = Vec::with_capacity(workers);
     for _ in 0..workers {
@@ -400,6 +425,7 @@ pub fn verify_exported_project(
         let project_dir = Arc::clone(&project_dir_arc);
         let build_dir = Arc::clone(&build_dir_arc);
         let lean_path = Arc::clone(&lean_path_arc);
+        let sandbox = Arc::clone(&sandbox_arc);
         let lean_bin = opts.lean_bin.clone();
         let lean_threads = opts.lean_threads;
         let memory_mb = opts.memory_mb;
@@ -426,6 +452,7 @@ pub fn verify_exported_project(
             let Some(idx) = next_idx else { return };
             let m = &modules[idx];
             let res = compile_one_module(
+                &sandbox,
                 &lean_bin,
                 &lean_path,
                 &project_dir,
@@ -472,6 +499,9 @@ pub fn verify_exported_project(
     for h in handles {
         h.join().map_err(|_| "worker thread panicked".to_owned())?;
     }
+
+    // Defense-in-depth post-compile integrity re-check of source files on disk.
+    verify_manifest_files_on_disk(&project_canon, &manifest)?;
 
     let elapsed_ms = started.elapsed().as_millis() as u64;
     let st = shared.0.lock().unwrap();
@@ -528,6 +558,7 @@ pub fn verify_exported_project(
 
 #[allow(clippy::too_many_arguments)]
 fn compile_one_module(
+    sandbox: &SandboxConfig,
     lean_bin: &Path,
     lean_path: &str,
     project_dir: &Path,
@@ -544,21 +575,26 @@ fn compile_one_module(
         let _ = fs::create_dir_all(parent);
     }
 
-    let mut cmd = Command::new(lean_bin);
-    cmd.env("LEAN_PATH", lean_path)
-        .arg("-DautoImplicit=false")
-        .arg("-M")
-        .arg(memory_mb.to_string())
-        .arg("-j")
-        .arg(lean_threads.max(1).to_string())
-        .arg("-R")
-        .arg(project_dir)
-        .arg("-o")
-        .arg(&olean_path)
-        .arg(&src_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    let lean_args: Vec<OsString> = vec![
+        OsString::from("-DautoImplicit=false"),
+        OsString::from("-M"),
+        OsString::from(memory_mb.to_string()),
+        OsString::from("-j"),
+        OsString::from(lean_threads.max(1).to_string()),
+        OsString::from("-R"),
+        project_dir.as_os_str().to_os_string(),
+        OsString::from("-o"),
+        olean_path.as_os_str().to_os_string(),
+        src_path.as_os_str().to_os_string(),
+    ];
+    let mut cmd = build_lean_command(
+        sandbox,
+        lean_bin,
+        &lean_args,
+        project_dir,
+        build_dir,
+        lean_path,
+    );
 
     let mut child = cmd.spawn().map_err(|e| {
         (
@@ -682,6 +718,8 @@ pub fn sign_outcome(
 
 pub fn resolve_lean_path_from_lake(lake_bin: &Path, lake_dir: &Path) -> Result<String, String> {
     let out = Command::new(lake_bin)
+        .env_remove(ENV_AUTH_TOKEN)
+        .env_remove(ENV_RECEIPT_KEY)
         .current_dir(lake_dir)
         .args(["env", "/usr/bin/printenv", "LEAN_PATH"])
         .output()
