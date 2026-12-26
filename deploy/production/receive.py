@@ -634,8 +634,14 @@ def _activate_host_blue_green(target, old, active_slot):
         verify("host", target)
         return
 
-    # Phase 1: Boot and loopback-verify the standby slot without touching live traffic.
+    # Capture both phases' rollback state before changing any link or starting standby.
     saved_standby_link = _snapshot_link(standby_link)
+    saved_upstream, upstream_mode = _snapshot_file(upstream_file)
+    saved_slot, slot_mode = _snapshot_file(slot_file)
+    saved_host_link = _snapshot_link(link)
+    saved_previous_link = _snapshot_link(previous)
+
+    # Phase 1: Boot and loopback-verify the standby slot without touching live traffic.
     try:
         switch(standby_link, target)
         subprocess.run(["systemctl", "restart", standby_unit], check=True)
@@ -647,10 +653,6 @@ def _activate_host_blue_green(target, old, active_slot):
 
     # Phase 2: Switch Caddy upstream gracefully to the verified standby slot, verify on
     # PUBLIC, and align boot-time enablement with the committed host-slot.
-    saved_upstream, upstream_mode = _snapshot_file(upstream_file)
-    saved_slot, slot_mode = _snapshot_file(slot_file)
-    saved_host_link = _snapshot_link(link)
-    saved_previous_link = _snapshot_link(previous)
     caddy_reloaded = False
     boot_changed = False
 
