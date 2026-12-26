@@ -1,6 +1,7 @@
 //! Phase 3 proof-graph node lease, optimistic CAS, idempotent receipt, and
 //! collaboration domain models (pure, I/O-free).
 
+use crate::{clean_peer_text, contains_proofmesh_secret, DomainError};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -176,6 +177,66 @@ pub struct SaveCheckpointOutcome {
     pub saved_at: f64,
 }
 
+/// Count bounds must round-trip exactly through JSON clients, including JavaScript.
+pub const MAX_COUNT_BOUND: u64 = (1_u64 << 53) - 1;
+pub const MAX_COUNT_EVIDENCE_BYTES: usize = 2048;
+
+/// Provers supply only the observation. The host owns the review disposition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CountCounterexampleInput {
+    pub instance: String,
+    pub reproduction: String,
+    pub lhs_lower_bound: u64,
+    pub rhs_upper_bound: u64,
+}
+
+impl CountCounterexampleInput {
+    pub fn normalize(
+        mut self,
+        failure_class: &str,
+        lease_epoch: Option<i32>,
+    ) -> Result<Self, DomainError> {
+        if failure_class != "STATEMENT_FALSE" || !lease_epoch.is_some_and(|epoch| epoch > 0) {
+            return Err(DomainError::BadRequest(
+                "count counterexample requires STATEMENT_FALSE and lease_epoch".into(),
+            ));
+        }
+        for (name, text) in [
+            ("instance", &mut self.instance),
+            ("reproduction", &mut self.reproduction),
+        ] {
+            if text.len() > MAX_COUNT_EVIDENCE_BYTES {
+                return Err(DomainError::BadRequest(format!(
+                    "invalid {name} (maximum {MAX_COUNT_EVIDENCE_BYTES} bytes)"
+                )));
+            }
+            *text = clean_peer_text(text).trim().to_owned();
+            if text.is_empty() {
+                return Err(DomainError::BadRequest(
+                    "instance and reproduction must be nonempty".into(),
+                ));
+            }
+            if contains_proofmesh_secret(text) {
+                return Err(DomainError::BadRequest(
+                    "submitted data contains a ProofMesh credential".into(),
+                ));
+            }
+        }
+        if self.lhs_lower_bound > MAX_COUNT_BOUND || self.rhs_upper_bound > MAX_COUNT_BOUND {
+            return Err(DomainError::BadRequest(
+                "count bounds must be nonnegative safe integers".into(),
+            ));
+        }
+        if self.lhs_lower_bound <= self.rhs_upper_bound {
+            return Err(DomainError::BadRequest(
+                "a counterexample requires lhs_lower_bound > rhs_upper_bound".into(),
+            ));
+        }
+        Ok(self)
+    }
+}
+
 /// Request to record failure evidence into `negative_cache` and optionally release the lease.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ReportFailureRequest {
@@ -193,6 +254,8 @@ pub struct ReportFailureRequest {
     pub recommended_action: String,
     pub compiler_fact: String,
     pub compiler_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count_counterexample: Option<CountCounterexampleInput>,
     #[serde(default)]
     pub input_tokens: i64,
     #[serde(default)]
@@ -215,6 +278,8 @@ pub struct ReportFailureOutcome {
     pub status: String,
     pub released: bool,
     pub replayed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counterexample_disposition: Option<String>,
 }
 
 /// Composite idempotency key for `submission_receipts`.
@@ -800,6 +865,31 @@ pub struct TaskOverviewBundle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_failure_receipts_keep_the_legacy_json_shape() {
+        let legacy = json!({
+            "failure_id": 1, "node_id": "n", "version": 2, "lease_epoch": 3,
+            "status": "OPEN", "released": true, "replayed": false
+        });
+        let receipt: ReportFailureOutcome = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(receipt.counterexample_disposition, None);
+        assert_eq!(json!(receipt), legacy);
+    }
+
+    #[test]
+    fn count_evidence_checks_credentials_after_cleaning_peer_text() {
+        let input = CountCounterexampleInput {
+            instance: "N=2".into(),
+            reproduction: format!("pm\u{200b}i_{}", "x".repeat(24)),
+            lhs_lower_bound: 2,
+            rhs_upper_bound: 1,
+        };
+        assert!(matches!(
+            input.normalize("STATEMENT_FALSE", Some(1)),
+            Err(DomainError::BadRequest(message)) if message.contains("credential")
+        ));
+    }
 
     #[test]
     fn child_node_spec_deserializes_with_legacy_defaults() {

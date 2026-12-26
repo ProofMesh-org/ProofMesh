@@ -5,7 +5,8 @@ use super::{
     optional_str, required_str,
 };
 use crate::live::ModelTierCatalog;
-use pm_domain::DomainError;
+use pm_domain::{CountCounterexampleInput, DomainError};
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 pub(super) const MAX_CLAIM_HARNESS_BYTES: usize = 64;
@@ -255,6 +256,30 @@ pub(super) fn failure_fingerprint(args: &Value) -> Result<Option<String>, Domain
     Ok(Some(clean_planner_text(raw)))
 }
 
+pub(super) fn parse_count_counterexample(
+    args: &Value,
+    failure_class: &str,
+    lease_epoch: Option<i32>,
+) -> Result<Option<CountCounterexampleInput>, DomainError> {
+    let Some(raw) = args.get("count_counterexample") else {
+        return Ok(None);
+    };
+    let invalid = || {
+        DomainError::BadRequest(
+            "count counterexample requires an instance, reproduction and two count bounds".into(),
+        )
+    };
+    // Serde also accepts positional structs. The wire contract is a closed object.
+    if !raw.is_object() {
+        return Err(invalid());
+    }
+    let evidence = CountCounterexampleInput::deserialize(raw)
+        .map_err(|_| invalid())?
+        .normalize(failure_class, lease_epoch)?;
+    super::reject_embedded_credentials(raw)?;
+    Ok(Some(evidence))
+}
+
 pub(super) struct FailureEvidence {
     pub model_family: String,
     pub strategy_fingerprint: String,
@@ -317,6 +342,49 @@ mod tests {
     use super::*;
 
     use serde_json::json;
+
+    #[test]
+    fn count_evidence_requires_exact_fields_and_safe_integer_bounds() {
+        let parse = |value| {
+            parse_count_counterexample(
+                &json!({"count_counterexample":value}),
+                "STATEMENT_FALSE",
+                Some(1),
+            )
+        };
+        let valid = json!({
+            "instance":"λ".repeat(1024), "reproduction":"enumerate",
+            "lhs_lower_bound":pm_domain::MAX_COUNT_BOUND, "rhs_upper_bound":0
+        });
+        let parsed = parse(valid.clone()).unwrap().unwrap();
+        assert_eq!(parsed.lhs_lower_bound, 9_007_199_254_740_991);
+        assert_eq!(parsed.rhs_upper_bound, 0);
+        for value in [Value::Null, json!([]), json!(["x", "enumerate", 2, 1])] {
+            assert!(parse(value).is_err());
+        }
+        for key in valid.as_object().unwrap().keys() {
+            let mut missing = valid.clone();
+            missing.as_object_mut().unwrap().remove(key);
+            assert!(parse(missing).is_err(), "missing {key}");
+        }
+        for (key, value) in [
+            ("disposition", json!("CONFIRMED")),
+            ("instance", json!(" ")),
+            ("instance", json!("λ".repeat(1025))),
+            ("reproduction", json!("\u{200b}")),
+            ("reproduction", json!(0)),
+            ("lhs_lower_bound", json!(pm_domain::MAX_COUNT_BOUND + 1)),
+            ("lhs_lower_bound", json!(2.0)),
+            ("lhs_lower_bound", json!("2")),
+            ("rhs_upper_bound", json!(false)),
+            ("rhs_upper_bound", json!(-1)),
+            ("rhs_upper_bound", json!(0.25)),
+        ] {
+            let mut invalid = valid.clone();
+            invalid[key] = value;
+            assert!(parse(invalid).is_err(), "accepted invalid {key}");
+        }
+    }
 
     #[test]
     fn failure_fingerprint_checks_the_raw_key_before_normalization() {
