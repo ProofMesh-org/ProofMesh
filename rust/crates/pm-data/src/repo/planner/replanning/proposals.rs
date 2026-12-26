@@ -228,6 +228,7 @@ pub(crate) async fn insert_replan_proposal(
         &mut tx,
         &task_id,
         &req.target_node_id,
+        "DECOMPOSED",
         &prune_ids,
         &req.shared_child_ids,
         &deduped_specs,

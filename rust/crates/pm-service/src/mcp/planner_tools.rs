@@ -585,6 +585,13 @@ where
                         || has_non_empty_list("keep_children")
                         || has_non_empty_list("shared_child_ids"));
                 if has_decomp_payload {
+                    if args.get("operation_id").is_some() || args.get("expected_version").is_some()
+                    {
+                        return Err(DomainError::BadRequest(
+                            "operation_id and expected_version only apply to bare replan resets"
+                                .into(),
+                        ));
+                    }
                     let keep_children = optional_str_list(args, "keep_children")?;
                     let shared_child_ids = optional_str_list(args, "shared_child_ids")?;
                     let children = parse_optional_child_specs(args)?;
@@ -605,7 +612,17 @@ where
                         .await?)
                 } else {
                     let req = parse_reset_replan_request(node_id, args, now)?;
-                    Ok(json!(self.repo.replan_node(&actor(session), &req).await?))
+                    let (operation_id, expected_version) = parse_reset_options(args)?;
+                    Ok(json!(
+                        self.repo
+                            .replan_node_with_options(
+                                &actor(session),
+                                &req,
+                                operation_id,
+                                expected_version,
+                            )
+                            .await?
+                    ))
                 }
             }
             "review_count_counterexample" => {
@@ -697,6 +714,26 @@ mod claim_query_tests {
         assert_eq!(query.preferred_task_id.as_deref(), Some("t2"));
         assert!(query.ready_only);
     }
+}
+
+fn parse_reset_options(args: &Value) -> Result<(Option<&str>, Option<i32>), DomainError> {
+    // Explicit null must not silently downgrade a guarded reset to a legacy one.
+    let operation_id = args
+        .get("operation_id")
+        .map(|_| required(args, "operation_id"))
+        .transpose()?;
+    let expected_version = args
+        .get("expected_version")
+        .map(|v| {
+            v.as_i64()
+                .and_then(|n| i32::try_from(n).ok())
+                .filter(|n| *n > 0)
+                .ok_or_else(|| {
+                    DomainError::BadRequest("expected_version must be a positive integer".into())
+                })
+        })
+        .transpose()?;
+    Ok((operation_id, expected_version))
 }
 
 fn parse_reset_replan_request(
@@ -798,6 +835,30 @@ mod tests {
             parse_reset_replan_request("n1", &json!({ "new_statement": "theorem x : True" }), 50.0),
             Err(DomainError::ServiceUnavailable(_))
         ));
+    }
+
+    #[test]
+    fn reset_options_reject_malformed_guards_without_falling_back_to_legacy() {
+        assert_eq!(parse_reset_options(&json!({})).unwrap(), (None, None));
+        assert_eq!(
+            parse_reset_options(&json!({"operation_id":"r-1","expected_version":1})).unwrap(),
+            (Some("r-1"), Some(1))
+        );
+        for invalid in [
+            json!({"operation_id":null}),
+            json!({"operation_id":4}),
+            json!({"operation_id":" "}),
+            json!({"expected_version":null}),
+            json!({"expected_version":0}),
+            json!({"expected_version":"1"}),
+            json!({"expected_version":1.5}),
+            json!({"expected_version":2147483648_i64}),
+        ] {
+            assert!(matches!(
+                parse_reset_options(&invalid),
+                Err(DomainError::BadRequest(_))
+            ));
+        }
     }
 
     #[test]

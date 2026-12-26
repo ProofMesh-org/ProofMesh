@@ -36,6 +36,28 @@ SELECT EXISTS(
     WHERE task_id = $1 AND status NOT IN ('DECOMPOSED', 'VERIFIED', 'PRUNED')
 )";
 
+/// Both replan paths hold the task lock and have ruled out ARCHIVED. Retain
+/// unrelated states (e.g. standby) and the independent dispatch policy.
+pub(super) async fn reopen_task(
+    tx: &mut sqlx::PgConnection,
+    task_id: &str,
+    ready_for_merge: bool,
+) -> Result<(), DomainError> {
+    sqlx::query(
+        "UPDATE tasks
+         SET status = CASE WHEN status IN ('MERGE_FAILED', 'MERGED', 'PREFLIGHT_PASSED', 'GOLDBACH_PROVED')
+                           THEN 'ACTIVE' ELSE status END,
+             merged_source = NULL, merge_error = NULL, merge_version = merge_version + $2
+         WHERE task_id = $1",
+    )
+    .bind(task_id)
+    .bind(i32::from(ready_for_merge))
+    .execute(tx)
+    .await
+    .map_err(map_sqlx)?;
+    Ok(())
+}
+
 /// Atomically applies a Lean-verified replan decomposition (keeping specified
 /// direct children and their subtrees, pruning all other descendants, inserting
 /// new child specs + shared edges, bumping `version` & `replan_count`, and
@@ -83,8 +105,8 @@ pub(crate) async fn apply_replan_decomposition(
     .await
     .map_err(map_sqlx)?
     .ok_or_else(|| DomainError::NotFound(task_id.clone()))?;
-    let task_status: String = task_row.try_get("status").map_err(map_sqlx)?;
     authorize_locked_targets(&mut tx, actor, std::slice::from_ref(&task_row)).await?;
+    super::ensure_task_not_archived(task_row.try_get("status").map_err(map_sqlx)?)?;
 
     // 3. If approving a proposal, lock its row and fence against stale version / VERIFIED / PRUNED.
     if let Some(pid) = req.proposal_id.as_deref() {
@@ -129,11 +151,6 @@ pub(crate) async fn apply_replan_decomposition(
         }
     }
 
-    if task_status == "ARCHIVED" {
-        return Err(DomainError::Conflict(
-            "cannot replan an archived task".into(),
-        ));
-    }
     if target_status == "PRUNED" {
         return Err(DomainError::Conflict("cannot replan a pruned node".into()));
     }
@@ -210,6 +227,7 @@ pub(crate) async fn apply_replan_decomposition(
         &mut tx,
         &task_id,
         &req.target_node_id,
+        "DECOMPOSED",
         &prune_ids,
         &unique_shared,
         &deduped_children,
@@ -391,45 +409,13 @@ pub(crate) async fn apply_replan_decomposition(
     .await
     .map_err(map_sqlx)?;
 
-    // If all task nodes are now terminal (e.g. replan kept only VERIFIED children),
-    // bump merge_version so the background merge reconciler runs immediately.
-    // If non-terminal leaves exist on a previously completed/merge-failed task,
-    // reopen the task to ACTIVE so new OPEN leaves remain claimable.
+    // Advance the generation here only if no leaf completion is left to do it.
     let non_terminal_exists: bool = sqlx::query_scalar(HAS_NON_TERMINAL_TASK_NODE)
         .bind(&task_id)
         .fetch_one(&mut *tx)
         .await
         .map_err(map_sqlx)?;
-    if !non_terminal_exists {
-        sqlx::query(
-            "UPDATE tasks
-             SET merged_source = NULL, merge_error = NULL, merge_version = merge_version + 1
-             WHERE task_id = $1",
-        )
-        .bind(&task_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx)?;
-    } else if matches!(
-        task_status.as_str(),
-        "MERGE_FAILED" | "MERGED" | "PREFLIGHT_PASSED" | "GOLDBACH_PROVED"
-    ) {
-        sqlx::query(
-            "UPDATE tasks
-             SET status = 'ACTIVE', merged_source = NULL, merge_error = NULL
-             WHERE task_id = $1",
-        )
-        .bind(&task_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx)?;
-    } else {
-        sqlx::query("UPDATE tasks SET merged_source = NULL, merge_error = NULL WHERE task_id = $1")
-            .bind(&task_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(map_sqlx)?;
-    }
+    reopen_task(&mut tx, &task_id, !non_terminal_exists).await?;
 
     tx.commit().await.map_err(map_sqlx)?;
 
