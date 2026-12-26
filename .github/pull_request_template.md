@@ -2,6 +2,8 @@
 
 <!-- 简述本 PR 完成了哪些变更。 -->
 
+<!-- 正式发布 PR 在上线后补充独立服务端、自动升级通道和节点覆盖情况。清单见 https://github.com/ProofMesh-org/ProofMesh/blob/dev/deploy/production/README.md#发布记录 -->
+
 ## 关联 Issue
 
 <!--

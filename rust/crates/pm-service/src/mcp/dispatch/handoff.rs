@@ -104,6 +104,8 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             optional_i64(args, "input_tokens")?,
             optional_i64(args, "output_tokens")?,
         )?;
+        let count_counterexample =
+            bounds::parse_count_counterexample(args, failure_class, lease_epoch)?;
         let request_digest = submission_id
             .as_ref()
             .map(|_| canonical_digest("report_failure", args));
@@ -118,6 +120,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 lease_epoch,
                 expected_version,
                 failure_class: failure_class.to_string(),
+                count_counterexample,
                 strategy_fingerprint: ev.strategy_fingerprint,
                 tried_approach: ev.tried_approach,
                 lean_error_digest: ev.lean_error_digest,

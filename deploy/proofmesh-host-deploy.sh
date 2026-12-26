@@ -36,6 +36,10 @@ mkdir -p "$BIN_DIR" "$WORKER_RELEASES_DIR"
 exec 9>"$LOCK_FILE"
 flock -w 120 9
 
+# The root-installed receiver is updated independently of the uploaded binaries.
+receiver_sha256="$(sha256sum < "${BASH_SOURCE[0]}" | awk '{print $1}')"
+echo "STAGING_RECEIVER sha256=$receiver_sha256 release=$sha"
+
 avail_kb="$(df -Pk "$BASE_DIR" | awk 'NR==2 {print $4}')"
 if [[ ! "$avail_kb" =~ ^[0-9]+$ ]] || [ "$avail_kb" -lt "$MIN_FREE_KB" ]; then
   echo "Rejected deploy: insufficient free disk space on ${BASE_DIR} (${avail_kb} KiB < ${MIN_FREE_KB} KiB)" >&2
@@ -241,7 +245,10 @@ if [[ -e "$window" || -L "$window" ]]; then
   # potentially committed DDL, even on an interrupted or ambiguous result.
   mv -T "$window" "$pending"
   migration_pending=1
+  echo "STAGING_MIGRATION mode=approved"
   host_command --migrate
+else
+  echo "STAGING_MIGRATION mode=check-only"
 fi
 host_command --check-migrations
 

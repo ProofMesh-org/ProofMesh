@@ -127,12 +127,11 @@ impl<R: ClusterRepository, S> LiveService<R, S> {
         public: bool,
         auth: &AuthContext,
     ) -> Result<LiveSnapshot, DomainError> {
-        let raw = self
-            .repo
-            .online_projection(now, online_window_seconds)
-            .await
-            .map_err(DataError::into_domain)?;
-        let pool = self.fetch_verifier_pool().await;
+        let (raw, pool) = tokio::try_join!(
+            self.repo.online_projection(now, online_window_seconds),
+            async { Ok::<_, DataError>(self.fetch_verifier_pool().await) },
+        )
+        .map_err(DataError::into_domain)?;
         let window = Window {
             now,
             started: now,

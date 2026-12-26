@@ -20,6 +20,7 @@ use crate::DataError;
 use async_trait::async_trait;
 use pm_domain::*;
 use sqlx::Row;
+use std::collections::BTreeSet;
 
 /// Planner write control-plane repository.
 ///
@@ -282,6 +283,15 @@ impl PlannerWriteRepository for PgRepositories {
             if &current.tags != expected_tags {
                 return Err(DomainError::Conflict(
                     "task tags changed during policy update".into(),
+                ));
+            }
+        }
+        if let Some(expected_co_planners) = &params.expected_co_planners {
+            let current_members = current.co_planners.iter().collect::<BTreeSet<_>>();
+            let expected_members = expected_co_planners.iter().collect::<BTreeSet<_>>();
+            if current_members != expected_members {
+                return Err(DomainError::Conflict(
+                    "task co_planners changed during policy update".into(),
                 ));
             }
         }

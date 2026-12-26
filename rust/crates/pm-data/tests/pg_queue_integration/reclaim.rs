@@ -160,21 +160,19 @@ async fn reclaimer_retries_only_uncommitted_batches_after_a_session_write_error(
     };
     sqlx::query(
         "ALTER TABLE contribution_sessions ADD CONSTRAINT fail_next_batch
-         CHECK (node_id <> 'n130' OR outcome = 'ACTIVE')",
+         CHECK (node_id <> 'n130' OR ended_at IS DISTINCT FROM 1000)",
     )
     .execute(f.pool.pool())
     .await
     .unwrap();
-    assert!(f.repo.reclaim_if_leader(1000.).await.is_err());
-    sqlx::query("ALTER TABLE contribution_sessions DROP CONSTRAINT fail_next_batch")
-        .execute(f.pool.pool())
-        .await
-        .unwrap();
+    let err = f.repo.reclaim_if_leader(1000.).await.unwrap_err();
+    assert!(matches!(err, pm_data::DataError::Query(_)), "{err}");
 
+    // Retry immediately, with no intervening SQL to give a queued rollback time to finish.
     assert_eq!(sweep(&f, 1001.).await, 2);
     let (first, retried): (i64, i64) = sqlx::query_as(
-        "SELECT count(*) FILTER (WHERE ended_at = 1000),
-                count(*) FILTER (WHERE ended_at = 1001)
+        "SELECT count(*) FILTER (WHERE node_id <= 'n128' AND ended_at = 1000),
+                count(*) FILTER (WHERE node_id IN ('n129', 'n130') AND ended_at = 1001)
          FROM contribution_sessions JOIN nodes USING (node_id)
          WHERE nodes.status = 'OPEN' AND outcome <> 'ACTIVE'",
     )

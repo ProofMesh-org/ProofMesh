@@ -243,6 +243,18 @@
       "name": "claim-parent-indexes",
       "sql": "-- Direct claims must also detect older cross-task references. Keep the\n-- task-leading indexes for task scans, edge uniqueness and reverse lookups.\n-- Exclude roots without indexing frequently updated lease status.\nCREATE INDEX IF NOT EXISTS nodes_by_parent\n    ON nodes(parent_node_id) WHERE parent_node_id IS NOT NULL;\nCREATE INDEX IF NOT EXISTS node_edges_by_parent\n    ON node_edges(parent_id);\n",
       "checksum": "10af622e889a00b5a7f475b92c858e4e7459a6e74d644cbf20773475b66fc7a4"
+    },
+    {
+      "version": 43,
+      "name": "leased-owner-index",
+      "sql": "-- Bound the key size for legacy agent IDs. Multiple members can share a\n-- key, so queries must also keep the full agent or literal prefix check.\n-- Exclude the expiry field to keep expiry-only renewals eligible for HOT.\nCREATE INDEX IF NOT EXISTS nodes_leased_by_owner\n    ON nodes (left(split_part(claimed_by, ':', 1), 64))\n    WHERE status = 'LEASED';\n",
+      "checksum": "7ee883c89716d6db5f2c72086c73fd62538658bd2f9c8c5da0417577efb1e74e"
+    },
+    {
+      "version": 44,
+      "name": "hot-read-summary-indexes",
+      "sql": "-- Covering partial and history indexes for hot read projections\n-- (/api/cluster/live, /api/tasks, /api/dispatch/queue).\n-- Omit lease_expires_at from every index on nodes so expiry-only lease\n-- renewals stay HOT-eligible (preserving the 0041/0043 invariant).\nCREATE INDEX IF NOT EXISTS nodes_active_summary\n    ON nodes (task_id, node_id, parent_node_id, status, dispatch_paused)\n    WHERE status != 'PRUNED';\n\nCREATE INDEX IF NOT EXISTS nodes_open_by_task\n    ON nodes (task_id, node_id, version)\n    WHERE status = 'OPEN';\n\n-- Immutable (node_id, task_id) lookup avoids scanning the wide nodes heap when\n-- mapping dispatch_events.node_id back to task_id and in node_task lookups.\nCREATE INDEX IF NOT EXISTS nodes_id_task\n    ON nodes (node_id) INCLUDE (task_id);\n\n-- Latest-activity covering indexes for per-task LATERAL lookups in SUMMARIES.\nCREATE INDEX IF NOT EXISTS task_notes_task_created\n    ON task_notes (task_id, created_at DESC);\n\nCREATE INDEX IF NOT EXISTS contrib_task_activity\n    ON contribution_sessions (task_id, last_activity_at DESC);\n\nCREATE INDEX IF NOT EXISTS dispatch_events_node_created\n    ON dispatch_events (node_id, created_at DESC);\n\nCREATE INDEX IF NOT EXISTS ext_verif_jobs_task_updated\n    ON external_verification_jobs (task_id, updated_at DESC);\n",
+      "checksum": "eb08d020905199db9e9c490d1a68dc3011b69295aee4156f0c324f41e4b79d21"
     }
   ]
 }

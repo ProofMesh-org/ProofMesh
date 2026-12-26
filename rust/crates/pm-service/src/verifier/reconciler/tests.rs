@@ -273,6 +273,33 @@ impl ExternalVerifierRepository for MemRepo {
         Ok(true)
     }
 
+    async fn expire_missing_replan_job(
+        &self,
+        job: &ExternalVerificationJobRecord,
+        cutoff: f64,
+        result_json: &str,
+        now: f64,
+    ) -> Result<Option<ExternalVerificationJobRecord>, DataError> {
+        let mut state = self.0.lock().unwrap();
+        let last = state
+            .replan_resends
+            .get(&job.job_id)
+            .copied()
+            .unwrap_or(job.created_at);
+        let current = state.jobs.get_mut(&job.job_id).unwrap();
+        if current.pending
+            && current.verifier_request_id.starts_with("pending-")
+            && current.verifier_request_json == job.verifier_request_json
+            && last < cutoff
+        {
+            current.status = "DONE".into();
+            current.pending = false;
+            current.result_json = Some(result_json.into());
+            current.updated_at = now;
+        }
+        Ok(Some(current.clone()))
+    }
+
     async fn complete_external_job(
         &self,
         job_id: &str,

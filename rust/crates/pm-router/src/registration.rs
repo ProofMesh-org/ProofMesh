@@ -220,6 +220,10 @@ pub fn build_router(state: AppState) -> Router {
                 post_route_with_path!(routes::planner::update_task_policy),
             )
             .route(
+                "/api/v4/tasks/{task_id}/policy",
+                post_route_with_path!(routes::planner::update_task_policy),
+            )
+            .route(
                 "/api/tasks/{task_id}/nodes/{node_id}/guidance",
                 post_route_with_pair!(routes::planner::set_node_guidance),
             )

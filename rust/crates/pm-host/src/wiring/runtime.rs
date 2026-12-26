@@ -113,7 +113,7 @@ async fn build_with_github(
                 )
                 .with_settings(host_settings.clone())
                 .with_member_overrides(member_overrides)
-                .with_private_live_cache_ttl(config.public_live_cache.min(Duration::from_secs(2))),
+                .with_private_live_cache_ttl(config.private_live_cache),
             );
 
             let verifier_bridge = match config.external_verifier.clone() {
@@ -305,7 +305,9 @@ async fn build_with_github(
                     github: GitHubAccountService::new(repositories.clone()),
                 },
                 read.public_live_cache.clone(),
+                read.leaderboard_cache.clone(),
                 read.live_coalescer.clone(),
+                read.dispatch_coalescer.clone(),
                 read.member_overrides.clone(),
                 tier_reload,
             ));

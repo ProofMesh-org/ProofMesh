@@ -29,6 +29,15 @@ const SIGNING_DOMAIN: &[u8] = b"pm-verifier-v1\n";
 const MAX_RESPONSE_BYTES: usize = 262_144;
 /// Matches `pm-worker::service::plan::MAX_PLAN_BYTES` (2 MiB total JSON plan).
 pub const MAX_SAME_HOST_PLAN_BYTES: usize = 2 * 1024 * 1024;
+const SAME_HOST_PLAN_SIZE_ERROR_PREFIX: &str = "assembled same-host Lean plan is ";
+
+pub(crate) fn is_same_host_plan_size_rejection(error: &DomainError) -> bool {
+    matches!(
+        error,
+        DomainError::BadRequest(message)
+            if message.starts_with(SAME_HOST_PLAN_SIZE_ERROR_PREFIX)
+    )
+}
 
 /// Optional same-host local `PM_VERIFY_PLANS` configuration. When set, the Host
 /// writes a complete `LeanPlan` JSON atomically to `plans_dir` and calls

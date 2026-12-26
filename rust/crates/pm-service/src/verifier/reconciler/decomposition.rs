@@ -89,6 +89,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         worker: Option<&str>,
         now: f64,
     ) -> Result<PublicVerificationJobRecord, DomainError> {
+        let started = Instant::now();
         let plan: InlinePlan = match serde_json::from_str(&job.payload_json) {
             Ok(plan) => plan,
             Err(err) => {
@@ -144,6 +145,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         if verified {
             if let Ok((mut rewritten, assembled)) = plan.assemble(&ctx) {
                 if assembled.content_sha256 == request.content_sha256 {
+                    let now = now + started.elapsed().as_secs_f64();
                     rewritten.now = now;
                     let record = self
                         .repo

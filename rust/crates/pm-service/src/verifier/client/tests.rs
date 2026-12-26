@@ -619,6 +619,48 @@ async fn http_client_same_host_plan_mode_writes_atomic_plan_and_calls_v1_enqueue
 }
 
 #[test]
+fn oversized_same_host_plan_reports_encoded_size_and_limit() {
+    let dir = std::env::temp_dir().join(format!(
+        "pm-service-oversized-plan-test-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let payload = VerifierLeanPayload {
+        request: sample_request(),
+        source: "x".repeat(MAX_SAME_HOST_PLAN_BYTES),
+        signatures: vec![],
+        allowed_imports: BTreeSet::new(),
+        target_module: None,
+        allow_sorry: false,
+        submitter_member_id: None,
+    };
+    let error = write_same_host_lean_plan_sync(
+        &SameHostPlanConfig {
+            plans_dir: dir.clone(),
+            lean: dir.join("lean"),
+            lake: None,
+            directory: dir.clone(),
+            revision: "1".repeat(40),
+            toolchain: "toolchain".into(),
+            manifest_sha256: "2".repeat(64),
+            timeout_secs: 60,
+            memory_mb: 1024,
+        },
+        &payload,
+    )
+    .unwrap_err();
+    match error {
+        DomainError::BadRequest(message) => {
+            assert!(message.starts_with("assembled same-host Lean plan is "));
+            assert!(message.contains("exceeds 2097152 bytes"));
+        }
+        other => panic!("unexpected oversized plan error: {other:?}"),
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn required_modules_are_bound_to_allowed_canonical_header_and_trusted_lane() {
     let cfg = TrustedVerifierConfig {
         url: "http://127.0.0.1:8791".into(),

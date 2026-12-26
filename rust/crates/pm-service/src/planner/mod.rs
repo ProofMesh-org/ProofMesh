@@ -129,6 +129,23 @@ pub struct PlannerWriteService<R> {
     external_verifier: Option<Arc<dyn crate::verifier::ExternalVerifierRuntime>>,
 }
 
+fn normalize_co_planners(list: &[String]) -> Result<Vec<String>, DomainError> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for raw in list {
+        let id = validate_planner_member_id(raw)?;
+        if seen.insert(id.clone()) {
+            out.push(id);
+        }
+    }
+    if out.len() > 32 {
+        return Err(DomainError::BadRequest(
+            "at most 32 co_planners allowed".into(),
+        ));
+    }
+    Ok(out)
+}
+
 impl<R: PlannerWriteRepository> PlannerWriteService<R> {
     pub fn new(repo: R) -> Self {
         Self {
@@ -213,19 +230,7 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
                 .map(validate_planner_member_id)
                 .transpose()?
         };
-        let mut co_planners = Vec::new();
-        let mut co_seen = BTreeSet::new();
-        for raw in &input.co_planners {
-            let id = validate_planner_member_id(raw)?;
-            if co_seen.insert(id.clone()) {
-                co_planners.push(id);
-            }
-        }
-        if co_planners.len() > 32 {
-            return Err(DomainError::BadRequest(
-                "at most 32 co_planners allowed".into(),
-            ));
-        }
+        let co_planners = normalize_co_planners(&input.co_planners)?;
 
         let task_id = validate_entity_id("task_id", &input.task_id)?;
         let root_node_id = validate_entity_id("root_node_id", &input.root_node_id)?;
@@ -293,29 +298,25 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
                 "expected_tags requires a tag update".into(),
             ));
         }
+        if input.expected_co_planners.is_some() && input.co_planners.is_none() {
+            return Err(DomainError::BadRequest(
+                "expected_co_planners requires a co_planners update".into(),
+            ));
+        }
         let priority = match input.priority {
             Some(p) => Some(validate_task_priority(p)?),
             None => None,
         };
-        let co_planners = match &input.co_planners {
-            Some(list) => {
-                let mut out = Vec::new();
-                let mut seen = BTreeSet::new();
-                for raw in list {
-                    let id = validate_planner_member_id(raw)?;
-                    if seen.insert(id.clone()) {
-                        out.push(id);
-                    }
-                }
-                if out.len() > 32 {
-                    return Err(DomainError::BadRequest(
-                        "at most 32 co_planners allowed".into(),
-                    ));
-                }
-                Some(out)
-            }
-            None => None,
-        };
+        let co_planners = input
+            .co_planners
+            .as_deref()
+            .map(normalize_co_planners)
+            .transpose()?;
+        let expected_co_planners = input
+            .expected_co_planners
+            .as_deref()
+            .map(normalize_co_planners)
+            .transpose()?;
         let owner_planner = match &input.owner_planner {
             None => None,
             Some(None) => Some(None),
@@ -329,6 +330,7 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
             tags: input.tags,
             expected_tags: input.expected_tags,
             co_planners,
+            expected_co_planners,
             dispatch_enabled: input.dispatch_enabled,
             owner_planner,
         };
