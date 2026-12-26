@@ -167,6 +167,59 @@ fn member_tokens_accept_three_tier_role_aliases() {
 }
 
 #[test]
+fn contribution_rollups_are_optional_private_and_reject_invalid_input() {
+    let parse = |rollups: Option<&str>| {
+        HostConfig::from_lookup(|key| match key {
+            "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+            CONTRIBUTION_ROLLUPS_ENV => rollups.map(str::to_owned),
+            _ => None,
+        })
+    };
+    let off = parse(None).unwrap();
+    assert_eq!(
+        off.contribution_rollups,
+        pm_data::ContributionRollups::default()
+    );
+    let enabled = parse(Some(TEST_CONTRIBUTION_ROLLUPS)).unwrap();
+    assert!(enabled.contribution_rollups.contains_source("Ada"));
+    assert!(enabled.contribution_rollups.contains_target("gh-42"));
+    assert_eq!(format!("{off:?}"), format!("{enabled:?}"));
+
+    for invalid in ["{private-input", r#"[{"legacy_member":"private-input"}]"#] {
+        let error = parse(Some(invalid)).unwrap_err();
+        assert_eq!(error, format!("invalid {CONTRIBUTION_ROLLUPS_ENV}"));
+    }
+}
+
+const TEST_CONTRIBUTION_ROLLUPS: &str = r#"[{
+    "legacy_member":"Ada","github_id":42,"review_ref":"OPS-123",
+    "snapshot_sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+}]"#;
+
+#[test]
+fn contribution_rollups_reject_either_static_identity_case_insensitively() {
+    for (source, roster) in [
+        ("PROOFMESH_RUST_MEMBER_TOKENS", "aDA:fixture-key:prover"),
+        (
+            "PROOFMESH_TOKENS",
+            r#"{"fixture-key":{"member_id":"GH-42","role":"member"}}"#,
+        ),
+    ] {
+        let error = HostConfig::from_lookup(|key| match key {
+            "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+            CONTRIBUTION_ROLLUPS_ENV => Some(TEST_CONTRIBUTION_ROLLUPS.into()),
+            name if name == source => Some(roster.into()),
+            _ => None,
+        })
+        .unwrap_err();
+        assert_eq!(
+            error,
+            format!("{CONTRIBUTION_ROLLUPS_ENV} conflicts with a static member identity")
+        );
+    }
+}
+
+#[test]
 fn traffic_defaults_to_observe_and_rejects_invalid_settings() {
     assert_eq!(traffic_config(&|_| None).unwrap(), TrafficConfig::default());
     for (key, value) in [

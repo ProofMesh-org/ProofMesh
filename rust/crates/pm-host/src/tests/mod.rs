@@ -98,6 +98,7 @@ fn unwired_config() -> HostConfig {
         public_dashboard: true,
         host_token: None,
         member_tokens: Vec::new(),
+        contribution_rollups: Default::default(),
         pg_schema: None,
         pg_max_connections: 8,
         pg_read_max_connections: None,

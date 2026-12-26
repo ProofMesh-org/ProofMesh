@@ -94,6 +94,7 @@ pub(super) fn project<R, S: SystemRepository>(
     };
     let report = super::contribution::aggregate(
         &raw.contributions,
+        &raw.contribution_rollups.by_member,
         &online_members,
         &tier_snapshot.config.tier_overrides,
         boards,
@@ -306,6 +307,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn contribution_rollups_never_cross_the_snapshot_wire_format() {
+        let mut raw = ClusterLiveRaw::default();
+        raw.contribution_rollups
+            .by_member
+            .insert("old".into(), "current".into());
+        assert!(!format!("{:?}", raw.contribution_rollups).contains("old"));
+        let mut value = json!(raw);
+        assert!(value.get("contribution_rollups").is_none());
+        value["contribution_rollups"] = json!({"injected":"current"});
+        let decoded: ClusterLiveRaw = serde_json::from_value(value).unwrap();
+        assert!(decoded.contribution_rollups.by_member.is_empty());
+    }
+
+    #[test]
     fn clip_snapshot_text_strips_nul_control_chars_on_char_boundaries() {
         let raw = format!("\u{0}{}\n", "é".repeat(80));
         let clipped = clip_snapshot_text(&raw, 64, &[]);
@@ -449,8 +464,11 @@ mod tests {
             status: "VERIFIED".into(),
             ..Default::default()
         });
+        raw.contribution_rollups
+            .by_member
+            .insert("legacy-carl".into(), "Carl".into());
         raw.contributions.events.push(ContributionEvent {
-            operator: "Carl:slot-2".into(),
+            operator: "legacy-carl:slot-2".into(),
             kind: "claimed".into(),
             tokens_used: 10,
             ..Default::default()
@@ -506,5 +524,6 @@ mod tests {
         };
         assert!(is_online("OpsAdmin"));
         assert!(is_online("Carl"));
+        assert!(!snap.to_string().contains("legacy-carl"));
     }
 }

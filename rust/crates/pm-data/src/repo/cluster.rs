@@ -140,6 +140,10 @@ impl ClusterRepository for PgRepositories {
         let history = contribution::load(&mut tx, &self.live_cache, false).await?;
         raw.totals = totals(&mut tx, history.active_seconds).await?;
         raw.contributions = history.inputs;
+        raw.contribution_rollups.by_member = self
+            .contribution_rollups
+            .resolve(&mut tx, &raw.contributions)
+            .await?;
         tx.commit().await?;
         Ok(raw)
     }
@@ -166,6 +170,10 @@ impl ClusterRepository for PgRepositories {
         if private {
             value.recent_notes = super::telemetry::notes(&mut tx).await?;
         }
+        value.contribution_rollups.by_member = self
+            .contribution_rollups
+            .resolve(&mut tx, &value.contributions)
+            .await?;
         if task_details {
             (value.task_nodes, value.task_failures) = tasks::task_details(
                 &mut tx,

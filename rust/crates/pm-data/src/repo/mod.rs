@@ -10,6 +10,8 @@ pub use merge::{MergeLockGuard, MergeNode, MergeRetryRecord, MergeTask, MergeTas
 mod nodes;
 mod planner;
 mod projects;
+mod rollups;
+pub use rollups::ContributionRollups;
 mod rows;
 mod tasks;
 mod telemetry;
@@ -34,6 +36,7 @@ pub struct PgRepositories {
     pub(crate) pool: PgPoolHandle,
     pub(crate) notify_channel: String,
     live_cache: std::sync::Arc<live_cache::LiveCache>,
+    contribution_rollups: ContributionRollups,
     runner_preflight: Option<std::sync::Arc<dyn ProjectRunnerPreflight>>,
 }
 impl PgRepositories {
@@ -42,11 +45,16 @@ impl PgRepositories {
             pool,
             notify_channel: QUEUE_NOTIFY_CHANNEL.to_string(),
             live_cache: Default::default(),
+            contribution_rollups: Default::default(),
             runner_preflight: None,
         }
     }
     pub fn with_notify_channel(mut self, channel: impl Into<String>) -> Self {
         self.notify_channel = channel.into();
+        self
+    }
+    pub fn with_contribution_rollups(mut self, approvals: ContributionRollups) -> Self {
+        self.contribution_rollups = approvals;
         self
     }
 
