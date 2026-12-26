@@ -2306,6 +2306,12 @@ def test_blue_green_host_cutover_alternates_slots_and_boot_units_zero_downtime(t
     events = []
     enabled_units = {"pm-host@blue.service"}
 
+    original_write_file_atomic = receive._write_file_atomic
+
+    def write_file_atomic(path, content, **kwargs):
+        events.append(("write", path.name))
+        return original_write_file_atomic(path, content, **kwargs)
+
     def run(cmd, check=False, **_kw):
         assert cmd[0] == "systemctl"
         events.append((cmd[1], cmd[2]))
@@ -2336,6 +2342,7 @@ def test_blue_green_host_cutover_alternates_slots_and_boot_units_zero_downtime(t
         assert (tmp_path / f"host-{expected_slot}").resolve() == expected_dir
 
     monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(receive, "_write_file_atomic", write_file_atomic)
     monkeypatch.setattr(receive, "verify_host_slot", verify_slot)
     monkeypatch.setattr(receive, "verify_host_public", verify_public)
 
@@ -2344,9 +2351,11 @@ def test_blue_green_host_cutover_alternates_slots_and_boot_units_zero_downtime(t
     assert events == [
         ("restart", "pm-host@green.service"),
         ("verify_slot", "green", dirs["new"].name),
-        ("reload", "caddy.service"),
-        ("verify_public", "green", dirs["new"].name),
         ("enable", "pm-host@green.service"),
+        ("write", "host-upstream.caddy"),
+        ("reload", "caddy.service"),
+        ("write", "host-slot"),
+        ("verify_public", "green", dirs["new"].name),
         ("disable", "pm-host@blue.service"),
         ("stop", "pm-host@blue.service"),
     ]
@@ -2369,9 +2378,11 @@ def test_blue_green_host_cutover_alternates_slots_and_boot_units_zero_downtime(t
     assert events == [
         ("restart", "pm-host@blue.service"),
         ("verify_slot", "blue", dirs["next"].name),
-        ("reload", "caddy.service"),
-        ("verify_public", "blue", dirs["next"].name),
         ("enable", "pm-host@blue.service"),
+        ("write", "host-upstream.caddy"),
+        ("reload", "caddy.service"),
+        ("write", "host-slot"),
+        ("verify_public", "blue", dirs["next"].name),
         ("disable", "pm-host@green.service"),
         ("stop", "pm-host@green.service"),
     ]
@@ -2409,6 +2420,81 @@ def test_blue_green_standby_loopback_failure_never_touches_live_traffic(tmp_path
     assert (tmp_path / "host").resolve() == dirs["old"]
     assert (tmp_path / "host-previous").resolve() == dirs["history"]
     assert not (tmp_path / "host-green").exists()
+
+
+@linux
+def test_blue_green_interrupted_cutover_state_is_rejected_before_restart(tmp_path, monkeypatch):
+    dirs = _setup_blue_green(tmp_path, monkeypatch, active_slot="blue")
+    events = []
+
+    def run(cmd, check=False, **_kw):
+        events.append(tuple(cmd[1:]))
+        return subprocess.CompletedProcess(cmd, 0)
+
+    (tmp_path / receive.HOST_UPSTREAM_FILE).write_text(
+        receive._upstream_snippet("green"), encoding="utf-8"
+    )
+    monkeypatch.setattr(subprocess, "run", run)
+
+    with pytest.raises(RuntimeError, match=r"host-upstream\.caddy.*host-slot=blue"):
+        receive.activate("host", dirs["new"], expected_current=dirs["old"].name)
+
+    assert events == []
+    assert (tmp_path / "host").resolve() == dirs["old"]
+    assert not (tmp_path / "host-green").exists()
+
+    for upstream in (
+        receive._upstream_snippet("blue") + receive._upstream_snippet("green"),
+        receive._upstream_snippet("blue") + "header /extra",
+    ):
+        (tmp_path / receive.HOST_UPSTREAM_FILE).write_text(upstream, encoding="utf-8")
+        with pytest.raises(RuntimeError, match="inconsistent blue/green state"):
+            receive._check_host_upstream_consistency(
+                "blue", tmp_path / receive.HOST_UPSTREAM_FILE
+            )
+
+
+@linux
+def test_blue_green_first_cutover_accepts_seed_upstream_comments(tmp_path, monkeypatch):
+    dirs = _setup_blue_green(tmp_path, monkeypatch, active_slot="blue")
+    seed = ROOT / "deploy/production/host-upstream.caddy"
+    (tmp_path / receive.HOST_UPSTREAM_FILE).write_bytes(seed.read_bytes())
+    events = []
+    enabled_units = {"pm-host@blue.service"}
+
+    def run(cmd, check=False, **_kw):
+        events.append(tuple(cmd[1:]))
+        if cmd[1] == "enable":
+            enabled_units.add(cmd[2])
+        elif cmd[1] == "disable":
+            enabled_units.discard(cmd[2])
+        return subprocess.CompletedProcess(cmd, 0)
+
+    def verify_slot(target, slot):
+        events.append(("verify_slot", slot, target.name))
+
+    def verify_public(target):
+        events.append(("verify_public", target.name))
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(receive, "verify_host_slot", verify_slot)
+    monkeypatch.setattr(receive, "verify_host_public", verify_public)
+
+    receive.activate("host", dirs["new"], expected_current=dirs["old"].name)
+
+    assert enabled_units == {"pm-host@green.service"}
+    assert (tmp_path / receive.HOST_SLOT_FILE).read_text() == "green\n"
+    assert (tmp_path / receive.HOST_UPSTREAM_FILE).read_text() == receive._upstream_snippet("green")
+    assert (tmp_path / "host").resolve() == dirs["new"]
+    assert events == [
+        ("restart", "pm-host@green.service"),
+        ("verify_slot", "green", dirs["new"].name),
+        ("enable", "pm-host@green.service"),
+        ("reload", "caddy.service"),
+        ("verify_public", dirs["new"].name),
+        ("disable", "pm-host@blue.service"),
+        ("stop", "pm-host@blue.service"),
+    ]
 
 
 @linux
@@ -2470,8 +2556,10 @@ def test_blue_green_post_cutover_failure_verifies_old_and_traffic_before_stoppin
     idx_old_loopback = events.index(("verify_slot", "blue", dirs["old"].name))
     idx_rollback_reload = len(events) - 1 - events[::-1].index(("reload", "caddy.service"))
     idx_public_restored = events.index(("verify_public_runtime", dirs["old"].name))
+    idx_disable_green = events.index(("disable", "pm-host@green.service"))
     idx_stop_green = events.index(("stop", "pm-host@green.service"))
     assert idx_active_check < idx_old_loopback < idx_rollback_reload < idx_public_restored < idx_stop_green
+    assert idx_public_restored < idx_disable_green < idx_stop_green
 
     # Reboot state matches restored blue slot (even when failure happened after enabling green).
     assert enabled_units == {"pm-host@blue.service"}
@@ -2490,6 +2578,7 @@ def test_blue_green_unconfirmed_rollback_keeps_standby_alive_and_linked(
     """If rollback cannot confirm traffic returned to the old slot, keep standby running to avoid 502."""
     dirs = _setup_blue_green(tmp_path, monkeypatch, active_slot="blue")
     events = []
+    enabled_units = {"pm-host@blue.service"}
     reload_count = 0
 
     def run(cmd, check=False, **_kw):
@@ -2499,6 +2588,10 @@ def test_blue_green_unconfirmed_rollback_keeps_standby_alive_and_linked(
             reload_count += 1
             if rollback_failure == "second_reload_fails" and reload_count == 2:
                 raise subprocess.CalledProcessError(1, cmd)
+        elif cmd[1] == "enable":
+            enabled_units.add(cmd[2])
+        elif cmd[1] == "disable":
+            enabled_units.discard(cmd[2])
         return subprocess.CompletedProcess(cmd, 0)
 
     def verify_slot(target, slot):
@@ -2527,6 +2620,7 @@ def test_blue_green_unconfirmed_rollback_keeps_standby_alive_and_linked(
     assert ("stop", "pm-host@blue.service") not in events
     assert (tmp_path / "host-green").resolve() == dirs["new"]
     assert (tmp_path / receive.HOST_UPSTREAM_FILE).read_text() == "reverse_proxy 127.0.0.1:8789\n"
+    assert "pm-host@green.service" in enabled_units
     if rollback_failure == "old_slot_unhealthy":
         # Never even attempted second reload when old slot was unhealthy.
         assert reload_count == 1
