@@ -65,6 +65,26 @@ class HealthTests(unittest.TestCase):
     def test_healthy_release_independent_of_main(self):
         self.assertNotIn("warning", self.run_check(0))
 
+    def test_css_and_preload_cannot_replace_an_entry_script(self):
+        css = b'<link rel="stylesheet" href="/assets/app-abcD1234.css">'
+        preload = b'<link rel="modulepreload" href="/assets/app-QbyA-def.js">'
+        for page in (css, preload, css + preload):
+            with self.subTest(page=page):
+                self.responses["/"] = (200, "text/html", page)
+                self.assertIn("no hashed JS entry script", self.run_check())
+
+    def test_modulepreload_cannot_mask_missing_entry_or_other_assets(self):
+        preload = b'<link rel="modulepreload" href="/assets/vendor-11223344.js">'
+        entry = b'<script type="module" src="/assets/main-44332211.js"></script>'
+        self.responses["/assets/vendor-11223344.js"] = (200, "application/javascript", b"export {}")
+        self.responses["/assets/main-44332211.js"] = (200, "text/javascript", b"export default 2")
+        self.responses["/"] = (200, "text/html", preload + self.responses["/"][2] + entry)
+        for path in ("/assets/main-44332211.js", "/assets/vendor-11223344.js", "/assets/app-abcD1234.css"):
+            with self.subTest(path=path), patch.dict(self.responses, {path: (404, "text/plain", b"")}):
+                self.assertIn(f"HTTP 404 at {path}", self.run_check())
+        with patch.object(health, "MAX_ENTRY_ASSETS", 3):
+            self.assertIn("too many hashed homepage assets", self.run_check())
+
     def test_tag_commit_and_receipt_must_match(self):
         self.commit = "d" * 40
         self.assertIn("tag", self.run_check())

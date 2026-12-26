@@ -15,6 +15,7 @@ REPO = "ProofMesh-org/ProofMesh"
 HOST = "proofmesh.goldbach.tech"
 MISSING = "/assets/proofmesh-health-probe-00000000.js"
 LIMIT = 16 * 1024 * 1024
+MAX_ENTRY_ASSETS = 32
 SHA = re.compile(r"[0-9a-f]{40}")
 ASSET = re.compile(r"(?:\./|/)?assets/[A-Za-z0-9_][\w.-]*-[A-Za-z0-9_-]{8}\.(js|css)", re.ASCII)
 
@@ -133,15 +134,20 @@ def check_client(receipt):
 class EntryAssets(HTMLParser):
     def __init__(self):
         super().__init__()
-        self.paths = {}
+        self.scripts = set()
+        self.links = set()
 
     def handle_starttag(self, tag, attrs):
         if tag not in ("script", "link"):
             return
         value = dict(attrs).get("src" if tag == "script" else "href")
         match = ASSET.fullmatch(value or "")
-        if match:
-            self.paths.setdefault(match[1], "/" + value.lstrip("./"))
+        if not match or (tag == "script" and match[1] != "js"):
+            return
+        path = "/" + value.lstrip("./")
+        # Prioritize executable entries regardless of link order. Reused URLs need one GET.
+        (self.scripts if tag == "script" else self.links).add(path)
+        require(len(self.scripts | self.links) <= MAX_ENTRY_ASSETS, "too many hashed homepage assets")
 
 
 def is_html(mime, body):
@@ -152,9 +158,9 @@ def check_web(receipt):
     parser = EntryAssets()
     parser.feed(get("/", "text/html").decode("utf-8", "replace"))
     parser.close()
-    require(parser.paths, "no hashed JS or CSS in homepage")
-    for kind, path in parser.paths.items():
-        allowed = ("text/css",) if kind == "css" else ("application/javascript", "text/javascript")
+    require(parser.scripts, "no hashed JS entry script in homepage")
+    for path in sorted(parser.scripts) + sorted(parser.links - parser.scripts):
+        allowed = ("text/css",) if path.endswith(".css") else ("application/javascript", "text/javascript")
         body = get(path, *allowed)
         require(not is_html("", body), f"HTML instead of asset at {path}")
 
