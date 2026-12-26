@@ -65,7 +65,10 @@ impl Fixture {
     }
 
     fn simple() -> Self {
-        Self::new(TierConfig::default(), &StaticTokenConfig::default())
+        Self::new(
+            TierConfig::new(crate::live::tiers::test_snapshot()),
+            &StaticTokenConfig::default(),
+        )
     }
 
     fn session(member: &str, role: &str) -> McpSession {
@@ -430,6 +433,7 @@ async fn snapshots_views_privacy_and_etag_semantics_hold() {
     let tiers = TierConfig {
         tier_overrides: Vec::new(),
         member_tier_overrides: member_overrides,
+        ..Default::default()
     };
     let secret_cfg = StaticTokenConfig {
         public_dashboard: true,

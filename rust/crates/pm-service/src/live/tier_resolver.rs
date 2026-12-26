@@ -16,17 +16,31 @@ pub struct TierSnapshot {
 }
 
 impl TierSnapshot {
+    pub fn models(&self) -> &[pm_data::ModelTierRow] {
+        &self.config.directory.models
+    }
+
     /// Build derived data off the request executor and outside the write lock.
     pub fn prepare(config: TierConfig) -> Self {
         let global = &config.tier_overrides;
         let members = &config.member_tier_overrides;
         // Ordered vectors and a BTreeMap give deterministic, unambiguous input.
-        let bytes = serde_json::to_vec(&(global, members)).expect("tier strings serialize");
+        let bytes = serde_json::to_vec(&(global, members, &config.directory.models))
+            .expect("tier strings serialize");
         Self {
-            summary: summary(global),
+            summary: summary(&config),
             version: 1,
             digest: hex::encode(Sha256::digest(bytes)),
-            global_rule_count: global.len(),
+            global_rule_count: global.len()
+                + config
+                    .directory
+                    .models
+                    .iter()
+                    .filter(|m| {
+                        matches!(m.source.as_str(), "override" | "routing_override")
+                            && !global.iter().any(|(id, _)| id == &m.model_id)
+                    })
+                    .count(),
             member_rule_count: members.values().map(Vec::len).sum(),
             member_count: members.len(),
             config,

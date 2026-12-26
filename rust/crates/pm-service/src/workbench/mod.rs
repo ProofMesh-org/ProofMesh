@@ -629,10 +629,23 @@ impl<R: TaskRepository + ClusterRepository> WorkbenchService<R> {
         query: &crate::dispatch::DispatchQuery,
         backend: &str,
     ) -> Result<Value, DomainError> {
+        self.dispatch_queue_for_snapshot(auth, now, query, backend, &self.tier_snapshot())
+            .await
+    }
+
+    /// The host pins the generation before selecting a member-specific
+    /// singleflight key. A concurrent reload must not change that decision.
+    pub async fn dispatch_queue_for_snapshot(
+        &self,
+        auth: &AuthContext,
+        now: f64,
+        query: &crate::dispatch::DispatchQuery,
+        backend: &str,
+        tier_snapshot: &TierSnapshot,
+    ) -> Result<Value, DomainError> {
         auth.authorize(ReadRoute::DispatchQueue)?;
-        let tier_snapshot = self.tier_snapshot();
         let (tier, bundles) = self
-            .dispatch_inputs(auth, now, query, backend, true, &tier_snapshot)
+            .dispatch_inputs(auth, now, query, backend, true, tier_snapshot)
             .await?;
         Ok(crate::dispatch::build_dispatch_queue(
             &bundles,

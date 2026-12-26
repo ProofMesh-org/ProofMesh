@@ -1,6 +1,7 @@
 mod admin_node_pg;
 mod github_account_pg;
 mod live_singleflight;
+mod model_tiers_pg;
 mod presence_pg;
 mod tier_reload_pg;
 mod verifiers_admin_pg;

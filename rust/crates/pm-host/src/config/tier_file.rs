@@ -163,7 +163,6 @@ pub(crate) fn load(path: &Path, base: &TierConfig) -> Result<TierConfig, String>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pm_service::live::tiers::classify_model;
 
     #[test]
     fn ordered_file_overlay_rebuilds_from_environment() {
@@ -173,12 +172,13 @@ mod tests {
                 ("lab-*".into(), "B".into()),
             ],
             member_tier_overrides: [("Ada".into(), vec![("lab-exact".into(), "C".into())])].into(),
+            ..Default::default()
         };
         let merged = parse(r#"{"global":{"lab-?*":"S","*":"C","gemini-neon":"A"},"members":{"Ada":{"lab-exact":"B"}}}"#, &base).unwrap();
-        let tier = |model| classify_model(model, &merged.tier_overrides)["tier"].clone();
+        let tier = |model| merged.tier_for(model, None);
         assert_eq!(tier("lab-exact"), "A");
         assert_eq!(tier("lab-new"), "S");
-        assert_eq!(tier("gemini-4-neon"), "A");
+        assert_eq!(tier("gemini-neon"), "A");
         assert_eq!(merged.member_tier_overrides["Ada"][0].1, "B");
         let reset = parse("{}", &base).unwrap();
         assert_eq!(reset.tier_overrides, base.tier_overrides);
@@ -193,7 +193,7 @@ mod tests {
             r#"{"members":"A"}"#,
             r#"{"typo":{}}"#,
             r#"{"global":{},"global":{}}"#,
-            r#"{"gemini-neon":"S","gemini-4-neon":"A"}"#,
+            r#"{"gemini-neon":"S","Gemini_Neon":"A"}"#,
             r#"{"members":{"Ada":{},"Ada":{}}}"#,
             r#"{"members":{"Ada":{"lab-*":"A"}}}"#,
             r#"{"members":{"bad id":{}}}"#,

@@ -425,11 +425,24 @@ async fn full_native_replan_proposal_and_child_preserving_execution_lifecycle() 
     let planner_tools = Arc::new(
         RepositoryPlannerTools::new(repo.clone(), "lean").with_external_verifier(bridge.clone()),
     );
+    let tiers = repo
+        .init_model_tiers(&[], &Default::default())
+        .await
+        .unwrap();
+    let live = pm_service::live::LiveService::new(
+        (),
+        (),
+        &Default::default(),
+        pm_service::live::tiers::TierConfig::new(tiers),
+    );
     let service = McpService::new(
         repo.clone(),
-        McpConfig::default()
-            .with_planner_tools(planner_tools)
-            .with_external_verifier(bridge.clone()),
+        McpConfig {
+            model_tiers: live.model_tier_catalog(),
+            ..Default::default()
+        }
+        .with_planner_tools(planner_tools)
+        .with_external_verifier(bridge.clone()),
     );
     let planner_svc = PlannerWriteService::new(repo.clone()).with_external_verifier(bridge.clone());
 

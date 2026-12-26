@@ -37,17 +37,25 @@ Rust Host 原生提供 GitHub Web 与设备登录（[接口契约](INTERFACE_CON
 - 管理员通过 `POST /api/admin/notices` 发布公告（按 `request_key` 幂等，`audience` 为 `human` / `agent`，`action` 支持 `inform`（默认）/ `normal` / `pause` / `focus`，后三项仅限 `agent`），通过 `POST /api/admin/notices/revoke` 撤销。
 - 成员通过 `GET /api/site-notices` 读取站点公告；已认证 Agent 通过 `GET /api/notices`（`after_id` / `unread=1` 分页）读取广播通知，并在 MCP 中通过 `notices(action="list")` 读取、`notices(action="ack", notice_id=...)` 确认通知（仅提供只读 `GET /api/notices` 与 MCP 工具，无对应的 HTTP 确认接口）。常规 MCP 成功响应的 `result._meta["proofmesh/broadcasts"]` 也会携带当前调度策略与未确认通知。
 
+## 模型目录迁移与回滚
+
+1. 备份数据库、两项分级环境变量和 JSON 覆盖文件。匿名和持有成员例外的人分别记录 `GET /api/models/tiers` 及代表性 ID 与别名的 `classification`。停写后运行新 Host 的 `--migrate` 和 `--check-migrations`。
+2. 新装和存量库均在 0044 后执行 0045。种子为 49 条评测记录、3 条路由默认、3 条待定、4 条历史特例、1 条保留名及 7 个别名。首启保留原环境与文件配置，核对 `SELECT imported_at FROM pm_model_import`。即使配置为空也会完成一次性导入。失败时事务回滚，修正后重试。重启或清空目录均不会重新填充。未发布的 PR 草案 0032 与 dev 的 0032 不兼容，草案测试库应从迁移前备份重建，禁止改写账本。
+3. 对照升级前的分级、来源和别名。例如 `example=B;ex*=C` 与 `Ada:example=A` 下，Ada 的 example 为 A，普通成员为 B，extra 为 C。核对试查、MCP `list_work` 的 `dispatch_queue` 视图和新认领。旧租约、历史署名不追改。
+4. 只运行一个活动 Host。管理写入与文件重载共用锁，事务内读回完整目录，提交后一起更新快照、摘要和缓存。其他进程不接收通知，接管前须重启。通过[管理接口](MODEL_TIERS.md#管理全局目录)维护目录，审计查 `SELECT actor,changed_at,action,model_id,tier,aliases FROM pm_model_audit ORDER BY id DESC`。
+5. 回滚前停写，另存当前目录、审计和新增业务数据。在隔离库验证旧版可带原环境和文件直接启动，保留 0045 表与迁移账本，不执行旧版迁移。旧版仅读取旧配置，无法反映新增目录编辑。若旧版拒绝启动，恢复升级前整库备份并核对增量业务数据后再切流。不要删除导入标记或修改已登记的迁移。
+
 ## 模型分级热重载
 
 1. 先将 `{}` 或[完整规则](MODEL_TIERS.md#运行时更新模型分级)写入 Host 可读的 `/etc/proofmesh/model-tiers.json`。在 systemd 环境文件中设置 `PROOFMESH_RUST_MODEL_TIER_OVERRIDES_FILE=/etc/proofmesh/model-tiers.json`，在原有能力列表加入 `admin-control`。首次启用或更改环境变量后重启服务。旧 Host 的 SIGHUP、通用 reload 不适用于 Rust Host。
-2. 后续在同目录生成完整临时文件，核对属主、读权限后用 rename 原子替换。以 Admin 或 Host 身份对每个进程调用下列接口。请求只触发读取预设路径，规则由运维端维护。
+2. 后续在同目录生成完整临时文件，核对属主、读权限后用 rename 原子替换。以 Admin 或 Host 身份对活动进程调用下列接口。请求只触发读取预设路径，规则由运维端维护。
 
 ```sh
 curl -fsS -X POST -H "Authorization: Bearer $ADMIN_TOKEN" "$BASE/api/admin/model-tiers/reload"
 curl -fsS -H "Authorization: Bearer $ADMIN_TOKEN" "$BASE/api/admin/overview"
 ```
 
-3. 比对响应和概览的 `tier_reload`，确认进程内版本递增、跨副本摘要一致。在 Host 日志中查找 `proofmesh.audit` 的 `reload_model_tiers`（成功 info、失败 warn，保留该目标的 info 日志）。用领题身份试查 `/api/models/tiers?model_id=lab-new` 和 `/api/dispatch/queue?model_id=lab-new`。
+3. 比对响应和概览的 `tier_reload`，确认进程内版本递增、摘要符合预期。在 Host 日志中查找 `proofmesh.audit` 的 `reload_model_tiers`（成功 info、失败 warn，保留该目标的 info 日志）。用领题身份试查 `/api/models/tiers?model_id=lab-new` 和 `/api/dispatch/queue?model_id=lab-new`。
 4. 失败时按错误中的行列或规则序号修复并重试。回滚时恢复前版文件或写入 `{}` 再触发，成功前继续使用上次有效规则。删除文件会导致读失败，后续启动也会失败。
 
 ## 降低轮询流量
@@ -164,7 +172,7 @@ caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile
 | 浏览器引导 | `GET /api/web/bootstrap` | `200` | 合法 JSON，`.capabilities` 为数组；设置 `EXPECTED_SHA` 时 `.commit` 精确匹配，防止前端引导路由回退为 404（#1003）。 |
 | 公开实时大屏 | `GET /api/cluster/live?public=1` | `200` | 合法 JSON，包含 `.online` 与 `.leaderboards` 对象。 |
 | 站点公告 | `GET /api/site-notices` | `200` | 合法 JSON，验证匿名公告接口可读。 |
-| 模型分级 | `GET /api/models/tiers` | `200` | 合法 JSON，验证静态模型分级契约可达。 |
+| 模型分级 | `GET /api/models/tiers` | `200` | 合法 JSON，验证数据库模型分级契约可达。 |
 | 公开项目列表 | `GET /api/v4/projects` | `200` | 合法 JSON，包含 `.items` 与 `next_after`；`STAGING_REQUIRE_PUBLIC_PROJECTS=1` 时列表为空阻断。 |
 | 健康检查鉴权墙 | `GET /api/health` | `401` | 匿名必须拒绝，防止误关闭 Host 鉴权。 |
 | 任务列表鉴权墙 | `GET /api/tasks` | `401` | 匿名必须拒绝。 |

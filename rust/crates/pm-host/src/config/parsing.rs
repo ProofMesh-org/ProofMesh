@@ -7,7 +7,7 @@ use std::fmt;
 use pm_domain::{RuntimeEndpoints, RuntimeInfo, HOST_VERSION, SERVICE_NAME};
 use pm_router::{RouteGroup, TrafficConfig, TrafficMode};
 use pm_service::auth::{StaticMember, StaticTokenConfig};
-pub(crate) use pm_service::live::tiers::{canonical_model_name, override_pattern, TierRules};
+use pm_service::live::tiers::{normalize_model_form, TierRules};
 use serde_json::Value;
 
 use super::{HostConfig, StaticMemberToken};
@@ -414,7 +414,7 @@ pub(crate) fn valid_member_id(value: &str) -> bool {
 }
 
 pub(super) fn validate_rule(pattern: &str, tier: &str) -> Result<(String, String), &'static str> {
-    let pattern = override_pattern(pattern.trim());
+    let pattern = normalize_model_form(pattern.trim());
     let tier = tier.trim();
     if !matches!(tier, "S" | "A" | "B" | "C") {
         return Err("tier must be S, A, B or C");
@@ -422,16 +422,13 @@ pub(super) fn validate_rule(pattern: &str, tier: &str) -> Result<(String, String
     if !valid_override_pattern(&pattern) {
         return Err("invalid model pattern");
     }
-    if !pattern.contains(['*', '?']) && canonical_model_name(&pattern) != pattern {
-        return Err("not a canonical model name; drop the effort suffix");
-    }
     Ok((pattern, tier.to_owned()))
 }
 
 /// `PROOFMESH_RUST_TIER_OVERRIDES` format: `pattern=tier;pattern=tier`.
 ///
-/// Mirrors `model_tiers.validate_tier_overrides`: canonical keys, `S/A/B/C`
-/// tiers, no duplicates, and exact keys must already be canonical.
+/// Normalize and check syntax here. The initial PostgreSQL import resolves
+/// aliases, checks effort suffixes and rejects duplicate canonical keys.
 pub(crate) fn parse_tier_rules(
     raw: &str,
     source: &str,
@@ -439,7 +436,7 @@ pub(crate) fn parse_tier_rules(
 ) -> Result<TierRules, String> {
     if raw.trim().is_empty() {
         return Err(format!(
-            "{source} is empty; omit it to keep the built-in catalogue"
+            "{source} is empty; omit it to keep the database catalogue"
         ));
     }
     let mut rules: TierRules = Vec::new();
@@ -461,7 +458,7 @@ pub(crate) fn parse_tier_rules(
     }
     if rules.is_empty() {
         return Err(format!(
-            "{source} has no rules; remove it to keep the built-in catalogue"
+            "{source} has no rules; remove it to keep the database catalogue"
         ));
     }
     Ok(rules)

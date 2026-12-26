@@ -3,7 +3,7 @@
 #[path = "contribution_impact.rs"]
 mod impact;
 
-use super::{decimal_round as round, tiers::classify_model};
+use super::{decimal_round as round, tiers::TierConfig};
 use impact::proof_impact;
 use pm_domain::{canonical_member, ContributionInputs, DomainError};
 use serde_json::{json, Value};
@@ -172,7 +172,7 @@ fn research_kind(kind: &str) -> bool {
 pub(super) fn aggregate(
     input: &ContributionInputs,
     online: &BTreeSet<String>,
-    tiers: &[(String, String)],
+    tiers: &TierConfig,
     boards: Boards,
 ) -> Result<Report, DomainError> {
     let mut groups = Groups::default();
@@ -334,7 +334,7 @@ pub(super) fn aggregate(
         .into_iter()
         .map(|(name, counts)| {
             let mut row = counts.breakdown();
-            row["model_tier"] = classify_model(&name, tiers)["tier"].clone();
+            row["model_tier"] = json!(tiers.tier_for(&name, None));
             row["model_id"] = json!(name);
             row
         })
@@ -384,7 +384,10 @@ mod tests {
         aggregate(
             inputs,
             &BTreeSet::from(["A".to_owned()]),
-            &[("model".into(), "S".into())],
+            &TierConfig {
+                tier_overrides: vec![("model".into(), "S".into())],
+                ..Default::default()
+            },
             Boards::Full,
         )
         .unwrap()
@@ -396,7 +399,7 @@ mod tests {
             ..Default::default()
         };
         let online = BTreeSet::from(["PrivateHandle".to_owned()]);
-        let view = |boards| aggregate(&raw, &online, &[], boards).unwrap();
+        let view = |boards| aggregate(&raw, &online, &TierConfig::default(), boards).unwrap();
         let full = view(Boards::Full);
         let public = view(Boards::Public);
         assert_eq!(full.leaderboards["members"][0]["member"], "PrivateHandle");

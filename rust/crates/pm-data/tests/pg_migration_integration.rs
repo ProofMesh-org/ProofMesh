@@ -14,6 +14,8 @@ use pm_data::{
 };
 use sqlx::Row;
 
+#[path = "common/model_tiers.rs"]
+mod model_tiers;
 #[path = "common/test_schema.rs"]
 mod test_schema;
 
@@ -295,6 +297,7 @@ async fn run_contract(
     assert!(second.adopted_versions.is_empty());
     assert_eq!(second.highest_version, latest);
     assert!(second.baseline_recorded);
+    model_tiers::check(&pool, bundle).await;
     for retired in [
         "verification_jobs",
         "patrol_candidates",

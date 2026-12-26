@@ -44,22 +44,23 @@ async fn build_with_github(
             // Shared in-memory MCP presence TTL tracker (#1093): MCP heartbeats
             // and live dashboard snapshots observe the same map without PG writes.
             let presence_tracker = Arc::new(pm_service::presence::PresenceTracker::default());
-            let base_tier_config = TierConfig {
-                tier_overrides: config.tier_overrides.clone(),
-                member_tier_overrides: config.member_tier_overrides.clone(),
-            };
-            let (tiers, tier_reload) = match config.tier_overrides_file.clone() {
-                Some(path) => {
-                    let tiers = tier_file::load(&path, &base_tier_config)?;
-                    let reload = Arc::new(ModelTierReload {
-                        base: base_tier_config,
-                        path,
-                        lock: tokio::sync::Mutex::new(()),
-                    });
-                    (tiers, Some(reload))
-                }
-                None => (base_tier_config, None),
-            };
+            let file = config
+                .tier_overrides_file
+                .as_ref()
+                .map(|path| tier_file::load(path, &TierConfig::default()))
+                .transpose()?
+                .unwrap_or_default();
+            let tiers = TierConfig::new(
+                repositories
+                    .init_model_tiers_with_file(
+                        &config.tier_overrides,
+                        &config.member_tier_overrides,
+                        &file.tier_overrides,
+                        &file.member_tier_overrides,
+                    )
+                    .await
+                    .map_err(|e| format!("failed to initialize model tiers: {e}"))?,
+            );
             let override_members: BTreeSet<String> =
                 tiers.member_tier_overrides.keys().cloned().collect();
             let mut registry =
@@ -95,26 +96,31 @@ async fn build_with_github(
                 repositories.clone(),
                 config.planner_can_create_tasks,
             ));
-            let host_settings: Arc<dyn SettingsControlService> =
-                Arc::new(HostSettingsService::new(operator_settings.clone()));
             let member_overrides = Arc::new(MemberOverrideIndex::new(
                 registry.live.tier_snapshot().digest.clone(),
                 override_members,
             ));
-            let read = Arc::new(
-                RegistryService::new(
-                    registry.clone(),
-                    config.public_live_cache,
-                    HealthExtras {
-                        l1_sandbox: config.l1_sandbox.clone(),
-                        unsafe_host_l1: config.unsafe_host_l1,
-                        metacognition: config.metacognition,
-                    },
-                )
-                .with_settings(host_settings.clone())
-                .with_member_overrides(member_overrides)
-                .with_private_live_cache_ttl(config.private_live_cache),
-            );
+            let read = RegistryService::new(
+                registry.clone(),
+                config.public_live_cache,
+                HealthExtras {
+                    l1_sandbox: config.l1_sandbox.clone(),
+                    unsafe_host_l1: config.unsafe_host_l1,
+                    metacognition: config.metacognition,
+                },
+            )
+            .with_member_overrides(member_overrides)
+            .with_private_live_cache_ttl(config.private_live_cache);
+            let catalog = Arc::new(CatalogWriter::new(repositories.clone(), &read));
+            let tier_reload = config.tier_overrides_file.clone().map(|path| {
+                Arc::new(ModelTierReload {
+                    catalog: catalog.clone(),
+                    path,
+                })
+            });
+            let host_settings: Arc<dyn SettingsControlService> =
+                Arc::new(HostSettingsService::new(operator_settings.clone(), catalog));
+            let read = Arc::new(read.with_settings(host_settings.clone()));
 
             let verifier_bridge = match config.external_verifier.clone() {
                 Some(ext_cfg) => {
@@ -307,8 +313,6 @@ async fn build_with_github(
                 read.public_live_cache.clone(),
                 read.leaderboard_cache.clone(),
                 read.live_coalescer.clone(),
-                read.dispatch_coalescer.clone(),
-                read.member_overrides.clone(),
                 tier_reload,
             ));
             let runner_routes = pm_service::verifier::lanes::runner::RunnerRoutes::from_config(

@@ -13,7 +13,7 @@ use pm_domain::{
 };
 use serde_json::{json, Value};
 
-use crate::live::tiers::{canonical_model_name, normalize_model_id, tier_rank, TierConfig};
+use crate::live::tiers::{normalize_model_form, normalize_model_id, tier_rank, TierConfig};
 use crate::workbench::ImportEvidence;
 
 /// Retired `attribution.MODEL_ID` character set: a leading alphanumeric,
@@ -42,7 +42,7 @@ pub fn infer_model_family(model_id: &str, explicit_family: &str) -> Result<Strin
         }
         return Ok(explicit_family.to_string());
     }
-    let name = canonical_model_name(model_id).to_lowercase();
+    let name = normalize_model_form(model_id).to_lowercase();
     let name = name.rsplit('/').next().unwrap_or(name.as_str()).to_string();
     let bytes = name.as_bytes();
     if bytes.len() >= 2
@@ -228,7 +228,11 @@ impl DispatchQuery {
             ));
         }
         let family = model_family.unwrap_or("unknown").trim().to_lowercase();
-        let model_family = infer_model_family(&canonical_model_name(&model_id), &family)?;
+        // Keep automatic inference pending until we pin the catalog for ranking.
+        if family != "unknown" && !valid_model_id(&family) {
+            return Err(DomainError::BadRequest("invalid model_family".into()));
+        }
+        let model_family = family;
         Ok(Self {
             model_family,
             model_id,
@@ -483,6 +487,12 @@ fn rank_dispatch<'a>(
     mut preview: Option<&mut DispatchPreview>,
 ) -> Vec<RankedNode<'a>> {
     let mut ranked = Vec::new();
+    let family = if query.model_family == "unknown" {
+        let canonical = tiers.canonical(&query.model_id, &tiers.tier_overrides);
+        infer_model_family(&canonical, "unknown").expect("automatic family inference cannot fail")
+    } else {
+        query.model_family.clone()
+    };
     let skeleton_caller = matches!(caller_tier, "C" | "U");
 
     for bundle in bundles {
@@ -660,7 +670,7 @@ fn rank_dispatch<'a>(
             }
             let diversity = if node_families.is_empty() {
                 1
-            } else if node_families.contains(&query.model_family) {
+            } else if node_families.contains(&family) {
                 0
             } else {
                 2

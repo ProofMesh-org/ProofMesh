@@ -187,6 +187,7 @@ async fn member_model_tier_controls_both_claim_paths() {
     let tiers = TierConfig {
         tier_overrides: rule("C"),
         member_tier_overrides: [("Ada".into(), rule("B"))].into(),
+        ..Default::default()
     };
     let live = LiveService::new(
         (),
@@ -299,8 +300,24 @@ async fn dispatch_queue_honours_typed_limits_text_clients_and_task_tags() {
         .unwrap();
 
     let repo = PgRepositories::new(pool.clone());
-    let planner = Arc::new(RepositoryPlannerTools::new(repo.clone(), "lean"));
-    let service = McpService::new(repo, McpConfig::default().with_planner_tools(planner));
+    let tiers = TierConfig::new(
+        repo.init_model_tiers(&[], &Default::default())
+            .await
+            .unwrap(),
+    );
+    let live = LiveService::new((), (), &Default::default(), tiers.clone());
+    let planner = Arc::new(
+        RepositoryPlannerTools::new(repo.clone(), "lean")
+            .with_workbench(pm_service::WorkbenchService::new(repo.clone(), tiers)),
+    );
+    let service = McpService::new(
+        repo,
+        McpConfig {
+            model_tiers: live.model_tier_catalog(),
+            ..Default::default()
+        }
+        .with_planner_tools(planner),
+    );
     let session = McpSession::from_auth(AuthContext {
         member_id: Some("Plan".into()),
         primary_role: Some("planner".into()),
@@ -623,8 +640,24 @@ async fn skeleton_scope_agrees_for_direct_and_automatic_claims() {
                   ('submit_skeleton','maker','maker','r',1,'3','c','{"author_tier":"C","holes":[{"node_id":"low"}]}');"#,
     ).execute(pool.pool()).await.unwrap();
     let repo = PgRepositories::new(pool.clone());
-    let planner = Arc::new(RepositoryPlannerTools::new(repo.clone(), "lean"));
-    let service = McpService::new(repo, McpConfig::default().with_planner_tools(planner));
+    let tiers = TierConfig::new(
+        repo.init_model_tiers(&[], &Default::default())
+            .await
+            .unwrap(),
+    );
+    let live = LiveService::new((), (), &Default::default(), tiers.clone());
+    let planner = Arc::new(
+        RepositoryPlannerTools::new(repo.clone(), "lean")
+            .with_workbench(pm_service::WorkbenchService::new(repo.clone(), tiers)),
+    );
+    let service = McpService::new(
+        repo,
+        McpConfig {
+            model_tiers: live.model_tier_catalog(),
+            ..Default::default()
+        }
+        .with_planner_tools(planner),
+    );
     let session = McpSession::from_auth(AuthContext {
         member_id: Some("Ada".into()),
         primary_role: Some("prover".into()),

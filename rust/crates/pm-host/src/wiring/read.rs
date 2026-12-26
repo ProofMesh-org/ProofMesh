@@ -395,9 +395,13 @@ where
             .dispatch_coalescer
             .get_or_load(
                 key,
-                self.registry
-                    .workbench
-                    .dispatch_queue(load_auth, now, query, &backend),
+                self.registry.workbench.dispatch_queue_for_snapshot(
+                    load_auth,
+                    now,
+                    query,
+                    &backend,
+                    &tier_snapshot,
+                ),
             )
             .await?;
         Ok(payload)

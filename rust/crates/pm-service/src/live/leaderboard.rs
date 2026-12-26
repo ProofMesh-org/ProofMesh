@@ -93,7 +93,7 @@ pub(crate) async fn leaderboard_with_context<R: ClusterRepository>(
     let report = aggregate(
         &raw.contributions,
         &online_keys,
-        &tier_snapshot.config.tier_overrides,
+        &tier_snapshot.config,
         Boards::Full,
     )?;
     let leaderboards = report.leaderboards;

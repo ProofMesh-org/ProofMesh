@@ -315,6 +315,24 @@ pub trait PlannerControlService: Send + Sync {
 /// free of `pm-data`.
 #[async_trait]
 pub trait SettingsControlService: Send + Sync {
+    fn admin_model_tiers(&self) -> Value;
+
+    async fn put_model_tier(
+        &self,
+        actor: &str,
+        model_id: String,
+        tier: String,
+        aliases: Vec<String>,
+        version: String,
+    ) -> Result<Value, DomainError>;
+
+    async fn delete_model_tier(
+        &self,
+        actor: &str,
+        model_id: String,
+        version: String,
+    ) -> Result<(), DomainError>;
+
     async fn list_settings(&self) -> Result<BTreeMap<String, AdminSetting>, DomainError>;
 
     async fn set(

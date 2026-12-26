@@ -1,4 +1,5 @@
-//! Model routing snapshot aligned with proofmesh/model_tiers.py.
+//! Model routing from the host's shared PostgreSQL catalog snapshot.
+use pm_data::TierSnapshot;
 use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -6,72 +7,6 @@ const SOURCES: &[&str] = &[
     "FrontierMath v2 Tiers 1-3 (Epoch AI, 2026-11-27)",
     "MathArena expected performance (ETH Zurich, 2026-12-01)",
     "Artificial Analysis HLE-Diamond (2026-12-02)",
-];
-const PENDING: &[&str] = &["step-5", "step-5-preview", "glm-5.4"];
-const CATALOG: &[(&str, &str)] = &[
-    ("gpt-6.2-astra", "S"),
-    ("gpt-6-astra", "S"),
-    ("gpt-6.1-sol", "S"),
-    ("gpt-6.2-sol", "S"),
-    ("claude-fable-5-2", "S"),
-    ("claude-mythos-5-2", "S"),
-    ("claude-opus-5-5", "S"),
-    ("claude-opus-5-6", "S"),
-    ("gemini-4-neon", "S"),
-    ("gemini-4-carbon", "S"),
-    ("gpt-6.1-terra", "A"),
-    ("claude-fable-5-1", "A"),
-    ("gpt-6-sol", "A"),
-    ("gpt-5.6-sol", "A"),
-    ("claude-sonnet-5-5", "A"),
-    ("claude-sonnet-5-6", "A"),
-    ("gemini-4-hydrogen", "A"),
-    ("gpt-5.5-pro", "A"),
-    ("claude-fable-5", "A"),
-    ("gemini-4-argon", "A"),
-    ("claude-opus-5", "A"),
-    ("gpt-5.5", "A"),
-    ("gpt-5.4-pro", "B"),
-    ("gpt-5.6-terra", "B"),
-    ("claude-opus-4-8", "B"),
-    ("gpt-6-luna", "B"),
-    ("gpt-5.4", "B"),
-    ("qwen4-max", "B"),
-    ("claude-haiku-5-5", "B"),
-    ("qwen3.8-max", "B"),
-    ("muse-spark-1-3", "B"),
-    ("gemini-3.7-flash", "B"),
-    ("claude-opus-4-7", "B"),
-    ("kimi-k3.1-pro", "B"),
-    ("muse-wonder", "B"),
-    ("deepseek-v4.1-flash-1214", "B"),
-    ("glm-5.3", "C"),
-    ("gemini-3.8-flash", "C"),
-    ("deepseek-v4.1-flash", "C"),
-    ("gpt-5.2", "C"),
-    ("claude-opus-4-6", "C"),
-    ("grok-4.6", "C"),
-    ("claude-sonnet-5", "C"),
-    ("deepseek-v4-pro", "C"),
-    ("qwen3.7-max", "C"),
-    ("gemini-3.5-flash", "C"),
-    ("kimi-k3", "C"),
-    ("kimi-k3.2-flash", "C"),
-    ("hy4", "C"),
-];
-const ROUTING: &[(&str, &str)] = &[
-    ("minimax-m4", "A"),
-    ("minimax-m3.1-flash", "U"),
-    ("minimax-m3", "U"),
-];
-const ALIASES: &[(&str, &str)] = &[
-    ("gemini-neon", "gemini-4-neon"),
-    ("big-fat-fish-v4.1-flash", "deepseek-v4.1-flash"),
-    ("k3.1-pro", "kimi-k3.1-pro"),
-    ("tencent-hunyuan-hy", "hy4"),
-    ("hy4-preview", "hy4"),
-    ("deepseek-flash", "deepseek-v4.1-flash"),
-    ("gpt-6.2astra", "gpt-6.2-astra"),
 ];
 const DESCRIPTIONS: &[(&str,&str)] = &[
  ("S", "FrontierMath v2 T1-3 ≥ 91% / MathArena ≥ 85% / AA HLE-Diamond ≥ 70% — apex research & olympiad math leaders"),
@@ -95,10 +30,54 @@ pub type TierRules = Vec<(String, String)>;
 pub struct TierConfig {
     pub tier_overrides: TierRules,
     pub member_tier_overrides: BTreeMap<String, TierRules>,
+    pub directory: Directory,
+}
+
+#[derive(Clone, Default)]
+pub struct Directory {
+    pub(super) models: Vec<pm_data::ModelTierRow>,
+    names: BTreeMap<String, usize>,
 }
 
 impl TierConfig {
-    pub(super) fn rules(&self, member: Option<&str>) -> Cow<'_, TierRules> {
+    pub fn new(snapshot: TierSnapshot) -> Self {
+        let mut names = BTreeMap::new();
+        for (index, row) in snapshot.models.iter().enumerate() {
+            for name in std::iter::once(&row.model_id).chain(&row.aliases) {
+                names.insert(name.clone(), index);
+            }
+        }
+        Self {
+            directory: Directory {
+                names,
+                models: snapshot.models,
+            },
+            tier_overrides: snapshot.tier_overrides,
+            member_tier_overrides: snapshot.member_tier_overrides,
+        }
+    }
+
+    pub(crate) fn canonical(&self, model: &str, rules: &TierRules) -> String {
+        let mut id = normalize_model_form(model);
+        loop {
+            if let Some(index) = self.directory.names.get(&id) {
+                return self.directory.models[*index].model_id.clone();
+            }
+            // A member exception can outlive its global row. Preserve the
+            // exact spelling only for the caller whose rules contain it.
+            if rules.iter().any(|(key, _)| key == &id) {
+                return id;
+            }
+            match id.rsplit_once('-') {
+                Some((base, "low" | "medium" | "high" | "xhigh" | "max")) => {
+                    id.truncate(base.len())
+                }
+                _ => return id,
+            }
+        }
+    }
+
+    fn rules(&self, member: Option<&str>) -> Cow<'_, TierRules> {
         let Some(personal) = member.and_then(|m| self.member_tier_overrides.get(m)) else {
             return Cow::Borrowed(&self.tier_overrides);
         };
@@ -113,20 +92,101 @@ impl TierConfig {
         Cow::Owned(rules)
     }
 
-    pub(crate) fn tier_for(&self, model: &str, member: Option<&str>) -> String {
-        classification(&canonical_model_name(model), &self.rules(member))
+    pub fn tier_for(&self, model: &str, member: Option<&str>) -> String {
+        let rules = self.rules(member);
+        self.classification(&self.canonical(model, &rules), &rules)
             .0
             .to_owned()
     }
+
+    // Member exact > persisted global exact > merged globs in configuration
+    // order > base catalog. Replacing a glob keeps its original position.
+    fn classification<'a>(&'a self, name: &str, rules: &'a TierRules) -> (&'a str, &'a str) {
+        if let Some((_, tier)) = rules.iter().find(|(k, _)| k == name) {
+            return (tier, "override");
+        }
+        let row = self
+            .directory
+            .names
+            .get(name)
+            .map(|i| &self.directory.models[*i]);
+        if let Some(r) =
+            row.filter(|r| matches!(r.source.as_str(), "override" | "routing_override"))
+        {
+            return (&r.tier, "override");
+        }
+        if let Some((_, tier)) = rules
+            .iter()
+            .find(|(k, _)| k.contains(['*', '?']) && glob(k, name))
+        {
+            return (tier, "override");
+        }
+        match row {
+            Some(r) if r.source != "reserved" => (&r.tier, &r.source),
+            _ => ("U", "unknown"),
+        }
+    }
+
+    pub(super) fn query(&self, member: Option<&str>, model: Option<&str>) -> Value {
+        let rules = self.rules(member);
+        let mut payload = self.catalog(&rules);
+        if let Some(model) = model {
+            let name = self.canonical(model, &rules);
+            let (tier, matched) = self.classification(&name, &rules);
+            let routing = self.directory.names.get(&name).is_some_and(|i| {
+                matches!(
+                    self.directory.models[*i].source.as_str(),
+                    "routing_default" | "routing_override"
+                )
+            });
+            let sources = if routing { &[][..] } else { SOURCES };
+            payload["classification"] = json!({"model_id":model,"canonical_model":name,"tier":tier,"rank":rank(tier),"matched_by":matched,"label":lookup(LABELS,tier),"benchmark_sources":sources});
+        }
+        payload
+    }
+
+    fn catalog(&self, rules: &TierRules) -> Value {
+        let mut tiers = json!({});
+        for (tier, description) in DESCRIPTIONS {
+            tiers[tier] = json!({"rank":rank(tier),"label":lookup(LABELS,tier),"description":description,"models":[]});
+        }
+        let mut seen = std::collections::HashSet::new();
+        for name in self
+            .directory
+            .models
+            .iter()
+            .filter(|r| !matches!(r.source.as_str(), "pattern" | "reserved"))
+            .map(|r| &r.model_id)
+            .chain(
+                rules
+                    .iter()
+                    .filter(|(k, _)| !k.contains(['?', '*']))
+                    .map(|(k, _)| k),
+            )
+        {
+            let canonical = self.canonical(name, rules);
+            if seen.insert(canonical.clone()) {
+                let tier = self.classification(&canonical, rules).0;
+                if let Some(models) = tiers.get_mut(tier).and_then(|t| t["models"].as_array_mut()) {
+                    models.push(json!(canonical))
+                }
+            }
+        }
+        json!({"sources":SOURCES,"tiers":tiers,"difficulty_target_rank":{"hard":4,"normal":2,"chore":1}})
+    }
+}
+
+pub fn validate_catalog_name(name: &str) -> Result<(), String> {
+    if normalize_model_id(name).is_err() || normalize_model_form(name) != name {
+        return Err("invalid or non-canonical model name".into());
+    }
+    Ok(())
 }
 
 fn lookup<'a>(items: &[(&str, &'a str)], key: &str) -> Option<&'a str> {
     items.iter().find(|(k, _)| *k == key).map(|p| p.1)
 }
 
-/// Lowercase, collapse whitespace/underscores to hyphens, strip stacked gateway
-/// provider prefixes (e.g. `google/openai/gpt-5` -> `gpt-5`), and normalize
-/// `claude-<family>-<major>.<minor>` dots to hyphens.
 pub fn normalize_model_form(model: &str) -> String {
     let mut name = String::new();
     let mut separator = false;
@@ -170,29 +230,6 @@ pub fn normalize_model_form(model: &str) -> String {
     id
 }
 
-pub fn apply_tier_alias(name: &str) -> String {
-    lookup(ALIASES, name)
-        .map(str::to_owned)
-        .unwrap_or_else(|| name.to_owned())
-}
-
-/// Canonicalises a tier-override key while preserving effort suffixes, so globs
-/// like `deepseek-*-max` keep matching only that variant.
-pub fn override_pattern(value: &str) -> String {
-    apply_tier_alias(&normalize_model_form(value))
-}
-
-pub fn canonical_model_name(model: &str) -> String {
-    let mut id = normalize_model_form(model);
-    while lookup(CATALOG, &id).is_none() && id != "qwen3-max" {
-        match id.rsplit_once('-') {
-            Some((base, "low" | "medium" | "high" | "xhigh" | "max")) => id.truncate(base.len()),
-            _ => break,
-        }
-    }
-    apply_tier_alias(&id)
-}
-
 fn glob(pattern: &str, text: &str) -> bool {
     // Each row tracks the matching prefixes after consuming one pattern symbol.
     let chars: Vec<_> = text.chars().collect();
@@ -228,66 +265,8 @@ pub fn tier_rank(t: &str) -> u8 {
     rank(t)
 }
 
-fn classification<'a>(name: &str, rules: &'a [(String, String)]) -> (&'a str, &'static str) {
-    if let Some((_, tier)) = rules
-        .iter()
-        .find(|(k, _)| k == name)
-        .or_else(|| rules.iter().find(|(k, _)| glob(k, name)))
-    {
-        return (tier, "override");
-    }
-    if let Some(t) = lookup(ROUTING, name) {
-        return (t, "routing_default");
-    }
-    if let Some(t) = lookup(CATALOG, name) {
-        return (t, "catalog");
-    }
-    match name {
-        "muse-spark-1.3" | "kimi-k3.1-pro-preview" => ("B", "pattern"),
-        "grok-4-6" | "deepseek-flash-preview" => ("C", "pattern"),
-        _ => ("U", "unknown"),
-    }
-}
-pub fn classify_model(model: &str, rules: &[(String, String)]) -> Value {
-    let name = canonical_model_name(model);
-    let (tier, matched) = classification(&name, rules);
-    let sources = if lookup(ROUTING, &name).is_some() {
-        &[][..]
-    } else {
-        SOURCES
-    };
-    json!({"model_id":model,"canonical_model":name,"tier":tier,"rank":rank(tier),"matched_by":matched,"label":lookup(LABELS,tier),"benchmark_sources":sources})
-}
-pub fn tier_catalog_payload(rules: &[(String, String)]) -> Value {
-    let mut tiers = json!({});
-    for (tier, description) in DESCRIPTIONS {
-        tiers[tier] = json!({"rank":rank(tier),"label":lookup(LABELS,tier),"description":description,"models":[]});
-    }
-    let mut seen = std::collections::HashSet::new();
-    for name in CATALOG
-        .iter()
-        .chain(ROUTING)
-        .map(|(k, _)| *k)
-        .chain(PENDING.iter().copied())
-        .chain(
-            rules
-                .iter()
-                .filter(|(k, _)| !k.contains(['?', '*']))
-                .map(|(k, _)| k.as_str()),
-        )
-    {
-        if seen.insert(name) {
-            let tier = classification(&canonical_model_name(name), rules).0;
-            if let Some(models) = tiers.get_mut(tier).and_then(|t| t["models"].as_array_mut()) {
-                models.push(json!(name))
-            }
-        }
-    }
-    json!({"sources":SOURCES,"tiers":tiers,"difficulty_target_rank":{"hard":4,"normal":2,"chore":1}})
-}
-
-pub(super) fn summary(rules: &TierRules) -> Value {
-    let catalog = tier_catalog_payload(rules);
+pub(super) fn summary(resolver: &TierConfig) -> Value {
+    let catalog = resolver.catalog(&resolver.tier_overrides);
     let mut examples = BTreeMap::new();
     for (tier, _) in LABELS {
         let models = &catalog["tiers"][tier]["models"];
@@ -388,10 +367,44 @@ pub fn normalize_model_id(raw: &str) -> Result<String, pm_domain::DomainError> {
 
 const HARNESSES:&str="aider amazon-q amp antigravity auggie augment-code claude-code claude-desktop cline codebuddy codegeex codex comate continue crush cursor deepseek-harness devin devin-desktop factory-droid gemini-cli github-copilot github-copilot-cli goose hermes-agent iflycode jetbrains-ai jetbrains-air junie kilo-code kimi-code kiro lingma mini-swe-agent minimax-code mistral-vibe muse-code omp open-interpreter openclaw opencode openhands other pi qoder qoder-cn qwen-code replit-agent roo-code step-code swe-agent tabnine trae unknown visual-studio warp windsurf workbuddy xiaomi-mimo-code zcode zed";
 
+#[cfg(test)]
+pub(crate) fn test_snapshot() -> TierSnapshot {
+    let models = [
+        ("claude-sonnet-5", "C", "catalog", None),
+        ("gpt-6.2-astra", "S", "catalog", None),
+        ("gemini-4-hydrogen", "A", "catalog", None),
+        ("kimi-k3.1-pro", "B", "catalog", Some("k3.1-pro")),
+        ("minimax-m4", "A", "routing_default", None),
+        ("gpt-5.4", "B", "catalog", None),
+        (
+            "deepseek-v4.1-flash",
+            "C",
+            "catalog",
+            Some("deepseek-flash"),
+        ),
+    ]
+    .into_iter()
+    .map(|(model_id, tier, source, alias)| pm_data::ModelTierRow {
+        model_id: model_id.into(),
+        version: "1".into(),
+        tier: tier.into(),
+        source: source.into(),
+        aliases: alias.into_iter().map(String::from).collect(),
+    })
+    .collect();
+    TierSnapshot {
+        models,
+        ..Default::default()
+    }
+}
+
 #[test]
 fn model_spelling_preserves_versions_and_classification_sources() {
     // The fixture override does not assign a built-in tier to a new version.
-    let rules = [("gpt-6.3-astra".into(), "B".into())];
+    let resolver = TierConfig::new(TierSnapshot {
+        tier_overrides: vec![("gpt-6.3-astra".into(), "B".into())],
+        ..test_snapshot()
+    });
     for (raw, canonical, tier, rank, source) in [
         ("GPT_6.3_Astra-xhigh", "gpt-6.3-astra", "B", 2, "override"),
         ("Gemini_4_Hydrogen", "gemini-4-hydrogen", "A", 3, "catalog"),
@@ -407,7 +420,7 @@ fn model_spelling_preserves_versions_and_classification_sources() {
             "unknown",
         ),
     ] {
-        let result = classify_model(raw, &rules);
+        let result = &resolver.query(None, Some(raw))["classification"];
         assert_eq!(result["canonical_model"], canonical, "{raw}");
         assert_eq!(result["tier"], tier, "{raw}");
         assert_eq!(result["rank"], rank, "{raw}");
@@ -416,35 +429,53 @@ fn model_spelling_preserves_versions_and_classification_sources() {
 }
 
 #[test]
-fn december_release_models_are_catalogued() {
-    for (model, tier) in [
-        ("claude-opus-5-6", "S"),
-        ("claude-sonnet-5-6", "A"),
-        ("deepseek-v4.1-flash-1214", "B"),
-        ("kimi-k3.2-flash", "C"),
-    ] {
-        let result = classify_model(model, &[]);
-        assert_eq!(result["tier"], tier, "{model}");
-        assert_eq!(result["matched_by"], "catalog", "{model}");
-    }
-    for (raw, canonical) in [
-        ("Claude_Opus_5.6-max", "claude-opus-5-6"),
-        ("Claude_Sonnet_5.6-max", "claude-sonnet-5-6"),
-        ("Moonshot/Kimi_K3.2_Flash", "kimi-k3.2-flash"),
-    ] {
-        assert_eq!(
-            classify_model(raw, &[])["canonical_model"],
-            canonical,
-            "{raw}"
-        );
-    }
+fn exact_rules_and_glob_order_survive_import() {
+    let mut snapshot = test_snapshot();
+    snapshot.models[4].source = "routing_override".into();
+    snapshot.tier_overrides = vec![("*".into(), "C".into()), ("gpt*".into(), "S".into())];
+    snapshot.member_tier_overrides.insert(
+        "Ada".into(),
+        vec![("*".into(), "B".into()), ("minimax-m4".into(), "S".into())],
+    );
+    let resolver = TierConfig::new(snapshot);
+    assert_eq!(resolver.tier_for("gpt-5.4", None), "C");
+    assert_eq!(resolver.tier_for("gpt-5.4", Some("Ada")), "B");
+    assert_eq!(resolver.tier_for("minimax-m4", Some("Ada")), "S");
+    let result = &resolver.query(None, Some("minimax-m4"))["classification"];
+    assert_eq!(result["tier"], "A");
+    assert_eq!(result["matched_by"], "override");
+    assert_eq!(result["benchmark_sources"], json!([]));
 }
 
 #[test]
-fn normalize_model_form_and_override_pattern_dedup_stacked_prefixes_and_aliases() {
-    assert_eq!(normalize_model_form("google/openai/gpt-5"), "gpt-5");
-    assert_eq!(override_pattern("Google/OpenAI/gpt-5"), "gpt-5");
-    assert_eq!(override_pattern("Gemini_Neon"), "gemini-4-neon");
-    assert_eq!(override_pattern("deepseek-*-max"), "deepseek-*-max");
-    assert_eq!(apply_tier_alias("k3.1-pro"), "kimi-k3.1-pro");
+fn catalog_names_must_be_canonical_and_queryable() {
+    for name in [
+        "",
+        "Foo",
+        "foo_bar",
+        "bad*id",
+        "codex",
+        "openai/demo",
+        "demo\n",
+        "demo ",
+    ] {
+        assert!(validate_catalog_name(name).is_err(), "{name}");
+    }
+    assert!(validate_catalog_name("demo-4.1-max").is_ok());
+}
+
+#[test]
+fn retained_member_keys_survive_suffix_normalization() {
+    let mut config = TierConfig::default();
+    config
+        .member_tier_overrides
+        .insert("Ada".into(), vec![("qwen4-max".into(), "S".into())]);
+    for raw in ["qwen4-max", "qwen4-max-high"] {
+        assert_eq!(config.tier_for(raw, Some("Ada")), "S");
+        assert_eq!(config.tier_for(raw, Some("Bob")), "U");
+    }
+    assert_eq!(
+        config.query(Some("Ada"), None)["tiers"]["S"]["models"],
+        json!(["qwen4-max"])
+    );
 }

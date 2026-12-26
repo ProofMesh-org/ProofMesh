@@ -319,6 +319,12 @@
       "name": "hot-read-summary-indexes",
       "sql": "migrations/0044-hot-read-summary-indexes.sql",
       "checksum": "eb08d020905199db9e9c490d1a68dc3011b69295aee4156f0c324f41e4b79d21"
+    },
+    {
+      "version": 45,
+      "name": "model-tiers",
+      "sql": "migrations/0045-model-tiers.sql",
+      "checksum": "631e6193b27da68f0b7c01d5db208755728b4823febb7f7af9211752bfbbcb83"
     }
   ]
 }

@@ -316,11 +316,15 @@ pub fn build_router(state: AppState) -> Router {
                 "/api/admin/overview",
                 read_route!(routes::account::admin_overview),
             )
+            .route("/api/admin/settings", any(routes::account::admin_settings))
             .route(
-                "/api/admin/model-tiers/reload",
-                axum::routing::post(routes::account::admin_model_tiers_reload),
+                "/api/admin/model-tiers",
+                read_route!(routes::model_tiers::admin_model_tiers),
             )
-            .route("/api/admin/settings", any(routes::account::admin_settings));
+            .route(
+                "/api/admin/model-tiers/{model_id}",
+                any(routes::model_tiers::admin_model_tier),
+            );
     }
     if state.verifier_quarantine_token().is_some() {
         app = app.route(

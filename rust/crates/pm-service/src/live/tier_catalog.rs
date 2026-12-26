@@ -1,6 +1,6 @@
 use super::redact::{redact, scrub};
 use super::tier_resolver::{ModelTierResolver, TierSnapshot};
-use super::tiers::{self, tier_catalog_payload};
+use super::tiers;
 use crate::auth::AuthContext;
 use pm_domain::DomainError;
 use serde_json::Value;
@@ -76,14 +76,11 @@ impl ModelTierCatalog {
         model_id: Option<&str>,
     ) -> Result<Value, DomainError> {
         let snapshot = self.snapshot();
-        let rules = snapshot
-            .config
-            .rules(auth.member_id.as_deref().filter(|_| auth.authenticated()));
-        let mut value = tier_catalog_payload(&rules);
-        if let Some(id) = model_id {
-            let normalized = self.checked_model(id)?;
-            value["classification"] = tiers::classify_model(&normalized, &rules);
-        }
+        let model = model_id.map(|id| self.checked_model(id)).transpose()?;
+        let mut value = snapshot.config.query(
+            auth.member_id.as_deref().filter(|_| auth.authenticated()),
+            model.as_deref(),
+        );
         redact(&mut value, &self.secrets);
         Ok(value)
     }

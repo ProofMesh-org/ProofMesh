@@ -95,7 +95,7 @@ pub(super) fn project<R, S: SystemRepository>(
     let report = super::contribution::aggregate(
         &raw.contributions,
         &online_members,
-        &tier_snapshot.config.tier_overrides,
+        &tier_snapshot.config,
         boards,
     )?;
     let verifiers = super::verifiers::live_verifiers_summary(

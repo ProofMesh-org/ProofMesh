@@ -75,15 +75,6 @@ impl PgFixture {
             .unwrap();
         let repo = PgRepositories::new(pool.clone());
         let tracker = Arc::new(PresenceTracker::default());
-        let mcp = McpService::new(
-            repo.clone(),
-            McpConfig::default()
-                .with_presence_tracker(tracker.clone())
-                .with_planner_tools(Arc::new(pm_service::mcp::RepositoryPlannerTools::new(
-                    repo.clone(),
-                    "lean",
-                ))),
-        );
         let system = PgSystemRepository::new(pool.clone(), runtime_info());
         let live = LiveService::new(
             repo.clone(),
@@ -93,9 +84,24 @@ impl PgFixture {
                 host_token: Some(SECRET_TOKEN.into()),
                 ..Default::default()
             },
-            TierConfig::default(),
+            TierConfig::new(
+                repo.init_model_tiers(&[], &Default::default())
+                    .await
+                    .unwrap(),
+            ),
         )
-        .with_presence_tracker(tracker);
+        .with_presence_tracker(tracker.clone());
+        let mcp = McpService::new(
+            repo.clone(),
+            McpConfig {
+                model_tiers: live.model_tier_catalog(),
+                ..Default::default()
+            }
+            .with_presence_tracker(tracker.clone())
+            .with_planner_tools(Arc::new(
+                pm_service::mcp::RepositoryPlannerTools::new(repo.clone(), "lean"),
+            )),
+        );
         Self {
             pool,
             mcp,
