@@ -32,7 +32,7 @@
            ▲                       │    ──(decompose_node)────────▶ DECOMPOSED
            │                       │
            └──(release / fail / expire)
-        OPEN / LEASED ──(review_count_counterexample 确认)──▶ NEEDS_REPLAN
+        OPEN / LEASED ──(POST review-count-counterexample 确认)──▶ NEEDS_REPLAN
         任一非根子树   ──(replan_node 替换子树)────────────▶ PRUNED
 ```
 
@@ -40,7 +40,7 @@
   - `claim_node`（含省略 `node_id` 自动派发）仅接受 `OPEN`、已过期 `LEASED` 或 Planner 强制接管的 `LEASED` 节点；有活跃子节点的父节点及存在未满足 `depends_on` 的节点不可认领。
   - `submit_proof` 通过严格验证后将节点置为 `VERIFIED`；`decompose_node(mode="skeleton" | "refinement")` 验证胶水后将父节点置为 `DECOMPOSED`，原子写入新子节点与 `node_edges`，并使同节点的 `PENDING` 重规划提案变为 `SUPERSEDED`。
   - `save_checkpoint(release=true)`、`report_failure(release=true)`（默认 `release=true`）以及租约过期回收将 `LEASED` 恢复为 `OPEN`。
-  - `report_failure`：当前 Rust 实现向 `negative_cache` 写入结构化失败记录（超 32 条按节点淘汰最旧行）并可选释放租约；**不自动写入 `failure_aggregates`，也不自动触发 Stage 1/2 提档或自动转为 `NEEDS_REPLAN`**。`failure_aggregates` 仅保留 `resolve_failure_aggregate`（兼容入口）清理历史遗留聚合，失败升级需由 Planner 巡检 `inspect_task(view="failures")` 后手动调整路由或执行重规划。
+  - `report_failure`：当前 Rust 实现向 `negative_cache` 写入结构化失败记录（超 32 条按节点淘汰最旧行）并可选释放租约；**不自动写入 `failure_aggregates`，也不自动触发 Stage 1/2 提档或自动转为 `NEEDS_REPLAN`**。失败升级需由 Planner 巡检 `inspect_task(view="failures")` 后手动调整路由或执行重规划。
   - 重规划与反例：`replan_node` 支持空操作重开或以新子树/直接证明替换子树（旧后代标为 `PRUNED` 并释放租约，目标节点递增 `version` 与 `replan_count`，单节点最多重拆 5 次）。节点当前版本若存在未裁决的 `count_counterexample`（`PENDING`），会阻塞同版本拆分提交，直至 Planner 确认（转为 `NEEDS_REPLAN`）或驳回。
 - **任务状态转换**：
   - 建题初始为 `ACTIVE`。每次最后一个未决叶子提交为 `VERIFIED`（且全树无非 `VERIFIED`/`DECOMPOSED`/`PRUNED` 节点）时，在 `tasks` 行锁内单调递增 `merge_version`。
@@ -50,9 +50,9 @@
 
 - **租期与初始活动窗口**：
   - 普通 Prover 认领默认租期为 **`1800` 秒（30 分钟）**，由 `PROOFMESH_RUST_MCP_LEASE_TTL_SECS` 配置（范围 `60..=86400`，见 `rust/crates/pm-host/src/config.rs:37`）。
-  - 认领后设 **600 秒** 初始活动截止时间（`initial_activity_deadline_at`），最终到期取 `min(初始截止, 常规租期, 全局调度上限)`。`renew_lease` 在初始截止解除前不会突破该窗口；首次提交非空 `save_checkpoint` 或发起验证/拆分入队（`reserve_external_job`）时清除 `initial_activity_deadline_at` 并按常规租期滚动续租。
-  - Planner / Admin 使用非实例身份调用 `claim_node` 或 `renew_lease` 时默认使用 `PLANNER_DEFAULT_LEASE_TTL_SECONDS`（30 天，或显式 `lease_ttl_seconds`），且豁免短初始活动窗口、调度暂停/聚焦限制与成员租约上限。
-  - **预算参数说明**：普通认领默认不设会话时限和草稿验证次数上限；定向与自动认领可指定 `available_minutes`（1–10080）和 `max_verify_attempts`（1–10000），认领回包直接给出 `session_deadline_at`、`max_verify_attempts` 和 `verify_attempts_used`（前两项为 `null` 表示未设上限）。短租约仍受活动窗口约束，认领、续租与验证均不能超过会话截止时间；首次认领保留更严格的节点预设，过期接管或 Planner 强制接管时清除前一轮的预算与已用次数。`max_verify_attempts` 仅限制 `verify_draft`（新草稿在提交验证前的写事务中预占一次额度，重复读取同一回执不重复计数，撤销未启动的草稿会退回额度；耗尽后仍可在有效租约内正式提交或进行拆题核验）。旧客户端传入的 `token_budget` 不生效。
+  - 认领后设 **600 秒** 初始活动截止时间（`initial_activity_deadline_at`），最终到期取 `min(初始截止, 常规租期, 全局调度上限)`。`manage_lease(action="renew")` 在初始截止解除前不会突破该窗口；首次提交非空 `save_checkpoint` 或发起验证/拆分入队（`reserve_external_job`）时清除 `initial_activity_deadline_at` 并按常规租期滚动续租。
+  - Planner / Admin 使用非实例身份调用 `claim_node` 或 `manage_lease(action="renew")` 时默认使用 `PLANNER_DEFAULT_LEASE_TTL_SECONDS`（30 天，或显式 `lease_ttl_seconds`），且豁免短初始活动窗口、调度暂停/聚焦限制与成员租约上限。
+  - **预算参数说明**：普通认领默认不设会话时限和草稿验证次数上限；定向与自动认领可指定 `available_minutes`（1–10080）和 `max_verify_attempts`（1–10000），认领回包直接给出 `session_deadline_at`、`max_verify_attempts` 和 `verify_attempts_used`（前两项为 `null` 表示未设上限）。短租约仍受活动窗口约束，认领、续租与验证均不能超过会话截止时间；首次认领保留更严格的节点预设，过期接管或 Planner 强制接管时清除前一轮的预算与已用次数。`max_verify_attempts` 仅限制 `submit_proof(mode="draft")`（新草稿在提交验证前的写事务中预占一次额度，重复读取同一回执不重复计数，撤销未启动的草稿会退回额度；耗尽后仍可在有效租约内正式提交或进行拆题核验）。旧客户端传入的 `token_budget` 不生效。
 - `pm-host` 默认每 **`5` 秒** 执行一次**后台回收**（`PROOFMESH_RUST_RECLAIM_INTERVAL_SECS`，范围 `1..=300`）。每批通过 PostgreSQL 非阻塞 `pg_try_advisory_xact_lock(hashtext('pm_lease_reclaim'), hashtext(current_schema()))` 选主，按编号升序处理至多 128 个节点和 128 条派发保护。批次提交即释放行锁和协调锁。若下一批已由其他副本接手，本轮返回已提交的数量。下一轮从头补扫被锁的记录和未提交的批次。
   - 节点与同代次的活跃会话一起结算。若任一会话被锁，整条租约延后。节点恢复为 `OPEN` 时，若 `lease_expires_at = initial_activity_deadline_at` 则会话结局记为 `EXPIRED_INITIAL_INACTIVITY`，否则记为 `EXPIRED`。开放节点查询与认领也会按 `lease_expires_at <= now` 实时过滤过期租约。
 - **成员配额与 Prover 实例**：
@@ -78,7 +78,7 @@
 
 ## 5. 合并、静态拼装与声明边界
 
-- **`shared_prelude` 与导入白名单**：原生 `create_task` 与 `replan_node` 不执行后端预检，对非空 `shared_prelude` 统一 fail-closed 拒绝，仅将纯空白规范化为 `""`（`pm-service/src/planner/mod.rs`）。节点及合并产物的有效导入必须落入任务冻结的 `allowed_imports`（空白名单回退仅允许 `Mathlib`）。
+- **`shared_prelude` 与导入白名单**：原生 `manage_task(action="create")` 与 `replan_node` 不执行后端预检，对非空 `shared_prelude` 统一 fail-closed 拒绝，仅将纯空白规范化为 `""`（`pm-service/src/planner/mod.rs`）。节点及合并产物的有效导入必须落入任务冻结的 `allowed_imports`（空白名单回退仅允许 `Mathlib`）。
 - **单文件静态拼装（`assemble_task`，`pm-service/src/verifier/assembly/merge.rs`）**：
   - 按 `deps` 与 `children` 的拓扑顺序遍历全树非 `PRUNED` 节点，合并去重后的 `import` 置于文件顶部。
   - 在文件前部生成私有契约 `proofMeshRootFrozenContract`，并在每个节点独立包裹 `section / namespace ProofMesh.Node_n<seq> ... end`，将局部 `@[simp]` 规范化为 `@[local simp]`，拦截 `private`、`mutual`、`protected`、`export` 与非局部 `instance`。
@@ -93,7 +93,7 @@
   - **`task_notes`**：每任务最多 **500** 条（`notes.rs:9`）；单条正文清理后最多 **2048** UTF-8 字节（`bounds.rs:283`）。`prover` 发布的公告标记为 `untrusted_peer`，`owner_planner` / `co_planners` / `admin` 标记为 `authoritative`。
   - **`save_checkpoint`**：`partial_code` 与 `helpers` 各上限 **32 KiB**（32768 字节）并过作用域片段检查；结构化 `note` 上限 **512** 字节且禁止 ```` ``` ```` 代码块与 `<...>` 尖括号标签。
   - **`negative_cache`**：`strategy_fingerprint` 上限 **96** 字符（禁 NUL），`model_family` **160** 字符，`tried_approach` **240** 字符，`lean_error_digest` **300** 字符，`verifiable_fact` / `recommended_action` 各 **180** 字符，`compiler_fact` / `compiler_digest` 各 **4096** 字节。
-  - **出口边界标记**：认领、开放节点、失败历史与概览返回中的同伴笔记、断点与失败记录在 MCP 视图中均以每次响应独立的随机分隔符 `<PM_UNTRUSTED_<nonce>>` 包裹，并附带 `peer_policy = UNTRUSTED_PEER_DATA`；`[COMPILER-VERIFIED]` 标签严格保留给 Host 核验事实，`[AGENT-HYPOTHESIS]` 用于自报说明。`get_merged_proof` 在 Agent 视图标记 `merged_source_policy = UNVERIFIED_COMMENTS`，REST/CLI 导出保留原始源码。
+  - **出口边界标记**：认领、开放节点、失败历史与概览返回中的同伴笔记、断点与失败记录在 MCP 视图中均以每次响应独立的随机分隔符 `<PM_UNTRUSTED_<nonce>>` 包裹，并附带 `peer_policy = UNTRUSTED_PEER_DATA`；`[COMPILER-VERIFIED]` 标签严格保留给 Host 核验事实，`[AGENT-HYPOTHESIS]` 用于自报说明。`inspect_task(view="merged")` 在 Agent 视图标记 `merged_source_policy = UNVERIFIED_COMMENTS`，REST/CLI 导出保留原始源码。
 - **权限、身份与已退役模块边界**：
   - REST 与 MCP 全部由 `pm-router` 原生承接（包括 `/api/admin/tokens`、`GET /api/admin/nodes/{node_id}`、`POST /api/admin/nodes/{node_id}/contributor` 等 `AdminControl` 路由），身份层支持 GitHub 网页会话、`pmt_` PAT 与静态名册（`PROOFMESH_RUST_MEMBER_TOKENS` / `PROOFMESH_TOKENS` / `PROOFMESH_TOKENS_FILE` POSIX `0600` 校验），详见 [INTERFACE_CONTRACT.md](INTERFACE_CONTRACT.md#2-rest-接口登记) 与 [HOST_CONFIG_REFERENCE.md](HOST_CONFIG_REFERENCE.md)。
   - 旧版协同探索模块（`exploration.py`）已随 #387/#967 退役；向 `POST /api/tasks/{task_id}/policy` 传入任一非 null 探索字段会直接返回 `501 exploration_policy_unsupported`。

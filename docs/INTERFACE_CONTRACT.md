@@ -176,7 +176,11 @@ JSON-RPC `-32003`，绝不放宽权限）。
 | `create_task` / `update_task_policy` | `manage_task(action="create" \| "update_policy")` |
 | `set_node_guidance` / `set_node_routing` / `set_node_dispatch` / `force_release_node` | `update_node(action="guidance" \| "routing" \| "dispatch" \| "force_release")` |
 | `get_decomposition_guide` / `report_presence` / `get_model_tiers` | `initialize.instructions` / `claim_node(model_id, harness)` / `GET /api/models/tiers` |
-| 其余 Planner/Admin 旧入口 | Web 控制台或对应 HTTP 管理端点 |
+| `review_replan_proposal` | `POST /api/tasks/{task_id}/proposals/{proposal_id}/review` |
+| `review_count_counterexample` | `POST /api/tasks/{task_id}/nodes/{node_id}/review-count-counterexample`，传入正整数 `failure_id`、`decision`（`confirm` 或 `dismiss`）和非空 `review_note`（最多 2048 字节） |
+| `get_cluster_verifiers` / `get_leaderboard` / `get_task_credits` | `GET /api/verifiers` / `GET /api/leaderboard` / `GET /api/tasks/{task_id}/credits` |
+| `publish_global_notice` / `revoke_global_notice` | `POST /api/admin/notices` / `POST /api/admin/notices/revoke` |
+| `resolve_failure_aggregate` | 历史聚合清理仅保留内部实现。Planner 通过 `inspect_task(view="failures")` 查看失败记录。 |
 
 `verify_draft`、`submit_skeleton` 与 `submit_refinement` 仍可作为数据库中的内部
 `operation` 值，用于作业查询、回执和验证器调度。它们不代表可调用的 MCP 工具名。
@@ -192,7 +196,7 @@ JSON-RPC `-32003`，绝不放宽权限）。
 
 **按原 `submission_id` 只读回查提交状态（`#870`）**：MCP `get_verification_job` 支持两种互斥调用方式（HTTP `GET /api/verification-jobs/{job_id}` 保持按 `job_id` 回读不变）：
 - 传 `job_id`（原有用法，不同时传 `submission_id`）：按内部作业编号回读，返回 `status`（`external_verification_jobs` 的 `QUEUED` / `DONE`）与 `result`；作业仍 `pending` 且配置了外部验证器时会触发 `poll_mcp_job` 同步外部状态并可能结算分解/证明（含写租约与贡献副作用）。跨成员拒绝 `-32003`，不存在返回 `"verification job not found"`。
-- 传 `submission_id`（非 `null`，不可同时传 `job_id`），并附 `operation`、`node_id`、原 `lease_epoch`（正整数）和可选 `agent_id`（规则同 `submit_refinement`，默认取当前成员 ID；实例凭据强制为其绑定 Agent）。注意 `agent_id` 属于六元组键的一部分：若原提交省略 `agent_id`（默认解析为成员 ID），查询也可省略；若原提交显式传了非默认 `agent_id`（如 `Ada:1`），查询须传同一 `agent_id` 才会命中，否则按默认成员 ID 查询会返回 `not_found`。该调用走**独立纯只读分支**，按现有六元组回执关联键 `(operation, member_id, agent_id, node_id, lease_epoch, submission_id)` 在单个只读事务中查询 `external_verification_jobs` 与 `submission_receipts`。客户端断线后无需重发 `glue_proof` / `child_specs` 或写请求，也无需已知 `job_id`，即可区分原提交结果。
+- 传 `submission_id`（非 `null`，不可同时传 `job_id`），并附 `operation`、`node_id`、原 `lease_epoch`（正整数）和可选 `agent_id`（规则同 `decompose_node(mode="refinement")`，默认取当前成员 ID；实例凭据强制为其绑定 Agent）。注意 `agent_id` 属于六元组键的一部分：若原提交省略 `agent_id`（默认解析为成员 ID），查询也可省略；若原提交显式传了非默认 `agent_id`（如 `Ada:1`），查询须传同一 `agent_id` 才会命中，否则按默认成员 ID 查询会返回 `not_found`。该调用走**独立纯只读分支**，按现有六元组回执关联键 `(operation, member_id, agent_id, node_id, lease_epoch, submission_id)` 在单个只读事务中查询 `external_verification_jobs` 与 `submission_receipts`。客户端断线后无需重发 `glue_proof` / `child_specs` 或写请求，也无需已知 `job_id`，即可区分原提交结果。
 
 **`operation` 参数映射（必须传入库内部操作名，不传规范工具名，也不增加 `mode` 参数）**：
 
@@ -247,7 +251,7 @@ Refinement 的 `glue_proof` 按 Lean 局部名引用子题。把节点 ID 中的
 
 ## 4. 计数语义
 
-- `get_task_summary` 的 `counts` 为 per-status 总数（GROUP BY status）并附 `sum(dispatch_paused)`。
+- `inspect_task(view="summary")` 的 `counts` 为 per-status 总数（GROUP BY status）并附 `sum(dispatch_paused)`。
 - **摘要 OPEN 计数**额外排除：`dispatch_paused=1` 的节点；「是活跃子节点之父」的父节点；
   并要求 task 为 ACTIVE 且 `dispatch_enabled=1`（迁移 `0039` 已将历史 `goldbach:catalogue-paused` 标签迁入 `tasks.pause_reason` 并将 `dispatch_enabled` 置 `0`；读侧兼容字段 `catalogue_paused` 按 `!dispatch_enabled && pause_reason.is_some()` 派生，写侧不再接受 `catalogue_paused`）。
   因此同一节点可在详情显示 OPEN 而摘要 OPEN 计数不计——此为刻意语义，非缺陷。
@@ -275,17 +279,17 @@ Refinement 的 `glue_proof` 按 Lean 局部名引用子题。把节点 ID 中的
   需要继续使用上次的代码时，请把它和新进展一起写入 `partial_code`、`helpers` 或纯文本 `checkpoint`。
   只想释放租约并保留断点时，传 `release=true` 并省略所有内容字段。空白输入会保留已有断点，并返回
   `checkpoint_warning`。仅保存备注时，原生和兼容服务都会提示新断点没有可复用的代码。
-- `list_failure_history`（规范入口 `inspect_task(view="failures")`）按 `task_id` 读取保留的失败记录，可用 `node_id`、`version`、`failure_class`、
+- `inspect_task(view="failures")` 按 `task_id` 读取保留的失败记录，可用 `node_id`、`version`、`failure_class`、
   `strategy_fingerprint` 精确筛选。`entries` 按记录 ID 降序排列，包含旧版本与已剪枝节点，不按策略去重。
-  `report_failure` 与 `list_failure_history` 对指纹使用相同规则。原始值最多 96 个 Unicode 标量，
+  `report_failure` 与 `inspect_task(view="failures")` 对指纹使用相同规则。原始值最多 96 个 Unicode 标量，
   拒绝 NUL 及非字符串值（`null` 视为省略），去掉控制字符（保留换行、制表符）及不可见方向与零宽标记后
   按原大小写和空格精确匹配。省略指纹时上报存空串，查询不筛选。显式空串或清理后为空只匹配空串。
   `limit` 默认为 20，范围为 1–50。`next_before_id` 非空时，以它作为下一页的 `before_id`，仅返回 ID 更小的记录。
   `version` 与 `before_id` 须为正的 64 位有符号整数。各页独立读取，期间可能发生写入和淘汰。
   兼容字段 `failures` 仍按节点和类别汇总当前版本开放节点的失败，只受 `node_id` 和 `failure_class` 筛选，
   `next_cursor` 固定为 `null`。历史明细只供参考，不参与当前版本计数。
-- `list_open_nodes`、`claim_node` 与 `list_failure_history` 的交接记录，
-  以及 `get_task_overview` 的 `failure_history` 与节点 `negative_cache`，在文本引用 `vj_*` 作业时返回
+- `list_work(view="open_nodes")`、`claim_node` 与 `inspect_task(view="failures")` 的交接记录，
+  以及 `inspect_task(view="overview")` 的 `failure_history` 与节点 `negative_cache`，在文本引用 `vj_*` 作业时返回
   `verification_job_refs`；其中 `caller_readable` 表示当前会话调用 `get_verification_job` 是否能通过
   既有调用者隔离校验。该字段只作提示，不授予额外访问权限；引用不存在或属于其他调用者时为 `false`。
   每条记录最多核验 32 个不同引用，每次响应最多 128 个。超过配额、明细未加载或查询不可用时，
@@ -359,7 +363,7 @@ cargo run --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-host-
 
 也可通过 `PROOFMESH_BASE_URL` 指定地址。传入 `--task-id <任务 ID>` 可额外核对同一条已知任务出现在成员任务列表和公开快照中。
 
-`get_task_summary` / `inspect_task(view="summary")` 的计数与暂停语义由 Rust 工作区原生 PostgreSQL 16 契约测试保障（历史 Python 兼容 Host 对比工具已随 #1011 退役）。
+`inspect_task(view="summary")` 的计数与暂停语义由 Rust 工作区原生 PostgreSQL 16 契约测试保障（历史 Python 兼容 Host 对比工具已随 #1011 退役）。
 
 ## Goldbach 贡献分与到账记录（#507）
 
@@ -382,7 +386,7 @@ cargo run --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-host-
 
 主仓内置 Verifier 队列与 Worker 控制面（`/api/verifiers/*`、`/api/admin/verifiers/*`、`pm-worker`、`pm-executor`）已迁至独立 `ProofMesh-Verifier` 仓库（#985 / #1018）。追加迁移 `0026-drop-verifier-tables.sql` 删除 21 张内置表（`verification_attempt_receipts`、`verification_attempts`、`verification_jobs`、`public_verification_jobs`、`certificate_jobs`、`module_build_jobs`、`verifier_modules`、`proofmesh_metrics`、`verifier_member_circuits`、`verifier_consistency`、`verification_result_cache`、`verifier_admission_challenges`、`verifier_admissions`、`verifier_inventory_parts`、`verifier_health_events`、`verifier_member_cooldowns`、`verifier_legacy_handoffs`、`verifier_workers`、`verifier_worker_instances`、`verifier_worker_owners`、`verifier_host`）以及触发器函数 `capture_verification_event()`、`capture_terminal_job()`，历史迁移 `0001..0025` 保持只追加不篡改。
 
-迁移 `0028` 与 `0030` 已落地 `external_verification_jobs` 外部验证器桥接：当 Host 配置了外部 `ProofMesh-Verifier` 时，`POST /api/verification-jobs`、`GET /api/verification-jobs/{id}` 及 MCP `submit_proof` / `verify_draft` / `decompose_node` 正常经由 `external_verification_jobs` 派发与轮询对账；仅当 Host 未配置外部验证器时，入队才返回不可用错误（HTTP `503` / MCP `isError=true`），`GET /api/verification-jobs/{id}` 在查无记录时返回 `404`。
+迁移 `0028` 与 `0030` 已落地 `external_verification_jobs` 外部验证器桥接：当 Host 配置了外部 `ProofMesh-Verifier` 时，`POST /api/verification-jobs`、`GET /api/verification-jobs/{id}` 及 MCP `submit_proof`（含草稿）与 `decompose_node` 正常经由 `external_verification_jobs` 派发与轮询对账；仅当 Host 未配置外部验证器时，入队才返回不可用错误（HTTP `503` / MCP `isError=true`），`GET /api/verification-jobs/{id}` 在查无记录时返回 `404`。
 
 ## Prover 在线心跳与 Working / Connected 状态（#1093）
 
@@ -414,9 +418,6 @@ cargo run --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-host-
     `tools/call` 的 pre-execute 均不读取、不保存参数/argument 中的 `harness`/`model_id`；`ping` 附带这些
     字段被忽略，不改变模型、Harness、档位或 ETag，只刷新 `last_seen_at`。`member_presence` 与内存 tracker
     的 `harness`/`model_id` 仅在执行及校验成功后更新：
-    - `report_presence` 必须通过 `required_str` + `normalize_model_id` + `normalize_harness` +
-      `repo.report_presence` 全部成功（返回 payload `ok:true`）后才更新（使用规范化后的值）；校验失败或
-      仓库写入失败均不改变已有身份或档位；
     - 成功的实质工作（下列 `is_successful_work_payload` 通过者）保留成功后路径，可在成功返回后记录自报的
       `harness`/`model_id`；
     - 任何失败的 `tools/call`（`NativeToolError`）、`ok:false` 载荷（如拆解被拒）、`claimed:false` 空轮询
@@ -429,16 +430,14 @@ cargo run --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-host-
     `is_prover=false` 进入 tracker：只刷通用 `last_seen_at`，不刷 `last_prover_seen_at` 或
     `last_work_at`（也不写身份元数据），不会仅凭 planner/admin 心跳混入 `online.provers`。
 - **实质工作目标白名单 + 成功后判定**：`is_substantive_work_target` 对 `orthogonal::resolve` 后的
-  **`resolved.target`** 做正向白名单匹配（`SUBSTANTIVE_WORK_TARGETS`，共 10 项），canonical 与 legacy 别名
-  统一按 `resolved.target` 分类：
+  **`resolved.target`** 做正向白名单匹配（`SUBSTANTIVE_WORK_TARGETS`，共 10 项）：
   `claim_node`、`claim_next_node`、`submit_proof`、`verify_draft`、`submit_skeleton`、
   `submit_refinement`、`save_checkpoint`、`report_failure`、`search_verified_lemmas`、`renew_lease`。
-  - 因此 `manage_lease(action="renew")`（target `renew_lease`）与内部 target 共享同一
-    target 分类；`claim_node` 不带 `node_id` 映射为 `claim_next_node`，`decompose_node` `mode="skeleton"|"refinement"`
+  - 因此 `manage_lease(action="renew")` 映射为 `renew_lease`；`claim_node` 不带 `node_id` 映射为 `claim_next_node`，`decompose_node` `mode="skeleton"|"refinement"`
     映射为 `submit_skeleton` / `submit_refinement`，`search_knowledge(scope="lemmas")` 映射为
     `search_verified_lemmas`；
   - 而 `manage_lease(action="status"|"list")`（target 为 `get_lease_status` / `list_active_leases`）、
-    `report_presence`、`get_verification_job`、`list_work`、`inspect_task`、`initialize`、`tools/list`、
+    `get_verification_job`、`list_work`、`inspect_task`、`initialize`、`tools/list`、
     `ping` 均**不算**实质工作（即使调用成功也只刷新 liveness，不刷 `last_work_at`）。
   - 白名单命中只是必要条件；**`execute_native_tool` 成功执行后**还须通过集中判定
     `is_successful_work_payload(target, Some(payload))` 才补记 `last_work_at`：
@@ -521,9 +520,6 @@ cargo run --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-host-
   `connected` 却在同视图 `total_nodes` / `online` 中被算作离线的分裂。`online.role_counts` 原有分桶优先级不变。
   **只有 `online.total_nodes` 在成员并集数量上额外加上 `verifier_count`（在线 Verifier Worker 数）**；
   排行榜成员行的 `online` 是布尔标记（`true`/`false`），不加 `verifier_count`，排行榜也不新增 `online` 计数。
-  注：MCP Planner 工具 `get_leaderboard`（`leaderboard_for_repo`）不走 `LiveService`，仍沿用其原有
-  PG `online_members(raw)` 投影口径；HTTP `GET /api/leaderboard` 与 `/api/cluster/live` 内部榜单则用
-  上述含内存 presence 的成员并集。
 - 隐私与脱敏：公开快照保持原有 `model_tier` personal override 规则（仅 `!public` 且本人或 admin
   可见成员级例外），所有字符串经既有 `scrub`/`redact` 脱敏，公开 `recent_notes` 仍为 `[]`，
   `recent_completions` 不含 `member_key`，公开告警不泄漏内部 `node_id`，成员条目也不新增

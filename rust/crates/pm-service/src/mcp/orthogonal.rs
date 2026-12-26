@@ -49,8 +49,7 @@ fn normalize_propose_replan_args(args: &Value) -> Value {
     Value::Object(map)
 }
 
-/// Resolve an incoming MCP `tools/call` invocation (canonical orthogonal tool
-/// or 1-release legacy alias) to its underlying native handler and arguments.
+/// Resolve a canonical MCP tool to its underlying native handler and arguments.
 pub(super) fn resolve<'a>(
     tool_name: &'a str,
     args: &'a Value,

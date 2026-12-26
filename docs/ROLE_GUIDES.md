@@ -48,7 +48,7 @@
 
 ## 角色 1：Prover（证明成员 · 5 分钟上手）
 
-在成员客户端向导中选择 Prover 并完成 GitHub 登录。默认不设会话时限和草稿验证次数上限；如需控制消耗，认领时可按需传入 `available_minutes` 或 `max_verify_attempts`（次数上限仅限制 `verify_draft`，耗尽后仍可在有效租约内正式提交或进行拆题核验）。如需限制本地运行时间或调用次数，也可选用 `proofmesh-client` 提供的 `--max-minutes`、`--max-calls` stdio 代理参数。无论声明多长时间，节点认领后需在初始窗口内开始验证或保存非空 `checkpoint`，超时未续租会被服务端回收。
+在成员客户端向导中选择 Prover 并完成 GitHub 登录。默认不设会话时限和草稿验证次数上限；如需控制消耗，认领时可按需传入 `available_minutes` 或 `max_verify_attempts`（次数上限仅限制 `submit_proof(mode="draft")`，耗尽后仍可在有效租约内正式提交或进行拆题核验）。如需限制本地运行时间或调用次数，也可选用 `proofmesh-client` 提供的 `--max-minutes`、`--max-calls` stdio 代理参数。无论声明多长时间，节点认领后需在初始窗口内开始验证或保存非空 `checkpoint`，超时未续租会被服务端回收。
 
 ```text
 【项目背景（零前置知识可读）】

@@ -24,12 +24,9 @@ pub const MAX_TRACKED_MEMBERS: usize = 4_096;
 
 const MAX_TRACKED_ACTION_CHARS: usize = 64;
 
-/// Candidate substantive proof-work targets (#1093), matched uniformly on the
-/// orthogonal-resolved native `target` for both canonical tools and legacy
-/// aliases (so `manage_lease(action="renew")` -> `renew_lease` and legacy
-/// `renew_lease` share one classification, while `manage_lease` `status`/`list`,
-/// `get_verification_job`, `tools/list`, `initialize`, `ping` and
-/// `report_presence` are not substantive).
+/// Candidate substantive proof-work targets (#1093), matched on the resolved
+/// native handler. For `manage_lease` only `action="renew"` maps to a substantive
+/// target (`renew_lease`).
 ///
 /// Membership in this whitelist is necessary but NOT sufficient for `working`:
 /// `last_work_at` is refreshed only AFTER `execute_native_tool` returns `Ok` and

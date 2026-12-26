@@ -346,7 +346,7 @@ async fn failed_renew_and_nonexistent_node_are_connected_only_success_is_working
     );
     assert_eq!(ctx.repo.presence_writes.load(Ordering::SeqCst), 1);
 
-    // Legacy renew_lease alias on nonexistent node -> also connected only.
+    // A second failed renewal only updates last_seen_at.
     let out = ctx
         .tool(
             &ada,
@@ -359,7 +359,7 @@ async fn failed_renew_and_nonexistent_node_are_connected_only_success_is_working
     ctx.assert_connected_not_working("Ada", 120.0);
     assert_eq!(ctx.entry("Ada", 120.0).unwrap().last_seen_at, 120.0);
 
-    // Now renew succeeds -> canonical and legacy both refresh last_work_at.
+    // Successful renewals refresh last_work_at for each member.
     *ctx.repo.renew_ok.lock().unwrap() = true;
     let ok = ctx
         .tool(
@@ -401,7 +401,7 @@ async fn claim_next_empty_poll_is_connected_and_success_is_working() {
     assert_eq!(canon_empty["result"]["isError"], false);
     ctx.assert_connected_not_working("Ada", 110.0);
 
-    // Successful next-node claim via canonical and legacy -> working.
+    // Successful automatic claims count as work.
     *ctx.repo.claim_next_lease.lock().unwrap() = Some(sample_lease("n-next", 120.0));
     let ok = ctx.tool(&ada, "claim_node", json!({}), 120.0).await;
     assert_eq!(ok["result"]["isError"], false);
