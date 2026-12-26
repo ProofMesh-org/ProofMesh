@@ -2,7 +2,7 @@
 
 Host 构建还会按同一 Verifier 锁定产出独立的[五档受信验证服务包](../verifier-lanes/README.md)。Host 归档、草稿发布、正式接收器和项目绑定各自独立。上线后可在对应发布环境设置 `PRODUCTION_VERIFY_LANES`，例如 `AXIOMS,L2`，让独立 Host 更新和联合发布都核对这些档位已上报且在线。该变量默认空，不负责切流。
 
-日常改动先合入各仓 dev。发布 PR 将 Engine dev 合入 main。合并前在 [release.json](release.json) 固定已评审的 Client 和 Web 完整提交。更新 Client 时同步调整 participant-v3.yml 中固定的 Client checkout 提交，CI 会检查两处一致。Engine 取最终合并提交。Client 可以来自 dev，无须等它先进入 main。Web 从该提交在隔离 runner 上构建静态目录。两个仓库都不需要生产 SSH 权限。独立 Daemon 与独立 Goldbach 服务沿用各自线上版本。
+日常改动先合入各仓 dev。发布 PR 将 Engine dev 合入 main。合并前在 [release.json](release.json) 固定已评审的 Client 和 Web 完整提交。正式发布的 Client、Web、Verifier pin 必须是对应仓库 main 的祖先提交。participant-v3.yml 的 DEV Client checkout 单独固定在已合入 Client dev 的提交，BOM CI 检查其可达性；实际 DEV zipapp 的 Compose 只允许将稳定镜像标签替换为本次 Engine SHA 对应的 DEV 标签，其余内容与 Host 候选 Compose 逐字节一致。正式发布准备工具不修改 DEV pin。Engine 取最终合并提交。Web 从该提交在隔离 runner 上构建静态目录。两个仓库都不需要生产 SSH 权限。独立 Daemon 与独立 Goldbach 服务沿用各自线上版本。
 
 ## HTTPS 代理（Caddy）独立升级与回退
 

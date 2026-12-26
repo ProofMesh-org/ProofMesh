@@ -87,8 +87,9 @@ def test_dry_run_validates_with_plan_without_modifying_files(tmp_path):
         assert (ws / rel).read_bytes() == raw
 
 
-def test_apply_syncs_all_nine_files_and_passes_plan_and_cargo_lock(tmp_path):
+def test_apply_syncs_all_managed_files_and_passes_plan_and_cargo_lock(tmp_path):
     ws = _seed_release_workspace(tmp_path, with_git_tags=("v4.4.0",))
+    dev_pin_before = plan.dev_client_pin(ws)
     new_client = "1" * 40
     new_web = "2" * 40
     new_verifier = "3" * 40
@@ -108,6 +109,7 @@ def test_apply_syncs_all_nine_files_and_passes_plan_and_cargo_lock(tmp_path):
     assert res.dry_run is False
     assert plan.release_version(ws) == "4.4.1"
     resolved = plan.plan(ws)
+    assert plan.dev_client_pin(ws) == dev_pin_before
     assert resolved == {
         "client": new_client,
         "web": new_web,

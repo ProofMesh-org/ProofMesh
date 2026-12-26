@@ -328,6 +328,17 @@ def test_plan_check_bom_rejects_drift(tmp_path):
         dst.write_bytes((ROOT / rel).read_bytes())
 
     assert plan.check_bom(tmp_path)["verifier"] == plan.plan(tmp_path)["verifier"]
+    # DEV Client pin remains independent of the stable release pin.
+    pv3_path = tmp_path / ".github/workflows/participant-v3.yml"
+    orig_pv3 = pv3_path.read_text(encoding="utf-8")
+    dev_pin = plan.dev_client_pin(tmp_path)
+    pv3_path.write_text(orig_pv3.replace(dev_pin, "a" * 40), encoding="utf-8")
+    assert plan.dev_client_pin(tmp_path) == "a" * 40
+    assert plan.plan(tmp_path)["client"] == plan.plan(ROOT)["client"]
+    pv3_path.write_text(orig_pv3.replace(dev_pin, "dev"), encoding="utf-8")
+    with pytest.raises(ValueError, match="pin DEV Client"):
+        plan.check_bom(tmp_path)
+    pv3_path.write_text(orig_pv3, encoding="utf-8")
 
     # 1. Verifier commit mismatch between release.json and workbenches-v1.json.
     wb_path = tmp_path / "tests/cross_repo/workbenches-v1.json"

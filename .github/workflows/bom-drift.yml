@@ -90,3 +90,15 @@ jobs:
             sha=$(jq -er --arg k "$key" '.[$k].commit' tests/cross_repo/workbenches-v1.json)
             check_main_pin "$repo" "$sha"
           done
+      - name: Verify DEV Client pin is on dev
+        if: github.event_name == 'pull_request' || github.ref == 'refs/heads/dev'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sha=$(python3 deploy/production/plan.py --dev-client)
+          status=$(gh api "repos/ProofMesh-org/proofmesh-client/compare/dev...${sha}" --jq .status)
+          if [[ "$status" != "identical" && "$status" != "behind" ]]; then
+            echo "::error::DEV Client pin $sha is not on dev (status=$status)"
+            exit 1
+          fi
