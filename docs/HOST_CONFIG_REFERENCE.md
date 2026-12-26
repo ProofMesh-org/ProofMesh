@@ -65,6 +65,7 @@ PROOFMESH_CAPABILITIES  >  PROOFMESH_RUST_ROUTES  >  PROOFMESH_RUST_TAKEOVER  > 
 | `PROOFMESH_CAPABILITIES` | 未设=`core-read`（模板=`core`） | 否 | `config/parsing.rs` | 统一路由能力配置（支持 `core`/`core-read`/`none` 及单项；已退役的 `goldbach-ops` 等令牌告警忽略） |
 | `PROOFMESH_RUST_HOST_TOKEN` | 无 | 是（已脱敏） | `config.rs` | Host 级静态管理/Planner 令牌 |
 | `PROOFMESH_RUST_MEMBER_TOKENS` | 无 | 是（已脱敏） | `config.rs`, `config/parsing.rs` | 静态成员令牌 `member_id:token:role[,role];...` |
+| `PROOFMESH_RUST_CONTRIBUTION_ROLLUPS` | 无 | 是（不回显） | `config.rs`, `wiring/runtime.rs` | [已复核的历史贡献归并](CONTRIBUTION_ROLLUPS.md)，私有 JSON 数组，重启生效，仅影响实时展示 |
 | `PROOFMESH_ORIGIN` | 无 | 否 | `config.rs` | 浏览器访问来源（OAuth 回调与 Cookie CSRF 校验） |
 | `PROOFMESH_RUST_GITHUB_LOGIN` | `false` | 否 | `config.rs` | 启用 GitHub 登录与会话读取 |
 | `PROOFMESH_GITHUB_CLIENT_ID` | 无 | 否 | `config.rs` | GitHub App Client ID（须与 Secret 成对配置） |

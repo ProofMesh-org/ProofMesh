@@ -125,6 +125,10 @@ impl ClusterRepository for PgRepositories {
         raw.tasks = tasks::summaries(&mut tx, now, &TaskListFilter::default()).await?;
         raw.totals = ClusterTotalsRecord::decode(&sqlx::query(TOTALS).fetch_one(&mut *tx).await?)?;
         raw.contributions = super::contribution::load(&mut tx, &self.live_cache).await?;
+        raw.contribution_rollups.by_member = self
+            .contribution_rollups
+            .resolve(&mut tx, &raw.contributions)
+            .await?;
         tx.commit().await?;
         Ok(raw)
     }
@@ -151,6 +155,10 @@ impl ClusterRepository for PgRepositories {
             value.recent_notes = super::telemetry::notes(&mut tx).await?;
         }
         value.contributions = super::contribution::load(&mut tx, &self.live_cache).await?;
+        value.contribution_rollups.by_member = self
+            .contribution_rollups
+            .resolve(&mut tx, &value.contributions)
+            .await?;
         if task_details {
             (value.task_nodes, value.task_failures) = tasks::task_details(
                 &mut tx,

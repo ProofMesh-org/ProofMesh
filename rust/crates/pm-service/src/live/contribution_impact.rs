@@ -1,4 +1,4 @@
-use pm_domain::{canonical_member, ContributionNode, DomainError};
+use pm_domain::{ContributionNode, DomainError};
 use regex_automata::meta::Regex;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -65,6 +65,7 @@ fn template(statement: &str) -> Vec<Option<String>> {
 pub(super) fn proof_impact<'a>(
     nodes: &'a [ContributionNode],
     by_id: &BTreeMap<&str, &'a ContributionNode>,
+    member_of: impl Fn(&'a str) -> &'a str,
 ) -> Result<BTreeMap<&'a str, f64>, DomainError> {
     let mut children = BTreeMap::new();
     for child in nodes.iter().filter(|n| n.status != "PRUNED") {
@@ -98,7 +99,7 @@ pub(super) fn proof_impact<'a>(
             .contributor
             .as_deref()
             .filter(|s| !s.is_empty())
-            .map(canonical_member)
+            .map(&member_of)
         else {
             continue;
         };
@@ -128,7 +129,7 @@ pub(super) fn proof_impact<'a>(
                     .contributor
                     .as_deref()
                     .filter(|c| !c.is_empty())
-                    .map(canonical_member)
+                    .map(&member_of)
                 {
                     *impact.entry(author).or_default() +=
                         share * if author == solver { 0.25 } else { 1. };

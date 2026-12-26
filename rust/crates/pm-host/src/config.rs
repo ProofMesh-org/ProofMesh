@@ -45,6 +45,7 @@ pub(crate) const DEFAULT_L1_SANDBOX: &str = "remote";
 pub(crate) const DEFAULT_BACKEND: &str = "lean";
 pub(crate) const DEFAULT_RECLAIM_INTERVAL_SECS: u64 = 5;
 pub(crate) const DEFAULT_MCP_LEASE_TTL_SECS: u64 = 1800;
+const CONTRIBUTION_ROLLUPS_ENV: &str = "PROOFMESH_RUST_CONTRIBUTION_ROLLUPS";
 
 /// A static member credential declared on the command line/environment.
 ///
@@ -109,6 +110,8 @@ pub struct HostConfig {
     pub public_dashboard: bool,
     pub host_token: Option<String>,
     pub member_tokens: Vec<StaticMemberToken>,
+    /// Private scoring configuration. Omit from Debug and public runtime settings.
+    pub contribution_rollups: pm_data::ContributionRollups,
     pub pg_schema: Option<String>,
     pub pg_max_connections: u32,
     pub pg_read_max_connections: Option<u32>,
@@ -130,6 +133,13 @@ impl HostConfig {
     /// `build_commit` / `deployed_at` from compile-time and adjacent release
     /// metadata next to the running binary.
     pub fn from_env() -> Result<Self, String> {
+        // A malformed private mapping must not silently disable a reviewed rollup.
+        if matches!(
+            std::env::var(CONTRIBUTION_ROLLUPS_ENV),
+            Err(std::env::VarError::NotUnicode(_))
+        ) {
+            return Err(format!("invalid {CONTRIBUTION_ROLLUPS_ENV} encoding"));
+        }
         let mut config = Self::from_lookup(|key| std::env::var(key).ok())?;
         let compiled = release::compiled_commit();
         let exe_path = std::env::current_exe().ok();
@@ -256,6 +266,19 @@ impl HostConfig {
             Some(raw) => parse_member_tokens(&raw)?,
             None => load_python_member_tokens(&lookup)?,
         };
+        let contribution_rollups = match lookup(CONTRIBUTION_ROLLUPS_ENV) {
+            Some(raw) => pm_data::ContributionRollups::parse(&raw)
+                .map_err(|_| format!("invalid {CONTRIBUTION_ROLLUPS_ENV}"))?,
+            None => pm_data::ContributionRollups::default(),
+        };
+        if member_tokens.iter().any(|member| {
+            contribution_rollups.contains_source(&member.member_id)
+                || contribution_rollups.contains_target(&member.member_id)
+        }) {
+            return Err(format!(
+                "{CONTRIBUTION_ROLLUPS_ENV} conflicts with a static member identity"
+            ));
+        }
         let installer_origin = match lookup("PROOFMESH_INSTALLER_ORIGIN")
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
@@ -579,6 +602,7 @@ impl HostConfig {
             },
             host_token,
             member_tokens,
+            contribution_rollups,
             pg_schema,
             pg_max_connections,
             pg_read_max_connections,

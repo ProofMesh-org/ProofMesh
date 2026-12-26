@@ -328,6 +328,19 @@ pub struct LiveUsage {
     pub notes_count: i64,
 }
 
+#[derive(Clone, Default, PartialEq)]
+pub struct ReportRollups {
+    pub by_member: std::collections::BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for ReportRollups {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReportRollups")
+            .field("count", &self.by_member.len())
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ClusterLiveRaw {
     /// Effective node rows for tasks with a dispatchable frontier, from this snapshot.
@@ -338,6 +351,10 @@ pub struct ClusterLiveRaw {
     pub task_failures: std::collections::BTreeMap<String, Vec<TaskFailureClassRecord>>,
     #[serde(default)]
     pub contributions: crate::ContributionInputs,
+    /// Exact historical member keys mapped to their display owner for live reports.
+    /// Internal to this read snapshot. Never used for access, presence or settlement.
+    #[serde(skip)]
+    pub contribution_rollups: ReportRollups,
     #[serde(default)]
     pub recent_notes: Vec<crate::TaskNote>,
     pub researchers: Vec<String>,
