@@ -289,6 +289,12 @@
       "name": "task-pause-reason",
       "sql": "migrations/0039-task-pause-reason.sql",
       "checksum": "847fcbfbbef26a7332f8c65318de3f6ab72a37aad099789d00dce02626e80622"
+    },
+    {
+      "version": 40,
+      "name": "replan-verification-jobs",
+      "sql": "migrations/0040-replan-verification-jobs.sql",
+      "checksum": "c1edcef965e0debd1bdf08f5393dbe1a2e233b018a33e5c134114079db8ed51a"
     }
   ]
 }

@@ -21,6 +21,9 @@ use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
+#[path = "pg_replan_lifecycle/durable.rs"]
+mod durable;
+
 struct Cleanup {
     admin: PgPoolHandle,
     schema: String,

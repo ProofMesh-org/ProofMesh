@@ -4,6 +4,7 @@
 use crate::PublicVerificationJobRecord;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 /// Frozen statement and imports of a prerequisite node (`depends_on`) required
 /// to assemble a standalone Lean 4 leaf verification file.
@@ -47,6 +48,38 @@ pub struct LeafVerificationContext {
 pub struct DecompositionVerificationContext {
     pub leaf: LeafVerificationContext,
     pub shared_children: Vec<LeafDependencyStatement>,
+}
+
+/// Only these operations reserve a Host job without a Prover lease.
+/// Proposal approvals already have a durable proposal and a separate retry key.
+pub fn is_replan_verification_job(operation: &str) -> bool {
+    matches!(operation, "propose_replan" | "replan_node")
+}
+
+impl DecompositionVerificationContext {
+    /// Bind a glue verdict to the exact graph inputs and import policy. A lease
+    /// renewal or a draft budget update does not change the Lean obligation.
+    pub fn replan_context_digest(&self) -> Result<String, crate::DomainError> {
+        let leaf = &self.leaf;
+        let bytes = serde_json::to_vec(&(
+            &leaf.task_id,
+            &leaf.node_id,
+            leaf.node_version,
+            &leaf.status,
+            leaf.lease_epoch,
+            &leaf.backend,
+            &leaf.module_name,
+            &leaf.shared_prelude,
+            &leaf.statement,
+            &leaf.node_imports,
+            &leaf.task_imports,
+            &leaf.allowed_imports,
+            &leaf.deps,
+            &self.shared_children,
+        ))
+        .map_err(|e| crate::DomainError::Internal(format!("encode replan context: {e}")))?;
+        Ok(format!("{:x}", Sha256::digest(bytes)))
+    }
 }
 
 /// Stored row in `external_verification_jobs` linking a public `vj_*` job to
@@ -182,4 +215,26 @@ pub struct DeliveryVerificationCandidate {
     pub work_status: String,
     pub review_status: String,
     pub bench_enabled: bool,
+}
+
+#[test]
+fn replan_digest_tracks_verification_inputs_but_ignores_lease_renewals() {
+    let mut context = DecompositionVerificationContext::default();
+    context.leaf.deps.push(LeafDependencyStatement::default());
+    let original = context.replan_context_digest().unwrap();
+    context.leaf.lease_expires_at = Some(130.0);
+    context.leaf.verify_attempts_used += 1;
+    assert_eq!(context.replan_context_digest().unwrap(), original);
+    for mutation in [
+        |c: &mut DecompositionVerificationContext| c.leaf.node_version += 1,
+        |c: &mut DecompositionVerificationContext| c.leaf.lease_epoch += 1,
+        |c: &mut DecompositionVerificationContext| c.leaf.status = "VERIFIED".into(),
+        |c: &mut DecompositionVerificationContext| c.leaf.allowed_imports.push("Mathlib".into()),
+        |c: &mut DecompositionVerificationContext| c.leaf.deps[0].statement = "False".into(),
+        |c: &mut DecompositionVerificationContext| c.shared_children.push(Default::default()),
+    ] {
+        let mut changed = context.clone();
+        mutation(&mut changed);
+        assert_ne!(changed.replan_context_digest().unwrap(), original);
+    }
 }

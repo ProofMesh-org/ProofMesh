@@ -5,6 +5,8 @@ mod helpers;
 mod mcp_jobs;
 mod settle;
 
+pub(super) use helpers::load_decomposition_context_in_tx;
+
 use super::PgRepositories;
 use crate::DataError;
 use async_trait::async_trait;
@@ -43,7 +45,8 @@ pub trait ExternalVerifierRepository: Send + Sync {
         submission_id: &str,
     ) -> Result<Option<ExternalVerificationJobRecord>, DataError>;
 
-    /// Atomically verifies the active lease + attempt budget, inserts a pending
+    /// Replan glue jobs reserve only a target version, without changing a lease.
+    /// For other operations, atomically verifies the active lease + attempt budget, inserts a pending
     /// `external_verification_jobs` row (or returns the conflicting existing row
     /// with `inserted = false`), clears `initial_activity_deadline_at`, extends
     /// the active lease within `session_deadline_at`, increments
@@ -94,6 +97,17 @@ pub trait ExternalVerifierRepository: Send + Sync {
     ) -> Result<Vec<ExternalVerificationJobRecord>, DataError>;
 
     async fn touch_external_job(&self, job_id: &str, now: f64) -> Result<(), DataError>;
+
+    /// Claim one missing, unacknowledged replan dispatch. Repositories without
+    /// a durable compare-and-set cannot safely re-send an uncertain request.
+    async fn claim_replan_resend(
+        &self,
+        _job: &ExternalVerificationJobRecord,
+        _now: f64,
+        _cutoff: f64,
+    ) -> Result<bool, DataError> {
+        Ok(false)
+    }
 
     /// Atomically settles a pending `external_verification_jobs` row (`pending: TRUE -> FALSE`)
     /// when `verifier_request_json` matches `expected_request_json`, records the audit run, and
@@ -289,6 +303,15 @@ impl ExternalVerifierRepository for PgRepositories {
 
     async fn touch_external_job(&self, job_id: &str, now: f64) -> Result<(), DataError> {
         mcp_jobs::touch_external_job(self, job_id, now).await
+    }
+
+    async fn claim_replan_resend(
+        &self,
+        job: &ExternalVerificationJobRecord,
+        now: f64,
+        cutoff: f64,
+    ) -> Result<bool, DataError> {
+        mcp_jobs::claim_replan_resend(self, job, now, cutoff).await
     }
 
     async fn complete_external_job(

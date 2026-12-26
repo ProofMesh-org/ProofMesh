@@ -5,7 +5,7 @@
 
 use pm_data::{DataError, PlannerWriteRepository, RuntimeSettingsRepository, TaskRepository};
 use pm_domain::*;
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -678,9 +678,13 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
                 "trusted external verifier is not configured for approve_replan_proposal".into(),
             ));
         };
-        let effective_imports = match verifier
+        let (effective_imports, context_digest) = match verifier
             .verify_replan_glue(crate::verifier::ReplanGlueVerifyInput {
                 operation: "approve_replan_proposal".into(),
+                actor: actor.clone(),
+                agent_id: None,
+                instance_session: None,
+                now,
                 proposal_id: Some(proposal.proposal_id.clone()),
                 target_node_id: proposal.target_node_id.clone(),
                 expected_version: Some(proposal.target_version),
@@ -693,8 +697,10 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
             .await?
         {
             crate::verifier::ReplanGlueVerifyOutcome::Passed {
-                effective_imports, ..
-            } => effective_imports,
+                effective_imports,
+                context_digest,
+                ..
+            } => (effective_imports, context_digest),
             crate::verifier::ReplanGlueVerifyOutcome::Stale {
                 target_status,
                 current_version,
@@ -728,6 +734,7 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
                 &ApplyReplanDecompositionRequest {
                     target_node_id: proposal.target_node_id,
                     expected_version: Some(proposal.target_version),
+                    expected_context_digest: context_digest,
                     keep_children: proposal.keep_children,
                     shared_child_ids: proposal.shared_child_ids,
                     children: proposal.child_specs,
@@ -765,20 +772,17 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
             .ok_or_else(|| DomainError::NotFound(target_node_id.to_string()))?;
         self.repo.authorize_task_management(actor, &task_id).await?;
 
-        let mut seen_keep = BTreeSet::new();
-        for id in &keep_children {
-            if !seen_keep.insert(id.as_str()) {
-                return Err(DomainError::BadRequest(format!(
-                    "duplicate entry {id:?} in keep_children"
-                )));
-            }
-        }
-        let mut seen_shared = BTreeSet::new();
-        for id in &shared_child_ids {
-            if !seen_shared.insert(id.as_str()) {
-                return Err(DomainError::BadRequest(format!(
-                    "duplicate entry {id:?} in shared_child_ids"
-                )));
+        for (name, ids) in [
+            ("keep_children", &keep_children),
+            ("shared_child_ids", &shared_child_ids),
+        ] {
+            let mut seen = BTreeSet::new();
+            for id in ids {
+                if !seen.insert(id.as_str()) {
+                    return Err(DomainError::BadRequest(format!(
+                        "duplicate entry {id:?} in {name}"
+                    )));
+                }
             }
         }
         let total = keep_children.len() + children.len() + shared_child_ids.len();
@@ -806,9 +810,13 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
                 "trusted external verifier is not configured for replan_node".into(),
             ));
         };
-        let (effective_imports, target_version) = match verifier
+        let (effective_imports, target_version, context_digest) = match verifier
             .verify_replan_glue(crate::verifier::ReplanGlueVerifyInput {
                 operation: "replan_node".into(),
+                actor: actor.clone(),
+                agent_id: None,
+                instance_session: None,
+                now,
                 proposal_id: None,
                 target_node_id: target_node_id.to_string(),
                 expected_version: None,
@@ -823,8 +831,9 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
             crate::verifier::ReplanGlueVerifyOutcome::Passed {
                 effective_imports,
                 target_version,
+                context_digest,
                 ..
-            } => (effective_imports, target_version),
+            } => (effective_imports, target_version, context_digest),
             crate::verifier::ReplanGlueVerifyOutcome::Stale {
                 target_status,
                 current_version,
@@ -843,6 +852,7 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
                 &ApplyReplanDecompositionRequest {
                     target_node_id: target_node_id.to_string(),
                     expected_version: Some(target_version),
+                    expected_context_digest: context_digest,
                     keep_children,
                     shared_child_ids,
                     children,
@@ -895,100 +905,8 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
     }
 }
 
+mod credits;
+pub use credits::task_credits;
+
 #[cfg(test)]
 mod tests;
-
-/// Generic task credits view (`GET /api/tasks/{task_id}/credits` and MCP `get_task_credits`):
-/// per-member attribution rows, primary model/harness selection, and attribution Markdown.
-pub async fn task_credits<R: TaskRepository>(
-    repo: &R,
-    task_id: &str,
-) -> Result<Value, DomainError> {
-    if !repo
-        .task_exists(task_id)
-        .await
-        .map_err(DataError::into_domain)?
-    {
-        return Err(DomainError::NotFound(format!("task {task_id}")));
-    }
-    let rows = repo
-        .task_credit_rows(task_id)
-        .await
-        .map_err(DataError::into_domain)?;
-    let contributors: Vec<Value> = rows
-        .iter()
-        .map(|row| {
-            json!({
-                "contributor": row.contributor,
-                "model_id": row.model_id,
-                "model_family": row.model_family,
-                "harness": row.harness,
-                "harness_version": row.harness_version,
-                "verified_leaves": row.verified_leaves,
-                "decompositions": row.decompositions,
-            })
-        })
-        .collect();
-    let mut models: BTreeMap<&str, i64> = BTreeMap::new();
-    let mut harnesses: BTreeMap<&str, i64> = BTreeMap::new();
-    let mut lines: Vec<String> = Vec::new();
-    for row in &rows {
-        let count = row.verified_leaves + row.decompositions;
-        *models.entry(row.model_id.as_str()).or_default() += count;
-        *harnesses.entry(row.harness.as_str()).or_default() += count;
-        let line = format!(
-            "{} | {} ({}) | {} {} | {} verified leaves, {} decompositions",
-            row.contributor,
-            row.model_id,
-            row.model_family,
-            row.harness,
-            row.harness_version.as_deref().unwrap_or("None"),
-            row.verified_leaves,
-            row.decompositions,
-        );
-        lines.push(format!(
-            "    {}",
-            collapse_whitespace(&pm_domain::clean_peer_text(&line))
-        ));
-    }
-    let model = primary_of(&models);
-    let harness = primary_of(&harnesses);
-    let mut markdown = vec![
-        "### ProofMesh attribution".to_string(),
-        String::new(),
-        format!(
-            "    Primary model: {}",
-            collapse_whitespace(&pm_domain::clean_peer_text(&model))
-        ),
-        format!(
-            "    Primary harness: {}",
-            collapse_whitespace(&pm_domain::clean_peer_text(&harness))
-        ),
-        String::new(),
-    ];
-    if lines.is_empty() {
-        markdown.push("No credited contributions yet.".to_string());
-    } else {
-        markdown.extend(lines);
-    }
-    Ok(json!({
-        "primary_model": model,
-        "primary_harness": harness,
-        "contributors": contributors,
-        "attribution_markdown": markdown.join("\n"),
-    }))
-}
-
-fn primary_of(counts: &BTreeMap<&str, i64>) -> String {
-    counts
-        .iter()
-        .min_by(|(name_a, count_a), (name_b, count_b)| {
-            count_b.cmp(count_a).then_with(|| name_a.cmp(name_b))
-        })
-        .map(|(name, _)| name.to_string())
-        .unwrap_or_else(|| "unknown".to_string())
-}
-
-fn collapse_whitespace(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}

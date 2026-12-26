@@ -238,6 +238,7 @@ pub(super) const SELECT_LATEST_SUBMISSION_ATTEMPT: &str = "
 SELECT status AS state, COALESCE(pm_json_text(result_json, '$.error'), '') AS error
 FROM external_verification_jobs
 WHERE node_id = $1 AND agent_id = $2
+  AND operation NOT IN ('propose_replan', 'replan_node')
 ORDER BY updated_at DESC
 LIMIT 1";
 
