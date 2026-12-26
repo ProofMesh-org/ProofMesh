@@ -2,8 +2,8 @@
 //! - Retired `GET /api/tasks/{id}/certificate` -> `404 route_retired`
 //! - `GET /api/admin/goldbach/{gap}?submit_format=kproof` -> `400` after auth
 //! - `POST /mcp` emits `X-ProofMesh-Tools-Hash` header
-//! - `GET /api/v4/projects/{project}/roster` requires authenticated named member (`SEAM-05`)
-//! - `POST /api/v4/projects/{project}/settlements` requires CSRF/member and returns `no-store`
+//! - `GET /api/v4/projects/{project}/roster` requires host admin (`SEAM-05`)
+//! - `POST /api/v4/projects/{project}/settlements` requires host admin + CSRF and returns `no-store`
 
 use super::*;
 use pm_domain::projects::{ProjectAction, ProjectPage};
@@ -28,6 +28,9 @@ impl ProjectApi for StubProjects {
         project: &str,
         action: ProjectAction,
     ) -> Result<Value, DomainError> {
+        if project == "missing" {
+            return Err(DomainError::NotFound("project_resource_not_found".into()));
+        }
         match action {
             ProjectAction::Roster => Ok(json!({
                 "project_id": project,
@@ -196,27 +199,44 @@ async fn project_roster_and_settlements_enforce_auth_and_no_store_headers() {
         .unwrap();
     assert_eq!(anon.status(), StatusCode::UNAUTHORIZED);
 
-    // Unnamed Host token without member_id is rejected on roster.
-    let unnamed = app
-        .clone()
-        .oneshot(
+    // Non-admin member & non-admin named planner receive `403 admin_required` on roster.
+    for token in ["member", "named-planner"] {
+        let (status, _, bytes) = call(
+            app.clone(),
             Request::builder()
                 .uri("/api/v4/projects/demo/roster")
-                .header(header::AUTHORIZATION, "Bearer planner")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
                 .body(Body::empty())
                 .unwrap(),
         )
-        .await
-        .unwrap();
-    assert_eq!(unnamed.status(), StatusCode::FORBIDDEN);
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "token {token} must be forbidden on roster"
+        );
+        assert_eq!(json(&bytes)["error"], "admin_required");
+    }
 
-    // Query parameters are rejected on roster.
+    // Instance-scoped token is rejected (403) on roster.
+    let (inst_status, _, _) = call(
+        app.clone(),
+        Request::builder()
+            .uri("/api/v4/projects/demo/roster")
+            .header(header::AUTHORIZATION, "Bearer prover-instance")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(inst_status, StatusCode::FORBIDDEN);
+
+    // Query parameters are rejected on roster even for host admins.
     let bad_query = app
         .clone()
         .oneshot(
             Request::builder()
                 .uri("/api/v4/projects/demo/roster?extra=1")
-                .header(header::AUTHORIZATION, "Bearer member")
+                .header(header::AUTHORIZATION, "Bearer admin")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -224,29 +244,51 @@ async fn project_roster_and_settlements_enforce_auth_and_no_store_headers() {
         .unwrap();
     assert_eq!(bad_query.status(), StatusCode::BAD_REQUEST);
 
-    // Authenticated named member succeeds with no-store & Vary headers.
-    let ok_roster = app
+    // Unknown project returns 404 for host admin.
+    let missing_roster = app
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/api/v4/projects/demo/roster")
-                .header(header::AUTHORIZATION, "Bearer member")
+                .uri("/api/v4/projects/missing/roster")
+                .header(header::AUTHORIZATION, "Bearer admin")
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(ok_roster.status(), StatusCode::OK);
-    assert_eq!(
-        header_text(ok_roster.headers(), "cache-control"),
-        "no-store"
-    );
-    assert_eq!(
-        header_text(ok_roster.headers(), "vary"),
-        "Authorization, Cookie"
-    );
+    assert_eq!(missing_roster.status(), StatusCode::NOT_FOUND);
 
-    // POST /settlements rejects anonymous callers and accepts valid SettlementEvent.
+    // Both named host admin (`admin`) and unnamed host-admin token (`planner`)
+    // succeed with `Cache-Control: no-store` & `Vary: Authorization, Cookie`.
+    for token in ["admin", "planner"] {
+        let ok_roster = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v4/projects/demo/roster")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            ok_roster.status(),
+            StatusCode::OK,
+            "host admin token {token} must succeed on roster"
+        );
+        assert_eq!(
+            header_text(ok_roster.headers(), "cache-control"),
+            "no-store"
+        );
+        assert_eq!(
+            header_text(ok_roster.headers(), "vary"),
+            "Authorization, Cookie"
+        );
+    }
+
+    // POST /settlements rejects anonymous, non-admin members/planners, instance
+    // tokens, cross-origin CSRF, and query parameters; accepts host admins.
     let ev = json!({
         "event_id": "evt-1",
         "source": "problem_pass",
@@ -271,20 +313,86 @@ async fn project_roster_and_settlements_enforce_auth_and_no_store_headers() {
         .unwrap();
     assert_eq!(anon_settle.status(), StatusCode::UNAUTHORIZED);
 
-    let (ok_status, ok_headers, ok_bytes) = call(
-        app,
+    for token in ["member", "named-planner"] {
+        let (status, _, bytes) = call(
+            app.clone(),
+            Request::builder()
+                .method("POST")
+                .uri("/api/v4/projects/demo/settlements")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(ev.to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "token {token} must be forbidden on settlements"
+        );
+        assert_eq!(json(&bytes)["error"], "admin_required");
+    }
+
+    let (inst_settle_status, _, _) = call(
+        app.clone(),
         Request::builder()
             .method("POST")
             .uri("/api/v4/projects/demo/settlements")
-            .header(header::AUTHORIZATION, "Bearer member")
+            .header(header::AUTHORIZATION, "Bearer prover-instance")
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(ev.to_string()))
             .unwrap(),
     )
     .await;
-    assert_eq!(ok_status, StatusCode::OK);
-    assert_eq!(header_text(&ok_headers, "cache-control"), "no-store");
-    let settle_body = json(&ok_bytes);
-    assert_eq!(settle_body["event_id"], "evt-1");
-    assert_eq!(settle_body["deduplicated"], false);
+    assert_eq!(inst_settle_status, StatusCode::FORBIDDEN);
+
+    let (csrf_status, _, _) = call(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/v4/projects/demo/settlements")
+            .header(header::AUTHORIZATION, "Bearer admin")
+            .header(header::ORIGIN, "https://evil.example")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(ev.to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(csrf_status, StatusCode::FORBIDDEN);
+
+    let (bad_settle_query, _, _) = call(
+        app.clone(),
+        Request::builder()
+            .method("POST")
+            .uri("/api/v4/projects/demo/settlements?extra=1")
+            .header(header::AUTHORIZATION, "Bearer admin")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(ev.to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(bad_settle_query, StatusCode::BAD_REQUEST);
+
+    for token in ["admin", "planner"] {
+        let (ok_status, ok_headers, ok_bytes) = call(
+            app.clone(),
+            Request::builder()
+                .method("POST")
+                .uri("/api/v4/projects/demo/settlements")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(ev.to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            ok_status,
+            StatusCode::OK,
+            "host admin token {token} must succeed on settlements"
+        );
+        assert_eq!(header_text(&ok_headers, "cache-control"), "no-store");
+        let settle_body = json(&ok_bytes);
+        assert_eq!(settle_body["event_id"], "evt-1");
+        assert_eq!(settle_body["deduplicated"], false);
+    }
 }
