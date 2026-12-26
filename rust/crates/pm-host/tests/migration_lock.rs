@@ -205,6 +205,20 @@ async fn migration_lock_timeout_fails_without_partial_ledger_then_retry_succeeds
     pm_data::apply_schema_migrations(&upgrade, &previous, 1.)
         .await
         .unwrap();
+    // An ordinary staging upload runs this command while the old Host is live.
+    // It must reject the pending migration without preparing or recording 0043.
+    let preflight = wait_bounded(migration_process(
+        &dsn,
+        &empty_schema,
+        "--check-migrations",
+        "5000",
+    ))
+    .await;
+    assert_eq!(preflight.status.code(), Some(2));
+    let still_pending: bool = sqlx::query_scalar(
+        "SELECT max(version)=42 AND to_regclass('nodes_leased_by_owner') IS NULL FROM schema_migrations",
+    ).fetch_one(upgrade.pool()).await.unwrap();
+    assert!(still_pending, "read-only check must leave 0043 pending");
     let ready = prepare().await;
     assert!(
         ready.status.success(),

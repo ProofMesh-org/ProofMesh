@@ -25,6 +25,13 @@
 
 由运维人员单独更新固定的 [SSH 接收器](../deploy/proofmesh-host-deploy.sh)。普通上传只运行 `--check-migrations`，不执行 DDL。旧版二进制若不支持此命令会被拒绝。首次部署在确认空库及目标 schema 后，先以服务用户在已经加载 Host 环境的会话运行候选 `pm-host --migrate`，再核对清单。
 
+更新接收器前先暂停新上传，等待已有接收器进程全部退出，包括仍在等锁的进程。替换脚本并核对摘要后再恢复上传。部署锁只串行化部署，不能约束独立的安装操作。并发替换可能让已打开旧脚本的 Bash 按路径读到新文件的摘要。
+
+每次发布先核对两条日志，记录作业链接、文件摘要和发布 SHA 即可。请勿粘贴环境文件、密钥、数据库内容或备份。
+
+- `STAGING_RECEIVER sha256=… release=…` 分别记录锁内读取的接收器文件摘要和上传的发布 SHA。运维人员应核对 SSH 强制命令实际调用的文件，默认用 `sha256sum /usr/local/libexec/proofmesh-host-deploy`。把安装接收器时的提交号设为 `RECEIVER_REV`，在仓库中用 `git show "${RECEIVER_REV:?}:deploy/proofmesh-host-deploy.sh" | sha256sum` 比对原始字节。发布 SHA 不能代替接收器版本。
+- `STAGING_MIGRATION mode=check-only` 表示即将只读检查。`mode=approved` 仅在归档目录校验通过且本地授权已转为待恢复标记后、执行迁移前输出。仍须核对授权记录、备份及最终的 `DEPLOY_OK` 和健康检查结果。缺行可能是旧版接收器或提前失败，不能据此推断已获授权或迁移成功。
+
 需要改库时，运维人员在预发主机上以 root 创建 `/opt/proofmesh/.host-migration-window`，权限 `0600`，内容为本次上传使用的完整提交 SHA（单行）。授权文件由接收器所有，禁止符号链接和组或其他用户写入。它只匹配一次指定发布，SSH 上传不能开启此模式。
 
 - 接收器在部署锁内停止 `pm-host.service`，以服务用户执行 `pg_dump -Fc` 并校验归档目录。完整备份发布到 `/opt/proofmesh/backups/`，同时保存 `.previous` 旧二进制路径和已有的 `.release` 元数据。备份失败会清理半成品并尝试恢复原先运行的服务，未消费的授权文件须由运维人员复核或撤回。
