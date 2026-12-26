@@ -3,6 +3,61 @@ use pm_domain::LeafDependencyStatement;
 use serde_json::json;
 
 #[test]
+fn refutation_negates_the_whole_statement_with_deps_outside_not() {
+    let mut leaf = LeafVerificationContext {
+        node_id: "simple".into(),
+        statement: "theorem bad (n : Nat) : n + 1 ≤ 2 * n -- frozen".into(),
+        node_imports: vec!["Init".into()],
+        ..Default::default()
+    };
+    let body = "by\n  intro h\n  exact Nat.not_succ_le_zero 0 (h 0)";
+    let named = assemble_refutation_obligation(&leaf, body).unwrap();
+    assert_eq!(
+        named.signature,
+        "theorem bad : ¬ (∀ (n : Nat), (n + 1 ≤ 2 * n))"
+    );
+    assert_eq!(
+        named.source,
+        concat!(
+            "import Init\nsection\n",
+            "theorem bad : ¬ (∀ (n : Nat), (n + 1 ≤ 2 * n)) :=\n",
+            "  by\n    intro h\n    exact Nat.not_succ_le_zero 0 (h 0)\nend\n"
+        )
+    );
+    leaf.deps.push(LeafDependencyStatement {
+        node_id: "prior".into(),
+        statement: "True".into(),
+        ..Default::default()
+    });
+    let conditional = assemble_refutation_obligation(&leaf, body).unwrap();
+    assert_eq!(
+        conditional.signature,
+        "theorem goal (prior : (True)) : (¬ (∀ (n : Nat), (n + 1 ≤ 2 * n)))"
+    );
+    leaf.statement = "True → False".into();
+    assert!(
+        assemble_refutation_obligation(&leaf, "by exact fun h => h trivial")
+            .unwrap()
+            .signature
+            .ends_with("¬ (True → False)")
+    );
+    for invalid in [
+        "0",
+        "by sorry",
+        "by admit",
+        "by\n  exact sorryAx _ true",
+        "theorem t : True := by trivial",
+    ] {
+        assert!(
+            assemble_refutation_obligation(&leaf, invalid).is_err(),
+            "{invalid}"
+        );
+    }
+    leaf.statement = "theorem invalid".into();
+    assert!(assemble_refutation_obligation(&leaf, body).is_err());
+}
+
+#[test]
 fn assembles_isolated_leaf_with_deps_helpers_sanitized_binders_and_hygiene() {
     let ctx = LeafVerificationContext {
         node_id: "node-leaf-1".into(),

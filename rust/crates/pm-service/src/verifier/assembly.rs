@@ -573,6 +573,33 @@ pub fn assemble_leaf_obligation(
     })
 }
 
+/// Negate the *closed* frozen proposition. In particular, theorem binders
+/// belong inside Not and dependency hypotheses stay outside it. Preserve the
+/// normal bare section for a named root and use exactly its import policy.
+pub(super) fn assemble_refutation_obligation(
+    ctx: &LeafVerificationContext,
+    proof_body: &str,
+) -> Result<AssembledLeanLeaf, DomainError> {
+    let visible = visible_lean_source(proof_body)?;
+    if visible.split_whitespace().next() != Some("by")
+        || crate::mcp::skeleton::contains_placeholder_token(proof_body)?
+    {
+        return Err(DomainError::BadRequest(
+            "refutation requires a complete by proof without placeholders".into(),
+        ));
+    }
+    let stmt = normalize_statement(&ctx.statement, "node statement")?;
+    let mut negated = ctx.clone();
+    negated.statement = if stmt.starts_with("theorem ") {
+        let parsed = parse_theorem_statement(&stmt)
+            .ok_or_else(|| DomainError::BadRequest("invalid theorem statement syntax".into()))?;
+        format!("theorem {} : ¬ {}", parsed.name, parsed.type_expr())
+    } else {
+        format!("¬ {}", proposition_term(&stmt))
+    };
+    assemble_leaf_obligation(&negated, proof_body, "", None)
+}
+
 fn helper_declares_goal(helpers: &str) -> bool {
     let Ok(visible) = visible_lean_source(helpers) else {
         return false;

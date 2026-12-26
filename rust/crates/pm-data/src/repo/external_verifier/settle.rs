@@ -90,7 +90,10 @@ pub(super) async fn abort_reserved_external_job(
     .bind(job_id)
     .fetch_optional(&mut *tx)
     .await?;
-    if operation.as_deref() == Some("verify_draft") {
+    if operation
+        .as_deref()
+        .is_some_and(pm_domain::charges_verification_attempt)
+    {
         sqlx::query(
             "UPDATE nodes
              SET verify_attempts_used = GREATEST(0, verify_attempts_used - 1)
@@ -105,6 +108,67 @@ pub(super) async fn abort_reserved_external_job(
     Ok(())
 }
 
+/// Hold the leaf, its original dependencies and task through the job CAS.
+/// A concurrently edited graph can only yield historical evidence. A proof
+/// committed first must surface as a conflict, never be overwritten.
+pub(super) async fn complete_refutation_job(
+    repo: &PgRepositories,
+    job: &ExternalVerificationJobRecord,
+    scope: &pm_domain::RefutationScope,
+    mut result: serde_json::Value,
+    now: f64,
+) -> Result<ExternalVerificationJobRecord, DataError> {
+    if job.operation != "verify_refutation" || job.verifier_target != "trusted" {
+        return Err(DataError::InvalidInput(
+            "expected a strict refutation job".into(),
+        ));
+    }
+    let mut tx = repo.pool.begin_read_write().await?;
+    let mut ids = scope.dependency_ids.clone();
+    ids.push(job.node_id.clone());
+    let locked = sqlx::query_as::<_, (String, String)>(
+        "SELECT node_id, depends_on FROM nodes WHERE task_id = $1 AND node_id = ANY($2)
+         ORDER BY node_id FOR SHARE",
+    )
+    .bind(&job.task_id)
+    .bind(&ids)
+    .fetch_all(&mut *tx)
+    .await?;
+    sqlx::query("SELECT 1 FROM tasks WHERE task_id = $1 FOR SHARE")
+        .bind(&job.task_id)
+        .execute(&mut *tx)
+        .await?;
+    let dependencies = locked
+        .iter()
+        .find(|(id, _)| id == &job.node_id)
+        .map(|(_, raw)| super::helpers::decode_str_vec(raw))
+        .transpose()?;
+    let current =
+        if locked.len() == ids.len() && dependencies.as_ref() == Some(&scope.dependency_ids) {
+            super::helpers::load_leaf_context_in_tx(&mut tx, &job.node_id).await?
+        } else {
+            None
+        };
+    let assessment = scope
+        .assessment(current.as_ref())
+        .map_err(|e| DataError::Decode(e.to_string()))?;
+    result["refutation"]["assessment"] = serde_json::json!(assessment);
+    let updated = update_pending_job(
+        &mut tx,
+        &job.job_id,
+        Some(&job.verifier_request_json),
+        &result.to_string(),
+        now,
+    )
+    .await?;
+    let settled = match updated {
+        Some(row) => row,
+        None => fetch_job_unlocked(&mut tx, &job.job_id).await?,
+    };
+    tx.commit().await?;
+    Ok(settled)
+}
+
 pub(super) async fn complete_external_job(
     repo: &PgRepositories,
     job_id: &str,
@@ -114,7 +178,7 @@ pub(super) async fn complete_external_job(
     now: f64,
 ) -> Result<Option<ExternalVerificationJobRecord>, DataError> {
     let mut tx = repo.pool.begin_read_write().await?;
-    // When refunding a `verify_draft` attempt on infra fault, lock `nodes`
+    // When refunding a non-final check on infra fault, lock `nodes`
     // BEFORE `external_verification_jobs` (`nodes -> external_verification_jobs`)
     // to keep lock acquisition strictly acyclic with `reserve_external_job`.
     if refund_verify_attempt {
@@ -126,7 +190,7 @@ pub(super) async fn complete_external_job(
             tx.commit().await?;
             return Ok(Some(existing));
         }
-        if existing.operation == "verify_draft" {
+        if pm_domain::charges_verification_attempt(&existing.operation) {
             sqlx::query("SELECT 1 FROM nodes WHERE node_id = $1 FOR UPDATE")
                 .bind(&existing.node_id)
                 .fetch_optional(&mut *tx)
@@ -151,7 +215,7 @@ pub(super) async fn complete_external_job(
         .await?
     {
         let settled = decode_external_job(&row)?;
-        if refund_verify_attempt && settled.operation == "verify_draft" {
+        if refund_verify_attempt && pm_domain::charges_verification_attempt(&settled.operation) {
             sqlx::query(
                 "UPDATE nodes
                  SET verify_attempts_used = GREATEST(0, verify_attempts_used - 1)

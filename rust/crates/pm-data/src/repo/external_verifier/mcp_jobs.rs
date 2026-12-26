@@ -56,7 +56,7 @@ pub(super) async fn reserve_external_job(
     // activity/expiry updates before inserting the reservation row.
     let node = sqlx::query(
         "SELECT task_id, status, version, lease_epoch, claimed_by, lease_expires_at,
-                session_deadline_at, max_verify_attempts, verify_attempts_used
+                session_deadline_at, max_verify_attempts, verify_attempts_used, depends_on
          FROM nodes WHERE node_id = $1 FOR UPDATE",
     )
     .bind(&req.node_id)
@@ -89,6 +89,22 @@ pub(super) async fn reserve_external_job(
     let verify_attempts_used: i32 = node.try_get("verify_attempts_used")?;
 
     let replan = pm_domain::is_replan_verification_job(&req.operation);
+    if req.operation == "verify_refutation" {
+        // The normal leaf loader omits unresolved dependencies. Do not let
+        // one disappear from a refutation and make it look unconditional.
+        let payload: serde_json::Value = serde_json::from_str(&req.payload_json)
+            .map_err(|e| DataError::Decode(e.to_string()))?;
+        let ids = super::helpers::decode_str_vec(node.try_get("depends_on")?)?;
+        if req.verifier_target != "trusted"
+            || !req.explicit_submission
+            || node.try_get::<&str, _>("task_id")? != req.task_id
+            || payload["scope"]["dependency_ids"] != serde_json::json!(ids)
+        {
+            return Err(DataError::Conflict(
+                "incomplete or changed refutation scope for leased task".into(),
+            ));
+        }
+    }
     if replan {
         if version != req.node_version
             || node.try_get::<&str, _>("task_id")? != req.task_id
@@ -168,9 +184,8 @@ pub(super) async fn reserve_external_job(
                 inserted: true,
             });
         }
-        if req.operation == "verify_draft"
-            && max_verify_attempts.is_some_and(|max| verify_attempts_used >= max)
-        {
+        let charge_attempt = pm_domain::charges_verification_attempt(&req.operation);
+        if charge_attempt && max_verify_attempts.is_some_and(|max| verify_attempts_used >= max) {
             return Err(DataError::Conflict(
                 "max_verify_attempts budget exhausted for this lease".into(),
             ));
@@ -185,13 +200,13 @@ pub(super) async fn reserve_external_job(
              SET initial_activity_deadline_at = NULL,
                  lease_expires_at = $1,
                  verify_attempts_used = verify_attempts_used
-                     + CASE WHEN $4 = 'verify_draft' THEN 1 ELSE 0 END
+                     + CASE WHEN $4 THEN 1 ELSE 0 END
              WHERE node_id = $2 AND lease_epoch = $3",
         )
         .bind(next_expiry)
         .bind(&req.node_id)
         .bind(current_epoch)
-        .bind(&req.operation)
+        .bind(charge_attempt)
         .execute(&mut *tx)
         .await?;
 

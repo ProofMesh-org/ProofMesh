@@ -319,6 +319,12 @@
       "name": "hot-read-summary-indexes",
       "sql": "migrations/0044-hot-read-summary-indexes.sql",
       "checksum": "eb08d020905199db9e9c490d1a68dc3011b69295aee4156f0c324f41e4b79d21"
+    },
+    {
+      "version": 45,
+      "name": "refutation-verification-jobs",
+      "sql": "migrations/0045-refutation-verification-jobs.sql",
+      "checksum": "2d0696f5387c5b02b8f2a2413dfd15c298b026b722efd6864a6f0dd9e093816d"
     }
   ]
 }

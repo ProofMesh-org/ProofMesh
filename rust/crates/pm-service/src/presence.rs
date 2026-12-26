@@ -36,6 +36,7 @@ pub const SUBSTANTIVE_WORK_TARGETS: &[&str] = &[
     "claim_next_node",
     "submit_proof",
     "verify_draft",
+    "verify_refutation",
     "submit_skeleton",
     "submit_refinement",
     "save_checkpoint",

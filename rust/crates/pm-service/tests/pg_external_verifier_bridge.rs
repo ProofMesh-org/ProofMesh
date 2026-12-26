@@ -22,6 +22,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[path = "pg_external_verifier_bridge/refutation.rs"]
+mod refutation;
 #[path = "pg_external_verifier_bridge/runner.rs"]
 mod runner;
 

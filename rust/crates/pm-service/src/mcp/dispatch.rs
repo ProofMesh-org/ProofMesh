@@ -233,7 +233,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             "list_active_leases" => self.handle_list_active_leases(session, args, now).await,
             "save_checkpoint" => self.handle_save_checkpoint(session, args, now).await,
             "report_failure" => self.handle_report_failure(session, args, now).await,
-            "verify_draft" | "submit_proof" => {
+            "verify_draft" | "verify_refutation" | "submit_proof" => {
                 let operation = jobs::ProofDeliveryOperation::parse(tool_name)?;
                 let command = jobs::decode_proof_delivery_command(operation, args)?;
                 self.deliver_proof(session, command, now).await

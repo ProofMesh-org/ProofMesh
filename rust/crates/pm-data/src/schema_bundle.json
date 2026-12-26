@@ -255,6 +255,12 @@
       "name": "hot-read-summary-indexes",
       "sql": "-- Covering partial and history indexes for hot read projections\n-- (/api/cluster/live, /api/tasks, /api/dispatch/queue).\n-- Omit lease_expires_at from every index on nodes so expiry-only lease\n-- renewals stay HOT-eligible (preserving the 0041/0043 invariant).\nCREATE INDEX IF NOT EXISTS nodes_active_summary\n    ON nodes (task_id, node_id, parent_node_id, status, dispatch_paused)\n    WHERE status != 'PRUNED';\n\nCREATE INDEX IF NOT EXISTS nodes_open_by_task\n    ON nodes (task_id, node_id, version)\n    WHERE status = 'OPEN';\n\n-- Immutable (node_id, task_id) lookup avoids scanning the wide nodes heap when\n-- mapping dispatch_events.node_id back to task_id and in node_task lookups.\nCREATE INDEX IF NOT EXISTS nodes_id_task\n    ON nodes (node_id) INCLUDE (task_id);\n\n-- Latest-activity covering indexes for per-task LATERAL lookups in SUMMARIES.\nCREATE INDEX IF NOT EXISTS task_notes_task_created\n    ON task_notes (task_id, created_at DESC);\n\nCREATE INDEX IF NOT EXISTS contrib_task_activity\n    ON contribution_sessions (task_id, last_activity_at DESC);\n\nCREATE INDEX IF NOT EXISTS dispatch_events_node_created\n    ON dispatch_events (node_id, created_at DESC);\n\nCREATE INDEX IF NOT EXISTS ext_verif_jobs_task_updated\n    ON external_verification_jobs (task_id, updated_at DESC);\n",
       "checksum": "eb08d020905199db9e9c490d1a68dc3011b69295aee4156f0c324f41e4b79d21"
+    },
+    {
+      "version": 45,
+      "name": "refutation-verification-jobs",
+      "sql": "-- A refutation is a strict check of the negated leaf, never a proof of the leaf.\n-- Give it its own replay key and keep the same immutable, access-controlled job.\nALTER TABLE external_verification_jobs\n    DROP CONSTRAINT external_verification_jobs_operation_check;\nALTER TABLE external_verification_jobs\n    ADD CONSTRAINT external_verification_jobs_operation_check\n    CHECK (operation IN (\n        'submit_proof', 'verify_draft', 'submit_skeleton', 'submit_refinement',\n        'propose_replan', 'replan_node', 'verify_refutation'\n    ));\n",
+      "checksum": "2d0696f5387c5b02b8f2a2413dfd15c298b026b722efd6864a6f0dd9e093816d"
     }
   ]
 }

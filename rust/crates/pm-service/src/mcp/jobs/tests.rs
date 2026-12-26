@@ -270,6 +270,11 @@ fn get_verification_job_schema_and_tool_count_gates() {
         roles: BTreeSet::from(["prover".to_string()]),
         ..Default::default()
     });
+    let submit = tool_schema::definition("submit_proof", &session);
+    assert_eq!(
+        submit["inputSchema"]["properties"]["mode"]["enum"],
+        json!(["final", "draft", "refutation"])
+    );
     let def = tool_schema::definition("get_verification_job", &session);
     let schema = &def["inputSchema"];
     assert_eq!(schema["type"], "object");
@@ -297,7 +302,8 @@ fn get_verification_job_schema_and_tool_count_gates() {
             "submit_refinement",
             "submit_skeleton",
             "submit_proof",
-            "verify_draft"
+            "verify_draft",
+            "verify_refutation"
         ])
     );
     assert_eq!(props["lease_epoch"]["type"], "integer");
@@ -316,6 +322,7 @@ fn get_verification_job_schema_and_tool_count_gates() {
         "final",
         "draft",
         "verify_draft",
+        "verify_refutation",
         "refinement",
         "submit_refinement",
         "skeleton",
