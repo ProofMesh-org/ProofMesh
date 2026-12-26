@@ -89,6 +89,14 @@ async fn smoke(binary: &Path, dsn: &str, schema: &str) -> Result<()> {
         )
         .into());
     }
+    if !retired
+        .headers()
+        .get("x-request-id")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("pm-"))
+    {
+        return Err("POST /api/verifiers/heartbeat: missing pm-host X-Request-Id header".into());
+    }
     let retired_body: Value = retired.json().await?;
     if retired_body["error"] != json!("route_retired")
         || !retired_body["message"]
