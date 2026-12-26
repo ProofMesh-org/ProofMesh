@@ -2,7 +2,7 @@
 
 Host 构建还会按同一 Verifier 锁定产出独立的[五档受信验证服务包](../verifier-lanes/README.md)。Host 归档、草稿发布、正式接收器和项目绑定各自独立。上线后可在对应发布环境设置 `PRODUCTION_VERIFY_LANES`，例如 `AXIOMS,L2`，让独立 Host 更新和联合发布都核对这些档位已上报且在线。该变量默认空，不负责切流。
 
-日常改动先合入各仓 dev。发布 PR 将 Engine dev 合入 main。合并前在 [release.json](release.json) 固定已评审的 Client 和 Web 完整提交。更新 Client 时同步调整 participant-v3.yml 中固定的 Client checkout 提交，CI 会检查两处一致。Engine 取最终合并提交。Client 可以来自 dev，无须等它先进入 main。Web 从该提交在隔离 runner 上构建静态目录。两个仓库都不需要生产 SSH 权限。独立 Daemon 与独立 Goldbach 服务沿用各自线上版本。
+日常改动先合入各仓 dev。发布 PR 将 Engine dev 合入 main。合并前在 [release.json](release.json) 固定已评审的 Client 和 Web 完整提交。更新 Client 时同步调整 participant-v3.yml 中固定的 Client checkout 提交，CI 会检查两处一致。Engine 取最终合并提交。合并发布 PR 前，按 [BOM 检查](../../.github/workflows/bom-drift.yml) 确认 Client、Web、Verifier 及各基线的固定提交都已进入各自 main 的历史。跨仓合并时保留固定 SHA。Web 从该提交在隔离 runner 上构建静态目录。两个仓库都不需要生产 SSH 权限。独立 Daemon 与独立 Goldbach 服务沿用各自线上版本。
 
 ## 准备一次发布
 
@@ -74,7 +74,7 @@ Host 构建还会按同一 Verifier 锁定产出独立的[五档受信验证服�
 
 只读 MCP 握手子进程单次最多等待 30 秒。首次超时后，接收器等待 2 秒并在剩余时间内重试一次。两次握手及退避共用 60 秒预算。再次超时或剩余时间不足时，接收器中止验收，切换中的 Host 按下述流程回退。
 
-若 Host 已在运行目标提交，重跑发布时只读取公开镜像清单，无需重新下载 Lean 和 Mathlib 层。接收器会逐字节对比同名发布目录中的文件，包括记录镜像摘要和 Client 提交的 `release.json`。内容一致才继续，跳过备份和 Host 重启。切换网页前仍需验收 GitHub 登录入口、MCP、集群和公开下载。
+若 Host 已在运行目标提交，重跑发布时只读取公开镜像清单，无需重新下载 Lean 和 Mathlib 层。接收器会逐字节对比同名发布目录中的文件，包括记录镜像摘要和 Client 提交的 `release.json`。内容一致才继续，跳过备份和 Host 重启。双槽重试在本机、公网和上游文件均核对通过后检查开机自启，先启用当前槽的自启，再关闭另一槽的自启。遇到异常的 unit 状态或上游配置时停止并交由管理员核对。切换网页前仍需验收 GitHub 登录入口、MCP、集群和公开下载。
 
 - Host 和 assets 各自在验收通过后才更新对应的 previous 链接。Host 验收失败时恢复旧 host 链接并重启，保留原 host-previous。安装包尚未开放。发布开始前要求新 Host 保持旧 Client 可用。
 - Client 公开下载失败时保持新 Host 和原站点。切换网页前先让 web-previous 指向原站点，供旧页面继续读取资源。站点切换或比对失败时恢复 assets、web 及各自的 previous 链接，首次切换前没有的链接也会移除。此时部分用户可能已下载新版 Client，禁止自动退回不兼容的 Host。检查 host-previous、assets-previous、web-previous 和 GitHub 分发分支，按实际兼容性向前修复。

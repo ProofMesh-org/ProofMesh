@@ -619,6 +619,18 @@ def _retry_verify(check, *, attempts=10):
             time.sleep(2)
 
 
+def _boot_enabled(unit):
+    result = subprocess.run(
+        ["systemctl", "is-enabled", unit], check=False, stdout=subprocess.PIPE, text=True
+    )
+    state = result.stdout.strip()
+    if state == "enabled" and result.returncode == 0:
+        return True
+    if state == "disabled" and result.returncode == 1:
+        return False
+    raise RuntimeError(f"unexpected boot state for {unit}: {state!r} (rc={result.returncode})")
+
+
 def _activate_host_blue_green(target, old, active_slot):
     standby_slot = "green" if active_slot == "blue" else "blue"
     link = BASE / "host"
@@ -632,6 +644,16 @@ def _activate_host_blue_green(target, old, active_slot):
 
     if old == target and active_link.is_symlink() and active_link.resolve(strict=True) == target:
         verify("host", target)
+        # A previous run may have died after committing the links but before
+        # aligning boot units. Repair only verified traffic, without restarting it.
+        if _snapshot_file(upstream_file)[0] != _upstream_snippet(active_slot).encode():
+            raise RuntimeError("host upstream does not match the committed slot")
+        active_enabled = _boot_enabled(active_unit)
+        standby_enabled = _boot_enabled(standby_unit)
+        if not active_enabled:
+            subprocess.run(["systemctl", "enable", active_unit], check=True)
+        if standby_enabled:
+            subprocess.run(["systemctl", "disable", standby_unit], check=True)
         return
 
     # Phase 1: Boot and loopback-verify the standby slot without touching live traffic.
