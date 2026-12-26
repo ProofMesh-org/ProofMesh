@@ -13,6 +13,7 @@ use pm_router::{RouteGroup, TrafficConfig};
 use pm_service::live::tiers::TierRules;
 use pm_service::verifier::ExternalVerifierConfig;
 
+mod drain;
 pub(crate) mod observability;
 mod parsing;
 pub(crate) mod pg;
@@ -86,6 +87,7 @@ pub struct HostConfig {
     /// Optional complete runtime override file. Environment rules remain the
     /// base when a file section is absent or the file contains {}.
     pub tier_overrides_file: Option<PathBuf>,
+    pub drain_file: Option<drain::DrainFile>,
     pub allow_unwired: bool,
     pub metacognition: bool,
     pub client_artifacts_hosted: bool,
@@ -130,6 +132,13 @@ impl HostConfig {
     /// `build_commit` / `deployed_at` from compile-time and adjacent release
     /// metadata next to the running binary.
     pub fn from_env() -> Result<Self, String> {
+        // An invalid configured value must never silently disable admission control.
+        if matches!(
+            std::env::var("PROOFMESH_DRAIN_FILE"),
+            Err(std::env::VarError::NotUnicode(_))
+        ) {
+            return Err("PROOFMESH_DRAIN_FILE must be valid UTF-8".into());
+        }
         let mut config = Self::from_lookup(|key| std::env::var(key).ok())?;
         let compiled = release::compiled_commit();
         let exe_path = std::env::current_exe().ok();
@@ -146,6 +155,9 @@ impl HostConfig {
 
     /// Reads the configuration through an injectable lookup (used by tests).
     pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+        let drain_file = lookup("PROOFMESH_DRAIN_FILE")
+            .map(drain::DrainFile::parse)
+            .transpose()?;
         let bind_raw = lookup("PROOFMESH_RUST_BIND")
             .filter(|value| !value.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_BIND_ADDR.to_string());
@@ -551,6 +563,7 @@ impl HostConfig {
             tier_overrides,
             member_tier_overrides,
             tier_overrides_file,
+            drain_file,
             allow_unwired,
             metacognition: flag(&lookup, "PROOFMESH_RUST_METACOGNITION"),
             client_artifacts_hosted: flag(&lookup, "PROOFMESH_RUST_CLIENT_ARTIFACTS"),

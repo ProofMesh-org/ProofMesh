@@ -600,6 +600,11 @@ def _preserve_link(rollback, link, *, restart_host=True):
 
     def restore():
         changed = (saved is not None) and (not link.is_symlink() or link.readlink() != saved)
+        if changed and link == BASE / "host" and os.path.lexists(BASE / ".migration-pending"):
+            # The old binary may reject the committed ledger. Preserve the
+            # candidate and fence for explicit recovery instead of starting it.
+            subprocess.run(["systemctl", "stop", "pm-host.service"], check=True)
+            return
         _restore_link(link, saved)
         if changed and restart_host and link == BASE / "host":
             subprocess.run(["systemctl", "restart", "pm-host.service"], check=True)
@@ -826,6 +831,32 @@ def retention_report():
     }
 
 
+def pending_window(action, previous, sha):
+    pending = BASE / ".migration-pending"
+    if not os.path.lexists(pending):
+        return None
+    if pending.is_symlink() or not pending.is_file():
+        raise RuntimeError("invalid window state")
+    state = read(pending)
+    if (state["phase"] != "ready" or state["target"] != sha
+            or previous != (sha if action == "assets" else state["previous"])
+            or _active_host_slot() is not None
+            or not (BASE / "production-drain").is_file()
+            or (BASE / "production-drain").is_symlink()
+            or read(BASE / "production-drain") != {"target": sha}
+            or time.time() >= state["expires_at"]):
+        raise RuntimeError("production migration is pending recovery or targets a different release")
+    return state
+
+
+def verify_window_artifacts(state, path):
+    if state is not None:
+        for name, key in (("bin/pm-host", "host_sha256"), ("manifest.json", "manifest_sha256")):
+            with (path / name).open("rb") as f:
+                if hashlib.file_digest(f, "sha256").hexdigest() != state[key]:
+                    raise RuntimeError("release differs from approved migration")
+
+
 def receive(command, stream):
     host = BASE / "host"
     current = read(host / "release.json")["engine"]
@@ -836,7 +867,9 @@ def receive(command, stream):
     if not SHA.fullmatch(sha) or not SHA.fullmatch(previous):
         raise ValueError("invalid release identity")
     target = BASE / "releases" / sha
+    state = pending_window(action, previous, sha)
     if action == "assets":
+        verify_window_artifacts(state, target)
         with component_lock("host"):
             live_current = read(host / "release.json")["engine"]
             if live_current != sha or host.resolve() != target:
@@ -853,6 +886,7 @@ def receive(command, stream):
         stage.mkdir()
         unpack(stream, stage)
         check_release(stage, sha)
+        verify_window_artifacts(state, stage)
         host_env = stage / "host.env"
         host_env.write_text(f"PROOFMESH_BUILD_COMMIT={sha}\n", encoding="utf-8")
         host_env.chmod(0o644)
@@ -870,6 +904,8 @@ def receive(command, stream):
             require_space(target.parent)
         if not target.exists():
             stage.rename(target)
+    if state is not None and pending_window(action, previous, sha) != state:
+        raise RuntimeError("migration window changed before activation")
     activate("host", target, expected_current=current)
 
 

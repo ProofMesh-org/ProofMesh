@@ -148,6 +148,7 @@ pub(super) async fn claim_node(
     req: &ClaimNodeRequest,
     eligible: &crate::SkeletonEligibility<'_>,
 ) -> Result<ClaimedNodeLease, DataError> {
+    repo.check_claim_admission()?;
     let started = Instant::now();
     let mut tx = repo.pool.begin_read_write().await?;
     if crate::repo::account::member_removed(&mut tx, &req.member_key).await? {
@@ -259,6 +260,8 @@ pub(super) async fn claim_node(
         ));
     }
 
+    // Recheck after waiting on locks, before even a Planner takeover.
+    repo.check_claim_admission()?;
     if expired_lease {
         sqlx::query(EXPIRE_ACTIVE_SESSION_FOR_NODE)
             .bind(req.now)
@@ -378,6 +381,7 @@ pub(super) async fn claim_next_node(
     );
 
     loop {
+        repo.check_claim_admission()?;
         let mut tx = repo.pool.begin_read_write().await?;
         if crate::repo::account::member_removed(&mut tx, &req.member_key).await? {
             return Err(DataError::Conflict("member removed".into()));
@@ -457,6 +461,7 @@ pub(super) async fn claim_next_node(
             continue;
         }
 
+        repo.check_claim_admission()?;
         let row = update_claimed_next_node(
             &mut tx,
             &node_id,

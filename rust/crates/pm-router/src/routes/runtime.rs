@@ -131,7 +131,11 @@ pub async fn handler(State(state): State<AppState>, request: Request) -> Respons
             return ApiError::from(error).into_response();
         }
     }
-    let payload = runtime_payload(runtime, state.runtime_flags(), state.routes());
+    let mut payload = runtime_payload(runtime, state.runtime_flags(), state.routes());
+    // Probe the same admission gate as lease writes before computing the ETag.
+    payload["production_drain_enabled"] = json!(state.claim_drain.is_some());
+    payload["production_drain_active"] =
+        json!(state.claim_drain.as_ref().is_some_and(|gate| gate.active()));
     let body = match serde_json::to_vec(&payload) {
         Ok(body) => body,
         Err(error) => {

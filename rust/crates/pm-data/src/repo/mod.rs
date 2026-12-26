@@ -35,6 +35,7 @@ pub struct PgRepositories {
     pub(crate) notify_channel: String,
     live_cache: std::sync::Arc<live_cache::LiveCache>,
     runner_preflight: Option<std::sync::Arc<dyn ProjectRunnerPreflight>>,
+    claim_drain: Option<std::sync::Arc<dyn ClaimDrain>>,
 }
 impl PgRepositories {
     pub fn new(pool: PgPoolHandle) -> Self {
@@ -43,6 +44,7 @@ impl PgRepositories {
             notify_channel: QUEUE_NOTIFY_CHANNEL.to_string(),
             live_cache: Default::default(),
             runner_preflight: None,
+            claim_drain: None,
         }
     }
     pub fn with_notify_channel(mut self, channel: impl Into<String>) -> Self {
@@ -53,6 +55,22 @@ impl PgRepositories {
     pub fn with_runner_preflight(mut self, policy: impl ProjectRunnerPreflight + 'static) -> Self {
         self.runner_preflight = Some(std::sync::Arc::new(policy));
         self
+    }
+
+    pub fn with_claim_drain(mut self, drain: Option<std::sync::Arc<dyn ClaimDrain>>) -> Self {
+        self.claim_drain = drain;
+        self
+    }
+
+    fn draining(&self) -> bool {
+        self.claim_drain.as_ref().is_some_and(|gate| gate.active())
+    }
+
+    fn check_claim_admission(&self) -> Result<(), DataError> {
+        if self.draining() {
+            return Err(DataError::Conflict("host_draining".into()));
+        }
+        Ok(())
     }
 }
 

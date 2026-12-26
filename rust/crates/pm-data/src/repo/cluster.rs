@@ -188,6 +188,9 @@ impl ClusterRepository for PgRepositories {
         backend: &str,
         task_ids: Option<&[String]>,
     ) -> Result<Vec<DispatchTaskRow>, DataError> {
+        if self.draining() {
+            return Ok(Vec::new());
+        }
         let mut tx = self.pool.begin_read_only().await?;
         let rows = list::<DispatchTaskRow>(
             &mut tx,

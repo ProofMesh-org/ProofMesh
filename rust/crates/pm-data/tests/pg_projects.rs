@@ -879,6 +879,52 @@ async fn work_replay_waiting_for_a_new_manifest_keeps_its_original_receipt() {
 }
 
 #[tokio::test]
+async fn production_drain_preserves_delivery_replay_and_resumes_claims() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    #[derive(Debug)]
+    struct Gate(AtomicBool);
+    impl pm_domain::ClaimDrain for Gate {
+        fn active(&self) -> bool {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+    let Some(mut f) = Fixture::setup("drain").await else {
+        return;
+    };
+    let gate = Arc::new(Gate(AtomicBool::new(false)));
+    f.repo = f.repo.with_claim_drain(Some(gate.clone()));
+    f.init().await;
+    f.run("owner", new_work("next", None)).await.unwrap();
+    f.run("a", claim(1, 0)).await.unwrap();
+    gate.0.store(true, Ordering::SeqCst);
+    assert_eq!(f.run("a", available()).await.unwrap()["items"], json!([]));
+    let next = || {
+        Action::Claim(
+            "next".into(),
+            Claim {
+                work_version: 1,
+                expected_epoch: 0,
+            },
+        )
+    };
+    assert_eq!(
+        f.run("b", next()).await,
+        Err(DomainError::Conflict("host_draining".into()))
+    );
+    assert_eq!(f.count("work.claimed").await, 1);
+    let submission = || submit(1, 1, "drain", "finished");
+    let receipt = f.run("a", submission()).await.unwrap();
+    assert_eq!(f.run("a", submission()).await.unwrap(), receipt);
+    assert_eq!(f.count("delivery.submitted").await, 1);
+    gate.0.store(false, Ordering::SeqCst);
+    assert_eq!(f.run("b", next()).await.unwrap()["lease_epoch"], 1);
+    f.finish().await;
+}
+
+#[tokio::test]
 async fn maintenance_and_dispatch_controls_apply_to_project_work() {
     let Some(f) = Fixture::setup("controls").await else {
         return;

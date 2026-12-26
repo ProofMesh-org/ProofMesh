@@ -10,11 +10,22 @@ trap 'rm -rf "$work"' EXIT
 umask 077
 printf '%s\n' "$DEPLOY_KEY" > "$work/key"
 printf '%s\n' "$KNOWN_HOSTS" > "$work/hosts"
-unset DEPLOY_KEY KNOWN_HOSTS
+if [[ -n ${MIGRATION_SHA:-} ]]; then
+  [[ "$MIGRATION_SHA" == "$GITHUB_SHA" && "$MIGRATION_SHA" =~ ^[a-f0-9]{40}$ ]]
+  : "${WINDOW_KEY:?expected a dedicated forced-command key for an approved migration}"
+  [[ "$WINDOW_KEY" != "$DEPLOY_KEY" ]]
+  printf '%s\n' "$WINDOW_KEY" > "$work/window-key"
+fi
+unset DEPLOY_KEY KNOWN_HOSTS WINDOW_KEY
 umask 022
 
 remote() {
   ssh -i "$work/key" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+    -o UserKnownHostsFile="$work/hosts" -o ConnectTimeout=15 -o ServerAliveInterval=15 \
+    -p "${DEPLOY_PORT:-22}" "$DEPLOY_USER@$DEPLOY_HOST" "$@"
+}
+window() {
+  ssh -i "$work/window-key" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
     -o UserKnownHostsFile="$work/hosts" -o ConnectTimeout=15 -o ServerAliveInterval=15 \
     -p "${DEPLOY_PORT:-22}" "$DEPLOY_USER@$DEPLOY_HOST" "$@"
 }
@@ -25,6 +36,14 @@ require_tip() {
 require_tip
 previous=$(remote status)
 [[ "$previous" =~ ^[a-f0-9]{40}$ ]]
+if [[ -n ${WINDOW_PREVIOUS:-} ]]; then
+  [[ "${MIGRATION_SHA:-}" == "$GITHUB_SHA" && "$previous" == "$GITHUB_SHA" ]]
+  [[ "$WINDOW_PREVIOUS" =~ ^[a-f0-9]{40}$ && "$WINDOW_PREVIOUS" != "$GITHUB_SHA" ]]
+  [[ "$WINDOW_RECEIPT" =~ ^[a-f0-9]{64}$ ]]
+elif [[ -n ${MIGRATION_SHA:-} && "$previous" == "$GITHUB_SHA" ]]; then
+  echo "Host already advanced. Inspect any pending window before retry." >&2
+  exit 1
+fi
 git merge-base --is-ancestor "$previous" "$GITHUB_SHA"
 
 # Assemble from the same artifacts tested by both native runners.
@@ -132,7 +151,22 @@ jq --arg engine "$GITHUB_SHA" --arg version "$VERSION" --arg image "$IMAGE" --ar
   deploy/production/release.json > "$stage/release.json"
 
 require_tip
-tar -czf - -C "$stage" . | remote host "$previous" "$GITHUB_SHA"
+if [[ -n ${WINDOW_PREVIOUS:-} ]]; then
+  # Recomputed from pinned artifacts, the immutable image and the current
+  # distribution parent. Refuse concurrent changes before publishing anything.
+  [[ "$(sha256sum < "$stage/release.json" | cut -d' ' -f1)" == "$WINDOW_RECEIPT" ]]
+else
+  if [[ -n ${MIGRATION_SHA:-} ]]; then
+    window prepare "$previous" "$GITHUB_SHA" < "$stage/bin/pm-host"
+    require_tip
+  fi
+  tar -czf - -C "$stage" . | remote host "$previous" "$GITHUB_SHA"
+  if [[ -n ${MIGRATION_SHA:-} ]]; then
+    echo "window_receipt=$(sha256sum < "$stage/release.json" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+    echo "window_previous=$previous" >> "$GITHUB_OUTPUT"
+    exit 0
+  fi
+fi
 # The receiver verifies the running executable, loopback and public APIs before returning.
 bash scripts/check_verifier_lanes.sh "$expected_lanes" "$live"
 require_tip
@@ -170,4 +204,8 @@ test "$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)" = "$t
 gh release download "$tag" --pattern release.json --output - | cmp - "$stage/release.json"
 gh release download "$tag" --pattern "${kit##*/}" --output - | cmp - "$kit"
 gh release download "$tag" --pattern "${kit##*/}.sha256" --output - | cmp - "$kit.sha256"
+if [[ -n ${MIGRATION_SHA:-} ]]; then
+  require_tip
+  window finish "${WINDOW_PREVIOUS:?}" "$GITHUB_SHA" </dev/null
+fi
 cat "$stage/release.json" >> "$GITHUB_STEP_SUMMARY"
