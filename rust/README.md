@@ -173,7 +173,8 @@ When disabled, they return `404 project_route_not_found` locally.
 | `PROOFMESH_RUST_HOST_TOKEN` / `PROOFMESH_TOKEN` | — | Host token (planner); `PROOFMESH_TOKEN` is the Python Host's `--token` default |
 | `PROOFMESH_RUST_MEMBER_TOKENS` | — | Member credentials: `member_id:token:role[,role];...` (a token may contain `:`) |
 | `PROOFMESH_TOKENS` / `PROOFMESH_TOKENS_FILE` | — | Python-shaped JSON roster (`{"secret": {"member_id": .., "role": ..}}`), read when `PROOFMESH_RUST_MEMBER_TOKENS` is unset |
-| `PROOFMESH_RUST_PUBLIC_LIVE_CACHE_SECS` | `2` | Anonymous `/api/cluster/live` snapshot cache in seconds, `0` disables it (max 3600) |
+| `PROOFMESH_RUST_PUBLIC_LIVE_CACHE_SECS` | `2` | Anonymous `/api/cluster/live` and `/api/leaderboard` snapshot cache in seconds, `0` disables it (max 3600; uses bounded SWR when `> 0`) |
+| `PROOFMESH_RUST_PRIVATE_LIVE_CACHE_SECS` | `min(public, 2)` | Authenticated `/api/cluster/live` privacy-partitioned cache in seconds, `0` uses zero-staleness singleflight only (max 3600; uses bounded SWR when `> 0`) |
 | `PROOFMESH_RUST_L1_SANDBOX` | `remote` | Reported by `/api/health`: `auto`, `docker`, `bwrap`, `none` or `remote` |
 | `PROOFMESH_RUST_UNSAFE_HOST_L1` | `false` | Reported by `/api/health` |
 | `PROOFMESH_RUST_TIER_OVERRIDES` | — | `pattern=tier;...` with canonical keys and tiers `S/A/B/C` |

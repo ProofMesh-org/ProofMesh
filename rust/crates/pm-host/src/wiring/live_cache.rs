@@ -1,8 +1,10 @@
-//! Public TTL snapshot cache and zero-staleness authenticated singleflight
-//! coalescing for `/api/cluster/live` (#890).
+//! Public TTL + bounded SWR snapshot caches and authenticated singleflight
+//! coalescers for `/api/cluster/live`, `/api/leaderboard`, `/api/tasks`, and
+//! `/api/dispatch/queue` (#890).
 
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
+use std::hash::Hash;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
@@ -10,6 +12,18 @@ use std::time::{Duration, Instant};
 use pm_domain::DomainError;
 use pm_router::LiveResponse;
 use pm_service::live::{LiveSections, LiveSnapshot, TierSnapshot};
+use serde_json::Value;
+
+/// Upper bound for the stale-while-revalidate grace window when TTL > 0.
+const MAX_SWR_WINDOW: Duration = Duration::from_secs(30);
+
+fn swr_window_for(ttl: Duration) -> Duration {
+    if ttl.is_zero() {
+        Duration::ZERO
+    } else {
+        ttl.saturating_mul(3).min(MAX_SWR_WINDOW)
+    }
+}
 
 /// Maps the 5 distinct `/api/cluster/live` section combinations to `0..=4`.
 pub(crate) fn live_sections_index(sections: LiveSections) -> usize {
@@ -22,60 +36,315 @@ pub(crate) fn live_sections_index(sections: LiveSections) -> usize {
     }
 }
 
-/// One anonymous public view. Concurrent readers share a single in-progress load.
-pub(crate) struct SnapshotCache {
-    pub(crate) ttl: Duration,
-    slot: Mutex<Arc<tokio::sync::OnceCell<SnapshotLoad>>>,
+struct TtlCacheEntry<T> {
+    completed: Instant,
+    value: T,
 }
 
-struct SnapshotLoad {
-    completed: Instant,
-    value: Result<LiveResponse, DomainError>,
+struct TtlCacheState<T> {
+    generation: u64,
+    entry: Option<TtlCacheEntry<T>>,
+    flight: Option<Weak<tokio::sync::OnceCell<Result<T, DomainError>>>>,
+    swr_in_flight: bool,
+}
+
+impl<T> Default for TtlCacheState<T> {
+    fn default() -> Self {
+        Self {
+            generation: 0,
+            entry: None,
+            flight: None,
+            swr_in_flight: false,
+        }
+    }
+}
+
+struct SwrResetGuard<T> {
+    state: Arc<Mutex<TtlCacheState<T>>>,
+    generation: u64,
+    completed: bool,
+}
+
+impl<T> Drop for SwrResetGuard<T> {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.generation == self.generation {
+            state.swr_in_flight = false;
+        }
+    }
+}
+
+struct TtlFlightGuard<'a, T> {
+    state: &'a Mutex<TtlCacheState<T>>,
+    cell: Arc<tokio::sync::OnceCell<Result<T, DomainError>>>,
+}
+
+impl<T> Drop for TtlFlightGuard<'_, T> {
+    fn drop(&mut self) {
+        if self.cell.initialized() || Arc::strong_count(&self.cell) == 1 {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if state
+                .flight
+                .as_ref()
+                .is_some_and(|weak| std::ptr::eq(weak.as_ptr(), Arc::as_ptr(&self.cell)))
+            {
+                state.flight = None;
+            }
+        }
+    }
+}
+
+/// Single-slot TTL cache with foreground singleflight coalescing, bounded
+/// stale-while-revalidate (SWR), and generation-fenced immediate invalidation.
+///
+/// When `ttl == Duration::ZERO`, every call bypasses caching and SWR directly.
+pub(crate) struct TtlCache<T> {
+    pub(crate) ttl: Duration,
+    swr_window: Duration,
+    state: Arc<Mutex<TtlCacheState<T>>>,
+}
+
+impl<T: Clone + Send + Sync + 'static> TtlCache<T> {
+    pub(crate) fn new(ttl: Duration) -> Self {
+        Self::with_swr_window(ttl, swr_window_for(ttl))
+    }
+
+    pub(crate) fn with_swr_window(ttl: Duration, swr_window: Duration) -> Self {
+        let swr_window = if ttl.is_zero() {
+            Duration::ZERO
+        } else {
+            swr_window
+        };
+        Self {
+            ttl,
+            swr_window,
+            state: Arc::new(Mutex::new(TtlCacheState::default())),
+        }
+    }
+
+    pub(crate) fn invalidate(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.generation = state.generation.wrapping_add(1);
+        state.entry = None;
+        state.flight = None;
+        state.swr_in_flight = false;
+    }
+
+    pub(crate) async fn get_or_load(
+        &self,
+        load: impl Future<Output = Result<T, DomainError>> + Send + 'static,
+    ) -> Result<(T, bool), DomainError> {
+        if self.ttl.is_zero() {
+            return load.await.map(|value| (value, false));
+        }
+
+        let (cell, generation) = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(entry) = state.entry.as_ref() {
+                let elapsed = entry.completed.elapsed();
+                if elapsed < self.ttl {
+                    return Ok((entry.value.clone(), true));
+                }
+                if elapsed < self.ttl.saturating_add(self.swr_window) {
+                    let stale = entry.value.clone();
+                    if !state.swr_in_flight {
+                        state.swr_in_flight = true;
+                        let generation = state.generation;
+                        let state_arc = Arc::clone(&self.state);
+                        drop(state);
+                        tokio::spawn(async move {
+                            let mut reset = SwrResetGuard {
+                                state: Arc::clone(&state_arc),
+                                generation,
+                                completed: false,
+                            };
+                            let result = load.await;
+                            let mut state = state_arc
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            if state.generation == generation {
+                                state.swr_in_flight = false;
+                                if let Ok(fresh) = result {
+                                    state.entry = Some(TtlCacheEntry {
+                                        completed: Instant::now(),
+                                        value: fresh,
+                                    });
+                                }
+                            }
+                            reset.completed = true;
+                        });
+                    }
+                    return Ok((stale, true));
+                }
+                state.entry = None;
+            }
+            let generation = state.generation;
+            let cell = state
+                .flight
+                .as_ref()
+                .and_then(Weak::upgrade)
+                .unwrap_or_else(|| {
+                    let fresh = Arc::new(tokio::sync::OnceCell::new());
+                    state.flight = Some(Arc::downgrade(&fresh));
+                    fresh
+                });
+            (cell, generation)
+        };
+
+        let guard = TtlFlightGuard {
+            state: &self.state,
+            cell,
+        };
+        let mut hit = true;
+        let result =
+            guard
+                .cell
+                .get_or_init(|| async {
+                    hit = false;
+                    let value = load.await;
+                    let mut state = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if state.generation == generation {
+                        if state.flight.as_ref().is_some_and(|weak| {
+                            std::ptr::eq(weak.as_ptr(), Arc::as_ptr(&guard.cell))
+                        }) {
+                            state.flight = None;
+                        }
+                        if let Ok(ref fresh) = value {
+                            state.entry = Some(TtlCacheEntry {
+                                completed: Instant::now(),
+                                value: fresh.clone(),
+                            });
+                            state.swr_in_flight = false;
+                        }
+                    }
+                    value
+                })
+                .await
+                .clone();
+        result.map(|value| (value, hit))
+    }
+}
+
+/// One anonymous public view. Concurrent readers share a single in-progress load,
+/// and expired entries inside the bounded SWR window serve stale while refreshing
+/// asynchronously in the background.
+pub(crate) struct SnapshotCache {
+    pub(crate) ttl: Duration,
+    inner: TtlCache<LiveResponse>,
 }
 
 impl SnapshotCache {
     pub(crate) fn new(ttl: Duration) -> Self {
         Self {
             ttl,
-            slot: Default::default(),
+            inner: TtlCache::new(ttl),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_swr_window(ttl: Duration, swr_window: Duration) -> Self {
+        Self {
+            ttl,
+            inner: TtlCache::with_swr_window(ttl, swr_window),
         }
     }
 
     pub(crate) fn invalidate(&self) {
-        *self.slot.lock().expect("live cache") = Arc::default();
+        self.inner.invalidate();
     }
 
-    /// The generation pointer is only held while picking the cell. An old
-    /// reader cannot publish into a newer generation, even if it resumes late.
-    /// A cancelled initializer leaves the cell available for another waiter.
+    /// The generation counter is fenced across invalidations so a late loader
+    /// or background SWR refresh can never overwrite a newer generation.
     pub(crate) async fn get_or_load(
         &self,
-        load: impl Future<Output = Result<LiveSnapshot, DomainError>>,
+        load: impl Future<Output = Result<LiveSnapshot, DomainError>> + Send + 'static,
     ) -> Result<(LiveResponse, bool), DomainError> {
         if self.ttl.is_zero() {
             return load.await.map(|snapshot| (snapshot.into(), false));
         }
-        let cell = {
-            let mut slot = self.slot.lock().expect("live cache");
-            if slot.get().is_some_and(|cached| {
-                cached.value.is_err() || cached.completed.elapsed() >= self.ttl
-            }) {
-                *slot = Arc::default();
-            }
-            Arc::clone(&slot)
-        };
-        let mut hit = true;
-        let cached = cell
-            .get_or_init(|| async {
-                hit = false;
-                let value = load.await.and_then(LiveResponse::shared);
-                SnapshotLoad {
-                    completed: Instant::now(),
-                    value,
+        self.inner
+            .get_or_load(async move { load.await.and_then(LiveResponse::shared) })
+            .await
+    }
+}
+
+const MAX_LEADERBOARD_WINDOW_SLOTS: usize = 4;
+
+/// Short-TTL + bounded SWR + singleflight cache for role-independent
+/// `/api/leaderboard` projections, partitioned by `online_window_seconds`.
+pub(crate) struct LeaderboardCache {
+    pub(crate) ttl: Duration,
+    swr_window: Duration,
+    slots: Mutex<HashMap<u64, Arc<TtlCache<Value>>>>,
+}
+
+impl LeaderboardCache {
+    pub(crate) fn new(ttl: Duration) -> Self {
+        Self {
+            ttl,
+            swr_window: swr_window_for(ttl),
+            slots: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub(crate) fn invalidate(&self) {
+        let mut slots = self
+            .slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for cache in slots.values() {
+            cache.invalidate();
+        }
+        slots.clear();
+    }
+
+    pub(crate) async fn get_or_load(
+        &self,
+        online_window_seconds: f64,
+        load: impl Future<Output = Result<Value, DomainError>> + Send + 'static,
+    ) -> Result<(Value, bool), DomainError> {
+        if self.ttl.is_zero() {
+            return load.await.map(|value| (value, false));
+        }
+        let key = online_window_seconds.to_bits();
+        let slot = {
+            let mut slots = self
+                .slots
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(existing) = slots.get(&key) {
+                Arc::clone(existing)
+            } else {
+                if slots.len() >= MAX_LEADERBOARD_WINDOW_SLOTS {
+                    for cache in slots.values() {
+                        cache.invalidate();
+                    }
+                    slots.clear();
                 }
-            })
-            .await;
-        cached.value.clone().map(|snapshot| (snapshot, hit))
+                let fresh = Arc::new(TtlCache::with_swr_window(self.ttl, self.swr_window));
+                slots.insert(key, Arc::clone(&fresh));
+                fresh
+            }
+        };
+        slot.get_or_load(load).await
     }
 }
 
@@ -161,12 +430,12 @@ pub(crate) struct LiveCoalesceKey {
     pub(crate) host_started_bits: Option<u64>,
 }
 
-struct Flight {
-    cell: tokio::sync::OnceCell<Result<LiveResponse, DomainError>>,
+struct Flight<V> {
+    cell: tokio::sync::OnceCell<Result<V, DomainError>>,
     detached: AtomicBool,
 }
 
-impl Flight {
+impl<V> Flight<V> {
     fn new() -> Self {
         Self {
             cell: tokio::sync::OnceCell::new(),
@@ -175,13 +444,13 @@ impl Flight {
     }
 }
 
-struct FlightGuard<'a> {
-    flights: &'a Mutex<HashMap<LiveCoalesceKey, Weak<Flight>>>,
-    key: LiveCoalesceKey,
-    flight: Arc<Flight>,
+struct FlightGuard<'a, K: Eq + Hash, V> {
+    flights: &'a Mutex<HashMap<K, Weak<Flight<V>>>>,
+    key: K,
+    flight: Arc<Flight<V>>,
 }
 
-impl Drop for FlightGuard<'_> {
+impl<K: Eq + Hash, V> Drop for FlightGuard<'_, K, V> {
     fn drop(&mut self) {
         if self.flight.detached.load(Ordering::Acquire) {
             return;
@@ -208,30 +477,85 @@ impl Drop for FlightGuard<'_> {
 
 const MAX_PRIVATE_LIVE_CACHE_ENTRIES: usize = 64;
 
-/// Singleflight coalescer with optional short TTL caching for authenticated
-/// `/api/cluster/live`, strictly partitioned by [`LiveCoalesceKey`].
+struct PrivateCachedEntry {
+    completed: Instant,
+    response: LiveResponse,
+    swr_in_flight: bool,
+}
+
+#[derive(Default)]
+struct PrivateCacheState {
+    generation: u64,
+    cached: HashMap<LiveCoalesceKey, PrivateCachedEntry>,
+}
+
+struct PrivateSwrResetGuard {
+    state: Arc<Mutex<PrivateCacheState>>,
+    generation: u64,
+    key: LiveCoalesceKey,
+    completed: bool,
+}
+
+impl Drop for PrivateSwrResetGuard {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.generation == self.generation {
+            if let Some(entry) = state.cached.get_mut(&self.key) {
+                entry.swr_in_flight = false;
+            }
+        }
+    }
+}
+
+/// Singleflight coalescer with optional short TTL + bounded SWR caching for
+/// authenticated `/api/cluster/live`, strictly partitioned by [`LiveCoalesceKey`].
 #[derive(Default)]
 pub(crate) struct InFlightLiveCoalescer {
-    ttl: Duration,
-    flights: Mutex<HashMap<LiveCoalesceKey, Weak<Flight>>>,
-    cached: Mutex<HashMap<LiveCoalesceKey, (Instant, LiveResponse)>>,
+    pub(crate) ttl: Duration,
+    swr_window: Duration,
+    flights: Mutex<HashMap<LiveCoalesceKey, Weak<Flight<LiveResponse>>>>,
+    state: Arc<Mutex<PrivateCacheState>>,
 }
 
 impl InFlightLiveCoalescer {
     pub(crate) fn with_ttl(ttl: Duration) -> Self {
+        Self::with_ttl_and_swr(ttl, swr_window_for(ttl))
+    }
+
+    pub(crate) fn with_ttl_and_swr(ttl: Duration, swr_window: Duration) -> Self {
+        let swr_window = if ttl.is_zero() {
+            Duration::ZERO
+        } else {
+            swr_window
+        };
         Self {
             ttl,
+            swr_window,
             flights: Mutex::new(HashMap::new()),
-            cached: Mutex::new(HashMap::new()),
+            state: Arc::new(Mutex::new(PrivateCacheState::default())),
         }
     }
 
     pub(crate) fn invalidate(&self) {
-        self.flights.lock().expect("live singleflight").clear();
-        self.cached.lock().expect("live private cache").clear();
+        self.flights
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.generation = state.generation.wrapping_add(1);
+        state.cached.clear();
     }
 
-    fn detach_if_same(&self, key: &LiveCoalesceKey, flight: &Arc<Flight>) {
+    fn detach_if_same(&self, key: &LiveCoalesceKey, flight: &Arc<Flight<LiveResponse>>) {
         let mut flights = self
             .flights
             .lock()
@@ -245,23 +569,97 @@ impl InFlightLiveCoalescer {
         flight.detached.store(true, Ordering::Release);
     }
 
+    fn insert_cached(
+        state: &mut PrivateCacheState,
+        key: LiveCoalesceKey,
+        response: LiveResponse,
+        max_age: Duration,
+    ) {
+        if state.cached.len() >= MAX_PRIVATE_LIVE_CACHE_ENTRIES && !state.cached.contains_key(&key)
+        {
+            state
+                .cached
+                .retain(|_, entry| entry.completed.elapsed() < max_age);
+            if state.cached.len() >= MAX_PRIVATE_LIVE_CACHE_ENTRIES {
+                if let Some(oldest) = state
+                    .cached
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.completed)
+                    .map(|(k, _)| k.clone())
+                {
+                    state.cached.remove(&oldest);
+                }
+            }
+        }
+        state.cached.insert(
+            key,
+            PrivateCachedEntry {
+                completed: Instant::now(),
+                response,
+                swr_in_flight: false,
+            },
+        );
+    }
+
     pub(crate) async fn get_or_load(
         &self,
         key: LiveCoalesceKey,
-        load: impl Future<Output = Result<LiveSnapshot, DomainError>>,
+        load: impl Future<Output = Result<LiveSnapshot, DomainError>> + Send + 'static,
     ) -> Result<(LiveResponse, bool), DomainError> {
-        if !self.ttl.is_zero() {
-            let mut cached = self
-                .cached
+        let max_age = self.ttl.saturating_add(self.swr_window);
+        let generation = if !self.ttl.is_zero() {
+            let mut state = self
+                .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some((completed, response)) = cached.get(&key) {
-                if completed.elapsed() < self.ttl {
-                    return Ok((response.clone(), true));
+            if let Some(entry) = state.cached.get_mut(&key) {
+                let elapsed = entry.completed.elapsed();
+                if elapsed < self.ttl {
+                    return Ok((entry.response.clone(), true));
                 }
-                cached.remove(&key);
+                if elapsed < max_age {
+                    let stale = entry.response.clone();
+                    if !entry.swr_in_flight {
+                        entry.swr_in_flight = true;
+                        let generation = state.generation;
+                        let state_arc = Arc::clone(&self.state);
+                        let key_clone = key.clone();
+                        drop(state);
+                        tokio::spawn(async move {
+                            let mut reset = PrivateSwrResetGuard {
+                                state: Arc::clone(&state_arc),
+                                generation,
+                                key: key_clone.clone(),
+                                completed: false,
+                            };
+                            let value = load.await.and_then(LiveResponse::shared);
+                            let mut state = state_arc
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            if state.generation == generation {
+                                match value {
+                                    Ok(fresh) => {
+                                        Self::insert_cached(&mut state, key_clone, fresh, max_age);
+                                    }
+                                    Err(_) => {
+                                        if let Some(entry) = state.cached.get_mut(&key_clone) {
+                                            entry.swr_in_flight = false;
+                                        }
+                                    }
+                                }
+                            }
+                            reset.completed = true;
+                        });
+                    }
+                    return Ok((stale, true));
+                }
+                state.cached.remove(&key);
             }
-        }
+            state.generation
+        } else {
+            0
+        };
+
         let flight = {
             let mut flights = self
                 .flights
@@ -289,26 +687,18 @@ impl InFlightLiveCoalescer {
                 let value = load.await.and_then(LiveResponse::shared);
                 if !self.ttl.is_zero() {
                     if let Ok(ref response) = value {
-                        let mut cached = self
-                            .cached
+                        let mut state = self
+                            .state
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        if cached.len() >= MAX_PRIVATE_LIVE_CACHE_ENTRIES
-                            && !cached.contains_key(&guard.key)
-                        {
-                            let ttl = self.ttl;
-                            cached.retain(|_, (ts, _)| ts.elapsed() < ttl);
-                            if cached.len() >= MAX_PRIVATE_LIVE_CACHE_ENTRIES {
-                                if let Some(oldest) = cached
-                                    .iter()
-                                    .min_by_key(|(_, (ts, _))| *ts)
-                                    .map(|(k, _)| k.clone())
-                                {
-                                    cached.remove(&oldest);
-                                }
-                            }
+                        if state.generation == generation {
+                            Self::insert_cached(
+                                &mut state,
+                                guard.key.clone(),
+                                response.clone(),
+                                max_age,
+                            );
                         }
-                        cached.insert(guard.key.clone(), (Instant::now(), response.clone()));
                     }
                 }
                 self.detach_if_same(&guard.key, &guard.flight);
@@ -322,5 +712,108 @@ impl InFlightLiveCoalescer {
     #[cfg(test)]
     pub(crate) fn in_flight_len(&self) -> usize {
         self.flights.lock().expect("live singleflight").len()
+    }
+}
+
+/// Key for zero-TTL in-flight singleflight coalescing of `GET /api/tasks`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct TasksCoalesceKey {
+    pub(crate) managed_member: Option<String>,
+    pub(crate) ready_only: bool,
+}
+
+/// Key for zero-TTL in-flight singleflight coalescing of `GET /api/dispatch/queue`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct DispatchCoalesceKey {
+    pub(crate) tier_digest: String,
+    pub(crate) personal_member: Option<String>,
+    pub(crate) backend: String,
+    pub(crate) model_family: String,
+    pub(crate) model_id: String,
+    pub(crate) required_tags: Vec<String>,
+    pub(crate) limit: i64,
+    pub(crate) ready_only: bool,
+    pub(crate) task_ids: Option<Vec<String>>,
+    pub(crate) exclude_task_ids: Vec<String>,
+    pub(crate) preferred_task_id: Option<String>,
+}
+
+/// Zero-TTL in-flight singleflight coalescer for read projections that require
+/// zero staleness on sequential requests while deduplicating concurrent bursts.
+pub(crate) struct InFlightCoalescer<K, V> {
+    flights: Mutex<HashMap<K, Weak<Flight<V>>>>,
+}
+
+impl<K, V> Default for InFlightCoalescer<K, V> {
+    fn default() -> Self {
+        Self {
+            flights: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl<K: Clone + Eq + Hash, V: Clone> InFlightCoalescer<K, V> {
+    pub(crate) fn invalidate(&self) {
+        self.flights
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+    }
+
+    fn detach_if_same(&self, key: &K, flight: &Arc<Flight<V>>) {
+        let mut flights = self
+            .flights
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if flights
+            .get(key)
+            .is_some_and(|weak| std::ptr::eq(weak.as_ptr(), Arc::as_ptr(flight)))
+        {
+            flights.remove(key);
+        }
+        flight.detached.store(true, Ordering::Release);
+    }
+
+    pub(crate) async fn get_or_load(
+        &self,
+        key: K,
+        load: impl Future<Output = Result<V, DomainError>>,
+    ) -> Result<(V, bool), DomainError> {
+        let flight = {
+            let mut flights = self
+                .flights
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(existing) = flights.get(&key).and_then(Weak::upgrade) {
+                existing
+            } else {
+                let fresh = Arc::new(Flight::new());
+                flights.insert(key.clone(), Arc::downgrade(&fresh));
+                fresh
+            }
+        };
+        let guard = FlightGuard {
+            flights: &self.flights,
+            key,
+            flight,
+        };
+        let mut hit = true;
+        let result = guard
+            .flight
+            .cell
+            .get_or_init(|| async {
+                hit = false;
+                let value = load.await;
+                self.detach_if_same(&guard.key, &guard.flight);
+                value
+            })
+            .await
+            .clone();
+        result.map(|value| (value, hit))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn in_flight_len(&self) -> usize {
+        self.flights.lock().expect("in-flight coalescer").len()
     }
 }

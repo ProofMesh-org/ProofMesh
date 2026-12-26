@@ -93,7 +93,8 @@ pub async fn check(repo: &(impl AuthRepository + ClusterRepository + TaskReposit
     assert_eq!(board.presence, public.presence);
     assert_eq!(board.active_leases, public.active_leases);
     assert_eq!(board.researchers, public.researchers);
-    assert_eq!(board.tasks, public.tasks);
+    assert!(board.tasks.is_empty());
+    assert_eq!(board.tasks_total(), public.tasks.len());
     assert_eq!(board.totals, public.totals);
     assert_eq!(board.contributions, public.contributions);
     let online = repo.online_projection(100., 10.).await.unwrap();
@@ -127,6 +128,7 @@ pub async fn check(repo: &(impl AuthRepository + ClusterRepository + TaskReposit
     assert_eq!(
         snapshot.totals,
         ClusterTotalsRecord {
+            tasks_total: 1,
             tasks_merged: 1,
             verification_runs: 1,
             verification_runs_passed: 1,
