@@ -758,7 +758,6 @@ def test_assets_verify_uses_hosted_v3_client_and_root_redirects(tmp_path, monkey
 
     with HTTPServer(("127.0.0.1", 0), RedirectServer) as server:
         origin = f"http://127.0.0.1:{server.server_port}"
-        state["installer_origin"] = origin
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
@@ -2107,6 +2106,7 @@ def test_staging_smoke_script_matrix():
 
     with HTTPServer(("127.0.0.1", 0), StagingMock) as server:
         origin = f"http://127.0.0.1:{server.server_port}"
+        state["installer_origin"] = origin
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
