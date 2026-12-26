@@ -554,7 +554,7 @@ SELECT t.tasks_total,
        v.verification_ms_total
 FROM (
     SELECT count(*) AS tasks_total,
-           count(merged_source) AS tasks_merged
+           count(*) FILTER (WHERE merged_source IS NOT NULL OR merged_manifest_json IS NOT NULL) AS tasks_merged
     FROM tasks
 ) t
 CROSS JOIN (

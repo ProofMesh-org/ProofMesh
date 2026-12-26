@@ -74,6 +74,19 @@ fn assert_source(reply: &Value, done: &Value, source: &str) {
 async fn refutation_is_strict_replayable_private_evidence_without_proof_credit() {
     let Some(r) = rig().await else { return };
     let args = setup(&r).await;
+    // Unrelated siblings may require a multi-file final merge. Only the leaf
+    // under review belongs in this single-file refutation and its size check.
+    for sibling in ["left", "right"] {
+        r.open_node("t", sibling).await;
+        sqlx::query(
+            "UPDATE nodes SET status = 'VERIFIED',
+             verified_body = 'by trivial -- ' || repeat('x', 1100000) WHERE node_id = $1",
+        )
+        .bind(sibling)
+        .execute(r.pool.pool())
+        .await
+        .unwrap();
+    }
     let job = submit(&r, args.clone()).await;
     let id = job["job_id"].as_str().unwrap();
     assert_eq!(job["operation"], "verify_refutation");
@@ -86,6 +99,7 @@ async fn refutation_is_strict_replayable_private_evidence_without_proof_credit()
         ["theorem goal : ¬ (∀ n : Nat, n + 1 ≤ 2 * n)"]
     );
     assert_eq!(sent.request.delivery_id, id);
+    assert!(!sent.source.contains("xxxxxxxxxx"));
     assert!(sent.source.contains("exact Nat.not_succ_le_zero 0 (h 0)"));
     let service = r.mcp_service();
     let bob = prover_session("Bob", "1");

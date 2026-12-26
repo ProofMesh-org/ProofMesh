@@ -19,8 +19,7 @@ pub(super) fn matches_refutation_job(
 }
 
 impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
-    pub(super) async fn prepare_leaf(
-        &self,
+    pub(super) fn prepare_leaf(
         ctx: &LeafVerificationContext,
         input: &McpProofDispatchInput,
     ) -> Result<(AssembledLeanLeaf, Value), DomainError> {
@@ -45,18 +44,6 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 input.imports.as_deref(),
             )?
         };
-        let other_bytes = self
-            .repo
-            .task_other_fragment_bytes(&ctx.task_id, std::slice::from_ref(&ctx.node_id))
-            .await
-            .map_err(DataError::into_domain)?;
-        check_projected_task_bytes(
-            &ctx.task_id,
-            other_bytes,
-            ctx.statement.len(),
-            input.proof_body.len(),
-            input.helpers.len(),
-        )?;
         let stored_payload = if is_refutation {
             json!({
                 "lean_source": assembled.source,

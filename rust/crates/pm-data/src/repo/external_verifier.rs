@@ -17,62 +17,6 @@ use pm_domain::{
     LeafVerificationContext, RefutationScope, ReplanPreflightRequest, ReserveExternalJobOutcome,
 };
 use serde_json::Value;
-use sqlx::PgConnection;
-
-pub(super) const MAX_TASK_FRAGMENT_BYTES: usize = 2 * 1024 * 1024;
-
-pub(super) async fn task_other_fragment_bytes_in_tx(
-    tx: &mut PgConnection,
-    task_id: &str,
-    exclude_node_ids: &[String],
-) -> Result<usize, DataError> {
-    let bytes: i64 = sqlx::query_scalar(
-        "SELECT (
-             octet_length(t.shared_prelude)::bigint
-             + octet_length(t.frozen_statement)::bigint
-             + COALESCE((
-                 SELECT SUM(
-                     octet_length(n.statement)::bigint
-                     + COALESCE(octet_length(CASE WHEN n.status = 'VERIFIED' THEN n.verified_body ELSE n.glue_proof END), 0)
-                     + octet_length(CASE WHEN n.status = 'VERIFIED' THEN n.verified_helpers ELSE n.glue_helpers END)
-                 )
-                 FROM nodes n
-                 WHERE n.task_id = t.task_id
-                   AND n.status IN ('VERIFIED', 'DECOMPOSED')
-                   AND NOT (n.node_id = ANY($2))
-             ), 0)
-         )::bigint
-         FROM tasks t
-         WHERE t.task_id = $1",
-    )
-    .bind(task_id)
-    .bind(exclude_node_ids)
-    .fetch_optional(&mut *tx)
-    .await?
-    .unwrap_or(0);
-    Ok(bytes.max(0) as usize)
-}
-
-pub(super) async fn check_task_fragment_budget_in_tx(
-    tx: &mut PgConnection,
-    task_id: &str,
-    exclude_node_ids: &[String],
-    statement_bytes: usize,
-    proof_body_bytes: usize,
-    helpers_bytes: usize,
-) -> Result<(), DataError> {
-    let other_bytes = task_other_fragment_bytes_in_tx(tx, task_id, exclude_node_ids).await?;
-    let submission_bytes = proof_body_bytes.saturating_add(helpers_bytes);
-    let projected = other_bytes
-        .saturating_add(statement_bytes)
-        .saturating_add(submission_bytes);
-    if projected > MAX_TASK_FRAGMENT_BYTES {
-        return Err(DataError::InvalidInput(format!(
-            "submission would push task {task_id} assembled proof size to ~{projected} bytes (existing other fragments: {other_bytes} bytes, submission: {submission_bytes} bytes), exceeding the 2 MiB ({MAX_TASK_FRAGMENT_BYTES} bytes) whole-task merge limit; shorten the proof/helpers or replan oversized nodes"
-        )));
-    }
-    Ok(())
-}
 
 #[async_trait]
 pub trait ExternalVerifierRepository: Send + Sync {
@@ -92,14 +36,6 @@ pub trait ExternalVerifierRepository: Send + Sync {
         _req: &ReplanPreflightRequest,
     ) -> Result<Vec<String>, DataError> {
         Ok(Vec::new())
-    }
-
-    async fn task_other_fragment_bytes(
-        &self,
-        _task_id: &str,
-        _exclude_node_ids: &[String],
-    ) -> Result<usize, DataError> {
-        Ok(0)
     }
 
     /// Resolve the current attempt after the original implicit job has failed
@@ -340,17 +276,6 @@ impl ExternalVerifierRepository for PgRepositories {
         shared_child_ids: &[String],
     ) -> Result<Option<DecompositionVerificationContext>, DataError> {
         helpers::load_decomposition_verification_context(self, node_id, shared_child_ids).await
-    }
-
-    async fn task_other_fragment_bytes(
-        &self,
-        task_id: &str,
-        exclude_node_ids: &[String],
-    ) -> Result<usize, DataError> {
-        let mut tx = self.pool.begin_read_only().await?;
-        let bytes = task_other_fragment_bytes_in_tx(&mut tx, task_id, exclude_node_ids).await?;
-        tx.commit().await?;
-        Ok(bytes)
     }
 
     async fn preflight_replan(

@@ -71,6 +71,11 @@ fn merge_capacity(
         WARN_AT.. => Some("near_limit"),
         _ => None,
     };
+    let effective_merge_mode = if estimated > LIMIT {
+        pm_domain::MERGE_MODE_MULTI_FILE
+    } else {
+        pm_domain::MERGE_MODE_SINGLE_FILE
+    };
     json!({
         "limit_bytes": LIMIT,
         "warn_at_bytes": WARN_AT,
@@ -79,7 +84,9 @@ fn merge_capacity(
         "unfinished_nodes": unfinished,
         "warning": warning,
         "estimate_only": true,
-        "uncertainty": "Future proofs are excluded. Formatting, normalization and replanning can change the size. Only final assembly enforces the limit."
+        "multi_file_fallback": true,
+        "effective_merge_mode": effective_merge_mode,
+        "uncertainty": "Future proofs are excluded. Formatting, normalization and replanning can change the size. Tasks exceeding 2 MiB automatically switch to multi-file Lake verification."
     })
 }
 

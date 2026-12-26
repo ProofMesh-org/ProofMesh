@@ -86,14 +86,18 @@ def test_production_contract():
     assert workflow["permissions"] == {"contents": "read"}
     jobs = workflow["jobs"]
     assert jobs["plan"]["outputs"]["verifier"] == "${{ steps.plan.outputs.verifier }}"
-    assert jobs["publish"]["environment"] == "production"
-    assert "github.event_name == 'push'" in jobs["publish"]["if"]
-    assert "release-gate" in jobs["publish"]["needs"]
+    for pub_job in ("publish-verifier", "publish-host", "publish-channels", "publish-release"):
+        assert jobs[pub_job]["environment"] == "production"
+        assert "github.event_name == 'push'" in jobs[pub_job]["if"]
+    assert "release-gate" in jobs["publish-verifier"]["needs"]
+    assert {"release-gate", "publish-verifier"}.issubset(set(jobs["publish-host"]["needs"]))
+    assert "publish-host" in jobs["publish-channels"]["needs"]
+    assert "publish-channels" in jobs["publish-release"]["needs"]
     assert set(jobs["release-gate"]["needs"]) == {"core", "rust", "integration", "web"}
     assert set(jobs["integration"]["needs"]) == {"plan", "host", "client"}
     assert jobs["plan"]["outputs"]["image_digest"] == "${{ steps.image.outputs.image_digest }}"
     integration = next(s for s in jobs["integration"]["steps"] if "NEW_IMAGE" in s.get("env", {}))
-    for env in (integration["env"], jobs["publish"]["env"]):
+    for env in (integration["env"], jobs["publish-host"]["env"]):
         assert env["NEW_IMAGE"] == "${{ needs.plan.outputs.new_image }}"
         assert env["IMAGE_DIGEST"] == "${{ needs.plan.outputs.image_digest }}"
     assert 'IMAGE="${IMAGE%:*}@$IMAGE_DIGEST"' in integration["run"]
@@ -406,8 +410,9 @@ def test_delivery_release_uses_a_separate_kit_and_explicit_smoke():
     assert 'release-stage/worker/pm-worker' in package and 'independent-verifier/target/' in package
     assert "pm-verifier-server" in package
     assert not (ROOT / ".github/workflows/deploy-production-host.yml").exists()
-    publish = job("production", "publish")
-    assert publish["steps"][-1]["env"]["EXPECTED_VERIFY_LANES"] == "${{ vars.PRODUCTION_VERIFY_LANES }}"
+    publish = job("production", "publish-host")
+    host_step = next(s for s in publish["steps"] if "EXPECTED_VERIFY_LANES" in s.get("env", {}))
+    assert host_step["env"]["EXPECTED_VERIFY_LANES"] == "${{ vars.PRODUCTION_VERIFY_LANES }}"
     commands = (ROOT / "deploy/production/publish.sh").read_text(encoding="utf-8")
     before, after = commands.split('| remote host "$previous" "$GITHUB_SHA"')
     assert '--validate-only' in before and 'cmp - "$stage/worker/pm-worker"' in before

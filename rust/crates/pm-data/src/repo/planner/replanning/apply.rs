@@ -12,7 +12,6 @@ use super::validation::{
     discover_and_lock_replan_nodes, validate_child_dependencies, validate_keep_children,
     validate_new_child_ids, validate_shared_children, ReplanLockMode,
 };
-use crate::repo::external_verifier::check_task_fragment_budget_in_tx;
 use crate::{DataError, PgRepositories};
 use pm_domain::*;
 use serde_json::json;
@@ -48,7 +47,8 @@ pub(super) async fn reopen_task(
         "UPDATE tasks
          SET status = CASE WHEN status IN ('MERGE_FAILED', 'MERGED', 'PREFLIGHT_PASSED', 'GOLDBACH_PROVED')
                            THEN 'ACTIVE' ELSE status END,
-             merged_source = NULL, merge_error = NULL, merge_version = merge_version + $2
+             merged_source = NULL, merged_manifest_json = NULL, merge_mode = 'single_file',
+             merge_error = NULL, merge_version = merge_version + $2
          WHERE task_id = $1",
     )
     .bind(task_id)
@@ -243,29 +243,6 @@ pub(crate) async fn apply_replan_decomposition(
         &deduped_children,
     )
     .await?;
-
-    let target_statement: String =
-        sqlx::query_scalar("SELECT statement FROM nodes WHERE node_id = $1")
-            .bind(&req.target_node_id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(map_sqlx)?;
-    let statement_bytes = target_statement.len().saturating_add(
-        deduped_children
-            .iter()
-            .map(|child| child.statement.len())
-            .sum::<usize>(),
-    );
-    check_task_fragment_budget_in_tx(
-        &mut tx,
-        &task_id,
-        &cleanup_scope,
-        statement_bytes,
-        req.glue_proof.len(),
-        req.glue_helpers.len(),
-    )
-    .await
-    .map_err(DataError::into_domain)?;
 
     let unresolved_shared_count = unique_shared
         .iter()

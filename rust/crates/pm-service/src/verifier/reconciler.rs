@@ -10,9 +10,7 @@ mod merge;
 mod replan;
 
 use super::{
-    assembly::{
-        assemble_leaf_obligation, assemble_refutation_obligation, check_projected_task_bytes,
-    },
+    assembly::{assemble_leaf_obligation, assemble_refutation_obligation},
     client::{
         extract_peak_rss_mb, is_same_host_plan_size_rejection, is_valid_verifier_identifier,
         ExternalVerifierApi, TrustedJobStatus, VerifierLeanPayload, VerifierRequestEnvelope,
@@ -814,7 +812,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
             }
         };
 
-        let (assembled, stored_payload) = self.prepare_leaf(&ctx, &input).await?;
+        let (assembled, stored_payload) = Self::prepare_leaf(&ctx, &input)?;
         let job_id = random_job_id()?;
 
         let Some((trusted_cap, trusted_env)) = self.api.trusted_scope() else {
