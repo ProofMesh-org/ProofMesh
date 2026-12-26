@@ -22,6 +22,7 @@ fn unused<T>() -> Result<T, DataError> {
 #[derive(Clone)]
 struct RecRepo {
     presence_writes: Arc<AtomicUsize>,
+    reported_failures: Arc<Mutex<Vec<ReportFailureRequest>>>,
     renew_ok: Arc<Mutex<bool>>,
     claim_next_lease: Arc<Mutex<Option<ClaimedNodeLease>>>,
     claim_node_lease: Arc<Mutex<Option<ClaimedNodeLease>>>,
@@ -31,6 +32,7 @@ impl RecRepo {
     fn new() -> Self {
         Self {
             presence_writes: Arc::new(AtomicUsize::new(0)),
+            reported_failures: Arc::default(),
             renew_ok: Arc::new(Mutex::new(false)),
             claim_next_lease: Arc::new(Mutex::new(None)),
             claim_node_lease: Arc::new(Mutex::new(None)),
@@ -132,11 +134,13 @@ impl NodeWriteRepository for RecRepo {
         &self,
         req: &ReportFailureRequest,
     ) -> Result<ReportFailureOutcome, DataError> {
+        self.reported_failures.lock().unwrap().push(req.clone());
         Ok(ReportFailureOutcome {
             failure_id: 1,
             node_id: req.node_id.clone(),
             status: "FAILED_FALSE".into(),
             released: req.release,
+            counterexample_disposition: req.count_counterexample.as_ref().map(|_| "PENDING".into()),
             ..Default::default()
         })
     }
@@ -546,6 +550,46 @@ async fn decompose_canonical_success_rejection_and_errors_follow_success_rule() 
 }
 
 #[tokio::test]
+async fn report_failure_validates_count_evidence_before_writing() {
+    let ctx = Ctx::new();
+    let actor = Ctx::session("Ada", "prover");
+    let args = json!({
+        "node_id":"n1", "failure_class":"STATEMENT_FALSE", "lease_epoch":7,
+        "count_counterexample":{
+            "instance":" n = 2 ", "reproduction":" enumerate both elements ",
+            "lhs_lower_bound":2, "rhs_upper_bound":1
+        }
+    });
+    let mut no_epoch = args.clone();
+    no_epoch.as_object_mut().unwrap().remove("lease_epoch");
+    let mut wrong_class = args.clone();
+    wrong_class["failure_class"] = json!("LOCAL_STUCK");
+    let mut equal = args.clone();
+    equal["count_counterexample"]["lhs_lower_bound"] = json!(1);
+    for bad in [no_epoch, wrong_class, equal] {
+        let reply = ctx.tool(&actor, "report_failure", bad, 100.0).await;
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+    }
+    ctx.assert_connected_not_working("Ada", 100.0);
+    assert!(ctx.repo.reported_failures.lock().unwrap().is_empty());
+
+    let reply = ctx.tool(&actor, "report_failure", args, 110.0).await;
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    let payload: Value =
+        serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(payload["counterexample_disposition"], "PENDING");
+    ctx.assert_working("Ada", 110.0);
+    let reports = ctx.repo.reported_failures.lock().unwrap();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].lease_epoch, Some(7));
+    assert!(reports[0].release);
+    let evidence = reports[0].count_counterexample.as_ref().unwrap();
+    assert_eq!(evidence.instance, "n = 2");
+    assert_eq!(evidence.reproduction, "enumerate both elements");
+    assert_eq!((evidence.lhs_lower_bound, evidence.rhs_upper_bound), (2, 1));
+}
+
+#[tokio::test]
 async fn report_failure_success_and_empty_search_count_as_work_but_failures_do_not() {
     let ctx = Ctx::new();
     let ada = Ctx::session("Ada", "prover");
@@ -558,6 +602,10 @@ async fn report_failure_success_and_empty_search_count_as_work_but_failures_do_n
         )
         .await;
     assert_eq!(rf["result"]["isError"], false, "{rf}");
+    assert!(ctx.repo.reported_failures.lock().unwrap()[0]
+        .count_counterexample
+        .is_none());
+    assert!(!rf.to_string().contains("counterexample_disposition"));
     ctx.assert_working("Ada", 100.0);
 
     // Failed report_failure (invalid failure_class) does not refresh last_work_at.

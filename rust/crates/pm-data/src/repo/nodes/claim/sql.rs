@@ -331,21 +331,24 @@ pub(super) const INSERT_NEGATIVE_CACHE: &str = "
 INSERT INTO negative_cache(
     node_id, version, failure_class, strategy_fingerprint, tried_approach,
     lean_error_digest, verifiable_fact, recommended_action, member_key,
-    model_family, compiler_fact, compiler_digest
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+    model_family, compiler_fact, compiler_digest, count_counterexample
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
 RETURNING id";
 
-// #410§5: bound the failure-guidance cache per node. report_failure keeps the
-// newest 32 negative_cache rows for a node and evicts the oldest (lowest id),
-// so a lease-holding worker cannot grow negative_cache without limit. The
-// per-node cap is the author's stated 口径 (#410 "每节点 ≤ 32"); newest-first
-// keeps the current version's recent observations and drops stale ones first.
+// #1288: both pending and reviewed evidence retain their failure IDs. The node
+// row is locked before checking this separate per-version limit.
+pub(super) const COUNT_COUNTEREXAMPLES: &str = "
+SELECT count(*) FROM negative_cache
+WHERE node_id = $1 AND version = $2 AND count_counterexample IS NOT NULL";
+
+// #410§5: retain the latest 32 ordinary guidance rows per node. Evidence must
+// neither consume a guidance slot nor be evicted by later ordinary reports.
 pub(super) const EVICT_NEGATIVE_CACHE_OVER_CAP: &str = "
 DELETE FROM negative_cache
-WHERE node_id = $1
+WHERE node_id = $1 AND count_counterexample IS NULL
   AND id NOT IN (
     SELECT id FROM negative_cache
-    WHERE node_id = $1
+    WHERE node_id = $1 AND count_counterexample IS NULL
     ORDER BY id DESC
     LIMIT 32
   )";

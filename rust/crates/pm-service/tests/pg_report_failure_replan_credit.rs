@@ -107,7 +107,8 @@ async fn failed_false_sessions_credit_useful_replan_triggers_after_replan() {
            VALUES ('t1','Demo','True','[]','lean','owner');
            INSERT INTO nodes(task_id,node_id,status,statement,imports)
            VALUES ('t1','leaf_false','OPEN','False','[]'),
-                  ('t1','leaf_stuck','OPEN','True','[]');"#,
+                  ('t1','leaf_stuck','OPEN','True','[]'),
+                  ('t1','leaf_count','OPEN','False','[]');"#,
     )
     .execute(pool.pool())
     .await
@@ -126,6 +127,7 @@ async fn failed_false_sessions_credit_useful_replan_triggers_after_replan() {
             lease_epoch: Some(l1.lease_epoch),
             expected_version: Some(1),
             failure_class: "STATEMENT_FALSE".into(),
+            count_counterexample: None,
             strategy_fingerprint: "cex-1".into(),
             tried_approach: "found counterexample".into(),
             lean_error_digest: "cex".into(),
@@ -155,6 +157,7 @@ async fn failed_false_sessions_credit_useful_replan_triggers_after_replan() {
             lease_epoch: Some(l2.lease_epoch),
             expected_version: Some(1),
             failure_class: "STATEMENT_FALSE".into(),
+            count_counterexample: None,
             strategy_fingerprint: "cex-2".into(),
             tried_approach: "confirmed counterexample".into(),
             lean_error_digest: "cex".into(),
@@ -185,6 +188,7 @@ async fn failed_false_sessions_credit_useful_replan_triggers_after_replan() {
             lease_epoch: Some(l3.lease_epoch),
             expected_version: Some(1),
             failure_class: "LOCAL_STUCK".into(),
+            count_counterexample: None,
             strategy_fingerprint: "stuck-1".into(),
             tried_approach: "tactic stuck".into(),
             lean_error_digest: "timeout".into(),
@@ -203,6 +207,64 @@ async fn failed_false_sessions_credit_useful_replan_triggers_after_replan() {
         .await
         .unwrap();
     assert_eq!(out3.status, "OPEN");
+
+    // Fay reports twice on the same version. Only the confirmed lease may
+    // contribute when a later replan bumps the version.
+    let planner = PlannerActor {
+        role: "planner".into(),
+        member_id: Some("owner".into()),
+    };
+    let mut now = 1_700_000_151.0;
+    for (member, decision) in [
+        ("Dee", Some(false)),
+        ("Eve", None),
+        ("Fay", Some(false)),
+        ("Fay", Some(true)),
+    ] {
+        let lease = claim(&repo, "leaf_count", member, "gpt", now).await;
+        let report = repo
+            .report_failure(&ReportFailureRequest {
+                node_id: "leaf_count".into(),
+                agent_id: format!("{member}:1"),
+                member_key: member.into(),
+                model_family: "gpt".into(),
+                lease_epoch: Some(lease.lease_epoch),
+                failure_class: "STATEMENT_FALSE".into(),
+                count_counterexample: Some(pm_domain::CountCounterexampleInput {
+                    instance: "{0,1}".into(),
+                    reproduction: "count ordered distinct pairs".into(),
+                    lhs_lower_bound: 2,
+                    rhs_upper_bound: 1,
+                }),
+                release: true,
+                now: now + 0.5,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        if let Some(confirm) = decision {
+            repo.review_count_counterexample(
+                &planner,
+                &pm_domain::ReviewCountCounterexampleRequest {
+                    node_id: "leaf_count".into(),
+                    failure_id: report.failure_id,
+                    confirm,
+                    review_note: "reviewed locally".into(),
+                    now: now + 1.0,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        now += 2.0;
+    }
+    let sessions: Vec<String> = sqlx::query_scalar(
+        "SELECT outcome FROM contribution_sessions WHERE node_id='leaf_count' ORDER BY lease_epoch",
+    )
+    .fetch_all(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(sessions, ["FAILED", "FAILED", "FAILED", "FAILED_FALSE"]);
 
     let system = PgSystemRepository::new(
         pool.clone(),
@@ -242,12 +304,8 @@ async fn failed_false_sessions_credit_useful_replan_triggers_after_replan() {
         json!(0)
     );
 
-    // Replan both nodes (bumping version 1 -> 2).
-    let planner = PlannerActor {
-        role: "planner".into(),
-        member_id: Some("owner".into()),
-    };
-    for node_id in ["leaf_false", "leaf_stuck"] {
+    // Replan all three nodes (bumping version 1 -> 2).
+    for node_id in ["leaf_false", "leaf_stuck", "leaf_count"] {
         let replanned = repo
             .replan_node(
                 &planner,
@@ -262,15 +320,14 @@ async fn failed_false_sessions_credit_useful_replan_triggers_after_replan() {
         assert_eq!(replanned.status, "OPEN");
     }
 
-    // After replan, both Ada and Bo's FAILED_FALSE sessions earn useful_replan_triggers (total 2),
-    // while Cy's FAILED session earns 0.
+    // Both ordinary votes and the confirmed count report earn a trigger.
     let after = live
         .cluster_live(&auth, 1_700_000_180.0, false, None, 180.0)
         .await
         .unwrap();
     assert_eq!(
         after.payload["outcomes"]["useful_replan_triggers"],
-        json!(2)
+        json!(3)
     );
 
     let members = after.payload["leaderboards"]["members"]
@@ -286,6 +343,9 @@ async fn failed_false_sessions_credit_useful_replan_triggers_after_replan() {
     assert_eq!(trigger_for("Ada"), 1);
     assert_eq!(trigger_for("Bo"), 1);
     assert_eq!(trigger_for("Cy"), 0);
+    assert_eq!(trigger_for("Dee"), 0);
+    assert_eq!(trigger_for("Eve"), 0);
+    assert_eq!(trigger_for("Fay"), 1);
 
     pool.close().await;
     cleanup.finish().await;

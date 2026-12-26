@@ -1,4 +1,5 @@
 mod admin_node_pg;
+mod count_counterexample_pg;
 mod github_account_pg;
 mod live_singleflight;
 mod presence_pg;
