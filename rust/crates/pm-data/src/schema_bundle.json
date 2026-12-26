@@ -261,6 +261,12 @@
       "name": "task-multi-file-merge",
       "sql": "ALTER TABLE tasks\n    ADD COLUMN IF NOT EXISTS merge_mode TEXT NOT NULL DEFAULT 'single_file'\n        CHECK (merge_mode IN ('single_file', 'multi_file'));\nALTER TABLE tasks\n    ADD COLUMN IF NOT EXISTS merged_manifest_json TEXT;\n",
       "checksum": "71c95c730289186cde373f78c8b4a6d294a88b7af527b6eb8138385e82cda715"
+    },
+    {
+      "version": 46,
+      "name": "refutation-verification-jobs",
+      "sql": "-- A refutation is a strict check of the negated leaf, never a proof of the leaf.\n-- Give it its own replay key and keep the same immutable, access-controlled job.\nALTER TABLE external_verification_jobs\n    DROP CONSTRAINT external_verification_jobs_operation_check;\nALTER TABLE external_verification_jobs\n    ADD CONSTRAINT external_verification_jobs_operation_check\n    CHECK (operation IN (\n        'submit_proof', 'verify_draft', 'submit_skeleton', 'submit_refinement',\n        'propose_replan', 'replan_node', 'verify_refutation'\n    ));\n",
+      "checksum": "2d0696f5387c5b02b8f2a2413dfd15c298b026b722efd6864a6f0dd9e093816d"
     }
   ]
 }

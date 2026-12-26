@@ -34,6 +34,12 @@ pub use v4_glue::assemble_v4_glue_delivery;
 /// multi-file Lake verification (`multi_file` mode).
 pub(crate) const MAX_MERGED_SOURCE_BYTES: usize = 2 * 1024 * 1024;
 
+/// Check the exact UTF-8 bytes sent to the verifier, including imports and dependencies.
+pub(crate) fn matches_frozen_source(source: &str, digest: &str) -> bool {
+    source.len() <= MAX_MERGED_SOURCE_BYTES
+        && hex::encode(Sha256::digest(source.as_bytes())) == digest
+}
+
 /// Assembled Lean 4 source file, frozen theorem signature, effective imports,
 /// server-authorized allowed imports, and SHA-256 digest bound to
 /// `Request.content_sha256`.
@@ -555,6 +561,33 @@ pub fn assemble_leaf_obligation(
         allowed_imports,
         content_sha256,
     })
+}
+
+/// Negate the *closed* frozen proposition. In particular, theorem binders
+/// belong inside Not and dependency hypotheses stay outside it. Preserve the
+/// normal bare section for a named root and use exactly its import policy.
+pub(super) fn assemble_refutation_obligation(
+    ctx: &LeafVerificationContext,
+    proof_body: &str,
+) -> Result<AssembledLeanLeaf, DomainError> {
+    let visible = visible_lean_source(proof_body)?;
+    if visible.split_whitespace().next() != Some("by")
+        || crate::mcp::skeleton::contains_placeholder_token(proof_body)?
+    {
+        return Err(DomainError::BadRequest(
+            "refutation requires a complete by proof without placeholders".into(),
+        ));
+    }
+    let stmt = normalize_statement(&ctx.statement, "node statement")?;
+    let mut negated = ctx.clone();
+    negated.statement = if stmt.starts_with("theorem ") {
+        let parsed = parse_theorem_statement(&stmt)
+            .ok_or_else(|| DomainError::BadRequest("invalid theorem statement syntax".into()))?;
+        format!("theorem {} : ¬ {}", parsed.name, parsed.type_expr())
+    } else {
+        format!("¬ {}", proposition_term(&stmt))
+    };
+    assemble_leaf_obligation(&negated, proof_body, "", None)
 }
 
 fn helper_declares_goal(helpers: &str) -> bool {

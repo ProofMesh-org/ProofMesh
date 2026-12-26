@@ -17,6 +17,7 @@ fn substantive_target_whitelist_matches_core_and_excludes_status_and_handshakes(
         "claim_next_node",
         "submit_proof",
         "verify_draft",
+        "verify_refutation",
         "submit_skeleton",
         "submit_refinement",
         "save_checkpoint",

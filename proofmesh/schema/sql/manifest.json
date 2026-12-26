@@ -325,6 +325,12 @@
       "name": "task-multi-file-merge",
       "sql": "migrations/0045-task-multi-file-merge.sql",
       "checksum": "71c95c730289186cde373f78c8b4a6d294a88b7af527b6eb8138385e82cda715"
+    },
+    {
+      "version": 46,
+      "name": "refutation-verification-jobs",
+      "sql": "migrations/0046-refutation-verification-jobs.sql",
+      "checksum": "2d0696f5387c5b02b8f2a2413dfd15c298b026b722efd6864a6f0dd9e093816d"
     }
   ]
 }

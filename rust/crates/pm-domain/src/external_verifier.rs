@@ -56,6 +56,66 @@ pub fn is_replan_verification_job(operation: &str) -> bool {
     matches!(operation, "propose_replan" | "replan_node")
 }
 
+/// Non-final leaf checks share one per-lease budget, including fault refunds.
+pub fn charges_verification_attempt(operation: &str) -> bool {
+    matches!(operation, "verify_draft" | "verify_refutation")
+}
+
+/// Persist only the identifiers and digests needed to scope a signed ¬P check.
+/// Ephemeral lease state is not part of a mathematical assertion.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefutationScope {
+    pub statement_sha256: String,
+    pub dependency_ids: Vec<String>,
+    pub context_sha256: String,
+}
+
+impl RefutationScope {
+    pub fn from_leaf(leaf: &LeafVerificationContext) -> Result<Self, crate::DomainError> {
+        let bytes = serde_json::to_vec(&(
+            &leaf.task_id,
+            &leaf.node_id,
+            leaf.node_version,
+            &leaf.backend,
+            &leaf.module_name,
+            &leaf.shared_prelude,
+            &leaf.statement,
+            &leaf.node_imports,
+            &leaf.task_imports,
+            &leaf.allowed_imports,
+            &leaf.deps,
+        ))
+        .map_err(|e| crate::DomainError::Internal(format!("encode refutation context: {e}")))?;
+        Ok(Self {
+            statement_sha256: format!("{:x}", Sha256::digest(leaf.statement.as_bytes())),
+            dependency_ids: leaf.deps.iter().map(|dep| dep.node_id.clone()).collect(),
+            context_sha256: format!("{:x}", Sha256::digest(bytes)),
+        })
+    }
+
+    pub fn assessment(
+        &self,
+        current: Option<&LeafVerificationContext>,
+    ) -> Result<&'static str, crate::DomainError> {
+        let Some(leaf) = current else {
+            return Ok("stale");
+        };
+        Ok(
+            if matches!(leaf.status.as_str(), "PRUNED" | "DECOMPOSED")
+                || self != &Self::from_leaf(leaf)?
+            {
+                "stale"
+            } else if leaf.status == "VERIFIED" {
+                "conflict"
+            } else if !self.dependency_ids.is_empty() {
+                "conditional"
+            } else {
+                "confirmed"
+            },
+        )
+    }
+}
+
 impl DecompositionVerificationContext {
     /// Bind a glue verdict to the exact graph inputs and import policy. A lease
     /// renewal or a draft budget update does not change the Lean obligation.

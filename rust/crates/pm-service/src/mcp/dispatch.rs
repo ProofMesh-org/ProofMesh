@@ -233,14 +233,17 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             "list_active_leases" => self.handle_list_active_leases(session, args, now).await,
             "save_checkpoint" => self.handle_save_checkpoint(session, args, now).await,
             "report_failure" => self.handle_report_failure(session, args, now).await,
-            "verify_draft" | "submit_proof" => {
+            "verify_draft" | "verify_refutation" | "submit_proof" => {
                 let operation = jobs::ProofDeliveryOperation::parse(tool_name)?;
                 let command = jobs::decode_proof_delivery_command(operation, args)?;
                 self.deliver_proof(session, command, now).await
             }
             "get_verification_job" => {
                 let job_id = required_str(args, "job_id")?;
-                self.read_verification_job(session, job_id, now).await
+                let include_source =
+                    optional_bool(args, "include_refutation_source")?.unwrap_or(false);
+                self.read_verification_job(session, job_id, now, include_source)
+                    .await
             }
             "submit_skeleton" => self.handle_submit_skeleton(session, args, now).await,
             "submit_refinement" => self.handle_submit_refinement(session, args, now).await,

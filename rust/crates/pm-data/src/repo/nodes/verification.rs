@@ -111,6 +111,29 @@ pub(super) async fn get_verification_job(
     .transpose()
 }
 
+/// Recheck the authorized owner, instance and terminal result in the source query.
+/// Ordinary status reads must never fetch the private payload.
+pub(super) async fn get_refutation_source(
+    repo: &PgRepositories,
+    job: &PublicVerificationJobRecord,
+) -> Result<Option<String>, DataError> {
+    let mut tx = repo.pool.begin_read_only().await?;
+    let source = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT payload_json::json ->> 'lean_source' FROM external_verification_jobs
+         WHERE job_id = $1 AND operation = 'verify_refutation' AND status = 'DONE' AND NOT pending
+           AND authenticated_member IS NOT DISTINCT FROM $2
+           AND instance_session IS NOT DISTINCT FROM $3 AND result_json = $4",
+    )
+    .bind(&job.job_id)
+    .bind(&job.authenticated_member)
+    .bind(&job.instance_session)
+    .bind(&job.result_json)
+    .fetch_optional(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(source.flatten())
+}
+
 /// Read-only submission status snapshot for `#870` (`get_verification_job` by
 /// `submission_id`). Queries `external_verification_jobs` and immutable
 /// `submission_receipts` by the exact six-field receipt key inside one

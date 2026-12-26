@@ -63,6 +63,7 @@ pub const INTERNAL_PROVER_TOOLS: &[&str] = &[
     "claim_next_node",
     "claim_node",
     "verify_draft",
+    "verify_refutation",
     "submit_proof",
     "get_verification_job",
     "submit_skeleton",

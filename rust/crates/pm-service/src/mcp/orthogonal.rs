@@ -95,9 +95,10 @@ pub(super) fn resolve<'a>(
                 None | Some(Value::Null) => "submit_proof",
                 Some(Value::String(m)) if m == "final" => "submit_proof",
                 Some(Value::String(m)) if m == "draft" => "verify_draft",
+                Some(Value::String(m)) if m == "refutation" => "verify_refutation",
                 _ => {
                     return Err(DomainError::BadRequest(
-                        "mode must be one of: final, draft".into(),
+                        "mode must be one of: final, draft, refutation".into(),
                     ));
                 }
             };

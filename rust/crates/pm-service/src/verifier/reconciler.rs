@@ -5,11 +5,12 @@ mod auto_close;
 mod decomposition;
 mod delivery;
 mod implicit;
+mod leaf;
 mod merge;
 mod replan;
 
 use super::{
-    assembly::assemble_leaf_obligation,
+    assembly::{assemble_leaf_obligation, assemble_refutation_obligation},
     client::{
         extract_peak_rss_mb, is_same_host_plan_size_rejection, is_valid_verifier_identifier,
         ExternalVerifierApi, TrustedJobStatus, VerifierLeanPayload, VerifierRequestEnvelope,
@@ -215,7 +216,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             payload["error_code"] = json!(code);
         }
         let result_json = payload.to_string();
-        let refund_verify_attempt = job.operation == "verify_draft";
+        let refund_verify_attempt = pm_domain::charges_verification_attempt(&job.operation);
         let updated = self
             .repo
             .complete_external_job(
@@ -314,6 +315,12 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 .complete_permanent_mcp_fault(job, "corrupt stored verifier request", now)
                 .await;
         };
+        let is_refutation = job.operation == "verify_refutation";
+        if is_refutation && !leaf::matches_refutation_job(&job, &request) {
+            return self
+                .complete_permanent_mcp_fault(job, "invalid refutation request binding", now)
+                .await;
+        }
         match self.api.poll_trusted_status(&request).await {
             Ok(TrustedJobStatus::Pending { .. }) => {
                 let _ = self.repo.touch_external_job(&job.job_id, now).await;
@@ -339,6 +346,10 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     now,
                 )
                 .await
+            }
+            Ok(TrustedJobStatus::DraftCompleted { .. }) if is_refutation => {
+                self.complete_permanent_mcp_fault(job, "unsigned refutation result", now)
+                    .await
             }
             Ok(TrustedJobStatus::DraftCompleted {
                 outcome,
@@ -414,6 +425,16 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 receipt_json,
             }) => {
                 let verifier_worker_id = receipt_json.get("worker_id").and_then(Value::as_str);
+                if is_refutation && outcome == "passed" {
+                    if !verified || !trusted || failure_class.is_some() {
+                        return self
+                            .complete_permanent_mcp_fault(job, "untrusted refutation result", now)
+                            .await;
+                    }
+                    return self
+                        .record_refutation(job, &request, &receipt_json, now)
+                        .await;
+                }
                 if job.operation == "submit_proof"
                     && verified
                     && request.capability != "lean4:l1-draft"
@@ -567,7 +588,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     build_diagnostic_fields(ok, compiler_checked, &job.operation, detail);
                 let mut result_val = json!({
                     "ok": ok,
-                    "verified": !is_draft && verified,
+                    "verified": !is_draft && !is_refutation && verified,
                     "trusted": !is_draft && trusted,
                     "draft_only": is_draft,
                     "outcome": outcome,
@@ -587,7 +608,9 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     result_val["peak_rss_mb"] = json!(rss);
                 }
                 let result_json = result_val.to_string();
-                let refund_verify_attempt = is_draft && !compiler_checked && retryable;
+                let refund_verify_attempt = pm_domain::charges_verification_attempt(&job.operation)
+                    && !compiler_checked
+                    && retryable;
                 let updated = self
                     .repo
                     .complete_external_job(
@@ -789,20 +812,8 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
             }
         };
 
-        let assembled = assemble_leaf_obligation(
-            &ctx,
-            &input.proof_body,
-            &input.helpers,
-            input.imports.as_deref(),
-        )?;
+        let (assembled, stored_payload) = Self::prepare_leaf(&ctx, &input)?;
         let job_id = random_job_id()?;
-        let effective_imports: Vec<String> = assembled.effective_imports.iter().cloned().collect();
-        let mut stored_payload: Value =
-            serde_json::from_str(&input.payload_json).unwrap_or_else(|_| json!({}));
-        if let Some(obj) = stored_payload.as_object_mut() {
-            obj.entry("imports")
-                .or_insert_with(|| json!(effective_imports));
-        }
 
         let Some((trusted_cap, trusted_env)) = self.api.trusted_scope() else {
             return Err(DomainError::ServiceUnavailable(format!(
@@ -810,7 +821,9 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
                 input.operation
             )));
         };
-        if !is_lean_l1_capability(trusted_cap) {
+        if !is_lean_l1_capability(trusted_cap)
+            || (input.operation == "verify_refutation" && trusted_cap != "lean4:l1")
+        {
             return Err(DomainError::ServiceUnavailable(format!(
                 "configured external verifier capability {trusted_cap:?} does not accept Lean L1 proofs"
             )));
