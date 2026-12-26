@@ -573,4 +573,91 @@ mod tests {
         assert_eq!(snapshot_etag(&a, false), snapshot_etag(&b, false));
         assert_eq!(snapshot_etag(&a, true), snapshot_etag(&b, true));
     }
+
+    #[test]
+    fn public_live_hides_queue_metrics_by_member_and_worker_while_private_keeps_them() {
+        use crate::live::verifiers::ExternalVerifierPoolSnapshot;
+        use pm_data::MockSystemRepository;
+        use pm_domain::{RuntimeEndpoints, HOST_VERSION, SERVICE_NAME};
+
+        let info = RuntimeInfo {
+            service: SERVICE_NAME.to_string(),
+            version: HOST_VERSION.to_string(),
+            api_mode: "headless".to_string(),
+            database_backend: "postgresql".to_string(),
+            backend: "lean".to_string(),
+            verifier_mode: "remote".to_string(),
+            public_dashboard: true,
+            auth_required: true,
+            github_login: false,
+            endpoints: RuntimeEndpoints::default(),
+        };
+        let svc = LiveService::new(
+            (),
+            MockSystemRepository::new(info),
+            &StaticTokenConfig::default(),
+            TierConfig::default(),
+        );
+        let pool = ExternalVerifierPoolSnapshot {
+            online_workers: 1,
+            total_workers: 1,
+            attempt_classes: BTreeMap::from([("DONE".into(), 7), ("ENV_FAULT".into(), 2)]),
+            queue_metrics_by_worker: BTreeMap::from([(
+                "secret-worker-xyz".into(),
+                BTreeMap::from([("DONE".into(), 7)]),
+            )]),
+            queue_metrics_by_member: BTreeMap::from([(
+                "secret-member-abc".into(),
+                BTreeMap::from([("DONE".into(), 7)]),
+            )]),
+            ..Default::default()
+        };
+
+        let public_snap = project(
+            &svc,
+            ClusterLiveRaw::default(),
+            vec![],
+            Window {
+                now: 1000.0,
+                started: 0.0,
+                seconds: 300.0,
+                public: true,
+                tasks_summary: false,
+                leaderboards: false,
+                viewer_member: None,
+                admin: false,
+            },
+            Some(&pool),
+        )
+        .unwrap();
+        let pub_qm = &public_snap["online"]["verifiers"]["queue_metrics"];
+        assert_eq!(pub_qm["by_class"]["DONE"], 7);
+        assert_eq!(pub_qm["by_worker"], json!({}));
+        assert_eq!(pub_qm["by_member"], json!({}));
+        let pub_text = public_snap.to_string();
+        assert!(!pub_text.contains("secret-worker-xyz"));
+        assert!(!pub_text.contains("secret-member-abc"));
+
+        let private_snap = project(
+            &svc,
+            ClusterLiveRaw::default(),
+            vec![],
+            Window {
+                now: 1000.0,
+                started: 0.0,
+                seconds: 300.0,
+                public: false,
+                tasks_summary: false,
+                leaderboards: false,
+                viewer_member: Some("Ada".into()),
+                admin: false,
+            },
+            Some(&pool),
+        )
+        .unwrap();
+        let priv_qm = &private_snap["online"]["verifiers"]["queue_metrics"];
+        assert_eq!(priv_qm["by_class"]["DONE"], 7);
+        assert_eq!(priv_qm["by_worker"]["secret-worker-xyz"]["DONE"], 7);
+        assert_eq!(priv_qm["by_member"]["secret-member-abc"]["DONE"], 7);
+    }
 }

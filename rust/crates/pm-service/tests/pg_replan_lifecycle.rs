@@ -1831,7 +1831,9 @@ async fn glue_decomposition_and_replan_enforce_2mib_limit_and_deduct_pruned_node
         "oversized replan glue must never enqueue to external verifier"
     );
 
-    // 3. Replan pruning the 1.9 MiB child (`sh_old_big`) deducts its bytes so shrinking succeeds.
+    // 3. Replan pruning the 1.9 MiB child (`sh_old_big`) deducts its bytes so a
+    //    250 KB replacement glue (1.9M + 250K > 2 MiB if not deducted) still succeeds.
+    let padded_shrink_glue = format!("by\n  -- {}\n  exact sh_small", "c".repeat(250_000));
     let shrink_ok = call_tool(
         &service,
         &prover,
@@ -1841,7 +1843,7 @@ async fn glue_decomposition_and_replan_enforce_2mib_limit_and_deduct_pruned_node
             "node_id": "sh_root",
             "keep_children": [],
             "child_specs": [{"node_id": "sh_small", "statement": "True"}],
-            "glue_proof": "by exact sh_small",
+            "glue_proof": padded_shrink_glue,
             "rationale": "replace oversized child with compact split"
         }),
         102.0,

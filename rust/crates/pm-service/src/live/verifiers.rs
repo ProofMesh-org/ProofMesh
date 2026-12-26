@@ -653,7 +653,7 @@ fn project_jobs(pool: &ExternalVerifierPoolSnapshot) -> BTreeMap<&'static str, i
 pub(super) fn live_verifiers_summary(
     mode: &str,
     backend: &str,
-    include_build_details: bool,
+    include_private_details: bool,
     pool: Option<&ExternalVerifierPoolSnapshot>,
 ) -> Value {
     let mut jobs = zero_jobs();
@@ -681,11 +681,19 @@ pub(super) fn live_verifiers_summary(
     ) = match pool {
         Some(p) => (
             json!(p.attempt_classes),
-            json!({
-                "by_class": p.attempt_classes,
-                "by_worker": p.queue_metrics_by_worker,
-                "by_member": p.queue_metrics_by_member,
-            }),
+            if include_private_details {
+                json!({
+                    "by_class": p.attempt_classes,
+                    "by_worker": p.queue_metrics_by_worker,
+                    "by_member": p.queue_metrics_by_member,
+                })
+            } else {
+                json!({
+                    "by_class": p.attempt_classes,
+                    "by_worker": {},
+                    "by_member": {},
+                })
+            },
             json!(p.queued_max_wait_ms),
             p.queue_wait_ms
                 .clone()
@@ -725,7 +733,7 @@ pub(super) fn live_verifiers_summary(
         "worker_attempt_ms": worker_attempt_ms,
         "peak_rss_mb": peak_rss_mb,
     });
-    if include_build_details {
+    if include_private_details {
         summary["build_details"] = json!([]);
     }
     summary
