@@ -1,7 +1,7 @@
 //! Project-scoped member roster and idempotent `internal_score_events`
 //! settlement sink (`DEC-07` Option A, `C-043`, `SEAM-05`).
 
-use super::{conflict, DbResult};
+use super::{conflict, forbidden, DbResult};
 use pm_domain::projects::SettlementEvent;
 use serde_json::{json, Value};
 use sqlx::{PgConnection, Row};
@@ -51,9 +51,33 @@ pub(super) async fn roster(db: &mut PgConnection, project: &str) -> DbResult<Val
 /// `deduplicated: true`; mismatched replays return `409 Conflict`.
 pub(super) async fn record(
     db: &mut PgConnection,
-    _project: &str,
+    project: &str,
     ev: &SettlementEvent,
 ) -> DbResult<Value> {
+    // Enforce project scoping at the DB boundary: `ev.member_id` must match the
+    // project's `owner_id` or `members` case-insensitively (same membership
+    // predicate as `roster`). For reversals, `orig_member == ev.member_id`
+    // below additionally prevents reversing a non-project member's score event.
+    let member_in_project: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1
+             FROM pm_projects
+             WHERE project_id = $1
+               AND (LOWER(owner_id) = LOWER($2)
+                    OR EXISTS (
+                        SELECT 1 FROM unnest(members) AS m
+                        WHERE LOWER(m) = LOWER($2)
+                    ))
+         )",
+    )
+    .bind(project)
+    .bind(&ev.member_id)
+    .fetch_one(&mut *db)
+    .await?;
+    if !member_in_project {
+        return Err(forbidden("settlement_member_not_in_project"));
+    }
+
     let effective_points = if ev.source == "reversal" {
         let Some(orig_id) = ev.reversal_of.as_deref() else {
             return Err(conflict("invalid_settlement_reversal"));
