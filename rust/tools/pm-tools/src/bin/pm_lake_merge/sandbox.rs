@@ -5,12 +5,14 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+#[cfg(target_os = "linux")]
 pub const DEFAULT_BWRAP_BIN: &str = "/usr/bin/bwrap";
 pub const ENV_AUTH_TOKEN: &str = "PM_MULTI_MERGE_TOKEN";
 pub const ENV_RECEIPT_KEY: &str = "PM_MULTI_MERGE_RECEIPT_KEY";
 
 /// Isolation mode applied to every `lean` child process.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), derive(Default))]
 pub enum SandboxMode {
     /// Bubblewrap namespace isolation (`--unshare-user --unshare-net
     /// --unshare-pid --unshare-ipc --unshare-uts --new-session
@@ -20,20 +22,15 @@ pub enum SandboxMode {
     Bwrap { bwrap_bin: PathBuf },
     /// Direct execution with `env_clear()`, `PR_SET_NO_NEW_PRIVS`, and
     /// `RLIMIT_CORE=0` (for outer-isolated containers, CI, or non-Linux hosts).
+    #[cfg_attr(not(target_os = "linux"), default)]
     DirectUnsafe,
 }
 
+#[cfg(target_os = "linux")]
 impl Default for SandboxMode {
     fn default() -> Self {
-        #[cfg(target_os = "linux")]
-        {
-            Self::Bwrap {
-                bwrap_bin: PathBuf::from(DEFAULT_BWRAP_BIN),
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            Self::DirectUnsafe
+        Self::Bwrap {
+            bwrap_bin: PathBuf::from(DEFAULT_BWRAP_BIN),
         }
     }
 }
@@ -377,6 +374,19 @@ fn apply_linux_pre_exec(cmd: &mut Command) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_config_and_cli_agree_on_platform_isolation() {
+        #[cfg(target_os = "linux")]
+        let expected = SandboxMode::Bwrap {
+            bwrap_bin: PathBuf::from("/usr/bin/bwrap"),
+        };
+        #[cfg(not(target_os = "linux"))]
+        let expected = SandboxMode::DirectUnsafe;
+        let parsed = parse_sandbox_config(None, None, vec![]).unwrap();
+        assert_eq!(parsed.mode, expected);
+        assert_eq!(SandboxConfig::default().mode, expected);
+    }
 
     #[test]
     fn bwrap_argv_enforces_full_isolation_ro_project_rw_build_and_masks_secret_files() {
