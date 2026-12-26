@@ -78,9 +78,39 @@ PM_MULTI_MERGE_RECEIPT_KEY=<64-hex-hmac-key>
 # PM_MULTI_MERGE_FALLBACK_RECEIPT_KEYS=<previous-64-hex-hmac-key>
 ```
 
+## One-Click Docker Quickstart (Recommended)
+
+The public multi-arch image `ghcr.io/proofmesh-org/proofmesh-lake-merge`
+(linux/amd64 + linux/arm64) bundles `pm-lake-merge` together with Lean
+`v4.36.0` and prewarmed Mathlib — no Rust toolchain or Mathlib download
+required. Secrets are **never** baked into the image; paste the two Host
+secrets into a local `0600` `.env` file on your trusted verifier server.
+
+```bash
+# 1. Establish a private tunnel to pm-host (example: SSH port forward)
+ssh -fNT -L 127.0.0.1:18788:127.0.0.1:8788 <user>@<host-ip>
+
+# 2. One-click launch (downloads compose.yml, prompts for secrets, auto-sizes RAM)
+curl -fsSL https://raw.githubusercontent.com/ProofMesh-org/ProofMesh/main/deploy/lake-merge/up.sh | bash
+```
+
+Or manually from `deploy/lake-merge/`:
+
+```bash
+cd deploy/lake-merge
+cp .env.example .env && chmod 600 .env
+# Edit .env to set PM_MULTI_MERGE_HOST_URL, PM_MULTI_MERGE_TOKEN, PM_MULTI_MERGE_RECEIPT_KEY
+docker compose up -d
+docker compose logs -f
+```
+
+> **Prebuilt static binary**: every GitHub Release also includes a stripped,
+> static musl `bin/pm-lake-merge` inside `pm-verifier-lanes-linux-amd64.tar.gz`
+> for bare-metal `systemd` + `bwrap` deployments below.
+
 ## `pm-lake-merge` CLI Usage
 
-Build on the verifier host:
+Build from source on the verifier host (or extract `bin/pm-lake-merge` from `pm-verifier-lanes-linux-amd64.tar.gz`):
 
 ```bash
 cargo build --manifest-path rust/Cargo.toml --release -p pm-tools --bin pm-lake-merge
