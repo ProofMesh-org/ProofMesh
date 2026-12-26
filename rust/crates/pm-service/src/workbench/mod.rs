@@ -645,7 +645,7 @@ impl<R: TaskRepository + ClusterRepository> WorkbenchService<R> {
         now: f64,
         query: &crate::dispatch::DispatchQuery,
         backend: &str,
-        include_failures: bool,
+        include_preview: bool,
         tier_snapshot: &TierSnapshot,
     ) -> Result<(String, Vec<crate::dispatch::DispatchTaskBundle>), DomainError> {
         let schedule = self
@@ -659,18 +659,11 @@ impl<R: TaskRepository + ClusterRepository> WorkbenchService<R> {
         let skeleton_caller = matches!(caller_tier.as_str(), "C" | "U");
         let tasks = self
             .repo
-            .dispatch_tasks(backend)
+            .dispatch_tasks_for(backend, query.task_ids.as_deref())
             .await
             .map_err(DataError::into_domain)?;
         let mut selected_tasks = Vec::new();
         for task in tasks {
-            if query
-                .task_ids
-                .as_ref()
-                .is_some_and(|ids| !ids.contains(&task.task_id))
-            {
-                continue;
-            }
             if query.exclude_task_ids.iter().any(|id| id == &task.task_id) {
                 continue;
             }
@@ -693,7 +686,7 @@ impl<R: TaskRepository + ClusterRepository> WorkbenchService<R> {
             .collect();
         let mut batch = self
             .repo
-            .dispatch_read_batch(&task_ids, now, include_failures, skeleton_caller)
+            .dispatch_read_batch(&task_ids, now, include_preview, skeleton_caller)
             .await
             .map_err(DataError::into_domain)?;
         let mut bundles = Vec::with_capacity(selected_tasks.len());

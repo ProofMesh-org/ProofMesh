@@ -246,28 +246,35 @@ impl DecodeRow for DispatchTaskRow {
         })
     }
 }
-impl DecodeRow for DispatchNodeRow {
-    fn decode(row: &PgRow) -> Result<Self, DataError> {
-        Ok(Self {
-            seq: row.try_get("seq")?,
-            node_id: row.try_get("node_id")?,
-            parent_node_id: row.try_get("parent_node_id")?,
-            status: row.try_get("status")?,
-            imports: strings(row, "imports")?,
-            lease_expires_at: row.try_get("lease_expires_at")?,
-            depends_on: strings(row, "depends_on")?,
-            has_assembly_body: row.try_get::<i32, _>("has_assembly_body")? != 0,
-            first_false_family: row.try_get("first_false_family")?,
-            first_false_version: row.try_get("first_false_version")?,
-            difficulty: row.try_get("difficulty")?,
-            min_tier: row.try_get("min_tier")?,
-            preferred_tier: row.try_get("preferred_tier")?,
-            version: row.try_get("version")?,
-            dispatch_paused: row.try_get::<i32, _>("dispatch_paused")? != 0,
-            has_checkpoint: row.try_get("has_checkpoint")?,
-            shared_children: row.try_get("shared_children")?,
-        })
+pub(super) fn dispatch_node(
+    row: &PgRow,
+    include_preview: bool,
+) -> Result<DispatchNodeRow, DataError> {
+    let mut node = DispatchNodeRow {
+        seq: row.try_get("seq")?,
+        node_id: row.try_get("node_id")?,
+        parent_node_id: row.try_get("parent_node_id")?,
+        status: row.try_get("status")?,
+        imports: strings(row, "imports")?,
+        depends_on: strings(row, "depends_on")?,
+        first_false_family: row.try_get("first_false_family")?,
+        first_false_version: row.try_get("first_false_version")?,
+        difficulty: row.try_get("difficulty")?,
+        min_tier: row.try_get("min_tier")?,
+        preferred_tier: row.try_get("preferred_tier")?,
+        version: row.try_get("version")?,
+        dispatch_paused: row.try_get::<i32, _>("dispatch_paused")? != 0,
+        has_checkpoint: row.try_get("has_checkpoint")?,
+        ..Default::default()
+    };
+    if include_preview {
+        node.lease_expires_at = row.try_get("lease_expires_at")?;
+        node.has_assembly_body = row.try_get::<i32, _>("has_assembly_body")? != 0;
+        node.shared_children = row.try_get("shared_children")?;
+    } else {
+        node.has_unlisted_shared_children = row.try_get("has_unlisted_shared_children")?;
     }
+    Ok(node)
 }
 impl DecodeRow for SkeletonHoleReceipt {
     fn decode(row: &PgRow) -> Result<Self, DataError> {

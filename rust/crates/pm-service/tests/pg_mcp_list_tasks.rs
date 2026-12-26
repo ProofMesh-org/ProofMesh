@@ -10,6 +10,9 @@ use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+#[path = "pg_mcp_list_tasks/dispatch_claim.rs"]
+mod dispatch_claim;
+
 struct Cleanup {
     admin: PgPoolHandle,
     schema: String,
