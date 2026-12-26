@@ -2470,6 +2470,40 @@ def test_blue_green_host_cutover_alternates_slots_and_boot_units_zero_downtime(t
 
 
 @linux
+@pytest.mark.parametrize(
+    "invalid, error", [("host-previous", FileExistsError), ("host-upstream.caddy", RuntimeError)]
+)
+def test_blue_green_snapshot_failure_leaves_standby_untouched(tmp_path, monkeypatch, invalid, error):
+    dirs = _setup_blue_green(tmp_path, monkeypatch)
+    (tmp_path / "host-green").symlink_to(dirs["history"])
+    path = tmp_path / invalid
+    if invalid == "host-previous":
+        path.unlink()
+        path.write_text("not a link")
+    else:
+        config = tmp_path / "upstream.caddy"
+        path.rename(config)
+        path.symlink_to(config)
+    links = _activation_links(tmp_path)
+    events = []
+
+    def run(cmd, **_kw):
+        events.append(tuple(cmd[1:]))
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(receive, "verify_host_slot", lambda _, slot: events.append(("loopback", slot)))
+    monkeypatch.setattr(receive, "verify_host_public", lambda _: pytest.fail("unexpected public check"))
+    with pytest.raises(error, match=invalid):
+        receive.activate("host", dirs["new"], expected_current=dirs["old"].name)
+
+    assert events == []
+    assert _activation_links(tmp_path) == links
+    assert (tmp_path / receive.HOST_SLOT_FILE).read_text() == "blue\n"
+    assert (tmp_path / receive.HOST_UPSTREAM_FILE).read_text() == receive._upstream_snippet("blue")
+
+
+@linux
 def test_blue_green_standby_loopback_failure_never_touches_live_traffic(tmp_path, monkeypatch):
     dirs = _setup_blue_green(tmp_path, monkeypatch, active_slot="blue")
     events = []
