@@ -306,7 +306,7 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
             }),
         ),
         "inspect_task" if is_planner => (
-            "Inspect a task: counts and node page or single node (view='summary'), graph/progress/failures/replans overview (view='overview'), merge status and merged source (view='merged'), or retained failure evidence (view='failures'; limit 1–50).",
+            "Inspect a task: counts and node page or single node (view='summary'), graph/progress/failures/replans and advisory Lean merge_capacity before splitting or dispatch (view='overview'), merge status and merged source (view='merged'), or retained failure evidence (view='failures'; limit 1–50).",
             &["view","task_id"],
             json!({
                 "view":{"type":"string","enum":["summary","overview","merged","failures"]},

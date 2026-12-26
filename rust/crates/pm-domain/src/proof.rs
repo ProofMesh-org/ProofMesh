@@ -675,6 +675,10 @@ pub struct OverviewNodeRecord {
     pub planner_guidance: String,
     pub hypothesis_changes: Option<String>,
     pub has_assembly_body: bool,
+    /// Raw proof and helper bytes selected by this node's current status.
+    /// Only the task-wide estimate is exposed in the planner overview.
+    #[serde(skip)]
+    pub assembly_fragment_bytes: i64,
 }
 
 /// Exploration settings & pending decision count for `get_task_overview`.
