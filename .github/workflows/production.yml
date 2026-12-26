@@ -32,16 +32,6 @@ jobs:
         run: |
           set -euo pipefail
           python3 deploy/production/plan.py >> "$GITHUB_OUTPUT"
-      - id: image
-        name: Check the last release and the reviewed participant image
-        env:
-          IMAGE: ${{ steps.plan.outputs.image }}
-        run: |
-          set -euo pipefail
-          source deploy/production/image.sh
-          export DOCKER_CONFIG="$RUNNER_TEMP/production-anonymous"
-          mkdir "$DOCKER_CONFIG"
-          plan_image "$IMAGE" >> "$GITHUB_OUTPUT"
       - name: Refuse version reuse or downgrade
         env:
           VERSION: ${{ steps.plan.outputs.version }}
@@ -52,14 +42,26 @@ jobs:
             test "$(git rev-list -1 "refs/tags/v$VERSION")" = "$GITHUB_SHA"
           fi
           test "$(printf '%s\n' "$latest" "v$VERSION" | sort -V | tail -1)" = "v$VERSION"
+      - id: image
+        name: Check the last release and the reviewed participant image
+        env:
+          IMAGE: ${{ steps.plan.outputs.image }}
+        run: |
+          set -euo pipefail
+          source deploy/production/image.sh
+          export DOCKER_CONFIG="$RUNNER_TEMP/production-anonymous"
+          mkdir "$DOCKER_CONFIG"
+          plan_image "$IMAGE" >> "$GITHUB_OUTPUT"
 
   # PRs already run ci.yml. Recheck the final merge commit on push.
   core:
     if: github.event_name == 'push'
     uses: ./.github/workflows/ci.yml
   rust:
+    needs: plan
     uses: ./.github/workflows/ci-rust.yml
   host:
+    needs: plan
     uses: ./.github/workflows/build-host.yml
     with:
       artifact: production-host
