@@ -9,6 +9,7 @@ use pm_service::verifier::assembly::multi_file::{
     render_audit_module, render_node_module, render_root_module, render_shared_module,
     validate_and_order_topology, MultiFileManifestBuilder, MultiFileTaskPlan,
 };
+use pm_service::verifier::reconciler::MergeSweep;
 use pm_service::verifier::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -85,11 +86,17 @@ async fn preflight_pending_keeps_active_and_retries_same_request() {
         AtomicUsize::new(0),
     ));
     let bridge = ExternalVerifierBridge::new(repo.clone(), verifier.clone());
-    bridge.reconcile_merge(&mut String::new()).await.unwrap();
+    assert_eq!(
+        bridge.reconcile_merge(&mut String::new()).await.unwrap(),
+        MergeSweep::Pending
+    );
     assert_eq!(verifier.2.load(Ordering::SeqCst), 1);
     assert_eq!(task_merge_state(&pool, "L-test").await.0, "ACTIVE");
     tokio::time::sleep(Duration::from_secs(1)).await;
-    bridge.reconcile_merge(&mut String::new()).await.unwrap();
+    assert_eq!(
+        bridge.reconcile_merge(&mut String::new()).await.unwrap(),
+        MergeSweep::Applied
+    );
     assert_eq!(verifier.2.load(Ordering::SeqCst), 2);
     assert_eq!(
         task_merge_state(&pool, "L-test").await.0,
@@ -110,11 +117,17 @@ async fn preflight_not_found_enqueues_then_retries_after_backoff() {
     let repo = PgRepositories::new(pool.clone());
     let verifier = Arc::new(Verifier(Mutex::new(None), Vec::new(), AtomicUsize::new(0)));
     let bridge = ExternalVerifierBridge::new(repo.clone(), verifier.clone());
-    bridge.reconcile_merge(&mut String::new()).await.unwrap();
+    assert_eq!(
+        bridge.reconcile_merge(&mut String::new()).await.unwrap(),
+        MergeSweep::Enqueued
+    );
     assert_eq!(verifier.2.load(Ordering::SeqCst), 1);
     assert_eq!(task_merge_state(&pool, "L-test").await.0, "ACTIVE");
     tokio::time::sleep(Duration::from_secs(1)).await;
-    bridge.reconcile_merge(&mut String::new()).await.unwrap();
+    assert_eq!(
+        bridge.reconcile_merge(&mut String::new()).await.unwrap(),
+        MergeSweep::Applied
+    );
     assert_eq!(verifier.2.load(Ordering::SeqCst), 2);
     assert_eq!(
         task_merge_state(&pool, "L-test").await.0,

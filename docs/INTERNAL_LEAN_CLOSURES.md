@@ -62,6 +62,25 @@ repeats while waiting for the independent preflight.
 Unavailable evidence leaves the task in its prior state.
 Do not enable against an unsupported fleet.
 
+## Merge polling
+
+With the closure gate on or off, each Host advances one candidate per
+sweep in round-robin order. The normal interval is five seconds. After
+enqueueing a job the Host releases the merge lock and checks again after
+one second. A pending result on that sweep gets one more early check.
+For a single slow job with short RPCs this gives checks near 1, 2, 5 and
+10 seconds after enqueue. A successful write also prompts one early
+sweep for the next candidate. An empty sweep, a busy lock or an error
+ends early polling. The persisted generation and retry deadline still
+gate every request.
+
+The timer applies to the whole sweep loop. Other candidates, verifier
+latency or a competing replica can change when a given task is checked.
+Under steady progress a Host may advance about one candidate per second.
+Compare both settings with the same polling schedule when evaluating
+cache reuse. A warm closure still checks its artifacts and consumer and
+still requires a separate whole-source preflight.
+
 ## Isolated test
 
 From the Host root, with Docker's postgres:16 image already present, cached

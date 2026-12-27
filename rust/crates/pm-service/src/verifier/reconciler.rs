@@ -8,6 +8,8 @@ mod implicit;
 mod merge;
 mod replan;
 
+pub use merge::{MergeSweep, PENDING_POLL_MIN_INTERVAL as MERGE_POLL_MIN_INTERVAL};
+
 use super::{
     assembly::assemble_leaf_obligation,
     client::{

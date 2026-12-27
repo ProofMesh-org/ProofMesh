@@ -51,7 +51,17 @@ fn closure_client() -> Result<HttpExternalVerifier, DomainError> {
     .map_err(DomainError::Internal)
 }
 
-const PENDING_POLL_MIN_INTERVAL: Duration = Duration::from_secs(1);
+pub const PENDING_POLL_MIN_INTERVAL: Duration = Duration::from_secs(1);
+
+/// A scheduling hint for the next global sweep. The persisted retry deadline
+/// still decides whether a particular generation may contact the verifier.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MergeSweep {
+    Idle,
+    Enqueued,
+    Pending,
+    Applied,
+}
 
 fn now_epoch_seconds() -> f64 {
     SystemTime::now()
@@ -69,6 +79,7 @@ fn merge_retry_backoff(attempt: u64) -> Duration {
 // authenticated pass unlocks preflight. No closure failure rejects the task.
 enum ClosureStatus {
     Passed(String),
+    Enqueued,
     Pending,
     Exhausted,
 }
@@ -100,7 +111,7 @@ async fn poll_closure(
             }
             Err(DomainError::NotFound(_)) => {
                 api.enqueue_trusted_lean(&payload).await?;
-                return Ok(ClosureStatus::Pending);
+                return Ok(ClosureStatus::Enqueued);
             }
             Ok(TrustedJobStatus::Pending { .. }) => return Ok(ClosureStatus::Pending),
             Err(error) => return Err(error),
@@ -135,12 +146,12 @@ impl<R: MergeTaskRepository> ExternalVerifierBridge<R> {
 
     /// Poll before enqueueing, so restarts can recover an acknowledged request
     /// without relying on a live client, a proof lease, or a pending MCP job.
-    pub async fn reconcile_merge(&self, cursor: &mut String) -> Result<(), DomainError> {
+    pub async fn reconcile_merge(&self, cursor: &mut String) -> Result<MergeSweep, DomainError> {
         let Some((capability, environment)) = self.api.trusted_scope() else {
-            return Ok(());
+            return Ok(MergeSweep::Idle);
         };
         if !is_lean_l1_capability(capability) {
-            return Ok(());
+            return Ok(MergeSweep::Idle);
         }
         let Some(lock) = self
             .repo
@@ -148,7 +159,7 @@ impl<R: MergeTaskRepository> ExternalVerifierBridge<R> {
             .await
             .map_err(DataError::into_domain)?
         else {
-            return Ok(());
+            return Ok(MergeSweep::Idle);
         };
         let result = self
             .reconcile_merge_locked(cursor, capability, environment, None)
@@ -163,14 +174,14 @@ impl<R: MergeTaskRepository> ExternalVerifierBridge<R> {
         capability: &str,
         environment: &str,
         fixed_now: Option<f64>,
-    ) -> Result<(), DomainError> {
+    ) -> Result<MergeSweep, DomainError> {
         let Some(task) = self
             .repo
             .advance_merge_task(cursor)
             .await
             .map_err(DataError::into_domain)?
         else {
-            return Ok(());
+            return Ok(MergeSweep::Idle);
         };
         let module = match assemble_task(&task) {
             Ok(module) => module,
@@ -186,14 +197,14 @@ impl<R: MergeTaskRepository> ExternalVerifierBridge<R> {
                     promoted,
                     "whole-task assembled source exceeded 2 MiB; promoted to multi_file merge mode"
                 );
-                return Ok(());
+                return Ok(MergeSweep::Idle);
             }
             Err(error) => {
                 self.repo
                     .finish_merge(&task, Err(&error.to_string()))
                     .await
                     .map_err(DataError::into_domain)?;
-                return Ok(());
+                return Ok(MergeSweep::Idle);
             }
         };
         let root = task
@@ -230,7 +241,7 @@ impl<R: MergeTaskRepository> ExternalVerifierBridge<R> {
             .await
             .map_err(DataError::into_domain)?
         else {
-            return Ok(());
+            return Ok(MergeSweep::Idle);
         };
         let id = format!("{generation}-{attempt}");
         let request = VerifierRequestEnvelope {
@@ -265,9 +276,14 @@ impl<R: MergeTaskRepository> ExternalVerifierBridge<R> {
             match poll_closure(&api, payload, &closure_id).await {
                 Ok(ClosureStatus::Passed(fact)) => format!("{id}; internal closure {fact}"),
                 other => {
-                    let delay = match &other {
-                        Ok(ClosureStatus::Pending) => PENDING_POLL_MIN_INTERVAL,
-                        _ => Duration::from_secs(60),
+                    let (delay, sweep) = match &other {
+                        Ok(ClosureStatus::Enqueued) => {
+                            (PENDING_POLL_MIN_INTERVAL, MergeSweep::Enqueued)
+                        }
+                        Ok(ClosureStatus::Pending) => {
+                            (PENDING_POLL_MIN_INTERVAL, MergeSweep::Pending)
+                        }
+                        _ => (Duration::from_secs(60), MergeSweep::Idle),
                     };
                     self.schedule_merge_retry(
                         &task.task_id,
@@ -278,7 +294,7 @@ impl<R: MergeTaskRepository> ExternalVerifierBridge<R> {
                         fixed_now.unwrap_or_else(now_epoch_seconds),
                     )
                     .await?;
-                    return other.map(|_| ());
+                    return other.map(|_| sweep);
                 }
             }
         } else {
@@ -310,7 +326,7 @@ impl<R: MergeTaskRepository> ExternalVerifierBridge<R> {
                             fixed_now.unwrap_or_else(now_epoch_seconds),
                         )
                         .await?;
-                        return Ok(());
+                        return Ok(MergeSweep::Enqueued);
                     }
                     Err(error) if is_same_host_plan_size_rejection(&error) => {
                         let promoted = self
@@ -325,7 +341,7 @@ impl<R: MergeTaskRepository> ExternalVerifierBridge<R> {
                             %error,
                             "same-host merge plan exceeded 2 MiB; promoted to multi_file merge mode"
                         );
-                        return Ok(());
+                        return Ok(MergeSweep::Idle);
                     }
                     Err(error) => {
                         self.schedule_merge_retry(
@@ -363,7 +379,7 @@ impl<R: MergeTaskRepository> ExternalVerifierBridge<R> {
                     fixed_now.unwrap_or_else(now_epoch_seconds),
                 )
                 .await?;
-                return Ok(());
+                return Ok(MergeSweep::Pending);
             }
             Ok(TrustedJobStatus::Completed {
                 trusted: true,
@@ -416,7 +432,7 @@ impl<R: MergeTaskRepository> ExternalVerifierBridge<R> {
                 )
                 .await?;
                 tracing::warn!(task_id=%task.task_id,request_id=%id,%outcome,?failure_class,"whole-task preflight deferred; task remains ACTIVE");
-                return Ok(());
+                return Ok(MergeSweep::Idle);
             }
         };
         let merge_outcome = match &result {
@@ -429,7 +445,11 @@ impl<R: MergeTaskRepository> ExternalVerifierBridge<R> {
             .await
             .map_err(DataError::into_domain)?;
         tracing::info!(task_id=%task.task_id,request_id=%id,applied,passed=result.is_ok(),"whole-task Lean preflight");
-        Ok(())
+        Ok(if applied {
+            MergeSweep::Applied
+        } else {
+            MergeSweep::Idle
+        })
     }
 }
 
@@ -654,6 +674,9 @@ mod tests {
                 Ok(TrustedJobStatus::Exhausted),
                 Ok(TrustedJobStatus::Exhausted),
                 Err(DomainError::NotFound("fresh generation".into())),
+                Ok(TrustedJobStatus::Pending {
+                    state: "queued".into(),
+                }),
             ])),
             enqueued: Mutex::new(vec![]),
             polled: Mutex::new(vec![]),
@@ -670,6 +693,10 @@ mod tests {
             ["old-1", "old-2", "old-3", "old-1", "old-2", "old-3"]
         );
         assert!(api.enqueued.lock().unwrap().is_empty());
+        assert!(matches!(
+            poll_closure(&api, payload.clone(), "new").await.unwrap(),
+            ClosureStatus::Enqueued
+        ));
         assert!(matches!(
             poll_closure(&api, payload, "new").await.unwrap(),
             ClosureStatus::Pending
@@ -710,10 +737,11 @@ mod tests {
         assert_eq!(api.polled.lock().unwrap().len(), 1);
 
         // Replica B polling at t=100.5 is suppressed by persisted retry_at=101.0.
-        replica_b
+        let early = replica_b
             .reconcile_merge_locked(&mut String::new(), "lean4:l1", "lean436", Some(100.5))
             .await
             .unwrap();
+        assert_eq!(early, MergeSweep::Idle);
         assert_eq!(api.polled.lock().unwrap().len(), 1);
 
         // Replica B polling at t=101.0 sees Exhausted -> bumps persisted attempt to 2, retry_at=102.0.
