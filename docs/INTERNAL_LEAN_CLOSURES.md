@@ -28,10 +28,20 @@ only an immutable, admitted project. The existing full preflight still incurs
 its own compile cost. The timing for the closure stream is not a speedup
 claim for the complete merge.
 
-Only the single-file path uses this gate. Oversized proofs still follow the
-existing multi-file promotion path. Before either success or rejection the
-Host locks retry state, nodes, edges and the task, then reloads the bounded
-snapshot. A concurrent promotion or stale snapshot cancels the write.
+Only the single-file path uses this gate. Existing multi-file promotion
+rules still apply, including when the merged Lean source exceeds 2 MiB.
+Check the separate closure limits before enabling this lane. Each reachable
+node counts once toward the 256 modules, including the root. A nonempty
+shared prelude uses one additional slot. The import-only consumer uses none.
+The compact closure JSON must fit in 2 MiB. If either assembly limit is
+exceeded, the Host preserves the current single-file state and logs an
+error on subsequent sweeps. It cannot publish FULL or promote the task
+on that basis. Other eligible tasks can still progress. The Verifier also
+limits the entire encoded HTTP payload, including JSON escaping, to 2.5 MiB.
+
+Before either success or rejection the Host locks retry state, nodes,
+edges and the task, then reloads the bounded snapshot. A concurrent
+promotion or stale snapshot cancels the write.
 A version, evidence, body, graph or environment change
 invalidates the old request. A missing or corrupt object fails closed.
 The worker queue applies its existing retries. After three unsuccessful
@@ -44,7 +54,12 @@ If the Verifier retains all three failed receipts, polling replays those
 failures and no new job is queued. After fixing the cause, a new frozen
 generation (for example a new verification run or a changed baseline)
 produces fresh IDs. Never discard retained receipts to force a retry.
-Unavailable evidence leaves the task ACTIVE.
+A missing status (HTTP 404) causes the Host to enqueue the same request ID
+again. If a queue evicts signed results under pressure, even a completed
+job can run twice. Retain signed results across restarts and allow time
+for the Host to poll every pending task, including the closure check it
+repeats while waiting for the independent preflight.
+Unavailable evidence leaves the task in its prior state.
 Do not enable against an unsupported fleet.
 
 ## Isolated test
@@ -84,6 +99,13 @@ PROJECT_REVISION. Require an exact trusted worker and separate credentials.
 The configuration is operator-only. Never give the submitter control of
 the project, cache or executable paths. The service is intentionally absent
 from draft, participant and contribution routing.
+
+Wait for the Host to finish the independent FULL write for outstanding
+jobs before changing PM_CLOSURE_WORKER_ID or PM_CLOSURE_RECEIPT_KEY.
+An empty worker queue is insufficient. Changing either setting preserves
+the closure request ID. The new configuration rejects a receipt signed by
+the previous key or bound to the previous worker. For unresolved tasks,
+use a new frozen generation after both services agree on the trust settings.
 
 Disable the Host flag and restart the test process before draining or rolling
 back the dedicated Verifier. No schema migration or bundle pin change is

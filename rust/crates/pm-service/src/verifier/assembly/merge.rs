@@ -394,6 +394,43 @@ mod tests {
     }
 
     #[test]
+    fn closure_capacity_counts_the_shared_module_but_not_the_consumer() {
+        let mut task = fixture();
+        task.nodes[0].version = 1;
+        task.nodes[0].verification_run = Some(1);
+        let mut leaf = task.nodes[0].clone();
+        leaf.root = false;
+        task.nodes[0].decomposed = true;
+        task.nodes[0].body = Some("by exact @child2".into());
+        for seq in 2..=256 {
+            leaf.id = format!("child{seq}");
+            leaf.seq = seq;
+            leaf.verification_run = Some(seq);
+            task.nodes[0].children.push(leaf.id.clone());
+            task.nodes.push(leaf.clone());
+        }
+        let assemble = |task: &MergeTask| assemble_closure(task, "lean-v4", "manifest", "revision");
+        let plan = assemble(&task).unwrap();
+        let doc: serde_json::Value = serde_json::from_str(&plan.source).unwrap();
+        assert_eq!(doc["modules"].as_array().unwrap().len(), 256);
+
+        // The independent single-file check still fits. Counting the shared
+        // prelude as a 257th overlay must not silently drop it from the plan.
+        task.shared_prelude = "def commonValue : Nat := 0".into();
+        assert!(assemble_task(&task).unwrap().source.len() < MAX_MERGED_SOURCE_BYTES);
+        assert!(matches!(
+            assemble(&task),
+            Err(DomainError::BadRequest(message)) if message == "closure exceeds overlay capacity"
+        ));
+        task.nodes.pop();
+        task.nodes[0].children.pop();
+        let plan = assemble(&task).unwrap();
+        let doc: serde_json::Value = serde_json::from_str(&plan.source).unwrap();
+        assert_eq!(doc["modules"].as_array().unwrap().len(), 256);
+        assert_eq!(doc["modules"][0]["name"], "PmClosureShared");
+    }
+
+    #[test]
     fn both_assemblers_reject_inconsistent_decomposition() {
         let mut task = fixture();
         task.nodes[0].version = 1;
