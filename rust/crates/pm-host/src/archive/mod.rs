@@ -1,7 +1,5 @@
 //! Private, single-writer Unix archive. Only normalized F1 rows reach either file.
 pub mod capacity;
-pub mod delivery;
-pub mod replay;
 use pm_domain::event_stream::{Reader, Record};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};

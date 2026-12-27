@@ -8,6 +8,14 @@ pub enum DataError {
     NotFound(String),
     #[error("conflict: {0}")]
     Conflict(String),
+    #[error(
+        "RECLAIM_COOLDOWN: this member can reclaim after {0} seconds or claim another node now"
+    )]
+    ReclaimCooldown(u64),
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
+    #[error("forbidden: {0}")]
+    Forbidden(String),
     #[error("GitHub login required")]
     InvalidGitHubSession,
     #[error("pool timeout: {0}")]
@@ -26,6 +34,9 @@ impl DataError {
             Self::InvalidGitHubSession => DomainError::Unauthorized("GitHub login required".into()),
             Self::NotFound(msg) => DomainError::NotFound(msg),
             Self::Conflict(msg) => DomainError::Conflict(msg),
+            Self::ReclaimCooldown(_) => DomainError::Conflict(self.to_string()),
+            Self::InvalidInput(msg) => DomainError::BadRequest(msg),
+            Self::Forbidden(msg) => DomainError::Forbidden(msg),
             Self::PoolTimeout(msg) | Self::Unavailable(msg) => DomainError::ServiceUnavailable(msg),
             Self::Query(msg) | Self::Decode(msg) => DomainError::Internal(msg),
         }
@@ -217,6 +228,8 @@ mod tests {
         for (err, expected) in [
             (NotFound(msg()), DomainError::NotFound(msg())),
             (Conflict(msg()), DomainError::Conflict(msg())),
+            (InvalidInput(msg()), DomainError::BadRequest(msg())),
+            (Forbidden(msg()), DomainError::Forbidden(msg())),
             (PoolTimeout(msg()), DomainError::ServiceUnavailable(msg())),
             (Unavailable(msg()), DomainError::ServiceUnavailable(msg())),
             (Query(msg()), DomainError::Internal(msg())),

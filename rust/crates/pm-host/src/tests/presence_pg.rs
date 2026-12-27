@@ -20,7 +20,7 @@ const PLAN_SECRET: &str = "pm_plan_1093_secret_0123456789abcdef0123456789abc";
 const VERIF_SECRET: &str = "pm_verif_1093_secret_0123456789abcdef0123456789ab";
 const CARA_SECRET: &str = "pm_cara_1093_secret_0123456789abcdef0123456789abc";
 
-fn test_dsn() -> Option<String> {
+pub(super) fn test_dsn() -> Option<String> {
     let required = std::env::var("PROOFMESH_REQUIRE_PG_TEST").ok().as_deref() == Some("1");
     match std::env::var("PROOFMESH_DATABASE_URL") {
         Ok(dsn) if !dsn.trim().is_empty() => Some(dsn),
@@ -31,7 +31,7 @@ fn test_dsn() -> Option<String> {
     }
 }
 
-async fn send(
+pub(super) async fn send(
     router: &Router,
     method: &str,
     uri: &str,
@@ -69,7 +69,12 @@ async fn send(
     (status, headers, value)
 }
 
-async fn mcp(router: &Router, token: &str, method: &str, params: Value) -> (StatusCode, Value) {
+pub(super) async fn mcp(
+    router: &Router,
+    token: &str,
+    method: &str,
+    params: Value,
+) -> (StatusCode, Value) {
     let (status, _, body) = send(
         router,
         "POST",

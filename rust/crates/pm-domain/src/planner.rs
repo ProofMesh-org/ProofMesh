@@ -1,59 +1,11 @@
 //! Phase 4 Slice 2 domain models and contract validators for PG 16 `runtime_settings`
 //! and Planner control-plane write operations.
 //!
-//! Strictly I/O-free and framework-free; every rule mirrors `proofmesh/goldbach_policy.py`
-//! (#336) and `proofmesh/service.py`.
+//! Strictly I/O-free and framework-free.
 
 use crate::DomainError;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
-
-pub const CATALOGUE_PAUSE_TAG: &str = "goldbach:catalogue-paused";
-
-/// Task-scoped viewer for the certificate queue read
-/// (`GET /api/tasks/<id>/certificate`, #416 A), mirroring the retired
-/// `certificates.py::_task` authorization: only `admin`/`planner` primary
-/// roles pass, and a named planner must own or co-plan the task.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CertificateViewer {
-    /// True when the primary role may read certificates at all.
-    pub role_allowed: bool,
-    /// True for the `admin` primary role: the membership check is skipped.
-    pub is_admin: bool,
-    /// Named planner identity for the owner/co-planner membership check.
-    pub member_id: Option<String>,
-}
-
-/// Gateway catalogue keyed by the Host task ID.
-pub type GoldbachCatalogue = BTreeMap<String, GoldbachCatalogueEntry>;
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct GoldbachCatalogueEntry {
-    pub root: String,
-    pub dispatch_enabled: bool,
-    pub priority: i32,
-    pub catalogue_paused: bool,
-    pub tags: Vec<String>,
-}
-
-impl GoldbachCatalogueEntry {
-    pub fn from_task(
-        root: String,
-        dispatch_enabled: bool,
-        priority: i32,
-        mut tags: Vec<String>,
-    ) -> Self {
-        let catalogue_paused = tags.iter().any(|tag| tag == CATALOGUE_PAUSE_TAG);
-        tags.retain(|tag| tag != CATALOGUE_PAUSE_TAG);
-        Self {
-            root,
-            dispatch_enabled,
-            priority,
-            catalogue_paused,
-            tags,
-        }
-    }
-}
+use std::collections::BTreeSet;
 
 pub const DISPATCH_PAUSE_CATEGORIES: &[&str] = &[
     "MANUAL",
@@ -86,26 +38,6 @@ pub struct AdminSetting {
     pub version: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GoldbachPolicyValue {
-    pub enabled: bool,
-    pub focus_limit: i32,
-    pub mode: String,
-    pub task_ids: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GoldbachPolicySnapshot {
-    pub editable: bool,
-    pub version: i64,
-    pub pool_version: i64,
-    pub registered: bool,
-    pub candidates: Vec<String>,
-    pub default: GoldbachPolicyValue,
-    pub value: GoldbachPolicyValue,
-    pub overridden: bool,
-}
-
 // ---------------------------------------------------------------------------
 // Planner identity & task ownership (service.py::assert_can_manage_task)
 // ---------------------------------------------------------------------------
@@ -136,17 +68,38 @@ pub struct NodeOwnershipRecord {
     pub co_planners: Vec<String>,
 }
 
-/// Mirror `service.py::assert_can_manage_task`.
+/// Mirror `service.py::assert_can_manage_task`: admins and unnamed Host tokens
+/// may manage any task; named planners may manage unowned tasks or tasks they
+/// own/co-plan, and only the owner (or admin/Host token) may change membership
+/// (`owner_planner` / `co_planners`).
 pub fn check_can_manage_task(
     actor: &PlannerActor,
-    _owner_planner: Option<&str>,
-    _co_planners: &[String],
-    _change_members: bool,
+    owner_planner: Option<&str>,
+    co_planners: &[String],
+    change_members: bool,
 ) -> Result<(), DomainError> {
-    if matches!(actor.role.as_str(), "admin" | "planner") {
+    if !matches!(actor.role.as_str(), "admin" | "planner") {
+        return Err(DomainError::Forbidden("planner role required".into()));
+    }
+    if actor.role == "admin" || actor.member_id.is_none() {
         return Ok(());
     }
-    Err(DomainError::Forbidden("planner role required".into()))
+    let Some(owner) = owner_planner else {
+        // Unowned legacy/host task: any named planner may manage (matches Web UI canManageTask).
+        return Ok(());
+    };
+    let member = actor.member_id.as_deref().unwrap_or_default();
+    if member == owner {
+        return Ok(());
+    }
+    if !change_members && co_planners.iter().any(|co| co == member) {
+        return Ok(());
+    }
+    Err(DomainError::Forbidden(if change_members {
+        "only the task owner_planner or admin may change task membership".into()
+    } else {
+        "task belongs to another planner".into()
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -164,6 +117,7 @@ pub struct TaskPolicyMetadata {
     pub priority: i32,
     pub tags: Vec<String>,
     pub dispatch_enabled: bool,
+    pub pause_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -181,7 +135,6 @@ pub struct CreateTaskInput {
     pub priority: i32,
     pub tags: Vec<String>,
     pub dispatch_enabled: bool,
-    pub catalogue_paused: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -207,8 +160,8 @@ pub struct UpdateTaskPolicyInput {
     pub priority: Option<i32>,
     pub tags: Option<Vec<String>>,
     pub expected_tags: Option<Vec<String>>,
-    pub catalogue_paused: Option<bool>,
     pub co_planners: Option<Vec<String>>,
+    pub expected_co_planners: Option<Vec<String>>,
     pub dispatch_enabled: Option<bool>,
     /// `None` = unchanged, `Some(None)` = clear owner, `Some(Some(id))` = set owner.
     pub owner_planner: Option<Option<String>>,
@@ -221,10 +174,17 @@ pub struct UpdateTaskPolicyDbParams {
     pub priority: Option<i32>,
     pub tags: Option<Vec<String>>,
     pub expected_tags: Option<Vec<String>>,
-    pub catalogue_paused: Option<bool>,
     pub co_planners: Option<Vec<String>>,
+    pub expected_co_planners: Option<Vec<String>>,
     pub dispatch_enabled: Option<bool>,
     pub owner_planner: Option<Option<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GuidanceBaseline {
+    pub version: i32,
+    pub planner_guidance: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -267,6 +227,8 @@ pub struct SetNodeDispatchInput {
     pub reason: String,
     pub category: String,
     pub force_release: bool,
+    /// Guard a single-node pause and release against a replacement lease.
+    pub expected_lease_epoch: Option<i32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -277,6 +239,8 @@ pub struct SetNodeDispatchDbParams {
     pub reason: String,
     pub category: String,
     pub force_release: bool,
+    /// Guard a single-node pause and release against a replacement lease.
+    pub expected_lease_epoch: Option<i32>,
     pub actor_label: String,
     pub now: f64,
 }
@@ -350,6 +314,7 @@ pub struct ProposeReplanRequest {
     pub glue_helpers: String,
     pub rationale: String,
     pub expected_version: i32,
+    pub expected_context_digest: String,
     pub now: f64,
 }
 
@@ -357,6 +322,7 @@ pub struct ProposeReplanRequest {
 pub struct ApplyReplanDecompositionRequest {
     pub target_node_id: String,
     pub expected_version: Option<i32>,
+    pub expected_context_digest: String,
     pub keep_children: Vec<String>,
     pub shared_child_ids: Vec<String>,
     pub children: Vec<crate::ChildNodeSpec>,
@@ -520,48 +486,17 @@ pub fn clean_planner_text(value: &str) -> String {
         .collect()
 }
 
-/// Validate Goldbach gap task ID (`L-<slug>`), matching `GOLDBACH_GAP_ID` in `service.py`.
-pub fn is_goldbach_gap_id(task_id: &str) -> bool {
-    let Some(rest) = task_id.strip_prefix("L-") else {
-        return false;
-    };
-    !rest.is_empty()
-        && rest.split('-').all(|seg| {
-            !seg.is_empty()
-                && seg
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-        })
-}
-
-/// Deduplicate and normalize task tags, applying optional planner/admin `catalogue_paused`.
+/// Deduplicate and normalize task tags (`<= 16` tags, `<= 64` bytes each).
 pub fn compute_updated_task_tags(
-    actor_role: &str,
-    task_id: &str,
     current_tags: &[String],
     new_tags: Option<&[String]>,
-    catalogue_paused: Option<bool>,
 ) -> Result<Vec<String>, DomainError> {
-    let mut paused = current_tags.iter().any(|t| t == CATALOGUE_PAUSE_TAG);
-    if let Some(flag) = catalogue_paused {
-        if !matches!(actor_role, "planner" | "admin") {
-            return Err(DomainError::Forbidden(
-                "catalogue policy requires a planner or admin".into(),
-            ));
-        }
-        if !is_goldbach_gap_id(task_id) {
-            return Err(DomainError::BadRequest(
-                "catalogue_paused only applies to Goldbach gap tasks".into(),
-            ));
-        }
-        paused = flag;
-    }
     let source = new_tags.unwrap_or(current_tags);
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
     for raw in source {
         let tag = raw.trim();
-        if tag.is_empty() || tag == CATALOGUE_PAUSE_TAG {
+        if tag.is_empty() {
             continue;
         }
         if tag.len() > 64 {
@@ -576,9 +511,6 @@ pub fn compute_updated_task_tags(
     if out.len() > 16 {
         return Err(DomainError::BadRequest("at most 16 tags allowed".into()));
     }
-    if paused {
-        out.push(CATALOGUE_PAUSE_TAG.to_string());
-    }
     Ok(out)
 }
 
@@ -592,25 +524,47 @@ mod tests {
             role: "admin".into(),
             member_id: Some("root".into()),
         };
+        assert!(check_can_manage_task(&admin, Some("alice"), &[], false).is_ok());
         assert!(check_can_manage_task(&admin, Some("alice"), &[], true).is_ok());
+
+        let host_token = PlannerActor {
+            role: "planner".into(),
+            member_id: None,
+        };
+        assert!(check_can_manage_task(&host_token, Some("alice"), &[], false).is_ok());
+        assert!(check_can_manage_task(&host_token, Some("alice"), &[], true).is_ok());
+
+        let owner = PlannerActor {
+            role: "planner".into(),
+            member_id: Some("alice".into()),
+        };
+        assert!(check_can_manage_task(&owner, Some("alice"), &["bob".into()], false).is_ok());
+        assert!(check_can_manage_task(&owner, Some("alice"), &["bob".into()], true).is_ok());
 
         let co = PlannerActor {
             role: "planner".into(),
             member_id: Some("bob".into()),
         };
         assert!(check_can_manage_task(&co, Some("alice"), &["bob".into()], false).is_ok());
-        assert!(check_can_manage_task(&co, Some("alice"), &["bob".into()], true).is_ok());
+        assert!(matches!(
+            check_can_manage_task(&co, Some("alice"), &["bob".into()], true),
+            Err(DomainError::Forbidden(_))
+        ));
 
         let other_planner = PlannerActor {
             role: "planner".into(),
             member_id: Some("eve".into()),
         };
-        assert!(
-            check_can_manage_task(&other_planner, Some("alice"), &["bob".into()], false).is_ok()
-        );
-        assert!(
-            check_can_manage_task(&other_planner, Some("alice"), &["bob".into()], true).is_ok()
-        );
+        assert!(matches!(
+            check_can_manage_task(&other_planner, Some("alice"), &["bob".into()], false),
+            Err(DomainError::Forbidden(_))
+        ));
+        assert!(matches!(
+            check_can_manage_task(&other_planner, Some("alice"), &["bob".into()], true),
+            Err(DomainError::Forbidden(_))
+        ));
+        assert!(check_can_manage_task(&other_planner, None, &[], false).is_ok());
+        assert!(check_can_manage_task(&other_planner, None, &[], true).is_ok());
 
         let prover = PlannerActor {
             role: "prover".into(),
@@ -633,17 +587,16 @@ mod tests {
         assert_eq!(validate_model_tier("min_tier", Some("")).unwrap(), None);
         assert!(validate_model_tier("min_tier", Some("U")).is_err());
 
-        assert!(is_goldbach_gap_id("L-goldbach-gap-1"));
-        assert!(!is_goldbach_gap_id("task_123"));
-
         let tags = compute_updated_task_tags(
-            "admin",
-            "L-goldbach-1",
             &[],
-            Some(&["number-theory".into()]),
-            Some(true),
+            Some(&[
+                " number-theory ".into(),
+                "number-theory".into(),
+                "".into(),
+                "algebra".into(),
+            ]),
         )
         .unwrap();
-        assert_eq!(tags, vec!["number-theory", CATALOGUE_PAUSE_TAG]);
+        assert_eq!(tags, vec!["number-theory", "algebra"]);
     }
 }

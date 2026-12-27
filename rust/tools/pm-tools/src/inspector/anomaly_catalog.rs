@@ -75,9 +75,9 @@ pub(super) fn rule(flag: &str) -> Option<(&'static str, &'static str, &'static s
         ),
         "fallback_without_upstream" => (
             "sre-pg",
-            "CP-SRE-FALLBACK-NONE",
-            "P1",
-            "Fallback route triggered with no PROOFMESH_FALLBACK_UPSTREAM configured",
+            "CP-SRE-ROUTE-UNMOUNTED",
+            "P2",
+            "Unmounted capability group or retired route returned 404 route_not_taken_over (fallback proxy was retired in #387; check PROOFMESH_CAPABILITIES / client version)",
         ),
         "gateway_host_404" => (
             "goldbach",

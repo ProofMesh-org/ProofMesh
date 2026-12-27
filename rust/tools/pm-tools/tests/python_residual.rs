@@ -111,7 +111,7 @@ fn runtime_file(path: &str) -> bool {
         })
 }
 
-// Rust runtime sources have zero Python exceptions; only Dockerfile.worker-rust cleanup lines remain.
+// Rust runtime sources and Dockerfiles have zero Python exceptions.
 fn forbidden(path: &str, line: &str) -> bool {
     static PY: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)\b(?:libpython|python|pypy|pip|pyo3|cpython|rustpython|virtualenv)[\d.]*\b|\.py[zc]?\b").unwrap()
@@ -127,17 +127,6 @@ fn forbidden(path: &str, line: &str) -> bool {
         return EXEC.is_match(line);
     }
     if line.starts_with('#') && !line.starts_with("#!") {
-        return false;
-    }
-    // Only these three removal and absence checks may refer to Python.
-    if path == "deploy/Dockerfile.worker-rust"
-        && matches!(
-            line,
-            r#"find /usr/share/gcc/python/libstdcxx /usr/share/gdb/auto-load -type f -name '*.py' -delete; \"#
-                | r#"test ! -x /usr/bin/python3 && test ! -x /usr/bin/python; \"#
-                | r#"test -z "$(find /usr /opt -type f \( -name '*.py' -o -name '*.pyc' -o -name 'python3*' -o -name python \) -print -quit)"; \"#
-        )
-    {
         return false;
     }
     PY.is_match(line)
@@ -179,7 +168,7 @@ fn catches_runtime_regressions() {
             "ExecStartPre=/usr/bin/python3",
         ),
         ("Dockerfile", "RUN apt install python3"),
-        ("deploy/Dockerfile.worker-rust", "COPY worker.pyz /opt/"),
+        ("deploy/Dockerfile.verifier", "COPY worker.pyz /opt/"),
     ] {
         assert!(runtime_file(path) && forbidden(path, line), "{path}");
     }

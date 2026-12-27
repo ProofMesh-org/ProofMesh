@@ -1,0 +1,62 @@
+name: Production Health
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17,47 * * * *'
+  workflow_run:
+    workflows: [Production]
+    types: [completed]
+    branches: [main]
+  push:
+    branches: [dev]
+    paths:
+      - '.github/workflows/production-health.yml'
+      - 'scripts/check_production_health.py'
+      - 'tests/test_production_health.py'
+  pull_request:
+    paths:
+      - '.github/workflows/production-health.yml'
+      - 'scripts/check_production_health.py'
+      - 'tests/test_production_health.py'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: production-health-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    if: >-
+      github.repository == 'ProofMesh-org/ProofMesh' &&
+      (github.event_name != 'workflow_run' ||
+       (github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.head_repository.full_name == github.repository))
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Check health contracts offline
+        run: python -B -m unittest discover -s tests -p test_production_health.py
+      - name: Compare public runtime, cluster, Client and Web with Latest
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python -B scripts/check_production_health.py 2>&1 | tee "$RUNNER_TEMP/health.txt"
+      - name: Record probe results
+        if: always() && github.event_name != 'pull_request'
+        run: |
+          echo "### Production health" >> "$GITHUB_STEP_SUMMARY"
+          if test -s "$RUNNER_TEMP/health.txt"; then
+            cat "$RUNNER_TEMP/health.txt" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Probe did not finish. Inspect this run." >> "$GITHUB_STEP_SUMMARY"
+          fi

@@ -58,7 +58,8 @@ async fn runtime_exposes_verifiable_commit_deployed_at_and_sorted_capabilities()
                 metacognition: true,
                 client_artifacts_hosted: true,
                 open_registration: Some(true),
-                installer_origin: Some("https://proofmesh.dwknowledge.cloud/".into()),
+                installer_origin: Some("https://proofmesh.atan2.cc/".into()),
+                installer_channel: Some("dev".into()),
                 build_commit: Some(commit.into()),
                 deployed_at: Some("20261220T082735Z".into()),
                 verifier_pool_enabled: false,
@@ -75,6 +76,8 @@ async fn runtime_exposes_verifiable_commit_deployed_at_and_sorted_capabilities()
         payload["capabilities"],
         json!(["health", "runtime", "tasks"])
     );
+    assert_eq!(payload["installer_channel"], "dev");
+    assert_eq!(payload["installer_origin"], "https://proofmesh.atan2.cc");
     assert_eq!(payload["endpoints"]["web_bootstrap"], "/api/web/bootstrap");
 }
 
@@ -85,6 +88,7 @@ async fn runtime_sanitizes_invalid_metadata_and_never_leaks_secrets() {
             build_commit: Some("postgresql://user:secret@db/proofmesh".into()),
             deployed_at: Some("Bearer pm_super_secret_token".into()),
             installer_origin: Some("https://user:pass@evil.example/path?k=secret".into()),
+            installer_channel: Some("secret".into()),
             ..Default::default()
         }),
     );
@@ -109,6 +113,7 @@ async fn runtime_sanitizes_invalid_metadata_and_never_leaks_secrets() {
     assert_eq!(payload["commit"], Value::Null);
     assert_eq!(payload["deployed_at"], Value::Null);
     assert_eq!(payload["installer_origin"], Value::Null);
+    assert_eq!(payload["installer_channel"], Value::Null);
 }
 
 #[tokio::test]
@@ -118,7 +123,8 @@ async fn web_bootstrap_anonymous_shape_headers_and_project_api_modes() {
         metacognition: true,
         client_artifacts_hosted: true,
         open_registration: Some(true),
-        installer_origin: Some("https://proofmesh.dwknowledge.cloud/".into()),
+        installer_origin: Some("https://proofmesh.atan2.cc/".into()),
+        installer_channel: Some("dev".into()),
         build_commit: Some(commit.into()),
         deployed_at: Some("2026-12-20T08:27:35Z".into()),
         verifier_pool_enabled: false,
@@ -143,10 +149,8 @@ async fn web_bootstrap_anonymous_shape_headers_and_project_api_modes() {
     assert_eq!(payload["github_enabled"], true);
     assert_eq!(payload["github_username"], Value::Null);
     assert_eq!(payload["github_bound"], false);
-    assert_eq!(
-        payload["installer_origin"],
-        "https://proofmesh.dwknowledge.cloud"
-    );
+    assert_eq!(payload["installer_origin"], "https://proofmesh.atan2.cc");
+    assert_eq!(payload["installer_channel"], "dev");
     assert_eq!(payload["version"], HOST_VERSION);
     assert_eq!(payload["commit"], commit);
     assert_eq!(payload["deployed_at"], "2026-12-20T08:27:35Z");
@@ -190,7 +194,7 @@ async fn web_bootstrap_resolves_github_session_and_ignores_stale_member_bearer()
     sessions.insert(unbound_cookie.clone(), ("newcomer".into(), false));
 
     let web = Arc::new(BootstrapWebFlow {
-        origin: "https://proofmesh.dwknowledge.cloud",
+        origin: "https://proofmesh.atan2.cc",
         sessions,
     });
     let app = build_router(state_with(&[RouteGroup::Runtime]).with_github_web(Some(web)));
@@ -250,7 +254,7 @@ async fn web_bootstrap_stays_readable_when_public_dashboard_or_github_is_disable
     sessions.insert(bound_cookie.clone(), ("octocat".into(), true));
 
     let web = Arc::new(BootstrapWebFlow {
-        origin: "https://proofmesh.dwknowledge.cloud",
+        origin: "https://proofmesh.atan2.cc",
         sessions,
     });
     let app = build_router(
@@ -287,7 +291,7 @@ async fn web_bootstrap_stays_readable_when_public_dashboard_or_github_is_disable
 #[tokio::test]
 async fn project_writes_keep_unbound_cookie_401_and_enforce_same_origin_for_bound_cookie() {
     let web = Arc::new(BootstrapWebFlow {
-        origin: "https://proofmesh.dwknowledge.cloud",
+        origin: "https://proofmesh.atan2.cc",
         sessions: BTreeMap::new(),
     });
     let app = build_router(
@@ -343,7 +347,7 @@ async fn project_writes_keep_unbound_cookie_401_and_enforce_same_origin_for_boun
         .method(axum::http::Method::POST)
         .uri("/api/v4/projects")
         .header(header::COOKIE, &bound_cookie)
-        .header(header::ORIGIN, "https://proofmesh.dwknowledge.cloud")
+        .header(header::ORIGIN, "https://proofmesh.atan2.cc")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from("{}"))
         .unwrap();

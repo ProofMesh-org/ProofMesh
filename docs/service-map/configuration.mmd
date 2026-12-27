@@ -1,0 +1,52 @@
+flowchart TB
+  %% 按公开部署模板标注端口。实线表示默认连接或配置归属，虚线表示需显式开启。
+  subgraph base["自托管 Compose 默认三服务"]
+    compose["Compose 环境"]
+    proxy["Caddy 回环 8080"]
+    host["Host 容器 8788"]
+    db[("PostgreSQL 5432")]
+    compose -->|"PROOFMESH_PORT"| proxy
+    compose -->|"PROOFMESH_HOST_IMAGE"| host
+    proxy -->|"PROOFMESH_UPSTREAM"| host
+    host -->|"PROOFMESH_DATABASE_URL"| db
+  end
+  subgraph front["访问端"]
+    web["Web 默认同源"]
+    client["Client 地址与角色凭据"]
+  end
+  subgraph options["Host 能力"]
+    caps["PROOFMESH_CAPABILITIES"]
+    core["core 含 MCP 和规划"]
+    extra["projects 与 admin-control"]
+    oauth["GitHub 登录与来源"]
+    caps -->|"Compose 默认"| core
+    caps -.->|"单独开启"| extra
+  end
+  subgraph verify["独立验证服务示例"]
+    internal["内部提交与查询 8791"]
+    participant["Worker 入口 8792"]
+    pool["统一 L1 池"]
+    auth["提交令牌与回执密钥分离"]
+    jobs["独立实验队列"]
+    internal --> auth
+    internal --> pool
+    participant -->|"Worker 白名单"| pool
+  end
+  subgraph projects["项目外联"]
+    adapter["适配器与 SQLite"]
+    site["Goldbach 主站"]
+    bench725["725 交付与 runner_v1 输入"]
+    adapter -.->|"GOLDBACH_SITE"| site
+  end
+  web -->|"静态页面"| proxy
+  client -->|"REST 与 MCP"| proxy
+  host --> caps
+  host -.->|"PROOFMESH_RUST_GITHUB_LOGIN"| oauth
+  host -.->|"PM_VERIFY_URL"| internal
+  proxy -.->|"PROOFMESH_VERIFIER_UPSTREAM"| participant
+  host -.->|"PM_VERIFY_RUNNER_LANES"| jobs
+  adapter -.->|"PROOFMESH_BASE_URL"| host
+  bench725 -.->|"需启用 projects"| host
+  jobs -.->|"Worker 执行白名单"| bench725
+  classDef primary fill:#e6f1ff,stroke:#3d6394,color:#1a334e
+  class host,db,proxy,pool primary

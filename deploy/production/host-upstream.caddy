@@ -1,0 +1,3 @@
+# Managed atomically by deploy/production/receive.py during blue/green Host cutover.
+# Initial seed for the blue slot (127.0.0.1:8788); green uses 127.0.0.1:8789.
+reverse_proxy 127.0.0.1:8788

@@ -37,12 +37,58 @@ pub async fn handler(State(state): State<AppState>, request: Request) -> Respons
         Ok(query) => query,
         Err(error) => return ApiError::from(error).into_response(),
     };
+    if query.managed_only && !auth.planner() {
+        return ApiError::from(pm_domain::DomainError::Forbidden(
+            "planner role required".into(),
+        ))
+        .into_response();
+    }
+    if let Some(response) = state
+        .traffic
+        .preflight(request.method(), &auth, Query::TASKS)
+    {
+        return response;
+    }
     match state.service().list_tasks(&auth, now, query).await {
         Ok(tasks) => state.traffic.apply(
             request.method(),
             &auth,
             Query::TASKS,
             super::validated_json_response(&serde_json::json!(tasks), request.headers()),
+        ),
+        Err(error) => ApiError::from(error).into_response(),
+    }
+}
+
+pub async fn node_detail(
+    State(state): State<AppState>,
+    Path((task_id, node_id)): Path<(String, String)>,
+    request: Request,
+) -> Response {
+    let auth = match state
+        .service()
+        .authorize(
+            credentials(request.headers()),
+            ReadRoute::Tasks,
+            now_seconds(),
+        )
+        .await
+    {
+        Ok(auth) => auth,
+        Err(error) => return ApiError::from(error).into_response(),
+    };
+    if let Some(response) = state
+        .traffic
+        .preflight(request.method(), &auth, Query::TASK)
+    {
+        return response;
+    }
+    match state.service().node_detail(&auth, &task_id, &node_id).await {
+        Ok(payload) => state.traffic.apply(
+            request.method(),
+            &auth,
+            Query::TASK,
+            json_response(&payload),
         ),
         Err(error) => ApiError::from(error).into_response(),
     }
@@ -73,21 +119,27 @@ pub async fn overview(
         Some("0") => false,
         _ => return ApiError::bad_request("include_proofs must be 0 or 1").into_response(),
     };
-    match state.service().task_overview(&auth, now, &task_id).await {
-        Ok(mut payload) => {
-            // The current node projection already excludes proof terms.
-            if !include_proofs {
-                if let Some(task) = payload.as_object_mut() {
-                    task.remove("merged_source");
-                }
-            }
-            state.traffic.apply(
-                request.method(),
-                &auth,
-                Query::TASK,
-                super::validated_json_response(&payload, request.headers()),
-            )
-        }
+    if let Some(response) = state
+        .traffic
+        .preflight(request.method(), &auth, Query::TASK)
+    {
+        return response;
+    }
+    match state
+        .service()
+        .task_overview_with_options(&auth, now, &task_id, include_proofs)
+        .await
+    {
+        Ok(payload) => state.traffic.apply(
+            request.method(),
+            &auth,
+            Query::TASK,
+            super::validated_json_response_ignoring_fields(
+                &payload,
+                &["server_time"],
+                request.headers(),
+            ),
+        ),
         Err(error) => ApiError::from(error).into_response(),
     }
 }

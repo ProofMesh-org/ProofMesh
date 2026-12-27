@@ -59,6 +59,12 @@ pub async fn cluster_live(State(state): State<AppState>, request: Request) -> Re
             leaderboards: includes("leaderboards"),
         }
     };
+    if let Some(response) = state
+        .traffic
+        .preflight(request.method(), &auth, Query::LIVE)
+    {
+        return response;
+    }
     match state
         .service()
         .cluster_live(
@@ -175,6 +181,12 @@ pub async fn leaderboard(State(state): State<AppState>, request: Request) -> Res
         Ok(auth) => auth,
         Err(error) => return ApiError::from(error).into_response(),
     };
+    if let Some(response) = state
+        .traffic
+        .preflight(request.method(), &auth, Query::BOARD)
+    {
+        return response;
+    }
     match state
         .service()
         .leaderboard(now, state.online_window_seconds())
@@ -201,6 +213,12 @@ pub async fn verifiers_pool(State(state): State<AppState>, request: Request) -> 
         Ok(auth) => auth,
         Err(error) => return ApiError::from(error).into_response(),
     };
+    if let Some(response) = state
+        .traffic
+        .preflight(request.method(), &auth, Query::VERIFIERS)
+    {
+        return response;
+    }
     match state.service().cluster_verifiers(&auth, now).await {
         Ok(snapshot) => state.traffic.apply(
             request.method(),

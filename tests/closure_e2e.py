@@ -63,6 +63,7 @@ def run(bins, lean):
         host.update(PM_TEST_CLOSURE_E2E="1", PM_ENABLE_CLOSURE_V1="1", PM_CLOSURE_TOOLCHAIN=pin,
                     PM_CLOSURE_LAKE_MANIFEST_SHA256=manifest, PM_CLOSURE_PROJECT_REVISION="a" * 40,
                     PM_CLOSURE_WORKER_ID="closure-test", PM_CLOSURE_ENVIRONMENT="lean436")
+        workers = []
         for lane, cap, prefix in [("l1", "lean4:l1", "PM_TEST_L1_"),
                                   ("closure", "lean4:closure-v1", "PM_CLOSURE_")]:
             addr = address()
@@ -71,7 +72,7 @@ def run(bins, lean):
             state = tmp / lane
             state.mkdir()
             host.update({prefix+"URL": url, prefix+"SUBMIT_TOKEN": submit, prefix+"RECEIPT_KEY": key})
-            common = dict(PM_VERIFY_WORKER_ID=lane+"-test", PM_VERIFY_WORKER_TOKEN=worker,
+            common = dict(PM_VERIFY_WORKER_ID="worker" if lane == "l1" else "closure-test", PM_VERIFY_WORKER_TOKEN=worker,
                           PM_VERIFY_CAPABILITY=cap, PM_VERIFY_ENVIRONMENT="lean436")
             server = sp.Popen([bins / "pm-verifier-server"], env=dict(
                 common, PM_VERIFY_BIND=addr, PM_VERIFY_STATE=str(state),
@@ -92,11 +93,26 @@ def run(bins, lean):
                 PM_VERIFY_LAKE_MANIFEST_SHA256=manifest, PM_CLOSURE_CACHE=str(cache),
                 PM_VERIFY_HEARTBEAT_FILE=str(state / "hb")))
             stack.callback(stop, proc)
+            workers.append((lane, proc))
+        # Keep the worker's fail-closed auto sandbox. Surface startup failures
+        # directly instead of waiting for Host reconciliation to time out.
+        time.sleep(.5)
+        for lane, proc in workers:
+            if proc.poll() is not None:
+                raise RuntimeError(f"{lane} worker exited at startup ({proc.returncode})")
         sp.run(test + ["live_closure_precedes_independent_full", "--", "--exact", "--nocapture"],
                env=host, check=True, timeout=160)
         artifacts = list(cache.rglob("*.olean"))
         if len(artifacts) != 5:
             raise AssertionError(f"expected one leaf plus four diamond artifacts, got {len(artifacts)}")
+        # Exercise the actual MCP decomposition path, including complete
+        # and partial auto-close, replay, helper collision and attribution.
+        for key in ("URL", "SUBMIT_TOKEN", "RECEIPT_KEY"):
+            host["PM_VERIFY_" + key] = host["PM_TEST_L1_" + key]
+        sp.run(test[:-1] + ["pg_refinement_keep_child", "auto_close_through_mcp_and_lean",
+                            "--", "--exact", "--nocapture"], env=host, check=True, timeout=240)
+        if len(list(cache.rglob("*.olean"))) != 7:
+            raise AssertionError("expected two additional MCP auto-closed roots")
 
 
 if __name__ == "__main__":

@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 pub const EVENT_SCHEMA: &str = "pm.event.v2";
+
 const CORRELATION_FIELDS: [&str; 9] = [
     "trace_id",
     "request_id",
@@ -153,7 +154,17 @@ fn normalize(raw: &Value, legacy: bool, archived_ms: Option<u64>) -> Option<Reco
             stored,
         )
     };
-    let stage = match raw["stage"].as_str()? {
+    let stage = match raw.get("stage") {
+        Some(value) => value.as_str()?,
+        None if legacy => "legacy.checkpoint",
+        None => return None,
+    };
+    let stage = match stage {
+        stage @ ("http.request.done" | "mcp.commit_proof.done")
+            if service == "pm-host" && stream == Stream::Diagnostic =>
+        {
+            stage
+        }
         stage @ ("host.accept"
         | "job.queued"
         | "worker.claim"
@@ -225,4 +236,36 @@ fn normalize(raw: &Value, legacy: bool, archived_ms: Option<u64>) -> Option<Reco
     }
     row["detail"] = detail;
     Some(Record(row))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_stage_is_compatible_only_for_v1() {
+        let mut reader = Reader::default();
+        let mut old = json!({
+            "schema": CHECKPOINT_SCHEMA, "service": "pm-host", "ts_ms": 11,
+            "outcome": "error", "elapsed_ms": 4.6
+        });
+        let record = reader.read(old.to_string().as_bytes(), None).unwrap();
+        let row = record.fields();
+        assert_eq!(row["stage"], "legacy.checkpoint");
+        assert_eq!(row["source_ms"], 11);
+        assert!(row["stored_ms"].is_null());
+        assert_eq!(row["detail"], json!({"outcome": "error", "duration_ms": 5}));
+        assert_eq!(
+            reader.read(record.json_line().as_bytes(), None).unwrap(),
+            record
+        );
+        assert_eq!(reader.malformed, 0);
+
+        let mut v2 = row.clone();
+        v2.as_object_mut().unwrap().remove("stage");
+        assert!(reader.read(v2.to_string().as_bytes(), None).is_none());
+        old["stage"] = json!(42);
+        assert!(reader.read(old.to_string().as_bytes(), None).is_none());
+        assert_eq!(reader.malformed, 2);
+    }
 }

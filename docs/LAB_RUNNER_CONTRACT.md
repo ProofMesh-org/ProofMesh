@@ -4,6 +4,8 @@
 
 规范化 Schema、黄金夹具与最小参考实现位于 [contracts/runner-v1/](../contracts/runner-v1/README.md)。
 
+[执行器超时上限表](../contracts/runner-v1/timeout-limits.json) 按精确的 `runner_kind` 记录比通用范围更窄的上限，单位为秒。主服务在编译时嵌入该表，创建自动验证工作、提交交付和组装任务时使用相同的限制。未列出的执行器仍按通用范围处理。更新条目时应与对应适配器的预检及本地程序保持一致，并在重新构建前验证上下界。
+
 ## 1. 设计目标与职责边界
 
 按照 [#885](https://github.com/ProofMesh-org/ProofMesh/issues/885) 的分仓边界，ProofMesh 体系将「协作控制面」「执行调度/验证回执」「具体学科计算」严格拆分为四类独立组件：
@@ -51,7 +53,7 @@
 | `job_id` | 标识符 `^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$` | 本次执行作业唯一标识（与 `ProofMesh-Verifier` 标识符规则对齐） |
 | `runner_kind` | `^[a-z0-9][a-z0-9_-]{1,63}$` | 执行器类型；参考实现内置 `lean4` 与 `lab_probe`，新研究台可自由扩展小写类型名而无需修改核心 Schema |
 | `params` | JSON `object` | 执行器专属参数，完整纳入 `config_sha256` |
-| `timeout_secs` | 整数 `1..=86400` | 墙钟执行超时秒数 |
+| `timeout_secs` | 整数 `1..=86400` | 墙钟执行超时秒数。`runner_kind="parity_725"` 的 Lab 仅支持 `1..=600` 秒，超出范围时 Engine 预检拒绝该参数，适配器在启动 Lab 前返回 `invalid_input`。 |
 | `resource_limits` | 严格对象（`additionalProperties: false`） | 见下表 |
 
 `resource_limits` 字段：

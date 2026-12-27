@@ -58,7 +58,6 @@ pub fn assemble_closure(
     }
     if shared {
         check_scoped_fragment(&task.shared_prelude, "shared_prelude", true)?;
-        check_executor_safe_fragment(&task.shared_prelude, "shared_prelude")?;
         let source = format!(
             "{}section\nnamespace ProofMesh.Shared\n{}\nend ProofMesh.Shared\nend\n",
             import_header(&effective),
@@ -75,7 +74,6 @@ pub fn assemble_closure(
             .ok_or_else(|| invalid("missing verified proof"))?;
         check_scoped_fragment(body, "proof", false)?;
         check_scoped_fragment(&node.helpers, "helpers", true)?;
-        check_executor_safe_fragment(&node.helpers, "helpers")?;
         let stmt = normalize_statement(&node.statement, "statement")?;
         let parsed = if stmt.starts_with("theorem ") {
             Some(parse_theorem_statement(&stmt).ok_or_else(|| invalid("invalid theorem"))?)
@@ -193,6 +191,7 @@ pub fn assemble_closure(
         content_sha256,
     })
 }
+pub const MERGED_PROOF_TOO_LARGE: &str = "merged proof exceeds 2 MiB";
 
 fn invalid(message: &str) -> DomainError {
     DomainError::BadRequest(message.into())
@@ -259,7 +258,6 @@ pub fn assemble_task(task: &MergeTask) -> Result<AssembledLeanLeaf, DomainError>
     let mut source = import_header(&effective_imports);
     if !task.shared_prelude.trim().is_empty() {
         check_scoped_fragment(&task.shared_prelude, "shared_prelude", true)?;
-        check_executor_safe_fragment(&task.shared_prelude, "shared_prelude")?;
         source.push_str(&format!(
             "section\nnamespace ProofMesh.Shared\n{}\nend ProofMesh.Shared\nend\n",
             normalize_sublemma_hygiene(&task.shared_prelude)
@@ -287,7 +285,6 @@ pub fn assemble_task(task: &MergeTask) -> Result<AssembledLeanLeaf, DomainError>
             .ok_or_else(|| invalid("missing verified proof"))?;
         check_scoped_fragment(body, "proof", false)?;
         check_scoped_fragment(&node.helpers, "helpers", true)?;
-        check_executor_safe_fragment(&node.helpers, "helpers")?;
         let statement = normalize_statement(&node.statement, "statement")?;
         let parsed = if statement.starts_with("theorem ") {
             Some(parse_theorem_statement(&statement).ok_or_else(|| invalid("invalid theorem"))?)
@@ -338,8 +335,8 @@ pub fn assemble_task(task: &MergeTask) -> Result<AssembledLeanLeaf, DomainError>
             source.push_str(&format!("section\n{signature} :=\n  @{result}\nend\n\nexample : proofMeshRootFrozenContract := @{target}\n"));
         }
         names.insert(&node.id, result);
-        if source.len() > 2 * 1024 * 1024 {
-            return Err(invalid("merged proof exceeds 2 MiB"));
+        if source.len() > MAX_MERGED_SOURCE_BYTES {
+            return Err(invalid(MERGED_PROOF_TOO_LARGE));
         }
     }
     let content_sha256 = hex::encode(Sha256::digest(source.as_bytes()));
@@ -428,6 +425,49 @@ mod tests {
 
         task.nodes[0].decomposed = false;
         assert_decomposition_error(&task);
+    }
+
+    #[test]
+    fn spdx_notice_survives_leaf_and_merged_assembly_without_changing_signatures() {
+        const NOTICE: &str = "-- SPDX-License-Identifier: Apache-2.0";
+        let mut task = fixture();
+        let ctx = LeafVerificationContext {
+            node_id: task.nodes[0].id.clone(),
+            task_id: task.task_id.clone(),
+            statement: task.frozen_statement.clone(),
+            module_name: task.module_name.clone(),
+            backend: "lean".into(),
+            ..Default::default()
+        };
+        let body = format!("{NOTICE}\nby rfl");
+        let plain_leaf = assemble_leaf_obligation(&ctx, "by rfl", "", None).unwrap();
+        let marked_leaf = assemble_leaf_obligation(&ctx, &body, "", None).unwrap();
+        let plain_task = assemble_task(&task).unwrap();
+        task.nodes[0].body = Some(body);
+        let marked_task = assemble_task(&task).unwrap();
+
+        for (plain, marked) in [(plain_leaf, marked_leaf), (plain_task, marked_task)] {
+            assert_eq!(marked.signature, plain.signature);
+            assert_eq!(marked.source.matches(NOTICE).count(), 1);
+            assert!(marked.source.contains(&format!("  {NOTICE}\n  by rfl")));
+            assert_ne!(marked.content_sha256, plain.content_sha256);
+        }
+    }
+
+    #[test]
+    fn merged_source_limit_accepts_exact_utf8_size_and_rejects_one_more_byte() {
+        let mut task = fixture();
+        let available = MAX_MERGED_SOURCE_BYTES - assemble_task(&task).unwrap().source.len();
+        // A helper adds its own newline. Pad a single comment to avoid changing the theorem.
+        let mut helpers = String::from("-- λ");
+        helpers.push_str(&"x".repeat(available - helpers.len() - 1));
+        task.nodes[0].helpers = helpers;
+        assert_eq!(assemble_task(&task).unwrap().source.len(), 2 * 1024 * 1024);
+        task.nodes[0].helpers.push('x');
+        assert!(assemble_task(&task)
+            .unwrap_err()
+            .to_string()
+            .contains("merged proof exceeds 2 MiB"));
     }
 
     #[test]

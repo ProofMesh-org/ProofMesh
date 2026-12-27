@@ -124,7 +124,10 @@ fn lookup<'a>(items: &[(&str, &'a str)], key: &str) -> Option<&'a str> {
     items.iter().find(|(k, _)| *k == key).map(|p| p.1)
 }
 
-pub fn canonical_model_name(model: &str) -> String {
+/// Lowercase, collapse whitespace/underscores to hyphens, strip stacked gateway
+/// provider prefixes (e.g. `google/openai/gpt-5` -> `gpt-5`), and normalize
+/// `claude-<family>-<major>.<minor>` dots to hyphens.
+pub fn normalize_model_form(model: &str) -> String {
     let mut name = String::new();
     let mut separator = false;
     for c in model.trim().to_lowercase().chars() {
@@ -164,13 +167,30 @@ pub fn canonical_model_name(model: &str) -> String {
             id.replace_range(prefix.len()..=prefix.len(), "-")
         }
     }
+    id
+}
+
+pub fn apply_tier_alias(name: &str) -> String {
+    lookup(ALIASES, name)
+        .map(str::to_owned)
+        .unwrap_or_else(|| name.to_owned())
+}
+
+/// Canonicalises a tier-override key while preserving effort suffixes, so globs
+/// like `deepseek-*-max` keep matching only that variant.
+pub fn override_pattern(value: &str) -> String {
+    apply_tier_alias(&normalize_model_form(value))
+}
+
+pub fn canonical_model_name(model: &str) -> String {
+    let mut id = normalize_model_form(model);
     while lookup(CATALOG, &id).is_none() && id != "qwen3-max" {
         match id.rsplit_once('-') {
             Some((base, "low" | "medium" | "high" | "xhigh" | "max")) => id.truncate(base.len()),
             _ => break,
         }
     }
-    lookup(ALIASES, &id).map(str::to_owned).unwrap_or(id)
+    apply_tier_alias(&id)
 }
 
 fn glob(pattern: &str, text: &str) -> bool {
@@ -418,4 +438,13 @@ fn december_release_models_are_catalogued() {
             "{raw}"
         );
     }
+}
+
+#[test]
+fn normalize_model_form_and_override_pattern_dedup_stacked_prefixes_and_aliases() {
+    assert_eq!(normalize_model_form("google/openai/gpt-5"), "gpt-5");
+    assert_eq!(override_pattern("Google/OpenAI/gpt-5"), "gpt-5");
+    assert_eq!(override_pattern("Gemini_Neon"), "gemini-4-neon");
+    assert_eq!(override_pattern("deepseek-*-max"), "deepseek-*-max");
+    assert_eq!(apply_tier_alias("k3.1-pro"), "kimi-k3.1-pro");
 }

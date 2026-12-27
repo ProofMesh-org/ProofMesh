@@ -31,26 +31,52 @@ impl<R, S> LiveService<R, S> {
     }
 }
 
-impl<R, S> LiveService<R, S> {
-    pub(crate) fn online_member_keys(
-        &self,
-        raw: &ClusterLiveRaw,
-        now: f64,
-        window_seconds: f64,
-    ) -> BTreeSet<String> {
-        let window = Window {
-            now,
-            started: now,
-            seconds: window_seconds,
-            public: true,
-            tasks_summary: false,
-            leaderboards: false,
-            viewer_member: None,
-            admin: false,
+/// Online member keys consistent with `online.total_nodes` and `online.provers`
+/// without formatting the full `provers_summary` JSON payload.
+pub(super) fn online_member_keys_for_presence(
+    presence: &crate::presence::PresenceTracker,
+    raw: &ClusterLiveRaw,
+    now: f64,
+) -> BTreeSet<String> {
+    let mut prover_keys: BTreeSet<String> = BTreeSet::new();
+    for lease in &raw.active_leases {
+        if lease.lease_expires_at <= now {
+            continue;
+        }
+        let Some(owner) = lease.claimed_by.as_deref().or(lease.member_key.as_deref()) else {
+            continue;
         };
-        let (_, prover_keys) = provers_summary(self, raw, &window);
-        online_member_union(raw, &prover_keys)
+        let member = owner.split(':').next().unwrap_or(owner).trim();
+        if !member.is_empty() {
+            prover_keys.insert(member.to_string());
+        }
     }
+    for entry in presence.active(now) {
+        if entry.work_recent || entry.prover_connected {
+            prover_keys.insert(entry.member_key);
+        }
+    }
+    online_member_union(raw, &prover_keys)
+}
+
+/// `admin` is a strict superset of `planner` everywhere in ProofMesh, so
+/// `admin`-only online presence belongs in the planner/operator online bucket
+/// rather than being silently omitted from `online.total_nodes` and leaderboards.
+pub(super) fn is_planner_presence(p: &MemberPresenceRecord) -> bool {
+    p.roles.iter().any(|r| r == "planner" || r == "admin")
+        || (p.roles.is_empty() && matches!(p.role.as_str(), "planner" | "admin"))
+}
+
+/// Canonicalize exploration operators to member keys (matching `contribution.rs`
+/// and active lease aggregation) so slotted/whitespace operators do not double-
+/// count against `planners`/`provers` or miss leaderboard `online` lookups.
+pub(super) fn canonical_researchers(raw: &ClusterLiveRaw) -> BTreeSet<String> {
+    raw.researchers
+        .iter()
+        .map(|r| pm_domain::canonical_member(r))
+        .filter(|r| !r.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Online member union consistent with full snapshot `online.total_nodes` and
@@ -61,36 +87,37 @@ pub(super) fn online_member_union(
 ) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for p in &raw.presence {
-        if p.roles.iter().any(|r| r == "planner") {
+        if is_planner_presence(p) {
             out.insert(p.member_key.clone());
         }
     }
     out.extend(prover_keys.iter().cloned());
-    out.extend(raw.researchers.iter().cloned());
+    out.extend(canonical_researchers(raw));
     out
 }
 
-/// Legacy PG-only online set for the planner MCP leaderboard. HTTP live views
-/// use `online_member_keys` above so they also include in-memory presence.
+#[cfg(test)]
 pub(super) fn legacy_online_members(raw: &ClusterLiveRaw) -> BTreeSet<String> {
     let mut members: BTreeSet<String> = BTreeSet::new();
     for p in &raw.presence {
-        if p.roles
-            .iter()
-            .any(|role| role == "planner" || role == "prover")
+        if is_planner_presence(p)
+            || p.roles.iter().any(|role| role == "prover")
+            || (p.roles.is_empty() && p.role == "prover")
         {
             members.insert(p.member_key.clone());
         }
     }
     for lease in &raw.active_leases {
         if let Some(owner) = lease.claimed_by.as_deref().or(lease.member_key.as_deref()) {
-            members.insert(owner.split(':').next().unwrap_or(owner).trim().to_string());
+            let member = pm_domain::canonical_member(owner);
+            if !member.is_empty() {
+                members.insert(member.to_string());
+            }
         }
     }
-    members.extend(raw.researchers.iter().cloned());
+    members.extend(canonical_researchers(raw));
     members
 }
-
 impl<R: ClusterRepository, S> LiveService<R, S> {
     /// Payload for `GET /api/cluster/live?view=online` (`LiveSections::Online`).
     pub(super) async fn online_section(
@@ -100,12 +127,11 @@ impl<R: ClusterRepository, S> LiveService<R, S> {
         public: bool,
         auth: &AuthContext,
     ) -> Result<LiveSnapshot, DomainError> {
-        let raw = self
-            .repo
-            .online_projection(now, online_window_seconds)
-            .await
-            .map_err(DataError::into_domain)?;
-        let pool = self.fetch_verifier_pool().await;
+        let (raw, pool) = tokio::try_join!(
+            self.repo.online_projection(now, online_window_seconds),
+            async { Ok::<_, DataError>(self.fetch_verifier_pool().await) },
+        )
+        .map_err(DataError::into_domain)?;
         let window = Window {
             now,
             started: now,
@@ -133,6 +159,25 @@ pub(super) fn provers_summary<R, S>(
     svc: &LiveService<R, S>,
     raw: &ClusterLiveRaw,
     window: &Window,
+) -> (Value, BTreeSet<String>) {
+    provers_with_tiers(svc, raw, window, &svc.tier_snapshot().config)
+}
+
+pub(super) fn provers_with_tiers<R, S>(
+    svc: &LiveService<R, S>,
+    raw: &ClusterLiveRaw,
+    window: &Window,
+    tiers: &super::TierConfig,
+) -> (Value, BTreeSet<String>) {
+    provers_with_context(&svc.presence, svc.secrets.as_ref(), raw, window, tiers)
+}
+
+pub(super) fn provers_with_context(
+    presence: &crate::presence::PresenceTracker,
+    secrets: &[String],
+    raw: &ClusterLiveRaw,
+    window: &Window,
+    tiers: &super::TierConfig,
 ) -> (Value, BTreeSet<String>) {
     let now = window.now;
     let public = window.public;
@@ -181,7 +226,7 @@ pub(super) fn provers_summary<R, S>(
     // planner-only heartbeats keep general tracker liveness without entering provers.
     let mut tracked: BTreeMap<String, crate::presence::PresenceSnapshot> = BTreeMap::new();
     let mut work_members: BTreeSet<String> = BTreeSet::new();
-    for entry in svc.presence.active(now) {
+    for entry in presence.active(now) {
         let is_lease_holder = lease_rows.contains_key(&entry.member_key);
         if !is_lease_holder && !entry.work_recent && !entry.prover_connected {
             continue;
@@ -195,7 +240,6 @@ pub(super) fn provers_summary<R, S>(
     let mut member_keys: BTreeSet<String> = lease_rows.keys().cloned().collect();
     member_keys.extend(tracked.keys().cloned());
 
-    let secrets = svc.secrets.as_ref();
     let mut provers: BTreeMap<String, Value> = BTreeMap::new();
     let mut working_count = 0usize;
     let mut connected_count = 0usize;
@@ -259,9 +303,7 @@ pub(super) fn provers_summary<R, S>(
         // Public snapshots are shared. A member exception is visible only
         // to its owner and administrators on the private dashboard.
         let personal = !public && (window.admin || window.viewer_member.as_ref() == Some(member));
-        let model_tier = svc
-            .tiers
-            .tier_for(&model_id, personal.then_some(member.as_str()));
+        let model_tier = tiers.tier_for(&model_id, personal.then_some(member.as_str()));
         let leased_nodes = lease_rows.get(member).copied().unwrap_or(0);
         let active_leased_nodes = lease_nodes.get(member).map_or(0, BTreeSet::len);
 

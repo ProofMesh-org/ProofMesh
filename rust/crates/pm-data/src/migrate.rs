@@ -5,13 +5,16 @@
 //! `include_str!` and applies it with the same semantics as
 //! `proofmesh.migrations.apply_pending`:
 //!
-//! * one transaction;
-//! * a schema-scoped advisory lock (`pg_advisory_xact_lock(hashtext(current_schema()))`);
-//! * the idempotent historical base DDL first, followed by ordered migrations so a
-//!   fresh database converges to the exact same current shape as an upgraded one;
+//! * one transaction for ordinary DDL and all ledger writes;
+//! * a schema advisory lock held across online index preparation and that transaction;
+//! * historical base DDL only for a fresh schema with no migration history;
 //! * an ordered pass over the migration list: missing versions run, recorded
 //!   versions are verified, and an empty recorded checksum is adopted in place;
-//! * all-or-nothing: any failure rolls the whole attempt back.
+//! * an interrupted 0043 upgrade may leave an unrecorded index for the next retry.
+
+mod dev_0033;
+mod lease_index;
+mod session;
 
 use std::collections::BTreeMap;
 
@@ -20,8 +23,9 @@ use pm_domain::{
     SCHEMA_MIGRATION_BASELINE_CHECKSUM, SCHEMA_MIGRATION_BASELINE_NAME,
     SCHEMA_MIGRATION_BASELINE_VERSION,
 };
+use session::{locked_session, SchemaLock};
 use sha2::{Digest, Sha256};
-use sqlx::Row;
+use sqlx::{Connection, Row};
 use thiserror::Error;
 
 use crate::pool::{PgPoolConfig, PgPoolHandle};
@@ -35,7 +39,7 @@ const SCHEMA_BUNDLE_JSON: &str = include_str!("schema_bundle.json");
 /// Errors surfaced by the schema migration path.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum MigrationError {
-    /// A recorded migration no longer matches this build's definition.
+    /// Migration history is incomplete or disagrees with this build.
     #[error("schema migration drift: {0}")]
     Drift(String),
     /// The database could not be reached.
@@ -85,15 +89,8 @@ pub async fn ensure_migration_schema_with_lock_timeout(
         .validate()
         .map_err(|error| MigrationError::InvalidBundle(error.to_string()))?;
 
-    let mut tx = admin.pool().begin().await.map_err(execute_error)?;
-    if let Some(timeout_ms) = lock_timeout_ms {
-        set_local_lock_timeout(&mut tx, timeout_ms).await?;
-    }
-    sqlx::query("SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext($1))")
-        .bind(schema)
-        .execute(&mut *tx)
-        .await
-        .map_err(execute_error)?;
+    let mut conn = locked_session(admin, SchemaLock::Bootstrap(schema), lock_timeout_ms).await?;
+    let mut tx = conn.begin().await.map_err(execute_error)?;
     let exists: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = $1)",
     )
@@ -110,18 +107,6 @@ pub async fn ensure_migration_schema_with_lock_timeout(
             .map_err(execute_error)?;
     }
     tx.commit().await.map_err(execute_error)
-}
-
-async fn set_local_lock_timeout(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    timeout_ms: u32,
-) -> Result<(), MigrationError> {
-    sqlx::query("SELECT pg_catalog.set_config('lock_timeout', $1, true)")
-        .bind(format!("{timeout_ms}ms"))
-        .execute(&mut **tx)
-        .await
-        .map_err(execute_error)?;
-    Ok(())
 }
 
 /// Python-compatible migration fingerprint: `sha256(name + "\0" + sql)`.
@@ -193,7 +178,7 @@ fn validate_schema_bundle(bundle: &SchemaMigrationBundle) -> Result<(), Migratio
         }
         previous = migration.version;
     }
-    Ok(())
+    lease_index::validate(bundle)
 }
 
 /// One verified row from `schema_migrations`.
@@ -227,7 +212,41 @@ fn execute_error(error: sqlx::Error) -> MigrationError {
     MigrationError::Execute(error.to_string())
 }
 
-/// Check the release ledger without creating a schema, adopting checksums or running DDL.
+fn expected_ledger(
+    bundle: &SchemaMigrationBundle,
+) -> impl Iterator<Item = (i32, &String, &String)> {
+    let base = &bundle.baseline;
+    std::iter::once((base.version, &base.name, &base.checksum)).chain(
+        bundle
+            .migrations
+            .iter()
+            .map(|m| (m.version, &m.name, &m.checksum)),
+    )
+}
+
+async fn verify_ledger(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    bundle: &SchemaMigrationBundle,
+) -> Result<(), MigrationError> {
+    let actual: Vec<(i32, String, Option<String>)> =
+        sqlx::query_as("SELECT version, name, checksum FROM schema_migrations ORDER BY version")
+            .fetch_all(&mut **tx)
+            .await
+            .map_err(execute_error)?;
+    if !actual
+        .iter()
+        .map(|(v, name, sum)| (*v, name, sum.as_ref()))
+        .eq(expected_ledger(bundle).map(|(v, name, sum)| (v, name, Some(sum))))
+    {
+        return Err(MigrationError::Drift(
+            "schema ledger does not match this release; review pending migrations before cutover"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Check the release ledger and the 0043 index without adopting checksums or running DDL.
 /// Like the production receiver, require an exact match including baseline and future rows.
 pub async fn check_schema_migrations(
     pool: &PgPoolHandle,
@@ -235,50 +254,68 @@ pub async fn check_schema_migrations(
     lock_timeout_ms: u32,
 ) -> Result<(), MigrationError> {
     validate_schema_bundle(bundle)?;
-    let mut tx = pool
-        .begin_read_only()
-        .await
-        .map_err(|error| MigrationError::Connect(error.to_string()))?;
-    // Normal read transactions use REPEATABLE READ. A preflight needs a new
-    // snapshot for the ledger SELECT after waiting for any active migrator.
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-        .execute(&mut *tx)
+    let mut conn = locked_session(pool, SchemaLock::Check, Some(lock_timeout_ms)).await?;
+    let mut tx = conn
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .await
         .map_err(execute_error)?;
-    set_local_lock_timeout(&mut tx, lock_timeout_ms).await?;
-    // Scope lookup to the schema being locked. An empty tenant must not
-    // borrow public.schema_migrations via a connection's fallback path.
-    sqlx::query("SELECT pg_catalog.set_config('search_path', pg_catalog.quote_ident(current_schema()), true)")
-        .execute(&mut *tx)
-        .await
-        .map_err(execute_error)?;
-    sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtext(current_schema()))")
-        .execute(&mut *tx)
-        .await
-        .map_err(execute_error)?;
-    let actual: Vec<(i32, String, Option<String>)> =
-        sqlx::query_as("SELECT version, name, checksum FROM schema_migrations ORDER BY version")
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(execute_error)?;
-    let base = &bundle.baseline;
-    let expected = std::iter::once((base.version, &base.name, Some(&base.checksum))).chain(
-        bundle
-            .migrations
-            .iter()
-            .map(|m| (m.version, &m.name, Some(&m.checksum))),
-    );
-    if !actual
-        .iter()
-        .map(|(v, name, sum)| (*v, name, sum.as_ref()))
-        .eq(expected)
-    {
-        return Err(MigrationError::Drift(
-            "schema ledger does not match this release; review pending migrations before cutover"
-                .into(),
-        ));
+    verify_ledger(&mut tx, bundle).await?;
+    if lease_index::definition(bundle).is_some() {
+        lease_index::verify(&mut tx).await?;
     }
     tx.commit().await.map_err(execute_error)
+}
+
+/// Check the target before even creating or upgrading the ledger. Older ledgers
+/// may lack a checksum column, so only inspect versions under the migration lock.
+async fn check_bootstrap_state(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    baseline: i32,
+) -> Result<(), MigrationError> {
+    // Include partitioned and foreign tables, views, materialized views and
+    // sequences. An empty ledger's primary-key index is not a business object.
+    let (has_ledger, has_other_relations): (bool, bool) = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE c.relname = 'schema_migrations' AND c.relkind = 'r') > 0,
+                count(*) FILTER (WHERE c.relname <> 'schema_migrations' OR c.relkind <> 'r') > 0
+           FROM pg_catalog.pg_class c
+           JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+          WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'p', 'f', 'v', 'm', 'S')",
+    )
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(execute_error)?;
+    let (has_history, has_baseline): (bool, bool) = if has_ledger {
+        sqlx::query_as(
+            "SELECT EXISTS (SELECT 1 FROM schema_migrations),
+                    EXISTS (SELECT 1 FROM schema_migrations WHERE version = $1)",
+        )
+        .bind(baseline)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(execute_error)?
+    } else {
+        (false, false)
+    };
+    if !has_baseline && (has_history || has_other_relations) {
+        return Err(MigrationError::Drift(format!(
+            "schema_migrations baseline version {baseline} is missing in a non-empty schema. \
+             Verify the restored ledger and schema objects before retrying."
+        )));
+    }
+    Ok(())
+}
+
+/// Prepare only the 0043 index on a verified 0042 schema, without recording
+/// any migrations. The normal migration must still run before cutover.
+pub async fn prepare_lease_index(
+    pool: &PgPoolHandle,
+    bundle: &SchemaMigrationBundle,
+    lock_timeout_ms: u32,
+) -> Result<(), MigrationError> {
+    validate_schema_bundle(bundle)?;
+    let mut conn = locked_session(pool, SchemaLock::Migrate, Some(lock_timeout_ms)).await?;
+    lease_index::prepare(&mut conn, bundle, true).await?;
+    Ok(())
 }
 
 /// Apply every migration this schema has not recorded yet.
@@ -287,9 +324,8 @@ pub async fn check_schema_migrations(
 /// [`load_schema_bundle`]). `now` is the `applied_at` timestamp stamped on rows
 /// written by this run, mirroring the Python migrator's injectable clock.
 ///
-/// The whole attempt runs in one transaction under the same schema-scoped
-/// advisory lock as the Python Host, so two concurrent migrators serialize and
-/// the second one observes the first one's rows.
+/// All ledger writes are atomic. The same schema lock serializes migrators
+/// even across the optional, non-transactional index build.
 pub async fn apply_schema_migrations(
     pool: &PgPoolHandle,
     bundle: &SchemaMigrationBundle,
@@ -307,22 +343,11 @@ pub async fn apply_schema_migrations_with_lock_timeout(
 ) -> Result<MigrationApplyReport, MigrationError> {
     validate_schema_bundle(bundle)?;
 
-    let mut tx = pool
-        .begin_read_write()
-        .await
-        .map_err(|error| MigrationError::Connect(error.to_string()))?;
+    let mut conn = locked_session(pool, SchemaLock::Migrate, lock_timeout_ms).await?;
+    let prepared = lease_index::prepare(&mut conn, bundle, false).await?;
+    let mut tx = conn.begin().await.map_err(execute_error)?;
 
-    if let Some(timeout_ms) = lock_timeout_ms {
-        set_local_lock_timeout(&mut tx, timeout_ms).await?;
-    }
-
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtext(current_schema()))")
-        .execute(&mut *tx)
-        .await
-        .map_err(execute_error)?;
-
-    // Bootstrap the migration ledger first so we can tell a fresh empty schema
-    // from an already-bootstrapped one before running base DDL.
+    check_bootstrap_state(&mut tx, bundle.baseline.version).await?;
     sqlx::raw_sql(&bundle.migration_table_sql)
         .execute(&mut *tx)
         .await
@@ -349,6 +374,8 @@ pub async fn apply_schema_migrations_with_lock_timeout(
             },
         );
     }
+
+    let rekeyed = dev_0033::reconcile(&mut tx, bundle, &mut recorded).await?;
 
     let baseline_recorded = recorded.contains_key(&bundle.baseline.version);
     if !baseline_recorded {
@@ -407,10 +434,14 @@ pub async fn apply_schema_migrations_with_lock_timeout(
             continue;
         }
 
-        sqlx::raw_sql(&migration.sql)
-            .execute(&mut *tx)
-            .await
-            .map_err(execute_error)?;
+        // Even CREATE INDEX IF NOT EXISTS takes a SHARE lock. Never run
+        // that statement again on the prepared upgrade path.
+        if !(prepared && migration.version == lease_index::VERSION) {
+            sqlx::raw_sql(&migration.sql)
+                .execute(&mut *tx)
+                .await
+                .map_err(execute_error)?;
+        }
         sqlx::query(
             "INSERT INTO schema_migrations(version, name, applied_at, checksum) \
              VALUES($1, $2, $3, $4) ON CONFLICT(version) DO NOTHING",
@@ -439,6 +470,15 @@ pub async fn apply_schema_migrations_with_lock_timeout(
             .execute(&mut *tx)
             .await
             .map_err(execute_error)?;
+    }
+
+    if lease_index::definition(bundle).is_some() {
+        lease_index::verify(&mut tx).await?;
+    }
+
+    if rekeyed {
+        // Commit the legacy transition only with a complete canonical ledger.
+        verify_ledger(&mut tx, bundle).await?;
     }
 
     let highest_version: i32 =
@@ -551,5 +591,78 @@ mod tests {
         assert!(message.contains(&migration.version.to_string()));
         assert!(message.contains("stored-checksum"));
         assert!(message.contains(&migration.checksum));
+    }
+
+    #[test]
+    fn wave4_drop_migrations_retain_score_ledger_and_base_replay() {
+        let bundle = sample_bundle();
+        let by_version: BTreeMap<i32, &SchemaMigrationDefinition> =
+            bundle.migrations.iter().map(|m| (m.version, m)).collect();
+
+        let m36 = by_version
+            .get(&36)
+            .expect("migration 36 drop-node-summary-changes");
+        assert_eq!(m36.name, "drop-node-summary-changes");
+        assert!(m36
+            .sql
+            .contains("DROP TABLE IF EXISTS node_summary_changes"));
+
+        let m37 = by_version
+            .get(&37)
+            .expect("migration 37 drop-retired-legacy-tables");
+        assert_eq!(m37.name, "drop-retired-legacy-tables");
+        for tbl in [
+            "failure_evidence",
+            "proposal_attempts",
+            "submission_attempts",
+        ] {
+            assert!(
+                m37.sql.contains(&format!("DROP TABLE IF EXISTS {tbl}")),
+                "migration 37 missing drop for {tbl}"
+            );
+        }
+        assert!(
+            !m37.sql.contains("DROP TABLE IF EXISTS failure_aggregates"),
+            "failure_aggregates is still queried by planner.rs and nodes/overview.rs"
+        );
+
+        let m38 = by_version
+            .get(&38)
+            .expect("migration 38 drop-archived-outbox-and-exploration-tables");
+        assert_eq!(m38.name, "drop-archived-outbox-and-exploration-tables");
+        assert!(m38.sql.contains("capture_verification_result"));
+        for tbl in [
+            "node_event_outbox",
+            "exploration_events",
+            "exploration_grants",
+            "exploration_decisions",
+            "explorations",
+            "exploration_settings",
+        ] {
+            assert!(
+                m38.sql.contains(&format!("DROP TABLE IF EXISTS {tbl}")),
+                "migration 38 missing drop for {tbl}"
+            );
+        }
+        // DEC-07 Option A: strictly retain internal_score_events and its triggers.
+        for ver in [36, 37, 38] {
+            let sql = &by_version[&ver].sql;
+            assert!(
+                !sql.contains("DROP TABLE IF EXISTS internal_score_events")
+                    && !sql.contains("DROP TRIGGER IF EXISTS internal_score_events"),
+                "migration {ver} must retain internal_score_events (DEC-07 Option A)"
+            );
+        }
+        // DEC-38 Option A: historical base DDL remains intact for fresh-DB replay.
+        for base_table in [
+            "CREATE TABLE IF NOT EXISTS node_summary_changes",
+            "CREATE TABLE IF NOT EXISTS proposal_attempts",
+            "CREATE TABLE IF NOT EXISTS exploration_events",
+        ] {
+            assert!(
+                bundle.base_schema.contains(base_table),
+                "base_schema missing historical DDL for fresh-DB replay: {base_table}"
+            );
+        }
     }
 }

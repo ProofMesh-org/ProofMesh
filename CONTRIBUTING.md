@@ -2,9 +2,7 @@
 
 ## 本地开发环境
 
-使用 Python 3.11 或更高版本。在 Python 虚拟环境中从仓库根目录安装项目，
-一并安装 PostgreSQL 驱动 `psycopg` 和开发测试依赖 `pytest`。
-请勿新增第三方运行时依赖。
+使用 Rust 工具链（MSRV `1.88.0`，见 `rust/Cargo.toml`）作为主开发环境，同时保留 Python 3.11+ 与 `pytest` / `psycopg` 用于离线发布与跨仓回归脚本校验。请勿新增第三方 Python 运行时依赖。
 
 ```sh
 python -m pip install -e ".[dev]"
@@ -52,21 +50,23 @@ $env:PROOFMESH_DATABASE_URL = 'postgresql://proofmesh_dev:proofmesh_dev@127.0.0.
 
 ## 测试与接口契约
 
-本地提交前，在仓库根目录执行以下命令，并在 PR 正文记录结果。
+本地提交前，在仓库根目录执行 Rust CI 门禁命令，并在 PR 正文记录结果（完整流程见 [Rust CI](.github/workflows/ci-rust.yml) 与 [主 CI](.github/workflows/ci.yml)）：
 
 ```sh
-python -m pytest -q
+cargo fmt --manifest-path rust/Cargo.toml --all -- --check
+cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings
+cargo test --manifest-path rust/Cargo.toml --workspace
+cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-rust-layers
+cargo test --locked --manifest-path rust/Cargo.toml -p pm-tools --test python_residual
 ```
 
-`pytest-xdist` 是可选的并行测试依赖。安装后可运行 `python -m pytest -q -n 2 --dist loadfile`，
-与 [CI](.github/workflows/ci.yml) 的 Python 测试矩阵使用相同的测试参数。依赖 Lean 4.36.0 和 Lake
-的用例在缺少工具链时会跳过。
+修改 `proofmesh/schema/sql/` 后需重新生成并比对内嵌 Schema 制品（`pm-schema-bundle` 输出须与 `rust/crates/pm-data/src/schema_bundle.json` 一致）；无 Python 环境下的原生 PG16 回归门禁见[原生 PG16 测试](docs/NATIVE_PG_TESTS.md)。Python 侧回归校验可运行 `python -m pytest -q`。
 
 - 调整 MCP 参数、节点状态或证明格式时，同步更新相关测试和[接口契约](docs/INTERFACE_CONTRACT.md)。
 - 测试角色工具目录时，将 `tools/list` 的响应与 `rust/crates/pm-service/src/mcp/catalog.rs` 中的工具集合比对，避免硬编码工具总数。
 - 工具 JSON Schema 遵循 OpenAI / Moonshot / Gemini 兼容子集。每个属性显式声明单一 `type`，
   `enum` 与 `type` 一致，数组须声明带类型的 `items`，`required` 只引用同层属性。新增或修改工具时同步更新
-  `rust/crates/pm-service/tests/mcp_schema_contract.rs`。
+  `rust/crates/pm-service/src/mcp/tool_schema.rs` 与 `rust/crates/pm-service/src/mcp/catalog.rs`，并运行 `cargo test --manifest-path rust/Cargo.toml -p pm-service`。
 
 ## Windows 兼容性
 

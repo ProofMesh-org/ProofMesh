@@ -6,6 +6,7 @@ fn retired_adapter_commands_are_rejected_before_startup() {
         "--dispatch-goldbach",
         "--sync-goldbach",
         "--reconcile-upload",
+        "--replay-events",
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_pm-host"))
             .env_clear()

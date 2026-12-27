@@ -15,6 +15,25 @@ impl<R: AccountAdminRepository> AdminControlService<R> {
         Self { repo }
     }
 
+    pub async fn admin_node(&self, node_id: &str) -> Result<AdminNodeDetail, DomainError> {
+        self.repo
+            .admin_node(node_id)
+            .await
+            .map_err(DataError::into_domain)
+    }
+
+    pub async fn correct_contributor(
+        &self,
+        node_id: &str,
+        actor: &str,
+        input: ContributorCorrection,
+    ) -> Result<ContributorCorrectionResult, DomainError> {
+        self.repo
+            .correct_contributor(node_id, actor, validate_correction(input)?)
+            .await
+            .map_err(DataError::into_domain)
+    }
+
     pub async fn set_maintenance(
         &self,
         enabled: bool,
@@ -133,5 +152,74 @@ impl<R: AccountAdminRepository> AdminControlService<R> {
                 }
                 other => other.into_domain(),
             })
+    }
+}
+
+fn validate_correction(
+    mut input: ContributorCorrection,
+) -> Result<ContributorCorrection, DomainError> {
+    let contributor = input.contributor.trim();
+    let (member, harness) = match contributor.split_once(':') {
+        Some((member, harness)) => (member, Some(harness)),
+        None => (contributor, None),
+    };
+    if contributor.chars().any(char::is_whitespace)
+        || validate_member_id(member).is_err()
+        || harness
+            .is_some_and(|h| h.contains(':') || crate::live::tiers::normalize_harness(h).is_err())
+    {
+        return Err(DomainError::BadRequest("invalid_contributor".into()));
+    }
+    let reason = input.reason.trim();
+    if reason.is_empty() || reason.chars().count() > 1000 || reason.contains('\0') {
+        return Err(DomainError::BadRequest("invalid_reason".into()));
+    }
+    if contains_proofmesh_secret(contributor) || contains_proofmesh_secret(reason) {
+        return Err(DomainError::BadRequest(
+            "submitted data contains a ProofMesh credential".into(),
+        ));
+    }
+    input.contributor = contributor.to_owned();
+    input.reason = reason.to_owned();
+    Ok(input)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn correction(contributor: &str, reason: &str) -> Result<ContributorCorrection, DomainError> {
+        validate_correction(ContributorCorrection {
+            contributor: contributor.into(),
+            reason: reason.into(),
+            expected_contributor: None,
+        })
+    }
+
+    #[test]
+    fn trims_corrections_and_bounds_member_harness_and_reason() {
+        let valid = correction("  Alice:claude  ", "  原样代交\n").unwrap();
+        assert_eq!(valid.contributor, "Alice:claude");
+        assert_eq!(valid.reason, "原样代交");
+        assert!(correction("Alice", &"证".repeat(1000)).is_ok());
+        for invalid in [
+            "",
+            "  ",
+            "a b",
+            "a\tb",
+            "a\0b",
+            ":cli",
+            "a:",
+            "a:b:c",
+            "a:cli 2",
+            "a:\u{200b}",
+        ] {
+            assert!(correction(invalid, "reason").is_err(), "{invalid:?}");
+        }
+        assert!(correction(&"a".repeat(33), "reason").is_err());
+        assert!(correction(&format!("a:{}", "x".repeat(65)), "reason").is_err());
+        for invalid in ["  ", "a\0b", &"证".repeat(1001)] {
+            assert!(correction("Alice", invalid).is_err());
+        }
     }
 }

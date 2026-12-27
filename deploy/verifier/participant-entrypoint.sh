@@ -23,10 +23,27 @@ if [ -z "${PM_VERIFY_PLANS:-}" ]; then
     fi
 
     if [ -z "${PM_VERIFY_PROJECT_REVISION:-}" ]; then
-        PM_VERIFY_PROJECT_REVISION="$(sha256sum /project/lake-manifest.json | awk '{print substr($1, 1, 40)}')"
+        PM_VERIFY_PROJECT_REVISION=""
+        if [ -n "${PROOFMESH_PROJECT_REVISION:-}" ]; then
+            PM_VERIFY_PROJECT_REVISION="${PROOFMESH_PROJECT_REVISION}"
+        elif [ -n "${PROOFMESH_IMAGE_REVISION:-}" ]; then
+            PM_VERIFY_PROJECT_REVISION="${PROOFMESH_IMAGE_REVISION}"
+        elif [ -r /project/.proofmesh-revision ]; then
+            if [ "$(wc -l < /project/.proofmesh-revision)" -gt 1 ]; then
+                echo "ERROR: missing or invalid 40-hex /project/.proofmesh-revision" >&2
+                exit 2
+            fi
+            PM_VERIFY_PROJECT_REVISION="$(cat /project/.proofmesh-revision)"
+        fi
+        if [ "${#PM_VERIFY_PROJECT_REVISION}" -ne 40 ] \
+            || ! printf '%s\n' "${PM_VERIFY_PROJECT_REVISION}" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "ERROR: missing or invalid 40-hex /project/.proofmesh-revision" >&2
+            exit 2
+        fi
         export PM_VERIFY_PROJECT_REVISION
     fi
 
+    export PM_VERIFY_WORKSPACE_LOCK="${PM_VERIFY_WORKSPACE_LOCK:-/tmp/proofmesh-workspace.lock}"
     export PM_VERIFY_LEAN_MEMORY_MB="${PM_VERIFY_LEAN_MEMORY_MB:-8192}"
 fi
 exec /opt/proofmesh/pm-worker "$@"

@@ -7,7 +7,7 @@ use std::fmt;
 use pm_domain::{RuntimeEndpoints, RuntimeInfo, HOST_VERSION, SERVICE_NAME};
 use pm_router::{RouteGroup, TrafficConfig, TrafficMode};
 use pm_service::auth::{StaticMember, StaticTokenConfig};
-use pm_service::live::tiers::{canonical_model_name, TierRules};
+pub(crate) use pm_service::live::tiers::{canonical_model_name, override_pattern, TierRules};
 use serde_json::Value;
 
 use super::{HostConfig, StaticMemberToken};
@@ -70,8 +70,8 @@ pub(crate) fn flag(lookup: &impl Fn(&str) -> Option<String>, key: &str) -> bool 
 /// `PROOFMESH_CAPABILITIES > PROOFMESH_RUST_ROUTES > PROOFMESH_RUST_TAKEOVER`.
 ///
 /// Unset defaults to [`RouteGroup::CORE_READ`] (6 read-only core endpoints) so
-/// a bare startup never exposes write, admin, optional business, or topic
-/// adapter surfaces accidentally.
+/// a bare startup never exposes write, admin, or optional business surfaces
+/// accidentally.
 pub(super) fn resolve_capabilities(
     lookup: &impl Fn(&str) -> Option<String>,
 ) -> Result<BTreeSet<RouteGroup>, String> {
@@ -122,6 +122,27 @@ pub(super) fn resolve_capabilities(
     }
 }
 
+fn is_retired_route_token(token: &str) -> bool {
+    matches!(
+        token,
+        "research-closeout"
+            | "closeout"
+            | "verifiers"
+            | "patrol"
+            | "invites"
+            | "github-device"
+            | "auth-device"
+            | "device"
+            | "goldbach-ops"
+            | "sync-health"
+            | "goldbach-sync"
+            | "reflux-congestion"
+            | "goldbach-reflux"
+            | "task-breaker"
+            | "goldbach-breaker"
+    )
+}
+
 pub(crate) fn parse_capabilities(raw: &str, source: &str) -> Result<BTreeSet<RouteGroup>, String> {
     let raw = raw.trim();
     if raw.eq_ignore_ascii_case("none") {
@@ -142,17 +163,7 @@ pub(crate) fn parse_capabilities(raw: &str, source: &str) -> Result<BTreeSet<Rou
             }
             return Err(format!("invalid {source} {raw:?}; empty capability name"));
         }
-        if matches!(
-            part,
-            "research-closeout"
-                | "closeout"
-                | "verifiers"
-                | "patrol"
-                | "invites"
-                | "github-device"
-                | "auth-device"
-                | "device"
-        ) {
+        if is_retired_route_token(part) {
             tracing::warn!(
                 source,
                 capability = part,
@@ -196,19 +207,9 @@ pub(crate) fn parse_routes(
             }
             return Err(format!("invalid {source} {raw:?}; empty route name"));
         }
-        // A staging host can still have the former research branch's opt-in
-        // setting. Drop only those exact spellings, never enable defaults.
-        if matches!(
-            part,
-            "research-closeout"
-                | "closeout"
-                | "verifiers"
-                | "patrol"
-                | "invites"
-                | "github-device"
-                | "auth-device"
-                | "device"
-        ) {
+        // A staging host can still have a former opt-in setting during rolling
+        // upgrades. Drop only those exact spellings, never enable defaults.
+        if is_retired_route_token(part) {
             tracing::warn!(
                 source,
                 route = part,
@@ -381,84 +382,6 @@ pub(crate) fn parse_python_tokens(
     Ok(members)
 }
 
-/// Mirrors `model_tiers._ALIASES` so override keys resolve like the Python host.
-pub(crate) const TIER_ALIASES: &[(&str, &str)] = &[
-    ("gemini-neon", "gemini-4-neon"),
-    ("big-fat-fish-v4.1-flash", "deepseek-v4.1-flash"),
-    ("k3.1-pro", "kimi-k3.1-pro"),
-    ("tencent-hunyuan-hy", "hy4"),
-    ("hy4-preview", "hy4"),
-    ("deepseek-flash", "deepseek-v4.1-flash"),
-    ("gpt-6.2astra", "gpt-6.2-astra"),
-];
-
-/// Mirrors `model_tiers._normalize_name`: lowercase, collapse whitespace and
-/// underscores, strip gateway prefixes and normalise `claude-x-1.2`.
-pub(crate) fn normalize_model_form(value: &str) -> String {
-    let mut out = String::new();
-    let mut separator = false;
-    for ch in value.trim().to_lowercase().chars() {
-        if ch == '_' || ch.is_whitespace() {
-            separator = true;
-            continue;
-        }
-        if separator {
-            out.push('-');
-        }
-        separator = false;
-        out.push(ch);
-    }
-    for prefix in [
-        "openai/",
-        "codex/",
-        "anthropic/",
-        "google/",
-        "deepseek/",
-        "moonshot/",
-        "minimax/",
-    ] {
-        while let Some(stripped) = out.strip_prefix(prefix) {
-            out = stripped.to_string();
-        }
-    }
-    if separator {
-        out.push('-');
-    }
-    // `claude-sonnet-4.6` -> `claude-sonnet-4-6`; `claude-4.6` stays as-is,
-    // exactly like `model_tiers.canonical_model_name`.
-    if let Some((head, tail)) = out.split_once('.') {
-        let mut parts = head.split('-');
-        if parts.next() == Some("claude") {
-            let family: Vec<&str> = parts.collect();
-            if family.len() == 2
-                && !family[0].is_empty()
-                && family[0].chars().all(|ch| ch.is_ascii_lowercase())
-                && !family[1].is_empty()
-                && family[1].chars().all(|ch| ch.is_ascii_digit())
-                && !tail.is_empty()
-                && tail.chars().all(|ch| ch.is_ascii_digit())
-            {
-                return format!("{head}-{tail}");
-            }
-        }
-    }
-    out
-}
-
-pub(crate) fn apply_tier_alias(name: &str) -> String {
-    TIER_ALIASES
-        .iter()
-        .find(|(key, _)| *key == name)
-        .map(|(_, value)| value.to_string())
-        .unwrap_or_else(|| name.to_string())
-}
-
-/// Mirrors `model_tiers.override_pattern`: canonicalises the key but keeps
-/// effort suffixes, so `deepseek-*-max` keeps matching only that variant.
-pub(crate) fn override_pattern(value: &str) -> String {
-    apply_tier_alias(&normalize_model_form(value))
-}
-
 /// `[a-z0-9*?][a-z0-9.*?+:/-]{0,95}`.
 pub(crate) fn valid_override_pattern(pattern: &str) -> bool {
     let mut chars = pattern.chars();
@@ -490,6 +413,21 @@ pub(crate) fn valid_member_id(value: &str) -> bool {
     chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
 }
 
+pub(super) fn validate_rule(pattern: &str, tier: &str) -> Result<(String, String), &'static str> {
+    let pattern = override_pattern(pattern.trim());
+    let tier = tier.trim();
+    if !matches!(tier, "S" | "A" | "B" | "C") {
+        return Err("tier must be S, A, B or C");
+    }
+    if !valid_override_pattern(&pattern) {
+        return Err("invalid model pattern");
+    }
+    if !pattern.contains(['*', '?']) && canonical_model_name(&pattern) != pattern {
+        return Err("not a canonical model name; drop the effort suffix");
+    }
+    Ok((pattern, tier.to_owned()))
+}
+
 /// `PROOFMESH_RUST_TIER_OVERRIDES` format: `pattern=tier;pattern=tier`.
 ///
 /// Mirrors `model_tiers.validate_tier_overrides`: canonical keys, `S/A/B/C`
@@ -512,31 +450,14 @@ pub(crate) fn parse_tier_rules(
         let (pattern, tier) = entry
             .split_once('=')
             .ok_or_else(|| format!("invalid {source} entry {entry:?}; expected pattern=tier"))?;
-        let pattern = override_pattern(pattern.trim());
-        let tier = tier.trim();
-        if !matches!(tier, "S" | "A" | "B" | "C") {
-            return Err(format!(
-                "invalid {source} entry {entry:?}; tier must be S, A, B or C"
-            ));
-        }
-        if !valid_override_pattern(&pattern) {
-            return Err(format!(
-                "invalid {source} entry {entry:?}; invalid model pattern {pattern:?}"
-            ));
-        }
+        let (pattern, tier) = validate_rule(pattern, tier)
+            .map_err(|error| format!("invalid {source} entry {entry:?}; {error}"))?;
         if rules.iter().any(|(existing, _)| existing == &pattern) {
             return Err(format!(
                 "invalid {source} entry {entry:?}; duplicate model pattern {pattern:?}"
             ));
         }
-        let has_glob = pattern.contains(['*', '?']);
-        if !has_glob && canonical_model_name(&pattern) != pattern {
-            return Err(format!(
-                "invalid {source} entry {entry:?}; {pattern:?} is not a canonical model \
-                 name and would never match; drop the effort suffix"
-            ));
-        }
-        rules.push((pattern, tier.to_string()));
+        rules.push((pattern, tier));
     }
     if rules.is_empty() {
         return Err(format!(
@@ -656,14 +577,17 @@ impl fmt::Debug for HostConfig {
             .field("timeout", &self.timeout)
             .field("traffic", &self.traffic)
             .field("public_live_cache", &self.public_live_cache)
+            .field("private_live_cache", &self.private_live_cache)
             .field("l1_sandbox", &self.l1_sandbox)
             .field("unsafe_host_l1", &self.unsafe_host_l1)
             .field("tier_overrides", &self.tier_overrides)
             .field("member_tier_overrides", &self.member_tier_overrides)
+            .field("tier_file_configured", &self.tier_overrides_file.is_some())
             .field("allow_unwired", &self.allow_unwired)
             .field("metacognition", &self.metacognition)
             .field("client_artifacts_hosted", &self.client_artifacts_hosted)
             .field("installer_origin", &self.installer_origin)
+            .field("installer_channel", &self.installer_channel)
             .field("build_commit", &self.build_commit)
             .field("deployed_at", &self.deployed_at)
             .field("github_login", &self.github_login)
@@ -682,11 +606,17 @@ impl fmt::Debug for HostConfig {
             .field("member_tokens", &self.member_tokens)
             .field("pg_schema", &self.pg_schema)
             .field("pg_max_connections", &self.pg_max_connections)
+            .field("pg_read_max_connections", &self.pg_read_max_connections)
             .field("pg_statement_timeout", &self.pg_statement_timeout)
             .field("backend", &self.backend)
             .field("reclaim_interval", &self.reclaim_interval)
             .field("background_tasks", &self.background_tasks)
             .field("mcp_lease_ttl", &self.mcp_lease_ttl)
+            .field(
+                "lease_reclaim_cooldown_secs",
+                &self.lease_reclaim_cooldown_secs,
+            )
+            .field("dispatch_guard_ttl", &self.dispatch_guard_ttl)
             .field(
                 "max_active_leases_per_member",
                 &self.max_active_leases_per_member,
@@ -701,6 +631,7 @@ impl fmt::Debug for HostConfig {
                     .as_ref()
                     .map(|_| "[REDACTED]"),
             )
+            .field("multi_merge", &self.multi_merge)
             .finish()
     }
 }

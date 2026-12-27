@@ -459,6 +459,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
     ) -> Result<Value, NativeToolError> {
         // Authorize against the stored DB row FIRST before triggering any
         // outbound external verifier poll or state settlement.
+        let started = std::time::Instant::now();
         let stored = self
             .repo
             .get_verification_job(job_id, now)
@@ -468,6 +469,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         authorize_verification_job(session, &stored)?;
         let job = if stored.pending {
             if let Some(verifier) = &self.config.external_verifier {
+                let now = now + started.elapsed().as_secs_f64();
                 verifier.poll_mcp_job(job_id, now).await?.unwrap_or(stored)
             } else {
                 stored

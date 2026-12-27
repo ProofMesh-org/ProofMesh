@@ -1,4 +1,8 @@
-use super::{cluster, conflict, event, DbResult};
+use super::{
+    cluster, conflict, event,
+    runner::{verification, RunnerVerification},
+    DbResult, Failure, ProjectRunnerPreflight,
+};
 use pm_domain::projects::{Claim, NewWork, Source};
 use serde_json::{json, Value};
 use sqlx::PgConnection;
@@ -9,6 +13,7 @@ pub(super) async fn create(
     p: &str,
     actor: &str,
     w: &NewWork,
+    policy: Option<&dyn ProjectRunnerPreflight>,
 ) -> DbResult<Value> {
     // Pause/rebind and admission have a single ordering. Readers of the same
     // binding share this lock; there is no project-wide work queue mutex.
@@ -42,8 +47,8 @@ pub(super) async fn create(
     if version != w.manifest_version {
         return Err(conflict("manifest_changed"));
     }
-    let supported: bool = sqlx::query_scalar(
-        "SELECT (manifest->'work_kinds') ? $4 FROM pm_bench_manifests
+    let (supported, delivery_kinds): (bool, Value) = sqlx::query_as(
+        "SELECT (manifest->'work_kinds') ? $4, manifest->'delivery_kinds' FROM pm_bench_manifests
          WHERE project_id=$1 AND bench_id=$2 AND version=$3",
     )
     .bind(p)
@@ -54,6 +59,11 @@ pub(super) async fn create(
     .await?;
     if !supported {
         return Err(conflict("unsupported_work_kind"));
+    }
+    if let RunnerVerification::Automatic(check) = verification(&w.spec, policy)? {
+        check
+            .check_work(p, &w.spec, &delivery_kinds)
+            .map_err(Failure)?;
     }
     for source in &sources {
         // A reviewed version is terminal. Never trust a source status or
@@ -222,6 +232,9 @@ pub(super) async fn get(db: &mut PgConnection, p: &str, w: &str) -> DbResult<Val
             'holder_id',CASE WHEN w.expires_at>statement_timestamp() THEN w.holder_id END,
             'expires_at',CASE WHEN w.expires_at>statement_timestamp() THEN w.expires_at END,
             'delivery_id',own.delivery_id,
+            'active_dispatch_guard',CASE WHEN g.guard_id IS NOT NULL THEN jsonb_build_object(
+                'guard_id',g.guard_id::text,'delivery_id',g.delivery_id,
+                'acquired_at',g.acquired_at,'expires_at',g.expires_at) END,
             'source',CASE WHEN d.delivery_id IS NOT NULL THEN jsonb_build_object(
                 'project_id',d.project_id,'work_id',d.work_id,'delivery_id',d.delivery_id,
                 'version',d.version,'evidence_level',d.evidence_level,'content_sha256',d.content_sha256,
@@ -246,6 +259,9 @@ pub(super) async fn get(db: &mut PgConnection, p: &str, w: &str) -> DbResult<Val
          LEFT JOIN pm_delivery_verifications src_v ON (src_v.project_id,src_v.delivery_id)=(d.project_id,d.delivery_id)
          LEFT JOIN pm_deliveries own ON (own.project_id,own.work_id,own.version)=(w.project_id,w.work_id,w.version)
          LEFT JOIN pm_delivery_verifications own_v ON (own_v.project_id,own_v.delivery_id)=(own.project_id,own.delivery_id)
+         LEFT JOIN pm_project_dispatch_guards g
+           ON (g.project_id,g.work_id)=(w.project_id,w.work_id)
+          AND g.active AND (g.expires_at IS NULL OR g.expires_at>statement_timestamp())
          WHERE w.project_id=$1 AND w.work_id=$2",
     )
     .bind(p)

@@ -158,3 +158,40 @@ fn history_entry(entry: FailureHistoryEntry, nonce: &str) -> Value {
         "truncated_fields":truncated,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pm_domain::OverviewNegativeCacheRecord;
+
+    #[test]
+    fn retained_counterexample_keeps_exact_counts_and_delimits_peer_text() {
+        let evidence = json!({
+            "instance":"n = 2", "reproduction":"count both", "disposition":"CONFIRMED",
+            "lhs_lower_bound":pm_domain::MAX_COUNT_BOUND, "rhs_upper_bound":1,
+            "review_note":"checked", "reviewed_by":"reviewer"
+        });
+        let entry = FailureHistoryEntry {
+            record: OverviewNegativeCacheRecord {
+                id: 12,
+                version: 3,
+                count_counterexample: Some(evidence.to_string()),
+                ..Default::default()
+            },
+            current_version: 4,
+        };
+        let row = history_entry(entry, "test");
+        assert_eq!(row["id"], 12);
+        assert_eq!(row["is_current_version"], false);
+        let saved = &row["count_counterexample"];
+        for key in ["lhs_lower_bound", "rhs_upper_bound", "disposition"] {
+            assert_eq!(saved[key], evidence[key]);
+        }
+        for key in ["instance", "reproduction", "review_note", "reviewed_by"] {
+            assert_eq!(
+                saved[key],
+                spotlight_untrusted(evidence[key].as_str().unwrap(), "test")
+            );
+        }
+    }
+}

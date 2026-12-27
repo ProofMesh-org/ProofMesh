@@ -26,7 +26,7 @@
 - `auto_accept_on_verify_pass` 只能省略或 `false`；设为 `true` 的清单会被 Host 以 400 拒绝。
 - 复核 `accepted` 只允许后续引用；它不等于证明通过。
 - 项目工作没有 v3 任务身份，与 v3 任务同名也不会取得资格；项目路由由 Rust `pm-router` 本地处理，未启用 `projects` 能力时直接返回 404 `project_route_not_found`。
-- `visibility=public` 只开放只读浏览（项目摘要、详情、工作、交付、复核历史；匿名、未绑定 `pm_web_*` 会话以及非项目成员的具名用户都可读），全部 6 个写接口与回执重放仍要求项目内具名成员与对应角色；`private` 项目对匿名和非成员从列表隐藏，详情与嵌套路径统一返回 404 `project_resource_not_found`。
+- `visibility=public` 只开放只读浏览（项目摘要、详情、工作、交付、复核历史；匿名、未绑定 `pm_web_*` 会话以及非项目成员的具名用户都可读），全部写接口与回执重放仍要求项目内具名成员与对应角色；`private` 项目对匿名和非成员从列表隐藏，详情与嵌套路径统一返回 404 `project_resource_not_found`。
 
 ## 2. 自定义一台研究台（纯配置）
 
@@ -139,7 +139,7 @@ exit=1
 
 ### 2.4 启用路由并绑定研究台
 
-先决条件（见 [PROJECT_WORKBENCHES.md](PROJECT_WORKBENCHES.md) 与 [HOST_CONFIG_REFERENCE.md](HOST_CONFIG_REFERENCE.md)）：数据库已迁移到完整迁移清单（当前主线到 `0020`，其中项目/研究台相关的是 `0016` 与 `0018`；Host 启动前会检查完整迁移清单，先运行 `pm-host --migrate`）；启动 Host 时用 `PROOFMESH_CAPABILITIES` 启用 `projects`，标准控制面写法是 `PROOFMESH_CAPABILITIES=core,projects`（`projects` 属于可选业务模块，必须显式 opt-in；未设置能力变量时默认只开 6 组 `core-read`，项目路径返回 404 `project_route_not_found`）；写操作要求项目内具名成员；准备一个项目内规划者令牌（`$PLANNER_TOKEN`，复核/规划用）和一个作者令牌（`$TOKEN`，认领/交付用，不能与复核者是同一成员）。`planner` 创建项目和工作还需要 `planner_can_create_tasks` 生效（管理员或运行时设置为真）。`public` 项目的只读 GET/HEAD 可匿名、未绑定 `pm_web_*` 会话或非项目成员具名用户访问，但下面的写调用仍带 Bearer 令牌。
+先决条件（见 [PROJECT_WORKBENCHES.md](PROJECT_WORKBENCHES.md) 与 [HOST_CONFIG_REFERENCE.md](HOST_CONFIG_REFERENCE.md)）：运行 `pm-host --migrate` 应用全部迁移（详情见 [PROJECT_WORKBENCHES.md](PROJECT_WORKBENCHES.md)；Host 启动前会检查完整迁移清单）；启动 Host 时用 `PROOFMESH_CAPABILITIES` 启用 `projects`，标准控制面写法是 `PROOFMESH_CAPABILITIES=core,projects`（`projects` 属于可选业务模块，必须显式 opt-in；未设置能力变量时默认只开 6 组 `core-read`，项目路径返回 404 `project_route_not_found`）；写操作要求项目内具名成员；准备一个项目内规划者令牌（`$PLANNER_TOKEN`，复核/规划用）和一个作者令牌（`$TOKEN`，认领/交付用，不能与复核者是同一成员）。`planner` 创建项目和工作还需要 `planner_can_create_tasks` 生效（管理员或运行时设置为真）。`public` 项目的只读 GET/HEAD 可匿名、未绑定 `pm_web_*` 会话或非项目成员具名用户访问，但下面的写调用仍带 Bearer 令牌。
 
 旧变量 `PROOFMESH_RUST_ROUTES` 仍兼容但已弃用：只设旧变量时 Host 在启动日志输出 `WARN` 迁移提示；同时设置 `PROOFMESH_CAPABILITIES` 时旧变量被忽略并告警。优先级与各预设包（`core-read`、`core`、`none` 等）见 [HOST_CONFIG_REFERENCE.md](HOST_CONFIG_REFERENCE.md)。
 
@@ -197,7 +197,7 @@ curl -sS -X POST "$BASE/$PROJECT/work" \
   -H "Authorization: Bearer $PLANNER_TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{"work_id":"probe-1","bench_id":"config-demo","manifest_version":"0.1.0","kind":"config_probe","title":"统计三行中的不同取值","spec":{"rows":[1,1,2]}}'
-# => {"project_id":"config-demo-proj","work_id":"probe-1","bench_id":"config-demo","manifest_version":"0.1.0","source":null}
+# => {"project_id":"config-demo-proj","work_id":"probe-1","bench_id":"config-demo","manifest_version":"0.1.0","source":null,"sources":[]}
 ```
 
 **读工作**（作者；拿到 `work_version` 与 `lease_epoch`，不要猜）：

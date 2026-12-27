@@ -252,8 +252,8 @@ mod tests {
     #[test]
     fn sanitize_origin_allows_clean_http_origins_and_rejects_credentials_and_paths() {
         assert_eq!(
-            sanitize_origin("  https://proofmesh.dwknowledge.cloud/  "),
-            Some("https://proofmesh.dwknowledge.cloud".into())
+            sanitize_origin("  https://proofmesh.atan2.cc/  "),
+            Some("https://proofmesh.atan2.cc".into())
         );
         assert_eq!(
             sanitize_origin("http://127.0.0.1:8788"),

@@ -23,3 +23,6 @@ hex.workspace = true
 sqlx.workspace = true
 tokio = { workspace = true, features = ["io-util", "process"] }
 reqwest = { workspace = true, features = ["blocking", "json"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

@@ -1,4 +1,8 @@
-use super::{conflict, event, forbidden, DbResult};
+use super::{
+    conflict, event, forbidden,
+    runner::{verification, RunnerVerification},
+    DbResult, Failure, ProjectRunnerPreflight,
+};
 use pm_domain::projects::{Decision, Review, Submission};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -10,15 +14,18 @@ pub(super) async fn submit(
     w: &str,
     actor: &str,
     s: &Submission,
+    policy: Option<&dyn ProjectRunnerPreflight>,
 ) -> DbResult<Value> {
     // Serialize attempts on the work row, then read receipts in a new
     // READ COMMITTED statement. This also handles the loser of a network retry.
     let work = sqlx::query(
-        "SELECT w.bench_id,w.manifest_version,
+        "SELECT w.bench_id,w.manifest_version,b.enabled,
+            CASE WHEN w.spec ? 'runner_verification' THEN w.spec END AS runner_spec,
             (m.manifest->'delivery_kinds') ? $3 AS supported,
             m.manifest->'delivery_kinds'->$3->>'auto_verify_capability' AS auto_verify_capability
         FROM pm_work_items w JOIN pm_bench_manifests m
           ON (m.project_id,m.bench_id,m.version)=(w.project_id,w.bench_id,w.manifest_version)
+        JOIN pm_project_benches b ON (b.project_id,b.bench_id)=(w.project_id,w.bench_id)
         WHERE w.project_id=$1 AND w.work_id=$2 FOR UPDATE OF w",
     )
     .bind(p)
@@ -67,6 +74,27 @@ pub(super) async fn submit(
             if changed.rows_affected() != 1 {
                 return Err(conflict("stale_work_or_lease"));
             }
+            let mut capability = work
+                .try_get::<Option<String>, _>("auto_verify_capability")?
+                .filter(|cap| !cap.trim().is_empty());
+            // Only a new submission reaches this point. Any preflight failure
+            // rolls back the lease transition together with the transaction.
+            if let Some(spec) = work.try_get::<Option<Value>, _>("runner_spec")? {
+                match verification(&spec, policy)? {
+                    RunnerVerification::Manual => {
+                        capability = capability.filter(|cap| cap.starts_with("lean4:"));
+                    }
+                    RunnerVerification::Automatic(check) => {
+                        if !work.try_get::<bool, _>("enabled")? {
+                            return Err(conflict("bench_paused"));
+                        }
+                        check
+                            .check_delivery(p, &spec, capability.as_deref(), &s.content)
+                            .map_err(Failure)?;
+                    }
+                    RunnerVerification::Legacy => {}
+                }
+            }
             let id: String = sqlx::query_scalar(
                 "INSERT INTO pm_deliveries
                 (project_id, work_id, author_id, request_id, version, lease_epoch, kind,
@@ -89,10 +117,7 @@ pub(super) async fn submit(
             .await?;
             let bench_id: String = work.try_get("bench_id")?;
             let manifest_version: String = work.try_get("manifest_version")?;
-            if let Some(capability) = work
-                .try_get::<Option<String>, _>("auto_verify_capability")?
-                .filter(|cap| !cap.trim().is_empty())
-            {
+            if let Some(capability) = capability {
                 sqlx::query(
                     "INSERT INTO pm_delivery_verifications (
                         project_id, delivery_id, work_id, work_version,
@@ -211,6 +236,13 @@ pub(super) async fn get(db: &mut PgConnection, p: &str, id: &str) -> DbResult<Va
             'input_fingerprint',d.input_fingerprint,'config_sha256',d.config_sha256,
             'content',d.content,'content_sha256',d.content_sha256,'evidence_level',d.evidence_level,
             'review_status',d.review_status,'reviewer_id',d.reviewer_id,'review_note',d.review_note)
+        || CASE
+            WHEN w.spec->>'runner_verification' = 'manual' AND v.delivery_id IS NULL
+                THEN jsonb_build_object('runner_verification','manual')
+            WHEN w.spec->>'runner_verification' = 'automatic' AND v.capability NOT LIKE 'lean4:%'
+                THEN jsonb_build_object('runner_verification','automatic',
+                    'runner_dispatch_state',v.dispatch_state,'runner_outcome',v.outcome)
+            ELSE '{}'::jsonb END
         FROM pm_deliveries d
         JOIN pm_work_items w USING(project_id,work_id)
         LEFT JOIN pm_delivery_verifications v

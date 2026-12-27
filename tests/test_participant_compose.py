@@ -1,25 +1,160 @@
 import json
 import os
 import re
+import shutil
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 
 import pytest
 
 import yaml
+
+from scripts import e2e_participant
+
+
+def test_production_requires_auto_close():
+    root = Path(__file__).resolve().parents[1]
+    workflow = yaml.load((root / ".github/workflows/production.yml").read_text(), Loader=yaml.BaseLoader)
+    jobs = workflow["jobs"]
+    assert "integration" in jobs["release-gate"]["needs"]
+    step, = (s for s in jobs["integration"]["steps"] if "scripts/e2e_participant.py" in s.get("run", ""))
+    assert "if" not in step and "continue-on-error" not in step
+    script = step["run"]
+    assert "cargo test --locked --manifest-path rust/Cargo.toml -p pm-service" in script
+    assert "--test pg_refinement_keep_child --no-run" in script
+    assert '--auto-close-test "$auto_close_test"' in script and "--verifier-server" in script
+    args = SimpleNamespace(auto_close_test=Path("test-binary"), verifier_server=None)
+    with pytest.raises(ValueError, match="requires --verifier-server"):
+        e2e_participant.run(args, None)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux Actions shell and FIFO")
+@pytest.mark.parametrize("new_image", ["true", "false"])
+@pytest.mark.parametrize(("runner", "arch"), [("X64", "amd64"), ("ARM64", "arm64")])
+@pytest.mark.parametrize(("docker_rc", "cargo_rc"), [(0, 0), (37, 0), (0, 41)])
+def test_production_integration_joins_image_before_lean(tmp_path, new_image, runner, arch, docker_rc, cargo_rc):
+    if not shutil.which("jq"):
+        pytest.skip("jq is required by the integration workflow")
+    root = Path(__file__).resolve().parents[1]
+    workflow = yaml.load((root / ".github/workflows/production.yml").read_text(), Loader=yaml.BaseLoader)
+    steps = workflow["jobs"]["integration"]["steps"]
+    script, = (step["run"] for step in steps if "NEW_IMAGE" in step.get("env", {}))
+    # Run the actual scheduling block after Worker staging. A FIFO requires Docker
+    # and the verifier build to overlap, without relying on any timing margin.
+    script = script[script.index('if [[ "$NEW_IMAGE"'):]
+    (tmp_path / "deploy/production").mkdir(parents=True)
+    (tmp_path / "deploy/production/release.json").write_text(json.dumps({
+        "goldbach_baseline": {"commit": "a" * 40},
+    }))
+    os.mkfifo(tmp_path / "join")
+    stubs = r"""
+set -euo pipefail
+docker() {
+    echo "$1" > operation
+    read -r _ < join
+    touch finished
+    return "$DOCKER_RC"
+}
+cargo() {
+    if [[ "$*" == *"--bin pm-verifier-server"* ]]; then
+        echo ready > join
+        return "$CARGO_RC"
+    elif [[ "$1" == test ]]; then
+        echo '{"reason":"compiler-artifact","target":{"name":"pg_refinement_keep_child"},"profile":{"test":true},"executable":"/bin/true"}'
+    fi
+}
+python() { test -f finished && echo "$*" > exercised; }
+"""
+    result = subprocess.run(
+        ["bash", "-c", stubs + script], cwd=tmp_path, capture_output=True, text=True, timeout=10,
+        env={"PATH": os.environ["PATH"], "RUNNER_ARCH": runner, "arch": arch, "IMAGE": "test:image",
+             "NEW_IMAGE": new_image, "IMAGE_DIGEST": "sha256:" + "f" * 64, "DOCKER_RC": str(docker_rc), "CARGO_RC": str(cargo_rc)},
+    )
+    assert result.returncode == (docker_rc or cargo_rc), result.stderr
+    assert (tmp_path / "operation").read_text().strip() == ("build" if new_image == "true" else "pull")
+    executed = tmp_path / "exercised"
+    if docker_rc or cargo_rc:
+        assert not executed.exists()
+    else:
+        image = "test:image" if new_image == "true" else "test@sha256:" + "f" * 64
+        assert f"--image {image}" in executed.read_text()
+
+
+def test_auto_close_checks_lean_binary_and_project(monkeypatch):
+    release = json.loads((e2e_participant.ROOT / "deploy/production/release.json").read_text())
+    pin = release["goldbach_baseline"]["lean_toolchain"]
+    version = pin.removeprefix("leanprover/lean4:v")
+    monkeypatch.setattr(e2e_participant, "docker", lambda *args: f"Lean (version {version}, fixture)")
+    e2e_participant.check_release_lean("candidate", pin)
+    with pytest.raises(RuntimeError, match="expected"):
+        e2e_participant.check_release_lean("candidate", pin + "0")
+    monkeypatch.setattr(e2e_participant, "docker", lambda *args: f"Lean (version {version}0, fixture)")
+    with pytest.raises(RuntimeError, match="expected"):
+        e2e_participant.check_release_lean("candidate", pin)
+
+
+AUTO_CLOSE_OK = (
+    "\nrunning 1 test\ntest auto_close_through_mcp_and_lean ... ok\n\n"
+    "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 0.42s\n\n"
+)
+
+
+def test_auto_close_requires_exact_ignored_test_and_isolated_services(monkeypatch):
+    def run(command, *, env, **kwargs):
+        assert command[:4] == ["binary", "--ignored", "--exact", "auto_close_through_mcp_and_lean"]
+        assert env == {
+            "PROOFMESH_DATABASE_URL": "test-dsn", "PROOFMESH_REQUIRE_PG_TEST": "1",
+            "PM_VERIFY_URL": "test-url", "PM_VERIFY_SUBMIT_TOKEN": "submit", "PM_VERIFY_RECEIPT_KEY": "receipt",
+        }
+        return subprocess.CompletedProcess(command, 0, stdout=AUTO_CLOSE_OK)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    e2e_participant.exercise_auto_close("binary", "test-dsn", "test-url", "submit", "receipt")
+
+
+@pytest.mark.parametrize("output", [
+    "", AUTO_CLOSE_OK * 2,
+    "running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out\n",
+    AUTO_CLOSE_OK.replace("auto_close_through_mcp_and_lean", "another_test"),
+    AUTO_CLOSE_OK.replace("1 passed", "2 passed"),
+    AUTO_CLOSE_OK.replace("0 failed", "1 failed"),
+    AUTO_CLOSE_OK.replace("0 ignored", "1 ignored"),
+])
+def test_auto_close_rejects_misleading_zero_exit_status(monkeypatch, output):
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout=output))
+    with pytest.raises(RuntimeError, match="exactly one"):
+        e2e_participant.exercise_auto_close("binary", "dsn", "url", "submit", "receipt")
+
+
+def test_auto_close_propagates_test_failure(monkeypatch):
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 101, stdout=AUTO_CLOSE_OK))
+    with pytest.raises(subprocess.CalledProcessError):
+        e2e_participant.exercise_auto_close("binary", "dsn", "url", "submit", "receipt")
+
+
+def test_auto_close_stops_on_stalled_verifier(monkeypatch):
+    def stalled(command, *, timeout, **kwargs):
+        raise subprocess.TimeoutExpired(command, timeout)
+
+    monkeypatch.setattr(subprocess, "run", stalled)
+    with pytest.raises(subprocess.TimeoutExpired):
+        e2e_participant.exercise_auto_close("binary", "dsn", "url", "submit", "receipt")
 
 
 def test_participant_compose_matches_worker():
     root = Path(__file__).resolve().parents[1]
     service = yaml.safe_load((root / "deploy/verifier/compose.yml").read_text())["services"]["verifier"]
     assert service["command"] == ["--service"]
+    assert service["read_only"] is True
     assert service["cap_drop"] == ["ALL"]
     assert service["security_opt"] == ["no-new-privileges:true"]
     assert service["environment"]["PM_VERIFY_URL"].startswith("${PM_VERIFY_URL:?")
     assert service["environment"]["PM_VERIFY_WORKER_TOKEN"].startswith("${PM_VERIFY_WORKER_TOKEN:?")
-    assert service["environment"]["PM_VERIFY_WORKER_ID"].startswith("${PM_VERIFY_WORKER_ID:?")
+    assert service["environment"]["PM_VERIFY_WORKER_ID"] == "${PM_VERIFY_WORKER_ID:-}"
+    assert service["environment"]["PM_VERIFY_WORKSPACE_LOCK"] == "${PM_VERIFY_WORKSPACE_LOCK:-/tmp/proofmesh-workspace.lock}"
     assert "PROOFMESH_TOKEN" not in service["environment"]
     assert "PROOFMESH_URL" not in service["environment"]
     probe = service["healthcheck"]["test"]
@@ -69,8 +204,10 @@ def test_participant_publish_channel_and_permissions():
     assert workflow["permissions"] == {"contents": "read"}
     client = next(step for step in workflow["jobs"]["test"]["steps"]
                   if step.get("with", {}).get("repository") == "ProofMesh-org/proofmesh-client")
-    pins = json.loads((root / "deploy/production/release.json").read_text())
-    assert client["with"]["ref"] == pins["client"]
+    assert re.fullmatch(r"[0-9a-f]{40}", client["with"]["ref"])
+    exercise = next(step for step in workflow["jobs"]["test"]["steps"]
+                    if step.get("name") == "Exercise the DEV installer against the same candidate")
+    assert "scripts/check_dev_compose.py" in exercise["run"]
     assert client["with"]["persist-credentials"] == "false"
     publish = workflow["jobs"]["publish"]
     assert publish["needs"] == ["test", "release-request"]
@@ -621,6 +758,7 @@ def test_participant_publish_reuses_same_lineage_main_image_and_blocks_drift(tmp
 
     # Build a real git repository with the 4 verifier image input files + unrelated doc.
     (repo / "deploy/verifier").mkdir(parents=True)
+    (repo / "deploy/production").mkdir(parents=True)
     (repo / "tests/cross_repo").mkdir(parents=True)
     (repo / "docs").mkdir(parents=True)
     (repo / "worker/amd64").mkdir(parents=True)
@@ -630,6 +768,10 @@ def test_participant_publish_reuses_same_lineage_main_image_and_blocks_drift(tmp
     (repo / "deploy/verifier/Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
     (repo / "deploy/verifier/participant-entrypoint.sh").write_text("#!/bin/sh\nexec true\n", encoding="utf-8")
     (repo / "deploy/verifier/release-tag").write_text(f"{stable_tag}\n", encoding="utf-8")
+    (repo / "deploy/production/release.json").write_text(
+        json.dumps({"goldbach_baseline": {"commit": "c" * 40}}) + "\n",
+        encoding="utf-8",
+    )
     (repo / "tests/cross_repo/workbenches-v1.json").write_text('{"verifier":{"commit":"' + "a" * 40 + '"}}\n', encoding="utf-8")
     (repo / "docs/README.md").write_text("initial\n", encoding="utf-8")
 
@@ -818,3 +960,135 @@ def test_participant_publish_reuses_same_lineage_main_image_and_blocks_drift(tmp
     assert res.returncode == 0, res.stderr + res.stdout
     assert built
     assert f"digest={verified_digest}" in out
+
+
+def test_workflows_never_hardcode_raw_verifier_sha():
+    root = Path(__file__).resolve().parents[1]
+    for wf_path in sorted((root / ".github/workflows").glob("*.yml")):
+        text = wf_path.read_text(encoding="utf-8")
+        assert not re.search(
+            r"repository:\s*ProofMesh-org/ProofMesh-Verifier\b[\s\S]{0,300}?\bref:\s*[0-9a-f]{40}\b",
+            text,
+        ), f"{wf_path.name} hardcodes a raw ProofMesh-Verifier SHA"
+    bom_wf = (root / ".github/workflows/bom-drift.yml").read_text(encoding="utf-8")
+    assert "python3 deploy/production/plan.py --check-bom" in bom_wf
+    assert "cmp deploy/verifier/compose.yml" in bom_wf
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux participant image")
+def test_participant_entrypoint_requires_valid_revision_and_exports_workspace_lock(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    script = (root / "deploy/verifier/participant-entrypoint.sh").read_text(encoding="utf-8")
+    rev_file = tmp_path / ".proofmesh-revision"
+    probe = (
+        script.replace("/opt/proofmesh/pm-worker", '"$TEST_WORKER"')
+        .replace("/project/.proofmesh-revision", str(rev_file))
+    )
+    base_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k
+        not in {
+            "PM_VERIFY_PLANS",
+            "PM_VERIFY_PROJECT_REVISION",
+            "PROOFMESH_PROJECT_REVISION",
+            "PROOFMESH_IMAGE_REVISION",
+            "PM_VERIFY_WORKSPACE_LOCK",
+        }
+    }
+    base_env.update(
+        TEST_WORKER=sys.executable,
+        PM_VERIFY_LEAN_TOOLCHAIN="leanprover/lean4:v4.36.0",
+        PM_VERIFY_LAKE_MANIFEST_SHA256="a" * 64,
+    )
+
+    # Missing revision file fails closed with exit code 2 (never hashes lake-manifest.json).
+    missing = subprocess.run(
+        ["/bin/sh", "-c", probe, "entrypoint", "-c", "print('ok')"],
+        env=base_env,
+        capture_output=True,
+        text=True,
+    )
+    assert missing.returncode == 2
+    assert "missing or invalid 40-hex" in missing.stderr
+
+    # Malformed and multiline revision files or env vars fail closed with exit code 2.
+    valid_rev = "1598e3408e397d4d6598fda18ad796b9ff5eec5b"
+    for bad_text in (
+        "not-a-sha\n",
+        f"{valid_rev}\nevil\n",
+        f"{valid_rev[:20]}\n{valid_rev[20:]}",
+        f"{valid_rev}\n\n",
+    ):
+        rev_file.write_text(bad_text, encoding="utf-8")
+        bad = subprocess.run(
+            ["/bin/sh", "-c", probe, "entrypoint", "-c", "print('ok')"],
+            env=base_env,
+            capture_output=True,
+            text=True,
+        )
+        assert bad.returncode == 2, repr(bad_text)
+
+    bad_env = dict(base_env, PROOFMESH_PROJECT_REVISION=f"{valid_rev}\nevil")
+    bad_env_res = subprocess.run(
+        ["/bin/sh", "-c", probe, "entrypoint", "-c", "print('ok')"],
+        env=bad_env,
+        capture_output=True,
+        text=True,
+    )
+    assert bad_env_res.returncode == 2
+
+    # Valid 40-hex revision file succeeds and exports PM_VERIFY_WORKSPACE_LOCK.
+    rev_file.write_text(valid_rev + "\n", encoding="utf-8")
+    ok = subprocess.run(
+        [
+            "/bin/sh",
+            "-c",
+            probe,
+            "entrypoint",
+            "-c",
+            "import json, os; print(json.dumps({"
+            "'rev': os.environ.get('PM_VERIFY_PROJECT_REVISION'), "
+            "'lock': os.environ.get('PM_VERIFY_WORKSPACE_LOCK')}))",
+        ],
+        env=base_env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert json.loads(ok.stdout.strip()) == {
+        "rev": valid_rev,
+        "lock": "/tmp/proofmesh-workspace.lock",
+    }
+
+@pytest.mark.parametrize("checkout_crlf", [False, True])
+def test_dev_compose_checks_embedded_candidate(tmp_path, checkout_crlf):
+    from zipfile import ZipFile
+    from scripts.check_dev_compose import check_dev_compose
+
+    root = Path(__file__).resolve().parents[1]
+    stable = (root / "deploy/verifier/compose.yml").read_bytes().replace(b"\r\n", b"\n")
+    compose = tmp_path / "compose.yml"
+    compose.write_bytes(stable.replace(b"\n", b"\r\n") if checkout_crlf else stable)
+    revision = "a" * 40
+    candidate = re.sub(
+        rb"participant-v3\.\d+\.\d+",
+        b"participant-v3-dev-" + revision.encode(),
+        stable,
+    )
+    bundle = tmp_path / "client.pyz"
+    cases = (
+        (candidate, True),
+        (stable, False),
+        (candidate + b"\n", False),
+        (candidate.replace(b"\n", b"\r\n"), False),
+        (candidate.replace(b"    init:", b"   init:", 1), False),
+    )
+    for contents, valid in cases:
+        with ZipFile(bundle, "w") as archive:
+            archive.writestr("proofmesh_client/installers/compose.yml", contents)
+        if valid:
+            check_dev_compose(compose, bundle, revision)
+        else:
+            with pytest.raises(ValueError, match="Compose differs"):
+                check_dev_compose(compose, bundle, revision)

@@ -28,13 +28,18 @@ only an immutable, admitted project. The existing full preflight still incurs
 its own compile cost. The timing for the closure stream is not a speedup
 claim for the complete merge.
 
-The Host re-reads the snapshot under task, node and edge locks before either
-success or rejection writes. Contention aborts the transaction for later
-reconciliation. A version, evidence, body, graph or environment change
+Only the single-file path uses this gate. Oversized proofs still follow the
+existing multi-file promotion path. Before either success or rejection the
+Host locks retry state, nodes, edges and the task, then reloads the bounded
+snapshot. A concurrent promotion or stale snapshot cancels the write.
+A version, evidence, body, graph or environment change
 invalidates the old request. A missing or corrupt object fails closed.
 The worker queue applies its existing retries. After three unsuccessful
-closure requests the Host stops reissuing for that generation. Restarting
-the Host resets its in-memory counter but reuses the same request IDs.
+closure requests the Host stops issuing new IDs for that generation.
+The existing task_merge_retries row persists the FULL attempt and next poll
+time across restarts. Closure polling replays deterministic IDs without
+advancing the FULL attempt. Pending jobs wait at least one second, while
+transport failures and exhausted closure requests wait one minute.
 If the Verifier retains all three failed receipts, polling replays those
 failures and no new job is queued. After fixing the cause, a new frozen
 generation (for example a new verification run or a changed baseline)
@@ -47,7 +52,8 @@ Do not enable against an unsupported fleet.
 From the Host root, with Docker's postgres:16 image already present, cached
 Cargo dependencies, Python 3.11+, matching Verifier binaries and Lean 4.36.0,
 run the following. This starts two loopback servers and workers with ephemeral
-credentials and a disposable PostgreSQL container. No existing DB is used.
+credentials and a disposable PostgreSQL container. The workers require
+external isolation or working bubblewrap in auto mode. No existing DB is used.
 
 ```sh
 python3 tests/closure_e2e.py "$VERIFIER_BIN_DIR" "$LEAN_BIN_DIR"
@@ -55,10 +61,14 @@ python3 tests/closure_e2e.py "$VERIFIER_BIN_DIR" "$LEAN_BIN_DIR"
 
 The fixture seeds synthetic successful L1/GLUE rows. The script runs the
 database regressions first, then sets `PM_TEST_CLOSURE_E2E=1` to compile
-the live test alone. Ordinary `--all-features` runs need no live fixture. A single leaf and a diamond with a shared child
+the live tests. Ordinary `--all-features` runs need no live fixture.
+A single leaf and a diamond with a shared child
 each require real Host reconciliation, two HTTP queues, trusted receipts
 and exactly one FULL publication. The script checks for five private
-artifacts so an empty test selection fails. To export a parameterized
+artifacts so an empty test selection fails. It then drives MCP decomposition
+and checks that two fully auto-closed roots produce two additional private
+artifacts and independent FULL rows without changing contributor attribution.
+To export a parameterized
 diamond for the Verifier cache benchmark, use the following.
 
 ```sh

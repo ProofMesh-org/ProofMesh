@@ -88,10 +88,16 @@ pub(super) async fn deliveries(
     query: &ProjectPage,
     pending_only: bool,
 ) -> DbResult<Value> {
+    // A reviewer may explicitly tag a revision. Keep the note out of the
+    // list and match the reserved prefix literally ('_' is a LIKE wildcard).
     let rows = sqlx::query_scalar(
         "SELECT to_jsonb(item) FROM (
             SELECT d.project_id,d.delivery_id,d.work_id,d.version,w.bench_id,w.manifest_version,
                    d.kind,d.author_id,d.review_status,d.evidence_level,d.content_sha256,
+                   CASE WHEN d.review_status='needs_revision'
+                             AND (d.review_note='STATEMENT_FALSE'
+                                  OR starts_with(d.review_note,'STATEMENT_FALSE:'))
+                        THEN 'STATEMENT_FALSE' END AS review_failure_class,
                    d.version=w.version AS is_current,
                    COALESCE(v.verification_status,'unverified')::text AS verification_status
             FROM pm_deliveries d

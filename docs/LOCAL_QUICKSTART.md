@@ -40,7 +40,7 @@ cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin loc
 1. 构建或复用构建输出目录里的 `pm-host`（`target/debug/pm-host` / `pm-host.exe`）；
 2. 在已有/临时 PostgreSQL 16 上生成随机 schema `pm_localup_<32 位小写十六进制>`，以
    `CREATE SCHEMA` 原子创建（遇 `42P06` 重试）并立即登记为本进程 owned，再执行
-   `pm-host --migrate` 应用全部迁移（包含项目/研究台所需的 0016 与 0018 项目可见性迁移；
+   `pm-host --migrate` 应用全部迁移（包含项目/研究台相关的 0016、0018、0023、0024、0028、0031 等迁移；
    最高版本以仓库 `proofmesh/schema/sql/migrations/` 与 `pm-host` 实际输出为准）；
 3. 以 `PROOFMESH_CAPABILITIES=health,projects`（#995 统一路由能力配置）在新启的 `pm-host` 上启动
    独立 Host（随机空闲端口；不设置旧变量 `PROOFMESH_RUST_ROUTES` / `PROOFMESH_RUST_TAKEOVER`；
@@ -169,7 +169,7 @@ rust/target/debug/pm-host --migrate
 | `PROOFMESH_RUST_BACKGROUND_TASKS` | `0` |
 | `PROOFMESH_RUST_BACKEND` | `mock` |
 | `PROOFMESH_RUST_HOST_TOKEN` | `Host-<secret>` |
-| `PROOFMESH_RUST_MEMBER_TOKENS` | `Plan`/`Author`（planner）、`Ada`（prover）、`Worker`（verifier）、`Admin`（admin）各自的令牌 |
+| `PROOFMESH_RUST_MEMBER_TOKENS` | `Plan`/`Author`（planner）、`Ada`（prover）、`Worker`（trusted_verifier）、`Admin`（admin）各自的令牌 |
 | `RUST_LOG` | `warn` |
 
 不设置 `PROOFMESH_RUST_ROUTES` / `PROOFMESH_RUST_TAKEOVER`（#995 起两者仅做兼容解析并输出迁移告警，若同时设置会被 `PROOFMESH_CAPABILITIES` 覆盖）；不配置任何 fallback/兼容上游，也不存在回退陷阱；所有路由都由该 Host 原生处理。

@@ -1,5 +1,8 @@
+mod auth_csrf_ratelimit;
 mod route_matrix;
 mod runtime_bootstrap;
+mod w2_contracts;
+mod w3_contracts;
 use super::*;
 use axum::body::Body;
 use axum::http::{header, HeaderMap, Request, StatusCode};
@@ -219,21 +222,9 @@ impl ReadService for StubService {
         &self,
         _auth: &AuthContext,
         _now: f64,
-        _query: &pm_service::dispatch::DispatchQuery,
+        query: &pm_service::dispatch::DispatchQuery,
     ) -> Result<Value, DomainError> {
-        Ok(json!({"backend": "lean", "queue": []}))
-    }
-
-    async fn sync_health(&self, _auth: &AuthContext) -> Result<Value, DomainError> {
-        Ok(json!({"schema_version": 1}))
-    }
-
-    async fn reflux_congestion(&self, _auth: &AuthContext) -> Result<Value, DomainError> {
-        Ok(json!({"schema_version": 1}))
-    }
-
-    async fn task_breaker(&self, _auth: &AuthContext) -> Result<Value, DomainError> {
-        Ok(json!({"schema_version": 1}))
+        Ok(json!({"backend": "lean", "queue": [], "tags": query.required_tags}))
     }
 }
 
@@ -434,37 +425,13 @@ impl PlannerControlService for StubPlanner {
         }
     }
 
-    async fn goldbach_plan(&self) -> Result<Value, DomainError> {
-        Ok(json!({"mode": "disabled", "candidates": []}))
-    }
-
-    async fn goldbach_gap(
-        &self,
-        _gap: &str,
-        _submit_format: Option<&str>,
-    ) -> Result<Value, DomainError> {
-        Err(DomainError::ServiceUnavailable("stub".into()))
-    }
-
-    async fn goldbach_report(&self, _body: Value) -> Result<Value, DomainError> {
-        Err(DomainError::ServiceUnavailable("stub".into()))
-    }
-
-    async fn goldbach_certificate(
-        &self,
-        _task_id: &str,
-        _download: bool,
-        _viewer: &pm_domain::CertificateViewer,
-    ) -> Result<Value, DomainError> {
-        Err(DomainError::ServiceUnavailable("stub".into()))
-    }
-
-    async fn goldbach_credits(&self, _task_id: &str) -> Result<Value, DomainError> {
-        Err(DomainError::ServiceUnavailable("stub".into()))
-    }
-
-    async fn goldbach_catalogue(&self) -> Result<pm_domain::GoldbachCatalogue, DomainError> {
-        Ok(Default::default())
+    async fn task_credits(&self, _task_id: &str) -> Result<Value, DomainError> {
+        Ok(json!({
+            "primary_model": "unknown",
+            "primary_harness": "unknown",
+            "contributors": [],
+            "attribution_markdown": "",
+        }))
     }
 
     async fn create_task(
@@ -492,6 +459,7 @@ impl PlannerControlService for StubPlanner {
         _actor: &pm_domain::PlannerActor,
         _node_id: &str,
         _guidance: &str,
+        _expected: Option<&pm_domain::GuidanceBaseline>,
     ) -> Result<pm_domain::SetNodeGuidanceResult, DomainError> {
         Err(DomainError::ServiceUnavailable("stub".into()))
     }
@@ -509,9 +477,34 @@ impl PlannerControlService for StubPlanner {
         _actor: &pm_domain::PlannerActor,
         _node_id: &str,
         _reason: &str,
+        _expected_lease_epoch: Option<i32>,
         _now: f64,
     ) -> Result<pm_domain::ForceReleaseNodeResult, DomainError> {
         Err(DomainError::ServiceUnavailable("stub".into()))
+    }
+
+    async fn review_count_counterexample(
+        &self,
+        _actor: &pm_domain::PlannerActor,
+        req: &pm_domain::ReviewCountCounterexampleRequest,
+    ) -> Result<pm_domain::ReviewCountCounterexampleResult, DomainError> {
+        if req.failure_id <= 0 {
+            return Err(DomainError::BadRequest(
+                "failure_id must be a positive integer".into(),
+            ));
+        }
+        Ok(pm_domain::ReviewCountCounterexampleResult {
+            node_id: req.node_id.clone(),
+            version: 1,
+            failure_id: req.failure_id,
+            disposition: if req.confirm {
+                "CONFIRMED"
+            } else {
+                "DISMISSED"
+            }
+            .into(),
+            status: if req.confirm { "NEEDS_REPLAN" } else { "OPEN" }.into(),
+        })
     }
 
     async fn list_replan_proposals(
@@ -696,34 +689,8 @@ impl PlannerControlService for ProposalTestPlanner {
     ) -> Result<AuthContext, DomainError> {
         StubPlanner.authenticate(credentials, now).await
     }
-    async fn goldbach_catalogue(&self) -> Result<pm_domain::GoldbachCatalogue, DomainError> {
-        StubPlanner.goldbach_catalogue().await
-    }
-    async fn goldbach_plan(&self) -> Result<Value, DomainError> {
-        StubPlanner.goldbach_plan().await
-    }
-    async fn goldbach_gap(
-        &self,
-        gap: &str,
-        submit_format: Option<&str>,
-    ) -> Result<Value, DomainError> {
-        StubPlanner.goldbach_gap(gap, submit_format).await
-    }
-    async fn goldbach_report(&self, body: Value) -> Result<Value, DomainError> {
-        StubPlanner.goldbach_report(body).await
-    }
-    async fn goldbach_certificate(
-        &self,
-        task_id: &str,
-        download: bool,
-        viewer: &pm_domain::CertificateViewer,
-    ) -> Result<Value, DomainError> {
-        StubPlanner
-            .goldbach_certificate(task_id, download, viewer)
-            .await
-    }
-    async fn goldbach_credits(&self, task_id: &str) -> Result<Value, DomainError> {
-        StubPlanner.goldbach_credits(task_id).await
+    async fn task_credits(&self, task_id: &str) -> Result<Value, DomainError> {
+        StubPlanner.task_credits(task_id).await
     }
     async fn create_task(
         &self,
@@ -747,9 +714,10 @@ impl PlannerControlService for ProposalTestPlanner {
         actor: &pm_domain::PlannerActor,
         node_id: &str,
         guidance: &str,
+        expected: Option<&pm_domain::GuidanceBaseline>,
     ) -> Result<pm_domain::SetNodeGuidanceResult, DomainError> {
         StubPlanner
-            .set_node_guidance(actor, node_id, guidance)
+            .set_node_guidance(actor, node_id, guidance, expected)
             .await
     }
     async fn set_node_routing(
@@ -764,11 +732,19 @@ impl PlannerControlService for ProposalTestPlanner {
         actor: &pm_domain::PlannerActor,
         node_id: &str,
         reason: &str,
+        expected_lease_epoch: Option<i32>,
         now: f64,
     ) -> Result<pm_domain::ForceReleaseNodeResult, DomainError> {
         StubPlanner
-            .force_release_node(actor, node_id, reason, now)
+            .force_release_node(actor, node_id, reason, expected_lease_epoch, now)
             .await
+    }
+    async fn review_count_counterexample(
+        &self,
+        actor: &pm_domain::PlannerActor,
+        req: &pm_domain::ReviewCountCounterexampleRequest,
+    ) -> Result<pm_domain::ReviewCountCounterexampleResult, DomainError> {
+        StubPlanner.review_count_counterexample(actor, req).await
     }
     async fn list_replan_proposals(
         &self,
@@ -806,6 +782,16 @@ impl PlannerControlService for ProposalTestPlanner {
         review_note: &str,
         _now: f64,
     ) -> Result<Value, DomainError> {
+        if proposal_id == "rp_pending" {
+            return Ok(json!({
+                "ok": false,
+                "pending": true,
+                "retryable": true,
+                "request_id": "pmreplan-test",
+                "error_code": "REPLAN_VERIFICATION_PENDING",
+                "retry_after_seconds": 3
+            }));
+        }
         if proposal_id == "rp_bad_glue" {
             return Ok(json!({
                 "ok": false,
@@ -902,6 +888,21 @@ async fn task_proposals_list_and_review_http_contract() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(json(&body)["proposal_status"], "APPROVED");
 
+    // Never report approval before commit, or mistake pending for rejection.
+    let (status, headers, body) = call(
+        app.clone(),
+        post_json(
+            "/api/tasks/T-1/proposals/rp_pending/review",
+            Some("named-planner"),
+            json!({"decision": "approve"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(headers["retry-after"], "3");
+    assert_eq!(json(&body)["request_id"], "pmreplan-test");
+    assert_eq!(json(&body)["retryable"], true);
+
     // Planner approve with Lean rejection (`ok: false`) -> 422
     let (status, _, body) = call(
         app.clone(),
@@ -952,4 +953,42 @@ async fn task_proposals_list_and_review_http_contract() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(json(&body)["status"], "REJECTED");
+}
+
+#[tokio::test]
+async fn dispatch_queue_collects_only_repeated_tag_keys() {
+    let app = build_router(state_with(&[RouteGroup::ClusterLive]));
+    for (query, tags) in [
+        ("required_tags=Mathlib", json!(["Mathlib"])),
+        (
+            "required_tags=alpha&limit=1&required_tags=%20beta%20",
+            json!(["alpha", "beta"]),
+        ),
+    ] {
+        let uri = format!("/api/dispatch/queue?{query}");
+        let (status, _, body) = call(app.clone(), request_with_token(&uri, "member")).await;
+        assert_eq!(status, StatusCode::OK, "{query}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap()["tags"],
+            tags
+        );
+    }
+    for query in ["required_tags=%20", "limit=1&limit=2", "unexpected=x"] {
+        let uri = format!("/api/dispatch/queue?{query}");
+        let (status, _, _) = call(app.clone(), request_with_token(&uri, "member")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}");
+    }
+}
+
+#[tokio::test]
+async fn verifier_only_token_is_forbidden_on_agent_notices_but_allowed_on_site_notices() {
+    let app = build_router(state_with(&[RouteGroup::SiteNotices]));
+    let (status, _, _) = call(app.clone(), request_with_token("/api/notices", "verifier")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, _, _) = call(app.clone(), request_with_token("/api/notices", "member")).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _, _) = call(app, request_with_token("/api/site-notices", "verifier")).await;
+    assert_eq!(status, StatusCode::OK);
 }

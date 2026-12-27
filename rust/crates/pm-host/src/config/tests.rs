@@ -129,6 +129,13 @@ fn retired_routes_do_not_change_the_configured_takeover_set() {
             "github-device",
             "auth-device",
             "device",
+            "goldbach-ops",
+            "sync-health",
+            "goldbach-sync",
+            "reflux-congestion",
+            "goldbach-reflux",
+            "task-breaker",
+            "goldbach-breaker",
         ] {
             let routes = format!("health, {old}, runtime,live, {old},");
             assert_eq!(
@@ -193,6 +200,7 @@ fn retired_env_vars_are_ignored_for_rolling_upgrade() {
         "PROOFMESH_RUST_WORKER_STALE_SECS" => Some("90".to_owned()),
         "PROOFMESH_RUST_JOB_LEASE_TTL_SECS" => Some("60".to_owned()),
         "PROOFMESH_RUST_NATIVE_VERIFICATION" => Some("1".to_owned()),
+        "PROOFMESH_EVENT_CONSUMER" => Some("1".to_owned()),
         _ => None,
     })
     .expect(
@@ -249,13 +257,34 @@ fn minimal_startup_defaults_to_core_read_without_exposing_write_routes() {
         RouteGroup::ProverAgents,
         RouteGroup::AdminControl,
         RouteGroup::Projects,
-        RouteGroup::SyncHealth,
-        RouteGroup::RefluxCongestion,
-        RouteGroup::TaskBreaker,
     ] {
         assert!(
             !cfg.routes.contains(&restricted),
             "minimal startup must not enable {restricted}"
+        );
+    }
+}
+
+#[test]
+fn postgres_read_pool_configuration_parses_shared_and_isolated_modes() {
+    let load = |read_max: Option<&str>| {
+        HostConfig::from_lookup(|key| match key {
+            "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+            "PROOFMESH_RUST_PG_READ_MAX_CONNECTIONS" => read_max.map(str::to_owned),
+            _ => None,
+        })
+    };
+
+    assert_eq!(load(None).unwrap().pg_read_max_connections, None);
+    assert_eq!(load(Some("")).unwrap().pg_read_max_connections, None);
+    assert_eq!(load(Some("0")).unwrap().pg_read_max_connections, None);
+    assert_eq!(load(Some("8")).unwrap().pg_read_max_connections, Some(8));
+    assert_eq!(load(Some("64")).unwrap().pg_read_max_connections, Some(64));
+
+    for value in ["-1", "65", "abc"] {
+        assert!(
+            load(Some(value)).is_err(),
+            "invalid read pool size {value:?} must fail startup"
         );
     }
 }
@@ -295,10 +324,11 @@ fn capabilities_bundles_and_opt_in_composition() {
     expected_projects.insert(RouteGroup::Projects);
     assert_eq!(with_projects.routes, expected_projects);
 
-    let with_goldbach_ops = load("core-read,goldbach-ops").unwrap();
-    let mut expected_ops: BTreeSet<RouteGroup> = RouteGroup::CORE_READ.into_iter().collect();
-    expected_ops.extend(RouteGroup::GOLDBACH_OPS);
-    assert_eq!(with_goldbach_ops.routes, expected_ops);
+    let with_retired_goldbach_ops = load("core-read,goldbach-ops").unwrap();
+    assert_eq!(
+        with_retired_goldbach_ops.routes,
+        RouteGroup::CORE_READ.into_iter().collect::<BTreeSet<_>>()
+    );
 
     let none = load("none").unwrap();
     assert!(none.routes.is_empty());
@@ -362,6 +392,9 @@ fn host_config_debug_redacts_all_sensitive_values() {
     let verify_receipt_secret = "pm-verify-receipt-secret-fedcba9876543210";
     let verify_fallback_secret = "pm-verify-fallback-secret-1122334455667788";
     let quarantine_secret = "pm-quarantine-secret-99887766554433221100";
+    let multi_merge_token = "pm-multi-merge-token-1234567890abcdef1234";
+    let multi_merge_receipt_key = "pm-multi-merge-receipt-key-abcdef0123456789";
+    let multi_merge_fallback_key = "pm-multi-merge-fallback-key-9876543210fedcba";
 
     let cfg = HostConfig::from_lookup(|key| match key {
         "PROOFMESH_DATABASE_URL" => Some(format!(
@@ -380,6 +413,9 @@ fn host_config_debug_redacts_all_sensitive_values() {
         "PM_VERIFY_RECEIPT_FALLBACK_KEYS" => Some(verify_fallback_secret.into()),
         "PM_VERIFY_WORKER_ID" => Some("*".into()),
         "PM_VERIFY_QUARANTINE_TOKEN" => Some(quarantine_secret.into()),
+        "PM_MULTI_MERGE_TOKEN" => Some(multi_merge_token.into()),
+        "PM_MULTI_MERGE_RECEIPT_KEY" => Some(multi_merge_receipt_key.into()),
+        "PM_MULTI_MERGE_FALLBACK_RECEIPT_KEYS" => Some(multi_merge_fallback_key.into()),
         _ => None,
     })
     .unwrap();
@@ -400,6 +436,9 @@ fn host_config_debug_redacts_all_sensitive_values() {
             verify_receipt_secret,
             verify_fallback_secret,
             quarantine_secret,
+            multi_merge_token,
+            multi_merge_receipt_key,
+            multi_merge_fallback_key,
         ] {
             assert!(
                 !rendered.contains(secret),
@@ -434,7 +473,7 @@ fn release_metadata_env_vars_and_release_file_sanitize_and_respect_precedence() 
     let from_file = HostConfig::from_lookup(|key| match key {
         "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
         "PROOFMESH_RELEASE_FILE" => Some(kv_file.to_str().unwrap().into()),
-        "PROOFMESH_INSTALLER_ORIGIN" => Some("https://proofmesh.dwknowledge.cloud/".into()),
+        "PROOFMESH_INSTALLER_ORIGIN" => Some("https://proofmesh.atan2.cc/".into()),
         _ => None,
     })
     .unwrap();
@@ -448,7 +487,7 @@ fn release_metadata_env_vars_and_release_file_sanitize_and_respect_precedence() 
     );
     assert_eq!(
         from_file.installer_origin.as_deref(),
-        Some("https://proofmesh.dwknowledge.cloud")
+        Some("https://proofmesh.atan2.cc")
     );
 
     // Explicit env vars override PROOFMESH_RELEASE_FILE.
@@ -661,6 +700,44 @@ fn external_verifier_config_defaults_off_and_fails_closed_on_partial_or_invalid_
     })
     .is_err());
 
+    // Wildcard worker_id (`*`) requires a quarantine token (fail-closed),
+    // accepts deprecated PM_VERIFY_HOST_CALLBACK_TOKEN alias, and fails closed
+    // when both env vars are set with differing values.
+    assert!(HostConfig::from_lookup(|key| match key {
+        "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+        "PM_VERIFY_URL" => Some("http://127.0.0.1:8791".into()),
+        "PM_VERIFY_SUBMIT_TOKEN" => Some("submit-secret-0123456789abcdef012345".into()),
+        "PM_VERIFY_RECEIPT_KEY" => Some("receipt-secret-0123456789abcdef01234".into()),
+        "PM_VERIFY_WORKER_ID" => Some("*".into()),
+        _ => None,
+    })
+    .is_err());
+    let alias_cfg = HostConfig::from_lookup(|key| match key {
+        "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+        "PM_VERIFY_URL" => Some("http://127.0.0.1:8791".into()),
+        "PM_VERIFY_SUBMIT_TOKEN" => Some("submit-secret-0123456789abcdef012345".into()),
+        "PM_VERIFY_RECEIPT_KEY" => Some("receipt-secret-0123456789abcdef01234".into()),
+        "PM_VERIFY_WORKER_ID" => Some("*".into()),
+        "PM_VERIFY_HOST_CALLBACK_TOKEN" => Some("quarantine-secret-0123456789abcdef01".into()),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(
+        alias_cfg.verifier_quarantine_token.as_deref(),
+        Some("quarantine-secret-0123456789abcdef01")
+    );
+    assert!(HostConfig::from_lookup(|key| match key {
+        "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+        "PM_VERIFY_URL" => Some("http://127.0.0.1:8791".into()),
+        "PM_VERIFY_SUBMIT_TOKEN" => Some("submit-secret-0123456789abcdef012345".into()),
+        "PM_VERIFY_RECEIPT_KEY" => Some("receipt-secret-0123456789abcdef01234".into()),
+        "PM_VERIFY_WORKER_ID" => Some("*".into()),
+        "PM_VERIFY_QUARANTINE_TOKEN" => Some("quarantine-secret-0123456789abcdef01".into()),
+        "PM_VERIFY_HOST_CALLBACK_TOKEN" => Some("different-secret-0123456789abcdef012".into()),
+        _ => None,
+    })
+    .is_err());
+
     // Valid full unified L1 pool (wildcard worker_id + same-host plans + quarantine token) parses cleanly.
     let full = HostConfig::from_lookup(|key| match key {
         "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
@@ -821,4 +898,227 @@ fn required_modules_configuration_is_validated_and_scoped() {
         ("PM_VERIFY_REQUIRED_MODULES", "Lib.A"),
     ]))
     .is_err());
+}
+
+#[test]
+fn dispatch_guard_ttl_env_parsing_supports_default_manual_override_and_bounds() {
+    let parse = |raw: Option<&str>| {
+        HostConfig::from_lookup(|key| match key {
+            "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+            "PROOFMESH_RUST_DISPATCH_GUARD_TTL_SECS" => raw.map(str::to_owned),
+            _ => None,
+        })
+    };
+
+    assert_eq!(
+        parse(None).unwrap().dispatch_guard_ttl,
+        Some(Duration::from_secs(1800))
+    );
+    assert_eq!(
+        parse(Some("   ")).unwrap().dispatch_guard_ttl,
+        Some(Duration::from_secs(1800))
+    );
+    assert_eq!(parse(Some("0")).unwrap().dispatch_guard_ttl, None);
+    assert_eq!(
+        parse(Some("60")).unwrap().dispatch_guard_ttl,
+        Some(Duration::from_secs(60))
+    );
+    assert_eq!(
+        parse(Some("86400")).unwrap().dispatch_guard_ttl,
+        Some(Duration::from_secs(86_400))
+    );
+    for invalid in ["1", "59", "86401", "-1", "abc"] {
+        assert!(
+            parse(Some(invalid)).is_err(),
+            "expected invalid PROOFMESH_RUST_DISPATCH_GUARD_TTL_SECS={invalid:?} to fail"
+        );
+    }
+}
+
+#[test]
+fn private_live_cache_env_var_defaults_parses_and_validates() {
+    let parse = |public: Option<&str>, private: Option<&str>| {
+        HostConfig::from_lookup(|key| match key {
+            "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+            "PROOFMESH_RUST_PUBLIC_LIVE_CACHE_SECS" => public.map(str::to_owned),
+            "PROOFMESH_RUST_PRIVATE_LIVE_CACHE_SECS" => private.map(str::to_owned),
+            _ => None,
+        })
+    };
+
+    // Unset inherits min(public_live_cache, 2s) for backward compatibility.
+    assert_eq!(
+        parse(None, None).unwrap().private_live_cache,
+        Duration::from_secs(2)
+    );
+    assert_eq!(
+        parse(Some("0"), None).unwrap().private_live_cache,
+        Duration::ZERO
+    );
+    assert_eq!(
+        parse(Some("1"), None).unwrap().private_live_cache,
+        Duration::from_secs(1)
+    );
+    assert_eq!(
+        parse(Some("10"), None).unwrap().private_live_cache,
+        Duration::from_secs(2)
+    );
+    assert_eq!(
+        parse(Some("10"), Some("   ")).unwrap().private_live_cache,
+        Duration::from_secs(2)
+    );
+
+    // Explicit value overrides the 2s cap independently of public_live_cache.
+    assert_eq!(
+        parse(Some("2"), Some("7.5")).unwrap().private_live_cache,
+        Duration::from_millis(7500)
+    );
+    assert_eq!(
+        parse(Some("10"), Some("0")).unwrap().private_live_cache,
+        Duration::ZERO
+    );
+    assert_eq!(
+        parse(Some("2"), Some("3600")).unwrap().private_live_cache,
+        Duration::from_secs(3600)
+    );
+
+    for invalid in ["-0.1", "3600.1", "NaN", "inf", "abc"] {
+        let err = parse(None, Some(invalid)).unwrap_err();
+        assert!(
+            err.contains("PROOFMESH_RUST_PRIVATE_LIVE_CACHE_SECS"),
+            "unexpected error for {invalid:?}: {err}"
+        );
+    }
+}
+
+#[test]
+fn multi_merge_env_vars_parse_validate_and_reject_weak_or_reused_secrets() {
+    let valid_token = "mm-bearer-token-0123456789abcdef0123";
+    let valid_key = "mm-receipt-key-fedcba98765432109876";
+    let valid_fallback = "mm-fallback-key-11223344556677889900";
+
+    // Unset leaves multi_merge disabled (None).
+    let none = HostConfig::from_lookup(|key| match key {
+        "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+        _ => None,
+    })
+    .unwrap();
+    assert!(none.multi_merge.is_none());
+
+    // Valid pair + fallback parses cleanly.
+    let ok = HostConfig::from_lookup(|key| match key {
+        "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+        "PM_MULTI_MERGE_TOKEN" => Some(valid_token.into()),
+        "PM_MULTI_MERGE_RECEIPT_KEY" => Some(valid_key.into()),
+        "PM_MULTI_MERGE_FALLBACK_RECEIPT_KEYS" => Some(format!(" {valid_fallback} , ")),
+        _ => None,
+    })
+    .unwrap();
+    let mm = ok.multi_merge.expect("multi_merge config");
+    assert_eq!(mm.auth_token, valid_token);
+    assert_eq!(mm.receipt_key, valid_key);
+    assert_eq!(mm.fallback_receipt_keys, vec![valid_fallback.to_owned()]);
+
+    // Partial configuration must fail closed.
+    let partial = HostConfig::from_lookup(|key| match key {
+        "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+        "PM_MULTI_MERGE_TOKEN" => Some(valid_token.into()),
+        _ => None,
+    });
+    assert!(partial.is_err());
+
+    // Short (< 32 chars) secrets must be rejected.
+    let weak = HostConfig::from_lookup(|key| match key {
+        "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+        "PM_MULTI_MERGE_TOKEN" => Some("too-short-token".into()),
+        "PM_MULTI_MERGE_RECEIPT_KEY" => Some(valid_key.into()),
+        _ => None,
+    });
+    assert!(weak.is_err());
+
+    // Reusing token as receipt key must be rejected.
+    let same = HostConfig::from_lookup(|key| match key {
+        "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+        "PM_MULTI_MERGE_TOKEN" => Some(valid_token.into()),
+        "PM_MULTI_MERGE_RECEIPT_KEY" => Some(valid_token.into()),
+        _ => None,
+    });
+    assert!(same.is_err());
+
+    // Reusing PM_VERIFY_RECEIPT_KEY as PM_MULTI_MERGE_RECEIPT_KEY must be rejected.
+    let cross_reused = HostConfig::from_lookup(|key| match key {
+        "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+        "PM_VERIFY_URL" => Some("http://127.0.0.1:8791".into()),
+        "PM_VERIFY_SUBMIT_TOKEN" => Some("verify-submit-0123456789abcdef012345".into()),
+        "PM_VERIFY_RECEIPT_KEY" => Some(valid_key.into()),
+        "PM_VERIFY_WORKER_ID" => Some("trusted-worker-1".into()),
+        "PM_MULTI_MERGE_TOKEN" => Some(valid_token.into()),
+        "PM_MULTI_MERGE_RECEIPT_KEY" => Some(valid_key.into()),
+        _ => None,
+    });
+    assert!(cross_reused.is_err());
+}
+
+#[test]
+fn installer_metadata_uses_explicit_channel_and_staging_build_origin() {
+    let staging = Some("https://staging.example.invalid");
+    assert_eq!(
+        resolve_installer_metadata(None, None, staging).unwrap(),
+        (
+            Some("https://staging.example.invalid".into()),
+            Some("dev".into())
+        )
+    );
+    assert!(
+        resolve_installer_metadata(Some("https://old.example.invalid".into()), None, staging)
+            .is_err()
+    );
+    assert!(resolve_installer_metadata(None, Some("stable".into()), staging).is_err());
+    assert_eq!(
+        resolve_installer_metadata(
+            Some("https://staging.example.invalid/".into()),
+            Some("dev".into()),
+            staging
+        )
+        .unwrap(),
+        resolve_installer_metadata(None, None, staging).unwrap()
+    );
+    assert_eq!(
+        resolve_installer_metadata(
+            Some("http://local.example:8787".into()),
+            Some("stable".into()),
+            None
+        )
+        .unwrap(),
+        (
+            Some("http://local.example:8787".into()),
+            Some("stable".into())
+        )
+    );
+    assert_eq!(
+        resolve_installer_metadata(None, None, None).unwrap(),
+        (None, None)
+    );
+    assert!(resolve_installer_metadata(None, Some("unknown".into()), None).is_err());
+}
+
+#[test]
+fn lease_reclaim_cooldown_defaults_to_five_minutes_and_accepts_zero() {
+    let parse = |value: Option<&str>| {
+        HostConfig::from_lookup(|key| match key {
+            "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+            "PROOFMESH_RUST_HOST_TOKEN" => Some("host-key".into()),
+            "PROOFMESH_RUST_LEASE_RECLAIM_COOLDOWN_SECS" => value.map(str::to_owned),
+            _ => None,
+        })
+        .map(|config| config.lease_reclaim_cooldown_secs)
+    };
+    assert_eq!(parse(None).unwrap(), 300);
+    assert_eq!(parse(Some("0")).unwrap(), 0);
+    assert_eq!(parse(Some(" 75 ")).unwrap(), 75);
+    for value in ["-1", "0.5", "4294967296", "NaN", ""] {
+        assert!(parse(Some(value))
+            .unwrap_err()
+            .contains("LEASE_RECLAIM_COOLDOWN"));
+    }
 }

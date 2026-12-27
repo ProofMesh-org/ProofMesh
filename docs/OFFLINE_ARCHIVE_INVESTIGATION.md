@@ -26,10 +26,21 @@ pm-archive-inspect --node host=/snapshots/host --node worker=/snapshots/worker \
 
 UTC accepts Unix milliseconds or UTC ISO dates `YYYY-MM-DDTHH:MM:SS[.sss]Z` (1970 onward). The inspector does not modify input, truncate incomplete rows, acquire writer locks or export raw rejected text. Standalone JSONL uses the same newline-commit boundary as archive segments.
 
-## 25-hour synthetic exercise
+## Built-in latency, flap, and anomaly flags
 
-`cargo test --locked --manifest-path rust/Cargo.toml -p pm-tools --test archive_inspect` invokes the production CLI on temporary fixtures. A complete series has 1,500 minute markers, 25 numbered segments and 1,440 unique IDs in the last 24 hours (exit 0). Removing segment 10 drops 60 expected IDs; replaying a retained event through the emergency reserve adds one duplicate. An invalid line, unknown schema and torn tail add one finding each. The CLI reports 1,380 unique IDs, the exact 60 missing IDs, gap `[10,10]`, and exits 3. The same suite verifies a missing volume (4) and zero matches (1). Files are local and the binary contains no network client. These fixtures exercise the F1/F2 record contract; no staging run or production outbox delivery is implied.
+`pm-archive-inspect` integrates the former checkpoint waterfall and anomaly analysis flags directly (`pm-archive-inspect --help`):
 
-## Legacy comparison and rollback
+- `--format json|text` (defaults to `json`).
+- `--stage-stats`, `--state-flaps`, `--anomalies`, and `--waterfall-by request_id|job_id|node_id|task_id|submission_id|outbox_key` (optionally with `--only-anomalies`).
+- `--fail-on-critical`: enables anomaly checks and exits `2` when critical findings are present (or `3` for an unknown verdict on matching input).
 
-The old `scripts/checkpoint_inspector.py` requires repeatable `--file`, defaults `--trace-by` to `request_id` (also accepts job/node/task/submission/outbox), and uses `--trace-id` to filter grouped waterfalls. `--only-anomalies`, `--max-waterfalls` and `--json-out` control reporting. P0/P1 findings, broken hops or state flaps yield exit 2; normal completion yields 0. These severity codes differ from archive integrity codes. Keep this reader for historical anomaly/latency analysis. On `contracts/events/legacy.jsonl` both tools match one `task-1` record and exit 0; the original reports `worker.heartbeat.send`, 3.5 ms, while F1 maps it to `legacy.checkpoint`, integer duration 4 ms, with unknown storage time. Repeat either query on an immutable export to compare.
+On `contracts/events/legacy.jsonl`, `pm-archive-inspect --file legacy=contracts/events/legacy.jsonl --task-id task-1 --format json` maps the `pm.checkpoint.v1` record to `legacy.checkpoint` with integer duration (`4` ms) and `stored_ms: null` (ordering by `source_ms`), exiting `0`.
+
+## Contract and capacity tests
+
+Run from the repository root (`pm-tools` retired its legacy archive-inspection integration suite in `#1043`; see [NATIVE_PG_TESTS.md](NATIVE_PG_TESTS.md#retired-transition-harness-1043)):
+
+```sh
+cargo test --locked --manifest-path rust/Cargo.toml -p pm-host archive
+cargo test --locked --manifest-path rust/Cargo.toml -p pm-domain checkpoint
+```

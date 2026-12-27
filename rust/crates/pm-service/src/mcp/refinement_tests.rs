@@ -1,5 +1,6 @@
 use super::*;
 use crate::auth::AuthContext;
+use pm_domain::ChildNodeSpec;
 use std::collections::BTreeSet;
 
 fn children(ids: &[&str]) -> Vec<ChildNodeSpec> {

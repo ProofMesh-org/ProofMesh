@@ -1,8 +1,9 @@
 name: Workbench Cross-Repo E2E (#886 P0-E)
 on:
   pull_request:
-    branches: [dev]
+    branches: [dev, main]
     paths:
+      - 'contracts/verifier-lanes-v1.json'
       - 'scripts/e2e_project_workbenches.py'
       - 'scripts/e2e_verifier_lanes.py'
       - 'deploy/lean4-delivery.example.json'
@@ -22,10 +23,11 @@ on:
       - 'rust/crates/pm-host/tests/fixtures/bench-*.json'
       - '.github/workflows/workbench-cross-repo.yml'
   push:
-    branches: [dev]
+    branches: [dev, main]
     paths:
       - 'tests/test_cross_repo_pin.py'
       - 'rust/crates/pm-host/tests/fixtures/bench-*.json'
+      - 'contracts/verifier-lanes-v1.json'
       - 'scripts/e2e_project_workbenches.py'
       - 'scripts/e2e_verifier_lanes.py'
       - 'deploy/lean4-delivery.example.json'
@@ -57,25 +59,24 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: 0
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          persist-credentials: false
-      # Test the paired change separately. The worker release pin stays in workbenches-v1.json.
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          repository: ProofMesh-org/ProofMesh-Verifier
-          ref: 35a5658651c3c3fe3991e3e410a39fc730867005 # ProofMesh-Verifier#27
-          path: _benches/verifier-lanes
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable (2026-12-10)
         with:
           toolchain: stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: |
-            rust -> target
-            _benches/verifier-lanes -> target
-          key: pm-trusted-lean-lanes
+      - name: Checkout pinned ProofMesh-Verifier from workbenches-v1.json
+        run: |
+          set -euo pipefail
+          sha=$(jq -er '.verifier.commit | select(test("^[0-9a-f]{40}$"))' tests/cross_repo/workbenches-v1.json)
+          git init -q _benches/verifier-lanes
+          git -C _benches/verifier-lanes fetch --depth=1 https://github.com/ProofMesh-org/ProofMesh-Verifier.git "$sha"
+          git -C _benches/verifier-lanes checkout -q --detach FETCH_HEAD
+          test "$(git -C _benches/verifier-lanes rev-parse HEAD)" = "$sha"
+      - name: Verify verifier-lanes-v1.json parity with ProofMesh-Verifier
+        run: |
+          set -euo pipefail
+          diff -u contracts/verifier-lanes-v1.json _benches/verifier-lanes/contracts/verifier-lanes-v1.json
       - name: Run isolated project, lease and receipt checks on PG16
         run: |
           set -euo pipefail
@@ -85,7 +86,7 @@ jobs:
           python3 -m pip install 'psycopg[binary]>=3.2'
           cargo build --locked --manifest-path rust/Cargo.toml -p pm-host --bin pm-host -p pm-tools --bin verifier-shadow
           cargo build --locked --manifest-path _benches/verifier-lanes/Cargo.toml -p pm-worker --bin pm-worker -p pm-verifier-server --bin pm-verifier-server
-          python3 scripts/e2e_verifier_lanes.py \
+          python3 scripts/e2e_verifier_lanes.py --check-capacity \
             --host rust/target/debug/pm-host \
             --verifier _benches/verifier-lanes \
             --lean "$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"
@@ -151,6 +152,35 @@ jobs:
           ref: ${{ steps.pins.outputs.verifier_commit }}
           path: _benches/ProofMesh-Verifier
           persist-credentials: false
+
+      - name: Verify verifier-lanes-v1.json cross-repo contract and bench capabilities
+        run: |
+          set -euo pipefail
+          diff -u contracts/verifier-lanes-v1.json _benches/ProofMesh-Verifier/contracts/verifier-lanes-v1.json
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          contract = json.loads(Path("contracts/verifier-lanes-v1.json").read_text(encoding="utf-8"))
+          parity = set(contract["parity_capabilities"])
+          manifests = [
+              Path("deploy/lean4-delivery.example.json"),
+              Path("_benches/ProofMesh-Bench-Lean4/bench.json"),
+              Path("_benches/ProofMesh-Bench-725/bench.json"),
+          ]
+          missing = []
+          for manifest_path in manifests:
+              doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+              for kind, meta in doc.get("delivery_kinds", {}).items():
+                  cap = meta.get("auto_verify_capability")
+                  if cap and cap not in parity:
+                      missing.append(f"{manifest_path}: delivery_kinds.{kind}.auto_verify_capability={cap!r}")
+                  for extra in meta.get("capabilities", []):
+                      if extra not in parity:
+                          missing.append(f"{manifest_path}: delivery_kinds.{kind}.capabilities contains {extra!r}")
+          if missing:
+              raise SystemExit("Unregistered bench capabilities:\n  " + "\n  ".join(missing))
+          print("OK: verifier-lanes-v1.json byte-identical and covers all bench capabilities")
+          PY
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable (2026-12-10)

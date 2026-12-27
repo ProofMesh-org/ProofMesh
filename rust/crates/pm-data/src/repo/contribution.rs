@@ -1,35 +1,78 @@
 use super::*;
 use sqlx::{postgres::PgRow, Row};
 
+#[derive(Default)]
+pub(super) struct History {
+    pub inputs: ContributionInputs,
+    pub usage: LiveUsage,
+    pub active_seconds: f64,
+    pub recent: Vec<RecentCompletionRecord>,
+}
+
 pub(super) async fn load(
     db: &mut PgConnection,
     cache: &live_cache::LiveCache,
-) -> Result<ContributionInputs, DataError> {
-    // Migration 5 adds both attribution columns atomically. Probe the schema once
-    // per snapshot so pre-migration reads do not have to serialize whole event rows.
-    let attributed: bool = sqlx::query_scalar(
-        "SELECT count(*) = 2 FROM pg_attribute
-        WHERE attrelid = 'exploration_events'::regclass AND NOT attisdropped
-          AND attname IN ('model_id', 'harness')",
-    )
-    .fetch_one(&mut *db)
-    .await?;
-    let attribution = if attributed {
-        "e.model_id, e.harness"
-    } else {
-        "NULL::text AS model_id, NULL::text AS harness"
-    };
-    let events = format!(
-        "SELECT e.operator, e.kind, coalesce(e.tokens_used,0)::text AS tokens_used, {attribution}
-        FROM exploration_events e JOIN explorations w USING(work_id) ORDER BY e.event_id"
-    );
-    Ok(ContributionInputs {
-        nodes: cache.nodes(db).await?,
-        sessions: list(db, sqlx::query("SELECT task_id,node_id,node_version,member_key,model_id,harness,active_seconds,
-            verify_calls,compile_ms,saved_checkpoint,reported_input_tokens::text,reported_output_tokens::text,
-            reported_total_tokens::text,outcome FROM contribution_sessions ORDER BY session_id")).await?,
-        events: list(db, sqlx::query(&events)).await?,
+    dashboard: bool,
+    include_raw_sessions: bool,
+) -> Result<History, DataError> {
+    let nodes = cache.nodes(db).await?;
+    let loaded = cache.sessions(db, dashboard, include_raw_sessions).await?;
+    Ok(History {
+        inputs: ContributionInputs {
+            nodes,
+            sessions: loaded.sessions,
+            events: Vec::new(),
+            session_rollup: loaded.session_rollup,
+        },
+        usage: loaded.usage,
+        active_seconds: loaded.active_seconds,
+        recent: loaded.recent,
     })
+}
+
+#[cfg(test)]
+fn add_usage(usage: &mut LiveUsage, session: &ContributionSession) -> Result<(), DataError> {
+    for (sum, value, name) in [
+        (
+            &mut usage.proof_tokens,
+            session.reported_total_tokens,
+            "proof",
+        ),
+        (
+            &mut usage.input_tokens,
+            session.reported_input_tokens,
+            "input",
+        ),
+        (
+            &mut usage.output_tokens,
+            session.reported_output_tokens,
+            "output",
+        ),
+    ] {
+        *sum = sum
+            .checked_add(value)
+            .ok_or_else(|| DataError::Decode(format!("invalid token count in {name}")))?;
+    }
+    Ok(())
+}
+
+// PostgreSQL ORDER BY ended_at DESC, session_id DESC sorts NULL before NaN
+// before numbers. Equal times (including signed zero) favor the incoming row
+// because sessions are visited in ascending session_id order. Only keep the ten winners.
+pub(super) fn record_completion(
+    recent: &mut Vec<(Option<f64>, usize)>,
+    at: Option<f64>,
+    index: usize,
+) {
+    let position = recent.partition_point(|&(old, _)| match (old, at) {
+        (None, Some(_)) => true,
+        (Some(a), Some(b)) => a > b || (a.is_nan() && !b.is_nan()),
+        _ => false,
+    });
+    if position < 10 {
+        recent.insert(position, (at, index));
+        recent.truncate(10);
+    }
 }
 
 impl DecodeRow for ContributionNode {
@@ -48,34 +91,56 @@ impl DecodeRow for ContributionNode {
         })
     }
 }
-impl DecodeRow for ContributionSession {
-    fn decode(row: &PgRow) -> Result<Self, DataError> {
-        Ok(Self {
-            task_id: row.try_get("task_id")?,
-            node_id: row.try_get("node_id")?,
-            node_version: row.try_get("node_version")?,
-            member_key: row.try_get("member_key")?,
-            model_id: row.try_get("model_id")?,
-            harness: row.try_get("harness")?,
-            active_seconds: row.try_get("active_seconds")?,
-            verify_calls: row.try_get("verify_calls")?,
-            compile_ms: row.try_get("compile_ms")?,
-            saved_checkpoint: row.try_get::<i32, _>("saved_checkpoint")? != 0,
-            reported_input_tokens: rows::token_count(row, "reported_input_tokens")?,
-            reported_output_tokens: rows::token_count(row, "reported_output_tokens")?,
-            reported_total_tokens: rows::token_count(row, "reported_total_tokens")?,
-            outcome: row.try_get("outcome")?,
-        })
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn completion_order_honors_postgres_nulls_nan_and_equal_timestamps() {
+        let times = [
+            Some(-9.),
+            None,
+            Some(f64::NAN),
+            Some(1.),
+            Some(-0.),
+            Some(0.),
+            Some(f64::NEG_INFINITY),
+            Some(f64::INFINITY),
+            None,
+            Some(f64::NAN),
+            Some(1.),
+            Some(-1.),
+        ];
+        let mut recent = Vec::new();
+        for (index, time) in times.into_iter().enumerate() {
+            record_completion(&mut recent, time, index);
+        }
+        let ids: Vec<_> = recent.into_iter().map(|(_, i)| i).collect();
+        assert_eq!(ids, [8, 1, 9, 2, 7, 10, 3, 5, 4, 11]);
     }
-}
-impl DecodeRow for ContributionEvent {
-    fn decode(row: &PgRow) -> Result<Self, DataError> {
-        Ok(Self {
-            model_id: row.try_get("model_id")?,
-            harness: row.try_get("harness")?,
-            operator: row.try_get("operator")?,
-            kind: row.try_get("kind")?,
-            tokens_used: rows::token_count(row, "tokens_used")?,
-        })
+
+    #[test]
+    fn usage_checks_all_three_wide_totals_independently() {
+        let mut usage = LiveUsage::default();
+        let session = ContributionSession {
+            reported_input_tokens: u128::MAX,
+            reported_output_tokens: u128::MAX,
+            reported_total_tokens: u128::MAX,
+            ..Default::default()
+        };
+        add_usage(&mut usage, &session).unwrap();
+        for (total, input, output) in [(1, 0, 0), (0, 1, 0), (0, 0, 1)] {
+            let extra = ContributionSession {
+                reported_total_tokens: total,
+                reported_input_tokens: input,
+                reported_output_tokens: output,
+                ..Default::default()
+            };
+            assert!(matches!(
+                add_usage(&mut usage, &extra),
+                Err(DataError::Decode(_))
+            ));
+        }
     }
 }

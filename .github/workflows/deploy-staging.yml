@@ -10,6 +10,7 @@ on:
       - '.github/workflows/build-host.yml'
       - 'deploy/proofmesh-host-deploy.sh'
       - 'scripts/staging_smoke.sh'
+      - 'scripts/validate_staging_origin.sh'
   workflow_dispatch:
     inputs:
       skip_rust_ci:
@@ -68,6 +69,8 @@ jobs:
     uses: ./.github/workflows/build-host.yml
     with:
       artifact: pm-host-staging-release
+      staging: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/dev' }}
+      staging_origin: ${{ vars.PROOFMESH_STAGING_ORIGIN }}
 
   rust:
     # Pull requests use the standalone Rust CI trigger.
@@ -83,7 +86,8 @@ jobs:
       always() && !cancelled() &&
       needs.verify.result == 'success' &&
       needs.build.result == 'success' &&
-      (needs.rust.result == 'success' || needs.rust.result == 'skipped') &&
+      (needs.rust.result == 'success' ||
+         (github.event_name == 'workflow_dispatch' && inputs.skip_rust_ci && needs.rust.result == 'skipped')) &&
       github.event_name != 'pull_request' &&
       github.ref == 'refs/heads/dev'
     runs-on: ubuntu-latest
@@ -97,6 +101,10 @@ jobs:
         with:
           sparse-checkout: scripts
           persist-credentials: false
+      - name: Validate staging origin
+        env:
+          PROOFMESH_STAGING_ORIGIN: ${{ vars.PROOFMESH_STAGING_ORIGIN }}
+        run: bash scripts/validate_staging_origin.sh
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: pm-host-staging-release
@@ -162,7 +170,8 @@ jobs:
 
       - name: External health check
         env:
-          STAGING_HEALTH_BASE: ${{ vars.STAGING_HEALTH_BASE || 'https://proofmesh.dwknowledge.cloud' }}
+          STAGING_HEALTH_BASE: ${{ vars.PROOFMESH_STAGING_ORIGIN }}
+          EXPECTED_INSTALLER_CHANNEL: dev
           EXPECTED_SHA: ${{ github.sha }}
           STAGING_SMOKE_RETRIES: '4'
         run: bash scripts/staging_smoke.sh

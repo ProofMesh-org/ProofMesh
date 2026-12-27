@@ -145,7 +145,6 @@ async fn seed_benchmark_data(pool: &PgPoolHandle) -> Result<(), DataError> {
     )
     .execute(&mut *tx)
     .await?;
-    crate::summary_changes::touch_node_summary_change(&mut tx, "bench_root", "bench_task").await?;
 
     tx.commit().await?;
     Ok(())
@@ -183,7 +182,9 @@ async fn run_single_workload(
                 if let Err(err) = res {
                     let key = match err {
                         DataError::PoolTimeout(_) => "pool_timeout",
-                        DataError::Conflict(_) => "conflict",
+                        DataError::Conflict(_) | DataError::ReclaimCooldown(_) => "conflict",
+                        DataError::InvalidInput(_) => "invalid_input",
+                        DataError::Forbidden(_) => "forbidden",
                         DataError::Unavailable(_) => "unavailable",
                         DataError::NotFound(_) => "not_found",
                         DataError::Decode(_) => "decode",

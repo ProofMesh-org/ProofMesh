@@ -1,0 +1,195 @@
+name: Lake Merge Image
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'deploy/lake-merge/**'
+      - '.github/workflows/lake-merge-image.yml'
+      - 'rust/tools/pm-tools/src/bin/pm-lake-merge.rs'
+      - 'rust/tools/pm-tools/src/bin/pm_lake_merge/**'
+      - 'rust/tools/pm-tools/Cargo.toml'
+      - 'rust/Cargo.lock'
+  push:
+    branches: [main]
+    paths:
+      - 'deploy/lake-merge/**'
+      - '.github/workflows/lake-merge-image.yml'
+      - 'rust/tools/pm-tools/src/bin/pm-lake-merge.rs'
+      - 'rust/tools/pm-tools/src/bin/pm_lake_merge/**'
+      - 'rust/tools/pm-tools/Cargo.toml'
+      - 'rust/Cargo.lock'
+      - 'pyproject.toml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lake-merge-image-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: ubuntu-24.04, arch: amd64, target: x86_64-unknown-linux-musl}
+          - {runner: ubuntu-24.04-arm, arch: arm64, target: aarch64-unknown-linux-musl}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install musl toolchain for static Linux pm-lake-merge
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends musl-tools
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable (2026-12-10)
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+      - name: Cache Rust build dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust -> target
+          key: lake-merge-${{ matrix.target }}
+          save-if: ${{ github.event_name == 'push' }}
+      - name: Build static pm-lake-merge and smoke-test hardened Docker image
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --manifest-path rust/Cargo.toml \
+            --target "${{ matrix.target }}" -p pm-tools --bin pm-lake-merge
+          bin="rust/target/${{ matrix.target }}/release/pm-lake-merge"
+          strip --strip-all "$bin"
+          file "$bin"
+          if ldd "$bin" 2>&1 | grep -q 'libc\.so'; then
+            echo "ERROR: pm-lake-merge unexpectedly linked dynamically against glibc" >&2
+            exit 1
+          fi
+          "$bin" --version
+          "$bin" --help >/dev/null
+
+          # Resolve authoritative LEAN_PATH natively from the pinned base image.
+          base_image=$(awk '$1=="FROM" {print $2; exit}' deploy/lake-merge/Dockerfile)
+          [[ "$base_image" == ghcr.io/proofmesh-org/proofmesh-verifier@sha256:* ]]
+          lean_path=$(docker run --rm --entrypoint /bin/sh "$base_image" -c \
+            'cd /project && /opt/lean/bin/lake env /usr/bin/printenv LEAN_PATH' |
+            awk 'NF { line = $0 } END { print line }')
+          [[ -n "$lean_path" && "$lean_path" == *mathlib* ]]
+
+          ctx="$RUNNER_TEMP/lake-merge-ctx"
+          rm -rf "$ctx"
+          mkdir -p "$ctx/${{ matrix.arch }}" "$ctx/work"
+          install -m 0755 "$bin" "$ctx/${{ matrix.arch }}/pm-lake-merge"
+          printf '%s\n' "$lean_path" > "$ctx/lake-merge-lean-path"
+          install -m 0555 deploy/lake-merge/entrypoint.sh "$ctx/entrypoint.sh"
+
+          local_tag="proofmesh-lake-merge:test-${{ matrix.arch }}"
+          docker build --network=none --build-arg "TARGETARCH=${{ matrix.arch }}" \
+            -f deploy/lake-merge/Dockerfile -t "$local_tag" "$ctx"
+
+          # Verify read-only hardened container runs pm-lake-merge and imports Mathlib offline.
+          docker run --rm --read-only --network=none --cap-drop ALL \
+            --security-opt no-new-privileges:true --tmpfs /tmp:mode=1777 \
+            "$local_tag" --version
+          docker run --rm --read-only --network=none --cap-drop ALL \
+            --security-opt no-new-privileges:true --tmpfs /tmp:mode=1777 \
+            "$local_tag" --help >/dev/null
+          docker run --rm --read-only --network=none --cap-drop ALL \
+            --security-opt no-new-privileges:true --tmpfs /tmp:mode=1777 \
+            --entrypoint /bin/sh "$local_tag" -c \
+            'printf "import Mathlib\nexample : Nat.Prime 2 := Nat.prime_two\n" | LEAN_PATH="$(cat /opt/proofmesh/lake-merge-lean-path)" /opt/lean/bin/lean --stdin'
+
+          # Stage flat artifact directory for the publish job.
+          out="$RUNNER_TEMP/lake-merge-out"
+          rm -rf "$out"
+          mkdir -p "$out"
+          install -m 0755 "$bin" "$out/pm-lake-merge"
+          printf '%s\n' "$lean_path" > "$out/lake-merge-lean-path"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name != 'pull_request'
+        with:
+          name: tested-lake-merge-${{ matrix.arch }}
+          path: ${{ runner.temp }}/lake-merge-out/
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: [build]
+    if: >-
+      github.repository == 'ProofMesh-org/ProofMesh' &&
+      ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+       (github.event_name == 'workflow_dispatch' &&
+        (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tested-lake-merge-amd64
+          path: staged/amd64
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tested-lake-merge-arm64
+          path: staged/arm64
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish dual-arch ghcr.io/proofmesh-org/proofmesh-lake-merge image
+        run: |
+          set -euo pipefail
+          cmp staged/amd64/lake-merge-lean-path staged/arm64/lake-merge-lean-path
+          ctx="$RUNNER_TEMP/publish-ctx"
+          rm -rf "$ctx"
+          mkdir -p "$ctx/amd64" "$ctx/arm64" "$ctx/work"
+          install -m 0755 staged/amd64/pm-lake-merge "$ctx/amd64/pm-lake-merge"
+          install -m 0755 staged/arm64/pm-lake-merge "$ctx/arm64/pm-lake-merge"
+          install -m 0444 staged/amd64/lake-merge-lean-path "$ctx/lake-merge-lean-path"
+          install -m 0555 deploy/lake-merge/entrypoint.sh "$ctx/entrypoint.sh"
+
+          repo="ghcr.io/proofmesh-org/proofmesh-lake-merge"
+          short_sha="${GITHUB_SHA:0:12}"
+          tags=()
+          if [[ "$GITHUB_REF" == refs/heads/main ]]; then
+            version="$(python3 -c 'import tomllib, pathlib; print(tomllib.loads(pathlib.Path("pyproject.toml").read_text())["project"]["version"])')"
+            tags+=(-t "${repo}:v${version}" -t "${repo}:sha-${short_sha}" -t "${repo}:latest")
+            primary="${repo}:v${version}"
+          else
+            tags+=(-t "${repo}:dev-${short_sha}" -t "${repo}:dev")
+            primary="${repo}:dev"
+          fi
+
+          docker buildx build --platform linux/amd64,linux/arm64 --network=none \
+            --label "org.opencontainers.image.source=https://github.com/ProofMesh-org/ProofMesh" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            -f deploy/lake-merge/Dockerfile "${tags[@]}" --push "$ctx"
+
+          # Verify dual-arch manifest on GHCR.
+          docker buildx imagetools inspect --raw "$primary" |
+            jq -e '[.manifests[].platform | select(.os=="linux") | .architecture] | unique == ["amd64","arm64"]'
+          digest=$(docker buildx imagetools inspect "$primary" --format '{{json .Manifest.Digest}}' | jq -er '.')
+          {
+            printf '### Published multi-arch lake-merge image\n'
+            printf -- '- Primary tag: `%s`\n' "$primary"
+            printf -- '- Digest: `%s`\n' "$digest"
+            if DOCKER_CONFIG=$(mktemp -d) docker buildx imagetools inspect --raw "$primary" >/dev/null 2>&1; then
+              printf -- '- Public anonymous pull: verified\n'
+            else
+              printf -- '- Public anonymous pull: package is currently private; change GHCR visibility to Public in package settings if unauthenticated pull is desired\n'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
