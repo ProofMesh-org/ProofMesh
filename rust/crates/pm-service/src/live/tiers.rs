@@ -60,6 +60,7 @@ const CATALOG: &[(&str, &str)] = &[
     ("hy4", "C"),
 ];
 const ROUTING: &[(&str, &str)] = &[
+    ("chatgpt-dot", "S"),
     ("minimax-m4", "A"),
     ("minimax-m3.1-flash", "U"),
     ("minimax-m3", "U"),
@@ -413,6 +414,19 @@ fn model_spelling_preserves_versions_and_classification_sources() {
         assert_eq!(result["rank"], rank, "{raw}");
         assert_eq!(result["matched_by"], source, "{raw}");
     }
+}
+
+#[test]
+fn chatgpt_dot_has_a_global_routing_default() {
+    let dot = classify_model("chatgpt-dot", &[]);
+    assert_eq!(dot["tier"], "S");
+    assert_eq!(dot["matched_by"], "routing_default");
+    assert_eq!(dot["benchmark_sources"], json!([]));
+    for generic in ["ChatGPT", "other", "chatgpt-dot-preview"] {
+        assert_eq!(classify_model(generic, &[])["tier"], "U", "{generic}");
+    }
+    let rules = [("chatgpt-dot".into(), "A".into())];
+    assert_eq!(classify_model("chatgpt-dot", &rules)["tier"], "A");
 }
 
 #[test]
