@@ -19,6 +19,7 @@ use tokio::time::MissedTickBehavior;
 /// Live in-process runtime metrics exposed on `GET /metrics`.
 pub struct HostTelemetry {
     router: Arc<RouterTelemetry>,
+    pub(crate) lean_imports: Arc<pm_service::metrics::LeanImportMetrics>,
     pool: Option<PgPoolHandle>,
     reclaim_leader_runs_total: AtomicU64,
     reclaim_skipped_runs_total: AtomicU64,
@@ -29,6 +30,7 @@ impl HostTelemetry {
     pub fn new(router: Arc<RouterTelemetry>, pool: Option<PgPoolHandle>) -> Self {
         Self {
             router,
+            lean_imports: Arc::default(),
             pool,
             reclaim_leader_runs_total: AtomicU64::new(0),
             reclaim_skipped_runs_total: AtomicU64::new(0),

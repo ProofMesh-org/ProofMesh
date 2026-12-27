@@ -231,6 +231,7 @@ WITH expired AS MATERIALIZED (
 ), reopened AS (
     UPDATE nodes n
     SET status = 'OPEN',
+        lease_released_at = n.lease_expires_at,
         claimed_by = NULL,
         lease_expires_at = NULL,
         initial_activity_deadline_at = NULL,

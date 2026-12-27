@@ -28,6 +28,9 @@ mod test_schema;
 #[path = "pg_claim_task_lock/release.rs"]
 mod release;
 
+#[path = "pg_claim_task_lock/cooldown.rs"]
+mod cooldown;
+
 #[path = "pg_claim_task_lock/policy.rs"]
 mod policy;
 

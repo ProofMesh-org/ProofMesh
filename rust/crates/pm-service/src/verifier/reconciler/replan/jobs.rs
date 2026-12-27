@@ -25,7 +25,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         input: ReplanGlueVerifyInput,
         leaf: &LeafVerificationContext,
         context_digest: String,
-        effective_imports: Vec<String>,
+        effective_imports: BTreeSet<String>,
         mut payload: VerifierLeanPayload,
         started: Instant,
     ) -> Result<ReplanGlueVerifyOutcome, DomainError> {
@@ -112,7 +112,13 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         };
 
         let job_id = reservation.record.job_id.clone();
-        let drive = self.drive_replan_job(reservation, &payload, input.now, started);
+        let drive = self.drive_replan_job(
+            reservation,
+            &payload,
+            ImportProfile::classify(&effective_imports),
+            input.now,
+            started,
+        );
         let settled = if self.glue_inline_wait.is_zero() {
             drive.await?
         } else {
@@ -141,7 +147,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             && result["target_version"] == leaf.node_version
         {
             return Ok(ReplanGlueVerifyOutcome::Passed {
-                effective_imports,
+                effective_imports: effective_imports.into_iter().collect(),
                 task_id: leaf.task_id.clone(),
                 target_version: leaf.node_version,
                 context_digest,
@@ -160,6 +166,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         &self,
         reservation: ReserveExternalJobOutcome,
         payload: &VerifierLeanPayload,
+        profile: ImportProfile,
         now: f64,
         started: Instant,
     ) -> Result<Option<PublicVerificationJobRecord>, DomainError> {
@@ -189,6 +196,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 .await
                 .map_err(DataError::into_domain)?;
         if reservation.inserted || recover {
+            self.import_metrics.record(ImportPath::Replan, profile);
             match self.api.enqueue_trusted_lean(payload).await {
                 Ok(_) => {}
                 Err(err @ (DomainError::BadRequest(_) | DomainError::Conflict(_))) => {

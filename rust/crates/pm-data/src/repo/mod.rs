@@ -36,6 +36,7 @@ pub use tasks::{TaskCreditRow, TaskRepository};
 pub struct PgRepositories {
     pub(crate) pool: PgPoolHandle,
     pub(crate) notify_channel: String,
+    lease_reclaim_cooldown_secs: u32,
     live_cache: std::sync::Arc<live_cache::LiveCache>,
     runner_preflight: Option<std::sync::Arc<dyn ProjectRunnerPreflight>>,
 }
@@ -44,12 +45,20 @@ impl PgRepositories {
         Self {
             pool,
             notify_channel: QUEUE_NOTIFY_CHANNEL.to_string(),
+            lease_reclaim_cooldown_secs: 0,
             live_cache: Default::default(),
             runner_preflight: None,
         }
     }
     pub fn with_notify_channel(mut self, channel: impl Into<String>) -> Self {
         self.notify_channel = channel.into();
+        self
+    }
+
+    /// Host supplies its configured window. Standalone repository users keep
+    /// the original unrestricted behaviour until they opt in.
+    pub fn with_lease_reclaim_cooldown(mut self, seconds: u32) -> Self {
+        self.lease_reclaim_cooldown_secs = seconds;
         self
     }
 

@@ -92,6 +92,7 @@ pub(crate) async fn save_checkpoint(
             .bind(&req.node_id)
             .bind(current_epoch)
             .bind(version)
+            .bind(req.now)
             .execute(&mut *tx)
             .await?;
     } else {
@@ -441,6 +442,7 @@ pub(crate) async fn report_failure(
             .bind(&req.node_id)
             .bind(current_epoch)
             .bind(version)
+            .bind(req.now)
             .execute(&mut *tx)
             .await?;
         sqlx::query(CLOSE_SESSION_ON_FAILURE)

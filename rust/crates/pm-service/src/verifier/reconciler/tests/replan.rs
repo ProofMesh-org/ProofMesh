@@ -154,6 +154,12 @@ async fn replan_timeout_and_restart_reuse_one_reservation_and_never_apply_in_bac
     assert_eq!(job.verifier_request_id, request);
     assert_eq!(job.node_version, 1);
     assert_eq!(job.lease_epoch, 0);
+    assert_eq!(
+        bridge
+            .import_metrics
+            .count(ImportPath::Replan, ImportProfile::MathlibRoot),
+        1
+    );
     assert_eq!(repo.0.lock().unwrap().jobs.len(), 1);
     drop(bridge);
 
@@ -343,6 +349,13 @@ async fn replan_concurrent_approvals_reuse_only_the_same_obligation() {
     next.expected_version = Some(2);
     assert_ne!(pending(a.verify_replan_glue(next).await.unwrap()), id);
     assert_eq!(queue.jobs.lock().unwrap().len(), 4);
+    assert_eq!(
+        a.import_metrics
+            .count(ImportPath::Replan, ImportProfile::MathlibRoot)
+            + b.import_metrics
+                .count(ImportPath::Replan, ImportProfile::MathlibRoot),
+        queue.enqueues.load(Ordering::Relaxed) as u64
+    );
 }
 
 #[tokio::test]

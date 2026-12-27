@@ -2,6 +2,7 @@
 //! proposal approvals, and child-preserving planner replans.
 mod jobs;
 use super::{contract_identifier, ExternalVerifierBridge};
+use crate::metrics::{ImportPath, ImportProfile};
 use crate::verifier::{
     assembly::assemble_glue_obligation,
     client::{TrustedJobStatus, VerifierLeanPayload, VerifierRequestEnvelope},
@@ -40,6 +41,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         &self,
         proposal_id: &str,
         payload: &mut VerifierLeanPayload,
+        profile: ImportProfile,
     ) -> Result<TrustedJobStatus, DomainError> {
         // Both IDs are empty here. The payload binds the assembled source,
         // frozen signature, allowed imports, target version and verifier lane.
@@ -62,6 +64,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 Ok(status) if retryable_terminal(&status) => continue,
                 Ok(status) => return Ok(status),
                 Err(DomainError::NotFound(_)) => {
+                    self.import_metrics.record(ImportPath::Replan, profile);
                     self.api.enqueue_trusted_lean(payload).await?;
                     return match self.api.poll_trusted_status(&payload.request).await {
                         Err(DomainError::NotFound(_)) => Err(DomainError::ServiceUnavailable(
@@ -204,12 +207,12 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             None,
         )?;
         let _ = prune_ids;
-        let effective_imports: Vec<String> = assembled.effective_imports.iter().cloned().collect();
+        let effective_imports = assembled.effective_imports;
         let context_digest = ctx.replan_context_digest()?;
 
         if ctx.leaf.backend == "mock" {
             return Ok(ReplanGlueVerifyOutcome::Passed {
-                effective_imports,
+                effective_imports: effective_imports.into_iter().collect(),
                 task_id: ctx.leaf.task_id,
                 target_version: ctx.leaf.node_version,
                 context_digest,
@@ -272,7 +275,11 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 .ok_or_else(|| DomainError::Internal("missing approval proposal ID".into()))?;
             match tokio::time::timeout(
                 APPROVAL_RPC_BUDGET,
-                self.approval_status(proposal_id, &mut lean_payload),
+                self.approval_status(
+                    proposal_id,
+                    &mut lean_payload,
+                    ImportProfile::classify(&effective_imports),
+                ),
             )
             .await
             {
@@ -292,7 +299,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 trusted: true,
                 ..
             } => Ok(ReplanGlueVerifyOutcome::Passed {
-                effective_imports,
+                effective_imports: effective_imports.into_iter().collect(),
                 task_id: ctx.leaf.task_id,
                 target_version: ctx.leaf.node_version,
                 context_digest,

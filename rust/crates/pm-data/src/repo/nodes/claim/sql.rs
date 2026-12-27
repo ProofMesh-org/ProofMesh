@@ -11,12 +11,13 @@ pub(super) async fn select_next_claim_candidate_batch(
     task_ids: Option<&[String]>,
     exclude_task_ids: &[String],
     skeleton_only: bool,
+    cooldown_secs: u32,
 ) -> Result<Option<PgRow>, sqlx::Error> {
     let (ids, versions): (Vec<_>, Vec<_>) = candidates
         .iter()
         .map(|c| (c.node_id.as_str(), c.version))
         .unzip();
-    sqlx::query(SELECT_NEXT_CLAIM_CANDIDATE_SKIP_LOCKED)
+    sqlx::query(&SELECT_NEXT_CLAIM_CANDIDATE_SKIP_LOCKED)
         .bind(&ids)
         .bind(&versions)
         .bind(task_ids)
@@ -25,6 +26,8 @@ pub(super) async fn select_next_claim_candidate_batch(
         .bind(req.allowed_tiers.as_slice())
         .bind(skeleton_only)
         .bind(req.now)
+        .bind(&req.member_key)
+        .bind((cooldown_secs > 0).then_some(f64::from(cooldown_secs)))
         .fetch_optional(db)
         .await
 }
@@ -49,6 +52,7 @@ pub(super) async fn update_claimed_next_node(
         .bind(init_deadline)
         .bind(version)
         .bind(lease_epoch)
+        .bind(&req.member_key)
         .fetch_optional(db)
         .await
 }
@@ -98,7 +102,8 @@ pub(super) async fn apply_claim_budgets(
 
 pub(super) const LOCK_NODE_FOR_CLAIM: &str = "
 SELECT node_id, task_id, status, dispatch_paused, version, lease_epoch,
-       lease_expires_at, depends_on, min_tier, difficulty
+       lease_expires_at, depends_on, min_tier, difficulty,
+       lease_member_key, lease_released_at
 FROM nodes
 WHERE node_id = $1
 FOR UPDATE";
@@ -147,16 +152,19 @@ SET outcome = 'FORCE_RELEASED',
     active_seconds = GREATEST(0.0, last_activity_at - started_at)
 WHERE node_id = $2 AND lease_epoch = $3 AND outcome = 'ACTIVE'";
 
-pub(super) const SELECT_NEXT_CLAIM_CANDIDATE_SKIP_LOCKED: &str = "
-WITH selected AS (
-    SELECT candidate.node_id, candidate.version, candidate.ordinality
-    FROM unnest($1::text[], $2::int[]) WITH ORDINALITY
-         AS candidate(node_id, version, ordinality)
-)
-SELECT n.node_id, n.task_id, n.version, n.lease_epoch
+// Both branches must apply exactly the same dispatch filters. Only the first
+// takes a row lock. On a miss the second reports the earliest retry time,
+// without locking cooled nodes or preventing another member from taking them.
+const CLAIMABLE_NODES: &str = "
 FROM nodes n
 JOIN tasks t USING(task_id)
 JOIN selected s ON s.node_id=n.node_id AND s.version=n.version
+CROSS JOIN LATERAL (
+    SELECT CASE WHEN n.lease_member_key = $9 THEN
+        (CASE WHEN n.status = 'LEASED' THEN n.lease_expires_at ELSE n.lease_released_at END)
+        + $10::double precision
+    END AS retry_at
+) cooldown
 WHERE t.status = 'ACTIVE'
   AND t.dispatch_enabled = 1
   AND ($3::text[] IS NULL OR n.task_id = ANY($3))
@@ -196,14 +204,39 @@ WHERE t.status = 'ACTIVE'
       ) AS dep(dep_id)
       LEFT JOIN nodes dn ON dn.node_id = dep.dep_id
       WHERE dn.node_id IS NULL OR dn.status NOT IN ('VERIFIED', 'DECOMPOSED')
-  )
-ORDER BY s.ordinality
-FOR UPDATE OF n SKIP LOCKED
-LIMIT 1";
+  )";
+
+static SELECT_NEXT_CLAIM_CANDIDATE_SKIP_LOCKED: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| {
+        format!(
+            "
+WITH selected AS (
+    SELECT candidate.node_id, candidate.version, candidate.ordinality
+    FROM unnest($1::text[], $2::int[]) WITH ORDINALITY
+         AS candidate(node_id, version, ordinality)
+), picked AS (
+    SELECT n.node_id, n.task_id, n.version, n.lease_epoch
+    {CLAIMABLE_NODES}
+      AND (cooldown.retry_at > $8) IS NOT TRUE
+    ORDER BY s.ordinality
+    FOR UPDATE OF n SKIP LOCKED
+    LIMIT 1
+)
+SELECT picked.*, NULL::double precision AS retry_at FROM picked
+UNION ALL
+SELECT NULL, NULL, NULL, NULL, min(cooldown.retry_at)
+{CLAIMABLE_NODES}
+  AND $10 IS NOT NULL AND NOT EXISTS (SELECT 1 FROM picked)
+  AND cooldown.retry_at > $8
+HAVING count(*) > 0"
+        )
+    });
 
 pub(super) const UPDATE_CLAIMED_NEXT_NODE: &str = "
 UPDATE nodes n
 SET status = 'LEASED',
+    lease_member_key = $11,
+    lease_released_at = NULL,
     claimed_by = $2,
     model_id = $3,
     model_family = $4,
@@ -297,6 +330,7 @@ pub(super) const SAVE_CHECKPOINT_AND_RELEASE: &str = "
 UPDATE nodes
 SET draft_checkpoint = COALESCE($1, draft_checkpoint),
     status = 'OPEN',
+    lease_released_at = $5,
     claimed_by = NULL,
     lease_expires_at = NULL,
     initial_activity_deadline_at = NULL,
@@ -356,6 +390,7 @@ WHERE node_id = $1 AND count_counterexample IS NULL
 pub(super) const RELEASE_NODE_ON_FAILURE: &str = "
 UPDATE nodes
 SET status = $1,
+    lease_released_at = $7,
     claimed_by = NULL,
     lease_expires_at = NULL,
     initial_activity_deadline_at = NULL,

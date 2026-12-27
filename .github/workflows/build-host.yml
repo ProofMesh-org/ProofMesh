@@ -5,6 +5,12 @@ on:
       artifact:
         type: string
         required: true
+      staging:
+        type: boolean
+        default: false
+      staging_origin:
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -15,6 +21,11 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Validate staging origin
+        if: inputs.staging
+        env:
+          PROOFMESH_STAGING_ORIGIN: ${{ inputs.staging_origin }}
+        run: bash scripts/validate_staging_origin.sh
       - name: Resolve pinned independent ProofMesh-Verifier revision
         id: verifier
         run: |
@@ -47,17 +58,19 @@ jobs:
           key: pm-host-musl-release
       - name: Build static Host, Worker and trusted delivery tools
         env:
+          PROOFMESH_BUILD_STAGING_ORIGIN: ${{ inputs.staging && inputs.staging_origin || '' }}
           CC_x86_64_unknown_linux_musl: musl-gcc
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
         run: |
           cargo build --manifest-path rust/Cargo.toml --release --locked \
             --target x86_64-unknown-linux-musl -p pm-host --bin pm-host \
-            -p pm-tools --bin verifier-deploy --bin verifier-shadow
+            -p pm-tools --bin verifier-deploy --bin verifier-shadow --bin pm-lake-merge
           cargo build --manifest-path independent-verifier/Cargo.toml --release --locked \
             --target x86_64-unknown-linux-musl -p pm-worker --bin pm-worker \
             -p pm-verifier-server --bin pm-verifier-server
           for target in \
             rust/target/x86_64-unknown-linux-musl/release/pm-host \
+            rust/target/x86_64-unknown-linux-musl/release/pm-lake-merge \
             independent-verifier/target/x86_64-unknown-linux-musl/release/pm-worker; do
             file "$target"
             if ldd "$target" 2>&1 | grep -q 'libc\.so'; then

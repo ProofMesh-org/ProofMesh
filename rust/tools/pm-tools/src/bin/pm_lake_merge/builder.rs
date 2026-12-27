@@ -1,4 +1,9 @@
+use super::cache::{
+    compute_env_fingerprint, is_verifiable_baseline_sha256, CacheConfig, OleanCache,
+};
+use super::mem_gate::{MemoryProbe, SystemMemoryProbe};
 use super::sandbox::{build_lean_command, SandboxConfig, ENV_AUTH_TOKEN, ENV_RECEIPT_KEY};
+use super::scheduler::{run_dag_scheduler, SchedulerInput};
 use pm_domain::{
     are_standard_lean_axioms, DomainError, MultiMergeExportFrame, MultiMergeExportHeader,
     MultiMergeReceiptPayload, MultiMergeTopologyNode, SignedMultiMergeReceipt,
@@ -10,13 +15,13 @@ use pm_service::verifier::assembly::multi_file::{
 };
 use pm_service::verifier::multi_merge::sign_multi_merge_receipt;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use wait_timeout::ChildExt;
 
@@ -60,12 +65,16 @@ pub struct VerifyOptions {
     pub baseline_manifest_sha256: String,
     pub artifact_uri: Option<String>,
     pub sandbox: SandboxConfig,
+    pub cache: Option<CacheConfig>,
+    pub min_free_memory_mb: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VerifyOutcome {
     pub receipt_payload: MultiMergeReceiptPayload,
     pub modules_compiled: usize,
+    #[serde(default)]
+    pub modules_cached: usize,
     pub modules_total: usize,
 }
 
@@ -304,6 +313,15 @@ pub fn verify_exported_project(
     build_dir: &Path,
     opts: &VerifyOptions,
 ) -> Result<VerifyOutcome, String> {
+    verify_exported_project_with_probe(project_dir, build_dir, opts, SystemMemoryProbe)
+}
+
+pub fn verify_exported_project_with_probe<P: MemoryProbe + 'static>(
+    project_dir: &Path,
+    build_dir: &Path,
+    opts: &VerifyOptions,
+    probe: P,
+) -> Result<VerifyOutcome, String> {
     let started = Instant::now();
     let project_canon = fs::canonicalize(project_dir)
         .map_err(|e| format!("canonicalize project_dir {}: {e}", project_dir.display()))?;
@@ -317,6 +335,50 @@ pub fn verify_exported_project(
                 .into(),
         );
     }
+    let effective_lean_path = if opts.base_lean_path.trim().is_empty() {
+        build_canon.display().to_string()
+    } else {
+        #[cfg(windows)]
+        const SEP: &str = ";";
+        #[cfg(not(windows))]
+        const SEP: &str = ":";
+        format!(
+            "{}{SEP}{}",
+            build_canon.display(),
+            opts.base_lean_path.trim()
+        )
+    };
+
+    let (olean_cache, env_fingerprint_sha256) = match &opts.cache {
+        Some(cfg) => {
+            if !is_verifiable_baseline_sha256(&opts.baseline_manifest_sha256) {
+                eprintln!(
+                    "[pm-lake-merge] warning: disabling persistent .olean cache because baseline_manifest_sha256 is unset or all-zero; falling back to cold build"
+                );
+                (None, String::new())
+            } else {
+                let opened = OleanCache::open_checked(cfg.clone(), &project_canon, &build_canon)?;
+                match probe_lean_version(
+                    &opts.sandbox,
+                    &opts.lean_bin,
+                    &effective_lean_path,
+                    &project_canon,
+                    &build_canon,
+                )
+                .and_then(|ver| compute_env_fingerprint(&opts.lean_bin, &ver, &opts.base_lean_path))
+                {
+                    Ok(fp) => (Some(Arc::new(opened)), fp),
+                    Err(reason) => {
+                        eprintln!(
+                            "[pm-lake-merge] warning: disabling persistent .olean cache because compilation environment could not be verified ({reason}); falling back to cold build"
+                        );
+                        (None, String::new())
+                    }
+                }
+            }
+        }
+        None => (None, String::new()),
+    };
 
     let manifest: MultiFileManifestSummary = serde_json::from_slice(
         &fs::read(project_canon.join("manifest.json"))
@@ -355,179 +417,79 @@ pub fn verify_exported_project(
         ));
     }
 
-    let effective_lean_path = if opts.base_lean_path.trim().is_empty() {
-        build_canon.display().to_string()
-    } else {
-        format!("{}:{}", build_canon.display(), opts.base_lean_path.trim())
-    };
-
-    // Build Kahn DAG scheduler state.
+    let src_hashes: BTreeMap<String, String> = manifest
+        .files
+        .iter()
+        .map(|f| (f.rel_path.clone(), f.sha256.clone()))
+        .collect();
     let total = dag.modules.len();
-    let mut by_name: BTreeMap<String, usize> = BTreeMap::new();
-    for (idx, m) in dag.modules.iter().enumerate() {
-        by_name.insert(m.module_name.clone(), idx);
-    }
-    let mut in_degree = vec![0usize; total];
-    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); total];
-    for (idx, m) in dag.modules.iter().enumerate() {
-        for dep in &m.deps {
-            let &dep_idx = by_name
-                .get(dep)
-                .ok_or_else(|| format!("dag.json missing dependency {dep}"))?;
-            dependents[dep_idx].push(idx);
-            in_degree[idx] += 1;
-        }
-    }
 
-    struct Scheduler {
-        ready: VecDeque<usize>,
-        in_degree: Vec<usize>,
-        active: usize,
-        completed: usize,
-        failure: Option<(String, String, String)>, // (outcome, failure_class, detail)
-        audit_axioms: Option<Vec<String>>,
-    }
+    let target_name = manifest.target.clone();
+    let project_dir_for_compile = project_canon.clone();
+    let build_dir_for_compile = build_canon.clone();
+    let sandbox = opts.sandbox.clone();
+    let lean_bin = opts.lean_bin.clone();
+    let lean_threads = opts.lean_threads;
+    let memory_mb = opts.memory_mb;
+    let timeout_secs = opts.module_timeout_secs;
 
-    let mut ready = VecDeque::new();
-    for (idx, &deg) in in_degree.iter().enumerate() {
-        if deg == 0 {
-            ready.push_back(idx);
-        }
-    }
-
-    let shared = Arc::new((
-        Mutex::new(Scheduler {
-            ready,
-            in_degree,
-            active: 0,
-            completed: 0,
-            failure: None,
-            audit_axioms: None,
-        }),
-        std::sync::Condvar::new(),
-    ));
-
-    let workers = opts.jobs.max(1).min(total.max(1));
-    let modules = Arc::new(dag.modules);
-    let dependents = Arc::new(dependents);
-    let target_name = Arc::new(manifest.target.clone());
-    let project_dir_arc = Arc::new(project_canon.clone());
-    let build_dir_arc = Arc::new(build_canon);
-    let lean_path_arc = Arc::new(effective_lean_path);
-    let sandbox_arc = Arc::new(opts.sandbox.clone());
-
-    let mut handles = Vec::with_capacity(workers);
-    for _ in 0..workers {
-        let shared = Arc::clone(&shared);
-        let modules = Arc::clone(&modules);
-        let dependents = Arc::clone(&dependents);
-        let target_name = Arc::clone(&target_name);
-        let project_dir = Arc::clone(&project_dir_arc);
-        let build_dir = Arc::clone(&build_dir_arc);
-        let lean_path = Arc::clone(&lean_path_arc);
-        let sandbox = Arc::clone(&sandbox_arc);
-        let lean_bin = opts.lean_bin.clone();
-        let lean_threads = opts.lean_threads;
-        let memory_mb = opts.memory_mb;
-        let timeout_secs = opts.module_timeout_secs;
-
-        handles.push(std::thread::spawn(move || loop {
-            let next_idx = {
-                let (lock, cvar) = &*shared;
-                let mut st = lock.lock().unwrap();
-                loop {
-                    if st.failure.is_some() {
-                        return;
-                    }
-                    if let Some(idx) = st.ready.pop_front() {
-                        st.active += 1;
-                        break Some(idx);
-                    }
-                    if st.active == 0 {
-                        break None;
-                    }
-                    st = cvar.wait(st).unwrap();
-                }
-            };
-            let Some(idx) = next_idx else { return };
-            let m = &modules[idx];
-            let res = compile_one_module(
+    let sched = run_dag_scheduler(
+        SchedulerInput {
+            modules: dag.modules,
+            src_hashes,
+            build_dir: build_canon,
+            toolchain: opts.toolchain.clone(),
+            baseline_manifest_sha256: opts.baseline_manifest_sha256.clone(),
+            env_fingerprint_sha256,
+            jobs: opts.jobs,
+            memory_mb: opts.memory_mb,
+            min_free_memory_mb: opts.min_free_memory_mb,
+            olean_cache,
+        },
+        probe,
+        move |m| {
+            compile_one_module(
                 &sandbox,
                 &lean_bin,
-                &lean_path,
-                &project_dir,
-                &build_dir,
+                &effective_lean_path,
+                &project_dir_for_compile,
+                &build_dir_for_compile,
                 m,
                 &target_name,
                 lean_threads,
                 memory_mb,
                 timeout_secs,
-            );
-
-            let (lock, cvar) = &*shared;
-            let mut st = lock.lock().unwrap();
-            st.active -= 1;
-            match res {
-                Ok(maybe_axioms) => {
-                    st.completed += 1;
-                    if let Some(ax) = maybe_axioms {
-                        st.audit_axioms = Some(ax);
-                    }
-                    if st.completed % 250 == 0 || m.is_audit {
-                        eprintln!(
-                            "[pm-lake-merge] compiled {}/{total} ({})",
-                            st.completed, m.module_name
-                        );
-                    }
-                    for &dep_idx in &dependents[idx] {
-                        st.in_degree[dep_idx] -= 1;
-                        if st.in_degree[dep_idx] == 0 {
-                            st.ready.push_back(dep_idx);
-                        }
-                    }
-                }
-                Err(fail) => {
-                    if st.failure.is_none() {
-                        st.failure = Some(fail);
-                    }
-                }
-            }
-            cvar.notify_all();
-        }));
-    }
-
-    for h in handles {
-        h.join().map_err(|_| "worker thread panicked".to_owned())?;
-    }
+            )
+        },
+    )?;
 
     // Defense-in-depth post-compile integrity re-check of source files on disk.
     verify_manifest_files_on_disk(&project_canon, &manifest)?;
 
     let elapsed_ms = started.elapsed().as_millis() as u64;
-    let st = shared.0.lock().unwrap();
-    let (outcome, failure_class, axioms, detail) = if let Some((out, fc, det)) = st.failure.clone()
-    {
-        (out, Some(fc), Vec::new(), Some(det))
-    } else if st.completed != total {
-        (
-            "infra_fault".to_owned(),
-            Some("environment".to_owned()),
-            Vec::new(),
-            Some(format!(
-                "DAG scheduler exited with {}/{total} modules compiled",
-                st.completed
-            )),
-        )
-    } else if let Some(ax) = st.audit_axioms.clone() {
-        ("passed".to_owned(), None, ax, None)
-    } else {
-        (
-            "failed".to_owned(),
-            Some("proof_rejected".to_owned()),
-            Vec::new(),
-            Some("missing PM_MULTI_MERGE_AUDIT_OK verdict from Audit.lean".to_owned()),
-        )
-    };
+    let (outcome, failure_class, axioms, detail) =
+        if let Some((out, fc, det)) = sched.failure.clone() {
+            (out, Some(fc), Vec::new(), Some(det))
+        } else if sched.completed != total {
+            (
+                "infra_fault".to_owned(),
+                Some("environment".to_owned()),
+                Vec::new(),
+                Some(format!(
+                    "DAG scheduler exited with {}/{total} modules compiled",
+                    sched.completed
+                )),
+            )
+        } else if let Some(ax) = sched.audit_axioms.clone() {
+            ("passed".to_owned(), None, ax, None)
+        } else {
+            (
+                "failed".to_owned(),
+                Some("proof_rejected".to_owned()),
+                Vec::new(),
+                Some("missing PM_MULTI_MERGE_AUDIT_OK verdict from Audit.lean".to_owned()),
+            )
+        };
 
     let payload = MultiMergeReceiptPayload {
         schema_version: 1,
@@ -551,9 +513,47 @@ pub fn verify_exported_project(
 
     Ok(VerifyOutcome {
         receipt_payload: payload,
-        modules_compiled: st.completed,
+        modules_compiled: sched.completed,
+        modules_cached: sched.cached,
         modules_total: total,
     })
+}
+
+#[path = "pipes.rs"]
+mod pipes;
+
+fn probe_lean_version(
+    sandbox: &SandboxConfig,
+    lean_bin: &Path,
+    lean_path: &str,
+    project_dir: &Path,
+    build_dir: &Path,
+) -> Result<String, String> {
+    let mut cmd = build_lean_command(
+        sandbox,
+        lean_bin,
+        &[OsString::from("--version")],
+        project_dir,
+        build_dir,
+        lean_path,
+    );
+    match pipes::run(&mut cmd, Duration::from_secs(30)) {
+        Ok(Some((status, stdout, stderr))) => {
+            if !status.success() {
+                return Err(format!(
+                    "lean --version failed ({status}): {}",
+                    stderr.trim()
+                ));
+            }
+            let trimmed = stdout.trim().to_owned();
+            if trimmed.is_empty() {
+                return Err("lean --version produced empty output".into());
+            }
+            Ok(trimmed)
+        }
+        Ok(None) => Err("lean --version timed out after 30s".into()),
+        Err(e) => Err(format!("spawn lean --version: {e}")),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -596,47 +596,28 @@ fn compile_one_module(
         lean_path,
     );
 
-    let mut child = cmd.spawn().map_err(|e| {
-        (
-            "infra_fault".to_owned(),
-            "environment".to_owned(),
-            format!("failed to spawn lean for {}: {e}", module.module_name),
-        )
-    })?;
-
-    let status = match child.wait_timeout(Duration::from_secs(timeout_secs.max(10))) {
-        Ok(Some(st)) => st,
+    let timeout = Duration::from_secs(timeout_secs.max(10));
+    let (status, stdout_buf, stderr_buf) = match pipes::run(&mut cmd, timeout) {
+        Ok(Some(output)) => output,
         Ok(None) => {
-            let _ = child.kill();
-            let _ = child.wait();
             return Err((
                 "infra_fault".to_owned(),
                 "timeout".to_owned(),
                 format!(
-                    "module {} exceeded {timeout_secs}s compile timeout",
-                    module.module_name
+                    "module {} exceeded {}s compile timeout",
+                    module.module_name,
+                    timeout.as_secs()
                 ),
             ));
         }
         Err(e) => {
-            let _ = child.kill();
-            let _ = child.wait();
             return Err((
                 "infra_fault".to_owned(),
                 "environment".to_owned(),
-                format!("wait failed for {}: {e}", module.module_name),
+                format!("failed to run lean for {}: {e}", module.module_name),
             ));
         }
     };
-
-    let mut stdout_buf = String::new();
-    let mut stderr_buf = String::new();
-    if let Some(mut out) = child.stdout.take() {
-        let _ = std::io::Read::read_to_string(&mut out, &mut stdout_buf);
-    }
-    if let Some(mut err) = child.stderr.take() {
-        let _ = std::io::Read::read_to_string(&mut err, &mut stderr_buf);
-    }
 
     if !status.success() {
         return Err(classify_compile_failure(
@@ -860,6 +841,7 @@ pub fn _touch_helpers() {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use super::*;
 
     #[cfg(unix)]

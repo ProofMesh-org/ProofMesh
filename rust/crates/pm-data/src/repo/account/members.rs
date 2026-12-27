@@ -221,13 +221,15 @@ async fn revoke_token_cascade(
                    AND (claimed_by = $1 OR strpos(claimed_by, $1 || ':') = 1)
                  ORDER BY node_id ASC FOR UPDATE
              )
-             UPDATE nodes SET status = 'OPEN', claimed_by = NULL, lease_expires_at = NULL,
+             UPDATE nodes SET status = 'OPEN', lease_released_at = LEAST(lease_expires_at, $2),
+                              claimed_by = NULL, lease_expires_at = NULL,
                               initial_activity_deadline_at = NULL, session_deadline_at = NULL,
                               max_verify_attempts = NULL, token_budget = NULL, verify_attempts_used = 0
              WHERE node_id IN (SELECT node_id FROM locked)
              RETURNING node_id",
         )
         .bind(&record.member_id)
+        .bind(now)
         .fetch_all(&mut *tx)
         .await?
     } else if !cleared_agents.is_empty() {
@@ -237,13 +239,15 @@ async fn revoke_token_cascade(
                  WHERE status = 'LEASED' AND claimed_by = ANY($1)
                  ORDER BY node_id ASC FOR UPDATE
              )
-             UPDATE nodes SET status = 'OPEN', claimed_by = NULL, lease_expires_at = NULL,
+             UPDATE nodes SET status = 'OPEN', lease_released_at = LEAST(lease_expires_at, $2),
+                              claimed_by = NULL, lease_expires_at = NULL,
                               initial_activity_deadline_at = NULL, session_deadline_at = NULL,
                               max_verify_attempts = NULL, token_budget = NULL, verify_attempts_used = 0
              WHERE node_id IN (SELECT node_id FROM locked)
              RETURNING node_id",
         )
         .bind(&cleared_agents)
+        .bind(now)
         .fetch_all(&mut *tx)
         .await?
     } else {

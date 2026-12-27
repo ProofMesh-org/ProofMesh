@@ -50,9 +50,9 @@ async fn run(dsn: String, schema: String) {
     .unwrap();
     sqlx::raw_sql(
         "INSERT INTO tasks(task_id, module_name, frozen_statement, imports, allowed_imports, backend, merge_version, merge_mode)
-         VALUES ('L-mm-http', 'Demo.Http', 'theorem http_root : True', '[\"Init\"]', '[\"Init\"]', 'lean', 1, 'multi_file');
+         VALUES ('L-mm-http', 'Demo.Http', 'theorem http_root : True', '[\"Init\"]', '[\"Init\",\"Private.ProjectSecret\"]', 'lean', 1, 'multi_file');
          INSERT INTO nodes(task_id, node_id, parent_node_id, status, statement, imports, verified_body)
-         VALUES ('L-mm-http', 'n-root', NULL, 'VERIFIED', 'theorem http_root : True', '[\"Init\"]', 'by trivial');",
+         VALUES ('L-mm-http', 'n-root', NULL, 'VERIFIED', 'theorem http_root : True', '[\"Private.ProjectSecret\"]', 'by trivial');",
     )
     .execute(pool.pool())
     .await
@@ -81,6 +81,10 @@ async fn run(dsn: String, schema: String) {
         ("PROOFMESH_DATABASE_URL", &dsn),
         ("PROOFMESH_RUST_PG_SCHEMA", &schema),
         ("PROOFMESH_CAPABILITIES", "core"),
+        (
+            "PROOFMESH_RUST_MEMBER_TOKENS",
+            "Ops:metrics-test-admin:admin",
+        ),
         ("PM_MULTI_MERGE_TOKEN", MM_TOKEN),
         ("PM_MULTI_MERGE_RECEIPT_KEY", MM_KEY),
     ]))
@@ -254,6 +258,39 @@ async fn run(dsn: String, schema: String) {
     assert_eq!(settled["applied"], true);
     assert_eq!(settled["status"], "PREFLIGHT_PASSED");
     assert_eq!(settled["manifest_sha256"], manifest_sha256);
+
+    // The offline rendering above and repeated scrapes must not add samples.
+    for _ in 0..2 {
+        let (status, headers, body) = call(
+            app.clone(),
+            Request::builder()
+                .uri("/metrics")
+                .header("authorization", "Bearer metrics-test-admin")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers["content-type"], pm_domain::PROMETHEUS_CONTENT_TYPE);
+        assert_eq!(headers["cache-control"], "no-store");
+        let body = String::from_utf8(body).unwrap();
+        assert!(body.contains("# TYPE proofmesh_rust_http_requests_total counter\n"));
+        assert!(body.contains("# TYPE proofmesh_rust_lean_imports_total counter\n"));
+        let samples: Vec<_> = body
+            .lines()
+            .filter(|line| line.starts_with("proofmesh_rust_lean_imports_total{"))
+            .collect();
+        assert_eq!(samples.len(), 35);
+        assert_eq!(
+            samples.iter().filter(|line| !line.ends_with(" 0")).count(),
+            1
+        );
+        assert!(samples.contains(
+            &r#"proofmesh_rust_lean_imports_total{path="multi_file",profile="custom_other"} 1"#
+        ));
+        assert!(!body.contains("Private") && !body.contains("ProjectSecret"));
+        assert!(!body.contains("L-mm-http") && !body.contains("n-root"));
+    }
 
     pool.close().await;
 }

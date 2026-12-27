@@ -8,6 +8,10 @@ pub enum DataError {
     NotFound(String),
     #[error("conflict: {0}")]
     Conflict(String),
+    #[error(
+        "RECLAIM_COOLDOWN: this member can reclaim after {0} seconds or claim another node now"
+    )]
+    ReclaimCooldown(u64),
     #[error("invalid input: {0}")]
     InvalidInput(String),
     #[error("forbidden: {0}")]
@@ -30,6 +34,7 @@ impl DataError {
             Self::InvalidGitHubSession => DomainError::Unauthorized("GitHub login required".into()),
             Self::NotFound(msg) => DomainError::NotFound(msg),
             Self::Conflict(msg) => DomainError::Conflict(msg),
+            Self::ReclaimCooldown(_) => DomainError::Conflict(self.to_string()),
             Self::InvalidInput(msg) => DomainError::BadRequest(msg),
             Self::Forbidden(msg) => DomainError::Forbidden(msg),
             Self::PoolTimeout(msg) | Self::Unavailable(msg) => DomainError::ServiceUnavailable(msg),

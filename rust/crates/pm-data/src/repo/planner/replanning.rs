@@ -237,6 +237,7 @@ pub(super) async fn replan_node(
     }
     let updated = sqlx::query(
         "UPDATE nodes SET version=version+1,replan_count=replan_count+1,status='OPEN',
+                lease_released_at=CASE WHEN status='LEASED' THEN LEAST(lease_expires_at, $3) ELSE lease_released_at END,
                 claimed_by=NULL,lease_expires_at=NULL,initial_activity_deadline_at=NULL,
                 session_deadline_at=NULL,max_verify_attempts=NULL,token_budget=NULL,
                 verify_attempts_used=0,glue_proof=NULL,glue_helpers='',
@@ -247,6 +248,7 @@ pub(super) async fn replan_node(
     )
     .bind(node_id)
     .bind(version)
+    .bind(now)
     .fetch_one(&mut *tx)
     .await
     .map_err(map_sqlx)?;
@@ -377,12 +379,15 @@ pub(super) async fn review_count_counterexample(
             .map_err(map_sqlx)?;
         }
         sqlx::query(
-            "UPDATE nodes SET status='NEEDS_REPLAN',claimed_by=NULL,lease_expires_at=NULL,\
+            "UPDATE nodes SET status='NEEDS_REPLAN',
+             lease_released_at=CASE WHEN status='LEASED' THEN LEAST(lease_expires_at, $2) ELSE lease_released_at END,
+             claimed_by=NULL,lease_expires_at=NULL,\
              initial_activity_deadline_at=NULL,session_deadline_at=NULL,\
              max_verify_attempts=NULL,token_budget=NULL,verify_attempts_used=0 \
              WHERE node_id=$1",
         )
         .bind(node_id)
+        .bind(now)
         .execute(&mut *tx)
         .await
         .map_err(map_sqlx)?;

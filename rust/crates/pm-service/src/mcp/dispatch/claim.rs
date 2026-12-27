@@ -138,10 +138,9 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                     self.config.max_active_leases_per_member
                 },
             })
-            .await
-            .map_err(DataError::into_domain)?;
+            .await;
         Ok(match lease {
-            Some(lease) => {
+            Ok(Some(lease)) => {
                 let mut reply = json!(lease);
                 annotate_empty_checkpoint(&mut reply);
                 self.annotate_handoffs(session, std::slice::from_mut(&mut reply))
@@ -149,7 +148,15 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 reply["dispatched"] = json!(true);
                 reply
             }
-            None => {
+            Err(ref error @ DataError::ReclaimCooldown(seconds)) => json!({
+                "node_id": null,
+                "claimed": false,
+                "dispatched": false,
+                "reason": error.to_string(),
+                "retry_after_seconds": seconds,
+            }),
+            Err(error) => return Err(error.into_domain().into()),
+            Ok(None) => {
                 let mode = self
                     .repo
                     .current_schedule_mode(now)

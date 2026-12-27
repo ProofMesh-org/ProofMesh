@@ -91,6 +91,7 @@ fn unwired_config() -> HostConfig {
         metacognition: false,
         client_artifacts_hosted: false,
         installer_origin: None,
+        installer_channel: None,
         build_commit: None,
         deployed_at: None,
         github_login: false,
@@ -109,6 +110,7 @@ fn unwired_config() -> HostConfig {
         reclaim_interval: Duration::from_secs(5),
         background_tasks: false,
         mcp_lease_ttl: Duration::from_secs(1800),
+        lease_reclaim_cooldown_secs: 300,
         dispatch_guard_ttl: Some(Duration::from_secs(
             pm_domain::projects::DEFAULT_DISPATCH_GUARD_TTL_SECS,
         )),

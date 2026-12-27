@@ -300,13 +300,15 @@ pub(super) async fn manage_github(
                          )
                          ORDER BY node_id ASC FOR UPDATE
                      )
-                     UPDATE nodes SET status = 'OPEN', claimed_by = NULL, lease_expires_at = NULL,
+                     UPDATE nodes SET status = 'OPEN', lease_released_at = LEAST(lease_expires_at, $3),
+                                      claimed_by = NULL, lease_expires_at = NULL,
                                       initial_activity_deadline_at = NULL, session_deadline_at = NULL,
                                       max_verify_attempts = NULL, token_budget = NULL, verify_attempts_used = 0
                      WHERE node_id IN (SELECT node_id FROM locked)",
                 )
                 .bind(&member)
                 .bind(&agents)
+                .bind(now)
                 .execute(&mut *tx)
                 .await?;
                 sqlx::query(

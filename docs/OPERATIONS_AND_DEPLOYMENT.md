@@ -98,6 +98,26 @@ jq -s 'group_by([.pm_route,.pm_encoding]) | map({
 - **Docker 验证镜像构建**：各档镜像及 `participant-v3`/`participant-v1` 的构建与制品校验见[Verifier 镜像发布](IMAGE_RELEASE.md)。
 - **回滚**：从 `/etc/proofmesh/pm-host.env` 移除 `PM_VERIFY_*`（或清空 `PM_VERIFY_DELIVERY_LANES`）并重启 `pm-host`，即可立即恢复 fail-closed 默认态，无需回退数据库迁移。
 
+### 观察 Lean 有效导入分布
+
+管理员可从内部 `GET /metrics` 读取 `proofmesh_rust_lean_imports_total{path,profile}`。每个 Host 固定输出 35 条序列，重启清零。只统计组装后的直接导入集合，不追踪传递依赖，不输出模块名或任务标识。
+
+| `profile` | 互斥分类 |
+| --- | --- |
+| `none` | 没有显式导入 |
+| `stdlib_only` | 仅有 `Init`、`Std`、`Lean` 或其子模块 |
+| `mathlib_submodule_only` | 至少一个 `Mathlib.*`，其余只能是标准库，无根 `Mathlib` |
+| `mathlib_root` | 含根 `Mathlib`，包括与其他包混用的情况 |
+| `custom_other` | 无根 `Mathlib` 且含其他包，包括与 `Mathlib.*` 混用 |
+
+`single_node`（正式提交）、`draft`（含自动闭合探测）、`decompose`、`replan`、`single_file` 和 `delivery`（有有效导入集合的 v4 交付）每次发起入队计一次，包括失败和实际重发。只轮询或复用已有作业不计。`multi_file` 在 Host 应用通过或拒绝回执后按证明节点计数，不含生成的辅助文件。请按路径分开查看，避免把节点数与入队次数相加。
+
+用以下 PromQL 比较最近一小时正式提交与草稿的导入分布，评估[精确导入优化](https://github.com/ProofMesh-org/ProofMesh-Verifier/issues/57)能覆盖的请求量。实际冷启动收益还需在 Verifier 侧测量。
+
+```promql
+sum by (path, profile) (increase(proofmesh_rust_lean_imports_total{path=~"single_node|draft"}[1h]))
+```
+
 ### 提交失败排查与同键重试核对
 
 - **表归属与历史表退役**：迁移 `0026` 已永久删除旧内置表 `public_verification_jobs` 与 `verification_jobs`。当前 `pm-host` 区分两张账本（迁移 `0028` / `0030`）：
@@ -150,18 +170,21 @@ caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile
 
 预发（`dev`）自动部署由 `.github/workflows/build-host.yml` 与 `.github/workflows/deploy-staging.yml` 组成：
 
+- **公网地址**：组织级 Actions variable `PROOFMESH_STAGING_ORIGIN` 是预发 Host 构建、DEV 安装包与外部健康检查的共同配置。必须是无路径、无末尾斜杠的 HTTPS origin；缺失或无效时停止发布。生产构建不读取此变量。
+- **首次迁移**：确认预发机现存 `PROOFMESH_INSTALLER_ORIGIN` 与组织变量一致（若不一致，预发 Host 会拒绝启动）；通过正常部署核对 `/api/web/bootstrap` 中的 `installer_origin` 和 `installer_channel=dev`。仅在预发机移除重复的本地 installer origin / channel 配置，再重新部署验收。不要移除独立的浏览器 OAuth origin 配置 `PROOFMESH_ORIGIN`（预发机目前在 `/etc/proofmesh/server.env` 中）。若将来更换预发域名，仍需单独更新 OAuth provider 回调 URL 与 `PROOFMESH_ORIGIN`。不要修改生产。
+
 - **构建与缓存**：`build-host.yml` 使用 `Swatinem/rust-cache` 同时缓存 `rust -> target` 与 `independent-verifier -> target`，对静态 musl 二进制 `pm-host` / `pm-worker` 执行 `strip --strip-all`（再复核 `file` / `ldd` 与生成 `.sha256`）并用 `GZIP=-9` 打包 `.tar.gz`，与 `deploy/proofmesh-host-deploy.sh` 及生产接收器完全兼容。
 - **并发与快速通道**：`deploy-staging.yml` 在工作流级别按分支/PR 取消过期构建，同时在 `deploy` 作业单独串行化 SSH 发布，确保不会并发向预发机推包。已在 PR 通过完整 Rust CI 的 `dev` 提交，可手动触发 `workflow_dispatch` 并勾选 `skip_rust_ci=true` 走快速发布路径。
 - **SSH 传输加固**：推包禁用 SSH 二次压缩（`-o Compression=no`）并开启 `-o TCPKeepAlive=yes`，失败时自动重试 1 次。
 
 ### 外部匿名健康检查矩阵（`scripts/staging_smoke.sh`）
 
-部署完成后，`deploy-staging.yml` 调用纯 `bash` + `curl` + `jq` 的只读脚本 [scripts/staging_smoke.sh](../scripts/staging_smoke.sh) 验证预发匿名契约（不携带任何凭据）。可通过环境变量配置 `STAGING_HEALTH_BASE`（默认 `https://proofmesh.atan2.cc`）、`EXPECTED_SHA`（校验 `/api/runtime` 与 `/api/web/bootstrap` 的 `.commit`）、`STAGING_SMOKE_RETRIES`（默认 `3`，CI 设为 `4`）与 `STAGING_REQUIRE_PUBLIC_PROJECTS`（默认 `0`，设为 `1` 时公开项目为空直接失败）。
+部署完成后，`deploy-staging.yml` 调用纯 `bash` + `curl` + `jq` 的只读脚本 [scripts/staging_smoke.sh](../scripts/staging_smoke.sh) 验证预发匿名契约（不携带任何凭据）。可通过环境变量配置 `STAGING_HEALTH_BASE`（或 `PROOFMESH_STAGING_ORIGIN`，无默认地址）、`EXPECTED_SHA`（校验 `/api/runtime` 与 `/api/web/bootstrap` 的 `.commit`）、`STAGING_SMOKE_RETRIES`（默认 `3`，CI 设为 `4`）与 `STAGING_REQUIRE_PUBLIC_PROJECTS`（默认 `0`，设为 `1` 时公开项目为空直接失败）。
 
 | 检查项 | 方法与路径 | 预期状态码 | 契约断言与设置理由 |
 | --- | --- | --- | --- |
 | 运行时元数据 | `GET /api/runtime` | `200` | 合法 JSON，`api_mode == "headless"`，`.capabilities` 非空数组；设置 `EXPECTED_SHA` 时 `.commit` 精确匹配。 |
-| 浏览器引导 | `GET /api/web/bootstrap` | `200` | 合法 JSON，`.capabilities` 为数组；设置 `EXPECTED_SHA` 时 `.commit` 精确匹配，防止前端引导路由回退为 404（#1003）。 |
+| 浏览器引导 | `GET /api/web/bootstrap` | `200` | 合法 JSON，`.capabilities` 为数组；设置 `EXPECTED_SHA` 时 `.commit` 精确匹配，部署流程同时断言 `installer_origin` 等于组织变量且 `installer_channel=dev`；防止前端引导路由回退为 404（#1003）。 |
 | 公开实时大屏 | `GET /api/cluster/live?public=1` | `200` | 合法 JSON，包含 `.online` 与 `.leaderboards` 对象。 |
 | 站点公告 | `GET /api/site-notices` | `200` | 合法 JSON，验证匿名公告接口可读。 |
 | 模型分级 | `GET /api/models/tiers` | `200` | 合法 JSON，验证静态模型分级契约可达。 |
@@ -180,6 +203,7 @@ caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile
 当 CI 已产出 `pm-host-staging-release` 归档但 SSH 部署因网络抖动失败，或需要重放指定构建时，可在本地使用 [scripts/manual_deploy_staging.sh](../scripts/manual_deploy_staging.sh) 直接推包并立即执行 `staging_smoke.sh`：
 
 ```sh
+export PROOFMESH_STAGING_ORIGIN="$(gh variable get PROOFMESH_STAGING_ORIGIN --org ProofMesh-org)"
 bash scripts/manual_deploy_staging.sh
 bash scripts/manual_deploy_staging.sh --run-id <RUN_ID>
 SSH_TARGET=proofmesh-staging bash scripts/manual_deploy_staging.sh \

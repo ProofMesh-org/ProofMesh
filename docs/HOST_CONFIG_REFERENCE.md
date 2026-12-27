@@ -100,6 +100,7 @@ PROOFMESH_CAPABILITIES  >  PROOFMESH_RUST_ROUTES  >  PROOFMESH_RUST_TAKEOVER  > 
 | `PROOFMESH_RUST_MEMBER_TIER_OVERRIDES` | 无 | `config.rs`, `config/parsing.rs` | 按成员模型分级覆盖规则 |
 | `PROOFMESH_RUST_MODEL_TIER_OVERRIDES_FILE` | 无 | `config/tier_file.rs` | [模型分级 JSON 文件](MODEL_TIERS.md#运行时更新模型分级)，主变量为空时兼容 `PROOFMESH_MODEL_TIERS_FILE`。启动读取，配置无效会阻止服务启动。启用 admin-control 后通过 `POST /api/admin/model-tiers/reload` 重读。路径与环境基线变更须重启，Rust Host 不支持 SIGHUP 或通用配置 reload。 |
 | `PROOFMESH_RUST_RECLAIM_INTERVAL_SECS` | `5` | `config.rs` | 过期租约回收周期（`1..=300` 秒） |
+| `PROOFMESH_RUST_LEASE_RECLAIM_COOLDOWN_SECS` | `300` | `config.rs` | 原持有成员重新领取同一节点的冷却秒数（整数 `0..=4294967295`，`0` 关闭）。所有 Host 使用同一配置，重启生效 |
 | `PROOFMESH_RUST_MCP_LEASE_TTL_SECS` | `1800` | `config.rs` | MCP 节点认领租约 TTL（`60..=86400` 秒） |
 | `PROOFMESH_RUST_DISPATCH_GUARD_TTL_SECS` | `1800` | `config.rs` | v4 项目派发守卫租约 TTL（`60..=86400` 秒；`0` 禁用自动过期） |
 | `PROOFMESH_RUST_MAX_ACTIVE_LEASES_PER_MEMBER` | 无上限 | `config.rs` | 单成员活跃租约硬上限 |

@@ -198,3 +198,80 @@ async fn concurrent_claims_skip_locked_batch_and_recheck_stale_candidates() {
     pool.close().await;
     cleanup.finish().await;
 }
+
+#[tokio::test]
+async fn failure_cooldown_preserves_empty_poll_and_distinguishes_no_match() {
+    use super::{json, Arc, McpConfig, McpOutcome, McpService, Value};
+    let Some((pool, cleanup)) = fixture().await else {
+        return;
+    };
+    sqlx::raw_sql(
+        "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend)
+         VALUES ('t','Demo','True','[]','lean');
+         INSERT INTO nodes(task_id,node_id,status,statement,imports)
+         VALUES ('t','only','OPEN','True','[]');",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    let repo = PgRepositories::new(pool.clone()).with_lease_reclaim_cooldown(60);
+    let planner = Arc::new(RepositoryPlannerTools::new(repo.clone(), "lean"));
+    let mcp = McpService::new(repo, McpConfig::default().with_planner_tools(planner));
+    let user = session();
+    let call = async |name: &str, args: Value, now: f64| {
+        let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":name,"arguments":args}});
+        let McpOutcome::Reply(reply) = mcp.dispatch(&user, &request, now).await else {
+            panic!("expected MCP reply");
+        };
+        let result = &reply["result"];
+        let text = result["content"][0]["text"].as_str().unwrap();
+        if result["isError"] == true {
+            return Err(text.to_owned());
+        }
+        Ok(serde_json::from_str::<Value>(text).unwrap())
+    };
+    let auto = json!({"task_id":"t","model_id":"gpt-6-luna"});
+    let first = call("claim_node", auto.clone(), 100.).await.unwrap();
+    assert_eq!(first["node_id"], "only");
+    let report = json!({"node_id":"only","lease_epoch":first["lease_epoch"],
+        "failure_class":"LOCAL_STUCK","submission_id":"failed-1"});
+    assert_eq!(
+        call("report_failure", report.clone(), 110.).await.unwrap()["released"],
+        true
+    );
+    assert_eq!(
+        call("report_failure", report, 120.).await.unwrap()["replayed"],
+        true
+    );
+    let direct = json!({"node_id":"only","agent_id":"Tester:2","model_id":"gpt-6-luna"});
+    let error = call("claim_node", direct.clone(), 120.5).await.unwrap_err();
+    assert!(
+        error.contains("RECLAIM_COOLDOWN") && error.contains("50 seconds"),
+        "{error}"
+    );
+    let poll = call("claim_node", auto, 120.5).await.unwrap();
+    assert!(poll["node_id"].is_null());
+    assert_eq!(poll["claimed"], false);
+    assert_eq!(poll["dispatched"], false);
+    assert_eq!(poll["retry_after_seconds"], 50);
+    assert!(poll["reason"]
+        .as_str()
+        .unwrap()
+        .contains("RECLAIM_COOLDOWN"));
+    let no_match = call(
+        "claim_node",
+        json!({"task_id":"absent","model_id":"gpt-6-luna"}),
+        121.,
+    )
+    .await
+    .unwrap();
+    assert!(no_match.get("retry_after_seconds").is_none());
+    let next = call("claim_node", direct, 170.).await.unwrap();
+    assert_eq!(
+        next["lease_epoch"],
+        first["lease_epoch"].as_i64().unwrap() + 1
+    );
+    pool.close().await;
+    cleanup.finish().await;
+}

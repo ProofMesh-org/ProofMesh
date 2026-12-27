@@ -188,6 +188,8 @@ ON CONFLICT (operation, member_id, agent_id, node_id, lease_epoch, submission_id
 pub(super) const CAS_CLAIM_NODE: &str = "
 UPDATE nodes
 SET status = 'LEASED',
+    lease_member_key = $11,
+    lease_released_at = NULL,
     claimed_by = $1,
     model_id = $2,
     model_family = $3,

@@ -261,6 +261,12 @@
       "name": "task-multi-file-merge",
       "sql": "ALTER TABLE tasks\n    ADD COLUMN IF NOT EXISTS merge_mode TEXT NOT NULL DEFAULT 'single_file'\n        CHECK (merge_mode IN ('single_file', 'multi_file'));\nALTER TABLE tasks\n    ADD COLUMN IF NOT EXISTS merged_manifest_json TEXT;\n",
       "checksum": "71c95c730289186cde373f78c8b4a6d294a88b7af527b6eb8138385e82cda715"
+    },
+    {
+      "version": 46,
+      "name": "lease-reclaim-cooldown",
+      "sql": "-- One slot per node. Claims replace the member and clear the release time.\n-- Keep both values on the row locked by direct and SKIP LOCKED claims.\nALTER TABLE nodes\n    ADD COLUMN IF NOT EXISTS lease_member_key TEXT,\n    ADD COLUMN IF NOT EXISTS lease_released_at DOUBLE PRECISION;\n\n-- Preserve authenticated identity for leases spanning the upgrade. As in\n-- 0006, use the agent prefix only for legacy leases without a session.\nUPDATE nodes n\nSET lease_member_key = COALESCE((\n    SELECT s.member_key FROM contribution_sessions s\n    WHERE s.node_id = n.node_id AND s.lease_epoch = n.lease_epoch\n      AND s.outcome = 'ACTIVE' AND s.agent_id = n.claimed_by\n    ORDER BY s.session_id DESC LIMIT 1\n), btrim(split_part(n.claimed_by, ':', 1)))\nWHERE n.status = 'LEASED' AND n.lease_member_key IS NULL AND n.claimed_by IS NOT NULL;\n",
+      "checksum": "18fd8bbcb0c3d261efd948bdcb5a497c2ad24cfe913a9b921069c5df4786ef7e"
     }
   ]
 }

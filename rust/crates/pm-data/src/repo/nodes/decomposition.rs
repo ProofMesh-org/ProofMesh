@@ -439,6 +439,7 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
                 .bind(keep_id)
                 .bind(1_i32)
                 .bind(0_i32)
+                .bind(&req.member_key)
                 .fetch_optional(&mut **tx)
                 .await?;
             let Some(claimed_row) = claimed_row else {

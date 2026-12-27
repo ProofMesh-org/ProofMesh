@@ -31,6 +31,10 @@ use std::time::Instant;
 // batches fall through in order under the same member quota lock.
 const CLAIM_CANDIDATE_BATCH_SIZE: usize = 128;
 
+fn retry_after_seconds(retry_at: f64, now: f64) -> Option<u64> {
+    (retry_at > now).then_some((retry_at - now).ceil() as u64)
+}
+
 pub(super) fn initial_claim_expiries(
     now: f64,
     capped_lease_expiry: f64,
@@ -259,6 +263,24 @@ pub(super) async fn claim_node(
         ));
     }
 
+    // The node lock serializes this read with every release. Even before
+    // the sweeper runs, an expired lease has already started its cooldown.
+    if !req.planner_override
+        && repo.lease_reclaim_cooldown_secs > 0
+        && row.try_get::<Option<&str>, _>("lease_member_key")? == Some(&req.member_key)
+    {
+        let released_at = if expired_lease {
+            lease_expires_at
+        } else {
+            row.try_get("lease_released_at")?
+        };
+        if let Some(seconds) = released_at.and_then(|at| {
+            retry_after_seconds(at + f64::from(repo.lease_reclaim_cooldown_secs), req.now)
+        }) {
+            return Err(DataError::ReclaimCooldown(seconds));
+        }
+    }
+
     if expired_lease {
         sqlx::query(EXPIRE_ACTIVE_SESSION_FOR_NODE)
             .bind(req.now)
@@ -298,6 +320,7 @@ pub(super) async fn claim_node(
         .bind(&req.node_id)
         .bind(version)
         .bind(lease_epoch)
+        .bind(&req.member_key)
         .fetch_optional(&mut *tx)
         .await?;
     let Some(claimed_row) = updated else {
@@ -407,22 +430,33 @@ pub(super) async fn claim_next_node(
         }
 
         let mut candidate = None;
+        let mut earliest_retry: Option<f64> = None;
         for batch in req.candidates.chunks(CLAIM_CANDIDATE_BATCH_SIZE) {
-            candidate = select_next_claim_candidate_batch(
+            let Some(row) = select_next_claim_candidate_batch(
                 &mut tx,
                 batch,
                 req,
                 task_ids,
                 &exclude_task_ids,
                 skeleton_only,
+                repo.lease_reclaim_cooldown_secs,
             )
-            .await?;
-            if candidate.is_some() {
-                break;
+            .await?
+            else {
+                continue;
+            };
+            if let Some(at) = row.try_get::<Option<f64>, _>("retry_at")? {
+                earliest_retry = Some(earliest_retry.map_or(at, |previous| previous.min(at)));
+                continue;
             }
+            candidate = Some(row);
+            break;
         }
         let Some(candidate) = candidate else {
             tx.commit().await?;
+            if let Some(seconds) = earliest_retry.and_then(|at| retry_after_seconds(at, req.now)) {
+                return Err(DataError::ReclaimCooldown(seconds));
+            }
             return Ok(None);
         };
 

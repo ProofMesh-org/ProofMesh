@@ -204,10 +204,22 @@ pub fn is_preflight_target(name: &str) -> bool {
 /// binds the exact source checked by Lean. For builds these bytes must match
 /// both the work spec's digest and the worker's pre-installed, admitted file.
 pub fn assemble_delivery_lean(
+    request: VerifierRequestEnvelope,
+    kind: &str,
+    spec: &Value,
+    content: &str,
+) -> Result<Option<VerifierLeanPayload>, DomainError> {
+    assemble_delivery_lean_observed(request, kind, spec, content, |_| {})
+}
+
+// Only notify the dispatcher for a ready payload assembled from a validated
+// import set. Module builds carry opaque source, not an empty import set.
+pub(super) fn assemble_delivery_lean_observed(
     mut request: VerifierRequestEnvelope,
     kind: &str,
     spec: &Value,
     content: &str,
+    observe: impl FnOnce(&BTreeSet<String>),
 ) -> Result<Option<VerifierLeanPayload>, DomainError> {
     if request.content_sha256 != hex::encode(Sha256::digest(content.as_bytes())) {
         return Err(DomainError::Conflict(
@@ -247,6 +259,7 @@ pub fn assemble_delivery_lean(
         let Some(leaf) = assemble_v4_glue_delivery(&request.work_id, kind, spec, content)? else {
             return Ok(None);
         };
+        observe(&leaf.effective_imports);
         request.content_sha256 = leaf.content_sha256;
         return Ok(Some(VerifierLeanPayload {
             request,
@@ -288,6 +301,7 @@ pub fn assemble_delivery_lean(
         }
         _ => return Ok(None),
     };
+    observe(&leaf.effective_imports);
     request.content_sha256 = leaf.content_sha256;
     Ok(Some(VerifierLeanPayload {
         request,

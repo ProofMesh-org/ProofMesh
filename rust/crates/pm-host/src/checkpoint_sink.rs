@@ -524,10 +524,14 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn optional_archive_accepts_enriched_checkpoints_without_legacy_file() {
-        use pm_domain::event_stream::Reader;
+        use pm_domain::event_stream::{Reader, Record};
         use serde_json::json;
         use std::os::unix::fs::DirBuilderExt;
 
+        let legacy = json!({
+            "schema": pm_domain::checkpoint::CHECKPOINT_SCHEMA, "service": "pm-host",
+            "ts_ms": 11, "outcome": "error", "elapsed_ms": 9000
+        });
         let events = [
             CheckpointEvent::new("host", "synthetic", "sample"),
             CheckpointEvent::new("router", "http", "http.request.done")
@@ -535,6 +539,7 @@ mod tests {
                 .detail_kv("path", json!("/synthetic-path")),
             CheckpointEvent::new("router", "http", "http.request.done")
                 .outcome(CheckpointOutcome::Conflict)
+                .elapsed_ms(3.0)
                 .detail_kv("status", json!(409)),
             CheckpointEvent::new("router", "http", "http.request.done")
                 .outcome(CheckpointOutcome::Timeout)
@@ -568,6 +573,7 @@ mod tests {
         tracing::dispatcher::with_default(&dispatch, || {
             let span = tracing::info_span!("pm_req", request_id = "synthetic-request");
             let _entered = span.enter();
+            tracing::info!(target: CHECKPOINT_TARGET, checkpoint_json = %legacy);
             for event in &events {
                 tracing::info!(target: CHECKPOINT_TARGET, checkpoint_json = %event.to_json_line());
             }
@@ -593,13 +599,28 @@ mod tests {
             .map(|path| std::fs::read_to_string(path).unwrap())
             .collect();
         let mut reader = Reader::default();
-        assert_eq!(raw.lines().count(), events.len());
-        for (line, event) in raw.lines().zip(&events) {
-            let row: Value = serde_json::from_str(line).unwrap();
-            assert_eq!(row["schema"], "pm.event.v2");
-            assert!(row["stored_ms"].is_u64());
-            assert_eq!(row["request_id"].as_str().unwrap().len(), 64);
-            assert_eq!(row["stream"], "diagnostic");
+        let records: Vec<_> = raw
+            .lines()
+            .map(|line| {
+                let record = reader.read(line.as_bytes(), None).unwrap();
+                let row: Value = serde_json::from_str(line).unwrap();
+                assert_eq!(record.fields(), &row);
+                assert_eq!(row["schema"], "pm.event.v2");
+                assert!(row["stored_ms"].is_u64());
+                assert_eq!(row["request_id"].as_str().unwrap().len(), 64);
+                assert_eq!(row["stream"], "diagnostic");
+                record
+            })
+            .collect();
+        assert_eq!(records.len(), events.len() + 1);
+        let old = records[0].fields();
+        assert_eq!(old["stage"], "legacy.checkpoint");
+        assert_eq!(
+            old["detail"],
+            json!({"outcome": "error", "duration_ms": 9000})
+        );
+        for (record, event) in records[1..].iter().zip(&events) {
+            let row = record.fields();
             let stage = match event.stage.as_str() {
                 "sample" => "legacy.checkpoint",
                 stage => stage,
@@ -609,8 +630,36 @@ mod tests {
                 row["detail"],
                 json!({"outcome": event.outcome, "duration_ms": event.elapsed_ms.round() as u64})
             );
-            assert_eq!(reader.read(line.as_bytes(), None).unwrap().fields(), &row);
         }
+
+        // Raw sample count, failure fraction and mean latency before dashboard thresholds.
+        let http_stats = |records: &[Record]| {
+            let mut count = 0;
+            let mut errors = 0;
+            let mut total_ms = 0;
+            for row in records.iter().map(Record::fields) {
+                if row["stage"] != "http.request.done" {
+                    continue;
+                }
+                match row["detail"]["outcome"].as_str() {
+                    Some("error" | "timeout") => errors += 1,
+                    Some("ok" | "conflict") => (),
+                    _ => continue,
+                }
+                count += 1;
+                total_ms += row["detail"]["duration_ms"].as_u64().unwrap();
+            }
+            let mean = |n: u64| {
+                if count > 0 {
+                    Some(n as f64 / count as f64)
+                } else {
+                    None
+                }
+            };
+            (count, mean(errors), mean(total_ms))
+        };
+        assert_eq!(http_stats(&records), (4, Some(0.5), Some(1255.0)));
+        assert_eq!(http_stats(&records[..2]), (0, None, None));
         assert!(!raw.contains("synthetic-request"));
         assert!(!raw.contains("synthetic-path"));
         std::fs::remove_dir_all(directory).unwrap();

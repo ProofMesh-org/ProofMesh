@@ -204,8 +204,10 @@ def test_participant_publish_channel_and_permissions():
     assert workflow["permissions"] == {"contents": "read"}
     client = next(step for step in workflow["jobs"]["test"]["steps"]
                   if step.get("with", {}).get("repository") == "ProofMesh-org/proofmesh-client")
-    pins = json.loads((root / "deploy/production/release.json").read_text())
-    assert client["with"]["ref"] == pins["client"]
+    assert re.fullmatch(r"[0-9a-f]{40}", client["with"]["ref"])
+    exercise = next(step for step in workflow["jobs"]["test"]["steps"]
+                    if step.get("name") == "Exercise the DEV installer against the same candidate")
+    assert "scripts/check_dev_compose.py" in exercise["run"]
     assert client["with"]["persist-credentials"] == "false"
     publish = workflow["jobs"]["publish"]
     assert publish["needs"] == ["test", "release-request"]
@@ -1058,3 +1060,35 @@ def test_participant_entrypoint_requires_valid_revision_and_exports_workspace_lo
         "rev": valid_rev,
         "lock": "/tmp/proofmesh-workspace.lock",
     }
+
+@pytest.mark.parametrize("checkout_crlf", [False, True])
+def test_dev_compose_checks_embedded_candidate(tmp_path, checkout_crlf):
+    from zipfile import ZipFile
+    from scripts.check_dev_compose import check_dev_compose
+
+    root = Path(__file__).resolve().parents[1]
+    stable = (root / "deploy/verifier/compose.yml").read_bytes().replace(b"\r\n", b"\n")
+    compose = tmp_path / "compose.yml"
+    compose.write_bytes(stable.replace(b"\n", b"\r\n") if checkout_crlf else stable)
+    revision = "a" * 40
+    candidate = re.sub(
+        rb"participant-v3\.\d+\.\d+",
+        b"participant-v3-dev-" + revision.encode(),
+        stable,
+    )
+    bundle = tmp_path / "client.pyz"
+    cases = (
+        (candidate, True),
+        (stable, False),
+        (candidate + b"\n", False),
+        (candidate.replace(b"\n", b"\r\n"), False),
+        (candidate.replace(b"    init:", b"   init:", 1), False),
+    )
+    for contents, valid in cases:
+        with ZipFile(bundle, "w") as archive:
+            archive.writestr("proofmesh_client/installers/compose.yml", contents)
+        if valid:
+            check_dev_compose(compose, bundle, revision)
+        else:
+            with pytest.raises(ValueError, match="Compose differs"):
+                check_dev_compose(compose, bundle, revision)

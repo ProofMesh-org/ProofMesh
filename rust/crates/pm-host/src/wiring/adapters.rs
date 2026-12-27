@@ -17,7 +17,9 @@ impl HostMetricsService {
 impl MetricsService for HostMetricsService {
     async fn render_metrics(&self, _now: f64) -> Result<String, DomainError> {
         let runtime = self.telemetry.snapshot();
-        Ok(self.metrics.render_prometheus_metrics(Some(&runtime)))
+        let mut body = self.metrics.render_prometheus_metrics(Some(&runtime));
+        self.telemetry.lean_imports.append_metrics(&mut body);
+        Ok(body)
     }
 }
 

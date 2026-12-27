@@ -14,18 +14,29 @@
 
 #[path = "pm_lake_merge/builder.rs"]
 mod builder;
+#[path = "pm_lake_merge/cache.rs"]
+mod cache;
+#[cfg(test)]
+#[path = "pm_lake_merge/dag_tests.rs"]
+mod dag_tests;
 #[path = "pm_lake_merge/http.rs"]
 mod http;
+#[path = "pm_lake_merge/mem_gate.rs"]
+mod mem_gate;
 #[path = "pm_lake_merge/runner.rs"]
 mod runner;
 #[path = "pm_lake_merge/sandbox.rs"]
 mod sandbox;
+#[path = "pm_lake_merge/scheduler.rs"]
+mod scheduler;
 
 use builder::{
     export_ndjson_to_project, resolve_lean_path_from_lake, sign_outcome, verify_exported_project,
     ExportOptions, VerifyOptions, VerifyOutcome, DEFAULT_TOOLCHAIN,
 };
+use cache::{is_verifiable_baseline_sha256, CacheConfig, DEFAULT_CACHE_MAX_MB};
 use http::HostClient;
+use mem_gate::DEFAULT_MIN_FREE_MEMORY_MB;
 use pm_domain::{MultiMergeReceiptPayload, SignedMultiMergeReceipt};
 use runner::{run_cycle, BackoffTracker, CycleConfig, MultiMergeHostApi, RealProjectVerifier};
 use sandbox::{
@@ -42,10 +53,10 @@ use std::time::{Duration, Instant};
 fn usage() -> &'static str {
     "Usage:\n\
      \tpm-lake-merge export (--input <ndjson> | --host-url <url> --task-id <id> [--merge-version <n>] [--token-file <path>]) --out-dir <dir> [--toolchain <tc>] [--mathlib-rev <rev>]\n\
-     \tpm-lake-merge verify --project-dir <dir> [--build-dir <dir>] --lean-bin <path> (--lean-path <path> | --lake-bin <path> --lake-dir <dir>) [--sandbox bwrap|direct-unsafe] [--bwrap-bin <path>] [--jobs <n>] [--lean-threads <n>] [--memory-mb <mb>] [--module-timeout-secs <s>] [--worker-id <id>] [--toolchain <tc>] [--baseline-manifest-sha256 <hex>] [--outcome-out <path>]\n\
+     \tpm-lake-merge verify --project-dir <dir> [--build-dir <dir>] [--cache-dir <dir|none>] [--cache-max-mb <mb>] --lean-bin <path> (--lean-path <path> | --lake-bin <path> --lake-dir <dir>) [--sandbox bwrap|direct-unsafe] [--bwrap-bin <path>] [--jobs <n>] [--lean-threads <n>] [--memory-mb <mb>] [--min-free-memory-mb <mb>] [--module-timeout-secs <s>] [--worker-id <id>] [--toolchain <tc>] [--baseline-manifest-sha256 <hex>] [--outcome-out <path>]\n\
      \tpm-lake-merge sign --outcome <path> --out <path> [--receipt-key-file <path>]\n\
      \tpm-lake-merge settle --host-url <url> --receipt <path> [--token-file <path>]\n\
-     \tpm-lake-merge run-once --host-url <url> --work-dir <dir> --lean-bin <path> (--lean-path <path> | --lake-bin <path> --lake-dir <dir>) [--sandbox bwrap|direct-unsafe] [--bwrap-bin <path>] [--token-file <path>] [--receipt-key-file <path>] [--archive-dir <dir>] [--jobs <n>] [--lean-threads <n>] [--memory-mb <mb>] [--module-timeout-secs <s>] [--worker-id <id>] [--toolchain <tc>] [--baseline-manifest-sha256 <hex>] [--mathlib-rev <rev>]\n\
+     \tpm-lake-merge run-once --host-url <url> --work-dir <dir> [--cache-dir <dir|none>] [--cache-max-mb <mb>] --lean-bin <path> (--lean-path <path> | --lake-bin <path> --lake-dir <dir>) [--sandbox bwrap|direct-unsafe] [--bwrap-bin <path>] [--token-file <path>] [--receipt-key-file <path>] [--archive-dir <dir>] [--jobs <n>] [--lean-threads <n>] [--memory-mb <mb>] [--min-free-memory-mb <mb>] [--module-timeout-secs <s>] [--worker-id <id>] [--toolchain <tc>] [--baseline-manifest-sha256 <hex>] [--mathlib-rev <rev>]\n\
      \tpm-lake-merge daemon   (same flags as run-once plus [--poll-secs <n>])\n\
      \nEnvironment (fallback when --token-file / --receipt-key-file are omitted; scrubbed before spawning children):\n\
      \tPM_MULTI_MERGE_TOKEN         Bearer token for /internal/multi-merge/* (export, settle, run-once, daemon)\n\
@@ -121,6 +132,7 @@ fn read_secret(
 fn build_verify_opts(
     flags: &BTreeMap<String, String>,
     masked_secret_paths: Vec<PathBuf>,
+    default_cache_dir: Option<PathBuf>,
 ) -> Result<VerifyOptions, String> {
     let lean_bin = PathBuf::from(req_flag(flags, "--lean-bin")?);
     let base_lean_path = if let Some(lp) = flags.get("--lean-path") {
@@ -137,6 +149,7 @@ fn build_verify_opts(
         .map_err(|_| "invalid --lean-threads".to_owned())?;
     let memory_mb = u32::try_from(opt_usize(flags, "--memory-mb", 12288)?)
         .map_err(|_| "invalid --memory-mb".to_owned())?;
+    let min_free_memory_mb = opt_u64(flags, "--min-free-memory-mb", DEFAULT_MIN_FREE_MEMORY_MB)?;
     let module_timeout_secs = opt_u64(flags, "--module-timeout-secs", 300)?;
     let worker_id = flags
         .get("--worker-id")
@@ -156,6 +169,35 @@ fn build_verify_opts(
         flags.get("--bwrap-bin").map(String::as_str),
         masked_secret_paths,
     )?;
+    let cache_max_mb = opt_u64(flags, "--cache-max-mb", DEFAULT_CACHE_MAX_MB)?;
+    let baseline_verified = is_verifiable_baseline_sha256(&baseline_manifest_sha256);
+    let cache_dir = match flags.get("--cache-dir").map(|s| s.trim()) {
+        Some("") | Some("none") | Some("off") | Some("disabled") => None,
+        Some(dir) => {
+            if baseline_verified {
+                Some(PathBuf::from(dir))
+            } else {
+                eprintln!(
+                    "[pm-lake-merge] warning: disabling persistent .olean cache (--cache-dir {dir:?}) because --baseline-manifest-sha256 is unset or all-zero; pass a verifiable non-zero 64-hex manifest SHA-256 to enable cross-run caching"
+                );
+                None
+            }
+        }
+        None => {
+            if default_cache_dir.is_some() && !baseline_verified {
+                eprintln!(
+                    "[pm-lake-merge] persistent .olean cache disabled by default (no verifiable --baseline-manifest-sha256); running cold builds"
+                );
+                None
+            } else {
+                default_cache_dir
+            }
+        }
+    };
+    let cache = cache_dir.map(|dir| CacheConfig {
+        dir,
+        max_bytes: cache_max_mb.saturating_mul(1024 * 1024),
+    });
     Ok(VerifyOptions {
         lean_bin,
         base_lean_path,
@@ -168,6 +210,8 @@ fn build_verify_opts(
         baseline_manifest_sha256,
         artifact_uri,
         sandbox,
+        cache,
+        min_free_memory_mb,
     })
 }
 
@@ -233,7 +277,7 @@ fn cmd_verify(flags: &BTreeMap<String, String>) -> Result<(), String> {
     }
     scrub_secret_env_vars();
     let project_dir = PathBuf::from(req_flag(flags, "--project-dir")?);
-    let opts = build_verify_opts(flags, Vec::new())?;
+    let opts = build_verify_opts(flags, Vec::new(), None)?;
 
     let (_tmp_build, build_dir) = if let Some(dir) = flags.get("--build-dir") {
         let p = PathBuf::from(dir);
@@ -366,7 +410,7 @@ fn init_coordinator(flags: &BTreeMap<String, String>) -> Result<CoordinatorRunti
         masked_secrets.push(p);
     }
 
-    let verify_opts = build_verify_opts(flags, masked_secrets)?;
+    let verify_opts = build_verify_opts(flags, masked_secrets, Some(work_dir.join("olean-cache")))?;
     probe_sandbox(
         &verify_opts.sandbox,
         &verify_opts.lean_bin,
@@ -403,6 +447,14 @@ fn main() -> ExitCode {
         eprintln!("{}", usage());
         return ExitCode::from(2);
     };
+    if matches!(cmd, "-h" | "--help" | "help") {
+        print!("{}", usage());
+        return ExitCode::SUCCESS;
+    }
+    if matches!(cmd, "-V" | "--version") {
+        println!("pm-lake-merge {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
     let flags = match parse_flags(&args[1..]) {
         Ok(f) => f,
         Err(e) => {

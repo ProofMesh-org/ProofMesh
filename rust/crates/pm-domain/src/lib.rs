@@ -6,10 +6,10 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// ProofMesh Host compatibility version.
-pub const HOST_VERSION: &str = "4.5.1";
+pub const HOST_VERSION: &str = "4.3.1";
 
 /// Recommended minimum `proofmesh-client` version for upgrade reminders.
-pub const RECOMMENDED_CLIENT_VERSION: &str = "4.2.1";
+pub const RECOMMENDED_CLIENT_VERSION: &str = "4.2.0";
 
 /// Service identifier exposed by `/api/health` and `/api/runtime`.
 pub const SERVICE_NAME: &str = "ProofMesh";

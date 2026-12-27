@@ -12,7 +12,7 @@ BRANCH="${STAGING_BRANCH:-dev}"
 WORKFLOW="${STAGING_WORKFLOW:-deploy-staging.yml}"
 ARTIFACT_NAME="${STAGING_ARTIFACT_NAME:-pm-host-staging-release}"
 SSH_TARGET="${SSH_TARGET:-proofmesh-staging}"
-STAGING_HEALTH_BASE="${STAGING_HEALTH_BASE:-https://proofmesh.atan2.cc}"
+STAGING_HEALTH_BASE="${STAGING_HEALTH_BASE:-${PROOFMESH_STAGING_ORIGIN:-}}"
 STAGING_SMOKE_RETRIES="${STAGING_SMOKE_RETRIES:-4}"
 
 RUN_ID=""
@@ -42,7 +42,7 @@ Options:
   --branch <branch>              Branch for auto-pick (default: dev)
   --artifact <name>              Artifact name (default: pm-host-staging-release)
   --base-url <url>               Staging base URL for smoke check
-                                 (default: https://proofmesh.atan2.cc)
+                                 (or PROOFMESH_STAGING_ORIGIN)
   --skip-smoke                   Skip post-deploy scripts/staging_smoke.sh
   --dry-run                      Resolve artifact/SHA and print planned command without SSH
   -h, --help                     Show this help message
@@ -110,6 +110,10 @@ while [ "$#" -gt 0 ]; do
       ;;
   esac
 done
+
+if [ "$SKIP_SMOKE" -eq 0 ]; then
+  : "${STAGING_HEALTH_BASE:?set PROOFMESH_STAGING_ORIGIN or --base-url}"
+fi
 
 if [[ ! "$ARTIFACT_NAME" =~ ^[A-Za-z0-9._-]+$ ]]; then
   echo "ERROR: invalid --artifact name '${ARTIFACT_NAME}'" >&2

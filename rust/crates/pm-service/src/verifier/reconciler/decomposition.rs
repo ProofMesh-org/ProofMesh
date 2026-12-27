@@ -2,6 +2,7 @@ use super::{
     auto_close::inline_candidates, caller_identity_can_read_job, contract_identifier,
     random_job_id, ExternalVerifierBridge, ImplicitSubmission,
 };
+use crate::metrics::{ImportPath, ImportProfile};
 use crate::verifier::{
     assembly::{
         assemble_glue_obligation, assemble_leaf_obligation, specialize_glue, AssembledLeanLeaf,
@@ -172,6 +173,10 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             allow_sorry: false,
             submitter_member_id: Some(req.member_key.clone()),
         };
+        self.import_metrics.record(
+            ImportPath::Decompose,
+            ImportProfile::classify(&original.effective_imports),
+        );
         match self.api.enqueue_trusted_lean(&payload).await {
             Ok(_) => {}
             Err(DomainError::BadRequest(_) | DomainError::Conflict(_)) => {
@@ -658,6 +663,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
 
         // Only the reservation winner spends draft capacity. Freeze the chosen
         // IDs and formal hash together before any formal request can escape.
+        let mut profile = ImportProfile::classify(&assembled.effective_imports);
         let ids = self.auto_close_candidates(&ctx, &input.commit_req).await;
         if !ids.is_empty() {
             let plan = InlinePlan {
@@ -673,6 +679,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     request.bench_id = crate::verifier::LEAN4_BENCH_ID.into();
                 }
                 request.content_sha256 = candidate.content_sha256;
+                profile = ImportProfile::classify(&candidate.effective_imports);
                 lean_payload.source = candidate.source;
                 lean_payload.signatures = vec![candidate.signature];
                 lean_payload.allowed_imports = candidate.allowed_imports;
@@ -695,6 +702,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         }
 
         // 7. Enqueue on trusted verifier, attach request ID, and inline-poll.
+        self.import_metrics.record(ImportPath::Decompose, profile);
         match self.api.enqueue_trusted_lean(&lean_payload).await {
             Ok(_) => {}
             Err(_) if lean_payload.request.request_id.starts_with("pminline-") => {

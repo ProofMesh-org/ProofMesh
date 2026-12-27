@@ -12,6 +12,7 @@ on:
       - 'deploy/production/release.json'
       - '.github/workflows/participant-v3.yml'
       - 'scripts/e2e_participant.py'
+      - 'scripts/check_dev_compose.py'
       - 'tests/cross_repo/workbenches-v1.json'
       - 'rust/crates/pm-service/src/account/**'
       - 'rust/crates/pm-data/src/repo/account.rs'
@@ -24,6 +25,7 @@ on:
       - 'deploy/production/release.json'
       - '.github/workflows/participant-v3.yml'
       - 'scripts/e2e_participant.py'
+      - 'scripts/check_dev_compose.py'
       - 'tests/cross_repo/workbenches-v1.json'
 permissions:
   contents: read
@@ -49,8 +51,8 @@ jobs:
         with:
           repository: ProofMesh-org/proofmesh-client
           # Do not dispatch a privileged workflow with a computed checkout ref.
-          # test_participant_publish_channel_and_permissions checks release.json.
-          ref: 0dc283c0b568c5c57aa6c0f61a3f2a326f0c61a3
+          # DEV pin is checked against Client dev by BOM Drift; stable release.json remains independent.
+          ref: a1988799c9936e9c02b8c3295499e79f0f06a3cf
           path: client
           persist-credentials: false
       - name: Resolve pinned independent ProofMesh-Verifier revision
@@ -120,12 +122,21 @@ jobs:
             --verifier-server independent-verifier/target/debug/pm-verifier-server --image "$image"
       - name: Exercise the DEV installer against the same candidate
         if: github.event_name == 'pull_request' || github.ref == 'refs/heads/dev'
+        env:
+          PROOFMESH_STAGING_ORIGIN: ${{ vars.PROOFMESH_STAGING_ORIGIN }}
+          PUBLISH_DEV: ${{ github.event_name == 'push' && github.ref == 'refs/heads/dev' && vars.ENABLE_PARTICIPANT_V3_DEV == 'true' }}
         run: |
           set -euo pipefail
-          # deploy/verifier/compose.yml cut over to independent ProofMesh-Verifier (--service / PM_VERIFY_*);
-          # proofmesh-client adopts the matching template before dev->main promotion (enforced by production.yml cmp).
-          (cd client && python -m proofmesh_client.bundle dist --dev-revision "$GITHUB_SHA")
+          if [ "$PUBLISH_DEV" = true ]; then
+            bash scripts/validate_staging_origin.sh
+          else
+            # Ordinary CI deliberately uses a test-only origin, never production.
+            PROOFMESH_STAGING_ORIGIN=https://staging.example.invalid
+          fi
+          # The DEV installer uses the same candidate image under its immutable Engine-SHA tag.
+          (cd client && python -m proofmesh_client.bundle dist --dev-revision "$GITHUB_SHA" --staging-origin "$PROOFMESH_STAGING_ORIGIN")
           python client/scripts/check_bundle.py client/dist --dev-revision "$GITHUB_SHA"
+          python scripts/check_dev_compose.py deploy/verifier/compose.yml client/dist/client.pyz "$GITHUB_SHA"
           dev_image="ghcr.io/proofmesh-org/proofmesh-verifier:participant-v3-dev-$GITHUB_SHA"
           docker tag "$(awk '$1=="image:" {print $2}' deploy/verifier/compose.yml)" "$dev_image"
           python scripts/e2e_participant.py --host rust/target/debug/pm-host \

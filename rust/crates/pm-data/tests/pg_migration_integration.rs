@@ -23,6 +23,9 @@ mod dev_0033;
 #[path = "pg_migration_integration/lease_index.rs"]
 mod lease_index;
 
+#[path = "pg_migration_integration/cooldown.rs"]
+mod cooldown;
+
 fn dsn_or_skip() -> Option<String> {
     match env::var("PROOFMESH_DATABASE_URL") {
         Ok(dsn) => Some(dsn),

@@ -1,9 +1,11 @@
 //! v4 project delivery verification reconciliation for `ExternalVerifierBridge`.
 
-use super::{contract_identifier, ExternalVerifierBridge};
+use super::{contract_identifier, ExternalVerifierBridge, ImportPath, ImportProfile};
 use crate::verifier::{
     client::{TrustedJobStatus, VerifierRequestEnvelope},
-    lanes::{assemble_delivery_lean, assemble_delivery_runner, build_tier, is_specialized_lean},
+    lanes::{
+        assemble_delivery_lean_observed, assemble_delivery_runner, build_tier, is_specialized_lean,
+    },
 };
 use pm_data::ExternalVerifierRepository;
 use pm_domain::{DeliveryVerificationCandidate, DomainError};
@@ -206,11 +208,15 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             let dispatch_res = if crate::verifier::is_lean_l1_capability(&req.capability)
                 || is_specialized_lean(&req.capability)
             {
-                match assemble_delivery_lean(
+                match assemble_delivery_lean_observed(
                     req,
                     &cand.delivery_kind,
                     &cand.work_spec,
                     &cand.content,
+                    |imports| {
+                        self.import_metrics
+                            .record(ImportPath::Delivery, ImportProfile::classify(imports))
+                    },
                 ) {
                     Ok(Some(payload)) => self
                         .api

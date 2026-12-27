@@ -17,6 +17,7 @@ use super::{
     is_lean_l1_capability, ExternalVerifierRuntime, McpDecompositionDispatchInput,
     McpDecompositionOutcome, McpProofDispatchInput, ReplanGlueVerifyInput, ReplanGlueVerifyOutcome,
 };
+use crate::metrics::{ImportPath, ImportProfile, LeanImportMetrics};
 use async_trait::async_trait;
 use pm_data::{DataError, ExternalVerifierRepository};
 use pm_domain::{
@@ -160,6 +161,7 @@ fn job_is_retryable_failure(job: &ExternalVerificationJobRecord) -> bool {
 pub struct ExternalVerifierBridge<R> {
     repo: R,
     api: Arc<dyn ExternalVerifierApi>,
+    import_metrics: Arc<LeanImportMetrics>,
     glue_inline_wait: Duration,
     delivery_project: Option<String>,
 }
@@ -169,9 +171,15 @@ impl<R> ExternalVerifierBridge<R> {
         Self {
             repo,
             api,
+            import_metrics: Arc::default(),
             glue_inline_wait: DEFAULT_GLUE_INLINE_WAIT,
             delivery_project: None,
         }
+    }
+
+    pub fn with_import_metrics(mut self, metrics: Arc<LeanImportMetrics>) -> Self {
+        self.import_metrics = metrics;
+        self
     }
 
     /// A project-scoped bridge has no access to MCP reservations.
@@ -894,6 +902,13 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
                 .await;
         }
 
+        let path = if is_draft {
+            ImportPath::Draft
+        } else {
+            ImportPath::SingleNode
+        };
+        self.import_metrics
+            .record(path, ImportProfile::classify(&assembled.effective_imports));
         match self.api.enqueue_trusted_lean(&lean_payload).await {
             Ok(_) => {}
             Err(err) => {

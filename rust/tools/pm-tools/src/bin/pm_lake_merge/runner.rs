@@ -219,6 +219,7 @@ pub enum TaskRunRecord {
         applied: bool,
         elapsed_ms: u64,
         modules_compiled: usize,
+        modules_cached: usize,
     },
     DeterministicExportError {
         task_id: String,
@@ -524,6 +525,7 @@ fn process_one_task(
         applied: settled.applied,
         elapsed_ms: outcome.receipt_payload.elapsed_ms,
         modules_compiled: outcome.modules_compiled,
+        modules_cached: outcome.modules_cached,
     }
 }
 
@@ -624,6 +626,7 @@ mod tests {
                     artifact_uri: None,
                 },
                 modules_compiled: 3,
+                modules_cached: 0,
                 modules_total: 3,
             })
         }

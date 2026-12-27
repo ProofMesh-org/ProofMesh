@@ -361,3 +361,13 @@ fn claim_paths_lock_nodes_before_tasks_for_share() {
         "claim_next_node must lock node ({select_cand_pos}) < tasks FOR SHARE ({next_task_lock_pos}) < update node ({update_node_pos})"
     );
 }
+
+#[test]
+fn cooldown_rounds_up_and_allows_the_exact_deadline() {
+    let deadline = 1_700_000_300.25;
+    assert_eq!(retry_after_seconds(deadline, deadline - 300.), Some(300));
+    assert_eq!(retry_after_seconds(deadline, deadline - 1.01), Some(2));
+    assert_eq!(retry_after_seconds(deadline, deadline - 0.001), Some(1));
+    assert_eq!(retry_after_seconds(deadline, deadline), None);
+    assert_eq!(retry_after_seconds(deadline, deadline + 1.), None);
+}

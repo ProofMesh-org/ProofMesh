@@ -29,7 +29,7 @@
 | 未知 schema | 不投递 | `unsupported` 加一，隔离该行后继续 |
 | 无版本、超长、缺必要字段或无效 JSON | 不投递 | `malformed` 加一，继续处理下一行 |
 
-隔离只保留分类计数，排障时使用源文件偏移，不复制原文。v1 未识别阶段归为 `legacy.checkpoint`，有限枚举保留 outcome；相同内容的旧事件可能具有相同指纹。输出仅允许 schema 所列字段。`detail` 限定为四个无符号整数和两个枚举，紧凑编码小于 256 字节；任意文本、路径、证明、嵌套对象和凭据均丢弃。新必需字段必须升级版本。保持旧写入器用于回退，双读先部署。此处只提供格式与离线读写库，实际卷归档与恢复见[节点档案操作说明](../../docs/NODE_EVENT_ARCHIVE.md)（#494），业务事务 outbox 见 #501。
+隔离只保留分类计数，排障时使用源文件偏移，不复制原文。v1 缺少 `stage` 或阶段名称未识别时归为 `legacy.checkpoint`，仅保留枚举内的 outcome。v2 仍要求提供已知阶段。两个版本都拒绝类型错误的 `stage`。相同内容的旧事件可能具有相同指纹。输出仅允许 schema 所列字段。`detail` 限定为四个无符号整数和两个枚举，紧凑编码小于 256 字节；任意文本、路径、证明、嵌套对象和凭据均丢弃。新必需字段必须升级版本。保持旧写入器用于回退，双读先部署。此处只提供格式与离线读写库，实际卷归档与恢复见[节点档案操作说明](../../docs/NODE_EVENT_ARCHIVE.md)（#494），业务事务 outbox 见 #501。
 
 在 `pm-host` 的 `diagnostic` 流中，Reader 保留两个阶段。`http.request.done` 表示一次已记录的请求结束，`detail.duration_ms` 为取整的请求耗时，`detail.outcome` 区分正常返回（`ok`）、409（`conflict`）、超时（`timeout`）和其他 5xx（`error`）。`mcp.commit_proof.done` 只表示内部提交步骤。统计请求时排除内部步骤和已归为 `legacy.checkpoint` 的历史行，未观测到请求时错误率和耗时未知。
 

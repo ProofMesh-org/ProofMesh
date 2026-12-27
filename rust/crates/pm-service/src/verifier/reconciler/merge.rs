@@ -147,6 +147,10 @@ impl<R: MergeTaskRepository> ExternalVerifierBridge<R> {
                     allow_sorry: false,
                     submitter_member_id: None,
                 };
+                self.import_metrics.record(
+                    ImportPath::SingleFile,
+                    ImportProfile::classify(&module.effective_imports),
+                );
                 match self.api.enqueue_trusted_lean(&payload).await {
                     Ok(_) => {
                         self.schedule_merge_retry(
@@ -522,6 +526,18 @@ mod tests {
             .unwrap();
         assert_eq!(api.polled.lock().unwrap().len(), 3);
         assert!(api.polled.lock().unwrap()[2].ends_with("-1"));
+        assert_eq!(
+            replica_a
+                .import_metrics
+                .count(ImportPath::SingleFile, ImportProfile::None),
+            1
+        );
+        assert_eq!(
+            replica_b
+                .import_metrics
+                .count(ImportPath::SingleFile, ImportProfile::None),
+            0
+        );
         assert_eq!(
             *repo.finished.lock().unwrap(),
             vec![("L-ha-1".into(), true)]

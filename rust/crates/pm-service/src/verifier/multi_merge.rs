@@ -1,8 +1,9 @@
 //! Cryptographic receipt signing/verification and service wiring for
 //! multi-file Lean 4 Lake whole-task merges.
 
+use crate::metrics::{ImportProfile, LeanImportMetrics};
 use crate::verifier::assembly::multi_file::{
-    render_audit_module, render_node_module, render_root_module, render_shared_module,
+    render_audit_module, render_node_module_with_profile, render_root_module, render_shared_module,
     validate_and_order_topology, MultiFileManifestBuilder, MultiFileTaskPlan,
 };
 use hmac::{Hmac, Mac};
@@ -195,11 +196,21 @@ fn is_lower_sha256(s: &str) -> bool {
 pub struct MultiMergeService {
     repo: Arc<dyn MultiMergeRepository>,
     config: MultiMergeConfig,
+    import_metrics: Arc<LeanImportMetrics>,
 }
 
 impl MultiMergeService {
     pub fn new(repo: Arc<dyn MultiMergeRepository>, config: MultiMergeConfig) -> Self {
-        Self { repo, config }
+        Self {
+            repo,
+            config,
+            import_metrics: Arc::default(),
+        }
+    }
+
+    pub fn with_import_metrics(mut self, metrics: Arc<LeanImportMetrics>) -> Self {
+        self.import_metrics = metrics;
+        self
     }
 
     pub fn auth_token(&self) -> &str {
@@ -336,6 +347,9 @@ impl MultiMergeService {
         let audit_file = render_audit_module(&plan)?;
         builder.push_auxiliary(&audit_file);
 
+        // The Host rebuilds modules at settlement. Keep only fixed-size counts
+        // until the manifest matches and the database accepts the transition.
+        let mut profiles = [0; ImportProfile::ALL.len()];
         let mut saw_header = false;
         let mut seen_seqs = BTreeSet::new();
         while let Some(frame_res) = rx.recv().await {
@@ -355,7 +369,9 @@ impl MultiMergeService {
                             node.seq
                         )));
                     }
-                    let rendered = render_node_module(&plan, &node, &validated.seq_by_id)?;
+                    let (rendered, profile) =
+                        render_node_module_with_profile(&plan, &node, &validated.seq_by_id)?;
+                    profiles[profile as usize] += 1;
                     builder.push_node(&node.id, node.seq, &rendered);
                 }
             }
@@ -446,6 +462,10 @@ impl MultiMergeService {
                 .map_err(DataError::into_domain)?;
             ("MERGE_FAILED", applied)
         };
+
+        if applied {
+            self.import_metrics.record_multi_file(profiles);
+        }
 
         tracing::info!(
             task_id = %task_id,

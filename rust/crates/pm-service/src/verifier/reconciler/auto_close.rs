@@ -13,6 +13,7 @@ use super::super::{
     ExternalVerifierBridge,
 };
 use super::{contract_identifier, random_job_id};
+use crate::metrics::{ImportPath, ImportProfile};
 use pm_data::ExternalVerifierRepository;
 use pm_domain::{
     ChildNodeSpec, CommitDecompositionRequest, DecompositionVerificationContext, DomainError,
@@ -105,12 +106,14 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             let Ok(assembled) = assemble_leaf_obligation(&leaf, CANDIDATE, "", None) else {
                 continue;
             };
+            let profile = ImportProfile::classify(&assembled.effective_imports);
             let Ok(payload) = draft_request(assembled, ctx, child, environment, req) else {
                 break;
             };
             probes += 1;
             let remaining = AUTO_CLOSE_BUDGET.saturating_sub(started.elapsed());
             let result = tokio::time::timeout(remaining.min(DRAFT_PROBE_WAIT), async {
+                self.import_metrics.record(ImportPath::Draft, profile);
                 self.api.enqueue_trusted_lean(&payload).await?;
                 loop {
                     match self.api.poll_trusted_status(&payload.request).await? {

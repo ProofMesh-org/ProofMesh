@@ -17,6 +17,7 @@ use super::{
     parse_theorem_statement, proposition_term, sanitize_lean_binder,
     validate_imports_against_allowlist, validate_module_names, ParsedTheorem,
 };
+use crate::metrics::ImportProfile;
 use pm_domain::{
     DomainError, MultiMergeExportHeader, MultiMergeExportNode, MultiMergeTopologyNode,
 };
@@ -306,6 +307,14 @@ pub fn render_node_module(
     node: &MultiMergeExportNode,
     seq_by_id: &BTreeMap<String, i64>,
 ) -> Result<RenderedLeanFile, DomainError> {
+    render_node_module_with_profile(plan, node, seq_by_id).map(|(file, _)| file)
+}
+
+pub(crate) fn render_node_module_with_profile(
+    plan: &MultiFileTaskPlan,
+    node: &MultiMergeExportNode,
+    seq_by_id: &BTreeMap<String, i64>,
+) -> Result<(RenderedLeanFile, ImportProfile), DomainError> {
     let body = node
         .body
         .as_deref()
@@ -384,7 +393,8 @@ pub fn render_node_module(
     source.push_str(&indent_lines(&normalize_sublemma_hygiene(body), "  "));
     source.push_str(&format!("\nend {ns}\nend\n"));
 
-    RenderedLeanFile::new(node_rel_path(node.seq), node_module_name(node.seq), source)
+    let file = RenderedLeanFile::new(node_rel_path(node.seq), node_module_name(node.seq), source)?;
+    Ok((file, ImportProfile::classify(&effective_imports)))
 }
 
 /// Renders `ProofMeshTask/Root.lean`, exposing the exact frozen root theorem.

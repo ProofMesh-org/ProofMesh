@@ -19,6 +19,19 @@ EXPECTED_RELEASE_KEYS = {
 }
 
 
+def dev_client_pin(root):
+    """The unprivileged DEV bundle checkout is independent of the stable BOM."""
+    workflow = (root / ".github/workflows/participant-v3.yml").read_text(encoding="utf-8")
+    match = re.search(
+        r"repository:\s*ProofMesh-org/proofmesh-client\b[^\n]*\n"
+        r"(?:[ \t]*#[^\n]*\n)*[ \t]*ref:[ \t]*([0-9a-f]{40})[ \t]*(?:\n|$)",
+        workflow,
+    )
+    if match is None:
+        raise ValueError("participant-v3.yml must pin DEV Client to a literal 40-char commit")
+    return match.group(1)
+
+
 def check_bom(root):
     pins = json.loads((root / "deploy/production/release.json").read_text(encoding="utf-8"))
     if set(pins) != EXPECTED_RELEASE_KEYS or pins.get("schema_version") != 2:
@@ -42,12 +55,7 @@ def check_bom(root):
             raise ValueError(f"workbenches-v1.json {key}.commit must be a 40-char commit")
     if wb["verifier"]["commit"] != pins["verifier"]:
         raise ValueError("workbenches-v1.json verifier.commit != release.json verifier")
-    pv3 = (root / ".github/workflows/participant-v3.yml").read_text(encoding="utf-8")
-    if not re.search(
-        rf"repository:\s*ProofMesh-org/proofmesh-client\b[\s\S]*?\bref:\s*{pins['client']}\b",
-        pv3,
-    ):
-        raise ValueError("participant-v3.yml client ref != release.json client")
+    dev_client_pin(root)
     pimg = (root / ".github/workflows/participant-image.yml").read_text(encoding="utf-8")
     if "refs/heads/main" in pimg and "goldbach-proofs" in pimg:
         raise ValueError("participant-image.yml must not fetch floating goldbach-proofs refs/heads/main")
@@ -119,7 +127,9 @@ def release_version(root):
 if __name__ == "__main__":
     version = release_version(ROOT)
     resolved = plan(ROOT)
-    if "--check-bom" in sys.argv[1:]:
+    if "--dev-client" in sys.argv[1:]:
+        print(dev_client_pin(ROOT))
+    elif "--check-bom" in sys.argv[1:]:
         print("BOM OK")
     else:
         for field, value in resolved.items():

@@ -822,7 +822,9 @@ async fn assembled_source_over_2mib_auto_promotes_and_settles_via_multi_merge_se
 
     // 1. Single-file merge sees > 2 MiB assembled source and auto-promotes to multi_file.
     let verifier = Arc::new(Verifier::default());
-    let bridge = ExternalVerifierBridge::new(repo.clone(), verifier.clone());
+    let metrics = Arc::new(pm_service::metrics::LeanImportMetrics::default());
+    let bridge = ExternalVerifierBridge::new(repo.clone(), verifier.clone())
+        .with_import_metrics(metrics.clone());
     let mut cursor = String::new();
     bridge.reconcile_merge(&mut cursor).await.unwrap();
     assert_eq!(verifier.2.load(Ordering::SeqCst), 0);
@@ -849,7 +851,19 @@ async fn assembled_source_over_2mib_auto_promotes_and_settles_via_multi_merge_se
             receipt_key: primary_key.into(),
             fallback_receipt_keys: vec![fallback_key.into()],
         },
-    );
+    )
+    .with_import_metrics(metrics.clone());
+    let check_samples = |expected: u64| {
+        let mut body = String::new();
+        metrics.append_metrics(&mut body);
+        assert!(body.contains(&format!(
+            "proofmesh_rust_lean_imports_total{{path=\"multi_file\",profile=\"stdlib_only\"}} {expected}\n"
+        )));
+        assert!(body
+            .lines()
+            .filter(|line| line.contains("path=\"single_file\""))
+            .all(|line| line.ends_with(" 0")));
+    };
     let pending = svc.list_pending_tasks().await.unwrap();
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].task_id, "L-big");
@@ -961,14 +975,25 @@ async fn assembled_source_over_2mib_auto_promotes_and_settles_via_multi_merge_se
     let infra_resp = svc.settle_task("L-big", infra_signed).await.unwrap();
     assert!(!infra_resp.applied);
     assert_eq!(infra_resp.status, "ACTIVE");
+    check_samples(0);
 
     // 5. Valid passed receipt (signed with fallback key to verify rotation) settles atomically.
     let valid_signed = sign_multi_merge_receipt(&base_receipt, fallback_key).unwrap();
-    let settled = svc.settle_task("L-big", valid_signed).await.unwrap();
+    let settled = svc
+        .settle_task("L-big", valid_signed.clone())
+        .await
+        .unwrap();
     assert!(settled.ok);
     assert!(settled.applied);
     assert_eq!(settled.status, "PREFLIGHT_PASSED");
     assert_eq!(settled.manifest_sha256, manifest_sha256);
+    assert!(
+        !svc.settle_task("L-big", valid_signed)
+            .await
+            .unwrap()
+            .applied
+    );
+    check_samples(3);
 
     let (final_status, final_src, final_manifest): (String, Option<String>, Option<String>) =
         sqlx::query_as(
@@ -1030,6 +1055,7 @@ async fn assembled_source_over_2mib_auto_promotes_and_settles_via_multi_merge_se
     let rej_resp = svc.settle_task("L-big", rej_signed).await.unwrap();
     assert!(rej_resp.applied);
     assert_eq!(rej_resp.status, "MERGE_FAILED");
+    check_samples(6);
     let err_text: Option<String> =
         sqlx::query_scalar("SELECT merge_error FROM tasks WHERE task_id = 'L-big'")
             .fetch_one(pool.pool())
