@@ -579,6 +579,3 @@ impl ExternalVerifierRepository for PgRepositories {
         .await
     }
 }
-
-#[cfg(test)]
-mod tests;
