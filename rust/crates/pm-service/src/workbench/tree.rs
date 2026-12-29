@@ -135,6 +135,52 @@ impl<R: TaskRepository> WorkbenchService<R> {
                 }
                 Ok(view)
             }
+            TaskTreeQuery::Editor => {
+                if !self
+                    .repo
+                    .task_exists(task_id)
+                    .await
+                    .map_err(DataError::into_domain)?
+                {
+                    return Err(DomainError::NotFound(task_id.into()));
+                }
+                let rows = self
+                    .repo
+                    .editor_nodes(task_id, now)
+                    .await
+                    .map_err(DataError::into_domain)?;
+                let draft_agent = auth.agent_id.as_ref().or(auth.member_id.as_ref());
+                let nodes = rows
+                    .into_iter()
+                    .map(|n| {
+                        let mut node =
+                            json!({"node_id":n.node_id,"version":n.version,"status":n.status});
+                        if n.dispatch_paused {
+                            node["dispatch_paused"] = json!(true);
+                        }
+                        if n.status == "LEASED" {
+                            node["draft_lease_matches"] = json!(
+                                draft_agent.is_some() && n.claimed_by.as_ref() == draft_agent
+                            );
+                            node["claimed_by"] = json!(n.claimed_by);
+                            node["lease_epoch"] = json!(n.lease_epoch);
+                            node["lease_expires_at"] = json!(n.lease_expires_at);
+                        }
+                        node
+                    })
+                    .collect();
+                let mut view = json!({"task_id":task_id,"server_time":now});
+                view["nodes"] = Value::Array(nodes);
+                if auth.planner() || auth.roles.contains("prover") {
+                    let pending = self
+                        .repo
+                        .list_pending_replan_proposals(task_id)
+                        .await
+                        .map_err(DataError::into_domain)?;
+                    view["pending_proposals"] = json!(pending);
+                }
+                Ok(view)
+            }
             TaskTreeQuery::Nodes(page) => {
                 if page.status == "FAILED_HISTORY" && !history {
                     return Err(DomainError::Forbidden(

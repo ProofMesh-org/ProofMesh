@@ -253,6 +253,10 @@ where
         ))
     }
 
+    async fn task_switcher(&self, auth: &AuthContext, now: f64) -> Result<Vec<Value>, DomainError> {
+        self.registry.workbench.task_switcher(auth, now).await
+    }
+
     async fn list_tasks(
         &self,
         auth: &AuthContext,

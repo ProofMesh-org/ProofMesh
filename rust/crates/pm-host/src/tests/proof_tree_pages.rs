@@ -142,6 +142,31 @@ fn items(page: &Value) -> &[Value] {
 async fn overview(host: &Host) {
     let bootstrap = host.get("", "/web/bootstrap", 200).await;
     assert_eq!(bootstrap["task_tree_pages"], true);
+    assert_eq!(bootstrap["task_editor_index"], true);
+    assert_eq!(bootstrap["task_switcher"], true);
+    let choices = host.read("/tasks?view=switcher").await;
+    assert_eq!(
+        choices,
+        json!([
+            {"task_id":"E","module_name":"Empty"},
+            {"task_id":"T","module_name":"Tree"},
+            {"task_id":"U","module_name":"Small"}
+        ])
+    );
+    let editor = host.read("/tasks/T/tree?view=editor").await;
+    let nodes = editor["nodes"].as_array().unwrap();
+    assert_eq!(nodes.len(), 236);
+    assert!(nodes
+        .iter()
+        .all(|row| row["node_id"] != "pruned" && row.get("statement").is_none()));
+    assert_eq!(
+        nodes.iter().filter(|row| row["status"] == "LEASED").count(),
+        1
+    );
+    assert_eq!(
+        nodes.iter().filter(|row| row["status"] == "OPEN").count(),
+        119
+    );
     let overview = host.get("Plan", "/tasks/T/tree", 200).await;
     assert_eq!(overview["task_id"], "T");
     assert_eq!(overview["root"]["node_id"], "root");
@@ -281,6 +306,8 @@ async fn search_and_path(host: &Host) {
 
 async fn boundaries(host: &Host) {
     for path in [
+        "/tasks?view=switcher",
+        "/tasks/T/tree?view=editor",
         "/tasks/T/tree",
         "/tasks/T/nodes?status=FAILED_HISTORY",
         "/tasks/T/nodes/b122/path",
@@ -298,6 +325,14 @@ async fn boundaries(host: &Host) {
         "/tasks/T/nodes/pruned/path",
     ] {
         host.get("Ada", path, 404).await;
+    }
+    for path in [
+        "/tasks?view=switcher&ready_only=true",
+        "/tasks?view=switcher&managed_only=true",
+        "/tasks?view=switcher&view=switcher",
+        "/tasks/T/tree?view=editor&include_context=1",
+    ] {
+        host.get("Ada", path, 400).await;
     }
     host.get("Ada", "/tasks/T/nodes?after=garbage", 400).await;
     host.get("Ada", "/tasks/T/nodes?limit=101", 400).await;
@@ -504,6 +539,15 @@ async fn verifying_pages_preserve_locked_nodes_without_disclosing_job_or_lease()
         assert_eq!(counts["counts"]["VERIFYING"], 2);
         assert_eq!(counts["counts"]["LEASED"], 0);
         assert_eq!(counts["counts"]["OPEN"], 0);
+        let editor = h.read("/tasks/T/tree?view=editor").await;
+        assert_eq!(editor["nodes"].as_array().unwrap().len(), 2);
+        for node in editor["nodes"].as_array().unwrap() {
+            assert_eq!(node["status"], "VERIFYING");
+            assert!(node.get("claimed_by").is_none());
+            assert!(node.get("lease_epoch").is_none());
+            assert!(node.get("lease_expires_at").is_none());
+            assert!(node.get("verifying_job_id").is_none());
+        }
         let found = pages(h, "/tasks/T/nodes?status=VERIFYING&limit=1", &[1, 1]).await;
         assert_eq!(found[0]["node_id"], "older");
         assert_eq!(found[1]["node_id"], "future");

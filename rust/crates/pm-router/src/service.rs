@@ -99,6 +99,16 @@ pub trait ReadService: Send + Sync {
         Ok(None)
     }
 
+    async fn task_switcher(
+        &self,
+        _auth: &AuthContext,
+        _now: f64,
+    ) -> Result<Vec<Value>, DomainError> {
+        Err(DomainError::ServiceUnavailable(
+            "task switcher unavailable".into(),
+        ))
+    }
+
     /// Task catalogue for `GET /api/tasks`.
     async fn list_tasks(
         &self,

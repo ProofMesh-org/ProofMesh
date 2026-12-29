@@ -6,7 +6,7 @@
 //! assembles the full queue payload sits on top of these helpers.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use pm_domain::{
     ClaimCandidate, DispatchNodeRow, DispatchTaskRow, DomainError, SkeletonHoleReceipt,
@@ -474,6 +474,23 @@ pub(crate) fn claim_candidates(
         .collect()
 }
 
+fn dependency_inputs<'a>(
+    node: &'a DispatchNodeRow,
+    nodes_by_id: &HashMap<&str, &'a DispatchNodeRow>,
+) -> (bool, BTreeSet<&'a str>) {
+    let mut ready = true;
+    let mut imports: BTreeSet<_> = node.imports.iter().map(String::as_str).collect();
+    for id in &node.depends_on {
+        if let Some(dep) = nodes_by_id.get(id.as_str()) {
+            ready &= matches!(dep.status.as_str(), "VERIFIED" | "DECOMPOSED");
+            imports.extend(dep.imports.iter().map(String::as_str));
+        } else {
+            ready = false;
+        }
+    }
+    (ready, imports)
+}
+
 fn rank_dispatch<'a>(
     bundles: &'a [DispatchTaskBundle],
     caller_tier: &str,
@@ -492,12 +509,7 @@ fn rank_dispatch<'a>(
             nodes.iter().map(|n| (n.node_id.as_str(), n)).collect();
         let leased = nodes.iter().filter(|n| n.status == "LEASED").count() as i64;
         let load = leased as f64 / task.priority.max(1) as f64;
-        let ready_deps: BTreeSet<&str> = nodes
-            .iter()
-            .filter(|n| matches!(n.status.as_str(), "VERIFIED" | "DECOMPOSED"))
-            .map(|n| n.node_id.as_str())
-            .collect();
-        let parents: BTreeSet<&str> = nodes
+        let parents: HashSet<&str> = nodes
             .iter()
             .filter_map(|n| n.parent_node_id.as_deref())
             .collect();
@@ -527,29 +539,13 @@ fn rank_dispatch<'a>(
         };
         if let Some(view) = preview.as_deref_mut() {
             view.paused_count += paused_count;
-            let node_records: Vec<pm_domain::NodeSummaryRecord> = nodes
+            let leaves = nodes
                 .iter()
-                .map(|n| pm_domain::NodeSummaryRecord {
-                    task_id: task.task_id.clone(),
-                    node_id: n.node_id.clone(),
-                    parent_node_id: n.parent_node_id.clone(),
-                    has_active_shared_children: n.has_active_shared_children(),
-                    status: n.status.clone(),
-                    imports: n.imports.clone(),
-                    depends_on: n.depends_on.clone(),
-                    version: n.version,
-                    dispatch_paused: n.dispatch_paused,
-                    difficulty: n.difficulty.clone(),
-                    min_tier: n.min_tier.clone(),
-                    preferred_tier: n.preferred_tier.clone(),
-                    lease_expires_at: n.lease_expires_at,
-                    seq: n.seq,
-                    ..Default::default()
-                })
-                .collect();
-            let task_solvability = crate::workbench::solvability(
+                .filter(|n| n.status == "OPEN" && !n.dispatch_paused && is_leaf(n))
+                .map(|n| dependency_inputs(n, &nodes_by_id));
+            let task_solvability = crate::workbench::solvability_for_leaves(
                 &task_record,
-                &node_records,
+                leaves,
                 evidence,
                 Some(&bundle.failures),
             );
@@ -617,16 +613,7 @@ fn rank_dispatch<'a>(
                 continue;
             }
             let open_leaf = is_leaf(node);
-            let deps_ready = node
-                .depends_on
-                .iter()
-                .all(|dep| ready_deps.contains(dep.as_str()));
-            let mut merged: BTreeSet<&str> = node.imports.iter().map(String::as_str).collect();
-            for dep in &node.depends_on {
-                if let Some(dep_node) = nodes_by_id.get(dep.as_str()) {
-                    merged.extend(dep_node.imports.iter().map(String::as_str));
-                }
-            }
+            let (deps_ready, merged) = dependency_inputs(node, &nodes_by_id);
             let coverage = evidence.check(&task_record, &merged);
             let ready = open_leaf
                 && deps_ready

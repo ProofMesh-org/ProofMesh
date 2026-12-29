@@ -134,7 +134,15 @@ pub(super) fn project_with_context(
         !public,
         verifier_pool,
     );
+    // Keep the overview exact even when per-task rows are omitted.
+    let mut task_status_counts = std::collections::BTreeMap::new();
+    for task in &raw.tasks {
+        *task_status_counts
+            .entry(task.status.as_str())
+            .or_insert(0usize) += 1;
+    }
     let outcomes = json!({
+        "task_status_counts":task_status_counts,
         "tasks_total":raw.tasks.len(),"tasks_merged":raw.totals.tasks_merged,
         "tasks_active":raw.tasks.iter().filter(|t|t.status=="ACTIVE").count(),
         "tasks_preflight_passed":raw.tasks.iter().filter(|t|t.status=="PREFLIGHT_PASSED").count(),
@@ -529,7 +537,18 @@ mod tests {
         assert_eq!(union, expected);
         assert_eq!(legacy, expected);
 
+        raw.tasks = ["ACTIVE", "MERGED", "ACTIVE"]
+            .map(|status| pm_domain::TaskSummaryRecord {
+                status: status.into(),
+                ..Default::default()
+            })
+            .to_vec();
         let snap = project(&svc, raw, vec![], window, None).unwrap();
+        assert_eq!(
+            snap["outcomes"]["task_status_counts"],
+            json!({"ACTIVE":2,"MERGED":1})
+        );
+        assert!(snap.get("tasks_summary").is_none());
         assert_eq!(snap["online"]["planners"]["count"], 1);
         assert_eq!(
             snap["online"]["planners"]["members"][0]["member"],

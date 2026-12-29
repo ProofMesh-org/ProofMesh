@@ -29,13 +29,20 @@ pub async fn handler(State(state): State<AppState>, request: Request) -> Respons
         Ok(pairs) => pairs,
         Err(error) => return error.into_response(),
     };
-    let query = match TaskQuery::parse(
-        pairs
-            .iter()
-            .map(|(key, value)| (key.as_str(), value.as_str())),
-    ) {
-        Ok(query) => query,
-        Err(error) => return ApiError::from(error).into_response(),
+    // A standalone view only. Reject duplicate or mixed filters in the strict parser.
+    let switcher =
+        matches!(pairs.as_slice(), [(key, value)] if key == "view" && value == "switcher");
+    let query = if switcher {
+        TaskQuery::default()
+    } else {
+        match TaskQuery::parse(
+            pairs
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str())),
+        ) {
+            Ok(query) => query,
+            Err(error) => return ApiError::from(error).into_response(),
+        }
     };
     if query.managed_only && !auth.planner() {
         return ApiError::from(pm_domain::DomainError::Forbidden(
@@ -49,12 +56,17 @@ pub async fn handler(State(state): State<AppState>, request: Request) -> Respons
     {
         return response;
     }
-    match state.service().list_tasks(&auth, now, query).await {
+    let result = if switcher {
+        state.service().task_switcher(&auth, now).await
+    } else {
+        state.service().list_tasks(&auth, now, query).await
+    };
+    match result {
         Ok(tasks) => state.traffic.apply(
             request.method(),
             &auth,
             Query::TASKS,
-            super::validated_json_response(&serde_json::json!(tasks), request.headers()),
+            super::validated_json_response(&serde_json::Value::Array(tasks), request.headers()),
         ),
         Err(error) => ApiError::from(error).into_response(),
     }

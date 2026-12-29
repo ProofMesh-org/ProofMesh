@@ -120,6 +120,14 @@ Rust `pm-host` 原生处理 GitHub 网页登录与账号路由。启用需 Postg
 
 `POST /api/tasks/{task_id}/policy` 收到任一非 null 探索字段（`exploration_enabled`、`exploration_active_limit`、`exploration_draft_limit`）时，直接拒绝整个请求并返回 HTTP `501 exploration_policy_unsupported`，同一请求中的优先级、派题等字段也不会写入。
 
+#### 4.8 轻量读取（#1401）
+
+客户端按 Bootstrap 能力选择请求，缺少标志时沿用旧读取方式。新视图沿用原路由鉴权，单独传入各自的 `view` 参数。重复或混用筛选参数返回 HTTP 400。
+
+- `task_switcher` 为真时，`GET /api/tasks?view=switcher` 按 `task_id` 排序，只返回未筛选目录的 `task_id` 和 `module_name` 数组项。完整目录的管理、可领取筛选保持原样。
+- `task_editor_index` 和 `task_tree_pages` 为真时，`GET /api/tasks/{task_id}/tree?view=editor` 返回 `task_id`、`server_time` 和未剪枝节点的 `nodes` 数组，按权限附带 `pending_proposals`。节点包含 ID、版本、有效状态和必要时的暂停标志。仅有效租约附带租约字段和当前身份匹配结果。草稿页另取选中节点的详情并核对版本。
+- `live_task_status_counts` 为真时，`GET /api/cluster/live?omit=tasks_summary,leaderboards` 仍在 `outcomes.task_status_counts` 返回按当前状态分组的任务数。已有 `tasks_merged` 的统计口径保持不变。仅在任务进度页请求逐题列表。
+
 #### 单题证明树（#1351）
 
 Bootstrap 的 `task_tree_pages: true` 启用以下 GET（相对 `/api/tasks/{task_id}`，逐次校验 Tasks 读取权限，`no-store`）。旧 Host 不支持分页时，可显式传 `?include_proofs=0` 读取任务摘要。

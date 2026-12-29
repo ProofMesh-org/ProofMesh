@@ -196,11 +196,6 @@ pub(crate) fn solvability(
     evidence: &dyn ImportEvidence,
     private_failures: Option<&[TaskFailureClassRecord]>,
 ) -> TaskSolvability {
-    let completed = task.open_nodes == 0
-        && matches!(
-            task.status.as_str(),
-            "MERGED" | "PREFLIGHT_PASSED" | "GOLDBACH_PROVED"
-        );
     let by_id: HashMap<_, _> = nodes
         .iter()
         .filter(|n| n.status != "PRUNED")
@@ -211,22 +206,15 @@ pub(crate) fn solvability(
         .filter(|n| n.status != "PRUNED")
         .filter_map(|n| n.parent_node_id.as_ref())
         .collect();
-    let mut blockers = BTreeSet::new();
-    let mut modules = BTreeMap::new();
-    let mut individual = HashMap::new();
-    let mut open_nodes = 0;
-    let mut ready_nodes = 0;
-    let mut any_imports = false;
-    let mut any_index = false;
-    let mut any_deps = false;
-    if task.open_nodes > 0 {
-        for node in nodes.iter().filter(|n| {
+    let leaves = nodes
+        .iter()
+        .filter(|n| {
             n.status == "OPEN"
                 && !n.dispatch_paused
                 && !n.has_active_shared_children
                 && !parents.contains(&n.node_id)
-        }) {
-            open_nodes += 1;
+        })
+        .map(|node| {
             let deps_ready = node.depends_on.iter().all(|id| {
                 by_id
                     .get(id)
@@ -243,6 +231,35 @@ pub(crate) fn solvability(
                 )
                 .map(String::as_str)
                 .collect();
+            (deps_ready, imports)
+        });
+    solvability_for_leaves(task, leaves, evidence, private_failures)
+}
+
+/// Queue previews already have parent and dependency indexes. Reuse them without
+/// cloning every node into the catalogue representation or indexing it a second time.
+pub(crate) fn solvability_for_leaves<'a>(
+    task: &TaskSummaryRecord,
+    leaves: impl Iterator<Item = (bool, BTreeSet<&'a str>)>,
+    evidence: &dyn ImportEvidence,
+    private_failures: Option<&[TaskFailureClassRecord]>,
+) -> TaskSolvability {
+    let completed = task.open_nodes == 0
+        && matches!(
+            task.status.as_str(),
+            "MERGED" | "PREFLIGHT_PASSED" | "GOLDBACH_PROVED"
+        );
+    let mut blockers = BTreeSet::new();
+    let mut modules = BTreeMap::new();
+    let mut individual = HashMap::new();
+    let mut open_nodes = 0;
+    let mut ready_nodes = 0;
+    let mut any_imports = false;
+    let mut any_index = false;
+    let mut any_deps = false;
+    if task.open_nodes > 0 {
+        for (deps_ready, imports) in leaves {
+            open_nodes += 1;
             let coverage = evidence.check(task, &imports);
             for &name in imports.iter().filter(|name| extension_module(name)) {
                 // A worker covering the full set also mounts each individual module. When
@@ -395,6 +412,23 @@ impl<R: TaskRepository> WorkbenchService<R> {
     pub(crate) fn tier_snapshot(&self) -> Arc<TierSnapshot> {
         self.tier_resolver.snapshot()
     }
+    pub async fn task_switcher(
+        &self,
+        auth: &AuthContext,
+        now: f64,
+    ) -> Result<Vec<Value>, DomainError> {
+        auth.authorize(ReadRoute::Tasks)?;
+        let rows = self
+            .repo
+            .task_switcher(now)
+            .await
+            .map_err(DataError::into_domain)?;
+        Ok(rows
+            .into_iter()
+            .map(|(task_id, module_name)| json!({ "task_id": task_id, "module_name": module_name }))
+            .collect())
+    }
+
     pub async fn list_tasks(
         &self,
         auth: &AuthContext,
