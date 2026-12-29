@@ -531,3 +531,80 @@ async fn replan_execute_rechecks_ownership_target_and_child_context_before_commi
     pool.close().await;
     cleanup.finish().await;
 }
+
+#[tokio::test]
+async fn replan_faults_reach_job_readers_without_creating_proposals() {
+    let Some((pool, cleanup)) = fixture().await else {
+        return;
+    };
+    let api = seed(&pool).await;
+    let (service, _) = host(&pool, &api);
+    let proposer = session("prover", "Contributor");
+    for (class, code) in [
+        ("resource_limit", "RESOURCE_LIMIT"),
+        ("timeout", "TRANSPORT_TIMEOUT"),
+        ("environment", "WORKER_ENV_FAULT"),
+        ("exhausted", "VERIFIER_EXHAUSTED"),
+        ("invalid_input", "INVALID_INPUT"),
+    ] {
+        api.set_status(TrustedJobStatus::Pending {
+            state: "queued".into(),
+        });
+        let pending = decode_tool_json(
+            &call_tool(
+                &service,
+                &proposer,
+                "replan_node",
+                json!({
+                    "action": "propose", "node_id": "branch",
+                    "child_specs": [{"node_id": "piece", "statement": "True"}],
+                    "glue_proof": "by exact piece", "rationale": "split a stalled branch"
+                }),
+                100.0,
+            )
+            .await,
+        );
+        assert_eq!(pending["pending"], true, "{pending}");
+        api.set_status(if class == "exhausted" {
+            TrustedJobStatus::Exhausted
+        } else {
+            TrustedJobStatus::Completed {
+                outcome: "infra_fault".into(),
+                trusted: false,
+                verified: false,
+                failure_class: Some(class.into()),
+                receipt_json: json!({"attempt": 1, "detail": "/private/source.lean"}),
+            }
+        });
+        let poll = call_tool(
+            &service,
+            &proposer,
+            "get_verification_job",
+            json!({
+                "job_id": pending["job_id"]
+            }),
+            101.0,
+        )
+        .await;
+        let job = decode_tool_json(&poll);
+        let result = &job["result"];
+        assert_eq!(job["pending"], false);
+        assert_eq!(result["error_code"], code);
+        assert_eq!(result["request_id"], pending["request_id"]);
+        assert_eq!(result["verified"], false);
+        assert_eq!(result["trusted"], false);
+        assert_eq!(result["compiler_checked"], false);
+        assert!(!poll.to_string().contains("/private/"));
+    }
+    let faults: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM verifications WHERE tier='GLUE' AND guard_ok=0 AND counts_toward_job_outcome=0"
+    ).fetch_one(pool.pool()).await.unwrap();
+    assert_eq!(faults, 5);
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM replan_proposals")
+        .fetch_one(pool.pool())
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+    pool.close().await;
+    cleanup.finish().await;
+}

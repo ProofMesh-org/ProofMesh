@@ -36,6 +36,16 @@ pub(crate) fn is_lean_l1_capability(capability: &str) -> bool {
     matches!(capability, "lean4:l1" | "lean4:l1-glue")
 }
 
+pub(crate) fn verification_error_code(execution_class: Option<&str>) -> &'static str {
+    match execution_class {
+        Some("ENV_FAULT") => "WORKER_ENV_FAULT",
+        Some("RESOURCE_LIMIT") => "RESOURCE_LIMIT",
+        Some("TRANSPORT") => "TRANSPORT_TIMEOUT",
+        Some("LEASE_CONFLICT") => "LEASE_CONFLICT",
+        _ => "COMPILE_ERROR",
+    }
+}
+
 /// Normalized input handed from `McpService::deliver_proof` into the external
 /// verifier runtime.
 #[derive(Debug, Clone)]
@@ -101,6 +111,9 @@ pub struct ReplanGlueVerifyInput {
     pub now: f64,
     /// Only approvals have a persisted proposal to retry across requests.
     pub proposal_id: Option<String>,
+    /// Approval rechecks the stored author's work, independently of the reviewer.
+    #[serde(skip)]
+    pub proposal_proposer: Option<String>,
     pub target_node_id: String,
     pub expected_version: Option<i32>,
     pub keep_children: Vec<String>,

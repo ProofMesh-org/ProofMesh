@@ -22,13 +22,17 @@ const MAX_APPROVAL_ATTEMPTS: usize = 8;
 
 fn retryable_terminal(status: &TrustedJobStatus) -> bool {
     match status {
-        TrustedJobStatus::Exhausted => true,
+        TrustedJobStatus::Exhausted | TrustedJobStatus::ExhaustedWithDetails { .. } => true,
         TrustedJobStatus::Completed {
             outcome,
             trusted,
             verified: false,
+            failure_class,
             ..
-        } => outcome == "infra_fault" || !trusted,
+        } => {
+            (outcome == "infra_fault" || !trusted)
+                && failure_class.as_deref() != Some("invalid_input")
+        }
         _ => false,
     }
 }
@@ -60,6 +64,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             let id = format!("pmreplan-{base}-{attempt}");
             payload.request.request_id = id.clone();
             payload.request.delivery_id = id;
+            self.api.preflight_replan_payload(payload)?;
             match self.api.probe_trusted_status(&payload.request).await {
                 Ok(status) if retryable_terminal(&status) => continue,
                 Ok(status) => return Ok(status),
@@ -232,6 +237,27 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             )));
         }
 
+        // One standalone L1/L1Glue declaration. Mirror the Verifier's
+        // valid_signature_sizes and LeanPayload import bounds.
+        const MAX_SIGNATURE_BYTES: usize = 64 * 1024;
+        if assembled.signature.len() > MAX_SIGNATURE_BYTES {
+            return Err(DomainError::BadRequest(format!(
+                "standalone replan signature is {} bytes, exceeds {MAX_SIGNATURE_BYTES} bytes",
+                assembled.signature.len()
+            )));
+        }
+        if assembled.allowed_imports.len() > 256 {
+            return Err(DomainError::BadRequest(format!(
+                "replan allowed_imports has {} modules, exceeds 256",
+                assembled.allowed_imports.len()
+            )));
+        }
+        if let Some(module) = assembled.allowed_imports.iter().find(|m| m.len() > 256) {
+            return Err(DomainError::BadRequest(format!(
+                "replan allowed_imports module is {} bytes, exceeds 256 bytes",
+                module.len()
+            )));
+        }
         let verifier_req = VerifierRequestEnvelope {
             schema_version: 1,
             request_id: String::new(),
@@ -252,7 +278,11 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             allowed_imports: assembled.allowed_imports,
             target_module: None,
             allow_sorry: false,
-            submitter_member_id: None,
+            submitter_member_id: if approval {
+                input.proposal_proposer.clone()
+            } else {
+                input.actor.member_id.clone()
+            },
         };
 
         if !approval {
@@ -312,17 +342,24 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 verified: false,
                 receipt_json,
             } => {
+                if outcome == "infra_fault" {
+                    return Ok(ReplanGlueVerifyOutcome::Rejected(jobs::infra_fault(
+                        &verifier_req.request_id,
+                        failure_class.as_deref(),
+                        &receipt_json,
+                    )));
+                }
+                if !trusted {
+                    return Err(DomainError::ServiceUnavailable(format!(
+                        "replan glue verification returned no trusted verdict (request_id={})",
+                        verifier_req.request_id
+                    )));
+                }
                 let detail = receipt_json
                     .get("detail")
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                if outcome == "infra_fault" || !trusted {
-                    let fc = failure_class.unwrap_or_else(|| "environment".into());
-                    return Err(DomainError::ServiceUnavailable(format!(
-                        "replan glue verification infrastructure failure ({fc}): {detail}"
-                    )));
-                }
                 let errors = if detail.is_empty() {
                     json!(["glue verification failed"])
                 } else {
@@ -355,10 +392,12 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     verifier_req.request_id
                 )))
             }
-            TrustedJobStatus::Exhausted => Err(DomainError::ServiceUnavailable(format!(
-                "replan glue verification exhausted retries (request_id={})",
-                verifier_req.request_id
-            ))),
+            TrustedJobStatus::Exhausted | TrustedJobStatus::ExhaustedWithDetails { .. } => {
+                Err(DomainError::ServiceUnavailable(format!(
+                    "replan glue verification exhausted retries (request_id={})",
+                    verifier_req.request_id
+                )))
+            }
             TrustedJobStatus::Pending { .. } => Ok(ReplanGlueVerifyOutcome::Pending(json!({
                 "ok": false,
                 "verified": false,

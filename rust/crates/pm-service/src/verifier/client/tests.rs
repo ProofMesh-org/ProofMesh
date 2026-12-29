@@ -25,7 +25,7 @@ pub(super) fn sample_request() -> VerifierRequestEnvelope {
     }
 }
 
-pub(super) fn sign_view(req: &VerifierRequestEnvelope, receipt: &Value, key: &str) -> Value {
+pub(crate) fn sign_view(req: &VerifierRequestEnvelope, receipt: &Value, key: &str) -> Value {
     let payload = receipt.to_string();
     let mut mac = Hmac::<Sha256>::new_from_slice(key.as_bytes()).unwrap();
     mac.update(SIGNING_DOMAIN);
@@ -1014,4 +1014,77 @@ async fn same_host_enqueue_ambiguous_failure_retains_plan_while_definitive_rejec
 
     handle.join().unwrap();
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn replan_preflight_measures_configured_wire_body_and_local_plan() {
+    let dir = std::env::temp_dir().join(format!("pm-replan-preflight-{}", std::process::id()));
+    let local = SameHostPlanConfig {
+        plans_dir: dir.clone(),
+        lean: dir.join("lean"),
+        lake: None,
+        directory: dir.clone(),
+        revision: "1".repeat(40),
+        toolchain: "toolchain".into(),
+        manifest_sha256: "2".repeat(64),
+        timeout_secs: 60,
+        memory_mb: 1024,
+    };
+    for same_host in [false, true] {
+        let cfg = TrustedVerifierConfig {
+            url: "http://127.0.0.1:8791".into(),
+            submit_token: "test".into(),
+            receipt_key: "test".into(),
+            fallback_receipt_keys: vec![],
+            worker_id: "worker".into(),
+            capability: "lean4:l1".into(),
+            environment_id: "lean436".into(),
+            required_modules: if same_host {
+                BTreeSet::new()
+            } else {
+                BTreeSet::from(["Lib.A".into()])
+            },
+            same_host_plans: same_host.then(|| local.clone()),
+        };
+        let mut payload = VerifierLeanPayload {
+            request: sample_request(),
+            source: "import Lib.A\n".into(),
+            signatures: vec!["theorem goal : True".into()],
+            allowed_imports: BTreeSet::from(["Lib.A".into()]),
+            target_module: None,
+            allow_sorry: false,
+            submitter_member_id: Some("Author".into()),
+        };
+        let (limit, overhead) = if same_host {
+            (
+                MAX_SAME_HOST_PLAN_BYTES,
+                plans::encode_same_host_lean_plan(&local, &payload)
+                    .unwrap()
+                    .len(),
+            )
+        } else {
+            (
+                MAX_LEAN_PAYLOAD_BYTES,
+                lean_enqueue_body(&cfg, &payload).unwrap().to_string().len(),
+            )
+        };
+        let client = HttpExternalVerifier::new(ExternalVerifierConfig {
+            trusted: Some(cfg),
+            reconcile_interval: Duration::from_secs(1),
+        })
+        .unwrap();
+        let remaining = limit - overhead;
+        payload.source.push_str(&"\\".repeat(remaining / 2));
+        if remaining % 2 == 1 {
+            payload.source.push('x');
+        }
+        client.preflight_replan_payload(&payload).unwrap();
+        payload.source.push('x');
+        let err = client.preflight_replan_payload(&payload).unwrap_err();
+        assert!(
+            matches!(err, DomainError::BadRequest(msg) if msg.contains(&(limit + 1).to_string())
+            && msg.contains(&limit.to_string()) && !msg.contains("pm-replan-preflight"))
+        );
+    }
+    assert!(!dir.exists());
 }

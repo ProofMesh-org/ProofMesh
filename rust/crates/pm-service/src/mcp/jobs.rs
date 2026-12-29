@@ -214,13 +214,17 @@ pub(super) fn verification_job_payload(job: &PublicVerificationJobRecord) -> Val
             let error_code = if ok {
                 Value::Null
             } else {
-                let code = match map.get("execution_class").and_then(Value::as_str) {
-                    Some("ENV_FAULT") => "WORKER_ENV_FAULT",
-                    Some("RESOURCE_LIMIT") => "RESOURCE_LIMIT",
-                    Some("TRANSPORT") => "TRANSPORT_TIMEOUT",
-                    Some("LEASE_CONFLICT") => "LEASE_CONFLICT",
-                    _ => "COMPILE_ERROR",
-                };
+                // Replan stores more specific Host/queue failures than the
+                // legacy execution classes can express. Keep old rows readable.
+                let code = map
+                    .get("error_code")
+                    .and_then(Value::as_str)
+                    .filter(|_| pm_domain::is_replan_verification_job(&job.operation))
+                    .unwrap_or_else(|| {
+                        crate::verifier::verification_error_code(
+                            map.get("execution_class").and_then(Value::as_str),
+                        )
+                    });
                 Value::String(code.into())
             };
             let retryable = match map.get("retryable") {

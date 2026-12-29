@@ -185,6 +185,32 @@ pub enum TrustedJobStatus {
         peak_rss_mb: Option<f64>,
     },
     Exhausted,
+    /// Unsigned scheduling observations. Never use these as a worker verdict.
+    ExhaustedWithDetails {
+        attempts: Option<u32>,
+        reason: Option<ExhaustionReason>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExhaustionReason {
+    QueueWaitTimeout,
+    LeaseExpired,
+}
+
+// pm-verifier-server::payload::MAX_LEAN_PAYLOAD_BYTES, including JSON escaping.
+const MAX_LEAN_PAYLOAD_BYTES: usize = 2_621_440;
+
+fn check_lean_body_size(body: &impl Serialize) -> Result<(), DomainError> {
+    let size = serde_json::to_vec(body)
+        .map_err(|err| DomainError::Internal(format!("serialize lean payload: {err}")))?
+        .len();
+    if size > MAX_LEAN_PAYLOAD_BYTES {
+        return Err(DomainError::BadRequest(format!(
+            "encoded Lean payload is {size} bytes, exceeds {MAX_LEAN_PAYLOAD_BYTES} bytes"
+        )));
+    }
+    Ok(())
 }
 
 #[async_trait]
@@ -207,6 +233,11 @@ pub trait ExternalVerifierApi: Send + Sync {
         request: &VerifierRequestEnvelope,
     ) -> Result<TrustedJobStatus, DomainError> {
         self.poll_trusted_status(request).await
+    }
+
+    /// Check the final wire body or local plan before reserving a replan job.
+    fn preflight_replan_payload(&self, payload: &VerifierLeanPayload) -> Result<(), DomainError> {
+        check_lean_body_size(payload)
     }
 
     async fn enqueue_trusted_lean(
@@ -348,7 +379,22 @@ pub fn verify_signed_status(
                 state: state.to_owned(),
             });
         }
-        "exhausted" if view["signed"].is_null() => return Ok(TrustedJobStatus::Exhausted),
+        "exhausted" if view["signed"].is_null() => {
+            let attempts = view["attempts"]
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok());
+            // Status omits attempt history. A positive count alone cannot prove lease expiry.
+            let reason = match view["scheduling"]["reason"].as_str() {
+                Some("queue_wait_timeout") => Some(ExhaustionReason::QueueWaitTimeout),
+                Some("lease_expired") => Some(ExhaustionReason::LeaseExpired),
+                _ => None,
+            };
+            return Ok(if attempts.is_some() || reason.is_some() {
+                TrustedJobStatus::ExhaustedWithDetails { attempts, reason }
+            } else {
+                TrustedJobStatus::Exhausted
+            });
+        }
         "completed" if expected_request.capability == "lean4:l1-draft" => {
             if !view["signed"].is_null() {
                 return Err(DomainError::Internal(
@@ -626,10 +672,8 @@ impl HttpExternalVerifier {
         if status == 404 && url.ends_with("/v1/status") {
             return Ok((status, Value::Null));
         }
-        if let Ok(err_bytes) = Self::read_bounded_bytes(resp, 4096).await {
-            let snippet = String::from_utf8_lossy(&err_bytes);
-            tracing::warn!(status, body = %snippet.chars().take(256).collect::<String>(), "external verifier non-success response");
-        }
+        // Rejection bodies can echo submitted source or host configuration.
+        tracing::warn!(status, "external verifier non-success response");
         Ok((status, Value::Null))
     }
 
@@ -687,6 +731,14 @@ impl ExternalVerifierApi for HttpExternalVerifier {
             .trusted
             .as_ref()
             .map(|cfg| (cfg.capability.as_str(), cfg.environment_id.as_str()))
+    }
+
+    fn preflight_replan_payload(&self, payload: &VerifierLeanPayload) -> Result<(), DomainError> {
+        let cfg = self.trusted()?;
+        if let Some(local) = &cfg.same_host_plans {
+            return plans::encode_same_host_lean_plan(local, payload).map(drop);
+        }
+        check_lean_body_size(&lean_enqueue_body(cfg, payload)?)
     }
 
     async fn enqueue_trusted_lean(
@@ -803,6 +855,7 @@ impl ExternalVerifierApi for HttpExternalVerifier {
             TrustedJobStatus::Completed { .. }
                 | TrustedJobStatus::DraftCompleted { .. }
                 | TrustedJobStatus::Exhausted
+                | TrustedJobStatus::ExhaustedWithDetails { .. }
         ) {
             if let Some(local_plans) = &cfg.same_host_plans {
                 remove_same_host_plan(same_host_plan_path(
@@ -854,7 +907,8 @@ impl ExternalVerifierApi for HttpExternalVerifier {
                 Ok(
                     TrustedJobStatus::Completed { .. }
                     | TrustedJobStatus::DraftCompleted { .. }
-                    | TrustedJobStatus::Exhausted,
+                    | TrustedJobStatus::Exhausted
+                    | TrustedJobStatus::ExhaustedWithDetails { .. },
                 ) => true,
                 Ok(TrustedJobStatus::Pending { .. }) | Err(_) => false,
             };
@@ -874,4 +928,4 @@ impl ExternalVerifierApi for HttpExternalVerifier {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

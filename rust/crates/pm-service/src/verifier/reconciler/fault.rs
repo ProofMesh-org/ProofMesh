@@ -40,7 +40,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         Ok(current.to_public())
     }
 
-    async fn complete_mcp_fault(
+    pub(super) async fn complete_mcp_fault(
         &self,
         job: ExternalVerificationJobRecord,
         result_json: &str,

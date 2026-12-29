@@ -155,6 +155,14 @@ fn build_diagnostic_fields(
     (diagnostic, lean_error_digest, errors, verifiable_fact)
 }
 
+fn infra_execution_class(failure_class: Option<&str>) -> &'static str {
+    match failure_class {
+        Some("resource_limit") => "RESOURCE_LIMIT",
+        Some("timeout") => "TRANSPORT",
+        _ => "ENV_FAULT",
+    }
+}
+
 fn job_is_retryable_failure(job: &ExternalVerificationJobRecord) -> bool {
     job.is_retryable_failure()
 }
@@ -314,7 +322,8 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 let _ = self.repo.touch_external_job(&job.job_id, now).await;
                 Ok(job.to_public())
             }
-            Ok(TrustedJobStatus::Exhausted) | Err(DomainError::NotFound(_))
+            Ok(TrustedJobStatus::Exhausted | TrustedJobStatus::ExhaustedWithDetails { .. })
+            | Err(DomainError::NotFound(_))
                 if is_decomposition_operation(&job.operation)
                     && request.request_id.starts_with("pminline-") =>
             {
@@ -327,7 +336,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 )
                 .await
             }
-            Ok(TrustedJobStatus::Exhausted) => {
+            Ok(TrustedJobStatus::Exhausted | TrustedJobStatus::ExhaustedWithDetails { .. }) => {
                 self.complete_permanent_mcp_fault(
                     job,
                     "external verifier exhausted retry attempts",
@@ -349,11 +358,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     _ => (
                         false,
                         false,
-                        json!(match failure_class.as_deref() {
-                            Some("resource_limit") => "RESOURCE_LIMIT",
-                            Some("timeout") => "TRANSPORT",
-                            _ => "ENV_FAULT",
-                        }),
+                        json!(infra_execution_class(failure_class.as_deref())),
                         true,
                     ),
                 };
@@ -556,11 +561,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     _ => (
                         false,
                         false,
-                        json!(match failure_class.as_deref() {
-                            Some("resource_limit") => "RESOURCE_LIMIT",
-                            Some("timeout") => "TRANSPORT",
-                            _ => "ENV_FAULT",
-                        }),
+                        json!(infra_execution_class(failure_class.as_deref())),
                         true,
                     ),
                 };
