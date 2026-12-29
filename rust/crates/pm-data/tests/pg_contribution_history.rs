@@ -191,7 +191,7 @@ async fn check_recent_completions_index(pool: PgPoolHandle) {
     let migration = bundle
         .migrations
         .iter()
-        .find(|m| m.version == 26122903)
+        .find(|m| m.version == 26122904)
         .unwrap();
     sqlx::raw_sql(&migration.sql)
         .execute(pool.pool())
