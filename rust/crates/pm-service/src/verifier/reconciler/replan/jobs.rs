@@ -99,6 +99,9 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             "context_digest": context_digest,
             "scope_digest": self.replan_scope_digest(),
         });
+        // Preserve the v4.6.1 job key and its derived proposal ID. The actor
+        // already binds the member. Only the Verifier needs the scheduling hint.
+        let submitter = payload.submitter_member_id.take();
         let key = serde_json::to_vec(&(
             "pm-replan-job-v1",
             &input.actor,
@@ -108,6 +111,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             &payload,
         ))
         .map_err(|e| DomainError::Internal(format!("encode replan key: {e}")))?;
+        payload.submitter_member_id = submitter;
         let digest = hex::encode(Sha256::digest(key));
         let intent_json = intent.to_string();
         let member = input.actor.member_id.as_ref().unwrap_or(&input.actor.role);

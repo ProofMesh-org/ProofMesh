@@ -73,7 +73,7 @@ async fn fixture() -> Option<(PgPoolHandle, Cleanup)> {
 
 struct MockTrustedApi {
     status: Mutex<TrustedJobStatus>,
-    captured_sources: Mutex<Vec<String>>,
+    payloads: Mutex<Vec<VerifierLeanPayload>>,
     requests: Mutex<Vec<VerifierRequestEnvelope>>,
 }
 
@@ -87,7 +87,7 @@ impl MockTrustedApi {
                 verified: true,
                 receipt_json: json!({"verified": true}),
             }),
-            captured_sources: Mutex::new(Vec::new()),
+            payloads: Mutex::new(Vec::new()),
             requests: Mutex::new(Vec::new()),
         }
     }
@@ -97,15 +97,15 @@ impl MockTrustedApi {
     }
 
     fn enqueue_count(&self) -> usize {
-        self.captured_sources.lock().unwrap().len()
+        self.payloads.lock().unwrap().len()
     }
 
     fn last_source(&self) -> String {
-        self.captured_sources
+        self.payloads
             .lock()
             .unwrap()
             .last()
-            .cloned()
+            .map(|payload| payload.source.clone())
             .unwrap_or_default()
     }
 }
@@ -121,10 +121,7 @@ impl ExternalVerifierApi for MockTrustedApi {
         payload: &VerifierLeanPayload,
     ) -> Result<String, DomainError> {
         self.requests.lock().unwrap().push(payload.request.clone());
-        self.captured_sources
-            .lock()
-            .unwrap()
-            .push(payload.source.clone());
+        self.payloads.lock().unwrap().push(payload.clone());
         Ok("enqueued".into())
     }
 

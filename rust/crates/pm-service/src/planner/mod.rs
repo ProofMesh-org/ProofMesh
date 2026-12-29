@@ -687,7 +687,7 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
                 instance_session: None,
                 now,
                 proposal_id: Some(proposal.proposal_id.clone()),
-                proposal_proposer: (proposal.proposer_member != "anonymous")
+                proposal_proposer: (!proposal.proposer_member.trim().is_empty())
                     .then(|| proposal.proposer_member.clone()),
                 target_node_id: proposal.target_node_id.clone(),
                 expected_version: Some(proposal.target_version),
