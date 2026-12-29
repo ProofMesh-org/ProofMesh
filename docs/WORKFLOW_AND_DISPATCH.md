@@ -56,6 +56,8 @@ curl "$BASE/api/models/tiers?model_id=gpt-6.2-sol"           # 查询单个模�
 
 Prover 可通过 `replan_node(action="propose")` 提交经外部验证器核验的替换胶水、保留的直属子节点（`keep_children`）以及新增子命题。默认由人类 Admin 或任务 Planner 在工作台、HTTP（`POST /api/tasks/{task_id}/proposals/{proposal_id}/review`）或 CLI 审批。已保留子树的证明与署名继续计入贡献榜；单节点最多重拆 5 次。
 
+批准和驳回都需要具名且有任务管理权限的审核人。未署名的 Host 令牌可以提交提案（署名为 `anonymous`），但不能审核任何提案，HTTP 返回 `403 named_member_required`。其他有权限的具名成员可以审核匿名提案。提案人即使更换会话或获得管理员权限也不能自审，HTTP 返回 `403 self_review_forbidden`。
+
 审批已有提案时，Host 会先检查权限、目标版本和依赖图，再按提案、目标版本、组装后的 Lean 内容及验证环境查询可信队列。只有查无记录时才入队。每次审批只查询当前进度，不在 HTTP 或 MCP 请求内等待 Worker 编译完成。单次审批访问验证器共用 5 秒通信预算。
 
 - 排队或编译中时，HTTP 返回 `503` 和 `Retry-After: 3`。MCP 返回 `isError: true`。两者的业务结果都有 `ok: false`、`error_code: "REPLAN_VERIFICATION_PENDING"`、`proposal_status: "PENDING"`、`request_id`、`retryable: true` 及 `retry_after_seconds`。保留原树和租约，稍后对**原提案**重试同一审批。这个 ID 属于验证器，不能用作 Host 的 `get_verification_job` 编号。

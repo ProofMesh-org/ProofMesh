@@ -129,6 +129,9 @@ pub async fn review(
         Ok(actor) => actor,
         Err(err) => return ApiError::from(err).into_response(),
     };
+    if let Err(err) = actor.review_member_id() {
+        return ApiError::from(err).into_response();
+    }
     let map = match read_buffered_object(request).await {
         Ok(map) => map,
         Err(err) => return err.into_response(),

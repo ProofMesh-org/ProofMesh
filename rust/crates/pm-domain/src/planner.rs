@@ -49,13 +49,19 @@ pub struct PlannerActor {
 }
 
 impl PlannerActor {
+    /// The Host token can manage tasks, but its MCP proposals are attributed to
+    /// "anonymous". Review decisions require an identifiable member.
+    pub fn review_member_id(&self) -> Result<&str, DomainError> {
+        self.member_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(|| DomainError::Forbidden("named_member_required".into()))
+    }
+
     /// Proposals are attributed to members, not to individual MCP connections.
     pub fn check_independent_review(&self, proposer: &str) -> Result<(), DomainError> {
-        if self
-            .member_id
-            .as_deref()
-            .is_some_and(|member| member.eq_ignore_ascii_case(proposer))
-        {
+        let member = self.review_member_id()?;
+        if member.trim().eq_ignore_ascii_case(proposer.trim()) {
             return Err(DomainError::Forbidden("self_review_forbidden".into()));
         }
         Ok(())
@@ -531,6 +537,30 @@ pub fn compute_updated_task_tags(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proposal_review_requires_a_named_independent_member() {
+        let mut reviewer = PlannerActor {
+            role: "planner".into(),
+            member_id: None,
+        };
+        for member in [None, Some(""), Some("  ")] {
+            reviewer.member_id = member.map(str::to_owned);
+            for proposer in ["anonymous", "AnOnYmOuS", "", "  ", "Alice"] {
+                assert!(matches!(
+                    reviewer.check_independent_review(proposer),
+                    Err(DomainError::Forbidden(code)) if code == "named_member_required"
+                ));
+            }
+        }
+        reviewer.member_id = Some("Alice".into());
+        assert!(matches!(
+            reviewer.check_independent_review(" aLiCe "),
+            Err(DomainError::Forbidden(code)) if code == "self_review_forbidden"
+        ));
+        assert!(reviewer.check_independent_review("anonymous").is_ok());
+        assert!(reviewer.check_independent_review("Bob").is_ok());
+    }
 
     #[test]
     fn ownership_check_matches_assert_can_manage_task() {

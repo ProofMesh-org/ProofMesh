@@ -1065,6 +1065,21 @@ async fn task_proposals_list_and_review_http_contract() {
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 
+    // The unnamed Host token cannot review even a named member's proposal.
+    for decision in ["approve", "reject"] {
+        let (status, _, body) = call(
+            app.clone(),
+            post_json(
+                "/api/tasks/T-1/proposals/rp_1/review",
+                Some("planner"),
+                json!({"decision": decision}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(json(&body)["error"], "named_member_required");
+    }
+
     // Unknown body key -> 400
     let (status, _, _) = call(
         app.clone(),

@@ -533,12 +533,9 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
         } else {
             note
         };
-        let reviewer = actor
-            .member_id
-            .clone()
-            .unwrap_or_else(|| actor.role.clone());
+        let reviewer = actor.review_member_id()?;
         self.repo
-            .reject_replan_proposal(actor, &input.proposal_id, &reviewer, &combined, now)
+            .reject_replan_proposal(actor, &input.proposal_id, reviewer, &combined, now)
             .await
     }
 
@@ -727,10 +724,6 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
             | crate::verifier::ReplanGlueVerifyOutcome::Rejected(payload) => return Ok(payload),
         };
 
-        let reviewer = actor
-            .member_id
-            .clone()
-            .unwrap_or_else(|| actor.role.clone());
         let cleaned_note = clean_planner_text(review_note).trim().to_string();
         self.repo
             .apply_replan_decomposition(
@@ -746,7 +739,7 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
                     glue_helpers: proposal.glue_helpers,
                     parent_imports: effective_imports,
                     proposal_id: Some(proposal.proposal_id),
-                    reviewer: Some(reviewer),
+                    reviewer: actor.member_id.clone(),
                     review_note: cleaned_note,
                     now,
                 },
