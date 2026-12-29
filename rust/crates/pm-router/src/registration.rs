@@ -151,7 +151,8 @@ pub fn build_router(state: AppState) -> Router {
             .route(
                 "/api/web/bootstrap",
                 read_route!(routes::runtime::web_bootstrap),
-            );
+            )
+            .route("/api/rewards/incentive-policy", read_route!(routes::runtime::incentive_policy));
     }
     if routes.contains(&RouteGroup::ClusterLive) {
         app = app
@@ -354,6 +355,12 @@ pub fn build_router(state: AppState) -> Router {
                 axum::routing::post(routes::account::admin_model_tiers_reload),
             )
             .route("/api/admin/settings", any(routes::account::admin_settings));
+    }
+    if state.points().and_then(|rt| rt.pmev_token()).is_some() {
+        app = app.route(
+            "/internal/verifiers/settle-window",
+            post_route!(routes::settlement::settle_window),
+        );
     }
     if state.verifier_quarantine_token().is_some() {
         app = app.route(

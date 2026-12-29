@@ -19,6 +19,26 @@ async fn next_merge_tick(
     tokio::time::sleep(MERGE_POLL_MIN_INTERVAL).await;
 }
 
+fn spawn_points_outbox(
+    writers: &BackgroundWriters,
+    points: Arc<pm_service::points::PointsRuntime>,
+    mut stop: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    writers.spawn(stop.clone(), async move {
+        let mut timer = tokio::time::interval(Duration::from_millis(250));
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = stop.changed() => break,
+                _ = timer.tick() => {}
+            }
+            if let Err(error) = points.flush_claims().await {
+                tracing::warn!(%error, "points settlement outbox sweep failed");
+            }
+        }
+    })
+}
+
 /// Builds the full service graph, router, and optional Phase 2 background tasks
 /// (single-active `LeaseReclaimer` and opt-in loops).
 pub async fn build_host_runtime(config: &HostConfig) -> Result<HostRuntime, String> {
@@ -46,7 +66,28 @@ async fn build_with_github(
             let repositories = PgRepositories::new(pool.clone())
                 .with_notify_channel(channel)
                 .with_lease_reclaim_cooldown(config.lease_reclaim_cooldown_secs);
+            let repositories = if config.points_service_url.is_some() {
+                repositories.with_points_startup_mode(config.scoring_mode.as_str())
+            } else {
+                repositories
+            };
             verify_startup_schema_migrations(repositories.clone()).await?;
+            let points_client = match (&config.points_service_url, &config.points_service_token) {
+                (Some(url), Some(token)) => Some(pm_service::points::PointsServiceClient::new(
+                    url,
+                    token.clone(),
+                )?),
+                (None, None) => None,
+                _ => return Err("points service URL and token must be configured together".into()),
+            };
+            let points = Arc::new(
+                pm_service::points::PointsRuntime::new(
+                    Arc::new(repositories.clone()),
+                    config.scoring_mode,
+                    points_client,
+                )
+                .with_pmev_token(config.pmev_settlement_token.clone()),
+            );
             let system = PgSystemRepository::new(pool.clone(), runtime_info(config));
             let tokens = token_config(config);
             let mut reserved_members = Vec::new();
@@ -192,6 +233,13 @@ async fn build_with_github(
                     shutdown_rx.clone(),
                 );
                 handles.push(reclaimer_handle);
+                if points.configured() {
+                    handles.push(spawn_points_outbox(
+                        &writers,
+                        points.clone(),
+                        shutdown_rx.clone(),
+                    ));
+                }
                 if let Some((ref bridge, interval, ref wake)) = verifier_bridge {
                     // Full-file checks must not delay leaf or delivery reconciliation.
                     let merger = bridge.clone();
@@ -262,7 +310,17 @@ async fn build_with_github(
                         "external ProofMesh-Verifier is configured but PROOFMESH_RUST_BACKGROUND_TASKS=false; v4 delivery verifications and background MCP reconciliation will not run"
                     );
                 }
-                BackgroundTasks::empty()
+                if points.configured() {
+                    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+                    let writer = spawn_points_outbox(
+                        &BackgroundWriters::default(),
+                        points.clone(),
+                        shutdown_rx,
+                    );
+                    BackgroundTasks::new(shutdown_tx, vec![writer])
+                } else {
+                    BackgroundTasks::empty()
+                }
             };
 
             let metrics_svc = MetricsExportService::new();
@@ -297,11 +355,10 @@ async fn build_with_github(
                 mcp_config = mcp_config.with_import_evidence(evidence);
             }
             let mcp_svc = Arc::new(McpService::new(repositories.clone(), mcp_config));
-            let mcp: Arc<dyn McpControlService> = Arc::new(HostMcpService::new(
-                auth_svc.clone(),
-                mcp_svc,
-                operator_settings.clone(),
-            ));
+            let mcp: Arc<dyn McpControlService> = Arc::new(
+                HostMcpService::new(auth_svc.clone(), mcp_svc, operator_settings.clone())
+                    .with_points(points.clone()),
+            );
 
             let mut web: Option<Arc<dyn WebFlow>> = None;
             if let (Some(client_id), Some(secret)) = (
@@ -330,24 +387,27 @@ async fn build_with_github(
                     }
                 }
             }
-            let account = Arc::new(RegistryAccountService::new(
-                repositories.clone(),
-                config.max_active_leases_per_member.unwrap_or(4),
-                static_identities,
-                registry,
-                AdminOverviewDeps {
-                    summary: AdminOverviewSummary::from_config(config),
-                    operator_settings: operator_settings.clone(),
-                    github: GitHubAccountService::new(repositories.clone()),
-                    admin_live_cache: Arc::new(AdminLiveCache::new(config.private_live_cache)),
-                },
-                read.public_live_cache.clone(),
-                read.leaderboard_cache.clone(),
-                read.live_coalescer.clone(),
-                read.dispatch_coalescer.clone(),
-                read.member_overrides.clone(),
-                tier_reload,
-            ));
+            let account = Arc::new(
+                RegistryAccountService::new(
+                    repositories.clone(),
+                    config.max_active_leases_per_member.unwrap_or(4),
+                    static_identities,
+                    registry,
+                    AdminOverviewDeps {
+                        summary: AdminOverviewSummary::from_config(config),
+                        operator_settings: operator_settings.clone(),
+                        github: GitHubAccountService::new(repositories.clone()),
+                        admin_live_cache: Arc::new(AdminLiveCache::new(config.private_live_cache)),
+                    },
+                    read.public_live_cache.clone(),
+                    read.leaderboard_cache.clone(),
+                    read.live_coalescer.clone(),
+                    read.dispatch_coalescer.clone(),
+                    read.member_overrides.clone(),
+                    tier_reload,
+                )
+                .with_points(points.clone()),
+            );
             let runner_routes = pm_service::verifier::lanes::runner::RunnerRoutes::from_config(
                 config.background_tasks,
                 config.external_verifier.as_ref(),
@@ -395,6 +455,7 @@ async fn build_with_github(
             ));
 
             WiredServices {
+                points: Some(points),
                 projects: Some(projects),
                 web,
                 read,
@@ -408,6 +469,7 @@ async fn build_with_github(
             }
         }
         None if config.allow_unwired => WiredServices {
+            points: None,
             projects: None,
             web: None,
             read: Arc::new(UnwiredReadService),
@@ -447,6 +509,7 @@ async fn build_with_github(
         .with_mcp_service(wired.mcp)
         .with_planner_service(wired.planner)
         .with_settings_service(wired.settings)
+        .with_points(wired.points)
         .with_verifier_quarantine_token(config.verifier_quarantine_token.clone())
         .with_multi_merge(wired.multi_merge)
         .with_telemetry(router_telemetry)

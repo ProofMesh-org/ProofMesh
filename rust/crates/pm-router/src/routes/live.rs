@@ -221,11 +221,20 @@ pub async fn leaderboard(State(state): State<AppState>, request: Request) -> Res
     {
         return response;
     }
-    match state
+    let points_board = match state.points() {
+        Some(points) => points.leaderboard().await,
+        None => None,
+    };
+    let native_board = state
         .service()
         .leaderboard(now, state.online_window_seconds())
-        .await
-    {
+        .await;
+    let board = match (points_board, native_board) {
+        (Some(points), Ok(native)) => Ok(pm_service::points::combine_leaderboards(points, &native)),
+        (Some(points), Err(_)) => Ok(points),
+        (None, native) => native,
+    };
+    match board {
         Ok(payload) => state.traffic.apply(
             request.method(),
             &auth,

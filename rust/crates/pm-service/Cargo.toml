@@ -14,7 +14,7 @@ hmac.workspace = true
 pm-domain.workspace = true
 pm-data.workspace = true
 regex-automata = "0.4"
-reqwest.workspace = true
+reqwest = { workspace = true, features = ["json"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

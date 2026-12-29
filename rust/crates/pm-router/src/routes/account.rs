@@ -752,6 +752,47 @@ struct AdminSettingsPayload {
     value: Value,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScoringModePayload {
+    scoring_mode: pm_service::points::ScoringMode,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SettingsWrite {
+    Cas(AdminSettingsPayload),
+    Scoring(ScoringModePayload),
+}
+
+fn attach_scoring_setting(
+    payload: &mut Value,
+    points: &pm_service::points::PointsRuntime,
+    setting: &pm_service::points::ScoringSetting,
+) {
+    payload["scoring_mode"] = json!(setting.value);
+    payload["scoring_mode_version"] = json!(setting.version);
+    payload["points_service_configured"] = json!(points.configured());
+}
+
+async fn set_scoring_mode(
+    state: &AppState,
+    expected: Option<i64>,
+    value: Option<pm_service::points::ScoringMode>,
+) -> Response {
+    let Some(points) = state.points() else {
+        return ApiError::service_unavailable("settings_service_not_wired").into_response();
+    };
+    match points.set(expected, value).await {
+        Ok(setting) => {
+            let mut result = json!(setting);
+            attach_scoring_setting(&mut result, points, &setting);
+            ok_json(&result)
+        }
+        Err(error) => ApiError::from(error).into_response(),
+    }
+}
+
 /// Read or update operator controls. JSON null restores the process startup value.
 pub async fn admin_settings(State(state): State<AppState>, request: Request) -> Response {
     match *request.method() {
@@ -764,7 +805,16 @@ pub async fn admin_settings(State(state): State<AppState>, request: Request) -> 
                 Err(err) => return err.into_response(),
             };
             match settings.list_settings().await {
-                Ok(items) => ok_json(&items),
+                Ok(items) => {
+                    let mut payload = json!(items);
+                    if let Some(points) = state.points() {
+                        match points.setting().await {
+                            Ok(setting) => attach_scoring_setting(&mut payload, points, &setting),
+                            Err(error) => return ApiError::from(error).into_response(),
+                        }
+                    }
+                    ok_json(&payload)
+                }
                 Err(err) => ApiError::from(err).into_response(),
             }
         }
@@ -775,7 +825,7 @@ pub async fn admin_settings(State(state): State<AppState>, request: Request) -> 
             if let Err(err) = authorize_admin(&state, request.headers(), now_seconds()).await {
                 return err.into_response();
             }
-            let body: AdminSettingsPayload = match read_json_body(request, ADMIN_JSON_LIMIT).await {
+            let body: SettingsWrite = match read_json_body(request, ADMIN_JSON_LIMIT).await {
                 Ok(v) => v,
                 Err(err) => return err.into_response(),
             };
@@ -783,6 +833,19 @@ pub async fn admin_settings(State(state): State<AppState>, request: Request) -> 
                 Ok(service) => service,
                 Err(err) => return err.into_response(),
             };
+            let body = match body {
+                SettingsWrite::Scoring(payload) => {
+                    return set_scoring_mode(&state, None, Some(payload.scoring_mode)).await;
+                }
+                SettingsWrite::Cas(payload) => payload,
+            };
+            if body.key == pm_service::points::SCORING_MODE_KEY {
+                let value = match serde_json::from_value(body.value) {
+                    Ok(value) => value,
+                    Err(_) => return ApiError::bad_request("invalid_scoring_mode").into_response(),
+                };
+                return set_scoring_mode(&state, Some(body.expected), value).await;
+            }
             match settings.set(&body.key, body.expected, &body.value).await {
                 Ok(record) => ok_json(&record),
                 Err(err) => ApiError::from(err).into_response(),

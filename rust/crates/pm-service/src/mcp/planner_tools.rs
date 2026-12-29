@@ -420,7 +420,16 @@ where
                 crate::planner::task_credits(&self.repo, task_id).await
             }
             "get_leaderboard" => {
-                crate::live::leaderboard_with_context(&self.repo, &self.leaderboard, now).await
+                let points_board = match &session.points {
+                    Some(points) => points.leaderboard().await,
+                    None => None,
+                };
+                let native = crate::live::leaderboard_with_context(&self.repo, &self.leaderboard, now).await;
+                match (points_board, native) {
+                    (Some(points), Ok(native)) => Ok(crate::points::combine_leaderboards(points, &native)),
+                    (Some(points), Err(_)) => Ok(points),
+                    (None, native) => native,
+                }
             }
             "get_dispatch_queue" => {
                 let query = claim_query(args)?;

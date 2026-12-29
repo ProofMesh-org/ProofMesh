@@ -29,6 +29,7 @@ pub struct HostMcpService<A, N, S> {
     auth: Arc<AuthService<A>>,
     mcp: Arc<McpService<N>>,
     settings: Arc<AdminSettingsService<S>>,
+    points: Option<Arc<pm_service::points::PointsRuntime>>,
 }
 
 impl<A, N, S: RuntimeSettingsRepository> HostMcpService<A, N, S> {
@@ -41,7 +42,13 @@ impl<A, N, S: RuntimeSettingsRepository> HostMcpService<A, N, S> {
             auth,
             mcp,
             settings,
+            points: None,
         }
+    }
+
+    pub fn with_points(mut self, points: Arc<pm_service::points::PointsRuntime>) -> Self {
+        self.points = Some(points);
+        self
     }
 
     async fn build_session(
@@ -50,6 +57,7 @@ impl<A, N, S: RuntimeSettingsRepository> HostMcpService<A, N, S> {
         bearer: Option<&str>,
     ) -> Result<McpSession, DomainError> {
         let mut session = McpSession::from_auth(auth);
+        session.points = self.points.clone();
         if session.discovery_role() == "planner" && session.auth.member_id.is_some() {
             session.planner_can_create_tasks = self.settings.planner_permission().await?.value;
         }

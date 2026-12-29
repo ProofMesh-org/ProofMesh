@@ -1237,3 +1237,23 @@ fn early_release_is_opt_in() {
         );
     }
 }
+
+#[test]
+fn scoring_mode_defaults_to_legacy_and_accepts_only_known_values() {
+    let parse = |mode: Option<&str>| {
+        HostConfig::from_lookup(|name| match name {
+            "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+            "PROOFMESH_SCORING_MODE" => mode.map(str::to_owned),
+            _ => None,
+        })
+    };
+    use pm_service::points::ScoringMode;
+    assert_eq!(parse(None).unwrap().scoring_mode, ScoringMode::Legacy);
+    assert_eq!(
+        parse(Some("microservice")).unwrap().scoring_mode,
+        ScoringMode::Microservice
+    );
+    assert!(parse(Some("dynamic"))
+        .unwrap_err()
+        .contains("PROOFMESH_SCORING_MODE"));
+}

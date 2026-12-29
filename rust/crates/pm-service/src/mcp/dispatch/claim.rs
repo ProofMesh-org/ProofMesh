@@ -88,6 +88,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             &tier_snapshot,
         )?;
         let (model_family, harness, harness_version) = bounds::claim_attribution_fields(args)?;
+        let max_active_leases_per_member = self.config.active_lease_limit(session, &member_key).await;
         let req = ClaimNodeRequest {
             node_id: node_id.to_string(),
             agent_id,
@@ -104,7 +105,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             now,
             force_takeover,
             planner_override: is_planner,
-            max_active_leases_per_member: self.config.active_lease_limit(session),
+            max_active_leases_per_member,
         };
         let eligible = |receipt: &pm_domain::SkeletonHoleReceipt| {
             crate::dispatch::eligible_holes(receipt, &tier_snapshot.config).any(|id| id == node_id)
@@ -178,6 +179,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 .into())
             }
         };
+        let max_active_leases_per_member = self.config.active_lease_limit(session, &member_key).await;
         let lease = self
             .repo
             .claim_next_node(&ClaimNextNodeRequest {
@@ -197,7 +199,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 lease_ttl_seconds: self.config.default_lease_ttl_seconds,
                 initial_activity_ttl_seconds: self.config.initial_activity_ttl_seconds,
                 now,
-                max_active_leases_per_member: self.config.active_lease_limit(session),
+                max_active_leases_per_member,
             })
             .await;
         Ok(match lease {

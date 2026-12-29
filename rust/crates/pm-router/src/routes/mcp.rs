@@ -155,7 +155,7 @@ pub async fn mcp_handler(State(state): State<AppState>, request: Request) -> Res
         Err(err) => return ApiError::from(err).into_response(),
     };
     session.require_release_epoch |= request.headers().contains_key(header::ORIGIN);
-    let tools_hash = session.tools_hash();
+    let tools_hash = session.live_tools_hash().await;
 
     if let Err(err) = check_json_content_type(request.headers()) {
         return err.into_response();

@@ -44,19 +44,21 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         }
 
         match method {
-            "initialize" => initialize::reply(session, rpc_id, &params),
+            "initialize" => {
+                initialize::reply(session, rpc_id, &params, session.reward_mode().await)
+            }
             "ping" => rpc_ok(rpc_id, json!({})),
             "tools/list" => {
                 self.touch_mcp_presence(session, "tools/list", None, now)
                     .await;
-                self.handle_tools_list(session, rpc_id)
+                self.handle_tools_list(session, rpc_id, session.reward_mode().await)
             }
             "tools/call" => self.handle_tools_call(session, rpc_id, &params, now).await,
             _ => rpc_error(rpc_id, -32601, "Method not found"),
         }
     }
 
-    fn handle_tools_list(&self, session: &McpSession, rpc_id: Value) -> McpOutcome {
+    fn handle_tools_list(&self, session: &McpSession, rpc_id: Value, reward_mode: bool) -> McpOutcome {
         let role = if session.is_instance() {
             "prover"
         } else {
@@ -69,7 +71,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         );
         let tools: Vec<Value> = names
             .into_iter()
-            .map(|name| tool_schema::definition(name, session))
+            .map(|name| tool_schema::definition_for_mode(name, session, reward_mode))
             .collect();
         rpc_ok(rpc_id, json!({"tools": tools}))
     }
@@ -163,7 +165,48 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         self.note_mcp_tool_success(session, tool_name, target, &resolved.args, &executed, now)
             .await;
         match executed {
-            Ok(payload) => tool_ok(rpc_id, &payload),
+            Ok(mut payload) => {
+                if matches!(tool_name, "list_work" | "inspect_task" | "claim_node" | "submit_proof")
+                    && payload.get("ok").and_then(Value::as_bool) != Some(false)
+                    && session.reward_mode().await
+                {
+                    if !payload.is_object() {
+                        if let Some(runtime) = session.points.as_deref() {
+                            crate::reward_quotes::attach_point_quotes(
+                                runtime, &session.auth, &mut payload, now, false,
+                            )
+                            .await;
+                        }
+                        // Catalogue mode returns an array. Preserve the JSON data
+                        // in the first content item and add the guidance separately.
+                        let McpOutcome::Reply(mut response) = tool_ok(rpc_id, &payload) else {
+                            unreachable!("tool_ok always returns a reply")
+                        };
+                        if let Some(content) = response.pointer_mut("/result/content").and_then(Value::as_array_mut) {
+                            content.push(json!({
+                                "type": "text",
+                                "text": crate::reward_quotes::REWARD_GUIDANCE,
+                            }));
+                        }
+                        return McpOutcome::Reply(response);
+                    }
+                    if tool_name != "submit_proof" {
+                        if let Some(runtime) = session.points.as_deref() {
+                            crate::reward_quotes::attach_point_quotes(
+                                runtime,
+                                &session.auth,
+                                &mut payload,
+                                now,
+                                matches!(target, "claim_node" | "claim_next_node"),
+                            )
+                            .await;
+                        }
+                    }
+                    payload["reward_highlights"] = json!([crate::reward_quotes::REWARD_GUIDANCE]);
+                    payload["reward_quote_as_of"] = json!(now);
+                }
+                tool_ok(rpc_id, &payload)
+            }
             Err(NativeToolError::Rpc(code, msg)) => rpc_error(rpc_id, code, msg),
             Err(NativeToolError::Domain(err)) => {
                 // Share the exact same error-sanitization boundary as HTTP

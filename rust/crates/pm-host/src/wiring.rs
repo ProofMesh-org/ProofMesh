@@ -330,6 +330,11 @@ pub struct RegistryAccountService<R, S> {
 }
 
 impl<R: Clone + AccountAdminRepository, S> RegistryAccountService<R, S> {
+    fn with_points(mut self, points: Arc<pm_service::points::PointsRuntime>) -> Self {
+        self.provers = self.provers.with_points(points);
+        self
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn new(
         repo: R,
@@ -795,6 +800,7 @@ pub async fn verify_startup_schema_migrations<R: SchemaMigrationRepository>(
 }
 
 struct WiredServices {
+    points: Option<Arc<pm_service::points::PointsRuntime>>,
     projects: Option<Arc<dyn pm_service::projects::ProjectApi>>,
     web: Option<Arc<dyn WebFlow>>,
     read: Arc<dyn ReadService>,

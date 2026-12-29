@@ -206,6 +206,7 @@ impl<R: SchemaMigrationRepository> SchemaMigrationService<R> {
 pub struct ProverInstanceService<R> {
     repo: R,
     lease_limit: i64,
+    points: Option<Arc<crate::points::PointsRuntime>>,
     secrets: Arc<dyn SecretGenerator>,
     expired_pulse_cache: Arc<NegativeAuthCache>,
 }
@@ -215,9 +216,15 @@ impl<R: AccountAdminRepository> ProverInstanceService<R> {
         Self {
             repo,
             lease_limit,
+            points: None,
             secrets: Arc::new(SystemSecretGenerator),
             expired_pulse_cache: Arc::new(NegativeAuthCache::default()),
         }
+    }
+
+    pub fn with_points(mut self, points: Arc<crate::points::PointsRuntime>) -> Self {
+        self.points = Some(points);
+        self
     }
 
     pub fn with_secrets(mut self, secrets: Arc<dyn SecretGenerator>) -> Self {
@@ -315,18 +322,23 @@ impl<R: AccountAdminRepository> ProverInstanceService<R> {
             });
         }
 
+        let lease_limit = match &self.points {
+            Some(points) => self
+                .lease_limit
+                .saturating_add(points.lease_bonus(member_id).await),
+            None => self.lease_limit,
+        };
         Ok(ProverInstancesSnapshot {
             desired_count,
             max_instances: PROVER_MAX_INSTANCES,
-            lease_limit: self.lease_limit,
+            lease_limit,
             active_leases: raw.active_leases.len(),
             solving_count: raw
                 .active_leases
                 .len()
                 .saturating_sub(raw.verifying.iter().filter(|v| v.quota_occupied).count()),
             verifying_count: raw.verifying.len(),
-            remaining_leases: (self.lease_limit.max(0) as usize)
-                .saturating_sub(raw.active_leases.len()),
+            remaining_leases: (lease_limit.max(0) as usize).saturating_sub(raw.active_leases.len()),
             verifying: raw.verifying,
             agents,
             online_count: activity.then_some(online_count),

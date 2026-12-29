@@ -349,6 +349,15 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
     .execute(&mut **tx)
     .await?;
 
+    repo.enqueue_points_claim(
+        tx,
+        "DECOMP_ACCEPTED",
+        &req.parent_node_id,
+        parent.version,
+        &req.member_key,
+        now,
+    )
+    .await?;
     let total_tokens =
         super::effective_total_tokens(req.input_tokens, req.output_tokens, req.total_tokens);
     sqlx::query(CLOSE_SESSION_ON_TERMINAL)

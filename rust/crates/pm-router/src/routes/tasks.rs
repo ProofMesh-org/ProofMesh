@@ -14,6 +14,41 @@ use crate::routes::json_response;
 use crate::traffic::Query;
 use crate::AppState;
 
+/// Quote only after authorization and successful task lookup.
+pub(super) async fn add_reward_quotes(
+    state: &AppState,
+    auth: &pm_service::auth::AuthContext,
+    payload: &mut serde_json::Value,
+    now: f64,
+) -> bool {
+    if auth.member_id.is_none() {
+        return false;
+    }
+    if let Some(runtime) = state.points() {
+        if runtime.mode().await.as_str() == "microservice" {
+            let attached = pm_service::reward_quotes::attach_point_quotes(
+                runtime, auth, payload, now, false,
+            )
+            .await;
+            if attached && payload.get("node_id").is_none() {
+                let root_quote = payload.pointer("/root/reward_quote").or_else(|| {
+                    payload
+                        .get("nodes")?
+                        .as_array()?
+                        .iter()
+                        .find(|node| node.get("parent_node_id").is_some_and(serde_json::Value::is_null))?
+                        .get("reward_quote")
+                });
+                if let Some(quote) = root_quote.cloned() {
+                    payload["reward_quote"] = quote;
+                }
+            }
+            return attached;
+        }
+    }
+    false
+}
+
 pub async fn handler(State(state): State<AppState>, request: Request) -> Response {
     let now = now_seconds();
     let credential = credentials(request.headers());
@@ -62,12 +97,15 @@ pub async fn handler(State(state): State<AppState>, request: Request) -> Respons
         state.service().list_tasks(&auth, now, query).await
     };
     match result {
-        Ok(tasks) => state.traffic.apply(
-            request.method(),
-            &auth,
-            Query::TASKS,
-            super::validated_json_response(&serde_json::Value::Array(tasks), request.headers()),
-        ),
+        Ok(tasks) => {
+            let mut payload = serde_json::Value::Array(tasks);
+            let response = if !switcher && add_reward_quotes(&state, &auth, &mut payload, now).await {
+                json_response(&payload)
+            } else {
+                super::validated_json_response(&payload, request.headers())
+            };
+            state.traffic.apply(request.method(), &auth, Query::TASKS, response)
+        }
         Err(error) => ApiError::from(error).into_response(),
     }
 }
@@ -139,9 +177,12 @@ async fn tree_read(
         .task_tree(&auth, now, &task_id, &query)
         .await
     {
-        Ok(payload) => state
-            .traffic
-            .apply(request.method(), &auth, cost, json_response(&payload)),
+        Ok(mut payload) => {
+            add_reward_quotes(&state, &auth, &mut payload, now).await;
+            state
+                .traffic
+                .apply(request.method(), &auth, cost, json_response(&payload))
+        }
         Err(error) => ApiError::from(error).into_response(),
     }
 }
@@ -170,12 +211,15 @@ pub async fn node_detail(
         return response;
     }
     match state.service().node_detail(&auth, &task_id, &node_id).await {
-        Ok(payload) => state.traffic.apply(
-            request.method(),
-            &auth,
-            Query::TASK,
-            json_response(&payload),
-        ),
+        Ok(mut payload) => {
+            add_reward_quotes(&state, &auth, &mut payload, now_seconds()).await;
+            state.traffic.apply(
+                request.method(),
+                &auth,
+                Query::TASK,
+                json_response(&payload),
+            )
+        }
         Err(error) => ApiError::from(error).into_response(),
     }
 }
@@ -219,7 +263,15 @@ pub async fn overview(
         .task_overview_with_options(&auth, now, &task_id, include_proofs)
         .await
     {
-        Ok(payload) => {
+        Ok(mut payload) => {
+            if add_reward_quotes(&state, &auth, &mut payload, now).await {
+                return state.traffic.apply(
+                    request.method(),
+                    &auth,
+                    Query::TASK,
+                    json_response(&payload),
+                );
+            }
             // Keep summary and full validators distinct even when a task has no
             // pruned nodes and the caller cannot see merged source fields.
             let mut etag_material = payload.clone();
