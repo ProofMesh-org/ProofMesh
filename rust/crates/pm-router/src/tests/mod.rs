@@ -903,33 +903,33 @@ async fn task_overview_include_proofs_http_contract() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
-    for path in ["/api/tasks/T-proof", "/api/tasks/T-proof?include_proofs=1"] {
-        let (status, _, body) = call(app.clone(), request_with_token(path, "planner")).await;
-        assert_eq!(status, StatusCode::OK);
-        let payload = json(&body);
-        assert_eq!(payload["pending_proposals"][0]["proposal_id"], "rp-1");
-        assert_eq!(
-            payload["merged_source"],
-            "theorem full : True := by trivial"
-        );
-        assert_eq!(payload["nodes"].as_array().unwrap().len(), 2);
-        assert_eq!(payload["pruned_nodes_count"], 1);
-    }
     let (status, _, body) = call(
-        app,
-        request_with_token("/api/tasks/T-proof?include_proofs=0", "planner"),
+        app.clone(),
+        request_with_token("/api/tasks/T-proof", "planner"),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let payload = json(&body);
-    assert!(payload.get("pending_proposals").is_none());
-    assert!(payload.get("merged_source").is_none());
-    assert_eq!(payload["nodes"].as_array().unwrap().len(), 1);
-    assert_eq!(payload["nodes"][0]["node_id"], "live");
-    assert_eq!(payload["pruned_nodes_count"], 1);
+    let summary = json(&body);
+    assert!(summary.get("pending_proposals").is_none());
+    assert!(summary.get("merged_source").is_none());
+    assert_eq!(summary["nodes"].as_array().unwrap().len(), 1);
+    assert_eq!(summary["nodes"][0]["node_id"], "live");
+    assert_eq!(summary["pruned_nodes_count"], 1);
 
     let (status, _, body) = call(
-        build_router(state_with(&[RouteGroup::Tasks])),
+        app.clone(),
+        request_with_token("/api/tasks/T-proof?include_proofs=1", "planner"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let full = json(&body);
+    assert_eq!(full["pending_proposals"][0]["proposal_id"], "rp-1");
+    assert_eq!(full["merged_source"], "theorem full : True := by trivial");
+    assert_eq!(full["nodes"].as_array().unwrap().len(), 2);
+    assert_eq!(full["pruned_nodes_count"], 1);
+
+    let (status, _, body) = call(
+        app,
         request_with_token("/api/tasks/T-proof?include_proofs=1", "member"),
     )
     .await;
@@ -937,6 +937,48 @@ async fn task_overview_include_proofs_http_contract() {
     let payload = json(&body);
     assert_eq!(payload["pending_proposals"][0]["proposal_id"], "rp-1");
     assert!(payload.get("merged_source").is_none());
+}
+
+#[tokio::test]
+async fn task_overview_revalidates_only_the_requested_view() {
+    let app = build_router(state_with(&[RouteGroup::Tasks]));
+    let default = "/api/tasks/T-proof";
+    let summary = "/api/tasks/T-proof?include_proofs=0";
+    let full = "/api/tasks/T-proof?include_proofs=1";
+    let full_alias = "/api/tasks/T-proof?include_proofs=true";
+
+    let read = |path| call(app.clone(), request_with_token(path, "planner"));
+    let (status, headers, summary_body) = read(default).await;
+    assert_eq!(status, StatusCode::OK);
+    let summary_tag = &headers[header::ETAG];
+    let (status, headers, full_body) = read(full).await;
+    assert_eq!(status, StatusCode::OK);
+    let full_tag = &headers[header::ETAG];
+    assert_ne!(summary_tag, full_tag);
+
+    for (path, own_tag, other_tag, expected) in [
+        (default, summary_tag, full_tag, &summary_body),
+        (summary, summary_tag, full_tag, &summary_body),
+        (full, full_tag, summary_tag, &full_body),
+        (full_alias, full_tag, summary_tag, &full_body),
+    ] {
+        for (tag, expected_status) in [
+            (own_tag, StatusCode::NOT_MODIFIED),
+            (other_tag, StatusCode::OK),
+        ] {
+            let mut req = request_with_token(path, "planner");
+            req.headers_mut().insert(header::IF_NONE_MATCH, tag.clone());
+            let (status, headers, body) = call(app.clone(), req).await;
+            assert_eq!(status, expected_status, "{path}");
+            assert_eq!(&headers[header::ETAG], own_tag);
+            assert_eq!(headers[header::CACHE_CONTROL], "private, no-cache");
+            if status == StatusCode::NOT_MODIFIED {
+                assert!(body.is_empty());
+            } else {
+                assert_eq!(&body, expected);
+            }
+        }
+    }
 }
 
 #[tokio::test]

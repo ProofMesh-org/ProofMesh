@@ -90,15 +90,19 @@ VALUES ('b122',1,'failed','','private','','','','','',''),
 "#;
 
 async fn legacy(host: &Host) {
-    let summary = host.get("Plan", "/tasks/T?include_proofs=0", 200).await;
-    assert_eq!(summary["nodes"].as_array().unwrap().len(), 236);
-    assert_eq!(summary["pruned_nodes_count"], 1);
-    assert!(summary.get("merged_source").is_none());
+    for path in ["/tasks/T", "/tasks/T?include_proofs=0"] {
+        let summary = host.get("Plan", path, 200).await;
+        assert_eq!(summary["nodes"].as_array().unwrap().len(), 236);
+        assert_eq!(summary["pruned_nodes_count"], 1);
+        assert!(summary.get("pending_proposals").is_none());
+        assert!(summary.get("merged_source").is_none());
+        assert!(summary.get("merged_manifest").is_none());
+    }
     let full = host.get("Plan", "/tasks/T?include_proofs=1", 200).await;
     assert_eq!(full["nodes"].as_array().unwrap().len(), 237);
     assert_eq!(full["merged_source"], "merged!");
     assert_eq!(full["merged_manifest"], json!({"files":[]}));
-    let prover = host.read("/tasks/T").await;
+    let prover = host.read("/tasks/T?include_proofs=1").await;
     assert_eq!(prover["nodes"].as_array().unwrap().len(), 237);
     assert!(prover.get("merged_source").is_none());
     assert!(prover.get("merged_manifest").is_none());

@@ -189,9 +189,9 @@ pub async fn overview(
         Err(error) => return error.into_response(),
     };
     let include_proofs = match query_value(&pairs, "include_proofs") {
-        None | Some("1") => true,
-        Some("0") => false,
-        _ => return ApiError::bad_request("include_proofs must be 0 or 1").into_response(),
+        None | Some("0") => false,
+        Some("1" | "true") => true,
+        _ => return ApiError::bad_request("include_proofs must be 0, 1 or true").into_response(),
     };
     if let Some(response) = state
         .traffic

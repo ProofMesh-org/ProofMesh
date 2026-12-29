@@ -59,7 +59,7 @@ Web 与直接调用 HTTP API 的脚本应启用自动解压（例如 `curl --com
 - 首页使用 `GET /api/cluster/live?public=1&view=online`，只取 `online.total_nodes`、`online.window_seconds` 及同口径 `online.provers` 状态摘要（含 `working_count` / `connected_count`）。
 - 匿名看板的 `200` 和 `304` 使用相同的弱 ETag 和 `Cache-Control: public, max-age=3, stale-while-revalidate=10`。中间缓存须按完整查询串和 `Vary: Authorization, Cookie, X-Request-Id` 区分响应。只要请求携带其中任一头，或调用者已认证，即使看到脱敏视图也保留 `private, no-cache`。不要用可能短时过期的看板数据判断部署是否刚刚完成。
 - 监控页通过 `omit=leaderboards`、`omit=tasks_summary` 或 `omit=tasks_summary,leaderboards` 省略未展示的片段。
-- `GET /api/tasks/{id}` 默认等同 `include_proofs=1`，保留完整节点（含 `PRUNED`）、待审提案，以及 Planner/Admin 可见的 `merged_source`。待审提案对 Planner/Admin/Prover 可见。传 `include_proofs=0` 返回摘要：隐藏 `PRUNED` 节点，保留 `pruned_nodes_count`，省略 `pending_proposals` 和 `merged_source`；节点状态、非 PRUNED 节点及任务概要字段仍按授权返回。认证后，只有 `0` 或 `1` 有效，其他值返回 400；任务详情需要 `Tasks` 读权限。v2.15.0 `planner-watch` 依赖 `pending_proposals` 且不传该参数，故轮询方迁移或兼容修复之前保留完整默认值。v4 client 单次调用示例见工作流文档。
+- `GET /api/tasks/{id}` 需要 `Tasks` 读权限，默认返回摘要（`include_proofs=0`）。轮询时可读取非剪枝节点及 `pruned_nodes_count`。需要 `PRUNED` 节点、待审提案或合并源码的脚本须显式传 `include_proofs=1` 或 `include_proofs=true`。字段权限见[接口契约](INTERFACE_CONTRACT.md)。升级前请按[工作流文档](WORKFLOW_AND_DISPATCH.md)迁移旧版 `planner-watch`，并按身份和视图分别保存 ETag。
 - 任务列表、详情、调度队列和排行榜支持 `If-None-Match` 条件请求，未变化时返回空体 `304`。
 
 ### 可选的代理流量计量

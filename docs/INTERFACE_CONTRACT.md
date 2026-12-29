@@ -105,6 +105,9 @@ Rust `pm-host` 原生处理 GitHub 网页登录与账号路由。启用需 Postg
 - `GET /api/admin/nodes/{node_id}`、`POST /api/admin/nodes/{node_id}/contributor`
 - `POST /api/admin/tokens/{token_id}/revoke`、`POST /api/admin/tokens/{token_id}/trust`
 - `GET /api/tasks/{task_id}`、`GET /api/tasks/{task_id}/notes`、`POST /api/tasks/{task_id}/policy`
+  - `GET /api/tasks/{task_id}` 默认返回摘要，等同于 `?include_proofs=0`。摘要保留 `pruned_nodes_count`，隐藏 `PRUNED` 节点，省略 `pending_proposals`、`merged_source` 和 `merged_manifest`。
+  - `?include_proofs=1` 或 `?include_proofs=true` 返回含 `PRUNED` 节点的完整视图。Planner、Admin 和 Prover 可见 `pending_proposals`，仅 Planner 和 Admin 可见 `merged_source` 与 `merged_manifest`。其他参数值在鉴权通过后返回 HTTP 400。
+  - 同一身份下，省略参数与显式传 `0` 共用摘要的弱 ETag，`1` 与 `true` 共用完整视图的弱 ETag。`server_time` 不参与计算。`If-None-Match` 匹配当前视图时返回空体 HTTP 304，传入另一视图的 ETag 时返回 HTTP 200 和当前视图。
   - 任务概览的 `nodes[].has_failure_history` 是可选布尔值，供有任务读取权限的 Prover、Planner 和 Admin 判断该节点当前版本是否有失败记录。所有节点状态均按返回的 `version` 匹配，同一节点多条记录只计一次。概览不返回原始缓存。字段缺失表示未提供，客户端应禁用依赖完整信息的筛选。
 - `GET /api/tasks/{task_id}/tree`、`GET /api/tasks/{task_id}/nodes`、`GET /api/tasks/{task_id}/nodes/{node_id}`、`GET /api/tasks/{task_id}/nodes/{node_id}/path`（见下文的单题证明树）
 - `GET /api/tasks/{task_id}/proposals`、`POST /api/tasks/{task_id}/proposals/{proposal_id}/review`
@@ -119,7 +122,7 @@ Rust `pm-host` 原生处理 GitHub 网页登录与账号路由。启用需 Postg
 
 #### 单题证明树（#1351）
 
-Bootstrap 的 `task_tree_pages: true` 启用以下 GET（相对 `/api/tasks/{task_id}`，逐次校验 Tasks 读取权限，`no-store`）。旧 Host 可用 `?include_proofs=0`；默认详情和 `?include_proofs=1` 仍按原权限返回完整视图。
+Bootstrap 的 `task_tree_pages: true` 启用以下 GET（相对 `/api/tasks/{task_id}`，逐次校验 Tasks 读取权限，`no-store`）。旧 Host 不支持分页时，可显式传 `?include_proofs=0` 读取任务摘要。
 
 | 路径 | 结果 |
 |---|---|
