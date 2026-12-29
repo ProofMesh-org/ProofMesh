@@ -56,19 +56,11 @@ fn add_usage(usage: &mut LiveUsage, session: &ContributionSession) -> Result<(),
     Ok(())
 }
 
-// PostgreSQL ORDER BY ended_at DESC, session_id DESC sorts NULL before NaN
-// before numbers. Equal times (including signed zero) favor the incoming row
-// because sessions are visited in ascending session_id order. Only keep the ten winners.
-pub(super) fn record_completion(
-    recent: &mut Vec<(Option<f64>, usize)>,
-    at: Option<f64>,
-    index: usize,
-) {
-    let position = recent.partition_point(|&(old, _)| match (old, at) {
-        (None, Some(_)) => true,
-        (Some(a), Some(b)) => a > b || (a.is_nan() && !b.is_nan()),
-        _ => false,
-    });
+// Match the non-NULL top ten in recent_completions.sql. PostgreSQL sorts NaN
+// above numbers. Equal times favor the incoming (higher session_id) row.
+pub(super) fn record_completion(recent: &mut Vec<(f64, usize)>, at: Option<f64>, index: usize) {
+    let Some(at) = at else { return };
+    let position = recent.partition_point(|&(old, _)| old > at || (old.is_nan() && !at.is_nan()));
     if position < 10 {
         recent.insert(position, (at, index));
         recent.truncate(10);
@@ -97,7 +89,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn completion_order_honors_postgres_nulls_nan_and_equal_timestamps() {
+    fn completion_order_skips_nulls_and_honors_postgres_nan_and_equal_timestamps() {
         let times = [
             Some(-9.),
             None,
@@ -117,7 +109,7 @@ mod tests {
             record_completion(&mut recent, time, index);
         }
         let ids: Vec<_> = recent.into_iter().map(|(_, i)| i).collect();
-        assert_eq!(ids, [8, 1, 9, 2, 7, 10, 3, 5, 4, 11]);
+        assert_eq!(ids, [9, 2, 7, 10, 3, 5, 4, 11, 0, 6]);
     }
 
     #[test]

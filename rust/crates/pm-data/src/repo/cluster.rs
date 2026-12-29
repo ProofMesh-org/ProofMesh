@@ -759,10 +759,4 @@ FROM verifications v JOIN nodes n USING(node_id)
 ORDER BY v.run_id DESC
 LIMIT 12";
 
-const RECENT_COMPLETIONS: &str = "
-SELECT node_id, task_id, member_key, outcome, model_id, harness, ended_at, active_seconds,
-    reported_total_tokens::text AS reported_total_tokens
-FROM contribution_sessions
-WHERE outcome IN ('VERIFIED','DECOMPOSED')
-ORDER BY ended_at DESC, session_id DESC
-LIMIT 10";
+const RECENT_COMPLETIONS: &str = include_str!("recent_completions.sql");

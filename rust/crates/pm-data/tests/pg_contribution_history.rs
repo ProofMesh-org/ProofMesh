@@ -71,7 +71,7 @@ async fn check_views(repo: &PgRepositories, window: f64) -> ClusterLiveRaw {
 }
 
 #[tokio::test]
-async fn history_includes_old_and_active_sessions_and_tracks_corrections() {
+async fn contribution_history_includes_old_and_active_sessions_and_tracks_corrections() {
     run_case(check_corrections).await;
 }
 
@@ -86,7 +86,7 @@ async fn check_corrections(pool: PgPoolHandle) {
            started_at,last_activity_at,ended_at,active_seconds,reported_input_tokens,
            reported_output_tokens,reported_total_tokens,outcome,saved_checkpoint)
          SELECT i,'t','n','m'||i||':1','m'||i,0,i,
-           CASE WHEN i NOT IN (1,16) THEN 20 + i%3 END,i*0.5,i,2,i+2,
+           CASE WHEN i=15 THEN 99 WHEN i NOT IN (1,16) THEN 20 + i%3 END,i*0.5,i,2,i+2,
            CASE WHEN i=16 THEN 'ACTIVE' WHEN i=15 THEN 'FAILED_FALSE'
                 WHEN i%2=0 THEN 'DECOMPOSED' ELSE 'VERIFIED' END,1
          FROM generate_series(16,1,-1) i",
@@ -99,9 +99,16 @@ async fn check_corrections(pool: PgPoolHandle) {
     assert_eq!(before.usage.proof_tokens, 168);
     assert_eq!(before.totals.active_seconds_total, 68.);
     assert_eq!(before.contributions.sessions[0].member_key, "m1");
-    assert_eq!(before.recent_completions.len(), 10);
-    assert_eq!(before.recent_completions[0].ended_at, None);
-    assert_eq!(before.recent_completions[1].member_key, "m14");
+    // Exclude the undated verification (1) and newer failure (15). Ties at
+    // each timestamp, including the tenth slot, go to the higher session ID.
+    assert_eq!(
+        before
+            .recent_completions
+            .iter()
+            .map(|r| r.member_key.as_str())
+            .collect::<Vec<_>>(),
+        ["m14", "m11", "m8", "m5", "m2", "m13", "m10", "m7", "m4", "m12"]
+    );
 
     // No new high-water ID. Revise an old contributor, reopen a completion,
     // finish the active session, delete a winner and advance the node version.
@@ -153,9 +160,8 @@ async fn dashboard_scans_history_once_beyond_task_summaries_and_presence() {
     run_case(check_scan_budget).await;
 }
 
-async fn check_scan_budget(pool: PgPoolHandle) {
-    setup(&pool).await;
-    let repo = PgRepositories::new(pool.clone());
+async fn setup_large_history(pool: &PgPoolHandle) {
+    setup(pool).await;
     sqlx::query(
         "INSERT INTO contribution_sessions(task_id,node_id,agent_id,member_key,started_at,
            last_activity_at,ended_at,active_seconds,reported_total_tokens,outcome)
@@ -170,6 +176,44 @@ async fn check_scan_budget(pool: PgPoolHandle) {
         .execute(pool.pool())
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn contribution_recent_completions_use_partial_index() {
+    run_case(check_recent_completions_index).await;
+}
+
+async fn check_recent_completions_index(pool: PgPoolHandle) {
+    setup_large_history(&pool).await;
+    // The schema was migrated by run_case. Replay the embedded DDL directly
+    // so the migration ledger cannot mask a missing IF NOT EXISTS.
+    let bundle = pm_data::load_schema_bundle().unwrap();
+    let migration = bundle
+        .migrations
+        .iter()
+        .find(|m| m.version == 26122903)
+        .unwrap();
+    sqlx::raw_sql(&migration.sql)
+        .execute(pool.pool())
+        .await
+        .unwrap();
+
+    let query = include_str!("../src/repo/recent_completions.sql");
+    let plan: serde_json::Value =
+        sqlx::query_scalar(&format!("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {query}"))
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+    let limit = &plan[0]["Plan"];
+    assert_eq!(limit["Node Type"], "Limit", "{plan}");
+    let scan = &limit["Plans"][0];
+    assert_eq!(scan["Index Name"], "contrib_recent_completions", "{plan}");
+    assert_eq!(scan["Actual Rows"], 10, "{plan}");
+}
+
+async fn check_scan_budget(pool: PgPoolHandle) {
+    setup_large_history(&pool).await;
+    let repo = PgRepositories::new(pool.clone());
     // Subtract the other two consumers on the same dataset and query plans.
     // Compare logical heap tuple visits, not elapsed time or disk reads.
     let start = session_reads(&pool).await;

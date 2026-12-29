@@ -523,7 +523,7 @@ impl SessionsStore {
         let mut active_seconds_overflow = false;
         let mut usage = LiveUsage::default();
         let mut usage_overflow: Option<&'static str> = None;
-        let mut recent: Vec<(Option<f64>, usize)> = Vec::with_capacity(11);
+        let mut recent: Vec<(f64, usize)> = Vec::with_capacity(11);
         let mut bucket_stats = vec![BucketFold::default(); self.bucket_keys.len()];
         let mut token_overflow = false;
 
@@ -603,7 +603,7 @@ impl SessionsStore {
                     model_id: self.strings.get(r.model_id).to_owned(),
                     harness: self.strings.get(r.harness).to_owned(),
                     outcome: self.strings.get(r.outcome).to_owned(),
-                    ended_at,
+                    ended_at: Some(ended_at),
                     active_seconds: r.active_seconds,
                     reported_total_tokens: r.reported_total_tokens,
                 }
