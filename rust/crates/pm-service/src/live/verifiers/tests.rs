@@ -113,7 +113,8 @@ async fn pool_client_merges_trusted_and_draft_summary_and_degrades_on_404() {
     assert_eq!(snap.total_workers, 2);
     assert_eq!(snap.busy_slots, 1);
     assert_eq!(snap.total_slots, 2);
-    assert_eq!(snap.queued_draft_jobs, 3);
+    assert_eq!(snap.queued_jobs, 3);
+    assert_eq!(snap.queue_split, None);
     assert_eq!(snap.leased_jobs, 1);
     assert_eq!(snap.workers.len(), 2);
     assert_eq!(snap.workers[0]["worker_id"], "trusted-1");
@@ -122,6 +123,49 @@ async fn pool_client_merges_trusted_and_draft_summary_and_degrades_on_404() {
     assert_eq!(snap.workers[1]["member_id"], "Crescent12138");
     assert_eq!(snap.workers[1]["participant_shared_drafts"], true);
     assert_eq!(snap.workers[1]["health_status"], "HEALTHY");
+
+    let unified = spawn_mock(
+        "200 OK",
+        r#"{"online_workers":1,"total_workers":1,"queued_jobs":9,"queued_trusted_jobs":9,"queued_draft_jobs":0,"jobs":{"QUEUED":9},
+        "workers":[{"worker_id":"shared","status":"ONLINE","trusted":true,"max_concurrency":4,"active_jobs":1,"available_slots":3,"available_trusted_slots":0,"available_draft_slots":3}]}"#,
+    ).await;
+    let second = spawn_mock(
+        "200 OK",
+        r#"{"online_workers":1,"total_workers":1,"queued_jobs":3,"queued_trusted_jobs":1,"queued_draft_jobs":2,
+        "workers":[{"worker_id":"shared","status":"ONLINE","trusted":true,"max_concurrency":4,"active_jobs":1,"available_slots":3,"available_trusted_slots":3,"available_draft_slots":3}]}"#,
+    ).await;
+    let combined = ExternalVerifierPoolClient::new(
+        None,
+        [(unified.clone(), "one".into()), (second, "two".into())],
+    )
+    .unwrap()
+    .fetch()
+    .await
+    .unwrap();
+    assert_eq!(combined.queue_split, Some((10, 2)));
+    assert_eq!(combined.queued_jobs, 12);
+    assert_eq!(capacity::available_by_queue(&combined), Some((0, 3)));
+
+    for incompatible in [
+        r#"{"queued_jobs":2}"#,
+        r#"{"queued_jobs":2,"queued_trusted_jobs":2}"#,
+        r#"{"queued_jobs":2,"queued_trusted_jobs":0,"queued_draft_jobs":1}"#,
+        r#"{"queued_jobs":2,"queued_trusted_jobs":-1,"queued_draft_jobs":2}"#,
+    ] {
+        let mixed = ExternalVerifierPoolClient::new(
+            None,
+            [
+                (unified.clone(), "one".into()),
+                (spawn_mock("200 OK", incompatible).await, "two".into()),
+            ],
+        )
+        .unwrap()
+        .fetch()
+        .await
+        .unwrap();
+        assert_eq!(mixed.queue_split, None);
+        assert_eq!(mixed.queued_jobs, 11);
+    }
 
     // Graceful 404 degradation when trusted server lacks /v1/stats
     let old_trusted = spawn_mock("404 Not Found", r#"{"error":"not_found"}"#).await;
@@ -265,13 +309,52 @@ fn project_verifier_pool_emits_online_and_total_workers() {
         online_workers: 3,
         total_workers: 2, // max(total_workers, online_workers) -> 3
         workers: vec![json!({"worker_id": "w1", "status": "ONLINE"})],
-        queued_draft_jobs: 4,
+        queued_jobs: 4,
         ..Default::default()
     };
     let populated = project_verifier_pool(&svc, Some(&snap)).unwrap();
     assert_eq!(populated.payload["online_workers"], 3);
     assert_eq!(populated.payload["total_workers"], 3);
     assert_eq!(populated.payload["jobs"]["QUEUED"], 4);
+
+    assert!(populated.payload.get("queued_trusted_jobs").is_none());
+    assert!(populated.payload.get("available_draft_slots").is_none());
+
+    let mut shared = ExternalVerifierPoolSnapshot {
+        online_workers: 1,
+        total_workers: 1,
+        queued_jobs: 4,
+        queue_split: Some((4, 0)),
+        workers: vec![json!({
+            "worker_id":"shared", "trusted":true, "status":"ONLINE",
+            "max_concurrency":5, "active_jobs":1, "available_slots":3,
+            "available_trusted_slots":2, "available_draft_slots":3
+        })],
+        ..Default::default()
+    };
+    let pool = project_verifier_pool(&svc, Some(&shared)).unwrap();
+    assert_eq!(pool.payload["queued_trusted_jobs"], 4);
+    assert_eq!(pool.payload["queued_draft_jobs"], 0);
+    assert_eq!(pool.payload["queued"]["count"], 4);
+    assert_eq!(pool.payload["available_trusted_slots"], 2);
+    assert_eq!(pool.payload["available_draft_slots"], 3);
+    shared.queue_split = Some((2, 2));
+    assert_ne!(
+        pool.etag,
+        project_verifier_pool(&svc, Some(&shared)).unwrap().etag
+    );
+    shared.online_workers = 2;
+    shared.total_workers = 2;
+    assert_eq!(capacity::available_by_queue(&shared), None);
+    shared
+        .workers
+        .push(json!({"worker_id":"probe", "status":"PROBING"}));
+    assert_eq!(capacity::available_by_queue(&shared), Some((2, 3)));
+    shared.workers[0]["quarantined"] = json!(true);
+    assert_eq!(capacity::available_by_queue(&shared), Some((0, 0)));
+    shared.workers[0]["quarantined"] = json!(false);
+    shared.workers[0]["available_trusted_slots"] = Value::Null;
+    assert_eq!(capacity::available_by_queue(&shared), None);
 
     let larger_total = ExternalVerifierPoolSnapshot {
         online_workers: 2,

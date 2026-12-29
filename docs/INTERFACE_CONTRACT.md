@@ -375,6 +375,8 @@ Refinement 的 `glue_proof` 按 Lean 局部名引用子题。把节点 ID 中的
 
 `free_slots` 逐节点汇总。正式档位（包括归入 L1 的 `lean4:l1-glue`）读取 `available_trusted_slots`，草稿档位 L1_MATHLIB 读取 `available_draft_slots`。上游已扣除活跃租约，明确上报零时保留零。旧版缺少分项时使用同节点的 `available_slots`，再缺失时按 `max_concurrency - active_jobs` 估算。各项最低为零，且不超过节点的共享可用数和剩余物理槽位。例如双槽 L1 节点持有一份正式租约时，正式可用数为零，草稿仍可用一槽。
 
+`GET /api/verifiers` 在统一验证器提供完整统计时返回顶层 `queued_trusted_jobs` 和 `queued_draft_jobs`。两项之和等于 `jobs.QUEUED` 和 `queued.count`。上游缺少分类、数字矛盾或可信池未响应时省略分类。按去重后的在线节点分别汇总 `available_trusted_slots` 和 `available_draft_slots`，排除隔离、探测中或未准备好的节点。没有完整的节点容量数据时省略可用数。两类可用槽位可能重叠，不可相加。具体作业仍须满足信任、依赖和资源条件。
+
 优先采用 `effective_kinds`，再识别独立服务的 `capability`。共享草稿节点仅在缺少显式能力时按 L1 和 L1_MATHLIB 展示。单一 `lean4:module-build` 未区分构建档位，不推定 BUILD_L1 或 BUILD_L2。各档位可能共用同一节点和槽位，不能逐行累加。上游仅提供总排队数时，读取 `queued.count`，各行 `queue_reported: false`，`queued` 保留数字占位。能力统计不决定任务准入或调度。
 
 ## 5. 标识语义

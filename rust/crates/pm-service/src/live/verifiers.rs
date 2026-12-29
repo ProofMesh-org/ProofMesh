@@ -50,8 +50,10 @@ pub(crate) struct ExternalVerifierPoolSnapshot {
     pub busy_slots: i64,
     #[serde(default)]
     pub total_slots: i64,
-    #[serde(default)]
-    pub queued_draft_jobs: i64,
+    #[serde(default, alias = "queued_draft_jobs")]
+    pub queued_jobs: i64,
+    #[serde(skip)]
+    pub(super) queue_split: Option<(i64, i64)>,
     #[serde(default)]
     pub leased_jobs: i64,
     #[serde(default)]
@@ -91,9 +93,9 @@ struct UpstreamPoolReply {
     #[serde(default)]
     queued_trusted_jobs: Option<i64>,
     #[serde(default)]
-    queued_draft_jobs: i64,
+    queued_draft_jobs: Option<i64>,
     #[serde(default)]
-    queued_jobs: i64,
+    queued_jobs: Option<i64>,
     #[serde(default)]
     leased_jobs: Option<i64>,
     #[serde(default)]
@@ -380,21 +382,38 @@ impl ExternalVerifierPoolClient {
         if replies.is_empty() {
             return None;
         }
-        let mut snap = ExternalVerifierPoolSnapshot::default();
+        // Unified stats include both queues, even on installations without
+        // the legacy draft summary endpoint. A missing trusted pool cannot
+        // contribute a reliable split.
+        let mut snap = ExternalVerifierPoolSnapshot {
+            queue_split: (replies.values().filter(|(_, trusted)| *trusted).count()
+                == self.trusted.len())
+            .then_some((0, 0)),
+            ..Default::default()
+        };
         let mut seen_ids = BTreeSet::new();
         for (r, default_trusted) in replies.into_values() {
+            let draft = r.queued_draft_jobs.unwrap_or_default().max(0);
+            let reported = r.queued_jobs.unwrap_or_default().max(0);
             let queued = match r.queued_trusted_jobs {
-                Some(trusted_q) => trusted_q
-                    .max(0)
-                    .saturating_add(r.queued_draft_jobs.max(0))
-                    .max(r.queued_jobs.max(0)),
-                None => r
-                    .queued_draft_jobs
-                    .max(0)
-                    .saturating_add(r.queued_jobs.max(0)),
+                Some(t) => t.max(0).saturating_add(draft).max(reported),
+                None => draft.saturating_add(reported),
             }
-            .max(r.jobs.get("QUEUED").copied().unwrap_or(0).max(0));
-            snap.queued_draft_jobs = snap.queued_draft_jobs.saturating_add(queued);
+            .max(r.jobs.get("QUEUED").copied().unwrap_or(0));
+            snap.queued_jobs = snap.queued_jobs.saturating_add(queued);
+            snap.queue_split = snap.queue_split.and_then(|(trusted, drafts)| {
+                let t = r.queued_trusted_jobs?;
+                let d = r.queued_draft_jobs?;
+                let total = t.checked_add(d)?;
+                if t < 0
+                    || d < 0
+                    || r.queued_jobs.is_some_and(|n| n != total)
+                    || r.jobs.get("QUEUED").is_some_and(|&n| n != total)
+                {
+                    return None;
+                }
+                Some((trusted.checked_add(t)?, drafts.checked_add(d)?))
+            });
             let mut added_online = 0usize;
             let mut added_total = 0usize;
             let mut added_busy = 0i64;
@@ -643,7 +662,7 @@ fn project_jobs(pool: &ExternalVerifierPoolSnapshot) -> BTreeMap<&'static str, i
             jobs.insert("FAILED_ENV", worker_env_faults);
         }
     }
-    jobs.insert("QUEUED", pool.queued_draft_jobs.max(0));
+    jobs.insert("QUEUED", pool.queued_jobs.max(0));
     jobs.insert("CLAIMED", pool.leased_jobs.max(pool.busy_slots).max(0));
     jobs
 }
@@ -813,6 +832,16 @@ pub(super) fn project_verifier_pool<R, S: SystemRepository>(
         "worker_attempt_ms": worker_attempt_ms,
         "peak_rss_mb": peak_rss_mb,
     });
+    if let Some(p) = pool {
+        if let Some((trusted, draft)) = p.queue_split {
+            payload["queued_trusted_jobs"] = json!(trusted);
+            payload["queued_draft_jobs"] = json!(draft);
+            if let Some((trusted, draft)) = capacity::available_by_queue(p) {
+                payload["available_trusted_slots"] = json!(trusted);
+                payload["available_draft_slots"] = json!(draft);
+            }
+        }
+    }
     redact(&mut payload, &svc.secrets);
     let etag = verifiers_etag(&payload);
     Ok(LiveSnapshot { payload, etag })
