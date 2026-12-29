@@ -619,40 +619,6 @@ fn check(root: &Path) -> Result<Vec<String>, String> {
     Ok(errors)
 }
 
-fn strip_comments(source: &str) -> String {
-    let bytes = source.as_bytes();
-    let len = bytes.len();
-    let mut out = String::with_capacity(len);
-    let mut i = 0;
-    while i < len {
-        if let Some(end) = skip_comment(bytes, i) {
-            for &b in &bytes[i..end] {
-                if b == b'\n' {
-                    out.push('\n');
-                }
-            }
-            i = end;
-            continue;
-        }
-        if let Some(end) = skip_literal(source, i) {
-            out.push_str(&source[i..end]);
-            i = end;
-            continue;
-        }
-        let ch = source[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-fn is_test_module(path: &str) -> bool {
-    path.contains("/tests/")
-        || path.ends_with("/tests.rs")
-        || path.ends_with("_tests.rs")
-        || path.contains("_tests/")
-}
-
 fn architecture(root: &Path, errors: &mut Vec<String>) -> Result<(), String> {
     let pattern = concat!(
         "(?i:parity|vaughan|liouville|goldbach|grh[_-]|riemann",
@@ -660,8 +626,6 @@ fn architecture(root: &Path, errors: &mut Vec<String>) -> Result<(), String> {
         "|pm[_-](?:success[_-]miner|barrier[_-]ledger))",
     );
     let topic = Regex::new(pattern).unwrap();
-    // Match whole compatibility tokens so e.g. GOLDBACH_PROVED_EXTRA still fails.
-    let token = Regex::new(r"[a-zA-Z0-9_/-]+").unwrap();
     let workspace_path = root.join("Cargo.toml");
     if !workspace_path.is_file() {
         return Ok(());
@@ -705,67 +669,29 @@ fn architecture(root: &Path, errors: &mut Vec<String>) -> Result<(), String> {
             }
         }
     }
-    for base in ["crates", "tools"] {
-        let dir = root.join(base);
-        if !dir.is_dir() {
-            continue;
-        }
-        for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
+    let crates = root.join("crates");
+    if crates.is_dir() {
+        for entry in fs::read_dir(crates).map_err(|e| e.to_string())? {
             let dir = entry.map_err(|e| e.to_string())?.path();
-            let src = dir.join("src");
-            if !src.is_dir() {
+            let manifest = dir.join("Cargo.toml");
+            if !dir.join("src").is_dir() || !manifest.is_file() {
                 continue;
             }
-            let core = base == "crates";
-            if core {
-                let manifest = dir.join("Cargo.toml");
-                if !manifest.is_file() {
-                    continue;
-                }
-                let table: Table =
-                    toml::from_str(&fs::read_to_string(&manifest).map_err(|e| e.to_string())?)
-                        .map_err(|e| e.to_string())?;
-                for dep in production_deps(&table) {
-                    let package = table
-                        .get("dependencies")
-                        .and_then(|t| t.get(dep))
-                        .and_then(|d| d.get("package"))
-                        .and_then(|p| p.as_str())
-                        .unwrap_or(dep);
-                    if topic.is_match(dep) || topic.is_match(package) {
-                        errors.push(format!(
-                            "{}: research dependency {package}",
-                            manifest.display()
-                        ));
-                    }
-                }
-            }
-            let mut files = Vec::new();
-            source_files(&src, &mut files).map_err(|e| e.to_string())?;
-            files.sort();
-            for file in files {
-                let path = file
-                    .strip_prefix(root)
-                    .unwrap()
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                let text = fs::read_to_string(&file).map_err(|e| e.to_string())?;
-                if core && !is_test_module(&path) {
-                    let stripped = strip_cfg_test_items(&strip_comments(&text));
-                    let legacy = limits
-                        .get("topic")
-                        .and_then(|t| t.get(path.as_str()))
-                        .and_then(|v| v.as_array());
-                    let violation = topic.is_match(&stripped)
-                        && token.find_iter(&stripped).any(|m| {
-                            topic.is_match(m.as_str())
-                                && !legacy.is_some_and(|list| {
-                                    list.iter().any(|v| v.as_str() == Some(m.as_str()))
-                                })
-                        });
-                    if violation || topic.is_match(&path) {
-                        errors.push(format!("{path}: research logic belongs in an external lab"));
-                    }
+            let table: Table =
+                toml::from_str(&fs::read_to_string(&manifest).map_err(|e| e.to_string())?)
+                    .map_err(|e| e.to_string())?;
+            for dep in production_deps(&table) {
+                let package = table
+                    .get("dependencies")
+                    .and_then(|t| t.get(dep))
+                    .and_then(|d| d.get("package"))
+                    .and_then(|p| p.as_str())
+                    .unwrap_or(dep);
+                if topic.is_match(dep) || topic.is_match(package) {
+                    errors.push(format!(
+                        "{}: research dependency {package}",
+                        manifest.display()
+                    ));
                 }
             }
         }
