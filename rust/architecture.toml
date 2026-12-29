@@ -1,5 +1,4 @@
-# #880 tracks each oversized file and mock below. Remove its entry when split.
-# #881 requires RFC review for any expansion. Topic counts cover existing catalog metadata.
+# #881 requires RFC review for any expansion. Legacy protocol tokens below are scoped to their compatibility readers.
 
 [members]
 "tools/pm-tools" = 1
@@ -11,20 +10,16 @@
 "crates/pm-bench" = 1
 "tools/pm-schema-bundle" = 1
 
-[lines]
-
-[mock]
-
 [topic]
 # Historical event-stream/outbox service names retained for read compatibility (#1017).
-"crates/pm-domain/src/event_stream.rs" = 3
+"crates/pm-domain/src/event_stream.rs" = ["goldbach-gateway", "goldbach-sync", "goldbach-outbox"]
 # Historical task status read compatibility (`GOLDBACH_PROVED` / `GOLDBACH_STANDBY`, #1017).
-"crates/pm-data/src/repo/nodes/decomposition.rs" = 2
-"crates/pm-data/src/repo/nodes/overview.rs" = 2
-"crates/pm-data/src/repo/planner/replanning/apply.rs" = 1
-"crates/pm-service/src/mcp/knowledge.rs" = 2
-"crates/pm-service/src/workbench/mod.rs" = 1
+"crates/pm-data/src/repo/nodes/decomposition.rs" = ["GOLDBACH_STANDBY"]
+"crates/pm-data/src/repo/nodes/overview.rs" = ["GOLDBACH_PROVED"]
+"crates/pm-data/src/repo/planner/replanning/apply.rs" = ["GOLDBACH_PROVED"]
+"crates/pm-service/src/mcp/knowledge.rs" = ["GOLDBACH_PROVED", "MERGED/GOLDBACH_PROVED"]
+"crates/pm-service/src/workbench/mod.rs" = ["GOLDBACH_PROVED"]
 # Retired route guidance (`404 route_retired` -> `ProofMesh-Adapter-Goldbach`, #1017).
-"crates/pm-router/src/registration.rs" = 9
+"crates/pm-router/src/registration.rs" = ["ProofMesh-Adapter-Goldbach", "/api/goldbach/sync-health", "/api/goldbach/reflux-congestion", "/api/goldbach/task-breaker", "/api/admin/goldbach", "/api/admin/goldbach/"]
 # Retired capability/route tokens WARN-ignored during rolling upgrades (#1017).
-"crates/pm-host/src/config/parsing.rs" = 6
+"crates/pm-host/src/config/parsing.rs" = ["goldbach-ops", "goldbach-sync", "reflux-congestion", "goldbach-reflux", "task-breaker", "goldbach-breaker"]

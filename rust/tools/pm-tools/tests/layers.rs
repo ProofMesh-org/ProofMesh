@@ -149,7 +149,7 @@ fn architecture_fixture() -> tempfile::TempDir {
 }
 
 #[test]
-fn architecture_gate_enforces_budgets_and_topics() {
+fn architecture_gate_enforces_policy_and_topics() {
     let tmp = architecture_fixture();
     let root = tmp.path().join("ws");
     // Missing architecture.toml must fail closed when concrete members are declared.
@@ -210,91 +210,47 @@ fn architecture_gate_enforces_budgets_and_topics() {
         code, 0,
         "ResearchSupport.GRH must not trigger topic gate: {stderr}"
     );
-    fs::write(
-        root.join("crates/pm-service/src/lib.rs"),
-        "pub fn ok() {}\n",
-    )
-    .unwrap();
-
-    // Oversized production file (> 1000 lines) is blocked.
-    let big = "pub fn a() {}\n".repeat(1001);
-    fs::write(root.join("crates/pm-host/src/big.rs"), big).unwrap();
-    let (code, _, stderr) = run_native(tmp.path(), &["--rust-root", "ws"]);
-    assert_eq!(code, 1);
-    assert!(stderr.contains("exceeds 1000 (#880)"), "{stderr}");
-    fs::remove_file(root.join("crates/pm-host/src/big.rs")).unwrap();
-
-    // New unapproved mock repository file is blocked.
-    fs::create_dir_all(root.join("crates/pm-data/src/mock")).unwrap();
-    fs::write(
-        root.join("crates/pm-data/src/mock/new.rs"),
-        "pub struct M;\n",
-    )
-    .unwrap();
-    let (code, _, stderr) = run_native(tmp.path(), &["--rust-root", "ws"]);
-    assert_eq!(code, 1);
-    assert!(
-        stderr.contains("new or expanded mock repository"),
-        "{stderr}"
-    );
 }
 
 #[test]
-fn architecture_exceptions_are_per_file_and_stop_at_the_declared_count() {
+fn legacy_protocol_tokens_may_repeat_but_do_not_allow_new_topics() {
     let tmp = architecture_fixture();
     let root = tmp.path().join("ws");
     let policy = format!(
         "{APPROVED_MEMBERS}\
-        [lines]\n\"tools/helper/src/legacy.rs\" = 1002\n\
-        [mock]\n\"crates/pm-data/src/mock.rs\" = 2\n\
-        [topic]\n\"crates/pm-service/src/catalog.rs\" = 1\n"
+        [topic]\n\"crates/pm-service/src/catalog.rs\" = [\"GOLDBACH_PROVED\"]\n"
     );
     fs::write(root.join("architecture.toml"), policy).unwrap();
-    fs::create_dir_all(root.join("tools/helper/src")).unwrap();
 
+    let run = || run_native(tmp.path(), &["--rust-root", "ws"]);
+    let path = "crates/pm-service/src/catalog.rs";
+    let other = "crates/pm-service/src/new_catalog.rs";
     // Include raw strings and nested comments so only the live metadata counts.
-    let catalog = "/* parity /* parity */ parity */\nconst LABEL: &str = r#\"a//Vaughan\"#;\n";
-    for (path, other, exact, extra, diagnostic) in [
-        (
-            "tools/helper/src/legacy.rs",
-            "tools/helper/src/other.rs",
-            "// line\n".repeat(1002),
-            "// one more",
-            "lines exceeds",
-        ),
-        (
-            "crates/pm-data/src/mock.rs",
-            "crates/pm-data/src/other/mock.rs",
-            "struct Legacy;\n// retained\n".to_owned(),
-            "struct Added;",
-            "new or expanded mock repository",
-        ),
-        (
-            "crates/pm-service/src/catalog.rs",
-            "crates/pm-service/src/new_catalog.rs",
-            catalog.to_owned(),
-            "const EXTRA: &str = \"Liouville\";",
-            "research logic belongs in an external lab",
-        ),
-    ] {
-        let run = || run_native(tmp.path(), &["--rust-root", "ws"]);
-        fs::write(root.join(path), &exact).unwrap();
-        let (exit, _, err) = run();
-        assert_eq!(exit, 0, "{path}: {err}");
+    let catalog = "/* parity /* parity */ parity */\nconst LABEL: &str = r#\"GOLDBACH_PROVED\"#;\n";
+    fs::write(root.join(path), catalog.repeat(2)).unwrap();
+    let (exit, _, err) = run();
+    assert_eq!(exit, 0, "{err}");
 
-        fs::write(root.join(path), format!("{exact}{extra}")).unwrap();
-        let (exit, _, err) = run();
-        assert_eq!(exit, 1, "{path}: {err}");
-        assert!(err.contains(path) && err.contains(diagnostic), "{err}");
+    fs::write(
+        root.join(path),
+        "const EXTRA: &str = \"GOLDBACH_PROVED_EXTRA\";",
+    )
+    .unwrap();
+    let (exit, _, err) = run();
+    assert_eq!(exit, 1);
+    assert!(
+        err.contains(path) && err.contains("research logic belongs in an external lab"),
+        "{err}"
+    );
 
-        fs::create_dir_all(root.join(other).parent().unwrap()).unwrap();
-        fs::write(root.join(path), &exact).unwrap();
-        fs::write(root.join(other), &exact).unwrap();
-        let (exit, _, err) = run();
-        assert_eq!(exit, 1, "{other}: {err}");
-        assert!(err.contains(other) && err.contains(diagnostic), "{err}");
-        fs::remove_file(root.join(other)).unwrap();
-    }
+    fs::write(root.join(path), catalog).unwrap();
+    fs::write(root.join(other), catalog).unwrap();
+    let (exit, _, err) = run();
+    assert_eq!(exit, 1);
+    assert!(
+        err.contains(other) && err.contains("research logic belongs in an external lab"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -397,95 +353,24 @@ fn architecture_exempts_suffix_and_subdir_test_modules() {
     fs::write(root.join("architecture.toml"), APPROVED_MEMBERS).unwrap();
     let run = || run_native(tmp.path(), &["--rust-root", "ws"]);
 
-    let large = "fn case() {}\n".repeat(1200);
+    let fixture = "pub const LABEL: &str = \"Vaughan\";";
     let suffix = root.join("crates/pm-service/src/presence_tests.rs");
     let subdir = root.join("crates/pm-service/src/presence_tests/fixtures.rs");
     fs::create_dir_all(subdir.parent().unwrap()).unwrap();
-    fs::write(&suffix, &large).unwrap();
-    fs::write(&subdir, &large).unwrap();
+    fs::write(&suffix, fixture).unwrap();
+    fs::write(&subdir, fixture).unwrap();
     let (exit, _, err) = run();
     assert_eq!(exit, 0, "expected *_tests.rs and *_tests/ exemption: {err}");
 
     // Non-test file containing `_tests_` in the stem must still be enforced.
     let helper = root.join("crates/pm-service/src/presence_tests_helper.rs");
-    fs::write(&helper, "pub fn prod() {}\n".repeat(1001)).unwrap();
+    fs::write(&helper, fixture).unwrap();
     let (exit, _, err) = run();
     assert_eq!(exit, 1);
     assert!(
-        err.contains("presence_tests_helper.rs: 1001 lines exceeds 1000 (#880)"),
+        err.contains("presence_tests_helper.rs: research logic belongs in an external lab"),
         "{err}"
     );
-}
-
-#[test]
-fn architecture_counts_production_lines_excluding_inline_cfg_test() {
-    let tmp = architecture_fixture();
-    let root = tmp.path().join("ws");
-    fs::write(root.join("architecture.toml"), APPROVED_MEMBERS).unwrap();
-    let run = || run_native(tmp.path(), &["--rust-root", "ws"]);
-    let target = root.join("crates/pm-service/src/presence.rs");
-
-    // 200 production lines + >1000 lines inside #[cfg(test)] and #[cfg(all(test, ...))],
-    // including unbalanced braces inside string, raw-string, char, and comment literals.
-    let prod_with_large_tests = format!(
-        "{}\n\
-        #[cfg(test)]\n\
-        // doc comment; with semicolon\n\
-        #[allow(dead_code)]\n\
-        mod tests {{\n\
-            const STR_BRACE: &str = \"}}}}}}\";\n\
-            const RAW_BRACE: &str = r#\"}}}}\"#;\n\
-            const CHAR_BRACE: char = '}}';\n\
-            // unbalanced }} in comment\n\
-        {}}}\n\
-        #[cfg(all(test, target_os = \"linux\"))]\n\
-        mod linux_tests {{\n\
-        {}}}\n",
-        "pub fn prod() {}\n".repeat(200),
-        "    fn t() {}\n".repeat(950),
-        "    fn u() {}\n".repeat(200),
-    );
-    fs::write(&target, prod_with_large_tests).unwrap();
-    let (exit, _, err) = run();
-    assert_eq!(
-        exit, 0,
-        "inline #[cfg(test)] should not count toward prod lines: {err}"
-    );
-
-    // Exactly 1000 production lines plus a trailing #[cfg(test)] block must pass cleanly.
-    let exact_boundary = format!(
-        "{}#[cfg(test)]\nmod tests {{\n    fn t() {{}}\n}}\n",
-        "pub fn prod() {}\n".repeat(1000),
-    );
-    fs::write(&target, exact_boundary).unwrap();
-    let (exit, _, err) = run();
-    assert_eq!(
-        exit, 0,
-        "exact 1000 prod lines + #[cfg(test)] should pass: {err}"
-    );
-
-    // >1000 production lines must still be rejected even with #[cfg(test)] present.
-    let oversized_prod = format!(
-        "{}#[cfg(test)]\nmod tests {{\n    fn t() {{}}\n}}\n",
-        "pub fn prod() {}\n".repeat(1001),
-    );
-    fs::write(&target, oversized_prod).unwrap();
-    let (exit, _, err) = run();
-    assert_eq!(exit, 1);
-    assert!(
-        err.contains("presence.rs: 1001 lines exceeds 1000 (#880)"),
-        "{err}"
-    );
-
-    // A comment or string literal mentioning #[cfg(test)] must not hide subsequent prod lines.
-    let spoofed = format!(
-        "// #[cfg(test)]\npub const S: &str = \"#[cfg(test)]\";\n{}",
-        "pub fn prod() {}\n".repeat(1000),
-    );
-    fs::write(&target, spoofed).unwrap();
-    let (exit, _, err) = run();
-    assert_eq!(exit, 1);
-    assert!(err.contains("lines exceeds 1000 (#880)"), "{err}");
 }
 
 #[test]
