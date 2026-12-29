@@ -170,3 +170,27 @@ async fn task_overview_includes_server_time_and_pending_proposals_for_prover_and
     assert_eq!(planner_view["pending_proposals"][0]["proposal_id"], "rp-1");
     assert_eq!(planner_view["merged_source"], "-- merged");
 }
+
+#[tokio::test]
+async fn task_overview_summary_keeps_pending_proposals_for_allowed_roles() {
+    let svc = sample_service();
+    for (role, roles) in [
+        ("prover", BTreeSet::from(["prover".into()])),
+        ("planner", BTreeSet::from(["planner".into()])),
+        ("admin", BTreeSet::from(["admin".into()])),
+    ] {
+        let auth = AuthContext {
+            member_id: Some(role.into()),
+            roles,
+            primary_role: Some(role.into()),
+            ..Default::default()
+        };
+        let view = svc
+            .get_task_overview_with_options(&auth, 1234.5, "T-19", false)
+            .await
+            .unwrap();
+        assert_eq!(view["pending_proposals"][0]["proposal_id"], "rp-1");
+        assert!(view.get("merged_source").is_none());
+        assert!(view.get("merged_manifest").is_none());
+    }
+}

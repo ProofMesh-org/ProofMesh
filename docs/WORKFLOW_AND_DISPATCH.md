@@ -99,7 +99,7 @@ proofmesh-client proposals approve "$PROPOSAL_ID" --url "$BASE" --task-id "$TASK
 
 应用重拆时，Host 临时保留目标节点及将剪除的子树。如有成员正在处理这些节点，等其交接或租约到期后再重试。`keep_children` 保留的兄弟子树可继续认领、验证和提交。编译失败释放占用，Host 异常退出后占用按限时自动失效。
 
-- v2.15.0 的 `planner-watch` 未传 `include_proofs`，默认摘要会省略它依赖的 `pending_proposals`。请改用上面的 v4 client `api` 命令，显式传 `include_proofs=1` 单次读取完整视图。只需轮询待审提案时，可直接请求 `GET /api/tasks/{task_id}/proposals?status=PENDING`。
+- v2.15.0 的 `planner-watch` 未传 `include_proofs`，默认摘要仍保留授权 Planner、Admin、Prover 可见的 `pending_proposals`，因此可以继续轮询待审提案。需要完整节点、合并源码或清单时，显式传 `include_proofs=1` 或 `include_proofs=true`。只需轮询待审提案时，也可直接请求 `GET /api/tasks/{task_id}/proposals?status=PENDING`。
 - 离线 `--db` CLI（如 `proofmesh proposals approve --db`）已随 #387 退役，全部审批均通过运行中的 Host HTTP API 完成。
 
 ## 任务公告与共享经验板

@@ -509,7 +509,7 @@ impl<R: TaskRepository> WorkbenchService<R> {
             "pruned_nodes_count":pruned_nodes_count,
             "server_time":now,
         });
-        if include_proofs && (auth.planner() || auth.roles.contains("prover")) {
+        if auth.planner() || auth.roles.contains("prover") {
             let pending = self
                 .repo
                 .list_pending_replan_proposals(task_id)

@@ -189,9 +189,12 @@ pub async fn overview(
         Err(error) => return error.into_response(),
     };
     let include_proofs = match query_value(&pairs, "include_proofs") {
-        None | Some("0") => false,
+        None | Some("0" | "false") => false,
         Some("1" | "true") => true,
-        _ => return ApiError::bad_request("include_proofs must be 0, 1 or true").into_response(),
+        _ => {
+            return ApiError::bad_request("include_proofs must be 0, 1, false or true")
+                .into_response()
+        }
     };
     if let Some(response) = state
         .traffic
@@ -204,16 +207,28 @@ pub async fn overview(
         .task_overview_with_options(&auth, now, &task_id, include_proofs)
         .await
     {
-        Ok(payload) => state.traffic.apply(
-            request.method(),
-            &auth,
-            Query::TASK,
-            super::validated_json_response_ignoring_fields(
-                &payload,
-                &["server_time"],
-                request.headers(),
-            ),
-        ),
+        Ok(payload) => {
+            // Keep summary and full validators distinct even when a task has no
+            // pruned nodes and the caller cannot see merged source fields.
+            let mut etag_material = payload.clone();
+            if let Some(object) = etag_material.as_object_mut() {
+                object.insert(
+                    "__task_view_include_proofs".into(),
+                    serde_json::json!(include_proofs),
+                );
+            }
+            state.traffic.apply(
+                request.method(),
+                &auth,
+                Query::TASK,
+                super::validated_json_response_with_etag_material(
+                    &payload,
+                    &etag_material,
+                    &["server_time"],
+                    request.headers(),
+                ),
+            )
+        }
         Err(error) => ApiError::from(error).into_response(),
     }
 }

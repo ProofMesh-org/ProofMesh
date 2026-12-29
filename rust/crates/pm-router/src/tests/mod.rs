@@ -206,7 +206,11 @@ impl ReadService for StubService {
         task_id: &str,
     ) -> Result<Value, DomainError> {
         if task_id != "T-proof" {
-            return Ok(json!({"task_id": task_id, "nodes": []}));
+            let mut payload = json!({"task_id": task_id, "nodes": [], "pruned_nodes_count": 0});
+            if auth.planner() || auth.roles.contains("prover") {
+                payload["pending_proposals"] = json!([{"proposal_id":"rp-1"}]);
+            }
+            return Ok(payload);
         }
         let mut payload = json!({
             "task_id": task_id,
@@ -217,6 +221,9 @@ impl ReadService for StubService {
                 {"node_id":"pruned","status":"PRUNED"}
             ]
         });
+        if auth.planner() || auth.roles.contains("prover") {
+            payload["pending_proposals"] = json!([{"proposal_id":"rp-1"}]);
+        }
         if auth.planner() {
             payload["merged_source"] = json!("theorem full : True := by trivial");
         }
@@ -910,11 +917,29 @@ async fn task_overview_include_proofs_http_contract() {
     .await;
     assert_eq!(status, StatusCode::OK);
     let summary = json(&body);
-    assert!(summary.get("pending_proposals").is_none());
+    assert_eq!(summary["pending_proposals"][0]["proposal_id"], "rp-1");
     assert!(summary.get("merged_source").is_none());
+    assert!(summary.get("merged_manifest").is_none());
     assert_eq!(summary["nodes"].as_array().unwrap().len(), 1);
     assert_eq!(summary["nodes"][0]["node_id"], "live");
     assert_eq!(summary["pruned_nodes_count"], 1);
+
+    for value in ["0", "false"] {
+        let (status, _, body) = call(
+            app.clone(),
+            request_with_token(
+                &format!("/api/tasks/T-proof?include_proofs={value}"),
+                "planner",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let payload = json(&body);
+        assert_eq!(payload["pending_proposals"][0]["proposal_id"], "rp-1");
+        assert!(payload.get("merged_source").is_none());
+        assert!(payload.get("merged_manifest").is_none());
+        assert_eq!(payload["nodes"].as_array().unwrap().len(), 1);
+    }
 
     let (status, _, body) = call(
         app.clone(),
@@ -930,7 +955,7 @@ async fn task_overview_include_proofs_http_contract() {
 
     let (status, _, body) = call(
         app,
-        request_with_token("/api/tasks/T-proof?include_proofs=1", "member"),
+        request_with_token("/api/tasks/T-proof?include_proofs=true", "member"),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -944,6 +969,7 @@ async fn task_overview_revalidates_only_the_requested_view() {
     let app = build_router(state_with(&[RouteGroup::Tasks]));
     let default = "/api/tasks/T-proof";
     let summary = "/api/tasks/T-proof?include_proofs=0";
+    let summary_false = "/api/tasks/T-proof?include_proofs=false";
     let full = "/api/tasks/T-proof?include_proofs=1";
     let full_alias = "/api/tasks/T-proof?include_proofs=true";
 
@@ -959,6 +985,7 @@ async fn task_overview_revalidates_only_the_requested_view() {
     for (path, own_tag, other_tag, expected) in [
         (default, summary_tag, full_tag, &summary_body),
         (summary, summary_tag, full_tag, &summary_body),
+        (summary_false, summary_tag, full_tag, &summary_body),
         (full, full_tag, summary_tag, &full_body),
         (full_alias, full_tag, summary_tag, &full_body),
     ] {
@@ -979,6 +1006,28 @@ async fn task_overview_revalidates_only_the_requested_view() {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn task_overview_etag_salts_identical_summary_and_full_payloads() {
+    let app = build_router(state_with(&[RouteGroup::Tasks]));
+    let request_view = |path| call(app.clone(), request_with_token(path, "planner"));
+    let (status, summary_headers, summary_body) = request_view("/api/tasks/T-empty").await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, full_headers, full_body) =
+        request_view("/api/tasks/T-empty?include_proofs=1").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(summary_body, full_body);
+    assert_ne!(summary_headers[header::ETAG], full_headers[header::ETAG]);
+
+    let mut request = request_with_token("/api/tasks/T-empty?include_proofs=1", "planner");
+    request
+        .headers_mut()
+        .insert(header::IF_NONE_MATCH, summary_headers[header::ETAG].clone());
+    let (status, headers, body) = call(app, request).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::ETAG], full_headers[header::ETAG]);
+    assert_eq!(body, full_body);
 }
 
 #[tokio::test]

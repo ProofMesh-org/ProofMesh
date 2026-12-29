@@ -94,14 +94,24 @@ async fn legacy(host: &Host) {
         let summary = host.get("Plan", path, 200).await;
         assert_eq!(summary["nodes"].as_array().unwrap().len(), 236);
         assert_eq!(summary["pruned_nodes_count"], 1);
-        assert!(summary.get("pending_proposals").is_none());
+        assert!(summary.get("pending_proposals").is_some());
         assert!(summary.get("merged_source").is_none());
         assert!(summary.get("merged_manifest").is_none());
+    }
+    for path in ["/tasks/T?include_proofs=false"] {
+        let summary = host.get("Ada", path, 200).await;
+        assert!(summary.get("pending_proposals").is_some());
+        assert!(summary.get("merged_source").is_none());
+        assert!(summary.get("merged_manifest").is_none());
+        assert_eq!(summary["nodes"].as_array().unwrap().len(), 236);
     }
     let full = host.get("Plan", "/tasks/T?include_proofs=1", 200).await;
     assert_eq!(full["nodes"].as_array().unwrap().len(), 237);
     assert_eq!(full["merged_source"], "merged!");
     assert_eq!(full["merged_manifest"], json!({"files":[]}));
+    let full_alias = host.get("Plan", "/tasks/T?include_proofs=true", 200).await;
+    assert_eq!(full_alias["nodes"].as_array().unwrap().len(), 237);
+    assert_eq!(full_alias["merged_source"], "merged!");
     let prover = host.read("/tasks/T?include_proofs=1").await;
     assert_eq!(prover["nodes"].as_array().unwrap().len(), 237);
     assert!(prover.get("merged_source").is_none());
