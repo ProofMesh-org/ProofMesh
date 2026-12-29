@@ -230,7 +230,7 @@ async fn workbench_reports_only_current_node_failure_flags_for_participants() {
 }
 
 #[tokio::test]
-async fn managed_only_includes_unowned_tasks_and_include_proofs_zero_drops_heavy_fields() {
+async fn managed_only_includes_unowned_tasks_and_summary_drops_heavy_fields() {
     let Some((pool, cleanup)) = fixture().await else {
         return;
     };
@@ -279,7 +279,7 @@ async fn managed_only_includes_unowned_tasks_and_include_proofs_zero_drops_heavy
         .await
         .unwrap();
     assert!(slim.get("merged_source").is_none());
-    assert!(slim.get("pending_proposals").is_none());
+    assert_eq!(slim["pending_proposals"][0]["proposal_id"], "rp-1");
     assert_eq!(slim["pruned_nodes_count"], 1);
     let node_ids: Vec<&str> = slim["nodes"]
         .as_array()
