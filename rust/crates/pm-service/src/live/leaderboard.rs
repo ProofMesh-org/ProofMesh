@@ -80,13 +80,8 @@ impl ScoreCache {
         tiers: Arc<super::TierSnapshot>,
     ) -> Result<Value, DomainError> {
         let compute = || {
-            aggregate(
-                &input,
-                &Default::default(),
-                &tiers.config,
-                Boards::Full,
-            )
-            .map(|report| report.leaderboards)
+            aggregate(&input, &Default::default(), &tiers.config, Boards::Full)
+                .map(|report| report.leaderboards)
         };
         let Some(sessions) = input.session_rollup.as_ref() else {
             return compute();
@@ -328,8 +323,9 @@ mod tests {
             session_rollup: Some(Arc::new(SessionRollup::default())),
             ..Default::default()
         };
+        let online = Default::default();
         let read = |inputs: &ContributionInputs| {
-            let expected = aggregate(inputs, &Default::default(), &[], Boards::Full).unwrap();
+            let expected = aggregate(inputs, &online, &tiers.config, Boards::Full).unwrap();
             let board = cache.boards(inputs.clone(), tiers.clone()).unwrap();
             assert_eq!(board, expected.leaderboards);
             cache.0.lock().unwrap().clone().unwrap()
