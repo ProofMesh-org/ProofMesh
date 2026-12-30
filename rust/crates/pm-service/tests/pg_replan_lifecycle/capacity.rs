@@ -329,3 +329,86 @@ async fn over_limit_recovery_requires_strict_reductions_until_single_file_fits()
     pool.close().await;
     cleanup.finish().await;
 }
+
+#[tokio::test]
+async fn approval_rechecks_budget_after_leaf_completion_during_missing_status_probe() {
+    let Some((pool, cleanup)) = fixture().await else {
+        return;
+    };
+    seed_budget(&pool).await;
+    // An equal replacement is admissible at the limit. The unrelated open
+    // leaf contributes no bytes until its proof is committed.
+    sqlx::raw_sql(
+        "UPDATE nodes SET glue_helpers='' WHERE node_id='a';
+         UPDATE nodes SET glue_helpers=left(glue_helpers,-42848) WHERE node_id='root'",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    let repo = PgRepositories::new(pool.clone());
+    assert_eq!(
+        repo.lean_fragment_usage("t").await.unwrap().unwrap().0,
+        2_097_152
+    );
+    let (service, _) = host(&pool, &Arc::new(MockTrustedApi::passing()));
+    let mut proposal = replacement("a", "");
+    proposal["action"] = json!("propose");
+    proposal["rationale"] = json!("retain the same child and glue");
+    let proposed = ok(&call_tool(
+        &service,
+        &session("prover", "Ada"),
+        "replan_node",
+        proposal,
+        98.,
+    )
+    .await);
+    let id = proposed["proposal_id"].as_str().unwrap();
+    let api = Arc::new(MockTrustedApi {
+        probe_barrier: Some(tokio::sync::Barrier::new(2)),
+        ..MockTrustedApi::passing()
+    });
+    let planner = PlannerWriteService::new(repo.clone()).with_external_verifier(Arc::new(
+        ExternalVerifierBridge::new(repo.clone(), api.clone()),
+    ));
+    let reviewer = PlannerActor {
+        role: "planner".into(),
+        member_id: Some("Planner".into()),
+    };
+    let finish_leaf = async {
+        let barrier = api.probe_barrier.as_ref().unwrap();
+        barrier.wait().await;
+        task_status::claim_and_verify(&repo, "open_leaf").await;
+        barrier.wait().await;
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            planner.approve_replan_proposal(&reviewer, Some("t"), id, "", 99.),
+            finish_leaf
+        )
+    })
+    .await
+    .expect("approval should probe after preflight");
+    assert_eq!(
+        api.enqueue_count(),
+        0,
+        "approval enqueued after the task grew"
+    );
+    let DomainError::Conflict(reason) = result.unwrap_err() else {
+        panic!("expected a budget conflict")
+    };
+    let error: Value = serde_json::from_str(&reason).unwrap();
+    assert_eq!(error["error_code"], "REPLAN_SOURCE_BUDGET_EXCEEDED");
+    assert_eq!(error["current_bytes"], 2_097_166);
+    assert_eq!(error["projected_bytes"], 2_097_166);
+    let state: (String, i32, i32) = sqlx::query_as(
+        "SELECT p.status,n.version,n.replan_count FROM replan_proposals p
+         JOIN nodes n ON n.node_id=p.target_node_id WHERE p.proposal_id=$1",
+    )
+    .bind(id)
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(state, ("PENDING".into(), 1, 0));
+    pool.close().await;
+    cleanup.finish().await;
+}

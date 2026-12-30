@@ -9,7 +9,7 @@ use crate::repo::nodes::{member_quota::lock_claim_gates, NodeWriteRepository};
 use crate::{DataError, PgRepositories};
 use pm_domain::{
     CommitDecompositionOutcome, CommitDecompositionRequest, CreateExternalVerificationJobRequest,
-    ExternalVerificationJobRecord, ReserveExternalJobOutcome,
+    ExternalVerificationJobRecord, ReplanPreflightRequest, ReserveExternalJobOutcome,
 };
 use sqlx::Row;
 
@@ -35,6 +35,21 @@ pub(super) async fn find_external_job_by_key(
     .await?;
     tx.commit().await?;
     Ok(job)
+}
+
+/// Both reservation and approval lock the target first. After waiting for
+/// a concurrent task writer, use a fresh READ COMMITTED statement to
+/// recompute the prune set and byte budget before admitting a new attempt.
+pub(super) async fn admit_replan(
+    tx: &mut sqlx::PgConnection,
+    task_id: &str,
+    input: &ReplanPreflightRequest,
+) -> Result<(), DataError> {
+    sqlx::query("SELECT task_id FROM tasks WHERE task_id=$1 FOR SHARE")
+        .bind(task_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    crate::repo::planner::replanning::dag::preflight_replan_structure(tx, input).await
 }
 
 pub(super) async fn reserve_external_job(
@@ -113,19 +128,14 @@ pub(super) async fn reserve_external_job(
         // intent. An earlier read-only preflight cannot reserve headroom.
         #[derive(serde::Deserialize)]
         struct Intent {
-            input: pm_domain::ReplanPreflightRequest,
+            input: ReplanPreflightRequest,
         }
         let intent: Intent = serde_json::from_str(&req.payload_json)
             .map_err(|_| DataError::InvalidInput("invalid replan intent".into()))?;
         if intent.input.target_node_id != req.node_id || intent.input.operation != req.operation {
             return Err(DataError::Conflict("replan intent mismatch".into()));
         }
-        sqlx::query("SELECT task_id FROM tasks WHERE task_id=$1 FOR SHARE")
-            .bind(&req.task_id)
-            .fetch_one(&mut *tx)
-            .await?;
-        crate::repo::planner::replanning::dag::preflight_replan_structure(&mut tx, &intent.input)
-            .await?;
+        admit_replan(&mut tx, &req.task_id, &intent.input).await?;
     } else if status != "LEASED"
         || claimed_by.as_deref() != Some(req.agent_id.as_str())
         || !lease_expires_at.is_some_and(|exp| exp > checked_at)

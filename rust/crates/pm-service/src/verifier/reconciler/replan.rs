@@ -44,6 +44,8 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
     async fn approval_status(
         &self,
         proposal_id: &str,
+        preflight: &ReplanPreflightRequest,
+        target_version: i32,
         payload: &mut VerifierLeanPayload,
         profile: ImportProfile,
     ) -> Result<TrustedJobStatus, DomainError> {
@@ -69,6 +71,12 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 Ok(status) if retryable_terminal(&status) => continue,
                 Ok(status) => return Ok(status),
                 Err(DomainError::NotFound(_)) => {
+                    // The probe may have raced a leaf completion. Admit only
+                    // fresh attempts and release graph locks before the RPC.
+                    self.repo
+                        .admit_replan_approval(preflight, target_version)
+                        .await
+                        .map_err(DataError::into_domain)?;
                     self.import_metrics.record(ImportPath::Replan, profile);
                     self.api.enqueue_trusted_lean(payload).await?;
                     return match self.api.poll_trusted_status(&payload.request).await {
@@ -130,16 +138,17 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         }
 
         // Read-only structural & DAG preflight before spending external Lean compute.
+        let preflight = ReplanPreflightRequest {
+            target_node_id: input.target_node_id.clone(),
+            keep_children: input.keep_children.clone(),
+            shared_child_ids: input.shared_child_ids.clone(),
+            children: input.children.clone(),
+            operation: input.operation.clone(),
+            glue_proof: input.glue_proof.clone(),
+            glue_helpers: input.glue_helpers.clone(),
+        };
         self.repo
-            .preflight_replan(&ReplanPreflightRequest {
-                target_node_id: input.target_node_id.clone(),
-                keep_children: input.keep_children.clone(),
-                shared_child_ids: input.shared_child_ids.clone(),
-                children: input.children.clone(),
-                operation: input.operation.clone(),
-                glue_proof: input.glue_proof.clone(),
-                glue_helpers: input.glue_helpers.clone(),
-            })
+            .preflight_replan(&preflight)
             .await
             .map_err(DataError::into_domain)?;
 
@@ -307,6 +316,8 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 APPROVAL_RPC_BUDGET,
                 self.approval_status(
                     proposal_id,
+                    &preflight,
+                    ctx.leaf.node_version,
                     &mut lean_payload,
                     ImportProfile::classify(&effective_imports),
                 ),

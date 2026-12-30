@@ -72,6 +72,7 @@ async fn fixture() -> Option<(PgPoolHandle, Cleanup)> {
 }
 
 struct MockTrustedApi {
+    probe_barrier: Option<tokio::sync::Barrier>,
     status: Mutex<TrustedJobStatus>,
     payloads: Mutex<Vec<VerifierLeanPayload>>,
     requests: Mutex<Vec<VerifierRequestEnvelope>>,
@@ -80,6 +81,7 @@ struct MockTrustedApi {
 impl MockTrustedApi {
     fn passing() -> Self {
         Self {
+            probe_barrier: None,
             status: Mutex::new(TrustedJobStatus::Completed {
                 outcome: "passed".into(),
                 trusted: true,
@@ -130,6 +132,17 @@ impl ExternalVerifierApi for MockTrustedApi {
         _request: &VerifierRequestEnvelope,
     ) -> Result<String, DomainError> {
         Ok("enqueued".into())
+    }
+
+    async fn probe_trusted_status(
+        &self,
+        request: &VerifierRequestEnvelope,
+    ) -> Result<TrustedJobStatus, DomainError> {
+        if let Some(barrier) = &self.probe_barrier {
+            barrier.wait().await;
+            barrier.wait().await;
+        }
+        self.poll_trusted_status(request).await
     }
 
     async fn poll_trusted_status(
