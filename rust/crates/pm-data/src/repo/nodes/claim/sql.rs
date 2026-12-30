@@ -42,6 +42,7 @@ pub(super) async fn update_claimed_next_node(
     checked_at: f64,
     (lease_expiry, init_deadline): (f64, Option<f64>),
     settlement_mode: &'static str,
+    writer_configured: bool,
 ) -> Result<Option<PgRow>, sqlx::Error> {
     sqlx::query(UPDATE_CLAIMED_NEXT_NODE)
         .bind(node_id)
@@ -57,6 +58,7 @@ pub(super) async fn update_claimed_next_node(
         .bind(&req.member_key)
         .bind(checked_at)
         .bind(settlement_mode)
+        .bind(writer_configured)
         .fetch_optional(db)
         .await
 }
@@ -248,13 +250,14 @@ SET status = 'LEASED',
     lease_started_at = $12,
     lease_cooldown_member_key = NULL,
     lease_cooldown_started_at = NULL,
-    settlement_mode = COALESCE((
+    settlement_mode = CASE WHEN $14::boolean THEN COALESCE((
         SELECT CASE btrim(value)
                    WHEN '\"microservice\"' THEN 'microservice'
-                   ELSE 'legacy'
+                   WHEN '\"legacy\"' THEN 'legacy'
+                   ELSE NULL
                END
         FROM runtime_settings WHERE name = 'scoring_mode'
-    ), $13),
+    ), $13) ELSE 'legacy' END,
     claimed_by = $2,
     model_id = $3,
     model_family = $4,
@@ -349,6 +352,7 @@ pub(super) const SAVE_CHECKPOINT_AND_RELEASE: &str = "
 UPDATE nodes
 SET draft_checkpoint = COALESCE($1, draft_checkpoint),
     status = 'OPEN',
+    settlement_mode = NULL,
     lease_released_at = $5,
     lease_started_at = NULL,
     claimed_by = NULL,
@@ -410,6 +414,7 @@ WHERE node_id = $1 AND count_counterexample IS NULL
 pub(super) const RELEASE_NODE_ON_FAILURE: &str = "
 UPDATE nodes
 SET status = $1,
+    settlement_mode = NULL,
     lease_released_at = $7,
     lease_started_at = NULL,
     claimed_by = NULL,

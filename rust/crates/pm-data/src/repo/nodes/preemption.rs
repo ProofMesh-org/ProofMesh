@@ -276,6 +276,7 @@ pub(super) async fn execute_preemption(
         &policy,
         Some(&original_member),
         repo.points_startup_mode(),
+        repo.points_writer_configured(),
     )
     .await?;
     let new_epoch = lease.lease_epoch;

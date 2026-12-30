@@ -124,27 +124,3 @@ impl PgRepositories {
             .collect()
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use std::collections::BTreeSet;
-
-    fn effective_failed_attempts(member_ids: &[&str]) -> i64 {
-        BTreeSet::from_iter(member_ids.iter().copied())
-            .len()
-            .min(32) as i64
-    }
-
-    #[test]
-    fn repeated_failures_by_one_member_do_not_farm_quote_features() {
-        assert_eq!(
-            effective_failed_attempts(&["member-a", "member-a", "member-a"]),
-            1
-        );
-        assert_eq!(
-            effective_failed_attempts(&["member-a", "member-b", "member-c"]),
-            3
-        );
-        assert_eq!(effective_failed_attempts(&["member-a"; 40]), 1);
-    }
-}

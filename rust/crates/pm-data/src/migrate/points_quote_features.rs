@@ -41,6 +41,11 @@ async fn index_state(conn: &mut PgConnection) -> Result<Option<bool>, MigrationE
     .map_err(execute_error)
 }
 
+const ONLINE_QUOTE_INDEX: &str = "\
+CREATE INDEX CONCURRENTLY points_quote_finished_proof_jobs\n\
+    ON external_verification_jobs(node_id, node_version, created_at)\n\
+    WHERE operation = 'submit_proof' AND NOT pending;";
+
 pub(super) async fn verify(conn: &mut PgConnection) -> Result<(), MigrationError> {
     if !column_ready(conn).await? {
         return Err(MigrationError::Drift(
@@ -70,16 +75,14 @@ pub(super) async fn prepare(
     if !has_ledger {
         return Ok(false);
     }
-    let has_previous: bool = sqlx::query_scalar(
-        "SELECT EXISTS (
-             SELECT FROM schema_migrations WHERE version = 26123005
-         )",
+    let has_required_relations: bool = sqlx::query_scalar(
+        "SELECT to_regclass('nodes') IS NOT NULL
+             AND to_regclass('external_verification_jobs') IS NOT NULL",
     )
-    .fetch_optional(&mut *conn)
+    .fetch_one(&mut *conn)
     .await
-    .map_err(execute_error)?
-    .unwrap_or(false);
-    if !has_previous {
+    .map_err(execute_error)?;
+    if !has_required_relations {
         return Ok(false);
     }
     let already_recorded: bool = sqlx::query_scalar(
@@ -98,39 +101,27 @@ pub(super) async fn prepare(
     }
     if !column_ready(conn).await? {
         sqlx::query(
-            "ALTER TABLE nodes
-             ADD COLUMN points_created_at DOUBLE PRECISION
-             DEFAULT EXTRACT(EPOCH FROM clock_timestamp())",
+            "ALTER TABLE nodes ADD COLUMN IF NOT EXISTS points_created_at DOUBLE PRECISION",
         )
         .execute(&mut *conn)
         .await
         .map_err(execute_error)?;
     }
+    sqlx::query(
+        "ALTER TABLE nodes ALTER COLUMN points_created_at
+         SET DEFAULT EXTRACT(EPOCH FROM clock_timestamp())",
+    )
+    .execute(&mut *conn)
+    .await
+    .map_err(execute_error)?;
     if index_state(conn).await? != Some(true) {
         if index_state(conn).await?.is_some() {
             return Err(MigrationError::Drift(
                 "26123006: invalid points_quote_finished_proof_jobs already exists".into(),
             ));
         }
-        let sql = migration
-            .sql
-            .replace(
-                "CREATE INDEX points_quote_finished_proof_jobs",
-                "CREATE INDEX CONCURRENTLY points_quote_finished_proof_jobs",
-            )
-            .replace(
-                "ALTER TABLE nodes ADD COLUMN points_created_at DOUBLE PRECISION;",
-                "",
-            );
-        let index_sql = sql
-            .lines()
-            .find(|line| line.trim_start().starts_with("CREATE INDEX CONCURRENTLY"))
-            .ok_or_else(|| {
-                MigrationError::InvalidBundle(
-                    "26123006: canonical concurrent index statement is missing".into(),
-                )
-            })?;
-        sqlx::raw_sql(index_sql)
+        let _ = migration;
+        sqlx::raw_sql(ONLINE_QUOTE_INDEX)
             .execute(&mut *conn)
             .await
             .map_err(execute_error)?;

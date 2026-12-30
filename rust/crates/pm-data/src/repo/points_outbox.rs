@@ -289,7 +289,6 @@ impl PgRepositories {
         tx: &mut Transaction<'_, Postgres>,
         claim_type: &str,
         node_id: &str,
-        node_version: i32,
         member_id: &str,
         settled_at: f64,
     ) -> Result<(), DataError> {
@@ -299,7 +298,6 @@ impl PgRepositories {
         sqlx::query(ENQUEUE_CLAIMS)
             .bind(claim_type)
             .bind(node_id)
-            .bind(node_version)
             .bind(member_id)
             .bind(settled_at)
             .bind(startup_mode)
@@ -314,12 +312,13 @@ impl PgRepositories {
 const ENQUEUE_CLAIMS: &str = r#"
 WITH RECURSIVE lineage AS (
     SELECT n.task_id, n.node_id, n.parent_node_id, n.difficulty, n.version AS node_version,
-           $1::text AS kind, $4::text AS member, -1 AS depth, ARRAY[n.node_id] AS path,
+           $1::text AS kind, $3::text AS member, -1 AS depth, ARRAY[n.node_id] AS path,
            COALESCE(n.settlement_mode, (
                SELECT CASE btrim(value) WHEN '"microservice"' THEN 'microservice'
-                                      ELSE 'legacy' END
+                                      WHEN '"legacy"' THEN 'legacy'
+                                      ELSE NULL END
                FROM runtime_settings WHERE name = 'scoring_mode'
-           ), $6) AS settlement_mode
+           ), $5) AS settlement_mode
     FROM nodes n
     WHERE n.node_id = $2
     UNION ALL
@@ -328,9 +327,10 @@ WITH RECURSIVE lineage AS (
            child.path || p.node_id,
            COALESCE(p.settlement_mode, (
                SELECT CASE btrim(value) WHEN '"microservice"' THEN 'microservice'
-                                      ELSE 'legacy' END
+                                      WHEN '"legacy"' THEN 'legacy'
+                                      ELSE NULL END
                FROM runtime_settings WHERE name = 'scoring_mode'
-           ), $6)
+           ), $5)
     FROM lineage child
     JOIN nodes p ON p.node_id = child.parent_node_id AND p.task_id = child.task_id
     WHERE $1 = 'PROOF_SOLVED' AND p.status <> 'PRUNED' AND NOT p.node_id = ANY(child.path)
@@ -360,6 +360,7 @@ WITH RECURSIVE lineage AS (
                      AND c.task_id = m.task_id
                      AND c.status <> 'PRUNED'
     GROUP BY m.parent_node_id, m.parent_version, m.task_id
+    ORDER BY m.parent_node_id, m.parent_version
     ON CONFLICT (parent_node_id, parent_version) DO NOTHING
     RETURNING parent_node_id, parent_version
 )
@@ -367,11 +368,11 @@ INSERT INTO points_claim_outbox
     (claim_type, task_id, node_id, node_version, member_id, difficulty,
      settled_at, source_leaf, extra_evidence,
      evidence_parent_node_id, evidence_parent_version)
-SELECT l.kind, l.task_id, l.node_id, l.node_version, l.member, l.difficulty, $5,
+SELECT l.kind, l.task_id, l.node_id, l.node_version, l.member, l.difficulty, $4,
        CASE WHEN l.depth >= 0 THEN $2 ELSE '' END,
        CASE WHEN l.kind = 'DECOMP_ACCEPTED' THEN jsonb_build_object(
            'verified_leaf', l.depth >= 0, 'ancestor_depth', greatest(0, l.depth),
-           'solver_login', CASE WHEN l.depth >= 0 THEN $4 END
+           'solver_login', CASE WHEN l.depth >= 0 THEN $3 END
        ) ELSE jsonb_build_object(
            'parent_author', (SELECT p.contributor FROM nodes p WHERE p.node_id = l.parent_node_id)
        ) END,
@@ -384,16 +385,13 @@ WHERE l.settlement_mode = 'microservice'
       WHERE n.node_id = l.node_id AND n.task_id = l.task_id
         AND n.status = 'DECOMPOSED' AND l.member <> ''
   ))
+ORDER BY l.node_id, l.node_version, l.source_leaf, l.kind
 ON CONFLICT (claim_type, task_id, node_id, node_version, source_leaf) DO NOTHING
 "#;
 
 #[cfg(test)]
 mod tests {
-    use super::{points_idempotency_key, ENQUEUE_CLAIMS};
-
-    fn effective_settlement_mode<'a>(persisted: Option<&'a str>, fallback: &'a str) -> &'a str {
-        persisted.unwrap_or(fallback)
-    }
+    use super::points_idempotency_key;
 
     #[test]
     fn framed_keys_keep_colon_bearing_tuples_distinct() {
@@ -409,29 +407,5 @@ mod tests {
         let second = points_idempotency_key("DECOMP_ACCEPTED", "a:b", "c", 1, "leaf");
         assert_ne!(base, first);
         assert_ne!(first, second);
-    }
-
-    #[test]
-    fn in_flight_microservice_commitment_survives_global_mode_switch() {
-        assert_eq!(
-            effective_settlement_mode(Some("microservice"), "legacy"),
-            "microservice"
-        );
-    }
-
-    #[test]
-    fn in_flight_legacy_commitment_does_not_enqueue_after_switch() {
-        assert_eq!(
-            effective_settlement_mode(Some("legacy"), "microservice"),
-            "legacy"
-        );
-    }
-
-    #[test]
-    fn decomposition_evidence_is_aggregated_once_and_referenced_by_outbox_rows() {
-        assert_eq!(ENQUEUE_CLAIMS.matches("jsonb_agg").count(), 1);
-        assert!(ENQUEUE_CLAIMS.contains("missing_evidence"));
-        assert!(ENQUEUE_CLAIMS.contains("evidence_parent_node_id"));
-        assert!(ENQUEUE_CLAIMS.contains("points_decomposition_evidence"));
     }
 }

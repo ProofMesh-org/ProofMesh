@@ -192,6 +192,9 @@ pub async fn apply_schema_migrations_with_lock_timeout(
     if recorded.contains_key(&points_outbox::EVIDENCE_VERSION) {
         points_outbox::verify_decomposition_evidence(&mut tx).await?;
     }
+    if recorded.contains_key(&points_quote_features::VERSION) {
+        points_quote_features::verify(&mut tx).await?;
+    }
 
     if rekeyed {
         // Commit the legacy transition only with a complete canonical ledger.

@@ -67,6 +67,10 @@ impl PgRepositories {
         self.points_startup_mode.unwrap_or("legacy")
     }
 
+    pub(crate) fn points_writer_configured(&self) -> bool {
+        self.points_startup_mode.is_some()
+    }
+
     pub fn with_notify_channel(mut self, channel: impl Into<String>) -> Self {
         self.notify_channel = channel.into();
         self

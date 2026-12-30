@@ -431,10 +431,19 @@ where
                     crate::live::leaderboard_with_context(&self.repo, &self.leaderboard, now).await;
                 match (points_board, native) {
                     (Some(points), Ok(native)) => {
-                        Ok(crate::points::combine_leaderboards(points, &native))
+                        let mut payload = crate::points::combine_leaderboards(points, &native);
+                        self.leaderboard.redact_value(&mut payload);
+                        Ok(payload)
                     }
-                    (Some(points), Err(_)) => Ok(points),
-                    (None, native) => native,
+                    (Some(mut points), Err(_)) => {
+                        self.leaderboard.redact_value(&mut points);
+                        Ok(points)
+                    }
+                    (None, Ok(mut native)) => {
+                        self.leaderboard.redact_value(&mut native);
+                        Ok(native)
+                    }
+                    (None, Err(error)) => Err(error),
                 }
             }
             "get_dispatch_queue" => {

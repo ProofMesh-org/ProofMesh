@@ -166,7 +166,7 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
         }
     }
 
-    let now = settlement_time();
+    let now = crate::lease_clock::lease_now(&mut *tx, settlement_time()).await?;
     if removed {
         return Err(DataError::Conflict("member removed".into()));
     }
@@ -358,7 +358,6 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
         tx,
         "DECOMP_ACCEPTED",
         &req.parent_node_id,
-        parent.version,
         &req.member_key,
         now,
     )
@@ -464,6 +463,7 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
                 .bind(lease_started_at)
                 .bind(None::<&str>)
                 .bind(repo.points_startup_mode())
+                .bind(repo.points_writer_configured())
                 .fetch_optional(&mut **tx)
                 .await?;
             let Some(claimed_row) = claimed_row else {

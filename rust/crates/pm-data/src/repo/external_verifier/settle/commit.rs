@@ -57,7 +57,6 @@ pub(in crate::repo::external_verifier) async fn commit_verified_proof_and_comple
     verifier_worker_id: Option<&str>,
     mut now: f64,
 ) -> Result<ExternalVerificationJobRecord, DataError> {
-    let started = std::time::Instant::now();
     let mut tx = repo.pool.begin_read_write().await?;
     // Keep the node lock across rollback of a rejected proof. The conflict
     // result also updates the job and inserts an audit row.
@@ -67,6 +66,7 @@ pub(in crate::repo::external_verifier) async fn commit_verified_proof_and_comple
         tx.commit().await?;
         return Ok(job);
     }
+    now = crate::lease_clock::lease_now(&mut tx, now).await?;
     let payload: serde_json::Value = serde_json::from_str(&job.payload_json)
         .map_err(|_| DataError::Decode("invalid proof payload".into()))?;
     if job.operation != "submit_proof"
@@ -95,11 +95,7 @@ pub(in crate::repo::external_verifier) async fn commit_verified_proof_and_comple
     // Count pool, savepoint and row-lock waits once. Keep the lease decision,
     // contribution session, job and audit on the same logical timestamp.
     let commit_res =
-        execute_commit_verified_proof_in_tx(repo, commit_req, &mut sp, Some(job_id), || {
-            now += started.elapsed().as_secs_f64();
-            now
-        })
-        .await;
+        execute_commit_verified_proof_in_tx(repo, commit_req, &mut sp, Some(job_id), || now).await;
     match commit_res {
         Ok(outcome) => {
             let result_json =
@@ -153,7 +149,6 @@ pub(in crate::repo::external_verifier) async fn commit_decomposition_and_complet
     verifier_worker_id: Option<&str>,
     mut now: f64,
 ) -> Result<ExternalVerificationJobRecord, DataError> {
-    let started = std::time::Instant::now();
     let mut tx = repo.pool.begin_read_write().await?;
     let existing = fetch_job_unlocked(&mut tx, job_id).await?;
     if !existing.pending || existing.verifier_request_json != expected_request_json {
@@ -162,11 +157,8 @@ pub(in crate::repo::external_verifier) async fn commit_decomposition_and_complet
     }
 
     let mut sp = tx.begin().await?;
-    let commit_res = settle_decomposition(repo, commit_req, &existing, &mut sp, || {
-        now += started.elapsed().as_secs_f64();
-        now
-    })
-    .await;
+    now = crate::lease_clock::lease_now(&mut sp, now).await?;
+    let commit_res = settle_decomposition(repo, commit_req, &existing, &mut sp, || now).await;
     match commit_res {
         Ok(outcome) => {
             let result_json = format_decomposition_job_result(Ok(&outcome), verifier_worker_id);

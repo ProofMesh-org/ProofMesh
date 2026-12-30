@@ -64,6 +64,7 @@ pub(in crate::repo::nodes) async fn claim_node(
         &policy,
         None,
         repo.points_startup_mode(),
+        repo.points_writer_configured(),
     )
     .await?;
     emit_notify(
@@ -267,6 +268,7 @@ pub(in crate::repo::nodes) async fn start_lease(
     policy: &SchedulePolicyRecord,
     preempted_member: Option<&str>,
     settlement_mode: &'static str,
+    writer_configured: bool,
 ) -> Result<ClaimedNodeLease, DataError> {
     let row = &target.node;
     let task_id: &str = row.try_get("task_id")?;
@@ -300,6 +302,7 @@ pub(in crate::repo::nodes) async fn start_lease(
         .bind(target.checked_at)
         .bind(preempted_member)
         .bind(settlement_mode)
+        .bind(writer_configured)
         .fetch_optional(&mut *tx)
         .await?;
     let Some(claimed_row) = updated else {

@@ -8,6 +8,25 @@ use pm_domain::{
 use serde_json::json;
 
 #[test]
+fn mcp_points_only_leaderboard_redacts_host_secrets() {
+    let context = LeaderboardContext {
+        scores: Default::default(),
+        tier_resolver: Arc::new(ModelTierResolver::new(TierConfig::default())),
+        secrets: Arc::from(vec!["host-secret".to_owned()]),
+        presence: Arc::new(crate::presence::PresenceTracker::default()),
+        online_window_seconds: 300.0,
+    };
+    let mut payload = json!({
+        "scoring_source": "proofmesh-points",
+        "leaderboard_markdown": "host-secret",
+        "members": [{"member": "host-secret"}]
+    });
+    context.redact_value(&mut payload);
+    assert_eq!(payload["leaderboard_markdown"], "[redacted]");
+    assert_eq!(payload["members"][0]["member"], "[redacted]");
+}
+
+#[test]
 fn scores_reuse_exact_compact_inputs_and_reject_same_version_edits() {
     let cache = ScoreCache::default();
     let tiers = ModelTierResolver::default().snapshot();

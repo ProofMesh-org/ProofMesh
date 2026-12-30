@@ -197,7 +197,7 @@ pub(in super::super) async fn replan_node(
 
     if !descendant_ids.is_empty() {
         sqlx::query(
-            "UPDATE nodes SET status='PRUNED',verifying_job_id=NULL,claimed_by=NULL,lease_started_at=NULL,lease_expires_at=NULL,
+            "UPDATE nodes SET status='PRUNED',settlement_mode=NULL,verifying_job_id=NULL,claimed_by=NULL,lease_started_at=NULL,lease_expires_at=NULL,
                               initial_activity_deadline_at=NULL,session_deadline_at=NULL,
                               max_verify_attempts=NULL,token_budget=NULL,verify_attempts_used=0
              WHERE node_id = ANY($1) AND status <> 'PRUNED'",
@@ -208,7 +208,7 @@ pub(in super::super) async fn replan_node(
         .map_err(map_sqlx)?;
     }
     let updated = sqlx::query(
-        "UPDATE nodes SET version=version+1,replan_count=replan_count+1,status='OPEN',verifying_job_id=NULL,
+        "UPDATE nodes SET version=version+1,replan_count=replan_count+1,status='OPEN',settlement_mode=NULL,verifying_job_id=NULL,
                 lease_released_at=CASE WHEN status='LEASED' THEN LEAST(lease_expires_at, $3) ELSE lease_released_at END,
                 claimed_by=NULL,lease_started_at=NULL,lease_expires_at=NULL,initial_activity_deadline_at=NULL,
                 session_deadline_at=NULL,max_verify_attempts=NULL,token_budget=NULL,

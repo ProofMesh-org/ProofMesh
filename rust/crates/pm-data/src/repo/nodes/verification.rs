@@ -247,7 +247,7 @@ pub(crate) async fn execute_commit_verified_proof_in_tx(
     } else {
         Ok(None)
     };
-    let now = settlement_time();
+    let now = crate::lease_clock::lease_now(&mut *tx, settlement_time()).await?;
     if let Some(cached_json) = cached? {
         let mut replayed: CommitVerifiedProofOutcome = serde_json::from_str(&cached_json)
             .map_err(|e| DataError::Decode(format!("corrupt proof receipt: {e}")))?;
@@ -291,15 +291,6 @@ pub(crate) async fn execute_commit_verified_proof_in_tx(
         ));
     }
 
-    repo.enqueue_points_claim(
-        tx,
-        "PROOF_SOLVED",
-        &req.node_id,
-        version,
-        &req.member_key,
-        now,
-    )
-    .await?;
     let total_tokens =
         super::effective_total_tokens(req.input_tokens, req.output_tokens, req.total_tokens);
     sqlx::query(CLOSE_SESSION_ON_TERMINAL)
@@ -321,6 +312,9 @@ pub(crate) async fn execute_commit_verified_proof_in_tx(
             .bind(&task_id)
             .fetch_one(&mut **tx)
             .await?;
+
+    repo.enqueue_points_claim(tx, "PROOF_SOLVED", &req.node_id, &req.member_key, now)
+        .await?;
 
     // Supersede any pending replan proposals targeting the now-VERIFIED node
     // (`nodes -> tasks -> replan_proposals` lock order).

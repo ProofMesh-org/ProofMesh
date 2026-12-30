@@ -63,6 +63,12 @@ impl<R, S> LiveService<R, S> {
     }
 }
 
+impl LeaderboardContext {
+    pub(crate) fn redact_value(&self, value: &mut Value) {
+        super::redact::redact(value, &self.secrets);
+    }
+}
+
 // HTTP misses (including unrelated database writes) and MCP reads can still
 // share the expensive proof-tree fold. The repository retains the same rollup
 // Arc only while session inputs are unchanged. Never retain an old history.
