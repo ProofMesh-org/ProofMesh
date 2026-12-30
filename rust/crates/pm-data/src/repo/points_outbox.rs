@@ -385,7 +385,7 @@ WHERE l.settlement_mode = 'microservice'
       WHERE n.node_id = l.node_id AND n.task_id = l.task_id
         AND n.status = 'DECOMPOSED' AND l.member <> ''
   ))
-ORDER BY l.node_id, l.node_version, l.source_leaf, l.kind
+ORDER BY l.node_id, l.node_version, CASE WHEN l.depth >= 0 THEN $2 ELSE '' END, l.kind
 ON CONFLICT (claim_type, task_id, node_id, node_version, source_leaf) DO NOTHING
 "#;
 
