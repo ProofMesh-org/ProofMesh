@@ -148,6 +148,7 @@ mod tests {
 mod account;
 pub mod assembly;
 pub mod checkpoint;
+mod compute_permit;
 pub mod error_boundary;
 pub mod event_stream;
 mod external_verifier;
@@ -164,6 +165,7 @@ mod replan_budget;
 pub mod runtime_meta;
 pub use account::*;
 pub use checkpoint::*;
+pub use compute_permit::*;
 pub use error_boundary::*;
 pub use external_verifier::*;
 pub use metrics::*;

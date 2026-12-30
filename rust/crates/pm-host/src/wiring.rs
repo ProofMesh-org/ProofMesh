@@ -778,6 +778,7 @@ struct WiredServices {
     planner: Option<Arc<dyn PlannerControlService>>,
     settings: Option<Arc<dyn SettingsControlService>>,
     multi_merge: Option<pm_service::verifier::MultiMergeService>,
+    formal_compute: Option<Arc<dyn pm_service::formal_compute::FormalComputeApi>>,
     background: BackgroundTasks,
 }
 

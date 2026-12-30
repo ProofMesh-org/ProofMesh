@@ -1,5 +1,5 @@
 //! Keep inconclusive proof probes separate from authoritative terminal faults.
-use super::ExternalVerifierBridge;
+use super::{ExternalVerifierBridge, VerifierRequestEnvelope};
 use pm_data::{DataError, ExternalVerifierRepository};
 use pm_domain::{DomainError, ExternalVerificationJobRecord, PublicVerificationJobRecord};
 use serde_json::json;
@@ -12,7 +12,7 @@ fn environment_fault(job: &ExternalVerificationJobRecord, message: &str) -> Stri
         "draft_only": job.operation == "verify_draft",
         "compiler_checked": false,
         "execution_class": "ENV_FAULT",
-        "retryable": true,
+        "retryable": !is_formal_pilot(job),
         "error": message,
     })
     .to_string()
@@ -26,11 +26,27 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         job: ExternalVerificationJobRecord,
         now: f64,
     ) -> Result<PublicVerificationJobRecord, DomainError> {
-        self.repo
-            .touch_external_job(&job.job_id, now)
+        if !job
+            .payload_meta
+            .as_ref()
+            .is_some_and(|m| m["router_notifications"] == true)
+        {
+            self.repo
+                .rotate_external_job(&job.job_id, now)
+                .await
+                .map_err(DataError::into_domain)?;
+            return Ok(job.to_public());
+        }
+        let current = self
+            .repo
+            .reconcile_unconfirmed_draft(&job, now)
             .await
-            .map_err(DataError::into_domain)?;
-        Ok(job.to_public())
+            .map_err(DataError::into_domain)?
+            .unwrap_or(job);
+        if !current.pending {
+            tracing::warn!(job_id = %current.job_id, "draft probe raced or retired; see reconciliation ledger");
+        }
+        Ok(current.to_public())
     }
 
     /// A 404, transport failure or invalid receipt cannot win a race against
@@ -105,4 +121,15 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         .to_string();
         self.complete_mcp_fault(job, &result, now).await
     }
+}
+
+fn is_formal_pilot(job: &ExternalVerificationJobRecord) -> bool {
+    job.operation == "submit_proof"
+        && serde_json::from_str::<VerifierRequestEnvelope>(&job.verifier_request_json).is_ok_and(
+            |request| {
+                request
+                    .request_id
+                    .starts_with(crate::verifier::client::formal::PREFIX)
+            },
+        )
 }

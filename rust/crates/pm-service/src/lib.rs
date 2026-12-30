@@ -6,6 +6,7 @@
 pub mod account;
 pub mod auth;
 pub mod dispatch;
+pub mod formal_compute;
 pub mod live;
 pub mod mcp;
 pub mod metrics;

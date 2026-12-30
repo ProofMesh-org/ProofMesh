@@ -1,6 +1,80 @@
 use super::*;
 
 #[tokio::test]
+async fn formal_dispatch_persists_binding_and_missing_decision_defers_both_verdicts() {
+    let pilot = crate::formal_compute::FormalComputeConfig {
+        project_id: "t-1".into(),
+        center_id: "center".into(),
+        worker_id: "canonical".into(),
+        reviewer_member: "Reviewer".into(),
+        reviewer_worker: "draft-123456789abc".into(),
+    };
+    let trusted = crate::verifier::TrustedVerifierConfig {
+        url: "http://127.0.0.1:8791".into(),
+        submit_token: "fixture-submit-token-00000000000000".into(),
+        receipt_key: "fixture-primary-receipt-key-00000000".into(),
+        fallback_receipt_keys: vec![],
+        pmev_receipt_keys: vec!["fixture-original-pmev-receipt-key-000".into()],
+        worker_id: "*".into(),
+        capability: "lean4:l1".into(),
+        environment_id: "lean436".into(),
+        required_modules: Default::default(),
+        same_host_plans: None,
+    };
+    for (enabled, channel, marked) in [
+        (false, VerifierChannel::Pmev, false),
+        (true, VerifierChannel::Default, false),
+        (true, VerifierChannel::Pmev, true),
+    ] {
+        let repo = MemRepo::default();
+        repo.0.lock().unwrap().leaf = Some(sample_leaf());
+        let api = FakeApi::new(
+            true,
+            Ok(TrustedJobStatus::Pending {
+                state: "queued".into(),
+            }),
+        );
+        let bridge = ExternalVerifierBridge::new(repo.clone(), api.clone())
+            .with_formal_compute(enabled.then_some(&pilot), Some(&trusted))
+            .unwrap();
+        let mut input = sample_dispatch("submit_proof", Some("sub"), &"a".repeat(64));
+        input.verifier_channel = channel;
+        let job = bridge.dispatch_mcp_proof(input).await.unwrap();
+        let sent = api.enqueued_payloads.lock().unwrap()[0].clone();
+        let stored = repo.0.lock().unwrap().jobs[&job.job_id].clone();
+        let payload: Value = serde_json::from_str(&stored.payload_json).unwrap();
+        assert_eq!(sent.request.request_id.starts_with("pmformal-"), marked);
+        assert_eq!(sent.request.delivery_id, job.job_id);
+        assert_eq!(
+            serde_json::to_string(&sent.request).unwrap(),
+            stored.verifier_request_json
+        );
+        assert_eq!(payload["formal_compute"].is_object(), marked);
+        if !marked {
+            continue;
+        }
+        assert_eq!(payload["formal_compute"]["worker_id"], "canonical");
+        assert!(!stored.payload_json.contains(&trusted.pmev_receipt_keys[0]));
+        let restarted = ExternalVerifierBridge::new(repo.clone(), api.clone());
+        for passed in [true, false] {
+            *api.trusted_status.lock().unwrap() = Ok(formal_result(passed));
+            assert!(
+                restarted
+                    .poll_mcp_job(&job.job_id, 105.0)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .pending
+            );
+        }
+        let state = repo.0.lock().unwrap();
+        assert_eq!(state.touched_jobs, vec![job.job_id.clone(), job.job_id]);
+        assert!(state.committed_nodes.is_empty());
+        assert_eq!(api.trusted_enqueues.lock().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
 async fn explicit_proof_charges_context_time_once_and_replays_before_admission() {
     let repo = MemRepo::default();
     let delay = Duration::from_millis(30);

@@ -2,13 +2,17 @@
 //! unified `ProofMesh-Verifier` (`pm-verifier-server`) integration.
 
 mod delivery;
+mod formal_compute;
 mod multi_merge;
 mod same_host;
+mod stats;
 mod trusted;
 
 pub(crate) use delivery::parse_delivery_verifiers;
+pub(crate) use formal_compute::parse_formal_compute;
 pub(crate) use multi_merge::parse_multi_merge_config;
 use pm_service::verifier::{client::is_valid_verifier_secret, ExternalVerifierConfig};
+pub(crate) use stats::parse_stats_pools;
 use std::time::Duration;
 use trusted::parse_trusted;
 
@@ -51,6 +55,39 @@ pub(crate) fn parse_external_verifier(
         trusted,
         reconcile_interval: Duration::from_millis(interval_ms),
     }))
+}
+
+pub(crate) fn parse_router_terminal_token(
+    lookup: &impl Fn(&str) -> Option<String>,
+    primary: Option<&ExternalVerifierConfig>,
+    deliveries: &[(String, ExternalVerifierConfig)],
+    quarantine: Option<&str>,
+) -> Result<Option<String>, String> {
+    let Some(token) = nonempty(lookup, "PM_VERIFY_ROUTER_TERMINAL_TOKEN") else {
+        return Ok(None);
+    };
+    let reused = primary
+        .into_iter()
+        .chain(deliveries.iter().map(|(_, cfg)| cfg))
+        .filter_map(|cfg| cfg.trusted.as_ref())
+        .any(|cfg| {
+            token == cfg.submit_token
+                || token == cfg.receipt_key
+                || cfg.pmev_receipt_keys.contains(&token)
+                || cfg.fallback_receipt_keys.contains(&token)
+        });
+    if primary.and_then(|cfg| cfg.trusted.as_ref()).is_none()
+        || !is_valid_verifier_secret(&token)
+        || token.starts_with("pmt_")
+        || quarantine == Some(token.as_str())
+        || reused
+    {
+        return Err(
+            "PM_VERIFY_ROUTER_TERMINAL_TOKEN requires a primary verifier and a distinct verifier secret"
+                .into(),
+        );
+    }
+    Ok(Some(token))
 }
 
 pub(crate) fn parse_verifier_quarantine_token(

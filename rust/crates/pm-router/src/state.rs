@@ -30,6 +30,7 @@ pub struct AppState {
     /// Shared secret authenticating loopback `POST /internal/verifiers/quarantine`
     /// notifications from the unified `pm-verifier-server`.
     pub(super) verifier_quarantine_token: Option<String>,
+    pub(super) formal_compute: Option<Arc<dyn pm_service::formal_compute::FormalComputeApi>>,
     /// Multi-file Lean 4 Lake merge export and receipt-settlement service.
     pub(super) multi_merge: Option<pm_service::verifier::MultiMergeService>,
 }
@@ -80,6 +81,7 @@ impl AppState {
             maintenance_gate: Arc::new(middleware::MaintenanceGate::new()),
             maintenance_admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             verifier_quarantine_token: None,
+            formal_compute: None,
             multi_merge: None,
         }
     }
@@ -91,6 +93,14 @@ impl AppState {
 
     pub fn verifier_quarantine_token(&self) -> Option<&str> {
         self.verifier_quarantine_token.as_deref()
+    }
+
+    pub fn with_formal_compute(
+        mut self,
+        service: Option<Arc<dyn pm_service::formal_compute::FormalComputeApi>>,
+    ) -> Self {
+        self.formal_compute = service;
+        self
     }
 
     pub fn with_multi_merge(

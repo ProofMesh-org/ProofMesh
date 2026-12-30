@@ -1,5 +1,9 @@
 #[derive(Clone)]
 struct RecordingTrustedApi {
+    routed: Arc<AtomicBool>,
+    notifications: Arc<Mutex<Vec<Value>>>,
+    lose_notification_ack: Arc<AtomicBool>,
+    confirmed_unsent: Arc<AtomicBool>,
     enqueued: Arc<Mutex<Vec<VerifierLeanPayload>>>,
     pmev_enqueued: Arc<Mutex<Vec<VerifierLeanPayload>>>,
     dag_enqueued: Arc<Mutex<Vec<VerifierDagPayload>>>,
@@ -16,6 +20,10 @@ struct RecordingTrustedApi {
 impl RecordingTrustedApi {
     fn new() -> Self {
         Self {
+            routed: Arc::new(AtomicBool::new(false)),
+            notifications: Arc::new(Mutex::new(Vec::new())),
+            lose_notification_ack: Arc::new(AtomicBool::new(false)),
+            confirmed_unsent: Arc::new(AtomicBool::new(false)),
             enqueued: Arc::new(Mutex::new(Vec::new())),
             pmev_enqueued: Arc::new(Mutex::new(Vec::new())),
             dag_enqueued: Arc::new(Mutex::new(Vec::new())),
@@ -59,6 +67,28 @@ impl RecordingTrustedApi {
 
 #[async_trait]
 impl ExternalVerifierApi for RecordingTrustedApi {
+    fn router_notifications(&self) -> bool {
+        self.routed.load(Ordering::SeqCst)
+    }
+
+    async fn record_router_terminal(
+        &self,
+        request: &VerifierRequestEnvelope,
+        status: &str,
+        late: bool,
+        refunded: bool,
+    ) -> Result<(), DomainError> {
+        self.notifications.lock().unwrap().push(json!({
+            "request": request, "status": status, "late": late, "refunded": refunded,
+        }));
+        if self.lose_notification_ack.load(Ordering::SeqCst) {
+            return Err(DomainError::ServiceUnavailable(
+                "lost notification ACK".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn trusted_scope(&self) -> Option<(&str, &str)> {
         Some(("lean4:l1", "env-test-1"))
     }
@@ -91,7 +121,10 @@ impl ExternalVerifierApi for RecordingTrustedApi {
                 true,
             ));
         }
-        if self.pmev_503_ambiguous_with_404_probe.load(Ordering::SeqCst) {
+        if self
+            .pmev_503_ambiguous_with_404_probe
+            .load(Ordering::SeqCst)
+        {
             return Err(pm_domain::format_pmev_unavailable_error(
                 "beta_lean upstream timed out",
                 false,
@@ -118,7 +151,10 @@ impl ExternalVerifierApi for RecordingTrustedApi {
                 true,
             ));
         }
-        if self.pmev_503_ambiguous_with_404_probe.load(Ordering::SeqCst) {
+        if self
+            .pmev_503_ambiguous_with_404_probe
+            .load(Ordering::SeqCst)
+        {
             return Err(pm_domain::format_pmev_unavailable_error(
                 "beta_dag upstream timed out",
                 false,
@@ -149,6 +185,9 @@ impl ExternalVerifierApi for RecordingTrustedApi {
         request: &VerifierRequestEnvelope,
     ) -> Result<TrustedJobStatus, DomainError> {
         self.poll_calls.fetch_add(1, Ordering::SeqCst);
+        if self.confirmed_unsent.load(Ordering::SeqCst) {
+            return Err(pm_domain::format_pmev_unavailable_error("unsent", true));
+        }
         if self.lost_ack.load(Ordering::SeqCst) {
             return Err(DomainError::ServiceUnavailable("status unavailable".into()));
         }

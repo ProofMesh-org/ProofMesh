@@ -1,4 +1,33 @@
 #[test]
+fn router_terminal_requires_dedicated_credentials_and_redacts_debug_output() {
+    let submit = "submit-secret-0123456789abcdef012345";
+    let callback = "quarantine-secret-0123456789abcdef012345";
+    let config = |token: &str| {
+        HostConfig::from_lookup(|key| match key {
+            "PROOFMESH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+            "PM_VERIFY_URL" => Some("http://127.0.0.1:8791".into()),
+            "PM_VERIFY_SUBMIT_TOKEN" => Some(submit.into()),
+            "PM_VERIFY_RECEIPT_KEY" => Some("receipt-secret-0123456789abcdef01234".into()),
+            "PM_VERIFY_WORKER_ID" => Some("worker-1".into()),
+            "PM_VERIFY_QUARANTINE_TOKEN" => Some(callback.into()),
+            "PM_VERIFY_ROUTER_TERMINAL_TOKEN" => Some(token.into()),
+            _ => None,
+        })
+    };
+    assert!(config("").unwrap().verifier_router_terminal_token.is_none());
+    for bad in [submit, callback, "short"] {
+        assert!(config(bad).is_err());
+    }
+    let token = "terminal-secret-0123456789abcdef012345";
+    let enabled = config(token).unwrap();
+    assert_eq!(
+        enabled.verifier_router_terminal_token.as_deref(),
+        Some(token)
+    );
+    assert!(!format!("{enabled:?}").contains(token));
+}
+
+#[test]
 fn external_verifier_config_defaults_off_and_fails_closed_on_partial_or_invalid_inputs() {
     // Default unset leaves external verifier disabled (migration 0026 behavior preserved).
     let minimal = HostConfig::from_lookup(|key| match key {

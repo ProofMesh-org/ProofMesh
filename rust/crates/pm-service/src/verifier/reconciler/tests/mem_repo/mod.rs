@@ -313,6 +313,44 @@ impl ExternalVerifierRepository for MemRepo {
         )
     }
 
+    // This fixture has no stored decisions. A pilot verdict must follow the
+    // same missing-decision path as PG on both settlement routes.
+    async fn complete_external_job_with_decision(
+        &self,
+        job_id: &str,
+        expected_request_json: &str,
+        result_json: &str,
+        refund_verify_attempt: bool,
+        receipt: Option<&Value>,
+        now: f64,
+    ) -> Result<Option<ExternalVerificationJobRecord>, DataError> {
+        if receipt.is_some() {
+            return Err(DataError::Conflict(pm_data::FORMAL_RECEIPT_MISMATCH.into()));
+        }
+        self.settle_job(
+            job_id,
+            expected_request_json,
+            result_json,
+            refund_verify_attempt,
+            now,
+        )
+    }
+
+    async fn commit_verified_proof_with_decision(
+        &self,
+        commit_req: &CommitVerifiedProofRequest,
+        job_id: &str,
+        submission_id: &str,
+        verifier_worker_id: Option<&str>,
+        receipt: Option<&Value>,
+        now: f64,
+    ) -> Result<ExternalVerificationJobRecord, DataError> {
+        if receipt.is_some() {
+            return Err(DataError::Conflict(pm_data::FORMAL_RECEIPT_MISMATCH.into()));
+        }
+        self.commit_proof(commit_req, job_id, submission_id, verifier_worker_id, now)
+    }
+
     async fn commit_verified_proof_and_complete_job(
         &self,
         commit_req: &CommitVerifiedProofRequest,

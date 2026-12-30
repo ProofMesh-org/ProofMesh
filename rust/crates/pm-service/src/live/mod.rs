@@ -130,6 +130,19 @@ impl<R, S> LiveService<R, S> {
         self
     }
 
+    /// Replace direct lane telemetry with one router summary. Retain all
+    /// original tokens in the live redaction list and leave dispatch untouched.
+    pub fn with_pmev_pool_stats(
+        mut self,
+        aliases: &std::collections::BTreeSet<String>,
+        pool_url: String,
+        token: String,
+    ) -> Self {
+        self.verifier_pool_trusted
+            .retain(|(url, _)| !aliases.contains(url));
+        self.with_trusted_verifier_stats(pool_url, token)
+    }
+
     pub fn verifier_pool_client(&self) -> Option<Arc<verifiers::ExternalVerifierPoolClient>> {
         self.verifier_pool.clone()
     }

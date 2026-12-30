@@ -1,5 +1,6 @@
 //! Status decoding, receipt authentication, and request binding.
 
+use super::formal;
 use super::{
     extract_peak_rss_mb_from_map, is_valid_verifier_identifier, ExhaustionReason, TrustedJobStatus,
     VerifierRequestEnvelope, SIGNING_DOMAIN,
@@ -58,6 +59,13 @@ pub fn verify_signed_status_with_pmev_keys(
             return Ok(TrustedJobStatus::Pending {
                 state: state.to_owned(),
             });
+        }
+        "exhausted" if expected_request.request_id.starts_with(formal::PREFIX) => {
+            // An unsigned timeout cannot stand in for the center's decision.
+            // Use the existing unconfirmed-proof and late-receipt path.
+            return Err(DomainError::ServiceUnavailable(
+                "formal compute ended without an authenticated decision".into(),
+            ));
         }
         "exhausted" if view["signed"].is_null() => {
             let attempts = view["attempts"]
@@ -151,6 +159,18 @@ pub fn verify_signed_status_with_pmev_keys(
     let receipt: Value = serde_json::from_str(payload).map_err(|_| {
         DomainError::Internal("external verifier signed payload is not JSON".into())
     })?;
+    if expected_request.request_id.starts_with(formal::PREFIX)
+        && (!formal::valid_decision(&receipt)
+            || !pmev_keys.iter().any(|key| {
+                !keys.contains(key)
+                    && formal::matches_signer(expected_request, &receipt, key)
+                    && verify_with(&[*key])
+            }))
+    {
+        return Err(DomainError::Internal(
+            "formal receipt signer or decision binding mismatch".into(),
+        ));
+    }
     let fields = expected_val
         .as_object()
         .ok_or_else(|| DomainError::Internal("expected request is not an object".into()))?;

@@ -288,6 +288,17 @@ pub(super) async fn demote_tokens_for_quarantined_worker(
         lock_member_pat(&mut tx, member_lower).await?;
     }
 
+    // A draft-only PAT has no trust bit to demote. Fence all its outstanding
+    // permits and prevent reissuance, including with a new PAT, under the same
+    // locks as the existing quarantine path.
+    sqlx::query(
+        "UPDATE github_members SET formal_quarantined = TRUE
+         WHERE LOWER(member_id) = ANY($1) AND NOT formal_quarantined",
+    )
+    .bind(&affected_vec)
+    .execute(&mut *tx)
+    .await?;
+
     // Phase 3: lock ALL `member_tokens` rows of affected members in `token_id ASC`
     // order and demote EVERY active `trusted_verifier` PAT to `draft_verifier`.
     let token_rows = sqlx::query(

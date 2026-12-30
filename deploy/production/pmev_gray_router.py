@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """ProofMesh PMEV verification router.
 
-All default jobs stay on PRIMARY_URL. Explicit PMEV single-file and DAG
+By default all jobs stay on PRIMARY_URL. Explicit PMEV single-file and DAG
 submissions are pinned to BETA_URL and BETA_DAG_URL respectively. Every
 writer must use the same SQLite file. Retain it across restarts, including
 when disabling new admissions. An uncertain send permits status queries
@@ -13,6 +13,11 @@ Host records. Quarantine unresolved IDs before admitting new work. Database
 guards cannot stop old code that sends first and only then records a route.
 Pin the direct upstreams to the reviewed PMV and PMEV enqueue protocols.
 Proxies must never synthesize verifier queue-capacity errors.
+
+ROUTER_AUTO_DRAFT=1 enables the bounded rollout in pmev_rollout.py.
+ROUTER_PUBLIC_L1=1 enables independently authorized, explicit trial jobs.
+Both require authenticated direct pool statistics. Keep the same journal,
+terminal credential and query endpoints when disabling new admissions.
 """
 
 from __future__ import annotations
@@ -34,7 +39,11 @@ import time
 import urllib.parse
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from pmev_pool import PoolReader
+    from pmev_rollout import Rollout
 
 LOG = logging.getLogger("pmev_gray_router")
 
@@ -68,8 +77,8 @@ def _env_first(*names: str, default: str = "") -> str:
 def _normalize_origin(raw: str) -> str:
     cleaned = raw.strip().rstrip("/")
     parsed = urllib.parse.urlsplit(cleaned)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        raise ValueError(f"invalid upstream URL: {raw!r}")
+    if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username is not None:
+        raise ValueError("invalid upstream origin")
     return f"{parsed.scheme}://{parsed.netloc}"
 
 
@@ -101,6 +110,21 @@ class RouterConfig:
     max_body_bytes: int = MAX_BODY_BYTES
     forward_timeout_secs: float = FORWARD_TIMEOUT_SECS
     retention_secs: float = DEFAULT_RETENTION_SECS
+    auto_draft: bool = False
+    public_l1: bool = False
+    pool_id: str = ""
+    terminal_token: str | None = None
+    primary_max_drafts: int = 0
+    primary_drafts_per_minute: int = 0
+    primary_queue_stop: int = 0
+
+    @property
+    def protect_primary(self) -> bool:
+        # Switching off the canary must not inadvertently remove the limits
+        # on the old fleet. Keep the three limits set during drain.
+        return self.auto_draft or any((
+            self.primary_max_drafts, self.primary_drafts_per_minute, self.primary_queue_stop,
+        ))
 
     @classmethod
     def from_env(cls) -> RouterConfig:
@@ -158,6 +182,13 @@ class RouterConfig:
             max_body_bytes=max_body,
             forward_timeout_secs=timeout,
             retention_secs=retention_secs,
+            auto_draft=_env_first("ROUTER_AUTO_DRAFT") == "1",
+            public_l1=_env_first("ROUTER_PUBLIC_L1") == "1",
+            pool_id=_env_first("ROUTER_PMEV_POOL_ID"),
+            terminal_token=_env_first("ROUTER_TERMINAL_TOKEN") or None,
+            primary_max_drafts=int(_env_first("ROUTER_PRIMARY_MAX_DRAFTS", default="0")),
+            primary_drafts_per_minute=int(_env_first("ROUTER_PRIMARY_DRAFTS_PER_MINUTE", default="0")),
+            primary_queue_stop=int(_env_first("ROUTER_PRIMARY_QUEUE_STOP", default="0")),
         )
 
 
@@ -166,6 +197,14 @@ class Route:
     backend: str
     binding: str | None  # Historical rows have no digest and are query-only.
     phase: str
+    origin: str | None = None
+    pool_id: str | None = None
+    envelope: str | None = None
+
+
+def _envelope_hash(request: dict[str, Any]) -> str:
+    encoded = json.dumps(request, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(encoded.encode()).hexdigest()
 
 
 class RouteStore:
@@ -227,6 +266,35 @@ class RouteStore:
                 self._conn.execute(
                     "ALTER TABLE beta_routes ADD COLUMN phase TEXT NOT NULL DEFAULT 'pending'"
                 )
+            for column, kind in (
+                ("origin", "TEXT"), ("pool_id", "TEXT"), ("envelope", "TEXT"),
+                ("lane", "TEXT"), ("environment", "TEXT"), ("primary_at", "REAL"),
+                ("terminal", "TEXT"), ("completed_at", "REAL"), ("uncertain", "INTEGER"),
+            ):
+                if column not in cols:
+                    self._conn.execute(f"ALTER TABLE beta_routes ADD COLUMN {column} {kind}")
+            for column in ("primary_at", "pool_id"):
+                self._conn.execute(
+                    f"CREATE INDEX IF NOT EXISTS idx_beta_routes_{column} ON beta_routes ({column})"
+                )
+            self._conn.execute(
+                """CREATE INDEX IF NOT EXISTS idx_beta_routes_samples
+                   ON beta_routes (pool_id,environment,lane,completed_at)"""
+            )
+            self._conn.execute(
+                """CREATE INDEX IF NOT EXISTS idx_beta_routes_open ON beta_routes (backend, lane)
+                   WHERE terminal IS NULL AND phase IN ('pending','accepted')"""
+            )
+            self._conn.execute(
+                """CREATE TABLE IF NOT EXISTS rollout_health (
+                   pool_id TEXT PRIMARY KEY, sample_ms INTEGER NOT NULL, healthy INTEGER NOT NULL)"""
+            )
+            self._conn.execute(
+                """CREATE TABLE IF NOT EXISTS rollout_stage (
+                   pool_id TEXT NOT NULL, environment TEXT NOT NULL, cohort TEXT NOT NULL,
+                   stage INTEGER NOT NULL, offers INTEGER NOT NULL, started_at REAL NOT NULL,
+                   PRIMARY KEY (pool_id, environment))"""
+            )
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_beta_routes_created_at ON beta_routes (created_at)"
             )
@@ -257,17 +325,17 @@ class RouteStore:
 
     def _read(self, request_id: str) -> Route | None:
         row = self._conn.execute(
-            "SELECT backend, binding, phase FROM beta_routes WHERE request_id = ?",
+            "SELECT backend, binding, phase, origin, pool_id, envelope FROM beta_routes WHERE request_id = ?",
             (request_id,),
         ).fetchone()
         if row is None:
             return None
-        backend, binding, phase = row
+        backend, binding, phase, origin, pool_id, envelope = row
         if backend == "beta":
             backend = BACKEND_BETA_LEAN
         if backend not in (BACKEND_PRIMARY, BACKEND_BETA_LEAN, BACKEND_BETA_DAG):
             raise sqlite3.DatabaseError("unrecognized route backend")
-        return Route(backend, binding, phase)
+        return Route(backend, binding, phase, origin, pool_id, envelope)
 
     def get(self, request_id: str) -> Route | None:
         with self._lock:
@@ -323,9 +391,12 @@ class RouteStore:
             ).rowcount == 1
 
     def claim(
-        self, request_id: str, binding: str, select_backend: Callable[[], str]
+        self, request_id: str, binding: str, request: dict[str, Any],
+        select_backend: Callable[[sqlite3.Connection, float], tuple[Route, str | None]],
     ) -> tuple[Route, bool]:
         """Commit the unique right to send before doing any network I/O."""
+        envelope = _envelope_hash(request)
+        environment = request.get("environment_id")
         with self._lock, self._conn:
             self._conn.execute("BEGIN IMMEDIATE")
             prior = self._read(request_id)
@@ -341,33 +412,111 @@ class RouteStore:
                         "UPDATE beta_routes SET phase = 'pending' WHERE request_id = ?",
                         (request_id,),
                     )
-                    return Route(BACKEND_PRIMARY, binding, "pending"), True
+                    return dataclasses.replace(prior, phase="pending"), True
                 return prior, False
-            route = Route(select_backend(), binding, "pending")
+            now = time.time()
+            route, lane = select_backend(self._conn, now)
+            primary_at = now if route.backend == BACKEND_PRIMARY and route.phase == "pending" and lane else None
             self._conn.execute(
-                """INSERT INTO beta_routes (request_id, backend, created_at, binding, phase)
-                   VALUES (?, ?, ?, ?, ?)""",
-                (request_id, route.backend, time.time(), binding, route.phase),
+                """INSERT INTO beta_routes
+                   (request_id, backend, created_at, binding, phase, origin, pool_id,
+                    envelope, lane, environment, primary_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (request_id, route.backend, now, binding, route.phase, route.origin,
+                 route.pool_id, envelope, lane,
+                 environment if isinstance(environment, str) else None, primary_at),
             )
-            return route, True
+            return route, route.phase == "pending"
 
-    def transition(self, request_id: str, owner: Route, *, phase: str) -> Route:
+    def transition(
+        self, request_id: str, owner: Route, *, phase: str,
+        primary: str | None = None, rollout: Rollout | None = None,
+    ) -> Route:
         """Only the original sender may finalize or transfer its pending claim."""
-        if phase == "fallback" and owner.backend == BACKEND_BETA_LEAN:
-            updated = Route(BACKEND_PRIMARY, owner.binding, "pending")
-        elif phase in ("accepted", "unsent", "retryable", "retryable_sync"):
-            updated = Route(owner.backend, owner.binding, phase)
-        else:
-            raise ValueError("invalid route transition")
-        with self._lock:
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            if phase == "fallback" and owner.backend == BACKEND_BETA_LEAN and primary:
+                now = time.time()
+                if rollout and not rollout.primary_room(self._conn, now):
+                    updated = dataclasses.replace(owner, phase="unsent")
+                else:
+                    updated = Route(BACKEND_PRIMARY, owner.binding, "pending", primary)
+                    self._conn.execute(
+                        "UPDATE beta_routes SET primary_at=?, lane='draft' WHERE request_id=?",
+                        (now, request_id),
+                    )
+            elif phase in ("accepted", "unsent", "retryable", "retryable_sync"):
+                updated = dataclasses.replace(owner, phase=phase)
+            else:
+                raise ValueError("invalid route transition")
             result = self._conn.execute(
-                """UPDATE beta_routes SET backend = ?, phase = ?
-                   WHERE request_id = ? AND binding = ? AND backend = ? AND phase = 'pending'""",
-                (updated.backend, updated.phase, request_id, owner.binding, owner.backend),
+                """UPDATE beta_routes SET backend=?, phase=?, origin=?, pool_id=?
+                   WHERE request_id=? AND binding=? AND backend=? AND phase='pending'
+                   AND (terminal IS NULL OR ?='accepted')""",
+                (updated.backend, updated.phase, updated.origin, updated.pool_id,
+                 request_id, owner.binding, owner.backend, phase),
             )
             if result.rowcount != 1:
                 raise sqlite3.DatabaseError("lost send claim")
         return updated
+
+    def _reset_pool(self, pool_id: str) -> None:
+        self._conn.execute("DELETE FROM rollout_stage WHERE pool_id=?", (pool_id,))
+        self._conn.execute(
+            """INSERT INTO rollout_health VALUES (?,?,0)
+               ON CONFLICT(pool_id) DO UPDATE SET healthy=0,
+                   sample_ms=MAX(sample_ms,excluded.sample_ms)""",
+            (pool_id, int(time.time() * 1000)),
+        )
+
+    def pause_pool(self, pool_id: str, *, stale_only: bool = False) -> None:
+        """Persist monitor outages even if no request arrived during the gap."""
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            if stale_only:
+                row = self._conn.execute(
+                    "SELECT sample_ms FROM rollout_health WHERE pool_id=?", (pool_id,),
+                ).fetchone()
+                if not row or row[0] >= int((time.time() - 30) * 1000):
+                    return
+            self._reset_pool(pool_id)
+
+    def _pause(self, request_id: str) -> None:
+        row = self._conn.execute(
+            """SELECT pool_id FROM beta_routes WHERE request_id=? AND lane='auto'
+               AND terminal IS NULL AND phase IN ('pending','accepted')""", (request_id,),
+        ).fetchone()
+        if row:
+            self._reset_pool(row[0])
+            self._conn.execute("UPDATE beta_routes SET uncertain=1 WHERE request_id=?", (request_id,))
+
+    def uncertain(self, request_id: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            self._pause(request_id)
+
+    def record_terminal(self, request_id: str, envelope: str, terminal: str) -> int:
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            row = self._conn.execute(
+                "SELECT phase, envelope, terminal, lane FROM beta_routes WHERE request_id=?",
+                (request_id,),
+            ).fetchone()
+            if row is None:
+                return 404
+            # Trial jobs use the Host's verified decision journal, not the
+            # draft completion channel. They never occupy a draft allowance.
+            if row[0] not in ("pending", "accepted") or row[1] != envelope or row[3] == "trial":
+                return 409
+            if row[2] is not None:
+                return 200 if row[2] == terminal else 409
+            if terminal not in ("passed", "failed"):
+                self._pause(request_id)
+            self._conn.execute(
+                """UPDATE beta_routes SET completed_at=?, terminal=? WHERE request_id=?""",
+                (time.time(), terminal, request_id),
+            )
+            return 200
 
     def close(self) -> None:
         with self._lock:
@@ -397,6 +546,8 @@ def forward_http(
     auth_header: str | None,
     timeout_secs: float,
     extra_req_headers: dict[str, str] | None = None,
+    max_response: int | None = None,
+    bounded_exchange: bool = False,
 ) -> UpstreamReply:
     parsed = urllib.parse.urlsplit(url)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
@@ -417,6 +568,7 @@ def forward_http(
         else http.client.HTTPConnection
     )
     conn = conn_cls(parsed.hostname, parsed.port, timeout=timeout_secs)
+    deadline = time.monotonic() + timeout_secs
     try:
         conn.connect()
     except (TimeoutError, socket.timeout, http.client.HTTPException, OSError) as exc:
@@ -427,10 +579,29 @@ def forward_http(
     target_path = parsed.path or "/"
     if parsed.query:
         target_path = f"{target_path}?{parsed.query}"
+    timer = None
+    if bounded_exchange and conn.sock is not None:
+        # http.client timeouts are per socket operation. A slow stream of
+        # bytes must not monopolize the small status-poll allowance.
+        transport = conn.sock
+
+        def interrupt_read() -> None:
+            try:
+                transport.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+        timer = threading.Timer(max(0.0, deadline - time.monotonic()), interrupt_read)
+        timer.daemon = True
+        timer.start()
     try:
         conn.request(method, target_path, body=body, headers=headers)
         resp = conn.getresponse()
-        resp_body = resp.read()
+        resp_body = resp.read() if max_response is None else resp.read(max_response + 1)
+        if bounded_exchange and time.monotonic() >= deadline:
+            raise UpstreamUnreachableError("exchange deadline", uncommitted=False)
+        if max_response is not None and len(resp_body) > max_response:
+            raise UpstreamUnreachableError("oversized response", uncommitted=False)
         # Never synthesize an upstream JSON type for a capacity response.
         ct = resp.getheader("Content-Type") or "application/octet-stream"
         forwarded_headers: dict[str, str] = {}
@@ -447,6 +618,8 @@ def forward_http(
         # Request bytes may already have been transmitted after `connect()`.
         raise UpstreamUnreachableError(str(exc), uncommitted=False) from exc
     finally:
+        if timer:
+            timer.cancel()
         conn.close()
 
 
@@ -491,6 +664,19 @@ def _json_object(body: bytes) -> dict[str, Any]:
     return parsed
 
 
+def _sealed_refusal(reply: UpstreamReply, request_id: str, pool_id: str, body: bytes) -> bool:
+    if reply.status != 503 or reply.content_type != "application/json":
+        return False
+    try:
+        answer = _json_object(reply.body)
+    except (ValueError, RecursionError):
+        return False
+    return answer.get("sealed") is True and answer == {
+        "error": "queue_capacity_exceeded", "request_id": request_id,
+        "pool_id": pool_id, "body_sha256": hashlib.sha256(body).hexdigest(), "sealed": True,
+    }
+
+
 def _binding(path: str, channel: str, payload: dict[str, Any], resume: bool) -> str:
     # Include fields outside the envelope but never store source or credentials.
     canonical = json.dumps(
@@ -501,6 +687,18 @@ def _binding(path: str, channel: str, payload: dict[str, Any], resume: bool) -> 
         allow_nan=False,
     ).encode("utf-8")
     return hashlib.sha256(canonical).hexdigest()
+
+
+def _is_small_l1(payload: dict[str, Any]) -> bool:
+    source = payload.get("source")
+    member = payload.get("submitter_member_id")
+    return (
+        payload["request"].get("bench_id") not in ("lean4-glue", "lean4-auto-close")
+        and payload.get("target_module") is None
+        and payload.get("required_modules", []) == []
+        and isinstance(source, str) and 0 < len(source.encode()) < 256 * 1024
+        and isinstance(member, str) and bool(re.fullmatch(r"[!-~]{1,64}", member))
+    )
 
 
 def _is_shared_draft(payload: dict[str, Any]) -> bool:
@@ -567,11 +765,37 @@ class PmevGrayRouterApp:
         store: RouteStore,
         *,
         admit_draft: Callable[[dict[str, Any]], bool] | None = None,
+        pools: PoolReader | None = None,
+        rollout: Rollout | None = None,
     ) -> None:
         self.config = config
         self.store = store
-        # The production entry point deliberately supplies no policy. A test
-        # policy must use a local snapshot only, without any blocking I/O.
+        self.pools = pools
+        self.rollout = rollout
+        self._admission_polls = threading.BoundedSemaphore(4)
+        if config.terminal_token and (
+            config.terminal_token in (
+                config.inbound_submit_token, config.primary_submit_token,
+                config.beta_submit_token, config.beta_dag_submit_token,
+            ) or (pools and pools.has_token(config.terminal_token))
+        ):
+            raise ValueError("terminal notifications require a separate credential")
+        if (pools or config.terminal_token) and not config.inbound_submit_token:
+            raise ValueError("pool statistics and terminal reporting require inbound authentication")
+        if config.auto_draft or config.public_l1:
+            if not (config.pool_id and pools and pools.has_origin(config.pool_id, config.beta_url)
+                    and config.inbound_submit_token and config.beta_submit_token):
+                raise ValueError("admission requires authenticated, pinned pool and beta origin")
+            if config.db_path == ":memory:":
+                raise ValueError("admission requires durable route storage")
+        if config.protect_primary:
+            if not (config.primary_submit_token and config.terminal_token and rollout
+                    and min(config.primary_max_drafts, config.primary_drafts_per_minute,
+                            config.primary_queue_stop) > 0):
+                raise ValueError("automatic draft routing requires primary limits and terminal reporting")
+        if bool(rollout) != config.protect_primary or (rollout and admit_draft):
+            raise ValueError("inconsistent draft admission configuration")
+        # Compatibility hook for the legacy transport tests only.
         self.admit_draft = admit_draft
 
     def _check_inbound_auth(self, incoming_auth: str | None) -> UpstreamReply | None:
@@ -608,6 +832,36 @@ class PmevGrayRouterApp:
             return self.config.beta_url
         return self.config.primary_url
 
+    def _terminal(self, incoming_auth: str | None, body: bytes) -> UpstreamReply:
+        token = self.config.terminal_token
+        if not token:
+            return _json_error_reply(404, "not_found")
+        if not hmac.compare_digest((incoming_auth or "").encode(), f"Bearer {token}".encode()):
+            return _json_error_reply(401, "unauthorized")
+        try:
+            item = _json_object(body)
+            request = item.get("request")
+            if not (
+                item.keys() == {"request_id", "request", "status", "late", "refunded"}
+                and isinstance(request, dict)
+                and isinstance(item["request_id"], str)
+                and item["request_id"] == request.get("request_id")
+                and item["status"] in ("passed", "failed", "error")
+                and type(item["late"]) is bool and type(item["refunded"]) is bool
+            ):
+                raise ValueError("invalid terminal notification")
+            terminal = ("late-" if item["late"] else "") + item["status"]
+            if item["refunded"]:
+                terminal += "-refunded"
+            status = self.store.record_terminal(item["request_id"], _envelope_hash(request), terminal)
+        except (ValueError, RecursionError):
+            return _json_error_reply(400, "invalid_terminal")
+        except sqlite3.Error:
+            return _json_error_reply(503, "route_store_unavailable")
+        if status != 200:
+            return _json_error_reply(status, "unknown_or_conflicting_terminal")
+        return UpstreamReply(200, json.dumps({"ok": True, "request_id": item["request_id"]}).encode())
+
     def handle(
         self,
         method: str,
@@ -624,9 +878,19 @@ class PmevGrayRouterApp:
                 return _json_error_reply(405, "method_not_allowed")
             return UpstreamReply(status=200, body=b'{"ok":true}')
 
+        if clean_path == "/v1/record_terminal" and method == "POST":
+            return self._terminal(incoming_auth, body)
+
         auth_err = self._check_inbound_auth(incoming_auth)
         if auth_err is not None:
             return auth_err
+
+        pool_path = re.fullmatch(r"/pools/([^/]+)/v1/stats", clean_path)
+        if pool_path and method == "GET" and self.pools:
+            stats = self.pools.stats(pool_path[1])
+            if stats is None:
+                return _json_error_reply(503, "pool_unavailable")
+            return UpstreamReply(200, json.dumps(stats, separators=(",", ":")).encode())
 
         if clean_path == "/v1/stats" and method == "GET":
             try:
@@ -713,14 +977,39 @@ class PmevGrayRouterApp:
         incoming_auth: str | None,
         *,
         explicit: bool = False,
+        origin: str | None = None,
+        owner_pool: str | None = None,
+        admission_pool: str | None = None,
+        status_timeout: float | None = None,
     ) -> UpstreamReply:
+        # The stored origin pins the route, but cannot authorize sending a
+        # fresh credential to an address removed from configuration.
+        auth = self._upstream_auth(backend, incoming_auth)
+        if origin and backend == BACKEND_BETA_LEAN and owner_pool and self.pools:
+            auth = self.pools.auth_header(owner_pool, origin)
+            if auth is None:
+                raise UpstreamUnreachableError("retired route origin", uncommitted=True)
+        elif origin and (
+            origin != self._upstream_base_url(backend)
+            or (backend == BACKEND_BETA_LEAN and owner_pool and self.config.pool_id
+                and owner_pool != self.config.pool_id)
+        ):
+            raise UpstreamUnreachableError("retired route origin", uncommitted=True)
+        extra = {"X-ProofMesh-Verifier-Channel": "pmev"} if explicit else {}
+        if admission_pool:
+            path = "/v1/admit-lean"
+            extra["X-ProofMesh-Pool-Id"] = admission_pool
+            if explicit:
+                extra["X-ProofMesh-Public-L1"] = "1"
         return forward_http(
             method=method,
-            url=f"{self._upstream_base_url(backend)}{path}",
+            url=f"{origin or self._upstream_base_url(backend)}{path}",
             body=body,
-            auth_header=self._upstream_auth(backend, incoming_auth),
-            timeout_secs=self.config.forward_timeout_secs,
-            extra_req_headers={"X-ProofMesh-Verifier-Channel": "pmev"} if explicit else None,
+            auth_header=auth,
+            timeout_secs=status_timeout or self.config.forward_timeout_secs,
+            extra_req_headers=extra or None,
+            bounded_exchange=status_timeout is not None or admission_pool is not None,
+            max_response=262_144 if status_timeout is not None or admission_pool else None,
         )
 
     def _enqueue(
@@ -737,21 +1026,57 @@ class PmevGrayRouterApp:
     ) -> UpstreamReply:
         explicit = channel == "pmev"
         policy = self.admit_draft
+        request = parsed if path == "/v1/enqueue" else parsed["request"]
+        draft = not explicit and request.get("capability") == "lean4:l1-draft"
+        trial = request_id.startswith("pmformal-")
         eligible = (
             path == "/v1/enqueue-lean"
-            and not explicit
-            and policy is not None
+            and draft
+            and (policy is not None or (self.config.auto_draft and _is_small_l1(parsed)))
             and _is_shared_draft(parsed)
         )
+        pool = self.config.pool_id
+        sample = self.pools.snapshot(pool) if self.pools and (eligible or trial) else None
+        if sample and sample.get("l1_environment") != request.get("environment_id"):
+            eligible, sample = False, None
+        trial_shape = trial and path == "/v1/enqueue-lean" and _is_small_l1(parsed)
 
-        def select_backend() -> str:
-            if path == "/v1/enqueue-dag":
-                return BACKEND_BETA_DAG
-            if explicit or (eligible and policy is not None and policy(parsed) is True):
-                return BACKEND_BETA_LEAN
-            return BACKEND_PRIMARY
+        def select_backend(db: sqlite3.Connection, now: float) -> tuple[Route, str | None]:
+            backend, lane, owner_pool, phase = BACKEND_PRIMARY, None, None, "pending"
+            if trial:
+                backend, owner_pool, lane = BACKEND_BETA_LEAN, pool, "trial"
+                if not (
+                    self.config.public_l1 and explicit and trial_shape
+                    and re.fullmatch(r"pmformal-[0-9a-f]{64}", request_id)
+                    and request.get("capability") == "lean4:l1"
+                    and parsed.get("allow_sorry", False) is False
+                    and sample and sample["pool_id"] == pool
+                    and sample["as_of_ms"] <= now * 1000 < sample["valid_until_ms"]
+                    and sample["review_ready"] and sample["shared_free"] > 0
+                    and sample["formal_compute"]["free"] > 0
+                    and sample["formal_compute"]["members"] > 0
+                ):
+                    phase = "unsent"
+            elif path == "/v1/enqueue-dag":
+                backend = BACKEND_BETA_DAG
+            elif explicit or (eligible and policy is not None and policy(parsed) is True):
+                backend = BACKEND_BETA_LEAN
+            elif draft and self.config.terminal_token:
+                # Auto-close probes are synchronous and have no PG job or
+                # settlement outbox. Charge the minute limit only.
+                lane = "probe" if request.get("bench_id") == "lean4-auto-close" else "draft"
+                if self.rollout:
+                    if eligible:
+                        lane = self.rollout.choose(db, now, request["environment_id"], sample)
+                        owner_pool = pool
+                    if lane == "auto":
+                        backend = BACKEND_BETA_LEAN
+                    elif not self.rollout.primary_room(db, now):
+                        phase = "unsent"
+            origin = self._upstream_base_url(backend)
+            return Route(backend, binding, phase, origin, owner_pool), lane
 
-        route, claimed = self.store.claim(request_id, binding, select_backend)
+        route, claimed = self.store.claim(request_id, binding, request, select_backend)
         if not claimed:
             if route.binding is None:
                 return _unavailable(route.backend, request_id)
@@ -763,18 +1088,28 @@ class PmevGrayRouterApp:
             return _unavailable(route.backend, request_id, unsent=route.phase == "unsent")
 
         while True:
+            admission = route.pool_id if route.backend == BACKEND_BETA_LEAN else None
             try:
                 reply = self._forward(
-                    route.backend, "POST", path, body, incoming_auth, explicit=explicit
+                    route.backend, "POST", path, body, incoming_auth, explicit=explicit,
+                    origin=route.origin, admission_pool=admission,
                 )
             except UpstreamUnreachableError as exc:
+                if admission and not trial:
+                    self.store.uncertain(request_id)
                 if not exc.uncommitted:
                     return _unavailable(route.backend, request_id)
             else:
                 # PMEV's insert_job checks capacity inside its write
                 # transaction before insertion, including on the DAG lane.
                 # Accept only the exact direct ApiError::CAPACITY response.
-                if not (
+                if admission:
+                    if not _sealed_refusal(reply, request_id, admission, body):
+                        if reply.status not in (200, 201, 202):
+                            self.store.uncertain(request_id)
+                            return _unavailable(route.backend, request_id)
+                        break
+                elif not (
                     route.backend in (BACKEND_BETA_LEAN, BACKEND_BETA_DAG)
                     and reply.status == 503
                     and reply.content_type == "application/json"
@@ -785,7 +1120,10 @@ class PmevGrayRouterApp:
             # Either the connection failed before sending any bytes or
             # PMEV confirmed that it did not insert this request.
             if eligible and route.backend == BACKEND_BETA_LEAN:
-                route = self.store.transition(request_id, route, phase="fallback")
+                route = self.store.transition(request_id, route, phase="fallback",
+                                              primary=self.config.primary_url, rollout=self.rollout)
+                if route.phase == "unsent":
+                    return _unavailable(route.backend, request_id, unsent=True)
                 continue
             if resume and route.backend == BACKEND_PRIMARY:
                 self.store.transition(request_id, route, phase="retryable_sync")
@@ -793,7 +1131,6 @@ class PmevGrayRouterApp:
             # Delivery reconciliation reuses a deterministic ID. Leave
             # that binding retryable only on its original primary lane.
             # Never advertise a refundable terminal failure for this ID.
-            request = parsed if path == "/v1/enqueue" else parsed["request"]
             if (
                 route.backend == BACKEND_PRIMARY
                 and re.fullmatch(r"v4-[0-9a-f]{48}", request_id)
@@ -823,15 +1160,22 @@ class PmevGrayRouterApp:
                     return _unavailable(route.backend, request_id, unsent=True)
                 return _unavailable(route.backend, request_id)
         if 400 <= reply.status < 500:
+            # The Host cancels these direct PMV input rejections before it
+            # creates a terminal outbox item. They cannot occupy a draft
+            # execution slot, but still count against the minute budget.
+            if draft and route.backend == BACKEND_PRIMARY and reply.status in (400, 413, 422):
+                self.store.transition(request_id, route, phase="unsent")
             return reply
         if reply.status in (200, 201, 202):
             try:
                 ack = _json_object(reply.body)
             except (ValueError, RecursionError):
-                return _unavailable(route.backend, request_id)
+                ack = {}
             if ack.get("request_id") == request_id and ack.get("status") in ("enqueued", "replayed"):
                 self.store.transition(request_id, route, phase="accepted")
                 return reply
+        if admission:
+            self.store.uncertain(request_id)
         return _unavailable(route.backend, request_id)
 
     def _handle_status(
@@ -849,10 +1193,19 @@ class PmevGrayRouterApp:
         # Pre-upgrade primary jobs had no registry entry. Preserve their
         # read-only lookup path. A recorded owner always takes precedence.
         backend = route.backend if route else BACKEND_PRIMARY
+        limited = bool(route and route.pool_id and backend == BACKEND_BETA_LEAN)
+        if limited and not self._admission_polls.acquire(blocking=False):
+            return _unavailable(backend, request_id)
         try:
-            reply = self._forward(backend, "POST", "/v1/status", body, incoming_auth)
+            reply = self._forward(backend, "POST", "/v1/status", body, incoming_auth,
+                                  origin=route.origin if route else None,
+                                  owner_pool=route.pool_id if route else None,
+                                  status_timeout=min(2, self.config.forward_timeout_secs) if limited else None)
         except UpstreamUnreachableError:
             reply = _unavailable(backend, request_id)
+        finally:
+            if limited:
+                self._admission_polls.release()
         if probe is not None:
             if reply.status == 200:
                 # Only bind a historical primary job to its own ID. Full
@@ -872,6 +1225,18 @@ class PmevGrayRouterApp:
                 return _unavailable(backend, request_id)
             if reply.status == 404:
                 return reply
+        if limited and route:
+            try:
+                view = _json_object(reply.body) if reply.status == 200 else {}
+                if not (
+                    isinstance(view.get("request"), dict)
+                    and _envelope_hash(view["request"]) == route.envelope
+                    and view.get("state") in ("queued", "leased", "completed", "exhausted")
+                ):
+                    raise ValueError("unconfirmed admission status")
+            except (ValueError, RecursionError):
+                self.store.uncertain(request_id)
+                return _unavailable(backend, request_id)
         if reply.status >= 500 or reply.status == 404:
             # A missing or unreachable status cannot prove non-acceptance.
             return _unavailable(backend, request_id)
@@ -881,6 +1246,7 @@ class PmevGrayRouterApp:
 class PmevGrayHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
+    request_queue_size = 128
 
     def __init__(self, server_address: tuple[str, int], app: PmevGrayRouterApp) -> None:
         self.app = app
@@ -980,7 +1346,35 @@ def main(argv: list[str] | None = None) -> int:
     )
     config = RouterConfig.from_env()
     store = RouteStore(config.db_path, retention_secs=config.retention_secs)
-    app = PmevGrayRouterApp(config, store)
+    pools = pressure = rollout = None
+    def pause() -> None:
+        store.pause_pool(config.pool_id)
+
+    on_failure = pause if config.auto_draft else None
+    if config.auto_draft:
+        store.pause_pool(config.pool_id, stale_only=True)
+    if _env_first("ROUTER_PMEV_POOLS"):
+        from pmev_pool import PoolReader
+        pools = PoolReader.from_env(on_failure=on_failure)
+    if config.protect_primary:
+        from pmev_rollout import PrimaryPressure, Rollout
+
+        def read_queue() -> int:
+            try:
+                reply = forward_http(
+                    "GET", config.primary_url + "/v1/stats", None,
+                    f"Bearer {config.primary_submit_token}", 0.75, max_response=1_048_576,
+                    bounded_exchange=True,
+                )
+            except UpstreamUnreachableError as exc:
+                raise OSError("primary unavailable") from exc
+            if reply.status != 200:
+                raise ValueError("primary stats unavailable")
+            return _json_object(reply.body).get("queued_jobs")
+
+        pressure = PrimaryPressure(read_queue, config.primary_queue_stop, on_failure=on_failure)
+        rollout = Rollout(config, pressure)
+    app = PmevGrayRouterApp(config, store, pools=pools, rollout=rollout)
     server = PmevGrayHTTPServer((config.bind_host, config.bind_port), app)
     LOG.info(
         "pmev_gray_router listening on %s:%d (primary=%s, beta=%s, beta_dag=%s, max_body=%d, timeout=%.1fs)",
@@ -998,6 +1392,10 @@ def main(argv: list[str] | None = None) -> int:
         LOG.info("shutting down pmev_gray_router")
     finally:
         server.server_close()
+        if pressure:
+            pressure.close()
+        if pools:
+            pools.close()
         store.close()
     return 0
 
