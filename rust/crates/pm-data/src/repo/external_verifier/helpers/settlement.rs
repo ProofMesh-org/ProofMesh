@@ -113,7 +113,7 @@ pub(in crate::repo::external_verifier) async fn settle_decomposition(
     existing: &ExternalVerificationJobRecord,
     sp: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     settlement_time: impl FnOnce() -> f64,
-) -> Result<pm_domain::CommitDecompositionOutcome, DataError> {
+) -> Result<(pm_domain::CommitDecompositionOutcome, f64), DataError> {
     use crate::repo::nodes::{
         execute_commit_decomposition_in_tx, execute_commit_verified_proof_in_tx, insert_receipt,
         ReceiptKey,
@@ -165,7 +165,7 @@ pub(in crate::repo::external_verifier) async fn settle_decomposition(
         request_digest: None,
         now: commit_req.now,
     };
-    let proof =
+    let (proof, settled_at) =
         execute_commit_verified_proof_in_tx(repo, &proof_req, sp, None, settlement_time, false)
             .await?;
     let outcome = CommitDecompositionOutcome {
@@ -196,5 +196,5 @@ pub(in crate::repo::external_verifier) async fn settle_decomposition(
         };
         insert_receipt(sp, &receipt_key, digest, &encoded).await?;
     }
-    Ok(outcome)
+    Ok((outcome, settled_at))
 }
