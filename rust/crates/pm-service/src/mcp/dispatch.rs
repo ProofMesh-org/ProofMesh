@@ -241,6 +241,25 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                         "sanitized MCP tool error"
                     );
                 }
+                if let DomainError::TooManyRequests(message) = &err {
+                    if let Some(rest) = message.strip_prefix(pm_domain::PMEV_INFLIGHT_LIMIT_CODE) {
+                        let detail = rest.trim_start_matches(':').trim();
+                        return tool_ok(
+                            rpc_id,
+                            &json!({
+                                "ok": false,
+                                "error": pm_domain::PMEV_INFLIGHT_LIMIT_CODE,
+                                "error_code": pm_domain::PMEV_INFLIGHT_LIMIT_CODE,
+                                "retryable": true,
+                                "message": if detail.is_empty() {
+                                    pm_domain::PMEV_INFLIGHT_LIMIT_CODE
+                                } else {
+                                    detail
+                                },
+                            }),
+                        );
+                    }
+                }
                 if let DomainError::Conflict(message) = &err {
                     if message.starts_with("LEASE_LIMIT_REACHED")
                         || message.starts_with("INSTANCE_BUSY")

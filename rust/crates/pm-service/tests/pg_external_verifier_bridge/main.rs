@@ -14,7 +14,7 @@ use pm_service::auth::AuthContext;
 use pm_service::mcp::{submission_payload_digest, McpConfig, McpOutcome, McpService, McpSession};
 use pm_service::verifier::{
     ExternalVerifierApi, ExternalVerifierBridge, ExternalVerifierRuntime, McpProofDispatchInput,
-    TrustedJobStatus, VerifierLeanPayload, VerifierRequestEnvelope,
+    TrustedJobStatus, VerifierDagPayload, VerifierLeanPayload, VerifierRequestEnvelope,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -35,3 +35,4 @@ include!("mcp_helpers.rs");
 include!("proof_leases.rs");
 include!("submission_replay.rs");
 include!("draft_verification.rs");
+include!("pmev_grayscale.rs");

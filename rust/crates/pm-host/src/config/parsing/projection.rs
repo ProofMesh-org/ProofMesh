@@ -130,6 +130,14 @@ impl fmt::Debug for HostConfig {
                 "max_active_leases_per_planner",
                 &self.max_active_leases_per_planner,
             )
+            .field(
+                "pmev_max_member_large_inflight",
+                &self.pmev_max_member_large_inflight,
+            )
+            .field(
+                "pmev_max_global_dag_inflight",
+                &self.pmev_max_global_dag_inflight,
+            )
             .field("planner_can_create_tasks", &self.planner_can_create_tasks)
             .field("external_verifier", &self.external_verifier)
             .field("delivery_verifiers", &self.delivery_verifiers)

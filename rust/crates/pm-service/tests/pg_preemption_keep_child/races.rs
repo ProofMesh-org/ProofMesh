@@ -114,6 +114,7 @@ async fn transfer_and_verifier_settlement_have_exactly_one_winner() {
                 verifier_request_json: "{}".into(),
                 lease_ttl_seconds: 1800.,
                 now: REQUEST + 1.,
+                ..Default::default()
             })
             .await
             .unwrap()

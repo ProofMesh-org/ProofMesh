@@ -99,6 +99,7 @@ mod tests {
                 submit_token: "submit-secret-0123456789abcdef012345".into(),
                 receipt_key: key.into(),
                 fallback_receipt_keys: vec![],
+                pmev_receipt_keys: vec![],
                 worker_id: "runner-1".into(),
                 capability: "sample:holdout-check".into(),
                 environment_id: "sample-env-1".into(),

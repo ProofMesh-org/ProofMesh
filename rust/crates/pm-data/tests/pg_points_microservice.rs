@@ -345,6 +345,7 @@ async fn pg_points_partial_auto_close_decomposition_enqueues_decomp_accepted() {
             verifier_request_json: req_json.clone(),
             lease_ttl_seconds: 600.0,
             now,
+            ..Default::default()
         })
         .await
         .unwrap();

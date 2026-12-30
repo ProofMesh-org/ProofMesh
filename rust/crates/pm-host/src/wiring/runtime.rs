@@ -65,7 +65,11 @@ async fn build_with_github(
             let channel = queue_channel_for_schema(config.pg_schema.as_deref());
             let repositories = PgRepositories::new(pool.clone())
                 .with_notify_channel(channel)
-                .with_lease_reclaim_cooldown(config.lease_reclaim_cooldown_secs);
+                .with_lease_reclaim_cooldown(config.lease_reclaim_cooldown_secs)
+                .with_pmev_inflight_limits(
+                    config.pmev_max_member_large_inflight,
+                    config.pmev_max_global_dag_inflight,
+                );
             let repositories = if config.points_service_url.is_some() {
                 repositories.with_points_startup_mode(config.scoring_mode.as_str())
             } else {

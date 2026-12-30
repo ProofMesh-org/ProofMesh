@@ -147,6 +147,7 @@ async fn reserve_job(
             verifier_request_json: "{}".into(),
             lease_ttl_seconds: 1500.0,
             now: NOW,
+            ..Default::default()
         })
         .await
         .expect("reserve external job succeeds");

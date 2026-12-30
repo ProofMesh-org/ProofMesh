@@ -44,6 +44,7 @@ pub(super) struct RecordedHttpRequest {
     pub(super) method: String,
     pub(super) path: String,
     pub(super) auth: Option<String>,
+    pub(super) verifier_channel: Option<String>,
     pub(super) body: String,
 }
 
@@ -84,6 +85,7 @@ pub(super) fn spawn_scripted_http_server(
             let path = parts.next().unwrap().to_owned();
             let mut content_length = 0usize;
             let mut auth = None;
+            let mut verifier_channel = None;
             for line in lines {
                 if let Some((k, v)) = line.split_once(':') {
                     let k_low = k.trim().to_ascii_lowercase();
@@ -91,6 +93,8 @@ pub(super) fn spawn_scripted_http_server(
                         content_length = v.trim().parse().unwrap_or(0);
                     } else if k_low == "authorization" {
                         auth = Some(v.trim().to_owned());
+                    } else if k_low == "x-proofmesh-verifier-channel" {
+                        verifier_channel = Some(v.trim().to_owned());
                     }
                 }
             }
@@ -105,6 +109,7 @@ pub(super) fn spawn_scripted_http_server(
                 method,
                 path,
                 auth,
+                verifier_channel,
                 body,
             });
 

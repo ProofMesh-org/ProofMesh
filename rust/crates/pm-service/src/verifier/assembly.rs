@@ -16,24 +16,27 @@ mod glue;
 mod leaf;
 mod merge;
 pub mod multi_file;
+pub mod pmev_dag;
 mod v4_glue;
 mod v4_leaf;
 
 use crate::mcp::skeleton::{
-    check_child_statement_attributes, check_multi_file_fragment, check_scoped_fragment,
-    mask_lean_comments_and_strings, validate_module_names, visible_lean_source,
+    check_child_statement_attributes, check_multi_file_fragment, check_pmev_single_file_fragment,
+    check_scoped_fragment, contains_placeholder_token, mask_lean_comments_and_strings,
+    validate_module_names, visible_lean_source,
 };
 use pm_domain::{
     ChildNodeSpec, DecompositionVerificationContext, DomainError, LeafDependencyStatement,
-    LeafVerificationContext,
+    LeafVerificationContext, VerifierChannel,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
 pub use glue::assemble_glue_obligation;
-pub use leaf::assemble_leaf_obligation;
+pub use leaf::{assemble_leaf_obligation, assemble_leaf_obligation_for_channel};
 pub use merge::{assemble_closure, assemble_task, MERGED_PROOF_TOO_LARGE};
+pub use pmev_dag::{package_pmev_dag_modules, PackagedPmevDag};
 pub use v4_glue::assemble_v4_glue_delivery;
 pub(super) use v4_leaf::assemble_frozen_leaf;
 pub use v4_leaf::assemble_v4_lean_delivery;

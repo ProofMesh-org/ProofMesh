@@ -20,9 +20,9 @@ use pm_domain::{
 use serde_json::Value;
 
 pub use client::{
-    ExternalVerifierApi, ExternalVerifierConfig, HttpExternalVerifier, SameHostPlanConfig,
-    TrustedJobStatus, TrustedVerifierConfig, VerifierLeanPayload, VerifierRequestEnvelope,
-    VerifierRunnerPayload,
+    verify_signed_status_with_pmev_keys, ExternalVerifierApi, ExternalVerifierConfig,
+    HttpExternalVerifier, SameHostPlanConfig, TrustedJobStatus, TrustedVerifierConfig,
+    VerifierDagPayload, VerifierLeanPayload, VerifierRequestEnvelope, VerifierRunnerPayload,
 };
 pub use multi_merge::{
     sign_multi_merge_receipt, verify_multi_merge_receipt, MultiMergeConfig, MultiMergeService,
@@ -35,6 +35,10 @@ pub(crate) const LEAN4_BENCH_ID: &str = "lean4-proof";
 
 pub(crate) fn is_lean_l1_capability(capability: &str) -> bool {
     matches!(capability, "lean4:l1" | "lean4:l1-glue")
+}
+
+pub(crate) fn is_lean_verified_proof_capability(capability: &str) -> bool {
+    is_lean_l1_capability(capability) || capability == pm_domain::PMEV_DAG_L2_CAPABILITY
 }
 
 pub(crate) fn verification_error_code(execution_class: Option<&str>) -> &'static str {
@@ -56,6 +60,8 @@ pub struct McpProofDispatchInput {
     pub proof_body: String,
     pub helpers: String,
     pub imports: Option<Vec<String>>,
+    pub verifier_channel: pm_domain::VerifierChannel,
+    pub modules: Option<Vec<pm_domain::PmevRawModuleInput>>,
     pub agent_id: String,
     pub member_id: String,
     pub authenticated_member: Option<String>,

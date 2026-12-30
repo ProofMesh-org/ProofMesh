@@ -1,5 +1,6 @@
 use super::*;
 use pm_domain::{SubmissionExternalJobSnapshot, SubmissionReceiptKey};
+use sha2::{Digest, Sha256};
 
 pub(super) fn job_readable(
     session: &McpSession,
@@ -303,6 +304,8 @@ pub struct ProofDeliveryCommand {
     pub proof_body: String,
     pub helpers: String,
     pub imports: Option<Vec<String>>,
+    pub verifier_channel: pm_domain::VerifierChannel,
+    pub modules: Option<Vec<pm_domain::PmevRawModuleInput>>,
     pub auto_narrow_init: bool,
     pub agent_id: Option<String>,
     pub lease_epoch: Option<i32>,
@@ -320,7 +323,52 @@ pub(super) fn decode_proof_delivery_command(
     args: &Value,
 ) -> Result<ProofDeliveryCommand, NativeToolError> {
     let node_id = required_str(args, "node_id")?.to_string();
-    let proof_body = required_str(args, "proof_body")?.to_string();
+    let has_modules_field = args.get("modules").is_some_and(|v| !v.is_null());
+    let raw_channel = match args.get("verifier_channel") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.trim()),
+        Some(_) => {
+            return Err(
+                DomainError::BadRequest("verifier_channel must be a string".into()).into(),
+            );
+        }
+    };
+    let verifier_channel =
+        pm_domain::VerifierChannel::parse_optional(raw_channel, has_modules_field)?;
+    let modules = if has_modules_field {
+        let arr = args
+            .get("modules")
+            .and_then(Value::as_array)
+            .ok_or_else(|| DomainError::BadRequest("modules must be an array".into()))?;
+        if arr.is_empty() || arr.len() > pm_domain::MAX_PMEV_DAG_MODULES {
+            return Err(DomainError::BadRequest(format!(
+                "modules must contain between 1 and {} entries",
+                pm_domain::MAX_PMEV_DAG_MODULES
+            ))
+            .into());
+        }
+        let mut parsed_modules = Vec::with_capacity(arr.len());
+        for (idx, item) in arr.iter().enumerate() {
+            let parsed: pm_domain::PmevRawModuleInput = serde_json::from_value(item.clone())
+                .map_err(|err| {
+                    DomainError::BadRequest(format!("invalid modules[{idx}] entry: {err}"))
+                })?;
+            parsed_modules.push(parsed);
+        }
+        Some(parsed_modules)
+    } else {
+        None
+    };
+
+    let proof_body = if modules.is_some() {
+        match args.get("proof_body") {
+            None | Some(Value::Null) => String::new(),
+            Some(Value::String(s)) => s.clone(),
+            Some(_) => return Err((-32602, "proof_body must be a string".into()).into()),
+        }
+    } else {
+        required_str(args, "proof_body")?.to_string()
+    };
     let helpers = optional_str(args, "helpers").unwrap_or("").to_string();
     let imports = if args.get("imports").is_some_and(|v| !v.is_null()) {
         Some(optional_str_list(args, "imports")?)
@@ -328,9 +376,13 @@ pub(super) fn decode_proof_delivery_command(
         None
     };
     let auto_narrow_init = optional_bool(args, "auto_narrow_init")?.unwrap_or(false);
-    if auto_narrow_init && (operation != ProofDeliveryOperation::VerifyDraft || imports.is_some()) {
+    if auto_narrow_init
+        && (operation != ProofDeliveryOperation::VerifyDraft
+            || imports.is_some()
+            || modules.is_some())
+    {
         return Err(DomainError::BadRequest(
-            "auto_narrow_init requires a draft with imports omitted".into(),
+            "auto_narrow_init requires a single-file draft with imports omitted".into(),
         )
         .into());
     }
@@ -351,6 +403,8 @@ pub(super) fn decode_proof_delivery_command(
         proof_body,
         helpers,
         imports,
+        verifier_channel,
+        modules,
         auto_narrow_init,
         agent_id,
         lease_epoch,
@@ -429,6 +483,8 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             "output_tokens",
             "imports",
             "auto_narrow_init",
+            "verifier_channel",
+            "modules",
         ];
         if obj.keys().any(|k| !ALLOWED_KEYS.contains(&k.as_str())) {
             return Err(DomainError::BadRequest(
@@ -615,8 +671,22 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         cmd: ProofDeliveryCommand,
         clock: DispatchClock,
     ) -> Result<Value, NativeToolError> {
-        check_scoped_fragment(&cmd.proof_body, "proof_body", false)?;
-        check_scoped_fragment(&cmd.helpers, "helpers", true)?;
+        if cmd.modules.is_none() {
+            match cmd.verifier_channel {
+                pm_domain::VerifierChannel::Default => {
+                    check_scoped_fragment(&cmd.proof_body, "proof_body", false)?;
+                    check_scoped_fragment(&cmd.helpers, "helpers", true)?;
+                }
+                pm_domain::VerifierChannel::Pmev => {
+                    skeleton::check_pmev_single_file_fragment(
+                        &cmd.proof_body,
+                        "proof_body",
+                        false,
+                    )?;
+                    skeleton::check_pmev_single_file_fragment(&cmd.helpers, "helpers", true)?;
+                }
+            }
+        }
         let validated_imports = match cmd.imports {
             Some(ref list) => Some(validate_module_names(list)?),
             None => None,
@@ -638,23 +708,93 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             return Err(DomainError::BadRequest("token counts require submit_proof".into()).into());
         }
 
-        let mut payload = json!({
-            "proof_body": cmd.proof_body,
-            "helpers": cmd.helpers,
-        });
-        if let Some(ref imports) = validated_imports {
-            payload["imports"] = json!(imports);
-        }
-        if cmd.auto_narrow_init {
-            payload["auto_narrow_init"] = json!(true);
-        }
-        if cmd.operation == ProofDeliveryOperation::SubmitProof {
+        let tokens_triple = if cmd.operation == ProofDeliveryOperation::SubmitProof {
             let (inp, outp, tot) =
                 validate_token_usage(cmd.tokens_used, cmd.input_tokens, cmd.output_tokens)?;
-            payload["tokens"] = json!([inp, outp, tot]);
-        }
+            Some([inp, outp, tot])
+        } else {
+            None
+        };
 
-        let request_digest = submission_payload_digest(&payload);
+        let (payload, request_digest) = if let Some(ref raw_modules) = cmd.modules {
+            let mod_digests: Vec<Value> = raw_modules
+                .iter()
+                .map(|m| {
+                    let meta_bytes =
+                        serde_json::to_vec(&(&m.imports, &m.deps, &m.signatures)).unwrap_or_default();
+                    json!({
+                        "module_name": m.module_name,
+                        "path": m.path,
+                        "role": m.role,
+                        "code_sha256": hex::encode(Sha256::digest(m.code.as_bytes())),
+                        "code_bytes": m.code.len(),
+                        "meta_sha256": hex::encode(Sha256::digest(&meta_bytes)),
+                        "is_root": m.is_root,
+                    })
+                })
+                .collect();
+            let mut compact = json!({
+                "verifier_channel": "pmev",
+                "is_multifile": true,
+                "proof_body_sha256": hex::encode(Sha256::digest(cmd.proof_body.as_bytes())),
+                "helpers_sha256": hex::encode(Sha256::digest(cmd.helpers.as_bytes())),
+                "modules_digest": mod_digests,
+            });
+            if let Some(ref imports) = validated_imports {
+                compact["imports"] = json!(imports);
+            }
+            if let Some(toks) = tokens_triple {
+                compact["tokens"] = json!(toks);
+            }
+            let digest = submission_payload_digest(&compact);
+            (compact, digest)
+        } else if cmd.verifier_channel == pm_domain::VerifierChannel::Pmev {
+            let raw_len = cmd.proof_body.len().saturating_add(cmd.helpers.len());
+            let mut payload = if raw_len > 65_536 {
+                json!({
+                    "verifier_channel": "pmev",
+                    "proof_body_in_zst": true,
+                    "proof_body_sha256": hex::encode(Sha256::digest(cmd.proof_body.as_bytes())),
+                    "proof_body_bytes": cmd.proof_body.len(),
+                    "helpers_sha256": hex::encode(Sha256::digest(cmd.helpers.as_bytes())),
+                    "helpers_bytes": cmd.helpers.len(),
+                })
+            } else {
+                json!({
+                    "verifier_channel": "pmev",
+                    "proof_body": cmd.proof_body,
+                    "helpers": cmd.helpers,
+                })
+            };
+            if let Some(ref imports) = validated_imports {
+                payload["imports"] = json!(imports);
+            }
+            if cmd.auto_narrow_init {
+                payload["auto_narrow_init"] = json!(true);
+            }
+            if let Some(toks) = tokens_triple {
+                payload["tokens"] = json!(toks);
+            }
+            let digest = submission_payload_digest(&payload);
+            (payload, digest)
+        } else {
+            let mut payload = json!({
+                "proof_body": cmd.proof_body,
+                "helpers": cmd.helpers,
+            });
+            if let Some(ref imports) = validated_imports {
+                payload["imports"] = json!(imports);
+            }
+            if cmd.auto_narrow_init {
+                payload["auto_narrow_init"] = json!(true);
+            }
+            if let Some(toks) = tokens_triple {
+                payload["tokens"] = json!(toks);
+            }
+            let digest = submission_payload_digest(&payload);
+            (payload, digest)
+        };
+
         let (job, import_hint) = if let Some(verifier) = &self.config.external_verifier {
             verifier
                 .dispatch_mcp_proof_with_hints(
@@ -664,6 +804,8 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                         proof_body: cmd.proof_body,
                         helpers: cmd.helpers,
                         imports: validated_imports,
+                        verifier_channel: cmd.verifier_channel,
+                        modules: cmd.modules,
                         agent_id,
                         member_id,
                         authenticated_member: session.auth.member_id.clone(),

@@ -14,13 +14,16 @@ mod trusted;
 pub use merge::{MergeSweep, PENDING_POLL_MIN_INTERVAL as MERGE_POLL_MIN_INTERVAL};
 
 use super::{
+    assembly::package_pmev_dag_modules,
     client::{
-        extract_peak_rss_mb, is_same_host_plan_size_rejection, is_valid_verifier_identifier,
-        ExternalVerifierApi, TrustedJobStatus, VerifierLeanPayload, VerifierRequestEnvelope,
+        check_pmev_dag_body_size, check_pmev_lean_body_size, extract_peak_rss_mb,
+        is_same_host_plan_size_rejection, is_valid_verifier_identifier, ExternalVerifierApi,
+        TrustedJobStatus, VerifierDagPayload, VerifierLeanPayload, VerifierRequestEnvelope,
     },
     import_hints::assemble_with_hint,
-    is_lean_l1_capability, ExternalVerifierRuntime, McpDecompositionDispatchInput,
-    McpDecompositionOutcome, McpProofDispatchInput, ReplanGlueVerifyInput, ReplanGlueVerifyOutcome,
+    is_lean_l1_capability, is_lean_verified_proof_capability, ExternalVerifierRuntime,
+    McpDecompositionDispatchInput, McpDecompositionOutcome, McpProofDispatchInput,
+    ReplanGlueVerifyInput, ReplanGlueVerifyOutcome,
 };
 use crate::metrics::{ImportPath, ImportProfile, LeanImportMetrics};
 use async_trait::async_trait;
@@ -28,12 +31,63 @@ use pm_data::{DataError, ExternalVerifierRepository};
 use pm_domain::{
     CommitDecompositionRequest, CommitVerifiedProofRequest, CreateExternalVerificationJobRequest,
     DomainError, ExternalVerificationJobRecord, ImplicitSubmission, PublicVerificationJobRecord,
-    SubmissionReceiptKey,
+    SubmissionReceiptKey, VerifierChannel, MAX_DEFAULT_SINGLE_FILE_BYTES, PMEV_DAG_L2_CAPABILITY,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::io::Read;
 use std::sync::Arc;
 use std::time::Duration;
+
+const ZSTD_COMPRESSION_LEVEL: i32 = 3;
+const MAX_DECODED_ZST_PAYLOAD_BYTES: usize = 32 * 1024 * 1024;
+const INLINE_PROOF_JSON_THRESHOLD_BYTES: usize = 65_536;
+
+/// Ephemeral zstd-compressed payload stored in `external_verification_jobs.payload_zst`
+/// while `pending = TRUE` and wiped (`payload_zst = NULL`) atomically on settlement.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum PmevZstEnvelope {
+    SingleFile {
+        lean_payload: VerifierLeanPayload,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        commit_proof_body: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        commit_helpers: Option<String>,
+    },
+    Dag {
+        dag_payload: VerifierDagPayload,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        commit_proof_body: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        commit_helpers: Option<String>,
+    },
+}
+
+pub(crate) fn encode_pmev_zst(envelope: &PmevZstEnvelope) -> Result<Vec<u8>, DomainError> {
+    let raw = serde_json::to_vec(envelope)
+        .map_err(|e| DomainError::Internal(format!("serialize PMEV zst payload: {e}")))?;
+    zstd::encode_all(std::io::Cursor::new(raw), ZSTD_COMPRESSION_LEVEL)
+        .map_err(|e| DomainError::Internal(format!("compress PMEV zst payload: {e}")))
+}
+
+pub(crate) fn decode_pmev_zst(compressed: &[u8]) -> Result<PmevZstEnvelope, DomainError> {
+    let decoder = zstd::Decoder::new(std::io::Cursor::new(compressed))
+        .map_err(|e| DomainError::Internal(format!("init PMEV zst decoder: {e}")))?;
+    let mut limited = decoder.take((MAX_DECODED_ZST_PAYLOAD_BYTES + 1) as u64);
+    let mut out = Vec::new();
+    limited
+        .read_to_end(&mut out)
+        .map_err(|e| DomainError::Internal(format!("decompress PMEV zst payload: {e}")))?;
+    if out.len() > MAX_DECODED_ZST_PAYLOAD_BYTES {
+        return Err(DomainError::Internal(
+            "decompressed PMEV zst payload exceeded 32 MiB safety bound".into(),
+        ));
+    }
+    serde_json::from_slice(&out)
+        .map_err(|e| DomainError::Internal(format!("parse PMEV zst payload: {e}")))
+}
 
 // Allow the verifier HTTP call (15s timeout) to finish before crash recovery.
 const DISPATCH_TIMEOUT_SECS: f64 = 30.0;

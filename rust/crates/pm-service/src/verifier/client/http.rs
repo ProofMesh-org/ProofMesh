@@ -5,16 +5,18 @@ use super::plans::{
     write_same_host_lean_plan,
 };
 use super::{
-    check_lean_body_size, lean_enqueue_body, runner, verify_signed_status, ExternalVerifierApi,
-    ExternalVerifierConfig, HttpExternalVerifier, TrustedJobStatus, TrustedVerifierConfig,
+    check_lean_body_size, check_pmev_dag_body_size, check_pmev_lean_body_size, lean_enqueue_body,
+    runner, verify_signed_status_with_pmev_keys, ExternalVerifierApi, ExternalVerifierConfig,
+    HttpExternalVerifier, TrustedJobStatus, TrustedVerifierConfig, VerifierDagPayload,
     VerifierLeanPayload, VerifierRequestEnvelope, VerifierRunnerPayload,
 };
 use async_trait::async_trait;
-use pm_domain::DomainError;
+use pm_domain::{DomainError, VERIFIER_CHANNEL_HEADER};
 use serde_json::{json, Value};
 use std::{collections::BTreeSet, time::Duration};
 
 const MAX_RESPONSE_BYTES: usize = 262_144;
+const PMEV_LARGE_ENQUEUE_TIMEOUT: Duration = Duration::from_secs(50);
 
 impl HttpExternalVerifier {
     pub fn new(config: ExternalVerifierConfig) -> Result<Self, String> {
@@ -87,19 +89,34 @@ impl HttpExternalVerifier {
         bearer: &str,
         body: &Value,
     ) -> Result<(u16, Value), DomainError> {
+        self.post_json_with_options(url, bearer, body, None, None)
+            .await
+    }
+
+    async fn post_json_with_options(
+        &self,
+        url: &str,
+        bearer: &str,
+        body: &Value,
+        verifier_channel: Option<&str>,
+        timeout_override: Option<Duration>,
+    ) -> Result<(u16, Value), DomainError> {
         let encoded = serde_json::to_vec(body)
             .map_err(|err| DomainError::Internal(format!("serialize verifier payload: {err}")))?;
-        let resp = self
+        let mut req_builder = self
             .http
             .post(url)
             .bearer_auth(bearer)
-            .header("content-type", "application/json")
-            .body(encoded)
-            .send()
-            .await
-            .map_err(|_| {
-                DomainError::ServiceUnavailable("external verifier request failed".into())
-            })?;
+            .header("content-type", "application/json");
+        if let Some(channel) = verifier_channel {
+            req_builder = req_builder.header(VERIFIER_CHANNEL_HEADER, channel);
+        }
+        if let Some(timeout) = timeout_override {
+            req_builder = req_builder.timeout(timeout);
+        }
+        let resp = req_builder.body(encoded).send().await.map_err(|_| {
+            DomainError::ServiceUnavailable("external verifier request failed".into())
+        })?;
         let status = resp.status().as_u16();
         if matches!(status, 200..=202) {
             let parsed = Self::read_bounded_json(resp).await?;
@@ -120,9 +137,30 @@ impl HttpExternalVerifier {
         request: &VerifierRequestEnvelope,
         body: &Value,
     ) -> Result<String, DomainError> {
+        self.post_enqueue_with_options(endpoint, request, body, None, None)
+            .await
+    }
+
+    pub(super) async fn post_enqueue_with_options(
+        &self,
+        endpoint: &str,
+        request: &VerifierRequestEnvelope,
+        body: &Value,
+        verifier_channel: Option<&str>,
+        timeout_override: Option<Duration>,
+    ) -> Result<String, DomainError> {
         let cfg = self.trusted()?;
         let url = format!("{}/v1/{endpoint}", cfg.url);
-        let error = match self.post_json(&url, &cfg.submit_token, body).await {
+        let error = match self
+            .post_json_with_options(
+                &url,
+                &cfg.submit_token,
+                body,
+                verifier_channel,
+                timeout_override,
+            )
+            .await
+        {
             Ok((200..=202, reply)) => {
                 if let Some(status @ ("enqueued" | "replayed")) = reply["status"].as_str() {
                     if reply["request_id"] == request.request_id {
@@ -207,6 +245,41 @@ impl ExternalVerifierApi for HttpExternalVerifier {
             .await
     }
 
+    async fn enqueue_pmev_lean(
+        &self,
+        payload: &VerifierLeanPayload,
+    ) -> Result<String, DomainError> {
+        let cfg = self.trusted()?;
+        let body = lean_enqueue_body(cfg, payload)?;
+        check_pmev_lean_body_size(&body)?;
+        self.post_enqueue_with_options(
+            "enqueue-lean",
+            &payload.request,
+            &body,
+            Some("pmev"),
+            Some(PMEV_LARGE_ENQUEUE_TIMEOUT),
+        )
+        .await
+    }
+
+    async fn enqueue_trusted_dag(
+        &self,
+        payload: &VerifierDagPayload,
+    ) -> Result<String, DomainError> {
+        let _cfg = self.trusted()?;
+        check_pmev_dag_body_size(payload)?;
+        let body = serde_json::to_value(payload)
+            .map_err(|err| DomainError::Internal(format!("serialize DAG payload: {err}")))?;
+        self.post_enqueue_with_options(
+            "enqueue-dag",
+            &payload.request,
+            &body,
+            Some("pmev"),
+            Some(PMEV_LARGE_ENQUEUE_TIMEOUT),
+        )
+        .await
+    }
+
     async fn enqueue_trusted_runner(
         &self,
         payload: &VerifierRunnerPayload,
@@ -286,7 +359,9 @@ impl ExternalVerifierApi for HttpExternalVerifier {
         for fallback in &cfg.fallback_receipt_keys {
             keys.push(fallback.as_str());
         }
-        let parsed = verify_signed_status(&reply, request, &keys, &cfg.worker_id)?;
+        let pmev_keys: Vec<&str> = cfg.pmev_receipt_keys.iter().map(String::as_str).collect();
+        let parsed =
+            verify_signed_status_with_pmev_keys(&reply, request, &keys, &pmev_keys, &cfg.worker_id)?;
         if matches!(
             parsed,
             TrustedJobStatus::Completed { .. }

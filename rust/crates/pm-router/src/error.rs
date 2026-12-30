@@ -74,6 +74,10 @@ impl ApiError {
         Self::new(StatusCode::CONFLICT, code)
     }
 
+    pub fn too_many_requests(code: impl Into<String>) -> Self {
+        Self::new(StatusCode::TOO_MANY_REQUESTS, code)
+    }
+
     pub fn payload_too_large(code: impl Into<String>) -> Self {
         Self::new(StatusCode::PAYLOAD_TOO_LARGE, code)
     }
@@ -104,6 +108,7 @@ impl From<DomainError> for ApiError {
             pm_domain::ClientErrorKind::Forbidden => StatusCode::FORBIDDEN,
             pm_domain::ClientErrorKind::NotFound => StatusCode::NOT_FOUND,
             pm_domain::ClientErrorKind::Conflict => StatusCode::CONFLICT,
+            pm_domain::ClientErrorKind::TooManyRequests => StatusCode::TOO_MANY_REQUESTS,
             pm_domain::ClientErrorKind::ServiceUnavailable => StatusCode::SERVICE_UNAVAILABLE,
             pm_domain::ClientErrorKind::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         };
@@ -117,6 +122,20 @@ impl From<DomainError> for ApiError {
                 error = %pm_domain::redact_checkpoint_text(&value.to_string()),
                 "sanitized API error"
             );
+        }
+        for structured_code in [
+            pm_domain::PMEV_INFLIGHT_LIMIT_CODE,
+            pm_domain::DEFINITIONS_BUDGET_EXCEEDED_CODE,
+        ] {
+            if let Some(rest) = projection.client_message.strip_prefix(structured_code) {
+                let detail = rest.trim_start_matches(':').trim();
+                let err = Self::new(status, structured_code);
+                return if detail.is_empty() {
+                    err
+                } else {
+                    err.with_message(detail)
+                };
+            }
         }
         Self::new(status, projection.client_message)
     }

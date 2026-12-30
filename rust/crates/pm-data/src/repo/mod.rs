@@ -43,20 +43,50 @@ pub struct PgRepositories {
     pub(crate) pool: PgPoolHandle,
     pub(crate) notify_channel: String,
     lease_reclaim_cooldown_secs: u32,
+    pmev_max_member_large_inflight: i64,
+    pmev_max_global_dag_inflight: i64,
     points_startup_mode: Option<&'static str>,
     live_cache: std::sync::Arc<live_cache::LiveCache>,
     runner_preflight: Option<std::sync::Arc<dyn ProjectRunnerPreflight>>,
 }
 impl PgRepositories {
     pub fn new(pool: PgPoolHandle) -> Self {
+        let member_limit = std::env::var("PROOFMESH_PMEV_MAX_MEMBER_LARGE_INFLIGHT")
+            .ok()
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .filter(|&v| v >= 0)
+            .unwrap_or(DEFAULT_PMEV_MAX_MEMBER_LARGE_INFLIGHT);
+        let global_dag_limit = std::env::var("PROOFMESH_PMEV_MAX_GLOBAL_DAG_INFLIGHT")
+            .ok()
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .filter(|&v| v >= 0)
+            .unwrap_or(DEFAULT_PMEV_MAX_GLOBAL_DAG_INFLIGHT);
         Self {
             pool,
             notify_channel: QUEUE_NOTIFY_CHANNEL.to_string(),
             lease_reclaim_cooldown_secs: 0,
+            pmev_max_member_large_inflight: member_limit,
+            pmev_max_global_dag_inflight: global_dag_limit,
             points_startup_mode: None,
             live_cache: Default::default(),
             runner_preflight: None,
         }
+    }
+    pub fn with_pmev_inflight_limits(
+        mut self,
+        max_member_large_inflight: i64,
+        max_global_dag_inflight: i64,
+    ) -> Self {
+        self.pmev_max_member_large_inflight = max_member_large_inflight.max(0);
+        self.pmev_max_global_dag_inflight = max_global_dag_inflight.max(0);
+        self
+    }
+
+    pub(crate) fn pmev_inflight_limits(&self) -> (i64, i64) {
+        (
+            self.pmev_max_member_large_inflight,
+            self.pmev_max_global_dag_inflight,
+        )
     }
     pub fn with_points_startup_mode(mut self, mode: &'static str) -> Self {
         self.points_startup_mode = Some(mode);

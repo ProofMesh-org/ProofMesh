@@ -5,9 +5,12 @@ use axum::body::Body;
 use axum::extract::{Path, Request, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
+use flate2::write::GzDecoder;
+use http_body_util::BodyExt;
 use pm_domain::{CheckpointEvent, CheckpointOutcome, CHECKPOINT_TARGET, HOST_VERSION};
 use pm_service::mcp::McpOutcome;
 use serde_json::{json, Value};
+use std::io::{self, Write};
 use tokio::time::Instant;
 
 use crate::error::ApiError;
@@ -17,9 +20,139 @@ use crate::service::McpControlService;
 use crate::traffic::Query;
 use crate::AppState;
 
-/// Body limits aligned with `proofmesh/server.py:1088`.
-const MAX_MCP_BODY_BYTES: usize = 4 * 1024 * 1024;
-const MAX_VERIFICATION_JOB_BODY_BYTES: usize = 16 * 1024 * 1024;
+/// Decoded JSON body limits raised to `32 MiB` for PMEV grayscale 8 MiB single-file
+/// and 16 MiB multi-file `modules` submissions (`GRAYSCALE_CONTRACT v1`).
+pub(crate) const MAX_MCP_BODY_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_VERIFICATION_JOB_BODY_BYTES: usize = 32 * 1024 * 1024;
+/// Streaming compressed wire ceiling for `Content-Encoding: gzip` (`16 MiB`).
+pub(crate) const MAX_GZIP_COMPRESSED_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BodyReadError {
+    TooLarge,
+    UnsupportedEncoding,
+    InvalidEncoding,
+}
+
+struct BoundedVecWriter {
+    buf: Vec<u8>,
+    max_bytes: usize,
+    overflowed: bool,
+}
+
+impl BoundedVecWriter {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            max_bytes,
+            overflowed: false,
+        }
+    }
+}
+
+impl Write for BoundedVecWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if self.buf.len().saturating_add(data.len()) > self.max_bytes {
+            self.overflowed = true;
+            return Err(io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                "decompressed payload exceeded limit",
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Reads an uncompressed (`identity`) or `Content-Encoding: gzip` JSON request
+/// body incrementally chunk-by-chunk with dual streaming bounds (`compressed <= 16 MiB`,
+/// `decompressed <= 32 MiB`), aborting immediately with `TooLarge` (`413`) on
+/// zip bombs before allocating unbounded memory.
+async fn read_bounded_request_body(
+    headers: &HeaderMap,
+    mut body: Body,
+    max_decoded_bytes: usize,
+    max_compressed_bytes: usize,
+) -> Result<Vec<u8>, BodyReadError> {
+    let mut encodings = Vec::new();
+    for val in headers.get_all(header::CONTENT_ENCODING) {
+        let raw = val
+            .to_str()
+            .map_err(|_| BodyReadError::UnsupportedEncoding)?;
+        for token in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            encodings.push(token.to_ascii_lowercase());
+        }
+    }
+    let is_gzip = match encodings.as_slice() {
+        [] => false,
+        [enc] if enc == "identity" => false,
+        [enc] if enc == "gzip" || enc == "x-gzip" => true,
+        _ => return Err(BodyReadError::UnsupportedEncoding),
+    };
+
+    let wire_limit = if is_gzip {
+        max_compressed_bytes
+    } else {
+        max_decoded_bytes
+    };
+    if let Some(cl_val) = headers.get(header::CONTENT_LENGTH) {
+        if let Ok(cl_str) = cl_val.to_str() {
+            if let Ok(cl_len) = cl_str.trim().parse::<usize>() {
+                if cl_len > wire_limit {
+                    return Err(BodyReadError::TooLarge);
+                }
+            }
+        }
+    }
+
+    if !is_gzip {
+        let mut out = Vec::new();
+        while let Some(frame_res) = body.frame().await {
+            let frame = frame_res.map_err(|_| BodyReadError::InvalidEncoding)?;
+            if let Ok(data) = frame.into_data() {
+                if out.len().saturating_add(data.len()) > max_decoded_bytes {
+                    return Err(BodyReadError::TooLarge);
+                }
+                out.extend_from_slice(&data);
+            }
+        }
+        return Ok(out);
+    }
+
+    let mut compressed_seen = 0usize;
+    let mut decoder = GzDecoder::new(BoundedVecWriter::new(max_decoded_bytes));
+    while let Some(frame_res) = body.frame().await {
+        let frame = frame_res.map_err(|_| BodyReadError::InvalidEncoding)?;
+        if let Ok(data) = frame.into_data() {
+            compressed_seen = compressed_seen.saturating_add(data.len());
+            if compressed_seen > max_compressed_bytes {
+                return Err(BodyReadError::TooLarge);
+            }
+            if decoder.write_all(&data).is_err() {
+                return if decoder.get_ref().overflowed {
+                    Err(BodyReadError::TooLarge)
+                } else {
+                    Err(BodyReadError::InvalidEncoding)
+                };
+            }
+        }
+    }
+    if decoder.try_finish().is_err() {
+        return if decoder.get_ref().overflowed {
+            Err(BodyReadError::TooLarge)
+        } else {
+            Err(BodyReadError::InvalidEncoding)
+        };
+    }
+    match decoder.finish() {
+        Ok(writer) => Ok(writer.buf),
+        Err(_) => Err(BodyReadError::InvalidEncoding),
+    }
+}
 
 fn require_mcp_service(state: &AppState) -> Result<&dyn McpControlService, ApiError> {
     state
@@ -161,9 +294,33 @@ pub async fn mcp_handler(State(state): State<AppState>, request: Request) -> Res
         return err.into_response();
     }
 
-    let bytes = match axum::body::to_bytes(request.into_body(), MAX_MCP_BODY_BYTES).await {
+    let (parts, body) = request.into_parts();
+    let bytes = match read_bounded_request_body(
+        &parts.headers,
+        body,
+        MAX_MCP_BODY_BYTES,
+        MAX_GZIP_COMPRESSED_BODY_BYTES,
+    )
+    .await
+    {
         Ok(bytes) => bytes,
-        Err(_) => return ApiError::payload_too_large("request too large").into_response(),
+        Err(BodyReadError::TooLarge) => {
+            let mut resp = ApiError::payload_too_large("request too large").into_response();
+            attach_mcp_headers(&mut resp, Some(tools_hash));
+            return resp;
+        }
+        Err(BodyReadError::UnsupportedEncoding) => {
+            let mut resp = ApiError::new(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "unsupported content-encoding",
+            )
+            .into_response();
+            attach_mcp_headers(&mut resp, Some(tools_hash));
+            return resp;
+        }
+        Err(BodyReadError::InvalidEncoding) => {
+            return mcp_parse_error_response(Some(tools_hash));
+        }
     };
     let message: Value = match serde_json::from_slice(&bytes) {
         Ok(value) => value,
@@ -296,11 +453,30 @@ pub async fn enqueue_verification_job(State(state): State<AppState>, request: Re
     if let Err(err) = check_json_content_type(request.headers()) {
         return err.into_response();
     }
-    let bytes =
-        match axum::body::to_bytes(request.into_body(), MAX_VERIFICATION_JOB_BODY_BYTES).await {
-            Ok(bytes) => bytes,
-            Err(_) => return ApiError::payload_too_large("request too large").into_response(),
-        };
+    let (parts, body) = request.into_parts();
+    let bytes = match read_bounded_request_body(
+        &parts.headers,
+        body,
+        MAX_VERIFICATION_JOB_BODY_BYTES,
+        MAX_GZIP_COMPRESSED_BODY_BYTES,
+    )
+    .await
+    {
+        Ok(bytes) => bytes,
+        Err(BodyReadError::TooLarge) => {
+            return ApiError::payload_too_large("request too large").into_response();
+        }
+        Err(BodyReadError::UnsupportedEncoding) => {
+            return ApiError::new(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "unsupported content-encoding",
+            )
+            .into_response();
+        }
+        Err(BodyReadError::InvalidEncoding) => {
+            return ApiError::bad_request("invalid gzip body").into_response();
+        }
+    };
     let payload: Value = match serde_json::from_slice(&bytes) {
         Ok(value) => value,
         Err(_) => return ApiError::bad_request("invalid JSON body").into_response(),
@@ -349,5 +525,83 @@ pub async fn get_verification_job(
     match mcp.get_verification_job(&session, &job_id, now).await {
         Ok(job) => json_response(&job),
         Err(err) => ApiError::from(err).into_response(),
+    }
+}
+
+#[cfg(test)]
+mod gzip_and_limit_tests {
+    use super::*;
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+
+    fn gzip_compress(bytes: &[u8]) -> Vec<u8> {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(bytes).unwrap();
+        enc.finish().unwrap()
+    }
+
+    #[tokio::test]
+    async fn streaming_gzip_decodes_valid_json_and_aborts_zip_bombs_with_413() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+
+        // 1) Valid 6 MiB payload compressed with gzip decodes cleanly under 32 MiB limit.
+        let large_json = format!("{{\"proof_body\":\"{}\"}}", "a".repeat(6 * 1024 * 1024));
+        let compressed = gzip_compress(large_json.as_bytes());
+        assert!(compressed.len() < 64 * 1024);
+        let decoded = read_bounded_request_body(
+            &headers,
+            Body::from(compressed),
+            MAX_VERIFICATION_JOB_BODY_BYTES,
+            MAX_GZIP_COMPRESSED_BODY_BYTES,
+        )
+        .await
+        .expect("6 MiB gzipped body must succeed");
+        assert_eq!(decoded.len(), large_json.len());
+
+        // 2) Zip bomb: ~36 KiB compressed -> 36 MiB decompressed (> 32 MiB) aborts immediately with TooLarge (413).
+        let bomb_raw = vec![b'0'; 36 * 1024 * 1024];
+        let bomb_gz = gzip_compress(&bomb_raw);
+        assert!(
+            bomb_gz.len() < MAX_GZIP_COMPRESSED_BODY_BYTES,
+            "bomb compressed size {} must be well under 16 MiB",
+            bomb_gz.len()
+        );
+        let err = read_bounded_request_body(
+            &headers,
+            Body::from(bomb_gz),
+            MAX_VERIFICATION_JOB_BODY_BYTES,
+            MAX_GZIP_COMPRESSED_BODY_BYTES,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, BodyReadError::TooLarge);
+
+        // 3) Compressed body exceeding 16 MiB is rejected with TooLarge (413).
+        let mut big_cl = headers.clone();
+        big_cl.insert(
+            header::CONTENT_LENGTH,
+            HeaderValue::from_static("17000000"),
+        );
+        let cl_err = read_bounded_request_body(
+            &big_cl,
+            Body::from(vec![0u8; 32]),
+            MAX_VERIFICATION_JOB_BODY_BYTES,
+            MAX_GZIP_COMPRESSED_BODY_BYTES,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(cl_err, BodyReadError::TooLarge);
+
+        // 4) Malformed gzip bytes return InvalidEncoding (400).
+        let bad_err = read_bounded_request_body(
+            &headers,
+            Body::from(b"not-valid-gzip".to_vec()),
+            MAX_VERIFICATION_JOB_BODY_BYTES,
+            MAX_GZIP_COMPRESSED_BODY_BYTES,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(bad_err, BodyReadError::InvalidEncoding);
     }
 }

@@ -239,6 +239,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 verifier_request_json: req_json.clone(),
                 lease_ttl_seconds: input.commit_req.lease_ttl_seconds,
                 now: now + dispatch_started.elapsed().as_secs_f64(),
+                ..Default::default()
             })
             .await
             .map_err(DataError::into_domain)?;

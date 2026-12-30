@@ -9,7 +9,12 @@ use pm_domain::{
     format_decomposition_job_result, format_verified_proof_job_result, CommitDecompositionRequest,
     CommitVerifiedProofRequest, ExternalVerificationJobRecord,
 };
+use sha2::{Digest, Sha256};
 use sqlx::Acquire;
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
 
 async fn fetch_job_unlocked(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -31,6 +36,7 @@ async fn update_pending_job(
         "UPDATE external_verification_jobs
          SET status = 'DONE',
              pending = FALSE,
+             payload_zst = NULL,
              result_json = $2,
              updated_at = $3
          WHERE job_id = $1 AND pending = TRUE
@@ -69,9 +75,26 @@ pub(in crate::repo::external_verifier) async fn commit_verified_proof_and_comple
     }
     let payload: serde_json::Value = serde_json::from_str(&job.payload_json)
         .map_err(|_| DataError::Decode("invalid proof payload".into()))?;
+    let body_matches = match payload.get("proof_body").and_then(serde_json::Value::as_str) {
+        Some(stored_body) => stored_body == commit_req.proof_body,
+        None => payload
+            .get("proof_body_sha256")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|digest| digest == sha256_hex(commit_req.proof_body.as_bytes())),
+    };
+    let helpers_matches = match payload.get("helpers").and_then(serde_json::Value::as_str) {
+        Some(stored_helpers) => stored_helpers == commit_req.helpers,
+        None => match payload
+            .get("helpers_sha256")
+            .and_then(serde_json::Value::as_str)
+        {
+            Some(digest) => digest == sha256_hex(commit_req.helpers.as_bytes()),
+            None => commit_req.helpers.is_empty(),
+        },
+    };
     if job.operation != "submit_proof"
-        || payload["proof_body"].as_str() != Some(commit_req.proof_body.as_str())
-        || payload["helpers"].as_str().unwrap_or_default() != commit_req.helpers
+        || !body_matches
+        || !helpers_matches
         || payload
             .get("imports")
             .is_some_and(|v| v != &serde_json::json!(commit_req.imports))
