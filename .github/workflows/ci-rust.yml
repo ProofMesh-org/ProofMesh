@@ -5,7 +5,6 @@ on:
     branches-ignore: [main]
     paths:
       - 'rust/**'
-      - 'docs/505-python-residual.tsv'
       - '**/*.py'
       - 'deploy/pm-host*'
       - '**/Dockerfile*'
@@ -72,7 +71,7 @@ jobs:
         run: |
           cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-rust-layers
           cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-rust-layers -- --self-test
-      - name: Enforce the controlled Python residual set and Rust Engine runtime surface
+      - name: Check the native Rust Engine runtime surface
         run: cargo test --locked --manifest-path rust/Cargo.toml -p pm-tools --test python_residual -- --nocapture
       - name: Check formatting
         run: cargo fmt --manifest-path rust/Cargo.toml --all -- --check
