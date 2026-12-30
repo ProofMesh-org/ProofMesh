@@ -555,13 +555,20 @@ impl HostConfig {
             lease_limit("PROOFMESH_RUST_MAX_ACTIVE_LEASES_PER_MEMBER")?;
         let max_active_leases_per_planner =
             lease_limit("PROOFMESH_RUST_MAX_ACTIVE_LEASES_PER_PLANNER")?;
-        let scoring_mode = match lookup("PROOFMESH_SCORING_MODE").as_deref() {
+        let scoring_mode = match lookup("PROOFMESH_SCORING_MODE")
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+            .as_deref()
+        {
             None | Some("legacy") => pm_service::points::ScoringMode::Legacy,
             Some("microservice") => pm_service::points::ScoringMode::Microservice,
             Some(_) => return Err("PROOFMESH_SCORING_MODE must be legacy or microservice".into()),
         };
-        let points_service_url = lookup("PROOFMESH_POINTS_SERVICE_URL");
-        let points_service_token = lookup("PROOFMESH_POINTS_SERVICE_TOKEN");
+        let points_service_url = lookup("PROOFMESH_POINTS_SERVICE_URL")
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty());
+        let points_service_token = lookup("PROOFMESH_POINTS_SERVICE_TOKEN")
+            .filter(|v| !v.trim().is_empty());
         if scoring_mode == pm_service::points::ScoringMode::Microservice
             && (points_service_url
                 .as_deref()
