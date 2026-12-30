@@ -43,7 +43,7 @@ const MAX_MULTI_FILE_FRAGMENT_BYTES: usize = 4 * 1024 * 1024;
 /// modifiers (`private`, `protected`, `mutual`, `export`, standalone `scoped`,
 /// non-standalone global `instance`).
 pub fn check_scoped_fragment(code: &str, name: &str, allow_empty: bool) -> Result<(), DomainError> {
-    check_fragment_with_mode(code, name, allow_empty, ScopeMode::SingleFile)
+    check_fragment_with_limit(code, name, allow_empty, ScopeMode::SingleFile, MAX_PROOF_BYTES)
 }
 
 /// Validate a stored Lean fragment rendered into its own isolated multi-file
@@ -56,19 +56,39 @@ pub fn check_multi_file_fragment(
     name: &str,
     allow_empty: bool,
 ) -> Result<(), DomainError> {
-    check_fragment_with_mode(code, name, allow_empty, ScopeMode::MultiFile)
+    check_fragment_with_limit(
+        code,
+        name,
+        allow_empty,
+        ScopeMode::MultiFile,
+        MAX_MULTI_FILE_FRAGMENT_BYTES,
+    )
 }
 
-fn check_fragment_with_mode(
+/// Validate a single-file fragment submitted through the PMEV grayscale channel
+/// (`verifier_channel == "pmev"`), allowing up to `8 MiB` (`8,388,608 B`) under
+/// isolated module scope guards.
+pub fn check_pmev_single_file_fragment(
+    code: &str,
+    name: &str,
+    allow_empty: bool,
+) -> Result<(), DomainError> {
+    check_fragment_with_limit(
+        code,
+        name,
+        allow_empty,
+        ScopeMode::MultiFile,
+        pm_domain::MAX_PMEV_SINGLE_FILE_BYTES,
+    )
+}
+
+fn check_fragment_with_limit(
     code: &str,
     name: &str,
     allow_empty: bool,
     mode: ScopeMode,
+    max_bytes: usize,
 ) -> Result<(), DomainError> {
-    let max_bytes = match mode {
-        ScopeMode::SingleFile => MAX_PROOF_BYTES,
-        ScopeMode::MultiFile => MAX_MULTI_FILE_FRAGMENT_BYTES,
-    };
     if code.len() > max_bytes {
         return Err(DomainError::BadRequest(format!(
             "{name} exceeds maximum size of {max_bytes} bytes"

@@ -104,6 +104,52 @@ impl ExternalVerifierRepository for MemRepo {
                 leaf.verify_attempts_used += 1;
             }
         }
+        if req.is_pmev_large_job() {
+            let member_inflight = state
+                .jobs
+                .values()
+                .filter(|j| {
+                    j.pending
+                        && j.verifier_channel == "pmev"
+                        && j.member_id == req.member_id
+                        && j.payload_meta
+                            .as_ref()
+                            .and_then(|m| m.get("is_large_job"))
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false)
+                })
+                .count() as i64;
+            if member_inflight >= pm_domain::DEFAULT_PMEV_MAX_MEMBER_LARGE_INFLIGHT {
+                return Err(DataError::TooManyRequests(format!(
+                    "{}: member {} already has {} in-flight PMEV large job(s)",
+                    pm_domain::PMEV_INFLIGHT_LIMIT_CODE,
+                    req.member_id,
+                    member_inflight
+                )));
+            }
+            if req.is_pmev_multifile() {
+                let global_dag = state
+                    .jobs
+                    .values()
+                    .filter(|j| {
+                        j.pending
+                            && j.verifier_channel == "pmev"
+                            && j.payload_meta
+                                .as_ref()
+                                .and_then(|m| m.get("is_multifile"))
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false)
+                    })
+                    .count() as i64;
+                if global_dag >= pm_domain::DEFAULT_PMEV_MAX_GLOBAL_DAG_INFLIGHT {
+                    return Err(DataError::TooManyRequests(format!(
+                        "{}: cluster already has {} in-flight PMEV multi-file DAG job(s)",
+                        pm_domain::PMEV_INFLIGHT_LIMIT_CODE,
+                        global_dag
+                    )));
+                }
+            }
+        }
         let rec = ExternalVerificationJobRecord {
             job_id: req.job_id.clone(),
             operation: req.operation.clone(),
@@ -119,6 +165,9 @@ impl ExternalVerifierRepository for MemRepo {
             explicit_submission: req.explicit_submission,
             request_digest: req.request_digest.clone(),
             payload_json: req.payload_json.clone(),
+            verifier_channel: req.verifier_channel.clone(),
+            payload_zst: req.payload_zst.clone(),
+            payload_meta: req.payload_meta.clone(),
             verifier_target: req.verifier_target.clone(),
             verifier_request_id: req.verifier_request_id.clone(),
             verifier_request_json: req.verifier_request_json.clone(),

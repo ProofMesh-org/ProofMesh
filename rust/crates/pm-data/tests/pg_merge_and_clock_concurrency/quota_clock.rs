@@ -20,6 +20,7 @@ fn job(operation: &str, now: f64) -> CreateExternalVerificationJobRequest {
         verifier_request_json: "{}".into(),
         lease_ttl_seconds: 1200.,
         now,
+        ..Default::default()
     }
 }
 

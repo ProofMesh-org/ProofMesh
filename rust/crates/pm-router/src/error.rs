@@ -74,6 +74,10 @@ impl ApiError {
         Self::new(StatusCode::CONFLICT, code)
     }
 
+    pub fn too_many_requests(code: impl Into<String>) -> Self {
+        Self::new(StatusCode::TOO_MANY_REQUESTS, code)
+    }
+
     pub fn payload_too_large(code: impl Into<String>) -> Self {
         Self::new(StatusCode::PAYLOAD_TOO_LARGE, code)
     }
@@ -104,6 +108,7 @@ impl From<DomainError> for ApiError {
             pm_domain::ClientErrorKind::Forbidden => StatusCode::FORBIDDEN,
             pm_domain::ClientErrorKind::NotFound => StatusCode::NOT_FOUND,
             pm_domain::ClientErrorKind::Conflict => StatusCode::CONFLICT,
+            pm_domain::ClientErrorKind::TooManyRequests => StatusCode::TOO_MANY_REQUESTS,
             pm_domain::ClientErrorKind::ServiceUnavailable => StatusCode::SERVICE_UNAVAILABLE,
             pm_domain::ClientErrorKind::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         };
@@ -117,6 +122,17 @@ impl From<DomainError> for ApiError {
                 error = %pm_domain::redact_checkpoint_text(&value.to_string()),
                 "sanitized API error"
             );
+        }
+        for (structured_code, _) in pm_domain::PMEV_STRUCTURED_ERROR_CODES {
+            if let Some(rest) = projection.client_message.strip_prefix(structured_code) {
+                let detail = pm_domain::clean_pmev_structured_detail(rest);
+                let err = Self::new(status, structured_code);
+                return if detail.is_empty() {
+                    err
+                } else {
+                    err.with_message(detail)
+                };
+            }
         }
         Self::new(status, projection.client_message)
     }
@@ -287,5 +303,34 @@ mod error_sanitization_tests {
         ));
         assert_eq!(token_err.status(), StatusCode::FORBIDDEN);
         assert_eq!(token_err.code(), "forbidden");
+    }
+
+    #[tokio::test]
+    async fn pmev_structured_error_codes_preserve_wire_code_and_strip_uncommitted_marker() {
+        use http_body_util::BodyExt;
+
+        let unavail = ApiError::from(pm_domain::format_pmev_unavailable_error(
+            "beta_dag upstream unavailable",
+            true,
+        ));
+        assert_eq!(unavail.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(unavail.code(), "pmev_grayscale_unavailable");
+        let resp = unavail.into_response();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["error"], "pmev_grayscale_unavailable");
+        assert_eq!(json["message"], "beta_dag upstream unavailable");
+
+        let def_budget = ApiError::from(DomainError::BadRequest(
+            "definitions_budget_exceeded: total definitions source exceeds 2 MiB".into(),
+        ));
+        assert_eq!(def_budget.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(def_budget.code(), "definitions_budget_exceeded");
+
+        let manifest_rej = ApiError::from(DomainError::BadRequest(
+            "manifest_rejected: module GrayWork.Defs is outside Mode-M".into(),
+        ));
+        assert_eq!(manifest_rej.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(manifest_rej.code(), "manifest_rejected");
     }
 }

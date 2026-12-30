@@ -102,6 +102,7 @@ impl ExternalVerifierRepository for DraftLeaseRepo {
             result_json: None,
             created_at: req.now,
             updated_at: req.now,
+            ..Default::default()
         };
         state.jobs.insert(rec.job_id.clone(), rec.clone());
         Ok(ReserveExternalJobOutcome {
@@ -307,6 +308,8 @@ fn draft_input(
         proof_body: "trivial".into(),
         helpers: String::new(),
         imports: None,
+        verifier_channel: pm_domain::VerifierChannel::Default,
+        modules: None,
         lease_epoch: None,
         submission_id: explicit_submission.then(|| "sub-1".into()),
         explicit_submission,

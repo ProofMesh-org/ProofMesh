@@ -192,6 +192,7 @@ fn debug_redacts_verifier_secrets() {
             submit_token: "submit-secret-0123456789abcdef012345".into(),
             receipt_key: "receipt-secret-0123456789abcdef01234".into(),
             fallback_receipt_keys: vec!["old-receipt-secret-0123456789abcdef".into()],
+            pmev_receipt_keys: vec!["pmev-receipt-secret-0123456789abcdef".into()],
             worker_id: "worker-1".into(),
             capability: "lean4:l1".into(),
             environment_id: "lean436".into(),
@@ -205,8 +206,142 @@ fn debug_redacts_verifier_secrets() {
         "submit-secret-0123456789abcdef012345",
         "receipt-secret-0123456789abcdef01234",
         "old-receipt-secret-0123456789abcdef",
+        "pmev-receipt-secret-0123456789abcdef",
     ] {
         assert!(!rendered.contains(secret), "leaked {secret}: {rendered}");
     }
     assert!(rendered.contains("[REDACTED]"));
+}
+
+#[test]
+fn dual_and_multi_pmev_receipt_keys_verify_l1_and_dag_l2_receipts() {
+    let primary_key = "primary-receipt-secret-0123456789abc";
+    let pmev_l1_key = "pmev-l1-receipt-secret-0123456789abc";
+    let pmev_dag_key = "pmev-dag-receipt-secret-0123456789ab";
+
+    // 1) PMEV L1 edge worker receipt signed by `pmev_l1_key` verifies even when
+    //    `expected_worker_id` is pinned to `"primary-worker-1"`.
+    let l1_req = sample_request();
+    let l1_receipt = json!({
+        "schema_version": l1_req.schema_version,
+        "request_id": l1_req.request_id,
+        "project_id": l1_req.project_id,
+        "bench_id": l1_req.bench_id,
+        "manifest_version": l1_req.manifest_version,
+        "work_id": l1_req.work_id,
+        "work_version": l1_req.work_version,
+        "delivery_id": l1_req.delivery_id,
+        "capability": l1_req.capability,
+        "environment_id": l1_req.environment_id,
+        "content_sha256": l1_req.content_sha256,
+        "worker_id": "pmev-edge-worker-07",
+        "lease_id": "lease-000000000000002a",
+        "epoch": 1,
+        "attempt": 1,
+        "outcome": "passed",
+        "failure_class": Value::Null,
+        "trusted": true,
+    });
+    let l1_view = sign_view(&l1_req, &l1_receipt, pmev_l1_key);
+    assert!(verify_signed_status(&l1_view, &l1_req, &[primary_key], "primary-worker-1").is_err());
+    let verified_l1 = verify_signed_status_with_pmev_keys(
+        &l1_view,
+        &l1_req,
+        &[primary_key],
+        &[pmev_l1_key, pmev_dag_key],
+        "primary-worker-1",
+    )
+    .unwrap();
+    assert!(matches!(
+        verified_l1,
+        TrustedJobStatus::Completed {
+            verified: true,
+            trusted: true,
+            ref outcome,
+            ..
+        } if outcome == "passed"
+    ));
+
+    // 2) PMEV `lean4:dag-l2` root receipt signed by independent `pmev_dag_key`
+    //    with `PM_VERIFY_DAG_WORKER_ID = "pmev-dag-center"` verifies cleanly!
+    let mut dag_req = sample_request();
+    dag_req.capability = "lean4:dag-l2".into();
+    let dag_receipt = json!({
+        "schema_version": dag_req.schema_version,
+        "request_id": dag_req.request_id,
+        "project_id": dag_req.project_id,
+        "bench_id": dag_req.bench_id,
+        "manifest_version": dag_req.manifest_version,
+        "work_id": dag_req.work_id,
+        "work_version": dag_req.work_version,
+        "delivery_id": dag_req.delivery_id,
+        "capability": "lean4:dag-l2",
+        "environment_id": dag_req.environment_id,
+        "content_sha256": dag_req.content_sha256,
+        "worker_id": "pmev-dag-center",
+        "lease_id": "lease-0000000000000099",
+        "epoch": 1,
+        "attempt": 1,
+        "outcome": "passed",
+        "failure_class": Value::Null,
+        "trusted": true,
+    });
+    let dag_view = sign_view(&dag_req, &dag_receipt, pmev_dag_key);
+    let verified_dag = verify_signed_status_with_pmev_keys(
+        &dag_view,
+        &dag_req,
+        &[primary_key],
+        &[pmev_l1_key, pmev_dag_key],
+        "primary-worker-1",
+    )
+    .unwrap();
+    assert!(matches!(
+        verified_dag,
+        TrustedJobStatus::Completed {
+            verified: true,
+            trusted: true,
+            ref outcome,
+            ..
+        } if outcome == "passed"
+    ));
+
+    // 3) Primary key receipt still enforces exact `expected_worker_id` match when not `*`.
+    let forged_primary_worker = sign_view(&l1_req, &l1_receipt, primary_key);
+    assert!(verify_signed_status_with_pmev_keys(
+        &forged_primary_worker,
+        &l1_req,
+        &[primary_key],
+        &[pmev_l1_key, pmev_dag_key],
+        "primary-worker-1",
+    )
+    .is_err());
+
+    // 4) [F-06]: When ops configures `PM_VERIFY_RECEIPT_KEY` and `PM_PMEV_RECEIPT_KEY` to
+    //    the exact same key while `expected_worker_id` is pinned (not `"*"`), PMEV worker IDs
+    //    and `lean4:dag-l2` receipts still authenticate under `wildcard_pool`.
+    let same_key_dag_view = sign_view(&dag_req, &dag_receipt, primary_key);
+    assert!(verify_signed_status_with_pmev_keys(
+        &same_key_dag_view,
+        &dag_req,
+        &[primary_key],
+        &[primary_key],
+        "primary-worker-1",
+    )
+    .is_ok());
+    assert!(verify_signed_status_with_pmev_keys(
+        &same_key_dag_view,
+        &dag_req,
+        &[primary_key],
+        &[],
+        "primary-worker-1",
+    )
+    .is_ok());
+    assert!(verify_signed_status_with_pmev_keys(
+        &forged_primary_worker,
+        &l1_req,
+        &[primary_key],
+        &[primary_key],
+        "primary-worker-1",
+    )
+    .is_ok());
 }

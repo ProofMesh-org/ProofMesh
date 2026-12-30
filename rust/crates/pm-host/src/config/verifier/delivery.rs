@@ -40,6 +40,7 @@ pub(crate) fn parse_delivery_verifiers(
         }
         secrets.extend([t.submit_token.clone(), t.receipt_key.clone()]);
         secrets.extend(t.fallback_receipt_keys.iter().cloned());
+        secrets.extend(t.pmev_receipt_keys.iter().cloned());
     }
     if let Some(tok) = quarantine_token {
         secrets.insert(tok.to_owned());

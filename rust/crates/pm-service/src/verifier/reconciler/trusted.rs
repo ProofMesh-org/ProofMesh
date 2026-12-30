@@ -39,7 +39,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         if job.operation == "submit_proof"
             && (matches!(&status, Ok(TrustedJobStatus::DraftCompleted { .. }))
                 || matches!(&status, Ok(TrustedJobStatus::Completed { outcome, trusted, verified, .. })
-                    if (outcome == "passed" && (!trusted || !verified || !is_lean_l1_capability(&request.capability)))
+                    if (outcome == "passed" && (!trusted || !verified || !is_lean_verified_proof_capability(&request.capability)))
                     || (outcome == "failed" && !trusted)))
         {
             return self.reconcile_unconfirmed_proof(job, now).await;
@@ -178,16 +178,68 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                                 .await;
                         }
                     };
-                    let Some(proof_body) = payload["proof_body"]
+                    let (proof_body, helpers) = if let Some(body) = payload["proof_body"]
                         .as_str()
                         .filter(|body| !body.trim().is_empty())
-                    else {
+                    {
+                        (
+                            body.to_string(),
+                            payload["helpers"].as_str().unwrap_or_default().to_string(),
+                        )
+                    } else if payload.get("proof_body_in_zst") == Some(&Value::Bool(true)) {
+                        let Some(ref zst_bytes) = job.payload_zst else {
+                            return self
+                                .complete_corrupt_payload_fault(
+                                    job,
+                                    "missing stored PMEV payload_zst",
+                                    now,
+                                )
+                                .await;
+                        };
+                        let decoded = match decode_pmev_zst(zst_bytes) {
+                            Ok(env) => env,
+                            Err(err) => {
+                                tracing::error!(
+                                    job_id = %job.job_id,
+                                    error = %err,
+                                    "corrupt stored PMEV payload_zst; completing job as terminal fault"
+                                );
+                                return self
+                                    .complete_corrupt_payload_fault(
+                                        job,
+                                        "corrupt stored PMEV payload_zst",
+                                        now,
+                                    )
+                                    .await;
+                            }
+                        };
+                        let (body_opt, helpers_opt) = match decoded {
+                            PmevZstEnvelope::SingleFile {
+                                commit_proof_body,
+                                commit_helpers,
+                                ..
+                            }
+                            | PmevZstEnvelope::Dag {
+                                commit_proof_body,
+                                commit_helpers,
+                                ..
+                            } => (commit_proof_body, commit_helpers),
+                        };
+                        let Some(body) = body_opt.filter(|b| !b.trim().is_empty()) else {
+                            return self
+                                .complete_corrupt_payload_fault(
+                                    job,
+                                    "missing stored proof body in payload_zst",
+                                    now,
+                                )
+                                .await;
+                        };
+                        (body, helpers_opt.unwrap_or_default())
+                    } else {
                         return self
                             .complete_corrupt_payload_fault(job, "missing stored proof body", now)
                             .await;
                     };
-                    let proof_body = proof_body.to_string();
-                    let helpers = payload["helpers"].as_str().unwrap_or_default().to_string();
                     let imports: Vec<String> = payload["imports"]
                         .as_array()
                         .map(|arr| {

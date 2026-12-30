@@ -259,6 +259,7 @@ async fn max_verify_attempts_only_limits_drafts_and_keeps_idempotent_retries() {
             verifier_request_json: "{}".into(),
             lease_ttl_seconds: 1500.0,
             now: NOW,
+            ..Default::default()
         };
 
     let draft = make_request(901, "verify_draft", "draft-1");

@@ -170,6 +170,8 @@ pub struct HostConfig {
     pub dispatch_guard_ttl: Option<Duration>,
     pub max_active_leases_per_member: Option<i64>,
     pub max_active_leases_per_planner: Option<i64>,
+    pub pmev_max_member_large_inflight: i64,
+    pub pmev_max_global_dag_inflight: i64,
     pub release_after_submit: bool,
     pub planner_can_create_tasks: bool,
     pub scoring_mode: pm_service::points::ScoringMode,
@@ -555,6 +557,29 @@ impl HostConfig {
             lease_limit("PROOFMESH_RUST_MAX_ACTIVE_LEASES_PER_MEMBER")?;
         let max_active_leases_per_planner =
             lease_limit("PROOFMESH_RUST_MAX_ACTIVE_LEASES_PER_PLANNER")?;
+        let pmev_inflight_limit = |key: &str, default: i64| -> Result<i64, String> {
+            let Some(raw) = lookup(key)
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+            else {
+                return Ok(default);
+            };
+            let value = raw
+                .parse::<i64>()
+                .map_err(|error| format!("invalid {key} {raw:?}: {error}"))?;
+            if !(0..=1024).contains(&value) {
+                return Err(format!("{key} must be an integer between 0 and 1024"));
+            }
+            Ok(value)
+        };
+        let pmev_max_member_large_inflight = pmev_inflight_limit(
+            "PROOFMESH_PMEV_MAX_MEMBER_LARGE_INFLIGHT",
+            pm_domain::DEFAULT_PMEV_MAX_MEMBER_LARGE_INFLIGHT,
+        )?;
+        let pmev_max_global_dag_inflight = pmev_inflight_limit(
+            "PROOFMESH_PMEV_MAX_GLOBAL_DAG_INFLIGHT",
+            pm_domain::DEFAULT_PMEV_MAX_GLOBAL_DAG_INFLIGHT,
+        )?;
         let scoring_mode = match lookup("PROOFMESH_SCORING_MODE")
             .map(|v| v.trim().to_owned())
             .filter(|v| !v.is_empty())
@@ -719,6 +744,8 @@ impl HostConfig {
             dispatch_guard_ttl,
             max_active_leases_per_member,
             max_active_leases_per_planner,
+            pmev_max_member_large_inflight,
+            pmev_max_global_dag_inflight,
             release_after_submit: flag(&lookup, "PROOFMESH_RUST_RELEASE_AFTER_SUBMIT"),
             planner_can_create_tasks,
             scoring_mode,

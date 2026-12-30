@@ -83,6 +83,7 @@ impl ExternalVerifierRepository for RaceRepo {
             result_json: None,
             created_at: req.now,
             updated_at: req.now,
+            ..Default::default()
         };
         self.0
             .lock()

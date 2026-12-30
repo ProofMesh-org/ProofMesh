@@ -110,6 +110,7 @@ async fn runner_admission_preserves_manual_excerpts_leases_and_original_receipts
             submit_token: String::new(),
             receipt_key: String::new(),
             fallback_receipt_keys: vec![],
+            pmev_receipt_keys: vec![],
             required_modules: BTreeSet::new(),
             same_host_plans: None,
         }),

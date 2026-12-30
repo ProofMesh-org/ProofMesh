@@ -403,6 +403,7 @@ fn external_reserve_req(
         verifier_request_json: "{}".into(),
         lease_ttl_seconds: 1200.0,
         now,
+        ..Default::default()
     }
 }
 

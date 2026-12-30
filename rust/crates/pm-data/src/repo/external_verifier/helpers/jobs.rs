@@ -3,14 +3,16 @@ use pm_domain::{retryable_external_result, ExternalVerificationJobRecord, Implic
 use sqlx::{postgres::PgRow, Row};
 
 macro_rules! job_columns {
-    ($payload:literal) => {
+    ($payload:literal, $zst:literal) => {
         concat!(
             "
     job_id, operation, node_id, task_id, node_version, lease_epoch,
     agent_id, member_id, authenticated_member, instance_session,
     submission_id, explicit_submission, request_digest, ",
             $payload,
-            ",
+            ", verifier_channel, ",
+            $zst,
+            ", payload_meta,
     verifier_target, verifier_request_id, verifier_request_json,
     status, pending, result_json, created_at, updated_at"
         )
@@ -18,9 +20,10 @@ macro_rules! job_columns {
 }
 
 pub(in crate::repo::external_verifier) const SELECT_EXTERNAL_JOB_COLUMNS: &str =
-    job_columns!("payload_json");
+    job_columns!("payload_json", "payload_zst");
 pub(in crate::repo::external_verifier) const RECONCILIATION_COLUMNS: &str = job_columns!(
-    "CASE WHEN operation = 'verify_draft' THEN '' ELSE payload_json END AS payload_json"
+    "CASE WHEN operation = 'verify_draft' THEN '' ELSE payload_json END AS payload_json",
+    "CASE WHEN operation = 'verify_draft' THEN NULL ELSE payload_zst END AS payload_zst"
 );
 
 pub(in crate::repo::external_verifier) fn decode_external_job(
@@ -41,6 +44,9 @@ pub(in crate::repo::external_verifier) fn decode_external_job(
         explicit_submission: row.try_get("explicit_submission")?,
         request_digest: row.try_get("request_digest")?,
         payload_json: row.try_get("payload_json")?,
+        verifier_channel: row.try_get("verifier_channel")?,
+        payload_zst: row.try_get("payload_zst")?,
+        payload_meta: row.try_get("payload_meta")?,
         verifier_target: row.try_get("verifier_target")?,
         verifier_request_id: row.try_get("verifier_request_id")?,
         verifier_request_json: row.try_get("verifier_request_json")?,

@@ -176,20 +176,6 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
             }
         };
 
-        let (assembled, hint) = assemble_with_hint(&ctx, &input, auto_narrow_init)?;
-        let import_hint = hint.map(|h| json!(h));
-        let job_id = random_job_id()?;
-        let effective_imports: Vec<String> = assembled.effective_imports.iter().cloned().collect();
-        let mut stored_payload: Value =
-            serde_json::from_str(&input.payload_json).unwrap_or_else(|_| json!({}));
-        if let Some(obj) = stored_payload.as_object_mut() {
-            obj.entry("imports")
-                .or_insert_with(|| json!(effective_imports));
-            if let Some(hint) = &import_hint {
-                obj.insert("import_hint".into(), hint.clone());
-            }
-        }
-
         let Some((trusted_cap, trusted_env)) = self.api.trusted_scope() else {
             return Err(DomainError::ServiceUnavailable(format!(
                 "external verifier is not configured for {}",
@@ -201,39 +187,212 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
                 "configured external verifier capability {trusted_cap:?} does not accept Lean L1 proofs"
             )));
         }
+
+        let job_id = random_job_id()?;
         let is_draft = input.operation == "verify_draft";
-        let req = VerifierRequestEnvelope {
-            schema_version: 1,
-            request_id: format!("pmjob-{}", &job_id[3..]),
-            project_id: contract_identifier("task", &ctx.task_id),
-            bench_id: crate::verifier::LEAN4_BENCH_ID.into(),
-            manifest_version: "1".into(),
-            work_id: contract_identifier("node", &ctx.node_id),
-            work_version: u64::try_from(ctx.node_version.max(1)).unwrap_or(1),
-            delivery_id: job_id.clone(),
-            capability: if is_draft {
-                "lean4:l1-draft".to_owned()
-            } else {
-                trusted_cap.to_owned()
-            },
-            environment_id: trusted_env.to_owned(),
-            content_sha256: assembled.content_sha256,
-        };
-        let reserved_req_json = serde_json::to_string(&req)
-            .map_err(|err| DomainError::Internal(format!("serialize request: {err}")))?;
         let verifier_target = if is_draft {
             "draft".to_owned()
         } else {
             "trusted".to_owned()
         };
-        let lean_payload = VerifierLeanPayload {
-            request: req,
-            source: assembled.source.clone(),
-            signatures: vec![assembled.signature.clone()],
-            allowed_imports: assembled.allowed_imports.clone(),
-            target_module: None,
-            allow_sorry: is_draft,
-            submitter_member_id: Some(input.member_id.clone()),
+
+        enum OutboundDispatch {
+            DefaultLean(VerifierLeanPayload),
+            PmevLean(VerifierLeanPayload),
+            PmevDag(VerifierDagPayload),
+        }
+
+        let (
+            outbound,
+            import_hint,
+            effective_imports_set,
+            stored_payload,
+            verifier_channel_str,
+            payload_zst,
+            payload_meta,
+            reserved_req_json,
+        ) = if let Some(ref raw_modules) = input.modules {
+            let packaged = package_pmev_dag_modules(
+                &ctx,
+                raw_modules,
+                &input.proof_body,
+                &input.helpers,
+                input.imports.as_deref(),
+            )?;
+            let req = VerifierRequestEnvelope {
+                schema_version: 1,
+                request_id: format!("pmjob-{}", &job_id[3..]),
+                project_id: contract_identifier("task", &ctx.task_id),
+                bench_id: crate::verifier::LEAN4_BENCH_ID.into(),
+                manifest_version: "1".into(),
+                work_id: contract_identifier("node", &ctx.node_id),
+                work_version: u64::try_from(ctx.node_version.max(1)).unwrap_or(1),
+                delivery_id: job_id.clone(),
+                capability: PMEV_DAG_L2_CAPABILITY.to_owned(),
+                environment_id: trusted_env.to_owned(),
+                content_sha256: packaged.manifest_sha256.clone(),
+            };
+            let reserved_req_json = serde_json::to_string(&req)
+                .map_err(|err| DomainError::Internal(format!("serialize request: {err}")))?;
+            let dag_payload = VerifierDagPayload {
+                request: req,
+                manifest: packaged.manifest_json.clone(),
+                sources: packaged.sources.clone(),
+                submitter_member_id: Some(input.member_id.clone()),
+            };
+            check_pmev_dag_body_size(&dag_payload)?;
+
+            let effective_vec: Vec<String> = packaged.effective_imports.iter().cloned().collect();
+            let proof_sha = hex::encode(Sha256::digest(packaged.settled_proof_body.as_bytes()));
+            let helpers_sha = hex::encode(Sha256::digest(packaged.settled_helpers.as_bytes()));
+
+            let mut stored_payload: Value =
+                serde_json::from_str(&input.payload_json).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = stored_payload.as_object_mut() {
+                obj.remove("modules");
+                obj.remove("proof_body");
+                obj.remove("helpers");
+                obj.insert("verifier_channel".into(), json!("pmev"));
+                obj.insert("is_multifile".into(), json!(true));
+                obj.insert("proof_body_in_zst".into(), json!(true));
+                obj.insert("proof_body_sha256".into(), json!(proof_sha));
+                obj.insert("helpers_sha256".into(), json!(helpers_sha));
+                obj.insert("imports".into(), json!(effective_vec));
+                obj.insert("manifest_sha256".into(), json!(packaged.manifest_sha256));
+                obj.insert("root_module".into(), json!(packaged.root_module));
+                obj.insert("user_root_module".into(), json!(packaged.user_root_module));
+                obj.insert("modules_summary".into(), json!(packaged.modules_summary));
+            }
+
+            let zst_bytes = encode_pmev_zst(&PmevZstEnvelope::Dag {
+                dag_payload: dag_payload.clone(),
+                commit_proof_body: (!is_draft).then(|| packaged.settled_proof_body.clone()),
+                commit_helpers: (!is_draft).then(|| packaged.settled_helpers.clone()),
+            })?;
+            let meta = json!({
+                "is_multifile": true,
+                "is_large_job": true,
+                "module_count": packaged.user_module_count,
+                "manifest_module_count": packaged.manifest_module_count,
+                "raw_total_bytes": packaged.raw_total_bytes,
+                "definitions_bytes": packaged.definitions_bytes,
+                "assembled_bytes": packaged.assembled_bytes,
+                "root_module": packaged.root_module,
+                "user_root_module": packaged.user_root_module,
+                "manifest_sha256": packaged.manifest_sha256,
+                "split_hints": packaged.split_hints,
+            });
+            (
+                OutboundDispatch::PmevDag(dag_payload),
+                None,
+                packaged.effective_imports,
+                stored_payload,
+                "pmev".to_owned(),
+                Some(zst_bytes),
+                Some(meta),
+                reserved_req_json,
+            )
+        } else {
+            let (assembled, hint) = assemble_with_hint(&ctx, &input, auto_narrow_init)?;
+            let import_hint = hint.map(|h| json!(h));
+            let effective_imports: Vec<String> =
+                assembled.effective_imports.iter().cloned().collect();
+            let mut stored_payload: Value =
+                serde_json::from_str(&input.payload_json).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = stored_payload.as_object_mut() {
+                obj.entry("imports")
+                    .or_insert_with(|| json!(effective_imports));
+                if let Some(hint) = &import_hint {
+                    obj.insert("import_hint".into(), hint.clone());
+                }
+            }
+            let req = VerifierRequestEnvelope {
+                schema_version: 1,
+                request_id: format!("pmjob-{}", &job_id[3..]),
+                project_id: contract_identifier("task", &ctx.task_id),
+                bench_id: crate::verifier::LEAN4_BENCH_ID.into(),
+                manifest_version: "1".into(),
+                work_id: contract_identifier("node", &ctx.node_id),
+                work_version: u64::try_from(ctx.node_version.max(1)).unwrap_or(1),
+                delivery_id: job_id.clone(),
+                capability: if is_draft {
+                    "lean4:l1-draft".to_owned()
+                } else {
+                    trusted_cap.to_owned()
+                },
+                environment_id: trusted_env.to_owned(),
+                content_sha256: assembled.content_sha256.clone(),
+            };
+            let reserved_req_json = serde_json::to_string(&req)
+                .map_err(|err| DomainError::Internal(format!("serialize request: {err}")))?;
+            let lean_payload = VerifierLeanPayload {
+                request: req,
+                source: assembled.source.clone(),
+                signatures: vec![assembled.signature.clone()],
+                allowed_imports: assembled.allowed_imports.clone(),
+                target_module: None,
+                allow_sorry: is_draft,
+                submitter_member_id: Some(input.member_id.clone()),
+            };
+
+            match input.verifier_channel {
+                VerifierChannel::Default => (
+                    OutboundDispatch::DefaultLean(lean_payload),
+                    import_hint,
+                    assembled.effective_imports,
+                    stored_payload,
+                    "default".to_owned(),
+                    None,
+                    None,
+                    reserved_req_json,
+                ),
+                VerifierChannel::Pmev => {
+                    check_pmev_lean_body_size(&lean_payload)?;
+                    let is_large = assembled.source.len() > MAX_DEFAULT_SINGLE_FILE_BYTES;
+                    let raw_bytes = input.proof_body.len().saturating_add(input.helpers.len());
+                    if raw_bytes > INLINE_PROOF_JSON_THRESHOLD_BYTES {
+                        if let Some(obj) = stored_payload.as_object_mut() {
+                            obj.remove("proof_body");
+                            obj.remove("helpers");
+                            obj.insert("verifier_channel".into(), json!("pmev"));
+                            obj.insert("proof_body_in_zst".into(), json!(true));
+                            obj.insert(
+                                "proof_body_sha256".into(),
+                                json!(hex::encode(Sha256::digest(input.proof_body.as_bytes()))),
+                            );
+                            obj.insert(
+                                "helpers_sha256".into(),
+                                json!(hex::encode(Sha256::digest(input.helpers.as_bytes()))),
+                            );
+                        }
+                    }
+                    let zst_bytes = encode_pmev_zst(&PmevZstEnvelope::SingleFile {
+                        lean_payload: lean_payload.clone(),
+                        commit_proof_body: (!is_draft).then(|| input.proof_body.clone()),
+                        commit_helpers: (!is_draft).then(|| input.helpers.clone()),
+                    })?;
+                    let meta = json!({
+                        "is_multifile": false,
+                        "is_large_job": is_large,
+                        "module_count": 1,
+                        "raw_total_bytes": raw_bytes,
+                        "definitions_bytes": 0,
+                        "assembled_bytes": assembled.source.len(),
+                        "root_module": Value::Null,
+                        "manifest_sha256": assembled.content_sha256,
+                    });
+                    (
+                        OutboundDispatch::PmevLean(lean_payload),
+                        import_hint,
+                        assembled.effective_imports,
+                        stored_payload,
+                        "pmev".to_owned(),
+                        Some(zst_bytes),
+                        Some(meta),
+                        reserved_req_json,
+                    )
+                }
+            }
         };
 
         // Reserve the job and draft budget, without renewing the lease, before
@@ -255,6 +414,9 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
                 explicit_submission: input.explicit_submission,
                 request_digest: input.request_digest.clone(),
                 payload_json: stored_payload.to_string(),
+                verifier_channel: verifier_channel_str,
+                payload_zst,
+                payload_meta,
                 verifier_target,
                 verifier_request_id: format!("pending-{}", &job_id[3..]),
                 verifier_request_json: reserved_req_json,
@@ -286,12 +448,41 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
             ImportPath::SingleNode
         };
         self.import_metrics
-            .record(path, ImportProfile::classify(&assembled.effective_imports));
-        if let Err(err) = self.api.enqueue_trusted_lean(&lean_payload).await {
-            let rejected = matches!(err, DomainError::BadRequest(_) | DomainError::Conflict(_))
-                || match self.api.probe_trusted_status(&lean_payload.request).await {
+            .record(path, ImportProfile::classify(&effective_imports_set));
+
+        let is_pmev_direct_data_lane = matches!(
+            outbound,
+            OutboundDispatch::PmevLean(_) | OutboundDispatch::PmevDag(_)
+        );
+        let (outbound_request, enqueue_res) = match &outbound {
+            OutboundDispatch::DefaultLean(lp) => {
+                (&lp.request, self.api.enqueue_trusted_lean(lp).await)
+            }
+            OutboundDispatch::PmevLean(lp) => (&lp.request, self.api.enqueue_pmev_lean(lp).await),
+            OutboundDispatch::PmevDag(dp) => (&dp.request, self.api.enqueue_trusted_dag(dp).await),
+        };
+        if let Err(err) = enqueue_res {
+            let definitely_uncommitted = matches!(
+                err,
+                DomainError::BadRequest(_) | DomainError::Conflict(_)
+            ) || (is_pmev_direct_data_lane
+                && pm_domain::is_uncommitted_pmev_unavailable(&err));
+            let rejected = if definitely_uncommitted {
+                true
+            } else {
+                match self.api.probe_trusted_status(outbound_request).await {
                     Ok(_) => false,
-                    Err(DomainError::NotFound(_)) if is_draft => true,
+                    // Data-only PMEV lanes (`PmevLean` / `PmevDag`) write no local
+                    // `same_host_plans` file, so an HTTP 404 from `/v1/status` proves
+                    // the remote verifier did not store the job (both draft & final).
+                    Err(DomainError::NotFound(_)) if is_draft || is_pmev_direct_data_lane => true,
+                    Err(probe_err)
+                        if is_pmev_direct_data_lane
+                            && pm_domain::is_pmev_unavailable(&err)
+                            && pm_domain::is_uncommitted_pmev_unavailable(&probe_err) =>
+                    {
+                        true
+                    }
                     Err(probe_err) => {
                         tracing::warn!(
                             job_id = %job_id,
@@ -301,7 +492,8 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
                         );
                         return Err(err);
                     }
-                };
+                }
+            };
             if rejected {
                 let _ = self
                     .repo
@@ -314,7 +506,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
             .repo
             .attach_external_job_request(
                 &job_id,
-                &lean_payload.request.request_id,
+                &outbound_request.request_id,
                 &reserved.record.verifier_request_json,
                 replay_time(),
             )

@@ -18,6 +18,7 @@ impl MemRepo {
         }
         job.status = "DONE".into();
         job.pending = false;
+        job.payload_zst = None;
         job.result_json = Some(result_json.to_owned());
         job.updated_at = now;
         let settled = job.clone();
@@ -76,6 +77,7 @@ impl MemRepo {
             .ok_or_else(|| DataError::NotFound(job_id.into()))?;
         job.status = "DONE".into();
         job.pending = false;
+        job.payload_zst = None;
         job.result_json = Some(result_json);
         job.updated_at = now;
         Ok(job.clone())
@@ -148,6 +150,7 @@ impl MemRepo {
             .ok_or_else(|| DataError::NotFound(job_id.into()))?;
         job.status = "DONE".into();
         job.pending = false;
+        job.payload_zst = None;
         job.result_json = Some(result_json);
         job.updated_at = now;
         Ok(job.clone())

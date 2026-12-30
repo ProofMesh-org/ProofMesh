@@ -11,6 +11,7 @@ async fn live_closure_precedes_independent_full() {
             submit_token: env("SUBMIT_TOKEN"),
             receipt_key: env("RECEIPT_KEY"),
             fallback_receipt_keys: vec![],
+            pmev_receipt_keys: vec![],
             worker_id: "worker".into(),
             capability: "lean4:l1".into(),
             environment_id: "lean436".into(),

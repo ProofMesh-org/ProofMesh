@@ -190,6 +190,7 @@ async fn run_single_workload(
                         DataError::Decode(_) => "decode",
                         DataError::Query(_) => "query",
                         DataError::InvalidGitHubSession => "invalid_github_session",
+                        DataError::TooManyRequests(_) => "too_many_requests",
                     };
                     *errors.entry(key.to_string()).or_default() += 1;
                 }

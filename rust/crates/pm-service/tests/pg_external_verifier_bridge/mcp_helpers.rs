@@ -105,6 +105,8 @@ fn mcp_dispatch_input(
         proof_body: proof_body.into(),
         helpers: String::new(),
         imports: Some(vec!["Mathlib".into()]),
+        verifier_channel: pm_domain::VerifierChannel::Default,
+        modules: None,
         agent_id: agent_id.into(),
         member_id: member_id.into(),
         authenticated_member: Some(member_id.into()),

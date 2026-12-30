@@ -158,6 +158,7 @@ fn proof_job(now: f64) -> CreateExternalVerificationJobRequest {
         verifier_request_json: "{}".into(),
         lease_ttl_seconds: 1200.,
         now,
+        ..Default::default()
     }
 }
 
@@ -531,6 +532,7 @@ fn replan_job(id: usize, now: f64) -> CreateExternalVerificationJobRequest {
         verifier_request_json: json!({"request_id": format!("pmreplan-{id}")}).to_string(),
         lease_ttl_seconds: 0.0,
         now,
+        ..Default::default()
     }
 }
 

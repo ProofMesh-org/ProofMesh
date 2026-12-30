@@ -2,7 +2,7 @@
 //! simp sets and instances depend on imports). Only an explicitly requested draft
 //! may try Init, and that draft still goes through normal assembly and verification.
 use super::assembly::{
-    assemble_leaf_obligation, glue_child_proposition_type, leaf_imports,
+    assemble_leaf_obligation_for_channel, glue_child_proposition_type, leaf_imports,
     validate_imports_against_allowlist, AssembledLeanLeaf,
 };
 use super::McpProofDispatchInput;
@@ -146,11 +146,12 @@ pub(super) fn assemble_with_hint(
     auto_narrow_init: bool,
 ) -> Result<(AssembledLeanLeaf, Option<ImportHint>), DomainError> {
     // Always validate the original request first, including the server allowlist.
-    let assembled = assemble_leaf_obligation(
+    let assembled = assemble_leaf_obligation_for_channel(
         ctx,
         &input.proof_body,
         &input.helpers,
         input.imports.as_deref(),
+        input.verifier_channel,
     )?;
     let hint = analyze_effective_imports(
         &assembled.effective_imports,
@@ -167,7 +168,13 @@ pub(super) fn assemble_with_hint(
         && input.helpers.trim().is_empty()
         && hint.as_ref().and_then(|h| h.suggested_imports.as_deref()) == Some(&[])
     {
-        let narrow = assemble_leaf_obligation(ctx, &input.proof_body, &input.helpers, Some(&[]))?;
+        let narrow = assemble_leaf_obligation_for_channel(
+            ctx,
+            &input.proof_body,
+            &input.helpers,
+            Some(&[]),
+            input.verifier_channel,
+        )?;
         return Ok((narrow, Some(ImportHint::narrowed())));
     }
     Ok((assembled, hint))

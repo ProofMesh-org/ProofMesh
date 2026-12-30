@@ -99,6 +99,7 @@ pub(crate) fn parse_verifier_quarantine_token(
         if t.submit_token == token
             || t.receipt_key == token
             || t.fallback_receipt_keys.iter().any(|k| k == &token)
+            || t.pmev_receipt_keys.iter().any(|k| k == &token)
         {
             return Err(
                 "PM_VERIFY_QUARANTINE_TOKEN must be distinct from PM_VERIFY_* secrets".into(),

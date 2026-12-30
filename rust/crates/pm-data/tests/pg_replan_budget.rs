@@ -188,6 +188,7 @@ async fn stale_preflight_cannot_admit_a_job_or_mutate_an_oversized_graph() {
         verifier_request_json: "{}".into(),
         lease_ttl_seconds: 0.,
         now: 1.,
+        ..Default::default()
     };
     let Err(DataError::Conflict(reason)) = repo.reserve_external_job(&job).await else {
         panic!("expected a reservation conflict")

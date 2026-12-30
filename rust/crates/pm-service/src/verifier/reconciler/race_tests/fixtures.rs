@@ -56,6 +56,8 @@ fn proof_input(sub: &str) -> McpProofDispatchInput {
         proof_body: "by decide".into(),
         helpers: String::new(),
         imports: Some(vec!["Mathlib".into()]),
+        verifier_channel: pm_domain::VerifierChannel::Default,
+        modules: None,
         agent_id: "Ada:1".into(),
         member_id: "Ada".into(),
         authenticated_member: Some("Ada".into()),

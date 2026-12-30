@@ -15,6 +15,7 @@ async fn auto_close_through_mcp_and_lean() {
             submit_token: std::env::var("PM_VERIFY_SUBMIT_TOKEN").unwrap(),
             receipt_key: std::env::var("PM_VERIFY_RECEIPT_KEY").unwrap(),
             fallback_receipt_keys: vec![],
+            pmev_receipt_keys: vec![],
             worker_id: "worker".into(),
             capability: "lean4:l1".into(),
             environment_id: "lean436".into(),

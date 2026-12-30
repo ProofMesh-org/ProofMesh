@@ -5,16 +5,38 @@ use super::plans::{
     write_same_host_lean_plan,
 };
 use super::{
-    check_lean_body_size, lean_enqueue_body, runner, verify_signed_status, ExternalVerifierApi,
-    ExternalVerifierConfig, HttpExternalVerifier, TrustedJobStatus, TrustedVerifierConfig,
+    check_lean_body_size, check_pmev_dag_body_size, check_pmev_lean_body_size, lean_enqueue_body,
+    runner, verify_signed_status_with_pmev_keys, ExternalVerifierApi, ExternalVerifierConfig,
+    HttpExternalVerifier, TrustedJobStatus, TrustedVerifierConfig, VerifierDagPayload,
     VerifierLeanPayload, VerifierRequestEnvelope, VerifierRunnerPayload,
 };
 use async_trait::async_trait;
-use pm_domain::DomainError;
+use pm_domain::{DomainError, VERIFIER_CHANNEL_HEADER};
 use serde_json::{json, Value};
 use std::{collections::BTreeSet, time::Duration};
 
 const MAX_RESPONSE_BYTES: usize = 262_144;
+const MAX_ERROR_RESPONSE_BYTES: usize = 16 * 1024;
+const PMEV_LARGE_ENQUEUE_TIMEOUT: Duration = Duration::from_secs(50);
+
+/// Whitelist-sanitizes a short diagnostic string from an upstream verifier or
+/// `pmev_gray_router.py` error envelope so raw submitted Lean code (`:=`,
+/// multi-line snippets), host paths, or secrets can never be echoed back.
+fn sanitize_verifier_error_detail(raw: Option<&str>, fallback: &str) -> String {
+    let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return fallback.to_owned();
+    };
+    if text.len() > 240
+        || text
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+        || text.contains(":=")
+        || pm_domain::contains_unsafe_client_error_detail(text)
+    {
+        return fallback.to_owned();
+    }
+    text.to_owned()
+}
 
 impl HttpExternalVerifier {
     pub fn new(config: ExternalVerifierConfig) -> Result<Self, String> {
@@ -87,19 +109,49 @@ impl HttpExternalVerifier {
         bearer: &str,
         body: &Value,
     ) -> Result<(u16, Value), DomainError> {
+        self.post_json_with_options(url, bearer, body, None, None)
+            .await
+    }
+
+    async fn post_json_with_options(
+        &self,
+        url: &str,
+        bearer: &str,
+        body: &Value,
+        verifier_channel: Option<&str>,
+        timeout_override: Option<Duration>,
+    ) -> Result<(u16, Value), DomainError> {
         let encoded = serde_json::to_vec(body)
             .map_err(|err| DomainError::Internal(format!("serialize verifier payload: {err}")))?;
-        let resp = self
+        let mut req_builder = self
             .http
             .post(url)
             .bearer_auth(bearer)
-            .header("content-type", "application/json")
-            .body(encoded)
-            .send()
-            .await
-            .map_err(|_| {
-                DomainError::ServiceUnavailable("external verifier request failed".into())
-            })?;
+            .header("content-type", "application/json");
+        if let Some(channel) = verifier_channel {
+            req_builder = req_builder.header(VERIFIER_CHANNEL_HEADER, channel);
+        }
+        if let Some(timeout) = timeout_override {
+            req_builder = req_builder.timeout(timeout);
+        }
+        let resp = match req_builder.body(encoded).send().await {
+            Ok(resp) => resp,
+            Err(send_err) => {
+                if verifier_channel == Some("pmev") {
+                    return Err(pm_domain::format_pmev_unavailable_error(
+                        if send_err.is_connect() {
+                            "PMEV grayscale verifier endpoint unreachable"
+                        } else {
+                            "PMEV grayscale verifier request failed"
+                        },
+                        send_err.is_connect(),
+                    ));
+                }
+                return Err(DomainError::ServiceUnavailable(
+                    "external verifier request failed".into(),
+                ));
+            }
+        };
         let status = resp.status().as_u16();
         if matches!(status, 200..=202) {
             let parsed = Self::read_bounded_json(resp).await?;
@@ -109,9 +161,15 @@ impl HttpExternalVerifier {
         if status == 404 && url.ends_with("/v1/status") {
             return Ok((status, Value::Null));
         }
-        // Rejection bodies can echo submitted source or host configuration.
+        // Read at most 16 KiB of error JSON so whitelisted protocol error codes
+        // (`pmev_grayscale_unavailable`, `definitions_budget_exceeded`,
+        // `manifest_rejected`) can be inspected without echoing raw source.
+        let err_json = match Self::read_bounded_bytes(resp, MAX_ERROR_RESPONSE_BYTES).await {
+            Ok(bytes) => serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+            Err(_) => Value::Null,
+        };
         tracing::warn!(status, "external verifier non-success response");
-        Ok((status, Value::Null))
+        Ok((status, err_json))
     }
 
     pub(super) async fn post_enqueue(
@@ -120,9 +178,30 @@ impl HttpExternalVerifier {
         request: &VerifierRequestEnvelope,
         body: &Value,
     ) -> Result<String, DomainError> {
+        self.post_enqueue_with_options(endpoint, request, body, None, None)
+            .await
+    }
+
+    pub(super) async fn post_enqueue_with_options(
+        &self,
+        endpoint: &str,
+        request: &VerifierRequestEnvelope,
+        body: &Value,
+        verifier_channel: Option<&str>,
+        timeout_override: Option<Duration>,
+    ) -> Result<String, DomainError> {
         let cfg = self.trusted()?;
         let url = format!("{}/v1/{endpoint}", cfg.url);
-        let error = match self.post_json(&url, &cfg.submit_token, body).await {
+        let error = match self
+            .post_json_with_options(
+                &url,
+                &cfg.submit_token,
+                body,
+                verifier_channel,
+                timeout_override,
+            )
+            .await
+        {
             Ok((200..=202, reply)) => {
                 if let Some(status @ ("enqueued" | "replayed")) = reply["status"].as_str() {
                     if reply["request_id"] == request.request_id {
@@ -136,10 +215,60 @@ impl HttpExternalVerifier {
                     "external verifier request conflict".into(),
                 ))
             }
-            Ok((400 | 413 | 422, _)) => {
-                return Err(DomainError::BadRequest(
-                    "external verifier rejected verification request".into(),
-                ))
+            Ok((400 | 413 | 422, reply)) => {
+                let raw_detail = reply["detail"]
+                    .as_str()
+                    .or_else(|| reply["message"].as_str());
+                return Err(match reply["error"].as_str() {
+                    Some(code) if code == pm_domain::DEFINITIONS_BUDGET_EXCEEDED_CODE => {
+                        let detail = sanitize_verifier_error_detail(
+                            raw_detail,
+                            "definitions modules exceed 2 MiB grayscale budget",
+                        );
+                        DomainError::BadRequest(format!(
+                            "{}: {detail}",
+                            pm_domain::DEFINITIONS_BUDGET_EXCEEDED_CODE
+                        ))
+                    }
+                    Some(code) if code == pm_domain::PMEV_MANIFEST_REJECTED_CODE => {
+                        let detail = sanitize_verifier_error_detail(
+                            raw_detail,
+                            "DAG manifest or module failed Mode-M validation",
+                        );
+                        DomainError::BadRequest(format!(
+                            "{}: {detail}",
+                            pm_domain::PMEV_MANIFEST_REJECTED_CODE
+                        ))
+                    }
+                    _ => DomainError::BadRequest(
+                        "external verifier rejected verification request".into(),
+                    ),
+                });
+            }
+            Ok((503, reply))
+                if reply["error"].as_str() == Some(pm_domain::PMEV_GRAYSCALE_UNAVAILABLE_CODE)
+                    || (verifier_channel == Some("pmev")
+                        && matches!(
+                            reply["error"].as_str(),
+                            Some("busy" | "queue_busy" | "database_busy")
+                        )) =>
+            {
+                let uncommitted = reply["uncommitted"].as_bool().unwrap_or(false)
+                    || matches!(
+                        reply["error"].as_str(),
+                        Some("busy" | "queue_busy" | "database_busy")
+                    );
+                let detail = sanitize_verifier_error_detail(
+                    reply["detail"]
+                        .as_str()
+                        .or_else(|| reply["message"].as_str()),
+                    "PMEV grayscale verifier is temporarily unavailable",
+                );
+                let err = pm_domain::format_pmev_unavailable_error(&detail, uncommitted);
+                if uncommitted {
+                    return Err(err);
+                }
+                err
             }
             Ok((status, _)) => {
                 let error = DomainError::ServiceUnavailable(format!(
@@ -150,12 +279,28 @@ impl HttpExternalVerifier {
                 }
                 error
             }
-            Err(error) => error,
+            Err(error) => {
+                if pm_domain::is_uncommitted_pmev_unavailable(&error) {
+                    return Err(error);
+                }
+                error
+            }
         };
         // A lost response or proxy failure can hide a successful enqueue. Only
         // acknowledge it if the verifier confirms the original request binding.
         match self.probe_trusted_status(request).await {
             Ok(_) => Ok("enqueued".into()),
+            Err(DomainError::NotFound(_))
+                if verifier_channel == Some("pmev") && pm_domain::is_pmev_unavailable(&error) =>
+            {
+                let detail = error
+                    .to_string()
+                    .strip_prefix(pm_domain::PMEV_GRAYSCALE_UNAVAILABLE_CODE)
+                    .map(pm_domain::clean_pmev_structured_detail)
+                    .unwrap_or("PMEV grayscale verifier is temporarily unavailable")
+                    .to_owned();
+                Err(pm_domain::format_pmev_unavailable_error(&detail, true))
+            }
             Err(_) => Err(error),
         }
     }
@@ -205,6 +350,41 @@ impl ExternalVerifierApi for HttpExternalVerifier {
         let body = lean_enqueue_body(cfg, payload)?;
         self.post_enqueue("enqueue-lean", &payload.request, &body)
             .await
+    }
+
+    async fn enqueue_pmev_lean(
+        &self,
+        payload: &VerifierLeanPayload,
+    ) -> Result<String, DomainError> {
+        let cfg = self.trusted()?;
+        let body = lean_enqueue_body(cfg, payload)?;
+        check_pmev_lean_body_size(&body)?;
+        self.post_enqueue_with_options(
+            "enqueue-lean",
+            &payload.request,
+            &body,
+            Some("pmev"),
+            Some(PMEV_LARGE_ENQUEUE_TIMEOUT),
+        )
+        .await
+    }
+
+    async fn enqueue_trusted_dag(
+        &self,
+        payload: &VerifierDagPayload,
+    ) -> Result<String, DomainError> {
+        let _cfg = self.trusted()?;
+        check_pmev_dag_body_size(payload)?;
+        let body = serde_json::to_value(payload)
+            .map_err(|err| DomainError::Internal(format!("serialize DAG payload: {err}")))?;
+        self.post_enqueue_with_options(
+            "enqueue-dag",
+            &payload.request,
+            &body,
+            Some("pmev"),
+            Some(PMEV_LARGE_ENQUEUE_TIMEOUT),
+        )
+        .await
     }
 
     async fn enqueue_trusted_runner(
@@ -275,6 +455,16 @@ impl ExternalVerifierApi for HttpExternalVerifier {
                     "external verifier request not found".into(),
                 ));
             }
+            503 if reply["error"].as_str() == Some(pm_domain::PMEV_GRAYSCALE_UNAVAILABLE_CODE) => {
+                let uncommitted = reply["uncommitted"].as_bool().unwrap_or(false);
+                let detail = sanitize_verifier_error_detail(
+                    reply["detail"]
+                        .as_str()
+                        .or_else(|| reply["message"].as_str()),
+                    "PMEV grayscale verifier status unavailable",
+                );
+                return Err(pm_domain::format_pmev_unavailable_error(&detail, uncommitted));
+            }
             _ => {
                 return Err(DomainError::ServiceUnavailable(format!(
                     "external verifier status failed with HTTP {status}"
@@ -286,7 +476,9 @@ impl ExternalVerifierApi for HttpExternalVerifier {
         for fallback in &cfg.fallback_receipt_keys {
             keys.push(fallback.as_str());
         }
-        let parsed = verify_signed_status(&reply, request, &keys, &cfg.worker_id)?;
+        let pmev_keys: Vec<&str> = cfg.pmev_receipt_keys.iter().map(String::as_str).collect();
+        let parsed =
+            verify_signed_status_with_pmev_keys(&reply, request, &keys, &pmev_keys, &cfg.worker_id)?;
         if matches!(
             parsed,
             TrustedJobStatus::Completed { .. }

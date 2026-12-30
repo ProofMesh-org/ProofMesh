@@ -38,6 +38,7 @@ pub(super) fn closure_client() -> Result<HttpExternalVerifier, DomainError> {
             receipt_key,
             submit_token,
             fallback_receipt_keys: Vec::new(),
+            pmev_receipt_keys: Vec::new(),
             capability: "lean4:closure-v1".into(),
             required_modules: Default::default(),
             same_host_plans: None,

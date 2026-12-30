@@ -94,9 +94,13 @@ impl DecompositionVerificationContext {
     }
 }
 
+fn default_verifier_channel() -> String {
+    "default".to_string()
+}
+
 /// Stored row in `external_verification_jobs` linking a public `vj_*` job to
 /// an external `pm-verifier-server` or `pm-draft-server` request.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExternalVerificationJobRecord {
     pub job_id: String,
     pub operation: String,
@@ -112,6 +116,12 @@ pub struct ExternalVerificationJobRecord {
     pub explicit_submission: bool,
     pub request_digest: String,
     pub payload_json: String,
+    #[serde(default = "default_verifier_channel")]
+    pub verifier_channel: String,
+    #[serde(default)]
+    pub payload_zst: Option<Vec<u8>>,
+    #[serde(default)]
+    pub payload_meta: Option<Value>,
     pub verifier_target: String,
     pub verifier_request_id: String,
     pub verifier_request_json: String,
@@ -120,6 +130,38 @@ pub struct ExternalVerificationJobRecord {
     pub result_json: Option<String>,
     pub created_at: f64,
     pub updated_at: f64,
+}
+
+impl Default for ExternalVerificationJobRecord {
+    fn default() -> Self {
+        Self {
+            job_id: String::new(),
+            operation: String::new(),
+            node_id: String::new(),
+            task_id: String::new(),
+            node_version: 0,
+            lease_epoch: 0,
+            agent_id: String::new(),
+            member_id: String::new(),
+            authenticated_member: None,
+            instance_session: None,
+            submission_id: String::new(),
+            explicit_submission: false,
+            request_digest: String::new(),
+            payload_json: String::new(),
+            verifier_channel: default_verifier_channel(),
+            payload_zst: None,
+            payload_meta: None,
+            verifier_target: String::new(),
+            verifier_request_id: String::new(),
+            verifier_request_json: String::new(),
+            status: String::new(),
+            pending: false,
+            result_json: None,
+            created_at: 0.0,
+            updated_at: 0.0,
+        }
+    }
 }
 
 impl ExternalVerificationJobRecord {
@@ -216,11 +258,69 @@ pub struct CreateExternalVerificationJobRequest {
     pub explicit_submission: bool,
     pub request_digest: String,
     pub payload_json: String,
+    #[serde(default = "default_verifier_channel")]
+    pub verifier_channel: String,
+    #[serde(default)]
+    pub payload_zst: Option<Vec<u8>>,
+    #[serde(default)]
+    pub payload_meta: Option<Value>,
     pub verifier_target: String,
     pub verifier_request_id: String,
     pub verifier_request_json: String,
     pub lease_ttl_seconds: f64,
     pub now: f64,
+}
+
+impl Default for CreateExternalVerificationJobRequest {
+    fn default() -> Self {
+        Self {
+            job_id: String::new(),
+            operation: String::new(),
+            node_id: String::new(),
+            task_id: String::new(),
+            node_version: 0,
+            lease_epoch: 0,
+            agent_id: String::new(),
+            member_id: String::new(),
+            authenticated_member: None,
+            instance_session: None,
+            submission_id: String::new(),
+            explicit_submission: false,
+            request_digest: String::new(),
+            payload_json: String::new(),
+            verifier_channel: default_verifier_channel(),
+            payload_zst: None,
+            payload_meta: None,
+            verifier_target: String::new(),
+            verifier_request_id: String::new(),
+            verifier_request_json: String::new(),
+            lease_ttl_seconds: 0.0,
+            now: 0.0,
+        }
+    }
+}
+
+impl CreateExternalVerificationJobRequest {
+    pub fn is_pmev_multifile(&self) -> bool {
+        self.verifier_channel == "pmev"
+            && self
+                .payload_meta
+                .as_ref()
+                .and_then(|m| m.get("is_multifile"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+    }
+
+    pub fn is_pmev_large_job(&self) -> bool {
+        self.verifier_channel == "pmev"
+            && (self.is_pmev_multifile()
+                || self
+                    .payload_meta
+                    .as_ref()
+                    .and_then(|m| m.get("is_large_job"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false))
+    }
 }
 
 /// Result of reserving an `external_verification_jobs` row prior to outbound

@@ -15,6 +15,7 @@ pub enum ClientErrorKind {
     Forbidden,
     NotFound,
     Conflict,
+    TooManyRequests,
     ServiceUnavailable,
     Internal,
 }
@@ -29,6 +30,7 @@ impl ClientErrorKind {
             Self::Forbidden => "forbidden",
             Self::NotFound => "not_found",
             Self::Conflict => "conflict",
+            Self::TooManyRequests => "too_many_requests",
             Self::ServiceUnavailable => "service_unavailable",
             Self::Internal => "internal_error",
         }
@@ -147,6 +149,9 @@ pub fn project_client_error(err: &DomainError) -> ClientErrorProjection {
         DomainError::Forbidden(msg) => project_message(ClientErrorKind::Forbidden, msg),
         DomainError::NotFound(msg) => project_message(ClientErrorKind::NotFound, msg),
         DomainError::Conflict(msg) => project_message(ClientErrorKind::Conflict, msg),
+        DomainError::TooManyRequests(msg) => {
+            project_message(ClientErrorKind::TooManyRequests, msg)
+        }
         DomainError::ServiceUnavailable(msg) => {
             project_message(ClientErrorKind::ServiceUnavailable, msg)
         }

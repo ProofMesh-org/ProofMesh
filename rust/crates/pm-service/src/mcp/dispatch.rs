@@ -241,6 +241,23 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                         "sanitized MCP tool error"
                     );
                 }
+                if !projection.redacted_for_client {
+                    for (code, retryable) in pm_domain::PMEV_STRUCTURED_ERROR_CODES {
+                        if let Some(rest) = projection.client_message.strip_prefix(code) {
+                            let detail = pm_domain::clean_pmev_structured_detail(rest);
+                            return tool_ok(
+                                rpc_id,
+                                &json!({
+                                    "ok": false,
+                                    "error": code,
+                                    "error_code": code,
+                                    "retryable": retryable,
+                                    "message": if detail.is_empty() { code } else { detail },
+                                }),
+                            );
+                        }
+                    }
+                }
                 if let DomainError::Conflict(message) = &err {
                     if message.starts_with("LEASE_LIMIT_REACHED")
                         || message.starts_with("INSTANCE_BUSY")

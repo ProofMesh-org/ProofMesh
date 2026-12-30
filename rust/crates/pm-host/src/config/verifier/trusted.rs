@@ -15,6 +15,9 @@ pub(super) fn parse_trusted(
     let submit_token = nonempty(lookup, "PM_VERIFY_SUBMIT_TOKEN");
     let receipt_key = nonempty(lookup, "PM_VERIFY_RECEIPT_KEY");
     let fallback_raw = nonempty(lookup, "PM_VERIFY_RECEIPT_FALLBACK_KEYS");
+    let pmev_keys_raw = nonempty(lookup, "PM_PMEV_RECEIPT_KEYS");
+    let pmev_single_key = nonempty(lookup, "PM_PMEV_RECEIPT_KEY");
+    let pmev_dag_key = nonempty(lookup, "PM_PMEV_DAG_RECEIPT_KEY");
     let worker_id = nonempty(lookup, "PM_VERIFY_WORKER_ID");
     let capability = nonempty(lookup, "PM_VERIFY_CAPABILITY");
     let environment_id = nonempty(lookup, "PM_VERIFY_ENVIRONMENT");
@@ -46,6 +49,9 @@ pub(super) fn parse_trusted(
         &submit_token,
         &receipt_key,
         &fallback_raw,
+        &pmev_keys_raw,
+        &pmev_single_key,
+        &pmev_dag_key,
         &worker_id,
         &capability,
         &environment_id,
@@ -118,6 +124,42 @@ pub(super) fn parse_trusted(
         }
     }
 
+    let mut pmev_receipt_keys = Vec::new();
+    if let Some(raw) = pmev_keys_raw {
+        for entry in raw.split(',') {
+            let part = entry.trim();
+            if part.is_empty() {
+                return Err(
+                    "PM_PMEV_RECEIPT_KEYS must not contain empty comma-separated entries".into(),
+                );
+            }
+            if !is_valid_verifier_secret(part) || part == submit_token {
+                return Err(
+                    "each PM_PMEV_RECEIPT_KEYS entry must be >= 32 ASCII graphic chars and distinct from submit token"
+                        .into(),
+                );
+            }
+            if !pmev_receipt_keys.iter().any(|k| k == part) {
+                pmev_receipt_keys.push(part.to_owned());
+            }
+        }
+    }
+    for (var_name, opt_val) in [
+        ("PM_PMEV_RECEIPT_KEY", pmev_single_key),
+        ("PM_PMEV_DAG_RECEIPT_KEY", pmev_dag_key),
+    ] {
+        if let Some(part) = opt_val {
+            if !is_valid_verifier_secret(&part) || part == submit_token {
+                return Err(format!(
+                    "{var_name} must be >= 32 ASCII graphic chars and distinct from submit token"
+                ));
+            }
+            if !pmev_receipt_keys.iter().any(|k| k == &part) {
+                pmev_receipt_keys.push(part);
+            }
+        }
+    }
+
     if !required_modules.is_empty() && (capability != "lean4:l1" || same_host_plans.is_some()) {
         return Err(
             "PM_VERIFY_REQUIRED_MODULES requires data-only PM_VERIFY_CAPABILITY=lean4:l1".into(),
@@ -136,6 +178,7 @@ pub(super) fn parse_trusted(
         submit_token,
         receipt_key,
         fallback_receipt_keys,
+        pmev_receipt_keys,
         worker_id,
         capability,
         environment_id,

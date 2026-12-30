@@ -4,7 +4,7 @@ use super::{
     extract_peak_rss_mb_from_map, is_valid_verifier_identifier, ExhaustionReason, TrustedJobStatus,
     VerifierRequestEnvelope, SIGNING_DOMAIN,
 };
-use crate::verifier::is_lean_l1_capability;
+use crate::verifier::is_lean_verified_proof_capability;
 use hmac::{Hmac, Mac};
 use pm_domain::DomainError;
 use serde_json::Value;
@@ -27,6 +27,20 @@ pub fn verify_signed_status(
     view: &Value,
     expected_request: &VerifierRequestEnvelope,
     keys: &[&str],
+    expected_worker_id: &str,
+) -> Result<TrustedJobStatus, DomainError> {
+    verify_signed_status_with_pmev_keys(view, expected_request, keys, &[], expected_worker_id)
+}
+
+/// Verifies a `/v1/status` response supporting both primary/fallback receipt
+/// keys (`PM_VERIFY_RECEIPT_KEY` + `PM_VERIFY_RECEIPT_FALLBACK_KEYS`) and
+/// optional independent PMEV grayscale receipt keys (`PM_PMEV_RECEIPT_KEYS` for
+/// Xi'an PMEV `lean4:l1` and `lean4:dag-l2` lanes).
+pub fn verify_signed_status_with_pmev_keys(
+    view: &Value,
+    expected_request: &VerifierRequestEnvelope,
+    keys: &[&str],
+    pmev_keys: &[&str],
     expected_worker_id: &str,
 ) -> Result<TrustedJobStatus, DomainError> {
     let expected_val = serde_json::to_value(expected_request)
@@ -117,14 +131,18 @@ pub fn verify_signed_status(
     let tag = hex::decode(mac_hex)
         .map_err(|_| DomainError::Internal("external verifier returned invalid mac hex".into()))?;
 
-    let authenticated = keys.iter().any(|key| {
-        Hmac::<Sha256>::new_from_slice(key.as_bytes()).is_ok_and(|mut mac| {
-            mac.update(SIGNING_DOMAIN);
-            mac.update(payload.as_bytes());
-            mac.verify_slice(&tag).is_ok()
+    let verify_with = |candidate_keys: &[&str]| -> bool {
+        candidate_keys.iter().any(|key| {
+            Hmac::<Sha256>::new_from_slice(key.as_bytes()).is_ok_and(|mut mac| {
+                mac.update(SIGNING_DOMAIN);
+                mac.update(payload.as_bytes());
+                mac.verify_slice(&tag).is_ok()
+            })
         })
-    });
-    if !authenticated {
+    };
+    let primary_authenticated = verify_with(keys);
+    let pmev_authenticated = verify_with(pmev_keys);
+    if !primary_authenticated && !pmev_authenticated {
         return Err(DomainError::Internal(
             "external verifier receipt HMAC authentication failed".into(),
         ));
@@ -136,14 +154,17 @@ pub fn verify_signed_status(
     let fields = expected_val
         .as_object()
         .ok_or_else(|| DomainError::Internal("expected request is not an object".into()))?;
-    let worker_matches =
-        if expected_worker_id == "*" && is_lean_l1_capability(&expected_request.capability) {
-            receipt["worker_id"]
-                .as_str()
-                .is_some_and(is_valid_verifier_identifier)
-        } else {
-            receipt["worker_id"].as_str() == Some(expected_worker_id)
-        };
+    let wildcard_pool = (expected_worker_id == "*"
+        || pmev_authenticated
+        || expected_request.capability == pm_domain::PMEV_DAG_L2_CAPABILITY)
+        && is_lean_verified_proof_capability(&expected_request.capability);
+    let worker_matches = if wildcard_pool {
+        receipt["worker_id"]
+            .as_str()
+            .is_some_and(is_valid_verifier_identifier)
+    } else {
+        receipt["worker_id"].as_str() == Some(expected_worker_id)
+    };
     if fields.len() != 11
         || !fields.iter().all(|(k, v)| receipt.get(k) == Some(v))
         || !worker_matches
@@ -170,7 +191,7 @@ pub fn verify_signed_status(
     let verified = match (outcome.as_str(), trusted, failure_class.as_deref()) {
         // Lab Runner passes are valid experiment outcomes, not verified proofs.
         ("passed", true, None) => {
-            is_lean_l1_capability(&expected_request.capability)
+            is_lean_verified_proof_capability(&expected_request.capability)
                 || (expected_request.capability == "lean4:closure-v1"
                     && receipt["detail"]
                         .as_str()

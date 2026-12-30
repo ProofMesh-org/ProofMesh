@@ -28,6 +28,7 @@ async fn http_client_same_host_plan_mode_writes_atomic_plan_and_calls_v1_enqueue
             submit_token: submit_token.into(),
             receipt_key: "receipt-secret-0123456789abcdef01234".into(),
             fallback_receipt_keys: vec![],
+            pmev_receipt_keys: vec![],
             worker_id: "worker-1".into(),
             capability: "lean4:l1".into(),
             environment_id: "lean436".into(),

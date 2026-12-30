@@ -132,6 +132,8 @@ fn unwired_config() -> HostConfig {
         points_service_url: None,
         points_service_token: None,
         pmev_settlement_token: None,
+        pmev_max_member_large_inflight: pm_domain::DEFAULT_PMEV_MAX_MEMBER_LARGE_INFLIGHT,
+        pmev_max_global_dag_inflight: pm_domain::DEFAULT_PMEV_MAX_GLOBAL_DAG_INFLIGHT,
         external_verifier: None,
         delivery_verifiers: Vec::new(),
         verifier_quarantine_token: None,
