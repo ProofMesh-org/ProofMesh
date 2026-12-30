@@ -95,7 +95,8 @@ pub(in crate::repo::external_verifier) async fn commit_verified_proof_and_comple
     // Count pool, savepoint and row-lock waits once. Keep the lease decision,
     // contribution session, job and audit on the same logical timestamp.
     let commit_res =
-        execute_commit_verified_proof_in_tx(repo, commit_req, &mut sp, Some(job_id), || now).await;
+        execute_commit_verified_proof_in_tx(repo, commit_req, &mut sp, Some(job_id), || now, false)
+            .await;
     match commit_res {
         Ok(outcome) => {
             let result_json =
@@ -103,6 +104,14 @@ pub(in crate::repo::external_verifier) async fn commit_verified_proof_and_comple
             if let Some(settled) =
                 update_pending_job(&mut sp, job_id, None, &result_json, now).await?
             {
+                repo.enqueue_points_claim(
+                    &mut sp,
+                    "PROOF_SOLVED",
+                    &settled.node_id,
+                    &settled.member_id,
+                    now,
+                )
+                .await?;
                 record_external_verification_run(&mut sp, &settled, &result_json, now).await?;
                 sp.commit().await?;
                 tx.commit().await?;
@@ -171,6 +180,23 @@ pub(in crate::repo::external_verifier) async fn commit_decomposition_and_complet
             )
             .await?
             {
+                let auto_close = serde_json::from_str::<serde_json::Value>(&existing.payload_json)
+                    .ok()
+                    .and_then(|value| value.get("auto_close").cloned())
+                    .and_then(|value| value.as_array().cloned())
+                    .is_some_and(|items| !items.is_empty());
+                repo.enqueue_points_claim(
+                    &mut sp,
+                    if auto_close {
+                        "PROOF_SOLVED"
+                    } else {
+                        "DECOMP_ACCEPTED"
+                    },
+                    &settled.node_id,
+                    &settled.member_id,
+                    now,
+                )
+                .await?;
                 record_external_verification_run(&mut sp, &settled, &result_json, now).await?;
                 sp.commit().await?;
                 tx.commit().await?;

@@ -48,9 +48,13 @@ pub(super) async fn commit_decomposition(
 ) -> Result<CommitDecompositionOutcome, DataError> {
     let started = Instant::now();
     let mut tx = repo.pool.begin_read_write().await?;
-    let outcome = execute_commit_decomposition_in_tx(repo, req, &mut tx, || {
-        req.now + started.elapsed().as_secs_f64()
-    })
+    let outcome = execute_commit_decomposition_in_tx(
+        repo,
+        req,
+        &mut tx,
+        || req.now + started.elapsed().as_secs_f64(),
+        true,
+    )
     .await?;
     tx.commit().await?;
     Ok(outcome)
@@ -67,6 +71,7 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
     req: &CommitDecompositionRequest,
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     settlement_time: impl FnOnce() -> f64,
+    enqueue_points: bool,
 ) -> Result<CommitDecompositionOutcome, DataError> {
     let mut request = req.clone();
     for child in &mut request.children {
@@ -354,14 +359,16 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
     .execute(&mut **tx)
     .await?;
 
-    repo.enqueue_points_claim(
-        tx,
-        "DECOMP_ACCEPTED",
-        &req.parent_node_id,
-        &req.member_key,
-        now,
-    )
-    .await?;
+    if enqueue_points {
+        repo.enqueue_points_claim(
+            tx,
+            "DECOMP_ACCEPTED",
+            &req.parent_node_id,
+            &req.member_key,
+            now,
+        )
+        .await?;
+    }
     let total_tokens =
         super::effective_total_tokens(req.input_tokens, req.output_tokens, req.total_tokens);
     sqlx::query(CLOSE_SESSION_ON_TERMINAL)

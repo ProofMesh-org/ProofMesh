@@ -198,7 +198,8 @@ pub(super) async fn commit_in_transaction(
     req: &CommitVerifiedProofRequest,
     mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
 ) -> Result<CommitVerifiedProofOutcome, DataError> {
-    let outcome = execute_commit_verified_proof_in_tx(repo, req, &mut tx, None, || req.now).await?;
+    let outcome =
+        execute_commit_verified_proof_in_tx(repo, req, &mut tx, None, || req.now, true).await?;
     tx.commit().await?;
     Ok(outcome)
 }
@@ -214,6 +215,7 @@ pub(crate) async fn execute_commit_verified_proof_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     accepted_job: Option<&str>,
     settlement_time: impl FnOnce() -> f64,
+    enqueue_points: bool,
 ) -> Result<CommitVerifiedProofOutcome, DataError> {
     let started = Instant::now();
     let row = sqlx::query(
@@ -313,8 +315,10 @@ pub(crate) async fn execute_commit_verified_proof_in_tx(
             .fetch_one(&mut **tx)
             .await?;
 
-    repo.enqueue_points_claim(tx, "PROOF_SOLVED", &req.node_id, &req.member_key, now)
-        .await?;
+    if enqueue_points {
+        repo.enqueue_points_claim(tx, "PROOF_SOLVED", &req.node_id, &req.member_key, now)
+            .await?;
+    }
 
     // Supersede any pending replan proposals targeting the now-VERIFIED node
     // (`nodes -> tasks -> replan_proposals` lock order).
