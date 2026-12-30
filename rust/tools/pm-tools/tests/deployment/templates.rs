@@ -88,9 +88,41 @@ fn caddy_template_worker_account_and_client_contracts() {
         );
     }
 }
+// Check the effective executable in the service template, not mentions of
+// language names or comments. An empty ExecStart resets prior entries.
+fn service_exec_start_programs(unit: &str) -> Vec<&str> {
+    let mut service = false;
+    let mut programs = Vec::new();
+    for line in unit.lines().map(str::trim) {
+        if line.starts_with('[') {
+            service = line == "[Service]";
+            continue;
+        }
+        if !service || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim() != "ExecStart" {
+            continue;
+        }
+        if let Some(program) = value.split_whitespace().next() {
+            programs.push(program.trim_matches(['"', '\'']));
+        } else {
+            programs.clear();
+        }
+    }
+    programs
+}
+
 #[test]
 fn service_inherits_host_environment() {
     let unit = template("pm-host.service.example");
+    assert_eq!(
+        service_exec_start_programs(&unit),
+        ["/opt/proofmesh/bin/pm-host"]
+    );
     assert!(unit.contains("EnvironmentFile=/etc/proofmesh/pm-host.env"));
     assert!(!unit.contains("Environment=PROOFMESH_RUST_BIND"));
 }
@@ -163,7 +195,10 @@ fn blue_green_production_templates_match_slot_contract() {
     assert!(unit.contains("EnvironmentFile=/etc/proofmesh/pm-host.env"));
     assert!(unit.contains("EnvironmentFile=/etc/proofmesh/pm-host-%i.env"));
     assert!(unit.contains("EnvironmentFile=-/opt/proofmesh/production/host-%i/host.env"));
-    assert!(unit.contains("ExecStart=/opt/proofmesh/production/host-%i/bin/pm-host"));
+    assert_eq!(
+        service_exec_start_programs(&unit),
+        ["/opt/proofmesh/production/host-%i/bin/pm-host"]
+    );
     assert!(unit.contains("KillMode=mixed"));
     assert!(unit.contains("TimeoutStopSec=45"));
     assert!(!unit.contains("Environment=PROOFMESH_RUST_BIND"));
