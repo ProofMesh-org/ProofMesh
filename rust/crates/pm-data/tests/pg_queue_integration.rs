@@ -407,7 +407,7 @@ fn external_reserve_req(
 }
 
 // Keep direct tests at the crate root so their libtest names stay unchanged.
-include!("pg_queue_integration/commits.rs");
+include!("pg_queue_integration/commits/mod.rs");
 include!("pg_queue_integration/reservations.rs");
 include!("pg_queue_integration/rollback.rs");
 include!("pg_queue_integration/refunds.rs");
