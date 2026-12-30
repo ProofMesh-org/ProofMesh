@@ -567,8 +567,8 @@ impl HostConfig {
         let points_service_url = lookup("PROOFMESH_POINTS_SERVICE_URL")
             .map(|v| v.trim().to_owned())
             .filter(|v| !v.is_empty());
-        let points_service_token = lookup("PROOFMESH_POINTS_SERVICE_TOKEN")
-            .filter(|v| !v.trim().is_empty());
+        let points_service_token =
+            lookup("PROOFMESH_POINTS_SERVICE_TOKEN").filter(|v| !v.trim().is_empty());
         if scoring_mode == pm_service::points::ScoringMode::Microservice
             && (points_service_url
                 .as_deref()
