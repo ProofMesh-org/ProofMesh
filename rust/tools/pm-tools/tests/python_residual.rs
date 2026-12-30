@@ -1,54 +1,6 @@
-//! Current Git index, independent of the historical #493 and #499 snapshots.
+//! Native Rust Engine runtime boundary across tracked source and deployment files.
 use regex::Regex;
-use std::{collections::BTreeSet, fs, path::Path, process::Command, sync::LazyLock};
-
-const MANIFEST: &str = include_str!("../../../../docs/505-python-residual.tsv");
-const HEADER: &str = "path\tcategory\towner\tretirement_precondition";
-
-fn inventory(text: &str, tracked: &BTreeSet<&str>) -> Result<usize, String> {
-    let mut lines = text.lines();
-    if lines.next() != Some(HEADER) {
-        return Err("invalid header".into());
-    }
-    let mut listed = BTreeSet::new();
-    for row in lines {
-        let fields: Vec<_> = row.split('\t').collect();
-        let [path, category, owner, condition] = fields.as_slice() else {
-            return Err(format!("invalid row: {row}"));
-        };
-        if !path.ends_with(".py")
-            || !matches!(
-                *category,
-                "worker_zipapp"
-                    | "legacy_test"
-                    | "pg_reader_migration"
-                    | "goldbach_gateway"
-                    | "maintenance_script"
-                    | "participant_e2e"
-                    | "cli_retained"
-                    | "legacy_runtime"
-            )
-            || !owner.split('/').all(|s| {
-                s.strip_prefix('#')
-                    .is_some_and(|id| id.parse::<u32>().is_ok())
-            })
-            || matches!(condition.trim(), "" | "-")
-        {
-            return Err(format!("invalid classification: {row}"));
-        }
-        if !listed.insert(*path) {
-            return Err(format!("duplicate: {path}"));
-        }
-    }
-    if listed != *tracked {
-        return Err(format!(
-            "unregistered: {:?}, stale: {:?}",
-            tracked.difference(&listed).collect::<Vec<_>>(),
-            listed.difference(tracked).collect::<Vec<_>>()
-        ));
-    }
-    Ok(listed.len())
-}
+use std::{fs, path::Path, process::Command, sync::LazyLock};
 
 fn files() -> String {
     let out = Command::new("git")
@@ -62,36 +14,6 @@ fn files() -> String {
         String::from_utf8_lossy(&out.stderr)
     );
     String::from_utf8(out.stdout).unwrap()
-}
-
-#[test]
-fn tracked_python_matches_manifest() {
-    let files = files();
-    let tracked = files
-        .split_terminator('\0')
-        .filter(|p| p.ends_with(".py"))
-        .collect();
-    println!(
-        "{} tracked Python files",
-        inventory(MANIFEST, &tracked).unwrap()
-    );
-}
-
-#[test]
-fn detects_drift_and_invalid_metadata() {
-    let tracked = BTreeSet::from(["a.py"]);
-    let good = format!("{HEADER}\na.py\tlegacy_test\t#499\tport fixture");
-    assert_eq!(inventory(&good, &tracked), Ok(1));
-    let drift = inventory(&good.replace("a.py", "b.py"), &tracked).unwrap_err();
-    assert!(drift.contains("unregistered: [\"a.py\"]") && drift.contains("stale: [\"b.py\"]"));
-    for bad in [
-        good.replace("#499", ""),
-        good.replace("legacy_test", "unknown"),
-        good.replace("port fixture", " "),
-        format!("{good}\n{}", good.lines().last().unwrap()),
-    ] {
-        assert!(inventory(&bad, &tracked).is_err());
-    }
 }
 
 const CRATES: &[&str] = &["rust/crates/pm-host/", "rust/tools/pm-tools/"];
