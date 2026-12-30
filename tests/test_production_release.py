@@ -17,6 +17,7 @@ import yaml
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "deploy/production"))
 import plan
 if sys.platform != "win32":
+    import fcntl
     import receive
     REAL_TRUSTED_OAUTH_ORIGIN = receive.trusted_oauth_origin
     REAL_CHECK_MCP = receive.check_mcp
@@ -2877,7 +2878,19 @@ def test_blue_green_host_cutover_alternates_slots_and_boot_units_zero_downtime(t
             enabled_units.discard(cmd[2])
         return subprocess.CompletedProcess(cmd, 0)
 
+    def check_catalog_lock(*, frozen):
+        fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            if frozen:
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            else:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        finally:
+            os.close(fd)
+
     def verify_slot(target, slot):
+        check_catalog_lock(frozen=True)
         events.append(("verify_slot", slot, target.name))
         assert (tmp_path / f"host-{slot}").resolve() == target
         active = (tmp_path / receive.HOST_SLOT_FILE).read_text().strip()
@@ -2886,12 +2899,14 @@ def test_blue_green_host_cutover_alternates_slots_and_boot_units_zero_downtime(t
             assert receive.HOST_SLOTS[slot] not in (tmp_path / receive.HOST_UPSTREAM_FILE).read_text()
 
     def verify_public(target):
+        check_catalog_lock(frozen=True)
         active = (tmp_path / receive.HOST_SLOT_FILE).read_text().strip()
         events.append(("verify_public", active, target.name))
         assert (tmp_path / "host").resolve() == target
         assert (tmp_path / receive.HOST_UPSTREAM_FILE).read_text() == receive._upstream_snippet(active)
 
     def assert_reboot_matches_committed_slot(expected_slot, expected_dir):
+        check_catalog_lock(frozen=False)
         assert (tmp_path / receive.HOST_SLOT_FILE).read_text() == f"{expected_slot}\n"
         assert (tmp_path / receive.HOST_UPSTREAM_FILE).read_text() == receive._upstream_snippet(expected_slot)
         assert enabled_units == {f"pm-host@{expected_slot}.service"}

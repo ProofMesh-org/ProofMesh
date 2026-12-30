@@ -8,6 +8,28 @@ use thiserror::Error;
 /// ProofMesh Host compatibility version.
 pub const HOST_VERSION: &str = "4.7.0";
 
+/// Canonical Points proof target key.
+///
+/// The legacy form is retained for ordinary identifiers. A task or node ID
+/// containing a colon uses the byte-length framed form required by the Points
+/// service so the two tuple elements cannot be confused on the wire.
+pub fn points_proof_target_key(task_id: &str, node_id: &str) -> String {
+    if task_id.contains(':') || node_id.contains(':') {
+        format!("node2:{}:{}{}", task_id.len(), task_id, node_id)
+    } else {
+        format!("node:{task_id}:{node_id}")
+    }
+}
+
+/// Canonical Points decomposition target key.
+pub fn points_decomposition_target_key(task_id: &str, node_id: &str) -> String {
+    if task_id.contains(':') || node_id.contains(':') {
+        format!("decomp2:{}:{}{}", task_id.len(), task_id, node_id)
+    } else {
+        format!("decomp:{task_id}:{node_id}")
+    }
+}
+
 /// Recommended minimum `proofmesh-client` version for upgrade reminders.
 pub const RECOMMENDED_CLIENT_VERSION: &str = "4.2.2";
 

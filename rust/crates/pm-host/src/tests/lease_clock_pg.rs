@@ -21,6 +21,16 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
 
+const OLD_LEASE_AGE: Duration = Duration::from_millis(59_600);
+const AUTH_DELAY: Duration = Duration::from_millis(520);
+
+async fn advance_fixture_clock(by: Duration) {
+    // Resume before SQL I/O so Tokio cannot auto-advance to the pool timeout.
+    tokio::time::pause();
+    tokio::time::advance(by).await;
+    tokio::time::resume();
+}
+
 struct DelayedAuth(PgRepositories);
 
 #[async_trait]
@@ -44,20 +54,17 @@ impl AuthRepository for DelayedAuth {
         };
         let old = self
             .0
-            .claim_node(&claim("old", now - 59.6), &|_| false)
+            .claim_node(&claim("old", now - OLD_LEASE_AGE.as_secs_f64()), &|_| false)
             .await?;
+        let after_delay = now + AUTH_DELAY.as_secs_f64();
         assert_eq!(old.lease_epoch, 1);
-        assert!(old.lease_expires_at > now && old.lease_expires_at < now + 0.52);
+        assert!(old.lease_expires_at > now && old.lease_expires_at < after_delay);
         assert!(old.initial_activity_deadline_at.is_none());
-        assert!(old.session_deadline_at.unwrap() > now + 0.52);
+        assert!(old.session_deadline_at.unwrap() > after_delay);
 
-        // Only pause during the simulated delay. Real SQL I/O must not race
-        // Tokio's auto-advance to the connection pool timeout.
-        tokio::time::pause();
-        tokio::time::advance(Duration::from_millis(520)).await;
-        tokio::time::resume();
+        advance_fixture_clock(AUTH_DELAY).await;
         self.0
-            .claim_node(&claim("new", now + 0.52), &|_| false)
+            .claim_node(&claim("new", after_delay), &|_| false)
             .await?;
         Ok(Some(MemberTokenRecord {
             member_id: "Ada".into(),
@@ -111,6 +118,9 @@ impl ExternalVerifierApi for NoEnqueue {
 }
 
 async fn assert_expired(tool: Option<&'static str>, mut args: Value) {
+    // Opt into lease_now's simulated fixture clock before the first claim.
+    // Only AUTH_DELAY should count toward the router's request timer.
+    advance_fixture_clock(OLD_LEASE_AGE).await;
     run_with_pg_pool("pm_lease_clock", move |pool, _| async move {
         sqlx::raw_sql(
             r#"INSERT INTO tasks(task_id, module_name, frozen_statement, imports, allowed_imports, backend)

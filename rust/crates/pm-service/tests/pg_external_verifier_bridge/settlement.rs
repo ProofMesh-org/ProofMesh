@@ -7,35 +7,19 @@ async fn fault_waits_on_node_before_taking_job_lock() {
         return;
     };
     let (id, _) = queued_proof(&r, "locked").await;
-    let job = r.repo.get_external_job(&id).await.unwrap().unwrap();
     let mut holder = r.pool.begin_read_write().await.unwrap();
     sqlx::query("SELECT 1 FROM nodes WHERE node_id = 'locked' FOR UPDATE")
         .fetch_one(&mut *holder)
         .await
         .unwrap();
-    let fault = r.repo.complete_external_job(
+    let fault = r.settle_job(
         &id,
-        &job.verifier_request_json,
         r#"{"ok":false,"execution_class":"ENV_FAULT","retryable":true}"#,
-        false,
         T0 + 55.,
     );
     let check_order = async {
-        loop {
-            let blocked: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted
-                 AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
-            )
-            .fetch_one(&mut *holder)
-            .await
-            .unwrap();
-            if blocked {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-        // If the other connection updated the job first, NOWAIT fails
-        // deterministically instead of relying on PostgreSQL victim selection.
+        wait_for_blocked(&mut holder).await;
+        // NOWAIT fails if the blocked transaction already updated the job.
         sqlx::query("SELECT 1 FROM external_verification_jobs WHERE job_id = $1 FOR UPDATE NOWAIT")
             .bind(&id)
             .fetch_one(&mut *holder)
@@ -43,12 +27,11 @@ async fn fault_waits_on_node_before_taking_job_lock() {
             .unwrap();
         holder.commit().await.unwrap();
     };
-    let (result, released) = tokio::join!(
+    let ((), released) = tokio::join!(
         fault,
         tokio::time::timeout(Duration::from_secs(5), check_order)
     );
     released.unwrap();
-    assert!(result.unwrap().unwrap().is_retryable_failure());
     r.finish().await;
 }
 
@@ -58,46 +41,35 @@ async fn missing_status_cannot_consume_proof_or_duplicate_its_receipt() {
         return;
     };
     let missing = ExternalVerifierBridge::new(r.repo.clone(), Arc::new(RecordingTrustedApi::new()));
-    for node in ["missing-first", "parallel", "duplicate"] {
-        let (id, _) = queued_proof(&r, node).await;
-        if node == "missing-first" {
-            let pending = missing.poll_mcp_job(&id, T0 + 55.).await.unwrap().unwrap();
-            assert!(pending.pending && pending.result_json.is_none());
-            assert_eq!(missing.reconcile_pending_mcp_jobs(T0 + 60.).await, 0);
-        }
-        let peer = if node == "duplicate" {
-            r.bridge.as_ref()
-        } else {
-            &missing
-        };
-        let (a, b) = tokio::join!(
-            r.bridge.poll_mcp_job(&id, T0 + 65.),
-            peer.poll_mcp_job(&id, T0 + 65.),
-        );
-        let settled = a.unwrap().unwrap();
-        let other = b.unwrap().unwrap();
-        assert!(!settled.pending);
-        if !other.pending || node == "duplicate" {
-            assert_eq!(settled.result_json, other.result_json);
-        }
-        let replay = missing.poll_mcp_job(&id, T0 + 70.).await.unwrap().unwrap();
-        assert_eq!(replay.result_json, settled.result_json);
-        let state: (String, String, i64, i64, String) = sqlx::query_as(
-            "SELECT n.status, j.status,
+    let (id, _) = queued_proof(&r, "passed").await;
+    let pending = missing.poll_mcp_job(&id, T0 + 55.).await.unwrap().unwrap();
+    assert!(pending.pending && pending.result_json.is_none());
+    assert_eq!(missing.reconcile_pending_mcp_jobs(T0 + 60.).await, 0);
+    let poll = || r.bridge.poll_mcp_job(&id, T0 + 65.);
+    let (first, duplicate, late_miss) =
+        tokio::join!(poll(), poll(), missing.poll_mcp_job(&id, T0 + 65.));
+    let settled = first.unwrap().unwrap();
+    assert!(!settled.pending);
+    assert_eq!(duplicate.unwrap().unwrap().result_json, settled.result_json);
+    let other = late_miss.unwrap().unwrap();
+    assert!(other.pending || other.result_json == settled.result_json);
+    let replay = missing.poll_mcp_job(&id, T0 + 70.).await.unwrap().unwrap();
+    assert_eq!(replay.result_json, settled.result_json);
+    let state: (String, String, i64, i64, String) = sqlx::query_as(
+        "SELECT n.status, j.status,
                     (SELECT count(*) FROM verifications WHERE node_id=n.node_id),
                     (SELECT count(*) FROM submission_receipts WHERE node_id=n.node_id), s.outcome
              FROM nodes n JOIN external_verification_jobs j USING(node_id)
              JOIN contribution_sessions s USING(node_id) WHERE j.job_id=$1",
-        )
-        .bind(&id)
-        .fetch_one(r.pool.pool())
-        .await
-        .unwrap();
-        assert_eq!(
-            state,
-            ("VERIFIED".into(), "DONE".into(), 1, 1, "VERIFIED".into())
-        );
-    }
+    )
+    .bind(&id)
+    .fetch_one(r.pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        state,
+        ("VERIFIED".into(), "DONE".into(), 1, 1, "VERIFIED".into())
+    );
     r.finish().await;
 }
 
@@ -154,8 +126,18 @@ async fn ambiguous_enqueue_requires_sustained_missing_status_after_ack() {
         .unwrap();
     assert!(current.pending);
     assert_eq!(current.verifier_request_id, request.request_id);
+    let probes: i32 = sqlx::query_scalar(
+        "SELECT unconfirmed_probes FROM external_verification_jobs WHERE job_id=$1",
+    )
+    .bind(&job.job_id)
+    .fetch_one(r.pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(probes, 0);
     assert_eq!(r.bridge.reconcile_pending_mcp_jobs(T0 + 3701.).await, 0);
     assert_eq!(r.bridge.reconcile_pending_mcp_jobs(T0 + 3702.).await, 0);
+    assert_eq!(r.bridge.reconcile_pending_mcp_jobs(T0 + 7300.).await, 0);
+    quota::assert_locked(&r, "orphan", T0 + 7300.).await;
     assert_eq!(r.bridge.reconcile_pending_mcp_jobs(T0 + 7302.).await, 1);
     r.claim("orphan", "Bob:1", "Bob", T0 + 7303., 60.).await;
     let retired = r.repo.get_external_job(&job.job_id).await.unwrap().unwrap();

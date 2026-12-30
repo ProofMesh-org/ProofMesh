@@ -17,8 +17,8 @@ on:
       - '.github/workflows/participant-candidate.yml'
       - 'tests/cross_repo/workbenches-v1.json'
       - 'rust/crates/pm-service/src/account/**'
-      - 'rust/crates/pm-data/src/repo/account.rs'
-      - 'rust/crates/pm-domain/src/account.rs'
+      - 'rust/crates/pm-data/src/repo/account/**'
+      - 'rust/crates/pm-domain/src/account/**'
       - 'rust/crates/pm-router/src/routes/account.rs'
   push:
     branches: [dev]

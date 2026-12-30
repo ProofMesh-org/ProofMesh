@@ -110,10 +110,11 @@ async fn reclaim_nodes(
     now: f64,
     after: &mut Option<String>,
 ) -> Result<u64, DataError> {
+    let checked_at = crate::lease_clock::lease_now(tx, now).await?;
     // Take all node locks before any session lock. The second statement
     // sees the current epochs and sessions of the now-locked nodes.
     let mut ids: Vec<String> = sqlx::query_scalar(SELECT_EXPIRED_NODES)
-        .bind(now)
+        .bind(checked_at)
         .bind(after.as_deref())
         .bind(BATCH_SIZE as i64)
         .fetch_all(&mut *tx)
@@ -123,7 +124,7 @@ async fn reclaim_nodes(
     } else {
         sqlx::query_scalar::<_, i64>(REOPEN_EXPIRED_NODES)
             .bind(&ids)
-            .bind(now)
+            .bind(checked_at)
             .fetch_one(&mut *tx)
             .await? as u64
     };
@@ -231,6 +232,7 @@ WITH expired AS MATERIALIZED (
 ), reopened AS (
     UPDATE nodes n
     SET status = 'OPEN',
+        settlement_mode = NULL,
         lease_released_at = n.lease_expires_at,
         lease_started_at = NULL,
         claimed_by = NULL,

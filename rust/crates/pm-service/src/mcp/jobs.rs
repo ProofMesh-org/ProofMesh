@@ -494,8 +494,59 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         } else {
             stored
         };
-        self.with_proof_quota(session, verification_job_payload(&job))
-            .await
+        let payload = self
+            .with_proof_quota(session, verification_job_payload(&job))
+            .await?;
+        Ok(self
+            .with_verification_job_reward(session, &job, payload)
+            .await)
+    }
+
+    async fn with_verification_job_reward(
+        &self,
+        session: &McpSession,
+        job: &PublicVerificationJobRecord,
+        payload: Value,
+    ) -> Value {
+        if job.operation != "submit_proof" {
+            return payload;
+        }
+        let verified = payload.pointer("/result/ok").and_then(Value::as_bool) == Some(true);
+        self.with_proof_reward(
+            session,
+            (
+                &job.node_id,
+                job.node_version,
+                job.authenticated_member.as_deref(),
+            ),
+            job.pending,
+            verified,
+            payload,
+        )
+        .await
+    }
+
+    async fn with_proof_reward(
+        &self,
+        session: &McpSession,
+        (node_id, node_version, member): (&str, i32, Option<&str>),
+        pending: bool,
+        verified: bool,
+        mut payload: Value,
+    ) -> Value {
+        if !(pending || verified) || !session.reward_mode().await {
+            return payload;
+        }
+        if pending {
+            payload["reward_settlement"] = json!(
+                "Verification is pending. Check get_verification_job for the outcome and any points award."
+            );
+        } else if let (Some(points), Some(member)) = (session.points.as_deref(), member) {
+            if let Some(reward) = points.proof_reward(node_id, node_version, member).await {
+                payload["reward_settlement"] = reward;
+            }
+        }
+        payload
     }
 
     pub(super) async fn job_access(
@@ -657,7 +708,10 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         if let Some(hint) = import_hint {
             reply["import_hint"] = hint;
         }
-        self.with_proof_quota(session, reply).await
+        let payload = self.with_proof_quota(session, reply).await?;
+        Ok(self
+            .with_verification_job_reward(session, &job, payload)
+            .await)
     }
 }
 
@@ -845,7 +899,27 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             "child_node_ids": child_node_ids,
             "result": result,
         });
-        self.with_proof_quota(session, payload).await
+        let payload = self.with_proof_quota(session, payload).await?;
+        if let Some(job) = snapshot
+            .job
+            .as_ref()
+            .filter(|_| operation == "submit_proof")
+        {
+            return Ok(self
+                .with_proof_reward(
+                    session,
+                    (
+                        &job.node_id,
+                        job.node_version,
+                        job.authenticated_member.as_deref(),
+                    ),
+                    matches!(status, "queued" | "running"),
+                    status == "succeeded",
+                    payload,
+                )
+                .await);
+        }
+        Ok(payload)
     }
 }
 

@@ -32,7 +32,7 @@ fn sample_merge_task(nodes: Vec<MergeNode>) -> MergeTask {
 }
 
 #[test]
-fn merge_root_node_id_extracts_root_for_pre_lock() {
+fn merge_root_node_id_extracts_root_for_verification() {
     let task = sample_merge_task(vec![
         sample_merge_node("child-1", false, 2),
         sample_merge_node("root-1", true, 1),

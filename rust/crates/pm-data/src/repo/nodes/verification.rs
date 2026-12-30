@@ -198,7 +198,8 @@ pub(super) async fn commit_in_transaction(
     req: &CommitVerifiedProofRequest,
     mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
 ) -> Result<CommitVerifiedProofOutcome, DataError> {
-    let outcome = execute_commit_verified_proof_in_tx(repo, req, &mut tx, None, || req.now).await?;
+    let (outcome, _) =
+        execute_commit_verified_proof_in_tx(repo, req, &mut tx, None, || req.now, true).await?;
     tx.commit().await?;
     Ok(outcome)
 }
@@ -214,7 +215,8 @@ pub(crate) async fn execute_commit_verified_proof_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     accepted_job: Option<&str>,
     settlement_time: impl FnOnce() -> f64,
-) -> Result<CommitVerifiedProofOutcome, DataError> {
+    enqueue_points: bool,
+) -> Result<(CommitVerifiedProofOutcome, f64), DataError> {
     let started = Instant::now();
     let row = sqlx::query(
         "SELECT task_id, status, version, lease_epoch, claimed_by, lease_expires_at, verifying_job_id
@@ -247,12 +249,12 @@ pub(crate) async fn execute_commit_verified_proof_in_tx(
     } else {
         Ok(None)
     };
-    let now = settlement_time();
+    let now = crate::lease_clock::lease_now(&mut *tx, settlement_time()).await?;
     if let Some(cached_json) = cached? {
         let mut replayed: CommitVerifiedProofOutcome = serde_json::from_str(&cached_json)
             .map_err(|e| DataError::Decode(format!("corrupt proof receipt: {e}")))?;
         replayed.replayed = true;
-        return Ok(replayed);
+        return Ok((replayed, now));
     }
 
     // Only the server settlement path can supply the exact acknowledged
@@ -312,6 +314,11 @@ pub(crate) async fn execute_commit_verified_proof_in_tx(
             .bind(&task_id)
             .fetch_one(&mut **tx)
             .await?;
+
+    if enqueue_points {
+        repo.enqueue_points_claim(tx, "PROOF_SOLVED", &req.node_id, &req.member_key, now)
+            .await?;
+    }
 
     // Supersede any pending replan proposals targeting the now-VERIFIED node
     // (`nodes -> tasks -> replan_proposals` lock order).
@@ -390,5 +397,5 @@ pub(crate) async fn execute_commit_verified_proof_in_tx(
             checkpoint_json = %ev.to_json_line()
         );
     }
-    Ok(outcome)
+    Ok((outcome, now))
 }

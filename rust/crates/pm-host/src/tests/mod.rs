@@ -4,6 +4,7 @@ mod count_counterexample_pg;
 mod github_account_pg;
 mod lease_clock_pg;
 mod live_singleflight;
+mod model_tiers_pg;
 mod multi_merge_pg;
 mod presence_pg;
 mod proof_tree_pages;
@@ -127,6 +128,10 @@ fn unwired_config() -> HostConfig {
         max_active_leases_per_planner: None,
         release_after_submit: false,
         planner_can_create_tasks: true,
+        scoring_mode: Default::default(),
+        points_service_url: None,
+        points_service_token: None,
+        pmev_settlement_token: None,
         external_verifier: None,
         delivery_verifiers: Vec::new(),
         verifier_quarantine_token: None,

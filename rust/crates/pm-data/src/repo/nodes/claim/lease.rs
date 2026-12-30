@@ -53,14 +53,13 @@ pub(crate) async fn renew_lease(
     let old_expiry: Option<f64> = existing.try_get("lease_expires_at")?;
     let initial_deadline: Option<f64> = existing.try_get("initial_activity_deadline_at")?;
     let session_deadline: Option<f64> = existing.try_get("session_deadline_at")?;
-    let policy =
-        current_schedule_policy(&mut tx, req.now + started.elapsed().as_secs_f64()).await?;
-    let proposed = old_expiry.map_or(req.now + req.lease_ttl_seconds, |old| {
-        old.max(req.now + req.lease_ttl_seconds)
-    });
+    let (requested_at, checked_at) = super::extension_times(&mut tx, req.now, started).await?;
+    let policy = current_schedule_policy(&mut tx, checked_at).await?;
+    let requested_expiry = requested_at + req.lease_ttl_seconds;
+    let proposed = old_expiry.map_or(requested_expiry, |old| old.max(requested_expiry));
     let capped = capped_expiry(&policy, &task_id, proposed);
     let next_expiry = compute_renew_expiry(
-        req.now,
+        requested_at,
         req.lease_ttl_seconds,
         old_expiry,
         initial_deadline,
@@ -69,8 +68,6 @@ pub(crate) async fn renew_lease(
         session_deadline,
     );
 
-    // Waiting consumes time on the old lease, without adding time to the requested TTL.
-    let checked_at = req.now + started.elapsed().as_secs_f64();
     let updated = sqlx::query(CAS_RENEW_LEASE)
         .bind(next_expiry)
         .bind(&req.node_id)

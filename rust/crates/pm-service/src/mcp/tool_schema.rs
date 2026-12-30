@@ -154,10 +154,27 @@ pub(super) fn definition(name: &str, session: &McpSession) -> Value {
     json!({"name":name,"description":description,"inputSchema":schema})
 }
 
+pub(super) fn definition_for_mode(name: &str, session: &McpSession, reward_mode: bool) -> Value {
+    let mut tool = definition(name, session);
+    if reward_mode {
+        let reward = match name {
+            "list_work" | "inspect_task" => " Reward quotes identify HIGH_BOUNTY nodes. The 3-hour lock deadline is reward_quote.expires_at. Compare it with reward_quote_as_of (Unix seconds) to calculate remaining time when provided.",
+            "claim_node" => " A successful claim can confirm a 3-hour personal reward quote. Use reward_quote.expires_at and reward_quote_as_of (Unix seconds) to calculate remaining time.",
+            "submit_proof" => " Reward settlement follows successful verification. Prioritize HIGH_BOUNTY nodes when choosing future work.",
+            _ => "",
+        };
+        if !reward.is_empty() {
+            let desc = tool["description"].as_str().unwrap_or_default();
+            tool["description"] = json!(format!("{desc}{reward}"));
+        }
+    }
+    tool
+}
+
 /// O(1) cached 16-hex SHA-256 fingerprint of the `tools/list` schema visible
-/// to `session`, keyed across all 4 schema-affecting booleans (`C-014`).
-pub(super) fn tools_hash_for_session(session: &McpSession) -> &'static str {
-    static CACHE: [OnceLock<String>; 16] = [const { OnceLock::new() }; 16];
+/// to `session`, keyed across all schema-affecting booleans (`C-014`).
+pub(super) fn tools_hash_for_session(session: &McpSession, reward_mode: bool) -> &'static str {
+    static CACHE: [OnceLock<String>; 32] = [const { OnceLock::new() }; 32];
     let is_planner =
         matches!(session.discovery_role(), "planner" | "admin") && !session.is_instance();
     let can_create = session.can_create_tasks();
@@ -166,7 +183,8 @@ pub(super) fn tools_hash_for_session(session: &McpSession) -> &'static str {
     let idx = usize::from(is_planner)
         | (usize::from(can_create) << 1)
         | (usize::from(unbound) << 2)
-        | (usize::from(approve_replan) << 3);
+        | (usize::from(approve_replan) << 3)
+        | (usize::from(reward_mode) << 4);
     CACHE[idx]
         .get_or_init(|| {
             let role = if session.is_instance() {
@@ -177,7 +195,7 @@ pub(super) fn tools_hash_for_session(session: &McpSession) -> &'static str {
             let names = super::catalog::tools_for_role(role, approve_replan, can_create);
             let tools: Vec<Value> = names
                 .into_iter()
-                .map(|name| definition(name, session))
+                .map(|name| definition_for_mode(name, session, reward_mode))
                 .collect();
             let digest = Sha256::digest(json!(tools).to_string().as_bytes());
             hex::encode(&digest[..8])

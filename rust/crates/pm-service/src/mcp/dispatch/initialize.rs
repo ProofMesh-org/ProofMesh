@@ -1,6 +1,11 @@
 use super::*;
 
-pub(super) fn reply(session: &McpSession, rpc_id: Value, params: &Value) -> McpOutcome {
+pub(super) fn reply(
+    session: &McpSession,
+    rpc_id: Value,
+    params: &Value,
+    reward_mode: bool,
+) -> McpOutcome {
     let requested = params.get("protocolVersion").and_then(Value::as_str);
     let negotiated = requested
         .filter(|v| MCP_PROTOCOL_VERSIONS.contains(v))
@@ -17,6 +22,9 @@ pub(super) fn reply(session: &McpSession, rpc_id: Value, params: &Value) -> McpO
     }
     if session.is_instance() || session.auth.member_id.is_some() {
         instructions.push("Pass actual model_id and harness on every claim_node call.".to_string());
+    }
+    if reward_mode {
+        instructions.push(crate::reward_quotes::REWARD_GUIDANCE.to_string());
     }
     let mut result = json!({
         "protocolVersion": negotiated,

@@ -13,7 +13,10 @@ pub use merge::{
 };
 mod nodes;
 mod planner;
+mod points_outbox;
+mod points_quotes;
 mod projects;
+pub use points_outbox::{PendingPointsClaim, PointsRepository};
 mod rows;
 mod task_tree;
 mod tasks;
@@ -40,6 +43,7 @@ pub struct PgRepositories {
     pub(crate) pool: PgPoolHandle,
     pub(crate) notify_channel: String,
     lease_reclaim_cooldown_secs: u32,
+    points_startup_mode: Option<&'static str>,
     live_cache: std::sync::Arc<live_cache::LiveCache>,
     runner_preflight: Option<std::sync::Arc<dyn ProjectRunnerPreflight>>,
 }
@@ -49,10 +53,24 @@ impl PgRepositories {
             pool,
             notify_channel: QUEUE_NOTIFY_CHANNEL.to_string(),
             lease_reclaim_cooldown_secs: 0,
+            points_startup_mode: None,
             live_cache: Default::default(),
             runner_preflight: None,
         }
     }
+    pub fn with_points_startup_mode(mut self, mode: &'static str) -> Self {
+        self.points_startup_mode = Some(mode);
+        self
+    }
+
+    pub(crate) fn points_startup_mode(&self) -> &'static str {
+        self.points_startup_mode.unwrap_or("legacy")
+    }
+
+    pub(crate) fn points_writer_configured(&self) -> bool {
+        self.points_startup_mode.is_some()
+    }
+
     pub fn with_notify_channel(mut self, channel: impl Into<String>) -> Self {
         self.notify_channel = channel.into();
         self

@@ -11,6 +11,7 @@ pub struct AppState {
     pub(super) metrics: Option<Arc<dyn MetricsService>>,
     pub(super) mcp: Option<Arc<dyn McpControlService>>,
     pub(super) planner: Option<Arc<dyn PlannerControlService>>,
+    pub(super) points: Option<Arc<pm_service::points::PointsRuntime>>,
     pub(super) settings: Option<Arc<dyn SettingsControlService>>,
     pub(super) traffic: Arc<traffic::Traffic>,
     pub(super) telemetry: Arc<RouterTelemetry>,
@@ -34,6 +35,15 @@ pub struct AppState {
 }
 
 impl AppState {
+    pub fn with_points(mut self, points: Option<Arc<pm_service::points::PointsRuntime>>) -> Self {
+        self.points = points;
+        self
+    }
+
+    pub fn points(&self) -> Option<&Arc<pm_service::points::PointsRuntime>> {
+        self.points.as_ref()
+    }
+
     pub fn with_github_web(
         mut self,
         web: Option<Arc<dyn pm_service::account::web::WebFlow>>,
@@ -58,6 +68,7 @@ impl AppState {
             mcp: None,
             planner: None,
             settings: None,
+            points: None,
             traffic: Arc::new(traffic::Traffic::new(TrafficConfig::default())),
             telemetry: Arc::new(RouterTelemetry::new()),
             routes: RouteGroup::PHASE_ONE.into_iter().collect(),

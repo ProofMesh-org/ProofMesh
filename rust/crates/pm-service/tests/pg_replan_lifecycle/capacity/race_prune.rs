@@ -35,7 +35,8 @@ async fn pending_replacement_cannot_prune_a_newly_verified_child() {
     .unwrap();
     let repo = PgRepositories::new(pool.clone());
     let api = Arc::new(MockTrustedApi::passing());
-    let (service, _) = host(&pool, &api);
+    let config = catalog_config(&repo).await;
+    let (service, _) = host_with_config(&pool, &api, config);
     let planner = session("planner", "Planner");
     let prover = session("prover", "Ada");
     let execute = |args, time| call_tool(&service, &planner, "replan_node", args, time);

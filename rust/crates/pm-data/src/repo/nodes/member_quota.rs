@@ -1,3 +1,4 @@
+pub(in crate::repo) use crate::lease_clock::lease_now;
 use crate::DataError;
 
 // Direct and SKIP LOCKED claims compete for both member quota and single-slot
@@ -11,13 +12,14 @@ pub(super) async fn enforce_claim_gates(
     agent_id: &str,
     limit: Option<i64>,
     now: f64,
-) -> Result<(), DataError> {
+) -> Result<f64, DataError> {
     let enabled = lock_claim_gates(db, member, agent_id, limit.is_some()).await?;
-    check_locked_instance(db, agent_id, enabled, now).await?;
+    let checked_at = lease_now(db, now).await?;
+    check_instance_at(db, agent_id, enabled, checked_at).await?;
     if let Some(limit) = limit {
-        check_locked_limit(db, member, limit, now).await?;
+        check_limit_at(db, member, limit, checked_at).await?;
     }
-    Ok(())
+    Ok(checked_at)
 }
 
 // Extensions and durable conversions already occupy a slot. Serialize them
@@ -40,6 +42,16 @@ pub(in crate::repo) async fn lock_claim_gates(
 }
 
 pub(super) async fn check_locked_instance(
+    db: &mut sqlx::PgConnection,
+    agent_id: &str,
+    inst_enabled: Option<i32>,
+    now: f64,
+) -> Result<(), DataError> {
+    let checked_at = lease_now(db, now).await?;
+    check_instance_at(db, agent_id, inst_enabled, checked_at).await
+}
+
+async fn check_instance_at(
     db: &mut sqlx::PgConnection,
     agent_id: &str,
     inst_enabled: Option<i32>,
@@ -83,6 +95,16 @@ pub(super) async fn lock_member(
 }
 
 pub(super) async fn check_locked_limit(
+    db: &mut sqlx::PgConnection,
+    member: &str,
+    limit: i64,
+    now: f64,
+) -> Result<(), DataError> {
+    let checked_at = lease_now(db, now).await?;
+    check_limit_at(db, member, limit, checked_at).await
+}
+
+async fn check_limit_at(
     db: &mut sqlx::PgConnection,
     member: &str,
     limit: i64,

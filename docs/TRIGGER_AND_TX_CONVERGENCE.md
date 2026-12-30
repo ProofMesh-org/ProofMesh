@@ -51,8 +51,9 @@
 7. `pm-data/src/repo/nodes/claim/sql.rs` (`RELEASE_NODE_TO_OPEN` `-> OPEN`)
 8. `pm-data/src/repo/nodes/verification.rs` (`COMMIT_VERIFIED_LEAF_NODE` `-> VERIFIED`)
 9. `pm-data/src/repo/planner/helpers.rs` (`force_release_node_session_tx` `-> OPEN`)
-10. `pm-data/src/repo/planner/replanning.rs`（3 处：剪枝后代 `-> PRUNED`、重置目标 `-> OPEN`、确认反例 `-> NEEDS_REPLAN`）
-11. `pm-data/src/repo/planner/replanning/proposals.rs`（2 处：采纳重拆提案剪枝后代 `-> PRUNED`、更新目标节点 `-> DECOMPOSED`）
+10. `pm-data/src/repo/planner/replanning/reset.rs`（2 处：剪枝后代 `-> PRUNED`、重置目标 `-> OPEN`）
+11. `pm-data/src/repo/planner/replanning/counterexample.rs`（确认反例 `-> NEEDS_REPLAN`）
+12. `pm-data/src/repo/planner/replanning/proposals.rs`（2 处：采纳重拆提案剪枝后代 `-> PRUNED`、更新目标节点 `-> DECOMPOSED`）
 
 > 注：此外，`pm-data/src/repo/nodes/mod.rs`（`CAS_CLAIM_NODE`）在 `LEASED -> LEASED` 接管时以 `CASE WHEN status = 'LEASED'` 显式清零原参与者的会话预算；`pm-data/src/repo/nodes/claim/sql.rs`（`SAVE_CHECKPOINT_KEEP_LEASE`）与 `pm-data/src/repo/external_verifier.rs` 仅在首次提交非空草稿或外部验证入队时置 `initial_activity_deadline_at = NULL`，保留当前有效租约预算。
 

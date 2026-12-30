@@ -29,6 +29,8 @@ mod external_job_storage;
 mod external_verifier_retention;
 #[path = "pg_queue_integration/lease_extension.rs"]
 mod lease_extension;
+#[path = "pg_queue_integration/lock_order.rs"]
+mod lock_order;
 #[path = "common/test_schema.rs"]
 mod test_schema;
 
@@ -405,7 +407,7 @@ fn external_reserve_req(
 }
 
 // Keep direct tests at the crate root so their libtest names stay unchanged.
-include!("pg_queue_integration/commits.rs");
+include!("pg_queue_integration/commits/mod.rs");
 include!("pg_queue_integration/reservations.rs");
 include!("pg_queue_integration/rollback.rs");
 include!("pg_queue_integration/refunds.rs");

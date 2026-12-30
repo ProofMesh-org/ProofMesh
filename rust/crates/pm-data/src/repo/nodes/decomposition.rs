@@ -30,6 +30,7 @@ struct LockedDecompRow {
     version: i32,
     lease_epoch: i32,
     claimed_by: Option<String>,
+    lease_started_at: Option<f64>,
     lease_expires_at: Option<f64>,
     depends_on: Vec<String>,
     min_tier: Option<String>,
@@ -47,9 +48,13 @@ pub(super) async fn commit_decomposition(
 ) -> Result<CommitDecompositionOutcome, DataError> {
     let started = Instant::now();
     let mut tx = repo.pool.begin_read_write().await?;
-    let outcome = execute_commit_decomposition_in_tx(repo, req, &mut tx, || {
-        req.now + started.elapsed().as_secs_f64()
-    })
+    let (outcome, _) = execute_commit_decomposition_in_tx(
+        repo,
+        req,
+        &mut tx,
+        || req.now + started.elapsed().as_secs_f64(),
+        true,
+    )
     .await?;
     tx.commit().await?;
     Ok(outcome)
@@ -66,7 +71,8 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
     req: &CommitDecompositionRequest,
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     settlement_time: impl FnOnce() -> f64,
-) -> Result<CommitDecompositionOutcome, DataError> {
+    enqueue_points: bool,
+) -> Result<(CommitDecompositionOutcome, f64), DataError> {
     let mut request = req.clone();
     for child in &mut request.children {
         // Preserve hypothesis order while removing repeated dependency IDs.
@@ -124,6 +130,7 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
                 version: row.try_get("version")?,
                 lease_epoch: row.try_get("lease_epoch")?,
                 claimed_by: row.try_get("claimed_by")?,
+                lease_started_at: row.try_get("lease_started_at")?,
                 lease_expires_at: row.try_get("lease_expires_at")?,
                 depends_on: decode_json_vec(&depends_raw)?,
                 min_tier: row.try_get("min_tier")?,
@@ -145,6 +152,7 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
         return Err(DataError::NotFound(format!("node {}", req.parent_node_id)));
     };
 
+    let now = crate::lease_clock::lease_now(&mut *tx, settlement_time()).await?;
     // 2. Check disconnect-replay receipt BEFORE lease status check so retries after
     //    DECOMPOSED transition replay cleanly.
     if let (Some(sub_id), Some(digest)) = (&req.submission_id, &req.request_digest) {
@@ -160,11 +168,10 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
             let mut replayed: CommitDecompositionOutcome = serde_json::from_str(&cached_json)
                 .map_err(|e| DataError::Decode(format!("corrupt decomp receipt: {e}")))?;
             replayed.replayed = true;
-            return Ok(replayed);
+            return Ok((replayed, now));
         }
     }
 
-    let now = settlement_time();
     if removed {
         return Err(DataError::Conflict("member removed".into()));
     }
@@ -352,6 +359,16 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
     .execute(&mut **tx)
     .await?;
 
+    if enqueue_points {
+        repo.enqueue_points_claim(
+            tx,
+            "DECOMP_ACCEPTED",
+            &req.parent_node_id,
+            &req.member_key,
+            now,
+        )
+        .await?;
+    }
     let total_tokens =
         super::effective_total_tokens(req.input_tokens, req.output_tokens, req.total_tokens);
     sqlx::query(CLOSE_SESSION_ON_TERMINAL)
@@ -431,6 +448,13 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
                 req.initial_activity_ttl_seconds,
                 false,
             );
+            // Only the preemption clock follows a sole remaining obligation.
+            // The child's activity window and contribution session start now.
+            let lease_started_at = if single_new_obligation {
+                parent.lease_started_at.unwrap_or(now)
+            } else {
+                now
+            };
             let claimed_row = sqlx::query(CAS_CLAIM_NODE)
                 .bind(&req.agent_id)
                 .bind(&parent.model_id)
@@ -443,8 +467,10 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
                 .bind(1_i32)
                 .bind(0_i32)
                 .bind(&req.member_key)
-                .bind(now)
+                .bind(lease_started_at)
                 .bind(None::<&str>)
+                .bind(repo.points_startup_mode())
+                .bind(repo.points_writer_configured())
                 .fetch_optional(&mut **tx)
                 .await?;
             let Some(claimed_row) = claimed_row else {
@@ -555,11 +581,11 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
             checkpoint_json = %ev.to_json_line()
         );
     }
-    Ok(outcome)
+    Ok((outcome, now))
 }
 
 const LOCK_NODES_FOR_DECOMPOSITION: &str = "
-SELECT node_id, task_id, status, version, lease_epoch, claimed_by, lease_expires_at, statement,
+SELECT node_id, task_id, status, version, lease_epoch, claimed_by, lease_started_at, lease_expires_at,
        depends_on, min_tier, difficulty, preferred_tier, model_id, model_family, harness, harness_version
 FROM nodes
 WHERE node_id = ANY($1)

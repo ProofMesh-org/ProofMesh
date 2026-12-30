@@ -99,6 +99,7 @@ pub struct McpSession {
     pub allow_planner_adopt: bool,
     pub planner_can_create_tasks: bool,
     pub instance_session: Option<String>,
+    pub points: Option<Arc<crate::points::PointsRuntime>>,
 }
 
 impl McpSession {
@@ -145,7 +146,19 @@ impl McpSession {
     /// Deterministic 16-hex SHA-256 fingerprint of the `tools/list` schema
     /// visible to this session, emitted in `X-ProofMesh-Tools-Hash` (`C-014`).
     pub fn tools_hash(&self) -> &'static str {
-        tool_schema::tools_hash_for_session(self)
+        tool_schema::tools_hash_for_session(self, false)
+    }
+
+    pub async fn live_tools_hash(&self) -> &'static str {
+        tool_schema::tools_hash_for_session(self, self.reward_mode().await)
+    }
+
+    async fn reward_mode(&self) -> bool {
+        if let Some(points) = self.points.as_deref() {
+            points.mode().await.as_str() == "microservice"
+        } else {
+            false
+        }
     }
 }
 
@@ -247,11 +260,16 @@ impl Default for McpConfig {
 }
 
 impl McpConfig {
-    fn active_lease_limit(&self, session: &McpSession) -> Option<i64> {
+    async fn active_lease_limit(&self, session: &McpSession, member: &str) -> Option<i64> {
         if session.auth.planner() && !session.is_instance() {
             Some(self.max_active_leases_per_planner)
         } else {
-            self.max_active_leases_per_member
+            let baseline = self.max_active_leases_per_member?;
+            let bonus = match (&session.points, session.auth.member_id.as_deref()) {
+                (Some(points), Some(id)) if id == member => points.lease_bonus(member).await,
+                _ => 0,
+            };
+            Some(baseline.saturating_add(bonus))
         }
     }
 

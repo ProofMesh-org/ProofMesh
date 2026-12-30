@@ -114,6 +114,11 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             optional_i64(args, "input_tokens")?,
             optional_i64(args, "output_tokens")?,
         )?;
+        let max_active_leases_per_member = if keep_child_id.is_some() {
+            self.config.active_lease_limit(session, &member_key).await
+        } else {
+            None
+        };
         let commit_req = CommitDecompositionRequest {
             operation: "submit_skeleton".into(),
             parent_node_id: node_id.to_string(),
@@ -129,7 +134,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             keep_child_id,
             keep_fallback: keep_fallback.to_string(),
             allowed_tiers: Vec::new(),
-            max_active_leases_per_member: self.config.active_lease_limit(session),
+            max_active_leases_per_member,
             lease_ttl_seconds: self.config.default_lease_ttl_seconds,
             initial_activity_ttl_seconds: self.config.initial_activity_ttl_seconds,
             input_tokens,
@@ -219,6 +224,11 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             optional_i64(args, "input_tokens")?,
             optional_i64(args, "output_tokens")?,
         )?;
+        let max_active_leases_per_member = if keep_child_id.is_some() {
+            self.config.active_lease_limit(session, &member_key).await
+        } else {
+            None
+        };
         let commit_req = CommitDecompositionRequest {
             operation: "submit_refinement".into(),
             parent_node_id: node_id.to_string(),
@@ -234,7 +244,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             keep_child_id,
             keep_fallback: "rollback".into(),
             allowed_tiers: Vec::new(),
-            max_active_leases_per_member: self.config.active_lease_limit(session),
+            max_active_leases_per_member,
             lease_ttl_seconds: self.config.default_lease_ttl_seconds,
             initial_activity_ttl_seconds: self.config.initial_activity_ttl_seconds,
             input_tokens,

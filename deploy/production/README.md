@@ -252,6 +252,12 @@ sudo /usr/local/libexec/proofmesh-production-receive --check-host-consumers
 4. 将 `host-green` 链接到已验证的发行目录，先启动并回环验收 `pm-host@green.service`。确认自启和回退路径后，原子切换片段到 8789，校验、重载并核对固定入口与公网版本、提交、集群、MCP 与登录。若两端提交相同，另用按端口区分的访问计数确认流量确实到达新槽。失败则恢复 8788 片段和原配置，确认旧实例接流后才停绿槽。无法确认时保留两端并停止后续操作。
 5. 确认流量、在途请求和后台任务交接后，才能停用旧的单实例。将 `host` 与 `host-green` 对齐到已验收目录，确认仅绿槽自启，最后原子写入内容为 `green` 的 `host-slot`。确认 8788 已空闲，准备下一轮的蓝槽并复核开机与回滚状态，再恢复发布。后续自动切换同样要求后台任务具备单写保障。
 
+### 模型目录写入暂停
+
+首次启用动态目录前安装本版 `receive.py` 和 `pm-host@.service`，执行 `systemctl daemon-reload`，确保两个槽都通过模板启动并得到 `PROOFMESH_HOST_SLOT=%i`。服务用户需要读取生产目录和 `host-slot`。两槽共享同一台 Linux 主机、同一生产目录 inode 和同一 PG 库。单槽不设置该变量。已有目录写入能力但尚未启用该保护的旧进程须先停写并排空，再进行首次升级。
+
+接收器在启动备槽前对生产目录取排他 flock，等待在途目录写入和发布完成，直到公网验证、旧槽退役或回滚结束才解锁。备槽在锁内从 PG 加载最新快照。此时 PUT、DELETE 和文件 reload 返回 503，读取继续，切换完成后请刷新目录和版本再重试。只有 `host-slot` 指向的进程可写。不要绕过接收器手动切槽。异常中断后先核对上游、活动槽和开机单元，重启待接管槽重新加载目录并核对管理概览的 tier_reload.digest 后再恢复流量。
+
 ## 切换后保留上一版的懒加载资源
 
 正式站点使用 Caddy 直读静态目录。首次启用及既有站点升级时，将 [web-assets.caddy](web-assets.caddy) 作为独立评审、由管理员维护的配置片段安装到 Caddyfile 同目录。在站点已有的 `route` 内、所有 SPA 的 `try_files` 或首页重写之前加入 `import web-assets.caddy`，保留原有 Host、安装器和 Worker 路由。若原先在站点顶层使用 `try_files`，将它和首页的 `file_server` 一并移入该 `route` 末尾的兜底 `handle`。合并代码或上传发布包不会更新 Caddy 配置。

@@ -222,7 +222,6 @@ cargo test --locked --manifest-path rust/Cargo.toml -p pm-tools --test deploymen
 cargo test --locked --manifest-path rust/Cargo.toml -p pm-tools --test layers
 cargo test --locked --manifest-path rust/Cargo.toml -p pm-tools --test verifier_recipe_cli
 cargo test --locked --manifest-path rust/Cargo.toml -p pm-tools --test release_smoke
-cargo test --locked --manifest-path rust/Cargo.toml -p pm-tools --test python_residual
 ```
 
 To run the Python-free PostgreSQL 16 regression suite inside a disposable container, see [NATIVE_PG_TESTS.md](../docs/NATIVE_PG_TESTS.md) and run `bash scripts/run_native_pg_tests.sh`.

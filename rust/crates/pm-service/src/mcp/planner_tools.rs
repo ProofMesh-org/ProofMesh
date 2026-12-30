@@ -423,7 +423,28 @@ where
                 crate::planner::task_credits(&self.repo, task_id).await
             }
             "get_leaderboard" => {
-                crate::live::leaderboard_with_context(&self.repo, &self.leaderboard, now).await
+                let points_board = match &session.points {
+                    Some(points) => points.leaderboard().await,
+                    None => None,
+                };
+                let native =
+                    crate::live::leaderboard_with_context(&self.repo, &self.leaderboard, now).await;
+                match (points_board, native) {
+                    (Some(points), Ok(native)) => {
+                        let mut payload = crate::points::combine_leaderboards(points, &native);
+                        self.leaderboard.redact_value(&mut payload);
+                        Ok(payload)
+                    }
+                    (Some(mut points), Err(_)) => {
+                        self.leaderboard.redact_value(&mut points);
+                        Ok(points)
+                    }
+                    (None, Ok(mut native)) => {
+                        self.leaderboard.redact_value(&mut native);
+                        Ok(native)
+                    }
+                    (None, Err(error)) => Err(error),
+                }
             }
             "get_dispatch_queue" => {
                 let query = claim_query(args)?;
