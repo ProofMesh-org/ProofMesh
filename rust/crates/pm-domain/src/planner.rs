@@ -29,13 +29,21 @@ pub struct RuntimeSettingRecord {
     pub version: i64,
 }
 
-/// An operator-owned boolean setting, including its durable edit version.
+/// A complete operator setting, including its durable edit version.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AdminSetting {
-    pub value: bool,
-    pub startup: bool,
+pub struct VersionedSetting<T> {
+    pub value: T,
+    pub startup: T,
     pub overridden: bool,
     pub version: i64,
+}
+
+/// Keep the original scalar wire shape for the existing boolean control.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum AdminSetting {
+    Planner(VersionedSetting<bool>),
+    LeaseQuota(VersionedSetting<crate::ActiveLeaseQuota>),
 }
 
 // ---------------------------------------------------------------------------

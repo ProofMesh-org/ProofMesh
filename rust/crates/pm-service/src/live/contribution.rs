@@ -16,6 +16,38 @@ const SCORING_FORMULA: &str = concat!(
     "share_pct = round(total_score / sum_all_total_scores * 100, 1) (0 if no points)"
 );
 
+fn total_score(impact: &BTreeMap<&str, f64>, name: &str) -> f64 {
+    round(impact.get(name).copied().unwrap_or_default(), 2)
+}
+
+/// Compute all member scores once per read snapshot with the leaderboard's rounding.
+pub async fn member_score_cents(
+    repo: &impl pm_data::ClusterRepository,
+    now: f64,
+) -> Result<std::collections::HashMap<String, u64>, DomainError> {
+    let nodes = repo
+        .leaderboard_projection_compact(now, 0.)
+        .await
+        .map_err(pm_data::DataError::into_domain)?
+        .contributions
+        .nodes;
+    tokio::task::spawn_blocking(move || {
+        let by_id = nodes.iter().map(|n| (n.node_id.as_str(), n)).collect();
+        let impact = proof_impact(&nodes, &by_id)?;
+        Ok(impact
+            .keys()
+            .map(|name| {
+                (
+                    name.to_string(),
+                    (total_score(&impact, name) * 100.).round() as u64,
+                )
+            })
+            .collect())
+    })
+    .await
+    .map_err(|e| DomainError::Internal(e.to_string()))?
+}
+
 /// Same unrounded contribution weights for gateway snapshots and the live board.
 pub fn settlement_weights(
     nodes: &[pm_domain::ContributionNode],
@@ -334,7 +366,7 @@ pub(super) fn aggregate(
         }
         let seconds = round(counts.active_seconds, 1);
         let minutes = round(seconds / 60., 2);
-        let impact = round(impact.get(name).copied().unwrap_or_default(), 2);
+        let impact = total_score(&impact, name);
         let score = impact;
         total += score;
         let mut row = counts.breakdown();

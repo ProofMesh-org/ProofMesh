@@ -5,6 +5,11 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+# Draft #1352 is opt-in for isolated evaluation only. Ordinary builds keep
+# the previous member/Planner policy and do not offer the new admin control.
+experimental-lease-quota = []
+
 [dependencies]
 async-trait.workspace = true
 axum.workspace = true

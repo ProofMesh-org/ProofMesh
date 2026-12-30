@@ -20,6 +20,9 @@ use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
+#[path = "pg_refinement_keep_child/active_lease_quota.rs"]
+mod active_lease_quota;
+
 const NOW: f64 = 1_700_000_100.0;
 const EXPIRY: f64 = 1_800_000_000.0;
 

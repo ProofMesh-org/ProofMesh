@@ -11,7 +11,7 @@ mod tier_resolver;
 pub mod tiers;
 mod verifiers;
 
-pub use contribution::settlement_weights;
+pub use contribution::{member_score_cents, settlement_weights};
 pub use import_evidence::{LivePoolImportEvidence, WorkerImportState};
 pub(crate) use leaderboard::leaderboard_with_context;
 pub use leaderboard::LeaderboardContext;

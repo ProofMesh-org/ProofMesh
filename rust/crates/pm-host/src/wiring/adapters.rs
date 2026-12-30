@@ -260,11 +260,52 @@ where
 /// [`SettingsControlService`] boundary (#416 B admin settings surface).
 pub struct HostSettingsService<S> {
     settings: Arc<AdminSettingsService<S>>,
+    repo: S,
+    quota: live_cache::TtlCache<pm_domain::ActiveLeaseQuota>,
+    scores: live_cache::TtlCache<Arc<std::collections::HashMap<String, u64>>>,
 }
 
 impl<S> HostSettingsService<S> {
-    pub fn new(settings: Arc<AdminSettingsService<S>>) -> Self {
-        Self { settings }
+    pub fn new(settings: Arc<AdminSettingsService<S>>, repo: S) -> Self {
+        Self {
+            settings,
+            repo,
+            quota: live_cache::TtlCache::with_swr_window(Duration::from_secs(3), Duration::ZERO),
+            scores: live_cache::TtlCache::with_swr_window(
+                Duration::from_secs(15),
+                Duration::from_secs(15),
+            ),
+        }
+    }
+}
+
+#[async_trait]
+impl<S: RuntimeSettingsRepository + ClusterRepository + Clone + Send + Sync + 'static>
+    pm_service::account::MemberLeaseLimit for HostSettingsService<S>
+{
+    async fn limit(&self, member: &str) -> Result<i64, DomainError> {
+        let settings = self.settings.clone();
+        let (quota, _) = self
+            .quota
+            .get_or_load(async move { settings.lease_quota().await })
+            .await?;
+        if !quota.requires_score() {
+            return Ok(quota.lease_limit(0));
+        }
+        let repo = self.repo.clone();
+        let (scores, _) = self
+            .scores
+            .get_or_load(async move {
+                pm_service::live::member_score_cents(&repo, now_seconds())
+                    .await
+                    .map(Arc::new)
+            })
+            .await?;
+        let cents = scores
+            .get(pm_domain::canonical_member(member))
+            .copied()
+            .unwrap_or_default();
+        Ok(quota.lease_limit(cents))
     }
 }
 
@@ -273,6 +314,10 @@ impl<S> SettingsControlService for HostSettingsService<S>
 where
     S: RuntimeSettingsRepository + Send + Sync + 'static,
 {
+    async fn planner_can_create_tasks(&self) -> Result<bool, DomainError> {
+        Ok(self.settings.planner_permission().await?.value)
+    }
+
     async fn list_settings(&self) -> Result<BTreeMap<String, AdminSetting>, DomainError> {
         self.settings.list_settings().await
     }
@@ -283,6 +328,10 @@ where
         expected: i64,
         value: &Value,
     ) -> Result<AdminSetting, DomainError> {
-        self.settings.set(name, expected, value).await
+        let saved = self.settings.set(name, expected, value).await?;
+        if matches!(saved, AdminSetting::LeaseQuota(_)) {
+            self.quota.invalidate();
+        }
+        Ok(saved)
     }
 }

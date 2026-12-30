@@ -336,6 +336,8 @@ pub trait PlannerControlService: Send + Sync {
 /// free of `pm-data`.
 #[async_trait]
 pub trait SettingsControlService: Send + Sync {
+    async fn planner_can_create_tasks(&self) -> Result<bool, DomainError>;
+
     async fn list_settings(&self) -> Result<BTreeMap<String, AdminSetting>, DomainError>;
 
     async fn set(

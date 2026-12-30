@@ -333,7 +333,7 @@ impl<R: Clone + AccountAdminRepository, S> RegistryAccountService<R, S> {
     #[allow(clippy::too_many_arguments)]
     fn new(
         repo: R,
-        lease_limit: i64,
+        provers: ProverInstanceService<R>,
         static_identities: Vec<(String, Vec<String>, String)>,
         registry: Arc<ServiceRegistry<R, S>>,
         overview: AdminOverviewDeps<R>,
@@ -345,7 +345,7 @@ impl<R: Clone + AccountAdminRepository, S> RegistryAccountService<R, S> {
         tier_reload: Option<Arc<ModelTierReload>>,
     ) -> Self {
         Self {
-            provers: ProverInstanceService::new(repo.clone(), lease_limit),
+            provers,
             pats: PatTokenService::new(repo.clone()),
             github: GitHubAccountService::new(repo.clone()),
             admin: AdminControlService::new(repo),

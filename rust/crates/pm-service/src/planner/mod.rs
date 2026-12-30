@@ -22,6 +22,7 @@ const PLANNER_CAN_CREATE_TASKS: &str = "planner_can_create_tasks";
 pub struct AdminSettingsService<R> {
     repo: R,
     startup: bool,
+    quota: Option<ActiveLeaseQuota>,
 }
 
 impl<R: RuntimeSettingsRepository> AdminSettingsService<R> {
@@ -29,84 +30,149 @@ impl<R: RuntimeSettingsRepository> AdminSettingsService<R> {
         Self {
             repo,
             startup: planner_can_create_tasks,
+            quota: None,
         }
     }
 
-    pub async fn planner_permission(&self) -> Result<AdminSetting, DomainError> {
+    pub fn with_quota(mut self, startup: ActiveLeaseQuota) -> Self {
+        self.quota = Some(startup);
+        self
+    }
+
+    pub async fn lease_quota(&self) -> Result<ActiveLeaseQuota, DomainError> {
+        let startup = self
+            .quota
+            .ok_or_else(|| DomainError::Internal("member quota disabled".into()))?;
+        let row = self
+            .repo
+            .read_runtime_setting(ACTIVE_LEASE_QUOTA)
+            .await
+            .map_err(DataError::into_domain)?;
+        Ok(setting(row.as_ref(), startup)?.value)
+    }
+
+    pub async fn planner_permission(&self) -> Result<VersionedSetting<bool>, DomainError> {
         planner_permission(&self.repo, self.startup).await
     }
 
     pub async fn list_settings(&self) -> Result<BTreeMap<String, AdminSetting>, DomainError> {
-        Ok(BTreeMap::from([(
+        let mut names = vec![PLANNER_CAN_CREATE_TASKS];
+        let quota = self.quota;
+        if quota.is_some() {
+            names.push(ACTIVE_LEASE_QUOTA);
+        }
+        let rows = self
+            .repo
+            .read_runtime_settings(&names)
+            .await
+            .map_err(DataError::into_domain)?;
+        let planner = setting(rows.get(PLANNER_CAN_CREATE_TASKS), self.startup)?;
+        let mut items = BTreeMap::from([(
             PLANNER_CAN_CREATE_TASKS.into(),
-            self.planner_permission().await?,
-        )]))
+            AdminSetting::Planner(planner),
+        )]);
+        if let Some(startup) = quota {
+            let current = setting(rows.get(ACTIVE_LEASE_QUOTA), startup)?;
+            items.insert(ACTIVE_LEASE_QUOTA.into(), AdminSetting::LeaseQuota(current));
+        }
+        Ok(items)
     }
 
     pub async fn set(
         &self,
         name: &str,
         expected: i64,
-        value: &serde_json::Value,
+        value: &Value,
     ) -> Result<AdminSetting, DomainError> {
-        if name != PLANNER_CAN_CREATE_TASKS || expected < 0 {
-            return Err(DomainError::BadRequest(
-                "unknown operator setting or invalid version".into(),
-            ));
+        let invalid =
+            || DomainError::BadRequest("unknown operator setting or invalid version".into());
+        if expected < 0 {
+            return Err(invalid());
         }
-        let override_value: Option<bool> = match value {
-            serde_json::Value::Bool(b) => Some(*b),
-            serde_json::Value::Null => None,
-            _ => {
-                return Err(DomainError::BadRequest(
-                    "planner_can_create_tasks requires a boolean".into(),
-                ))
+        match name {
+            PLANNER_CAN_CREATE_TASKS => self
+                .save(
+                    name,
+                    expected,
+                    value,
+                    self.startup,
+                    "planner_can_create_tasks requires a boolean",
+                )
+                .await
+                .map(AdminSetting::Planner),
+            ACTIVE_LEASE_QUOTA => {
+                let startup = self.quota.ok_or_else(invalid)?;
+                let invalid_value = concat!(
+                    "active_lease_quota requires coefficient (0..1000000, up to 6 decimals), ",
+                    "base and cap (integers 1..1000000)"
+                );
+                self.save(name, expected, value, startup, invalid_value)
+                    .await
+                    .map(AdminSetting::LeaseQuota)
             }
-        };
-        if override_value.is_none() {
-            let current = self.planner_permission().await?;
+            _ => Err(invalid()),
+        }
+    }
+
+    async fn save<T: serde::de::DeserializeOwned + Copy>(
+        &self,
+        name: &str,
+        expected: i64,
+        value: &Value,
+        startup: T,
+        invalid: &str,
+    ) -> Result<VersionedSetting<T>, DomainError> {
+        // Parse the whole replacement before writing. Neither member scores
+        // nor fields from another setting can become part of the persisted row.
+        let parsed: Option<T> = serde_json::from_value(value.clone())
+            .map_err(|_| DomainError::BadRequest(invalid.into()))?;
+        if parsed.is_none() {
+            let row = self
+                .repo
+                .read_runtime_setting(name)
+                .await
+                .map_err(DataError::into_domain)?;
+            let current = setting(row.as_ref(), startup)?;
             if current.version == expected && !current.overridden {
                 return Ok(current);
             }
         }
-        // A JSON null restores the process startup value while retaining the CAS generation.
+        // JSON null restores the startup value without discarding the generation.
         let record = self
             .repo
             .save_runtime_setting_cas(name, expected, &value.to_string())
             .await
             .map_err(DataError::into_domain)?;
-        Ok(AdminSetting {
-            value: override_value.unwrap_or(self.startup),
-            startup: self.startup,
-            overridden: override_value.is_some(),
-            version: record.version,
-        })
+        setting(Some(&record), startup)
     }
+}
+
+fn setting<T: serde::de::DeserializeOwned + Copy>(
+    row: Option<&RuntimeSettingRecord>,
+    startup: T,
+) -> Result<VersionedSetting<T>, DomainError> {
+    let value = match row {
+        Some(row) => serde_json::from_str::<Option<T>>(&row.value_json)
+            .map_err(|_| DomainError::Internal(format!("invalid stored {}", row.name)))?,
+        None => None,
+    };
+    Ok(VersionedSetting {
+        value: value.unwrap_or(startup),
+        startup,
+        overridden: value.is_some(),
+        version: row.map_or(0, |r| r.version),
+    })
 }
 
 async fn planner_permission<R: RuntimeSettingsRepository>(
     repo: &R,
     startup: bool,
-) -> Result<AdminSetting, DomainError> {
+) -> Result<VersionedSetting<bool>, DomainError> {
     let row = repo
         .read_runtime_setting(PLANNER_CAN_CREATE_TASKS)
         .await
         .map_err(DataError::into_domain)?;
-    let (value, version) = match row {
-        Some(row) => (
-            serde_json::from_str::<Option<bool>>(&row.value_json).map_err(|_| {
-                DomainError::Internal("invalid stored planner_can_create_tasks".into())
-            })?,
-            row.version,
-        ),
-        None => (None, 0),
-    };
-    Ok(AdminSetting {
-        value: value.unwrap_or(startup),
-        startup,
-        overridden: value.is_some(),
-        version,
-    })
+    setting(row.as_ref(), startup)
 }
 
 // ---------------------------------------------------------------------------

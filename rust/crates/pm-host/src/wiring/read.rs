@@ -25,13 +25,7 @@ where
             if auth.is_host_admin() {
                 Some(true)
             } else if let Some(settings) = &self.settings {
-                let items = settings.list_settings().await?;
-                Some(
-                    items
-                        .get("planner_can_create_tasks")
-                        .map(|s| s.value)
-                        .unwrap_or(true),
-                )
+                Some(settings.planner_can_create_tasks().await?)
             } else {
                 Some(true)
             }

@@ -151,6 +151,7 @@ pub struct McpConfig {
     pub default_lease_ttl_seconds: f64,
     pub initial_activity_ttl_seconds: f64,
     pub max_active_leases_per_member: Option<i64>,
+    pub member_limit: Option<Arc<dyn crate::account::MemberLeaseLimit>>,
     pub max_active_leases_per_planner: i64,
     pub release_after_submit: bool,
     pub lease_preemption_enabled: bool,
@@ -207,6 +208,7 @@ impl Default for McpConfig {
             default_lease_ttl_seconds: 1800.0,
             initial_activity_ttl_seconds: 600.0,
             max_active_leases_per_member: None,
+            member_limit: None,
             max_active_leases_per_planner: DEFAULT_MAX_ACTIVE_LEASES_PER_PLANNER,
             release_after_submit: false,
             lease_preemption_enabled: false,
@@ -225,11 +227,17 @@ impl Default for McpConfig {
 }
 
 impl McpConfig {
-    fn active_lease_limit(&self, session: &McpSession) -> Option<i64> {
+    async fn active_lease_limit(
+        &self,
+        session: &McpSession,
+        member: &str,
+    ) -> Result<Option<i64>, DomainError> {
         if session.auth.planner() && !session.is_instance() {
-            Some(self.max_active_leases_per_planner)
-        } else {
-            self.max_active_leases_per_member
+            return Ok(Some(self.max_active_leases_per_planner));
+        }
+        match &self.member_limit {
+            Some(provider) => provider.limit(member).await.map(Some),
+            None => Ok(self.max_active_leases_per_member),
         }
     }
 

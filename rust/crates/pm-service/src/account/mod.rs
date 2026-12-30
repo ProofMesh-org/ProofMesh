@@ -202,10 +202,17 @@ impl<R: SchemaMigrationRepository> SchemaMigrationService<R> {
 // 2. Prover instances service (/api/me/agents/*)
 // ---------------------------------------------------------------------------
 
+/// Resolve admission before entering any lease write transaction.
+#[async_trait::async_trait]
+pub trait MemberLeaseLimit: Send + Sync {
+    async fn limit(&self, member: &str) -> Result<i64, DomainError>;
+}
+
 #[derive(Clone)]
 pub struct ProverInstanceService<R> {
     repo: R,
     lease_limit: i64,
+    member_limit: Option<Arc<dyn MemberLeaseLimit>>,
     secrets: Arc<dyn SecretGenerator>,
     expired_pulse_cache: Arc<NegativeAuthCache>,
 }
@@ -215,6 +222,7 @@ impl<R: AccountAdminRepository> ProverInstanceService<R> {
         Self {
             repo,
             lease_limit,
+            member_limit: None,
             secrets: Arc::new(SystemSecretGenerator),
             expired_pulse_cache: Arc::new(NegativeAuthCache::default()),
         }
@@ -222,6 +230,11 @@ impl<R: AccountAdminRepository> ProverInstanceService<R> {
 
     pub fn with_secrets(mut self, secrets: Arc<dyn SecretGenerator>) -> Self {
         self.secrets = secrets;
+        self
+    }
+
+    pub fn with_member_limit(mut self, limit: Option<Arc<dyn MemberLeaseLimit>>) -> Self {
+        self.member_limit = limit;
         self
     }
 
@@ -315,18 +328,21 @@ impl<R: AccountAdminRepository> ProverInstanceService<R> {
             });
         }
 
+        let lease_limit = match &self.member_limit {
+            Some(provider) => provider.limit(member_id).await?,
+            None => self.lease_limit,
+        };
         Ok(ProverInstancesSnapshot {
             desired_count,
             max_instances: PROVER_MAX_INSTANCES,
-            lease_limit: self.lease_limit,
+            lease_limit,
             active_leases: raw.active_leases.len(),
             solving_count: raw
                 .active_leases
                 .len()
                 .saturating_sub(raw.verifying.iter().filter(|v| v.quota_occupied).count()),
             verifying_count: raw.verifying.len(),
-            remaining_leases: (self.lease_limit.max(0) as usize)
-                .saturating_sub(raw.active_leases.len()),
+            remaining_leases: (lease_limit.max(0) as usize).saturating_sub(raw.active_leases.len()),
             verifying: raw.verifying,
             agents,
             online_count: activity.then_some(online_count),
