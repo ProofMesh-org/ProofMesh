@@ -51,15 +51,21 @@ pub(crate) async fn bind_execution(
     // A keyed retry can therefore miss the old job even for identical inputs.
     // Compare plans under the node lock, independently of verifier scope or role.
     // A completed verification can still be waiting for the graph write.
-    if affected.is_some()
+    // A keyed retry without expected_version can cross a node version. A
+    // leaf can also finish decomposing without a version change or any
+    // verified children. The old context still identifies that transition.
+    if (affected.is_some() || target_status == "DECOMPOSED")
         && sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS (
                 SELECT 1 FROM external_verification_jobs
-                WHERE task_id=$1 AND node_id=$2 AND node_version=$3
+                WHERE task_id=$1 AND node_id=$2
+                  AND (node_version=$3 OR ($6 AND node_version < $3))
                   AND operation='replan_node' AND lease_epoch=0
                   AND authenticated_member IS NOT DISTINCT FROM $4
                   AND NOT (payload_json::jsonb ?| ARRAY['operation_id','affected_work'])
                   AND payload_json::jsonb->'input' = $5::text::jsonb->'input'
+                  AND ($7 OR payload_json::jsonb->>'context_digest'
+                             IS DISTINCT FROM $5::text::jsonb->>'context_digest')
             )",
         )
         .bind(&req.task_id)
@@ -67,6 +73,8 @@ pub(crate) async fn bind_execution(
         .bind(req.node_version)
         .bind(&req.authenticated_member)
         .bind(&req.payload_json)
+        .bind(operation_id.is_some() && plan.expected_version.is_none())
+        .bind(affected.is_some())
         .fetch_one(&mut *db)
         .await?
     {
