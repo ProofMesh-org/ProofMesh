@@ -2,7 +2,8 @@
 //! (`pm-data::repo::nodes::claim::lease`).
 
 use super::super::{
-    capped_expiry, current_schedule_policy, decode_json_vec, TOUCH_SESSION_ACTIVITY,
+    capped_expiry, current_schedule_policy, decode_json_vec, member_quota::lock_claim_gates,
+    TOUCH_SESSION_ACTIVITY,
 };
 use super::compute_renew_expiry;
 use super::sql::{
@@ -21,7 +22,22 @@ pub(crate) async fn renew_lease(
 ) -> Result<LeaseStatusRecord, DataError> {
     let started = Instant::now();
     let mut tx = repo.pool.begin_read_write().await?;
-    let policy = current_schedule_policy(&mut tx, req.now).await?;
+    // Renew has no member parameter. Discover the exact key without locking
+    // the node. Recheck the key and epoch in the CAS even if the caller omits the epoch.
+    let (member_key, epoch): (Option<String>, i32) =
+        sqlx::query_as("SELECT lease_member_key, lease_epoch FROM nodes WHERE node_id = $1")
+            .bind(&req.node_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| DataError::NotFound(format!("node {}", req.node_id)))?;
+    if req.lease_epoch.is_some_and(|expected| expected != epoch) {
+        return Err(DataError::Conflict("stale or expired node lease".into()));
+    }
+    // Only legacy leases lack the member key (migration 0046).
+    let member = member_key
+        .as_deref()
+        .unwrap_or_else(|| req.agent_id.split(':').next().unwrap_or_default().trim());
+    lock_claim_gates(&mut tx, member, &req.agent_id, true).await?;
 
     let existing = sqlx::query(
         "SELECT task_id, lease_expires_at, initial_activity_deadline_at, session_deadline_at
@@ -37,6 +53,8 @@ pub(crate) async fn renew_lease(
     let old_expiry: Option<f64> = existing.try_get("lease_expires_at")?;
     let initial_deadline: Option<f64> = existing.try_get("initial_activity_deadline_at")?;
     let session_deadline: Option<f64> = existing.try_get("session_deadline_at")?;
+    let policy =
+        current_schedule_policy(&mut tx, req.now + started.elapsed().as_secs_f64()).await?;
     let proposed = old_expiry.map_or(req.now + req.lease_ttl_seconds, |old| {
         old.max(req.now + req.lease_ttl_seconds)
     });
@@ -51,12 +69,15 @@ pub(crate) async fn renew_lease(
         session_deadline,
     );
 
+    // Waiting consumes time on the old lease, without adding time to the requested TTL.
+    let checked_at = req.now + started.elapsed().as_secs_f64();
     let updated = sqlx::query(CAS_RENEW_LEASE)
         .bind(next_expiry)
         .bind(&req.node_id)
         .bind(&req.agent_id)
-        .bind(req.now)
-        .bind(req.lease_epoch)
+        .bind(checked_at)
+        .bind(epoch)
+        .bind(member_key)
         .fetch_optional(&mut *tx)
         .await?;
     let Some(row) = updated else {
@@ -111,7 +132,7 @@ pub(crate) async fn renew_lease(
         lease_epoch,
         claimed_by: Some(req.agent_id.clone()),
         lease_expires_at: Some(final_expiry),
-        remaining_seconds: (final_expiry - req.now).max(0.0),
+        remaining_seconds: (final_expiry - checked_at).max(0.0),
         initial_activity_deadline_at: init_after,
         latest_submission_state: latest_state,
         latest_submission_error: latest_error,

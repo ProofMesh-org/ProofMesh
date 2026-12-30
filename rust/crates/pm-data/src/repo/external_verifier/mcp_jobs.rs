@@ -5,7 +5,7 @@ use super::helpers::{
     decode_external_job, find_external_job_by_key_in_tx, find_external_job_for_req_in_tx,
     SELECT_EXTERNAL_JOB_COLUMNS,
 };
-use crate::repo::nodes::NodeWriteRepository;
+use crate::repo::nodes::{member_quota::lock_claim_gates, NodeWriteRepository};
 use crate::{DataError, PgRepositories};
 use pm_domain::{
     CommitDecompositionOutcome, CommitDecompositionRequest, CreateExternalVerificationJobRequest,
@@ -57,13 +57,7 @@ pub(super) async fn reserve_external_job(
     // claims that might otherwise count it as expired while we wait.
     let formal = req.operation == "submit_proof";
     if formal {
-        crate::repo::nodes::member_quota::lock_claim_gates(
-            &mut tx,
-            &req.member_id,
-            &req.agent_id,
-            true,
-        )
-        .await?;
+        lock_claim_gates(&mut tx, &req.member_id, &req.agent_id, true).await?;
     }
     // Serialize lease checks and attempt budgets. Only a confirmed enqueue
     // counts as activity, even when the verifier response is ambiguous.
@@ -99,6 +93,8 @@ pub(super) async fn reserve_external_job(
     let max_verify_attempts: Option<i32> = node.try_get("max_verify_attempts")?;
     let verify_attempts_used: i32 = node.try_get("verify_attempts_used")?;
 
+    // Dispatch already charged replay lookup and assembly. Add only this
+    // reservation's elapsed time, including all gate and node waits.
     let checked_at = req.now + started.elapsed().as_secs_f64();
     let replan = pm_domain::is_replan_verification_job(&req.operation);
     if replan {
@@ -232,17 +228,24 @@ async fn begin_request_update<'a>(
     if request_id.starts_with("pending-") {
         return Ok(tx);
     }
-    let node = sqlx::query(
-        "SELECT 1 FROM nodes n JOIN external_verification_jobs j ON j.node_id = n.node_id
-         WHERE j.job_id = $1 AND j.pending AND j.lease_extension_until IS NOT NULL
-           AND j.verifier_request_id LIKE 'pending-%' FOR UPDATE OF n",
+    // Discover the gate keys via MVCC. Locking the job here would invert
+    // the node -> job order used by abort, replacement and settlement.
+    let target: Option<(String, String, String)> = sqlx::query_as(
+        "SELECT node_id, member_id, agent_id FROM external_verification_jobs
+         WHERE job_id = $1 AND pending AND lease_extension_until IS NOT NULL
+           AND verifier_request_id LIKE 'pending-%'",
     )
     .bind(job_id)
     .fetch_optional(&mut *tx)
     .await?;
-    if node.is_none() {
+    let Some((node_id, member, agent)) = target else {
         return Ok(tx);
-    }
+    };
+    lock_claim_gates(&mut tx, &member, &agent, true).await?;
+    sqlx::query("SELECT 1 FROM nodes WHERE node_id = $1 FOR UPDATE")
+        .bind(&node_id)
+        .fetch_optional(&mut *tx)
+        .await?;
 
     // Re-read the job after waiting. Use the original submission clock, even
     // when a later status probe recovers an acknowledgement lost in transit.
@@ -255,6 +258,8 @@ async fn begin_request_update<'a>(
             FROM external_verification_jobs j
             WHERE j.job_id = $1 AND j.pending AND j.lease_extension_until IS NOT NULL
               AND j.verifier_request_id LIKE 'pending-%'
+              AND j.node_id = $3 AND j.member_id = $4 AND j.agent_id = $5
+              AND (n.lease_member_key IS NULL OR n.lease_member_key = j.member_id)
               AND n.node_id = j.node_id AND n.version = j.node_version
               AND n.lease_epoch = j.lease_epoch AND n.claimed_by = j.agent_id
               AND (n.status = 'LEASED' OR n.verifying_job_id = j.job_id)
@@ -270,6 +275,9 @@ async fn begin_request_update<'a>(
     )
     .bind(job_id)
     .bind(now + started.elapsed().as_secs_f64())
+    .bind(node_id)
+    .bind(member)
+    .bind(agent)
     .execute(&mut *tx)
     .await?;
     Ok(tx)

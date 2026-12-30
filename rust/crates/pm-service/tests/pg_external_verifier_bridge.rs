@@ -517,7 +517,7 @@ async fn stale_epoch_bridge_receipt_settles_lease_conflict_without_overwriting_n
     // Model supersession by a planner before a new lease. Expiry alone
     // no longer entitles Bob to take the node while a final is pending.
     supersede(&r, "n1").await;
-    let extended_expiry = l1.lease_expires_at.max(T0 + 5.0 + 1800.0);
+    let extended_expiry = l1.lease_expires_at.max(stored_old.created_at + 1800.0);
     let reclaim_now = extended_expiry + 5.0;
     let l2 = r.claim("n1", "Bob:2", "Bob", reclaim_now, 60.0).await;
     assert_eq!(l2.lease_epoch, l1.lease_epoch + 1);
@@ -1281,10 +1281,18 @@ async fn mcp_implicit_submission_dedup_retryable_resubmission_budget_and_abort()
     );
 
     let reply = mcp_call_tool(&service, &ada, "submit_proof", fail_args, T0 + 1199.).await;
-    assert_tool_ok_json(&reply);
+    let accepted = assert_tool_ok_json(&reply);
+    let created = r
+        .repo
+        .get_external_job(accepted["job_id"].as_str().unwrap())
+        .await
+        .unwrap()
+        .unwrap()
+        .created_at;
+    assert!((T0 + 1199.0..T0 + 1200.0).contains(&created));
     assert_eq!(
         r.lease_activity("n-abort").await,
-        (T0 + 2999., None, T0 + 1199., 1199.)
+        (created + 1800., None, created, created - T0)
     );
     assert_eq!(r.verify_attempts_used("n-abort").await, 1);
 
@@ -1320,6 +1328,12 @@ async fn lost_ack_credits_only_the_original_live_lease_at_submission_time() {
     r.api.lost_ack.store(false, Ordering::SeqCst);
     let jobs = r.repo.list_pending_external_jobs(10).await.unwrap();
     assert_eq!(jobs.len(), 3);
+    let created = jobs
+        .iter()
+        .find(|job| job.node_id == "live")
+        .unwrap()
+        .created_at;
+    assert!((T0 + 10.0..T0 + 40.0).contains(&created));
     for job in jobs {
         assert!(job.verifier_request_id.starts_with("pending-"));
         for elapsed in [60., 90.] {
@@ -1334,7 +1348,7 @@ async fn lost_ack_credits_only_the_original_live_lease_at_submission_time() {
     }
     assert_eq!(
         r.lease_activity("live").await,
-        (T0 + 1810., None, T0 + 10., 10.)
+        (created + 1800., None, created, created - T0)
     );
     assert_eq!(
         r.lease_activity("expired").await,

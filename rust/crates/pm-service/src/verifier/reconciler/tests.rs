@@ -9,6 +9,7 @@ use std::sync::Mutex;
 
 #[derive(Default)]
 struct MemState {
+    context_delay: Duration,
     leaf: Option<LeafVerificationContext>,
     shared_children: Vec<LeafDependencyStatement>,
     jobs: HashMap<String, ExternalVerificationJobRecord>,
@@ -32,6 +33,10 @@ impl ExternalVerifierRepository for MemRepo {
         &self,
         node_id: &str,
     ) -> Result<Option<LeafVerificationContext>, DataError> {
+        let delay = self.0.lock().unwrap().context_delay;
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
         Ok(self
             .0
             .lock()
@@ -726,6 +731,53 @@ fn sample_dispatch(op: &str, sub: Option<&str>, digest: &str) -> McpProofDispatc
         lease_ttl_seconds: 1800.0,
         now: 100.0,
     }
+}
+
+#[tokio::test]
+async fn explicit_proof_charges_context_time_once_and_replays_before_admission() {
+    let repo = MemRepo::default();
+    let delay = Duration::from_millis(30);
+    repo.0.lock().unwrap().context_delay = delay;
+    let api = FakeApi::new(
+        true,
+        Ok(TrustedJobStatus::Pending {
+            state: "queued".into(),
+        }),
+    );
+    let bridge = ExternalVerifierBridge::new(repo.clone(), api.clone());
+    let input = || sample_dispatch("submit_proof", Some("sub"), &"a".repeat(64));
+
+    for session_limit in [false, true] {
+        let mut leaf = sample_leaf();
+        let deadline = Some(input().now + 0.01);
+        if session_limit {
+            leaf.session_deadline_at = deadline;
+        } else {
+            leaf.lease_expires_at = deadline;
+        }
+        repo.0.lock().unwrap().leaf = Some(leaf);
+        assert!(matches!(
+            bridge.dispatch_mcp_proof(input()).await,
+            Err(DomainError::Conflict(_))
+        ));
+        assert!(repo.0.lock().unwrap().jobs.is_empty());
+    }
+
+    repo.0.lock().unwrap().leaf = Some(sample_leaf());
+    let started = std::time::Instant::now();
+    let job = bridge.dispatch_mcp_proof(input()).await.unwrap();
+    let reserved_at = repo.0.lock().unwrap().jobs[&job.job_id].created_at;
+    assert!(reserved_at >= input().now + delay.as_secs_f64());
+    assert!(reserved_at <= input().now + started.elapsed().as_secs_f64());
+
+    repo.0.lock().unwrap().leaf = None;
+    let mut retry = input();
+    retry.now = 600.;
+    assert_eq!(
+        bridge.dispatch_mcp_proof(retry).await.unwrap().job_id,
+        job.job_id
+    );
+    assert_eq!(api.trusted_enqueues.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]

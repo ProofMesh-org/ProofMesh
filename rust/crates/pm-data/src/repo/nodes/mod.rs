@@ -4,9 +4,13 @@
 //!
 //! All write transactions in this module abolish the legacy SQLite-inherited
 //! schema-wide `pg_advisory_xact_lock(hashtext(current_schema()))` and enforce
-//! a strict global lock hierarchy to mathematically prevent AB-BA deadlocks:
+//! a strict global lock hierarchy to prevent AB-BA deadlocks.
 //!
-//! 1. **`nodes` rows first — always in strictly ascending `node_id` order**
+//! Claims, extensions and final reservations take applicable claim gates
+//! before graph locks (member advisory lock, then `prover_instances` row).
+//! They retain those gates through commit. Graph locks follow this order.
+//!
+//! 1. **`nodes` rows in strictly ascending `node_id` order**
 //!    (`ORDER BY node_id ASC FOR UPDATE`, or `FOR UPDATE OF n SKIP LOCKED` for
 //!    `claim_next_node`).
 //! 2. **Single `tasks` row second (`SELECT ... FROM tasks WHERE task_id = $1 FOR UPDATE` or `FOR SHARE`)**

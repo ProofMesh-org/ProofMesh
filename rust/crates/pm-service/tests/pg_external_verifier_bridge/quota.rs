@@ -544,3 +544,61 @@ async fn competing_finals_and_ordinary_writes_cannot_replace_the_lock() {
     );
     r.finish().await;
 }
+
+#[tokio::test]
+async fn delayed_explicit_lookup_cannot_convert_an_expired_slot_to_verifying() {
+    let Some(r) = rig().await else { return };
+    r.task("t").await;
+    for node in ["old", "new"] {
+        r.open_node("t", node).await;
+    }
+    sqlx::query("INSERT INTO prover_instances(member_id,slot,agent_id) VALUES ('Ada',1,'Ada:1')")
+        .execute(r.pool.pool())
+        .await
+        .unwrap();
+    let old = r.claim("old", "Ada:1", "Ada", T0, 60.).await;
+
+    // Exhaust the submitting connection pool during the first (replay) lookup.
+    // Claims use a separate pool against the same schema, like a second Host.
+    let dsn = std::env::var("PROOFMESH_DATABASE_URL").unwrap();
+    let pool = PgPoolHandle::connect(&PgPoolConfig {
+        max_connections: 1,
+        ..PgPoolConfig::new(&dsn).with_schema(&r.cleanup.schema)
+    })
+    .await
+    .unwrap();
+    let held = pool.pool().acquire().await.unwrap();
+    let bridge =
+        ExternalVerifierBridge::new(PgRepositories::new(pool.clone()), Arc::new(r.api.clone()));
+    let input = mcp_dispatch_input(
+        "old",
+        "by trivial",
+        "Ada:1",
+        "Ada",
+        Some(old.lease_epoch),
+        Some("final"),
+        true,
+        old.lease_expires_at - 0.05,
+    );
+    let reuse = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut next = claim("new", "Ada", "1", old.lease_expires_at + 0.05);
+        next.max_active_leases_per_member = Some(1);
+        r.repo.claim_node(&next, &|_| false).await.unwrap();
+        drop(held);
+    };
+    let (result, ()) = tokio::join!(biased; bridge.dispatch_mcp_proof(input), reuse);
+    assert!(matches!(result, Err(DomainError::Conflict(_))));
+    assert_eq!(r.api.enqueue_count(), 0);
+    assert_eq!(r.job_count_for_node("old").await, 0);
+    let active: Vec<String> = sqlx::query_scalar(
+        "SELECT node_id FROM proof_quota WHERE NOT released AND quota_until > $1",
+    )
+    .bind(old.lease_expires_at + 0.05)
+    .fetch_all(r.pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(active, ["new"]);
+    pool.close().await;
+    r.finish().await;
+}

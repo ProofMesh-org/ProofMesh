@@ -761,7 +761,8 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
                 input.operation
             )));
         };
-        if ctx.status != "LEASED" || !ctx.lease_expires_at.is_some_and(|exp| exp > input.now) {
+        let checked_at = replay_time();
+        if ctx.status != "LEASED" || !ctx.lease_expires_at.is_some_and(|exp| exp > checked_at) {
             return Err(DomainError::Conflict(format!(
                 "stale or inactive lease for {}",
                 input.operation
@@ -769,7 +770,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
         }
         if ctx
             .session_deadline_at
-            .is_some_and(|deadline| deadline <= input.now)
+            .is_some_and(|deadline| deadline <= checked_at)
         {
             return Err(DomainError::Conflict(
                 "lease session deadline has passed".into(),
@@ -891,7 +892,9 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
                 verifier_request_id: format!("pending-{}", &job_id[3..]),
                 verifier_request_json: reserved_req_json,
                 lease_ttl_seconds: input.lease_ttl_seconds,
-                now: input.now,
+                // Include lookup, context and assembly once. The repository
+                // advances from here through its own transaction and lock waits.
+                now: replay_time(),
             })
             .await
             .map_err(DataError::into_domain)?;

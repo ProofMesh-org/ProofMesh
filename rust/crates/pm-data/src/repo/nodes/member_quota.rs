@@ -20,8 +20,10 @@ pub(super) async fn enforce_claim_gates(
     Ok(())
 }
 
-// Retained-child transfers need the same locks before touching nodes, but
-// can only check capacity after releasing the parent lease.
+// Extensions and durable conversions already occupy a slot. Serialize them
+// with both claim gates, then check that the lease is still live under the
+// node lock. Running new-claim capacity checks would count their own slot.
+// Retained-child transfers check capacity after releasing the parent lease.
 pub(in crate::repo) async fn lock_claim_gates(
     db: &mut sqlx::PgConnection,
     member: &str,
