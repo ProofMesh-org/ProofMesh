@@ -24,6 +24,8 @@ mod cache;
 mod dag_tests;
 #[path = "pm_lake_merge/diagnostics.rs"]
 mod diagnostics;
+#[path = "pm_lake_merge/file_lock.rs"]
+mod file_lock;
 #[path = "pm_lake_merge/http.rs"]
 mod http;
 #[path = "pm_lake_merge/mem_gate.rs"]

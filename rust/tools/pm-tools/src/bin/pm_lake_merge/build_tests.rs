@@ -45,9 +45,10 @@ base=${LEAN_PATH#*:}
 cat "${base%%:*}/Base.olean" > "$out"
 case "$out" in
     */Audit.olean)
-        if [ -f "$root/pause" ]; then
-            touch "$root/auditing"
-            while [ -f "$root/pause" ]; do sleep 0.01; done
+        if [ -x "$root/contender" ]; then
+            # Disarm before invoking the child so a locking regression cannot recurse.
+            mv "$root/contender" "$root/running"
+            PM_TEST_CONTENDER_ROOT="$root" "$root/running" --exact build_tests::audit_contender
         fi
         if [ -f "$root/mutate" ]; then printf C > "$root/A/Base.olean"; fi
         echo 'PM_MULTI_MERGE_AUDIT_OK {"target":"demo_root","axioms":["propext"]}'
@@ -83,33 +84,35 @@ fn verify(root: &Path, build: &str, cached: bool) -> Result<VerifyOutcome, Strin
 }
 
 #[test]
+fn audit_contender() {
+    let Some(root) = std::env::var_os("PM_TEST_CONTENDER_ROOT") else {
+        return;
+    };
+    let root = Path::new(&root);
+    let build = root.join("build").canonicalize().unwrap();
+    assert_eq!(root.join("alias").canonicalize().unwrap(), build);
+    assert_eq!(fs::read_dir(root.join("cache/v2")).unwrap().count(), 0);
+    let busy = format!("--build-dir {} is already in use", build.display());
+    for cached in [false, true] {
+        let err = verify(root, "alias", cached).unwrap_err();
+        assert!(err.contains(&busy), "{err}");
+    }
+    // An exact test filter matching zero tests also exits successfully.
+    fs::write(root.join("contended"), []).unwrap();
+}
+
+#[test]
 fn build_directory_alias_contends_through_audit_and_releases_afterward() {
     let tmp = fixture();
     let root = tmp.path();
+    fs::create_dir(root.join("build")).unwrap();
     symlink("build", root.join("alias")).unwrap();
-    fs::write(root.join("pause"), []).unwrap();
-    std::thread::scope(|scope| {
-        let first = scope.spawn(|| verify(root, "build", true));
-        // Synchronize on the actual audit, never on an assumed compile time.
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !root.join("auditing").exists() {
-            assert!(!first.is_finished() && Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert_eq!(fs::read_dir(root.join("cache/v2")).unwrap().count(), 0);
-        for cached in [false, true] {
-            let err = verify(root, "alias", cached).unwrap_err();
-            assert!(
-                err.contains("--build-dir") && err.contains("already in use"),
-                "{err}"
-            );
-        }
-        fs::remove_file(root.join("pause")).unwrap();
-        assert_eq!(
-            first.join().unwrap().unwrap().receipt_payload.outcome,
-            "passed"
-        );
-    });
+    // The mock audit synchronously runs the contender in another process.
+    // It cannot return its verdict until both lock attempts have finished.
+    symlink(std::env::current_exe().unwrap(), root.join("contender")).unwrap();
+    let first = verify(root, "build", true).unwrap();
+    assert_eq!(first.receipt_payload.outcome, "passed", "{first:?}");
+    assert!(root.join("contended").is_file());
     assert_eq!(verify(root, "alias", true).unwrap().modules_cached, 3);
     assert_eq!(
         fs::read(root.join("build/ProofMeshTask/Root.olean")).unwrap(),

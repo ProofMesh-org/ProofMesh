@@ -26,6 +26,7 @@
 //! - `cache_dir` is never mounted into `bwrap`: `pm-lake-merge` restores into
 //!   `build_dir` before compilation and stores from `build_dir` after exit 0.
 
+use super::file_lock::ExclusiveLock;
 use super::sandbox::derive_lean_sysroot;
 use pm_service::verifier::assembly::multi_file::sha256_hex;
 use serde::{Deserialize, Serialize};
@@ -780,46 +781,29 @@ impl OleanCache {
     }
 }
 
-fn try_acquire_prune_lock(root: &Path) -> Option<File> {
-    let file = OpenOptions::new()
+fn open_cache_lock(path: &Path) -> std::io::Result<File> {
+    OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(root.join(".prune.lock"))
-        .ok()?;
+        .open(path)
+}
+
+fn try_acquire_prune_lock(root: &Path) -> Option<ExclusiveLock> {
+    let file = open_cache_lock(&root.join(".prune.lock")).ok()?;
     #[cfg(unix)]
-    {
-        use std::os::fd::AsRawFd;
-        // SAFETY: `file` owns the open descriptor for the duration of the lock.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return None;
-        }
-    }
+    let file = ExclusiveLock::try_acquire(file).ok()?;
     Some(file)
 }
 
-fn acquire_cache_lock(root: &Path) -> Result<File, String> {
+fn acquire_cache_lock(root: &Path) -> Result<ExclusiveLock, String> {
     let lock_path = root.join(".prune.lock");
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&lock_path)
+    let file = open_cache_lock(&lock_path)
         .map_err(|e| format!("open cache lock {}: {e}", lock_path.display()))?;
     #[cfg(unix)]
-    {
-        use std::os::fd::AsRawFd;
-        // SAFETY: `file` owns the open descriptor for the duration of the lock.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
-            return Err(format!(
-                "acquire cache lock {}: {}",
-                lock_path.display(),
-                std::io::Error::last_os_error()
-            ));
-        }
-    }
+    let file = ExclusiveLock::acquire(file)
+        .map_err(|e| format!("acquire cache lock {}: {e}", lock_path.display()))?;
     Ok(file)
 }
 
@@ -1181,8 +1165,10 @@ mod tests {
         })
         .unwrap();
         let held = acquire_cache_lock(cache.root()).unwrap();
+        assert!(try_acquire_prune_lock(cache.root()).is_none());
         assert_eq!(cache.prune_to_budget(), 0);
         drop(held);
+        assert!(try_acquire_prune_lock(cache.root()).is_some());
     }
 
     #[cfg(unix)]

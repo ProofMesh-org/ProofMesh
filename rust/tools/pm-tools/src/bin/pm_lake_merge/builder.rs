@@ -2,6 +2,7 @@ use super::cache::{
     compute_env_fingerprint, is_verifiable_baseline_sha256, CacheConfig, OleanCache,
 };
 use super::diagnostics::classify_compile_failure;
+use super::file_lock::ExclusiveLock;
 use super::mem_gate::SystemMemoryProbe;
 use super::sandbox::{build_lean_command, SandboxConfig, ENV_AUTH_TOKEN, ENV_RECEIPT_KEY};
 use super::scheduler::{run_dag_scheduler, SchedulerInput};
@@ -382,25 +383,22 @@ fn verify_manifest_files_on_disk(
 
 /// Always acquire before any cache lock, including for uncached writers.
 /// Lock the directory inode itself on Unix so aliases contend and a writable
-/// sandbox cannot unlink a lock file. Closing the handle releases the lock.
-fn lock_build_dir(dir: &Path) -> Result<File, String> {
+/// sandbox cannot unlink a lock file.
+fn lock_build_dir(dir: &Path) -> Result<ExclusiveLock, String> {
     #[cfg(unix)]
     {
-        use std::os::fd::AsRawFd;
         let file =
             File::open(dir).map_err(|e| format!("open --build-dir {}: {e}", dir.display()))?;
-        // SAFETY: file owns this descriptor until the build guard is dropped.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            let err = std::io::Error::last_os_error();
+        ExclusiveLock::try_acquire(file).map_err(|err| {
             if err.kind() == std::io::ErrorKind::WouldBlock {
-                return Err(format!(
+                format!(
                     "--build-dir {} is already in use; retry or choose another directory",
                     dir.display()
-                ));
+                )
+            } else {
+                format!("lock --build-dir {}: {err}", dir.display())
             }
-            return Err(format!("lock --build-dir {}: {err}", dir.display()));
-        }
-        Ok(file)
+        })
     }
     #[cfg(windows)]
     {
