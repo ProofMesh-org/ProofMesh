@@ -2,7 +2,7 @@
 //! (`BLIND-J5-07`, `C-062`).
 //!
 //! Global lock order:
-//! `github_members -> member_quota -> prover_instances -> nodes (asc) -> tasks -> external_verification_jobs`.
+//! `github_members -> member_quota -> prover_instances -> child ID keys (asc) -> nodes (asc) -> tasks -> external_verification_jobs`.
 
 use super::helpers::{
     decode_external_job, record_external_verification_run, settle_decomposition,
@@ -429,7 +429,7 @@ pub(super) async fn commit_verified_proof_and_complete_job(
 }
 
 /// Savepoint-fenced decomposition settlement following the strictly acyclic
-/// lock order `github_members -> member_quota -> prover_instances -> nodes (asc) -> tasks -> external_verification_jobs`.
+/// lock order `github_members -> member_quota -> prover_instances -> child ID keys (asc) -> nodes (asc) -> tasks -> external_verification_jobs`.
 pub(super) async fn commit_decomposition_and_complete_job(
     repo: &PgRepositories,
     commit_req: &CommitDecompositionRequest,
@@ -474,8 +474,16 @@ pub(super) async fn commit_decomposition_and_complete_job(
             tx.commit().await?;
             Ok(settled)
         }
-        Err(DataError::InvalidInput(msg) | DataError::Conflict(msg) | DataError::NotFound(msg)) => {
+        Err(err) => {
             sp.rollback().await?;
+            // Only business failures settle the job. In particular, propagate
+            // 40P01 as Unavailable so a fresh transaction can retry the pending job.
+            let msg = match err {
+                DataError::InvalidInput(msg)
+                | DataError::Conflict(msg)
+                | DataError::NotFound(msg) => msg,
+                other => return Err(other),
+            };
             // Only after rollback: decomposition acquires member and instance
             // locks before its (ordered) node locks.
             lock_job_node(&mut tx, job_id).await?;
@@ -496,10 +504,6 @@ pub(super) async fn commit_decomposition_and_complete_job(
             let settled = fetch_job_unlocked(&mut tx, job_id).await?;
             tx.commit().await?;
             Ok(settled)
-        }
-        Err(err) => {
-            let _ = sp.rollback().await;
-            Err(err)
         }
     }
 }

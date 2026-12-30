@@ -8,7 +8,9 @@
 //!
 //! Claims, extensions and final reservations take applicable claim gates
 //! before graph locks (member advisory lock, then `prover_instances` row).
-//! They retain those gates through commit. Graph locks follow this order.
+//! They retain those gates through commit. Decompositions and structured
+//! replans reserve new child IDs in advisory key order after any gates and
+//! before taking graph row locks. Graph locks follow this order.
 //!
 //! 1. **`nodes` rows in strictly ascending `node_id` order**
 //!    (`ORDER BY node_id ASC FOR UPDATE`, or `FOR UPDATE OF n SKIP LOCKED` for
@@ -28,6 +30,7 @@
 //! cryptographically random job/submission IDs. A final proof instead owns
 //! a VERIFYING lock through its job ID, original holder, epoch and version.
 
+mod child_ids;
 mod claim;
 mod decomposition;
 pub(super) mod member_quota;
@@ -38,6 +41,7 @@ mod prover_rpc;
 mod receipts;
 mod verification;
 
+pub(super) use child_ids::lock_new_child_ids;
 pub(super) use decomposition::{
     effective_child_routing, execute_commit_decomposition_in_tx, has_single_unresolved_new_child,
 };

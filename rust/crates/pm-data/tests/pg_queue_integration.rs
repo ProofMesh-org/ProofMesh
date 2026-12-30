@@ -21,6 +21,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Barrier;
 
+#[path = "pg_queue_integration/child_ids.rs"]
+mod child_ids;
 #[path = "pg_queue_integration/external_job_storage.rs"]
 mod external_job_storage;
 #[path = "pg_queue_integration/external_verifier_retention.rs"]
@@ -218,6 +220,22 @@ async fn queue_cas_fixture(prefix: &str, max_connections: u32) -> Option<QueueCa
         pool,
         repo,
     })
+}
+
+async fn blocked_by(conn: &mut sqlx::PgConnection, holder: i32) -> i32 {
+    loop {
+        if let Some(pid) = sqlx::query_scalar(
+            "SELECT pid FROM pg_locks WHERE NOT granted AND $1 = ANY(pg_blocking_pids(pid))",
+        )
+        .bind(holder)
+        .fetch_optional(&mut *conn)
+        .await
+        .unwrap()
+        {
+            return pid;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 impl QueueCasFixture {

@@ -1,6 +1,7 @@
 //! Atomic parent -> child proof decomposition (`pm-data::repo::nodes::decomposition`).
 //!
 //! Enforces the global acyclic lock-ordering invariant (`nodes (asc) -> tasks`):
+//! - Reserves new child IDs in advisory key order before locking existing rows.
 //! - Locks the parent, shared children and dependency targets in node ID order.
 //! - Locks the task before reading its live graph, both before queueing glue
 //!   and when committing a completed verification under READ COMMITTED.
@@ -57,7 +58,7 @@ pub(super) async fn commit_decomposition(
 /// Executes the parent -> child decomposition commit inside the caller's open
 /// PostgreSQL transaction (or savepoint) without committing the outer
 /// transaction.
-/// Global lock order: `github_members -> member_quota -> prover_instances -> nodes (asc) -> tasks -> external_verification_jobs`.
+/// Global lock order: `github_members -> member_quota -> prover_instances -> child ID keys (asc) -> nodes (asc) -> tasks -> external_verification_jobs`.
 /// Callers settling `external_verification_jobs` must update it AFTER acquiring
 /// member quota -> instance -> `nodes` (asc) -> `tasks` here (via savepoint-fenced settlement).
 pub(crate) async fn execute_commit_decomposition_in_tx(
@@ -93,6 +94,8 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
     } else {
         None
     };
+
+    super::lock_new_child_ids(tx, &req.children).await?;
 
     // 1. Acquire ALL involved node row locks in strictly ascending `node_id` order.
     let mut lock_set = BTreeSet::new();
