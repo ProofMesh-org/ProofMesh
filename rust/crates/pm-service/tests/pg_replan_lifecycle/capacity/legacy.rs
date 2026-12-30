@@ -130,3 +130,60 @@ async fn already_promoted_legacy_helper_still_routes_after_a_and_b() {
     pool.close().await;
     cleanup.finish().await;
 }
+
+#[tokio::test]
+async fn promoted_replans_allow_equal_and_growing_replacements() {
+    let Some((pool, cleanup)) = fixture().await else {
+        return;
+    };
+    seed_legacy(&pool).await;
+    let api = Arc::new(MockTrustedApi::passing());
+    let (service, bridge) = host(&pool, &api);
+    let repo = PgRepositories::new(pool.clone());
+    let planner = session("planner", "Planner");
+    let preview = |id: &str, size: usize| {
+        let args = json!({"view":"overview","task_id":"t","node_id":id,
+            "capacity_preview":{"keep_children":[format!("{id}_ok")],
+                "glue_proof_bytes":13,"glue_helpers_bytes":size}});
+        call_tool(&service, &planner, "inspect_task", args, 100.)
+    };
+    // Estimated multi-file routing alone must not relax a single-file budget.
+    let before = ok(&preview("a", 60_000).await);
+    assert_eq!(before["submission_capacity"]["merge_mode"], "single_file");
+    assert_eq!(
+        before["nodes"][0]["projection"]["replan_budget_allowed"],
+        false
+    );
+    assert_eq!(
+        bridge.reconcile_merge(&mut String::new()).await.unwrap(),
+        MergeSweep::Idle
+    );
+    for (id, extra) in [("a", 0usize), ("b", 1)] {
+        let helper = format!("-- {}", "p".repeat(59_997 + extra));
+        let view = ok(&preview(id, helper.len()).await);
+        assert_eq!(view["submission_capacity"]["merge_mode"], "multi_file");
+        assert_eq!(view["single_file_recovery"], false);
+        let projection = &view["nodes"][0]["projection"];
+        assert_eq!(projection["fits_single_file_budget"], false);
+        let result = ok(&call_tool(
+            &service,
+            &planner,
+            "replan_node",
+            replacement(id, &helper),
+            101. + extra as f64,
+        )
+        .await);
+        assert_eq!(projection["replan_budget_allowed"], true);
+        let projected = 2_200_000 + extra;
+        assert_eq!(projection["projected_bytes"], projected);
+        assert_eq!(result["replan_budget"]["current_bytes"], 2_200_000);
+        assert_eq!(result["replan_budget"]["projected_bytes"], projected);
+        assert_eq!(
+            repo.lean_fragment_usage("t").await.unwrap(),
+            Some((projected, "multi_file".into()))
+        );
+    }
+    assert_eq!(api.enqueue_count(), 2);
+    pool.close().await;
+    cleanup.finish().await;
+}

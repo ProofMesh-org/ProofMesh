@@ -77,7 +77,7 @@ pub(super) async fn check_replan_budget(
         current_bytes: usage.current,
         projected_bytes: usage.current - usage.excluded + added,
     };
-    if !budget.allowed() {
+    if !budget.allowed_for_mode(&usage.merge_mode) {
         return Err(DataError::Conflict(budget.rejection()));
     }
     Ok(Some(budget))
