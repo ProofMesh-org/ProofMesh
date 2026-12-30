@@ -21,7 +21,7 @@ use crate::{notify::QUEUE_NOTIFY_CHANNEL, DataError, PgPoolHandle, SystemReposit
 pub use account::{AccountAdminRepository, SchemaMigrationRepository};
 pub use auth::{AuthRepository, MemberTokenLookup};
 pub use cluster::ClusterRepository;
-pub use external_verifier::ExternalVerifierRepository;
+pub use external_verifier::{ExternalJobRetention, ExternalVerifierRepository};
 /// Service policy evaluated against the locked node's task receipts for C/U claims.
 pub type SkeletonEligibility<'a> = dyn Fn(&SkeletonHoleReceipt) -> bool + Send + Sync + 'a;
 
