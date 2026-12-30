@@ -1093,6 +1093,71 @@ async fn mcp_explicit_submission_replay_conflict_authz_and_pairing() {
     r.finish().await;
 }
 
+// #1229: the stored input includes effective imports, even if the caller omitted
+// them. Recomputing a digest from that input would invert both replay decisions.
+#[tokio::test]
+async fn settled_drafts_and_proofs_keep_the_digest_before_imports_are_filled() {
+    let Some(r) = rig().await else {
+        return;
+    };
+    r.task("t-imports").await;
+    r.open_node("t-imports", "n-imports").await;
+    let lease = r.claim("n-imports", "Ada:1", "Ada", T0, 600.0).await;
+    let service = r.mcp_service();
+    let ada = prover_session("Ada", "1");
+    let submit = |args, now| mcp_call_tool(&service, &ada, "submit_proof", args, now);
+    let mut history = Vec::new();
+    for (draft, now) in [(true, T0 + 1.0), (false, T0 + 3.0)] {
+        let mut args = mcp_submit_args(
+            "n-imports",
+            "Ada:1",
+            "by trivial",
+            Some(lease.lease_epoch),
+            Some("same-key"),
+        );
+        args["helpers"] = json!("-- synthetic λ\n".repeat(2048));
+        if draft {
+            args["mode"] = json!("draft");
+            r.api.set_draft_completed("passed", None, "");
+        } else {
+            r.api.set_completed("passed", true, None);
+        }
+        let queued = assert_tool_ok_json(&submit(args.clone(), now).await);
+        let done = assert_tool_ok_json(&submit(args.clone(), now + 1.0).await);
+        assert_eq!(done["job_id"], queued["job_id"]);
+        assert_eq!(done["status"], "DONE");
+        assert_eq!(done["pending"], false);
+        assert_eq!(done["result"]["ok"], true);
+        history.push((args, done));
+    }
+
+    // The successful proof has released the lease. Neither retry may dispatch,
+    // poll again, or silently replace the original request identity.
+    let polls = r.api.poll_calls.load(Ordering::SeqCst);
+    let attempts = r.verify_attempts_used("n-imports").await;
+    for (mut args, done) in history {
+        let job_id = done["job_id"].as_str().unwrap();
+        let job = r.repo.get_external_job(job_id).await.unwrap().unwrap();
+        let mut stored: Value = serde_json::from_str(&job.payload_json).unwrap();
+        assert_eq!(stored["helpers"], args["helpers"]);
+        assert_eq!(stored["imports"], json!(["Mathlib"]));
+        assert_ne!(submission_payload_digest(&stored), job.request_digest);
+        let imports = stored.as_object_mut().unwrap().remove("imports").unwrap();
+        assert_eq!(submission_payload_digest(&stored), job.request_digest);
+        let replay = assert_tool_ok_json(&submit(args.clone(), T0 + 900.0).await);
+        assert_eq!(replay, done);
+        args["imports"] = imports;
+        let error = assert_tool_error_text(&submit(args, T0 + 901.0).await);
+        assert!(error.contains("submission_id already used with different payload"));
+        assert_eq!(r.repo.get_external_job(job_id).await.unwrap().unwrap(), job);
+    }
+    assert_eq!(r.api.enqueue_count(), 2);
+    assert_eq!(r.api.poll_calls.load(Ordering::SeqCst), polls);
+    assert_eq!(r.job_count_for_node("n-imports").await, 2);
+    assert_eq!(r.verify_attempts_used("n-imports").await, attempts);
+    r.finish().await;
+}
+
 #[tokio::test]
 async fn mcp_implicit_submission_dedup_retryable_resubmission_budget_and_abort() {
     let Some(r) = rig().await else {
