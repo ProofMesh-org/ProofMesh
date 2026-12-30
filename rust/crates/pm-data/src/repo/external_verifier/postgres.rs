@@ -33,6 +33,20 @@ impl ExternalVerifierRepository for PgRepositories {
         Ok(())
     }
 
+    async fn preflight_replan_prune(
+        &self,
+        req: &ReplanPreflightRequest,
+    ) -> Result<Option<String>, DataError> {
+        use crate::repo::planner::replanning::{dag, verified};
+        let mut tx = self.pool.begin_read_only().await?;
+        let pruned = dag::preflight_replan_structure(&mut tx, req).await?;
+        let snapshot = verified::affected_work(&mut tx, &req.target_node_id, &pruned)
+            .await
+            .map_err(dag::domain_to_data)?;
+        tx.commit().await?;
+        Ok(snapshot)
+    }
+
     async fn admit_replan_approval(
         &self,
         req: &ReplanPreflightRequest,

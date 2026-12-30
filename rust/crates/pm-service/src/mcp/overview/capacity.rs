@@ -72,7 +72,9 @@ pub(super) fn merge_capacity(
         WARN_AT.. => Some("near_limit"),
         _ => None,
     };
-    let effective_merge_mode = if estimated > LIMIT && !bundle.single_file_recovery {
+    let effective_merge_mode = if !bundle.single_file_recovery
+        && (t.merge_mode == pm_domain::MERGE_MODE_MULTI_FILE || estimated > LIMIT)
+    {
         pm_domain::MERGE_MODE_MULTI_FILE
     } else {
         pm_domain::MERGE_MODE_SINGLE_FILE

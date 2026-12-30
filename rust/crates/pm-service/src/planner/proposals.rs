@@ -207,6 +207,7 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
                 agent_id: None,
                 instance_session: None,
                 now,
+                operation_id: None,
                 proposal_id: Some(proposal.proposal_id.clone()),
                 proposal_proposer: (!proposal.proposer_member.trim().is_empty())
                     .then(|| proposal.proposer_member.clone()),

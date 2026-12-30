@@ -194,15 +194,6 @@ pub(crate) async fn insert_replan_proposal(
         ));
     }
 
-    super::validation::check_verified_context(
-        &mut tx,
-        &locked,
-        &req.target_node_id,
-        &req.keep_children,
-        &req.shared_child_ids,
-        &req.expected_context_digest,
-    )
-    .await?;
     validate_keep_children(
         &locked.nodes,
         &task_id,
@@ -222,6 +213,16 @@ pub(crate) async fn insert_replan_proposal(
         &req.target_node_id,
         &locked.subtree_ids,
         &req.keep_children,
+    )
+    .await?;
+    let affected = super::validation::check_verified_context(
+        &mut tx,
+        &locked,
+        &req.target_node_id,
+        &req.keep_children,
+        &req.shared_child_ids,
+        &prune_ids,
+        &req.expected_context_digest,
     )
     .await?;
 
@@ -370,6 +371,14 @@ pub(crate) async fn insert_replan_proposal(
         .map_err(map_sqlx)?
         .ok_or_else(|| DomainError::Conflict("replan proposal ID already used".into()))?
     } else {
+        super::verified::remember_proposal(
+            &mut tx,
+            &req.target_node_id,
+            &req.proposal_id,
+            &locked.target.status,
+            affected.as_deref(),
+        )
+        .await?;
         ("PENDING".to_string(), req.now)
     };
     tx.commit().await.map_err(map_sqlx)?;

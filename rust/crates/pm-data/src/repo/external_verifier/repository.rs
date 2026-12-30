@@ -25,6 +25,16 @@ pub trait ExternalVerifierRepository: Send + Sync {
         Ok(())
     }
 
+    /// Snapshot the work that this plan would replace, alongside the usual
+    /// structural checks. Non-persistent test repositories have no subtree.
+    async fn preflight_replan_prune(
+        &self,
+        req: &ReplanPreflightRequest,
+    ) -> Result<Option<String>, DataError> {
+        self.preflight_replan(req).await?;
+        Ok(None)
+    }
+
     /// Approvals use the verifier queue directly, without a local job row.
     /// Revalidate a missing attempt immediately before its first dispatch.
     async fn admit_replan_approval(

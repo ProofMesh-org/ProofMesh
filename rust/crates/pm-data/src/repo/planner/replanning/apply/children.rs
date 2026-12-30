@@ -1,12 +1,12 @@
 use super::super::dag::{compute_kept_and_pruned, validate_replan_graph};
 use super::super::validation::{
-    validate_child_dependencies, validate_keep_children, validate_new_child_ids,
-    validate_shared_children, LockedReplanSubtree,
+    check_verified_context, validate_child_dependencies, validate_keep_children,
+    validate_new_child_ids, validate_shared_children, LockedReplanSubtree,
 };
+use super::super::verified::check_proposal;
 use super::map_sqlx;
 use crate::DataError;
 use pm_domain::{ApplyReplanDecompositionRequest, ChildNodeSpec, DomainError, ReplanBudget};
-use sqlx::PgConnection;
 
 pub(super) struct ChildPlan {
     pub(super) prune_ids: Vec<String>,
@@ -18,7 +18,7 @@ pub(super) struct ChildPlan {
 }
 
 pub(super) async fn validate(
-    tx: &mut PgConnection,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     req: &ApplyReplanDecompositionRequest,
     locked: &LockedReplanSubtree,
     deduped_children: Vec<ChildNodeSpec>,
@@ -38,6 +38,26 @@ pub(super) async fn validate(
         &req.keep_children,
     )
     .await?;
+    let affected = check_verified_context(
+        tx,
+        locked,
+        &req.target_node_id,
+        &req.keep_children,
+        &req.shared_child_ids,
+        &prune_ids,
+        &req.expected_context_digest,
+    )
+    .await?;
+    if let Some(pid) = req.proposal_id.as_deref() {
+        check_proposal(
+            tx,
+            &req.target_node_id,
+            pid,
+            &locked.target.status,
+            affected.as_deref(),
+        )
+        .await?;
+    }
 
     // 5. Validate shared_child_ids (same task, unpruned, not inside target subtree).
     let unique_shared = req.shared_child_ids.clone();
@@ -61,7 +81,7 @@ pub(super) async fn validate(
         )
         .bind(&prune_ids)
         .bind(&cleanup_scope)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await
         .map_err(map_sqlx)?;
         if externally_shared {

@@ -160,8 +160,9 @@ pub(super) async fn check_verified_context(
     target_node_id: &str,
     kept: &[String],
     shared: &[String],
+    prune_ids: &[String],
     expected: &str,
-) -> Result<(), DomainError> {
+) -> Result<Option<String>, DomainError> {
     let children: Vec<_> = kept.iter().chain(shared).cloned().collect();
     let ctx = crate::repo::external_verifier::load_decomposition_context_in_tx(
         tx,
@@ -171,18 +172,22 @@ pub(super) async fn check_verified_context(
     .await
     .map_err(crate::DataError::into_domain)?
     .ok_or_else(|| DomainError::NotFound(target_node_id.to_string()))?;
+    let affected = super::verified::affected_work(tx, target_node_id, prune_ids).await?;
     if ctx
         .leaf
         .deps
         .iter()
         .any(|dep| !locked.nodes.contains_key(&dep.node_id))
-        || ctx.replan_context_digest()? != expected
+        || pm_domain::DecompositionVerificationContext::replan_write_digest(
+            ctx.replan_context_digest()?,
+            affected.as_deref(),
+        ) != expected
     {
         return Err(DomainError::Conflict(
-            "replan verification context changed during glue verification; retry".into(),
+            "replan verification context changed; inspect affected verified proofs and revise the plan".into(),
         ));
     }
-    Ok(())
+    Ok(affected)
 }
 
 pub(super) fn validate_keep_children(

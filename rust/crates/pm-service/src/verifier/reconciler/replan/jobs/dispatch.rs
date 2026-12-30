@@ -3,27 +3,32 @@ use crate::verifier::reconciler::{
     caller_identity_can_read_job, job_is_retryable_failure, random_job_id,
 };
 use pm_domain::{
-    CreateExternalVerificationJobRequest, LeafVerificationContext, PublicVerificationJobRecord,
-    ReserveExternalJobOutcome,
+    CreateExternalVerificationJobRequest, DecompositionVerificationContext,
+    PublicVerificationJobRecord, ReserveExternalJobOutcome,
 };
 
 impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
     pub(in crate::verifier::reconciler::replan) async fn verify_replan_job(
         &self,
         input: ReplanGlueVerifyInput,
-        leaf: &LeafVerificationContext,
-        context_digest: String,
+        ctx: &DecompositionVerificationContext,
+        affected: Option<String>,
         effective_imports: BTreeSet<String>,
         mut payload: VerifierLeanPayload,
         started: Instant,
     ) -> Result<ReplanGlueVerifyOutcome, DomainError> {
+        let leaf = &ctx.leaf;
+        let context_digest = ctx.replan_context_digest()?;
         // IDs are empty here. The scope includes same-host plan settings and
         // worker identity. The caller and clock are excluded from payload_json.
-        let intent = json!({
+        let mut intent = json!({
             "input": input,
             "context_digest": context_digest,
             "scope_digest": self.replan_scope_digest(),
         });
+        if let Some(id) = &input.operation_id {
+            intent["operation_id"] = json!(id);
+        }
         // Preserve the v4.6.1 job key and its derived proposal ID. The actor
         // already binds the member. Only the Verifier needs the scheduling hint.
         let submitter = payload.submitter_member_id.take();
@@ -38,6 +43,17 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         .map_err(|e| DomainError::Internal(format!("encode replan key: {e}")))?;
         payload.submitter_member_id = submitter;
         let digest = hex::encode(Sha256::digest(key));
+        // A resumed job must see the original pruning decision, not a new
+        // verification key whenever an omitted proof has changed.
+        // Mark an empty unkeyed baseline explicitly. A pre-upgrade job lacks
+        // this field and can only be resumed unchanged when no work is at risk.
+        let legacy_empty = (input.operation == "replan_node"
+            && input.operation_id.is_none()
+            && affected.is_none())
+        .then(|| intent.to_string());
+        if affected.is_some() || legacy_empty.is_some() {
+            intent["affected_work"] = json!(affected);
+        }
         let intent_json = intent.to_string();
         let member = input.actor.member_id.as_ref().unwrap_or(&input.actor.role);
         let job_id = random_job_id()?;
@@ -88,8 +104,12 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             {
                 return Err(DomainError::Forbidden("private verification job".into()));
             }
+            if job.payload_json != intent_json && legacy_empty.as_ref() != Some(&job.payload_json) {
+                return Err(DomainError::Conflict(
+                    "replan binding or affected verified proofs changed. Inspect the task and revise the plan.".into(),
+                ));
+            }
             if job.request_digest != digest
-                || job.payload_json != intent_json
                 || job.verifier_request_json != request_json
                 || job.node_version != leaf.node_version
                 || job.task_id != leaf.task_id
@@ -145,7 +165,10 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 effective_imports: effective_imports.into_iter().collect(),
                 task_id: leaf.task_id.clone(),
                 target_version: leaf.node_version,
-                context_digest,
+                context_digest: DecompositionVerificationContext::replan_write_digest(
+                    context_digest,
+                    affected.as_deref(),
+                ),
                 job_id: Some(job_id),
             });
         }

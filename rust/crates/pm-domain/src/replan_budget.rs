@@ -23,6 +23,12 @@ impl ReplanBudget {
         }
     }
 
+    /// Only a persisted multi-file task is exempt from the aggregate limit.
+    /// Recovery always uses single_file, even if the estimated size suggests promotion.
+    pub fn allowed_for_mode(self, merge_mode: &str) -> bool {
+        merge_mode == crate::MERGE_MODE_MULTI_FILE || self.allowed()
+    }
+
     pub fn rejection(self) -> String {
         let guidance = if self.recovering() {
             "Task exceeds 2 MiB. Each replan must strictly reduce total bytes. Shorten glue/helpers or replace a larger exclusive branch."

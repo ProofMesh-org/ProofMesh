@@ -113,7 +113,7 @@ Planner 角色由管理员授予，可看到全部 15 个规范正交 MCP 工具
 1. 先用 `inspect_task(view="overview", task_id=...)` 与 `inspect_task(view="failures", task_id=...)` 读取进展和失败证据。能直接闭合时优先 `submit_proof(mode="final")`。
    - 拆题、派发前查看 Lean 概览中的 `merge_capacity`。当前正文和辅助代码共 `stored_fragment_bytes` 字节，计入导入、共享前言、声明和绑定的预留量后得到 `estimated_source_bytes`。共享证明只计一次，已裁剪节点不计，`unfinished_nodes` 个节点待补的正文尚未计入。
    - Planner 可用 `inspect_task(view="overview", task_id=..., capacity_preview={})` 找出大分支，再传 `node_id` 检查受影响的已验收节点、必须保留的共享分支和[替换后的字节数](INTERFACE_CONTRACT.md#lean-单文件容量预览1323)。
-   - 实际片段超限时，只能逐步净减量重规划。查看 `projection.replan_budget_allowed`，每次替换后重新预览。恢复中的任务须通过 2 MiB 单文件合并，预留最终格式开销。
+   - 单文件任务的实际片段超限时，每步重规划都须减少总字节数。查看 `projection.replan_budget_allowed`，每次替换后重新预览。单文件恢复须预留最终格式开销。已进入多文件模式的任务允许等量或增量替换，缩小后仍按多文件核验。
    - 概览中的 `merge_capacity` 估计值达到 2 MiB 的 90% 时，`warning` 为 `near_limit`，等于或超过上限时分别为 `at_limit` 和 `over_limit`。可先核对重复辅助声明，重规划后重新读取概览。预警不会改变派发。缩进、属性替换和空白处理均会影响成品大小，最终合并以实际组装和核验结果为准。
 2. 对每个子题明确它消除了哪项困难、还依赖什么、怎样用胶水证明接回父题。不复制父题、不派发裸 True/False/⊤/⊥、不延续超过 3 个节点的同形链。
 3. 收到 `REFLECTOR_*` 拒绝后先修改数学拆分方案，再按新 `submission_id` 提交；只有胶水验证仍在排队/执行时才按原参数与原 `submission_id` 重试。禁止靠重命名或执行 `replan_node` 剪枝绕过拒绝。
@@ -125,7 +125,7 @@ Planner 角色由管理员授予，可看到全部 15 个规范正交 MCP 工具
    - 用 `inspect_task(view="summary", task_id=..., since_change=...)` 增量拉取摘要（或 `view="overview"` 看全局图与失败统计）。
    - 用 `list_work(view="tasks"|"dispatch_queue"|"open_nodes")` 查看任务与排队候选；`GET /api/cluster/live` 或 `GET /api/verifiers` 查看验证池负载。
    - 节点卡死时用 `update_node(action="force_release", node_id=...)` 保留 checkpoint 并释放租约，或 `update_node(action="dispatch", node_ids=[...], paused=true|false)` 暂停/恢复派发。
-   - 重拆子树用 `replan_node(action="execute", node_id=..., child_specs=..., glue_proof=..., rationale=...)`（或直接传 `proof_body` 验证后剪枝旧后代并闭环；注意确认子树外没有节点 `depends_on` 待剪枝后代），也可审阅 `replan_node(action="list", task_id=...)` 中的 Prover 重拆提案。
+   - 重拆前检查共享边和 `depends_on`，确认哪些子分支应保留。执行 `replan_node(action="execute", node_id=..., keep_children=..., child_specs=..., glue_proof=..., operation_id=..., expected_version=...)` 时每步使用独立编号。回复丢失时原样重试。若等待期间有新成果导致冲突，重新预览并确认保留范围后再发起新操作。用 `replan_node(action="list", task_id=...)` 审阅 Prover 的重拆提案。
 4. 验收与导出：全部叶子完成后，用 `inspect_task(view="merged", task_id=...)` 获取合并状态与完整单文件 Lean 源码，用 `GET /api/leaderboard` 查看贡献记录。最后向我汇报 `task_id`、进度与结果。
 ```
 

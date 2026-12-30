@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// ProofMesh Host compatibility version.
-pub const HOST_VERSION: &str = "4.7.0";
+pub const HOST_VERSION: &str = "4.8.0";
 
 /// Canonical Points proof target key.
 ///
@@ -31,7 +31,7 @@ pub fn points_decomposition_target_key(task_id: &str, node_id: &str) -> String {
 }
 
 /// Recommended minimum `proofmesh-client` version for upgrade reminders.
-pub const RECOMMENDED_CLIENT_VERSION: &str = "4.2.2";
+pub const RECOMMENDED_CLIENT_VERSION: &str = "4.2.3";
 
 /// Service identifier exposed by `/api/health` and `/api/runtime`.
 pub const SERVICE_NAME: &str = "ProofMesh";

@@ -6,6 +6,7 @@ pub(crate) mod dag;
 pub(crate) mod proposals;
 mod reset;
 pub(crate) mod validation;
+pub(crate) mod verified;
 
 pub(super) use counterexample::review_count_counterexample;
 pub(super) use reset::replan_node;

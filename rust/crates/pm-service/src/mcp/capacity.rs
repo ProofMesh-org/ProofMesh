@@ -16,7 +16,7 @@ pub(super) fn submission_capacity(used: usize, merge_mode: &str) -> Value {
         "advisory_only": true,
     });
     if used >= TASK_FRAGMENT_LIMIT {
-        summary["warning"] = json!("Stored fragments have reached the single-file merge threshold. Node submissions remain eligible under their own 2 MiB limit. Replans above the threshold must strictly reduce bytes. Recovery requires a single-file merge. Other large tasks can use multi_file. Planners can inspect_task(view='overview', capacity_preview={}).");
+        summary["warning"] = json!("Stored fragments have reached the single-file merge threshold. Node submissions remain eligible under their own 2 MiB limit. Single-file replans above the threshold must strictly reduce bytes. Tasks already in multi_file have no aggregate single-file budget. Planners can inspect_task(view='overview', capacity_preview={}).");
     }
     summary
 }
@@ -109,6 +109,7 @@ pub(super) fn preview(
         children,
         links,
         used,
+        merge_mode: &bundle.task.merge_mode,
     };
     let page = if let Some(id) = target {
         let index = *ids
@@ -136,6 +137,7 @@ struct Graph<'a> {
     children: Vec<Vec<usize>>,
     links: Vec<(usize, usize, &'static str)>,
     used: usize,
+    merge_mode: &'a str,
 }
 
 impl Graph<'_> {
@@ -258,7 +260,7 @@ impl Graph<'_> {
                         projected_bytes: projected,
                     };
                     row["projection"] = json!({
-                        "replan_budget_allowed":budget.allowed(),
+                        "replan_budget_allowed":budget.allowed_for_mode(self.merge_mode),
                         "before_bytes":self.used, "excluded_bytes":excluded, "stored_after_bytes":after,
                         "projected_bytes":projected, "fits_single_file_budget":projected <= TASK_FRAGMENT_LIMIT as u64,
                     });
