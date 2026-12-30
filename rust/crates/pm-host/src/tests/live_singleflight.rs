@@ -22,6 +22,7 @@ use pm_router::{LiveResponse, ReadService};
 use pm_service::auth::{AuthContext, StaticTokenConfig};
 use pm_service::live::tiers::TierConfig;
 use pm_service::live::{LiveSections, LiveSnapshot, TierSnapshot};
+use pm_service::presence::{PresenceActivity, PresenceTracker};
 use pm_service::ServiceRegistry;
 use serde_json::Value;
 use tokio::sync::{Barrier, Notify};
@@ -42,6 +43,7 @@ const FULL_DASHBOARD: LiveSections = LiveSections::Dashboard {
 
 #[derive(Clone)]
 struct ControlledLiveRepo {
+    presence: Arc<PresenceTracker>,
     calls: Arc<AtomicUsize>,
     gate: Arc<Mutex<Option<Arc<Notify>>>>,
     raw: Arc<Mutex<ClusterLiveRaw>>,
@@ -50,6 +52,7 @@ struct ControlledLiveRepo {
 impl ControlledLiveRepo {
     fn new(raw: ClusterLiveRaw) -> Self {
         Self {
+            presence: Arc::default(),
             calls: Arc::new(AtomicUsize::new(0)),
             gate: Arc::new(Mutex::new(None)),
             raw: Arc::new(Mutex::new(raw)),
@@ -369,15 +372,19 @@ fn build_service(
         endpoints: RuntimeEndpoints::default(),
     };
     let override_keys: BTreeSet<String> = tiers.member_tier_overrides.keys().cloned().collect();
-    let registry = Arc::new(ServiceRegistry::new(
-        repo,
-        MockSystemRepository::new(info),
-        StaticTokenConfig {
-            public_dashboard,
-            ..Default::default()
-        },
-        tiers,
-    ));
+    let presence = repo.presence.clone();
+    let registry = Arc::new(
+        ServiceRegistry::new(
+            repo,
+            MockSystemRepository::new(info),
+            StaticTokenConfig {
+                public_dashboard,
+                ..Default::default()
+            },
+            tiers,
+        )
+        .with_presence_tracker(presence),
+    );
     let override_index = Arc::new(MemberOverrideIndex::default());
     if record_overrides {
         override_index.record(registry.live.tier_snapshot().digest.clone(), override_keys);
@@ -1143,6 +1150,105 @@ async fn private_live_coalescer_swr_serves_stale_refreshes_and_fences_invalidati
         .unwrap();
     assert!(!hit);
     assert_eq!(after_expiry.etag, "W/\"p4\"");
+}
+
+fn ping(tracker: &PresenceTracker, member: &str, now: f64) {
+    tracker.record(
+        member,
+        &PresenceActivity {
+            action: "ping",
+            is_prover: true,
+            ..Default::default()
+        },
+        now,
+    );
+}
+
+// Poll through revision validation up to the closed repo gate or a flight wait.
+async fn assert_pending(future: &mut (impl std::future::Future + Unpin)) {
+    tokio::select! {
+        biased;
+        _ = future => panic!("leaderboard returned before the gate opened"),
+        _ = std::future::ready(()) => {}
+    }
+}
+
+#[tokio::test]
+async fn leaderboard_reconnect_after_expiry_during_projection_matches_cold_read() {
+    let mut raw = ClusterLiveRaw::default();
+    raw.contributions.nodes.push(pm_domain::ContributionNode {
+        node_id: "n".into(),
+        contributor: Some("Ada".into()),
+        status: "VERIFIED".into(),
+        difficulty: "normal".into(),
+        proof_lines: Some(1),
+        ..Default::default()
+    });
+    let repo = ControlledLiveRepo::new(raw);
+    let TestHarness {
+        service, registry, ..
+    } = build_service(repo.clone(), TierConfig::default(), true, true);
+    ping(
+        &repo.presence,
+        "Ada",
+        NOW - repo.presence.ttl_seconds() + 0.05,
+    );
+    let release = repo.pause_next_loads();
+    let mut first = service.leaderboard(NOW, WINDOW_SECS);
+    assert_pending(&mut first).await;
+    repo.clear_gate();
+    let expired = service.leaderboard(NOW + 0.1, WINDOW_SECS).await.unwrap();
+    assert_eq!(expired["members"][0]["online"], false);
+    release.notify_waiters();
+    let original = first.await.unwrap();
+
+    ping(&repo.presence, "Ada", NOW + 0.2);
+    let cached = service.leaderboard(NOW + 0.3, WINDOW_SECS).await.unwrap();
+    assert_eq!(repo.call_count(), 2);
+    let cold = registry
+        .live
+        .leaderboard(NOW + 0.3, WINDOW_SECS)
+        .await
+        .unwrap();
+    assert_eq!(cold["members"][0]["online"], true);
+    assert_eq!(cached, cold);
+    assert_eq!(original, cold);
+}
+
+#[tokio::test]
+async fn leaderboard_rotating_presence_keys_keep_active_flights_and_bound_loads() {
+    let repo = ControlledLiveRepo::new(ClusterLiveRaw::default());
+    let TestHarness { service, .. } =
+        build_service(repo.clone(), TierConfig::default(), true, true);
+    let members = ["Ada", "Bob", "Carol", "Dan"];
+    for (i, member) in members.iter().enumerate() {
+        ping(
+            &repo.presence,
+            member,
+            NOW - repo.presence.ttl_seconds() + 0.05 + i as f64 * 0.1,
+        );
+    }
+    let release = repo.pause_next_loads();
+    let mut requests = Vec::new();
+    for i in 0..5 {
+        let mut read = service.leaderboard(NOW + i as f64 * 0.1, WINDOW_SECS);
+        assert_pending(&mut read).await;
+        requests.push(read);
+    }
+    for member in members {
+        ping(&repo.presence, member, NOW + 0.49);
+    }
+    let mut repeated = service.leaderboard(NOW + 0.5, WINDOW_SECS);
+    assert_pending(&mut repeated).await;
+    let peak = repo.call_count();
+    repo.clear_gate();
+    release.notify_waiters();
+    for read in requests {
+        read.await.unwrap();
+    }
+    repeated.await.unwrap();
+    assert_eq!(repo.call_count(), 5, "the original flight must be reused");
+    assert_eq!(peak, 4, "the fifth distinct load must wait for capacity");
 }
 
 #[tokio::test]

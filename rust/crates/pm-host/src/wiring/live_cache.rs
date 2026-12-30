@@ -2,7 +2,7 @@
 //! coalescers for `/api/cluster/live`, `/api/leaderboard`, `/api/tasks`, and
 //! `/api/dispatch/queue` (#890).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::future::Future;
 use std::hash::Hash;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -295,68 +295,95 @@ impl SnapshotCache {
     }
 }
 
-const MAX_LEADERBOARD_WINDOW_SLOTS: usize = 4;
+const MAX_LEADERBOARD_ENTRIES: usize = 4;
+const MAX_LEADERBOARD_LOADS: usize = 4;
 
-/// A flight and its completed value are only shared inside a validated revision.
-/// Never refresh an older revision in the background with a different snapshot.
-type BoardSlots = HashMap<(u64, LeaderboardRevision), Arc<TtlCache<Value>>>;
+#[derive(Default)]
+struct BoardState {
+    generation: u64,
+    completed: VecDeque<(LeaderboardRevision, TtlCacheEntry<Arc<Value>>)>,
+}
+
+/// Eviction only affects completed boards. Join the flight before waiting for
+/// capacity so even a queued revision has a single loader.
 pub(crate) struct LeaderboardCache {
     pub(crate) ttl: Duration,
-    slots: Mutex<BoardSlots>,
+    state: Mutex<BoardState>,
+    flights: InFlightCoalescer<(u64, LeaderboardRevision), Arc<Value>>,
+    capacity: tokio::sync::Semaphore,
 }
 
 impl LeaderboardCache {
     pub(crate) fn new(ttl: Duration) -> Self {
         Self {
             ttl,
-            slots: Mutex::new(HashMap::new()),
+            state: Mutex::default(),
+            flights: InFlightCoalescer::default(),
+            capacity: tokio::sync::Semaphore::new(MAX_LEADERBOARD_LOADS),
         }
     }
 
     pub(crate) fn invalidate(&self) {
-        let mut slots = self
-            .slots
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for cache in slots.values() {
-            cache.invalidate();
-        }
-        slots.clear();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        // New readers cannot join old flights, and late loads cannot refill.
+        state.generation = state.generation.wrapping_add(1);
+        state.completed.clear();
     }
 
     pub(crate) async fn get_or_load(
         &self,
-        online_window_seconds: f64,
         revision: Option<LeaderboardRevision>,
-        load: impl Future<Output = Result<Value, DomainError>> + Send + 'static,
+        load: impl Future<Output = Result<Value, DomainError>>,
     ) -> Result<(Value, bool), DomainError> {
-        if self.ttl.is_zero() {
-            return load.await.map(|value| (value, false));
-        }
-        let Some(revision) = revision else {
+        let Some(key) = revision.filter(|_| !self.ttl.is_zero()) else {
             return load.await.map(|value| (value, false));
         };
-        let key = (online_window_seconds.to_bits(), revision);
-        let slot = {
-            let mut slots = self
-                .slots
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(existing) = slots.get(&key) {
-                Arc::clone(existing)
-            } else {
-                if slots.len() >= MAX_LEADERBOARD_WINDOW_SLOTS {
-                    for cache in slots.values() {
-                        cache.invalidate();
+        let generation = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .generation;
+        let mut hit = true;
+        let (value, _) = self
+            .flights
+            .get_or_load((generation, key.clone()), async {
+                {
+                    let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some((_, entry)) = state
+                        .completed
+                        .iter()
+                        .find(|(k, entry)| *k == key && entry.completed.elapsed() < self.ttl)
+                    {
+                        return Ok(Arc::clone(&entry.value));
                     }
-                    slots.clear();
                 }
-                let fresh = Arc::new(TtlCache::with_swr_window(self.ttl, Duration::ZERO));
-                slots.insert(key, Arc::clone(&fresh));
-                fresh
-            }
-        };
-        slot.get_or_load(load).await
+                let _permit = self
+                    .capacity
+                    .acquire()
+                    .await
+                    .expect("leaderboard semaphore stays open");
+                hit = false;
+                let value = Arc::new(load.await?);
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.generation == generation {
+                    state
+                        .completed
+                        .retain(|(_, entry)| entry.completed.elapsed() < self.ttl);
+                    if state.completed.len() == MAX_LEADERBOARD_ENTRIES {
+                        state.completed.pop_front();
+                    }
+                    state.completed.push_back((
+                        key,
+                        TtlCacheEntry {
+                            completed: Instant::now(),
+                            value: Arc::clone(&value),
+                        },
+                    ));
+                }
+                Ok(value)
+            })
+            .await?;
+        Ok((Arc::unwrap_or_clone(value), hit))
     }
 }
 

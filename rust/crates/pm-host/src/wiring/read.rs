@@ -72,20 +72,16 @@ where
         online_window_seconds: f64,
     ) -> Result<Value, DomainError> {
         let started = std::time::Instant::now();
-        let registry = Arc::clone(&self.registry);
-        let revision = if self.leaderboard_cache.ttl.is_zero() {
-            None
-        } else {
-            registry
-                .live
-                .leaderboard_revision(now, online_window_seconds)
-                .await?
-        };
-        let load = async move { registry.live.leaderboard(now, online_window_seconds).await };
-        let (payload, hit) = self
-            .leaderboard_cache
-            .get_or_load(online_window_seconds, revision, load)
+        let (revision, load) = self
+            .registry
+            .live
+            .prepare_leaderboard(
+                now,
+                online_window_seconds,
+                !self.leaderboard_cache.ttl.is_zero(),
+            )
             .await?;
+        let (payload, hit) = self.leaderboard_cache.get_or_load(revision, load).await?;
         emit_live_cache_checkpoint(
             started,
             hit,

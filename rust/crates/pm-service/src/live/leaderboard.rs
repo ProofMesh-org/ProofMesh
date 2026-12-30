@@ -9,6 +9,7 @@ use super::LiveService;
 use pm_data::{ClusterRepository, DataError, SystemRepository};
 use pm_domain::{ContributionInputs, ContributionNode, DomainError, SessionRollup};
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, Weak};
 
 /// Shared leaderboard configuration, hot-reloaded tier resolver, redaction
@@ -107,12 +108,16 @@ impl ScoreCache {
             return compute();
         }
         let sessions = Arc::downgrade(sessions);
-        let previous = self.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        if let Some(hit) = previous.filter(|entry| {
+        // Different presence revisions and MCP can miss together. Serialize
+        // the compact fold with its lookup and publication on the blocking pool.
+        let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = slot.as_ref().filter(|entry| {
             Weak::ptr_eq(&entry.sessions, &sessions)
                 && Arc::ptr_eq(&entry.tiers, &tiers)
                 && entry.nodes == input.nodes
         }) {
+            let hit = Arc::clone(hit);
+            drop(slot);
             return Ok(hit.boards.clone());
         }
         let boards = compute()?;
@@ -122,11 +127,8 @@ impl ScoreCache {
             nodes: input.nodes,
             boards: boards.clone(),
         });
-        let old = self
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .replace(next);
+        let old = slot.replace(next);
+        drop(slot);
         drop(old);
         Ok(boards)
     }
@@ -138,24 +140,54 @@ impl ScoreCache {
 pub struct LeaderboardRevision {
     database: String,
     tiers: String,
-    online: std::collections::BTreeSet<String>,
+    online: Arc<BTreeSet<String>>,
+    window_bits: u64,
+}
+
+struct ValidatedInputs {
+    online: Arc<BTreeSet<String>>,
+    tiers: Arc<super::TierSnapshot>,
 }
 
 impl<R: ClusterRepository, S: SystemRepository> LiveService<R, S> {
-    pub async fn leaderboard_revision(
+    /// Bind the lazy HTTP projection to the exact presence and tier snapshots
+    /// used for lookup. The tracker may expire or reconnect while a miss waits.
+    pub async fn prepare_leaderboard(
         &self,
         now: f64,
         online_window_seconds: f64,
-    ) -> Result<Option<LeaderboardRevision>, DomainError> {
-        let revision = self
-            .repo
-            .leaderboard_revision(now, online_window_seconds)
-            .await
-            .map_err(DataError::into_domain)?;
-        Ok(revision.map(|(database, raw)| LeaderboardRevision {
-            database,
-            tiers: self.tier_resolver.snapshot().digest.clone(),
-            online: online_member_keys_for_presence(&self.presence, &raw, now),
+        validate: bool,
+    ) -> Result<
+        (
+            Option<LeaderboardRevision>,
+            impl std::future::Future<Output = Result<Value, DomainError>> + '_,
+        ),
+        DomainError,
+    > {
+        let revision = if validate {
+            self.repo
+                .leaderboard_revision(now, online_window_seconds)
+                .await
+                .map_err(DataError::into_domain)?
+        } else {
+            None
+        };
+        let (key, inputs) = revision
+            .map(|(database, raw)| {
+                let online = Arc::new(online_member_keys_for_presence(&self.presence, &raw, now));
+                let tiers = self.tier_resolver.snapshot();
+                let key = LeaderboardRevision {
+                    database,
+                    tiers: tiers.digest.clone(),
+                    online: Arc::clone(&online),
+                    window_bits: online_window_seconds.to_bits(),
+                };
+                (key, ValidatedInputs { online, tiers })
+            })
+            .unzip();
+        let ctx = self.leaderboard_context(online_window_seconds);
+        Ok((key, async move {
+            project_leaderboard(&self.repo, &ctx, now, inputs).await
         }))
     }
 
@@ -186,24 +218,34 @@ pub(crate) async fn leaderboard_with_context<R: ClusterRepository>(
     ctx: &LeaderboardContext,
     now: f64,
 ) -> Result<Value, DomainError> {
+    project_leaderboard(repo, ctx, now, None).await
+}
+
+async fn project_leaderboard<R: ClusterRepository>(
+    repo: &R,
+    ctx: &LeaderboardContext,
+    now: f64,
+    inputs: Option<ValidatedInputs>,
+) -> Result<Value, DomainError> {
     let raw = repo
         .leaderboard_projection_compact(now, ctx.online_window_seconds)
         .await
         .map_err(DataError::into_domain)?;
     let scores = Arc::clone(&ctx.scores);
     let presence = Arc::clone(&ctx.presence);
-    let tier_snapshot = ctx.tier_resolver.snapshot();
+    let tier_resolver = Arc::clone(&ctx.tier_resolver);
     let secrets = Arc::clone(&ctx.secrets);
     tokio::task::spawn_blocking(move || {
-        let online_keys = online_member_keys_for_presence(&presence, &raw, now);
+        let ValidatedInputs { online, tiers } = inputs.unwrap_or_else(|| ValidatedInputs {
+            online: Arc::new(online_member_keys_for_presence(&presence, &raw, now)),
+            tiers: tier_resolver.snapshot(),
+        });
         let tasks_total = raw.tasks_total();
-        let mut value = scores.boards(raw.contributions, tier_snapshot)?;
+        let mut value = scores.boards(raw.contributions, tiers)?;
         // Membership is time-dependent, independent of points and ranking.
         if let Some(rows) = value["members"].as_array_mut() {
             for row in rows {
-                row["online"] = json!(row["member"]
-                    .as_str()
-                    .is_some_and(|m| online_keys.contains(m)));
+                row["online"] = json!(row["member"].as_str().is_some_and(|m| online.contains(m)));
             }
         }
         value["tasks_total"] = json!(tasks_total);
