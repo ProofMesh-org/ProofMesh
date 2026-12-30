@@ -30,7 +30,7 @@ mod file_lock;
 mod http;
 #[path = "pm_lake_merge/mem_gate.rs"]
 mod mem_gate;
-#[path = "pm_lake_merge/runner.rs"]
+#[path = "pm_lake_merge/runner/mod.rs"]
 mod runner;
 #[path = "pm_lake_merge/sandbox.rs"]
 mod sandbox;
