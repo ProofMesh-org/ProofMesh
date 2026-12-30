@@ -30,6 +30,7 @@ struct LockedDecompRow {
     version: i32,
     lease_epoch: i32,
     claimed_by: Option<String>,
+    lease_started_at: Option<f64>,
     lease_expires_at: Option<f64>,
     depends_on: Vec<String>,
     min_tier: Option<String>,
@@ -124,6 +125,7 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
                 version: row.try_get("version")?,
                 lease_epoch: row.try_get("lease_epoch")?,
                 claimed_by: row.try_get("claimed_by")?,
+                lease_started_at: row.try_get("lease_started_at")?,
                 lease_expires_at: row.try_get("lease_expires_at")?,
                 depends_on: decode_json_vec(&depends_raw)?,
                 min_tier: row.try_get("min_tier")?,
@@ -431,6 +433,13 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
                 req.initial_activity_ttl_seconds,
                 false,
             );
+            // Only the preemption clock follows a sole remaining obligation.
+            // The child's activity window and contribution session start now.
+            let lease_started_at = if single_new_obligation {
+                parent.lease_started_at.unwrap_or(now)
+            } else {
+                now
+            };
             let claimed_row = sqlx::query(CAS_CLAIM_NODE)
                 .bind(&req.agent_id)
                 .bind(&parent.model_id)
@@ -443,7 +452,7 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
                 .bind(1_i32)
                 .bind(0_i32)
                 .bind(&req.member_key)
-                .bind(now)
+                .bind(lease_started_at)
                 .bind(None::<&str>)
                 .fetch_optional(&mut **tx)
                 .await?;
@@ -559,7 +568,7 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
 }
 
 const LOCK_NODES_FOR_DECOMPOSITION: &str = "
-SELECT node_id, task_id, status, version, lease_epoch, claimed_by, lease_expires_at, statement,
+SELECT node_id, task_id, status, version, lease_epoch, claimed_by, lease_started_at, lease_expires_at,
        depends_on, min_tier, difficulty, preferred_tier, model_id, model_family, harness, harness_version
 FROM nodes
 WHERE node_id = ANY($1)
