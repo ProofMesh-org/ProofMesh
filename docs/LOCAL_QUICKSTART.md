@@ -345,11 +345,13 @@ docker rm -f <container-id>
    `version` 并带当前 `revision`。示例可参考
    [`bench-725.json`](../rust/crates/pm-host/tests/fixtures/bench-725.json) 与
    [`bench-lean4.json`](../rust/crates/pm-host/tests/fixtures/bench-lean4.json)。
-2. **换工作数据或交付正文**：改 `run_demo()` 里的 `probe` 工作 `spec`、`content`、
-   `config_sha256`、`evidence_level`（如 `observation`/`numerical`）。交付的
+2. **换工作数据或交付正文**：在 [flow/project.rs](../rust/tools/pm-tools/src/local_up/flow/project.rs)
+   里改 `probe` 工作的 `spec`，在 [flow/delivery.rs](../rust/tools/pm-tools/src/local_up/flow/delivery.rs)
+   里改 `content`、`config_sha256`、`evidence_level`（如 `observation`/`numerical`）。交付的
    `input_fingerprint` 按 `sha256:<config_sha256>` 构造；`content_sha256` 由 Host 按正文 UTF-8
    字节计算。
-3. **加步骤/验证别的契约**：在 `run_demo()` 里按 API 继续加
+3. **加步骤/验证别的契约**：`run_demo()` 依次调用项目创建与认领、交付与复核、
+   [引用与回查](../rust/tools/pm-tools/src/local_up/flow/followup.rs) 三个步骤。可在对应函数里按 API 继续加
    `call(client, base, tokens, actor, method, path, Some(&body), 200)`；`actor` 只能是
    `Plan`/`Author`/`Ada`/`Worker`/`Admin`/`Host`。错误码与字段语义以
    [PROJECT_WORKBENCHES.md](PROJECT_WORKBENCHES.md) 的 HTTP 契约表格为准（含公开项目只读、
