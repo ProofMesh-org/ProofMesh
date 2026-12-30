@@ -147,8 +147,14 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         let digest = hex::encode(Sha256::digest(key));
         // A resumed job must see the original pruning decision, not a new
         // verification key whenever an omitted proof has changed.
-        if let Some(snapshot) = &affected {
-            intent["affected_work"] = json!(snapshot);
+        // Mark an empty unkeyed baseline explicitly. A pre-upgrade job lacks
+        // this field and can only be resumed unchanged when no work is at risk.
+        let legacy_empty = (input.operation == "replan_node"
+            && input.operation_id.is_none()
+            && affected.is_none())
+        .then(|| intent.to_string());
+        if affected.is_some() || legacy_empty.is_some() {
+            intent["affected_work"] = json!(affected);
         }
         let intent_json = intent.to_string();
         let member = input.actor.member_id.as_ref().unwrap_or(&input.actor.role);
@@ -199,7 +205,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             {
                 return Err(DomainError::Forbidden("private verification job".into()));
             }
-            if job.payload_json != intent_json {
+            if job.payload_json != intent_json && legacy_empty.as_ref() != Some(&job.payload_json) {
                 return Err(DomainError::Conflict(
                     "replan binding or affected verified proofs changed. Inspect the task and revise the plan.".into(),
                 ));

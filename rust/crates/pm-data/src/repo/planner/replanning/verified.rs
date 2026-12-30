@@ -47,6 +47,33 @@ pub(crate) async fn bind_execution(
     affected: Option<&str>,
 ) -> Result<(), crate::DataError> {
     use crate::DataError;
+    // Older hosts omitted both the operation ID and the pruning baseline.
+    // A keyed retry can therefore miss the old job even for identical inputs.
+    // Compare plans under the node lock, independently of verifier scope or role.
+    // A completed verification can still be waiting for the graph write.
+    if affected.is_some()
+        && sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (
+                SELECT 1 FROM external_verification_jobs
+                WHERE task_id=$1 AND node_id=$2 AND node_version=$3
+                  AND operation='replan_node' AND lease_epoch=0
+                  AND authenticated_member IS NOT DISTINCT FROM $4
+                  AND NOT (payload_json::jsonb ?| ARRAY['operation_id','affected_work'])
+                  AND payload_json::jsonb->'input' = $5::text::jsonb->'input'
+            )",
+        )
+        .bind(&req.task_id)
+        .bind(&req.node_id)
+        .bind(req.node_version)
+        .bind(&req.authenticated_member)
+        .bind(&req.payload_json)
+        .fetch_one(&mut *db)
+        .await?
+    {
+        return Err(DataError::Conflict(
+            "legacy replan has no baseline for affected verified proofs. Inspect the task and submit a revised plan with a fresh operation_id.".into(),
+        ));
+    }
     // Without an ID each new target version admits a new operation (#1419).
     let version = operation_id.is_none().then_some(req.node_version);
     let bytes = serde_json::to_vec(&(plan, operation_id, version))

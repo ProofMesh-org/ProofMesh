@@ -180,3 +180,53 @@ async fn receipt_failure_rolls_back_the_graph_and_retry_reuses_the_verdict() {
     pool.close().await;
     cleanup.finish().await;
 }
+
+#[tokio::test]
+async fn keyed_retry_cannot_rebind_a_pre_upgrade_pruning_decision() {
+    let Some((pool, cleanup)) = fixture().await else {
+        return;
+    };
+    let api = seed(&pool).await;
+    let (old, _) = host(&pool, &api);
+    let planner = session("planner", "Planner");
+    // Older hosts used the same verifier key with or without operation_id.
+    let mut legacy = plan();
+    legacy.as_object_mut().unwrap().remove("operation_id");
+    let waiting = call_tool(&old, &planner, "replan_node", legacy, 100.).await;
+    assert_eq!(decode_tool_json(&waiting)["pending"], true);
+    sqlx::raw_sql(
+        "DELETE FROM submission_receipts WHERE operation='replan_prune';
+         UPDATE external_verification_jobs SET payload_json=(payload_json::jsonb - 'affected_work')::text
+             WHERE operation='replan_node';
+         UPDATE nodes SET status='VERIFIED', verified_body='by trivial', contributor='Other:1',
+             claimed_by=NULL, lease_expires_at=NULL WHERE node_id='branch'",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    let (new, _) = host(&pool, &api);
+    pass(&api);
+    let run = |args, now| call_tool(&new, &planner, "replan_node", args, now);
+    conflict(run(plan(), 101.).await, "legacy");
+    conflict(run(plan(), 102.).await, "legacy");
+    assert_eq!(api.enqueue_count(), 1);
+    let intact: bool = sqlx::query_scalar(
+        "SELECT status='VERIFIED' AND verified_body='by trivial'
+         AND (SELECT version=1 FROM nodes WHERE node_id='root')
+         AND NOT EXISTS (SELECT 1 FROM submission_receipts WHERE operation IN ('replan_node','replan_prune'))
+         FROM nodes WHERE node_id='branch'",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert!(intact);
+    let mut revised = plan();
+    revised["operation_id"] = json!("after-review");
+    revised["keep_children"] = json!(["kept", "branch"]);
+    revised["glue_proof"] = json!("by exact (And.intro kept branch).left");
+    let committed = success(run(revised, 103.).await);
+    assert_eq!(committed["pruned_children"], json!([]));
+    assert_eq!(committed["version"], 2);
+    pool.close().await;
+    cleanup.finish().await;
+}
