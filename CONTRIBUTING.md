@@ -57,7 +57,6 @@ cargo fmt --manifest-path rust/Cargo.toml --all -- --check
 cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings
 cargo test --manifest-path rust/Cargo.toml --workspace
 cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-rust-layers
-cargo test --locked --manifest-path rust/Cargo.toml -p pm-tools --test python_residual
 ```
 
 `proofmesh/schema/sql/migrations/<version>-<name>.sql` 由 `pm-data/build.rs` 在编译期自动发现并内嵌进 `pm-host`（无需手工维护 JSON 迁移列表或提交生成物；新增迁移建议使用 `YYMMDDNN` 版本号避免并行分支撞号，已发布的 `0001..0047` 迁移保持字节级不可变）；无 Python 环境下的原生 PG16 回归门禁见[原生 PG16 测试](docs/NATIVE_PG_TESTS.md)。发布、维护与跨仓回归可使用离线 Python 脚本，按实际功能验收，既有 Python 回归校验可运行 `python -m pytest -q`。
