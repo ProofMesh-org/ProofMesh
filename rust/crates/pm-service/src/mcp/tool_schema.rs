@@ -446,7 +446,7 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
             child["properties"]["hypothesis_changes"] = strings();
             child["properties"]["planner_guidance"] = json!({"type":"string","maxLength":4096});
             (
-                "Replan workflow: propose replacement glue and rationale (action='propose'), list a task's replan proposals (action='list'), or execute a planner replan to reopen a node and prune descendants (action='execute', default when action is omitted; requires node_id). For a bare reset only, supply operation_id and expected_version. Reuse the same ID and arguments on retry. Before execution, apply the Reflector self-check and identify the new mathematical step. Do not prune to bypass a rejection.",
+                "Replan workflow: propose replacement glue and rationale (action='propose'), list a task's replan proposals (action='list'), or execute a planner replan to reopen a node and prune descendants (action='execute', default when action is omitted; requires node_id). For both bare resets and structured execution, supply operation_id for replay and expected_version to reject stale writes. Both are optional. Retry with the same ID and arguments. Before execution, apply the Reflector self-check and identify the new mathematical step. Do not prune to bypass a rejection.",
                 &[],
                 json!({
                     "action":{"type":"string","enum":["propose","list","execute"],"default":"execute"},

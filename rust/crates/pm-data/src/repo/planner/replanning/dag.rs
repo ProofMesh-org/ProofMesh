@@ -189,7 +189,7 @@ pub(crate) async fn preflight_replan_structure(
     }
     let ordered: Vec<String> = check_ids.into_iter().collect();
     let rows = sqlx::query(
-        "SELECT node_id, task_id, parent_node_id, status, replan_count
+        "SELECT node_id, task_id, parent_node_id, status, replan_count, version
          FROM nodes
          WHERE node_id = ANY($1)",
     )
@@ -199,6 +199,17 @@ pub(crate) async fn preflight_replan_structure(
     let mut by_id = BTreeMap::new();
     for row in rows {
         let id: String = row.try_get("node_id")?;
+        if req.operation == "replan_node" && id == req.target_node_id {
+            let version: i32 = row.try_get("version")?;
+            if req
+                .expected_version
+                .is_some_and(|expected| expected != version)
+            {
+                return Err(DataError::Conflict(
+                    "node version differs from expected_version".into(),
+                ));
+            }
+        }
         by_id.insert(
             id,
             (

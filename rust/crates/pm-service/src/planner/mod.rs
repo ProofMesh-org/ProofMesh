@@ -761,15 +761,78 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
         glue_helpers: String,
         now: f64,
     ) -> Result<serde_json::Value, DomainError> {
+        self.execute_replan_decomposition_with_options(
+            actor,
+            target_node_id,
+            keep_children,
+            shared_child_ids,
+            children,
+            glue_proof,
+            glue_helpers,
+            None,
+            None,
+            now,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_replan_decomposition_with_options(
+        &self,
+        actor: &PlannerActor,
+        target_node_id: &str,
+        keep_children: Vec<String>,
+        shared_child_ids: Vec<String>,
+        children: Vec<ChildNodeSpec>,
+        glue_proof: String,
+        glue_helpers: String,
+        operation_id: Option<&str>,
+        expected_version: Option<i32>,
+        now: f64,
+    ) -> Result<serde_json::Value, DomainError> {
         if !matches!(actor.role.as_str(), "planner" | "admin") {
             return Err(DomainError::Forbidden("planner role required".into()));
         }
-        let task_id = self
-            .repo
-            .node_task_id(target_node_id)
-            .await?
-            .ok_or_else(|| DomainError::NotFound(target_node_id.to_string()))?;
-        self.repo.authorize_task_management(actor, &task_id).await?;
+        if expected_version.is_some_and(|v| v <= 0) {
+            return Err(DomainError::BadRequest(
+                "expected_version must be a positive integer".into(),
+            ));
+        }
+        let input = crate::verifier::ReplanGlueVerifyInput {
+            operation: "replan_node".into(),
+            actor: actor.clone(),
+            agent_id: None,
+            instance_session: None,
+            now,
+            proposal_id: None,
+            proposal_proposer: None,
+            target_node_id: target_node_id.to_string(),
+            expected_version,
+            keep_children: keep_children.clone(),
+            shared_child_ids: shared_child_ids.clone(),
+            children: children.clone(),
+            glue_proof: glue_proof.clone(),
+            glue_helpers: glue_helpers.clone(),
+        };
+        let operation = operation_id
+            .map(|id| input.replan_operation(id))
+            .transpose()?;
+        if let Some(op) = &operation {
+            if let Some(result) = self
+                .repo
+                .replay_replan_decomposition(actor, target_node_id, op)
+                .await?
+            {
+                return Ok(result);
+            }
+        } else {
+            let task_id = self
+                .repo
+                .node_task_id(target_node_id)
+                .await?
+                .ok_or_else(|| DomainError::NotFound(target_node_id.to_string()))?;
+            self.repo.authorize_task_management(actor, &task_id).await?;
+        }
 
         for (name, ids) in [
             ("keep_children", &keep_children),
@@ -810,22 +873,7 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
             ));
         };
         let (effective_imports, target_version, context_digest) = match verifier
-            .verify_replan_glue(crate::verifier::ReplanGlueVerifyInput {
-                operation: "replan_node".into(),
-                actor: actor.clone(),
-                agent_id: None,
-                instance_session: None,
-                now,
-                proposal_id: None,
-                proposal_proposer: None,
-                target_node_id: target_node_id.to_string(),
-                expected_version: None,
-                keep_children: keep_children.clone(),
-                shared_child_ids: shared_child_ids.clone(),
-                children: children.clone(),
-                glue_proof: glue_proof.clone(),
-                glue_helpers: glue_helpers.clone(),
-            })
+            .verify_replan_glue(input)
             .await?
         {
             crate::verifier::ReplanGlueVerifyOutcome::Passed {
@@ -847,11 +895,11 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
         };
 
         self.repo
-            .apply_replan_decomposition(
+            .apply_replan_decomposition_with_operation(
                 actor,
                 &ApplyReplanDecompositionRequest {
                     target_node_id: target_node_id.to_string(),
-                    expected_version: Some(target_version),
+                    expected_version: Some(expected_version.unwrap_or(target_version)),
                     expected_context_digest: context_digest,
                     keep_children,
                     shared_child_ids,
@@ -864,6 +912,7 @@ impl<R: PlannerWriteRepository> PlannerWriteService<R> {
                     review_note: String::new(),
                     now,
                 },
+                operation.as_ref(),
             )
             .await
     }

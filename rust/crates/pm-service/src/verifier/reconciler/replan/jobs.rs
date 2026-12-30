@@ -78,6 +78,33 @@ pub(super) fn infra_fault(request_id: &str, class: Option<&str>, receipt: &Value
     result
 }
 
+impl ReplanGlueVerifyInput {
+    /// The application receipt binds only the submitted plan and optional
+    /// version. Actor identity scopes the receipt separately. The clock,
+    /// current graph and verifier scope must never enter this digest.
+    pub(crate) fn replan_operation(
+        &self,
+        id: &str,
+    ) -> Result<pm_domain::ReplanOperation, DomainError> {
+        let operation_id = pm_domain::validate_entity_id("operation_id", id)?;
+        let bytes = serde_json::to_vec(&(
+            "pm-replan-execute-v1",
+            &self.target_node_id,
+            self.expected_version,
+            &self.keep_children,
+            &self.shared_child_ids,
+            &self.children,
+            &self.glue_proof,
+            &self.glue_helpers,
+        ))
+        .map_err(|e| DomainError::Internal(format!("encode replan operation: {e}")))?;
+        Ok(pm_domain::ReplanOperation {
+            operation_id,
+            request_digest: hex::encode(Sha256::digest(bytes)),
+        })
+    }
+}
+
 impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
     fn replan_scope_digest(&self) -> String {
         hex::encode(Sha256::digest(self.api.lean_replay_scope().to_string()))

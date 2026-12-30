@@ -59,6 +59,7 @@ async fn set_usage(pool: &PgPoolHandle, bytes: usize) {
 fn plan(target: &str, keep: &str) -> ReplanPreflightRequest {
     ReplanPreflightRequest {
         operation: "replan_node".into(),
+        expected_version: None,
         target_node_id: target.into(),
         keep_children: vec![keep.into()],
         shared_child_ids: vec![],

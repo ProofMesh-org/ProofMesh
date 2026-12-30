@@ -4,8 +4,6 @@
 //!
 //! Global lock ordering: `nodes (node_id ASC)` -> `tasks` -> `replan_proposals`.
 
-pub(crate) use super::apply::apply_replan_decomposition;
-
 use super::super::helpers::{decode_str_list, map_sqlx};
 use super::child_specs::decode_proposal_child_specs;
 use super::dag::{

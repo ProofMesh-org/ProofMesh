@@ -139,6 +139,32 @@ pub trait PlannerWriteRepository: Send + Sync {
         task_id: &str,
     ) -> Result<(), DomainError>;
 
+    /// Authorize against the current owner before returning a committed write.
+    async fn replay_replan_decomposition(
+        &self,
+        _actor: &PlannerActor,
+        _node_id: &str,
+        _operation: &ReplanOperation,
+    ) -> Result<Option<serde_json::Value>, DomainError> {
+        Err(DomainError::ServiceUnavailable(
+            "structured replan receipts are not supported by this repository".into(),
+        ))
+    }
+
+    async fn apply_replan_decomposition_with_operation(
+        &self,
+        actor: &PlannerActor,
+        req: &ApplyReplanDecompositionRequest,
+        operation: Option<&ReplanOperation>,
+    ) -> Result<serde_json::Value, DomainError> {
+        if operation.is_some() {
+            return Err(DomainError::ServiceUnavailable(
+                "structured replan receipts are not supported by this repository".into(),
+            ));
+        }
+        self.apply_replan_decomposition(actor, req).await
+    }
+
     async fn apply_replan_decomposition(
         &self,
         actor: &PlannerActor,
@@ -838,7 +864,26 @@ impl PlannerWriteRepository for PgRepositories {
         actor: &PlannerActor,
         req: &ApplyReplanDecompositionRequest,
     ) -> Result<serde_json::Value, DomainError> {
-        replanning::proposals::apply_replan_decomposition(self, actor, req).await
+        self.apply_replan_decomposition_with_operation(actor, req, None)
+            .await
+    }
+
+    async fn replay_replan_decomposition(
+        &self,
+        actor: &PlannerActor,
+        node_id: &str,
+        operation: &ReplanOperation,
+    ) -> Result<Option<serde_json::Value>, DomainError> {
+        replanning::apply::replay_replan_decomposition(self, actor, node_id, operation).await
+    }
+
+    async fn apply_replan_decomposition_with_operation(
+        &self,
+        actor: &PlannerActor,
+        req: &ApplyReplanDecompositionRequest,
+        operation: Option<&ReplanOperation>,
+    ) -> Result<serde_json::Value, DomainError> {
+        replanning::apply::apply_replan_decomposition(self, actor, req, operation).await
     }
 
     async fn supersede_stale_replan_proposal(

@@ -309,9 +309,18 @@ pub struct RejectReplanProposalResult {
     pub reviewed_at: f64,
 }
 
+/// Stable identity of a structured graph write, independent of the verifier job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplanOperation {
+    pub operation_id: String,
+    pub request_digest: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReplanPreflightRequest {
     pub target_node_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_version: Option<i32>,
     pub keep_children: Vec<String>,
     pub shared_child_ids: Vec<String>,
     pub children: Vec<crate::ChildNodeSpec>,

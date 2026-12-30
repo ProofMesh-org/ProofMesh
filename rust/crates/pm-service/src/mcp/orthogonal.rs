@@ -262,7 +262,7 @@ pub(super) fn resolve<'a>(
                         || args.get("expected_version").is_some()) =>
             {
                 Err(DomainError::BadRequest(
-                    "operation_id and expected_version only apply to bare replan resets".into(),
+                    "operation_id and expected_version only apply to replan execution".into(),
                 ))
             }
             Some(Value::String(a)) if a == "propose" => Ok(ResolvedTool {

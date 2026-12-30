@@ -49,6 +49,7 @@ async fn reserve(
     } else if op == "propose_replan" {
         req.lease_epoch = 0;
         let input = ReplanPreflightRequest {
+            expected_version: None,
             target_node_id: req.node_id.clone(),
             operation: req.operation.clone(),
             keep_children: vec![],

@@ -266,8 +266,8 @@ async fn bare_reset_replays_after_a_new_claim_and_checks_new_operations() {
             "operation_id",
         ),
         (
-            json!({"node_id":"leaf","glue_proof":"exact h","operation_id":"reset-2"}),
-            "bare replan",
+            json!({"node_id":"leaf","glue_proof":"exact h","operation_id":"reset-1"}),
+            "operation_id",
         ),
     ] {
         let reply = reset(invalid, 102.0).await;

@@ -140,6 +140,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         // Read-only structural & DAG preflight before spending external Lean compute.
         let preflight = ReplanPreflightRequest {
             target_node_id: input.target_node_id.clone(),
+            expected_version: input.expected_version,
             keep_children: input.keep_children.clone(),
             shared_child_ids: input.shared_child_ids.clone(),
             children: input.children.clone(),

@@ -18,6 +18,47 @@ fn ensure_task_not_archived(status: &str) -> Result<(), DomainError> {
     Ok(())
 }
 
+// Bare resets and structured writes share one scope. Reusing an ID across
+// modes must conflict, even if the planner reconnects or a worker claims it.
+fn replan_receipt_key<'a>(
+    actor: &'a PlannerActor,
+    node_id: &'a str,
+    operation_id: &'a str,
+) -> ReceiptKey<'a> {
+    ReceiptKey {
+        operation: "replan_node",
+        member_id: actor.member_id.as_deref().unwrap_or_default(),
+        agent_id: if actor.member_id.is_some() {
+            "member"
+        } else {
+            "host"
+        },
+        node_id,
+        lease_epoch: 0,
+        submission_id: operation_id,
+    }
+}
+
+async fn replay_receipt<T: serde::de::DeserializeOwned>(
+    db: &mut sqlx::PgConnection,
+    key: &ReceiptKey<'_>,
+    digest: &str,
+) -> Result<Option<T>, DomainError> {
+    check_receipt_replay(db, key, digest)
+        .await
+        .map_err(|err| match err {
+            DataError::Conflict(_) => DomainError::Conflict(
+                "operation_id already used with a different request digest".into(),
+            ),
+            other => other.into_domain(),
+        })?
+        .map(|raw| {
+            serde_json::from_str(&raw)
+                .map_err(|e| DomainError::Internal(format!("invalid replan receipt: {e}")))
+        })
+        .transpose()
+}
+
 pub(super) async fn replan_node(
     repo: &PgRepositories,
     actor: &PlannerActor,
@@ -38,20 +79,7 @@ pub(super) async fn replan_node(
         .map(|id| validate_entity_id("operation_id", id))
         .transpose()?;
     let receipt = operation_id.as_deref().map(|id| {
-        // A planner reset has no worker lease. Its key must stay stable when
-        // another worker claims the node or the planner reconnects.
-        let key = ReceiptKey {
-            operation: "replan_node",
-            member_id: actor.member_id.as_deref().unwrap_or_default(),
-            agent_id: if actor.member_id.is_some() {
-                "member"
-            } else {
-                "host"
-            },
-            node_id,
-            lease_epoch: 0,
-            submission_id: id,
-        };
+        let key = replan_receipt_key(actor, node_id, id);
         // Only the normalized target and optional version are business inputs.
         // The server timestamp is different on every retry.
         let payload = serde_json::json!([node_id, expected_version]).to_string();
@@ -133,17 +161,7 @@ pub(super) async fn replan_node(
     // The node lock serializes identical operations. Recheck authorization
     // before replay, but never apply current mutation preconditions to a receipt.
     if let Some((key, digest)) = &receipt {
-        let cached = check_receipt_replay(&mut tx, key, digest)
-            .await
-            .map_err(|err| match err {
-                DataError::Conflict(_) => DomainError::Conflict(
-                    "operation_id already used with a different request digest".into(),
-                ),
-                other => other.into_domain(),
-            })?;
-        if let Some(raw) = cached {
-            let result = serde_json::from_str(&raw)
-                .map_err(|e| DomainError::Internal(format!("invalid replan receipt: {e}")))?;
+        if let Some(result) = replay_receipt(&mut tx, key, digest).await? {
             tx.commit().await.map_err(map_sqlx)?;
             return Ok(result);
         }
