@@ -41,5 +41,5 @@ fn simulated_fixture_time(caller_now: f64) -> bool {
     tokio::time::Instant::now().into_std() > Instant::now()
         || SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .is_ok_and(|now| now.as_secs_f64() - caller_now > 86_400.0)
+            .is_ok_and(|now| (now.as_secs_f64() - caller_now).abs() > 86_400.0)
 }
