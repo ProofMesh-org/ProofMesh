@@ -22,6 +22,7 @@ on:
       - 'rust/crates/pm-data/src/repo/projects/**'
       - 'rust/crates/pm-service/src/projects.rs'
       - 'rust/crates/pm-router/src/routes/projects.rs'
+      - 'rust/crates/pm-router/src/routes/projects/**'
       - 'rust/crates/pm-host/tests/fixtures/bench-*.json'
       - '.github/workflows/workbench-cross-repo.yml'
   push:
@@ -46,6 +47,7 @@ on:
       - 'rust/crates/pm-data/src/repo/projects/**'
       - 'rust/crates/pm-service/src/projects.rs'
       - 'rust/crates/pm-router/src/routes/projects.rs'
+      - 'rust/crates/pm-router/src/routes/projects/**'
       - '.github/workflows/workbench-cross-repo.yml'
   workflow_dispatch:
 
