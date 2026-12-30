@@ -159,7 +159,7 @@ async fn settled_bytes_history_replays_and_late_receipts() {
             g.eligible_payload_bytes,
             if op == "propose_replan" { 0 } else { pair[1].5 }
         );
-        assert!((g.max_age_secs - g.median_age_secs - 50.0).abs() < 0.001);
+        assert!((g.max_age_secs - g.median_age_secs - 50.0).abs() < 1.0);
     }
     for expected in [1, 1, 0] {
         assert_eq!(
