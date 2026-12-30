@@ -23,7 +23,7 @@ pm-host  (composition root: config, pool wiring, DI, graceful shutdown)
 ## Verification Commands
 
 ```bash
-cargo run --quiet --manifest-path rust/Cargo.toml --locked -p pm-schema-bundle | cmp - rust/crates/pm-data/src/schema_bundle.json
+cargo run --quiet --manifest-path rust/Cargo.toml --locked -p pm-schema-bundle > /dev/null
 cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-rust-layers
 cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-rust-layers -- --self-test
 cargo fmt --manifest-path rust/Cargo.toml --all -- --check
@@ -62,26 +62,30 @@ Run `cargo test --locked --manifest-path rust/Cargo.toml -p pm-tools --test laye
 
 The one-off Rust SQLite offline import tool has been retired (#1015); historical code and recovery docs are archived at tag `v3.3.0` and branch `725-dev`.
 
-The ordered manifest is `proofmesh/schema/sql/manifest.json`. Its UTF-8 SQL
-resources supply the embedded Rust schema bundle.
+The base DDL header is `proofmesh/schema/sql/manifest.json`, and ordered
+migrations are auto-discovered at compile time from
+`proofmesh/schema/sql/migrations/<version>-<name>.sql` by `pm-data/build.rs`
+(via `pm-schema-bundle`).
 `base_schema` lists the helper functions, table/index fragments, broadcasts and
-triggers in execution order. Each published migration has a version, name, SQL
-path and SHA-256 fingerprint over `name + NUL + sql`. Preserve its bytes,
-including whitespace. Append a new migration and update the current base DDL
-when changing the schema. A fresh database receives both, so migrations must be
-idempotent on the current layout.
+triggers in execution order. Each migration filename supplies its positive `i32`
+version and lowercase kebab-case name, with its SHA-256 fingerprint computed over
+`name + NUL + sql`. Published migrations (`0001..0047`) are frozen byte-for-byte.
+Add a single new `.sql` file under `proofmesh/schema/sql/migrations/` (prefer
+`YYMMDDNN-<name>.sql`, e.g. `26122801-example.sql`, to avoid concurrent PR
+version collisions) and update the current base DDL when changing the schema —
+no JSON manifest or bundle edits are needed. A fresh database receives both, so
+migrations must be idempotent on the current layout.
 
-From the repository root, regenerate the committed artifact with the standalone
-Rust exporter. It builds without Python, PostgreSQL or the generated artifact:
+To inspect the generated embedded bundle or the full release manifest locally
+(without Python or PostgreSQL):
 
 ```bash
-bundle=rust/crates/pm-data/src/schema_bundle.json
-cargo run --quiet --manifest-path rust/Cargo.toml --locked -p pm-schema-bundle > "$bundle.new" && mv "$bundle.new" "$bundle"
+cargo run --quiet --manifest-path rust/Cargo.toml --locked -p pm-schema-bundle > /tmp/schema_bundle.json
+cargo run --quiet --manifest-path rust/Cargo.toml --locked -p pm-schema-bundle -- --manifest > /tmp/manifest.json
 ```
 
-CI compares two independent invocations byte-for-byte with each other and the
-committed result. `pm-host` embeds that artifact at compile time; a deployed
-binary needs only its PostgreSQL connection to migrate via `pm-data`'s
+`pm-host` embeds the generated bundle directly from `$OUT_DIR` at compile time;
+a deployed binary needs only its PostgreSQL connection to migrate via `pm-data`'s
 embedded SQL migration executor.
 
 See [NATIVE_PG_TESTS.md](../docs/NATIVE_PG_TESTS.md) for the active PostgreSQL 16

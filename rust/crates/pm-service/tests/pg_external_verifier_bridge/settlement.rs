@@ -44,6 +44,7 @@ async fn missing_status_cannot_consume_proof_or_duplicate_its_receipt() {
     let (id, _) = queued_proof(&r, "passed").await;
     let pending = missing.poll_mcp_job(&id, T0 + 55.).await.unwrap().unwrap();
     assert!(pending.pending && pending.result_json.is_none());
+    assert_eq!(missing.reconcile_pending_mcp_jobs(T0 + 60.).await, 0);
     let poll = || r.bridge.poll_mcp_job(&id, T0 + 65.);
     let (first, duplicate, late_miss) =
         tokio::join!(poll(), poll(), missing.poll_mcp_job(&id, T0 + 65.));
@@ -52,6 +53,8 @@ async fn missing_status_cannot_consume_proof_or_duplicate_its_receipt() {
     assert_eq!(duplicate.unwrap().unwrap().result_json, settled.result_json);
     let other = late_miss.unwrap().unwrap();
     assert!(other.pending || other.result_json == settled.result_json);
+    let replay = missing.poll_mcp_job(&id, T0 + 70.).await.unwrap().unwrap();
+    assert_eq!(replay.result_json, settled.result_json);
     let state: (String, String, i64, i64, String) = sqlx::query_as(
         "SELECT n.status, j.status,
                     (SELECT count(*) FROM verifications WHERE node_id=n.node_id),
@@ -71,21 +74,73 @@ async fn missing_status_cannot_consume_proof_or_duplicate_its_receipt() {
 }
 
 #[tokio::test]
-async fn ambiguous_enqueue_survives_missing_status_until_original_lease_ends() {
+async fn ambiguous_enqueue_requires_sustained_missing_status_after_ack() {
     let Some(r) = rig_with_connections(2).await else {
         return;
     };
-    let (input, deadline) = claimed_proof(&r, "orphan").await;
+    r.task("orphan").await;
+    r.open_node("orphan", "orphan").await;
+    r.claim("orphan", "Ada:1", "Ada", T0, 3600.).await;
     r.api.fail_enqueue.store(true, Ordering::SeqCst);
+    let input = mcp_dispatch_input(
+        "orphan",
+        "by trivial",
+        "Ada:1",
+        "Ada",
+        None,
+        Some("final"),
+        true,
+        T0 + 1.,
+    );
     assert!(matches!(
         r.bridge.dispatch_mcp_proof(input).await,
         Err(DomainError::ServiceUnavailable(_))
     ));
-    let ids = r.repo.pending_proof_job_ids().await.unwrap();
-    assert_eq!(ids.len(), 1);
+    let jobs = r.repo.list_pending_external_jobs(2).await.unwrap();
+    assert_eq!(jobs.len(), 1);
+    let job = &jobs[0];
+    assert!(job.verifier_request_id.starts_with("pending-"));
+    assert_eq!(
+        r.repo.pending_proof_job_ids().await.unwrap(),
+        std::slice::from_ref(&job.job_id)
+    );
     assert_eq!(r.bridge.reconcile_pending_mcp_jobs(T0 + 55.).await, 0);
-    assert_eq!(r.bridge.reconcile_pending_mcp_jobs(deadline + 1.).await, 1);
-    let retired = r.repo.get_external_job(&ids[0]).await.unwrap().unwrap();
+    let request: VerifierRequestEnvelope =
+        serde_json::from_str(&job.verifier_request_json).unwrap();
+    // An ACK racing a stale probe changes the identity checked by the CAS.
+    r.repo
+        .attach_external_job_request(
+            &job.job_id,
+            &request.request_id,
+            &job.verifier_request_json,
+            T0 + 60.,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let current = r
+        .repo
+        .reconcile_unconfirmed_proof(job, "{}", T0 + 3700.)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(current.pending);
+    assert_eq!(current.verifier_request_id, request.request_id);
+    let probes: i32 = sqlx::query_scalar(
+        "SELECT unconfirmed_probes FROM external_verification_jobs WHERE job_id=$1",
+    )
+    .bind(&job.job_id)
+    .fetch_one(r.pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(probes, 0);
+    assert_eq!(r.bridge.reconcile_pending_mcp_jobs(T0 + 3701.).await, 0);
+    assert_eq!(r.bridge.reconcile_pending_mcp_jobs(T0 + 3702.).await, 0);
+    assert_eq!(r.bridge.reconcile_pending_mcp_jobs(T0 + 7300.).await, 0);
+    quota::assert_locked(&r, "orphan", T0 + 7300.).await;
+    assert_eq!(r.bridge.reconcile_pending_mcp_jobs(T0 + 7302.).await, 1);
+    r.claim("orphan", "Bob:1", "Bob", T0 + 7303., 60.).await;
+    let retired = r.repo.get_external_job(&job.job_id).await.unwrap().unwrap();
     assert!(retired.is_retryable_failure());
     assert!(r.repo.pending_proof_job_ids().await.unwrap().is_empty());
     let runs: Vec<(String,i32)> = sqlx::query_as(
@@ -102,7 +157,14 @@ async fn confirmed_rejection_stays_terminal_after_a_missing_poll() {
     };
     let (id, _) = queued_proof(&r, "failed").await;
     let missing = ExternalVerifierBridge::new(r.repo.clone(), Arc::new(RecordingTrustedApi::new()));
-    assert_eq!(missing.reconcile_pending_mcp_jobs(T0 + 55.).await, 0);
+    assert!(
+        missing
+            .poll_mcp_job(&id, T0 + 55.)
+            .await
+            .unwrap()
+            .unwrap()
+            .pending
+    );
     r.api.set_completed("failed", false, None);
     let rejected = r.bridge.poll_mcp_job(&id, T0 + 60.).await.unwrap().unwrap();
     let result: Value = serde_json::from_str(rejected.result_json.as_deref().unwrap()).unwrap();
@@ -112,4 +174,81 @@ async fn confirmed_rejection_stays_terminal_after_a_missing_poll() {
     let replay = r.bridge.poll_mcp_job(&id, T0 + 65.).await.unwrap().unwrap();
     assert_eq!(rejected.result_json, replay.result_json);
     r.finish().await;
+}
+
+#[tokio::test]
+async fn external_verifier_compacted_replay_preserves_result_digest_and_budget() {
+    for op in ["verify_draft", "submit_proof"] {
+        let Some(r) = rig().await else { return };
+        r.task("cold").await;
+        r.open_node("cold", "leaf").await;
+        let lease = r.claim("leaf", "Ada:1", "Ada", T0, 1200.0).await;
+        let svc = r.mcp_service();
+        let ada = prover_session("Ada", "1");
+        // Identical comments compress below the marker size under PG TOAST.
+        let comments: String = (0..512).map(|n| format!("  -- synthetic {n}\n")).collect();
+        let body = format!("by\n{comments}  trivial");
+        let mut args = mcp_submit_args(
+            "leaf",
+            "Ada:1",
+            &body,
+            Some(lease.lease_epoch),
+            Some("cold-1"),
+        );
+        if op == "verify_draft" {
+            args["mode"] = json!("draft");
+        }
+        let submit = |input| mcp_call_tool(&svc, &ada, "submit_proof", input, T0 + 1.0);
+        let first = assert_tool_ok_json(&submit(args.clone()).await);
+        let id = first["job_id"].as_str().unwrap();
+        assert_eq!(
+            r.repo
+                .compact_settled_external_job_payloads(60, 1)
+                .await
+                .unwrap(),
+            0
+        );
+        if op == "verify_draft" {
+            r.api
+                .set_draft_completed("failed", None, "synthetic diagnostic");
+        } else {
+            r.api.set_completed("passed", true, None);
+        }
+        let settled = r.bridge.poll_mcp_job(id, T0 + 2.0).await.unwrap().unwrap();
+        assert!(!settled.pending);
+        assert_eq!(settled.operation, op);
+        let get = |key| mcp_call_tool(&svc, &ada, "get_verification_job", key, T0 + 3.0);
+        let key = json!({"operation": op, "node_id":"leaf", "agent_id":"Ada:1",
+                         "lease_epoch":lease.lease_epoch, "submission_id":"cold-1"});
+        let history = assert_tool_ok_json(&get(key.clone()).await);
+        assert_eq!(history["job_id"], id);
+        let public = assert_tool_ok_json(&get(json!({"job_id": id})).await);
+        let before = assert_tool_ok_json(&submit(args.clone()).await);
+        let attempts = r.verify_attempts_used("leaf").await;
+        let polls = r.api.poll_calls.load(Ordering::SeqCst);
+        assert_eq!(
+            r.repo
+                .compact_settled_external_job_payloads(60, 1)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(assert_tool_ok_json(&submit(args.clone()).await), before);
+        assert_eq!(assert_tool_ok_json(&get(key).await), history);
+        assert_eq!(
+            assert_tool_ok_json(&get(json!({"job_id": id})).await),
+            public
+        );
+        assert_eq!(
+            r.bridge.poll_mcp_job(id, T0 + 3.0).await.unwrap().unwrap(),
+            settled
+        );
+        let mut changed = args;
+        changed["proof_body"] = json!("by simp");
+        assert!(assert_tool_error_text(&submit(changed).await).contains("different payload"));
+        assert_eq!(r.api.enqueue_count(), 1);
+        assert_eq!(r.api.poll_calls.load(Ordering::SeqCst), polls);
+        assert_eq!(r.verify_attempts_used("leaf").await, attempts);
+        r.finish().await;
+    }
 }

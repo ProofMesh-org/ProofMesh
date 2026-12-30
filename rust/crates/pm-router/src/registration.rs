@@ -208,6 +208,18 @@ pub fn build_router(state: AppState) -> Router {
                 read_route_with_path!(routes::tasks::overview),
             )
             .route(
+                "/api/tasks/{task_id}/tree",
+                read_route_with_path!(routes::tasks::tree),
+            )
+            .route(
+                "/api/tasks/{task_id}/nodes",
+                read_route_with_path!(routes::tasks::nodes),
+            )
+            .route(
+                "/api/tasks/{task_id}/nodes/{node_id}/path",
+                axum::routing::get(routes::tasks::node_path),
+            )
+            .route(
                 "/api/tasks/{task_id}/nodes/{node_id}",
                 axum::routing::get(routes::tasks::node_detail),
             )
@@ -337,11 +349,15 @@ pub fn build_router(state: AppState) -> Router {
                 "/api/admin/overview",
                 read_route!(routes::account::admin_overview),
             )
+            .route("/api/admin/settings", any(routes::account::admin_settings))
             .route(
-                "/api/admin/model-tiers/reload",
-                axum::routing::post(routes::account::admin_model_tiers_reload),
+                "/api/admin/model-tiers",
+                read_route!(routes::model_tiers::admin_model_tiers),
             )
-            .route("/api/admin/settings", any(routes::account::admin_settings));
+            .route(
+                "/api/admin/model-tiers/{model_id}",
+                any(routes::model_tiers::admin_model_tier),
+            );
     }
     if state.verifier_quarantine_token().is_some() {
         app = app.route(

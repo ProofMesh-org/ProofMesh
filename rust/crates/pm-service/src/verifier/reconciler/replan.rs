@@ -22,13 +22,17 @@ const MAX_APPROVAL_ATTEMPTS: usize = 8;
 
 fn retryable_terminal(status: &TrustedJobStatus) -> bool {
     match status {
-        TrustedJobStatus::Exhausted => true,
+        TrustedJobStatus::Exhausted | TrustedJobStatus::ExhaustedWithDetails { .. } => true,
         TrustedJobStatus::Completed {
             outcome,
             trusted,
             verified: false,
+            failure_class,
             ..
-        } => outcome == "infra_fault" || !trusted,
+        } => {
+            (outcome == "infra_fault" || !trusted)
+                && failure_class.as_deref() != Some("invalid_input")
+        }
         _ => false,
     }
 }
@@ -40,6 +44,8 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
     async fn approval_status(
         &self,
         proposal_id: &str,
+        preflight: &ReplanPreflightRequest,
+        target_version: i32,
         payload: &mut VerifierLeanPayload,
         profile: ImportProfile,
     ) -> Result<TrustedJobStatus, DomainError> {
@@ -60,10 +66,17 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             let id = format!("pmreplan-{base}-{attempt}");
             payload.request.request_id = id.clone();
             payload.request.delivery_id = id;
+            self.api.preflight_replan_payload(payload)?;
             match self.api.probe_trusted_status(&payload.request).await {
                 Ok(status) if retryable_terminal(&status) => continue,
                 Ok(status) => return Ok(status),
                 Err(DomainError::NotFound(_)) => {
+                    // The probe may have raced a leaf completion. Admit only
+                    // fresh attempts and release graph locks before the RPC.
+                    self.repo
+                        .admit_replan_approval(preflight, target_version)
+                        .await
+                        .map_err(DataError::into_domain)?;
                     self.import_metrics.record(ImportPath::Replan, profile);
                     self.api.enqueue_trusted_lean(payload).await?;
                     return match self.api.poll_trusted_status(&payload.request).await {
@@ -125,15 +138,18 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         }
 
         // Read-only structural & DAG preflight before spending external Lean compute.
-        let prune_ids = self
-            .repo
-            .preflight_replan(&ReplanPreflightRequest {
-                target_node_id: input.target_node_id.clone(),
-                keep_children: input.keep_children.clone(),
-                shared_child_ids: input.shared_child_ids.clone(),
-                children: input.children.clone(),
-                reject_verified_target: input.operation == "propose_replan",
-            })
+        let preflight = ReplanPreflightRequest {
+            target_node_id: input.target_node_id.clone(),
+            expected_version: input.expected_version,
+            keep_children: input.keep_children.clone(),
+            shared_child_ids: input.shared_child_ids.clone(),
+            children: input.children.clone(),
+            operation: input.operation.clone(),
+            glue_proof: input.glue_proof.clone(),
+            glue_helpers: input.glue_helpers.clone(),
+        };
+        self.repo
+            .preflight_replan(&preflight)
             .await
             .map_err(DataError::into_domain)?;
 
@@ -206,7 +222,6 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             &input.glue_helpers,
             None,
         )?;
-        let _ = prune_ids;
         let effective_imports = assembled.effective_imports;
         let context_digest = ctx.replan_context_digest()?;
 
@@ -232,6 +247,27 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             )));
         }
 
+        // One standalone L1/L1Glue declaration. Mirror the Verifier's
+        // valid_signature_sizes and LeanPayload import bounds.
+        const MAX_SIGNATURE_BYTES: usize = 64 * 1024;
+        if assembled.signature.len() > MAX_SIGNATURE_BYTES {
+            return Err(DomainError::BadRequest(format!(
+                "standalone replan signature is {} bytes, exceeds {MAX_SIGNATURE_BYTES} bytes",
+                assembled.signature.len()
+            )));
+        }
+        if assembled.allowed_imports.len() > 256 {
+            return Err(DomainError::BadRequest(format!(
+                "replan allowed_imports has {} modules, exceeds 256",
+                assembled.allowed_imports.len()
+            )));
+        }
+        if let Some(module) = assembled.allowed_imports.iter().find(|m| m.len() > 256) {
+            return Err(DomainError::BadRequest(format!(
+                "replan allowed_imports module is {} bytes, exceeds 256 bytes",
+                module.len()
+            )));
+        }
         let verifier_req = VerifierRequestEnvelope {
             schema_version: 1,
             request_id: String::new(),
@@ -252,7 +288,11 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             allowed_imports: assembled.allowed_imports,
             target_module: None,
             allow_sorry: false,
-            submitter_member_id: None,
+            submitter_member_id: if approval {
+                input.proposal_proposer.clone()
+            } else {
+                input.actor.member_id.clone()
+            },
         };
 
         if !approval {
@@ -277,6 +317,8 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 APPROVAL_RPC_BUDGET,
                 self.approval_status(
                     proposal_id,
+                    &preflight,
+                    ctx.leaf.node_version,
                     &mut lean_payload,
                     ImportProfile::classify(&effective_imports),
                 ),
@@ -312,17 +354,24 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 verified: false,
                 receipt_json,
             } => {
+                if outcome == "infra_fault" {
+                    return Ok(ReplanGlueVerifyOutcome::Rejected(jobs::infra_fault(
+                        &verifier_req.request_id,
+                        failure_class.as_deref(),
+                        &receipt_json,
+                    )));
+                }
+                if !trusted {
+                    return Err(DomainError::ServiceUnavailable(format!(
+                        "replan glue verification returned no trusted verdict (request_id={})",
+                        verifier_req.request_id
+                    )));
+                }
                 let detail = receipt_json
                     .get("detail")
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                if outcome == "infra_fault" || !trusted {
-                    let fc = failure_class.unwrap_or_else(|| "environment".into());
-                    return Err(DomainError::ServiceUnavailable(format!(
-                        "replan glue verification infrastructure failure ({fc}): {detail}"
-                    )));
-                }
                 let errors = if detail.is_empty() {
                     json!(["glue verification failed"])
                 } else {
@@ -355,10 +404,12 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     verifier_req.request_id
                 )))
             }
-            TrustedJobStatus::Exhausted => Err(DomainError::ServiceUnavailable(format!(
-                "replan glue verification exhausted retries (request_id={})",
-                verifier_req.request_id
-            ))),
+            TrustedJobStatus::Exhausted | TrustedJobStatus::ExhaustedWithDetails { .. } => {
+                Err(DomainError::ServiceUnavailable(format!(
+                    "replan glue verification exhausted retries (request_id={})",
+                    verifier_req.request_id
+                )))
+            }
             TrustedJobStatus::Pending { .. } => Ok(ReplanGlueVerifyOutcome::Pending(json!({
                 "ok": false,
                 "verified": false,

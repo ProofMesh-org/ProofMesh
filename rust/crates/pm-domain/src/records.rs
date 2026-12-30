@@ -188,6 +188,10 @@ pub struct TaskRecord {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct NodeDetailRecord {
+    #[serde(default)]
+    pub statement: String,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
     pub task_id: String,
     pub node_id: String,
     pub version: i32,

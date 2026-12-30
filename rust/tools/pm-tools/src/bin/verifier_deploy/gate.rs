@@ -273,7 +273,9 @@ fn pass(q: &Queue, req: &VerifierRequestEnvelope, view: &Value) -> Result<bool> 
             failure_class: Some(class),
             ..
         } if class == "environment" => Err("probe failed in the worker environment"),
-        TrustedJobStatus::Exhausted => Err("probe exhausted retries"),
+        TrustedJobStatus::Exhausted | TrustedJobStatus::ExhaustedWithDetails { .. } => {
+            Err("probe exhausted retries")
+        }
         _ => Err("probe did not produce a trusted pass"),
     }
 }

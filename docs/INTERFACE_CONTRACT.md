@@ -27,9 +27,9 @@
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/api/runtime` | 无头引擎能力发现与通用端点清单（`Runtime` 组）；公开大屏开启时可匿名读取；含可核验版本元数据 `commit`（7–40 位小写十六进制或 `null`）、`deployed_at`（规范化 UTC 时间戳或 `null`）、已启用能力组 `capabilities`（按字母排序的 `RouteGroup` 列表）、`client_artifacts_hosted`（布尔值）与 `endpoints` |
-| GET | `/api/web/bootstrap` | 浏览器前端启动发现端点（随 `Runtime` 组挂载，始终支持匿名只读，`Cache-Control: no-store`、`Vary: Authorization, Cookie`）；一次返回 `github_enabled`、`github_device_pat`、`github_username`、`github_bound`、`installer_origin`、`version`、`commit`、`deployed_at`、`remote_verifier`、`tokenless_workbench`、`metacognition`、`project_api`（`projects` 启用时为 `"v4"`，否则 `"legacy"`）、`public_dashboard`、`open_registration` 与 `capabilities` |
+| GET | `/api/web/bootstrap` | 浏览器前端启动发现端点（随 `Runtime` 组挂载，始终支持匿名只读，`Cache-Control: no-store`、`Vary: Authorization, Cookie`）；一次返回 `github_enabled`、`github_device_pat`、`github_username`、`github_bound`、`installer_origin`、`version`、`commit`、`deployed_at`、`remote_verifier`、`tokenless_workbench`、`task_tree_pages`、`metacognition`、`project_api`（`projects` 启用时为 `"v4"`，否则 `"legacy"`）、`public_dashboard`、`open_registration` 与 `capabilities` |
 | GET | `/api/health` | 健康与版本、`api_mode: "headless"`、`database_backend`、`backend`、`verifier_mode`、`roles`/`role`/`member_id`（`planner`/`admin` 另附 `planner_can_approve_replan: true`）。始终需要凭据 |
-| GET | `/api/cluster/live` | 公开大屏开启时可匿名读取脱敏快照；完整数据依赖调用身份（`ClusterLive` 组） |
+| GET | `/api/cluster/live` | 公开大屏开启时可匿名读取脱敏快照，完整数据依赖调用身份（`ClusterLive` 组）。无凭据且未自带请求 ID 的匿名快照允许短时共享缓存，详见[流量说明](OPERATIONS_AND_DEPLOYMENT.md)。 |
 | GET | `/api/leaderboard` | 跨任务贡献榜；受保护的 Host 需要凭据（`ClusterLive` 组） |
 | GET | `/api/site-notices`、`/api/models/tiers` | 公开大屏开启时可匿名访问（分别为 `SiteNotices`、`ModelsTiers` 组） |
 | GET | `/install.sh`、`/install.ps1` | 随 `Runtime` 组挂载，返回 `307 Temporary Redirect` 分别指向 `/client/v3/install.sh`、`/client/v3/install.ps1`。`PROOFMESH_RUST_CLIENT_ARTIFACTS` 为布尔开关，仅控制 `/api/runtime` 的 `client_artifacts_hosted` 标志（反向代理同域托管客户端制品，Engine 不直接提供 `/client.pyz*` 或 `/client-bundle.json`） |
@@ -48,6 +48,8 @@ Rust Host 原生提供 `GET /api/health` 的身份、角色、版本与策略声
 | POST | `/api/me/agents/attach`、`/api/me/agents/revoke`、`/api/me/agents/heartbeat`、`/api/me/agents/disconnect`（`ProverAgents` 组） |
 | GET/POST | `/api/me/tokens`（Cutover-1E / `#1016`：成员 Personal Access Token `pmt_` 查询与签发；Cookie 写校验同源 Origin；拒绝 Prover 实例凭据与纯 Verifier；单成员上限 20 个有效 PAT，禁止越权签发高于自身角色权限的令牌；`ProverAgents` 组或网页登录启用时挂载） |
 | POST | `/api/me/tokens/{token_id}/revoke`（成员自吊销本人 `pmt_` PAT；Cookie 写校验同源 Origin；同步级联释放关联探索/节点租约与实例会话） |
+
+`/api/me/agents` 快照保留 `agents`、`lease_limit` 和 `active_leases`。新增 `solving_count`（解题中）、`verifying_count`（含待确认和已提前归还）、`remaining_leases=max(0, lease_limit-active_leases)` 和 `verifying[]`（每项含 `node_id`、`claimed_by`、`quota_occupied`）。`active_leases` 等于解题数加仍占名额的验证数。已归还的作业只列在验证列表，实例的 `node_id` 可为空或指向新任务。工作台和节点查询用 `status="VERIFYING"` 表示受保护且暂不可领取，勿按原到期时间推算可领取性。详见 §3.2.3。
 
 ### 2.3 管理与 Planner 控制（admin / planner）
 - `/api/admin/`（`AdminControl` 组，需 admin）：
@@ -103,7 +105,11 @@ Rust `pm-host` 原生处理 GitHub 网页登录与账号路由。启用需 Postg
 - `GET /api/admin/nodes/{node_id}`、`POST /api/admin/nodes/{node_id}/contributor`
 - `POST /api/admin/tokens/{token_id}/revoke`、`POST /api/admin/tokens/{token_id}/trust`
 - `GET /api/tasks/{task_id}`、`GET /api/tasks/{task_id}/notes`、`POST /api/tasks/{task_id}/policy`
+  - `GET /api/tasks/{task_id}` 默认返回摘要，等同于 `?include_proofs=0` 或 `?include_proofs=false`。摘要保留 `pruned_nodes_count` 和授权 Planner、Admin、Prover 可见的 `pending_proposals`，隐藏 `PRUNED` 节点，省略 `merged_source` 和 `merged_manifest`。这保留了 v2.15.0 `planner-watch` 对待审提案轮询的兼容性。
+  - `?include_proofs=1` 或 `?include_proofs=true` 返回含 `PRUNED` 节点的完整视图。Planner、Admin 和 Prover 可见 `pending_proposals`，仅 Planner 和 Admin 可见 `merged_source` 与 `merged_manifest`。其他参数值在鉴权通过后返回 HTTP 400。
+  - 同一身份下，省略参数、`0` 和 `false` 共用摘要的弱 ETag，`1` 与 `true` 共用完整视图的弱 ETag。`server_time` 不参与计算，摘要和完整视图始终使用不同 ETag。`If-None-Match` 匹配当前视图时返回空体 HTTP 304，传入另一视图的 ETag 时返回 HTTP 200 和当前视图。
   - 任务概览的 `nodes[].has_failure_history` 是可选布尔值，供有任务读取权限的 Prover、Planner 和 Admin 判断该节点当前版本是否有失败记录。所有节点状态均按返回的 `version` 匹配，同一节点多条记录只计一次。概览不返回原始缓存。字段缺失表示未提供，客户端应禁用依赖完整信息的筛选。
+- `GET /api/tasks/{task_id}/tree`、`GET /api/tasks/{task_id}/nodes`、`GET /api/tasks/{task_id}/nodes/{node_id}`、`GET /api/tasks/{task_id}/nodes/{node_id}/path`（见下文的单题证明树）
 - `GET /api/tasks/{task_id}/proposals`、`POST /api/tasks/{task_id}/proposals/{proposal_id}/review`
 - `GET /api/tasks/{task_id}/credits`
 - `POST /api/tasks/{task_id}/nodes/{node_id}/(guidance|routing|release|review-count-counterexample)`
@@ -113,6 +119,37 @@ Rust `pm-host` 原生处理 GitHub 网页登录与账号路由。启用需 Postg
 协作成员 ID 去除首尾空白、区分大小写，比较时忽略重复和顺序。Host 在任务行锁内先鉴权（无权修改成员时返回 HTTP 403），再检查预期值。成员有增减时返回 HTTP 409，整次更新均不写入。请重新读取成员列表，核对变更后再提交。
 
 `POST /api/tasks/{task_id}/policy` 收到任一非 null 探索字段（`exploration_enabled`、`exploration_active_limit`、`exploration_draft_limit`）时，直接拒绝整个请求并返回 HTTP `501 exploration_policy_unsupported`，同一请求中的优先级、派题等字段也不会写入。
+
+#### 4.8 轻量读取（#1401）
+
+客户端按 Bootstrap 能力选择请求，缺少标志时沿用旧读取方式。新视图沿用原路由鉴权，每次只能选择一个 `view`。重复参数或该视图不支持的筛选参数返回 HTTP 400。
+
+- `task_switcher` 为真时，`GET /api/tasks?view=switcher` 按 `task_id` 排序，只返回未筛选目录的 `task_id` 和 `module_name` 数组项。完整目录的管理、可领取筛选保持原样。
+- `task_catalog_pages` 为真时，`GET /api/tasks?view=catalog&page=1&limit=10` 返回 `{"items":[],"page":1,"limit":10,"total":0,"has_more":false}`。每项字段与完整目录一致。省略 `view` 的旧请求仍返回数组。页码从 1 开始，默认每页 10 项，可选 1–100 项。越界页返回空数组和实际筛选总数。
+  - 先按原有 `managed_only=true` 权限范围选题（仅 planner/admin），再合并筛选条件，最后分页。支持原有 `ready_only=true`，以及工作台的 `attention=1`、`leased=1` 和 `status`（`ALL`、`ACTIVE`、`MERGED`、`MERGE_FAILED`、`ARCHIVED`、`NEEDS_REPLAN`、`PENDING_PROPOSALS`）。最后两项按节点和待审提案计数判断。
+  - `q` 最多 512 字节，去除首尾空白后对任务 ID、模块名、负责人、标签和可解性标签做不区分大小写的字面子串匹配。可解性依赖运行中的导入环境，包含此类筛选时需要在切页前计算候选项。
+  - 默认沿用工作台 `sort=recent` 的原目录顺序（`task_id` 升序）。`sort=leased-asc` 和 `sort=leased-desc` 按有效租约数排序，同值按 `task_id` 升序。单次请求内总数和条目共用数据库快照。跨请求数据变动可能改变页边界，筛选或排序变化时应回到第一页。私有 ETag 区分身份、角色、完整请求参数和返回内容。
+- `GET /api/leaderboard` 每次鉴权后按 PostgreSQL 可见快照、当前在线成员、在线窗口和模型分级配置校验缓存。快照变更后重新计算，其他表的写入也可能导致未命中。数据库读取失败时不回退到过期积分。
+- `task_editor_index` 和 `task_tree_pages` 为真时，`GET /api/tasks/{task_id}/tree?view=editor` 返回 `task_id`、`server_time` 和未剪枝节点的 `nodes` 数组，按权限附带 `pending_proposals`。节点包含 ID、版本、有效状态和必要时的暂停标志。仅有效租约附带租约字段和当前身份匹配结果。草稿页另取选中节点的详情并核对版本。
+- `live_task_status_counts` 为真时，`GET /api/cluster/live?omit=tasks_summary,leaderboards` 仍在 `outcomes.task_status_counts` 返回按当前状态分组的任务数。已有 `tasks_merged` 的统计口径保持不变。仅在任务进度页请求逐题列表。
+
+#### 单题证明树（#1351）
+
+Bootstrap 的 `task_tree_pages: true` 启用以下 GET（相对 `/api/tasks/{task_id}`，逐次校验 Tasks 读取权限，`no-store`）。旧 Host 不支持分页时，可显式传 `?include_proofs=0` 读取任务摘要。
+
+| 路径 | 结果 |
+|---|---|
+| `/tree` | 任务元数据、`server_time`、`root`（为空时为 `null`）、全题 `counts` 与目录口径的叶子进度和派发计数。显式加 `?include_context=1` 才返回 `imports`、`frozen_statement`、`shared_prelude`。 |
+| `/nodes?parent_node_id=P` | 直接主子节点与共享子节点去重后分页。共享行的 `is_shared` 为真，`parent_node_id` 始终指主父节点。 |
+| `/nodes?q=文本&status=OPEN` | 省略父节点即在全题检索。可单独传 `q` 或 `status`。结果附最近至多 8 级主路径 `ancestor_ids`（从上至下）和 `ancestors_truncated`。 |
+| `/nodes/{node_id}/path` | `{task_id, items, next_parent_id}` 中首行是目标，之后沿主父节点向上。用非空的 `next_parent_id` 作为新的路径起点，按需取更早的祖先。 |
+| `/nodes/{node_id}` | 复用单节点详情，增加完整 `statement` 和 `depends_on`。原有已验证正文和指引权限不变，已剪枝记录的新增字段分别为空串和空数组。 |
+
+- 摘要命题限 240 字符，`has_children` 包含活跃共享边。全题 `counts.ALL` 按节点去重，剪枝只计入 `pruned_nodes_count`。叶子排除有活跃子节点的父节点，`open_nodes` 仅计未暂停的可派发叶子。
+- `VERIFYING` 表示正式提交的验证锁。归还名额不解除锁，按个人视图的 `quota_occupied` 区分是否占额。验证中的节点在分页和路径中不公开作业号、持有者或租约代次。
+- `status` 对应 `counts` 各键，默认 ALL。OPEN（含过期租约）、LEASED、VERIFYING、VERIFIED、DECOMPOSED、NEEDS_REPLAN 按有效状态统计，PAUSED 按暂停标志，FAILED_HISTORY 仅对有权读取当前版本失败历史者提供。
+- `q` 为不区分大小写的字面子串（至多 256 字符），匹配 ID、状态、完整命题、当前认领者、贡献者、指引和暂停信息。分支和检索按 `(seq, node_id)` 升序返回 `{task_id, items, next_cursor}`，末页游标为 `null`。分页和路径 `limit` 默认 50，范围 1–100。
+- 将 `next_cursor` 原样传给 `after`。参数无效或跨任务、分支、检索条件、失败历史可见范围复用返回 400，无权筛选失败历史返回 403，任务或目标不可见返回 404。各页使用独立快照，父版本变化、检索期间重规划或末行失效返回 409，从该范围首页重读。
 
 ## 3. MCP 工具登记
 
@@ -135,7 +172,11 @@ JSON-RPC `-32003`，绝不放宽权限）。
     - 租约释放后，最近持有成员默认需等待 300 秒才能再领同一节点（`PROOFMESH_RUST_LEASE_RECLAIM_COOLDOWN_SECS=0` 关闭）。同一成员的不同实例共享冷却。其他合格成员可立即领取，原成员仍可领其他节点。新租约覆盖上一任记录。Planner 的指定领取沿用原有覆盖权限。
     - 主动释放、失败释放、强制释放从释放时起算，过期租约从 `lease_expires_at` 起算，无需等待后台回收。到期瞬间即可再领。续租、保留租约、重放释放回执均不会启动或延长冷却。成功证明仍返回 `VERIFIED`，原成功回执可照常重放。
     - 指定领取遇到冷却时沿用 `isError=true` 的冲突回复，文本含 `RECLAIM_COOLDOWN` 和向上取整的剩余秒数。自动派单跳过冷却节点。若没有领到节点且有符合其他条件的冷却候选，仍返回 `node_id=null`、`claimed=false`、`dispatched=false`，`reason` 含 `RECLAIM_COOLDOWN`，另附最早可重试的 `retry_after_seconds` 正整数。该提示不预留节点。普通空派单、调度暂停和成功领取不附此字段。
-  - `manage_lease`：`action` 为 `renew` / `status` / `list`。
+  - `manage_lease`：`action` 为 `renew` / `status` / `list` / `release_after_submit` / `request_preemption` / `execute_preemption`。提前归还须传 `job_id`，详见 §3.2.3。
+    - 抢占默认关闭。启用 `PROOFMESH_RUST_LEASE_PREEMPTION_ENABLED` 后，实名 Prover 可对其他成员连续持有达到阈值的有效 `LEASED` 节点调用 `request_preemption`。同节点只允许一份活动请求。原持有 Agent 收到含节点 ID 和宽限截止时间的通知，申请者收到 `grace_until`、`claim_until`（Unix 秒）。申请不预留配额。
+    - 两次调用都需传 `node_id`，并按 `claim_node` 提供当前 `model_id`、`model_family`、`harness` 和 `harness_version`。每次按当时的成员分级、C/U 骨架限制、全局调度、任务与节点派单状态、子节点、依赖、冷却、配额和实例槽位重新校验。省略模型按 U 处理。不能强制接管或绕过派单限制。
+    - 同一成员和 Agent 在闭区间 `[grace_until, claim_until]` 内调用 `execute_preemption`。成功时回包的 `lease_epoch` 是原轮次，后续提交使用 `new_lease_epoch`。新租约与贡献会话采用执行时的模型和工具信息，沿用首次活动时限及可选 `available_minutes`、`max_verify_attempts`。原会话记为 `PREEMPTED`，从转让时开始冷却。
+    - 停派或分级不符时不转让、不消费请求。原租约释放、到期、重规划、持有人或轮次变化后请求失效。`VERIFYING` 节点即使已提前归还配额也无法申请或执行抢占。超过确认窗口仅使请求过期，原租约不变。
   - `submit_proof`：`mode` 为 `final`（默认）或 `draft`，`draft` 禁止传 token 计数。
     - 外部验证器确认接收后才按原提交时间更新仍有效的租约、解除初始活动期限并记录活动。入队失败或接收状态未明时保留原期限，后续确认也不会恢复已过期的租约。
   - `get_verification_job`：按 `job_id` 轮询异步验证作业状态与结果，或按 `submission_id` + 六元组键纯只读回查提交状态（见 §3.2.2）。
@@ -149,8 +190,8 @@ JSON-RPC `-32003`，绝不放宽权限）。
   - `task_notes`：`action` 为 `list` / `post`（对应 `list_notes` / `post_note`；`kind="planner_broadcast"` 仍需 Planner+）。
   - `notices`：`action` 为 `list` / `ack`（对应 `list_global_notices` / `acknowledge_global_notice`）。
   - `replan_node`：`action` 为 `propose` / `list`（Prover+，对应 `propose_replan` / `list_replan_proposals`）或 `execute`（仅 Planner+；省略 `action` 默认按 `execute` 分发以兼容旧 Planner 调用，Prover/Instance 省略 `action` 或传 `execute` 一律返回 `-32003`）。
-    - 直接重开节点时建议同时传入 `operation_id` 和 `expected_version`，例如 `{"action":"execute","node_id":"leaf","operation_id":"reset-1","expected_version":1}`。两项均可选，仅适用于不带分解内容的重开。省略两项时保留旧行为，每次调用都会尝试重开。
-    - `operation_id` 格式为 `^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`，按当前 Planner 成员和目标节点区分，未绑定成员的 Host 使用单独的共享作用域。若响应丢失，使用原编号和相同参数重试。服务端复核任务权限后返回首次成功的版本、状态和时间，即使节点已被重新领取也不会再次扣额或释放租约。同一编号更改或增删预期版本会返回冲突。
+    - 直接重开和结构化重规划均建议传入 `operation_id` 和 `expected_version`，例如 `{"action":"execute","node_id":"root","operation_id":"plan-1","expected_version":1,"keep_children":["kept"],"glue_proof":"by exact kept"}`。两项均可选，省略两项时每次调用都会尝试执行。
+    - `operation_id` 格式为 `^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`，按当前 Planner 成员和目标节点区分，未绑定成员的 Host 使用单独的共享作用域。若响应丢失，使用原编号和相同参数重试。服务端复核任务权限后返回首次成功的版本、状态和时间，不会重新送验、扣额、剪枝或释放新租约。同一编号更改分解内容、切换重开与结构化执行或更改、增删预期版本均会返回冲突。
     - `expected_version` 为正整数，最大值为 2147483647。新操作必须与节点当前版本一致，否则返回冲突。主动再次重开时请使用新的操作编号和当前版本。单独传版本可防止过期写入，只有传入操作编号才能重放成功回执。
 - **Planner 控制（2，仅 Planner / Admin）**：
   - `manage_task`：`action` 为 `create` / `update_policy`（对应 `create_task` / `update_task_policy`）。
@@ -161,6 +202,52 @@ JSON-RPC `-32003`，绝不放宽权限）。
 可选传入 `limit`（整数 1–200）分页。将返回的 `next_after_node_id` 作为下一次的
 `after_node_id`，同时指定 `limit`，直到游标为 `null`。每页读取当时符合开放列表条件的节点，
 按创建顺序排列。翻页期间上一页末尾的节点被领取，仍可继续向后读取。
+
+#### Lean 单文件容量预览（#1323）
+
+`list_work(view="open_nodes", task_id=...)` 的非空页面和 `claim_node` 的成功回执尽量附带
+`submission_capacity`。这里的 `used_bytes` 是冻结声明、共享前言和每个未裁剪的
+`VERIFIED` / `DECOMPOSED` 节点的声明、正文（或拼接）、辅助代码的 UTF-8 字节总和。
+另有 `limit_bytes`、`remaining_bytes`、`over_by_bytes`。这些数字只对应单文件片段预算，
+不含本次输入或最终格式开销。它们与普通概览中含预留量的 `merge_capacity.estimated_source_bytes` 不同。
+`advisory_only=true`。达到单文件阈值时会给出 `warning`，整题累计量不会拦截单节点提交。每份组装后的单节点请求
+仍受 2 MiB 限制。`merge_mode` 是当前任务的合并模式，终局时可能从 `single_file` 提升为
+[`multi_file`](../deploy/multi-file-merge.md)。预览不会触发切换，也不推断多文件 Worker 是否在线。
+快照可能滞后，列表或领取时读取失败或超过 250 ms 会省略此字段，不影响已发出的租约。
+
+Planner 和管理员可用下面两组 `inspect_task` 参数查询容量。指定 `capacity_preview` 时仅返回容量视图，
+不含源码、注释或失败历史。省略它可取回原来的完整概览。
+
+```json
+{"view":"overview","task_id":"t","capacity_preview":{},"limit":50,"offset":0}
+```
+
+```json
+{"view":"overview","task_id":"t","node_id":"a","capacity_preview":{"keep_children":["a_ok"],"glue_proof_bytes":13,"glue_helpers_bytes":0,"new_child_statement_bytes":0}}
+```
+
+- 第一种按节点创建顺序分页，只含未裁剪节点。每项给出声明、正文、辅助代码的字节数和实际计入总额的 `charged_bytes`。
+  已保留分支记作 `kept_bytes`。其他存活节点经共享边或 `depends_on` 引用的后代会保护所在整个直接分支，按依赖递推，
+  记作 `pinned_branch_bytes`。向外引用的直接目标按节点去重计入 `external_reference_bytes`，不作为可释放空间。
+- `exclusive_bytes` 只计可替换部分（含目标自身）。减去仍需保留的目标声明得到 `max_reclaimable_bytes` 上界，
+  还要扣除新拼接等费用。祖先与后代的范围重叠，不能将各行直接相加。
+- 第二种只查指定节点。检查 `cross_links`、`affected_verified_ids` 和 `additional_keep_children`。
+  三个列表各展示前 64 项，完整数量分别见 `cross_link_count`、`affected_verified_count`、`additional_keeps_required`。
+  若还须保留其他直接分支，先调整 `keep_children`，此时不报替换总量。
+- 传入新拼接的 UTF-8 字节数后，`projection.stored_after_bytes` 等于已有用量减去可替换部分，再加目标声明、
+  新拼接和辅助代码。`projected_bytes` 还包含新子节点声明的总字节数。未传的辅助代码和新声明按 0 算。
+  `fits_single_file_budget` 只比较该值和单文件限额。`replan_budget_allowed` 表示按本次投影能否通过重规划容量检查。
+  预览不验证新依赖、授权或 Lean，不预留空间，也不触发重规划。
+
+Lean 重规划以实际片段用量为准。当前用量不超过 2,097,152 B 时，预计用量也必须在此限额内。
+已经超限时，每次重规划必须严格减少字节数。例如 2,200,000 → 2,140,000 → 2,080,000 B 可分两步执行。
+等量或增量替换会返回 `REPLAN_SOURCE_BUDGET_EXCEEDED`，附 `current_bytes`、`projected_bytes`、`limit_bytes`。
+预检、作业预留和写入都会复核，写入时在任务锁内重新计算。重置节点也须满足该规则。
+结构化重规划成功后可查看 `replan_budget`。新建的 OPEN 节点声明计入本次投影，尚未计入已存片段。
+
+超限任务执行重规划后，`merge_capacity.single_file_recovery=true`，暂停自动切换到多文件核验。
+片段用量回到限额内后即可按正常预算继续重规划。最终单文件仍须满足 UTF-8 源码上限并通过完整核验，
+成功后才退出恢复状态。
 
 ### 3.2 旧 MCP 工具别名退役（#1195）
 
@@ -198,9 +285,13 @@ JSON-RPC `-32003`，绝不放宽权限）。
 
 对同时存在 HTTP 与 MCP 入口的**证明交付/验证作业**用例，两协议仅负责身份提取与线格式编解码，统一调用 `pm-service::mcp` 的强类型服务（不因对称性为单入口用例新增接口）：
 
+- **Lean 叶节点导入**。省略 `imports` 或传 `null` 时，Host 优先采用非空节点导入，否则继承任务导入。显式数组替换这个基础集合，`[]` 表示只用隐式 Init 作为基础。两种方式都保留依赖节点的导入，按服务端许可校验后去重排序。
+  - `submit_proof` 的草稿、正式提交和对应 HTTP 入队响应在直接导入 `Mathlib` 时附带 `import_hint`。Planner 也可用 `inspect_task(view="summary", task_id=…, node_id=…)` 查看单个叶节点的默认导入提示，此时尚未分析待提交的证明和辅助声明。示例为 `{"broad_mathlib_root":true,"suggested_imports":["Mathlib.Data.Nat.Prime.Basic"],"hint":"…"}`。建议只引用上下文中已有的模块。依赖要求根模块或无法判定时省略 `suggested_imports`。建议未经 Lean 验证，先用草稿检查。
+  - 仅草稿（MCP `mode="draft"` 或 HTTP `operation="verify_draft"`）可在省略导入时显式传 `auto_narrow_init: true`。仅当继承的有效集合恰为 `["Mathlib"]`、无依赖、无共享前言或辅助声明、语句和证明都符合保守的 Init 词法检查时，Host 才用 `imports: []` 重新组装并计算源码摘要。此时响应包含 `import_hint.broad_mathlib_root=false` 和 `suggested_imports=[]`。未知语法保留原导入。草稿照常占用一次额度，失败不会自动换导入重试。
+  - 该选项默认为 `false`。启用时纳入请求摘要，重放返回原提示。更改选项或显式导入须使用新的提交标识。正式提交如需复用已验证的精简导入，请显式传相同的数组。草稿结果不能替代正式验证。
 - **交付入队与显式/隐式 `submission_id` 语义**：HTTP `POST /api/verification-jobs` 与 MCP `tools/call submit_proof`（含 `mode="draft"`）均解码为强类型 `ProofDeliveryCommand`，共同执行 `McpService::deliver_proof`。当未配置外部 `ProofMesh-Verifier` 时入队失败关闭（HTTP `503` / MCP `isError=true`）；配置了外部验证器时通过 `ExternalVerifierBridge` 入队 `external_verification_jobs`：
   - **显式提交**（同时传 `lease_epoch` 与 `submission_id`）：在校验活动租约前先按六元组键查既有作业，先执行归属权限检查（越权返回 HTTP `403` / MCP `-32003`），再校验 `request_digest`（内容变更返回 `409` / 冲突错误）；一致则直接对账并按既有作业状态幂等返回（含终态 `retryable=true` 失败，**不**自动换新 `submission_id`）。
-  - **隐式提交**（省略 `submission_id`）首次使用 `auto_<digest[..24]>`。同一操作、成员、代理、节点和租约代次下，完整请求摘要相同的重发会复用在途作业或不可重试的终态结果。仅当上一次尝试以可重试基础设施故障（`!pending && !ok && retryable`）结束时，Host 才按首次作业编号和重试序号生成新的 `auto_<24hex>` 键。并发重发共享该键，只有成功预留新作业的请求会入队并计入草稿额度。
+  - **隐式提交**（省略 `submission_id`）首次使用 `auto_<digest[..24]>`。同一操作、成员、代理、节点和租约代次下，完整请求摘要相同的重发会复用在途作业或不可重试的终态结果。仅当原租约仍具备提交资格且上一次尝试以可重试基础设施故障（`!pending && !ok && retryable`）结束时，Host 才按首次作业编号和重试序号生成新的 `auto_<24hex>` 键。并发重发共享该键，只有成功预留新作业的请求会入队并计入草稿额度。
 - **作业回读**：HTTP `GET /api/verification-jobs/{job_id}` 与 MCP `tools/call get_verification_job` 共同执行 `McpService::read_verification_job`，共享所有权与角色隐私隔离（跨成员拒绝：HTTP 403 / MCP `-32003`；查无记录返回 `"verification job not found"` / HTTP `404`）。
 
 **按原 `submission_id` 只读回查提交状态（`#870`）**：MCP `get_verification_job` 支持两种互斥调用方式（HTTP `GET /api/verification-jobs/{job_id}` 保持按 `job_id` 回读不变）：
@@ -258,6 +349,46 @@ Refinement 的 `glue_proof` 按 Lean 局部名引用子题。把节点 ID 中的
 
 工具契约由 `rust/crates/pm-service/src/mcp/tool_schema.rs` 维护，正交分发路由由 `rust/crates/pm-service/src/mcp/orthogonal.rs` 维护。每个属性使用单一类型。跨字段约束见工具说明。服务端仍校验参数组合和 UTF-8 字节上限。修改工具时同步运行 `cargo test --manifest-path rust/Cargo.toml -p pm-service mcp`。
 
+#### 3.2.3 正式证明的验证锁与个人名额（#1353）
+
+仅适用于 `submit_proof` 的默认模式和 `mode="final"`，以及 HTTP `operation="submit_proof"`。草稿和拆题沿用原租约规则，不提供提前归还操作。
+
+| 服务端状态 | 节点状态 | 成员名额与实例槽位 | 客户端可选操作 |
+|---|---|---|---|
+| 本地预留，受理未确认 | `VERIFYING` | 占用 | 用原提交标识回查或按作业号对账 |
+| 外部已受理 | `VERIFYING` | 占用 | 继续等待，或在允许时调用专用操作 |
+| 已提前归还 | `VERIFYING` | 空闲 | 可领取其他节点，随时回查原作业 |
+| 主站确认通过 | `VERIFIED` | 空闲 | 回查原提交的成功回执 |
+| 明确拒绝或作业以基础设施故障结束 | `OPEN` | 空闲 | 遵守原调度、暂停、依赖与同成员冷却规则 |
+
+正式预留在同一事务内固定作业并锁题。明确拒绝入队时撤销预留，保留原租约与期限。响应丢失时，即使拿到了作业号也须先对账。确认受理前的 `pending-` 占位不会触发续时或允许提前归还。锁题期间，原租期届满、续租、断线、普通释放、强制接管、指定领取、自动派单、过期回收或不同内容的再次提交均不能覆盖原作业。授权重规划可使旧作业失效，旧回执不能修改新版本或新租约。
+
+**专用操作**为 MCP `manage_lease`，参数 `{"action":"release_after_submit","job_id":"vj_00000000000000000000000000000001"}`。须为原认证成员，实例凭据还须匹配原 Agent 和会话。管理员的作业读取权限不授予代还权限。省略操作即等待。重复归还和与终态竞争均以服务端当前状态为准，不会抵扣其他作业的占用。开关 `PROOFMESH_RUST_RELEASE_AFTER_SUBMIT` 默认关闭，设为 `1` 后启用。关闭后调用返回工具错误，服务端继续对账和结算。
+
+正式提交回包、按作业号的 HTTP/MCP 回读以及有正式作业行的六元组回查增加下列字段。回查仍只读，提交成败仍按 §3.2.2 判定。示例为已受理且可以选择提前归还时的字段节选。
+
+```json
+{
+  "job_id": "vj_00000000000000000000000000000001",
+  "node_id": "example",
+  "verifier_accepted": true,
+  "verification_locked": true,
+  "quota_occupied": true,
+  "quota_released_early": false,
+  "can_release_after_submit": true,
+  "release_action": {
+    "tool": "manage_lease",
+    "arguments": {"action": "release_after_submit", "job_id": "vj_00000000000000000000000000000001"}
+  },
+  "hint": "正式证明已受理。可保留名额等待，或用 manage_lease(action=release_after_submit, job_id) 提前归还个人名额和实例槽位。节点保持锁定，贡献归原提交者。"
+}
+```
+
+- `verifier_accepted` 表示已回填匹配该作业请求的外部 ID。`verification_locked` 表示该作业仍持有原节点锁。`quota_occupied` 同时表示占用成员名额和对应实例槽位。`quota_released_early` 记录是否曾主动提前归还，终态仍可回查。
+- 只有 `can_release_after_submit=true` 时才提供 `release_action`，其他情况为 `null`。是否执行由调用者选择。历史 Host 缺少字段时继续等待。
+- `manage_lease(action="status")` 对有权限的原持有人补充 `verification`。`action="list"` 保留普通租约 `leases`，另附 `verifying_jobs`。遇到 `LEASE_LIMIT_REACHED` 或 `INSTANCE_BUSY`，工具保留 `isError=true`，文本为包含 `ok=false`、`error`、`hint` 和 `verifying_jobs` 的 JSON。数组只含调用者可操作身份范围内的在途正式作业，优先列出仍占用的作业，最多 64 条。
+- Host 后台按原身份、版本、租约代次、提交 ID、请求摘要与作业 ID 结算，客户端不必在线。明确拒绝记为数学失败。验证器重试耗尽或终态超时按基础设施故障结束。单次查询缺失、网络错误或回执不可信不会直接判失败。原租期届满且连续至少三次未确认、跨度达到一小时后，Host 可将作业终止为可重试的 `ENV_FAULT`，保留审计记录，拒绝晚到结果。确认仍在排队或执行会重置此窗口。正式作业终态后如需新尝试，须重新取得租约。
+
 ## 4. 计数语义
 
 - `inspect_task(view="summary")` 的 `counts` 为 per-status 总数（GROUP BY status）并附 `sum(dispatch_paused)`。
@@ -271,6 +402,8 @@ Refinement 的 `glue_proof` 按 Lean 局部名引用子题。把节点 ID 中的
 `GET /api/cluster/live` 的 `online.verifiers.capacity` 和 `GET /api/verifiers` 的 `capacity` 共用一套统计。按 `worker_id` 合并节点，再按明确支持的档位计数。`reported: true` 表示至少一个节点报告该能力，`workers` 只计在线、就绪且无待完成探测的节点。已报告但全离线时，`workers` 和 `free_slots` 均可为零。`reported: false` 表示没有该档位的可用遥测，兼容字段中的零不能用来判定缺机。部分上游不可达时只统计可见节点。
 
 `free_slots` 逐节点汇总。正式档位（包括归入 L1 的 `lean4:l1-glue`）读取 `available_trusted_slots`，草稿档位 L1_MATHLIB 读取 `available_draft_slots`。上游已扣除活跃租约，明确上报零时保留零。旧版缺少分项时使用同节点的 `available_slots`，再缺失时按 `max_concurrency - active_jobs` 估算。各项最低为零，且不超过节点的共享可用数和剩余物理槽位。例如双槽 L1 节点持有一份正式租约时，正式可用数为零，草稿仍可用一槽。
+
+`GET /api/verifiers` 在统一验证器提供完整统计时返回顶层 `queued_trusted_jobs` 和 `queued_draft_jobs`。两项之和等于 `jobs.QUEUED` 和 `queued.count`。上游缺少分类、数字矛盾或可信池未响应时省略分类。按去重后的在线节点分别汇总 `available_trusted_slots` 和 `available_draft_slots`，排除隔离、探测中或未准备好的节点。没有完整的节点容量数据时省略可用数。两类可用槽位可能重叠，不可相加。具体作业仍须满足信任、依赖和资源条件。
 
 优先采用 `effective_kinds`，再识别独立服务的 `capability`。共享草稿节点仅在缺少显式能力时按 L1 和 L1_MATHLIB 展示。单一 `lean4:module-build` 未区分构建档位，不推定 BUILD_L1 或 BUILD_L2。各档位可能共用同一节点和槽位，不能逐行累加。上游仅提供总排队数时，读取 `queued.count`，各行 `queue_reported: false`，`queued` 保留数字占位。能力统计不决定任务准入或调度。
 
@@ -347,7 +480,7 @@ MCP 侧：-32600 Invalid Request；-32602 参数错误；-32003 角色越权或�
 - `POST /api/me/tokens` body `{"label":"laptop","roles":["member"]}` → `201` `{"token_id":"pat_<hex>","token":"pmt_<secret>","token_hint":"pmt_<prefix>…","label":"laptop","member_id":"<member>","role":"prover","roles":["prover"],"created_at":<ts>,"expires_at":null,"revoked_at":null,"last_used_at":null,"active":true,"notice":"This token is shown only once. Save it in PROOFMESH_TOKEN."}`
 - `GET /api/me/tokens`（member session/PAT）→ `[...]`
 - `POST /api/me/tokens/<token_id>/revoke` body `{}` → 吊销并返回更新后的 PAT 记录
-- `GET /api/me/agents`（member bearer）→ `{"desired_count":1,"max_instances":32,"lease_limit":4,"active_leases":0,"agents":[{"slot":1,"agent_id":"<member>:prover-1-<hex>","enabled":true,"status":"offline","node_id":null,"last_seen_at":null}]}`
+- `GET /api/me/agents`（member bearer）→ `{"desired_count":1,"max_instances":32,"lease_limit":4,"active_leases":0,"solving_count":0,"verifying_count":0,"remaining_leases":4,"verifying":[],"agents":[{"slot":1,"agent_id":"<member>:prover-1-<hex>","enabled":true,"status":"offline","node_id":null,"last_seen_at":null}]}`
 - `GET /api/tasks`（member bearer）→ `[]`
 
 ### 8.3 脱敏 CI 样例（供三仓 CI）
@@ -439,9 +572,9 @@ cargo run --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-host-
     `is_prover=false` 进入 tracker：只刷通用 `last_seen_at`，不刷 `last_prover_seen_at` 或
     `last_work_at`（也不写身份元数据），不会仅凭 planner/admin 心跳混入 `online.provers`。
 - **实质工作目标白名单 + 成功后判定**：`is_substantive_work_target` 对 `orthogonal::resolve` 后的
-  **`resolved.target`** 做正向白名单匹配（`SUBSTANTIVE_WORK_TARGETS`，共 10 项）：
+  **`resolved.target`** 做正向白名单匹配（`SUBSTANTIVE_WORK_TARGETS`，共 12 项）：
   `claim_node`、`claim_next_node`、`submit_proof`、`verify_draft`、`submit_skeleton`、
-  `submit_refinement`、`save_checkpoint`、`report_failure`、`search_verified_lemmas`、`renew_lease`。
+  `submit_refinement`、`save_checkpoint`、`report_failure`、`search_verified_lemmas`、`renew_lease`、`request_preemption`、`execute_preemption`。
   - 因此 `manage_lease(action="renew")` 映射为 `renew_lease`；`claim_node` 不带 `node_id` 映射为 `claim_next_node`，`decompose_node` `mode="skeleton"|"refinement"`
     映射为 `submit_skeleton` / `submit_refinement`，`search_knowledge(scope="lemmas")` 映射为
     `search_verified_lemmas`；

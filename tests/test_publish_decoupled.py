@@ -141,6 +141,7 @@ def test_publish_scripts_bash_syntax_and_fail_closed_guards(tmp_path):
         "GITHUB_REF": "refs/heads/main",
         "GITHUB_EVENT_NAME": "push",
         "GITHUB_SHA": head,
+        "PROOFMESH_PRODUCTION_ORIGIN": "https://production.example.invalid",
     }
     missing_token = subprocess.run(
         ["bash", str(ROOT / "deploy/production/publish-verifier.sh")],
@@ -151,3 +152,60 @@ def test_publish_scripts_bash_syntax_and_fail_closed_guards(tmp_path):
     )
     assert missing_token.returncode != 0
     assert "VERIFIER_DISPATCH_TOKEN" in missing_token.stderr
+
+
+@linux
+def test_publish_verifier_end_to_end_mocked_dispatch_and_poll(tmp_path):
+    import json
+    import shutil
+
+    if not shutil.which("jq"):
+        pytest.skip("jq is required")
+    head = "a" * 40
+    for name in ("deploy", "tests", "scripts"):
+        (tmp_path / name).symlink_to(ROOT / name, target_is_directory=True)
+    verifier = json.loads((ROOT / "deploy/production/release.json").read_text())["verifier"]
+    kit = tmp_path / "candidate/production-host-verifier-lanes"
+    kit.mkdir(parents=True)
+    (kit / "bundle.json").write_text(json.dumps({"engine": head, "verifier": verifier}))
+    archive = "pm-verifier-lanes-linux-amd64.tar.gz"
+    subprocess.run(["tar", "czf", archive, "./bundle.json"], cwd=kit, check=True)
+    (kit / (archive + ".sha256")).write_bytes(subprocess.check_output(["sha256sum", archive], cwd=kit))
+
+    commands = {
+        "git": 'echo "$GITHUB_SHA"',
+        "gh": """case "$*" in
+          *--arg*) exit 2 ;;
+          */commits/main*) echo "$GITHUB_SHA" ;;
+          */compare/main...*) echo identical ;;
+          */dispatches*) echo "$*" > dispatch ;;
+          */runs?event=workflow_dispatch*) echo '{"workflow_runs":[{"id":77,"display_title":"Deploy [engine-9-1-aaaaaaaaaaaa]","html_url":"https://example.invalid/77"}]}' ;;
+          */actions/runs/77)
+            if [[ -e polled ]]; then echo '{"status":"completed","conclusion":"success"}'
+            else touch polled; echo '{"status":"waiting"}'; fi ;;
+          *) exit 2 ;;
+        esac""",
+        "curl": """case "${!#}" in
+          https://production.example.invalid/v1/claim) echo 401 ;;
+          https://production.example.invalid/v1/stats) echo 404 ;;
+          *) exit 2 ;;
+        esac""",
+    }
+    for name, command in commands.items():
+        path = tmp_path / name
+        path.write_text("#!/bin/bash\n" + command)
+        path.chmod(0o755)
+    env = {
+        "PATH": f"{tmp_path}:{os.environ['PATH']}", "GITHUB_SHA": head,
+        "GITHUB_REPOSITORY": "ProofMesh-org/ProofMesh", "GITHUB_REF": "refs/heads/main",
+        "GITHUB_EVENT_NAME": "push", "GITHUB_RUN_ID": "9", "VERIFIER_APP_TOKEN": "stub",
+        "GITHUB_STEP_SUMMARY": str(tmp_path / "summary.md"),
+        "PROOFMESH_PRODUCTION_ORIGIN": "https://production.example.invalid",
+        "VERIFIER_POLL_INTERVAL": "0", "VERIFIER_DISCOVER_ATTEMPTS": "1",
+        "VERIFIER_DISCOVER_INTERVAL": "0", "VERIFIER_WAIT_TIMEOUT_SECS": "5",
+    }
+    out = subprocess.check_output(["bash", "deploy/production/publish-verifier.sh"],
+                                  cwd=tmp_path, env=env, text=True, timeout=10)
+    assert f"inputs[target_sha]={verifier}" in (tmp_path / "dispatch").read_text()
+    assert "status=waiting" in out and "status=completed" in out
+    assert "[77](https://example.invalid/77)" in (tmp_path / "summary.md").read_text()

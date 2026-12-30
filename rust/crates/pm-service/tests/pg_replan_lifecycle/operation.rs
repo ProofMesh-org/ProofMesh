@@ -1,0 +1,179 @@
+//! Structured execution receipts must outlive the graph used for verification.
+use super::*;
+
+fn plan() -> Value {
+    json!({
+        "action":"execute", "node_id":"root", "keep_children":["kept"],
+        "glue_proof":"by exact kept", "operation_id":"plan-1", "expected_version":1
+    })
+}
+
+fn success(reply: Value) -> Value {
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    decode_tool_json(&reply)
+}
+
+fn conflict(reply: Value, field: &str) {
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    assert!(
+        reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(field),
+        "{reply}"
+    );
+}
+
+#[tokio::test]
+async fn lost_structured_response_replays_without_pruning_new_work() {
+    let Some((pool, cleanup)) = fixture().await else {
+        return;
+    };
+    let api = seed(&pool).await;
+    pass(&api);
+    let planner = session("planner", "Planner");
+    let (service, _) = host(&pool, &api);
+    let original = success(call_tool(&service, &planner, "replan_node", plan(), 100.).await);
+    assert_eq!(original["version"], 2);
+    assert_eq!(original["pruned_children"], json!(["branch"]));
+
+    // A second, legacy execution retains K and introduces independent N.
+    let next = json!({
+        "node_id":"root", "keep_children":["kept"], "glue_proof":"by exact kept",
+        "child_specs":[{"node_id":"new_child", "statement":"True"}]
+    });
+    let added = success(call_tool(&service, &planner, "replan_node", next, 101.).await);
+    assert_eq!(added["new_children"], json!(["new_child"]));
+    assert_eq!(added["version"], 3);
+    let repo = PgRepositories::new(pool.clone());
+    let lease = repo
+        .claim_node(
+            &ClaimNodeRequest {
+                node_id: "new_child".into(),
+                agent_id: "Ada:1".into(),
+                member_key: "Ada".into(),
+                model_id: "model".into(),
+                model_family: "family".into(),
+                harness: "cli".into(),
+                now: 102.,
+                lease_ttl_seconds: 600.,
+                initial_activity_ttl_seconds: 60.,
+                allowed_tiers: vec!["S".into(), "A".into(), "B".into(), "C".into()],
+                ..Default::default()
+            },
+            &|_| false,
+        )
+        .await
+        .unwrap();
+
+    // Reconnect with no local job state and an obsolete expected version.
+    let (restarted, _) = host(&pool, &api);
+    let retry = |args| call_tool(&restarted, &planner, "replan_node", args, 103.);
+    assert_eq!(success(retry(plan()).await), original);
+    let mut changed = plan();
+    changed["glue_proof"] = json!("by trivial");
+    conflict(retry(changed).await, "operation_id");
+    let mut changed = plan();
+    changed["expected_version"] = json!(3);
+    conflict(retry(changed).await, "operation_id");
+    let mut stale = plan();
+    stale["operation_id"] = json!("unused");
+    conflict(retry(stale.clone()).await, "expected_version");
+    stale.as_object_mut().unwrap().remove("operation_id");
+    conflict(retry(stale).await, "expected_version");
+
+    sqlx::query("UPDATE tasks SET owner_planner='Other' WHERE task_id='t'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    let denied = retry(plan()).await;
+    assert_eq!(denied["result"]["isError"], true, "{denied}");
+    assert_eq!(api.enqueue_count(), 2);
+    let intact: bool = sqlx::query_scalar(
+        "SELECT r.version=3 AND r.replan_count=2 AND n.status='LEASED'
+          AND n.claimed_by='Ada:1' AND n.lease_epoch=$1 AND s.outcome='ACTIVE' AND s.ended_at IS NULL
+          AND (SELECT count(*) FROM external_verification_jobs)=2
+          AND (SELECT count(*) FROM submission_receipts WHERE operation='replan_node')=1
+         FROM nodes r, nodes n JOIN contribution_sessions s USING (task_id,node_id,lease_epoch)
+         WHERE r.node_id='root' AND n.node_id='new_child' AND n.parent_node_id=r.node_id",
+    ).bind(lease.lease_epoch).fetch_one(pool.pool()).await.unwrap();
+    assert!(intact);
+    pool.close().await;
+    cleanup.finish().await;
+}
+
+#[tokio::test]
+async fn version_drift_after_verification_aborts_apply_without_a_receipt() {
+    let Some((pool, cleanup)) = fixture().await else {
+        return;
+    };
+    let api = seed(&pool).await;
+    pass(&api);
+    let (service, _) = host(&pool, &api);
+    let planner = session("planner", "Planner");
+    sqlx::raw_sql(
+        "CREATE FUNCTION move_target() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN UPDATE nodes SET version=2 WHERE node_id='root'; RETURN NEW; END; $$;
+         CREATE TRIGGER move_after_verdict AFTER UPDATE ON external_verification_jobs
+         FOR EACH ROW WHEN (OLD.pending AND NOT NEW.pending) EXECUTE FUNCTION move_target();",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    let execute = |args| call_tool(&service, &planner, "replan_node", args, 100.);
+    conflict(execute(plan()).await, "version changed");
+    let unchanged: bool = sqlx::query_scalar(
+        "SELECT version=2 AND replan_count=0 AND NOT EXISTS (SELECT 1 FROM submission_receipts)
+         AND (SELECT status FROM nodes WHERE node_id='branch')='LEASED'
+         FROM nodes WHERE node_id='root'",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert!(unchanged);
+
+    // The failed write didn't consume the ID. An ID alone must also replay.
+    let mut current = plan();
+    current.as_object_mut().unwrap().remove("expected_version");
+    let result = success(execute(current.clone()).await);
+    assert_eq!(result["version"], 3);
+    assert_eq!(success(execute(current).await), result);
+    assert_eq!(api.enqueue_count(), 2);
+    pool.close().await;
+    cleanup.finish().await;
+}
+
+#[tokio::test]
+async fn receipt_failure_rolls_back_the_graph_and_retry_reuses_the_verdict() {
+    let Some((pool, cleanup)) = fixture().await else {
+        return;
+    };
+    let api = seed(&pool).await;
+    pass(&api);
+    let (service, _) = host(&pool, &api);
+    let planner = session("planner", "Planner");
+    let execute = |now| call_tool(&service, &planner, "replan_node", plan(), now);
+    sqlx::query("ALTER TABLE submission_receipts ADD CONSTRAINT reject_plan CHECK (submission_id <> 'plan-1')")
+        .execute(pool.pool()).await.unwrap();
+    let failed = execute(100.).await;
+    assert_eq!(failed["result"]["isError"], true, "{failed}");
+    let intact: bool = sqlx::query_scalar(
+        "SELECT version=1 AND replan_count=0
+         AND (SELECT status FROM nodes WHERE node_id='branch')='LEASED'
+         FROM nodes WHERE node_id='root'",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert!(intact);
+    sqlx::query("ALTER TABLE submission_receipts DROP CONSTRAINT reject_plan")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    let retried = success(execute(101.).await);
+    assert_eq!(retried["version"], 2);
+    assert_eq!(retried["replanned_at"], 101.);
+    assert_eq!(api.enqueue_count(), 1);
+    pool.close().await;
+    cleanup.finish().await;
+}

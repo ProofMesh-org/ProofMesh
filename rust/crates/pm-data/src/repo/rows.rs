@@ -18,7 +18,7 @@ pub(super) fn token_count(row: &PgRow, column: &str) -> Result<u128, DataError> 
         .parse::<u128>()
         .map_err(|_| DataError::Decode(format!("invalid token count in {column}")))
 }
-fn strings(row: &PgRow, column: &str) -> Result<Vec<String>, DataError> {
+pub(super) fn strings(row: &PgRow, column: &str) -> Result<Vec<String>, DataError> {
     serde_json::from_str(row.try_get(column)?)
         .map_err(|e| DataError::Decode(format!("{column}: {e}")))
 }
@@ -187,6 +187,8 @@ impl DecodeRow for TaskRecord {
 impl DecodeRow for NodeDetailRecord {
     fn decode(row: &PgRow) -> Result<Self, DataError> {
         Ok(Self {
+            statement: row.try_get("statement")?,
+            depends_on: strings(row, "depends_on")?,
             task_id: row.try_get("task_id")?,
             node_id: row.try_get("node_id")?,
             version: row.try_get("version")?,
@@ -204,27 +206,34 @@ impl DecodeRow for NodeSummaryRecord {
     fn decode(row: &PgRow) -> Result<Self, DataError> {
         Ok(Self {
             has_active_shared_children: row.try_get("has_active_shared_children")?,
-            task_id: row.try_get("task_id")?,
-            node_id: row.try_get("node_id")?,
-            parent_node_id: row.try_get("parent_node_id")?,
-            statement: row.try_get("statement")?,
             imports: strings(row, "imports")?,
             depends_on: strings(row, "depends_on")?,
-            version: row.try_get("version")?,
-            status: row.try_get("status")?,
-            dispatch_paused: row.try_get::<i32, _>("dispatch_paused")? != 0,
-            difficulty: row.try_get("difficulty")?,
-            min_tier: row.try_get("min_tier")?,
-            preferred_tier: row.try_get("preferred_tier")?,
-            claimed_by: row.try_get("claimed_by")?,
-            model_id: row.try_get("model_id")?,
-            model_family: row.try_get("model_family")?,
-            harness: row.try_get("harness")?,
-            lease_expires_at: row.try_get("lease_expires_at")?,
-            lease_epoch: row.try_get("lease_epoch")?,
-            seq: row.try_get("seq")?,
+            ..node_preview(row)?
         })
     }
+}
+
+pub(super) fn node_preview(row: &PgRow) -> Result<NodeSummaryRecord, DataError> {
+    Ok(NodeSummaryRecord {
+        task_id: row.try_get("task_id")?,
+        node_id: row.try_get("node_id")?,
+        parent_node_id: row.try_get("parent_node_id")?,
+        statement: row.try_get("statement")?,
+        version: row.try_get("version")?,
+        status: row.try_get("status")?,
+        dispatch_paused: row.try_get::<i32, _>("dispatch_paused")? != 0,
+        difficulty: row.try_get("difficulty")?,
+        min_tier: row.try_get("min_tier")?,
+        preferred_tier: row.try_get("preferred_tier")?,
+        claimed_by: row.try_get("claimed_by")?,
+        model_id: row.try_get("model_id")?,
+        model_family: row.try_get("model_family")?,
+        harness: row.try_get("harness")?,
+        lease_expires_at: row.try_get("lease_expires_at")?,
+        lease_epoch: row.try_get("lease_epoch")?,
+        seq: row.try_get("seq")?,
+        ..Default::default()
+    })
 }
 impl DecodeRow for DispatchTaskRow {
     fn decode(row: &PgRow) -> Result<Self, DataError> {

@@ -4,6 +4,7 @@ mod auth;
 mod cluster;
 mod contribution;
 mod external_verifier;
+mod fragment_usage;
 mod live_cache;
 mod merge;
 pub use merge::{
@@ -14,13 +15,14 @@ mod nodes;
 mod planner;
 mod projects;
 mod rows;
+mod task_tree;
 mod tasks;
 mod telemetry;
 use crate::{notify::QUEUE_NOTIFY_CHANNEL, DataError, PgPoolHandle, SystemRepository};
 pub use account::{AccountAdminRepository, SchemaMigrationRepository};
 pub use auth::{AuthRepository, MemberTokenLookup};
 pub use cluster::ClusterRepository;
-pub use external_verifier::ExternalVerifierRepository;
+pub use external_verifier::{ExternalJobRetention, ExternalVerifierRepository};
 /// Service policy evaluated against the locked node's task receipts for C/U claims.
 pub type SkeletonEligibility<'a> = dyn Fn(&SkeletonHoleReceipt) -> bool + Send + Sync + 'a;
 
@@ -30,7 +32,8 @@ use pm_domain::*;
 pub use projects::{ProjectRepository, ProjectRunnerPreflight};
 use rows::DecodeRow;
 use sqlx::{postgres::PgArguments, query::Query, PgConnection, Postgres};
-pub use tasks::{TaskCreditRow, TaskRepository};
+pub use task_tree::{TreeContext, TreeCursor, TreeNode, TreeOverview};
+pub use tasks::{TaskCatalogueRows, TaskCreditRow, TaskRepository};
 
 #[derive(Debug, Clone)]
 pub struct PgRepositories {

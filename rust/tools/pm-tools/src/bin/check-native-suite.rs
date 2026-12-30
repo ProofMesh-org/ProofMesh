@@ -1,5 +1,5 @@
 //! Run the selected Linux libtest binaries inside the read-only PG16 test container.
-use std::{path::Path, process::Command};
+use std::{collections::BTreeSet, env, path::Path, process::Command};
 
 // Minimum passes per group. New tests can join without reducing the existing floor.
 const GROUPS: &[(&str, usize)] = &[
@@ -11,6 +11,18 @@ const GROUPS: &[(&str, usize)] = &[
     ("pg_account", 7),
     ("pg_account_web", 7),
 ];
+
+fn selected_binaries() -> Vec<&'static str> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for &(group, _) in GROUPS {
+        let bin = group.split_ascii_whitespace().next().unwrap();
+        if seen.insert(bin) {
+            out.push(bin);
+        }
+    }
+    out
+}
 
 fn passed(_group: &str, floor: usize, output: &str) -> Result<(usize, usize), String> {
     let mut summaries = output
@@ -33,6 +45,20 @@ fn passed(_group: &str, floor: usize, output: &str) -> Result<(usize, usize), St
 }
 
 fn main() -> Result<(), String> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.as_slice() == ["--list-binaries"] {
+        for bin in selected_binaries() {
+            println!("{bin}");
+        }
+        return Ok(());
+    }
+    if !args.is_empty() {
+        return Err(format!(
+            "unexpected arguments {:?} (expected none or --list-binaries)",
+            args
+        ));
+    }
+
     let mut total = 0;
     let mut ignored = 0;
     for &(group, floor) in GROUPS {
@@ -87,5 +113,13 @@ mod tests {
         let ignored = "test result: ok. 8 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out";
         assert!(passed("other", 8, ignored).is_err());
         assert!(passed("probe", 8, ignored).is_err());
+    }
+
+    #[test]
+    fn lists_unique_selected_binaries_in_order() {
+        let bins = selected_binaries();
+        assert_eq!(bins.len(), 7);
+        assert_eq!(bins[0], "pg_migration_integration");
+        assert_eq!(bins[6], "pg_account_web");
     }
 }

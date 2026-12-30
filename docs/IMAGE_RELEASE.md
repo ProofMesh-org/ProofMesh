@@ -12,11 +12,11 @@
 
 ### Engine 与 Client 的发版顺序
 
-预发验收直接使用 Client PR 的候选提交；正式发布流程与全仓顺序见 [Engine 正式发布](../deploy/production/README.md)。
+预发验收使用已合入 Client dev 的独立固定提交。正式发布流程与全仓顺序见 [Engine 正式发布](../deploy/production/README.md)。
 
-1. 在 Engine 的 [发布清单](../deploy/production/release.json) 中固定已审查的 `client` 与 `web` 提交号，并在 `participant-v3.yml` 保持一致的 `proofmesh-client` checkout 提交。
+1. 在 Engine 的 [发布清单](../deploy/production/release.json) 中固定已审查的 `client` 与 `web` 提交号，正式引用须进入各自 main 历史。需要同步参与者镜像时先执行下方的候选同步。
 2. 需要预发验证时按下文启用 DEV 通道，核对公开安装包与双架构镜像，并用 [DEV 预发测试](MEMBER_ONBOARDING.md#dev-预发测试) 在预发 Host 实测设备登录、Worker 注册与草稿验证。
-3. 验收通过后再将 Engine `dev` 合入 `main`，由 [正式发布流程](../deploy/production/README.md) 统一推进镜像、Host、`v3-dist` 与 Web。
+3. 验收通过后再通过 Engine 发布 PR 进入 `main`，由 [正式发布流程](../deploy/production/README.md) 统一推进镜像、Host、`v3-dist` 与 Web。
 
 ### DEV 测试通道
 
@@ -36,13 +36,44 @@ DEV 通道默认只验收。维护者确认预发发布窗口后，可将仓库 
 
 `participant-v3` 浮动别名只指向已通过双架构验证并正式发布的稳定版 OCI 索引 digest。基础模板 `deploy/verifier/compose.yml` 始终保持固定不可变标签（例如 `participant-v3.4.0`），不包含 Watchtower，并配置 `stop_grace_period: 780s` 与 `PM_VERIFY_DRAIN_TIMEOUT_SECS: ${PM_VERIFY_DRAIN_TIMEOUT_SECS:-750}`（与 Worker 750s 有界排空严格对齐）。
 
+#### Participant 候选同步
+
+```mermaid
+flowchart TD
+  E[Engine release/v* 候选 E] --> P[只读 Client 补丁]
+  C[Client main 快照] --> P
+  P --> R[人工审核 Client PR 和真实 E2E]
+  R --> M[Client main 已审核提交]
+  M --> B[回填 Engine 正式 BOM]
+  D[独立 Client dev 引用] --> T[DEV 安装包双架构检查]
+  B --> G[Engine 发布 PR 的 BOM 与 Production 双架构门禁]
+  T --> G
+```
+
+**准备候选。** Engine 维护者先在 `release/v*` 提交候选 E，核对稳定标签、Compose、独立 Verifier 和 Goldbach 基线。若新模板尚未进入 Client main，可先在本地准备候选并推送发布分支；正式 Prepare Release 的 Compose 一致性检查仍需在回填后通过。不要从可能落后的 Engine dev 自动同步。镜像构建输入变化时按发布规则换用新的不可变标签。
+
+**生成提案。** [Participant Client patch](../.github/workflows/participant-candidate.yml) 在发布分支推送后只读比较 Client main 快照。只改 Client/Web 回填不生成新补丁。变更时下载 `participant-candidate-<E>`，仅接受当前分支最新完整 SHA 对应的构件。重复推送会取消同分支旧任务。若由默认 GitHub token 推送而未触发，或需针对另一个已审核 Client 基线生成，在干净的 Engine 候选 E 完整检出中执行以下命令。令相邻的 Client 检出指向目标基线。
+
+```sh
+python3 scripts/participant_candidate.py --engine-revision "$(git rev-parse HEAD)" \
+  --client-root ../proofmesh-client --output-dir ../candidate
+cd ../proofmesh-client
+git apply --check ../candidate/participant-candidate.patch
+git apply ../candidate/participant-candidate.patch
+git diff -- .github/workflows/ci.yml proofmesh_client/installers/compose.yml
+```
+
+**审核与回填。** 补丁未经验收，只更新 Client `participant-smoke` 的两个静态完整 SHA 和离线模板。自动流程启用前须将 [Client #80](https://github.com/ProofMesh-org/proofmesh-client/pull/80) 的通用测试及 CI 校验带入 Client main，保留 main 已有的模板及两个静态引用，不能直接覆盖为落后的 dev 版本。脚本拒绝较低镜像版本。同标签的 Verifier 与项目基线变化仍需人工审核，提案本身不能授权复用不可变镜像。维护者核对来源、基线与实际差异后开 Client PR。源码和 zipapp 的逐字节检查及本地候选镜像 E2E 不依赖稳定镜像上线。Client 审核提交进入 main 后才回填 `release.json.client`。若模板结构变化，另将对应变更合入 Client dev 并更新 DEV 引用。正式和预发 origin 沿用各自构建参数。
+
+补丁不写仓库、不接触发布凭据。候选校验失败时停止，修正后重新生成。基线变化或冲突时丢弃旧补丁。同一候选复用一个审核 PR。未发布时可关闭提案或一并还原两个引用及模板，正式回滚沿用原发布流程。
+
 #### 正式发版前 6 文件原子锁版本门禁清单
 
 在将稳定通道变更（如 `participant-v3.4.0`）从 `dev` 提升至 `main` 正式发布时，必须在**同一个发布 PR** 中原子更新并核对以下 6 处：
 
 1. `tests/cross_repo/workbenches-v1.json`：`verifier.commit` 锁定为目标 `ProofMesh-Verifier` 正式提交（40 位 SHA）。
 2. `deploy/production/release.json`：`client` 锁定为已同步 `image: ...:participant-v3.x.y` 的 `proofmesh-client` 正式提交（40 位 SHA）。
-3. `.github/workflows/participant-v3.yml`：`proofmesh-client` checkout `ref` 与 `release.json` 中的 `client` 保持一致（由 `test_participant_publish_channel_and_permissions` 强制校验）。
+3. `.github/workflows/participant-v3.yml`：`proofmesh-client` checkout `ref` 独立指向 Client dev 已包含的提交，核对 DEV 安装包中只有镜像标签变化。
 4. `deploy/verifier/release-tag`：更新为目标不可变版本标签（如 `participant-v3.4.0`）。
 5. `deploy/verifier/compose.yml`：`image` 更新为 `ghcr.io/proofmesh-org/proofmesh-verifier:participant-v3.x.y`，并与 `proofmesh-client/proofmesh_client/installers/compose.yml` 逐字节一致（由 `production.yml` 的 `cmp` 门禁强制校验）。
 6. `scripts/check_image_pull.py`：`DEFAULT_IMAGE` 同步更新为 `ghcr.io/proofmesh-org/proofmesh-verifier:participant-v3.x.y`。

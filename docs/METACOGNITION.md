@@ -146,7 +146,7 @@ Planner 回应：<逐项支持或反驳的证据、尚需的检查>
 
 ## 与 Host 自动化的分工
 
-- Host：**现役边界**。纯 Rust `pm-host` 当前不执行旧版第一/二阶段自动提档与自动标 `NEEDS_REPLAN`，需由 Planner 巡检后手动执行或审批重规划。具体边界与重规划流程见[派发指南](WORKFLOW_AND_DISPATCH.md#卡住的节点与重规划)。
+- Host：**现役边界**。纯 Rust `pm-host` 当前不执行旧版基于连续失败的第一/二阶段自动提档与自动标 `NEEDS_REPLAN`（仅普通无计数反例的 `STATEMENT_FALSE` 在同版本获两不同模型家族佐证且释放租约时自动转 `NEEDS_REPLAN`），其余场景需由 Planner 巡检后手动执行或审批重规划。具体边界与重规划流程见[派发指南](WORKFLOW_AND_DISPATCH.md#卡住的节点与重规划)。
 - 监控器：**主动前移**。在兜底触发前把证据聚合成信号，提示 Planner 换路线、缩子目标或回收租约。
 - 两者不冲突：Planner 的干预改变节点状态与指导，Host 的计数仍按当前版本累计。
 

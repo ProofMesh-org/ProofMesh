@@ -1,0 +1,44 @@
+name: Participant Client patch
+on:
+  push:
+    branches: ['release/v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: participant-candidate-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  participant-candidate:
+    if: github.repository == 'ProofMesh-org/ProofMesh'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Freeze the Client main snapshot without checking out its code
+        run: |
+          set -euo pipefail
+          repo=https://github.com/ProofMesh-org/proofmesh-client.git
+          base=$(git ls-remote --exit-code "$repo" refs/heads/main | cut -f1)
+          [[ "$base" =~ ^[0-9a-f]{40}$ ]]
+          git init --bare client-base
+          git -C client-base fetch --no-tags --depth=1 "$repo" "$base"
+          git -C client-base update-ref HEAD "$base"
+      - name: Prepare an untested proposal for review
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse "refs/remotes/origin/$GITHUB_REF_NAME")" = "$GITHUB_SHA"
+          python3 scripts/participant_candidate.py --client-root client-base \
+            --engine-revision "$GITHUB_SHA" --output-dir participant-candidate
+          cat participant-candidate/summary.txt >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: hashFiles('participant-candidate/participant-candidate.patch') != ''
+        with:
+          name: participant-candidate-${{ github.sha }}
+          path: participant-candidate/
+          if-no-files-found: error

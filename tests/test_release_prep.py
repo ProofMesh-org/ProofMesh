@@ -48,21 +48,22 @@ def _seed_release_workspace(tmp_path: Path, *, with_git_tags: tuple[str, ...] = 
 
 def test_bump_uses_max_of_workspace_and_latest_git_tag(tmp_path):
     """When dev pyproject.toml lags behind a main release tag, --bump advances past the tag."""
-    ws = _seed_release_workspace(tmp_path, with_git_tags=("v4.3.1", "v4.4.0", "verifier-image-v1-20261211.4"))
+    ws = _seed_release_workspace(tmp_path, with_git_tags=("v4.3.1", "v99.0.0", "verifier-image-v1-20261211.4"))
+    current = plan.release_version(ws)
     res = release_prep.prepare_release(ws, bump="patch", dry_run=True)
-    assert res.previous_version == "4.3.1"
-    assert res.latest_tag == "4.4.0"
-    assert res.target_version == "4.4.1"
+    assert res.previous_version == current
+    assert res.latest_tag == "99.0.0"
+    assert res.target_version == "99.0.1"
 
     # Explicit version <= latest tag must be rejected immediately.
-    with pytest.raises(ValueError, match="strictly greater than latest release tag v4.4.0"):
-        release_prep.prepare_release(ws, version="4.4.0", dry_run=True)
-    with pytest.raises(ValueError, match="strictly greater than latest release tag v4.4.0"):
-        release_prep.prepare_release(ws, version="4.3.2", dry_run=True)
+    with pytest.raises(ValueError, match="strictly greater than latest release tag v99.0.0"):
+        release_prep.prepare_release(ws, version="99.0.0", dry_run=True)
+    with pytest.raises(ValueError, match="strictly greater than latest release tag v99.0.0"):
+        release_prep.prepare_release(ws, version="98.9.9", dry_run=True)
 
 
 def test_dry_run_validates_with_plan_without_modifying_files(tmp_path):
-    ws = _seed_release_workspace(tmp_path, with_git_tags=("v4.4.0",))
+    ws = _seed_release_workspace(tmp_path, with_git_tags=("v99.0.0",))
     before = {rel: (ws / rel).read_bytes() for rel in release_prep.MANAGED_FILES}
 
     new_client = "a" * 40
@@ -74,12 +75,12 @@ def test_dry_run_validates_with_plan_without_modifying_files(tmp_path):
         client_sha=new_client,
         web_sha=new_web,
         verifier_sha=new_verifier,
-        participant_tag="participant-v3.6.0",
+        participant_tag="participant-v3.99.0",
         dry_run=True,
     )
 
     assert res.dry_run is True
-    assert res.target_version == "4.5.0"
+    assert res.target_version == "99.1.0"
     assert set(res.changed_components) == {"engine", "client", "web", "verifier", "participant_tag"}
     assert len(res.updated_files) == len(release_prep.MANAGED_FILES)
     # Zero workspace mutations in dry-run mode.
@@ -88,17 +89,17 @@ def test_dry_run_validates_with_plan_without_modifying_files(tmp_path):
 
 
 def test_apply_syncs_all_managed_files_and_passes_plan_and_cargo_lock(tmp_path):
-    ws = _seed_release_workspace(tmp_path, with_git_tags=("v4.4.0",))
+    ws = _seed_release_workspace(tmp_path, with_git_tags=("v99.0.0",))
     dev_pin_before = plan.dev_client_pin(ws)
     new_client = "1" * 40
     new_web = "2" * 40
     new_verifier = "3" * 40
-    new_tag = "participant-v3.6.1"
+    new_tag = "participant-v3.99.1"
 
     res = release_prep.prepare_release(
         ws,
-        version="4.4.1",
-        recommended_client_version="4.3.0",
+        version="99.0.1",
+        recommended_client_version="99.0.0",
         client_sha=new_client,
         web_sha=new_web,
         verifier_sha=new_verifier,
@@ -107,7 +108,7 @@ def test_apply_syncs_all_managed_files_and_passes_plan_and_cargo_lock(tmp_path):
     )
 
     assert res.dry_run is False
-    assert plan.release_version(ws) == "4.4.1"
+    assert plan.release_version(ws) == "99.0.1"
     resolved = plan.plan(ws)
     assert plan.dev_client_pin(ws) == dev_pin_before
     assert resolved == {
@@ -116,12 +117,14 @@ def test_apply_syncs_all_managed_files_and_passes_plan_and_cargo_lock(tmp_path):
         "verifier": new_verifier,
         "image": f"ghcr.io/proofmesh-org/proofmesh-verifier:{new_tag}",
     }
-    release_prep.check_cargo_lock(ws, "4.4.1")
+    release_prep.check_cargo_lock(ws, "99.0.1")
 
-    # Verify RECOMMENDED_CLIENT_VERSION was updated and workbenches-v1.json kept LF endings.
+    # Verify RECOMMENDED_CLIENT_VERSION and check_image_pull.py were updated and workbenches-v1.json kept LF endings.
     lib_rs = (ws / "rust/crates/pm-domain/src/lib.rs").read_text(encoding="utf-8")
-    assert 'pub const HOST_VERSION: &str = "4.4.1";' in lib_rs
-    assert 'pub const RECOMMENDED_CLIENT_VERSION: &str = "4.3.0";' in lib_rs
+    assert 'pub const HOST_VERSION: &str = "99.0.1";' in lib_rs
+    assert 'pub const RECOMMENDED_CLIENT_VERSION: &str = "99.0.0";' in lib_rs
+    check_pull = (ws / "scripts/check_image_pull.py").read_text(encoding="utf-8")
+    assert f'DEFAULT_IMAGE = "ghcr.io/proofmesh-org/proofmesh-verifier:{new_tag}"' in check_pull
     assert b"\r\n" not in (ws / "tests/cross_repo/workbenches-v1.json").read_bytes()
 
     # Third-party crate versions in Cargo.lock must not be corrupted.
@@ -131,16 +134,17 @@ def test_apply_syncs_all_managed_files_and_passes_plan_and_cargo_lock(tmp_path):
 
 def test_cargo_lock_drift_is_detected(tmp_path):
     ws = _seed_release_workspace(tmp_path)
-    release_prep.check_cargo_lock(ws, "4.3.1")
+    current = plan.release_version(ws)
+    release_prep.check_cargo_lock(ws, current)
     lock_path = ws / "rust/Cargo.lock"
     corrupted = lock_path.read_text(encoding="utf-8").replace(
-        'name = "pm-host"\nversion = "4.3.1"',
-        'name = "pm-host"\nversion = "4.3.0"',
+        f'name = "pm-host"\nversion = "{current}"',
+        'name = "pm-host"\nversion = "0.0.1"',
         1,
     )
     lock_path.write_text(corrupted, encoding="utf-8")
-    with pytest.raises(ValueError, match="pm-host=4.3.0"):
-        release_prep.check_cargo_lock(ws, "4.3.1")
+    with pytest.raises(ValueError, match="pm-host=0.0.1"):
+        release_prep.check_cargo_lock(ws, current)
 
 
 def test_network_sync_ancestry_and_compose_parity_guards(tmp_path):
@@ -148,7 +152,11 @@ def test_network_sync_ancestry_and_compose_parity_guards(tmp_path):
     new_client = "4" * 40
     new_web = "5" * 40
     new_verifier = "6" * 40
-    compose_raw = (ws / "deploy/verifier/compose.yml").read_bytes()
+    new_tag = "participant-v3.99.0"
+    compose_raw = release_prep._update_compose_text(
+        (ws / "deploy/verifier/compose.yml").read_text(encoding="utf-8"),
+        new_tag,
+    ).encode("utf-8")
 
     def fake_gh(endpoint: str):
         if endpoint == "repos/ProofMesh-org/proofmesh-client/commits/main":
@@ -163,12 +171,27 @@ def test_network_sync_ancestry_and_compose_parity_guards(tmp_path):
             return {"content": base64.b64encode(compose_raw).decode("ascii")}
         raise AssertionError(f"unexpected endpoint: {endpoint}")
 
+    # Changing verifier pin without bumping participant-tag must fail closed.
+    with pytest.raises(ValueError, match="Bump --participant-tag"):
+        release_prep.prepare_release(
+            ws,
+            bump="patch",
+            sync_client=True,
+            sync_web=True,
+            sync_verifier=True,
+            verify_ancestry=True,
+            check_compose_parity=True,
+            dry_run=True,
+            gh_api=fake_gh,
+        )
+
     res = release_prep.prepare_release(
         ws,
         bump="patch",
         sync_client=True,
         sync_web=True,
         sync_verifier=True,
+        participant_tag=new_tag,
         verify_ancestry=True,
         check_compose_parity=True,
         dry_run=True,
@@ -177,6 +200,7 @@ def test_network_sync_ancestry_and_compose_parity_guards(tmp_path):
     assert res.target.client == new_client
     assert res.target.web == new_web
     assert res.target.verifier == new_verifier
+    assert res.target.participant_tag == new_tag
     assert res.ancestry_verified is True
     assert res.compose_parity_verified is True
 
@@ -252,7 +276,7 @@ def test_release_prep_workflow_security_and_contract():
 
 
 def test_cli_main_check_only_and_json_summary_outputs(tmp_path):
-    ws = _seed_release_workspace(tmp_path, with_git_tags=("v4.4.0",))
+    ws = _seed_release_workspace(tmp_path, with_git_tags=("v99.0.0",))
     assert release_prep.main(["--root", str(ws), "--check-only"]) == 0
 
     summary_path = tmp_path / "out/summary.md"
@@ -266,9 +290,9 @@ def test_cli_main_check_only_and_json_summary_outputs(tmp_path):
     ])
     assert rc == 0
     payload = json.loads(json_path.read_text(encoding="utf-8"))
-    assert payload["target_version"] == "4.4.1"
+    assert payload["target_version"] == "99.0.1"
     assert payload["dry_run"] is True
-    assert "ProofMesh Release v4.4.1" in summary_path.read_text(encoding="utf-8")
+    assert "ProofMesh Release v99.0.1" in summary_path.read_text(encoding="utf-8")
 
 
 def test_default_gh_api_retries_transient_failure(monkeypatch):

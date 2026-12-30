@@ -24,19 +24,23 @@ cargo build --locked --manifest-path rust/Cargo.toml --message-format=json \
         install -m755 "$binary" "$stage/$target"
     done
 
+mapfile -t native_binaries < <("$stage/check-native-suite" --list-binaries)
+test_args=()
+wanted=$'\n'
+for bin in "${native_binaries[@]}"; do
+    test_args+=(--test "$bin")
+    wanted+="${bin}"$'\n'
+done
+
 cargo test --no-run --locked --manifest-path rust/Cargo.toml --message-format=json \
-    -p pm-data -p pm-service \
-    --test pg_migration_integration --test pg_integration --test pg_projects \
-    --test pg_account_admin_integration --test pg_queue_integration \
-    --test pg_account --test pg_account_web |
+    -p pm-data -p pm-service "${test_args[@]}" |
     jq -r 'if .reason == "compiler-message" then .message.rendered | stderr | empty
            elif .reason == "compiler-artifact" and .executable and .profile.test then
              [.target.name, .executable] | @tsv else empty end' |
     while IFS=$'\t' read -r target binary; do
-        case "$target" in
-            pg_migration_integration|pg_integration|pg_projects|pg_account_admin_integration|pg_queue_integration|pg_account|pg_account_web)
-                install -m755 "$binary" "$stage/$target" ;;
-        esac
+        if [[ "$wanted" == *$'\n'"$target"$'\n'* ]]; then
+            install -m755 "$binary" "$stage/$target"
+        fi
     done
 
 "$runtime" run --rm --network="container:$PG_CONTAINER_ID" --read-only \

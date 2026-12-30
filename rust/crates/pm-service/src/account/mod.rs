@@ -320,6 +320,14 @@ impl<R: AccountAdminRepository> ProverInstanceService<R> {
             max_instances: PROVER_MAX_INSTANCES,
             lease_limit: self.lease_limit,
             active_leases: raw.active_leases.len(),
+            solving_count: raw
+                .active_leases
+                .len()
+                .saturating_sub(raw.verifying.iter().filter(|v| v.quota_occupied).count()),
+            verifying_count: raw.verifying.len(),
+            remaining_leases: (self.lease_limit.max(0) as usize)
+                .saturating_sub(raw.active_leases.len()),
+            verifying: raw.verifying,
             agents,
             online_count: activity.then_some(online_count),
             solved_hour: activity.then_some(solved_total),

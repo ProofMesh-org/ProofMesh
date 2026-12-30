@@ -1,0 +1,4 @@
+[submodule "tools/pm-verify"]
+	path = tools/pm-verify
+	url = https://github.com/ProofMesh-org/pm-verify.git
+	branch = main

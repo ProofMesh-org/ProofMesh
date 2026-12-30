@@ -205,12 +205,18 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
             }),
         ),
         "manage_lease" => (
-            "Manage proof node leases: renew a lease (action='renew', requires node_id), inspect a node's lease status (action='status', requires node_id), or list the authenticated member's active leases (action='list'; supply member_id only for an unbound host session).",
+            "Renew or inspect a node lease (renew/status with node_id), or list active leases (list). For an acknowledged final proof use release_after_submit with job_id when can_release_after_submit is true. This frees capacity and keeps the node locked. When enabled, request_preemption and execute_preemption require node_id and the same Prover agent. Supply current model_id and harness on both calls. Both check claim_node eligibility (omitted model uses U). Execute within [grace_until, claim_until] to start the new lease with the supplied attribution and budgets.",
             &["action"],
             json!({
-                "action":{"type":"string","enum":["renew","status","list"]},
+                "action":{"type":"string","enum":["renew","status","list","release_after_submit","request_preemption","execute_preemption"]},
+                "job_id":nonempty(),
                 "node_id":nonempty(), "agent_id":nonempty(), "lease_epoch":epoch(),
                 "lease_ttl_seconds":lease_duration(), "member_id":nonempty(),
+                "available_minutes":{"type":"integer","minimum":1,"maximum":10080},
+                "max_verify_attempts":{"type":"integer","minimum":1,"maximum":10000},
+                "model_id":model_id(), "model_family":{"type":"string","maxLength":96},
+                "harness":{"type":"string","maxLength":64},
+                "harness_version":{"type":"string","maxLength":64},
             }),
         ),
         "submit_proof" => (
@@ -218,6 +224,8 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
             &["node_id","proof_body"],
             json!({
                 "mode":{"type":"string","enum":["final","draft"],"default":"final"},
+                "auto_narrow_init":{"type":"boolean","default":false,
+                    "description":"Draft only, omit imports. Try implicit Init for simple inherited Mathlib proofs. Check import_hint and the draft result. No automatic retry. Use imports: [] explicitly to repeat an Init-only check."},
                 "node_id":nonempty(), "proof_body":proof(), "helpers":helpers(),
                 "imports":modules(), "agent_id":nonempty(), "lease_epoch":epoch(),
                 "submission_id":submission_id(),
@@ -316,7 +324,7 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
             }),
         ),
         "list_work" => (
-            "List open proof nodes and handoff information for a known task. Without a task ID, use claim_node with model_id and harness and omit node_id to auto-claim.",
+            "List open proof nodes, handoffs and advisory Lean submission_capacity for a known task. The single-file threshold does not block node submissions. Without a task ID, use claim_node with model_id and harness and omit node_id to auto-claim.",
             &["view","task_id"],
             json!({
                 "view":{"type":"string","enum":["open_nodes"]},
@@ -334,6 +342,16 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
                 "limit":{"type":"integer","minimum":1,"maximum":200,"default":50},
                 "offset":{"type":"integer","minimum":0,"default":0},
                 "include_pruned":{"type":"boolean","default":false},
+                "capacity_preview":{
+                    "type":"object","additionalProperties":false,
+                    "description":"Overview only. Pass {} for a page of active subtree costs without source. Supply node_id for dependencies and affected verified nodes. To project a replacement, include glue_proof_bytes and the UTF-8 lengths of helpers and all new child statements. Read-only, no verifier call.",
+                    "properties":{
+                        "keep_children":retained_ids(),
+                        "glue_proof_bytes":{"type":"integer","minimum":0,"maximum":u32::MAX},
+                        "glue_helpers_bytes":{"type":"integer","minimum":0,"maximum":u32::MAX},
+                        "new_child_statement_bytes":{"type":"integer","minimum":0,"maximum":u32::MAX}
+                    }
+                },
                 "since_change":{"type":"integer","minimum":0},
                 "version":positive_id(),
                 "failure_class":{"type":"string","enum":FAILURE_CLASSES},
@@ -428,7 +446,7 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
             child["properties"]["hypothesis_changes"] = strings();
             child["properties"]["planner_guidance"] = json!({"type":"string","maxLength":4096});
             (
-                "Replan workflow: propose replacement glue and rationale (action='propose'), list a task's replan proposals (action='list'), or execute a planner replan to reopen a node and prune descendants (action='execute', default when action is omitted; requires node_id). For a bare reset only, supply operation_id and expected_version. Reuse the same ID and arguments on retry. Before execution, apply the Reflector self-check and identify the new mathematical step. Do not prune to bypass a rejection.",
+                "Replan workflow: propose replacement glue and rationale (action='propose'), list a task's replan proposals (action='list'), or execute a planner replan to reopen a node and prune descendants (action='execute', default when action is omitted; requires node_id). For both bare resets and structured execution, supply operation_id for replay and expected_version to reject stale writes. Both are optional. Retry with the same ID and arguments. Before execution, apply the Reflector self-check and identify the new mathematical step. Do not prune to bypass a rejection.",
                 &[],
                 json!({
                     "action":{"type":"string","enum":["propose","list","execute"],"default":"execute"},

@@ -12,11 +12,13 @@ on:
     paths:
       - '.github/workflows/production-health.yml'
       - 'scripts/check_production_health.py'
+      - 'scripts/validate_production_origin.sh'
       - 'tests/test_production_health.py'
   pull_request:
     paths:
       - '.github/workflows/production-health.yml'
       - 'scripts/check_production_health.py'
+      - 'scripts/validate_production_origin.sh'
       - 'tests/test_production_health.py'
 
 permissions:
@@ -48,8 +50,10 @@ jobs:
         if: github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
+          PROOFMESH_PRODUCTION_ORIGIN: ${{ vars.PROOFMESH_PRODUCTION_ORIGIN }}
         run: |
           set -euo pipefail
+          bash scripts/validate_production_origin.sh
           python -B scripts/check_production_health.py 2>&1 | tee "$RUNNER_TEMP/health.txt"
       - name: Record probe results
         if: always() && github.event_name != 'pull_request'

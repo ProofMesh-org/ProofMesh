@@ -118,7 +118,7 @@ pub(super) async fn force_release_node_session_tx(
     .map_err(map_sqlx)?;
     sqlx::query(
         "UPDATE nodes SET status = 'OPEN', lease_released_at = LEAST(lease_expires_at, $2),
-         claimed_by = NULL, lease_expires_at = NULL, \
+         claimed_by = NULL, lease_started_at = NULL, lease_expires_at = NULL, \
          initial_activity_deadline_at = NULL, session_deadline_at = NULL, \
          max_verify_attempts = NULL, token_budget = NULL, verify_attempts_used = 0 \
          WHERE node_id = $1",

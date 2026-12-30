@@ -57,7 +57,11 @@ const TASK: &str = r#"
 "#;
 
 const NODES: &str = r#"
- SELECT n.node_id, n.seq, n.parent_node_id IS NULL AS root, n.statement,
+ SELECT n.node_id, n.seq, n.version, n.lease_epoch, n.parent_node_id IS NULL AS root, n.statement,
+    (SELECT max(v.run_id) FROM verifications v WHERE v.node_id=n.node_id
+       AND v.lease_epoch=n.lease_epoch AND v.backend='lean' AND v.ok=1 AND v.guard_ok=1
+       AND v.compiler_checked=1 AND v.counts_toward_job_outcome=1
+       AND v.tier=CASE WHEN n.status='VERIFIED' THEN 'L1' ELSE 'GLUE' END) AS verification_run,
     CASE WHEN jsonb_typeof(pm_json_extract_jsonb(n.imports, '$')) = 'array'
          THEN pm_json_extract_jsonb(n.imports, '$') ELSE '[]'::jsonb END AS imports,
     CASE WHEN jsonb_typeof(pm_json_extract_jsonb(n.depends_on, '$')) = 'array'
@@ -76,7 +80,7 @@ const NODES: &str = r#"
  FROM nodes n WHERE n.task_id=$1 AND n.status<>'PRUNED' ORDER BY n.seq
 "#;
 
-async fn load_task(
+pub(super) async fn load_task(
     tx: &mut PgConnection,
     task_id: &str,
     merge_version: i32,
@@ -99,7 +103,10 @@ async fn load_task(
             Ok(MergeNode {
                 id: n.try_get("node_id")?,
                 seq: n.try_get("seq")?,
+                version: n.try_get("version")?,
+                lease_epoch: n.try_get("lease_epoch")?,
                 root: n.try_get("root")?,
+                verification_run: n.try_get("verification_run")?,
                 statement: n.try_get("statement")?,
                 imports: n.try_get::<Json<Vec<String>>, _>("imports")?.0,
                 deps: n.try_get::<Json<Vec<String>>, _>("deps")?.0,
@@ -152,7 +159,7 @@ impl PgRepositories {
                     let promoted = self.promote_task_to_multi_file(cursor, version).await?;
                     tracing::info!(
                         task_id = %cursor, merge_version = version, promoted, %error,
-                        "task exceeded single-file read budget; promoted to multi_file merge mode"
+                        "task exceeded single-file read budget; evaluated multi_file promotion"
                     );
                     return Ok(None);
                 }

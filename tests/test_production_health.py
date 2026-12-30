@@ -2,6 +2,8 @@
 import hashlib
 import io
 import json
+from pathlib import Path
+import shutil
 import subprocess
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -14,8 +16,53 @@ def encoded(obj):
     return json.dumps(obj).encode()
 
 
+@unittest.skipUnless(shutil.which("jq"), "jq is required for the offline traffic report")
+class TrafficReportTests(unittest.TestCase):
+    def report(self, *rows):
+        script = Path(__file__).resolve().parents[1] / "deploy" / "mcp-traffic.jq"
+        lines = "\n".join(row if isinstance(row, str) else json.dumps(row) for row in rows)
+        result = subprocess.run(
+            ["jq", "-Rn", "-f", str(script)], input=lines, text=True,
+            capture_output=True, check=True, timeout=10,
+        )
+        self.assertNotIn("private-marker", result.stdout + result.stderr)
+        return json.loads(result.stdout)
+
+    def test_count_only_successful_post_bodies_for_compression_ratios(self):
+        row = dict(pm_route="mcp", pm_method="POST", pm_accept="gzip",
+                   pm_encoding="", status=200, size=80)
+        report = self.report(
+            row, dict(row, pm_encoding="gzip", size=20),
+            dict(row, pm_accept="identity", size=100),
+            dict(row, pm_encoding="private-marker", pm_accept="private-marker", size=50),
+            dict(row, status=429), dict(row, status=304, size=0), dict(row, size=0),
+            dict(row, pm_method="other"), dict(row, pm_route="tasks"),
+            {"pm_route": "mcp", "pm_encoding": "", "size": 90, "status": 200},
+            dict(row, size=-1), dict(row, status="private-marker"), '{"private-marker":',
+        )
+        self.assertEqual(report["post"], {"requests": 7, "bytes": 330})
+        self.assertEqual(report["success_body"], {"requests": 4, "bytes": 250})
+        self.assertEqual(report["unencoded_request_pct"], 50)
+        self.assertEqual(report["unencoded_byte_pct"], 72)
+        self.assertEqual(report["unknown_encoding"], {"requests": 1, "bytes": 50})
+        self.assertEqual(report["by_accept"]["gzip"]["unencoded"]["bytes"], 80)
+        self.assertEqual(report["by_accept"]["identity"]["success_body"]["requests"], 1)
+        self.assertEqual(report["by_accept"]["unknown"]["success_body"]["bytes"], 50)
+        self.assertEqual(report["invalid_lines"], 3)
+        for key in ("unknown_method", "other_method", "not_modified", "rate_limited"):
+            self.assertEqual(report[key], 1, key)
+
+    def test_no_samples_does_not_claim_zero_unencoded_traffic(self):
+        report = self.report()
+        self.assertIsNone(report["unencoded_request_pct"])
+        self.assertIsNone(report["unencoded_byte_pct"])
+
+
 class HealthTests(unittest.TestCase):
     def setUp(self):
+        origin = patch.dict('os.environ', {'PROOFMESH_PRODUCTION_ORIGIN': 'https://production.example.invalid'})
+        origin.start()
+        self.addCleanup(origin.stop)
         self.receipt = {
             "version": "4.4.0", "engine": "a" * 40, "client_version": "4.2.1",
             "channel": "b" * 40, "web_sha256": "c" * 64,
@@ -70,6 +117,19 @@ class HealthTests(unittest.TestCase):
                 redirect_stdout(output), redirect_stderr(output):
             self.assertEqual(health.main(), expected, output.getvalue())
         return output.getvalue()
+
+    def test_origin_receipt_enforces_bootstrap_channel(self):
+        self.receipt['production_origin'] = 'https://production.example.invalid'
+        for channel in ("stable", "dev"):
+            data = encoded({"commit": self.commit, "installer_origin": self.receipt["production_origin"],
+                            "installer_channel": channel})
+            self.responses["/api/web/bootstrap"] = (200, "application/json", data)
+            if channel == "stable":
+                self.run_check(0)
+            else:
+                self.assertIn("stable installer channel", self.run_check())
+        with patch.dict('os.environ', {'PROOFMESH_PRODUCTION_ORIGIN': ''}):
+            self.assertIn('PROOFMESH_PRODUCTION_ORIGIN', self.run_check())
 
     def test_healthy_release_independent_of_main(self):
         self.assertNotIn("warning", self.run_check(0))
@@ -151,7 +211,7 @@ class HealthTests(unittest.TestCase):
             response.read.return_value = b"private"
             with self.assertRaises(health.HealthError):
                 health.get("/")
-            connect.assert_called_once_with("proofmesh.goldbach.tech", timeout=20)
+            connect.assert_called_once_with("production.example.invalid", timeout=20)
             conn.request.assert_called_once_with("GET", "/", headers={"Accept-Encoding": "gzip"})
             response.status = 503
             with self.assertRaises(health.HealthError):
@@ -200,7 +260,7 @@ class HealthTests(unittest.TestCase):
             status, mime, request_id, data = health.post_json(health.RETIRED_HEARTBEAT, b"{}")
             self.assertEqual((status, mime, request_id), (404, "application/json", "pm-abc-1"))
             self.assertEqual(json.loads(data), {"error": "route_retired"})
-            connect.assert_called_once_with("proofmesh.goldbach.tech", timeout=20)
+            connect.assert_called_once_with("production.example.invalid", timeout=20)
             conn.request.assert_called_once_with(
                 "POST",
                 health.RETIRED_HEARTBEAT,

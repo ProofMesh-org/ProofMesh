@@ -59,13 +59,15 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: rust -> target
-      - name: Rebuild and compare the PostgreSQL schema bundle twice
+      - name: Verify deterministic PostgreSQL schema bundle and release manifest generation
         run: |
           cargo build --manifest-path rust/Cargo.toml --locked -p pm-schema-bundle
           rust/target/debug/pm-schema-bundle > "$RUNNER_TEMP/schema-first.json"
           rust/target/debug/pm-schema-bundle > "$RUNNER_TEMP/schema-second.json"
           cmp "$RUNNER_TEMP/schema-first.json" "$RUNNER_TEMP/schema-second.json"
-          cmp "$RUNNER_TEMP/schema-first.json" rust/crates/pm-data/src/schema_bundle.json
+          rust/target/debug/pm-schema-bundle --manifest > "$RUNNER_TEMP/manifest-first.json"
+          rust/target/debug/pm-schema-bundle --manifest > "$RUNNER_TEMP/manifest-second.json"
+          cmp "$RUNNER_TEMP/manifest-first.json" "$RUNNER_TEMP/manifest-second.json"
       - name: Enforce 3-layer crate and import boundaries
         run: |
           cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-rust-layers

@@ -204,7 +204,13 @@ def test_participant_publish_channel_and_permissions():
     assert workflow["permissions"] == {"contents": "read"}
     client = next(step for step in workflow["jobs"]["test"]["steps"]
                   if step.get("with", {}).get("repository") == "ProofMesh-org/proofmesh-client")
-    assert re.fullmatch(r"[0-9a-f]{40}", client["with"]["ref"])
+    assert client["with"]["path"] == "stable-client"
+    assert client["with"]["ref"] == json.loads((root / "deploy/production/release.json").read_text())["client"]
+    dev_client = next(step for step in workflow["jobs"]["test"]["steps"]
+                      if step.get("with", {}).get("path") == "client")
+    assert dev_client["with"]["repository"] == "ProofMesh-org/proofmesh-client"
+    assert re.fullmatch(r"[0-9a-f]{40}", dev_client["with"]["ref"])
+    assert dev_client["with"]["persist-credentials"] == "false"
     exercise = next(step for step in workflow["jobs"]["test"]["steps"]
                     if step.get("name") == "Exercise the DEV installer against the same candidate")
     assert "scripts/check_dev_compose.py" in exercise["run"]

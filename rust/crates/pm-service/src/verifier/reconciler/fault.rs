@@ -29,7 +29,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
     ) -> Result<PublicVerificationJobRecord, DomainError> {
         let result = environment_fault(
             &job,
-            "proof status unavailable and original lease no longer active",
+            "proof status unavailable after reconciliation or submission superseded",
         );
         let current = self
             .repo
@@ -40,7 +40,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         Ok(current.to_public())
     }
 
-    async fn complete_mcp_fault(
+    pub(super) async fn complete_mcp_fault(
         &self,
         job: ExternalVerificationJobRecord,
         result_json: &str,

@@ -7,6 +7,41 @@ use pm_domain::{
 };
 
 impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
+    // Once the lease is frozen or closed only an identical final can
+    // replay. Even a retryable verdict requires a new lease to resubmit.
+    pub(super) async fn frozen_implicit_proof(
+        &self,
+        input: &super::McpProofDispatchInput,
+        epoch: i32,
+    ) -> Result<ExternalVerificationJobRecord, DomainError> {
+        let job = self
+            .repo
+            .find_external_job_by_key(
+                &input.operation,
+                &input.member_id,
+                &input.agent_id,
+                &input.node_id,
+                epoch,
+                &format!("auto_{}", &input.request_digest[..24]),
+            )
+            .await
+            .map_err(DataError::into_domain)?
+            .ok_or_else(|| {
+                DomainError::Conflict("stale or inactive lease for submit_proof".into())
+            })?;
+        if !super::caller_can_read_job(input, &job) {
+            return Err(DomainError::Forbidden(
+                "verification job belongs to another member or session".into(),
+            ));
+        }
+        if job.request_digest != input.request_digest {
+            return Err(DomainError::Conflict(
+                "submission_id already used with different payload".into(),
+            ));
+        }
+        Ok(job)
+    }
+
     /// A failed job has exactly one successor key, even across Host restarts.
     /// Concurrent callers racing to claim it meet at the existing node lock
     /// and unique submission key. Only the reservation winner enqueues.

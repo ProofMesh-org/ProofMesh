@@ -22,8 +22,8 @@ pub(super) async fn prover_snapshot_raw(
     }
     let prefix = format!("{member_id}:");
     let lease_rows = sqlx::query(
-        "SELECT claimed_by, node_id FROM nodes \
-             WHERE status = 'LEASED' AND lease_expires_at > $1 \
+        "SELECT claimed_by, node_id, job_id IS NOT NULL AS verifying, released FROM proof_quota \
+             WHERE quota_until > $1 \
                AND (claimed_by = $2 OR strpos(claimed_by, $3) = 1)",
     )
     .bind(now)
@@ -31,15 +31,25 @@ pub(super) async fn prover_snapshot_raw(
     .bind(&prefix)
     .fetch_all(&mut *tx)
     .await?;
-    let active_leases = lease_rows
-        .iter()
-        .map(|r| {
-            Ok(ProverLeaseEntry {
-                claimed_by: r.try_get("claimed_by")?,
-                node_id: r.try_get("node_id")?,
-            })
-        })
-        .collect::<Result<Vec<_>, DataError>>()?;
+    let mut active_leases = Vec::new();
+    let mut verifying = Vec::new();
+    for row in lease_rows {
+        let entry = ProverLeaseEntry {
+            claimed_by: row.try_get("claimed_by")?,
+            node_id: row.try_get("node_id")?,
+        };
+        let occupied = !row.try_get::<bool, _>("released")?;
+        if row.try_get("verifying")? {
+            verifying.push(ProverVerificationEntry {
+                claimed_by: entry.claimed_by.clone(),
+                node_id: entry.node_id.clone(),
+                quota_occupied: occupied,
+            });
+        }
+        if occupied {
+            active_leases.push(entry);
+        }
+    }
     let mut solved_last_hour = BTreeMap::new();
     if activity {
         let solved_rows = sqlx::query(
@@ -64,6 +74,7 @@ pub(super) async fn prover_snapshot_raw(
     Ok(ProverSnapshotRaw {
         instances,
         active_leases,
+        verifying,
         solved_last_hour,
     })
 }
@@ -264,19 +275,20 @@ pub(super) async fn prover_pulse(
     };
     let enabled = row.try_get::<i32, _>("enabled")? != 0;
     let agent_id: String = row.try_get("agent_id")?;
+    let checked_at = crate::repo::nodes::member_quota::lease_now(&mut tx, now).await?;
     let held: Option<String> = sqlx::query(
-        "SELECT node_id FROM nodes \
-             WHERE status = 'LEASED' AND claimed_by = $1 AND lease_expires_at > $2 LIMIT 1",
+        "SELECT node_id FROM proof_quota \
+             WHERE NOT released AND claimed_by = $1 AND quota_until > $2 LIMIT 1",
     )
     .bind(&agent_id)
-    .bind(now)
+    .bind(checked_at)
     .fetch_optional(&mut *tx)
     .await?
     .map(|r| r.try_get("node_id"))
     .transpose()?;
     let stop = disconnect || (!enabled && held.is_none());
     if stop {
-        release_prover_agent_tx(&mut tx, &agent_id, now).await?;
+        release_prover_agent_tx(&mut tx, &agent_id, checked_at).await?;
         sqlx::query(
             "UPDATE prover_instances SET session_hash = NULL, issuer_hash = NULL \
                  WHERE session_hash = $1",

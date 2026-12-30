@@ -157,9 +157,9 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "cc"
-version = "1.14.0"
+version = "1.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e2c83b047f9bcb5587644e37662f4d130495e397921920a78a9f7508bb9f9fc9"
+checksum = "6bcc41d6ea6a5a81790848dd0b869637a838ca83a3947105d9d9e415cb25f915"
 dependencies = [
  "find-msvc-tools",
  "shlex",
@@ -314,7 +314,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1073,7 +1073,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "pm-bench"
-version = "4.3.1"
+version = "4.7.0"
 dependencies = [
  "reqwest",
  "serde_json",
@@ -1082,11 +1082,12 @@ dependencies = [
 
 [[package]]
 name = "pm-data"
-version = "4.3.1"
+version = "4.7.0"
 dependencies = [
  "async-trait",
  "log",
  "pm-domain",
+ "pm-schema-bundle",
  "serde",
  "serde_json",
  "sha2",
@@ -1098,7 +1099,7 @@ dependencies = [
 
 [[package]]
 name = "pm-domain"
-version = "4.3.1"
+version = "4.7.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1108,7 +1109,7 @@ dependencies = [
 
 [[package]]
 name = "pm-host"
-version = "4.3.1"
+version = "4.7.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -1131,7 +1132,7 @@ dependencies = [
 
 [[package]]
 name = "pm-router"
-version = "4.3.1"
+version = "4.7.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -1148,7 +1149,7 @@ dependencies = [
 
 [[package]]
 name = "pm-schema-bundle"
-version = "4.3.1"
+version = "4.7.0"
 dependencies = [
  "pm-domain",
  "serde",
@@ -1158,7 +1159,7 @@ dependencies = [
 
 [[package]]
 name = "pm-service"
-version = "4.3.1"
+version = "4.7.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1179,7 +1180,7 @@ dependencies = [
 
 [[package]]
 name = "pm-tools"
-version = "4.3.1"
+version = "4.7.0"
 dependencies = [
  "getrandom 0.2.17",
  "hex",
@@ -1280,7 +1281,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1493,7 +1494,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1990,7 +1991,7 @@ dependencies = [
  "getrandom 0.4.4",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

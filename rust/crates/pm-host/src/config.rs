@@ -83,6 +83,9 @@ pub(crate) const DEFAULT_L1_SANDBOX: &str = "remote";
 pub(crate) const DEFAULT_BACKEND: &str = "lean";
 pub(crate) const DEFAULT_RECLAIM_INTERVAL_SECS: u64 = 5;
 pub(crate) const DEFAULT_MCP_LEASE_TTL_SECS: u64 = 1800;
+pub(crate) const DEFAULT_LEASE_PREEMPTION_HOLD_THRESHOLD_SECS: u64 = 3600;
+pub(crate) const DEFAULT_LEASE_PREEMPTION_GRACE_SECS: u64 = 1800;
+pub(crate) const DEFAULT_LEASE_PREEMPTION_CLAIM_WINDOW_SECS: u64 = 1800;
 
 /// A static member credential declared on the command line/environment.
 ///
@@ -160,9 +163,14 @@ pub struct HostConfig {
     pub background_lock_file: Option<PathBuf>,
     pub mcp_lease_ttl: Duration,
     pub lease_reclaim_cooldown_secs: u32,
+    pub lease_preemption_enabled: bool,
+    pub lease_preemption_hold_threshold_secs: u64,
+    pub lease_preemption_grace_secs: u64,
+    pub lease_preemption_claim_window_secs: u64,
     pub dispatch_guard_ttl: Option<Duration>,
     pub max_active_leases_per_member: Option<i64>,
     pub max_active_leases_per_planner: Option<i64>,
+    pub release_after_submit: bool,
     pub planner_can_create_tasks: bool,
     pub external_verifier: Option<ExternalVerifierConfig>,
     pub delivery_verifiers: Vec<(String, ExternalVerifierConfig)>,
@@ -453,29 +461,6 @@ impl HostConfig {
             }
             None => DEFAULT_RECLAIM_INTERVAL_SECS,
         };
-        for retired_var in [
-            "PROOFMESH_RUST_PATROL_INTERVAL_SECS",
-            "PROOFMESH_IMPORT_SIGNATURE_INDEX",
-            "PROOFMESH_TOOLKIT_CATALOG",
-            "PROOFMESH_VERIFIER_BASELINE_POLICY",
-            "PROOFMESH_RUST_QUEUE_POLL_MS",
-            "PROOFMESH_RUST_WORKER_STALE_SECS",
-            "PROOFMESH_RUST_JOB_LEASE_TTL_SECS",
-            "PROOFMESH_RUST_NATIVE_VERIFICATION",
-            "PM_DRAFT_URL",
-            "PM_DRAFT_SUBMIT_TOKEN",
-            "PM_VERIFIER_POOL_URL",
-            "PM_VERIFIER_POOL_TOKEN",
-            "PROOFMESH_EVENT_CONSUMER",
-            "PROOFMESH_FALLBACK_UPSTREAM",
-        ] {
-            if lookup(retired_var).is_some_and(|raw| !raw.trim().is_empty()) {
-                tracing::warn!(
-                    env_var = retired_var,
-                    "ignoring retired Host environment variable; remove it from the Host environment"
-                );
-            }
-        }
         let mcp_lease_ttl_secs = match lookup("PROOFMESH_RUST_MCP_LEASE_TTL_SECS") {
             Some(raw) => {
                 let value = raw.trim().parse::<u64>().map_err(|error| {
@@ -497,6 +482,29 @@ impl HostConfig {
                 "PROOFMESH_RUST_LEASE_RECLAIM_COOLDOWN_SECS must be a non-negative integer"
             })?
             .unwrap_or(300);
+        let parse_preemption_secs = |key: &str, default: u64| -> Result<u64, String> {
+            let value = lookup(key)
+                .map(|raw| raw.trim().parse::<u64>())
+                .transpose()
+                .map_err(|_| format!("{key} must be a non-negative integer"))?
+                .unwrap_or(default);
+            if value == 0 || value > 86_400 {
+                return Err(format!("{key} must be between 1 and 86400 seconds"));
+            }
+            Ok(value)
+        };
+        let lease_preemption_hold_threshold_secs = parse_preemption_secs(
+            "PROOFMESH_RUST_LEASE_PREEMPTION_HOLD_THRESHOLD_SECS",
+            DEFAULT_LEASE_PREEMPTION_HOLD_THRESHOLD_SECS,
+        )?;
+        let lease_preemption_grace_secs = parse_preemption_secs(
+            "PROOFMESH_RUST_LEASE_PREEMPTION_GRACE_SECS",
+            DEFAULT_LEASE_PREEMPTION_GRACE_SECS,
+        )?;
+        let lease_preemption_claim_window_secs = parse_preemption_secs(
+            "PROOFMESH_RUST_LEASE_PREEMPTION_CLAIM_WINDOW_SECS",
+            DEFAULT_LEASE_PREEMPTION_CLAIM_WINDOW_SECS,
+        )?;
         let dispatch_guard_ttl = match lookup("PROOFMESH_RUST_DISPATCH_GUARD_TTL_SECS")
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty())
@@ -673,9 +681,14 @@ impl HostConfig {
             background_lock_file,
             mcp_lease_ttl: Duration::from_secs(mcp_lease_ttl_secs),
             lease_reclaim_cooldown_secs,
+            lease_preemption_enabled: flag(&lookup, "PROOFMESH_RUST_LEASE_PREEMPTION_ENABLED"),
+            lease_preemption_hold_threshold_secs,
+            lease_preemption_grace_secs,
+            lease_preemption_claim_window_secs,
             dispatch_guard_ttl,
             max_active_leases_per_member,
             max_active_leases_per_planner,
+            release_after_submit: flag(&lookup, "PROOFMESH_RUST_RELEASE_AFTER_SUBMIT"),
             planner_can_create_tasks,
             external_verifier,
             delivery_verifiers,

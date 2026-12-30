@@ -4,18 +4,21 @@
 use super::builder::DagNodeSpec;
 use super::cache::{CacheKeyInput, OleanCache};
 use super::mem_gate::{MemoryGate, MemoryGateConfig, MemoryProbe};
+use pm_service::verifier::assembly::multi_file::sha256_hex;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 pub struct SchedulerInput {
+    pub task_id: String,
     pub modules: Vec<DagNodeSpec>,
     pub src_hashes: BTreeMap<String, String>,
     pub build_dir: PathBuf,
     pub toolchain: String,
     pub baseline_manifest_sha256: String,
     pub env_fingerprint_sha256: String,
+    pub lean_args: Vec<String>,
     pub jobs: usize,
     pub memory_mb: u32,
     pub min_free_memory_mb: u64,
@@ -39,9 +42,12 @@ pub struct SchedulerOutput {
 /// - Before every `compile_fn` invocation, acquires a `MemoryGate` slot so
 ///   `--jobs N` never stampedes RAM on smaller hosts while never deadlocking
 ///   when `compiling == 0`.
+/// - Defer publication until all workers exit and the caller rechecks the
+///   inputs. Only digests and keys are retained in memory during the build.
 pub fn run_dag_scheduler<P, F>(
     input: SchedulerInput,
     probe: P,
+    validate_before_publish: impl FnOnce() -> Result<(), String>,
     compile_fn: F,
 ) -> Result<SchedulerOutput, String>
 where
@@ -77,7 +83,9 @@ where
         compiling: usize,
         completed: usize,
         cached: usize,
-        olean_hashes: Vec<Option<String>>,
+        /// Per-module `(olean_sha256, merkle_state_sha256)` once verified or compiled.
+        module_states: Vec<Option<(String, String)>>,
+        pending_stores: Vec<(usize, String)>,
         mem_gate: MemoryGate<P>,
         failure: Option<(String, String, String)>,
         audit_axioms: Option<Vec<String>>,
@@ -102,7 +110,8 @@ where
             compiling: 0,
             completed: 0,
             cached: 0,
-            olean_hashes: vec![None; total],
+            module_states: vec![None; total],
+            pending_stores: Vec::new(),
             mem_gate,
             failure: None,
             audit_axioms: None,
@@ -111,6 +120,7 @@ where
     ));
 
     let workers = input.jobs.max(1).min(total.max(1));
+    let task_id = Arc::new(input.task_id);
     let modules = Arc::new(input.modules);
     let dependents = Arc::new(dependents);
     let dep_indices = Arc::new(dep_indices);
@@ -119,12 +129,14 @@ where
     let toolchain = Arc::new(input.toolchain);
     let baseline_sha = Arc::new(input.baseline_manifest_sha256);
     let env_fingerprint_sha = Arc::new(input.env_fingerprint_sha256);
+    let lean_args = Arc::new(input.lean_args);
     let olean_cache = input.olean_cache;
     let compile_fn = Arc::new(compile_fn);
 
     let mut handles = Vec::with_capacity(workers);
     for _ in 0..workers {
         let shared = Arc::clone(&shared);
+        let task_id = Arc::clone(&task_id);
         let modules = Arc::clone(&modules);
         let dependents = Arc::clone(&dependents);
         let dep_indices = Arc::clone(&dep_indices);
@@ -133,6 +145,7 @@ where
         let toolchain = Arc::clone(&toolchain);
         let baseline_sha = Arc::clone(&baseline_sha);
         let env_fingerprint_sha = Arc::clone(&env_fingerprint_sha);
+        let lean_args = Arc::clone(&lean_args);
         let olean_cache = olean_cache.clone();
         let compile_fn = Arc::clone(&compile_fn);
 
@@ -149,21 +162,27 @@ where
                         let m = &modules[idx];
                         let cache_key = if olean_cache.is_some() && !m.is_audit {
                             src_hashes.get(&m.rel_path).and_then(|src_sha| {
-                                let mut deps = Vec::with_capacity(dep_indices[idx].len());
+                                let mut dep_states = Vec::with_capacity(dep_indices[idx].len());
                                 for &d in &dep_indices[idx] {
-                                    deps.push((
+                                    let (olean_sha, merkle_sha) = st.module_states[d].clone()?;
+                                    dep_states.push((
                                         modules[d].module_name.clone(),
-                                        st.olean_hashes[d].clone()?,
+                                        olean_sha,
+                                        merkle_sha,
                                     ));
                                 }
+                                let lean_arg_refs: Vec<&str> =
+                                    lean_args.iter().map(String::as_str).collect();
                                 Some(OleanCache::compute_key(&CacheKeyInput {
+                                    task_id: &task_id,
                                     toolchain: &toolchain,
                                     baseline_manifest_sha256: &baseline_sha,
                                     env_fingerprint_sha256: &env_fingerprint_sha,
+                                    lean_args: &lean_arg_refs,
                                     module_name: &m.module_name,
                                     rel_path: &m.rel_path,
                                     source_sha256: src_sha,
-                                    dep_olean_sha256s: &deps,
+                                    dep_states: &dep_states,
                                 }))
                             })
                         } else {
@@ -186,12 +205,13 @@ where
             // Fast path: restore verified `.olean` from cache without spawning Lean.
             if let (Some(cache), Some(key)) = (&olean_cache, &cache_key) {
                 if let Some(olean_sha) = cache.restore(key, &olean_dest) {
+                    let merkle_sha = OleanCache::compute_module_state(key, &olean_sha);
                     let (lock, cvar) = &*shared;
                     let mut st = lock.lock().unwrap();
                     st.in_flight -= 1;
                     st.completed += 1;
                     st.cached += 1;
-                    st.olean_hashes[idx] = Some(olean_sha);
+                    st.module_states[idx] = Some((olean_sha, merkle_sha));
                     if st.completed % 250 == 0 {
                         eprintln!(
                             "[pm-lake-merge] verified {}/{total} ({} cached, {})",
@@ -231,19 +251,21 @@ where
             };
 
             let res = compile_fn(m);
-            let stored_hash = match (&res, &olean_cache, &cache_key) {
-                (Ok(_), Some(cache), Some(key)) => {
-                    match cache.store(key, &m.module_name, &olean_dest) {
-                        Ok(h) => Some(h),
-                        Err(e) => {
-                            eprintln!(
-                                "[pm-lake-merge] warning: failed to cache {}: {e}",
-                                m.module_name
-                            );
-                            None
-                        }
+            let compiled_state = match (&res, &cache_key) {
+                (Ok(_), Some(key)) => match std::fs::read(&olean_dest) {
+                    Ok(bytes) => {
+                        let sha = sha256_hex(&bytes);
+                        let merkle = OleanCache::compute_module_state(key, &sha);
+                        Some((sha, merkle))
                     }
-                }
+                    Err(e) => {
+                        eprintln!(
+                            "[pm-lake-merge] warning: cannot read {} for caching: {e}",
+                            olean_dest.display()
+                        );
+                        None
+                    }
+                },
                 _ => None,
             };
 
@@ -255,7 +277,10 @@ where
             match res {
                 Ok(maybe_axioms) => {
                     st.completed += 1;
-                    st.olean_hashes[idx] = stored_hash;
+                    if let (Some(state), Some(key)) = (compiled_state, cache_key) {
+                        st.module_states[idx] = Some(state);
+                        st.pending_stores.push((idx, key));
+                    }
                     if let Some(ax) = maybe_axioms {
                         st.audit_axioms = Some(ax);
                     }
@@ -285,18 +310,36 @@ where
     for h in handles {
         h.join().map_err(|_| "worker thread panicked".to_owned())?;
     }
+    validate_before_publish()?;
+    // All workers are gone. Never nest a cache lock under the scheduler mutex.
+    let (state, _) = Arc::into_inner(shared).expect("all scheduler workers joined");
+    let st = state.into_inner().unwrap();
     if let Some(cache) = &olean_cache {
+        if st.failure.is_none() && st.completed == total && st.audit_axioms.is_some() {
+            for (idx, key) in &st.pending_stores {
+                let module = &modules[*idx];
+                let path = build_dir.join(&module.olean_rel_path);
+                let (sha, _) = st.module_states[*idx]
+                    .as_ref()
+                    .expect("pending module digest");
+                if let Err(e) = cache.store(key, &module.module_name, &path, sha) {
+                    eprintln!(
+                        "[pm-lake-merge] warning: failed to cache {}: {e}",
+                        module.module_name
+                    );
+                }
+            }
+        }
         let evicted = cache.prune_to_budget();
         if evicted > 0 {
             eprintln!("[pm-lake-merge] pruned {evicted} old olean cache entries");
         }
     }
 
-    let st = shared.0.lock().unwrap();
     Ok(SchedulerOutput {
         completed: st.completed,
         cached: st.cached,
-        failure: st.failure.clone(),
-        audit_axioms: st.audit_axioms.clone(),
+        failure: st.failure,
+        audit_axioms: st.audit_axioms,
     })
 }

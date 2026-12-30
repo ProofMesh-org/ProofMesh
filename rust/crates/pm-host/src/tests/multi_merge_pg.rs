@@ -4,8 +4,8 @@ use axum::http::{Request, StatusCode};
 use pm_data::{PgPoolConfig, PgPoolHandle};
 use pm_domain::{MultiMergeExportFrame, MultiMergeReceiptPayload, MultiMergeTopologyNode};
 use pm_service::verifier::assembly::multi_file::{
-    render_audit_module, render_node_module, render_root_module, render_shared_module,
-    validate_and_order_topology, MultiFileManifestBuilder, MultiFileTaskPlan,
+    render_audit_module, render_contract_module, render_node_module, render_root_module,
+    render_shared_module, validate_and_order_topology, MultiFileManifestBuilder, MultiFileTaskPlan,
 };
 use pm_service::verifier::sign_multi_merge_receipt;
 use serde_json::Value;
@@ -178,6 +178,8 @@ async fn run(dsn: String, schema: String) {
     if let Some(shared) = render_shared_module(&plan).unwrap() {
         builder.push_auxiliary(&shared);
     }
+    let contract_file = render_contract_module(&plan).unwrap();
+    builder.push_auxiliary(&contract_file);
     for node in &nodes {
         let rendered = render_node_module(&plan, node, &validated.seq_by_id).unwrap();
         builder.push_node(&node.id, node.seq, &rendered);

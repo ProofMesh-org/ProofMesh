@@ -6,7 +6,10 @@ use pm_domain::RuntimeInfo;
 
 pub mod bench;
 pub mod error;
+mod lease_clock;
 pub mod migrate;
+mod model_tiers;
+pub use model_tiers::{ModelTierRow, TierSnapshot};
 pub mod notify;
 pub mod pool;
 pub mod reclaim;

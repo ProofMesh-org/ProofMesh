@@ -10,7 +10,7 @@ pub(super) async fn select_next_claim_candidate_batch(
     req: &ClaimNextNodeRequest,
     task_ids: Option<&[String]>,
     exclude_task_ids: &[String],
-    skeleton_only: bool,
+    checked_at: f64,
     cooldown_secs: u32,
 ) -> Result<Option<PgRow>, sqlx::Error> {
     let (ids, versions): (Vec<_>, Vec<_>) = candidates
@@ -24,8 +24,8 @@ pub(super) async fn select_next_claim_candidate_batch(
         .bind(exclude_task_ids)
         .bind(&req.required_tags)
         .bind(req.allowed_tiers.as_slice())
-        .bind(skeleton_only)
-        .bind(req.now)
+        .bind(req.allowed_tiers.as_slice() == ["C"])
+        .bind(checked_at)
         .bind(&req.member_key)
         .bind((cooldown_secs > 0).then_some(f64::from(cooldown_secs)))
         .fetch_optional(db)
@@ -38,8 +38,8 @@ pub(super) async fn update_claimed_next_node(
     version: i32,
     lease_epoch: i32,
     req: &ClaimNextNodeRequest,
-    lease_expiry: f64,
-    init_deadline: Option<f64>,
+    checked_at: f64,
+    (lease_expiry, init_deadline): (f64, Option<f64>),
 ) -> Result<Option<PgRow>, sqlx::Error> {
     sqlx::query(UPDATE_CLAIMED_NEXT_NODE)
         .bind(node_id)
@@ -53,6 +53,7 @@ pub(super) async fn update_claimed_next_node(
         .bind(version)
         .bind(lease_epoch)
         .bind(&req.member_key)
+        .bind(checked_at)
         .fetch_optional(db)
         .await
 }
@@ -103,7 +104,8 @@ pub(super) async fn apply_claim_budgets(
 pub(super) const LOCK_NODE_FOR_CLAIM: &str = "
 SELECT node_id, task_id, status, dispatch_paused, version, lease_epoch,
        lease_expires_at, depends_on, min_tier, difficulty,
-       lease_member_key, lease_released_at
+       claimed_by, lease_started_at, lease_member_key, lease_released_at,
+       lease_cooldown_member_key, lease_cooldown_started_at
 FROM nodes
 WHERE node_id = $1
 FOR UPDATE";
@@ -160,9 +162,12 @@ FROM nodes n
 JOIN tasks t USING(task_id)
 JOIN selected s ON s.node_id=n.node_id AND s.version=n.version
 CROSS JOIN LATERAL (
-    SELECT CASE WHEN n.lease_member_key = $9 THEN
-        (CASE WHEN n.status = 'LEASED' THEN n.lease_expires_at ELSE n.lease_released_at END)
-        + $10::double precision
+    SELECT CASE
+        WHEN n.lease_member_key = $9 THEN
+            (CASE WHEN n.status = 'LEASED' THEN n.lease_expires_at ELSE n.lease_released_at END)
+            + $10::double precision
+        WHEN n.lease_cooldown_member_key = $9 THEN
+            n.lease_cooldown_started_at + $10::double precision
     END AS retry_at
 ) cooldown
 WHERE t.status = 'ACTIVE'
@@ -237,6 +242,9 @@ UPDATE nodes n
 SET status = 'LEASED',
     lease_member_key = $11,
     lease_released_at = NULL,
+    lease_started_at = $12,
+    lease_cooldown_member_key = NULL,
+    lease_cooldown_started_at = NULL,
     claimed_by = $2,
     model_id = $3,
     model_family = $4,
@@ -266,7 +274,8 @@ WHERE node_id = $2
   AND claimed_by = $3
   AND lease_expires_at > $4
   AND (session_deadline_at IS NULL OR session_deadline_at > $4)
-  AND ($5::int IS NULL OR lease_epoch = $5)
+  AND lease_epoch = $5
+  AND lease_member_key IS NOT DISTINCT FROM $6
 RETURNING version, lease_epoch, lease_expires_at, initial_activity_deadline_at";
 
 pub(super) const SELECT_LATEST_SUBMISSION_ATTEMPT: &str = "
@@ -331,6 +340,7 @@ UPDATE nodes
 SET draft_checkpoint = COALESCE($1, draft_checkpoint),
     status = 'OPEN',
     lease_released_at = $5,
+    lease_started_at = NULL,
     claimed_by = NULL,
     lease_expires_at = NULL,
     initial_activity_deadline_at = NULL,
@@ -391,6 +401,7 @@ pub(super) const RELEASE_NODE_ON_FAILURE: &str = "
 UPDATE nodes
 SET status = $1,
     lease_released_at = $7,
+    lease_started_at = NULL,
     claimed_by = NULL,
     lease_expires_at = NULL,
     initial_activity_deadline_at = NULL,

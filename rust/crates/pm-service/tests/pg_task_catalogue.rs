@@ -98,6 +98,18 @@ async fn list_tasks_keeps_catalogue_order_and_ready_filter_after_bulk_details() 
         .await
         .unwrap();
     assert_eq!(all.len(), 3);
+    let choices = service.task_switcher(&auth, 1_700_000_001.).await.unwrap();
+    assert_eq!(choices.len(), all.len());
+    for (choice, full) in choices.iter().zip(&all) {
+        assert_eq!(
+            *choice,
+            serde_json::json!({"task_id": full["task_id"], "module_name": full["module_name"]})
+        );
+    }
+    assert!(service
+        .task_switcher(&AuthContext::default(), 1_700_000_001.)
+        .await
+        .is_err());
     assert_eq!(all[0]["task_id"], "t-a");
     assert_eq!(all[1]["task_id"], "t-b");
     assert_eq!(all[2]["task_id"], "t-c");
@@ -178,6 +190,14 @@ async fn workbench_reports_only_current_node_failure_flags_for_participants() {
         .list_workbench_nodes("sample", now, false)
         .await
         .unwrap();
+    let index = repo.editor_nodes("sample", now).await.unwrap();
+    assert_eq!(index.len(), 4);
+    for (row, (expected, _)) in index.iter().zip(&withheld) {
+        assert_eq!(row.node_id, expected.node_id);
+        assert_eq!(row.version, expected.version);
+        assert_eq!(row.status, expected.status);
+        assert!(row.statement.is_empty() && row.imports.is_empty());
+    }
     assert_eq!(withheld.len(), 4);
     assert!(withheld.iter().all(|(_, flag)| flag.is_none()));
 
@@ -230,7 +250,7 @@ async fn workbench_reports_only_current_node_failure_flags_for_participants() {
 }
 
 #[tokio::test]
-async fn managed_only_includes_unowned_tasks_and_include_proofs_zero_drops_heavy_fields() {
+async fn managed_only_includes_unowned_tasks_and_summary_drops_heavy_fields() {
     let Some((pool, cleanup)) = fixture().await else {
         return;
     };
@@ -279,7 +299,7 @@ async fn managed_only_includes_unowned_tasks_and_include_proofs_zero_drops_heavy
         .await
         .unwrap();
     assert!(slim.get("merged_source").is_none());
-    assert!(slim.get("pending_proposals").is_none());
+    assert_eq!(slim["pending_proposals"][0]["proposal_id"], "rp-1");
     assert_eq!(slim["pruned_nodes_count"], 1);
     let node_ids: Vec<&str> = slim["nodes"]
         .as_array()
@@ -297,5 +317,76 @@ async fn managed_only_includes_unowned_tasks_and_include_proofs_zero_drops_heavy
     assert_eq!(full["pending_proposals"].as_array().unwrap().len(), 1);
     assert_eq!(full["nodes"].as_array().unwrap().len(), 2);
 
+    cleanup.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "opt-in large synthetic catalogue and editor measurements on disposable PostgreSQL"]
+async fn large_read_projections() {
+    let Some((pool, cleanup)) = fixture().await else {
+        return;
+    };
+    sqlx::raw_sql(
+        r#"INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,owner_planner,tags,dispatch_enabled)
+           SELECT 'task-'||i,'Demo','True','[]','lean','owner','[]',1 FROM generate_series(1,13167) i;
+           INSERT INTO nodes(task_id,node_id,status,statement,imports)
+           SELECT 'task-'||i,'single-'||i,'OPEN','True','[]' FROM generate_series(2,13167) i;
+           INSERT INTO nodes(task_id,node_id,status,statement,imports)
+           SELECT 'task-1','node-'||i,'OPEN',repeat('x',1200),'[]' FROM generate_series(1,18909) i;
+           ANALYZE tasks; ANALYZE nodes;"#,
+    ).execute(pool.pool()).await.unwrap();
+    let service = WorkbenchService::new(PgRepositories::new(pool), TierConfig::default());
+    let auth = AuthContext {
+        member_id: Some("owner".into()),
+        primary_role: Some("planner".into()),
+        roles: BTreeSet::from(["planner".to_string()]),
+        ..Default::default()
+    };
+    let now = 1_700_000_001.;
+    for compact_first in [false, true] {
+        for compact in [compact_first, !compact_first] {
+            let start = std::time::Instant::now();
+            let result = if compact {
+                service
+                    .task_tree(&auth, now, "task-1", &pm_domain::TaskTreeQuery::Editor)
+                    .await
+                    .unwrap()
+            } else {
+                service
+                    .get_task_overview_with_options(&auth, now, "task-1", false)
+                    .await
+                    .unwrap()
+            };
+            let bytes = serde_json::to_vec(&result).unwrap().len();
+            eprintln!(
+                "editor compact={compact} bytes={bytes} elapsed={:?}",
+                start.elapsed()
+            );
+            assert_eq!(result["nodes"].as_array().unwrap().len(), 18909);
+            if compact {
+                assert!(bytes < 2_500_000);
+            }
+        }
+        for compact in [compact_first, !compact_first] {
+            let start = std::time::Instant::now();
+            let result = if compact {
+                service.task_switcher(&auth, now).await.unwrap()
+            } else {
+                service
+                    .list_tasks(&auth, now, TaskQuery::default())
+                    .await
+                    .unwrap()
+            };
+            let bytes = serde_json::to_vec(&result).unwrap().len();
+            eprintln!(
+                "catalogue compact={compact} bytes={bytes} elapsed={:?}",
+                start.elapsed()
+            );
+            assert_eq!(result.len(), 13167);
+            if compact {
+                assert!(bytes < 1_000_000);
+            }
+        }
+    }
     cleanup.finish().await;
 }

@@ -15,6 +15,8 @@ esac
 
 [[ "$GITHUB_REPOSITORY" == ProofMesh-org/ProofMesh && "$GITHUB_REF" == refs/heads/main ]]
 [[ "$GITHUB_EVENT_NAME" == push && $(git rev-parse HEAD) == "$GITHUB_SHA" ]]
+bash scripts/validate_production_origin.sh
+live="$PROOFMESH_PRODUCTION_ORIGIN"
 
 work=$(mktemp -d "$RUNNER_TEMP/release.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
@@ -87,13 +89,13 @@ if [[ "$PHASE" == all || "$PHASE" == host ]]; then
 init_ssh
 init_client_git
 require_tip
+test "$(remote origin-v1 "$live")" = "production-origin-v1"
 previous=$(remote status)
 [[ "$previous" =~ ^[a-f0-9]{40}$ ]]
 git merge-base --is-ancestor "$previous" "$GITHUB_SHA"
 
 # Assemble from the same artifacts tested by both native runners.
 expected_lanes=${EXPECTED_VERIFY_LANES:-}
-live=https://proofmesh.goldbach.tech
 bash scripts/check_verifier_lanes.sh "$expected_lanes" "$live" --validate-only
 (cd "$(dirname "$kit")" && sha256sum -c pm-verifier-lanes-linux-amd64.tar.gz.sha256)
 tar -xOf "$kit" ./bundle.json | jq -e --arg engine "$GITHUB_SHA" \
@@ -105,7 +107,7 @@ if find "$stage" -type l | grep -q .; then
   exit 1
 fi
 tar -xOf "$kit" ./bin/pm-worker | cmp - "$stage/worker/pm-worker"
-cp proofmesh/schema/sql/manifest.json "$stage/"
+tar -xOf "$archive" ./proofmesh/schema/sql/manifest.json > "$stage/manifest.json"
 cp -R candidate/production-web "$stage/web"
 mv "$stage/web/web-manifest.json" "$stage/web/web-sha256.txt" "$stage/"
 mkdir "$stage/client"
@@ -158,12 +160,14 @@ revision=$(DOCKER_CONFIG="$work/anonymous" image_revision "$IMAGE" "$digest")
 jq --arg engine "$GITHUB_SHA" --arg version "$VERSION" --arg image "$IMAGE" --arg digest "$digest" \
   --arg client_version "$(jq -er .client_version "$stage/client/client-bundle.json")" \
   --arg web_sha256 "$(sha256sum "$stage/web-sha256.txt" | cut -d' ' -f1)" \
-  --arg channel "$client_commit" '. + {$engine,$version,$image,$digest,$client_version,$web_sha256,$channel}' \
+  --arg production_origin "$PROOFMESH_PRODUCTION_ORIGIN" \
+  --arg channel "$client_commit" '. + {$engine,$version,$image,$digest,$client_version,$web_sha256,$channel,$production_origin}' \
   deploy/production/release.json > "$stage/release.json"
 
 require_tip
 tar -czf - -C "$stage" . | remote host "$previous" "$GITHUB_SHA"
 # The receiver verifies the running executable, loopback and public APIs before returning.
+curl -fsS --compressed --max-time 15 "$live/api/web/bootstrap" | jq -e --arg origin "$live" --arg sha "$GITHUB_SHA" '.commit == $sha and .installer_origin == $origin and .installer_channel == "stable"' >/dev/null
 bash scripts/check_verifier_lanes.sh "$expected_lanes" "$live"
 
 if [[ -n "${PUBLISH_RECEIPT_DIR:-}" ]]; then
@@ -179,6 +183,8 @@ if [[ "$PHASE" == all || "$PHASE" == channels ]]; then
     init_ssh
     init_client_git
     require_tip
+    test "$(remote origin-v1 "$live")" = "production-origin-v1"
+    jq -e --arg origin "$live" '.production_origin == $origin' "$receipt_in/release.json" >/dev/null
     live_host=$(remote status)
     if [[ "$live_host" != "$GITHUB_SHA" ]]; then
       echo "Refusing channels publish: live Host is ${live_host}, expected ${GITHUB_SHA}" >&2
@@ -220,8 +226,8 @@ fi
 if [[ "$PHASE" == all || "$PHASE" == release ]]; then
   require_tip
   if [[ "$PHASE" == release ]]; then
-    jq -e --arg engine "$GITHUB_SHA" --arg version "$VERSION" \
-      '.engine == $engine and .version == $version' "$receipt_in/release.json"
+    jq -e --arg engine "$GITHUB_SHA" --arg version "$VERSION" --arg origin "$live" \
+      '.engine == $engine and .version == $version and .production_origin == $origin' "$receipt_in/release.json"
     cp "$receipt_in/release.json" "$stage/release.json"
     (cd "$(dirname "$kit")" && sha256sum -c pm-verifier-lanes-linux-amd64.tar.gz.sha256)
     tar -xzf "$archive" -C "$stage" --no-same-owner --no-same-permissions ./worker

@@ -25,8 +25,8 @@ pub const MAX_TRACKED_MEMBERS: usize = 4_096;
 const MAX_TRACKED_ACTION_CHARS: usize = 64;
 
 /// Candidate substantive proof-work targets (#1093), matched on the resolved
-/// native handler. For `manage_lease` only `action="renew"` maps to a substantive
-/// target (`renew_lease`).
+/// native handler. For `manage_lease`, renewal and both preemption phases
+/// are substantive on success.
 ///
 /// Membership in this whitelist is necessary but NOT sufficient for `working`:
 /// `last_work_at` is refreshed only AFTER `execute_native_tool` returns `Ok` and
@@ -42,6 +42,8 @@ pub const SUBSTANTIVE_WORK_TARGETS: &[&str] = &[
     "report_failure",
     "search_verified_lemmas",
     "renew_lease",
+    "request_preemption",
+    "execute_preemption",
 ];
 
 /// Returns `true` iff `target` is a candidate substantive native target; actual

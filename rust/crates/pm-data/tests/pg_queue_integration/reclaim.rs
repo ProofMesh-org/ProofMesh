@@ -1,5 +1,5 @@
 //! Reclaim uses real row locks in an independently migrated test schema.
-use super::{queue_cas_fixture, QueueCasFixture};
+use super::{blocked_by, queue_cas_fixture, QueueCasFixture};
 use pm_data::LeaseReclaimer;
 use std::time::Duration;
 
@@ -181,22 +181,6 @@ async fn reclaimer_retries_only_uncommitted_batches_after_a_session_write_error(
     .unwrap();
     assert_eq!((first, retried), (128, 2));
     f.cleanup().await;
-}
-
-async fn blocked_by(conn: &mut sqlx::PgConnection, holder: i32) -> i32 {
-    loop {
-        if let Some(pid) = sqlx::query_scalar(
-            "SELECT pid FROM pg_locks WHERE NOT granted AND $1 = ANY(pg_blocking_pids(pid))",
-        )
-        .bind(holder)
-        .fetch_optional(&mut *conn)
-        .await
-        .unwrap()
-        {
-            return pid;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
 }
 
 #[tokio::test]

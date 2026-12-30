@@ -1,5 +1,5 @@
 # Optional site-level import. Set PROOFMESH_TRAFFIC_LOG to a private writable file.
-# Record only fixed route labels and response statistics, never URIs or headers.
+# Record fixed labels and response statistics, never raw URIs or header values.
 # Note: /api/verifiers/heartbeat retired in Cutover-3B (#1018) and must reach
 # pm-host via @engine for `404 route_retired` (never intercepted by stale Caddy
 # rules or legacy route matchers).
@@ -12,8 +12,30 @@ map {path} {pm_route} {
     /mcp mcp
     default other
 }
+map {method} {pm_method} {
+    POST POST
+    default other
+}
+# Do not guess at q-values or infer what a missing header means for a client.
+map {http.request.header.Accept-Encoding} {pm_accept} {
+    ~^$ empty
+    ~(?i)^identity$ identity
+    ~(?i)^gzip$ gzip
+    default other
+}
+map {http.response.header.Content-Encoding} {pm_encoding} {
+    ~^$ ""
+    ~(?i)^identity$ identity
+    ~(?i)^gzip$ gzip
+    ~(?i)^zstd$ zstd
+    ~(?i)^br$ br
+    ~(?i)^deflate$ deflate
+    default other
+}
 log_append pm_route {pm_route}
-log_append pm_encoding {http.response.header.Content-Encoding}
+log_append pm_method {pm_method}
+log_append pm_accept {pm_accept}
+log_append pm_encoding {pm_encoding}
 log {
     output file {$PROOFMESH_TRAFFIC_LOG} {
         mode 0600

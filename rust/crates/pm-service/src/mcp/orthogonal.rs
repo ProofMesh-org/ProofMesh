@@ -74,11 +74,15 @@ pub(super) fn resolve<'a>(
             }
         }
         "manage_lease" => {
-            let allowed = "renew, status, list";
+            let allowed =
+                "renew, status, list, release_after_submit, request_preemption, execute_preemption";
             let target = match require_discriminator(args, "action", allowed)? {
+                "release_after_submit" => "release_after_submit",
                 "renew" => "renew_lease",
                 "status" => "get_lease_status",
                 "list" => "list_active_leases",
+                "request_preemption" => "request_preemption",
+                "execute_preemption" => "execute_preemption",
                 _ => {
                     return Err(DomainError::BadRequest(format!(
                         "action must be one of: {allowed}"
@@ -258,7 +262,7 @@ pub(super) fn resolve<'a>(
                         || args.get("expected_version").is_some()) =>
             {
                 Err(DomainError::BadRequest(
-                    "operation_id and expected_version only apply to bare replan resets".into(),
+                    "operation_id and expected_version only apply to replan execution".into(),
                 ))
             }
             Some(Value::String(a)) if a == "propose" => Ok(ResolvedTool {

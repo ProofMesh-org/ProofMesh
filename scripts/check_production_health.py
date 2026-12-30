@@ -5,6 +5,7 @@ import io
 import zlib
 import http.client
 import json
+import os
 import re
 import subprocess
 import sys
@@ -12,7 +13,6 @@ import time
 from html.parser import HTMLParser
 
 REPO = "ProofMesh-org/ProofMesh"
-HOST = "proofmesh.goldbach.tech"
 MISSING = "/assets/proofmesh-health-probe-00000000.js"
 RETIRED_HEARTBEAT = "/api/verifiers/heartbeat"
 LIMIT = 16 * 1024 * 1024
@@ -73,10 +73,19 @@ def latest():
     return receipt
 
 
+def production_origin():
+    origin = os.environ.get("PROOFMESH_PRODUCTION_ORIGIN", "")
+    label = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    match = re.fullmatch(rf"https://{label}(?:\.{label})+(?::([0-9]{{1,5}}))?", origin)
+    require(match is not None and (not match[1] or 1 <= int(match[1]) <= 65535),
+            "PROOFMESH_PRODUCTION_ORIGIN must be a bare HTTPS origin")
+    return origin
+
+
 def fetch(path):
     # No redirects, cookies, proxy credentials or GitHub token on public requests.
     def request():
-        connection = http.client.HTTPSConnection(HOST, timeout=20)
+        connection = http.client.HTTPSConnection(production_origin().removeprefix("https://"), timeout=20)
         try:
             connection.request("GET", path, headers={"Accept-Encoding": "gzip"})
             response = connection.getresponse()
@@ -103,7 +112,7 @@ def fetch(path):
 def post_json(path, payload=b"{}"):
     # No redirects, cookies, proxy credentials or GitHub token on public requests.
     def request():
-        connection = http.client.HTTPSConnection(HOST, timeout=20)
+        connection = http.client.HTTPSConnection(production_origin().removeprefix("https://"), timeout=20)
         try:
             connection.request(
                 "POST",
@@ -233,10 +242,18 @@ def check_retired_routes():
 
 
 def check():
+    origin = production_origin()
     receipt = latest()
     runtime = parse_json(get("/api/runtime"), "runtime")
     require(runtime.get("version") == receipt["version"] and runtime.get("commit") == receipt["engine"],
             "public runtime differs from Latest version or commit")
+    if "production_origin" in receipt:
+        require(receipt["production_origin"] == origin, "Latest production origin differs from configured origin")
+        bootstrap = parse_json(get("/api/web/bootstrap"), "bootstrap")
+        require(bootstrap.get("commit") == receipt["engine"]
+                and bootstrap.get("installer_origin") == origin
+                and bootstrap.get("installer_channel") == "stable",
+                "public bootstrap differs from Latest origin or stable installer channel")
     print(f"OK Latest v{receipt['version']} at {receipt['engine'][:12]} matches runtime")
     online = parse_json(get("/api/cluster/live?public=1"), "public cluster").get("online")
     total = online.get("total_nodes") if isinstance(online, dict) else None

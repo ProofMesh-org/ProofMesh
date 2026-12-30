@@ -2,9 +2,15 @@
 
 Host 构建还会按同一 Verifier 锁定产出独立的[五档受信验证服务包](../verifier-lanes/README.md)。Host 归档、草稿发布、正式接收器和项目绑定各自独立。上线后可在对应发布环境设置 `PRODUCTION_VERIFY_LANES`，例如 `AXIOMS,L2`，让独立 Host 更新和联合发布都核对这些档位已上报且在线。该变量默认空，不负责切流。
 
-日常改动先合入各仓 dev。发布 PR 将 Engine dev 合入 main。合并前在 [release.json](release.json) 固定已评审的 Client 和 Web 完整提交。正式发布的 Client、Web、Verifier pin 必须是对应仓库 main 的祖先提交。participant-v3.yml 的 DEV Client checkout 单独固定在已合入 Client dev 的提交，BOM CI 检查其可达性；实际 DEV zipapp 的 Compose 只允许将稳定镜像标签替换为本次 Engine SHA 对应的 DEV 标签，其余内容与 Host 候选 Compose 逐字节一致。正式发布准备工具不修改 DEV pin。Engine 取最终合并提交。Web 从该提交在隔离 runner 上构建静态目录。两个仓库都不需要生产 SSH 权限。独立 Daemon 与独立 Goldbach 服务沿用各自线上版本。
+日常改动先合入各仓 dev。发布 PR 将 Engine dev 合入 main。合并前在 [release.json](release.json) 固定已评审的 Client 和 Web 完整提交。正式发布的 Client、Web、Verifier pin 必须是对应仓库 main 的祖先提交。participant-v3.yml 的 stable-client 与 release.json 保持一致，DEV Client checkout 单独固定在已合入 Client dev 的提交，BOM CI 检查其可达性；实际 DEV zipapp 的 Compose 只允许将稳定镜像标签替换为本次 Engine SHA 对应的 DEV 标签，其余内容与 Host 候选 Compose 逐字节一致。正式发布准备工具不修改 DEV pin。Engine 取最终合并提交。Web 从该提交在隔离 runner 上构建静态目录。两个仓库都不需要生产 SSH 权限。独立 Daemon 与独立 Goldbach 服务沿用各自线上版本。
 
 合并发布 PR 前，按 [BOM 检查](../../.github/workflows/bom-drift.yml) 确认 Client、Web、Verifier 及各基线的固定提交都已进入各自 main 的历史。跨仓合并时保留固定 SHA。
+
+## 官方生产站公网地址
+
+设置组织变量 `PROOFMESH_PRODUCTION_ORIGIN` 为无路径和尾斜线的 HTTPS 地址，须与 Host 的 `PROOFMESH_ORIGIN` 一致。蓝绿部署从 `/etc/proofmesh/server.env` 读取。单实例部署缺少该文件时，从 `/etc/proofmesh/github-login.env` 读取。配置文件须由 root 管理、禁止组和其他用户写入，且各自只能定义一次地址。两个文件同时存在时，地址必须一致。正式发布共用该地址，接收器按回执生成 stable 安装配置。旧回执回滚沿用当前地址，换域名须同步 OAuth、DNS 和 Caddy。
+
+首次联合发布前，等待在途发布结束，由运维备份并更新 `/usr/local/libexec/proofmesh-production-receive`（源码 `deploy/production/receive.py`）及仍在使用的旧 wrapper。用发布 SSH 身份执行只读 `origin-v1 <https-origin>`，确认返回 `production-origin-v1` 后再启动工作流。
 
 ## HTTPS 代理（Caddy）独立升级与回退
 
@@ -63,7 +69,7 @@ sudo deploy/production/upgrade-caddy.sh --rollback \
 > **一键准备工具**：可直接在 Actions 手动触发 [Prepare Release](../../.github/workflows/release-prep.yml)（默认 `dry_run=true` 预演，确认后改 `false` 自动创建 `release/vX.Y.Z -> main` PR），或在本地运行 `python3 scripts/release_prep.py --bump patch --verify-main-ancestry --check-compose-parity --dry-run` 同步下方全部版本、锁文件与 BOM 声明并完成自检。
 
 1. 订好 Engine 版本，核对 `pyproject.toml`、`rust/Cargo.toml`、`Cargo.lock` 和 `rust/crates/pm-domain/src/lib.rs` 的 `HOST_VERSION`（与 `plan.py` 校验一致）。使用新的稳定版本。发布 PR 会拒绝版本分歧、倒退和指向其他提交的标签。
-2. 需要更新用户侧 Worker 时，同步更新 deploy/verifier/release-tag、Engine 和 Client 两份 Compose。计划阶段匿名读取 Latest Release 的 `release.json` 和目标镜像索引。已有镜像按同一索引摘要在两个架构上测试。确认新标签缺失时，两个架构用本次 release Worker 构建并验收，即使引入标签的上一次推送已被跳过。确认健康后再通过 `participant-v3.yml` 提升唯一稳定别名 `:participant-v3`（旧 `:participant-v1` 别名已退役）。Web 或 Client 没有改动时保留对应提交。
+2. 需要更新用户侧 Worker（或 `release.json` 中的 `verifier` / `goldbach_baseline`、镜像构建脚本发生变动）时，必须同步更新 `deploy/verifier/release-tag`、`scripts/check_image_pull.py` 以及 Engine 和 Client 两份 Compose；若输入已变更但未递增固定标签，计划阶段（`image.sh`）与 `scripts/release_prep.py` 都会直接拒绝复用旧镜像。已有镜像仅在输入完全一致时按同一索引摘要在两个架构上测试复用。`publish-release` 完成后，`Production` 会先通过只读作业 `check-participant-alias` 比对回执中的目标摘要与当前公开 `:participant-v3` 摘要：若已一致则直接跳过（no-op），只要存在差异（含新推标签或中途失败后重跑复用已有固定标签的恢复场景）即自动排队进入 `promote-participant-alias`（`release-ghcr` 环境审批）提升唯一稳定别名 `:participant-v3`（旧 `:participant-v1` 别名已退役）。Web 或 Client 没有改动时保留对应提交。
 3. 核对预发站的设备登录和草稿回执。发布 PR 在两个原生架构上检查稳定版 Client 安装包、Compose、真实 Lean、Mathlib 和 PostgreSQL。amd64 使用待上线的静态 Host，arm64 使用同一提交的原生 Host。CI 里的 GitHub 会话由夹具创建。
 4. 合并后重新检查最终 main 提交。Production 调用核心和 Rust CI，发布任务串行执行。生产接收器先备份数据库，切换 Host，检查运行进程、回环、公网和候选 Client 的只读 MCP 握手。随后用 GitHub App 快进 Client v3-dist，逐个比对五个公开下载，再切换 /client/v3/ 镜像和 Web，并从公网比对实际内容。最后创建同名 Engine tag 和 Latest Release，附带 release.json、Host 归档和 Worker。v2 的 GitHub Release 和 Client 自身版本标签由 Client 仓管理。
 5. 执行下方 [Verifier 服务端和在线节点升级](#verifier-服务端和在线节点升级)，在发布记录中分别填写两个结果。公网 Production Health 不覆盖这两项。
@@ -73,6 +79,7 @@ sudo deploy/production/upgrade-caddy.sh --rollback \
 每次主站 `main` 发布进入发布阶段时，`Production` 会按 **`publish-verifier -> publish-host -> publish-channels -> publish-release`** 顺序自动执行（各阶段可独立重跑且隔离密钥）：
 - **`publish-verifier`（强制升级，零 SSH 密钥复制）**：先校验 `release.json`、`workbenches-v1.json`、`pm-verifier-lanes` 与 `ProofMesh-Verifier` `main` 祖先关系，再通过 GitHub Actions `workflow_dispatch` 触发 `ProofMesh-Verifier` 自身的 `deploy-production.yml`（直接复用 `ProofMesh-Verifier` `prod-deploy` 环境里已有 SSH 密钥，**无需向主仓复制任何 SSH 私钥**），等待其强制部署重启完成并通过公网 `/v1/claim=401` 与 `/v1/stats=404` 验收；缺失跨仓触发凭据（`VERIFIER_DISPATCH_TOKEN` 或授予 `RELEASE_APP_ID` 对 `ProofMesh-Verifier` 的 `Actions: write` 权限）时直接失败阻断。
 - **`publish-host` / `publish-channels` / `publish-release`**：分别负责 Host 蓝绿切流、`v3-dist` 与 Web 资产切换、零 SSH 的 GitHub Release 发布；`Raw CDN` 或 Release API 抖动时只需重跑对应失败阶段，不重复触碰 Host 与 Verifier。
+- **`check-participant-alias` -> `promote-participant-alias`（按公开 `:participant-v3` 摘要差异自动排队）**：`publish-release` 完成后，只读比对回执中的 `digest` 与当前公开 `:participant-v3` 摘要；若已一致直接 no-op，若不同（含新建固定标签或先前发布已推固定标签但后续阶段失败后的重跑恢复）则自动进入 `release-ghcr` 环境审批，复核双架构索引与 `origin/main` 实时标签、上传按尝试次序命名的 `participant-v3-promotion-audit-attempt-<n>`（含 `participant-v3-promotion-audit.json`，重跑不冲突且保留历次审计记录）后把 `:participant-v3` 推进到精确摘要（审批期间若已一致则同样 no-op），驱动全网 Watchtower 节点自动更新。
 - **`sync-daemon-pins`（可选异步）**：配置 `DAEMON_SYNC_APP_ID` / `DAEMON_SYNC_APP_PRIVATE_KEY` 后自动向 `proofmesh-daemon` 开 PR 更新 `release-pins.json`（`continue-on-error: true`，不阻塞发布）。
 
 如需独立热修或回退 Verifier，以及提升用户侧 `:participant-v3` 自动更新通道，仍可按下方操作执行并留档（公网 Production Health 不覆盖这两项）。
@@ -244,6 +251,12 @@ sudo /usr/local/libexec/proofmesh-production-receive --check-host-consumers
 3. 完成代理检查。将 [上游片段](host-upstream.caddy) 安装到 `/opt/proofmesh/production/host-upstream.caddy`，初始指向原 8788。在 Caddyfile 的所有 Host 转发处使用 `import {$PROOFMESH_PRODUCTION_ROOT:/opt/proofmesh/production}/host-upstream.caddy`。校验并重载选定服务，确认旧实例仍能处理请求。按上节完成内部入口和调用方迁移，暂不写 `host-slot`。
 4. 将 `host-green` 链接到已验证的发行目录，先启动并回环验收 `pm-host@green.service`。确认自启和回退路径后，原子切换片段到 8789，校验、重载并核对固定入口与公网版本、提交、集群、MCP 与登录。若两端提交相同，另用按端口区分的访问计数确认流量确实到达新槽。失败则恢复 8788 片段和原配置，确认旧实例接流后才停绿槽。无法确认时保留两端并停止后续操作。
 5. 确认流量、在途请求和后台任务交接后，才能停用旧的单实例。将 `host` 与 `host-green` 对齐到已验收目录，确认仅绿槽自启，最后原子写入内容为 `green` 的 `host-slot`。确认 8788 已空闲，准备下一轮的蓝槽并复核开机与回滚状态，再恢复发布。后续自动切换同样要求后台任务具备单写保障。
+
+### 模型目录写入暂停
+
+首次启用动态目录前安装本版 `receive.py` 和 `pm-host@.service`，执行 `systemctl daemon-reload`，确保两个槽都通过模板启动并得到 `PROOFMESH_HOST_SLOT=%i`。服务用户需要读取生产目录和 `host-slot`。两槽共享同一台 Linux 主机、同一生产目录 inode 和同一 PG 库。单槽不设置该变量。已有目录写入能力但尚未启用该保护的旧进程须先停写并排空，再进行首次升级。
+
+接收器在启动备槽前对生产目录取排他 flock，等待在途目录写入和发布完成，直到公网验证、旧槽退役或回滚结束才解锁。备槽在锁内从 PG 加载最新快照。此时 PUT、DELETE 和文件 reload 返回 503，读取继续，切换完成后请刷新目录和版本再重试。只有 `host-slot` 指向的进程可写。不要绕过接收器手动切槽。异常中断后先核对上游、活动槽和开机单元，重启待接管槽重新加载目录并核对管理概览的 tier_reload.digest 后再恢复流量。
 
 ## 切换后保留上一版的懒加载资源
 

@@ -214,13 +214,17 @@ pub(super) fn verification_job_payload(job: &PublicVerificationJobRecord) -> Val
             let error_code = if ok {
                 Value::Null
             } else {
-                let code = match map.get("execution_class").and_then(Value::as_str) {
-                    Some("ENV_FAULT") => "WORKER_ENV_FAULT",
-                    Some("RESOURCE_LIMIT") => "RESOURCE_LIMIT",
-                    Some("TRANSPORT") => "TRANSPORT_TIMEOUT",
-                    Some("LEASE_CONFLICT") => "LEASE_CONFLICT",
-                    _ => "COMPILE_ERROR",
-                };
+                // Replan stores more specific Host/queue failures than the
+                // legacy execution classes can express. Keep old rows readable.
+                let code = map
+                    .get("error_code")
+                    .and_then(Value::as_str)
+                    .filter(|_| pm_domain::is_replan_verification_job(&job.operation))
+                    .unwrap_or_else(|| {
+                        crate::verifier::verification_error_code(
+                            map.get("execution_class").and_then(Value::as_str),
+                        )
+                    });
                 Value::String(code.into())
             };
             let retryable = match map.get("retryable") {
@@ -299,6 +303,7 @@ pub struct ProofDeliveryCommand {
     pub proof_body: String,
     pub helpers: String,
     pub imports: Option<Vec<String>>,
+    pub auto_narrow_init: bool,
     pub agent_id: Option<String>,
     pub lease_epoch: Option<i32>,
     pub submission_id: Option<String>,
@@ -322,6 +327,13 @@ pub(super) fn decode_proof_delivery_command(
     } else {
         None
     };
+    let auto_narrow_init = optional_bool(args, "auto_narrow_init")?.unwrap_or(false);
+    if auto_narrow_init && (operation != ProofDeliveryOperation::VerifyDraft || imports.is_some()) {
+        return Err(DomainError::BadRequest(
+            "auto_narrow_init requires a draft with imports omitted".into(),
+        )
+        .into());
+    }
     let agent_id = match args.get("agent_id") {
         None => None,
         Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
@@ -339,6 +351,7 @@ pub(super) fn decode_proof_delivery_command(
         proof_body,
         helpers,
         imports,
+        auto_narrow_init,
         agent_id,
         lease_epoch,
         submission_id,
@@ -392,6 +405,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         args: &Value,
         now: f64,
     ) -> Result<Value, DomainError> {
+        let clock = DispatchClock::new(now);
         if session.is_verifier_role() {
             return Err(DomainError::Forbidden(
                 "verifier role restricted to worker endpoints".into(),
@@ -414,6 +428,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             "input_tokens",
             "output_tokens",
             "imports",
+            "auto_narrow_init",
         ];
         if obj.keys().any(|k| !ALLOWED_KEYS.contains(&k.as_str())) {
             return Err(DomainError::BadRequest(
@@ -425,7 +440,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         )?;
         let command =
             decode_proof_delivery_command(operation, args).map_err(native_error_to_domain)?;
-        self.deliver_proof(session, command, now)
+        self.deliver_proof(session, command, clock)
             .await
             .map_err(native_error_to_domain)
     }
@@ -439,12 +454,13 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         job_id: &str,
         now: f64,
     ) -> Result<Value, DomainError> {
+        let clock = DispatchClock::new(now);
         if session.is_verifier_role() {
             return Err(DomainError::Forbidden(
                 "verifier role restricted to worker endpoints".into(),
             ));
         }
-        self.read_verification_job(session, job_id, now)
+        self.read_verification_job(session, job_id, clock)
             .await
             .map_err(native_error_to_domain)
     }
@@ -455,29 +471,31 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         &self,
         session: &McpSession,
         job_id: &str,
-        now: f64,
+        clock: DispatchClock,
     ) -> Result<Value, NativeToolError> {
         // Authorize against the stored DB row FIRST before triggering any
         // outbound external verifier poll or state settlement.
-        let started = std::time::Instant::now();
         let stored = self
             .repo
-            .get_verification_job(job_id, now)
+            .get_verification_job(job_id, clock.now())
             .await
             .map_err(DataError::into_domain)?
             .ok_or_else(|| DomainError::NotFound("verification job not found".into()))?;
         authorize_verification_job(session, &stored)?;
         let job = if stored.pending {
             if let Some(verifier) = &self.config.external_verifier {
-                let now = now + started.elapsed().as_secs_f64();
-                verifier.poll_mcp_job(job_id, now).await?.unwrap_or(stored)
+                verifier
+                    .poll_mcp_job(job_id, clock.now())
+                    .await?
+                    .unwrap_or(stored)
             } else {
                 stored
             }
         } else {
             stored
         };
-        Ok(verification_job_payload(&job))
+        self.with_proof_quota(session, verification_job_payload(&job))
+            .await
     }
 
     pub(super) async fn job_access(
@@ -544,7 +562,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         &self,
         session: &McpSession,
         cmd: ProofDeliveryCommand,
-        now: f64,
+        clock: DispatchClock,
     ) -> Result<Value, NativeToolError> {
         check_scoped_fragment(&cmd.proof_body, "proof_body", false)?;
         check_scoped_fragment(&cmd.helpers, "helpers", true)?;
@@ -576,6 +594,9 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         if let Some(ref imports) = validated_imports {
             payload["imports"] = json!(imports);
         }
+        if cmd.auto_narrow_init {
+            payload["auto_narrow_init"] = json!(true);
+        }
         if cmd.operation == ProofDeliveryOperation::SubmitProof {
             let (inp, outp, tot) =
                 validate_token_usage(cmd.tokens_used, cmd.input_tokens, cmd.output_tokens)?;
@@ -583,30 +604,34 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         }
 
         let request_digest = submission_payload_digest(&payload);
-        let job = if let Some(verifier) = &self.config.external_verifier {
+        let (job, import_hint) = if let Some(verifier) = &self.config.external_verifier {
             verifier
-                .dispatch_mcp_proof(crate::verifier::McpProofDispatchInput {
-                    operation: cmd.operation.as_str().to_string(),
-                    node_id: cmd.node_id,
-                    proof_body: cmd.proof_body,
-                    helpers: cmd.helpers,
-                    imports: validated_imports,
-                    agent_id,
-                    member_id,
-                    authenticated_member: session.auth.member_id.clone(),
-                    instance_session: session.instance_session.clone(),
-                    primary_role: session.auth.primary_role.clone(),
-                    lease_epoch: cmd.lease_epoch,
-                    submission_id: cmd.submission_id,
-                    explicit_submission,
-                    request_digest,
-                    payload_json: payload.to_string(),
-                    lease_ttl_seconds: self.config.default_lease_ttl_seconds,
-                    now,
-                })
+                .dispatch_mcp_proof_with_hints(
+                    crate::verifier::McpProofDispatchInput {
+                        operation: cmd.operation.as_str().to_string(),
+                        node_id: cmd.node_id,
+                        proof_body: cmd.proof_body,
+                        helpers: cmd.helpers,
+                        imports: validated_imports,
+                        agent_id,
+                        member_id,
+                        authenticated_member: session.auth.member_id.clone(),
+                        instance_session: session.instance_session.clone(),
+                        primary_role: session.auth.primary_role.clone(),
+                        lease_epoch: cmd.lease_epoch,
+                        submission_id: cmd.submission_id,
+                        explicit_submission,
+                        request_digest,
+                        payload_json: payload.to_string(),
+                        lease_ttl_seconds: self.config.default_lease_ttl_seconds,
+                        now: clock.now(),
+                    },
+                    cmd.auto_narrow_init,
+                )
                 .await?
         } else {
-            self.repo
+            let job = self
+                .repo
                 .enqueue_verification_job(&EnqueueVerificationJobRequest {
                     operation: cmd.operation.as_str().to_string(),
                     node_id: cmd.node_id,
@@ -621,13 +646,18 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                     request_digest,
                     request_json: payload.to_string(),
                     lease_ttl_seconds: self.config.default_lease_ttl_seconds,
-                    now,
+                    now: clock.now(),
                 })
                 .await
-                .map_err(DataError::into_domain)?
+                .map_err(DataError::into_domain)?;
+            (job, None)
         };
         authorize_verification_job(session, &job)?;
-        Ok(verification_job_payload(&job))
+        let mut reply = verification_job_payload(&job);
+        if let Some(hint) = import_hint {
+            reply["import_hint"] = hint;
+        }
+        self.with_proof_quota(session, reply).await
     }
 }
 
@@ -803,7 +833,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             snapshot.receipt_result_json.as_deref(),
         );
         let job_id = snapshot.job.as_ref().map(|job| job.job_id.as_str());
-        Ok(json!({
+        let payload = json!({
             "status": status,
             "pending": matches!(status, "queued" | "running"),
             "operation": operation,
@@ -814,7 +844,8 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             "job_id": job_id,
             "child_node_ids": child_node_ids,
             "result": result,
-        }))
+        });
+        self.with_proof_quota(session, payload).await
     }
 }
 

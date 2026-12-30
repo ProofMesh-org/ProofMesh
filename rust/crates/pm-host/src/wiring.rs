@@ -59,7 +59,7 @@ pub struct RegistryService<R, S> {
     /// Short-lived cache for the anonymous public snapshot; the Python host
     /// serves the same snapshot for `public_live_cache_seconds`.
     public_live_cache: Arc<[SnapshotCache; 5]>,
-    /// Short-lived TTL + SWR + singleflight cache for role-independent `/api/leaderboard`.
+    /// Snapshot-validated singleflight cache for role-independent `/api/leaderboard`.
     leaderboard_cache: Arc<LeaderboardCache>,
     /// Singleflight coalescer with configurable short TTL + bounded SWR for
     /// authenticated live requests (#890).
@@ -272,23 +272,8 @@ pub struct HostRuntime {
 }
 
 struct ModelTierReload {
-    base: TierConfig,
+    catalog: Arc<CatalogWriter>,
     path: PathBuf,
-    lock: tokio::sync::Mutex<()>,
-}
-
-impl ModelTierReload {
-    async fn read(self: &Arc<Self>) -> Result<(TierSnapshot, BTreeSet<String>), String> {
-        let source = self.clone();
-        tokio::task::spawn_blocking(move || {
-            tier_file::load(&source.path, &source.base).map(|config| {
-                let override_members = config.member_tier_overrides.keys().cloned().collect();
-                (TierSnapshot::prepare(config), override_members)
-            })
-        })
-        .await
-        .map_err(|_| "tier file reader failed".to_owned())?
-    }
 }
 
 fn tier_metadata(snapshot: &TierSnapshot) -> Value {
@@ -321,8 +306,6 @@ pub struct RegistryAccountService<R, S> {
     public_live_cache: Arc<[SnapshotCache; 5]>,
     leaderboard_cache: Arc<LeaderboardCache>,
     live_coalescer: Arc<InFlightLiveCoalescer>,
-    dispatch_coalescer: Arc<InFlightCoalescer<DispatchCoalesceKey, Value>>,
-    member_overrides: Arc<MemberOverrideIndex>,
     static_identities: Vec<(String, Vec<String>, String)>,
     registry: Arc<ServiceRegistry<R, S>>,
     overview: AdminOverviewDeps<R>,
@@ -340,8 +323,6 @@ impl<R: Clone + AccountAdminRepository, S> RegistryAccountService<R, S> {
         public_live_cache: Arc<[SnapshotCache; 5]>,
         leaderboard_cache: Arc<LeaderboardCache>,
         live_coalescer: Arc<InFlightLiveCoalescer>,
-        dispatch_coalescer: Arc<InFlightCoalescer<DispatchCoalesceKey, Value>>,
-        member_overrides: Arc<MemberOverrideIndex>,
         tier_reload: Option<Arc<ModelTierReload>>,
     ) -> Self {
         Self {
@@ -352,8 +333,6 @@ impl<R: Clone + AccountAdminRepository, S> RegistryAccountService<R, S> {
             public_live_cache,
             leaderboard_cache,
             live_coalescer,
-            dispatch_coalescer,
-            member_overrides,
             static_identities,
             registry,
             overview,
@@ -724,26 +703,15 @@ where
                     .into(),
             ));
         };
-        // Serialize from open through publication so a slower read cannot roll back a newer one.
-        let _guard = reload.lock.lock().await;
-        let (next, override_members) = reload.read().await.map_err(|error| {
+        let reload = reload.clone();
+        // Keep the transaction and publication together if the request disconnects.
+        let snapshot = tokio::spawn(async move {
+            reload.catalog.reload(reload.path.clone()).await
+        }).await.map_err(|_| DomainError::Internal("tier reload interrupted".into()))?
+        .inspect_err(|error| {
             tracing::warn!(target: "proofmesh.audit", action = "reload_model_tiers", actor,
                 version = self.registry.live.tier_snapshot().version, %error, "model tier reload failed");
-            DomainError::BadRequest(error)
         })?;
-        // Record the new digest's member-override keys BEFORE publishing the
-        // snapshot so concurrent authenticated live readers never observe an
-        // untracked digest during the publish boundary.
-        self.member_overrides
-            .record(next.digest.clone(), override_members);
-        let snapshot = self.registry.tier_resolver.publish(next);
-        for cache in self.public_live_cache.iter() {
-            cache.invalidate();
-        }
-        self.leaderboard_cache.invalidate();
-        self.live_coalescer.invalidate();
-        self.overview.admin_live_cache.invalidate();
-        self.dispatch_coalescer.invalidate();
         let metadata = tier_metadata(&snapshot);
         tracing::info!(target: "proofmesh.audit", action = "reload_model_tiers", actor,
             result = %metadata, "model tiers reloaded");
@@ -809,11 +777,16 @@ struct WiredServices {
 
 pub(crate) fn load_mcp_config(config: &HostConfig) -> Result<McpConfig, String> {
     Ok(McpConfig {
+        release_after_submit: config.release_after_submit,
         default_lease_ttl_seconds: config.mcp_lease_ttl.as_secs_f64(),
         max_active_leases_per_member: Some(config.max_active_leases_per_member.unwrap_or(4)),
         max_active_leases_per_planner: config
             .max_active_leases_per_planner
             .unwrap_or(pm_service::mcp::DEFAULT_MAX_ACTIVE_LEASES_PER_PLANNER),
+        lease_preemption_enabled: config.lease_preemption_enabled,
+        lease_preemption_hold_threshold_seconds: config.lease_preemption_hold_threshold_secs as f64,
+        lease_preemption_grace_seconds: config.lease_preemption_grace_secs as f64,
+        lease_preemption_claim_window_seconds: config.lease_preemption_claim_window_secs as f64,
         native_decomposition: false,
         ..McpConfig::default()
     })

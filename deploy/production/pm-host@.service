@@ -9,6 +9,7 @@ StartLimitBurst=8
 Type=simple
 User=proofmesh
 Group=proofmesh
+Environment=PROOFMESH_HOST_SLOT=%i
 EnvironmentFile=/etc/proofmesh/server.env
 EnvironmentFile=/etc/proofmesh/pm-host.env
 EnvironmentFile=/etc/proofmesh/pm-host-%i.env

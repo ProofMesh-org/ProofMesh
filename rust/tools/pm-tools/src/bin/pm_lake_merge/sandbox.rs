@@ -5,12 +5,14 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+#[cfg(target_os = "linux")]
 pub const DEFAULT_BWRAP_BIN: &str = "/usr/bin/bwrap";
 pub const ENV_AUTH_TOKEN: &str = "PM_MULTI_MERGE_TOKEN";
 pub const ENV_RECEIPT_KEY: &str = "PM_MULTI_MERGE_RECEIPT_KEY";
 
 /// Isolation mode applied to every `lean` child process.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), derive(Default))]
 pub enum SandboxMode {
     /// Bubblewrap namespace isolation (`--unshare-user --unshare-net
     /// --unshare-pid --unshare-ipc --unshare-uts --new-session
@@ -20,20 +22,15 @@ pub enum SandboxMode {
     Bwrap { bwrap_bin: PathBuf },
     /// Direct execution with `env_clear()`, `PR_SET_NO_NEW_PRIVS`, and
     /// `RLIMIT_CORE=0` (for outer-isolated containers, CI, or non-Linux hosts).
+    #[cfg_attr(not(target_os = "linux"), default)]
     DirectUnsafe,
 }
 
+#[cfg(target_os = "linux")]
 impl Default for SandboxMode {
     fn default() -> Self {
-        #[cfg(target_os = "linux")]
-        {
-            Self::Bwrap {
-                bwrap_bin: PathBuf::from(DEFAULT_BWRAP_BIN),
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            Self::DirectUnsafe
+        Self::Bwrap {
+            bwrap_bin: PathBuf::from(DEFAULT_BWRAP_BIN),
         }
     }
 }
@@ -379,10 +376,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn default_config_and_cli_agree_on_platform_isolation() {
+        #[cfg(target_os = "linux")]
+        let expected = SandboxMode::Bwrap {
+            bwrap_bin: PathBuf::from("/usr/bin/bwrap"),
+        };
+        #[cfg(not(target_os = "linux"))]
+        let expected = SandboxMode::DirectUnsafe;
+        let parsed = parse_sandbox_config(None, None, vec![]).unwrap();
+        assert_eq!(parsed.mode, expected);
+        assert_eq!(SandboxConfig::default().mode, expected);
+    }
+
+    #[test]
     fn bwrap_argv_enforces_full_isolation_ro_project_rw_build_and_masks_secret_files() {
         let tmp = tempfile::tempdir().unwrap();
         let secret_file = tmp.path().join("synthetic-receipt.key");
+        let cache_dir = tmp.path().join("olean-cache");
         std::fs::write(&secret_file, "SYNTHETIC_DUMMY_KEY_NOT_REAL\n").unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
 
         let argv = build_bwrap_args(
             Path::new("/opt/lean/bin/lean"),
@@ -396,7 +408,7 @@ mod tests {
             Path::new("/work/build"),
             "/work/build:/opt/mathlib",
             Some(Path::new("/opt/lean")),
-            std::slice::from_ref(&secret_file),
+            &[secret_file.clone(), cache_dir.clone()],
         );
         let strs: Vec<String> = argv
             .iter()
@@ -441,10 +453,19 @@ mod tests {
             .unwrap()
             .to_string_lossy()
             .into_owned();
+        let canonical_cache = std::fs::canonicalize(&cache_dir)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
         assert!(
             refs.windows(3)
                 .any(|w| w == ["--ro-bind", "/dev/null", canonical_secret.as_str()]),
             "secret file must be masked with /dev/null: {refs:?}"
+        );
+        assert!(
+            refs.windows(2)
+                .any(|w| w == ["--tmpfs", canonical_cache.as_str()]),
+            "cache_dir must be masked with --tmpfs inside bwrap: {refs:?}"
         );
         assert!(
             !refs

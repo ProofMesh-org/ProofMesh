@@ -158,6 +158,7 @@ async fn web_bootstrap_anonymous_shape_headers_and_project_api_modes() {
     assert_eq!(payload["tokenless_workbench"], false);
     assert_eq!(payload["metacognition"], true);
     assert_eq!(payload["project_api"], "legacy");
+    assert_eq!(payload["task_tree_pages"], false);
     assert_eq!(payload["public_dashboard"], true);
     assert_eq!(payload["open_registration"], true);
     assert_eq!(payload["capabilities"], json!(["live", "runtime"]));

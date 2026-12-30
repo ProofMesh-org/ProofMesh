@@ -1,6 +1,7 @@
 //! Atomic parent -> child proof decomposition (`pm-data::repo::nodes::decomposition`).
 //!
 //! Enforces the global acyclic lock-ordering invariant (`nodes (asc) -> tasks`):
+//! - Reserves new child IDs in advisory key order before locking existing rows.
 //! - Locks the parent, shared children and dependency targets in node ID order.
 //! - Locks the task before reading its live graph, both before queueing glue
 //!   and when committing a completed verification under READ COMMITTED.
@@ -29,6 +30,7 @@ struct LockedDecompRow {
     version: i32,
     lease_epoch: i32,
     claimed_by: Option<String>,
+    lease_started_at: Option<f64>,
     lease_expires_at: Option<f64>,
     depends_on: Vec<String>,
     min_tier: Option<String>,
@@ -57,7 +59,7 @@ pub(super) async fn commit_decomposition(
 /// Executes the parent -> child decomposition commit inside the caller's open
 /// PostgreSQL transaction (or savepoint) without committing the outer
 /// transaction.
-/// Global lock order: `github_members -> member_quota -> prover_instances -> nodes (asc) -> tasks -> external_verification_jobs`.
+/// Global lock order: `github_members -> member_quota -> prover_instances -> child ID keys (asc) -> nodes (asc) -> tasks -> external_verification_jobs`.
 /// Callers settling `external_verification_jobs` must update it AFTER acquiring
 /// member quota -> instance -> `nodes` (asc) -> `tasks` here (via savepoint-fenced settlement).
 pub(crate) async fn execute_commit_decomposition_in_tx(
@@ -87,12 +89,14 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
             tx,
             &req.member_key,
             &req.agent_id,
-            req.max_active_leases_per_member,
+            req.max_active_leases_per_member.is_some(),
         )
         .await?
     } else {
         None
     };
+
+    super::lock_new_child_ids(tx, &req.children).await?;
 
     // 1. Acquire ALL involved node row locks in strictly ascending `node_id` order.
     let mut lock_set = BTreeSet::new();
@@ -121,6 +125,7 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
                 version: row.try_get("version")?,
                 lease_epoch: row.try_get("lease_epoch")?,
                 claimed_by: row.try_get("claimed_by")?,
+                lease_started_at: row.try_get("lease_started_at")?,
                 lease_expires_at: row.try_get("lease_expires_at")?,
                 depends_on: decode_json_vec(&depends_raw)?,
                 min_tier: row.try_get("min_tier")?,
@@ -428,6 +433,13 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
                 req.initial_activity_ttl_seconds,
                 false,
             );
+            // Only the preemption clock follows a sole remaining obligation.
+            // The child's activity window and contribution session start now.
+            let lease_started_at = if single_new_obligation {
+                parent.lease_started_at.unwrap_or(now)
+            } else {
+                now
+            };
             let claimed_row = sqlx::query(CAS_CLAIM_NODE)
                 .bind(&req.agent_id)
                 .bind(&parent.model_id)
@@ -440,6 +452,8 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
                 .bind(1_i32)
                 .bind(0_i32)
                 .bind(&req.member_key)
+                .bind(lease_started_at)
+                .bind(None::<&str>)
                 .fetch_optional(&mut **tx)
                 .await?;
             let Some(claimed_row) = claimed_row else {
@@ -554,7 +568,7 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
 }
 
 const LOCK_NODES_FOR_DECOMPOSITION: &str = "
-SELECT node_id, task_id, status, version, lease_epoch, claimed_by, lease_expires_at, statement,
+SELECT node_id, task_id, status, version, lease_epoch, claimed_by, lease_started_at, lease_expires_at,
        depends_on, min_tier, difficulty, preferred_tier, model_id, model_family, harness, harness_version
 FROM nodes
 WHERE node_id = ANY($1)
@@ -592,6 +606,7 @@ SET status = 'DECOMPOSED',
     glue_proof = $2,
     glue_helpers = $3,
     claimed_by = NULL,
+    lease_started_at = NULL,
     lease_expires_at = NULL,
     initial_activity_deadline_at = NULL,
     session_deadline_at = NULL,

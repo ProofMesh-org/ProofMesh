@@ -1,6 +1,6 @@
 # Rust 架构标准与最小模块样板
 
-本文以 `dev` 的 `3fa7b82` 为基线，适用于控制面新增和修改的用例。先按现有三层落地，再对照[门禁实现](../rust/tools/pm-tools/src/bin/check-rust-layers.rs)和[现存例外](../rust/architecture.toml)检查改动。涉及跨仓职责时参阅[系统架构](SYSTEM_ARCHITECTURE.md)。
+本文以 `dev` 的 `3fa7b82` 为基线，适用于控制面新增和修改的用例。先按现有三层落地，再对照[门禁实现](../rust/tools/pm-tools/src/bin/check-rust-layers/boundaries.rs)和[现存例外](../rust/architecture.toml)检查改动。涉及跨仓职责时参阅[系统架构](SYSTEM_ARCHITECTURE.md)。
 
 ## 现行边界
 
@@ -14,8 +14,8 @@
 
 `pm-host` 是装配入口，负责配置、连接池、服务和路由注册。`pm-bench` 从外部通过 HTTP 对拍，不链接内部层或数据库驱动。其余成员见 [Cargo 工作区](../rust/Cargo.toml)。
 
-- 新功能和单一课题优先复用现有模块。新增 crate 先经架构 RFC 评审，说明依赖方向和无法复用的原因，获批后同步成员清单、适用的边界规则和正反测试。
-- 生产文件到 600 行时评估拆分。默认硬上限为 1,000 行。按职责拆分，集成测试放各 crate 的 `tests/`。不新增模拟数据库。[现存例外](../rust/architecture.toml) 中的超长文件、模拟仓储与课题元数据历史额度已全部清零。
+- 新功能和单一课题优先复用现有模块。新增 crate 先经架构 RFC 评审，说明依赖方向和无法复用的原因，获批后同步 [architecture.toml](../rust/architecture.toml) 的 `[members]` 成员清单、适用的边界规则和正反测试。
+- 模块按职责拆分，集成测试放各 crate 的 `tests/`。原千行上限、mock 路径及源码关键词扫描门禁已随 `#1386` 撤除；研究课题边界继续由工作区成员名与 `crates/*/Cargo.toml` 生产依赖检查守护。
 - 研究台算法和专属存储留在独立仓库。研究台通过[项目 HTTP 契约](PROJECT_WORKBENCHES.md)读写工作和交付，不直连平台数据库。平台记录作者声明、复核与来源。人工接受不产生验证通过结论。
 - HTTP 与 MCP 表达同一操作时共用服务、领域类型和授权逻辑。新增工具先对照 [MCP 目录](../rust/crates/pm-service/src/mcp/catalog.rs)说明复用限制。新增请求与回执优先采用强类型，兼容旧接口时用契约测试锁定 JSON 字段。
 
@@ -41,10 +41,10 @@
 
 | 步骤 | 可直接参照的实现 | 关键决定 |
 | --- | --- | --- |
-| 定义输入 | [Submission 与 ProjectAction::validate](../rust/crates/pm-domain/src/projects.rs) | 拒绝未知字段，校验正版本、正租约轮次、请求 ID、配置摘要与 64 KiB 正文上限 |
+| 定义输入 | [Submission](../rust/crates/pm-domain/src/projects/mod.rs) 与 [ProjectAction::validate](../rust/crates/pm-domain/src/projects/action.rs) | 拒绝未知字段，校验正版本、正租约轮次、请求 ID、配置摘要与 64 KiB 正文上限 |
 | 定义事务 | [ProjectRepository 与 execute](../rust/crates/pm-data/src/repo/projects/mod.rs)、[delivery::submit](../rust/crates/pm-data/src/repo/projects/delivery.rs)、[迁移 0016](../proofmesh/schema/sql/migrations/0016-project-workbenches.sql) | 同一连接检查维护状态和项目成员资格，锁定工作行后再查历史回执 |
 | 编排用例 | [ProjectService 的 ProjectApi::execute](../rust/crates/pm-service/src/projects.rs) | 从 `AuthContext` 取成员，校验操作后调用 `project_action`。当前项目回执为 `serde_json::Value` |
-| 接收请求 | [submit 与 Caller::run](../rust/crates/pm-router/src/routes/projects.rs) | 从路径取项目和工作 ID，从 `Input<Submission>` 取正文，构造 `ProjectAction::Submit`，成功响应设为 `no-store` |
+| 接收请求 | [submit](../rust/crates/pm-router/src/routes/projects/handlers.rs) 与 [Caller::run](../rust/crates/pm-router/src/routes/projects.rs) | 从路径取项目和工作 ID，从 `Input<Submission>` 取正文，构造 `ProjectAction::Submit`，成功响应设为 `no-store` |
 | 装配 | [Host 运行时](../rust/crates/pm-host/src/wiring/runtime.rs)、[路由注册](../rust/crates/pm-router/src/registration.rs) | 注入仓储、运行时设置和租期，用 `with_projects` 安装服务，按路由组启用入口 |
 
 提交以 `(project_id, work_id, author_id, request_id)` 为幂等键。锁定工作后用下一条查询读取回执，保证等待并发提交结束的请求能看见已提交的结果。相同字段返回原回执，任何提交字段变化都返回冲突。**先查回执，再检查首次提交的租约**，这样首次成功释放租约后仍能安全重试。
@@ -64,8 +64,8 @@ cargo test --locked --manifest-path rust/Cargo.toml -p pm-host --test project_wo
 SH
 ```
 
-- [PG 用例](../rust/crates/pm-data/tests/pg_projects.rs) 的 `concurrent_claim_expiry_and_receipt_replay` 断言并发重放只写一个事件。`missing_event_rolls_back_the_delivery_and_lease_release` 模拟事件写入失败，检查交付与租约一起回滚，修复后可用原请求重试。
-- [HTTP 用例](../rust/crates/pm-host/tests/project_workbenches.rs) 的 `project_workbenches_over_http` 启动真实 Host。`deliver` 用同一成员并发提交两次，两个 200 回执相同。同键改正文得到 409，错误配置摘要得到 400。还会关闭并重启项目路由，验证回执保持稳定。
+- [PG 用例](../rust/crates/pm-data/tests/pg_projects/work_lifecycle.rs) 的 `concurrent_claim_expiry_and_receipt_replay` 断言并发重放只写一个事件。`missing_event_rolls_back_the_delivery_and_lease_release` 模拟事件写入失败，检查交付与租约一起回滚，修复后可用原请求重试。
+- [HTTP 用例](../rust/crates/pm-host/tests/project_workbenches/main.rs) 的 `project_workbenches_over_http` 启动真实 Host。`deliver` 用同一成员并发提交两次，两个 200 回执相同。同键改正文得到 409，错误配置摘要得到 400。还会关闭并重启项目路由，验证回执保持稳定。
 
 ### 可复制到 PR 的清单
 
@@ -86,8 +86,8 @@ cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin che
 cargo test --locked --manifest-path rust/Cargo.toml -p pm-tools --test layers
 ```
 
-检查器读取生产和构建依赖、指定层的源码引用、工作区成员、文件行数、模拟仓储路径及课题词。它按路径核对例外，无法证明事务顺序或两种协议的行为一致。[Rust CI](../.github/workflows/ci-rust.yml) 还会检查 schema 制品、格式、Clippy、工作区测试、PG16 和最低 Rust 版本。定向检查不能代替这些步骤。
+检查器读取生产和构建依赖、指定层的源码引用、工作区 `[members]` 成员清单，以及成员名与 `crates/*/Cargo.toml` 生产依赖中的课题词（文件行数、mock 路径与源码关键词扫描已随 `#1386` 移除）。它无法证明事务顺序或两种协议的行为一致。[Rust CI](../.github/workflows/ci-rust.yml) 还会检查 schema 制品、格式、Clippy、工作区测试、PG16 和最低 Rust 版本。定向检查不能代替这些步骤。
 
 ## 架构演进与现状（#881）
 
-[#881](https://github.com/ProofMesh-org/ProofMesh/issues/881) 提出的 15 个以内正交 MCP 工具目标已完成（`tools/list` 当前对外暴露 13/15 个规范正交工具，详见 [INTERFACE_CONTRACT.md](INTERFACE_CONTRACT.md#3-mcp-工具登记)），[现存例外](../rust/architecture.toml) 中的超长文件、模拟仓储与课题元数据历史额度亦已清零。其余结构提案（如收敛到 `pm-core`/`pm-store`/`pm-server`、统一 `AppError` 与配置文件支持）仍属后续重构候选，当前检查器继续按上文的现行三层拓扑执行门禁。
+[#881](https://github.com/ProofMesh-org/ProofMesh/issues/881) 提出的 15 个以内正交 MCP 工具目标已完成（`tools/list` 当前对外暴露 13/15 个规范正交工具，详见 [INTERFACE_CONTRACT.md](INTERFACE_CONTRACT.md#3-mcp-工具登记)），[architecture.toml](../rust/architecture.toml) 已收敛为仅维护经 RFC 审批的工作区 `[members]` 清单。其余结构提案（如收敛到 `pm-core`/`pm-store`/`pm-server`、统一 `AppError` 与配置文件支持）仍属后续重构候选，当前检查器继续按上文的现行三层拓扑执行门禁。

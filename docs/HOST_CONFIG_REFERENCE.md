@@ -16,7 +16,7 @@
 | --- | --- | --- | --- |
 | **CoreRead（核心只读，6 组）** | `health`, `runtime`, `live`, `tiers`, `notices`, `tasks` | `core-read`（未配置时默认） | 公开大屏开启时 `runtime`/`live?public=1`/`tiers`/`notices` 支持匿名只读；`runtime` 同时挂载匿名只读的 `GET /api/web/bootstrap`（`no-store`）以及 `307` 重定向至 `/client/v3/*` 的 `/install.sh` 与 `/install.ps1`；`health` 与 `tasks` 始终要求已认证身份；Verifier 角色受限。 |
 | **CoreControl（核心控制面，3 组）** | `metrics`, `mcp`, `planner` | 随 `core` 预设包一起启用（`core` = 6 CoreRead + 3 CoreControl = 9 组） | `metrics` 仅限 Admin；`mcp` 拒绝匿名和纯 Verifier；`planner` 写接口要求 Planner/Admin，并挂载通用的 `GET /api/tasks/{task_id}/credits`（任意已认证身份可读）。已退役的 `verifiers`、`goldbach-ops`、`sync-health`、`goldbach-sync`、`reflux-congestion`、`goldbach-reflux`、`task-breaker`、`goldbach-breaker` 在配置中将被告警忽略。 |
-| **AccountAdminOptIn（账号与管理，2 组）** | `agents`, `admin-control` | **必须显式逐项 opt-in**，永不随 `core` 开启 | `admin-control` 挂载 `/api/admin/{tokens*,github,nodes/*,notices*,maintenance,settings,overview,model-tiers/reload}`，仅限 Admin 或 Host 令牌（具名普通 Planner 403）；`agents` 要求登录成员（启用 GitHub 网页登录 `state.web` 时 `/api/me/tokens*` 也自动开放给已登录成员）。已退役的 `invites`、`github-device`、`auth-device`、`device` 在配置中将被告警忽略。 |
+| **AccountAdminOptIn（账号与管理，2 组）** | `agents`, `admin-control` | **必须显式逐项 opt-in**，永不随 `core` 开启 | `admin-control` 挂载 `/api/admin/{tokens*,github,nodes/*,notices*,maintenance,settings,overview,model-tiers,model-tiers/*}`，仅限 Admin 或 Host 令牌（具名普通 Planner 403）；`agents` 要求登录成员（启用 GitHub 网页登录 `state.web` 时 `/api/me/tokens*` 也自动开放给已登录成员）。已退役的 `invites`、`github-device`、`auth-device`、`device` 在配置中将被告警忽略。 |
 | **OptionalBusiness（可选业务模块，1 组）** | `projects` | **必须显式 opt-in** | `projects` 关闭时本地返回 `404 project_route_not_found`，开启后写接口需认证。已退役的 `patrol` 在配置中将被告警忽略。 |
 
 ### 不受 `PROOFMESH_CAPABILITIES` 控制的条件与常驻路由
@@ -97,13 +97,18 @@ PROOFMESH_CAPABILITIES  >  PROOFMESH_RUST_ROUTES  >  PROOFMESH_RUST_TAKEOVER  > 
 | `PROOFMESH_BUILD_COMMIT` | 无（回退编译期内嵌 commit / 发布标记） | `config.rs`, `config/release.rs` | `/api/runtime` 与 `/api/web/bootstrap` 暴露的 7–40 位十六进制提交 SHA（严格白名单校验） |
 | `PROOFMESH_DEPLOYED_AT` | 无（回退发布标记或版本化文件名） | `config.rs`, `config/release.rs` | `/api/runtime` 与 `/api/web/bootstrap` 暴露的 UTC 部署时间（接受 RFC 3339 或 `YYYYMMDDTHHMMSSZ`） |
 | `PROOFMESH_RELEASE_FILE` | 无（自动探测同目录 `pm-host.release` / 上级 `release.json`） | `config.rs`, `config/release.rs` | 显式发布元数据文件绝对路径（上限 16 KiB，仅在显式环境变量未设时补齐 `commit`/`deployed_at`） |
-| `PROOFMESH_RUST_TIER_OVERRIDES` | 无 | `config.rs`, `config/parsing.rs` | 全局模型分级覆盖规则 |
-| `PROOFMESH_RUST_MEMBER_TIER_OVERRIDES` | 无 | `config.rs`, `config/parsing.rs` | 按成员模型分级覆盖规则 |
-| `PROOFMESH_RUST_MODEL_TIER_OVERRIDES_FILE` | 无 | `config/tier_file.rs` | [模型分级 JSON 文件](MODEL_TIERS.md#运行时更新模型分级)，主变量为空时兼容 `PROOFMESH_MODEL_TIERS_FILE`。启动读取，配置无效会阻止服务启动。启用 admin-control 后通过 `POST /api/admin/model-tiers/reload` 重读。路径与环境基线变更须重启，Rust Host 不支持 SIGHUP 或通用配置 reload。 |
+| `PROOFMESH_RUST_TIER_OVERRIDES` | 无 | `config.rs`, `config/parsing.rs` | 首次导入全局模型分级覆盖规则 |
+| `PROOFMESH_RUST_MEMBER_TIER_OVERRIDES` | 无 | `config.rs`, `config/parsing.rs` | 首次导入成员精确规则 |
+| `PROOFMESH_RUST_MODEL_TIER_OVERRIDES_FILE` | 无 | `config/tier_file.rs` | [模型分级 JSON 文件](MODEL_TIERS.md#运行时更新模型分级)，主变量为空时兼容 `PROOFMESH_MODEL_TIERS_FILE`。启动读取，配置无效会阻止服务启动。启用 admin-control 后通过 `POST /api/admin/model-tiers/reload` 重读。更改路径须重启。环境基线仅首次导入，后续文件变更必须显式重载，重启不覆盖数据库，Rust Host 不支持 SIGHUP 或通用配置 reload。 |
 | `PROOFMESH_RUST_RECLAIM_INTERVAL_SECS` | `5` | `config.rs` | 过期租约回收周期（`1..=300` 秒） |
 | `PROOFMESH_RUST_LEASE_RECLAIM_COOLDOWN_SECS` | `300` | `config.rs` | 原持有成员重新领取同一节点的冷却秒数（整数 `0..=4294967295`，`0` 关闭）。所有 Host 使用同一配置，重启生效 |
+| `PROOFMESH_RUST_LEASE_PREEMPTION_ENABLED` | `0` | `config.rs` | 长期占用租约抢占安全开关。必须显式设为 `1` / `true` 才开放 Prover 的两阶段抢占 |
+| `PROOFMESH_RUST_LEASE_PREEMPTION_HOLD_THRESHOLD_SECS` | `3600` | `config.rs` | 连续持有触发抢占申请的阈值（`1..=86400` 秒） |
+| `PROOFMESH_RUST_LEASE_PREEMPTION_GRACE_SECS` | `1800` | `config.rs` | 抢占申请后的原持有人宽限期（`1..=86400` 秒） |
+| `PROOFMESH_RUST_LEASE_PREEMPTION_CLAIM_WINDOW_SECS` | `1800` | `config.rs` | 宽限期结束后的正式抢占确认窗口（`1..=86400` 秒） |
 | `PROOFMESH_RUST_MCP_LEASE_TTL_SECS` | `1800` | `config.rs` | MCP 节点认领租约 TTL（`60..=86400` 秒） |
 | `PROOFMESH_RUST_DISPATCH_GUARD_TTL_SECS` | `1800` | `config.rs` | v4 项目派发守卫租约 TTL（`60..=86400` 秒；`0` 禁用自动过期） |
+| `PROOFMESH_RUST_RELEASE_AFTER_SUBMIT` | `0` | `config.rs` | 设为 1 允许原提交者自愿提前归还已受理正式证明占用的名额和实例槽位。关闭仅禁用入口，不影响锁题与后台结算 |
 | `PROOFMESH_RUST_MAX_ACTIVE_LEASES_PER_MEMBER` | `4` | `config.rs` | 普通成员及实例认领时的成员活跃租约上限（正整数），每个实例仍限一份 |
 | `PROOFMESH_RUST_MAX_ACTIVE_LEASES_PER_PLANNER` | `16` | `config.rs` | 非实例 Planner/Admin 认领时的成员活跃租约上限（正整数），含强制接管和保留子节点 |
 | `PROOFMESH_TRAFFIC_MODE` | `observe` | `config/parsing.rs` | 查询限流模式（`off` / `observe` / `enforce`） |

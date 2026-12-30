@@ -110,6 +110,8 @@ jobs:
             '. + {engine_commit: $commit, engine_version: $version}' \
             > "$stage/worker/worker-bundle.json"
           cp -a proofmesh/schema "$stage/proofmesh/schema"
+          cargo run --quiet --manifest-path rust/Cargo.toml --locked -p pm-schema-bundle -- --manifest \
+            > "$stage/proofmesh/schema/sql/manifest.json"
           GZIP=-9 tar -czf "$RUNNER_TEMP/pm-host-release.tar.gz" -C "$stage" .
           archive_bytes="$(stat -c '%s' "$RUNNER_TEMP/pm-host-release.tar.gz")"
           printf 'Release archive: %s bytes (%s)\n' \

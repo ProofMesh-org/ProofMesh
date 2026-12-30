@@ -12,18 +12,25 @@
 //!   and isolate per-task errors with backoff so one bad task never blocks the
 //!   queue.
 
-#[path = "pm_lake_merge/builder.rs"]
+#[cfg(all(test, unix))]
+#[path = "pm_lake_merge/build_tests.rs"]
+mod build_tests;
+#[path = "pm_lake_merge/builder/mod.rs"]
 mod builder;
 #[path = "pm_lake_merge/cache.rs"]
 mod cache;
 #[cfg(test)]
 #[path = "pm_lake_merge/dag_tests.rs"]
 mod dag_tests;
+#[path = "pm_lake_merge/diagnostics.rs"]
+mod diagnostics;
+#[path = "pm_lake_merge/file_lock.rs"]
+mod file_lock;
 #[path = "pm_lake_merge/http.rs"]
 mod http;
 #[path = "pm_lake_merge/mem_gate.rs"]
 mod mem_gate;
-#[path = "pm_lake_merge/runner.rs"]
+#[path = "pm_lake_merge/runner/mod.rs"]
 mod runner;
 #[path = "pm_lake_merge/sandbox.rs"]
 mod sandbox;
@@ -292,10 +299,11 @@ fn cmd_verify(flags: &BTreeMap<String, String>) -> Result<(), String> {
         (Some(tmp), p)
     };
 
+    let baseline = opts.resolve_lean_path(&project_dir)?;
     probe_sandbox(
         &opts.sandbox,
         &opts.lean_bin,
-        &opts.base_lean_path,
+        &baseline.joined(None)?,
         &build_dir,
     )?;
     if opts.sandbox.mode == SandboxMode::DirectUnsafe {
@@ -304,7 +312,7 @@ fn cmd_verify(flags: &BTreeMap<String, String>) -> Result<(), String> {
         );
     }
 
-    let outcome = verify_exported_project(&project_dir, &build_dir, &opts)?;
+    let outcome = verify_exported_project(&project_dir, &build_dir, &opts, &baseline)?;
     if let Some(out_path) = flags.get("--outcome-out") {
         fs::write(
             out_path,
@@ -414,7 +422,7 @@ fn init_coordinator(flags: &BTreeMap<String, String>) -> Result<CoordinatorRunti
     probe_sandbox(
         &verify_opts.sandbox,
         &verify_opts.lean_bin,
-        &verify_opts.base_lean_path,
+        &verify_opts.resolve_lean_path(&work_dir)?.joined(None)?,
         &work_dir,
     )?;
     if verify_opts.sandbox.mode == SandboxMode::DirectUnsafe {

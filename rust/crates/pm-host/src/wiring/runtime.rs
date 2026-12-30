@@ -1,4 +1,23 @@
 use super::*;
+use pm_service::verifier::reconciler::{MergeSweep, MERGE_POLL_MIN_INTERVAL};
+
+// Allow two early checks after enqueue and one after a write, across the
+// round-robin cursor. Keep the normal five-second tick for slower jobs.
+async fn next_merge_tick(
+    timer: &mut tokio::time::Interval,
+    last: MergeSweep,
+    previous: MergeSweep,
+) {
+    match last {
+        MergeSweep::Enqueued | MergeSweep::Applied => timer.reset(),
+        MergeSweep::Pending if previous == MergeSweep::Enqueued => {}
+        MergeSweep::Idle | MergeSweep::Pending => {
+            timer.tick().await;
+            return;
+        }
+    }
+    tokio::time::sleep(MERGE_POLL_MIN_INTERVAL).await;
+}
 
 /// Builds the full service graph, router, and optional Phase 2 background tasks
 /// (single-active `LeaseReclaimer` and opt-in loops).
@@ -46,22 +65,23 @@ async fn build_with_github(
             // Shared in-memory MCP presence TTL tracker (#1093): MCP heartbeats
             // and live dashboard snapshots observe the same map without PG writes.
             let presence_tracker = Arc::new(pm_service::presence::PresenceTracker::default());
-            let base_tier_config = TierConfig {
-                tier_overrides: config.tier_overrides.clone(),
-                member_tier_overrides: config.member_tier_overrides.clone(),
-            };
-            let (tiers, tier_reload) = match config.tier_overrides_file.clone() {
-                Some(path) => {
-                    let tiers = tier_file::load(&path, &base_tier_config)?;
-                    let reload = Arc::new(ModelTierReload {
-                        base: base_tier_config,
-                        path,
-                        lock: tokio::sync::Mutex::new(()),
-                    });
-                    (tiers, Some(reload))
-                }
-                None => (base_tier_config, None),
-            };
+            let file = config
+                .tier_overrides_file
+                .as_ref()
+                .map(|path| tier_file::load(path, &TierConfig::default()))
+                .transpose()?
+                .unwrap_or_default();
+            let tiers = TierConfig::new(
+                repositories
+                    .init_model_tiers_with_file(
+                        &config.tier_overrides,
+                        &config.member_tier_overrides,
+                        &file.tier_overrides,
+                        &file.member_tier_overrides,
+                    )
+                    .await
+                    .map_err(|e| format!("failed to initialize model tiers: {e}"))?,
+            );
             let override_members: BTreeSet<String> =
                 tiers.member_tier_overrides.keys().cloned().collect();
             let mut registry =
@@ -97,26 +117,36 @@ async fn build_with_github(
                 repositories.clone(),
                 config.planner_can_create_tasks,
             ));
-            let host_settings: Arc<dyn SettingsControlService> =
-                Arc::new(HostSettingsService::new(operator_settings.clone()));
             let member_overrides = Arc::new(MemberOverrideIndex::new(
                 registry.live.tier_snapshot().digest.clone(),
                 override_members,
             ));
-            let read = Arc::new(
-                RegistryService::new(
-                    registry.clone(),
-                    config.public_live_cache,
-                    HealthExtras {
-                        l1_sandbox: config.l1_sandbox.clone(),
-                        unsafe_host_l1: config.unsafe_host_l1,
-                        metacognition: config.metacognition,
-                    },
-                )
-                .with_settings(host_settings.clone())
-                .with_member_overrides(member_overrides)
-                .with_private_live_cache_ttl(config.private_live_cache),
-            );
+            let read = RegistryService::new(
+                registry.clone(),
+                config.public_live_cache,
+                HealthExtras {
+                    l1_sandbox: config.l1_sandbox.clone(),
+                    unsafe_host_l1: config.unsafe_host_l1,
+                    metacognition: config.metacognition,
+                },
+            )
+            .with_member_overrides(member_overrides)
+            .with_private_live_cache_ttl(config.private_live_cache);
+            let admin_live_cache = Arc::new(AdminLiveCache::new(config.private_live_cache));
+            let catalog = Arc::new(CatalogWriter::new(
+                repositories.clone(),
+                &read,
+                admin_live_cache.clone(),
+            ));
+            let tier_reload = config.tier_overrides_file.clone().map(|path| {
+                Arc::new(ModelTierReload {
+                    catalog: catalog.clone(),
+                    path,
+                })
+            });
+            let host_settings: Arc<dyn SettingsControlService> =
+                Arc::new(HostSettingsService::new(operator_settings.clone(), catalog));
+            let read = Arc::new(read.with_settings(host_settings.clone()));
 
             let host_telemetry = Arc::new(HostTelemetry::new(
                 router_telemetry.clone(),
@@ -181,14 +211,18 @@ async fn build_with_github(
                         let mut cursor = String::new();
                         let mut timer = tokio::time::interval(Duration::from_secs(5));
                         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                        let mut last = MergeSweep::Idle;
+                        let mut previous = MergeSweep::Idle;
                         loop {
                             tokio::select! {
                                 _ = stop.changed() => break,
-                                _ = timer.tick() => {}
+                                _ = next_merge_tick(&mut timer, last, previous) => {}
                             }
-                            if let Err(error) = merger.reconcile_merge(&mut cursor).await {
+                            previous = last;
+                            last = merger.reconcile_merge(&mut cursor).await.unwrap_or_else(|error| {
                                 tracing::warn!(%error,"full-file verifier reconciliation failed");
-                            }
+                                MergeSweep::Idle
+                            });
                         }
                     }));
                     handles.push(spawn_verifier_reconciler_loop(
@@ -316,13 +350,11 @@ async fn build_with_github(
                     summary: AdminOverviewSummary::from_config(config),
                     operator_settings: operator_settings.clone(),
                     github: GitHubAccountService::new(repositories.clone()),
-                    admin_live_cache: Arc::new(AdminLiveCache::new(config.private_live_cache)),
+                    admin_live_cache,
                 },
                 read.public_live_cache.clone(),
                 read.leaderboard_cache.clone(),
                 read.live_coalescer.clone(),
-                read.dispatch_coalescer.clone(),
-                read.member_overrides.clone(),
                 tier_reload,
             ));
             let runner_routes = pm_service::verifier::lanes::runner::RunnerRoutes::from_config(
@@ -465,4 +497,29 @@ pub async fn build_host_router_with_github(
     build_with_github(config, Some(github))
         .await
         .map(|runtime| runtime.router)
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn merge_checks_are_bounded_and_keep_the_normal_tick() {
+    use MergeSweep::*;
+    let mut timer = tokio::time::interval(Duration::from_secs(5));
+    let mut previous = Idle;
+    let start = tokio::time::Instant::now();
+    for (last, second) in [
+        (Idle, 0),
+        (Idle, 5),
+        (Enqueued, 6),
+        (Pending, 7),
+        (Pending, 10),
+        (Pending, 15),
+        (Applied, 16),
+        (Idle, 20),
+        (Enqueued, 21),
+        (Idle, 25),
+    ] {
+        next_merge_tick(&mut timer, last, previous).await;
+        assert_eq!(start.elapsed().as_secs(), second);
+        previous = last;
+    }
 }

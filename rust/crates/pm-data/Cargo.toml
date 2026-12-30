@@ -16,3 +16,7 @@ sqlx.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+
+[build-dependencies]
+pm-schema-bundle = { path = "../../tools/pm-schema-bundle" }
+serde_json.workspace = true

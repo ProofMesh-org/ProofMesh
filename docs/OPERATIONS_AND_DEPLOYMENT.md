@@ -39,17 +39,25 @@ Rust Host 原生提供 GitHub Web 与设备登录（[接口契约](INTERFACE_CON
 - 管理员通过 `POST /api/admin/notices` 发布公告（按 `request_key` 幂等，`audience` 为 `human` / `agent`，`action` 支持 `inform`（默认）/ `normal` / `pause` / `focus`，后三项仅限 `agent`），通过 `POST /api/admin/notices/revoke` 撤销。
 - 成员通过 `GET /api/site-notices` 读取站点公告；已认证 Agent 通过 `GET /api/notices`（`after_id` / `unread=1` 分页）读取广播通知，并在 MCP 中通过 `notices(action="list")` 读取、`notices(action="ack", notice_id=...)` 确认通知（仅提供只读 `GET /api/notices` 与 MCP 工具，无对应的 HTTP 确认接口）。常规 MCP 成功响应的 `result._meta["proofmesh/broadcasts"]` 也会携带当前调度策略与未确认通知。
 
+## 模型目录迁移与回滚
+
+1. 备份数据库、两项分级环境变量和 JSON 覆盖文件。匿名和持有成员例外的人分别记录 `GET /api/models/tiers` 及代表性 ID 与别名的 `classification`。停写后运行新 Host 的 `--migrate` 和 `--check-migrations`。
+2. v4.5.1 已包含 0045 task-multi-file-merge，升级和新装均按版本顺序执行未登记的迁移。已登记 26122904 或 26123023 的 dev 库仍会补跑缺少的 26122903 model-tiers，无须修改已有账本。种子为 49 条评测记录、4 条路由默认（含 chatgpt-dot）、3 条待定、4 条历史特例、1 条保留名及 7 个别名。首启保留原环境与文件配置，核对 `SELECT imported_at FROM pm_model_import`。即使配置为空也会完成一次性导入。失败时事务回滚，修正后重试。重启或清空目录均不会重新填充。未发布的目录草案（含未加入 Dot 的旧种子）与当前迁移账本不兼容，草案测试库应从迁移前备份重建，禁止改写账本。
+3. 对照升级前的分级、来源和别名。例如 `example=B;ex*=C` 与 `Ada:example=A` 下，Ada 的 example 为 A，普通成员为 B，extra 为 C。核对试查、MCP `list_work` 的 `dispatch_queue` 视图和新认领。旧租约、历史署名不追改。
+4. 只运行一个活动 Host。管理写入与文件重载共用锁，事务内读回完整目录，提交后一起更新快照、摘要和缓存。其他进程不接收通知，接管前须重启。蓝绿部署必须先升级[接收器和双槽服务单元](../deploy/production/README.md#模型目录写入暂停)，切换期间目录写入返回 503。通过[管理接口](MODEL_TIERS.md#管理全局目录)维护目录，审计查 `SELECT actor,changed_at,action,model_id,tier,aliases FROM pm_model_audit ORDER BY id DESC`。
+5. 回滚前停写，另存当前目录、审计和新增业务数据。在隔离库验证旧版可带原环境和文件直接启动，保留 26122903 表与迁移账本，不执行旧版迁移。旧二进制直接启动与发布预检不同，旧版 `--check-migrations` 和接收器预检会拒绝多出的账本条目。需要走旧版发布流程时先恢复对应版本的备份并核对业务增量，禁止跳过预检。旧版仅读取旧配置，无法反映新增目录编辑。若旧版拒绝启动，恢复升级前整库备份并核对增量业务数据后再切流。不要删除导入标记或修改已登记的迁移。
+
 ## 模型分级热重载
 
 1. 先将 `{}` 或[完整规则](MODEL_TIERS.md#运行时更新模型分级)写入 Host 可读的 `/etc/proofmesh/model-tiers.json`。在 systemd 环境文件中设置 `PROOFMESH_RUST_MODEL_TIER_OVERRIDES_FILE=/etc/proofmesh/model-tiers.json`，在原有能力列表加入 `admin-control`。首次启用或更改环境变量后重启服务。旧 Host 的 SIGHUP、通用 reload 不适用于 Rust Host。
-2. 后续在同目录生成完整临时文件，核对属主、读权限后用 rename 原子替换。以 Admin 或 Host 身份对每个进程调用下列接口。请求只触发读取预设路径，规则由运维端维护。
+2. 后续在同目录生成完整临时文件，核对属主、读权限后用 rename 原子替换。以 Admin 或 Host 身份对活动进程调用下列接口。请求只触发读取预设路径，规则由运维端维护。
 
 ```sh
 curl -fsS -X POST -H "Authorization: Bearer $ADMIN_TOKEN" "$BASE/api/admin/model-tiers/reload"
 curl -fsS -H "Authorization: Bearer $ADMIN_TOKEN" "$BASE/api/admin/overview"
 ```
 
-3. 比对响应和概览的 `tier_reload`，确认进程内版本递增、跨副本摘要一致。在 Host 日志中查找 `proofmesh.audit` 的 `reload_model_tiers`（成功 info、失败 warn，保留该目标的 info 日志）。用领题身份试查 `/api/models/tiers?model_id=lab-new` 和 `/api/dispatch/queue?model_id=lab-new`。
+3. 比对响应和概览的 `tier_reload`，确认进程内版本递增、摘要符合预期。在 Host 日志中查找 `proofmesh.audit` 的 `reload_model_tiers`（成功 info、失败 warn，保留该目标的 info 日志）。用领题身份试查 `/api/models/tiers?model_id=lab-new` 和 `/api/dispatch/queue?model_id=lab-new`。
 4. 失败时按错误中的行列或规则序号修复并重试。回滚时恢复前版文件或写入 `{}` 再触发，成功前继续使用上次有效规则。删除文件会导致读失败，后续启动也会失败。
 
 ## 降低轮询流量
@@ -57,13 +65,14 @@ curl -fsS -H "Authorization: Bearer $ADMIN_TOKEN" "$BASE/api/admin/overview"
 Web 与直接调用 HTTP API 的脚本应启用自动解压（例如 `curl --compressed`）。Host 内的流量预算按代理压缩前的响应体计量。
 
 - 首页使用 `GET /api/cluster/live?public=1&view=online`，只取 `online.total_nodes`、`online.window_seconds` 及同口径 `online.provers` 状态摘要（含 `working_count` / `connected_count`）。
+- 匿名看板的 `200` 和 `304` 使用相同的弱 ETag 和 `Cache-Control: public, max-age=3, stale-while-revalidate=10`。中间缓存须按完整查询串和 `Vary: Authorization, Cookie, X-Request-Id` 区分响应。只要请求携带其中任一头，或调用者已认证，即使看到脱敏视图也保留 `private, no-cache`。不要用可能短时过期的看板数据判断部署是否刚刚完成。
 - 监控页通过 `omit=leaderboards`、`omit=tasks_summary` 或 `omit=tasks_summary,leaderboards` 省略未展示的片段。
-- 工作台通过 `GET /api/tasks/{id}?include_proofs=0` 省略合并源码。
+- `GET /api/tasks/{id}` 需要 `Tasks` 读权限，默认返回摘要（`include_proofs=0`）。`0`、`false` 和省略参数均隐藏 `PRUNED` 节点、`merged_source` 与 `merged_manifest`，同时为授权 Planner、Admin、Prover 保留 `pending_proposals`，所以 v2.15.0 `planner-watch` 仍可轮询待审提案。需要完整节点、合并源码或清单的脚本须显式传 `include_proofs=1` 或 `include_proofs=true`。字段权限见[接口契约](INTERFACE_CONTRACT.md)，摘要和完整视图使用隔离的 ETag。
 - 任务列表、详情、调度队列和排行榜支持 `If-None-Match` 条件请求，未变化时返回空体 `304`。
 
 ### 可选的代理流量计量
 
-随附的 [traffic.caddy](../deploy/traffic.caddy) 在 Caddy 2.11.6 验证过。将该文件放到 Caddyfile 同目录，在 Caddy 服务环境中将 `PROOFMESH_TRAFFIC_LOG` 设为私有目录中的可写绝对文件路径，再在站点块里加入 `import traffic.caddy`。日志按 8 MiB 轮转，最多保留三份归档，保留期 48 小时；仅使用固定路径分类，不含凭据和用户标识。按路径与编码汇总：
+随附的 [traffic.caddy](../deploy/traffic.caddy) 已用 Caddy 2.11.9 验证。将该文件放到 Caddyfile 同目录，在 Caddy 服务环境中将 `PROOFMESH_TRAFFIC_LOG` 设为私有目录中的可写绝对文件路径，再在站点块里加入 `import traffic.caddy`。日志按 8 MiB 轮转，最多保留三份归档，保留期 48 小时。路径、方法、请求接受编码和响应编码均用固定分类，不记录原始路径、请求头或用户标识。按路径与编码汇总：
 
 ```sh
 jq -s 'group_by([.pm_route,.pm_encoding]) | map({
@@ -72,6 +81,19 @@ jq -s 'group_by([.pm_route,.pm_encoding]) | map({
   unchanged: (map(select(.status == 304)) | length)
 })' "$PROOFMESH_TRAFFIC_LOG"
 ```
+
+#### POST /mcp 压缩观察（#791）
+
+从仓库根目录用 jq 1.6+ 逐行读取同一观测窗口的 JSON 日志，轮转文件先解压并避免重复计入。保留原始日志在受控机器上，只分享汇总。
+
+```sh
+jq -Rn -f deploy/mcp-traffic.jq "$PROOFMESH_TRAFFIC_LOG"
+```
+
+- `post` 只统计有明确 POST 标签的 MCP 响应，`not_modified`、`rate_limited` 分列 304 和 429。历史日志没有方法标签，记入 `unknown_method`，不能反推为 POST。其他方法、坏行见 `other_method`、`invalid_lines`。
+- `success_body` 只计有正文的 2xx 响应。`unencoded` 只计其中响应编码为空或为 identity 的部分，按请求数和响应字节分别计算百分比，分母为零时返回 null。未知编码计入分母并单列 `unknown_encoding`。字节取 Caddy 的 `size`，不含请求、响应头、TLS 或 CDN 开销。
+- `by_accept` 按请求的 `Accept-Encoding` 分组。单值 `identity`、单值 `gzip`、缺失或空值 `empty` 各自计数，列表、权重和其他值归 `other`，无分类记为 `unknown`。每组分别汇总成功正文和其中的未压缩部分。
+- 对照 `by_accept.identity` 和 `by_accept.gzip.unencoded` 可区分明确只请求原文的流量和请求 gzip 但仍收到原文的流量。后者还应检查压缩路由、响应大小及类型。示例站点的 `encode @polling` 未包含 `/mcp`。缺少请求头或出现 `gzip;q=0` 都不能作为客户端支持 gzip 的证据。先核对样本覆盖与错误率，统计本身不会开启压缩或限流。
 
 ## Caddy 与 `pm-host` 的同域部署
 
@@ -144,19 +166,69 @@ psql -X -v ON_ERROR_STOP=1 --dbname=service=proofmesh-restore \
 
 按 `operation`、`status`、`pending` 和创建年龄分别统计。以事务开始时间 `as_of` 为准，`created_days_ago` 为 0 表示不足 24 小时，1 表示满 24 小时且不足 48 小时，负值提示未来时间。每组的 `latest_update_days_ago` 取最近一次更新，轮询或结算均可改变它。两者都无法说明读取频率。`jobs_with_result` 仅计非空结果，不代表验证成功。输入、请求、结果分别汇总 `pg_column_size`，另列最大单份输入。结果全为 NULL 时结果字节为 0。列字节受存储压缩影响，无法直接推算表、索引、备份大小或可回收空间。
 
-**保留边界**。现行路径不按年龄淘汰作业，`DONE` 也保留完整记录。
+**压缩评估**。对同一组作业，分别比较输入、请求和结果的两种大小。以输入为例，`payload_text_bytes` 统计数据库编码下的原文总字节，`payload_bytes` 统计实际列值大小，`compressed_payloads` 统计 PG 已压缩的份数。请求和结果分别使用 `request`、`result` 对应列。行外存储也可能未压缩，小值的存储头可能使列值大于原文。计算压缩覆盖率时，输入和请求的分母都是 `jobs`，结果的分母用 `jobs_with_result`。结果全为 NULL 时，原文字节和压缩份数均为 0，跳过结果覆盖率计算。
+
+评估归档时，先单独汇总 `DONE` 且 `pending = false` 的组，保留各操作和年龄窗口的分布。在隔离库对同一批输入和请求试压，比较候选归档（含索引与元数据）和当前列值的总大小。PG 已经节省的字节不能再计入归档收益。另测完整备份体积和取回延迟，先验证恢复与重放，再决定是否分层。
+
+**保留边界**。Host 默认完整保留作业，包括 `DONE`。只有下述离线维护命令可以缩减已结算正文。作业、请求、结果、归属信息和提交回执均不按年龄删除。
 
 | 用途 | 需要保留的关联与内容 |
 | --- | --- |
 | 派发、重启和迟到回执 | 未决作业保留完整 `payload_json`、`verifier_target`、`verifier_request_id`、`verifier_request_json`、任务与节点标识、版本、租约代次和时间。拆解可能整体切换计划，须一并恢复当前请求与对应输入。 |
 | 归属、去重和历史查询 | 保留 `job_id`、六元组 `(operation, member_id, agent_id, node_id, lease_epoch, submission_id)`、`authenticated_member`、`instance_session`、`explicit_submission`、`request_digest`、状态、待决标志和 `result_json`。同时保留已有 `submission_receipts`。草稿没有独立提交回执，不能仅靠回执表恢复。 |
-| 申诉和重验 | 已结算输入与验证请求可作为后续分层评估对象。摘要不能还原正文或拆解计划。保留同一快照的任务、节点、作业、提交回执和 `verifications` 等关联记录。节点事件归档无法替代全库备份。 |
+| 申诉和重验 | 摘要不能还原正文或拆解计划。申诉和重验期内保留原文。需要长期重验时保留可取回的同快照任务、节点、作业、提交回执和 `verifications` 等关联记录。节点事件归档无法替代全库备份。 |
+
+**按需测量和单批压缩（#1229）**
+
+从仓库根目录构建 `cargo build --locked --manifest-path rust/Cargo.toml -p pm-data --bin pm_job_retention`。将二进制放入运维环境的 PATH，通过 `PROOFMESH_DATABASE_URL` 使用受控数据库角色。显式指定单个 schema，不回退到其他 schema。先在隔离恢复库或只读副本执行报告，示例中的 30 天仅用于测量。
+
+```sh
+pm_job_retention report public 2592000
+```
+
+`groups` 按 `status / operation / pending` 分组。每组返回 `jobs`、`payload_bytes`、自创建起算的 `max_age_secs` 和 `median_age_secs`。`eligible_payload_bytes` 是符合下述条件的整列当前存储字节之和，包含保留字段。实际节省量需要前后两次测量。报告会扫描全表、计算中位数并解析候选输入，按需低频执行。命令的单条 SQL 超时为 60 秒。
+
+1. 确认申诉期、重验需求和保留期限。在隔离库演练备份恢复和原文取回，通过后才在目标库使用写入角色。没有可核验的原文备份时保持默认设置。
+2. 显式执行 `pm_job_retention compact public 2592000 32 --apply`。窗口必须为正秒数，单次最多写入指定的 1 至 256 行。命令只处理一批，输出 `compacted` 行数。按节点、作业的锁顺序跳过竞争行，写前复查引用。即使返回 0 也可能仍有锁竞争。
+3. 用同一窗口重跑报告，按下面的恢复步骤核对结果。抽样从备份按 `job_id` 取出原字段，解码 JSON 字符串后对 UTF-8 字节计算长度和 SHA-256，分别核对原位置标记的 `original_bytes` 和 `content_sha256`，并确认 `compacted=true`。此摘要只覆盖该原字段，验证请求中的摘要覆盖组装内容。压缩会改变作业表的整表摘要，须分别保存压缩前后的恢复基线。发生差异时停止下一批，在隔离库核对对应快照。
+
+仅当创建和最后更新均早于窗口、状态为 `DONE`、`pending=false` 且已有结果时考虑压缩。任何 `nodes.verifying_job_id` 引用都会阻止处理。提案表没有作业外键，提案编号可能由作业编号和提案属性散列得到，因此整个目标节点有 `PENDING` 提案时均跳过。仅对 `verify_draft / submit_proof` 顶层至少 256 字节的字符串 `source`、`proof_body` 做替换。跳过无效 JSON、重复键和无法转为 jsonb 的输入。其他字段保留原值，JSON 空白和键顺序可能变化。替换后未压缩的整列加存储头须小于当前 `pg_column_size`，以免放大已由 TOAST 压缩的输入。
+
+**读写路径核对**
+
+| 路径 | 原文和永久保留字段的用途 |
+| --- | --- |
+| pm-service 的 `mcp/jobs`、`verifier/reconciler`，pm-data 的 `external_verifier/mcp_jobs`、`helpers` | 提交时按输入算 `request_digest`，补充有效 imports 后预留。组装源码随派发发送，库内请求保存信封。预留、按键或编号查找返回内部记录，重放核对身份、提交键和摘要，隐式重试另读 `pending / result_json`。草稿后台扫描已省略原文。确认和换计划仅更新未决记录。 |
+| `reconciler/fault`、`external_verifier/settle`、`nodes/proof_quota`（#1377） | 未决正式证明需正文、helpers、imports、tokens，以及请求和锁归属才能提交。保留版本、租约、请求编号与信封、配额释放和探测字段，供对账、确认与故障恢复。结算写结果和审计。已结算作业轮询与迟到提交直接返回既有记录，写入受 pending 和请求绑定保护。 |
+| `reconciler/decomposition`、`reconciler/replan/jobs` | 拆解依赖原计划、内联选择和当前请求。重规划在结算后仍逐字比较意图与请求，恢复还核对作用域。四类拆解及重规划操作全部保留原文。 |
+| `nodes/verification`、`nodes/claim/sql`、`tasks`、`mcp/jobs` | 编号查询、引用可见性、按提交键的历史快照、上次错误、最近活动依赖归属、结果、回执和时间。压缩不更新 `updated_at`。历史成功回执优先于作业结果。 |
+| pm-router 的 `routes/mcp` 和 pm-host 的 `wiring/adapters`、`background` | HTTP 和 MCP 经服务层投递、查询，后台只对账未决作业。两层均不直接读写三个 JSON 列。项目交付使用独立的 `pm_delivery_verifications`，不在本命令范围内。 |
 
 **隔离恢复验收**。按[回滚手册](host-rollback.md)恢复到独立空库，隔离真实派发和后台写入。先核对迁移清单、按状态及操作汇总的条数和受控样本的原文、请求、摘要及结果。恢复时间会改变年龄分组，重写可能改变列字节。再用合成作业检查以下行为。
 
 1. 按原提交键只读回查，按编号核对已完成作业。原身份同键同内容重放返回相同结果，换内容冲突，跨成员或不匹配的实例无法读取。按编号查询未决作业可能触发对账，只在隔离验证器下测试。
 2. 模拟未决请求重启、拆解计划替换和晚到结果。旧请求不能覆盖新计划，重复完成不能改写结果、重复扣退预算或增加验证记录。核对有回执的正式提交和无回执的草稿。
 3. [队列回归](../rust/crates/pm-data/tests/pg_queue_integration/external_job_storage.rs)覆盖大小输入、窗口边界、提交回执和迟到重放。仅在一次性 PG16 测试库设置 `PROOFMESH_DATABASE_URL` 和 `PROOFMESH_REQUIRE_PG_TEST=1`，运行 `cargo test --locked --manifest-path rust/Cargo.toml -p pm-data --test pg_queue_integration external_job_storage`。
+
+**同快照内容比对**。如需验证迁移存储或归档取回前后的数据，在任何重放、补派或其他写入之前执行[恢复比对](sql/external-verification-recovery.sql)。准备两份无写入的隔离库，将 `proofmesh-reference` 指向可信基线，将 `proofmesh-restore` 指向同一快照的待验副本。两边使用 PG16、UTF-8、相同的迁移版本、列顺序、类型和 Host schema，并确保只读角色能读取两张表的全部行。不要拿当前在线库和旧备份比较。示例从仓库根目录执行：
+
+```sh
+(
+  set -eu
+  recovery_summary() {
+    PGCLIENTENCODING=UTF8 psql -X -qAt -v ON_ERROR_STOP=1 --dbname="service=$1" \
+      -c 'BEGIN READ ONLY' -c 'SET LOCAL statement_timeout = 30000' \
+      -f docs/sql/external-verification-recovery.sql -c 'ROLLBACK'
+  }
+  baseline=$(recovery_summary proofmesh-reference)
+  restored=$(recovery_summary proofmesh-restore)
+  test "$(printf '%s\n' "$baseline" | wc -l)" -eq 2
+  test "$baseline" = "$restored"
+  echo 'External jobs and submission receipts match.'
+)
+```
+
+每张表只输出表名、行数和整表内容摘要，空表也有一行。按行对键和所有字段的 PG16 二进制表示一起计算摘要，再分桶排序汇总。两份输入对调、空字符串替换 NULL 或回执内容变化都能检出，物理顺序与列压缩无关。查询会读取全部大字段并可能用到排序临时空间，只在隔离环境按需执行。超时、缺行或不一致时停止验收，先核对快照来源、schema 和读取权限。摘要仅限内部比对，仍需独立核对备份来源、文件校验值、其余关联表和上面的重放行为。
 
 另行评估冷热分层前，按操作和年龄测量实际回读，明确申诉与保留期限，演练冷存校验、取回、失败回退及删除联动。作业表对节点和任务有级联外键，其他关联表可能阻止删除。应在合成库验证合法删除后无孤立副本，拒绝删除时仍可回查。未通过这些检查时保留现有数据。
 
@@ -191,7 +263,7 @@ caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile
 | 浏览器引导 | `GET /api/web/bootstrap` | `200` | 合法 JSON，`.capabilities` 为数组；设置 `EXPECTED_SHA` 时 `.commit` 精确匹配，部署流程同时断言 `installer_origin` 等于组织变量且 `installer_channel=dev`；防止前端引导路由回退为 404（#1003）。 |
 | 公开实时大屏 | `GET /api/cluster/live?public=1` | `200` | 合法 JSON，包含 `.online` 与 `.leaderboards` 对象。 |
 | 站点公告 | `GET /api/site-notices` | `200` | 合法 JSON，验证匿名公告接口可读。 |
-| 模型分级 | `GET /api/models/tiers` | `200` | 合法 JSON，验证静态模型分级契约可达。 |
+| 模型分级 | `GET /api/models/tiers` | `200` | 合法 JSON，验证数据库模型分级契约可达。 |
 | 公开项目列表 | `GET /api/v4/projects` | `200` | 合法 JSON，包含 `.items` 与 `next_after`；`STAGING_REQUIRE_PUBLIC_PROJECTS=1` 时列表为空阻断。 |
 | 健康检查鉴权墙 | `GET /api/health` | `401` | 匿名必须拒绝，防止误关闭 Host 鉴权。 |
 | 任务列表鉴权墙 | `GET /api/tasks` | `401` | 匿名必须拒绝。 |
@@ -220,10 +292,10 @@ SSH_TARGET=proofmesh-staging bash scripts/manual_deploy_staging.sh \
 
 - 切换至独立适配器时，须从 `/etc/proofmesh/pm-host.env` 清理已退役的 `*GOLDBACH*` 与 `PROOFMESH_REPORT_SECRET` 环境变量，并移除 `goldbach-ops` / `sync-health` / `reflux-congestion` / `task-breaker` 能力名（滚动升级期间 Host 会告警忽略）。
 - 已退役的 `/api/goldbach/{sync-health,reflux-congestion,task-breaker}`、`/api/admin/goldbach*` 与 `/api/tasks/{task_id}/certificate` 均由 `pm-host` 返回 `404 route_retired` 并指引使用独立 `ProofMesh-Adapter-Goldbach`；通用贡献署名接口 `GET /api/tasks/{task_id}/credits` 保留于 `planner` 能力组（详见[Host 配置参考](HOST_CONFIG_REFERENCE.md)）。
-- **纯 Rust Host 整题预检**：启用 Host 后台任务与可信外部 Lean Verifier 后，Host 自动对处于 `ACTIVE`、`merge_version > 0` 且节点全部已验证/已拆分/已剪枝的 Lean 任务（单文件上限 2 MiB）执行整文件预检。成功通过的回执在同一事务写入 `merged_source` 并置位 `PREFLIGHT_PASSED`；`proof_rejected` 记为 `MERGE_FAILED`；`infra_fault` / `not_run` / 通信中断则保留 `ACTIVE` 并按任务版本退避重试。外部适配器按公开任务与交付契约回读预检结果并在提交前复核可用源码。
-  - 合并读取预算为 **16 MiB**，估算任务文本、未裁剪节点所用的正文和辅助代码、导入、依赖及图结构开销。成品源码仍限 2 MiB。遇到 `whole-task merge input deferred` 时，Host 保留任务状态，游标继续前进。`task_merge_retries.generation` 的 `:load:<merge_version>:<原因>` 后缀区分超预算（`budget`）、解码失败（`decode`）和读取错误（`read`）。同代次按 `retry_at` 在 60 秒后可再次入选。超预算时应检查大段重复的辅助代码并重规划，升代后无需等待旧期限。
-- **内部分数账本的角色隔离（`#507`，DBA 手动执行）**：迁移后由 DBA 以 owner/超级用户执行 [507-internal-score-ledger-roles.sql](sql/507-internal-score-ledger-roles.sql)（替换 `schema`、`runtime`、`owner` 变量），将运行角色对 `internal_score_events` 收紧为 `SELECT, INSERT` 并回收对 `schema_migrations` 的写权限。`pm-service` 内置的 `pm-contribution` 计分工具仍可通过 `cargo build --locked --release --manifest-path rust/Cargo.toml -p pm-service --bin pm-contribution` 构建。
-- **节点事件离线归档**：`pm-host` 本地持久化检查点归档（`PROOFMESH_ARCHIVE_DIR`）与只读回放（`--replay-events` / `--archive-capacity`）见[节点事件归档](NODE_EVENT_ARCHIVE.md)与[离线档案排查](OFFLINE_ARCHIVE_INVESTIGATION.md)。
+- **纯 Rust Host 整题预检与多文件升级**：启用 Host 后台任务与可信外部 Lean Verifier 后，Host 自动对处于 `ACTIVE`、`merge_mode = 'single_file'`、`merge_version > 0` 且节点全部已验证/已拆分/已剪枝的 Lean 任务（单文件上限 2 MiB）执行整文件预检。成功通过的回执在同一事务写入 `merged_source` 并置位 `PREFLIGHT_PASSED`；`proof_rejected` 记为 `MERGE_FAILED`；`infra_fault` / `not_run` / 通信中断则保留 `ACTIVE` 并按任务版本退避重试。外部适配器按公开任务与交付契约回读预检结果并在提交前复核可用源码。
+  - 单文件合并读取预算为 **16 MiB**，估算任务文本、未裁剪节点所用的正文和辅助代码、导入、依赖及图结构开销；成品源码与同主机计划上限为 **2 MiB**。当任务超过 16 MiB 读取预算、拼装成品超 2 MiB 或同主机计划超 2 MiB 时，Host 自动将其提升为 `tasks.merge_mode = 'multi_file'`（保持 `ACTIVE`），交由独立 `pm-lake-merge` 流式导出并并行编译结算（详见[多文件合并说明](../deploy/multi-file-merge.md)）。仅当读取阶段发生解码或数据库读取异常（`whole-task merge input deferred`）时，Host 保留任务状态并写入 `task_merge_retries.generation` 的 `:load:<merge_version>:(decode|read)` 后缀，按 `retry_at` 在 60 秒后重试（升代后立即失效）。
+- **内部分数账本的角色隔离（`#507`，DBA 手动执行）**：迁移后由 DBA 以 owner/超级用户执行 [507-internal-score-ledger-roles.sql](sql/507-internal-score-ledger-roles.sql)（替换 `schema`、`runtime`、`owner` 变量），将运行角色对 `internal_score_events` 收紧为 `SELECT, INSERT` 并回收对 `schema_migrations` 的写权限。
+- **节点事件离线归档**：`pm-host` 本地持久化检查点归档（`PROOFMESH_ARCHIVE_DIR`）与只读容量检查（`--archive-capacity`；`--replay-events` 已随迁移 `0038` 删除 `node_event_outbox` 一并退役）见[节点事件归档](NODE_EVENT_ARCHIVE.md)与[离线档案排查](OFFLINE_ARCHIVE_INVESTIGATION.md)。
 
 ## 紧急关站与恢复
 

@@ -23,11 +23,19 @@ jobs:
       version: ${{ steps.plan.outputs.version }}
       new_image: ${{ steps.image.outputs.new_image }}
       image_digest: ${{ steps.image.outputs.image_digest }}
+      production_origin: ${{ steps.origin.outputs.production_origin }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
+      - id: origin
+        name: Validate production origin
+        env:
+          PROOFMESH_PRODUCTION_ORIGIN: ${{ vars.PROOFMESH_PRODUCTION_ORIGIN }}
+        run: |
+          bash scripts/validate_production_origin.sh
+          echo "production_origin=$PROOFMESH_PRODUCTION_ORIGIN" >> "$GITHUB_OUTPUT"
       - id: plan
         run: |
           set -euo pipefail
@@ -79,14 +87,16 @@ jobs:
         with:
           python-version: '3.12'
       - run: |
+          set -euo pipefail
           python -m pip install pytest
           python -m pytest -q
-          python scripts/check_scope.py
-          python -m proofmesh_client.bundle dist
+          python -m proofmesh_client.bundle dist --production-origin "$PROOFMESH_PRODUCTION_ORIGIN"
           python scripts/check_bundle.py dist
-          python -m scripts.build_hosted dist/hosted
+          python -m scripts.build_hosted dist/hosted --production-origin "$PROOFMESH_PRODUCTION_ORIGIN"
           python scripts/check_bundle.py dist/hosted
           cp proofmesh_client/installers/compose.yml dist/compose.yml
+        env:
+          PROOFMESH_PRODUCTION_ORIGIN: ${{ needs.plan.outputs.production_origin }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: production-client
@@ -109,7 +119,7 @@ jobs:
       - run: |
           set -euo pipefail
           npm ci
-          VITE_PROOFMESH_INSTALLER_CHANNEL=v3-dist npm run build -- --manifest web-manifest.json
+          VITE_PROOFMESH_INSTALLER_CHANNEL=v3-dist VITE_PRODUCTION_ORIGIN="$PROOFMESH_PRODUCTION_ORIGIN" npm run build -- --manifest web-manifest.json
           npm test
           npm run test:api
           cd dist
@@ -118,6 +128,8 @@ jobs:
           # Keep both files visible to upload-artifact. Hash before any packaging or transfer.
           find index.html web-manifest.json assets -type f -print0 |
             LC_ALL=C sort -z | xargs -0 sha256sum > web-sha256.txt
+        env:
+          PROOFMESH_PRODUCTION_ORIGIN: ${{ needs.plan.outputs.production_origin }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: production-web
@@ -285,7 +297,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERIFIER_DISPATCH_TOKEN: ${{ secrets.VERIFIER_DISPATCH_TOKEN }}
           VERIFIER_APP_TOKEN: ${{ steps.verifier_app.outputs.token }}
-          PRODUCTION_HEALTH_BASE: ${{ vars.PRODUCTION_HEALTH_BASE || 'https://proofmesh.goldbach.tech' }}
+          PROOFMESH_PRODUCTION_ORIGIN: ${{ needs.plan.outputs.production_origin }}
         run: bash deploy/production/publish-verifier.sh
 
   publish-host:
@@ -335,8 +347,9 @@ jobs:
           DEPLOY_USER: ${{ secrets.PRODUCTION_USER }}
           DEPLOY_KEY: ${{ secrets.PRODUCTION_SSH_KEY }}
           KNOWN_HOSTS: ${{ secrets.PRODUCTION_SSH_KNOWN_HOSTS }}
-          EXPECTED_VERIFY_LANES: ${{ vars.PRODUCTION_VERIFY_LANES }}
           PUBLISH_RECEIPT_DIR: ${{ runner.temp }}/publish-receipt
+          EXPECTED_VERIFY_LANES: ${{ vars.PRODUCTION_VERIFY_LANES }}
+          PROOFMESH_PRODUCTION_ORIGIN: ${{ needs.plan.outputs.production_origin }}
         run: bash deploy/production/publish.sh host
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -384,6 +397,7 @@ jobs:
           DEPLOY_USER: ${{ secrets.PRODUCTION_USER }}
           DEPLOY_KEY: ${{ secrets.PRODUCTION_SSH_KEY }}
           KNOWN_HOSTS: ${{ secrets.PRODUCTION_SSH_KNOWN_HOSTS }}
+          PROOFMESH_PRODUCTION_ORIGIN: ${{ needs.plan.outputs.production_origin }}
         run: bash deploy/production/publish.sh channels
 
   publish-release:
@@ -416,6 +430,7 @@ jobs:
       - name: Publish GitHub Release and verify immutable receipt downloads
         env:
           GH_TOKEN: ${{ github.token }}
+          PROOFMESH_PRODUCTION_ORIGIN: ${{ needs.plan.outputs.production_origin }}
         run: bash deploy/production/publish.sh release
 
   sync-daemon-pins:
@@ -502,3 +517,224 @@ jobs:
           else
             gh pr create -R ProofMesh-org/proofmesh-daemon --base dev --head "$branch" --title "chore(pins): sync release-pins.json to v$VERSION" --body "$body"
           fi
+
+  check-participant-alias:
+    needs: [plan, publish-release]
+    if: >-
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/main' &&
+      github.repository == 'ProofMesh-org/ProofMesh' &&
+      github.event.repository.default_branch == 'main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      needs_promotion: ${{ steps.compare.outputs.needs_promotion }}
+      stable_digest: ${{ steps.compare.outputs.stable_digest }}
+      verified_digest: ${{ steps.compare.outputs.verified_digest }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: production-publish-receipt
+          path: candidate/production-publish-receipt
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Compare receipt digest against live stable participant-v3 alias
+        id: compare
+        env:
+          PLANNED_IMAGE: ${{ needs.plan.outputs.image }}
+          RECEIPT_PATH: candidate/production-publish-receipt/release.json
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == refs/heads/main ]]
+          receipt_engine=$(jq -er '.engine' "$RECEIPT_PATH")
+          receipt_image=$(jq -er '.image' "$RECEIPT_PATH")
+          verified_digest=$(jq -er '.digest' "$RECEIPT_PATH")
+          [[ "$receipt_engine" == "$GITHUB_SHA" ]] || {
+            echo "::error::Receipt engine $receipt_engine != GITHUB_SHA $GITHUB_SHA"
+            exit 1
+          }
+          [[ "$receipt_image" == "$PLANNED_IMAGE" ]] || {
+            echo "::error::Receipt image $receipt_image != planned image $PLANNED_IMAGE"
+            exit 1
+          }
+          [[ "$verified_digest" =~ ^sha256:[0-9a-f]{64}$ ]] || {
+            echo "::error::Invalid receipt digest: $verified_digest"
+            exit 1
+          }
+          STABLE_ALIAS="ghcr.io/proofmesh-org/proofmesh-verifier:participant-v3"
+          err_file="$RUNNER_TEMP/stable-check-error"
+          if raw_digest=$(DOCKER_CONFIG=$(mktemp -d) docker buildx imagetools inspect "$STABLE_ALIAS" --format '{{json .Manifest.Digest}}' 2>"$err_file"); then
+            stable_digest=$(printf '%s' "$raw_digest" | jq -er '.')
+            [[ "$stable_digest" =~ ^sha256:[0-9a-f]{64}$ ]] || {
+              echo "::error::Unexpected live stable digest format: $stable_digest"
+              exit 1
+            }
+          elif grep -Eiq 'manifest unknown|manifest_unknown|: not found$' "$err_file"; then
+            stable_digest="none"
+          else
+            cat "$err_file" >&2
+            echo "::error::Unable to inspect live $STABLE_ALIAS digest. Failing closed."
+            exit 1
+          fi
+          if [[ "$stable_digest" == "$verified_digest" ]]; then
+            needs_promotion="false"
+          else
+            needs_promotion="true"
+          fi
+          echo "needs_promotion=$needs_promotion" >> "$GITHUB_OUTPUT"
+          echo "stable_digest=$stable_digest" >> "$GITHUB_OUTPUT"
+          echo "verified_digest=$verified_digest" >> "$GITHUB_OUTPUT"
+          {
+            printf '### participant-v3 stable alias check\n'
+            printf -- '- Target image: `%s`\n' "$receipt_image"
+            printf -- '- Receipt digest: `%s`\n' "$verified_digest"
+            printf -- '- Live `%s` digest: `%s`\n' "$STABLE_ALIAS" "$stable_digest"
+            printf -- '- Promotion needed: `%s`\n' "$needs_promotion"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  promote-participant-alias:
+    needs: [plan, publish-release, check-participant-alias]
+    if: >-
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/main' &&
+      github.repository == 'ProofMesh-org/ProofMesh' &&
+      github.event.repository.default_branch == 'main' &&
+      needs.check-participant-alias.outputs.needs_promotion == 'true'
+    runs-on: ubuntu-24.04
+    environment: release-ghcr
+    timeout-minutes: 15
+    concurrency:
+      group: participant-v3-stable-alias
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: production-publish-receipt
+          path: candidate/production-publish-receipt
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Guard stable promotion before registry login
+        id: guard
+        env:
+          PLANNED_IMAGE: ${{ needs.plan.outputs.image }}
+          RECEIPT_PATH: candidate/production-publish-receipt/release.json
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == refs/heads/main ]]
+          receipt_engine=$(jq -er '.engine' "$RECEIPT_PATH")
+          receipt_image=$(jq -er '.image' "$RECEIPT_PATH")
+          verified_digest=$(jq -er '.digest' "$RECEIPT_PATH")
+          [[ "$receipt_engine" == "$GITHUB_SHA" ]] || {
+            echo "::error::Receipt engine $receipt_engine != GITHUB_SHA $GITHUB_SHA"
+            exit 1
+          }
+          [[ "$receipt_image" == "$PLANNED_IMAGE" ]] || {
+            echo "::error::Receipt image $receipt_image != planned image $PLANNED_IMAGE"
+            exit 1
+          }
+          requested_tag="${receipt_image##*:}"
+          [[ "$requested_tag" =~ ^participant-v3\.[0-9]+\.[0-9]+$ ]]
+          [[ "$receipt_image" == "ghcr.io/proofmesh-org/proofmesh-verifier:$requested_tag" ]]
+          [[ "$verified_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          git fetch --no-tags --depth=1 origin main
+          live_tag=$(git show FETCH_HEAD:deploy/verifier/release-tag)
+          live_image=$(git show FETCH_HEAD:deploy/verifier/compose.yml | awk '$1=="image:" {print $2}')
+          [[ "$live_tag" == "$requested_tag" ]] || {
+            echo "::error::Refusing stale promotion: live release-tag is $live_tag, requested $requested_tag"
+            exit 1
+          }
+          [[ "$live_image" == "$receipt_image" ]] || {
+            echo "::error::Refusing stale promotion: live compose image is $live_image"
+            exit 1
+          }
+          resolved_digest=$(DOCKER_CONFIG=$(mktemp -d) docker buildx imagetools inspect "$receipt_image" --format '{{json .Manifest.Digest}}' | jq -er '.')
+          [[ "$resolved_digest" == "$verified_digest" ]] || {
+            echo "::error::Resolved digest $resolved_digest != verified digest $verified_digest"
+            exit 1
+          }
+          DOCKER_CONFIG=$(mktemp -d) docker buildx imagetools inspect --raw "$receipt_image" |
+            jq -e '[.manifests[].platform | select(.os=="linux") | .architecture] | unique == ["amd64","arm64"]'
+          echo "requested_tag=$requested_tag" >> "$GITHUB_OUTPUT"
+          echo "verified_digest=$verified_digest" >> "$GITHUB_OUTPUT"
+      - name: Record previous stable digest before mutation
+        id: previous
+        env:
+          REQUESTED_TAG: ${{ steps.guard.outputs.requested_tag }}
+          VERIFIED_DIGEST: ${{ steps.guard.outputs.verified_digest }}
+        run: |
+          set -euo pipefail
+          STABLE_ALIAS="ghcr.io/proofmesh-org/proofmesh-verifier:participant-v3"
+          err_file="$RUNNER_TEMP/stable-lookup-error"
+          if raw_digest=$(DOCKER_CONFIG=$(mktemp -d) docker buildx imagetools inspect "$STABLE_ALIAS" --format '{{json .Manifest.Digest}}' 2>"$err_file"); then
+            previous_digest=$(printf '%s' "$raw_digest" | jq -er '.')
+            [[ "$previous_digest" =~ ^sha256:[0-9a-f]{64}$ ]] || {
+              echo "::error::Unexpected previous stable digest format: $previous_digest"
+              exit 1
+            }
+          elif grep -Eiq 'manifest unknown|manifest_unknown|: not found$' "$err_file"; then
+            previous_digest="none"
+          else
+            cat "$err_file" >&2
+            echo "::error::Unable to inspect previous $STABLE_ALIAS digest. Failing closed."
+            exit 1
+          fi
+          if [[ "$previous_digest" == "$VERIFIED_DIGEST" ]]; then
+            already_promoted="true"
+          else
+            already_promoted="false"
+          fi
+          echo "previous_digest=$previous_digest" >> "$GITHUB_OUTPUT"
+          echo "already_promoted=$already_promoted" >> "$GITHUB_OUTPUT"
+          jq -n \
+            --arg alias "$STABLE_ALIAS" \
+            --arg previous_digest "$previous_digest" \
+            --arg requested_tag "$REQUESTED_TAG" \
+            --arg verified_digest "$VERIFIED_DIGEST" \
+            --arg github_sha "$GITHUB_SHA" \
+            --argjson already_promoted "$already_promoted" \
+            '{alias: $alias, previous_digest: $previous_digest, requested_tag: $requested_tag, verified_digest: $verified_digest, github_sha: $github_sha, already_promoted: $already_promoted}' \
+            > participant-v3-promotion-audit.json
+          {
+            printf '### participant-v3 stable alias promotion (Production)\n'
+            printf -- '- Alias: `%s`\n' "$STABLE_ALIAS"
+            printf -- '- Previous digest: `%s`\n' "$previous_digest"
+            printf -- '- Requested tag: `%s`\n' "$REQUESTED_TAG"
+            printf -- '- Verified digest: `%s`\n' "$VERIFIED_DIGEST"
+            printf -- '- Source commit: `%s`\n' "$GITHUB_SHA"
+            printf -- '- Already promoted (no-op): `%s`\n' "$already_promoted"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload promotion audit artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: participant-v3-promotion-audit-attempt-${{ github.run_attempt }}
+          path: participant-v3-promotion-audit.json
+          if-no-files-found: error
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        if: steps.previous.outputs.already_promoted != 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Promote exact verified digest and verify read-back
+        if: steps.previous.outputs.already_promoted != 'true'
+        env:
+          VERIFIED_DIGEST: ${{ steps.guard.outputs.verified_digest }}
+        run: |
+          set -euo pipefail
+          STABLE_ALIAS="ghcr.io/proofmesh-org/proofmesh-verifier:participant-v3"
+          docker buildx imagetools create -t "$STABLE_ALIAS" \
+            "ghcr.io/proofmesh-org/proofmesh-verifier@$VERIFIED_DIGEST"
+          promoted_digest=$(DOCKER_CONFIG=$(mktemp -d) docker buildx imagetools inspect "$STABLE_ALIAS" --format '{{json .Manifest.Digest}}' | jq -er '.')
+          [[ "$promoted_digest" == "$VERIFIED_DIGEST" ]] || {
+            echo "::error::Promoted digest $promoted_digest != verified digest $VERIFIED_DIGEST"
+            exit 1
+          }
+          DOCKER_CONFIG=$(mktemp -d) docker buildx imagetools inspect --raw "$STABLE_ALIAS" |
+            jq -e '[.manifests[].platform | select(.os=="linux") | .architecture] | unique == ["amd64","arm64"]'

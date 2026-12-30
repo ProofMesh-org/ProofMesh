@@ -134,7 +134,7 @@ jobs:
           grep -q '"modules_cached": 0' /tmp/o0.json
           test ! -d /tmp/cache-unverified
 
-          # 2. Docker manifest identity: cold then warm (2 cached, Audit fresh).
+          # 2. Docker manifest identity: cold then warm (Contract + Node_n1 + Root = 3 cached, Audit fresh).
           baseline_sha="$(sha256sum /project/lake-manifest.json | awk '{print $1}')"
           tc="$(tr -d '\r\n' < /project/lean-toolchain)"
           test -n "$baseline_sha"
@@ -149,7 +149,7 @@ jobs:
             --lean-bin /opt/lean/bin/lean --lean-path "$lp" --sandbox direct-unsafe \
             --toolchain "$tc" --baseline-manifest-sha256 "$baseline_sha" \
             --outcome-out /tmp/o2.json >/dev/null
-          grep -q '"modules_cached": 2' /tmp/o2.json
+          grep -q '"modules_cached": 3' /tmp/o2.json
 
           # 3. Same-path baseline mutation with identical --baseline-manifest-sha256:
           #    must miss cache and reject proof under real Lean!
@@ -166,6 +166,47 @@ jobs:
           grep -q '"modules_cached": 0' /tmp/o3.json
           grep -q '"outcome": "failed"' /tmp/o3.json
           grep -q '"failure_class": "proof_rejected"' /tmp/o3.json
+
+          # 4. P0 transitive dependency closure regression under real Lean 4.36.0:
+          #    Node_n1 (sneak := 1 -> 2) -> Node_n2 (byte-identical .olean) ->
+          #    Node_n3 (sneak = 1) -> Node_n4 (same frozen root `True`, using n3).
+          #    Must invalidate Node_n3 even when Node_n2.olean is byte-identical!
+          cat > /tmp/trans_v1.ndjson <<'NDJSON_EOF'
+          {"kind":"header","format_version":1,"task_id":"L-ci-trans","merge_version":1,"module_name":"Demo.Trans","frozen_statement":"theorem demo_root : True","imports":["Init"],"allowed_imports":["Init"],"shared_prelude":""}
+          {"kind":"node","id":"n1","seq":1,"root":false,"statement":"theorem h1 : True","imports":["Init"],"deps":[],"children":[],"body":"by trivial","helpers":"def _root_.sneak : Nat := 1","decomposed":false}
+          {"kind":"node","id":"n2","seq":2,"root":false,"statement":"theorem h2 : True","imports":["Init"],"deps":["n1"],"children":[],"body":"by exact n1","helpers":"","decomposed":false}
+          {"kind":"node","id":"n3","seq":3,"root":false,"statement":"theorem h3 : _root_.sneak = 1","imports":["Init"],"deps":["n2"],"children":[],"body":"by rfl","helpers":"","decomposed":false}
+          {"kind":"node","id":"n4","seq":4,"root":true,"statement":"theorem demo_root : True","imports":["Init"],"deps":["n1","n3"],"children":[],"body":"by exact n1","helpers":"","decomposed":false}
+          NDJSON_EOF
+          cat > /tmp/trans_v2.ndjson <<'NDJSON_EOF'
+          {"kind":"header","format_version":1,"task_id":"L-ci-trans","merge_version":2,"module_name":"Demo.Trans","frozen_statement":"theorem demo_root : True","imports":["Init"],"allowed_imports":["Init"],"shared_prelude":""}
+          {"kind":"node","id":"n1","seq":1,"root":false,"statement":"theorem h1 : True","imports":["Init"],"deps":[],"children":[],"body":"by trivial","helpers":"def _root_.sneak : Nat := 2","decomposed":false}
+          {"kind":"node","id":"n2","seq":2,"root":false,"statement":"theorem h2 : True","imports":["Init"],"deps":["n1"],"children":[],"body":"by exact n1","helpers":"","decomposed":false}
+          {"kind":"node","id":"n3","seq":3,"root":false,"statement":"theorem h3 : _root_.sneak = 1","imports":["Init"],"deps":["n2"],"children":[],"body":"by rfl","helpers":"","decomposed":false}
+          {"kind":"node","id":"n4","seq":4,"root":true,"statement":"theorem demo_root : True","imports":["Init"],"deps":["n1","n3"],"children":[],"body":"by have h : (2 : Nat) = 1 := n3; exact False.elim (Nat.noConfusion h)","helpers":"","decomposed":false}
+          NDJSON_EOF
+          /opt/proofmesh/pm-lake-merge export --input /tmp/trans_v1.ndjson --out-dir /tmp/tproj1 >/dev/null
+          /opt/proofmesh/pm-lake-merge export --input /tmp/trans_v2.ndjson --out-dir /tmp/tproj2 >/dev/null
+          /opt/proofmesh/pm-lake-merge verify \
+            --project-dir /tmp/tproj1 --build-dir /tmp/tb1 --cache-dir /tmp/cache-verified \
+            --lean-bin /opt/lean/bin/lean --lean-path "$lp" --sandbox direct-unsafe \
+            --toolchain "$tc" --baseline-manifest-sha256 "$baseline_sha" \
+            --outcome-out /tmp/to1.json >/dev/null
+          grep -q '"outcome": "passed"' /tmp/to1.json
+          if /opt/proofmesh/pm-lake-merge verify \
+            --project-dir /tmp/tproj2 --build-dir /tmp/tb2 --cache-dir /tmp/cache-verified \
+            --lean-bin /opt/lean/bin/lean --lean-path "$lp" --sandbox direct-unsafe \
+            --toolchain "$tc" --baseline-manifest-sha256 "$baseline_sha" \
+            --outcome-out /tmp/to2.json >/dev/null 2>&1; then
+            echo "ERROR: P0 transitive cache soundness violation — mutated sneak=2 unexpectedly passed!" >&2
+            exit 1
+          fi
+          cmp /tmp/tb1/ProofMeshTask/Node_n2.olean /tmp/tb2/ProofMeshTask/Node_n2.olean
+          # Only the unchanged, node-independent ProofMeshTask.Contract hits cache (1);
+          # Node_n1, Node_n2, and Node_n3 all miss and Node_n3 rejects.
+          grep -q '"modules_cached": 1' /tmp/to2.json
+          grep -q '"outcome": "failed"' /tmp/to2.json
+          grep -q '"failure_class": "proof_rejected"' /tmp/to2.json
           CONTAINER_EOF
 
           # Stage flat artifact directory for the publish job.
