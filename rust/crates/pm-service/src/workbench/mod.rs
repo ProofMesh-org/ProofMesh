@@ -1,4 +1,5 @@
 //! Read-only catalogue projections over the task repository.
+mod catalog;
 mod tree;
 
 use crate::auth::{AuthContext, ReadRoute};
@@ -427,44 +428,6 @@ impl<R: TaskRepository> WorkbenchService<R> {
             .into_iter()
             .map(|(task_id, module_name)| json!({ "task_id": task_id, "module_name": module_name }))
             .collect())
-    }
-
-    pub async fn list_tasks(
-        &self,
-        auth: &AuthContext,
-        now: f64,
-        query: TaskQuery,
-    ) -> Result<Vec<Value>, DomainError> {
-        auth.authorize(ReadRoute::Tasks)?;
-        if query.managed_only && !auth.planner() {
-            return Err(DomainError::Forbidden("planner role required".into()));
-        }
-        let filter = TaskListFilter {
-            managed_member: if query.managed_only && !auth.roles.contains("admin") {
-                auth.member_id.clone()
-            } else {
-                None
-            },
-        };
-        let (summaries, nodes, failures) = self
-            .repo
-            .task_catalogue(now, &filter)
-            .await
-            .map_err(DataError::into_domain)?;
-        let mut tasks = vec![];
-        for t in summaries {
-            let task_nodes = if t.open_nodes > 0 {
-                nodes.get(&t.task_id).map(Vec::as_slice).unwrap_or(&[])
-            } else {
-                &[]
-            };
-            let task_failures = failures.get(&t.task_id).map(Vec::as_slice).unwrap_or(&[]);
-            let entry = summary(t, task_nodes, self.evidence.as_ref(), Some(task_failures));
-            if !query.ready_only || entry.solvability.ready_open_nodes > 0 {
-                tasks.push(json!(entry));
-            }
-        }
-        Ok(tasks)
     }
 
     pub async fn node_detail(

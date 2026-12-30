@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use pm_domain::DomainError;
 use pm_router::LiveResponse;
-use pm_service::live::{LiveSections, LiveSnapshot, TierSnapshot};
+use pm_service::live::{LeaderboardRevision, LiveSections, LiveSnapshot, TierSnapshot};
 use serde_json::Value;
 
 /// Upper bound for the stale-while-revalidate grace window when TTL > 0.
@@ -297,19 +297,18 @@ impl SnapshotCache {
 
 const MAX_LEADERBOARD_WINDOW_SLOTS: usize = 4;
 
-/// Short-TTL + bounded SWR + singleflight cache for role-independent
-/// `/api/leaderboard` projections, partitioned by `online_window_seconds`.
+/// A flight and its completed value are only shared inside a validated revision.
+/// Never refresh an older revision in the background with a different snapshot.
+type BoardSlots = HashMap<(u64, LeaderboardRevision), Arc<TtlCache<Value>>>;
 pub(crate) struct LeaderboardCache {
     pub(crate) ttl: Duration,
-    swr_window: Duration,
-    slots: Mutex<HashMap<u64, Arc<TtlCache<Value>>>>,
+    slots: Mutex<BoardSlots>,
 }
 
 impl LeaderboardCache {
     pub(crate) fn new(ttl: Duration) -> Self {
         Self {
             ttl,
-            swr_window: swr_window_for(ttl),
             slots: Mutex::new(HashMap::new()),
         }
     }
@@ -328,12 +327,16 @@ impl LeaderboardCache {
     pub(crate) async fn get_or_load(
         &self,
         online_window_seconds: f64,
+        revision: Option<LeaderboardRevision>,
         load: impl Future<Output = Result<Value, DomainError>> + Send + 'static,
     ) -> Result<(Value, bool), DomainError> {
         if self.ttl.is_zero() {
             return load.await.map(|value| (value, false));
         }
-        let key = online_window_seconds.to_bits();
+        let Some(revision) = revision else {
+            return load.await.map(|value| (value, false));
+        };
+        let key = (online_window_seconds.to_bits(), revision);
         let slot = {
             let mut slots = self
                 .slots
@@ -348,7 +351,7 @@ impl LeaderboardCache {
                     }
                     slots.clear();
                 }
-                let fresh = Arc::new(TtlCache::with_swr_window(self.ttl, self.swr_window));
+                let fresh = Arc::new(TtlCache::with_swr_window(self.ttl, Duration::ZERO));
                 slots.insert(key, Arc::clone(&fresh));
                 fresh
             }

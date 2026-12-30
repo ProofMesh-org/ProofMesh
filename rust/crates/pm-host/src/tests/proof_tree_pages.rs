@@ -1,49 +1,6 @@
-use super::{build_host_router, lookup, run_with_pg_pool, spawn, HostConfig};
-use pm_data::{PgPoolConfig, PgPoolHandle};
-use reqwest::Client;
+use super::{run_with_pg_pool, task_http::Host};
+use pm_data::PgPoolHandle;
 use serde_json::{json, Value};
-
-struct Host {
-    base: String,
-    client: Client,
-    secret: String,
-}
-
-impl Host {
-    async fn start(db: PgPoolConfig) -> Self {
-        let secret = pm_service::planner::generate_entity_id("tree").unwrap();
-        let members = format!("Plan:Plan-{secret}:planner;Ada:Ada-{secret}:prover;Worker:Worker-{secret}:draft_verifier");
-        let config = HostConfig::from_lookup(lookup(&[
-            ("PROOFMESH_DATABASE_URL", &db.dsn),
-            ("PROOFMESH_RUST_PG_SCHEMA", db.schema.as_deref().unwrap()),
-            ("PROOFMESH_CAPABILITIES", "core"),
-            ("PROOFMESH_RUST_MEMBER_TOKENS", &members),
-        ]))
-        .unwrap();
-        let base = spawn(build_host_router(&config).await.unwrap()).await;
-        Self {
-            base: format!("{base}/api"),
-            client: Client::builder().no_proxy().build().unwrap(),
-            secret,
-        }
-    }
-
-    async fn read(&self, path: &str) -> Value {
-        self.get("Ada", path, 200).await
-    }
-
-    async fn get(&self, actor: &str, path: &str, expected: u16) -> Value {
-        let mut req = self.client.get(format!("{}{path}", self.base));
-        if !actor.is_empty() {
-            req = req.bearer_auth(format!("{actor}-{}", self.secret));
-        }
-        let response = req.send().await.unwrap();
-        let status = response.status().as_u16();
-        let text = response.text().await.unwrap();
-        assert_eq!(status, expected, "{actor} GET {path}: {text:.256}");
-        serde_json::from_str(&text).unwrap()
-    }
-}
 
 // 123 siblings, inserted backwards with ties across both default page boundaries.
 // b001 has a 112-level chain and shares b123. b002 has only shared children.

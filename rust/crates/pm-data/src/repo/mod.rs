@@ -32,7 +32,7 @@ pub use projects::{ProjectRepository, ProjectRunnerPreflight};
 use rows::DecodeRow;
 use sqlx::{postgres::PgArguments, query::Query, PgConnection, Postgres};
 pub use task_tree::{TreeContext, TreeCursor, TreeNode, TreeOverview};
-pub use tasks::{TaskCreditRow, TaskRepository};
+pub use tasks::{TaskCatalogueRows, TaskCreditRow, TaskRepository};
 
 #[derive(Debug, Clone)]
 pub struct PgRepositories {

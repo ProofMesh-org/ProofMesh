@@ -109,6 +109,17 @@ pub trait ReadService: Send + Sync {
         ))
     }
 
+    async fn task_catalog(
+        &self,
+        _auth: &AuthContext,
+        _now: f64,
+        _query: pm_domain::CatalogQuery,
+    ) -> Result<Value, DomainError> {
+        Err(DomainError::ServiceUnavailable(
+            "task catalog unavailable".into(),
+        ))
+    }
+
     /// Task catalogue for `GET /api/tasks`.
     async fn list_tasks(
         &self,

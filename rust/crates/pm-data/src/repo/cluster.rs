@@ -17,6 +17,16 @@ pub trait ClusterRepository: Send + Sync {
         now: f64,
         online_window_seconds: f64,
     ) -> Result<ClusterLiveRaw, DataError>;
+    /// A reusable database snapshot identity and the time-dependent inputs
+    /// from that snapshot. Repositories without a validator bypass response caching.
+    async fn leaderboard_revision(
+        &self,
+        _now: f64,
+        _online_window_seconds: f64,
+    ) -> Result<Option<(String, ClusterLiveRaw)>, DataError> {
+        Ok(None)
+    }
+
     /// Only contributions, task totals and online members are read by the two
     /// leaderboard consumers. Other repositories may use the full projection.
     async fn leaderboard_projection(
@@ -202,6 +212,28 @@ impl ClusterRepository for PgRepositories {
         tx.commit().await?;
         Ok(value)
     }
+    async fn leaderboard_revision(
+        &self,
+        now: f64,
+        online_window_seconds: f64,
+    ) -> Result<Option<(String, ClusterLiveRaw)>, DataError> {
+        let mut tx = self.pool.begin_read_only().await?;
+        // As in the session rollup, compare the complete MVCC snapshot (including
+        // in-progress writers), never MAX(id) or updated_at. Any commit can cause
+        // a conservative miss, including in-place corrections and deletions.
+        let revision = sqlx::query_scalar(
+            "SELECT json_build_array(current_database(), pg_postmaster_start_time(),
+                pg_is_in_recovery(), current_user, current_schema(),
+                'nodes'::regclass::oid, pg_relation_filenode('nodes'),
+                'contribution_sessions'::regclass::oid, pg_relation_filenode('contribution_sessions'),
+                'tasks'::regclass::oid, pg_relation_filenode('tasks'),
+                pg_current_snapshot()::text)::text",
+        ).fetch_one(&mut *tx).await?;
+        let presence = member_presence(&mut tx, now, online_window_seconds).await?;
+        tx.commit().await?;
+        Ok(Some((revision, presence)))
+    }
+
     async fn leaderboard_projection(
         &self,
         now: f64,

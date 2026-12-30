@@ -210,6 +210,14 @@ impl ClusterRepository for ControlledLiveRepo {
         self.live_projection_with_details(now, window, true, true)
             .await
     }
+    // Stable revision until the explicit invalidation exercised by the cache test.
+    async fn leaderboard_revision(
+        &self,
+        _: f64,
+        _: f64,
+    ) -> Result<Option<(String, ClusterLiveRaw)>, DataError> {
+        Ok(Some(("fixture".into(), ClusterLiveRaw::default())))
+    }
     async fn live_projection_with_details(
         &self,
         _: f64,

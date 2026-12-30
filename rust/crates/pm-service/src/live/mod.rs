@@ -14,7 +14,7 @@ mod verifiers;
 pub use contribution::settlement_weights;
 pub use import_evidence::{LivePoolImportEvidence, WorkerImportState};
 pub(crate) use leaderboard::leaderboard_with_context;
-pub use leaderboard::LeaderboardContext;
+pub use leaderboard::{LeaderboardContext, LeaderboardRevision};
 pub(crate) use redact::scrub;
 pub use snapshot::{snapshot_etag, LiveSnapshot};
 pub use tier_catalog::ModelTierCatalog;
@@ -47,6 +47,7 @@ pub enum LiveSections {
 pub struct LiveService<R, S> {
     pub(crate) evidence: std::sync::Arc<dyn crate::workbench::ImportEvidence>,
     repo: R,
+    scores: Arc<leaderboard::ScoreCache>,
     system: DefaultHostService<S>,
     tier_resolver: Arc<ModelTierResolver>,
     secrets: Arc<[String]>,
@@ -83,6 +84,7 @@ impl<R, S> LiveService<R, S> {
         Self {
             evidence: std::sync::Arc::new(crate::workbench::BaseImportsOnly),
             repo,
+            scores: Default::default(),
             system: DefaultHostService::new(system),
             tier_resolver,
             secrets: secrets.into(),

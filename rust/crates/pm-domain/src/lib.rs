@@ -172,6 +172,8 @@ mod record_tests {
 mod task_tree;
 pub use task_tree::{TaskTreeQuery, TreePageQuery};
 
+mod catalog;
+pub use catalog::{CatalogQuery, CatalogSort};
 mod workbench;
 pub use workbench::{
     MissingPrerequisite, ModuleSolvability, SolvabilityFailureHistory, TaskCatalogueEntry,
