@@ -141,6 +141,12 @@ impl<R, S> LiveService<R, S> {
         }
     }
 
+    pub(crate) fn verifier_pool_source_meta(&self) -> (bool, usize) {
+        self.verifier_pool
+            .as_ref()
+            .map_or((false, 0), |client| (true, client.sources_total()))
+    }
+
     /// Return live external verifier workers belonging to `member_id` for
     /// personal account views (`POST /auth/github/account`), scrubbed and
     /// stripped of hardware fields.
@@ -285,11 +291,15 @@ impl<R: ClusterRepository, S: SystemRepository> LiveService<R, S> {
             async { Ok::<_, DataError>(self.fetch_verifier_pool().await) },
         )
         .map_err(DataError::into_domain)?;
+        let (verifier_pool_configured, verifier_pool_sources_total) =
+            self.verifier_pool_source_meta();
         let ctx = snapshot::ProjectContext {
             tier_snapshot: self.tier_snapshot(),
             runtime: self.runtime()?,
             secrets: Arc::clone(&self.secrets),
             presence: Arc::clone(&self.presence),
+            verifier_pool_configured,
+            verifier_pool_sources_total,
         };
         let evidence = Arc::clone(&self.evidence);
         let has_verifier_pool = self.verifier_pool.is_some();
@@ -366,11 +376,18 @@ impl<R: ClusterRepository, S: SystemRepository> LiveService<R, S> {
     pub async fn cluster_verifiers(
         &self,
         auth: &AuthContext,
-        _now: f64,
+        now: f64,
     ) -> Result<LiveSnapshot, DomainError> {
         self.authorize(auth, ReadRoute::Verifiers)?;
         let pool = self.fetch_verifier_pool().await;
-        verifiers::project_verifier_pool(self, pool.as_ref())
+        let (pool_configured, pool_sources_total) = self.verifier_pool_source_meta();
+        verifiers::project_verifier_pool(
+            self,
+            pool.as_ref(),
+            pool_configured,
+            pool_sources_total,
+            now,
+        )
     }
 
     /// Admin overview live summary (`AdminOverview.live`, #1003).
@@ -394,11 +411,15 @@ impl<R: ClusterRepository, S: SystemRepository> LiveService<R, S> {
             async { Ok::<_, DataError>(self.fetch_verifier_pool().await) },
         )
         .map_err(DataError::into_domain)?;
+        let (verifier_pool_configured, verifier_pool_sources_total) =
+            self.verifier_pool_source_meta();
         let ctx = snapshot::ProjectContext {
             tier_snapshot: self.tier_snapshot(),
             runtime: self.runtime()?,
             secrets: Arc::clone(&self.secrets),
             presence: Arc::clone(&self.presence),
+            verifier_pool_configured,
+            verifier_pool_sources_total,
         };
         let window = snapshot::Window {
             now,

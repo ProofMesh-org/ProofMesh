@@ -78,9 +78,22 @@ async fn pool_client_merges_trusted_and_draft_summary_and_degrades_on_404() {
     .fetch()
     .await
     .unwrap();
-    assert_eq!(combined.queue_split, Some((10, 2)));
-    assert_eq!(combined.queued_jobs, 12);
-    assert_eq!(capacity::available_by_queue(&combined), Some((0, 3)));
+    // Two overlapping `/v1/stats` sources disagree on the queue split (9,0) vs
+    // (1,2): never pair one source's max(queued) with summed splits. Omit the
+    // split and conservatively merge queue totals via max (not sum 12).
+    assert_eq!(combined.queue_split, None);
+    assert_eq!(combined.queued_jobs, 9);
+    assert_eq!(capacity::available_by_queue(&combined), None);
+    let svc = super::test_live_service();
+    let combined_payload = project_verifier_pool(&svc, Some(&combined), true, 2, 1_700_000_000.0)
+        .unwrap()
+        .payload;
+    assert!(combined_payload.get("queued_trusted_jobs").is_none());
+    assert!(combined_payload.get("queued_draft_jobs").is_none());
+    assert!(combined_payload.get("available_trusted_slots").is_none());
+    assert!(combined_payload.get("available_draft_slots").is_none());
+    assert_eq!(combined_payload["jobs"]["QUEUED"], 9);
+    assert_eq!(combined_payload["queued"]["count"], 9);
 
     for incompatible in [
         r#"{"queued_jobs":2}"#,
@@ -100,7 +113,10 @@ async fn pool_client_merges_trusted_and_draft_summary_and_degrades_on_404() {
         .await
         .unwrap();
         assert_eq!(mixed.queue_split, None);
-        assert_eq!(mixed.queued_jobs, 11);
+        // Unproven multi-source `/v1/stats` components without distinct pool_id
+        // never sum pool-level queues blindly (max(9, 2) = 9, never 11).
+        assert_eq!(mixed.queued_jobs, 9);
+        assert!(mixed.queue_split_unsafe);
     }
 
     // Graceful 404 degradation when trusted server lacks /v1/stats
@@ -172,13 +188,21 @@ async fn pool_client_merges_trusted_and_draft_summary_and_degrades_on_404() {
     let busy_snap = busy_client.fetch().await.unwrap();
     assert_eq!(busy_snap.busy_slots, 2);
     assert_eq!(busy_snap.leased_jobs, 2);
-    let summary = live_verifiers_summary("remote", "lean", false, Some(&busy_snap));
+    let summary = live_verifiers_summary(
+        "remote",
+        "lean",
+        false,
+        Some(&busy_snap),
+        true,
+        1,
+        1_700_000_010.0,
+    );
     assert_eq!(summary["busy_slots"], 2);
     assert_eq!(summary["jobs"]["CLAIMED"], 2);
     assert_eq!(summary["jobs"]["QUEUED"], 1);
     assert_eq!(summary["jobs"]["DONE"], 9);
     assert_eq!(summary["jobs"]["FAILED"], 1);
-    assert_eq!(capacity::project(Some(&partial))["L1"]["workers"], 1);
+    assert_eq!(capacity::lanes_only(Some(&partial))["L1"]["workers"], 1);
 
     // A legacy bridge can include a row already returned by /v1/stats.
     // Preserve the trusted row and do not count its slots a second time.
@@ -203,7 +227,7 @@ async fn pool_client_merges_trusted_and_draft_summary_and_degrades_on_404() {
     .fetch()
     .await
     .unwrap();
-    let lanes = capacity::project(Some(&mixed));
+    let lanes = capacity::lanes_only(Some(&mixed));
     assert_eq!(mixed.online_workers, 2);
     assert_eq!(mixed.total_slots, 5);
     assert_eq!(lanes["L1"]["workers"], 1);
@@ -273,4 +297,108 @@ async fn concurrent_pool_reads_share_a_sample_and_outage_drops_import_evidence()
     assert_eq!(calls.load(Ordering::SeqCst), 3);
     assert!(has_imports());
     server.abort();
+}
+
+#[tokio::test]
+async fn queue_split_option_invariants_across_pool_components() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn spawn_json(body: Value) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = body.to_string();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    // Explicit 0 classification differs from missing classification.
+    let zero_split = spawn_json(json!({
+        "online_workers": 1, "total_workers": 1,
+        "queued_trusted_jobs": 0, "queued_draft_jobs": 0, "queued_jobs": 0,
+        "workers": [{"worker_id": "z", "trusted": true, "ready": true, "status": "ONLINE"}],
+    }))
+    .await;
+    let snap = ExternalVerifierPoolClient::new(None, [(zero_split, "t".into())])
+        .unwrap()
+        .fetch()
+        .await
+        .unwrap();
+    assert_eq!(snap.queue_split, Some((0, 0)));
+    assert_eq!(snap.queued_jobs, 0);
+
+    let draft_only = spawn_json(json!({
+        "queued_draft_jobs": 5, "workers": []
+    }))
+    .await;
+    let snap_d = ExternalVerifierPoolClient::new(None, [(draft_only, "t".into())])
+        .unwrap()
+        .fetch()
+        .await
+        .unwrap();
+    // Missing `queued_trusted_jobs` -> omit split, never fabricate (0, 5).
+    assert_eq!(snap_d.queue_split, None);
+    assert!(!snap_d.queue_split_unsafe);
+
+    // Two proven-independent pools (distinct explicit non-empty pool_id) sum
+    // component queue splits AND `queued_jobs` so t+d == jobs.QUEUED == queued.count.
+    let body_a = json!({
+        "pool_id": "pool-q-a", "online_workers": 1, "total_workers": 1, "total_slots": 4,
+        "busy_slots": 0, "queued_trusted_jobs": 2, "queued_draft_jobs": 1, "queued_jobs": 3,
+        "jobs": {"QUEUED": 3},
+        "workers": [{
+            "worker_id": "qa", "trusted": true, "ready": true, "status": "ONLINE",
+            "effective_kinds": ["L1"], "max_concurrency": 4, "active_jobs": 0,
+            "available_slots": 4, "available_trusted_slots": 4, "available_draft_slots": 4,
+        }],
+    });
+    let body_b = json!({
+        "pool_id": "pool-q-b", "online_workers": 1, "total_workers": 1, "total_slots": 4,
+        "busy_slots": 0, "queued_trusted_jobs": 1, "queued_draft_jobs": 4, "queued_jobs": 5,
+        "queued": {"count": 5},
+        "workers": [{
+            "worker_id": "qb", "trusted": false, "ready": true, "status": "ONLINE",
+            "effective_kinds": ["L1_MATHLIB"], "max_concurrency": 4, "active_jobs": 0,
+            "available_slots": 4, "available_trusted_slots": 0, "available_draft_slots": 4,
+        }],
+    });
+    for order in [(&body_a, &body_b), (&body_b, &body_a)] {
+        let ua = spawn_json(order.0.clone()).await;
+        let ub = spawn_json(order.1.clone()).await;
+        let client =
+            ExternalVerifierPoolClient::new(None, [(ua, "a".into()), (ub, "b".into())]).unwrap();
+        let merged = client.fetch().await.unwrap();
+        assert_eq!(merged.queue_split, Some((3, 5)));
+        assert_eq!(merged.queued_jobs, 8);
+        assert_eq!(merged.sources_unavailable, 0);
+        assert_eq!(capacity::available_by_queue(&merged), Some((4, 8)));
+        let svc = super::test_live_service();
+        let v = project_verifier_pool(&svc, Some(&merged), true, 2, 1_700_000_000.0)
+            .unwrap()
+            .payload;
+        assert_eq!(v["queued_trusted_jobs"], 3);
+        assert_eq!(v["queued_draft_jobs"], 5);
+        assert_eq!(v["jobs"]["QUEUED"], 8);
+        assert_eq!(v["queued"]["count"], 8);
+        assert_eq!(v["available_trusted_slots"], 4);
+        assert_eq!(v["available_draft_slots"], 8);
+
+        // Partial source outage / unavailable inventory suppresses `available_by_queue`.
+        let mut degraded = merged.clone();
+        degraded.sources_unavailable = 1;
+        assert_eq!(capacity::available_by_queue(&degraded), None);
+    }
 }
