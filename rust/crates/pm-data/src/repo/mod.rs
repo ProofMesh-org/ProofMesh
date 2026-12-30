@@ -63,6 +63,10 @@ impl PgRepositories {
         self
     }
 
+    pub(crate) fn points_startup_mode(&self) -> &'static str {
+        self.points_startup_mode.unwrap_or("legacy")
+    }
+
     pub fn with_notify_channel(mut self, channel: impl Into<String>) -> Self {
         self.notify_channel = channel.into();
         self

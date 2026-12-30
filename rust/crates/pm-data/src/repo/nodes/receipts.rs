@@ -193,6 +193,13 @@ SET status = 'LEASED',
     lease_started_at = $12,
     lease_cooldown_member_key = $13,
     lease_cooldown_started_at = CASE WHEN $13::text IS NOT NULL THEN $12 ELSE NULL END,
+    settlement_mode = COALESCE((
+        SELECT CASE btrim(value)
+                   WHEN '\"microservice\"' THEN 'microservice'
+                   ELSE 'legacy'
+               END
+        FROM runtime_settings WHERE name = 'scoring_mode'
+    ), $14),
     claimed_by = $1,
     model_id = $2,
     model_family = $3,

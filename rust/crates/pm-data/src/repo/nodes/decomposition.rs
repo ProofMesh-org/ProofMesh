@@ -463,6 +463,7 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
                 .bind(&req.member_key)
                 .bind(lease_started_at)
                 .bind(None::<&str>)
+                .bind(repo.points_startup_mode())
                 .fetch_optional(&mut **tx)
                 .await?;
             let Some(claimed_row) = claimed_row else {

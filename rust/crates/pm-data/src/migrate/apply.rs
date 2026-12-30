@@ -149,6 +149,9 @@ pub async fn apply_schema_migrations_with_lock_timeout(
             if migration.version == points_outbox::VERSION {
                 points_outbox::verify(&mut tx).await?;
             }
+            if migration.version == points_outbox::EVIDENCE_VERSION {
+                points_outbox::verify_decomposition_evidence(&mut tx).await?;
+            }
         }
         sqlx::query(
             "INSERT INTO schema_migrations(version, name, applied_at, checksum) \
@@ -185,6 +188,9 @@ pub async fn apply_schema_migrations_with_lock_timeout(
     }
     if recorded.contains_key(&points_outbox::VERSION) {
         points_outbox::verify(&mut tx).await?;
+    }
+    if recorded.contains_key(&points_outbox::EVIDENCE_VERSION) {
+        points_outbox::verify_decomposition_evidence(&mut tx).await?;
     }
 
     if rekeyed {

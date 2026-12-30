@@ -86,6 +86,15 @@ pub async fn check_schema_migrations(
     if points_outbox_recorded {
         super::points_outbox::verify(&mut tx).await?;
     }
+    let evidence_recorded: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT FROM schema_migrations WHERE version = $1)")
+            .bind(super::points_outbox::EVIDENCE_VERSION)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(execute_error)?;
+    if evidence_recorded {
+        super::points_outbox::verify_decomposition_evidence(&mut tx).await?;
+    }
     let points_quote_features_recorded: bool =
         sqlx::query_scalar("SELECT EXISTS (SELECT FROM schema_migrations WHERE version = $1)")
             .bind(super::points_quote_features::VERSION)

@@ -32,6 +32,7 @@ pub(super) async fn select_next_claim_candidate_batch(
         .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn update_claimed_next_node(
     db: &mut PgConnection,
     node_id: &str,
@@ -40,6 +41,7 @@ pub(super) async fn update_claimed_next_node(
     req: &ClaimNextNodeRequest,
     checked_at: f64,
     (lease_expiry, init_deadline): (f64, Option<f64>),
+    settlement_mode: &'static str,
 ) -> Result<Option<PgRow>, sqlx::Error> {
     sqlx::query(UPDATE_CLAIMED_NEXT_NODE)
         .bind(node_id)
@@ -54,6 +56,7 @@ pub(super) async fn update_claimed_next_node(
         .bind(lease_epoch)
         .bind(&req.member_key)
         .bind(checked_at)
+        .bind(settlement_mode)
         .fetch_optional(db)
         .await
 }
@@ -245,6 +248,13 @@ SET status = 'LEASED',
     lease_started_at = $12,
     lease_cooldown_member_key = NULL,
     lease_cooldown_started_at = NULL,
+    settlement_mode = COALESCE((
+        SELECT CASE btrim(value)
+                   WHEN '\"microservice\"' THEN 'microservice'
+                   ELSE 'legacy'
+               END
+        FROM runtime_settings WHERE name = 'scoring_mode'
+    ), $13),
     claimed_by = $2,
     model_id = $3,
     model_family = $4,

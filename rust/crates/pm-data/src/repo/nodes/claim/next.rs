@@ -134,6 +134,7 @@ pub(in crate::repo::nodes) async fn claim_next_node(
             req,
             checked_at,
             (lease_expiry, init_deadline),
+            repo.points_startup_mode(),
         )
         .await?
         .ok_or_else(|| DataError::Conflict("concurrent modification on target node".into()))?;

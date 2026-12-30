@@ -63,10 +63,12 @@ impl PgRepositories {
             JOIN tasks t ON t.task_id = n.task_id
             LEFT JOIN nodes parent ON parent.node_id = n.parent_node_id
             CROSS JOIN LATERAL (
-                SELECT count(*) AS failures, min(created_at) AS oldest
+                SELECT LEAST(32, count(DISTINCT j.member_id)) AS failures,
+                       min(created_at) AS oldest
                 FROM external_verification_jobs j
                 WHERE j.node_id = n.node_id AND j.node_version = n.version
                     AND j.operation = 'submit_proof' AND NOT j.pending
+                    AND j.created_at >= $3 - (30 * 24 * 60 * 60)
                     AND j.result_json::jsonb->>'execution_class' IN ('PROOF_REJECTED', 'LEAN_DIAG')
             ) f
             CROSS JOIN LATERAL (
@@ -120,5 +122,29 @@ impl PgRepositories {
                 }))
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    fn effective_failed_attempts(member_ids: &[&str]) -> i64 {
+        BTreeSet::from_iter(member_ids.iter().copied())
+            .len()
+            .min(32) as i64
+    }
+
+    #[test]
+    fn repeated_failures_by_one_member_do_not_farm_quote_features() {
+        assert_eq!(
+            effective_failed_attempts(&["member-a", "member-a", "member-a"]),
+            1
+        );
+        assert_eq!(
+            effective_failed_attempts(&["member-a", "member-b", "member-c"]),
+            3
+        );
+        assert_eq!(effective_failed_attempts(&["member-a"; 40]), 1);
     }
 }

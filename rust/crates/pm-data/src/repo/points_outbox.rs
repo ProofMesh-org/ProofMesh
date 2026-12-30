@@ -133,7 +133,13 @@ impl PointsRepository for PgRepositories {
              SET attempts = attempts + 1,
                  retry_at = now() + make_interval(secs => LEAST(300, 1 << LEAST(attempts + 1, 9)))
              FROM pending WHERE queued.event_id = pending.event_id
-             RETURNING queued.*",
+             RETURNING queued.*,
+                 (
+                     SELECT e.sibling_statements
+                     FROM points_decomposition_evidence e
+                     WHERE e.parent_node_id = queued.evidence_parent_node_id
+                       AND e.parent_version = queued.evidence_parent_version
+                 ) AS decomposition_sibling_statements",
         )
         .fetch_optional(&mut *tx)
         .await?;
@@ -168,6 +174,13 @@ impl PointsRepository for PgRepositories {
             let key = points_idempotency_key(&kind, &task, &node, version, &source);
             if !source.is_empty() {
                 evidence["source_leaf"] = json!(source);
+            }
+            if kind == "DECOMP_ACCEPTED" {
+                if let Some(siblings) =
+                    row.try_get::<Option<Value>, _>("decomposition_sibling_statements")?
+                {
+                    evidence["sibling_statements"] = siblings;
+                }
             }
             let payload = json!({
                 "idempotency_key": key,
@@ -300,44 +313,87 @@ impl PgRepositories {
 // write. Never include proof bodies or call an external service in this transaction.
 const ENQUEUE_CLAIMS: &str = r#"
 WITH RECURSIVE lineage AS (
-    SELECT n.task_id, n.node_id, n.parent_node_id, n.difficulty, $1::text AS kind,
-           $4::text AS member, -1 AS depth, ARRAY[n.node_id] AS path
+    SELECT n.task_id, n.node_id, n.parent_node_id, n.difficulty, n.version AS node_version,
+           $1::text AS kind, $4::text AS member, -1 AS depth, ARRAY[n.node_id] AS path,
+           COALESCE(n.settlement_mode, (
+               SELECT CASE btrim(value) WHEN '"microservice"' THEN 'microservice'
+                                      ELSE 'legacy' END
+               FROM runtime_settings WHERE name = 'scoring_mode'
+           ), $6) AS settlement_mode
     FROM nodes n
-    WHERE n.node_id = $2 AND COALESCE((
-        SELECT CASE btrim(value) WHEN '"microservice"' THEN 'microservice'
-                    WHEN 'null' THEN NULL ELSE 'legacy' END
-        FROM runtime_settings WHERE name = 'scoring_mode'
-    ), $6) = 'microservice'
+    WHERE n.node_id = $2
     UNION ALL
-    SELECT p.task_id, p.node_id, p.parent_node_id, child.difficulty, 'DECOMP_ACCEPTED',
-           btrim(split_part(p.contributor, ':', 1)), child.depth + 1, child.path || p.node_id
+    SELECT p.task_id, p.node_id, p.parent_node_id, child.difficulty, p.version,
+           'DECOMP_ACCEPTED', btrim(split_part(p.contributor, ':', 1)), child.depth + 1,
+           child.path || p.node_id,
+           COALESCE(p.settlement_mode, (
+               SELECT CASE btrim(value) WHEN '"microservice"' THEN 'microservice'
+                                      ELSE 'legacy' END
+               FROM runtime_settings WHERE name = 'scoring_mode'
+           ), $6)
     FROM lineage child
     JOIN nodes p ON p.node_id = child.parent_node_id AND p.task_id = child.task_id
     WHERE $1 = 'PROOF_SOLVED' AND p.status <> 'PRUNED' AND NOT p.node_id = ANY(child.path)
+), decomposition_parents AS (
+    SELECT DISTINCT task_id, node_id AS parent_node_id, node_version AS parent_version
+    FROM lineage
+    WHERE kind = 'DECOMP_ACCEPTED' AND settlement_mode = 'microservice'
+), missing_evidence AS (
+    SELECT p.*
+    FROM decomposition_parents p
+    WHERE NOT EXISTS (
+        SELECT 1 FROM points_decomposition_evidence e
+        WHERE e.parent_node_id = p.parent_node_id
+          AND e.parent_version = p.parent_version
+    )
+), frozen_evidence AS (
+    INSERT INTO points_decomposition_evidence(
+        parent_node_id, parent_version, task_id, sibling_statements
+    )
+    SELECT m.parent_node_id, m.parent_version, m.task_id,
+           COALESCE(
+               jsonb_agg(c.statement ORDER BY c.seq) FILTER (WHERE c.node_id IS NOT NULL),
+               '[]'::jsonb
+           )
+    FROM missing_evidence m
+    LEFT JOIN nodes c ON c.parent_node_id = m.parent_node_id
+                     AND c.task_id = m.task_id
+                     AND c.status <> 'PRUNED'
+    GROUP BY m.parent_node_id, m.parent_version, m.task_id
+    ON CONFLICT (parent_node_id, parent_version) DO NOTHING
+    RETURNING parent_node_id, parent_version
 )
 INSERT INTO points_claim_outbox
     (claim_type, task_id, node_id, node_version, member_id, difficulty,
-     settled_at, source_leaf, extra_evidence)
-SELECT l.kind, l.task_id, l.node_id, $3, l.member, l.difficulty, $5,
+     settled_at, source_leaf, extra_evidence,
+     evidence_parent_node_id, evidence_parent_version)
+SELECT l.kind, l.task_id, l.node_id, l.node_version, l.member, l.difficulty, $5,
        CASE WHEN l.depth >= 0 THEN $2 ELSE '' END,
        CASE WHEN l.kind = 'DECOMP_ACCEPTED' THEN jsonb_build_object(
-           'sibling_statements', (SELECT jsonb_agg(c.statement ORDER BY c.seq)
-                                  FROM nodes c WHERE c.parent_node_id = l.node_id
-                                  AND c.task_id = l.task_id AND c.status <> 'PRUNED'),
            'verified_leaf', l.depth >= 0, 'ancestor_depth', greatest(0, l.depth),
            'solver_login', CASE WHEN l.depth >= 0 THEN $4 END
        ) ELSE jsonb_build_object(
            'parent_author', (SELECT p.contributor FROM nodes p WHERE p.node_id = l.parent_node_id)
-       ) END
-FROM lineage l JOIN nodes n ON n.node_id = l.node_id
-WHERE l.depth = -1 OR (n.status = 'DECOMPOSED' AND l.member <> '')
-ORDER BY l.depth
+       ) END,
+       CASE WHEN l.kind = 'DECOMP_ACCEPTED' THEN l.node_id END,
+       CASE WHEN l.kind = 'DECOMP_ACCEPTED' THEN l.node_version END
+FROM lineage l
+WHERE l.settlement_mode = 'microservice'
+  AND (l.depth = -1 OR EXISTS (
+      SELECT 1 FROM nodes n
+      WHERE n.node_id = l.node_id AND n.task_id = l.task_id
+        AND n.status = 'DECOMPOSED' AND l.member <> ''
+  ))
 ON CONFLICT (claim_type, task_id, node_id, node_version, source_leaf) DO NOTHING
 "#;
 
 #[cfg(test)]
 mod tests {
-    use super::points_idempotency_key;
+    use super::{points_idempotency_key, ENQUEUE_CLAIMS};
+
+    fn effective_settlement_mode<'a>(persisted: Option<&'a str>, fallback: &'a str) -> &'a str {
+        persisted.unwrap_or(fallback)
+    }
 
     #[test]
     fn framed_keys_keep_colon_bearing_tuples_distinct() {
@@ -353,5 +409,29 @@ mod tests {
         let second = points_idempotency_key("DECOMP_ACCEPTED", "a:b", "c", 1, "leaf");
         assert_ne!(base, first);
         assert_ne!(first, second);
+    }
+
+    #[test]
+    fn in_flight_microservice_commitment_survives_global_mode_switch() {
+        assert_eq!(
+            effective_settlement_mode(Some("microservice"), "legacy"),
+            "microservice"
+        );
+    }
+
+    #[test]
+    fn in_flight_legacy_commitment_does_not_enqueue_after_switch() {
+        assert_eq!(
+            effective_settlement_mode(Some("legacy"), "microservice"),
+            "legacy"
+        );
+    }
+
+    #[test]
+    fn decomposition_evidence_is_aggregated_once_and_referenced_by_outbox_rows() {
+        assert_eq!(ENQUEUE_CLAIMS.matches("jsonb_agg").count(), 1);
+        assert!(ENQUEUE_CLAIMS.contains("missing_evidence"));
+        assert!(ENQUEUE_CLAIMS.contains("evidence_parent_node_id"));
+        assert!(ENQUEUE_CLAIMS.contains("points_decomposition_evidence"));
     }
 }

@@ -269,7 +269,15 @@ pub(super) async fn execute_preemption(
     .execute(&mut *tx)
     .await?;
 
-    let lease = claim::start_lease(&mut tx, req, &target, &policy, Some(&original_member)).await?;
+    let lease = claim::start_lease(
+        &mut tx,
+        req,
+        &target,
+        &policy,
+        Some(&original_member),
+        repo.points_startup_mode(),
+    )
+    .await?;
     let new_epoch = lease.lease_epoch;
     sqlx::query(
         "INSERT INTO node_contributor_changes(
