@@ -405,6 +405,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         args: &Value,
         now: f64,
     ) -> Result<Value, DomainError> {
+        let clock = DispatchClock::new(now);
         if session.is_verifier_role() {
             return Err(DomainError::Forbidden(
                 "verifier role restricted to worker endpoints".into(),
@@ -439,7 +440,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         )?;
         let command =
             decode_proof_delivery_command(operation, args).map_err(native_error_to_domain)?;
-        self.deliver_proof(session, command, now)
+        self.deliver_proof(session, command, clock)
             .await
             .map_err(native_error_to_domain)
     }
@@ -453,12 +454,13 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         job_id: &str,
         now: f64,
     ) -> Result<Value, DomainError> {
+        let clock = DispatchClock::new(now);
         if session.is_verifier_role() {
             return Err(DomainError::Forbidden(
                 "verifier role restricted to worker endpoints".into(),
             ));
         }
-        self.read_verification_job(session, job_id, now)
+        self.read_verification_job(session, job_id, clock)
             .await
             .map_err(native_error_to_domain)
     }
@@ -469,22 +471,23 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         &self,
         session: &McpSession,
         job_id: &str,
-        now: f64,
+        clock: DispatchClock,
     ) -> Result<Value, NativeToolError> {
         // Authorize against the stored DB row FIRST before triggering any
         // outbound external verifier poll or state settlement.
-        let started = std::time::Instant::now();
         let stored = self
             .repo
-            .get_verification_job(job_id, now)
+            .get_verification_job(job_id, clock.now())
             .await
             .map_err(DataError::into_domain)?
             .ok_or_else(|| DomainError::NotFound("verification job not found".into()))?;
         authorize_verification_job(session, &stored)?;
         let job = if stored.pending {
             if let Some(verifier) = &self.config.external_verifier {
-                let now = now + started.elapsed().as_secs_f64();
-                verifier.poll_mcp_job(job_id, now).await?.unwrap_or(stored)
+                verifier
+                    .poll_mcp_job(job_id, clock.now())
+                    .await?
+                    .unwrap_or(stored)
             } else {
                 stored
             }
@@ -559,7 +562,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         &self,
         session: &McpSession,
         cmd: ProofDeliveryCommand,
-        now: f64,
+        clock: DispatchClock,
     ) -> Result<Value, NativeToolError> {
         check_scoped_fragment(&cmd.proof_body, "proof_body", false)?;
         check_scoped_fragment(&cmd.helpers, "helpers", true)?;
@@ -621,7 +624,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                         request_digest,
                         payload_json: payload.to_string(),
                         lease_ttl_seconds: self.config.default_lease_ttl_seconds,
-                        now,
+                        now: clock.now(),
                     },
                     cmd.auto_narrow_init,
                 )
@@ -643,7 +646,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                     request_digest,
                     request_json: payload.to_string(),
                     lease_ttl_seconds: self.config.default_lease_ttl_seconds,
-                    now,
+                    now: clock.now(),
                 })
                 .await
                 .map_err(DataError::into_domain)?;

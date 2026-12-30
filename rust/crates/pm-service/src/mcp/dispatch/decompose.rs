@@ -5,7 +5,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         &self,
         session: &McpSession,
         args: &Value,
-        now: f64,
+        clock: DispatchClock,
     ) -> Result<Value, NativeToolError> {
         if !self.config.native_decomposition {
             return Err(DomainError::ServiceUnavailable(
@@ -137,7 +137,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             total_tokens,
             submission_id: Some(submission_id),
             request_digest: Some(request_digest.clone()),
-            now,
+            now: clock.now(),
         };
         match verifier
             .dispatch_mcp_decomposition(crate::verifier::McpDecompositionDispatchInput {
@@ -162,7 +162,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         &self,
         session: &McpSession,
         args: &Value,
-        now: f64,
+        clock: DispatchClock,
     ) -> Result<Value, NativeToolError> {
         if !self.config.native_decomposition {
             return Err(DomainError::ServiceUnavailable(
@@ -242,7 +242,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             total_tokens,
             submission_id,
             request_digest: explicit_submission.then(|| request_digest.clone()),
-            now,
+            now: clock.now(),
         };
         match verifier
             .dispatch_mcp_decomposition(crate::verifier::McpDecompositionDispatchInput {

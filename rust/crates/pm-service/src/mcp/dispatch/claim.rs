@@ -246,7 +246,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         &self,
         session: &McpSession,
         args: &Value,
-        now: f64,
+        clock: DispatchClock,
     ) -> Result<Value, NativeToolError> {
         let node_id = required_str(args, "node_id")?;
         let agent_id = resolve_agent_id(session, args)?;
@@ -265,7 +265,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 agent_id,
                 lease_epoch,
                 lease_ttl_seconds,
-                now,
+                now: clock.now(),
                 planner_override: is_planner,
             })
             .await

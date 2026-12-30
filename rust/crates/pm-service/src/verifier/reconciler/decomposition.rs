@@ -634,7 +634,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 verifier_request_id: format!("pending-{}", &job_id[3..]),
                 verifier_request_json: req_json.clone(),
                 lease_ttl_seconds: input.commit_req.lease_ttl_seconds,
-                now,
+                now: now + dispatch_started.elapsed().as_secs_f64(),
             })
             .await
             .map_err(DataError::into_domain)?;

@@ -236,7 +236,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
     async fn replay_proof(
         &self,
         job: ExternalVerificationJobRecord,
-        now: f64,
+        replay_time: impl FnOnce() -> f64,
     ) -> Result<(PublicVerificationJobRecord, Option<Value>), DomainError> {
         #[derive(serde::Deserialize)]
         struct Advice {
@@ -245,7 +245,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         let hint = serde_json::from_str::<Advice>(&job.payload_json)
             .ok()
             .and_then(|a| a.import_hint);
-        Ok((self.reconcile_mcp_record(job, now).await?, hint))
+        Ok((self.reconcile_mcp_record(job, replay_time()).await?, hint))
     }
 
     async fn reconcile_mcp_record(
@@ -753,7 +753,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
                             "submission_id already used with different payload".into(),
                         ));
                     }
-                    return self.replay_proof(existing, replay_time()).await;
+                    return self.replay_proof(existing, replay_time).await;
                 }
             }
         }
@@ -776,7 +776,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
             && matches!(ctx.status.as_str(), "OPEN" | "VERIFIED" | "VERIFYING")
         {
             let job = self.frozen_implicit_proof(&input, ctx.lease_epoch).await?;
-            return self.replay_proof(job, replay_time()).await;
+            return self.replay_proof(job, replay_time).await;
         }
         let Some(effective_agent_id) =
             resolve_effective_lease_agent_id(ctx.claimed_by.as_deref(), &input)
@@ -828,7 +828,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
             {
                 ImplicitSubmission::Reserve(key) => key,
                 ImplicitSubmission::Replay(existing) => {
-                    return self.replay_proof(*existing, replay_time()).await;
+                    return self.replay_proof(*existing, replay_time).await;
                 }
             }
         };
@@ -934,7 +934,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
                     "submission_id already used with different payload".into(),
                 ));
             }
-            return self.replay_proof(reserved.record, replay_time()).await;
+            return self.replay_proof(reserved.record, replay_time).await;
         }
 
         let path = if is_draft {
