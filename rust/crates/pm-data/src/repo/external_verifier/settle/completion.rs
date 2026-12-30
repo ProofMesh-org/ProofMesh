@@ -67,6 +67,7 @@ pub(in crate::repo::external_verifier) async fn complete_external_job(
 ) -> Result<Option<ExternalVerificationJobRecord>, DataError> {
     let mut tx = repo.pool.begin_read_write().await?;
     lock_job_node(&mut tx, job_id).await?;
+    let checked_at = crate::lease_clock::lease_now(&mut tx, now).await?;
     let update_sql = format!(
         "UPDATE external_verification_jobs
          SET status = 'DONE',
@@ -79,13 +80,13 @@ pub(in crate::repo::external_verifier) async fn complete_external_job(
     if let Some(row) = sqlx::query(&update_sql)
         .bind(job_id)
         .bind(result_json)
-        .bind(now)
+        .bind(checked_at)
         .bind(expected_request_json)
         .fetch_optional(&mut *tx)
         .await?
     {
         let settled = decode_external_job(&row)?;
-        end_failed_proof(&mut tx, &settled, now).await?;
+        end_failed_proof(&mut tx, &settled, checked_at).await?;
         if refund_verify_attempt && settled.operation == "verify_draft" {
             sqlx::query(
                 "UPDATE nodes
@@ -101,7 +102,7 @@ pub(in crate::repo::external_verifier) async fn complete_external_job(
             &mut tx,
             &settled,
             settled.result_json.as_deref().unwrap_or(result_json),
-            now,
+            checked_at,
         )
         .await?;
         tx.commit().await?;
@@ -120,6 +121,7 @@ pub(in crate::repo::external_verifier) async fn reconcile_unconfirmed_proof(
 ) -> Result<Option<ExternalVerificationJobRecord>, DataError> {
     let mut tx = repo.pool.begin_read_write().await?;
     lock_job_node(&mut tx, &job.job_id).await?;
+    let checked_at = crate::lease_clock::lease_now(&mut tx, now).await?;
     // A single missing response never expires a protected proof. Require
     // three probes spanning an hour without positive status, even across
     // restarts. Do not shorten the original lease. Fence a concurrent ACK.
@@ -144,13 +146,13 @@ pub(in crate::repo::external_verifier) async fn reconcile_unconfirmed_proof(
         .bind(&job.verifier_request_id)
         .bind(&job.verifier_request_json)
         .bind(result_json)
-        .bind(now)
+        .bind(checked_at)
         .fetch_optional(&mut *tx)
         .await?;
     let record = if let Some(row) = row {
         let settled = decode_external_job(&row)?;
-        end_failed_proof(&mut tx, &settled, now).await?;
-        record_external_verification_run(&mut tx, &settled, result_json, now).await?;
+        end_failed_proof(&mut tx, &settled, checked_at).await?;
+        record_external_verification_run(&mut tx, &settled, result_json, checked_at).await?;
         Some(settled)
     } else {
         // Rotate a live job to the back of the sweep without changing identity.
@@ -161,7 +163,7 @@ pub(in crate::repo::external_verifier) async fn reconcile_unconfirmed_proof(
              WHERE job_id = $1 AND pending AND verifier_request_id = $3 AND verifier_request_json = $4",
         )
         .bind(&job.job_id)
-        .bind(now)
+        .bind(checked_at)
         .bind(&job.verifier_request_id)
         .bind(&job.verifier_request_json)
         .execute(&mut *tx)

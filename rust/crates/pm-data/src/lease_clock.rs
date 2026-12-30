@@ -19,6 +19,10 @@ pub(crate) async fn lease_now(
     }
     #[cfg(not(debug_assertions))]
     let _ = caller_now;
+    primary_now(db).await
+}
+
+pub(crate) async fn primary_now(db: &mut sqlx::PgConnection) -> Result<f64, DataError> {
     Ok(
         sqlx::query_scalar("SELECT extract(epoch FROM clock_timestamp())::float8")
             .fetch_one(db)

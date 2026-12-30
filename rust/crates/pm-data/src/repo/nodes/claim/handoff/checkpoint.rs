@@ -93,7 +93,7 @@ pub(crate) async fn save_checkpoint(
             .bind(&req.node_id)
             .bind(current_epoch)
             .bind(version)
-            .bind(req.now)
+            .bind(checked_at)
             .execute(&mut *tx)
             .await?;
     } else {
@@ -126,7 +126,7 @@ pub(crate) async fn save_checkpoint(
         effective_total_tokens(req.input_tokens, req.output_tokens, req.total_tokens);
     if req.release {
         sqlx::query(CLOSE_SESSION_ON_CHECKPOINT_RELEASE)
-            .bind(req.now)
+            .bind(checked_at)
             .bind(req.input_tokens.max(0))
             .bind(req.output_tokens.max(0))
             .bind(total_tokens)
@@ -137,7 +137,7 @@ pub(crate) async fn save_checkpoint(
             .await?;
     } else {
         sqlx::query(UPDATE_SESSION_ON_CHECKPOINT)
-            .bind(req.now)
+            .bind(checked_at)
             .bind(req.input_tokens.max(0))
             .bind(req.output_tokens.max(0))
             .bind(total_tokens)
@@ -159,7 +159,7 @@ pub(crate) async fn save_checkpoint(
         },
         released: req.release,
         replayed: false,
-        saved_at: req.now,
+        saved_at: checked_at,
     };
 
     if let (Some(sub_id), Some(digest)) = (&req.submission_id, &req.request_digest) {

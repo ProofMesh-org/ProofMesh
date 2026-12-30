@@ -44,7 +44,10 @@ async fn inline_plan_preparation_defers_lease_activity_until_fallback_acceptance
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(f.lease_deadlines("n").await, (1310., None));
+    assert_eq!(
+        f.lease_deadlines("n").await,
+        (job.created_at + req.lease_ttl_seconds, None)
+    );
     f.cleanup().await;
 }
 

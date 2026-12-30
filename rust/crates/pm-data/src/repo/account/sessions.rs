@@ -275,12 +275,8 @@ pub(super) async fn delete_github_session(
         .fetch_all(&mut *tx)
         .await?;
         if !cleared_agents.is_empty() {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs_f64();
             (nodes_released, sessions_released) =
-                release_agents_nodes_then_sessions(&mut tx, &cleared_agents, now).await?;
+                release_agents_nodes_then_sessions(&mut tx, &cleared_agents, None).await?;
         }
     }
     tx.commit().await?;

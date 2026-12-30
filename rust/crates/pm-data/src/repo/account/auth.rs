@@ -291,26 +291,12 @@ pub(super) async fn manage_github(
                 .await?;
             }
             if removed {
-                sqlx::query(
-                    "WITH locked AS MATERIALIZED (
-                         SELECT node_id FROM nodes
-                         WHERE status = 'LEASED' AND (
-                             claimed_by = $1
-                             OR strpos(claimed_by, $1 || ':') = 1
-                             OR claimed_by = ANY($2)
-                         )
-                         ORDER BY node_id ASC FOR UPDATE
-                     )
-                     UPDATE nodes SET status = 'OPEN', lease_released_at = LEAST(lease_expires_at, $3),
-                                      claimed_by = NULL, lease_started_at = NULL, lease_expires_at = NULL,
-                                      initial_activity_deadline_at = NULL, session_deadline_at = NULL,
-                                      max_verify_attempts = NULL, token_budget = NULL, verify_attempts_used = 0
-                     WHERE node_id IN (SELECT node_id FROM locked)",
+                let (_, checked_at) = prover_sessions::release_leased_nodes(
+                    &mut tx,
+                    Some(&member),
+                    &agents,
+                    Some(now),
                 )
-                .bind(&member)
-                .bind(&agents)
-                .bind(now)
-                .execute(&mut *tx)
                 .await?;
                 sqlx::query(
                     "WITH locked AS MATERIALIZED (
@@ -329,11 +315,11 @@ pub(super) async fn manage_github(
                 )
                 .bind(&member)
                 .bind(&agents)
-                .bind(now)
+                .bind(checked_at)
                 .execute(&mut *tx)
                 .await?;
             } else {
-                release_agents_nodes_then_sessions(&mut tx, &agents, now).await?;
+                release_agents_nodes_then_sessions(&mut tx, &agents, Some(now)).await?;
             }
         }
     }

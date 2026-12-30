@@ -80,11 +80,7 @@ pub(in crate::repo::external_verifier) async fn reserve_external_job(
     let verify_attempts_used: i32 = node.try_get("verify_attempts_used")?;
 
     let replan = pm_domain::is_replan_verification_job(&req.operation);
-    let checked_at = if replan {
-        req.now
-    } else {
-        lease_now(&mut tx, req.now + started.elapsed().as_secs_f64()).await?
-    };
+    let checked_at = lease_now(&mut tx, req.now + started.elapsed().as_secs_f64()).await?;
     if replan {
         if version != req.node_version
             || node.try_get::<&str, _>("task_id")? != req.task_id
@@ -167,8 +163,8 @@ pub(in crate::repo::external_verifier) async fn reserve_external_job(
         .bind(&req.verifier_target)
         .bind(&req.verifier_request_id)
         .bind(&req.verifier_request_json)
-        .bind(req.now)
-        .bind((!replan).then_some(req.now + req.lease_ttl_seconds.max(60.0)))
+        .bind(checked_at)
+        .bind((!replan).then_some(checked_at + req.lease_ttl_seconds.max(60.0)))
         .fetch_optional(&mut *tx)
         .await?;
 

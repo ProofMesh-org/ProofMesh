@@ -21,7 +21,6 @@ pub(in super::super) async fn review_count_counterexample(
             "review_note must be non-empty and at most 2048 bytes".into(),
         ));
     }
-    let now = req.now;
     let reviewer = actor.member_id.as_deref().unwrap_or(actor.role.as_str());
     let mut tx = repo
         .pool
@@ -40,6 +39,9 @@ pub(in super::super) async fn review_count_counterexample(
     let raw: String = sqlx::query_scalar("SELECT count_counterexample FROM negative_cache WHERE id=$1 AND node_id=$2 AND version=$3 AND count_counterexample IS NOT NULL FOR UPDATE")
         .bind(failure_id).bind(node_id).bind(version).fetch_optional(&mut *tx).await.map_err(map_sqlx)?
         .ok_or_else(|| DomainError::Conflict("counterexample is not for the current active node version".into()))?;
+    let now = crate::lease_clock::lease_now(&mut tx, req.now)
+        .await
+        .map_err(DataError::into_domain)?;
     let mut evidence: serde_json::Value = serde_json::from_str(&raw)
         .map_err(|e| DomainError::Internal(format!("invalid counterexample: {e}")))?;
     let disposition = if req.confirm {

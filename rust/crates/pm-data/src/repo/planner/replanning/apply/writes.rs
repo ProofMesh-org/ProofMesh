@@ -21,6 +21,9 @@ pub(super) async fn prune(
     req: &ApplyReplanDecompositionRequest,
     plan: &ChildPlan,
 ) -> Result<Vec<String>, DomainError> {
+    let checked_at = crate::lease_clock::lease_now(tx, req.now)
+        .await
+        .map_err(crate::DataError::into_domain)?;
     // 8. Force-release active sessions & remove outgoing shared edges on target + pruned nodes.
     sqlx::query(
         "UPDATE contribution_sessions
@@ -28,7 +31,7 @@ pub(super) async fn prune(
              active_seconds = GREATEST(0.0, last_activity_at - started_at)
          WHERE node_id = ANY($2) AND outcome = 'ACTIVE'",
     )
-    .bind(req.now)
+    .bind(checked_at)
     .bind(&plan.cleanup_scope)
     .execute(&mut *tx)
     .await

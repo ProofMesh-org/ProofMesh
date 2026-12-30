@@ -27,7 +27,6 @@ pub(in super::super) async fn replan_node(
         let payload = serde_json::json!([node_id, expected_version]).to_string();
         (key, format!("{:x}", Sha256::digest(payload.as_bytes())))
     });
-    let now = req.now;
     let mut tx = repo
         .pool
         .begin_read_write()
@@ -172,6 +171,9 @@ pub(in super::super) async fn replan_node(
     .await
     .map_err(DataError::into_domain)?;
 
+    let now = crate::lease_clock::lease_now(&mut tx, req.now)
+        .await
+        .map_err(DataError::into_domain)?;
     // Close any active contribution sessions on the target node and all pruned descendants.
     sqlx::query(
         "UPDATE contribution_sessions

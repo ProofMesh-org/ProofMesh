@@ -60,33 +60,55 @@ pub(super) async fn fetch_prover_slots(
         .collect()
 }
 
-/// Release leased `nodes` and active `contribution_sessions` in the canonical
-/// lock order `nodes (node_id ASC)` -> `contribution_sessions (session_id ASC)`.
+/// Lock the exact release set before sampling time. Both the lease cooldown
+/// and the session end must reflect any wait for a concurrent node writer.
+/// A member scope also covers legacy agents without a prover instance.
+pub(super) async fn release_leased_nodes(
+    tx: &mut PgConnection,
+    member: Option<&str>,
+    agent_ids: &[String],
+    caller_now: Option<f64>,
+) -> Result<(u64, f64), DataError> {
+    let ids: Vec<String> = sqlx::query_scalar(
+        "SELECT node_id FROM nodes
+         WHERE status = 'LEASED' AND (claimed_by = ANY($1)
+             OR ($2::text IS NOT NULL AND (claimed_by = $2 OR strpos(claimed_by, $2 || ':') = 1)))
+         ORDER BY node_id FOR UPDATE",
+    )
+    .bind(agent_ids)
+    .bind(member)
+    .fetch_all(&mut *tx)
+    .await?;
+    let checked_at = match caller_now {
+        Some(now) => crate::lease_clock::lease_now(tx, now).await?,
+        None => crate::lease_clock::primary_now(tx).await?,
+    };
+    if !ids.is_empty() {
+        sqlx::query(
+            "UPDATE nodes SET status = 'OPEN', lease_released_at = LEAST(lease_expires_at, $2),
+                              claimed_by = NULL, lease_started_at = NULL, lease_expires_at = NULL,
+                              initial_activity_deadline_at = NULL, session_deadline_at = NULL,
+                              max_verify_attempts = NULL, token_budget = NULL, verify_attempts_used = 0
+             WHERE node_id = ANY($1)",
+        )
+        .bind(&ids)
+        .bind(checked_at)
+        .execute(tx)
+        .await?;
+    }
+    Ok((ids.len() as u64, checked_at))
+}
+
+/// Release nodes (node_id ASC) before sessions (session_id ASC).
 pub(super) async fn release_agents_nodes_then_sessions(
     tx: &mut PgConnection,
     agent_ids: &[String],
-    now: f64,
+    caller_now: Option<f64>,
 ) -> Result<(u64, u64), DataError> {
     if agent_ids.is_empty() {
         return Ok((0, 0));
     }
-    let released_node_ids: Vec<String> = sqlx::query_scalar(
-        "WITH locked AS MATERIALIZED (
-             SELECT node_id FROM nodes
-             WHERE status = 'LEASED' AND claimed_by = ANY($1)
-             ORDER BY node_id ASC FOR UPDATE
-         )
-         UPDATE nodes SET status = 'OPEN', lease_released_at = LEAST(lease_expires_at, $2),
-                          claimed_by = NULL, lease_started_at = NULL, lease_expires_at = NULL,
-                          initial_activity_deadline_at = NULL, session_deadline_at = NULL,
-                          max_verify_attempts = NULL, token_budget = NULL, verify_attempts_used = 0
-         WHERE node_id IN (SELECT node_id FROM locked)
-         RETURNING node_id",
-    )
-    .bind(agent_ids)
-    .bind(now)
-    .fetch_all(&mut *tx)
-    .await?;
+    let (released, checked_at) = release_leased_nodes(tx, None, agent_ids, caller_now).await?;
     let sessions_res = sqlx::query(
         "WITH locked AS MATERIALIZED (
              SELECT session_id FROM contribution_sessions s
@@ -100,11 +122,11 @@ pub(super) async fn release_agents_nodes_then_sessions(
              active_seconds = GREATEST(0.0, last_activity_at - started_at)
          WHERE session_id IN (SELECT session_id FROM locked)",
     )
-    .bind(now)
+    .bind(checked_at)
     .bind(agent_ids)
     .execute(&mut *tx)
     .await?;
-    Ok((released_node_ids.len() as u64, sessions_res.rows_affected()))
+    Ok((released, sessions_res.rows_affected()))
 }
 
 pub(super) async fn release_prover_agent_tx(
@@ -115,7 +137,7 @@ pub(super) async fn release_prover_agent_tx(
     let started = Instant::now();
     let ids = [agent_id.to_owned()];
     let (nodes_released, sessions_released) =
-        release_agents_nodes_then_sessions(tx, &ids, now).await?;
+        release_agents_nodes_then_sessions(tx, &ids, Some(now)).await?;
     if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
         let ev = CheckpointEvent::new("data", "account_auth", "account.prover_or_revoke.done")
             .outcome(CheckpointOutcome::Ok)

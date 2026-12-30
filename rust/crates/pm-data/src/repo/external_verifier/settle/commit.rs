@@ -120,13 +120,15 @@ pub(in crate::repo::external_verifier) async fn commit_verified_proof_and_comple
         Err(DataError::InvalidInput(msg) | DataError::Conflict(msg)) => {
             sp.rollback().await?;
             lock_job_node(&mut tx, job_id).await?;
+            let checked_at = crate::lease_clock::lease_now(&mut tx, now).await?;
             let result_json =
                 format_verified_proof_job_result(Err(&msg), submission_id, verifier_worker_id);
             if let Some(settled) =
-                update_pending_job(&mut tx, job_id, None, &result_json, now).await?
+                update_pending_job(&mut tx, job_id, None, &result_json, checked_at).await?
             {
-                end_failed_proof(&mut tx, &settled, now).await?;
-                record_external_verification_run(&mut tx, &settled, &result_json, now).await?;
+                end_failed_proof(&mut tx, &settled, checked_at).await?;
+                record_external_verification_run(&mut tx, &settled, &result_json, checked_at)
+                    .await?;
                 tx.commit().await?;
                 return Ok(settled);
             }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::lease_clock::lease_now;
 
 pub(super) async fn prover_snapshot_raw(
     repo: &PgRepositories,
@@ -175,23 +176,24 @@ pub(super) async fn prover_attach(
     if !row.enabled {
         return Err(DataError::Conflict("slot is not enabled".into()));
     }
+    let checked_at = lease_now(&mut tx, now).await?;
     if row.session_hash.is_some()
         && row
             .last_seen_at
-            .is_some_and(|seen| seen > now - PROVER_HEARTBEAT_TTL_SECS)
+            .is_some_and(|seen| seen > checked_at - PROVER_HEARTBEAT_TTL_SECS)
     {
         return Err(DataError::Conflict(
             "slot already has a connected Prover".into(),
         ));
     }
-    release_prover_agent_tx(&mut tx, &row.agent_id, now).await?;
+    release_prover_agent_tx(&mut tx, &row.agent_id, checked_at).await?;
     sqlx::query(
         "UPDATE prover_instances SET session_hash = $1, issuer_hash = $2, last_seen_at = $3 \
              WHERE LOWER(member_id) = LOWER($4) AND slot = $5",
     )
     .bind(new_session_hash)
     .bind(issuer_hash)
-    .bind(now)
+    .bind(checked_at)
     .bind(member_id)
     .bind(slot)
     .execute(&mut *tx)
@@ -260,22 +262,28 @@ pub(super) async fn prover_pulse(
     now: f64,
 ) -> Result<ProverPulseResult, DataError> {
     let mut tx = repo.pool.begin_read_write().await?;
+    // Sample after the slot lock: a pulse queued behind another writer
+    // must neither revive an expired session nor move last_seen_at backwards.
     let row = sqlx::query(
-        "UPDATE prover_instances SET last_seen_at = $1 \
-             WHERE session_hash = $2 AND last_seen_at > $3 \
-             RETURNING enabled, agent_id",
+        "SELECT enabled, agent_id, last_seen_at FROM prover_instances
+         WHERE session_hash = $1 FOR UPDATE",
     )
-    .bind(now)
     .bind(session_hash)
-    .bind(now - PROVER_HEARTBEAT_TTL_SECS)
     .fetch_optional(&mut *tx)
-    .await?;
-    let Some(row) = row else {
+    .await?
+    .ok_or_else(|| DataError::NotFound("Prover session expired".into()))?;
+    let checked_at = lease_now(&mut tx, now).await?;
+    let last_seen: Option<f64> = row.try_get("last_seen_at")?;
+    if !last_seen.is_some_and(|seen| seen > checked_at - PROVER_HEARTBEAT_TTL_SECS) {
         return Err(DataError::NotFound("Prover session expired".into()));
-    };
+    }
+    sqlx::query("UPDATE prover_instances SET last_seen_at = $1 WHERE session_hash = $2")
+        .bind(checked_at)
+        .bind(session_hash)
+        .execute(&mut *tx)
+        .await?;
     let enabled = row.try_get::<i32, _>("enabled")? != 0;
     let agent_id: String = row.try_get("agent_id")?;
-    let checked_at = crate::repo::nodes::member_quota::lease_now(&mut tx, now).await?;
     let held: Option<String> = sqlx::query(
         "SELECT node_id FROM proof_quota \
              WHERE NOT released AND claimed_by = $1 AND quota_until > $2 LIMIT 1",

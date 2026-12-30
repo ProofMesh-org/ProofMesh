@@ -101,45 +101,13 @@ async fn revoke_token_cascade(
         1
     };
     let release_member_wide = has_prover_role && other_active_prover_pats == 0;
-    let released_node_ids: Vec<String> = if release_member_wide {
-        sqlx::query_scalar(
-            "WITH locked AS MATERIALIZED (
-                 SELECT node_id FROM nodes
-                 WHERE status = 'LEASED'
-                   AND (claimed_by = $1 OR strpos(claimed_by, $1 || ':') = 1)
-                 ORDER BY node_id ASC FOR UPDATE
-             )
-             UPDATE nodes SET status = 'OPEN', lease_released_at = LEAST(lease_expires_at, $2),
-                              claimed_by = NULL, lease_started_at = NULL, lease_expires_at = NULL,
-                              initial_activity_deadline_at = NULL, session_deadline_at = NULL,
-                              max_verify_attempts = NULL, token_budget = NULL, verify_attempts_used = 0
-             WHERE node_id IN (SELECT node_id FROM locked)
-             RETURNING node_id",
-        )
-        .bind(&record.member_id)
-        .bind(now)
-        .fetch_all(&mut *tx)
-        .await?
+    let (nodes_released, checked_at) = if release_member_wide {
+        prover_sessions::release_leased_nodes(&mut tx, Some(&record.member_id), &[], Some(now))
+            .await?
     } else if !cleared_agents.is_empty() {
-        sqlx::query_scalar(
-            "WITH locked AS MATERIALIZED (
-                 SELECT node_id FROM nodes
-                 WHERE status = 'LEASED' AND claimed_by = ANY($1)
-                 ORDER BY node_id ASC FOR UPDATE
-             )
-             UPDATE nodes SET status = 'OPEN', lease_released_at = LEAST(lease_expires_at, $2),
-                              claimed_by = NULL, lease_started_at = NULL, lease_expires_at = NULL,
-                              initial_activity_deadline_at = NULL, session_deadline_at = NULL,
-                              max_verify_attempts = NULL, token_budget = NULL, verify_attempts_used = 0
-             WHERE node_id IN (SELECT node_id FROM locked)
-             RETURNING node_id",
-        )
-        .bind(&cleared_agents)
-        .bind(now)
-        .fetch_all(&mut *tx)
-        .await?
+        prover_sessions::release_leased_nodes(&mut tx, None, &cleared_agents, Some(now)).await?
     } else {
-        Vec::new()
+        (0, now)
     };
     let sessions_revoked: u64 = if release_member_wide {
         sqlx::query(
@@ -155,7 +123,7 @@ async fn revoke_token_cascade(
                      active_seconds = GREATEST(0.0, last_activity_at - started_at)
              WHERE session_id IN (SELECT session_id FROM locked)",
         )
-        .bind(now)
+        .bind(checked_at)
         .bind(&record.member_id)
         .execute(&mut *tx)
         .await?
@@ -174,7 +142,7 @@ async fn revoke_token_cascade(
                      active_seconds = GREATEST(0.0, last_activity_at - started_at)
              WHERE session_id IN (SELECT session_id FROM locked)",
         )
-        .bind(now)
+        .bind(checked_at)
         .bind(&record.member_id)
         .bind(&cleared_agents)
         .execute(&mut *tx)
@@ -190,7 +158,7 @@ async fn revoke_token_cascade(
             .elapsed_ms(started.elapsed().as_secs_f64() * 1000.0)
             .member_id(Some(record.member_id.as_str()))
             .detail_kv("sessions_revoked", json!(sessions_revoked))
-            .detail_kv("nodes_released", json!(released_node_ids.len() as u64))
+            .detail_kv("nodes_released", json!(nodes_released))
             .detail_kv("action", json!("revoke_member_token"))
             .detail_kv("token_id", json!(token_id))
             .detail_kv(
