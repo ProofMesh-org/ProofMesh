@@ -138,14 +138,8 @@ impl PgRepositories {
         let mut tx = self.pool.begin_read_write().await?;
         lock_task_merge_retry(&mut tx, &task.task_id).await?;
         let root_id = result.is_ok().then(|| merge_root_node_id(task)).flatten();
-        if let Some(root_id) = root_id {
-            sqlx::query(LOCK_MERGE_ROOT_FOR_KEY_SHARE)
-                .bind(root_id)
-                .fetch_optional(&mut *tx)
-                .await?;
-        }
-        // Match planner's `nodes -> tasks` lock order. Lock all inputs before
-        // the task row, then reload through the bounded loader under this txn.
+        // Include the root in the ordered pass. Locking it separately for
+        // the verification FK can deadlock with a planner holding a smaller child.
         sqlx::query("SELECT node_id FROM nodes WHERE task_id=$1 ORDER BY node_id FOR UPDATE")
             .bind(&task.task_id)
             .execute(&mut *tx)

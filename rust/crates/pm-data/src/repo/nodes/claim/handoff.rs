@@ -358,9 +358,10 @@ pub(crate) async fn report_failure(
         }
     }
 
+    let checked_at = lease_now(&mut tx, req.now).await?;
     if status != "LEASED"
         || claimed_by.as_deref() != Some(req.agent_id.as_str())
-        || !lease_expires_at.is_some_and(|exp| exp > req.now)
+        || !lease_expires_at.is_some_and(|exp| exp > checked_at)
         || req.lease_epoch.is_some_and(|e| e != current_epoch)
         || req.expected_version.is_some_and(|v| v != version)
     {
@@ -453,12 +454,12 @@ pub(crate) async fn report_failure(
             .bind(&req.node_id)
             .bind(current_epoch)
             .bind(version)
-            .bind(req.now)
+            .bind(checked_at)
             .execute(&mut *tx)
             .await?;
         sqlx::query(CLOSE_SESSION_ON_FAILURE)
             .bind(transition.session_outcome)
-            .bind(req.now)
+            .bind(checked_at)
             .bind(req.input_tokens.max(0))
             .bind(req.output_tokens.max(0))
             .bind(total_tokens)
@@ -478,7 +479,7 @@ pub(crate) async fn report_failure(
                 .await?;
         }
         sqlx::query(UPDATE_SESSION_ON_FAILURE)
-            .bind(req.now)
+            .bind(checked_at)
             .bind(req.input_tokens.max(0))
             .bind(req.output_tokens.max(0))
             .bind(total_tokens)

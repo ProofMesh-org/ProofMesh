@@ -77,7 +77,7 @@ async fn graceful_rolling_cutover_preserves_mcp_leases_checkpoints_and_live_snap
 
         let cutover_ready = Instant::now();
         let mut host_b = Host::start(&dsn, &schema, &verifier_url).await;
-        host_b.wait_until_healthy().await;
+        host_b.wait_until_healthy().await.unwrap();
         assert!(
             cutover_ready.elapsed() < Duration::from_secs(5),
             "candidate readiness exceeded 5s: {:?}",
@@ -227,7 +227,7 @@ async fn failed_candidate_startup_does_not_disrupt_active_host() {
             "invalid candidate unexpectedly succeeded"
         );
 
-        host_a.wait_until_healthy().await;
+        host_a.wait_until_healthy().await.unwrap();
         renew(&host_a, &node_id, lease_epoch).await;
         assert_live_claim(&host_a).await;
         let proof = submit_proof(&host_a, &node_id, lease_epoch).await;

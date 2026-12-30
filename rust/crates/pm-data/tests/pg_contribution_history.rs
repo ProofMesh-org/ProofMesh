@@ -157,7 +157,12 @@ async fn session_reads(pool: &PgPoolHandle) -> i64 {
 
 #[tokio::test]
 async fn dashboard_scans_history_once_beyond_task_summaries_and_presence() {
-    run_case(check_scan_budget).await;
+    run_case(|pool| check_scan_budget(pool, false)).await;
+}
+
+#[tokio::test]
+async fn dashboard_allows_stream_fallback_for_an_older_writer() {
+    run_case(|pool| check_scan_budget(pool, true)).await;
 }
 
 async fn setup_large_history(pool: &PgPoolHandle) {
@@ -211,9 +216,28 @@ async fn check_recent_completions_index(pool: PgPoolHandle) {
     assert_eq!(scan["Actual Rows"], 10, "{plan}");
 }
 
-async fn check_scan_budget(pool: PgPoolHandle) {
+async fn check_scan_budget(pool: PgPoolHandle, pin_xmin: bool) {
+    use sqlx::Connection;
+    let mut writer;
+    let pin = if pin_xmin {
+        writer = pool.dedicated_connection().await.unwrap();
+        let mut tx = writer.begin().await.unwrap();
+        sqlx::query("SELECT pg_current_xact_id()")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        Some(tx)
+    } else {
+        None
+    };
     setup_large_history(&pool).await;
     let repo = PgRepositories::new(pool.clone());
+    // Keep this diagnostic scan outside the measured tuple visits.
+    let max_row_xmin: i64 =
+        sqlx::query_scalar("SELECT max(xmin::text::bigint) FROM contribution_sessions")
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
     // Subtract the other two consumers on the same dataset and query plans.
     // Compare logical heap tuple visits, not elapsed time or disk reads.
     let start = session_reads(&pool).await;
@@ -222,10 +246,12 @@ async fn check_scan_budget(pool: PgPoolHandle) {
         .unwrap();
     repo.online_projection(100., 10.).await.unwrap();
     let baseline = session_reads(&pool).await;
-    let snap_before: String = sqlx::query_scalar("SELECT pg_current_snapshot()::text")
-        .fetch_one(pool.pool())
-        .await
-        .unwrap();
+    let (snap_before, snap_before_xmin): (String, i64) = sqlx::query_as(
+        "SELECT pg_current_snapshot()::text, pg_snapshot_xmin(pg_current_snapshot())::text::bigint",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
     let timer = Instant::now();
     let view = repo
         .live_projection_with_details(100., 10., false, false)
@@ -246,9 +272,12 @@ async fn check_scan_budget(pool: PgPoolHandle) {
     // plus one single scan of `contribution_sessions` for history.
     assert_eq!(total, 100_000);
 
-    // Compare snapshots across the cold load and warm lookup. If the cluster
-    // snapshot advanced in between, permit at most one delta scan; otherwise the
-    // unchanged warm hit must read no session rows.
+    // Release the old XID to guarantee a snapshot change after the cold load.
+    if let Some(tx) = pin {
+        assert!(snap_before_xmin <= max_row_xmin);
+        tx.rollback().await.unwrap();
+    }
+    // Compare snapshots across the cold load and warm lookup.
     let before_warm = session_reads(&pool).await;
     let warm_timer = Instant::now();
     let warm = repo
@@ -262,12 +291,22 @@ async fn check_scan_budget(pool: PgPoolHandle) {
         .await
         .unwrap();
     eprintln!("warm compact hit {warm_elapsed:?}, session tuple visits {warm_reads}");
+    if pin_xmin {
+        assert_ne!(snap_before, snap_after);
+    }
     if snap_before == snap_after {
         assert_eq!(warm_reads, 0, "warm unchanged compact hit must read 0 rows");
-    } else {
+    } else if snap_before_xmin > max_row_xmin {
         assert!(
             warm_reads <= 100_000,
             "warm compact delta must scan at most once (got {warm_reads})"
+        );
+    } else {
+        // An older writer can pin xmin across schemas. DELTA_SCAN can then
+        // exceed MAX_DELTA_ROWS and stream history plus 10 recent completions.
+        assert!(
+            warm_reads <= 200_010,
+            "warm stream fallback read {warm_reads} rows"
         );
     }
     assert_eq!(warm.usage, view.usage);

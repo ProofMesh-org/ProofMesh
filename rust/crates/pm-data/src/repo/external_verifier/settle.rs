@@ -407,6 +407,7 @@ pub(super) async fn commit_verified_proof_and_complete_job(
         }
         Err(DataError::InvalidInput(msg) | DataError::Conflict(msg)) => {
             sp.rollback().await?;
+            lock_job_node(&mut tx, job_id).await?;
             let result_json =
                 format_verified_proof_job_result(Err(&msg), submission_id, verifier_worker_id);
             if let Some(settled) =

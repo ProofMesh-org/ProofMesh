@@ -4,6 +4,7 @@ use reqwest::{Client, Method, RequestBuilder, StatusCode};
 use serde_json::{json, Value};
 use std::{
     env,
+    io::{Read, Seek},
     net::{SocketAddr, TcpListener},
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
@@ -12,6 +13,7 @@ use tokio::time::sleep;
 
 pub(super) struct Host {
     child: Child,
+    stderr: std::fs::File,
     pub(super) addr: SocketAddr,
     client: Client,
     pub(super) secret: String,
@@ -40,14 +42,20 @@ pub(super) fn host_command(dsn: &str, schema: &str) -> Command {
 
 impl Host {
     pub(super) async fn start(dsn: &str, schema: &str, verifier_url: &str) -> Self {
-        let addr = TcpListener::bind("127.0.0.1:0")
-            .expect("allocate Host port")
-            .local_addr()
-            .expect("read Host port");
+        Self::start_on(dsn, schema, verifier_url, None).await
+    }
+
+    async fn start_on(
+        dsn: &str,
+        schema: &str,
+        verifier_url: &str,
+        mut first_addr: Option<SocketAddr>,
+    ) -> Self {
         let secret = generate_entity_id("host").expect("generate Host token suffix");
         let member_tokens = format!("Plan:Plan-{secret}:planner;{MEMBER}:Ada-{secret}:prover");
-        let child = host_command(dsn, schema)
-            .env("PROOFMESH_RUST_BIND", addr.to_string())
+        let mut command = host_command(dsn, schema);
+        command
+            .env("PROOFMESH_RUST_PG_MAX_CONNECTIONS", "4")
             .env("PROOFMESH_RUST_ROUTES", "health,mcp,live")
             .env("PROOFMESH_RUST_PLANNER_CAN_CREATE_TASKS", "true")
             .env("PROOFMESH_RUST_BACKGROUND_TASKS", "0")
@@ -65,23 +73,47 @@ impl Host {
             .env("PM_VERIFY_WORKER_ID", "recovery-stub")
             .env("PROOFMESH_RUST_MEMBER_TOKENS", member_tokens)
             .env("RUST_LOG", "warn")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("start pm-host");
-        let host = Self {
-            child,
-            addr,
-            client: Client::builder()
-                .no_proxy()
-                .timeout(Duration::from_secs(3))
-                .build()
-                .expect("build HTTP client"),
-            secret,
-        };
-        let mut host = host;
-        host.wait_until_healthy().await;
-        host
+            .stdout(Stdio::null());
+
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .expect("build HTTP client");
+        for attempt in 1..=5 {
+            let addr = first_addr.take().unwrap_or_else(|| {
+                TcpListener::bind("127.0.0.1:0")
+                    .expect("allocate Host port")
+                    .local_addr()
+                    .expect("read Host port")
+            });
+            // A file keeps the child from blocking on a full stderr pipe.
+            let stderr = tempfile::tempfile().expect("create Host stderr log");
+            let child = command
+                .env("PROOFMESH_RUST_BIND", addr.to_string())
+                .stderr(stderr.try_clone().expect("clone Host stderr log"))
+                .spawn()
+                .expect("start pm-host");
+            let mut host = Self {
+                child,
+                stderr,
+                addr,
+                client: client.clone(),
+                secret: secret.clone(),
+            };
+            match host.wait_until_healthy().await {
+                Ok(()) => return host,
+                Err(error)
+                    if attempt < 5
+                        && (error.contains("Address already in use")
+                            || error.contains("AddrInUse")) =>
+                {
+                    continue
+                }
+                Err(error) => panic!("Host startup attempt {attempt}: {error}"),
+            }
+        }
+        unreachable!()
     }
 
     pub(super) fn token(&self, member: &str) -> String {
@@ -125,26 +157,34 @@ impl Host {
         }
     }
 
-    pub(super) async fn wait_until_healthy(&mut self) {
+    pub(super) async fn wait_until_healthy(&mut self) -> Result<(), String> {
         // `origin/dev` exposes the readiness-backed health contract at
         // `/api/health`. This is the native Host equivalent of the requested
         // health/readiness probe for this branch.
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
-            assert!(
-                self.child.try_wait().expect("poll Host startup").is_none(),
-                "pm-host exited during startup"
-            );
+            let status = self.child.try_wait().expect("poll Host startup");
+            if status.is_some() || Instant::now() >= deadline {
+                let status =
+                    status.map_or_else(|| "still running at timeout".into(), |s| s.to_string());
+                self.stderr.rewind().expect("rewind Host stderr");
+                let mut log = Vec::new();
+                self.stderr.read_to_end(&mut log).expect("read Host stderr");
+                return Err(format!(
+                    "pm-host on {} failed readiness ({status}), stderr: {}",
+                    self.addr,
+                    String::from_utf8_lossy(&log)
+                ));
+            }
             if let Ok(response) = self
                 .request(MEMBER, Method::GET, "/api/health")
                 .send()
                 .await
             {
                 if response.status() == StatusCode::OK {
-                    return;
+                    return Ok(());
                 }
             }
-            assert!(Instant::now() < deadline, "pm-host did not become healthy");
             sleep(Duration::from_millis(25)).await;
         }
     }
@@ -215,4 +255,15 @@ impl Host {
         self.child.kill().expect("SIGKILL Host");
         self.child.wait().expect("wait for killed Host");
     }
+}
+
+#[tokio::test]
+async fn startup_retries_an_occupied_port() {
+    super::run_fixture(|dsn, _pool, schema, verifier_url| async move {
+        let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = occupied.local_addr().unwrap();
+        let host = Host::start_on(&dsn, &schema, &verifier_url, Some(addr)).await;
+        assert_ne!(host.addr, addr);
+    })
+    .await;
 }

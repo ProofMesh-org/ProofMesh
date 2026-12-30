@@ -2,7 +2,7 @@ use super::helpers::{
     authorize_locked_targets, canonical_node_lock_order, force_release_node_session_tx,
     locked_release_epoch, map_sqlx,
 };
-use crate::{DataError, PgRepositories};
+use crate::{repo::nodes::member_quota::lease_now, DataError, PgRepositories};
 use pm_domain::*;
 use sqlx::Row;
 
@@ -44,9 +44,10 @@ pub(super) async fn set_node_dispatch(
 
     authorize_locked_targets(&mut tx, &params.actor, &rows).await?;
 
-    // Advance the caller's clock by the time spent waiting for the
-    // connection and locks. A renewal under the same epoch remains valid.
-    let checked_at = params.now + started.elapsed().as_secs_f64();
+    // Include lock waits in simulated fixture time. Production samples PostgreSQL.
+    let checked_at = lease_now(&mut tx, params.now + started.elapsed().as_secs_f64())
+        .await
+        .map_err(DataError::into_domain)?;
     let mut released = Vec::new();
     let paused_flag = if params.paused { 1_i32 } else { 0_i32 };
     let pause_reason = if params.paused {
@@ -65,7 +66,7 @@ pub(super) async fn set_node_dispatch(
         let nid: String = r.try_get("node_id").map_err(map_sqlx)?;
         if params.paused && params.force_release {
             if let Some(epoch) = locked_release_epoch(r, params.expected_lease_epoch, checked_at)? {
-                force_release_node_session_tx(&mut tx, &nid, epoch, params.now).await?;
+                force_release_node_session_tx(&mut tx, &nid, epoch, checked_at).await?;
                 released.push(nid.clone());
             }
         }
@@ -92,7 +93,7 @@ pub(super) async fn set_node_dispatch(
         .bind(paused_flag)
         .bind(&params.category)
         .bind(&params.reason)
-        .bind(params.now)
+        .bind(checked_at)
         .execute(&mut *tx)
         .await
         .map_err(map_sqlx)?;
@@ -134,10 +135,12 @@ pub(super) async fn force_release_node(
     };
     authorize_locked_targets(&mut tx, actor, std::slice::from_ref(&row)).await?;
 
-    let checked_at = now + started.elapsed().as_secs_f64();
+    let checked_at = lease_now(&mut tx, now + started.elapsed().as_secs_f64())
+        .await
+        .map_err(DataError::into_domain)?;
     let lease_epoch = locked_release_epoch(&row, expected_lease_epoch, checked_at)?
         .ok_or_else(|| DomainError::BadRequest("node is not leased".into()))?;
-    force_release_node_session_tx(&mut tx, node_id, lease_epoch, now).await?;
+    force_release_node_session_tx(&mut tx, node_id, lease_epoch, checked_at).await?;
     tx.commit().await.map_err(map_sqlx)?;
     Ok(ForceReleaseNodeResult {
         node_id: node_id.to_string(),

@@ -29,6 +29,8 @@ mod external_job_storage;
 mod external_verifier_retention;
 #[path = "pg_queue_integration/lease_extension.rs"]
 mod lease_extension;
+#[path = "pg_queue_integration/lock_order.rs"]
+mod lock_order;
 #[path = "common/test_schema.rs"]
 mod test_schema;
 

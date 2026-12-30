@@ -524,3 +524,61 @@ async fn preemption_and_normal_claim_compete_for_one_member_or_instance_slot() {
         teardown(dsn, schema, pool).await;
     }
 }
+
+#[tokio::test]
+async fn preemption_windows_follow_the_primary_across_fast_and_slow_replicas() {
+    let Some((dsn, schema, pool, repo)) = setup("pm_preempt_clock").await else {
+        return;
+    };
+    seed(&pool, &["held"]).await;
+    let now: f64 = sqlx::query_scalar("SELECT extract(epoch FROM clock_timestamp())::float8")
+        .fetch_one(pool.pool())
+        .await
+        .unwrap();
+    repo.claim_node(&claim("held", "Ada", "Ada:1", now), &|_| false)
+        .await
+        .unwrap();
+    let fast = now + 4000.;
+    let slow = now - 4000.;
+    let bob = |at| request("held", "Bob", "Bob:1", at);
+    assert!(
+        matches!(repo.request_preemption(&bob(fast), &|_| false).await,
+        Err(DataError::Conflict(msg)) if msg.contains("hold threshold"))
+    );
+    sqlx::query("UPDATE nodes SET lease_started_at=$1 WHERE node_id='held'")
+        .bind(now - 4000.)
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    let pending = repo
+        .request_preemption(&bob(slow), &|_| false)
+        .await
+        .unwrap();
+    assert!(pending.requested_at >= now && pending.requested_at < now + 100.);
+    assert_eq!(pending.grace_until, pending.requested_at + 100.);
+    assert_eq!(pending.claim_until, pending.grace_until + 100.);
+    assert!(
+        matches!(repo.request_preemption(&request("held", "Cara", "Cara:1", fast), &|_| false).await,
+        Err(DataError::Conflict(msg)) if msg.contains("already active"))
+    );
+    for at in [now + 150., fast] {
+        assert!(
+            matches!(repo.execute_preemption(&bob(at).claim, &|_| false).await,
+            Err(DataError::Conflict(msg)) if msg.contains("grace period"))
+        );
+    }
+    sqlx::query(
+        "UPDATE lease_preemption_requests SET requested_at=$1, grace_until=$2, claim_until=$3",
+    )
+    .bind(now - 200.)
+    .bind(now - 100.)
+    .bind(now - 1.)
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    assert!(
+        matches!(repo.execute_preemption(&bob(slow).claim, &|_| false).await,
+        Err(DataError::Conflict(msg)) if msg.contains("window has expired"))
+    );
+    teardown(dsn, schema, pool).await;
+}
