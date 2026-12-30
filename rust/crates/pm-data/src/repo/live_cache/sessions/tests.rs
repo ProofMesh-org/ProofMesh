@@ -2,7 +2,13 @@ use super::*;
 use crate::PgPoolConfig;
 use sqlx::Connection;
 
-fn scope(source: &str, filenode: i64, xmin: i64, xmax: i64, xip: &[i64]) -> SessionScope {
+pub(super) fn scope(
+    source: &str,
+    filenode: i64,
+    xmin: i64,
+    xmax: i64,
+    xip: &[i64],
+) -> SessionScope {
     let mut sorted = xip.to_vec();
     sorted.sort_unstable();
     let xip_text = sorted
@@ -446,4 +452,156 @@ async fn run_singleflight_test(pool: PgPoolHandle) {
     assert_eq!(cache.stats.delta_scans.load(Ordering::Relaxed), 1);
     assert_eq!(cache.stats.delta_patches.load(Ordering::Relaxed), 1);
     assert_eq!(cache.stats.exact_hits.load(Ordering::Relaxed), 14);
+}
+
+#[test]
+fn delta_plan_never_patches_a_truncated_id_list_or_exceeds_capacity() {
+    let store = SessionsStore::new(scope("db", 1, 5, 6, &[]));
+    let ids: Vec<_> = (1..=4096).collect();
+    assert_eq!(store.plan(5000, 4096, ids.clone()), Refresh::Patch(ids));
+    assert_eq!(
+        store.plan(5000, 4097, (1..=4097).collect()),
+        Refresh::Stream
+    );
+    assert_eq!(
+        store.plan(5000, 4999, (1..=4097).collect()),
+        Refresh::Stream
+    );
+    assert_eq!(store.plan(1, 2, vec![1, 2]), Refresh::Stream);
+}
+
+#[tokio::test]
+async fn pg_session_ceiling_preserves_exact_rollups_and_bounds_bulk_deltas() {
+    let Ok(dsn) = std::env::var("PROOFMESH_DATABASE_URL") else {
+        assert_ne!(
+            std::env::var("PROOFMESH_REQUIRE_PG_TEST").as_deref(),
+            Ok("1")
+        );
+        return;
+    };
+    let (schema, pool) = create_isolated_pool(&dsn, "pm_sess_limit").await;
+    let res = tokio::spawn(run_ceiling_test(pool.clone())).await;
+    pool.close().await;
+    drop_schema(&dsn, &schema).await;
+    res.unwrap();
+}
+
+async fn run_ceiling_test(pool: PgPoolHandle) {
+    // Reverse insertion order, duplicate refs, non-associative float sums,
+    // wide tokens, equal completion times, NULLs and non-completions.
+    let insert = "INSERT INTO contribution_sessions(session_id,task_id,node_id,agent_id,
+        member_key,model_id,harness,started_at,last_activity_at,ended_at,active_seconds,
+        verify_calls,compile_ms,saved_checkpoint,reported_input_tokens,
+        reported_output_tokens,reported_total_tokens,outcome)
+        SELECT i,'t','n1','a','m'||(i%2),'model'||(i%3),'cli',0,i,
+            CASE WHEN i>1 THEN i%4 END, CASE WHEN i=1 THEN 1e16 ELSE 0.1 END,
+            i, i*10, (i%2), i, 18446744073709551616, 18446744073709551616+i,
+            CASE WHEN i%7=0 THEN 'FAILED_FALSE' WHEN i%3=0 THEN 'DECOMPOSED'
+                 ELSE 'VERIFIED' END
+        FROM generate_series($1::int,$2::int,-1) i";
+    sqlx::query(insert)
+        .bind(20)
+        .bind(1)
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    let cache = SessionsCache {
+        row_limit: Some(21),
+        ..Default::default()
+    };
+    assert_matches_cold(&cache, &pool).await;
+    sqlx::query("UPDATE contribution_sessions SET member_key='corrected', ended_at='NaN' WHERE session_id=4")
+        .execute(pool.pool()).await.unwrap();
+    sqlx::query(insert)
+        .bind(21)
+        .bind(21)
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    assert_matches_cold(&cache, &pool).await;
+    assert_eq!(cache.refresh.lock().await.as_ref().unwrap().rows.len(), 21);
+    assert!(cache.stats.delta_patches.load(Ordering::Relaxed) > 0);
+    assert_eq!(cache.stats.grouped_scans.load(Ordering::Relaxed), 0);
+
+    sqlx::query(insert)
+        .bind(22)
+        .bind(22)
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    // Cross the cap with a one-row delta and with a cold compact read.
+    let cold = SessionsCache {
+        row_limit: Some(21),
+        ..Default::default()
+    };
+    for bounded in [&cache, &cold] {
+        let mut tx = pool.begin_read_only().await.unwrap();
+        let board = bounded.load(&mut tx, false, false).await.unwrap();
+        let live = bounded.load(&mut tx, true, false).await.unwrap();
+        tx.commit().await.unwrap();
+        assert!(live.sessions.is_empty());
+        assert!(board.recent.is_empty());
+        assert_eq!(live.recent.len(), 10);
+        assert!(live.recent[0].ended_at.unwrap().is_nan());
+        assert!(Arc::ptr_eq(
+            board.session_rollup.as_ref().unwrap(),
+            live.session_rollup.as_ref().unwrap()
+        ));
+        assert!(bounded.refresh.lock().await.is_none());
+        assert_eq!(bounded.stats.grouped_scans.load(Ordering::Relaxed), 1);
+        assert_matches_cold(bounded, &pool).await;
+    }
+
+    let previous = cache.current_published().unwrap();
+    sqlx::query("UPDATE tasks SET priority=88 WHERE task_id='t'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    assert_matches_cold(&cache, &pool).await;
+    let newest: i64 =
+        sqlx::query_scalar("SELECT max(xmin::text::bigint) FROM contribution_sessions")
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+    // Concurrent PG test writers may keep the cutoff behind the latest row.
+    if previous.scope.xmin > newest {
+        assert!(Arc::ptr_eq(
+            &previous.rollup,
+            &cache.current_published().unwrap().rollup
+        ));
+    }
+    sqlx::query("DELETE FROM contribution_sessions WHERE session_id>=21")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    assert_matches_cold(&cache, &pool).await;
+    assert_eq!(cache.refresh.lock().await.as_ref().unwrap().rows.len(), 20);
+
+    // Well below the production cap, exceed the delta budget alone.
+    let bulk = SessionsCache::default();
+    let _ = read_sessions_pair(&bulk, &pool, true).await;
+    let cutoff = bulk.current_published().unwrap().scope.xmin as u32;
+    sqlx::query(insert)
+        .bind(5020)
+        .bind(21)
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    let (_, total, ids, _): (i32, i64, Vec<i64>, i64) = sqlx::query_as(DELTA_SCAN)
+        .bind(cutoff.to_string())
+        .bind((MAX_DELTA_ROWS + 1) as i64)
+        .bind((bulk.limit() + 1) as i64)
+        .fetch_one(pool.pool())
+        .await
+        .unwrap();
+    assert_eq!(total, 5020);
+    assert_eq!(ids.len(), 4097);
+    let mut tx = pool.begin_read_only().await.unwrap();
+    let result = bulk.load(&mut tx, true, false).await.unwrap();
+    tx.commit().await.unwrap();
+    assert!(result.sessions.is_empty());
+    assert!(bulk.refresh.lock().await.is_none());
+    assert_eq!(bulk.stats.grouped_scans.load(Ordering::Relaxed), 1);
+    assert_eq!(bulk.stats.delta_patches.load(Ordering::Relaxed), 0);
+    assert_matches_cold(&bulk, &pool).await;
 }

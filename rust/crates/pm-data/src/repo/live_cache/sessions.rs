@@ -6,13 +6,13 @@
 //!    on the same database, postmaster, recovery state, relation OID/filenode,
 //!    and bit-for-bit identical `pg_current_snapshot()` observe the exact same
 //!    `contribution_sessions` rows and reuse the published `Arc<SessionRollup>`
-//!    with zero table scans and zero heap allocations.
+//!    without reading session rows.
 //! 2. **Monotonic `age(xmin)` incremental delta**: When a newer snapshot
 //!    strictly dominates the cached snapshot (`visible(old) ⊆ visible(new)`,
 //!    bounded well inside the 32-bit XID wraparound half-space), every row
 //!    inserted or updated since `old` — including in-progress writers and
-//!    subtransactions — has `xmin >= old.xmin` and is returned by one PG-side
-//!    `age(xmin) <= age(old.xmin)` pass alongside `count(*)`. Deletions are
+//!    subtransactions — has `xmin >= old.xmin`. Only complete, bounded ID lists
+//!    and row counts can be used for patching. Deletions are
 //!    detected with zero false negatives via `deleted = old_len + new_ids - total_rows`:
 //!    any deletion falls back to a full reload.
 //! 3. **Singleflight serialization**: At most one scan/refresh of
@@ -23,13 +23,18 @@
 //! 4. **Older `REPEATABLE READ` safety**: If a concurrent transaction started
 //!    earlier than the cached snapshot, it releases the refresh lock immediately
 //!    and performs a standalone read without mutating or rolling back the cache.
-//! 5. **Async runtime hygiene**: Cold/fallback full scans yield cooperatively
+//! 5. **Retention**: Only a bounded history gets a mutable row index. Larger
+//!    snapshots and overflowing deltas stream into exact output groups. An
+//!    immutable publication can therefore exist without a mutable store.
+//! 6. **Async runtime hygiene**: Cold/fallback full scans yield cooperatively
 //!    every `YIELD_EVERY_ROWS` rows, and synchronous folding/materialization of
 //!    large histories runs inside `tokio::task::spawn_blocking`.
 
+mod fold;
 use super::*;
+use fold::{Metrics, Totals};
 use sqlx::{postgres::PgRow, Row};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::future::poll_fn;
 use std::sync::{Arc, RwLock};
 
@@ -39,8 +44,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// Upper bound on `(next.xmax - old.xmin)` so 32-bit `age(xmin)` stays far
 /// below the 2^31 signed wraparound boundary.
 const MAX_DELTA_XID_AGE: i64 = 1_i64 << 30;
-/// If a single refresh modifies more than this many sessions, prefer a single
-/// sequential full reload over a large PK `ANY($1)` fetch.
+/// About 18 MiB of fixed row fields, plus bounded indices and interned keys.
+/// Larger histories publish only the grouped result and the latest ten.
+const MAX_RETAINED_CACHED_SESSIONS: usize = 131_072;
 const MAX_DELTA_ROWS: usize = 4_096;
 /// Cooperatively yield to Tokio while streaming large full scans so buffered
 /// TCP reads cannot starve async worker threads.
@@ -61,27 +67,27 @@ SELECT concat_ws('/', current_database(), pg_postmaster_start_time(),
        coalesce(array(SELECT x::text::bigint FROM pg_snapshot_xip(s) AS x), '{}'::bigint[])
 FROM snap";
 
+// Scan the heap once. The narrow, spillable CTE has at most cap + 1 rows.
+// Limit the array input itself: the extra ID signals an incomplete delta.
 const DELTA_SCAN: &str = "
 WITH cutoff AS MATERIALIZED (
     SELECT age($1::text::xid) AS max_age
-), stats AS (
-    SELECT
-        count(*)::bigint AS total_rows,
-        coalesce(
-            array_agg(session_id) FILTER (
-                WHERE cutoff.max_age >= 0
-                  AND cutoff.max_age < 1073741824
-                  AND age(xmin) <= cutoff.max_age
-            ),
-            '{}'::bigint[]
-        ) AS changed_ids
-    FROM contribution_sessions, cutoff
+), scanned AS MATERIALIZED (
+    SELECT session_id, age(xmin) AS row_age
+    FROM contribution_sessions LIMIT $3
 )
 SELECT cutoff.max_age,
-       stats.total_rows,
-       stats.changed_ids,
-       pg_relation_filenode('contribution_sessions')::bigint AS filenode
-FROM cutoff, stats";
+       (SELECT count(*) FROM scanned),
+       ARRAY(SELECT session_id FROM scanned WHERE row_age <= cutoff.max_age LIMIT $2),
+       pg_relation_filenode('contribution_sessions')::bigint
+FROM cutoff";
+
+// A rollup without an ID index can still prove an unrelated database write
+// left sessions untouched. Preserve the shared score cache's Arc in that case.
+const ROLLUP_CHECK: &str = "
+SELECT count(*), min(age(xmin)), age($1::text::xid),
+       pg_relation_filenode('contribution_sessions')::bigint
+FROM contribution_sessions";
 
 const FULL_SESSIONS: &str = "
 SELECT session_id, task_id, node_id, node_version, member_key, model_id, harness,
@@ -89,7 +95,7 @@ SELECT session_id, task_id, node_id, node_version, member_key, model_id, harness
        reported_input_tokens::text, reported_output_tokens::text,
        reported_total_tokens::text, outcome,
        CASE WHEN outcome IN ('VERIFIED','DECOMPOSED') THEN ended_at END AS ended_at
-FROM contribution_sessions ORDER BY session_id";
+FROM contribution_sessions ORDER BY session_id LIMIT $1";
 
 const DELTA_ROWS: &str = "
 SELECT session_id, task_id, node_id, node_version, member_key, model_id, harness,
@@ -180,12 +186,15 @@ pub(super) struct SessionsCache {
     refresh: tokio::sync::Mutex<Option<SessionsStore>>,
     #[cfg(test)]
     stats: CacheStats,
+    #[cfg(test)]
+    row_limit: Option<usize>,
 }
 
 #[cfg(test)]
 #[derive(Debug, Default)]
 pub(super) struct CacheStats {
     pub full_scans: AtomicUsize,
+    pub grouped_scans: AtomicUsize,
     pub delta_scans: AtomicUsize,
     pub delta_patches: AtomicUsize,
     pub exact_hits: AtomicUsize,
@@ -193,6 +202,7 @@ pub(super) struct CacheStats {
 
 #[derive(Debug, Clone)]
 struct PublishedSessions {
+    count: usize,
     scope: SessionScope,
     active_seconds: Result<f64, ()>,
     usage: Result<LiveUsage, &'static str>,
@@ -266,16 +276,11 @@ struct CompactSessionRow {
     harness: u32,
     outcome: u32,
     bucket_id: u32,
-    active_seconds: f64,
-    verify_calls: i32,
-    compile_ms: i64,
+    metrics: Metrics,
     saved_checkpoint: bool,
     is_completion: bool,
     is_failed_false: bool,
     ended_at: Option<f64>,
-    reported_input_tokens: u128,
-    reported_output_tokens: u128,
-    reported_total_tokens: u128,
 }
 
 struct DecodedRow {
@@ -286,18 +291,32 @@ struct DecodedRow {
     member_key: String,
     model_id: String,
     harness: String,
-    active_seconds: f64,
-    verify_calls: i32,
-    compile_ms: i64,
+    metrics: Metrics,
     saved_checkpoint: bool,
-    reported_input_tokens: u128,
-    reported_output_tokens: u128,
-    reported_total_tokens: u128,
     outcome: String,
     ended_at: Option<f64>,
 }
 
 impl DecodedRow {
+    fn to_raw(&self) -> ContributionSession {
+        ContributionSession {
+            task_id: self.task_id.clone(),
+            node_id: self.node_id.clone(),
+            node_version: self.node_version,
+            member_key: self.member_key.clone(),
+            model_id: self.model_id.clone(),
+            harness: self.harness.clone(),
+            active_seconds: self.metrics.active_seconds,
+            verify_calls: self.metrics.verify_calls,
+            compile_ms: self.metrics.compile_ms,
+            saved_checkpoint: self.saved_checkpoint,
+            reported_input_tokens: self.metrics.reported_input_tokens,
+            reported_output_tokens: self.metrics.reported_output_tokens,
+            reported_total_tokens: self.metrics.reported_total_tokens,
+            outcome: self.outcome.clone(),
+        }
+    }
+
     fn from_pg(row: &PgRow) -> Result<Self, DataError> {
         Ok(Self {
             session_id: row.try_get("session_id")?,
@@ -307,13 +326,8 @@ impl DecodedRow {
             member_key: row.try_get("member_key")?,
             model_id: row.try_get("model_id")?,
             harness: row.try_get("harness")?,
-            active_seconds: row.try_get("active_seconds")?,
-            verify_calls: row.try_get("verify_calls")?,
-            compile_ms: row.try_get("compile_ms")?,
+            metrics: Metrics::from_pg(row)?,
             saved_checkpoint: row.try_get::<i32, _>("saved_checkpoint")? != 0,
-            reported_input_tokens: rows::token_count(row, "reported_input_tokens")?,
-            reported_output_tokens: rows::token_count(row, "reported_output_tokens")?,
-            reported_total_tokens: rows::token_count(row, "reported_total_tokens")?,
             outcome: row.try_get("outcome")?,
             ended_at: row.try_get("ended_at")?,
         })
@@ -322,6 +336,7 @@ impl DecodedRow {
 
 #[derive(Debug)]
 struct SessionsStore {
+    replacements: usize,
     scope: SessionScope,
     strings: StringInterner,
     bucket_keys: Vec<(u32, u32, u32)>,
@@ -332,21 +347,11 @@ struct SessionsStore {
     failed_false_refs: HashMap<(u32, u32, u32, i32), usize>,
 }
 
-#[derive(Default, Clone)]
-struct BucketFold {
-    sessions: usize,
-    active_seconds: f64,
-    verify_calls: i64,
-    compile_ms: i128,
-    reported_input_tokens: u128,
-    reported_output_tokens: u128,
-    reported_total_tokens: u128,
-}
-
 impl SessionsStore {
     fn new(scope: SessionScope) -> Self {
         Self {
             scope,
+            replacements: 0,
             strings: StringInterner::default(),
             bucket_keys: Vec::new(),
             bucket_index: HashMap::new(),
@@ -407,16 +412,11 @@ impl SessionsStore {
             harness,
             outcome,
             bucket_id,
-            active_seconds: row.try_get("active_seconds")?,
-            verify_calls: row.try_get("verify_calls")?,
-            compile_ms: row.try_get("compile_ms")?,
+            metrics: Metrics::from_pg(row)?,
             saved_checkpoint: row.try_get::<i32, _>("saved_checkpoint")? != 0,
             is_completion,
             is_failed_false,
             ended_at: row.try_get("ended_at")?,
-            reported_input_tokens: rows::token_count(row, "reported_input_tokens")?,
-            reported_output_tokens: rows::token_count(row, "reported_output_tokens")?,
-            reported_total_tokens: rows::token_count(row, "reported_total_tokens")?,
         })
     }
 
@@ -440,16 +440,11 @@ impl SessionsStore {
             harness,
             outcome,
             bucket_id,
-            active_seconds: row.active_seconds,
-            verify_calls: row.verify_calls,
-            compile_ms: row.compile_ms,
+            metrics: row.metrics,
             saved_checkpoint: row.saved_checkpoint,
             is_completion,
             is_failed_false,
             ended_at: row.ended_at,
-            reported_input_tokens: row.reported_input_tokens,
-            reported_output_tokens: row.reported_output_tokens,
-            reported_total_tokens: row.reported_total_tokens,
         }
     }
 
@@ -482,6 +477,7 @@ impl SessionsStore {
                 compact.node_version,
             );
             if let Some(&idx) = self.row_index.get(&compact.session_id) {
+                self.replacements += 1;
                 let old = &self.rows[idx];
                 let old_ref = (old.member_key, old.task_id, old.node_id, old.node_version);
                 if old.saved_checkpoint {
@@ -519,77 +515,14 @@ impl SessionsStore {
     }
 
     fn fold_published(&self) -> PublishedSessions {
-        let mut active_seconds = 0.0_f64;
-        let mut active_seconds_overflow = false;
-        let mut usage = LiveUsage::default();
-        let mut usage_overflow: Option<&'static str> = None;
-        let mut recent: Vec<(f64, usize)> = Vec::with_capacity(11);
-        let mut bucket_stats = vec![BucketFold::default(); self.bucket_keys.len()];
-        let mut token_overflow = false;
-
+        let mut totals = Totals::default();
+        let mut recent = Vec::with_capacity(11);
+        let mut bucket_stats = vec![SessionBucketRollup::default(); self.bucket_keys.len()];
         for (idx, row) in self.rows.iter().enumerate() {
-            if !active_seconds_overflow {
-                let next_sec = active_seconds + row.active_seconds;
-                // Match PostgreSQL SUM(float8) on overflow of finite inputs.
-                if next_sec.is_infinite()
-                    && active_seconds.is_finite()
-                    && row.active_seconds.is_finite()
-                {
-                    active_seconds_overflow = true;
-                } else {
-                    active_seconds = next_sec;
-                }
-            }
-            if usage_overflow.is_none() {
-                if let Some(v) = usage.proof_tokens.checked_add(row.reported_total_tokens) {
-                    usage.proof_tokens = v;
-                } else {
-                    usage_overflow = Some("proof");
-                }
-            }
-            if usage_overflow.is_none() {
-                if let Some(v) = usage.input_tokens.checked_add(row.reported_input_tokens) {
-                    usage.input_tokens = v;
-                } else {
-                    usage_overflow = Some("input");
-                }
-            }
-            if usage_overflow.is_none() {
-                if let Some(v) = usage.output_tokens.checked_add(row.reported_output_tokens) {
-                    usage.output_tokens = v;
-                } else {
-                    usage_overflow = Some("output");
-                }
-            }
             if row.is_completion {
                 contribution::record_completion(&mut recent, row.ended_at, idx);
             }
-            let b = &mut bucket_stats[row.bucket_id as usize];
-            b.sessions += 1;
-            b.active_seconds += row.active_seconds;
-            b.verify_calls += i64::from(row.verify_calls);
-            b.compile_ms += i128::from(row.compile_ms);
-            match b
-                .reported_input_tokens
-                .checked_add(row.reported_input_tokens)
-            {
-                Some(v) => b.reported_input_tokens = v,
-                None => token_overflow = true,
-            }
-            match b
-                .reported_output_tokens
-                .checked_add(row.reported_output_tokens)
-            {
-                Some(v) => b.reported_output_tokens = v,
-                None => token_overflow = true,
-            }
-            match b
-                .reported_total_tokens
-                .checked_add(row.reported_total_tokens)
-            {
-                Some(v) => b.reported_total_tokens = v,
-                None => token_overflow = true,
-            }
+            totals.add(&mut bucket_stats[row.bucket_id as usize], &row.metrics);
         }
 
         let recent_records: Vec<RecentCompletionRecord> = recent
@@ -604,8 +537,8 @@ impl SessionsStore {
                     harness: self.strings.get(r.harness).to_owned(),
                     outcome: self.strings.get(r.outcome).to_owned(),
                     ended_at: Some(ended_at),
-                    active_seconds: r.active_seconds,
-                    reported_total_tokens: r.reported_total_tokens,
+                    active_seconds: r.metrics.active_seconds,
+                    reported_total_tokens: r.metrics.reported_total_tokens,
                 }
             })
             .collect();
@@ -620,13 +553,7 @@ impl SessionsStore {
                 member_key: self.strings.get(member_id).to_owned(),
                 model_id: self.strings.get(model_id).to_owned(),
                 harness: self.strings.get(harness_id).to_owned(),
-                sessions: stats.sessions,
-                active_seconds: stats.active_seconds,
-                verify_calls: stats.verify_calls,
-                compile_ms: stats.compile_ms,
-                reported_input_tokens: stats.reported_input_tokens,
-                reported_output_tokens: stats.reported_output_tokens,
-                reported_total_tokens: stats.reported_total_tokens,
+                ..stats
             });
         }
         buckets.sort_by(|a, b| {
@@ -664,25 +591,13 @@ impl SessionsStore {
             .collect();
         failed_false_refs.sort();
 
-        PublishedSessions {
-            scope: self.scope.clone(),
-            active_seconds: if active_seconds_overflow {
-                Err(())
-            } else {
-                Ok(active_seconds)
-            },
-            usage: match usage_overflow {
-                Some(col) => Err(col),
-                None => Ok(usage),
-            },
-            recent: recent_records,
-            rollup: Arc::new(SessionRollup {
-                buckets,
-                checkpoint_refs,
-                failed_false_refs,
-                token_overflow,
-            }),
-        }
+        totals.publish(
+            self.scope.clone(),
+            buckets,
+            checkpoint_refs,
+            failed_false_refs,
+            recent_records,
+        )
     }
 
     fn materialize_raw(&self) -> Vec<ContributionSession> {
@@ -695,20 +610,52 @@ impl SessionsStore {
                 member_key: self.strings.get(r.member_key).to_owned(),
                 model_id: self.strings.get(r.model_id).to_owned(),
                 harness: self.strings.get(r.harness).to_owned(),
-                active_seconds: r.active_seconds,
-                verify_calls: r.verify_calls,
-                compile_ms: r.compile_ms,
+                active_seconds: r.metrics.active_seconds,
+                verify_calls: r.metrics.verify_calls,
+                compile_ms: r.metrics.compile_ms,
                 saved_checkpoint: r.saved_checkpoint,
-                reported_input_tokens: r.reported_input_tokens,
-                reported_output_tokens: r.reported_output_tokens,
-                reported_total_tokens: r.reported_total_tokens,
+                reported_input_tokens: r.metrics.reported_input_tokens,
+                reported_output_tokens: r.metrics.reported_output_tokens,
+                reported_total_tokens: r.metrics.reported_total_tokens,
                 outcome: self.strings.get(r.outcome).to_owned(),
             })
             .collect()
     }
 }
 
-async fn scan_full_store(db: &mut PgConnection) -> Result<SessionsStore, DataError> {
+// Explicit legacy projections return all sessions to their caller. Never
+// retain those rows in the published result, even when the index is absent.
+async fn materialize_raw(
+    db: &mut PgConnection,
+    slot: &mut Option<SessionsStore>,
+) -> Result<Vec<ContributionSession>, DataError> {
+    if let Some(store) = slot.take() {
+        let (store, raw) = tokio::task::spawn_blocking(move || {
+            let raw = store.materialize_raw();
+            (store, raw)
+        })
+        .await
+        .map_err(|_| {
+            DataError::Unavailable("contribution session materialization interrupted".into())
+        })?;
+        *slot = Some(store);
+        return Ok(raw);
+    }
+    let mut raw = Vec::new();
+    let mut rows = sqlx::query(FULL_SESSIONS).bind(None::<i64>).fetch(db);
+    while let Some(row) = poll_fn(|cx| rows.as_mut().poll_next(cx)).await {
+        raw.push(DecodedRow::from_pg(&row?)?.to_raw());
+        if raw.len().is_multiple_of(YIELD_EVERY_ROWS) {
+            tokio::task::yield_now().await;
+        }
+    }
+    Ok(raw)
+}
+
+async fn scan_full_store(
+    db: &mut PgConnection,
+    limit: usize,
+) -> Result<Option<SessionsStore>, DataError> {
     let mut store = SessionsStore::new(SessionScope {
         source: String::new(),
         filenode: 0,
@@ -719,9 +666,14 @@ async fn scan_full_store(db: &mut PgConnection) -> Result<SessionsStore, DataErr
     });
     let mut seen = 0usize;
     {
-        let mut rows = sqlx::query(FULL_SESSIONS).fetch(&mut *db);
+        let mut rows = sqlx::query(FULL_SESSIONS)
+            .bind((limit + 1) as i64)
+            .fetch(&mut *db);
         while let Some(row) = poll_fn(|cx| rows.as_mut().poll_next(cx)).await {
             let row = row?;
+            if seen == limit {
+                return Ok(None);
+            }
             let compact = store.encode_pg_row(&row)?;
             store.push_ordered(compact);
             seen += 1;
@@ -732,11 +684,12 @@ async fn scan_full_store(db: &mut PgConnection) -> Result<SessionsStore, DataErr
     }
     // Read scope AFTER FULL_SESSIONS acquires AccessShareLock on contribution_sessions.
     store.scope = SessionScope::read(db).await?;
-    Ok(store)
+    Ok(Some(store))
 }
 
 async fn fold_store(
-    store: SessionsStore,
+    mut store: SessionsStore,
+    patch: Option<(Vec<DecodedRow>, SessionScope)>,
     include_raw_sessions: bool,
 ) -> Result<
     (
@@ -746,47 +699,90 @@ async fn fold_store(
     ),
     DataError,
 > {
-    if store.rows.len() < BLOCKING_FOLD_THRESHOLD {
-        let published = Arc::new(store.fold_published());
-        let raw = include_raw_sessions.then(|| store.materialize_raw());
-        return Ok((store, published, raw));
-    }
-    tokio::task::spawn_blocking(move || {
+    let work = store.rows.len() + patch.as_ref().map_or(0, |(rows, _)| rows.len());
+    let fold = move || {
+        if let Some((decoded, next_scope)) = patch {
+            store.apply_delta(decoded, next_scope);
+        }
         let published = Arc::new(store.fold_published());
         let raw = include_raw_sessions.then(|| store.materialize_raw());
         (store, published, raw)
-    })
-    .await
-    .map_err(|_| DataError::Unavailable("contribution session fold interrupted".into()))
+    };
+    if work < BLOCKING_FOLD_THRESHOLD {
+        return Ok(fold());
+    }
+    tokio::task::spawn_blocking(fold)
+        .await
+        .map_err(|_| DataError::Unavailable("contribution session fold interrupted".into()))
 }
 
-async fn apply_delta_and_fold(
-    mut store: SessionsStore,
-    decoded: Vec<DecodedRow>,
-    next_scope: SessionScope,
-    include_raw_sessions: bool,
-) -> Result<
-    (
-        SessionsStore,
-        Arc<PublishedSessions>,
-        Option<Vec<ContributionSession>>,
-    ),
-    DataError,
-> {
-    if store.rows.len() < BLOCKING_FOLD_THRESHOLD {
-        store.apply_delta(decoded, next_scope);
-        let published = Arc::new(store.fold_published());
-        let raw = include_raw_sessions.then(|| store.materialize_raw());
-        return Ok((store, published, raw));
+#[derive(Debug, PartialEq, Eq)]
+enum Refresh {
+    Unchanged,
+    Patch(Vec<i64>),
+    Rebuild,
+    Stream,
+}
+
+impl SessionsStore {
+    fn plan(&self, limit: usize, total: i64, changed: Vec<i64>) -> Refresh {
+        if changed.len() > MAX_DELTA_ROWS || total > limit as i64 {
+            return Refresh::Stream;
+        }
+        // session_id is the PK, so every changed ID is distinct.
+        let inserts = changed
+            .iter()
+            .filter(|id| !self.row_index.contains_key(id))
+            .count();
+        if self.rows.len() + inserts != total as usize {
+            return Refresh::Rebuild;
+        }
+        if changed.is_empty() {
+            return Refresh::Unchanged;
+        }
+        // Reclaim obsolete interned strings and bucket keys under repeated edits.
+        if self.replacements + changed.len() - inserts > limit {
+            return Refresh::Rebuild;
+        }
+        Refresh::Patch(changed)
     }
-    tokio::task::spawn_blocking(move || {
-        store.apply_delta(decoded, next_scope);
-        let published = Arc::new(store.fold_published());
-        let raw = include_raw_sessions.then(|| store.materialize_raw());
-        (store, published, raw)
-    })
-    .await
-    .map_err(|_| DataError::Unavailable("contribution session delta fold interrupted".into()))
+}
+
+async fn refresh_plan(
+    db: &mut PgConnection,
+    previous: &PublishedSessions,
+    current: &SessionScope,
+    store: Option<&SessionsStore>,
+    limit: usize,
+) -> Result<Refresh, DataError> {
+    let cutoff = (previous.scope.xmin as u32).to_string();
+    let valid = |age: i32, file| {
+        (0..MAX_DELTA_XID_AGE).contains(&i64::from(age)) && file == current.filenode
+    };
+    if let Some(store) = store {
+        let (age, total, ids, file): (i32, i64, Vec<i64>, i64) = sqlx::query_as(DELTA_SCAN)
+            .bind(cutoff)
+            .bind((MAX_DELTA_ROWS + 1) as i64)
+            .bind((limit + 1) as i64)
+            .fetch_one(db)
+            .await?;
+        if valid(age, file) {
+            return Ok(store.plan(limit, total, ids));
+        }
+        return Ok(Refresh::Stream);
+    }
+
+    let (total, youngest, age, file): (i64, Option<i32>, i32, i64) = sqlx::query_as(ROLLUP_CHECK)
+        .bind(cutoff)
+        .fetch_one(db)
+        .await?;
+    if valid(age, file) && total == previous.count as i64 && youngest.is_none_or(|a| a > age) {
+        Ok(Refresh::Unchanged)
+    } else if total > limit as i64 {
+        Ok(Refresh::Stream)
+    } else {
+        Ok(Refresh::Rebuild)
+    }
 }
 
 impl SessionsCache {
@@ -801,180 +797,116 @@ impl SessionsCache {
         *self.published.write().unwrap_or_else(|e| e.into_inner()) = Some(next);
     }
 
+    fn limit(&self) -> usize {
+        #[cfg(test)]
+        if let Some(limit) = self.row_limit {
+            return limit;
+        }
+        MAX_RETAINED_CACHED_SESSIONS
+    }
+
     pub(in crate::repo) async fn load(
         &self,
         db: &mut PgConnection,
         dashboard: bool,
         include_raw_sessions: bool,
     ) -> Result<SessionsLoaded, DataError> {
-        // Fast-path: when a warm published snapshot exists and matches this
-        // transaction's exact MVCC snapshot, return immediately without
-        // acquiring the refresh mutex or scanning `contribution_sessions`.
-        let mut scope = if let Some(published) = self.current_published() {
-            let current = SessionScope::read(db).await?;
-            if published.scope.same_snapshot(&current) && !include_raw_sessions {
+        let current = SessionScope::read(db).await?;
+        if !include_raw_sessions {
+            if let Some(hit) = self
+                .current_published()
+                .filter(|p| p.scope.same_snapshot(&current))
+            {
                 #[cfg(test)]
                 self.stats.exact_hits.fetch_add(1, Ordering::Relaxed);
-                return published.to_loaded(dashboard, None);
+                return hit.to_loaded(dashboard, None);
             }
-            Some(current)
-        } else {
-            None
-        };
+        }
 
-        // Singleflight serialization across all concurrent dashboard,
-        // leaderboard, admin overview, and MCP callers.
+        // Recheck publication after waiting, including rollup-only snapshots.
         let mut guard = self.refresh.lock().await;
-
-        // Re-check after acquiring the singleflight lock: another caller may
-        // have just warmed or refreshed the cache to our exact snapshot.
-        if let Some(store) = guard.as_mut() {
-            let current = match scope.take() {
-                Some(s) => s,
-                None => SessionScope::read(db).await?,
-            };
-            if store.scope.same_snapshot(&current) {
+        let limit = self.limit();
+        let mut plan = Refresh::Rebuild;
+        if let Some(previous) = self.current_published() {
+            if previous.scope.same_snapshot(&current) {
                 #[cfg(test)]
                 self.stats.exact_hits.fetch_add(1, Ordering::Relaxed);
-                let published = self
-                    .current_published()
-                    .filter(|p| p.scope.same_snapshot(&current))
-                    .unwrap_or_else(|| {
-                        let rebuilt = Arc::new(store.fold_published());
-                        self.set_published(Arc::clone(&rebuilt));
-                        rebuilt
-                    });
-                let raw = if include_raw_sessions {
-                    if store.rows.len() < BLOCKING_FOLD_THRESHOLD {
-                        Some(store.materialize_raw())
-                    } else {
-                        let taken = guard.take().expect("store present");
-                        let (restored, raw) = tokio::task::spawn_blocking(move || {
-                            let raw = taken.materialize_raw();
-                            (taken, raw)
-                        })
-                        .await
-                        .map_err(|_| {
-                            DataError::Unavailable(
-                                "contribution session materialization interrupted".into(),
-                            )
-                        })?;
-                        *guard = Some(restored);
-                        Some(raw)
+                plan = Refresh::Unchanged;
+            } else if previous.scope.can_delta_to(&current) {
+                #[cfg(test)]
+                self.stats.delta_scans.fetch_add(1, Ordering::Relaxed);
+                plan = refresh_plan(db, &previous, &current, guard.as_ref(), limit).await?;
+            } else if previous.scope.source == current.source
+                && previous.scope.filenode == current.filenode
+            {
+                // Older or incomparable snapshot: never roll the cache back or
+                // build a second indexed store beside the published one.
+                drop(guard);
+                let (published, raw) = fold::stream_grouped(db, include_raw_sessions).await?;
+                return published.to_loaded(dashboard, raw);
+            }
+
+            if plan == Refresh::Unchanged {
+                let published = if previous.scope.same_snapshot(&current) {
+                    previous
+                } else {
+                    if let Some(store) = guard.as_mut() {
+                        store.scope = current.clone();
                     }
+                    let next = Arc::new(PublishedSessions {
+                        scope: current,
+                        ..(*previous).clone()
+                    });
+                    self.set_published(Arc::clone(&next));
+                    next
+                };
+                let raw = if include_raw_sessions {
+                    Some(materialize_raw(db, &mut guard).await?)
                 } else {
                     None
                 };
                 return published.to_loaded(dashboard, raw);
             }
+        }
 
-            if store.scope.can_delta_to(&current) {
+        if let Refresh::Patch(ids) = plan {
+            let rows = sqlx::query(DELTA_ROWS)
+                .bind(&ids)
+                .fetch_all(&mut *db)
+                .await?;
+            if rows.len() == ids.len() {
+                let decoded = rows
+                    .iter()
+                    .map(DecodedRow::from_pg)
+                    .collect::<Result<_, _>>()?;
                 #[cfg(test)]
-                self.stats.delta_scans.fetch_add(1, Ordering::Relaxed);
-                let cutoff_xid = (store.scope.xmin as u32).to_string();
-                let (max_age, total_rows, changed_ids, filenode): (i32, i64, Vec<i64>, i64) =
-                    sqlx::query_as(DELTA_SCAN)
-                        .bind(&cutoff_xid)
-                        .fetch_one(&mut *db)
-                        .await?;
+                self.stats.delta_patches.fetch_add(1, Ordering::Relaxed);
+                let store = guard.take().expect("patch requires indexed store");
+                let (updated, published, raw) =
+                    fold_store(store, Some((decoded, current)), include_raw_sessions).await?;
+                *guard = Some(updated);
+                self.set_published(Arc::clone(&published));
+                return published.to_loaded(dashboard, raw);
+            }
+            plan = Refresh::Rebuild;
+        }
 
-                let valid_age = max_age >= 0 && i64::from(max_age) < MAX_DELTA_XID_AGE;
-                let same_file = filenode == current.filenode;
-                if valid_age && same_file {
-                    let mut unique_new = HashSet::new();
-                    for &id in &changed_ids {
-                        if !store.row_index.contains_key(&id) {
-                            unique_new.insert(id);
-                        }
-                    }
-                    let expected_total = (store.rows.len() + unique_new.len()) as i64;
-                    let deleted = expected_total - total_rows;
-
-                    if deleted == 0 && changed_ids.is_empty() {
-                        // Zero rows in `contribution_sessions` changed (another
-                        // table advanced the cluster XID). Advance the published
-                        // scope without decoding or rebuilding the rollup.
-                        store.scope = current.clone();
-                        let next_pub = match self.current_published() {
-                            Some(prev) => {
-                                let mut updated = (*prev).clone();
-                                updated.scope = current;
-                                Arc::new(updated)
-                            }
-                            None => Arc::new(store.fold_published()),
-                        };
-                        self.set_published(Arc::clone(&next_pub));
-                        let raw = if include_raw_sessions {
-                            if store.rows.len() < BLOCKING_FOLD_THRESHOLD {
-                                Some(store.materialize_raw())
-                            } else {
-                                let taken = guard.take().expect("store present");
-                                let (restored, raw) = tokio::task::spawn_blocking(move || {
-                                    let raw = taken.materialize_raw();
-                                    (taken, raw)
-                                })
-                                .await
-                                .map_err(|_| {
-                                    DataError::Unavailable(
-                                        "contribution session materialization interrupted".into(),
-                                    )
-                                })?;
-                                *guard = Some(restored);
-                                Some(raw)
-                            }
-                        } else {
-                            None
-                        };
-                        return next_pub.to_loaded(dashboard, raw);
-                    }
-
-                    if deleted == 0 && changed_ids.len() <= MAX_DELTA_ROWS {
-                        let pg_rows = sqlx::query(DELTA_ROWS)
-                            .bind(&changed_ids)
-                            .fetch_all(&mut *db)
-                            .await?;
-                        if pg_rows.len() == changed_ids.len() {
-                            let mut decoded = Vec::with_capacity(pg_rows.len());
-                            for row in &pg_rows {
-                                decoded.push(DecodedRow::from_pg(row)?);
-                            }
-                            #[cfg(test)]
-                            self.stats.delta_patches.fetch_add(1, Ordering::Relaxed);
-                            let taken = guard.take().expect("store present");
-                            let (updated, published, raw) =
-                                apply_delta_and_fold(taken, decoded, current, include_raw_sessions)
-                                    .await?;
-                            *guard = Some(updated);
-                            self.set_published(Arc::clone(&published));
-                            return published.to_loaded(dashboard, raw);
-                        }
-                    }
-                }
-                // Deletions, bulk change > MAX_DELTA_ROWS, filenode change, or
-                // XID age out of range: fall through to clean full reload.
-            } else if store.scope.source == current.source
-                && store.scope.filenode == current.filenode
-            {
-                // This caller's REPEATABLE READ transaction started earlier than
-                // (or is incomparable with) the cached snapshot. Release the lock
-                // immediately and read its exact snapshot standalone without
-                // rolling back the cache.
-                drop(guard);
-                #[cfg(test)]
-                self.stats.full_scans.fetch_add(1, Ordering::Relaxed);
-                let standalone = scan_full_store(db).await?;
-                let (_, published, raw) = fold_store(standalone, include_raw_sessions).await?;
+        // Release the old index before allocating any replacement. Only the
+        // immutable result remains available to readers of its exact snapshot.
+        *guard = None;
+        #[cfg(test)]
+        self.stats.full_scans.fetch_add(1, Ordering::Relaxed);
+        if plan == Refresh::Rebuild {
+            if let Some(fresh) = scan_full_store(db, limit).await? {
+                let (fresh, published, raw) = fold_store(fresh, None, include_raw_sessions).await?;
+                *guard = Some(fresh);
+                self.set_published(Arc::clone(&published));
                 return published.to_loaded(dashboard, raw);
             }
         }
-
-        // Cold start, deletion fallback, bulk delta fallback, or relation rewrite:
-        // perform one single full scan and publish the rebuilt store.
         #[cfg(test)]
-        self.stats.full_scans.fetch_add(1, Ordering::Relaxed);
-        let fresh = scan_full_store(db).await?;
-        let (fresh, published, raw) = fold_store(fresh, include_raw_sessions).await?;
-        *guard = Some(fresh);
+        self.stats.grouped_scans.fetch_add(1, Ordering::Relaxed);
+        let (published, raw) = fold::stream_grouped(db, include_raw_sessions).await?;
         self.set_published(Arc::clone(&published));
         published.to_loaded(dashboard, raw)
     }
