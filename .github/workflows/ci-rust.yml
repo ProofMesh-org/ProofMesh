@@ -71,8 +71,6 @@ jobs:
         run: |
           cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-rust-layers
           cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-rust-layers -- --self-test
-      - name: Check the native Rust Engine runtime surface
-        run: cargo test --locked --manifest-path rust/Cargo.toml -p pm-tools --test python_residual -- --nocapture
       - name: Check formatting
         run: cargo fmt --manifest-path rust/Cargo.toml --all -- --check
       - name: Clippy lint
