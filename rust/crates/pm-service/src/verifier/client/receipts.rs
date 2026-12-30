@@ -141,7 +141,7 @@ pub fn verify_signed_status_with_pmev_keys(
         })
     };
     let primary_authenticated = verify_with(keys);
-    let pmev_authenticated = !primary_authenticated && verify_with(pmev_keys);
+    let pmev_authenticated = verify_with(pmev_keys);
     if !primary_authenticated && !pmev_authenticated {
         return Err(DomainError::Internal(
             "external verifier receipt HMAC authentication failed".into(),
@@ -154,7 +154,9 @@ pub fn verify_signed_status_with_pmev_keys(
     let fields = expected_val
         .as_object()
         .ok_or_else(|| DomainError::Internal("expected request is not an object".into()))?;
-    let wildcard_pool = (expected_worker_id == "*" || pmev_authenticated)
+    let wildcard_pool = (expected_worker_id == "*"
+        || pmev_authenticated
+        || expected_request.capability == pm_domain::PMEV_DAG_L2_CAPABILITY)
         && is_lean_verified_proof_capability(&expected_request.capability);
     let worker_matches = if wildcard_pool {
         receipt["worker_id"]

@@ -22,14 +22,15 @@
 use super::{
     check_multi_file_fragment, contains_placeholder_token, glue_child_proposition_type,
     import_permitted, indent_lines, leaf_imports, mask_lean_comments_and_strings,
-    normalize_statement, normalize_sublemma_hygiene, parse_theorem_statement, proposition_term,
-    sanitize_lean_binder, visible_lean_source,
+    normalize_statement, parse_theorem_statement, proposition_term, sanitize_lean_binder,
+    visible_lean_source,
 };
 use pm_domain::{
     DomainError, LeafVerificationContext, PmevDagManifest, PmevDagManifestModule, PmevDagRole,
     PmevRawModuleInput, DEFINITIONS_BUDGET_EXCEEDED_CODE, MAX_PMEV_DAG_MODULES,
-    MAX_PMEV_DEFINITIONS_BUDGET_BYTES, MAX_PMEV_MODULE_SOURCE_BYTES, MAX_PMEV_TOTAL_SOURCE_BYTES,
-    SOFT_PMEV_MODULE_SPLIT_BYTES,
+    MAX_PMEV_DEFINITIONS_BUDGET_BYTES, MAX_PMEV_HOST_ANCHOR_HEADROOM_BYTES,
+    MAX_PMEV_MODULE_SOURCE_BYTES, MAX_PMEV_TOTAL_SOURCE_BYTES, MAX_PMEV_WIRE_DAG_MODULES,
+    MAX_PMEV_WIRE_TOTAL_SOURCE_BYTES, PMEV_MANIFEST_REJECTED_CODE, SOFT_PMEV_MODULE_SPLIT_BYTES,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -282,8 +283,204 @@ fn strip_inline_comments_on_line(line: &str) -> Result<String, DomainError> {
     Ok(out)
 }
 
+/// Erases all Lean `-- ...` line comments and nested `/- ... -/` block comments
+/// (preserving string/char/guillemet boundaries via `visible_lean_source`) and
+/// drops empty/comment-only lines so emitted Mode-M `sources` are 100% comment-free.
+fn strip_lean_comments_and_blank_lines(
+    raw_body: &str,
+    label: &str,
+    trim_line_start: bool,
+) -> Result<String, DomainError> {
+    check_raw_control_chars(raw_body, label)?;
+    let without_comments = visible_lean_source(raw_body).map_err(|_| {
+        DomainError::BadRequest(format!(
+            "{label}: unbalanced Lean comment or string literal"
+        ))
+    })?;
+    let mut out = String::with_capacity(without_comments.len());
+    for line in without_comments.lines() {
+        let cleaned = if trim_line_start {
+            line.trim()
+        } else {
+            line.trim_end()
+        };
+        if !cleaned.trim().is_empty() {
+            out.push_str(cleaned);
+            out.push('\n');
+        }
+    }
+    if out.trim().is_empty() {
+        return Err(DomainError::BadRequest(format!(
+            "{label}: source must not be empty or comment-only"
+        )));
+    }
+    Ok(out)
+}
+
+/// Checks `pmev-server/src/mode_m.rs::proof` lexical restrictions on comment-free
+/// Mode-M `proof` module text or theorem signatures.
+fn check_mode_m_proof_text(text: &str) -> Result<(), &'static str> {
+    for ch in text.chars() {
+        match ch {
+            '#' => return Err("character `#`"),
+            '"' => return Err("string literal `\"`"),
+            '«' | '»' => return Err("guillemet identifier `«...»`"),
+            '`' => return Err("backtick quotation"),
+            _ => {}
+        }
+    }
+    for &pat in &[
+        "@[",
+        "$(",
+        "%[",
+        "include_str",
+        "simproc",
+        "register_",
+        "declare_",
+    ] {
+        if text.contains(pat) {
+            return Err(pat);
+        }
+    }
+    for word in text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+        if matches!(
+            word,
+            "module"
+                | "def"
+                | "opaque"
+                | "structure"
+                | "inductive"
+                | "notation"
+                | "abbrev"
+                | "prelude"
+                | "import"
+                | "instance"
+                | "set_option"
+                | "attribute"
+                | "initialize"
+                | "builtin_initialize"
+                | "unsafe"
+                | "partial"
+                | "axiom"
+                | "syntax"
+                | "macro"
+                | "elab"
+                | "run_cmd"
+                | "run_elab"
+                | "run_tac"
+                | "run_meta"
+                | "by_elab"
+                | "elab_rules"
+                | "macro_rules"
+                | "deriving"
+                | "sorry"
+                | "sorryAx"
+                | "admit"
+                | "native_decide"
+                | "IO"
+                | "Lake"
+                | "System"
+                | "Lean"
+                | "Meta"
+                | "Elab"
+                | "Process"
+                | "FS"
+                | "extern"
+                | "implemented_by"
+        ) {
+            return Err("restricted Mode-M keyword");
+        }
+    }
+    Ok(())
+}
+
+/// Validates a Mode-M `definitions` module body against `pmev-server/src/mode_m.rs::definitions`.
+fn check_mode_m_definitions_module<'a>(
+    source: &'a str,
+    module_name: &'a str,
+    known_names: &mut BTreeMap<&'a str, &'a str>,
+    visible_modules: &BTreeSet<&str>,
+) -> Result<(), DomainError> {
+    if !source.is_ascii()
+        || source
+            .bytes()
+            .any(|b| b.is_ascii_control() && !matches!(b, b'\n' | b'\r' | b'\t'))
+    {
+        return Err(DomainError::BadRequest(format!(
+            "{PMEV_MANIFEST_REJECTED_CODE}: module {module_name} is outside Mode-M (`definitions` modules must be pure ASCII)"
+        )));
+    }
+    let mut any = false;
+    for line in source.lines().filter(|l| !l.trim().is_empty()) {
+        let Some(decl) = line.strip_prefix("def ") else {
+            return Err(DomainError::BadRequest(format!(
+                "{PMEV_MANIFEST_REJECTED_CODE}: module {module_name} is outside Mode-M (`definitions` lines must start with `def <FullName> : Nat|Int|Bool|Prop := <expr>`)"
+            )));
+        };
+        let Some((header, expr)) = decl.split_once(":=") else {
+            return Err(DomainError::BadRequest(format!(
+                "{PMEV_MANIFEST_REJECTED_CODE}: module {module_name} is outside Mode-M (missing `:=` on single-line `def`)"
+            )));
+        };
+        let Some((name, ty)) = header.split_once(':') else {
+            return Err(DomainError::BadRequest(format!(
+                "{PMEV_MANIFEST_REJECTED_CODE}: module {module_name} is outside Mode-M (missing `: <Type>` on single-line `def`)"
+            )));
+        };
+        let name = name.trim();
+        if !is_valid_module_identifier(name) || check_mode_m_proof_text(name).is_err() {
+            return Err(DomainError::BadRequest(format!(
+                "{PMEV_MANIFEST_REJECTED_CODE}: module {module_name} is outside Mode-M (invalid definition identifier {name:?}; binders and attributes are not allowed in Mode-M `definitions`)"
+            )));
+        }
+        if !matches!(ty.trim(), "Nat" | "Int" | "Bool" | "Prop") {
+            return Err(DomainError::BadRequest(format!(
+                "{PMEV_MANIFEST_REJECTED_CODE}: module {module_name} is outside Mode-M (definition {name} type {:?} must be `Nat`, `Int`, `Bool`, or `Prop`)",
+                ty.trim()
+            )));
+        }
+        let mut expect_atom = true;
+        for token in expr.split_ascii_whitespace() {
+            if expect_atom {
+                let valid_atom = matches!(token, "true" | "false" | "True" | "False")
+                    || token.bytes().all(|b| b.is_ascii_digit())
+                    || known_names
+                        .get(token)
+                        .is_some_and(|owner| visible_modules.contains(owner));
+                if !valid_atom {
+                    return Err(DomainError::BadRequest(format!(
+                        "{PMEV_MANIFEST_REJECTED_CODE}: module {module_name} is outside Mode-M (unsupported expression atom {token:?} in definition {name})"
+                    )));
+                }
+            } else if !matches!(token, "+" | "-" | "*" | "=" | "<" | "<=" | "&&" | "||") {
+                return Err(DomainError::BadRequest(format!(
+                    "{PMEV_MANIFEST_REJECTED_CODE}: module {module_name} is outside Mode-M (unsupported operator {token:?} in definition {name})"
+                )));
+            }
+            expect_atom = !expect_atom;
+        }
+        if expect_atom {
+            return Err(DomainError::BadRequest(format!(
+                "{PMEV_MANIFEST_REJECTED_CODE}: module {module_name} is outside Mode-M (incomplete right-hand expression in definition {name})"
+            )));
+        }
+        if known_names.insert(name, module_name).is_some() {
+            return Err(DomainError::BadRequest(format!(
+                "{PMEV_MANIFEST_REJECTED_CODE}: module {module_name} is outside Mode-M (duplicate constant name {name:?})"
+            )));
+        }
+        any = true;
+    }
+    if !any {
+        return Err(DomainError::BadRequest(format!(
+            "{PMEV_MANIFEST_REJECTED_CODE}: module {module_name} is outside Mode-M (empty `definitions` module)"
+        )));
+    }
+    Ok(())
+}
+
 /// Scans top-of-file blank lines, comments, and `import ...` statements,
-/// returning `(extracted_imports, stripped_body_without_imports)`.
+/// returning `(extracted_imports, comment_free_body_without_imports)`.
 pub fn strip_top_imports(
     raw_code: &str,
     module_name: &str,
@@ -292,7 +489,6 @@ pub fn strip_top_imports(
     check_raw_control_chars(&lf, module_name)?;
 
     let mut extracted = Vec::new();
-    let mut preserved_header_lines: Vec<&str> = Vec::new();
     let bytes = lf.as_bytes();
     let mut pos = 0usize;
 
@@ -304,17 +500,7 @@ pub fn strip_top_imports(
         let line = &lf[pos..line_end];
         let trimmed = line.trim();
 
-        if trimmed.is_empty() {
-            preserved_header_lines.push(line);
-            pos = line_end;
-            continue;
-        }
-        if trimmed.starts_with("--") {
-            // Keep leading comment lines only if they do not contain whole-word `import`
-            // (Mode-M forbids whole-word `import` even in comments).
-            if !contains_whole_word_import(trimmed) {
-                preserved_header_lines.push(line);
-            }
+        if trimmed.is_empty() || trimmed.starts_with("--") {
             pos = line_end;
             continue;
         }
@@ -344,16 +530,11 @@ pub fn strip_top_imports(
                     "module {module_name}: unclosed top-of-file block comment"
                 )));
             }
-            // Consume trailing whitespace on that line if empty.
             let after_end = lf[cur..]
                 .find('\n')
                 .map(|rel| cur + rel + 1)
                 .unwrap_or(bytes.len());
             if lf[cur..after_end].trim().is_empty() {
-                let comment_slice = &lf[pos..after_end];
-                if !contains_whole_word_import(comment_slice) {
-                    preserved_header_lines.push(comment_slice);
-                }
                 pos = after_end;
                 continue;
             }
@@ -412,29 +593,17 @@ pub fn strip_top_imports(
         pos = line_end;
     }
 
-    let mut stripped = String::new();
-    for line in preserved_header_lines {
-        if !line.trim().is_empty() {
-            stripped.push_str(line);
-            if !stripped.ends_with('\n') {
-                stripped.push('\n');
-            }
-        }
-    }
-    let remainder = lf[pos..].trim_start_matches('\n');
-    stripped.push_str(remainder);
-    if !stripped.ends_with('\n') && !stripped.is_empty() {
-        stripped.push('\n');
-    }
-
-    if stripped.trim().is_empty() {
+    let remainder = &lf[pos..];
+    if remainder.trim().is_empty() {
         return Err(DomainError::BadRequest(format!(
             "module {module_name}: source body is empty after stripping imports"
         )));
     }
+    let stripped =
+        strip_lean_comments_and_blank_lines(remainder, &format!("module {module_name}"), false)?;
     if contains_whole_word_import(&stripped) {
         return Err(DomainError::BadRequest(format!(
-            "module {module_name}: whole-word `import` is forbidden inside Mode-M module body or comments"
+            "module {module_name}: whole-word `import` is forbidden inside Mode-M module body"
         )));
     }
     Ok((extracted, stripped))
@@ -817,6 +986,11 @@ pub fn package_pmev_dag_modules(
             raw_modules.len()
         )));
     }
+    if !ctx.shared_prelude.trim().is_empty() {
+        return Err(DomainError::BadRequest(
+            "multi-file Mode-M `modules` verification does not support tasks with non-empty `shared_prelude`; use single-file verification (`verifier_channel = \"pmev\"` without `modules`) or move shared definitions into explicit Mode-M `definitions` modules".into(),
+        ));
+    }
     if !supplemental_helpers.trim().is_empty() {
         return Err(DomainError::BadRequest(
             "helpers cannot be combined with multi-file `modules`; place helper definitions or lemmas in dedicated modules".into(),
@@ -865,6 +1039,20 @@ pub fn package_pmev_dag_modules(
         name_to_idx.insert(name.clone(), idx);
         resolved_names.push(name);
     }
+    if !supplemental_proof_body.trim().is_empty() {
+        if supplemental_proof_body.len() > MAX_PMEV_MODULE_SOURCE_BYTES {
+            return Err(DomainError::BadRequest(format!(
+                "proof_body ({} bytes) exceeds 4 MiB per-module limit ({MAX_PMEV_MODULE_SOURCE_BYTES} bytes)",
+                supplemental_proof_body.len()
+            )));
+        }
+        raw_total_bytes = raw_total_bytes.saturating_add(supplemental_proof_body.len());
+        if raw_total_bytes > MAX_PMEV_TOTAL_SOURCE_BYTES {
+            return Err(DomainError::BadRequest(format!(
+                "multi-file modules + proof_body total source ({raw_total_bytes} bytes) exceeds 16 MiB limit ({MAX_PMEV_TOTAL_SOURCE_BYTES} bytes)"
+            )));
+        }
+    }
 
     // Pass 2: strip top-of-file imports, classify internal `deps` vs external `imports`,
     // infer `role` & `signatures`, and enforce the strict 2 MiB `definitions` budget.
@@ -890,7 +1078,7 @@ pub fn package_pmev_dag_modules(
 
     for (idx, raw) in raw_modules.iter().enumerate() {
         let name = &resolved_names[idx];
-        let (extracted_imports, stripped_code) = strip_top_imports(&raw.code, name)?;
+        let (extracted_imports, mut stripped_code) = strip_top_imports(&raw.code, name)?;
         let visible = mask_lean_comments_and_strings(&stripped_code).map_err(|_| {
             DomainError::BadRequest(format!(
                 "module {name}: unbalanced Lean comment or string literal"
@@ -935,6 +1123,9 @@ pub fn package_pmev_dag_modules(
                     "module {name}: `definitions` module must not declare `signatures`"
                 )));
             }
+            // Mode-M `definitions` lines must begin at column 0 (`def ...`).
+            stripped_code =
+                strip_lean_comments_and_blank_lines(&stripped_code, &format!("module {name}"), true)?;
             definitions_raw_bytes = definitions_raw_bytes.saturating_add(raw.code.len());
             definitions_stripped_bytes =
                 definitions_stripped_bytes.saturating_add(stripped_code.len());
@@ -944,6 +1135,10 @@ pub fn package_pmev_dag_modules(
                     "{DEFINITIONS_BUDGET_EXCEEDED_CODE}: total definitions source ({effective_def_bytes} bytes) exceeds 2 MiB limit ({MAX_PMEV_DEFINITIONS_BUDGET_BYTES} bytes)"
                 )));
             }
+        } else if let Err(bad_item) = check_mode_m_proof_text(&stripped_code) {
+            return Err(DomainError::BadRequest(format!(
+                "{PMEV_MANIFEST_REJECTED_CODE}: module {name} is outside Mode-M (forbidden {bad_item} in proof module)"
+            )));
         }
 
         // Partition explicit deps, explicit imports, and stripped top-of-file imports.
@@ -1024,6 +1219,11 @@ pub fn package_pmev_dag_modules(
             }
             for cand in &candidates {
                 let (norm_sig, const_name) = validate_and_normalize_signature(cand, name)?;
+                if let Err(bad_item) = check_mode_m_proof_text(&norm_sig) {
+                    return Err(DomainError::BadRequest(format!(
+                        "{PMEV_MANIFEST_REJECTED_CODE}: module {name} signature is outside Mode-M (forbidden {bad_item})"
+                    )));
+                }
                 if !seen_constants.insert(const_name.clone()) {
                     return Err(DomainError::BadRequest(format!(
                         "duplicate theorem constant {const_name:?} in module {name}"
@@ -1186,15 +1386,25 @@ pub fn package_pmev_dag_modules(
         }
         let sig = collapse_ws(&format!("theorem {SOUNDNESS_ANCHOR_THEOREM} : {full_pi_type}"));
         validate_and_normalize_signature(&sig, SOUNDNESS_ANCHOR_MODULE)?;
-        let code = format!("{sig} :=\n  @{selected_const}\n");
-        (sig, code)
-    } else {
-        if supplemental_proof_body.len() > MAX_PMEV_MODULE_SOURCE_BYTES {
+        if let Err(bad_item) = check_mode_m_proof_text(&sig) {
             return Err(DomainError::BadRequest(format!(
-                "proof_body ({} bytes) exceeds 4 MiB per-module limit",
-                supplemental_proof_body.len()
+                "{PMEV_MANIFEST_REJECTED_CODE}: claimed node statement is outside Mode-M (forbidden {bad_item})"
             )));
         }
+        // Use tactic `exact <selected_const>` (without `@`) so leading implicit `{...}`,
+        // strict-implicit `⦃...⦄`, and typeclass `[...]` binders auto-introduced by Lean 4
+        // unify cleanly against `<selected_const>`; when `ctx.deps` are present, fall back
+        // to `intros; apply <selected_const> <;> assumption` if user placed implicit binders
+        // before dependency hypotheses.
+        let code = if node_dep_binders.is_empty() {
+            format!("{sig} := by\n  exact {selected_const}\n")
+        } else {
+            format!(
+                "{sig} := by\n  first\n  | exact {selected_const}\n  | (intros; apply {selected_const} <;> assumption)\n"
+            )
+        };
+        (sig, code)
+    } else {
         if contains_whole_word_import(supplemental_proof_body) {
             return Err(DomainError::BadRequest(
                 "proof_body in multi-file `modules` mode must not contain `import`".into(),
@@ -1207,6 +1417,13 @@ pub fn package_pmev_dag_modules(
             return Err(DomainError::BadRequest(
                 "Mode-M multi-file verification forbids `sorry` / `admit` in proof_body".into(),
             ));
+        }
+        let clean_body =
+            strip_lean_comments_and_blank_lines(supplemental_proof_body, "proof_body", false)?;
+        if let Err(bad_item) = check_mode_m_proof_text(&clean_body) {
+            return Err(DomainError::BadRequest(format!(
+                "{PMEV_MANIFEST_REJECTED_CODE}: proof_body is outside Mode-M (forbidden {bad_item})"
+            )));
         }
         let header = if node_dep_binders.is_empty() {
             if let Some(parsed) = &parsed_stmt {
@@ -1237,8 +1454,15 @@ pub fn package_pmev_dag_modules(
             ))
         };
         validate_and_normalize_signature(&header, SOUNDNESS_ANCHOR_MODULE)?;
-        let clean_body = normalize_sublemma_hygiene(supplemental_proof_body);
-        let code = format!("{header} :=\n{}\n", indent_lines(&clean_body, "  "));
+        if let Err(bad_item) = check_mode_m_proof_text(&header) {
+            return Err(DomainError::BadRequest(format!(
+                "{PMEV_MANIFEST_REJECTED_CODE}: claimed node statement is outside Mode-M (forbidden {bad_item})"
+            )));
+        }
+        let code = format!(
+            "{header} :=\n{}\n",
+            indent_lines(clean_body.trim_end_matches('\n'), "  ")
+        );
         (header, code)
     };
 
@@ -1252,6 +1476,37 @@ pub fn package_pmev_dag_modules(
         .map(|&i| staged[i].module_name.clone())
         .collect();
     let anchor_sha256 = sha256_hex(anchor_code.as_bytes());
+
+    // Pass 4b: Full Mode-M `definitions` scope & grammar precheck matching `pmev-server/src/mode_m.rs`.
+    let mut mode_m_names: BTreeMap<&str, &str> = BTreeMap::new();
+    for m in &staged {
+        for sig in &m.signatures {
+            if let Some(const_name) = signature_constant_name(sig) {
+                mode_m_names.insert(const_name, m.module_name.as_str());
+            }
+        }
+    }
+    if let Some(anchor_const) = signature_constant_name(&anchor_sig) {
+        mode_m_names.insert(anchor_const, SOUNDNESS_ANCHOR_MODULE);
+    }
+    for &idx in &order {
+        let m = &staged[idx];
+        if m.role == PmevDagRole::Definitions {
+            let mut visible_mods: BTreeSet<&str> = BTreeSet::new();
+            let mut stack = vec![idx];
+            while let Some(cur) = stack.pop() {
+                if visible_mods.insert(staged[cur].module_name.as_str()) {
+                    stack.extend(dep_indices[cur].iter().copied());
+                }
+            }
+            check_mode_m_definitions_module(
+                &m.stripped_code,
+                &m.module_name,
+                &mut mode_m_names,
+                &visible_mods,
+            )?;
+        }
+    }
 
     // Pass 5: Emit deterministic topologically-ordered `PmevDagManifest` and `sources` map.
     let mut manifest_modules = Vec::with_capacity(staged.len() + 1);
@@ -1282,6 +1537,12 @@ pub fn package_pmev_dag_modules(
         });
     }
 
+    if anchor_code.len() > MAX_PMEV_HOST_ANCHOR_HEADROOM_BYTES {
+        return Err(DomainError::BadRequest(format!(
+            "soundness anchor module ({} bytes) exceeds {MAX_PMEV_HOST_ANCHOR_HEADROOM_BYTES} byte headroom",
+            anchor_code.len()
+        )));
+    }
     assembled_bytes = assembled_bytes.saturating_add(anchor_code.len());
     sources.insert(anchor_sha256.clone(), anchor_code);
     manifest_modules.push(PmevDagManifestModule {
@@ -1292,6 +1553,24 @@ pub fn package_pmev_dag_modules(
         imports: anchor_imports,
         signatures: vec![anchor_sig],
     });
+    let unique_sources_bytes: usize = sources
+        .values()
+        .fold(0usize, |acc, s| acc.saturating_add(s.len()));
+    if manifest_modules.len() > MAX_PMEV_WIRE_DAG_MODULES
+        || sources.len() > MAX_PMEV_WIRE_DAG_MODULES
+    {
+        return Err(DomainError::BadRequest(format!(
+            "assembled DAG manifest module count ({}) exceeds wire limit ({MAX_PMEV_WIRE_DAG_MODULES})",
+            manifest_modules.len()
+        )));
+    }
+    if assembled_bytes > MAX_PMEV_WIRE_TOTAL_SOURCE_BYTES
+        || unique_sources_bytes > MAX_PMEV_WIRE_TOTAL_SOURCE_BYTES
+    {
+        return Err(DomainError::BadRequest(format!(
+            "assembled DAG wire source ({assembled_bytes} bytes) exceeds wire limit ({MAX_PMEV_WIRE_TOTAL_SOURCE_BYTES} bytes)"
+        )));
+    }
 
     let manifest = PmevDagManifest {
         schema_version: DAG_SCHEMA_VERSION,
@@ -1400,13 +1679,135 @@ mod tests {
         for src in packaged.sources.values() {
             assert!(!contains_whole_word_import(src), "unexpected import in {src:?}");
         }
-        // Anchor module binds directly to `42 + 0 = 42` via `@GrayWork.Root.main`.
+        // Anchor module binds directly to `42 + 0 = 42` via `by exact GrayWork.Root.main`.
         let anchor = packaged.manifest.modules.last().unwrap();
         assert_eq!(anchor.module_name, "PmSeal.Anchor");
         assert_eq!(anchor.deps, vec!["GrayWork.Root"]);
         let anchor_src = &packaged.sources[&anchor.source_sha256];
-        assert!(anchor_src.contains("theorem PmSeal.Anchor.goal : (42 + 0 = 42) :="));
-        assert!(anchor_src.contains("@GrayWork.Root.main"));
+        assert!(anchor_src.contains("theorem PmSeal.Anchor.goal : (42 + 0 = 42) := by"));
+        assert!(anchor_src.contains("exact GrayWork.Root.main"));
+        // Stripped `definitions` source is 100% comment-free and starts with `def `.
+        let def_src = &packaged.sources[&packaged.manifest.modules[0].source_sha256];
+        assert_eq!(def_src, "def GrayWork.myConst : Nat := 42\n");
+    }
+
+    #[test]
+    fn f01_f04_f06_64_modules_comments_implicit_binders_deps_and_shared_prelude() {
+        // 1) [F-01]: 64 legal user modules + 1 Host `PmSeal.Anchor` = 65 wire modules.
+        let ctx64 = sample_ctx("42 + 0 = 42");
+        let mut mods64 = Vec::with_capacity(64);
+        for i in 0..64 {
+            let deps = if i == 0 {
+                None
+            } else {
+                Some(vec![format!("Gray64.M{}", i - 1)])
+            };
+            mods64.push(PmevRawModuleInput {
+                module_name: Some(format!("Gray64.M{i}")),
+                deps,
+                code: format!(
+                    "/- nested /- block -/ comment mentioning def & module -/\n-- line comment\ntheorem Gray64.M{i}.t : 42 + 0 = 42 := rfl\n"
+                ),
+                ..Default::default()
+            });
+        }
+        let pack64 = package_pmev_dag_modules(&ctx64, &mods64, "", "", None)
+            .expect("64 user modules + PmSeal.Anchor must succeed within 65-module wire limit");
+        assert_eq!(pack64.user_module_count, 64);
+        assert_eq!(pack64.manifest.modules.len(), 65);
+        for src in pack64.sources.values() {
+            assert!(!src.contains("--"), "line comment leaked into Mode-M source: {src:?}");
+            assert!(!src.contains("/-"), "block comment leaked into Mode-M source: {src:?}");
+        }
+
+        // 2) [F-01]: `supplemental_proof_body` counts toward the 16 MiB user total budget.
+        let four_mib_minus = " ".repeat(4 * 1024 * 1024 - 64);
+        let mut near_16m = Vec::new();
+        for i in 0..4 {
+            near_16m.push(PmevRawModuleInput {
+                module_name: Some(format!("Bulk.M{i}")),
+                deps: (i > 0).then(|| vec![format!("Bulk.M{}", i - 1)]),
+                code: format!("theorem Bulk.M{i}.t : 42 + 0 = 42 := rfl{four_mib_minus}\n"),
+                ..Default::default()
+            });
+        }
+        let over_supp = format!("by exact Bulk.M3.t{}", " ".repeat(512));
+        let budget_err =
+            package_pmev_dag_modules(&ctx64, &near_16m, &over_supp, "", None).unwrap_err();
+        assert!(
+            budget_err.to_string().contains("exceeds 16 MiB limit"),
+            "expected 16 MiB total limit error, got {budget_err}"
+        );
+
+        // 3) [F-04]: Invalid Mode-M `definitions` syntax (e.g. function binders) rejected with `manifest_rejected`.
+        let bad_def_err = package_pmev_dag_modules(
+            &ctx64,
+            &[
+                PmevRawModuleInput {
+                    module_name: Some("BadDef.Defs".into()),
+                    role: Some("definitions".into()),
+                    code: "def BadDef.id (n : Nat) : Nat := n\n".into(),
+                    ..Default::default()
+                },
+                PmevRawModuleInput {
+                    module_name: Some("BadDef.Root".into()),
+                    role: Some("proof".into()),
+                    deps: Some(vec!["BadDef.Defs".into()]),
+                    code: "theorem BadDef.Root.goal : 42 + 0 = 42 := rfl\n".into(),
+                    ..Default::default()
+                },
+            ],
+            "",
+            "",
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            bad_def_err.to_string().starts_with(PMEV_MANIFEST_REJECTED_CODE),
+            "expected manifest_rejected prefix, got {bad_def_err}"
+        );
+
+        // 4) [F-06]: Non-empty `ctx.shared_prelude` is explicitly rejected with 400 BadRequest.
+        let mut ctx_prelude = sample_ctx("mySharedConst = 1");
+        ctx_prelude.shared_prelude = "def mySharedConst : Nat := 1\n".into();
+        let prelude_err = package_pmev_dag_modules(
+            &ctx_prelude,
+            &[PmevRawModuleInput {
+                module_name: Some("Gray.Root".into()),
+                code: "theorem Gray.Root.goal : 1 = 1 := rfl\n".into(),
+                ..Default::default()
+            }],
+            "",
+            "",
+            None,
+        )
+        .unwrap_err();
+        assert!(prelude_err.to_string().contains("shared_prelude"));
+
+        // 5) [F-06]: Implicit `{n : Nat}` / typeclass `[Add α]` parameters + `ctx.deps` bind cleanly without `@`.
+        let mut ctx_imp = sample_ctx("theorem target {α : Type} [Add α] {n : Nat} (x : α) : x + x = x + x");
+        ctx_imp.deps = vec![pm_domain::LeafDependencyStatement {
+            node_id: "dep_1".into(),
+            statement: "1 = 1".into(),
+            imports: vec![],
+        }];
+        let pack_imp = package_pmev_dag_modules(
+            &ctx_imp,
+            &[PmevRawModuleInput {
+                module_name: Some("Imp.Root".into()),
+                code: "theorem Imp.Root.target (h : 1 = 1) {α : Type} [Add α] {n : Nat} (x : α) : x + x = x + x := rfl\n".into(),
+                ..Default::default()
+            }],
+            "",
+            "",
+            None,
+        )
+        .unwrap();
+        let imp_anchor = pack_imp.manifest.modules.last().unwrap();
+        let imp_anchor_src = &pack_imp.sources[&imp_anchor.source_sha256];
+        assert!(!imp_anchor_src.contains("@Imp.Root.target"));
+        assert!(imp_anchor_src.contains("exact Imp.Root.target"));
+        assert!(imp_anchor_src.contains("apply Imp.Root.target <;> assumption"));
     }
 
     #[test]

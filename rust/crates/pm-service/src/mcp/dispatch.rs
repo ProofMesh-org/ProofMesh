@@ -241,23 +241,21 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                         "sanitized MCP tool error"
                     );
                 }
-                if let DomainError::TooManyRequests(message) = &err {
-                    if let Some(rest) = message.strip_prefix(pm_domain::PMEV_INFLIGHT_LIMIT_CODE) {
-                        let detail = rest.trim_start_matches(':').trim();
-                        return tool_ok(
-                            rpc_id,
-                            &json!({
-                                "ok": false,
-                                "error": pm_domain::PMEV_INFLIGHT_LIMIT_CODE,
-                                "error_code": pm_domain::PMEV_INFLIGHT_LIMIT_CODE,
-                                "retryable": true,
-                                "message": if detail.is_empty() {
-                                    pm_domain::PMEV_INFLIGHT_LIMIT_CODE
-                                } else {
-                                    detail
-                                },
-                            }),
-                        );
+                if !projection.redacted_for_client {
+                    for (code, retryable) in pm_domain::PMEV_STRUCTURED_ERROR_CODES {
+                        if let Some(rest) = projection.client_message.strip_prefix(code) {
+                            let detail = pm_domain::clean_pmev_structured_detail(rest);
+                            return tool_ok(
+                                rpc_id,
+                                &json!({
+                                    "ok": false,
+                                    "error": code,
+                                    "error_code": code,
+                                    "retryable": retryable,
+                                    "message": if detail.is_empty() { code } else { detail },
+                                }),
+                            );
+                        }
                     }
                 }
                 if let DomainError::Conflict(message) = &err {

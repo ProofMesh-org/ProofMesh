@@ -16,12 +16,21 @@ pub const MAX_PMEV_LEAN_JSON_BYTES: usize = 12 * 1024 * 1024;
 pub const MAX_PMEV_DAG_JSON_BYTES: usize = 24 * 1024 * 1024;
 /// Maximum user-submitted modules per multi-file `modules` submission.
 pub const MAX_PMEV_DAG_MODULES: usize = 64;
+/// Host-reserved `PmSeal.Anchor` module allowance (`+1` -> `65` wire modules on `/v1/enqueue-dag`).
+pub const MAX_PMEV_HOST_ANCHOR_MODULES: usize = 1;
+/// Maximum assembled manifest modules sent over `/v1/enqueue-dag` (`64` user + `1` `PmSeal.Anchor`).
+pub const MAX_PMEV_WIRE_DAG_MODULES: usize = MAX_PMEV_DAG_MODULES + MAX_PMEV_HOST_ANCHOR_MODULES;
 /// Per-module raw/stripped source ceiling (`4 MiB`).
 pub const MAX_PMEV_MODULE_SOURCE_BYTES: usize = 4 * 1024 * 1024;
 /// Soft advisory threshold above which Host attaches a non-blocking split hint (`512 KiB`).
 pub const SOFT_PMEV_MODULE_SPLIT_BYTES: usize = 512 * 1024;
-/// Total pre-deduplication user module source ceiling (`16 MiB`).
+/// Total pre-deduplication user module + supplemental proof source ceiling (`16 MiB`).
 pub const MAX_PMEV_TOTAL_SOURCE_BYTES: usize = 16 * 1024 * 1024;
+/// Host-reserved `PmSeal.Anchor` source headroom (`64 KiB`).
+pub const MAX_PMEV_HOST_ANCHOR_HEADROOM_BYTES: usize = 64 * 1024;
+/// Total assembled wire source ceiling across user modules + `PmSeal.Anchor` (`16 MiB + 64 KiB`).
+pub const MAX_PMEV_WIRE_TOTAL_SOURCE_BYTES: usize =
+    MAX_PMEV_TOTAL_SOURCE_BYTES + MAX_PMEV_HOST_ANCHOR_HEADROOM_BYTES;
 /// Total `role == "definitions"` module source ceiling (`2 MiB`).
 pub const MAX_PMEV_DEFINITIONS_BUDGET_BYTES: usize = 2 * 1024 * 1024;
 
@@ -32,8 +41,67 @@ pub const DEFAULT_PMEV_MAX_GLOBAL_DAG_INFLIGHT: i64 = 3;
 
 /// Machine-readable error code returned with HTTP `429` / MCP structured error on PMEV inflight saturation.
 pub const PMEV_INFLIGHT_LIMIT_CODE: &str = "PMEV_GRAYSCALE_INFLIGHT_LIMIT";
+/// Machine-readable error code returned with HTTP `503` / MCP structured error when the PMEV grayscale backend is unreachable.
+pub const PMEV_GRAYSCALE_UNAVAILABLE_CODE: &str = "pmev_grayscale_unavailable";
 /// Machine-readable error code returned with HTTP `400` when `definitions` modules exceed `2 MiB`.
 pub const DEFINITIONS_BUDGET_EXCEEDED_CODE: &str = "definitions_budget_exceeded";
+/// Machine-readable error code returned with HTTP `400` when a DAG manifest or module violates Mode-M / manifest constraints.
+pub const PMEV_MANIFEST_REJECTED_CODE: &str = "manifest_rejected";
+/// Internal tag marking a `pmev_grayscale_unavailable` failure that occurred before any upstream commit; stripped at client boundaries.
+pub const PMEV_UNCOMMITTED_MARKER: &str = "[uncommitted]";
+
+/// `(error_code, retryable)` table shared across HTTP (`pm-router`) and MCP (`pm-service::mcp`).
+pub const PMEV_STRUCTURED_ERROR_CODES: [(&str, bool); 4] = [
+    (PMEV_INFLIGHT_LIMIT_CODE, true),
+    (PMEV_GRAYSCALE_UNAVAILABLE_CODE, true),
+    (DEFINITIONS_BUDGET_EXCEEDED_CODE, false),
+    (PMEV_MANIFEST_REJECTED_CODE, false),
+];
+
+/// Builds a `DomainError::ServiceUnavailable` carrying `pmev_grayscale_unavailable` and optional
+/// uncommitted marker (stripped before leaving HTTP/MCP boundaries).
+pub fn format_pmev_unavailable_error(detail: &str, uncommitted: bool) -> DomainError {
+    let trimmed = detail.trim();
+    let msg = if trimmed.is_empty() {
+        "PMEV grayscale verifier is temporarily unavailable"
+    } else {
+        trimmed
+    };
+    if uncommitted {
+        DomainError::ServiceUnavailable(format!(
+            "{PMEV_GRAYSCALE_UNAVAILABLE_CODE}: {PMEV_UNCOMMITTED_MARKER} {msg}"
+        ))
+    } else {
+        DomainError::ServiceUnavailable(format!("{PMEV_GRAYSCALE_UNAVAILABLE_CODE}: {msg}"))
+    }
+}
+
+/// Returns `true` if `err` represents a `pmev_grayscale_unavailable` `ServiceUnavailable`.
+pub fn is_pmev_unavailable(err: &DomainError) -> bool {
+    matches!(
+        err,
+        DomainError::ServiceUnavailable(msg) if msg.starts_with(PMEV_GRAYSCALE_UNAVAILABLE_CODE)
+    )
+}
+
+/// Returns `true` if `err` represents a `pmev_grayscale_unavailable` error known not to have been committed upstream.
+pub fn is_uncommitted_pmev_unavailable(err: &DomainError) -> bool {
+    matches!(
+        err,
+        DomainError::ServiceUnavailable(msg)
+            if msg.starts_with(PMEV_GRAYSCALE_UNAVAILABLE_CODE)
+                && msg.contains(PMEV_UNCOMMITTED_MARKER)
+    )
+}
+
+/// Cleans the suffix following a structured PMEV error code prefix for HTTP/MCP client emission.
+pub fn clean_pmev_structured_detail(rest: &str) -> &str {
+    let after_colon = rest.trim_start_matches(':').trim();
+    after_colon
+        .strip_prefix(PMEV_UNCOMMITTED_MARKER)
+        .unwrap_or(after_colon)
+        .trim()
+}
 
 /// Canonical `lean4:dag-l2` capability identifier on PMEV's dedicated DAG listener.
 pub const PMEV_DAG_L2_CAPABILITY: &str = "lean4:dag-l2";

@@ -461,3 +461,192 @@ async fn pmev_inflight_rate_limits_enforce_1_per_member_and_3_global_dags_and_fr
 
     rig.finish().await;
 }
+
+#[tokio::test]
+async fn pmev_503_unavailable_propagates_code_aborts_pending_zst_and_allows_immediate_retry_without_429()
+{
+    let Some(rig) = rig().await else { return };
+    rig.task("t-f02").await;
+    rig.open_node("t-f02", "n-bob-dag").await;
+    rig.open_node("t-f02", "n-bob-6m").await;
+
+    let l_dag = rig.claim("n-bob-dag", "Bob:1", "Bob", T0, 1800.0).await;
+    let l_6m = rig.claim("n-bob-6m", "Bob:2", "Bob", T0, 1800.0).await;
+    sqlx::query("UPDATE nodes SET max_verify_attempts = 3 WHERE node_id = 'n-bob-dag'")
+        .execute(rig.pool.pool())
+        .await
+        .unwrap();
+
+    let mcp = rig.mcp_service();
+    let bob1 = prover_session("Bob", "1");
+    let bob2 = prover_session("Bob", "2");
+
+    let dag_modules = json!([
+        {
+            "path": "GrayWork/Defs.lean",
+            "code": "import Init\n-- leading comment stripped safely\ndef GrayWork.k : Nat := 7\n"
+        },
+        {
+            "module_name": "GrayWork.Root",
+            "code": "import GrayWork.Defs\ntheorem GrayWork.Root.goal : True := trivial\n"
+        }
+    ]);
+
+    // 1) Simulate `pmev_gray_router.py` returning HTTP 503 `{"error":"pmev_grayscale_unavailable","uncommitted":true}`.
+    rig.api.pmev_503_uncommitted.store(true, Ordering::SeqCst);
+
+    // 1a) HTTP surface (`submit_proof` multi-file DAG): preserves `pmev_grayscale_unavailable` code!
+    let http_err = mcp
+        .enqueue_verification_job_http(
+            &bob1,
+            &json!({
+                "operation": "submit_proof",
+                "node_id": "n-bob-dag",
+                "agent_id": "Bob:1",
+                "modules": dag_modules,
+                "lease_epoch": l_dag.lease_epoch,
+                "submission_id": "sub-bob-503-http"
+            }),
+            T0 + 1.0,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(http_err, DomainError::ServiceUnavailable(ref m) if m.starts_with("pmev_grayscale_unavailable:")),
+        "expected ServiceUnavailable pmev_grayscale_unavailable, got {http_err:?}"
+    );
+
+    // 1b) MCP surface (`submit_proof` mode='final' & mode='draft'): structured JSON error `pmev_grayscale_unavailable`!
+    for (sub_id, mode) in [("sub-bob-503-mcp-final", "final"), ("sub-bob-503-mcp-draft", "draft")] {
+        let mcp_reply = mcp_call_tool(
+            &mcp,
+            &bob1,
+            "submit_proof",
+            json!({
+                "mode": mode,
+                "node_id": "n-bob-dag",
+                "agent_id": "Bob:1",
+                "modules": dag_modules,
+                "lease_epoch": l_dag.lease_epoch,
+                "submission_id": sub_id
+            }),
+            T0 + 2.0,
+        )
+        .await;
+        assert_eq!(mcp_reply["result"]["isError"], true);
+        let err_obj: Value =
+            serde_json::from_str(mcp_reply["result"]["content"][0]["text"].as_str().unwrap())
+                .expect("MCP structured JSON error");
+        assert_eq!(err_obj["ok"], false);
+        assert_eq!(err_obj["error"], "pmev_grayscale_unavailable");
+        assert_eq!(err_obj["error_code"], "pmev_grayscale_unavailable");
+        assert_eq!(err_obj["retryable"], true);
+        assert!(!err_obj["message"]
+            .as_str()
+            .unwrap()
+            .contains("[uncommitted]"));
+    }
+
+    // 1c) Single-file 6 MiB `verifier_channel = "pmev"` + ambiguous 503 with 404 `/v1/status` probe
+    //     ALSO aborts the reservation cleanly!
+    rig.api.pmev_503_uncommitted.store(false, Ordering::SeqCst);
+    rig.api
+        .pmev_503_ambiguous_with_404_probe
+        .store(true, Ordering::SeqCst);
+    let six_mib_body = format!("-- {}\nby trivial\n", "x".repeat(6 * 1024 * 1024));
+    let single_err = mcp
+        .enqueue_verification_job_http(
+            &bob2,
+            &json!({
+                "operation": "submit_proof",
+                "verifier_channel": "pmev",
+                "node_id": "n-bob-6m",
+                "agent_id": "Bob:2",
+                "proof_body": six_mib_body,
+                "lease_epoch": l_6m.lease_epoch,
+                "submission_id": "sub-bob-6m-503"
+            }),
+            T0 + 3.0,
+        )
+        .await
+        .unwrap_err();
+    assert!(pm_domain::is_pmev_unavailable(&single_err), "{single_err:?}");
+    rig.api
+        .pmev_503_ambiguous_with_404_probe
+        .store(false, Ordering::SeqCst);
+
+    // 2) Verify PG16 invariant: ZERO `pending = TRUE` zombie rows, ZERO `payload_zst` residue,
+    //    both nodes remain `'LEASED'` (`verifying_job_id IS NULL`), and `verify_attempts_used == 0`!
+    let (pending_cnt, zst_cnt): (i64, i64) = sqlx::query_as(
+        "SELECT
+            count(*) FILTER (WHERE pending = TRUE),
+            count(*) FILTER (WHERE payload_zst IS NOT NULL)
+         FROM external_verification_jobs",
+    )
+    .fetch_one(rig.pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(pending_cnt, 0, "503 must leave zero pending zombie jobs in PG16");
+    assert_eq!(zst_cnt, 0, "503 must leave zero payload_zst bytes in PG16");
+
+    for nid in ["n-bob-dag", "n-bob-6m"] {
+        let (status, ver_null, attempts): (String, bool, i32) = sqlx::query_as(
+            "SELECT status, verifying_job_id IS NULL, verify_attempts_used
+             FROM nodes WHERE node_id = $1",
+        )
+        .bind(nid)
+        .fetch_one(rig.pool.pool())
+        .await
+        .unwrap();
+        assert_eq!(status, "LEASED", "node {nid} must be restored to LEASED");
+        assert!(ver_null, "node {nid} verifying_job_id must be NULL");
+        assert_eq!(attempts, 0, "node {nid} draft attempts must be refunded");
+    }
+
+    // 3) Also verify structured MCP error codes for `definitions_budget_exceeded` and `manifest_rejected`.
+    let mcp_manifest_rej = mcp_call_tool(
+        &mcp,
+        &bob1,
+        "submit_proof",
+        json!({
+            "node_id": "n-bob-dag",
+            "agent_id": "Bob:1",
+            "modules": [
+                {"module_name": "Bad.Defs", "role": "definitions", "code": "def Bad.f (n : Nat) : Nat := n\n"},
+                {"module_name": "Bad.Root", "role": "proof", "deps": ["Bad.Defs"], "code": "theorem Bad.Root.goal : True := trivial\n"}
+            ],
+            "lease_epoch": l_dag.lease_epoch,
+            "submission_id": "sub-bob-bad-modem"
+        }),
+        T0 + 3.5,
+    )
+    .await;
+    assert_eq!(mcp_manifest_rej["result"]["isError"], true);
+    let rej_obj: Value =
+        serde_json::from_str(mcp_manifest_rej["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap();
+    assert_eq!(rej_obj["error"], "manifest_rejected");
+    assert_eq!(rej_obj["retryable"], false);
+
+    // 4) Remote PMEV recovers: the EXACT SAME member (`Bob`) immediately retries and gets 202
+    //    (`pending == true`), NEVER blocked by `429 PMEV_GRAYSCALE_INFLIGHT_LIMIT`!
+    let recovered = mcp
+        .enqueue_verification_job_http(
+            &bob1,
+            &json!({
+                "operation": "submit_proof",
+                "node_id": "n-bob-dag",
+                "agent_id": "Bob:1",
+                "modules": dag_modules,
+                "lease_epoch": l_dag.lease_epoch,
+                "submission_id": "sub-bob-recovered"
+            }),
+            T0 + 4.0,
+        )
+        .await
+        .expect("Bob immediate retry after 503 recovery must succeed without 429");
+    assert_eq!(recovered["pending"], true);
+    assert_eq!(rig.api.dag_enqueued.lock().unwrap().len(), 1);
+
+    rig.finish().await;
+}

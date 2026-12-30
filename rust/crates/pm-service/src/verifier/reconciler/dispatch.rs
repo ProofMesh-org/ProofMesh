@@ -450,6 +450,10 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
         self.import_metrics
             .record(path, ImportProfile::classify(&effective_imports_set));
 
+        let is_pmev_direct_data_lane = matches!(
+            outbound,
+            OutboundDispatch::PmevLean(_) | OutboundDispatch::PmevDag(_)
+        );
         let (outbound_request, enqueue_res) = match &outbound {
             OutboundDispatch::DefaultLean(lp) => {
                 (&lp.request, self.api.enqueue_trusted_lean(lp).await)
@@ -458,10 +462,27 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
             OutboundDispatch::PmevDag(dp) => (&dp.request, self.api.enqueue_trusted_dag(dp).await),
         };
         if let Err(err) = enqueue_res {
-            let rejected = matches!(err, DomainError::BadRequest(_) | DomainError::Conflict(_))
-                || match self.api.probe_trusted_status(outbound_request).await {
+            let definitely_uncommitted = matches!(
+                err,
+                DomainError::BadRequest(_) | DomainError::Conflict(_)
+            ) || (is_pmev_direct_data_lane
+                && pm_domain::is_uncommitted_pmev_unavailable(&err));
+            let rejected = if definitely_uncommitted {
+                true
+            } else {
+                match self.api.probe_trusted_status(outbound_request).await {
                     Ok(_) => false,
-                    Err(DomainError::NotFound(_)) if is_draft => true,
+                    // Data-only PMEV lanes (`PmevLean` / `PmevDag`) write no local
+                    // `same_host_plans` file, so an HTTP 404 from `/v1/status` proves
+                    // the remote verifier did not store the job (both draft & final).
+                    Err(DomainError::NotFound(_)) if is_draft || is_pmev_direct_data_lane => true,
+                    Err(probe_err)
+                        if is_pmev_direct_data_lane
+                            && pm_domain::is_pmev_unavailable(&err)
+                            && pm_domain::is_uncommitted_pmev_unavailable(&probe_err) =>
+                    {
+                        true
+                    }
                     Err(probe_err) => {
                         tracing::warn!(
                             job_id = %job_id,
@@ -471,7 +492,8 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
                         );
                         return Err(err);
                     }
-                };
+                }
+            };
             if rejected {
                 let _ = self
                     .repo

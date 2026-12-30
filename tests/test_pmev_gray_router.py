@@ -298,7 +298,88 @@ class PmevGrayRouterTests(unittest.TestCase):
         )
         self.assertEqual(status_down, 503)
         self.assertEqual(body_down["error"], "pmev_grayscale_unavailable")
+        self.assertIs(body_down["uncommitted"], True)
+        self.assertIsNone(self.store.lookup("pmjob-pmev-large-2"))
         self.assertEqual(len(self.primary.requests), 0)
+
+    def test_f07_uncommitted_vs_read_timeout_route_cleanup(self) -> None:
+        # 1) Upstream explicitly returns HTTP 503 (e.g. `ApiError::BUSY` before storing):
+        #    router normalizes to `503 pmev_grayscale_unavailable` with `uncommitted=True`
+        #    and removes the newly recorded `beta_routes` entry.
+        self.beta_dag.fail_status = 503
+        st_busy, b_busy, _ = _http_post(
+            f"{self.router_url}/v1/enqueue-dag",
+            _sample_dag_body("pmjob-dag-busy-503"),
+            headers=self.auth_hdr,
+        )
+        self.beta_dag.fail_status = None
+        self.assertEqual(st_busy, 503)
+        self.assertEqual(b_busy["error"], "pmev_grayscale_unavailable")
+        self.assertIs(b_busy["uncommitted"], True)
+        self.assertIsNone(self.store.lookup("pmjob-dag-busy-503"))
+
+        # 2) Connect refused (`BETA_DAG_URL` closed): `uncommitted=True` and route deleted.
+        self.beta_dag.close()
+        st_conn, b_conn, _ = _http_post(
+            f"{self.router_url}/v1/enqueue-dag",
+            _sample_dag_body("pmjob-dag-conn-refused"),
+            headers=self.auth_hdr,
+        )
+        self.assertEqual(st_conn, 503)
+        self.assertEqual(b_conn["error"], "pmev_grayscale_unavailable")
+        self.assertIs(b_conn["uncommitted"], True)
+        self.assertIsNone(self.store.lookup("pmjob-dag-conn-refused"))
+
+        # 3) Post-connect read timeout (body already transmitted over TCP, response hangs):
+        #    `uncommitted=False` and `beta_routes` MUST retain `beta_dag` for reconciliation!
+        release_event = threading.Event()
+
+        class StallingHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: Any) -> None:
+                return
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                if length > 0:
+                    _ = self.rfile.read(length)
+                release_event.wait(timeout=2.0)
+
+        stall_srv = ThreadingHTTPServer(("127.0.0.1", 0), StallingHandler)
+        stall_thread = threading.Thread(target=stall_srv.serve_forever, daemon=True)
+        stall_thread.start()
+        stall_host, stall_port = stall_srv.server_address[:2]
+        fast_cfg = router_mod.RouterConfig(
+            bind_host="127.0.0.1",
+            bind_port=0,
+            db_path=":memory:",
+            primary_url=self.primary.url,
+            beta_url=self.beta.url,
+            beta_dag_url=f"http://{stall_host}:{stall_port}",
+            forward_timeout_secs=0.35,
+        )
+        fast_store = router_mod.RouteStore(":memory:")
+        fast_app = router_mod.PmevGrayRouterApp(fast_cfg, fast_store)
+        try:
+            reply = fast_app.handle(
+                "POST",
+                "/v1/enqueue-dag",
+                {},
+                _sample_dag_body("pmjob-dag-read-timeout"),
+            )
+            self.assertEqual(reply.status, 503)
+            parsed = json.loads(reply.body.decode("utf-8"))
+            self.assertEqual(parsed["error"], "pmev_grayscale_unavailable")
+            self.assertIs(parsed["uncommitted"], False)
+            self.assertEqual(
+                fast_store.lookup("pmjob-dag-read-timeout"),
+                router_mod.BACKEND_BETA_DAG,
+            )
+        finally:
+            release_event.set()
+            stall_srv.shutdown()
+            stall_srv.server_close()
+            stall_thread.join(timeout=3.0)
+            fast_store.close()
 
     def test_rule3_and_rule4_default_draft_fallback_and_formal_primary_routing(self) -> None:
         # 1) Default formal job -> 100% PRIMARY_URL.

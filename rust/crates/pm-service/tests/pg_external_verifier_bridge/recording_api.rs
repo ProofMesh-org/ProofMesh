@@ -6,6 +6,8 @@ struct RecordingTrustedApi {
     poll_result: Arc<Mutex<TrustedJobStatus>>,
     reject_enqueue: Arc<AtomicBool>,
     fail_enqueue: Arc<AtomicBool>,
+    pmev_503_uncommitted: Arc<AtomicBool>,
+    pmev_503_ambiguous_with_404_probe: Arc<AtomicBool>,
     lost_ack: Arc<AtomicBool>,
     poll_calls: Arc<AtomicUsize>,
     poll_delay: Duration,
@@ -22,6 +24,8 @@ impl RecordingTrustedApi {
             })),
             reject_enqueue: Arc::new(AtomicBool::new(false)),
             fail_enqueue: Arc::new(AtomicBool::new(false)),
+            pmev_503_uncommitted: Arc::new(AtomicBool::new(false)),
+            pmev_503_ambiguous_with_404_probe: Arc::new(AtomicBool::new(false)),
             lost_ack: Arc::new(AtomicBool::new(false)),
             poll_calls: Arc::new(AtomicUsize::new(0)),
             poll_delay: Duration::ZERO,
@@ -81,6 +85,18 @@ impl ExternalVerifierApi for RecordingTrustedApi {
         &self,
         payload: &VerifierLeanPayload,
     ) -> Result<String, DomainError> {
+        if self.pmev_503_uncommitted.load(Ordering::SeqCst) {
+            return Err(pm_domain::format_pmev_unavailable_error(
+                "beta_lean upstream unavailable",
+                true,
+            ));
+        }
+        if self.pmev_503_ambiguous_with_404_probe.load(Ordering::SeqCst) {
+            return Err(pm_domain::format_pmev_unavailable_error(
+                "beta_lean upstream timed out",
+                false,
+            ));
+        }
         if self.reject_enqueue.load(Ordering::SeqCst) {
             return Err(DomainError::BadRequest("rejected".into()));
         }
@@ -96,6 +112,18 @@ impl ExternalVerifierApi for RecordingTrustedApi {
         &self,
         payload: &VerifierDagPayload,
     ) -> Result<String, DomainError> {
+        if self.pmev_503_uncommitted.load(Ordering::SeqCst) {
+            return Err(pm_domain::format_pmev_unavailable_error(
+                "beta_dag upstream unavailable",
+                true,
+            ));
+        }
+        if self.pmev_503_ambiguous_with_404_probe.load(Ordering::SeqCst) {
+            return Err(pm_domain::format_pmev_unavailable_error(
+                "beta_dag upstream timed out",
+                false,
+            ));
+        }
         if self.reject_enqueue.load(Ordering::SeqCst) {
             return Err(DomainError::BadRequest("dag rejected".into()));
         }

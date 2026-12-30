@@ -411,3 +411,145 @@ async fn pmev_lean_and_dag_enqueue_send_grayscale_header_and_verify_pmev_key_sta
     assert_eq!(reqs[1].verifier_channel.as_deref(), Some("pmev"));
     assert_eq!(reqs[2].path, "/v1/status");
 }
+
+#[tokio::test]
+async fn f02_pmev_enqueue_preserves_503_unavailable_and_422_structured_codes_without_source_echo() {
+    let manifest_json = r#"{"schema_version":1,"root":"PmSeal.Anchor","modules":[]}"#.to_string();
+    let manifest_sha = hex::encode(Sha256::digest(manifest_json.as_bytes()));
+    let mut dag_req = sample_request();
+    dag_req.request_id = "pmjob-f02dag0123456789abcdef012345".into();
+    dag_req.capability = "lean4:dag-l2".into();
+    dag_req.content_sha256 = manifest_sha;
+    let dag_payload = VerifierDagPayload {
+        request: dag_req,
+        manifest: manifest_json,
+        sources: std::collections::BTreeMap::new(),
+        submitter_member_id: Some("Bob".into()),
+    };
+
+    let (url, recorded, handle) = spawn_scripted_http_server(vec![
+        // 1) Uncommitted 503 from `pmev_gray_router.py`: returns immediately without probing `/v1/status`.
+        (
+            503,
+            json!({
+                "error": "pmev_grayscale_unavailable",
+                "detail": "beta_dag upstream unavailable",
+                "uncommitted": true
+            })
+            .to_string(),
+        ),
+        // 2) Ambiguous 503 (`uncommitted: false`) followed by `/v1/status` 404 -> upgraded to uncommitted!
+        (
+            503,
+            json!({
+                "error": "pmev_grayscale_unavailable",
+                "detail": "beta_dag upstream timed out",
+                "uncommitted": false
+            })
+            .to_string(),
+        ),
+        (404, json!({"error": "not_found"}).to_string()),
+        // 3) Ambiguous 503 (`uncommitted: false`) followed by `/v1/status` 503 -> stays ambiguous!
+        (
+            503,
+            json!({
+                "error": "pmev_grayscale_unavailable",
+                "detail": "beta_dag upstream timed out",
+                "uncommitted": false
+            })
+            .to_string(),
+        ),
+        (
+            503,
+            json!({
+                "error": "pmev_grayscale_unavailable",
+                "detail": "beta_dag status unavailable",
+                "uncommitted": false
+            })
+            .to_string(),
+        ),
+        // 4) 422 `definitions_budget_exceeded`.
+        (
+            422,
+            json!({
+                "error": "definitions_budget_exceeded",
+                "detail": "definitions budget 2097200 exceeds 2097152"
+            })
+            .to_string(),
+        ),
+        // 5) 422 `manifest_rejected` with clean Mode-M diagnostic.
+        (
+            422,
+            json!({
+                "error": "manifest_rejected",
+                "detail": "module GrayWork.Defs is outside Mode-M"
+            })
+            .to_string(),
+        ),
+        // 6) 422 `manifest_rejected` attempting to echo raw Lean code (`:=`) -> detail sanitized!
+        (
+            422,
+            json!({
+                "error": "manifest_rejected",
+                "detail": "theorem Secret.code : True := trivial"
+            })
+            .to_string(),
+        ),
+    ]);
+
+    let client = HttpExternalVerifier::new(ExternalVerifierConfig {
+        trusted: Some(TrustedVerifierConfig {
+            url,
+            submit_token: "submit-secret-0123456789abcdef012345".into(),
+            receipt_key: "primary-receipt-secret-0123456789abc".into(),
+            fallback_receipt_keys: vec![],
+            pmev_receipt_keys: vec![],
+            worker_id: "primary-pinned-worker".into(),
+            capability: "lean4:l1".into(),
+            environment_id: "lean436".into(),
+            required_modules: BTreeSet::new(),
+            same_host_plans: None,
+        }),
+        reconcile_interval: Duration::from_secs(1),
+    })
+    .unwrap();
+
+    // 1) Uncommitted 503
+    let err1 = client.enqueue_trusted_dag(&dag_payload).await.unwrap_err();
+    assert!(pm_domain::is_uncommitted_pmev_unavailable(&err1), "{err1:?}");
+    assert!(err1.to_string().contains("beta_dag upstream unavailable"));
+
+    // 2) Ambiguous 503 + 404 status probe -> upgraded to uncommitted
+    let err2 = client.enqueue_trusted_dag(&dag_payload).await.unwrap_err();
+    assert!(pm_domain::is_uncommitted_pmev_unavailable(&err2), "{err2:?}");
+
+    // 3) Ambiguous 503 + 503 status probe -> remains ambiguous (`!uncommitted`)
+    let err3 = client.enqueue_trusted_dag(&dag_payload).await.unwrap_err();
+    assert!(pm_domain::is_pmev_unavailable(&err3), "{err3:?}");
+    assert!(!pm_domain::is_uncommitted_pmev_unavailable(&err3), "{err3:?}");
+
+    // 4) 422 definitions_budget_exceeded
+    let err4 = client.enqueue_trusted_dag(&dag_payload).await.unwrap_err();
+    assert!(
+        matches!(err4, DomainError::BadRequest(ref m) if m.starts_with("definitions_budget_exceeded:")),
+        "{err4:?}"
+    );
+
+    // 5) 422 manifest_rejected (clean detail preserved)
+    let err5 = client.enqueue_trusted_dag(&dag_payload).await.unwrap_err();
+    assert!(
+        matches!(err5, DomainError::BadRequest(ref m) if m == "manifest_rejected: module GrayWork.Defs is outside Mode-M"),
+        "{err5:?}"
+    );
+
+    // 6) 422 manifest_rejected (raw code sanitized)
+    let err6 = client.enqueue_trusted_dag(&dag_payload).await.unwrap_err();
+    assert!(
+        matches!(err6, DomainError::BadRequest(ref m) if m.starts_with("manifest_rejected:") && !m.contains("Secret.code") && !m.contains(":=")),
+        "{err6:?}"
+    );
+
+    handle.join().unwrap();
+    let reqs = recorded.lock().unwrap();
+    assert_eq!(reqs.len(), 8);
+}

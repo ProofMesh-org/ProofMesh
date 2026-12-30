@@ -271,7 +271,7 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
             }),
         ),
         "submit_proof" => (
-            "Submit a final proof (mode='final', default) or queue a draft check without finalizing (mode='draft'). Supply `proof_body` for single-file proofs (up to 2 MiB on default channel, 8 MiB with verifier_channel='pmev'), or supply `modules` (1–64 Mode-M Lean modules, auto-routed to verifier_channel='pmev', where `proof_body` may be omitted). Token counts require mode='final'. Poll get_verification_job for the result.",
+            "Submit a final proof (mode='final', default) or queue a draft check without finalizing (mode='draft'). Supply `proof_body` for single-file proofs (up to 2 MiB on default channel, 8 MiB with verifier_channel='pmev'), or supply `modules` (1–64 Mode-M Lean modules, auto-routed to verifier_channel='pmev', where `proof_body` may be omitted; in mode='draft', multi-file `modules` runs a sorry-free full multi-module trial compilation check without locking or settling the node). Token counts require mode='final'. Poll get_verification_job for the result.",
             &["node_id"],
             json!({
                 "mode":{"type":"string","enum":["final","draft"],"default":"final"},

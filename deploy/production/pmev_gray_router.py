@@ -248,13 +248,9 @@ class UpstreamReply:
 class UpstreamUnreachableError(Exception):
     """Raised when an upstream verifier cannot be reached or times out."""
 
-
-class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
-        return None
-
-
-_OPENER = urllib.request.build_opener(NoRedirectHandler)
+    def __init__(self, message: str, *, uncommitted: bool) -> None:
+        super().__init__(message)
+        self.uncommitted = uncommitted
 
 
 def forward_http(
@@ -265,62 +261,82 @@ def forward_http(
     timeout_secs: float,
     extra_req_headers: dict[str, str] | None = None,
 ) -> UpstreamReply:
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise UpstreamUnreachableError(f"invalid upstream URL: {url!r}", uncommitted=True)
+
     headers: dict[str, str] = {"Accept": "application/json"}
     if body is not None:
         headers["Content-Type"] = "application/json"
+        headers["Content-Length"] = str(len(body))
     if auth_header:
         headers["Authorization"] = auth_header
     if extra_req_headers:
         headers.update(extra_req_headers)
 
-    req = urllib.request.Request(url, data=body, headers=headers, method=method)
+    conn_cls = (
+        http.client.HTTPSConnection
+        if parsed.scheme == "https"
+        else http.client.HTTPConnection
+    )
+    conn = conn_cls(parsed.hostname, parsed.port, timeout=timeout_secs)
     try:
-        with _OPENER.open(req, timeout=timeout_secs) as resp:
-            resp_body = resp.read()
-            ct = resp.headers.get("Content-Type", "application/json; charset=utf-8")
-            forwarded_headers: dict[str, str] = {}
-            kid = resp.headers.get("x-pm-signature-kid")
-            if kid:
-                forwarded_headers["x-pm-signature-kid"] = kid
-            return UpstreamReply(
-                status=resp.status,
-                body=resp_body,
-                content_type=ct,
-                extra_headers=forwarded_headers,
-            )
-    except urllib.error.HTTPError as exc:
-        resp_body = exc.read() if exc.fp is not None else b""
-        ct = (
-            exc.headers.get("Content-Type", "application/json; charset=utf-8")
-            if exc.headers is not None
-            else "application/json; charset=utf-8"
-        )
-        forwarded_headers = {}
-        if exc.headers is not None:
-            kid = exc.headers.get("x-pm-signature-kid")
-            if kid:
-                forwarded_headers["x-pm-signature-kid"] = kid
+        conn.connect()
+    except (TimeoutError, socket.timeout, http.client.HTTPException, OSError) as exc:
+        conn.close()
+        # Connection establishment failed before a single HTTP byte was sent.
+        raise UpstreamUnreachableError(str(exc), uncommitted=True) from exc
+
+    target_path = parsed.path or "/"
+    if parsed.query:
+        target_path = f"{target_path}?{parsed.query}"
+    try:
+        conn.request(method, target_path, body=body, headers=headers)
+        resp = conn.getresponse()
+        resp_body = resp.read()
+        ct = resp.getheader("Content-Type") or "application/json; charset=utf-8"
+        forwarded_headers: dict[str, str] = {}
+        kid = resp.getheader("x-pm-signature-kid")
+        if kid:
+            forwarded_headers["x-pm-signature-kid"] = kid
         return UpstreamReply(
-            status=exc.code,
+            status=resp.status,
             body=resp_body,
             content_type=ct,
             extra_headers=forwarded_headers,
         )
-    except (
-        urllib.error.URLError,
-        TimeoutError,
-        socket.timeout,
-        http.client.HTTPException,
-        OSError,
-    ) as exc:
-        raise UpstreamUnreachableError(str(exc)) from exc
+    except (TimeoutError, socket.timeout, http.client.HTTPException, OSError) as exc:
+        # Request bytes may already have been transmitted after `connect()`.
+        raise UpstreamUnreachableError(str(exc), uncommitted=False) from exc
+    finally:
+        conn.close()
 
 
-def _json_error_reply(status: int, error: str, detail: str | None = None) -> UpstreamReply:
+def _json_error_reply(
+    status: int,
+    error: str,
+    detail: str | None = None,
+    *,
+    uncommitted: bool | None = None,
+) -> UpstreamReply:
     payload: dict[str, Any] = {"error": error}
     if detail:
         payload["detail"] = detail
+    if uncommitted is not None:
+        payload["uncommitted"] = uncommitted
     return UpstreamReply(status=status, body=json.dumps(payload).encode("utf-8"))
+
+
+def _reply_is_uncommitted_enqueue(reply: UpstreamReply) -> bool:
+    if reply.status in (400, 401, 404, 413, 422):
+        return True
+    if reply.status == 503:
+        try:
+            parsed = json.loads(reply.body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return False
+        return isinstance(parsed, dict) and parsed.get("uncommitted") is True
+    return False
 
 
 class PmevGrayRouterApp:
@@ -423,19 +439,48 @@ class PmevGrayRouterApp:
                 timeout_secs=self.config.forward_timeout_secs,
                 extra_req_headers=extra_headers,
             )
+            if grayscale_only and reply.status == 503 and path in (
+                "/v1/enqueue-dag",
+                "/v1/enqueue-lean",
+            ):
+                # Direct 503 from `pmev-server` (`ApiError::BUSY` / `store_error`)
+                # means the request was rejected before SQLite persistence.
+                return _json_error_reply(
+                    503,
+                    "pmev_grayscale_unavailable",
+                    f"{backend} upstream busy or unavailable (HTTP 503)",
+                    uncommitted=True,
+                )
             if grayscale_only and reply.status in (502, 504):
                 return _json_error_reply(
                     503,
                     "pmev_grayscale_unavailable",
                     f"{backend} upstream returned HTTP {reply.status}",
+                    uncommitted=False,
                 )
             return reply
         except UpstreamUnreachableError as exc:
             error_code = (
                 "pmev_grayscale_unavailable" if grayscale_only else "upstream_unavailable"
             )
-            LOG.warning("upstream %s (%s) unreachable: %s", backend, path, exc)
-            return _json_error_reply(503, error_code, f"{backend} upstream unavailable")
+            LOG.warning(
+                "upstream %s (%s) unreachable (uncommitted=%s): %s",
+                backend,
+                path,
+                exc.uncommitted,
+                exc,
+            )
+            detail = (
+                f"{backend} upstream unavailable"
+                if exc.uncommitted
+                else f"{backend} upstream timed out or closed after send"
+            )
+            return _json_error_reply(
+                503,
+                error_code,
+                detail,
+                uncommitted=exc.uncommitted if grayscale_only else None,
+            )
 
     def _extract_request_envelope(self, body: bytes) -> tuple[dict[str, Any] | None, str | None]:
         try:
@@ -467,7 +512,7 @@ class PmevGrayRouterApp:
             grayscale_only=True,
             extra_headers={"X-ProofMesh-Verifier-Channel": "pmev"},
         )
-        if prior is None and reply.status in (400, 401, 404, 413, 422):
+        if prior is None and _reply_is_uncommitted_enqueue(reply):
             self.store.delete(req_id)
         return reply
 
@@ -495,7 +540,7 @@ class PmevGrayRouterApp:
                 grayscale_only=True,
                 extra_headers={"X-ProofMesh-Verifier-Channel": "pmev"},
             )
-            if prior is None and reply.status in (400, 401, 404, 413, 422):
+            if prior is None and _reply_is_uncommitted_enqueue(reply):
                 self.store.delete(req_id)
             return reply
 

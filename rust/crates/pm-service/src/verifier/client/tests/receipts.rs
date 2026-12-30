@@ -315,4 +315,33 @@ fn dual_and_multi_pmev_receipt_keys_verify_l1_and_dag_l2_receipts() {
         "primary-worker-1",
     )
     .is_err());
+
+    // 4) [F-06]: When ops configures `PM_VERIFY_RECEIPT_KEY` and `PM_PMEV_RECEIPT_KEY` to
+    //    the exact same key while `expected_worker_id` is pinned (not `"*"`), PMEV worker IDs
+    //    and `lean4:dag-l2` receipts still authenticate under `wildcard_pool`.
+    let same_key_dag_view = sign_view(&dag_req, &dag_receipt, primary_key);
+    assert!(verify_signed_status_with_pmev_keys(
+        &same_key_dag_view,
+        &dag_req,
+        &[primary_key],
+        &[primary_key],
+        "primary-worker-1",
+    )
+    .is_ok());
+    assert!(verify_signed_status_with_pmev_keys(
+        &same_key_dag_view,
+        &dag_req,
+        &[primary_key],
+        &[],
+        "primary-worker-1",
+    )
+    .is_ok());
+    assert!(verify_signed_status_with_pmev_keys(
+        &forged_primary_worker,
+        &l1_req,
+        &[primary_key],
+        &[primary_key],
+        "primary-worker-1",
+    )
+    .is_ok());
 }
