@@ -46,7 +46,9 @@ impl DataError {
 pub(crate) fn is_unavailable_sqlstate(code: Option<&str>) -> bool {
     matches!(
         code,
-        Some("08000" | "08003" | "08006" | "53300" | "57014" | "57P01" | "57P02" | "57P03")
+        Some(
+            "08000" | "08003" | "08006" | "40P01" | "53300" | "57014" | "57P01" | "57P02" | "57P03"
+        )
     )
 }
 
@@ -122,7 +124,7 @@ impl From<sqlx::Error> for DataError {
             ColumnDecode { .. } | ColumnNotFound(_) | Decode(_) | ColumnIndexOutOfBounds { .. } => {
                 Self::Decode("decode failed".into())
             }
-            Database(e) if matches!(e.code().as_deref(), Some("23505" | "40001" | "40P01")) => {
+            Database(e) if matches!(e.code().as_deref(), Some("23505" | "40001")) => {
                 Self::Conflict("conflict".into())
             }
             Database(e) if is_unavailable_sqlstate(e.code().as_deref()) => {
@@ -207,9 +209,6 @@ mod tests {
         assert!(!unique.to_string().contains("duplicate key"));
         assert!(!unique.to_string().contains("tasks_pkey"));
 
-        let deadlock = DataError::from(db_error("40P01", "deadlock detected", "nodes_pkey"));
-        assert_eq!(deadlock, DataError::Conflict("conflict".into()));
-
         let syntax = DataError::from(db_error("42601", "syntax error at or near", ""));
         assert_eq!(syntax, DataError::Query("query failed".into()));
         assert!(matches!(
@@ -219,6 +218,19 @@ mod tests {
 
         let missing = DataError::from(sqlx::Error::RowNotFound);
         assert_eq!(missing, DataError::NotFound("not found".into()));
+    }
+
+    #[test]
+    fn deadlock_is_retryable_without_exposing_database_details() {
+        let deadlock = DataError::from(db_error("40P01", "deadlock detected", "nodes_pkey"));
+        assert_eq!(
+            deadlock,
+            DataError::Unavailable("storage unavailable".into())
+        );
+        assert_eq!(
+            deadlock.into_domain(),
+            DomainError::ServiceUnavailable("storage unavailable".into())
+        );
     }
 
     #[test]

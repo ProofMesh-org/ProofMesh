@@ -235,12 +235,15 @@ pub async fn leaderboard(State(state): State<AppState>, request: Request) -> Res
         (None, native) => native,
     };
     match board {
-        Ok(payload) => state.traffic.apply(
-            request.method(),
-            &auth,
-            Query::BOARD,
-            super::validated_json_response(&payload, request.headers()),
-        ),
+        Ok(mut payload) => {
+            state.service().redact_value(&mut payload);
+            state.traffic.apply(
+                request.method(),
+                &auth,
+                Query::BOARD,
+                super::validated_json_response(&payload, request.headers()),
+            )
+        }
         Err(error) => ApiError::from(error).into_response(),
     }
 }

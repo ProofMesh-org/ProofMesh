@@ -26,17 +26,19 @@ pub(super) async fn add_reward_quotes(
     }
     if let Some(runtime) = state.points() {
         if runtime.mode().await.as_str() == "microservice" {
-            let attached = pm_service::reward_quotes::attach_point_quotes(
-                runtime, auth, payload, now, false,
-            )
-            .await;
+            let attached =
+                pm_service::reward_quotes::attach_point_quotes(runtime, auth, payload, now, false)
+                    .await;
             if attached && payload.get("node_id").is_none() {
                 let root_quote = payload.pointer("/root/reward_quote").or_else(|| {
                     payload
                         .get("nodes")?
                         .as_array()?
                         .iter()
-                        .find(|node| node.get("parent_node_id").is_some_and(serde_json::Value::is_null))?
+                        .find(|node| {
+                            node.get("parent_node_id")
+                                .is_some_and(serde_json::Value::is_null)
+                        })?
                         .get("reward_quote")
                 });
                 if let Some(quote) = root_quote.cloned() {
@@ -67,7 +69,17 @@ pub async fn handler(State(state): State<AppState>, request: Request) -> Respons
     // A standalone view only. Reject duplicate or mixed filters in the strict parser.
     let switcher =
         matches!(pairs.as_slice(), [(key, value)] if key == "view" && value == "switcher");
-    let query = if switcher {
+    let catalog = if pairs.iter().any(|(k, v)| k == "view" && v == "catalog") {
+        match pm_domain::CatalogQuery::parse(&pairs) {
+            Ok(query) => Some(query),
+            Err(error) => return ApiError::from(error).into_response(),
+        }
+    } else {
+        None
+    };
+    let query = if let Some(page) = &catalog {
+        page.flags
+    } else if switcher {
         TaskQuery::default()
     } else {
         match TaskQuery::parse(
@@ -91,23 +103,66 @@ pub async fn handler(State(state): State<AppState>, request: Request) -> Respons
     {
         return response;
     }
-    let result = if switcher {
-        state.service().task_switcher(&auth, now).await
+    let result = if let Some(page) = catalog {
+        state.service().task_catalog(&auth, now, page).await
+    } else if switcher {
+        state
+            .service()
+            .task_switcher(&auth, now)
+            .await
+            .map(serde_json::Value::Array)
     } else {
-        state.service().list_tasks(&auth, now, query).await
+        state
+            .service()
+            .list_tasks(&auth, now, query)
+            .await
+            .map(serde_json::Value::Array)
     };
     match result {
-        Ok(tasks) => {
-            let mut payload = serde_json::Value::Array(tasks);
-            let response = if !switcher && add_reward_quotes(&state, &auth, &mut payload, now).await {
-                json_response(&payload)
-            } else {
-                super::validated_json_response(&payload, request.headers())
-            };
-            state.traffic.apply(request.method(), &auth, Query::TASKS, response)
+        Ok(mut tasks) => {
+            if !switcher {
+                add_reward_quotes(&state, &auth, &mut tasks, now).await;
+            }
+            state.traffic.apply(
+                request.method(),
+                &auth,
+                Query::TASKS,
+                catalog_response(&tasks, &auth, &request),
+            )
         }
         Err(error) => ApiError::from(error).into_response(),
     }
+}
+
+// Include the decoded identity and the entire request target, even for identical
+// or empty pages. Serialize the body once and keep the private prefix off the wire.
+fn catalog_response(
+    payload: &serde_json::Value,
+    auth: &pm_service::auth::AuthContext,
+    request: &Request,
+) -> Response {
+    let scope = serde_json::json!([
+        request.uri().path_and_query().map(|p| p.as_str()),
+        auth.member_id,
+        auth.roles,
+        auth.primary_role,
+        auth.agent_id,
+        auth.via_pat,
+        auth.trusted_verifier,
+        auth.instance_enabled
+    ]);
+    let mut bytes = scope.to_string().into_bytes();
+    let start = bytes.len();
+    if serde_json::to_writer(&mut bytes, payload).is_err() {
+        return ApiError::internal("serialize_payload").into_response();
+    }
+    let etag = crate::weak_etag(&bytes);
+    if super::etag_matches_headers(request.headers(), &etag) {
+        return super::not_modified(&etag);
+    }
+    let mut response = super::json_bytes(axum::body::Bytes::from(bytes).slice(start..));
+    super::insert_validator_headers(&mut response, &etag);
+    response
 }
 
 pub async fn tree(

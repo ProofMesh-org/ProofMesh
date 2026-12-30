@@ -201,7 +201,7 @@ async fn concurrent_claims_skip_locked_batch_and_recheck_stale_candidates() {
 
 #[tokio::test]
 async fn failure_cooldown_preserves_empty_poll_and_distinguishes_no_match() {
-    use super::{json, Arc, McpConfig, McpOutcome, McpService, Value};
+    use super::{json, McpOutcome, Value};
     let Some((pool, cleanup)) = fixture().await else {
         return;
     };
@@ -215,8 +215,7 @@ async fn failure_cooldown_preserves_empty_poll_and_distinguishes_no_match() {
     .await
     .unwrap();
     let repo = PgRepositories::new(pool.clone()).with_lease_reclaim_cooldown(60);
-    let planner = Arc::new(RepositoryPlannerTools::new(repo.clone(), "lean"));
-    let mcp = McpService::new(repo, McpConfig::default().with_planner_tools(planner));
+    let mcp = super::catalog_mcp(repo).await;
     let user = session();
     let call = async |name: &str, args: Value, now: f64| {
         let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
@@ -278,7 +277,7 @@ async fn failure_cooldown_preserves_empty_poll_and_distinguishes_no_match() {
 
 #[tokio::test]
 async fn planner_quota_serializes_direct_and_auto_claims_and_blocks_takeover() {
-    use super::{json, Arc, McpConfig, McpOutcome, McpService, Value};
+    use super::{json, McpConfig, McpOutcome, Value};
     let Some((pool, cleanup)) = fixture().await else {
         return;
     };
@@ -294,16 +293,15 @@ async fn planner_quota_serializes_direct_and_auto_claims_and_blocks_takeover() {
     .await
     .unwrap();
     let repo = PgRepositories::new(pool.clone()).with_lease_reclaim_cooldown(60);
-    let tools = Arc::new(RepositoryPlannerTools::new(repo.clone(), "lean"));
-    let mcp = McpService::new(
+    let mcp = super::catalog_mcp_with_config(
         repo,
         McpConfig {
             max_active_leases_per_member: Some(1),
             max_active_leases_per_planner: 2,
             ..Default::default()
-        }
-        .with_planner_tools(tools),
-    );
+        },
+    )
+    .await;
     let planner = McpSession::from_auth(AuthContext {
         member_id: Some("Plan".into()),
         primary_role: Some("planner".into()),

@@ -58,7 +58,7 @@ pm-bench：独立黑盒压测/对拍 crate，只走 HTTP，不依赖任何内部
 | 工作流 | 覆盖 | 阻断条件 |
 | :--- | :--- | :--- |
 | `ci.yml` | Ubuntu（Python 3.11/3.13）+ Windows（3.12）+ PG16：`pytest -q`、`pm-tools --lib deleted_helpers`、`deployment`（Ubuntu 下用固定 Caddy 2.11.9 跑 `--include-ignored`）、`check-verifier-image`、`check-rust-layers`（含 `--self-test`）与 `skeleton-lean` | 任一测试、部署模板、镜像契约或分层检查失败 |
-| `ci-rust.yml` | `pm-schema-bundle` 双次构建逐字节比对、`check-rust-layers`（含 `--self-test`）、`python_residual`、`cargo fmt --check`、`clippy -D warnings`、`cargo test --workspace`（含 PG16 契约）、`scripts/run_native_pg_tests.sh`（无 Python 容器）与 MSRV `cargo check` | Schema 漂移、分层越界、残留越界、格式、lint、PG16 套件或 MSRV 任一失败 |
+| `ci-rust.yml` | `pm-schema-bundle` 双次构建逐字节比对、`check-rust-layers`（含 `--self-test`）、`cargo fmt --check`、`clippy -D warnings`、`cargo test --workspace`（含 PG16 契约）、`scripts/run_native_pg_tests.sh`（无 Python 容器）与 MSRV `cargo check` | Schema 漂移、分层越界、格式、lint、PG16 套件（含无 Python 容器）或 MSRV 任一失败 |
 | `deploy-staging.yml` | `dev` push / PR / 手动：`pytest -q`、`check-rust-layers`、`check-verifier-image`、`build-host.yml`（musl 静态 `pm-host` + `pm-worker`）及 `ci-rust.yml`；非 PR `dev` push 经 SSH 部署预发并执行 `scripts/staging_smoke.sh` | 契约、构建、Rust CI 或外部健康检查失败 |
 | `participant-image.yml` | 推 `verifier-image-v1-*` tag 时用原生 amd64/arm64 runner 构建 Lean 4.36 + Mathlib 基础层镜像（`deploy/Dockerfile.verifier --target participant`），仅发布不可变 `verifier-image-v1-*` 标签与索引 digest 供 `deploy/verifier/Dockerfile` 复用；旧 `:participant-v1` 提升别名已退役（DEC-29），唯一参与者发布通道为 `participant-v3.yml`（`participant-v3.x.y` / `:participant-v3`）；`verify-anonymous` 匿名核验 `linux` 双架构集合为 `amd64` + `arm64` | 双架构缺失、索引平台不符或包不可匿名访问 |
 

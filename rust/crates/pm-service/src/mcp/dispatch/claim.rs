@@ -88,7 +88,8 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             &tier_snapshot,
         )?;
         let (model_family, harness, harness_version) = bounds::claim_attribution_fields(args)?;
-        let max_active_leases_per_member = self.config.active_lease_limit(session, &member_key).await;
+        let max_active_leases_per_member =
+            self.config.active_lease_limit(session, &member_key).await;
         let req = ClaimNodeRequest {
             node_id: node_id.to_string(),
             agent_id,
@@ -179,7 +180,8 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 .into())
             }
         };
-        let max_active_leases_per_member = self.config.active_lease_limit(session, &member_key).await;
+        let max_active_leases_per_member =
+            self.config.active_lease_limit(session, &member_key).await;
         let lease = self
             .repo
             .claim_next_node(&ClaimNextNodeRequest {
@@ -248,7 +250,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         &self,
         session: &McpSession,
         args: &Value,
-        now: f64,
+        clock: DispatchClock,
     ) -> Result<Value, NativeToolError> {
         let node_id = required_str(args, "node_id")?;
         let agent_id = resolve_agent_id(session, args)?;
@@ -267,7 +269,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 agent_id,
                 lease_epoch,
                 lease_ttl_seconds,
-                now,
+                now: clock.now(),
                 planner_override: is_planner,
             })
             .await

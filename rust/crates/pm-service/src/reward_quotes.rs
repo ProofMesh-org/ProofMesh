@@ -54,8 +54,7 @@ fn public_quote(row: &Value) -> Option<Value> {
     }
     let expires_at =
         pm_domain::runtime_meta::sanitize_deployed_at(row.get("expires_at")?.as_str()?)?;
-    let locked_at =
-        pm_domain::runtime_meta::sanitize_deployed_at(row.get("locked_at")?.as_str()?)?;
+    let locked_at = pm_domain::runtime_meta::sanitize_deployed_at(row.get("locked_at")?.as_str()?)?;
     let highlight = if tier == "HIGH_BOUNTY" {
         format!("🔥 [HIGH_BOUNTY REWARD: +{score:.1} pts | 3h Price-Locked]")
     } else {
@@ -112,7 +111,9 @@ pub async fn attach_point_quotes(
     }
     let targets = match tokio::time::timeout(
         Duration::from_millis(160),
-        runtime.repository().point_quote_targets(&keys, now, lease_confirmed),
+        runtime
+            .repository()
+            .point_quote_targets(&keys, now, lease_confirmed),
     )
     .await
     {
@@ -121,10 +122,12 @@ pub async fn attach_point_quotes(
     };
     let targets_by_node: HashMap<(String, String), &str> = targets
         .iter()
-        .filter_map(|target| Some((
-            key(target, None, catalogue)?,
-            target.get("target_key")?.as_str()?,
-        )))
+        .filter_map(|target| {
+            Some((
+                key(target, None, catalogue)?,
+                target.get("target_key")?.as_str()?,
+            ))
+        })
         .collect();
     let quote_request = json!({
         "user_id": member_id,
@@ -202,5 +205,17 @@ mod tests {
             assert_eq!(task_id, "A");
             assert!(node_id.is_empty());
         });
+    }
+
+    #[test]
+    fn colon_bearing_ids_match_the_framed_points_target() {
+        assert_eq!(
+            pm_domain::points_proof_target_key("a:b", "c"),
+            "node2:3:a:bc"
+        );
+        assert_ne!(
+            pm_domain::points_proof_target_key("a:b", "c"),
+            pm_domain::points_proof_target_key("a", "b:c")
+        );
     }
 }

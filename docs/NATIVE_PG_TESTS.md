@@ -11,13 +11,13 @@ The [Rust runner](../rust/tools/pm-tools/src/bin/check-native-suite.rs) executes
 | Binary | Crate | Coverage |
 | --- | --- | --- |
 | `native-host-smoke` + `pm-host` | `pm-tools` / `pm-host` | `--migrate` plus loopback HTTP `/api/runtime`, `/api/health`, and retired-route 404 smoke. |
-| [`pg_migration_integration`](../rust/crates/pm-data/tests/pg_migration_integration.rs) | `pm-data` | Embedded schema migrations, idempotency, drift detection, concurrency lock, and append-only score trigger sanity. |
-| [`pg_integration`](../rust/crates/pm-data/tests/pg_integration.rs) | `pm-data` | Core PostgreSQL repository reads, read-only sessions, and schema error handling. |
-| [`pg_projects`](../rust/crates/pm-data/tests/pg_projects.rs) | `pm-data` | `/api/v4/projects` repository CRUD, work/deliveries, review, knowledge, and multi-source fan-out. |
-| [`pg_account_admin_integration`](../rust/crates/pm-data/tests/pg_account_admin_integration.rs) | `pm-data` | Member accounts, `pmt_` PATs, roles, notices, and admin control lock order. |
+| [`pg_migration_integration`](../rust/crates/pm-data/tests/pg_migration_integration/main.rs) | `pm-data` | Embedded schema migrations, idempotency, drift detection, concurrency lock, and append-only score trigger sanity. |
+| [`pg_integration`](../rust/crates/pm-data/tests/pg_integration/main.rs) | `pm-data` | Core PostgreSQL repository reads, read-only sessions, and schema error handling. |
+| [`pg_projects`](../rust/crates/pm-data/tests/pg_projects/main.rs) | `pm-data` | `/api/v4/projects` repository CRUD, work/deliveries, review, knowledge, and multi-source fan-out. |
+| [`pg_account_admin_integration`](../rust/crates/pm-data/tests/pg_account_admin_integration/main.rs) | `pm-data` | Member accounts, `pmt_` PATs, roles, notices, and admin control lock order. |
 | [`pg_queue_integration`](../rust/crates/pm-data/tests/pg_queue_integration.rs) | `pm-data` | Lease reclaimer leadership and expiry handling. |
-| [`pg_account`](../rust/crates/pm-service/tests/pg_account.rs) | `pm-service` | GitHub account service, `pmt_` PAT lifecycle, prover instances, and 3-tier RBAC. |
-| [`pg_account_web`](../rust/crates/pm-service/tests/pg_account_web.rs) | `pm-service` | Browser GitHub OAuth and web session flows. |
+| [`pg_account`](../rust/crates/pm-service/tests/pg_account/main.rs) | `pm-service` | GitHub account service, `pmt_` PAT lifecycle, prover instances, and 3-tier RBAC. |
+| [`pg_account_web`](../rust/crates/pm-service/tests/pg_account_web/main.rs) | `pm-service` | Browser GitHub OAuth and web session flows. |
 
 Run `cargo test --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-native-suite` for the runner's unit tests.
 

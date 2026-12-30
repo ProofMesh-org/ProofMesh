@@ -5,7 +5,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         &self,
         session: &McpSession,
         args: &Value,
-        now: f64,
+        clock: DispatchClock,
     ) -> Result<Value, NativeToolError> {
         let node_id = required_str(args, "node_id")?;
         let agent_id = resolve_agent_id(session, args)?;
@@ -50,7 +50,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 lease_ttl_seconds: Some(lease_ttl_seconds),
                 submission_id,
                 request_digest,
-                now,
+                now: clock.now(),
             })
             .await
             .map_err(DataError::into_domain)?;

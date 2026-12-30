@@ -99,7 +99,6 @@ pub(crate) struct AdminOverviewSummary {
     pub github_app_configured: bool,
     pub open_registration: bool,
     pub metacognition: bool,
-    pub tier_overrides_count: usize,
     pub tier_override_file_configured: bool,
     pub mcp_lease_ttl_secs: u64,
     pub backend: String,
@@ -123,7 +122,6 @@ impl AdminOverviewSummary {
                 && config.github_client_secret.is_some(),
             open_registration: config.open_registration,
             metacognition: config.metacognition,
-            tier_overrides_count: config.tier_overrides.len(),
             tier_override_file_configured: config.tier_overrides_file.is_some(),
             mcp_lease_ttl_secs: config.mcp_lease_ttl.as_secs(),
             backend: config.backend.clone(),
@@ -132,7 +130,7 @@ impl AdminOverviewSummary {
         }
     }
 
-    pub(crate) fn deployment_rows(&self) -> Vec<Value> {
+    pub(crate) fn deployment_rows(&self, model_count: usize) -> Vec<Value> {
         vec![
             json!(["监听地址", self.bind_ip, "PROOFMESH_RUST_BIND"]),
             json!(["监听端口", self.bind_port, "PROOFMESH_RUST_BIND"]),
@@ -176,11 +174,7 @@ impl AdminOverviewSummary {
                 self.metacognition,
                 "PROOFMESH_RUST_METACOGNITION"
             ]),
-            json!([
-                "模型分级覆盖条数",
-                self.tier_overrides_count,
-                "PROOFMESH_RUST_TIER_OVERRIDES"
-            ]),
+            json!(["全局模型目录条数", model_count, "PostgreSQL"]),
             json!([
                 "模型分级运行时文件",
                 self.tier_override_file_configured,
@@ -252,6 +246,7 @@ where
         "choices": Value::Null,
         "disabled_choices": [],
     }]);
+    let tiers = registry.live.tier_snapshot();
     let config = json!({
         "metacognition": deps.summary.metacognition,
         "reload_supported": false,
@@ -260,18 +255,17 @@ where
         "tier_reload_status": if deps.summary.tier_override_file_configured { "ready" } else { "unconfigured" },
         "persistent": true,
         "controls": controls,
-        "deployment": deps.summary.deployment_rows(),
+        "deployment": deps.summary.deployment_rows(tiers.models().len()),
     });
 
-    let tier_snapshot = registry.live.tier_snapshot();
-    let tier_reload = tier_metadata(&tier_snapshot);
+    let tier_reload = tier_metadata(&tiers);
 
     // Coalesce and short-cache `AdminOverview.live` across concurrent admin polls
     // while keeping `config`, `tier_reload`, `broadcasts`, `github`, and
     // `maintenance` strictly fresh on every request.
     let live_started = std::time::Instant::now();
     let live_key = AdminLiveKey {
-        tier_digest: tier_snapshot.digest.clone(),
+        tier_digest: tiers.digest.clone(),
         online_window_bits: online_window_seconds.to_bits(),
         host_started_bits: host_started_at.map(f64::to_bits),
     };

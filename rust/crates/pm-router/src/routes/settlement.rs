@@ -50,6 +50,13 @@ impl Window {
             }
         })
     }
+
+    fn pending_workers(&self, cursor: usize) -> impl Iterator<Item = (usize, &Value)> {
+        self.workers
+            .iter()
+            .enumerate()
+            .skip(cursor.min(self.workers.len()))
+    }
 }
 
 pub async fn settle_window(State(state): State<AppState>, request: Request) -> Response {
@@ -77,13 +84,30 @@ pub async fn settle_window(State(state): State<AppState>, request: Request) -> R
         return ApiError::conflict("points_settlement_inactive").into_response();
     };
     let mut results = Vec::with_capacity(window.workers.len());
-    for worker in &window.workers {
+    let cursor = match runtime
+        .settlement_cursor(&window.window_start, &window.workers)
+        .await
+    {
+        Ok(cursor) => cursor.min(window.workers.len()),
+        Err(_) => {
+            return ApiError::service_unavailable("settlement_progress_unavailable").into_response()
+        }
+    };
+    for (index, worker) in window.pending_workers(cursor) {
         let Some(result) = client.claim(&window.claim(worker)).await else {
             return ApiError::service_unavailable("retry_same_window").into_response();
         };
         results.push(result);
+        if runtime
+            .advance_settlement_cursor(&window.window_start, &window.workers, index + 1)
+            .await
+            .is_err()
+        {
+            return ApiError::service_unavailable("settlement_progress_unavailable")
+                .into_response();
+        }
     }
-    json_response(&json!({ "results": results }))
+    json_response(&json!({ "results": results, "resumed_from": cursor }))
 }
 
 #[cfg(test)]
@@ -110,5 +134,23 @@ mod tests {
         );
         window.workers.push(window.workers[0].clone());
         assert!(!window.valid());
+    }
+
+    #[test]
+    fn cancellation_resume_cursor_only_replays_the_unsettled_tail() {
+        let window = Window {
+            window_start: "2026-12-30T00:00:00Z".into(),
+            workers: vec![
+                json!({"worker_id":"w1", "user_id":"u", "member_login":"member"}),
+                json!({"worker_id":"w2", "user_id":"v", "member_login":"peer"}),
+                json!({"worker_id":"w3", "user_id":"x", "member_login":"tail"}),
+            ],
+        };
+        let pending: Vec<_> = window
+            .pending_workers(2)
+            .map(|(index, worker)| (index, worker["worker_id"].clone()))
+            .collect();
+        assert_eq!(pending, vec![(2, json!("w3"))]);
+        assert!(window.pending_workers(99).next().is_none());
     }
 }

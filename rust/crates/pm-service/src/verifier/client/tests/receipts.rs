@@ -1,0 +1,212 @@
+use super::*;
+
+#[test]
+fn closure_pass_requires_bound_plan_static_worker_and_artifact_digest() {
+    let mut req = sample_request();
+    req.capability = "lean4:closure-v1".into();
+    let key = "closure-fixture-receipt-secret-0123456789";
+    let mut receipt = serde_json::to_value(&req).unwrap();
+    receipt["lease_id"] = json!("lease-0000000000000001");
+    receipt["worker_id"] = json!("closure-1");
+    receipt["epoch"] = json!(1);
+    receipt["attempt"] = json!(1);
+    receipt["outcome"] = json!("passed");
+    receipt["trusted"] = json!(true);
+    receipt["detail"] = json!(format!("sha256:{}", "b".repeat(64)));
+    let view = sign_view(&req, &receipt, key);
+    assert!(matches!(
+        verify_signed_status(&view, &req, &[key], "closure-1").unwrap(),
+        TrustedJobStatus::Completed { verified: true, .. }
+    ));
+    assert!(verify_signed_status(&view, &req, &[key], "*").is_err());
+    for (field, value) in [
+        ("work_version", json!(2)),
+        ("content_sha256", json!("c".repeat(64))),
+        ("environment_id", json!("other")),
+        ("epoch", json!(0)),
+    ] {
+        let mut stale = receipt.clone();
+        stale[field] = value;
+        let view = sign_view(&req, &stale, key);
+        assert!(verify_signed_status(&view, &req, &[key], "closure-1").is_err());
+    }
+    for detail in [
+        Value::Null,
+        json!("sha256:abc"),
+        json!(format!("sha256:{}", "z".repeat(64))),
+    ] {
+        receipt["detail"] = detail;
+        let view = sign_view(&req, &receipt, key);
+        assert!(matches!(
+            verify_signed_status(&view, &req, &[key], "closure-1").unwrap(),
+            TrustedJobStatus::Completed {
+                verified: false,
+                ..
+            }
+        ));
+    }
+}
+
+#[test]
+fn verifies_signed_receipt_key_rotation_and_rejects_tampering() {
+    let req = sample_request();
+    let mut receipt = serde_json::to_value(&req).unwrap();
+    receipt.as_object_mut().unwrap().extend(
+        json!({
+            "lease_id": "lease-0000000000000001",
+            "worker_id": "trusted-1",
+            "epoch": 1,
+            "attempt": 1,
+            "outcome": "passed",
+            "trusted": true
+        })
+        .as_object()
+        .unwrap()
+        .clone(),
+    );
+    let key_v1 = "k1-receipt-secret-0123456789abcdef";
+    let key_v2 = "k2-receipt-secret-fedcba9876543210";
+    let view = sign_view(&req, &receipt, key_v1);
+
+    // Primary key match.
+    let status = verify_signed_status(&view, &req, &[key_v1], "trusted-1").unwrap();
+    assert!(matches!(
+        status,
+        TrustedJobStatus::Completed { verified: true, .. }
+    ));
+
+    // Rotated key verifies historical receipt via fallback key.
+    let status = verify_signed_status(&view, &req, &[key_v2, key_v1], "trusted-1").unwrap();
+    assert!(matches!(
+        status,
+        TrustedJobStatus::Completed { verified: true, .. }
+    ));
+
+    // The lab result is authentic execution evidence, not a Lean proof.
+    let mut lab = req.clone();
+    lab.capability = "sample:experiment".into();
+    lab.bench_id = "sample-experiment".into();
+    let mut lab_receipt = receipt.clone();
+    lab_receipt["capability"] = json!(lab.capability);
+    lab_receipt["bench_id"] = json!(lab.bench_id);
+    let lab_view = sign_view(&lab, &lab_receipt, key_v1);
+    assert!(matches!(
+        verify_signed_status(&lab_view, &lab, &[key_v1], "trusted-1").unwrap(),
+        TrustedJobStatus::Completed { outcome, verified: false, trusted: true, .. }
+            if outcome == "passed"
+    ));
+
+    // Wildcard pool mode (`*`) accepts any valid worker_id on L1/L1-glue,
+    // while non-L1 capabilities still require an exact worker_id match.
+    let mut dynamic_receipt = receipt.clone();
+    dynamic_receipt["worker_id"] = json!("draft-402247418ddd");
+    let dynamic_view = sign_view(&req, &dynamic_receipt, key_v1);
+    assert!(matches!(
+        verify_signed_status(&dynamic_view, &req, &[key_v1], "*").unwrap(),
+        TrustedJobStatus::Completed {
+            verified: true,
+            trusted: true,
+            ..
+        }
+    ));
+    assert!(verify_signed_status(&lab_view, &lab, &[key_v1], "*").is_err());
+
+    // Unified `lean4:l1-draft` status returns unsigned DraftCompleted and
+    // rejects any response that tries to attach a signed receipt.
+    let mut draft_req = req.clone();
+    draft_req.capability = "lean4:l1-draft".into();
+    let draft_view = json!({
+        "state": "completed",
+        "attempts": 1,
+        "request": draft_req,
+        "signed": null,
+        "draft_result": {
+            "outcome": "passed",
+            "failure_class": null,
+            "detail": null,
+            "worker_id": "draft-402247418ddd",
+            "trusted": false
+        }
+    });
+    assert_eq!(
+        verify_signed_status(&draft_view, &draft_req, &[key_v1], "*").unwrap(),
+        TrustedJobStatus::DraftCompleted {
+            outcome: "passed".into(),
+            failure_class: None,
+            detail: None,
+            worker_id: Some("draft-402247418ddd".into()),
+            peak_rss_mb: None,
+        }
+    );
+    let mut bad_signed_draft = draft_view;
+    bad_signed_draft["signed"] = json!({"payload": "{}", "mac": "00"});
+    assert!(verify_signed_status(&bad_signed_draft, &draft_req, &[key_v1], "*").is_err());
+
+    // Wrong key, wrong worker, or tampered binding fails closed.
+    assert!(verify_signed_status(&view, &req, &[key_v2], "trusted-1").is_err());
+    assert!(verify_signed_status(&view, &req, &[key_v1], "other-worker").is_err());
+
+    let mut tampered_receipt = receipt.clone();
+    tampered_receipt["content_sha256"] = json!("b".repeat(64));
+    let tampered_view = sign_view(&req, &tampered_receipt, key_v1);
+    assert!(verify_signed_status(&tampered_view, &req, &[key_v1], "trusted-1").is_err());
+
+    let mut untrusted_pass = receipt.clone();
+    untrusted_pass["trusted"] = json!(false);
+    let untrusted_view = sign_view(&req, &untrusted_pass, key_v1);
+    assert!(verify_signed_status(&untrusted_view, &req, &[key_v1], "trusted-1").is_err());
+
+    for (field, value) in [
+        ("lease_id", json!("lease-other")),
+        ("lease_id", json!("lease-0000000000000000")),
+        ("lease_id", json!("lease-000000000000000A")),
+        ("failure_class", json!(true)),
+        ("outcome", json!("infra_fault")),
+        ("attempt", json!(0)),
+    ] {
+        let mut invalid = receipt.clone();
+        invalid[field] = value;
+        let invalid_view = sign_view(&req, &invalid, key_v1);
+        assert!(verify_signed_status(&invalid_view, &req, &[key_v1], "trusted-1").is_err());
+    }
+
+    // `infra_fault` with `trusted: true` is permitted by pm-verifier-contract and yields `verified: false`.
+    let mut infra_receipt = receipt;
+    infra_receipt["outcome"] = json!("infra_fault");
+    infra_receipt["failure_class"] = json!("environment");
+    let infra_view = sign_view(&req, &infra_receipt, key_v1);
+    assert!(matches!(
+        verify_signed_status(&infra_view, &req, &[key_v1], "trusted-1").unwrap(),
+        TrustedJobStatus::Completed {
+            verified: false,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn debug_redacts_verifier_secrets() {
+    let cfg = ExternalVerifierConfig {
+        trusted: Some(TrustedVerifierConfig {
+            url: "http://127.0.0.1:8791".into(),
+            submit_token: "submit-secret-0123456789abcdef012345".into(),
+            receipt_key: "receipt-secret-0123456789abcdef01234".into(),
+            fallback_receipt_keys: vec!["old-receipt-secret-0123456789abcdef".into()],
+            worker_id: "worker-1".into(),
+            capability: "lean4:l1".into(),
+            environment_id: "lean436".into(),
+            required_modules: BTreeSet::new(),
+            same_host_plans: None,
+        }),
+        reconcile_interval: Duration::from_secs(2),
+    };
+    let rendered = format!("{cfg:?}");
+    for secret in [
+        "submit-secret-0123456789abcdef012345",
+        "receipt-secret-0123456789abcdef01234",
+        "old-receipt-secret-0123456789abcdef",
+    ] {
+        assert!(!rendered.contains(secret), "leaked {secret}: {rendered}");
+    }
+    assert!(rendered.contains("[REDACTED]"));
+}

@@ -360,3 +360,34 @@ fn get_verification_job_schema_and_tool_count_gates() {
         1
     );
 }
+
+#[test]
+fn import_hints_opt_in_is_strict_and_draft_only() {
+    use super::{
+        decode_proof_delivery_command,
+        ProofDeliveryOperation::{SubmitProof, VerifyDraft},
+    };
+    let mut args = json!({"node_id":"n", "proof_body":"by trivial"});
+    assert!(
+        !decode_proof_delivery_command(VerifyDraft, &args)
+            .unwrap()
+            .auto_narrow_init
+    );
+    args["auto_narrow_init"] = json!("true");
+    assert!(decode_proof_delivery_command(VerifyDraft, &args).is_err());
+    args["auto_narrow_init"] = json!(true);
+    assert!(
+        decode_proof_delivery_command(VerifyDraft, &args)
+            .unwrap()
+            .auto_narrow_init
+    );
+    assert!(decode_proof_delivery_command(SubmitProof, &args).is_err());
+    for imports in [
+        json!([]),
+        json!(["Mathlib"]),
+        json!(["Mathlib.Tactic.Ring"]),
+    ] {
+        args["imports"] = imports;
+        assert!(decode_proof_delivery_command(VerifyDraft, &args).is_err());
+    }
+}

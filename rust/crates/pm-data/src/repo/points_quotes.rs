@@ -108,7 +108,7 @@ impl PgRepositories {
                 let node_id: &str = row.try_get("node_id")?;
                 Ok(json!({
                     "target_type": "proof_node",
-                    "target_key": format!("node:{task_id}:{node_id}"),
+                    "target_key": pm_domain::points_proof_target_key(task_id, node_id),
                     "task_id": task_id,
                     "node_id": node_id,
                     "difficulty": row.try_get::<&str, _>("difficulty")?,

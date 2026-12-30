@@ -12,14 +12,17 @@
 //! - Rejects `private` / `mutual` / `protected` / `export` / non-local `instance`
 //!   in helpers and normalizes `@[simp]` -> `@[local simp]` across all fragments.
 
+mod glue;
+mod leaf;
 mod merge;
 pub mod multi_file;
 mod v4_glue;
+mod v4_leaf;
+
 use crate::mcp::skeleton::{
     check_child_statement_attributes, check_multi_file_fragment, check_scoped_fragment,
     mask_lean_comments_and_strings, validate_module_names, visible_lean_source,
 };
-pub use merge::{assemble_closure, assemble_task, MERGED_PROOF_TOO_LARGE};
 use pm_domain::{
     ChildNodeSpec, DecompositionVerificationContext, DomainError, LeafDependencyStatement,
     LeafVerificationContext,
@@ -27,12 +30,15 @@ use pm_domain::{
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
-pub use v4_glue::assemble_v4_glue_delivery;
 
-/// Maximum single-file UTF-8 Lean source size accepted by the L1/single-file verifier.
-/// Tasks whose combined fragments exceed this threshold automatically route to
-/// multi-file Lake verification (`multi_file` mode).
-pub(crate) const MAX_MERGED_SOURCE_BYTES: usize = 2 * 1024 * 1024;
+pub use glue::assemble_glue_obligation;
+pub use leaf::assemble_leaf_obligation;
+pub use merge::{assemble_closure, assemble_task, MERGED_PROOF_TOO_LARGE};
+pub use v4_glue::assemble_v4_glue_delivery;
+pub(super) use v4_leaf::assemble_frozen_leaf;
+pub use v4_leaf::assemble_v4_lean_delivery;
+
+pub(crate) use pm_domain::MAX_TASK_SOURCE_BYTES as MAX_MERGED_SOURCE_BYTES;
 
 /// Assembled Lean 4 source file, frozen theorem signature, effective imports,
 /// server-authorized allowed imports, and SHA-256 digest bound to
@@ -333,7 +339,7 @@ fn import_permitted(name: &str, allowed: &BTreeSet<String>) -> bool {
             && name.starts_with("ResearchSupport.GRHSource."))
 }
 
-fn validate_imports_against_allowlist(
+pub(super) fn validate_imports_against_allowlist(
     effective_imports: &BTreeSet<String>,
     allowed_imports: &BTreeSet<String>,
 ) -> Result<(), DomainError> {
@@ -357,20 +363,11 @@ pub fn is_mathlib_only_imports(imports: &BTreeSet<String>) -> bool {
         .all(|name| name == "Mathlib" || name.starts_with("Mathlib."))
 }
 
-/// Assembles a standalone Lean 4 leaf verification file for an MCP
-/// `submit_proof` / `verify_draft` request.
-pub fn assemble_leaf_obligation(
+/// Resolve both sets identically for leaf assembly and the planner's node preview.
+pub(super) fn leaf_imports(
     ctx: &LeafVerificationContext,
-    proof_body: &str,
-    helpers: &str,
     submitted_imports: Option<&[String]>,
-) -> Result<AssembledLeanLeaf, DomainError> {
-    check_scoped_fragment(proof_body, "proof_body", false)?;
-    check_scoped_fragment(helpers, "helpers", true)?;
-    if !ctx.shared_prelude.trim().is_empty() {
-        check_scoped_fragment(&ctx.shared_prelude, "shared_prelude", true)?;
-    }
-
+) -> Result<(BTreeSet<String>, BTreeSet<String>), DomainError> {
     // Build authoritative server-side allowlist strictly from DB state
     // (never trusting prover-submitted `submitted_imports`).
     let mut raw_allowed = Vec::new();
@@ -399,347 +396,7 @@ pub fn assemble_leaf_obligation(
         validate_module_names(&raw_effective)?.into_iter().collect();
     validate_imports_against_allowlist(&effective_imports, &allowed_imports)?;
 
-    let mut source = import_header(&effective_imports);
-    if !ctx.shared_prelude.trim().is_empty() {
-        let clean_prelude = normalize_sublemma_hygiene(&ctx.shared_prelude);
-        source.push_str("section\nnamespace ProofMesh.Shared\n");
-        source.push_str(&clean_prelude);
-        if !clean_prelude.ends_with('\n') {
-            source.push('\n');
-        }
-        source.push_str("end ProofMesh.Shared\nend\n");
-    }
-
-    let normalized_stmt = normalize_statement(&ctx.statement, "node statement")?;
-    let parsed_theorem =
-        if normalized_stmt.starts_with("theorem ") {
-            Some(parse_theorem_statement(&normalized_stmt).ok_or_else(|| {
-                DomainError::BadRequest("invalid theorem statement syntax".into())
-            })?)
-        } else {
-            None
-        };
-
-    // `pm-executor::scope::resolve` accepts `theorem goal` inside
-    // `namespace ProofMesh.Node_*` and accepts any named `theorem <name>`
-    // inside a bare `section ... end` (without namespace).
-    let use_root_section =
-        ctx.deps.is_empty() && parsed_theorem.as_ref().is_some_and(|t| t.name != "goal");
-
-    let ns = format!("ProofMesh.Node_{}", sanitize_node_namespace(&ctx.node_id));
-    if use_root_section {
-        source.push_str("section\n");
-    } else {
-        source.push_str("section\nnamespace ");
-        source.push_str(&ns);
-        source.push('\n');
-    }
-
-    let mut seen_dep_ids = BTreeSet::new();
-    let mut used_binders = BTreeSet::new();
-    let mut dep_entries: Vec<(String, String)> = Vec::with_capacity(ctx.deps.len());
-    for dep in &ctx.deps {
-        if !seen_dep_ids.insert(dep.node_id.as_str()) {
-            return Err(DomainError::BadRequest(
-                "duplicate dependency hypothesis name".into(),
-            ));
-        }
-        let dep_type = glue_child_proposition_type(&dep.statement)?;
-        let binder = sanitize_lean_binder(&dep.node_id, &mut used_binders);
-        source.push_str("example : Prop := ");
-        source.push_str(&dep_type);
-        source.push('\n');
-        dep_entries.push((binder, dep_type));
-    }
-
-    let (theorem_name, signature, explicit_prop_type) = if use_root_section {
-        let parsed = parsed_theorem.as_ref().expect("checked above");
-        (
-            parsed.name.to_owned(),
-            normalized_stmt.clone(),
-            parsed.type_expr(),
-        )
-    } else if ctx.deps.is_empty() {
-        if let Some(parsed) = &parsed_theorem {
-            // `theorem goal ...` inside `ProofMesh.Node_*`
-            (
-                parsed.name.to_owned(),
-                normalized_stmt.clone(),
-                parsed.type_expr(),
-            )
-        } else {
-            let target = if normalized_stmt.contains('\n') || normalized_stmt.contains(":=") {
-                proposition_term(&normalized_stmt)
-            } else {
-                normalized_stmt.clone()
-            };
-            (
-                "goal".to_owned(),
-                format!("theorem goal : {target}"),
-                proposition_term(&normalized_stmt),
-            )
-        }
-    } else {
-        let mut binders = String::new();
-        for (binder, dep_type) in &dep_entries {
-            binders.push_str(&format!(" ({binder} : {dep_type})"));
-        }
-        let target_type = match &parsed_theorem {
-            Some(parsed) => parsed.type_expr(),
-            None if normalized_stmt.contains('\n') || normalized_stmt.contains(":=") => {
-                proposition_term(&normalized_stmt)
-            }
-            None => normalized_stmt.clone(),
-        };
-        let prop_term = match &parsed_theorem {
-            Some(parsed) => parsed.type_expr(),
-            None => proposition_term(&normalized_stmt),
-        };
-        (
-            "goal".to_owned(),
-            format!("theorem goal{binders} : {target_type}"),
-            prop_term,
-        )
-    };
-
-    let has_helpers = !helpers.trim().is_empty();
-    let contract_name = if use_root_section {
-        "proofMeshRootFrozenContract"
-    } else {
-        "proofMeshFrozenType"
-    };
-    if has_helpers {
-        if use_root_section && helper_declares_reserved_local(helpers, "goal") {
-            return Err(DomainError::BadRequest(
-                "helpers must not declare `goal` on a root leaf because whole-task merge reserves `theorem goal` inside the node namespace".into(),
-            ));
-        }
-        if helper_declares_reserved_local(helpers, "pmResult") {
-            return Err(DomainError::BadRequest(
-                "helpers must not declare `pmResult` because whole-task merge reserves `theorem pmResult` when the root theorem is named `goal`".into(),
-            ));
-        }
-        let mut contract_parts: Vec<String> = dep_entries.into_iter().map(|(_, ty)| ty).collect();
-        contract_parts.push(explicit_prop_type);
-        let contract = contract_parts.join(" → ");
-        source.push_str(&frozen_contract(contract_name, &contract));
-        source.push_str("section ProofMeshHelpers\n");
-        let clean_helpers = normalize_sublemma_hygiene(helpers);
-        source.push_str(&clean_helpers);
-        if !clean_helpers.ends_with('\n') {
-            source.push('\n');
-        }
-    }
-
-    source.push_str(&signature);
-    source.push_str(" :=\n");
-    let clean_body = normalize_sublemma_hygiene(proof_body);
-    source.push_str(&indent_lines(&clean_body, "  "));
-    if !source.ends_with('\n') {
-        source.push('\n');
-    }
-
-    if has_helpers {
-        source.push_str("end ProofMeshHelpers\nexample : ");
-        source.push_str(contract_name);
-        source.push_str(" := @");
-        source.push_str(&theorem_name);
-        source.push('\n');
-    }
-
-    if use_root_section {
-        source.push_str("end\n");
-    } else {
-        source.push_str("end ");
-        source.push_str(&ns);
-        source.push_str("\nend\n");
-    }
-
-    if source.len() > MAX_MERGED_SOURCE_BYTES {
-        return Err(DomainError::BadRequest(format!(
-            "assembled Lean obligation ({} bytes) exceeds 2 MiB merge limit ({MAX_MERGED_SOURCE_BYTES} bytes); shorten proof_body/helpers or decompose further",
-            source.len()
-        )));
-    }
-    let content_sha256 = hex::encode(Sha256::digest(source.as_bytes()));
-    Ok(AssembledLeanLeaf {
-        source,
-        signature,
-        effective_imports,
-        allowed_imports,
-        content_sha256,
-    })
-}
-
-fn helper_declares_reserved_local(helpers: &str, reserved: &str) -> bool {
-    let Ok(visible) = mask_lean_comments_and_strings(helpers) else {
-        return true;
-    };
-    let mut words = visible
-        .split(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '.' | '\'' | '«' | '»'))
-        .filter(|w| !w.is_empty())
-        .peekable();
-    while let Some(word) = words.next() {
-        if matches!(
-            word,
-            "theorem"
-                | "lemma"
-                | "def"
-                | "abbrev"
-                | "structure"
-                | "inductive"
-                | "coinductive"
-                | "class"
-                | "opaque"
-                | "axiom"
-                | "constant"
-                | "alias"
-        ) {
-            if let Some(&next) = words.peek() {
-                let normalized: Vec<&str> = next
-                    .trim_end_matches('.')
-                    .split('.')
-                    .map(|seg| seg.trim_matches(['«', '»']))
-                    .filter(|seg| !seg.is_empty())
-                    .collect();
-                let stripped = match normalized.first().copied() {
-                    Some("_root_") => &normalized[1..],
-                    _ => &normalized[..],
-                };
-                if stripped == [reserved] {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-/// Assembles a standalone Lean 4 decomposition glue verification file for an
-/// MCP `submit_skeleton` / `submit_refinement` (`decompose_node`) request.
-///
-/// Binds parent `depends_on` prerequisites, referenced `shared_child_ids`,
-/// and newly proposed `children` as `Prop` hypotheses before the parent
-/// theorem statement so the trusted external verifier checks that the glue
-/// proves the parent strictly from those hypotheses without `sorry`.
-pub fn assemble_glue_obligation(
-    ctx: &DecompositionVerificationContext,
-    children: &[ChildNodeSpec],
-    glue_proof: &str,
-    glue_helpers: &str,
-    submitted_imports: Option<&[String]>,
-) -> Result<AssembledLeanLeaf, DomainError> {
-    if children.is_empty() && ctx.shared_children.is_empty() {
-        return Err(DomainError::BadRequest(
-            "decomposition requires at least one child or shared child".into(),
-        ));
-    }
-
-    // Build authoritative server-side allowlist strictly from DB state
-    // (never expanding it from caller-submitted `submitted_imports` or
-    // `children[*].imports`).
-    let mut raw_allowed = Vec::new();
-    raw_allowed.extend(ctx.leaf.allowed_imports.iter().cloned());
-    raw_allowed.extend(ctx.leaf.task_imports.iter().cloned());
-    raw_allowed.extend(ctx.leaf.node_imports.iter().cloned());
-    for dep in &ctx.leaf.deps {
-        raw_allowed.extend(dep.imports.iter().cloned());
-    }
-    for shared in &ctx.shared_children {
-        raw_allowed.extend(shared.imports.iter().cloned());
-    }
-    let mut allowed_imports: BTreeSet<String> =
-        validate_module_names(&raw_allowed)?.into_iter().collect();
-    if allowed_imports.is_empty() {
-        allowed_imports.insert("Mathlib".into());
-    }
-
-    // Inherit parent/task imports, then union explicit caller imports and
-    // child/shared/dependency imports, validating everything against the
-    // server-side allowlist.
-    let mut raw_effective: Vec<String> = if !ctx.leaf.node_imports.is_empty() {
-        ctx.leaf.node_imports.clone()
-    } else {
-        ctx.leaf.task_imports.clone()
-    };
-    if let Some(extra) = submitted_imports {
-        raw_effective.extend(extra.iter().cloned());
-    }
-    for dep in &ctx.leaf.deps {
-        raw_effective.extend(dep.imports.iter().cloned());
-    }
-    for shared in &ctx.shared_children {
-        raw_effective.extend(shared.imports.iter().cloned());
-    }
-
-    let mut glue_deps: Vec<LeafDependencyStatement> =
-        Vec::with_capacity(ctx.leaf.deps.len() + ctx.shared_children.len() + children.len());
-    let mut seen_existing = BTreeSet::new();
-    let mut seen_binders: std::collections::BTreeMap<String, String> =
-        std::collections::BTreeMap::new();
-    let mut register_binder = |node_id: &str| -> Result<(), DomainError> {
-        let binder = normalize_lean_binder_base(node_id);
-        if let Some(prev) = seen_binders.get(&binder) {
-            if prev != node_id {
-                return Err(DomainError::Conflict(format!(
-                    "Lean glue binder collision: {prev:?} and {node_id:?} both map to `{binder}`"
-                )));
-            }
-        } else {
-            seen_binders.insert(binder, node_id.to_string());
-        }
-        Ok(())
-    };
-    for dep in &ctx.leaf.deps {
-        if seen_existing.insert(dep.node_id.clone()) {
-            register_binder(&dep.node_id)?;
-            glue_deps.push(dep.clone());
-        }
-    }
-    // A node may legally be both a parent prerequisite and a shared child; bind
-    // it once in first-seen order without duplicating the Lean binder.
-    for shared in &ctx.shared_children {
-        if seen_existing.insert(shared.node_id.clone()) {
-            register_binder(&shared.node_id)?;
-            glue_deps.push(shared.clone());
-        }
-    }
-
-    let mut seen_children = BTreeSet::new();
-    for child in children {
-        if pm_domain::validate_entity_id("child node_id", &child.node_id)? != child.node_id {
-            return Err(DomainError::BadRequest("invalid child node_id".into()));
-        }
-        if child.node_id == ctx.leaf.node_id
-            || seen_existing.contains(&child.node_id)
-            || !seen_children.insert(child.node_id.clone())
-        {
-            return Err(DomainError::Conflict("duplicate or shadowed child".into()));
-        }
-        register_binder(&child.node_id)?;
-        check_scoped_fragment(&child.statement, "child statement", false)?;
-        check_child_statement_attributes(&child.statement, "child statement")?;
-        let child_imports: BTreeSet<String> =
-            validate_module_names(&child.imports)?.into_iter().collect();
-        validate_imports_against_allowlist(&child_imports, &allowed_imports)?;
-        raw_effective.extend(child_imports);
-        glue_deps.push(LeafDependencyStatement {
-            node_id: child.node_id.clone(),
-            statement: child.statement.clone(),
-            // Keep child imports empty here so `assemble_leaf_obligation`
-            // derives `allowed_imports` strictly from DB state.
-            imports: Vec::new(),
-        });
-    }
-
-    let effective_imports: BTreeSet<String> =
-        validate_module_names(&raw_effective)?.into_iter().collect();
-    validate_imports_against_allowlist(&effective_imports, &allowed_imports)?;
-    let effective_list: Vec<String> = effective_imports.iter().cloned().collect();
-
-    let mut glue_ctx = ctx.leaf.clone();
-    glue_ctx.deps = glue_deps;
-    assemble_leaf_obligation(&glue_ctx, glue_proof, glue_helpers, Some(&effective_list))
+    Ok((effective_imports, allowed_imports))
 }
 
 pub(super) fn spec_string_array(spec: &Value, key: &str) -> Vec<String> {
@@ -753,120 +410,6 @@ pub(super) fn spec_string_array(spec: &Value, key: &str) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
-}
-
-/// Assembles a Lean 4 verification file from a v4 project `leaf_proof` delivery,
-/// strictly anchoring BOTH the frozen theorem statement and the import allowlist
-/// to authoritative `pm_work_items.spec` (NEVER trusting author-submitted
-/// `frozen_statement` or author-expanded `allowed_imports`).
-///
-/// Returns `Ok(None)` when the delivery is not an executable `leaf_proof` or
-/// the work item's `spec` does not declare a frozen Lean statement.
-pub fn assemble_v4_lean_delivery(
-    work_id: &str,
-    delivery_kind: &str,
-    work_spec: &Value,
-    content: &str,
-) -> Result<Option<AssembledLeanLeaf>, DomainError> {
-    if delivery_kind != "leaf_proof" {
-        return Ok(None);
-    }
-    assemble_frozen_leaf(work_id, work_spec, content)
-}
-
-/// Specialized manifest kinds can request separate evidence for this same
-/// leaf format. Their delivery kind is never treated as a primary L1 proof.
-pub(super) fn assemble_frozen_leaf(
-    work_id: &str,
-    work_spec: &Value,
-    content: &str,
-) -> Result<Option<AssembledLeanLeaf>, DomainError> {
-    let Some(authoritative_raw) = work_spec
-        .get("frozen_statement")
-        .or_else(|| work_spec.get("statement"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return Ok(None);
-    };
-    let Value::Object(map) = serde_json::from_str::<Value>(content).map_err(|_| {
-        DomainError::BadRequest("v4 leaf_proof delivery must be a JSON object".into())
-    })?
-    else {
-        return Ok(None);
-    };
-
-    let authoritative_stmt = normalize_statement(authoritative_raw, "work spec statement")?;
-
-    // If the delivery echoes `frozen_statement`, require exact match against
-    // the authoritative work spec (reject forged statements fail-closed).
-    if let Some(claimed_raw) = map
-        .get("frozen_statement")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let claimed = normalize_statement(claimed_raw, "delivery frozen_statement")?;
-        if claimed != authoritative_stmt {
-            return Err(DomainError::BadRequest(
-                "delivery frozen_statement does not match work spec".into(),
-            ));
-        }
-    }
-
-    let Some(proof_body) = map
-        .get("proof_body")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-    else {
-        return Ok(None);
-    };
-    let helpers = map.get("helpers").and_then(Value::as_str).unwrap_or("");
-
-    // Authoritative allowlist comes ONLY from `work_spec` (never author `content`).
-    let mut raw_allowed = spec_string_array(work_spec, "allowed_imports");
-    raw_allowed.extend(spec_string_array(work_spec, "imports"));
-    let allowed_imports = validate_module_names(&raw_allowed)?;
-
-    let submitted_imports: Option<Vec<String>> =
-        map.get("imports").and_then(Value::as_array).map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .map(ToOwned::to_owned)
-                .collect()
-        });
-    let spec_imports = spec_string_array(work_spec, "imports");
-    let shared_prelude = work_spec
-        .get("shared_prelude")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
-
-    let ctx = LeafVerificationContext {
-        node_id: work_id.to_owned(),
-        task_id: String::new(),
-        node_version: 1,
-        lease_epoch: 1,
-        status: "LEASED".into(),
-        claimed_by: None,
-        lease_expires_at: None,
-        model_id: String::new(),
-        max_verify_attempts: None,
-        verify_attempts_used: 0,
-        session_deadline_at: None,
-        statement: authoritative_stmt,
-        node_imports: spec_imports.clone(),
-        task_imports: spec_imports,
-        allowed_imports,
-        shared_prelude,
-        module_name: String::new(),
-        backend: "lean".into(),
-        deps: vec![],
-    };
-
-    assemble_leaf_obligation(&ctx, proof_body, helpers, submitted_imports.as_deref()).map(Some)
 }
 
 #[cfg(test)]

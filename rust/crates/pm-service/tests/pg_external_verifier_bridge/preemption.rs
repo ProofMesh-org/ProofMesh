@@ -1,7 +1,18 @@
 //! Exercise the MCP tier resolver and real final-proof reservation together.
 use super::*;
+use pm_service::live::{tiers::TierConfig, LiveService};
 
-fn service(r: &BridgeRig) -> McpService<PgRepositories> {
+async fn catalog(r: &BridgeRig) -> TierConfig {
+    let snapshot = r
+        .repo
+        .init_model_tiers(&[], &Default::default())
+        .await
+        .unwrap();
+    TierConfig::new(snapshot)
+}
+
+async fn service(r: &BridgeRig) -> McpService<PgRepositories> {
+    let live = LiveService::new((), (), &Default::default(), catalog(r).await);
     McpService::new(
         r.repo.clone(),
         McpConfig {
@@ -9,6 +20,7 @@ fn service(r: &BridgeRig) -> McpService<PgRepositories> {
             lease_preemption_hold_threshold_seconds: 10.,
             lease_preemption_grace_seconds: 20.,
             lease_preemption_claim_window_seconds: 30.,
+            model_tiers: live.model_tier_catalog(),
             release_after_submit: true,
             max_active_leases_per_member: Some(1),
             ..Default::default()
@@ -38,7 +50,7 @@ async fn mcp_rechecks_tiers_pauses_and_writes_execution_attribution_and_budgets(
         .execute(db)
         .await
         .unwrap();
-    let s = service(&r);
+    let s = service(&r).await;
     let ada = prover_session("Ada", "1");
     let bob = prover_session("Bob", "1");
     let original = json!({"node_id":"n","model_id":"claude-opus-5-5","model_family":"anthropic","harness":"cli","harness_version":"1"});
@@ -52,11 +64,11 @@ async fn mcp_rechecks_tiers_pauses_and_writes_execution_attribution_and_budgets(
         "{denied}"
     );
     // A member-specific downgrade must win even for a catalog S model.
-    let tiers = pm_service::live::tiers::TierConfig {
+    let tiers = TierConfig {
         member_tier_overrides: [("Bob".into(), vec![(HIGH.into(), "B".into())])].into(),
-        ..Default::default()
+        ..catalog(&r).await
     };
-    let live = pm_service::live::LiveService::new((), (), &Default::default(), tiers);
+    let live = LiveService::new((), (), &Default::default(), tiers);
     let downgraded = McpService::new(
         r.repo.clone(),
         McpConfig {
@@ -133,7 +145,7 @@ async fn mcp_low_tiers_need_current_skeleton_evidence_in_both_phases() {
     r.task("t").await;
     r.open_node("t", "n").await;
     r.claim("n", "Ada:1", "Ada", T0, 900.).await;
-    let s = service(&r);
+    let s = service(&r).await;
     let bob = prover_session("Bob", "1");
     let call = async |action: &str, model: &str, t: f64| {
         mcp_call_tool(&s, &bob, "manage_lease", preempt(action, model), T0 + t).await
@@ -171,7 +183,7 @@ async fn mcp_final_proof_lock_survives_preemption_and_early_quota_release() {
     r.task("t").await;
     r.open_node("t", "n").await;
     r.claim("n", "Ada:1", "Ada", T0, 900.).await;
-    let s = service(&r);
+    let s = service(&r).await;
     let ada = prover_session("Ada", "1");
     let bob = prover_session("Bob", "1");
     assert_tool_ok_json(

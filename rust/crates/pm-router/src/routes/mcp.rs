@@ -8,7 +8,7 @@ use axum::response::{IntoResponse, Response};
 use pm_domain::{CheckpointEvent, CheckpointOutcome, CHECKPOINT_TARGET, HOST_VERSION};
 use pm_service::mcp::McpOutcome;
 use serde_json::{json, Value};
-use std::time::Instant;
+use tokio::time::Instant;
 
 use crate::error::ApiError;
 use crate::extract::{credentials, now_seconds};
@@ -195,6 +195,9 @@ pub async fn mcp_handler(State(state): State<AppState>, request: Request) -> Res
             return response;
         }
     }
+    // Charge authentication, body reads and preflight before the service starts
+    // its own dispatch timer. Job reads can also recover a lost acknowledgement.
+    let now = now + started.elapsed().as_secs_f64();
     let response = match mcp.dispatch_mcp(&session, &message, now).await {
         McpOutcome::NotificationAccepted => {
             if tracing::enabled!(target: CHECKPOINT_TARGET, tracing::Level::INFO) {
@@ -277,6 +280,7 @@ pub async fn enqueue_verification_job(State(state): State<AppState>, request: Re
     if let Err(err) = super::github::same_origin(&state, &request) {
         return err.into_response();
     }
+    let started = Instant::now();
     let now = now_seconds();
     let mcp = match require_mcp_service(&state) {
         Ok(svc) => svc,
@@ -302,6 +306,7 @@ pub async fn enqueue_verification_job(State(state): State<AppState>, request: Re
         Err(_) => return ApiError::bad_request("invalid JSON body").into_response(),
     };
 
+    let now = now + started.elapsed().as_secs_f64();
     match mcp.enqueue_verification_job(&session, &payload, now).await {
         Ok(job) => {
             let mut response = json_response(&job);
@@ -324,6 +329,7 @@ pub async fn get_verification_job(
     Path(job_id): Path<String>,
     request: Request,
 ) -> Response {
+    let started = Instant::now();
     let now = now_seconds();
     let mcp = match require_mcp_service(&state) {
         Ok(svc) => svc,
@@ -339,6 +345,7 @@ pub async fn get_verification_job(
     if !is_valid_verification_job_id(&job_id) {
         return ApiError::not_found("not found").into_response();
     }
+    let now = now + started.elapsed().as_secs_f64();
     match mcp.get_verification_job(&session, &job_id, now).await {
         Ok(job) => json_response(&job),
         Err(err) => ApiError::from(err).into_response(),

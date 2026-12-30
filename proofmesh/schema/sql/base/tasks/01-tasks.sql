@@ -3,6 +3,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     imports TEXT NOT NULL, backend TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'ACTIVE',
     merged_source TEXT, merge_error TEXT, merge_version INTEGER NOT NULL DEFAULT 0,
     merge_mode TEXT NOT NULL DEFAULT 'single_file' CHECK(merge_mode IN ('single_file','multi_file')),
+    single_file_recovery BOOLEAN NOT NULL DEFAULT FALSE
+        CHECK (NOT single_file_recovery OR merge_mode = 'single_file'),
     merged_manifest_json TEXT,
     allowed_imports TEXT NOT NULL DEFAULT '[]', trusted_module_versions TEXT NOT NULL DEFAULT '{}',
     shared_prelude TEXT NOT NULL DEFAULT '', overlay_pins TEXT NOT NULL DEFAULT '{}',

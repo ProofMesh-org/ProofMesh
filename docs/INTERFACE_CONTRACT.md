@@ -122,9 +122,14 @@ Rust `pm-host` 原生处理 GitHub 网页登录与账号路由。启用需 Postg
 
 #### 4.8 轻量读取（#1401）
 
-客户端按 Bootstrap 能力选择请求，缺少标志时沿用旧读取方式。新视图沿用原路由鉴权，单独传入各自的 `view` 参数。重复或混用筛选参数返回 HTTP 400。
+客户端按 Bootstrap 能力选择请求，缺少标志时沿用旧读取方式。新视图沿用原路由鉴权，每次只能选择一个 `view`。重复参数或该视图不支持的筛选参数返回 HTTP 400。
 
 - `task_switcher` 为真时，`GET /api/tasks?view=switcher` 按 `task_id` 排序，只返回未筛选目录的 `task_id` 和 `module_name` 数组项。完整目录的管理、可领取筛选保持原样。
+- `task_catalog_pages` 为真时，`GET /api/tasks?view=catalog&page=1&limit=10` 返回 `{"items":[],"page":1,"limit":10,"total":0,"has_more":false}`。每项字段与完整目录一致。省略 `view` 的旧请求仍返回数组。页码从 1 开始，默认每页 10 项，可选 1–100 项。越界页返回空数组和实际筛选总数。
+  - 先按原有 `managed_only=true` 权限范围选题（仅 planner/admin），再合并筛选条件，最后分页。支持原有 `ready_only=true`，以及工作台的 `attention=1`、`leased=1` 和 `status`（`ALL`、`ACTIVE`、`MERGED`、`MERGE_FAILED`、`ARCHIVED`、`NEEDS_REPLAN`、`PENDING_PROPOSALS`）。最后两项按节点和待审提案计数判断。
+  - `q` 最多 512 字节，去除首尾空白后对任务 ID、模块名、负责人、标签和可解性标签做不区分大小写的字面子串匹配。可解性依赖运行中的导入环境，包含此类筛选时需要在切页前计算候选项。
+  - 默认沿用工作台 `sort=recent` 的原目录顺序（`task_id` 升序）。`sort=leased-asc` 和 `sort=leased-desc` 按有效租约数排序，同值按 `task_id` 升序。单次请求内总数和条目共用数据库快照。跨请求数据变动可能改变页边界，筛选或排序变化时应回到第一页。私有 ETag 区分身份、角色、完整请求参数和返回内容。
+- `GET /api/leaderboard` 每次鉴权后按 PostgreSQL 可见快照、当前在线成员、在线窗口和模型分级配置校验缓存。快照变更后重新计算，其他表的写入也可能导致未命中。数据库读取失败时不回退到过期积分。
 - `task_editor_index` 和 `task_tree_pages` 为真时，`GET /api/tasks/{task_id}/tree?view=editor` 返回 `task_id`、`server_time` 和未剪枝节点的 `nodes` 数组，按权限附带 `pending_proposals`。节点包含 ID、版本、有效状态和必要时的暂停标志。仅有效租约附带租约字段和当前身份匹配结果。草稿页另取选中节点的详情并核对版本。
 - `live_task_status_counts` 为真时，`GET /api/cluster/live?omit=tasks_summary,leaderboards` 仍在 `outcomes.task_status_counts` 返回按当前状态分组的任务数。已有 `tasks_merged` 的统计口径保持不变。仅在任务进度页请求逐题列表。
 
@@ -185,8 +190,8 @@ JSON-RPC `-32003`，绝不放宽权限）。
   - `task_notes`：`action` 为 `list` / `post`（对应 `list_notes` / `post_note`；`kind="planner_broadcast"` 仍需 Planner+）。
   - `notices`：`action` 为 `list` / `ack`（对应 `list_global_notices` / `acknowledge_global_notice`）。
   - `replan_node`：`action` 为 `propose` / `list`（Prover+，对应 `propose_replan` / `list_replan_proposals`）或 `execute`（仅 Planner+；省略 `action` 默认按 `execute` 分发以兼容旧 Planner 调用，Prover/Instance 省略 `action` 或传 `execute` 一律返回 `-32003`）。
-    - 直接重开节点时建议同时传入 `operation_id` 和 `expected_version`，例如 `{"action":"execute","node_id":"leaf","operation_id":"reset-1","expected_version":1}`。两项均可选，仅适用于不带分解内容的重开。省略两项时保留旧行为，每次调用都会尝试重开。
-    - `operation_id` 格式为 `^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`，按当前 Planner 成员和目标节点区分，未绑定成员的 Host 使用单独的共享作用域。若响应丢失，使用原编号和相同参数重试。服务端复核任务权限后返回首次成功的版本、状态和时间，即使节点已被重新领取也不会再次扣额或释放租约。同一编号更改或增删预期版本会返回冲突。
+    - 直接重开和结构化重规划均建议传入 `operation_id` 和 `expected_version`，例如 `{"action":"execute","node_id":"root","operation_id":"plan-1","expected_version":1,"keep_children":["kept"],"glue_proof":"by exact kept"}`。两项均可选，省略两项时每次调用都会尝试执行。
+    - `operation_id` 格式为 `^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`，按当前 Planner 成员和目标节点区分，未绑定成员的 Host 使用单独的共享作用域。若响应丢失，使用原编号和相同参数重试。服务端复核任务权限后返回首次成功的版本、状态和时间，不会重新送验、扣额、剪枝或释放新租约。同一编号更改分解内容、切换重开与结构化执行或更改、增删预期版本均会返回冲突。
     - `expected_version` 为正整数，最大值为 2147483647。新操作必须与节点当前版本一致，否则返回冲突。主动再次重开时请使用新的操作编号和当前版本。单独传版本可防止过期写入，只有传入操作编号才能重放成功回执。
 - **Planner 控制（2，仅 Planner / Admin）**：
   - `manage_task`：`action` 为 `create` / `update_policy`（对应 `create_task` / `update_task_policy`）。
@@ -231,7 +236,18 @@ Planner 和管理员可用下面两组 `inspect_task` 参数查询容量。指�
   若还须保留其他直接分支，先调整 `keep_children`，此时不报替换总量。
 - 传入新拼接的 UTF-8 字节数后，`projection.stored_after_bytes` 等于已有用量减去可替换部分，再加目标声明、
   新拼接和辅助代码。`projected_bytes` 还包含新子节点声明的总字节数。未传的辅助代码和新声明按 0 算。
-  `fits_single_file_budget` 只比较该值和单文件限额。预览不验证新依赖、授权或 Lean，不预留空间，也不触发重规划。
+  `fits_single_file_budget` 只比较该值和单文件限额。`replan_budget_allowed` 表示按本次投影能否通过重规划容量检查。
+  预览不验证新依赖、授权或 Lean，不预留空间，也不触发重规划。
+
+Lean 重规划以实际片段用量为准。当前用量不超过 2,097,152 B 时，预计用量也必须在此限额内。
+已经超限时，每次重规划必须严格减少字节数。例如 2,200,000 → 2,140,000 → 2,080,000 B 可分两步执行。
+等量或增量替换会返回 `REPLAN_SOURCE_BUDGET_EXCEEDED`，附 `current_bytes`、`projected_bytes`、`limit_bytes`。
+预检、作业预留和写入都会复核，写入时在任务锁内重新计算。重置节点也须满足该规则。
+结构化重规划成功后可查看 `replan_budget`。新建的 OPEN 节点声明计入本次投影，尚未计入已存片段。
+
+超限任务执行重规划后，`merge_capacity.single_file_recovery=true`，暂停自动切换到多文件核验。
+片段用量回到限额内后即可按正常预算继续重规划。最终单文件仍须满足 UTF-8 源码上限并通过完整核验，
+成功后才退出恢复状态。
 
 ### 3.2 旧 MCP 工具别名退役（#1195）
 
@@ -269,6 +285,10 @@ Planner 和管理员可用下面两组 `inspect_task` 参数查询容量。指�
 
 对同时存在 HTTP 与 MCP 入口的**证明交付/验证作业**用例，两协议仅负责身份提取与线格式编解码，统一调用 `pm-service::mcp` 的强类型服务（不因对称性为单入口用例新增接口）：
 
+- **Lean 叶节点导入**。省略 `imports` 或传 `null` 时，Host 优先采用非空节点导入，否则继承任务导入。显式数组替换这个基础集合，`[]` 表示只用隐式 Init 作为基础。两种方式都保留依赖节点的导入，按服务端许可校验后去重排序。
+  - `submit_proof` 的草稿、正式提交和对应 HTTP 入队响应在直接导入 `Mathlib` 时附带 `import_hint`。Planner 也可用 `inspect_task(view="summary", task_id=…, node_id=…)` 查看单个叶节点的默认导入提示，此时尚未分析待提交的证明和辅助声明。示例为 `{"broad_mathlib_root":true,"suggested_imports":["Mathlib.Data.Nat.Prime.Basic"],"hint":"…"}`。建议只引用上下文中已有的模块。依赖要求根模块或无法判定时省略 `suggested_imports`。建议未经 Lean 验证，先用草稿检查。
+  - 仅草稿（MCP `mode="draft"` 或 HTTP `operation="verify_draft"`）可在省略导入时显式传 `auto_narrow_init: true`。仅当继承的有效集合恰为 `["Mathlib"]`、无依赖、无共享前言或辅助声明、语句和证明都符合保守的 Init 词法检查时，Host 才用 `imports: []` 重新组装并计算源码摘要。此时响应包含 `import_hint.broad_mathlib_root=false` 和 `suggested_imports=[]`。未知语法保留原导入。草稿照常占用一次额度，失败不会自动换导入重试。
+  - 该选项默认为 `false`。启用时纳入请求摘要，重放返回原提示。更改选项或显式导入须使用新的提交标识。正式提交如需复用已验证的精简导入，请显式传相同的数组。草稿结果不能替代正式验证。
 - **交付入队与显式/隐式 `submission_id` 语义**：HTTP `POST /api/verification-jobs` 与 MCP `tools/call submit_proof`（含 `mode="draft"`）均解码为强类型 `ProofDeliveryCommand`，共同执行 `McpService::deliver_proof`。当未配置外部 `ProofMesh-Verifier` 时入队失败关闭（HTTP `503` / MCP `isError=true`）；配置了外部验证器时通过 `ExternalVerifierBridge` 入队 `external_verification_jobs`：
   - **显式提交**（同时传 `lease_epoch` 与 `submission_id`）：在校验活动租约前先按六元组键查既有作业，先执行归属权限检查（越权返回 HTTP `403` / MCP `-32003`），再校验 `request_digest`（内容变更返回 `409` / 冲突错误）；一致则直接对账并按既有作业状态幂等返回（含终态 `retryable=true` 失败，**不**自动换新 `submission_id`）。
   - **隐式提交**（省略 `submission_id`）首次使用 `auto_<digest[..24]>`。同一操作、成员、代理、节点和租约代次下，完整请求摘要相同的重发会复用在途作业或不可重试的终态结果。仅当原租约仍具备提交资格且上一次尝试以可重试基础设施故障（`!pending && !ok && retryable`）结束时，Host 才按首次作业编号和重试序号生成新的 `auto_<24hex>` 键。并发重发共享该键，只有成功预留新作业的请求会入队并计入草稿额度。
@@ -382,6 +402,8 @@ Refinement 的 `glue_proof` 按 Lean 局部名引用子题。把节点 ID 中的
 `GET /api/cluster/live` 的 `online.verifiers.capacity` 和 `GET /api/verifiers` 的 `capacity` 共用一套统计。按 `worker_id` 合并节点，再按明确支持的档位计数。`reported: true` 表示至少一个节点报告该能力，`workers` 只计在线、就绪且无待完成探测的节点。已报告但全离线时，`workers` 和 `free_slots` 均可为零。`reported: false` 表示没有该档位的可用遥测，兼容字段中的零不能用来判定缺机。部分上游不可达时只统计可见节点。
 
 `free_slots` 逐节点汇总。正式档位（包括归入 L1 的 `lean4:l1-glue`）读取 `available_trusted_slots`，草稿档位 L1_MATHLIB 读取 `available_draft_slots`。上游已扣除活跃租约，明确上报零时保留零。旧版缺少分项时使用同节点的 `available_slots`，再缺失时按 `max_concurrency - active_jobs` 估算。各项最低为零，且不超过节点的共享可用数和剩余物理槽位。例如双槽 L1 节点持有一份正式租约时，正式可用数为零，草稿仍可用一槽。
+
+`GET /api/verifiers` 在统一验证器提供完整统计时返回顶层 `queued_trusted_jobs` 和 `queued_draft_jobs`。两项之和等于 `jobs.QUEUED` 和 `queued.count`。上游缺少分类、数字矛盾或可信池未响应时省略分类。按去重后的在线节点分别汇总 `available_trusted_slots` 和 `available_draft_slots`，排除隔离、探测中或未准备好的节点。没有完整的节点容量数据时省略可用数。两类可用槽位可能重叠，不可相加。具体作业仍须满足信任、依赖和资源条件。
 
 优先采用 `effective_kinds`，再识别独立服务的 `capability`。共享草稿节点仅在缺少显式能力时按 L1 和 L1_MATHLIB 展示。单一 `lean4:module-build` 未区分构建档位，不推定 BUILD_L1 或 BUILD_L2。各档位可能共用同一节点和槽位，不能逐行累加。上游仅提供总排队数时，读取 `queued.count`，各行 `queue_reported: false`，`queued` 保留数字占位。能力统计不决定任务准入或调度。
 

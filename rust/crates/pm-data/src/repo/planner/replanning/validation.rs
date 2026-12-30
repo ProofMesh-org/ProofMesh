@@ -1,7 +1,7 @@
 //! Shared subtree discovery, ascending row locking, and child/dependency
 //! validation helpers for replan proposals and transactional replan applies.
 //!
-//! Global lock ordering: `nodes (node_id ASC)` -> `tasks` -> `replan_proposals`.
+//! Global lock ordering: `child ID keys (asc)` -> `nodes (node_id ASC)` -> `tasks` -> `replan_proposals`.
 
 use super::super::helpers::{decode_str_list, map_sqlx};
 use pm_domain::{ChildNodeSpec, DomainError};
@@ -66,6 +66,13 @@ pub(super) async fn discover_and_lock_replan_nodes(
     children: &[ChildNodeSpec],
     lock_mode: ReplanLockMode,
 ) -> Result<LockedReplanSubtree, DomainError> {
+    // Only applying a replan creates nodes. Take the same locks as refinement
+    // before acquiring any row locks, leaving proposal reads unaffected.
+    if matches!(lock_mode, ReplanLockMode::Update) {
+        crate::repo::nodes::lock_new_child_ids(db, children)
+            .await
+            .map_err(crate::DataError::into_domain)?;
+    }
     let subtree_ids: Vec<String> = sqlx::query_scalar(DISCOVER_SUBTREE_IDS)
         .bind(target_node_id)
         .fetch_all(&mut *db)

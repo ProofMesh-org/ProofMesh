@@ -56,7 +56,7 @@ pub(super) async fn request_preemption(
     let node = &target.node;
     let status: &str = node.try_get("status")?;
     let expires_at: Option<f64> = node.try_get("lease_expires_at")?;
-    if status != "LEASED" || !expires_at.is_some_and(|end| end > req.now) {
+    if status != "LEASED" || !expires_at.is_some_and(|end| end > target.checked_at) {
         return Err(DataError::Conflict(format!(
             "preemption requires an active LEASED node (status={status})"
         )));
@@ -79,10 +79,10 @@ pub(super) async fn request_preemption(
             "continuous lease start is unavailable for this lease".into(),
         ));
     };
-    if req.now - started_at < request.hold_threshold_seconds {
+    if target.checked_at - started_at < request.hold_threshold_seconds {
         return Err(DataError::Conflict(format!(
             "continuous lease hold threshold not reached; retry after {:.0} seconds",
-            (started_at + request.hold_threshold_seconds - req.now)
+            (started_at + request.hold_threshold_seconds - target.checked_at)
                 .max(0.0)
                 .ceil()
         )));
@@ -99,7 +99,7 @@ pub(super) async fn request_preemption(
                 OR original_member_key <> $5)",
     )
     .bind(&req.node_id)
-    .bind(req.now)
+    .bind(target.checked_at)
     .bind(node.try_get::<i32, _>("lease_epoch")?)
     .bind(&original_agent_id)
     .bind(original_member_key)
@@ -120,7 +120,7 @@ pub(super) async fn request_preemption(
         ));
     }
 
-    let grace_until = req.now + request.grace_seconds;
+    let grace_until = target.checked_at + request.grace_seconds;
     let claim_until = grace_until + request.claim_window_seconds;
     let request = sqlx::query(
         "INSERT INTO lease_preemption_requests(
@@ -138,7 +138,7 @@ pub(super) async fn request_preemption(
     .bind(&original_agent_id)
     .bind(&req.member_key)
     .bind(&req.agent_id)
-    .bind(req.now)
+    .bind(target.checked_at)
     .bind(grace_until)
     .bind(claim_until)
     .fetch_one(&mut *tx)
@@ -160,7 +160,7 @@ pub(super) async fn request_preemption(
     .bind(format!("request-{request_id}"))
     .bind(body)
     .bind(task_id)
-    .bind(req.now)
+    .bind(target.checked_at)
     .bind(claim_until)
     .bind(grace_until)
     .bind(&original_agent_id)
@@ -208,13 +208,13 @@ pub(super) async fn execute_preemption(
     };
     let grace_until: f64 = request.try_get("grace_until")?;
     let claim_until: f64 = request.try_get("claim_until")?;
-    if req.now > claim_until {
+    if target.checked_at > claim_until {
         sqlx::query(
             "UPDATE lease_preemption_requests SET status='EXPIRED', executed_at=$2
              WHERE request_id=$1",
         )
         .bind(request.try_get::<i64, _>("request_id")?)
-        .bind(req.now)
+        .bind(target.checked_at)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -235,14 +235,14 @@ pub(super) async fn execute_preemption(
         || node_epoch != original_epoch
         || node_holder.as_deref() != Some(original_holder.as_str())
         || node_member.as_deref() != Some(original_member.as_str())
-        || !node_expiry.is_some_and(|end| end > req.now)
+        || !node_expiry.is_some_and(|end| end > target.checked_at)
     {
         sqlx::query(
             "UPDATE lease_preemption_requests SET status='INVALIDATED', executed_at=$2
              WHERE request_id=$1",
         )
         .bind(request.try_get::<i64, _>("request_id")?)
-        .bind(req.now)
+        .bind(target.checked_at)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -250,10 +250,10 @@ pub(super) async fn execute_preemption(
             "preemption request invalid: original lease changed or ended (status={node_status})"
         )));
     }
-    if req.now < grace_until {
+    if target.checked_at < grace_until {
         return Err(DataError::Conflict(format!(
             "preemption grace period is active; retry after {:.0} seconds",
-            (grace_until - req.now).ceil()
+            (grace_until - target.checked_at).ceil()
         )));
     }
     let policy = claim::check_dispatch(repo, &mut tx, req, &target, eligible).await?;
@@ -263,13 +263,13 @@ pub(super) async fn execute_preemption(
              active_seconds=GREATEST(0.0, last_activity_at - started_at)
          WHERE node_id=$2 AND lease_epoch=$3 AND outcome='ACTIVE'",
     )
-    .bind(req.now)
+    .bind(target.checked_at)
     .bind(&req.node_id)
     .bind(original_epoch)
     .execute(&mut *tx)
     .await?;
 
-    let lease = claim::start_lease(&mut tx, req, node, &policy, Some(&original_member)).await?;
+    let lease = claim::start_lease(&mut tx, req, &target, &policy, Some(&original_member)).await?;
     let new_epoch = lease.lease_epoch;
     sqlx::query(
         "INSERT INTO node_contributor_changes(
@@ -281,7 +281,7 @@ pub(super) async fn execute_preemption(
     .bind(&req.member_key)
     .bind(&original_holder)
     .bind(&req.member_key)
-    .bind(req.now)
+    .bind(target.checked_at)
     .execute(&mut *tx)
     .await?;
     let request_id: i64 = request.try_get("request_id")?;
@@ -291,7 +291,7 @@ pub(super) async fn execute_preemption(
          WHERE request_id=$1",
     )
     .bind(request_id)
-    .bind(req.now)
+    .bind(target.checked_at)
     .bind(new_epoch)
     .execute(&mut *tx)
     .await?;

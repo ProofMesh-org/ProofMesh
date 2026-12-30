@@ -41,15 +41,16 @@ async fn checkpoint_cools_only_last_member_and_old_epoch_cannot_submit() {
         })
         .await
         .unwrap();
-    repo.save_checkpoint(&checkpoint(first.lease_epoch, 110.))
+    let saved = repo
+        .save_checkpoint(&checkpoint(first.lease_epoch, 110.))
         .await
         .unwrap();
-    let retry = claim_node_req("n", "Ada", "Ada:2", 110.25, false);
+    let retry = claim_node_req("n", "Ada", "Ada:2", saved.saved_at + 0.25, false);
     assert_eq!(
         repo.claim_node(&retry, &|_| false).await.unwrap_err(),
         DataError::ReclaimCooldown(300)
     );
-    let mut auto = claim_next_req(None, vec![], &["n"], "Ada", "Ada:2", 111.);
+    let mut auto = claim_next_req(None, vec![], &["n"], "Ada", "Ada:2", saved.saved_at + 1.25);
     assert_eq!(
         repo.claim_next_node(&auto).await.unwrap_err(),
         DataError::ReclaimCooldown(299)
@@ -305,10 +306,11 @@ async fn waiting_claim_observes_release_committed_behind_the_node_lock() {
     });
     wait_until_blocked_by(pool.pool(), writer_pid).await;
     blocker.commit().await.unwrap();
-    assert!(release.await.unwrap().released);
+    let saved = release.await.unwrap();
+    assert!(saved.released);
     assert_eq!(
         claim.await.unwrap().unwrap_err(),
-        DataError::ReclaimCooldown(59)
+        DataError::ReclaimCooldown((saved.saved_at + 60. - 111.).ceil() as u64)
     );
 
     let planner = claim_node_req("n", "Ada", "Ada:2", 112., true);

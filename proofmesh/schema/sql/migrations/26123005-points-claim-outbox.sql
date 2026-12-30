@@ -13,6 +13,7 @@ CREATE TABLE IF NOT EXISTS points_claim_outbox (
     attempts INTEGER NOT NULL DEFAULT 0,
     delivered_at TIMESTAMPTZ,
     decision JSONB,
+    wire_key_version SMALLINT NOT NULL DEFAULT 2 CHECK (wire_key_version = 2),
     UNIQUE (claim_type, task_id, node_id, node_version, source_leaf)
 );
 CREATE INDEX IF NOT EXISTS points_claim_outbox_pending

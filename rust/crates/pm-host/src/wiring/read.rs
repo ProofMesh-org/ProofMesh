@@ -1,3 +1,6 @@
+mod live;
+mod tasks;
+
 use super::*;
 
 #[async_trait]
@@ -6,6 +9,10 @@ where
     R: Clone + AuthRepository + TaskRepository + ClusterRepository + Send + Sync + 'static,
     S: SystemRepository + Send + Sync + 'static,
 {
+    fn redact_value(&self, value: &mut Value) {
+        self.registry.live.redact_value(value);
+    }
+
     fn runtime(&self) -> Result<RuntimeInfo, DomainError> {
         self.registry.live.runtime()
     }
@@ -71,20 +78,7 @@ where
         now: f64,
         online_window_seconds: f64,
     ) -> Result<Value, DomainError> {
-        let started = std::time::Instant::now();
-        let registry = Arc::clone(&self.registry);
-        let load = async move { registry.live.leaderboard(now, online_window_seconds).await };
-        let (payload, hit) = self
-            .leaderboard_cache
-            .get_or_load(online_window_seconds, load)
-            .await?;
-        emit_live_cache_checkpoint(
-            started,
-            hit,
-            self.leaderboard_cache.ttl.as_secs_f64(),
-            "leaderboard_cache",
-        );
-        Ok(payload)
+        self.cached_leaderboard(now, online_window_seconds).await
     }
 
     async fn cluster_verifiers(
@@ -108,110 +102,15 @@ where
         online_window_seconds: f64,
         sections: pm_service::live::LiveSections,
     ) -> Result<LiveResponse, DomainError> {
-        // Authorization MUST run before any cache or singleflight lookup so
-        // unauthenticated, forbidden, or instance-scoped credentials fail
-        // immediately without waiting on or reading another caller's flight.
-        let route = if public {
-            ReadRoute::PublicLive
-        } else {
-            ReadRoute::PrivateLive
-        };
-        if !auth.authenticated() && !self.registry.live.runtime()?.public_dashboard {
-            return Err(DomainError::Unauthorized("bearer token required".into()));
-        }
-        auth.authorize(route)?;
-
-        // Anonymous variants must never share a validator or a cached body.
-        let index = live_sections_index(sections);
-        let started = std::time::Instant::now();
-        if !auth.authenticated() {
-            let registry = Arc::clone(&self.registry);
-            let auth_owned = auth.clone();
-            let load = async move {
-                registry
-                    .live
-                    .cluster_live_sections(
-                        &auth_owned,
-                        now,
-                        public,
-                        host_started_at,
-                        online_window_seconds,
-                        sections,
-                    )
-                    .await
-            };
-            let cache = &self.public_live_cache[index];
-            let (snapshot, hit) = cache.get_or_load(load).await?;
-            emit_live_cache_checkpoint(started, hit, cache.ttl.as_secs_f64(), "public_cache");
-            return Ok(snapshot);
-        }
-
-        // Authenticated requests use singleflight coalescing with optional short
-        // TTL + bounded SWR, partitioned by sections, active tier digest, and
-        // privacy scope (#890).
-        let public_effective = public || auth.verifier_only();
-        let tier_snapshot = self.registry.live.tier_snapshot();
-        let scope = if public_effective {
-            PrivateScope::Public
-        } else if auth.is_host_admin() {
-            PrivateScope::Admin
-        } else if let Some(member_id) = auth.member_id.as_deref() {
-            if self
-                .member_overrides
-                .has_personal_override(&tier_snapshot, member_id)
-            {
-                PrivateScope::PersonalMember(member_id.to_owned())
-            } else {
-                PrivateScope::SharedMember
-            }
-        } else {
-            PrivateScope::SharedMember
-        };
-        // For `SharedMember` flights, project with a member-less, non-admin
-        // `AuthContext` (`prover`, never `planner` which is host-admin when
-        // `member_id` is `None`) so a concurrent `reload_model_tiers` adding a
-        // personal override for the flight leader mid-I/O can never leak that
-        // override into coalesced followers.
-        let load_auth = if matches!(scope, PrivateScope::SharedMember) {
-            AuthContext {
-                member_id: None,
-                roles: BTreeSet::from(["prover".to_string()]),
-                primary_role: Some("prover".to_string()),
-                ..Default::default()
-            }
-        } else {
-            auth.clone()
-        };
-        let registry = Arc::clone(&self.registry);
-        let load = async move {
-            registry
-                .live
-                .cluster_live_sections(
-                    &load_auth,
-                    now,
-                    public,
-                    host_started_at,
-                    online_window_seconds,
-                    sections,
-                )
-                .await
-        };
-        let key = LiveCoalesceKey {
-            sections_index: index as u8,
-            tier_digest: tier_snapshot.digest.clone(),
-            scope,
-            online_window_bits: online_window_seconds.to_bits(),
-            host_started_bits: host_started_at.map(f64::to_bits),
-        };
-        let (snapshot, hit) = self.live_coalescer.get_or_load(key, load).await?;
-        let ttl_secs = self.live_coalescer.ttl.as_secs_f64();
-        let mode = if ttl_secs > 0.0 {
-            "private_cache"
-        } else {
-            "singleflight"
-        };
-        emit_live_cache_checkpoint(started, hit, ttl_secs, mode);
-        Ok(snapshot)
+        self.cached_cluster_live(
+            auth,
+            now,
+            public,
+            host_started_at,
+            online_window_seconds,
+            sections,
+        )
+        .await
     }
 
     async fn site_notices(
@@ -257,53 +156,23 @@ where
         self.registry.workbench.task_switcher(auth, now).await
     }
 
+    async fn task_catalog(
+        &self,
+        auth: &AuthContext,
+        now: f64,
+        query: pm_domain::CatalogQuery,
+    ) -> Result<Value, DomainError> {
+        // The legacy singleflight key does not partition by page or directory filters.
+        self.registry.workbench.task_catalog(auth, now, query).await
+    }
+
     async fn list_tasks(
         &self,
         auth: &AuthContext,
         now: f64,
         query: TaskQuery,
     ) -> Result<Vec<Value>, DomainError> {
-        auth.authorize(ReadRoute::Tasks)?;
-        if query.managed_only && !auth.planner() {
-            return Err(DomainError::Forbidden("planner role required".into()));
-        }
-        let managed_member = if query.managed_only && !auth.roles.contains("admin") {
-            auth.member_id.clone()
-        } else {
-            None
-        };
-        let key = TasksCoalesceKey {
-            managed_member: managed_member.clone(),
-            ready_only: query.ready_only,
-        };
-        let shared_auth;
-        let (load_auth, load_query) = if managed_member.is_some() {
-            (auth, query)
-        } else {
-            shared_auth = AuthContext {
-                member_id: None,
-                roles: BTreeSet::from(["prover".to_string()]),
-                primary_role: Some("prover".to_string()),
-                ..Default::default()
-            };
-            (
-                &shared_auth,
-                TaskQuery {
-                    managed_only: false,
-                    ready_only: query.ready_only,
-                },
-            )
-        };
-        let (tasks, _) = self
-            .tasks_coalescer
-            .get_or_load(
-                key,
-                self.registry
-                    .workbench
-                    .list_tasks(load_auth, now, load_query),
-            )
-            .await?;
-        Ok(tasks)
+        self.coalesced_list_tasks(auth, now, query).await
     }
 
     async fn task_tree(
@@ -375,49 +244,7 @@ where
         now: f64,
         query: &pm_service::dispatch::DispatchQuery,
     ) -> Result<Value, DomainError> {
-        auth.authorize(ReadRoute::DispatchQueue)?;
-        let backend = self.registry.live.runtime()?.backend;
-        let tier_snapshot = self.registry.live.tier_snapshot();
-        let personal_member = auth.member_id.as_deref().and_then(|member_id| {
-            self.member_overrides
-                .has_personal_override(&tier_snapshot, member_id)
-                .then(|| member_id.to_owned())
-        });
-        let shared_auth;
-        let load_auth = if personal_member.is_some() {
-            auth
-        } else {
-            shared_auth = AuthContext {
-                member_id: None,
-                roles: BTreeSet::from(["prover".to_string()]),
-                primary_role: Some("prover".to_string()),
-                ..Default::default()
-            };
-            &shared_auth
-        };
-        let key = DispatchCoalesceKey {
-            tier_digest: tier_snapshot.digest.clone(),
-            personal_member,
-            backend: backend.clone(),
-            model_family: query.model_family.clone(),
-            model_id: query.model_id.clone(),
-            required_tags: query.required_tags.clone(),
-            limit: query.limit,
-            ready_only: query.ready_only,
-            task_ids: query.task_ids.clone(),
-            exclude_task_ids: query.exclude_task_ids.clone(),
-            preferred_task_id: query.preferred_task_id.clone(),
-        };
-        let (payload, _) = self
-            .dispatch_coalescer
-            .get_or_load(
-                key,
-                self.registry
-                    .workbench
-                    .dispatch_queue(load_auth, now, query, &backend),
-            )
-            .await?;
-        Ok(payload)
+        self.coalesced_dispatch_queue(auth, now, query).await
     }
 }
 

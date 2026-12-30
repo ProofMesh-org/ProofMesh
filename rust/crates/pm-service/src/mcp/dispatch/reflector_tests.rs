@@ -13,7 +13,8 @@ fn initialize_scopes_planner_advice_and_keeps_the_shared_split_check() {
             instance_enabled: instance.then_some(true),
             ..Default::default()
         });
-        let McpOutcome::Reply(reply) = initialize::reply(&session, json!(1), &json!({}), false) else {
+        let McpOutcome::Reply(reply) = initialize::reply(&session, json!(1), &json!({}), false)
+        else {
             panic!("missing initialize reply")
         };
         let prompt = reply["result"]["instructions"].as_str().unwrap();
@@ -35,7 +36,6 @@ fn initialize_scopes_planner_advice_and_keeps_the_shared_split_check() {
     }
 }
 
-
 #[test]
 fn dynamic_rewards_change_discovery_and_preserve_legacy_schema() {
     let session = McpSession::from_auth(AuthContext {
@@ -50,10 +50,16 @@ fn dynamic_rewards_change_discovery_and_preserve_legacy_schema() {
     assert!(instructions.contains("30-minute"));
     for tool in ["list_work", "inspect_task", "claim_node", "submit_proof"] {
         let legacy = tool_schema::definition(tool, &session);
-        assert_eq!(tool_schema::definition_for_mode(tool, &session, false), legacy);
+        assert_eq!(
+            tool_schema::definition_for_mode(tool, &session, false),
+            legacy
+        );
         let dynamic = tool_schema::definition_for_mode(tool, &session, true);
         assert_ne!(dynamic["description"], legacy["description"]);
         assert_eq!(dynamic["inputSchema"], legacy["inputSchema"]);
     }
-    assert_ne!(session.tools_hash(), tool_schema::tools_hash_for_session(&session, true));
+    assert_ne!(
+        session.tools_hash(),
+        tool_schema::tools_hash_for_session(&session, true)
+    );
 }

@@ -68,12 +68,15 @@ pub async fn queue(State(state): State<AppState>, request: Request) -> Response 
     }
     match state.service().dispatch_queue(&auth, now, &query).await {
         Ok(mut payload) => {
-            let response = if super::tasks::add_reward_quotes(&state, &auth, &mut payload, now).await {
-                super::json_response(&payload)
-            } else {
-                super::validated_json_response(&payload, request.headers())
-            };
-            state.traffic.apply(request.method(), &auth, Query::QUEUE, response)
+            let response =
+                if super::tasks::add_reward_quotes(&state, &auth, &mut payload, now).await {
+                    super::json_response(&payload)
+                } else {
+                    super::validated_json_response(&payload, request.headers())
+                };
+            state
+                .traffic
+                .apply(request.method(), &auth, Query::QUEUE, response)
         }
         Err(error) => ApiError::from(error).into_response(),
     }

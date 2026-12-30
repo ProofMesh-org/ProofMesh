@@ -4,6 +4,7 @@
 use super::builder::DagNodeSpec;
 use super::cache::{CacheKeyInput, OleanCache};
 use super::mem_gate::{MemoryGate, MemoryGateConfig, MemoryProbe};
+use pm_service::verifier::assembly::multi_file::sha256_hex;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
@@ -41,9 +42,12 @@ pub struct SchedulerOutput {
 /// - Before every `compile_fn` invocation, acquires a `MemoryGate` slot so
 ///   `--jobs N` never stampedes RAM on smaller hosts while never deadlocking
 ///   when `compiling == 0`.
+/// - Defer publication until all workers exit and the caller rechecks the
+///   inputs. Only digests and keys are retained in memory during the build.
 pub fn run_dag_scheduler<P, F>(
     input: SchedulerInput,
     probe: P,
+    validate_before_publish: impl FnOnce() -> Result<(), String>,
     compile_fn: F,
 ) -> Result<SchedulerOutput, String>
 where
@@ -81,6 +85,7 @@ where
         cached: usize,
         /// Per-module `(olean_sha256, merkle_state_sha256)` once verified or compiled.
         module_states: Vec<Option<(String, String)>>,
+        pending_stores: Vec<(usize, String)>,
         mem_gate: MemoryGate<P>,
         failure: Option<(String, String, String)>,
         audit_axioms: Option<Vec<String>>,
@@ -106,6 +111,7 @@ where
             completed: 0,
             cached: 0,
             module_states: vec![None; total],
+            pending_stores: Vec::new(),
             mem_gate,
             failure: None,
             audit_axioms: None,
@@ -245,22 +251,21 @@ where
             };
 
             let res = compile_fn(m);
-            let stored_state = match (&res, &olean_cache, &cache_key) {
-                (Ok(_), Some(cache), Some(key)) => {
-                    match cache.store(key, &m.module_name, &olean_dest) {
-                        Ok(olean_sha) => {
-                            let merkle_sha = OleanCache::compute_module_state(key, &olean_sha);
-                            Some((olean_sha, merkle_sha))
-                        }
-                        Err(e) => {
-                            eprintln!(
-                                "[pm-lake-merge] warning: failed to cache {}: {e}",
-                                m.module_name
-                            );
-                            None
-                        }
+            let compiled_state = match (&res, &cache_key) {
+                (Ok(_), Some(key)) => match std::fs::read(&olean_dest) {
+                    Ok(bytes) => {
+                        let sha = sha256_hex(&bytes);
+                        let merkle = OleanCache::compute_module_state(key, &sha);
+                        Some((sha, merkle))
                     }
-                }
+                    Err(e) => {
+                        eprintln!(
+                            "[pm-lake-merge] warning: cannot read {} for caching: {e}",
+                            olean_dest.display()
+                        );
+                        None
+                    }
+                },
                 _ => None,
             };
 
@@ -272,7 +277,10 @@ where
             match res {
                 Ok(maybe_axioms) => {
                     st.completed += 1;
-                    st.module_states[idx] = stored_state;
+                    if let (Some(state), Some(key)) = (compiled_state, cache_key) {
+                        st.module_states[idx] = Some(state);
+                        st.pending_stores.push((idx, key));
+                    }
                     if let Some(ax) = maybe_axioms {
                         st.audit_axioms = Some(ax);
                     }
@@ -302,18 +310,36 @@ where
     for h in handles {
         h.join().map_err(|_| "worker thread panicked".to_owned())?;
     }
+    validate_before_publish()?;
+    // All workers are gone. Never nest a cache lock under the scheduler mutex.
+    let (state, _) = Arc::into_inner(shared).expect("all scheduler workers joined");
+    let st = state.into_inner().unwrap();
     if let Some(cache) = &olean_cache {
+        if st.failure.is_none() && st.completed == total && st.audit_axioms.is_some() {
+            for (idx, key) in &st.pending_stores {
+                let module = &modules[*idx];
+                let path = build_dir.join(&module.olean_rel_path);
+                let (sha, _) = st.module_states[*idx]
+                    .as_ref()
+                    .expect("pending module digest");
+                if let Err(e) = cache.store(key, &module.module_name, &path, sha) {
+                    eprintln!(
+                        "[pm-lake-merge] warning: failed to cache {}: {e}",
+                        module.module_name
+                    );
+                }
+            }
+        }
         let evicted = cache.prune_to_budget();
         if evicted > 0 {
             eprintln!("[pm-lake-merge] pruned {evicted} old olean cache entries");
         }
     }
 
-    let st = shared.0.lock().unwrap();
     Ok(SchedulerOutput {
         completed: st.completed,
         cached: st.cached,
-        failure: st.failure.clone(),
-        audit_axioms: st.audit_axioms.clone(),
+        failure: st.failure,
+        audit_axioms: st.audit_axioms,
     })
 }

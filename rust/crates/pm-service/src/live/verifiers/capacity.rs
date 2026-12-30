@@ -42,6 +42,38 @@ fn worker_free_slots(row: &Value, lane: &str) -> i64 {
     row[field].as_i64().unwrap_or(shared).clamp(0, shared)
 }
 
+/// Sum each shared worker once per queue. Per-capability totals overlap,
+/// and legacy ceilings cannot tell us whether formal work is admissible.
+pub(super) fn available_by_queue(pool: &ExternalVerifierPoolSnapshot) -> Option<(i64, i64)> {
+    // Probing workers are included in the server's online count but cannot
+    // take jobs. Check the inventory before selecting dispatchable rows.
+    if pool.workers.is_empty() || pool.workers.len() < pool.total_workers.max(pool.online_workers) {
+        return None;
+    }
+    let mut trusted = 0i64;
+    let mut draft = 0i64;
+    for row in &pool.workers {
+        if row["status"] != "ONLINE"
+            || row["quarantined"] == true
+            || row["ready"] == false
+            || row["probe_pending"] == true
+        {
+            continue;
+        }
+        if row["worker_id"].as_str()?.is_empty()
+            || row["available_trusted_slots"].as_i64()? < 0
+            || row["available_draft_slots"].as_i64()? < 0
+        {
+            return None;
+        }
+        if row["trusted"] == true && row["trusted_dispatch"] != false {
+            trusted = trusted.checked_add(worker_free_slots(row, "L1"))?;
+        }
+        draft = draft.checked_add(worker_free_slots(row, "L1_MATHLIB"))?;
+    }
+    Some((trusted, draft))
+}
+
 pub(super) fn project(pool: Option<&ExternalVerifierPoolSnapshot>) -> Value {
     let rows = pool.map_or(&[][..], |p| p.workers.as_slice());
     let mut capacity = Map::new();
@@ -87,7 +119,7 @@ mod tests {
         let pool = ExternalVerifierPoolSnapshot {
             online_workers: 3,
             total_slots: 10,
-            queued_draft_jobs: 7,
+            queued_jobs: 7,
             ..Default::default()
         };
         let live = live_verifiers_summary("remote", "lean", false, Some(&pool));

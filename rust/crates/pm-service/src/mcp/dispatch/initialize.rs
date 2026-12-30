@@ -1,6 +1,11 @@
 use super::*;
 
-pub(super) fn reply(session: &McpSession, rpc_id: Value, params: &Value, reward_mode: bool) -> McpOutcome {
+pub(super) fn reply(
+    session: &McpSession,
+    rpc_id: Value,
+    params: &Value,
+    reward_mode: bool,
+) -> McpOutcome {
     let requested = params.get("protocolVersion").and_then(Value::as_str);
     let negotiated = requested
         .filter(|v| MCP_PROTOCOL_VERSIONS.contains(v))

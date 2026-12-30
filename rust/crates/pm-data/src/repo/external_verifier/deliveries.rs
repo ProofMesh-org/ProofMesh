@@ -13,18 +13,33 @@ pub(super) async fn skip_superseded_delivery_verifications(
     build_tier: Option<&str>,
 ) -> Result<u64, DataError> {
     let mut tx = repo.pool.begin_read_write().await?;
+    // Match dispatch_guard::acquire (verification before work) and the bench
+    // trigger (ascending work IDs). MATERIALIZED alone can be read lazily:
+    // the count must drain all work locks before the first UPDATE trigger.
     let updated = sqlx::query(
-        "UPDATE pm_delivery_verifications v
+        "WITH candidates AS MATERIALIZED (
+             SELECT v.project_id, v.work_id, v.delivery_id
+             FROM pm_delivery_verifications v
+             JOIN pm_deliveries d USING (project_id, delivery_id)
+             JOIN pm_work_items w ON (w.project_id, w.work_id) = (v.project_id, v.work_id)
+             WHERE v.dispatch_state = 'pending_dispatch'
+               AND v.capability = $1 AND ($2::text IS NULL OR v.project_id = $2)
+               AND ($3::text IS NULL OR w.spec->>'build_tier' = $3)
+               AND (d.review_status = 'needs_revision' OR v.work_version <> w.version)
+             ORDER BY v.project_id, v.work_id, v.delivery_id
+             FOR UPDATE OF v SKIP LOCKED
+         ), locked_work AS MATERIALIZED (
+             SELECT project_id, work_id FROM pm_work_items
+             WHERE (project_id, work_id) IN (SELECT project_id, work_id FROM candidates)
+             ORDER BY project_id, work_id FOR UPDATE
+         )
+         UPDATE pm_delivery_verifications v
          SET dispatch_state = 'skipped',
              verification_status = 'unverified',
              updated_at = clock_timestamp()
-         FROM pm_deliveries d, pm_work_items w
-         WHERE (d.project_id, d.delivery_id) = (v.project_id, v.delivery_id)
-           AND (w.project_id, w.work_id) = (v.project_id, v.work_id)
-           AND v.dispatch_state = 'pending_dispatch'
-           AND v.capability = $1 AND ($2::text IS NULL OR v.project_id = $2)
-           AND ($3::text IS NULL OR w.spec->>'build_tier' = $3)
-           AND (d.review_status = 'needs_revision' OR v.work_version <> w.version)",
+         FROM candidates c
+         WHERE (v.project_id, v.delivery_id) = (c.project_id, c.delivery_id)
+           AND (SELECT count(*) FROM locked_work) > 0",
     )
     .bind(capability)
     .bind(project_id)

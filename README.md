@@ -16,7 +16,7 @@ ProofMesh 是为 [goldbach-proofs](https://github.com/CGandGameEngineLearner/gol
 
 </details>
 
-本仓发布核心控制面：控制面采用 Rust (`rust/crates/pm-host`) + PostgreSQL 16，`proofmesh/schema/sql/` 保留单一 PostgreSQL 16 Schema 与迁移 SQL 源（编译期内嵌进 `pm-host`）；Python 仅保留少量离线发布与跨仓回归脚本（见 [Python 残留清单](docs/505-python-residual.tsv)），Goldbach 外联同步由独立适配器仓承接。独立 Verifier Worker 为 Rust 静态二进制 `pm-worker`，与独立验证服务同在 [ProofMesh-Verifier](https://github.com/ProofMesh-org/ProofMesh-Verifier) 仓维护（本仓按 [workbenches-v1.json](tests/cross_repo/workbenches-v1.json) 的 `verifier.commit` 锁定版本）。浏览器页面由 [proofmesh-web](https://github.com/ProofMesh-org/proofmesh-web) 承接，成员安装器、Agent 配置和远程 stdio 代理由 [proofmesh-client](https://github.com/ProofMesh-org/ProofMesh-client) 承接。
+本仓发布核心控制面：控制面采用 Rust (`rust/crates/pm-host`) + PostgreSQL 16，`proofmesh/schema/sql/` 保留单一 PostgreSQL 16 Schema 与迁移 SQL 源（编译期内嵌进 `pm-host`）；Python 用于离线发布、维护与跨仓回归，而非控制面运行时，Goldbach 外联同步由独立适配器仓承接。独立 Verifier Worker 为 Rust 静态二进制 `pm-worker`，与独立验证服务同在 [ProofMesh-Verifier](https://github.com/ProofMesh-org/ProofMesh-Verifier) 仓维护（本仓按 [workbenches-v1.json](tests/cross_repo/workbenches-v1.json) 的 `verifier.commit` 锁定版本）。浏览器页面由 [proofmesh-web](https://github.com/ProofMesh-org/proofmesh-web) 承接，成员安装器、Agent 配置和远程 stdio 代理由 [proofmesh-client](https://github.com/ProofMesh-org/ProofMesh-client) 承接。
 
 ## 文档导航
 

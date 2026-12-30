@@ -9,6 +9,32 @@ pub struct PendingPointsClaim {
     pub payload: Value,
 }
 
+const POINTS_WIRE_VERSION: i16 = 2;
+
+fn framed_component(value: &str) -> String {
+    format!("{}:{value}", value.len())
+}
+
+fn points_idempotency_key(
+    claim_type: &str,
+    task_id: &str,
+    node_id: &str,
+    node_version: i32,
+    source_leaf: &str,
+) -> String {
+    let mut key = format!(
+        "pm-host:v{POINTS_WIRE_VERSION}:{claim_type}:{}:{}:{}",
+        framed_component(task_id),
+        framed_component(node_id),
+        node_version
+    );
+    if !source_leaf.is_empty() {
+        key.push_str(":leaf:");
+        key.push_str(&framed_component(source_leaf));
+    }
+    key
+}
+
 #[async_trait]
 pub trait PointsRepository: RuntimeSettingsRepository {
     async fn points_runtime_setting(
@@ -29,6 +55,17 @@ pub trait PointsRepository: RuntimeSettingsRepository {
     async fn next_points_claim(&self) -> Result<Option<PendingPointsClaim>, DataError>;
     async fn complete_points_claim(&self, event_id: i64, decision: &Value)
         -> Result<(), DataError>;
+    async fn points_settlement_cursor(
+        &self,
+        window_start: &str,
+        roster_sha256: &str,
+    ) -> Result<usize, DataError>;
+    async fn advance_points_settlement_cursor(
+        &self,
+        window_start: &str,
+        roster_sha256: &str,
+        next_worker: usize,
+    ) -> Result<(), DataError>;
 }
 
 #[async_trait]
@@ -116,23 +153,32 @@ impl PointsRepository for PgRepositories {
                 "ACCEPTED"
             };
             let source = row.try_get::<String, _>("source_leaf")?;
+            let wire_key_version = row.try_get::<i16, _>("wire_key_version")?;
+            if wire_key_version != POINTS_WIRE_VERSION {
+                return Err(DataError::InvalidInput(
+                    "unsupported Points wire key version".into(),
+                ));
+            }
             let mut evidence = row.try_get::<Value, _>("extra_evidence")?;
             evidence["verifier_verdict"] = json!(verdict);
             evidence["task_id"] = json!(task);
             evidence["node_id"] = json!(node);
             evidence["node_version"] = json!(version);
             evidence["settled_at"] = json!(settled_at);
-            let mut key = format!("pm-host:{kind}:{task}:{node}:{version}");
+            let key = points_idempotency_key(&kind, &task, &node, version, &source);
             if !source.is_empty() {
                 evidence["source_leaf"] = json!(source);
-                key.push_str(&format!(":leaf:{source}"));
             }
             let payload = json!({
                 "idempotency_key": key,
                 "user_id": member,
                 "member_login": member,
                 "claim_type": kind,
-                "target_key": format!("node:{task}:{node}"),
+                "target_key": if kind == "DECOMP_ACCEPTED" {
+                    pm_domain::points_decomposition_target_key(&task, &node)
+                } else {
+                    pm_domain::points_proof_target_key(&task, &node)
+                },
                 "difficulty": difficulty,
                 "evidence": evidence
             });
@@ -153,6 +199,73 @@ impl PointsRepository for PgRepositories {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
+        Ok(())
+    }
+
+    async fn points_settlement_cursor(
+        &self,
+        window_start: &str,
+        roster_sha256: &str,
+    ) -> Result<usize, DataError> {
+        let mut tx = self.pool.begin_read_write().await?;
+        sqlx::query(
+            "INSERT INTO points_settlement_progress(window_start, roster_sha256, next_worker)
+             VALUES ($1, $2, 0)
+             ON CONFLICT (window_start) DO NOTHING",
+        )
+        .bind(window_start)
+        .bind(roster_sha256)
+        .execute(&mut *tx)
+        .await?;
+        let row = sqlx::query(
+            "SELECT roster_sha256, next_worker
+             FROM points_settlement_progress
+             WHERE window_start = $1
+             FOR UPDATE",
+        )
+        .bind(window_start)
+        .fetch_one(&mut *tx)
+        .await?;
+        let stored_hash: String = row.try_get("roster_sha256")?;
+        let cursor: i32 = row.try_get("next_worker")?;
+        let cursor = if stored_hash == roster_sha256 {
+            cursor.max(0) as usize
+        } else {
+            sqlx::query(
+                "UPDATE points_settlement_progress
+                 SET roster_sha256 = $2, next_worker = 0, updated_at = now()
+                 WHERE window_start = $1",
+            )
+            .bind(window_start)
+            .bind(roster_sha256)
+            .execute(&mut *tx)
+            .await?;
+            0
+        };
+        tx.commit().await?;
+        Ok(cursor)
+    }
+
+    async fn advance_points_settlement_cursor(
+        &self,
+        window_start: &str,
+        roster_sha256: &str,
+        next_worker: usize,
+    ) -> Result<(), DataError> {
+        sqlx::query(
+            "UPDATE points_settlement_progress
+             SET next_worker = GREATEST(next_worker, $3), updated_at = now()
+             WHERE window_start = $1 AND roster_sha256 = $2",
+        )
+        .bind(window_start)
+        .bind(roster_sha256)
+        .bind(
+            i32::try_from(next_worker).map_err(|_| {
+                DataError::InvalidInput("settlement worker cursor is too large".into())
+            })?,
+        )
+        .execute(self.pool.pool())
+        .await?;
         Ok(())
     }
 }
@@ -221,3 +334,24 @@ WHERE l.depth = -1 OR (n.status = 'DECOMPOSED' AND l.member <> '')
 ORDER BY l.depth
 ON CONFLICT (claim_type, task_id, node_id, node_version, source_leaf) DO NOTHING
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::points_idempotency_key;
+
+    #[test]
+    fn framed_keys_keep_colon_bearing_tuples_distinct() {
+        let left = points_idempotency_key("PROOF_SOLVED", "a:b", "c", 1, "");
+        let right = points_idempotency_key("PROOF_SOLVED", "a", "b:c", 1, "");
+        assert_ne!(left, right);
+    }
+
+    #[test]
+    fn framed_leaf_keys_are_distinct_from_each_other_and_base_claim() {
+        let base = points_idempotency_key("DECOMP_ACCEPTED", "a:b", "c", 1, "");
+        let first = points_idempotency_key("DECOMP_ACCEPTED", "a:b", "c", 1, "leaf:one");
+        let second = points_idempotency_key("DECOMP_ACCEPTED", "a:b", "c", 1, "leaf");
+        assert_ne!(base, first);
+        assert_ne!(first, second);
+    }
+}

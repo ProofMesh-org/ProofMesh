@@ -998,6 +998,17 @@ def _boot_enabled(unit):
 
 
 def _activate_host_blue_green(target, old, active_slot):
+    # Drain in-flight catalog commits before standby reads PG. Both slots
+    # reject writes until public verification and any rollback have finished.
+    directory = os.open(BASE, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        return _switch_host_slots(target, old, active_slot)
+    finally:
+        os.close(directory)
+
+
+def _switch_host_slots(target, old, active_slot):
     standby_slot = "green" if active_slot == "blue" else "blue"
     link = BASE / "host"
     previous = BASE / "host-previous"

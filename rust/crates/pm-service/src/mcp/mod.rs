@@ -68,6 +68,28 @@ use spotlight::{
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
+/// The router has already charged time through body parsing. Keep advancing
+/// during validation and presence I/O, handing off a fresh timestamp to the
+/// verifier or repository just before it starts its own elapsed-time accounting.
+#[derive(Clone, Copy)]
+struct DispatchClock {
+    base: f64,
+    started: tokio::time::Instant,
+}
+
+impl DispatchClock {
+    fn new(base: f64) -> Self {
+        Self {
+            base,
+            started: tokio::time::Instant::now(),
+        }
+    }
+
+    fn now(self) -> f64 {
+        self.base + self.started.elapsed().as_secs_f64()
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct McpSession {
     pub auth: AuthContext,

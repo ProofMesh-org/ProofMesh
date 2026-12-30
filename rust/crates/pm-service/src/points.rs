@@ -2,10 +2,95 @@ use pm_data::{DataError, PointsRepository};
 use pm_domain::DomainError;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const SCORING_MODE_KEY: &str = "scoring_mode";
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PublicPointsHighlight {
+    badge: String,
+    title: String,
+    summary: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PublicPointsMember {
+    member: String,
+    total_score: f64,
+    impact_score: f64,
+    effort_score: f64,
+    solve_score: f64,
+    compute_score: f64,
+    verified_leaves: u64,
+    accepted_decompositions: u64,
+    share_pct: f64,
+    online: bool,
+    models: Vec<String>,
+    harnesses: Vec<String>,
+    verified_lines: u64,
+    verify_calls: u64,
+    compile_seconds: f64,
+    self_reported_input_tokens: u64,
+    self_reported_output_tokens: u64,
+    assisted_handoffs: u64,
+    useful_replan_triggers: u64,
+    sessions: u64,
+    active_minutes: f64,
+    active_seconds: f64,
+    research_events: u64,
+    research_self_reported_tokens: u64,
+    self_reported_tokens: u64,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PublicPointsLeaderboard {
+    tasks_total: u64,
+    tasks_merged: u64,
+    members: Vec<PublicPointsMember>,
+    models: Vec<String>,
+    harnesses: Vec<String>,
+    scoring_formula: String,
+    leaderboard_markdown: String,
+    scoring_source: String,
+    reward_highlights: Vec<PublicPointsHighlight>,
+}
+
+fn points_member_markdown(rows: &[PublicPointsMember]) -> String {
+    let mut lines = vec!["### ProofMesh leaderboard".to_string(), String::new()];
+    for row in rows {
+        lines.push(format!(
+            "    {} | {:.2} pts ({:.1}%) | {} leaves, {} decompositions, {} handoffs, {} replan triggers | {} exploration events ({} exploration tokens) | {:.2} active min [SERVER-MEASURED] | {} tokens [SELF-REPORTED]",
+            row.member.split_whitespace().collect::<Vec<_>>().join(" "),
+            row.total_score,
+            row.share_pct,
+            row.verified_leaves,
+            row.accepted_decompositions,
+            row.assisted_handoffs,
+            row.useful_replan_triggers,
+            row.research_events,
+            row.research_self_reported_tokens,
+            row.active_minutes,
+            row.self_reported_tokens,
+        ));
+    }
+    if rows.is_empty() {
+        lines.push("No contributions yet.".to_string());
+    }
+    lines.join("\n")
+}
+
+/// Decode only the public Points leaderboard contract and rebuild its
+/// Markdown from the sanitized member rows.
+pub fn sanitize_leaderboard(value: Value) -> Option<Value> {
+    let mut board: PublicPointsLeaderboard = serde_json::from_value(value).ok()?;
+    board.leaderboard_markdown = points_member_markdown(&board.members);
+    serde_json::to_value(board).ok()
+}
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -93,8 +178,17 @@ impl PointsRuntime {
             ),
             None => (None, 0),
         };
+        let requested = value.unwrap_or(self.startup);
+        let effective = if requested == ScoringMode::Microservice && !self.configured() {
+            tracing::error!(
+                "microservice scoring is requested but the Points service writer is not configured"
+            );
+            ScoringMode::Legacy
+        } else {
+            requested
+        };
         Ok(ScoringSetting {
-            value: value.unwrap_or(self.startup),
+            value: effective,
             startup: self.startup,
             overridden: value.is_some(),
             version,
@@ -165,11 +259,9 @@ impl PointsRuntime {
 
     pub async fn leaderboard(&self) -> Option<Value> {
         let board = self.active_client().await?.leaderboard().await?;
-        (board["scoring_source"] == "proofmesh-points"
-            && board["members"].is_array()
-            && board["models"].is_array()
-            && board["harnesses"].is_array())
-        .then_some(board)
+        (board["scoring_source"] == "proofmesh-points")
+            .then(|| sanitize_leaderboard(board))
+            .flatten()
     }
 
     pub async fn proof_reward(
@@ -216,6 +308,33 @@ impl PointsRuntime {
 
     pub async fn quotes(&self, payload: &Value) -> Option<Value> {
         self.active_client().await?.quotes(payload).await
+    }
+
+    pub async fn settlement_cursor(
+        &self,
+        window_start: &str,
+        workers: &[Value],
+    ) -> Result<usize, DataError> {
+        let roster = serde_json::to_vec(workers)
+            .map_err(|error| DataError::InvalidInput(error.to_string()))?;
+        let digest = hex::encode(Sha256::digest(roster));
+        self.repo
+            .points_settlement_cursor(window_start, &digest)
+            .await
+    }
+
+    pub async fn advance_settlement_cursor(
+        &self,
+        window_start: &str,
+        workers: &[Value],
+        next_worker: usize,
+    ) -> Result<(), DataError> {
+        let roster = serde_json::to_vec(workers)
+            .map_err(|error| DataError::InvalidInput(error.to_string()))?;
+        let digest = hex::encode(Sha256::digest(roster));
+        self.repo
+            .advance_points_settlement_cursor(window_start, &digest, next_worker)
+            .await
     }
 }
 
