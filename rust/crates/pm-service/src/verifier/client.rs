@@ -32,6 +32,13 @@ const SIGNING_DOMAIN: &[u8] = b"pm-verifier-v1\n";
 pub const MAX_SAME_HOST_PLAN_BYTES: usize = 2 * 1024 * 1024;
 const SAME_HOST_PLAN_SIZE_ERROR_PREFIX: &str = "assembled same-host Lean plan is ";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Route {
+    Default,
+    ResumablePrimary,
+    Pmev,
+}
+
 // Only emitted locally on a confirmed pre-send failure or a matching
 // negative acknowledgement. Never populated from a remote diagnostic.
 pub(super) const UNSENT_UPSTREAM: &str = "external verifier did not accept the request";

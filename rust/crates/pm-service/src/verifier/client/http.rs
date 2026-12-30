@@ -7,7 +7,7 @@ use super::plans::{
 use super::{
     check_lean_body_size, check_pmev_dag_body_size, check_pmev_lean_body_size, lean_enqueue_body,
     runner, verify_signed_status_with_pmev_keys, ExternalVerifierApi, ExternalVerifierConfig,
-    HttpExternalVerifier, TrustedJobStatus, TrustedVerifierConfig, VerifierDagPayload,
+    HttpExternalVerifier, Route, TrustedJobStatus, TrustedVerifierConfig, VerifierDagPayload,
     VerifierLeanPayload, VerifierRequestEnvelope, VerifierRunnerPayload, UNSENT_UPSTREAM,
 };
 use async_trait::async_trait;
@@ -18,13 +18,6 @@ use std::{collections::BTreeSet, time::Duration};
 const MAX_RESPONSE_BYTES: usize = 262_144;
 const MAX_ERROR_RESPONSE_BYTES: usize = 16 * 1024;
 const PMEV_LARGE_ENQUEUE_TIMEOUT: Duration = Duration::from_secs(50);
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Route {
-    Default,
-    ResumablePrimary,
-    Pmev,
-}
 
 /// Whitelist-sanitizes a short diagnostic string from an upstream verifier or
 /// `pmev_gray_router.py` error envelope so raw submitted Lean code (`:=`,

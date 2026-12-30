@@ -126,7 +126,6 @@ async fn only_bound_negative_acknowledgements_allow_draft_cancellation() {
         reconcile_interval: Duration::from_secs(1),
     })
     .unwrap();
-    use super::super::http::Route;
     for (route, unsent) in [
         (Route::Default, true),
         (Route::Pmev, false),
