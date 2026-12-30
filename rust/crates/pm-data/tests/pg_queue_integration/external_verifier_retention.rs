@@ -1,7 +1,10 @@
 //! PG16 cold payload boundary, including the actual stored (TOAST) sizes.
 use super::{external_reserve_req, queue_cas_fixture, verified_req, QueueCasFixture};
 use pm_data::{ExternalVerifierRepository, McpReadRepository, NodeWriteRepository};
-use pm_domain::{CreateExternalVerificationJobRequest, SubmissionReceiptKey};
+use pm_domain::{
+    ChildNodeSpec, CreateExternalVerificationJobRequest, ReplanPreflightRequest,
+    SubmissionReceiptKey,
+};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -45,8 +48,22 @@ async fn reserve(
         payload["source"] = json!(format!("-- draft\n{body}"));
     } else if op == "propose_replan" {
         req.lease_epoch = 0;
+        let input = ReplanPreflightRequest {
+            target_node_id: req.node_id.clone(),
+            operation: req.operation.clone(),
+            keep_children: vec![],
+            shared_child_ids: vec![],
+            children: vec![ChildNodeSpec {
+                node_id: format!("child-{id}"),
+                statement: "True".into(),
+                difficulty: "normal".into(),
+                ..Default::default()
+            }],
+            glue_proof: body.clone(),
+            glue_helpers: String::new(),
+        };
         // Even a source-shaped field must not alter byte-exact intent replay.
-        payload = json!({"input":{"glue_proof":body}, "scope_digest":"original",
+        payload = json!({"input":input, "scope_digest":"original",
                          "context_digest":"context", "source":body});
     }
     req.payload_json = payload.to_string();
