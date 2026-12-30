@@ -1,3 +1,7 @@
+mod delivery;
+mod replan;
+mod settlement;
+
 use super::*;
 
 #[async_trait]
@@ -230,20 +234,7 @@ impl ExternalVerifierRepository for MemRepo {
         now: f64,
         cutoff: f64,
     ) -> Result<bool, DataError> {
-        let mut state = self.0.lock().unwrap();
-        let current = &state.jobs[&job.job_id];
-        if !current.pending || !current.verifier_request_id.starts_with("pending-") {
-            return Ok(false);
-        }
-        let last = state
-            .replan_resends
-            .entry(job.job_id.clone())
-            .or_insert(job.created_at);
-        if *last >= cutoff {
-            return Ok(false);
-        }
-        *last = now;
-        Ok(true)
+        self.claim_resend(job, now, cutoff)
     }
 
     async fn expire_missing_replan_job(
@@ -253,24 +244,7 @@ impl ExternalVerifierRepository for MemRepo {
         result_json: &str,
         now: f64,
     ) -> Result<Option<ExternalVerificationJobRecord>, DataError> {
-        let mut state = self.0.lock().unwrap();
-        let last = state
-            .replan_resends
-            .get(&job.job_id)
-            .copied()
-            .unwrap_or(job.created_at);
-        let current = state.jobs.get_mut(&job.job_id).unwrap();
-        if current.pending
-            && current.verifier_request_id.starts_with("pending-")
-            && current.verifier_request_json == job.verifier_request_json
-            && last < cutoff
-        {
-            current.status = "DONE".into();
-            current.pending = false;
-            current.result_json = Some(result_json.into());
-            current.updated_at = now;
-        }
-        Ok(Some(current.clone()))
+        self.expire_missing_job(job, cutoff, result_json, now)
     }
 
     async fn complete_external_job(
@@ -281,28 +255,13 @@ impl ExternalVerifierRepository for MemRepo {
         refund_verify_attempt: bool,
         now: f64,
     ) -> Result<Option<ExternalVerificationJobRecord>, DataError> {
-        let mut state = self.0.lock().unwrap();
-        let Some(job) = state.jobs.get_mut(job_id) else {
-            return Ok(None);
-        };
-        if !job.pending || job.verifier_request_json != expected_request_json {
-            return Ok(Some(job.clone()));
-        }
-        job.status = "DONE".into();
-        job.pending = false;
-        job.result_json = Some(result_json.to_owned());
-        job.updated_at = now;
-        let settled = job.clone();
-        if refund_verify_attempt && settled.operation == "verify_draft" {
-            if let Some(leaf) = state
-                .leaf
-                .as_mut()
-                .filter(|l| l.node_id == settled.node_id && l.lease_epoch == settled.lease_epoch)
-            {
-                leaf.verify_attempts_used = (leaf.verify_attempts_used - 1).max(0);
-            }
-        }
-        Ok(Some(settled))
+        self.settle_job(
+            job_id,
+            expected_request_json,
+            result_json,
+            refund_verify_attempt,
+            now,
+        )
     }
 
     async fn commit_verified_proof_and_complete_job(
@@ -313,44 +272,7 @@ impl ExternalVerifierRepository for MemRepo {
         verifier_worker_id: Option<&str>,
         now: f64,
     ) -> Result<ExternalVerificationJobRecord, DataError> {
-        let mut state = self.0.lock().unwrap();
-        if state.fail_commit_job_ids.contains(job_id) {
-            return Err(DataError::Query(format!(
-                "injected commit failure for {job_id}"
-            )));
-        }
-        if let Some(existing) = state.jobs.get(job_id) {
-            if !existing.pending {
-                return Ok(existing.clone());
-            }
-        }
-        state.committed_nodes.push(commit_req.node_id.clone());
-        if let Some(leaf) = state
-            .leaf
-            .as_mut()
-            .filter(|l| l.node_id == commit_req.node_id)
-        {
-            leaf.status = "VERIFIED".into();
-        }
-        let mut result_val = json!({
-            "ok": true,
-            "verified": true,
-            "status": "VERIFIED",
-            "submission_id": submission_id,
-        });
-        if let Some(wid) = verifier_worker_id {
-            result_val["verifier_worker_id"] = json!(wid);
-        }
-        let result_json = result_val.to_string();
-        let job = state
-            .jobs
-            .get_mut(job_id)
-            .ok_or_else(|| DataError::NotFound(job_id.into()))?;
-        job.status = "DONE".into();
-        job.pending = false;
-        job.result_json = Some(result_json);
-        job.updated_at = now;
-        Ok(job.clone())
+        self.commit_proof(commit_req, job_id, submission_id, verifier_worker_id, now)
     }
 
     async fn commit_decomposition_and_complete_job(
@@ -361,98 +283,14 @@ impl ExternalVerifierRepository for MemRepo {
         _verifier_worker_id: Option<&str>,
         now: f64,
     ) -> Result<ExternalVerificationJobRecord, DataError> {
-        let mut state = self.0.lock().unwrap();
-        if state.fail_commit_job_ids.contains(job_id) {
-            return Err(DataError::Query(format!(
-                "injected commit failure for {job_id}"
-            )));
-        }
-        if let Some(existing) = state.jobs.get(job_id) {
-            if !existing.pending || existing.verifier_request_json != expected_request_json {
-                return Ok(existing.clone());
-            }
-        }
-        state.committed_decomps.push(commit_req.clone());
-        let mut version = 1;
-        let mut epoch = commit_req.lease_epoch.unwrap_or(1);
-        let mut task_id = "task-1".to_string();
-        if let Some(leaf) = state
-            .leaf
-            .as_mut()
-            .filter(|l| l.node_id == commit_req.parent_node_id)
-        {
-            leaf.status = "DECOMPOSED".into();
-            version = leaf.node_version;
-            epoch = leaf.lease_epoch;
-            task_id = leaf.task_id.clone();
-        }
-        let outcome = CommitDecompositionOutcome {
-            node_id: commit_req.parent_node_id.clone(),
-            task_id,
-            version,
-            lease_epoch: epoch,
-            status: "DECOMPOSED".into(),
-            children: commit_req
-                .children
-                .iter()
-                .map(|c| DecomposedChildOutcome {
-                    node_id: c.node_id.clone(),
-                    hole_name: c.hole_name.clone(),
-                    leaf_check: "UNVERIFIED".into(),
-                })
-                .collect(),
-            shared_child_ids: commit_req.shared_child_ids.clone(),
-            kept_claim: None,
-            keep_status: None,
-            keep_reason: None,
-            replayed: false,
-        };
-        let result_json = json!({
-            "ok": true,
-            "verified": true,
-            "trusted": true,
-            "compiler_checked": true,
-            "decomposition": outcome,
-        })
-        .to_string();
-        let job = state
-            .jobs
-            .get_mut(job_id)
-            .ok_or_else(|| DataError::NotFound(job_id.into()))?;
-        job.status = "DONE".into();
-        job.pending = false;
-        job.result_json = Some(result_json);
-        job.updated_at = now;
-        Ok(job.clone())
+        self.commit_decomposition(commit_req, job_id, expected_request_json, now)
     }
 
     async fn commit_mock_decomposition(
         &self,
         commit_req: &CommitDecompositionRequest,
     ) -> Result<CommitDecompositionOutcome, DataError> {
-        let mut state = self.0.lock().unwrap();
-        state.committed_decomps.push(commit_req.clone());
-        Ok(CommitDecompositionOutcome {
-            node_id: commit_req.parent_node_id.clone(),
-            task_id: "task-mock".into(),
-            version: 1,
-            lease_epoch: commit_req.lease_epoch.unwrap_or(1),
-            status: "DECOMPOSED".into(),
-            children: commit_req
-                .children
-                .iter()
-                .map(|c| DecomposedChildOutcome {
-                    node_id: c.node_id.clone(),
-                    hole_name: c.hole_name.clone(),
-                    leaf_check: "UNVERIFIED".into(),
-                })
-                .collect(),
-            shared_child_ids: commit_req.shared_child_ids.clone(),
-            kept_claim: None,
-            keep_status: None,
-            keep_reason: None,
-            replayed: false,
-        })
+        self.mock_decomposition(commit_req)
     }
 
     async fn skip_superseded_delivery_verifications(
@@ -461,27 +299,7 @@ impl ExternalVerifierRepository for MemRepo {
         project_id: Option<&str>,
         build_tier: Option<&str>,
     ) -> Result<u64, DataError> {
-        let mut state = self.0.lock().unwrap();
-        let mut skipped = 0u64;
-        let mut to_record = Vec::new();
-        for d in &mut state.deliveries {
-            if d.capability == capability
-                && project_id.is_none_or(|p| p == d.project_id)
-                && build_tier.is_none_or(|tier| d.work_spec["build_tier"] == tier)
-                && d.dispatch_state == "pending_dispatch"
-                && (d.review_status == "needs_revision" || d.work_version != d.current_work_version)
-            {
-                d.dispatch_state = "skipped".into();
-                skipped += 1;
-                to_record.push((d.project_id.clone(), d.delivery_id.clone()));
-            }
-        }
-        for key in to_record {
-            state
-                .delivery_outcomes
-                .insert(key, ("skipped".into(), "unverified".into()));
-        }
-        Ok(skipped)
+        self.skip_superseded_deliveries(capability, project_id, build_tier)
     }
 
     async fn list_active_delivery_verifications(
@@ -492,27 +310,7 @@ impl ExternalVerifierRepository for MemRepo {
         build_tier: Option<&str>,
         _limit: i64,
     ) -> Result<Vec<DeliveryVerificationCandidate>, DataError> {
-        Ok(self
-            .0
-            .lock()
-            .unwrap()
-            .deliveries
-            .iter()
-            .filter(|d| {
-                d.capability == capability
-                    && project_id.is_none_or(|p| p == d.project_id)
-                    && ((d.dispatch_state == "dispatched" && d.environment_id == environment)
-                        || (d.dispatch_state == "pending_dispatch"
-                            && build_tier.is_none_or(|tier| d.work_spec["build_tier"] == tier)
-                            && d.bench_enabled
-                            && d.work_version == d.current_work_version
-                            && matches!(
-                                (d.review_status.as_str(), d.work_status.as_str()),
-                                ("pending", "SUBMITTED") | ("accepted", "ACCEPTED")
-                            )))
-            })
-            .cloned()
-            .collect())
+        self.active_deliveries(capability, environment, project_id, build_tier)
     }
 
     async fn touch_delivery_verification(
@@ -520,12 +318,7 @@ impl ExternalVerifierRepository for MemRepo {
         project_id: &str,
         delivery_id: &str,
     ) -> Result<(), DataError> {
-        self.0
-            .lock()
-            .unwrap()
-            .touched_deliveries
-            .push((project_id.to_owned(), delivery_id.to_owned()));
-        Ok(())
+        self.touch_delivery(project_id, delivery_id)
     }
 
     async fn mark_delivery_dispatched(
@@ -537,19 +330,14 @@ impl ExternalVerifierRepository for MemRepo {
         request_json: &str,
         verifier_content_sha256: &str,
     ) -> Result<(), DataError> {
-        let mut state = self.0.lock().unwrap();
-        if let Some(d) = state
-            .deliveries
-            .iter_mut()
-            .find(|d| d.project_id == project_id && d.delivery_id == delivery_id)
-        {
-            d.environment_id = environment_id.to_owned();
-            d.verifier_request_id = request_id.to_owned();
-            d.verifier_request_json = Some(request_json.to_owned());
-            d.verifier_content_sha256 = Some(verifier_content_sha256.to_owned());
-            d.dispatch_state = "dispatched".into();
-        }
-        Ok(())
+        self.mark_dispatched(
+            project_id,
+            delivery_id,
+            environment_id,
+            request_id,
+            request_json,
+            verifier_content_sha256,
+        )
     }
 
     async fn record_delivery_verification_outcome(
@@ -561,18 +349,6 @@ impl ExternalVerifierRepository for MemRepo {
         _outcome: Option<&str>,
         _receipt_json: Option<&Value>,
     ) -> Result<(), DataError> {
-        let mut state = self.0.lock().unwrap();
-        if let Some(d) = state
-            .deliveries
-            .iter_mut()
-            .find(|d| d.project_id == project_id && d.delivery_id == delivery_id)
-        {
-            d.dispatch_state = dispatch_state.to_owned();
-        }
-        state.delivery_outcomes.insert(
-            (project_id.to_owned(), delivery_id.to_owned()),
-            (dispatch_state.to_owned(), verification_status.to_owned()),
-        );
-        Ok(())
+        self.record_delivery_outcome(project_id, delivery_id, dispatch_state, verification_status)
     }
 }
