@@ -11,8 +11,8 @@ use pm_domain::{
     MultiMergeReceiptPayload, MultiMergeTopologyNode, SignedMultiMergeReceipt,
 };
 use pm_service::verifier::assembly::multi_file::{
-    node_module_name, node_rel_path, render_audit_module, render_contract_module,
-    render_lakefile_toml, render_node_module, render_root_module, render_shared_module, sha256_hex,
+    node_module_name, render_audit_module, render_contract_module, render_lakefile_toml,
+    render_node_module, render_root_module, render_shared_module, sha256_hex,
     validate_and_order_topology, MultiFileManifestBuilder, MultiFileManifestSummary,
     MultiFileTaskPlan, TASK_PACKAGE_NAME,
 };
@@ -817,9 +817,4 @@ pub fn resolve_lean_path_from_lake(lake_bin: &Path, lake_dir: &Path) -> Result<S
         return Err("lake env printenv LEAN_PATH returned empty path".into());
     }
     Ok(path)
-}
-
-#[allow(dead_code)]
-pub fn _touch_helpers() {
-    let _ = node_rel_path(1);
 }
