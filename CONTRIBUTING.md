@@ -60,7 +60,7 @@ cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin che
 cargo test --locked --manifest-path rust/Cargo.toml -p pm-tools --test python_residual
 ```
 
-`proofmesh/schema/sql/migrations/<version>-<name>.sql` 由 `pm-data/build.rs` 在编译期自动发现并内嵌进 `pm-host`（无需手工维护 JSON 迁移列表或提交生成物；新增迁移建议使用 `YYMMDDNN` 版本号避免并行分支撞号，已发布的 `0001..0047` 迁移保持字节级不可变）；无 Python 环境下的原生 PG16 回归门禁见[原生 PG16 测试](docs/NATIVE_PG_TESTS.md)。增删或重命名离线 Python 脚本时同步更新 `docs/505-python-residual.tsv`，填写分类、负责事项与退役条件，既有 Python 回归校验可运行 `python -m pytest -q`。
+`proofmesh/schema/sql/migrations/<version>-<name>.sql` 由 `pm-data/build.rs` 在编译期自动发现并内嵌进 `pm-host`（无需手工维护 JSON 迁移列表或提交生成物；新增迁移建议使用 `YYMMDDNN` 版本号避免并行分支撞号，已发布的 `0001..0047` 迁移保持字节级不可变）；无 Python 环境下的原生 PG16 回归门禁见[原生 PG16 测试](docs/NATIVE_PG_TESTS.md)。发布、维护与跨仓回归可使用离线 Python 脚本，按实际功能验收，既有 Python 回归校验可运行 `python -m pytest -q`。
 
 - 调整 MCP 参数、节点状态或证明格式时，同步更新相关测试和[接口契约](docs/INTERFACE_CONTRACT.md)。
 - 测试角色工具目录时，将 `tools/list` 的响应与 `rust/crates/pm-service/src/mcp/catalog.rs` 中的工具集合比对，避免硬编码工具总数。
