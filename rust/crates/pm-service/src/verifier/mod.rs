@@ -7,6 +7,7 @@
 
 pub mod assembly;
 pub mod client;
+pub(crate) mod import_hints;
 pub mod lanes;
 pub mod multi_merge;
 pub mod reconciler;
@@ -151,6 +152,20 @@ pub trait ExternalVerifierRuntime: Send + Sync {
         &self,
         input: McpProofDispatchInput,
     ) -> Result<PublicVerificationJobRecord, DomainError>;
+
+    /// Preserve the existing dispatch interface for runtimes without import analysis.
+    async fn dispatch_mcp_proof_with_hints(
+        &self,
+        input: McpProofDispatchInput,
+        auto_narrow_init: bool,
+    ) -> Result<(PublicVerificationJobRecord, Option<Value>), DomainError> {
+        if auto_narrow_init {
+            return Err(DomainError::ServiceUnavailable(
+                "draft import analysis unavailable".into(),
+            ));
+        }
+        Ok((self.dispatch_mcp_proof(input).await?, None))
+    }
 
     async fn dispatch_mcp_decomposition(
         &self,

@@ -3,9 +3,11 @@
 mod deliveries;
 mod helpers;
 mod mcp_jobs;
+mod retention;
 mod settle;
 
 pub(super) use helpers::load_decomposition_context_in_tx;
+pub use retention::ExternalJobRetention;
 
 use super::PgRepositories;
 use crate::DataError;

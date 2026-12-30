@@ -224,6 +224,8 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
             &["node_id","proof_body"],
             json!({
                 "mode":{"type":"string","enum":["final","draft"],"default":"final"},
+                "auto_narrow_init":{"type":"boolean","default":false,
+                    "description":"Draft only, omit imports. Try implicit Init for simple inherited Mathlib proofs. Check import_hint and the draft result. No automatic retry. Use imports: [] explicitly to repeat an Init-only check."},
                 "node_id":nonempty(), "proof_body":proof(), "helpers":helpers(),
                 "imports":modules(), "agent_id":nonempty(), "lease_epoch":epoch(),
                 "submission_id":submission_id(),

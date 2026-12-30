@@ -333,7 +333,7 @@ fn import_permitted(name: &str, allowed: &BTreeSet<String>) -> bool {
             && name.starts_with("ResearchSupport.GRHSource."))
 }
 
-fn validate_imports_against_allowlist(
+pub(super) fn validate_imports_against_allowlist(
     effective_imports: &BTreeSet<String>,
     allowed_imports: &BTreeSet<String>,
 ) -> Result<(), DomainError> {
@@ -357,20 +357,11 @@ pub fn is_mathlib_only_imports(imports: &BTreeSet<String>) -> bool {
         .all(|name| name == "Mathlib" || name.starts_with("Mathlib."))
 }
 
-/// Assembles a standalone Lean 4 leaf verification file for an MCP
-/// `submit_proof` / `verify_draft` request.
-pub fn assemble_leaf_obligation(
+/// Resolve both sets identically for leaf assembly and the planner's node preview.
+pub(super) fn leaf_imports(
     ctx: &LeafVerificationContext,
-    proof_body: &str,
-    helpers: &str,
     submitted_imports: Option<&[String]>,
-) -> Result<AssembledLeanLeaf, DomainError> {
-    check_scoped_fragment(proof_body, "proof_body", false)?;
-    check_scoped_fragment(helpers, "helpers", true)?;
-    if !ctx.shared_prelude.trim().is_empty() {
-        check_scoped_fragment(&ctx.shared_prelude, "shared_prelude", true)?;
-    }
-
+) -> Result<(BTreeSet<String>, BTreeSet<String>), DomainError> {
     // Build authoritative server-side allowlist strictly from DB state
     // (never trusting prover-submitted `submitted_imports`).
     let mut raw_allowed = Vec::new();
@@ -398,6 +389,25 @@ pub fn assemble_leaf_obligation(
     let effective_imports: BTreeSet<String> =
         validate_module_names(&raw_effective)?.into_iter().collect();
     validate_imports_against_allowlist(&effective_imports, &allowed_imports)?;
+
+    Ok((effective_imports, allowed_imports))
+}
+
+/// Assembles a standalone Lean 4 leaf verification file for an MCP
+/// `submit_proof` / `verify_draft` request.
+pub fn assemble_leaf_obligation(
+    ctx: &LeafVerificationContext,
+    proof_body: &str,
+    helpers: &str,
+    submitted_imports: Option<&[String]>,
+) -> Result<AssembledLeanLeaf, DomainError> {
+    check_scoped_fragment(proof_body, "proof_body", false)?;
+    check_scoped_fragment(helpers, "helpers", true)?;
+    if !ctx.shared_prelude.trim().is_empty() {
+        check_scoped_fragment(&ctx.shared_prelude, "shared_prelude", true)?;
+    }
+
+    let (effective_imports, allowed_imports) = leaf_imports(ctx, submitted_imports)?;
 
     let mut source = import_header(&effective_imports);
     if !ctx.shared_prelude.trim().is_empty() {

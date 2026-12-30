@@ -303,6 +303,7 @@ pub struct ProofDeliveryCommand {
     pub proof_body: String,
     pub helpers: String,
     pub imports: Option<Vec<String>>,
+    pub auto_narrow_init: bool,
     pub agent_id: Option<String>,
     pub lease_epoch: Option<i32>,
     pub submission_id: Option<String>,
@@ -326,6 +327,13 @@ pub(super) fn decode_proof_delivery_command(
     } else {
         None
     };
+    let auto_narrow_init = optional_bool(args, "auto_narrow_init")?.unwrap_or(false);
+    if auto_narrow_init && (operation != ProofDeliveryOperation::VerifyDraft || imports.is_some()) {
+        return Err(DomainError::BadRequest(
+            "auto_narrow_init requires a draft with imports omitted".into(),
+        )
+        .into());
+    }
     let agent_id = match args.get("agent_id") {
         None => None,
         Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
@@ -343,6 +351,7 @@ pub(super) fn decode_proof_delivery_command(
         proof_body,
         helpers,
         imports,
+        auto_narrow_init,
         agent_id,
         lease_epoch,
         submission_id,
@@ -418,6 +427,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             "input_tokens",
             "output_tokens",
             "imports",
+            "auto_narrow_init",
         ];
         if obj.keys().any(|k| !ALLOWED_KEYS.contains(&k.as_str())) {
             return Err(DomainError::BadRequest(
@@ -581,6 +591,9 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         if let Some(ref imports) = validated_imports {
             payload["imports"] = json!(imports);
         }
+        if cmd.auto_narrow_init {
+            payload["auto_narrow_init"] = json!(true);
+        }
         if cmd.operation == ProofDeliveryOperation::SubmitProof {
             let (inp, outp, tot) =
                 validate_token_usage(cmd.tokens_used, cmd.input_tokens, cmd.output_tokens)?;
@@ -588,30 +601,34 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         }
 
         let request_digest = submission_payload_digest(&payload);
-        let job = if let Some(verifier) = &self.config.external_verifier {
+        let (job, import_hint) = if let Some(verifier) = &self.config.external_verifier {
             verifier
-                .dispatch_mcp_proof(crate::verifier::McpProofDispatchInput {
-                    operation: cmd.operation.as_str().to_string(),
-                    node_id: cmd.node_id,
-                    proof_body: cmd.proof_body,
-                    helpers: cmd.helpers,
-                    imports: validated_imports,
-                    agent_id,
-                    member_id,
-                    authenticated_member: session.auth.member_id.clone(),
-                    instance_session: session.instance_session.clone(),
-                    primary_role: session.auth.primary_role.clone(),
-                    lease_epoch: cmd.lease_epoch,
-                    submission_id: cmd.submission_id,
-                    explicit_submission,
-                    request_digest,
-                    payload_json: payload.to_string(),
-                    lease_ttl_seconds: self.config.default_lease_ttl_seconds,
-                    now,
-                })
+                .dispatch_mcp_proof_with_hints(
+                    crate::verifier::McpProofDispatchInput {
+                        operation: cmd.operation.as_str().to_string(),
+                        node_id: cmd.node_id,
+                        proof_body: cmd.proof_body,
+                        helpers: cmd.helpers,
+                        imports: validated_imports,
+                        agent_id,
+                        member_id,
+                        authenticated_member: session.auth.member_id.clone(),
+                        instance_session: session.instance_session.clone(),
+                        primary_role: session.auth.primary_role.clone(),
+                        lease_epoch: cmd.lease_epoch,
+                        submission_id: cmd.submission_id,
+                        explicit_submission,
+                        request_digest,
+                        payload_json: payload.to_string(),
+                        lease_ttl_seconds: self.config.default_lease_ttl_seconds,
+                        now,
+                    },
+                    cmd.auto_narrow_init,
+                )
                 .await?
         } else {
-            self.repo
+            let job = self
+                .repo
                 .enqueue_verification_job(&EnqueueVerificationJobRequest {
                     operation: cmd.operation.as_str().to_string(),
                     node_id: cmd.node_id,
@@ -629,11 +646,15 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                     now,
                 })
                 .await
-                .map_err(DataError::into_domain)?
+                .map_err(DataError::into_domain)?;
+            (job, None)
         };
         authorize_verification_job(session, &job)?;
-        self.with_proof_quota(session, verification_job_payload(&job))
-            .await
+        let mut reply = verification_job_payload(&job);
+        if let Some(hint) = import_hint {
+            reply["import_hint"] = hint;
+        }
+        self.with_proof_quota(session, reply).await
     }
 }
 

@@ -13,6 +13,7 @@ mod scope;
 mod tests;
 
 pub use lexer::{contains_placeholder_token, mask_lean_comments_and_strings, visible_lean_source};
+pub(crate) use scope::visible_token_texts;
 pub use scope::{check_multi_file_fragment, check_scoped_fragment};
 
 pub(super) const MAX_SKELETON_BYTES: usize = 256 * 1024;

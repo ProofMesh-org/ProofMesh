@@ -461,29 +461,6 @@ impl HostConfig {
             }
             None => DEFAULT_RECLAIM_INTERVAL_SECS,
         };
-        for retired_var in [
-            "PROOFMESH_RUST_PATROL_INTERVAL_SECS",
-            "PROOFMESH_IMPORT_SIGNATURE_INDEX",
-            "PROOFMESH_TOOLKIT_CATALOG",
-            "PROOFMESH_VERIFIER_BASELINE_POLICY",
-            "PROOFMESH_RUST_QUEUE_POLL_MS",
-            "PROOFMESH_RUST_WORKER_STALE_SECS",
-            "PROOFMESH_RUST_JOB_LEASE_TTL_SECS",
-            "PROOFMESH_RUST_NATIVE_VERIFICATION",
-            "PM_DRAFT_URL",
-            "PM_DRAFT_SUBMIT_TOKEN",
-            "PM_VERIFIER_POOL_URL",
-            "PM_VERIFIER_POOL_TOKEN",
-            "PROOFMESH_EVENT_CONSUMER",
-            "PROOFMESH_FALLBACK_UPSTREAM",
-        ] {
-            if lookup(retired_var).is_some_and(|raw| !raw.trim().is_empty()) {
-                tracing::warn!(
-                    env_var = retired_var,
-                    "ignoring retired Host environment variable; remove it from the Host environment"
-                );
-            }
-        }
         let mcp_lease_ttl_secs = match lookup("PROOFMESH_RUST_MCP_LEASE_TTL_SECS") {
             Some(raw) => {
                 let value = raw.trim().parse::<u64>().map_err(|error| {

@@ -162,13 +162,39 @@ psql -X -v ON_ERROR_STOP=1 --dbname=service=proofmesh-restore \
 
 评估归档时，先单独汇总 `DONE` 且 `pending = false` 的组，保留各操作和年龄窗口的分布。在隔离库对同一批输入和请求试压，比较候选归档（含索引与元数据）和当前列值的总大小。PG 已经节省的字节不能再计入归档收益。另测完整备份体积和取回延迟，先验证恢复与重放，再决定是否分层。
 
-**保留边界**。现行路径不按年龄淘汰作业，`DONE` 也保留完整记录。
+**保留边界**。Host 默认完整保留作业，包括 `DONE`。只有下述离线维护命令可以缩减已结算正文。作业、请求、结果、归属信息和提交回执均不按年龄删除。
 
 | 用途 | 需要保留的关联与内容 |
 | --- | --- |
 | 派发、重启和迟到回执 | 未决作业保留完整 `payload_json`、`verifier_target`、`verifier_request_id`、`verifier_request_json`、任务与节点标识、版本、租约代次和时间。拆解可能整体切换计划，须一并恢复当前请求与对应输入。 |
 | 归属、去重和历史查询 | 保留 `job_id`、六元组 `(operation, member_id, agent_id, node_id, lease_epoch, submission_id)`、`authenticated_member`、`instance_session`、`explicit_submission`、`request_digest`、状态、待决标志和 `result_json`。同时保留已有 `submission_receipts`。草稿没有独立提交回执，不能仅靠回执表恢复。 |
-| 申诉和重验 | 已结算输入与验证请求可作为后续分层评估对象。摘要不能还原正文或拆解计划。保留同一快照的任务、节点、作业、提交回执和 `verifications` 等关联记录。节点事件归档无法替代全库备份。 |
+| 申诉和重验 | 摘要不能还原正文或拆解计划。申诉和重验期内保留原文。需要长期重验时保留可取回的同快照任务、节点、作业、提交回执和 `verifications` 等关联记录。节点事件归档无法替代全库备份。 |
+
+**按需测量和单批压缩（#1229）**
+
+从仓库根目录构建 `cargo build --locked --manifest-path rust/Cargo.toml -p pm-data --bin pm_job_retention`。将二进制放入运维环境的 PATH，通过 `PROOFMESH_DATABASE_URL` 使用受控数据库角色。显式指定单个 schema，不回退到其他 schema。先在隔离恢复库或只读副本执行报告，示例中的 30 天仅用于测量。
+
+```sh
+pm_job_retention report public 2592000
+```
+
+`groups` 按 `status / operation / pending` 分组。每组返回 `jobs`、`payload_bytes`、自创建起算的 `max_age_secs` 和 `median_age_secs`。`eligible_payload_bytes` 是符合下述条件的整列当前存储字节之和，包含保留字段。实际节省量需要前后两次测量。报告会扫描全表、计算中位数并解析候选输入，按需低频执行。命令的单条 SQL 超时为 60 秒。
+
+1. 确认申诉期、重验需求和保留期限。在隔离库演练备份恢复和原文取回，通过后才在目标库使用写入角色。没有可核验的原文备份时保持默认设置。
+2. 显式执行 `pm_job_retention compact public 2592000 32 --apply`。窗口必须为正秒数，单次最多写入指定的 1 至 256 行。命令只处理一批，输出 `compacted` 行数。按节点、作业的锁顺序跳过竞争行，写前复查引用。即使返回 0 也可能仍有锁竞争。
+3. 用同一窗口重跑报告，按下面的恢复步骤核对结果。抽样从备份按 `job_id` 取出原字段，解码 JSON 字符串后对 UTF-8 字节计算长度和 SHA-256，分别核对原位置标记的 `original_bytes` 和 `content_sha256`，并确认 `compacted=true`。此摘要只覆盖该原字段，验证请求中的摘要覆盖组装内容。压缩会改变作业表的整表摘要，须分别保存压缩前后的恢复基线。发生差异时停止下一批，在隔离库核对对应快照。
+
+仅当创建和最后更新均早于窗口、状态为 `DONE`、`pending=false` 且已有结果时考虑压缩。任何 `nodes.verifying_job_id` 引用都会阻止处理。提案表没有作业外键，提案编号可能由作业编号和提案属性散列得到，因此整个目标节点有 `PENDING` 提案时均跳过。仅对 `verify_draft / submit_proof` 顶层至少 256 字节的字符串 `source`、`proof_body` 做替换。跳过无效 JSON、重复键和无法转为 jsonb 的输入。其他字段保留原值，JSON 空白和键顺序可能变化。替换后未压缩的整列加存储头须小于当前 `pg_column_size`，以免放大已由 TOAST 压缩的输入。
+
+**读写路径核对**
+
+| 路径 | 原文和永久保留字段的用途 |
+| --- | --- |
+| pm-service 的 `mcp/jobs`、`verifier/reconciler`，pm-data 的 `external_verifier/mcp_jobs`、`helpers` | 提交时按输入算 `request_digest`，补充有效 imports 后预留。组装源码随派发发送，库内请求保存信封。预留、按键或编号查找返回内部记录，重放核对身份、提交键和摘要，隐式重试另读 `pending / result_json`。草稿后台扫描已省略原文。确认和换计划仅更新未决记录。 |
+| `reconciler/fault`、`external_verifier/settle`、`nodes/proof_quota`（#1377） | 未决正式证明需正文、helpers、imports、tokens，以及请求和锁归属才能提交。保留版本、租约、请求编号与信封、配额释放和探测字段，供对账、确认与故障恢复。结算写结果和审计。已结算作业轮询与迟到提交直接返回既有记录，写入受 pending 和请求绑定保护。 |
+| `reconciler/decomposition`、`reconciler/replan/jobs` | 拆解依赖原计划、内联选择和当前请求。重规划在结算后仍逐字比较意图与请求，恢复还核对作用域。四类拆解及重规划操作全部保留原文。 |
+| `nodes/verification`、`nodes/claim/sql`、`tasks`、`mcp/jobs` | 编号查询、引用可见性、按提交键的历史快照、上次错误、最近活动依赖归属、结果、回执和时间。压缩不更新 `updated_at`。历史成功回执优先于作业结果。 |
+| pm-router 的 `routes/mcp` 和 pm-host 的 `wiring/adapters`、`background` | HTTP 和 MCP 经服务层投递、查询，后台只对账未决作业。两层均不直接读写三个 JSON 列。项目交付使用独立的 `pm_delivery_verifications`，不在本命令范围内。 |
 
 **隔离恢复验收**。按[回滚手册](host-rollback.md)恢复到独立空库，隔离真实派发和后台写入。先核对迁移清单、按状态及操作汇总的条数和受控样本的原文、请求、摘要及结果。恢复时间会改变年龄分组，重写可能改变列字节。再用合成作业检查以下行为。
 

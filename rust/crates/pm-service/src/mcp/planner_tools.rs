@@ -328,13 +328,16 @@ where
                         ));
                     }
                     let node = all_nodes
-                        .into_iter()
+                        .iter()
                         .find(|node| node.node_id == target_node_id)
                         .ok_or_else(|| DomainError::NotFound(target_node_id.into()))?;
-                    return Ok(json!({
-                        "task": task,
-                        "node": node,
-                    }));
+                    let mut summary = json!({"task": task, "node": node});
+                    if let Some(hint) =
+                        crate::verifier::import_hints::node_hint(&task, node, &all_nodes)
+                    {
+                        summary["import_hint"] = json!(hint);
+                    }
+                    return Ok(summary);
                 }
                 let mut counts = std::collections::BTreeMap::<String, usize>::new();
                 let mut active_parents = std::collections::BTreeSet::<String>::new();

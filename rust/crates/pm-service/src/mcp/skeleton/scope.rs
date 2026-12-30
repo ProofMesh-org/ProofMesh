@@ -402,6 +402,12 @@ fn scan_ident_tail(visible: &str, mut pos: usize) -> usize {
     pos
 }
 
+pub(crate) fn visible_token_texts(visible: &str) -> impl Iterator<Item = &str> {
+    tokenize_visible(visible)
+        .into_iter()
+        .map(|token| token.text)
+}
+
 fn tokenize_visible(visible: &str) -> Vec<Token<'_>> {
     let mut tokens = Vec::new();
     let mut pos = 0;
