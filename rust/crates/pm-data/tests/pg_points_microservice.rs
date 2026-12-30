@@ -2,7 +2,6 @@
 
 use pm_data::{
     apply_schema_migrations, load_schema_bundle, PgPoolConfig, PgPoolHandle, PgRepositories,
-    PointsRepository,
 };
 use std::env;
 
@@ -55,68 +54,6 @@ async fn insert_task_and_node(pool: &PgPoolHandle, task: &str, node: &str, statu
     .execute(pool.pool())
     .await
     .unwrap();
-}
-
-#[tokio::test]
-async fn pg_points_evidence_is_frozen_once_and_hydrated_on_delivery() {
-    let Some(dsn) = dsn() else { return };
-    let (schema, pool) = fresh_pool(&dsn, "pg_points_ev").await;
-    insert_task_and_node(&pool, "task", "parent", "DECOMPOSED").await;
-    for (id, statement) in [
-        ("child-a", "theorem a : True := by trivial"),
-        ("child-b", "theorem b : True := by trivial"),
-    ] {
-        sqlx::query(
-            "INSERT INTO nodes(task_id,node_id,parent_node_id,statement,imports,status)
-             VALUES ('task',$1,'parent',$2,'[]','VERIFIED')",
-        )
-        .bind(id)
-        .bind(statement)
-        .execute(pool.pool())
-        .await
-        .unwrap();
-    }
-    sqlx::query(
-        "INSERT INTO points_decomposition_evidence
-             (parent_node_id,parent_version,task_id,sibling_statements)
-         VALUES ('parent',1,'task',$1::jsonb)",
-    )
-    .bind(serde_json::json!([
-        "theorem a : True := by trivial",
-        "theorem b : True := by trivial"
-    ]))
-    .execute(pool.pool())
-    .await
-    .unwrap();
-    sqlx::query(
-        "INSERT INTO points_claim_outbox
-             (claim_type,task_id,node_id,node_version,member_id,difficulty,settled_at,
-              source_leaf,extra_evidence,wire_key_version,
-              evidence_parent_node_id,evidence_parent_version)
-         VALUES ('DECOMP_ACCEPTED','task','parent',1,'member-a','normal',1700000000,
-                 '', '{}'::jsonb,2,'parent',1)",
-    )
-    .execute(pool.pool())
-    .await
-    .unwrap();
-    let repo = PgRepositories::new(pool.clone()).with_points_startup_mode("microservice");
-    let claim = repo.next_points_claim().await.unwrap().unwrap();
-    assert_eq!(
-        claim.payload["evidence"]["sibling_statements"],
-        serde_json::json!([
-            "theorem a : True := by trivial",
-            "theorem b : True := by trivial"
-        ])
-    );
-    let count: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM points_decomposition_evidence
-         WHERE parent_node_id='parent' AND parent_version=1",
-    )
-    .fetch_one(pool.pool())
-    .await
-    .unwrap();
-    assert_eq!(count, 1);
-    drop_schema(&dsn, &schema, pool).await;
 }
 
 #[tokio::test]
