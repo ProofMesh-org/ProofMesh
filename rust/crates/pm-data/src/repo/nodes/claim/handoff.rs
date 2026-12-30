@@ -3,7 +3,9 @@
 
 use super::super::{
     capped_expiry, check_receipt_replay, current_schedule_policy, effective_total_tokens,
-    insert_receipt, member_quota::lock_claim_gates, ReceiptKey,
+    insert_receipt,
+    member_quota::{lease_now, lock_claim_gates},
+    ReceiptKey,
 };
 use super::sql::{
     CLOSE_SESSION_ON_CHECKPOINT_RELEASE, CLOSE_SESSION_ON_FAILURE, COUNT_COUNTEREXAMPLES,
@@ -71,7 +73,7 @@ pub(crate) async fn save_checkpoint(
         }
     }
 
-    let checked_at = req.now + started.elapsed().as_secs_f64();
+    let checked_at = lease_now(&mut tx, req.now + started.elapsed().as_secs_f64()).await?;
     if status != "LEASED"
         || claimed_by.as_deref() != Some(req.agent_id.as_str())
         || !lease_expires_at.is_some_and(|exp| exp > checked_at)

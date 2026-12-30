@@ -5,7 +5,10 @@ use super::helpers::{
     decode_external_job, find_external_job_by_key_in_tx, find_external_job_for_req_in_tx,
     SELECT_EXTERNAL_JOB_COLUMNS,
 };
-use crate::repo::nodes::{member_quota::lock_claim_gates, NodeWriteRepository};
+use crate::repo::nodes::{
+    member_quota::{lease_now, lock_claim_gates},
+    NodeWriteRepository,
+};
 use crate::{DataError, PgRepositories};
 use pm_domain::{
     CommitDecompositionOutcome, CommitDecompositionRequest, CreateExternalVerificationJobRequest,
@@ -108,10 +111,12 @@ pub(super) async fn reserve_external_job(
     let max_verify_attempts: Option<i32> = node.try_get("max_verify_attempts")?;
     let verify_attempts_used: i32 = node.try_get("verify_attempts_used")?;
 
-    // Dispatch already charged replay lookup and assembly. Add only this
-    // reservation's elapsed time, including all gate and node waits.
-    let checked_at = req.now + started.elapsed().as_secs_f64();
     let replan = pm_domain::is_replan_verification_job(&req.operation);
+    let checked_at = if replan {
+        req.now
+    } else {
+        lease_now(&mut tx, req.now + started.elapsed().as_secs_f64()).await?
+    };
     if replan {
         if version != req.node_version
             || node.try_get::<&str, _>("task_id")? != req.task_id
@@ -274,8 +279,9 @@ async fn begin_request_update<'a>(
         .fetch_optional(&mut *tx)
         .await?;
 
-    // Re-read the job after waiting. Use the original submission clock, even
-    // when a later status probe recovers an acknowledgement lost in transit.
+    // Only eligibility uses the post-lock clock. A recovered acknowledgement
+    // still credits the original submission (j.created_at), never the probe.
+    let checked_at = lease_now(&mut tx, now + started.elapsed().as_secs_f64()).await?;
     sqlx::query(
         "WITH credited AS (
             UPDATE nodes n
@@ -301,7 +307,7 @@ async fn begin_request_update<'a>(
          WHERE s.node_id = c.node_id AND s.lease_epoch = c.lease_epoch AND s.outcome = 'ACTIVE'",
     )
     .bind(job_id)
-    .bind(now + started.elapsed().as_secs_f64())
+    .bind(checked_at)
     .bind(node_id)
     .bind(member)
     .bind(agent)

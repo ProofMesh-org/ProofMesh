@@ -10,7 +10,7 @@ pub(super) async fn select_next_claim_candidate_batch(
     req: &ClaimNextNodeRequest,
     task_ids: Option<&[String]>,
     exclude_task_ids: &[String],
-    skeleton_only: bool,
+    checked_at: f64,
     cooldown_secs: u32,
 ) -> Result<Option<PgRow>, sqlx::Error> {
     let (ids, versions): (Vec<_>, Vec<_>) = candidates
@@ -24,8 +24,8 @@ pub(super) async fn select_next_claim_candidate_batch(
         .bind(exclude_task_ids)
         .bind(&req.required_tags)
         .bind(req.allowed_tiers.as_slice())
-        .bind(skeleton_only)
-        .bind(req.now)
+        .bind(req.allowed_tiers.as_slice() == ["C"])
+        .bind(checked_at)
         .bind(&req.member_key)
         .bind((cooldown_secs > 0).then_some(f64::from(cooldown_secs)))
         .fetch_optional(db)

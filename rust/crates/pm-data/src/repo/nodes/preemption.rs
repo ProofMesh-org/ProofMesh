@@ -56,7 +56,7 @@ pub(super) async fn request_preemption(
     let node = &target.node;
     let status: &str = node.try_get("status")?;
     let expires_at: Option<f64> = node.try_get("lease_expires_at")?;
-    if status != "LEASED" || !expires_at.is_some_and(|end| end > req.now) {
+    if status != "LEASED" || !expires_at.is_some_and(|end| end > target.checked_at) {
         return Err(DataError::Conflict(format!(
             "preemption requires an active LEASED node (status={status})"
         )));
@@ -235,7 +235,7 @@ pub(super) async fn execute_preemption(
         || node_epoch != original_epoch
         || node_holder.as_deref() != Some(original_holder.as_str())
         || node_member.as_deref() != Some(original_member.as_str())
-        || !node_expiry.is_some_and(|end| end > req.now)
+        || !node_expiry.is_some_and(|end| end > target.checked_at)
     {
         sqlx::query(
             "UPDATE lease_preemption_requests SET status='INVALIDATED', executed_at=$2
@@ -269,7 +269,7 @@ pub(super) async fn execute_preemption(
     .execute(&mut *tx)
     .await?;
 
-    let lease = claim::start_lease(&mut tx, req, node, &policy, Some(&original_member)).await?;
+    let lease = claim::start_lease(&mut tx, req, &target, &policy, Some(&original_member)).await?;
     let new_epoch = lease.lease_epoch;
     sqlx::query(
         "INSERT INTO node_contributor_changes(

@@ -19,7 +19,7 @@ use sql::{
 
 use super::{
     capped_expiry, current_schedule_policy, decode_claimed_lease, decode_json_vec,
-    schedule_permits_task, CAS_CLAIM_NODE, INSERT_CONTRIBUTION_SESSION,
+    member_quota::lease_now, schedule_permits_task, CAS_CLAIM_NODE, INSERT_CONTRIBUTION_SESSION,
 };
 use crate::{notify::emit_notify, DataError, PgRepositories};
 use pm_domain::*;
@@ -160,7 +160,7 @@ pub(super) async fn claim_node(
     let lease_epoch: i32 = row.try_get("lease_epoch")?;
     let lease_expires_at: Option<f64> = row.try_get("lease_expires_at")?;
     let expired_lease =
-        node_status == "LEASED" && lease_expires_at.is_some_and(|exp| exp <= req.now);
+        node_status == "LEASED" && lease_expires_at.is_some_and(|exp| exp <= target.checked_at);
     let active_takeover =
         req.force_takeover && req.planner_override && node_status == "LEASED" && !expired_lease;
     if node_status != "OPEN" && !expired_lease && !active_takeover {
@@ -187,7 +187,7 @@ pub(super) async fn claim_node(
             .await?;
     }
 
-    let lease = start_lease(&mut tx, req, row, &policy, None).await?;
+    let lease = start_lease(&mut tx, req, &target, &policy, None).await?;
     emit_notify(
         &mut tx,
         &repo.notify_channel,
@@ -223,6 +223,7 @@ pub(super) async fn claim_node(
 
 pub(super) struct LockedTarget {
     pub node: PgRow,
+    pub checked_at: f64,
     task: PgRow,
 }
 
@@ -270,6 +271,7 @@ pub(super) async fn lock_target(
         .await?
         .ok_or_else(|| DataError::NotFound(format!("task {task_id}")))?;
     Ok(LockedTarget {
+        checked_at: lease_now(tx, req.now).await?,
         node: row,
         task: task_row,
     })
@@ -285,7 +287,7 @@ pub(super) async fn check_dispatch(
     let row = &target.node;
     let task_row = &target.task;
     let task_id: String = row.try_get("task_id")?;
-    let policy = current_schedule_policy(tx, req.now).await?;
+    let policy = current_schedule_policy(tx, target.checked_at).await?;
     let task_status: String = task_row.try_get("status")?;
     let dispatch_enabled: i32 = task_row.try_get("dispatch_enabled")?;
     let node_status: &str = row.try_get("status")?;
@@ -364,13 +366,18 @@ pub(super) async fn check_dispatch(
             == Some(&req.member_key)
         {
             row.try_get("lease_cooldown_started_at")?
-        } else if node_status == "LEASED" && lease_expires_at.is_some_and(|end| end <= req.now) {
+        } else if node_status == "LEASED"
+            && lease_expires_at.is_some_and(|end| end <= target.checked_at)
+        {
             lease_expires_at
         } else {
             row.try_get("lease_released_at")?
         };
         if let Some(seconds) = released_at.and_then(|at| {
-            retry_after_seconds(at + f64::from(repo.lease_reclaim_cooldown_secs), req.now)
+            retry_after_seconds(
+                at + f64::from(repo.lease_reclaim_cooldown_secs),
+                target.checked_at,
+            )
         }) {
             return Err(DataError::ReclaimCooldown(seconds));
         }
@@ -384,10 +391,11 @@ pub(super) async fn check_dispatch(
 pub(super) async fn start_lease(
     tx: &mut PgConnection,
     req: &ClaimNodeRequest,
-    row: &PgRow,
+    target: &LockedTarget,
     policy: &SchedulePolicyRecord,
     preempted_member: Option<&str>,
 ) -> Result<ClaimedNodeLease, DataError> {
+    let row = &target.node;
     let task_id: &str = row.try_get("task_id")?;
     let version: i32 = row.try_get("version")?;
     let lease_epoch: i32 = row.try_get("lease_epoch")?;
@@ -427,7 +435,7 @@ pub(super) async fn start_lease(
     let claimed_row = apply_claim_budgets(
         tx,
         claimed_row,
-        req.now,
+        target.checked_at,
         req.available_minutes,
         req.max_verify_attempts,
     )
@@ -458,7 +466,6 @@ pub(super) async fn claim_next_node(
 ) -> Result<Option<ClaimedNodeLease>, DataError> {
     let started = Instant::now();
     let mut exclude_task_ids = req.exclude_task_ids.clone();
-    let skeleton_only = req.allowed_tiers.as_slice() == ["C"];
     let next_expiry = req.now + req.lease_ttl_seconds;
     let (lease_expiry, init_deadline) = initial_claim_expiries(
         req.now,
@@ -477,7 +484,7 @@ pub(super) async fn claim_next_node(
             tx.commit().await?;
             return Ok(None);
         }
-        super::member_quota::enforce_claim_gates(
+        let checked_at = super::member_quota::enforce_claim_gates(
             &mut tx,
             &req.member_key,
             &req.agent_id,
@@ -505,7 +512,7 @@ pub(super) async fn claim_next_node(
                 req,
                 task_ids,
                 &exclude_task_ids,
-                skeleton_only,
+                checked_at,
                 repo.lease_reclaim_cooldown_secs,
             )
             .await?
@@ -521,7 +528,8 @@ pub(super) async fn claim_next_node(
         }
         let Some(candidate) = candidate else {
             tx.commit().await?;
-            if let Some(seconds) = earliest_retry.and_then(|at| retry_after_seconds(at, req.now)) {
+            if let Some(seconds) = earliest_retry.and_then(|at| retry_after_seconds(at, checked_at))
+            {
                 return Err(DataError::ReclaimCooldown(seconds));
             }
             return Ok(None);
@@ -569,10 +577,11 @@ pub(super) async fn claim_next_node(
         )
         .await?
         .ok_or_else(|| DataError::Conflict("concurrent modification on target node".into()))?;
+        let checked_at = lease_now(&mut tx, req.now).await?;
         let row = apply_claim_budgets(
             &mut tx,
             row,
-            req.now,
+            checked_at,
             req.available_minutes,
             req.max_verify_attempts,
         )

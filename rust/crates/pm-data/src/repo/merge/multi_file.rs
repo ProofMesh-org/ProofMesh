@@ -130,6 +130,17 @@ fn decode_header(
     Ok((header, status, merge_mode, backend))
 }
 
+// READ COMMITTED refreshes a waiting UPDATE's target row, but not its nodes
+// subqueries. Wait here so those predicates see any children the planner added
+// without advancing merge_version. Missing tasks remain a conditional miss.
+async fn lock_merge_task(db: &mut sqlx::PgConnection, task_id: &str) -> Result<(), DataError> {
+    sqlx::query("SELECT task_id FROM tasks WHERE task_id = $1 FOR UPDATE")
+        .bind(task_id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
 impl PgRepositories {
     /// Atomically transitions a terminal Lean task from `single_file` to
     /// `multi_file` when its assembled source exceeds the 2 MiB single-file
@@ -142,6 +153,7 @@ impl PgRepositories {
     ) -> Result<bool, DataError> {
         let mut tx = self.pool.begin_read_write().await?;
         lock_task_merge_retry(&mut tx, task_id).await?;
+        lock_merge_task(&mut tx, task_id).await?;
         let mode = sqlx::query_scalar::<_, String>(
             "UPDATE tasks t
              SET merge_mode = CASE WHEN single_file_recovery THEN merge_mode ELSE $3 END,
@@ -391,6 +403,7 @@ impl PgRepositories {
                 .fetch_optional(&mut *tx)
                 .await?;
         }
+        lock_merge_task(&mut tx, task_id).await?;
         let (status, manifest_json, error) = match outcome {
             Ok((manifest, _, _, _)) => ("PREFLIGHT_PASSED", Some(manifest), None),
             Err(reason) => ("MERGE_FAILED", None, Some(reason)),
