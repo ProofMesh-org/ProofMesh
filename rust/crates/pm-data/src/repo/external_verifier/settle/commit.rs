@@ -180,14 +180,9 @@ pub(in crate::repo::external_verifier) async fn commit_decomposition_and_complet
             )
             .await?
             {
-                let auto_close = serde_json::from_str::<serde_json::Value>(&existing.payload_json)
-                    .ok()
-                    .and_then(|value| value.get("auto_close").cloned())
-                    .and_then(|value| value.as_array().cloned())
-                    .is_some_and(|items| !items.is_empty());
                 repo.enqueue_points_claim(
                     &mut sp,
-                    if auto_close {
+                    if outcome.status == "VERIFIED" {
                         "PROOF_SOLVED"
                     } else {
                         "DECOMP_ACCEPTED"
