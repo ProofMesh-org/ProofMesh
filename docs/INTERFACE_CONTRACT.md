@@ -269,6 +269,10 @@ Planner 和管理员可用下面两组 `inspect_task` 参数查询容量。指�
 
 对同时存在 HTTP 与 MCP 入口的**证明交付/验证作业**用例，两协议仅负责身份提取与线格式编解码，统一调用 `pm-service::mcp` 的强类型服务（不因对称性为单入口用例新增接口）：
 
+- **Lean 叶节点导入**。省略 `imports` 或传 `null` 时，Host 优先采用非空节点导入，否则继承任务导入。显式数组替换这个基础集合，`[]` 表示只用隐式 Init 作为基础。两种方式都保留依赖节点的导入，按服务端许可校验后去重排序。
+  - `submit_proof` 的草稿、正式提交和对应 HTTP 入队响应在直接导入 `Mathlib` 时附带 `import_hint`。Planner 也可用 `inspect_task(view="summary", task_id=…, node_id=…)` 查看单个叶节点的默认导入提示，此时尚未分析待提交的证明和辅助声明。示例为 `{"broad_mathlib_root":true,"suggested_imports":["Mathlib.Data.Nat.Prime.Basic"],"hint":"…"}`。建议只引用上下文中已有的模块。依赖要求根模块或无法判定时省略 `suggested_imports`。建议未经 Lean 验证，先用草稿检查。
+  - 仅草稿（MCP `mode="draft"` 或 HTTP `operation="verify_draft"`）可在省略导入时显式传 `auto_narrow_init: true`。仅当继承的有效集合恰为 `["Mathlib"]`、无依赖、无共享前言或辅助声明、语句和证明都符合保守的 Init 词法检查时，Host 才用 `imports: []` 重新组装并计算源码摘要。此时响应包含 `import_hint.broad_mathlib_root=false` 和 `suggested_imports=[]`。未知语法保留原导入。草稿照常占用一次额度，失败不会自动换导入重试。
+  - 该选项默认为 `false`。启用时纳入请求摘要，重放返回原提示。更改选项或显式导入须使用新的提交标识。正式提交如需复用已验证的精简导入，请显式传相同的数组。草稿结果不能替代正式验证。
 - **交付入队与显式/隐式 `submission_id` 语义**：HTTP `POST /api/verification-jobs` 与 MCP `tools/call submit_proof`（含 `mode="draft"`）均解码为强类型 `ProofDeliveryCommand`，共同执行 `McpService::deliver_proof`。当未配置外部 `ProofMesh-Verifier` 时入队失败关闭（HTTP `503` / MCP `isError=true`）；配置了外部验证器时通过 `ExternalVerifierBridge` 入队 `external_verification_jobs`：
   - **显式提交**（同时传 `lease_epoch` 与 `submission_id`）：在校验活动租约前先按六元组键查既有作业，先执行归属权限检查（越权返回 HTTP `403` / MCP `-32003`），再校验 `request_digest`（内容变更返回 `409` / 冲突错误）；一致则直接对账并按既有作业状态幂等返回（含终态 `retryable=true` 失败，**不**自动换新 `submission_id`）。
   - **隐式提交**（省略 `submission_id`）首次使用 `auto_<digest[..24]>`。同一操作、成员、代理、节点和租约代次下，完整请求摘要相同的重发会复用在途作业或不可重试的终态结果。仅当原租约仍具备提交资格且上一次尝试以可重试基础设施故障（`!pending && !ok && retryable`）结束时，Host 才按首次作业编号和重试序号生成新的 `auto_<24hex>` 键。并发重发共享该键，只有成功预留新作业的请求会入队并计入草稿额度。

@@ -954,6 +954,7 @@ async fn mcp_explicit_submission_replay_conflict_authz_and_pairing() {
         &mcp_call_tool(&service, &ada, "submit_proof", base_args.clone(), T0 + 5.0).await,
     );
     assert_eq!(first["pending"], true);
+    assert_eq!(first["import_hint"]["broad_mathlib_root"], true);
     assert_eq!(r.api.enqueue_count(), 1);
     assert_eq!(r.verify_attempts_used("n-exp").await, 0);
 
@@ -1584,5 +1585,59 @@ async fn verify_draft_infra_fault_refunds_budget_end_to_end_with_replay_and_epoc
         "stale infra_fault from old lease_epoch must not decrement new lease's verify_attempts_used"
     );
 
+    r.finish().await;
+}
+
+#[tokio::test]
+async fn import_hints_mcp_and_http_bind_opt_in_to_the_draft_request() {
+    let Some(r) = rig().await else { return };
+    r.task("t-import").await;
+    r.open_node("t-import", "n-import").await;
+    let lease = r.claim("n-import", "Ada:1", "Ada", T0, 600.0).await;
+    let service = r.mcp_service();
+    let ada = prover_session("Ada", "1");
+    let mut args = mcp_submit_args(
+        "n-import",
+        "Ada:1",
+        "by trivial",
+        Some(lease.lease_epoch),
+        Some("draft1"),
+    );
+    args["mode"] = json!("draft");
+    let first = assert_tool_ok_json(
+        &mcp_call_tool(&service, &ada, "submit_proof", args.clone(), T0 + 1.0).await,
+    );
+    assert_eq!(first["import_hint"]["broad_mathlib_root"], true);
+    assert_eq!(first["import_hint"]["suggested_imports"], json!([]));
+    args["auto_narrow_init"] = json!(true);
+    let conflict = mcp_call_tool(&service, &ada, "submit_proof", args.clone(), T0 + 2.0).await;
+    assert!(assert_tool_error_text(&conflict).contains("submission_id"));
+    args["submission_id"] = json!("draft2");
+    let next = assert_tool_ok_json(
+        &mcp_call_tool(&service, &ada, "submit_proof", args.clone(), T0 + 3.0).await,
+    );
+    assert_eq!(next["import_hint"]["broad_mathlib_root"], false);
+    args.as_object_mut().unwrap().remove("mode");
+    args["operation"] = json!("verify_draft");
+    let replay = service
+        .enqueue_verification_job_http(&ada, &args, T0 + 4.0)
+        .await
+        .unwrap();
+    assert_eq!(replay["job_id"], next["job_id"]);
+    assert_eq!(replay["import_hint"], next["import_hint"]);
+    assert_eq!(r.verify_attempts_used("n-import").await, 2);
+    {
+        let sent = r.api.enqueued.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(
+            sent[0].source,
+            format!("import Mathlib\n{}", sent[1].source)
+        );
+        assert_eq!(sent[0].allowed_imports, sent[1].allowed_imports);
+        assert_ne!(
+            sent[0].request.content_sha256,
+            sent[1].request.content_sha256
+        );
+    }
     r.finish().await;
 }

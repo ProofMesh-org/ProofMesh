@@ -12,11 +12,11 @@ mod replan;
 pub use merge::{MergeSweep, PENDING_POLL_MIN_INTERVAL as MERGE_POLL_MIN_INTERVAL};
 
 use super::{
-    assembly::assemble_leaf_obligation,
     client::{
         extract_peak_rss_mb, is_same_host_plan_size_rejection, is_valid_verifier_identifier,
         ExternalVerifierApi, TrustedJobStatus, VerifierLeanPayload, VerifierRequestEnvelope,
     },
+    import_hints::assemble_with_hint,
     is_lean_l1_capability, ExternalVerifierRuntime, McpDecompositionDispatchInput,
     McpDecompositionOutcome, McpProofDispatchInput, ReplanGlueVerifyInput, ReplanGlueVerifyOutcome,
 };
@@ -229,6 +229,23 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         self.api
             .sweep_stale_same_host_plans(max_age, protected)
             .await
+    }
+
+    // Return the original advice on an idempotent retry even if the node has
+    // since changed. Never re-analyze the current lease for a replay.
+    async fn replay_proof(
+        &self,
+        job: ExternalVerificationJobRecord,
+        now: f64,
+    ) -> Result<(PublicVerificationJobRecord, Option<Value>), DomainError> {
+        #[derive(serde::Deserialize)]
+        struct Advice {
+            import_hint: Option<Value>,
+        }
+        let hint = serde_json::from_str::<Advice>(&job.payload_json)
+            .ok()
+            .and_then(|a| a.import_hint);
+        Ok((self.reconcile_mcp_record(job, now).await?, hint))
     }
 
     async fn reconcile_mcp_record(
@@ -697,6 +714,14 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
         &self,
         input: McpProofDispatchInput,
     ) -> Result<PublicVerificationJobRecord, DomainError> {
+        Ok(self.dispatch_mcp_proof_with_hints(input, false).await?.0)
+    }
+
+    async fn dispatch_mcp_proof_with_hints(
+        &self,
+        input: McpProofDispatchInput,
+        auto_narrow_init: bool,
+    ) -> Result<(PublicVerificationJobRecord, Option<Value>), DomainError> {
         let started = std::time::Instant::now();
         let replay_time = || input.now + started.elapsed().as_secs_f64();
         // Explicit `(lease_epoch, submission_id)` replay runs BEFORE active-lease
@@ -728,7 +753,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
                             "submission_id already used with different payload".into(),
                         ));
                     }
-                    return self.reconcile_mcp_record(existing, replay_time()).await;
+                    return self.replay_proof(existing, replay_time()).await;
                 }
             }
         }
@@ -751,7 +776,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
             && matches!(ctx.status.as_str(), "OPEN" | "VERIFIED" | "VERIFYING")
         {
             let job = self.frozen_implicit_proof(&input, ctx.lease_epoch).await?;
-            return self.reconcile_mcp_record(job, replay_time()).await;
+            return self.replay_proof(job, replay_time()).await;
         }
         let Some(effective_agent_id) =
             resolve_effective_lease_agent_id(ctx.claimed_by.as_deref(), &input)
@@ -802,17 +827,13 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
             {
                 ImplicitSubmission::Reserve(key) => key,
                 ImplicitSubmission::Replay(existing) => {
-                    return self.reconcile_mcp_record(*existing, replay_time()).await;
+                    return self.replay_proof(*existing, replay_time()).await;
                 }
             }
         };
 
-        let assembled = assemble_leaf_obligation(
-            &ctx,
-            &input.proof_body,
-            &input.helpers,
-            input.imports.as_deref(),
-        )?;
+        let (assembled, hint) = assemble_with_hint(&ctx, &input, auto_narrow_init)?;
+        let import_hint = hint.map(|h| json!(h));
         let job_id = random_job_id()?;
         let effective_imports: Vec<String> = assembled.effective_imports.iter().cloned().collect();
         let mut stored_payload: Value =
@@ -820,6 +841,9 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
         if let Some(obj) = stored_payload.as_object_mut() {
             obj.entry("imports")
                 .or_insert_with(|| json!(effective_imports));
+            if let Some(hint) = &import_hint {
+                obj.insert("import_hint".into(), hint.clone());
+            }
         }
 
         let Some((trusted_cap, trusted_env)) = self.api.trusted_scope() else {
@@ -907,9 +931,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
                     "submission_id already used with different payload".into(),
                 ));
             }
-            return self
-                .reconcile_mcp_record(reserved.record, replay_time())
-                .await;
+            return self.replay_proof(reserved.record, replay_time()).await;
         }
 
         let path = if is_draft {
@@ -953,7 +975,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
             .await
             .map_err(DataError::into_domain)?
             .unwrap_or(reserved.record);
-        Ok(updated.to_public())
+        Ok((updated.to_public(), import_hint))
     }
 
     async fn dispatch_mcp_decomposition(
