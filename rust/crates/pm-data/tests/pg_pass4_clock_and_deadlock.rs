@@ -5,9 +5,11 @@ use pm_data::{
 };
 use pm_domain::{
     projects::{Binding, ProjectAction},
-    ClaimNodeRequest, CreateExternalVerificationJobRequest, GitHubManagement, PlannerActor,
-    ResetNodeReplanRequest, ReviewCountCounterexampleRequest, SaveCheckpointRequest,
+    ChildNodeSpec, ClaimNodeRequest, CreateExternalVerificationJobRequest, GitHubManagement,
+    PlannerActor, ReplanPreflightRequest, ResetNodeReplanRequest, ReviewCountCounterexampleRequest,
+    SaveCheckpointRequest,
 };
+use serde_json::json;
 use std::time::Duration;
 
 #[path = "common/test_schema.rs"]
@@ -484,6 +486,229 @@ async fn sweeps_lock_verifications_then_work_in_bench_order() -> TestResult {
     .fetch_one(pool)
     .await?;
     assert_eq!(skipped, 2);
+    f.finish().await;
+    Ok(())
+}
+
+fn replan_job(id: usize, now: f64) -> CreateExternalVerificationJobRequest {
+    let input = ReplanPreflightRequest {
+        expected_version: None,
+        target_node_id: "n".into(),
+        operation: "replan_node".into(),
+        keep_children: vec![],
+        shared_child_ids: vec![],
+        children: vec![ChildNodeSpec {
+            node_id: format!("c-{id}"),
+            statement: "True".into(),
+            difficulty: "normal".into(),
+            ..Default::default()
+        }],
+        glue_proof: "by trivial".into(),
+        glue_helpers: String::new(),
+    };
+    CreateExternalVerificationJobRequest {
+        job_id: format!("vj_{id:032x}"),
+        operation: "replan_node".into(),
+        node_id: "n".into(),
+        task_id: "t".into(),
+        node_version: 1,
+        lease_epoch: 0,
+        agent_id: "owner".into(),
+        member_id: "owner".into(),
+        authenticated_member: Some("owner".into()),
+        instance_session: None,
+        submission_id: format!("replan-sub-{id}"),
+        explicit_submission: false,
+        request_digest: format!("{id:064x}"),
+        payload_json: json!({
+            "input": input,
+            "context_digest": "ctx",
+            "scope_digest": "scope",
+        })
+        .to_string(),
+        verifier_target: "trusted".into(),
+        verifier_request_id: format!("pending-replan-{id}"),
+        verifier_request_json: json!({"request_id": format!("pmreplan-{id}")}).to_string(),
+        lease_ttl_seconds: 0.0,
+        now,
+    }
+}
+
+#[tokio::test]
+async fn replan_recovery_window_and_single_resend_use_primary_clock() -> TestResult {
+    let Some(f) = Fixture::new().await else {
+        return Ok(());
+    };
+    f.claim().await;
+    let before = f.now().await;
+    let fast = before + 7200.;
+    let slow = before - 7200.;
+
+    let job = f
+        .repo
+        .reserve_external_job(&replan_job(10, fast))
+        .await?
+        .record;
+    assert!((before..=f.now().await).contains(&job.created_at));
+    assert_eq!(job.updated_at, job.created_at);
+
+    // external_job_clock_now ignores skewed Host timestamps on real PG schemas.
+    let pg_fast = f.repo.external_job_clock_now(fast).await?;
+    let pg_slow = f.repo.external_job_clock_now(slow).await?;
+    let after_clock = f.now().await;
+    assert!((before..=after_clock).contains(&pg_fast));
+    assert!((before..=after_clock).contains(&pg_slow));
+
+    // Fresh reservation: a +2h fast Host can neither resend nor expire it.
+    assert!(!f.repo.claim_replan_resend(&job, fast, fast - 30.).await?);
+    let kept = f
+        .repo
+        .expire_missing_replan_job(&job, fast - 30., r#"{"ok":false}"#, fast)
+        .await?
+        .unwrap();
+    assert!(kept.pending);
+
+    // A -2h slow Host touching the job must never move updated_at backwards.
+    f.repo.touch_external_job(&job.job_id, slow).await?;
+    let touched = f.repo.get_external_job(&job.job_id).await?.unwrap();
+    assert!(touched.updated_at >= job.created_at);
+    assert!((before..=f.now().await).contains(&touched.updated_at));
+
+    // Age into the (30s, 60s] recovery window: fast Host still cannot expire,
+    // while a -2h slow Host can claim the single resend on the primary clock.
+    sqlx::query(
+        "UPDATE external_verification_jobs
+         SET created_at = extract(epoch FROM clock_timestamp()) - 40.0
+         WHERE job_id = $1",
+    )
+    .bind(&job.job_id)
+    .execute(f.pool.pool())
+    .await?;
+    assert!(
+        f.repo
+            .expire_missing_replan_job(&job, fast - 30., r#"{"ok":false}"#, fast)
+            .await?
+            .unwrap()
+            .pending
+    );
+    let resend_before = f.now().await;
+    assert!(f.repo.claim_replan_resend(&job, slow, slow - 30.).await?);
+    let (resend_at, updated_at): (Option<f64>, f64) = sqlx::query_as(
+        "SELECT replan_resend_at, updated_at FROM external_verification_jobs WHERE job_id = $1",
+    )
+    .bind(&job.job_id)
+    .fetch_one(f.pool.pool())
+    .await?;
+    let resend_at = resend_at.expect("replan_resend_at must be set");
+    assert!((resend_before..=f.now().await).contains(&resend_at));
+    assert!((resend_before..=f.now().await).contains(&updated_at));
+
+    // Single-resend guarantee: a second claim is rejected even after the grace period.
+    assert!(!f.repo.claim_replan_resend(&job, fast, fast - 30.).await?);
+
+    // Past 60s total age, an active resend (<30s old) still blocks expiration.
+    sqlx::query(
+        "UPDATE external_verification_jobs
+         SET created_at = extract(epoch FROM clock_timestamp()) - 70.0,
+             replan_resend_at = extract(epoch FROM clock_timestamp()) - 10.0
+         WHERE job_id = $1",
+    )
+    .bind(&job.job_id)
+    .execute(f.pool.pool())
+    .await?;
+    assert!(
+        f.repo
+            .expire_missing_replan_job(&job, fast - 30., r#"{"ok":false}"#, fast)
+            .await?
+            .unwrap()
+            .pending
+    );
+
+    // Once the resend also ages past 30s, a -2h slow Host can expire it and
+    // second resend attempts remain rejected.
+    sqlx::query(
+        "UPDATE external_verification_jobs
+         SET replan_resend_at = extract(epoch FROM clock_timestamp()) - 35.0
+         WHERE job_id = $1",
+    )
+    .bind(&job.job_id)
+    .execute(f.pool.pool())
+    .await?;
+    assert!(!f.repo.claim_replan_resend(&job, slow, slow - 30.).await?);
+    let expire_before = f.now().await;
+    let expired = f
+        .repo
+        .expire_missing_replan_job(&job, slow - 30., r#"{"ok":false,"retryable":true}"#, slow)
+        .await?
+        .unwrap();
+    assert!(!expired.pending);
+    assert_eq!(expired.status, "DONE");
+    assert!((expire_before..=f.now().await).contains(&expired.updated_at));
+    let run_duration_ms: i64 = sqlx::query_scalar(
+        "SELECT duration_ms FROM verifications WHERE node_id = 'n' ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_one(f.pool.pool())
+    .await?;
+    assert!(
+        (65_000..=80_000).contains(&run_duration_ms),
+        "expected primary-clock duration_ms around 70s, got {run_duration_ms}"
+    );
+    f.finish().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn request_attach_replace_and_touch_use_primary_clock_without_regression() -> TestResult {
+    let Some(f) = Fixture::new().await else {
+        return Ok(());
+    };
+    f.claim().await;
+    let before = f.now().await;
+    let slow = before - 7200.;
+    let fast = before + 7200.;
+
+    let replan = f
+        .repo
+        .reserve_external_job(&replan_job(11, fast))
+        .await?
+        .record;
+    assert!((before..=f.now().await).contains(&replan.created_at));
+
+    // Inline plan replacement with a -2h slow Host stays on primary time.
+    let replaced = f
+        .repo
+        .replace_decomposition_plan(
+            &replan,
+            "pending-replan-11b",
+            &replan.verifier_request_json,
+            &replan.payload_json,
+            slow,
+        )
+        .await?
+        .unwrap();
+    assert!(replaced.updated_at >= replan.created_at);
+    assert!((before..=f.now().await).contains(&replaced.updated_at));
+
+    // Request acknowledgement with a -2h slow Host stays on primary time.
+    let attached = f
+        .repo
+        .attach_external_job_request(
+            &replan.job_id,
+            "pmreplan-11",
+            &replan.verifier_request_json,
+            slow,
+        )
+        .await?
+        .unwrap();
+    assert!(attached.updated_at >= replaced.updated_at);
+    assert!((before..=f.now().await).contains(&attached.updated_at));
+
+    // Touch with a +2h fast Host also writes primary time (not +7200s ahead).
+    f.repo.touch_external_job(&replan.job_id, fast).await?;
+    let touched = f.repo.get_external_job(&replan.job_id).await?.unwrap();
+    assert!(touched.updated_at >= attached.updated_at);
+    assert!((before..=f.now().await).contains(&touched.updated_at));
+
     f.finish().await;
     Ok(())
 }

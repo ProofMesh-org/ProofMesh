@@ -216,11 +216,16 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         }
         // The sweeper, job reads and submission replays can all see a reservation
         // before enqueue returns. A status lookup here would race the enqueue.
-        if job.verifier_request_id.starts_with("pending-")
-            && now - job.created_at <= DISPATCH_TIMEOUT_SECS
-        {
-            let _ = self.repo.touch_external_job(&job.job_id, now).await;
-            return Ok(job.to_public());
+        if job.verifier_request_id.starts_with("pending-") {
+            let checked_now = self
+                .repo
+                .external_job_clock_now(now)
+                .await
+                .map_err(DataError::into_domain)?;
+            if checked_now - job.created_at <= DISPATCH_TIMEOUT_SECS {
+                let _ = self.repo.touch_external_job(&job.job_id, now).await;
+                return Ok(job.to_public());
+            }
         }
         // Gracefully retire any legacy pre-upgrade `pm-draft-server` row whose
         // stored request envelope was `{}`.

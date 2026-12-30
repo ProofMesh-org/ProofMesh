@@ -145,6 +145,14 @@ pub trait ExternalVerifierRepository: Send + Sync {
 
     async fn touch_external_job(&self, job_id: &str, now: f64) -> Result<(), DataError>;
 
+    /// Authoritative clock for external verification job age and recovery windows.
+    /// PostgreSQL repositories sample the primary clock (preserving debug-only
+    /// historical test fixtures via `lease_now`); in-memory test repositories
+    /// fall back to the caller's timestamp.
+    async fn external_job_clock_now(&self, fallback_now: f64) -> Result<f64, DataError> {
+        Ok(fallback_now)
+    }
+
     /// Preserve a pending proof on an inconclusive probe while its lease can
     /// still settle. Only repositories able to fence the lease may retire it.
     async fn reconcile_unconfirmed_proof(

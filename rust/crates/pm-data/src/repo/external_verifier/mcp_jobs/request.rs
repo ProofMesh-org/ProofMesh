@@ -11,36 +11,45 @@ async fn begin_request_update<'a>(
     job_id: &str,
     request_id: &str,
     now: f64,
-) -> Result<sqlx::Transaction<'a, sqlx::Postgres>, DataError> {
-    let started = std::time::Instant::now();
+) -> Result<(sqlx::Transaction<'a, sqlx::Postgres>, f64), DataError> {
     let mut tx = repo.pool.begin_read_write().await?;
     // Preparing an inline plan retains the placeholder. Its fallback may
     // transition directly to an acknowledged request via plan replacement.
-    if request_id.starts_with("pending-") {
-        return Ok(tx);
-    }
-    // Discover the gate keys via MVCC. Locking the job here would invert
-    // the node -> job order used by abort, replacement and settlement.
-    let target: Option<(String, String, String)> = sqlx::query_as(
-        "SELECT node_id, member_id, agent_id FROM external_verification_jobs
-         WHERE job_id = $1 AND pending AND lease_extension_until IS NOT NULL
-           AND verifier_request_id LIKE 'pending-%'",
-    )
-    .bind(job_id)
-    .fetch_optional(&mut *tx)
-    .await?;
+    let target: Option<(String, String, String)> = if request_id.starts_with("pending-") {
+        None
+    } else {
+        // Discover the gate keys via MVCC. Locking the job here would invert
+        // the node -> job order used by abort, replacement and settlement.
+        sqlx::query_as(
+            "SELECT node_id, member_id, agent_id FROM external_verification_jobs
+             WHERE job_id = $1 AND pending AND lease_extension_until IS NOT NULL
+               AND verifier_request_id LIKE 'pending-%'",
+        )
+        .bind(job_id)
+        .fetch_optional(&mut *tx)
+        .await?
+    };
     let Some((node_id, member, agent)) = target else {
-        return Ok(tx);
+        sqlx::query("SELECT 1 FROM external_verification_jobs WHERE job_id = $1 FOR UPDATE")
+            .bind(job_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let checked_at = lease_now(&mut tx, now).await?;
+        return Ok((tx, checked_at));
     };
     lock_claim_gates(&mut tx, &member, &agent, true).await?;
     sqlx::query("SELECT 1 FROM nodes WHERE node_id = $1 FOR UPDATE")
         .bind(&node_id)
         .fetch_optional(&mut *tx)
         .await?;
+    sqlx::query("SELECT 1 FROM external_verification_jobs WHERE job_id = $1 FOR UPDATE")
+        .bind(job_id)
+        .fetch_optional(&mut *tx)
+        .await?;
 
     // Only eligibility uses the post-lock clock. A recovered acknowledgement
     // still credits the original submission (j.created_at), never the probe.
-    let checked_at = lease_now(&mut tx, now + started.elapsed().as_secs_f64()).await?;
+    let checked_at = lease_now(&mut tx, now).await?;
     sqlx::query(
         "WITH credited AS (
             UPDATE nodes n
@@ -72,7 +81,7 @@ async fn begin_request_update<'a>(
     .bind(agent)
     .execute(&mut *tx)
     .await?;
-    Ok(tx)
+    Ok((tx, checked_at))
 }
 
 pub(in crate::repo::external_verifier) async fn replace_decomposition_plan(
@@ -86,18 +95,18 @@ pub(in crate::repo::external_verifier) async fn replace_decomposition_plan(
     let sql = format!(
         "UPDATE external_verification_jobs
          SET verifier_request_id = $3, verifier_request_json = $4,
-             payload_json = $5, updated_at = $6
+             payload_json = $5, updated_at = GREATEST(updated_at, $6)
          WHERE job_id = $1 AND verifier_request_json = $2 AND pending
          RETURNING {SELECT_EXTERNAL_JOB_COLUMNS}"
     );
-    let mut tx = begin_request_update(repo, &job.job_id, request_id, now).await?;
+    let (mut tx, checked_at) = begin_request_update(repo, &job.job_id, request_id, now).await?;
     let row = sqlx::query(&sql)
         .bind(&job.job_id)
         .bind(&job.verifier_request_json)
         .bind(request_id)
         .bind(request_json)
         .bind(payload_json)
-        .bind(now)
+        .bind(checked_at)
         .fetch_optional(&mut *tx)
         .await?;
     let Some(row) = row else {
@@ -120,17 +129,17 @@ pub(in crate::repo::external_verifier) async fn attach_external_job_request(
         "UPDATE external_verification_jobs
          SET verifier_request_id = $2, unconfirmed_since = NULL, unconfirmed_probes = 0,
              verifier_request_json = $3,
-             updated_at = $4
+             updated_at = GREATEST(updated_at, $4)
          WHERE job_id = $1 AND pending = TRUE
            AND verifier_request_id LIKE 'pending-%' AND verifier_request_json = $3
          RETURNING {SELECT_EXTERNAL_JOB_COLUMNS}"
     );
-    let mut tx = begin_request_update(repo, job_id, verifier_request_id, now).await?;
+    let (mut tx, checked_at) = begin_request_update(repo, job_id, verifier_request_id, now).await?;
     let row = sqlx::query(&sql)
         .bind(job_id)
         .bind(verifier_request_id)
         .bind(verifier_request_json)
-        .bind(now)
+        .bind(checked_at)
         .fetch_optional(&mut *tx)
         .await?;
     let Some(row) = row else {

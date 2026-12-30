@@ -67,21 +67,42 @@ pub(in crate::repo::external_verifier) async fn list_pending_external_jobs(
     rows.iter().map(decode_external_job).collect()
 }
 
+pub(in crate::repo::external_verifier) async fn external_job_clock_now(
+    repo: &PgRepositories,
+    caller_now: f64,
+) -> Result<f64, DataError> {
+    let mut tx = repo.pool.begin_read_only().await?;
+    let checked_at = crate::lease_clock::lease_now(&mut tx, caller_now).await?;
+    tx.commit().await?;
+    Ok(checked_at)
+}
+
 pub(in crate::repo::external_verifier) async fn touch_external_job(
     repo: &PgRepositories,
     job_id: &str,
     now: f64,
 ) -> Result<(), DataError> {
     let mut tx = repo.pool.begin_read_write().await?;
-    sqlx::query(
-        "UPDATE external_verification_jobs
-         SET updated_at = $2, unconfirmed_since = NULL, unconfirmed_probes = 0
-         WHERE job_id = $1 AND pending = TRUE",
+    let locked: Option<i32> = sqlx::query_scalar(
+        "SELECT 1 FROM external_verification_jobs WHERE job_id = $1 AND pending = TRUE FOR UPDATE",
     )
     .bind(job_id)
-    .bind(now)
-    .execute(&mut *tx)
+    .fetch_optional(&mut *tx)
     .await?;
+    if locked.is_some() {
+        let checked_at = crate::lease_clock::lease_now(&mut tx, now).await?;
+        sqlx::query(
+            "UPDATE external_verification_jobs
+             SET updated_at = GREATEST(updated_at, $2),
+                 unconfirmed_since = NULL,
+                 unconfirmed_probes = 0
+             WHERE job_id = $1 AND pending = TRUE",
+        )
+        .bind(job_id)
+        .bind(checked_at)
+        .execute(&mut *tx)
+        .await?;
+    }
     tx.commit().await?;
     Ok(())
 }
@@ -93,17 +114,36 @@ pub(in crate::repo::external_verifier) async fn claim_replan_resend(
     cutoff: f64,
 ) -> Result<bool, DataError> {
     let mut tx = repo.pool.begin_read_write().await?;
+    let locked: Option<i32> =
+        sqlx::query_scalar("SELECT 1 FROM external_verification_jobs WHERE job_id = $1 FOR UPDATE")
+            .bind(&job.job_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if locked.is_none() {
+        tx.commit().await?;
+        return Ok(false);
+    }
+    // Sample the primary clock strictly after taking the row lock so a skewed
+    // Host clock or lock wait can neither claim early nor bypass the single
+    // resend and recovery-window bounds.
+    let checked_at = crate::lease_clock::lease_now(&mut tx, now).await?;
+    let grace_secs = (now - cutoff).max(super::super::REPLAN_DISPATCH_TIMEOUT_SECS);
+    let pg_cutoff = checked_at - grace_secs;
     let claim = sqlx::query(
-        "UPDATE external_verification_jobs SET replan_resend_at = $2, updated_at = $2
+        "UPDATE external_verification_jobs
+         SET replan_resend_at = $2, updated_at = GREATEST(updated_at, $2)
          WHERE job_id = $1 AND pending AND verifier_request_id LIKE 'pending-%'
            AND operation IN ('propose_replan', 'replan_node')
            AND verifier_request_json = $3
-           AND COALESCE(replan_resend_at, created_at) < $4",
+           AND replan_resend_at IS NULL
+           AND created_at < $4
+           AND $2 - created_at <= $5",
     )
     .bind(&job.job_id)
-    .bind(now)
+    .bind(checked_at)
     .bind(&job.verifier_request_json)
-    .bind(cutoff)
+    .bind(pg_cutoff)
+    .bind(super::super::REPLAN_RECOVERY_SECS)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;

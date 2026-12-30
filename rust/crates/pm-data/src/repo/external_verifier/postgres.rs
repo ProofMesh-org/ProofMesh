@@ -163,6 +163,10 @@ impl ExternalVerifierRepository for PgRepositories {
         mcp_jobs::touch_external_job(self, job_id, now).await
     }
 
+    async fn external_job_clock_now(&self, fallback_now: f64) -> Result<f64, DataError> {
+        mcp_jobs::external_job_clock_now(self, fallback_now).await
+    }
+
     async fn reconcile_unconfirmed_proof(
         &self,
         job: &ExternalVerificationJobRecord,

@@ -183,24 +183,29 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         // Recover a crash between reservation and dispatch only after the RPC
         // grace period, a fresh authorized call, and a definitive remote 404.
         // A lost acknowledgement reuses the original envelope in all cases.
-        let probe_at = now + started.elapsed().as_secs_f64();
-        let recover = !reservation.inserted
-            && job.verifier_request_id.starts_with("pending-")
-            && probe_at - job.created_at > DISPATCH_TIMEOUT_SECS
-            && probe_at - job.created_at <= REPLAN_RECOVERY_SECS
-            && matches!(
-                self.api.probe_trusted_status(&payload.request).await,
-                Err(DomainError::NotFound(_))
-            )
-            && self
+        let mut recover = false;
+        if !reservation.inserted && job.verifier_request_id.starts_with("pending-") {
+            let probe_at = self
                 .repo
-                .claim_replan_resend(
-                    &job,
-                    now + started.elapsed().as_secs_f64(),
-                    probe_at - DISPATCH_TIMEOUT_SECS,
-                )
+                .external_job_clock_now(now + started.elapsed().as_secs_f64())
                 .await
                 .map_err(DataError::into_domain)?;
+            let probe_started = Instant::now();
+            if probe_at - job.created_at > DISPATCH_TIMEOUT_SECS
+                && probe_at - job.created_at <= REPLAN_RECOVERY_SECS
+                && matches!(
+                    self.api.probe_trusted_status(&payload.request).await,
+                    Err(DomainError::NotFound(_))
+                )
+            {
+                let after_probe = probe_at + probe_started.elapsed().as_secs_f64();
+                recover = self
+                    .repo
+                    .claim_replan_resend(&job, after_probe, probe_at - DISPATCH_TIMEOUT_SECS)
+                    .await
+                    .map_err(DataError::into_domain)?;
+            }
+        }
         if reservation.inserted || recover {
             self.import_metrics.record(ImportPath::Replan, profile);
             match self.api.enqueue_trusted_lean(payload).await {

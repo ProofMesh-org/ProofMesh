@@ -49,9 +49,14 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             return self.complete_mcp_fault(job, &fault.to_string(), now).await;
         }
         let started = Instant::now();
-        let probe_at = now;
         // A pre-ack probe must not remove a same-host plan on an early 404.
-        let status = if unconfirmed {
+        let (probe_at, probe_started, status) = if unconfirmed {
+            let probe_at = self
+                .repo
+                .external_job_clock_now(now)
+                .await
+                .map_err(DataError::into_domain)?;
+            let probe_started = Instant::now();
             let status = self.api.probe_trusted_status(&req).await;
             if status.is_ok() {
                 self.repo
@@ -59,14 +64,14 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                         &job.job_id,
                         &req.request_id,
                         &job.verifier_request_json,
-                        now,
+                        probe_at + probe_started.elapsed().as_secs_f64(),
                     )
                     .await
                     .map_err(DataError::into_domain)?;
             }
-            status
+            (Some(probe_at), Some(probe_started), status)
         } else {
-            self.api.poll_trusted_status(&req).await
+            (None, None, self.api.poll_trusted_status(&req).await)
         };
         let now = now + started.elapsed().as_secs_f64();
         let (passed, receipt) = match status {
@@ -80,7 +85,11 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 );
                 return self.complete_mcp_fault(job, &fault.to_string(), now).await;
             }
-            Err(DomainError::NotFound(_)) if probe_at - job.created_at > REPLAN_RECOVERY_SECS => {
+            Err(DomainError::NotFound(_))
+                if probe_at.is_some_and(|at| at - job.created_at > REPLAN_RECOVERY_SECS) =>
+            {
+                let probe_at = probe_at.unwrap();
+                let after_probe = probe_at + probe_started.unwrap().elapsed().as_secs_f64();
                 let fault = replan_fault(
                     &req.request_id,
                     "dispatch",
@@ -94,7 +103,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                         &job,
                         probe_at - DISPATCH_TIMEOUT_SECS,
                         &fault.to_string(),
-                        now,
+                        after_probe,
                     )
                     .await
                     .map_err(DataError::into_domain)?

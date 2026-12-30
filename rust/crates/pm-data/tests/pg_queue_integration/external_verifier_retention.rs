@@ -159,7 +159,17 @@ async fn settled_bytes_history_replays_and_late_receipts() {
             g.eligible_payload_bytes,
             if op == "propose_replan" { 0 } else { pair[1].5 }
         );
-        assert!((g.max_age_secs - g.median_age_secs - 50.0).abs() < 1.0);
+        let spacing = pair[1].2.created_at - pair[0].2.created_at;
+        assert!(
+            (spacing - 100.0).abs() < 1.0,
+            "unexpected created_at spacing for {op}: {spacing}"
+        );
+        assert!(
+            (g.max_age_secs - g.median_age_secs - spacing / 2.0).abs() < 0.001,
+            "retention age delta mismatch for {op}: max={} median={} spacing={spacing}",
+            g.max_age_secs,
+            g.median_age_secs
+        );
     }
     for expected in [1, 1, 0] {
         assert_eq!(
