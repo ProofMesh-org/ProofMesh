@@ -4,11 +4,16 @@
 //! retired in migration 0026 (#1018) when verification moved to the independent
 //! `ProofMesh-Verifier` repository. These projections preserve the stable JSON
 //! wire contracts and enrich live pools from external verifier endpoints.
+//! Upstream fetch/merge lives in `client`, row normalization in `worker`,
+//! per-lane capacity math in `capacity`, and job counters in `jobs` (#1426).
 
 mod capacity;
 mod client;
 mod jobs;
 mod worker;
+
+#[cfg(test)]
+mod contract_tests;
 
 use super::import_evidence::WorkerImportState;
 use super::{redact, schedule, LiveService, LiveSnapshot};
@@ -77,6 +82,51 @@ pub(crate) struct ExternalVerifierPoolSnapshot {
     pub worker_attempt_ms: Option<Value>,
     #[serde(default)]
     pub peak_rss_mb: Option<Value>,
+    // --- #1383 / PMEV #45 capacity & history completeness metadata ---
+    #[serde(default)]
+    pub sources_total: usize,
+    #[serde(default)]
+    pub sources_reported: usize,
+    #[serde(default)]
+    pub sources_unavailable: usize,
+    #[serde(default)]
+    pub details_truncated: bool,
+    #[serde(default)]
+    pub jobs_reported: bool,
+    /// PMEV #45 pool-wide `capacity_partial` (any ready pool worker missing a
+    /// fresh negotiated capacity report). Propagates to every lane `partial`
+    /// and `capacity_status.partial`, and suppresses `available_*` aggregates.
+    #[serde(default)]
+    pub capacity_partial: bool,
+    /// Internal only: queue classification is unsafe to expose (contradictory
+    /// counts or unproven multi-source overlap/multi-lane merging).
+    #[serde(default)]
+    pub queue_split_unsafe: bool,
+    /// Pool-level partiality from conservative overlap/uncertain merging,
+    /// self-contradictory totals, malformed extension flags, or contradictory
+    /// worker detail metadata. Internal only.
+    #[serde(default)]
+    pub telemetry_partial: bool,
+    /// Distinct (non-replica) sources merged into pool totals. Internal only.
+    #[serde(default)]
+    pub distinct_sources_reported: usize,
+    /// Number of connected source components across all distinct sources,
+    /// used for summary coverage checks. Internal only.
+    #[serde(default)]
+    pub merge_component_count: usize,
+    /// Optional upstream `capacity_by_lane` summaries (Host-compatible extension
+    /// only, still unpublished by PMEV #45) tagged with merge component identity.
+    /// PMEV `lanes[]` is a queue/lease summary and is NEVER collected here.
+    /// Never read from persisted/external JSON directly.
+    #[serde(skip)]
+    pub lane_summaries: BTreeMap<String, Vec<capacity::LaneSummaryObservation>>,
+    /// All normalized observations per non-empty `worker_id` from distinct
+    /// sources, used ONLY by `capacity::project` to build lane capability views.
+    /// `workers` itself is never capability-merged, so import evidence, MCP
+    /// `get_cluster_verifiers`, and `/api/verifiers` rows keep configured-priority
+    /// first-row semantics.
+    #[serde(skip)]
+    pub capacity_capability_rows: BTreeMap<String, Vec<Value>>,
 }
 
 struct PoolSample {
@@ -88,6 +138,7 @@ pub struct ExternalVerifierPoolClient {
     http: reqwest::Client,
     summary: Option<(String, Option<String>)>,
     trusted: Vec<(String, String)>,
+    sources_total: usize,
     cache: Mutex<Arc<OnceCell<PoolSample>>>,
     latest_import_snapshot: Arc<RwLock<Option<Vec<WorkerImportState>>>>,
 }
@@ -95,7 +146,7 @@ pub struct ExternalVerifierPoolClient {
 /// Fields exposed per worker inside `GET /api/admin/overview` (`live.workers`).
 /// Hardware fields (`hardware`, `hardware_at`) are intentionally excluded to
 /// match `proofmesh-web`'s `AdminWorker` contract.
-const ADMIN_WORKER_FIELDS: [&str; 24] = [
+const ADMIN_WORKER_FIELDS: [&str; 30] = [
     "trusted_dispatch",
     "verification_checks",
     "environment_faults",
@@ -107,10 +158,16 @@ const ADMIN_WORKER_FIELDS: [&str; 24] = [
     "display_name",
     "member_id",
     "status",
+    "ready",
     "trusted",
     "participant_shared_drafts",
     "active_jobs",
     "max_concurrency",
+    "available_slots",
+    "available_trusted_slots",
+    "available_draft_slots",
+    "capacity_reason",
+    "capacity_expires_at",
     "worker_version",
     "health_status",
     "last_selfcheck",
@@ -129,6 +186,9 @@ pub(super) fn live_verifiers_summary(
     backend: &str,
     include_private_details: bool,
     pool: Option<&ExternalVerifierPoolSnapshot>,
+    pool_configured: bool,
+    pool_sources_total: usize,
+    now: f64,
 ) -> Value {
     let mut jobs = zero_jobs();
     let (online_workers, total_workers, busy_slots, total_slots, queued_count) = match pool {
@@ -188,6 +248,12 @@ pub(super) fn live_verifiers_summary(
             json!({"samples": 0, "p50": null, "p95": null, "max": null}),
         ),
     };
+    let (lane_capacity, capacity_status) = capacity::project(capacity::ProjectArgs {
+        pool,
+        pool_configured,
+        sources_total: pool_sources_total,
+        now,
+    });
     let mut summary = json!({
         "online_workers": online_workers,
         "total_workers": total_workers,
@@ -196,7 +262,9 @@ pub(super) fn live_verifiers_summary(
         "verifier_mode": mode,
         "backend": backend,
         "jobs": jobs,
-        "capacity": capacity::project(pool),
+        "jobs_reported": pool.is_some_and(|p| p.jobs_reported),
+        "capacity": lane_capacity,
+        "capacity_status": capacity_status,
         "capacity_alerts": [],
         "attempt_classes": attempt_classes,
         "module_builds": {},
@@ -218,10 +286,14 @@ pub(super) fn live_verifiers_summary(
 pub(super) fn project_verifier_pool<R, S: SystemRepository>(
     svc: &LiveService<R, S>,
     pool: Option<&ExternalVerifierPoolSnapshot>,
+    pool_configured: bool,
+    pool_sources_total: usize,
+    now: f64,
 ) -> Result<LiveSnapshot, DomainError> {
     let runtime = svc.runtime()?;
     let mut jobs = zero_jobs();
-    let (workers, online_workers, total_workers, queued_count) = match pool {
+    let (workers, online_workers, total_workers, busy_slots, total_slots, queued_count) = match pool
+    {
         Some(p) => {
             jobs = project_jobs(p);
             let queued = jobs["QUEUED"];
@@ -229,10 +301,12 @@ pub(super) fn project_verifier_pool<R, S: SystemRepository>(
                 p.workers.clone(),
                 p.online_workers,
                 p.total_workers.max(p.online_workers),
+                p.busy_slots.max(0),
+                p.total_slots.max(0),
                 queued,
             )
         }
-        None => (Vec::new(), 0, 0, 0),
+        None => (Vec::new(), 0, 0, 0, 0, 0),
     };
     let (
         attempt_classes,
@@ -269,14 +343,24 @@ pub(super) fn project_verifier_pool<R, S: SystemRepository>(
             json!({"samples": 0, "p50": null, "p95": null, "max": null}),
         ),
     };
+    let (lane_capacity, capacity_status) = capacity::project(capacity::ProjectArgs {
+        pool,
+        pool_configured,
+        sources_total: pool_sources_total,
+        now,
+    });
     let mut payload = json!({
         "verifier_mode": runtime.verifier_mode,
         "backend": runtime.backend,
         "online_workers": online_workers,
         "total_workers": total_workers,
+        "busy_slots": busy_slots,
+        "total_slots": total_slots,
         "jobs": jobs,
+        "jobs_reported": pool.is_some_and(|p| p.jobs_reported),
         "workers": workers,
-        "capacity": capacity::project(pool),
+        "capacity": lane_capacity,
+        "capacity_status": capacity_status,
         "capacity_alerts": [],
         "attempt_classes": attempt_classes,
         "module_builds": {},
@@ -287,13 +371,23 @@ pub(super) fn project_verifier_pool<R, S: SystemRepository>(
         "worker_attempt_ms": worker_attempt_ms,
         "peak_rss_mb": peak_rss_mb,
     });
+    // #1404: optional queue split and per-queue availability on `/api/verifiers`.
+    // Hard invariant: whenever classification is emitted, t + d == jobs.QUEUED
+    // == queued.count. Missing classification, contradictions, partial source
+    // failure, truncation, or partial telemetry omit fields rather than fake 0.
     if let Some(p) = pool {
         if let Some((trusted, draft)) = p.queue_split {
-            payload["queued_trusted_jobs"] = json!(trusted);
-            payload["queued_draft_jobs"] = json!(draft);
-            if let Some((trusted, draft)) = capacity::available_by_queue(p) {
-                payload["available_trusted_slots"] = json!(trusted);
-                payload["available_draft_slots"] = json!(draft);
+            if trusted >= 0
+                && draft >= 0
+                && p.queued_jobs >= 0
+                && trusted.checked_add(draft) == Some(p.queued_jobs)
+            {
+                payload["queued_trusted_jobs"] = json!(trusted);
+                payload["queued_draft_jobs"] = json!(draft);
+                if let Some((avail_trusted, avail_draft)) = capacity::available_by_queue(p) {
+                    payload["available_trusted_slots"] = json!(avail_trusted);
+                    payload["available_draft_slots"] = json!(avail_draft);
+                }
             }
         }
     }
@@ -349,7 +443,12 @@ pub(super) fn project_member_workers(
                     out.insert(field.into(), val.clone());
                 }
             }
-            for extra in ["jobs_completed", "jobs_failed", "last_heartbeat_at"] {
+            for extra in [
+                "jobs_completed",
+                "jobs_failed",
+                "jobs_reported",
+                "last_heartbeat_at",
+            ] {
                 if let Some(val) = worker.get(extra) {
                     out.insert(extra.into(), val.clone());
                 }

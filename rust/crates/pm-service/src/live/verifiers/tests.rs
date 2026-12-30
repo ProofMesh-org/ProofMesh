@@ -1,5 +1,6 @@
 use super::*;
 
+mod capacity_tests;
 mod client;
 
 #[test]
@@ -66,12 +67,9 @@ fn project_admin_live_excludes_hardware_fields_from_workers() {
     assert_eq!(admin_live["online"]["provers"], 1);
 }
 
-#[test]
-fn project_verifier_pool_emits_online_and_total_workers() {
+fn test_live_service() -> LiveService<(), pm_data::MockSystemRepository> {
     use crate::auth::StaticTokenConfig;
     use crate::live::tiers::TierConfig;
-    use crate::live::LiveService;
-
     let info = pm_domain::RuntimeInfo {
         service: pm_domain::SERVICE_NAME.to_string(),
         version: pm_domain::HOST_VERSION.to_string(),
@@ -84,17 +82,23 @@ fn project_verifier_pool_emits_online_and_total_workers() {
         github_login: false,
         endpoints: pm_domain::RuntimeEndpoints::default(),
     };
-    let svc = LiveService::new(
+    LiveService::new(
         (),
         pm_data::MockSystemRepository::new(info),
         &StaticTokenConfig::default(),
         TierConfig::default(),
-    );
+    )
+}
 
-    let empty = project_verifier_pool(&svc, None).unwrap();
+#[test]
+fn project_verifier_pool_emits_online_and_total_workers() {
+    let svc = test_live_service();
+    let now = 1_700_000_000.0;
+    let empty = project_verifier_pool(&svc, None, false, 0, now).unwrap();
     assert_eq!(empty.payload["online_workers"], 0);
     assert_eq!(empty.payload["total_workers"], 0);
     assert_eq!(empty.payload["workers"], json!([]));
+    assert!(empty.payload.get("queued_trusted_jobs").is_none());
 
     let snap = ExternalVerifierPoolSnapshot {
         online_workers: 3,
@@ -103,10 +107,11 @@ fn project_verifier_pool_emits_online_and_total_workers() {
         queued_jobs: 4,
         ..Default::default()
     };
-    let populated = project_verifier_pool(&svc, Some(&snap)).unwrap();
+    let populated = project_verifier_pool(&svc, Some(&snap), true, 1, now).unwrap();
     assert_eq!(populated.payload["online_workers"], 3);
     assert_eq!(populated.payload["total_workers"], 3);
     assert_eq!(populated.payload["jobs"]["QUEUED"], 4);
+    assert_eq!(populated.payload["queued"]["count"], 4);
 
     assert!(populated.payload.get("queued_trusted_jobs").is_none());
     assert!(populated.payload.get("available_draft_slots").is_none());
@@ -123,17 +128,35 @@ fn project_verifier_pool_emits_online_and_total_workers() {
         })],
         ..Default::default()
     };
-    let pool = project_verifier_pool(&svc, Some(&shared)).unwrap();
+    let pool = project_verifier_pool(&svc, Some(&shared), true, 1, now).unwrap();
     assert_eq!(pool.payload["queued_trusted_jobs"], 4);
     assert_eq!(pool.payload["queued_draft_jobs"], 0);
     assert_eq!(pool.payload["queued"]["count"], 4);
+    assert_eq!(pool.payload["jobs"]["QUEUED"], 4);
     assert_eq!(pool.payload["available_trusted_slots"], 2);
     assert_eq!(pool.payload["available_draft_slots"], 3);
     shared.queue_split = Some((2, 2));
     assert_ne!(
         pool.etag,
-        project_verifier_pool(&svc, Some(&shared)).unwrap().etag
+        project_verifier_pool(&svc, Some(&shared), true, 1, now)
+            .unwrap()
+            .etag
     );
+
+    // Hand-built snapshot with contradictory split (t + d != queued_jobs):
+    // never emit classification that violates t+d == jobs.QUEUED == queued.count.
+    shared.queue_split = Some((1, 1));
+    let inconsistent = project_verifier_pool(&svc, Some(&shared), true, 1, now).unwrap();
+    assert!(inconsistent.payload.get("queued_trusted_jobs").is_none());
+    assert!(inconsistent.payload.get("queued_draft_jobs").is_none());
+    assert!(inconsistent
+        .payload
+        .get("available_trusted_slots")
+        .is_none());
+    assert_eq!(inconsistent.payload["jobs"]["QUEUED"], 4);
+    assert_eq!(inconsistent.payload["queued"]["count"], 4);
+    shared.queue_split = Some((4, 0));
+
     shared.online_workers = 2;
     shared.total_workers = 2;
     assert_eq!(capacity::available_by_queue(&shared), None);
@@ -147,22 +170,35 @@ fn project_verifier_pool_emits_online_and_total_workers() {
     shared.workers[0]["available_trusted_slots"] = Value::Null;
     assert_eq!(capacity::available_by_queue(&shared), None);
 
+    // Partial source outage, detail truncation, or telemetry partiality also
+    // suppress `available_by_queue` rather than reporting a partial sum.
+    for mutate in [
+        (0, true, false, false),
+        (0, false, true, false),
+        (0, false, false, true),
+        (1, false, false, false),
+    ] {
+        let mut partial = shared.clone();
+        partial.workers[0]["available_trusted_slots"] = json!(2);
+        partial.sources_unavailable = mutate.0;
+        partial.details_truncated = mutate.1;
+        partial.telemetry_partial = mutate.2;
+        partial.capacity_partial = mutate.3;
+        assert_eq!(capacity::available_by_queue(&partial), None, "{mutate:?}");
+    }
+
     let larger_total = ExternalVerifierPoolSnapshot {
         online_workers: 2,
         total_workers: 5,
         ..Default::default()
     };
-    let with_offline = project_verifier_pool(&svc, Some(&larger_total)).unwrap();
+    let with_offline = project_verifier_pool(&svc, Some(&larger_total), true, 1, now).unwrap();
     assert_eq!(with_offline.payload["online_workers"], 2);
     assert_eq!(with_offline.payload["total_workers"], 5);
 }
 
 #[test]
 fn chronic_env_faults_worker_is_downgraded_and_telemetry_propagates() {
-    use crate::auth::StaticTokenConfig;
-    use crate::live::tiers::TierConfig;
-    use crate::live::LiveService;
-
     let raw_worker = json!({
         "worker_id": "compat-bad-1",
         "status": "ONLINE",
@@ -186,24 +222,22 @@ fn chronic_env_faults_worker_is_downgraded_and_telemetry_propagates() {
     assert_eq!(raw_worker["degraded_reason"], "CHRONIC_ENV_FAULTS");
     assert!(raw_worker.get("effective_kinds").is_none());
 
-    let info = pm_domain::RuntimeInfo {
-        service: pm_domain::SERVICE_NAME.to_string(),
-        version: pm_domain::HOST_VERSION.to_string(),
-        api_mode: "headless".to_string(),
-        database_backend: "postgresql".to_string(),
-        backend: "lean".to_string(),
-        verifier_mode: "remote".to_string(),
-        public_dashboard: true,
-        auth_required: true,
-        github_login: false,
-        endpoints: pm_domain::RuntimeEndpoints::default(),
-    };
-    let svc = LiveService::new(
-        (),
-        pm_data::MockSystemRepository::new(info),
-        &StaticTokenConfig::default(),
-        TierConfig::default(),
+    // Uncollected history (PMEV #45 `historical_counters`) never triggers
+    // chronic-fault health downgrade from placeholder counters.
+    let uncollected = normalize_worker_row(
+        &json!({
+            "worker_id": "pmev-uncollected", "trusted": true, "status": "ONLINE", "ready": true,
+            "health_status": "HEALTHY", "canary_failed": 20, "canary_passed": 0,
+            "jobs_completed": 0, "jobs_failed": 100, "environment_faults": 100,
+            "jobs_reported": false, "historical_counters": "uncollected",
+        }),
+        true,
     );
+    assert_eq!(uncollected["health_status"], "HEALTHY");
+    assert_eq!(uncollected["jobs_reported"], false);
+    assert!(uncollected.get("mathlib").is_none());
+
+    let svc = test_live_service();
     let snap = ExternalVerifierPoolSnapshot {
         online_workers: 1,
         total_workers: 1,
@@ -216,7 +250,7 @@ fn chronic_env_faults_worker_is_downgraded_and_telemetry_propagates() {
         peak_rss_mb: Some(json!({"count": 10, "p50_mb": 1024.0, "max_mb": 2048.0})),
         ..Default::default()
     };
-    let projected = project_verifier_pool(&svc, Some(&snap)).unwrap();
+    let projected = project_verifier_pool(&svc, Some(&snap), true, 1, 1_700_000_000.0).unwrap();
     assert_eq!(projected.payload["jobs"]["FAILED_ENV"], 100);
     assert_eq!(projected.payload["jobs"]["FAILED"], 94);
     assert_eq!(projected.payload["attempt_classes"]["ENV_FAULT"], 100);
