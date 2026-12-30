@@ -24,6 +24,17 @@ fn host(
     McpService<PgRepositories>,
     Arc<ExternalVerifierBridge<PgRepositories>>,
 ) {
+    host_with_config(pool, api, McpConfig::default())
+}
+
+fn host_with_config(
+    pool: &PgPoolHandle,
+    api: &Arc<MockTrustedApi>,
+    config: McpConfig,
+) -> (
+    McpService<PgRepositories>,
+    Arc<ExternalVerifierBridge<PgRepositories>>,
+) {
     let repo = PgRepositories::new(pool.clone());
     let bridge = Arc::new(
         ExternalVerifierBridge::new(repo.clone(), api.clone())
@@ -31,7 +42,7 @@ fn host(
     );
     let tools =
         RepositoryPlannerTools::new(repo.clone(), "lean").with_external_verifier(bridge.clone());
-    let config = McpConfig::default()
+    let config = config
         .with_external_verifier(bridge.clone())
         .with_planner_tools(Arc::new(tools));
     (McpService::new(repo, config), bridge)

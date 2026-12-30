@@ -158,6 +158,23 @@ impl ExternalVerifierApi for MockTrustedApi {
     }
 }
 
+async fn catalog_config(repo: &PgRepositories) -> McpConfig {
+    let tiers = repo
+        .init_model_tiers(&[], &Default::default())
+        .await
+        .unwrap();
+    let live = pm_service::live::LiveService::new(
+        (),
+        (),
+        &Default::default(),
+        pm_service::live::tiers::TierConfig::new(tiers),
+    );
+    McpConfig {
+        model_tiers: live.model_tier_catalog(),
+        ..Default::default()
+    }
+}
+
 async fn call_tool(
     service: &McpService<PgRepositories>,
     session: &McpSession,

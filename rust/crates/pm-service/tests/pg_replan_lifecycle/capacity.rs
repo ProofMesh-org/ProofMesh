@@ -39,7 +39,8 @@ async fn capacity_warns_before_work_and_distinguishes_the_single_file_limit() {
     };
     seed_budget(&pool).await;
     let api = Arc::new(MockTrustedApi::passing());
-    let (service, _) = host(&pool, &api);
+    let config = catalog_config(&PgRepositories::new(pool.clone())).await;
+    let (service, _) = host_with_config(&pool, &api, config);
     let planner = session("planner", "Planner");
     let prover = session("prover", "Ada");
     let listing = ok(&call_tool(

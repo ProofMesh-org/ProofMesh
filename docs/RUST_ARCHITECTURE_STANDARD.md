@@ -1,6 +1,6 @@
 # Rust 架构标准与最小模块样板
 
-本文以 `dev` 的 `3fa7b82` 为基线，适用于控制面新增和修改的用例。先按现有三层落地，再对照[门禁实现](../rust/tools/pm-tools/src/bin/check-rust-layers.rs)和[现存例外](../rust/architecture.toml)检查改动。涉及跨仓职责时参阅[系统架构](SYSTEM_ARCHITECTURE.md)。
+本文以 `dev` 的 `3fa7b82` 为基线，适用于控制面新增和修改的用例。先按现有三层落地，再对照[门禁实现](../rust/tools/pm-tools/src/bin/check-rust-layers/boundaries.rs)和[现存例外](../rust/architecture.toml)检查改动。涉及跨仓职责时参阅[系统架构](SYSTEM_ARCHITECTURE.md)。
 
 ## 现行边界
 

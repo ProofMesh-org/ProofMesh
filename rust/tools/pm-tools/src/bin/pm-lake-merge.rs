@@ -15,7 +15,7 @@
 #[cfg(all(test, unix))]
 #[path = "pm_lake_merge/build_tests.rs"]
 mod build_tests;
-#[path = "pm_lake_merge/builder.rs"]
+#[path = "pm_lake_merge/builder/mod.rs"]
 mod builder;
 #[path = "pm_lake_merge/cache.rs"]
 mod cache;
