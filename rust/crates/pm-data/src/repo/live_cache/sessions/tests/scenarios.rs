@@ -27,18 +27,15 @@ pub(super) async fn run_mutation_equivalence(pool: PgPoolHandle) {
     assert_eq!(cache.stats.full_scans.load(Ordering::Relaxed), 1);
     assert!(cache.stats.exact_hits.load(Ordering::Relaxed) >= 2);
 
-    // 2. Unrelated write advances cluster XID without modifying contribution_sessions:
-    //    delta scan runs with 0 extra full scans. When no older concurrent write
-    //    transaction holds pg_snapshot_xmin behind the initial insert XID, the
-    //    delta scan also observes 0 changed rows and 0 patches.
-    let (snap_xmin, max_row_xmin): (i64, i64) = sqlx::query_as(
-        "SELECT pg_snapshot_xmin(pg_current_snapshot())::text::bigint,
-                coalesce(max(xmin::text::bigint), 0)
-         FROM contribution_sessions",
-    )
-    .fetch_one(pool.pool())
-    .await
-    .unwrap();
+    // 2. An unrelated write must trigger a delta scan without a full scan.
+    //    A concurrent writer can finish after the cold read, so a fresh snapshot's
+    //    xmin may already be ahead of the cutoff used by the delta scan.
+    let watermark_xmin = cache.current_published().unwrap().scope.xmin;
+    let max_row_xmin: i64 =
+        sqlx::query_scalar("SELECT max(xmin::text::bigint) FROM contribution_sessions")
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
     let delta_before = cache.stats.delta_scans.load(Ordering::Relaxed);
     let patches_before_unrelated = cache.stats.delta_patches.load(Ordering::Relaxed);
     sqlx::query("UPDATE tasks SET priority = 99 WHERE task_id = 't'")
@@ -48,7 +45,7 @@ pub(super) async fn run_mutation_equivalence(pool: PgPoolHandle) {
     assert_matches_cold(&cache, &pool).await;
     assert_eq!(cache.stats.full_scans.load(Ordering::Relaxed), 1);
     assert!(cache.stats.delta_scans.load(Ordering::Relaxed) > delta_before);
-    if snap_xmin > max_row_xmin {
+    if watermark_xmin > max_row_xmin {
         let patches = cache.stats.delta_patches.load(Ordering::Relaxed);
         assert_eq!(patches, patches_before_unrelated);
     }
