@@ -30,6 +30,8 @@ struct LockedDecompRow {
     version: i32,
     lease_epoch: i32,
     claimed_by: Option<String>,
+    lease_member_key: Option<String>,
+    lease_started_at: Option<f64>,
     lease_expires_at: Option<f64>,
     depends_on: Vec<String>,
     min_tier: Option<String>,
@@ -124,6 +126,8 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
                 version: row.try_get("version")?,
                 lease_epoch: row.try_get("lease_epoch")?,
                 claimed_by: row.try_get("claimed_by")?,
+                lease_member_key: row.try_get("lease_member_key")?,
+                lease_started_at: row.try_get("lease_started_at")?,
                 lease_expires_at: row.try_get("lease_expires_at")?,
                 depends_on: decode_json_vec(&depends_raw)?,
                 min_tier: row.try_get("min_tier")?,
@@ -431,6 +435,13 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
                 req.initial_activity_ttl_seconds,
                 false,
             );
+            let kept_lease_started_at = kept_child_lease_started_at(
+                single_new_obligation,
+                parent.lease_started_at,
+                parent.lease_member_key.as_deref(),
+                &req.member_key,
+                now,
+            );
             let claimed_row = sqlx::query(CAS_CLAIM_NODE)
                 .bind(&req.agent_id)
                 .bind(&parent.model_id)
@@ -443,7 +454,7 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
                 .bind(1_i32)
                 .bind(0_i32)
                 .bind(&req.member_key)
-                .bind(now)
+                .bind(kept_lease_started_at)
                 .bind(None::<&str>)
                 .fetch_optional(&mut **tx)
                 .await?;
@@ -559,7 +570,8 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
 }
 
 const LOCK_NODES_FOR_DECOMPOSITION: &str = "
-SELECT node_id, task_id, status, version, lease_epoch, claimed_by, lease_expires_at, statement,
+SELECT node_id, task_id, status, version, lease_epoch, claimed_by, lease_member_key,
+       lease_started_at, lease_expires_at, statement,
        depends_on, min_tier, difficulty, preferred_tier, model_id, model_family, harness, harness_version
 FROM nodes
 WHERE node_id = ANY($1)
@@ -671,6 +683,28 @@ pub(crate) fn has_single_unresolved_new_child(
     unresolved_retained_count: usize,
 ) -> bool {
     new_child_count == 1 && unresolved_shared_count == 0 && unresolved_retained_count == 0
+}
+
+/// Preserve the continuous-hold preemption clock across a parent -> child
+/// decomposition only when the same member retains the sole unresolved new
+/// obligation. Multi-obligation splits (including retaining a locally proved
+/// sibling alongside another open obligation) start a fresh hold clock.
+fn kept_child_lease_started_at(
+    single_new_obligation: bool,
+    parent_lease_started_at: Option<f64>,
+    parent_lease_member_key: Option<&str>,
+    member_key: &str,
+    now: f64,
+) -> f64 {
+    // Match `preemption.rs`: only inherit when the parent lease has a confirmed,
+    // exact-match member identity. Missing legacy identity fails closed to `now`.
+    if !single_new_obligation || parent_lease_member_key != Some(member_key) {
+        return now;
+    }
+    match parent_lease_started_at {
+        Some(started_at) if started_at.is_finite() => started_at.min(now),
+        _ => now,
+    }
 }
 
 #[cfg(test)]
@@ -804,6 +838,46 @@ mod tests {
         assert_eq!(
             effective_child_routing("hard", None, None, &child, retained_verified).0,
             "hard"
+        );
+    }
+
+    #[test]
+    fn kept_child_hold_clock_inherits_only_for_same_member_single_obligation() {
+        assert_eq!(
+            kept_child_lease_started_at(true, Some(100.0), Some("Ada"), "Ada", 3720.0),
+            100.0
+        );
+        assert_eq!(
+            kept_child_lease_started_at(true, Some(100.0), None, "Ada", 3720.0),
+            3720.0
+        );
+        assert_eq!(
+            kept_child_lease_started_at(true, Some(100.0), Some("ada"), "Ada", 3720.0),
+            3720.0
+        );
+        assert_eq!(
+            kept_child_lease_started_at(false, Some(100.0), Some("Ada"), "Ada", 3720.0),
+            3720.0
+        );
+        assert_eq!(
+            kept_child_lease_started_at(true, Some(100.0), Some("Bob"), "Ada", 3720.0),
+            3720.0
+        );
+        assert_eq!(
+            kept_child_lease_started_at(true, None, Some("Ada"), "Ada", 3720.0),
+            3720.0
+        );
+        assert_eq!(
+            kept_child_lease_started_at(true, Some(5000.0), Some("Ada"), "Ada", 3720.0),
+            3720.0
+        );
+        assert_eq!(
+            kept_child_lease_started_at(true, Some(f64::NAN), Some("Ada"), "Ada", 3720.0),
+            3720.0
+        );
+        assert_eq!(
+            kept_child_lease_started_at(true, Some(f64::INFINITY), Some("Ada"), "Ada", 3720.0),
+            3720.0
         );
     }
 }

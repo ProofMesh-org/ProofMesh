@@ -177,6 +177,7 @@ JSON-RPC `-32003`，绝不放宽权限）。
     - 两次调用都需传 `node_id`，并按 `claim_node` 提供当前 `model_id`、`model_family`、`harness` 和 `harness_version`。每次按当时的成员分级、C/U 骨架限制、全局调度、任务与节点派单状态、子节点、依赖、冷却、配额和实例槽位重新校验。省略模型按 U 处理。不能强制接管或绕过派单限制。
     - 同一成员和 Agent 在闭区间 `[grace_until, claim_until]` 内调用 `execute_preemption`。成功时回包的 `lease_epoch` 是原轮次，后续提交使用 `new_lease_epoch`。新租约与贡献会话采用执行时的模型和工具信息，沿用首次活动时限及可选 `available_minutes`、`max_verify_attempts`。原会话记为 `PREEMPTED`，从转让时开始冷却。
     - 停派或分级不符时不转让、不消费请求。原租约释放、到期、重规划、持有人或轮次变化后请求失效。`VERIFYING` 节点即使已提前归还配额也无法申请或执行抢占。超过确认窗口仅使请求过期，原租约不变。
+    - 拆题并通过 `keep_hole` / `keep_child_id` 自留新建子节点时：若本次拆分（含草稿自动闭合吸收后）仅剩唯一未解决的新义务且父节点 `lease_member_key` 与当前成员精确匹配，则该自留子节点跨节点继承父节点的 `lease_started_at`（父时钟缺失、非有限或晚于当前时间则回退至当前时间；新租约期限、初始活动窗口、贡献会话开始时间与验证锁均保持独立）；若产生多个未解决义务则重新计起；原父节点上的活动抢占请求不会自动转移至新子节点。
   - `submit_proof`：`mode` 为 `final`（默认）或 `draft`，`draft` 禁止传 token 计数。
     - 外部验证器确认接收后才按原提交时间更新仍有效的租约、解除初始活动期限并记录活动。入队失败或接收状态未明时保留原期限，后续确认也不会恢复已过期的租约。
   - `get_verification_job`：按 `job_id` 轮询异步验证作业状态与结果，或按 `submission_id` + 六元组键纯只读回查提交状态（见 §3.2.2）。
