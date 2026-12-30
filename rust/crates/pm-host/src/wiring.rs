@@ -59,7 +59,7 @@ pub struct RegistryService<R, S> {
     /// Short-lived cache for the anonymous public snapshot; the Python host
     /// serves the same snapshot for `public_live_cache_seconds`.
     public_live_cache: Arc<[SnapshotCache; 5]>,
-    /// Short-lived TTL + SWR + singleflight cache for role-independent `/api/leaderboard`.
+    /// Snapshot-validated singleflight cache for role-independent `/api/leaderboard`.
     leaderboard_cache: Arc<LeaderboardCache>,
     /// Singleflight coalescer with configurable short TTL + bounded SWR for
     /// authenticated live requests (#890).

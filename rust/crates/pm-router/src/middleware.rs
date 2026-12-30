@@ -369,7 +369,7 @@ fn decorate(mut response: Response, request_id: &str) -> Response {
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
     );
-    // The Python Host sends this on every reply; keep it while routes migrate.
+    // Prevent browsers from embedding any response in a frame.
     response
         .headers_mut()
         .insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));

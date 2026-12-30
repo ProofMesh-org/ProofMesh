@@ -1,9 +1,67 @@
 use super::*;
-use crate::verifier::assembly::{assemble_task, MERGED_PROOF_TOO_LARGE};
+use crate::verifier::assembly::{assemble_closure, assemble_task, MERGED_PROOF_TOO_LARGE};
 use pm_data::MergeTaskRepository;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const PENDING_POLL_MIN_INTERVAL: Duration = Duration::from_secs(1);
+use crate::verifier::client::{
+    is_valid_verifier_secret, validate_origin, ExternalVerifierConfig, HttpExternalVerifier,
+    TrustedVerifierConfig,
+};
+
+fn setting(key: &str) -> Result<String, DomainError> {
+    std::env::var(format!("PM_CLOSURE_{key}"))
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .ok_or_else(|| DomainError::ServiceUnavailable(format!("missing PM_CLOSURE_{key}")))
+}
+
+// Dedicated data-only scope. Never send executable paths or use the L1 queue.
+fn closure_client() -> Result<HttpExternalVerifier, DomainError> {
+    let url = validate_origin(&setting("URL")?)
+        .map_err(|_| DomainError::ServiceUnavailable("invalid closure origin".into()))?;
+    let worker_id = setting("WORKER_ID")?;
+    let environment_id = setting("ENVIRONMENT")?;
+    let receipt_key = setting("RECEIPT_KEY")?;
+    let submit_token = setting("SUBMIT_TOKEN")?;
+    if !is_valid_verifier_identifier(&worker_id)
+        || worker_id == "*"
+        || !is_valid_verifier_identifier(&environment_id)
+        || !is_valid_verifier_secret(&receipt_key)
+        || !is_valid_verifier_secret(&submit_token)
+        || receipt_key == submit_token
+    {
+        return Err(DomainError::ServiceUnavailable(
+            "invalid closure trust configuration".into(),
+        ));
+    }
+    HttpExternalVerifier::new(ExternalVerifierConfig {
+        trusted: Some(TrustedVerifierConfig {
+            url,
+            worker_id,
+            environment_id,
+            receipt_key,
+            submit_token,
+            fallback_receipt_keys: Vec::new(),
+            capability: "lean4:closure-v1".into(),
+            required_modules: Default::default(),
+            same_host_plans: None,
+        }),
+        reconcile_interval: Duration::from_secs(1),
+    })
+    .map_err(DomainError::Internal)
+}
+
+pub const PENDING_POLL_MIN_INTERVAL: Duration = Duration::from_secs(1);
+
+/// A scheduling hint for the next global sweep. The persisted retry deadline
+/// still decides whether a particular generation may contact the verifier.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MergeSweep {
+    Idle,
+    Enqueued,
+    Pending,
+    Applied,
+}
 
 fn now_epoch_seconds() -> f64 {
     SystemTime::now()
@@ -14,6 +72,53 @@ fn now_epoch_seconds() -> f64 {
 
 fn merge_retry_backoff(attempt: u64) -> Duration {
     Duration::from_secs(1_u64 << attempt.saturating_sub(1).min(6)).min(Duration::from_secs(60))
+}
+
+// Replay deterministic closure IDs independently of the persisted FULL attempt.
+// A restart or a different replica can recover an acknowledged job. Only an
+// authenticated pass unlocks preflight. No closure failure rejects the task.
+enum ClosureStatus {
+    Passed(String),
+    Enqueued,
+    Pending,
+    Exhausted,
+}
+
+async fn poll_closure(
+    api: &dyn ExternalVerifierApi,
+    mut payload: VerifierLeanPayload,
+    generation: &str,
+) -> Result<ClosureStatus, DomainError> {
+    for attempt in 1..=3 {
+        let request = &mut payload.request;
+        request.request_id = format!("{generation}-{attempt}");
+        request.delivery_id.clone_from(&request.request_id);
+        match api.poll_trusted_status(request).await {
+            Ok(TrustedJobStatus::Completed {
+                trusted: true,
+                verified: true,
+                outcome,
+                failure_class: None,
+                receipt_json,
+            }) if outcome == "passed" => {
+                return Ok(ClosureStatus::Passed(format!(
+                    "{} sha256={} artifacts={} receipt={}",
+                    request.request_id,
+                    request.content_sha256,
+                    receipt_json["detail"],
+                    hex::encode(Sha256::digest(receipt_json.to_string()))
+                )));
+            }
+            Err(DomainError::NotFound(_)) => {
+                api.enqueue_trusted_lean(&payload).await?;
+                return Ok(ClosureStatus::Enqueued);
+            }
+            Ok(TrustedJobStatus::Pending { .. }) => return Ok(ClosureStatus::Pending),
+            Err(error) => return Err(error),
+            Ok(_) => continue,
+        }
+    }
+    Ok(ClosureStatus::Exhausted)
 }
 
 impl<R: MergeTaskRepository> ExternalVerifierBridge<R> {
@@ -41,12 +146,12 @@ impl<R: MergeTaskRepository> ExternalVerifierBridge<R> {
 
     /// Poll before enqueueing, so restarts can recover an acknowledged request
     /// without relying on a live client, a proof lease, or a pending MCP job.
-    pub async fn reconcile_merge(&self, cursor: &mut String) -> Result<(), DomainError> {
+    pub async fn reconcile_merge(&self, cursor: &mut String) -> Result<MergeSweep, DomainError> {
         let Some((capability, environment)) = self.api.trusted_scope() else {
-            return Ok(());
+            return Ok(MergeSweep::Idle);
         };
         if !is_lean_l1_capability(capability) {
-            return Ok(());
+            return Ok(MergeSweep::Idle);
         }
         let Some(lock) = self
             .repo
@@ -54,7 +159,7 @@ impl<R: MergeTaskRepository> ExternalVerifierBridge<R> {
             .await
             .map_err(DataError::into_domain)?
         else {
-            return Ok(());
+            return Ok(MergeSweep::Idle);
         };
         let result = self
             .reconcile_merge_locked(cursor, capability, environment, None)
@@ -69,14 +174,14 @@ impl<R: MergeTaskRepository> ExternalVerifierBridge<R> {
         capability: &str,
         environment: &str,
         fixed_now: Option<f64>,
-    ) -> Result<(), DomainError> {
+    ) -> Result<MergeSweep, DomainError> {
         let Some(task) = self
             .repo
             .advance_merge_task(cursor)
             .await
             .map_err(DataError::into_domain)?
         else {
-            return Ok(());
+            return Ok(MergeSweep::Idle);
         };
         let module = match assemble_task(&task) {
             Ok(module) => module,
@@ -90,16 +195,16 @@ impl<R: MergeTaskRepository> ExternalVerifierBridge<R> {
                     task_id = %task.task_id,
                     merge_version = task.merge_version,
                     promoted,
-                    "whole-task assembled source exceeded 2 MiB; promoted to multi_file merge mode"
+                    "whole-task assembled source exceeded 2 MiB; evaluated multi_file promotion"
                 );
-                return Ok(());
+                return Ok(MergeSweep::Idle);
             }
             Err(error) => {
                 self.repo
                     .finish_merge(&task, Err(&error.to_string()))
                     .await
                     .map_err(DataError::into_domain)?;
-                return Ok(());
+                return Ok(MergeSweep::Idle);
             }
         };
         let root = task
@@ -107,12 +212,28 @@ impl<R: MergeTaskRepository> ExternalVerifierBridge<R> {
             .iter()
             .find(|n| n.root)
             .expect("validated by assemble_task");
-        let generation = format!(
-            "merge-{}-{}-{}",
-            root.seq,
-            task.merge_version,
-            &module.content_sha256[..32]
-        );
+        let mut scope = module.content_sha256.clone();
+        let closure = if std::env::var("PM_ENABLE_CLOSURE_V1").as_deref() == Ok("1") {
+            let api = closure_client()?;
+            let (_, closure_env) = api
+                .trusted_scope()
+                .ok_or_else(|| DomainError::Internal("closure scope missing".into()))?;
+            let plan = assemble_closure(
+                &task,
+                &setting("TOOLCHAIN")?,
+                &setting("LAKE_MANIFEST_SHA256")?,
+                &setting("PROJECT_REVISION")?,
+            )?;
+            scope = hex::encode(Sha256::digest(format!(
+                "{}:{}:{}",
+                module.content_sha256, plan.content_sha256, closure_env
+            )));
+            let env = closure_env.to_owned();
+            Some((api, plan, env))
+        } else {
+            None
+        };
+        let generation = format!("merge-{}-{}-{}", root.seq, task.merge_version, &scope[..32]);
         let check_now = fixed_now.unwrap_or_else(now_epoch_seconds);
         let Some(attempt) = self
             .repo
@@ -120,7 +241,7 @@ impl<R: MergeTaskRepository> ExternalVerifierBridge<R> {
             .await
             .map_err(DataError::into_domain)?
         else {
-            return Ok(());
+            return Ok(MergeSweep::Idle);
         };
         let id = format!("{generation}-{attempt}");
         let request = VerifierRequestEnvelope {
@@ -135,6 +256,49 @@ impl<R: MergeTaskRepository> ExternalVerifierBridge<R> {
             capability: capability.into(),
             environment_id: environment.into(),
             content_sha256: module.content_sha256.clone(),
+        };
+        let evidence = if let Some((api, plan, env)) = closure {
+            let payload = VerifierLeanPayload {
+                request: VerifierRequestEnvelope {
+                    capability: "lean4:closure-v1".into(),
+                    environment_id: env,
+                    content_sha256: plan.content_sha256,
+                    ..request.clone()
+                },
+                source: plan.source,
+                signatures: vec![plan.signature],
+                allowed_imports: plan.allowed_imports,
+                target_module: None,
+                allow_sorry: false,
+                submitter_member_id: None,
+            };
+            let closure_id = format!("closure-{}-{}", task.merge_version, &scope[..40]);
+            match poll_closure(&api, payload, &closure_id).await {
+                Ok(ClosureStatus::Passed(fact)) => format!("{id}; internal closure {fact}"),
+                other => {
+                    let (delay, sweep) = match &other {
+                        Ok(ClosureStatus::Enqueued) => {
+                            (PENDING_POLL_MIN_INTERVAL, MergeSweep::Enqueued)
+                        }
+                        Ok(ClosureStatus::Pending) => {
+                            (PENDING_POLL_MIN_INTERVAL, MergeSweep::Pending)
+                        }
+                        _ => (Duration::from_secs(60), MergeSweep::Idle),
+                    };
+                    self.schedule_merge_retry(
+                        &task.task_id,
+                        &generation,
+                        attempt,
+                        false,
+                        Some(delay),
+                        fixed_now.unwrap_or_else(now_epoch_seconds),
+                    )
+                    .await?;
+                    return other.map(|_| sweep);
+                }
+            }
+        } else {
+            id.clone()
         };
         let result = match self.api.poll_trusted_status(&request).await {
             Err(DomainError::NotFound(_)) => {
@@ -162,7 +326,7 @@ impl<R: MergeTaskRepository> ExternalVerifierBridge<R> {
                             fixed_now.unwrap_or_else(now_epoch_seconds),
                         )
                         .await?;
-                        return Ok(());
+                        return Ok(MergeSweep::Enqueued);
                     }
                     Err(error) if is_same_host_plan_size_rejection(&error) => {
                         let promoted = self
@@ -175,9 +339,9 @@ impl<R: MergeTaskRepository> ExternalVerifierBridge<R> {
                             merge_version = task.merge_version,
                             promoted,
                             %error,
-                            "same-host merge plan exceeded 2 MiB; promoted to multi_file merge mode"
+                            "same-host merge plan exceeded 2 MiB; evaluated multi_file promotion"
                         );
-                        return Ok(());
+                        return Ok(MergeSweep::Idle);
                     }
                     Err(error) => {
                         self.schedule_merge_retry(
@@ -215,7 +379,7 @@ impl<R: MergeTaskRepository> ExternalVerifierBridge<R> {
                     fixed_now.unwrap_or_else(now_epoch_seconds),
                 )
                 .await?;
-                return Ok(());
+                return Ok(MergeSweep::Pending);
             }
             Ok(TrustedJobStatus::Completed {
                 trusted: true,
@@ -223,7 +387,7 @@ impl<R: MergeTaskRepository> ExternalVerifierBridge<R> {
                 ref outcome,
                 failure_class: None,
                 ..
-            }) if outcome == "passed" => Ok((module.source.as_str(), id.as_str())),
+            }) if outcome == "passed" => Ok((module.source.as_str(), evidence.as_str())),
             Ok(TrustedJobStatus::Completed {
                 trusted: true,
                 verified: false,
@@ -268,7 +432,7 @@ impl<R: MergeTaskRepository> ExternalVerifierBridge<R> {
                 )
                 .await?;
                 tracing::warn!(task_id=%task.task_id,request_id=%id,%outcome,?failure_class,"whole-task preflight deferred; task remains ACTIVE");
-                return Ok(());
+                return Ok(MergeSweep::Idle);
             }
         };
         let merge_outcome = match &result {
@@ -281,7 +445,11 @@ impl<R: MergeTaskRepository> ExternalVerifierBridge<R> {
             .await
             .map_err(DataError::into_domain)?;
         tracing::info!(task_id=%task.task_id,request_id=%id,applied,passed=result.is_ok(),"whole-task Lean preflight");
-        Ok(())
+        Ok(if applied {
+            MergeSweep::Applied
+        } else {
+            MergeSweep::Idle
+        })
     }
 }
 
@@ -461,8 +629,79 @@ mod tests {
                 helpers: String::new(),
                 decomposed: false,
                 seq: 1,
+                version: 1,
+                lease_epoch: 1,
+                verification_run: Some(1),
             }],
         }
+    }
+
+    #[tokio::test]
+    async fn closure_restart_replays_only_three_ids_and_recovers_on_new_snapshot() {
+        let payload = VerifierLeanPayload {
+            request: VerifierRequestEnvelope {
+                schema_version: 1,
+                request_id: "full".into(),
+                project_id: "task".into(),
+                bench_id: crate::verifier::LEAN4_BENCH_ID.into(),
+                manifest_version: "1".into(),
+                work_id: "root".into(),
+                work_version: 1,
+                delivery_id: "full".into(),
+                capability: "lean4:closure-v1".into(),
+                environment_id: "lean436".into(),
+                content_sha256: "a".repeat(64),
+            },
+            source: "{}".into(),
+            signatures: vec![],
+            allowed_imports: Default::default(),
+            target_module: None,
+            allow_sorry: false,
+            submitter_member_id: None,
+        };
+        let api = ScriptedMergeApi {
+            polls: Mutex::new(VecDeque::from([
+                Ok(TrustedJobStatus::Exhausted),
+                Ok(TrustedJobStatus::Completed {
+                    outcome: "passed".into(),
+                    trusted: false,
+                    verified: false,
+                    failure_class: None,
+                    receipt_json: Value::Null,
+                }),
+                Ok(TrustedJobStatus::Exhausted),
+                Ok(TrustedJobStatus::Exhausted),
+                Ok(TrustedJobStatus::Exhausted),
+                Ok(TrustedJobStatus::Exhausted),
+                Err(DomainError::NotFound("fresh generation".into())),
+                Ok(TrustedJobStatus::Pending {
+                    state: "queued".into(),
+                }),
+            ])),
+            enqueued: Mutex::new(vec![]),
+            polled: Mutex::new(vec![]),
+            enqueue_error: Mutex::new(None),
+        };
+        for _ in 0..2 {
+            assert!(matches!(
+                poll_closure(&api, payload.clone(), "old").await.unwrap(),
+                ClosureStatus::Exhausted
+            ));
+        }
+        assert_eq!(
+            *api.polled.lock().unwrap(),
+            ["old-1", "old-2", "old-3", "old-1", "old-2", "old-3"]
+        );
+        assert!(api.enqueued.lock().unwrap().is_empty());
+        assert!(matches!(
+            poll_closure(&api, payload.clone(), "new").await.unwrap(),
+            ClosureStatus::Enqueued
+        ));
+        assert!(matches!(
+            poll_closure(&api, payload, "new").await.unwrap(),
+            ClosureStatus::Pending
+        ));
+        assert_eq!(*api.enqueued.lock().unwrap(), ["new-1"]);
     }
 
     #[tokio::test]
@@ -498,10 +737,11 @@ mod tests {
         assert_eq!(api.polled.lock().unwrap().len(), 1);
 
         // Replica B polling at t=100.5 is suppressed by persisted retry_at=101.0.
-        replica_b
+        let early = replica_b
             .reconcile_merge_locked(&mut String::new(), "lean4:l1", "lean436", Some(100.5))
             .await
             .unwrap();
+        assert_eq!(early, MergeSweep::Idle);
         assert_eq!(api.polled.lock().unwrap().len(), 1);
 
         // Replica B polling at t=101.0 sees Exhausted -> bumps persisted attempt to 2, retry_at=102.0.

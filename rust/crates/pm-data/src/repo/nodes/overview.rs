@@ -12,25 +12,9 @@ pub(super) async fn lean_fragment_usage(
     task_id: &str,
 ) -> Result<Option<(usize, String)>, DataError> {
     let mut tx = repo.pool.begin_read_only().await?;
-    let total: Option<(i64, String)> = sqlx::query_as(
-        "SELECT octet_length(t.frozen_statement)::bigint + octet_length(t.shared_prelude)::bigint
-              + COALESCE((
-                    SELECT SUM(octet_length(n.statement)::bigint +
-                        CASE n.status
-                            WHEN 'VERIFIED' THEN COALESCE(octet_length(n.verified_body),0)::bigint
-                                                  + COALESCE(octet_length(n.verified_helpers),0)
-                            ELSE COALESCE(octet_length(n.glue_proof),0)::bigint
-                               + COALESCE(octet_length(n.glue_helpers),0)
-                        END)
-                    FROM nodes n WHERE n.task_id=t.task_id AND n.status IN ('VERIFIED','DECOMPOSED')
-                ),0)::bigint, t.merge_mode
-         FROM tasks t WHERE t.task_id=$1 AND t.backend='lean'",
-    )
-    .bind(task_id)
-    .fetch_optional(&mut *tx)
-    .await?;
+    let total = crate::repo::fragment_usage::fragment_usage(&mut tx, task_id, None, &[]).await?;
     tx.commit().await?;
-    Ok(total.map(|(n, mode)| (n as usize, mode)))
+    Ok(total.map(|usage| (usage.current as usize, usage.merge_mode)))
 }
 
 pub(super) async fn get_task_scope(
@@ -480,6 +464,7 @@ pub(super) async fn get_task_overview_bundle(
 
     tx.commit().await?;
     Ok(Some(TaskOverviewBundle {
+        single_file_recovery: task_row.try_get("single_file_recovery")?,
         task,
         nodes,
         shared_edges,

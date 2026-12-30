@@ -4,9 +4,15 @@
 //!
 //! All write transactions in this module abolish the legacy SQLite-inherited
 //! schema-wide `pg_advisory_xact_lock(hashtext(current_schema()))` and enforce
-//! a strict global lock hierarchy to mathematically prevent AB-BA deadlocks:
+//! a strict global lock hierarchy to prevent AB-BA deadlocks.
 //!
-//! 1. **`nodes` rows first — always in strictly ascending `node_id` order**
+//! Claims, extensions and final reservations take applicable claim gates
+//! before graph locks (member advisory lock, then `prover_instances` row).
+//! They retain those gates through commit. Decompositions and structured
+//! replans reserve new child IDs in advisory key order after any gates and
+//! before taking graph row locks. Graph locks follow this order.
+//!
+//! 1. **`nodes` rows in strictly ascending `node_id` order**
 //!    (`ORDER BY node_id ASC FOR UPDATE`, or `FOR UPDATE OF n SKIP LOCKED` for
 //!    `claim_next_node`).
 //! 2. **Single `tasks` row second (`SELECT ... FROM tasks WHERE task_id = $1 FOR UPDATE` or `FOR SHARE`)**
@@ -24,6 +30,7 @@
 //! cryptographically random job/submission IDs. A final proof instead owns
 //! a VERIFYING lock through its job ID, original holder, epoch and version.
 
+mod child_ids;
 mod claim;
 mod decomposition;
 pub(super) mod member_quota;
@@ -34,6 +41,7 @@ mod prover_rpc;
 mod receipts;
 mod verification;
 
+pub(super) use child_ids::lock_new_child_ids;
 pub(super) use decomposition::{
     effective_child_routing, execute_commit_decomposition_in_tx, has_single_unresolved_new_child,
 };

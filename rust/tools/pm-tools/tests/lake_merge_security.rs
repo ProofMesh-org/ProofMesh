@@ -150,6 +150,40 @@ fn verify_is_credential_free_blocks_env_leakage_and_separates_signing() {
         String::from_utf8_lossy(&exp.stderr)
     );
 
+    // 1b. Verify `ProofMeshTask/Contract.lean` is emitted and scheduled in
+    //     `dag.json` in total isolation from all `Node_n*` modules, while
+    //     both `Root` and `Audit` depend on `Contract`.
+    let contract_src = fs::read_to_string(project_dir.join("ProofMeshTask/Contract.lean")).unwrap();
+    assert!(contract_src.contains("abbrev proofMeshFrozenContract : Prop :="));
+    assert!(!contract_src.contains("Node_n"));
+    let dag: serde_json::Value =
+        serde_json::from_slice(&fs::read(project_dir.join("dag.json")).unwrap()).unwrap();
+    let dag_mods = dag["modules"].as_array().unwrap();
+    let find_deps = |name: &str| -> Vec<String> {
+        dag_mods
+            .iter()
+            .find(|m| m["module_name"].as_str() == Some(name))
+            .unwrap_or_else(|| panic!("missing {name} in dag.json"))["deps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_owned())
+            .collect()
+    };
+    let contract_deps = find_deps("ProofMeshTask.Contract");
+    assert!(
+        !contract_deps.iter().any(|d| d.contains("Node_n")),
+        "Contract.lean must NEVER depend on untrusted Node_n* modules: {contract_deps:?}"
+    );
+    assert!(
+        find_deps("ProofMeshTask.Root").contains(&"ProofMeshTask.Contract".to_owned()),
+        "Root.lean must depend on ProofMeshTask.Contract"
+    );
+    assert!(
+        find_deps("ProofMeshTask.Audit").contains(&"ProofMeshTask.Contract".to_owned()),
+        "Audit.lean must depend on ProofMeshTask.Contract"
+    );
+
     // 2. `verify` MUST reject signing flags (strictly credential-free).
     let reject_sign = Command::new(bin)
         .args([

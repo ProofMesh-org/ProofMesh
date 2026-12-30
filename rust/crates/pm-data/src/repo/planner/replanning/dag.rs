@@ -155,17 +155,16 @@ fn domain_to_data(err: DomainError) -> DataError {
     }
 }
 
-/// Read-only structural preflight executed before dispatching a replan glue
-/// check to the external Lean verifier so invalid structure fails fast.
+/// Used on a read-only snapshot before Lean assembly and again under the
+/// task lock before inserting a verification job.
 pub(crate) async fn preflight_replan_structure(
-    repo: &PgRepositories,
+    tx: &mut PgConnection,
     req: &ReplanPreflightRequest,
-) -> Result<Vec<String>, DataError> {
+) -> Result<(), DataError> {
     reject_duplicate_ids("keep_children", &req.keep_children).map_err(domain_to_data)?;
     reject_duplicate_ids("shared_child_ids", &req.shared_child_ids).map_err(domain_to_data)?;
     let children = dedup_children(&req.children);
 
-    let mut tx = repo.pool.begin_read_only().await?;
     let subtree_ids: Vec<String> = sqlx::query_scalar(
         "WITH RECURSIVE descendants AS (
              SELECT node_id FROM nodes WHERE node_id = $1
@@ -190,7 +189,7 @@ pub(crate) async fn preflight_replan_structure(
     }
     let ordered: Vec<String> = check_ids.into_iter().collect();
     let rows = sqlx::query(
-        "SELECT node_id, task_id, parent_node_id, status, replan_count
+        "SELECT node_id, task_id, parent_node_id, status, replan_count, version
          FROM nodes
          WHERE node_id = ANY($1)",
     )
@@ -200,6 +199,17 @@ pub(crate) async fn preflight_replan_structure(
     let mut by_id = BTreeMap::new();
     for row in rows {
         let id: String = row.try_get("node_id")?;
+        if req.operation == "replan_node" && id == req.target_node_id {
+            let version: i32 = row.try_get("version")?;
+            if req
+                .expected_version
+                .is_some_and(|expected| expected != version)
+            {
+                return Err(DataError::Conflict(
+                    "node version differs from expected_version".into(),
+                ));
+            }
+        }
         by_id.insert(
             id,
             (
@@ -214,7 +224,8 @@ pub(crate) async fn preflight_replan_structure(
     else {
         return Err(DataError::NotFound(req.target_node_id.clone()));
     };
-    if req.reject_verified_target && matches!(target_status.as_str(), "PRUNED" | "VERIFIED") {
+    if req.operation == "propose_replan" && matches!(target_status.as_str(), "PRUNED" | "VERIFIED")
+    {
         return Err(DataError::Conflict(format!(
             "cannot propose replan for {target_status} node"
         )));
@@ -225,11 +236,8 @@ pub(crate) async fn preflight_replan_structure(
     if replan_count >= 5 {
         return Err(DataError::Conflict("node replan limit reached".into()));
     }
-    // Runs inside `begin_read_only()` (`REPEATABLE READ READ ONLY`): PostgreSQL
-    // forbids `FOR SHARE` in read-only transactions (`25006`), and this pre-Lean
-    // preflight already observes a consistent snapshot; the mutating commit paths
-    // (`proposals.rs` / `apply.rs`) re-verify `tasks` under `FOR SHARE`/`FOR UPDATE`
-    // in canonical `nodes -> tasks` order.
+    // The initial read-only preflight cannot use FOR SHARE. Reservation
+    // and graph mutation take their own task locks after the node locks.
     let task_status: String = sqlx::query_scalar("SELECT status FROM tasks WHERE task_id = $1")
         .bind(&task_id)
         .fetch_optional(&mut *tx)
@@ -300,7 +308,7 @@ pub(crate) async fn preflight_replan_structure(
     }
 
     let (_, prune_ids) = compute_kept_and_pruned(
-        &mut tx,
+        &mut *tx,
         &req.target_node_id,
         &subtree_ids,
         &req.keep_children,
@@ -335,7 +343,7 @@ pub(crate) async fn preflight_replan_structure(
     }
 
     validate_replan_graph(
-        &mut tx,
+        &mut *tx,
         &task_id,
         &req.target_node_id,
         "DECOMPOSED",
@@ -346,8 +354,15 @@ pub(crate) async fn preflight_replan_structure(
     .await
     .map_err(domain_to_data)?;
 
-    tx.commit().await?;
-    Ok(prune_ids)
+    crate::repo::fragment_usage::check_replan_budget(
+        tx,
+        &task_id,
+        &req.target_node_id,
+        &prune_ids,
+        Some((&req.glue_proof, &req.glue_helpers, &children)),
+    )
+    .await?;
+    Ok(())
 }
 
 /// Marks a `PENDING` proposal `SUPERSEDED` if its target node is `PRUNED` /

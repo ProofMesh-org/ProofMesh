@@ -24,7 +24,7 @@ def dev_client_pin(root):
     workflow = (root / ".github/workflows/participant-v3.yml").read_text(encoding="utf-8")
     match = re.search(
         r"repository:\s*ProofMesh-org/proofmesh-client\b[^\n]*\n"
-        r"(?:[ \t]*#[^\n]*\n)*[ \t]*ref:[ \t]*([0-9a-f]{40})[ \t]*(?:\n|$)",
+        r"(?:[ \t]*#[^\n]*\n)*[ \t]*ref:[ \t]*([0-9a-f]{40})[ \t]*\n[ \t]*path:[ \t]*client[ \t]*(?:\n|$)",
         workflow,
     )
     if match is None:
@@ -56,6 +56,13 @@ def check_bom(root):
     if wb["verifier"]["commit"] != pins["verifier"]:
         raise ValueError("workbenches-v1.json verifier.commit != release.json verifier")
     dev_client_pin(root)
+    workflow = (root / ".github/workflows/participant-v3.yml").read_text(encoding="utf-8")
+    if not re.search(
+        r"repository:\s*ProofMesh-org/proofmesh-client\s+path:\s*stable-client\s+"
+        rf"ref:\s*{pins['client']}\s*$",
+        workflow, re.M,
+    ):
+        raise ValueError("participant-v3.yml stable client ref != release.json client")
     pimg = (root / ".github/workflows/participant-image.yml").read_text(encoding="utf-8")
     if "refs/heads/main" in pimg and "goldbach-proofs" in pimg:
         raise ValueError("participant-image.yml must not fetch floating goldbach-proofs refs/heads/main")

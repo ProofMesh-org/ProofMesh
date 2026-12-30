@@ -113,6 +113,7 @@ Planner 角色由管理员授予，可看到全部 15 个规范正交 MCP 工具
 1. 先用 `inspect_task(view="overview", task_id=...)` 与 `inspect_task(view="failures", task_id=...)` 读取进展和失败证据。能直接闭合时优先 `submit_proof(mode="final")`。
    - 拆题、派发前查看 Lean 概览中的 `merge_capacity`。当前正文和辅助代码共 `stored_fragment_bytes` 字节，计入导入、共享前言、声明和绑定的预留量后得到 `estimated_source_bytes`。共享证明只计一次，已裁剪节点不计，`unfinished_nodes` 个节点待补的正文尚未计入。
    - Planner 可用 `inspect_task(view="overview", task_id=..., capacity_preview={})` 找出大分支，再传 `node_id` 检查受影响的已验收节点、必须保留的共享分支和[替换后的字节数](INTERFACE_CONTRACT.md#lean-单文件容量预览1323)。
+   - 实际片段超限时，只能逐步净减量重规划。查看 `projection.replan_budget_allowed`，每次替换后重新预览。恢复中的任务须通过 2 MiB 单文件合并，预留最终格式开销。
    - 概览中的 `merge_capacity` 估计值达到 2 MiB 的 90% 时，`warning` 为 `near_limit`，等于或超过上限时分别为 `at_limit` 和 `over_limit`。可先核对重复辅助声明，重规划后重新读取概览。预警不会改变派发。缩进、属性替换和空白处理均会影响成品大小，最终合并以实际组装和核验结果为准。
 2. 对每个子题明确它消除了哪项困难、还依赖什么、怎样用胶水证明接回父题。不复制父题、不派发裸 True/False/⊤/⊥、不延续超过 3 个节点的同形链。
 3. 收到 `REFLECTOR_*` 拒绝后先修改数学拆分方案，再按新 `submission_id` 提交；只有胶水验证仍在排队/执行时才按原参数与原 `submission_id` 重试。禁止靠重命名或执行 `replan_node` 剪枝绕过拒绝。

@@ -13,6 +13,7 @@ mod scope;
 mod tests;
 
 pub use lexer::{contains_placeholder_token, mask_lean_comments_and_strings, visible_lean_source};
+pub(crate) use scope::visible_token_texts;
 pub use scope::{check_multi_file_fragment, check_scoped_fragment};
 
 pub(super) const MAX_SKELETON_BYTES: usize = 256 * 1024;
@@ -119,19 +120,15 @@ fn match_keyword_at(text: &str, pos: usize, kw: &str) -> bool {
     true
 }
 
-fn tab_width(s: &str) -> usize {
-    s.chars().fold(0usize, |col, ch| {
-        if ch == '\t' {
-            (col / 8 + 1) * 8
-        } else {
-            col + 1
-        }
-    })
+/// Lean 4 `FileMap.toPosition` counts every Unicode scalar value — including
+/// `\t` — as exactly 1 column (never 8-column tab stops).
+fn lean_column_width(s: &str) -> usize {
+    s.chars().count()
 }
 
 fn line_indent_at(text: &str, pos: usize) -> usize {
     let line_start = text[..pos].rfind('\n').map_or(0, |idx| idx + 1);
-    tab_width(&text[line_start..pos])
+    lean_column_width(&text[line_start..pos])
 }
 
 /// Find the outer `:=` belonging to a `have` header starting at `have_pos` whose `:` ends at
@@ -173,7 +170,7 @@ fn find_outer_assignment(
                 if next_pos < code.len() {
                     let next_byte = code.as_bytes()[next_pos];
                     if next_byte != b'\r' && next_byte != b'\n' {
-                        let next_indent = tab_width(&rest[..ws_len]);
+                        let next_indent = lean_column_width(&rest[..ws_len]);
                         if next_indent <= header_indent && !code[next_pos..].starts_with(":=") {
                             return None;
                         }

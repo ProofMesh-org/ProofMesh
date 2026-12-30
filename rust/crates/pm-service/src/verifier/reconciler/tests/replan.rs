@@ -1,6 +1,8 @@
 use super::*;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+mod faults;
+
 /// A durable queue shared by independent Host bridges. A duplicate enqueue
 /// must match the complete payload, not just the request ID.
 #[derive(Default)]
@@ -11,6 +13,7 @@ struct Queue {
     lose_ack: AtomicBool,
     replay_scope: Mutex<Value>,
     probe_error: Mutex<Option<DomainError>>,
+    enqueue_error: Mutex<Option<DomainError>>,
 }
 
 impl Queue {
@@ -34,6 +37,9 @@ impl ExternalVerifierApi for Queue {
         payload: &VerifierLeanPayload,
     ) -> Result<String, DomainError> {
         self.enqueues.fetch_add(1, Ordering::Relaxed);
+        if let Some(error) = self.enqueue_error.lock().unwrap().take() {
+            return Err(error);
+        }
         if self.block_send.swap(false, Ordering::Relaxed) {
             std::future::pending::<()>().await;
         }
@@ -96,6 +102,7 @@ fn approval() -> ReplanGlueVerifyInput {
         instance_session: None,
         now: 100.0,
         proposal_id: Some("rp-1".into()),
+        proposal_proposer: None,
         target_node_id: req.parent_node_id,
         expected_version: Some(1),
         keep_children: vec![],
@@ -121,6 +128,64 @@ fn execute(now: f64) -> ReplanGlueVerifyInput {
         now,
         ..approval()
     }
+}
+
+#[test]
+fn structured_operation_binds_the_plan_and_client_version_but_not_the_clock() {
+    let original = execute(100.);
+    let receipt = original.replan_operation("plan-1").unwrap();
+    assert_eq!(execute(200.).replan_operation("plan-1").unwrap(), receipt);
+    assert!(matches!(
+        original.replan_operation("bad id"),
+        Err(DomainError::BadRequest(_))
+    ));
+    for change in [
+        ReplanGlueVerifyInput {
+            expected_version: Some(1),
+            ..original.clone()
+        },
+        ReplanGlueVerifyInput {
+            keep_children: vec!["k".into()],
+            ..original.clone()
+        },
+        ReplanGlueVerifyInput {
+            shared_child_ids: vec!["s".into()],
+            ..original.clone()
+        },
+        ReplanGlueVerifyInput {
+            children: vec![],
+            ..original.clone()
+        },
+        ReplanGlueVerifyInput {
+            glue_proof: "by exact k".into(),
+            ..original.clone()
+        },
+        ReplanGlueVerifyInput {
+            glue_helpers: "-- changed".into(),
+            ..original.clone()
+        },
+    ] {
+        assert_ne!(
+            change.replan_operation("plan-1").unwrap().request_digest,
+            receipt.request_digest
+        );
+    }
+}
+
+#[tokio::test]
+async fn stale_structured_version_never_reserves_or_dispatches() {
+    let repo = MemRepo::default();
+    repo.0.lock().unwrap().leaf = Some(sample_leaf());
+    let queue = Arc::new(Queue::default());
+    let bridge = ExternalVerifierBridge::new(repo.clone(), queue.clone());
+    let mut input = execute(100.);
+    input.expected_version = Some(2);
+    assert!(matches!(
+        bridge.verify_replan_glue(input).await,
+        Err(DomainError::Conflict(_))
+    ));
+    assert!(repo.0.lock().unwrap().jobs.is_empty());
+    assert_eq!(queue.enqueues.load(Ordering::Relaxed), 0);
 }
 
 fn queued(outcome: ReplanGlueVerifyOutcome) -> Value {

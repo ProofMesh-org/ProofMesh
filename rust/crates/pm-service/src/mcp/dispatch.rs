@@ -10,6 +10,7 @@ use super::*;
 impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
     /// Dispatch a single JSON-RPC 2.0 MCP message.
     pub async fn dispatch(&self, session: &McpSession, message: &Value, now: f64) -> McpOutcome {
+        let clock = DispatchClock::new(now);
         let Some(obj) = message.as_object() else {
             return rpc_error(Value::Null, -32600, "Invalid Request");
         };
@@ -51,7 +52,10 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                     .await;
                 self.handle_tools_list(session, rpc_id)
             }
-            "tools/call" => self.handle_tools_call(session, rpc_id, &params, now).await,
+            "tools/call" => {
+                self.handle_tools_call(session, rpc_id, &params, clock)
+                    .await
+            }
             _ => rpc_error(rpc_id, -32601, "Method not found"),
         }
     }
@@ -79,8 +83,9 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         session: &McpSession,
         rpc_id: Value,
         params: &Value,
-        now: f64,
+        clock: DispatchClock,
     ) -> McpOutcome {
+        let now = clock.base;
         let Some(tool_name) = params.get("name").and_then(Value::as_str) else {
             return rpc_error(rpc_id, -32602, "Unknown tool or invalid arguments");
         };
@@ -158,7 +163,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         }
 
         let executed = self
-            .execute_native_tool(session, target, &resolved.args, now)
+            .execute_native_tool(session, target, &resolved.args, clock)
             .await;
         self.note_mcp_tool_success(session, tool_name, target, &resolved.args, &executed, now)
             .await;
@@ -201,8 +206,9 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         session: &McpSession,
         tool_name: &str,
         args: &Value,
-        now: f64,
+        clock: DispatchClock,
     ) -> Result<Value, NativeToolError> {
+        let now = clock.base;
         if let Some(result) = prover_tools::execute(self, session, tool_name, args, now).await? {
             return Ok(result);
         }
@@ -241,24 +247,24 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 self.handle_claim_node(session, tool_name, args, now).await
             }
             "claim_next_node" => self.handle_claim_next_node(session, args, now).await,
-            "renew_lease" => self.handle_renew_lease(session, args, now).await,
+            "renew_lease" => self.handle_renew_lease(session, args, clock).await,
             "get_lease_status" => self.handle_get_lease_status(session, args, now).await,
             "list_open_nodes" => self.handle_list_open_nodes(session, args, now).await,
             "release_after_submit" => self.handle_release_after_submit(session, args, now).await,
             "list_active_leases" => self.handle_list_active_leases(session, args, now).await,
-            "save_checkpoint" => self.handle_save_checkpoint(session, args, now).await,
+            "save_checkpoint" => self.handle_save_checkpoint(session, args, clock).await,
             "report_failure" => self.handle_report_failure(session, args, now).await,
             "verify_draft" | "submit_proof" => {
                 let operation = jobs::ProofDeliveryOperation::parse(tool_name)?;
                 let command = jobs::decode_proof_delivery_command(operation, args)?;
-                self.deliver_proof(session, command, now).await
+                self.deliver_proof(session, command, clock).await
             }
             "get_verification_job" => {
                 let job_id = required_str(args, "job_id")?;
-                self.read_verification_job(session, job_id, now).await
+                self.read_verification_job(session, job_id, clock).await
             }
-            "submit_skeleton" => self.handle_submit_skeleton(session, args, now).await,
-            "submit_refinement" => self.handle_submit_refinement(session, args, now).await,
+            "submit_skeleton" => self.handle_submit_skeleton(session, args, clock).await,
+            "submit_refinement" => self.handle_submit_refinement(session, args, clock).await,
             "post_note" => self.post_note_tool(session, args, now).await,
             "list_notes" => self.list_notes_tool(args).await,
             "report_presence" => self.handle_report_presence(session, args, now).await,

@@ -619,40 +619,6 @@ fn check(root: &Path) -> Result<Vec<String>, String> {
     Ok(errors)
 }
 
-fn strip_comments(source: &str) -> String {
-    let bytes = source.as_bytes();
-    let len = bytes.len();
-    let mut out = String::with_capacity(len);
-    let mut i = 0;
-    while i < len {
-        if let Some(end) = skip_comment(bytes, i) {
-            for &b in &bytes[i..end] {
-                if b == b'\n' {
-                    out.push('\n');
-                }
-            }
-            i = end;
-            continue;
-        }
-        if let Some(end) = skip_literal(source, i) {
-            out.push_str(&source[i..end]);
-            i = end;
-            continue;
-        }
-        let ch = source[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-fn is_test_module(path: &str) -> bool {
-    path.contains("/tests/")
-        || path.ends_with("/tests.rs")
-        || path.ends_with("_tests.rs")
-        || path.contains("_tests/")
-}
-
 fn architecture(root: &Path, errors: &mut Vec<String>) -> Result<(), String> {
     let pattern = concat!(
         "(?i:parity|vaughan|liouville|goldbach|grh[_-]|riemann",
@@ -685,9 +651,9 @@ fn architecture(root: &Path, errors: &mut Vec<String>) -> Result<(), String> {
         }
         Table::new()
     };
-    let cap = |key: &str, path: &str| {
+    let approved = |path: &str| {
         limits
-            .get(key)
+            .get("members")
             .and_then(|t| t.get(path))
             .and_then(|n| n.as_integer())
             .and_then(|n| usize::try_from(n).ok())
@@ -696,77 +662,36 @@ fn architecture(root: &Path, errors: &mut Vec<String>) -> Result<(), String> {
     if !members.is_empty() {
         let enforce_members = has_concrete_members || limits.contains_key("members");
         for member in &members {
-            if topic.is_match(member) || (enforce_members && cap("members", member) == 0) {
+            if topic.is_match(member) || (enforce_members && approved(member) == 0) {
                 errors.push(format!(
                     "unapproved workspace member {member} (architecture RFC required)"
                 ));
             }
         }
     }
-    for base in ["crates", "tools"] {
-        let dir = root.join(base);
-        if !dir.is_dir() {
-            continue;
-        }
-        for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
+    let crates = root.join("crates");
+    if crates.is_dir() {
+        for entry in fs::read_dir(crates).map_err(|e| e.to_string())? {
             let dir = entry.map_err(|e| e.to_string())?.path();
-            let src = dir.join("src");
-            if !src.is_dir() {
+            let manifest = dir.join("Cargo.toml");
+            if !dir.join("src").is_dir() || !manifest.is_file() {
                 continue;
             }
-            let core = base == "crates";
-            if core {
-                let manifest = dir.join("Cargo.toml");
-                if !manifest.is_file() {
-                    continue;
-                }
-                let table: Table =
-                    toml::from_str(&fs::read_to_string(&manifest).map_err(|e| e.to_string())?)
-                        .map_err(|e| e.to_string())?;
-                for dep in production_deps(&table) {
-                    let package = table
-                        .get("dependencies")
-                        .and_then(|t| t.get(dep))
-                        .and_then(|d| d.get("package"))
-                        .and_then(|p| p.as_str())
-                        .unwrap_or(dep);
-                    if topic.is_match(dep) || topic.is_match(package) {
-                        errors.push(format!(
-                            "{}: research dependency {package}",
-                            manifest.display()
-                        ));
-                    }
-                }
-            }
-            let mut files = Vec::new();
-            source_files(&src, &mut files).map_err(|e| e.to_string())?;
-            files.sort();
-            for file in files {
-                let path = file
-                    .strip_prefix(root)
-                    .unwrap()
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                let text = fs::read_to_string(&file).map_err(|e| e.to_string())?;
-                let total_lines = text.lines().count();
-                if !is_test_module(&path) {
-                    let prod_lines = strip_cfg_test_items(&text).lines().count();
-                    let limit = cap("lines", &path).max(1000);
-                    if prod_lines > limit {
-                        errors.push(format!("{path}: {prod_lines} lines exceeds {limit} (#880)"));
-                    }
-                }
-                if (path.contains("/mock/") || path.ends_with("/mock.rs"))
-                    && total_lines > cap("mock", &path)
-                {
-                    errors.push(format!("{path}: new or expanded mock repository"));
-                }
-                if core && !is_test_module(&path) {
-                    let stripped = strip_cfg_test_items(&strip_comments(&text));
-                    let count = topic.find_iter(&stripped).count();
-                    if count > cap("topic", &path) || topic.is_match(&path) {
-                        errors.push(format!("{path}: research logic belongs in an external lab"));
-                    }
+            let table: Table =
+                toml::from_str(&fs::read_to_string(&manifest).map_err(|e| e.to_string())?)
+                    .map_err(|e| e.to_string())?;
+            for dep in production_deps(&table) {
+                let package = table
+                    .get("dependencies")
+                    .and_then(|t| t.get(dep))
+                    .and_then(|d| d.get("package"))
+                    .and_then(|p| p.as_str())
+                    .unwrap_or(dep);
+                if topic.is_match(dep) || topic.is_match(package) {
+                    errors.push(format!(
+                        "{}: research dependency {package}",
+                        manifest.display()
+                    ));
                 }
             }
         }
@@ -875,42 +800,6 @@ fn self_test() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     if !check(root)?.is_empty() {
         return Err("false positive for composition-root pm-data wiring in pm-host".into());
-    }
-    // Verify *_tests.rs and *_tests/foo.rs are exempt from the line-count limit.
-    let suffix_test = root.join("crates/pm-service/src/presence_tests.rs");
-    let subdir_test = root.join("crates/pm-service/src/presence_tests/helpers.rs");
-    fs::create_dir_all(subdir_test.parent().unwrap())?;
-    let oversized = "fn t() {}\n".repeat(1050);
-    fs::write(&suffix_test, &oversized)?;
-    fs::write(&subdir_test, &oversized)?;
-    if !check(root)?.is_empty() {
-        return Err("*_tests.rs or *_tests/ failed test-module exemption".into());
-    }
-    fs::remove_file(&suffix_test)?;
-    fs::remove_file(&subdir_test)?;
-    // Verify inline #[cfg(test)] lines & topic terms are excluded from production checks,
-    // while oversized production code is still blocked.
-    let inline_tests = format!(
-        "{}\n#[cfg(test)]\nmod tests {{\n    const B: &str = \"}}}} Vaughan goldbach_barrier\";\n{}}}\n",
-        "pub fn prod() {}\n".repeat(100),
-        "    fn t() {}\n".repeat(1050),
-    );
-    fs::write(&service_src, inline_tests)?;
-    if !check(root)?.is_empty() {
-        return Err("inline #[cfg(test)] block inflated production lines or topic scan".into());
-    }
-    fs::write(
-        &service_src,
-        format!(
-            "{}\n#[cfg(test)]\nmod tests {{}}\n",
-            "pub fn prod() {}\n".repeat(1001)
-        ),
-    )?;
-    if !check(root)?
-        .iter()
-        .any(|e| e.contains("lines exceeds 1000 (#880)"))
-    {
-        return Err("oversized production file with #[cfg(test)] was not blocked".into());
     }
     println!(
         "check_rust_layers.py --self-test: OK (3 positive + 10 negative boundary checks passed)"

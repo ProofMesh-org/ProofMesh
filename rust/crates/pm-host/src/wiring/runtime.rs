@@ -1,4 +1,23 @@
 use super::*;
+use pm_service::verifier::reconciler::{MergeSweep, MERGE_POLL_MIN_INTERVAL};
+
+// Allow two early checks after enqueue and one after a write, across the
+// round-robin cursor. Keep the normal five-second tick for slower jobs.
+async fn next_merge_tick(
+    timer: &mut tokio::time::Interval,
+    last: MergeSweep,
+    previous: MergeSweep,
+) {
+    match last {
+        MergeSweep::Enqueued | MergeSweep::Applied => timer.reset(),
+        MergeSweep::Pending if previous == MergeSweep::Enqueued => {}
+        MergeSweep::Idle | MergeSweep::Pending => {
+            timer.tick().await;
+            return;
+        }
+    }
+    tokio::time::sleep(MERGE_POLL_MIN_INTERVAL).await;
+}
 
 /// Builds the full service graph, router, and optional Phase 2 background tasks
 /// (single-active `LeaseReclaimer` and opt-in loops).
@@ -192,14 +211,18 @@ async fn build_with_github(
                         let mut cursor = String::new();
                         let mut timer = tokio::time::interval(Duration::from_secs(5));
                         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                        let mut last = MergeSweep::Idle;
+                        let mut previous = MergeSweep::Idle;
                         loop {
                             tokio::select! {
                                 _ = stop.changed() => break,
-                                _ = timer.tick() => {}
+                                _ = next_merge_tick(&mut timer, last, previous) => {}
                             }
-                            if let Err(error) = merger.reconcile_merge(&mut cursor).await {
+                            previous = last;
+                            last = merger.reconcile_merge(&mut cursor).await.unwrap_or_else(|error| {
                                 tracing::warn!(%error,"full-file verifier reconciliation failed");
-                            }
+                                MergeSweep::Idle
+                            });
                         }
                     }));
                     handles.push(spawn_verifier_reconciler_loop(
@@ -474,4 +497,29 @@ pub async fn build_host_router_with_github(
     build_with_github(config, Some(github))
         .await
         .map(|runtime| runtime.router)
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn merge_checks_are_bounded_and_keep_the_normal_tick() {
+    use MergeSweep::*;
+    let mut timer = tokio::time::interval(Duration::from_secs(5));
+    let mut previous = Idle;
+    let start = tokio::time::Instant::now();
+    for (last, second) in [
+        (Idle, 0),
+        (Idle, 5),
+        (Enqueued, 6),
+        (Pending, 7),
+        (Pending, 10),
+        (Pending, 15),
+        (Applied, 16),
+        (Idle, 20),
+        (Enqueued, 21),
+        (Idle, 25),
+    ] {
+        next_merge_tick(&mut timer, last, previous).await;
+        assert_eq!(start.elapsed().as_secs(), second);
+        previous = last;
+    }
 }

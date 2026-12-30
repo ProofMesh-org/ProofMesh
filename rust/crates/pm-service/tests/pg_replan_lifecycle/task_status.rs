@@ -70,7 +70,7 @@ async fn replan(repo: &PgRepositories, change: Change<'_>) -> Result<(), DomainE
     Ok(())
 }
 
-async fn claim_and_verify(repo: &PgRepositories, id: &str) {
+pub(super) async fn claim_and_verify(repo: &PgRepositories, id: &str) {
     let claim = ClaimNodeRequest {
         node_id: id.into(),
         member_key: "Ada".into(),

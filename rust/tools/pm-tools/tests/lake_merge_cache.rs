@@ -292,7 +292,7 @@ esac
         }
 
         // 2. Verified baseline: cold build populates cache; warm build reuses
-        //    Node_n1 + Root (2 cached) while Audit.lean still runs fresh.
+        //    Contract + Node_n1 + Root (3 cached) while Audit.lean still runs fresh.
         let v_cold = run_verify_json(
             bin,
             &project_dir,
@@ -307,7 +307,7 @@ esac
             ],
         );
         assert_eq!(v_cold["modules_cached"].as_u64(), Some(0));
-        assert_eq!(v_cold["modules_total"].as_u64(), Some(3));
+        assert_eq!(v_cold["modules_total"].as_u64(), Some(4));
 
         let v_warm = run_verify_json(
             bin,
@@ -322,8 +322,8 @@ esac
                 &valid_baseline,
             ],
         );
-        assert_eq!(v_warm["modules_cached"].as_u64(), Some(2));
-        assert_eq!(v_warm["modules_compiled"].as_u64(), Some(3));
+        assert_eq!(v_warm["modules_cached"].as_u64(), Some(3));
+        assert_eq!(v_warm["modules_compiled"].as_u64(), Some(4));
 
         // 3. Same-path baseline `.olean` mutation with the EXACT SAME
         //    --lean-path and --baseline-manifest-sha256 -> cache MUST miss!
@@ -470,15 +470,22 @@ esac
             cached_counts.push(rec["modules_cached"].as_u64().unwrap());
         }
         assert_eq!(srv_b.join().unwrap().len(), 2);
-        assert_eq!(cached_counts, vec![0, 2]);
+        assert_eq!(cached_counts, vec![0, 3]);
     }
 }
 
 fn find_real_lean_bin() -> Option<PathBuf> {
+    let is_runnable_lean = |path: &Path| {
+        path.is_file()
+            && Command::new(path)
+                .arg("--version")
+                .output()
+                .is_ok_and(|output| output.status.success())
+    };
     for env_key in ["PM_TEST_LEAN_BIN", "LEAN_BIN"] {
         if let Ok(val) = std::env::var(env_key) {
             let p = PathBuf::from(val);
-            if p.is_file() {
+            if is_runnable_lean(&p) {
                 return Some(p);
             }
         }
@@ -487,7 +494,7 @@ fn find_real_lean_bin() -> Option<PathBuf> {
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
             let candidate = dir.join(exe);
-            if candidate.is_file() {
+            if is_runnable_lean(&candidate) {
                 return Some(candidate);
             }
         }
@@ -499,7 +506,7 @@ fn find_real_lean_bin() -> Option<PathBuf> {
             .join("leanprover--lean4---v4.36.0")
             .join("bin")
             .join(exe);
-        if candidate.is_file() {
+        if is_runnable_lean(&candidate) {
             return Some(candidate);
         }
     }
@@ -601,7 +608,7 @@ fn real_lean_cache_warm_hit_and_same_path_baseline_invalidation() {
     assert!(ok0, "unverified cold build failed: {v0}");
     assert_eq!(v0["modules_cached"].as_u64(), Some(0));
 
-    // 2. Verified cold build -> warm build hits cache (2 cached, Audit fresh).
+    // 2. Verified cold build -> warm build hits cache (3 cached, Audit fresh).
     let (ok1, v1) = run_real_verify(
         "real_cold",
         &[
@@ -624,7 +631,7 @@ fn real_lean_cache_warm_hit_and_same_path_baseline_invalidation() {
         ],
     );
     assert!(ok2, "verified warm build failed: {v2}");
-    assert_eq!(v2["modules_cached"].as_u64(), Some(2));
+    assert_eq!(v2["modules_cached"].as_u64(), Some(3));
 
     // 3. Mutate BaseLib.lean in-place at the exact same path so `baselineVal`
     //    becomes 2 (invalidating `theorem demo_root : baselineVal = 1 := by rfl`).
@@ -804,7 +811,9 @@ fn real_lean_cache_warm_hit_and_same_path_baseline_invalidation() {
         !ok_t2,
         "P0 soundness violation: stale transitive cache allowed proving False: {vt2}"
     );
-    assert_eq!(vt2["modules_cached"].as_u64(), Some(0));
+    // Only the unchanged, node-independent `ProofMeshTask.Contract` hits cache (1);
+    // Node_n1, Node_n2, and Node_n3 all miss and Node_n3 rejects.
+    assert_eq!(vt2["modules_cached"].as_u64(), Some(1));
     assert_eq!(vt2["receipt_payload"]["outcome"].as_str(), Some("failed"));
     assert_eq!(
         vt2["receipt_payload"]["failure_class"].as_str(),

@@ -7,9 +7,10 @@ use super::tier_resolver::ModelTierResolver;
 use super::tiers::TierConfig;
 use super::LiveService;
 use pm_data::{ClusterRepository, DataError, SystemRepository};
-use pm_domain::DomainError;
+use pm_domain::{ContributionInputs, ContributionNode, DomainError, SessionRollup};
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex, Weak};
 
 /// Shared leaderboard configuration, hot-reloaded tier resolver, redaction
 /// secrets, and live presence tracker so HTTP `GET /api/leaderboard` and MCP
@@ -17,6 +18,7 @@ use std::sync::Arc;
 /// MCP to `SystemRepository`.
 #[derive(Clone)]
 pub struct LeaderboardContext {
+    scores: Arc<ScoreCache>,
     tier_resolver: Arc<ModelTierResolver>,
     secrets: Arc<[String]>,
     presence: Arc<crate::presence::PresenceTracker>,
@@ -26,6 +28,7 @@ pub struct LeaderboardContext {
 impl Default for LeaderboardContext {
     fn default() -> Self {
         Self {
+            scores: Default::default(),
             tier_resolver: Arc::new(ModelTierResolver::new(TierConfig::default())),
             secrets: Arc::from([]),
             presence: Arc::new(crate::presence::PresenceTracker::default()),
@@ -48,6 +51,7 @@ impl std::fmt::Debug for LeaderboardContext {
 impl<R, S> LiveService<R, S> {
     pub fn leaderboard_context(&self, online_window_seconds: f64) -> LeaderboardContext {
         LeaderboardContext {
+            scores: Arc::clone(&self.scores),
             tier_resolver: self.tier_resolver.clone(),
             secrets: self.secrets.clone(),
             presence: self.presence.clone(),
@@ -56,7 +60,137 @@ impl<R, S> LiveService<R, S> {
     }
 }
 
+// HTTP misses (including unrelated database writes) and MCP reads can still
+// share the expensive proof-tree fold. The repository retains the same rollup
+// Arc only while session inputs are unchanged. Never retain an old history.
+#[derive(Default)]
+pub(super) struct ScoreCache(Mutex<Option<Arc<Scores>>>);
+
+struct Scores {
+    sessions: Weak<SessionRollup>,
+    tiers: Arc<super::TierSnapshot>,
+    nodes: Vec<ContributionNode>,
+    boards: Value,
+}
+
+impl ScoreCache {
+    fn boards(
+        &self,
+        input: ContributionInputs,
+        tiers: Arc<super::TierSnapshot>,
+    ) -> Result<Value, DomainError> {
+        let compute = || {
+            aggregate(
+                &input,
+                &Default::default(),
+                &tiers.config,
+                Boards::Full,
+            )
+            .map(|report| report.leaderboards)
+        };
+        let Some(sessions) = input.session_rollup.as_ref() else {
+            return compute();
+        };
+        // One compact projection only. Skip raw proofs, events and oversized
+        // corpora. Compare every scoring field, including statement and line
+        // count, so even same-version attribution and template edits invalidate.
+        if !input.events.is_empty()
+            || !input.sessions.is_empty()
+            || input.nodes.len() > 32_768
+            || input.nodes.iter().any(|n| {
+                n.verified_body.is_some()
+                    || n.glue_proof.is_some()
+                    || !n.verified_helpers.is_empty()
+                    || !n.glue_helpers.is_empty()
+            })
+            || input.nodes.iter().map(|n| n.statement.len()).sum::<usize>() > 8 * 1024 * 1024
+        {
+            return compute();
+        }
+        let sessions = Arc::downgrade(sessions);
+        // Different presence revisions and MCP can miss together. Serialize
+        // the compact fold with its lookup and publication on the blocking pool.
+        let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = slot.as_ref().filter(|entry| {
+            Weak::ptr_eq(&entry.sessions, &sessions)
+                && Arc::ptr_eq(&entry.tiers, &tiers)
+                && entry.nodes == input.nodes
+        }) {
+            let hit = Arc::clone(hit);
+            drop(slot);
+            return Ok(hit.boards.clone());
+        }
+        let boards = compute()?;
+        let next = Arc::new(Scores {
+            sessions,
+            tiers,
+            nodes: input.nodes,
+            boards: boards.clone(),
+        });
+        let old = slot.replace(next);
+        drop(slot);
+        drop(old);
+        Ok(boards)
+    }
+}
+
+/// Private identity of one reusable HTTP board. The online set can change
+/// without a database write (tracker updates, expiring leases and time windows).
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct LeaderboardRevision {
+    database: String,
+    tiers: String,
+    online: Arc<BTreeSet<String>>,
+    window_bits: u64,
+}
+
+struct ValidatedInputs {
+    online: Arc<BTreeSet<String>>,
+    tiers: Arc<super::TierSnapshot>,
+}
+
 impl<R: ClusterRepository, S: SystemRepository> LiveService<R, S> {
+    /// Bind the lazy HTTP projection to the exact presence and tier snapshots
+    /// used for lookup. The tracker may expire or reconnect while a miss waits.
+    pub async fn prepare_leaderboard(
+        &self,
+        now: f64,
+        online_window_seconds: f64,
+        validate: bool,
+    ) -> Result<
+        (
+            Option<LeaderboardRevision>,
+            impl std::future::Future<Output = Result<Value, DomainError>> + '_,
+        ),
+        DomainError,
+    > {
+        let revision = if validate {
+            self.repo
+                .leaderboard_revision(now, online_window_seconds)
+                .await
+                .map_err(DataError::into_domain)?
+        } else {
+            None
+        };
+        let (key, inputs) = revision
+            .map(|(database, raw)| {
+                let online = Arc::new(online_member_keys_for_presence(&self.presence, &raw, now));
+                let tiers = self.tier_resolver.snapshot();
+                let key = LeaderboardRevision {
+                    database,
+                    tiers: tiers.digest.clone(),
+                    online: Arc::clone(&online),
+                    window_bits: online_window_seconds.to_bits(),
+                };
+                (key, ValidatedInputs { online, tiers })
+            })
+            .unzip();
+        let ctx = self.leaderboard_context(online_window_seconds);
+        Ok((key, async move {
+            project_leaderboard(&self.repo, &ctx, now, inputs).await
+        }))
+    }
+
     /// Cross-task leaderboard for `GET /api/leaderboard` (#416 E).
     ///
     /// The retired readable surface of `service.get_leaderboard`: task counts,
@@ -84,35 +218,39 @@ pub(crate) async fn leaderboard_with_context<R: ClusterRepository>(
     ctx: &LeaderboardContext,
     now: f64,
 ) -> Result<Value, DomainError> {
+    project_leaderboard(repo, ctx, now, None).await
+}
+
+async fn project_leaderboard<R: ClusterRepository>(
+    repo: &R,
+    ctx: &LeaderboardContext,
+    now: f64,
+    inputs: Option<ValidatedInputs>,
+) -> Result<Value, DomainError> {
     let raw = repo
         .leaderboard_projection_compact(now, ctx.online_window_seconds)
         .await
         .map_err(DataError::into_domain)?;
+    let scores = Arc::clone(&ctx.scores);
     let presence = Arc::clone(&ctx.presence);
-    let tier_snapshot = ctx.tier_resolver.snapshot();
+    let tier_resolver = Arc::clone(&ctx.tier_resolver);
     let secrets = Arc::clone(&ctx.secrets);
     tokio::task::spawn_blocking(move || {
-        let online_keys = online_member_keys_for_presence(&presence, &raw, now);
-        let report = aggregate(
-            &raw.contributions,
-            &online_keys,
-            &tier_snapshot.config,
-            Boards::Full,
-        )?;
-        let leaderboards = report.leaderboards;
-        let members = leaderboards
-            .get("members")
-            .cloned()
-            .unwrap_or_else(|| json!([]));
-        let mut value = json!({
-            "tasks_total": raw.tasks_total(),
-            "tasks_merged": raw.totals.tasks_merged,
-            "members": members,
-            "models": leaderboards.get("models").cloned().unwrap_or_else(|| json!([])),
-            "harnesses": leaderboards.get("harnesses").cloned().unwrap_or_else(|| json!([])),
-            "scoring_formula": leaderboards.get("scoring_formula").cloned().unwrap_or(Value::Null),
-            "leaderboard_markdown": leaderboard_markdown(&members),
+        let ValidatedInputs { online, tiers } = inputs.unwrap_or_else(|| ValidatedInputs {
+            online: Arc::new(online_member_keys_for_presence(&presence, &raw, now)),
+            tiers: tier_resolver.snapshot(),
         });
+        let tasks_total = raw.tasks_total();
+        let mut value = scores.boards(raw.contributions, tiers)?;
+        // Membership is time-dependent, independent of points and ranking.
+        if let Some(rows) = value["members"].as_array_mut() {
+            for row in rows {
+                row["online"] = json!(row["member"].as_str().is_some_and(|m| online.contains(m)));
+            }
+        }
+        value["tasks_total"] = json!(tasks_total);
+        value["tasks_merged"] = json!(raw.totals.tasks_merged);
+        value["leaderboard_markdown"] = json!(leaderboard_markdown(&value["members"]));
         redact(&mut value, &secrets);
         Ok(value)
     })
@@ -170,10 +308,40 @@ mod tests {
     use super::*;
     use crate::auth::StaticTokenConfig;
     use pm_domain::{
-        BroadcastOverviewRaw, ClusterLiveRaw, ContributionNode, DispatchReadBatch, DispatchTaskRow,
-        MaintenanceState, NoticeFeedQuery, RuntimeEndpoints, RuntimeInfo, SchedulePolicyRecord,
-        SiteNoticeRecord,
+        BroadcastOverviewRaw, ClusterLiveRaw, DispatchReadBatch, DispatchTaskRow, MaintenanceState,
+        NoticeFeedQuery, RuntimeEndpoints, RuntimeInfo, SchedulePolicyRecord, SiteNoticeRecord,
     };
+
+    #[test]
+    fn scores_reuse_exact_compact_inputs_and_reject_same_version_edits() {
+        let cache = ScoreCache::default();
+        let tiers = ModelTierResolver::default().snapshot();
+        let mut input = ContributionInputs {
+            nodes: vec![ContributionNode {
+                node_id: "n".into(),
+                contributor: Some("Ada".into()),
+                status: "VERIFIED".into(),
+                difficulty: "normal".into(),
+                proof_lines: Some(1),
+                ..Default::default()
+            }],
+            session_rollup: Some(Arc::new(SessionRollup::default())),
+            ..Default::default()
+        };
+        let read = |inputs: &ContributionInputs| {
+            let expected = aggregate(inputs, &Default::default(), &[], Boards::Full).unwrap();
+            let board = cache.boards(inputs.clone(), tiers.clone()).unwrap();
+            assert_eq!(board, expected.leaderboards);
+            cache.0.lock().unwrap().clone().unwrap()
+        };
+        let first = read(&input);
+        assert!(Arc::ptr_eq(&first, &read(&input)));
+        input.nodes[0].proof_lines = Some(2);
+        let corrected = read(&input);
+        assert!(!Arc::ptr_eq(&first, &corrected));
+        input.session_rollup = Some(Arc::new(SessionRollup::default()));
+        assert!(!Arc::ptr_eq(&corrected, &read(&input)));
+    }
 
     struct SecretLeaderboardRepo {
         secret: String,

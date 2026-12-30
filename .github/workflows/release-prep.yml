@@ -173,6 +173,7 @@ jobs:
             deploy/production/release.json \
             tests/cross_repo/workbenches-v1.json \
             .github/workflows/participant-v3.yml \
+            scripts/check_image_pull.py \
             deploy/verifier/release-tag \
             deploy/verifier/compose.yml
           if git diff --cached --quiet; then

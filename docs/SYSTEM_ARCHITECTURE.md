@@ -24,7 +24,7 @@ ProofMesh Host = rust/crates/pm-host（唯一控制面与装配点）
 | 组件 / 仓 | 承担 | 明确不做 |
 | :--- | :--- | :--- |
 | `pm-host`（本仓控制面） | 纯 Rust 无头控制面：HTTP/MCP、GitHub OAuth 与 `pmt_` PAT、租约、合并拼装、`/api/v4/projects` 研究台协作、`external_verification_jobs` 派发与对账 | 页面渲染；内置验证队列或直连执行不可信学科脚本 |
-| `proofmesh/schema/sql/` + `pm-schema-bundle` | 唯一 PG16 DDL 与[有序迁移清单](../proofmesh/schema/sql/manifest.json)，编译期打包进 `pm-host`，通过 `pm-host --migrate` 执行 | 不由外部脚本或 Python 兼容入口绕过变更库结构 |
+| `proofmesh/schema/sql/` + `pm-schema-bundle` | 唯一 PG16 DDL 与迁移源（`manifest.json` 定义基础表，自动扫描 `migrations/*.sql`），由 `pm-data/build.rs` 编译期内嵌进 `pm-host`，通过 `pm-host --migrate` 执行 | 不由外部脚本或 Python 兼容入口绕过变更库结构 |
 | `ProofMesh-Verifier`（独立仓） | 统一队列服务（`pm-verifier-server`）与静态 `pm-worker`，负责 Lean 4 编译（含草稿与正式验证）、公理检查、L2 预检与回执签名 | 不直连 PM 数据库，不自行写入证明树或复核状态 |
 | `proofmesh-web` | React 19 + TypeScript 构建为**纯静态产物**，由 Caddy/Nginx 托管 | 不做 BFF/SSR，不持有会话真相，不直连数据库 |
 | `proofmesh-client` | 成员 CLI、MCP stdio 代理、安装器、本地容器编排 | 不实现业务状态机，不自行发放租约，不绕过 `/mcp` 直连 DB |
@@ -32,9 +32,9 @@ ProofMesh Host = rust/crates/pm-host（唯一控制面与装配点）
 
 ## 3. 单一 PostgreSQL 16 Schema 与触发器收口
 
-- DDL 与有序迁移统一由 `proofmesh/schema/sql/manifest.json` 引用的版本化 SQL 定义，`pm-schema-bundle` 生成 `rust/crates/pm-data/src/schema_bundle.json` 内嵌制品，由 `pm-host --migrate` 单事务执检与升级。
+- DDL 与有序迁移统一由 `proofmesh/schema/sql/`（`manifest.json` 基础表定义 + 自动扫描的 `migrations/*.sql`）维护，`pm-data/build.rs` 调用 `pm-schema-bundle` 校验已发布冻结迁移并在编译期写入 Cargo `$OUT_DIR/schema_bundle.json` 内嵌进 `pm-host`（不在源码树提交生成物），由 `pm-host --migrate` 单事务执检与升级。
 - 全 Workspace 只允许 `sqlx = "0.8"`（`rust/Cargo.toml`）与 `pm-data::PgPoolHandle`；禁止 `tokio-postgres`、`deadpool-postgres` 等第二驱动/平行连接池。
-- 业务副作用触发器与表演进：迁移 `0019`、`0020` 已将参与者预算清理与摘要变更源收口至显式 Rust 事务；迁移 `0026` 已整体退役内置验证表（含 `verifier_workers` 等 21 张表与 `worker_slots.rs`），外部派发改为 `external_verification_jobs`（`0028`/`0030`）；迁移 `0012`（计分账本仅追加/禁止 `TRUNCATE`）与 `0031`（`/api/v4/projects` 派发守卫）保留数据库层防篡改与并发不变式守卫触发器。完整台账见 [TRIGGER_AND_TX_CONVERGENCE.md](TRIGGER_AND_TX_CONVERGENCE.md)。
+- 业务副作用触发器与表演进：迁移 `0019`、`0020`、`0021` 已将三族业务副作用触发器收口至显式 Rust 事务；迁移 `0026` 整体退役内置验证表（含 `verifier_workers` 等 21 张表与 `worker_slots.rs`），外部派发改为 `external_verification_jobs`（`0028`/`0030`/`0040`/`0047`/`0048`）；迁移 `0036`–`0038` 删除了 `node_summary_changes`（由 `pm-data/src/repo/live_cache/` 无触发器 MVCC 缓存替代）、历史协作表、`node_event_outbox`、`capture_verification_result` 触发器及 5 张 `exploration_*` 表；迁移 `0012`（计分账本仅追加/禁止 `TRUNCATE`）与 `0031`/`0033`（`/api/v4/projects` 派发守卫）永久保留 6 个数据库层防篡改与并发不变式守卫触发器。完整台账见 [TRIGGER_AND_TX_CONVERGENCE.md](TRIGGER_AND_TX_CONVERGENCE.md)。
 - 删列/改列顺序固定：先改 Rust 读路径 → 过 `ci-rust.yml` 的 PG 16 契约测试 → 再追加迁移删列。严禁修改已发布的历史迁移。
 
 ## 4. Rust 物理分层

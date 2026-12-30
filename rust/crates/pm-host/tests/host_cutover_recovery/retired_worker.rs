@@ -29,15 +29,21 @@ fn headers(stream: &mut impl BufRead, status: u16) -> String {
 
 fn json_response(stream: &mut impl BufRead, status: u16) -> Value {
     let head = headers(stream, status);
-    let len: usize = head
+    let len: u64 = head
         .lines()
         .find_map(|l| l.strip_prefix("content-length: "))
         .expect("fixed-length Host JSON")
         .parse()
         .unwrap();
-    let mut bytes = vec![0; len];
-    stream.read_exact(&mut bytes).unwrap();
-    serde_json::from_slice(&bytes).unwrap()
+    assert!(
+        (1..=1024 * 1024).contains(&len),
+        "invalid JSON length: {len}"
+    );
+    // Keep the next response on this connection outside the JSON reader.
+    let mut body = stream.take(len);
+    let reply = serde_json::from_reader(&mut body).unwrap();
+    assert_eq!(body.limit(), 0, "truncated Host JSON");
+    reply
 }
 
 fn check_mcp(stream: &mut BufReader<impl Read + Write>, host: &Host) {

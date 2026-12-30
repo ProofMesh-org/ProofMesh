@@ -8,6 +8,8 @@ from pathlib import Path
 import pytest
 import yaml
 
+from scripts import release_prep
+
 ROOT = Path(__file__).resolve().parents[1]
 CI = ".github/workflows/ci.yml"
 TEMPLATE = "proofmesh_client/installers/compose.yml"
@@ -111,6 +113,13 @@ def test_upgrade_and_backfill(repos):
     reviewed = commit(client)
     assert not run(repos).exists()
     update(engine, BOM, client=reviewed)
+    commit(engine)
+    run(repos, error="stable client ref != release.json client")
+    workflow = engine / ".github/workflows/participant-v3.yml"
+    workflow.write_text(
+        release_prep._update_participant_workflow_text(workflow.read_text(encoding="utf-8"), reviewed),
+        encoding="utf-8", newline="\n",
+    )
     commit(engine)
     assert not run(repos).exists()
     git(engine, "checkout", "--detach", old)

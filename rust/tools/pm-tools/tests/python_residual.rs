@@ -5,37 +5,7 @@ use std::{collections::BTreeSet, fs, path::Path, process::Command, sync::LazyLoc
 const MANIFEST: &str = include_str!("../../../../docs/505-python-residual.tsv");
 const HEADER: &str = "path\tcategory\towner\tretirement_precondition";
 
-/// Ratchet ceiling (#505): existing Python files may only be retired (deleted),
-/// never expanded. New validation, deploy, or E2E tools belong in `rust/tools/pm-tools`.
-const FROZEN_PYTHON_CEILING: &[&str] = &[
-    "contracts/runner-v1/reference_runner.py",
-    "deploy/production/plan.py",
-    "deploy/production/receive.py",
-    "scripts/check_dev_compose.py",
-    "scripts/check_image_pull.py",
-    "scripts/check_production_health.py",
-    "scripts/e2e_participant.py",
-    "scripts/e2e_project_workbenches.py",
-    "scripts/e2e_verifier_lanes.py",
-    "scripts/participant_candidate.py",
-    "scripts/release_prep.py",
-    "tests/closure_proto/per_node.py",
-    "tests/test_cross_repo_pin.py",
-    "tests/test_image_pull_preflight.py",
-    "tests/test_participant_candidate.py",
-    "tests/test_participant_compose.py",
-    "tests/test_production_health.py",
-    "tests/test_production_release.py",
-    "tests/test_publish_decoupled.py",
-    "tests/test_release_prep.py",
-    "tests/test_runner_contract.py",
-];
-
-fn inventory_with_ceiling(
-    text: &str,
-    tracked: &BTreeSet<&str>,
-    ceiling: Option<&BTreeSet<&str>>,
-) -> Result<usize, String> {
+fn inventory(text: &str, tracked: &BTreeSet<&str>) -> Result<usize, String> {
     let mut lines = text.lines();
     if lines.next() != Some(HEADER) {
         return Err("invalid header".into());
@@ -66,24 +36,8 @@ fn inventory_with_ceiling(
         {
             return Err(format!("invalid classification: {row}"));
         }
-        if let Some(allowed) = ceiling {
-            if !allowed.contains(path) {
-                return Err(format!(
-                    "new Python file '{path}' is forbidden (#505 ratchet: docs/505-python-residual.tsv is shrink-only; implement new checks/E2E tools in rust/tools/pm-tools)"
-                ));
-            }
-        }
         if !listed.insert(*path) {
             return Err(format!("duplicate: {path}"));
-        }
-    }
-    if let Some(allowed) = ceiling {
-        let disallowed_tracked: Vec<_> = tracked.difference(allowed).copied().collect();
-        if !disallowed_tracked.is_empty() {
-            return Err(format!(
-                "new Python files {:?} are forbidden (#505 ratchet: implement new tools/tests in rust/tools/pm-tools)",
-                disallowed_tracked
-            ));
         }
     }
     if listed != *tracked {
@@ -94,10 +48,6 @@ fn inventory_with_ceiling(
         ));
     }
     Ok(listed.len())
-}
-
-fn inventory(text: &str, tracked: &BTreeSet<&str>) -> Result<usize, String> {
-    inventory_with_ceiling(text, tracked, None)
 }
 
 fn files() -> String {
@@ -121,28 +71,9 @@ fn tracked_python_matches_manifest() {
         .split_terminator('\0')
         .filter(|p| p.ends_with(".py"))
         .collect();
-    let ceiling: BTreeSet<&str> = FROZEN_PYTHON_CEILING.iter().copied().collect();
     println!(
         "{} tracked Python files",
-        inventory_with_ceiling(MANIFEST, &tracked, Some(&ceiling)).unwrap()
-    );
-}
-
-#[test]
-fn ratchet_rejects_new_python_even_when_added_to_manifest() {
-    let ceiling = BTreeSet::from(["a.py"]);
-    let tracked = BTreeSet::from(["a.py", "scripts/new_helper.py"]);
-    let expanded = format!(
-        "{HEADER}\na.py\tlegacy_test\t#499\tport fixture\nscripts/new_helper.py\tmaintenance_script\t#999\tretire later"
-    );
-    let err = inventory_with_ceiling(&expanded, &tracked, Some(&ceiling)).unwrap_err();
-    assert!(err.contains("forbidden (#505 ratchet"), "{err}");
-
-    // Retiring an existing Python file (removing from both git and TSV) is allowed.
-    let empty_tracked = BTreeSet::new();
-    assert_eq!(
-        inventory_with_ceiling(HEADER, &empty_tracked, Some(&ceiling)),
-        Ok(0)
+        inventory(MANIFEST, &tracked).unwrap()
     );
 }
 

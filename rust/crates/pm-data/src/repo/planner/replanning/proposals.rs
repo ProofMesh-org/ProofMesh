@@ -4,8 +4,6 @@
 //!
 //! Global lock ordering: `nodes (node_id ASC)` -> `tasks` -> `replan_proposals`.
 
-pub(crate) use super::apply::apply_replan_decomposition;
-
 use super::super::helpers::{decode_str_list, map_sqlx};
 use super::child_specs::decode_proposal_child_specs;
 use super::dag::{
@@ -244,6 +242,16 @@ pub(crate) async fn insert_replan_proposal(
         &deduped_specs,
     )
     .await?;
+
+    crate::repo::fragment_usage::check_replan_budget(
+        &mut tx,
+        &task_id,
+        &req.target_node_id,
+        &prune_ids,
+        Some((&req.glue_proof, &req.glue_helpers, &deduped_specs)),
+    )
+    .await
+    .map_err(DataError::into_domain)?;
 
     let keep_json = serde_json::to_string(&req.keep_children)
         .map_err(|e| DomainError::Internal(format!("serialize keep_children: {e}")))?;

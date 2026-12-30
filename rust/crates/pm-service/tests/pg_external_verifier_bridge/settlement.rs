@@ -193,3 +193,80 @@ async fn confirmed_rejection_stays_terminal_after_a_missing_poll() {
     assert_eq!(rejected.result_json, replay.result_json);
     r.finish().await;
 }
+
+#[tokio::test]
+async fn external_verifier_compacted_replay_preserves_result_digest_and_budget() {
+    for op in ["verify_draft", "submit_proof"] {
+        let Some(r) = rig().await else { return };
+        r.task("cold").await;
+        r.open_node("cold", "leaf").await;
+        let lease = r.claim("leaf", "Ada:1", "Ada", T0, 1200.0).await;
+        let svc = r.mcp_service();
+        let ada = prover_session("Ada", "1");
+        // Identical comments compress below the marker size under PG TOAST.
+        let comments: String = (0..512).map(|n| format!("  -- synthetic {n}\n")).collect();
+        let body = format!("by\n{comments}  trivial");
+        let mut args = mcp_submit_args(
+            "leaf",
+            "Ada:1",
+            &body,
+            Some(lease.lease_epoch),
+            Some("cold-1"),
+        );
+        if op == "verify_draft" {
+            args["mode"] = json!("draft");
+        }
+        let submit = |input| mcp_call_tool(&svc, &ada, "submit_proof", input, T0 + 1.0);
+        let first = assert_tool_ok_json(&submit(args.clone()).await);
+        let id = first["job_id"].as_str().unwrap();
+        assert_eq!(
+            r.repo
+                .compact_settled_external_job_payloads(60, 1)
+                .await
+                .unwrap(),
+            0
+        );
+        if op == "verify_draft" {
+            r.api
+                .set_draft_completed("failed", None, "synthetic diagnostic");
+        } else {
+            r.api.set_completed("passed", true, None);
+        }
+        let settled = r.bridge.poll_mcp_job(id, T0 + 2.0).await.unwrap().unwrap();
+        assert!(!settled.pending);
+        assert_eq!(settled.operation, op);
+        let get = |key| mcp_call_tool(&svc, &ada, "get_verification_job", key, T0 + 3.0);
+        let key = json!({"operation": op, "node_id":"leaf", "agent_id":"Ada:1",
+                         "lease_epoch":lease.lease_epoch, "submission_id":"cold-1"});
+        let history = assert_tool_ok_json(&get(key.clone()).await);
+        assert_eq!(history["job_id"], id);
+        let public = assert_tool_ok_json(&get(json!({"job_id": id})).await);
+        let before = assert_tool_ok_json(&submit(args.clone()).await);
+        let attempts = r.verify_attempts_used("leaf").await;
+        let polls = r.api.poll_calls.load(Ordering::SeqCst);
+        assert_eq!(
+            r.repo
+                .compact_settled_external_job_payloads(60, 1)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(assert_tool_ok_json(&submit(args.clone()).await), before);
+        assert_eq!(assert_tool_ok_json(&get(key).await), history);
+        assert_eq!(
+            assert_tool_ok_json(&get(json!({"job_id": id})).await),
+            public
+        );
+        assert_eq!(
+            r.bridge.poll_mcp_job(id, T0 + 3.0).await.unwrap().unwrap(),
+            settled
+        );
+        let mut changed = args;
+        changed["proof_body"] = json!("by simp");
+        assert!(assert_tool_error_text(&submit(changed).await).contains("different payload"));
+        assert_eq!(r.api.enqueue_count(), 1);
+        assert_eq!(r.api.poll_calls.load(Ordering::SeqCst), polls);
+        assert_eq!(r.verify_attempts_used("leaf").await, attempts);
+        r.finish().await;
+    }
+}

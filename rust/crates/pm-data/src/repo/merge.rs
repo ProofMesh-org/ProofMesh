@@ -28,7 +28,7 @@ impl MergeLockGuard {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, serde::Serialize)]
 pub struct MergeNode {
     pub id: String,
     pub root: bool,
@@ -40,9 +40,15 @@ pub struct MergeNode {
     pub helpers: String,
     pub decomposed: bool,
     pub seq: i64,
+    #[serde(default)]
+    pub version: i32,
+    #[serde(default)]
+    pub lease_epoch: i32,
+    #[serde(default)]
+    pub verification_run: Option<i64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, serde::Serialize)]
 pub struct MergeTask {
     pub task_id: String,
     pub merge_version: i32,
@@ -138,19 +144,52 @@ impl PgRepositories {
                 .fetch_optional(&mut *tx)
                 .await?;
         }
-        // A planner can reopen a leaf without changing merge_version. Wait here
-        // so the UPDATE's node checks get a fresh READ COMMITTED snapshot.
-        sqlx::query("SELECT 1 FROM tasks WHERE task_id = $1 FOR UPDATE")
+        // Match planner's `nodes -> tasks` lock order. Lock all inputs before
+        // the task row, then reload through the bounded loader under this txn.
+        sqlx::query("SELECT node_id FROM nodes WHERE task_id=$1 ORDER BY node_id FOR UPDATE")
             .bind(&task.task_id)
-            .fetch_optional(&mut *tx)
+            .execute(&mut *tx)
             .await?;
+        sqlx::query("SELECT parent_id FROM node_edges WHERE task_id=$1 ORDER BY parent_id,child_id FOR UPDATE")
+            .bind(&task.task_id).execute(&mut *tx).await?;
+        let current = sqlx::query_as::<_, (i32, bool)>(
+            "SELECT merge_version, single_file_recovery FROM tasks WHERE task_id=$1 AND merge_mode='single_file' FOR UPDATE",
+        )
+        .bind(&task.task_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((current_version, recovery)) = current else {
+            tx.rollback().await?;
+            return Ok(false);
+        };
+        let fresh = load::load_task(&mut tx, &task.task_id, current_version).await?;
+        if fresh != *task {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        // Rendering can trim stored fragments. Check both measurements
+        // under the merge locks before publishing a recovery generation.
+        let limit = pm_domain::MAX_TASK_SOURCE_BYTES;
+        let stored_over = recovery
+            && result.is_ok()
+            && super::fragment_usage::fragment_usage(&mut tx, &task.task_id, None, &[])
+                .await?
+                .is_some_and(|usage| usage.current > limit as u64);
+        let result = match result {
+            Ok((source, _)) if source.len() > limit => Err("merged proof exceeds 2 MiB"),
+            Ok(_) if stored_over => {
+                Err("Recovery requires stored fragments within 2 MiB. Reduce source and retry.")
+            }
+            other => other,
+        };
         let (status, source, error) = match result {
             Ok((source, _)) => ("PREFLIGHT_PASSED", Some(source), None),
             Err(reason) => ("MERGE_FAILED", None, Some(reason)),
         };
         let applied = sqlx::query(
-            "UPDATE tasks t SET status=$3,merged_source=$4,merged_manifest_json=NULL,merge_error=$5
-             WHERE task_id=$1 AND merge_version=$2 AND status IN ('ACTIVE','MERGED') AND backend='lean'
+            "UPDATE tasks t SET status=$3,merged_source=$4,merged_manifest_json=NULL,merge_error=$5,
+                 single_file_recovery=single_file_recovery AND $3 <> 'PREFLIGHT_PASSED'
+             WHERE task_id=$1 AND merge_mode='single_file' AND merge_version=$2 AND status IN ('ACTIVE','MERGED') AND backend='lean'
                AND frozen_statement=$6 AND module_name=$7
                AND EXISTS (SELECT 1 FROM nodes n WHERE n.task_id=t.task_id
                 AND n.parent_node_id IS NULL AND n.status IN ('VERIFIED','DECOMPOSED'))
@@ -328,7 +367,7 @@ pub trait MergeTaskRepository: Send + Sync {
         result: Result<(&str, &str), &str>,
     ) -> Result<bool, DataError>;
     /// Automatically promote an oversized task from `single_file` to `multi_file`
-    /// merge mode instead of marking it `MERGE_FAILED`.
+    /// unless it requires single-file recovery, in which case fail the merge.
     async fn promote_task_to_multi_file(
         &self,
         _task_id: &str,

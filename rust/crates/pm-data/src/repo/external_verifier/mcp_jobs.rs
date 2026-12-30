@@ -5,11 +5,14 @@ use super::helpers::{
     decode_external_job, find_external_job_by_key_in_tx, find_external_job_for_req_in_tx,
     SELECT_EXTERNAL_JOB_COLUMNS,
 };
-use crate::repo::nodes::NodeWriteRepository;
+use crate::repo::nodes::{
+    member_quota::{lease_now, lock_claim_gates},
+    NodeWriteRepository,
+};
 use crate::{DataError, PgRepositories};
 use pm_domain::{
     CommitDecompositionOutcome, CommitDecompositionRequest, CreateExternalVerificationJobRequest,
-    ExternalVerificationJobRecord, ReserveExternalJobOutcome,
+    ExternalVerificationJobRecord, ReplanPreflightRequest, ReserveExternalJobOutcome,
 };
 use sqlx::Row;
 
@@ -37,6 +40,21 @@ pub(super) async fn find_external_job_by_key(
     Ok(job)
 }
 
+/// Both reservation and approval lock the target first. After waiting for
+/// a concurrent task writer, use a fresh READ COMMITTED statement to
+/// recompute the prune set and byte budget before admitting a new attempt.
+pub(super) async fn admit_replan(
+    tx: &mut sqlx::PgConnection,
+    task_id: &str,
+    input: &ReplanPreflightRequest,
+) -> Result<(), DataError> {
+    sqlx::query("SELECT task_id FROM tasks WHERE task_id=$1 FOR SHARE")
+        .bind(task_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    crate::repo::planner::replanning::dag::preflight_replan_structure(tx, input).await
+}
+
 pub(super) async fn reserve_external_job(
     repo: &PgRepositories,
     req: &CreateExternalVerificationJobRequest,
@@ -57,13 +75,7 @@ pub(super) async fn reserve_external_job(
     // claims that might otherwise count it as expired while we wait.
     let formal = req.operation == "submit_proof";
     if formal {
-        crate::repo::nodes::member_quota::lock_claim_gates(
-            &mut tx,
-            &req.member_id,
-            &req.agent_id,
-            true,
-        )
-        .await?;
+        lock_claim_gates(&mut tx, &req.member_id, &req.agent_id, true).await?;
     }
     // Serialize lease checks and attempt budgets. Only a confirmed enqueue
     // counts as activity, even when the verifier response is ambiguous.
@@ -99,8 +111,12 @@ pub(super) async fn reserve_external_job(
     let max_verify_attempts: Option<i32> = node.try_get("max_verify_attempts")?;
     let verify_attempts_used: i32 = node.try_get("verify_attempts_used")?;
 
-    let checked_at = req.now + started.elapsed().as_secs_f64();
     let replan = pm_domain::is_replan_verification_job(&req.operation);
+    let checked_at = if replan {
+        req.now
+    } else {
+        lease_now(&mut tx, req.now + started.elapsed().as_secs_f64()).await?
+    };
     if replan {
         if version != req.node_version
             || node.try_get::<&str, _>("task_id")? != req.task_id
@@ -113,6 +129,18 @@ pub(super) async fn reserve_external_job(
                 "invalid or stale replan reservation".into(),
             ));
         }
+        // Recompute the prune set and budget from the actual persisted
+        // intent. An earlier read-only preflight cannot reserve headroom.
+        #[derive(serde::Deserialize)]
+        struct Intent {
+            input: ReplanPreflightRequest,
+        }
+        let intent: Intent = serde_json::from_str(&req.payload_json)
+            .map_err(|_| DataError::InvalidInput("invalid replan intent".into()))?;
+        if intent.input.target_node_id != req.node_id || intent.input.operation != req.operation {
+            return Err(DataError::Conflict("replan intent mismatch".into()));
+        }
+        admit_replan(&mut tx, &req.task_id, &intent.input).await?;
     } else if status != "LEASED"
         || claimed_by.as_deref() != Some(req.agent_id.as_str())
         || !lease_expires_at.is_some_and(|exp| exp > checked_at)
@@ -232,20 +260,28 @@ async fn begin_request_update<'a>(
     if request_id.starts_with("pending-") {
         return Ok(tx);
     }
-    let node = sqlx::query(
-        "SELECT 1 FROM nodes n JOIN external_verification_jobs j ON j.node_id = n.node_id
-         WHERE j.job_id = $1 AND j.pending AND j.lease_extension_until IS NOT NULL
-           AND j.verifier_request_id LIKE 'pending-%' FOR UPDATE OF n",
+    // Discover the gate keys via MVCC. Locking the job here would invert
+    // the node -> job order used by abort, replacement and settlement.
+    let target: Option<(String, String, String)> = sqlx::query_as(
+        "SELECT node_id, member_id, agent_id FROM external_verification_jobs
+         WHERE job_id = $1 AND pending AND lease_extension_until IS NOT NULL
+           AND verifier_request_id LIKE 'pending-%'",
     )
     .bind(job_id)
     .fetch_optional(&mut *tx)
     .await?;
-    if node.is_none() {
+    let Some((node_id, member, agent)) = target else {
         return Ok(tx);
-    }
+    };
+    lock_claim_gates(&mut tx, &member, &agent, true).await?;
+    sqlx::query("SELECT 1 FROM nodes WHERE node_id = $1 FOR UPDATE")
+        .bind(&node_id)
+        .fetch_optional(&mut *tx)
+        .await?;
 
-    // Re-read the job after waiting. Use the original submission clock, even
-    // when a later status probe recovers an acknowledgement lost in transit.
+    // Only eligibility uses the post-lock clock. A recovered acknowledgement
+    // still credits the original submission (j.created_at), never the probe.
+    let checked_at = lease_now(&mut tx, now + started.elapsed().as_secs_f64()).await?;
     sqlx::query(
         "WITH credited AS (
             UPDATE nodes n
@@ -255,6 +291,8 @@ async fn begin_request_update<'a>(
             FROM external_verification_jobs j
             WHERE j.job_id = $1 AND j.pending AND j.lease_extension_until IS NOT NULL
               AND j.verifier_request_id LIKE 'pending-%'
+              AND j.node_id = $3 AND j.member_id = $4 AND j.agent_id = $5
+              AND (n.lease_member_key IS NULL OR n.lease_member_key = j.member_id)
               AND n.node_id = j.node_id AND n.version = j.node_version
               AND n.lease_epoch = j.lease_epoch AND n.claimed_by = j.agent_id
               AND (n.status = 'LEASED' OR n.verifying_job_id = j.job_id)
@@ -269,7 +307,10 @@ async fn begin_request_update<'a>(
          WHERE s.node_id = c.node_id AND s.lease_epoch = c.lease_epoch AND s.outcome = 'ACTIVE'",
     )
     .bind(job_id)
-    .bind(now + started.elapsed().as_secs_f64())
+    .bind(checked_at)
+    .bind(node_id)
+    .bind(member)
+    .bind(agent)
     .execute(&mut *tx)
     .await?;
     Ok(tx)

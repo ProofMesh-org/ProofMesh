@@ -1,5 +1,12 @@
+mod guards;
+
 use super::lexer::{scan_lean_source, LeanScanError};
 use super::{is_ident_continue, line_indent_at, DECL_KEYWORDS, MAX_PROOF_BYTES, MAX_SCOPE_FRAMES};
+use guards::{
+    check_common_token_guards, check_multi_file_attributes, check_multi_file_raw_chars,
+    check_multi_file_token, check_multi_file_visible_patterns, has_reserved_proofmesh_segment,
+    is_in_local_or_scoped_attr,
+};
 use pm_domain::DomainError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,30 +140,16 @@ fn is_scope_keyword(word: &str) -> bool {
     )
 }
 
-/// Reject `proofMeshExecutorExpectedType*` whether bare, dotted, or guillemet-quoted.
-fn has_reserved_executor_segment(word: &str) -> bool {
-    if word.starts_with("proofMeshExecutorExpectedType") {
-        return true;
-    }
-    if let Ok(segments) = parse_scope_segments(word) {
-        if segments.iter().any(|seg| {
-            seg.split('.')
-                .any(|part| part.starts_with("proofMeshExecutorExpectedType"))
-        }) {
-            return true;
-        }
-    }
-    word.split('.').any(|seg| {
-        seg.trim_matches(['«', '»'])
-            .starts_with("proofMeshExecutorExpectedType")
-    })
-}
-
-/// Check that `tokens[idx]` (`"instance"`) is a standalone `local instance` /
-/// `local noncomputable instance` / `noncomputable local instance` header on its
-/// line with no trailing declaration keywords on the same line, aligned with
-/// `pm-executor/src/scope.rs`.
-fn is_allowed_local_instance(visible: &str, tokens: &[Token<'_>], idx: usize) -> bool {
+/// Check that `tokens[idx]` (`"instance"`) is a standalone `local instance`
+/// (or in `MultiFile` mode, `local instance` / `scoped instance`) header on its
+/// line with optional `noncomputable` and no trailing declaration keywords on
+/// the same line, aligned with `pm-executor/src/scope.rs`.
+fn is_allowed_instance(
+    visible: &str,
+    tokens: &[Token<'_>],
+    idx: usize,
+    allow_scoped: bool,
+) -> bool {
     let mut line_start = idx;
     while line_start > 0
         && !visible[tokens[line_start - 1].end..tokens[line_start].start].contains('\n')
@@ -171,19 +164,22 @@ fn is_allowed_local_instance(visible: &str, tokens: &[Token<'_>], idx: usize) ->
     }
     let line_tokens = &tokens[line_start..line_end];
     let idx_in_line = idx - line_start;
-    let allowed_head = if line_tokens.first().map(|t| t.text) == Some("local")
+    let is_locality = |tok: Option<&str>| match tok {
+        Some("local") => true,
+        Some("scoped") => allow_scoped,
+        _ => false,
+    };
+    let allowed_head = if is_locality(line_tokens.first().map(|t| t.text))
         && line_tokens.get(1).map(|t| t.text) == Some("instance")
     {
         Some(1)
-    } else if matches!(
-        (
-            line_tokens.first().map(|t| t.text),
-            line_tokens.get(1).map(|t| t.text),
-            line_tokens.get(2).map(|t| t.text),
-        ),
-        (Some("local"), Some("noncomputable"), Some("instance"))
-            | (Some("noncomputable"), Some("local"), Some("instance"))
-    ) {
+    } else if (is_locality(line_tokens.first().map(|t| t.text))
+        && line_tokens.get(1).map(|t| t.text) == Some("noncomputable")
+        && line_tokens.get(2).map(|t| t.text) == Some("instance"))
+        || (line_tokens.first().map(|t| t.text) == Some("noncomputable")
+            && is_locality(line_tokens.get(1).map(|t| t.text))
+            && line_tokens.get(2).map(|t| t.text) == Some("instance"))
+    {
         Some(2)
     } else {
         None
@@ -192,6 +188,30 @@ fn is_allowed_local_instance(visible: &str, tokens: &[Token<'_>], idx: usize) ->
         && !line_tokens[idx_in_line + 1..]
             .iter()
             .any(|t| DECL_KEYWORDS.contains(&t.text))
+}
+
+/// Allow strictly scoped `set_option maxHeartbeats <1..=4_000_000> in` in
+/// multi-file modules (used by `auto_close` proof candidates) while rejecting
+/// unscoped options, `maxHeartbeats 0` (unlimited), and compiler-bypass options
+/// such as `debug.skipKernelTC`.
+fn is_allowed_multi_file_set_option(visible: &str, tokens: &[Token<'_>], idx: usize) -> bool {
+    let (Some(opt_name), Some(opt_val), Some(in_kw)) = (
+        tokens.get(idx + 1),
+        tokens.get(idx + 2),
+        tokens.get(idx + 3),
+    ) else {
+        return false;
+    };
+    if opt_name.text != "maxHeartbeats" || in_kw.text != "in" {
+        return false;
+    }
+    if visible[tokens[idx].end..in_kw.start].contains('\n') {
+        return false;
+    }
+    opt_val
+        .text
+        .parse::<u64>()
+        .is_ok_and(|n| (1..=4_000_000).contains(&n))
 }
 
 /// Check that `tokens[idx]` (`"section"`) is a standalone single-line
@@ -256,6 +276,12 @@ fn scan_ident_tail(visible: &str, mut pos: usize) -> usize {
         }
     }
     pos
+}
+
+pub(crate) fn visible_token_texts(visible: &str) -> impl Iterator<Item = &str> {
+    tokenize_visible(visible)
+        .into_iter()
+        .map(|token| token.text)
 }
 
 fn tokenize_visible(visible: &str) -> Vec<Token<'_>> {
@@ -347,15 +373,6 @@ fn parse_scope_segments(raw: &str) -> Result<Vec<String>, ()> {
     Ok(segments)
 }
 
-fn has_reserved_proofmesh_segment(segments: &[String]) -> bool {
-    segments.iter().any(|seg| {
-        seg == "ProofMesh"
-            || seg.starts_with("ProofMesh.")
-            || seg.ends_with(".ProofMesh")
-            || seg.contains(".ProofMesh.")
-    })
-}
-
 /// Lean 4's `namespace` / `section` / `end` commands parse an argument token on
 /// the same line or on a subsequent line indented strictly past the command's
 /// start column (`checkColGt`).
@@ -396,147 +413,6 @@ enum ScopeMode {
 
 const MAX_MULTI_FILE_FRAGMENT_BYTES: usize = 4 * 1024 * 1024;
 
-/// Reject control chars (other than `\t`, `\r`, `\n`), NUL bytes, and
-/// invisible / bidi-override Unicode characters aligned with
-/// `ProofMesh-Verifier`'s `pm-executor::guard`.
-fn check_multi_file_raw_chars(code: &str, name: &str) -> Result<(), DomainError> {
-    if code.contains('\0') {
-        return Err(DomainError::BadRequest(format!(
-            "{name}: NUL byte is forbidden in multi-file Lake modules"
-        )));
-    }
-    let mut chars = code.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\r' && chars.peek() == Some(&'\n') {
-            continue;
-        }
-        if matches!(c, '\0'..='\x08' | '\x0b'..='\x1f' | '\x7f') {
-            return Err(DomainError::BadRequest(format!(
-                "{name}: control character is forbidden in multi-file Lake modules"
-            )));
-        }
-        if matches!(
-            c,
-            '\u{200b}'..='\u{200f}'
-                | '\u{202a}'..='\u{202e}'
-                | '\u{2060}'..='\u{2069}'
-                | '\u{feff}'
-        ) {
-            return Err(DomainError::BadRequest(format!(
-                "{name}: invisible or direction-changing character is forbidden in multi-file Lake modules"
-            )));
-        }
-    }
-    Ok(())
-}
-
-/// Check visible (comment- and string-stripped) multi-file Lean source against
-/// `ProofMesh-Verifier` (`lean_guard.rs`) compile-time execution, macro/elab,
-/// IO/system, `#cmd`, syntax-quotation, and unsoundness hooks while keeping
-/// file-local `private`/`protected`/`mutual`/`scoped`/`instance` compatible.
-fn check_multi_file_visible_patterns(visible: &str, name: &str) -> Result<(), DomainError> {
-    for pat in ["$(", "%["] {
-        if visible.contains(pat) {
-            return Err(DomainError::BadRequest(format!(
-                "{name}: `{pat}` is forbidden in multi-file Lake modules"
-            )));
-        }
-    }
-    for (i, ch) in visible.char_indices() {
-        let rest = &visible[i..];
-        if ch == '#' {
-            let cmd = &rest[1..];
-            let len = cmd
-                .bytes()
-                .take_while(|b| b.is_ascii_lowercase() || *b == b'_')
-                .count();
-            if len >= 3 {
-                return Err(DomainError::BadRequest(format!(
-                    "{name}: `#{}` command is forbidden in multi-file Lake modules",
-                    &cmd[..len]
-                )));
-            }
-        } else if let Some(after_quote) = rest.strip_prefix("`(") {
-            let len = after_quote
-                .bytes()
-                .take_while(|b| b.is_ascii_lowercase())
-                .count();
-            if len > 0 && after_quote[len..].starts_with('|') {
-                return Err(DomainError::BadRequest(format!(
-                    "{name}: syntax quotation `{}` is forbidden in multi-file Lake modules",
-                    &rest[..2 + len + 1]
-                )));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn forbidden_multi_file_segment(seg: &str) -> Option<&'static str> {
-    match seg {
-        "export" => Some("export"),
-        "import" => Some("import"),
-        "prelude" => Some("prelude"),
-        "builtin_initialize" => Some("builtin_initialize"),
-        "initialize" => Some("initialize"),
-        "run_cmd" => Some("run_cmd"),
-        "run_tac" => Some("run_tac"),
-        "run_elab" => Some("run_elab"),
-        "run_meta" => Some("run_meta"),
-        "by_elab" => Some("by_elab"),
-        "implemented_by" => Some("implemented_by"),
-        "extern" => Some("extern"),
-        "unsafe" => Some("unsafe"),
-        "syntax" => Some("syntax"),
-        "RealWorld" => Some("RealWorld"),
-        "BaseIO" => Some("BaseIO"),
-        "IO" => Some("IO"),
-        "EIO" => Some("EIO"),
-        "Lean" => Some("Lean"),
-        "System" => Some("System"),
-        "Process" => Some("Process"),
-        "FS" => Some("FS"),
-        "Lake" => Some("Lake"),
-        "Elab" => Some("Elab"),
-        "Meta" => Some("Meta"),
-        "include_str" => Some("include_str"),
-        "simproc" => Some("simproc"),
-        "polyrith" => Some("polyrith"),
-        "bv_decide" => Some("bv_decide"),
-        "ofReduce" => Some("ofReduce"),
-        "reduceNat" => Some("reduceNat"),
-        "reduceBool" => Some("reduceBool"),
-        "lcProof" => Some("lcProof"),
-        "lcUnreachable" => Some("lcUnreachable"),
-        "compile_inductive" => Some("compile_inductive"),
-        "unseal" => Some("unseal"),
-        "add_aesop_rules" => Some("add_aesop_rules"),
-        "add_decl_doc" => Some("add_decl_doc"),
-        "binder_predicate" => Some("binder_predicate"),
-        "unif_hint" => Some("unif_hint"),
-        _ => {
-            for prefix in ["elab", "macro", "builtin_", "register_", "declare_"] {
-                if seg.starts_with(prefix) {
-                    return Some(prefix);
-                }
-            }
-            None
-        }
-    }
-}
-
-fn check_multi_file_token(word: &str, name: &str) -> Result<(), DomainError> {
-    for raw_seg in word.split('.') {
-        let seg = raw_seg.trim_matches(['«', '»']);
-        if let Some(hit) = forbidden_multi_file_segment(seg) {
-            return Err(DomainError::BadRequest(format!(
-                "{name}: `{hit}` is forbidden in multi-file Lake modules"
-            )));
-        }
-    }
-    Ok(())
-}
-
 /// Validate a member-supplied Lean fragment (`proof_body`, `helpers`, `glue_proof`,
 /// `shared_prelude`, `child.statement`) for size, comment/literal balance,
 /// comment-only emptiness, reserved ProofMesh/executor identifiers, dotted/guillemet
@@ -550,8 +426,8 @@ pub fn check_scoped_fragment(code: &str, name: &str, allow_empty: bool) -> Resul
 /// Validate a stored Lean fragment rendered into its own isolated multi-file
 /// Lake module (`ProofMeshTask/Node_n<seq>.lean`). Preserves balanced
 /// comment/string/scope framing, reserved identifier isolation, and meta-exec
-/// / FFI guards while allowing file-local `private` / `protected` / `mutual` /
-/// `scoped` / `instance` constructs present in historical verified nodes.
+/// / FFI / global-syntax guards while allowing file-local `private` / `protected`
+/// / `mutual` / `scoped` / `local instance` / `scoped instance` constructs.
 pub fn check_multi_file_fragment(
     code: &str,
     name: &str,
@@ -600,8 +476,15 @@ fn check_fragment_with_mode(
     if [
         "ProofMeshHelpers",
         "ProofMesh.Node_",
+        "ProofMesh.Contract",
+        "ProofMesh.Audit",
+        "ProofMeshTask",
+        "PmClosureShared",
+        "proofMeshFrozenType",
         "proofMeshRootFrozenContract",
         "proofMeshAuditFrozenContract",
+        "proofMeshFrozenContract",
+        "proofMeshAuditCheckedTarget",
     ]
     .iter()
     .any(|reserved| visible.contains(reserved))
@@ -612,6 +495,9 @@ fn check_fragment_with_mode(
     }
 
     let tokens = tokenize_visible(&visible);
+    if mode == ScopeMode::MultiFile {
+        check_multi_file_attributes(&tokens, name)?;
+    }
     let mut stack: Vec<ScopeFrame> = Vec::new();
     let mut previous: Option<Token<'_>> = None;
     let mut i = 0;
@@ -622,11 +508,7 @@ fn check_fragment_with_mode(
         let same_line_after_prev =
             previous.is_some_and(|prev| !visible[prev.end..token.start].contains('\n'));
 
-        if has_reserved_executor_segment(word) {
-            return Err(DomainError::BadRequest(format!(
-                "{name}: reserved executor identifier `{word}` in fragment"
-            )));
-        }
+        check_common_token_guards(word, previous.map(|prev| prev.text), name)?;
 
         match mode {
             ScopeMode::SingleFile => {
@@ -642,7 +524,7 @@ fn check_fragment_with_mode(
                         "{name}: only `open scoped` is allowed, not standalone `scoped`"
                     )));
                 }
-                if word == "instance" && !is_allowed_local_instance(&visible, &tokens, i) {
+                if word == "instance" && !is_allowed_instance(&visible, &tokens, i, false) {
                     return Err(DomainError::BadRequest(format!(
                         "{name}: only standalone `local instance` is allowed, not global `instance`"
                     )));
@@ -650,6 +532,19 @@ fn check_fragment_with_mode(
             }
             ScopeMode::MultiFile => {
                 check_multi_file_token(word, name)?;
+                if word == "set_option" && !is_allowed_multi_file_set_option(&visible, &tokens, i) {
+                    return Err(DomainError::BadRequest(format!(
+                        "{name}: only scoped `set_option maxHeartbeats <1..=4000000> in` is allowed in multi-file Lake modules"
+                    )));
+                }
+                if word == "instance"
+                    && !is_allowed_instance(&visible, &tokens, i, true)
+                    && !is_in_local_or_scoped_attr(&tokens, i)
+                {
+                    return Err(DomainError::BadRequest(format!(
+                        "{name}: only standalone `local instance` or `scoped instance` is allowed in multi-file Lake modules, not global `instance`"
+                    )));
+                }
             }
         }
 

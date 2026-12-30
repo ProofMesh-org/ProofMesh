@@ -72,12 +72,16 @@ where
         online_window_seconds: f64,
     ) -> Result<Value, DomainError> {
         let started = std::time::Instant::now();
-        let registry = Arc::clone(&self.registry);
-        let load = async move { registry.live.leaderboard(now, online_window_seconds).await };
-        let (payload, hit) = self
-            .leaderboard_cache
-            .get_or_load(online_window_seconds, load)
+        let (revision, load) = self
+            .registry
+            .live
+            .prepare_leaderboard(
+                now,
+                online_window_seconds,
+                !self.leaderboard_cache.ttl.is_zero(),
+            )
             .await?;
+        let (payload, hit) = self.leaderboard_cache.get_or_load(revision, load).await?;
         emit_live_cache_checkpoint(
             started,
             hit,
@@ -251,6 +255,20 @@ where
                 .prover_broadcasts(recipient.unwrap_or_default(), now)
                 .await?,
         ))
+    }
+
+    async fn task_switcher(&self, auth: &AuthContext, now: f64) -> Result<Vec<Value>, DomainError> {
+        self.registry.workbench.task_switcher(auth, now).await
+    }
+
+    async fn task_catalog(
+        &self,
+        auth: &AuthContext,
+        now: f64,
+        query: pm_domain::CatalogQuery,
+    ) -> Result<Value, DomainError> {
+        // The legacy singleflight key does not partition by page or directory filters.
+        self.registry.workbench.task_catalog(auth, now, query).await
     }
 
     async fn list_tasks(

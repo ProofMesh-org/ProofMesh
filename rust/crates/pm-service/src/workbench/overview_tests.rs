@@ -170,3 +170,56 @@ async fn task_overview_includes_server_time_and_pending_proposals_for_prover_and
     assert_eq!(planner_view["pending_proposals"][0]["proposal_id"], "rp-1");
     assert_eq!(planner_view["merged_source"], "-- merged");
 }
+
+#[tokio::test]
+async fn editor_index_keeps_versions_and_live_leases_without_node_bodies() {
+    let service = sample_service();
+    let auth = AuthContext {
+        member_id: Some("Ada".into()),
+        agent_id: Some("Ada:1".into()),
+        roles: BTreeSet::from(["prover".into()]),
+        primary_role: Some("prover".into()),
+        ..Default::default()
+    };
+    let query = pm_domain::TaskTreeQuery::overview(&[("view".into(), "editor".into())]).unwrap();
+    let view = service
+        .task_tree(&auth, 1234.5, "T-19", &query)
+        .await
+        .unwrap();
+    assert_eq!(view["nodes"][0]["draft_lease_matches"], true);
+    assert_eq!(view["nodes"][0]["lease_epoch"], 7);
+    assert_eq!(view["nodes"][0]["version"], 1);
+    assert_eq!(view["pending_proposals"][0]["proposal_id"], "rp-1");
+    assert!(view["nodes"][1].get("claimed_by").is_none());
+    assert!(view["nodes"][1].get("lease_epoch").is_none());
+    assert!(view["nodes"][0].get("statement").is_none());
+    assert!(view["nodes"][0].get("imports").is_none());
+    assert!(matches!(
+        service.task_tree(&auth, 1234.5, "missing", &query).await,
+        Err(DomainError::NotFound(_))
+    ));
+}
+
+#[tokio::test]
+async fn task_overview_summary_keeps_pending_proposals_for_allowed_roles() {
+    let svc = sample_service();
+    for (role, roles) in [
+        ("prover", BTreeSet::from(["prover".into()])),
+        ("planner", BTreeSet::from(["planner".into()])),
+        ("admin", BTreeSet::from(["admin".into()])),
+    ] {
+        let auth = AuthContext {
+            member_id: Some(role.into()),
+            roles,
+            primary_role: Some(role.into()),
+            ..Default::default()
+        };
+        let view = svc
+            .get_task_overview_with_options(&auth, 1234.5, "T-19", false)
+            .await
+            .unwrap();
+        assert_eq!(view["pending_proposals"][0]["proposal_id"], "rp-1");
+        assert!(view.get("merged_source").is_none());
+        assert!(view.get("merged_manifest").is_none());
+    }
+}

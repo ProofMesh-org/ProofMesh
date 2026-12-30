@@ -3,9 +3,11 @@
 mod deliveries;
 mod helpers;
 mod mcp_jobs;
+mod retention;
 mod settle;
 
 pub(super) use helpers::load_decomposition_context_in_tx;
+pub use retention::ExternalJobRetention;
 
 use super::PgRepositories;
 use crate::DataError;
@@ -31,11 +33,18 @@ pub trait ExternalVerifierRepository: Send + Sync {
         shared_child_ids: &[String],
     ) -> Result<Option<DecompositionVerificationContext>, DataError>;
 
-    async fn preflight_replan(
+    async fn preflight_replan(&self, _req: &ReplanPreflightRequest) -> Result<(), DataError> {
+        Ok(())
+    }
+
+    /// Approvals use the verifier queue directly, without a local job row.
+    /// Revalidate a missing attempt immediately before its first dispatch.
+    async fn admit_replan_approval(
         &self,
-        _req: &ReplanPreflightRequest,
-    ) -> Result<Vec<String>, DataError> {
-        Ok(Vec::new())
+        req: &ReplanPreflightRequest,
+        _target_version: i32,
+    ) -> Result<(), DataError> {
+        self.preflight_replan(req).await
     }
 
     /// Resolve the current attempt after the original implicit job has failed
@@ -291,11 +300,31 @@ impl ExternalVerifierRepository for PgRepositories {
         helpers::load_decomposition_verification_context(self, node_id, shared_child_ids).await
     }
 
-    async fn preflight_replan(
+    async fn preflight_replan(&self, req: &ReplanPreflightRequest) -> Result<(), DataError> {
+        let mut tx = self.pool.begin_read_only().await?;
+        super::planner::replanning::dag::preflight_replan_structure(&mut tx, req).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn admit_replan_approval(
         &self,
         req: &ReplanPreflightRequest,
-    ) -> Result<Vec<String>, DataError> {
-        super::planner::replanning::dag::preflight_replan_structure(self, req).await
+        target_version: i32,
+    ) -> Result<(), DataError> {
+        let mut tx = self.pool.begin_read_write().await?;
+        let task_id: String = sqlx::query_scalar(
+            "SELECT task_id FROM nodes WHERE node_id=$1 AND version=$2
+             AND status NOT IN ('PRUNED','VERIFIED') FOR SHARE",
+        )
+        .bind(&req.target_node_id)
+        .bind(target_version)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| DataError::Conflict("stale replan approval target".into()))?;
+        mcp_jobs::admit_replan(&mut tx, &task_id, req).await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     async fn find_external_job_by_key(
@@ -579,6 +608,3 @@ impl ExternalVerifierRepository for PgRepositories {
         .await
     }
 }
-
-#[cfg(test)]
-mod tests;

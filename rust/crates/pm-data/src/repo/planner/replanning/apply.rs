@@ -2,7 +2,7 @@
 //! (`approve_replan_proposal` and `replan_node(action="execute")` with
 //! `keep_children` / `child_specs` / `glue_proof`).
 //!
-//! Global lock ordering: `nodes (node_id ASC)` -> `tasks` -> `replan_proposals`.
+//! Global lock ordering: `child ID keys (asc)` -> `nodes (node_id ASC)` -> `tasks` -> `replan_proposals`.
 
 use super::super::helpers::{authorize_locked_targets, map_sqlx};
 use super::dag::{
@@ -42,21 +42,50 @@ pub(super) async fn reopen_task(
     tx: &mut sqlx::PgConnection,
     task_id: &str,
     ready_for_merge: bool,
+    recovering: bool,
 ) -> Result<(), DomainError> {
     sqlx::query(
         "UPDATE tasks
          SET status = CASE WHEN status IN ('MERGE_FAILED', 'MERGED', 'PREFLIGHT_PASSED', 'GOLDBACH_PROVED')
                            THEN 'ACTIVE' ELSE status END,
              merged_source = NULL, merged_manifest_json = NULL, merge_mode = 'single_file',
+             single_file_recovery = single_file_recovery OR $3,
              merge_error = NULL, merge_version = merge_version + $2
          WHERE task_id = $1",
     )
     .bind(task_id)
     .bind(i32::from(ready_for_merge))
+    .bind(recovering)
     .execute(tx)
     .await
     .map_err(map_sqlx)?;
     Ok(())
+}
+
+/// Use the primary and hold ownership stable through the receipt read. Release
+/// both locks before verification, even on a miss.
+pub(crate) async fn replay_replan_decomposition(
+    repo: &PgRepositories,
+    actor: &PlannerActor,
+    node_id: &str,
+    operation: &ReplanOperation,
+) -> Result<Option<serde_json::Value>, DomainError> {
+    let mut tx = repo
+        .pool
+        .begin_read_write()
+        .await
+        .map_err(DataError::into_domain)?;
+    let node = sqlx::query("SELECT task_id FROM nodes WHERE node_id = $1 FOR SHARE")
+        .bind(node_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx)?
+        .ok_or_else(|| DomainError::NotFound(node_id.into()))?;
+    authorize_locked_targets(&mut tx, actor, &[node]).await?;
+    let key = super::replan_receipt_key(actor, node_id, &operation.operation_id);
+    let result = super::replay_receipt(&mut tx, &key, &operation.request_digest).await?;
+    tx.commit().await.map_err(map_sqlx)?;
+    Ok(result)
 }
 
 /// Atomically applies a Lean-verified replan decomposition (keeping specified
@@ -67,7 +96,13 @@ pub(crate) async fn apply_replan_decomposition(
     repo: &PgRepositories,
     actor: &PlannerActor,
     req: &ApplyReplanDecompositionRequest,
+    operation: Option<&ReplanOperation>,
 ) -> Result<serde_json::Value, DomainError> {
+    if operation.is_some() && req.proposal_id.is_some() {
+        return Err(DomainError::BadRequest(
+            "operation_id only applies to direct replan execution".into(),
+        ));
+    }
     reject_duplicate_ids("keep_children", &req.keep_children)?;
     reject_duplicate_ids("shared_child_ids", &req.shared_child_ids)?;
     let deduped_children = dedup_children(&req.children);
@@ -107,12 +142,26 @@ pub(crate) async fn apply_replan_decomposition(
     .map_err(map_sqlx)?
     .ok_or_else(|| DomainError::NotFound(task_id.clone()))?;
     authorize_locked_targets(&mut tx, actor, std::slice::from_ref(&task_row)).await?;
+    // A competing call can commit while Lean is running. The target lock
+    // serializes receipt writers. Replay before any mutation preconditions.
+    let receipt = operation.map(|op| {
+        (
+            super::replan_receipt_key(actor, &req.target_node_id, &op.operation_id),
+            &op.request_digest,
+        )
+    });
+    if let Some((key, digest)) = &receipt {
+        if let Some(out) = super::replay_receipt(&mut tx, key, digest).await? {
+            tx.commit().await.map_err(map_sqlx)?;
+            return Ok(out);
+        }
+    }
     super::ensure_task_not_archived(task_row.try_get("status").map_err(map_sqlx)?)?;
 
     // 3. If approving a proposal, lock its row and fence against stale version / VERIFIED / PRUNED.
     if let Some(pid) = req.proposal_id.as_deref() {
         let prop_row = sqlx::query(
-            "SELECT task_id, target_node_id, status, target_version
+            "SELECT task_id, target_node_id, status, target_version, proposer_member
              FROM replan_proposals
              WHERE proposal_id = $1
              FOR UPDATE",
@@ -131,6 +180,7 @@ pub(crate) async fn apply_replan_decomposition(
                 "proposal does not match target task or node".into(),
             ));
         }
+        actor.check_independent_review(prop_row.try_get("proposer_member").map_err(map_sqlx)?)?;
         if p_status != "PENDING" {
             return Err(DomainError::Conflict(format!(
                 "replan proposal {pid} is already {p_status}"
@@ -243,6 +293,16 @@ pub(crate) async fn apply_replan_decomposition(
         &deduped_children,
     )
     .await?;
+
+    let budget = crate::repo::fragment_usage::check_replan_budget(
+        &mut tx,
+        &task_id,
+        &req.target_node_id,
+        &prune_ids,
+        Some((&req.glue_proof, &req.glue_helpers, &deduped_children)),
+    )
+    .await
+    .map_err(DataError::into_domain)?;
 
     let unresolved_shared_count = unique_shared
         .iter()
@@ -425,9 +485,13 @@ pub(crate) async fn apply_replan_decomposition(
         .fetch_one(&mut *tx)
         .await
         .map_err(map_sqlx)?;
-    reopen_task(&mut tx, &task_id, !non_terminal_exists).await?;
-
-    tx.commit().await.map_err(map_sqlx)?;
+    reopen_task(
+        &mut tx,
+        &task_id,
+        !non_terminal_exists,
+        budget.is_some_and(ReplanBudget::recovering),
+    )
+    .await?;
 
     let mut out = json!({
         "node_id": req.target_node_id,
@@ -440,6 +504,9 @@ pub(crate) async fn apply_replan_decomposition(
         "shared_child_ids": unique_shared,
         "replanned_at": req.now,
     });
+    if let Some(budget) = budget {
+        out["replan_budget"] = json!(budget);
+    }
     if let Some(pid) = &req.proposal_id {
         out["proposal_id"] = json!(pid);
         out["proposal_status"] = json!("APPROVED");
@@ -447,5 +514,11 @@ pub(crate) async fn apply_replan_decomposition(
         out["review_note"] = json!(req.review_note);
         out["reviewed_at"] = json!(req.now);
     }
+    if let Some((key, digest)) = receipt {
+        super::insert_receipt(&mut tx, &key, digest, &out.to_string())
+            .await
+            .map_err(DataError::into_domain)?;
+    }
+    tx.commit().await.map_err(map_sqlx)?;
     Ok(out)
 }

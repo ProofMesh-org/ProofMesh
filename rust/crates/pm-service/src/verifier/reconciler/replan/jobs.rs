@@ -1,10 +1,11 @@
 //! Host reservations for proposals and structured planner executions. A
 //! completed job is evidence about a glue obligation, never a graph write.
 use super::super::{
-    build_diagnostic_fields, caller_identity_can_read_job, job_is_retryable_failure, random_job_id,
-    DISPATCH_TIMEOUT_SECS,
+    build_diagnostic_fields, caller_identity_can_read_job, extract_peak_rss_mb,
+    infra_execution_class, job_is_retryable_failure, random_job_id, DISPATCH_TIMEOUT_SECS,
 };
 use super::*;
+use crate::verifier::client::ExhaustionReason;
 use pm_domain::{
     CreateExternalVerificationJobRequest, ExternalVerificationJobRecord, LeafVerificationContext,
     PublicVerificationJobRecord, ReserveExternalJobOutcome,
@@ -14,6 +15,95 @@ use serde_json::Value;
 // Allow one dispatch grace period for the initial POST and one for an
 // authorized replay. A resend near the deadline gets its own RPC grace.
 const REPLAN_RECOVERY_SECS: f64 = 2.0 * DISPATCH_TIMEOUT_SECS;
+
+fn replan_fault(
+    request_id: &str,
+    stage: &str,
+    code: &str,
+    message: &str,
+    retryable: bool,
+) -> Value {
+    // Keep the audit execution class (and guard_ok=false) used by pm-data.
+    // The public error_code and stage distinguish non-worker failures.
+    json!({
+        "ok": false, "verified": false, "trusted": false,
+        "compiler_checked": false, "draft_only": false, "verification_only": true,
+        "execution_class": "ENV_FAULT", "error_code": code, "error": message,
+        "stage": stage, "request_id": request_id, "retryable": retryable,
+    })
+}
+
+pub(super) fn infra_fault(request_id: &str, class: Option<&str>, receipt: &Value) -> Value {
+    // Only copy typed measurements and known classifications. Even a signed
+    // detail may contain source, credentials, host paths or raw stderr.
+    let (class, message) = match class {
+        Some("resource_limit") => ("resource_limit", "replan verifier reached a resource limit"),
+        Some("timeout") => ("timeout", "replan verification timed out"),
+        Some("invalid_input") => ("invalid_input", "invalid replan verifier input"),
+        _ => ("environment", "replan verifier environment fault"),
+    };
+    let execution = infra_execution_class(Some(class));
+    let code = if class == "invalid_input" {
+        "INVALID_INPUT"
+    } else {
+        crate::verifier::verification_error_code(Some(execution))
+    };
+    let mut result = replan_fault(
+        request_id,
+        "worker",
+        code,
+        message,
+        class != "invalid_input",
+    );
+    result["execution_class"] = json!(execution);
+    result["outcome"] = json!("infra_fault");
+    result["failure_class"] = json!(class);
+    if let Some(
+        reason @ ("invalid frozen declaration set"
+        | "invalid frozen signature"
+        | "deadline exceeded"
+        | "out of memory"),
+    ) = receipt["detail"].as_str()
+    {
+        result["reason"] = json!(reason);
+    }
+    for field in ["attempt", "elapsed_ms"] {
+        if let Some(number) = receipt[field].as_u64() {
+            result[field] = json!(number);
+        }
+    }
+    if let Some(rss) = extract_peak_rss_mb(receipt) {
+        result["peak_rss_mb"] = json!(rss);
+    }
+    result
+}
+
+impl ReplanGlueVerifyInput {
+    /// The application receipt binds only the submitted plan and optional
+    /// version. Actor identity scopes the receipt separately. The clock,
+    /// current graph and verifier scope must never enter this digest.
+    pub(crate) fn replan_operation(
+        &self,
+        id: &str,
+    ) -> Result<pm_domain::ReplanOperation, DomainError> {
+        let operation_id = pm_domain::validate_entity_id("operation_id", id)?;
+        let bytes = serde_json::to_vec(&(
+            "pm-replan-execute-v1",
+            &self.target_node_id,
+            self.expected_version,
+            &self.keep_children,
+            &self.shared_child_ids,
+            &self.children,
+            &self.glue_proof,
+            &self.glue_helpers,
+        ))
+        .map_err(|e| DomainError::Internal(format!("encode replan operation: {e}")))?;
+        Ok(pm_domain::ReplanOperation {
+            operation_id,
+            request_digest: hex::encode(Sha256::digest(bytes)),
+        })
+    }
+}
 
 impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
     fn replan_scope_digest(&self) -> String {
@@ -36,6 +126,9 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             "context_digest": context_digest,
             "scope_digest": self.replan_scope_digest(),
         });
+        // Preserve the v4.6.1 job key and its derived proposal ID. The actor
+        // already binds the member. Only the Verifier needs the scheduling hint.
+        let submitter = payload.submitter_member_id.take();
         let key = serde_json::to_vec(&(
             "pm-replan-job-v1",
             &input.actor,
@@ -45,6 +138,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             &payload,
         ))
         .map_err(|e| DomainError::Internal(format!("encode replan key: {e}")))?;
+        payload.submitter_member_id = submitter;
         let digest = hex::encode(Sha256::digest(key));
         let intent_json = intent.to_string();
         let member = input.actor.member_id.as_ref().unwrap_or(&input.actor.role);
@@ -56,6 +150,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             let request_id = format!("pmreplan-{digest}-{attempt}");
             payload.request.request_id = request_id.clone();
             payload.request.delivery_id = request_id;
+            self.api.preflight_replan_payload(&payload)?;
             let request_json = json!(payload.request).to_string();
             let reserved = self
                 .repo
@@ -137,8 +232,9 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 "request_id": payload.request.request_id, "retry_after_seconds": 3,
             })));
         };
-        let result: Value = serde_json::from_str(public.result_json.as_deref().unwrap_or(""))
-            .map_err(|_| DomainError::Internal("corrupt replan verification result".into()))?;
+        let mut result: Value =
+            serde_json::from_str(public.result_json.as_deref().unwrap_or(""))
+                .map_err(|_| DomainError::Internal("corrupt replan verification result".into()))?;
         if result["ok"] == true
             && result["verified"] == true
             && result["trusted"] == true
@@ -152,6 +248,18 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 target_version: leaf.node_version,
                 context_digest,
                 job_id: Some(job_id),
+            });
+        }
+        if result["error_code"] == "INVALID_INPUT" {
+            result["job_id"] = json!(job_id);
+            return Ok(ReplanGlueVerifyOutcome::Rejected(result));
+        }
+        if result["error_code"] == "VERIFIER_DISPATCH_REJECTED" {
+            let message = format!("verifier rejected the replan request (job_id={job_id})");
+            return Err(if result["reason"] == "request_conflict" {
+                DomainError::Conflict(message)
+            } else {
+                DomainError::BadRequest(message)
             });
         }
         if result["execution_class"] != "PROOF_REJECTED" {
@@ -200,13 +308,20 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             match self.api.enqueue_trusted_lean(payload).await {
                 Ok(_) => {}
                 Err(err @ (DomainError::BadRequest(_) | DomainError::Conflict(_))) => {
-                    self.complete_permanent_mcp_fault(
-                        job,
+                    let mut fault = replan_fault(
+                        &payload.request.request_id,
+                        "dispatch",
+                        "VERIFIER_DISPATCH_REJECTED",
                         "verifier rejected the replan request",
-                        now,
-                    )
-                    .await?;
-                    return Err(err);
+                        false,
+                    );
+                    if matches!(err, DomainError::Conflict(_)) {
+                        fault["reason"] = json!("request_conflict");
+                    }
+                    return self
+                        .complete_mcp_fault(job, &fault.to_string(), now)
+                        .await
+                        .map(Some);
                 }
                 // Neither a connection loss nor an expired RPC proves that
                 // the queue rejected the request. Leave it probeable.
@@ -262,9 +377,14 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             || self.api.trusted_scope()
                 != Some((req.capability.as_str(), req.environment_id.as_str()))
         {
-            return self
-                .complete_permanent_mcp_fault(job, "replan verifier scope changed", now)
-                .await;
+            let fault = replan_fault(
+                &req.request_id,
+                "scope",
+                "VERIFIER_SCOPE_CHANGED",
+                "replan verifier scope changed",
+                true,
+            );
+            return self.complete_mcp_fault(job, &fault.to_string(), now).await;
         }
         let started = Instant::now();
         let probe_at = now;
@@ -289,17 +409,23 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         let now = now + started.elapsed().as_secs_f64();
         let (passed, receipt) = match status {
             Err(DomainError::NotFound(_)) if !unconfirmed => {
-                return self
-                    .complete_permanent_mcp_fault(job, "external replan request expired", now)
-                    .await;
+                let fault = replan_fault(
+                    &req.request_id,
+                    "status",
+                    "VERIFIER_REQUEST_EXPIRED",
+                    "external replan request expired",
+                    true,
+                );
+                return self.complete_mcp_fault(job, &fault.to_string(), now).await;
             }
             Err(DomainError::NotFound(_)) if probe_at - job.created_at > REPLAN_RECOVERY_SECS => {
-                let fault = json!({
-                    "ok": false, "verified": false, "trusted": false,
-                    "compiler_checked": false, "draft_only": false, "retryable": true,
-                    "execution_class": "ENV_FAULT",
-                    "error": "unacknowledged replan dispatch missing after recovery window",
-                });
+                let fault = replan_fault(
+                    &req.request_id,
+                    "dispatch",
+                    "VERIFIER_DISPATCH_MISSING",
+                    "unacknowledged replan dispatch missing after recovery window",
+                    true,
+                );
                 let current = self
                     .repo
                     .expire_missing_replan_job(
@@ -344,14 +470,50 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             {
                 (verified, receipt_json)
             }
+            Ok(TrustedJobStatus::Completed {
+                outcome,
+                verified: false,
+                failure_class,
+                receipt_json,
+                ..
+            }) if outcome == "infra_fault" => {
+                let fault = infra_fault(&req.request_id, failure_class.as_deref(), &receipt_json);
+                return self.complete_mcp_fault(job, &fault.to_string(), now).await;
+            }
             Ok(status) if retryable_terminal(&status) => {
-                return self
-                    .complete_permanent_mcp_fault(
-                        job,
-                        "replan verifier exhausted retries or returned no trusted verdict",
-                        now,
-                    )
-                    .await;
+                let (attempts, reason) = match status {
+                    TrustedJobStatus::ExhaustedWithDetails { attempts, reason } => {
+                        (attempts, reason)
+                    }
+                    TrustedJobStatus::Exhausted => (None, None),
+                    _ => {
+                        let fault = replan_fault(
+                            &req.request_id,
+                            "worker",
+                            "VERIFIER_NO_VERDICT",
+                            "replan verifier returned no trusted verdict",
+                            true,
+                        );
+                        return self.complete_mcp_fault(job, &fault.to_string(), now).await;
+                    }
+                };
+                let (code, message) = match reason {
+                    Some(ExhaustionReason::QueueWaitTimeout) => (
+                        "VERIFIER_QUEUE_TIMEOUT",
+                        "replan verifier dispatch deadline expired",
+                    ),
+                    Some(ExhaustionReason::LeaseExpired) => {
+                        ("VERIFIER_LEASE_EXPIRED", "replan verifier lease expired")
+                    }
+                    None => (
+                        "VERIFIER_EXHAUSTED",
+                        "replan verifier exhausted without a receipt",
+                    ),
+                };
+                let mut fault = replan_fault(&req.request_id, "queue", code, message, true);
+                fault["outcome"] = json!("exhausted");
+                fault["attempts"] = json!(attempts);
+                return self.complete_mcp_fault(job, &fault.to_string(), now).await;
             }
             Ok(_) => {
                 return self

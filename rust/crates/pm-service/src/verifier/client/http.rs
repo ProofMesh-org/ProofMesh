@@ -1,0 +1,365 @@
+//! HTTP transport, enqueue acknowledgements, and status-driven plan cleanup.
+
+use super::plans::{
+    self, remove_same_host_plan, same_host_plan_path, scan_stale_same_host_plans_sync,
+    write_same_host_lean_plan,
+};
+use super::{
+    check_lean_body_size, lean_enqueue_body, runner, verify_signed_status, ExternalVerifierApi,
+    ExternalVerifierConfig, HttpExternalVerifier, TrustedJobStatus, TrustedVerifierConfig,
+    VerifierLeanPayload, VerifierRequestEnvelope, VerifierRunnerPayload,
+};
+use async_trait::async_trait;
+use pm_domain::DomainError;
+use serde_json::{json, Value};
+use std::{collections::BTreeSet, time::Duration};
+
+const MAX_RESPONSE_BYTES: usize = 262_144;
+
+impl HttpExternalVerifier {
+    pub fn new(config: ExternalVerifierConfig) -> Result<Self, String> {
+        if let Some(cfg) = &config.trusted {
+            if cfg.required_modules.len() > 128
+                || cfg
+                    .required_modules
+                    .iter()
+                    .map(String::len)
+                    .sum::<usize>()
+                    .saturating_add(cfg.required_modules.len().saturating_sub(1))
+                    > 8192
+                || cfg
+                    .required_modules
+                    .iter()
+                    .any(|name| pm_domain::validate_import_module(name).is_err())
+            {
+                return Err("invalid required modules".into());
+            }
+            if !cfg.required_modules.is_empty()
+                && (cfg.capability != "lean4:l1" || cfg.same_host_plans.is_some())
+            {
+                return Err("required modules require data-only lean4:l1 verification".into());
+            }
+        }
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(15))
+            .build()
+            .map_err(|err| format!("failed to build external verifier HTTP client: {err}"))?;
+        Ok(Self { http, config })
+    }
+
+    async fn read_bounded_bytes(
+        mut response: reqwest::Response,
+        limit: usize,
+    ) -> Result<Vec<u8>, DomainError> {
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| DomainError::ServiceUnavailable("external verifier read failed".into()))?
+        {
+            if bytes.len().saturating_add(chunk.len()) > limit {
+                return Err(DomainError::ServiceUnavailable(
+                    "external verifier response exceeded size limit".into(),
+                ));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
+    }
+
+    async fn read_bounded_json(response: reqwest::Response) -> Result<Value, DomainError> {
+        let bytes = Self::read_bounded_bytes(response, MAX_RESPONSE_BYTES).await?;
+        serde_json::from_slice(&bytes)
+            .map_err(|_| DomainError::Internal("external verifier returned invalid JSON".into()))
+    }
+
+    fn trusted(&self) -> Result<&TrustedVerifierConfig, DomainError> {
+        self.config.trusted.as_ref().ok_or_else(|| {
+            DomainError::ServiceUnavailable("trusted external verifier is not configured".into())
+        })
+    }
+
+    async fn post_json(
+        &self,
+        url: &str,
+        bearer: &str,
+        body: &Value,
+    ) -> Result<(u16, Value), DomainError> {
+        let encoded = serde_json::to_vec(body)
+            .map_err(|err| DomainError::Internal(format!("serialize verifier payload: {err}")))?;
+        let resp = self
+            .http
+            .post(url)
+            .bearer_auth(bearer)
+            .header("content-type", "application/json")
+            .body(encoded)
+            .send()
+            .await
+            .map_err(|_| {
+                DomainError::ServiceUnavailable("external verifier request failed".into())
+            })?;
+        let status = resp.status().as_u16();
+        if matches!(status, 200..=202) {
+            let parsed = Self::read_bounded_json(resp).await?;
+            return Ok((status, parsed));
+        }
+        // A missing job is the normal first lookup for a resumable approval.
+        if status == 404 && url.ends_with("/v1/status") {
+            return Ok((status, Value::Null));
+        }
+        // Rejection bodies can echo submitted source or host configuration.
+        tracing::warn!(status, "external verifier non-success response");
+        Ok((status, Value::Null))
+    }
+
+    pub(super) async fn post_enqueue(
+        &self,
+        endpoint: &str,
+        request: &VerifierRequestEnvelope,
+        body: &Value,
+    ) -> Result<String, DomainError> {
+        let cfg = self.trusted()?;
+        let url = format!("{}/v1/{endpoint}", cfg.url);
+        let error = match self.post_json(&url, &cfg.submit_token, body).await {
+            Ok((200..=202, reply)) => {
+                if let Some(status @ ("enqueued" | "replayed")) = reply["status"].as_str() {
+                    if reply["request_id"] == request.request_id {
+                        return Ok(status.to_owned());
+                    }
+                }
+                DomainError::ServiceUnavailable("invalid verifier enqueue acknowledgement".into())
+            }
+            Ok((409, _)) => {
+                return Err(DomainError::Conflict(
+                    "external verifier request conflict".into(),
+                ))
+            }
+            Ok((400 | 413 | 422, _)) => {
+                return Err(DomainError::BadRequest(
+                    "external verifier rejected verification request".into(),
+                ))
+            }
+            Ok((status, _)) => {
+                let error = DomainError::ServiceUnavailable(format!(
+                    "external verifier enqueue failed with HTTP {status}"
+                ));
+                if status < 500 {
+                    return Err(error);
+                }
+                error
+            }
+            Err(error) => error,
+        };
+        // A lost response or proxy failure can hide a successful enqueue. Only
+        // acknowledge it if the verifier confirms the original request binding.
+        match self.probe_trusted_status(request).await {
+            Ok(_) => Ok("enqueued".into()),
+            Err(_) => Err(error),
+        }
+    }
+}
+
+#[async_trait]
+impl ExternalVerifierApi for HttpExternalVerifier {
+    fn trusted_scope(&self) -> Option<(&str, &str)> {
+        self.config
+            .trusted
+            .as_ref()
+            .map(|cfg| (cfg.capability.as_str(), cfg.environment_id.as_str()))
+    }
+
+    fn preflight_replan_payload(&self, payload: &VerifierLeanPayload) -> Result<(), DomainError> {
+        let cfg = self.trusted()?;
+        if let Some(local) = &cfg.same_host_plans {
+            return plans::encode_same_host_lean_plan(local, payload).map(drop);
+        }
+        check_lean_body_size(&lean_enqueue_body(cfg, payload)?)
+    }
+
+    async fn enqueue_trusted_lean(
+        &self,
+        payload: &VerifierLeanPayload,
+    ) -> Result<String, DomainError> {
+        let cfg = self.trusted()?;
+        // Draft jobs (`lean4:l1-draft`) always travel via data-only `/v1/enqueue-lean`
+        // so they enter the unified server's in-memory draft queue instead of disk plans.
+        if payload.request.capability != "lean4:l1-draft" {
+            if let Some(local_plans) = &cfg.same_host_plans {
+                let plan_path = write_same_host_lean_plan(local_plans, payload).await?;
+                match self.enqueue_trusted_request(&payload.request).await {
+                    Ok(status) => return Ok(status),
+                    Err(err) => {
+                        // Only delete immediately when the verifier definitively
+                        // rejected the request. On ambiguous failure, keep
+                        // `plan_path` for worker execution / periodic GC (`C-048`).
+                        if matches!(err, DomainError::BadRequest(_) | DomainError::Conflict(_)) {
+                            remove_same_host_plan(plan_path).await;
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+        }
+        let body = lean_enqueue_body(cfg, payload)?;
+        self.post_enqueue("enqueue-lean", &payload.request, &body)
+            .await
+    }
+
+    async fn enqueue_trusted_runner(
+        &self,
+        payload: &VerifierRunnerPayload,
+    ) -> Result<String, DomainError> {
+        runner::enqueue_trusted_runner(self, payload).await
+    }
+
+    async fn enqueue_trusted_request(
+        &self,
+        request: &VerifierRequestEnvelope,
+    ) -> Result<String, DomainError> {
+        let body = serde_json::to_value(request)
+            .map_err(|err| DomainError::Internal(format!("serialize request: {err}")))?;
+        self.post_enqueue("enqueue", request, &body).await
+    }
+
+    fn lean_replay_scope(&self) -> Value {
+        let Some(cfg) = &self.config.trusted else {
+            return Value::Null;
+        };
+        let plan = cfg.same_host_plans.as_ref().map(|p| {
+            json!([
+                p.revision,
+                p.toolchain,
+                p.manifest_sha256,
+                p.timeout_secs,
+                p.memory_mb
+            ])
+        });
+        json!([cfg.worker_id, cfg.required_modules, plan])
+    }
+
+    async fn poll_trusted_status(
+        &self,
+        request: &VerifierRequestEnvelope,
+    ) -> Result<TrustedJobStatus, DomainError> {
+        let result = self.probe_trusted_status(request).await;
+        if matches!(result, Err(DomainError::NotFound(_))) {
+            if let Some(local_plans) = &self.trusted()?.same_host_plans {
+                remove_same_host_plan(same_host_plan_path(
+                    &local_plans.plans_dir,
+                    &request.request_id,
+                ))
+                .await;
+            }
+        }
+        result
+    }
+
+    async fn probe_trusted_status(
+        &self,
+        request: &VerifierRequestEnvelope,
+    ) -> Result<TrustedJobStatus, DomainError> {
+        let cfg = self.trusted()?;
+        let (status, reply) = self
+            .post_json(
+                &format!("{}/v1/status", cfg.url),
+                &cfg.submit_token,
+                &json!({ "request_id": request.request_id }),
+            )
+            .await?;
+        match status {
+            200 => {}
+            404 => {
+                return Err(DomainError::NotFound(
+                    "external verifier request not found".into(),
+                ));
+            }
+            _ => {
+                return Err(DomainError::ServiceUnavailable(format!(
+                    "external verifier status failed with HTTP {status}"
+                )));
+            }
+        }
+        let mut keys = Vec::with_capacity(1 + cfg.fallback_receipt_keys.len());
+        keys.push(cfg.receipt_key.as_str());
+        for fallback in &cfg.fallback_receipt_keys {
+            keys.push(fallback.as_str());
+        }
+        let parsed = verify_signed_status(&reply, request, &keys, &cfg.worker_id)?;
+        if matches!(
+            parsed,
+            TrustedJobStatus::Completed { .. }
+                | TrustedJobStatus::DraftCompleted { .. }
+                | TrustedJobStatus::Exhausted
+                | TrustedJobStatus::ExhaustedWithDetails { .. }
+        ) {
+            if let Some(local_plans) = &cfg.same_host_plans {
+                remove_same_host_plan(same_host_plan_path(
+                    &local_plans.plans_dir,
+                    &request.request_id,
+                ))
+                .await;
+            }
+        }
+        Ok(parsed)
+    }
+
+    async fn sweep_stale_same_host_plans(
+        &self,
+        max_age: Duration,
+        protected: BTreeSet<String>,
+    ) -> usize {
+        let Some(plans_dir) = self
+            .config
+            .trusted
+            .as_ref()
+            .and_then(|cfg| cfg.same_host_plans.as_ref())
+            .map(|local| local.plans_dir.clone())
+        else {
+            return 0;
+        };
+        let scan_dir = plans_dir.clone();
+        let Ok((scan, protected)) = tokio::task::spawn_blocking(move || {
+            let protected_paths = protected
+                .iter()
+                .map(|id| same_host_plan_path(&scan_dir, id))
+                .collect();
+            let scan = scan_stale_same_host_plans_sync(&scan_dir, max_age, &protected_paths);
+            (scan, protected)
+        })
+        .await
+        else {
+            return 0;
+        };
+        let mut removed = scan.removed_immediately;
+        for (path, request) in scan.candidates {
+            // Ignore a mismatched duplicate file too: polling a terminal
+            // request can remove the canonical plan as a side effect.
+            if protected.contains(&request.request_id) {
+                continue;
+            }
+            let terminal_or_missing = match self.probe_trusted_status(&request).await {
+                Err(DomainError::NotFound(_)) => true,
+                Ok(
+                    TrustedJobStatus::Completed { .. }
+                    | TrustedJobStatus::DraftCompleted { .. }
+                    | TrustedJobStatus::Exhausted
+                    | TrustedJobStatus::ExhaustedWithDetails { .. },
+                ) => true,
+                Ok(TrustedJobStatus::Pending { .. }) | Err(_) => false,
+            };
+            if terminal_or_missing {
+                let expected = same_host_plan_path(&plans_dir, &request.request_id);
+                if path != expected {
+                    if remove_same_host_plan(path).await {
+                        removed += 1;
+                    }
+                } else if !path.exists() || remove_same_host_plan(path).await {
+                    removed += 1;
+                }
+            }
+        }
+        removed
+    }
+}

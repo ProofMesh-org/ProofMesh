@@ -375,7 +375,11 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 self.touch_v4(&cand.project_id, &cand.delivery_id).await;
                 false
             }
-            Ok(TrustedJobStatus::Exhausted | TrustedJobStatus::DraftCompleted { .. }) => {
+            Ok(
+                TrustedJobStatus::Exhausted
+                | TrustedJobStatus::ExhaustedWithDetails { .. }
+                | TrustedJobStatus::DraftCompleted { .. },
+            ) => {
                 self.record_v4_outcome(
                     &cand.project_id,
                     &cand.delivery_id,

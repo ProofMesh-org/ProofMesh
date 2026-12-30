@@ -6,6 +6,7 @@ pub(super) enum LeanScanError {
     UnbalancedComment,
     UnclosedString,
     UnclosedQuotedIdent,
+    ForbiddenAmbiguousInterpolation,
 }
 
 impl LeanScanError {
@@ -20,6 +21,9 @@ impl LeanScanError {
             Self::UnclosedQuotedIdent => {
                 DomainError::BadRequest("unclosed quoted identifier in skeleton".into())
             }
+            Self::ForbiddenAmbiguousInterpolation => DomainError::BadRequest(
+                "ambiguous backtracking interpolated string is forbidden in skeleton".into(),
+            ),
         }
     }
 
@@ -34,6 +38,9 @@ impl LeanScanError {
             Self::UnclosedQuotedIdent => {
                 DomainError::BadRequest(format!("{name}: unclosed quoted identifier in fragment"))
             }
+            Self::ForbiddenAmbiguousInterpolation => DomainError::BadRequest(format!(
+                "{name}: ambiguous backtracking interpolated string is forbidden in fragment"
+            )),
         }
     }
 }
@@ -41,7 +48,8 @@ impl LeanScanError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LexMode {
     Normal,
-    InterpString,
+    StrictInterpString,
+    AmbiguousInterpString,
     InterpExpr { brace_depth: usize },
 }
 
@@ -145,8 +153,13 @@ fn match_lean_raw_string(rest: &str) -> Option<Result<(usize, usize, usize), Lea
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InterpState {
     None,
-    /// Next `"` (after optional whitespace/comments) opens an interpolated string.
-    Ready,
+    /// Next `"` (after optional whitespace/comments) opens a strict,
+    /// non-backtracking interpolated string (`s!`, `f!` not preceded by `.`).
+    StrictReady,
+    /// Next `"` opens an ambiguous / backtracking-choice interpolated string
+    /// (`m!`, `v!`, `dbg_trace`, `println!`, `trace[...]`, `trace_goal[...]`,
+    /// `throwError*`, `logNamed*`, `report*Issue!`). Any unescaped `{` fails closed.
+    AmbiguousReady,
     /// Saw `trace` / `Macro.trace` / `trace_goal`; waiting for `[` before `]`.
     ExpectTraceBracket,
     /// Inside `[...]` after `trace` / `Macro.trace` / `trace_goal`.
@@ -168,10 +181,24 @@ enum InterpState {
     },
 }
 
-fn interp_state_for_ident(ident: &str) -> InterpState {
+fn interp_state_for_ident(ident: &str, preceded_by_dot: bool) -> InterpState {
     match ident {
-        "s!" | "m!" | "f!" | "v!" | "println!" | "dbg_trace" | "throwError" | "reportIssue!"
-        | "reportDbgIssue!" | "reportEMatchIssue!" => InterpState::Ready,
+        // `s!` and `f!` are non-backtracking interpolated-string keywords in `Init`,
+        // EXCEPT when field/namespace-qualified (`Foo.s! "..."`), where Lean parses
+        // a normal function application with a plain string literal.
+        "s!" | "f!" => {
+            if preceded_by_dot {
+                InterpState::None
+            } else {
+                InterpState::StrictReady
+            }
+        }
+        // Backtracking-choice (`interpolatedStr <|> term`) or import-dependent
+        // macros (`m!`, `v!`, `dbg_trace`, `println!`, `throwError*`, `report*Issue!`):
+        // fail closed if `{` appears inside the string literal so Lean 4 cannot
+        // backtrack to a plain string while our lexer enters `InterpExpr`.
+        "m!" | "v!" | "println!" | "dbg_trace" | "throwError" | "reportIssue!"
+        | "reportDbgIssue!" | "reportEMatchIssue!" => InterpState::AmbiguousReady,
         "trace" | "trace_goal" => InterpState::ExpectTraceBracket,
         "throwErrorAt" | "throwNamedError" | "logNamedError" | "logNamedWarning" => {
             InterpState::PendingArgs {
@@ -189,7 +216,7 @@ fn interp_state_for_ident(ident: &str) -> InterpState {
 
 fn finish_pending_arg(remaining: u8) -> InterpState {
     if remaining <= 1 {
-        InterpState::Ready
+        InterpState::AmbiguousReady
     } else {
         InterpState::PendingArgs {
             remaining: remaining - 1,
@@ -207,11 +234,15 @@ pub(super) fn scan_lean_source(
     let mut modes = vec![LexMode::Normal];
     let mut i = 0usize;
     let mut prev_is_ident_char = false;
+    let mut prev_was_dot = false;
     let mut interp_state = InterpState::None;
 
     while i < source.len() {
         let current_mode = *modes.last().expect("lexer mode stack non-empty");
-        if current_mode == LexMode::InterpString {
+        if matches!(
+            current_mode,
+            LexMode::StrictInterpString | LexMode::AmbiguousInterpString
+        ) {
             let ch = source[i..].chars().next().unwrap();
             match ch {
                 '\\' => {
@@ -234,13 +265,18 @@ pub(super) fn scan_lean_source(
                     i += 1;
                     modes.pop();
                     prev_is_ident_char = false;
+                    prev_was_dot = false;
                     interp_state = InterpState::None;
                 }
                 '{' => {
+                    if current_mode == LexMode::AmbiguousInterpString {
+                        return Err(LeanScanError::ForbiddenAmbiguousInterpolation);
+                    }
                     out.push('{');
                     i += 1;
                     modes.push(LexMode::InterpExpr { brace_depth: 0 });
                     prev_is_ident_char = false;
+                    prev_was_dot = false;
                     interp_state = InterpState::None;
                 }
                 _ => {
@@ -271,6 +307,7 @@ pub(super) fn scan_lean_source(
                 i += ch.len_utf8();
             }
             prev_is_ident_char = false;
+            prev_was_dot = false;
             if let InterpState::PendingArgs {
                 remaining,
                 in_dotted_ident: true,
@@ -317,6 +354,7 @@ pub(super) fn scan_lean_source(
                 return Err(LeanScanError::UnbalancedComment);
             }
             prev_is_ident_char = false;
+            prev_was_dot = false;
             if let InterpState::PendingArgs {
                 remaining,
                 in_dotted_ident: true,
@@ -350,6 +388,7 @@ pub(super) fn scan_lean_source(
             out.push_str(&source[i..end]);
             i = end;
             prev_is_ident_char = true;
+            prev_was_dot = false;
             interp_state = match interp_state {
                 InterpState::InTraceBracket { .. } | InterpState::InArgGroup { .. } => interp_state,
                 InterpState::PendingArgs { remaining, .. } => InterpState::PendingArgs {
@@ -369,6 +408,7 @@ pub(super) fn scan_lean_source(
                 out.push('\'');
                 i += len;
                 prev_is_ident_char = false;
+                prev_was_dot = false;
                 if !matches!(
                     interp_state,
                     InterpState::InTraceBracket { .. } | InterpState::InArgGroup { .. }
@@ -404,6 +444,7 @@ pub(super) fn scan_lean_source(
                 }
                 i += close_end;
                 prev_is_ident_char = false;
+                prev_was_dot = false;
                 if !matches!(
                     interp_state,
                     InterpState::InTraceBracket { .. } | InterpState::InArgGroup { .. }
@@ -416,11 +457,21 @@ pub(super) fn scan_lean_source(
 
         // Plain or interpolated double-quoted string literal `"..."`.
         if ch == '"' {
-            if interp_state == InterpState::Ready {
+            if interp_state == InterpState::StrictReady {
                 out.push('"');
                 i += 1;
-                modes.push(LexMode::InterpString);
+                modes.push(LexMode::StrictInterpString);
                 prev_is_ident_char = false;
+                prev_was_dot = false;
+                interp_state = InterpState::None;
+                continue;
+            }
+            if interp_state == InterpState::AmbiguousReady {
+                out.push('"');
+                i += 1;
+                modes.push(LexMode::AmbiguousInterpString);
+                prev_is_ident_char = false;
+                prev_was_dot = false;
                 interp_state = InterpState::None;
                 continue;
             }
@@ -466,6 +517,7 @@ pub(super) fn scan_lean_source(
                 return Err(LeanScanError::UnclosedString);
             }
             prev_is_ident_char = false;
+            prev_was_dot = false;
             if !matches!(
                 interp_state,
                 InterpState::InTraceBracket { .. } | InterpState::InArgGroup { .. }
@@ -482,6 +534,7 @@ pub(super) fn scan_lean_source(
                 out.push('{');
                 i += 1;
                 prev_is_ident_char = false;
+                prev_was_dot = false;
                 if !matches!(
                     interp_state,
                     InterpState::InTraceBracket { .. } | InterpState::InArgGroup { .. }
@@ -506,6 +559,7 @@ pub(super) fn scan_lean_source(
                     }
                 }
                 prev_is_ident_char = false;
+                prev_was_dot = false;
                 continue;
             }
         }
@@ -514,6 +568,7 @@ pub(super) fn scan_lean_source(
             out.push(ch);
             i += ch.len_utf8();
             prev_is_ident_char = false;
+            prev_was_dot = false;
             if let InterpState::PendingArgs {
                 remaining,
                 in_dotted_ident: true,
@@ -535,15 +590,17 @@ pub(super) fn scan_lean_source(
                 }
             }
             let ident = &source[start..i];
+            let preceded_by_dot = prev_was_dot;
             out.push_str(ident);
             prev_is_ident_char = true;
+            prev_was_dot = false;
             interp_state = match interp_state {
                 InterpState::InTraceBracket { .. } | InterpState::InArgGroup { .. } => interp_state,
                 InterpState::PendingArgs { remaining, .. } => InterpState::PendingArgs {
                     remaining,
                     in_dotted_ident: true,
                 },
-                _ => interp_state_for_ident(ident),
+                _ => interp_state_for_ident(ident, preceded_by_dot),
             };
             continue;
         }
@@ -551,6 +608,7 @@ pub(super) fn scan_lean_source(
         out.push(ch);
         i += ch.len_utf8();
         prev_is_ident_char = is_ident_continue(ch);
+        prev_was_dot = ch == '.';
         interp_state = match interp_state {
             InterpState::ExpectTraceBracket if ch == '[' => {
                 InterpState::InTraceBracket { depth: 1 }
@@ -560,7 +618,7 @@ pub(super) fn scan_lean_source(
             }
             InterpState::InTraceBracket { depth } if ch == ']' => {
                 if depth <= 1 {
-                    InterpState::Ready
+                    InterpState::AmbiguousReady
                 } else {
                     InterpState::InTraceBracket { depth: depth - 1 }
                 }

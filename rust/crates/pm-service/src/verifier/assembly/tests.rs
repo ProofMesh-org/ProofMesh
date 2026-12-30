@@ -428,6 +428,43 @@ fn rejects_root_leaf_goal_helper_and_oversized_single_node() {
         "expected collision error, got: {err}"
     );
 
+    // Other declaration kinds, guillemets, universe params, and `_root_.goal`
+    // must also be rejected on a named root leaf.
+    for bad_goal_helper in [
+        "structure goal where\n  x : Nat",
+        "inductive goal : Prop | mk",
+        "class goal where\n  x : Nat",
+        "opaque goal : Nat := 0",
+        "def «goal» : Nat := 0",
+        "def _root_.goal : Nat := 0",
+        "theorem goal.{u} : PUnit.{u + 1} = PUnit.{u + 1} := rfl",
+    ] {
+        let err = assemble_leaf_obligation(&ctx, "by trivial", bad_goal_helper, None).unwrap_err();
+        assert!(
+            err.to_string().contains("goal"),
+            "expected goal collision rejection for `{bad_goal_helper}`, got: {err}"
+        );
+    }
+
+    // When the root theorem itself is named `goal`, whole-task merge reserves
+    // `theorem pmResult`, so helpers must not declare `pmResult`.
+    let goal_root_ctx = LeafVerificationContext {
+        statement: "theorem goal : True".into(),
+        ..ctx.clone()
+    };
+    for bad_pm_result in [
+        "def pmResult : Nat := 0",
+        "structure pmResult where\n  x : Nat",
+        "lemma «pmResult» : True := trivial",
+    ] {
+        let err = assemble_leaf_obligation(&goal_root_ctx, "by trivial", bad_pm_result, None)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("pmResult"),
+            "expected pmResult collision rejection for `{bad_pm_result}`, got: {err}"
+        );
+    }
+
     let near_limit_body = format!("by\n  -- {}\n  trivial", "a".repeat(2 * 1024 * 1024 - 1024));
     let helpers_push_over = format!("-- {}", "b".repeat(2048));
     let over =

@@ -2,7 +2,8 @@ use super::cache::{
     compute_env_fingerprint, is_verifiable_baseline_sha256, CacheConfig, OleanCache,
 };
 use super::diagnostics::classify_compile_failure;
-use super::mem_gate::{MemoryProbe, SystemMemoryProbe};
+use super::file_lock::ExclusiveLock;
+use super::mem_gate::SystemMemoryProbe;
 use super::sandbox::{build_lean_command, SandboxConfig, ENV_AUTH_TOKEN, ENV_RECEIPT_KEY};
 use super::scheduler::{run_dag_scheduler, SchedulerInput};
 use pm_domain::{
@@ -10,9 +11,10 @@ use pm_domain::{
     MultiMergeReceiptPayload, MultiMergeTopologyNode, SignedMultiMergeReceipt,
 };
 use pm_service::verifier::assembly::multi_file::{
-    node_module_name, node_rel_path, render_audit_module, render_lakefile_toml, render_node_module,
-    render_root_module, render_shared_module, sha256_hex, validate_and_order_topology,
-    MultiFileManifestBuilder, MultiFileManifestSummary, MultiFileTaskPlan, TASK_PACKAGE_NAME,
+    node_module_name, render_audit_module, render_contract_module, render_lakefile_toml,
+    render_node_module, render_root_module, render_shared_module, sha256_hex,
+    validate_and_order_topology, MultiFileManifestBuilder, MultiFileManifestSummary,
+    MultiFileTaskPlan, TASK_PACKAGE_NAME,
 };
 use pm_service::verifier::multi_merge::sign_multi_merge_receipt;
 use serde::{Deserialize, Serialize};
@@ -71,6 +73,62 @@ pub struct VerifyOptions {
     pub min_free_memory_mb: u64,
 }
 
+/// One ordered search path per build, shared by the sandbox, Lean and cache.
+/// A daemon resolves the configured aliases anew for the next task.
+pub struct ResolvedLeanPath {
+    dirs: Vec<PathBuf>,
+    cacheable: bool,
+}
+
+impl VerifyOptions {
+    pub fn resolve_lean_path(&self, project_dir: &Path) -> Result<ResolvedLeanPath, String> {
+        let mut dirs = Vec::new();
+        let mut cacheable = true;
+        for entry in std::env::split_paths(&self.base_lean_path) {
+            if entry.as_os_str().is_empty() {
+                continue;
+            }
+            // Lean runs with project_dir as its working directory.
+            let path = project_dir.join(entry);
+            match fs::canonicalize(&path) {
+                Ok(dir) if dir.is_dir() => dirs.push(dir),
+                Ok(_) => {
+                    return Err(format!(
+                        "LEAN_PATH entry {} is not a directory",
+                        path.display()
+                    ))
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    // Lake may include unbuilt packages. Preserve cold builds without
+                    // passing a path that could appear after fingerprinting.
+                    cacheable = false;
+                    eprintln!("[pm-lake-merge] warning: ignoring missing LEAN_PATH entry {} and disabling caching", path.display());
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "canonicalize LEAN_PATH entry {}: {e}",
+                        path.display()
+                    ))
+                }
+            }
+        }
+        Ok(ResolvedLeanPath { dirs, cacheable })
+    }
+}
+
+impl ResolvedLeanPath {
+    pub fn joined(&self, build_dir: Option<&Path>) -> Result<String, String> {
+        std::env::join_paths(
+            build_dir
+                .into_iter()
+                .chain(self.dirs.iter().map(PathBuf::as_path)),
+        )
+        .map_err(|e| format!("cannot encode resolved LEAN_PATH: {e}"))?
+        .into_string()
+        .map_err(|_| "resolved LEAN_PATH is not valid UTF-8".into())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VerifyOutcome {
     pub receipt_payload: MultiMergeReceiptPayload,
@@ -103,7 +161,7 @@ pub fn export_ndjson_to_project(
     fs::create_dir_all(&pkg_dir).map_err(|e| format!("create {}: {e}", pkg_dir.display()))?;
 
     let mut manifest_builder = MultiFileManifestBuilder::new(plan.clone());
-    let mut dag_modules: Vec<DagNodeSpec> = Vec::with_capacity(topology.len() + 3);
+    let mut dag_modules: Vec<DagNodeSpec> = Vec::with_capacity(topology.len() + 4);
 
     let shared_mod_name = format!("{TASK_PACKAGE_NAME}.Shared");
     if let Some(shared) = render_shared_module(&plan).map_err(|e| e.to_string())? {
@@ -117,6 +175,22 @@ pub fn export_ndjson_to_project(
             is_audit: false,
         });
     }
+
+    let contract_file = render_contract_module(&plan).map_err(|e| e.to_string())?;
+    write_file_checked(out_dir, &contract_file.rel_path, &contract_file.content)?;
+    manifest_builder.push_auxiliary(&contract_file);
+    let mut contract_deps = Vec::new();
+    if plan.has_shared() {
+        contract_deps.push(shared_mod_name.clone());
+    }
+    let contract_mod_name = contract_file.module_name.clone();
+    dag_modules.push(DagNodeSpec {
+        module_name: contract_file.module_name,
+        rel_path: contract_file.rel_path,
+        olean_rel_path: format!("{TASK_PACKAGE_NAME}/Contract.olean"),
+        deps: contract_deps,
+        is_audit: false,
+    });
 
     // Pass 2: stream node frames one by one, writing each module directly to disk.
     let file =
@@ -177,6 +251,7 @@ pub fn export_ndjson_to_project(
     if plan.has_shared() {
         root_deps.push(shared_mod_name.clone());
     }
+    root_deps.push(contract_mod_name.clone());
     root_deps.push(node_module_name(validated.root_seq));
     dag_modules.push(DagNodeSpec {
         module_name: root_file.module_name.clone(),
@@ -193,6 +268,7 @@ pub fn export_ndjson_to_project(
     if plan.has_shared() {
         audit_deps.push(shared_mod_name);
     }
+    audit_deps.push(contract_mod_name);
     audit_deps.push(root_file.module_name);
     dag_modules.push(DagNodeSpec {
         module_name: audit_file.module_name,
@@ -305,6 +381,38 @@ fn verify_manifest_files_on_disk(
     Ok(())
 }
 
+/// Always acquire before any cache lock, including for uncached writers.
+/// Lock the directory inode itself on Unix so aliases contend and a writable
+/// sandbox cannot unlink a lock file.
+fn lock_build_dir(dir: &Path) -> Result<ExclusiveLock, String> {
+    #[cfg(unix)]
+    {
+        let file =
+            File::open(dir).map_err(|e| format!("open --build-dir {}: {e}", dir.display()))?;
+        ExclusiveLock::try_acquire(file).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::WouldBlock {
+                format!(
+                    "--build-dir {} is already in use; retry or choose another directory",
+                    dir.display()
+                )
+            } else {
+                format!("lock --build-dir {}: {err}", dir.display())
+            }
+        })
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(0)
+            .open(dir.join(".pm-lake-merge.lock"))
+            .map_err(|e| format!("cannot exclusively lock --build-dir {}: {e}", dir.display()))
+    }
+}
+
 /// Verifies every file on disk matches `manifest.json`, compiles the full
 /// module DAG in parallel topological order with `-DautoImplicit=false` inside
 /// the configured sandbox (with `build_dir` strictly outside `project_dir` so
@@ -314,20 +422,12 @@ pub fn verify_exported_project(
     project_dir: &Path,
     build_dir: &Path,
     opts: &VerifyOptions,
-) -> Result<VerifyOutcome, String> {
-    verify_exported_project_with_probe(project_dir, build_dir, opts, SystemMemoryProbe)
-}
-
-pub fn verify_exported_project_with_probe<P: MemoryProbe + 'static>(
-    project_dir: &Path,
-    build_dir: &Path,
-    opts: &VerifyOptions,
-    probe: P,
+    baseline: &ResolvedLeanPath,
 ) -> Result<VerifyOutcome, String> {
     let started = Instant::now();
     let project_canon = fs::canonicalize(project_dir)
         .map_err(|e| format!("canonicalize project_dir {}: {e}", project_dir.display()))?;
-    fs::create_dir_all(build_dir.join(TASK_PACKAGE_NAME))
+    fs::create_dir_all(build_dir)
         .map_err(|e| format!("create build dir {}: {e}", build_dir.display()))?;
     let build_canon = fs::canonicalize(build_dir)
         .map_err(|e| format!("canonicalize build_dir {}: {e}", build_dir.display()))?;
@@ -337,21 +437,26 @@ pub fn verify_exported_project_with_probe<P: MemoryProbe + 'static>(
                 .into(),
         );
     }
-    let effective_lean_path = if opts.base_lean_path.trim().is_empty() {
-        build_canon.display().to_string()
-    } else {
-        #[cfg(windows)]
-        const SEP: &str = ";";
-        #[cfg(not(windows))]
-        const SEP: &str = ":";
-        format!(
-            "{}{SEP}{}",
-            build_canon.display(),
-            opts.base_lean_path.trim()
-        )
+    let _build_lock = lock_build_dir(&build_canon)?;
+    fs::create_dir_all(build_canon.join(TASK_PACKAGE_NAME))
+        .map_err(|e| format!("create package dir in {}: {e}", build_canon.display()))?;
+    let effective_lean_path = baseline.joined(Some(&build_canon))?;
+    let fingerprint = || {
+        let version = probe_lean_version(
+            &opts.sandbox,
+            &opts.lean_bin,
+            &effective_lean_path,
+            &project_canon,
+            &build_canon,
+        )?;
+        compute_env_fingerprint(&opts.lean_bin, &version, &baseline.dirs)
     };
 
-    let (olean_cache, env_fingerprint_sha256) = match &opts.cache {
+    let (olean_cache, env_fingerprint_sha256) = match opts
+        .cache
+        .as_ref()
+        .filter(|_| baseline.cacheable)
+    {
         Some(cfg) => {
             if !is_verifiable_baseline_sha256(&opts.baseline_manifest_sha256) {
                 eprintln!(
@@ -360,15 +465,7 @@ pub fn verify_exported_project_with_probe<P: MemoryProbe + 'static>(
                 (None, String::new())
             } else {
                 let opened = OleanCache::open_checked(cfg.clone(), &project_canon, &build_canon)?;
-                match probe_lean_version(
-                    &opts.sandbox,
-                    &opts.lean_bin,
-                    &effective_lean_path,
-                    &project_canon,
-                    &build_canon,
-                )
-                .and_then(|ver| compute_env_fingerprint(&opts.lean_bin, &ver, &opts.base_lean_path))
-                {
+                match fingerprint() {
                     Ok(fp) => (Some(Arc::new(opened)), fp),
                     Err(reason) => {
                         eprintln!(
@@ -429,6 +526,7 @@ pub fn verify_exported_project_with_probe<P: MemoryProbe + 'static>(
     let target_name = manifest.target.clone();
     let project_dir_for_compile = project_canon.clone();
     let build_dir_for_compile = build_canon.clone();
+    let path_for_compile = effective_lean_path.clone();
     let mut sandbox = opts.sandbox.clone();
     if let Some(ref cache) = olean_cache {
         let cache_mask =
@@ -445,22 +543,29 @@ pub fn verify_exported_project_with_probe<P: MemoryProbe + 'static>(
             task_id: manifest.task_id.clone(),
             modules: dag.modules,
             src_hashes,
-            build_dir: build_canon,
+            build_dir: build_canon.clone(),
             toolchain: opts.toolchain.clone(),
             baseline_manifest_sha256: opts.baseline_manifest_sha256.clone(),
-            env_fingerprint_sha256,
+            env_fingerprint_sha256: env_fingerprint_sha256.clone(),
             lean_args: LEAN_COMPILE_FLAGS.iter().map(|s| (*s).to_owned()).collect(),
             jobs: opts.jobs,
             memory_mb: opts.memory_mb,
             min_free_memory_mb: opts.min_free_memory_mb,
-            olean_cache,
+            olean_cache: olean_cache.clone(),
         },
-        probe,
+        SystemMemoryProbe,
+        || {
+            verify_manifest_files_on_disk(&project_canon, &manifest)?;
+            if olean_cache.is_some() && fingerprint()? != env_fingerprint_sha256 {
+                return Err("Lean compilation environment changed during build; refusing cache publication and verification, retry with a stable baseline".into());
+            }
+            Ok(())
+        },
         move |m| {
             compile_one_module(
                 &sandbox,
                 &lean_bin,
-                &effective_lean_path,
+                &path_for_compile,
                 &project_dir_for_compile,
                 &build_dir_for_compile,
                 m,
@@ -471,9 +576,6 @@ pub fn verify_exported_project_with_probe<P: MemoryProbe + 'static>(
             )
         },
     )?;
-
-    // Defense-in-depth post-compile integrity re-check of source files on disk.
-    verify_manifest_files_on_disk(&project_canon, &manifest)?;
 
     let elapsed_ms = started.elapsed().as_millis() as u64;
     let (outcome, failure_class, axioms, detail) =
@@ -715,9 +817,4 @@ pub fn resolve_lean_path_from_lake(lake_bin: &Path, lake_dir: &Path) -> Result<S
         return Err("lake env printenv LEAN_PATH returned empty path".into());
     }
     Ok(path)
-}
-
-#[allow(dead_code)]
-pub fn _touch_helpers() {
-    let _ = node_rel_path(1);
 }

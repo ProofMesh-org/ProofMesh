@@ -167,7 +167,7 @@ jq --arg engine "$GITHUB_SHA" --arg version "$VERSION" --arg image "$IMAGE" --ar
 require_tip
 tar -czf - -C "$stage" . | remote host "$previous" "$GITHUB_SHA"
 # The receiver verifies the running executable, loopback and public APIs before returning.
-curl -fsS --max-time 15 "$live/api/web/bootstrap" | jq -e --arg origin "$live" --arg sha "$GITHUB_SHA" '.commit == $sha and .installer_origin == $origin and .installer_channel == "stable"' >/dev/null
+curl -fsS --compressed --max-time 15 "$live/api/web/bootstrap" | jq -e --arg origin "$live" --arg sha "$GITHUB_SHA" '.commit == $sha and .installer_origin == $origin and .installer_channel == "stable"' >/dev/null
 bash scripts/check_verifier_lanes.sh "$expected_lanes" "$live"
 
 if [[ -n "${PUBLISH_RECEIPT_DIR:-}" ]]; then

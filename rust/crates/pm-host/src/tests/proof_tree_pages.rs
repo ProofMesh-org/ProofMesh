@@ -1,49 +1,6 @@
-use super::{build_host_router, lookup, run_with_pg_pool, spawn, HostConfig};
-use pm_data::{PgPoolConfig, PgPoolHandle};
-use reqwest::Client;
+use super::{run_with_pg_pool, task_http::Host};
+use pm_data::PgPoolHandle;
 use serde_json::{json, Value};
-
-struct Host {
-    base: String,
-    client: Client,
-    secret: String,
-}
-
-impl Host {
-    async fn start(db: PgPoolConfig) -> Self {
-        let secret = pm_service::planner::generate_entity_id("tree").unwrap();
-        let members = format!("Plan:Plan-{secret}:planner;Ada:Ada-{secret}:prover;Worker:Worker-{secret}:draft_verifier");
-        let config = HostConfig::from_lookup(lookup(&[
-            ("PROOFMESH_DATABASE_URL", &db.dsn),
-            ("PROOFMESH_RUST_PG_SCHEMA", db.schema.as_deref().unwrap()),
-            ("PROOFMESH_CAPABILITIES", "core"),
-            ("PROOFMESH_RUST_MEMBER_TOKENS", &members),
-        ]))
-        .unwrap();
-        let base = spawn(build_host_router(&config).await.unwrap()).await;
-        Self {
-            base: format!("{base}/api"),
-            client: Client::builder().no_proxy().build().unwrap(),
-            secret,
-        }
-    }
-
-    async fn read(&self, path: &str) -> Value {
-        self.get("Ada", path, 200).await
-    }
-
-    async fn get(&self, actor: &str, path: &str, expected: u16) -> Value {
-        let mut req = self.client.get(format!("{}{path}", self.base));
-        if !actor.is_empty() {
-            req = req.bearer_auth(format!("{actor}-{}", self.secret));
-        }
-        let response = req.send().await.unwrap();
-        let status = response.status().as_u16();
-        let text = response.text().await.unwrap();
-        assert_eq!(status, expected, "{actor} GET {path}: {text:.256}");
-        serde_json::from_str(&text).unwrap()
-    }
-}
 
 // 123 siblings, inserted backwards with ties across both default page boundaries.
 // b001 has a 112-level chain and shares b123. b002 has only shared children.
@@ -90,15 +47,29 @@ VALUES ('b122',1,'failed','','private','','','','','',''),
 "#;
 
 async fn legacy(host: &Host) {
-    let summary = host.get("Plan", "/tasks/T?include_proofs=0", 200).await;
-    assert_eq!(summary["nodes"].as_array().unwrap().len(), 236);
-    assert_eq!(summary["pruned_nodes_count"], 1);
-    assert!(summary.get("merged_source").is_none());
+    for path in ["/tasks/T", "/tasks/T?include_proofs=0"] {
+        let summary = host.get("Plan", path, 200).await;
+        assert_eq!(summary["nodes"].as_array().unwrap().len(), 236);
+        assert_eq!(summary["pruned_nodes_count"], 1);
+        assert!(summary.get("pending_proposals").is_some());
+        assert!(summary.get("merged_source").is_none());
+        assert!(summary.get("merged_manifest").is_none());
+    }
+    for path in ["/tasks/T?include_proofs=false"] {
+        let summary = host.get("Ada", path, 200).await;
+        assert!(summary.get("pending_proposals").is_some());
+        assert!(summary.get("merged_source").is_none());
+        assert!(summary.get("merged_manifest").is_none());
+        assert_eq!(summary["nodes"].as_array().unwrap().len(), 236);
+    }
     let full = host.get("Plan", "/tasks/T?include_proofs=1", 200).await;
     assert_eq!(full["nodes"].as_array().unwrap().len(), 237);
     assert_eq!(full["merged_source"], "merged!");
     assert_eq!(full["merged_manifest"], json!({"files":[]}));
-    let prover = host.read("/tasks/T").await;
+    let full_alias = host.get("Plan", "/tasks/T?include_proofs=true", 200).await;
+    assert_eq!(full_alias["nodes"].as_array().unwrap().len(), 237);
+    assert_eq!(full_alias["merged_source"], "merged!");
+    let prover = host.read("/tasks/T?include_proofs=1").await;
     assert_eq!(prover["nodes"].as_array().unwrap().len(), 237);
     assert!(prover.get("merged_source").is_none());
     assert!(prover.get("merged_manifest").is_none());
@@ -128,6 +99,31 @@ fn items(page: &Value) -> &[Value] {
 async fn overview(host: &Host) {
     let bootstrap = host.get("", "/web/bootstrap", 200).await;
     assert_eq!(bootstrap["task_tree_pages"], true);
+    assert_eq!(bootstrap["task_editor_index"], true);
+    assert_eq!(bootstrap["task_switcher"], true);
+    let choices = host.read("/tasks?view=switcher").await;
+    assert_eq!(
+        choices,
+        json!([
+            {"task_id":"E","module_name":"Empty"},
+            {"task_id":"T","module_name":"Tree"},
+            {"task_id":"U","module_name":"Small"}
+        ])
+    );
+    let editor = host.read("/tasks/T/tree?view=editor").await;
+    let nodes = editor["nodes"].as_array().unwrap();
+    assert_eq!(nodes.len(), 236);
+    assert!(nodes
+        .iter()
+        .all(|row| row["node_id"] != "pruned" && row.get("statement").is_none()));
+    assert_eq!(
+        nodes.iter().filter(|row| row["status"] == "LEASED").count(),
+        1
+    );
+    assert_eq!(
+        nodes.iter().filter(|row| row["status"] == "OPEN").count(),
+        119
+    );
     let overview = host.get("Plan", "/tasks/T/tree", 200).await;
     assert_eq!(overview["task_id"], "T");
     assert_eq!(overview["root"]["node_id"], "root");
@@ -267,6 +263,8 @@ async fn search_and_path(host: &Host) {
 
 async fn boundaries(host: &Host) {
     for path in [
+        "/tasks?view=switcher",
+        "/tasks/T/tree?view=editor",
         "/tasks/T/tree",
         "/tasks/T/nodes?status=FAILED_HISTORY",
         "/tasks/T/nodes/b122/path",
@@ -284,6 +282,14 @@ async fn boundaries(host: &Host) {
         "/tasks/T/nodes/pruned/path",
     ] {
         host.get("Ada", path, 404).await;
+    }
+    for path in [
+        "/tasks?view=switcher&ready_only=true",
+        "/tasks?view=switcher&managed_only=true",
+        "/tasks?view=switcher&view=switcher",
+        "/tasks/T/tree?view=editor&include_context=1",
+    ] {
+        host.get("Ada", path, 400).await;
     }
     host.get("Ada", "/tasks/T/nodes?after=garbage", 400).await;
     host.get("Ada", "/tasks/T/nodes?limit=101", 400).await;
@@ -490,6 +496,15 @@ async fn verifying_pages_preserve_locked_nodes_without_disclosing_job_or_lease()
         assert_eq!(counts["counts"]["VERIFYING"], 2);
         assert_eq!(counts["counts"]["LEASED"], 0);
         assert_eq!(counts["counts"]["OPEN"], 0);
+        let editor = h.read("/tasks/T/tree?view=editor").await;
+        assert_eq!(editor["nodes"].as_array().unwrap().len(), 2);
+        for node in editor["nodes"].as_array().unwrap() {
+            assert_eq!(node["status"], "VERIFYING");
+            assert!(node.get("claimed_by").is_none());
+            assert!(node.get("lease_epoch").is_none());
+            assert!(node.get("lease_expires_at").is_none());
+            assert!(node.get("verifying_job_id").is_none());
+        }
         let found = pages(h, "/tasks/T/nodes?status=VERIFYING&limit=1", &[1, 1]).await;
         assert_eq!(found[0]["node_id"], "older");
         assert_eq!(found[1]["node_id"], "future");

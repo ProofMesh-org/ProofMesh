@@ -3,8 +3,9 @@
 
 use crate::metrics::{ImportProfile, LeanImportMetrics};
 use crate::verifier::assembly::multi_file::{
-    render_audit_module, render_node_module_with_profile, render_root_module, render_shared_module,
-    validate_and_order_topology, MultiFileManifestBuilder, MultiFileTaskPlan,
+    render_audit_module, render_contract_module, render_node_module_with_profile,
+    render_root_module, render_shared_module, validate_and_order_topology,
+    MultiFileManifestBuilder, MultiFileTaskPlan,
 };
 use hmac::{Hmac, Mac};
 use pm_data::{DataError, MultiMergeRepository};
@@ -342,6 +343,8 @@ impl MultiMergeService {
         if let Some(shared) = render_shared_module(&plan)? {
             builder.push_auxiliary(&shared);
         }
+        let contract_file = render_contract_module(&plan)?;
+        builder.push_auxiliary(&contract_file);
         let root_file = render_root_module(&plan, validated.root_seq, &validated.root_statement)?;
         builder.push_auxiliary(&root_file);
         let audit_file = render_audit_module(&plan)?;

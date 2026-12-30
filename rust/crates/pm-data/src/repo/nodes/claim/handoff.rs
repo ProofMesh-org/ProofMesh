@@ -3,7 +3,9 @@
 
 use super::super::{
     capped_expiry, check_receipt_replay, current_schedule_policy, effective_total_tokens,
-    insert_receipt, ReceiptKey,
+    insert_receipt,
+    member_quota::{lease_now, lock_claim_gates},
+    ReceiptKey,
 };
 use super::sql::{
     CLOSE_SESSION_ON_CHECKPOINT_RELEASE, CLOSE_SESSION_ON_FAILURE, COUNT_COUNTEREXAMPLES,
@@ -26,10 +28,14 @@ pub(crate) async fn save_checkpoint(
     let started = Instant::now();
     let mut tx = repo.pool.begin_read_write().await?;
 
-    // Lock the target node row first to serialize retries against original execution.
+    // Only KEEP_LEASE can extend quota. Take the claim gates before the node
+    // lock that serializes receipt replay with the original execution.
+    if !req.release {
+        lock_claim_gates(&mut tx, &req.member_key, &req.agent_id, true).await?;
+    }
     let row = sqlx::query(
         "SELECT task_id, status, version, lease_epoch, claimed_by, lease_expires_at,
-                initial_activity_deadline_at, session_deadline_at
+                initial_activity_deadline_at, session_deadline_at, lease_member_key
          FROM nodes WHERE node_id = $1 FOR UPDATE",
     )
     .bind(&req.node_id)
@@ -67,9 +73,14 @@ pub(crate) async fn save_checkpoint(
         }
     }
 
+    let checked_at = lease_now(&mut tx, req.now + started.elapsed().as_secs_f64()).await?;
     if status != "LEASED"
         || claimed_by.as_deref() != Some(req.agent_id.as_str())
-        || !lease_expires_at.is_some_and(|exp| exp > req.now)
+        || !lease_expires_at.is_some_and(|exp| exp > checked_at)
+        || (!req.release
+            && row
+                .try_get::<Option<&str>, _>("lease_member_key")?
+                .is_some_and(|key| key != req.member_key))
         || req.lease_epoch.is_some_and(|e| e != current_epoch)
         || req.expected_version.is_some_and(|v| v != version)
     {
@@ -78,7 +89,7 @@ pub(crate) async fn save_checkpoint(
         ));
     }
 
-    if !req.release && session_deadline_at.is_some_and(|deadline| deadline <= req.now) {
+    if !req.release && session_deadline_at.is_some_and(|deadline| deadline <= checked_at) {
         return Err(DataError::Conflict(
             "lease session deadline has passed".into(),
         ));
@@ -96,7 +107,7 @@ pub(crate) async fn save_checkpoint(
             .execute(&mut *tx)
             .await?;
     } else {
-        let policy = current_schedule_policy(&mut tx, req.now).await?;
+        let policy = current_schedule_policy(&mut tx, checked_at).await?;
         let ttl = effective_checkpoint_lease_ttl(req.lease_ttl_seconds);
         let capped_proposed = capped_expiry(&policy, &task_id, req.now + ttl);
         let initial_deadline_after = if has_draft {

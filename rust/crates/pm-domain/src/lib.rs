@@ -6,10 +6,10 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// ProofMesh Host compatibility version.
-pub const HOST_VERSION: &str = "4.3.1";
+pub const HOST_VERSION: &str = "4.7.0";
 
 /// Recommended minimum `proofmesh-client` version for upgrade reminders.
-pub const RECOMMENDED_CLIENT_VERSION: &str = "4.2.0";
+pub const RECOMMENDED_CLIENT_VERSION: &str = "4.2.2";
 
 /// Service identifier exposed by `/api/health` and `/api/runtime`.
 pub const SERVICE_NAME: &str = "ProofMesh";
@@ -135,6 +135,7 @@ mod proof;
 mod queue;
 mod records;
 pub mod reflector;
+mod replan_budget;
 pub mod runtime_meta;
 pub use account::*;
 pub use checkpoint::*;
@@ -147,6 +148,7 @@ pub use projects::is_valid_protocol_identifier;
 pub use proof::*;
 pub use queue::*;
 pub use records::*;
+pub use replan_budget::*;
 pub use runtime_meta::*;
 
 #[cfg(test)]
@@ -172,6 +174,8 @@ mod record_tests {
 mod task_tree;
 pub use task_tree::{TaskTreeQuery, TreePageQuery};
 
+mod catalog;
+pub use catalog::{CatalogQuery, CatalogSort};
 mod workbench;
 pub use workbench::{
     MissingPrerequisite, ModuleSolvability, SolvabilityFailureHistory, TaskCatalogueEntry,

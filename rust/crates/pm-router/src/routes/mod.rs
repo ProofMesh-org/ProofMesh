@@ -158,38 +158,29 @@ pub(crate) fn validated_json_response_ignoring_fields(
     ignored_top_keys: &[&str],
     headers: &HeaderMap,
 ) -> Response {
-    if !ignored_top_keys.is_empty() {
-        if let Value::Object(map) = payload {
-            let mut filtered = map.clone();
-            for key in ignored_top_keys {
-                filtered.remove(*key);
-            }
-            let etag_bytes = match serde_json::to_vec(&Value::Object(filtered)) {
-                Ok(bytes) => bytes,
-                Err(error) => {
-                    return crate::error::ApiError::internal("serialize_payload")
-                        .with_message(error.to_string())
-                        .into_response()
-                }
-            };
-            let etag = crate::weak_etag(&etag_bytes);
-            if etag_matches_headers(headers, &etag) {
-                return not_modified(&etag);
-            }
-            let body_bytes = match serde_json::to_vec(payload) {
-                Ok(bytes) => bytes,
-                Err(error) => {
-                    return crate::error::ApiError::internal("serialize_payload")
-                        .with_message(error.to_string())
-                        .into_response()
-                }
-            };
-            let mut response = json_bytes(body_bytes);
-            insert_validator_headers(&mut response, &etag);
-            return response;
+    validated_json_response_with_etag_material(payload, payload, ignored_top_keys, headers)
+}
+
+/// Like [`validated_json_response_ignoring_fields`], but permits a route to
+/// include private material in the validator without adding it to the body.
+pub(crate) fn validated_json_response_with_etag_material(
+    payload: &Value,
+    etag_material: &Value,
+    ignored_top_keys: &[&str],
+    headers: &HeaderMap,
+) -> Response {
+    let etag_material = if ignored_top_keys.is_empty() {
+        etag_material.clone()
+    } else if let Value::Object(map) = etag_material {
+        let mut filtered = map.clone();
+        for key in ignored_top_keys {
+            filtered.remove(*key);
         }
-    }
-    let bytes = match serde_json::to_vec(payload) {
+        Value::Object(filtered)
+    } else {
+        etag_material.clone()
+    };
+    let etag_bytes = match serde_json::to_vec(&etag_material) {
         Ok(bytes) => bytes,
         Err(error) => {
             return crate::error::ApiError::internal("serialize_payload")
@@ -197,11 +188,19 @@ pub(crate) fn validated_json_response_ignoring_fields(
                 .into_response()
         }
     };
-    let etag = crate::weak_etag(&bytes);
+    let etag = crate::weak_etag(&etag_bytes);
     if etag_matches_headers(headers, &etag) {
         return not_modified(&etag);
     }
-    let mut response = json_bytes(bytes);
+    let body_bytes = match serde_json::to_vec(payload) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            return crate::error::ApiError::internal("serialize_payload")
+                .with_message(error.to_string())
+                .into_response()
+        }
+    };
+    let mut response = json_bytes(body_bytes);
     insert_validator_headers(&mut response, &etag);
     response
 }

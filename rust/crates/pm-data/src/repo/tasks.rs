@@ -29,6 +29,12 @@ impl DecodeRow for TaskCreditRow {
     }
 }
 
+pub type TaskCatalogueRows = (
+    Vec<TaskSummaryRecord>,
+    BTreeMap<String, Vec<NodeSummaryRecord>>,
+    BTreeMap<String, Vec<TaskFailureClassRecord>>,
+);
+
 #[async_trait]
 pub trait TaskRepository: Send + Sync {
     async fn task_summaries(
@@ -36,6 +42,14 @@ pub trait TaskRepository: Send + Sync {
         now: f64,
         filter: &TaskListFilter,
     ) -> Result<Vec<TaskSummaryRecord>, DataError>;
+    async fn task_switcher(&self, now: f64) -> Result<Vec<(String, String)>, DataError> {
+        Ok(self
+            .task_summaries(now, &TaskListFilter::default())
+            .await?
+            .into_iter()
+            .map(|task| (task.task_id, task.module_name))
+            .collect())
+    }
     async fn get_task(&self, task_id: &str) -> Result<Option<TaskRecord>, DataError>;
     async fn task_failure_history(
         &self,
@@ -47,20 +61,44 @@ pub trait TaskRepository: Send + Sync {
         &self,
         now: f64,
         filter: &TaskListFilter,
-    ) -> Result<
-        (
-            Vec<TaskSummaryRecord>,
-            BTreeMap<String, Vec<NodeSummaryRecord>>,
-            BTreeMap<String, Vec<TaskFailureClassRecord>>,
-        ),
-        DataError,
-    >;
+    ) -> Result<TaskCatalogueRows, DataError>;
+
+    /// For filters determined entirely by task columns. Keep the legacy task_id order.
+    async fn task_catalogue_page(
+        &self,
+        now: f64,
+        filter: &TaskListFilter,
+        status: Option<&str>,
+        offset: i64,
+        limit: i64,
+    ) -> Result<(TaskCatalogueRows, i64), DataError> {
+        let (mut tasks, nodes, failures) = self.task_catalogue(now, filter).await?;
+        tasks.retain(|t| status.is_none_or(|s| t.status == s));
+        let total = tasks.len() as i64;
+        let page = tasks
+            .into_iter()
+            .skip(offset as usize)
+            .take(limit as usize)
+            .collect();
+        Ok(((page, nodes, failures), total))
+    }
 
     async fn list_task_nodes(
         &self,
         task_id: &str,
         now: f64,
     ) -> Result<Vec<NodeSummaryRecord>, DataError>;
+
+    /// Compact selector rows. Only identity, version, status, pause and lease fields are used.
+    async fn editor_nodes(
+        &self,
+        task_id: &str,
+        now: f64,
+    ) -> Result<Vec<NodeSummaryRecord>, DataError> {
+        let mut rows = self.list_task_nodes(task_id, now).await?;
+        rows.retain(|n| n.status != "PRUNED");
+        Ok(rows)
+    }
 
     /// The second field is absent when current-version failures were not read.
     async fn list_workbench_nodes(
@@ -153,6 +191,15 @@ pub trait TaskRepository: Send + Sync {
 
 #[async_trait]
 impl TaskRepository for PgRepositories {
+    async fn task_switcher(&self, _now: f64) -> Result<Vec<(String, String)>, DataError> {
+        // Same scope and ordering as the unfiltered catalogue, without node aggregates.
+        Ok(
+            sqlx::query_as("SELECT task_id, module_name FROM tasks ORDER BY task_id")
+                .fetch_all(self.pool.pool())
+                .await?,
+        )
+    }
+
     async fn task_summaries(
         &self,
         now: f64,
@@ -167,19 +214,41 @@ impl TaskRepository for PgRepositories {
         &self,
         now: f64,
         filter: &TaskListFilter,
-    ) -> Result<
-        (
-            Vec<TaskSummaryRecord>,
-            BTreeMap<String, Vec<NodeSummaryRecord>>,
-            BTreeMap<String, Vec<TaskFailureClassRecord>>,
-        ),
-        DataError,
-    > {
+    ) -> Result<TaskCatalogueRows, DataError> {
         let mut tx = self.pool.begin_read_only().await?;
         let tasks = summaries(&mut tx, now, filter).await?;
         let (nodes, failures) = task_details(&mut tx, now, &tasks, TaskDetails::Catalogue).await?;
         tx.commit().await?;
         Ok((tasks, nodes, failures))
+    }
+    async fn task_catalogue_page(
+        &self,
+        now: f64,
+        filter: &TaskListFilter,
+        status: Option<&str>,
+        offset: i64,
+        limit: i64,
+    ) -> Result<(TaskCatalogueRows, i64), DataError> {
+        let mut tx = self.pool.begin_read_only().await?;
+        // Count even on an empty/out-of-range page, in the same snapshot as all details.
+        let total = sqlx::query_scalar(CATALOG_COUNT)
+            .bind(&filter.managed_member)
+            .bind(status)
+            .fetch_one(&mut *tx)
+            .await?;
+        let tasks = run_summaries(
+            &mut tx,
+            sqlx::query(SUMMARIES)
+                .bind(&filter.managed_member)
+                .bind(status)
+                .bind(now)
+                .bind(limit)
+                .bind(offset),
+        )
+        .await?;
+        let (nodes, failures) = task_details(&mut tx, now, &tasks, TaskDetails::Catalogue).await?;
+        tx.commit().await?;
+        Ok(((tasks, nodes, failures), total))
     }
     async fn task_failure_history(
         &self,
@@ -411,6 +480,41 @@ impl TaskRepository for PgRepositories {
         })
     }
 
+    async fn editor_nodes(
+        &self,
+        task_id: &str,
+        now: f64,
+    ) -> Result<Vec<NodeSummaryRecord>, DataError> {
+        // The selectors never consume proof text, imports, edges or failure history.
+        // Preserve the same effective lease status and ordering as the full overview.
+        let mut tx = self.pool.begin_read_only().await?;
+        let rows = sqlx::query(
+            "SELECT node_id, version, dispatch_paused, claimed_by, lease_epoch, lease_expires_at,
+                    CASE WHEN status = 'LEASED' AND lease_expires_at <= $2 THEN 'OPEN'
+                         ELSE status END AS status
+             FROM nodes WHERE task_id = $1 AND status != 'PRUNED' ORDER BY seq",
+        )
+        .bind(task_id)
+        .bind(now)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        rows.iter()
+            .map(|row| {
+                Ok(NodeSummaryRecord {
+                    node_id: row.try_get("node_id")?,
+                    status: row.try_get("status")?,
+                    version: row.try_get("version")?,
+                    dispatch_paused: row.try_get::<i32, _>("dispatch_paused")? != 0,
+                    claimed_by: row.try_get("claimed_by")?,
+                    lease_epoch: row.try_get("lease_epoch")?,
+                    lease_expires_at: row.try_get("lease_expires_at")?,
+                    ..Default::default()
+                })
+            })
+            .collect()
+    }
+
     async fn task_exists(&self, task_id: &str) -> Result<bool, DataError> {
         let mut tx = self.pool.begin_read_only().await?;
         let exists = sqlx::query("SELECT 1 FROM tasks WHERE task_id=$1")
@@ -446,7 +550,16 @@ pub(super) async fn summaries(
     now: f64,
     filter: &TaskListFilter,
 ) -> Result<Vec<TaskSummaryRecord>, DataError> {
-    run_summaries(db, now, filter, SUMMARIES).await
+    run_summaries(
+        db,
+        sqlx::query(SUMMARIES)
+            .bind(&filter.managed_member)
+            .bind(None::<&str>)
+            .bind(now)
+            .bind(None::<i64>)
+            .bind(0_i64),
+    )
+    .await
 }
 
 /// Fast summary query for `/api/cluster/live` which does not expose
@@ -456,16 +569,13 @@ pub(super) async fn summaries_for_live(
     db: &mut PgConnection,
     now: f64,
 ) -> Result<Vec<TaskSummaryRecord>, DataError> {
-    run_summaries(db, now, &TaskListFilter::default(), SUMMARIES_LIVE).await
+    run_summaries(db, sqlx::query(SUMMARIES_LIVE).bind(now).bind(None::<&str>)).await
 }
 
 async fn run_summaries(
     db: &mut PgConnection,
-    now: f64,
-    filter: &TaskListFilter,
-    sql: &str,
+    query: Query<'_, Postgres, PgArguments>,
 ) -> Result<Vec<TaskSummaryRecord>, DataError> {
-    let query = sqlx::query(sql).bind(now).bind(&filter.managed_member);
     let rows = query.fetch_all(db).await.map_err(|e| match &e {
         sqlx::Error::Database(db) if matches!(db.code().as_deref(), Some("22P02" | "22023")) => {
             // Corrupt task JSON (tags / co_planners) reaches workbench and the
@@ -536,7 +646,7 @@ pub(super) async fn task_details(
 
 pub(super) const TASK: &str = "
 SELECT task_id, module_name, status, backend, owner_planner, co_planners, priority, tags,
-    dispatch_enabled, pause_reason, frozen_statement, imports, merged_source, merge_mode,
+    dispatch_enabled, pause_reason, frozen_statement, imports, merged_source, merge_mode, single_file_recovery,
     merged_manifest_json, merge_error, merge_version, allowed_imports, trusted_module_versions,
     shared_prelude, overlay_pins
 FROM tasks
@@ -588,21 +698,33 @@ ORDER BY n.task_id, n.seq";
 // nodes_active_summary (Index-Only Scan, preserving HOT updates on lease_expires_at).
 // Latest activity across task_notes, contribution_sessions, and external_verification_jobs
 // uses per-task LATERAL single-row Index-Only probes instead of full history scans.
-const SUMMARIES: &str = "
-WITH expired_leases AS MATERIALIZED (
-    SELECT node_id
-    FROM nodes
-    WHERE status = 'LEASED' AND lease_expires_at <= $1
-), matched_tasks AS MATERIALIZED (
-    SELECT t.task_id, t.module_name, t.status, t.backend, t.owner_planner, t.co_planners,
-        t.priority, t.tags, t.dispatch_enabled, t.pause_reason
-    FROM tasks t
-    WHERE $2::text IS NULL OR t.owner_planner IS NULL OR t.owner_planner = $2 OR EXISTS (
+// Use one visibility predicate for counts, legacy reads and paged reads.
+macro_rules! catalog_scope {
+    () => {
+        "
+    WHERE ($1::text IS NULL OR t.owner_planner IS NULL OR t.owner_planner = $1 OR EXISTS (
         SELECT 1 FROM jsonb_array_elements_text(
             CASE WHEN jsonb_typeof(pm_json_extract_jsonb(t.co_planners, '$')) = 'array'
                  THEN pm_json_extract_jsonb(t.co_planners, '$')
                  ELSE '[]'::jsonb END
-        ) AS planner WHERE planner = $2)
+        ) AS planner WHERE planner = $1))
+    AND ($2::text IS NULL OR t.status = $2)"
+    };
+}
+
+const CATALOG_COUNT: &str = concat!("SELECT count(*) FROM tasks t", catalog_scope!());
+
+const SUMMARIES: &str = concat!("
+WITH expired_leases AS MATERIALIZED (
+    SELECT node_id
+    FROM nodes
+    WHERE status = 'LEASED' AND lease_expires_at <= $3
+), matched_tasks AS MATERIALIZED (
+    SELECT t.task_id, t.module_name, t.status, t.backend, t.owner_planner, t.co_planners,
+        t.priority, t.tags, t.dispatch_enabled, t.pause_reason
+    FROM tasks t
+", catalog_scope!(), "
+    ORDER BY t.task_id LIMIT $4 OFFSET $5
 ), active AS MATERIALIZED (
     SELECT n.task_id, n.node_id, n.parent_node_id, n.dispatch_paused,
         CASE WHEN n.status = 'LEASED' AND e.node_id IS NOT NULL THEN 'OPEN' ELSE n.status END AS status
@@ -675,7 +797,7 @@ LEFT JOIN LATERAL (
     ORDER BY j.updated_at DESC
     LIMIT 1
 ) jobs ON TRUE
-ORDER BY listed.task_id";
+ORDER BY listed.task_id");
 
 const SUMMARIES_LIVE: &str = "
 WITH expired_leases AS MATERIALIZED (

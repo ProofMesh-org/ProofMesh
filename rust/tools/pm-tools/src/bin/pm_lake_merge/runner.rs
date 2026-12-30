@@ -82,7 +82,8 @@ impl ProjectVerifier for RealProjectVerifier<'_> {
         project_dir: &Path,
         build_dir: &Path,
     ) -> Result<VerifyOutcome, String> {
-        verify_exported_project(project_dir, build_dir, self.opts)
+        let baseline = self.opts.resolve_lean_path(project_dir)?;
+        verify_exported_project(project_dir, build_dir, self.opts, &baseline)
     }
 }
 

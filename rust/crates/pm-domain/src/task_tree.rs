@@ -6,6 +6,7 @@ use std::collections::HashSet;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TaskTreeQuery {
     Overview { include_context: bool },
+    Editor,
     Nodes(TreePageQuery),
     Path { node_id: String, limit: i64 },
 }
@@ -34,6 +35,7 @@ impl TaskTreeQuery {
     pub fn overview(pairs: &[(String, String)]) -> Result<Self, DomainError> {
         let include_context = match pairs {
             [] => false,
+            [(key, value)] if key == "view" && value == "editor" => return Ok(Self::Editor),
             [(key, value)] if key == "include_context" && matches!(value.as_str(), "0" | "1") => {
                 value == "1"
             }

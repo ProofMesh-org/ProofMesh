@@ -63,10 +63,10 @@ pub(super) fn payload_requires_mathlib(payload: &VerifierLeanPayload) -> bool {
     })
 }
 
-pub(super) fn write_same_host_lean_plan_sync(
+pub(super) fn encode_same_host_lean_plan(
     cfg: &SameHostPlanConfig,
     payload: &VerifierLeanPayload,
-) -> Result<PathBuf, DomainError> {
+) -> Result<Vec<u8>, DomainError> {
     if !is_safe_abs_path(&cfg.plans_dir) {
         return Err(DomainError::Internal(
             "invalid same-host plans directory".into(),
@@ -108,6 +108,14 @@ pub(super) fn write_same_host_lean_plan_sync(
         )));
     }
 
+    Ok(bytes)
+}
+
+pub(super) fn write_same_host_lean_plan_sync(
+    cfg: &SameHostPlanConfig,
+    payload: &VerifierLeanPayload,
+) -> Result<PathBuf, DomainError> {
+    let bytes = encode_same_host_lean_plan(cfg, payload)?;
     let final_path = same_host_plan_path(&cfg.plans_dir, &payload.request.request_id);
     let file_name = final_path
         .file_name()
