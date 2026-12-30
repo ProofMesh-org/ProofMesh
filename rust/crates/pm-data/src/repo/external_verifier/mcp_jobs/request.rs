@@ -12,6 +12,7 @@ async fn begin_request_update<'a>(
     request_id: &str,
     now: f64,
 ) -> Result<(sqlx::Transaction<'a, sqlx::Postgres>, f64), DataError> {
+    let started = std::time::Instant::now();
     let mut tx = repo.pool.begin_read_write().await?;
     // Preparing an inline plan retains the placeholder. Its fallback may
     // transition directly to an acknowledged request via plan replacement.
@@ -34,7 +35,7 @@ async fn begin_request_update<'a>(
             .bind(job_id)
             .fetch_optional(&mut *tx)
             .await?;
-        let checked_at = lease_now(&mut tx, now).await?;
+        let checked_at = lease_now(&mut tx, now + started.elapsed().as_secs_f64()).await?;
         return Ok((tx, checked_at));
     };
     lock_claim_gates(&mut tx, &member, &agent, true).await?;
@@ -49,7 +50,7 @@ async fn begin_request_update<'a>(
 
     // Only eligibility uses the post-lock clock. A recovered acknowledgement
     // still credits the original submission (j.created_at), never the probe.
-    let checked_at = lease_now(&mut tx, now).await?;
+    let checked_at = lease_now(&mut tx, now + started.elapsed().as_secs_f64()).await?;
     sqlx::query(
         "WITH credited AS (
             UPDATE nodes n

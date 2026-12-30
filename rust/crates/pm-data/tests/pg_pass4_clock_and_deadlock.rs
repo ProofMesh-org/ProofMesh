@@ -645,7 +645,7 @@ async fn replan_recovery_window_and_single_resend_use_primary_clock() -> TestRes
     assert_eq!(expired.status, "DONE");
     assert!((expire_before..=f.now().await).contains(&expired.updated_at));
     let run_duration_ms: i64 = sqlx::query_scalar(
-        "SELECT duration_ms FROM verifications WHERE node_id = 'n' ORDER BY id DESC LIMIT 1",
+        "SELECT duration_ms FROM verifications WHERE node_id = 'n' ORDER BY run_id DESC LIMIT 1",
     )
     .fetch_one(f.pool.pool())
     .await?;
