@@ -2,7 +2,7 @@ use super::cache::{
     compute_env_fingerprint, is_verifiable_baseline_sha256, CacheConfig, OleanCache,
 };
 use super::diagnostics::classify_compile_failure;
-use super::mem_gate::{MemoryProbe, SystemMemoryProbe};
+use super::mem_gate::SystemMemoryProbe;
 use super::sandbox::{build_lean_command, SandboxConfig, ENV_AUTH_TOKEN, ENV_RECEIPT_KEY};
 use super::scheduler::{run_dag_scheduler, SchedulerInput};
 use pm_domain::{
@@ -70,6 +70,62 @@ pub struct VerifyOptions {
     pub sandbox: SandboxConfig,
     pub cache: Option<CacheConfig>,
     pub min_free_memory_mb: u64,
+}
+
+/// One ordered search path per build, shared by the sandbox, Lean and cache.
+/// A daemon resolves the configured aliases anew for the next task.
+pub struct ResolvedLeanPath {
+    dirs: Vec<PathBuf>,
+    cacheable: bool,
+}
+
+impl VerifyOptions {
+    pub fn resolve_lean_path(&self, project_dir: &Path) -> Result<ResolvedLeanPath, String> {
+        let mut dirs = Vec::new();
+        let mut cacheable = true;
+        for entry in std::env::split_paths(&self.base_lean_path) {
+            if entry.as_os_str().is_empty() {
+                continue;
+            }
+            // Lean runs with project_dir as its working directory.
+            let path = project_dir.join(entry);
+            match fs::canonicalize(&path) {
+                Ok(dir) if dir.is_dir() => dirs.push(dir),
+                Ok(_) => {
+                    return Err(format!(
+                        "LEAN_PATH entry {} is not a directory",
+                        path.display()
+                    ))
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    // Lake may include unbuilt packages. Preserve cold builds without
+                    // passing a path that could appear after fingerprinting.
+                    cacheable = false;
+                    eprintln!("[pm-lake-merge] warning: ignoring missing LEAN_PATH entry {} and disabling caching", path.display());
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "canonicalize LEAN_PATH entry {}: {e}",
+                        path.display()
+                    ))
+                }
+            }
+        }
+        Ok(ResolvedLeanPath { dirs, cacheable })
+    }
+}
+
+impl ResolvedLeanPath {
+    pub fn joined(&self, build_dir: Option<&Path>) -> Result<String, String> {
+        std::env::join_paths(
+            build_dir
+                .into_iter()
+                .chain(self.dirs.iter().map(PathBuf::as_path)),
+        )
+        .map_err(|e| format!("cannot encode resolved LEAN_PATH: {e}"))?
+        .into_string()
+        .map_err(|_| "resolved LEAN_PATH is not valid UTF-8".into())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -324,6 +380,41 @@ fn verify_manifest_files_on_disk(
     Ok(())
 }
 
+/// Always acquire before any cache lock, including for uncached writers.
+/// Lock the directory inode itself on Unix so aliases contend and a writable
+/// sandbox cannot unlink a lock file. Closing the handle releases the lock.
+fn lock_build_dir(dir: &Path) -> Result<File, String> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let file =
+            File::open(dir).map_err(|e| format!("open --build-dir {}: {e}", dir.display()))?;
+        // SAFETY: file owns this descriptor until the build guard is dropped.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::WouldBlock {
+                return Err(format!(
+                    "--build-dir {} is already in use; retry or choose another directory",
+                    dir.display()
+                ));
+            }
+            return Err(format!("lock --build-dir {}: {err}", dir.display()));
+        }
+        Ok(file)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(0)
+            .open(dir.join(".pm-lake-merge.lock"))
+            .map_err(|e| format!("cannot exclusively lock --build-dir {}: {e}", dir.display()))
+    }
+}
+
 /// Verifies every file on disk matches `manifest.json`, compiles the full
 /// module DAG in parallel topological order with `-DautoImplicit=false` inside
 /// the configured sandbox (with `build_dir` strictly outside `project_dir` so
@@ -333,20 +424,12 @@ pub fn verify_exported_project(
     project_dir: &Path,
     build_dir: &Path,
     opts: &VerifyOptions,
-) -> Result<VerifyOutcome, String> {
-    verify_exported_project_with_probe(project_dir, build_dir, opts, SystemMemoryProbe)
-}
-
-pub fn verify_exported_project_with_probe<P: MemoryProbe + 'static>(
-    project_dir: &Path,
-    build_dir: &Path,
-    opts: &VerifyOptions,
-    probe: P,
+    baseline: &ResolvedLeanPath,
 ) -> Result<VerifyOutcome, String> {
     let started = Instant::now();
     let project_canon = fs::canonicalize(project_dir)
         .map_err(|e| format!("canonicalize project_dir {}: {e}", project_dir.display()))?;
-    fs::create_dir_all(build_dir.join(TASK_PACKAGE_NAME))
+    fs::create_dir_all(build_dir)
         .map_err(|e| format!("create build dir {}: {e}", build_dir.display()))?;
     let build_canon = fs::canonicalize(build_dir)
         .map_err(|e| format!("canonicalize build_dir {}: {e}", build_dir.display()))?;
@@ -356,21 +439,26 @@ pub fn verify_exported_project_with_probe<P: MemoryProbe + 'static>(
                 .into(),
         );
     }
-    let effective_lean_path = if opts.base_lean_path.trim().is_empty() {
-        build_canon.display().to_string()
-    } else {
-        #[cfg(windows)]
-        const SEP: &str = ";";
-        #[cfg(not(windows))]
-        const SEP: &str = ":";
-        format!(
-            "{}{SEP}{}",
-            build_canon.display(),
-            opts.base_lean_path.trim()
-        )
+    let _build_lock = lock_build_dir(&build_canon)?;
+    fs::create_dir_all(build_canon.join(TASK_PACKAGE_NAME))
+        .map_err(|e| format!("create package dir in {}: {e}", build_canon.display()))?;
+    let effective_lean_path = baseline.joined(Some(&build_canon))?;
+    let fingerprint = || {
+        let version = probe_lean_version(
+            &opts.sandbox,
+            &opts.lean_bin,
+            &effective_lean_path,
+            &project_canon,
+            &build_canon,
+        )?;
+        compute_env_fingerprint(&opts.lean_bin, &version, &baseline.dirs)
     };
 
-    let (olean_cache, env_fingerprint_sha256) = match &opts.cache {
+    let (olean_cache, env_fingerprint_sha256) = match opts
+        .cache
+        .as_ref()
+        .filter(|_| baseline.cacheable)
+    {
         Some(cfg) => {
             if !is_verifiable_baseline_sha256(&opts.baseline_manifest_sha256) {
                 eprintln!(
@@ -379,15 +467,7 @@ pub fn verify_exported_project_with_probe<P: MemoryProbe + 'static>(
                 (None, String::new())
             } else {
                 let opened = OleanCache::open_checked(cfg.clone(), &project_canon, &build_canon)?;
-                match probe_lean_version(
-                    &opts.sandbox,
-                    &opts.lean_bin,
-                    &effective_lean_path,
-                    &project_canon,
-                    &build_canon,
-                )
-                .and_then(|ver| compute_env_fingerprint(&opts.lean_bin, &ver, &opts.base_lean_path))
-                {
+                match fingerprint() {
                     Ok(fp) => (Some(Arc::new(opened)), fp),
                     Err(reason) => {
                         eprintln!(
@@ -448,6 +528,7 @@ pub fn verify_exported_project_with_probe<P: MemoryProbe + 'static>(
     let target_name = manifest.target.clone();
     let project_dir_for_compile = project_canon.clone();
     let build_dir_for_compile = build_canon.clone();
+    let path_for_compile = effective_lean_path.clone();
     let mut sandbox = opts.sandbox.clone();
     if let Some(ref cache) = olean_cache {
         let cache_mask =
@@ -464,22 +545,29 @@ pub fn verify_exported_project_with_probe<P: MemoryProbe + 'static>(
             task_id: manifest.task_id.clone(),
             modules: dag.modules,
             src_hashes,
-            build_dir: build_canon,
+            build_dir: build_canon.clone(),
             toolchain: opts.toolchain.clone(),
             baseline_manifest_sha256: opts.baseline_manifest_sha256.clone(),
-            env_fingerprint_sha256,
+            env_fingerprint_sha256: env_fingerprint_sha256.clone(),
             lean_args: LEAN_COMPILE_FLAGS.iter().map(|s| (*s).to_owned()).collect(),
             jobs: opts.jobs,
             memory_mb: opts.memory_mb,
             min_free_memory_mb: opts.min_free_memory_mb,
-            olean_cache,
+            olean_cache: olean_cache.clone(),
         },
-        probe,
+        SystemMemoryProbe,
+        || {
+            verify_manifest_files_on_disk(&project_canon, &manifest)?;
+            if olean_cache.is_some() && fingerprint()? != env_fingerprint_sha256 {
+                return Err("Lean compilation environment changed during build; refusing cache publication and verification, retry with a stable baseline".into());
+            }
+            Ok(())
+        },
         move |m| {
             compile_one_module(
                 &sandbox,
                 &lean_bin,
-                &effective_lean_path,
+                &path_for_compile,
                 &project_dir_for_compile,
                 &build_dir_for_compile,
                 m,
@@ -490,9 +578,6 @@ pub fn verify_exported_project_with_probe<P: MemoryProbe + 'static>(
             )
         },
     )?;
-
-    // Defense-in-depth post-compile integrity re-check of source files on disk.
-    verify_manifest_files_on_disk(&project_canon, &manifest)?;
 
     let elapsed_ms = started.elapsed().as_millis() as u64;
     let (outcome, failure_class, axioms, detail) =

@@ -159,6 +159,7 @@ fn dag_cache_cold_warm_partial_invalidation_and_audit_always_fresh() {
             olean_cache: Some(Arc::clone(&cache)),
         },
         MockProbe(Arc::clone(&plenty_ram)),
+        || Ok(()),
         move |m| fake_compile(&b1, &s1, &i1, m),
     )
     .unwrap();
@@ -194,6 +195,7 @@ fn dag_cache_cold_warm_partial_invalidation_and_audit_always_fresh() {
             olean_cache: Some(Arc::clone(&cache)),
         },
         MockProbe(Arc::clone(&plenty_ram)),
+        || Ok(()),
         move |m| fake_compile(&b2, &s2, &i2, m),
     )
     .unwrap();
@@ -233,6 +235,7 @@ fn dag_cache_cold_warm_partial_invalidation_and_audit_always_fresh() {
             olean_cache: Some(Arc::clone(&cache)),
         },
         MockProbe(Arc::clone(&plenty_ram)),
+        || Ok(()),
         move |m| fake_compile(&b3, &s3, &i3, m),
     )
     .unwrap();
@@ -271,6 +274,7 @@ fn dag_cache_cold_warm_partial_invalidation_and_audit_always_fresh() {
             olean_cache: Some(Arc::clone(&cache)),
         },
         MockProbe(plenty_ram),
+        || Ok(()),
         move |m| fake_compile(&b4, &s4, &i4, m),
     )
     .unwrap();
@@ -326,6 +330,7 @@ fn dag_memory_gate_caps_concurrency_under_pressure_without_deadlocking() {
             olean_cache: None,
         },
         MockProbe(Arc::new(AtomicU64::new(13 * 1024))),
+        || Ok(()),
         move |m| {
             let cur = active_c.fetch_add(1, Ordering::SeqCst) + 1;
             peak_c.fetch_max(cur, Ordering::SeqCst);
@@ -368,6 +373,7 @@ fn dag_memory_gate_caps_concurrency_under_pressure_without_deadlocking() {
             olean_cache: None,
         },
         MockProbe(Arc::new(AtomicU64::new(64 * 1024))),
+        || Ok(()),
         move |m| {
             let cur = active2_c.fetch_add(1, Ordering::SeqCst) + 1;
             peak2_c.fetch_max(cur, Ordering::SeqCst);
@@ -560,6 +566,7 @@ fn dag_cache_invalidates_transitive_descendant_when_intermediate_olean_is_unchan
             olean_cache: Some(Arc::clone(&cache)),
         },
         MockProbe(Arc::clone(&plenty_ram)),
+        || Ok(()),
         move |m| compile_with_constant_n2(&b1_c, &s1, &i1, m),
     )
     .unwrap();
@@ -597,6 +604,7 @@ fn dag_cache_invalidates_transitive_descendant_when_intermediate_olean_is_unchan
             olean_cache: Some(Arc::clone(&cache)),
         },
         MockProbe(Arc::clone(&plenty_ram)),
+        || Ok(()),
         move |m| compile_with_constant_n2(&b2_c, &s2, &i2, m),
     )
     .unwrap();
@@ -635,6 +643,7 @@ fn dag_cache_invalidates_transitive_descendant_when_intermediate_olean_is_unchan
             olean_cache: Some(cache),
         },
         MockProbe(plenty_ram),
+        || Ok(()),
         move |m| compile_with_constant_n2(&b3_c, &s3, &i3, m),
     )
     .unwrap();
