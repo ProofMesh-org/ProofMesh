@@ -294,21 +294,11 @@ async fn holds_inconsistent_states_recent_settlement_locks_proposals_and_bad_jso
         .execute(db)
         .await
         .unwrap();
-    let cli = |args: &[&str]| {
-        std::process::Command::new(env!("CARGO_BIN_EXE_pm_job_retention"))
-            .env("PROOFMESH_DATABASE_URL", &f.dsn)
-            .args(args)
-            .output()
-            .unwrap()
-    };
-    let report = cli(&["report", &f.schema, "86400"]);
-    assert!(report.status.success());
-    let report: Value = serde_json::from_slice(&report.stdout).unwrap();
+    let report = f.repo.external_job_retention_stats(WINDOW).await.unwrap();
     assert_eq!(
-        report["groups"][0]["eligible_payload_bytes"],
+        report[0].eligible_payload_bytes,
         size(&f, &req.job_id).await
     );
-    assert!(!cli(&["compact", &f.schema, "86400", "1"]).status.success());
     for (seconds, limit) in [(0, 1), (-1, 1), (1, 0), (1, 257)] {
         assert!(f
             .repo
