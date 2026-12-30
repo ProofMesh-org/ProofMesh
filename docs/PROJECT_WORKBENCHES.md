@@ -147,7 +147,7 @@ cargo test --locked --manifest-path rust/Cargo.toml -p pm-host --test project_wo
 SH
 ```
 
-- [PG 集成测试](../rust/crates/pm-data/tests/pg_projects.rs) 从旧版 schema 升级并重跑迁移，检查全局调度、维护开关、并发认领、租约过期、清单更新期间的重放、复核退回，以及事件写入失败时交付与租约一起回滚。
+- [PG 集成测试](../rust/crates/pm-data/tests/pg_projects/main.rs) 从旧版 schema 升级并重跑迁移，检查全局调度、维护开关、并发认领、租约过期、清单更新期间的重放、复核退回，以及事件写入失败时交付与租约一起回滚。
 - [HTTP 黑盒样例](../rust/crates/pm-host/tests/project_workbenches.rs) 在 `alpha` 和 `beta` 分别绑定 [725](../rust/crates/pm-host/tests/fixtures/bench-725.json) 与 [Lean 4](../rust/crates/pm-host/tests/fixtures/bench-lean4.json) 清单。`Author` 在 `alpha` 认领 `probe`，725 升版并暂停后仍按 0.1.0 提交 `probe_report`。`Plan` 接受后引用回执中的 `delivery_id` 和 `version` 创建 `theorem`，并验证同一交付可扇出多个子工作、多来源合并工作可读回全部已接受来源。读 `/alpha/work/theorem` 应见 `OPEN`、`unverified` 和原始证据等级 `numerical`。暂停期间 `Ada` 可继续认领 Lean 任务。通过 `beta` 读取或引用同一交付均返回 404。
 
 ### 用新清单接入第三台
