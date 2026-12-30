@@ -75,10 +75,10 @@ async fn insert_node(pool: &PgPoolHandle, task: &str, node: &str, status: &str) 
 
 async fn set_scoring_mode(pool: &PgPoolHandle, json_value: &str) {
     sqlx::query(
-        "INSERT INTO runtime_settings(name, value, updated_by, updated_at)
-         VALUES ('scoring_mode', $1, 'admin', extract(epoch FROM clock_timestamp()))
+        "INSERT INTO runtime_settings(name, value, version)
+         VALUES ('scoring_mode', $1, 1)
          ON CONFLICT (name) DO UPDATE
-         SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = EXCLUDED.updated_at",
+         SET value = EXCLUDED.value, version = runtime_settings.version + 1",
     )
     .bind(json_value)
     .execute(pool.pool())
@@ -230,7 +230,7 @@ async fn pg_points_multi_leaf_settlement_shares_one_frozen_evidence_row() {
             children: vec![
                 ChildNodeSpec {
                     node_id: "child-a".into(),
-                    statement: "theorem child_a : True".into(),
+                    statement: "theorem child_a : 2 + 2 = 4".into(),
                     difficulty: "normal".into(),
                     ..Default::default()
                 },
@@ -276,7 +276,7 @@ async fn pg_points_multi_leaf_settlement_shares_one_frozen_evidence_row() {
         "siblings must be frozen once per parent/version"
     );
 
-    let expected_siblings = json!(["theorem child_a : True", "theorem child_b : 1 + 1 = 2"]);
+    let expected_siblings = json!(["theorem child_a : 2 + 2 = 4", "theorem child_b : 1 + 1 = 2"]);
     let mut proof_nodes = Vec::new();
     let mut decomp_sources = Vec::new();
     while let Some(claim) = repo.next_points_claim().await.unwrap() {
@@ -364,7 +364,7 @@ async fn pg_points_partial_auto_close_decomposition_enqueues_decomp_accepted() {
                 parent_imports: vec!["Mathlib".into()],
                 children: vec![ChildNodeSpec {
                     node_id: "kept-open".into(),
-                    statement: "theorem kept_open : True".into(),
+                    statement: "theorem kept_open : 2 + 2 = 4".into(),
                     difficulty: "normal".into(),
                     ..Default::default()
                 }],
@@ -383,6 +383,11 @@ async fn pg_points_partial_auto_close_decomposition_enqueues_decomp_accepted() {
         .await
         .unwrap();
     assert!(!settled.pending);
+    let result_json = settled.result_json.as_deref().unwrap_or("");
+    assert!(
+        result_json.contains("\"DECOMPOSED\""),
+        "expected DECOMPOSED job result, got {result_json}"
+    );
 
     let claim_types: Vec<String> = sqlx::query_scalar(
         "SELECT claim_type FROM points_claim_outbox WHERE node_id = 'root' ORDER BY event_id",
