@@ -579,10 +579,7 @@ mod gzip_and_limit_tests {
 
         // 3) Compressed body exceeding 16 MiB is rejected with TooLarge (413).
         let mut big_cl = headers.clone();
-        big_cl.insert(
-            header::CONTENT_LENGTH,
-            HeaderValue::from_static("17000000"),
-        );
+        big_cl.insert(header::CONTENT_LENGTH, HeaderValue::from_static("17000000"));
         let cl_err = read_bounded_request_body(
             &big_cl,
             Body::from(vec![0u8; 32]),

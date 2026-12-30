@@ -43,7 +43,13 @@ const MAX_MULTI_FILE_FRAGMENT_BYTES: usize = 4 * 1024 * 1024;
 /// modifiers (`private`, `protected`, `mutual`, `export`, standalone `scoped`,
 /// non-standalone global `instance`).
 pub fn check_scoped_fragment(code: &str, name: &str, allow_empty: bool) -> Result<(), DomainError> {
-    check_fragment_with_limit(code, name, allow_empty, ScopeMode::SingleFile, MAX_PROOF_BYTES)
+    check_fragment_with_limit(
+        code,
+        name,
+        allow_empty,
+        ScopeMode::SingleFile,
+        MAX_PROOF_BYTES,
+    )
 }
 
 /// Validate a stored Lean fragment rendered into its own isolated multi-file

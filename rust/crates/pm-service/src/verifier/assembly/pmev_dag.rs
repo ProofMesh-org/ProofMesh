@@ -541,10 +541,8 @@ pub fn strip_top_imports(
             break;
         }
 
-        if matches!(
-            trimmed.split_whitespace().next(),
-            Some("public" | "meta")
-        ) && trimmed.split_whitespace().nth(1) == Some("import")
+        if matches!(trimmed.split_whitespace().next(), Some("public" | "meta"))
+            && trimmed.split_whitespace().nth(1) == Some("import")
         {
             return Err(DomainError::BadRequest(format!(
                 "module {module_name}: Mode-M forbids `public import` / `meta import`"
@@ -561,10 +559,7 @@ pub fn strip_top_imports(
         }
 
         let clean_line = strip_inline_comments_on_line(trimmed)?;
-        let rest = clean_line
-            .strip_prefix("import")
-            .unwrap_or_default()
-            .trim();
+        let rest = clean_line.strip_prefix("import").unwrap_or_default().trim();
         if rest.is_empty() {
             return Err(DomainError::BadRequest(format!(
                 "module {module_name}: empty `import` statement"
@@ -687,9 +682,7 @@ fn analyze_top_level_declarations(visible: &str) -> (bool, Vec<String>) {
     let mut line_start = true;
     let mut pending_modifiers = false;
 
-    let is_ident_char = |c: char| {
-        c.is_alphanumeric() || matches!(c, '_' | '\'' | '.' | '!' | '?')
-    };
+    let is_ident_char = |c: char| c.is_alphanumeric() || matches!(c, '_' | '\'' | '.' | '!' | '?');
 
     while i < bytes.len() {
         let ch = visible[i..].chars().next().unwrap();
@@ -721,12 +714,13 @@ fn analyze_top_level_declarations(visible: &str) -> (bool, Vec<String>) {
                 i += ch_len;
                 continue;
             }
-            '@' if depth == 0 && (line_start || pending_modifiers) => {
-                if bytes.get(i + 1) == Some(&b'[') {
-                    pending_modifiers = true;
-                    i += 1;
-                    continue;
-                }
+            '@' if depth == 0
+                && (line_start || pending_modifiers)
+                && bytes.get(i + 1) == Some(&b'[') =>
+            {
+                pending_modifiers = true;
+                i += 1;
+                continue;
             }
             _ => {}
         }
@@ -748,7 +742,13 @@ fn analyze_top_level_declarations(visible: &str) -> (bool, Vec<String>) {
             if at_cmd_head {
                 if matches!(
                     word,
-                    "noncomputable" | "private" | "protected" | "scoped" | "local" | "partial" | "unsafe"
+                    "noncomputable"
+                        | "private"
+                        | "protected"
+                        | "scoped"
+                        | "local"
+                        | "partial"
+                        | "unsafe"
                 ) {
                     pending_modifiers = true;
                     continue;
@@ -832,7 +832,9 @@ fn analyze_top_level_declarations(visible: &str) -> (bool, Vec<String>) {
                         let ns_prefix: Vec<&str> = scopes
                             .iter()
                             .filter_map(|s| match s {
-                                ScopeEntry::Namespace(segs) => Some(segs.iter().map(String::as_str)),
+                                ScopeEntry::Namespace(segs) => {
+                                    Some(segs.iter().map(String::as_str))
+                                }
                                 ScopeEntry::Section(_) => None,
                             })
                             .flatten()
@@ -931,10 +933,7 @@ fn extract_signature_return_type(sig: &str) -> &str {
             '(' | '[' | '{' | '⦃' => depth += 1,
             ')' | ']' | '}' | '⦄' => depth = depth.saturating_sub(1),
             ':' if depth == 0 && !after_name[idx..].starts_with(":=") => {
-                return after_name[idx + 1..]
-                    .trim()
-                    .trim_matches(['(', ')'])
-                    .trim();
+                return after_name[idx + 1..].trim().trim_matches(['(', ')']).trim();
             }
             _ => {}
         }
@@ -1069,10 +1068,8 @@ pub fn package_pmev_dag_modules(
 
     let mut definitions_raw_bytes = 0usize;
     let mut definitions_stripped_bytes = 0usize;
-    let mut seen_constants: HashSet<String> = KERNEL_AXIOMS
-        .iter()
-        .map(|s| (*s).to_owned())
-        .collect();
+    let mut seen_constants: HashSet<String> =
+        KERNEL_AXIOMS.iter().map(|s| (*s).to_owned()).collect();
     let mut all_external_imports: BTreeSet<String> = task_effective_imports.clone();
     let mut staged: Vec<StagedModule> = Vec::with_capacity(raw_modules.len());
 
@@ -1096,10 +1093,7 @@ pub fn package_pmev_dag_modules(
         }
 
         let (has_def_decl, auto_theorems) = analyze_top_level_declarations(&visible);
-        let has_explicit_sigs = raw
-            .signatures
-            .as_ref()
-            .is_some_and(|list| !list.is_empty());
+        let has_explicit_sigs = raw.signatures.as_ref().is_some_and(|list| !list.is_empty());
         let role = match raw.role.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some("definitions") => PmevDagRole::Definitions,
             Some("proof") => PmevDagRole::Proof,
@@ -1124,8 +1118,11 @@ pub fn package_pmev_dag_modules(
                 )));
             }
             // Mode-M `definitions` lines must begin at column 0 (`def ...`).
-            stripped_code =
-                strip_lean_comments_and_blank_lines(&stripped_code, &format!("module {name}"), true)?;
+            stripped_code = strip_lean_comments_and_blank_lines(
+                &stripped_code,
+                &format!("module {name}"),
+                true,
+            )?;
             definitions_raw_bytes = definitions_raw_bytes.saturating_add(raw.code.len());
             definitions_stripped_bytes =
                 definitions_stripped_bytes.saturating_add(stripped_code.len());
@@ -1294,9 +1291,7 @@ pub fn package_pmev_dag_modules(
             "at most one module in `modules` may set `is_root: true`".into(),
         ));
     }
-    let sink_indices: Vec<usize> = (0..staged.len())
-        .filter(|&i| !has_dependent[i])
-        .collect();
+    let sink_indices: Vec<usize> = (0..staged.len()).filter(|&i| !has_dependent[i]).collect();
     let user_root_idx = if let Some(&root_idx) = explicit_roots.first() {
         root_idx
     } else if sink_indices.len() == 1 {
@@ -1384,7 +1379,9 @@ pub fn package_pmev_dag_modules(
                 staged[user_root_idx].module_name, ctx.node_id
             )));
         }
-        let sig = collapse_ws(&format!("theorem {SOUNDNESS_ANCHOR_THEOREM} : {full_pi_type}"));
+        let sig = collapse_ws(&format!(
+            "theorem {SOUNDNESS_ANCHOR_THEOREM} : {full_pi_type}"
+        ));
         validate_and_normalize_signature(&sig, SOUNDNESS_ANCHOR_MODULE)?;
         if let Err(bad_item) = check_mode_m_proof_text(&sig) {
             return Err(DomainError::BadRequest(format!(
@@ -1677,7 +1674,10 @@ mod tests {
         );
         // Every stripped source must be 100% free of whole-word `import`.
         for src in packaged.sources.values() {
-            assert!(!contains_whole_word_import(src), "unexpected import in {src:?}");
+            assert!(
+                !contains_whole_word_import(src),
+                "unexpected import in {src:?}"
+            );
         }
         // Anchor module binds directly to `42 + 0 = 42` via `by exact GrayWork.Root.main`.
         let anchor = packaged.manifest.modules.last().unwrap();
@@ -1716,8 +1716,14 @@ mod tests {
         assert_eq!(pack64.user_module_count, 64);
         assert_eq!(pack64.manifest.modules.len(), 65);
         for src in pack64.sources.values() {
-            assert!(!src.contains("--"), "line comment leaked into Mode-M source: {src:?}");
-            assert!(!src.contains("/-"), "block comment leaked into Mode-M source: {src:?}");
+            assert!(
+                !src.contains("--"),
+                "line comment leaked into Mode-M source: {src:?}"
+            );
+            assert!(
+                !src.contains("/-"),
+                "block comment leaked into Mode-M source: {src:?}"
+            );
         }
 
         // 2) [F-01]: `supplemental_proof_body` counts toward the 16 MiB user total budget.
@@ -1763,7 +1769,9 @@ mod tests {
         )
         .unwrap_err();
         assert!(
-            bad_def_err.to_string().starts_with(PMEV_MANIFEST_REJECTED_CODE),
+            bad_def_err
+                .to_string()
+                .starts_with(PMEV_MANIFEST_REJECTED_CODE),
             "expected manifest_rejected prefix, got {bad_def_err}"
         );
 
@@ -1785,7 +1793,8 @@ mod tests {
         assert!(prelude_err.to_string().contains("shared_prelude"));
 
         // 5) [F-06]: Implicit `{n : Nat}` / typeclass `[Add α]` parameters + `ctx.deps` bind cleanly without `@`.
-        let mut ctx_imp = sample_ctx("theorem target {α : Type} [Add α] {n : Nat} (x : α) : x + x = x + x");
+        let mut ctx_imp =
+            sample_ctx("theorem target {α : Type} [Add α] {n : Nat} (x : α) : x + x = x + x");
         ctx_imp.deps = vec![pm_domain::LeafDependencyStatement {
             node_id: "dep_1".into(),
             statement: "1 = 1".into(),

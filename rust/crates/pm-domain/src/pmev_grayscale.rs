@@ -126,10 +126,7 @@ impl VerifierChannel {
         }
     }
 
-    pub fn parse_optional(
-        raw: Option<&str>,
-        has_modules: bool,
-    ) -> Result<Self, DomainError> {
+    pub fn parse_optional(raw: Option<&str>, has_modules: bool) -> Result<Self, DomainError> {
         match (raw, has_modules) {
             (None, false) => Ok(Self::Default),
             (None, true) => Ok(Self::Pmev),
