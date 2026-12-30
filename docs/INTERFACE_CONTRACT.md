@@ -236,7 +236,18 @@ Planner 和管理员可用下面两组 `inspect_task` 参数查询容量。指�
   若还须保留其他直接分支，先调整 `keep_children`，此时不报替换总量。
 - 传入新拼接的 UTF-8 字节数后，`projection.stored_after_bytes` 等于已有用量减去可替换部分，再加目标声明、
   新拼接和辅助代码。`projected_bytes` 还包含新子节点声明的总字节数。未传的辅助代码和新声明按 0 算。
-  `fits_single_file_budget` 只比较该值和单文件限额。预览不验证新依赖、授权或 Lean，不预留空间，也不触发重规划。
+  `fits_single_file_budget` 只比较该值和单文件限额。`replan_budget_allowed` 表示按本次投影能否通过重规划容量检查。
+  预览不验证新依赖、授权或 Lean，不预留空间，也不触发重规划。
+
+Lean 重规划以实际片段用量为准。当前用量不超过 2,097,152 B 时，预计用量也必须在此限额内。
+已经超限时，每次重规划必须严格减少字节数。例如 2,200,000 → 2,140,000 → 2,080,000 B 可分两步执行。
+等量或增量替换会返回 `REPLAN_SOURCE_BUDGET_EXCEEDED`，附 `current_bytes`、`projected_bytes`、`limit_bytes`。
+预检、作业预留和写入都会复核，写入时在任务锁内重新计算。重置节点也须满足该规则。
+结构化重规划成功后可查看 `replan_budget`。新建的 OPEN 节点声明计入本次投影，尚未计入已存片段。
+
+超限任务执行重规划后，`merge_capacity.single_file_recovery=true`，暂停自动切换到多文件核验。
+片段用量回到限额内后即可按正常预算继续重规划。最终单文件仍须满足 UTF-8 源码上限并通过完整核验，
+成功后才退出恢复状态。
 
 ### 3.2 旧 MCP 工具别名退役（#1195）
 

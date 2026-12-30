@@ -135,6 +135,7 @@ mod proof;
 mod queue;
 mod records;
 pub mod reflector;
+mod replan_budget;
 pub mod runtime_meta;
 pub use account::*;
 pub use checkpoint::*;
@@ -147,6 +148,7 @@ pub use projects::is_valid_protocol_identifier;
 pub use proof::*;
 pub use queue::*;
 pub use records::*;
+pub use replan_budget::*;
 pub use runtime_meta::*;
 
 #[cfg(test)]

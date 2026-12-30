@@ -72,7 +72,7 @@ pub(super) fn merge_capacity(
         WARN_AT.. => Some("near_limit"),
         _ => None,
     };
-    let effective_merge_mode = if estimated > LIMIT {
+    let effective_merge_mode = if estimated > LIMIT && !bundle.single_file_recovery {
         pm_domain::MERGE_MODE_MULTI_FILE
     } else {
         pm_domain::MERGE_MODE_SINGLE_FILE
@@ -85,8 +85,9 @@ pub(super) fn merge_capacity(
         "unfinished_nodes": unfinished,
         "warning": warning,
         "estimate_only": true,
-        "multi_file_fallback": true,
+        "multi_file_fallback": !bundle.single_file_recovery,
+        "single_file_recovery": bundle.single_file_recovery,
         "effective_merge_mode": effective_merge_mode,
-        "uncertainty": "Future proofs are excluded. Formatting, normalization and replanning can change the size. Tasks exceeding 2 MiB automatically switch to multi-file Lake verification."
+        "uncertainty": "Future proofs are excluded. Formatting, normalization and replanning can change the size. Single-file recovery requires stored fragments and final source to fit 2 MiB."
     })
 }

@@ -33,11 +33,8 @@ pub trait ExternalVerifierRepository: Send + Sync {
         shared_child_ids: &[String],
     ) -> Result<Option<DecompositionVerificationContext>, DataError>;
 
-    async fn preflight_replan(
-        &self,
-        _req: &ReplanPreflightRequest,
-    ) -> Result<Vec<String>, DataError> {
-        Ok(Vec::new())
+    async fn preflight_replan(&self, _req: &ReplanPreflightRequest) -> Result<(), DataError> {
+        Ok(())
     }
 
     /// Resolve the current attempt after the original implicit job has failed
@@ -293,11 +290,11 @@ impl ExternalVerifierRepository for PgRepositories {
         helpers::load_decomposition_verification_context(self, node_id, shared_child_ids).await
     }
 
-    async fn preflight_replan(
-        &self,
-        req: &ReplanPreflightRequest,
-    ) -> Result<Vec<String>, DataError> {
-        super::planner::replanning::dag::preflight_replan_structure(self, req).await
+    async fn preflight_replan(&self, req: &ReplanPreflightRequest) -> Result<(), DataError> {
+        let mut tx = self.pool.begin_read_only().await?;
+        super::planner::replanning::dag::preflight_replan_structure(&mut tx, req).await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     async fn find_external_job_by_key(

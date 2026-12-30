@@ -42,17 +42,20 @@ pub(super) async fn reopen_task(
     tx: &mut sqlx::PgConnection,
     task_id: &str,
     ready_for_merge: bool,
+    recovering: bool,
 ) -> Result<(), DomainError> {
     sqlx::query(
         "UPDATE tasks
          SET status = CASE WHEN status IN ('MERGE_FAILED', 'MERGED', 'PREFLIGHT_PASSED', 'GOLDBACH_PROVED')
                            THEN 'ACTIVE' ELSE status END,
              merged_source = NULL, merged_manifest_json = NULL, merge_mode = 'single_file',
+             single_file_recovery = single_file_recovery OR $3,
              merge_error = NULL, merge_version = merge_version + $2
          WHERE task_id = $1",
     )
     .bind(task_id)
     .bind(i32::from(ready_for_merge))
+    .bind(recovering)
     .execute(tx)
     .await
     .map_err(map_sqlx)?;
@@ -245,6 +248,16 @@ pub(crate) async fn apply_replan_decomposition(
     )
     .await?;
 
+    let budget = crate::repo::fragment_usage::check_replan_budget(
+        &mut tx,
+        &task_id,
+        &req.target_node_id,
+        &prune_ids,
+        Some((&req.glue_proof, &req.glue_helpers, &deduped_children)),
+    )
+    .await
+    .map_err(DataError::into_domain)?;
+
     let unresolved_shared_count = unique_shared
         .iter()
         .filter(|id| {
@@ -426,7 +439,13 @@ pub(crate) async fn apply_replan_decomposition(
         .fetch_one(&mut *tx)
         .await
         .map_err(map_sqlx)?;
-    reopen_task(&mut tx, &task_id, !non_terminal_exists).await?;
+    reopen_task(
+        &mut tx,
+        &task_id,
+        !non_terminal_exists,
+        budget.is_some_and(ReplanBudget::recovering),
+    )
+    .await?;
 
     tx.commit().await.map_err(map_sqlx)?;
 
@@ -441,6 +460,9 @@ pub(crate) async fn apply_replan_decomposition(
         "shared_child_ids": unique_shared,
         "replanned_at": req.now,
     });
+    if let Some(budget) = budget {
+        out["replan_budget"] = json!(budget);
+    }
     if let Some(pid) = &req.proposal_id {
         out["proposal_id"] = json!(pid);
         out["proposal_status"] = json!("APPROVED");

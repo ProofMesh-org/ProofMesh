@@ -315,7 +315,9 @@ pub struct ReplanPreflightRequest {
     pub keep_children: Vec<String>,
     pub shared_child_ids: Vec<String>,
     pub children: Vec<crate::ChildNodeSpec>,
-    pub reject_verified_target: bool,
+    pub operation: String,
+    pub glue_proof: String,
+    pub glue_helpers: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

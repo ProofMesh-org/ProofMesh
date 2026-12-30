@@ -91,6 +91,19 @@ fn merge_capacity_warns_without_changing_dispatch_or_readiness() {
 }
 
 #[test]
+fn recovery_overview_does_not_offer_multi_file_promotion() {
+    let mut bundle = sample_bundle("lean");
+    bundle.single_file_recovery = true;
+    bundle.nodes = vec![node("root", None, "VERIFIED", 2_200_000)];
+    let view = overview(&bundle);
+    let capacity = &view["merge_capacity"];
+    assert_eq!(capacity["single_file_recovery"], true);
+    assert_eq!(capacity["multi_file_fallback"], false);
+    assert_eq!(capacity["effective_merge_mode"], "single_file");
+    assert_eq!(capacity["warning"], "over_limit");
+}
+
+#[test]
 fn merge_capacity_flags_large_helper_sets_before_the_last_leaf_is_complete() {
     // #1224: 625 small declarations total 21,140 bytes per completed leaf.
     let mut bundle = sample_bundle("lean");

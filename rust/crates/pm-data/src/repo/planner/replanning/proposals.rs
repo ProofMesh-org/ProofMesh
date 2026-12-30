@@ -245,6 +245,16 @@ pub(crate) async fn insert_replan_proposal(
     )
     .await?;
 
+    crate::repo::fragment_usage::check_replan_budget(
+        &mut tx,
+        &task_id,
+        &req.target_node_id,
+        &prune_ids,
+        Some((&req.glue_proof, &req.glue_helpers, &deduped_specs)),
+    )
+    .await
+    .map_err(DataError::into_domain)?;
+
     let keep_json = serde_json::to_string(&req.keep_children)
         .map_err(|e| DomainError::Internal(format!("serialize keep_children: {e}")))?;
     let shared_json = serde_json::to_string(&req.shared_child_ids)

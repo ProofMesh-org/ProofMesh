@@ -880,6 +880,8 @@ pub struct FailureHistoryPage {
 /// Read-only task overview bundle returned by `McpReadRepository::get_task_overview_bundle`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TaskOverviewBundle {
+    #[serde(default)]
+    pub single_file_recovery: bool,
     pub task: crate::TaskRecord,
     pub nodes: Vec<OverviewNodeRecord>,
     pub shared_edges: Vec<(String, String)>,

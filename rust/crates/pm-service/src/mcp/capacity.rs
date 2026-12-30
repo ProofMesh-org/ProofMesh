@@ -1,6 +1,6 @@
 //! Opt-in byte accounting. Never include proof text in this response.
 use crate::verifier::assembly::MAX_MERGED_SOURCE_BYTES as TASK_FRAGMENT_LIMIT;
-use pm_domain::{DomainError, OverviewNodeRecord, TaskOverviewBundle};
+use pm_domain::{DomainError, OverviewNodeRecord, ReplanBudget, TaskOverviewBundle};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
@@ -16,7 +16,7 @@ pub(super) fn submission_capacity(used: usize, merge_mode: &str) -> Value {
         "advisory_only": true,
     });
     if used >= TASK_FRAGMENT_LIMIT {
-        summary["warning"] = json!("Stored fragments have reached the single-file merge threshold. Node submissions remain eligible under their own 2 MiB limit. Large tasks can use multi_file at final merge. Planners can inspect_task(view='overview', capacity_preview={}).");
+        summary["warning"] = json!("Stored fragments have reached the single-file merge threshold. Node submissions remain eligible under their own 2 MiB limit. Replans above the threshold must strictly reduce bytes. Recovery requires a single-file merge. Other large tasks can use multi_file. Planners can inspect_task(view='overview', capacity_preview={}).");
     }
     summary
 }
@@ -125,6 +125,7 @@ pub(super) fn preview(
     Ok(json!({
         "task_id":bundle.task.task_id, "preview_only":true,
         "submission_capacity":submission_capacity(used, &bundle.task.merge_mode),
+        "single_file_recovery":bundle.single_file_recovery,
         "base_bytes":base, "active_nodes":graph.nodes.len(), "nodes":page,
         "note":"Byte projection only. Subtrees overlap. Recheck dependencies, version, glue and final rendered size before delivery."
     }))
@@ -252,7 +253,12 @@ impl Graph<'_> {
                         + u64::from(proof)
                         + u64::from(plan.glue_helpers_bytes);
                     let projected = after + u64::from(plan.new_child_statement_bytes);
+                    let budget = ReplanBudget {
+                        current_bytes: self.used as u64,
+                        projected_bytes: projected,
+                    };
                     row["projection"] = json!({
+                        "replan_budget_allowed":budget.allowed(),
                         "before_bytes":self.used, "excluded_bytes":excluded, "stored_after_bytes":after,
                         "projected_bytes":projected, "fits_single_file_budget":projected <= TASK_FRAGMENT_LIMIT as u64,
                     });

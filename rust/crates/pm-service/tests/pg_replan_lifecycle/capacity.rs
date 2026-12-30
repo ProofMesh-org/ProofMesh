@@ -80,6 +80,7 @@ async fn capacity_warns_before_work_and_distinguishes_the_single_file_limit() {
     assert_eq!(row["projection"]["before_bytes"], 2_200_000);
     assert_eq!(row["projection"]["projected_bytes"], 2_140_000);
     assert_eq!(row["projection"]["fits_single_file_budget"], false);
+    assert_eq!(row["projection"]["replan_budget_allowed"], true);
     assert!(!preview.to_string().contains("by exact"));
     assert_eq!(api.enqueue_count(), 0);
 
@@ -96,6 +97,7 @@ async fn capacity_warns_before_work_and_distinguishes_the_single_file_limit() {
         let view = ok(&call_tool(&service, &planner, "inspect_task", args, 105.0).await);
         let p = &view["nodes"][0]["projection"];
         assert_eq!(p["fits_single_file_budget"], fits);
+        assert_eq!(p["replan_budget_allowed"], fits);
         assert_eq!(p["projected_bytes"], 2_097_152 - 60_000 + n);
     }
     assert_eq!(api.enqueue_count(), 0);
@@ -193,6 +195,137 @@ async fn capacity_preview_protects_shared_branches_and_transitive_keeps() {
         assert_eq!(err["result"]["isError"], true, "{err}");
     }
     assert_eq!(api.enqueue_count(), 0);
+    pool.close().await;
+    cleanup.finish().await;
+}
+
+fn replacement(id: &str, helpers: &str) -> Value {
+    json!({
+        "node_id":id, "keep_children":[format!("{id}_ok")],
+        "glue_proof":format!("by exact {id}_ok"), "glue_helpers":helpers,
+    })
+}
+
+#[tokio::test]
+async fn over_limit_recovery_requires_strict_reductions_until_single_file_fits() {
+    let Some((pool, cleanup)) = fixture().await else {
+        return;
+    };
+    seed_budget(&pool).await;
+    // An external edge pins a_ok. Keeping it must not double charge it or
+    // count it as freed. Make the graph terminal so merge can run after A.
+    sqlx::raw_sql(
+        "INSERT INTO node_edges(task_id,parent_id,child_id) VALUES ('t','b','a_ok');
+        UPDATE nodes SET status='PRUNED' WHERE node_id='open_leaf'",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    let api = Arc::new(MockTrustedApi::passing());
+    let (service, bridge) = host(&pool, &api);
+    let planner = session("planner", "Planner");
+    let repo = PgRepositories::new(pool.clone());
+    let execute = |args| call_tool(&service, &planner, "replan_node", args, 100.);
+    for extra in [0, 1] {
+        let helper = format!("-- {}{}", "字".repeat(19_999), "x".repeat(extra));
+        let rejected = execute(replacement("a", &helper)).await;
+        assert_eq!(rejected["result"]["isError"], true, "{rejected}");
+        let err = decode_tool_json(&rejected);
+        assert_eq!(err["error_code"], "REPLAN_SOURCE_BUDGET_EXCEEDED");
+        assert_eq!(err["current_bytes"], 2_200_000);
+        assert_eq!(err["projected_bytes"], 2_200_000 + extra);
+        assert_eq!(err["limit_bytes"], 2_097_152);
+        assert!(err["error"].as_str().unwrap().contains("strictly reduce"));
+    }
+    let mut prune = replacement("a", "");
+    prune["keep_children"] = json!([]);
+    prune["child_specs"] = json!([{"node_id":"unused","statement":"True"}]);
+    let denied = execute(prune).await;
+    assert!(
+        denied["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("shared"),
+        "{denied}"
+    );
+    assert_eq!(api.enqueue_count(), 0);
+    let jobs: i64 = sqlx::query_scalar("SELECT count(*) FROM external_verification_jobs")
+        .fetch_one(pool.pool())
+        .await
+        .unwrap();
+    assert_eq!(jobs, 0);
+
+    // A proposal verifies the glue but must leave the graph untouched
+    // until an independent planner verifies it again and applies it.
+    let mut proposal = replacement("a", "");
+    proposal["action"] = json!("propose");
+    proposal["rationale"] = json!("remove redundant helpers and retain the shared proof");
+    let proposed = ok(&call_tool(
+        &service,
+        &session("prover", "Ada"),
+        "replan_node",
+        proposal,
+        101.,
+    )
+    .await);
+    assert_eq!(
+        repo.lean_fragment_usage("t").await.unwrap().unwrap().0,
+        2_200_000
+    );
+    let first = PlannerWriteService::new(repo.clone())
+        .with_external_verifier(bridge)
+        .approve_replan_proposal(
+            &PlannerActor {
+                role: "planner".into(),
+                member_id: Some("Planner".into()),
+            },
+            Some("t"),
+            proposed["proposal_id"].as_str().unwrap(),
+            "",
+            102.,
+        )
+        .await
+        .unwrap();
+    assert_eq!(first["proposal_status"], "APPROVED");
+    assert_eq!(first["version"], 2);
+    assert_eq!(first["replan_budget"]["projected_bytes"], 2_140_000);
+    assert_eq!(
+        repo.lean_fragment_usage("t").await.unwrap().unwrap().0,
+        2_140_000
+    );
+    let task = repo.next_merge_task("").await.unwrap().unwrap();
+    assert!(!repo
+        .promote_task_to_multi_file("t", task.merge_version)
+        .await
+        .unwrap());
+    let state: (String, String, bool) = sqlx::query_as(
+        "SELECT status,merge_mode,merged_source IS NULL FROM tasks WHERE task_id='t'",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(state, ("MERGE_FAILED".into(), "single_file".into(), true));
+
+    // Direct planner execution uses the same checks as approval.
+    let second = ok(&execute(replacement("b", "")).await);
+    assert_eq!(second["replan_budget"]["current_bytes"], 2_140_000);
+    assert_eq!(second["replan_budget"]["projected_bytes"], 2_080_000);
+    assert_eq!(
+        repo.lean_fragment_usage("t").await.unwrap().unwrap().0,
+        2_080_000
+    );
+    assert_eq!(api.enqueue_count(), 3);
+    // At normal size again, a small increase is accepted. New child
+    // declarations also count toward the limit.
+    let helper = format!("-- {}", "x".repeat(17_152 - 3));
+    let mut too_big = replacement("a", &helper);
+    too_big["child_specs"] = json!([{"node_id":"new_child","statement":"True"}]);
+    let denied = decode_tool_json(&execute(too_big).await);
+    assert_eq!(denied["projected_bytes"], 2_097_156);
+    assert_eq!(api.enqueue_count(), 3);
+    let exact = ok(&execute(replacement("a", &helper)).await);
+    assert_eq!(exact["replan_budget"]["projected_bytes"], 2_097_152);
+    assert_eq!(api.enqueue_count(), 4);
     pool.close().await;
     cleanup.finish().await;
 }

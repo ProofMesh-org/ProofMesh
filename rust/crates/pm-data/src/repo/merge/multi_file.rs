@@ -133,7 +133,8 @@ fn decode_header(
 impl PgRepositories {
     /// Atomically transitions a terminal Lean task from `single_file` to
     /// `multi_file` when its assembled source exceeds the 2 MiB single-file
-    /// verifier limit or the 16 MiB single-file read budget.
+    /// verifier limit or the 16 MiB single-file read budget. A recovery
+    /// generation must fail closed instead of bypassing the single-file gate.
     pub async fn promote_task_to_multi_file(
         &self,
         task_id: &str,
@@ -141,9 +142,13 @@ impl PgRepositories {
     ) -> Result<bool, DataError> {
         let mut tx = self.pool.begin_read_write().await?;
         lock_task_merge_retry(&mut tx, task_id).await?;
-        let updated = sqlx::query(
+        let mode = sqlx::query_scalar::<_, String>(
             "UPDATE tasks t
-             SET merge_mode = $3
+             SET merge_mode = CASE WHEN single_file_recovery THEN merge_mode ELSE $3 END,
+                 status = CASE WHEN single_file_recovery THEN 'MERGE_FAILED' ELSE status END,
+                 merge_error = CASE WHEN single_file_recovery
+                     THEN 'Recovery requires a single-file proof within 2 MiB. Reduce source and retry.'
+                     ELSE merge_error END
              WHERE task_id = $1
                AND merge_version = $2
                AND status IN ('ACTIVE', 'MERGED')
@@ -152,23 +157,22 @@ impl PgRepositories {
                AND EXISTS (SELECT 1 FROM nodes n WHERE n.task_id = t.task_id
                            AND n.parent_node_id IS NULL AND n.status IN ('VERIFIED', 'DECOMPOSED'))
                AND NOT EXISTS (SELECT 1 FROM nodes n WHERE n.task_id = t.task_id
-                               AND n.status NOT IN ('VERIFIED', 'DECOMPOSED', 'PRUNED'))",
+                               AND n.status NOT IN ('VERIFIED', 'DECOMPOSED', 'PRUNED'))
+             RETURNING merge_mode",
         )
         .bind(task_id)
         .bind(merge_version)
         .bind(MERGE_MODE_MULTI_FILE)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected()
-            == 1;
-        if updated {
+        .fetch_optional(&mut *tx)
+        .await?;
+        if mode.is_some() {
             sqlx::query("DELETE FROM task_merge_retries WHERE task_id = $1")
                 .bind(task_id)
                 .execute(&mut *tx)
                 .await?;
         }
         tx.commit().await?;
-        Ok(updated)
+        Ok(mode.as_deref() == Some(MERGE_MODE_MULTI_FILE))
     }
 
     pub async fn list_pending_multi_merge_tasks(

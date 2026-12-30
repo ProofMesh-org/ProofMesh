@@ -159,7 +159,7 @@ impl PgRepositories {
                     let promoted = self.promote_task_to_multi_file(cursor, version).await?;
                     tracing::info!(
                         task_id = %cursor, merge_version = version, promoted, %error,
-                        "task exceeded single-file read budget; promoted to multi_file merge mode"
+                        "task exceeded single-file read budget; evaluated multi_file promotion"
                     );
                     return Ok(None);
                 }

@@ -109,6 +109,23 @@ pub(super) async fn reserve_external_job(
                 "invalid or stale replan reservation".into(),
             ));
         }
+        // Recompute the prune set and budget from the actual persisted
+        // intent. An earlier read-only preflight cannot reserve headroom.
+        #[derive(serde::Deserialize)]
+        struct Intent {
+            input: pm_domain::ReplanPreflightRequest,
+        }
+        let intent: Intent = serde_json::from_str(&req.payload_json)
+            .map_err(|_| DataError::InvalidInput("invalid replan intent".into()))?;
+        if intent.input.target_node_id != req.node_id || intent.input.operation != req.operation {
+            return Err(DataError::Conflict("replan intent mismatch".into()));
+        }
+        sqlx::query("SELECT task_id FROM tasks WHERE task_id=$1 FOR SHARE")
+            .bind(&req.task_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        crate::repo::planner::replanning::dag::preflight_replan_structure(&mut tx, &intent.input)
+            .await?;
     } else if status != "LEASED"
         || claimed_by.as_deref() != Some(req.agent_id.as_str())
         || !lease_expires_at.is_some_and(|exp| exp > checked_at)

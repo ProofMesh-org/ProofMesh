@@ -179,7 +179,7 @@ pub fn assemble_closure(
     let snapshot = hex::encode(Sha256::digest(bytes));
     let payload = serde_json::json!({"policy":"closure-v1","toolchain":toolchain,"manifest":manifest,"revision":revision,"snapshot":snapshot,"allowed_imports":authorized,"modules":modules,"consumer":consumer,"signature":signature});
     let source = serde_json::to_string(&payload).map_err(|_| invalid("cannot encode closure"))?;
-    if source.len() > 2 * 1024 * 1024 {
+    if source.len() > MAX_MERGED_SOURCE_BYTES {
         return Err(invalid("closure exceeds 2 MiB"));
     }
     let content_sha256 = hex::encode(Sha256::digest(source.as_bytes()));

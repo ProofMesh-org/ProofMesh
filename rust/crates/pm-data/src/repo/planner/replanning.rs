@@ -202,6 +202,16 @@ pub(super) async fn replan_node(
     )
     .await?;
 
+    let budget = crate::repo::fragment_usage::check_replan_budget(
+        &mut tx,
+        &task_id,
+        node_id,
+        &descendant_ids,
+        None,
+    )
+    .await
+    .map_err(DataError::into_domain)?;
+
     // Close any active contribution sessions on the target node and all pruned descendants.
     sqlx::query(
         "UPDATE contribution_sessions
@@ -262,7 +272,13 @@ pub(super) async fn replan_node(
     .await
     .map_err(map_sqlx)?;
     // The reset target is OPEN, so the last leaf completion will advance the generation.
-    apply::reopen_task(&mut tx, &task_id, false).await?;
+    apply::reopen_task(
+        &mut tx,
+        &task_id,
+        false,
+        budget.is_some_and(ReplanBudget::recovering),
+    )
+    .await?;
     let new_version: i32 = updated.try_get("version").map_err(map_sqlx)?;
     let result = ResetNodeReplanResult {
         node_id: node_id.to_string(),

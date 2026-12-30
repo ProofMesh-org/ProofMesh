@@ -4,6 +4,7 @@ mod auth;
 mod cluster;
 mod contribution;
 mod external_verifier;
+mod fragment_usage;
 mod live_cache;
 mod merge;
 pub use merge::{

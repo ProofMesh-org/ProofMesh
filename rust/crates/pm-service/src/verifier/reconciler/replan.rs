@@ -130,14 +130,15 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         }
 
         // Read-only structural & DAG preflight before spending external Lean compute.
-        let prune_ids = self
-            .repo
+        self.repo
             .preflight_replan(&ReplanPreflightRequest {
                 target_node_id: input.target_node_id.clone(),
                 keep_children: input.keep_children.clone(),
                 shared_child_ids: input.shared_child_ids.clone(),
                 children: input.children.clone(),
-                reject_verified_target: input.operation == "propose_replan",
+                operation: input.operation.clone(),
+                glue_proof: input.glue_proof.clone(),
+                glue_helpers: input.glue_helpers.clone(),
             })
             .await
             .map_err(DataError::into_domain)?;
@@ -211,7 +212,6 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             &input.glue_helpers,
             None,
         )?;
-        let _ = prune_ids;
         let effective_imports = assembled.effective_imports;
         let context_digest = ctx.replan_context_digest()?;
 

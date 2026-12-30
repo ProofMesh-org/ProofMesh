@@ -29,10 +29,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 pub use v4_glue::assemble_v4_glue_delivery;
 
-/// Maximum single-file UTF-8 Lean source size accepted by the L1/single-file verifier.
-/// Tasks whose combined fragments exceed this threshold automatically route to
-/// multi-file Lake verification (`multi_file` mode).
-pub(crate) const MAX_MERGED_SOURCE_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) use pm_domain::MAX_TASK_SOURCE_BYTES as MAX_MERGED_SOURCE_BYTES;
 
 /// Assembled Lean 4 source file, frozen theorem signature, effective imports,
 /// server-authorized allowed imports, and SHA-256 digest bound to

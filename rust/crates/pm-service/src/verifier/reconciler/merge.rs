@@ -195,7 +195,7 @@ impl<R: MergeTaskRepository> ExternalVerifierBridge<R> {
                     task_id = %task.task_id,
                     merge_version = task.merge_version,
                     promoted,
-                    "whole-task assembled source exceeded 2 MiB; promoted to multi_file merge mode"
+                    "whole-task assembled source exceeded 2 MiB; evaluated multi_file promotion"
                 );
                 return Ok(MergeSweep::Idle);
             }
@@ -339,7 +339,7 @@ impl<R: MergeTaskRepository> ExternalVerifierBridge<R> {
                             merge_version = task.merge_version,
                             promoted,
                             %error,
-                            "same-host merge plan exceeded 2 MiB; promoted to multi_file merge mode"
+                            "same-host merge plan exceeded 2 MiB; evaluated multi_file promotion"
                         );
                         return Ok(MergeSweep::Idle);
                     }
