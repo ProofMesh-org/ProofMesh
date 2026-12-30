@@ -412,7 +412,7 @@ curl -sS -X PUT "$BASE/$PROJECT/benches/config-demo" \
 
 - [docs/PROJECT_WORKBENCHES.md](PROJECT_WORKBENCHES.md)：项目/研究台试点的 HTTP 契约、可见性、清单字段与本地校验、版本与重放、复现命令。
 - [docs/HOST_CONFIG_REFERENCE.md](HOST_CONFIG_REFERENCE.md)：`PROOFMESH_CAPABILITIES` 路由能力配置、预设包（`core` / `core-read` / `none` 等）与旧变量迁移规则。
-- [rust/crates/pm-domain/src/projects.rs](../rust/crates/pm-domain/src/projects.rs)：`BenchManifest::validate_for`、请求字段与 `deny_unknown_fields` 的权威定义。
+- [`BenchManifest::validate_for`](../rust/crates/pm-domain/src/projects/manifest.rs)、[请求字段与 `deny_unknown_fields`](../rust/crates/pm-domain/src/projects/mod.rs) 的权威定义。
 - [rust/tools/pm-tools/src/bin/check-bench-manifest.rs](../rust/tools/pm-tools/src/bin/check-bench-manifest.rs) 与 [rust/tools/pm-tools/tests/bench_manifest.rs](../rust/tools/pm-tools/tests/bench_manifest.rs)：原生离线校验 CLI 及其回归测试。
 - [rust/crates/pm-host/tests/project_workbenches.rs](../rust/crates/pm-host/tests/project_workbenches.rs) 与 [third_manifest.rs](../rust/crates/pm-host/tests/project_workbenches/third_manifest.rs)：HTTP 黑盒与运行时第三台。
 - [rust/crates/pm-host/tests/fixtures/bench-725.json](../rust/crates/pm-host/tests/fixtures/bench-725.json)、[bench-lean4.json](../rust/crates/pm-host/tests/fixtures/bench-lean4.json)：固定契约样例。

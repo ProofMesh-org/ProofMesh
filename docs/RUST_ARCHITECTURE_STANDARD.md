@@ -41,7 +41,7 @@
 
 | 步骤 | 可直接参照的实现 | 关键决定 |
 | --- | --- | --- |
-| 定义输入 | [Submission 与 ProjectAction::validate](../rust/crates/pm-domain/src/projects.rs) | 拒绝未知字段，校验正版本、正租约轮次、请求 ID、配置摘要与 64 KiB 正文上限 |
+| 定义输入 | [Submission](../rust/crates/pm-domain/src/projects/mod.rs) 与 [ProjectAction::validate](../rust/crates/pm-domain/src/projects/action.rs) | 拒绝未知字段，校验正版本、正租约轮次、请求 ID、配置摘要与 64 KiB 正文上限 |
 | 定义事务 | [ProjectRepository 与 execute](../rust/crates/pm-data/src/repo/projects/mod.rs)、[delivery::submit](../rust/crates/pm-data/src/repo/projects/delivery.rs)、[迁移 0016](../proofmesh/schema/sql/migrations/0016-project-workbenches.sql) | 同一连接检查维护状态和项目成员资格，锁定工作行后再查历史回执 |
 | 编排用例 | [ProjectService 的 ProjectApi::execute](../rust/crates/pm-service/src/projects.rs) | 从 `AuthContext` 取成员，校验操作后调用 `project_action`。当前项目回执为 `serde_json::Value` |
 | 接收请求 | [submit 与 Caller::run](../rust/crates/pm-router/src/routes/projects.rs) | 从路径取项目和工作 ID，从 `Input<Submission>` 取正文，构造 `ProjectAction::Submit`，成功响应设为 `no-store` |
