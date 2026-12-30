@@ -65,7 +65,7 @@ SH
 ```
 
 - [PG 用例](../rust/crates/pm-data/tests/pg_projects/work_lifecycle.rs) 的 `concurrent_claim_expiry_and_receipt_replay` 断言并发重放只写一个事件。`missing_event_rolls_back_the_delivery_and_lease_release` 模拟事件写入失败，检查交付与租约一起回滚，修复后可用原请求重试。
-- [HTTP 用例](../rust/crates/pm-host/tests/project_workbenches.rs) 的 `project_workbenches_over_http` 启动真实 Host。`deliver` 用同一成员并发提交两次，两个 200 回执相同。同键改正文得到 409，错误配置摘要得到 400。还会关闭并重启项目路由，验证回执保持稳定。
+- [HTTP 用例](../rust/crates/pm-host/tests/project_workbenches/main.rs) 的 `project_workbenches_over_http` 启动真实 Host。`deliver` 用同一成员并发提交两次，两个 200 回执相同。同键改正文得到 409，错误配置摘要得到 400。还会关闭并重启项目路由，验证回执保持稳定。
 
 ### 可复制到 PR 的清单
 
