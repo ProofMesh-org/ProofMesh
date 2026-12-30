@@ -24,13 +24,6 @@ pub(in crate::repo::nodes) async fn claim_next_node(
 ) -> Result<Option<ClaimedNodeLease>, DataError> {
     let started = Instant::now();
     let mut exclude_task_ids = req.exclude_task_ids.clone();
-    let next_expiry = req.now + req.lease_ttl_seconds;
-    let (lease_expiry, init_deadline) = initial_claim_expiries(
-        req.now,
-        next_expiry,
-        req.initial_activity_ttl_seconds,
-        false,
-    );
 
     loop {
         let mut tx = repo.pool.begin_read_write().await?;
@@ -124,18 +117,26 @@ pub(in crate::repo::nodes) async fn claim_next_node(
             continue;
         }
 
+        // The task lock can block after candidate selection. Start the lease
+        // and its contribution session from a single fresh primary timestamp.
+        let checked_at = lease_now(&mut tx, req.now).await?;
+        let (lease_expiry, init_deadline) = initial_claim_expiries(
+            checked_at,
+            checked_at + req.lease_ttl_seconds,
+            req.initial_activity_ttl_seconds,
+            false,
+        );
         let row = update_claimed_next_node(
             &mut tx,
             &node_id,
             version,
             lease_epoch,
             req,
-            lease_expiry,
-            init_deadline,
+            checked_at,
+            (lease_expiry, init_deadline),
         )
         .await?
         .ok_or_else(|| DataError::Conflict("concurrent modification on target node".into()))?;
-        let checked_at = lease_now(&mut tx, req.now).await?;
         let row = apply_claim_budgets(
             &mut tx,
             row,
@@ -148,7 +149,7 @@ pub(in crate::repo::nodes) async fn claim_next_node(
         // The preview treats expired leases as OPEN. End the previous contribution
         // epoch before inserting the newly claimed active session.
         sqlx::query(EXPIRE_ACTIVE_SESSION_FOR_NODE)
-            .bind(req.now)
+            .bind(checked_at)
             .bind(&lease.node_id)
             .bind(lease.lease_epoch - 1)
             .execute(&mut *tx)
@@ -165,7 +166,7 @@ pub(in crate::repo::nodes) async fn claim_next_node(
             .bind(&req.model_family)
             .bind(&req.harness)
             .bind(&req.harness_version)
-            .bind(req.now)
+            .bind(checked_at)
             .execute(&mut *tx)
             .await?;
 

@@ -216,14 +216,14 @@ async fn fast_claim_and_slow_extensions_observe_the_same_quota_clock() {
         .await
         .unwrap()
         .unwrap();
-    let activity: (f64, f64) = sqlx::query_as(
-        "SELECT lease_expires_at,last_activity_at FROM nodes
+    let (expiry, started, activity): (f64, f64, f64) = sqlx::query_as(
+        "SELECT lease_expires_at,started_at,last_activity_at FROM nodes
          JOIN contribution_sessions USING(node_id,lease_epoch) WHERE node_id='a'",
     )
     .fetch_one(pool.pool())
     .await
     .unwrap();
-    assert_eq!(activity, (expired, now));
+    assert_eq!((expiry, activity), (expired, started));
     let renew = RenewLeaseRequest {
         node_id: "a".into(),
         agent_id: "Ada:1".into(),
@@ -378,6 +378,62 @@ async fn slow_replica_cannot_report_or_force_release_an_expired_epoch() {
         .unwrap_err(),
         stale
     );
+    pool.close().await;
+    test_schema::drop(&dsn, &schema).await;
+}
+
+#[tokio::test]
+async fn slow_host_draining_pulse_keeps_the_expired_lease_cooldown() {
+    use pm_data::AccountAdminRepository;
+    let Some((dsn, schema, pool, repo)) = fixture().await else {
+        return;
+    };
+    let repo = repo.with_lease_reclaim_cooldown(300);
+    sqlx::query(
+        "INSERT INTO nodes(task_id,node_id,statement,imports) VALUES ('t','a','True','[]')",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    let now = db_now(&pool).await;
+    repo.claim_node(&claim("a", now), &|_| false).await.unwrap();
+    // The lease expired on the primary but has not been swept yet.
+    let expired = now - 1.;
+    sqlx::query("UPDATE nodes SET lease_expires_at=$1 WHERE node_id='a'")
+        .bind(expired)
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO prover_instances(member_id,slot,agent_id,enabled,session_hash,last_seen_at)
+         VALUES ('Ada',1,'Ada:1',0,'draining',$1)",
+    )
+    .bind(now - 2.)
+    .execute(pool.pool())
+    .await
+    .unwrap();
+
+    let pulse = repo
+        .prover_pulse("draining", false, now - 400.)
+        .await
+        .unwrap();
+    assert!(pulse.stop && !pulse.enabled);
+    let mut retry = claim("a", db_now(&pool).await);
+    retry.agent_id = "Ada:2".into();
+    let err = repo.claim_node(&retry, &|_| false).await.unwrap_err();
+    let DataError::ReclaimCooldown(seconds) = err else {
+        panic!("expected cooldown, got {err:?}");
+    };
+    // Bound the remaining interval with primary samples around the claim.
+    let remaining = |at: f64| (expired + 300. - at).ceil() as u64;
+    assert!((remaining(db_now(&pool).await)..=remaining(retry.now)).contains(&seconds));
+    let released: f64 = sqlx::query_scalar(
+        "SELECT lease_released_at FROM nodes WHERE node_id='a' AND status='OPEN'",
+    )
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert_eq!(released, expired);
     pool.close().await;
     test_schema::drop(&dsn, &schema).await;
 }

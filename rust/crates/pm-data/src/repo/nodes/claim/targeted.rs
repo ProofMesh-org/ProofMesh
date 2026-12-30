@@ -43,14 +43,14 @@ pub(in crate::repo::nodes) async fn claim_node(
     let policy = check_dispatch(repo, &mut tx, req, &target, eligible).await?;
     if expired_lease {
         sqlx::query(EXPIRE_ACTIVE_SESSION_FOR_NODE)
-            .bind(req.now)
+            .bind(target.checked_at)
             .bind(&req.node_id)
             .bind(lease_epoch)
             .execute(&mut *tx)
             .await?;
     } else if active_takeover {
         sqlx::query(FORCE_RELEASE_ACTIVE_SESSION_FOR_NODE)
-            .bind(req.now)
+            .bind(target.checked_at)
             .bind(&req.node_id)
             .bind(lease_epoch)
             .execute(&mut *tx)
@@ -263,13 +263,14 @@ pub(in crate::repo::nodes) async fn start_lease(
     let task_id: &str = row.try_get("task_id")?;
     let version: i32 = row.try_get("version")?;
     let lease_epoch: i32 = row.try_get("lease_epoch")?;
+    let requested_expiry = target.checked_at + req.lease_ttl_seconds;
     let next_expiry = if req.planner_override {
-        req.now + req.lease_ttl_seconds
+        requested_expiry
     } else {
-        capped_expiry(policy, task_id, req.now + req.lease_ttl_seconds)
+        capped_expiry(policy, task_id, requested_expiry)
     };
     let (lease_expiry, init_deadline) = initial_claim_expiries(
-        req.now,
+        target.checked_at,
         next_expiry,
         req.initial_activity_ttl_seconds,
         req.planner_override,
@@ -287,7 +288,7 @@ pub(in crate::repo::nodes) async fn start_lease(
         .bind(version)
         .bind(lease_epoch)
         .bind(&req.member_key)
-        .bind(req.now)
+        .bind(target.checked_at)
         .bind(preempted_member)
         .fetch_optional(&mut *tx)
         .await?;
@@ -317,7 +318,7 @@ pub(in crate::repo::nodes) async fn start_lease(
         .bind(&req.model_family)
         .bind(&req.harness)
         .bind(&req.harness_version)
-        .bind(req.now)
+        .bind(target.checked_at)
         .execute(&mut *tx)
         .await?;
 

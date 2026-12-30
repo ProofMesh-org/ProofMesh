@@ -269,19 +269,7 @@ pub(super) async fn execute_preemption(
     .execute(&mut *tx)
     .await?;
 
-    // Start the successor's lease on the same clock as the transfer.
-    let successor = ClaimNodeRequest {
-        now: target.checked_at,
-        ..req.clone()
-    };
-    let lease = claim::start_lease(
-        &mut tx,
-        &successor,
-        &target,
-        &policy,
-        Some(&original_member),
-    )
-    .await?;
+    let lease = claim::start_lease(&mut tx, req, &target, &policy, Some(&original_member)).await?;
     let new_epoch = lease.lease_epoch;
     sqlx::query(
         "INSERT INTO node_contributor_changes(

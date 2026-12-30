@@ -288,7 +288,7 @@ pub(super) async fn prover_pulse(
     .transpose()?;
     let stop = disconnect || (!enabled && held.is_none());
     if stop {
-        release_prover_agent_tx(&mut tx, &agent_id, now).await?;
+        release_prover_agent_tx(&mut tx, &agent_id, checked_at).await?;
         sqlx::query(
             "UPDATE prover_instances SET session_hash = NULL, issuer_hash = NULL \
                  WHERE session_hash = $1",

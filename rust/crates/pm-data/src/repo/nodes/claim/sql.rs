@@ -38,8 +38,8 @@ pub(super) async fn update_claimed_next_node(
     version: i32,
     lease_epoch: i32,
     req: &ClaimNextNodeRequest,
-    lease_expiry: f64,
-    init_deadline: Option<f64>,
+    checked_at: f64,
+    (lease_expiry, init_deadline): (f64, Option<f64>),
 ) -> Result<Option<PgRow>, sqlx::Error> {
     sqlx::query(UPDATE_CLAIMED_NEXT_NODE)
         .bind(node_id)
@@ -53,7 +53,7 @@ pub(super) async fn update_claimed_next_node(
         .bind(version)
         .bind(lease_epoch)
         .bind(&req.member_key)
-        .bind(req.now)
+        .bind(checked_at)
         .fetch_optional(db)
         .await
 }
