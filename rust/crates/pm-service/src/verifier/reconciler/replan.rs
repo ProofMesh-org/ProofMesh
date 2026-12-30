@@ -148,8 +148,9 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             glue_proof: input.glue_proof.clone(),
             glue_helpers: input.glue_helpers.clone(),
         };
-        self.repo
-            .preflight_replan(&preflight)
+        let affected = self
+            .repo
+            .preflight_replan_prune(&preflight)
             .await
             .map_err(DataError::into_domain)?;
 
@@ -223,14 +224,16 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             None,
         )?;
         let effective_imports = assembled.effective_imports;
-        let context_digest = ctx.replan_context_digest()?;
 
         if ctx.leaf.backend == "mock" {
             return Ok(ReplanGlueVerifyOutcome::Passed {
                 effective_imports: effective_imports.into_iter().collect(),
+                context_digest: pm_domain::DecompositionVerificationContext::replan_write_digest(
+                    ctx.replan_context_digest()?,
+                    affected.as_deref(),
+                ),
                 task_id: ctx.leaf.task_id,
                 target_version: ctx.leaf.node_version,
-                context_digest,
                 job_id: None,
             });
         }
@@ -299,8 +302,8 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             return self
                 .verify_replan_job(
                     input,
-                    &ctx.leaf,
-                    context_digest,
+                    &ctx,
+                    affected,
                     effective_imports,
                     lean_payload,
                     started,
@@ -342,9 +345,12 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 ..
             } => Ok(ReplanGlueVerifyOutcome::Passed {
                 effective_imports: effective_imports.into_iter().collect(),
+                context_digest: pm_domain::DecompositionVerificationContext::replan_write_digest(
+                    ctx.replan_context_digest()?,
+                    affected.as_deref(),
+                ),
                 task_id: ctx.leaf.task_id,
                 target_version: ctx.leaf.node_version,
-                context_digest,
                 job_id: None,
             }),
             TrustedJobStatus::Completed {

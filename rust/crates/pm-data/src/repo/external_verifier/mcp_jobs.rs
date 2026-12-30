@@ -44,7 +44,7 @@ pub(super) async fn admit_replan(
     tx: &mut sqlx::PgConnection,
     task_id: &str,
     input: &ReplanPreflightRequest,
-) -> Result<(), DataError> {
+) -> Result<Vec<String>, DataError> {
     sqlx::query("SELECT task_id FROM tasks WHERE task_id=$1 FOR SHARE")
         .bind(task_id)
         .fetch_one(&mut *tx)
@@ -129,13 +129,35 @@ pub(super) async fn reserve_external_job(
         #[derive(serde::Deserialize)]
         struct Intent {
             input: ReplanPreflightRequest,
+            affected_work: Option<String>,
+            operation_id: Option<String>,
         }
         let intent: Intent = serde_json::from_str(&req.payload_json)
             .map_err(|_| DataError::InvalidInput("invalid replan intent".into()))?;
         if intent.input.target_node_id != req.node_id || intent.input.operation != req.operation {
             return Err(DataError::Conflict("replan intent mismatch".into()));
         }
-        admit_replan(&mut tx, &req.task_id, &intent.input).await?;
+        let pruned = admit_replan(&mut tx, &req.task_id, &intent.input).await?;
+        use crate::repo::planner::replanning::{dag, verified};
+        let affected = verified::affected_work(&mut tx, &req.node_id, &pruned)
+            .await
+            .map_err(dag::domain_to_data)?;
+        if affected != intent.affected_work {
+            return Err(DataError::Conflict(
+                "affected verified proofs changed before reservation".into(),
+            ));
+        }
+        if req.operation == "replan_node" {
+            verified::bind_execution(
+                &mut tx,
+                req,
+                &intent.input,
+                intent.operation_id.as_deref(),
+                &status,
+                affected.as_deref(),
+            )
+            .await?;
+        }
     } else if status != "LEASED"
         || claimed_by.as_deref() != Some(req.agent_id.as_str())
         || !lease_expires_at.is_some_and(|exp| exp > checked_at)

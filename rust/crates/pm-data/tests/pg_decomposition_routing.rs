@@ -114,6 +114,24 @@ async fn refinement_and_replan_route_from_shared_and_kept_child_status() {
                 .chain(&shared_child_ids)
                 .cloned()
                 .collect();
+            let children = vec![new_child(id.clone())];
+            let affected = repo
+                .preflight_replan_prune(&pm_domain::ReplanPreflightRequest {
+                    target_node_id: root.clone(),
+                    expected_version: Some(version),
+                    keep_children: keep_children.clone(),
+                    shared_child_ids: shared_child_ids.clone(),
+                    children: children.clone(),
+                    operation: "replan_node".into(),
+                    glue_proof: "by decide".into(),
+                    glue_helpers: String::new(),
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                affected.is_some(),
+                version == 2 && kept_status == "VERIFIED"
+            );
             let context = repo
                 .load_decomposition_verification_context(&root, &existing)
                 .await
@@ -124,10 +142,14 @@ async fn refinement_and_replan_route_from_shared_and_kept_child_status() {
                 &ApplyReplanDecompositionRequest {
                     target_node_id: root.clone(),
                     expected_version: Some(version),
-                    expected_context_digest: context.replan_context_digest().unwrap(),
+                    expected_context_digest:
+                        pm_domain::DecompositionVerificationContext::replan_write_digest(
+                            context.replan_context_digest().unwrap(),
+                            affected.as_deref(),
+                        ),
                     keep_children,
                     shared_child_ids,
-                    children: vec![new_child(id.clone())],
+                    children,
                     glue_proof: "by decide".into(),
                     glue_helpers: String::new(),
                     parent_imports: vec![],

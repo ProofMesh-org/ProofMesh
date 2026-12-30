@@ -99,6 +99,7 @@ fn approval() -> ReplanGlueVerifyInput {
         agent_id: None,
         instance_session: None,
         now: 100.0,
+        operation_id: None,
         proposal_id: Some("rp-1".into()),
         proposal_proposer: None,
         target_node_id: req.parent_node_id,

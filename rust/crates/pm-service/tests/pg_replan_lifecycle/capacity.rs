@@ -412,3 +412,10 @@ async fn approval_rechecks_budget_after_leaf_completion_during_missing_status_pr
     pool.close().await;
     cleanup.finish().await;
 }
+
+#[path = "capacity/legacy.rs"]
+mod legacy;
+#[path = "capacity/race_prune.rs"]
+mod race_prune;
+#[path = "capacity/recovery.rs"]
+mod recovery;

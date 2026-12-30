@@ -144,7 +144,7 @@ pub(crate) async fn validate_replan_graph(
     validate_assembly_graph(&graph).map_err(DomainError::Conflict)
 }
 
-fn domain_to_data(err: DomainError) -> DataError {
+pub(crate) fn domain_to_data(err: DomainError) -> DataError {
     match err {
         DomainError::BadRequest(m) => DataError::InvalidInput(m),
         DomainError::Forbidden(m) => DataError::Forbidden(m),
@@ -160,7 +160,7 @@ fn domain_to_data(err: DomainError) -> DataError {
 pub(crate) async fn preflight_replan_structure(
     tx: &mut PgConnection,
     req: &ReplanPreflightRequest,
-) -> Result<(), DataError> {
+) -> Result<Vec<String>, DataError> {
     reject_duplicate_ids("keep_children", &req.keep_children).map_err(domain_to_data)?;
     reject_duplicate_ids("shared_child_ids", &req.shared_child_ids).map_err(domain_to_data)?;
     let children = dedup_children(&req.children);
@@ -362,7 +362,7 @@ pub(crate) async fn preflight_replan_structure(
         Some((&req.glue_proof, &req.glue_helpers, &children)),
     )
     .await?;
-    Ok(())
+    Ok(prune_ids)
 }
 
 /// Marks a `PENDING` proposal `SUPERSEDED` if its target node is `PRUNED` /

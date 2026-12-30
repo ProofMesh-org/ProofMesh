@@ -38,6 +38,8 @@ SELECT EXISTS(
 
 /// Both replan paths hold the task lock and have ruled out ARCHIVED. Retain
 /// unrelated states (e.g. standby) and the independent dispatch policy.
+/// An already promoted Lake task may rely on module-local declarations
+/// even after a reduction. Only single-file tasks enter single-file recovery.
 pub(super) async fn reopen_task(
     tx: &mut sqlx::PgConnection,
     task_id: &str,
@@ -48,8 +50,8 @@ pub(super) async fn reopen_task(
         "UPDATE tasks
          SET status = CASE WHEN status IN ('MERGE_FAILED', 'MERGED', 'PREFLIGHT_PASSED', 'GOLDBACH_PROVED')
                            THEN 'ACTIVE' ELSE status END,
-             merged_source = NULL, merged_manifest_json = NULL, merge_mode = 'single_file',
-             single_file_recovery = single_file_recovery OR $3,
+             merged_source = NULL, merged_manifest_json = NULL,
+             single_file_recovery = single_file_recovery OR ($3 AND merge_mode = 'single_file'),
              merge_error = NULL, merge_version = merge_version + $2
          WHERE task_id = $1",
     )
@@ -217,15 +219,6 @@ pub(crate) async fn apply_replan_decomposition(
         ));
     }
 
-    super::validation::check_verified_context(
-        &mut tx,
-        &locked,
-        &req.target_node_id,
-        &req.keep_children,
-        &req.shared_child_ids,
-        &req.expected_context_digest,
-    )
-    .await?;
     // 4. Validate keep_children and partition descendants into kept vs pruned.
     validate_keep_children(
         &locked.nodes,
@@ -240,6 +233,26 @@ pub(crate) async fn apply_replan_decomposition(
         &req.keep_children,
     )
     .await?;
+    let affected = super::validation::check_verified_context(
+        &mut tx,
+        &locked,
+        &req.target_node_id,
+        &req.keep_children,
+        &req.shared_child_ids,
+        &prune_ids,
+        &req.expected_context_digest,
+    )
+    .await?;
+    if let Some(pid) = req.proposal_id.as_deref() {
+        super::verified::check_proposal(
+            &mut tx,
+            &req.target_node_id,
+            pid,
+            &target_status,
+            affected.as_deref(),
+        )
+        .await?;
+    }
 
     // 5. Validate shared_child_ids (same task, unpruned, not inside target subtree).
     let unique_shared = req.shared_child_ids.clone();

@@ -122,8 +122,11 @@ async fn version_drift_after_verification_aborts_apply_without_a_receipt() {
     .unwrap();
     let execute = |args| call_tool(&service, &planner, "replan_node", args, 100.);
     conflict(execute(plan()).await, "version changed");
+    // Reservation records the pruning baseline, never a success result.
     let unchanged: bool = sqlx::query_scalar(
-        "SELECT version=2 AND replan_count=0 AND NOT EXISTS (SELECT 1 FROM submission_receipts)
+        "SELECT version=2 AND replan_count=0
+         AND NOT EXISTS (SELECT 1 FROM submission_receipts WHERE operation <> 'replan_prune')
+         AND (SELECT count(*) FROM submission_receipts WHERE operation='replan_prune' AND result_json='{}')=1
          AND (SELECT status FROM nodes WHERE node_id='branch')='LEASED'
          FROM nodes WHERE node_id='root'",
     )

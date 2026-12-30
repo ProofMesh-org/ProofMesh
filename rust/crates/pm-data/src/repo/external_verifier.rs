@@ -37,6 +37,16 @@ pub trait ExternalVerifierRepository: Send + Sync {
         Ok(())
     }
 
+    /// Snapshot the work that this plan would replace, alongside the usual
+    /// structural checks. Non-persistent test repositories have no subtree.
+    async fn preflight_replan_prune(
+        &self,
+        req: &ReplanPreflightRequest,
+    ) -> Result<Option<String>, DataError> {
+        self.preflight_replan(req).await?;
+        Ok(None)
+    }
+
     /// Approvals use the verifier queue directly, without a local job row.
     /// Revalidate a missing attempt immediately before its first dispatch.
     async fn admit_replan_approval(
@@ -305,6 +315,20 @@ impl ExternalVerifierRepository for PgRepositories {
         super::planner::replanning::dag::preflight_replan_structure(&mut tx, req).await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    async fn preflight_replan_prune(
+        &self,
+        req: &ReplanPreflightRequest,
+    ) -> Result<Option<String>, DataError> {
+        use super::planner::replanning::{dag, verified};
+        let mut tx = self.pool.begin_read_only().await?;
+        let pruned = dag::preflight_replan_structure(&mut tx, req).await?;
+        let snapshot = verified::affected_work(&mut tx, &req.target_node_id, &pruned)
+            .await
+            .map_err(dag::domain_to_data)?;
+        tx.commit().await?;
+        Ok(snapshot)
     }
 
     async fn admit_replan_approval(

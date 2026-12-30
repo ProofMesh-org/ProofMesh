@@ -2,6 +2,9 @@ use super::*;
 use pm_data::{ExternalVerifierRepository, NodeWriteRepository};
 use std::time::Duration;
 
+#[path = "approval_prune.rs"]
+mod approval_prune;
+
 #[path = "capacity.rs"]
 mod capacity;
 

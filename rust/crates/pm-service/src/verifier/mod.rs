@@ -110,6 +110,9 @@ pub struct ReplanGlueVerifyInput {
     pub instance_session: Option<String>,
     #[serde(skip)]
     pub now: f64,
+    /// An explicitly new execution can make a new pruning decision.
+    #[serde(skip)]
+    pub operation_id: Option<String>,
     /// Only approvals have a persisted proposal to retry across requests.
     pub proposal_id: Option<String>,
     /// Approval rechecks the stored author's work, independently of the reviewer.

@@ -397,6 +397,7 @@ pub(crate) async fn execute<R: NodeWriteRepository + McpProverRepository>(
                     agent_id: session.auth.agent_id.clone(),
                     instance_session: session.instance_session.clone(),
                     now,
+                    operation_id: None,
                     proposal_id: None,
                     proposal_proposer: None,
                     target_node_id: target_node_id.clone(),

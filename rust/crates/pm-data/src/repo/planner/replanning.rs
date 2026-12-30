@@ -4,6 +4,7 @@ pub(crate) mod child_specs;
 pub(crate) mod dag;
 pub(crate) mod proposals;
 pub(crate) mod validation;
+pub(crate) mod verified;
 
 use super::*;
 use crate::repo::nodes::{check_receipt_replay, insert_receipt, ReceiptKey};
