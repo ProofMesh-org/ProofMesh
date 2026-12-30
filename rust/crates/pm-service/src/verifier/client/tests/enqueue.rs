@@ -1,6 +1,165 @@
 use super::*;
 
 #[tokio::test]
+async fn resumable_primary_is_explicit_and_never_inferred_from_replan_id() {
+    let mut request = sample_request();
+    request.request_id = format!("pmreplan-{}-0", "a".repeat(64));
+    request.delivery_id.clone_from(&request.request_id);
+    let mut payload = VerifierLeanPayload {
+        request,
+        source: "theorem demo : True := trivial\n".into(),
+        signatures: vec!["theorem demo : True".into()],
+        allowed_imports: BTreeSet::new(),
+        target_module: None,
+        allow_sorry: false,
+        submitter_member_id: None,
+    };
+    let ack = json!({"status":"enqueued","request_id":payload.request.request_id}).to_string();
+    let (url, recorded, handle) = spawn_scripted_http_server(vec![
+        (200, ack.clone()),
+        (200, ack.clone()),
+        (404, String::new()),
+        (200, ack),
+    ]);
+    let mut cfg = TrustedVerifierConfig {
+        url,
+        submit_token: "local-test-submit".into(),
+        receipt_key: "local-test-key".into(),
+        fallback_receipt_keys: vec![],
+        pmev_receipt_keys: vec![],
+        worker_id: "worker".into(),
+        capability: "lean4:l1".into(),
+        environment_id: "lean436".into(),
+        required_modules: BTreeSet::new(),
+        same_host_plans: None,
+    };
+    let client = |cfg| {
+        HttpExternalVerifier::new(ExternalVerifierConfig {
+            trusted: Some(cfg),
+            reconcile_interval: Duration::from_secs(1),
+        })
+        .unwrap()
+    };
+    let remote = client(cfg.clone());
+    remote.enqueue_trusted_lean(&payload).await.unwrap();
+    remote
+        .enqueue_resumable_primary_lean(&payload)
+        .await
+        .unwrap();
+    assert!(matches!(
+        remote.probe_trusted_status(&payload.request).await,
+        Err(DomainError::NotFound(_))
+    ));
+
+    let dir = std::env::temp_dir().join(format!("pm-resume-primary-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    cfg.same_host_plans = Some(SameHostPlanConfig {
+        plans_dir: dir.clone(),
+        lean: dir.join("lean"),
+        lake: None,
+        directory: dir.join("project"),
+        revision: "1".repeat(40),
+        toolchain: "leanprover/lean4:v4.36.0".into(),
+        manifest_sha256: "2".repeat(64),
+        timeout_secs: 60,
+        memory_mb: 1024,
+    });
+    let local = client(cfg);
+    local
+        .enqueue_resumable_primary_lean(&payload)
+        .await
+        .unwrap();
+    std::fs::remove_file(same_host_plan_path(&dir, &payload.request.request_id)).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+    payload.request.capability = "lean4:l1-draft".into();
+    assert!(matches!(
+        local.enqueue_resumable_primary_lean(&payload).await,
+        Err(DomainError::BadRequest(_))
+    ));
+    handle.join().unwrap();
+    let requests = recorded.lock().unwrap();
+    let observed: Vec<_> = requests
+        .iter()
+        .map(|r| (r.path.as_str(), r.verifier_resume.as_deref()))
+        .collect();
+    assert_eq!(
+        observed,
+        [
+            ("/v1/enqueue-lean", None),
+            ("/v1/enqueue-lean", Some("primary")),
+            ("/v1/status", None),
+            ("/v1/enqueue", Some("primary")),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn only_bound_negative_acknowledgements_allow_draft_cancellation() {
+    let mut req = sample_request();
+    req.capability = "lean4:l1-draft".into();
+    let primary =
+        json!({"error":"upstream_unavailable","uncommitted":true,"request_id":req.request_id});
+    let (url, recorded, handle) = spawn_scripted_http_server(vec![
+        (503, primary.to_string()),
+        (503, json!({"error":"busy"}).to_string()),
+        (404, String::new()),
+        (503, json!({"error":"pmev_grayscale_unavailable","detail":"[uncommitted] unrelated","request_id":"other","uncommitted":true}).to_string()),
+        (503, json!({"error":"upstream_unavailable","uncommitted":true}).to_string()),
+        (502, String::new()),
+        (503, primary.to_string()),
+        (429, json!({"error":"draft_queue_capacity_exceeded"}).to_string()),
+        (429, json!({"error":"busy"}).to_string()),
+    ]);
+    let client = HttpExternalVerifier::new(ExternalVerifierConfig {
+        trusted: Some(TrustedVerifierConfig {
+            url,
+            submit_token: "local-test-submit".into(),
+            receipt_key: "local-test-key".into(),
+            fallback_receipt_keys: vec![],
+            pmev_receipt_keys: vec![],
+            worker_id: "worker".into(),
+            capability: "lean4:l1".into(),
+            environment_id: "lean436".into(),
+            required_modules: BTreeSet::new(),
+            same_host_plans: None,
+        }),
+        reconcile_interval: Duration::from_secs(1),
+    })
+    .unwrap();
+    use super::super::http::Route;
+    for (route, unsent) in [
+        (Route::Default, true),
+        (Route::Pmev, false),
+        (Route::Pmev, false),
+        (Route::Default, true),
+        (Route::Default, true),
+        (Route::Default, false),
+    ] {
+        let err = client
+            .post_enqueue_with_options("enqueue-lean", &req, &json!({"request":req}), route)
+            .await
+            .unwrap_err();
+        assert_eq!(is_confirmed_unsent(&err), unsent, "{err:?}");
+        if route == Route::Pmev {
+            assert!(pm_domain::is_pmev_unavailable(&err), "{err:?}");
+        }
+    }
+    handle.join().unwrap();
+    let requests = recorded.lock().unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r.path == "/v1/enqueue-lean")
+            .count(),
+        6
+    );
+    assert_eq!(
+        requests.iter().filter(|r| r.path == "/v1/status").count(),
+        3
+    );
+}
+
+#[tokio::test]
 async fn http_client_roundtrip_unified_trusted_and_draft_endpoints() {
     let req = sample_request();
     let mut draft_req = sample_request();
@@ -379,7 +538,10 @@ async fn pmev_lean_and_dag_enqueue_send_grayscale_header_and_verify_pmev_key_sta
         allow_sorry: false,
         submitter_member_id: Some("Ada".into()),
     };
-    assert_eq!(client.enqueue_pmev_lean(&pmev_lean).await.unwrap(), "enqueued");
+    assert_eq!(
+        client.enqueue_pmev_lean(&pmev_lean).await.unwrap(),
+        "enqueued"
+    );
 
     let dag_payload = VerifierDagPayload {
         request: dag_req.clone(),
@@ -434,11 +596,12 @@ async fn f02_pmev_enqueue_preserves_503_unavailable_and_422_structured_codes_wit
             json!({
                 "error": "pmev_grayscale_unavailable",
                 "detail": "beta_dag upstream unavailable",
+                "request_id": dag_payload.request.request_id,
                 "uncommitted": true
             })
             .to_string(),
         ),
-        // 2) Ambiguous 503 (`uncommitted: false`) followed by `/v1/status` 404 -> upgraded to uncommitted!
+        // 2) The remote write can finish after a transient 404.
         (
             503,
             json!({
@@ -516,17 +679,27 @@ async fn f02_pmev_enqueue_preserves_503_unavailable_and_422_structured_codes_wit
 
     // 1) Uncommitted 503
     let err1 = client.enqueue_trusted_dag(&dag_payload).await.unwrap_err();
-    assert!(pm_domain::is_uncommitted_pmev_unavailable(&err1), "{err1:?}");
+    assert!(
+        pm_domain::is_uncommitted_pmev_unavailable(&err1),
+        "{err1:?}"
+    );
     assert!(err1.to_string().contains("beta_dag upstream unavailable"));
 
-    // 2) Ambiguous 503 + 404 status probe -> upgraded to uncommitted
+    // 2) Ambiguous 503 + 404 status probe -> still ambiguous
     let err2 = client.enqueue_trusted_dag(&dag_payload).await.unwrap_err();
-    assert!(pm_domain::is_uncommitted_pmev_unavailable(&err2), "{err2:?}");
+    assert!(pm_domain::is_pmev_unavailable(&err2), "{err2:?}");
+    assert!(
+        !pm_domain::is_uncommitted_pmev_unavailable(&err2),
+        "{err2:?}"
+    );
 
     // 3) Ambiguous 503 + 503 status probe -> remains ambiguous (`!uncommitted`)
     let err3 = client.enqueue_trusted_dag(&dag_payload).await.unwrap_err();
     assert!(pm_domain::is_pmev_unavailable(&err3), "{err3:?}");
-    assert!(!pm_domain::is_uncommitted_pmev_unavailable(&err3), "{err3:?}");
+    assert!(
+        !pm_domain::is_uncommitted_pmev_unavailable(&err3),
+        "{err3:?}"
+    );
 
     // 4) 422 definitions_budget_exceeded
     let err4 = client.enqueue_trusted_dag(&dag_payload).await.unwrap_err();

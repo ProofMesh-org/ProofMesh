@@ -1,4 +1,62 @@
 #[tokio::test]
+async fn delayed_draft_ack_and_transient_404_keep_one_attempt_and_one_owner() {
+    let Some(r) = rig_with_connections(3).await else {
+        return;
+    };
+    let node = "n-draft-delayed";
+    r.task("t-delayed").await;
+    r.open_node("t-delayed", node).await;
+    r.claim(node, "Ada:1", "Ada", T0, 1200.).await;
+    let before = r.lease_activity(node).await;
+    let mut input = mcp_dispatch_input(
+        node,
+        "by trivial",
+        "Ada:1",
+        "Ada",
+        None,
+        None,
+        false,
+        T0 + 1.,
+    );
+    input.operation = "verify_draft".into();
+    r.api.lost_ack.store(true, Ordering::SeqCst);
+    let first = r.bridge.dispatch_mcp_proof(input.clone()).await.unwrap();
+    assert!(first.pending);
+    let missing = ExternalVerifierBridge::new(r.repo.clone(), Arc::new(RecordingTrustedApi::new()));
+    input.now = T0 + 60.;
+    let replay = || missing.dispatch_mcp_proof(input.clone());
+    let (a, b, sweep) = tokio::join!(
+        replay(),
+        replay(),
+        missing.reconcile_pending_mcp_jobs(T0 + 61.)
+    );
+    assert_eq!(sweep, 0);
+    for same in [a.unwrap(), b.unwrap()] {
+        assert!(same.pending);
+        assert_eq!(same.job_id, first.job_id);
+    }
+    assert_eq!(r.job_count_for_node(node).await, 1);
+    assert_eq!(r.verify_attempts_used(node).await, 1);
+    assert_eq!(r.lease_activity(node).await, before);
+    r.api.lost_ack.store(false, Ordering::SeqCst);
+    r.api.set_draft_completed("passed", None, "ok");
+    assert_eq!(r.bridge.reconcile_pending_mcp_jobs(T0 + 90.).await, 1);
+    assert_eq!(missing.reconcile_pending_mcp_jobs(T0 + 91.).await, 0);
+    let done = replay().await.unwrap();
+    assert!(!done.pending);
+    assert_eq!(done.job_id, first.job_id);
+    assert_eq!(r.api.enqueue_count(), 1);
+    assert_eq!(r.verify_attempts_used(node).await, 1);
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM verifications WHERE node_id=$1")
+        .bind(node)
+        .fetch_one(r.pool.pool())
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+    r.finish().await;
+}
+
+#[tokio::test]
 async fn implicit_draft_retries_share_one_job_and_charge_after_each_environment_fault() {
     let Some(r) = rig().await else {
         return;

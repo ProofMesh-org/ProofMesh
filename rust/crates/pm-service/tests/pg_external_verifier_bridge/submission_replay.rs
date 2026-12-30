@@ -310,7 +310,7 @@ async fn mcp_implicit_submission_dedup_retryable_resubmission_budget_and_abort()
     assert_eq!(r.job_count_for_node("n-imp2").await, 4);
     assert_eq!(r.verify_attempts_used("n-imp2").await, 3);
 
-    // enqueue_trusted_lean failure triggers abort_reserved_external_job -> pending job deleted, verify_attempts_used rolled back.
+    // An explicit validation rejection rolls back the attempt without probing.
     r.task("t-abort").await;
     r.open_node("t-abort", "n-abort").await;
     r.claim("n-abort", "Ada:1", "Ada", T0, 1200.0).await;
@@ -319,7 +319,7 @@ async fn mcp_implicit_submission_dedup_retryable_resubmission_budget_and_abort()
         .await
         .unwrap();
     let before_enqueue = r.api.enqueue_count();
-    r.api.fail_enqueue.store(true, Ordering::SeqCst);
+    r.api.reject_enqueue.store(true, Ordering::SeqCst);
     let mut fail_args = mcp_submit_args("n-abort", "Ada:1", "by trivial", None, None);
     fail_args["mode"] = json!("draft");
     let before = r.lease_activity("n-abort").await;
@@ -338,8 +338,8 @@ async fn mcp_implicit_submission_dedup_retryable_resubmission_budget_and_abort()
         assert_eq!(r.lease_activity("n-abort").await, before);
         assert_eq!(r.verify_attempts_used("n-abort").await, 0);
     }
-    assert_eq!(r.api.poll_calls.load(Ordering::SeqCst), probes + 3);
-    r.api.fail_enqueue.store(false, Ordering::SeqCst);
+    assert_eq!(r.api.poll_calls.load(Ordering::SeqCst), probes);
+    r.api.reject_enqueue.store(false, Ordering::SeqCst);
     assert_eq!(
         r.api.enqueue_count(),
         before_enqueue,

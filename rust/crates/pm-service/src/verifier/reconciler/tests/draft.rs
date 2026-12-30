@@ -1,6 +1,97 @@
 use super::*;
 
 #[tokio::test]
+async fn primary_unsent_confirmation_after_lost_reply_releases_only_the_pending_attempt() {
+    let repo = MemRepo::default();
+    repo.0.lock().unwrap().leaf = Some(sample_leaf());
+    let mut api = FakeApi::new(true, Err(DomainError::NotFound("not visible".into())));
+    Arc::get_mut(&mut api).unwrap().fail_enqueue = true;
+    let bridge = ExternalVerifierBridge::new(repo.clone(), api.clone());
+    let input = sample_dispatch("verify_draft", Some("lost"), &"f".repeat(64));
+    let first = bridge.dispatch_mcp_proof(input.clone()).await.unwrap();
+    assert!(first.pending);
+    assert_eq!(bridge.reconcile_pending_mcp_jobs(150.).await, 0);
+    assert_eq!(
+        repo.0
+            .lock()
+            .unwrap()
+            .leaf
+            .as_ref()
+            .unwrap()
+            .verify_attempts_used,
+        1
+    );
+
+    *api.trusted_status.lock().unwrap() = Err(DomainError::ServiceUnavailable(
+        crate::verifier::client::UNSENT_UPSTREAM.into(),
+    ));
+    let restarted = ExternalVerifierBridge::new(repo.clone(), api);
+    for now in [160., 170.] {
+        restarted.reconcile_pending_mcp_jobs(now).await;
+    }
+    let state = repo.0.lock().unwrap();
+    assert!(state.jobs.is_empty());
+    assert_eq!(state.aborted_jobs, [first.job_id]);
+    assert_eq!(state.leaf.as_ref().unwrap().verify_attempts_used, 0);
+}
+
+#[tokio::test]
+async fn accepted_draft_survives_missing_or_invalid_status_without_resubmission() {
+    for channel in [VerifierChannel::Default, VerifierChannel::Pmev] {
+        let repo = MemRepo::default();
+        repo.0.lock().unwrap().leaf = Some(sample_leaf());
+        let api = FakeApi::new(true, Err(DomainError::NotFound("not visible".into())));
+        let bridge = ExternalVerifierBridge::new(repo.clone(), api.clone());
+        let mut input = sample_dispatch("verify_draft", None, &"d".repeat(64));
+        input.verifier_channel = channel;
+        let job = bridge.dispatch_mcp_proof(input.clone()).await.unwrap();
+        let restarted = ExternalVerifierBridge::new(repo.clone(), api.clone());
+        for status in [
+            DomainError::NotFound("purged".into()),
+            DomainError::Internal("bad receipt".into()),
+            DomainError::ServiceUnavailable("timeout".into()),
+            pm_domain::format_pmev_unavailable_error("contradictory rejection after ACK", true),
+        ] {
+            *api.trusted_status.lock().unwrap() = Err(status);
+            assert_eq!(restarted.reconcile_pending_mcp_jobs(150.).await, 0);
+            let replay = restarted.dispatch_mcp_proof(input.clone()).await.unwrap();
+            assert_eq!(replay.job_id, job.job_id);
+            assert!(replay.pending);
+        }
+        assert_eq!(api.trusted_enqueues.lock().unwrap().len(), 1);
+        assert_eq!(
+            repo.0
+                .lock()
+                .unwrap()
+                .leaf
+                .as_ref()
+                .unwrap()
+                .verify_attempts_used,
+            1
+        );
+        *api.trusted_status.lock().unwrap() = Ok(TrustedJobStatus::DraftCompleted {
+            outcome: "passed".into(),
+            failure_class: None,
+            detail: None,
+            worker_id: None,
+            peak_rss_mb: None,
+        });
+        assert_eq!(restarted.reconcile_pending_mcp_jobs(200.).await, 1);
+        assert_eq!(restarted.reconcile_pending_mcp_jobs(201.).await, 0);
+        assert_eq!(
+            repo.0
+                .lock()
+                .unwrap()
+                .leaf
+                .as_ref()
+                .unwrap()
+                .verify_attempts_used,
+            1
+        );
+    }
+}
+
+#[tokio::test]
 async fn implicit_draft_reuses_the_latest_retry_across_restarts_and_rechecks_access() {
     let repo = MemRepo::default();
     repo.0.lock().unwrap().leaf = Some(LeafVerificationContext {
@@ -215,7 +306,7 @@ async fn verify_draft_never_reports_verified_or_trusted() {
 #[tokio::test]
 async fn verify_draft_infra_fault_and_permanent_fault_refund_attempts_while_compiler_checked_and_submit_proof_do_not(
 ) {
-    let cases: [(&str, Result<TrustedJobStatus, DomainError>, i32); 9] = [
+    let cases: [(&str, Result<TrustedJobStatus, DomainError>, i32); 7] = [
         (
             "draft_env_fault",
             Ok(TrustedJobStatus::DraftCompleted {
@@ -261,16 +352,6 @@ async fn verify_draft_infra_fault_and_permanent_fault_refund_attempts_while_comp
             0,
         ),
         ("exhausted", Ok(TrustedJobStatus::Exhausted), 0),
-        (
-            "not_found_404",
-            Err(DomainError::NotFound("expired".into())),
-            0,
-        ),
-        (
-            "receipt_invalid",
-            Err(DomainError::Internal("bad signature".into())),
-            0,
-        ),
         (
             "draft_failed_compiler_checked",
             Ok(TrustedJobStatus::DraftCompleted {

@@ -85,18 +85,23 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 );
                 return self.complete_mcp_fault(job, &fault.to_string(), now).await;
             }
-            Err(DomainError::NotFound(_))
-                if probe_at.is_some_and(|at| at - job.created_at > REPLAN_RECOVERY_SECS) =>
+            Err(err)
+                if (matches!(err, DomainError::NotFound(_)) || is_confirmed_unsent(&err))
+                    && probe_at.is_some_and(|at| at - job.created_at > REPLAN_RECOVERY_SECS) =>
             {
                 let probe_at = probe_at.unwrap();
                 let after_probe = probe_at + probe_started.unwrap().elapsed().as_secs_f64();
-                let fault = replan_fault(
-                    &req.request_id,
-                    "dispatch",
-                    "VERIFIER_DISPATCH_MISSING",
-                    "unacknowledged replan dispatch missing after recovery window",
-                    true,
-                );
+                let fault = if is_confirmed_unsent(&err) {
+                    unsent_replan_fault(&req.request_id)
+                } else {
+                    replan_fault(
+                        &req.request_id,
+                        "dispatch",
+                        "VERIFIER_DISPATCH_MISSING",
+                        "unacknowledged replan dispatch missing after recovery window",
+                        true,
+                    )
+                };
                 let current = self
                     .repo
                     .expire_missing_replan_job(

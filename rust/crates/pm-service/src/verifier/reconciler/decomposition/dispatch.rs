@@ -5,7 +5,7 @@ use super::{validation::validate_new_submission, ExternalVerifierBridge, InlineP
 use crate::metrics::{ImportPath, ImportProfile};
 use crate::verifier::{
     assembly::assemble_glue_obligation,
-    client::{VerifierLeanPayload, VerifierRequestEnvelope},
+    client::{is_confirmed_unsent, VerifierLeanPayload, VerifierRequestEnvelope},
     is_lean_l1_capability, McpDecompositionDispatchInput, McpDecompositionOutcome,
 };
 use pm_data::{DataError, ExternalVerifierRepository};
@@ -310,7 +310,11 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         self.import_metrics.record(ImportPath::Decompose, profile);
         match self.api.enqueue_trusted_lean(&lean_payload).await {
             Ok(_) => {}
-            Err(_) if lean_payload.request.request_id.starts_with("pminline-") => {
+            Err(err)
+                if lean_payload.request.request_id.starts_with("pminline-")
+                    && (matches!(err, DomainError::BadRequest(_) | DomainError::Conflict(_))
+                        || is_confirmed_unsent(&err)) =>
+            {
                 let public = self
                     .settle_inline_plan(
                         &reserved.record,
@@ -334,29 +338,29 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     .await;
             }
             Err(err) => {
-                if matches!(err, DomainError::BadRequest(_) | DomainError::Conflict(_)) {
-                    let _ = self
-                        .repo
+                if matches!(err, DomainError::BadRequest(_) | DomainError::Conflict(_))
+                    || is_confirmed_unsent(&err)
+                {
+                    self.repo
                         .abort_reserved_external_job(
                             &job_id,
                             &ctx.leaf.node_id,
                             ctx.leaf.lease_epoch,
                         )
-                        .await;
+                        .await
+                        .map_err(DataError::into_domain)?;
                     return Err(err);
                 }
-                match self.api.poll_trusted_status(&lean_payload.request).await {
+                match self.api.probe_trusted_status(&lean_payload.request).await {
                     Ok(_) => {}
-                    Err(DomainError::NotFound(_)) => {
-                        let _ = self
-                            .repo
-                            .abort_reserved_external_job(
-                                &job_id,
-                                &ctx.leaf.node_id,
-                                ctx.leaf.lease_epoch,
-                            )
-                            .await;
-                        return Err(err);
+                    Err(probe_err) if is_confirmed_unsent(&probe_err) => {
+                        self.complete_permanent_mcp_fault(
+                            reserved.record,
+                            "decomposition request was not sent",
+                            now + dispatch_started.elapsed().as_secs_f64(),
+                        )
+                        .await?;
+                        return Err(probe_err);
                     }
                     Err(probe_err) => {
                         tracing::warn!(

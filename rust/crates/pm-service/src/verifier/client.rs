@@ -32,6 +32,15 @@ const SIGNING_DOMAIN: &[u8] = b"pm-verifier-v1\n";
 pub const MAX_SAME_HOST_PLAN_BYTES: usize = 2 * 1024 * 1024;
 const SAME_HOST_PLAN_SIZE_ERROR_PREFIX: &str = "assembled same-host Lean plan is ";
 
+// Only emitted locally on a confirmed pre-send failure or a matching
+// negative acknowledgement. Never populated from a remote diagnostic.
+pub(super) const UNSENT_UPSTREAM: &str = "external verifier did not accept the request";
+
+pub(super) fn is_confirmed_unsent(error: &DomainError) -> bool {
+    pm_domain::is_uncommitted_pmev_unavailable(error)
+        || matches!(error, DomainError::ServiceUnavailable(msg) if msg == UNSENT_UPSTREAM)
+}
+
 pub(crate) fn is_same_host_plan_size_rejection(error: &DomainError) -> bool {
     matches!(
         error,
@@ -291,6 +300,16 @@ pub trait ExternalVerifierApi: Send + Sync {
         &self,
         payload: &VerifierLeanPayload,
     ) -> Result<String, DomainError>;
+
+    /// For deterministic, status-first primary jobs only (approval, merge,
+    /// closure). A router may permit another attempt on the same binding
+    /// after a confirmed zero-byte connect failure.
+    async fn enqueue_resumable_primary_lean(
+        &self,
+        payload: &VerifierLeanPayload,
+    ) -> Result<String, DomainError> {
+        self.enqueue_trusted_lean(payload).await
+    }
 
     /// Enqueues a PMEV grayscale single-file Lean payload (`<= 12 MiB` JSON) via
     /// `POST /v1/enqueue-lean` carrying `X-ProofMesh-Verifier-Channel: pmev`.
