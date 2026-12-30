@@ -253,6 +253,36 @@ async fn fast_claim_and_slow_extensions_observe_the_same_quota_clock() {
         matches!(repo.reserve_external_job(&job("submit_proof", slow)).await,
         Err(DataError::Conflict(msg)) if msg.contains("stale or inactive lease"))
     );
+
+    // On B's live lease a fast renewal must not add time, and a slow
+    // KEEP_LEASE checkpoint must not lose time from its requested TTL.
+    let before = db_now(&pool).await;
+    let renewed = repo
+        .renew_lease(&RenewLeaseRequest {
+            node_id: "b".into(),
+            now: fast,
+            ..renew
+        })
+        .await
+        .unwrap();
+    let between = db_now(&pool).await;
+    repo.save_checkpoint(&SaveCheckpointRequest {
+        node_id: "b".into(),
+        lease_ttl_seconds: Some(1800.),
+        ..save
+    })
+    .await
+    .unwrap();
+    let after = db_now(&pool).await;
+    let saved_expiry: f64 =
+        sqlx::query_scalar("SELECT lease_expires_at FROM nodes WHERE node_id='b'")
+            .fetch_one(pool.pool())
+            .await
+            .unwrap();
+    let renewed_expiry = renewed.lease_expires_at.unwrap();
+    assert!((between + 1800.0..=after + 1800.0).contains(&saved_expiry));
+    assert!((before + 1200.0..=between + 1200.0).contains(&renewed_expiry));
+
     let occupied: Vec<String> = sqlx::query_scalar(
         "SELECT node_id FROM proof_quota WHERE NOT released
          AND quota_until > extract(epoch FROM clock_timestamp())::float8",

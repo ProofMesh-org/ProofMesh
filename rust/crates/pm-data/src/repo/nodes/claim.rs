@@ -52,6 +52,18 @@ pub(super) fn effective_checkpoint_lease_ttl(lease_ttl_seconds: Option<f64>) -> 
         .unwrap_or(DEFAULT_CHECKPOINT_LEASE_TTL_SECONDS)
 }
 
+// Validate at the post-lock primary time, but charge pool and lock waits
+// against the requested TTL. Simulated fixtures advance by the same interval.
+async fn extension_times(
+    db: &mut sqlx::PgConnection,
+    caller_now: f64,
+    started: std::time::Instant,
+) -> Result<(f64, f64), DataError> {
+    let elapsed = started.elapsed().as_secs_f64();
+    let checked_at = super::member_quota::lease_now(db, caller_now + elapsed).await?;
+    Ok((checked_at - elapsed, checked_at))
+}
+
 pub(super) fn compute_renew_expiry(
     now: f64,
     lease_ttl_seconds: f64,

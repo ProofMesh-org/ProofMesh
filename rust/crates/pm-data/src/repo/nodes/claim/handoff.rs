@@ -73,7 +73,7 @@ pub(crate) async fn save_checkpoint(
         }
     }
 
-    let checked_at = lease_now(&mut tx, req.now + started.elapsed().as_secs_f64()).await?;
+    let (requested_at, checked_at) = super::extension_times(&mut tx, req.now, started).await?;
     if status != "LEASED"
         || claimed_by.as_deref() != Some(req.agent_id.as_str())
         || !lease_expires_at.is_some_and(|exp| exp > checked_at)
@@ -109,14 +109,14 @@ pub(crate) async fn save_checkpoint(
     } else {
         let policy = current_schedule_policy(&mut tx, checked_at).await?;
         let ttl = effective_checkpoint_lease_ttl(req.lease_ttl_seconds);
-        let capped_proposed = capped_expiry(&policy, &task_id, req.now + ttl);
+        let capped_proposed = capped_expiry(&policy, &task_id, requested_at + ttl);
         let initial_deadline_after = if has_draft {
             None
         } else {
             initial_activity_deadline_at
         };
         let next_expiry = compute_checkpoint_keep_lease_expiry(
-            req.now,
+            requested_at,
             lease_expires_at,
             initial_deadline_after,
             capped_proposed,
