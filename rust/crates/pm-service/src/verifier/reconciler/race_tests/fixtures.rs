@@ -1,6 +1,6 @@
-struct FailingApi {
-    enqueue_err: DomainError,
-    poll_res: Result<TrustedJobStatus, DomainError>,
+pub(super) struct FailingApi {
+    pub(super) enqueue_err: DomainError,
+    pub(super) poll_res: Result<TrustedJobStatus, DomainError>,
 }
 
 #[async_trait]

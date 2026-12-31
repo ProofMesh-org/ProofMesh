@@ -1,5 +1,35 @@
 use super::*;
 
+#[tokio::test]
+async fn unsent_replan_is_retryable_only_after_confirmed_failure() {
+    for lost in [false, true] {
+        let (repo, queue, bridge) = replan_fixture();
+        let unsent =
+            DomainError::ServiceUnavailable(crate::verifier::client::UNSENT_UPSTREAM.into());
+        *queue.enqueue_error.lock().unwrap() = Some(if lost {
+            DomainError::ServiceUnavailable("lost reply".into())
+        } else {
+            unsent.clone()
+        });
+        let first = bridge.verify_replan_glue(execute(100.)).await;
+        if lost {
+            queued(first.unwrap());
+            *queue.probe_error.lock().unwrap() =
+                Some(DomainError::ServiceUnavailable("timeout".into()));
+            assert_eq!(bridge.reconcile_pending_mcp_jobs(170.).await, 0);
+            *queue.probe_error.lock().unwrap() = Some(unsent);
+            assert_eq!(bridge.reconcile_pending_mcp_jobs(171.).await, 1);
+        } else {
+            assert!(matches!(first, Err(DomainError::ServiceUnavailable(_))));
+        }
+        let fault = assert_fault(&repo, "VERIFIER_DISPATCH_UNSENT", "dispatch", true);
+        assert_eq!(queue.enqueues.load(Ordering::Relaxed), 1);
+        let second = queued(bridge.verify_replan_glue(execute(180.)).await.unwrap());
+        assert_ne!(fault["request_id"], second["request_id"]);
+        assert_eq!(queue.enqueues.load(Ordering::Relaxed), 2);
+    }
+}
+
 fn replan_fixture() -> (MemRepo, Arc<Queue>, ExternalVerifierBridge<MemRepo>) {
     let repo = MemRepo::default();
     repo.0.lock().unwrap().leaf = Some(sample_leaf());

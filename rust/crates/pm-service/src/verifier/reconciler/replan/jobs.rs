@@ -6,11 +6,22 @@ mod reconcile;
 
 use super::super::{extract_peak_rss_mb, infra_execution_class, DISPATCH_TIMEOUT_SECS};
 use super::*;
+use crate::verifier::client::is_confirmed_unsent;
 use serde_json::Value;
 
 // Allow one dispatch grace period for the initial POST and one for an
 // authorized replay. A resend near the deadline gets its own RPC grace.
 const REPLAN_RECOVERY_SECS: f64 = 2.0 * DISPATCH_TIMEOUT_SECS;
+
+fn unsent_replan_fault(request_id: &str) -> Value {
+    replan_fault(
+        request_id,
+        "dispatch",
+        "VERIFIER_DISPATCH_UNSENT",
+        "verifier confirmed the replan request was not sent",
+        true,
+    )
+}
 
 fn replan_fault(
     request_id: &str,

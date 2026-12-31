@@ -149,9 +149,7 @@ pub fn project_client_error(err: &DomainError) -> ClientErrorProjection {
         DomainError::Forbidden(msg) => project_message(ClientErrorKind::Forbidden, msg),
         DomainError::NotFound(msg) => project_message(ClientErrorKind::NotFound, msg),
         DomainError::Conflict(msg) => project_message(ClientErrorKind::Conflict, msg),
-        DomainError::TooManyRequests(msg) => {
-            project_message(ClientErrorKind::TooManyRequests, msg)
-        }
+        DomainError::TooManyRequests(msg) => project_message(ClientErrorKind::TooManyRequests, msg),
         DomainError::ServiceUnavailable(msg) => {
             project_message(ClientErrorKind::ServiceUnavailable, msg)
         }

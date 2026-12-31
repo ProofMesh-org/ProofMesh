@@ -1,5 +1,70 @@
 use super::*;
 
+#[tokio::test]
+async fn original_fallback_survives_lost_ack_and_stale_inline_rejection() {
+    let unsent = DomainError::ServiceUnavailable(crate::verifier::client::UNSENT_UPSTREAM.into());
+    for lost in [false, true] {
+        let repo = MemRepo::default();
+        repo.0.lock().unwrap().leaf = Some(sample_leaf());
+        let bridge = ExternalVerifierBridge::new(repo.clone(), selected_api())
+            .with_glue_inline_wait(Duration::ZERO);
+        let input = sample_decomp_input("submit_skeleton", Some("inline-unsent"), &"f".repeat(64));
+        assert!(matches!(
+            bridge.dispatch_mcp_decomposition(input).await,
+            Err(DomainError::ServiceUnavailable(_))
+        ));
+        let mut old = repo
+            .list_pending_external_jobs(1)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert!(old.verifier_request_id.starts_with("pminline-"));
+        let failed = ExternalVerifierBridge::new(
+            repo.clone(),
+            Arc::new(race_tests::FailingApi {
+                enqueue_err: if lost {
+                    DomainError::ServiceUnavailable("lost response".into())
+                } else {
+                    unsent.clone()
+                },
+                poll_res: Ok(formal_result(false)),
+            }),
+        );
+        assert_eq!(
+            failed.reconcile_pending_mcp_jobs(142.).await,
+            usize::from(!lost)
+        );
+        let fallback = repo.get_external_job(&old.job_id).await.unwrap().unwrap();
+        assert!(fallback.verifier_request_id.starts_with("pending-"));
+        assert!(fallback.verifier_request_json.contains("pmjob-"));
+        if !lost {
+            assert!(fallback.is_retryable_failure());
+            assert!(repo.0.lock().unwrap().committed_decomps.is_empty());
+            continue;
+        }
+        // Simulate a stale poll that started before the original replaced
+        // the unacknowledged inline request. It must not retire the fallback.
+        old.verifier_request_id = fallback.verifier_request_id;
+        let stale =
+            ExternalVerifierBridge::new(repo.clone(), FakeApi::new(true, Err(unsent.clone())));
+        assert!(
+            stale
+                .reconcile_trusted_mcp_job(old, 143.)
+                .await
+                .unwrap()
+                .pending
+        );
+        let accepted = FakeApi::new(true, Ok(formal_result(true)));
+        let restarted = ExternalVerifierBridge::new(repo.clone(), accepted.clone());
+        assert_eq!(restarted.reconcile_pending_mcp_jobs(144.).await, 1);
+        assert!(accepted.trusted_enqueues.lock().unwrap().is_empty());
+        let state = repo.0.lock().unwrap();
+        assert_eq!(state.committed_decomps.len(), 1);
+        assert_eq!(state.committed_decomps[0].children.len(), 1);
+    }
+}
+
 fn selected_api() -> Arc<FakeApi> {
     let mut api = FakeApi::new(
         true,

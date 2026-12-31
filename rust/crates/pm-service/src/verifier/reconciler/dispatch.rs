@@ -1,6 +1,7 @@
 //! MCP verifier runtime entry points, proof reservation, and idempotent replay.
 
 use super::*;
+use crate::verifier::client::is_confirmed_unsent;
 
 /// Resolve the effective lease holder for `dispatch_mcp_proof` (`BLIND-J1A-02` / `DEC-17`).
 ///
@@ -450,10 +451,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
         self.import_metrics
             .record(path, ImportProfile::classify(&effective_imports_set));
 
-        let is_pmev_direct_data_lane = matches!(
-            outbound,
-            OutboundDispatch::PmevLean(_) | OutboundDispatch::PmevDag(_)
-        );
+        let routed = is_draft || !matches!(outbound, OutboundDispatch::DefaultLean(_));
         let (outbound_request, enqueue_res) = match &outbound {
             OutboundDispatch::DefaultLean(lp) => {
                 (&lp.request, self.api.enqueue_trusted_lean(lp).await)
@@ -462,43 +460,39 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
             OutboundDispatch::PmevDag(dp) => (&dp.request, self.api.enqueue_trusted_dag(dp).await),
         };
         if let Err(err) = enqueue_res {
-            let definitely_uncommitted = matches!(
-                err,
-                DomainError::BadRequest(_) | DomainError::Conflict(_)
-            ) || (is_pmev_direct_data_lane
-                && pm_domain::is_uncommitted_pmev_unavailable(&err));
-            let rejected = if definitely_uncommitted {
-                true
+            // A conflict may indicate an existing owner. Retain the reservation.
+            if routed && matches!(err, DomainError::Conflict(_)) {
+                tracing::warn!(job_id = %job_id, "verifier route conflict; retaining original reservation");
+                return Err(err);
+            }
+            let rejection = if matches!(err, DomainError::BadRequest(_) | DomainError::Conflict(_))
+                || is_confirmed_unsent(&err)
+            {
+                Some(err)
             } else {
                 match self.api.probe_trusted_status(outbound_request).await {
-                    Ok(_) => false,
-                    // Data-only PMEV lanes (`PmevLean` / `PmevDag`) write no local
-                    // `same_host_plans` file, so an HTTP 404 from `/v1/status` proves
-                    // the remote verifier did not store the job (both draft & final).
-                    Err(DomainError::NotFound(_)) if is_draft || is_pmev_direct_data_lane => true,
-                    Err(probe_err)
-                        if is_pmev_direct_data_lane
-                            && pm_domain::is_pmev_unavailable(&err)
-                            && pm_domain::is_uncommitted_pmev_unavailable(&probe_err) =>
-                    {
-                        true
-                    }
+                    Ok(_) => None,
+                    Err(probe_err) if is_confirmed_unsent(&probe_err) => Some(probe_err),
                     Err(probe_err) => {
+                        // The write may still be in progress even after a 404.
                         tracing::warn!(
                             job_id = %job_id,
                             enqueue_err = %err,
                             probe_err = %probe_err,
                             "enqueue failed with ambiguous status; retaining pending reservation for reconciliation"
                         );
+                        if is_draft {
+                            return Ok((reserved.record.to_public(), import_hint));
+                        }
                         return Err(err);
                     }
                 }
             };
-            if rejected {
-                let _ = self
-                    .repo
+            if let Some(err) = rejection {
+                self.repo
                     .abort_reserved_external_job(&job_id, &ctx.node_id, ctx.lease_epoch)
-                    .await;
+                    .await
+                    .map_err(DataError::into_domain)?;
                 return Err(err);
             }
         }

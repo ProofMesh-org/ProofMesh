@@ -1,4 +1,40 @@
 #[tokio::test]
+async fn draft_routing_conflict_or_missing_enqueue_ack_preserves_original_reservation() {
+    for channel in [VerifierChannel::Default, VerifierChannel::Pmev] {
+        for (err, conflict) in [
+            (DomainError::Conflict("request_conflict".into()), true),
+            (DomainError::ServiceUnavailable("timeout".into()), false),
+        ] {
+            let repo = RaceRepo::default();
+            repo.0.lock().unwrap().leaf = Some(leaf_fixture());
+            let bridge = ExternalVerifierBridge::new(
+                repo.clone(),
+                Arc::new(FailingApi {
+                    enqueue_err: err,
+                    poll_res: Err(DomainError::NotFound("write still pending".into())),
+                }),
+            );
+            let mut input = proof_input("draft-route");
+            input.operation = "verify_draft".into();
+            input.verifier_channel = channel;
+            let result = bridge.dispatch_mcp_proof(input).await;
+            let state = repo.0.lock().unwrap();
+            assert!(state.aborted.is_empty());
+            assert_eq!(state.jobs.len(), 1);
+            let stored = state.jobs.values().next().unwrap();
+            assert!(stored.verifier_request_id.starts_with("pending-"));
+            if conflict {
+                assert!(matches!(result, Err(DomainError::Conflict(_))));
+            } else {
+                let reserved = result.unwrap();
+                assert!(reserved.pending);
+                assert_eq!(reserved.job_id, stored.job_id);
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn ambiguous_enqueue_and_missing_status_retain_proof_but_rejection_aborts() {
     // 1) Proof enqueue 503 + compensating status 503 -> retain reservation.
     let repo1 = RaceRepo::default();

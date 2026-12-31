@@ -468,10 +468,8 @@ async fn pmev_503_unavailable_propagates_code_aborts_pending_zst_and_allows_imme
     let Some(rig) = rig().await else { return };
     rig.task("t-f02").await;
     rig.open_node("t-f02", "n-bob-dag").await;
-    rig.open_node("t-f02", "n-bob-6m").await;
 
     let l_dag = rig.claim("n-bob-dag", "Bob:1", "Bob", T0, 1800.0).await;
-    let l_6m = rig.claim("n-bob-6m", "Bob:2", "Bob", T0, 1800.0).await;
     sqlx::query("UPDATE nodes SET max_verify_attempts = 3 WHERE node_id = 'n-bob-dag'")
         .execute(rig.pool.pool())
         .await
@@ -479,7 +477,6 @@ async fn pmev_503_unavailable_propagates_code_aborts_pending_zst_and_allows_imme
 
     let mcp = rig.mcp_service();
     let bob1 = prover_session("Bob", "1");
-    let bob2 = prover_session("Bob", "2");
 
     let dag_modules = json!([
         {
@@ -547,36 +544,10 @@ async fn pmev_503_unavailable_propagates_code_aborts_pending_zst_and_allows_imme
             .contains("[uncommitted]"));
     }
 
-    // 1c) Single-file 6 MiB `verifier_channel = "pmev"` + ambiguous 503 with 404 `/v1/status` probe
-    //     ALSO aborts the reservation cleanly!
     rig.api.pmev_503_uncommitted.store(false, Ordering::SeqCst);
-    rig.api
-        .pmev_503_ambiguous_with_404_probe
-        .store(true, Ordering::SeqCst);
-    let six_mib_body = format!("-- {}\nby trivial\n", "x".repeat(6 * 1024 * 1024));
-    let single_err = mcp
-        .enqueue_verification_job_http(
-            &bob2,
-            &json!({
-                "operation": "submit_proof",
-                "verifier_channel": "pmev",
-                "node_id": "n-bob-6m",
-                "agent_id": "Bob:2",
-                "proof_body": six_mib_body,
-                "lease_epoch": l_6m.lease_epoch,
-                "submission_id": "sub-bob-6m-503"
-            }),
-            T0 + 3.0,
-        )
-        .await
-        .unwrap_err();
-    assert!(pm_domain::is_pmev_unavailable(&single_err), "{single_err:?}");
-    rig.api
-        .pmev_503_ambiguous_with_404_probe
-        .store(false, Ordering::SeqCst);
 
     // 2) Verify PG16 invariant: ZERO `pending = TRUE` zombie rows, ZERO `payload_zst` residue,
-    //    both nodes remain `'LEASED'` (`verifying_job_id IS NULL`), and `verify_attempts_used == 0`!
+    //    node remains `'LEASED'` (`verifying_job_id IS NULL`), and `verify_attempts_used == 0`!
     let (pending_cnt, zst_cnt): (i64, i64) = sqlx::query_as(
         "SELECT
             count(*) FILTER (WHERE pending = TRUE),
@@ -589,7 +560,8 @@ async fn pmev_503_unavailable_propagates_code_aborts_pending_zst_and_allows_imme
     assert_eq!(pending_cnt, 0, "503 must leave zero pending zombie jobs in PG16");
     assert_eq!(zst_cnt, 0, "503 must leave zero payload_zst bytes in PG16");
 
-    for nid in ["n-bob-dag", "n-bob-6m"] {
+    {
+        let nid = "n-bob-dag";
         let (status, ver_null, attempts): (String, bool, i32) = sqlx::query_as(
             "SELECT status, verifying_job_id IS NULL, verify_attempts_used
              FROM nodes WHERE node_id = $1",
@@ -648,5 +620,59 @@ async fn pmev_503_unavailable_propagates_code_aborts_pending_zst_and_allows_imme
     assert_eq!(recovered["pending"], true);
     assert_eq!(rig.api.dag_enqueued.lock().unwrap().len(), 1);
 
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn pmev_ambiguous_503_and_404_preserve_large_proof_and_owner() {
+    let Some(rig) = rig().await else { return };
+    rig.task("t-f02").await;
+    rig.open_node("t-f02", "n-bob-6m").await;
+    let l_6m = rig.claim("n-bob-6m", "Bob:2", "Bob", T0, 1800.0).await;
+    let bob2 = prover_session("Bob", "2");
+    let mcp = rig.mcp_service();
+
+    rig.api
+        .pmev_503_ambiguous_with_404_probe
+        .store(true, Ordering::SeqCst);
+    let six_mib_body = format!("-- {}\nby trivial\n", "x".repeat(6 * 1024 * 1024));
+    let single_err = mcp
+        .enqueue_verification_job_http(
+            &bob2,
+            &json!({
+                "operation": "submit_proof",
+                "verifier_channel": "pmev",
+                "node_id": "n-bob-6m",
+                "agent_id": "Bob:2",
+                "proof_body": six_mib_body,
+                "lease_epoch": l_6m.lease_epoch,
+                "submission_id": "sub-bob-6m-503"
+            }),
+            T0 + 3.0,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        pm_domain::is_pmev_unavailable(&single_err),
+        "{single_err:?}"
+    );
+    rig.api
+        .pmev_503_ambiguous_with_404_probe
+        .store(false, Ordering::SeqCst);
+
+    assert!(!pm_domain::is_uncommitted_pmev_unavailable(&single_err));
+    let jobs = rig.repo.list_pending_external_jobs(2).await.unwrap();
+    assert_eq!(jobs.len(), 1);
+    let job = &jobs[0];
+    assert!(job.verifier_request_id.starts_with("pending-"));
+    assert_eq!(job.verifier_channel, "pmev");
+    assert!(job.payload_zst.is_some());
+    assert_eq!(rig.bridge.reconcile_pending_mcp_jobs(T0 + 60.).await, 0);
+    let state: (String, String) =
+        sqlx::query_as("SELECT status, verifying_job_id FROM nodes WHERE node_id = 'n-bob-6m'")
+            .fetch_one(rig.pool.pool())
+            .await
+            .unwrap();
+    assert_eq!(state, ("VERIFYING".into(), job.job_id.clone()));
     rig.finish().await;
 }

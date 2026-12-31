@@ -19,6 +19,20 @@ fn environment_fault(job: &ExternalVerificationJobRecord, message: &str) -> Stri
 }
 
 impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
+    /// Missing status can mean a delayed write or lost in-memory PMV state.
+    /// A retryable terminal fault would allow an implicit resubmission.
+    pub(super) async fn reconcile_unconfirmed_draft(
+        &self,
+        job: ExternalVerificationJobRecord,
+        now: f64,
+    ) -> Result<PublicVerificationJobRecord, DomainError> {
+        self.repo
+            .touch_external_job(&job.job_id, now)
+            .await
+            .map_err(DataError::into_domain)?;
+        Ok(job.to_public())
+    }
+
     /// A 404, transport failure or invalid receipt cannot win a race against
     /// a valid proof. Only the repository can check whether the original
     /// lease is still eligible, under the same lock as proof settlement.

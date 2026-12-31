@@ -223,7 +223,7 @@ impl<R: MergeTaskRepository> ExternalVerifierBridge<R> {
                     ImportPath::SingleFile,
                     ImportProfile::classify(&module.effective_imports),
                 );
-                match self.api.enqueue_trusted_lean(&payload).await {
+                match self.api.enqueue_resumable_primary_lean(&payload).await {
                     Ok(_) => {
                         self.schedule_merge_retry(
                             &task.task_id,

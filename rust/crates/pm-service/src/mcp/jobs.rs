@@ -328,9 +328,7 @@ pub(super) fn decode_proof_delivery_command(
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => Some(s.trim()),
         Some(_) => {
-            return Err(
-                DomainError::BadRequest("verifier_channel must be a string".into()).into(),
-            );
+            return Err(DomainError::BadRequest("verifier_channel must be a string".into()).into());
         }
     };
     let verifier_channel =
@@ -720,8 +718,8 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             let mod_digests: Vec<Value> = raw_modules
                 .iter()
                 .map(|m| {
-                    let meta_bytes =
-                        serde_json::to_vec(&(&m.imports, &m.deps, &m.signatures)).unwrap_or_default();
+                    let meta_bytes = serde_json::to_vec(&(&m.imports, &m.deps, &m.signatures))
+                        .unwrap_or_default();
                     json!({
                         "module_name": m.module_name,
                         "path": m.path,

@@ -8,7 +8,7 @@ use crate::verifier::{
     assembly::{
         assemble_glue_obligation, assemble_leaf_obligation, specialize_glue, AssembledLeanLeaf,
     },
-    client::{VerifierLeanPayload, VerifierRequestEnvelope},
+    client::{is_confirmed_unsent, VerifierLeanPayload, VerifierRequestEnvelope},
 };
 use pm_data::{DataError, ExternalVerifierRepository};
 use pm_domain::{
@@ -171,16 +171,42 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             allow_sorry: false,
             submitter_member_id: Some(req.member_key.clone()),
         };
+        // Persist the polling identity before sending. Only the winner of
+        // this plan change may enqueue the original after an inline failure.
+        let Some(reserved) = self
+            .repo
+            .replace_decomposition_plan(
+                job,
+                &format!("pending-{}", &job.job_id[3..]),
+                &json!(payload.request).to_string(),
+                &json!(req).to_string(),
+                now + started.elapsed().as_secs_f64(),
+            )
+            .await
+            .map_err(DataError::into_domain)?
+        else {
+            return Ok(self
+                .repo
+                .get_external_job(&job.job_id)
+                .await
+                .map_err(DataError::into_domain)?
+                .as_ref()
+                .unwrap_or(job)
+                .to_public());
+        };
         self.import_metrics.record(
             ImportPath::Decompose,
             ImportProfile::classify(&original.effective_imports),
         );
         match self.api.enqueue_trusted_lean(&payload).await {
             Ok(_) => {}
-            Err(DomainError::BadRequest(_) | DomainError::Conflict(_)) => {
+            Err(err)
+                if matches!(err, DomainError::BadRequest(_) | DomainError::Conflict(_))
+                    || is_confirmed_unsent(&err) =>
+            {
                 return self
                     .complete_permanent_mcp_fault(
-                        job.clone(),
+                        reserved,
                         "verifier rejected original decomposition request",
                         now,
                     )
@@ -190,16 +216,15 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         }
         let record = self
             .repo
-            .replace_decomposition_plan(
-                job,
+            .attach_external_job_request(
+                &reserved.job_id,
                 &payload.request.request_id,
-                &json!(payload.request).to_string(),
-                &json!(req).to_string(),
+                &reserved.verifier_request_json,
                 now + started.elapsed().as_secs_f64(),
             )
             .await
             .map_err(DataError::into_domain)?;
         tracing::info!(job_id = %job.job_id, extra_formal_checks = 1, "verifying original decomposition after auto-close");
-        Ok(record.as_ref().unwrap_or(job).to_public())
+        Ok(record.as_ref().unwrap_or(&reserved).to_public())
     }
 }

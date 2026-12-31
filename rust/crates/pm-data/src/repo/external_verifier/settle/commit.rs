@@ -75,7 +75,10 @@ pub(in crate::repo::external_verifier) async fn commit_verified_proof_and_comple
     }
     let payload: serde_json::Value = serde_json::from_str(&job.payload_json)
         .map_err(|_| DataError::Decode("invalid proof payload".into()))?;
-    let body_matches = match payload.get("proof_body").and_then(serde_json::Value::as_str) {
+    let body_matches = match payload
+        .get("proof_body")
+        .and_then(serde_json::Value::as_str)
+    {
         Some(stored_body) => stored_body == commit_req.proof_body,
         None => payload
             .get("proof_body_sha256")
