@@ -2,6 +2,7 @@ name: proofmesh-staging
 
 x-runtime: &runtime
   pull_policy: never
+  stop_signal: SIGTERM
   stop_grace_period: 90s
   user: "997:991"
   read_only: true
@@ -69,6 +70,7 @@ services:
 
   web:
     <<: *runtime
+    stop_signal: SIGQUIT
     image: ${WEB_IMAGE:?missing web image}
     ports: ["127.0.0.1:18780:8080"]
     entrypoint: ["nginx", "-c", "/site-nginx.conf", "-g", "daemon off;"]

@@ -7,7 +7,10 @@ import unittest
 from unittest.mock import patch
 import subprocess
 
-import receive
+if __package__:
+    from . import receive
+else:
+    import receive
 
 
 def archive(files):

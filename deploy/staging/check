@@ -1,0 +1,26 @@
+#!/bin/bash
+set -euo pipefail
+cd /opt/proofmesh-staging
+docker compose ps --format '{{.Service}} {{.Image}} {{.Status}}'
+for service in host verifier web; do
+    id=$(docker compose ps -q "$service")
+    test -n "$id"
+    test "$(docker inspect -f '{{.State.Health.Status}}' "$id")" = healthy
+    image=$(docker inspect -f '{{.Config.Image}}' "$id")
+    grep -Fxq "${service^^}_IMAGE=$image" .env
+    sha=${image#*:}
+    sha=${sha%-*}
+    case "$service" in
+        host) test "$(curl -fsS --max-time 10 http://127.0.0.1:8788/api/runtime | jq -r .commit)" = "$sha" ;;
+        verifier) curl -fsS --max-time 5 http://127.0.0.1:8791/healthz >/dev/null ;;
+        web) test "$(curl -fsS --max-time 5 http://127.0.0.1:18780/release.txt)" = "$sha" ;;
+    esac
+done
+for unit in docker nginx postgresql proofmesh-pg-backup.timer proofmesh-obs-backup.timer; do
+    systemctl is-active --quiet "$unit" || { echo "$unit is not active"; exit 1; }
+done
+for job in proofmesh-pg-backup proofmesh-obs-backup; do
+    test "$(systemctl show "$job.service" -p Result --value)" = success || { echo "$job failed"; exit 1; }
+done
+df -h /
+echo "Staging checks passed"

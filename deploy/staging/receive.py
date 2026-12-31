@@ -1,10 +1,9 @@
 #!/usr/bin/python3 -I
 """Root-owned staging receiver. Only fixed service names are allowed by sudoers."""
 import datetime
-import fcntl
 import hashlib
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shutil
 import subprocess
@@ -33,7 +32,7 @@ def unpack(stream, dest, service, sha):
     total = 0
     with tarfile.open(fileobj=stream, mode="r|gz") as archive:
         for i, item in enumerate(archive):
-            path = Path(item.name)
+            path = PurePosixPath(item.name)
             total += item.size
             if i > 10000 or total > 256 * 1024**2 or path.is_absolute() or ".." in path.parts:
                 raise ValueError("invalid archive")
@@ -57,7 +56,7 @@ def unpack(stream, dest, service, sha):
             raise ValueError("missing React root")
         for ext in ("js", "css"):
             entry = re.search(r'"/(assets/index-[\w-]+\.' + ext + ')"', html)
-            if not entry or Path(entry[1]) not in seen:
+            if not entry or PurePosixPath(entry[1]) not in seen:
                 raise ValueError("missing web entry")
         (dest / "release.txt").write_text(sha + "\n")
         return
@@ -133,6 +132,8 @@ def deploy(service, sha, bootstrap=False):
 
 
 if __name__ == "__main__":
+    import fcntl
+
     os.umask(0o022)
     service = sys.argv[1]
     if service not in SERVICES:
