@@ -1,6 +1,8 @@
 mod tokens;
 mod web;
 
+mod formal_compute;
+
 use super::{build_host_router_with_github, create_test_schema, lookup, spawn, HostConfig};
 use pm_data::{PgPoolConfig, PgPoolHandle};
 use pm_service::auth::sha256_bearer;

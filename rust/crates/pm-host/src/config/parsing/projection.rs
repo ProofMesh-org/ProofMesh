@@ -140,6 +140,10 @@ impl fmt::Debug for HostConfig {
             )
             .field("planner_can_create_tasks", &self.planner_can_create_tasks)
             .field("external_verifier", &self.external_verifier)
+            .field(
+                "router_notifications",
+                &self.verifier_router_terminal_token.is_some(),
+            )
             .field("delivery_verifiers", &self.delivery_verifiers)
             .field(
                 "verifier_quarantine_token",
@@ -148,6 +152,7 @@ impl fmt::Debug for HostConfig {
                     .as_ref()
                     .map(|_| "[REDACTED]"),
             )
+            .field("formal_compute_enabled", &self.formal_compute.is_some())
             .field("multi_merge", &self.multi_merge)
             .finish()
     }

@@ -374,6 +374,17 @@ pub fn build_router(state: AppState) -> Router {
             "/internal/verifiers/quarantine",
             post_route!(routes::account::internal_verifier_quarantine),
         );
+        if state.formal_compute.is_some() {
+            app = app
+                .route(
+                    "/api/internal/verifiers/formal/permit",
+                    post_route!(routes::formal_compute::permit),
+                )
+                .route(
+                    "/api/internal/verifiers/formal/decide",
+                    post_route!(routes::formal_compute::decide),
+                );
+        }
     }
     if state.multi_merge().is_some() {
         app = app

@@ -180,7 +180,10 @@ pub struct HostConfig {
     pub pmev_settlement_token: Option<String>,
     pub external_verifier: Option<ExternalVerifierConfig>,
     pub delivery_verifiers: Vec<(String, ExternalVerifierConfig)>,
+    pub verifier_stats_pools: BTreeMap<String, BTreeSet<String>>,
     pub verifier_quarantine_token: Option<String>,
+    pub verifier_router_terminal_token: Option<String>,
+    pub formal_compute: Option<pm_service::formal_compute::FormalComputeConfig>,
     pub multi_merge: Option<MultiMergeConfig>,
 }
 
@@ -625,6 +628,12 @@ impl HostConfig {
         let external_verifier = verifier::parse_external_verifier(&lookup)?;
         let verifier_quarantine_token =
             verifier::parse_verifier_quarantine_token(&lookup, external_verifier.as_ref())?;
+        let formal_compute = verifier::parse_formal_compute(
+            &lookup,
+            external_verifier.as_ref(),
+            verifier_quarantine_token.as_deref(),
+            database_url.is_some(),
+        )?;
         let multi_merge = verifier::parse_multi_merge_config(
             &lookup,
             external_verifier.as_ref(),
@@ -635,6 +644,14 @@ impl HostConfig {
             external_verifier.as_ref(),
             verifier_quarantine_token.as_deref(),
         )?;
+        let verifier_router_terminal_token = verifier::parse_router_terminal_token(
+            &lookup,
+            external_verifier.as_ref(),
+            &delivery_verifiers,
+            verifier_quarantine_token.as_deref(),
+        )?;
+        let verifier_stats_pools =
+            verifier::parse_stats_pools(&lookup, external_verifier.as_ref(), &delivery_verifiers)?;
         let background_tasks = match lookup("PROOFMESH_RUST_BACKGROUND_TASKS")
             .map(|value| value.trim().to_lowercase())
         {
@@ -755,7 +772,10 @@ impl HostConfig {
                 .filter(|token| !token.trim().is_empty()),
             external_verifier,
             delivery_verifiers,
+            verifier_stats_pools,
             verifier_quarantine_token,
+            verifier_router_terminal_token,
+            formal_compute,
             multi_merge,
         })
     }

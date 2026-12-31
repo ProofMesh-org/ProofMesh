@@ -133,6 +133,8 @@ pub(in crate::repo::external_verifier) async fn attach_external_job_request(
              updated_at = GREATEST(updated_at, $4)
          WHERE job_id = $1 AND pending = TRUE
            AND verifier_request_id LIKE 'pending-%' AND verifier_request_json = $3
+           AND (COALESCE(pm_json_text(verifier_request_json,'$.request_id'), '') NOT LIKE 'pmformal-%'
+                OR pm_json_text(verifier_request_json,'$.request_id') = $2)
          RETURNING {SELECT_EXTERNAL_JOB_COLUMNS}"
     );
     let (mut tx, checked_at) = begin_request_update(repo, job_id, verifier_request_id, now).await?;

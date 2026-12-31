@@ -131,7 +131,18 @@ class ImportRoutes(unittest.TestCase):
             forward.assert_not_called()
             ack = b'{"request_id":"new","status":"enqueued"}'
             forward.return_value = router.UpstreamReply(200, ack)
-            fresh = payload.replace(b"legacy", b"new")
+            # The old minimal envelope stays pinned to A. The same missing
+            # declaration on a new request is rejected before contacting B.
+            incomplete = payload.replace(b"legacy", b"missing")
+            rejected = app.handle("POST", path, headers, incomplete)
+            self.assertEqual(rejected.status, 400)
+            self.assertIs(json.loads(rejected.body)["uncommitted"], True)
+            forward.assert_not_called()
+            fresh = json.dumps({
+                "request": {"request_id": "new", "capability": "lean4:l1-draft"},
+                "source": "theorem t : True := trivial",
+                "signatures": ["theorem t : True"],
+            }).encode()
             self.assertEqual(app.handle("POST", path, headers, fresh).status, 200)
             forward.assert_called_once()
             self.assertEqual(forward.call_args.kwargs["url"], "https://b.invalid" + path)

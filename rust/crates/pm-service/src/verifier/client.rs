@@ -1,6 +1,7 @@
 //! HTTP client, same-host plan writer, and HMAC-SHA256 receipt verifier for
 //! external unified `ProofMesh-Verifier` (`pm-verifier-server`).
 
+pub(super) mod formal;
 mod http;
 mod plans;
 mod receipts;
@@ -278,6 +279,22 @@ fn check_json_body_size(
 
 #[async_trait]
 pub trait ExternalVerifierApi: Send + Sync {
+    fn router_notifications(&self) -> bool {
+        false
+    }
+
+    async fn record_router_terminal(
+        &self,
+        _request: &VerifierRequestEnvelope,
+        _status: &str,
+        _late: bool,
+        _refunded: bool,
+    ) -> Result<(), DomainError> {
+        Err(DomainError::ServiceUnavailable(
+            "router notifications disabled".into(),
+        ))
+    }
+
     fn trusted_scope(&self) -> Option<(&str, &str)>;
 
     fn supports_draft(&self) -> bool {
@@ -481,6 +498,7 @@ fn lean_enqueue_body(
 pub struct HttpExternalVerifier {
     http: reqwest::Client,
     config: ExternalVerifierConfig,
+    terminal_token: Option<String>,
 }
 
 #[cfg(test)]

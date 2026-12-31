@@ -18,7 +18,7 @@ from pmev_gray_router import Route, RouteStore, Target
 
 BACKENDS = {"primary", "beta_lean", "beta_dag"}
 HEADER = ["request_id", "backend", "origin", "center_id"]
-ROUTE_COLUMNS = "backend, binding, phase, origin, center_id, generation"
+ROUTE_COLUMNS = "backend, binding, phase, origin, center_id, generation, pool_id, envelope, lane"
 
 
 def _valid_id(value: object) -> bool:

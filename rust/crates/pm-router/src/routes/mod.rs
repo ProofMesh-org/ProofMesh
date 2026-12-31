@@ -5,6 +5,7 @@
 
 pub mod account;
 pub mod dispatch;
+pub mod formal_compute;
 pub mod github;
 pub mod health;
 pub mod live;

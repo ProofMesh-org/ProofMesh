@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::verifier::client::is_confirmed_unsent;
+use pm_domain::MAX_PMEV_SIGNATURE_BYTES;
 
 /// Resolve the effective lease holder for `dispatch_mcp_proof` (`BLIND-J1A-02` / `DEC-17`).
 ///
@@ -295,6 +296,30 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
             )
         } else {
             let (assembled, hint) = assemble_with_hint(&ctx, &input, auto_narrow_init)?;
+            // Edge #118 limits both drafts and formal submissions. Measure the
+            // final declaration, including any dependency binders, before reservation.
+            if input.verifier_channel == VerifierChannel::Pmev {
+                if assembled.signature.len() > MAX_PMEV_SIGNATURE_BYTES {
+                    return Err(DomainError::BadRequest(format!(
+                        "PMEV signature is {} bytes (maximum {MAX_PMEV_SIGNATURE_BYTES} bytes)",
+                        assembled.signature.len()
+                    )));
+                }
+                // Assembly checks spelling and combines the node, task and
+                // dependency lists. Edge bounds both the set and each name.
+                if assembled.allowed_imports.len() > 256 {
+                    return Err(DomainError::BadRequest(format!(
+                        "PMEV allowed_imports has {} modules (maximum 256)",
+                        assembled.allowed_imports.len()
+                    )));
+                }
+                if let Some(name) = assembled.allowed_imports.iter().find(|m| m.len() > 256) {
+                    return Err(DomainError::BadRequest(format!(
+                        "PMEV allowed_imports module is {} bytes (maximum 256 bytes)",
+                        name.len()
+                    )));
+                }
+            }
             let import_hint = hint.map(|h| json!(h));
             let effective_imports: Vec<String> =
                 assembled.effective_imports.iter().cloned().collect();
@@ -307,7 +332,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
                     obj.insert("import_hint".into(), hint.clone());
                 }
             }
-            let req = VerifierRequestEnvelope {
+            let mut req = VerifierRequestEnvelope {
                 schema_version: 1,
                 request_id: format!("pmjob-{}", &job_id[3..]),
                 project_id: contract_identifier("task", &ctx.task_id),
@@ -324,6 +349,19 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
                 environment_id: trusted_env.to_owned(),
                 content_sha256: assembled.content_sha256.clone(),
             };
+            if input.operation == "submit_proof"
+                && input.verifier_channel == VerifierChannel::Pmev
+                && assembled.source.len() < 256 * 1024
+            {
+                if let Some(formal) = self.formal.as_ref().filter(|f| {
+                    f.accepts(
+                        &assembled.effective_imports,
+                        input.authenticated_member.as_deref(),
+                    )
+                }) {
+                    formal.mark(&mut req, &mut stored_payload, &input.member_id);
+                }
+            }
             let reserved_req_json = serde_json::to_string(&req)
                 .map_err(|err| DomainError::Internal(format!("serialize request: {err}")))?;
             let lean_payload = VerifierLeanPayload {
@@ -396,6 +434,14 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
             }
         };
 
+        // Freeze follow-up policy at dispatch. A restart or feature toggle
+        // must not silently change existing jobs or adopt a direct verifier.
+        let mut payload_meta = payload_meta;
+        let pilot = matches!(&outbound, OutboundDispatch::PmevLean(payload)
+            if payload.request.request_id.starts_with(crate::verifier::client::formal::PREFIX));
+        if self.api.router_notifications() || pilot {
+            payload_meta.get_or_insert_with(|| json!({}))["router_notifications"] = json!(true);
+        }
         // Reserve the job and draft budget, without renewing the lease, before
         // sending any request to external verifier services.
         let reserved = self

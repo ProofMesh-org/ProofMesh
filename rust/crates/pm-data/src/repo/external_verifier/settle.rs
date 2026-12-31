@@ -6,6 +6,7 @@
 
 mod commit;
 mod completion;
+pub(super) mod followup;
 
 pub(super) use commit::{
     commit_decomposition_and_complete_job, commit_verified_proof_and_complete_job,
@@ -19,7 +20,48 @@ use super::helpers::{decode_external_job, SELECT_EXTERNAL_JOB_COLUMNS};
 use crate::DataError;
 use pm_domain::ExternalVerificationJobRecord;
 
-async fn fetch_job_unlocked_opt(
+/// Evidence travelling with a proof, separate from execution metadata.
+/// A plain request carries no decision and cannot settle a marked job.
+pub(super) struct VerifiedProof<'a> {
+    pub(super) request: &'a pm_domain::CommitVerifiedProofRequest,
+    pub(super) receipt: Option<&'a serde_json::Value>,
+}
+
+impl<'a> From<&'a pm_domain::CommitVerifiedProofRequest> for VerifiedProof<'a> {
+    fn from(request: &'a pm_domain::CommitVerifiedProofRequest) -> Self {
+        Self {
+            request,
+            receipt: None,
+        }
+    }
+}
+
+// A valid receipt can lose the settlement race to lease retirement. Only the
+// exact durable winner can supply its late audit, never a second business result.
+async fn record_late_formal(
+    tx: &mut sqlx::PgConnection,
+    job: &ExternalVerificationJobRecord,
+    receipt: &serde_json::Value,
+) -> Result<(), DataError> {
+    crate::repo::formal_compute::verify_late(tx, job, receipt).await?;
+    if followup::tracked(job) {
+        if let Some((status, digest)) = followup::terminal_summary(&receipt.to_string()) {
+            let now = crate::lease_clock::primary_now(tx).await?;
+            followup::record_late(
+                tx,
+                &job.job_id,
+                &job.verifier_request_json,
+                status,
+                &digest,
+                now,
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn fetch_job_unlocked_opt(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     job_id: &str,
 ) -> Result<Option<ExternalVerificationJobRecord>, DataError> {

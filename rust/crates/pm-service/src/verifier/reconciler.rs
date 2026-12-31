@@ -6,6 +6,7 @@ mod decomposition;
 mod delivery;
 mod dispatch;
 mod fault;
+mod followup;
 mod implicit;
 mod merge;
 mod replan;
@@ -196,6 +197,7 @@ fn job_is_retryable_failure(job: &ExternalVerificationJobRecord) -> bool {
 /// Bridges `ExternalVerifierRepository` (PG16) and `ExternalVerifierApi`
 /// (unified `pm-verifier-server`).
 pub struct ExternalVerifierBridge<R> {
+    formal: Option<super::client::formal::FormalDispatch>,
     repo: R,
     api: Arc<dyn ExternalVerifierApi>,
     import_metrics: Arc<LeanImportMetrics>,
@@ -206,12 +208,30 @@ pub struct ExternalVerifierBridge<R> {
 impl<R> ExternalVerifierBridge<R> {
     pub fn new(repo: R, api: Arc<dyn ExternalVerifierApi>) -> Self {
         Self {
+            formal: None,
             repo,
             api,
             import_metrics: Arc::default(),
             glue_inline_wait: DEFAULT_GLUE_INLINE_WAIT,
             delivery_project: None,
         }
+    }
+
+    pub fn with_formal_compute(
+        mut self,
+        config: Option<&crate::formal_compute::FormalComputeConfig>,
+        trusted: Option<&super::TrustedVerifierConfig>,
+    ) -> Result<Self, String> {
+        if let Some(cfg) = config {
+            self.formal = Some(super::client::formal::FormalDispatch::new(
+                &cfg.project_id,
+                &cfg.center_id,
+                &cfg.worker_id,
+                &cfg.reviewer_member,
+                trusted.ok_or("formal compute requires a configured verifier")?,
+            )?);
+        }
+        Ok(self)
     }
 
     pub fn with_import_metrics(mut self, metrics: Arc<LeanImportMetrics>) -> Self {
@@ -277,7 +297,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 .await
                 .map_err(DataError::into_domain)?;
             if checked_now - job.created_at <= DISPATCH_TIMEOUT_SECS {
-                let _ = self.repo.touch_external_job(&job.job_id, now).await;
+                let _ = self.repo.rotate_external_job(&job.job_id, now).await;
                 return Ok(job.to_public());
             }
         }
@@ -309,14 +329,62 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         if self.delivery_project.is_some() {
             return 0;
         }
-        let sweep_started = std::time::Instant::now();
-        let Ok(jobs) = self.repo.list_pending_jobs_for_reconciliation(64).await else {
+        let jobs = if self.api.router_notifications() {
+            self.repo.list_pending_routed_jobs().await
+        } else {
+            self.repo.list_pending_jobs_for_reconciliation(64).await
+        };
+        let Ok(jobs) = jobs else {
             tracing::warn!("failed to list pending external verification jobs");
             return 0;
         };
+        if !self.api.router_notifications() && self.formal.is_some() {
+            let (count, _) = tokio::join!(
+                self.sweep_jobs(jobs, now, should_stop),
+                self.sweep_followups(false, now, should_stop),
+            );
+            return count;
+        }
+        if !self.api.router_notifications() {
+            return self.sweep_jobs(jobs, now, should_stop).await;
+        }
+        // Preserve a dedicated primary-proof lane. A stalled draft pool or
+        // unresponsive notification endpoint must not block the first poll.
+        let mut lanes = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        for job in jobs {
+            let lane = match (job.operation.as_str(), job.verifier_channel.as_str()) {
+                ("submit_proof", "default") => 0,
+                ("verify_draft", "default") => 1,
+                (_, "pmev") => 2,
+                _ => 3,
+            };
+            lanes[lane].push(job);
+        }
+        let [primary, drafts, pmev, other] = lanes;
+        let (a, b, c, d, _, _) = tokio::join!(
+            self.sweep_jobs(primary, now, should_stop),
+            self.sweep_jobs(drafts, now, should_stop),
+            self.sweep_jobs(pmev, now, should_stop),
+            self.sweep_jobs(other, now, should_stop),
+            self.sweep_followups(true, now, should_stop),
+            self.sweep_followups(false, now, should_stop),
+        );
+        a + b + c + d
+    }
+
+    async fn sweep_jobs(
+        &self,
+        jobs: Vec<ExternalVerificationJobRecord>,
+        now: f64,
+        should_stop: &(dyn Fn() -> bool + Sync),
+    ) -> usize {
+        let sweep_started = std::time::Instant::now();
         let mut settled = 0;
         for job in jobs {
-            if should_stop() {
+            if should_stop()
+                || (self.api.router_notifications()
+                    && sweep_started.elapsed() > Duration::from_secs(3))
+            {
                 break;
             }
             let job_id = job.job_id.clone();
@@ -333,7 +401,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     );
                     let touch_at =
                         (now + sweep_started.elapsed().as_secs_f64()).max(prev_updated_at + 1.0);
-                    if let Err(touch_err) = self.repo.touch_external_job(&job_id, touch_at).await {
+                    if let Err(touch_err) = self.repo.rotate_external_job(&job_id, touch_at).await {
                         tracing::warn!(
                             job_id = %job_id,
                             error = %touch_err,

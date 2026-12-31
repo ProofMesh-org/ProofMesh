@@ -8,6 +8,17 @@ use pm_domain::{
 };
 use serde_json::Value;
 
+/// A durable status probe (status absent) or an idempotent router notification.
+pub struct ExternalVerifierFollowup {
+    pub job_id: String,
+    pub request_json: String,
+    pub operation: String,
+    pub acknowledged: bool,
+    pub refunded: bool,
+    pub late: bool,
+    pub status: Option<String>,
+}
+
 #[async_trait]
 pub trait ExternalVerifierRepository: Send + Sync {
     async fn load_leaf_verification_context(
@@ -153,6 +164,53 @@ pub trait ExternalVerifierRepository: Send + Sync {
         self.list_pending_external_jobs(limit).await
     }
 
+    /// Rotate a job without claiming proof of execution.
+    async fn rotate_external_job(&self, job_id: &str, now: f64) -> Result<(), DataError> {
+        self.touch_external_job(job_id, now).await
+    }
+
+    async fn list_pending_routed_jobs(
+        &self,
+    ) -> Result<Vec<ExternalVerificationJobRecord>, DataError> {
+        self.list_pending_jobs_for_reconciliation(64).await
+    }
+
+    async fn reconcile_unconfirmed_draft(
+        &self,
+        job: &ExternalVerificationJobRecord,
+        now: f64,
+    ) -> Result<Option<ExternalVerificationJobRecord>, DataError> {
+        self.rotate_external_job(&job.job_id, now).await?;
+        self.get_external_job(&job.job_id).await
+    }
+
+    async fn claim_verifier_followups(
+        &self,
+        _notifications: bool,
+        _now: f64,
+    ) -> Result<Vec<ExternalVerifierFollowup>, DataError> {
+        Ok(Vec::new())
+    }
+
+    async fn record_late_verifier_status(
+        &self,
+        _job_id: &str,
+        _request_json: &str,
+        _status: &str,
+        _digest: &str,
+        _now: f64,
+    ) -> Result<(), DataError> {
+        Ok(())
+    }
+
+    async fn acknowledge_verifier_notification(
+        &self,
+        _item: &ExternalVerifierFollowup,
+        _now: f64,
+    ) -> Result<(), DataError> {
+        Ok(())
+    }
+
     async fn touch_external_job(&self, job_id: &str, now: f64) -> Result<(), DataError>;
 
     /// Authoritative clock for external verification job age and recovery windows.
@@ -211,6 +269,41 @@ pub trait ExternalVerifierRepository: Send + Sync {
         now: f64,
     ) -> Result<Option<ExternalVerificationJobRecord>, DataError>;
 
+    /// The service authenticates the signer. Stores without a decision log must fail closed.
+    async fn complete_external_job_with_decision(
+        &self,
+        job_id: &str,
+        expected_request_json: &str,
+        result_json: &str,
+        refund_verify_attempt: bool,
+        receipt: Option<&Value>,
+        now: f64,
+    ) -> Result<Option<ExternalVerificationJobRecord>, DataError> {
+        if receipt.is_some() {
+            return Err(DataError::Unavailable("formal receipts unsupported".into()));
+        }
+        self.complete_external_job(
+            job_id,
+            expected_request_json,
+            result_json,
+            refund_verify_attempt,
+            now,
+        )
+        .await
+    }
+
+    async fn formal_job_retired(&self, _job_id: &str) -> Result<bool, DataError> {
+        Ok(false)
+    }
+
+    async fn verify_late_formal_receipt(
+        &self,
+        _job_id: &str,
+        _receipt: &Value,
+    ) -> Result<(), DataError> {
+        Err(DataError::Unavailable("formal receipts unsupported".into()))
+    }
+
     /// Savepoint-fenced atomic settlement following the strictly acyclic lock
     /// order `nodes (asc) -> tasks -> external_verification_jobs`.
     async fn commit_verified_proof_and_complete_job(
@@ -221,6 +314,29 @@ pub trait ExternalVerifierRepository: Send + Sync {
         verifier_worker_id: Option<&str>,
         now: f64,
     ) -> Result<ExternalVerificationJobRecord, DataError>;
+
+    /// The service authenticates the signer. Stores without a decision log must fail closed.
+    async fn commit_verified_proof_with_decision(
+        &self,
+        commit_req: &CommitVerifiedProofRequest,
+        job_id: &str,
+        submission_id: &str,
+        verifier_worker_id: Option<&str>,
+        receipt: Option<&Value>,
+        now: f64,
+    ) -> Result<ExternalVerificationJobRecord, DataError> {
+        if receipt.is_some() {
+            return Err(DataError::Unavailable("formal receipts unsupported".into()));
+        }
+        self.commit_verified_proof_and_complete_job(
+            commit_req,
+            job_id,
+            submission_id,
+            verifier_worker_id,
+            now,
+        )
+        .await
+    }
 
     /// Savepoint-fenced atomic settlement following the strictly acyclic lock
     /// order `github_members -> member_quota -> prover_instances -> nodes (asc) -> tasks -> external_verification_jobs`.

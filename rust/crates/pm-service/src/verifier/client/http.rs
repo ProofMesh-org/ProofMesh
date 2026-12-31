@@ -91,7 +91,31 @@ impl HttpExternalVerifier {
             .timeout(Duration::from_secs(15))
             .build()
             .map_err(|err| format!("failed to build external verifier HTTP client: {err}"))?;
-        Ok(Self { http, config })
+        Ok(Self {
+            http,
+            config,
+            terminal_token: None,
+        })
+    }
+
+    /// Only the primary MCP bridge may opt into the internal router protocol.
+    pub fn with_router_terminal_token(mut self, token: Option<String>) -> Result<Self, String> {
+        let Some(token) = token.filter(|s| !s.is_empty()) else {
+            return Ok(self);
+        };
+        let Some(cfg) = &self.config.trusted else {
+            return Err("router notifications require a configured verifier".into());
+        };
+        if token == cfg.submit_token
+            || token == cfg.receipt_key
+            || cfg.pmev_receipt_keys.contains(&token)
+            || cfg.fallback_receipt_keys.contains(&token)
+            || !token.bytes().all(|c| c.is_ascii_graphic())
+        {
+            return Err("router notifications require a separate bearer token".into());
+        }
+        self.terminal_token = Some(token);
+        Ok(self)
     }
 
     async fn read_bounded_bytes(
@@ -372,6 +396,38 @@ impl HttpExternalVerifier {
 
 #[async_trait]
 impl ExternalVerifierApi for HttpExternalVerifier {
+    fn router_notifications(&self) -> bool {
+        self.terminal_token.is_some()
+    }
+
+    async fn record_router_terminal(
+        &self,
+        request: &VerifierRequestEnvelope,
+        status: &str,
+        late: bool,
+        refunded: bool,
+    ) -> Result<(), DomainError> {
+        let token = self.terminal_token.as_deref().ok_or_else(|| {
+            DomainError::ServiceUnavailable("router notifications disabled".into())
+        })?;
+        let (code, reply) = self
+            .post_json(
+                &format!("{}/v1/record_terminal", self.trusted()?.url),
+                token,
+                &json!({
+                    "request_id": request.request_id, "request": request, "status": status,
+                    "late": late, "refunded": refunded,
+                }),
+            )
+            .await?;
+        if code != 200 || reply["ok"] != true || reply["request_id"] != request.request_id {
+            return Err(DomainError::ServiceUnavailable(format!(
+                "unconfirmed terminal notification (HTTP {code})"
+            )));
+        }
+        Ok(())
+    }
+
     fn trusted_scope(&self) -> Option<(&str, &str)> {
         self.config
             .trusted
@@ -507,6 +563,16 @@ impl ExternalVerifierApi for HttpExternalVerifier {
                 return Err(DomainError::ServiceUnavailable(format!(
                     "external verifier status failed with HTTP {status}"
                 )));
+            }
+        }
+        if self.router_notifications() && request.capability == "lean4:l1-draft" {
+            let draft = &reply["draft_result"];
+            if !draft.is_null()
+                && (reply["state"] != "completed"
+                    || !draft["failure_class"].is_null() && !draft["failure_class"].is_string()
+                    || !draft["detail"].is_null() && !draft["detail"].is_string())
+            {
+                return Err(DomainError::Internal("invalid draft status fields".into()));
             }
         }
         let mut keys = Vec::with_capacity(1 + cfg.fallback_receipt_keys.len());

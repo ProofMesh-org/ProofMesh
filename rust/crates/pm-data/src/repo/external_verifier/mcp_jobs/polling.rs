@@ -81,6 +81,7 @@ pub(in crate::repo::external_verifier) async fn touch_external_job(
     repo: &PgRepositories,
     job_id: &str,
     now: f64,
+    confirmed: bool,
 ) -> Result<(), DataError> {
     let mut tx = repo.pool.begin_read_write().await?;
     let locked: Option<i32> = sqlx::query_scalar(
@@ -94,12 +95,13 @@ pub(in crate::repo::external_verifier) async fn touch_external_job(
         sqlx::query(
             "UPDATE external_verification_jobs
              SET updated_at = GREATEST(updated_at, $2),
-                 unconfirmed_since = NULL,
-                 unconfirmed_probes = 0
+                 unconfirmed_since = CASE WHEN $3 THEN NULL ELSE unconfirmed_since END,
+                 unconfirmed_probes = CASE WHEN $3 THEN 0 ELSE unconfirmed_probes END
              WHERE job_id = $1 AND pending = TRUE",
         )
         .bind(job_id)
         .bind(checked_at)
+        .bind(confirmed)
         .execute(&mut *tx)
         .await?;
     }

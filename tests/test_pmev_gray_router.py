@@ -8,13 +8,17 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import http.client
 import importlib.util
 import json
+import multiprocessing
 import pathlib
+import socket
 import sqlite3
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -31,6 +35,13 @@ assert _SPEC is not None and _SPEC.loader is not None
 router_mod = importlib.util.module_from_spec(_SPEC)
 sys.modules["pmev_gray_router"] = router_mod
 _SPEC.loader.exec_module(router_mod)
+
+_ROLLOUT = importlib.util.spec_from_file_location(
+    "pmev_rollout", ROUTER_PATH.with_name("pmev_rollout.py")
+)
+assert _ROLLOUT is not None and _ROLLOUT.loader is not None
+rollout_mod = importlib.util.module_from_spec(_ROLLOUT)
+_ROLLOUT.loader.exec_module(rollout_mod)
 
 LEAN = "/v1/enqueue-lean"
 DAG = "/v1/enqueue-dag"
@@ -514,11 +525,44 @@ class PmevGrayRouterTests(unittest.TestCase):
             )
             self.assertEqual(st_413, 413)
             self.assertEqual(b_413["error"], "payload_too_large")
+
+            # Separate headers and body. A client may still be uploading when
+            # the server has already sent the rejection (WinError 10053).
+            conn = http.client.HTTPConnection(host, port, timeout=3)
+            try:
+                conn.putrequest("POST", LEAN)
+                conn.putheader("Content-Length", "2048")
+                conn.endheaders()
+                self.assertEqual(conn.sock.recv(1, socket.MSG_PEEK), b"H")
+                conn.send(b"x" * 2048)
+                response = conn.getresponse()
+                self.assertEqual(response.status, 413)
+                self.assertEqual(response.getheader("Connection"), "close")
+                self.assertEqual(json.loads(response.read())["error"], "payload_too_large")
+                self.assertFalse(self.primary.requests)
+                self.assertFalse(self.beta.requests)
+            finally:
+                conn.close()
         finally:
             small_srv.shutdown()
             small_srv.server_close()
             t.join(timeout=3.0)
             small_store.close()
+
+    def test_oversized_drain_bounds_bytes_and_elapsed_time(self) -> None:
+        handler = Mock()
+        finish = router_mod.PmevGrayRequestHandler._finish_oversized_request
+        handler.rfile.read1.side_effect = lambda count: b"x" * count
+        finish(handler, 10**12)
+        handler.connection.shutdown.assert_called_once_with(socket.SHUT_WR)
+        handler.rfile.read1.assert_called_once_with(64 * 1024)
+        handler.reset_mock()
+        handler.rfile.read1.side_effect = lambda count: b"x"
+        with patch.object(router_mod, "time") as clock:
+            clock.monotonic.side_effect = [42, 42.01, 42.11]
+            finish(handler, 4096)
+        handler.rfile.read1.assert_called_once_with(4096)
+        self.assertLessEqual(handler.connection.settimeout.call_args.args[0], 0.1)
 
 
 class RouteOwnershipTests(unittest.TestCase):
@@ -1736,6 +1780,1198 @@ class RouterConfigTests(unittest.TestCase):
                     ROUTER_STATUS_TARGETS=json.dumps([self.old]),
                     **{url_key: origin, id_key: center},
                 )
+
+
+_AUTH = {"Authorization": "Bearer host"}
+_SETTLE = {"Authorization": "Bearer terminal"}
+_ADMIT = "/v1/admit-lean"
+
+
+def _offer() -> dict[str, Any]:
+    now = int(time.time() * 1000)
+    return dict(pool_id="one", l1_environment="lean436", cohort="a" * 64, shared_free=4,
+                review_ready=True, as_of_ms=now, valid_until_ms=now + 30000,
+                l1=dict(members=4, free=4), formal_compute=dict(members=1, free=1))
+
+
+def _body(rid: str, *, formal: bool = False, **changes: Any) -> bytes:
+    data = json.loads(_sample_lean_body(rid, "lean4:l1" if formal else DRAFT))
+    data.update(submitter_member_id="Ada")
+    data.update(changes)
+    return json.dumps(data).encode()
+
+
+def _ack(**kwargs: Any) -> Any:
+    request_id = json.loads(kwargs["body"])["request"]["request_id"]
+    return RouteOwnershipTests.accepted(request_id)
+
+
+def _pilot(
+    config: Any, store: Any, sample: Any, pressure: Any,
+    *, old_pool: tuple[str, str] | None = None,
+) -> Any:
+    reader = Mock()
+    origins = {config.beta_url: config.pool_id}
+    if old_pool is not None:
+        pool_id, old_origin = old_pool
+        origins[old_origin] = pool_id
+    reader.has_origin.side_effect = lambda pool, origin: origins.get(origin) == pool
+    reader.pool_for_origin.side_effect = origins.get
+    reader.has_token.side_effect = lambda token: token == "stats"
+    reader.auth_header.return_value = "Bearer stats"
+    reader.snapshot.return_value = sample
+    return router_mod.PmevGrayRouterApp(
+        config, store, pools=reader, rollout=rollout_mod.Rollout(config, pressure),
+    )
+
+
+def _claim_in_process(config: Any, sample: Any, gate: Any, output: Any) -> None:
+    store = router_mod.RouteStore(config.db_path)
+    try:
+        app = _pilot(config, store, sample, Mock(window=(float("inf"), 0, 1000)))
+        with (
+            patch.object(time, "time", return_value=sample["as_of_ms"] / 1000),
+            patch.object(router_mod, "forward_http", side_effect=_ack) as send,
+        ):
+            gate.wait(timeout=10)
+            reply = app.handle("POST", LEAN, _AUTH, _body("twenty"))
+            output.put((reply.status, [call.kwargs["url"] for call in send.call_args_list]))
+    finally:
+        store.close()
+
+
+class AdmissionTimeoutTests(unittest.TestCase):
+    def test_slow_stream_cannot_hold_poll_slot(self) -> None:
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args: Any) -> None:
+                pass
+
+            def do_POST(self) -> None:
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.send_response(200)
+                self.send_header("Content-Length", "100")
+                self.end_headers()
+                for _ in range(100):
+                    try:
+                        self.wfile.write(b"x")
+                    except OSError:
+                        break
+                    time.sleep(.03)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = _serve(server)
+        try:
+            start = time.monotonic()
+            with self.assertRaises(router_mod.UpstreamUnreachableError) as failure:
+                router_mod.forward_http(
+                    "POST", f"http://127.0.0.1:{server.server_port}/v1/status",
+                    b"{}", None, .25, bounded_exchange=True,
+                )
+            self.assertFalse(failure.exception.uncommitted)
+            self.assertLess(time.monotonic() - start, 2.0)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=3.0)
+
+
+class AutomaticDraftTests(unittest.TestCase):
+    def setUp(self) -> None:
+        # The host may resync its clock during a run. Keep the test offer
+        # and router in the same instant unless the test advances time.
+        self.now = self.enterContext(patch.object(time, "time", return_value=1_800_000_000.0))
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.config = router_mod.RouterConfig(
+            db_path=str(pathlib.Path(tmp) / "journal"), auto_draft=True, public_l1=True,
+            pool_id="one", primary_url="http://primary.invalid", beta_url="http://beta.invalid",
+            beta_center_id="A",
+            inbound_submit_token="host", primary_submit_token="old", beta_submit_token="new",
+            terminal_token="terminal", primary_max_drafts=500, primary_drafts_per_minute=1000,
+            primary_queue_stop=30,
+        )
+        self.store = router_mod.RouteStore(self.config.db_path)
+        self.addCleanup(self.store.close)
+        self.sample = _offer()
+        self.pressure = Mock(window=(float("inf"), 0, 1000))
+        self.app = _pilot(self.config, self.store, self.sample, self.pressure)
+        self.send = self.enterContext(patch.object(router_mod, "forward_http", side_effect=_ack))
+
+    def enqueue(self, rid: str, **changes: Any) -> Any:
+        return self.app.handle("POST", LEAN, _AUTH, _body(rid, **changes))
+
+    def terminal(self, rid: str, headers: Any = _SETTLE, **changes: Any) -> Any:
+        data = dict(request_id=rid, request=json.loads(_body(rid))["request"],
+                    status="passed", late=False, refunded=False)
+        data.update(changes)
+        return self.app.handle("POST", "/v1/record_terminal", headers, json.dumps(data).encode())
+
+    def fill(self, start: int = 1, stop: int = 20) -> None:
+        for i in range(start, stop):
+            self.assertEqual(self.enqueue(str(i)).status, 200)
+
+    def test_clock_rollback_invalidates_future_offer_until_three_fresh_samples(self) -> None:
+        self.fill()
+        original = self.now.return_value
+        self.now.return_value -= 2.4
+        self.assertEqual(self.enqueue("20").status, 200)
+        self.assertEqual(self.store.lookup("20"), "primary")
+        self.assertIsNone(self.store._conn.execute("SELECT offers FROM rollout_stage").fetchone())
+        for i in range(4):
+            self.now.return_value = original + i
+            self.sample.update(_offer())
+            self.assertEqual(self.enqueue(f"after-rollback-{i}").status, 200)
+            self.assertEqual(self.store._conn.execute(
+                "SELECT healthy FROM rollout_health WHERE pool_id='one'"
+            ).fetchone(), (i,))
+
+    def test_future_primary_sample_pauses_auto_even_if_pool_sample_is_current(self) -> None:
+        self.fill()
+        original = self.now.return_value
+        self.pressure.window = (float("inf"), original + 3, 1000)
+        # Wall time fell by 2.4 seconds after the primary monitor ran.
+        self.now.return_value = original + 0.6
+        reply = self.enqueue("20")
+        self.assertEqual(reply.status, 503)
+        self.assertIs(json.loads(reply.body)["uncommitted"], True)
+        self.assertEqual(self.send.call_count, 19)
+        self.assertIsNone(self.store._conn.execute("SELECT offers FROM rollout_stage").fetchone())
+        self.pressure.window = (float("inf"), self.now.return_value, 1000)
+        for i in range(4):
+            self.now.return_value += 1
+            if i:
+                self.sample.update(_offer())
+            self.assertEqual(self.enqueue(f"after-pressure-{i}").status, 200)
+            self.assertEqual(self.store._conn.execute(
+                "SELECT healthy FROM rollout_health WHERE pool_id='one'"
+            ).fetchone(), (i,))
+
+    def test_cross_process_twentieth_offer_and_replay(self) -> None:
+        self.fill()
+        self.assertTrue(all(c.kwargs["url"] == self.config.primary_url + LEAN
+                            for c in self.send.call_args_list))
+        ctx = multiprocessing.get_context("spawn")
+        gate, output = ctx.Barrier(2), ctx.Queue()
+        procs = [ctx.Process(target=_claim_in_process, args=(self.config, self.sample, gate, output))
+                 for _ in range(2)]
+        for p in procs:
+            p.start()
+        for p in procs:
+            p.join(timeout=15)
+            if p.is_alive():
+                p.kill()
+                p.join()
+            self.assertEqual(p.exitcode, 0)
+        results = [output.get(timeout=3) for _ in procs]
+        output.close()
+        self.assertEqual([url for _, batch in results for url in batch],
+                         [self.config.beta_url + _ADMIT])
+        self.assertEqual(self.enqueue("twenty").status, 200)
+        self.assertEqual(self.enqueue("twenty", submitter_member_id="Bob").status, 409)
+        self.assertEqual(self.send.call_count, 19)
+        self.assertEqual(self.store._conn.execute("SELECT offers FROM rollout_stage").fetchone(), (0,))
+
+    def test_legacy_and_mismatched_inputs_do_not_consume_an_offer(self) -> None:
+        self.fill()
+        self.enqueue("anon", submitter_member_id=None)
+        self.enqueue("module", target_module="Private")
+        big = "x" * (256 * 1024)
+        data = json.loads(_body("large", source=big))
+        data["request"]["content_sha256"] = hashlib.sha256(big.encode()).hexdigest()
+        self.app.handle("POST", LEAN, _AUTH, json.dumps(data).encode())
+        self.sample["l1_environment"] = "other"
+        self.enqueue("env")
+        self.sample["l1_environment"] = "lean436"
+        self.assertTrue(all(c.kwargs["url"] == self.config.primary_url + LEAN
+                            for c in self.send.call_args_list))
+        self.enqueue("counted")
+        self.assertEqual(self.send.call_args.kwargs["url"], self.config.beta_url + _ADMIT)
+        self.assertEqual(self.send.call_args.kwargs["extra_req_headers"], {"X-ProofMesh-Pool-Id": "one"})
+        self.assertEqual(self.send.call_args.kwargs["auth_header"], "Bearer new")
+
+    def test_public_l1_needs_both_switch_and_fresh_offer_never_falls_back(self) -> None:
+        cfg = dataclasses.replace(self.config, public_l1=False)
+        off = _pilot(cfg, self.store, self.sample, self.pressure)
+        headers = {**_AUTH, **PMEV}
+        for i, (app, hdrs, ready) in enumerate((
+            (off, headers, True), (self.app, _AUTH, True), (self.app, headers, False),
+        )):
+            self.sample["review_ready"] = ready
+            rid = "pmformal-" + str(i) * 64
+            result = app.handle("POST", LEAN, hdrs, _body(rid, formal=True))
+            self.assertIs(json.loads(result.body)["uncommitted"], True)
+        self.send.assert_not_called()
+        self.sample["review_ready"] = True
+        rid = "pmformal-" + "a" * 64
+        body = _body(rid, formal=True)
+        self.assertEqual(self.app.handle("POST", LEAN, PMEV, body).status, 401)
+        self.send.side_effect = router_mod.UpstreamUnreachableError("refused", uncommitted=True)
+        self.assertEqual(self.app.handle("POST", LEAN, headers, body).status, 503)
+        self.assertEqual(self.send.call_count, 1)
+        self.assertEqual(self.send.call_args.kwargs["url"], self.config.beta_url + _ADMIT)
+        self.assertEqual(self.send.call_args.kwargs["extra_req_headers"], {
+            "X-ProofMesh-Verifier-Channel": "pmev", "X-ProofMesh-Pool-Id": "one",
+            "X-ProofMesh-Public-L1": "1",
+        })
+
+    def test_credential_bound_terminal_idempotence_and_release(self) -> None:
+        grant = (router_mod.Target("beta_lean", "http://history.invalid", "old"), "read-only")
+        for token in ("host", "old", "new", "dag", "stats", "read-only"):
+            with self.subTest(token=token), self.assertRaises(ValueError):
+                _pilot(dataclasses.replace(self.config, terminal_token=token, beta_dag_submit_token="dag",
+                                           status_targets=(grant,)),
+                       self.store, self.sample, self.pressure)
+        self.fill(stop=21)
+        self.assertEqual(self.terminal("20", _AUTH).status, 401)
+        self.assertEqual(self.terminal("20", {}).status, 401)
+        self.assertEqual(self.terminal("20", status="refunded", refunded=True).status, 400)
+        self.assertEqual(self.terminal("unknown").status, 404)
+        bad = json.loads(_body("20"))["request"]
+        bad["work_version"] += 1
+        self.assertEqual(self.terminal("20", request=bad).status, 409)
+        self.fill(21, 41)
+        self.assertEqual(self.store.lookup("40"), "primary")
+        for _ in range(2):
+            self.assertEqual(json.loads(self.terminal("20").body), {"ok": True, "request_id": "20"})
+        self.assertEqual(self.terminal("20", status="failed").status, 409)
+        self.fill(41, 61)
+        self.assertEqual(self.store.lookup("60"), "beta_lean")
+
+    def _refused(self, rid: str, **changes: Any) -> Any:
+        data = dict(pool_id="one", request_id=rid, error="queue_capacity_exceeded",
+                    body_sha256=hashlib.sha256(_body(rid)).hexdigest(), sealed=True)
+        data.update(changes)
+        return router_mod.UpstreamReply(503, json.dumps(data).encode(), "application/json")
+
+    def test_only_exact_sealed_refusal_permits_transfer(self) -> None:
+        self.fill()
+        for edits in ({"pool_id": "two"}, {"sealed": 1}, {"request_id": "wrong"},
+                      {"body_sha256": "1" * 64}, {"extra": True}):
+            self.assertFalse(router_mod._sealed_refusal(
+                self._refused("20", **edits), "20", "one", _body("20")))
+        self.send.side_effect = [self._refused("20"), RouteOwnershipTests.accepted("20")]
+        self.assertEqual(self.enqueue("20").status, 200)
+        self.assertEqual(self.store.lookup("20"), "primary")
+        self.assertEqual(self.send.call_args.kwargs["url"], self.config.primary_url + LEAN)
+        self.assertIsNone(self.send.call_args.kwargs["extra_req_headers"])
+        self.assertEqual(self.send.call_args.kwargs["auth_header"], "Bearer old")
+        self.assertEqual(self.enqueue("20").status, 200)
+
+    def test_pressure_and_minutes_bound_initial_and_transferred_jobs_together(self) -> None:
+        config = dataclasses.replace(self.config, primary_drafts_per_minute=95)
+        self.app = _pilot(config, self.store, self.sample, self.pressure)
+
+        def busy(**kwargs: Any) -> Any:
+            rid = json.loads(kwargs["body"])["request"]["request_id"]
+            if kwargs["url"].endswith(_ADMIT):
+                return self._refused(rid)
+            return _ack(**kwargs)
+
+        self.send.side_effect = busy
+        answers = [self.enqueue(str(i)) for i in range(1, 101)]
+        self.assertEqual(sum(a.status == 200 for a in answers), 95)
+        self.assertTrue(all(json.loads(a.body)["uncommitted"] for a in answers[95:]))
+        self.assertEqual(sum(c.kwargs["url"] == config.primary_url + LEAN
+                             for c in self.send.call_args_list), 95)
+        self.assertEqual(self.store.get("100").phase, "unsent")
+        self.assertEqual(self.terminal("100").status, 409)
+        self.assertEqual(self.app.handle("POST", LEAN, _AUTH, _body("trusted", formal=True)).status, 200)
+
+    def test_recheck_pressure_before_fallback(self) -> None:
+        self.fill()
+
+        def refused(**kwargs: Any) -> Any:
+            self.pressure.window = (0, 0, 0)
+            raise router_mod.UpstreamUnreachableError("refused", uncommitted=True)
+
+        self.send.side_effect = refused
+        self.assertIs(json.loads(self.enqueue("20").body)["uncommitted"], True)
+        self.assertIs(json.loads(self.enqueue("21").body)["uncommitted"], True)
+        self.assertEqual(self.send.call_count, 20)
+        self.assertEqual(self.store.get("20").phase, "unsent")
+
+    def test_late_ack_requires_three_samples_after_the_terminal(self) -> None:
+        self._exercise_stalled_claim("ack")
+
+    def test_sealed_transfer_restarts_recovery_from_the_refusal(self) -> None:
+        self._exercise_stalled_claim("transfer")
+
+    def test_blocked_transfer_restarts_recovery_from_the_refusal(self) -> None:
+        self._exercise_stalled_claim("blocked")
+
+    def _exercise_stalled_claim(self, outcome: str) -> None:
+        now = self.now
+        now.return_value = 1000.0
+        self.sample.update(_offer())
+        config = dataclasses.replace(self.config, forward_timeout_secs=1.0)
+        self.app = _pilot(config, self.store, self.sample, self.pressure)
+        other = router_mod.RouteStore(config.db_path)
+        self.addCleanup(other.close)
+        second = _pilot(config, other, self.sample, self.pressure)
+        self.fill()
+
+        def exchange(**kwargs: Any) -> Any:
+            if not kwargs["url"].endswith(_ADMIT):
+                return _ack(**kwargs)
+            # Observe the timed-out pending claim before its ACK is journaled.
+            now.return_value = 1002.0
+            self.sample.update(_offer())
+            self.assertEqual(second.handle("POST", LEAN, _AUTH, _body("concurrent")).status, 200)
+            now.return_value = 1003.0
+            self.sample.update(_offer())
+            now.return_value = 1004.0
+            if outcome == "ack":
+                return _ack(**kwargs)
+            if outcome == "blocked":
+                self.pressure.window = (0, 0, 0)
+            return self._refused("20")
+
+        self.send.side_effect = exchange
+        reply = self.enqueue("20")
+        self.assertEqual(reply.status, 503 if outcome == "blocked" else 200)
+        self.send.side_effect = _ack
+        self.pressure.window = (float("inf"), 0, 1000)
+        if outcome == "ack":
+            self.assertEqual(self.terminal("20").status, 200)
+        for expected in range(4):
+            # 1003 was captured before resolution. Only 1005..1007 can count.
+            if expected:
+                now.return_value += 1
+                self.sample.update(_offer())
+            self.assertEqual(self.enqueue(f"sample-{expected}").status, 200)
+            self.assertEqual(other._conn.execute(
+                "SELECT healthy FROM rollout_health WHERE pool_id='one'"
+            ).fetchone(), (expected,))
+
+    def test_unknown_pins_origin_on_restart_and_requires_three_unique_recovery_samples(self) -> None:
+        self.fill()
+        clock = self.enterContext(patch.object(router_mod, "time", wraps=time))
+        clock.time.return_value = int(time.time()) + 1
+        self.send.side_effect = [router_mod.UpstreamReply(503, b'{"error":"queue_capacity_exceeded"}',
+                                                          "application/json")]
+        self.assertIs(json.loads(self.enqueue("20").body)["uncommitted"], False)
+        owner = self.store.get("20")
+        self.assertEqual((owner.phase, owner.lane, owner.pool_id), ("pending", "auto", "one"))
+        self.assertTrue(owner.matches(self.config.target("beta_lean")))
+        store = router_mod.RouteStore(self.config.db_path)
+        self.addCleanup(store.close)
+        changed = dataclasses.replace(
+            self.config, beta_url="http://new.invalid", beta_center_id="B",
+            beta_submit_token="new-center",
+            status_targets=((self.config.target("beta_lean"), "read-A"),),
+        )
+        self.app = _pilot(changed, store, self.sample, self.pressure)
+        self.send.side_effect = [router_mod.UpstreamReply(404, b'{"error":"not_found"}')]
+        reply = self.app.handle("POST", STATUS, _AUTH, b'{"request_id":"20"}')
+        self.assertEqual(reply.status, 503)
+        self.assertIs(json.loads(reply.body)["uncommitted"], False)
+        self.assertEqual(self.send.call_count, 21)
+        self.assertEqual(self.send.call_args.kwargs["url"], self.config.beta_url + STATUS)
+        self.assertEqual(self.send.call_args.kwargs["auth_header"], "Bearer read-A")
+        self.assertEqual(store.get("20"), owner)
+        self.app.pools.auth_header.assert_not_called()
+        self.send.side_effect = _ack
+        self.fill(21, 41)
+        self.assertEqual(self.store.lookup("40"), "primary")
+        # The first sample read after settlement was captured before settlement.
+        # Reusing it or observing an older sample cannot start the recovery streak.
+        clock.time.return_value += 1
+        self.sample["as_of_ms"] = clock.time.return_value * 1000
+        clock.time.return_value += 1
+        self.assertEqual(self.terminal("20", late=True, refunded=True).status, 200)
+        for rid in ("cached", "repeated", "older"):
+            if rid == "older":
+                self.sample["as_of_ms"] -= 1
+            self.assertEqual(self.enqueue(rid).status, 200)
+            self.assertEqual(self.store.lookup(rid), "primary")
+            self.assertEqual(store._conn.execute(
+                "SELECT healthy FROM rollout_health WHERE pool_id='one'"
+            ).fetchone(), (0,))
+        for i in range(3):
+            clock.time.return_value += 1
+            self.sample["as_of_ms"] = clock.time.return_value * 1000
+            if i == 0:
+                self.fill(41, 61)
+                self.assertEqual(self.store.lookup("60"), "primary")
+            else:
+                self.assertEqual(self.enqueue(f"recover-{i}").status, 200)
+            self.assertEqual(store._conn.execute(
+                "SELECT healthy FROM rollout_health WHERE pool_id='one'"
+            ).fetchone(), (i + 1,))
+        self.fill(61, 80)
+        self.assertEqual(self.store.lookup("79"), "beta_lean")
+        self.assertEqual(self.send.call_args.kwargs["url"], changed.beta_url + _ADMIT)
+        self.assertEqual(self.send.call_args.kwargs["auth_header"], "Bearer new-center")
+
+    def test_step_up_and_demote_only_with_fresh_settlements(self) -> None:
+        clock = self.enterContext(patch.object(router_mod, "time", wraps=time))
+        clock.time.return_value = time.time() + 1
+
+        def complete(start: int, stop: int, *, slow: bool = False) -> list[int]:
+            beta = []
+            for i in range(start, stop):
+                self.sample["as_of_ms"] = int(clock.time.return_value * 1000)
+                self.sample["valid_until_ms"] = self.sample["as_of_ms"] + 10_000
+                self.assertEqual(self.enqueue(str(i)).status, 200)
+                selected = self.store.lookup(str(i)) == "beta_lean"
+                if selected:
+                    beta.append(i)
+                clock.time.return_value += 2 if selected and slow else 1
+                self.assertEqual(self.terminal(str(i)).status, 200)
+            return beta
+
+        self.assertEqual(complete(1, 401), list(range(20, 401, 20)))
+        self.assertEqual(complete(401, 601), list(range(410, 601, 10)))
+        self.assertEqual(complete(601, 611, slow=True), [605, 610])
+        self.assertEqual(complete(611, 621), [620])
+        self.sample["cohort"] = "b" * 64
+        self.assertEqual(complete(621, 641), [640])
+
+    def test_shared_slots_exhausted_skip_without_catch_up_and_stale_stops(self) -> None:
+        self.fill()
+        self.sample["shared_free"] = 0
+        self.enqueue("20")
+        self.assertEqual(self.store.lookup("20"), "primary")
+        self.sample["shared_free"] = 1
+        self.fill(21, 40)
+        self.assertTrue(all(c.kwargs["url"] == self.config.primary_url + LEAN
+                            for c in self.send.call_args_list))
+        self.sample["valid_until_ms"] = int(time.time() * 1000) - 1
+        self.enqueue("40")
+        self.assertEqual(self.store.lookup("40"), "primary")
+
+    def test_temporary_empty_pool_preserves_low_stage_without_banking_offers(self) -> None:
+        self.fill(1, 10)
+        self.sample.update(cohort="0" * 64, l1=dict(members=0, free=0))
+        self.fill(10, 16)
+        self.sample.update(_offer())
+        self.fill(16, 21)
+        self.assertEqual(self.store.lookup("20"), "beta_lean")
+        self.assertEqual(self.terminal("20").status, 200)
+        self.sample.update(cohort="0" * 64, l1=dict(members=0, free=0))
+        self.fill(21, 41)
+        self.sample.update(_offer())
+        self.enqueue("41")
+        self.assertEqual(self.store.lookup("40"), "primary")
+        self.assertEqual(self.store.lookup("41"), "primary")
+
+    def test_queue_headroom_cannot_be_reused_between_samples(self) -> None:
+        self.pressure.window = (float("inf"), time.time(), 1)
+        self.assertEqual(self.enqueue("first").status, 200)
+        self.assertEqual(self.terminal("first").status, 200)
+        self.assertEqual(self.enqueue("excess").status, 503)
+        self.assertEqual(self.send.call_count, 1)
+
+    def test_primary_inflight_limit_survives_restart_until_verified_terminal(self) -> None:
+        config = dataclasses.replace(self.config, primary_max_drafts=1)
+        self.enqueue("a")
+        store = router_mod.RouteStore(self.config.db_path)
+        self.addCleanup(store.close)
+        self.app = _pilot(config, store, self.sample, self.pressure)
+        self.assertIs(json.loads(self.enqueue("b").body)["uncommitted"], True)
+        self.assertEqual(self.terminal("a").status, 200)
+        self.assertIs(json.loads(self.enqueue("b").body)["uncommitted"], True)
+        self.assertEqual(self.enqueue("c").status, 200)
+        self.assertEqual(self.send.call_count, 2)
+
+    def test_auto_close_probes_stay_primary_without_waiting_for_a_pg_terminal(self) -> None:
+        cfg = dataclasses.replace(self.config, primary_max_drafts=1, primary_drafts_per_minute=2)
+        self.app = _pilot(cfg, self.store, self.sample, self.pressure)
+        data = json.loads(_body("probe"))
+        data["request"]["bench_id"] = "lean4-auto-close"
+        self.assertEqual(self.app.handle("POST", LEAN, _AUTH, json.dumps(data).encode()).status, 200)
+        self.assertEqual(self.store.lookup("probe"), "primary")
+        self.assertIsNone(self.store._conn.execute("SELECT offers FROM rollout_stage").fetchone())
+        self.assertEqual(self.enqueue("valid").status, 200)
+        self.assertEqual(self.terminal("valid").status, 200)
+        self.assertEqual(self.enqueue("throttled").status, 503)
+
+    def test_pool_rotation_keeps_old_origin_and_its_own_credential(self) -> None:
+        self.fill(stop=21)
+        owner = self.store.get("20")
+        original = self.config.target("beta_lean")
+        self.assertTrue(owner.matches(original))
+        self.assertEqual((owner.phase, owner.pool_id), ("accepted", "one"))
+        config = dataclasses.replace(self.config, pool_id="two", beta_url="http://two.invalid",
+                                     beta_center_id="B", beta_submit_token="newer")
+        self.send.side_effect = None
+        self.send.return_value = router_mod.UpstreamReply(200, json.dumps(
+            {"state": "queued", "request": json.loads(_body("20"))["request"]},
+        ).encode())
+
+        def poll(*grants: tuple[Any, str]) -> Any:
+            cfg = dataclasses.replace(config, status_targets=grants)
+            app = _pilot(cfg, self.store, self.sample, self.pressure,
+                         old_pool=("one", self.config.beta_url))
+            reply = app.handle("POST", STATUS, _AUTH, b'{"request_id":"20"}')
+            app.pools.auth_header.assert_not_called()
+            self.assertEqual(self.store.get("20"), owner)
+            return reply
+
+        # The old center still supplies statistics. Only a status grant matching
+        # its original backend, origin and center ID authorizes a poll.
+        for grants in (
+            (),
+            ((dataclasses.replace(original, backend="beta_dag"), "dag-only"),),
+            ((dataclasses.replace(original, center_id="C"), "another-center"),),
+        ):
+            reply = poll(*grants)
+            self.assertEqual(reply.status, 503)
+            self.assertIs(json.loads(reply.body)["uncommitted"], False)
+            self.assertEqual(self.send.call_count, 20)
+        for count, token in enumerate(("read-A", "rotated-A"), start=21):
+            self.assertEqual(poll((original, token)).status, 200)
+            self.assertEqual(self.send.call_count, count)
+            self.assertEqual(self.send.call_args.kwargs["auth_header"], f"Bearer {token}")
+            self.assertEqual(self.send.call_args.kwargs["url"], self.config.beta_url + STATUS)
+            self.assertLessEqual(self.send.call_args.kwargs["timeout_secs"], 2)
+        revoked = poll()
+        self.assertEqual(revoked.status, 503)
+        self.assertIs(json.loads(revoked.body)["uncommitted"], False)
+        self.assertEqual(self.send.call_count, 22)
+
+    def test_idle_monitor_outage_invalidates_stage_across_restart(self) -> None:
+        self.fill()
+        self.store.pause_pool("one")
+        store = router_mod.RouteStore(self.config.db_path)
+        self.addCleanup(store.close)
+        self.app = _pilot(self.config, store, self.sample, self.pressure)
+        self.sample.update(_offer())
+        self.enqueue("20")
+        self.assertEqual(self.store.lookup("20"), "primary")
+        self.assertIsNone(store._conn.execute("SELECT offers FROM rollout_stage").fetchone())
+        self.assertLessEqual(store._conn.execute("SELECT healthy FROM rollout_health").fetchone()[0], 1)
+
+    def test_confirmed_primary_input_rejections_do_not_leak_execution_slots(self) -> None:
+        cfg = dataclasses.replace(self.config, primary_max_drafts=1)
+        self.app = _pilot(cfg, self.store, self.sample, self.pressure)
+        for code in (400, 413, 422):
+            self.send.side_effect = [router_mod.UpstreamReply(code, b'{"error":"rejected"}')]
+            rid = f"reject-{code}"
+            self.assertEqual(self.enqueue(rid).status, code)
+            self.assertEqual(self.store.get(rid).phase, "unsent")
+            self.assertIs(json.loads(self.enqueue(rid).body)["uncommitted"], True)
+        self.send.side_effect = _ack
+        self.assertEqual(self.enqueue("valid").status, 200)
+        self.assertEqual(self.send.call_count, 4)
+
+    def test_disabling_new_admissions_preserves_polls_limits_and_settlement(self) -> None:
+        self.fill(stop=21)
+        cfg = dataclasses.replace(self.config, auto_draft=False, public_l1=False,
+                                  primary_max_drafts=19)
+        off = router_mod.PmevGrayRouterApp(
+            cfg, self.store, rollout=rollout_mod.Rollout(cfg, self.pressure),
+        )
+        self.assertIs(json.loads(off.handle("POST", LEAN, _AUTH, _body("21")).body)["uncommitted"], True)
+        self.send.side_effect = [
+            router_mod.UpstreamReply(200, json.dumps(
+                {"state": "queued", "request": json.loads(_body(rid))["request"]},
+            ).encode())
+            for rid in ("20", "20", "1")
+        ]
+        self.assertEqual(off.handle("POST", STATUS, _AUTH, b'{"request_id":"20"}').status, 200)
+        self.assertEqual(self.send.call_args.kwargs["url"], cfg.beta_url + STATUS)
+        self.assertEqual(self.send.call_args.kwargs["auth_header"], "Bearer new")
+        self.assertLessEqual(self.send.call_args.kwargs["timeout_secs"], 2)
+        for _ in range(4):
+            self.assertTrue(off._admission_polls.acquire(blocking=False))
+        try:
+            self.assertEqual(off.handle("POST", STATUS, _AUTH, b'{"request_id":"20"}').status, 503)
+            self.assertEqual(self.send.call_count, 21)
+            # A baseline row has a pool ID but stays on primary. Its poll is
+            # independent of the admission limit and still checks the reply ID.
+            self.assertEqual(self.store.get("1").pool_id, "one")
+            wrong = off.handle("POST", STATUS, _AUTH, b'{"request_id":"1"}')
+            self.assertEqual(wrong.status, 503)
+            self.assertIs(json.loads(wrong.body)["uncommitted"], False)
+            self.assertEqual(off.handle("POST", STATUS, _AUTH, b'{"request_id":"1"}').status, 200)
+        finally:
+            for _ in range(4):
+                off._admission_polls.release()
+        self.assertEqual(self.send.call_count, 23)
+        self.assertEqual(self.send.call_args.kwargs["url"], cfg.primary_url + STATUS)
+        self.assertEqual(self.send.call_args.kwargs["auth_header"], "Bearer old")
+        self.assertEqual(self.send.call_args.kwargs["timeout_secs"], cfg.forward_timeout_secs)
+        self.app = off
+        self.assertEqual(self.terminal("20").status, 200)
+        self.assertEqual(self.terminal("1").status, 200)
+        self.send.side_effect = _ack
+        self.assertEqual(self.enqueue("22").status, 200)
+        self.assertEqual(self.store.lookup("22"), "primary")
+
+
+
+    def _sized_body(
+        self, rid: str, size: int, *, formal: bool = True, unicode_text: bool = False,
+        escaped: bool = False, second: bool = False,
+    ) -> bytes:
+        # The limit applies to each decoded UTF-8 declaration, before adding the proof.
+        room = size - len("theorem t : True")
+        fill = "α" * (room // 2) + "x" * (room % 2) if unicode_text else "a" * room
+        signature = f"theorem t{fill} : True"
+        source = signature + " := by trivial\n"
+        self.assertEqual(len(signature.encode()), size)
+        self.assertEqual(len(source.encode()), size + 15)
+        signatures = [signature]
+        if second:
+            signatures.insert(0, "theorem first : True")
+            source = signatures[0] + " := by trivial\n" + source
+        data = json.loads(_body(rid, formal=formal, signatures=signatures, source=source))
+        data["request"]["content_sha256"] = hashlib.sha256(source.encode()).hexdigest()
+        return json.dumps(data, ensure_ascii=escaped).encode()
+
+    def _assert_size_rejected(self, rid: str, body: bytes, *, signature: bool = True) -> None:
+        reply = self.app.handle("POST", LEAN, {**_AUTH, **PMEV}, body)
+        self.assertEqual(reply.status, 400)
+        error = json.loads(reply.body)
+        self.assertEqual(error["error"], "invalid_request")
+        self.assertEqual(error["request_id"], rid)
+        self.assertIs(error["uncommitted"], True)
+        self.assertNotIn(b"theorem", reply.body)
+        if signature:
+            self.assertIn("signature", error["detail"])
+            self.assertIn("16384", error["detail"])
+        route = self.store.get(rid)
+        self.assertEqual((route.backend, route.phase), ("beta_lean", "unsent"))
+        self.assertEqual(route.binding, router_mod._binding(LEAN, "pmev", json.loads(body), False))
+
+    def _assert_lean_unavailable(self, rid: str, reply: Any, *, unsent: bool = False) -> None:
+        self.assertEqual(reply.status, 503)
+        data = json.loads(reply.body)
+        self.assertEqual(data["request_id"], rid)
+        self.assertIs(data["uncommitted"], unsent)
+
+    def test_trial_signature_rejection_survives_lost_reply_and_restart(self) -> None:
+        rid = "pmformal-" + "a" * 64
+        body = self._sized_body(rid, 17_569)
+        query = json.dumps({"request_id": rid}).encode()
+        self._assert_lean_unavailable(rid, self.app.handle("POST", STATUS, _AUTH, query))
+        self.assertIsNone(self.store.get(rid))
+        self._assert_size_rejected(rid, body)
+        before = self.store.get(rid)
+        self.assertEqual(before.lane, "trial")
+        self.app.pools.snapshot.assert_not_called()
+
+        store = router_mod.RouteStore(self.config.db_path)
+        self.addCleanup(store.close)
+        app = _pilot(self.config, store, self.sample, self.pressure)
+        headers = {**_AUTH, **PMEV}
+        self._assert_lean_unavailable(rid, app.handle("POST", STATUS, _AUTH, query), unsent=True)
+        self._assert_lean_unavailable(rid, app.handle("POST", LEAN, headers, body), unsent=True)
+        self.assertEqual(app.handle("POST", LEAN, headers, _body(rid, formal=True)).status, 409)
+        self.assertEqual(store.get(rid), before)
+        app.pools.snapshot.assert_not_called()
+        self.send.assert_not_called()
+
+    def test_trial_without_explicit_channel_never_claims_primary(self) -> None:
+        rid = "pmformal-" + "1" * 64
+        body = self._sized_body(rid, 17_569)
+        self._assert_lean_unavailable(rid, self.app.handle("POST", LEAN, _AUTH, body), unsent=True)
+        route = self.store.get(rid)
+        self.assertEqual((route.backend, route.phase, route.lane), ("beta_lean", "unsent", "trial"))
+        self.assertEqual(self.app.handle("POST", LEAN, {**_AUTH, **PMEV}, body).status, 409)
+        self.app.pools.snapshot.assert_not_called()
+        self.send.assert_not_called()
+
+    def test_explicit_lean_signature_limit_counts_each_decoded_utf8_value(self) -> None:
+        headers = {**_AUTH, **PMEV}
+        for rid, formal, path in (
+            ("pmformal-" + "b" * 64, True, _ADMIT),
+            ("formal", True, LEAN),
+            ("draft", False, LEAN),
+        ):
+            with self.subTest(rid=rid):
+                self.send.reset_mock()
+                body = self._sized_body(rid, 16_384, formal=formal, unicode_text=True,
+                                        escaped=True, second=path == LEAN)
+                self.assertEqual(self.app.handle("POST", LEAN, headers, body).status, 200)
+                raw = json.dumps(json.loads(body), ensure_ascii=False).encode()
+                replay = self.app.handle("POST", LEAN, headers, raw)
+                self.assertEqual(replay.status, 200)
+                self.assertEqual(json.loads(replay.body), {"request_id": rid, "status": "replayed"})
+                self.send.assert_called_once()
+                self.assertEqual(self.send.call_args.kwargs["url"], self.config.beta_url + path)
+
+    def test_explicit_oversized_signatures_never_claim_pending_or_consume_offers(self) -> None:
+        db = self.store._conn
+        db.execute("""CREATE TEMP TRIGGER reject_pending BEFORE INSERT ON beta_routes
+                      WHEN NEW.phase='pending' BEGIN SELECT RAISE(ABORT,'pending'); END""")
+        for i, size in enumerate((16_385, 17_569, 65_536, 65_537)):
+            for rid, formal in ((f"pmformal-{i:064x}", True), (f"formal-{i}", True),
+                                (f"draft-{i}", False)):
+                with self.subTest(rid=rid, size=size):
+                    body = self._sized_body(rid, size, formal=formal, unicode_text=i == 0,
+                                            escaped=not formal, second=i == 0)
+                    self._assert_size_rejected(rid, body)
+        self.app.pools.snapshot.assert_not_called()
+        self.send.assert_not_called()
+        self.assertIsNone(db.execute("SELECT 1 FROM rollout_stage").fetchone())
+        self.assertIsNone(db.execute("SELECT 1 FROM rollout_health").fetchone())
+        self.assertIsNone(db.execute("SELECT 1 FROM beta_routes WHERE primary_at IS NOT NULL").fetchone())
+
+    def test_malformed_l1_signatures_never_reach_admission_or_claim_a_slot(self) -> None:
+        for kind in ("trial", "formal", "draft"):
+            for index, invalid in enumerate((None, [], [3], [""], [" \t"], ["s\0t"])):
+                with self.subTest(kind=kind, case=index):
+                    rid = f"pmformal-{index:064x}" if kind == "trial" else f"{kind}-{index}"
+                    body = _body(rid, formal=kind != "draft", signatures=invalid)
+                    self._assert_size_rejected(rid, body, signature=False)
+                    query = json.dumps({"request_id": rid}).encode()
+                    self._assert_lean_unavailable(
+                        rid, self.app.handle("POST", STATUS, _AUTH, query), unsent=True,
+                    )
+        self.app.pools.snapshot.assert_not_called()
+        self.send.assert_not_called()
+
+    def test_trial_wire_limit_precedes_admission_but_respects_existing_bindings(self) -> None:
+        limit = 2_621_440
+        headers = {**_AUTH, **PMEV}
+        rid = "pmformal-" + "c" * 64
+        large = _body(rid, formal=True).ljust(limit + 1)
+        self._assert_size_rejected(rid, large, signature=False)
+        self.app.pools.snapshot.assert_not_called()
+        self.send.assert_not_called()
+
+        other = "pmformal-" + "d" * 64
+        exact = _body(other, formal=True).ljust(limit)
+        self.assertEqual(self.app.handle("POST", LEAN, headers, exact).status, 200)
+        self.assertEqual(self.send.call_args.kwargs["url"], self.config.beta_url + _ADMIT)
+        self.app.pools.snapshot.reset_mock()
+        replay = self.app.handle("POST", LEAN, headers, exact + b" ")
+        self.assertEqual(replay.status, 200)
+        self.assertEqual(json.loads(replay.body)["status"], "replayed")
+        self.app.pools.snapshot.assert_not_called()
+        self.send.assert_called_once()
+        direct = _body("ordinary", formal=True).ljust(limit + 1)
+        self.assertEqual(self.app.handle("POST", LEAN, headers, direct).status, 200)
+        self.assertEqual(self.send.call_args.kwargs["url"], self.config.beta_url + LEAN)
+
+    def test_failed_local_rejection_cannot_confirm_non_delivery(self) -> None:
+        rid = "pmformal-" + "e" * 64
+        self.store._conn.execute("""CREATE TEMP TRIGGER fail_write BEFORE INSERT ON beta_routes
+                                    BEGIN SELECT RAISE(ABORT,'write failed'); END""")
+        with self.assertLogs(router_mod.LOG, "ERROR"):
+            reply = self.app.handle("POST", LEAN, {**_AUTH, **PMEV}, self._sized_body(rid, 17_569))
+        self.assertEqual(reply.status, 503)
+        self.assertIs(json.loads(reply.body)["uncommitted"], False)
+        self.assertIsNone(self.store.get(rid))
+        self.send.assert_not_called()
+
+    def test_previous_trial_with_oversized_signature_keeps_its_original_outcome(self) -> None:
+        headers = {**_AUTH, **PMEV}
+        for i, phase in enumerate(("pending", "accepted")):
+            rid = f"pmformal-{i:064x}"
+            body = self._sized_body(rid, 17_569)
+            data = json.loads(body)
+            # A pre-upgrade trial has a pool and envelope but no center or generation.
+            self.store._conn.execute(
+                """INSERT INTO beta_routes
+                   (request_id,backend,binding,phase,created_at,origin,pool_id,envelope,lane,environment)
+                   VALUES (?,'beta_lean',?,?,?,?,?,?,'trial','lean436')""",
+                (rid, router_mod._binding(LEAN, "pmev", data, False), phase, time.time(),
+                 self.config.beta_url, self.config.pool_id, router_mod._envelope_hash(data["request"])),
+            )
+            before = self.store.get(rid)
+            replay = self.app.handle("POST", LEAN, headers, body)
+            if phase == "accepted":
+                self.assertEqual(replay.status, 200)
+                self.assertEqual(json.loads(replay.body), {"request_id": rid, "status": "replayed"})
+            else:
+                self._assert_lean_unavailable(rid, replay)
+            changed = self._sized_body(rid, 17_570)
+            self.assertEqual(self.app.handle("POST", LEAN, headers, changed).status, 409)
+            self.assertEqual(self.store.get(rid), before)
+        rid = "pmformal-" + "2" * 64
+        self.store.record(rid, "beta_lean")
+        old = self.app.handle("POST", LEAN, headers, self._sized_body(rid, 17_569))
+        self._assert_lean_unavailable(rid, old)
+        self.assertIsNone(self.store.get(rid).binding)
+        self.app.pools.snapshot.assert_not_called()
+        self.send.assert_not_called()
+
+    def test_oversized_default_draft_preserves_twentieth_offer_and_primary_budget(self) -> None:
+        self.fill()
+        self.send.reset_mock()
+        self.app.pools.snapshot.reset_mock()
+        for rid, formal in (("legacy-draft", False), ("legacy-formal", True)):
+            body = self._sized_body(rid, 65_536, formal=formal)
+            self.assertEqual(self.app.handle("POST", LEAN, _AUTH, body).status, 200)
+            self.assertEqual(self.store.lookup(rid), "primary")
+            self.assertEqual(self.send.call_args.kwargs["url"], self.config.primary_url + LEAN)
+        self.assertEqual(self.send.call_count, 2)
+        self.app.pools.snapshot.assert_not_called()
+        db = self.store._conn
+        self.assertEqual(db.execute("SELECT offers FROM rollout_stage").fetchone(), (19,))
+        self.assertEqual(db.execute("SELECT count(primary_at) FROM beta_routes").fetchone(), (20,))
+        self.assertEqual(self.enqueue("next").status, 200)
+        self.assertEqual(self.send.call_args.kwargs["url"], self.config.beta_url + _ADMIT)
+        self.pressure.window = (0, 0, 0)
+        blocked = self._sized_body("busy", 16_385, formal=False)
+        self._assert_lean_unavailable("busy", self.app.handle("POST", LEAN, _AUTH, blocked), unsent=True)
+        self.assertEqual(self.send.call_count, 3)
+
+    def test_direct_input_rejections_keep_the_original_owner_and_never_transfer(self) -> None:
+        headers = {**_AUTH, **PMEV}
+        for n, (size, code, error) in enumerate((
+            (2 * 1024 * 1024 + 1, 400, b'{"error":"invalid_request"}'),
+            (6 * 1024 * 1024, 413, b'{"error":"payload_too_large"}'),
+            (64, 422, b'{"error":"scope_mismatch"}'),
+        )):
+            rid = f"direct-reject-{n}"
+            body = _body(rid, formal=True, source="x" * size)
+            self.send.reset_mock()
+            self.send.side_effect = [router_mod.UpstreamReply(code, error, "application/json")]
+            reply = self.app.handle("POST", LEAN, headers, body)
+            self.assertEqual((reply.status, reply.body), (code, error))
+            self.assertEqual(self.store.get(rid).backend, "beta_lean")
+            self._assert_lean_unavailable(rid, self.app.handle("POST", LEAN, headers, body))
+            self.send.assert_called_once()
+            self.assertEqual(self.send.call_args.kwargs["url"], self.config.beta_url + LEAN)
+
+    def test_trial_checks_distinct_imports_before_reading_capacity(self) -> None:
+        headers = {**_AUTH, **PMEV}
+        modules = [f"A{i}" for i in range(256)]
+        for n, imports in enumerate((modules + ["A256"], ["A" * 257])):
+            rid = f"pmformal-{n:064x}"
+            body = _body(rid, formal=True, allowed_imports=imports)
+            reply = self.app.handle("POST", LEAN, headers, body)
+            self.assertEqual(reply.status, 400)
+            self.assertIn("allowed_imports", json.loads(reply.body)["detail"])
+            self.assertEqual(self.store.get(rid).phase, "unsent")
+        self.send.assert_not_called()
+        self.app.pools.snapshot.assert_not_called()
+        body = _body("pmformal-" + "a" * 64, formal=True, allowed_imports=modules + ["A0"])
+        self.assertEqual(self.app.handle("POST", LEAN, headers, body).status, 200)
+        self.send.assert_called_once()
+
+    def test_unconfirmed_input_error_then_missing_status_never_releases_pmev(self) -> None:
+        self.fill()
+        explicit = {**_AUTH, **PMEV}
+        for rid, headers, formal, code, path in (
+            ("auto", _AUTH, False, 400, _ADMIT),
+            ("pmformal-" + "f" * 64, explicit, True, 400, _ADMIT),
+            ("direct", explicit, True, 400, LEAN),
+            ("draft", explicit, False, 400, LEAN),
+            ("too-large", explicit, True, 413, LEAN),
+            ("invalid", explicit, False, 422, LEAN),
+        ):
+            with self.subTest(rid=rid, code=code):
+                self.send.reset_mock()
+                body = _body(rid, formal=formal)
+                query = json.dumps({"request_id": rid}).encode()
+                found = json.dumps({"state": "queued", "request": json.loads(body)["request"]})
+                self.send.side_effect = [
+                    router_mod.UpstreamReply(
+                        code,
+                        b'{"error":"invalid_request"}' if path == _ADMIT or rid == "draft"
+                        else b'{"error":"unconfirmed"}',
+                        "text/plain" if rid == "draft" else "application/json",
+                    ),
+                    router_mod.UpstreamReply(404, b'{"error":"not_found"}', "application/json"),
+                    router_mod.UpstreamReply(200, found.encode(), "application/json"),
+                ]
+                self._assert_lean_unavailable(rid, self.app.handle("POST", LEAN, headers, body))
+                self._assert_lean_unavailable(rid, self.app.handle("POST", STATUS, _AUTH, query))
+                self._assert_lean_unavailable(rid, self.app.handle("POST", LEAN, headers, body))
+                route = self.store.get(rid)
+                self.assertEqual((route.backend, route.phase), ("beta_lean", "pending"))
+                self.assertEqual(self.app.handle("POST", STATUS, _AUTH, query).status, 200)
+                self.assertEqual([call.kwargs["url"] for call in self.send.call_args_list],
+                                 [self.config.beta_url + p for p in (path, STATUS, STATUS)])
+
+    def _poll_route(self, rid: str) -> Any:
+        return self.app.handle("POST", STATUS, _AUTH, json.dumps({"request_id": rid}).encode())
+
+    def _assert_unknown_poll(self, reply: Any, rid: str) -> None:
+        self.assertEqual(reply.status, 503)
+        data = json.loads(reply.body)
+        self.assertEqual(data["request_id"], rid)
+        self.assertIs(data["uncommitted"], False)
+
+    @staticmethod
+    def _pool_reply(request: dict[str, Any], **changes: Any) -> Any:
+        view = dict(state="queued", request=request)
+        view.update(changes)
+        return router_mod.UpstreamReply(200, json.dumps(view).encode())
+
+    def test_early_trial_poll_never_claims_primary_and_only_original_center_can_answer(self) -> None:
+        rid = "pmformal-" + "a" * 64
+        self._assert_unknown_poll(self._poll_route(rid), rid)
+        self.assertIsNone(self.store.get(rid))
+        wrong = "pmformal-" + "b" * 64
+        self.store._conn.execute(
+            """INSERT INTO beta_routes (request_id, backend, created_at, phase, origin, center_id)
+               VALUES (?, 'primary', 0, 'pending', ?, ?)""",
+            (wrong, self.config.primary_url, self.config.primary_center_id),
+        )
+        self._assert_unknown_poll(self._poll_route(wrong), wrong)
+        self.send.assert_not_called()
+
+        body = _body(rid, formal=True)
+        request = json.loads(body)["request"]
+        self.send.side_effect = router_mod.UpstreamUnreachableError("lost", uncommitted=False)
+        sent = self.app.handle("POST", LEAN, {**_AUTH, **PMEV}, body)
+        self.assertEqual(sent.status, 503)
+        self.assertIs(json.loads(sent.body)["uncommitted"], False)
+        owner = self.store.get(rid)
+        self.assertEqual((owner.phase, owner.lane, owner.pool_id), ("pending", "trial", "one"))
+        self.assertEqual(self.send.call_args.kwargs["url"], self.config.beta_url + _ADMIT)
+        self.assertEqual(self.send.call_count, 1)
+
+        store = router_mod.RouteStore(self.config.db_path)
+        self.addCleanup(store.close)
+        moved = dataclasses.replace(
+            self.config, beta_url="http://other.invalid", beta_center_id="B",
+            beta_submit_token="other", pool_id="two",
+        )
+        grant = ((self.config.target("beta_lean"), "trial-read"),)
+        authorized = dataclasses.replace(moved, status_targets=grant)
+        self.send.reset_mock()
+        self.send.side_effect = [self._pool_reply(request)]
+        self.app = _pilot(authorized, store, self.sample, self.pressure)
+        self.assertEqual(self._poll_route(rid).status, 200)
+        call = self.send.call_args.kwargs
+        self.assertEqual(call["url"], self.config.beta_url + STATUS)
+        self.assertEqual(call["auth_header"], "Bearer trial-read")
+        self.assertIsNone(call["extra_req_headers"])
+        self.assertTrue(call["bounded_exchange"])
+        self.assertLessEqual(call["timeout_secs"], 2)
+        self.assertEqual(call["max_response"], 262_144)
+        for cfg, pool_id in ((authorized, "two"), (moved, "one")):
+            # Reassigning the old URL or revoking the status grant blocks the poll.
+            self.app = _pilot(cfg, store, self.sample, self.pressure,
+                              old_pool=(pool_id, self.config.beta_url))
+            self._assert_unknown_poll(self._poll_route(rid), rid)
+            self.app.pools.auth_header.assert_not_called()
+            self.assertEqual(self.terminal(rid, request=request).status, 409)
+            self.assertEqual(store.get(rid), owner)
+        self.assertEqual(self.send.call_count, 1)
+
+    def test_legacy_auto_without_generation_pauses_only_old_pool_and_recovers_after_pass(self) -> None:
+        self.fill(stop=21)
+        db = self.store._conn
+        # A #1505 row after importing the missing center, with its original URL spelling.
+        db.execute("UPDATE beta_routes SET generation=NULL, origin=? WHERE request_id='20'",
+                   ("HTTP://BETA.INVALID:80/",))
+        owner = self.store.get("20")
+        self.assertIsNone(owner.generation)
+        self.assertTrue(owner.matches(self.config.target("beta_lean")))
+        clock = self.enterContext(patch.object(router_mod, "time", wraps=time))
+        clock.time.return_value = int(time.time()) + 1
+        moved = dataclasses.replace(self.config, beta_url="http://other.invalid",
+                                    beta_center_id="B", pool_id="two")
+        self.app = _pilot(moved, self.store, self.sample, self.pressure,
+                          old_pool=("one", self.config.beta_url))
+        self.send.reset_mock()
+        self._assert_unknown_poll(self._poll_route("20"), "20")
+        self.send.assert_not_called()
+        self.assertEqual(db.execute("SELECT pool_id, healthy FROM rollout_health").fetchall(),
+                         [("one", 0)])
+        self.assertEqual(db.execute(
+            "SELECT generation, uncertain, terminal FROM beta_routes WHERE request_id='20'"
+        ).fetchone(), (None, 1, None))
+        self.assertIsNone(db.execute("SELECT 1 FROM rollout_stage").fetchone())
+
+        # A normal verified pass also establishes a fresh recovery watermark.
+        self.sample["as_of_ms"] = (clock.time.return_value + 1) * 1000
+        clock.time.return_value += 2
+        self.assertEqual(self.terminal("20").status, 200)
+        completed = clock.time.return_value
+        self.assertEqual(db.execute(
+            "SELECT sample_ms, healthy FROM rollout_health WHERE pool_id='one'"
+        ).fetchone(), (completed * 1000, 0))
+        self.app = _pilot(self.config, self.store, self.sample, self.pressure)
+        for i, (offset, streak) in enumerate(((-1, 0), (1, 1), (1, 1), (0, 1), (2, 2), (3, 3))):
+            clock.time.return_value += 1
+            self.sample["as_of_ms"] = (completed + offset) * 1000
+            self.assertEqual(self.enqueue(f"fresh-{i}").status, 200)
+            self.assertEqual(self.terminal("20").status, 200)
+            self.assertEqual(db.execute(
+                "SELECT healthy FROM rollout_health WHERE pool_id='one'"
+            ).fetchone(), (streak,))
+        self.assertEqual(self.terminal("20", status="failed").status, 409)
+        self.assertEqual(db.execute(
+            "SELECT terminal, completed_at FROM beta_routes WHERE request_id='20'"
+        ).fetchone(), ("passed", completed))
+        self.assertEqual(self.store.get("20"), owner)
+
+    def test_draining_current_pool_rejects_mismatched_owner_and_unconfirmed_views(self) -> None:
+        self.fill(stop=21)
+        self.send.reset_mock()
+        for changes in ({"pool_id": "two"}, {"beta_center_id": "B"}, {"beta_submit_token": None}):
+            off = dataclasses.replace(self.config, auto_draft=False, public_l1=False, **changes)
+            self.app = router_mod.PmevGrayRouterApp(
+                off, self.store, rollout=rollout_mod.Rollout(off, self.pressure),
+            )
+            self._assert_unknown_poll(self._poll_route("20"), "20")
+        self.send.assert_not_called()
+        off = dataclasses.replace(self.config, auto_draft=False, public_l1=False,
+                                  beta_submit_token="rotated")
+        self.app = router_mod.PmevGrayRouterApp(
+            off, self.store, rollout=rollout_mod.Rollout(off, self.pressure),
+        )
+        request = json.loads(_body("20"))["request"]
+        invalid = [
+            self._pool_reply(request, request_id="other"),
+            self._pool_reply(dict(request, work_id="another")),
+            self._pool_reply(request, state="unknown"),
+            router_mod.UpstreamReply(200, b'{"request_id":"20","state":"queued"}'),
+            router_mod.UpstreamReply(400, b'{"error":"invalid_request"}'),
+            router_mod.UpstreamReply(404, b'{"error":"not_found"}'),
+            router_mod.UpstreamUnreachableError("timeout", uncommitted=True),
+        ]
+        self.send.side_effect = [*invalid, self._pool_reply(request)]
+        for _ in invalid:
+            self._assert_unknown_poll(self._poll_route("20"), "20")
+        self.assertEqual(self._poll_route("20").status, 200)
+        self.assertEqual(self.send.call_count, len(invalid) + 1)
+        for call in self.send.call_args_list:
+            self.assertEqual(call.kwargs["auth_header"], "Bearer rotated")
+            self.assertEqual(call.kwargs["url"], self.config.beta_url + STATUS)
+        self.assertEqual(self.store._conn.execute(
+            "SELECT uncertain, phase, terminal FROM beta_routes WHERE request_id='20'"
+        ).fetchone(), (1, "accepted", None))
+
+    def test_local_congestion_and_obsolete_generation_do_not_pause_live_auto_row(self) -> None:
+        self.fill(stop=21)
+        self.send.reset_mock()
+        db = self.store._conn
+        health = db.execute("SELECT * FROM rollout_health").fetchall()
+        for _ in range(4):
+            self.assertTrue(self.app._admission_polls.acquire(blocking=False))
+        try:
+            self._assert_unknown_poll(self._poll_route("20"), "20")
+            self.send.assert_not_called()
+        finally:
+            for _ in range(4):
+                self.app._admission_polls.release()
+
+        # Change only the generation between the lookup and its reply. A
+        # backend, lane or pool comparison alone would miss this stale poll.
+        other = router_mod.RouteStore(self.config.db_path)
+        self.addCleanup(other.close)
+        request = json.loads(_body("20"))["request"]
+        missing = router_mod.UpstreamReply(404, b'{"error":"not_found"}')
+        for generation, reply in (("a" * 32, self._pool_reply(request)), ("b" * 32, missing)):
+            def replace_generation(**kwargs: Any) -> Any:
+                self.assertEqual(kwargs["url"], self.config.beta_url + STATUS)
+                other._conn.execute("UPDATE beta_routes SET generation=? WHERE request_id='20'",
+                                    (generation,))
+                return reply
+
+            self.send.side_effect = replace_generation
+            self._assert_unknown_poll(self._poll_route("20"), "20")
+            self.assertEqual(db.execute(
+                "SELECT generation, uncertain FROM beta_routes WHERE request_id='20'"
+            ).fetchone(), (generation, None))
+            self.assertEqual(db.execute("SELECT * FROM rollout_health").fetchall(), health)
+        self.send.side_effect = [missing]
+        self._assert_unknown_poll(self._poll_route("20"), "20")
+        self.assertEqual(db.execute(
+            "SELECT uncertain FROM beta_routes WHERE request_id='20'"
+        ).fetchone(), (1,))
+        self.assertEqual(db.execute("SELECT healthy FROM rollout_health").fetchone(), (0,))
+
+    def test_old_admission_polls_cannot_cross_sealed_transfer_or_pause_pool(self) -> None:
+        self.fill()
+        self.send.reset_mock()
+        other = router_mod.RouteStore(self.config.db_path)
+        self.addCleanup(other.close)
+        sender = _pilot(self.config, other, self.sample, self.pressure)
+        sending, polling, release = threading.Event(), threading.Event(), threading.Event()
+        all_polls = threading.Barrier(3, action=polling.set, timeout=10)
+        beta, primary = self.config.beta_url, self.config.primary_url
+        health = self.store._conn.execute("SELECT * FROM rollout_health").fetchall()
+
+        def exchange(**kwargs: Any) -> Any:
+            if kwargs["url"] == beta + _ADMIT:
+                sending.set()
+                self.assertTrue(polling.wait(timeout=10))
+                return self._refused("20")
+            if kwargs["url"] == beta + STATUS:
+                index = all_polls.wait()
+                self.assertTrue(release.wait(timeout=10))
+                if index == 0:
+                    return self._pool_reply(json.loads(_body("20"))["request"])
+                if index == 1:
+                    return router_mod.UpstreamReply(404, b'{"error":"not_found"}')
+                raise router_mod.UpstreamUnreachableError("timeout", uncommitted=False)
+            self.assertEqual(kwargs["url"], primary + LEAN)
+            return _ack(**kwargs)
+
+        self.send.side_effect = exchange
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            sent = pool.submit(sender.handle, "POST", LEAN, _AUTH, _body("20"))
+            try:
+                self.assertTrue(sending.wait(timeout=10))
+                old = self.store.get("20")
+                polls = [pool.submit(self._poll_route, "20") for _ in range(3)]
+                self.assertEqual(sent.result(timeout=10).status, 200)
+                new = self.store.get("20")
+                self.assertNotEqual(old.generation, new.generation)
+                self.assertEqual((new.binding, new.envelope), (old.binding, old.envelope))
+                self.assertEqual((new.backend, new.lane, new.pool_id, new.phase),
+                                 ("primary", "draft", None, "accepted"))
+            finally:
+                release.set()
+            for poll in polls:
+                self._assert_unknown_poll(poll.result(timeout=10), "20")
+        self.assertEqual([call.kwargs["url"] for call in self.send.call_args_list],
+                         [beta + _ADMIT, *([beta + STATUS] * 3), primary + LEAN])
+        self.assertEqual(self.store.get("20"), new)
+        db = self.store._conn
+        self.assertEqual(db.execute("SELECT * FROM rollout_health").fetchall(), health)
+        self.assertEqual(db.execute(
+            "SELECT COUNT(primary_at), COUNT(uncertain), COUNT(terminal) FROM beta_routes"
+        ).fetchone(), (20, 0, 0))
+
+    def test_verified_terminal_beats_late_poll_and_refusal_without_reopening(self) -> None:
+        self.fill()
+        self.send.reset_mock()
+        other = router_mod.RouteStore(self.config.db_path)
+        self.addCleanup(other.close)
+        sender = _pilot(self.config, other, self.sample, self.pressure)
+        sending, polling, release = threading.Event(), threading.Event(), threading.Event()
+        db = self.store._conn
+        health = db.execute("SELECT * FROM rollout_health").fetchall()
+
+        def exchange(**kwargs: Any) -> Any:
+            if kwargs["url"] == self.config.beta_url + _ADMIT:
+                sending.set()
+                self.assertTrue(release.wait(timeout=10))
+                return self._refused("20")
+            self.assertEqual(kwargs["url"], self.config.beta_url + STATUS)
+            polling.set()
+            self.assertTrue(release.wait(timeout=10))
+            raise router_mod.UpstreamUnreachableError("timeout", uncommitted=False)
+
+        self.send.side_effect = exchange
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            sent = pool.submit(sender.handle, "POST", LEAN, _AUTH, _body("20"))
+            try:
+                self.assertTrue(sending.wait(timeout=10))
+                owner = self.store.get("20")
+                poll = pool.submit(self._poll_route, "20")
+                self.assertTrue(polling.wait(timeout=10))
+                self.assertEqual(self.terminal("20").status, 200)
+                completed = db.execute(
+                    "SELECT completed_at FROM beta_routes WHERE request_id='20'"
+                ).fetchone()[0]
+                self.assertIsNotNone(completed)
+                self.now.return_value += 1
+            finally:
+                release.set()
+            self._assert_unknown_poll(poll.result(timeout=10), "20")
+            reply = sent.result(timeout=10)
+            self.assertEqual(reply.status, 503)
+            self.assertIs(json.loads(reply.body)["uncommitted"], False)
+        self.assertEqual(self.terminal("20").status, 200)
+        self.assertEqual(self.terminal("20", status="failed").status, 409)
+        self.assertEqual(self.store.get("20"), owner)
+        self.assertEqual(db.execute(
+            "SELECT terminal, completed_at, uncertain, primary_at FROM beta_routes WHERE request_id='20'"
+        ).fetchone(), ("passed", completed, None, None))
+        self.assertEqual(db.execute("SELECT * FROM rollout_health").fetchall(), health)
+        self.assertEqual(self.send.call_count, 2)
 
 
 if __name__ == "__main__":

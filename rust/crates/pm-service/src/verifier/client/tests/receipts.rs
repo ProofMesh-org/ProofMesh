@@ -1,6 +1,99 @@
 use super::*;
 
 #[test]
+fn formal_receipt_binds_original_signer_even_after_rotation() {
+    use crate::verifier::client::formal::{FormalDispatch, PREFIX};
+    const L1: &str = "fixture-original-pmev-receipt-key-000";
+    const NEXT: &str = "fixture-rotated-pmev-receipt-key-0000";
+    const PRIMARY: &str = "fixture-primary-receipt-key-00000000";
+    let mut config = TrustedVerifierConfig {
+        url: "http://127.0.0.1:8791".into(),
+        submit_token: "fixture-submit-00000000000000000000".into(),
+        receipt_key: PRIMARY.into(),
+        fallback_receipt_keys: vec![],
+        pmev_receipt_keys: vec![L1.into(), NEXT.into()],
+        worker_id: "*".into(),
+        capability: "lean4:l1".into(),
+        environment_id: "lean436".into(),
+        required_modules: Default::default(),
+        same_host_plans: None,
+    };
+    let make = |cfg: &TrustedVerifierConfig| {
+        FormalDispatch::new("alpha", "center", "canonical", "Reviewer", cfg)
+    };
+    let pilot = make(&config).unwrap();
+    config.fallback_receipt_keys.push(L1.into());
+    assert!(make(&config).is_err());
+    config.fallback_receipt_keys.clear();
+    config.pmev_receipt_keys.clear();
+    assert!(make(&config).is_err());
+    for (project, cap, submitter) in [
+        ("alpha", "lean4:l1", "reviewer"),
+        ("alpha", "lean4:l1-draft", "other"),
+        ("beta", "lean4:l1", "other"),
+    ] {
+        let mut request = sample_request();
+        request.project_id = project.into();
+        request.capability = cap.into();
+        let mut payload = json!({});
+        pilot.mark(&mut request, &mut payload, submitter);
+        assert!(request.request_id.starts_with("pmjob-"));
+        assert_eq!(payload, json!({}));
+    }
+    let mut req = sample_request();
+    let mut stored = json!({});
+    pilot.mark(&mut req, &mut stored, "prover");
+    assert!(req.request_id.starts_with(PREFIX));
+    assert_eq!(stored["formal_compute"]["center_id"], "center");
+    assert!(!stored.to_string().contains(L1));
+    let exhausted = json!({"request": req, "state": "exhausted", "attempts": 2});
+    assert!(verify_signed_status_with_pmev_keys(&exhausted, &req, &[PRIMARY], &[L1], "*").is_err());
+    let mut valid = serde_json::to_value(&req).unwrap();
+    valid["lease_id"] = json!("lease-0000000000000001");
+    valid["worker_id"] = json!("canonical");
+    valid["epoch"] = json!(2);
+    valid["attempt"] = json!(1);
+    valid["outcome"] = json!("passed");
+    valid["trusted"] = json!(true);
+    valid["failure_class"] = Value::Null;
+    valid["detail"] = json!("pmev-decision-v1 7b4f60eb-09a7-4d1d-9a29-894cf50f1d74");
+    let verify = |body: &Value, key: &str, keys: &[&str]| {
+        let view = sign_view(&req, body, key);
+        verify_signed_status_with_pmev_keys(&view, &req, &[PRIMARY], keys, "*")
+    };
+    let rotated = &[NEXT, L1];
+    assert!(matches!(
+        verify(&valid, L1, rotated),
+        Ok(TrustedJobStatus::Completed { verified: true, .. })
+    ));
+    assert!(verify(&valid, PRIMARY, rotated).is_err());
+    assert!(verify(&valid, NEXT, rotated).is_err());
+    assert!(verify(&valid, L1, &[NEXT]).is_err());
+    for (field, replacement) in [
+        ("detail", Value::Null),
+        ("detail", json!("pmev-decision-v1 missing")),
+        ("worker_id", json!("other")),
+        ("attempt", json!(2)),
+        ("work_id", json!("other")),
+        ("extra", json!("field")),
+    ] {
+        let mut bad = valid.clone();
+        bad[field] = replacement;
+        assert!(verify(&bad, L1, rotated).is_err(), "{field}");
+    }
+    valid["outcome"] = json!("failed");
+    valid["failure_class"] = json!("proof_rejected");
+    valid["detail"] = json!("pmev-decision-v1 7b4f60eb-09a7-4d1d-9a29-894cf50f1d74\nbad term");
+    assert!(matches!(
+        verify(&valid, L1, rotated),
+        Ok(TrustedJobStatus::Completed {
+            verified: false,
+            ..
+        })
+    ));
+}
+
+#[test]
 fn closure_pass_requires_bound_plan_static_worker_and_artifact_digest() {
     let mut req = sample_request();
     req.capability = "lean4:closure-v1".into();

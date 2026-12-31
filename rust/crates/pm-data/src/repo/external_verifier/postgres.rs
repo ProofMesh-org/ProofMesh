@@ -1,4 +1,6 @@
-use super::{deliveries, helpers, mcp_jobs, settle, ExternalVerifierRepository};
+use super::{
+    deliveries, helpers, mcp_jobs, settle, ExternalVerifierFollowup, ExternalVerifierRepository,
+};
 use crate::{DataError, PgRepositories};
 use async_trait::async_trait;
 use pm_domain::{
@@ -150,7 +152,9 @@ impl ExternalVerifierRepository for PgRepositories {
     async fn pending_proof_job_ids(&self) -> Result<Vec<String>, DataError> {
         let mut tx = self.pool.begin_read_only().await?;
         let ids = sqlx::query_scalar(
-            "SELECT job_id FROM external_verification_jobs WHERE pending AND operation = 'submit_proof'",
+            "SELECT job_id FROM external_verification_jobs WHERE pending AND operation = 'submit_proof'
+             UNION ALL SELECT job_id FROM external_verifier_followup
+             WHERE operation = 'submit_proof' AND status IS NULL",
         )
         .fetch_all(&mut *tx)
         .await?;
@@ -173,8 +177,96 @@ impl ExternalVerifierRepository for PgRepositories {
         mcp_jobs::list_pending_external_jobs(self, limit, helpers::RECONCILIATION_COLUMNS).await
     }
 
+    async fn rotate_external_job(&self, job_id: &str, now: f64) -> Result<(), DataError> {
+        mcp_jobs::touch_external_job(self, job_id, now, false).await
+    }
+
+    async fn list_pending_routed_jobs(
+        &self,
+    ) -> Result<Vec<ExternalVerificationJobRecord>, DataError> {
+        let mut tx = self.pool.begin_read_only().await?;
+        // Select only identifiers when prioritising lanes. Do not load a
+        // draft's original source or compressed inputs for a status probe.
+        let sql = format!(
+            "WITH candidates AS (
+                SELECT lane, ids.job_id, ids.updated_at
+                FROM generate_series(0,3) AS lane
+                CROSS JOIN LATERAL (
+                  SELECT job_id, updated_at FROM external_verification_jobs
+                  WHERE pending AND CASE
+                    WHEN verifier_channel = 'pmev' THEN 2
+                    WHEN operation = 'submit_proof' THEN 0
+                    WHEN operation = 'verify_draft' THEN 1
+                    ELSE 3 END = lane
+                  ORDER BY updated_at, job_id LIMIT 64
+                ) ids
+            ), batch AS (
+                SELECT job_id, lane, row_number() OVER (PARTITION BY lane ORDER BY updated_at, job_id) AS rank
+                FROM candidates ORDER BY rank, lane LIMIT 64
+            )
+            SELECT {} FROM external_verification_jobs JOIN batch USING (job_id) ORDER BY rank, lane",
+            helpers::RECONCILIATION_COLUMNS
+        );
+        let rows = sqlx::query(&sql).fetch_all(&mut *tx).await?;
+        tx.commit().await?;
+        rows.iter().map(helpers::decode_external_job).collect()
+    }
+
+    async fn reconcile_unconfirmed_draft(
+        &self,
+        job: &ExternalVerificationJobRecord,
+        now: f64,
+    ) -> Result<Option<ExternalVerificationJobRecord>, DataError> {
+        settle::followup::unconfirmed_draft(self, job, now).await
+    }
+
+    async fn claim_verifier_followups(
+        &self,
+        notifications: bool,
+        now: f64,
+    ) -> Result<Vec<ExternalVerifierFollowup>, DataError> {
+        settle::followup::claim(self, notifications, now).await
+    }
+
+    async fn record_late_verifier_status(
+        &self,
+        job_id: &str,
+        request_json: &str,
+        status: &str,
+        digest: &str,
+        now: f64,
+    ) -> Result<(), DataError> {
+        let mut tx = self.pool.begin_read_write().await?;
+        let checked = crate::lease_clock::lease_now(&mut tx, now).await?;
+        settle::followup::record_late(&mut tx, job_id, request_json, status, digest, checked)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn acknowledge_verifier_notification(
+        &self,
+        item: &ExternalVerifierFollowup,
+        now: f64,
+    ) -> Result<(), DataError> {
+        let mut tx = self.pool.begin_read_write().await?;
+        let checked = crate::lease_clock::lease_now(&mut tx, now).await?;
+        sqlx::query(
+            "UPDATE external_verifier_followup SET notified_at = $4, next_attempt_at = NULL
+             WHERE job_id = $1 AND request_json = $2 AND status = $3 AND notified_at IS NULL",
+        )
+        .bind(&item.job_id)
+        .bind(&item.request_json)
+        .bind(&item.status)
+        .bind(checked)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     async fn touch_external_job(&self, job_id: &str, now: f64) -> Result<(), DataError> {
-        mcp_jobs::touch_external_job(self, job_id, now).await
+        mcp_jobs::touch_external_job(self, job_id, now, true).await
     }
 
     async fn external_job_clock_now(&self, fallback_now: f64) -> Result<f64, DataError> {
@@ -217,15 +309,62 @@ impl ExternalVerifierRepository for PgRepositories {
         refund_verify_attempt: bool,
         now: f64,
     ) -> Result<Option<ExternalVerificationJobRecord>, DataError> {
+        self.complete_external_job_with_decision(
+            job_id,
+            expected_request_json,
+            result_json,
+            refund_verify_attempt,
+            None,
+            now,
+        )
+        .await
+    }
+
+    async fn complete_external_job_with_decision(
+        &self,
+        job_id: &str,
+        expected_request_json: &str,
+        result_json: &str,
+        refund_verify_attempt: bool,
+        receipt: Option<&Value>,
+        now: f64,
+    ) -> Result<Option<ExternalVerificationJobRecord>, DataError> {
         settle::complete_external_job(
             self,
             job_id,
             expected_request_json,
             result_json,
             refund_verify_attempt,
+            receipt,
             now,
         )
         .await
+    }
+
+    async fn formal_job_retired(&self, job_id: &str) -> Result<bool, DataError> {
+        let mut tx = self.pool.begin_read_only().await?;
+        let retired = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM formal_compute_decisions WHERE job_id = $1 AND retired)",
+        )
+        .bind(job_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(retired)
+    }
+
+    async fn verify_late_formal_receipt(
+        &self,
+        job_id: &str,
+        receipt: &Value,
+    ) -> Result<(), DataError> {
+        let mut tx = self.pool.begin_read_only().await?;
+        let job = settle::fetch_job_unlocked_opt(&mut tx, job_id)
+            .await?
+            .ok_or_else(|| DataError::Conflict(crate::FORMAL_RECEIPT_MISMATCH.into()))?;
+        crate::repo::formal_compute::verify_late(&mut tx, &job, receipt).await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     async fn commit_verified_proof_and_complete_job(
@@ -236,9 +375,32 @@ impl ExternalVerifierRepository for PgRepositories {
         verifier_worker_id: Option<&str>,
         now: f64,
     ) -> Result<ExternalVerificationJobRecord, DataError> {
+        self.commit_verified_proof_with_decision(
+            commit_req,
+            job_id,
+            submission_id,
+            verifier_worker_id,
+            None,
+            now,
+        )
+        .await
+    }
+
+    async fn commit_verified_proof_with_decision(
+        &self,
+        commit_req: &CommitVerifiedProofRequest,
+        job_id: &str,
+        submission_id: &str,
+        verifier_worker_id: Option<&str>,
+        receipt: Option<&Value>,
+        now: f64,
+    ) -> Result<ExternalVerificationJobRecord, DataError> {
         settle::commit_verified_proof_and_complete_job(
             self,
-            commit_req,
+            settle::VerifiedProof {
+                request: commit_req,
+                receipt,
+            },
             job_id,
             submission_id,
             verifier_worker_id,

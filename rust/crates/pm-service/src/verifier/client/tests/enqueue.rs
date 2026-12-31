@@ -1,6 +1,66 @@
 use super::*;
 
 #[tokio::test]
+async fn router_terminal_uses_a_separate_token_and_requires_a_matching_ack() {
+    let mut request = sample_request();
+    request.capability = "lean4:l1-draft".into();
+    let (url, recorded, handle) = spawn_scripted_http_server(vec![
+        (
+            200,
+            json!({"ok": true, "request_id": "unrelated"}).to_string(),
+        ),
+        (
+            200,
+            json!({"ok": true, "request_id": request.request_id}).to_string(),
+        ),
+    ]);
+    let config = ExternalVerifierConfig {
+        trusted: Some(TrustedVerifierConfig {
+            url,
+            submit_token: "local-submit".into(),
+            receipt_key: "local-receipt".into(),
+            fallback_receipt_keys: vec![],
+            pmev_receipt_keys: vec![],
+            worker_id: "worker".into(),
+            capability: "lean4:l1".into(),
+            environment_id: "lean436".into(),
+            required_modules: BTreeSet::new(),
+            same_host_plans: None,
+        }),
+        reconcile_interval: Duration::from_secs(1),
+    };
+    let client = HttpExternalVerifier::new(config.clone()).unwrap();
+    assert!(!client.router_notifications());
+    assert!(client
+        .with_router_terminal_token(Some("local-submit".into()))
+        .is_err());
+    let client = HttpExternalVerifier::new(config)
+        .unwrap()
+        .with_router_terminal_token(Some("local-confirm".into()))
+        .unwrap();
+    assert!(client
+        .record_router_terminal(&request, "passed", true, true)
+        .await
+        .is_err());
+    client
+        .record_router_terminal(&request, "passed", true, true)
+        .await
+        .unwrap();
+    handle.join().unwrap();
+    let records = recorded.lock().unwrap();
+    assert_eq!(records.len(), 2);
+    for record in records.iter() {
+        assert_eq!(record.path, "/v1/record_terminal");
+        assert_eq!(record.auth.as_deref(), Some("Bearer local-confirm"));
+        let expected = json!({"request": request, "request_id":request.request_id, "status":"passed", "late":true, "refunded":true});
+        assert_eq!(
+            serde_json::from_str::<Value>(&record.body).unwrap(),
+            expected
+        );
+    }
+}
+
+#[tokio::test]
 async fn resumable_primary_is_explicit_and_never_inferred_from_replan_id() {
     let mut request = sample_request();
     request.request_id = format!("pmreplan-{}-0", "a".repeat(64));

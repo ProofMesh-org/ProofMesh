@@ -19,22 +19,36 @@ with patch.object(sys, "path", [str(PRODUCTION), *sys.path]):
 ORIGIN = "https://private-marker.invalid"
 
 
+def job_id(name):
+    return "vj_" + hashlib.sha256(str(name).encode()).hexdigest()[:32]
+
+
 def envelope(name, **changes):
     # Mirror pm-service's VerifierRequestEnvelope, not the outer Lean payload.
     return json.dumps(dict(
         schema_version=1, request_id=name, project_id="p", bench_id="lean4",
-        manifest_version="1", work_id="node", work_version=1, delivery_id=f"job-{name}",
+        manifest_version="1", work_id="node", work_version=1, delivery_id=job_id(name),
         capability="lean4:l1-draft", environment_id="private-marker", content_sha256="a" * 64,
     ) | changes)
 
 
 def job(name, **changes):
     return dict(
-        job_id=f"job-{name}", operation="verify_draft", verifier_channel="default",
+        job_id=job_id(name), operation="verify_draft", verifier_channel="default",
         status="QUEUED", created_epoch=100, lease_epoch=2, same_lease=True,
         verify_attempts_used=1, max_verify_attempts=3, member_large=False, global_dag=False,
-        verifier_request_id=f"pending-{name}",
+        router_notifications=True, unconfirmed_since=None, unconfirmed_probes=0,
+        quota_released=False, verifying_this_job=False, verifier_request_id=f"pending-{name}",
         verifier_request_json=envelope(name),
+    ) | changes
+
+
+def trace(name, **changes):
+    return dict(
+        job_id=job_id(name), operation="verify_draft", job_present=True,
+        acknowledged=False, refunded=True, late=True, status=None,
+        next_attempt_at=1300, attempts=2, verifier_request_json=envelope(name),
+        verifier_channel="default", global_dag=False, created_epoch=100,
     ) | changes
 
 
@@ -51,7 +65,26 @@ class InspectPending(unittest.TestCase):
             db.executemany("INSERT INTO beta_routes VALUES (?, ?, ?, ?, ?, 999)", rows)
             db.commit()
 
-    def report(self, mcp=(), v4=(), **page):
+    def tracked_routes(self, *items):
+        with closing(sqlite3.connect(self.ledger)) as db:
+            db.execute("""CREATE TABLE beta_routes (
+                request_id TEXT PRIMARY KEY, created_at REAL, lane TEXT, uncertain INTEGER,
+                pool_id TEXT, backend TEXT, phase TEXT, terminal TEXT, binding TEXT,
+                origin TEXT, center_id TEXT, generation TEXT, envelope TEXT, environment TEXT
+            )""")
+            for name, changes in items:
+                raw = json.dumps(json.loads(envelope(name)), sort_keys=True, separators=(",", ":"))
+                entry = dict(
+                    request_id=name, created_at=900, lane="draft", uncertain=None, pool_id=None,
+                    backend="primary", phase="accepted", terminal=None, binding="b" * 64,
+                    origin=ORIGIN, center_id="old", generation="c" * 32,
+                    envelope=hashlib.sha256(raw.encode()).hexdigest(), environment="private-marker",
+                ) | changes
+                db.execute("INSERT INTO beta_routes VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                           tuple(entry.values()))
+            db.commit()
+
+    def report(self, mcp=(), v4=(), followup=(), missing=(), denied=(), **page):
         def execute(sql, params=()):
             statement = " ".join(sql.lower().split())
             if statement.startswith("set transaction"):
@@ -66,10 +99,55 @@ class InspectPending(unittest.TestCase):
                 return Mock(fetchone=lambda: {"set_config": page["schema"]})
             if "snapshot_epoch" in statement:
                 return Mock(fetchone=lambda: {"snapshot_epoch": 1000})
-            rows = mcp if "external_verification_jobs" in statement else v4
+            if "pg_catalog.pg_attribute" in statement:
+                self.assertIn("has_column_privilege", statement)
+                self.assertIn("pg_catalog.to_regclass(%s)", statement)
+                table, = params
+                columns = {
+                    "external_verification_jobs": {
+                        "verifier_channel", "payload_meta", "payload_json", "quota_released_at",
+                        "unconfirmed_since", "unconfirmed_probes",
+                    },
+                    "nodes": {"verifying_job_id"},
+                    "external_verifier_followup": pending.FOLLOWUP_FIELDS,
+                }[table]
+                return Mock(fetchall=lambda: [
+                    {"attname": k, "readable": k not in denied} for k in columns if k not in missing
+                ])
+            if "external_verification_jobs" in statement:
+                if "payload_json" in missing:
+                    self.assertIn("null as frozen_center", statement)
+                else:
+                    self.assertIn("pg_input_is_valid(j.payload_json, 'jsonb')", statement)
+                    self.assertIn("->'formal_compute'->>'center_id'", statement)
+            if "external_verifier_followup" in statement:
+                self.assertIn("left join external_verification_jobs", statement)
+                self.assertIn("f.status is null or f.next_attempt_at is not null", statement)
+                self.assertIn("f.operation = 'verify_draft'", statement)
+                self.assertIn("f.status in ('passed', 'failed', 'error')", statement)
+                self.assertIn("f.notified_at is null", statement)
+                self.assertNotIn("j.pending", statement)
+                rows = followup
+            elif "external_verification_jobs" in statement:
+                self.assertIn("where j.pending", statement)
+                self.assertIn("n.lease_epoch = j.lease_epoch", statement)
+                if "verifying_job_id" in missing:
+                    self.assertIn("null as verifying_this_job", statement)
+                if "quota_released_at" in missing:
+                    self.assertIn("null as quota_released", statement)
+                rows = mcp
+            else:
+                self.assertIn("pm_delivery_verifications", statement)
+                rows = v4
             if not params:
-                oldest = min((row["created_epoch"] for row in rows), default=None)
-                return Mock(fetchone=lambda: {"total": len(rows), "oldest_epoch": oldest})
+                times = [r["created_epoch"] for r in rows if r["created_epoch"] is not None]
+                return Mock(fetchone=lambda: {
+                    "total": len(rows), "oldest_epoch": min(times, default=None),
+                    "unknown_age_count": len(rows) - len(times),
+                })
+            self.assertIn("order by created_epoch nulls last", statement)
+            if "external_verifier_followup" in statement:
+                self.assertIn("nulls last, f.job_id limit", statement)
             limit, offset = params
             return Mock(fetchall=lambda: [dict(row) for row in rows[offset:offset + limit]])
 
@@ -82,7 +160,11 @@ class InspectPending(unittest.TestCase):
             self.assertIn("search_path", pg.execute.call_args_list[1].args[0])
         self.assertEqual(before, self.ledger.read_bytes())
         self.assertIs(result["authorization_checked"], False)
-        self.assertNotIn("private-marker", json.dumps(result))
+        rendered = json.dumps(result, allow_nan=False)
+        for value in ("private-marker", "b" * 64, "a" * 64, '"verifier_request_json":',
+                      '"request_json":', '"envelope":', '"binding":', '"frozen_center":',
+                      '"payload_json":'):
+            self.assertNotIn(value, rendered)
         return result
 
     def test_six_routes_can_still_leave_one_of_six_pending_jobs_unmatched(self):
@@ -197,6 +279,179 @@ class InspectPending(unittest.TestCase):
                          [j["job_id"] for j in jobs])
         self.assertEqual(last["rows"][0]["issue"], "missing_owner")
         self.assertEqual(last["rows"][1]["age_seconds"], 0)
+
+    def test_refund_and_lost_notification_ack_have_opposite_slot_states(self):
+        self.tracked_routes(
+            ("a", {"phase": "pending"}),
+            ("b", {"terminal": "late-passed-refunded"}),
+            ("c", {"terminal": "failed"}),
+        )
+        report = self.report(followup=[
+            trace("a"), trace("b", acknowledged=True, status="passed"),
+            trace("c", status="failed", late=False, refunded=False),
+        ])
+        self.assertEqual(report["missing_columns"], [])
+        self.assertEqual(report["mcp"]["total"], 0)
+        self.assertEqual(report["followup"]["total"], 3)
+        self.assertEqual([r["request_id"] for r in report["open_slots"]["rows"]], ["a"])
+        a, b, c = report["followup"]["rows"]
+        self.assertEqual([r["kind"] for r in (a, b, c)], ["trace", "notify", "notify"])
+        self.assertEqual([r["ack"] for r in (a, b, c)], [False, True, False])
+        self.assertEqual([r["terminal_matches"] for r in (a, b, c)], [None, True, True])
+        for row in (a, b, c):
+            self.assertTrue(row["envelope_matches"])
+            self.assertIsNone(row["issue"])
+            self.assertEqual(row["age_seconds"], 900)
+            self.assertEqual(row["next_attempt_at"], 1300)
+
+    def test_orphan_trace_keeps_original_route_but_does_not_invent_age_or_channel(self):
+        self.tracked_routes(
+            ("a", {}),
+            ("b", {"backend": "beta_lean", "pool_id": "old-pool", "lane": "trial"}),
+        )
+        items = [trace("a"), trace("b", operation="submit_proof", job_present=False,
+                                   verifier_channel=None, created_epoch=None, next_attempt_at=None)]
+        for offset in range(3):
+            group = self.report(followup=items, limit=1, offset=offset)["followup"]
+            self.assertEqual((group["total"], group["unknown_age_count"]), (2, 1))
+            self.assertEqual(group["oldest_age_seconds"], 900)
+            self.assertEqual([r["job_id"] for r in group["rows"]],
+                             [r["job_id"] for r in items[offset:offset + 1]])
+            if offset == 1:
+                row, = group["rows"]
+                self.assertIsNone(row["issue"])
+                self.assertIsNone(row["age_seconds"])
+                self.assertIsNone(row["verifier_channel"])
+                self.assertEqual((row["backend"], row["center_id"]), ("beta_lean", "old"))
+                self.assertIn("unscheduled", row["warnings"])
+                self.assertIn("missing_job", row["warnings"])
+        self.assertIsNone(self.report(followup=items[1:])["followup"]["oldest_age_seconds"])
+
+    def test_followup_conflicts_are_visible_without_revealing_the_envelope(self):
+        self.tracked_routes(("a", {}), ("b", {"terminal": "passed"}), ("c", {}))
+        conflict, receipt, wrong, invalid = self.report(followup=[
+            trace("a", verifier_request_json=envelope("a", work_version=2)),
+            trace("b", status="passed"),  # Missing both the late and refunded markers.
+            trace("c", verifier_request_json=envelope("c", delivery_id="private-marker")),
+            trace("d", verifier_request_json=envelope("d")[:-1] + ', "work_version": 1}'),
+        ])["followup"]["rows"]
+        self.assertIs(conflict["envelope_matches"], False)
+        self.assertEqual(conflict["issue"], "envelope_mismatch")
+        self.assertIs(receipt["terminal_matches"], False)
+        self.assertEqual(receipt["issue"], "terminal_mismatch")
+        self.assertEqual(wrong["issue"], "delivery_mismatch")
+        self.assertEqual(invalid["issue"], "invalid_envelope")
+        for row in (wrong, invalid):
+            self.assertIsNone(row["backend"])
+
+    def test_delivery_binding_is_checked_for_proof_and_draft_without_rejecting_replans(self):
+        self.routes(*[(name, "primary", "accepted", ORIGIN, "old") for name in "abcd"])
+        report = self.report([
+            job("a", operation="submit_proof", verifier_request_json=envelope("a", delivery_id=job_id("b"))),
+            job("b", verifier_request_json=envelope("b", delivery_id=job_id("a"))),
+            job("c", operation="propose_replan", verifier_request_json=envelope("c", delivery_id="c")),
+            job("d", operation="replan_node", verifier_request_json=envelope("d", delivery_id="d")),
+        ])
+        self.assertEqual([r["issue"] for r in report["mcp"]["rows"]],
+                         ["delivery_mismatch", "delivery_mismatch", None, None])
+
+    def test_frozen_center_is_independent_of_the_envelope_and_never_echoed(self):
+        rid = "pmformal-" + "d" * 64
+        self.tracked_routes((rid, dict(lane="trial", pool_id="pool-a", backend="beta_lean")))
+        for center, expected in (("old", True), ("private-marker", False), (None, None),
+                                 ("by-origin", None), ("private-marker invalid", None)):
+            data = dict(operation="submit_proof", verifier_channel="pmev", frozen_center=center)
+            report = self.report([job(rid, **data)], followup=[trace(rid, **data)])
+            for group in ("mcp", "followup"):
+                row, = report[group]["rows"]
+                self.assertIs(row["envelope_matches"], True)
+                self.assertIs(row["formal_center_matches"], expected)
+                self.assertEqual(row["issue"], "center_mismatch" if expected is False else None)
+                self.assertEqual("formal_center_unchecked" in row["warnings"], expected is None)
+        with closing(sqlite3.connect(self.ledger)) as db:
+            db.execute("UPDATE beta_routes SET center_id='by-origin'")
+            db.commit()
+        result = self.report([job(rid, operation="submit_proof", frozen_center="old")])
+        self.assertIsNone(result["mcp"]["rows"][0]["formal_center_matches"])
+        orphan = trace(rid, operation="submit_proof", job_present=False,
+                       created_epoch=None, verifier_channel=None)
+        result = self.report(followup=[orphan], missing={"payload_json"})
+        self.assertIn("external_verification_jobs.payload_json", result["missing_columns"])
+        self.assertIn("formal_center_unchecked", result["followup"]["rows"][0]["warnings"])
+        with self.assertRaises(ValueError):
+            self.report(denied={"payload_json"})
+
+    def test_unscheduled_notification_and_damaged_outbox_id_stay_visible(self):
+        self.tracked_routes(("a", {"terminal": "late-passed-refunded"}))
+        report = self.report(followup=[
+            trace("a", status="passed", next_attempt_at=None),
+            trace("b", job_id="private-marker / damaged", job_present=False, created_epoch=None),
+        ])
+        notify, damaged = report["followup"]["rows"]
+        self.assertEqual(report["followup"]["total"], 2)
+        self.assertEqual(notify["kind"], "notify")
+        self.assertIn("unscheduled", notify["warnings"])
+        self.assertTrue(notify["terminal_matches"])
+        self.assertEqual(damaged["issue"], "invalid_job_id")
+        self.assertIsNone(damaged["job_id"])
+        self.assertFalse(self.report(missing={"notified_at"})["followup"]["covered"])
+
+    def test_slots_paginate_all_pools_and_unmatched_routes_without_counting_probes(self):
+        auto = dict(backend="beta_lean", pool_id="pool-a", lane="auto")
+        self.tracked_routes(
+            ("probe", {"lane": "probe"}), ("other", {"lane": None}),
+            ("trial", auto | {"lane": "trial"}), ("closed", auto | {"terminal": "failed"}),
+            ("unsent", {"phase": "unsent"}), ("no-slot", {"phase": "probe_failed"}),
+            ("z", auto | {"pool_id": "pool-b", "phase": "pending", "uncertain": 1}),
+            ("y", auto | {"environment": "another"}), ("x", auto),
+            ("b", {"lane": "baseline", "pool_id": "pool-a"}), ("a", {"created_at": 10}),
+        )
+        rows = []
+        for offset in range(0, 7, 2):
+            group = self.report(limit=2, offset=offset)["open_slots"]
+            self.assertTrue(group["covered"])
+            self.assertEqual(group["total"], 5)
+            self.assertEqual(group["oldest_age_seconds"], 990)
+            self.assertEqual(group["unknown_age_count"], 0)
+            self.assertEqual(group["primary_total"], 2)
+            self.assertEqual(group["auto_by_pool"], {"pool-a": 2, "pool-b": 1})
+            rows.extend(group["rows"])
+        self.assertEqual([r["request_id"] for r in rows], list("abxyz"))
+        self.assertTrue(rows[-1]["uncertain"])
+
+    def test_unavailable_tracking_is_not_an_empty_report_and_permissions_fail_closed(self):
+        self.routes(("a", "primary", "pending", ORIGIN, "old"))
+        for missing in (pending.FOLLOWUP_FIELDS, {"request_json", "quota_released_at",
+                                                   "verifying_job_id"}):
+            report = self.report([job("a")], missing=missing)
+            self.assertIn("external_verifier_followup.request_json", report["missing_columns"])
+            self.assertIn("beta_routes.terminal", report["missing_columns"])
+            self.assertTrue(report["mcp"]["covered"])
+            self.assertIn("missing_envelope_digest", report["mcp"]["rows"][0]["warnings"])
+            for group in ("followup", "open_slots"):
+                self.assertIs(report[group]["covered"], False)
+                self.assertEqual(report[group]["rows"], [])
+                for key in ("total", "oldest_age_seconds", "unknown_age_count"):
+                    self.assertIsNone(report[group][key])
+        with self.assertRaises(ValueError):
+            self.report(denied={"request_json"})
+
+    def test_malformed_ledger_metadata_cannot_leak_or_hide_later_slots(self):
+        self.tracked_routes(
+            ("a", {"pool_id": "private-marker invalid", "backend": "beta_lean", "lane": "auto"}),
+            ("b", {"terminal": "private-marker invalid"}),
+            ("c", {"origin": None, "center_id": None, "created_at": "private-marker invalid"}),
+        )
+        result = self.report([job("a"), job("b"), job("c")])
+        self.assertEqual([r["issue"] for r in result["mcp"]["rows"]],
+                         ["invalid_route", "invalid_route", "missing_owner"])
+        slots = result["open_slots"]
+        self.assertEqual(slots["total"], 2)
+        self.assertEqual(slots["auto_unknown_pool"], 1)
+        self.assertEqual(slots["unknown_age_count"], 1)
+        self.assertIsNone(slots["rows"][-1]["age_seconds"])
+        self.assertIsNone(slots["rows"][-1]["created_epoch"])
+        self.assertEqual([r["request_id"] for r in slots["rows"]], ["a", "c"])
 
     def test_schema_aliases_must_agree_and_use_valid_identifiers(self):
         current, legacy = "PROOFMESH_RUST_PG_SCHEMA", "PROOFMESH_DB_SCHEMA"
