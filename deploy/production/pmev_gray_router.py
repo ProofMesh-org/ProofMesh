@@ -55,6 +55,8 @@ DEFAULT_LEAN_BODY_LIMIT: int = 2_621_440  # Host/PMV MAX_LEAN_PAYLOAD_BYTES
 PMEV_SINGLE_FILE_SOURCE_LIMIT: int = 8 * 1024 * 1024
 PMEV_LEAN_BODY_LIMIT: int = 12 * 1024 * 1024
 PMEV_DAG_BODY_LIMIT: int = 24 * 1024 * 1024
+PMEV_SIGNATURE_LIMIT: int = 16_384
+FORMAL_SIGNATURE_LIMITS = (PMEV_SIGNATURE_LIMIT, 65_536)
 DEFAULT_RETENTION_SECS: float = 14.0 * 86400.0
 VERIFIER_CHANNEL_HEADER: str = "x-proofmesh-verifier-channel"
 VERIFIER_RESUME_HEADER: str = "x-proofmesh-verifier-resume"
@@ -119,10 +121,16 @@ class RouterConfig:
     primary_drafts_per_minute: int = 0
     primary_queue_stop: int = 0
     public_l1_wait_ms: int = 0
+    formal_signature_max_bytes: int = PMEV_SIGNATURE_LIMIT
 
     def __post_init__(self) -> None:
         if type(self.public_l1_wait_ms) is not int or not 0 <= self.public_l1_wait_ms <= 3000:
             raise ValueError("ROUTER_PUBLIC_L1_WAIT_MS must be an integer from 0 to 3000")
+        if (
+            type(self.formal_signature_max_bytes) is not int
+            or self.formal_signature_max_bytes not in FORMAL_SIGNATURE_LIMITS
+        ):
+            raise ValueError("PMEV_FORMAL_SIGNATURE_MAX_BYTES must be 16384 or 65536")
 
     @property
     def protect_primary(self) -> bool:
@@ -166,6 +174,12 @@ class RouterConfig:
         timeout = float(
             _env_first("ROUTER_FORWARD_TIMEOUT_SECS", default=str(FORWARD_TIMEOUT_SECS))
         )
+        # An explicit capability must match exactly, including whitespace.
+        signature_limit = os.environ.get(
+            "PMEV_FORMAL_SIGNATURE_MAX_BYTES", str(PMEV_SIGNATURE_LIMIT)
+        )
+        if signature_limit not in map(str, FORMAL_SIGNATURE_LIMITS):
+            raise ValueError("PMEV_FORMAL_SIGNATURE_MAX_BYTES must be 16384 or 65536")
         retention_days_raw = _env_first("ROUTER_RETENTION_DAYS")
         if retention_days_raw:
             retention_secs = float(retention_days_raw) * 86400.0
@@ -196,6 +210,7 @@ class RouterConfig:
             primary_drafts_per_minute=int(_env_first("ROUTER_PRIMARY_DRAFTS_PER_MINUTE", default="0")),
             primary_queue_stop=int(_env_first("ROUTER_PRIMARY_QUEUE_STOP", default="0")),
             public_l1_wait_ms=int(_env_first("ROUTER_PUBLIC_L1_WAIT_MS", default="0")),
+            formal_signature_max_bytes=int(signature_limit),
         )
 
 
@@ -852,6 +867,17 @@ def _is_small_l1(payload: dict[str, Any]) -> bool:
     )
 
 
+def _valid_trial_signatures(signatures: Any, single_limit: int) -> bool:
+    """Only a single signature in a module-free L1 trial can use the larger limit."""
+    if not isinstance(signatures, list) or not 1 <= len(signatures) <= 128:
+        return False
+    limit = single_limit if len(signatures) == 1 else PMEV_SIGNATURE_LIMIT
+    return all(
+        isinstance(s, str) and s.strip() and "\0" not in s and len(s.encode("utf-8")) <= limit
+        for s in signatures
+    )
+
+
 def _is_shared_draft(payload: dict[str, Any]) -> bool:
     """Keep protocol extensions outside the common PMV/PMEV draft subset."""
     req = payload["request"]
@@ -1220,7 +1246,13 @@ class PmevGrayRouterApp:
         sample = self.pools.snapshot(pool) if self.pools and (eligible or trial) else None
         if sample and sample.get("l1_environment") != request.get("environment_id"):
             eligible, sample = False, None
-        trial_shape = trial and path == "/v1/enqueue-lean" and _is_small_l1(parsed)
+        # Gate new claims and wait slots only. Existing bindings keep their journal outcome.
+        trial_shape = (
+            trial and path == "/v1/enqueue-lean" and _is_small_l1(parsed)
+            and _valid_trial_signatures(
+                parsed.get("signatures"), self.config.formal_signature_max_bytes
+            )
+        )
 
         def trial_eligible(offer: dict[str, Any] | None, now: float) -> bool:
             env = request.get("environment_id")

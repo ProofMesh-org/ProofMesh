@@ -12,6 +12,7 @@ pub(in crate::verifier) struct FormalDispatch {
     center_id: String,
     worker_id: String,
     reviewer_member: String,
+    pub(in crate::verifier) signature_max_bytes: usize,
     required_modules: BTreeSet<String>,
     key_sha256: String,
 }
@@ -22,8 +23,12 @@ impl FormalDispatch {
         center_id: &str,
         worker_id: &str,
         reviewer_member: &str,
+        signature_max_bytes: usize,
         trusted: &TrustedVerifierConfig,
     ) -> Result<Self, String> {
+        if !matches!(signature_max_bytes, 16_384 | 65_536) {
+            return Err("PMEV_FORMAL_SIGNATURE_MAX_BYTES must be 16384 or 65536".into());
+        }
         let key = trusted
             .pmev_receipt_keys
             .first()
@@ -44,6 +49,7 @@ impl FormalDispatch {
             center_id: center_id.to_owned(),
             worker_id: worker_id.to_owned(),
             reviewer_member: reviewer_member.to_owned(),
+            signature_max_bytes,
             required_modules: trusted.required_modules.clone(),
             key_sha256: hex::encode(Sha256::digest(key.as_bytes())),
         })

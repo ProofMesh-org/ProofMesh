@@ -219,6 +219,103 @@ async fn only_bound_negative_acknowledgements_allow_draft_cancellation() {
 }
 
 #[tokio::test]
+async fn formal_pilot_http_rejections_need_bound_status_before_resolving_delivery() {
+    let mut payload = VerifierLeanPayload {
+        request: sample_request(),
+        source: "theorem demo : True := trivial\n".into(),
+        signatures: vec!["theorem demo : True".into()],
+        allowed_imports: BTreeSet::new(),
+        target_module: None,
+        allow_sorry: false,
+        submitter_member_id: Some("Ada".into()),
+    };
+    payload.request.request_id = format!("pmformal-{}", "a".repeat(64));
+    let unsent = json!({
+        "error": "pmev_grayscale_unavailable",
+        "request_id": payload.request.request_id,
+        "uncommitted": true,
+    })
+    .to_string();
+    let mut unrelated = payload.request.clone();
+    unrelated.work_version += 1;
+    let queued = |request: &VerifierRequestEnvelope| {
+        json!({"request": request, "state":"queued"}).to_string()
+    };
+    let (url, recorded, handle) = spawn_scripted_http_server(vec![
+        (400, String::new()),
+        (404, String::new()),
+        (413, "proxy rejected body".into()),
+        (404, String::new()),
+        (422, String::new()),
+        (404, String::new()),
+        // A negative acknowledgement is only authoritative on the protocol's 503.
+        (400, unsent.clone()),
+        (200, queued(&unrelated)),
+        (413, String::new()),
+        (200, queued(&payload.request)),
+        (422, String::new()),
+        (503, unsent.clone()),
+        (503, unsent),
+        // Neither an ordinary primary request nor a non-pilot PMEV request probes.
+        (400, String::new()),
+        (413, String::new()),
+    ]);
+    let client = HttpExternalVerifier::new(ExternalVerifierConfig {
+        trusted: Some(TrustedVerifierConfig {
+            url,
+            submit_token: "local-test-submit".into(),
+            receipt_key: "local-test-key".into(),
+            fallback_receipt_keys: vec![],
+            pmev_receipt_keys: vec![],
+            worker_id: "worker".into(),
+            capability: "lean4:l1".into(),
+            environment_id: "lean436".into(),
+            required_modules: BTreeSet::new(),
+            same_host_plans: None,
+        }),
+        reconcile_interval: Duration::from_secs(1),
+    })
+    .unwrap();
+    for status in [400, 413, 422, 400] {
+        let err = client.enqueue_pmev_lean(&payload).await.unwrap_err();
+        assert!(pm_domain::is_pmev_unavailable(&err), "{err:?}");
+        assert!(!is_confirmed_unsent(&err), "{err:?}");
+        assert!(err.to_string().contains(&format!("HTTP {status}")));
+        assert!(!err.to_string().contains("proxy rejected body"));
+    }
+    assert_eq!(
+        client.enqueue_pmev_lean(&payload).await.unwrap(),
+        "enqueued"
+    );
+    for _ in 0..2 {
+        let err = client.enqueue_pmev_lean(&payload).await.unwrap_err();
+        assert!(is_confirmed_unsent(&err), "{err:?}");
+    }
+    assert!(matches!(
+        client.enqueue_trusted_lean(&payload).await,
+        Err(DomainError::BadRequest(_))
+    ));
+    let lookup = json!({"request_id": payload.request.request_id});
+    payload.request = sample_request();
+    assert!(matches!(
+        client.enqueue_pmev_lean(&payload).await,
+        Err(DomainError::BadRequest(_))
+    ));
+    assert_eq!(recorded.lock().unwrap().len(), 15);
+    handle.join().unwrap();
+    let requests = recorded.lock().unwrap();
+    for [send, status] in requests[..12].as_chunks::<2>().0 {
+        assert_eq!(send.path, "/v1/enqueue-lean");
+        assert_eq!(send.verifier_channel.as_deref(), Some("pmev"));
+        assert_eq!(status.path, "/v1/status");
+        assert_eq!(serde_json::from_str::<Value>(&status.body).unwrap(), lookup);
+    }
+    assert_eq!(requests[12].verifier_channel.as_deref(), Some("pmev"));
+    assert_eq!(requests[13].verifier_channel, None);
+    assert_eq!(requests[14].verifier_channel.as_deref(), Some("pmev"));
+}
+
+#[tokio::test]
 async fn http_client_roundtrip_unified_trusted_and_draft_endpoints() {
     let req = sample_request();
     let mut draft_req = sample_request();

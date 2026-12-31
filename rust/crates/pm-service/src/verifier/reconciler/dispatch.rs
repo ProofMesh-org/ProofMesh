@@ -1,7 +1,7 @@
 //! MCP verifier runtime entry points, proof reservation, and idempotent replay.
 
 use super::*;
-use crate::verifier::client::is_confirmed_unsent;
+use crate::verifier::client::{formal::PREFIX as FORMAL_PREFIX, is_confirmed_unsent};
 
 /// Resolve the effective lease holder for `dispatch_mcp_proof` (`BLIND-J1A-02` / `DEC-17`).
 ///
@@ -33,7 +33,50 @@ fn resolve_effective_lease_agent_id(
     None
 }
 
+fn check_proof_replay(
+    input: &McpProofDispatchInput,
+    job: &ExternalVerificationJobRecord,
+) -> Result<(), DomainError> {
+    if !caller_can_read_job(input, job) {
+        return Err(DomainError::Forbidden(
+            "verification job belongs to another member or session".into(),
+        ));
+    }
+    if job.request_digest != input.request_digest {
+        return Err(DomainError::Conflict(
+            "submission_id already used with different payload".into(),
+        ));
+    }
+    Ok(())
+}
+
 impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
+    // Look up the key only. Both callers must authorize before returning a
+    // result, comparing a digest or polling the verifier.
+    async fn find_explicit_proof(
+        &self,
+        input: &McpProofDispatchInput,
+    ) -> Result<Option<ExternalVerificationJobRecord>, DomainError> {
+        let (true, Some(epoch), Some(sub_id)) = (
+            input.explicit_submission,
+            input.lease_epoch,
+            input.submission_id.as_deref(),
+        ) else {
+            return Ok(None);
+        };
+        self.repo
+            .find_external_job_by_key(
+                &input.operation,
+                &input.member_id,
+                &input.agent_id,
+                &input.node_id,
+                epoch,
+                sub_id,
+            )
+            .await
+            .map_err(DataError::into_domain)
+    }
+
     // Return the original advice on an idempotent retry even if the node has
     // since changed. Never re-analyze the current lease for a replay.
     async fn replay_proof(
@@ -71,35 +114,9 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
         // Explicit `(lease_epoch, submission_id)` replay runs BEFORE active-lease
         // validation so post-commit disconnect retries return the settled job,
         // and enforces caller authorization BEFORE digest comparison or polling.
-        if input.explicit_submission {
-            if let (Some(epoch), Some(sub_id)) = (input.lease_epoch, input.submission_id.as_deref())
-            {
-                if let Some(existing) = self
-                    .repo
-                    .find_external_job_by_key(
-                        &input.operation,
-                        &input.member_id,
-                        &input.agent_id,
-                        &input.node_id,
-                        epoch,
-                        sub_id,
-                    )
-                    .await
-                    .map_err(DataError::into_domain)?
-                {
-                    if !caller_can_read_job(&input, &existing) {
-                        return Err(DomainError::Forbidden(
-                            "verification job belongs to another member or session".into(),
-                        ));
-                    }
-                    if existing.request_digest != input.request_digest {
-                        return Err(DomainError::Conflict(
-                            "submission_id already used with different payload".into(),
-                        ));
-                    }
-                    return self.replay_proof(existing, replay_time).await;
-                }
-            }
+        if let Some(existing) = self.find_explicit_proof(&input).await? {
+            check_proof_replay(&input, &existing)?;
+            return self.replay_proof(existing, replay_time).await;
         }
 
         let ctx = self
@@ -114,6 +131,24 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
                 "external verifier only supports lean backend tasks (found {})",
                 ctx.backend
             )));
+        }
+        // A peer may have reserved the same submission between the lookup
+        // and this context read. Its node is already VERIFYING or settled.
+        if input.explicit_submission
+            && input.operation == "submit_proof"
+            && input.verifier_channel == VerifierChannel::Pmev
+            && self.formal.is_some()
+            && input.modules.is_none()
+            && ctx.status != "LEASED"
+        {
+            if let Some(existing) = self
+                .find_explicit_proof(&input)
+                .await?
+                .filter(super::fault::is_formal_pilot)
+            {
+                check_proof_replay(&input, &existing)?;
+                return self.replay_proof(existing, replay_time).await;
+            }
         }
         if !input.explicit_submission
             && input.operation == "submit_proof"
@@ -335,6 +370,33 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
                     )
                 }) {
                     formal.mark(&mut req, &mut stored_payload, &input.member_id);
+                    let signature_bytes = assembled.signature.len();
+                    let limit_bytes = formal.signature_max_bytes;
+                    if req.request_id.starts_with(FORMAL_PREFIX) && signature_bytes > limit_bytes {
+                        // A Host with a higher limit may have reserved the final
+                        // key (including an implicit retry) during assembly.
+                        let key = SubmissionReceiptKey {
+                            operation: input.operation.clone(),
+                            member_id: input.member_id.clone(),
+                            agent_id: effective_agent_id,
+                            node_id: ctx.node_id.clone(),
+                            lease_epoch: ctx.lease_epoch,
+                            submission_id,
+                        };
+                        let Some(existing) = self
+                            .repo
+                            .find_external_job_before_rejection(&key)
+                            .await
+                            .map_err(DataError::into_domain)?
+                        else {
+                            return Err(DomainError::BadRequest(format!(
+                                "PMEV_SIGNATURE_TOO_LARGE: signature_bytes={signature_bytes}, \
+                                 limit_bytes={limit_bytes}"
+                            )));
+                        };
+                        check_proof_replay(&input, &existing)?;
+                        return self.replay_proof(existing, replay_time).await;
+                    }
                 }
             }
             let reserved_req_json = serde_json::to_string(&req)
@@ -413,7 +475,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
         // must not silently change existing jobs or adopt a direct verifier.
         let mut payload_meta = payload_meta;
         let pilot = matches!(&outbound, OutboundDispatch::PmevLean(payload)
-            if payload.request.request_id.starts_with(crate::verifier::client::formal::PREFIX));
+            if payload.request.request_id.starts_with(FORMAL_PREFIX));
         if self.api.router_notifications() || pilot {
             payload_meta.get_or_insert_with(|| json!({}))["router_notifications"] = json!(true);
         }
@@ -451,16 +513,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
             .map_err(DataError::into_domain)?;
 
         if !reserved.inserted {
-            if !caller_can_read_job(&input, &reserved.record) {
-                return Err(DomainError::Forbidden(
-                    "verification job belongs to another member or session".into(),
-                ));
-            }
-            if reserved.record.request_digest != input.request_digest {
-                return Err(DomainError::Conflict(
-                    "submission_id already used with different payload".into(),
-                ));
-            }
+            check_proof_replay(&input, &reserved.record)?;
             return self.replay_proof(reserved.record, replay_time).await;
         }
 

@@ -90,6 +90,31 @@ impl ExternalVerifierRepository for PgRepositories {
         .await
     }
 
+    async fn find_external_job_before_rejection(
+        &self,
+        key: &pm_domain::SubmissionReceiptKey,
+    ) -> Result<Option<ExternalVerificationJobRecord>, DataError> {
+        let mut tx = self.pool.begin_read_write().await?;
+        // Wait for reserve_external_job's node lock, then use a separate
+        // READ COMMITTED statement to see any reservation committed meanwhile.
+        sqlx::query("SELECT 1 FROM nodes WHERE node_id = $1 FOR SHARE")
+            .bind(&key.node_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let job = helpers::find_external_job_by_key_in_tx(
+            &mut tx,
+            &key.operation,
+            &key.member_id,
+            &key.agent_id,
+            &key.node_id,
+            key.lease_epoch,
+            &key.submission_id,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(job)
+    }
+
     async fn resolve_implicit_retry(
         &self,
         base: &ExternalVerificationJobRecord,

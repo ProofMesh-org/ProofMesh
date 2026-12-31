@@ -192,12 +192,14 @@ impl HostConfig {
     /// `build_commit` / `deployed_at` from compile-time and adjacent release
     /// metadata next to the running binary.
     pub fn from_env() -> Result<Self, String> {
-        // Treat a malformed opt-in as an error before the string lookup
-        // below can mistake a non-UTF-8 value for an unset lock.
-        if let Err(std::env::VarError::NotUnicode(_)) =
-            std::env::var("PROOFMESH_RUST_BACKGROUND_LOCK_FILE")
-        {
-            return Err("PROOFMESH_RUST_BACKGROUND_LOCK_FILE must be UTF-8".into());
+        // Do not silently interpret malformed deployment settings as absent.
+        for key in [
+            "PROOFMESH_RUST_BACKGROUND_LOCK_FILE",
+            "PMEV_FORMAL_SIGNATURE_MAX_BYTES",
+        ] {
+            if let Err(std::env::VarError::NotUnicode(_)) = std::env::var(key) {
+                return Err(format!("{key} must be UTF-8"));
+            }
         }
         let mut config = Self::from_lookup(|key| std::env::var(key).ok())?;
         let compiled = release::compiled_commit();

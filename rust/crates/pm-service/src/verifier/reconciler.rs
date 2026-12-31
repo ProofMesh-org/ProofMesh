@@ -228,6 +228,7 @@ impl<R> ExternalVerifierBridge<R> {
                 &cfg.center_id,
                 &cfg.worker_id,
                 &cfg.reviewer_member,
+                cfg.signature_max_bytes,
                 trusted.ok_or("formal compute requires a configured verifier")?,
             )?);
         }

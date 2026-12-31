@@ -1,12 +1,12 @@
 use super::*;
+use crate::verifier::client::formal::{FormalDispatch, PREFIX};
 
-#[test]
-fn formal_receipt_binds_original_signer_even_after_rotation() {
-    use crate::verifier::client::formal::{FormalDispatch, PREFIX};
-    const L1: &str = "fixture-original-pmev-receipt-key-000";
-    const NEXT: &str = "fixture-rotated-pmev-receipt-key-0000";
-    const PRIMARY: &str = "fixture-primary-receipt-key-00000000";
-    let mut config = TrustedVerifierConfig {
+const L1: &str = "fixture-original-pmev-receipt-key-000";
+const NEXT: &str = "fixture-rotated-pmev-receipt-key-0000";
+const PRIMARY: &str = "fixture-primary-receipt-key-00000000";
+
+fn formal_trusted_config() -> TrustedVerifierConfig {
+    TrustedVerifierConfig {
         url: "http://127.0.0.1:8791".into(),
         submit_token: "fixture-submit-00000000000000000000".into(),
         receipt_key: PRIMARY.into(),
@@ -17,9 +17,27 @@ fn formal_receipt_binds_original_signer_even_after_rotation() {
         environment_id: "lean436".into(),
         required_modules: Default::default(),
         same_host_plans: None,
-    };
+    }
+}
+
+#[test]
+fn formal_dispatch_accepts_only_supported_signature_limits() {
+    let config = formal_trusted_config();
+    let make =
+        |limit| FormalDispatch::new("alpha", "center", "canonical", "Reviewer", limit, &config);
+    for limit in [16_384, 65_536] {
+        assert_eq!(make(limit).unwrap().signature_max_bytes, limit);
+    }
+    for limit in [0, 16_383, 16_385, 32_768, 65_535, 65_537, usize::MAX] {
+        assert!(make(limit).is_err(), "accepted {limit}");
+    }
+}
+
+#[test]
+fn formal_receipt_binds_original_signer_even_after_rotation() {
+    let mut config = formal_trusted_config();
     let make = |cfg: &TrustedVerifierConfig| {
-        FormalDispatch::new("alpha", "center", "canonical", "Reviewer", cfg)
+        FormalDispatch::new("alpha", "center", "canonical", "Reviewer", 16_384, cfg)
     };
     let pilot = make(&config).unwrap();
     config.fallback_receipt_keys.push(L1.into());

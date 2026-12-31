@@ -98,6 +98,23 @@ pub trait ExternalVerifierRepository: Send + Sync {
         submission_id: &str,
     ) -> Result<Option<ExternalVerificationJobRecord>, DataError>;
 
+    /// Recheck the final submission key before rejecting a new dispatch.
+    /// Persistent stores must serialize this lookup with concurrent reservations.
+    async fn find_external_job_before_rejection(
+        &self,
+        key: &pm_domain::SubmissionReceiptKey,
+    ) -> Result<Option<ExternalVerificationJobRecord>, DataError> {
+        self.find_external_job_by_key(
+            &key.operation,
+            &key.member_id,
+            &key.agent_id,
+            &key.node_id,
+            key.lease_epoch,
+            &key.submission_id,
+        )
+        .await
+    }
+
     /// Replan glue jobs reserve only a target version, without changing a lease.
     /// Check the lease and reserve a draft attempt atomically with a new job.
     /// Replays return the existing row without a second charge. Freeze the
