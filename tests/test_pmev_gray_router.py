@@ -1422,6 +1422,331 @@ class AutomaticDraftTests(unittest.TestCase):
             "X-ProofMesh-Public-L1": "1",
         })
 
+    def _trial_clock(self, **settings: Any) -> Any:
+        """Start with a 0/0 formal pool and publish a new cached offer on each tick."""
+        self.config = dataclasses.replace(self.config, **settings)
+        self.sample["shared_free"] = 1
+        stamp = self.sample["as_of_ms"]
+        self.next_offer = dict(self.sample, as_of_ms=stamp + 50)
+        self.sample["formal_compute"] = dict(members=0, free=0)
+        self.app = _pilot(self.config, self.store, self.sample, self.pressure)
+        clock = self.enterContext(patch.object(router_mod, "time"))
+        clock.monotonic.return_value = 100.0
+        clock.time.side_effect = lambda: stamp / 1000 + 0.01 + (clock.monotonic.return_value - 100)
+
+        def advance(delay: float) -> None:
+            self.assertGreater(delay, 0)
+            self.assertLessEqual(delay, 0.100001)
+            self.assertLessEqual(clock.sleep.call_count, 40)
+            clock.monotonic.return_value += delay
+            self.app.pools.snapshot.return_value = self.next_offer
+
+        clock.sleep.side_effect = advance
+        return clock
+
+    def test_public_l1_wait_configuration_and_default_fast_refusal(self) -> None:
+        key = "ROUTER_PUBLIC_L1_WAIT_MS"
+        for env, value in (({}, 0), ({key: "0"}, 0), ({key: "1"}, 1), ({key: "3000"}, 3000)):
+            with self.subTest(env=env), patch.object(router_mod.os, "environ", env):
+                cfg = router_mod.RouterConfig.from_env()
+                self.assertEqual(cfg.public_l1_wait_ms, value)
+                self.assertFalse(cfg.public_l1)
+        for invalid in ("-1", "3001", "1.5", "abc"):
+            with self.subTest(invalid=invalid), patch.object(router_mod.os, "environ", {key: invalid}):
+                with self.assertRaises(ValueError):
+                    router_mod.RouterConfig.from_env()
+        clock = self._trial_clock()
+        self.assertEqual(self.config.public_l1_wait_ms, 0)
+        body = _body("pmformal-" + "a" * 64, formal=True)
+        reply = self.app.handle("POST", LEAN, {**_AUTH, **PMEV}, body)
+        self.assertEqual(reply.status, 503)
+        self.assertIs(json.loads(reply.body)["uncommitted"], True)
+        clock.sleep.assert_not_called()
+        self.send.assert_not_called()
+        self.app.pools.snapshot.return_value = dict(self.next_offer, as_of_ms=self.sample["as_of_ms"])
+        ready = _body("pmformal-" + "b" * 64, formal=True)
+        self.assertEqual(self.app.handle("POST", LEAN, {**_AUTH, **PMEV}, ready).status, 200)
+        self.assertNotIn("send_deadline", self.send.call_args.kwargs)
+        self.assertEqual(self.send.call_args.kwargs["timeout_secs"], self.config.forward_timeout_secs)
+
+    def test_public_l1_wait_only_for_eligible_explicit_empty_pool(self) -> None:
+        clock = self._trial_clock(public_l1_wait_ms=3000)
+        headers = {**_AUTH, **PMEV}
+        off = _pilot(dataclasses.replace(self.config, public_l1=False),
+                     self.store, self.sample, self.pressure)
+        stamp = self.sample["as_of_ms"]
+        for i, (app, hdrs, sample, changes) in enumerate((
+            (off, headers, self.sample, {}),
+            (self.app, _AUTH, self.sample, {}),
+            (self.app, headers, self.sample, {"allow_sorry": True}),
+            (self.app, headers, self.sample, {"target_module": "Private"}),
+            (self.app, headers, None, {}),
+            (self.app, headers, dict(self.sample, pool_id="two"), {}),
+            (self.app, headers, dict(self.sample, l1_environment="other"), {}),
+            (self.app, headers, dict(self.sample, valid_until_ms=stamp), {}),
+            (self.app, headers, dict(self.sample, as_of_ms=stamp + 500), {}),
+            (self.app, headers, dict(self.sample, shared_free=0), {}),
+            (self.app, headers, dict(self.sample, review_ready=False), {}),
+            (self.app, headers, dict(self.sample, formal_compute=dict(members=1, free=0)), {}),
+            (self.app, headers, dict(self.sample, formal_compute=dict(members=0, free=1)), {}),
+        )):
+            with self.subTest(case=i):
+                app.pools.snapshot.return_value = sample
+                body = _body(f"pmformal-{i:064x}", formal=True, **changes)
+                reply = app.handle("POST", LEAN, hdrs, body)
+                self.assertEqual(reply.status, 503)
+                self.assertIs(json.loads(reply.body)["uncommitted"], True)
+        body = json.loads(_body("pmformal-" + "e" * 64, formal=True))
+        body["request"]["environment_id"] = ""
+        self.app.pools.snapshot.return_value = dict(self.sample, l1_environment="")
+        self.assertEqual(self.app.handle("POST", LEAN, headers, json.dumps(body).encode()).status, 503)
+        self.send.assert_not_called()
+        body = _body("pmformal-" + "f" * 64, formal=True)
+        self.app.pools.snapshot.return_value = self.sample
+        self.assertEqual(self.app.handle("POST", LEAN, PMEV, body).status, 401)
+        self.app.pools.snapshot.return_value = dict(self.next_offer, as_of_ms=stamp)
+        self.assertEqual(self.app.handle("POST", LEAN, headers, body).status, 200)
+        clock.sleep.assert_not_called()
+        self.send.assert_called_once()
+
+    def test_public_l1_wait_rechecks_cache_and_never_revives_unsent(self) -> None:
+        clock = self._trial_clock(public_l1_wait_ms=250)
+        headers = {**_AUTH, **PMEV}
+        stamp, ready = self.sample["as_of_ms"], self.next_offer
+        for i, offer in enumerate((
+            None, dict(ready, as_of_ms=stamp - 1, valid_until_ms=stamp + 1000),
+            dict(ready, as_of_ms=stamp), dict(ready, valid_until_ms=stamp + 60),
+            dict(ready, as_of_ms=stamp + 1000), dict(ready, l1_environment="other"),
+            dict(ready, pool_id="two"), dict(ready, shared_free=0), dict(ready, review_ready=False),
+            dict(ready, formal_compute=dict(members=1, free=0)),
+            dict(ready, formal_compute=dict(members=0, free=1)),
+        )):
+            with self.subTest(offer=offer):
+                clock.monotonic.return_value = 100.0
+                clock.sleep.reset_mock()
+                self.app.pools.snapshot.return_value = self.sample
+                self.next_offer = offer
+                rid = f"pmformal-{i:064x}"
+                body = _body(rid, formal=True)
+                reply = self.app.handle("POST", LEAN, headers, body)
+                self.assertEqual(reply.status, 503)
+                self.assertIs(json.loads(reply.body)["uncommitted"], True)
+                self.assertEqual(self.store.get(rid).phase, "unsent")
+                self.assertAlmostEqual(clock.monotonic.return_value, 100.25)
+                self.app.pools.snapshot.return_value = ready
+                replay = self.app.handle("POST", LEAN, headers, body)
+                self.assertIs(json.loads(replay.body)["uncommitted"], True)
+                self.assertAlmostEqual(clock.monotonic.return_value, 100.25)
+        self.send.assert_not_called()
+
+    def test_public_l1_wait_rechecks_before_a_short_budget_expires(self) -> None:
+        clock = self._trial_clock(public_l1_wait_ms=50)
+        self.next_offer["as_of_ms"] = self.sample["as_of_ms"] + 30
+        headers = {**_AUTH, **PMEV}
+        body = _body("pmformal-" + "a" * 64, formal=True)
+        self.assertEqual(self.app.handle("POST", LEAN, headers, body).status, 200)
+        self.assertLess(clock.monotonic.return_value, 100.05)
+        clock.sleep.assert_called_once()
+        self.send.assert_called_once()
+
+    def test_public_l1_wait_sends_once_with_remaining_budget(self) -> None:
+        clock = self._trial_clock(public_l1_wait_ms=3000, forward_timeout_secs=1.0)
+        headers = {**_AUTH, **PMEV}
+        body = _body("pmformal-" + "a" * 64, formal=True)
+        claim = self.store.claim
+
+        def delayed_claim(*args: Any, **kwargs: Any) -> Any:
+            clock.monotonic.return_value += 0.125
+            return claim(*args, **kwargs)
+
+        with patch.object(self.store, "claim", side_effect=delayed_claim):
+            self.assertEqual(self.app.handle("POST", LEAN, headers, body).status, 200)
+        replay = self.app.handle("POST", LEAN, headers, body)
+        self.assertEqual(json.loads(replay.body)["status"], "replayed")
+        clock.sleep.assert_called_once()
+        self.assertAlmostEqual(clock.sleep.call_args.args[0], 0.1)
+        self.send.assert_called_once()
+        sent = self.send.call_args.kwargs
+        self.assertAlmostEqual(sent["timeout_secs"], 0.775)
+        self.assertEqual(sent["send_deadline"], 101.0)
+        self.assertEqual(sent["url"], self.config.beta_url + _ADMIT)
+        self.assertEqual(sent["body"], body)
+        self.assertEqual(sent["auth_header"], "Bearer new")
+        self.assertEqual(sent["extra_req_headers"], {
+            **PMEV, "X-ProofMesh-Pool-Id": "one", "X-ProofMesh-Public-L1": "1",
+        })
+
+    def test_public_l1_wait_rechecks_review_before_promotion(self) -> None:
+        clock = self._trial_clock(public_l1_wait_ms=250)
+        resolve = self.store.resolve_wait
+
+        def change_offer(*args: Any, **kwargs: Any) -> Any:
+            # Review disappeared between polling the cache and taking the write lock.
+            self.app.pools.snapshot.return_value = dict(self.next_offer, review_ready=False)
+            return resolve(*args, **kwargs)
+
+        body = _body("pmformal-" + "a" * 64, formal=True)
+        with patch.object(self.store, "resolve_wait", side_effect=change_offer):
+            reply = self.app.handle("POST", LEAN, {**_AUTH, **PMEV}, body)
+        self.assertEqual(reply.status, 503)
+        self.assertIs(json.loads(reply.body)["uncommitted"], True)
+        self.assertAlmostEqual(clock.monotonic.return_value, 100.25)
+        self.send.assert_not_called()
+
+    def test_public_l1_wait_stops_at_shorter_forward_deadline(self) -> None:
+        clock = self._trial_clock(public_l1_wait_ms=3000, forward_timeout_secs=0.05)
+        body = _body("pmformal-" + "a" * 64, formal=True)
+        reply = self.app.handle("POST", LEAN, {**_AUTH, **PMEV}, body)
+        self.assertEqual(reply.status, 503)
+        self.assertIs(json.loads(reply.body)["uncommitted"], True)
+        self.assertAlmostEqual(clock.monotonic.return_value, 100.05)
+        self.send.assert_not_called()
+
+    def test_public_l1_wait_ready_offer_loses_budget_before_claim(self) -> None:
+        clock = self._trial_clock(public_l1_wait_ms=3000, forward_timeout_secs=1.0)
+        self.app.pools.snapshot.return_value = dict(self.next_offer, as_of_ms=self.sample["as_of_ms"])
+        claim = self.store.claim
+
+        def delayed_claim(*args: Any, **kwargs: Any) -> Any:
+            clock.monotonic.return_value = 101.0
+            return claim(*args, **kwargs)
+
+        rid = "pmformal-" + "a" * 64
+        with patch.object(self.store, "claim", side_effect=delayed_claim):
+            reply = self.app.handle("POST", LEAN, {**_AUTH, **PMEV}, _body(rid, formal=True))
+        self.assertEqual(reply.status, 503)
+        self.assertIs(json.loads(reply.body)["uncommitted"], True)
+        self.assertEqual(self.store.get(rid).phase, "unsent")
+        clock.sleep.assert_not_called()
+        self.send.assert_not_called()
+
+    def test_public_l1_wait_promotion_before_cutoff_can_commit_after_cutoff(self) -> None:
+        clock = self._trial_clock(public_l1_wait_ms=3000, forward_timeout_secs=45.0)
+        resolve = self.store.resolve_wait
+
+        def delayed_commit(*args: Any, **kwargs: Any) -> Any:
+            clock.monotonic.return_value = 102.99
+            route, promoted = resolve(*args, **kwargs)
+            self.assertTrue(promoted)
+            self.assertEqual(route.phase, "pending")
+            clock.monotonic.return_value = 103.01
+            return route, promoted
+
+        body = _body("pmformal-" + "a" * 64, formal=True)
+        with patch.object(self.store, "resolve_wait", side_effect=delayed_commit):
+            for status in ("enqueued", "replayed"):
+                reply = self.app.handle("POST", LEAN, {**_AUTH, **PMEV}, body)
+                self.assertEqual(reply.status, 200)
+                self.assertEqual(json.loads(reply.body)["status"], status)
+        self.send.assert_called_once()
+        self.assertEqual(self.send.call_args.kwargs["send_deadline"], 145.0)
+        self.assertAlmostEqual(self.send.call_args.kwargs["timeout_secs"], 41.99)
+
+    def test_public_l1_wait_budget_exhausted_after_promotion_keeps_pending(self) -> None:
+        clock = self._trial_clock(public_l1_wait_ms=3000, forward_timeout_secs=1.0)
+        resolve = self.store.resolve_wait
+
+        def delayed_commit(*args: Any, **kwargs: Any) -> Any:
+            result = resolve(*args, **kwargs)
+            clock.monotonic.return_value = 101.0
+            return result
+
+        rid = "pmformal-" + "a" * 64
+        body = _body(rid, formal=True)
+        with patch.object(self.store, "resolve_wait", side_effect=delayed_commit):
+            for _ in range(2):
+                reply = self.app.handle("POST", LEAN, {**_AUTH, **PMEV}, body)
+                self.assertEqual(reply.status, 503)
+                self.assertIs(json.loads(reply.body)["uncommitted"], False)
+                self.assertEqual(self.store.get(rid).phase, "pending")
+        self.send.assert_not_called()
+
+    # Keep the real transport for the deadline test below. setUp mocks it for all other sends.
+    _transport = staticmethod(router_mod.forward_http)
+
+    def test_public_l1_wait_absolute_deadline_before_first_request_byte(self) -> None:
+        clock = self._trial_clock(public_l1_wait_ms=3000, forward_timeout_secs=1.0)
+
+        stages = ("transport_entry", "before_connect", "connected", "connect_timeout", "before_write")
+        for i, stage in enumerate(stages):
+            with (
+                self.subTest(stage=stage),
+                patch.object(router_mod.http.client, "HTTPConnection") as connection,
+                patch.object(router_mod.threading, "Timer") as timer,
+            ):
+                clock.monotonic.return_value = 100.0
+                self.app.pools.snapshot.return_value = self.sample
+                self.send.reset_mock()
+                conn = connection.return_value
+
+                def delayed_forward(**kwargs: Any) -> Any:
+                    # A pause here must not restart the timeout at transport entry.
+                    clock.monotonic.return_value = 101.01 if stage == "transport_entry" else 100.6
+                    return self._transport(**kwargs)
+
+                def expire(*args: Any, **kwargs: Any) -> Any:
+                    clock.monotonic.return_value = 101.01
+                    if stage == "connect_timeout":
+                        raise TimeoutError("connect timed out")
+                    return conn
+
+                self.send.side_effect = delayed_forward
+                if stage == "before_connect":
+                    connection.side_effect = expire
+                elif stage == "before_write":
+                    timer.return_value.start.side_effect = expire
+                else:
+                    conn.connect.side_effect = expire
+                rid = f"pmformal-{i:064x}"
+                body = _body(rid, formal=True)
+                for _ in range(2):
+                    reply = self.app.handle("POST", LEAN, {**_AUTH, **PMEV}, body)
+                    self.assertEqual(reply.status, 503)
+                    self.assertIs(json.loads(reply.body)["uncommitted"], False)
+                    self.assertEqual(self.store.get(rid).phase, "pending")
+                self.send.assert_called_once()
+                self.assertEqual(self.send.call_args.kwargs["send_deadline"], 101.0)
+                self.assertEqual(clock.monotonic.return_value, 101.01)
+                conn.request.assert_not_called()
+                if stage == "transport_entry":
+                    connection.assert_not_called()
+                    continue
+                self.assertAlmostEqual(connection.call_args.kwargs["timeout"], 0.4)
+                self.assertEqual(conn.connect.call_count, int(stage != "before_connect"))
+                conn.close.assert_called_once()
+                if stage == "before_write":
+                    self.assertAlmostEqual(timer.call_args.args[0], 0.4)
+                    timer.return_value.cancel.assert_called_once()
+                else:
+                    timer.assert_not_called()
+
+    def test_public_l1_wait_lost_reply_stays_on_original_pool_after_switch_off(self) -> None:
+        clock = self._trial_clock(public_l1_wait_ms=3000)
+        headers = {**_AUTH, **PMEV}
+        rid = "pmformal-" + "a" * 64
+        body = _body(rid, formal=True)
+        self.send.side_effect = [
+            router_mod.UpstreamUnreachableError("lost", uncommitted=False),
+            router_mod.UpstreamReply(404, b'{"error":"not_found"}'),
+        ]
+        first = self.app.handle("POST", LEAN, headers, body)
+        self.assertEqual(first.status, 503)
+        self.assertIs(json.loads(first.body)["uncommitted"], False)
+        clock.monotonic.return_value += 10
+        cfg = dataclasses.replace(self.config, public_l1=False, public_l1_wait_ms=0,
+                                  pool_id="two", beta_url="http://two.invalid", beta_submit_token="two")
+        off = _pilot(cfg, self.store, self.next_offer, self.pressure)
+        poll = json.dumps({"request_id": rid}).encode()
+        for path, data in ((LEAN, body), (STATUS, poll), (LEAN, body)):
+            reply = off.handle("POST", path, headers if path == LEAN else _AUTH, data)
+            self.assertEqual(reply.status, 503)
+            self.assertIs(json.loads(reply.body)["uncommitted"], False)
+        self.assertEqual(self.store.get(rid).phase, "pending")
+        self.assertEqual([call.kwargs["url"] for call in self.send.call_args_list],
+                         [self.config.beta_url + _ADMIT, self.config.beta_url + STATUS])
+        off.pools.auth_header.assert_called_once_with("one", self.config.beta_url)
+        clock.sleep.assert_called_once()
+
     def test_credential_bound_terminal_idempotence_and_release(self) -> None:
         with self.assertRaises(ValueError):
             _pilot(dataclasses.replace(self.config, terminal_token="host"),

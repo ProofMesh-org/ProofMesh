@@ -23,6 +23,7 @@ terminal credential and query endpoints when disabling new admissions.
 from __future__ import annotations
 
 import dataclasses
+import functools
 import hashlib
 import hmac
 import http.client
@@ -117,6 +118,11 @@ class RouterConfig:
     primary_max_drafts: int = 0
     primary_drafts_per_minute: int = 0
     primary_queue_stop: int = 0
+    public_l1_wait_ms: int = 0
+
+    def __post_init__(self) -> None:
+        if type(self.public_l1_wait_ms) is not int or not 0 <= self.public_l1_wait_ms <= 3000:
+            raise ValueError("ROUTER_PUBLIC_L1_WAIT_MS must be an integer from 0 to 3000")
 
     @property
     def protect_primary(self) -> bool:
@@ -189,6 +195,7 @@ class RouterConfig:
             primary_max_drafts=int(_env_first("ROUTER_PRIMARY_MAX_DRAFTS", default="0")),
             primary_drafts_per_minute=int(_env_first("ROUTER_PRIMARY_DRAFTS_PER_MINUTE", default="0")),
             primary_queue_stop=int(_env_first("ROUTER_PRIMARY_QUEUE_STOP", default="0")),
+            public_l1_wait_ms=int(_env_first("ROUTER_PUBLIC_L1_WAIT_MS", default="0")),
         )
 
 
@@ -309,6 +316,42 @@ class RouteStore:
                    BEFORE DELETE ON beta_routes WHEN OLD.phase NOT IN ('probing', 'probe_failed')
                    BEGIN SELECT RAISE(ABORT, 'cannot delete a route'); END"""
             )
+            # Only pre-send waits have deadlines. The per-pool slot and route
+            # phase always change together, including after a writer restart.
+            self._conn.execute(
+                """CREATE TABLE IF NOT EXISTS route_waits (
+                   request_id TEXT PRIMARY KEY NOT NULL, pool_id TEXT UNIQUE NOT NULL,
+                   token_hash BLOB NOT NULL, started_mono REAL NOT NULL, deadline_mono REAL NOT NULL,
+                   started_wall REAL NOT NULL, deadline_wall REAL NOT NULL)"""
+            )
+            self._expire_waits()
+
+    def _finish_wait(self, request_id: str, pool_id: str, phase: str) -> None:
+        # All callers hold BEGIN IMMEDIATE. A stale waiter must never revoke
+        # or reacquire a committed send, even if its deadline has passed.
+        changed = self._conn.execute(
+            """UPDATE beta_routes SET phase=? WHERE request_id=? AND pool_id=?
+               AND backend=? AND lane='trial' AND phase='retryable' AND terminal IS NULL
+               AND EXISTS (SELECT 1 FROM route_waits w WHERE w.request_id=beta_routes.request_id
+                           AND w.pool_id=beta_routes.pool_id)""",
+            (phase, request_id, pool_id, BACKEND_BETA_LEAN),
+        )
+        if changed.rowcount != 1 or self._conn.execute(
+            "DELETE FROM route_waits WHERE request_id=? AND pool_id=?", (request_id, pool_id),
+        ).rowcount != 1:
+            raise sqlite3.DatabaseError("lost pre-send wait")
+
+    def _expire_waits(self) -> None:
+        # Local processes share a monotonic clock. Also bound wall time so a
+        # reboot or a rollback before either start cannot prolong a wait.
+        expired = self._conn.execute(
+            """SELECT request_id, pool_id FROM route_waits
+               WHERE NOT (started_mono <= :mono AND :mono < deadline_mono
+                      AND started_wall <= :wall AND :wall < deadline_wall)""",
+            {"mono": time.monotonic(), "wall": time.time()},
+        ).fetchall()
+        for request_id, pool_id in expired:
+            self._finish_wait(request_id, pool_id, "unsent")
 
     def record(self, request_id: str, backend: str, now: float | None = None) -> None:
         """Import a legacy route without overwriting an existing assignment."""
@@ -324,22 +367,47 @@ class RouteStore:
             )
 
     def _read(self, request_id: str) -> Route | None:
+        # Read both markers in one snapshot. A retryable primary retains its
+        # original retry policy, and a beta row alone can never grant a wait.
         row = self._conn.execute(
-            "SELECT backend, binding, phase, origin, pool_id, envelope FROM beta_routes WHERE request_id = ?",
-            (request_id,),
+            """SELECT backend, binding, phase, origin, pool_id, envelope,
+                      CASE WHEN backend=? AND lane='trial' AND phase='retryable' AND terminal IS NULL
+                           THEN EXISTS (SELECT 1 FROM route_waits w
+                                        WHERE w.request_id=r.request_id AND w.pool_id=r.pool_id)
+                           ELSE 0 END
+               FROM beta_routes r WHERE request_id=?""",
+            (BACKEND_BETA_LEAN, request_id),
         ).fetchone()
         if row is None:
             return None
-        backend, binding, phase, origin, pool_id, envelope = row
+        backend, binding, phase, origin, pool_id, envelope, waiting = row
         if backend == "beta":
             backend = BACKEND_BETA_LEAN
         if backend not in (BACKEND_PRIMARY, BACKEND_BETA_LEAN, BACKEND_BETA_DAG):
             raise sqlite3.DatabaseError("unrecognized route backend")
-        return Route(backend, binding, phase, origin, pool_id, envelope)
+        if phase not in (
+            "probing", "probe_failed", "pending", "accepted",
+            "unsent", "retryable", "retryable_sync",
+        ):
+            raise sqlite3.DatabaseError("unrecognized route phase")
+        return Route(backend, binding, "waiting" if waiting else phase, origin, pool_id, envelope)
+
+    def _current(self, request_id: str) -> Route | None:
+        route = self._read(request_id)
+        if route and route.phase == "waiting":
+            if not self._conn.in_transaction:
+                self._conn.execute("BEGIN IMMEDIATE")
+            self._expire_waits()
+            # Another process may have promoted this wait before we acquired
+            # the write lock. Never report an uncommitted send from a stale read.
+            route = self._read(request_id)
+            if route is None:
+                raise sqlite3.DatabaseError("missing wait route")
+        return route
 
     def get(self, request_id: str) -> Route | None:
-        with self._lock:
-            return self._read(request_id)
+        with self._lock, self._conn:
+            return self._current(request_id)
 
     def lookup(self, request_id: str) -> str | None:
         route = self.get(request_id)
@@ -350,13 +418,13 @@ class RouteStore:
         deadline = time.monotonic() + timeout_secs
         while True:
             with self._lock, self._conn:
-                prior = self._read(request_id)
+                prior = self._current(request_id)
                 if prior and prior.phase not in ("probing", "probe_failed"):
                     return prior, None
 
                 self._conn.execute("BEGIN IMMEDIATE")
                 now = time.time()
-                # Only a read-only probe can expire after a process crash.
+                # Only a read-only probe can be deleted after a process crash.
                 # No send claim can be released by time or a failed lookup.
                 if prior:
                     self._conn.execute(
@@ -393,13 +461,14 @@ class RouteStore:
     def claim(
         self, request_id: str, binding: str, request: dict[str, Any],
         select_backend: Callable[[sqlite3.Connection, float], tuple[Route, str | None]],
+        *, wait_token: bytes | None = None, wait_deadline: float | None = None,
     ) -> tuple[Route, bool]:
-        """Commit the unique right to send before doing any network I/O."""
+        """Claim one send or one pre-send wait. Only pending authorizes I/O."""
         envelope = _envelope_hash(request)
         environment = request.get("environment_id")
         with self._lock, self._conn:
             self._conn.execute("BEGIN IMMEDIATE")
-            prior = self._read(request_id)
+            prior = self._current(request_id)
             if prior is not None:
                 # Only exact primary bindings explicitly left retryable
                 # after a connection failure may acquire a new send claim.
@@ -416,23 +485,84 @@ class RouteStore:
                 return prior, False
             now = time.time()
             route, lane = select_backend(self._conn, now)
+            if route.phase == "waiting":
+                if not (
+                    lane == "trial" and route.backend == BACKEND_BETA_LEAN
+                    and route.binding == binding and binding and route.origin and route.pool_id
+                    and isinstance(environment, str) and environment.strip()
+                    and isinstance(wait_token, bytes) and len(wait_token) == 16
+                    and wait_deadline is not None
+                ):
+                    raise sqlite3.DatabaseError("invalid pre-send wait")
+                self._expire_waits()
+                wall, mono = time.time(), time.monotonic()
+                # A competing request has its own durable unsent assignment.
+                # Its ID cannot acquire a later slot or be rerouted on retry.
+                held = wall >= now and mono < wait_deadline <= mono + 3 and self._conn.execute(
+                    """INSERT INTO route_waits
+                       (request_id,pool_id,token_hash,started_mono,deadline_mono,started_wall,deadline_wall)
+                       VALUES (?,?,?,?,?,?,?) ON CONFLICT(pool_id) DO NOTHING""",
+                    (request_id, route.pool_id, hashlib.sha256(wait_token).digest(), mono, wait_deadline,
+                     wall, wall + (wait_deadline - mono)),
+                ).rowcount == 1
+                route = dataclasses.replace(route, phase="waiting" if held else "unsent", envelope=envelope)
+            elif route.phase not in ("pending", "unsent"):
+                raise sqlite3.DatabaseError("invalid initial route phase")
+            # Older routers answer retryable locally with uncommitted=false
+            # and can retry only PRIMARY. Store this marker for beta trials
+            # with the slot in the same transaction, so even old status
+            # readers cannot probe an upstream while the request is waiting.
+            stored_phase = "retryable" if route.phase == "waiting" else route.phase
             primary_at = now if route.backend == BACKEND_PRIMARY and route.phase == "pending" and lane else None
             self._conn.execute(
                 """INSERT INTO beta_routes
                    (request_id, backend, created_at, binding, phase, origin, pool_id,
                     envelope, lane, environment, primary_at)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (request_id, route.backend, now, binding, route.phase, route.origin,
+                (request_id, route.backend, now, binding, stored_phase, route.origin,
                  route.pool_id, envelope, lane,
                  environment if isinstance(environment, str) else None, primary_at),
             )
-            return route, route.phase == "pending"
+            return route, route.phase in ("waiting", "pending")
+
+    def resolve_wait(
+        self, request_id: str, owner: Route, *, wait_token: bytes,
+        ready: Callable[[float], bool] | None = None,
+    ) -> tuple[Route, bool]:
+        """Recheck cached admission under the write lock, or abandon if ready is omitted."""
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            route = self._current(request_id)
+            if route is None:
+                raise sqlite3.DatabaseError("missing wait route")
+            if route.phase != "waiting" or route != owner or not route.pool_id:
+                return route, False
+            # A journal reader cannot recover the original holder's capability.
+            if not isinstance(wait_token, bytes) or len(wait_token) != 16 or not self._conn.execute(
+                "SELECT 1 FROM route_waits WHERE request_id=? AND pool_id=? AND token_hash=?",
+                (request_id, route.pool_id, hashlib.sha256(wait_token).digest()),
+            ).fetchone():
+                return route, False
+            if ready is not None:
+                # The callback may only read an in-memory snapshot. Recheck
+                # both deadlines after it returns, before granting a send.
+                admitted = ready(time.time()) is True
+                current = self._current(request_id)
+                if current is None:
+                    raise sqlite3.DatabaseError("missing wait route")
+                if current != owner or not admitted:
+                    return current, False
+            phase = "pending" if ready is not None else "unsent"
+            self._finish_wait(request_id, route.pool_id, phase)
+            return dataclasses.replace(route, phase=phase), phase == "pending"
 
     def transition(
         self, request_id: str, owner: Route, *, phase: str,
         primary: str | None = None, rollout: Rollout | None = None,
     ) -> Route:
         """Only the original sender may finalize or transfer its pending claim."""
+        if owner.phase != "pending":
+            raise sqlite3.DatabaseError("not a send claim")
         with self._lock, self._conn:
             self._conn.execute("BEGIN IMMEDIATE")
             if phase == "fallback" and owner.backend == BACKEND_BETA_LEAN and primary:
@@ -539,6 +669,14 @@ class UpstreamUnreachableError(Exception):
         self.uncommitted = uncommitted
 
 
+def _remaining_send_time(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        # The trial's send claim committed. A timeout must never release it.
+        raise UpstreamUnreachableError("admission deadline", uncommitted=False)
+    return remaining
+
+
 def forward_http(
     method: str,
     url: str,
@@ -548,6 +686,7 @@ def forward_http(
     extra_req_headers: dict[str, str] | None = None,
     max_response: int | None = None,
     bounded_exchange: bool = False,
+    send_deadline: float | None = None,
 ) -> UpstreamReply:
     parsed = urllib.parse.urlsplit(url)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
@@ -567,14 +706,24 @@ def forward_http(
         if parsed.scheme == "https"
         else http.client.HTTPConnection
     )
+    if send_deadline is not None:
+        timeout_secs = min(timeout_secs, _remaining_send_time(send_deadline))
     conn = conn_cls(parsed.hostname, parsed.port, timeout=timeout_secs)
-    deadline = time.monotonic() + timeout_secs
+    deadline = send_deadline if send_deadline is not None else time.monotonic() + timeout_secs
     try:
+        if send_deadline is not None:
+            conn.timeout = min(timeout_secs, _remaining_send_time(send_deadline))
         conn.connect()
+        if send_deadline is not None:
+            _remaining_send_time(send_deadline)
+    except UpstreamUnreachableError:
+        conn.close()
+        raise
     except (TimeoutError, socket.timeout, http.client.HTTPException, OSError) as exc:
         conn.close()
-        # Connection establishment failed before a single HTTP byte was sent.
-        raise UpstreamUnreachableError(str(exc), uncommitted=True) from exc
+        # Only a pre-send failure within the original budget may release a trial.
+        within_budget = send_deadline is None or time.monotonic() < send_deadline
+        raise UpstreamUnreachableError(str(exc), uncommitted=within_budget) from exc
 
     target_path = parsed.path or "/"
     if parsed.query:
@@ -595,6 +744,8 @@ def forward_http(
         timer.daemon = True
         timer.start()
     try:
+        if send_deadline is not None:
+            _remaining_send_time(send_deadline)
         conn.request(method, target_path, body=body, headers=headers)
         resp = conn.getresponse()
         resp_body = resp.read() if max_response is None else resp.read(max_response + 1)
@@ -977,6 +1128,7 @@ class PmevGrayRouterApp:
         incoming_auth: str | None,
         *,
         explicit: bool = False,
+        send_deadline: float | None = None,
         origin: str | None = None,
         owner_pool: str | None = None,
         admission_pool: str | None = None,
@@ -995,6 +1147,9 @@ class PmevGrayRouterApp:
                 and owner_pool != self.config.pool_id)
         ):
             raise UpstreamUnreachableError("retired route origin", uncommitted=True)
+        timeout = self.config.forward_timeout_secs if status_timeout is None else status_timeout
+        if send_deadline is not None:
+            timeout = min(timeout, _remaining_send_time(send_deadline))
         extra = {"X-ProofMesh-Verifier-Channel": "pmev"} if explicit else {}
         if admission_pool:
             path = "/v1/admit-lean"
@@ -1006,11 +1161,36 @@ class PmevGrayRouterApp:
             url=f"{origin or self._upstream_base_url(backend)}{path}",
             body=body,
             auth_header=auth,
-            timeout_secs=status_timeout or self.config.forward_timeout_secs,
+            timeout_secs=timeout,
             extra_req_headers=extra or None,
             bounded_exchange=status_timeout is not None or admission_pool is not None,
             max_response=262_144 if status_timeout is not None or admission_pool else None,
+            **({"send_deadline": send_deadline} if send_deadline is not None else {}),
         )
+
+    def _wait_for_public_l1(
+        self, request_id: str, owner: Route, token: bytes, deadline: float,
+        ready: Callable[[float], bool],
+    ) -> tuple[Route, bool]:
+        # Poll only the background reader's cache, outside the journal lock.
+        # A promising sample must still survive a fresh check under the writer lock.
+        first = True
+        while (remaining := deadline - time.monotonic()) > 0:
+            # Leave room for one check even if the entire budget (or what
+            # remains after acquiring the journal) fits in a single tick.
+            time.sleep(min(0.1, remaining / 2 if first else remaining))
+            first = False
+            if time.monotonic() >= deadline:
+                break
+            if ready(time.time()):
+                current, claimed = self.store.resolve_wait(
+                    request_id, owner, wait_token=token, ready=ready,
+                )
+                if current.phase != "waiting":
+                    # The short cutoff governs promotion under the writer lock.
+                    # Once committed, only the overall send deadline applies.
+                    return current, claimed
+        return self.store.resolve_wait(request_id, owner, wait_token=token)
 
     def _enqueue(
         self,
@@ -1029,6 +1209,7 @@ class PmevGrayRouterApp:
         request = parsed if path == "/v1/enqueue" else parsed["request"]
         draft = not explicit and request.get("capability") == "lean4:l1-draft"
         trial = request_id.startswith("pmformal-")
+        started = time.monotonic() if trial and self.config.public_l1_wait_ms else None
         eligible = (
             path == "/v1/enqueue-lean"
             and draft
@@ -1041,18 +1222,39 @@ class PmevGrayRouterApp:
             eligible, sample = False, None
         trial_shape = trial and path == "/v1/enqueue-lean" and _is_small_l1(parsed)
 
+        def trial_eligible(offer: dict[str, Any] | None, now: float) -> bool:
+            env = request.get("environment_id")
+            return bool(
+                self.config.public_l1 and explicit and trial_shape
+                and re.fullmatch(r"pmformal-[0-9a-f]{64}", request_id)
+                and request.get("capability") == "lean4:l1"
+                and parsed.get("allow_sorry", False) is False
+                and (started is None or (isinstance(env, str) and env.strip()))
+                and offer and offer.get("l1_environment") == env and offer["pool_id"] == pool
+                and offer["as_of_ms"] <= now * 1000 < offer["valid_until_ms"]
+                and offer["review_ready"] and offer["shared_free"] > 0
+            )
+
+        wait_token = wait_deadline = send_deadline = None
+        if started is not None:
+            send_deadline = started + self.config.forward_timeout_secs
+            if self.config.public_l1 and explicit and trial_shape and sample:
+                formal = sample["formal_compute"]
+                if formal["free"] == formal["members"] == 0:
+                    wait_token = os.urandom(16)
+                    wait_deadline = min(started + self.config.public_l1_wait_ms / 1000, send_deadline)
+
         def select_backend(db: sqlite3.Connection, now: float) -> tuple[Route, str | None]:
             backend, lane, owner_pool, phase = BACKEND_PRIMARY, None, None, "pending"
             if trial:
                 backend, owner_pool, lane = BACKEND_BETA_LEAN, pool, "trial"
-                if not (
-                    self.config.public_l1 and explicit and trial_shape
-                    and re.fullmatch(r"pmformal-[0-9a-f]{64}", request_id)
-                    and request.get("capability") == "lean4:l1"
-                    and parsed.get("allow_sorry", False) is False
-                    and sample and sample["pool_id"] == pool
-                    and sample["as_of_ms"] <= now * 1000 < sample["valid_until_ms"]
-                    and sample["review_ready"] and sample["shared_free"] > 0
+                valid = trial_eligible(sample, now) and (
+                    send_deadline is None or time.monotonic() < send_deadline < float("inf")
+                )
+                if valid and wait_token is not None:
+                    phase = "waiting"
+                elif not (
+                    valid
                     and sample["formal_compute"]["free"] > 0
                     and sample["formal_compute"]["members"] > 0
                 ):
@@ -1076,8 +1278,31 @@ class PmevGrayRouterApp:
             origin = self._upstream_base_url(backend)
             return Route(backend, binding, phase, origin, owner_pool), lane
 
-        route, claimed = self.store.claim(request_id, binding, request, select_backend)
-        if not claimed:
+        route, claimed = self.store.claim(
+            request_id, binding, request, select_backend,
+            wait_token=wait_token, wait_deadline=wait_deadline,
+        )
+        if claimed and route.phase == "waiting":
+            assert wait_token is not None and wait_deadline is not None and sample
+            owner = route
+            first_ms = sample["as_of_ms"]
+
+            def ready(now: float) -> bool:
+                if not (self.config.public_l1_wait_ms and self.pools
+                        and owner.pool_id == pool == self.config.pool_id
+                        and owner.origin == self.config.beta_url and self.pools.has_origin(pool, owner.origin)):
+                    return False
+                current = self.pools.snapshot(pool)
+                checked_at = time.time()
+                return bool(
+                    current and current["as_of_ms"] > first_ms and checked_at >= now
+                    and trial_eligible(current, checked_at)
+                    and current["formal_compute"]["free"] > 0
+                    and current["formal_compute"]["members"] > 0
+                )
+
+            route, claimed = self._wait_for_public_l1(request_id, owner, wait_token, wait_deadline, ready)
+        if not claimed or route.phase != "pending":
             if route.binding is None:
                 return _unavailable(route.backend, request_id)
             if route.binding != binding:
@@ -1087,10 +1312,13 @@ class PmevGrayRouterApp:
                 return UpstreamReply(200, json.dumps(ack).encode())
             return _unavailable(route.backend, request_id, unsent=route.phase == "unsent")
 
+        # Bind the original budget once. Other lanes keep their existing call contract.
+        send = (self._forward if send_deadline is None
+                else functools.partial(self._forward, send_deadline=send_deadline))
         while True:
             admission = route.pool_id if route.backend == BACKEND_BETA_LEAN else None
             try:
-                reply = self._forward(
+                reply = send(
                     route.backend, "POST", path, body, incoming_auth, explicit=explicit,
                     origin=route.origin, admission_pool=admission,
                 )
@@ -1188,7 +1416,7 @@ class PmevGrayRouterApp:
             # Host approvals probe before submitting. This 404 follows a
             # durable zero-byte failure, never a missing upstream record.
             return _json_error_reply(404, "not_found")
-        if route and route.phase in ("unsent", "retryable"):
+        if route and route.phase in ("waiting", "unsent", "retryable"):
             return _unavailable(route.backend, request_id, unsent=route.phase == "unsent")
         # Pre-upgrade primary jobs had no registry entry. Preserve their
         # read-only lookup path. A recorded owner always takes precedence.
