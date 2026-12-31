@@ -16,6 +16,7 @@ import re
 import threading
 import time
 import urllib.parse
+from collections import deque
 from collections.abc import Callable
 from typing import Any
 
@@ -23,6 +24,7 @@ MAX_BYTES = 1_048_576
 MAX_ORIGINS = 16
 TIMEOUT = 0.8
 MAX_AGE_MS = 30_000
+MAX_LEAD_MS = 2_000
 _POOL_ID = re.compile(r"[a-zA-Z0-9_.:-]{1,128}")
 _COHORT = re.compile(r"[0-9a-f]{64}")
 _SHARED = (
@@ -74,15 +76,20 @@ def _fetch(origin: str, token: str) -> dict[str, Any]:
         conn.close()
 
 
-def _fresh(v: dict[str, Any], now: int) -> bool:
+def _valid_interval(v: dict[str, Any]) -> bool:
     start, end = v.get("as_of_ms"), v.get("valid_until_ms")
-    return (_uint(start) and _uint(end)
-            and start <= now < end <= start + MAX_AGE_MS)
+    return _uint(start) and _uint(end) and 0 < end - start <= MAX_AGE_MS
 
 
-def _validate(pool_id: str, report: dict[str, Any], now: int) -> None:
+def _fresh(v: dict[str, Any], now: int, *, controlled: bool = False) -> bool:
+    return (_valid_interval(v) and now < v["valid_until_ms"]
+            and v["as_of_ms"] <= now + (MAX_LEAD_MS if controlled else 0))
+
+
+def _validate(pool_id: str, report: dict[str, Any], now: int, *, controlled: bool = False) -> None:
     v = report["pool_v2"]
-    if (report["pool_id"] != pool_id or v["pool_id"] != pool_id or not _fresh(v, now)
+    if (report["pool_id"] != pool_id or v["pool_id"] != pool_id
+            or not _fresh(v, now, controlled=controlled)
             or not _COHORT.fullmatch(v["cohort"]) or not _uint(v["shared_free"])
             or type(v["review_ready"]) is not bool or not isinstance(report["workers"], list)
             or not all(_uint(report[k]) for k in _SHARED)
@@ -100,7 +107,8 @@ def _validate(pool_id: str, report: dict[str, Any], now: int) -> None:
         raise ValueError("invalid PMEV formal availability")
 
 
-def _merge(pool_id: str, reports: list[dict[str, Any]], now: int) -> dict[str, Any]:
+def _merge(pool_id: str, reports: list[dict[str, Any]], now: int,
+           *, controlled: bool = False) -> dict[str, Any]:
     """Queue and slot totals are shared, worker details are lane-owned."""
     workers: dict[str, dict[str, Any]] = {}
     timestamps: dict[str, int] = {}
@@ -108,7 +116,7 @@ def _merge(pool_id: str, reports: list[dict[str, Any]], now: int) -> dict[str, A
     missing, missing_online, missing_quarantined, truncated = 0, 0, 0, False
     lanes: dict[str, dict[str, Any]] = {}
     for report in reports:
-        _validate(pool_id, report, now)
+        _validate(pool_id, report, now, controlled=controlled)
     reports.sort(key=lambda r: r["pool_v2"]["as_of_ms"])
     for index, report in enumerate(reports):
         v = report["pool_v2"]
@@ -188,6 +196,52 @@ def _bounded(report: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+class _Window:
+    """One origin's first observation. Copies share the irreversible expiry."""
+
+    def __init__(self, sample: dict[str, Any], wall_ms: int, mono: float):
+        self.stamp = sample["as_of_ms"]
+        self.end = sample["valid_until_ms"]
+        # Charge the entire fetch against both the advertised lifetime and
+        # the time remaining to the original absolute deadline.
+        remaining_ms = self.end - max(self.stamp, wall_ms)
+        self.wall_start = max(wall_ms, self.stamp - MAX_LEAD_MS) / 1000
+        self.wall_end = (wall_ms + remaining_ms) / 1000
+        self.mono_start = mono
+        self.mono_end = mono + remaining_ms / 1000
+        self.expired = False
+
+    def is_fresh(self, now: float, mono: float) -> bool:
+        if now >= self.wall_end or mono >= self.mono_end:
+            self.expired = True
+        return not self.expired and now >= self.wall_start and mono >= self.mono_start
+
+    def matches(self, sample: dict[str, Any]) -> bool:
+        start, end = sample.get("as_of_ms"), sample.get("valid_until_ms")
+        return _uint(start) and _uint(end) and start == self.stamp and end == self.end
+
+
+class _Snapshot(dict[str, Any]):
+    """Only the reader supplies the local windows. No clock metadata goes on the wire."""
+
+    def __init__(self, sample: dict[str, Any], windows: tuple[_Window, ...],
+                 current: Callable[[], bool] | None = None):
+        super().__init__(sample)
+        self._windows = windows
+        self._latest = max(windows, key=lambda w: w.stamp)
+        self._current = current
+
+    def is_fresh(self, now: float) -> bool:
+        mono = time.monotonic()
+        # Observe expiry for every lane even if another lane already failed.
+        valid = [window.is_fresh(now, mono) for window in self._windows]
+        return (all(valid) and self._latest.matches(self)
+                and (self._current is None or self._current()))
+
+    def detached(self, current: Callable[[], bool]) -> _Snapshot:
+        return _Snapshot(copy.deepcopy(dict(self)), self._windows, current)
+
+
 class PoolReader:
     def __init__(self, pools: dict[str, list[str]], token: str | dict[str, str],
                  on_failure: Callable[[], None] | None = None):
@@ -219,6 +273,13 @@ class PoolReader:
             raise ValueError("invalid or reused PMEV lane credentials")
         self._inflight = {origin: threading.Lock() for origin in assigned}
         self._cache: dict[str, dict[str, Any]] = {}
+        # Keep at most one watermark per origin, including across outages.
+        self._windows: dict[str, _Window] = {}
+        # Remember rejected stamps separately. A bad clock must not advance
+        # the valid watermark or give the same packet a new lifetime on retry.
+        # The refresh loop polls at most once per second.
+        self._ahead = {origin: deque(maxlen=(MAX_AGE_MS + MAX_LEAD_MS) // 1000)
+                       for origin in assigned}
         self._on_failure = on_failure
         self._unreported_failure = False
         self._stop = threading.Event()
@@ -261,6 +322,41 @@ class PoolReader:
                 return
         self._unreported_failure = False
 
+    def _observe_expiry(self, now: float) -> None:
+        # An outage clears the cache, but time still passes for its samples.
+        mono = time.monotonic()
+        for origin in self._inflight:
+            if window := self._windows.get(origin):
+                window.is_fresh(now, mono)
+
+    def _observe(self, samples: dict[str, dict[str, Any]], wall_ms: int, mono: float,
+                 now: int) -> dict[str, _Window]:
+        # Record first sight even for expired reports or incomplete batches.
+        # Otherwise another lane's failure could grant a fresh lifetime on retry.
+        self._observe_expiry(max(wall_ms, now) / 1000)
+        current = {}
+        checked = time.monotonic()
+        for pool_id, origins in self._pools.items():
+            for origin in origins:
+                report = samples.get(origin)
+                if not isinstance(report, dict) or report.get("pool_id") != pool_id:
+                    continue
+                v = report.get("pool_v2")
+                if not isinstance(v, dict) or v.get("pool_id") != pool_id or not _valid_interval(v):
+                    continue
+                stamp = v["as_of_ms"]
+                if stamp in self._ahead[origin]:
+                    continue
+                if stamp > now + MAX_LEAD_MS:
+                    self._ahead[origin].append(stamp)
+                    continue
+                window = self._windows.get(origin)
+                if window is None or v["as_of_ms"] > window.stamp:
+                    window = self._windows[origin] = _Window(v, wall_ms, mono)
+                if window.matches(v) and window.is_fresh(now / 1000, checked):
+                    current[origin] = window
+        return current
+
     def refresh(self) -> None:
         # At most one daemon per origin, even if the peer drip-feeds data or
         # DNS hangs. A late reply can never enter a newer generation.
@@ -274,7 +370,9 @@ class PoolReader:
             finally:
                 self._inflight[origin].release()
 
-        deadline = time.monotonic() + TIMEOUT
+        started = time.monotonic()
+        started_ms = _now_ms()
+        deadline = started + TIMEOUT
         probes = []
         for origin, gate in self._inflight.items():
             if gate.acquire(blocking=False):
@@ -288,18 +386,24 @@ class PoolReader:
             generation = {}
             workers: set[str] = set()
             now = _now_ms()
+            observed = self._observe(samples, started_ms, started, now)
             for pool_id, origins in self._pools.items():
-                report = _merge(pool_id, [samples[url] for url in origins], now)
+                report = _merge(pool_id, [samples[url] for url in origins], now, controlled=True)
+                windows = tuple(observed[url] for url in origins)
+                sample = _Snapshot(report["pool_v2"], windows)
+                if not sample.is_fresh(now / 1000):
+                    raise ValueError("expired PMEV sample")
                 ids = {row["worker_id"] for row in report["workers"]}
                 if workers.intersection(ids):
                     raise ValueError("PMEV worker reported in multiple pools")
                 workers.update(ids)
                 generation[pool_id] = _bounded(report)
+                generation[pool_id]["pool_v2"] = sample
             if self._unreported_failure or any(
-                not _fresh(prev["pool_v2"], now) for prev in self._cache.values()
+                not prev["pool_v2"].is_fresh(now / 1000) for prev in self._cache.values()
             ):
                 self._invalidate()
-            if not self._unreported_failure:
+            if not self._unreported_failure and not self._stop.is_set():
                 self._cache = generation
         except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
             self._invalidate()
@@ -319,13 +423,23 @@ class PoolReader:
         if pool_id is None and len(self._pools) == 1:
             pool_id = next(iter(self._pools))
         report = self._cache.get(pool_id or "")
-        if report and not self._stop.is_set() and _fresh(report["pool_v2"], _now_ms()):
+        if not report:
+            self._observe_expiry(_now_ms() / 1000)
+        elif not self._stop.is_set() and report["pool_v2"].is_fresh(_now_ms() / 1000):
             return report
         return None
 
     def snapshot(self, pool_id: str | None = None) -> dict[str, Any] | None:
         current = self._current(pool_id)
-        return copy.deepcopy(current["pool_v2"]) if current else None
+        if current is None:
+            return None
+        # The writer may block after reading the cache. Recheck the exact
+        # generation inside its transaction without network or database I/O.
+        name = current["pool_v2"]["pool_id"]
+        return current["pool_v2"].detached(
+            lambda: not self._stop.is_set() and self._cache.get(name) is current
+        )
 
     def stats(self, pool_id: str) -> dict[str, Any] | None:
-        return copy.deepcopy(self._current(pool_id))
+        current = self._current(pool_id)
+        return copy.deepcopy({**current, "pool_v2": dict(current["pool_v2"])}) if current else None

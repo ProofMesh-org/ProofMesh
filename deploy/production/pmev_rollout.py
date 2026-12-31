@@ -80,14 +80,12 @@ class Rollout:
 
     def _healthy(
         self, db: sqlite3.Connection, sample: dict[str, Any] | None, now: float,
+        row: tuple[int, int] | None,
     ) -> bool:
-        row = db.execute(
-            "SELECT sample_ms, healthy FROM rollout_health WHERE pool_id=?", (self.pool_id,)
-        ).fetchone()
         last, streak = row or (0, 3)
         valid = (
-            sample is not None and sample["pool_id"] == self.pool_id
-            and sample["as_of_ms"] <= now * 1000 < sample["valid_until_ms"]
+            sample is not None and sample.get("pool_id") == self.pool_id
+            and self.config.offer_is_current(sample, now)
             and self.pressure.window[0] > time.monotonic()
         )
         if valid and sample["as_of_ms"] < last:
@@ -153,10 +151,21 @@ class Rollout:
         return stage
 
     def choose(
-        self, db: sqlite3.Connection, now: float, env: str, sample: dict[str, Any] | None,
-    ) -> str:
+        self, db: sqlite3.Connection, now: float, env: str,
+        read_offer: Callable[[], tuple[dict[str, Any] | None, float]],
+    ) -> str | None:
         """Count a distinct compatible ID at most once. Busy opportunities expire."""
-        if not self._healthy(db, sample, now):
+        health = db.execute(
+            "SELECT sample_ms, healthy FROM rollout_health WHERE pool_id=?", (self.pool_id,)
+        ).fetchone()
+        # A normal refresh during the SQL read must not reset a healthy pool.
+        # Read only the local cache, immediately before validating the offer.
+        sample, checked_at = read_offer()
+        if sample and sample.get("l1_environment") != env:
+            return None
+        if checked_at < now:
+            sample = None
+        if not self._healthy(db, sample, max(now, checked_at), health):
             return "draft"
         assert sample is not None
         row = db.execute(

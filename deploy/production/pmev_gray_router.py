@@ -140,6 +140,22 @@ class RouterConfig:
             self.primary_max_drafts, self.primary_drafts_per_minute, self.primary_queue_stop,
         ))
 
+    @staticmethod
+    def offer_is_current(sample: dict[str, Any] | None, now: float) -> bool:
+        """Recheck the offer at claim time, including any local deadlines."""
+        if not isinstance(sample, dict):
+            return False
+        # Only PoolReader snapshots carry a freshness method. Never take
+        # clock adjustments or local deadlines from fields in the report.
+        is_fresh = getattr(sample, "is_fresh", None)
+        if callable(is_fresh):
+            return is_fresh(now) is True
+        # Plain dictionaries and older readers get the strict pool window.
+        start, end = sample.get("as_of_ms"), sample.get("valid_until_ms")
+        return (type(start) is int and type(end) is int
+                and 0 <= start < end <= 2**63 - 1 and end - start <= 30_000
+                and start / 1000 <= now < end / 1000)
+
     @classmethod
     def from_env(cls) -> RouterConfig:
         bind_raw = _env_first("ROUTER_BIND", "DRAFT_ROUTER_BIND")
@@ -1243,9 +1259,7 @@ class PmevGrayRouterApp:
             and _is_shared_draft(parsed)
         )
         pool = self.config.pool_id
-        sample = self.pools.snapshot(pool) if self.pools and (eligible or trial) else None
-        if sample and sample.get("l1_environment") != request.get("environment_id"):
-            eligible, sample = False, None
+        sample: dict[str, Any] | None = None
         # Gate new claims and wait slots only. Existing bindings keep their journal outcome.
         trial_shape = (
             trial and path == "/v1/enqueue-lean" and _is_small_l1(parsed)
@@ -1262,28 +1276,41 @@ class PmevGrayRouterApp:
                 and request.get("capability") == "lean4:l1"
                 and parsed.get("allow_sorry", False) is False
                 and (started is None or (isinstance(env, str) and env.strip()))
-                and offer and offer.get("l1_environment") == env and offer["pool_id"] == pool
-                and offer["as_of_ms"] <= now * 1000 < offer["valid_until_ms"]
+                and offer and offer.get("l1_environment") == env and offer.get("pool_id") == pool
+                and self.config.offer_is_current(offer, now)
                 and offer["review_ready"] and offer["shared_free"] > 0
             )
 
         wait_token = wait_deadline = send_deadline = None
         if started is not None:
             send_deadline = started + self.config.forward_timeout_secs
-            if self.config.public_l1 and explicit and trial_shape and sample:
-                formal = sample["formal_compute"]
-                if formal["free"] == formal["members"] == 0:
-                    wait_token = os.urandom(16)
-                    wait_deadline = min(started + self.config.public_l1_wait_ms / 1000, send_deadline)
+            if self.config.public_l1 and explicit and trial_shape:
+                wait_token = os.urandom(16)
+                wait_deadline = min(started + self.config.public_l1_wait_ms / 1000, send_deadline)
+
+        def read_offer() -> tuple[dict[str, Any] | None, float]:
+            current = self.pools.snapshot(pool) if self.pools else None
+            return current, time.time()
 
         def select_backend(db: sqlite3.Connection, now: float) -> tuple[Route, str | None]:
+            nonlocal eligible, sample
+            # Read the in-memory cache only after acquiring the claim. A
+            # refresh or outage may have replaced it while waiting for SQLite.
+            if trial_shape or (eligible and policy is not None):
+                sample, checked_at = read_offer()
+                if checked_at < now:
+                    sample = None
+                now = max(now, checked_at)
+                if sample and sample.get("l1_environment") != request.get("environment_id"):
+                    eligible, sample = False, None
             backend, lane, owner_pool, phase = BACKEND_PRIMARY, None, None, "pending"
             if trial:
                 backend, owner_pool, lane = BACKEND_BETA_LEAN, pool, "trial"
                 valid = trial_eligible(sample, now) and (
                     send_deadline is None or time.monotonic() < send_deadline < float("inf")
                 )
-                if valid and wait_token is not None:
+                if (valid and wait_token is not None
+                        and sample["formal_compute"]["free"] == sample["formal_compute"]["members"] == 0):
                     phase = "waiting"
                 elif not (
                     valid
@@ -1301,8 +1328,9 @@ class PmevGrayRouterApp:
                 lane = "probe" if request.get("bench_id") == "lean4-auto-close" else "draft"
                 if self.rollout:
                     if eligible:
-                        lane = self.rollout.choose(db, now, request["environment_id"], sample)
-                        owner_pool = pool
+                        choice = self.rollout.choose(db, now, request["environment_id"], read_offer)
+                        if choice is not None:
+                            lane, owner_pool = choice, pool
                     if lane == "auto":
                         backend = BACKEND_BETA_LEAN
                     elif not self.rollout.primary_room(db, now):
@@ -1327,8 +1355,9 @@ class PmevGrayRouterApp:
                 current = self.pools.snapshot(pool)
                 checked_at = time.time()
                 return bool(
-                    current and current["as_of_ms"] > first_ms and checked_at >= now
+                    current and checked_at >= now
                     and trial_eligible(current, checked_at)
+                    and current["as_of_ms"] > first_ms
                     and current["formal_compute"]["free"] > 0
                     and current["formal_compute"]["members"] > 0
                 )
