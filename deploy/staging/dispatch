@@ -1,6 +1,7 @@
 #!/bin/sh
 set -eu
 case "$0" in
+  /usr/local/bin/proofmesh-adapter-deploy) service=adapter ;;
   /usr/local/bin/proofmesh-host-deploy) service=host ;;
   /usr/local/bin/proofmesh-verifier-deploy) service=verifier ;;
   /usr/local/libexec/proofmesh-web-deploy) service=web ;;

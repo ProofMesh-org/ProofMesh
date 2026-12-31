@@ -24,6 +24,40 @@ x-host: &host
     - /etc/proofmesh/pm-host.env
 
 services:
+  mock:
+    <<: *runtime
+    network_mode: host
+    image: pm-staging/goldbach-runtime:v1
+    entrypoint: ["python3", "/srv/goldbach-staging-site.py"]
+    volumes:
+      - ./goldbach/goldbach-staging-site.py:/srv/goldbach-staging-site.py:ro
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:18799/health', timeout=3).read()"]
+      start_period: 10s
+      start_interval: 2s
+      interval: 30s
+      timeout: 5s
+      retries: 3
+  adapter:
+    <<: *runtime
+    network_mode: host
+    image: ${ADAPTER_IMAGE:-pm-staging/adapter:unset}
+    env_file: [/etc/proofmesh/goldbach-adapter-staging.env]
+    environment:
+      PROOFMESH_GOLDBACH_ACCOUNT: staging-team
+    depends_on:
+      mock: {condition: service_healthy}
+      host: {condition: service_healthy}
+    volumes:
+      - /var/lib/proofmesh-adapter:/var/lib/proofmesh-adapter
+      - ./goldbach/goldbach-staging-cli:/opt/proofmesh-adapter/bin/goldbach-staging-cli:ro
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/proofmesh/bin/pm-goldbach-adapter status >/dev/null 2>&1"]
+      start_period: 10s
+      start_interval: 2s
+      interval: 30s
+      timeout: 8s
+      retries: 3
   migrate:
     <<: *host
     profiles: [maintenance]

@@ -44,6 +44,16 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "checksum"):
             receive.unpack(archive(files), self.dest, "verifier", "a" * 40)
 
+    def test_adapter_only_installs_checked_binary(self):
+        binary = "bin/pm-goldbach-adapter"
+        files = {binary: b"adapter",
+                 binary + ".sha256": hashlib.sha256(b"adapter").hexdigest().encode(),
+                 "goldbach-staging-cli": b"ignored"}
+        receive.unpack(archive(files), self.dest, "adapter", "d" * 40)
+        self.assertEqual((self.dest / binary).read_bytes(), b"adapter")
+        self.assertFalse((self.dest / "goldbach-staging-cli").exists())
+        self.assertFalse((self.dest / "pm-verifier-server.release").exists())
+
     def test_web(self):
         files = {"index.html": b'<div id="root"></div>"/assets/index-X.js" "/assets/index-Y.css"',
                  "bootstrap.js": b"", "assets/index-X.js": b"", "assets/index-Y.css": b""}

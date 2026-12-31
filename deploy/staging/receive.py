@@ -12,10 +12,12 @@ import tarfile
 import tempfile
 
 BASE = Path(__file__).resolve().parent
-SERVICES = ("host", "verifier", "web")
-UNITS = {"host": "pm-host.service", "verifier": "pm-verifier-server.service"}
+SERVICES = ("host", "verifier", "web", "adapter")
+UNITS = {"host": "pm-host.service", "verifier": "pm-verifier-server.service",
+         "adapter": "pm-goldbach-adapter.service"}
 COMPOSE = ["docker", "compose", "--project-directory", str(BASE), "-f", str(BASE / "compose.yaml")]
 FILES = {
+    "adapter": {"bin/pm-goldbach-adapter", "bin/pm-goldbach-adapter.sha256"},
     "host": {"bin/pm-host", "bin/pm-host.sha256", "worker/pm-worker",
              "worker/pm-worker.sha256", "worker/worker-bundle.json"},
     "verifier": {"bin/pm-verifier-server", "bin/pm-verifier-server.sha256"},
@@ -68,6 +70,8 @@ def unpack(stream, dest, service, sha):
             if digest != (dest / name).read_text().split()[0]:
                 raise ValueError("release checksum mismatch")
             binary.chmod(0o755)
+    if service == "adapter":
+        return
     if service == "host":
         (dest / "worker").rename(dest / "bundle")
         (dest / "worker").mkdir()
@@ -88,18 +92,23 @@ def deploy(service, sha, bootstrap=False):
     tag = f"pm-staging/{service}:{sha}-{os.urandom(4).hex()}"
     with tempfile.TemporaryDirectory(dir=BASE) as tmp:
         root = Path(tmp) / "rootfs"
-        dest = root / {"web": "site", "host": "opt/proofmesh", "verifier": "opt/proofmesh-verifier"}[service]
+        dest = root / {"web": "site", "host": "opt/proofmesh", "adapter": "opt/proofmesh",
+                       "verifier": "opt/proofmesh-verifier"}[service]
         dest.mkdir(parents=True)
         unpack(sys.stdin.buffer, dest, service, sha)
         if service == "web":
             shutil.copyfile(BASE / "nginx.conf", root / "site-nginx.conf")
-        run("docker", "build", "--quiet", "--network=none", "-f", BASE / "Dockerfile", "-t", tag, tmp)
+        recipe = "Dockerfile.adapter" if service == "adapter" else "Dockerfile"
+        run("docker", "build", "--quiet", "--network=none", "-f", BASE / recipe, "-t", tag, tmp)
     env = dict(os.environ, **{key: tag})
     if service == "host":
         run("docker", "run", "--rm", "--network=none", "--read-only", "--cap-drop=ALL",
             "--entrypoint", "/opt/proofmesh/worker/current/pm-worker", tag, "--version")
         if not bootstrap:
             run(*COMPOSE, "run", "--rm", "-T", "migrate", env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if service == "adapter":
+        run(*COMPOSE, "exec", "-T", "mock", "python3", "-c",
+            "import urllib.request as u; u.urlopen('http://127.0.0.1:18799/health',timeout=3).read()")
     if bootstrap and service in UNITS:
         run("systemctl", "stop", UNITS[service])
     up = [*COMPOSE, "up", "-d", "--no-deps", "--wait", "--wait-timeout", "100", service]

@@ -1,0 +1,4 @@
+FROM pm-staging/goldbach-runtime:v1
+COPY rootfs/ /
+ENTRYPOINT ["/opt/proofmesh/bin/pm-goldbach-adapter"]
+CMD ["daemon"]
