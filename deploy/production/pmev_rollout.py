@@ -15,7 +15,7 @@ class PrimaryPressure:
     """An unavailable or stale monitor never creates fallback capacity."""
 
     def __init__(self, read_queue: Callable[[], int], stop_at: int,
-                 on_failure: Callable[[], None] | None = None):
+                 on_failure: Callable[[], None] | None = None, *, start: bool = True):
         # Publish deadline, observation time and remaining headroom together.
         self.window = (0.0, 0.0, 0)
         self.stop = threading.Event()
@@ -43,11 +43,16 @@ class PrimaryPressure:
                 self.stop.wait(1.0)
 
         self.thread = threading.Thread(target=monitor, name="primary-pressure", daemon=True)
+        if start:
+            self.start()
+
+    def start(self) -> None:
         self.thread.start()
 
     def close(self) -> None:
         self.stop.set()
-        self.thread.join(timeout=2)
+        if self.thread.is_alive():
+            self.thread.join(timeout=2)
 
 
 class Rollout:
@@ -85,23 +90,30 @@ class Rollout:
             "SELECT sample_ms, healthy FROM rollout_health WHERE pool_id=?", (self.pool_id,)
         ).fetchone()
         last, streak = row or (0, 3)
+        deadline, observed, _ = self.pressure.window
         valid = (
             sample is not None and sample["pool_id"] == self.pool_id
             and sample["as_of_ms"] <= now * 1000 < sample["valid_until_ms"]
-            and self.pressure.window[0] > time.monotonic()
+            and observed <= now and deadline > time.monotonic()
         )
-        if valid and sample["as_of_ms"] < last:
-            # An older reader must neither count as recovery nor move the
-            # recovery watermark forward while waiting for the next sample.
-            return False
-        # A crash before ACK journaling also leaves a pending send claim. Do
-        # not release it on a timer, a new cohort or a successful stats read.
+        # An ACK can arrive between this observation and settlement. Persist
+        # the outage on the claim so a late ACK cannot restart the pool.
+        db.execute(
+            """UPDATE beta_routes SET uncertain=1 WHERE pool_id=? AND lane='auto'
+               AND terminal IS NULL AND phase='pending' AND uncertain IS NOT 1
+               AND created_at<=?""",
+            (self.pool_id, now - self.config.forward_timeout_secs),
+        )
         unresolved = db.execute(
             """SELECT 1 FROM beta_routes WHERE pool_id=? AND lane='auto'
                AND terminal IS NULL AND phase IN ('pending','accepted')
-               AND ((phase='pending' AND created_at<=?) OR uncertain=1) LIMIT 1""",
-            (self.pool_id, now - self.config.forward_timeout_secs),
+               AND uncertain=1 LIMIT 1""",
+            (self.pool_id,),
         ).fetchone()
+        if not unresolved and valid and sample["as_of_ms"] < last:
+            # An older reader must neither count as recovery nor move the
+            # recovery watermark forward while waiting for the next sample.
+            return False
         if not valid or unresolved:
             streak = 0
             db.execute("DELETE FROM rollout_stage WHERE pool_id=?", (self.pool_id,))

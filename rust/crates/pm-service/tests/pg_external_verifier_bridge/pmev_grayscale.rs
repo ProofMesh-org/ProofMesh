@@ -676,3 +676,358 @@ async fn pmev_ambiguous_503_and_404_preserve_large_proof_and_owner() {
     assert_eq!(state, ("VERIFYING".into(), job.job_id.clone()));
     rig.finish().await;
 }
+
+use pm_service::metrics::LeanImportMetrics;
+
+async fn pmev_signature_rig() -> Option<(BridgeRig, Value, Arc<LeanImportMetrics>)> {
+    let mut rig = rig().await?;
+    let pilot = pm_service::formal_compute::FormalComputeConfig {
+        project_id: "t-sig".into(),
+        center_id: "fixture-center".into(),
+        worker_id: "fixture-signer".into(),
+        reviewer_member: "Reviewer".into(),
+        reviewer_worker: "draft-123456789abc".into(),
+    };
+    let trusted = pm_service::verifier::TrustedVerifierConfig {
+        url: "http://127.0.0.1:8791".into(),
+        submit_token: "fixture-submit-token-00000000000000".into(),
+        receipt_key: "fixture-primary-receipt-key-00000000".into(),
+        fallback_receipt_keys: vec![],
+        pmev_receipt_keys: vec!["fixture-independent-pmev-key-00000000".into()],
+        worker_id: "*".into(),
+        capability: "lean4:l1".into(),
+        environment_id: "env-test-1".into(),
+        required_modules: BTreeSet::new(),
+        same_host_plans: None,
+    };
+    let metrics = Arc::new(LeanImportMetrics::default());
+    rig.bridge = Arc::new(
+        ExternalVerifierBridge::new(rig.repo.clone(), Arc::new(rig.api.clone()))
+            .with_formal_compute(Some(&pilot), Some(&trusted))
+            .unwrap()
+            .with_import_metrics(metrics.clone()),
+    );
+    rig.task("t-sig").await;
+    rig.open_node("t-sig", "n-sig").await;
+    let lease = rig.claim("n-sig", "Ada:1", "Ada", T0, 1800.0).await;
+    let args = json!({
+        "operation": "submit_proof", "verifier_channel": "pmev",
+        "node_id": "n-sig", "agent_id": "Ada:1", "proof_body": "by trivial",
+        "lease_epoch": lease.lease_epoch, "submission_id": "sub-sig"
+    });
+    Some((rig, args, metrics))
+}
+
+async fn pmev_signature_leaf(
+    rig: &BridgeRig,
+    bytes: usize,
+) -> pm_service::verifier::assembly::AssembledLeanLeaf {
+    // Interior spaces survive normalization. A character count would let 16,385 bytes through.
+    let prefix = "theorem fixtureSig (α : Prop) : ";
+    let statement = format!("{prefix}{}True", " ".repeat(bytes - prefix.len() - 4));
+    sqlx::query("UPDATE tasks SET frozen_statement = $1 WHERE task_id = 't-sig'")
+        .bind(&statement)
+        .execute(rig.pool.pool())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE nodes SET statement = $1 WHERE node_id = 'n-sig'")
+        .bind(&statement)
+        .execute(rig.pool.pool())
+        .await
+        .unwrap();
+    let ctx = rig
+        .repo
+        .load_leaf_verification_context("n-sig")
+        .await
+        .unwrap()
+        .unwrap();
+    let leaf = pm_service::verifier::assembly::assemble_leaf_obligation_for_channel(
+        &ctx,
+        "by trivial",
+        "",
+        None,
+        pm_domain::VerifierChannel::Pmev,
+    )
+    .unwrap();
+    assert_eq!(leaf.signature, statement);
+    assert_eq!(leaf.signature.len(), bytes);
+    assert_eq!(leaf.signature.chars().count(), bytes - 1);
+    assert!(leaf.source.len() < 256 * 1024);
+    leaf
+}
+
+fn assert_pmev_signature_rejection(message: &str, bytes: usize) {
+    for expected in ["PMEV", "signature", "16384", &bytes.to_string()] {
+        assert!(
+            message.contains(expected),
+            "missing {expected} in {message}"
+        );
+    }
+    assert!(!message.contains("fixtureSig") && !message.contains("by trivial"));
+}
+
+#[tokio::test]
+async fn pmev_signature_rejection_never_reserves_and_allows_immediate_primary_retry() {
+    let Some((rig, mut args, metrics)) = pmev_signature_rig().await else {
+        return;
+    };
+    let mcp = rig.mcp_service();
+    let ada = prover_session("Ada", "1");
+    // nextval survives rollback, so even a transient reservation followed by abort is visible.
+    sqlx::raw_sql(
+        "CREATE SEQUENCE signature_reserves;
+         CREATE FUNCTION count_signature_reserves() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             PERFORM nextval('signature_reserves');
+             RETURN NEW;
+         END; $$;
+         CREATE TRIGGER count_signature_reserves BEFORE INSERT ON external_verification_jobs
+             FOR EACH ROW EXECUTE FUNCTION count_signature_reserves();",
+    )
+    .execute(rig.pool.pool())
+    .await
+    .unwrap();
+    let reserved = || {
+        sqlx::query_scalar::<_, bool>("SELECT is_called FROM signature_reserves")
+            .fetch_one(rig.pool.pool())
+    };
+    let node = || {
+        sqlx::query_scalar::<_, Value>(
+            "SELECT to_jsonb(n) - 'statement'::text FROM nodes n WHERE node_id = 'n-sig'",
+        )
+        .fetch_one(rig.pool.pool())
+    };
+    let before = node().await.unwrap();
+    assert_eq!(before["status"], "LEASED");
+    assert!(before["verifying_job_id"].is_null());
+    assert_eq!(before["verify_attempts_used"], 0);
+    let activity = rig.lease_activity("n-sig").await;
+    let mut counts = String::new();
+    metrics.append_metrics(&mut counts);
+    // Leave the 64 KiB case in place for the primary-lane retry below.
+    for bytes in [16_385, 17_569, 65_537, 65_536] {
+        pmev_signature_leaf(&rig, bytes).await;
+        for operation in ["verify_draft", "submit_proof"] {
+            args["operation"] = json!(operation);
+            let err = mcp
+                .enqueue_verification_job_http(&ada, &args, T0 + 1.)
+                .await
+                .unwrap_err();
+            let DomainError::BadRequest(message) = err else {
+                panic!("unexpected {operation} error for {bytes} bytes: {err:?}");
+            };
+            assert_pmev_signature_rejection(&message, bytes);
+        }
+        if bytes == 17_569 {
+            let mut tool_args = args.clone();
+            tool_args.as_object_mut().unwrap().remove("operation");
+            let (http, reply) = tokio::join!(
+                mcp.enqueue_verification_job_http(&ada, &args, T0 + 1.),
+                mcp_call_tool(&mcp, &ada, "submit_proof", tool_args, T0 + 1.),
+            );
+            let DomainError::BadRequest(message) = http.unwrap_err() else {
+                panic!("concurrent retry changed rejection type");
+            };
+            assert_pmev_signature_rejection(&message, bytes);
+            assert_pmev_signature_rejection(&assert_tool_error_text(&reply), bytes);
+        }
+        assert!(!reserved().await.unwrap());
+        assert_eq!(node().await.unwrap(), before);
+        assert_eq!(rig.lease_activity("n-sig").await, activity);
+    }
+    assert_eq!(rig.job_count_for_node("n-sig").await, 0);
+    let empty: bool = sqlx::query_scalar(
+        "SELECT NOT EXISTS (SELECT FROM submission_receipts)
+            AND NOT EXISTS (SELECT FROM external_verifier_followup)",
+    )
+    .fetch_one(rig.pool.pool())
+    .await
+    .unwrap();
+    assert!(empty);
+    assert_eq!(rig.api.enqueue_count(), 0);
+    assert!(rig.api.pmev_enqueued.lock().unwrap().is_empty());
+    assert!(rig.api.dag_enqueued.lock().unwrap().is_empty());
+    assert!(rig.api.notifications.lock().unwrap().is_empty());
+    assert_eq!(rig.api.poll_calls.load(Ordering::SeqCst), 0);
+    let mut after = String::new();
+    metrics.append_metrics(&mut after);
+    assert_eq!(after, counts);
+
+    // The caller can still use the original lease and submission key on the default lane.
+    args["verifier_channel"] = json!("default");
+    let retry = mcp
+        .enqueue_verification_job_http(&ada, &args, T0 + 2.)
+        .await
+        .unwrap();
+    assert_eq!(retry["pending"], true);
+    assert!(reserved().await.unwrap());
+    assert_eq!(rig.job_count_for_node("n-sig").await, 1);
+    assert_eq!(rig.api.enqueue_count(), 1);
+    let sent = rig.api.enqueued.lock().unwrap()[0].clone();
+    assert_eq!(sent.signatures[0].len(), 65_536);
+    assert!(sent.request.request_id.starts_with("pmjob-"));
+    assert!(rig.api.pmev_enqueued.lock().unwrap().is_empty());
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn pmev_signature_limit_admits_one_marked_proof_or_one_charged_draft() {
+    for draft in [false, true] {
+        let Some((rig, mut args, metrics)) = pmev_signature_rig().await else {
+            return;
+        };
+        let leaf = pmev_signature_leaf(&rig, 16_384).await;
+        if draft {
+            args["operation"] = json!("verify_draft");
+        }
+        let ada = prover_session("Ada", "1");
+        let mcp = rig.mcp_service();
+        let first = mcp
+            .enqueue_verification_job_http(&ada, &args, T0 + 1.)
+            .await
+            .unwrap();
+        let replay = mcp
+            .enqueue_verification_job_http(&ada, &args, T0 + 2.)
+            .await
+            .unwrap();
+        assert_eq!(first["pending"], true);
+        assert_eq!(first["job_id"], replay["job_id"]);
+        assert_eq!(rig.job_count_for_node("n-sig").await, 1);
+        assert_eq!(rig.api.enqueue_count(), 0);
+        assert_eq!(rig.api.pmev_enqueued.lock().unwrap().len(), 1);
+        let sent = rig.api.pmev_enqueued.lock().unwrap()[0].clone();
+        assert_eq!(sent.signatures, vec![leaf.signature]);
+        assert_eq!(sent.source, leaf.source);
+        assert_eq!(sent.allow_sorry, draft);
+        assert_eq!(sent.request.request_id.starts_with("pmformal-"), !draft);
+        let id = first["job_id"].as_str().unwrap();
+        let job = rig.repo.get_external_job(id).await.unwrap().unwrap();
+        assert!(job.pending && job.payload_zst.is_some());
+        assert_eq!(job.verifier_channel, "pmev");
+        assert_eq!(job.verifier_request_id, sent.request.request_id);
+        assert_eq!(
+            job.verifier_request_json,
+            serde_json::to_string(&sent.request).unwrap()
+        );
+        let payload: Value = serde_json::from_str(&job.payload_json).unwrap();
+        assert_eq!(payload["formal_compute"].is_object(), !draft);
+        let meta = job.payload_meta.unwrap();
+        assert_eq!(meta["router_notifications"] == true, !draft);
+        let state: (String, Option<String>, i32) = sqlx::query_as(
+            "SELECT status, verifying_job_id, verify_attempts_used
+             FROM nodes WHERE node_id = 'n-sig'",
+        )
+        .fetch_one(rig.pool.pool())
+        .await
+        .unwrap();
+        if draft {
+            assert_eq!(state, ("LEASED".into(), None, 1));
+        } else {
+            assert_eq!(state, ("VERIFYING".into(), Some(id.into()), 0));
+            assert_eq!(payload["formal_compute"]["worker_id"], "fixture-signer");
+        }
+        let mut counts = String::new();
+        metrics.append_metrics(&mut counts);
+        let path = if draft { "draft" } else { "single_node" };
+        assert!(counts.contains(&format!("path=\"{path}\",profile=\"mathlib_root\"}} 1\n")));
+        rig.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn pmev_signature_legacy_oversize_reservation_recovers_only_the_frozen_request() {
+    let Some((mut rig, args, _)) = pmev_signature_rig().await else {
+        return;
+    };
+    pmev_signature_leaf(&rig, 16_384).await;
+    let ada = prover_session("Ada", "1");
+    rig.api
+        .pmev_503_ambiguous_with_404_probe
+        .store(true, Ordering::SeqCst);
+    let err = rig
+        .mcp_service()
+        .enqueue_verification_job_http(&ada, &args, T0 + 1.)
+        .await
+        .unwrap_err();
+    assert!(pm_domain::is_pmev_unavailable(&err));
+    assert!(!pm_domain::is_uncommitted_pmev_unavailable(&err));
+    rig.api
+        .pmev_503_ambiguous_with_404_probe
+        .store(false, Ordering::SeqCst);
+    assert_eq!(rig.api.poll_calls.load(Ordering::SeqCst), 1);
+    let pending = rig.repo.list_pending_external_jobs(2).await.unwrap();
+    assert_eq!(pending.len(), 1);
+    let job = &pending[0];
+    assert!(job.verifier_request_id.starts_with("pending-"));
+
+    // Model a pre-upgrade reservation. The job, signer, user input and submission digest
+    // stay fixed. Rebuild the frozen source and all content-dependent envelope fields.
+    let leaf = pmev_signature_leaf(&rig, 17_569).await;
+    let decoded = zstd::decode_all(job.payload_zst.as_deref().unwrap()).unwrap();
+    let mut stored: Value = serde_json::from_slice(&decoded).unwrap();
+    let mut old: VerifierLeanPayload =
+        serde_json::from_value(stored["lean_payload"].take()).unwrap();
+    assert!(old.request.request_id.starts_with("pmformal-"));
+    assert_eq!(old.request.delivery_id, job.job_id);
+    old.signatures = vec![leaf.signature];
+    old.source = leaf.source;
+    old.request.content_sha256 = leaf.content_sha256;
+    stored["lean_payload"] = json!(old);
+    let blob = zstd::encode_all(serde_json::to_vec(&stored).unwrap().as_slice(), 3).unwrap();
+    let envelope = serde_json::to_string(&old.request).unwrap();
+    let meta = json!({
+        "assembled_bytes": old.source.len(),
+        "manifest_sha256": old.request.content_sha256
+    });
+    sqlx::query(
+        "UPDATE external_verification_jobs
+         SET verifier_request_json = $2, payload_zst = $3, payload_meta = payload_meta || $4::jsonb
+         WHERE job_id = $1",
+    )
+    .bind(&job.job_id)
+    .bind(&envelope)
+    .bind(&blob)
+    .bind(meta)
+    .execute(rig.pool.pool())
+    .await
+    .unwrap();
+
+    // The original center now recognizes this request. Restart with the pilot switched off.
+    rig.api.pmev_enqueued.lock().unwrap().push(old.clone());
+    rig.bridge = Arc::new(ExternalVerifierBridge::new(
+        rig.repo.clone(),
+        Arc::new(rig.api.clone()),
+    ));
+    let mcp = rig.mcp_service();
+    let replay = mcp
+        .enqueue_verification_job_http(&ada, &args, job.created_at + 31.)
+        .await
+        .unwrap();
+    assert_eq!(replay["job_id"], job.job_id);
+    assert_eq!(replay["pending"], true);
+    assert_eq!(rig.api.poll_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(rig.api.enqueue_count(), 0);
+    assert_eq!(rig.api.pmev_enqueued.lock().unwrap().len(), 1);
+    assert!(rig.api.dag_enqueued.lock().unwrap().is_empty());
+    assert_eq!(rig.job_count_for_node("n-sig").await, 1);
+    let recovered = rig
+        .repo
+        .get_external_job(&job.job_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(recovered.verifier_request_id, old.request.request_id);
+    assert_eq!(recovered.verifier_request_json, envelope);
+    assert_eq!(recovered.payload_zst.as_ref(), Some(&blob));
+    assert_eq!(
+        recovered.payload_meta.unwrap()["router_notifications"],
+        true
+    );
+    let state: (String, String) =
+        sqlx::query_as("SELECT status, verifying_job_id FROM nodes WHERE node_id = 'n-sig'")
+            .fetch_one(rig.pool.pool())
+            .await
+            .unwrap();
+    assert_eq!(state, ("VERIFYING".into(), job.job_id.clone()));
+    rig.finish().await;
+}

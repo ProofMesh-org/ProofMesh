@@ -10,6 +10,8 @@ use std::collections::BTreeSet;
 pub const MAX_DEFAULT_SINGLE_FILE_BYTES: usize = 2 * 1024 * 1024;
 /// PMEV grayscale single-file fragment & assembled obligation ceiling (`8 MiB`).
 pub const MAX_PMEV_SINGLE_FILE_BYTES: usize = 8 * 1024 * 1024;
+/// One assembled theorem signature for PMEV single-file drafts and final proofs.
+pub const MAX_PMEV_SIGNATURE_BYTES: usize = 16 * 1024;
 /// PMEV grayscale single-file `/v1/enqueue-lean` JSON wire ceiling (`12 MiB`).
 pub const MAX_PMEV_LEAN_JSON_BYTES: usize = 12 * 1024 * 1024;
 /// PMEV grayscale multi-file `/v1/enqueue-dag` JSON wire ceiling (`24 MiB`).

@@ -4,7 +4,7 @@
 use super::*;
 use pm_service::account::sha256_hex;
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 const CALLBACK: &str = "fixture-local-callback-0123456789abcdef";
 const REVIEWER: &str = "draft-0123456789ab";
@@ -151,6 +151,7 @@ async fn run(config: HostConfig, fixture: PgPoolConfig) {
             .header("content-type", "application/json")
             .body(body.to_string())
     };
+    let requested_at = SystemTime::now();
     let flow = expect(
         post(
             "/auth/github/device/start",
@@ -159,7 +160,17 @@ async fn run(config: HostConfig, fixture: PgPoolConfig) {
         200,
     )
     .await;
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    // Device grants use wall time. A VM clock resync can make a monotonic
+    // one-second wait expire before the first permitted poll.
+    assert_eq!(flow["interval"], 1);
+    let poll_at = requested_at.max(SystemTime::now()) + Duration::from_secs(1);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Ok(remaining) = poll_at.duration_since(SystemTime::now()) {
+            tokio::time::sleep(remaining + Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("device poll interval never elapsed on the host clock");
     let login = expect_no_store(
         post(
             "/auth/github/device/poll",
@@ -168,6 +179,7 @@ async fn run(config: HostConfig, fixture: PgPoolConfig) {
         200,
     )
     .await;
+    assert_eq!(login["status"], "approved");
     let device = &login["issued"]["draft_verifier"];
     let pat = device["token"].as_str().unwrap();
     let worker = format!("draft-{}", &sha256_hex(pat)[..12]);
