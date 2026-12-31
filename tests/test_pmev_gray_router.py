@@ -1000,20 +1000,18 @@ class RouteOwnershipTests(unittest.TestCase):
         for index in range(256):
             self.store.record(f"later-{index}", "primary")
         self.restart_at_zero()
+        self.assertEqual(self.store.lookup("historical"), "beta_lean")
+        self.assertEqual(self.store.lookup("dag-old"), "beta_dag")
         self.assert_unavailable(self.app.handle("POST", LEAN, {}, _sample_lean_body("historical")))
         self.assert_unavailable(self.app.handle("POST", DAG, {}, _sample_dag_body("dag-old")))
         self.forward.return_value = router_mod.UpstreamReply(404, b'{"error":"not_found"}')
+        # A backend name alone cannot authorize a query at today's address.
         self.assert_unavailable(self.poll("historical"))
         self.assert_unavailable(self.poll("dag-old"))
+        self.forward.assert_not_called()
         self.assertEqual(self.poll("unknown-legacy").status, 404)
-        self.assertEqual(
-            self.urls(),
-            [
-                self.config.beta_url + STATUS,
-                self.config.beta_dag_url + STATUS,
-                self.config.primary_url + STATUS,
-            ],
-        )
+        self.assertIsNone(self.store.lookup("unknown-legacy"))
+        self.assertEqual(self.urls(), [self.config.primary_url + STATUS])
 
     def test_discovered_legacy_primary_job_cannot_be_enqueued_on_another_backend(self) -> None:
         self.assertIsNone(self.store.lookup("old-primary"))
@@ -1231,6 +1229,513 @@ class RouteOwnershipTests(unittest.TestCase):
                 self.assertEqual(self.app.handle("POST", path, headers, exact).status, 200)
                 self.assertEqual(self.app.handle("POST", path, headers, exact + b" ").status, 413)
                 self.assertEqual(self.forward.call_count, 1)
+
+
+    def test_missing_dedicated_credentials_are_durable_only_for_new_unsent_ids(self) -> None:
+        self.config = dataclasses.replace(
+            self.config, inbound_submit_token="entry", beta_submit_token="lean"
+        )
+        self.restart_at_zero()
+        auth = {"Authorization": "Bearer entry"}
+        self.assert_unavailable(self.app.handle("POST", STATUS, auth, b'{"request_id":"probe"}'))
+        self.assertIsNone(self.store.get("probe"))
+        for path, payload, rid in (
+            (DAG, _sample_dag_body("missing-dag"), "missing-dag"),
+            (LEAN, _sample_lean_body("missing-main", DRAFT), "missing-main"),
+        ):
+            self.assert_unavailable(self.app.handle("POST", path, auth, payload), unsent=True)
+            self.assertEqual(self.store.get(rid).phase, "unsent")
+        self.config = dataclasses.replace(
+            self.config, primary_submit_token="primary", beta_dag_submit_token="dedicated"
+        )
+        self.restart_at_zero()
+        # Lost replies to a pre-send refusal are recovered from the ledger, never by probing PMV.
+        reply = self.app.handle("POST", STATUS, auth, b'{"request_id":"missing-dag"}')
+        self.assert_unavailable(reply, unsent=True)
+        payload = _sample_dag_body("missing-dag")
+        self.assert_unavailable(self.app.handle("POST", DAG, auth, payload), unsent=True)
+        self.forward.assert_not_called()
+        self.forward.return_value = self.accepted("new-id")
+        fresh = _sample_dag_body("new-id")
+        self.assertEqual(self.app.handle("POST", DAG, auth, fresh).status, 200)
+        self.assertEqual(self.forward.call_args.kwargs["auth_header"], "Bearer dedicated")
+        self.config = dataclasses.replace(self.config, beta_dag_submit_token=None)
+        self.restart_at_zero()
+        self.assertEqual(self.app.handle("POST", DAG, auth, fresh).status, 200)
+        conflict = _sample_lean_body("new-id", DRAFT)
+        self.assertEqual(self.app.handle("POST", LEAN, auth, conflict).status, 409)
+        self.assert_unavailable(self.app.handle("POST", STATUS, auth, b'{"request_id":"new-id"}'))
+        self.assertEqual(self.forward.call_count, 1)
+
+    def test_missing_credential_cannot_reclassify_a_lost_reply(self) -> None:
+        self.config = dataclasses.replace(self.config, beta_submit_token="original")
+        self.restart_at_zero()
+        auth = {**PMEV, "Authorization": "Bearer incoming"}
+        body = _sample_lean_body("pending-a", DRAFT)
+        self.forward.side_effect = router_mod.UpstreamUnreachableError("lost", uncommitted=False)
+        self.assert_unavailable(self.app.handle("POST", LEAN, auth, body))
+        initial = self.store.get("pending-a")
+        self.config = dataclasses.replace(self.config, beta_submit_token=None)
+        self.restart_at_zero()
+        self.assert_unavailable(self.app.handle("POST", LEAN, auth, body))
+        self.assert_unavailable(self.app.handle("POST", STATUS, auth, b'{"request_id":"pending-a"}'))
+        self.assertEqual(self.store.get("pending-a"), initial)
+        self.assertEqual(self.forward.call_count, 1)
+
+    def test_unbound_unsent_is_not_evidence_for_a_refund(self) -> None:
+        for idx, (binding, generation) in enumerate(((None, None), ("bad", None), ("a" * 64, "b" * 32))):
+            rid = f"damaged-{idx}"
+            self.store._conn.execute(
+                "INSERT INTO beta_routes(request_id,created_at,backend,phase,binding,generation) "
+                "VALUES (?,1,'primary','unsent',?,?)", (rid, binding, generation)
+            )
+            with self.assertLogs(router_mod.LOG, level="ERROR"):
+                self.assert_unavailable(self.poll(rid))
+        self.forward.assert_not_called()
+
+    def test_lost_ack_does_not_poll_the_replacement_center(self) -> None:
+        a, b = self.config.beta_url, "http://beta-b.invalid"
+        body = _sample_lean_body("old", DRAFT)
+        self.forward.side_effect = [
+            router_mod.UpstreamUnreachableError("lost", uncommitted=False),
+            router_mod.UpstreamReply(404, b'{"error":"not_found"}'),
+        ]
+        self.assert_unavailable(self.app.handle("POST", LEAN, PMEV, body))
+        self.admit.assert_not_called()
+        self.assertEqual(self.forward.call_args.kwargs["extra_req_headers"], PMEV)
+        self.assertEqual(self.forward.call_args.kwargs["body"], body)
+        owner = self.store.get("old")
+        self.assertIsNotNone(owner)
+        self.assertEqual((owner.backend, owner.phase), ("beta_lean", "pending"))
+        self.assertTrue(owner.binding)
+
+        self.config = dataclasses.replace(self.config, beta_url=b)
+        self.restart_at_zero()
+        isolated = self.poll("old")
+        self.assert_unavailable(isolated)
+        self.assertEqual(json.loads(isolated.body)["request_id"], "old")
+        # Both local isolation and a misplaced poll returning 404 yield 503.
+        self.assertEqual(self.urls(), [a + LEAN])
+        self.assert_unavailable(self.app.handle("POST", LEAN, PMEV, body))
+        self.assertEqual(self.app.handle("POST", LEAN, {}, body).status, 409)
+        self.forward.side_effect = None
+        self.forward.return_value = self.accepted("new")
+        fresh = self.app.handle("POST", LEAN, PMEV, _sample_lean_body("new", DRAFT))
+        self.assertEqual(fresh.status, 200)
+        self.restart_at_zero()
+        self.assert_unavailable(self.poll("old"))
+        self.assertEqual(self.store.get("old"), owner)
+        self.assertEqual(self.urls(), [a + LEAN, b + LEAN])
+
+    def _restart_with_center(
+        self, origin: str, center_id: str, token: str, *history: dict[str, str]
+    ) -> None:
+        env = {"ROUTER_DB_PATH": self.config.db_path, "ROUTER_STATUS_TARGETS": json.dumps(history)}
+        for key in ("PRIMARY", "BETA", "BETA_DAG"):
+            env[f"{key}_URL"] = origin
+            env[f"{key}_CENTER_ID"] = center_id
+            env[f"{key}_SUBMIT_TOKEN"] = f"{key}-{token}"
+        with patch.dict(router_mod.os.environ, env, clear=True):
+            self.config = router_mod.RouterConfig.from_env()
+        self.restart_at_zero()
+
+    def test_history_allows_only_status_with_the_original_lane_credential(self) -> None:
+        # Lean and DAG share an origin, but their read grants are independent.
+        a, b = "https://a.invalid", "https://b.invalid"
+        lanes = (
+            ("primary", "PRIMARY", LEAN, {}, _sample_lean_body),
+            ("beta_lean", "BETA", LEAN, PMEV, _sample_lean_body),
+            ("beta_dag", "BETA_DAG", DAG, {}, _sample_dag_body),
+        )
+        self._restart_with_center(a, "a", "send")
+        history = []
+        expected = []
+        self.forward.side_effect = router_mod.UpstreamUnreachableError("lost", uncommitted=False)
+        for lane, key, path, headers, make_body in lanes:
+            self.assert_unavailable(self.app.handle("POST", path, headers, make_body(lane)))
+            expected.append((a + path, f"Bearer {key}-send"))
+            history.append(dict(backend=lane, origin=a, center_id="a", token=f"read-{lane}"))
+
+        self._restart_with_center(b, "b", "new", history[1])
+        self.forward.side_effect = None
+        self.forward.return_value = router_mod.UpstreamReply(404, b'{"error":"not_found"}')
+        for lane, *_ in lanes:
+            self.assert_unavailable(self.poll(lane))
+        expected.append((a + STATUS, "Bearer read-beta_lean"))
+        self.assertEqual(self.forward.call_count, len(expected))
+
+        history[1]["token"] = "rotated"
+        self._restart_with_center(b, "b", "new", *history)
+        for grant, (lane, key, path, headers, make_body) in zip(history, lanes, strict=True):
+            self.assert_unavailable(self.app.handle("POST", path, headers, make_body(lane)))
+            query = json.dumps({"request_id": lane}).encode()
+            result = router_mod.UpstreamReply(200, query, extra_headers={"x-pm-signature-kid": "a"})
+            self.forward.return_value = result
+            reply = self.app.handle("POST", STATUS, {"Authorization": "Bearer incoming"}, query)
+            self.assertEqual(reply, result)
+            expected.append((a + STATUS, "Bearer " + grant["token"]))
+
+            fresh = "new-" + lane
+            self.forward.return_value = self.accepted(fresh)
+            self.assertEqual(self.app.handle("POST", path, headers, make_body(fresh)).status, 200)
+            expected.append((b + path, f"Bearer {key}-new"))
+        self.assertEqual(self.app.handle("GET", "/v1/stats", {}, b"").status, 200)
+        expected.append((b + "/v1/stats", "Bearer PRIMARY-new"))
+        self._restart_with_center(b, "b", "new")
+        for lane, *_ in lanes:
+            self.assert_unavailable(self.poll(lane))
+        calls = [(c.kwargs["url"], c.kwargs["auth_header"]) for c in self.forward.call_args_list]
+        self.assertEqual(calls, expected)
+
+    def test_same_origin_requires_the_same_center_but_allows_token_rotation(self) -> None:
+        origin = "https://shared.invalid"
+        self._restart_with_center(origin, "a", "first")
+        self.forward.return_value = self.accepted("old")
+        body = _sample_dag_body("old")
+        self.assertEqual(self.app.handle("POST", DAG, {}, body).status, 200)
+        self._restart_with_center(origin, "b", "second")
+        self.assert_unavailable(self.poll("old"))
+        replay = self.app.handle("POST", DAG, {}, body)
+        self.assertEqual(json.loads(replay.body)["status"], "replayed")
+        self._restart_with_center(origin, "a", "rotated")
+        self.forward.return_value = router_mod.UpstreamReply(
+            200, b'{"request_id":"old","request":{"request_id":"other"}}'
+        )
+        self.assert_unavailable(self.poll("old"))
+        self.forward.return_value = self.accepted("old", "queued")
+        self.assertEqual(self.poll("old").status, 200)
+        self.assertEqual(self.urls(), [origin + DAG, origin + STATUS, origin + STATUS])
+        self.assertEqual(self.forward.call_args.kwargs["auth_header"], "Bearer BETA_DAG-rotated")
+
+    def test_retry_requires_the_original_primary_even_with_status_access(self) -> None:
+        a, b = self.config.primary_url, "http://replacement.invalid"
+        history = dict(backend="primary", origin=a, center_id="a", token="read-only")
+        for req_id, headers, phase in (
+            ("v4-" + "d" * 48, {}, "retryable"),
+            ("pmreplan-" + "d" * 64 + "-1", RESUME, "retryable_sync"),
+        ):
+            with self.subTest(phase=phase):
+                self._restart_with_center(a, "a", "first")
+                body = _approval_body(req_id) if headers else _sample_lean_body(req_id)
+                self.forward.reset_mock()
+                self.forward.side_effect = [
+                    router_mod.UpstreamUnreachableError("refused", uncommitted=True),
+                    self.accepted(req_id),
+                ]
+                self.assert_unavailable(self.app.handle("POST", LEAN, headers, body))
+                prior = self.store.get(req_id)
+                self.assertEqual(prior.phase, phase)
+                for origin, center, grants in ((b, "a", (history,)), (a, "b", ())):
+                    self._restart_with_center(origin, center, "new", *grants)
+                    self.assert_unavailable(self.poll(req_id))
+                    self.assert_unavailable(self.app.handle("POST", LEAN, headers, body))
+                    self.assertEqual(self.store.get(req_id), prior)
+                    self.assertEqual(self.urls(), [a + LEAN])
+
+                self._restart_with_center(a, "a", "restored")
+                if headers:
+                    self.assertEqual(self.poll(req_id).status, 404)
+                else:
+                    self.assert_unavailable(self.poll(req_id))
+                for status in ("enqueued", "replayed"):
+                    reply = self.app.handle("POST", LEAN, headers, body)
+                    self.assertEqual(reply.status, 200)
+                    expected = {"request_id": req_id, "status": status}
+                    self.assertEqual(json.loads(reply.body), expected)
+                self.assertNotEqual(self.store.get(req_id).generation, prior.generation)
+                self.assertEqual(self.urls(), [a + LEAN] * 2)
+                self.assertEqual(self.forward.call_args.kwargs["auth_header"], "Bearer PRIMARY-restored")
+
+    def test_late_status_cannot_cross_a_transfer_or_same_primary_retry(self) -> None:
+        other = router_mod.RouteStore(self.config.db_path)
+        self.addCleanup(other.close)
+        sender = router_mod.PmevGrayRouterApp(self.config, other, admit_draft=self.admit)
+        primary = self.config.primary_url
+        for req_id, capability, origin in (
+            ("transfer", DRAFT, self.config.beta_url),
+            ("v4-" + "e" * 48, "lean4:l1", primary),
+        ):
+            with self.subTest(origin=origin):
+                body = _sample_lean_body(req_id, capability)
+                sending, polling, release = threading.Event(), threading.Event(), threading.Event()
+
+                def hold_status(**kwargs: Any) -> Any:
+                    if not sending.is_set():
+                        sending.set()
+                        self.assertTrue(polling.wait(timeout=5))
+                        raise router_mod.UpstreamUnreachableError("refused", uncommitted=True)
+                    if kwargs["url"] == origin + STATUS:
+                        polling.set()
+                        self.assertTrue(release.wait(timeout=5))
+                        return self.accepted(req_id, "queued")
+                    # Lose the new ACK so both generations are pending.
+                    self.assertEqual(kwargs["url"], primary + LEAN)
+                    self.assertEqual(self.store.lookup(req_id), "primary")
+                    raise router_mod.UpstreamUnreachableError("lost", uncommitted=False)
+
+                self.forward.reset_mock()
+                self.forward.side_effect = hold_status
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    first = pool.submit(sender.handle, "POST", LEAN, {}, body)
+                    try:
+                        self.assertTrue(sending.wait(timeout=5))
+                        poll = pool.submit(self.poll, req_id)
+                        self.assert_unavailable(first.result(timeout=5))
+                        if origin == primary:
+                            self.assert_unavailable(sender.handle("POST", LEAN, {}, body))
+                        self.assertEqual(self.store.get(req_id).phase, "pending")
+                    finally:
+                        release.set()
+                    self.assert_unavailable(poll.result(timeout=5))
+                current = self.accepted(req_id, "queued")
+                current.extra_headers["x-pm-signature-kid"] = "current"
+                self.forward.side_effect = [current]
+                self.assertEqual(self.poll(req_id), current)
+                self.assertEqual(
+                    self.urls(), [origin + LEAN, origin + STATUS, primary + LEAN, primary + STATUS]
+                )
+
+    def test_probe_only_releases_on_a_protocol_not_found(self) -> None:
+        body = _sample_lean_body("missing", DRAFT)
+        missing = b'{"error":"not_found"}'
+        invalid = (
+            (b"<html>404</html>", "text/html"),
+            (missing, "text/html"),
+            (b'{"error":"wrong_endpoint"}', "application/json"),
+            (b'{"error":"unknown_request"}', "application/json"),
+            (b'{"error":"wrong","error":"not_found"}', "application/json"),
+            (b'{"error":"not_found","request_id":"other"}', "application/json"),
+        )
+        for data, content_type in invalid:
+            with self.subTest(data=data):
+                self.forward.return_value = router_mod.UpstreamReply(404, data, content_type)
+                self.assert_unavailable(self.poll("missing"))
+                self.assertEqual(self.store.get("missing").phase, "probe_failed")
+                self.assert_unavailable(self.app.handle("POST", LEAN, PMEV, body))
+        self.forward.return_value = router_mod.UpstreamReply(404, missing)
+        self.assertEqual(self.poll("missing").status, 404)
+        self.assertIsNone(self.store.lookup("missing"))
+        self.forward.return_value = self.accepted("missing")
+        self.assertEqual(self.app.handle("POST", LEAN, PMEV, body).status, 200)
+        polls = [self.config.primary_url + STATUS] * (len(invalid) + 1)
+        self.assertEqual(self.urls(), polls + [self.config.beta_url + LEAN])
+
+    def test_old_probes_without_a_generation_cannot_be_released(self) -> None:
+        db = sqlite3.connect(self.config.db_path, isolation_level=None)
+        self.addCleanup(db.close)
+        for phase in ("probing", "probe_failed"):
+            # Even a correct address and an expired timestamp cannot supply a generation.
+            db.execute(
+                """INSERT INTO beta_routes
+                   (request_id, backend, created_at, phase, origin, center_id, probe_started_at)
+                   VALUES (?, 'primary', 1, ?, ?, ?, 1)""",
+                (phase, phase, self.config.primary_url, self.config.primary_center_id),
+            )
+        self.restart_at_zero()
+        self.forward.return_value = router_mod.UpstreamReply(404, b'{"error":"not_found"}')
+        for phase in ("probing", "probe_failed"):
+            with self.subTest(phase=phase):
+                before = self.store.get(phase)
+                self.assert_unavailable(self.poll(phase))
+                payload = _sample_lean_body(phase)
+                self.assert_unavailable(self.app.handle("POST", LEAN, PMEV, payload))
+                self.assertEqual(self.store.get(phase), before)
+        self.forward.assert_not_called()
+
+    def test_failed_probe_requires_the_original_active_primary(self) -> None:
+        original = self.config
+        self.forward.side_effect = [
+            router_mod.UpstreamUnreachableError("offline", uncommitted=True),
+            router_mod.UpstreamReply(404, b'{"error":"not_found"}'),
+        ]
+        self.assert_unavailable(self.poll("failed"))
+        before = self.store.get("failed")
+        self.assertEqual(before.phase, "probe_failed")
+        self.config = dataclasses.replace(
+            original,
+            primary_url="http://replacement.invalid",
+            status_targets=((original.target("primary"), "history-only"),),
+        )
+        self.restart_at_zero()
+        self.assert_unavailable(self.poll("failed"))
+        self.assert_unavailable(self.app.handle("POST", LEAN, PMEV, _sample_lean_body("failed")))
+        self.assertEqual(self.store.get("failed"), before)
+        self.assertEqual(self.urls(), [original.primary_url + STATUS])
+        self.config = original
+        self.restart_at_zero()
+        self.assertEqual(self.poll("failed").status, 404)
+        self.assertIsNone(self.store.lookup("failed"))
+        self.assertEqual(self.urls(), [original.primary_url + STATUS] * 2)
+
+    def test_late_probe_cannot_finish_a_replacement_with_the_same_timestamp(self) -> None:
+        other = router_mod.RouteStore(self.config.db_path)
+        self.addCleanup(other.close)
+        db = sqlite3.connect(self.config.db_path, isolation_level=None)
+        self.addCleanup(db.close)
+        primary = self.config.target("primary")
+        replies = {
+            "found": router_mod.UpstreamReply(200, b'{"request_id":"found","state":"queued"}'),
+            "missing": router_mod.UpstreamReply(404, b'{"error":"not_found"}'),
+            "offline": router_mod.UpstreamUnreachableError("offline", uncommitted=True),
+        }
+        started, release = threading.Event(), threading.Event()
+
+        def hold_status(**kwargs: Any) -> Any:
+            reply = replies[json.loads(kwargs["body"])["request_id"]]
+            started.set()
+            self.assertTrue(release.wait(timeout=5))
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+
+        self.forward.side_effect = hold_status
+        self.enterContext(patch.object(router_mod.time, "time", return_value=10000))
+        pool = self.enterContext(ThreadPoolExecutor(max_workers=1))
+        for req_id in replies:
+            with self.subTest(req_id=req_id):
+                started.clear()
+                release.clear()
+                first = pool.submit(self.poll, req_id)
+                try:
+                    self.assertTrue(started.wait(timeout=5))
+                    stale = other.get(req_id)
+                    self.assertTrue(stale.matches(primary))
+                    self.assertTrue(stale.generation)
+                    # Expire the lease while both callers see the same wall clock.
+                    db.execute(
+                        "UPDATE beta_routes SET probe_started_at=1 WHERE request_id=?", (req_id,)
+                    )
+                    owner, claimed = other.begin_status(req_id, 0.1, primary)
+                    self.assertTrue(claimed)
+                    self.assertTrue(owner.generation)
+                    self.assertNotEqual(owner.generation, stale.generation)
+                finally:
+                    release.set()
+                self.assert_unavailable(first.result(timeout=5))
+                self.assertEqual(other.get(req_id), owner)
+                self.assertTrue(other.finish_status(req_id, owner, 404))
+                self.assertIsNone(self.store.lookup(req_id))
+        self.assertEqual(self.urls(), [self.config.primary_url + STATUS] * len(replies))
+
+
+class RouterConfigTests(unittest.TestCase):
+    old = {
+        "backend": "beta_lean",
+        "origin": "https://OLD.invalid:443/",
+        "center_id": "A",
+        "token": "fake-old-lean",
+    }
+
+    def config(self, **env: str) -> router_mod.RouterConfig:
+        with patch.object(router_mod.os, "environ", env):
+            return router_mod.RouterConfig.from_env()
+
+    def test_target_normalization_and_center_ids(self) -> None:
+        longest = "1A.b_-" + "x" * 58
+        config = self.config(
+            PRIMARY_URL="HTTP://[2001:0DB8:0:0::1]:80/", PRIMARY_CENTER_ID=longest,
+            BETA_URL="https://LEAN.invalid:443/", BETA_CENTER_ID="Lean",
+            BETA_DAG_URL="https://DAG.invalid:8443/", BETA_DAG_CENTER_ID="Dag",
+        )
+        defaults = self.config()
+        for backend, origin, center in (
+            ("primary", "http://[2001:db8::1]", longest),
+            ("beta_lean", "https://lean.invalid", "Lean"),
+            ("beta_dag", "https://dag.invalid:8443", "Dag"),
+        ):
+            target = config.target(backend)
+            self.assertEqual(
+                (target.backend, target.origin, target.center_id), (backend, origin, center)
+            )
+            self.assertEqual(defaults.target(backend).center_id, "by-origin")
+
+        for bad in ("", "-a", "_a", ".a", "a b", "a/b", "a\n", "é", longest + "x"):
+            with self.subTest(center_id=bad), self.assertRaises(ValueError):
+                router_mod.RouterConfig(primary_center_id=bad)
+        with self.assertRaises(ValueError):
+            self.config(BETA_CENTER_ID="")
+
+    def test_invalid_origins_do_not_echo_input(self) -> None:
+        for raw in (
+            "ftp://fake-host", "https://user:fake-password@host",
+            "https://host/fake-path", "https://host?fake-query", "https://host#fake-fragment",
+            "https://fake-host\\path", "https://fake-\nhost", "https://host:fake-port",
+        ):
+            with self.subTest(origin=raw):
+                with self.assertRaises(ValueError) as caught:
+                    router_mod.RouterConfig(beta_url=raw)
+                self.assertNotIn("fake-", str(caught.exception))
+
+    def test_dag_does_not_inherit_lean_credentials(self) -> None:
+        config = self.config(BETA_SUBMIT_TOKEN="fake-lean")
+        self.assertEqual(config.beta_submit_token, "fake-lean")
+        self.assertIsNone(config.beta_dag_submit_token)
+
+    def test_history_tokens_require_exact_ownership_and_stay_private(self) -> None:
+        dag = dict(self.old, backend="beta_dag", token="fake-old-dag")
+        config = self.config(
+            ROUTER_STATUS_TARGETS=json.dumps([self.old, dag]),
+            ROUTER_SUBMIT_TOKEN="fake-ingress", PRIMARY_SUBMIT_TOKEN="fake-primary",
+            BETA_SUBMIT_TOKEN="fake-lean", BETA_DAG_SUBMIT_TOKEN="fake-dag",
+        )
+        self.assertNotIn("fake-", repr(config))
+        origin = "https://old.invalid"
+        self.assertEqual(config.history_token("beta_lean", origin, "A"), "fake-old-lean")
+        self.assertEqual(config.history_token("beta_dag", origin, "A"), "fake-old-dag")
+        self.assertIsNone(config.history_token("primary", origin, "A"))
+        self.assertIsNone(config.history_token("beta_lean", origin, "a"))
+        self.assertIsNone(config.history_token("beta_lean", origin, None))
+        self.assertIsNone(config.history_token("beta_lean", None, "A"))
+        self.assertIsNone(config.history_token("beta_lean", "https://other.invalid", "A"))
+        current = config.target("beta_lean")
+        self.assertIsNone(config.history_token("beta_lean", current.origin, current.center_id))
+
+    def test_by_origin_keeps_distinct_historical_credentials(self) -> None:
+        first = dict(self.old, center_id="by-origin")
+        second = dict(first, origin="https://other.invalid", token="fake-other")
+        config = self.config(ROUTER_STATUS_TARGETS=json.dumps([first, second]))
+        for origin, token in (
+            ("https://old.invalid", first["token"]),
+            (second["origin"], second["token"]),
+        ):
+            self.assertEqual(config.history_token("beta_lean", origin, "by-origin"), token)
+
+    def test_history_rejects_malformed_or_ambiguous_entries(self) -> None:
+        old = self.old
+        invalid = (
+            old, [None], [dict(old, backend="unknown")], [dict(old, extra=True)],
+            [{k: v for k, v in old.items() if k != "center_id"}],
+            [dict(old, token=None)], [dict(old, token="  ")],
+            [dict(old, origin="https://fake-user@host")], [dict(old, center_id="bad/id")],
+            [old, old], [old, dict(old, origin="https://old.invalid", token="fake-other")],
+            [old, dict(old, backend="primary", origin="https://old.invalid", center_id="B")],
+        )
+        duplicate_key = '[{"token":"fake-other",' + json.dumps(old)[1:] + "]"
+        for raw in ("[fake-bad", duplicate_key, *map(json.dumps, invalid)):
+            with self.subTest(raw=raw):
+                with self.assertRaises(ValueError) as caught:
+                    self.config(ROUTER_STATUS_TARGETS=raw)
+                self.assertNotIn("fake-", str(caught.exception))
+
+    def test_reusing_an_origin_requires_retiring_the_previous_center(self) -> None:
+        origin = "https://old.invalid"
+        initial = router_mod.RouterConfig(beta_url=self.old["origin"], beta_center_id="A")
+        replacement = dataclasses.replace(initial, beta_center_id="B")
+        self.assertEqual(initial.target("beta_lean").origin, origin)
+        self.assertNotEqual(initial.target("beta_lean"), replacement.target("beta_lean"))
+        self.assertIsNone(replacement.history_token("beta_lean", origin, "A"))
+        with self.assertRaises(ValueError):
+            dataclasses.replace(initial, primary_url=origin, primary_center_id="B")
+        for url_key, id_key, center in (
+            ("BETA_URL", "BETA_CENTER_ID", "A"),  # Duplicate current target.
+            ("BETA_URL", "BETA_CENTER_ID", "B"),
+            ("PRIMARY_URL", "PRIMARY_CENTER_ID", "B"),
+        ):
+            with self.subTest(url_key=url_key, center=center), self.assertRaises(ValueError):
+                self.config(
+                    ROUTER_STATUS_TARGETS=json.dumps([self.old]),
+                    **{url_key: origin, id_key: center},
+                )
 
 
 if __name__ == "__main__":

@@ -11,6 +11,7 @@ Before upgrading, stop all old writers and reconcile/import historical
 owners (including primary IDs absent from the old table) from authoritative
 Host records. Quarantine unresolved IDs before admitting new work. Database
 guards cannot stop old code that sends first and only then records a route.
+See PMEV_ROUTE_RECOVERY.md for the stopped-copy import and credential checks.
 Pin the direct upstreams to the reviewed PMV and PMEV enqueue protocols.
 Proxies must never synthesize verifier queue-capacity errors.
 """
@@ -20,6 +21,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import hmac
+import ipaddress
 import http.client
 import json
 import logging
@@ -32,6 +34,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import uuid
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -66,23 +69,83 @@ def _env_first(*names: str, default: str = "") -> str:
 
 
 def _normalize_origin(raw: str) -> str:
-    cleaned = raw.strip().rstrip("/")
-    parsed = urllib.parse.urlsplit(cleaned)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        raise ValueError(f"invalid upstream URL: {raw!r}")
-    return f"{parsed.scheme}://{parsed.netloc}"
+    # Validate before parsing. urlsplit silently removes some control characters.
+    match = isinstance(raw, str) and re.fullmatch(
+        r"(https?)://(\[[0-9a-f:.]+\]|[a-z0-9.-]+)(?::([0-9]{1,5}))?/?",
+        raw,
+        re.ASCII | re.IGNORECASE,
+    )
+    if not match:
+        raise ValueError("invalid upstream origin")
+    scheme, host, port = match.groups()
+    scheme, host = scheme.lower(), host.lower()
+    try:
+        if host.startswith("["):
+            host = f"[{ipaddress.IPv6Address(host[1:-1])}]"
+        elif all(re.fullmatch(r"0x[0-9a-f]+|[0-9]+", part) for part in host.split(".")):
+            # Disallow platform-dependent numeric forms such as shortened IPv4.
+            host = str(ipaddress.IPv4Address(host))
+        elif len(host) > 253 or not all(
+            re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", part)
+            for part in host.split(".")
+        ):
+            raise ValueError
+    except ValueError:
+        raise ValueError("invalid upstream host") from None
+    default = 443 if scheme == "https" else 80
+    number = int(port) if port else default
+    if not 1 <= number <= 65535:
+        raise ValueError("invalid upstream port")
+    return f"{scheme}://{host}" + (f":{number}" if number != default else "")
+
+
+def _center_id(value: str) -> str:
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", value):
+        raise ValueError("invalid upstream center ID")
+    return value
+
+
+@dataclasses.dataclass(frozen=True)
+class Target:
+    backend: str
+    origin: str
+    center_id: str = "by-origin"
+
+    def __post_init__(self) -> None:
+        if self.backend not in (BACKEND_PRIMARY, BACKEND_BETA_LEAN, BACKEND_BETA_DAG):
+            raise ValueError("invalid upstream backend")
+        object.__setattr__(self, "origin", _normalize_origin(self.origin))
+        _center_id(self.center_id)
+
+
+def _parse_status_targets(raw: str) -> tuple[tuple[Target, str], ...]:
+    def entry(pairs: list[tuple[str, Any]]) -> tuple[Target, str]:
+        fields = dict(pairs)
+        if len(pairs) != 4 or fields.keys() != {"backend", "origin", "center_id", "token"}:
+            raise ValueError
+        token = fields.pop("token")
+        return Target(**fields), token
+
+    try:
+        entries = json.loads(raw, object_pairs_hook=entry)
+        if not isinstance(entries, list) or any(not isinstance(e, tuple) for e in entries):
+            raise ValueError
+        return tuple(entries)
+    except (ValueError, RecursionError):
+        raise ValueError("invalid ROUTER_STATUS_TARGETS") from None
 
 
 def _parse_bind(bind_raw: str) -> tuple[str, int]:
-    if ":" not in bind_raw:
-        raise ValueError(f"invalid bind address {bind_raw!r}; expected HOST:PORT")
-    host, port_str = bind_raw.rsplit(":", 1)
+    try:
+        host, port_str = bind_raw.rsplit(":", 1)
+        port = int(port_str.strip())
+    except ValueError:
+        raise ValueError("invalid bind address, expected HOST:PORT") from None
     host = host.strip()
     if host.startswith("[") and host.endswith("]"):
         host = host[1:-1]
-    port = int(port_str.strip())
     if not (0 <= port <= 65535):
-        raise ValueError(f"invalid bind port {port}")
+        raise ValueError("invalid bind port")
     return host, port
 
 
@@ -94,13 +157,69 @@ class RouterConfig:
     primary_url: str = "http://127.0.0.1:8791"
     beta_url: str = "http://10.99.0.2:28791"
     beta_dag_url: str = "http://10.99.0.2:28793"
-    inbound_submit_token: str | None = None
-    primary_submit_token: str | None = None
-    beta_submit_token: str | None = None
-    beta_dag_submit_token: str | None = None
+    inbound_submit_token: str | None = dataclasses.field(default=None, repr=False)
+    primary_submit_token: str | None = dataclasses.field(default=None, repr=False)
+    beta_submit_token: str | None = dataclasses.field(default=None, repr=False)
+    beta_dag_submit_token: str | None = dataclasses.field(default=None, repr=False)
     max_body_bytes: int = MAX_BODY_BYTES
     forward_timeout_secs: float = FORWARD_TIMEOUT_SECS
     retention_secs: float = DEFAULT_RETENTION_SECS
+    primary_center_id: str = "by-origin"
+    beta_center_id: str = "by-origin"
+    beta_dag_center_id: str = "by-origin"
+    status_targets: tuple[tuple[Target, str], ...] = dataclasses.field(default=(), repr=False)
+    _targets: tuple[Target, ...] = dataclasses.field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        active = (
+            Target(BACKEND_PRIMARY, self.primary_url, self.primary_center_id),
+            Target(BACKEND_BETA_LEAN, self.beta_url, self.beta_center_id),
+            Target(BACKEND_BETA_DAG, self.beta_dag_url, self.beta_dag_center_id),
+        )
+        object.__setattr__(self, "_targets", active)
+        for key, target in zip(("primary_url", "beta_url", "beta_dag_url"), active):
+            object.__setattr__(self, key, target.origin)
+
+        def valid_token(token: str) -> bool:
+            return isinstance(token, str) and re.fullmatch(r"[!-~]+", token) is not None
+
+        for token in (
+            self.inbound_submit_token, self.primary_submit_token,
+            self.beta_submit_token, self.beta_dag_submit_token,
+        ):
+            if token is not None and not valid_token(token):
+                raise ValueError("invalid submit token")
+
+        seen = set(active)
+        if not isinstance(self.status_targets, tuple):
+            raise ValueError("invalid ROUTER_STATUS_TARGETS")
+        for item in self.status_targets:
+            if not isinstance(item, tuple) or len(item) != 2:
+                raise ValueError("invalid ROUTER_STATUS_TARGETS entry")
+            target, token = item
+            if not isinstance(target, Target) or target in seen or not valid_token(token):
+                raise ValueError("invalid or duplicate ROUTER_STATUS_TARGETS entry")
+            seen.add(target)
+
+        # Even different channels must agree on who receives traffic at an origin.
+        centers: dict[str, str] = {}
+        for target in seen:
+            if centers.setdefault(target.origin, target.center_id) != target.center_id:
+                raise ValueError("conflicting center IDs for one upstream origin")
+
+    def target(self, backend: str) -> Target:
+        for target in self._targets:
+            if target.backend == backend:
+                return target
+        raise ValueError("invalid upstream backend")
+
+    def history_token(
+        self, backend: str, origin: str | None, center_id: str | None
+    ) -> str | None:
+        for target, token in self.status_targets:
+            if (backend, origin, center_id) == (target.backend, target.origin, target.center_id):
+                return token
+        return None
 
     @classmethod
     def from_env(cls) -> RouterConfig:
@@ -117,20 +236,10 @@ class RouterConfig:
             "DB_PATH",
             default="/var/lib/pmev-draft-router/routes.sqlite3",
         )
-        primary_url = _normalize_origin(
-            _env_first("PRIMARY_URL", "PRIMARY_VERIFIER_URL", default="http://127.0.0.1:8791")
-        )
-        beta_url = _normalize_origin(
-            _env_first("BETA_URL", "PMEV_BETA_URL", default="http://10.99.0.2:28791")
-        )
-        beta_dag_url = _normalize_origin(
-            _env_first("BETA_DAG_URL", "PMEV_BETA_DAG_URL", default="http://10.99.0.2:28793")
-        )
 
-        inbound_token = _env_first("ROUTER_SUBMIT_TOKEN") or None
-        primary_token = _env_first("PRIMARY_SUBMIT_TOKEN") or None
-        beta_token = _env_first("BETA_SUBMIT_TOKEN") or None
-        beta_dag_token = _env_first("BETA_DAG_SUBMIT_TOKEN") or beta_token
+        def url(name: str, alias: str, default: str) -> str:
+            # Leave input intact for the same validation as direct construction.
+            return os.environ.get(name, os.environ.get(alias, default))
 
         max_body = int(_env_first("ROUTER_MAX_BODY_BYTES", default=str(MAX_BODY_BYTES)))
         timeout = float(
@@ -148,16 +257,20 @@ class RouterConfig:
             bind_host=bind_host,
             bind_port=bind_port,
             db_path=db_path,
-            primary_url=primary_url,
-            beta_url=beta_url,
-            beta_dag_url=beta_dag_url,
-            inbound_submit_token=inbound_token,
-            primary_submit_token=primary_token,
-            beta_submit_token=beta_token,
-            beta_dag_submit_token=beta_dag_token,
+            primary_url=url("PRIMARY_URL", "PRIMARY_VERIFIER_URL", cls.primary_url),
+            beta_url=url("BETA_URL", "PMEV_BETA_URL", cls.beta_url),
+            beta_dag_url=url("BETA_DAG_URL", "PMEV_BETA_DAG_URL", cls.beta_dag_url),
+            inbound_submit_token=_env_first("ROUTER_SUBMIT_TOKEN") or None,
+            primary_submit_token=_env_first("PRIMARY_SUBMIT_TOKEN") or None,
+            beta_submit_token=_env_first("BETA_SUBMIT_TOKEN") or None,
+            beta_dag_submit_token=_env_first("BETA_DAG_SUBMIT_TOKEN") or None,
             max_body_bytes=max_body,
             forward_timeout_secs=timeout,
             retention_secs=retention_secs,
+            primary_center_id=os.environ.get("PRIMARY_CENTER_ID", cls.primary_center_id),
+            beta_center_id=os.environ.get("BETA_CENTER_ID", cls.beta_center_id),
+            beta_dag_center_id=os.environ.get("BETA_DAG_CENTER_ID", cls.beta_dag_center_id),
+            status_targets=_parse_status_targets(os.environ.get("ROUTER_STATUS_TARGETS", "[]")),
         )
 
 
@@ -166,6 +279,62 @@ class Route:
     backend: str
     binding: str | None  # Historical rows have no digest and are query-only.
     phase: str
+    origin: str | None = None
+    center_id: str | None = None
+    generation: str | None = None
+
+    def matches(self, target: Target) -> bool:
+        return (
+            self.backend == target.backend
+            and self.origin == target.origin
+            and self.center_id == target.center_id
+        )
+
+    def same_owner(self, other: Route | None) -> bool:
+        return (
+            other is not None
+            and self.backend == other.backend
+            and self.binding == other.binding
+            and self.origin == other.origin
+            and self.center_id == other.center_id
+            and self.generation == other.generation
+        )
+
+    @classmethod
+    def from_row(
+        cls, backend: str, binding: str | None, phase: str,
+        origin: str | None, center_id: str | None, generation: str | None,
+    ) -> Route:
+        if backend == "beta":
+            backend = BACKEND_BETA_LEAN
+        if backend not in (BACKEND_PRIMARY, BACKEND_BETA_LEAN, BACKEND_BETA_DAG):
+            raise sqlite3.DatabaseError("unrecognized route backend")
+        if phase not in (
+            "pending", "accepted", "unsent", "retryable", "retryable_sync",
+            "probing", "probe_failed",
+        ):
+            raise sqlite3.DatabaseError("unrecognized route phase")
+        if binding is not None and (not isinstance(binding, str) or not binding.strip()):
+            raise sqlite3.DatabaseError("invalid route binding")
+        if phase == "unsent" and (
+            not re.fullmatch(r"[0-9a-f]{64}", binding or "")
+            or (generation is not None and (origin is None or center_id is None))
+        ):
+            # Never let a damaged row authorize a Host refund.
+            raise sqlite3.DatabaseError("missing unsent request binding")
+        if generation is not None and (
+            not isinstance(generation, str) or not re.fullmatch(r"[0-9a-f]{32}", generation)
+        ):
+            raise sqlite3.DatabaseError("invalid route generation")
+        # Partial history reserves the ID but cannot match an authorized target.
+        try:
+            if origin is not None:
+                origin = _normalize_origin(origin)
+            if center_id is not None:
+                center_id = _center_id(center_id)
+        except ValueError:
+            raise sqlite3.DatabaseError("invalid route owner") from None
+        return cls(backend, binding, phase, origin, center_id, generation)
 
 
 class RouteStore:
@@ -217,16 +386,18 @@ class RouteStore:
                 row[1]
                 for row in self._conn.execute("PRAGMA table_info(beta_routes)").fetchall()
             }
-            if "backend" not in cols:
-                self._conn.execute(
-                    "ALTER TABLE beta_routes ADD COLUMN backend TEXT NOT NULL DEFAULT 'beta_lean'"
-                )
-            if "binding" not in cols:
-                self._conn.execute("ALTER TABLE beta_routes ADD COLUMN binding TEXT")
-            if "phase" not in cols:
-                self._conn.execute(
-                    "ALTER TABLE beta_routes ADD COLUMN phase TEXT NOT NULL DEFAULT 'pending'"
-                )
+            # Never infer the owner of a historical ID from today's configuration.
+            for name, definition in (
+                ("backend", "TEXT NOT NULL DEFAULT 'beta_lean'"),
+                ("binding", "TEXT"),
+                ("phase", "TEXT NOT NULL DEFAULT 'pending'"),
+                ("origin", "TEXT"),
+                ("center_id", "TEXT"),
+                ("generation", "TEXT"),
+                ("probe_started_at", "REAL"),
+            ):
+                if name not in cols:
+                    self._conn.execute(f"ALTER TABLE beta_routes ADD COLUMN {name} {definition}")
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_beta_routes_created_at ON beta_routes (created_at)"
             )
@@ -243,31 +414,32 @@ class RouteStore:
             )
 
     def record(self, request_id: str, backend: str, now: float | None = None) -> None:
-        """Import a legacy route without overwriting an existing assignment."""
+        """Reserve a legacy ID without authorizing queries or replacing its owner."""
         ts = time.time() if now is None else now
         with self._lock:
             self._conn.execute(
                 """
-                INSERT INTO beta_routes (request_id, backend, created_at)
-                VALUES (?, ?, ?)
+                INSERT INTO beta_routes
+                    (request_id, backend, created_at, phase, binding, origin,
+                     center_id, generation, probe_started_at)
+                VALUES (?, ?, ?, 'pending', NULL, NULL, NULL, NULL, NULL)
                 ON CONFLICT(request_id) DO NOTHING
                 """,
                 (request_id, backend, ts),
             )
 
     def _read(self, request_id: str) -> Route | None:
-        row = self._conn.execute(
-            "SELECT backend, binding, phase FROM beta_routes WHERE request_id = ?",
+        cursor = self._conn.execute(
+            """SELECT backend, binding, phase, origin, center_id, generation
+               FROM beta_routes WHERE request_id = ?""",
             (request_id,),
-        ).fetchone()
-        if row is None:
-            return None
-        backend, binding, phase = row
-        if backend == "beta":
-            backend = BACKEND_BETA_LEAN
-        if backend not in (BACKEND_PRIMARY, BACKEND_BETA_LEAN, BACKEND_BETA_DAG):
-            raise sqlite3.DatabaseError("unrecognized route backend")
-        return Route(backend, binding, phase)
+        )
+        try:
+            row = cursor.fetchone()
+        except sqlite3.OperationalError:
+            # SQLite's UTF-8 decoding errors can include the offending value.
+            raise sqlite3.DatabaseError("unreadable route row") from None
+        return Route.from_row(*row) if row is not None else None
 
     def get(self, request_id: str) -> Route | None:
         with self._lock:
@@ -277,93 +449,182 @@ class RouteStore:
         route = self.get(request_id)
         return route.backend if route else None
 
-    def begin_status(self, request_id: str, timeout_secs: float) -> tuple[Route | None, float | None]:
-        """Serialize first lookups without holding a DB lock over the network."""
+    _PROBE_GENERATION = re.compile(r"[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}")
+
+    def begin_status(
+        self, request_id: str, timeout_secs: float, primary: Target
+    ) -> tuple[Route | None, bool]:
+        """Return a known route or reserve a first lookup on the current primary."""
+        if primary.backend != BACKEND_PRIMARY:
+            return None, False
         deadline = time.monotonic() + timeout_secs
+        probe_phases = ("probing", "probe_failed")
         while True:
             with self._lock, self._conn:
                 prior = self._read(request_id)
-                if prior and prior.phase not in ("probing", "probe_failed"):
-                    return prior, None
+                if prior and prior.phase not in probe_phases:
+                    return prior, False
 
+                # A different process may have completed a probe or claimed a send.
                 self._conn.execute("BEGIN IMMEDIATE")
+                prior = self._read(request_id)
                 now = time.time()
-                # Only a read-only probe can expire after a process crash.
-                # No send claim can be released by time or a failed lookup.
+                available = prior is None
                 if prior:
-                    self._conn.execute(
-                        """DELETE FROM beta_routes WHERE request_id = ? AND
-                           (phase = 'probe_failed' OR (phase = 'probing' AND created_at < ?))""",
-                        (request_id, now - max(60, 2 * timeout_secs)),
+                    if prior.phase not in probe_phases:
+                        return prior, False
+                    if (
+                        prior.binding is not None
+                        or not prior.matches(primary)
+                        or not self._PROBE_GENERATION.fullmatch(prior.generation or "")
+                    ):
+                        return None, False
+                    started = self._conn.execute(
+                        "SELECT probe_started_at FROM beta_routes WHERE request_id = ?",
+                        (request_id,),
+                    ).fetchone()[0]
+                    if not isinstance(started, (int, float)) or not 0 <= started < float("inf"):
+                        return None, False
+                    expired = started < now - max(60, 2 * timeout_secs)
+                    available = prior.phase == "probe_failed" or expired
+                if available:
+                    # Renew in place, preserving both created_at and the original target.
+                    probe = Route(
+                        primary.backend, None, "probing", primary.origin,
+                        primary.center_id, uuid.uuid4().hex,
                     )
-                created = self._conn.execute(
-                    """INSERT INTO beta_routes (request_id, backend, created_at, phase)
-                       VALUES (?, ?, ?, 'probing') ON CONFLICT(request_id) DO NOTHING""",
-                    (request_id, BACKEND_PRIMARY, now),
-                )
-                if created.rowcount == 1:
-                    return None, now
+                    result = self._conn.execute(
+                        """INSERT INTO beta_routes
+                           (request_id, backend, created_at, binding, phase, origin, center_id,
+                            generation, probe_started_at)
+                           VALUES (?, ?, ?, NULL, 'probing', ?, ?, ?, ?)
+                           ON CONFLICT(request_id) DO UPDATE SET phase = 'probing',
+                             generation = excluded.generation,
+                             probe_started_at = excluded.probe_started_at""",
+                        (
+                            request_id, probe.backend, now, probe.origin, probe.center_id,
+                            probe.generation, now,
+                        ),
+                    )
+                    if result.rowcount != 1:
+                        raise sqlite3.DatabaseError("failed to reserve status probe")
+                    return probe, True
             if time.monotonic() >= deadline:
-                return None, None
+                return None, False
             time.sleep(0.025)
 
-    def finish_status(self, request_id: str, started_at: float, status: int) -> bool:
-        # New resumable approvals probe before they submit. Only a positive
-        # primary observation creates a historical, query-only assignment.
+    def finish_status(self, request_id: str, probe: Route, status: int) -> bool:
+        """Commit a validated result only while the exact read-only probe still owns the ID."""
+        if (
+            probe.phase != "probing"
+            or probe.backend != BACKEND_PRIMARY
+            or probe.binding is not None
+            or not self._PROBE_GENERATION.fullmatch(probe.generation or "")
+        ):
+            return False
         if status == 404:
             sql = "DELETE FROM beta_routes"
         elif status == 200:
             sql = "UPDATE beta_routes SET phase = 'pending'"
         else:
             sql = "UPDATE beta_routes SET phase = 'probe_failed'"
-        with self._lock:
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
             return self._conn.execute(
-                sql + " WHERE request_id = ? AND phase = 'probing' AND created_at = ?",
-                (request_id, started_at),
+                sql + """ WHERE request_id = ? AND phase = 'probing' AND binding IS NULL
+                          AND backend = ? AND origin = ? AND center_id = ? AND generation = ?
+                          AND probe_started_at BETWEEN 0 AND ?""",
+                (
+                    request_id, probe.backend, probe.origin, probe.center_id, probe.generation,
+                    sys.float_info.max,
+                ),
             ).rowcount == 1
 
     def claim(
-        self, request_id: str, binding: str, select_backend: Callable[[], str]
+        self,
+        request_id: str,
+        binding: str,
+        select_backend: Callable[[], Target],
+        primary: Target,
+        *,
+        retry_phase: str | None = None,
+        send_allowed: bool = True,
     ) -> tuple[Route, bool]:
         """Commit the unique right to send before doing any network I/O."""
         with self._lock, self._conn:
             self._conn.execute("BEGIN IMMEDIATE")
             prior = self._read(request_id)
-            if prior is not None:
-                # Only exact primary bindings explicitly left retryable
-                # after a connection failure may acquire a new send claim.
-                if (
-                    prior.binding == binding
-                    and prior.backend == BACKEND_PRIMARY
-                    and prior.phase in ("retryable", "retryable_sync")
-                ):
-                    self._conn.execute(
-                        "UPDATE beta_routes SET phase = 'pending' WHERE request_id = ?",
-                        (request_id,),
-                    )
-                    return Route(BACKEND_PRIMARY, binding, "pending"), True
+            if prior is not None and not (
+                send_allowed and retry_phase in ("retryable", "retryable_sync")
+                and prior.phase == retry_phase
+                and prior.binding is not None
+                and prior.binding == binding
+                and primary.backend == BACKEND_PRIMARY
+                and prior.matches(primary)
+            ):
                 return prior, False
-            route = Route(select_backend(), binding, "pending")
-            self._conn.execute(
-                """INSERT INTO beta_routes (request_id, backend, created_at, binding, phase)
-                   VALUES (?, ?, ?, ?, ?)""",
-                (request_id, route.backend, time.time(), binding, route.phase),
-            )
-            return route, True
 
-    def transition(self, request_id: str, owner: Route, *, phase: str) -> Route:
+            # A retry may only reacquire the original primary. Never run
+            # admission again, even when the current policy has changed.
+            target = primary if prior is not None else select_backend()
+            # A missing dedicated credential proves non-dispatch only for a
+            # fresh ID. Commit that fact before telling the Host it can refund.
+            phase = "pending" if send_allowed else (retry_phase or "unsent")
+            route = Route(
+                target.backend, binding, phase, target.origin, target.center_id, uuid.uuid4().hex
+            )
+            if prior is None:
+                result = self._conn.execute(
+                    """INSERT INTO beta_routes
+                       (request_id, backend, created_at, binding, phase, origin, center_id, generation)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        request_id, route.backend, time.time(), binding, route.phase,
+                        route.origin, route.center_id, route.generation,
+                    ),
+                )
+            else:
+                result = self._conn.execute(
+                    """UPDATE beta_routes SET phase = 'pending', origin = ?, center_id = ?,
+                       generation = ? WHERE request_id = ?""",
+                    (route.origin, route.center_id, route.generation, request_id),
+                )
+            if result.rowcount != 1:
+                raise sqlite3.DatabaseError("failed to acquire send claim")
+            return route, send_allowed
+
+    def transition(
+        self, request_id: str, owner: Route, *, phase: str, primary: Target | None = None
+    ) -> Route:
         """Only the original sender may finalize or transfer its pending claim."""
-        if phase == "fallback" and owner.backend == BACKEND_BETA_LEAN:
-            updated = Route(BACKEND_PRIMARY, owner.binding, "pending")
-        elif phase in ("accepted", "unsent", "retryable", "retryable_sync"):
-            updated = Route(owner.backend, owner.binding, phase)
+        if owner.phase != "pending":
+            raise sqlite3.DatabaseError("lost send claim")
+        if (
+            phase == "fallback"
+            and owner.backend == BACKEND_BETA_LEAN
+            and primary is not None
+            and primary.backend == BACKEND_PRIMARY
+        ):
+            updated = Route(
+                primary.backend, owner.binding, "pending", primary.origin, primary.center_id,
+                uuid.uuid4().hex,
+            )
+        elif phase in ("accepted", "unsent") or (
+            phase in ("retryable", "retryable_sync") and owner.backend == BACKEND_PRIMARY
+        ):
+            updated = dataclasses.replace(owner, phase=phase)
         else:
             raise ValueError("invalid route transition")
         with self._lock:
             result = self._conn.execute(
-                """UPDATE beta_routes SET backend = ?, phase = ?
-                   WHERE request_id = ? AND binding = ? AND backend = ? AND phase = 'pending'""",
-                (updated.backend, updated.phase, request_id, owner.binding, owner.backend),
+                """UPDATE beta_routes SET backend = ?, phase = ?, origin = ?, center_id = ?,
+                   generation = ? WHERE request_id = ? AND binding = ? AND phase = 'pending'
+                   AND backend = ? AND origin = ? AND center_id = ? AND generation = ?""",
+                (
+                    updated.backend, updated.phase, updated.origin, updated.center_id,
+                    updated.generation, request_id, owner.binding, owner.backend,
+                    owner.origin, owner.center_id, owner.generation,
+                ),
             )
             if result.rowcount != 1:
                 raise sqlite3.DatabaseError("lost send claim")
@@ -588,25 +849,18 @@ class PmevGrayRouterApp:
             return _json_error_reply(401, "unauthorized")
         return None
 
-    def _upstream_auth(self, backend: str, incoming_auth: str | None) -> str | None:
+    def _lane_token(self, backend: str) -> str | None:
         if backend == BACKEND_BETA_DAG:
-            if self.config.beta_dag_submit_token:
-                return f"Bearer {self.config.beta_dag_submit_token}"
-            return incoming_auth
+            return self.config.beta_dag_submit_token
         if backend == BACKEND_BETA_LEAN:
-            if self.config.beta_submit_token:
-                return f"Bearer {self.config.beta_submit_token}"
-            return incoming_auth
-        if self.config.primary_submit_token:
-            return f"Bearer {self.config.primary_submit_token}"
-        return incoming_auth
+            return self.config.beta_submit_token
+        return self.config.primary_submit_token
 
-    def _upstream_base_url(self, backend: str) -> str:
-        if backend == BACKEND_BETA_DAG:
-            return self.config.beta_dag_url
-        if backend == BACKEND_BETA_LEAN:
-            return self.config.beta_url
-        return self.config.primary_url
+    def _missing_credential(self, backend: str, incoming_auth: str | None) -> bool:
+        # Older configurations reused the inbound or Lean credential. Do not
+        # silently send anonymously and leave the ID pending after a 401.
+        inherited = incoming_auth or (backend == BACKEND_BETA_DAG and self.config.beta_submit_token)
+        return bool(inherited and not self._lane_token(backend))
 
     def handle(
         self,
@@ -701,7 +955,7 @@ class PmevGrayRouterApp:
                 clean_path, channel, req_id, binding, parsed, body, incoming_auth, resume=resume
             )
         except sqlite3.Error:
-            LOG.exception("route registry unavailable")
+            LOG.error("route registry unavailable")
             return _json_error_reply(503, "route_store_unavailable", uncommitted=False)
 
     def _forward(
@@ -712,13 +966,30 @@ class PmevGrayRouterApp:
         body: bytes | None,
         incoming_auth: str | None,
         *,
+        owner: Route | None = None,
         explicit: bool = False,
     ) -> UpstreamReply:
+        target = self.config.target(backend)
+        if (method, path) == ("GET", "/v1/stats") or (owner and owner.matches(target)):
+            origin = target.origin
+            if self._missing_credential(backend, incoming_auth):
+                return _json_error_reply(503, "route_unavailable", uncommitted=False)
+            token = self._lane_token(backend)
+            auth = f"Bearer {token}" if token else None
+        elif owner and owner.backend == backend and (method, path) == ("POST", "/v1/status"):
+            token = self.config.history_token(backend, owner.origin, owner.center_id)
+            if not token or owner.origin is None:
+                return _json_error_reply(503, "route_unavailable", uncommitted=False)
+            origin = owner.origin
+            auth = f"Bearer {token}"
+        else:
+            # A configuration mismatch is never evidence of a refundable send.
+            return _json_error_reply(503, "route_unavailable", uncommitted=False)
         return forward_http(
             method=method,
-            url=f"{self._upstream_base_url(backend)}{path}",
+            url=f"{origin}{path}",
             body=body,
-            auth_header=self._upstream_auth(backend, incoming_auth),
+            auth_header=auth,
             timeout_secs=self.config.forward_timeout_secs,
             extra_req_headers={"X-ProofMesh-Verifier-Channel": "pmev"} if explicit else None,
         )
@@ -744,14 +1015,39 @@ class PmevGrayRouterApp:
             and _is_shared_draft(parsed)
         )
 
-        def select_backend() -> str:
-            if path == "/v1/enqueue-dag":
-                return BACKEND_BETA_DAG
-            if explicit or (eligible and policy is not None and policy(parsed) is True):
-                return BACKEND_BETA_LEAN
-            return BACKEND_PRIMARY
+        lane = BACKEND_BETA_DAG if path == "/v1/enqueue-dag" else (
+            BACKEND_BETA_LEAN if explicit else BACKEND_PRIMARY
+        )
+        send_allowed = not self._missing_credential(lane, incoming_auth)
+        primary = self.config.target(BACKEND_PRIMARY)
 
-        route, claimed = self.store.claim(request_id, binding, select_backend)
+        def select_backend() -> Target:
+            if path == "/v1/enqueue-dag":
+                return self.config.target(BACKEND_BETA_DAG)
+            if explicit or (
+                send_allowed and eligible and policy is not None
+                and not self._missing_credential(BACKEND_BETA_LEAN, incoming_auth)
+                and policy(parsed) is True
+            ):
+                return self.config.target(BACKEND_BETA_LEAN)
+            return primary
+
+        # Recheck retry eligibility against the incoming, bound request before
+        # the store may grant another send on the original primary.
+        request = parsed if path == "/v1/enqueue" else parsed["request"]
+        retry_phase = None
+        if resume:
+            retry_phase = "retryable_sync"
+        elif (
+            not explicit
+            and re.fullmatch(r"v4-[0-9a-f]{48}", request_id)
+            and request.get("capability") != "lean4:l1-draft"
+        ):
+            retry_phase = "retryable"
+        route, claimed = self.store.claim(
+            request_id, binding, select_backend, primary,
+            retry_phase=retry_phase, send_allowed=send_allowed,
+        )
         if not claimed:
             if route.binding is None:
                 return _unavailable(route.backend, request_id)
@@ -765,7 +1061,7 @@ class PmevGrayRouterApp:
         while True:
             try:
                 reply = self._forward(
-                    route.backend, "POST", path, body, incoming_auth, explicit=explicit
+                    route.backend, "POST", path, body, incoming_auth, owner=route, explicit=explicit
                 )
             except UpstreamUnreachableError as exc:
                 if not exc.uncommitted:
@@ -785,21 +1081,10 @@ class PmevGrayRouterApp:
             # Either the connection failed before sending any bytes or
             # PMEV confirmed that it did not insert this request.
             if eligible and route.backend == BACKEND_BETA_LEAN:
-                route = self.store.transition(request_id, route, phase="fallback")
+                route = self.store.transition(request_id, route, phase="fallback", primary=primary)
                 continue
-            if resume and route.backend == BACKEND_PRIMARY:
-                self.store.transition(request_id, route, phase="retryable_sync")
-                return _unavailable(route.backend, request_id)
-            # Delivery reconciliation reuses a deterministic ID. Leave
-            # that binding retryable only on its original primary lane.
-            # Never advertise a refundable terminal failure for this ID.
-            request = parsed if path == "/v1/enqueue" else parsed["request"]
-            if (
-                route.backend == BACKEND_PRIMARY
-                and re.fullmatch(r"v4-[0-9a-f]{48}", request_id)
-                and request.get("capability") != "lean4:l1-draft"
-            ):
-                self.store.transition(request_id, route, phase="retryable")
+            if retry_phase and route.matches(primary):
+                self.store.transition(request_id, route, phase=retry_phase)
                 return _unavailable(route.backend, request_id)
             self.store.transition(request_id, route, phase="unsent")
             return _unavailable(route.backend, request_id, unsent=True)
@@ -834,47 +1119,78 @@ class PmevGrayRouterApp:
                 return reply
         return _unavailable(route.backend, request_id)
 
+    @staticmethod
+    def _valid_status(reply: UpstreamReply, request_id: str, probe: bool) -> bool:
+        try:
+            if reply.status == 404:
+                # Only a direct verifier miss can release a new probe.
+                return (
+                    probe
+                    and reply.content_type.partition(";")[0].strip().lower() == "application/json"
+                    and _json_object(reply.body) == {"error": "not_found"}
+                )
+            if reply.status != 200:
+                return reply.status < 500
+            # Full envelope and receipt verification remains with the Host.
+            view = _json_object(reply.body)
+            request = view.get("request", view)
+            return (
+                isinstance(request, dict)
+                and request.get("request_id") == request_id
+                and view.get("request_id", request_id) == request_id
+            )
+        except (ValueError, RecursionError):
+            return False
+
     def _handle_status(
         self, request_id: str, body: bytes, incoming_auth: str | None
     ) -> UpstreamReply:
-        route, probe = self.store.begin_status(request_id, self.config.forward_timeout_secs)
-        if route is None and probe is None:
+        primary = self.config.target(BACKEND_PRIMARY)
+        can_probe = not self._missing_credential(BACKEND_PRIMARY, incoming_auth)
+        if can_probe:
+            route, probe = self.store.begin_status(request_id, self.config.forward_timeout_secs, primary)
+        else:
+            # Historical targets use their own status credentials. No new primary probe.
+            route, probe = self.store.get(request_id), False
+        if route is None:
             return _unavailable(BACKEND_PRIMARY, request_id)
-        if route and route.phase == "retryable_sync":
-            # Host approvals probe before submitting. This 404 follows a
-            # durable zero-byte failure, never a missing upstream record.
-            return _json_error_reply(404, "not_found")
-        if route and route.phase in ("unsent", "retryable"):
+        if route.phase == "retryable_sync":
+            # Only a bound, resumable approval on the current primary can
+            # report its durable zero-byte failure as a local miss.
+            if (
+                can_probe and route.matches(primary)
+                and APPROVAL_ID.fullmatch(request_id)
+                and re.fullmatch(r"[0-9a-f]{64}", route.binding or "")
+            ):
+                return _json_error_reply(404, "not_found")
+            return _unavailable(route.backend, request_id)
+        if probe:
+            if route.phase != "probing" or not route.matches(primary):
+                return _unavailable(route.backend, request_id)
+        elif route.phase not in ("pending", "accepted"):
             return _unavailable(route.backend, request_id, unsent=route.phase == "unsent")
-        # Pre-upgrade primary jobs had no registry entry. Preserve their
-        # read-only lookup path. A recorded owner always takes precedence.
-        backend = route.backend if route else BACKEND_PRIMARY
+
         try:
-            reply = self._forward(backend, "POST", "/v1/status", body, incoming_auth)
+            reply = self._forward(
+                route.backend, "POST", "/v1/status", body, incoming_auth, owner=route
+            )
         except UpstreamUnreachableError:
-            reply = _unavailable(backend, request_id)
-        if probe is not None:
-            if reply.status == 200:
-                # Only bind a historical primary job to its own ID. Full
-                # envelope and receipt verification remains with the Host.
-                try:
-                    view = _json_object(reply.body)
-                    request = view.get("request", view)
-                    if (
-                        not isinstance(request, dict)
-                        or request.get("request_id") != request_id
-                        or view.get("request_id", request_id) != request_id
-                    ):
-                        reply = _unavailable(backend, request_id)
-                except (ValueError, RecursionError):
-                    reply = _unavailable(backend, request_id)
-            if not self.store.finish_status(request_id, probe, reply.status):
-                return _unavailable(backend, request_id)
-            if reply.status == 404:
-                return reply
-        if reply.status >= 500 or reply.status == 404:
-            # A missing or unreachable status cannot prove non-acceptance.
-            return _unavailable(backend, request_id)
+            reply = _unavailable(route.backend, request_id)
+        if not self._valid_status(reply, request_id, probe):
+            reply = _unavailable(route.backend, request_id)
+
+        if probe:
+            if not self.store.finish_status(request_id, route, reply.status):
+                return _unavailable(route.backend, request_id)
+        else:
+            # A transfer or retry may have committed while HTTP was in flight.
+            current = self.store.get(request_id)
+            if (
+                current is None
+                or current.phase not in ("pending", "accepted")
+                or not route.same_owner(current)
+            ):
+                return _unavailable(route.backend, request_id)
         return reply
 
 
