@@ -10,6 +10,7 @@ import sqlite3
 import tempfile
 import threading
 import unittest
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 from unittest.mock import Mock, patch
@@ -29,7 +30,7 @@ EXIT_WAITING, EXIT_SENDING = 21, 22
 def _config(path: str) -> Any:
     return router.RouterConfig(
         db_path=path, public_l1=True, public_l1_wait_ms=3000, pool_id="one",
-        primary_url="http://primary.invalid", beta_url="http://beta.invalid",
+        primary_url="http://primary.invalid", beta_url="http://beta.invalid", beta_center_id="pilot-a",
         inbound_submit_token="host", primary_submit_token="old", beta_submit_token="new",
         terminal_token="terminal", primary_max_drafts=500, primary_drafts_per_minute=1000,
         primary_queue_stop=30,
@@ -149,13 +150,21 @@ class FormalWaitTests(unittest.TestCase):
     def claim(self, rid: str, *, pool: str = "one") -> Any:
         payload = json.loads(fixtures._body(rid, formal=True))
         binding = router._binding(fixtures.LEAN, "pmev", payload, False)
-        owner = router.Route("beta_lean", binding, "waiting", self.config.beta_url, pool)
+        target = self.config.target("beta_lean")
         route, held = self.store.claim(
-            rid, binding, payload["request"], lambda db, now: (owner, "trial"),
+            rid, binding, payload["request"], lambda db, now: (target, "waiting", pool, "trial"),
+            self.config.target("primary"),
             wait_token=TOKEN, wait_deadline=self.clock.monotonic() + 3,
         )
         self.assertTrue(held)
-        self.assertEqual(route.phase, "waiting")
+        self.assertTrue(route.matches(target))
+        self.assertRegex(route.generation, r"^[0-9a-f]{32}$")
+        self.assertEqual((route.phase, route.binding, route.pool_id, route.envelope, route.lane),
+                         ("waiting", binding, pool, router._envelope_hash(payload["request"]), "trial"))
+        self.assertEqual(self.peer._conn.execute(
+            "SELECT generation FROM route_waits WHERE request_id=?", (rid,),
+        ).fetchone(), (route.generation,))
+        self.assertEqual(self.peer.get(rid), route)
         return route
 
     def test_same_pool_across_processes_one_waiter_then_crash_and_restart(self) -> None:
@@ -181,20 +190,33 @@ class FormalWaitTests(unittest.TestCase):
 
     def test_crash_while_sending_never_releases_pending_or_changes_origin(self) -> None:
         self.assertEqual(self.crash(A, on_send=True), [EXIT_SENDING])
-        self.assertEqual(self.peer.get(A).phase, "pending")
+        pending = self.peer.get(A)
+        self.assertEqual(pending.phase, "pending")
+        self.assertTrue(pending.matches(self.config.target("beta_lean")))
+        self.assertTrue(pending.generation)
         self.assertEqual(self.wait_slots(), [])
         self.clock.monotonic.return_value += 3600
         self.clock.time.return_value += 3600
-        cfg = dataclasses.replace(self.off, beta_url="http://other.invalid", pool_id="two")
+        cfg = dataclasses.replace(self.off, beta_url="http://other.invalid",
+                                  beta_center_id="pilot-b", pool_id="two")
         app = _app(cfg, self.open_store(), self.clock, ready=True)
-        self.send.return_value = router.UpstreamReply(404, b'{"error":"not_found"}')
-        self.send.side_effect = None
         self.unavailable(_submit(app, A))
         self.unavailable(_poll(app, A))
         self.unavailable(_submit(self.app, A))
+        self.send.assert_not_called()
+        app.pools.auth_header.assert_not_called()
+        self.assertEqual(self.peer.get(A), pending)
+        cfg = dataclasses.replace(cfg, status_targets=((self.config.target("beta_lean"), "reader"),))
+        granted = _app(cfg, self.peer, self.clock)
+        self.send.return_value = router.UpstreamReply(404, b'{"error":"not_found"}')
+        self.send.side_effect = None
+        self.unavailable(_poll(granted, A))
+        self.unavailable(_submit(granted, A))
         self.send.assert_called_once()
         self.assertEqual(self.send.call_args.kwargs["url"], self.config.beta_url + fixtures.STATUS)
-        self.assertEqual(self.peer.get(A).phase, "pending")
+        self.assertEqual(self.send.call_args.kwargs["auth_header"], "Bearer reader")
+        granted.pools.auth_header.assert_not_called()
+        self.assertEqual(self.peer.get(A), pending)
         self.claim(B)  # A committed send no longer holds the pre-send slot.
 
     def test_reentry_and_status_during_wait_are_local_even_with_switch_off(self) -> None:
@@ -280,21 +302,84 @@ class FormalWaitTests(unittest.TestCase):
         self.assertEqual(self.durable_phase(A), "retryable")
         self.send.assert_not_called()
 
-    def test_status_probe_wins_before_first_trial(self) -> None:
-        peer = _app(self.config, self.peer, self.clock)
+    def test_stale_slot_cannot_release_another_generation_or_block_other_expiry(self) -> None:
+        stale = self.claim(A)
+        other = self.claim(B, pool="two")
+        current = dataclasses.replace(stale, generation=uuid.uuid4().hex, phase="retryable")
+        self.peer._conn.execute(
+            "UPDATE beta_routes SET generation=? WHERE request_id=?", (current.generation, A),
+        )
+        self.assertEqual(self.peer.get(A), current)
+        ready = Mock(return_value=True)
+        self.assertEqual(self.store.resolve_wait(A, stale, wait_token=TOKEN, ready=ready),
+                         (current, False))
+        ready.assert_not_called()
+        self.clock.monotonic.return_value += 3
+        reopened = self.open_store()
+        self.assertEqual(self.durable_phase(A), "retryable")
+        self.assertEqual(self.durable_phase(B), "unsent")
+        self.assertEqual(self.peer._conn.execute(
+            "SELECT request_id,pool_id,generation FROM route_waits"
+        ).fetchall(), [(A, "one", stale.generation)])
+        self.assertEqual(reopened.get(A), current)
+        self.assertEqual(reopened.get(B), dataclasses.replace(other, phase="unsent"))
+        self.unavailable(_poll(self.app, A))
+        self.send.assert_not_called()
 
-        def probe(**kwargs: Any) -> Any:
-            self.assertEqual(kwargs["url"], self.config.primary_url + fixtures.STATUS)
-            self.unavailable(_submit(peer, A))
-            self.assertEqual(self.peer.get(A).phase, "probing")
-            return router.UpstreamReply(200, json.dumps({"request_id": A, "state": "queued"}).encode())
-
-        self.send.side_effect = probe
-        self.assertEqual(_poll(self.app, A).status, 200)
-        self.unavailable(_submit(peer, A))
-        self.assertEqual(self.peer.lookup(A), "primary")
-        self.send.assert_called_once()
+    def test_orphan_slot_blocks_new_claim_before_sampling_or_sending(self) -> None:
+        self.claim(A)
+        # Simulate a slot for B without a route, leaving the route guard intact.
+        self.peer._conn.execute("UPDATE route_waits SET request_id=? WHERE request_id=?", (B, A))
+        disabled = dataclasses.replace(self.config, public_l1_wait_ms=0)
+        for cfg, ready in ((self.config, True), (self.config, False), (disabled, True)):
+            with self.subTest(wait=cfg.public_l1_wait_ms, ready=ready):
+                app = _app(cfg, self.store, self.clock, ready=ready)
+                with self.assertLogs(router.LOG, level="ERROR"):
+                    reply = _submit(app, B)
+                self.unavailable(reply)
+                self.assertEqual(json.loads(reply.body)["error"], "route_store_unavailable")
+                self.assertIsNone(self.peer.get(B))
+                self.assertEqual(self.wait_slots(), [(B, "one")])
+                app.pools.snapshot.assert_not_called()
         self.clock.sleep.assert_not_called()
+        self.send.assert_not_called()
+
+    def test_legacy_wait_without_generation_can_only_expire(self) -> None:
+        owner = self.claim(A)
+        self.peer._conn.execute("ALTER TABLE route_waits DROP COLUMN generation")
+        self.peer._conn.execute(
+            "UPDATE beta_routes SET generation=NULL,center_id=NULL WHERE request_id=?", (A,),
+        )
+        reopened = self.open_store()
+        legacy = dataclasses.replace(owner, generation=None, center_id=None)
+        self.assertEqual(reopened.get(A), legacy)
+        self.assertEqual(self.peer._conn.execute(
+            "SELECT generation FROM route_waits WHERE request_id=?", (A,),
+        ).fetchone(), (None,))
+        ready = Mock(return_value=True)
+        for check in (ready, None):
+            self.assertEqual(reopened.resolve_wait(A, legacy, wait_token=TOKEN, ready=check),
+                             (legacy, False))
+        ready.assert_not_called()
+        self.clock.time.return_value += 3
+        again = self.open_store()
+        self.assertEqual(self.durable_phase(A), "unsent")
+        self.assertEqual(self.wait_slots(), [])
+        self.assertEqual(again.get(A), dataclasses.replace(legacy, phase="unsent"))
+
+    def test_early_status_does_not_reserve_trial_id_on_primary(self) -> None:
+        self.unavailable(_poll(self.app, A))
+        self.assertIsNone(self.peer.get(A))
+        self.assertEqual(self.wait_slots(), [])
+        self.send.assert_not_called()
+        self.clock.sleep.assert_not_called()
+        peer = _app(self.config, self.peer, self.clock)
+        self.clock.sleep.side_effect = lambda seconds: _publish_offer(peer, self.clock, seconds)
+        self.assertEqual(_submit(peer, A).status, 200)
+        self.clock.sleep.assert_called_once()
+        self.send.assert_called_once()
+        self.assertEqual(self.send.call_args.kwargs["url"], self.config.beta_url + fixtures._ADMIT)
+        self.assertEqual(self.store.get(A).phase, "accepted")
 
     def test_wrong_token_cannot_promote_or_cancel_and_old_owner_cannot_revoke_pending(self) -> None:
         owner = self.claim(A)
@@ -305,13 +390,47 @@ class FormalWaitTests(unittest.TestCase):
         ready.assert_not_called()
         pending, won = self.store.resolve_wait(A, owner, wait_token=TOKEN, ready=ready)
         self.assertTrue(won)
-        self.assertEqual(pending.phase, "pending")
+        self.assertEqual(pending, dataclasses.replace(owner, phase="pending"))
         self.clock.monotonic.return_value += 5
         for check in (ready, None):
             self.assertEqual(self.peer.resolve_wait(A, owner, wait_token=TOKEN, ready=check),
                              (pending, False))
         ready.assert_called_once()
         self.assertEqual(self.store.get(A).phase, "pending")
+
+    def test_valid_token_cannot_promote_or_cancel_for_another_owner(self) -> None:
+        owner = self.claim(A)
+        ready = Mock(return_value=True)
+        for field, value in (
+            ("center_id", "pilot-b"), ("generation", uuid.uuid4().hex), ("phase", "pending"),
+            ("origin", "http://other.invalid"), ("pool_id", "two"), ("lane", "auto"),
+            ("binding", "a" * 64), ("envelope", "b" * 64), ("backend", "primary"),
+        ):
+            other = dataclasses.replace(owner, **{field: value})
+            for check in (ready, None):
+                with self.subTest(field=field, promote=check is not None):
+                    self.assertEqual(self.peer.resolve_wait(A, other, wait_token=TOKEN, ready=check),
+                                     (owner, False))
+        ready.assert_not_called()
+        self.assertEqual(self.wait_slots(), [(A, "one")])
+        self.assertEqual(self.store.get(A), owner)
+
+    def test_waiter_stops_when_another_generation_owns_the_slot(self) -> None:
+        generation = uuid.uuid4().hex
+
+        def replace_owner(seconds: float) -> None:
+            _publish_offer(self.app, self.clock, seconds)
+            with self.peer._conn as db:
+                db.execute("BEGIN IMMEDIATE")
+                db.execute("UPDATE beta_routes SET generation=? WHERE request_id=?", (generation, A))
+                db.execute("UPDATE route_waits SET generation=? WHERE request_id=?", (generation, A))
+
+        self.clock.sleep.side_effect = replace_owner
+        self.unavailable(_submit(self.app, A))
+        self.clock.sleep.assert_called_once()
+        current = self.peer.get(A)
+        self.assertEqual((current.phase, current.generation), ("waiting", generation))
+        self.send.assert_not_called()
 
     def test_wait_expires_while_owner_is_acquiring_write_lock(self) -> None:
         owner = self.claim(A)
@@ -354,6 +473,44 @@ class FormalWaitTests(unittest.TestCase):
         self.assertEqual(self.send.call_args.kwargs["url"], self.config.beta_url + fixtures.STATUS)
         self.assertEqual(self.durable_phase(A), "pending")
 
+    def test_promoting_one_wait_does_not_sweep_another_pool_after_checking_the_clock(self) -> None:
+        clock = self.clock.monotonic
+        start = clock.return_value
+        self.claim(B, pool="two")
+        clock.return_value = start + 1
+        owner = self.claim(A)
+
+        def refreshed(now: float) -> bool:
+            # B has expired, and A still has one millisecond left.
+            clock.return_value = start + 3.999
+            return True
+
+        def slow_cleanup(sql: str) -> None:
+            if "DELETE FROM route_waits" in sql and B in sql:
+                clock.return_value = start + 4
+
+        self.store._conn.set_trace_callback(slow_cleanup)
+        current, claimed = self.store.resolve_wait(A, owner, wait_token=TOKEN, ready=refreshed)
+        self.assertTrue(claimed)
+        self.assertLess(clock.return_value, start + 4)
+        self.assertEqual(current.phase, "pending")
+        self.assertEqual(self.durable_phase(B), "retryable")
+        self.assertEqual(self.peer.get(B).phase, "unsent")
+        self.assertEqual(self.peer.get(A), current)
+
+    def test_incomplete_wait_evidence_cannot_confirm_non_delivery_on_expiry(self) -> None:
+        self.claim(A)
+        self.claim(B, pool="two")
+        self.peer._conn.execute("UPDATE beta_routes SET envelope=NULL WHERE request_id=?", (A,))
+        self.peer._conn.execute("UPDATE route_waits SET token_hash=X'' WHERE request_id=?", (B,))
+        self.clock.monotonic.return_value += 3
+        self.open_store()
+        for rid in (A, B):
+            self.unavailable(_poll(self.app, rid))
+            self.assertEqual(self.durable_phase(rid), "retryable")
+        self.assertEqual(self.wait_slots(), [(A, "one"), (B, "two")])
+        self.send.assert_not_called()
+
     def test_recheck_cannot_extend_or_cross_original_deadline(self) -> None:
         owner = self.claim(A)
         self.clock.monotonic.return_value += 2
@@ -386,6 +543,30 @@ class FormalWaitTests(unittest.TestCase):
                 self.unavailable(_submit(self.app, rid), unsent=True)
         self.send.assert_not_called()
 
+    def test_failed_route_insert_rolls_back_slot(self) -> None:
+        self.store._conn.execute(
+            """CREATE TEMP TRIGGER skip_route BEFORE INSERT ON beta_routes
+               BEGIN SELECT RAISE(IGNORE); END"""
+        )
+        with self.assertLogs(router.LOG, level="ERROR"):
+            self.unavailable(_submit(self.app, A))
+        self.assertEqual(self.wait_slots(), [])
+        self.assertIsNone(self.peer.get(A))
+        self.clock.sleep.assert_not_called()
+        self.send.assert_not_called()
+
+    def test_failed_slot_delete_rolls_back_promotion(self) -> None:
+        owner = self.claim(A)
+        self.store._conn.execute(
+            """CREATE TEMP TRIGGER skip_delete BEFORE DELETE ON route_waits
+               BEGIN SELECT RAISE(IGNORE); END"""
+        )
+        with self.assertRaises(sqlite3.DatabaseError):
+            self.store.resolve_wait(A, owner, wait_token=TOKEN, ready=lambda now: True)
+        self.assertEqual(self.durable_phase(A), "retryable")
+        self.assertEqual(self.wait_slots(), [(A, "one")])
+        self.assertEqual(self.peer.get(A), owner)
+
     def test_failed_commit_cannot_authorize_send_or_report_unsent(self) -> None:
         def deny_commit(op: int, name: str, *args: Any) -> int:
             if op == sqlite3.SQLITE_TRANSACTION and name == "COMMIT":
@@ -399,6 +580,8 @@ class FormalWaitTests(unittest.TestCase):
         self.clock.sleep.side_effect = arm_failure
         with self.assertLogs(router.LOG, level="ERROR"):
             self.unavailable(_submit(self.app, A))
+            self.assertEqual(self.durable_phase(A), "retryable")
+            self.assertEqual(self.wait_slots(), [(A, "one")])
             self.assertEqual(self.peer.get(A).phase, "waiting")
             self.clock.monotonic.return_value += 3
             self.unavailable(_poll(self.app, A))

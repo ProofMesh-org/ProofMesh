@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::verifier::client::is_confirmed_unsent;
+use pm_domain::MAX_PMEV_SIGNATURE_BYTES;
 
 /// Resolve the effective lease holder for `dispatch_mcp_proof` (`BLIND-J1A-02` / `DEC-17`).
 ///
@@ -295,6 +296,30 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
             )
         } else {
             let (assembled, hint) = assemble_with_hint(&ctx, &input, auto_narrow_init)?;
+            // Edge #118 limits both drafts and formal submissions. Measure the
+            // final declaration, including any dependency binders, before reservation.
+            if input.verifier_channel == VerifierChannel::Pmev {
+                if assembled.signature.len() > MAX_PMEV_SIGNATURE_BYTES {
+                    return Err(DomainError::BadRequest(format!(
+                        "PMEV signature is {} bytes (maximum {MAX_PMEV_SIGNATURE_BYTES} bytes)",
+                        assembled.signature.len()
+                    )));
+                }
+                // Assembly checks spelling and combines the node, task and
+                // dependency lists. Edge bounds both the set and each name.
+                if assembled.allowed_imports.len() > 256 {
+                    return Err(DomainError::BadRequest(format!(
+                        "PMEV allowed_imports has {} modules (maximum 256)",
+                        assembled.allowed_imports.len()
+                    )));
+                }
+                if let Some(name) = assembled.allowed_imports.iter().find(|m| m.len() > 256) {
+                    return Err(DomainError::BadRequest(format!(
+                        "PMEV allowed_imports module is {} bytes (maximum 256 bytes)",
+                        name.len()
+                    )));
+                }
+            }
             let import_hint = hint.map(|h| json!(h));
             let effective_imports: Vec<String> =
                 assembled.effective_imports.iter().cloned().collect();
