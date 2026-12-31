@@ -1,8 +1,12 @@
 mod closure;
+mod fallback;
 
 use self::closure::{closure_client, poll_closure, setting, ClosureStatus};
+use self::fallback::{is_kernel_memory_rejection, should_promote_on_resource_deferral};
 use super::*;
-use crate::verifier::assembly::{assemble_closure, assemble_task, MERGED_PROOF_TOO_LARGE};
+use crate::verifier::assembly::{
+    assemble_closure, assemble_task, can_promote_single_file_assembly_error,
+};
 use pm_data::MergeTaskRepository;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -93,7 +97,7 @@ impl<R: MergeTaskRepository> ExternalVerifierBridge<R> {
         };
         let module = match assemble_task(&task) {
             Ok(module) => module,
-            Err(error) if error.to_string() == MERGED_PROOF_TOO_LARGE => {
+            Err(error) if can_promote_single_file_assembly_error(&task, &error) => {
                 let promoted = self
                     .repo
                     .promote_task_to_multi_file(&task.task_id, task.merge_version)
@@ -103,7 +107,8 @@ impl<R: MergeTaskRepository> ExternalVerifierBridge<R> {
                     task_id = %task.task_id,
                     merge_version = task.merge_version,
                     promoted,
-                    "whole-task assembled source exceeded 2 MiB; evaluated multi_file promotion"
+                    %error,
+                    "single-file merge assembly requires multi-file isolation; evaluated multi_file promotion"
                 );
                 return Ok(MergeSweep::Idle);
             }
@@ -304,6 +309,21 @@ impl<R: MergeTaskRepository> ExternalVerifierBridge<R> {
                 ref receipt_json,
                 ..
             }) if outcome == "failed" && class == "proof_rejected" => {
+                if is_kernel_memory_rejection(receipt_json) {
+                    let promoted = self
+                        .repo
+                        .promote_task_to_multi_file(&task.task_id, task.merge_version)
+                        .await
+                        .map_err(DataError::into_domain)?;
+                    tracing::info!(
+                        task_id = %task.task_id,
+                        request_id = %id,
+                        merge_version = task.merge_version,
+                        promoted,
+                        "single-file merge hit Lean kernel memory cap; evaluated multi_file promotion"
+                    );
+                    return Ok(MergeSweep::Idle);
+                }
                 let detail = receipt_json
                     .get("detail")
                     .and_then(serde_json::Value::as_str)
@@ -330,6 +350,24 @@ impl<R: MergeTaskRepository> ExternalVerifierBridge<R> {
                     } => (outcome, failure_class),
                     _ => ("exhausted".into(), None),
                 };
+                if should_promote_on_resource_deferral(failure_class.as_deref(), attempt) {
+                    let promoted = self
+                        .repo
+                        .promote_task_to_multi_file(&task.task_id, task.merge_version)
+                        .await
+                        .map_err(DataError::into_domain)?;
+                    tracing::info!(
+                        task_id = %task.task_id,
+                        request_id = %id,
+                        merge_version = task.merge_version,
+                        attempt,
+                        %outcome,
+                        ?failure_class,
+                        promoted,
+                        "single-file merge hit repeated resource/timeout limits; evaluated multi_file promotion"
+                    );
+                    return Ok(MergeSweep::Idle);
+                }
                 self.schedule_merge_retry(
                     &task.task_id,
                     &generation,

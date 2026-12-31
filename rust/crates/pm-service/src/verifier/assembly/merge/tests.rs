@@ -292,3 +292,66 @@ fn closure_protocol_preserves_parameterized_diamond_and_snapshot() {
     assert_ne!(changed.content_sha256, assembled.content_sha256);
     assert_eq!(doc["consumer"],"import PmClosureN4\ntheorem diamond : (∀ (n : Nat), (n = n)) := by\n  exact @PmClosureN4.closureResult\n");
 }
+
+#[test]
+fn single_file_assembly_respects_explicit_narrow_node_imports_and_inherits_fallbacks() {
+    let mut task = fixture();
+    task.imports = vec!["Mathlib".into()];
+    task.allowed_imports = vec!["Mathlib".into()];
+    task.nodes[0].imports = vec![
+        "Mathlib.Data.Nat.Sqrt".into(),
+        "Mathlib.Tactic.Linarith".into(),
+    ];
+
+    let narrow = assemble_task(&task).unwrap();
+    assert_eq!(
+        narrow.effective_imports,
+        BTreeSet::from([
+            "Mathlib.Data.Nat.Sqrt".into(),
+            "Mathlib.Tactic.Linarith".into(),
+        ])
+    );
+    assert!(!narrow.source.starts_with("import Mathlib\n"));
+    assert!(narrow.allowed_imports.contains("Mathlib"));
+
+    // Non-empty shared_prelude still pulls in task.imports, matching Shared.lean in multi_file.
+    task.shared_prelude = "def sharedConst : Nat := 1".into();
+    let with_shared = assemble_task(&task).unwrap();
+    assert!(with_shared.effective_imports.contains("Mathlib"));
+
+    // Any node with empty node.imports also falls back to task.imports.
+    task.shared_prelude.clear();
+    let mut child = task.nodes[0].clone();
+    child.id = "child".into();
+    child.root = false;
+    child.seq = 2;
+    child.imports.clear();
+    task.nodes[0].decomposed = true;
+    task.nodes[0].children.push("child".into());
+    task.nodes[0].body = Some("by exact @child".into());
+    task.nodes.push(child);
+    let inherited = assemble_task(&task).unwrap();
+    assert!(inherited.effective_imports.contains("Mathlib"));
+}
+
+#[test]
+fn can_promote_single_file_assembly_error_checks_full_multi_file_compatibility() {
+    let mut task = fixture();
+    task.nodes[0].helpers = "private theorem localFact : True := by trivial".into();
+    let err = assemble_task(&task).unwrap_err();
+    assert!(can_promote_single_file_assembly_error(&task, &err));
+
+    // Unscoped `set_option` is accepted inside a single-file node section,
+    // but rejected by `check_multi_file_fragment`; must not promote.
+    let mut child = task.nodes[0].clone();
+    child.id = "child".into();
+    child.root = false;
+    child.seq = 2;
+    child.helpers = "set_option maxHeartbeats 400000".into();
+    task.nodes[0].decomposed = true;
+    task.nodes[0].children.push("child".into());
+    task.nodes[0].body = Some("by exact @child".into());
+    task.nodes.push(child);
+    let err = assemble_task(&task).unwrap_err();
+    assert!(!can_promote_single_file_assembly_error(&task, &err));
+}

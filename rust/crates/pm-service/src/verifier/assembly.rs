@@ -33,7 +33,9 @@ use std::collections::BTreeSet;
 
 pub use glue::assemble_glue_obligation;
 pub use leaf::assemble_leaf_obligation;
-pub use merge::{assemble_closure, assemble_task, MERGED_PROOF_TOO_LARGE};
+pub use merge::{
+    assemble_closure, assemble_task, can_promote_single_file_assembly_error, MERGED_PROOF_TOO_LARGE,
+};
 pub use v4_glue::assemble_v4_glue_delivery;
 pub(super) use v4_leaf::assemble_frozen_leaf;
 pub use v4_leaf::assemble_v4_lean_delivery;

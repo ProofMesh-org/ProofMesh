@@ -1,10 +1,20 @@
 use super::*;
 
-pub fn assemble_task(task: &MergeTask) -> Result<AssembledLeanLeaf, DomainError> {
-    let order = ordered_nodes(task)?;
-    let mut imports = task.imports.clone();
-    for node in &order {
-        imports.extend(node.imports.iter().cloned());
+fn collect_effective_and_allowed_imports(
+    task: &MergeTask,
+    order: &[&MergeNode],
+) -> Result<(BTreeSet<String>, BTreeSet<String>), DomainError> {
+    let mut imports = if !task.shared_prelude.trim().is_empty() {
+        task.imports.clone()
+    } else {
+        Vec::new()
+    };
+    for node in order {
+        if node.imports.is_empty() {
+            imports.extend(task.imports.iter().cloned());
+        } else {
+            imports.extend(node.imports.iter().cloned());
+        }
     }
     let effective_imports = validate_module_names(&imports)?
         .into_iter()
@@ -17,6 +27,85 @@ pub fn assemble_task(task: &MergeTask) -> Result<AssembledLeanLeaf, DomainError>
         allowed_imports.insert("Mathlib".into());
     }
     validate_imports_against_allowlist(&effective_imports, &allowed_imports)?;
+    Ok((effective_imports, allowed_imports))
+}
+
+fn is_reserved_multi_file_import(name: &str) -> bool {
+    name == "ProofMeshTask" || name.starts_with("ProofMeshTask.")
+}
+
+/// Returns `true` when `assemble_task` failed either because the assembled
+/// single-file source exceeded 2 MiB (`MERGED_PROOF_TOO_LARGE`) or because a
+/// fragment hit a single-file-only scope guard (such as `private` declarations)
+/// while the entire task graph, imports, frozen contract, and node fragments
+/// remain valid for isolated multi-file Lake verification.
+pub fn can_promote_single_file_assembly_error(task: &MergeTask, error: &DomainError) -> bool {
+    if error.to_string() == MERGED_PROOF_TOO_LARGE {
+        return true;
+    }
+    let Ok(order) = ordered_nodes(task) else {
+        return false;
+    };
+    let Ok((effective_imports, _)) = collect_effective_and_allowed_imports(task, &order) else {
+        return false;
+    };
+    if task
+        .imports
+        .iter()
+        .chain(task.allowed_imports.iter())
+        .any(|m| is_reserved_multi_file_import(m))
+        || effective_imports
+            .iter()
+            .any(|m| is_reserved_multi_file_import(m))
+    {
+        return false;
+    }
+    if !task.shared_prelude.trim().is_empty()
+        && check_multi_file_fragment(&task.shared_prelude, "shared_prelude", true).is_err()
+    {
+        return false;
+    }
+    let Ok(frozen) = normalize_statement(&task.frozen_statement, "frozen statement") else {
+        return false;
+    };
+    if parse_theorem_statement(&frozen).is_none()
+        && !is_valid_lean_declaration_name(&task.module_name)
+    {
+        return false;
+    }
+    let mut saw_single_file_only_error = false;
+    if !task.shared_prelude.trim().is_empty()
+        && check_scoped_fragment(&task.shared_prelude, "shared_prelude", true).is_err()
+    {
+        saw_single_file_only_error = true;
+    }
+    for node in order {
+        let Some(body) = node.body.as_deref() else {
+            return false;
+        };
+        if check_multi_file_fragment(body, "proof", false).is_err()
+            || check_multi_file_fragment(&node.helpers, "helpers", true).is_err()
+        {
+            return false;
+        }
+        if check_scoped_fragment(body, "proof", false).is_err()
+            || check_scoped_fragment(&node.helpers, "helpers", true).is_err()
+        {
+            saw_single_file_only_error = true;
+        }
+        let Ok(statement) = normalize_statement(&node.statement, "statement") else {
+            return false;
+        };
+        if statement.starts_with("theorem ") && parse_theorem_statement(&statement).is_none() {
+            return false;
+        }
+    }
+    saw_single_file_only_error
+}
+
+pub fn assemble_task(task: &MergeTask) -> Result<AssembledLeanLeaf, DomainError> {
+    let order = ordered_nodes(task)?;
+    let (effective_imports, allowed_imports) = collect_effective_and_allowed_imports(task, &order)?;
     // Legacy helpers such as private theorems are valid in isolated Lake
     // modules. Measure the whole file before reporting a single-file-only
     // scope error, even when that helper occurs in the first dependency.

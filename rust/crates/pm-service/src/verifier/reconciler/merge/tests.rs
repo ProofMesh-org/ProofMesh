@@ -354,3 +354,6 @@ async fn deterministic_oversized_same_host_enqueue_promotes_to_multi_file() {
     assert!(repo.retries.lock().unwrap().is_empty());
     assert!(repo.task.lock().unwrap().is_none());
 }
+
+#[path = "fallback_tests.rs"]
+mod fallback_tests;
