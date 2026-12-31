@@ -6,6 +6,7 @@ import json
 import pathlib
 import tempfile
 import unittest
+from collections.abc import Callable
 from unittest.mock import Mock, patch
 
 if __package__:
@@ -155,6 +156,137 @@ class PoolRoutingTests(unittest.TestCase):
         self._replace_during_health_read(None)
         self.draft("20", self.primary)
         self.assertEqual(self.store._conn.execute("SELECT healthy FROM rollout_health").fetchone(), (0,))
+
+    def _during_twentieth(self, prefix: str, change: Callable[[], None]) -> None:
+        self.publish(self.stamp)
+        for i in range(1, 20):
+            self.draft(str(i), self.primary)
+        changed = False
+
+        def tick(sql: str) -> None:
+            nonlocal changed
+            if sql.startswith(prefix) and not changed:
+                change()
+                changed = True
+
+        self.store._conn.set_trace_callback(tick)
+        self.addCleanup(self.store._conn.set_trace_callback, None)
+        self.addCleanup(lambda: self.assertTrue(changed))
+
+    def _outage(self) -> None:
+        with patch.object(pool, "_fetch", side_effect=OSError("offline")):
+            self.reader.refresh()
+
+    def _assert_paused(self) -> None:
+        db = self.store._conn
+        self.assertEqual(db.execute("SELECT healthy FROM rollout_health").fetchone(), (0,))
+        self.assertIsNone(db.execute("SELECT 1 FROM rollout_stage").fetchone())
+        self.assertIsNone(db.execute("SELECT 1 FROM beta_routes WHERE lane='auto'").fetchone())
+
+    def test_expiry_during_stage_read_pauses_before_auto_send(self) -> None:
+        self._during_twentieth("SELECT cohort, stage", lambda: self.advance(10))
+        self.draft("20", self.primary)
+        self._assert_paused()
+
+    def test_outage_during_stage_read_requires_fresh_recovery(self) -> None:
+        self._during_twentieth("SELECT cohort, stage", self._outage)
+        self.draft("20", self.primary)
+        self._assert_paused()
+        for i, streak in enumerate((1, 2, 3), 1):
+            self.publish(self.stamp + i)
+            self.draft(f"restart-{i}", self.primary)
+            self.assertEqual(self.store._conn.execute(
+                "SELECT healthy FROM rollout_health"
+            ).fetchone(), (streak,))
+        self.assertEqual(self.store._conn.execute("SELECT offers FROM rollout_stage").fetchone(), (1,))
+
+    def test_outage_during_claim_insert_cannot_leave_an_auto_assignment(self) -> None:
+        self._during_twentieth("INSERT INTO beta_routes", self._outage)
+        self.draft("20", self.primary)
+        self._assert_paused()
+        self.publish(self.stamp + 1)
+        reply = self.app.handle("POST", fixtures.LEAN, fixtures._AUTH, fixtures._body("20"))
+        self.assertEqual(reply.status, 200)
+        self.assertEqual(self.send.call_count, 20)
+
+    def test_new_healthy_offer_at_final_read_counts_once(self) -> None:
+        self._during_twentieth("SELECT 1 FROM beta_routes WHERE lane='auto'",
+                               lambda: self.publish(self.stamp + 1))
+        self.draft("20", self.beta)
+        db = self.store._conn
+        self.assertEqual(db.execute("SELECT sample_ms, healthy FROM rollout_health").fetchone(),
+                         (self.stamp + 1, 3))
+        self.assertEqual(db.execute("SELECT offers FROM rollout_stage").fetchone(), (0,))
+
+    def test_changed_cohort_during_insert_starts_at_first_offer(self) -> None:
+        report = reports.sample(self.stamp + 1, name=self.app.config.pool_id)
+        report["pool_v2"]["cohort"] = "b" * 64
+        with patch.object(pool, "_fetch", return_value=report):
+            self._during_twentieth("INSERT INTO beta_routes", self.reader.refresh)
+            self.draft("20", self.primary)
+        self.assertEqual(self.store._conn.execute(
+            "SELECT cohort, offers FROM rollout_stage"
+        ).fetchone(), ("b" * 64, 1))
+
+    def test_lost_capacity_during_final_read_consumes_the_opportunity(self) -> None:
+        report = reports.sample(self.stamp + 1, name=self.app.config.pool_id)
+        v = report["pool_v2"]
+        v["shared_free"] = v["l1"]["free"] = v["formal_compute"]["free"] = 0
+        with patch.object(pool, "_fetch", return_value=report):
+            self._during_twentieth("SELECT 1 FROM beta_routes WHERE lane='auto'", self.reader.refresh)
+            self.draft("20", self.primary)
+        self.assertEqual(self.store._conn.execute("SELECT offers FROM rollout_stage").fetchone(), (0,))
+        self.publish(self.stamp + 2)
+        self.draft("21", self.primary)
+
+    def test_expired_pressure_during_insert_allows_neither_backend(self) -> None:
+        self.app.rollout.pressure.window = (self.clock.monotonic() + 1, 0, 1000)
+        self._during_twentieth("INSERT INTO beta_routes", lambda: self.advance(1))
+        reply = self.app.handle("POST", fixtures.LEAN, fixtures._AUTH, fixtures._body("20"))
+        self.assertEqual(reply.status, 503)
+        self.assertIs(json.loads(reply.body)["uncommitted"], True)
+        self.assertEqual(self.send.call_count, 19)
+        self._assert_paused()
+
+    def test_repeated_refresh_bounds_reselection_without_resetting_health(self) -> None:
+        self.publish(self.stamp)
+        for i in range(1, 20):
+            self.draft(str(i), self.primary)
+        inserts = 0
+
+        def tick(sql: str) -> None:
+            nonlocal inserts
+            if sql.startswith("INSERT INTO beta_routes"):
+                inserts += 1
+                if inserts <= 4:
+                    self.publish(self.stamp + inserts)
+
+        db = self.store._conn
+        db.set_trace_callback(tick)
+        self.addCleanup(db.set_trace_callback, None)
+        self.draft("20", self.primary)
+        self.assertEqual(inserts, 3)
+        self.assertEqual(db.execute("SELECT healthy FROM rollout_health").fetchone(), (3,))
+        self.assertEqual(db.execute("SELECT offers FROM rollout_stage").fetchone(), (0,))
+        self.assertEqual(db.execute("SELECT lane FROM beta_routes WHERE request_id='20'").fetchone(),
+                         ("baseline",))
+
+    def test_identical_refresh_at_insert_and_outage_after_commit_never_resend(self) -> None:
+        self._during_twentieth("INSERT INTO beta_routes", lambda: self.publish(self.stamp))
+
+        def after_commit(**kwargs):
+            self.assertFalse(self.store._conn.in_transaction)
+            self._outage()
+            return fixtures._ack(**kwargs)
+
+        self.send.side_effect = after_commit
+        self.draft("20", self.beta)
+        reply = self.app.handle("POST", fixtures.LEAN, fixtures._AUTH, fixtures._body("20"))
+        self.assertEqual(reply.status, 200)
+        self.assertEqual(self.send.call_count, 20)
+        self.assertEqual(self.store._conn.execute(
+            "SELECT lane, phase FROM beta_routes WHERE request_id='20'"
+        ).fetchone(), ("auto", "accepted"))
 
     def test_formal_wait_requires_newer_raw_stamp_even_with_clock_skew(self) -> None:
         self.publish(self.stamp, empty=True)

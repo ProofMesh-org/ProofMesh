@@ -78,16 +78,19 @@ class Rollout:
         return (recent < self.config.primary_drafts_per_minute
                 and active < self.config.primary_max_drafts)
 
+    def offer_is_current(self, sample: dict[str, Any] | None, now: float) -> bool:
+        return (
+            sample is not None and sample.get("pool_id") == self.pool_id
+            and self.pressure.window[0] > time.monotonic()
+            and self.config.offer_is_current(sample, now)
+        )
+
     def _healthy(
         self, db: sqlite3.Connection, sample: dict[str, Any] | None, now: float,
         row: tuple[int, int] | None,
     ) -> bool:
         last, streak = row or (0, 3)
-        valid = (
-            sample is not None and sample.get("pool_id") == self.pool_id
-            and self.config.offer_is_current(sample, now)
-            and self.pressure.window[0] > time.monotonic()
-        )
+        valid = self.offer_is_current(sample, now)
         if valid and sample["as_of_ms"] < last:
             # An older reader must neither count as recovery nor move the
             # recovery watermark forward while waiting for the next sample.
@@ -203,4 +206,6 @@ class Rollout:
                AND terminal IS NULL AND phase='pending' LIMIT 1""",
             (self.pool_id,),
         ).fetchone()
+        # Provisional only. RouteStore rechecks the offer after its final
+        # INSERT, before committing any send right or rollout counters.
         return "auto" if not pending and active < (1, 2, 4)[stage] else "baseline"

@@ -245,6 +245,10 @@ def _envelope_hash(request: dict[str, Any]) -> str:
     return hashlib.sha256(encoded.encode()).hexdigest()
 
 
+class _AutoOfferChanged(Exception):
+    """Discard this uncommitted choice and its provisional counters."""
+
+
 class RouteStore:
     """One durable send claim per request ID across threads and local processes."""
 
@@ -493,6 +497,7 @@ class RouteStore:
         self, request_id: str, binding: str, request: dict[str, Any],
         select_backend: Callable[[sqlite3.Connection, float], tuple[Route, str | None]],
         *, wait_token: bytes | None = None, wait_deadline: float | None = None,
+        auto_current: Callable[[], bool] | None = None,
     ) -> tuple[Route, bool]:
         """Claim one send or one pre-send wait. Only pending authorizes I/O."""
         envelope = _envelope_hash(request)
@@ -554,6 +559,10 @@ class RouteStore:
                  route.pool_id, envelope, lane,
                  environment if isinstance(environment, str) else None, primary_at),
             )
+            # Include time spent in stage/limit queries and the INSERT. The
+            # connection context rolls back the entire choice before retry.
+            if lane == "auto" and (auto_current is None or not auto_current()):
+                raise _AutoOfferChanged
             return route, route.phase in ("waiting", "pending")
 
     def resolve_wait(
@@ -1288,9 +1297,25 @@ class PmevGrayRouterApp:
                 wait_token = os.urandom(16)
                 wait_deadline = min(started + self.config.public_l1_wait_ms / 1000, send_deadline)
 
+        last_read = 0.0
+
         def read_offer() -> tuple[dict[str, Any] | None, float]:
+            nonlocal sample, last_read
+            sample = self.pools.snapshot(pool) if self.pools else None
+            checked_at = time.time()
+            if checked_at < last_read:
+                sample = None
+            last_read = max(last_read, checked_at)
+            return sample, last_read
+
+        def auto_current() -> bool:
+            # Cache only. An identical refresh is usable if the new generation
+            # itself still satisfies all local deadlines.
+            assert self.rollout is not None
             current = self.pools.snapshot(pool) if self.pools else None
-            return current, time.time()
+            checked_at = time.time()
+            return (checked_at >= last_read and current == sample
+                    and self.rollout.offer_is_current(current, checked_at))
 
         def select_backend(db: sqlite3.Connection, now: float) -> tuple[Route, str | None]:
             nonlocal eligible, sample
@@ -1331,6 +1356,10 @@ class PmevGrayRouterApp:
                         choice = self.rollout.choose(db, now, request["environment_id"], read_offer)
                         if choice is not None:
                             lane, owner_pool = choice, pool
+                    if lane == "auto" and retries >= 2:
+                        # Continuous changes consume one opportunity, never
+                        # spin, and still respect primary capacity.
+                        lane = "baseline"
                     if lane == "auto":
                         backend = BACKEND_BETA_LEAN
                     elif not self.rollout.primary_room(db, now):
@@ -1338,10 +1367,16 @@ class PmevGrayRouterApp:
             origin = self._upstream_base_url(backend)
             return Route(backend, binding, phase, origin, owner_pool), lane
 
-        route, claimed = self.store.claim(
-            request_id, binding, request, select_backend,
-            wait_token=wait_token, wait_deadline=wait_deadline,
-        )
+        retries = 0
+        while True:
+            try:
+                route, claimed = self.store.claim(
+                    request_id, binding, request, select_backend,
+                    wait_token=wait_token, wait_deadline=wait_deadline, auto_current=auto_current,
+                )
+                break
+            except _AutoOfferChanged:
+                retries += 1
         if claimed and route.phase == "waiting":
             assert wait_token is not None and wait_deadline is not None and sample
             owner = route
