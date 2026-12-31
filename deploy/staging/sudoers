@@ -1,0 +1,2 @@
+Defaults:proofmesh-deploy env_keep += "SSH_ORIGINAL_COMMAND"
+proofmesh-deploy ALL=(root) NOPASSWD: /opt/proofmesh-staging/receive.py host, /opt/proofmesh-staging/receive.py verifier, /opt/proofmesh-staging/receive.py web

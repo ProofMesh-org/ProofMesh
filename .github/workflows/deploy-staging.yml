@@ -8,7 +8,7 @@ on:
     paths:
       - '.github/workflows/deploy-staging.yml'
       - '.github/workflows/build-host.yml'
-      - 'deploy/proofmesh-host-deploy.sh'
+      - 'deploy/staging/**'
       - 'scripts/staging_smoke.sh'
       - 'scripts/validate_staging_origin.sh'
   workflow_dispatch:
@@ -50,6 +50,12 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
+      - name: Test staging Compose receiver
+        run: |
+          sh -n deploy/staging/dispatch
+          python -B deploy/staging/test_receive.py
+          HOST_IMAGE=local/host VERIFIER_IMAGE=local/verifier WEB_IMAGE=local/web \
+            docker compose -f deploy/staging/compose.yaml config --no-env-resolution --quiet
       - name: Install runtime dependencies
         run: |
           ldconfig -p | grep -q libpq || (sudo apt-get update && sudo apt-get install -y --no-install-recommends libpq5)
@@ -150,7 +156,7 @@ jobs:
               -o Compression=no \
               -p "$port" \
               "${user}@${host}" \
-              "${GITHUB_SHA}" < "$archive"; then
+              "compose-v1 host ${GITHUB_SHA}" < "$archive"; then
               elapsed="$(( $(date +%s) - start_ts ))"
               printf 'SSH deploy succeeded on attempt %d/%d in %ds (%s bytes)\n' \
                 "$attempt" "$max_attempts" "$elapsed" "$archive_bytes"
