@@ -12,11 +12,12 @@ import tarfile
 import tempfile
 
 BASE = Path(__file__).resolve().parent
-SERVICES = ("host", "verifier", "web", "adapter")
+SERVICES = ("host", "verifier", "web", "adapter", "gemini")
 UNITS = {"host": "pm-host.service", "verifier": "pm-verifier-server.service",
          "adapter": "pm-goldbach-adapter.service"}
 COMPOSE = ["docker", "compose", "--project-directory", str(BASE), "-f", str(BASE / "compose.yaml")]
 FILES = {
+    "gemini": {"gateway.mjs", "smoke.mjs", "node_modules/@node-oauth/oauth2-server/package.json"},
     "adapter": {"bin/pm-goldbach-adapter", "bin/pm-goldbach-adapter.sha256"},
     "host": {"bin/pm-host", "bin/pm-host.sha256", "worker/pm-worker",
              "worker/pm-worker.sha256", "worker/worker-bundle.json"},
@@ -43,7 +44,10 @@ def unpack(stream, dest, service, sha):
             if not item.isfile() or path in seen or item.size < 0:
                 raise ValueError("expected unique regular files")
             seen.add(path)
-            if service != "web" and str(path) not in required:
+            if service == "gemini":
+                if str(path) not in required and path.parts[:1] != ("node_modules",):
+                    raise ValueError("unexpected gateway file")
+            elif service != "web" and str(path) not in required:
                 continue
             target = dest / path
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -70,7 +74,7 @@ def unpack(stream, dest, service, sha):
             if digest != (dest / name).read_text().split()[0]:
                 raise ValueError("release checksum mismatch")
             binary.chmod(0o755)
-    if service == "adapter":
+    if service in ("adapter", "gemini"):
         return
     if service == "host":
         (dest / "worker").rename(dest / "bundle")
@@ -86,20 +90,34 @@ def unpack(stream, dest, service, sha):
 
 def deploy(service, sha, bootstrap=False):
     key = service.upper() + "_IMAGE"
-    state = BASE / ".env"
+    # Keep gateway secrets, image state and Compose lifecycle out of the Host project.
+    project = BASE / "gemini" if service == "gemini" else BASE
+    compose = COMPOSE
+    if service == "gemini":
+        compose = ["docker", "compose", "--env-file", str(project / ".env"), "-f", str(project / "compose.yaml")]
+    state = project / ".env"
     images = dict(line.split("=", 1) for line in state.read_text().splitlines())
     old = images[key]
     tag = f"pm-staging/{service}:{sha}-{os.urandom(4).hex()}"
     with tempfile.TemporaryDirectory(dir=BASE) as tmp:
         root = Path(tmp) / "rootfs"
-        dest = root / {"web": "site", "host": "opt/proofmesh", "adapter": "opt/proofmesh",
+        dest = root / {"gemini": "srv/gemini", "web": "site", "host": "opt/proofmesh", "adapter": "opt/proofmesh",
                        "verifier": "opt/proofmesh-verifier"}[service]
         dest.mkdir(parents=True)
         unpack(sys.stdin.buffer, dest, service, sha)
         if service == "web":
             shutil.copyfile(BASE / "nginx.conf", root / "site-nginx.conf")
         recipe = "Dockerfile.adapter" if service == "adapter" else "Dockerfile"
-        run("docker", "build", "--quiet", "--network=none", "-f", BASE / recipe, "-t", tag, tmp)
+        if service == "gemini":
+            # A new Host commit alone must not reset in-memory OAuth grants.
+            digest = hashlib.sha256((project / recipe).read_bytes())
+            for file in sorted(dest.rglob("*")):
+                if file.is_file():
+                    digest.update(file.relative_to(dest).as_posix().encode() + b"\0")
+                    digest.update(hashlib.sha256(file.read_bytes()).digest())
+            tag = f"pm-staging/gemini:{digest.hexdigest()}"
+        if tag != old:
+            run("docker", "build", "--quiet", "--network=none", "-f", project / recipe, "-t", tag, tmp)
     env = dict(os.environ, **{key: tag})
     if service == "host":
         run("docker", "run", "--rm", "--network=none", "--read-only", "--cap-drop=ALL",
@@ -111,7 +129,7 @@ def deploy(service, sha, bootstrap=False):
             "import urllib.request as u; u.urlopen('http://127.0.0.1:18799/health',timeout=3).read()")
     if bootstrap and service in UNITS:
         run("systemctl", "stop", UNITS[service])
-    up = [*COMPOSE, "up", "-d", "--no-deps", "--wait", "--wait-timeout", "100", service]
+    up = [*compose, "up", "-d", "--no-deps", "--wait", "--wait-timeout", "100", service]
     try:
         run(*up, env=env)
         if service == "web":
@@ -119,24 +137,25 @@ def deploy(service, sha, bootstrap=False):
             if version.strip().decode() != sha:
                 raise ValueError("release mismatch")
         images[key] = tag
-        pending = BASE / ".env.next"
+        pending = project / ".env.next"
         pending.write_text("".join(f"{k}={v}\n" for k, v in images.items()))
         pending.replace(state)
     except BaseException:
         if bootstrap:
-            run(*COMPOSE, "rm", "-sf", service, env=env)
+            run(*compose, "rm", "-sf", service, env=env)
             if service in UNITS:
                 run("systemctl", "start", UNITS[service])
         else:
             run(*up)
         raise
     print(f"compose-v1 {service} {sha} healthy", flush=True)
-    if not bootstrap:
-        (BASE / (service + ".previous")).write_text(old + "\n")
+    if not bootstrap and old != tag:
+        (project / (service + ".previous")).write_text(old + "\n")
         tags = subprocess.check_output(["docker", "image", "ls", "--format", "{{.Repository}}:{{.Tag}}",
                                         "pm-staging/" + service], text=True).splitlines()
+        pattern = r"[a-f0-9]{64}" if service == "gemini" else r"[a-f0-9]{40}-[a-f0-9]{8}"
         for stale in tags[5:]:
-            if stale not in (old, tag) and re.fullmatch(r"pm-staging/" + service + r":[a-f0-9]{40}-[a-f0-9]{8}", stale):
+            if stale not in (old, tag) and re.fullmatch(r"pm-staging/" + service + ":" + pattern, stale):
                 subprocess.run(["docker", "image", "rm", stale], check=False)
 
 

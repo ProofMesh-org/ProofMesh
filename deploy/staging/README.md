@@ -52,3 +52,24 @@ and back up the entire state directory first. A downgrade across this migration
 requires restoring matching state. Container health checks do not prove roster
 access. Check adapter logs and pending roster batches separately. Do not promote
 the ordinary project token to administrator to resolve a roster failure.
+
+## Optional Gemini gateway
+
+Use a **separate** restricted staging key with forced command
+`/usr/local/bin/proofmesh-gemini-deploy` (symlink to the reviewed dispatch).
+Install the Gemini sudoers rule and receiver together. The key accepts only
+Gemini releases. Keep existing service keys and Nginx routes unchanged.
+Install the reviewed `deploy/gemini-staging/{Dockerfile,compose.yaml}` from
+the Engine gateway PR under `/opt/proofmesh-staging/gemini/`, root-owned.
+Follow that directory's README for the local .env, gateway.env and secrets.
+The shared lock protects this separate Compose project. The gateway tag
+hashes the installed Dockerfile and unpacked runtime so unrelated Host commits
+leave in-memory grants intact. The previous tag is in gemini/gemini.previous.
+
+After draining the legacy unit, an operator can bootstrap from a verified
+dev artifact under /opt/proofmesh-staging with
+`SSH_ORIGINAL_COMMAND="compose-v1 gemini $SHA" ./receive.py gemini --bootstrap < "$ARCHIVE"`.
+The operator handles stopping and restoring the legacy unit. Enable the workflow
+only after public discovery and the anonymous MCP challenge pass. For an image
+rollback under .lock, restore GEMINI_IMAGE in gemini/.env from gemini.previous
+and run `docker compose --env-file gemini/.env -f gemini/compose.yaml up -d --no-deps --wait gemini`.

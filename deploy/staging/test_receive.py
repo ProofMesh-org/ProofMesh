@@ -54,6 +54,14 @@ class ReleaseTests(unittest.TestCase):
         self.assertFalse((self.dest / "goldbach-staging-cli").exists())
         self.assertFalse((self.dest / "pm-verifier-server.release").exists())
 
+    def test_gateway_accepts_runtime_only(self):
+        files = {path: b"test" for path in receive.FILES["gemini"]}
+        files["node_modules/example/index.js"] = b"test"
+        receive.unpack(archive(files), self.dest, "gemini", "a" * 40)
+        self.assertTrue((self.dest / "node_modules/example/index.js").is_file())
+        with self.assertRaisesRegex(ValueError, "unexpected gateway file"):
+            receive.unpack(archive({"Dockerfile": b"FROM scratch"}), self.dest, "gemini", "a" * 40)
+
     def test_web(self):
         files = {"index.html": b'<div id="root"></div>"/assets/index-X.js" "/assets/index-Y.css"',
                  "bootstrap.js": b"", "assets/index-X.js": b"", "assets/index-Y.css": b""}
