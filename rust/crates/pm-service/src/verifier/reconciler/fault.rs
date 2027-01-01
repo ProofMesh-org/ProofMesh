@@ -123,7 +123,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
     }
 }
 
-fn is_formal_pilot(job: &ExternalVerificationJobRecord) -> bool {
+pub(super) fn is_formal_pilot(job: &ExternalVerificationJobRecord) -> bool {
     job.operation == "submit_proof"
         && serde_json::from_str::<VerifierRequestEnvelope>(&job.verifier_request_json).is_ok_and(
             |request| {

@@ -93,6 +93,42 @@ fn formal_compute_requires_explicit_opt_in_and_complete_policy() {
         .is_some());
 }
 
+#[test]
+fn formal_compute_signature_limit_requires_an_exact_supported_size() {
+    const KEY: &str = "PMEV_FORMAL_SIGNATURE_MAX_BYTES";
+    let parse = |limit: Option<&str>| {
+        let mut values = settings("postgres://localhost/unused", "pm_example");
+        if let Some(value) = limit {
+            values.push((KEY, value));
+        }
+        HostConfig::from_lookup(lookup(&values))
+    };
+    for (limit, expected) in [
+        (None, 16_384),
+        (Some("16384"), 16_384),
+        (Some("65536"), 65_536),
+    ] {
+        let config = parse(limit).unwrap().formal_compute.unwrap();
+        assert_eq!(config.signature_max_bytes, expected);
+    }
+    for invalid in [
+        "", "0", "16383", "16385", "32768", "65537", "065536", "+65536", " 65536", "65536 ",
+    ] {
+        assert!(
+            matches!(parse(Some(invalid)), Err(err) if err.contains(KEY)),
+            "{invalid:?}"
+        );
+    }
+
+    let mut off = settings("postgres://localhost/unused", "pm_example");
+    off.retain(|(key, _)| *key != "PM_VERIFY_FORMAL_COMPUTE");
+    off.push((KEY, "invalid"));
+    assert!(HostConfig::from_lookup(lookup(&off))
+        .unwrap()
+        .formal_compute
+        .is_none());
+}
+
 #[tokio::test]
 async fn formal_compute_callbacks_pg16() {
     with_schema(run).await;

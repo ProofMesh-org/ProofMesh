@@ -683,6 +683,7 @@ async fn pmev_signature_rig() -> Option<(BridgeRig, Value, Arc<LeanImportMetrics
     let mut rig = rig().await?;
     let pilot = pm_service::formal_compute::FormalComputeConfig {
         project_id: "t-sig".into(),
+        signature_max_bytes: pm_domain::MAX_PMEV_SIGNATURE_BYTES,
         center_id: "fixture-center".into(),
         worker_id: "fixture-signer".into(),
         reviewer_member: "Reviewer".into(),
@@ -817,6 +818,12 @@ async fn pmev_signature_rejection_never_reserves_and_allows_immediate_primary_re
                 panic!("unexpected {operation} error for {bytes} bytes: {err:?}");
             };
             assert_pmev_signature_rejection(&message, bytes);
+            let expected = if operation == "submit_proof" {
+                format!("PMEV_SIGNATURE_TOO_LARGE: signature_bytes={bytes}, limit_bytes=16384")
+            } else {
+                format!("PMEV signature is {bytes} bytes (maximum 16384 bytes)")
+            };
+            assert_eq!(message, expected);
         }
         if bytes == 17_569 {
             let mut tool_args = args.clone();

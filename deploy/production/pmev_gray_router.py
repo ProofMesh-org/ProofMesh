@@ -59,6 +59,7 @@ PMEV_SINGLE_FILE_SOURCE_LIMIT: int = 8 * 1024 * 1024
 PMEV_LEAN_BODY_LIMIT: int = 12 * 1024 * 1024
 PMEV_DAG_BODY_LIMIT: int = 24 * 1024 * 1024
 PMEV_SIGNATURE_LIMIT: int = 16_384  # Edge #118, per declaration in UTF-8 bytes
+FORMAL_SIGNATURE_LIMITS = (PMEV_SIGNATURE_LIMIT, 65_536)
 PMEV_ADMISSION_BODY_LIMIT: int = 2_621_440  # Edge #118 /v1/admit-lean
 DEFAULT_RETENTION_SECS: float = 14.0 * 86400.0
 VERIFIER_CHANNEL_HEADER: str = "x-proofmesh-verifier-channel"
@@ -195,6 +196,7 @@ class RouterConfig:
     primary_drafts_per_minute: int = 0
     primary_queue_stop: int = 0
     public_l1_wait_ms: int = 0
+    formal_signature_max_bytes: int = PMEV_SIGNATURE_LIMIT
     _targets: tuple[Target, ...] = dataclasses.field(init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -223,6 +225,11 @@ class RouterConfig:
             raise ValueError("invalid PMEV pool ID")
         if type(self.public_l1_wait_ms) is not int or not 0 <= self.public_l1_wait_ms <= 3000:
             raise ValueError("ROUTER_PUBLIC_L1_WAIT_MS must be an integer from 0 to 3000")
+        if (
+            type(self.formal_signature_max_bytes) is not int
+            or self.formal_signature_max_bytes not in FORMAL_SIGNATURE_LIMITS
+        ):
+            raise ValueError("PMEV_FORMAL_SIGNATURE_MAX_BYTES must be 16384 or 65536")
 
         seen = set(active)
         if not isinstance(self.status_targets, tuple):
@@ -289,6 +296,12 @@ class RouterConfig:
         timeout = float(
             _env_first("ROUTER_FORWARD_TIMEOUT_SECS", default=str(FORWARD_TIMEOUT_SECS))
         )
+        # An explicit capability must match exactly, including whitespace.
+        signature_limit = os.environ.get(
+            "PMEV_FORMAL_SIGNATURE_MAX_BYTES", str(PMEV_SIGNATURE_LIMIT)
+        )
+        if signature_limit not in map(str, FORMAL_SIGNATURE_LIMITS):
+            raise ValueError("PMEV_FORMAL_SIGNATURE_MAX_BYTES must be 16384 or 65536")
         retention_days_raw = _env_first("ROUTER_RETENTION_DAYS")
         if retention_days_raw:
             retention_secs = float(retention_days_raw) * 86400.0
@@ -323,6 +336,7 @@ class RouterConfig:
             primary_drafts_per_minute=int(_env_first("ROUTER_PRIMARY_DRAFTS_PER_MINUTE", default="0")),
             primary_queue_stop=int(_env_first("ROUTER_PRIMARY_QUEUE_STOP", default="0")),
             public_l1_wait_ms=int(_env_first("ROUTER_PUBLIC_L1_WAIT_MS", default="0")),
+            formal_signature_max_bytes=int(signature_limit),
         )
 
 
@@ -1653,6 +1667,7 @@ class PmevGrayRouterApp:
         send_allowed = not self._missing_credential(backend, incoming_auth)
         pool = config.pool_id
         local_rejection = None
+        longest_signature_bytes = 0
 
         started = time.monotonic() if trial and config.public_l1_wait_ms else None
         wall_started = time.time() if started is not None else None
@@ -1667,6 +1682,7 @@ class PmevGrayRouterApp:
             current = self.config
             return bool(
                 current.public_l1 and (started is None or current.public_l1_wait_ms)
+                and longest_signature_bytes <= current.formal_signature_max_bytes
                 and current.pool_id == pool
                 and current.target(BACKEND_BETA_LEAN) == config.target(BACKEND_BETA_LEAN)
                 and current.inbound_submit_token == config.inbound_submit_token
@@ -1679,15 +1695,8 @@ class PmevGrayRouterApp:
 
         def trial_phase(now: float) -> str:
             nonlocal first_ms
-            env = request.get("environment_id")
             if not (
-                config.public_l1 and explicit and lean and send_allowed
-                and re.fullmatch(r"pmformal-[0-9a-f]{64}", request_id)
-                and request.get("capability") == "lean4:l1"
-                and parsed.get("allow_sorry", False) is False
-                and _is_small_l1(parsed)
-                and (started is None or (isinstance(env, str) and env.strip()))
-                and (wall_started is None or wall_started <= now)
+                (wall_started is None or wall_started <= now)
                 and self.pools and pool and self.pools.has_origin(pool, config.beta_url)
             ):
                 return "unsent"
@@ -1710,7 +1719,17 @@ class PmevGrayRouterApp:
         ) -> tuple[Target, str, str | None, str | None]:
             # Only a new ID reaches this callback, under the claim write lock.
             # A preflight error cannot reclassify a prior send, even after a restart.
-            nonlocal local_rejection
+            nonlocal local_rejection, longest_signature_bytes
+            env = request.get("environment_id")
+            valid_env = trial and isinstance(env, str) and bool(env.strip())
+            trial_shape = (
+                trial and config.public_l1 and explicit and lean and send_allowed
+                and re.fullmatch(r"pmformal-[0-9a-f]{64}", request_id)
+                and request.get("capability") == "lean4:l1"
+                and parsed.get("allow_sorry", False) is False
+                and _is_small_l1(parsed)
+                and (started is None or valid_env)
+            )
             if explicit and lean:
                 signatures = parsed.get("signatures")
                 imports = parsed.get("allowed_imports")
@@ -1719,23 +1738,44 @@ class PmevGrayRouterApp:
                     or any(not isinstance(s, str) or not s.strip() or "\0" in s for s in signatures)
                 ):
                     local_rejection = "PMEV L1 requires nonblank signatures without NUL"
-                elif isinstance(signatures, list) and any(
-                    isinstance(sig, str) and len(sig.encode("utf-8")) > PMEV_SIGNATURE_LIMIT
-                    for sig in signatures
-                ):
-                    local_rejection = f"PMEV signature exceeds {PMEV_SIGNATURE_LIMIT} UTF-8 bytes"
-                elif isinstance(signatures, list) and len(signatures) > 128:
-                    local_rejection = "PMEV accepts at most 128 signatures"
-                elif isinstance(imports, list) and (
-                    any(not isinstance(m, str) or len(m.encode("utf-8")) > 256 for m in imports)
-                    or len(set(imports)) > 256
-                ):
-                    local_rejection = "PMEV allowed_imports exceeds 256 modules or 256 bytes per name"
-                elif trial and len(body) > PMEV_ADMISSION_BODY_LIMIT:
-                    local_rejection = f"PMEV admission body exceeds {PMEV_ADMISSION_BODY_LIMIT} bytes"
+                elif isinstance(signatures, list):
+                    limit = PMEV_SIGNATURE_LIMIT
+                    if (
+                        trial_shape and valid_env and request.get("bench_id") == "lean4-proof"
+                        and len(signatures) == 1
+                    ):
+                        # A change while acquiring the lock can only narrow the limit.
+                        limit = min(
+                            config.formal_signature_max_bytes, self.config.formal_signature_max_bytes,
+                        )
+                    longest_signature_bytes = max(
+                        (len(s.encode("utf-8")) for s in signatures if isinstance(s, str)),
+                        default=0,
+                    )
+                    if longest_signature_bytes > limit:
+                        local_rejection = f"PMEV signature exceeds {limit} UTF-8 bytes"
+                    elif len(signatures) > 128:
+                        local_rejection = "PMEV accepts at most 128 signatures"
+                if not local_rejection:
+                    if (
+                        longest_signature_bytes > PMEV_SIGNATURE_LIMIT
+                        and imports is not None and not isinstance(imports, list)
+                    ):
+                        local_rejection = "PMEV allowed_imports must be a list or null"
+                    elif isinstance(imports, list) and (
+                        any(not isinstance(m, str) or len(m.encode("utf-8")) > 256 for m in imports)
+                        or len(set(imports)) > 256
+                    ):
+                        local_rejection = (
+                            "PMEV allowed_imports exceeds 256 modules or 256 bytes per name"
+                        )
+                    elif trial and len(body) > PMEV_ADMISSION_BODY_LIMIT:
+                        local_rejection = (
+                            f"PMEV admission body exceeds {PMEV_ADMISSION_BODY_LIMIT} bytes"
+                        )
 
             if trial:
-                phase = "unsent" if local_rejection else trial_phase(now)
+                phase = trial_phase(now) if trial_shape and not local_rejection else "unsent"
                 return config.target(BACKEND_BETA_LEAN), phase, pool or None, "trial"
             if explicit:
                 phase = "unsent" if local_rejection else "pending"

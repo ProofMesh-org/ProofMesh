@@ -1,15 +1,19 @@
 use super::*;
+use crate::formal_compute::FormalComputeConfig;
+use crate::verifier::TrustedVerifierConfig;
 
-#[tokio::test]
-async fn formal_dispatch_persists_binding_and_missing_decision_defers_both_verdicts() {
-    let pilot = crate::formal_compute::FormalComputeConfig {
+mod signature;
+
+fn formal_configs(signature_max_bytes: usize) -> (FormalComputeConfig, TrustedVerifierConfig) {
+    let pilot = FormalComputeConfig {
         project_id: "t-1".into(),
+        signature_max_bytes,
         center_id: "center".into(),
         worker_id: "canonical".into(),
         reviewer_member: "Reviewer".into(),
         reviewer_worker: "draft-123456789abc".into(),
     };
-    let trusted = crate::verifier::TrustedVerifierConfig {
+    let trusted = TrustedVerifierConfig {
         url: "http://127.0.0.1:8791".into(),
         submit_token: "fixture-submit-token-00000000000000".into(),
         receipt_key: "fixture-primary-receipt-key-00000000".into(),
@@ -21,23 +25,154 @@ async fn formal_dispatch_persists_binding_and_missing_decision_defers_both_verdi
         required_modules: Default::default(),
         same_host_plans: None,
     };
-    for (enabled, channel, marked) in [
-        (false, VerifierChannel::Pmev, false),
-        (true, VerifierChannel::Default, false),
-        (true, VerifierChannel::Pmev, true),
-    ] {
-        let repo = MemRepo::default();
-        repo.0.lock().unwrap().leaf = Some(sample_leaf());
-        let api = FakeApi::new(
-            true,
-            Ok(TrustedJobStatus::Pending {
-                state: "queued".into(),
-            }),
+    (pilot, trusted)
+}
+
+fn formal_fixture(signature_bytes: usize) -> (MemRepo, Arc<FakeApi>) {
+    // Assembly adds the declaration prefix. A three-byte ≤ distinguishes bytes from characters.
+    let padding = " ".repeat(signature_bytes - "theorem goal : 2 ≤ 4".len());
+    let mut leaf = sample_leaf();
+    leaf.statement = format!("2 ≤ {padding}4");
+    let repo = MemRepo::default();
+    repo.0.lock().unwrap().leaf = Some(leaf);
+    let api = FakeApi::new(
+        true,
+        Ok(TrustedJobStatus::Pending {
+            state: "queued".into(),
+        }),
+    );
+    (repo, api)
+}
+
+#[tokio::test]
+async fn formal_signature_limit_checks_outbound_utf8_bytes_before_reservation() {
+    for limit in [16_384, 65_536] {
+        let (pilot, trusted) = formal_configs(limit);
+        for bytes in [limit, limit + 1] {
+            let (repo, api) = formal_fixture(bytes);
+            let bridge = ExternalVerifierBridge::new(repo.clone(), api.clone())
+                .with_formal_compute(Some(&pilot), Some(&trusted))
+                .unwrap();
+            let mut input = sample_dispatch("submit_proof", Some("sub"), &"a".repeat(64));
+            input.verifier_channel = VerifierChannel::Pmev;
+            let result = bridge.dispatch_mcp_proof(input).await;
+            let state = repo.0.lock().unwrap();
+            assert!(state.aborted_jobs.is_empty());
+            if bytes == limit {
+                let job = result.unwrap();
+                let sent = api.enqueued_payloads.lock().unwrap();
+                assert_eq!(sent.len(), 1);
+                assert_eq!(sent[0].signatures[0].len(), limit);
+                assert!(sent[0].request.request_id.starts_with("pmformal-"));
+                assert!(state.jobs[&job.job_id].pending);
+            } else {
+                let expected = format!(
+                    "PMEV_SIGNATURE_TOO_LARGE: signature_bytes={bytes}, limit_bytes={limit}"
+                );
+                assert!(matches!(result, Err(DomainError::BadRequest(msg)) if msg == expected));
+                assert!(state.jobs.is_empty());
+                assert!(api.trusted_enqueues.lock().unwrap().is_empty());
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn formal_limit_rollback_replays_large_jobs_even_after_an_initial_lookup_miss() {
+    for (sub, verifying) in [(Some("sub"), false), (Some("sub"), true), (None, false)] {
+        let (repo, api) = formal_fixture(16_385);
+        let bridge = |limit| {
+            let (pilot, trusted) = formal_configs(limit);
+            ExternalVerifierBridge::new(repo.clone(), api.clone())
+                .with_formal_compute(Some(&pilot), Some(&trusted))
+                .unwrap()
+        };
+        let strict = bridge(16_384);
+        let expanded = bridge(65_536);
+        let mut input = sample_dispatch("submit_proof", sub, &"a".repeat(64));
+        input.verifier_channel = VerifierChannel::Pmev;
+        // The explicit lookup misses before the context read yields to the accepting host.
+        repo.0.lock().unwrap().context_delay = Duration::from_millis(5);
+        let (racing, accepted) = tokio::join!(
+            biased;
+            strict.dispatch_mcp_proof(input.clone()),
+            async {
+                repo.0.lock().unwrap().context_delay = Duration::ZERO;
+                let accepted = expanded.dispatch_mcp_proof(input.clone()).await;
+                if verifying {
+                    // PG marks the node before the second Host loads the context.
+                    let mut state = repo.0.lock().unwrap();
+                    state.leaf.as_mut().unwrap().status = "VERIFYING".into();
+                }
+                accepted
+            }
         );
+        let job = accepted.unwrap();
+        assert_eq!(racing.unwrap().job_id, job.job_id);
+        let replay = strict.dispatch_mcp_proof(input).await.unwrap();
+        assert_eq!(replay.job_id, job.job_id);
+        assert_eq!(api.trusted_enqueues.lock().unwrap().len(), 1);
+        assert_eq!(repo.0.lock().unwrap().jobs.len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn formal_second_lookup_checks_sessions_only_for_the_pilot() {
+    let (pilot, trusted) = formal_configs(16_384);
+    for (project, marked) in [("t-1", true), ("t-2", false)] {
+        let (repo, api) = formal_fixture(128);
+        repo.0.lock().unwrap().leaf.as_mut().unwrap().task_id = project.into();
+        let bridge = ExternalVerifierBridge::new(repo.clone(), api.clone())
+            .with_formal_compute(Some(&pilot), Some(&trusted))
+            .unwrap();
+        let mut input = sample_dispatch("submit_proof", Some("sub"), &"a".repeat(64));
+        input.verifier_channel = VerifierChannel::Pmev;
+        let mut other = input.clone();
+        other.instance_session = Some("different".into());
+        repo.0.lock().unwrap().context_delay = Duration::from_millis(5);
+        let (racing, ()) = tokio::join!(
+            biased;
+            bridge.dispatch_mcp_proof(other.clone()),
+            async {
+                repo.0.lock().unwrap().context_delay = Duration::ZERO;
+                bridge.dispatch_mcp_proof(input).await.unwrap();
+                repo.0.lock().unwrap().leaf.as_mut().unwrap().status = "VERIFYING".into();
+            }
+        );
+        if marked {
+            assert!(matches!(racing, Err(DomainError::Forbidden(_))));
+        } else {
+            assert!(matches!(racing, Err(DomainError::Conflict(_))));
+        }
+        // The normal, non-racing lookup always authorizes the original caller.
+        let retry = bridge.dispatch_mcp_proof(other).await;
+        assert!(matches!(retry, Err(DomainError::Forbidden(_))));
+        assert_eq!(api.trusted_enqueues.lock().unwrap().len(), 1);
+        assert_eq!(repo.0.lock().unwrap().jobs.len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn formal_dispatch_persists_binding_and_missing_decision_defers_both_verdicts() {
+    let (pilot, trusted) = formal_configs(16_384);
+    for (enabled, channel, project, op, marked) in [
+        (false, VerifierChannel::Pmev, "t-1", "submit_proof", false),
+        (true, VerifierChannel::Default, "t-1", "submit_proof", false),
+        (true, VerifierChannel::Pmev, "t-2", "submit_proof", false),
+        (true, VerifierChannel::Pmev, "t-1", "verify_draft", false),
+        (true, VerifierChannel::Pmev, "t-1", "submit_proof", true),
+    ] {
+        let bytes = if channel == VerifierChannel::Default {
+            16_385
+        } else {
+            16_384
+        };
+        let (repo, api) = formal_fixture(bytes);
+        repo.0.lock().unwrap().leaf.as_mut().unwrap().task_id = project.into();
         let bridge = ExternalVerifierBridge::new(repo.clone(), api.clone())
             .with_formal_compute(enabled.then_some(&pilot), Some(&trusted))
             .unwrap();
-        let mut input = sample_dispatch("submit_proof", Some("sub"), &"a".repeat(64));
+        let mut input = sample_dispatch(op, Some("sub"), &"a".repeat(64));
         input.verifier_channel = channel;
         let job = bridge.dispatch_mcp_proof(input).await.unwrap();
         let sent = api.enqueued_payloads.lock().unwrap()[0].clone();
@@ -336,6 +471,7 @@ async fn trusted_reservation_waits_for_ack_and_recovers_if_ack_was_lost() {
 // silent fallback to the default verifier when a PMEV signature is too long.
 #[derive(Default)]
 struct SignatureApi {
+    capability: Option<&'static str>,
     sent: Mutex<Vec<(VerifierChannel, VerifierLeanPayload)>>,
     polls: Mutex<Vec<VerifierRequestEnvelope>>,
 }
@@ -343,7 +479,7 @@ struct SignatureApi {
 #[async_trait]
 impl ExternalVerifierApi for SignatureApi {
     fn trusted_scope(&self) -> Option<(&str, &str)> {
-        Some(("lean4:l1-glue", "lean436"))
+        Some((self.capability.unwrap_or("lean4:l1-glue"), "lean436"))
     }
 
     async fn enqueue_trusted_lean(
@@ -381,6 +517,97 @@ impl ExternalVerifierApi for SignatureApi {
     ) -> Result<TrustedJobStatus, DomainError> {
         self.polls.lock().unwrap().push(request.clone());
         Ok(TrustedJobStatus::Exhausted)
+    }
+}
+
+#[tokio::test]
+async fn formal_signature_expansion_requires_an_actual_pilot_mark() {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Case {
+        Pilot,
+        DefaultChannel,
+        Disabled,
+        Draft,
+        WrongProject,
+        AuthenticatedReviewer,
+        SubmittingReviewer,
+        RequiredModule,
+    }
+    use Case::*;
+
+    for case in [
+        Pilot,
+        DefaultChannel,
+        Disabled,
+        Draft,
+        WrongProject,
+        AuthenticatedReviewer,
+        SubmittingReviewer,
+        RequiredModule,
+    ] {
+        for bytes in [16_384, 16_385] {
+            let (repo, _) = formal_fixture(bytes);
+            let (mut pilot, mut trusted) = formal_configs(65_536);
+            let op = if case == Draft {
+                "verify_draft"
+            } else {
+                "submit_proof"
+            };
+            let mut input = sample_dispatch(op, Some("sub"), &"a".repeat(64));
+            input.verifier_channel = VerifierChannel::Pmev;
+            match case {
+                DefaultChannel => input.verifier_channel = VerifierChannel::Default,
+                WrongProject => pilot.project_id = "t-2".into(),
+                AuthenticatedReviewer => input.authenticated_member = Some("rEVIEWER".into()),
+                SubmittingReviewer => {
+                    // Pass the authenticated-member check but fail mark's submitter check.
+                    input.authenticated_member = None;
+                    pilot.reviewer_member = "aDa".into();
+                }
+                RequiredModule => {
+                    trusted.required_modules.insert("Mathlib".into());
+                }
+                Pilot | Disabled | Draft => {}
+            }
+            let channel = input.verifier_channel;
+            let api = Arc::new(SignatureApi {
+                capability: Some("lean4:l1"),
+                ..Default::default()
+            });
+            let bridge = ExternalVerifierBridge::new(repo.clone(), api.clone())
+                .with_formal_compute((case != Disabled).then_some(&pilot), Some(&trusted))
+                .unwrap();
+            let result = bridge.dispatch_mcp_proof(input).await;
+            let state = repo.0.lock().unwrap();
+            let sent = api.sent.lock().unwrap();
+            assert!(state.aborted_jobs.is_empty() && api.polls.lock().unwrap().is_empty());
+            if bytes > 16_384 && !matches!(case, Pilot | DefaultChannel) {
+                let expected = "PMEV signature is 16385 bytes (maximum 16384 bytes)";
+                assert!(matches!(result, Err(DomainError::BadRequest(msg)) if msg == expected));
+                assert!(sent.is_empty() && state.jobs.is_empty(), "{case:?}");
+                assert_eq!(state.leaf.as_ref().unwrap().verify_attempts_used, 0);
+                for path in [ImportPath::SingleNode, ImportPath::Draft] {
+                    assert_eq!(
+                        bridge
+                            .import_metrics
+                            .count(path, ImportProfile::MathlibRoot),
+                        0
+                    );
+                }
+                continue;
+            }
+            let job = result.unwrap();
+            assert_eq!(sent.len(), 1, "{case:?}");
+            let (route, payload) = &sent[0];
+            assert_eq!(*route, channel);
+            assert_eq!(payload.request.delivery_id, job.job_id);
+            assert_eq!(payload.signatures[0].len(), bytes);
+            assert_eq!(
+                payload.request.request_id.starts_with("pmformal-"),
+                case == Pilot
+            );
+            assert_eq!(state.jobs[&job.job_id].verifier_channel, channel.as_str());
+        }
     }
 }
 
@@ -488,9 +715,12 @@ async fn pmev_signature_preflight_checks_the_distinct_assembled_imports() {
 
 #[tokio::test]
 async fn pmev_signature_is_independent_of_the_pilot_source_cutoff() {
-    for (leaf, oversized) in [
-        (sample_leaf(), false),
-        (leaf_with_dependency_signature(17_569), true),
+    let (pilot, trusted) = formal_configs(65_536);
+    for (leaf, oversized, enabled) in [
+        (sample_leaf(), false, false),
+        (leaf_with_dependency_signature(17_569), true, false),
+        (sample_leaf(), false, true),
+        (leaf_with_dependency_signature(17_569), true, true),
     ] {
         let mut input = sample_dispatch("submit_proof", Some("long-body"), &"a".repeat(64));
         input.verifier_channel = VerifierChannel::Pmev;
@@ -509,7 +739,9 @@ async fn pmev_signature_is_independent_of_the_pilot_source_cutoff() {
         let repo = MemRepo::default();
         repo.0.lock().unwrap().leaf = Some(leaf);
         let api = FakeApi::new(true, Ok(TrustedJobStatus::Exhausted));
-        let bridge = ExternalVerifierBridge::new(repo.clone(), api.clone());
+        let bridge = ExternalVerifierBridge::new(repo.clone(), api.clone())
+            .with_formal_compute(enabled.then_some(&pilot), Some(&trusted))
+            .unwrap();
         let result = bridge.dispatch_mcp_proof(input).await;
         let state = repo.0.lock().unwrap();
         let sent = api.enqueued_payloads.lock().unwrap();
@@ -521,6 +753,7 @@ async fn pmev_signature_is_independent_of_the_pilot_source_cutoff() {
             let stored = &state.jobs[&result.unwrap().job_id];
             assert_eq!(sent.len(), 1);
             assert_eq!(sent[0].signatures, [assembled.signature]);
+            assert!(!sent[0].request.request_id.starts_with("pmformal-"));
             let PmevZstEnvelope::SingleFile { lean_payload, .. } =
                 decode_pmev_zst(stored.payload_zst.as_deref().unwrap()).unwrap()
             else {

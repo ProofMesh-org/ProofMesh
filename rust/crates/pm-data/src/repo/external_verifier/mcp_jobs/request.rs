@@ -13,7 +13,14 @@ async fn begin_request_update<'a>(
     now: f64,
 ) -> Result<(sqlx::Transaction<'a, sqlx::Postgres>, f64), DataError> {
     let started = std::time::Instant::now();
-    let mut tx = repo.pool.begin_read_write().await?;
+    // While a formal admission is in flight, a replay can update the
+    // placeholder between the gate lookup and the job lock. Read its current
+    // version after waiting, then apply the original envelope and lease CAS.
+    let mut tx = if request_id.starts_with("pmformal-") {
+        repo.pool.begin_read_committed_write().await?
+    } else {
+        repo.pool.begin_read_write().await?
+    };
     // Preparing an inline plan retains the placeholder. Its fallback may
     // transition directly to an acknowledged request via plan replacement.
     let target: Option<(String, String, String)> = if request_id.starts_with("pending-") {

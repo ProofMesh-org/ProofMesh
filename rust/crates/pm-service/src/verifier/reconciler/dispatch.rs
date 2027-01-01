@@ -1,8 +1,9 @@
 //! MCP verifier runtime entry points, proof reservation, and idempotent replay.
 
 use super::*;
-use crate::verifier::client::is_confirmed_unsent;
-use pm_domain::MAX_PMEV_SIGNATURE_BYTES;
+use crate::verifier::assembly::AssembledLeanLeaf;
+use crate::verifier::client::{formal::PREFIX as FORMAL_PREFIX, is_confirmed_unsent};
+use pm_domain::{LeafVerificationContext, MAX_PMEV_SIGNATURE_BYTES};
 
 /// Resolve the effective lease holder for `dispatch_mcp_proof` (`BLIND-J1A-02` / `DEC-17`).
 ///
@@ -34,7 +35,133 @@ fn resolve_effective_lease_agent_id(
     None
 }
 
+fn check_proof_lease(
+    ctx: &LeafVerificationContext,
+    input: &McpProofDispatchInput,
+    checked_at: f64,
+) -> Result<String, DomainError> {
+    let agent_id = resolve_effective_lease_agent_id(ctx.claimed_by.as_deref(), input)
+        .filter(|_| {
+            ctx.status == "LEASED" && ctx.lease_expires_at.is_some_and(|exp| exp > checked_at)
+        })
+        .ok_or_else(|| {
+            DomainError::Conflict(format!("stale or inactive lease for {}", input.operation))
+        })?;
+    if ctx
+        .session_deadline_at
+        .is_some_and(|deadline| deadline <= checked_at)
+    {
+        return Err(DomainError::Conflict(
+            "lease session deadline has passed".into(),
+        ));
+    }
+    if input
+        .lease_epoch
+        .is_some_and(|epoch| epoch != ctx.lease_epoch)
+    {
+        return Err(DomainError::Conflict(
+            "lease_epoch does not match active node lease".into(),
+        ));
+    }
+    Ok(agent_id)
+}
+
+fn explicit_pmev_key(input: &McpProofDispatchInput) -> Option<SubmissionReceiptKey> {
+    if !input.explicit_submission
+        || input.operation != "submit_proof"
+        || input.verifier_channel != VerifierChannel::Pmev
+        || input.modules.is_some()
+    {
+        return None;
+    }
+    Some(SubmissionReceiptKey {
+        operation: input.operation.clone(),
+        member_id: input.member_id.clone(),
+        agent_id: input.agent_id.clone(),
+        node_id: input.node_id.clone(),
+        lease_epoch: input.lease_epoch?,
+        submission_id: input.submission_id.clone()?,
+    })
+}
+
+fn check_pmev_leaf_limits(
+    assembled: &AssembledLeanLeaf,
+    formal_limit: Option<usize>,
+) -> Result<(), DomainError> {
+    // Measure the final declaration, including any dependency binders.
+    let signature_bytes = assembled.signature.len();
+    let limit_bytes = formal_limit.unwrap_or(MAX_PMEV_SIGNATURE_BYTES);
+    if signature_bytes > limit_bytes {
+        let message = if formal_limit.is_some() {
+            format!(
+                "PMEV_SIGNATURE_TOO_LARGE: signature_bytes={signature_bytes}, \
+                 limit_bytes={limit_bytes}"
+            )
+        } else {
+            format!("PMEV signature is {signature_bytes} bytes (maximum {limit_bytes} bytes)")
+        };
+        return Err(DomainError::BadRequest(message));
+    }
+    // Assembly combines the node, task and dependency lists. Edge bounds
+    // both the distinct set and each name, even for a formal submission.
+    if assembled.allowed_imports.len() > 256 {
+        return Err(DomainError::BadRequest(format!(
+            "PMEV allowed_imports has {} modules (maximum 256)",
+            assembled.allowed_imports.len()
+        )));
+    }
+    if let Some(name) = assembled.allowed_imports.iter().find(|m| m.len() > 256) {
+        return Err(DomainError::BadRequest(format!(
+            "PMEV allowed_imports module is {} bytes (maximum 256 bytes)",
+            name.len()
+        )));
+    }
+    Ok(())
+}
+
+fn check_proof_replay(
+    input: &McpProofDispatchInput,
+    job: &ExternalVerificationJobRecord,
+) -> Result<(), DomainError> {
+    if !caller_can_read_job(input, job) {
+        return Err(DomainError::Forbidden(
+            "verification job belongs to another member or session".into(),
+        ));
+    }
+    if job.request_digest != input.request_digest {
+        return Err(DomainError::Conflict(
+            "submission_id already used with different payload".into(),
+        ));
+    }
+    Ok(())
+}
+
 impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
+    // The caller must authorize before comparing a digest or polling the verifier.
+    async fn find_explicit_proof(
+        &self,
+        input: &McpProofDispatchInput,
+    ) -> Result<Option<ExternalVerificationJobRecord>, DomainError> {
+        let (true, Some(epoch), Some(sub_id)) = (
+            input.explicit_submission,
+            input.lease_epoch,
+            input.submission_id.as_deref(),
+        ) else {
+            return Ok(None);
+        };
+        self.repo
+            .find_external_job_by_key(
+                &input.operation,
+                &input.member_id,
+                &input.agent_id,
+                &input.node_id,
+                epoch,
+                sub_id,
+            )
+            .await
+            .map_err(DataError::into_domain)
+    }
+
     // Return the original advice on an idempotent retry even if the node has
     // since changed. Never re-analyze the current lease for a replay.
     async fn replay_proof(
@@ -72,35 +199,9 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
         // Explicit `(lease_epoch, submission_id)` replay runs BEFORE active-lease
         // validation so post-commit disconnect retries return the settled job,
         // and enforces caller authorization BEFORE digest comparison or polling.
-        if input.explicit_submission {
-            if let (Some(epoch), Some(sub_id)) = (input.lease_epoch, input.submission_id.as_deref())
-            {
-                if let Some(existing) = self
-                    .repo
-                    .find_external_job_by_key(
-                        &input.operation,
-                        &input.member_id,
-                        &input.agent_id,
-                        &input.node_id,
-                        epoch,
-                        sub_id,
-                    )
-                    .await
-                    .map_err(DataError::into_domain)?
-                {
-                    if !caller_can_read_job(&input, &existing) {
-                        return Err(DomainError::Forbidden(
-                            "verification job belongs to another member or session".into(),
-                        ));
-                    }
-                    if existing.request_digest != input.request_digest {
-                        return Err(DomainError::Conflict(
-                            "submission_id already used with different payload".into(),
-                        ));
-                    }
-                    return self.replay_proof(existing, replay_time).await;
-                }
-            }
+        if let Some(existing) = self.find_explicit_proof(&input).await? {
+            check_proof_replay(&input, &existing)?;
+            return self.replay_proof(existing, replay_time).await;
         }
 
         let ctx = self
@@ -123,36 +224,27 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
             let job = self.frozen_implicit_proof(&input, ctx.lease_epoch).await?;
             return self.replay_proof(job, replay_time).await;
         }
-        let Some(effective_agent_id) =
-            resolve_effective_lease_agent_id(ctx.claimed_by.as_deref(), &input)
-        else {
-            return Err(DomainError::Conflict(format!(
-                "stale or inactive lease for {}",
-                input.operation
-            )));
-        };
-        let checked_at = replay_time();
-        if ctx.status != "LEASED" || !ctx.lease_expires_at.is_some_and(|exp| exp > checked_at) {
-            return Err(DomainError::Conflict(format!(
-                "stale or inactive lease for {}",
-                input.operation
-            )));
-        }
-        if ctx
-            .session_deadline_at
-            .is_some_and(|deadline| deadline <= checked_at)
-        {
-            return Err(DomainError::Conflict(
-                "lease session deadline has passed".into(),
-            ));
-        }
-        if let Some(expected_epoch) = input.lease_epoch {
-            if expected_epoch != ctx.lease_epoch {
-                return Err(DomainError::Conflict(
-                    "lease_epoch does not match active node lease".into(),
-                ));
+        let effective_agent_id = match check_proof_lease(&ctx, &input, replay_time()) {
+            Ok(agent_id) => agent_id,
+            Err(error) => {
+                // A peer may have reserved the original key and changed the lease
+                // after our first lookup. Only a frozen pilot can bypass this conflict.
+                let Some(key) = explicit_pmev_key(&input) else {
+                    return Err(error);
+                };
+                let Some(existing) = self
+                    .repo
+                    .find_external_job_before_rejection(&key)
+                    .await
+                    .map_err(DataError::into_domain)?
+                    .filter(super::fault::is_formal_pilot)
+                else {
+                    return Err(error);
+                };
+                check_proof_replay(&input, &existing)?;
+                return self.replay_proof(existing, replay_time).await;
             }
-        }
+        };
         let submission_id = if let Some(explicit) = input.submission_id.clone() {
             explicit
         } else {
@@ -296,30 +388,6 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
             )
         } else {
             let (assembled, hint) = assemble_with_hint(&ctx, &input, auto_narrow_init)?;
-            // Edge #118 limits both drafts and formal submissions. Measure the
-            // final declaration, including any dependency binders, before reservation.
-            if input.verifier_channel == VerifierChannel::Pmev {
-                if assembled.signature.len() > MAX_PMEV_SIGNATURE_BYTES {
-                    return Err(DomainError::BadRequest(format!(
-                        "PMEV signature is {} bytes (maximum {MAX_PMEV_SIGNATURE_BYTES} bytes)",
-                        assembled.signature.len()
-                    )));
-                }
-                // Assembly checks spelling and combines the node, task and
-                // dependency lists. Edge bounds both the set and each name.
-                if assembled.allowed_imports.len() > 256 {
-                    return Err(DomainError::BadRequest(format!(
-                        "PMEV allowed_imports has {} modules (maximum 256)",
-                        assembled.allowed_imports.len()
-                    )));
-                }
-                if let Some(name) = assembled.allowed_imports.iter().find(|m| m.len() > 256) {
-                    return Err(DomainError::BadRequest(format!(
-                        "PMEV allowed_imports module is {} bytes (maximum 256 bytes)",
-                        name.len()
-                    )));
-                }
-            }
             let import_hint = hint.map(|h| json!(h));
             let effective_imports: Vec<String> =
                 assembled.effective_imports.iter().cloned().collect();
@@ -349,6 +417,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
                 environment_id: trusted_env.to_owned(),
                 content_sha256: assembled.content_sha256.clone(),
             };
+            let mut formal_limit = None;
             if input.operation == "submit_proof"
                 && input.verifier_channel == VerifierChannel::Pmev
                 && assembled.source.len() < 256 * 1024
@@ -360,10 +429,11 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
                     )
                 }) {
                     formal.mark(&mut req, &mut stored_payload, &input.member_id);
+                    if req.request_id.starts_with(FORMAL_PREFIX) {
+                        formal_limit = Some(formal.signature_max_bytes);
+                    }
                 }
             }
-            let reserved_req_json = serde_json::to_string(&req)
-                .map_err(|err| DomainError::Internal(format!("serialize request: {err}")))?;
             let lean_payload = VerifierLeanPayload {
                 request: req,
                 source: assembled.source.clone(),
@@ -373,6 +443,34 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
                 allow_sorry: is_draft,
                 submitter_member_id: Some(input.member_id.clone()),
             };
+            if input.verifier_channel == VerifierChannel::Pmev {
+                let preflight = check_pmev_leaf_limits(&assembled, formal_limit)
+                    .and_then(|()| check_pmev_lean_body_size(&lean_payload));
+                if let Err(error) = preflight {
+                    // A peer with a higher limit may have reserved the final key
+                    // (including an implicit retry) during assembly.
+                    let key = SubmissionReceiptKey {
+                        operation: input.operation.clone(),
+                        member_id: input.member_id.clone(),
+                        agent_id: effective_agent_id,
+                        node_id: ctx.node_id.clone(),
+                        lease_epoch: ctx.lease_epoch,
+                        submission_id,
+                    };
+                    let Some(existing) = self
+                        .repo
+                        .find_external_job_before_rejection(&key)
+                        .await
+                        .map_err(DataError::into_domain)?
+                    else {
+                        return Err(error);
+                    };
+                    check_proof_replay(&input, &existing)?;
+                    return self.replay_proof(existing, replay_time).await;
+                }
+            }
+            let reserved_req_json = serde_json::to_string(&lean_payload.request)
+                .map_err(|err| DomainError::Internal(format!("serialize request: {err}")))?;
 
             match input.verifier_channel {
                 VerifierChannel::Default => (
@@ -386,7 +484,6 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
                     reserved_req_json,
                 ),
                 VerifierChannel::Pmev => {
-                    check_pmev_lean_body_size(&lean_payload)?;
                     let is_large = assembled.source.len() > MAX_DEFAULT_SINGLE_FILE_BYTES;
                     let raw_bytes = input.proof_body.len().saturating_add(input.helpers.len());
                     if raw_bytes > INLINE_PROOF_JSON_THRESHOLD_BYTES {
@@ -438,7 +535,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
         // must not silently change existing jobs or adopt a direct verifier.
         let mut payload_meta = payload_meta;
         let pilot = matches!(&outbound, OutboundDispatch::PmevLean(payload)
-            if payload.request.request_id.starts_with(crate::verifier::client::formal::PREFIX));
+            if payload.request.request_id.starts_with(FORMAL_PREFIX));
         if self.api.router_notifications() || pilot {
             payload_meta.get_or_insert_with(|| json!({}))["router_notifications"] = json!(true);
         }
@@ -476,16 +573,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
             .map_err(DataError::into_domain)?;
 
         if !reserved.inserted {
-            if !caller_can_read_job(&input, &reserved.record) {
-                return Err(DomainError::Forbidden(
-                    "verification job belongs to another member or session".into(),
-                ));
-            }
-            if reserved.record.request_digest != input.request_digest {
-                return Err(DomainError::Conflict(
-                    "submission_id already used with different payload".into(),
-                ));
-            }
+            check_proof_replay(&input, &reserved.record)?;
             return self.replay_proof(reserved.record, replay_time).await;
         }
 

@@ -16,6 +16,8 @@ pub struct FormalComputeConfig {
     /// Canonical receipt signer. This is separate from the rerun device.
     pub worker_id: String,
     pub project_id: String,
+    /// Maximum UTF-8 bytes in a declaration sent to the formal pilot.
+    pub signature_max_bytes: usize,
     pub reviewer_member: String,
     pub reviewer_worker: String,
 }

@@ -306,6 +306,18 @@ impl HttpExternalVerifier {
                     "external verifier request conflict".into(),
                 ))
             }
+            Ok((status @ (400 | 413 | 422), _))
+                if route == Route::Pmev
+                    && request.capability == "lean4:l1"
+                    && request.request_id.starts_with(super::formal::PREFIX) =>
+            {
+                // A formal pilot write may still be in flight behind the router.
+                // Probe below. Only a bound negative ack can release the reservation.
+                pm_domain::format_pmev_unavailable_error(
+                    &format!("PMEV formal enqueue unconfirmed (HTTP {status})"),
+                    false,
+                )
+            }
             Ok((400 | 413 | 422, reply)) => {
                 let raw_detail = reply["detail"]
                     .as_str()

@@ -56,10 +56,17 @@ pub(crate) fn parse_formal_compute(
     if !pm_service::formal_compute::is_device_id(&reviewer_worker) {
         return Err("PM_VERIFY_FORMAL_REVIEWER_WORKER must be a PMEV device id".into());
     }
+    // Only an exact opt-in may raise the limit beyond legacy pool support.
+    let signature_max_bytes = match lookup("PMEV_FORMAL_SIGNATURE_MAX_BYTES").as_deref() {
+        None | Some("16384") => 16_384,
+        Some("65536") => 65_536,
+        _ => return Err("PMEV_FORMAL_SIGNATURE_MAX_BYTES must be 16384 or 65536".into()),
+    };
     Ok(Some(FormalComputeConfig {
         center_id: id("PM_VERIFY_FORMAL_CENTER_ID")?,
         worker_id: id("PM_VERIFY_FORMAL_WORKER_ID")?,
         project_id: id("PM_VERIFY_FORMAL_PROJECT_ID")?,
+        signature_max_bytes,
         reviewer_member,
         reviewer_worker,
     }))
