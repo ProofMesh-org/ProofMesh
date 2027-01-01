@@ -2,10 +2,10 @@
 from __future__ import annotations
 
 import copy
-import importlib.util
 import json
 import os
 import pathlib
+import sys
 import threading
 import time
 import unittest
@@ -14,10 +14,9 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 PATH = pathlib.Path(__file__).resolve().parents[1] / "deploy" / "production" / "pmev_pool.py"
-SPEC = importlib.util.spec_from_file_location("pmev_pool", PATH)
-assert SPEC and SPEC.loader
-pool = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(pool)
+# Use the same snapshot type as the production router.
+with patch.object(sys, "path", [str(PATH.parent), *sys.path]):
+    import pmev_pool as pool
 
 
 def sample(now: int, worker: str = "a", name: str = "pool") -> dict:
@@ -281,8 +280,135 @@ class PoolReaderTimeTests(unittest.TestCase):
         reader.refresh()
         self.assertIsNone(reader.snapshot())
 
+    def test_rejected_stamp_survives_32_later_clock_errors(self):
+        stamp = self.wall_ms + 34_000
+        old = sample(stamp)
+        old["pool_v2"]["valid_until_ms"] = stamp + 125
+        reader = self.read_once(old)
+        self.addCleanup(reader.close)
+        self.assertIsNone(reader.snapshot())
+        for i in range(1, 33):
+            self.advance(1000)
+            self.fetch.return_value = sample(stamp + 1000 * i)
+            reader.refresh()
+            self.assertIsNone(reader.snapshot())
+
+        # Now only 1 s ahead, the first packet must not get a fresh 125 ms.
+        self.advance(1000)
+        self.fetch.return_value = old
+        reader.refresh()
+        self.assertIsNone(reader.snapshot())
+        self.assertIsNone(reader.stats("pool"))
+        self.fetch.return_value = sample(self.wall_ms)
+        reader.refresh()
+        self.assertEqual(reader.snapshot()["as_of_ms"], self.wall_ms)
+        self.fetch.return_value = old
+        reader.refresh()
+        self.assertIsNone(reader.snapshot())
+
+    def test_replaced_snapshot_and_unchanged_lane_keep_their_original_bounds(self):
+        stamp = self.wall_ms + 1200
+        reports = {self.A: sample(stamp), self.B: sample(stamp + 1, "b")}
+        reports[self.A]["pool_v2"]["valid_until_ms"] = stamp + 125
+        self.fetch.side_effect = lambda origin, token: reports[origin]
+        reader = pool.PoolReader({"pool": [self.A, self.B]}, {self.A: "one", self.B: "two"})
+        self.addCleanup(reader.close)
+        reader.refresh()
+        first = reader.snapshot()
+        self.assertTrue(first.is_fresh(self.wall_ms / 1000))
+        paused_ms = self.wall_ms + 1
+        self.advance(64)
+        reader.refresh()
+        duplicate = reader.snapshot()
+        self.assertEqual(first, duplicate)
+        self.assertFalse(first.is_fresh(self.wall_ms / 1000))
+        self.assertTrue(duplicate.is_fresh(self.wall_ms / 1000))
+
+        # B is new, but A was first seen before the pause and expires first.
+        reports[self.B] = sample(stamp + 2, "b")
+        reader.refresh()
+        mixed = reader.snapshot()
+        self.assertFalse(duplicate.is_fresh(self.wall_ms / 1000))
+        self.assertEqual(mixed["as_of_ms"], stamp + 2)
+        self.assertFalse(mixed.recovery_after(paused_ms, 0))
+        self.advance(61)
+        self.assertFalse(mixed.is_fresh(self.wall_ms / 1000))
+        self.assertIsNone(reader.snapshot())
+        self.assertIsNone(reader.stats("pool"))
+        reports[self.A] = sample(stamp + 3)
+        reader.refresh()
+        self.assertFalse(reader.snapshot().recovery_after(paused_ms, 0))
+        reports[self.A] = sample(paused_ms + 2001)
+        reports[self.B] = sample(paused_ms + 2002, "b")
+        reader.refresh()
+        self.assertTrue(reader.snapshot().recovery_after(paused_ms, 0))
+
+    def test_late_reply_cannot_restart_its_lifetime_on_the_next_refresh(self):
+        stamp = self.wall_ms + 2000
+        old = sample(stamp)
+        old["pool_v2"]["valid_until_ms"] = stamp + 125
+        entered, release = threading.Event(), threading.Event()
+        workers = []
+
+        def delayed(origin, token):
+            workers.append(threading.current_thread())
+            entered.set()
+            if not release.wait(2):
+                raise OSError("fixture timeout")
+            return old
+
+        self.fetch.side_effect = delayed
+        reader = pool.PoolReader({"pool": [self.A]}, "one")
+        self.addCleanup(reader.close)
+        self.addCleanup(release.set)
+        with patch.object(pool, "TIMEOUT", 0.01):
+            reader.refresh()
+        self.assertTrue(entered.wait(1))
+        self.advance(900)
+        release.set()
+        workers[0].join(1)
+        self.assertFalse(workers[0].is_alive())
+        self.assertIsNone(reader.snapshot())
+        self.advance(900)
+        self.fetch.side_effect = None
+        self.fetch.return_value = old
+        reader.refresh()
+        self.assertIsNone(reader.snapshot())
+        self.fetch.return_value = sample(stamp + 1)
+        reader.refresh()
+        self.assertEqual(reader.snapshot()["as_of_ms"], stamp + 1)
+
 
 class PoolTests(unittest.TestCase):
+    def test_pool_origins_use_the_route_identity_and_reject_aliases(self):
+        reader = pool.PoolReader({"west": ["HTTPS://A.EXAMPLE:443/"]}, {"https://a.example": "one"})
+        self.addCleanup(reader.close)
+        self.assertEqual(reader.pool_for_origin("https://A.example:443"), "west")
+        self.assertIsNone(reader.pool_for_origin("https://a.example:444"))
+        self.assertTrue(reader.has_origin("west", "https://a.example"))
+        self.assertFalse(reader.has_origin("east", "https://a.example"))
+        with self.assertRaises(ValueError):
+            pool.PoolReader(
+                {"west": ["http://[0:0:0:0:0:0:0:1]:80/"], "east": ["http://[::1]"]},
+                "one",
+            )
+        with self.assertRaises(ValueError):
+            pool.PoolReader(
+                {"west": ["https://a.example"]},
+                {"https://a.example:443": "one", "https://A.EXAMPLE/": "two"},
+            )
+
+    def test_configuration_can_be_validated_before_monitor_network_io(self):
+        config = {"ROUTER_PMEV_POOLS": '{"west":["https://a.example"]}', "ROUTER_PMEV_STATS_TOKEN": "one"}
+        with patch.dict(os.environ, config, clear=True), patch.object(pool.PoolReader, "_run") as run:
+            reader = pool.PoolReader.from_env(start=False)
+            reader.close()
+            run.assert_not_called()
+            reader = pool.PoolReader.from_env(start=False)
+            reader.start()
+            reader.close()
+            run.assert_called_once_with()
+
     def test_shared_capacity_across_lanes_in_both_orders(self):
         a, b = sample(100), sample(101, "b")
         for reports in ([a, b], [b, a]):
@@ -403,6 +529,7 @@ class PoolTests(unittest.TestCase):
 
         class Handler(BaseHTTPRequestHandler):
             redirect = False
+            truncated = False
 
             def do_GET(self):
                 requests.append((self.path, self.headers.get("Authorization")))
@@ -411,9 +538,12 @@ class PoolTests(unittest.TestCase):
                     self.send_header("Location", "/other")
                     self.end_headers()
                     return
+                data = json.dumps(sample(pool._now_ms())).encode()
                 self.send_response(200)
+                if Handler.truncated:
+                    self.send_header("Content-Length", str(len(data) + 1))
                 self.end_headers()
-                self.wfile.write(json.dumps(sample(pool._now_ms())).encode())
+                self.wfile.write(data)
 
             def log_message(self, *_):
                 pass
@@ -440,6 +570,11 @@ class PoolTests(unittest.TestCase):
         with patch.object(pool, "_now_ms", return_value=reader.snapshot()["valid_until_ms"]):
             self.assertIsNone(reader.snapshot())
             self.assertIsNone(reader.stats("pool"))
+        # Complete JSON is insufficient if a promised byte is missing.
+        Handler.truncated = True
+        with self.assertRaises(ValueError):
+            pool._fetch(origin, "local-fixture")
+        Handler.truncated = False
         Handler.redirect = True
         reader.refresh()
         self.assertIsNone(reader.snapshot())

@@ -78,12 +78,26 @@ fn clearable_tier() -> Value {
 }
 
 fn pmev_proof() -> Value {
-    bounded(MAX_PMEV_SINGLE_FILE_BYTES)
+    let mut schema = bounded(MAX_PMEV_SINGLE_FILE_BYTES);
+    schema["description"] = json!(format!(
+        "Single-file proofs and the assembled source including helpers and dependencies must fit in \
+         {MAX_PROOF_BYTES} UTF-8 bytes on 'default' or {MAX_PMEV_SINGLE_FILE_BYTES} UTF-8 bytes on 'pmev'. \
+         The verifier may impose a lower limit. For single-file PMEV proofs, \
+         the assembled theorem signature including dependency binders is limited to \
+         {} UTF-8 bytes (16 KiB) by default. Drafts always keep the 16 KiB limit. \
+         Only eligible final proofs marked by the Host for the 'lean4:l1' pilot can use \
+         up to 65536 UTF-8 bytes (64 KiB) for a single signature. This requires assembled \
+         source under 256 KiB and explicit opt-in on both the Host and the router. \
+         With `modules`, proof_body is optional and counts toward the 16 MiB total, \
+         with a limit of {MAX_PMEV_MODULE_SOURCE_BYTES} UTF-8 bytes.",
+        pm_domain::MAX_PMEV_SIGNATURE_BYTES
+    ));
+    schema
 }
 
 fn pmev_helpers() -> Value {
     json!({"type":"string","maxLength":MAX_PMEV_SINGLE_FILE_BYTES,
-           "description":"Node-local Lean declarations (up to 2 MiB on default channel, 8 MiB on verifier_channel='pmev'). Omit when using multi-file `modules`."})
+           "description":format!("Node-local Lean declarations count toward the single-file source limit of {MAX_PROOF_BYTES} UTF-8 bytes on 'default' or {MAX_PMEV_SINGLE_FILE_BYTES} UTF-8 bytes on 'pmev'. Omit when using multi-file `modules`.")})
 }
 
 fn pmev_dag_modules() -> Value {
@@ -714,6 +728,37 @@ mod tests {
                 json!({"type":"integer","minimum":0,"maximum":9_007_199_254_740_991_u64})
             );
         }
+    }
+
+    #[test]
+    fn submit_proof_explains_channel_and_single_file_signature_limits() {
+        let submit = definition(
+            "submit_proof",
+            &session("prover", Some("Ada"), false, false),
+        );
+        let props = &submit["inputSchema"]["properties"];
+        assert_eq!(props["verifier_channel"]["default"], "default");
+        for field in ["proof_body", "helpers"] {
+            let prop = &props[field];
+            assert_eq!(prop["maxLength"], MAX_PMEV_SINGLE_FILE_BYTES);
+            let help = prop["description"].as_str().unwrap();
+            assert!(help.contains(&format!("{MAX_PROOF_BYTES} UTF-8 bytes on 'default'")));
+            assert!(help.contains(&format!(
+                "{MAX_PMEV_SINGLE_FILE_BYTES} UTF-8 bytes on 'pmev'"
+            )));
+        }
+        let proof = props["proof_body"]["description"].as_str().unwrap();
+        assert!(
+            proof.contains("assembled theorem signature") && proof.contains("16384 UTF-8 bytes")
+        );
+        assert!(proof.contains("including dependency binders"));
+        assert!(proof.contains("16384 UTF-8 bytes (16 KiB) by default"));
+        assert!(proof.contains("Drafts always keep the 16 KiB limit"));
+        assert!(proof.contains("final proofs marked by the Host for the 'lean4:l1' pilot"));
+        assert!(proof.contains("65536 UTF-8 bytes (64 KiB) for a single signature"));
+        assert!(proof.contains("assembled source under 256 KiB"));
+        assert!(proof.contains("explicit opt-in on both the Host and the router"));
+        assert!(proof.contains("optional") && proof.contains("4194304 UTF-8 bytes"));
     }
 
     #[test]

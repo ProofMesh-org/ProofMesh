@@ -94,9 +94,9 @@ impl ExternalVerifierRepository for PgRepositories {
         &self,
         key: &pm_domain::SubmissionReceiptKey,
     ) -> Result<Option<ExternalVerificationJobRecord>, DataError> {
-        let mut tx = self.pool.begin_read_write().await?;
-        // Wait for reserve_external_job's node lock, then use a separate
-        // READ COMMITTED statement to see any reservation committed meanwhile.
+        // The second statement must see the reservation committed by the
+        // previous owner of the node lock, even on a REPEATABLE READ session.
+        let mut tx = self.pool.begin_read_committed_write().await?;
         sqlx::query("SELECT 1 FROM nodes WHERE node_id = $1 FOR SHARE")
             .bind(&key.node_id)
             .fetch_optional(&mut *tx)

@@ -341,6 +341,18 @@ impl PgPoolHandle {
         self.begin_transaction(&self.pool, None).await
     }
 
+    /// Use a fresh snapshot for each statement after waiting on a row lock,
+    /// independently of the session default. Only this transaction is affected.
+    pub(crate) async fn begin_read_committed_write(
+        &self,
+    ) -> Result<Transaction<'_, Postgres>, DataError> {
+        self.begin_transaction(
+            &self.pool,
+            Some("BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED"),
+        )
+        .await
+    }
+
     async fn begin_transaction(
         &self,
         pool: &PgPool,
