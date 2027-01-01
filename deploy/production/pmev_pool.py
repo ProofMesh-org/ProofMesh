@@ -19,6 +19,9 @@ import urllib.parse
 from collections.abc import Callable
 from typing import Any
 
+# Match ownership, monitoring and per-origin credentials on the same URL.
+from pmev_gray_router import _normalize_origin as _origin
+
 MAX_BYTES = 1_048_576
 MAX_ORIGINS = 16
 TIMEOUT = 0.8
@@ -37,17 +40,6 @@ def _now_ms() -> int:
 
 def _uint(value: Any) -> bool:
     return type(value) is int and 0 <= value <= 2**63 - 1
-
-
-def _origin(raw: str) -> str:
-    if not isinstance(raw, str) or any(ord(c) <= 32 for c in raw):
-        raise ValueError("invalid PMEV stats origin")
-    url = urllib.parse.urlsplit(raw)
-    if (url.scheme not in {"http", "https"} or not url.hostname
-            or url.username is not None or url.path not in ("", "/")
-            or url.query or url.fragment or url.port == 0):
-        raise ValueError("invalid PMEV stats origin")
-    return f"{url.scheme}://{url.netloc.lower()}"
 
 
 def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -225,7 +217,9 @@ class PoolReader:
         self._thread = threading.Thread(target=self._run, name="pmev-stats", daemon=True)
 
     @classmethod
-    def from_env(cls, on_failure: Callable[[], None] | None = None) -> PoolReader | None:
+    def from_env(
+        cls, on_failure: Callable[[], None] | None = None, *, start: bool = True
+    ) -> PoolReader | None:
         raw = os.environ.get("ROUTER_PMEV_POOLS", "").strip()
         if not raw:
             return None
@@ -235,8 +229,12 @@ class PoolReader:
             raise ValueError("ambiguous PMEV stats credentials")
         reader = cls(json.loads(raw, object_pairs_hook=_unique),
                      json.loads(many, object_pairs_hook=_unique) if many else single, on_failure)
-        reader._thread.start()
+        if start:
+            reader.start()
         return reader
+
+    def start(self) -> None:
+        self._thread.start()
 
     def close(self) -> None:
         self._stop.set()
@@ -304,8 +302,12 @@ class PoolReader:
         except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
             self._invalidate()
 
+    def pool_for_origin(self, origin: str) -> str | None:
+        url = _origin(origin)
+        return next((pool for pool, urls in self._pools.items() if url in urls), None)
+
     def has_origin(self, pool_id: str, origin: str) -> bool:
-        return _origin(origin) in self._pools.get(pool_id, ())
+        return bool(pool_id) and self.pool_for_origin(origin) == pool_id
 
     def has_token(self, token: str) -> bool:
         return token in self._tokens.values()

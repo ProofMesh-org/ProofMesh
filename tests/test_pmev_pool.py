@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import sys
 import threading
 import time
 import unittest
@@ -15,7 +16,8 @@ PATH = pathlib.Path(__file__).resolve().parents[1] / "deploy" / "production" / "
 SPEC = importlib.util.spec_from_file_location("pmev_pool", PATH)
 assert SPEC and SPEC.loader
 pool = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(pool)
+with patch.object(sys, "path", [str(PATH.parent), *sys.path]):
+    SPEC.loader.exec_module(pool)
 
 
 def sample(now: int, worker: str = "a", name: str = "pool") -> dict:
@@ -34,6 +36,35 @@ def sample(now: int, worker: str = "a", name: str = "pool") -> dict:
 
 
 class PoolTests(unittest.TestCase):
+    def test_pool_origins_use_the_route_identity_and_reject_aliases(self):
+        reader = pool.PoolReader({"west": ["HTTPS://A.EXAMPLE:443/"]}, {"https://a.example": "one"})
+        self.addCleanup(reader.close)
+        self.assertEqual(reader.pool_for_origin("https://A.example:443"), "west")
+        self.assertIsNone(reader.pool_for_origin("https://a.example:444"))
+        self.assertTrue(reader.has_origin("west", "https://a.example"))
+        self.assertFalse(reader.has_origin("east", "https://a.example"))
+        with self.assertRaises(ValueError):
+            pool.PoolReader(
+                {"west": ["http://[0:0:0:0:0:0:0:1]:80/"], "east": ["http://[::1]"]},
+                "one",
+            )
+        with self.assertRaises(ValueError):
+            pool.PoolReader(
+                {"west": ["https://a.example"]},
+                {"https://a.example:443": "one", "https://A.EXAMPLE/": "two"},
+            )
+
+    def test_configuration_can_be_validated_before_monitor_network_io(self):
+        config = {"ROUTER_PMEV_POOLS": '{"west":["https://a.example"]}', "ROUTER_PMEV_STATS_TOKEN": "one"}
+        with patch.dict(os.environ, config, clear=True), patch.object(pool.PoolReader, "_run") as run:
+            reader = pool.PoolReader.from_env(start=False)
+            reader.close()
+            run.assert_not_called()
+            reader = pool.PoolReader.from_env(start=False)
+            reader.start()
+            reader.close()
+            run.assert_called_once_with()
+
     def test_shared_capacity_across_lanes_in_both_orders(self):
         a, b = sample(100), sample(101, "b")
         for reports in ([a, b], [b, a]):

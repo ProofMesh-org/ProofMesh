@@ -83,7 +83,13 @@ pub(in crate::repo::external_verifier) async fn touch_external_job(
     now: f64,
     confirmed: bool,
 ) -> Result<(), DataError> {
-    let mut tx = repo.pool.begin_read_write().await?;
+    let mut tx = if confirmed {
+        repo.pool.begin_read_write().await?
+    } else {
+        // This queue rotation only advances updated_at. A concurrent ACK may
+        // have changed the row while we were waiting for it.
+        repo.pool.begin_read_committed_write().await?
+    };
     let locked: Option<i32> = sqlx::query_scalar(
         "SELECT 1 FROM external_verification_jobs WHERE job_id = $1 AND pending = TRUE FOR UPDATE",
     )
