@@ -61,9 +61,23 @@ class Rollout:
         self.pressure = pressure
         self.pool_id = config.pool_id
 
-    def primary_room(self, db: sqlite3.Connection, now: float) -> bool:
-        deadline, observed, remaining = self.pressure.window
-        if deadline <= time.monotonic() or now < observed:
+    def primary_check(
+        self, window: tuple[float, float, int], since: float, clock: Callable[[], float],
+    ) -> tuple[bool, bool]:
+        """Return whether the charged window still applies and whether the poll is healthy."""
+        # A healthy poll can be published while the caller is descheduled.
+        # Date this exact window, not its predecessor.
+        current = self.pressure.window
+        now = clock()
+        deadline, observed, _ = current
+        healthy = since <= now and observed <= now and time.monotonic() < deadline
+        return healthy and window == current, healthy
+
+    def primary_room(
+        self, db: sqlite3.Connection, now: float, window: tuple[float, float, int],
+    ) -> bool:
+        deadline, observed, remaining = window
+        if not (observed <= now and time.monotonic() < deadline):
             return False
         # A burst of initial submissions and fallbacks can share one sample.
         # Charge all claims since the poll began, even if some already ended.
@@ -83,19 +97,24 @@ class Rollout:
         return (recent < self.config.primary_drafts_per_minute
                 and active < self.config.primary_max_drafts)
 
+    def offer_is_current(
+        self, sample: dict[str, Any] | None, now: float, window: tuple[float, float, int],
+    ) -> bool:
+        deadline, observed, _ = window
+        return (
+            sample is not None and sample.get("pool_id") == self.pool_id
+            and observed <= now and time.monotonic() < deadline
+            and self.config.offer_is_current(sample, now)
+        )
+
     def _healthy(
         self, db: sqlite3.Connection, sample: dict[str, Any] | None, now: float,
+        row: tuple[int, int] | None, clock: tuple[int, int, int] | None,
+        window: tuple[float, float, int],
     ) -> bool:
-        row = db.execute(
-            "SELECT sample_ms, healthy FROM rollout_health WHERE pool_id=?", (self.pool_id,)
-        ).fetchone()
         last, streak = row or (0, 3)
-        deadline, observed, _ = self.pressure.window
-        valid = (
-            sample is not None and sample["pool_id"] == self.pool_id
-            and sample["as_of_ms"] <= now * 1000 < sample["valid_until_ms"]
-            and observed <= now and deadline > time.monotonic()
-        )
+        paused_ms, pause_order, observed_ms = clock or (0, 0, 0)
+        valid = self.offer_is_current(sample, now, window)
         # An ACK can arrive between this observation and settlement. Persist
         # the outage on the claim so a late ACK cannot restart the pool.
         db.execute(
@@ -110,16 +129,42 @@ class Rollout:
                AND uncertain=1 LIMIT 1""",
             (self.pool_id,),
         ).fetchone()
-        if not unresolved and valid and sample["as_of_ms"] < last:
-            # An older reader must neither count as recovery nor move the
-            # recovery watermark forward while waiting for the next sample.
-            return False
-        if not valid or unresolved:
+        # A legacy writer can reset the three-column health row without
+        # recording a matching local pause. Establish a new boundary first.
+        missing_pause = streak < 3 and not (paused_ms or pause_order)
+        if not valid or unresolved or missing_pause or (streak == 0 and observed_ms):
+            # Preserve local elapsed order even when wall time moves backwards.
+            paused_ms = max(paused_ms, observed_ms, int(now * 1000))
+            pause_order = round(time.monotonic() * 1_000_000_000)
+            observed_ms = 0
+            stamp = max(last, paused_ms, sample["as_of_ms"] if valid else 0)
             streak = 0
             db.execute("DELETE FROM rollout_stage WHERE pool_id=?", (self.pool_id,))
-        elif sample["as_of_ms"] > last:
+        else:
+            assert sample is not None
+            stamp = sample["as_of_ms"]
+            # Old readers must neither advance the watermark nor reset a
+            # recovery already in progress on a different connection.
+            if stamp < last:
+                return False
+            if paused_ms or pause_order:
+                if type(sample) is dict:
+                    if stamp <= paused_ms:
+                        return False
+                elif sample.recovery_after(paused_ms, pause_order) is not True:
+                    return False
+            if row is not None and stamp == last:
+                return streak == 3
+            # A legacy partial streak lacks evidence of post-pause reads.
+            if streak < 3 and not observed_ms:
+                streak = 0
             streak = min(3, streak + 1)
-        stamp = max(last, sample["as_of_ms"]) if valid else max(last, int(now * 1000))
+            observed_ms = int(now * 1000)
+        db.execute(
+            "INSERT OR REPLACE INTO rollout_clock (pool_id, paused_ms, pause_order, observed_ms) "
+            "VALUES (?,?,?,?)",
+            (self.pool_id, paused_ms, pause_order, observed_ms),
+        )
         db.execute(
             "INSERT OR REPLACE INTO rollout_health VALUES (?,?,?)",
             (self.pool_id, stamp, streak),
@@ -165,10 +210,25 @@ class Rollout:
         return stage
 
     def choose(
-        self, db: sqlite3.Connection, now: float, env: str, sample: dict[str, Any] | None,
-    ) -> str:
+        self, db: sqlite3.Connection, now: float, env: str,
+        read_offer: Callable[[], tuple[dict[str, Any] | None, tuple[float, float, int], float]],
+    ) -> str | None:
         """Count a distinct compatible ID at most once. Busy opportunities expire."""
-        if not self._healthy(db, sample, now):
+        health = db.execute(
+            "SELECT sample_ms, healthy FROM rollout_health WHERE pool_id=?", (self.pool_id,)
+        ).fetchone()
+        clock = db.execute(
+            "SELECT paused_ms, pause_order, observed_ms FROM rollout_clock WHERE pool_id=?",
+            (self.pool_id,),
+        ).fetchone()
+        # A normal refresh during the SQL read must not reset a healthy pool.
+        # Read only the local cache, immediately before validating the offer.
+        sample, window, checked_at = read_offer()
+        if sample and sample.get("l1_environment") != env:
+            return None
+        if checked_at < now:
+            sample = None
+        if not self._healthy(db, sample, max(now, checked_at), health, clock, window):
             return "draft"
         assert sample is not None
         row = db.execute(
@@ -206,4 +266,6 @@ class Rollout:
                AND terminal IS NULL AND phase='pending' LIMIT 1""",
             (self.pool_id,),
         ).fetchone()
+        # Provisional only. RouteStore rechecks the offer after its final
+        # INSERT, before committing any send right or rollout counters.
         return "auto" if not pending and active < (1, 2, 4)[stage] else "baseline"

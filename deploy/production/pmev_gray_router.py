@@ -272,6 +272,23 @@ class RouterConfig:
             self.primary_max_drafts, self.primary_drafts_per_minute, self.primary_queue_stop,
         ))
 
+    @staticmethod
+    def offer_is_current(sample: dict[str, Any] | None, now: float) -> bool:
+        """Only snapshots from the active reader can use local clock allowances."""
+        if type(sample) is not dict:
+            # PoolReader imports the router. Do not import a module inside a claim.
+            cls = getattr(sys.modules.get("pmev_pool"), "_Snapshot", None)
+            return (
+                type(sample) is cls and callable(sample._current)
+                and cls.is_fresh(sample, now) is True
+            )
+        start, end = sample.get("as_of_ms"), sample.get("valid_until_ms")
+        return (
+            type(start) is int and type(end) is int
+            and 0 <= start < end <= 2**63 - 1 and end - start <= 30_000
+            and start / 1000 <= now < end / 1000
+        )
+
     @classmethod
     def from_env(cls) -> RouterConfig:
         bind_raw = _env_first("ROUTER_BIND", "DRAFT_ROUTER_BIND")
@@ -432,6 +449,10 @@ def _envelope_hash(request: dict[str, Any]) -> str:
     return hashlib.sha256(encoded.encode()).hexdigest()
 
 
+class _AutoOfferChanged(Exception):
+    """Discard this uncommitted choice and its provisional counters."""
+
+
 class RouteStore:
     """One durable send claim per request ID across threads and local processes."""
 
@@ -511,6 +532,19 @@ class RouteStore:
             self._conn.execute(
                 """CREATE TABLE IF NOT EXISTS rollout_health (
                    pool_id TEXT PRIMARY KEY, sample_ms INTEGER NOT NULL, healthy INTEGER NOT NULL)"""
+            )
+            # Keep legacy three-column health writes valid. Source timestamps can
+            # lead this machine and cannot date a local pause or observation.
+            self._conn.execute(
+                """CREATE TABLE IF NOT EXISTS rollout_clock (
+                   pool_id TEXT PRIMARY KEY, paused_ms INTEGER NOT NULL,
+                   pause_order INTEGER NOT NULL, observed_ms INTEGER NOT NULL)"""
+            )
+            self._conn.execute(
+                """INSERT INTO rollout_clock (pool_id, paused_ms, pause_order, observed_ms)
+                   SELECT pool_id, ?, ?, 0 FROM rollout_health WHERE healthy < 3
+                   ON CONFLICT(pool_id) DO NOTHING""",
+                (int(time.time() * 1000), round(time.monotonic() * 1_000_000_000)),
             )
             self._conn.execute(
                 """CREATE TABLE IF NOT EXISTS rollout_stage (
@@ -774,6 +808,9 @@ class RouteStore:
         send_allowed: bool = True,
         wait_token: bytes | None = None,
         wait_deadline: float | None = None,
+        auto_current: Callable[[], bool] | None = None,
+        primary_current: Callable[[], tuple[bool, bool]] | None = None,
+        trial_current: Callable[[float], bool] | None = None,
     ) -> tuple[Route, bool]:
         """Claim one send or one pre-send wait. Only pending authorizes I/O."""
         envelope = _envelope_hash(request)
@@ -877,11 +914,73 @@ class RouteStore:
             )
             if result.rowcount != 1:
                 raise sqlite3.DatabaseError("failed to acquire send claim")
+            # The INSERT and the quota queries can outlast the selected offer.
+            # Leave the transaction before retrying so no provisional counts leak.
+            if lane == "auto" and (auto_current is None or not auto_current()):
+                raise _AutoOfferChanged
+            if charge_primary and primary_current is not None:
+                allowed, healthy = primary_current()
+                if allowed:
+                    return route, True
+                # A normal poll can invalidate the charge without being an outage.
+                if not healthy and pool_id is not None:
+                    self._reset_pool(pool_id)
+                changed = self._conn.execute(
+                    """UPDATE beta_routes SET phase='unsent', primary_at=NULL,
+                              lane=CASE WHEN lane='baseline' THEN 'draft' ELSE lane END
+                       WHERE request_id=? AND generation=? AND backend='primary'
+                         AND phase='pending' AND lane=? AND terminal IS NULL""",
+                    (request_id, generation, lane),
+                )
+                if changed.rowcount != 1:
+                    raise sqlite3.DatabaseError("lost primary draft claim")
+                return dataclasses.replace(
+                    route, phase="unsent", lane="draft" if lane == "baseline" else lane,
+                ), False
+            if route.backend == BACKEND_BETA_LEAN and lane == "trial" and phase == "pending":
+                return self._check_trial(request_id, route, trial_current)
             return route, phase in ("waiting", "pending")
+
+    def _check_trial(
+        self, request_id: str, route: Route, trial_current: Callable[[float], bool] | None,
+        window: tuple[float, float, float, float] | None = None,
+    ) -> tuple[Route, bool]:
+        """Check a newly written, still uncommitted trial after all admission writes."""
+        guard = """ WHERE request_id=? AND binding=? AND backend=? AND origin=? AND center_id=?
+                    AND generation=? AND pool_id=? AND envelope=? AND lane='trial' AND phase=?
+                    AND terminal IS NULL AND NOT EXISTS (
+                        SELECT 1 FROM route_waits w WHERE w.request_id=beta_routes.request_id)"""
+        owner = (
+            request_id, route.binding, route.backend, route.origin, route.center_id,
+            route.generation, route.pool_id, route.envelope,
+        )
+
+        def stored(phase: str) -> bool:
+            return self._conn.execute(
+                "SELECT 1 FROM beta_routes" + guard, (*owner, phase),
+            ).fetchone() is not None
+
+        if not stored("pending"):
+            raise sqlite3.DatabaseError("lost trial claim")
+        current = trial_current is None or trial_current(time.time()) is True
+        if window is not None:
+            # Promotion removed the slot. Its original cutoffs still apply until
+            # this decision, but never revoke a claim once it has committed.
+            start_wall, end_wall, start_mono, end_mono = window
+            wall, mono = time.time(), time.monotonic()
+            current = current and start_wall <= wall < end_wall and start_mono <= mono < end_mono
+        if current:
+            return route, True
+        if self._conn.execute(
+            "UPDATE beta_routes SET phase='unsent'" + guard, (*owner, "pending"),
+        ).rowcount != 1 or not stored("unsent"):
+            raise sqlite3.DatabaseError("lost trial claim")
+        return dataclasses.replace(route, phase="unsent"), False
 
     def resolve_wait(
         self, request_id: str, owner: Route, *, wait_token: bytes,
         ready: Callable[[float], bool] | None = None,
+        trial_current: Callable[[float], bool] | None = None,
     ) -> tuple[Route, bool]:
         """Recheck cached admission under the write lock, or abandon if ready is omitted."""
         with self._lock, self._conn:
@@ -898,12 +997,17 @@ class RouteStore:
             ):
                 return route, False
             # A journal reader cannot recover the original holder's capability.
-            if not isinstance(wait_token, bytes) or len(wait_token) != 16 or not self._conn.execute(
-                """SELECT 1 FROM route_waits WHERE request_id=? AND pool_id=?
-                   AND generation IS ? AND token_hash=?""",
-                (request_id, route.pool_id, route.generation, hashlib.sha256(wait_token).digest()),
-            ).fetchone():
+            if not isinstance(wait_token, bytes) or len(wait_token) != 16:
                 return route, False
+            window = self._conn.execute(
+                """SELECT started_wall, deadline_wall, started_mono, deadline_mono FROM route_waits
+                   WHERE request_id=? AND pool_id=? AND generation IS ? AND token_hash=?""",
+                (request_id, route.pool_id, route.generation, hashlib.sha256(wait_token).digest()),
+            ).fetchone()
+            if window is None:
+                return route, False
+            if not all(isinstance(value, (int, float)) for value in window):
+                raise sqlite3.DatabaseError("invalid wait window")
             if ready is not None:
                 # The callback may only read an in-memory snapshot. Recheck
                 # both deadlines after it returns, before granting a send.
@@ -915,7 +1019,10 @@ class RouteStore:
                     return current, False
             phase = "pending" if ready is not None else "unsent"
             self._finish_wait(request_id, route.pool_id, phase)
-            return dataclasses.replace(route, phase=phase), phase == "pending"
+            route = dataclasses.replace(route, phase=phase)
+            if phase == "pending":
+                return self._check_trial(request_id, route, trial_current, window)
+            return route, False
 
     def transition(
         self, request_id: str, owner: Route, *, phase: str,
@@ -944,12 +1051,14 @@ class RouteStore:
 
         with self._lock, self._conn:
             self._conn.execute("BEGIN IMMEDIATE")
+            window = None
+            if phase == "fallback" and rollout is not None:
+                window = rollout.pressure.window
             now = time.time()
-            if (
-                phase == "fallback" and rollout is not None
-                and not rollout.primary_room(self._conn, now)
-            ):
-                phase = "unsent"
+            if window is not None:
+                assert rollout is not None
+                if not rollout.primary_room(self._conn, now, window):
+                    phase = "unsent"
             # A terminal notification may beat its ACK. Only that same
             # generation's ACK may still complete, without reopening the slot.
             guard = """ WHERE request_id=? AND binding=? AND phase='pending'
@@ -960,8 +1069,8 @@ class RouteStore:
                 request_id, owner.binding, owner.backend, owner.origin, owner.center_id,
                 owner.generation, owner.pool_id, owner.envelope, owner.lane, phase,
             )
-            # This is the instant a confirmed refusal resolves a prior
-            # outage. No observation from before it can count as recovery.
+            # Remember the previous outage before a transfer clears it.
+            resolved_pool = None
             if (
                 owner.lane == "auto" and owner.pool_id and phase in ("fallback", "unsent")
                 and self._conn.execute(
@@ -969,8 +1078,10 @@ class RouteStore:
                     (request_id,),
                 ).fetchone()
             ):
-                self._reset_pool(owner.pool_id)
+                resolved_pool = owner.pool_id
             if phase == "fallback" and primary is not None:
+                if window is not None:
+                    self._conn.execute("SAVEPOINT transfer")
                 updated = Route(
                     primary.backend, owner.binding, "pending", primary.origin, primary.center_id,
                     uuid.uuid4().hex, envelope=owner.envelope, lane="draft",
@@ -988,16 +1099,51 @@ class RouteStore:
                 )
             if result.rowcount != 1:
                 raise sqlite3.DatabaseError("lost send claim")
+            if resolved_pool:
+                self._reset_pool(resolved_pool)
+            if phase == "fallback" and window is not None:
+                # A primary poll can change while the transfer is being written.
+                # Never count this tentative row twice or repeat beta admission.
+                assert rollout is not None
+                allowed, healthy = rollout.primary_check(window, now, time.time)
+                if not allowed:
+                    self._conn.execute("ROLLBACK TO transfer")
+                    result = self._conn.execute(
+                        "UPDATE beta_routes SET phase='unsent'" + guard, expected,
+                    )
+                    if result.rowcount != 1:
+                        raise sqlite3.DatabaseError("lost fallback claim")
+                    if owner.pool_id and (resolved_pool or not healthy):
+                        self._reset_pool(owner.pool_id)
+                    updated = dataclasses.replace(owner, phase="unsent")
+                self._conn.execute("RELEASE transfer")
             return updated
 
     def _reset_pool(self, pool_id: str) -> None:
         self._conn.execute("DELETE FROM rollout_stage WHERE pool_id=?", (pool_id,))
-        self._conn.execute(
+        previous = self._conn.execute(
+            "SELECT paused_ms, pause_order, observed_ms FROM rollout_clock WHERE pool_id=?",
+            (pool_id,),
+        ).fetchone()
+        # The wall high-water mark and the local ordering of this pause are
+        # independent. A backwards clock step must not revive cached offers.
+        paused = int(time.time() * 1000)
+        if previous:
+            paused = max(paused, previous[0], previous[2])
+        order = round(time.monotonic() * 1_000_000_000)
+        health = self._conn.execute(
             """INSERT INTO rollout_health (pool_id, sample_ms, healthy) VALUES (?,?,0)
                ON CONFLICT(pool_id) DO UPDATE SET healthy=0,
                    sample_ms=MAX(sample_ms,excluded.sample_ms)""",
-            (pool_id, int(time.time() * 1000)),
+            (pool_id, paused),
         )
+        clock = self._conn.execute(
+            """INSERT OR REPLACE INTO rollout_clock (pool_id, paused_ms, pause_order, observed_ms)
+               VALUES (?,?,?,0)""",
+            (pool_id, paused, order),
+        )
+        if health.rowcount != 1 or clock.rowcount != 1:
+            raise sqlite3.DatabaseError("failed to record pool pause")
 
     def pause_pool(self, pool_id: str, *, stale_only: bool = False) -> None:
         """Persist monitor outages even if no request arrived during the gap."""
@@ -1005,9 +1151,18 @@ class RouteStore:
             self._conn.execute("BEGIN IMMEDIATE")
             if stale_only:
                 row = self._conn.execute(
-                    "SELECT sample_ms FROM rollout_health WHERE pool_id=?", (pool_id,),
+                    """SELECT CASE WHEN h.healthy=0 THEN c.paused_ms ELSE c.observed_ms END
+                       FROM rollout_health h LEFT JOIN rollout_clock c USING (pool_id)
+                       WHERE h.pool_id=?""",
+                    (pool_id,),
                 ).fetchone()
-                if not row or row[0] >= int((time.time() - 30) * 1000):
+                # A new pool has no progress to discard. An older journal with
+                # progress but no local observation cannot prove it is recent.
+                if row is None:
+                    return
+                local_ms = row[0]
+                now_ms = int(time.time() * 1000)
+                if type(local_ms) is int and 0 < local_ms <= now_ms <= local_ms + 30_000:
                     return
             self._reset_pool(pool_id)
 
@@ -1052,20 +1207,22 @@ class RouteStore:
             completed_at = time.time()
             # Require three samples newer than resolution of an outage. A
             # stalled pending claim can also pause the pool before any poll.
-            if lane == "auto" and pool_id and (
+            resolving = bool(lane == "auto" and pool_id and (
                 uncertain or terminal not in ("passed", "failed")
                 or (phase == "pending" and self._conn.execute(
                     "SELECT 1 FROM rollout_health WHERE pool_id=? AND healthy=0", (pool_id,),
                 ).fetchone())
-            ):
-                self._pause(request_id, pool_id)
+            ))
             result = self._conn.execute(
-                """UPDATE beta_routes SET completed_at=?, terminal=?
+                """UPDATE beta_routes SET completed_at=?, terminal=?,
+                       uncertain=CASE WHEN ? THEN 1 ELSE uncertain END
                    WHERE request_id=? AND terminal IS NULL""",
-                (completed_at, terminal, request_id),
+                (completed_at, terminal, resolving, request_id),
             )
             if result.rowcount != 1:
                 raise sqlite3.DatabaseError("failed to record terminal")
+            if resolving:
+                self._reset_pool(pool_id)
             return 200
 
     def close(self) -> None:
@@ -1630,7 +1787,7 @@ class PmevGrayRouterApp:
                 break
             if ready(now):
                 current, claimed = self.store.resolve_wait(
-                    request_id, owner, wait_token=token, ready=ready,
+                    request_id, owner, wait_token=token, ready=ready, trial_current=ready,
                 )
                 if current != owner:
                     # The short cutoff governs promotion under the writer lock.
@@ -1671,6 +1828,7 @@ class PmevGrayRouterApp:
 
         started = time.monotonic() if trial and config.public_l1_wait_ms else None
         wall_started = time.time() if started is not None else None
+        last_wall, last_mono = wall_started, started
         wait_token = wait_deadline = send_deadline = None
         first_ms = None
         if started is not None:
@@ -1687,39 +1845,107 @@ class PmevGrayRouterApp:
                 and current.target(BACKEND_BETA_LEAN) == config.target(BACKEND_BETA_LEAN)
                 and current.inbound_submit_token == config.inbound_submit_token
                 and current.beta_submit_token == config.beta_submit_token
-                and offer and offer["pool_id"] == pool
+                and not self._missing_credential(BACKEND_BETA_LEAN, incoming_auth)
+                and offer and current.offer_is_current(offer, now)
+                and offer["pool_id"] == pool
                 and offer.get("l1_environment") == request.get("environment_id")
-                and offer["as_of_ms"] <= now * 1000 < offer["valid_until_ms"]
                 and offer["review_ready"] and offer["shared_free"] > 0
+            )
+
+        def trial_offer(now: float) -> dict[str, Any] | None:
+            nonlocal last_wall, last_mono
+            pools = self.pools
+            if not (
+                (last_wall is None or last_wall <= now)
+                and pools and pool and pools.has_origin(pool, config.beta_url)
+            ):
+                return None
+            sample = pools.snapshot(pool)
+            # A narrower policy can still cover the same declaration. Recheck
+            # the actual size and the pinned credentials after reading the cache.
+            active = self.config
+            checked_at = time.time()
+            if not (
+                sample and checked_at >= now and trial_eligible(sample, checked_at)
+                and pools.has_origin(pool, config.beta_url)
+                and active is self.config and pools is self.pools
+            ):
+                return None
+            mono = time.monotonic()
+            if last_mono is not None and not last_mono <= mono:
+                return None
+            if send_deadline is not None and not mono < send_deadline < float("inf"):
+                return None
+            last_wall, last_mono = checked_at, mono
+            return sample
+
+        def trial_current(now: float) -> bool:
+            sample = trial_offer(now)
+            return bool(
+                sample and (first_ms is None or sample["as_of_ms"] > first_ms)
+                and sample["formal_compute"]["free"] > 0
+                and sample["formal_compute"]["members"] > 0
             )
 
         def trial_phase(now: float) -> str:
             nonlocal first_ms
-            if not (
-                (wall_started is None or wall_started <= now)
-                and self.pools and pool and self.pools.has_origin(pool, config.beta_url)
-            ):
-                return "unsent"
-            sample = self.pools.snapshot(pool)
-            checked_at = time.time()
-            if not (sample and checked_at >= now and trial_eligible(sample, checked_at)):
+            sample = trial_offer(now)
+            if not sample:
                 return "unsent"
             formal = sample["formal_compute"]
-            if started is not None:
-                checked_mono = time.monotonic()
-                if not started <= checked_mono < send_deadline < float("inf"):
-                    return "unsent"
-                if formal["free"] == formal["members"] == 0 and checked_mono < wait_deadline:
-                    first_ms = sample["as_of_ms"]
-                    return "waiting"
+            if (
+                wait_deadline is not None and last_mono is not None and last_mono < wait_deadline
+                and formal["free"] == formal["members"] == 0
+            ):
+                first_ms = sample["as_of_ms"]
+                return "waiting"
             return "pending" if formal["free"] > 0 and formal["members"] > 0 else "unsent"
+
+        sample: dict[str, Any] | None = None
+        reader: PoolReader | None = None
+        last_read = 0.0
+        primary_window: tuple[float, float, int] | None = None
+
+        def read_offer() -> tuple[dict[str, Any] | None, tuple[float, float, int], float]:
+            nonlocal sample, reader, last_read
+            assert self.rollout is not None
+            reader = self.pools
+            sample = reader.snapshot(pool) if reader else None
+            window = self.rollout.pressure.window
+            checked_at = time.time()
+            if checked_at < last_read or reader is not self.pools:
+                sample = None
+            last_read = max(last_read, checked_at)
+            return sample, window, last_read
+
+        def primary_current() -> tuple[bool, bool]:
+            assert self.rollout and primary_window is not None
+            allowed, healthy = self.rollout.primary_check(primary_window, last_read, time.time)
+            if not allowed and retries < 2:
+                raise _AutoOfferChanged
+            return allowed, healthy
+
+        def auto_current() -> bool:
+            # An identical refresh is usable only if the new generation itself
+            # still satisfies all local deadlines on the same reader.
+            if self.rollout is None:
+                return False
+            current = reader.snapshot(pool) if reader else None
+            window = self.rollout.pressure.window
+            checked_at = time.time()
+            return bool(
+                reader is self.pools and sample is not None
+                and checked_at >= last_read and current == sample
+                and self.config is config and self.config.auto_draft
+                and self.rollout.offer_is_current(current, checked_at, window)
+            )
 
         def select_backend(
             db: sqlite3.Connection, now: float,
         ) -> tuple[Target, str, str | None, str | None]:
             # Only a new ID reaches this callback, under the claim write lock.
             # A preflight error cannot reclassify a prior send, even after a restart.
-            nonlocal local_rejection, longest_signature_bytes
+            nonlocal local_rejection, longest_signature_bytes, primary_window, last_read
             env = request.get("environment_id")
             valid_env = trial and isinstance(env, str) and bool(env.strip())
             trial_shape = (
@@ -1789,11 +2015,10 @@ class PmevGrayRouterApp:
                 and not self._missing_credential(BACKEND_BETA_LEAN, incoming_auth)
                 and _is_shared_draft(parsed)
             )
-            sample = self.pools.snapshot(pool) if eligible and self.pools else None
-            if sample and sample.get("l1_environment") != request.get("environment_id"):
-                eligible = False
-            if eligible and policy is not None and policy(parsed) is True:
-                return self.config.target(BACKEND_BETA_LEAN), "pending", None, None
+            if eligible and policy is not None:
+                offer = self.pools.snapshot(pool) if self.pools else None
+                if (not offer or offer.get("l1_environment") == env) and policy(parsed) is True:
+                    return self.config.target(BACKEND_BETA_LEAN), "pending", None, None
             if not self.config.terminal_token:
                 return primary, "pending", None, None
 
@@ -1802,12 +2027,24 @@ class PmevGrayRouterApp:
             lane = "probe" if request.get("bench_id") == "lean4-auto-close" else "draft"
             owner_pool = None
             if self.rollout:
+                primary_window = None
+                last_read = max(last_read, now)
                 if eligible:
-                    lane = self.rollout.choose(db, now, request["environment_id"], sample)
-                    owner_pool = pool
+                    choice = self.rollout.choose(db, now, request["environment_id"], read_offer)
+                    if choice is not None:
+                        lane, owner_pool = choice, pool
+                if lane == "auto" and retries >= 2:
+                    # Continuous changes consume one opportunity and still
+                    # respect the primary queue, minute and concurrency limits.
+                    lane = "baseline"
                 if lane == "auto":
-                    return self.config.target(BACKEND_BETA_LEAN), "pending", owner_pool, lane
-                if not self.rollout.primary_room(db, now):
+                    return config.target(BACKEND_BETA_LEAN), "pending", owner_pool, lane
+                primary_window = self.rollout.pressure.window
+                # A new poll cannot see a charge backdated to the start of the
+                # transaction. Re-select within the same bounded retry budget.
+                if retries < 2 and now < primary_window[1] <= time.time():
+                    raise _AutoOfferChanged
+                if not self.rollout.primary_room(db, now, primary_window):
                     return primary, "unsent", owner_pool, lane
             return primary, "pending", owner_pool, lane
 
@@ -1821,11 +2058,20 @@ class PmevGrayRouterApp:
             and request.get("capability") != "lean4:l1-draft"
         ):
             retry_phase = "retryable"
-        route, claimed = self.store.claim(
-            request_id, binding, request, select_backend, primary,
-            retry_phase=retry_phase, send_allowed=send_allowed,
-            wait_token=wait_token, wait_deadline=wait_deadline,
-        )
+        retries = 0
+        while True:
+            try:
+                route, claimed = self.store.claim(
+                    request_id, binding, request, select_backend, primary,
+                    retry_phase=retry_phase, send_allowed=send_allowed,
+                    wait_token=wait_token, wait_deadline=wait_deadline,
+                    auto_current=auto_current if self.rollout else None,
+                    primary_current=primary_current if self.rollout else None,
+                    trial_current=trial_current if trial else None,
+                )
+                break
+            except _AutoOfferChanged:
+                retries += 1
         if claimed and route.phase == "waiting":
             assert wait_token is not None and wait_deadline is not None and first_ms is not None
             owner = route
@@ -1839,18 +2085,9 @@ class PmevGrayRouterApp:
                     and active.beta_submit_token == config.beta_submit_token
                     and not self._missing_credential(BACKEND_BETA_LEAN, incoming_auth)
                     and owner.matches(target) and owner.pool_id == pool == active.pool_id
-                    and pools.has_origin(pool, target.origin)
                 ):
                     return False
-                current = pools.snapshot(pool)
-                checked_at = time.time()
-                return bool(
-                    active is self.config and pools is self.pools
-                    and current and current["as_of_ms"] > first_ms and checked_at >= now
-                    and trial_eligible(current, checked_at)
-                    and current["formal_compute"]["free"] > 0
-                    and current["formal_compute"]["members"] > 0
-                )
+                return trial_current(now) and active is self.config and pools is self.pools
 
             route, claimed = self._wait_for_public_l1(
                 request_id, owner, wait_token, wait_deadline, ready,

@@ -1,7 +1,7 @@
 """Local PMEV capacity protocol tests. No production configuration required."""
 from __future__ import annotations
 
-import importlib.util
+import copy
 import json
 import os
 import pathlib
@@ -10,14 +10,13 @@ import threading
 import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
 from unittest.mock import patch
 
 PATH = pathlib.Path(__file__).resolve().parents[1] / "deploy" / "production" / "pmev_pool.py"
-SPEC = importlib.util.spec_from_file_location("pmev_pool", PATH)
-assert SPEC and SPEC.loader
-pool = importlib.util.module_from_spec(SPEC)
+# Use the same snapshot type as the production router.
 with patch.object(sys, "path", [str(PATH.parent), *sys.path]):
-    SPEC.loader.exec_module(pool)
+    import pmev_pool as pool
 
 
 def sample(now: int, worker: str = "a", name: str = "pool") -> dict:
@@ -33,6 +32,351 @@ def sample(now: int, worker: str = "a", name: str = "pool") -> dict:
         "queued_jobs": 1, "queued_trusted_jobs": 0, "queued_draft_jobs": 1, "leased_jobs": 2,
         "workers": [{"worker_id": worker, "member_id": worker, "ready": True}],
     }
+
+
+class PoolReaderTimeTests(unittest.TestCase):
+    A, B = "http://127.0.0.1:1", "http://127.0.0.1:2"
+
+    def setUp(self):
+        self.wall_ms = 10_000
+        self.elapsed_ms = 0
+        self.enterContext(patch.object(pool, "_now_ms", lambda: self.wall_ms))
+        clock = SimpleNamespace(monotonic=lambda: self.elapsed_ms / 1000)
+        self.enterContext(patch.object(pool, "time", clock))
+        self.fetch = self.enterContext(patch.object(pool, "_fetch"))
+
+    def advance(self, ms):
+        self.wall_ms += ms
+        self.elapsed_ms += ms
+
+    def read_once(self, report):
+        self.fetch.return_value = report
+        reader = pool.PoolReader({"pool": [self.A]}, "one")
+        reader.refresh()
+        return reader
+
+    def test_only_controlled_refresh_accepts_small_clock_leads(self):
+        for offset, lifetime in [(-9999, 10_000), (0, 1), (1200, 10_000), (2000, 30_000)]:
+            with self.subTest(offset=offset, lifetime=lifetime):
+                start = self.wall_ms + offset
+                report = sample(start)
+                report["pool_v2"]["valid_until_ms"] = start + lifetime
+                if offset > 0:
+                    with self.assertRaises(ValueError):
+                        pool._merge("pool", [report], self.wall_ms)
+                expected = pool._merge("pool", [copy.deepcopy(report)], max(start, self.wall_ms))
+                reader = self.read_once(report)
+                offer = reader.snapshot("pool")
+                self.assertIsInstance(offer, dict)
+                self.assertTrue(offer.is_fresh(self.wall_ms / 1000))
+                self.assertEqual(json.loads(json.dumps(offer)), expected["pool_v2"])
+                stats = reader.stats("pool")
+                self.assertIs(type(stats["pool_v2"]), dict)
+                self.assertEqual(json.loads(json.dumps(stats)), expected)
+
+    def test_invalid_clock_windows_cannot_authorize_a_snapshot(self):
+        for start, end in [
+            (12_001, 12_002), (9000, 10_000), (9000, 9999),
+            (11_200, 11_200), (11_200, 11_199), (11_200, 41_201),
+            (-1, 10_001), (True, 10_001), (10_000.0, 10_001), ("10000", 10_001),
+            (10_000, True), (10_000, 10_001.0), (10_000, "10001"),
+        ]:
+            with self.subTest(start=start, end=end):
+                report = sample(self.wall_ms)
+                report["pool_v2"].update(as_of_ms=start, valid_until_ms=end)
+                reader = self.read_once(report)
+                self.assertIsNone(reader.snapshot("pool"))
+                self.assertIsNone(reader.stats("pool"))
+
+    def test_far_future_packet_cannot_gain_a_new_lifetime_by_reappearing(self):
+        stamp = self.wall_ms + 2500
+        late = sample(stamp)
+        late["pool_v2"]["valid_until_ms"] = stamp + 1000
+        reader = self.read_once(late)
+        self.assertIsNone(reader.snapshot())
+        # A normal new report must still work after an implausible timestamp.
+        self.advance(100)
+        self.fetch.return_value = sample(self.wall_ms)
+        reader.refresh()
+        self.assertIsNotNone(reader.snapshot())
+        self.advance(900)
+        self.fetch.return_value = late
+        reader.refresh()
+        self.assertIsNone(reader.snapshot())
+        self.fetch.return_value = sample(stamp + 1)
+        reader.refresh()
+        self.assertEqual(reader.snapshot()["as_of_ms"], stamp + 1)
+
+    def test_wire_fields_cannot_override_local_snapshot_bounds(self):
+        start = self.wall_ms + 1200
+        report = sample(start)
+        report["pool_v2"].update(valid_until_ms=start + 125, is_fresh=True,
+                                 _windows=[], _latest={"wall_end": start + 10_000})
+        reader = self.read_once(report)
+        offer = reader.snapshot()
+        self.assertEqual(reader.stats("pool")["pool_v2"], report["pool_v2"])
+        self.assertTrue(offer.is_fresh(self.wall_ms / 1000))
+        for field in ("as_of_ms", "valid_until_ms"):
+            altered = reader.snapshot()
+            altered[field] += 1
+            self.assertFalse(altered.is_fresh(self.wall_ms / 1000))
+            self.assertEqual(reader.snapshot()[field], report["pool_v2"][field])
+        self.assertFalse(offer.is_fresh((self.wall_ms - 1) / 1000))
+        self.assertFalse(offer.is_fresh((self.wall_ms + 125) / 1000))
+        self.advance(125)
+        self.assertIsNone(reader.snapshot())
+
+    def test_short_lifetime_includes_fetch_time(self):
+        def delayed_reply(origin, token):
+            self.advance(125)
+            return report
+
+        self.fetch.side_effect = delayed_reply
+        for lifetime in (126, 125):
+            with self.subTest(lifetime=lifetime):
+                start = self.wall_ms + 1200
+                report = sample(start)
+                report["pool_v2"]["valid_until_ms"] = start + lifetime
+                reader = self.read_once(report)
+                if lifetime == 126:
+                    self.assertIsNotNone(reader.snapshot())
+                    self.advance(1)
+                self.assertIsNone(reader.snapshot())
+                self.assertIsNone(reader.stats("pool"))
+
+    def test_reread_and_failed_refresh_cannot_renew_a_short_sample(self):
+        start = self.wall_ms + 1200
+        report = sample(start)
+        report["pool_v2"]["valid_until_ms"] = start + 125
+        reader = self.read_once(report)
+        first = reader.snapshot()
+        self.assertTrue(first.is_fresh(self.wall_ms / 1000))
+        self.advance(64)
+        reader.refresh()
+        duplicate = reader.snapshot()
+        self.assertTrue(duplicate.is_fresh(self.wall_ms / 1000))
+        self.fetch.side_effect = OSError("offline")
+        reader.refresh()
+        self.assertIsNone(reader.snapshot())
+        self.assertIsNone(reader.stats("pool"))
+        self.fetch.side_effect = None
+        self.advance(61)
+        for offer in (first, duplicate):
+            self.assertFalse(offer.is_fresh(self.wall_ms / 1000))
+        reader.refresh()
+        self.assertIsNone(reader.snapshot())
+        self.fetch.return_value = sample(start)  # Same timestamp, longer advertised life.
+        reader.refresh()
+        self.assertIsNone(reader.snapshot())
+        self.fetch.return_value = sample(start + 1)
+        reader.refresh()
+        self.assertEqual(reader.snapshot()["as_of_ms"], start + 1)
+
+    def test_monotonic_deadline_holds_even_with_a_frozen_wall_clock(self):
+        report = sample(self.wall_ms + 1200)
+        report["pool_v2"]["valid_until_ms"] = report["pool_v2"]["as_of_ms"] + 125
+        reader = self.read_once(report)
+        offer = reader.snapshot()
+        self.elapsed_ms = 124
+        self.assertTrue(offer.is_fresh(self.wall_ms / 1000))
+        self.elapsed_ms = 125
+        self.assertFalse(offer.is_fresh(self.wall_ms / 1000))
+        self.assertIsNone(reader.snapshot())
+        reader.refresh()
+        self.assertIsNone(reader.snapshot())
+
+    def test_wall_expiry_survives_rollback_and_reread(self):
+        reader = self.read_once(sample(self.wall_ms - 9999))
+        offer = reader.snapshot()
+        self.assertTrue(offer.is_fresh(self.wall_ms / 1000))
+        self.wall_ms += 1
+        self.assertFalse(offer.is_fresh(self.wall_ms / 1000))
+        self.assertIsNone(reader.snapshot())
+        self.wall_ms -= 1
+        self.assertFalse(offer.is_fresh(self.wall_ms / 1000))
+        self.assertIsNone(reader.snapshot())
+        reader.refresh()
+        self.assertIsNone(reader.snapshot())
+
+    def test_already_expired_on_first_fetch_stays_expired_after_rollback(self):
+        reader = self.read_once(sample(self.wall_ms - 10_000))
+        self.assertIsNone(reader.snapshot())
+        self.wall_ms -= 1
+        reader.refresh()
+        self.assertIsNone(reader.snapshot())
+        self.fetch.return_value = sample(self.wall_ms)
+        reader.refresh()
+        self.assertIsNotNone(reader.snapshot())
+
+    def test_wall_expiry_while_cache_is_empty_survives_rollback(self):
+        reader = self.read_once(sample(self.wall_ms - 9999))
+        self.assertIsNotNone(reader.snapshot())
+        self.fetch.side_effect = OSError("offline")
+        reader.refresh()
+        self.assertIsNone(reader.snapshot())
+        self.wall_ms += 1
+        self.assertIsNone(reader.snapshot())
+        self.wall_ms -= 1
+        self.fetch.side_effect = None
+        reader.refresh()
+        self.assertIsNone(reader.snapshot())
+
+    def test_incomplete_refresh_still_counts_against_a_successful_lanes_lifetime(self):
+        start = self.wall_ms + 1200
+        reports = {self.B: sample(start, "b")}
+        reports[self.B]["pool_v2"]["valid_until_ms"] = start + 125
+
+        def partial_reply(origin, token):
+            if origin not in reports:
+                raise OSError("offline")
+            return reports[origin]
+
+        self.fetch.side_effect = partial_reply
+        reader = pool.PoolReader({"pool": [self.A, self.B]}, {self.A: "one", self.B: "two"})
+        reader.refresh()
+        self.assertIsNone(reader.snapshot())
+        self.advance(125)
+        reports[self.A] = sample(self.wall_ms + 1200)
+        reader.refresh()
+        self.assertIsNone(reader.snapshot())
+        reports[self.B] = sample(start + 1, "b")
+        reader.refresh()
+        self.assertEqual(reader.stats("pool")["total_workers"], 2)
+
+    def test_ahead_lanes_keep_original_order_and_reject_simultaneous_conflicts(self):
+        older = sample(self.wall_ms + 1100)
+        newer = sample(self.wall_ms + 1200, "b")
+        v = newer["pool_v2"]
+        v["shared_free"] = v["l1"]["free"] = v["formal_compute"]["free"] = 0
+        for left, right in [(older, newer), (newer, older)]:
+            reports = {self.A: left, self.B: right}
+            self.fetch.side_effect = lambda origin, token, reports=reports: reports[origin]
+            reader = pool.PoolReader({"pool": [self.A, self.B]}, {self.A: "one", self.B: "two"})
+            reader.refresh()
+            self.assertEqual(reader.snapshot(), v)
+            reports[self.A] = sample(self.wall_ms + 1300)
+            reports[self.B] = sample(self.wall_ms + 1300, "b")
+            reader.refresh()
+            self.assertEqual(reader.stats("pool")["total_workers"], 2)
+            reports[self.A] = sample(self.wall_ms + 1400)
+            reports[self.B] = sample(self.wall_ms + 1400, "b")
+            reports[self.B]["busy_slots"] = 1
+            reader.refresh()
+            self.assertIsNone(reader.snapshot())
+            self.assertIsNone(reader.stats("pool"))
+
+    def test_longer_lived_lane_cannot_extend_another_lanes_validity(self):
+        start = self.wall_ms + 1100
+        reports = {self.A: sample(start), self.B: sample(start + 100, "b")}
+        reports[self.A]["pool_v2"]["valid_until_ms"] = start + 125
+        self.fetch.side_effect = lambda origin, token: reports[origin]
+        reader = pool.PoolReader({"pool": [self.A, self.B]}, {self.A: "one", self.B: "two"})
+        reader.refresh()
+        offer = reader.snapshot()
+        self.assertEqual(offer["as_of_ms"], start + 100)
+        self.advance(125)
+        self.assertFalse(offer.is_fresh(self.wall_ms / 1000))
+        self.assertIsNone(reader.snapshot())
+        reader.refresh()
+        self.assertIsNone(reader.snapshot())
+
+    def test_rejected_stamp_survives_32_later_clock_errors(self):
+        stamp = self.wall_ms + 34_000
+        old = sample(stamp)
+        old["pool_v2"]["valid_until_ms"] = stamp + 125
+        reader = self.read_once(old)
+        self.addCleanup(reader.close)
+        self.assertIsNone(reader.snapshot())
+        for i in range(1, 33):
+            self.advance(1000)
+            self.fetch.return_value = sample(stamp + 1000 * i)
+            reader.refresh()
+            self.assertIsNone(reader.snapshot())
+
+        # Now only 1 s ahead, the first packet must not get a fresh 125 ms.
+        self.advance(1000)
+        self.fetch.return_value = old
+        reader.refresh()
+        self.assertIsNone(reader.snapshot())
+        self.assertIsNone(reader.stats("pool"))
+        self.fetch.return_value = sample(self.wall_ms)
+        reader.refresh()
+        self.assertEqual(reader.snapshot()["as_of_ms"], self.wall_ms)
+        self.fetch.return_value = old
+        reader.refresh()
+        self.assertIsNone(reader.snapshot())
+
+    def test_replaced_snapshot_and_unchanged_lane_keep_their_original_bounds(self):
+        stamp = self.wall_ms + 1200
+        reports = {self.A: sample(stamp), self.B: sample(stamp + 1, "b")}
+        reports[self.A]["pool_v2"]["valid_until_ms"] = stamp + 125
+        self.fetch.side_effect = lambda origin, token: reports[origin]
+        reader = pool.PoolReader({"pool": [self.A, self.B]}, {self.A: "one", self.B: "two"})
+        self.addCleanup(reader.close)
+        reader.refresh()
+        first = reader.snapshot()
+        self.assertTrue(first.is_fresh(self.wall_ms / 1000))
+        paused_ms = self.wall_ms + 1
+        self.advance(64)
+        reader.refresh()
+        duplicate = reader.snapshot()
+        self.assertEqual(first, duplicate)
+        self.assertFalse(first.is_fresh(self.wall_ms / 1000))
+        self.assertTrue(duplicate.is_fresh(self.wall_ms / 1000))
+
+        # B is new, but A was first seen before the pause and expires first.
+        reports[self.B] = sample(stamp + 2, "b")
+        reader.refresh()
+        mixed = reader.snapshot()
+        self.assertFalse(duplicate.is_fresh(self.wall_ms / 1000))
+        self.assertEqual(mixed["as_of_ms"], stamp + 2)
+        self.assertFalse(mixed.recovery_after(paused_ms, 0))
+        self.advance(61)
+        self.assertFalse(mixed.is_fresh(self.wall_ms / 1000))
+        self.assertIsNone(reader.snapshot())
+        self.assertIsNone(reader.stats("pool"))
+        reports[self.A] = sample(stamp + 3)
+        reader.refresh()
+        self.assertFalse(reader.snapshot().recovery_after(paused_ms, 0))
+        reports[self.A] = sample(paused_ms + 2001)
+        reports[self.B] = sample(paused_ms + 2002, "b")
+        reader.refresh()
+        self.assertTrue(reader.snapshot().recovery_after(paused_ms, 0))
+
+    def test_late_reply_cannot_restart_its_lifetime_on_the_next_refresh(self):
+        stamp = self.wall_ms + 2000
+        old = sample(stamp)
+        old["pool_v2"]["valid_until_ms"] = stamp + 125
+        entered, release = threading.Event(), threading.Event()
+        workers = []
+
+        def delayed(origin, token):
+            workers.append(threading.current_thread())
+            entered.set()
+            if not release.wait(2):
+                raise OSError("fixture timeout")
+            return old
+
+        self.fetch.side_effect = delayed
+        reader = pool.PoolReader({"pool": [self.A]}, "one")
+        self.addCleanup(reader.close)
+        self.addCleanup(release.set)
+        with patch.object(pool, "TIMEOUT", 0.01):
+            reader.refresh()
+        self.assertTrue(entered.wait(1))
+        self.advance(900)
+        release.set()
+        workers[0].join(1)
+        self.assertFalse(workers[0].is_alive())
+        self.assertIsNone(reader.snapshot())
+        self.advance(900)
+        self.fetch.side_effect = None
+        self.fetch.return_value = old
+        reader.refresh()
+        self.assertIsNone(reader.snapshot())
+        self.fetch.return_value = sample(stamp + 1)
+        reader.refresh()
+        self.assertEqual(reader.snapshot()["as_of_ms"], stamp + 1)
 
 
 class PoolTests(unittest.TestCase):
@@ -185,6 +529,7 @@ class PoolTests(unittest.TestCase):
 
         class Handler(BaseHTTPRequestHandler):
             redirect = False
+            truncated = False
 
             def do_GET(self):
                 requests.append((self.path, self.headers.get("Authorization")))
@@ -193,9 +538,12 @@ class PoolTests(unittest.TestCase):
                     self.send_header("Location", "/other")
                     self.end_headers()
                     return
+                data = json.dumps(sample(pool._now_ms())).encode()
                 self.send_response(200)
+                if Handler.truncated:
+                    self.send_header("Content-Length", str(len(data) + 1))
                 self.end_headers()
-                self.wfile.write(json.dumps(sample(pool._now_ms())).encode())
+                self.wfile.write(data)
 
             def log_message(self, *_):
                 pass
@@ -222,6 +570,11 @@ class PoolTests(unittest.TestCase):
         with patch.object(pool, "_now_ms", return_value=reader.snapshot()["valid_until_ms"]):
             self.assertIsNone(reader.snapshot())
             self.assertIsNone(reader.stats("pool"))
+        # Complete JSON is insufficient if a promised byte is missing.
+        Handler.truncated = True
+        with self.assertRaises(ValueError):
+            pool._fetch(origin, "local-fixture")
+        Handler.truncated = False
         Handler.redirect = True
         reader.refresh()
         self.assertIsNone(reader.snapshot())
