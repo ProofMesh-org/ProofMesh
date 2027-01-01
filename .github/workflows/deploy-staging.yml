@@ -11,6 +11,7 @@ on:
       - 'deploy/proofmesh-host-deploy.sh'
       - 'scripts/staging_smoke.sh'
       - 'scripts/validate_staging_origin.sh'
+      - 'deploy/gemini-staging/**'
   workflow_dispatch:
     inputs:
       skip_rust_ci:
@@ -65,6 +66,29 @@ jobs:
           cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-rust-layers -- --self-test
           cargo run --quiet --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-verifier-image -- deploy/Dockerfile.verifier
 
+  gateway:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: deploy/gemini-staging
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Test OAuth, build the offline release and smoke-test Compose
+        working-directory: deploy/gemini-staging
+        run: bash build.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/dev'
+        with:
+          name: gemini-staging-release
+          path: ${{ runner.temp }}/gemini.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
   build:
     uses: ./.github/workflows/build-host.yml
     with:
@@ -81,9 +105,10 @@ jobs:
     uses: ./.github/workflows/ci-rust.yml
 
   deploy:
-    needs: [verify, build, rust]
+    needs: [verify, build, rust, gateway]
     if: >-
       always() && !cancelled() &&
+      needs.gateway.result == 'success' &&
       needs.verify.result == 'success' &&
       needs.build.result == 'success' &&
       (needs.rust.result == 'success' ||
@@ -99,7 +124,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          sparse-checkout: scripts
+          sparse-checkout: |
+            scripts
+            deploy/gemini-staging
           persist-credentials: false
       - name: Validate staging origin
         env:
@@ -175,3 +202,29 @@ jobs:
           EXPECTED_SHA: ${{ github.sha }}
           STAGING_SMOKE_RETRIES: '4'
         run: bash scripts/staging_smoke.sh
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: vars.STAGING_GEMINI_ENABLED == '1'
+        with:
+          name: gemini-staging-release
+          path: ${{ runner.temp }}
+      - name: Deploy Gemini through the dedicated forced command and check public discovery
+        if: vars.STAGING_GEMINI_ENABLED == '1'
+        env:
+          STAGING_HOST: ${{ secrets.STAGING_HOST }}
+          STAGING_USER: ${{ secrets.STAGING_USER }}
+          STAGING_PORT: ${{ secrets.STAGING_PORT }}
+          GATEWAY_KEY: ${{ secrets.STAGING_GEMINI_SSH_KEY }}
+          ORIGIN: ${{ vars.PROOFMESH_STAGING_ORIGIN }}
+        run: |
+          set -euo pipefail
+          test "$ORIGIN" = https://proofmesh.atan2.cc
+          key="$(mktemp)"
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "${GATEWAY_KEY:?missing staging gateway key}" | tr -d '\r' > "$key"
+          unset GATEWAY_KEY
+          ssh -i "$key" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes \
+            -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 \
+            -p "${STAGING_PORT:-22}" "${STAGING_USER}@${STAGING_HOST}" \
+            "compose-v1 gemini ${GITHUB_SHA}" < "$RUNNER_TEMP/gemini.tar.gz"
+          node deploy/gemini-staging/smoke.mjs "$ORIGIN"

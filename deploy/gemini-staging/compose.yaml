@@ -1,0 +1,25 @@
+name: proofmesh-gemini
+services:
+  gemini:
+    image: ${GEMINI_IMAGE:?missing gateway image}
+    pull_policy: never
+    # The unmodified gateway listens only on 127.0.0.1:8787.
+    network_mode: host
+    env_file: [./gateway.env]
+    volumes:
+      - type: bind
+        source: ./secrets
+        target: /run/secrets
+        read_only: true
+        bind:
+          create_host_path: false
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    ulimits:
+      core: 0
+    mem_limit: 256m
+    pids_limit: 64
+    restart: unless-stopped
+    logging:
+      driver: none
