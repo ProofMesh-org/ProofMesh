@@ -26,6 +26,7 @@ pub struct TierConfig {
 #[derive(Clone, Default)]
 pub struct Directory {
     pub(super) models: Vec<pm_data::ModelTierRow>,
+    pub(super) audit: Vec<pm_data::ModelTierAuditRow>,
     names: BTreeMap<String, usize>,
 }
 
@@ -49,6 +50,7 @@ impl TierConfig {
             directory: Directory {
                 names,
                 models: snapshot.models,
+                audit: snapshot.audit,
             },
             tier_overrides: snapshot.tier_overrides,
             member_tier_overrides: snapshot.member_tier_overrides,

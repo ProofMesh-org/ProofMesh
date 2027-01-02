@@ -26,6 +26,7 @@ pub async fn check(pool: &PgPoolHandle, bundle: &SchemaMigrationBundle) {
         vec![rule("k3.1-pro", "S"), rule("private-model", "C")],
     )]);
     let first = repo.init_model_tiers(&global, &members).await.unwrap();
+    assert!(first.audit.is_empty());
     assert_eq!(first.models.len(), 61);
     assert_eq!(
         first.models.iter().map(|m| m.aliases.len()).sum::<usize>(),
@@ -61,6 +62,8 @@ pub async fn check(pool: &PgPoolHandle, bundle: &SchemaMigrationBundle) {
         source: "override".into(),
     };
     let added = repo.put_model_tier("admin", &row).await.unwrap();
+    assert_eq!(added.audit.len(), 1);
+    assert_eq!(added.audit[0].actor, "admin");
     let mut row = row;
     row.version = added.models.last().unwrap().version.clone();
     assert_eq!(added.models.last(), Some(&row));
@@ -111,13 +114,16 @@ pub async fn check(pool: &PgPoolHandle, bundle: &SchemaMigrationBundle) {
             .unwrap(),
         added
     );
-    assert_eq!(
-        restart
-            .delete_model_tier("owner", "example", &row.version)
-            .await
-            .unwrap(),
-        first
-    );
+    let mut deleted = restart
+        .delete_model_tier("owner", "example", &row.version)
+        .await
+        .unwrap();
+    let recent = std::mem::take(&mut deleted.audit);
+    assert_eq!(deleted, first);
+    assert_eq!(&recent[1..], added.audit);
+    assert_eq!(recent[0].actor, "owner");
+    assert_eq!(recent[0].action, "delete");
+    assert_eq!(recent[0].aliases, row.aliases);
     assert!(matches!(
         restart
             .delete_model_tier("owner", "example", &row.version)
@@ -132,6 +138,25 @@ pub async fn check(pool: &PgPoolHandle, bundle: &SchemaMigrationBundle) {
     .await
     .unwrap();
     assert_eq!(audit, [rule("admin", "put"), rule("owner", "delete")]);
+    // Cross a decimal digit boundary, with identical timestamps and nullable tiers.
+    sqlx::query(
+        "INSERT INTO pm_model_audit(actor,changed_at,action,model_id,aliases)
+         SELECT 'admin',to_timestamp(1700000000.75),'put','test-' || i,'{}'
+         FROM generate_series(1,22) i ORDER BY i",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    let reloaded = restart
+        .init_model_tiers(&[], &BTreeMap::new())
+        .await
+        .unwrap();
+    assert_eq!(reloaded.audit.len(), 20);
+    for (index, event) in reloaded.audit.iter().enumerate() {
+        assert_eq!(event.model_id, format!("test-{}", 22 - index));
+        assert_eq!(event.changed_at, 1700000000);
+        assert_eq!(event.tier, None);
+    }
     assert!(!sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS(SELECT FROM pm_model_names WHERE name='example-alias')"
     )

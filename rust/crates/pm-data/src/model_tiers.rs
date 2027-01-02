@@ -3,7 +3,7 @@
 //! rolls back both the edit and its audit record.
 use crate::{DataError, PgRepositories};
 use serde::{Deserialize, Serialize};
-use sqlx::{PgConnection, Postgres, Transaction};
+use sqlx::{PgConnection, Postgres, Row, Transaction};
 use std::collections::{BTreeMap, HashSet};
 
 type Rules = Vec<(String, String)>;
@@ -17,9 +17,21 @@ pub struct ModelTierRow {
     pub source: String,
 }
 
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct ModelTierAuditRow {
+    pub id: String,
+    pub actor: String,
+    pub changed_at: i64,
+    pub action: String,
+    pub model_id: String,
+    pub tier: Option<String>,
+    pub aliases: Vec<String>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TierSnapshot {
     pub models: Vec<ModelTierRow>,
+    pub audit: Vec<ModelTierAuditRow>,
     pub tier_overrides: Rules,
     pub member_tier_overrides: BTreeMap<String, Rules>,
 }
@@ -317,6 +329,26 @@ async fn commit_snapshot(mut tx: Transaction<'_, Postgres>) -> Result<TierSnapsh
             rules.push((key, tier));
         }
     }
+    // Read the admin history under the same directory lock as the rows.
+    // Use the numeric PK for order and expose it losslessly to JS as text.
+    snapshot.audit = sqlx::query(
+        "SELECT a.id::text AS id,actor,floor(extract(epoch FROM changed_at))::bigint AS changed_at,
+                action,model_id,tier,aliases
+         FROM pm_model_audit a ORDER BY a.id DESC LIMIT 20",
+    )
+    .try_map(|row: sqlx::postgres::PgRow| {
+        Ok(ModelTierAuditRow {
+            id: row.try_get("id")?,
+            actor: row.try_get("actor")?,
+            changed_at: row.try_get("changed_at")?,
+            action: row.try_get("action")?,
+            model_id: row.try_get("model_id")?,
+            tier: row.try_get("tier")?,
+            aliases: row.try_get("aliases")?,
+        })
+    })
+    .fetch_all(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(snapshot)
 }

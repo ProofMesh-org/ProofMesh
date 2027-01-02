@@ -20,6 +20,11 @@ impl TierSnapshot {
         &self.config.directory.models
     }
 
+    /// Admin-only metadata. Excluded from public summaries and rule digests.
+    pub fn admin_audit(&self) -> &[pm_data::ModelTierAuditRow] {
+        &self.config.directory.audit
+    }
+
     /// Build derived data off the request executor and outside the write lock.
     pub fn prepare(config: TierConfig) -> Self {
         let global = &config.tier_overrides;

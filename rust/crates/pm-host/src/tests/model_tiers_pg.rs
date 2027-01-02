@@ -112,6 +112,12 @@ async fn model_tiers_pg_admin_contract_persistence_and_authorization() {
         StatusCode::FORBIDDEN
     );
     let initial = body(admin_list()).await;
+    assert_eq!(initial["audit"], json!([]));
+    assert!(initial["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["model_id"] == "chatgpt-dot" && row["source"] == "routing_default"));
     let version = |id: &str| {
         initial["models"]
             .as_array()
@@ -151,6 +157,7 @@ async fn model_tiers_pg_admin_contract_persistence_and_authorization() {
     )
     .await;
     let edited = body(public_dot()).await;
+    assert!(edited.get("audit").is_none());
     assert_eq!(edited["classification"]["tier"], "A");
     assert_eq!(edited["classification"]["matched_by"], "override");
     assert_eq!(edited["classification"]["benchmark_sources"], json!([]));
@@ -200,6 +207,7 @@ async fn model_tiers_pg_admin_contract_persistence_and_authorization() {
     )
     .await;
     let after = body(live()).await;
+    assert!(after["model_tiers_summary"].get("audit").is_none());
     assert_ne!(before["model_tiers_summary"], after["model_tiers_summary"]);
 
     let created = body(put("A", "new")).await;
@@ -224,6 +232,19 @@ async fn model_tiers_pg_admin_contract_persistence_and_authorization() {
     );
 
     let global = body(admin_list()).await;
+    assert!(global["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["model_id"] == "tier-probe-1151" && row["source"] == "override"));
+    let latest = &global["audit"][0];
+    assert!(latest["id"].as_str().unwrap().parse::<i64>().unwrap() > 0);
+    assert!(latest["changed_at"].as_i64().unwrap() > 0);
+    assert_eq!(latest["actor"], "Ops");
+    assert_eq!(latest["action"], "put");
+    assert_eq!(latest["model_id"], "tier-probe-1151");
+    assert_eq!(latest["tier"], "A");
+    assert_eq!(latest["aliases"], json!(["tier-probe-1151-alias"]));
     assert!(global["models"]
         .as_array()
         .unwrap()
@@ -255,6 +276,11 @@ async fn model_tiers_pg_admin_contract_persistence_and_authorization() {
         StatusCode::CONFLICT
     );
     let active = body(admin_list()).await;
+    // Only the winning concurrent edit made it into this generation.
+    assert_eq!(
+        &active["audit"].as_array().unwrap()[1..],
+        global["audit"].as_array().unwrap()
+    );
     let current = active["models"]
         .as_array()
         .unwrap()
@@ -287,6 +313,9 @@ async fn model_tiers_pg_admin_contract_persistence_and_authorization() {
     .await;
     let epoch = tool_result(&claim)["lease_epoch"].as_i64().unwrap();
     let changed = body(put("C", current)).await;
+    let saved = admin_list().send().await.unwrap();
+    let etag = saved.headers()["etag"].clone();
+    let saved: Value = saved.json().await.unwrap();
     let checkpoint = body(mcp("save_checkpoint",json!({
         "node_id":"old-lease","lease_epoch":epoch,"submission_id":"tier-probe-checkpoint","checkpoint":"by trivial"
     }))).await;
@@ -330,6 +359,16 @@ async fn model_tiers_pg_admin_contract_persistence_and_authorization() {
     std::fs::write(&path, rules).unwrap();
     assert_eq!(status(reload()).await, StatusCode::OK);
     let restarted = spawn(build_host_router(&config).await.unwrap()).await;
+    let directory = || {
+        client
+            .get(format!("{restarted}/api/admin/model-tiers"))
+            .bearer_auth(ADMIN)
+    };
+    assert_eq!(
+        status(directory().header("if-none-match", etag.clone())).await,
+        StatusCode::NOT_MODIFIED
+    );
+    assert_eq!(body(directory()).await, saved);
     let lookup = || {
         client
             .get(format!("{restarted}{tier_query}"))
@@ -361,6 +400,16 @@ async fn model_tiers_pg_admin_contract_persistence_and_authorization() {
         .bearer_auth(ADMIN)
         .json(&json!({"tier":"S","aliases":[]}));
     assert_eq!(status(stale).await, StatusCode::CONFLICT);
+    let removed = body(directory().header("if-none-match", etag)).await;
+    let deleted = &removed["audit"][0];
+    assert_eq!(deleted["action"], "delete");
+    assert_eq!(deleted["model_id"], "tier-probe-1151");
+    assert_eq!(deleted["tier"], "C");
+    assert_eq!(deleted["aliases"], json!(["tier-probe-1151-alias"]));
+    assert_eq!(
+        &removed["audit"].as_array().unwrap()[1..],
+        saved["audit"].as_array().unwrap()
+    );
     pool.close().await;
     sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
         .execute(admin_pool.pool())

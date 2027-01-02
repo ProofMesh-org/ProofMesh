@@ -426,7 +426,7 @@ impl HostSettingsService {
 impl SettingsControlService for HostSettingsService {
     fn admin_model_tiers(&self) -> Value {
         let snapshot = self.catalog.registry.live.tier_snapshot();
-        serde_json::json!({"models":snapshot.models().iter().map(admin_row).collect::<Vec<_>>()})
+        serde_json::json!({"models":snapshot.models(), "audit":snapshot.admin_audit()})
     }
 
     async fn put_model_tier(

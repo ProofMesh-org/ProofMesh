@@ -9,7 +9,7 @@ pub mod error;
 mod lease_clock;
 pub mod migrate;
 mod model_tiers;
-pub use model_tiers::{ModelTierRow, TierSnapshot};
+pub use model_tiers::{ModelTierAuditRow, ModelTierRow, TierSnapshot};
 pub mod notify;
 pub mod pool;
 pub mod profiles;

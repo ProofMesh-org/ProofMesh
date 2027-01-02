@@ -44,7 +44,7 @@ Rust Host 原生提供 GitHub Web 与设备登录（[接口契约](INTERFACE_CON
 1. 备份数据库、两项分级环境变量和 JSON 覆盖文件。匿名和持有成员例外的人分别记录 `GET /api/models/tiers` 及代表性 ID 与别名的 `classification`。停写后运行新 Host 的 `--migrate` 和 `--check-migrations`。
 2. v4.5.1 已包含 0045 task-multi-file-merge，升级和新装均按版本顺序执行未登记的迁移。已登记 26122904 或 26123023 的 dev 库仍会补跑缺少的 26122903 model-tiers，无须修改已有账本。种子为 49 条评测记录、4 条路由默认（含 chatgpt-dot）、3 条待定、4 条历史特例、1 条保留名及 7 个别名。首启保留原环境与文件配置，核对 `SELECT imported_at FROM pm_model_import`。即使配置为空也会完成一次性导入。失败时事务回滚，修正后重试。重启或清空目录均不会重新填充。未发布的目录草案（含未加入 Dot 的旧种子）与当前迁移账本不兼容，草案测试库应从迁移前备份重建，禁止改写账本。
 3. 对照升级前的分级、来源和别名。例如 `example=B;ex*=C` 与 `Ada:example=A` 下，Ada 的 example 为 A，普通成员为 B，extra 为 C。核对试查、MCP `list_work` 的 `dispatch_queue` 视图和新认领。旧租约、历史署名不追改。
-4. 只运行一个活动 Host。管理写入与文件重载共用锁，事务内读回完整目录，提交后一起更新快照、摘要和缓存。其他进程不接收通知，接管前须重启。蓝绿部署必须先升级[接收器和双槽服务单元](../deploy/production/README.md#模型目录写入暂停)，切换期间目录写入返回 503。通过[管理接口](MODEL_TIERS.md#管理全局目录)维护目录，审计查 `SELECT actor,changed_at,action,model_id,tier,aliases FROM pm_model_audit ORDER BY id DESC`。
+4. 只运行一个活动 Host。管理写入与文件重载共用锁，事务内读回完整目录，提交后一起更新快照、摘要和缓存。其他进程不接收通知，接管前须重启。蓝绿部署必须先升级[接收器和双槽服务单元](../deploy/production/README.md#模型目录写入暂停)，切换期间目录写入返回 503。通过[管理接口](MODEL_TIERS.md#管理全局目录)维护目录并查看最近 20 条变更。完整历史可查 `SELECT actor,changed_at,action,model_id,tier,aliases FROM pm_model_audit ORDER BY id DESC`。
 5. 回滚前停写，另存当前目录、审计和新增业务数据。在隔离库验证旧版可带原环境和文件直接启动，保留 26122903 表与迁移账本，不执行旧版迁移。旧二进制直接启动与发布预检不同，旧版 `--check-migrations` 和接收器预检会拒绝多出的账本条目。需要走旧版发布流程时先恢复对应版本的备份并核对业务增量，禁止跳过预检。旧版仅读取旧配置，无法反映新增目录编辑。若旧版拒绝启动，恢复升级前整库备份并核对增量业务数据后再切流。不要删除导入标记或修改已登记的迁移。
 
 ## 模型分级热重载

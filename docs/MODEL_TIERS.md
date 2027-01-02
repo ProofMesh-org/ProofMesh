@@ -124,10 +124,12 @@ curl "$BASE/api/models/tiers?model_id=gemini-4-carbon"   # 单个模型的分级
 
 | 方法与路径 | 请求及结果 |
 | --- | --- |
-| `GET /api/admin/model-tiers` | 返回 `{"models":[{"model_id":"lab-prover","tier":"B","aliases":["lab"],"version":"72"}]}`。 |
+| `GET /api/admin/model-tiers` | 返回 `{"models":[{"model_id":"lab-prover","tier":"B","aliases":["lab"],"version":"72","source":"override"}],"audit":[]}`。 |
 | `PUT /api/admin/model-tiers/{model_id}?version=new` | 创建。请求 `{"tier":"B","aliases":["lab"]}`，返回含版本的单条记录。 |
 | `PUT /api/admin/model-tiers/{model_id}?version=72` | 用开始编辑时的版本整体替换档位和别名，返回新版本。 |
 | `DELETE /api/admin/model-tiers/{model_id}?version=72` | 同时删除全局记录和别名，成功返回 204。 |
+
+`source` 取自全局目录，可能为 `catalog`、`routing_default`、`override`、`routing_override`、`pattern`、`reserved` 或 `unknown`。`audit` 与列表来自同一快照，按记录 ID 降序列出最近 20 次成功的目录写入。每条包含 `id`（十进制字符串）、`actor`、`changed_at`（Unix 秒）、`action`、`model_id`、`tier` 和 `aliases`。`put` 记录保存后的值，`delete` 记录删除前的值。文件层重载不新增记录。旧版 Host 可能省略 `source` 和 `audit`。
 
 路径中的规范 ID 按单个 URL 段编码。档位限 S/A/B/C/U。ID 与别名共享名称空间，别名直接指向规范 ID。缺少版本返回 400，过期版本、重复创建和名称冲突返回 409。保留草稿并重新读取，核对差异后再编辑。重建同名模型也会生成新版本。
 
