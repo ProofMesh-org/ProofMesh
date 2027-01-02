@@ -127,42 +127,47 @@ class Rollout:
         return streak == 3
 
     def _next_stage(
-        self, db: sqlite3.Connection, env: str, stage: int, since: float, members: int,
-    ) -> int:
+        self, db: sqlite3.Connection, env: str, stage: int, since: float, now: float, members: int,
+    ) -> tuple[int, int]:
+        """Return the next stage and its offer budget for this decision only."""
         supported = 2 if members >= 4 else 1 if members >= 2 else 0
         if stage > supported:
-            return supported
+            return supported, 1
         if supported == 0:
-            return stage
+            return stage, 1
 
         def times(lane: str) -> list[float]:
             # Bound work under the writer lock. Compare the 20 latest
             # settled jobs in each lane, within this stage and the last day.
+            # A clock rollback can leave a settlement ahead of this claim.
             return [row[0] for row in db.execute(
                 """SELECT completed_at-created_at FROM beta_routes
                    WHERE pool_id=? AND environment=? AND lane=?
-                   AND created_at>=? AND completed_at>=? AND completed_at>created_at
+                   AND created_at>=? AND completed_at BETWEEN ? AND ? AND completed_at>created_at
                    AND terminal IN ('passed','failed') AND uncertain IS NULL
                    ORDER BY completed_at DESC LIMIT 20""",
-                (self.pool_id, env, lane, since, since),
+                (self.pool_id, env, lane, since, since, now),
             )]
 
         beta = times("auto")
         if len(beta) < (2 if stage else 20):
-            return stage
+            return stage, 1
         primary = times("baseline")
         if not primary:
-            return stage
+            return stage, 1
 
         def p95(values: list[float]) -> float:
             return sorted(values)[(95 * len(values) - 1) // 100]
 
         baseline = p95(primary)
         if all(t > 1.5 * baseline for t in beta[:2]):
-            return max(0, stage - 1)
-        if len(primary) == len(beta) == 20 and stage < supported and p95(beta) <= 1.2 * baseline:
-            return stage + 1
-        return stage
+            return max(0, stage - 1), 1
+        if len(primary) == len(beta) == 20 and p95(beta) <= 1.2 * baseline:
+            if stage < supported:
+                return stage + 1, 1
+            if stage == 2:
+                return stage, self.config.high_draft_offers
+        return stage, 1
 
     def choose(
         self, db: sqlite3.Connection, now: float, env: str, sample: dict[str, Any] | None,
@@ -182,19 +187,25 @@ class Rollout:
         if not members and row is None:
             return "draft"
         cohort = row[0] if not members else sample["cohort"]
+        budget = 1
         if row is None or row[0] != cohort:
             stage, offers, started = 0, 0, now
         else:
             _, stage, offers, started = row
-            new = self._next_stage(db, env, stage, max(started, now - 86400), sample["l1"]["members"])
+            new, budget = self._next_stage(db, env, stage, max(started, now - 86400), now, members)
             if new != stage:
                 stage, offers, started = new, 0, now
-        offers = (offers + 1) % (20, 10, 5)[stage]
+        period = (20, 10, 5)[stage]
+        offers = (offers + 1) % period
         db.execute(
             "INSERT OR REPLACE INTO rollout_stage VALUES (?,?,?,?,?,?)",
             (self.pool_id, env, cohort, stage, offers, started),
         )
-        if offers or not min(sample["shared_free"], sample["l1"]["free"], sample["l1"]["members"]):
+        # Keep the original last offer. Extra offers use the end of the same
+        # cycle, always reserving the first ID as a primary comparison.
+        if 0 < offers <= period - budget:
+            return "baseline"
+        if not min(sample["shared_free"], sample["l1"]["free"], members):
             return "baseline"
         active = db.execute(
             """SELECT COUNT(*) FROM beta_routes WHERE lane='auto' AND pool_id=?

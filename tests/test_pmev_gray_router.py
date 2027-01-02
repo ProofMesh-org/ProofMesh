@@ -1674,6 +1674,16 @@ class RouterConfigTests(unittest.TestCase):
         with patch.object(router_mod.os, "environ", env):
             return router_mod.RouterConfig.from_env()
 
+    def test_high_draft_offers_are_bounded_and_do_not_enable_routing(self) -> None:
+        self.assertEqual(self.config().high_draft_offers, 1)
+        for n in (1, 2, 3, 4):
+            cfg = self.config(ROUTER_HIGH_DRAFT_OFFERS=str(n))
+            self.assertEqual(cfg.high_draft_offers, n)
+            self.assertFalse(cfg.auto_draft)
+        for value in ("0", "-1", "5", "all"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.config(ROUTER_HIGH_DRAFT_OFFERS=value)
+
     def test_target_normalization_and_center_ids(self) -> None:
         longest = "1A.b_-" + "x" * 58
         config = self.config(
@@ -2225,6 +2235,77 @@ class AutomaticDraftTests(unittest.TestCase):
         self.assertEqual(complete(611, 621), [620])
         self.sample["cohort"] = "b" * 64
         self.assertEqual(complete(621, 641), [640])
+
+    def _complete_drafts(self, start: int, stop: int, *, slow: tuple[int, ...] = ()) -> list[int]:
+        beta = []
+        for i in range(start, stop):
+            self.sample.update(_offer())
+            self.assertEqual(self.enqueue(str(i)).status, 200)
+            if self.store.lookup(str(i)) == "beta_lean":
+                beta.append(i)
+            self.now.return_value += 2 if i in slow else 1
+            self.assertEqual(self.terminal(str(i)).status, 200)
+        return beta
+
+    def _qualified_high_stage(self) -> None:
+        cfg = dataclasses.replace(self.config, high_draft_offers=4)
+        self.app = _pilot(cfg, self.store, self.sample, self.pressure)
+        # Build both comparison groups through the actual admission journal.
+        self.assertEqual(self._complete_drafts(1, 401), list(range(20, 401, 20)))
+        self.assertEqual(self._complete_drafts(401, 601), list(range(410, 601, 10)))
+        self.assertEqual(self._complete_drafts(601, 701), list(range(605, 701, 5)))
+
+    def test_high_draft_budget_respects_active_limit_and_ambiguous_reply(self) -> None:
+        self._qualified_high_stage()
+        self.sample.update(_offer())
+        self.fill(701, 708)
+        self.assertEqual([self.store.lookup(str(i)) for i in range(701, 708)],
+                         ["primary"] + ["beta_lean"] * 4 + ["primary"] * 2)
+        self.assertEqual(self.terminal("702").status, 200)
+        self.send.reset_mock()
+        self.send.side_effect = router_mod.UpstreamUnreachableError("lost ACK", uncommitted=False)
+        self.assertEqual(self.enqueue("708").status, 503)
+        self.assertEqual(self.store.lookup("708"), "beta_lean")
+        self.assertEqual(self.enqueue("708").status, 503)
+        self.assertEqual(self.send.call_count, 1)
+        self.send.side_effect = _ack
+        self.assertEqual(self.terminal("703").status, 200)
+        self.assertEqual(self.enqueue("709").status, 200)
+        self.assertEqual(self.store.lookup("709"), "primary")
+        self.assertIsNone(self.store._conn.execute("SELECT stage FROM rollout_stage").fetchone())
+
+    def test_high_draft_preference_requires_fresh_high_stage_controls(self) -> None:
+        self._qualified_high_stage()
+        cfg = self.app.config
+
+        # The last automatic settlement is now in the future. A fresh pool
+        # sample alone cannot qualify the other 19 results for extra offers.
+        self.now.return_value -= 0.5
+        self.sample.update(_offer())
+        for rid in ("701", "702"):
+            self.assertEqual(self.enqueue(rid).status, 200)
+            self.assertEqual(self.store.lookup(rid), "primary")
+        self.now.return_value += 0.5
+        self.assertEqual(self._complete_drafts(703, 706), [703, 704, 705])
+        self.assertEqual(self.enqueue("formal", formal=True).status, 200)
+        self.assertEqual(self.store.lookup("formal"), "primary")
+        self.assertEqual(self._complete_drafts(706, 708), [707])
+        # Restoring the original config must keep the owner and cycle position.
+        self.app = _pilot(self.config, self.store, self.sample, self.pressure)
+        self.assertEqual(self.store.lookup("707"), "beta_lean")
+        self.assertEqual(self._complete_drafts(708, 711), [710])
+        for offers, start, expected in ((2, 711, [714, 715]), (3, 716, [718, 719, 720])):
+            limited = dataclasses.replace(cfg, high_draft_offers=offers)
+            self.app = _pilot(limited, self.store, self.sample, self.pressure)
+            self.assertEqual(self._complete_drafts(start, start + 5), expected)
+        self.app = _pilot(cfg, self.store, self.sample, self.pressure)
+        # Two separated slow results fail P95 without triggering the consecutive
+        # slow-job demotion. Extra offers stop even within a five-ID cycle.
+        self.assertEqual(self._complete_drafts(721, 731, slow=(722, 724)), [722, 723, 724, 725, 730])
+        self.assertEqual(self._complete_drafts(731, 811), list(range(735, 811, 5)))
+        self.assertEqual(self._complete_drafts(811, 816), [812, 813, 814, 815])
+        self.now.return_value += 86401
+        self.assertEqual(self._complete_drafts(816, 821), [820])
 
     def test_shared_slots_exhausted_skip_without_catch_up_and_stale_stops(self) -> None:
         self.fill()

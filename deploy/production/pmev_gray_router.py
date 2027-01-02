@@ -16,6 +16,7 @@ Pin the direct upstreams to the reviewed PMV and PMEV enqueue protocols.
 Proxies must never synthesize verifier queue-capacity errors.
 
 ROUTER_AUTO_DRAFT=1 enables the bounded rollout in pmev_rollout.py.
+ROUTER_HIGH_DRAFT_OFFERS limits qualified high-stage offers per five IDs (1..4, default 1).
 ROUTER_PUBLIC_L1=1 enables independently authorized, explicit trial jobs.
 Both require authenticated direct pool statistics. Keep the same journal,
 terminal credential and query endpoints when disabling new admissions.
@@ -188,6 +189,7 @@ class RouterConfig:
     beta_dag_center_id: str = "by-origin"
     status_targets: tuple[tuple[Target, str], ...] = dataclasses.field(default=(), repr=False)
     auto_draft: bool = False
+    high_draft_offers: int = dataclasses.field(default=1, kw_only=True)
     public_l1: bool = False
     pool_id: str = ""
     terminal_token: str | None = dataclasses.field(default=None, repr=False)
@@ -216,6 +218,8 @@ class RouterConfig:
             if token is not None and not valid_token(token):
                 raise ValueError("invalid submit token")
 
+        if type(self.high_draft_offers) is not int or not 1 <= self.high_draft_offers <= 4:
+            raise ValueError("ROUTER_HIGH_DRAFT_OFFERS must be an integer from 1 to 4")
         if self.terminal_token is not None and not valid_token(self.terminal_token):
             raise ValueError("invalid terminal token")
         if self.pool_id != "" and not _valid_pool_id(self.pool_id):
@@ -313,6 +317,7 @@ class RouterConfig:
             beta_dag_center_id=os.environ.get("BETA_DAG_CENTER_ID", cls.beta_dag_center_id),
             status_targets=_parse_status_targets(os.environ.get("ROUTER_STATUS_TARGETS", "[]")),
             auto_draft=_env_first("ROUTER_AUTO_DRAFT") == "1",
+            high_draft_offers=int(_env_first("ROUTER_HIGH_DRAFT_OFFERS", default="1")),
             public_l1=_env_first("ROUTER_PUBLIC_L1") == "1",
             pool_id=_env_first("ROUTER_PMEV_POOL_ID"),
             terminal_token=_env_first("ROUTER_TERMINAL_TOKEN") or None,
