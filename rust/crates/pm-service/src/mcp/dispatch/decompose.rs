@@ -6,7 +6,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         session: &McpSession,
         args: &Value,
         clock: DispatchClock,
-    ) -> Result<Value, NativeToolError> {
+    ) -> Result<(Value, bool), NativeToolError> {
         if !self.config.native_decomposition {
             return Err(DomainError::ServiceUnavailable(
                 "native decomposition requires PostgreSQL and background tasks".into(),
@@ -162,8 +162,11 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             })
             .await?
         {
-            crate::verifier::McpDecompositionOutcome::Committed(outcome) => Ok(json!(outcome)),
-            crate::verifier::McpDecompositionOutcome::Rejected(payload) => Ok(payload),
+            crate::verifier::McpDecompositionOutcome::Committed {
+                outcome,
+                did_commit,
+            } => Ok((json!(outcome), did_commit)),
+            crate::verifier::McpDecompositionOutcome::Rejected(payload) => Ok((payload, false)),
         }
     }
 
@@ -172,7 +175,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         session: &McpSession,
         args: &Value,
         clock: DispatchClock,
-    ) -> Result<Value, NativeToolError> {
+    ) -> Result<(Value, bool), NativeToolError> {
         if !self.config.native_decomposition {
             return Err(DomainError::ServiceUnavailable(
                 "native decomposition requires PostgreSQL and background tasks".into(),
@@ -275,8 +278,11 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             })
             .await?
         {
-            crate::verifier::McpDecompositionOutcome::Committed(outcome) => Ok(json!(outcome)),
-            crate::verifier::McpDecompositionOutcome::Rejected(payload) => Ok(payload),
+            crate::verifier::McpDecompositionOutcome::Committed {
+                outcome,
+                did_commit,
+            } => Ok((json!(outcome), did_commit)),
+            crate::verifier::McpDecompositionOutcome::Rejected(payload) => Ok((payload, false)),
         }
     }
 }

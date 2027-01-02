@@ -18,6 +18,7 @@ fn validate_prover_claim(req: &ClaimNodeRequest) -> Result<(), DataError> {
 fn decode_request(row: &PgRow, notice_id: Option<i64>) -> Result<PreemptionRecord, DataError> {
     Ok(PreemptionRecord {
         request_id: row.try_get("request_id")?,
+        task_id: None,
         node_id: row.try_get("node_id")?,
         lease_epoch: row.try_get("lease_epoch")?,
         original_member_key: row.try_get("original_member_key")?,
@@ -159,7 +160,7 @@ pub(super) async fn request_preemption(
     )
     .bind(format!("request-{request_id}"))
     .bind(body)
-    .bind(task_id)
+    .bind(&task_id)
     .bind(target.checked_at)
     .bind(claim_until)
     .bind(grace_until)
@@ -174,7 +175,9 @@ pub(super) async fn request_preemption(
     )
     .await?;
     tx.commit().await?;
-    decode_request(&request, Some(notice_id))
+    let mut result = decode_request(&request, Some(notice_id))?;
+    result.task_id = Some(task_id);
+    Ok(result)
 }
 
 pub(super) async fn execute_preemption(
@@ -312,6 +315,7 @@ pub(super) async fn execute_preemption(
     .await?;
     tx.commit().await?;
     let mut result = decode_request(&request, None)?;
+    result.task_id = Some(lease.task_id);
     result.status = "EXECUTED".into();
     result.new_lease_epoch = Some(new_epoch);
     Ok(result)

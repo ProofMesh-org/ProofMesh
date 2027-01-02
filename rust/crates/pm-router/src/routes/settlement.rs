@@ -94,7 +94,7 @@ pub async fn settle_window(State(state): State<AppState>, request: Request) -> R
         }
     };
     for (index, worker) in window.pending_workers(cursor) {
-        let Some(result) = client.claim(&window.claim(worker)).await else {
+        let Some(result) = client.claim_compute(&window.claim(worker)).await else {
             return ApiError::service_unavailable("retry_same_window").into_response();
         };
         results.push(result);

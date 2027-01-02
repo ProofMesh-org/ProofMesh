@@ -1,4 +1,4 @@
-use super::{PgRepositories, RuntimeSettingsRepository};
+use super::{PgRepositories, PointConfirmedLeaseQuoteTarget, RuntimeSettingsRepository};
 use crate::DataError;
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -47,8 +47,15 @@ pub trait PointsRepository: RuntimeSettingsRepository {
         &self,
         keys: &[(String, String)],
         now: f64,
-        lease_confirmed: bool,
     ) -> Result<Vec<Value>, DataError>;
+    async fn point_confirmed_lease_quote_target(
+        &self,
+        task_id: &str,
+        node_id: &str,
+        lease_epoch: i32,
+        member_id: &str,
+        now: f64,
+    ) -> Result<Option<PointConfirmedLeaseQuoteTarget>, DataError>;
     async fn points_proof_reward(
         &self,
         node: &str,
@@ -63,6 +70,12 @@ pub trait PointsRepository: RuntimeSettingsRepository {
     ) -> Result<(), DataError>;
     async fn complete_points_claim(&self, event_id: i64, decision: &Value)
         -> Result<(), DataError>;
+    async fn defer_points_claim(
+        &self,
+        event_id: i64,
+        attempts: i32,
+        retry_after_secs: u64,
+    ) -> Result<(), DataError>;
     async fn points_settlement_cursor(
         &self,
         window_start: &str,
@@ -82,9 +95,27 @@ impl PointsRepository for PgRepositories {
         &self,
         keys: &[(String, String)],
         now: f64,
-        lease_confirmed: bool,
     ) -> Result<Vec<Value>, DataError> {
-        PgRepositories::point_quote_targets(self, keys, now, lease_confirmed).await
+        PgRepositories::point_quote_targets(self, keys, now).await
+    }
+
+    async fn point_confirmed_lease_quote_target(
+        &self,
+        task_id: &str,
+        node_id: &str,
+        lease_epoch: i32,
+        member_id: &str,
+        now: f64,
+    ) -> Result<Option<PointConfirmedLeaseQuoteTarget>, DataError> {
+        PgRepositories::point_confirmed_lease_quote_target(
+            self,
+            task_id,
+            node_id,
+            lease_epoch,
+            member_id,
+            now,
+        )
+        .await
     }
 
     async fn points_runtime_setting(
@@ -315,6 +346,32 @@ impl PointsRepository for PgRepositories {
         .bind(event_id)
         .bind(decision)
         .bind(penalty)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn defer_points_claim(
+        &self,
+        event_id: i64,
+        attempts: i32,
+        retry_after_secs: u64,
+    ) -> Result<(), DataError> {
+        let clamped_secs = retry_after_secs.clamp(5, 300) as f64;
+        let mut tx = self.pool.begin_read_write().await?;
+        sqlx::query(
+            "UPDATE points_claim_outbox
+             SET retry_at = GREATEST(retry_at, now() + make_interval(secs => $3))
+             WHERE event_id = $1
+               AND attempts = $2
+               AND delivered_at IS NULL
+               AND parked_at IS NULL
+               AND retry_at < now() + make_interval(secs => $3)",
+        )
+        .bind(event_id)
+        .bind(attempts)
+        .bind(clamped_secs)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;

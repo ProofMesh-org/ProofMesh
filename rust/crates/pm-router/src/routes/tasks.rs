@@ -26,8 +26,7 @@ pub(super) async fn add_reward_quotes(
     if let Some(runtime) = state.points() {
         if runtime.mode().await.as_str() == "microservice" {
             let attached =
-                pm_service::reward_quotes::attach_point_quotes(runtime, auth, payload, now, false)
-                    .await;
+                pm_service::reward_quotes::attach_point_quotes(runtime, auth, payload, now).await;
             if attached && payload.get("node_id").is_none() {
                 let root_quote = payload.pointer("/root/reward_quote").or_else(|| {
                     payload

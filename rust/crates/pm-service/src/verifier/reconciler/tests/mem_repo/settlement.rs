@@ -83,13 +83,13 @@ impl MemRepo {
         Ok(job.clone())
     }
 
-    pub(super) fn commit_decomposition(
+    pub(super) fn commit_decomposition_with_status(
         &self,
         commit_req: &CommitDecompositionRequest,
         job_id: &str,
         expected_request_json: &str,
         now: f64,
-    ) -> Result<ExternalVerificationJobRecord, DataError> {
+    ) -> Result<(ExternalVerificationJobRecord, bool), DataError> {
         let mut state = self.0.lock().unwrap();
         if state.fail_commit_job_ids.contains(job_id) {
             return Err(DataError::Query(format!(
@@ -98,7 +98,7 @@ impl MemRepo {
         }
         if let Some(existing) = state.jobs.get(job_id) {
             if !existing.pending || existing.verifier_request_json != expected_request_json {
-                return Ok(existing.clone());
+                return Ok((existing.clone(), false));
             }
         }
         state.committed_decomps.push(commit_req.clone());
@@ -153,7 +153,7 @@ impl MemRepo {
         job.payload_zst = None;
         job.result_json = Some(result_json);
         job.updated_at = now;
-        Ok(job.clone())
+        Ok((job.clone(), true))
     }
 
     pub(super) fn mock_decomposition(

@@ -776,7 +776,7 @@ async fn pg_points_quotes_deduplicate_members_window_failures_and_cap_growth() {
 
     let repo = PgRepositories::new(pool.clone());
     let before_cap = repo
-        .point_quote_targets(&[("task".into(), "leaf".into())], now, false)
+        .point_quote_targets(&[("task".into(), "leaf".into())], now)
         .await
         .unwrap();
     assert_eq!(
@@ -796,7 +796,7 @@ async fn pg_points_quotes_deduplicate_members_window_failures_and_cap_growth() {
         .await;
     }
     let after_cap = repo
-        .point_quote_targets(&[("task".into(), "leaf".into())], now, false)
+        .point_quote_targets(&[("task".into(), "leaf".into())], now)
         .await
         .unwrap();
     assert_eq!(after_cap[0]["failed_attempts"], 32);
@@ -919,6 +919,451 @@ async fn pg_shared_only_split_never_owns_another_parents_proof() {
         .await
         .unwrap();
     assert!(repo.next_points_claim().await.unwrap().is_none());
+    drop_schema(&dsn, &schema, pool).await;
+}
+
+#[tokio::test]
+async fn pg_points_outbox_defers_claim_and_guards_attempts_int4_overflow() {
+    let Some(dsn) = dsn() else { return };
+    let (schema, pool) = fresh_pool(&dsn, "points_defer").await;
+    insert_task(&pool, "task").await;
+    insert_node(&pool, "task", "leaf", "OPEN").await;
+    let repo = PgRepositories::new(pool.clone()).with_points_startup_mode("microservice");
+    let now = pg_now(&pool).await;
+    let lease = claim_leaf(&repo, "leaf", "Ada", now).await;
+    repo.commit_verified_proof(&verified_proof_req(&lease, "Ada", "sub-defer", now + 1.0))
+        .await
+        .unwrap();
+
+    let first = repo
+        .next_points_claim()
+        .await
+        .unwrap()
+        .expect("leased claim");
+    assert_eq!(first.attempts, 1);
+
+    let initial_remaining: f64 = sqlx::query_scalar(
+        "SELECT extract(epoch FROM retry_at - now())::float8 FROM points_claim_outbox WHERE event_id = $1",
+    )
+    .bind(first.event_id)
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert!(initial_remaining < 10.0);
+
+    // Mismatched attempts must be a no-op.
+    repo.defer_points_claim(first.event_id, first.attempts + 1, 120)
+        .await
+        .unwrap();
+    let after_mismatch: f64 = sqlx::query_scalar(
+        "SELECT extract(epoch FROM retry_at - now())::float8 FROM points_claim_outbox WHERE event_id = $1",
+    )
+    .bind(first.event_id)
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert!(after_mismatch < 10.0);
+
+    // Matching attempts defers retry_at by 120s.
+    repo.defer_points_claim(first.event_id, first.attempts, 120)
+        .await
+        .unwrap();
+    let after_120: f64 = sqlx::query_scalar(
+        "SELECT extract(epoch FROM retry_at - now())::float8 FROM points_claim_outbox WHERE event_id = $1",
+    )
+    .bind(first.event_id)
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert!(
+        (100.0..=125.0).contains(&after_120),
+        "expected ~120s deferral, got {after_120}"
+    );
+
+    // Smaller deferral must never shorten an existing later retry_at (GREATEST).
+    repo.defer_points_claim(first.event_id, first.attempts, 10)
+        .await
+        .unwrap();
+    let after_shorter: f64 = sqlx::query_scalar(
+        "SELECT extract(epoch FROM retry_at - now())::float8 FROM points_claim_outbox WHERE event_id = $1",
+    )
+    .bind(first.event_id)
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert!(
+        after_shorter >= 100.0,
+        "retry_at shortened to {after_shorter}"
+    );
+
+    // Oversized deferral clamps at 300s.
+    repo.defer_points_claim(first.event_id, first.attempts, 9999)
+        .await
+        .unwrap();
+    let after_clamp: f64 = sqlx::query_scalar(
+        "SELECT extract(epoch FROM retry_at - now())::float8 FROM points_claim_outbox WHERE event_id = $1",
+    )
+    .bind(first.event_id)
+    .fetch_one(pool.pool())
+    .await
+    .unwrap();
+    assert!(
+        (280.0..=305.0).contains(&after_clamp),
+        "expected <=300s clamp, got {after_clamp}"
+    );
+
+    // Saturating int4 attempts guard: i32::MAX must not overflow on next_points_claim.
+    sqlx::query(
+        "UPDATE points_claim_outbox SET attempts = 2147483647, retry_at = now() - interval '1 second' WHERE event_id = $1",
+    )
+    .bind(first.event_id)
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    let saturated = repo
+        .next_points_claim()
+        .await
+        .unwrap()
+        .expect("claim at i32::MAX attempts must still lease without overflow");
+    assert_eq!(saturated.event_id, first.event_id);
+    assert_eq!(saturated.attempts, i32::MAX);
+
+    drop_schema(&dsn, &schema, pool).await;
+}
+
+#[tokio::test]
+async fn pg_points_confirmed_lease_quote_target_enforces_owner_epoch_and_active_lease() {
+    let Some(dsn) = dsn() else { return };
+    let (schema, pool) = fresh_pool(&dsn, "points_confirmed_target").await;
+    insert_task(&pool, "task").await;
+    insert_node(&pool, "task", "root", "DECOMPOSED").await;
+    sqlx::query(
+        "INSERT INTO nodes(task_id,node_id,parent_node_id,statement,imports,difficulty,status)
+         VALUES ('task','leaf','root','theorem leaf : True','[\"Mathlib\"]','hard','OPEN')",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO nodes(task_id,node_id,parent_node_id,depends_on,statement,imports,difficulty,status)
+         VALUES ('task','dep','root','[\"leaf\"]','theorem dep : True','[\"Mathlib\"]','normal','OPEN')",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+
+    let repo = PgRepositories::new(pool.clone());
+    let now = pg_now(&pool).await;
+
+    // OPEN node must not return a confirmed lease target.
+    assert!(repo
+        .point_confirmed_lease_quote_target("task", "leaf", 1, "Ada", now)
+        .await
+        .unwrap()
+        .is_none());
+
+    let lease = claim_leaf(&repo, "leaf", "Ada", now).await;
+
+    // Matching owner (case/whitespace insensitive) + epoch + active lease succeeds
+    // and returns the canonical stored lease_member_key ("Ada").
+    let confirmed = repo
+        .point_confirmed_lease_quote_target("task", "leaf", lease.lease_epoch, "  ada  ", now + 1.0)
+        .await
+        .unwrap()
+        .expect("confirmed target for lease owner");
+    assert_eq!(confirmed.member_id, "Ada");
+    let target = &confirmed.target;
+    assert_eq!(target["lease_confirmed"], true);
+    assert_eq!(target["task_id"], "task");
+    assert_eq!(target["node_id"], "leaf");
+    assert_eq!(
+        target["target_key"],
+        pm_domain::points_proof_target_key("task", "leaf")
+    );
+    assert_eq!(target["difficulty"], "hard");
+    assert_eq!(target["blocked_descendants"], 2);
+    assert_eq!(target["parent_author"], "member-a");
+
+    // Different member must fail closed.
+    assert!(repo
+        .point_confirmed_lease_quote_target("task", "leaf", lease.lease_epoch, "Bob", now + 1.0)
+        .await
+        .unwrap()
+        .is_none());
+
+    // Stale or future lease_epoch must fail closed.
+    assert!(repo
+        .point_confirmed_lease_quote_target("task", "leaf", lease.lease_epoch - 1, "Ada", now + 1.0)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(repo
+        .point_confirmed_lease_quote_target("task", "leaf", lease.lease_epoch + 1, "Ada", now + 1.0)
+        .await
+        .unwrap()
+        .is_none());
+
+    // Wrong task_id must fail closed while lease is active.
+    assert!(repo
+        .point_confirmed_lease_quote_target("other", "leaf", lease.lease_epoch, "Ada", now + 1.0)
+        .await
+        .unwrap()
+        .is_none());
+
+    // Expired lease relative to PostgreSQL clock_timestamp() must fail closed.
+    sqlx::query(
+        "UPDATE nodes SET lease_expires_at = extract(epoch FROM clock_timestamp())::float8 - 1.0
+         WHERE node_id = 'leaf'",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    assert!(repo
+        .point_confirmed_lease_quote_target("task", "leaf", lease.lease_epoch, "Ada", now)
+        .await
+        .unwrap()
+        .is_none());
+
+    // Restore an active lease before verifying inactive tasks fail closed.
+    sqlx::query(
+        "UPDATE nodes SET lease_expires_at = extract(epoch FROM clock_timestamp())::float8 + 600.0
+         WHERE node_id = 'leaf'",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+
+    // Inactive task must fail closed.
+    sqlx::query("UPDATE tasks SET status = 'MERGED' WHERE task_id = 'task'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    assert!(repo
+        .point_confirmed_lease_quote_target("task", "leaf", lease.lease_epoch, "Ada", now + 1.0)
+        .await
+        .unwrap()
+        .is_none());
+
+    drop_schema(&dsn, &schema, pool).await;
+}
+
+#[tokio::test]
+async fn point_confirmed_lease_quote_target_rejects_aged_renewed_lease_past_freshness_window() {
+    let Some(dsn) = dsn() else { return };
+    let (schema, pool) = fresh_pool(&dsn, "points_confirmed_freshness").await;
+    insert_task(&pool, "task").await;
+    insert_node(&pool, "task", "leaf", "OPEN").await;
+
+    let repo = PgRepositories::new(pool.clone());
+    let now = pg_now(&pool).await;
+    let lease = claim_leaf(&repo, "leaf", "Ada", now).await;
+
+    // Fresh lease (within 120s of contribution_sessions.started_at) succeeds.
+    assert!(repo
+        .point_confirmed_lease_quote_target("task", "leaf", lease.lease_epoch, "Ada", now)
+        .await
+        .unwrap()
+        .is_some());
+
+    // Extend lease past 4h (simulating repeated renew_lease calls without changing lease_epoch).
+    sqlx::query(
+        "UPDATE nodes SET lease_expires_at = extract(epoch FROM clock_timestamp())::float8 + 18000.0
+         WHERE node_id = 'leaf'",
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+
+    // Still within PG's authoritative 120s freshness window (110s old) -> succeeds.
+    sqlx::query(
+        "UPDATE contribution_sessions
+         SET started_at = extract(epoch FROM clock_timestamp())::float8 - 110.0
+         WHERE node_id = 'leaf' AND lease_epoch = $1",
+    )
+    .bind(lease.lease_epoch)
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    assert!(repo
+        .point_confirmed_lease_quote_target("task", "leaf", lease.lease_epoch, "Ada", now)
+        .await
+        .unwrap()
+        .is_some());
+
+    // Backdate contribution_sessions.started_at past 120s on PG clock -> MUST fail closed!
+    sqlx::query(
+        "UPDATE contribution_sessions
+         SET started_at = extract(epoch FROM clock_timestamp())::float8 - 121.0
+         WHERE node_id = 'leaf' AND lease_epoch = $1",
+    )
+    .bind(lease.lease_epoch)
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    assert!(
+        repo.point_confirmed_lease_quote_target("task", "leaf", lease.lease_epoch, "Ada", now)
+            .await
+            .unwrap()
+            .is_none(),
+        "aged renewed lease past freshness window must fail closed"
+    );
+
+    drop_schema(&dsn, &schema, pool).await;
+}
+
+#[tokio::test]
+async fn point_confirmed_lease_quote_target_ignores_host_clock_skew_for_freshness() {
+    let Some(dsn) = dsn() else { return };
+    let (schema, pool) = fresh_pool(&dsn, "points_confirmed_skew").await;
+    insert_task(&pool, "task").await;
+    insert_node(&pool, "task", "leaf", "OPEN").await;
+
+    let repo = PgRepositories::new(pool.clone());
+    let now = pg_now(&pool).await;
+    let lease = claim_leaf(&repo, "leaf", "Ada", now).await;
+
+    // 1. Fresh lease in PG: positive (+300s) and negative (-300s) Host clock skew
+    // MUST NOT falsely fail PG's authoritative 120s freshness check.
+    let pg_t = pg_now(&pool).await;
+    assert!(
+        repo.point_confirmed_lease_quote_target(
+            "task",
+            "leaf",
+            lease.lease_epoch,
+            "Ada",
+            pg_t + 300.0,
+        )
+        .await
+        .unwrap()
+        .is_some(),
+        "Host clock +300s fast must not falsely reject a genuinely fresh PG lease"
+    );
+    assert!(
+        repo.point_confirmed_lease_quote_target(
+            "task",
+            "leaf",
+            lease.lease_epoch,
+            "Ada",
+            pg_t - 300.0,
+        )
+        .await
+        .unwrap()
+        .is_some(),
+        "Host clock -300s slow must not falsely reject a genuinely fresh PG lease"
+    );
+
+    // 2. Aged lease in PG (125s old): negative (-300s / -30s) and positive (+300s)
+    // Host clock skew MUST NOT bypass PG's authoritative 120s cutoff.
+    sqlx::query(
+        "UPDATE contribution_sessions
+         SET started_at = extract(epoch FROM clock_timestamp())::float8 - 125.0
+         WHERE node_id = 'leaf' AND lease_epoch = $1",
+    )
+    .bind(lease.lease_epoch)
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    let pg_t = pg_now(&pool).await;
+    for skewed_now in [pg_t - 300.0, pg_t - 30.0, pg_t + 300.0] {
+        assert!(
+            repo.point_confirmed_lease_quote_target(
+                "task",
+                "leaf",
+                lease.lease_epoch,
+                "Ada",
+                skewed_now,
+            )
+            .await
+            .unwrap()
+            .is_none(),
+            "Host clock skew ({skewed_now}) must not bypass PG 120s freshness cutoff"
+        );
+    }
+
+    // 3. Future-dated session in PG (+15s): positive (+300s) Host clock skew MUST NOT accept it.
+    sqlx::query(
+        "UPDATE contribution_sessions
+         SET started_at = extract(epoch FROM clock_timestamp())::float8 + 15.0
+         WHERE node_id = 'leaf' AND lease_epoch = $1",
+    )
+    .bind(lease.lease_epoch)
+    .execute(pool.pool())
+    .await
+    .unwrap();
+    let pg_t = pg_now(&pool).await;
+    assert!(
+        repo.point_confirmed_lease_quote_target(
+            "task",
+            "leaf",
+            lease.lease_epoch,
+            "Ada",
+            pg_t + 300.0,
+        )
+        .await
+        .unwrap()
+        .is_none(),
+        "Host clock +300s fast must not accept a future-dated contribution session"
+    );
+
+    drop_schema(&dsn, &schema, pool).await;
+}
+
+#[tokio::test]
+async fn point_confirmed_lease_quote_target_requires_active_matching_contribution_session() {
+    let Some(dsn) = dsn() else { return };
+    let (schema, pool) = fresh_pool(&dsn, "points_confirmed_session").await;
+    insert_task(&pool, "task").await;
+    insert_node(&pool, "task", "leaf", "OPEN").await;
+
+    let repo = PgRepositories::new(pool.clone());
+    let now = 1_800_000_000.0;
+    let lease = claim_leaf(&repo, "leaf", "Ada", now).await;
+
+    // Active matching session within 120s succeeds.
+    assert!(repo
+        .point_confirmed_lease_quote_target("task", "leaf", lease.lease_epoch, "Ada", now + 10.0)
+        .await
+        .unwrap()
+        .is_some());
+
+    // Ended session (outcome != 'ACTIVE') must fail closed.
+    sqlx::query("UPDATE contribution_sessions SET outcome = 'RELEASED' WHERE node_id = 'leaf'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    assert!(
+        repo.point_confirmed_lease_quote_target(
+            "task",
+            "leaf",
+            lease.lease_epoch,
+            "Ada",
+            now + 10.0
+        )
+        .await
+        .unwrap()
+        .is_none(),
+        "non-ACTIVE contribution session must fail closed"
+    );
+
+    // Missing contribution_sessions row altogether must ALSO fail closed (positive EXISTS)!
+    sqlx::query("DELETE FROM contribution_sessions WHERE node_id = 'leaf'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    assert!(
+        repo.point_confirmed_lease_quote_target(
+            "task",
+            "leaf",
+            lease.lease_epoch,
+            "Ada",
+            now + 10.0
+        )
+        .await
+        .unwrap()
+        .is_none(),
+        "missing contribution session row must fail closed"
+    );
+
     drop_schema(&dsn, &schema, pool).await;
 }
 

@@ -106,6 +106,17 @@ impl ExternalVerifierRepository for DeliveryMemRepo {
     ) -> Result<ExternalVerificationJobRecord, DataError> {
         unreachable!()
     }
+    async fn commit_decomposition_with_metrics_status(
+        &self,
+        _: &CommitDecompositionRequest,
+        _: &str,
+        _: &str,
+        _: Option<&str>,
+        _: &pm_domain::VerificationMetrics,
+        _: f64,
+    ) -> Result<(ExternalVerificationJobRecord, bool), DataError> {
+        unreachable!()
+    }
     async fn commit_mock_decomposition(
         &self,
         _: &CommitDecompositionRequest,

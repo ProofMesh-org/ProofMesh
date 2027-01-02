@@ -182,6 +182,17 @@ impl ExternalVerifierRepository for RaceRepo {
     ) -> Result<ExternalVerificationJobRecord, DataError> {
         unimplemented!()
     }
+    async fn commit_decomposition_with_metrics_status(
+        &self,
+        _: &CommitDecompositionRequest,
+        _: &str,
+        _: &str,
+        _: Option<&str>,
+        _: &pm_domain::VerificationMetrics,
+        _: f64,
+    ) -> Result<(ExternalVerificationJobRecord, bool), DataError> {
+        unimplemented!()
+    }
     async fn commit_mock_decomposition(
         &self,
         _: &CommitDecompositionRequest,

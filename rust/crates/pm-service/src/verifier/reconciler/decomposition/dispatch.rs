@@ -96,7 +96,11 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 .commit_mock_decomposition(&input.commit_req)
                 .await
                 .map_err(DataError::into_domain)?;
-            return Ok(McpDecompositionOutcome::Committed(Box::new(outcome)));
+            let did_commit = !outcome.replayed;
+            return Ok(McpDecompositionOutcome::Committed {
+                outcome: Box::new(outcome),
+                did_commit,
+            });
         }
         if ctx.leaf.backend != "lean" {
             return Err(DomainError::BadRequest(format!(
@@ -354,7 +358,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     && (matches!(err, DomainError::BadRequest(_) | DomainError::Conflict(_))
                         || is_confirmed_unsent(&err)) =>
             {
-                let public = self
+                let reconciled = self
                     .settle_inline_plan(
                         &reserved.record,
                         &lean_payload.request,
@@ -362,10 +366,15 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                         None,
                         &pm_domain::VerificationMetrics::default(),
                         now + dispatch_started.elapsed().as_secs_f64(),
+                        false,
                     )
                     .await?;
-                if !public.pending {
-                    return Self::project_settled_decomposition(public, false);
+                if !reconciled.record.pending {
+                    return Self::project_settled_decomposition(
+                        reconciled.record,
+                        false,
+                        reconciled.did_commit,
+                    );
                 }
                 let current = self
                     .repo

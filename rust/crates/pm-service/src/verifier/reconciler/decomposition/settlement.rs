@@ -1,4 +1,4 @@
-use super::ExternalVerifierBridge;
+use super::{ExternalVerifierBridge, ReconciledMcpJob};
 use crate::verifier::McpDecompositionOutcome;
 use pm_data::{DataError, ExternalVerifierRepository};
 use pm_domain::{
@@ -12,6 +12,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
     pub(in crate::verifier::reconciler) fn project_settled_decomposition(
         public: PublicVerificationJobRecord,
         replayed: bool,
+        did_commit: bool,
     ) -> Result<McpDecompositionOutcome, DomainError> {
         let val: Value = public
             .result_json
@@ -26,7 +27,11 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             if replayed {
                 outcome.replayed = true;
             }
-            return Ok(McpDecompositionOutcome::Committed(Box::new(outcome)));
+            let did_commit = did_commit && !outcome.replayed;
+            return Ok(McpDecompositionOutcome::Committed {
+                outcome: Box::new(outcome),
+                did_commit,
+            });
         }
 
         let exec_class = val
@@ -115,11 +120,15 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
     ) -> Result<McpDecompositionOutcome, DomainError> {
         let job_id = job.job_id.clone();
         let lease_epoch = job.lease_epoch;
-        let public = self
+        let reconciled = self
             .wait_for_glue_job(job, base_now, dispatch_started)
             .await?
             .ok_or_else(|| Self::pending_decomposition_error(&job_id, lease_epoch))?;
-        Self::project_settled_decomposition(public, already_settled_before_call)
+        Self::project_settled_decomposition(
+            reconciled.record,
+            already_settled_before_call,
+            reconciled.did_commit,
+        )
     }
 
     /// Both decomposition and lease-free replan calls can resume a Host job.
@@ -129,7 +138,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         mut job: ExternalVerificationJobRecord,
         base_now: f64,
         dispatch_started: Instant,
-    ) -> Result<Option<PublicVerificationJobRecord>, DomainError> {
+    ) -> Result<Option<ReconciledMcpJob>, DomainError> {
         let mut delay = Duration::from_millis(250);
         let job_id = job.job_id.clone();
         let deadline = dispatch_started + self.glue_inline_wait;
@@ -137,19 +146,21 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         loop {
             let now = base_now + dispatch_started.elapsed().as_secs_f64();
             let remaining = deadline.saturating_duration_since(Instant::now());
-            let public = if first_attempt && self.glue_inline_wait.is_zero() {
-                self.reconcile_mcp_record(job, now).await?
+            let reconciled = if first_attempt && self.glue_inline_wait.is_zero() {
+                self.reconcile_mcp_record(job, now, false).await?
             } else if remaining.is_zero() {
                 return Ok(None);
             } else {
-                match tokio::time::timeout(remaining, self.reconcile_mcp_record(job, now)).await {
+                match tokio::time::timeout(remaining, self.reconcile_mcp_record(job, now, false))
+                    .await
+                {
                     Ok(result) => result?,
                     Err(_) => return Ok(None),
                 }
             };
             first_attempt = false;
-            if !public.pending {
-                return Ok(Some(public));
+            if !reconciled.record.pending {
+                return Ok(Some(reconciled));
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {

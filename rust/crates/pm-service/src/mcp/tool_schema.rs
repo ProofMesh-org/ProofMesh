@@ -210,6 +210,9 @@ pub(super) fn definition_for_mode(name: &str, session: &McpSession, reward_mode:
         let reward = match name {
             "list_work" | "inspect_task" => " Reward quotes identify HIGH_BOUNTY nodes. The 3-hour lock deadline is reward_quote.expires_at. Compare it with reward_quote_as_of (Unix seconds) to calculate remaining time when provided.",
             "claim_node" => " A successful claim can confirm a 3-hour personal reward quote. Use reward_quote.expires_at and reward_quote_as_of (Unix seconds) to calculate remaining time.",
+            "manage_lease" => " When action='execute_preemption' succeeds, the new lease confirms a 3-hour personal reward_quote (with reward_quote_as_of in Unix seconds); renew and release do not mint new quotes.",
+            "decompose_node" => " When keep_child_id or keep_hole retains a child lease, a fresh commit confirms a 3-hour personal quote at kept_claim.reward_quote.",
+            "get_verification_job" => " Settled decomposition readbacks within the initial freshness window may include result.decomposition.kept_claim.reward_quote (or result.kept_claim.reward_quote) with reward_quote_as_of when a confirmed quote is attached.",
             "submit_proof" => " Reward settlement follows successful verification of a final proof only. Prioritize HIGH_BOUNTY nodes when choosing future work.",
             _ => "",
         };
@@ -875,6 +878,71 @@ mod tests {
         assert_eq!(
             instance["inputSchema"]["properties"]["view"]["enum"],
             json!(["open_nodes"])
+        );
+    }
+
+    #[test]
+    fn reward_mode_documents_reward_quote_on_public_canonical_tools_including_manage_lease() {
+        let prover = session("prover", Some("Ada"), false, false);
+        let names = super::super::catalog::tools_for_role("prover", false, false);
+        assert!(
+            names.contains(&"manage_lease"),
+            "manage_lease is the public canonical tool for preemption"
+        );
+        assert!(
+            !names.contains(&"execute_preemption"),
+            "execute_preemption is an internal dispatch target, not a public tool"
+        );
+
+        for tool_name in [
+            "claim_node",
+            "manage_lease",
+            "decompose_node",
+            "get_verification_job",
+        ] {
+            assert!(names.contains(&tool_name));
+            let legacy_desc = definition_for_mode(tool_name, &prover, false)["description"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let reward_desc = definition_for_mode(tool_name, &prover, true)["description"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert!(
+                !legacy_desc.contains("reward_quote"),
+                "{tool_name} must not advertise reward_quote in legacy mode"
+            );
+            assert!(
+                reward_desc.contains("reward_quote"),
+                "{tool_name} must document reward_quote in reward mode: {reward_desc}"
+            );
+        }
+        let manage_desc = definition_for_mode("manage_lease", &prover, true)["description"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            manage_desc.contains("execute_preemption"),
+            "manage_lease reward description must specify preemption execution: {manage_desc}"
+        );
+        let job_desc = definition_for_mode("get_verification_job", &prover, true)["description"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            job_desc.contains("result.decomposition.kept_claim.reward_quote")
+                && job_desc.contains("result.kept_claim.reward_quote")
+                && job_desc.contains("reward_quote_as_of"),
+            "get_verification_job reward description must document nested result paths and reward_quote_as_of: {job_desc}"
+        );
+        assert!(
+            !job_desc.contains("include kept_claim.reward_quote"),
+            "get_verification_job must not advertise top-level kept_claim.reward_quote: {job_desc}"
+        );
+        assert_ne!(
+            tools_hash_for_session(&prover, false),
+            tools_hash_for_session(&prover, true)
         );
     }
 }

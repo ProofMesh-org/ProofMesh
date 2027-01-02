@@ -423,6 +423,18 @@ pub trait ExternalVerifierRepository: Send + Sync {
         .await
     }
 
+    /// Same as [`Self::commit_decomposition_with_metrics`], returning `(record, did_commit)`
+    /// where `did_commit` is `true` only for the CAS winner that settled the job.
+    async fn commit_decomposition_with_metrics_status(
+        &self,
+        commit_req: &CommitDecompositionRequest,
+        job_id: &str,
+        expected_request_json: &str,
+        verifier_worker_id: Option<&str>,
+        metrics: &pm_domain::VerificationMetrics,
+        now: f64,
+    ) -> Result<(ExternalVerificationJobRecord, bool), DataError>;
+
     /// Direct commit path used ONLY for non-Lean (`backend == "mock"`) tasks.
     async fn commit_mock_decomposition(
         &self,

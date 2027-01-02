@@ -197,61 +197,107 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             self.touch_mcp_presence(session, tool_name, None, now).await;
         }
 
-        let executed = self
+        let (executed, did_commit_decomposition) = match self
             .execute_native_tool(session, target, &resolved.args, clock)
-            .await;
+            .await
+        {
+            Ok((payload, did_commit)) => (Ok(payload), did_commit),
+            Err(err) => (Err(err), false),
+        };
         self.note_mcp_tool_success(session, tool_name, target, &resolved.args, &executed, now)
             .await;
         match executed {
             Ok(mut payload) => {
-                if matches!(
-                    tool_name,
-                    "list_work" | "inspect_task" | "claim_node" | "submit_proof"
-                ) && target != "verify_refutation"
-                    && payload.get("ok").and_then(Value::as_bool) != Some(false)
-                    && session.reward_mode().await
-                {
-                    if !payload.is_object() {
+                if payload.get("ok").and_then(Value::as_bool) != Some(false) {
+                    if matches!(tool_name, "list_work" | "inspect_task")
+                        && session.reward_mode().await
+                    {
+                        if !payload.is_object() {
+                            if let Some(runtime) = session.points.as_deref() {
+                                crate::reward_quotes::attach_point_quotes(
+                                    runtime,
+                                    &session.auth,
+                                    &mut payload,
+                                    now,
+                                )
+                                .await;
+                            }
+                            // Catalogue mode returns an array. Preserve the JSON data
+                            // in the first content item and add the guidance separately.
+                            let McpOutcome::Reply(mut response) = tool_ok(rpc_id, &payload) else {
+                                unreachable!("tool_ok always returns a reply")
+                            };
+                            if let Some(content) = response
+                                .pointer_mut("/result/content")
+                                .and_then(Value::as_array_mut)
+                            {
+                                content.push(json!({
+                                    "type": "text",
+                                    "text": crate::reward_quotes::REWARD_GUIDANCE,
+                                }));
+                            }
+                            return McpOutcome::Reply(response);
+                        }
                         if let Some(runtime) = session.points.as_deref() {
                             crate::reward_quotes::attach_point_quotes(
                                 runtime,
                                 &session.auth,
                                 &mut payload,
                                 now,
-                                false,
                             )
                             .await;
                         }
-                        // Catalogue mode returns an array. Preserve the JSON data
-                        // in the first content item and add the guidance separately.
-                        let McpOutcome::Reply(mut response) = tool_ok(rpc_id, &payload) else {
-                            unreachable!("tool_ok always returns a reply")
-                        };
-                        if let Some(content) = response
-                            .pointer_mut("/result/content")
-                            .and_then(Value::as_array_mut)
-                        {
-                            content.push(json!({
-                                "type": "text",
-                                "text": crate::reward_quotes::REWARD_GUIDANCE,
-                            }));
-                        }
-                        return McpOutcome::Reply(response);
+                        payload["reward_highlights"] =
+                            json!([crate::reward_quotes::REWARD_GUIDANCE]);
+                        payload["reward_quote_as_of"] = json!(now);
+                    } else if tool_name == "submit_proof"
+                        && target != "verify_refutation"
+                        && session.reward_mode().await
+                    {
+                        payload["reward_highlights"] =
+                            json!([crate::reward_quotes::REWARD_GUIDANCE]);
+                        payload["reward_quote_as_of"] = json!(now);
+                    } else if matches!(target, "claim_node" | "claim_next_node")
+                        && session.reward_mode().await
+                    {
+                        crate::reward_quotes::attach_confirmed_lease_reward(
+                            session.points.as_deref(),
+                            session.auth.member_id.as_deref(),
+                            &mut payload,
+                            "",
+                            "LEASED",
+                            "lease_epoch",
+                            clock.now(),
+                        )
+                        .await;
+                    } else if target == "execute_preemption" && session.reward_mode().await {
+                        crate::reward_quotes::attach_confirmed_lease_reward(
+                            session.points.as_deref(),
+                            session.auth.member_id.as_deref(),
+                            &mut payload,
+                            "",
+                            "EXECUTED",
+                            "new_lease_epoch",
+                            clock.now(),
+                        )
+                        .await;
+                    } else if matches!(target, "submit_skeleton" | "submit_refinement")
+                        && did_commit_decomposition
+                        && payload.get("replayed").and_then(Value::as_bool) != Some(true)
+                        && payload.get("kept_claim").is_some_and(Value::is_object)
+                        && session.reward_mode().await
+                    {
+                        crate::reward_quotes::attach_confirmed_lease_reward(
+                            session.points.as_deref(),
+                            session.auth.member_id.as_deref(),
+                            &mut payload,
+                            "/kept_claim",
+                            "LEASED",
+                            "lease_epoch",
+                            clock.now(),
+                        )
+                        .await;
                     }
-                    if tool_name != "submit_proof" {
-                        if let Some(runtime) = session.points.as_deref() {
-                            crate::reward_quotes::attach_point_quotes(
-                                runtime,
-                                &session.auth,
-                                &mut payload,
-                                now,
-                                matches!(target, "claim_node" | "claim_next_node"),
-                            )
-                            .await;
-                        }
-                    }
-                    payload["reward_highlights"] = json!([crate::reward_quotes::REWARD_GUIDANCE]);
-                    payload["reward_quote_as_of"] = json!(now);
                 }
                 tool_ok(rpc_id, &payload)
             }
@@ -337,10 +383,10 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         tool_name: &str,
         args: &Value,
         clock: DispatchClock,
-    ) -> Result<Value, NativeToolError> {
+    ) -> Result<(Value, bool), NativeToolError> {
         let now = clock.base;
         if let Some(result) = prover_tools::execute(self, session, tool_name, args, now).await? {
-            return Ok(result);
+            return Ok((result, false));
         }
         if matches!(
             tool_name,
@@ -371,9 +417,17 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             return backend
                 .call(session, tool_name, args, now)
                 .await
+                .map(|payload| (payload, false))
                 .map_err(NativeToolError::Domain);
         }
         match tool_name {
+            "submit_skeleton" => return self.handle_submit_skeleton(session, args, clock).await,
+            "submit_refinement" => {
+                return self.handle_submit_refinement(session, args, clock).await
+            }
+            _ => {}
+        }
+        let payload = match tool_name {
             "claim_node" | "request_preemption" | "execute_preemption" => {
                 self.handle_claim_node(session, tool_name, args, now).await
             }
@@ -398,8 +452,6 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                 self.read_verification_job(session, job_id, clock, include_source)
                     .await
             }
-            "submit_skeleton" => self.handle_submit_skeleton(session, args, clock).await,
-            "submit_refinement" => self.handle_submit_refinement(session, args, clock).await,
             "post_note" => self.post_note_tool(session, args, now).await,
             "list_notes" => self.list_notes_tool(args).await,
             "report_presence" => self.handle_report_presence(session, args, now).await,
@@ -459,13 +511,10 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
                     .map_err(DataError::into_domain)?
                     .ok_or_else(|| DomainError::NotFound(format!("task {task_id}")))?;
                 if let Some(preview) = args.get("capacity_preview").filter(|v| !v.is_null()) {
-                    return Ok(capacity::preview(
-                        &bundle,
-                        preview,
-                        node_id.as_deref(),
-                        offset,
-                        limit,
-                    )?);
+                    return Ok((
+                        capacity::preview(&bundle, preview, node_id.as_deref(), offset, limit)?,
+                        false,
+                    ));
                 }
                 let verification_job_access = self
                     .verification_job_access_for_overview(session, &bundle)
@@ -492,7 +541,8 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
             _ => Err(NativeToolError::Domain(DomainError::Internal(format!(
                 "tool {tool_name} is not wired natively"
             )))),
-        }
+        }?;
+        Ok((payload, false))
     }
 }
 

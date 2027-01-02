@@ -68,7 +68,8 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         &self,
         job: ExternalVerificationJobRecord,
         now: f64,
-    ) -> Result<PublicVerificationJobRecord, DomainError> {
+        confirm_kept_quote: bool,
+    ) -> Result<ReconciledMcpJob, DomainError> {
         let reconcile_started = std::time::Instant::now();
         let request = serde_json::from_str::<VerifierRequestEnvelope>(&job.verifier_request_json);
         // Old formal DAG jobs have no independently mergeable proof. Even fault
@@ -88,10 +89,16 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         }
         if self.api.trusted_scope().is_none() {
             if job.operation == "submit_proof" {
-                return self.reconcile_unconfirmed_proof(job, now).await;
+                return self
+                    .reconcile_unconfirmed_proof(job, now)
+                    .await
+                    .map(ReconciledMcpJob::unchanged);
             }
             if job.operation == "verify_draft" {
-                return self.reconcile_unconfirmed_draft(job, now).await;
+                return self
+                    .reconcile_unconfirmed_draft(job, now)
+                    .await
+                    .map(ReconciledMcpJob::unchanged);
             }
             return self
                 .complete_permanent_mcp_fault(
@@ -99,19 +106,22 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     "trusted external verifier is no longer configured",
                     now,
                 )
-                .await;
+                .await
+                .map(ReconciledMcpJob::unchanged);
         }
         let Ok(request) = request else {
             tracing::warn!(job_id = %job.job_id, "corrupt stored verifier request; completing as fault");
             return self
                 .complete_permanent_mcp_fault(job, "corrupt stored verifier request", now)
-                .await;
+                .await
+                .map(ReconciledMcpJob::unchanged);
         };
         let is_refutation = job.operation == "verify_refutation";
         if is_refutation && !leaf::matches_refutation_job(&job, &request) {
             return self
                 .complete_permanent_mcp_fault(job, "invalid refutation request binding", now)
-                .await;
+                .await
+                .map(ReconciledMcpJob::unchanged);
         }
         // A missing status is not a negative receipt. In particular, do not
         // delete a staged same-host plan while a worker can still pick it up.
@@ -146,7 +156,10 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 .as_ref()
                 .is_ok_and(|s| !followup::valid_draft_status(s))
         {
-            return self.reconcile_unconfirmed_draft(job, now).await;
+            return self
+                .reconcile_unconfirmed_draft(job, now)
+                .await
+                .map(ReconciledMcpJob::unchanged);
         }
         if job.operation == "submit_proof"
             && request
@@ -157,7 +170,10 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 Ok(TrustedJobStatus::Exhausted | TrustedJobStatus::ExhaustedWithDetails { .. })
             )
         {
-            return self.reconcile_unconfirmed_proof(job, now).await;
+            return self
+                .reconcile_unconfirmed_proof(job, now)
+                .await
+                .map(ReconciledMcpJob::unchanged);
         }
         if job.operation == "submit_proof"
             && (matches!(&status, Ok(TrustedJobStatus::DraftCompleted { .. }))
@@ -165,12 +181,16 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     if (outcome == "passed" && (!trusted || !verified || !is_lean_verified_proof_capability(&request.capability)))
                     || (outcome == "failed" && !trusted)))
         {
-            return self.reconcile_unconfirmed_proof(job, now).await;
+            return self
+                .reconcile_unconfirmed_proof(job, now)
+                .await
+                .map(ReconciledMcpJob::unchanged);
         }
         if is_refutation && matches!(&status, Ok(TrustedJobStatus::DraftCompleted { .. })) {
             return self
                 .complete_permanent_mcp_fault(job, "unsigned refutation result", now)
-                .await;
+                .await
+                .map(ReconciledMcpJob::unchanged);
         }
         // Recover a lost enqueue acknowledgement before settling the result.
         if status.is_ok() && unacknowledged {
@@ -192,14 +212,14 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     .touch_external_job(&job.job_id, now)
                     .await
                     .map_err(DataError::into_domain)?;
-                Ok(job.to_public())
+                Ok(ReconciledMcpJob::unchanged(job.to_public()))
             }
             Ok(TrustedJobStatus::Pending { state }) => {
                 let _ = self.repo.touch_external_job(&job.job_id, now).await;
                 let mut public = job.to_public();
                 public.remote_state = Some(state);
                 public.live_queue_wait_ms = metrics.queue_wait_ms;
-                Ok(public)
+                Ok(ReconciledMcpJob::unchanged(public))
             }
             Ok(TrustedJobStatus::Exhausted | TrustedJobStatus::ExhaustedWithDetails { .. })
             | Err(DomainError::NotFound(_))
@@ -213,6 +233,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     None,
                     &metrics,
                     now + reconcile_started.elapsed().as_secs_f64(),
+                    confirm_kept_quote,
                 )
                 .await
             }
@@ -231,6 +252,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     now + reconcile_started.elapsed().as_secs_f64(),
                 )
                 .await
+                .map(ReconciledMcpJob::unchanged)
             }
             Ok(TrustedJobStatus::Exhausted | TrustedJobStatus::ExhaustedWithDetails { .. }) => {
                 let fault = super::fault::environment_fault(
@@ -243,6 +265,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     now + reconcile_started.elapsed().as_secs_f64(),
                 )
                 .await
+                .map(ReconciledMcpJob::unchanged)
             }
             Ok(TrustedJobStatus::DraftCompleted {
                 outcome,
@@ -305,7 +328,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     .await
                     .map_err(DataError::into_domain)?
                     .unwrap_or(job);
-                Ok(updated.to_public())
+                Ok(ReconciledMcpJob::unchanged(updated.to_public()))
             }
             Ok(TrustedJobStatus::Completed {
                 outcome,
@@ -319,12 +342,14 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     if !verified || !trusted || failure_class.is_some() {
                         return self
                             .complete_permanent_mcp_fault(job, "untrusted refutation result", now)
-                            .await;
+                            .await
+                            .map(ReconciledMcpJob::unchanged);
                     }
                     let now = now + reconcile_started.elapsed().as_secs_f64();
                     return self
                         .record_refutation(job, &request, &receipt_json, &metrics, now)
-                        .await;
+                        .await
+                        .map(ReconciledMcpJob::unchanged);
                 }
                 // The PG transaction checks this against the frozen decision,
                 // including the original request, signer and Edge lease.
@@ -354,7 +379,8 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                                     "corrupt stored proof payload",
                                     now,
                                 )
-                                .await;
+                                .await
+                                .map(ReconciledMcpJob::unchanged);
                         }
                     };
                     let (proof_body, helpers) = if let Some(body) = payload["proof_body"]
@@ -373,7 +399,8 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                                     "missing stored PMEV payload_zst",
                                     now,
                                 )
-                                .await;
+                                .await
+                                .map(ReconciledMcpJob::unchanged);
                         };
                         let decoded = match decode_pmev_zst(zst_bytes) {
                             Ok(env) => env,
@@ -389,7 +416,8 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                                         "corrupt stored PMEV payload_zst",
                                         now,
                                     )
-                                    .await;
+                                    .await
+                                    .map(ReconciledMcpJob::unchanged);
                             }
                         };
                         let (body_opt, helpers_opt) = match decoded {
@@ -411,7 +439,8 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                                     "missing stored proof body in payload_zst",
                                     now,
                                 )
-                                .await;
+                                .await
+                                .map(ReconciledMcpJob::unchanged);
                         };
                         let helpers = helpers_opt.unwrap_or_default();
                         if !compact_proof_matches(&payload, &body, &helpers) {
@@ -421,13 +450,15 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                                     "stored PMEV proof or helpers digest mismatch",
                                     now,
                                 )
-                                .await;
+                                .await
+                                .map(ReconciledMcpJob::unchanged);
                         }
                         (body, helpers)
                     } else {
                         return self
                             .complete_corrupt_payload_fault(job, "missing stored proof body", now)
-                            .await;
+                            .await
+                            .map(ReconciledMcpJob::unchanged);
                     };
                     let imports: Vec<String> = payload["imports"]
                         .as_array()
@@ -481,7 +512,10 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                         )
                         .await;
                     if decision.is_some() && decision_mismatch(&settled) {
-                        return self.reconcile_unconfirmed_proof(job, now).await;
+                        return self
+                            .reconcile_unconfirmed_proof(job, now)
+                            .await
+                            .map(ReconciledMcpJob::unchanged);
                     }
                     let settled = settled.map_err(DataError::into_domain)?;
                     // A concurrent lease retirement can win while this valid
@@ -511,9 +545,9 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                             .await
                             .map_err(DataError::into_domain)?;
                     }
-                    return Ok(settled.to_public());
+                    return Ok(ReconciledMcpJob::unchanged(settled.to_public()));
                 }
-                let now = now + reconcile_started.elapsed().as_secs_f64();
+                let commit_now = now + reconcile_started.elapsed().as_secs_f64();
                 if is_decomposition_operation(&job.operation)
                     && request.request_id.starts_with("pminline-")
                 {
@@ -528,7 +562,8 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                             passed,
                             verifier_worker_id,
                             &metrics,
-                            now,
+                            commit_now,
+                            confirm_kept_quote,
                         )
                         .await;
                 }
@@ -552,29 +587,38 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                                 .complete_corrupt_payload_fault(
                                     job,
                                     "corrupt stored decomposition payload",
-                                    now,
+                                    commit_now,
                                 )
-                                .await;
+                                .await
+                                .map(ReconciledMcpJob::unchanged);
                         }
                     };
-                    commit_req.now = now;
-                    let settled = self
+                    commit_req.now = commit_now;
+                    let (settled, did_commit) = self
                         .repo
-                        .commit_decomposition_with_metrics(
+                        .commit_decomposition_with_metrics_status(
                             &commit_req,
                             &job.job_id,
                             &job.verifier_request_json,
                             verifier_worker_id,
                             &metrics,
-                            now,
+                            commit_now,
                         )
                         .await
                         .map_err(DataError::into_domain)?;
-                    return Ok(settled.to_public());
+                    return Ok(self
+                        .finish_settled_decomposition_reconcile(
+                            settled,
+                            did_commit,
+                            confirm_kept_quote,
+                            now + reconcile_started.elapsed().as_secs_f64(),
+                        )
+                        .await);
                 }
 
                 let receipt_json = diagnostic_view(&receipt_json, decision.is_some());
                 // Either `verify_draft` (never commits!) or a non-passing verdict.
+                let now = commit_now;
                 let is_draft = job.operation == "verify_draft";
                 let (ok, compiler_checked, execution_class, retryable) = match outcome.as_str() {
                     "passed" if verified => (true, true, Value::Null, false),
@@ -633,10 +677,13 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     )
                     .await;
                 if decision.is_some() && decision_mismatch(&updated) {
-                    return self.reconcile_unconfirmed_proof(job, now).await;
+                    return self
+                        .reconcile_unconfirmed_proof(job, now)
+                        .await
+                        .map(ReconciledMcpJob::unchanged);
                 }
                 let updated = updated.map_err(DataError::into_domain)?.unwrap_or(job);
-                Ok(updated.to_public())
+                Ok(ReconciledMcpJob::unchanged(updated.to_public()))
             }
             Err(err)
                 if unacknowledged
@@ -647,6 +694,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 // probing. Fence this response by the exact envelope.
                 self.complete_permanent_mcp_fault(job, "decomposition request was not sent", now)
                     .await
+                    .map(ReconciledMcpJob::unchanged)
             }
             Err(err)
                 if unacknowledged
@@ -665,7 +713,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     .await
                     .map_err(DataError::into_domain)?
                 {
-                    Some(current) => Ok(current.to_public()),
+                    Some(current) => Ok(ReconciledMcpJob::unchanged(current.to_public())),
                     None => Err(err),
                 }
             }
@@ -676,6 +724,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     now + reconcile_started.elapsed().as_secs_f64(),
                 )
                 .await
+                .map(ReconciledMcpJob::unchanged)
             }
             Err(err)
                 if job.operation == "submit_proof"
@@ -687,6 +736,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     now + reconcile_started.elapsed().as_secs_f64(),
                 )
                 .await
+                .map(ReconciledMcpJob::unchanged)
             }
             Err(DomainError::NotFound(_)) => {
                 tracing::warn!(job_id = %job.job_id, "external verifier job no longer exists (404)");
@@ -696,6 +746,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     now,
                 )
                 .await
+                .map(ReconciledMcpJob::unchanged)
             }
             Err(DomainError::Internal(msg)) => {
                 tracing::warn!(job_id = %job.job_id, error = %msg, "external verifier receipt validation failed");
@@ -705,11 +756,12 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     now,
                 )
                 .await
+                .map(ReconciledMcpJob::unchanged)
             }
             Err(err) => {
                 tracing::warn!(job_id = %job.job_id, error = %err, "trusted verifier poll deferred");
                 let _ = self.repo.touch_external_job(&job.job_id, now).await;
-                Ok(job.to_public())
+                Ok(ReconciledMcpJob::unchanged(job.to_public()))
             }
         }
     }

@@ -507,6 +507,27 @@ impl ExternalVerifierRepository for PgRepositories {
         .await
     }
 
+    async fn commit_decomposition_with_metrics_status(
+        &self,
+        commit_req: &CommitDecompositionRequest,
+        job_id: &str,
+        expected_request_json: &str,
+        verifier_worker_id: Option<&str>,
+        metrics: &pm_domain::VerificationMetrics,
+        now: f64,
+    ) -> Result<(ExternalVerificationJobRecord, bool), DataError> {
+        settle::commit_decomposition_and_complete_job_with_status(
+            self,
+            commit_req,
+            job_id,
+            expected_request_json,
+            verifier_worker_id,
+            metrics,
+            now,
+        )
+        .await
+    }
+
     async fn commit_mock_decomposition(
         &self,
         commit_req: &CommitDecompositionRequest,

@@ -44,7 +44,8 @@ fn spawn_points_outbox(
                     delay = delay.saturating_mul(2).min(max_delay);
                 }
                 Err(error) => {
-                    tracing::warn!(%error, "points settlement outbox sweep failed");
+                    let redacted = pm_domain::redact_checkpoint_text(&error.to_string());
+                    tracing::warn!(error = %redacted, "points settlement outbox sweep failed");
                     delay = max_delay;
                 }
             }
@@ -219,10 +220,12 @@ async fn build_with_github(
                 Arc::new(HostSettingsService::new(operator_settings.clone(), catalog));
             let read = Arc::new(read.with_settings(host_settings.clone()));
 
-            let host_telemetry = Arc::new(HostTelemetry::new(
-                router_telemetry.clone(),
-                Some(pool.clone()),
-            ));
+            let mut host_telemetry =
+                HostTelemetry::new(router_telemetry.clone(), Some(pool.clone()));
+            if points.configured() {
+                host_telemetry = host_telemetry.with_points_outbox(points.outbox_metrics().clone());
+            }
+            let host_telemetry = Arc::new(host_telemetry);
             let import_metrics = host_telemetry.lean_imports.clone();
             let verifier_bridge = match config.external_verifier.clone() {
                 Some(ext_cfg) => {
@@ -244,7 +247,8 @@ async fn build_with_github(
                                 .as_ref()
                                 .and_then(|ext| ext.trusted.as_ref()),
                         )?
-                        .with_import_metrics(import_metrics.clone()),
+                        .with_import_metrics(import_metrics.clone())
+                        .with_points(Some(points.clone())),
                     );
                     let wake = Arc::new(tokio::sync::Notify::new());
                     Some((bridge, interval, wake))

@@ -95,7 +95,12 @@ pub struct McpDecompositionDispatchInput {
 #[derive(Debug, Clone, PartialEq)]
 pub enum McpDecompositionOutcome {
     /// Trusted glue verification passed and the decomposition committed.
-    Committed(Box<CommitDecompositionOutcome>),
+    Committed {
+        outcome: Box<CommitDecompositionOutcome>,
+        /// True only when this call won the authoritative settlement CAS
+        /// (owning the single confirmed-lease quote lock for `kept_claim`).
+        did_commit: bool,
+    },
     /// Trusted glue verification rejected the Lean glue proof; payload has
     /// `"ok": false` so MCP surfaces structured Lean diagnostics with
     /// `isError: true` while preserving the caller's lease.
@@ -161,6 +166,19 @@ pub enum AdmissionProbe {
     Automatic,
 }
 
+/// Outcome of polling an MCP verification job via
+/// [`ExternalVerifierRuntime::poll_mcp_job_with_status`].
+#[derive(Debug, Clone)]
+pub struct PolledMcpJob {
+    pub record: PublicVerificationJobRecord,
+    /// True only when this poll won the authoritative decomposition settlement CAS.
+    pub did_commit: bool,
+    /// True when the bridge already executed confirmed-lease quote locking on CAS win.
+    pub kept_quote_checked: bool,
+    /// Confirmed personal quote and quote timestamp obtained on CAS win, if any.
+    pub confirmed_kept_quote: Option<(Value, f64)>,
+}
+
 /// Dyn-compatible runtime bridge injected into `McpConfig` when external
 /// `ProofMesh-Verifier` integration is configured.
 #[async_trait]
@@ -218,4 +236,20 @@ pub trait ExternalVerifierRuntime: Send + Sync {
         job_id: &str,
         now: f64,
     ) -> Result<Option<PublicVerificationJobRecord>, DomainError>;
+
+    async fn poll_mcp_job_with_status(
+        &self,
+        job_id: &str,
+        now: f64,
+    ) -> Result<Option<PolledMcpJob>, DomainError> {
+        Ok(self
+            .poll_mcp_job(job_id, now)
+            .await?
+            .map(|record| PolledMcpJob {
+                record,
+                did_commit: false,
+                kept_quote_checked: false,
+                confirmed_kept_quote: None,
+            }))
+    }
 }

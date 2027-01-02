@@ -21,6 +21,7 @@ mod points_outbox;
 mod points_quotes;
 mod projects;
 pub use points_outbox::{PendingPointsClaim, PointsRepository};
+pub use points_quotes::PointConfirmedLeaseQuoteTarget;
 mod rows;
 mod split_switches;
 use split_switches::split_switches;

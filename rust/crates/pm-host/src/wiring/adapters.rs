@@ -19,6 +19,9 @@ impl MetricsService for HostMetricsService {
         let runtime = self.telemetry.snapshot();
         let mut body = self.metrics.render_prometheus_metrics(Some(&runtime));
         self.telemetry.lean_imports.append_metrics(&mut body);
+        if let Some(points_outbox) = &self.telemetry.points_outbox {
+            points_outbox.append_metrics(&mut body);
+        }
         Ok(body)
     }
 }

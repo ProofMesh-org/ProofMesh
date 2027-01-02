@@ -121,7 +121,7 @@ async fn decomposition_commits_on_trusted_pass_and_replays_after_decomposed() {
         .dispatch_mcp_decomposition(input.clone())
         .await
         .unwrap();
-    let McpDecompositionOutcome::Committed(outcome) = first else {
+    let McpDecompositionOutcome::Committed { outcome, .. } = first else {
         panic!("expected committed decomposition, got {first:?}");
     };
     assert_eq!(outcome.status, "DECOMPOSED");
@@ -135,9 +135,14 @@ async fn decomposition_commits_on_trusted_pass_and_replays_after_decomposed() {
 
     // Replay after parent transitioned to DECOMPOSED returns replayed=true without re-enqueueing.
     let replay = bridge.dispatch_mcp_decomposition(input).await.unwrap();
-    let McpDecompositionOutcome::Committed(replayed) = replay else {
+    let McpDecompositionOutcome::Committed {
+        outcome: replayed,
+        did_commit,
+    } = replay
+    else {
         panic!("expected replayed committed outcome, got {replay:?}");
     };
+    assert!(!did_commit);
     assert!(replayed.replayed);
     assert_eq!(api.trusted_enqueues.lock().unwrap().len(), 1);
     assert_eq!(
@@ -218,7 +223,7 @@ async fn implicit_refinement_replays_the_successful_retry_after_parent_settlemen
             .dispatch_mcp_decomposition(input.clone())
             .await
             .unwrap();
-        let McpDecompositionOutcome::Committed(outcome) = result else {
+        let McpDecompositionOutcome::Committed { outcome, .. } = result else {
             panic!("expected committed outcome, got {result:?}");
         };
         assert_eq!(outcome.replayed, replayed);
@@ -265,9 +270,14 @@ async fn decomposition_returns_pending_when_slow_then_settles_on_retry() {
 
     // Caller retries with the exact original implicit args -> receives committed outcome.
     let settled = bridge.dispatch_mcp_decomposition(input).await.unwrap();
-    let McpDecompositionOutcome::Committed(outcome) = settled else {
+    let McpDecompositionOutcome::Committed {
+        outcome,
+        did_commit,
+    } = settled
+    else {
         panic!("expected committed outcome on retry, got {settled:?}");
     };
+    assert!(!did_commit);
     assert!(outcome.replayed);
     assert_eq!(api.trusted_enqueues.lock().unwrap().len(), 1);
 }
@@ -305,7 +315,7 @@ async fn decomposition_keep_hole_populates_allowed_tiers_from_parent_model() {
     input.commit_req.allowed_tiers.clear();
 
     let outcome = bridge.dispatch_mcp_decomposition(input).await.unwrap();
-    assert!(matches!(outcome, McpDecompositionOutcome::Committed(_)));
+    assert!(matches!(outcome, McpDecompositionOutcome::Committed { .. }));
     let committed = repo.0.lock().unwrap().committed_decomps.clone();
     assert_eq!(committed.len(), 1);
     assert_eq!(committed[0].allowed_tiers, vec!["C".to_string()]);
@@ -331,7 +341,7 @@ async fn refinement_keep_child_populates_allowed_tiers_from_parent_model() {
     input.commit_req.allowed_tiers.clear();
 
     let outcome = bridge.dispatch_mcp_decomposition(input).await.unwrap();
-    assert!(matches!(outcome, McpDecompositionOutcome::Committed(_)));
+    assert!(matches!(outcome, McpDecompositionOutcome::Committed { .. }));
     let committed = repo.0.lock().unwrap().committed_decomps.clone();
     assert_eq!(committed.len(), 1);
     assert_eq!(committed[0].operation, "submit_refinement");
@@ -361,7 +371,7 @@ async fn refinement_keep_child_populates_allowed_tiers_from_parent_model() {
         .dispatch_mcp_decomposition(empty_model)
         .await
         .unwrap();
-    assert!(matches!(outcome, McpDecompositionOutcome::Committed(_)));
+    assert!(matches!(outcome, McpDecompositionOutcome::Committed { .. }));
     let committed = repo.0.lock().unwrap().committed_decomps.clone();
     assert_eq!(committed.len(), 2);
     assert_eq!(committed[1].operation, "submit_refinement");
@@ -503,7 +513,7 @@ async fn decomposition_checks_assembled_utf8_bytes_before_reserving_or_probing()
         .dispatch_mcp_decomposition(skeleton(65536 - base))
         .await
         .unwrap();
-    assert!(matches!(result, McpDecompositionOutcome::Committed(_)));
+    assert!(matches!(result, McpDecompositionOutcome::Committed { .. }));
     let sent = api.enqueued_payloads.lock().unwrap();
     assert_eq!(sent.len(), 2); // Only the small hole fits the draft lane.
     assert_eq!(sent[0].request.capability, "lean4:l1-draft");
