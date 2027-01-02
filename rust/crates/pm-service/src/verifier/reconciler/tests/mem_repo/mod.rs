@@ -371,7 +371,20 @@ impl ExternalVerifierRepository for MemRepo {
         _verifier_worker_id: Option<&str>,
         now: f64,
     ) -> Result<ExternalVerificationJobRecord, DataError> {
-        self.commit_decomposition(commit_req, job_id, expected_request_json, now)
+        self.commit_decomposition_with_status(commit_req, job_id, expected_request_json, now)
+            .map(|(record, _)| record)
+    }
+
+    async fn commit_decomposition_with_metrics_status(
+        &self,
+        commit_req: &CommitDecompositionRequest,
+        job_id: &str,
+        expected_request_json: &str,
+        _verifier_worker_id: Option<&str>,
+        _metrics: &pm_domain::VerificationMetrics,
+        now: f64,
+    ) -> Result<(ExternalVerificationJobRecord, bool), DataError> {
+        self.commit_decomposition_with_status(commit_req, job_id, expected_request_json, now)
     }
 
     async fn commit_mock_decomposition(

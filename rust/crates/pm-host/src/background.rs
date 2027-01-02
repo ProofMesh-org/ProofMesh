@@ -22,6 +22,7 @@ use tokio::time::MissedTickBehavior;
 pub struct HostTelemetry {
     router: Arc<RouterTelemetry>,
     pub(crate) lean_imports: Arc<pm_service::metrics::LeanImportMetrics>,
+    pub(crate) points_outbox: Option<Arc<pm_service::points::PointsOutboxMetrics>>,
     pool: Option<PgPoolHandle>,
     reclaim_leader_runs_total: AtomicU64,
     reclaim_skipped_runs_total: AtomicU64,
@@ -33,11 +34,20 @@ impl HostTelemetry {
         Self {
             router,
             lean_imports: Arc::default(),
+            points_outbox: None,
             pool,
             reclaim_leader_runs_total: AtomicU64::new(0),
             reclaim_skipped_runs_total: AtomicU64::new(0),
             reclaimed_items_total: AtomicU64::new(0),
         }
+    }
+
+    pub fn with_points_outbox(
+        mut self,
+        metrics: Arc<pm_service::points::PointsOutboxMetrics>,
+    ) -> Self {
+        self.points_outbox = Some(metrics);
+        self
     }
 
     pub fn record_reclaim(&self, report: &ReclaimReport) {

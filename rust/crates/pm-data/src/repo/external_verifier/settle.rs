@@ -10,7 +10,8 @@ pub(super) mod followup;
 mod refutation;
 
 pub(super) use commit::{
-    commit_decomposition_and_complete_job, commit_verified_proof_and_complete_job,
+    commit_decomposition_and_complete_job, commit_decomposition_and_complete_job_with_status,
+    commit_verified_proof_and_complete_job,
 };
 pub(super) use completion::{
     abort_reserved_external_job, complete_external_job, expire_missing_replan_job,

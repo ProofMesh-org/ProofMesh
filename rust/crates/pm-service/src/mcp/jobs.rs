@@ -4,6 +4,28 @@ use super::*;
 use pm_domain::{SubmissionExternalJobSnapshot, SubmissionReceiptKey};
 use sha2::{Digest, Sha256};
 
+/// Generous pre-filter on settled decomposition readbacks so weeks-old
+/// historical `get_verification_job` lookups skip PG completely while leaving
+/// ample headroom above NTP clock skew for PG's authoritative 120s freshness
+/// check (`lease_clock::lease_now`).
+const MAX_READBACK_QUOTE_PREFILTER_SECS: f64 = 900.0;
+
+fn member_matches(left: Option<&str>, right: Option<&str>) -> bool {
+    match (
+        left.map(str::trim).filter(|s| !s.is_empty()),
+        right.map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        _ => false,
+    }
+}
+
+struct PolledDecompositionQuote {
+    did_commit: bool,
+    kept_quote_checked: bool,
+    confirmed_kept_quote: Option<(Value, f64)>,
+}
+
 pub(super) fn job_readable(
     session: &McpSession,
     member: Option<&str>,
@@ -588,23 +610,33 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         if include_refutation_source {
             return self.read_refutation_evidence(&stored, clock.now()).await;
         }
-        let job = if stored.pending {
+        let (job, polled_quote) = if stored.pending {
             if let Some(verifier) = &self.config.external_verifier {
-                verifier
-                    .poll_mcp_job(job_id, clock.now())
+                match verifier
+                    .poll_mcp_job_with_status(job_id, clock.now())
                     .await?
-                    .unwrap_or(stored)
+                {
+                    Some(polled) => (
+                        polled.record,
+                        Some(PolledDecompositionQuote {
+                            did_commit: polled.did_commit,
+                            kept_quote_checked: polled.kept_quote_checked,
+                            confirmed_kept_quote: polled.confirmed_kept_quote,
+                        }),
+                    ),
+                    None => (stored, None),
+                }
             } else {
-                stored
+                (stored, None)
             }
         } else {
-            stored
+            (stored, None)
         };
         let payload = self
             .with_proof_quota(session, verification_job_payload(&job, clock.now()))
             .await?;
         Ok(self
-            .with_verification_job_reward(session, &job, payload)
+            .with_verification_job_reward(session, &job, payload, clock.now(), polled_quote)
             .await)
     }
 
@@ -612,24 +644,93 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         &self,
         session: &McpSession,
         job: &PublicVerificationJobRecord,
-        payload: Value,
+        mut payload: Value,
+        as_of: f64,
+        polled_quote: Option<PolledDecompositionQuote>,
     ) -> Value {
-        if job.operation != "submit_proof" {
+        if job.operation == "submit_proof" {
+            let verified = payload.pointer("/result/ok").and_then(Value::as_bool) == Some(true);
+            return self
+                .with_proof_reward(
+                    session,
+                    (
+                        &job.node_id,
+                        job.node_version,
+                        job.authenticated_member.as_deref(),
+                    ),
+                    job.pending,
+                    verified,
+                    payload,
+                )
+                .await;
+        }
+        if !matches!(
+            job.operation.as_str(),
+            "submit_skeleton" | "submit_refinement"
+        ) || job.pending
+            || !session.reward_mode().await
+        {
             return payload;
         }
-        let verified = payload.pointer("/result/ok").and_then(Value::as_bool) == Some(true);
-        self.with_proof_reward(
-            session,
-            (
-                &job.node_id,
-                job.node_version,
-                job.authenticated_member.as_deref(),
-            ),
-            job.pending,
-            verified,
-            payload,
+        // Only the authenticated owner of the decomposition job may receive
+        // personal reward quotes on readback (never leak to admin readers).
+        if !member_matches(
+            session.auth.member_id.as_deref(),
+            job.authenticated_member.as_deref(),
+        ) {
+            return payload;
+        }
+        let Some(result) = payload.get("result") else {
+            return payload;
+        };
+        if result.get("ok") != Some(&Value::Bool(true)) {
+            return payload;
+        }
+        if crate::reward_quotes::is_replayed_decomposition_result(result) {
+            return payload;
+        }
+        let Some(settled_at_ms) = job.settled_at_ms else {
+            return payload;
+        };
+        if !as_of.is_finite() || as_of < 0.0 {
+            return payload;
+        }
+        let Some(kept_pointer) = crate::reward_quotes::kept_claim_pointer(&payload, "/result")
+        else {
+            return payload;
+        };
+        let did_commit = polled_quote.as_ref().is_some_and(|p| p.did_commit);
+        if let Some(polled) = polled_quote {
+            if polled.kept_quote_checked {
+                if let Some((quote, quote_as_of)) = polled.confirmed_kept_quote {
+                    crate::reward_quotes::apply_confirmed_lease_quote(
+                        &mut payload,
+                        kept_pointer,
+                        quote,
+                        quote_as_of,
+                    );
+                }
+                return payload;
+            }
+        }
+        // Short-circuit obviously historical readbacks without touching PG,
+        // while deferring recent/skewed readbacks to PG's authoritative 120s
+        // `lease_clock::lease_now` check.
+        let settled_secs = (settled_at_ms as f64) / 1000.0;
+        if !did_commit && as_of - settled_secs > MAX_READBACK_QUOTE_PREFILTER_SECS {
+            return payload;
+        }
+        crate::reward_quotes::attach_confirmed_lease_reward_if_quoted(
+            session.points.as_deref(),
+            session.auth.member_id.as_deref(),
+            &mut payload,
+            kept_pointer,
+            "LEASED",
+            "lease_epoch",
+            as_of,
         )
-        .await
+        .await;
+        payload
     }
 
     async fn with_proof_reward(
@@ -908,7 +1009,7 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         }
         let payload = self.with_proof_quota(session, reply).await?;
         Ok(self
-            .with_verification_job_reward(session, &job, payload)
+            .with_verification_job_reward(session, &job, payload, clock.now(), None)
             .await)
     }
 }

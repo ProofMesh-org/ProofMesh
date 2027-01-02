@@ -164,7 +164,11 @@ impl ExternalVerifierRuntime for CommitRuntime {
             .commit_decomposition(&input.commit_req)
             .await
             .map_err(DataError::into_domain)?;
-        Ok(McpDecompositionOutcome::Committed(Box::new(outcome)))
+        let did_commit = !outcome.replayed;
+        Ok(McpDecompositionOutcome::Committed {
+            outcome: Box::new(outcome),
+            did_commit,
+        })
     }
 
     async fn poll_mcp_job(

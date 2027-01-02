@@ -39,13 +39,14 @@ impl ExternalVerifierRuntime for StubDecompVerifier {
         _: McpDecompositionDispatchInput,
     ) -> Result<McpDecompositionOutcome, DomainError> {
         match *self.mode.lock().unwrap() {
-            DecompMode::Commit => Ok(McpDecompositionOutcome::Committed(Box::new(
-                CommitDecompositionOutcome {
+            DecompMode::Commit => Ok(McpDecompositionOutcome::Committed {
+                outcome: Box::new(CommitDecompositionOutcome {
                     node_id: "n1".into(),
                     status: "DECOMPOSED".into(),
                     ..Default::default()
-                },
-            ))),
+                }),
+                did_commit: true,
+            }),
             DecompMode::Reject => Ok(McpDecompositionOutcome::Rejected(json!({
                 "ok": false,
                 "verified": false,

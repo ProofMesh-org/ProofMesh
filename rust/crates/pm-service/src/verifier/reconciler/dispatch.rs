@@ -49,7 +49,12 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         let hint = serde_json::from_str::<Advice>(&job.payload_json)
             .ok()
             .and_then(|a| a.import_hint);
-        Ok((self.reconcile_mcp_record(job, replay_time()).await?, hint))
+        Ok((
+            self.reconcile_mcp_record(job, replay_time(), false)
+                .await?
+                .record,
+            hint,
+        ))
     }
 }
 
@@ -612,6 +617,17 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
         job_id: &str,
         now: f64,
     ) -> Result<Option<PublicVerificationJobRecord>, DomainError> {
+        Ok(self
+            .poll_mcp_job_with_status(job_id, now)
+            .await?
+            .map(|polled| polled.record))
+    }
+
+    async fn poll_mcp_job_with_status(
+        &self,
+        job_id: &str,
+        now: f64,
+    ) -> Result<Option<PolledMcpJob>, DomainError> {
         let started = std::time::Instant::now();
         let Some(job) = self
             .repo
@@ -622,6 +638,10 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
             return Ok(None);
         };
         let now = now + started.elapsed().as_secs_f64();
-        Ok(Some(self.reconcile_mcp_record(job, now).await?))
+        Ok(Some(
+            self.reconcile_mcp_record(job, now, true)
+                .await?
+                .into_polled(),
+        ))
     }
 }

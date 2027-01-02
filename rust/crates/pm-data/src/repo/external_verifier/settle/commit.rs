@@ -207,12 +207,34 @@ pub(in crate::repo::external_verifier) async fn commit_decomposition_and_complet
     metrics: &pm_domain::VerificationMetrics,
     now: f64,
 ) -> Result<ExternalVerificationJobRecord, DataError> {
+    commit_decomposition_and_complete_job_with_status(
+        repo,
+        commit_req,
+        job_id,
+        expected_request_json,
+        verifier_worker_id,
+        metrics,
+        now,
+    )
+    .await
+    .map(|(record, _)| record)
+}
+
+pub(in crate::repo::external_verifier) async fn commit_decomposition_and_complete_job_with_status(
+    repo: &PgRepositories,
+    commit_req: &CommitDecompositionRequest,
+    job_id: &str,
+    expected_request_json: &str,
+    verifier_worker_id: Option<&str>,
+    metrics: &pm_domain::VerificationMetrics,
+    now: f64,
+) -> Result<(ExternalVerificationJobRecord, bool), DataError> {
     let started = std::time::Instant::now();
     let mut tx = repo.pool.begin_read_write().await?;
     let existing = fetch_job_unlocked(&mut tx, job_id).await?;
     if !existing.pending || existing.verifier_request_json != expected_request_json {
         tx.commit().await?;
-        return Ok(existing);
+        return Ok((existing, false));
     }
 
     let mut sp = tx.begin().await?;
@@ -249,12 +271,12 @@ pub(in crate::repo::external_verifier) async fn commit_decomposition_and_complet
                     .await?;
                 sp.commit().await?;
                 tx.commit().await?;
-                return Ok(settled);
+                return Ok((settled, true));
             }
             sp.rollback().await?;
             let settled = fetch_job_unlocked(&mut tx, job_id).await?;
             tx.commit().await?;
-            Ok(settled)
+            Ok((settled, false))
         }
         Err(err) => {
             sp.rollback().await?;
@@ -286,11 +308,11 @@ pub(in crate::repo::external_verifier) async fn commit_decomposition_and_complet
                 record_external_verification_run(&mut tx, &settled, &result_json, checked_at)
                     .await?;
                 tx.commit().await?;
-                return Ok(settled);
+                return Ok((settled, false));
             }
             let settled = fetch_job_unlocked(&mut tx, job_id).await?;
             tx.commit().await?;
-            Ok(settled)
+            Ok((settled, false))
         }
     }
 }

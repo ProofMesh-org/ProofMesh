@@ -5,7 +5,7 @@ mod validation;
 use super::{
     auto_close::inline_candidates,
     fault::{corrupt_payload_fault, environment_fault},
-    ExternalVerifierBridge,
+    ExternalVerifierBridge, ReconciledMcpJob,
 };
 use crate::metrics::{ImportPath, ImportProfile};
 use crate::verifier::{
@@ -17,7 +17,7 @@ use crate::verifier::{
 use pm_data::{DataError, ExternalVerifierRepository};
 use pm_domain::{
     CommitDecompositionRequest, DecompositionVerificationContext, DomainError,
-    ExternalVerificationJobRecord, PublicVerificationJobRecord,
+    ExternalVerificationJobRecord,
 };
 use serde_json::json;
 use std::time::Instant;
@@ -63,6 +63,7 @@ impl InlinePlan {
 }
 
 impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn settle_inline_plan(
         &self,
         job: &ExternalVerificationJobRecord,
@@ -71,13 +72,15 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         worker: Option<&str>,
         metrics: &pm_domain::VerificationMetrics,
         now: f64,
-    ) -> Result<PublicVerificationJobRecord, DomainError> {
+        confirm_kept_quote: bool,
+    ) -> Result<ReconciledMcpJob, DomainError> {
         let started = Instant::now();
         // Only settle the observation under this request's existing CAS. If a
         // retry replaces the plan below, it must supply its own measurements.
         let finish_fault = async |result: String| {
             self.complete_mcp_fault(job.clone(), &metrics.attach_json(result), now)
                 .await
+                .map(ReconciledMcpJob::unchanged)
         };
         let plan: InlinePlan = match serde_json::from_str(&job.payload_json) {
             Ok(plan) => plan,
@@ -125,21 +128,28 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         if verified {
             if let Ok((mut rewritten, assembled)) = plan.assemble(&ctx) {
                 if assembled.content_sha256 == request.content_sha256 {
-                    let now = now + started.elapsed().as_secs_f64();
-                    rewritten.now = now;
-                    let record = self
+                    let commit_now = now + started.elapsed().as_secs_f64();
+                    rewritten.now = commit_now;
+                    let (record, did_commit) = self
                         .repo
-                        .commit_decomposition_with_metrics(
+                        .commit_decomposition_with_metrics_status(
                             &rewritten,
                             &job.job_id,
                             &job.verifier_request_json,
                             worker,
                             metrics,
-                            now,
+                            commit_now,
                         )
                         .await
                         .map_err(DataError::into_domain)?;
-                    return Ok(record.to_public());
+                    return Ok(self
+                        .finish_settled_decomposition_reconcile(
+                            record,
+                            did_commit,
+                            confirm_kept_quote,
+                            now + started.elapsed().as_secs_f64(),
+                        )
+                        .await);
                 }
             }
         }
@@ -186,14 +196,15 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             .await
             .map_err(DataError::into_domain)?
         else {
-            return Ok(self
-                .repo
-                .get_external_job(&job.job_id)
-                .await
-                .map_err(DataError::into_domain)?
-                .as_ref()
-                .unwrap_or(job)
-                .to_public());
+            return Ok(ReconciledMcpJob::unchanged(
+                self.repo
+                    .get_external_job(&job.job_id)
+                    .await
+                    .map_err(DataError::into_domain)?
+                    .as_ref()
+                    .unwrap_or(job)
+                    .to_public(),
+            ));
         };
         self.import_metrics.record(
             ImportPath::Decompose,
@@ -213,7 +224,8 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 ));
                 return self
                     .complete_mcp_fault(reserved, &result, now + started.elapsed().as_secs_f64())
-                    .await;
+                    .await
+                    .map(ReconciledMcpJob::unchanged);
             }
             Err(err) => return Err(err),
         }
@@ -228,6 +240,8 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             .await
             .map_err(DataError::into_domain)?;
         tracing::info!(job_id = %job.job_id, extra_formal_checks = 1, "verifying original decomposition after auto-close");
-        Ok(record.as_ref().unwrap_or(&reserved).to_public())
+        Ok(ReconciledMcpJob::unchanged(
+            record.as_ref().unwrap_or(&reserved).to_public(),
+        ))
     }
 }

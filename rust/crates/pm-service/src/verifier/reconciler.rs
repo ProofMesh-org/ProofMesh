@@ -26,7 +26,7 @@ use super::{
     },
     import_hints::assemble_with_hint,
     is_lean_l1_capability, is_lean_verified_proof_capability, ExternalVerifierRuntime,
-    McpDecompositionDispatchInput, McpDecompositionOutcome, McpProofDispatchInput,
+    McpDecompositionDispatchInput, McpDecompositionOutcome, McpProofDispatchInput, PolledMcpJob,
     ReplanGlueVerifyInput, ReplanGlueVerifyOutcome,
 };
 use crate::metrics::{ImportPath, ImportProfile, LeanImportMetrics};
@@ -183,6 +183,36 @@ fn job_is_retryable_failure(job: &ExternalVerificationJobRecord) -> bool {
     job.is_retryable_failure()
 }
 
+/// Result of reconciling one MCP verification job record, preserving whether
+/// this call won the authoritative decomposition settlement CAS and any
+/// confirmed-lease quote locked on that CAS win.
+pub(super) struct ReconciledMcpJob {
+    pub(super) record: PublicVerificationJobRecord,
+    pub(super) did_commit: bool,
+    pub(super) kept_quote_checked: bool,
+    pub(super) confirmed_kept_quote: Option<(Value, f64)>,
+}
+
+impl ReconciledMcpJob {
+    pub(super) fn unchanged(record: PublicVerificationJobRecord) -> Self {
+        Self {
+            record,
+            did_commit: false,
+            kept_quote_checked: false,
+            confirmed_kept_quote: None,
+        }
+    }
+
+    pub(super) fn into_polled(self) -> PolledMcpJob {
+        PolledMcpJob {
+            record: self.record,
+            did_commit: self.did_commit,
+            kept_quote_checked: self.kept_quote_checked,
+            confirmed_kept_quote: self.confirmed_kept_quote,
+        }
+    }
+}
+
 /// Bridges `ExternalVerifierRepository` (PG16) and `ExternalVerifierApi`
 /// (unified `pm-verifier-server`).
 pub struct ExternalVerifierBridge<R> {
@@ -193,6 +223,7 @@ pub struct ExternalVerifierBridge<R> {
     pmev_admission: bool,
     glue_inline_wait: Duration,
     delivery_project: Option<String>,
+    points: Option<Arc<crate::points::PointsRuntime>>,
 }
 
 impl<R> ExternalVerifierBridge<R> {
@@ -205,6 +236,7 @@ impl<R> ExternalVerifierBridge<R> {
             pmev_admission: false,
             glue_inline_wait: DEFAULT_GLUE_INLINE_WAIT,
             delivery_project: None,
+            points: None,
         }
     }
 
@@ -231,6 +263,11 @@ impl<R> ExternalVerifierBridge<R> {
         Ok(self)
     }
 
+    pub fn with_points(mut self, points: Option<Arc<crate::points::PointsRuntime>>) -> Self {
+        self.points = points;
+        self
+    }
+
     pub fn with_import_metrics(mut self, metrics: Arc<LeanImportMetrics>) -> Self {
         self.import_metrics = metrics;
         self
@@ -249,6 +286,65 @@ impl<R> ExternalVerifierBridge<R> {
 }
 
 impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
+    pub(super) async fn finish_settled_decomposition_reconcile(
+        &self,
+        settled: ExternalVerificationJobRecord,
+        did_commit: bool,
+        confirm_kept_quote: bool,
+        quote_as_of: f64,
+    ) -> ReconciledMcpJob {
+        let mut kept_quote_checked = false;
+        let mut confirmed_kept_quote = None;
+        if confirm_kept_quote && did_commit && self.points.is_some() {
+            let as_of = quote_as_of.max(settled.updated_at);
+            kept_quote_checked = true;
+            confirmed_kept_quote = self
+                .confirm_settled_decomposition_kept_quote(&settled, as_of)
+                .await
+                .map(|quote| (quote, as_of));
+        }
+        ReconciledMcpJob {
+            record: settled.to_public(),
+            did_commit,
+            kept_quote_checked,
+            confirmed_kept_quote,
+        }
+    }
+
+    async fn confirm_settled_decomposition_kept_quote(
+        &self,
+        settled: &ExternalVerificationJobRecord,
+        as_of: f64,
+    ) -> Option<Value> {
+        let points = self.points.as_deref()?;
+        let member_id = settled.authenticated_member.as_deref()?;
+        let result_val = settled
+            .result_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())?;
+        if result_val.get("ok").and_then(Value::as_bool) != Some(true) {
+            return None;
+        }
+        if crate::reward_quotes::is_replayed_decomposition_result(&result_val) {
+            return None;
+        }
+        let kept = crate::reward_quotes::kept_claim_pointer(&result_val, "")
+            .and_then(|ptr| result_val.pointer(ptr))?;
+        let (task_id, node_id, lease_epoch) =
+            crate::reward_quotes::extract_confirmed_lease_coords(kept, "LEASED", "lease_epoch")?;
+        crate::reward_quotes::confirm_lease_quote(
+            points,
+            crate::reward_quotes::ConfirmedLeaseTarget {
+                task_id: &task_id,
+                node_id: &node_id,
+                lease_epoch,
+                member_id,
+                as_of,
+            },
+        )
+        .await
+    }
+
     /// Protect worker inputs until normal reconciliation retires the job.
     /// A positive status may remove a plan, but GC cannot infer rejection
     /// from a missing status or from the age of a pending proof or refutation.
@@ -278,12 +374,16 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         &self,
         job: ExternalVerificationJobRecord,
         now: f64,
-    ) -> Result<PublicVerificationJobRecord, DomainError> {
+        confirm_kept_quote: bool,
+    ) -> Result<ReconciledMcpJob, DomainError> {
         if !job.pending {
-            return Ok(job.to_public());
+            return Ok(ReconciledMcpJob::unchanged(job.to_public()));
         }
         if pm_domain::is_replan_verification_job(&job.operation) {
-            return self.reconcile_replan_job(job, now).await;
+            return self
+                .reconcile_replan_job(job, now)
+                .await
+                .map(ReconciledMcpJob::unchanged);
         }
         // The sweeper, job reads and submission replays can all see a reservation
         // before enqueue returns. A status lookup here would race the enqueue.
@@ -300,7 +400,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             };
             if checked_now - job.created_at <= grace {
                 let _ = self.repo.rotate_external_job(&job.job_id, now).await;
-                return Ok(job.to_public());
+                return Ok(ReconciledMcpJob::unchanged(job.to_public()));
             }
         }
         // Gracefully retire any legacy pre-upgrade `pm-draft-server` row whose
@@ -312,9 +412,11 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     "draft verifier upgraded to unified channel; retry draft verification",
                     now,
                 )
-                .await;
+                .await
+                .map(ReconciledMcpJob::unchanged);
         }
-        self.reconcile_trusted_mcp_job(job, now).await
+        self.reconcile_trusted_mcp_job(job, now, confirm_kept_quote)
+            .await
     }
 
     /// Background sweep reconciling pending MCP external verification jobs.
@@ -392,8 +494,8 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             let job_id = job.job_id.clone();
             let prev_updated_at = job.updated_at;
             let iter_now = now + sweep_started.elapsed().as_secs_f64();
-            match self.reconcile_mcp_record(job, iter_now).await {
-                Ok(public) if !public.pending => settled += 1,
+            match self.reconcile_mcp_record(job, iter_now, true).await {
+                Ok(reconciled) if !reconciled.record.pending => settled += 1,
                 Ok(_) => {}
                 Err(err) => {
                     tracing::warn!(

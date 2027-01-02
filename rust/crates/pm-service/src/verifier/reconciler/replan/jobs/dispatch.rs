@@ -291,6 +291,8 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 .map_err(DataError::into_domain)?
                 .unwrap_or(job);
         }
-        self.wait_for_glue_job(job, now, started).await
+        self.wait_for_glue_job(job, now, started)
+            .await
+            .map(|opt| opt.map(|reconciled| reconciled.record))
     }
 }

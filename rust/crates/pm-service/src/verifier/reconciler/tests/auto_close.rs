@@ -50,9 +50,10 @@ async fn original_fallback_survives_lost_ack_and_stale_inline_rejection() {
             ExternalVerifierBridge::new(repo.clone(), FakeApi::new(true, Err(unsent.clone())));
         assert!(
             stale
-                .reconcile_trusted_mcp_job(old, 143.)
+                .reconcile_trusted_mcp_job(old, 143., false)
                 .await
                 .unwrap()
+                .record
                 .pending
         );
         let accepted = FakeApi::new(true, Ok(formal_result(true)));
@@ -126,9 +127,18 @@ async fn auto_close_replays_selection_after_restart_and_checks_version() {
             assert!(matches!(result, Err(DomainError::Conflict(_))));
             assert!(repo.0.lock().unwrap().committed_decomps.is_empty());
         } else {
-            assert!(matches!(result, Ok(McpDecompositionOutcome::Committed(_))));
+            assert!(matches!(
+                result,
+                Ok(McpDecompositionOutcome::Committed { .. })
+            ));
             let replay = bridge.dispatch_mcp_decomposition(input).await.unwrap();
-            assert!(matches!(replay, McpDecompositionOutcome::Committed(o) if o.replayed));
+            assert!(matches!(
+                replay,
+                McpDecompositionOutcome::Committed {
+                    outcome: o,
+                    did_commit: false
+                } if o.replayed
+            ));
             let state = repo.0.lock().unwrap();
             assert_eq!(state.committed_decomps.len(), 1);
             let committed = &state.committed_decomps[0];
@@ -304,7 +314,10 @@ async fn auto_close_falls_back_when_rewritten_proof_exceeds_single_node_limit() 
     let restarted = FakeApi::new(true, Ok(formal_result(true)));
     let bridge = ExternalVerifierBridge::new(repo.clone(), restarted.clone());
     let result = bridge.dispatch_mcp_decomposition(input.clone()).await;
-    assert!(matches!(result, Ok(McpDecompositionOutcome::Committed(_))));
+    assert!(matches!(
+        result,
+        Ok(McpDecompositionOutcome::Committed { .. })
+    ));
     let state = repo.0.lock().unwrap();
     assert_eq!(state.committed_decomps.len(), 1);
     let committed = &state.committed_decomps[0];

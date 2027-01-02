@@ -47,6 +47,8 @@ async fn serve(
         };
         let claim = read_claim(&mut stream).await;
         let key = claim["idempotency_key"].as_str().unwrap().to_owned();
+        let claim_type = claim["claim_type"].as_str().unwrap().to_owned();
+        let user_id = claim["user_id"].as_str().unwrap().to_owned();
         requests.push(claim);
         let error = match (&scenario, requests.len()) {
             (Scenario::RejectThenLoseReply, 1) => Some("422 Rejected"),
@@ -60,9 +62,31 @@ async fn serve(
             continue;
         }
         let receipt = decisions.len() + 1;
-        let decision = decisions
-            .entry(key.clone())
-            .or_insert_with(|| json!({"idempotency_key":key, "granted":true, "receipt":receipt}));
+        let decision = decisions.entry(key.clone()).or_insert_with(|| {
+            if claim_type == "SPLIT_INVALIDATED" {
+                json!({
+                    "idempotency_key": key,
+                    "user_id": user_id,
+                    "granted": true,
+                    "decision_code": "SPLIT_INVALIDATED",
+                    "awarded_score": 0.0,
+                    "matched_quote_id": Value::Null,
+                    "ledger_event_id": Value::Null,
+                    "receipt": receipt,
+                })
+            } else {
+                json!({
+                    "idempotency_key": key,
+                    "user_id": user_id,
+                    "granted": true,
+                    "decision_code": "GRANTED_REALTIME",
+                    "awarded_score": 1.0,
+                    "matched_quote_id": Value::Null,
+                    "ledger_event_id": format!("led_{receipt}"),
+                    "receipt": receipt,
+                })
+            }
+        });
         if matches!(scenario, Scenario::RejectThenLoseReply) && requests.len() == 3 {
             // Recovery reached the remote ledger, but the reply was lost.
             continue;

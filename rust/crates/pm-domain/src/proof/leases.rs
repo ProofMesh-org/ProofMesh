@@ -156,6 +156,8 @@ pub struct RequestPreemption {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PreemptionRecord {
     pub request_id: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
     pub node_id: String,
     pub lease_epoch: i32,
     pub original_member_key: String,
