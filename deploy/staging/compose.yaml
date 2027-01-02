@@ -1,0 +1,117 @@
+name: proofmesh-staging
+
+x-runtime: &runtime
+  pull_policy: never
+  stop_signal: SIGTERM
+  stop_grace_period: 90s
+  user: "997:991"
+  read_only: true
+  tmpfs: [/tmp]
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  restart: unless-stopped
+  logging:
+    driver: local
+    options: {max-size: 10m, max-file: "3"}
+
+x-host: &host
+  <<: *runtime
+  network_mode: host
+  image: ${HOST_IMAGE:?missing host image}
+  entrypoint: [/opt/proofmesh/bin/pm-host]
+  env_file:
+    - /etc/proofmesh/server.env
+    - /etc/proofmesh/pm-host.env
+
+services:
+  mock:
+    <<: *runtime
+    network_mode: host
+    image: pm-staging/goldbach-runtime:v1
+    entrypoint: ["python3", "/srv/goldbach-staging-site.py"]
+    volumes:
+      - ./goldbach/goldbach-staging-site.py:/srv/goldbach-staging-site.py:ro
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:18799/health', timeout=3).read()"]
+      start_period: 10s
+      start_interval: 2s
+      interval: 30s
+      timeout: 5s
+      retries: 3
+  adapter:
+    <<: *runtime
+    network_mode: host
+    image: ${ADAPTER_IMAGE:-pm-staging/adapter:unset}
+    env_file: [/etc/proofmesh/goldbach-adapter-staging.env]
+    environment:
+      PROOFMESH_GOLDBACH_ACCOUNT: staging-team
+    depends_on:
+      mock: {condition: service_healthy}
+      host: {condition: service_healthy}
+    volumes:
+      - /var/lib/proofmesh-adapter:/var/lib/proofmesh-adapter
+      - ./goldbach/goldbach-staging-cli:/opt/proofmesh-adapter/bin/goldbach-staging-cli:ro
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/proofmesh/bin/pm-goldbach-adapter status >/dev/null 2>&1"]
+      start_period: 10s
+      start_interval: 2s
+      interval: 30s
+      timeout: 8s
+      retries: 3
+  migrate:
+    <<: *host
+    profiles: [maintenance]
+    restart: "no"
+    command: [--migrate]
+  host:
+    <<: *host
+    env_file:
+      - /etc/proofmesh/server.env
+      - /etc/proofmesh/pm-host.env
+      - /etc/proofmesh/github-login.env
+      - /etc/proofmesh/nuc-staging-verifier.env
+    environment:
+      PROOFMESH_CHECKPOINT_LOG: "1"
+      PROOFMESH_CHECKPOINT_LOG_PATH: /var/log/proofmesh/checkpoints.jsonl
+      PROOFMESH_CHECKPOINT_SLOW_MS: "250"
+    volumes:
+      - /var/log/proofmesh:/var/log/proofmesh
+      - /etc/proofmesh/model-tiers.json:/etc/proofmesh/model-tiers.json:ro
+      - /etc/proofmesh/research-projects.json:/etc/proofmesh/research-projects.json:ro
+    healthcheck:
+      test: ["CMD-SHELL", "for p in runtime web/bootstrap 'cluster/live?public=1'; do curl -fsS --max-time 3 http://127.0.0.1:8788/api/$$p >/dev/null || exit 1; done"]
+      start_period: 10s
+      start_interval: 2s
+      interval: 15s
+      timeout: 10s
+      retries: 4
+  verifier:
+    <<: *runtime
+    network_mode: host
+    image: ${VERIFIER_IMAGE:?missing verifier image}
+    entrypoint: [/opt/proofmesh-verifier/pm-verifier-server]
+    env_file: [/etc/proofmesh/pm-verifier-server.env]
+    mem_limit: 512m
+    volumes:
+      - /var/lib/pm-verifier:/var/lib/pm-verifier
+    healthcheck:
+      test: ["CMD-SHELL", "test \"$$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8791/healthz)\" = 200 && test \"$$(curl -sS -X POST -o /dev/null -w '%{http_code}' http://127.0.0.1:8792/v1/claim)\" = 401"]
+      start_period: 10s
+      start_interval: 2s
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  web:
+    <<: *runtime
+    stop_signal: SIGQUIT
+    image: ${WEB_IMAGE:?missing web image}
+    ports: ["127.0.0.1:18780:8080"]
+    entrypoint: ["nginx", "-c", "/site-nginx.conf", "-g", "daemon off;"]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/index.html"]
+      start_period: 10s
+      start_interval: 2s
+      interval: 20s
+      timeout: 4s
+      retries: 3

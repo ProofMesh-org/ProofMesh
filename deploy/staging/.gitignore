@@ -1,0 +1,5 @@
+.env
+.env.next
+.lock
+*.previous
+goldbach/
