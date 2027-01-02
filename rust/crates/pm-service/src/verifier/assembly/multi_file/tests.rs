@@ -153,6 +153,37 @@ fn multi_file_renders_isolated_modules_and_deterministic_manifest() {
 }
 
 #[test]
+fn multi_file_node_limit_includes_generated_source() {
+    let header = sample_header();
+    let plan = MultiFileTaskPlan::from_header(&header).unwrap();
+    let render = |padding: usize| {
+        let node = MultiMergeExportNode {
+            id: "root".into(),
+            seq: 1,
+            root: true,
+            statement: header.frozen_statement.clone(),
+            imports: vec![],
+            deps: vec![],
+            children: vec![],
+            body: Some(format!("by exact {}rfl", " ".repeat(padding))),
+            helpers: String::new(),
+            decomposed: false,
+        };
+        render_node_module(&plan, &node, &BTreeMap::new())
+    };
+
+    // Measure the wrapper so the boundary stays exact when the template changes.
+    let limit = MAX_MULTI_FILE_MODULE_BYTES;
+    let padding = limit - render(0).unwrap().content.len();
+    assert_eq!(render(padding).unwrap().content.len(), limit);
+    let error = render(padding + 1).unwrap_err();
+    assert!(error.to_string().contains(&format!(
+        "({} bytes) exceeds {limit} byte per-module limit",
+        limit + 1
+    )));
+}
+
+#[test]
 fn topology_rejects_cycles_unreachable_and_reserved_package_import() {
     let mut bad_header = sample_header();
     bad_header.imports.push("ProofMeshTask.Evil".into());

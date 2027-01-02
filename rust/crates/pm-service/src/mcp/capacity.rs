@@ -16,7 +16,7 @@ pub(super) fn submission_capacity(used: usize, merge_mode: &str) -> Value {
         "advisory_only": true,
     });
     if used >= TASK_FRAGMENT_LIMIT {
-        summary["warning"] = json!("Stored fragments have reached the single-file merge threshold. Node submissions remain eligible under their own 2 MiB limit. Single-file replans above the threshold must strictly reduce bytes. Tasks already in multi_file have no aggregate single-file budget. Planners can inspect_task(view='overview', capacity_preview={}).");
+        summary["warning"] = json!("Stored fragments have reached the single-file merge threshold. Node submissions remain eligible under the selected channel's limits (default or PMEV when enabled). Single-file replans above the threshold must strictly reduce bytes. Tasks already in multi_file have no aggregate single-file budget. Planners can inspect_task(view='overview', capacity_preview={}).");
     }
     summary
 }

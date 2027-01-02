@@ -159,3 +159,39 @@ fn single_node_assembled_source_reports_utf8_byte_limit() {
         "{message}"
     );
 }
+
+#[test]
+fn supplemental_proof_must_fit_the_assembled_anchor() {
+    use pm_domain::{
+        PmevRawModuleInput, MAX_PMEV_HOST_ANCHOR_HEADROOM_BYTES, MAX_PMEV_MODULE_SOURCE_BYTES,
+    };
+    let ctx = LeafVerificationContext {
+        statement: "42 + 0 = 42".into(),
+        task_imports: vec!["Init".into()],
+        ..Default::default()
+    };
+    let modules = [PmevRawModuleInput {
+        module_name: Some("Gray.Root".into()),
+        code: "theorem Gray.Root.goal : 42 + 0 = 42 := rfl\n".into(),
+        ..Default::default()
+    }];
+    let assemble = |padding: usize| {
+        // Interior spaces survive comment stripping and indentation.
+        let proof = format!("by exact {}Gray.Root.goal", " ".repeat(padding));
+        assert!(proof.len() < MAX_PMEV_MODULE_SOURCE_BYTES);
+        package_pmev_dag_modules(&ctx, &modules, &proof, "", None)
+    };
+    let initial = assemble(0).unwrap();
+    let anchor = initial.manifest.modules.last().unwrap();
+    let limit = MAX_PMEV_HOST_ANCHOR_HEADROOM_BYTES;
+    let padding = limit - initial.sources[&anchor.source_sha256].len();
+    let exact = assemble(padding).unwrap();
+    let anchor = exact.manifest.modules.last().unwrap();
+    assert_eq!(anchor.module_name, pmev_dag::SOUNDNESS_ANCHOR_MODULE);
+    assert_eq!(exact.sources[&anchor.source_sha256].len(), limit);
+    let error = assemble(padding + 1).unwrap_err();
+    assert!(error.to_string().contains(&format!(
+        "soundness anchor module ({} bytes) exceeds {limit}",
+        limit + 1
+    )));
+}

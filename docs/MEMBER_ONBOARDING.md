@@ -72,7 +72,9 @@ python3 -I "$HOME/.local/share/ProofMesh/v3/client.pyz" --version
 ### 直连 HTTP MCP 与错误排查
 
 - 正式站的 `POST /mcp` 要求客户端声明可接受的响应压缩格式，例如 `Accept-Encoding: gzip`，并能按 `Content-Encoding` 解压。v4（4.x）的 stdio 代理已支持 gzip。若原生客户端无法解压，可使用安装器提供的 stdio 配置。
-- 发送请求时仍用 `Content-Type: application/json`。可以直接发送 UTF-8 JSON，也可以将正文压缩一次并加上 `Content-Encoding: gzip`。请求是否压缩与响应协商相互独立。Host 对传输正文和解压后的正文分别限制为 4 MiB，多个 gzip 成员合计计算。压缩无法放宽源码或工具参数上限。
+- 发送请求时仍用 `Content-Type: application/json`。可以直接发送 UTF-8 JSON，也可以将正文压缩一次并加上 `Content-Encoding: gzip`。请求是否压缩与响应协商相互独立。
+- Host 的 JSON 正文上限为 32 MiB，按原文或解压后的大小计算。发送压缩请求时，gzip 压缩体上限为 16 MiB。`POST /mcp` 支持拼接多个 gzip 成员，传输大小和解压后的大小分别按所有成员合计。`POST /api/verification-jobs` 使用 gzip 时只接受单个成员。
+- 反向代理可能先拒绝请求。[Caddy 示例](../deploy/Caddyfile.example)对 `/mcp` 的传输正文另限 4 MiB，实际以部署配置为准。压缩无法放宽[源码或工具参数上限](INTERFACE_CONTRACT.md#lean-提交上限)。
 - 收到 `400` 时检查 gzip 是否完整及解压后能否解析为 JSON。收到 `413` 时缩小请求。收到 `415` 时检查媒体类型和编码，避免重复设置或叠加 `Content-Encoding`。Host 将受限查询的响应按压缩前的字节数计入流量预算。
 - 明确收到 `429 compression required` 时，单纯等待 `Retry-After` 无法修复协商。核对本机版本和代理是否保留该请求头。普通查询限流才按返回的退避时间重新查询。不要自动重放认领、提交或续租。
 - 收到 `401` 时，确认客户端从正确站点对应的私有文件或环境变量读取凭据，且代理转发了 `Authorization`。直连使用 Bearer 认证。不要把令牌放入 URL、命令行明文或排障记录。

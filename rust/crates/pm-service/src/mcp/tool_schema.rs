@@ -101,7 +101,14 @@ fn pmev_dag_modules() -> Value {
         "type":"array",
         "minItems":1,
         "maxItems":MAX_PMEV_DAG_MODULES,
-        "description":"Draft only. Optional Mode-M multi-file modules (1–64 modules, <= 4 MiB each, <= 16 MiB total, <= 2 MiB total definitions; requires or defaults to verifier_channel='pmev'). Top-of-file `import` lines are stripped and routed automatically into `deps` / `imports`, and Host seals the root theorem against the claimed node's frozen statement.",
+        "description":format!(
+            "Draft only. Optional Mode-M multi-file modules (1–64 modules, <= 4 MiB each, <= 16 MiB total, <= 2 MiB total definitions; requires or defaults to verifier_channel='pmev'). \
+             Top-of-file `import` lines are stripped and routed automatically into `deps` / `imports`. \
+             The Host seals the root theorem against the claimed node's frozen statement. \
+             The generated PmSeal.Anchor module must fit in {} UTF-8 bytes (64 KiB), including the theorem declaration, \
+             dependency binders and any supplemental proof_body after cleanup and indentation.",
+            pm_domain::MAX_PMEV_HOST_ANCHOR_HEADROOM_BYTES
+        ),
         "items":{
             "type":"object",
             "required":["code"],
@@ -656,6 +663,14 @@ mod tests {
             description.contains("64 KiB") && description.contains("have hN : (STMT) := by sorry")
         );
         let submit = definition("submit_proof", &prover);
+        let modules = submit["inputSchema"]["properties"]["modules"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(modules.contains("PmSeal.Anchor") && modules.contains("proof_body"));
+        assert!(modules.contains(&format!(
+            "{} UTF-8 bytes",
+            pm_domain::MAX_PMEV_HOST_ANCHOR_HEADROOM_BYTES
+        )));
         for (tool, field) in [
             (&decompose, "skeleton_proof"),
             (&submit, "proof_body"),

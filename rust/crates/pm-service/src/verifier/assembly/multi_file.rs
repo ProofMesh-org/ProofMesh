@@ -36,9 +36,8 @@ pub const TASK_PACKAGE_NAME: &str = "ProofMeshTask";
 pub const MULTI_FILE_FORMAT_VERSION: u32 = 1;
 
 /// Per-module upper bound when rendering a single multi-file `.lean` module.
-/// Incoming leaf/glue submissions remain capped at 2 MiB; allowing 4 MiB on
-/// rendered modules leaves generous headroom for parent import/binder wrappers
-/// around legacy ~2 MiB verified leaves.
+/// Includes generated imports and binders, even for nodes verified through
+/// the larger PMEV single-file channel.
 pub const MAX_MULTI_FILE_MODULE_BYTES: usize = 4 * 1024 * 1024;
 
 fn invalid(message: impl Into<String>) -> DomainError {

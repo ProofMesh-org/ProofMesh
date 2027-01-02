@@ -10,8 +10,16 @@ Large Lean tasks (from 2 MiB up to multi-gigabyte proof trees with thousands of
 verified leaves) automatically promote to `tasks.merge_mode = 'multi_file'`
 when they reach terminal readiness, except during single-file recovery.
 
-- Individual node submissions remain capped at **2 MiB per node** in both modes.
-  Tasks already in `multi_file` can replace proofs of equal or greater size
+- In either merge mode, the Host checks assembled single-node source against
+  the [submission channel limits](../docs/INTERFACE_CONTRACT.md#lean-提交上限).
+  The default limit is **2 MiB**. Explicit single-file PMEV submissions can
+  reach **8 MiB** when enabled and supported by the receiver.
+- During `multi_file` merge, **each rendered Lean module must fit in 4 MiB**.
+  A node's proof and helpers must each fit in 4 MiB before rendering, and the
+  resulting file must also fit after adding imports, dependency bindings,
+  indentation and other generated code. Split oversized nodes before submission.
+  This per-module limit is independent of the PMEV draft `modules` limits.
+- Tasks already in `multi_file` can replace proofs of equal or greater size
   and keep their mode even if the total later drops below 2 MiB.
 - A single-file replan must fit the aggregate fragment budget or strictly
   reduce an existing overage. Replanning an oversized single-file task sets

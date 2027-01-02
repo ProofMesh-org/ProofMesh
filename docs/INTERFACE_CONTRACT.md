@@ -256,22 +256,39 @@ JSON-RPC `-32003`，绝不放宽权限）。
 JSON Schema 的 `maxLength` 按 Unicode 码点计数。比如 `∀` 占一个码点、三个 UTF-8 字节。
 客户端可用 Python 的 `len(text.encode("utf-8"))` 计算单个字段的字节数。下列各项分别计量，等于上限时仍符合该项大小要求。
 
+`submit_proof` 的单文件草稿和正式证明默认使用 `verifier_channel="default"`。显式选择 `"pmev"`
+或在草稿中传入 `modules` 时，需先确认 [PMEV 新作业入口](PMEV_ADMISSION.md)已开启（默认关闭）。
+只有草稿可传入 `modules`。传入后省略通道时自动选择 `pmev`，不能与 `default` 或非空 `helpers` 一起使用。
+下表列出 Host 的检查值。实际接单还取决于[路由和接收端能力](PMEV_COMPUTE.md#声明长度和请求大小)。
+反向代理可以另设更低的传输上限。例如，[Caddy 示例](../deploy/Caddyfile.example)将 `/mcp` 的传输正文限制为 4 MiB，将 `/api/verification-jobs` 的传输正文限制为 16 MiB。
+
 | 检查对象 | 上限（字节） | 计量范围 |
 | --- | ---: | --- |
+| MCP HTTP 请求体 | 32 MiB（33554432） | `POST /mcp` 的完整 JSON-RPC 请求，含转义。支持拼接多个 gzip 成员，按解压后的总大小检查 |
+| REST 核验请求体 | 32 MiB（33554432） | `POST /api/verification-jobs` 的完整 JSON，含转义。使用 gzip 时只接受单个成员，按解压后的大小检查 |
+| Host gzip 压缩体 | 16 MiB（16777216） | 两个入口使用 `Content-Encoding: gzip` 时还要检查压缩后的传输大小 |
 | `skeleton_proof` | 256 KiB（262144） | 提取孔之前的完整骨架 |
-| `proof_body`、`glue_proof`、`helpers` | 每项 2 MiB（2097152） | 分别检查每个输入片段 |
-| 单节点组装源码 | 2 MiB（2097152） | 叶子或胶水的完整 Lean 文件，含导入、共享前言、依赖、辅助声明、证明和生成的包装代码 |
-| Verifier 冻结签名 | 64 KiB（65536）或 16 KiB（16384） | 只有 L1 / L1Glue、无 `target_module` 且仅一条签名时适用 64 KiB。其余情况（含 draft）每条 16 KiB |
-| MCP HTTP 请求体 | 4 MiB（4194304） | 发给 Host 的完整 JSON-RPC 请求体，含 JSON 转义 |
-| Verifier HTTP 请求体 | 2.5 MiB（2621440） | Host 发给 `/v1/enqueue-lean` 的完整 JSON，含源码、签名、元数据和转义 |
+| 默认单文件 | 2 MiB（2097152） | 逐项检查 `proof_body`、`glue_proof` 和辅助代码，再检查组装后的单节点源码。拆解和反证沿用此限额 |
+| PMEV 单文件 | 8 MiB（8388608） | 分别检查 `proof_body`、`helpers` 和组装后的单节点源码 |
+| PMEV 单模块 | 4 MiB（4194304） | 每个 `modules[].code` 及可选的补充 `proof_body` 分别检查 |
+| PMEV 多文件总源码 | 16 MiB（16777216） | 1–64 个用户模块的原始源码和补充 `proof_body` 合计，Host 的封口模块另计 |
+| PMEV 封口模块 | 64 KiB（65536） | Host 生成的完整 `PmSeal.Anchor` 源码，含定理声明、依赖绑定和证明。若提供补充 `proof_body`，其清理、缩进后的正文也计入该限制 |
+| PMEV 定义模块合计 | 2 MiB（2097152） | `definitions` 模块的原文总量和清理后总量均须符合 |
+| 默认 Verifier 冻结签名 | 64 KiB（65536）或 16 KiB（16384） | 只有 L1 / L1Glue、无 `target_module` 且仅一条签名时适用 64 KiB。其余情况（含 draft）每条 16 KiB |
+| PMEV 单文件声明 | 16 KiB（16384） | Host 在预留前检查组装后的完整声明，含依赖绑定。显式 PMEV 草稿和正式证明均适用 |
+| 默认 Verifier 请求体 | 2.5 MiB（2621440） | Host 发给 `/v1/enqueue-lean` 的完整 JSON，含源码、签名、元数据和转义 |
+| PMEV 单文件请求体 | 12 MiB（12582912） | Host 发给 `/v1/enqueue-lean` 的 PMEV 完整 JSON |
+| PMEV 多文件请求体 | 24 MiB（25165824） | Host 发给 `/v1/enqueue-dag` 的完整 JSON，含清单和源码 |
 | 同机 Lean 计划 | 2 MiB（2097152） | 按写入的 JSON 加上末尾一个换行字节计算。draft 仍走 HTTP 请求体 |
+| 整题多文件合并的单模块 | 4 MiB（4194304） | `multi_file` 下先分别检查每个节点的正文和辅助代码，再检查生成的每个完整 Lean 模块，含导入、依赖绑定、缩进和包装代码 |
 
 拆解时，Host 把父命题、依赖和子命题连同绑定变量组装为一条胶水签名。
 即使骨架和源码都未超限，两个各约 35 KiB 的子命题也可能使签名超过 64 KiB。
-此时应缩短命题或分层拆解。单节点源码超限时，应检查证明正文、辅助声明和生成代码的合计大小。
-整题的 `submission_capacity` 另见下节。
+此时应缩短命题或分层拆解。单节点源码超限时，应检查导入、共享前言、依赖、证明正文、辅助声明和生成代码的合计大小。
+即使单节点已通过 PMEV 单文件核验，整题进入 [`multi_file`](../deploy/multi-file-merge.md) 后生成的模块仍须符合 4 MiB 上限。
+预计单个模块超限时请先拆分节点。整题的 `submission_capacity` 另见下节。
 
-签名规则见[本仓锁定的 Verifier 版本](../tests/cross_repo/workbenches-v1.json)的
+默认通道签名规则见[本仓锁定的 Verifier 版本](../tests/cross_repo/workbenches-v1.json)的
 [通道判断](https://github.com/ProofMesh-org/ProofMesh-Verifier/blob/066fdd166d8c0d1e2308b74af3d3081adbe96bdd/rust/crates/pm-verifier-server/src/payload/validation.rs#L51-L58)
 和[字节检查](https://github.com/ProofMesh-org/ProofMesh-Verifier/blob/066fdd166d8c0d1e2308b74af3d3081adbe96bdd/src/lean/mod.rs#L154-L164)。
 
@@ -282,8 +299,8 @@ JSON Schema 的 `maxLength` 按 Unicode 码点计数。比如 `∀` 占一个码
 `VERIFIED` / `DECOMPOSED` 节点的声明、正文（或拼接）、辅助代码的 UTF-8 字节总和。
 另有 `limit_bytes`、`remaining_bytes`、`over_by_bytes`。这些数字只对应单文件片段预算，
 不含本次输入或最终格式开销。它们与普通概览中含预留量的 `merge_capacity.estimated_source_bytes` 不同。
-`advisory_only=true`。达到单文件阈值时会给出 `warning`，整题累计量不会拦截单节点提交。每份组装后的单节点源码
-仍受 2 MiB 限制。`merge_mode` 是当前任务的合并模式，终局时可能从 `single_file` 提升为
+`advisory_only=true`。达到单文件阈值时会给出 `warning`，整题累计量不会拦截单节点提交。
+单节点仍按[各通道的提交上限](#lean-提交上限)检查。`merge_mode` 是当前任务的合并模式，终局时可能从 `single_file` 提升为
 [`multi_file`](../deploy/multi-file-merge.md)。预览不会触发切换，也不推断多文件 Worker 是否在线。
 快照可能滞后，列表或领取时读取失败或超过 250 ms 会省略此字段，不影响已发出的租约。
 
@@ -330,7 +347,7 @@ Planner 和管理员可用下面两组 `inspect_task` 参数查询容量。指�
 片段用量回到限额内后即可按正常预算继续重规划。最终单文件仍须满足 UTF-8 源码上限并通过完整核验，
 成功后才退出恢复状态。已经进入 `multi_file` 的任务在重规划后保持原模式，即使用量降至 2 MiB 以内。
 只有实际进入 `multi_file` 后才免除整题的单文件片段预算，允许等量或增量替换。此时
-`fits_single_file_budget` 可为 `false` 而 `replan_budget_allowed` 为 `true`。各节点仍受 2 MiB 限制，
+`fits_single_file_budget` 可为 `false` 而 `replan_budget_allowed` 为 `true`。各节点仍须满足所选通道的提交上限，
 新版本仍须完成多文件核验。仅概览估计会切换到多文件时，仍按当前模式检查。
 
 ### 3.2 旧 MCP 工具别名退役（#1195）
