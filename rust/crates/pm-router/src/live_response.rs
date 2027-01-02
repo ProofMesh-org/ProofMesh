@@ -5,6 +5,11 @@ use axum::body::Bytes;
 use pm_domain::DomainError;
 use pm_service::live::LiveSnapshot;
 use serde_json::Value;
+use std::sync::{Arc, OnceLock};
+
+mod task_page;
+use task_page::TaskIndex;
+pub(crate) use task_page::TaskPage;
 
 #[derive(Debug, Clone)]
 pub struct LiveResponse {
@@ -15,7 +20,10 @@ pub struct LiveResponse {
 #[derive(Debug, Clone)]
 enum LiveBody {
     Fresh(Value),
-    Shared(Bytes),
+    Shared {
+        bytes: Bytes,
+        index: Arc<OnceLock<Result<TaskIndex, DomainError>>>,
+    },
 }
 
 impl From<LiveSnapshot> for LiveResponse {
@@ -33,7 +41,10 @@ impl LiveResponse {
     pub fn shared(snapshot: LiveSnapshot) -> Result<Self, DomainError> {
         Ok(Self {
             etag: snapshot.etag,
-            body: LiveBody::Shared(encode(&snapshot.payload)?),
+            body: LiveBody::Shared {
+                bytes: encode(&snapshot.payload)?,
+                index: Arc::default(),
+            },
         })
     }
 
@@ -41,7 +52,7 @@ impl LiveResponse {
     pub fn json_bytes(&self) -> Result<Bytes, DomainError> {
         match &self.body {
             LiveBody::Fresh(payload) => encode(payload),
-            LiveBody::Shared(bytes) => Ok(bytes.clone()),
+            LiveBody::Shared { bytes, .. } => Ok(bytes.clone()),
         }
     }
 }

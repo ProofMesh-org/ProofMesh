@@ -119,6 +119,97 @@ async fn cluster_live_serves_public_snapshots_with_etag_and_hides_private_ones()
 }
 
 #[tokio::test]
+async fn live_task_page_is_opt_in_with_separate_etags_and_credential_scopes() {
+    let app = build_router(state_with(&[RouteGroup::ClusterLive]));
+    let uri = "/api/cluster/live?public=1&view=task_page&page=1&limit=1";
+    let (status, headers, body) = call(app.clone(), request(uri)).await;
+    assert_eq!(status, StatusCode::OK);
+    let page = json(&body);
+    assert_eq!(page["tasks_summary"][0]["task_id"], "T-1");
+    assert_eq!(page["tasks_summary_filtered"], true);
+    assert_eq!(page["tasks_page"]["total"], 1);
+    assert_eq!(page["tasks_page"]["status_counts"]["ALL"], 1);
+    assert_eq!(page["tasks_page"]["limit"], 1);
+    assert!(page.get("online").is_none());
+    assert!(header_text(&headers, "cache-control").starts_with("public, "));
+    let etag = header_text(&headers, "etag");
+    let conditional = |url: &str| {
+        Request::builder()
+            .uri(url)
+            .header(header::IF_NONE_MATCH, &etag)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let (status, headers, body) = call(app.clone(), conditional(uri)).await;
+    assert_eq!(status, StatusCode::NOT_MODIFIED);
+    assert!(body.is_empty());
+    assert!(header_text(&headers, "cache-control").starts_with("public, "));
+    for other in [
+        "/api/cluster/live?public=1",
+        "/api/cluster/live?view=task_page&page=2&limit=1",
+    ] {
+        let (status, other_headers, _) = call(app.clone(), conditional(other)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_ne!(header_text(&other_headers, "etag"), etag);
+    }
+    let (status, private, _) = call(app.clone(), request_with_token(uri, "member")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_ne!(header_text(&private, "etag"), etag);
+    assert_eq!(header_text(&private, "cache-control"), "private, no-cache");
+    let (status, _, _) = call(
+        app,
+        request("/api/cluster/live?public=0&view=task_page&page=0"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn live_task_pages_use_the_existing_live_request_budget() {
+    let app = build_router(
+        state_with(&[RouteGroup::ClusterLive]).with_traffic(TrafficConfig {
+            mode: TrafficMode::Enforce,
+            requests_per_sec: 1,
+            burst_seconds: 1,
+            ..Default::default()
+        }),
+    );
+    let full = request_with_token("/api/cluster/live", "member");
+    assert_eq!(call(app.clone(), full).await.0, StatusCode::OK);
+    let page = request_with_token("/api/cluster/live?view=task_page", "member");
+    assert_eq!(call(app, page).await.0, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn live_task_page_rejects_invalid_or_ambiguous_queries() {
+    for bad in [
+        "page=0",
+        "page=-1",
+        "page=4294967296",
+        "limit=0",
+        "limit=101",
+        "limit=2&limit=1",
+        "view=online",
+        "status=BOGUS",
+        "status=GOLDBACH_PROVED",
+        "status=OTHER&status=ALL",
+        "topic=unknown",
+        "omit=tasks_summary",
+        "include_internal=oops",
+        "public=invalid",
+    ] {
+        let app = build_router(state_with(&[RouteGroup::ClusterLive]));
+        let (status, headers, _) = call(
+            app,
+            request(&format!("/api/cluster/live?view=task_page&{bad}")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+        assert_eq!(header_text(&headers, "cache-control"), "no-store");
+    }
+}
+
+#[tokio::test]
 async fn live_cache_excludes_credentials_and_caller_ids_even_on_a_public_view() {
     let app = build_router(state_with(&[RouteGroup::ClusterLive]));
     let uri = "/api/cluster/live?public=1&view=online";

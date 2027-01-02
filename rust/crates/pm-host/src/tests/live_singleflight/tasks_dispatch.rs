@@ -126,6 +126,145 @@ async fn tasks_and_dispatch_queue_coalesce_concurrent_bursts_with_zero_staleness
 }
 
 #[tokio::test]
+async fn live_task_pages_share_one_scoped_snapshot_and_keep_pre_filter_counts() {
+    use super::{call, request};
+    use pm_router::{build_router, AppState, RouteGroup};
+    use serde_json::json;
+
+    let tasks = [
+        "L-erdos-a",
+        "L-erdos-b",
+        "L-erdos-c",
+        "L-collatz-a",
+        "child",
+        "history",
+    ]
+    .map(|id| TaskSummaryRecord {
+        task_id: id.into(),
+        module_name: format!("题名-{id}"),
+        status: if id == "L-erdos-b" {
+            "MERGED"
+        } else {
+            "ACTIVE"
+        }
+        .into(),
+        tags: vec!["internal-label".into()],
+        owner_planner: Some("Private".into()),
+        catalogue_archived: id == "history",
+        parent_task_id: (id == "child").then(|| "L-erdos-a".into()),
+        ..Default::default()
+    });
+    let repo = ControlledLiveRepo::new(ClusterLiveRaw {
+        tasks: tasks.to_vec(),
+        ..Default::default()
+    });
+    let router = |public_dashboard| {
+        let h = build_service(repo.clone(), TierConfig::default(), public_dashboard, false);
+        build_router(AppState::new(h.service).with_routes([RouteGroup::ClusterLive].into()))
+    };
+    let app = router(true);
+    let uri = "/api/cluster/live?public=1&view=task_page";
+    let get = async |suffix: &str| {
+        let (status, _, bytes) = call(app.clone(), request(&format!("{uri}{suffix}"))).await;
+        assert_eq!(status, 200, "{suffix}");
+        serde_json::from_slice::<Value>(&bytes).unwrap()
+    };
+    let page = get("&status=ACTIVE&limit=1&page=2").await;
+    assert_eq!(page["outcomes"]["tasks_total"], 6);
+    assert_eq!(
+        page["tasks_page"],
+        json!({
+            "page": 2, "limit": 1, "total": 3,
+            "status_counts": {"ALL": 4, "ACTIVE": 3, "MERGED": 1}
+        })
+    );
+    assert_eq!(page["tasks_summary"].as_array().unwrap().len(), 1);
+    let row = &page["tasks_summary"][0];
+    assert_eq!(row["task_id"], "L-erdos-c");
+    assert_eq!(row["module_name"], "题名-L-erdos-c");
+    assert_eq!(row["tags"], json!([]));
+    assert!(row.get("owner_planner").is_none());
+    let last = get("&status=ACTIVE&page=2&limit=2").await;
+    assert_eq!(last["tasks_summary"].as_array().unwrap().len(), 1);
+    assert_eq!(last["tasks_summary"][0]["task_id"], "L-collatz-a");
+    let empty = get("&status=ACTIVE&page=4294967295&limit=100").await;
+    assert_eq!(empty["tasks_summary"], json!([]));
+    assert_eq!(empty["tasks_page"]["total"], 3);
+    let all = get("").await;
+    assert_eq!(all["tasks_page"]["limit"], 50);
+    assert_eq!(all["tasks_summary"].as_array().unwrap().len(), 4);
+    let (_, _, full) = call(
+        app.clone(),
+        request("/api/cluster/live?public=1&omit=leaderboards"),
+    )
+    .await;
+    let full: Value = serde_json::from_slice(&full).unwrap();
+    assert_eq!(full["tasks_summary"].as_array().unwrap().len(), 4);
+    assert!(full.get("tasks_page").is_none());
+    assert_eq!(repo.call_count(), 1);
+    let scoped = get("&topic=erdos&status=ACTIVE").await;
+    assert_eq!(scoped["tasks_page"]["total"], 2);
+    assert_eq!(scoped["tasks_page"]["status_counts"]["ALL"], 3);
+    assert_eq!(scoped["outcomes"]["tasks_total"], 6);
+    assert_eq!(
+        get("&include_internal=true&include_archived=true").await["tasks_page"]["total"],
+        6
+    );
+    assert_eq!(get("").await, all);
+    assert_eq!(call(router(false), request(uri)).await.0, 401);
+}
+
+#[tokio::test]
+async fn live_task_pages_group_legacy_statuses_without_rewriting_rows() {
+    use super::{call, request};
+    use pm_router::{build_router, AppState, RouteGroup};
+    use serde_json::json;
+
+    let tasks = [
+        ("a", "GOLDBACH_PROVED"),
+        ("b", "ACTIVE"),
+        ("c", "GOLDBACH_STANDBY"),
+        ("d", "FUTURE_STATUS"),
+    ]
+    .map(|(id, status)| TaskSummaryRecord {
+        task_id: id.into(),
+        status: status.into(),
+        owner_planner: Some("Private".into()),
+        catalogue_archived: id == "d",
+        ..Default::default()
+    });
+    let repo = ControlledLiveRepo::new(ClusterLiveRaw {
+        tasks: tasks.to_vec(),
+        ..Default::default()
+    });
+    let h = build_service(repo.clone(), TierConfig::default(), true, false);
+    let app = build_router(AppState::new(h.service).with_routes([RouteGroup::ClusterLive].into()));
+    let get = async |query: &str| {
+        let uri = format!("/api/cluster/live?public=1&view=task_page&{query}");
+        let (status, _, bytes) = call(app.clone(), request(&uri)).await;
+        assert_eq!(status, 200);
+        serde_json::from_slice::<Value>(&bytes).unwrap()
+    };
+
+    let all = get("status=ALL").await;
+    let counts = json!({"ALL":3, "ACTIVE":1, "OTHER":2});
+    assert_eq!(all["tasks_page"]["status_counts"], counts);
+    assert_eq!(all["tasks_summary"].as_array().unwrap().len(), 3);
+    for (page, status) in [(1, "GOLDBACH_PROVED"), (2, "GOLDBACH_STANDBY")] {
+        let other = get(&format!("status=OTHER&limit=1&page={page}")).await;
+        assert_eq!(other["tasks_page"]["status_counts"], counts);
+        assert_eq!(other["tasks_page"]["total"], 2);
+        assert_eq!(other["outcomes"]["tasks_total"], 4);
+        assert_eq!(other["tasks_summary"][0]["status"], status);
+        assert!(other["tasks_summary"][0].get("owner_planner").is_none());
+    }
+    assert_eq!(repo.call_count(), 1);
+    let expanded = get("status=OTHER&include_archived=true").await;
+    assert_eq!(expanded["tasks_page"]["total"], 3);
+    assert_eq!(expanded["tasks_summary"][2]["status"], "FUTURE_STATUS");
+}
+
+#[tokio::test]
 async fn catalogue_views_partition_the_cache_without_altering_cluster_totals() {
     let tasks =
         ["L-erdos-p411", "L-odd-perfect-one", "child", "history"].map(|id| TaskSummaryRecord {

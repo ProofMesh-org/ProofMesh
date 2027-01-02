@@ -135,7 +135,7 @@ pub async fn handler(State(state): State<AppState>, request: Request) -> Respons
 
 // Include the decoded identity and the entire request target, even for identical
 // or empty pages. Serialize the body once and keep the private prefix off the wire.
-fn catalog_response(
+pub(super) fn catalog_response(
     payload: &serde_json::Value,
     auth: &pm_service::auth::AuthContext,
     request: &Request,

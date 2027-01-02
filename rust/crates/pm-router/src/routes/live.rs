@@ -11,6 +11,7 @@ use pm_service::auth::ReadRoute;
 
 use crate::error::ApiError;
 use crate::extract::{credentials, now_seconds, parse_pairs, query_value, query_value_first};
+use crate::live_response::TaskPage;
 use crate::middleware::ClientRequestId;
 use crate::routes::{conditional_body, json_bytes, json_response};
 use crate::traffic::{Principal, Query};
@@ -51,6 +52,10 @@ pub async fn cluster_live(State(state): State<AppState>, request: Request) -> Re
     // Anonymous callers and verifier-only members see the redacted snapshot;
     // every other authenticated role keeps the private diagnostics.
     let public = !auth.authenticated() || auth.verifier_only();
+    let task_page = match TaskPage::parse(&pairs) {
+        Ok(page) => page,
+        Err(error) => return error.into_response(),
+    };
     let sections = if query_value(&pairs, "view") == Some("online") {
         pm_service::live::LiveSections::Online
     } else {
@@ -72,7 +77,7 @@ pub async fn cluster_live(State(state): State<AppState>, request: Request) -> Re
         pm_service::live::LiveSections::Dashboard {
             catalogue,
             tasks_summary: includes("tasks_summary"),
-            leaderboards: includes("leaderboards"),
+            leaderboards: task_page.is_none() && includes("leaderboards"),
         }
     };
     let principal = Principal::for_request(
@@ -101,7 +106,14 @@ pub async fn cluster_live(State(state): State<AppState>, request: Request) -> Re
         .await
     {
         Ok(snapshot) => {
-            let mut response = snapshot_response(&snapshot, request.headers());
+            let mut response = if let Some(page) = task_page {
+                match snapshot.task_page(page, public).await {
+                    Ok(payload) => super::tasks::catalog_response(&payload, &auth, &request),
+                    Err(error) => return ApiError::from(error).into_response(),
+                }
+            } else {
+                snapshot_response(&snapshot, request.headers())
+            };
             // Verifier-only readers also get a redacted view, but it stays private.
             if public_query && public && !auth.authenticated() {
                 cache_anonymous_live(&request, &mut response);

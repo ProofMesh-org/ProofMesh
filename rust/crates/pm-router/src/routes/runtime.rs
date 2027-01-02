@@ -141,6 +141,8 @@ pub fn bootstrap_payload(
         "task_catalog_scope": routes.contains(&RouteGroup::Tasks),
         "task_editor_index": routes.contains(&RouteGroup::Tasks),
         "live_task_status_counts": routes.contains(&RouteGroup::ClusterLive),
+        "live_task_pages": routes.contains(&RouteGroup::ClusterLive),
+        "live_task_other_status": routes.contains(&RouteGroup::ClusterLive),
         "public_dashboard": runtime.public_dashboard,
         "open_registration": flags.open_registration.unwrap_or(false),
         "planner_flow": capabilities.contains(&"planner_flow"),
